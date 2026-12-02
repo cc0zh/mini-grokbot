@@ -12,7 +12,8 @@
     "lint": "node node_modules/@biomejs/biome/bin/biome check .",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "pnpm run build && node scripts/verify-bot-team.mjs"
+    "pretest": "pnpm run build",
+    "test": "node scripts/verify-bot-team.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",
