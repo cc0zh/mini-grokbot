@@ -1,0 +1,100 @@
+import { DatabaseSync } from "node:sqlite";
+import { botIdSchema, runFailureSchema, runStatusSchema, sseEvents } from "./contracts.js";
+
+const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
+const botIds = sqlEnum(botIdSchema.options);
+const runStatuses = sqlEnum(runStatusSchema.options);
+const runFailures = sqlEnum(runFailureSchema.options);
+const eventNames = sqlEnum(Object.keys(sseEvents));
+const { running, completed, failed } = runStatusSchema.enum;
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS threads (
+    id TEXT PRIMARY KEY NOT NULL,
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS messages (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position > 0),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    bot_id TEXT CHECK (bot_id IN (${botIds})),
+    run_id TEXT,
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, position),
+    UNIQUE (thread_id, run_id, bot_id),
+    FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id, id),
+    CHECK ((bot_id IS NULL) = (run_id IS NULL))
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS runs (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    input_message_id TEXT NOT NULL,
+    retry_run_id TEXT,
+    first_bot_id TEXT NOT NULL CHECK (first_bot_id IN (${botIds})),
+    second_bot_id TEXT CHECK (second_bot_id IN (${botIds}) AND second_bot_id <> first_bot_id),
+    active_bot_id TEXT CHECK (
+      active_bot_id = first_bot_id OR (second_bot_id IS NOT NULL AND active_bot_id = second_bot_id)
+    ),
+    status TEXT NOT NULL CHECK (status IN (${runStatuses})),
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    failure_code TEXT CHECK (failure_code IN (${runFailures})),
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, submission_id),
+    FOREIGN KEY (thread_id, input_message_id) REFERENCES messages(thread_id, id),
+    FOREIGN KEY (thread_id, retry_run_id) REFERENCES runs(thread_id, id),
+    CHECK (retry_run_id <> id),
+    CHECK (
+      (status = '${running}' AND ended_at IS NULL AND failure_code IS NULL)
+      OR (status = '${completed}' AND ended_at IS NOT NULL AND failure_code IS NULL AND active_bot_id IS NULL)
+      OR (status = '${failed}' AND ended_at IS NOT NULL AND failure_code IS NOT NULL AND active_bot_id IS NULL)
+    )
+  ) STRICT;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS one_active_run_per_thread
+    ON runs(thread_id) WHERE status = '${running}';
+  CREATE INDEX IF NOT EXISTS runs_by_thread_started_at ON runs(thread_id, started_at DESC, id DESC);
+
+  CREATE TABLE IF NOT EXISTS pages (
+    id TEXT PRIMARY KEY NOT NULL,
+    thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    updated_at TEXT NOT NULL,
+    updated_by_run_id TEXT NOT NULL,
+    FOREIGN KEY (thread_id, updated_by_run_id) REFERENCES runs(thread_id, id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS page_blocks (
+    page_id TEXT NOT NULL REFERENCES pages(id),
+    id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    text TEXT NOT NULL,
+    PRIMARY KEY (page_id, id),
+    UNIQUE (page_id, position)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS thread_events (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    event_name TEXT NOT NULL CHECK (event_name IN (${eventNames})),
+    payload_json TEXT NOT NULL CHECK (json_type(payload_json) = 'object'),
+    PRIMARY KEY (thread_id, seq)
+  ) STRICT;
+`;
+
+export function openDatabase(path: string): DatabaseSync {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec(`BEGIN; ${schema} COMMIT;`);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
