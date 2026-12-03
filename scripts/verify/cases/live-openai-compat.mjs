@@ -91,9 +91,9 @@ export default async function verifyLiveOpenAiCompat() {
     await once(upstream, "listening");
     running = await startChild(join(dir, "live.sqlite"), token, {
       AI_MODE: "live",
-      AI_MODEL: model,
-      AI_API_KEY: key,
-      AI_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
+      OPENAI_MODEL: model,
+      OPENAI_API_KEY: key,
+      OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
     });
     const request = (path, options = {}) =>
       fetch(`${running.origin}${path}`, {

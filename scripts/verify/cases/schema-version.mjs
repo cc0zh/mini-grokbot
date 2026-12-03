@@ -72,39 +72,52 @@ async function runChild(dbPath) {
 
 export default async function verifySchemaVersion() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schema-"));
-  const dbPath = join(dir, "legacy.sqlite");
   try {
-    const fixture = new DatabaseSync(dbPath);
-    try {
-      fixture.exec(`
-        CREATE TABLE legacy_notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL) STRICT;
-        INSERT INTO legacy_notes (text) VALUES ('旧版记录 📌');
-        PRAGMA user_version = 1;
-      `);
-      assert.equal(fixture.prepare("PRAGMA user_version").get().user_version, 1);
-    } finally {
-      fixture.close();
+    for (const version of [1, 2]) {
+      const dbPath = join(dir, `legacy-v${version}.sqlite`);
+      const fixture = new DatabaseSync(dbPath);
+      try {
+        fixture.exec(`
+          CREATE TABLE legacy_notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL) STRICT;
+          INSERT INTO legacy_notes (text) VALUES ('旧版记录 📌');
+          PRAGMA user_version = ${version};
+        `);
+        assert.equal(fixture.prepare("PRAGMA user_version").get().user_version, version);
+      } finally {
+        fixture.close();
+      }
+      const before = await sha256(dbPath);
+      const result = await runChild(dbPath);
+      const after = await sha256(dbPath);
+      assert.equal(result.signal, null, `service exits by itself, not by signal: ${result.stderr}`);
+      assert.notEqual(result.code, 0, "incompatible DB version must exit nonzero");
+      assert.equal(result.stdout, "", "service must not report listening");
+      assert(
+        result.stderr.includes("删除数据库文件"),
+        `stderr names the remedy (删除数据库文件); got: ${result.stderr}`,
+      );
+      assert.match(result.stderr, new RegExp(`数据库版本 ${version} 不兼容（需要 3）`));
+      assert.equal(after, before, "DB file bytes unchanged");
+      const check = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        assert.equal(check.prepare("PRAGMA user_version").get().user_version, version);
+      } finally {
+        check.close();
+      }
+      console.log(
+        `schema-version v${version}: exit ${result.code}; stderr has 删除数据库文件; unchanged sha256 ${before.slice(0, 12)}/${after.slice(0, 12)}`,
+      );
     }
-    const before = await sha256(dbPath);
-    const result = await runChild(dbPath);
-    const after = await sha256(dbPath);
-    assert.equal(result.signal, null, `service exits by itself, not by signal: ${result.stderr}`);
-    assert.notEqual(result.code, 0, "incompatible DB version must exit nonzero");
-    assert.equal(result.stdout, "", "service must not report listening");
-    assert(
-      result.stderr.includes("删除数据库文件"),
-      `stderr names the remedy (删除数据库文件); got: ${result.stderr}`,
-    );
-    assert.equal(after, before, "DB file bytes unchanged");
-    const check = new DatabaseSync(dbPath, { readOnly: true });
+    const fresh = join(dir, "fresh.sqlite");
+    const started = await runChild(fresh);
+    assert.equal(started.code, 0, started.stderr);
+    assert(JSON.parse(started.stdout).port > 0, "fresh database reaches ready");
+    const check = new DatabaseSync(fresh, { readOnly: true });
     try {
-      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 1);
+      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 3);
     } finally {
       check.close();
     }
-    console.log(
-      `schema-version expected/got: exit nonzero/${result.code}; stderr has 删除数据库文件 true/${result.stderr.includes("删除数据库文件")}; sha256 ${before.slice(0, 12)}/${after.slice(0, 12)}`,
-    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

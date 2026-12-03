@@ -11,13 +11,36 @@ export default async function verifyLiveConfig() {
   const token = randomUUID();
   const root = "http://127.0.0.1:1/root-canary/v1";
   const key = "fixture-key-canary";
-  const valid = { AI_MODE: "live", AI_BASE_URL: root, AI_API_KEY: key, AI_MODEL: "fixture" };
+  const valid = {
+    AI_MODE: "live",
+    OPENAI_BASE_URL: root,
+    OPENAI_API_KEY: key,
+    OPENAI_MODEL: "fixture",
+  };
   const cases = [
-    ...["AI_API_KEY", "AI_BASE_URL", "AI_MODEL"].map((field) => {
-      const env = { ...valid };
-      delete env[field];
-      return [`missing ${field}`, field, env];
-    }),
+    ...Object.entries({ AI_API_KEY: key, AI_BASE_URL: root, AI_MODEL: "fixture" }).flatMap(
+      ([legacy, value]) => {
+        const field = `OPEN${legacy}`;
+        const env = { ...valid };
+        delete env[field];
+        return [
+          [`missing ${field}`, field, env],
+          [`only legacy ${legacy}`, field, { ...env, [legacy]: value }],
+        ];
+      },
+    ),
+    ...["not-a-number", "0", "-1", "10.5", "", "9007199254740992"].flatMap((value) => [
+      [
+        `invalid live window: ${JSON.stringify(value)}`,
+        "OPENAI_CONTEXT_WINDOW",
+        { ...valid, OPENAI_CONTEXT_WINDOW: value },
+      ],
+      [
+        `invalid mock window: ${JSON.stringify(value)}`,
+        "OPENAI_CONTEXT_WINDOW",
+        { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: value },
+      ],
+    ]),
     ...[
       ["endpoint suffix", `${root}/chat/completions`],
       ["mixed-case endpoint suffix", "HTTPS://h/CHAT/completions"],
@@ -25,7 +48,7 @@ export default async function verifyLiveConfig() {
       ["credentials", root.replace("//", "//user-canary:password-canary@")],
       ["query", `${root}?token=query-canary`],
       ["fragment", `${root}#hash-canary`],
-    ].map(([label, url]) => [label, "AI_BASE_URL", { ...valid, AI_BASE_URL: url }]),
+    ].map(([label, url]) => [label, "OPENAI_BASE_URL", { ...valid, OPENAI_BASE_URL: url }]),
   ];
   try {
     const mock = await startChild(dbPath, token, { AI_MODE: "mock" });
@@ -36,7 +59,7 @@ export default async function verifyLiveConfig() {
       try {
         const running = await startChild(dbPath, token, env);
         await stopChild(running.child);
-        failures.push(`${label}: reached ready with invalid live config`);
+        failures.push(`${label}: reached ready with invalid model config`);
       } catch (error) {
         assert(
           Number.isInteger(error.code) && error.code !== 0,

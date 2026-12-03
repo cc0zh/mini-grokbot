@@ -8,7 +8,7 @@
 - **群组**：创建或提交成员名单时须有 1–10 位不重复的存活 Bot，按保存顺序回读。群组 ID 就是线程 ID，Page 首次成功写入时创建；软删除 Bot 可使已有群组暂时无成员，但保留历史署名。
 - **接力**：只解析当前群成员的显式 `@`，按首次提及顺序去重并串行。每线程最多 1 个活跃 Run；整次上限 90 秒。停止或失败不自动重跑；显式重试复用原输入。
 - **简报**：预设的统筹负责梳理，不挂工具；简报整理及自建 Bot 可调用 `write_page`，变更仅在 Run 成功时提交到本线程。简报整理的指令要求区分已确认与待确认、不猜日期或负责人。
-- **运行**：工作台和私有 API 由 Hono 同源提供，以 `ACCESS_TOKEN` 访问。默认 `AI_MODE=mock`，只生成离线演示回复；live 使用 Pi 1.7.0 内置的 OpenAI 兼容 provider，设 `AI_BASE_URL`（API 根地址）、`AI_API_KEY`、`AI_MODEL`。启动见 [README](../README.md)。
+- **运行**：工作台和私有 API 由 Hono 同源提供，以 `ACCESS_TOKEN` 访问。默认 `AI_MODE=mock`，只生成离线演示回复；live 使用 Pi 1.7.0 内置的 OpenAI 兼容 provider，设 `OPENAI_BASE_URL`（API 根地址）、`OPENAI_API_KEY`、`OPENAI_MODEL`。两种模式均可用 `OPENAI_CONTEXT_WINDOW` 配置上下文窗口。启动见 [README](../README.md)。
 
 ### 验收条件
 
@@ -47,6 +47,6 @@
 
 ## 实现基线与许可
 
-- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL，schema v2 有 9 张表：`threads`、`bots`、`thread_bots`、`messages`、`runs`、`run_bots`、`pages`、`page_blocks`、`thread_events`。
+- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL，schema v3 有 9 张表：`threads`、`bots`、`thread_bots`、`messages`、`runs`、`run_bots`、`pages`、`page_blocks`、`thread_events`。旧库不迁移，启动会提示用户重建，不会自动删除文件。
 - 单一 pnpm 包；Node 最低 `22.19.0`；`@earendil-works/pi-agent-core` 和 `@earendil-works/pi-ai` 均精确锁定 `1.7.0`。
 - 遇到不明确的实现先查 [elie222/rakazo @ 903a9e3](https://github.com/elie222/rakazo/tree/903a9e3)，可复用就只作薄适配；例如 [`escapePromptData`](https://github.com/elie222/rakazo/blob/903a9e3/packages/core/src/primitives/prompt-data.ts)。复用时在 PR 记录 commit、源路径、本地落点及改动，显著标明修改，并随分发保留 Apache-2.0 的 [`LICENSE`](../LICENSE)、适用的 [`NOTICE`](../NOTICE) 与原版权署名。

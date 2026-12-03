@@ -14,7 +14,7 @@ const runStatuses = sqlEnum(runStatusSchema.options);
 const runFailures = sqlEnum(runFailureSchema.options);
 const eventNames = sqlEnum(Object.keys(sseEvents));
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 2;
+const schemaVersion = 3;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS threads (

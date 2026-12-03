@@ -12,10 +12,13 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import type { Bot, BotId, BotMessage, Page, UserMessage } from "../contracts.js";
 import { toolIdsForBot } from "../presets.js";
 import { escapePromptData } from "./prompt-data.js";
+import { estimateTextTokens } from "./token-estimate.js";
 import { bindTools, type ToolContext } from "./tools.js";
 
 export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
 export class ModelError extends Error {}
+export class ContextOverflowError extends Error {}
+const MAX_OUTPUT_TOKENS = 4_096;
 export type HistoryMessage = UserMessage | Pick<BotMessage, "author" | "botId" | "text">;
 type BotTemplate = Pick<Bot, "id" | "name" | "instructions">;
 
@@ -45,16 +48,25 @@ function prompt({ messages, botsById, input, page }: TurnRequest) {
 export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
   const mode = env.AI_MODE ?? "mock";
   if (mode !== "live" && mode !== "mock") throw new Error("AI_MODE must be mock or live");
+  const configuredWindow = env.OPENAI_CONTEXT_WINDOW?.trim() ?? "32768";
+  const contextWindow = Number(configuredWindow);
+  if (
+    !/^\d+$/.test(configuredWindow) ||
+    !Number.isSafeInteger(contextWindow) ||
+    contextWindow < 1
+  ) {
+    throw new Error("OPENAI_CONTEXT_WINDOW must be a positive safe integer");
+  }
 
   const models = createModels();
   let liveModel: Model<Api> | undefined;
   if (mode === "live") {
-    const configuredBaseUrl = env.AI_BASE_URL?.trim();
-    const apiKey = env.AI_API_KEY?.trim();
-    const modelId = env.AI_MODEL?.trim();
-    if (!configuredBaseUrl) throw new Error("AI_BASE_URL is required in live mode");
-    if (!apiKey) throw new Error("AI_API_KEY is required in live mode");
-    if (!modelId) throw new Error("AI_MODEL is required in live mode");
+    const configuredBaseUrl = env.OPENAI_BASE_URL?.trim();
+    const apiKey = env.OPENAI_API_KEY?.trim();
+    const modelId = env.OPENAI_MODEL?.trim();
+    if (!configuredBaseUrl) throw new Error("OPENAI_BASE_URL is required in live mode");
+    if (!apiKey) throw new Error("OPENAI_API_KEY is required in live mode");
+    if (!modelId) throw new Error("OPENAI_MODEL is required in live mode");
 
     const url = URL.parse(configuredBaseUrl);
     if (
@@ -64,7 +76,7 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       /\/chat\/completions\/*$/i.test(url.pathname)
     ) {
       throw new Error(
-        "AI_BASE_URL must be an HTTP(S) API root without credentials, query, fragment, or a /chat/completions suffix",
+        "OPENAI_BASE_URL must be an HTTP(S) API root without credentials, query, fragment, or a /chat/completions suffix",
       );
     }
 
@@ -78,8 +90,8 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       api: "openai-completions",
       reasoning: false,
       input: ["text"],
-      contextWindow: 32_768,
-      maxTokens: 4_096,
+      contextWindow,
+      maxTokens: MAX_OUTPUT_TOKENS,
       // 未配置价格，不代表免费。
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
@@ -87,7 +99,7 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       createProvider({
         id: provider,
         baseUrl,
-        auth: { apiKey: { name: "AI_API_KEY", resolve: async () => ({ auth: { apiKey } }) } },
+        auth: { apiKey: { name: "OPENAI_API_KEY", resolve: async () => ({ auth: { apiKey } }) } },
         models: [liveModel],
         api: openAICompletionsApi(),
       }),
@@ -109,6 +121,7 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       // queue per turn keeps scripts independent even across concurrent threads.
       const faux = fauxProvider({
         api: "faux",
+        models: [{ id: "faux", contextWindow, maxTokens: MAX_OUTPUT_TOKENS }],
         tokenSize: { min: 16, max: 16 },
         // The default offline demo leaves time to use the same Stop control as live mode.
         ...(mockScript ? {} : { tokensPerSecond: 1 }),
@@ -139,6 +152,7 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
     const tools = bindTools(toolIdsForBot(bot.id), {
       writePage: (change) => effect(() => request.writePage(change)),
     });
+    let contextOverflow: ContextOverflowError | undefined;
     const agent = new Agent({
       initialState: {
         model,
@@ -146,7 +160,30 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
         tools,
       },
       toolExecution: "sequential",
-      streamFn,
+      streamFn(model, context, options) {
+        // Pi has assembled the system prompt, tool declarations and conversation by now.
+        // This boundary also sees assistant/tool messages on calls after tool execution.
+        const transcript = context.messages.map((message) => {
+          const { role, content } = message;
+          if (message.role === "system") {
+            const { sections, toolsAdded, toolsRemoved } = message;
+            return { role, content, sections, toolsAdded, toolsRemoved };
+          }
+          if (message.role === "toolResult") {
+            const { toolCallId, toolName } = message;
+            return { role, content, toolCallId, toolName };
+          }
+          return { role, content };
+        });
+        if (
+          estimateTextTokens(JSON.stringify(transcript)) >
+          model.contextWindow - model.maxTokens
+        ) {
+          contextOverflow = new ContextOverflowError("Request exceeds model context budget");
+          throw contextOverflow;
+        }
+        return streamFn(model, context, options);
+      },
     });
 
     let text = "";
@@ -165,6 +202,8 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       await agent.prompt(userPrompt);
       signal.throwIfAborted();
       if (effectFailed) throw effectError;
+      // Agent converts streamFn throws to an assistant error; recover our business failure here.
+      if (contextOverflow) throw contextOverflow;
       const last = agent.state.messages.at(-1);
       if (
         last?.role !== "assistant" ||

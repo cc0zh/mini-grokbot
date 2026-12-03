@@ -1,7 +1,13 @@
 import type { RunFailure } from "../contracts.js";
 import type { Relay } from "../service/relay.js";
 import { resolveBotOrder } from "./mentions.js";
-import { createPiTurn, type HistoryMessage, type MockScript, ModelError } from "./pi.js";
+import {
+  ContextOverflowError,
+  createPiTurn,
+  type HistoryMessage,
+  type MockScript,
+  ModelError,
+} from "./pi.js";
 
 export function createRelay({
   env = process.env,
@@ -64,6 +70,7 @@ export function createRelay({
       } catch (error) {
         if (signal.aborted)
           return signal.reason?.name === "TimeoutError" ? "timeout" : "interrupted";
+        if (error instanceof ContextOverflowError) return "context_overflow";
         return error instanceof ModelError ? "model_error" : "internal_error";
       } finally {
         signal.removeEventListener("abort", abort);

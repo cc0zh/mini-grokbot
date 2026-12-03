@@ -9,6 +9,10 @@ Requires Node.js ≥22.19.0 and pnpm 10.4.1.
 3. Copy `.env.example` to `.env` and set `ACCESS_TOKEN` to a high-entropy token.
 4. Run `pnpm start`, open `http://127.0.0.1:3000` (or your configured `PORT`), and enter that token.
 
-`AI_MODE=mock` is the default and needs no model credentials. For live replies, set `AI_MODE=live`, `AI_BASE_URL` (the OpenAI-compatible API root, e.g. `https://api.openai.com/v1`, not the `/chat/completions` endpoint), `AI_API_KEY`, and `AI_MODEL` (a model that supports streaming tool calls). See [V1 scope and acceptance](docs/handoff.md).
+`AI_MODE=mock` is the default and needs no model credentials. For live replies, set `AI_MODE=live`, `OPENAI_BASE_URL` (the OpenAI-compatible API root, e.g. `https://api.openai.com/v1`, not the `/chat/completions` endpoint), `OPENAI_API_KEY`, and `OPENAI_MODEL` (a model that supports streaming tool calls). In either mode, `OPENAI_CONTEXT_WINDOW` is an optional positive integer (default `32768`). See [V1 scope and acceptance](docs/handoff.md).
+
+Before each model call, the runtime estimates the full input and reserves `4096` tokens for output. If the input does not fit, the Run fails with `context_overflow` without sending that request. It keeps submitted material and does not trim or summarize history.
+
+This release creates SQLite schema v3. A nonempty database from an older version is rejected at startup and left untouched. To start fresh, point `DB_PATH` at a new file or remove the old file if you no longer need it.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

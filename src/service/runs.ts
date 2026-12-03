@@ -40,12 +40,12 @@ type SubmitResult =
       status: 409;
       code: "thread_busy" | "submission_conflict" | "run_not_failed" | "bot_unavailable";
     }
-  | { status: 422; code: ReturnType<typeof mentionErrorSchema.parse> };
+  | { status: 422; code: ReturnType<typeof mentionErrorSchema.parse> }
+  | { status: 500; code: "internal_error" };
 type CancelResult =
   | { run: FailedRun }
   | { status: 404; code: "run_not_found" }
-  | { status: 409; code: "run_not_running" }
-  | { status: 500; code: "internal_error" };
+  | { status: 409; code: "run_not_running" };
 
 interface ActiveRun {
   run: RunningRun;
@@ -53,13 +53,11 @@ interface ActiveRun {
   controller: AbortController;
   elapsedFrom: number;
   timer: NodeJS.Timeout;
-  finishing: boolean;
   committed: number;
   draft: string | null;
   pageChange?: PageChange;
 }
 
-const TERMINAL_WRITE_RETRY_MS = 1_000;
 const now = () => new Date().toISOString();
 const messageColumns = "id, text, created_at, bot_id, run_id";
 
@@ -101,7 +99,6 @@ function runFromRow(db: DatabaseSync, row: Row) {
 export class RunService {
   readonly events: ThreadEvents;
   private readonly active = new Map<string, ActiveRun>();
-  private stopped = false;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -213,7 +210,9 @@ export class RunService {
         memberIds: this.memberIds(threadId),
         bots: this.bots(threadId),
         messages: this.messages(threadId),
-        latestRun: latest ? runFromRow(this.db, latest) : null,
+        latestRun:
+          this.events.unsavedFailure(threadId)?.data ??
+          (latest ? runFromRow(this.db, latest) : null),
         page: readPage(this.db, threadId),
         eventCursor: this.events.cursor(threadId),
         drafts,
@@ -222,22 +221,23 @@ export class RunService {
   }
 
   submit(threadId: string, submission: SubmitRun): SubmitResult {
+    const unsaved = this.events.unsavedFailure(threadId)?.data;
+    if (unsaved) {
+      // The old Run still owns the SQL running slot. Allow receipt readback but no new work.
+      return this.transaction(
+        () =>
+          this.replaySubmission(threadId, submission, unsaved) ?? {
+            status: 500,
+            code: "internal_error",
+          },
+        "BEGIN",
+      );
+    }
     let accepted: SseEvent | undefined;
     let roster: RunRoster | undefined;
     const result = this.transaction<SubmitResult>(() => {
-      const existing = this.db
-        .prepare("SELECT * FROM runs WHERE thread_id = ? AND submission_id = ?")
-        .get(threadId, encodeText(submission.submissionId));
-      if (existing) {
-        const input = this.input(threadId, existing.input_message_id);
-        const identical =
-          "text" in submission
-            ? existing.retry_run_id === null && submission.text === input.text
-            : submission.retryRunId === existing.retry_run_id;
-        return identical
-          ? { status: 200, receipt: { run: runFromRow(this.db, existing), input } }
-          : { status: 409, code: "submission_conflict" };
-      }
+      const replay = this.replaySubmission(threadId, submission);
+      if (replay) return replay;
       // BEGIN IMMEDIATE serializes admission; the partial unique index enforces the invariant.
       if (
         this.db
@@ -315,12 +315,30 @@ export class RunService {
     return result;
   }
 
+  private replaySubmission(
+    threadId: string,
+    submission: SubmitRun,
+    unsaved?: FailedRun,
+  ): SubmitResult | undefined {
+    const existing = this.db
+      .prepare("SELECT * FROM runs WHERE thread_id = ? AND submission_id = ?")
+      .get(threadId, encodeText(submission.submissionId));
+    if (!existing) return;
+    const input = this.input(threadId, existing.input_message_id);
+    const identical =
+      "text" in submission
+        ? existing.retry_run_id === null && submission.text === input.text
+        : submission.retryRunId === existing.retry_run_id;
+    if (!identical) return { status: 409, code: "submission_conflict" };
+    const run = unsaved && unsaved.id === existing.id ? unsaved : runFromRow(this.db, existing);
+    return { status: 200, receipt: { run, input } };
+  }
+
   cancel(threadId: string, runId: string): CancelResult {
     const active = this.active.get(threadId);
     if (active?.run.id === runId && this.isLive(threadId, active)) {
       const frame = this.finishActive(threadId, active, "interrupted");
       if (frame?.event === "run.failed") return { run: frame.data };
-      if (frame === undefined) return { status: 500, code: "internal_error" };
     }
     const exists = this.db
       .prepare("SELECT 1 FROM runs WHERE thread_id = ? AND id = ?")
@@ -331,12 +349,9 @@ export class RunService {
   }
 
   stop(): void {
-    this.stopped = true;
     for (const [threadId, active] of this.active) {
-      if (active.finishing) clearTimeout(active.timer);
-      else this.finishActive(threadId, active, "interrupted");
+      this.finishActive(threadId, active, "interrupted");
     }
-    this.active.clear();
   }
 
   private launch(threadId: string, run: RunningRun, roster: RunRoster): void {
@@ -345,7 +360,6 @@ export class RunService {
       roster,
       controller: new AbortController(),
       elapsedFrom: performance.now(),
-      finishing: false,
       committed: 0,
       draft: null,
       timer: setTimeout(() => this.finishActive(threadId, active, "timeout"), RUN_TIMEOUT_MS),
@@ -377,7 +391,7 @@ export class RunService {
   }
 
   private isLive(threadId: string, active: ActiveRun): boolean {
-    if (active.finishing || this.active.get(threadId) !== active) return false;
+    if (this.active.get(threadId) !== active) return false;
     if (performance.now() - active.elapsedFrom < RUN_TIMEOUT_MS) return true;
     this.finishActive(threadId, active, "timeout");
     return false;
@@ -450,30 +464,32 @@ export class RunService {
 
   private finishActive(threadId: string, active: ActiveRun, failure?: RunFailure) {
     clearTimeout(active.timer);
-    active.finishing = true;
-    const persist = (reason: RunFailure | undefined, retrying: boolean) => {
-      let frame: SseEvent | null | undefined;
+    this.active.delete(threadId);
+    try {
+      return this.finish(threadId, active.run, failure, active.pageChange);
+    } catch {
+      console.error("Unable to persist Run terminal state; recording internal failure");
+      failure = "internal_error";
       try {
-        frame = this.finish(threadId, active.run, reason, active.pageChange);
-        this.active.delete(threadId);
+        // One attempt without the staged Page or original reason, never another model call.
+        return this.finish(threadId, active.run, failure);
       } catch {
-        if (!retrying) console.error("Unable to persist Run terminal state");
-        reason ??= "internal_error";
-        // Keep the durable Run busy until SQLite accepts the terminal write. Only
-        // this write is retried; model work and staged Page changes are never retried.
-        if (!this.stopped) {
-          active.timer = setTimeout(() => persist(reason, true), TERMINAL_WRITE_RETRY_MS);
-          active.timer.unref();
-        }
+        console.error("Run terminal state is unwritable; restart required for this thread");
+        const { activeBotId: _, ...run } = active.run;
+        return this.events.publishUnsavedFailure(threadId, {
+          ...run,
+          status: "failed",
+          endedAt: now(),
+          reason: failure,
+        });
       }
-      if (reason) {
+    } finally {
+      if (failure) {
         active.controller.abort(
-          reason === "timeout" ? new DOMException("Run timed out", "TimeoutError") : undefined,
+          failure === "timeout" ? new DOMException("Run timed out", "TimeoutError") : undefined,
         );
       }
-      return frame;
-    };
-    return persist(failure, false);
+    }
   }
 
   private finish(
