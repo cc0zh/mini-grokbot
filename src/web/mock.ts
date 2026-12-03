@@ -1,6 +1,9 @@
 import {
+  type Bot,
   type BotId,
   type BotOrder,
+  botNameKey,
+  groupSchema,
   httpEndpoints,
   type Page,
   RUN_TIMEOUT_MS,
@@ -9,10 +12,12 @@ import {
   type SubmitRun,
   type SubmittedRun,
   type ThreadSnapshot,
+  threadBotSchema,
   threadSnapshotSchema,
   type UserMessage,
 } from "../contracts.js";
 import { PRESETS } from "../presets.js";
+import { resolveBotOrder } from "../runtime/mentions.js";
 
 export const SAMPLE_TEXT =
   "灰度已覆盖首批客户，回滚演练通过、演练结果已留档。客服已拿到排查清单，更新说明只发首批客户。\n联调：周会记 6 月 16 日，排期写 6 月 17 日，负责人未定。";
@@ -24,18 +29,15 @@ const sampleBlocks = [
   "待确认\n联调负责人尚未指定。",
 ];
 const revisedDate = "已确认\n联调日期：6 月 18 日。";
-const threadId = "demo-weekly";
 const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
 const preset = PRESETS[0];
-const bots = preset.bots.map((bot) => ({ ...bot, mention: `@${bot.name}` }));
-const group = { id: threadId, name: preset.name, botIds: bots.map(({ id }) => id) };
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 const error = (code: string, status: number) => json({ error: { code } }, status);
 
-function withoutRecipients(text: string) {
+function withoutRecipients(text: string, bots: readonly Bot[]) {
   const line = /^([^\r\n]+)\r?\n/.exec(text);
-  if (!line?.[1]?.split(/\s+/).every((word) => bots.some((bot) => bot.mention === word))) {
+  if (!line?.[1]?.split(/\s+/).every((word) => bots.some(({ name }) => `@${name}` === word))) {
     return text;
   }
   return text.slice(line[0].length);
@@ -44,14 +46,14 @@ function withoutRecipients(text: string) {
 type Payload = { [E in SseEvent as E["event"]]: E["data"] };
 type Listener = { send: (frame: string) => void; close: () => void; drop: () => void };
 
-/** Local UI fixture only: the Run clock is independent of individual HTTP streams. */
-export function createMockFetch(scenario: string): typeof fetch {
-  const storageKey = `weekly-workspace.fixture.v1.${scenario}`;
+/** A fixture Run's clock is independent of individual HTTP streams. */
+function createMockThread(scenario: string, threadId: string) {
+  const storageKey = `weekly-workspace.fixture.v2.${scenario}.${threadId}`;
   let snapshot: ThreadSnapshot = {
     thread: { id: threadId, createdAt: now() },
-    name: group.name,
-    memberIds: group.botIds,
-    bots: [...preset.bots],
+    name: preset.name,
+    memberIds: [],
+    bots: [],
     messages: [],
     latestRun: null,
     drafts: [],
@@ -140,11 +142,11 @@ export function createMockFetch(scenario: string): typeof fetch {
     });
   }
 
-  function play(run: RunningRun, input: UserMessage, first: boolean) {
+  function play(run: RunningRun, input: UserMessage, members: readonly Bot[], first: boolean) {
     const [firstBotId] = run.botIds;
     if (!firstBotId) return;
     const mode = first ? scenario : "success";
-    const text = withoutRecipients(input.text);
+    const text = withoutRecipients(input.text, members);
     const sample = text === SAMPLE_TEXT;
     const page = snapshot.page;
     const revision = Boolean(
@@ -270,12 +272,7 @@ export function createMockFetch(scenario: string): typeof fetch {
     }, delay - 500);
   }
 
-  async function submit(request: Request) {
-    const parsed = httpEndpoints.submitRun.request.body.safeParse(
-      await request.json().catch(() => null),
-    );
-    if (!parsed.success) return error("invalid_request", 400);
-    const body = parsed.data;
+  function submit(body: SubmitRun, members: readonly Bot[]) {
     const prior = receipts.get(body.submissionId);
     if (prior)
       return JSON.stringify(body) === JSON.stringify(prior.request)
@@ -292,16 +289,13 @@ export function createMockFetch(scenario: string): typeof fetch {
       if (previous?.author !== "user") return error("internal_error", 500);
       input = previous;
       botIds = latest.botIds;
-    } else {
-      const order = new Set<BotId>();
-      for (const [mention] of body.text.matchAll(/@[\p{L}\p{N}_-]+/gu)) {
-        const bot = bots.find((item) => item.mention === mention);
-        if (!bot) return error("unknown_mention", 422);
-        order.add(bot.id);
+      if (botIds.some((id) => !members.some((bot) => bot.id === id))) {
+        return error("bot_unavailable", 409);
       }
-      const [first, second] = order;
-      if (!first) return error("missing_mention", 422);
-      botIds = second ? [first, second] : [first];
+    } else {
+      const order = resolveBotOrder(body.text, members);
+      if (typeof order === "string") return error(order, 422);
+      botIds = order;
       input = { author: "user", id: uid(), text: body.text, createdAt: now() };
       snapshot.messages.push(input);
     }
@@ -315,8 +309,53 @@ export function createMockFetch(scenario: string): typeof fetch {
     };
     const response = { run, input };
     receipts.set(body.submissionId, { request: body, response });
-    play(run, input, latest === null);
+    play(run, input, members, latest === null);
     return json(response, 202);
+  }
+
+  return { getSnapshot: () => snapshot, submit, subscribe };
+}
+
+/** Mock CRUD uses the same schemas, routes and mention rules as the HTTP service. */
+export function createMockFetch(scenario: string): typeof fetch {
+  const storageKey = `weekly-workspace.roster.v2.${scenario}`;
+  const {
+    workspace,
+    thread,
+    submitRun,
+    events,
+    createBot,
+    updateBot,
+    deleteBot,
+    createGroup,
+    updateGroup,
+  } = httpEndpoints;
+  let bots = threadBotSchema.array().parse(preset.bots);
+  let groups = groupSchema
+    .array()
+    .parse([{ id: preset.id, name: preset.name, botIds: bots.map(({ id }) => id) }]);
+  const threads = new Map<string, ReturnType<typeof createMockThread>>();
+
+  function loadRoster() {
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (!saved) return;
+      const stored = JSON.parse(saved);
+      const nextGroups = groupSchema.array().min(1).parse(stored.groups);
+      const nextBots = threadBotSchema.array().parse(stored.bots);
+      groups = nextGroups;
+      bots = nextBots;
+    } catch {
+      // Unavailable storage does not prevent the in-memory demo.
+    }
+  }
+
+  function saveRoster() {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({ groups, bots }));
+    } catch {
+      // Unavailable storage does not prevent the in-memory demo.
+    }
   }
 
   return async (input, init) => {
@@ -324,13 +363,119 @@ export function createMockFetch(scenario: string): typeof fetch {
     const request = new Request(target, init);
     request.signal.throwIfAborted();
     const path = new URL(request.url).pathname;
-    const matches = (endpoint: { method: string; path: string }) =>
-      request.method === endpoint.method && path === endpoint.path.replace(":threadId", threadId);
-    if (matches(httpEndpoints.workspace))
-      return json({ defaultThreadId: threadId, bots, groups: [group] });
-    if (matches(httpEndpoints.thread)) return json(snapshot);
-    if (matches(httpEndpoints.submitRun)) return submit(request);
-    if (matches(httpEndpoints.events)) return subscribe(request);
+    const body: unknown = request.body ? await request.json().catch(() => null) : null;
+    loadRoster();
+    const matches = (endpoint: { method: string; path: string }, params?: Record<string, string>) =>
+      request.method === endpoint.method &&
+      path ===
+        endpoint.path.replace(/:(\w+)/g, (_, key) => encodeURIComponent(params?.[key] ?? ""));
+    const entityId = decodeURIComponent(path.split("/")[4] ?? "");
+    const available = bots.flatMap(({ removed, ...bot }) => (removed ? [] : [bot]));
+    const isAvailable = (id: string) => available.some((bot) => bot.id === id);
+    const nameTaken = (name: string, except?: string) =>
+      available.some((bot) => bot.id !== except && botNameKey(bot.name) === botNameKey(name));
+
+    if (matches(workspace)) {
+      return json(
+        workspace.json[200].parse({
+          defaultThreadId: preset.id,
+          bots: available.map((bot) => ({ ...bot, mention: `@${bot.name}` })),
+          groups,
+        }),
+      );
+    }
+    if (matches(createBot)) {
+      const parsed = createBot.request.body.safeParse(body);
+      if (!parsed.success) return error("invalid_request", 400);
+      if (nameTaken(parsed.data.name)) return error("bot_name_taken", 409);
+      const bot = createBot.json[201].parse({ ...parsed.data, id: uid() });
+      bots.push(bot);
+      saveRoster();
+      return json(bot, 201);
+    }
+    if (matches(updateBot, { botId: entityId })) {
+      const parsed = updateBot.request.body.safeParse(body);
+      if (!parsed.success) return error("invalid_request", 400);
+      const existing = available.find(({ id }) => id === entityId);
+      if (!existing) return error("bot_not_found", 404);
+      const bot = updateBot.json[200].parse({ ...existing, ...parsed.data });
+      if (nameTaken(bot.name, entityId)) return error("bot_name_taken", 409);
+      bots = bots.map((item) => (item.id === entityId ? bot : item));
+      saveRoster();
+      return json(bot);
+    }
+    if (matches(deleteBot, { botId: entityId })) {
+      if (!isAvailable(entityId)) return error("bot_not_found", 404);
+      for (const item of threads.values()) {
+        const run = item.getSnapshot().latestRun;
+        if (run?.status === "running" && run.botIds.includes(entityId))
+          return error("bot_busy", 409);
+      }
+      bots = bots.map((bot) => (bot.id === entityId ? { ...bot, removed: true } : bot));
+      groups = groups.map((group) => ({
+        ...group,
+        botIds: group.botIds.filter((id) => id !== entityId),
+      }));
+      saveRoster();
+      return json(deleteBot.json[200].parse({ id: entityId }));
+    }
+    if (matches(createGroup)) {
+      const parsed = createGroup.request.body.safeParse(body);
+      if (!parsed.success) return error("invalid_request", 400);
+      if (!parsed.data.botIds.every(isAvailable)) return error("bot_unavailable", 409);
+      const group = createGroup.json[201].parse({ ...parsed.data, id: uid() });
+      groups.push(group);
+      saveRoster();
+      return json(group, 201);
+    }
+    const group = groups.find(({ id }) => id === entityId);
+    if (matches(updateGroup, { groupId: entityId })) {
+      const parsed = updateGroup.request.body.safeParse(body);
+      if (!parsed.success) return error("invalid_request", 400);
+      if (!group) return error("group_not_found", 404);
+      if (
+        parsed.data.botIds &&
+        threads.get(group.id)?.getSnapshot().latestRun?.status === "running"
+      ) {
+        return error("thread_busy", 409);
+      }
+      if (parsed.data.botIds && !parsed.data.botIds.every(isAvailable))
+        return error("bot_unavailable", 409);
+      const updated = updateGroup.json[200].parse({ ...group, ...parsed.data });
+      groups = groups.map((item) => (item.id === group.id ? updated : item));
+      saveRoster();
+      return json(updated);
+    }
+    if (!group) return error("thread_not_found", 404);
+    let state = threads.get(group.id);
+    if (!state) {
+      state = createMockThread(scenario, group.id);
+      threads.set(group.id, state);
+    }
+    const members = group.botIds.flatMap((id) => available.filter((bot) => bot.id === id));
+    const params = { threadId: group.id };
+    if (matches(thread, params)) {
+      const snapshot = state.getSnapshot();
+      const authors = new Set(
+        snapshot.messages.flatMap((message) => (message.author === "bot" ? [message.botId] : [])),
+      );
+      return json(
+        thread.json[200].parse({
+          ...snapshot,
+          name: group.name,
+          memberIds: group.botIds,
+          bots: [
+            ...members,
+            ...bots.filter((bot) => authors.has(bot.id) && !group.botIds.includes(bot.id)),
+          ],
+        }),
+      );
+    }
+    if (matches(submitRun, params)) {
+      const parsed = submitRun.request.body.safeParse(body);
+      return parsed.success ? state.submit(parsed.data, members) : error("invalid_request", 400);
+    }
+    if (matches(events, params)) return state.subscribe(request);
     return error("thread_not_found", 404);
   };
 }

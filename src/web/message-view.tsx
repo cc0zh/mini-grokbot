@@ -1,21 +1,23 @@
 // Adapted from elie222/rakazo@903a9e3 apps/web/src/pages/shell/chat/message-view.tsx
 // (Apache-2.0). Port its user/bot bubble and named-author branches for the
 // local text-only transcript. Omit action rails, cards and external links.
-import { memo } from "react";
-import type { Bot } from "../contracts.js";
-import { BotAvatar } from "./bot-avatar.js";
+import { type CSSProperties, memo } from "react";
+import type { BotId, ThreadBot } from "../contracts.js";
+import { BotAvatar, botColor } from "./bot-avatar.js";
 import { ChatMarkdown } from "./chat-markdown.js";
 
 export const MessageView = memo(function MessageView({
   text,
+  botId,
   bot,
   streaming = false,
 }: {
   text: string;
-  bot?: Bot | undefined;
+  botId?: BotId | undefined;
+  bot?: ThreadBot | undefined;
   streaming?: boolean;
 }) {
-  if (!bot) {
+  if (!botId) {
     return (
       <li className="flex min-w-0 justify-end" data-author="user">
         <div
@@ -30,14 +32,19 @@ export const MessageView = memo(function MessageView({
   }
 
   return (
-    <li className="min-w-0" data-author={bot.id} data-streaming={streaming || undefined}>
+    <li className="min-w-0" data-author={botId} data-streaming={streaming || undefined}>
       <div
-        className="mb-1.5 flex items-center gap-2 text-body-sm font-semibold tracking-tight"
-        data-persona={bot.id}
+        className="bot-byline mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-body-sm font-semibold tracking-tight"
+        style={bot ? ({ "--bot-color": botColor[bot.color] } as CSSProperties) : undefined}
         dir="auto"
       >
-        <BotAvatar id={bot.id} />
-        {bot.name}
+        {bot ? <BotAvatar bot={bot} /> : null}
+        <span className="min-w-0 wrap-anywhere">{bot?.name ?? "群组 Bot"}</span>
+        {bot?.removed ? (
+          <span className="rounded-full bg-muted px-2 py-0.5 text-caption font-normal text-muted-foreground">
+            已移除
+          </span>
+        ) : null}
       </div>
       <div className="flex min-w-0 justify-start">
         <div

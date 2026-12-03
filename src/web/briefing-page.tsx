@@ -211,8 +211,16 @@ const PLACEHOLDERS = [
   ["待确认", "还缺的信息和冲突日期另列。"],
 ] as const;
 
-export function BriefingPage({ page, onClose }: { page: Page | null; onClose: () => void }) {
-  const title = "本周简报";
+export function BriefingPage({
+  page,
+  groupName,
+  onClose,
+}: {
+  page: Page | null;
+  groupName?: string | undefined;
+  onClose: () => void;
+}) {
+  const title = groupName ? `${groupName} · 简报` : "本周简报";
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-hidden bg-card text-foreground">
       <header className="relative flex h-14 shrink-0 items-center justify-center px-[100px]">
@@ -273,7 +281,9 @@ export function BriefingPage({ page, onClose }: { page: Page | null; onClose: ()
               ))}
           {page ? (
             <p className="m-0 border-t border-border pt-4 text-body-sm text-muted-foreground">
-              在对话中告诉简报整理，只改你指定的内容。
+              {groupName
+                ? "在对话中用 @ 指定要修改简报的 Bot。"
+                : "在对话中告诉简报整理，只改你指定的内容。"}
             </p>
           ) : null}
         </article>
