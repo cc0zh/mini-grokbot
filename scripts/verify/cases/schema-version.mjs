@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+const root = new URL("../../../", import.meta.url);
+
+// Child process: the real built service, production relay and Hono node server; no stubs.
+const harness = `
+import { serve } from ${JSON.stringify(import.meta.resolve("@hono/node-server"))};
+import { createRelay } from ${JSON.stringify(new URL("dist/runtime/relay.js", root).href)};
+import { createService } from ${JSON.stringify(new URL("dist/service/index.js", root).href)};
+const service = createService({
+  dbPath: process.env.CASE_DB_PATH,
+  accessToken: process.env.CASE_ACCESS_TOKEN,
+  relay: createRelay(),
+});
+const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 }, (info) => {
+  process.stdout.write(JSON.stringify({ port: info.port }) + "\\n");
+  // Unexpectedly reaching readiness is a successful exit, which the case must reject.
+  server.close(() => service.close());
+});
+`;
+
+const sha256 = async (path) =>
+  createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
+
+async function runChild(dbPath) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", harness], {
+    cwd: fileURLToPath(root),
+    env: {
+      ...process.env,
+      AI_MODE: "mock",
+      CASE_DB_PATH: dbPath,
+      CASE_ACCESS_TOKEN: "schema-version-fixture-credential",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = once(child, "close");
+  let timer;
+  try {
+    const [code, signal] = await Promise.race([
+      exited,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("service did not exit within 15 s")), 15_000);
+      }),
+    ]);
+    return { code, signal, stdout, stderr };
+  } catch (error) {
+    child.kill("SIGKILL");
+    await exited;
+    throw new Error(`${error.message}; stdout: ${stdout}; stderr: ${stderr}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export default async function verifySchemaVersion() {
+  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schema-"));
+  const dbPath = join(dir, "legacy.sqlite");
+  try {
+    const fixture = new DatabaseSync(dbPath);
+    try {
+      fixture.exec(`
+        CREATE TABLE legacy_notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL) STRICT;
+        INSERT INTO legacy_notes (text) VALUES ('旧版记录 📌');
+        PRAGMA user_version = 1;
+      `);
+      assert.equal(fixture.prepare("PRAGMA user_version").get().user_version, 1);
+    } finally {
+      fixture.close();
+    }
+    const before = await sha256(dbPath);
+    const result = await runChild(dbPath);
+    const after = await sha256(dbPath);
+    assert.equal(result.signal, null, `service exits by itself, not by signal: ${result.stderr}`);
+    assert.notEqual(result.code, 0, "incompatible DB version must exit nonzero");
+    assert.equal(result.stdout, "", "service must not report listening");
+    assert(
+      result.stderr.includes("删除数据库文件"),
+      `stderr names the remedy (删除数据库文件); got: ${result.stderr}`,
+    );
+    assert.equal(after, before, "DB file bytes unchanged");
+    const check = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 1);
+    } finally {
+      check.close();
+    }
+    console.log(
+      `schema-version expected/got: exit nonzero/${result.code}; stderr has 删除数据库文件 true/${result.stderr.includes("删除数据库文件")}; sha256 ${before.slice(0, 12)}/${after.slice(0, 12)}`,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
