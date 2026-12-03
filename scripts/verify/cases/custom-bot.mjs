@@ -19,7 +19,7 @@ export default async function verifyCustomBot() {
     service = createService({
       dbPath: join(dir, "db.sqlite"),
       accessToken: token,
-      relay: createRelay(),
+      relay: await createRelay(),
     });
     server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
     await once(server, "listening", { signal: AbortSignal.timeout(5_000) });

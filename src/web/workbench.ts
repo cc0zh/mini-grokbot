@@ -221,7 +221,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       notice.detail =
         run.reason === "timeout"
           ? "等了 90 秒，接力还没结束。材料已保留。"
-          : "接力提前停下了。材料已保留。";
+          : run.reason === "context_overflow"
+            ? "这个对话太长了，装不下这次请求。材料已保留。"
+            : "接力提前停下了。材料已保留。";
       notice.style = "failed";
       const runId = run.id;
       if (run.botIds.every((id) => availableIds.includes(id))) {

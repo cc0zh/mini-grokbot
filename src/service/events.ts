@@ -1,13 +1,15 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type SseEvent, type SseEventName, sseEvents } from "../contracts.js";
+import { type FailedRun, type SseEvent, type SseEventName, sseEvents } from "../contracts.js";
 
 const KEEPALIVE_MS = 15_000;
+type RunFailedFrame = Extract<SseEvent, { event: "run.failed" }>;
 
 interface Feed {
   events: SseEvent[];
   completedEvents: number;
   discardedThrough: number;
   listeners: Set<() => void>;
+  unsavedFailure?: RunFailedFrame;
 }
 
 export class ThreadEvents {
@@ -16,11 +18,32 @@ export class ThreadEvents {
   constructor(private readonly db: DatabaseSync) {}
 
   cursor(threadId: string): number {
+    const unsaved = this.unsavedFailure(threadId);
+    if (unsaved) return unsaved.id;
     return Number(
       this.db
         .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM thread_events WHERE thread_id = ?")
         .get(threadId)?.seq,
     );
+  }
+
+  unsavedFailure(threadId: string): RunFailedFrame | undefined {
+    return this.feeds.get(threadId)?.unsavedFailure;
+  }
+
+  // Only used after both terminal transactions fail. The admitted Run already has a feed.
+  publishUnsavedFailure(threadId: string, run: FailedRun): RunFailedFrame {
+    const feed = this.feed(threadId);
+    const last = feed.events.at(-1);
+    if (!last) throw new Error("Admitted Run has no published event");
+    const frame: RunFailedFrame = {
+      id: last.id + 1,
+      event: "run.failed",
+      data: sseEvents["run.failed"].parse(run),
+    };
+    feed.unsavedFailure = frame;
+    this.publish(threadId, frame);
+    return frame;
   }
 
   // Record the high-water mark with the mutation. Only the latest envelope survives on disk;

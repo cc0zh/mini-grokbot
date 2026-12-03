@@ -207,7 +207,7 @@ export default async function verifyRelay() {
     service = createService({
       dbPath: join(dir, "relay.sqlite"),
       accessToken,
-      relay: createRelay({ mockScript: relayScript }),
+      relay: await createRelay({ mockScript: relayScript }),
     });
     server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
     await once(server, "listening", { signal: AbortSignal.timeout(5_000) });

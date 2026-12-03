@@ -5,22 +5,24 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../../", import.meta.url);
 
-export async function startChild(dbPath, accessToken, isolatedAiEnv) {
-  // New live fixtures must not load developer credentials, SDK settings or .env.
-  const inherited = isolatedAiEnv
+export async function startChild(dbPath, accessToken, isolatedModelEnv) {
+  // Explicit model fixtures supply AI_MODE and OPENAI_* independently of local SDK settings or .env.
+  const inherited = isolatedModelEnv
     ? Object.fromEntries(
         Object.entries(process.env).filter(([key]) =>
           /^(systemroot|windir|path|tmp|temp|tmpdir)$/i.test(key),
         ),
       )
     : process.env;
-  const args = isolatedAiEnv ? ["dist/server.js"] : ["--env-file-if-exists=.env", "dist/server.js"];
+  const args = isolatedModelEnv
+    ? ["dist/server.js"]
+    : ["--env-file-if-exists=.env", "dist/server.js"];
   const child = spawn(process.execPath, args, {
     cwd: fileURLToPath(root),
     env: {
       ...inherited,
       AI_MODE: "mock",
-      ...isolatedAiEnv,
+      ...isolatedModelEnv,
       PORT: "0",
       DB_PATH: dbPath,
       ACCESS_TOKEN: accessToken,
@@ -68,7 +70,7 @@ export async function startChild(dbPath, accessToken, isolatedAiEnv) {
       child.once("error", fail);
     });
     assert(Number.isSafeInteger(port) && port > 0, "child reports a loopback port");
-    return { child, origin: `http://127.0.0.1:${port}` };
+    return { child, origin: `http://127.0.0.1:${port}`, stderr: () => stderr };
   } catch (error) {
     await stopChild(child);
     throw error;

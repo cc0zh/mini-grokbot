@@ -26,7 +26,7 @@ export default async function verifyBotDelete() {
     service = createService({
       dbPath,
       accessToken: token,
-      relay: createRelay({
+      relay: await createRelay({
         mockScript: (id) => [
           async () => {
             if (id === firstId) {

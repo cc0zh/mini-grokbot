@@ -43,7 +43,13 @@ export const botMessageSchema = z.strictObject({
 });
 export const messageSchema = z.discriminatedUnion("author", [userMessageSchema, botMessageSchema]);
 
-export const runFailureSchema = z.enum(["timeout", "model_error", "interrupted", "internal_error"]);
+export const runFailureSchema = z.enum([
+  "timeout",
+  "model_error",
+  "interrupted",
+  "internal_error",
+  "context_overflow",
+]);
 export const runStatusSchema = z.enum(["running", "completed", "failed"]);
 const runFields = {
   id,

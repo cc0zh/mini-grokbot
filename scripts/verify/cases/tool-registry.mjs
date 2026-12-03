@@ -18,7 +18,7 @@ export default async function verifyToolRegistry() {
     let chiefResult;
     let replacement;
     await api.startRelay(
-      createRelay({
+      await createRelay({
         mockScript: (botId) => [
           ({ messages }) => {
             advertised.set(

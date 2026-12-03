@@ -11,6 +11,7 @@ export async function withT2Service(verify) {
   const { createService } = await import("../../dist/service/index.js");
   const { sseEvents } = await import("../../dist/contracts.js");
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-t2-"));
+  const dbPath = join(dir, "t2.sqlite");
   const token = "local-T2-fixture-credential";
   let service;
   let server;
@@ -34,7 +35,7 @@ export async function withT2Service(verify) {
   async function startRelay(relay) {
     assert.equal(service, undefined, "close the previous service before starting another");
     service = createService({
-      dbPath: join(dir, "t2.sqlite"),
+      dbPath,
       accessToken: token,
       relay,
     });
@@ -92,6 +93,7 @@ export async function withT2Service(verify) {
 
   try {
     await verify({
+      dbPath,
       start,
       startRelay,
       stop,
