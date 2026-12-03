@@ -11,7 +11,9 @@
   "scripts": {
     "lint": "node node_modules/@biomejs/biome/bin/biome check .",
     "typecheck": "tsc --noEmit",
-    "build": "tsc",
+    "build": "tsc && vite build",
+    "dev": "vite",
+    "preview": "vite preview",
     "pretest": "pnpm run build",
     "test": "node scripts/verify-bot-team.mjs"
   },
@@ -20,11 +22,22 @@
     "@earendil-works/pi-ai": "1.7.0",
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.23",
+    "lucide-react": "^1.86.0",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-markdown": "10",
+    "remark-breaks": "4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
+    "@tailwindcss/vite": "^4",
     "@types/node": "^22.19.0",
-    "typescript": "5.9.3"
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^6",
+    "tailwindcss": "^4",
+    "typescript": "5.9.3",
+    "vite": "^8"
   }
 }

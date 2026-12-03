@@ -1,6 +1,9 @@
 Mini-Grokbot
 
 Upstream reference: elie222/rakazo at 903a9e3 (Apache-2.0).
+The web workbench adapts components from Rakazo's apps/web and its
+ui-web, ui-tokens, chat-ui, core avatar and page-kit packages. The origins
+of the adapted source are marked in the relevant files.
 The following upstream notice is preserved for its applicable components;
 it does not imply those components are included here.
 

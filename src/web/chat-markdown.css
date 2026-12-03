@@ -1,0 +1,134 @@
+/* Adapted from elie222/rakazo@903a9e3 packages/chat-ui/src/markdown.web.css (Apache-2.0).
+   Keep prose, lists, quotes and the streaming caret; omit interactive markdown widgets. */
+.rk-chat-markdown {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Semibold, not bold: the system font's 700 reads heavy and smudged beside 420 body text. */
+.rk-chat-markdown strong,
+.rk-chat-markdown b {
+  font-weight: 600;
+}
+
+.rk-chat-markdown > :first-child,
+.rk-chat-markdown > :first-child > :first-child {
+  margin-top: 0;
+}
+
+.rk-chat-markdown > :last-child,
+.rk-chat-markdown > :last-child > :last-child {
+  margin-bottom: 0;
+}
+
+.rk-chat-markdown p,
+.rk-chat-markdown blockquote,
+.rk-chat-markdown pre,
+.rk-chat-markdown table,
+.rk-chat-markdown ul,
+.rk-chat-markdown ol {
+  margin: 0.65em 0;
+}
+
+.rk-chat-markdown h1,
+.rk-chat-markdown h2,
+.rk-chat-markdown h3,
+.rk-chat-markdown h4,
+.rk-chat-markdown h5,
+.rk-chat-markdown h6 {
+  margin: 0.9em 0 0.35em;
+  color: var(--foreground);
+  font-weight: 650;
+  line-height: 1.25;
+}
+
+.rk-chat-markdown h1 {
+  font-size: 1.35em;
+}
+
+.rk-chat-markdown h2 {
+  font-size: 1.2em;
+}
+
+.rk-chat-markdown h3,
+.rk-chat-markdown h4,
+.rk-chat-markdown h5,
+.rk-chat-markdown h6 {
+  font-size: 1.05em;
+}
+
+.rk-chat-markdown ul,
+.rk-chat-markdown ol {
+  padding-left: 1.45em;
+}
+
+.rk-chat-markdown ul {
+  list-style: disc;
+}
+
+.rk-chat-markdown ol {
+  list-style: decimal;
+}
+
+.rk-chat-markdown li::marker {
+  color: var(--faint-foreground);
+}
+
+.rk-chat-markdown li + li {
+  margin-top: 0.25em;
+}
+
+.rk-chat-markdown li > p {
+  margin: 0.2em 0;
+}
+
+.rk-chat-markdown blockquote {
+  border-left: 3px solid var(--faint-foreground);
+  padding-left: 0.85em;
+  color: var(--muted-foreground);
+}
+
+.rk-chat-markdown code {
+  border: 1px solid var(--border);
+  border-radius: 0.35em;
+  background: var(--secondary);
+  color: var(--foreground);
+  padding: 0.08em 0.32em;
+  font-family: var(--font-mono);
+  font-size: var(--text-body-sm);
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.rk-chat-markdown pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rk-chat-markdown-streaming {
+  position: relative;
+  padding-right: 0.8em;
+}
+
+.rk-chat-markdown-cursor {
+  position: absolute;
+  right: 0;
+  bottom: 0.24em;
+  width: 0.16em;
+  height: 1em;
+  border-radius: 999px;
+  background: var(--muted-foreground);
+  animation: rkMarkdownCursor 1s steps(2, jump-none) infinite;
+}
+
+@keyframes rkMarkdownCursor {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rk-chat-markdown-cursor {
+    animation: none;
+  }
+}
