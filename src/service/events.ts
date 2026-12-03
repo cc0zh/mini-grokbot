@@ -5,6 +5,8 @@ const KEEPALIVE_MS = 15_000;
 
 interface Feed {
   events: SseEvent[];
+  completedEvents: number;
+  discardedThrough: number;
   listeners: Set<() => void>;
 }
 
@@ -48,6 +50,16 @@ export class ThreadEvents {
   publish(threadId: string, event: SseEvent): void {
     const feed = this.feed(threadId);
     feed.events.push(event);
+    if (event.event === "run.completed" || event.event === "run.failed") {
+      // Keep the active Run and one terminal Run per thread: a Run can finish
+      // between reading a snapshot (or receiving 202) and opening its stream.
+      const previousTerminal = feed.events[feed.completedEvents - 1];
+      if (previousTerminal) {
+        feed.discardedThrough = previousTerminal.id;
+        feed.events = feed.events.slice(feed.completedEvents);
+      }
+      feed.completedEvents = feed.events.length;
+    }
     for (const wake of feed.listeners) wake();
   }
 
@@ -56,7 +68,9 @@ export class ThreadEvents {
   // Changes: single-process feed and abortable waits; no database replay or external fanout.
   async *follow(threadId: string, cursor: number, signal: AbortSignal) {
     const feed = this.feed(threadId);
-    while (!signal.aborted) {
+    // If a subscriber falls behind the retained window, end the connection so it
+    // can resume from a fresh snapshot instead of silently skipping any frames.
+    while (!signal.aborted && cursor >= feed.discardedThrough) {
       const first = feed.events[0];
       const next = first ? feed.events[Math.max(0, cursor - first.id + 1)] : undefined;
       if (next) {
@@ -86,7 +100,7 @@ export class ThreadEvents {
   private feed(threadId: string): Feed {
     let feed = this.feeds.get(threadId);
     if (!feed) {
-      feed = { events: [], listeners: new Set() };
+      feed = { events: [], completedEvents: 0, discardedThrough: 0, listeners: new Set() };
       this.feeds.set(threadId, feed);
     }
     return feed;
