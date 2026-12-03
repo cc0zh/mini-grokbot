@@ -18,9 +18,8 @@ import {
 } from "../contracts.js";
 import { PRESETS } from "../presets.js";
 import { resolveBotOrder } from "../runtime/mentions.js";
+import { SAMPLE_TEXT } from "./example.js";
 
-export const SAMPLE_TEXT =
-  "灰度已覆盖首批客户，回滚演练通过、演练结果已留档。客服已拿到排查清单，更新说明只发首批客户。\n联调：周会记 6 月 16 日，排期写 6 月 17 日，负责人未定。";
 export const REVISION_TEXT = "只把联调日期改为 6 月 18 日。";
 
 const sampleBlocks = [
@@ -376,13 +375,7 @@ export function createMockFetch(scenario: string): typeof fetch {
       available.some((bot) => bot.id !== except && botNameKey(bot.name) === botNameKey(name));
 
     if (matches(workspace)) {
-      return json(
-        workspace.json[200].parse({
-          defaultThreadId: preset.id,
-          bots: available.map((bot) => ({ ...bot, mention: `@${bot.name}` })),
-          groups,
-        }),
-      );
+      return json(workspace.json[200].parse({ bots: available, groups }));
     }
     if (matches(createBot)) {
       const parsed = createBot.request.body.safeParse(body);

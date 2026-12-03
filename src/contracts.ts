@@ -110,14 +110,7 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
 ]);
 
 export const workspaceSchema = z.strictObject({
-  /** @deprecated Use groups[0].id. Retained for existing workspace consumers until P3. */
-  defaultThreadId: id,
-  bots: z.array(
-    botSchema.extend({
-      /** @deprecated Derive from name as `@${name}`. Retained until P3. */
-      mention: z.string().startsWith("@").min(2),
-    }),
-  ),
+  bots: z.array(botSchema),
   groups: z.array(groupSchema),
 });
 export const threadSnapshotSchema = z.strictObject({

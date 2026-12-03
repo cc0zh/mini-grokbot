@@ -56,7 +56,7 @@ export default async function verifyBotName() {
     const unchanged = (await expectT2Json(await request("/workspace", "GET"), 200)).bots;
     assert.deepEqual(
       unchanged.find(({ id }) => id === second.id),
-      { ...second, mention: "@Second" },
+      second,
     );
     const edited = await expectT2Json(
       await patch(ann.id, { name: "ANN", color: "teal", instructions: "修订后 📌" }),
@@ -67,7 +67,7 @@ export default async function verifyBotName() {
       (await expectT2Json(await request("/workspace", "GET"), 200)).bots.find(
         ({ id }) => id === ann.id,
       ),
-      { ...edited, mention: "@ANN" },
+      edited,
     );
     assert.deepEqual(await expectT2Json(await remove(ann.id), 200), { id: ann.id });
     await expectT2Json(await patch(ann.id, { name: "Fresh" }), 404, "bot_not_found");

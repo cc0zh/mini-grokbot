@@ -9,7 +9,7 @@ import {
 import { resolveBotOrder } from "../runtime/mentions.js";
 import { ApiError, type createApi } from "./api.js";
 import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js";
-import { SAMPLE_TEXT } from "./mock.js";
+import { SAMPLE_TEXT } from "./example.js";
 
 const backoff = [1200, 2000, 3200, 5000];
 const busyNote = "这条线程已有新进度，正在核对。";
@@ -440,6 +440,11 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
 
   return {
     open,
+    close() {
+      navigation += 1;
+      current?.controller.abort();
+      current = undefined;
+    },
     select,
     getSnapshot: () => view,
     subscribe: (listener: () => void) => {

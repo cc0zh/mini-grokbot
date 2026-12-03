@@ -152,18 +152,13 @@ export class RunService {
           name: String(row.name),
           botIds: this.memberIds(String(row.id)),
         }));
-      const first = groups[0];
-      if (!first) throw new Error("Workspace has no default group");
       const bots = this.db
         .prepare(
           "SELECT id, name, color, instructions FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
         )
         .all()
-        .map((row) => {
-          const bot = botSchema.parse(row);
-          return { ...bot, mention: `@${bot.name}` };
-        });
-      return { defaultThreadId: first.id, groups, bots };
+        .map((row) => botSchema.parse(row));
+      return { groups, bots };
     }, "BEGIN");
   }
 

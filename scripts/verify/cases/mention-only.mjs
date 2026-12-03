@@ -40,8 +40,8 @@ export default async function verifyMentionOnly() {
 
     const selected = await makeBot("记录员");
     const outsider = await makeBot("非成员");
-    const { defaultThreadId, groups } = await expectT2Json(await request("/workspace"), 200);
-    const preset = groups.find(({ id }) => id === defaultThreadId);
+    const { groups } = await expectT2Json(await request("/workspace"), 200);
+    const [preset] = groups;
     const botIds = [preset.botIds[1], selected.id, preset.botIds[0]];
     const name = "讨论组 📌";
     const create = (ids) => request("/groups", { method: "POST", body: { name, botIds: ids } });
@@ -62,7 +62,7 @@ export default async function verifyMentionOnly() {
     assert.deepEqual((await expectT2Json(await request("/workspace"), 200)).groups, groups);
 
     const group = await expectT2Json(await create(botIds), 201);
-    assert.notEqual(group.id, defaultThreadId);
+    assert.notEqual(group.id, preset.id);
     assert.deepEqual(group, { id: group.id, name, botIds });
     await expectT2Json(
       await request("/groups/missing-group-id", { method: "PATCH", body: { name } }),

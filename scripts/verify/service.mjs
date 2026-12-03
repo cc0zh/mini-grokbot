@@ -37,9 +37,10 @@ export async function withT2Service(verify) {
     server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
     await once(server, "listening", { signal: AbortSignal.timeout(5_000) });
     base = `http://127.0.0.1:${server.address().port}`;
-    const { defaultThreadId } = await expectT2Json(await request("/api/v1/workspace"), 200);
-    if (thread) assert.equal(thread, `/api/v1/threads/${defaultThreadId}`, "stable default thread");
-    thread = `/api/v1/threads/${defaultThreadId}`;
+    const { groups } = await expectT2Json(await request("/api/v1/workspace"), 200);
+    const nextThread = `/api/v1/threads/${encodeURIComponent(groups[0].id)}`;
+    if (thread) assert.equal(thread, nextThread, "stable default thread");
+    thread = nextThread;
   }
 
   async function stop() {
@@ -90,6 +91,7 @@ export async function withT2Service(verify) {
       start,
       stop,
       openEvents,
+      request,
       read: (credential = token) => request(thread, {}, credential),
       snapshot: async () => expectT2Json(await request(thread), 200),
       submit: (body) =>
