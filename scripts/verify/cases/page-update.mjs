@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { resolveBotOrder } from "../../../dist/runtime/mentions.js";
 import { expectT2Json, finishT2Run, waitForT2Fixture, withT2Service } from "../service.mjs";
 
 export default async function verifyT2PageUpdate() {
@@ -9,12 +10,14 @@ export default async function verifyT2PageUpdate() {
     const failRun = Promise.withResolvers();
     let change = { operation: "create", blocks };
     let fail = false;
-    await api.start(
-      async ({ startBot, signal }) => {
-        const chief = startBot("chief-of-staff");
-        const firstWrite = chief.writePage(change);
-        chief.appendText(JSON.stringify(firstWrite));
-        chief.commitMessage();
+    let writerId;
+    await api.startRelay({
+      resolveBotOrder,
+      async execute({ startBot, signal }) {
+        const writer = startBot(writerId);
+        const firstWrite = writer.writePage(change);
+        writer.appendText(JSON.stringify(firstWrite));
+        writer.commitMessage();
         const analyst = startBot("briefing-analyst");
         const result = analyst.writePage(change);
         analyst.appendText(JSON.stringify(result));
@@ -25,13 +28,31 @@ export default async function verifyT2PageUpdate() {
         }
         analyst.commitMessage();
       },
-      ["chief-of-staff", "briefing-analyst"],
+    });
+    const { groups } = await expectT2Json(await api.request("/api/v1/workspace"), 200);
+    const headers = { "Content-Type": "application/json" };
+    const writer = await expectT2Json(
+      await api.request("/api/v1/bots", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name: "简报作者", color: "blue", instructions: "" }),
+      }),
+      201,
+    );
+    writerId = writer.id;
+    await expectT2Json(
+      await api.request(`/api/v1/groups/${groups[0].id}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ botIds: [writerId, "briefing-analyst"] }),
+      }),
+      200,
     );
 
     async function submitPage(id) {
       const { eventCursor } = await api.snapshot();
       const { run } = await expectT2Json(
-        await api.submit({ submissionId: id, text: `@统筹 @简报整理 ${id}` }),
+        await api.submit({ submissionId: id, text: `@简报作者 @简报整理 ${id}` }),
         202,
       );
       return { cursor: eventCursor, runId: run.id };
@@ -46,7 +67,7 @@ export default async function verifyT2PageUpdate() {
       assert.deepEqual(
         writes,
         [
-          { botId: "chief-of-staff", result },
+          { botId: writerId, result },
           {
             botId: "briefing-analyst",
             result: result.accepted ? { accepted: false, code: "change_already_staged" } : result,
@@ -74,7 +95,11 @@ export default async function verifyT2PageUpdate() {
       text: revised,
     };
     const second = await complete("update", { accepted: true });
-    assert.deepEqual(second, (await api.snapshot()).page, "chief-of-staff's update is persisted");
+    assert.deepEqual(
+      second,
+      (await api.snapshot()).page,
+      "the custom writer's update is persisted",
+    );
     assert.equal(second.id, first.id);
     assert.deepEqual(
       second.blocks.map(({ id }) => id),

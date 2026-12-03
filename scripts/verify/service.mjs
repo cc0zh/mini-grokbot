@@ -27,12 +27,16 @@ export async function withT2Service(verify) {
     });
   }
 
-  async function start(execute, botIds = ["briefing-analyst"]) {
+  function start(execute, botIds = ["briefing-analyst"]) {
+    return startRelay({ resolveBotOrder: () => botIds, execute });
+  }
+
+  async function startRelay(relay) {
     assert.equal(service, undefined, "close the previous service before starting another");
     service = createService({
       dbPath: join(dir, "t2.sqlite"),
       accessToken: token,
-      relay: { resolveBotOrder: () => botIds, execute },
+      relay,
     });
     server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
     await once(server, "listening", { signal: AbortSignal.timeout(5_000) });
@@ -89,6 +93,7 @@ export async function withT2Service(verify) {
   try {
     await verify({
       start,
+      startRelay,
       stop,
       openEvents,
       request,
