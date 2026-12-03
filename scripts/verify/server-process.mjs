@@ -5,10 +5,26 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../../", import.meta.url);
 
-export async function startChild(dbPath, accessToken) {
-  const child = spawn(process.execPath, ["--env-file-if-exists=.env", "dist/server.js"], {
+export async function startChild(dbPath, accessToken, isolatedAiEnv) {
+  // New live fixtures must not load developer credentials, SDK settings or .env.
+  const inherited = isolatedAiEnv
+    ? Object.fromEntries(
+        Object.entries(process.env).filter(([key]) =>
+          /^(systemroot|windir|path|tmp|temp|tmpdir)$/i.test(key),
+        ),
+      )
+    : process.env;
+  const args = isolatedAiEnv ? ["dist/server.js"] : ["--env-file-if-exists=.env", "dist/server.js"];
+  const child = spawn(process.execPath, args, {
     cwd: fileURLToPath(root),
-    env: { ...process.env, AI_MODE: "mock", PORT: "0", DB_PATH: dbPath, ACCESS_TOKEN: accessToken },
+    env: {
+      ...inherited,
+      AI_MODE: "mock",
+      ...isolatedAiEnv,
+      PORT: "0",
+      DB_PATH: dbPath,
+      ACCESS_TOKEN: accessToken,
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -29,7 +45,13 @@ export async function startChild(dbPath, accessToken) {
         reject(error);
       };
       const onClose = (code, signal) =>
-        fail(new Error(`child service exited early (${code ?? signal}): ${stderr}`));
+        fail(
+          Object.assign(new Error(`child service exited early (${code ?? signal}): ${stderr}`), {
+            code,
+            stdout,
+            stderr,
+          }),
+        );
       const onData = (chunk) => {
         stdout += chunk;
         const ready = /^Mini-Grokbot ready at http:\/\/127\.0\.0\.1:(\d+)\r?$/m.exec(stdout);

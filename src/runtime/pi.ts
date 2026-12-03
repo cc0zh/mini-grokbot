@@ -1,11 +1,14 @@
 import { Agent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
 import {
+  type Api,
   createModels,
+  createProvider,
   type FauxResponseStep,
   fauxAssistantMessage,
   fauxProvider,
+  type Model,
 } from "@earendil-works/pi-ai";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { z } from "zod";
 import {
   type Bot,
@@ -56,14 +59,52 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
   if (mode !== "live" && mode !== "mock") throw new Error("AI_MODE must be mock or live");
 
   const models = createModels();
-  const modelId = env.AI_MODEL ?? "claude-sonnet-4-6";
-  const apiKey = env.ANTHROPIC_API_KEY?.trim();
+  let liveModel: Model<Api> | undefined;
   if (mode === "live") {
-    if (!apiKey) throw new Error("ANTHROPIC_API_KEY is required in live mode");
-    models.setProvider(anthropicProvider());
+    const configuredBaseUrl = env.AI_BASE_URL?.trim();
+    const apiKey = env.AI_API_KEY?.trim();
+    const modelId = env.AI_MODEL?.trim();
+    if (!configuredBaseUrl) throw new Error("AI_BASE_URL is required in live mode");
+    if (!apiKey) throw new Error("AI_API_KEY is required in live mode");
+    if (!modelId) throw new Error("AI_MODEL is required in live mode");
+
+    const url = URL.parse(configuredBaseUrl);
+    if (
+      !url ||
+      !/^https?:\/\/[^/@]+(?:\/|$)/i.test(configuredBaseUrl) ||
+      /[?#\\\s]/.test(configuredBaseUrl) ||
+      /\/chat\/completions\/*$/.test(url.pathname)
+    ) {
+      throw new Error(
+        "AI_BASE_URL must be an HTTP(S) API root without credentials, query, fragment, or a /chat/completions suffix",
+      );
+    }
+
+    const provider = "openai-compatible";
+    const baseUrl = url.href;
+    liveModel = {
+      id: modelId,
+      name: modelId,
+      provider,
+      baseUrl,
+      api: "openai-completions",
+      reasoning: false,
+      input: ["text"],
+      contextWindow: 32_768,
+      maxTokens: 4_096,
+      // 未配置价格，不代表免费。
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    models.setProvider(
+      createProvider({
+        id: provider,
+        baseUrl,
+        auth: { apiKey: { name: "AI_API_KEY", resolve: async () => ({ auth: { apiKey } }) } },
+        models: [liveModel],
+        api: openAICompletionsApi(),
+      }),
+    );
   }
-  const liveModel = mode === "live" ? models.getModel("anthropic", modelId) : undefined;
-  if (mode === "live" && !liveModel) throw new Error(`Unknown Anthropic model: ${modelId}`);
 
   return async function modelTurn(request: TurnRequest): Promise<string> {
     const { bot, botsById, memberIds, signal } = request;
@@ -74,7 +115,7 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
     const userPrompt = prompt(request);
     let model = liveModel;
     let streamFn: StreamFn = (model, context, options) =>
-      models.streamSimple(model, context, { ...options, ...(apiKey ? { apiKey } : {}) });
+      models.streamSimple(model, context, options);
     if (!model) {
       // The SDK owns protocol events and tool execution in both modes. One faux response
       // queue per turn keeps scripts independent even across concurrent threads.
