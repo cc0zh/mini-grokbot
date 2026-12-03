@@ -7,11 +7,12 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   type Model,
+  type RefreshModelsContext,
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { Bot, BotId, BotMessage, Page, UserMessage } from "../contracts.js";
 import { toolIdsForBot } from "../presets.js";
-import { resolveModelConfig } from "./model-config.js";
+import { modelListSchema, positiveContextWindow, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
 import { bindTools, type ToolContext } from "./tools.js";
@@ -20,6 +21,7 @@ export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
 export class ModelError extends Error {}
 export class ContextOverflowError extends Error {}
 const MAX_OUTPUT_TOKENS = 4_096;
+const DEFAULT_CONTEXT_WINDOW = 273_000;
 export type HistoryMessage = UserMessage | Pick<BotMessage, "author" | "botId" | "text">;
 type BotTemplate = Pick<Bot, "id" | "name" | "instructions">;
 
@@ -50,10 +52,11 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
   const config = await resolveModelConfig(env);
   const models = createModels();
   let liveModel: Model<Api> | undefined;
+  let modelContextPromise: Promise<void> | undefined;
   if (config.mode === "live") {
     const { baseUrl, apiKey, modelId, contextWindow } = config;
     const provider = "openai-compatible";
-    liveModel = {
+    const baseLiveModel: Model<Api> = {
       id: modelId,
       name: modelId,
       provider,
@@ -61,23 +64,86 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       api: "openai-completions",
       reasoning: false,
       input: ["text"],
-      contextWindow,
+      // 0 is an uninitialized sentinel; live calls resolve it before preflight or dispatch.
+      contextWindow: contextWindow ?? 0,
       maxTokens: MAX_OUTPUT_TOKENS,
       // 未配置价格，不代表免费。
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
-    models.setProvider(
-      createProvider({
-        id: provider,
-        baseUrl,
-        auth: { apiKey: { name: "OPENAI_API_KEY", resolve: async () => ({ auth: { apiKey } }) } },
-        models: [liveModel],
-        api: openAICompletionsApi(),
+    liveModel = baseLiveModel;
+    const providerDefinition = {
+      id: provider,
+      baseUrl,
+      auth: { apiKey: { name: "OPENAI_API_KEY", resolve: async () => ({ auth: { apiKey } }) } },
+      models: [baseLiveModel],
+      api: openAICompletionsApi(),
+      ...(contextWindow === undefined && {
+        fetchModels: async ({
+          baseUrl: refreshedBaseUrl,
+          credential,
+          signal,
+        }: RefreshModelsContext) => {
+          if (credential?.type !== "api_key" || !credential.key) return [];
+          const endpoint = `${(refreshedBaseUrl ?? baseUrl).replace(/\/+$/, "")}/models`;
+          const response = await fetch(endpoint, {
+            headers: { Authorization: `Bearer ${credential.key}`, Accept: "application/json" },
+            redirect: "error",
+            signal: AbortSignal.any([signal, AbortSignal.timeout(4_000)]),
+          });
+          if (!response.ok) {
+            await response.body?.cancel();
+            throw new Error("Model context metadata unavailable");
+          }
+          const list = modelListSchema.safeParse(await response.json());
+          if (!list.success) return [];
+          const matching = list.data.data.filter(({ id }) => id === modelId);
+          if (matching.length !== 1) return [];
+          const actualWindow = positiveContextWindow.safeParse(matching[0]?.context_window).data;
+          return actualWindow === undefined
+            ? []
+            : [{ ...baseLiveModel, contextWindow: actualWindow }];
+        },
       }),
-    );
+    };
+    models.setProvider(createProvider(providerDefinition));
+
+    if (contextWindow !== undefined) liveModel.contextWindow = contextWindow;
+
+    async function prepareLiveModel(signal: AbortSignal) {
+      if (config.mode !== "live" || config.contextWindow !== undefined) return;
+      modelContextPromise ??= (async () => {
+        const result = await models.refresh({
+          providers: [provider],
+          force: true,
+          signal: AbortSignal.any([signal, AbortSignal.timeout(4_000)]),
+        });
+        const refreshed = models.getModel(provider, modelId);
+        if (signal.aborted) throw signal.reason;
+        const contextWindow =
+          !result.aborted && !result.errors.has(provider) && refreshed?.contextWindow
+            ? refreshed.contextWindow
+            : DEFAULT_CONTEXT_WINDOW;
+        liveModel = { ...baseLiveModel, contextWindow };
+      })();
+      try {
+        await modelContextPromise;
+      } catch (error) {
+        modelContextPromise = undefined;
+        throw error;
+      }
+    }
+
+    return async function modelTurn(request: TurnRequest): Promise<string> {
+      await prepareLiveModel(request.signal);
+      return runModelTurn(request);
+    };
   }
 
   return async function modelTurn(request: TurnRequest): Promise<string> {
+    return runModelTurn(request);
+  };
+
+  async function runModelTurn(request: TurnRequest): Promise<string> {
     const { bot, botsById, memberIds, signal } = request;
     const peers = memberIds
       .filter((id) => id !== bot.id)
@@ -193,5 +259,5 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       signal.removeEventListener("abort", abort);
       unsubscribe();
     }
-  };
+  }
 }

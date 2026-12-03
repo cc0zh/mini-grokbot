@@ -37,7 +37,7 @@
 - **硬边界**：不读写 SQLite、不管理 HTTP 连接，不应被浏览器直接导入；⚠ 当前已被破: 工作台与开发夹具共用运行时提及解析。
 - **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。
 - **已锁死的决策**：不自动选 Bot；历史不裁剪、不摘要，与 Page、请求合成一条 user 消息，下位 Bot 能接续前轮已提交回复。每次发送前按字符种类估算完整输入、为输出留额度；超限不调用模型，通过 `context_overflow` 正常收束 Run，保留已提交材料。改动代价＝改轮次输入、Prompt 和接力用例。
-  - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型，用 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL` 在启动时查询 `GET /models`，优先取同一模型的 `context_window`；未获得时只接受显式 `OPENAI_CONTEXT_WINDOW`，否则不监听，无猜测默认值。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
+  - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型；首次真正调用时由 Pi 动态模型目录入口惰性查询 `GET /models`，显式 `OPENAI_CONTEXT_WINDOW` 优先，其次取同一模型的 `context_window` 并缓存，均不可用时用 273,000。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
   - Pi 只挂当前 Bot 声明的工具：预设「统筹」不挂工具，「简报整理」和自建 Bot 挂 `write_page`。权限由代码决定，不入库、不进 Bot 契约；新增工具须注册并明确授权。
 
 ## 6. HTTP 接入与静态托管（HTTP Gateway & Hosting）

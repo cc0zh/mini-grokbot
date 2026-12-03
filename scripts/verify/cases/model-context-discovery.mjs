@@ -11,15 +11,37 @@ import { closeServer, readEvents } from "../shared.mjs";
 
 const model = "fixture-context-model";
 const key = "metadata-key-canary";
+const largeRequest = `@统筹 ${"中".repeat(230_000)}`;
 
 export default async function verifyModelContextDiscovery() {
-  let payload;
-  let status = 200;
+  let modelsStatus = 200;
+  let modelsPayload;
   const requests = [];
-  const upstream = createServer((req, res) => {
-    requests.push({ path: req.url, method: req.method, authorization: req.headers.authorization });
-    res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(payload));
+  const upstream = createServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/proxy/v1/models") {
+      requests.push("GET /models");
+      res.writeHead(modelsStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(modelsPayload));
+      return;
+    }
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/proxy/v1/chat/completions");
+    assert.equal(req.headers.authorization, `Bearer ${key}`);
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+    assert.equal(body.model, model);
+    requests.push("POST /chat/completions");
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const frame = (delta, finish_reason = null) =>
+      `data: ${JSON.stringify({
+        id: "chatcmpl-context",
+        object: "chat.completion.chunk",
+        created: 1,
+        model,
+        choices: [{ index: 0, delta, finish_reason }],
+      })}\n\n`;
+    res.end(
+      `${frame({ role: "assistant" })}${frame({ content: "完成" })}${frame({}, "stop")}data: [DONE]\n\n`,
+    );
   });
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-context-"));
   const token = randomUUID();
@@ -33,48 +55,73 @@ export default async function verifyModelContextDiscovery() {
       OPENAI_API_KEY: key,
       OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}/proxy/v1/`,
     };
-    const dbPath = join(dir, "context.sqlite");
+    // An explicit value is authoritative and skips metadata discovery entirely.
+    modelsPayload = { data: [{ id: model, context_window: 1_048_576 }] };
+    running = await startChild(join(dir, "explicit.sqlite"), token, {
+      ...env,
+      OPENAI_CONTEXT_WINDOW: "128",
+    });
+    assert.deepEqual(requests, [], "startup does not fetch /models");
+    await runExpecting(running.origin, token, "@统筹 普通请求", "context_overflow");
+    assert.deepEqual(requests, [], "explicit context preflight blocks without any upstream call");
+    await stopChild(running.child);
+    running = undefined;
 
-    payload = {
+    // No explicit override: fetch lazily, cache the matching model, and use 1,048,576.
+    modelsPayload = {
       object: "list",
       data: [
-        { id: "another-model", context_window: 128_000 },
-        { id: model, context_window: 128, max_output_tokens: 16 },
+        { id: "another-model", context_window: 128 },
+        { id: model, context_window: 1_048_576, max_output_tokens: 393_216 },
       ],
     };
-    for (const override of [{}, { OPENAI_CONTEXT_WINDOW: "999999" }]) {
-      running = await startChild(dbPath, token, { ...env, ...override });
-      await assertOverflow(running.origin, token);
-      assertDiscoveryOnly(requests);
-      await stopChild(running.child);
-      running = undefined;
-    }
+    running = await startChild(join(dir, "discovered.sqlite"), token, env);
+    assert.deepEqual(requests, [], "live startup does not block on model discovery");
+    await runExpecting(running.origin, token, largeRequest, "completed");
+    assert.deepEqual(requests, ["GET /models", "POST /chat/completions"]);
+    await runExpecting(running.origin, token, "@统筹 cached follow-up", "completed");
+    assert.deepEqual(
+      requests,
+      ["GET /models", "POST /chat/completions", "POST /chat/completions"],
+      "the lazily fetched model window is cached for subsequent turns",
+    );
+    await stopChild(running.child);
+    running = undefined;
 
-    const missing = { data: [{ id: "another-model", context_window: 128_000 }, { id: model }] };
-    for (const metadata of [
-      missing,
-      { data: [{ id: model, context_window: "broken-context-canary" }] },
-      {
-        data: [
-          { id: model, context_window: 128 },
-          { id: model, context_window: 128_000 },
-        ],
-      },
-    ]) {
-      payload = metadata;
-      await assertMissingWindow(startChild(dbPath, token, env));
-      assertDiscoveryOnly(requests);
-    }
+    // Missing metadata falls back to 273,000: this fits 50K tokens but not 32,768.
+    modelsStatus = 503;
+    modelsPayload = { error: "upstream-body-canary" };
+    requests.length = 0;
+    running = await startChild(join(dir, "fallback.sqlite"), token, env);
+    assert.deepEqual(requests, [], "fallback discovery also remains lazy");
+    await runExpecting(running.origin, token, `@统筹 ${"中".repeat(40_000)}`, "completed");
+    assert.deepEqual(requests, ["GET /models", "POST /chat/completions"]);
+    assertDiscoveryErrorIsNotLeaked(running.stderr());
+    await stopChild(running.child);
+    running = undefined;
 
-    status = 404;
-    payload = { error: "upstream-body-canary" };
-    await assertMissingWindow(startChild(dbPath, token, env));
-    assertDiscoveryOnly(requests);
+    // A successful catalog response that lacks this model's field also selects 273,000.
+    modelsStatus = 200;
+    modelsPayload = { data: [{ id: model, max_output_tokens: 393_216 }] };
+    requests.length = 0;
+    running = await startChild(join(dir, "missing-field.sqlite"), token, env);
+    await runExpecting(running.origin, token, `@统筹 ${"中".repeat(40_000)}`, "completed");
+    assert.deepEqual(requests, ["GET /models", "POST /chat/completions"]);
+    await stopChild(running.child);
+    running = undefined;
 
-    running = await startChild(dbPath, token, { ...env, OPENAI_CONTEXT_WINDOW: " 00128 " });
-    await assertOverflow(running.origin, token);
-    assertDiscoveryOnly(requests);
-    console.log("model-context-discovery: metadata wins; missing or invalid metadata fails closed");
+    // A valid catalog without OPENAI_MODEL is also a metadata miss, so it uses 273,000.
+    modelsPayload = { data: [{ id: "another-model", context_window: 1_048_576 }] };
+    requests.length = 0;
+    running = await startChild(join(dir, "model-missing.sqlite"), token, env);
+    await runExpecting(running.origin, token, `@统筹 ${"中".repeat(40_000)}`, "completed");
+    assert.deepEqual(requests, ["GET /models", "POST /chat/completions"]);
+    await stopChild(running.child);
+    running = undefined;
+
+    console.log(
+      "model-context-discovery: explicit override; lazy cached 1,048,576 discovery; 273,000 fallback",
+    );
   } finally {
     try {
       if (running) await stopChild(running.child);
@@ -85,31 +132,15 @@ export default async function verifyModelContextDiscovery() {
   }
 }
 
-function assertDiscoveryOnly(requests) {
-  assert.deepEqual(requests.splice(0), [
-    { method: "GET", path: "/proxy/v1/models", authorization: `Bearer ${key}` },
-  ]);
+function assertDiscoveryErrorIsNotLeaked(stderr) {
+  assert(!stderr.includes("metadata-key-canary"));
+  assert(!stderr.includes("upstream-body-canary"));
 }
 
-async function assertMissingWindow(started) {
-  await assert.rejects(
-    started.then(async ({ child }) => {
-      await stopChild(child);
-    }),
-    (error) => {
-      assert(Number.isInteger(error.code) && error.code !== 0, "must fail before ready");
-      assert.match(error.stderr, /OPENAI_CONTEXT_WINDOW/);
-      assert(!error.stderr.includes("-canary"), "must not expose credentials or upstream body");
-      return true;
-    },
-    "live without a usable context window must not listen",
-  );
-}
-
-async function assertOverflow(origin, token) {
+async function runExpecting(origin, token, text, expected) {
   const request = (path, init) =>
     fetch(`${origin}${path}`, {
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(12_000),
       ...init,
       headers: { Authorization: `Bearer ${token}`, ...init?.headers },
     });
@@ -120,7 +151,7 @@ async function assertOverflow(origin, token) {
     await request(`${thread}/runs`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ submissionId: randomUUID(), text: "@统筹 常规请求。" }),
+      body: JSON.stringify({ submissionId: randomUUID(), text }),
     }),
     202,
   );
@@ -130,10 +161,19 @@ async function assertOverflow(origin, token) {
   assert.equal(feed.status, 200);
   for await (const { event, data } of readEvents(feed.body)) {
     if (event !== "run.failed" && event !== "run.completed") continue;
+    if (expected === "completed") {
+      assert.equal(
+        event,
+        "run.completed",
+        `the chosen window must allow this input through preflight: ${data}`,
+      );
+      assert.equal(JSON.parse(data).run.id, run.id);
+      return;
+    }
     assert.equal(event, "run.failed");
     const terminal = JSON.parse(data);
     assert.equal(terminal.id, run.id);
-    assert.equal(terminal.reason, "context_overflow", "use the configured model's actual window");
+    assert.equal(terminal.reason, expected);
     return;
   }
   assert.fail("missing terminal event");

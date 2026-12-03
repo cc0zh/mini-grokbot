@@ -103,7 +103,7 @@ export default async function verifyLiveOpenAiCompat() {
       OPENAI_API_KEY: key,
       OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
     });
-    assert.equal(discoveries, 1, "live startup must discover context before listening");
+    assert.equal(discoveries, 0, "live startup must not block on context discovery");
     const request = (path, options = {}) =>
       fetch(`${running.origin}${path}`, {
         signal: AbortSignal.timeout(10_000),
@@ -186,7 +186,7 @@ export default async function verifyLiveOpenAiCompat() {
         }
       }
     }
-    assert.equal(discoveries, 1, "no model discovery during a Run");
+    assert.equal(discoveries, 1, "discover context once on first model use, then cache it");
     console.log(
       "live-openai-compat: tool round trip persisted Page; length/unfinished failed; cancel interrupted and closed upstream",
     );

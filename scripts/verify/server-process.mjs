@@ -70,7 +70,7 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
       child.once("error", fail);
     });
     assert(Number.isSafeInteger(port) && port > 0, "child reports a loopback port");
-    return { child, origin: `http://127.0.0.1:${port}` };
+    return { child, origin: `http://127.0.0.1:${port}`, stderr: () => stderr };
   } catch (error) {
     await stopChild(child);
     throw error;
