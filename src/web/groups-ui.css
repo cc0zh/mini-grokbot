@@ -92,7 +92,7 @@
   font-weight: normal;
 }
 .groups-field textarea {
-  resize: vertical;
+  resize: none;
 }
 .groups-members {
   max-height: 40dvh;

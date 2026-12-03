@@ -380,7 +380,10 @@ export function BotDialog({
         id={hint}
         className={`-mt-2 text-label ${name && !validName ? "text-destructive" : "text-muted-foreground"}`}
       >
-        名称须为 1–20 个字符，仅限字母、数字、下划线（_）和连字符（-）。
+        名称须为 1–20 个字符，仅限字母、数字、下划线{" "}
+        <code className="rounded bg-muted px-1 font-mono text-body-sm text-foreground">_</code>
+        、连字符{" "}
+        <code className="rounded bg-muted px-1 font-mono text-body-sm text-foreground">-</code>。
       </p>
       <fieldset>
         <legend className="mb-2 text-body font-medium">颜色</legend>
