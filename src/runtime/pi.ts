@@ -11,6 +11,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { Bot, BotId, BotMessage, Page, UserMessage } from "../contracts.js";
 import { toolIdsForBot } from "../presets.js";
+import { resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
 import { bindTools, type ToolContext } from "./tools.js";
@@ -45,43 +46,13 @@ function prompt({ messages, botsById, input, page }: TurnRequest) {
   return `<history>\n${history}\n</history>\n<page>${escapePromptData(JSON.stringify(page))}</page>\n<request>${escapePromptData(input.text)}</request>`;
 }
 
-export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
-  const mode = env.AI_MODE ?? "mock";
-  if (mode !== "live" && mode !== "mock") throw new Error("AI_MODE must be mock or live");
-  const configuredWindow = env.OPENAI_CONTEXT_WINDOW?.trim() ?? "32768";
-  const contextWindow = Number(configuredWindow);
-  if (
-    !/^\d+$/.test(configuredWindow) ||
-    !Number.isSafeInteger(contextWindow) ||
-    contextWindow < 1
-  ) {
-    throw new Error("OPENAI_CONTEXT_WINDOW must be a positive safe integer");
-  }
-
+export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
+  const config = await resolveModelConfig(env);
   const models = createModels();
   let liveModel: Model<Api> | undefined;
-  if (mode === "live") {
-    const configuredBaseUrl = env.OPENAI_BASE_URL?.trim();
-    const apiKey = env.OPENAI_API_KEY?.trim();
-    const modelId = env.OPENAI_MODEL?.trim();
-    if (!configuredBaseUrl) throw new Error("OPENAI_BASE_URL is required in live mode");
-    if (!apiKey) throw new Error("OPENAI_API_KEY is required in live mode");
-    if (!modelId) throw new Error("OPENAI_MODEL is required in live mode");
-
-    const url = URL.parse(configuredBaseUrl);
-    if (
-      !url ||
-      !/^https?:\/\/[^/@]+(?:\/|$)/i.test(configuredBaseUrl) ||
-      /[?#\\\s]/.test(configuredBaseUrl) ||
-      /\/chat\/completions\/*$/i.test(url.pathname)
-    ) {
-      throw new Error(
-        "OPENAI_BASE_URL must be an HTTP(S) API root without credentials, query, fragment, or a /chat/completions suffix",
-      );
-    }
-
+  if (config.mode === "live") {
+    const { baseUrl, apiKey, modelId, contextWindow } = config;
     const provider = "openai-compatible";
-    const baseUrl = url.href;
     liveModel = {
       id: modelId,
       name: modelId,
@@ -121,7 +92,6 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       // queue per turn keeps scripts independent even across concurrent threads.
       const faux = fauxProvider({
         api: "faux",
-        models: [{ id: "faux", contextWindow, maxTokens: MAX_OUTPUT_TOKENS }],
         tokenSize: { min: 16, max: 16 },
         // The default offline demo leaves time to use the same Stop control as live mode.
         ...(mockScript ? {} : { tokensPerSecond: 1 }),
@@ -131,7 +101,12 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       faux.setResponses(
         mockScript ? [...mockScript(bot.id)] : [fauxAssistantMessage(`${bot.name}已处理请求。`)],
       );
-      model = faux.getModel();
+      const mockModel = faux.getModel();
+      model = {
+        ...mockModel,
+        contextWindow: config.contextWindow ?? mockModel.contextWindow,
+        maxTokens: MAX_OUTPUT_TOKENS,
+      };
       streamFn = (model, context, options) => scripted.streamSimple(model, context, options);
     }
 

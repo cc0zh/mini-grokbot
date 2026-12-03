@@ -8,7 +8,7 @@
 - **群组**：创建或提交成员名单时须有 1–10 位不重复的存活 Bot，按保存顺序回读。群组 ID 就是线程 ID，Page 首次成功写入时创建；软删除 Bot 可使已有群组暂时无成员，但保留历史署名。
 - **接力**：只解析当前群成员的显式 `@`，按首次提及顺序去重并串行。每线程最多 1 个活跃 Run；整次上限 90 秒。停止或失败不自动重跑；显式重试复用原输入。
 - **简报**：预设的统筹负责梳理，不挂工具；简报整理及自建 Bot 可调用 `write_page`，变更仅在 Run 成功时提交到本线程。简报整理的指令要求区分已确认与待确认、不猜日期或负责人。
-- **运行**：工作台和私有 API 由 Hono 同源提供，以 `ACCESS_TOKEN` 访问。默认 `AI_MODE=mock`，只生成离线演示回复；live 使用 Pi 1.7.0 内置的 OpenAI 兼容 provider，设 `OPENAI_BASE_URL`（API 根地址）、`OPENAI_API_KEY`、`OPENAI_MODEL`。两种模式均可用 `OPENAI_CONTEXT_WINDOW` 配置上下文窗口。启动见 [README](../README.md)。
+- **运行**：工作台和私有 API 由 Hono 同源提供，以 `ACCESS_TOKEN` 访问。默认 `AI_MODE=mock`，只生成离线演示回复；live 使用 Pi 1.7.0 的 OpenAI 兼容传输，设 `OPENAI_BASE_URL`（API 根地址）、`OPENAI_API_KEY`、`OPENAI_MODEL`。live 启动时优先读取该模型自己声明的 `context_window`；缺失时必须显式设置 `OPENAI_CONTEXT_WINDOW`，不猜默认值。启动见 [README](../README.md)。
 
 ### 验收条件
 

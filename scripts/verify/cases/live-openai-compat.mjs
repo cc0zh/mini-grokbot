@@ -19,10 +19,18 @@ const reply = ["整理完成：", "请看简报。"];
 export default async function verifyLiveOpenAiCompat() {
   let scenario;
   let requests = 0;
+  let discoveries = 0;
   let fixtureError;
   const closed = Promise.withResolvers();
   const upstream = createServer(async (req, res) => {
     try {
+      if (req.method === "GET" && req.url === "/models") {
+        assert.equal(req.headers.authorization, `Bearer ${key}`);
+        discoveries++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: model, context_window: 128_000 }] }));
+        return;
+      }
       assert.equal(req.method, "POST");
       assert.equal(req.url, "/chat/completions");
       assert.equal(req.headers.authorization, `Bearer ${key}`);
@@ -95,6 +103,7 @@ export default async function verifyLiveOpenAiCompat() {
       OPENAI_API_KEY: key,
       OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
     });
+    assert.equal(discoveries, 1, "live startup must discover context before listening");
     const request = (path, options = {}) =>
       fetch(`${running.origin}${path}`, {
         signal: AbortSignal.timeout(10_000),
@@ -177,6 +186,7 @@ export default async function verifyLiveOpenAiCompat() {
         }
       }
     }
+    assert.equal(discoveries, 1, "no model discovery during a Run");
     console.log(
       "live-openai-compat: tool round trip persisted Page; length/unfinished failed; cancel interrupted and closed upstream",
     );

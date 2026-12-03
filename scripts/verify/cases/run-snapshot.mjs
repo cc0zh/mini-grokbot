@@ -22,7 +22,7 @@ if (process.argv[2] === childArg && process.send) {
   const service = createService({
     dbPath: process.env.CASE_DB_PATH,
     accessToken: process.env.CASE_ACCESS_TOKEN,
-    relay: createRelay({
+    relay: await createRelay({
       mockScript: (botId) => [
         async ({ messages }) => {
           if (botId === order[0]) {

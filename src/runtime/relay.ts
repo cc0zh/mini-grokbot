@@ -9,14 +9,14 @@ import {
   ModelError,
 } from "./pi.js";
 
-export function createRelay({
+export async function createRelay({
   env = process.env,
   mockScript,
 }: {
   env?: NodeJS.ProcessEnv;
   mockScript?: MockScript;
-} = {}): Relay {
-  const modelTurn = createPiTurn(env, mockScript);
+} = {}): Promise<Relay> {
+  const modelTurn = await createPiTurn(env, mockScript);
   return {
     resolveBotOrder,
     async execute({

@@ -18,7 +18,7 @@ import { createService } from ${JSON.stringify(new URL("dist/service/index.js", 
 const service = createService({
   dbPath: process.env.CASE_DB_PATH,
   accessToken: process.env.CASE_ACCESS_TOKEN,
-  relay: createRelay(),
+  relay: await createRelay(),
 });
 const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 }, (info) => {
   process.stdout.write(JSON.stringify({ port: info.port }) + "\\n");

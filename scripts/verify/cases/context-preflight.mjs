@@ -9,7 +9,7 @@ export default async function verifyContextPreflight() {
   await withT2Service(async (api) => {
     let calls = 0;
     await api.startRelay(
-      createRelay({
+      await createRelay({
         env: { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: "128" },
         mockScript: () => [
           () => {
@@ -56,7 +56,7 @@ export default async function verifyContextPreflight() {
   await withT2Service(async (api) => {
     let calls = 0;
     await api.startRelay(
-      createRelay({
+      await createRelay({
         env: { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: "5200" },
         mockScript: () => [
           () => {

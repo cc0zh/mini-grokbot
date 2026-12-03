@@ -9,7 +9,7 @@ Requires Node.js ≥22.19.0 and pnpm 10.4.1.
 3. Copy `.env.example` to `.env` and set `ACCESS_TOKEN` to a high-entropy token.
 4. Run `pnpm start`, open `http://127.0.0.1:3000` (or your configured `PORT`), and enter that token.
 
-`AI_MODE=mock` is the default and needs no model credentials. For live replies, set `AI_MODE=live`, `OPENAI_BASE_URL` (the OpenAI-compatible API root, e.g. `https://api.openai.com/v1`, not the `/chat/completions` endpoint), `OPENAI_API_KEY`, and `OPENAI_MODEL` (a model that supports streaming tool calls). In either mode, `OPENAI_CONTEXT_WINDOW` is an optional positive integer (default `32768`). See [V1 scope and acceptance](docs/handoff.md).
+`AI_MODE=mock` is the default and needs no model credentials. For live replies, set `AI_MODE=live`, `OPENAI_BASE_URL` (the OpenAI-compatible API root, e.g. `https://api.openai.com/v1`, not the `/chat/completions` endpoint), `OPENAI_API_KEY`, and `OPENAI_MODEL` (a model that supports streaming tool calls). At startup the service reads `context_window` for that model from `GET /models`, when available (as [documented by DeepSeek](https://api-docs.deepseek.com/api/list-models)). If the endpoint does not supply it, set `OPENAI_CONTEXT_WINDOW` to the model's actual total context capacity as a positive integer; otherwise live startup fails rather than guessing. Mock mode uses the Pi faux model's own window unless a window is explicitly set. See [V1 scope and acceptance](docs/handoff.md).
 
 Before each model call, the runtime estimates the full input and reserves `4096` tokens for output. If the input does not fit, the Run fails with `context_overflow` without sending that request. It keeps submitted material and does not trim or summarize history.
 

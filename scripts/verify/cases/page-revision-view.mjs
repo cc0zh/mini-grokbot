@@ -14,7 +14,7 @@ export default async function verifyPageRevisionView() {
   const service = createService({
     dbPath: ":memory:",
     accessToken,
-    relay: createRelay({
+    relay: await createRelay({
       // Script only the model's decision; Pi executes the actual write_page tool.
       mockScript: () => [
         fauxAssistantMessage(fauxToolCall("write_page", { change })),
