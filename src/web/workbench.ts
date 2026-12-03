@@ -262,6 +262,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       snapshot,
       turn,
       draft,
+      toolProgressActive: Boolean(toolProgress && toolProgress.runId === run?.id),
       notice,
       material,
       hasMaterial: Boolean(body.trim()),
@@ -407,6 +408,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     const run = scope?.snapshot?.latestRun;
     if (!scope || run?.status !== "running" || scope.stoppingRunId === run.id) return;
     scope.stoppingRunId = run.id;
+    delete scope.toolProgress;
     scope.composition.note = "";
     render();
     const reconcile = () => {

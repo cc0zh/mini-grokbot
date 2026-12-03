@@ -43,9 +43,22 @@ export default async function verifyToolProgress() {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       assert.equal(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
+      assert(
+        workbench.getSnapshot().snapshot.eventCursor > before.eventCursor,
+        "the live snapshot cursor includes ephemeral progress IDs for same-process resumption",
+      );
       const runningRun = workbench.getSnapshot().snapshot.latestRun;
       assert.equal(runningRun?.status, "running");
+      const resumeCursor = workbench.getSnapshot().snapshot.eventCursor;
+      const resumedStream = await api.openEvents(resumeCursor);
       release.resolve();
+      const resumedFrame = await resumedStream.next();
+      assert.equal(
+        resumedFrame.event,
+        "run.tool_finished",
+        "Last-Event-ID resumes after ephemeral start",
+      );
+      await resumedStream.close();
       const { events } = await finishT2Run(api, before.eventCursor, runningRun.id);
       const progress = events.filter(({ event }) => event.startsWith("run.tool_"));
       assert.deepEqual(
@@ -84,6 +97,45 @@ export default async function verifyToolProgress() {
       turn.toolStarted("write_page", "正在更新 Page");
       started.resolve();
       await waitForT2Fixture(release.promise, signal);
+      turn.appendText("cancelled after snapshot recovery");
+      turn.commitMessage();
+    });
+    const { createApi } = await import("../../../dist/web/api.js");
+    const { createWorkbench } = await import("../../../dist/web/workbench.js");
+    const workbench = createWorkbench(createApi(api.request));
+    try {
+      await workbench.open();
+      workbench.edit("@简报整理 更新 Page");
+      workbench.send();
+      await waitForT2Fixture(started.promise, AbortSignal.timeout(8_000));
+      const progressDeadline = Date.now() + 8_000;
+      while (
+        workbench.getSnapshot().notice.title !== "简报整理正在更新 Page…" &&
+        Date.now() < progressDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
+      await workbench.open();
+      assert.equal(workbench.getSnapshot().snapshot.latestRun?.status, "running");
+      assert.equal(workbench.getSnapshot().toolProgressActive, false);
+      assert.notEqual(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
+      await workbench.stop();
+    } finally {
+      release.resolve();
+      workbench.close();
+    }
+  });
+
+  await withT2Service(async (api) => {
+    globalThis.window ??= { setTimeout, clearTimeout };
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    await api.start(async ({ startBot, signal }) => {
+      const turn = startBot("briefing-analyst");
+      turn.toolStarted("write_page", "正在更新 Page");
+      started.resolve();
+      await waitForT2Fixture(release.promise, signal);
       turn.appendText("should not commit");
       turn.commitMessage();
     });
@@ -95,12 +147,34 @@ export default async function verifyToolProgress() {
       workbench.edit("@简报整理 更新 Page");
       workbench.send();
       await waitForT2Fixture(started.promise, AbortSignal.timeout(8_000));
-      // Reopening is the snapshot-recovery path; ephemeral progress must not be reconstructed.
+      const progressDeadline = Date.now() + 8_000;
+      while (
+        workbench.getSnapshot().notice.title !== "简报整理正在更新 Page…" &&
+        Date.now() < progressDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
+      assert.equal(workbench.getSnapshot().toolProgressActive, true);
+      const cancelledRunId = workbench.getSnapshot().snapshot.latestRun.id;
+      const stopping = workbench.stop();
+      assert.equal(workbench.getSnapshot().toolProgressActive, false);
+      await stopping;
+      const terminalDeadline = Date.now() + 8_000;
+      while (
+        (workbench.getSnapshot().snapshot?.latestRun?.id !== cancelledRunId ||
+          workbench.getSnapshot().snapshot.latestRun.status === "running") &&
+        Date.now() < terminalDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(workbench.getSnapshot().snapshot?.latestRun?.id, cancelledRunId);
+      assert.equal(workbench.getSnapshot().snapshot?.latestRun?.status, "failed");
+      assert.notEqual(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
+      assert.equal(workbench.getSnapshot().toolProgressActive, false);
+      // A transport replacement obtains a fresh snapshot and cannot resurrect ephemeral state.
       await workbench.open();
-      assert.notEqual(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
-      await workbench.stop();
-      assert.equal(workbench.getSnapshot().snapshot.latestRun?.status, "failed");
-      assert.notEqual(workbench.getSnapshot().notice.title, "简报整理正在更新 Page…");
+      assert.equal(workbench.getSnapshot().toolProgressActive, false);
     } finally {
       release.resolve();
       workbench.close();

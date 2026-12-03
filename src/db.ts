@@ -5,14 +5,22 @@ import {
   MAX_BOTS,
   runFailureSchema,
   runStatusSchema,
-  sseEvents,
+  type SseEventName,
 } from "./contracts.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
 const colors = sqlEnum(botColorSchema.options);
 const runStatuses = sqlEnum(runStatusSchema.options);
 const runFailures = sqlEnum(runFailureSchema.options);
-const eventNames = sqlEnum(Object.keys(sseEvents));
+export const PERSISTED_SSE_EVENT_NAMES = [
+  "run.accepted",
+  "run.bot_started",
+  "run.text_delta",
+  "message.committed",
+  "run.completed",
+  "run.failed",
+] as const satisfies readonly SseEventName[];
+const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
 const schemaVersion = 4;
 

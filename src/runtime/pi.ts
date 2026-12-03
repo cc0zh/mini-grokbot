@@ -248,12 +248,12 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
     let text = "";
     const unsubscribe = agent.subscribe((event) => {
       if (event.type === "tool_execution_start") {
-        request.onToolStarted(event.toolName, toolProgressPhrase(event.toolName));
+        effect(() => request.onToolStarted(event.toolName, toolProgressPhrase(event.toolName)));
         return;
       }
       if (event.type === "tool_execution_end") {
         const durationMs = event.durationMs ?? 0;
-        request.onToolFinished(event.toolName, durationMs, !event.isError);
+        effect(() => request.onToolFinished(event.toolName, durationMs, !event.isError));
         console.log(
           JSON.stringify({
             type: "tool_execution",

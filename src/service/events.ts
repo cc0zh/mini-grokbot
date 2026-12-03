@@ -20,11 +20,13 @@ export class ThreadEvents {
   cursor(threadId: string): number {
     const unsaved = this.unsavedFailure(threadId);
     if (unsaved) return unsaved.id;
-    return Number(
+    const dbCursor = Number(
       this.db
         .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM thread_events WHERE thread_id = ?")
         .get(threadId)?.seq,
     );
+    const lastFeedId = this.feeds.get(threadId)?.events.at(-1)?.id ?? 0;
+    return Math.max(dbCursor, lastFeedId);
   }
 
   unsavedFailure(threadId: string): RunFailedFrame | undefined {
@@ -37,7 +39,7 @@ export class ThreadEvents {
     const last = feed.events.at(-1);
     if (!last) throw new Error("Admitted Run has no published event");
     const frame: RunFailedFrame = {
-      id: last.id + 1,
+      id: this.cursor(threadId) + 1,
       event: "run.failed",
       data: sseEvents["run.failed"].parse(run),
     };
@@ -48,7 +50,11 @@ export class ThreadEvents {
 
   // Record the high-water mark with the mutation. Only the latest envelope survives on disk;
   // subscribers never read it. After a restart the snapshot is the recovery authority.
-  record(threadId: string, event: SseEventName, data: SseEvent["data"]): SseEvent {
+  record(
+    threadId: string,
+    event: Exclude<SseEventName, "run.tool_started" | "run.tool_finished">,
+    data: SseEvent["data"],
+  ): SseEvent {
     const frame = {
       id: this.cursor(threadId) + 1,
       event,
@@ -68,6 +74,19 @@ export class ThreadEvents {
         .run(threadId, frame.id, event, payload);
     }
     return frame;
+  }
+
+  publishEphemeral(
+    threadId: string,
+    event: "run.tool_started" | "run.tool_finished",
+    data: Extract<SseEvent, { event: typeof event }>["data"],
+  ): void {
+    const frame = {
+      id: this.cursor(threadId) + 1,
+      event,
+      data: sseEvents[event].parse(data),
+    } as SseEvent;
+    this.publish(threadId, frame);
   }
 
   publish(threadId: string, event: SseEvent): void {
