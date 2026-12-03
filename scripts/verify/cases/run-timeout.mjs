@@ -31,6 +31,12 @@ export default async function verifyRunTimeout() {
     let receipt;
     // Advance the real service's timer without changing the production deadline.
     mock.timers.enable({ apis: ["setTimeout"] });
+    const diagnostics = [];
+    const originalLog = console.log;
+    console.log = (...values) => {
+      diagnostics.push(values.join(" "));
+      originalLog(...values);
+    };
     try {
       receipt = await expectT2Json(
         await api.submit({ submissionId: "deadline", text: "@统筹 @简报整理 等待\n🚀" }),
@@ -45,6 +51,7 @@ export default async function verifyRunTimeout() {
       mock.timers.tick(1);
       assert.equal((await api.snapshot()).latestRun.reason, "timeout", "times out at 90,000 ms");
     } finally {
+      console.log = originalLog;
       mock.timers.reset();
       hold.resolve();
     }
@@ -66,6 +73,19 @@ export default async function verifyRunTimeout() {
     assert.deepEqual(after.drafts, []);
     assert.equal(after.page, null, "a timed-out Run cannot publish a staged Page");
     assert.equal(attempts, 1, "timeout does not restart the Run");
+    assert(
+      diagnostics.some((line) => {
+        try {
+          const entry = JSON.parse(line);
+          return (
+            entry.type === "run_summary" && entry.runId === run.id && entry.result === "timeout"
+          );
+        } catch {
+          return false;
+        }
+      }),
+      "Run timeout emits its structured summary",
+    );
 
     const retry = await expectT2Json(
       await api.submit({ submissionId: "retry-deadline", retryRunId: run.id }),

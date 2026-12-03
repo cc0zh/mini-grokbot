@@ -19,6 +19,7 @@ import { bindTools, type ToolContext } from "./tools.js";
 
 export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
 export class ModelError extends Error {}
+export class ModelConfigError extends ModelError {}
 export class ContextOverflowError extends Error {}
 const MAX_OUTPUT_TOKENS = 4_096;
 const DEFAULT_CONTEXT_WINDOW = 273_000;
@@ -26,6 +27,8 @@ export type HistoryMessage = UserMessage | Pick<BotMessage, "author" | "botId" |
 type BotTemplate = Pick<Bot, "id" | "name" | "instructions">;
 
 export interface TurnRequest extends ToolContext {
+  runId: string;
+  threadId: string;
   bot: BotTemplate;
   botsById: ReadonlyMap<BotId, Pick<Bot, "name">>;
   memberIds: readonly BotId[];
@@ -50,6 +53,7 @@ function prompt({ messages, botsById, input, page }: TurnRequest) {
 
 export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
   const config = await resolveModelConfig(env);
+  const apiSecret = config.mode === "live" ? config.apiKey : "";
   const models = createModels();
   let liveModel: Model<Api> | undefined;
   let modelContextPromise: Promise<void> | undefined;
@@ -145,6 +149,10 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
 
   async function runModelTurn(request: TurnRequest): Promise<string> {
     const { bot, botsById, memberIds, signal } = request;
+    const started = performance.now();
+    let firstTokenMs: number | undefined;
+    let upstreamStatus: number | undefined;
+    let turnLogged = false;
     const peers = memberIds
       .filter((id) => id !== bot.id)
       .map((id) => escapePromptData(botsById.get(id)?.name ?? "bot"));
@@ -223,7 +231,13 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
           contextOverflow = new ContextOverflowError("Request exceeds model context budget");
           throw contextOverflow;
         }
-        return streamFn(model, context, options);
+        return streamFn(model, context, {
+          ...options,
+          onResponse: (response, responseModel) => {
+            if (typeof response.status === "number") upstreamStatus = response.status;
+            options?.onResponse?.(response, responseModel);
+          },
+        });
       },
     });
 
@@ -233,6 +247,7 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
         return;
       const { delta } = event.assistantMessageEvent;
       if (!delta) return;
+      firstTokenMs ??= performance.now() - started;
       effect(() => request.onText(delta));
       text += delta;
     });
@@ -246,18 +261,157 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       // Agent converts streamFn throws to an assistant error; recover our business failure here.
       if (contextOverflow) throw contextOverflow;
       const last = agent.state.messages.at(-1);
+      const assistant = last?.role === "assistant" ? last : undefined;
       if (
-        last?.role !== "assistant" ||
-        last.stopReason !== "stop" ||
-        !last.content.some((block) => block.type === "text" && block.text.trim()) ||
+        assistant?.stopReason !== "stop" ||
+        !assistant?.content.some((block) => block.type === "text" && block.text.trim()) ||
         !text.trim()
       ) {
-        throw new ModelError("Model did not finish with a nonblank reply");
+        const raw =
+          typeof assistant?.errorMessage === "string"
+            ? assistant.errorMessage
+            : "Model did not finish with a nonblank reply";
+        const parsed = raw.match(/\b(400|401|403|404)\b/);
+        const status = upstreamStatus ?? (parsed ? Number(parsed[1]) : undefined);
+        const redacted = redactSecret(raw, apiSecret);
+        const details = parseUpstreamError(redacted);
+        const reason =
+          status === 401 ||
+          status === 403 ||
+          ((status === 400 || status === 404) && isKnownConfigFailure(redacted, details.code));
+        console.log(
+          JSON.stringify({
+            type: "bot_turn",
+            runId: request.runId,
+            threadId: request.threadId,
+            botId: bot.id,
+            durationMs: Math.round(performance.now() - started),
+            ...(firstTokenMs === undefined ? {} : { firstTokenMs: Math.round(firstTokenMs) }),
+            result: reason ? "model_config" : "model_error",
+            ...(status === undefined ? {} : { upstreamStatus: status }),
+            promptLength: userPrompt.length,
+            replyLength: text.length,
+            ...(details.type ? { upstreamType: details.type } : {}),
+            ...(details.code ? { upstreamCode: details.code } : {}),
+            message: redacted.slice(0, 240),
+            ...(assistant?.usage
+              ? {
+                  usage: {
+                    ...(Number.isFinite(assistant.usage.input)
+                      ? { prompt: assistant.usage.input }
+                      : {}),
+                    ...(Number.isFinite(assistant.usage.output)
+                      ? { completion: assistant.usage.output }
+                      : {}),
+                    ...(Number.isFinite(assistant.usage.cacheRead)
+                      ? { cacheRead: assistant.usage.cacheRead }
+                      : {}),
+                    ...(Number.isFinite(assistant.usage.cacheWrite)
+                      ? { cacheWrite: assistant.usage.cacheWrite }
+                      : {}),
+                  },
+                }
+              : {}),
+          }),
+        );
+        turnLogged = true;
+        throw reason ? new ModelConfigError(redacted) : new ModelError(redacted);
       }
+      console.log(
+        JSON.stringify({
+          type: "bot_turn",
+          runId: request.runId,
+          threadId: request.threadId,
+          botId: bot.id,
+          durationMs: Math.round(performance.now() - started),
+          ...(firstTokenMs === undefined ? {} : { firstTokenMs: Math.round(firstTokenMs) }),
+          result: "success",
+          ...(upstreamStatus === undefined ? {} : { upstreamStatus }),
+          promptLength: userPrompt.length,
+          replyLength: text.length,
+          ...(assistant.usage
+            ? {
+                usage: {
+                  ...(Number.isFinite(assistant.usage.input)
+                    ? { prompt: assistant.usage.input }
+                    : {}),
+                  ...(Number.isFinite(assistant.usage.output)
+                    ? { completion: assistant.usage.output }
+                    : {}),
+                  ...(Number.isFinite(assistant.usage.cacheRead)
+                    ? { cacheRead: assistant.usage.cacheRead }
+                    : {}),
+                  ...(Number.isFinite(assistant.usage.cacheWrite)
+                    ? { cacheWrite: assistant.usage.cacheWrite }
+                    : {}),
+                },
+              }
+            : {}),
+        }),
+      );
+      turnLogged = true;
       return text;
     } finally {
+      if (!turnLogged)
+        console.log(
+          JSON.stringify({
+            type: "bot_turn",
+            runId: request.runId,
+            threadId: request.threadId,
+            botId: bot.id,
+            durationMs: Math.round(performance.now() - started),
+            ...(firstTokenMs === undefined ? {} : { firstTokenMs: Math.round(firstTokenMs) }),
+            result: contextOverflow
+              ? "context_overflow"
+              : signal.aborted
+                ? signal.reason?.name === "TimeoutError"
+                  ? "timeout"
+                  : "interrupted"
+                : "model_error",
+            ...(upstreamStatus === undefined ? {} : { upstreamStatus }),
+            promptLength: userPrompt.length,
+            replyLength: text.length,
+          }),
+        );
       signal.removeEventListener("abort", abort);
       unsubscribe();
     }
   }
+}
+
+function redactSecret(message: string, key: string): string {
+  if (!key) return message;
+  const fragments = new Set([
+    key,
+    key.length >= 8 ? key.slice(0, 4) : "",
+    key.length >= 8 ? key.slice(-4) : "",
+  ]);
+  return [...fragments]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .reduce((value, fragment) => value.replaceAll(fragment, "[REDACTED]"), message);
+}
+
+function parseUpstreamError(message: string): { type?: string; code?: string } {
+  const jsonStart = message.indexOf("{");
+  const json = message.slice(Math.max(jsonStart, 0));
+  try {
+    const parsed = JSON.parse(json);
+    const error = parsed?.error ?? parsed;
+    return {
+      type: typeof error.type === "string" ? error.type : undefined,
+      code: typeof error.code === "string" ? error.code : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function isKnownConfigFailure(message: string, code?: string): boolean {
+  return (
+    ["model_not_found", "invalid_model", "unknown_model"].includes(code ?? "") ||
+    /model\s+['"`]?[^\s'"`]+['"`]?\s+(?:does not exist|not found|is unavailable)|unknown model|model not found|no such model/i.test(
+      message,
+    )
+  );
 }

@@ -29,13 +29,16 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  let stdout = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    stdout += chunk;
+  });
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (chunk) => {
     stderr += chunk;
   });
   try {
     const port = await new Promise((resolve, reject) => {
-      let stdout = "";
       const cleanup = () => {
         clearTimeout(timer);
         child.stdout.off("data", onData);
@@ -54,9 +57,11 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
             stderr,
           }),
         );
-      const onData = (chunk) => {
-        stdout += chunk;
-        const ready = /^Mini-Grokbot ready at http:\/\/127\.0\.0\.1:(\d+)\r?$/m.exec(stdout);
+      const onData = (_chunk) => {
+        const ready =
+          /^Mini-Grokbot ready at http:\/\/127\.0\.0\.1:(\d+) mode=(?:mock|live)(?: model=\S+ host=\S+)?\r?$/m.exec(
+            stdout,
+          );
         if (!ready) return;
         cleanup();
         resolve(Number(ready[1]));
@@ -65,12 +70,17 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
         () => fail(new Error("child service did not listen in 15 s")),
         15_000,
       );
-      child.stdout.setEncoding("utf8").on("data", onData);
+      child.stdout.on("data", onData);
       child.once("close", onClose);
       child.once("error", fail);
     });
     assert(Number.isSafeInteger(port) && port > 0, "child reports a loopback port");
-    return { child, origin: `http://127.0.0.1:${port}`, stderr: () => stderr };
+    return {
+      child,
+      origin: `http://127.0.0.1:${port}`,
+      stdout: () => stdout,
+      stderr: () => stderr,
+    };
   } catch (error) {
     await stopChild(child);
     throw error;
