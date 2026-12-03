@@ -271,7 +271,7 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
             ref={thread}
             aria-label="对话记录"
             tabIndex={-1}
-            className="rk-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain pt-[var(--chat-top-clearance)]"
+            className="rk-scroll relative min-h-0 flex-1 overflow-y-auto overscroll-contain pt-[var(--chat-top-clearance)]"
             onScroll={(event) => {
               const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
               tail.current = scrollHeight - clientHeight - scrollTop < 75;
