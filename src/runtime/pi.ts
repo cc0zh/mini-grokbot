@@ -231,6 +231,7 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
           contextOverflow = new ContextOverflowError("Request exceeds model context budget");
           throw contextOverflow;
         }
+        upstreamStatus = undefined;
         return streamFn(model, context, {
           ...options,
           onResponse: (response, responseModel) => {
@@ -271,14 +272,17 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
           typeof assistant?.errorMessage === "string"
             ? assistant.errorMessage
             : "Model did not finish with a nonblank reply";
-        const parsed = raw.match(/\b(400|401|403|404)\b/);
-        const status = upstreamStatus ?? (parsed ? Number(parsed[1]) : undefined);
-        const redacted = redactSecret(raw, apiSecret);
-        const details = parseUpstreamError(redacted);
+        const status = upstreamStatus;
+        const details = parseUpstreamError(raw);
+        const authFailure = status === 401 || status === 403;
+        // Authentication errors can echo provider-specific key fragments. Never forward their text.
+        const message = authFailure
+          ? "Upstream authentication or authorization failed"
+          : redactSecret(details.message ?? raw, apiSecret).slice(0, 240);
         const reason =
-          status === 401 ||
-          status === 403 ||
-          ((status === 400 || status === 404) && isKnownConfigFailure(redacted, details.code));
+          authFailure ||
+          ((status === 400 || status === 404) &&
+            isKnownConfigFailure(details.message ?? raw, details.code));
         console.log(
           JSON.stringify({
             type: "bot_turn",
@@ -291,9 +295,9 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
             ...(status === undefined ? {} : { upstreamStatus: status }),
             promptLength: userPrompt.length,
             replyLength: text.length,
-            ...(details.type ? { upstreamType: details.type } : {}),
-            ...(details.code ? { upstreamCode: details.code } : {}),
-            message: redacted.slice(0, 240),
+            ...(details.type ? { upstreamType: redactSecret(details.type, apiSecret) } : {}),
+            ...(details.code ? { upstreamCode: redactSecret(details.code, apiSecret) } : {}),
+            message,
             ...(assistant?.usage
               ? {
                   usage: {
@@ -315,7 +319,7 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
           }),
         );
         turnLogged = true;
-        throw reason ? new ModelConfigError(redacted) : new ModelError(redacted);
+        throw reason ? new ModelConfigError(message) : new ModelError(message);
       }
       console.log(
         JSON.stringify({
@@ -381,18 +385,17 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
 
 function redactSecret(message: string, key: string): string {
   if (!key) return message;
-  const fragments = new Set([
-    key,
-    key.length >= 4 ? key.slice(0, Math.min(8, Math.ceil(key.length / 2))) : "",
-    key.length >= 4 ? key.slice(-Math.min(8, Math.ceil(key.length / 2))) : "",
-  ]);
-  return [...fragments]
-    .filter(Boolean)
-    .sort((a, b) => b.length - a.length)
-    .reduce((value, fragment) => value.replaceAll(fragment, "[REDACTED]"), message);
+  return message
+    .replaceAll(key, "[REDACTED]")
+    .replace(/[\w*-]+/g, (token) =>
+      /\*{2,}/.test(token) ||
+      (key.length >= 4 && (token.includes(key.slice(0, 4)) || token.includes(key.slice(-4))))
+        ? "[REDACTED]"
+        : token,
+    );
 }
 
-function parseUpstreamError(message: string): { type?: string; code?: string } {
+function parseUpstreamError(message: string): { type?: string; code?: string; message?: string } {
   const jsonStart = message.indexOf("{");
   const json = message.slice(Math.max(jsonStart, 0));
   try {
@@ -401,6 +404,7 @@ function parseUpstreamError(message: string): { type?: string; code?: string } {
     return {
       type: typeof error.type === "string" ? error.type : undefined,
       code: typeof error.code === "string" ? error.code : undefined,
+      message: typeof error.message === "string" ? error.message : undefined,
     };
   } catch {
     return {};
@@ -412,6 +416,7 @@ function isKnownConfigFailure(message: string, code?: string): boolean {
     ["model_not_found", "invalid_model", "unknown_model"].includes(code ?? "") ||
     /model\s+['"`]?[^\s'"`]+['"`]?\s+(?:does not exist|not found|is unavailable)|unknown model|model not found|no such model/i.test(
       message,
-    )
+    ) ||
+    /\bsupported\s+API\s+model\s+names\s+are\b[^\r\n]*?\bbut\s+you\s+passed\b/i.test(message)
   );
 }

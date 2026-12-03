@@ -21,7 +21,7 @@
 - **源码落点**：`src/service/runs.ts`、`src/service/bots.ts`、`src/service/pages.ts`、`src/service/relay.ts`（接口）。Run 结束时诊断汇总只写 stdout；单 Bot 轮次诊断由运行时输出。
 - **已锁死的决策**：同线程同提交 ID、同载荷只回原 Run；显式重试另开 Run、复用原输入及执行名单。准入冻结名单和指令；运行中不可改群或删除执行名单里的 Bot，软删保留历史署名。改动代价＝改准入事务、回执契约和工作台恢复。
   - 所有轮次共享 90 秒；重启把仍在运行的记录标为失败/中断，不复跑，保留已提交回复。改动代价＝改计时、执行态、终态恢复及停止/超时用例。
-  - `timeout`、`model_error`、`model_config`、`interrupted`、`internal_error`、`context_overflow` 是 Run 失败原因。鉴权状态 401/403 分类为 `model_config`；400/404 仅在错误码明确表示模型不存在或消息明确表示模型不存在时分类为配置错误，其余归 `model_error`。只有配置错误禁用前端重试。
+  - `timeout`、`model_error`、`model_config`、`interrupted`、`internal_error`、`context_overflow` 是 Run 失败原因。只用响应对象的 HTTP 状态判定：401/403 分类为 `model_config`；400/404 仅在错误码或消息明确指向未支持的模型时归配置错误（包括 DeepSeek 列出支持的模型名并指出传入名称的提示）。没有响应状态的网络错误仍为 `model_error`。只有配置错误禁用前端重试。
   - 终态事务失败时仅尝试一次写入 `internal_error`，不重试 Page 写入或模型调用；仍写不进时，通过进程内事件与快照呈现失败并拒绝该线程的新提交，数据库恢复可写后由重启路径收束残留记录。
   - 模型共用开始时的 Page 快照；每 Run 只收一笔暂存变更，成功时随终态原子提交，失败不落盘。改动代价＝改轮次数据、暂存模型、写入事务及 Page 用例。
 
@@ -36,7 +36,7 @@
 
 - **管什么**：按群内显式 `@` 首次提及顺序去重并串行调用 Pi 1.7.0；转义资料后组装 Prompt，并转交正文增量和工具调用；维护只读工具注册表，通过显式上下文执行工具。
 - **硬边界**：不读写 SQLite、不管理 HTTP 连接，不应被浏览器直接导入；⚠ 当前已被破: 工作台与开发夹具共用运行时提及解析。
-- **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。每 Bot 轮次结构化 stdout 日志包含标识、时间、结果、上游状态、可用 usage 及正文长度；真实上游错误先脱敏当前密钥及可识别片段，不记录 prompt/reply 正文。
+- **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。每 Bot 轮次结构化 stdout 日志包含标识、时间、结果、上游状态、可用 usage 及正文长度；401/403 使用固定消息，其余上游错误先脱敏当前密钥及可识别片段，不记录 prompt/reply 正文。
 - **已锁死的决策**：不自动选 Bot；历史不裁剪、不摘要，与 Page、请求合成一条 user 消息，下位 Bot 能接续前轮已提交回复。每次发送前按字符种类估算完整输入、为输出留额度；超限不调用模型，通过 `context_overflow` 正常收束 Run，保留已提交材料。改动代价＝改轮次输入、Prompt 和接力用例。
   - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型；首次真正调用时由 Pi 动态模型目录入口惰性查询 `GET /models`，显式 `OPENAI_CONTEXT_WINDOW` 优先，其次取同一模型的 `context_window` 并缓存，均不可用时用 273,000。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
   - Pi 只挂当前 Bot 声明的工具：预设「统筹」不挂工具，「简报整理」和自建 Bot 挂 `write_page`。权限由代码决定，不入库、不进 Bot 契约；新增工具须注册并明确授权。
