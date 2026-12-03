@@ -51,8 +51,9 @@ export class ThreadEvents {
     const feed = this.feed(threadId);
     feed.events.push(event);
     if (event.event === "run.completed" || event.event === "run.failed") {
-      // Keep the active Run and one terminal Run per thread: a Run can finish
-      // between reading a snapshot (or receiving 202) and opening its stream.
+      // Keep the active Run and latest terminal Run: a Run may finish between
+      // reading a snapshot (or receiving 202) and subscribing. If the cursor is
+      // older than this window, close the stream so the client can resnapshot.
       const previousTerminal = feed.events[feed.completedEvents - 1];
       if (previousTerminal) {
         feed.discardedThrough = previousTerminal.id;
@@ -68,8 +69,6 @@ export class ThreadEvents {
   // Changes: single-process feed and abortable waits; no database replay or external fanout.
   async *follow(threadId: string, cursor: number, signal: AbortSignal) {
     const feed = this.feed(threadId);
-    // If a subscriber falls behind the retained window, end the connection so it
-    // can resume from a fresh snapshot instead of silently skipping any frames.
     while (!signal.aborted && cursor >= feed.discardedThrough) {
       const first = feed.events[0];
       const next = first ? feed.events[Math.max(0, cursor - first.id + 1)] : undefined;
