@@ -34,7 +34,7 @@
 
 @layer components {
   .shell {
-    @apply mx-auto grid h-dvh w-full max-w-7xl grid-rows-[auto_auto_minmax(0,1fr)] px-6;
+    @apply mx-auto grid h-dvh min-h-138 w-full max-w-7xl grid-rows-[auto_auto_minmax(0,1fr)] px-6;
     padding-bottom: max(--spacing(6), env(safe-area-inset-bottom));
   }
 
@@ -339,7 +339,7 @@
   }
 
   textarea {
-    @apply block min-h-18 w-full resize-none rounded-panel bg-transparent px-3 pt-3 text-base/6 wrap-anywhere placeholder:text-muted-foreground focus-visible:outline-none md:text-body;
+    @apply block max-h-27 min-h-18 w-full resize-y rounded-panel bg-transparent px-3 pt-3 text-base/6 wrap-anywhere placeholder:text-muted-foreground focus-visible:outline-none md:max-h-35 md:text-body;
   }
 
   .composer-actions {

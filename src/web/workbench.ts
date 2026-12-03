@@ -310,10 +310,12 @@ function renderPage(page: Page | null) {
     }
     const paragraph = el("p", "page-block", label ? block.text.slice(label[0].length) : block.text);
     paragraph.dataset.blockId = block.id;
-    paragraph.toggleAttribute(
-      "data-updated",
-      previousBlocks.has(block.id) && previousBlocks.get(block.id) !== block.text,
-    );
+    if (previousBlocks.has(block.id) && previousBlocks.get(block.id) !== block.text) {
+      paragraph.setAttribute("data-updated", "");
+      paragraph.addEventListener("animationend", () => paragraph.removeAttribute("data-updated"), {
+        once: true,
+      });
+    }
     section.append(paragraph);
   }
 }
