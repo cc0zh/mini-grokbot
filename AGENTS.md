@@ -1,9 +1,17 @@
 # Repository rules
 
-- V1 scope and acceptance live in `docs/handoff.md`; this T0 branch must not implement T1/T2/T3 business behavior.
-- Node `>=22.19.0`, one pnpm package, TypeScript, Hono REST/SSE, Zod, and direct `node:sqlite` SQL; Pi SDK packages stay pinned to `1.7.0`.
-- `src/contracts.ts` is the shared source of truth for HTTP, SSE, types, and Zod schemas. Keep SQLite constraints in `src/db.ts` aligned with it.
-- Never add unit tests. `pnpm test` runs the real-service HTTP/SSE smoke entry point; use `AI_MODE=mock` for offline verification.
-- Read upstream `elie222/rakazo@903a9e3` before solving an unclear implementation problem. Reused code must retain its applicable attribution and Apache-2.0 notices.
-- Keep changes inside the task's allowed scope; do not create speculative interfaces, persistence, configuration, or abstractions for deferred work.
-- Put mechanically enforceable policy in code or CI; do not duplicate machine-verifiable contracts in prose.
+[V1 scope, acceptance, and upstream attribution](docs/handoff.md)
+
+| Rule                                                                                                                           | Enforced by                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Give each smoke case file exactly one export: its default case function.                                                       | [Filename discovery and export check in the smoke runner](scripts/verify-bot-team.mjs) |
+| All smoke cases must pass in mock mode.                                                                                        | [CI runs the full discovered suite](.github/workflows/ci.yml)                          |
+| An idle thread's event buffer must not grow with completed Runs.                                                               | [200-Run retention case in the CI suite](scripts/verify/cases/event-retention.mjs)     |
+| Code and Markdown in Biome's configured scope must pass lint.                                                                  | [CI runs pnpm lint](.github/workflows/ci.yml)                                          |
+| Keep AGENTS.md at most 80 lines; enforce checkable rules in code or CI and label only approved exceptions docs-only.           | [Rule table audit in CI](scripts/audit-agents.mjs)                                     |
+| Do not add unit tests. Put new end-to-end cases in `scripts/verify/cases/`.                                                    | [CI diff audit](scripts/audit-diff.mjs)                                                |
+| Pin both Pi SDK dependencies to exact `1.7.0` and `engines.node` to `>=22.19.0`.                                               | [Manifest audit in CI](scripts/audit-agents.mjs)                                       |
+| Use one pnpm package, TypeScript, direct `node:sqlite` SQL (no ORM), Hono REST/SSE, and Zod.                                   | docs-only: [V1 handoff](docs/handoff.md)                                               |
+| Use `src/contracts.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.                | docs-only: [V1 handoff](docs/handoff.md)                                               |
+| Consult `elie222/rakazo@903a9e3` for unclear implementation work; retain attribution and Apache-2.0 notices when reusing code. | docs-only: [V1 handoff](docs/handoff.md)                                               |
+| Stay within task scope; do not add speculative interfaces, persistence, configuration, or abstractions.                        | docs-only: [V1 handoff](docs/handoff.md)                                               |
