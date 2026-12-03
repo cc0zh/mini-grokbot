@@ -1,5 +1,5 @@
 /**
- * The briefing page, full height: close at the top left, the title pill centred above it, and the
+ * The briefing page, full height: back to chat at the top left, a centred title pill, and the
  * page itself scrolling under that row.
  *
  * Adapted from elie222/rakazo@903a9e3 (Apache-2.0), with these sources:
@@ -17,13 +17,12 @@
  * Changes: no rename, Download PDF, sharing, drawing sandbox, desktop window chrome, docked
  * composer or print rules; the dialog, overlay, focus and keyboard handling stay with the caller,
  * so this is a plain `h-full` component that owns only its own vertical scroll. Page content is
- * this service's committed blocks, not a bot-authored document, so block text is rendered
- * literally and only the two plain-text section labels of `renderPage` in `src/web/workbench.ts`
- * are recognised; the pending section is a headed section whose blocks sit in the kit's `warning`
- * callout. Type uses this app's scale (`text-body-lg` prose) and the document runs wide with
- * viewport gutters instead of the kit's 700px column.
+ * this service's committed text blocks. Recognise the existing plain-text section labels and
+ * lay out numbered plain-text key points while preserving block order; no HTML or Markdown
+ * interpretation. The pending section uses the kit's `warning` callout. The centred reading
+ * column follows the kit's bounded document layout with this app's Chinese type scale.
  */
-import { X } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import type { Page, PageBlock } from "../contracts.js";
 
 /** Optional plain-text section labels; all other text is literal, with no inferred claims. */
@@ -130,6 +129,14 @@ function WarningIcon() {
 
 const PROSE = "m-0 text-body-lg text-foreground/90 whitespace-pre-wrap [overflow-wrap:anywhere]";
 const HEADING = "m-0 text-heading2 font-medium text-foreground";
+const updatedAt = new Intl.DateTimeFormat("zh-CN", {
+  month: "numeric",
+  day: "numeric",
+  weekday: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
 
 function Blocks({ blocks, className }: { blocks: readonly PageBlock[]; className: string }) {
   return (
@@ -166,8 +173,35 @@ function Confirmed({ heading, blocks }: { heading: Heading; blocks: readonly Pag
   return (
     <section className="flex min-w-0 flex-col gap-3" data-headed={heading ? true : undefined}>
       {heading ? <h2 className={HEADING}>{heading}</h2> : null}
-      <Blocks blocks={blocks} className={PROSE} />
+      {heading === "已确认" ? (
+        blocks.map((block) => <ConfirmedBlock key={block.id} block={block} />)
+      ) : (
+        <Blocks blocks={blocks} className={PROSE} />
+      )}
     </section>
+  );
+}
+
+function ConfirmedBlock({ block }: { block: PageBlock }) {
+  // Only complete, sequential plain-text lists qualify; other blocks stay literal.
+  const items = block.text
+    .split(/\r?\n/)
+    .map((line) => /^(\d+)\. (.{1,32}?[：:])(.+)$/u.exec(line));
+  if (items.length < 2 || !items.every((item, index) => item?.[1] === String(index + 1))) {
+    return <Blocks blocks={[block]} className={PROSE} />;
+  }
+  return (
+    <ol data-block-id={block.id} className="list-none space-y-3 text-body-lg sm:space-y-5">
+      {items.map((item) => (
+        <li key={item?.[1]} className="ps-1 text-foreground/90 wrap-anywhere whitespace-pre-wrap">
+          <span aria-hidden="true" className="inline-block pe-2 text-muted-foreground">
+            {item?.[1]}.
+          </span>
+          <strong className="font-semibold text-foreground">{item?.[2]}</strong>
+          {item?.[3]}
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -181,34 +215,43 @@ export function BriefingPage({ page, onClose }: { page: Page | null; onClose: ()
   const title = "本周简报";
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-hidden bg-card text-foreground">
-      <header className="relative flex h-[50px] shrink-0 items-center justify-center px-[52px]">
+      <header className="relative flex h-14 shrink-0 items-center justify-center px-[100px]">
         <button
           type="button"
           onClick={onClose}
-          aria-label="返回对话"
-          className="absolute top-[7px] left-[11px] grid size-9 place-items-center rounded-full border border-foreground/[0.06] text-foreground/90 outline-none hover:bg-foreground/[0.06] focus-visible:ring-2 focus-visible:ring-ring"
+          className="absolute start-2 inline-flex min-h-10 items-center gap-1 rounded-full border border-input bg-muted px-2 text-body-sm font-medium text-foreground hover:bg-accent sm:start-4 sm:gap-2 sm:px-3"
         >
-          <X className="size-[18px]" strokeWidth={1.7} />
+          <ArrowLeft size={16} strokeWidth={1.7} aria-hidden="true" />
+          返回对话
         </button>
-        <p className="m-0 flex h-11 min-w-0 max-w-full items-center gap-3 rounded-full bg-card pr-[15px] pl-[11px] text-body font-medium text-foreground ring-[0.5px] ring-foreground/[0.06]">
+        <p className="m-0 flex h-11 min-w-0 max-w-full items-center gap-2 rounded-full bg-card pr-[15px] pl-[11px] text-body font-medium text-foreground ring-[0.5px] ring-foreground/[0.06] sm:gap-3">
           <PageIcon className="h-5 w-4 shrink-0" />
           <span className="truncate">{title}</span>
         </p>
       </header>
       <section
         aria-label={title}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]"
+        className="rk-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain"
       >
         <article
           data-page-id={page?.id}
           data-version={page ? String(page.version) : undefined}
-          className="mx-auto flex w-full max-w-[1420px] min-w-0 flex-col gap-7 px-4 pt-4 pb-16 sm:px-[5vw] sm:pt-8 lg:pt-12"
+          className="mx-auto flex w-full max-w-[48rem] min-w-0 flex-col gap-6 px-4 pt-5 pb-10 sm:gap-8 sm:px-6 sm:pt-9 sm:pb-12"
         >
-          <header className="flex flex-col gap-3">
+          <header className="flex flex-col gap-2 border-b border-border pb-5 sm:gap-3 sm:pb-6">
             <h1 className="m-0 text-display font-semibold [overflow-wrap:anywhere]">{title}</h1>
-            {page ? null : (
-              <p className="m-0 text-body-lg text-foreground/60">接力结束后，成果会留在这一页。</p>
-            )}
+            <p className="m-0 text-body-sm text-muted-foreground sm:text-body-lg">
+              {page ? (
+                <>
+                  整理自对话里的工作记录 · 更新于{" "}
+                  <time dateTime={page.updatedAt}>
+                    {updatedAt.format(new Date(page.updatedAt))}
+                  </time>
+                </>
+              ) : (
+                "接力结束后，成果会留在这一页。"
+              )}
+            </p>
           </header>
           {page
             ? group(page.blocks).map((section) =>
@@ -229,7 +272,7 @@ export function BriefingPage({ page, onClose }: { page: Page | null; onClose: ()
                 </section>
               ))}
           {page ? (
-            <p className="m-0 mt-2 text-body-sm text-foreground/50">
+            <p className="m-0 border-t border-border pt-4 text-body-sm text-muted-foreground">
               在对话中告诉简报整理，只改你指定的内容。
             </p>
           ) : null}
