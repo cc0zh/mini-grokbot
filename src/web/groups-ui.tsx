@@ -23,7 +23,7 @@ import {
   MAX_BOT_INSTRUCTIONS,
   MAX_BOTS,
 } from "../contracts.js";
-import { BotAvatar, GroupAvatar } from "./bot-avatar.js";
+import { BotAvatar, botColor, GroupAvatar } from "./bot-avatar.js";
 import "./groups-ui.css";
 
 interface SidebarProps {
@@ -108,6 +108,11 @@ export function GroupsSidebar({
           新建 Bot
         </button>
       </div>
+      {bots.length === 0 && (
+        <p className="px-2.5 text-body-sm text-muted-foreground">
+          还没有 Bot。新建一个，再加入群组。
+        </p>
+      )}
       {bots.map((bot) => (
         <button
           type="button"
@@ -137,7 +142,7 @@ export function GroupsSidebar({
           <span className="text-heading3 font-semibold">工作区</span>
           <button
             type="button"
-            className="rounded-full p-2 hover:bg-accent"
+            className="grid size-11 place-items-center rounded-full hover:bg-accent"
             aria-label="关闭侧栏"
             onClick={closeDrawer}
           >
@@ -150,7 +155,7 @@ export function GroupsSidebar({
   );
 }
 
-function FormDialog({
+function FormDialog<T>({
   title,
   children,
   valid,
@@ -165,9 +170,9 @@ function FormDialog({
   children: ReactNode;
   valid: boolean;
   submitLabel: string;
-  onSubmit: () => Promise<void>;
+  onSubmit: () => Promise<T>;
   onClose: () => void;
-  onSuccess?: () => void;
+  onSuccess?: (result: T) => void;
   extra?: ReactNode;
   destructive?: boolean;
 }) {
@@ -197,8 +202,7 @@ function FormDialog({
           setBusy(true);
           setError("");
           try {
-            await onSubmit();
-            onSuccess();
+            onSuccess(await onSubmit());
           } catch (cause) {
             setError(cause instanceof Error ? cause.message : "操作未完成，请重试。");
             setBusy(false);
@@ -233,16 +237,20 @@ function FormDialog({
 export function GroupDialog({
   group,
   bots,
+  initialBotId,
   onSave,
   onClose,
 }: {
   group?: Group;
   bots: readonly Bot[];
+  initialBotId?: string;
   onClose: () => void;
   onSave: (value: CreateGroup) => Promise<void>;
 }) {
   const [name, setName] = useState(group?.name ?? "");
-  const [selected, setSelected] = useState<string[]>(group?.botIds ?? []);
+  const [selected, setSelected] = useState<string[]>(() =>
+    group ? group.botIds : bots.filter((bot) => bot.id === initialBotId).map((bot) => bot.id),
+  );
   const value = { name: name.trim(), botIds: selected };
   return (
     <FormDialog
@@ -307,26 +315,52 @@ const colorNames = {
   purple: "紫色",
 } satisfies Record<Bot["color"], string>;
 
+// Adapted from elie222/rakazo@903a9e3 packages/core/src/bots/bot-look.ts (Apache-2.0).
+// Prefer the first unused contract color before a random pick. Unlike Rakazo, the
+// server assigns the identity, so show only the chosen color until the Bot exists.
+function newBotColor(bots: readonly Bot[]) {
+  const palette = botColorSchema.options;
+  const used = new Set(bots.map((bot) => bot.color));
+  return (
+    palette.find((color) => !used.has(color)) ??
+    palette[Math.floor(Math.random() * palette.length)] ??
+    botColorSchema.enum.blue
+  );
+}
+
+function ColorSample({ color, size }: { color: Bot["color"]; size: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="block rounded-full"
+      style={{ backgroundColor: botColor[color], width: size, height: size }}
+    />
+  );
+}
+
 export function BotDialog({
   bot,
+  bots,
   onClose,
   onSave,
+  onCreated,
   onDelete,
 }: {
   bot?: Bot;
+  bots: readonly Bot[];
   onClose: () => void;
-  onSave: (value: CreateBot) => Promise<void>;
+  onSave: (value: CreateBot) => Promise<Bot>;
+  onCreated?: (bot: Bot) => void;
   onDelete?: () => Promise<void>;
 }) {
   const [name, setName] = useState(bot?.name ?? "");
-  const [color, setColor] = useState<Bot["color"]>(bot?.color ?? botColorSchema.enum.blue);
+  const [color, setColor] = useState(() => bot?.color ?? newBotColor(bots));
   const [instructions, setInstructions] = useState(bot?.instructions ?? "");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const hint = useId();
   const radioName = useId();
   const validName = botNameSchema.safeParse(name).success;
   const value = { name, color, instructions };
-  const preview = { id: bot?.id ?? "preview", color };
   if (confirmDelete && bot && onDelete)
     return (
       <FormDialog
@@ -350,6 +384,7 @@ export function BotDialog({
       submitLabel={bot ? "保存更改" : "创建 Bot"}
       onSubmit={() => onSave(value)}
       onClose={onClose}
+      onSuccess={bot ? onClose : (onCreated ?? onClose)}
       extra={
         bot &&
         onDelete && (
@@ -364,7 +399,11 @@ export function BotDialog({
       }
     >
       <div className="flex justify-center">
-        <BotAvatar bot={preview} size={64} />
+        {bot ? (
+          <BotAvatar bot={{ id: bot.id, color }} size={64} />
+        ) : (
+          <ColorSample color={color} size={64} />
+        )}
       </div>
       <label className="groups-field">
         Bot 名称
@@ -398,7 +437,7 @@ export function BotDialog({
                 checked={color === option}
                 onChange={() => setColor(option)}
               />
-              <BotAvatar bot={{ ...preview, color: option }} size={22} />
+              <ColorSample color={option} size={22} />
             </label>
           ))}
         </div>
