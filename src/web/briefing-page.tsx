@@ -21,8 +21,10 @@
  * lay out numbered plain-text key points while preserving block order; no HTML or Markdown
  * interpretation. The pending section uses the kit's `warning` callout. The centred reading
  * column follows the kit's bounded document layout with this app's Chinese type scale.
+ * T4.5: mark changed committed blocks without decorating unchanged content.
  */
 import { ArrowLeft } from "lucide-react";
+import { useRef, useState } from "react";
 import type { Page, PageBlock } from "../contracts.js";
 
 /** Optional plain-text section labels; all other text is literal, with no inferred claims. */
@@ -138,11 +140,23 @@ const updatedAt = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 
-function Blocks({ blocks, className }: { blocks: readonly PageBlock[]; className: string }) {
+function Blocks({
+  blocks,
+  changed,
+}: {
+  blocks: readonly PageBlock[];
+  changed: ReadonlySet<string>;
+}) {
   return (
     <>
       {blocks.map((block) => (
-        <p key={block.id} data-block-id={block.id} dir="auto" className={className}>
+        <p
+          key={block.id}
+          data-block-id={block.id}
+          data-block-changed={changed.has(block.id) || undefined}
+          dir="auto"
+          className={PROSE}
+        >
           {block.text}
         </p>
       ))}
@@ -151,7 +165,13 @@ function Blocks({ blocks, className }: { blocks: readonly PageBlock[]; className
 }
 
 /** Blocks under 待确认: a headed section holding the kit's warning callout. */
-function Pending({ blocks }: { blocks: readonly PageBlock[] }) {
+function Pending({
+  blocks,
+  changed,
+}: {
+  blocks: readonly PageBlock[];
+  changed: ReadonlySet<string>;
+}) {
   return (
     <section className="flex min-w-0 flex-col gap-3" data-headed>
       <h2 className={HEADING}>待确认</h2>
@@ -162,36 +182,40 @@ function Pending({ blocks }: { blocks: readonly PageBlock[] }) {
       >
         <WarningIcon />
         <div className="flex min-w-0 flex-col gap-2">
-          <Blocks blocks={blocks} className={PROSE} />
+          <Blocks blocks={blocks} changed={changed} />
         </div>
       </div>
     </section>
   );
 }
 
-function Confirmed({ heading, blocks }: { heading: Heading; blocks: readonly PageBlock[] }) {
+function Confirmed({ heading, blocks, changed }: Group & { changed: ReadonlySet<string> }) {
   return (
     <section className="flex min-w-0 flex-col gap-3" data-headed={heading ? true : undefined}>
       {heading ? <h2 className={HEADING}>{heading}</h2> : null}
       {heading === "已确认" ? (
-        blocks.map((block) => <ConfirmedBlock key={block.id} block={block} />)
+        blocks.map((block) => <ConfirmedBlock key={block.id} block={block} changed={changed} />)
       ) : (
-        <Blocks blocks={blocks} className={PROSE} />
+        <Blocks blocks={blocks} changed={changed} />
       )}
     </section>
   );
 }
 
-function ConfirmedBlock({ block }: { block: PageBlock }) {
+function ConfirmedBlock({ block, changed }: { block: PageBlock; changed: ReadonlySet<string> }) {
   // Only complete, sequential plain-text lists qualify; other blocks stay literal.
   const items = block.text
     .split(/\r?\n/)
     .map((line) => /^(\d+)\. (.{1,32}?[：:])(.+)$/u.exec(line));
   if (items.length < 2 || !items.every((item, index) => item?.[1] === String(index + 1))) {
-    return <Blocks blocks={[block]} className={PROSE} />;
+    return <Blocks blocks={[block]} changed={changed} />;
   }
   return (
-    <ol data-block-id={block.id} className="list-none space-y-3 text-body-lg sm:space-y-5">
+    <ol
+      data-block-id={block.id}
+      data-block-changed={changed.has(block.id) || undefined}
+      className="list-none space-y-3 text-body-lg sm:space-y-5"
+    >
       {items.map((item) => (
         <li key={item?.[1]} className="ps-1 text-foreground/90 wrap-anywhere whitespace-pre-wrap">
           <span aria-hidden="true" className="inline-block pe-2 text-muted-foreground">
@@ -214,20 +238,27 @@ const PLACEHOLDERS = [
 export function BriefingPage({
   page,
   groupName,
+  changedBlockIds,
   onClose,
 }: {
   page: Page | null;
   groupName?: string | undefined;
+  changedBlockIds?: readonly string[] | undefined;
   onClose: () => void;
 }) {
   const title = groupName ? `${groupName} · 简报` : "本周简报";
+  const revision = page ? `${page.id}:${page.version}` : "";
+  const [dismissed, setDismissed] = useState("");
+  const close = useRef<HTMLButtonElement>(null);
+  const changed = new Set(revision === dismissed ? undefined : changedBlockIds);
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-hidden bg-card text-foreground">
       <header className="relative flex h-14 shrink-0 items-center justify-center px-[100px]">
         <button
+          ref={close}
           type="button"
           onClick={onClose}
-          className="absolute start-2 inline-flex min-h-10 items-center gap-1 rounded-full border border-input bg-muted px-2 text-body-sm font-medium text-foreground hover:bg-accent sm:start-4 sm:gap-2 sm:px-3"
+          className="absolute start-2 inline-flex min-h-11 items-center gap-1 rounded-full border border-input bg-muted px-2 text-body-sm font-medium text-foreground hover:bg-accent sm:start-4 sm:gap-2 sm:px-3"
         >
           <ArrowLeft size={16} strokeWidth={1.7} aria-hidden="true" />
           返回对话
@@ -260,16 +291,32 @@ export function BriefingPage({
                 "接力结束后，成果会留在这一页。"
               )}
             </p>
+            {changed.size ? (
+              <div className="flex flex-wrap items-center gap-x-2 text-body-sm text-muted-foreground">
+                <span>已高亮本次改动（{changed.size} 处）</span>
+                <button
+                  type="button"
+                  className="min-h-11 rounded-lg px-2 text-foreground underline underline-offset-4 hover:bg-accent"
+                  onClick={() => {
+                    close.current?.focus({ preventScroll: true });
+                    setDismissed(revision);
+                  }}
+                >
+                  清除高亮
+                </button>
+              </div>
+            ) : null}
           </header>
           {page
             ? group(page.blocks).map((section) =>
                 section.heading === "待确认" ? (
-                  <Pending key={section.blocks[0]?.id} blocks={section.blocks} />
+                  <Pending key={section.blocks[0]?.id} blocks={section.blocks} changed={changed} />
                 ) : (
                   <Confirmed
                     key={section.blocks[0]?.id}
                     heading={section.heading}
                     blocks={section.blocks}
+                    changed={changed}
                   />
                 ),
               )

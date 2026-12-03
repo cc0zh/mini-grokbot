@@ -1,5 +1,7 @@
 import {
   type BotId,
+  botNameKey,
+  type Page,
   RUN_TIMEOUT_MS,
   type SseEvent,
   type SubmitRun,
@@ -9,7 +11,9 @@ import {
 import { resolveBotOrder } from "../runtime/mentions.js";
 import { ApiError, type createApi } from "./api.js";
 import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js";
+import { readDraft, writeDraft } from "./composer-draft.js";
 import { SAMPLE_TEXT } from "./example.js";
+import { changedPageBlocks } from "./page-changes.js";
 
 const backoff = [1200, 2000, 3200, 5000];
 const busyNote = "这条线程已有新进度，正在核对。";
@@ -32,8 +36,7 @@ export type RunNotice = {
 };
 
 type Composition = {
-  material: string;
-  selected: BotId[] | undefined;
+  material: string | null;
   note: string;
   pending: { body: SubmitRun; material?: string } | undefined;
   sending: boolean;
@@ -43,8 +46,53 @@ type ActiveThread = {
   controller: AbortController;
   snapshot?: ThreadSnapshot;
   stoppingRunId?: string;
+  completedRunId?: string;
   composition: Composition;
 };
+
+type Member = Pick<ThreadSnapshot["bots"][number], "id" | "name">;
+type PageResult = { page: Page; runId: string | undefined; changedBlockIds: string[] };
+
+function currentMembers(snapshot: ThreadSnapshot) {
+  return snapshot.memberIds.flatMap((id) => {
+    const bot = snapshot.bots.find((item) => item.id === id && !item.removed);
+    return bot ? [bot] : [];
+  });
+}
+
+function prefixFor(ids: readonly BotId[], members: readonly Member[]) {
+  return ids
+    .flatMap((id) => {
+      const bot = members.find((member) => member.id === id);
+      return bot ? [`@${bot.name} `] : [];
+    })
+    .join("");
+}
+
+/** Chips edit the leading recipient list. Mentions in the body stay as typed. */
+function splitRecipients(text: string, members: readonly Member[]) {
+  const selected: BotId[] = [];
+  let end = 0;
+  for (const token of text.matchAll(/@([\p{L}\p{N}\p{M}_-]+)(?:\r\n|\s|$)/gu)) {
+    if (token.index !== end) break;
+    const id = members.find(({ name }) => botNameKey(name) === botNameKey(token[1] ?? ""))?.id;
+    if (!id) break;
+    if (!selected.includes(id)) selected.push(id);
+    end += token[0].length;
+  }
+  return { selected, body: text.slice(end) };
+}
+
+function initialMaterial(snapshot: ThreadSnapshot) {
+  const members = currentMembers(snapshot);
+  const lastInput = snapshot.messages.findLast((message) => message.author === "user");
+  const lastRecipients =
+    lastInput &&
+    (snapshot.latestRun?.inputMessageId === lastInput.id
+      ? snapshot.latestRun.botIds
+      : resolveBotOrder(lastInput.text, members));
+  return prefixFor(Array.isArray(lastRecipients) ? lastRecipients : snapshot.memberIds, members);
+}
 
 function eventBotIds(frame: SseEvent): readonly BotId[] {
   switch (frame.event) {
@@ -81,16 +129,41 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   let scrollRequest = 0;
   let stream = Promise.resolve();
   const compositions = new Map<string, Composition>();
+  const pageResults = new Map<string, PageResult>();
   const listeners = new Set<() => void>();
+
+  function updateSnapshot(scope: ActiveThread, next: ThreadSnapshot, pageRunId?: string) {
+    const previousRun = scope.snapshot?.latestRun;
+    const run = next.latestRun;
+    if (
+      run?.status === "completed" &&
+      previousRun?.status === "running" &&
+      run.id === previousRun.id
+    ) {
+      scope.completedRunId = run.id;
+    }
+    const page = next.page;
+    if (page) {
+      const previous = pageResults.get(scope.id);
+      if (previous?.page.id !== page.id || previous.page.version !== page.version) {
+        pageResults.set(scope.id, {
+          page,
+          // A committed Page uses the same timestamp as its completing Run.
+          runId:
+            pageRunId ??
+            (run?.status === "completed" && run.endedAt === page.updatedAt ? run.id : undefined),
+          changedBlockIds: changedPageBlocks(previous?.page ?? null, page),
+        });
+      }
+    }
+    scope.snapshot = next;
+  }
 
   function readView() {
     const snapshot = current?.snapshot;
     const composition = current?.composition;
     const pending = composition?.pending;
-    const members = (snapshot?.memberIds ?? []).flatMap((id) => {
-      const bot = snapshot?.bots.find((item) => item.id === id && !item.removed);
-      return bot ? [bot] : [];
-    });
+    const members = snapshot ? currentMembers(snapshot) : [];
     const groups =
       workspace?.groups.map((group) =>
         group.id === snapshot?.thread.id
@@ -103,7 +176,8 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       ) ?? [];
     const group = groups.find(({ id }) => id === current?.id);
     const availableIds = members.map(({ id }) => id);
-    const selected = composition?.selected?.filter((id) => availableIds.includes(id));
+    const material = composition?.material ?? "";
+    const { selected, body } = splitRecipients(material, members);
     const run = snapshot?.latestRun;
     const activeId = run?.status === "running" ? (run.activeBotId ?? run.botIds[0]) : undefined;
     const active = snapshot?.bots.find(({ id }) => id === activeId);
@@ -162,7 +236,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           },
         ];
       }
-    } else if (run?.status === "completed") {
+    } else if (run?.status === "completed" && current?.completedRunId === run.id) {
       notice.title = "接力完成";
       notice.style = "completed";
     } else if (turn && !draft?.text) notice.title = `${turn.name}正在思考`;
@@ -180,8 +254,10 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       turn,
       draft,
       notice,
-      material: composition?.material ?? "",
-      selected: selected?.length ? selected : availableIds,
+      material,
+      hasMaterial: Boolean(body.trim()),
+      selected,
+      pageResult: current && pageResults.get(current.id),
       note:
         composition?.note ||
         (run?.status === "failed" && run.botIds.some((id) => !availableIds.includes(id))
@@ -224,9 +300,8 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     navigation += 1;
     current?.controller.abort();
     const composition = compositions.get(id) ?? {
-      material: "",
+      material: readDraft(id),
       note: "",
-      selected: undefined,
       pending: undefined,
       sending: false,
     };
@@ -239,7 +314,8 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     try {
       const snapshot = await client.snapshot(id);
       if (current !== scope) return;
-      scope.snapshot = snapshot;
+      updateSnapshot(scope, snapshot);
+      composition.material ??= initialMaterial(snapshot);
       connection = "ready";
       render();
       if (snapshot.latestRun?.status === "running") watch(scope);
@@ -271,8 +347,12 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     let unavailable = false;
     try {
       const receipt = await client.submit(scope.id, request.body);
-      scope.snapshot = applyReceipt(scope.snapshot, receipt);
-      if (composition.material === request.material) composition.material = "";
+      const snapshot = applyReceipt(scope.snapshot, receipt);
+      updateSnapshot(scope, snapshot);
+      if (composition.material === request.material) {
+        composition.material = prefixFor(receipt.run.botIds, currentMembers(snapshot));
+        writeDraft(scope.id, null);
+      }
       composition.pending = undefined;
       sent = true;
     } catch (error) {
@@ -369,7 +449,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
         if (refresh) {
           const snapshot = await client.snapshot(threadId);
           if (switched.aborted) return;
-          scope.snapshot = snapshot;
+          updateSnapshot(scope, snapshot);
           refresh = false;
           if (scope.composition.note === busyNote) scope.composition.note = "";
           render();
@@ -405,10 +485,15 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
               refresh = true;
               return false;
             }
-            scope.snapshot = applyEvent(snapshot, event);
+            const next = applyEvent(snapshot, event);
+            updateSnapshot(
+              scope,
+              next,
+              event.event === "run.completed" && event.data.page ? event.data.run.id : undefined,
+            );
             connection = "ready";
             render();
-            return scope.snapshot.latestRun?.status === "running";
+            return next.latestRun?.status === "running";
           },
           touch,
         );
@@ -443,34 +528,26 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   function edit(text: string) {
     if (!current?.snapshot) return;
     current.composition.material = text;
+    writeDraft(current.id, text);
     current.composition.note = "";
     render();
   }
 
   function toggle(id: BotId) {
     if (!current?.snapshot) return;
-    const { composition } = current;
-    const selected = view.selected;
-    if (selected.includes(id) && selected.length === 1) composition.note = "至少保留一位收件岗位。";
-    else {
-      composition.selected = selected.includes(id)
-        ? selected.filter((bot) => bot !== id)
-        : [...selected, id];
-      composition.note = "";
-    }
-    render();
+    const { material, members } = view;
+    const { selected, body } = splitRecipients(material, members);
+    const next = selected.includes(id) ? selected.filter((bot) => bot !== id) : [...selected, id];
+    edit(prefixFor(next, members) + body);
   }
 
   function send() {
-    if (view.locked || !current || !view.material.trim() || !view.members.length) return;
-    const { material, members, selected } = view;
-    // Default chips are a shortcut for plain material, never a rewrite of a typed @ token.
-    const mentions =
-      view.isDefault && resolveBotOrder(material, members) === "missing_mention"
-        ? members.filter(({ id }) => selected.includes(id)).map(({ name }) => `@${name}`)
-        : [];
-    const text = mentions.length ? `${mentions.join(" ")}\n${material}` : material;
-    current.composition.pending = { body: { submissionId: crypto.randomUUID(), text }, material };
+    if (view.locked || !current || !view.hasMaterial || !view.members.length) return;
+    const { material } = view;
+    current.composition.pending = {
+      body: { submissionId: crypto.randomUUID(), text: material },
+      material,
+    };
     void submit(current);
   }
 
@@ -493,6 +570,12 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     toggle,
     send,
     stop,
-    useExample: () => edit(SAMPLE_TEXT),
+    useExample: () =>
+      edit(
+        prefixFor(
+          view.selected.length ? view.selected : view.members.map(({ id }) => id),
+          view.members,
+        ) + SAMPLE_TEXT,
+      ),
   };
 }

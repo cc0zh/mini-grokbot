@@ -4,24 +4,26 @@
 // circle send action; limit the mention suggestions to the current group's roster.
 // Changes for T4: adapt composer-parts.tsx's adjacent outlined Square stop button
 // to the workbench tokens and keep the draft editable while the Run is active.
-import { ArrowUp, AtSign, Check, Plus, Sparkles, Square } from "lucide-react";
+// T4.5 adapts apps/web/src/lib/composer/composer-enter-to-send-pref.ts (Apache-2.0):
+// use the primary-pointer default without adding settings; mention selection takes priority.
+import { ArrowUp, Check, Plus, Sparkles, Square } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { type Bot, type BotId, botNameKey } from "../contracts.js";
 import { BotAvatar } from "./bot-avatar.js";
 
-const circle = "flex size-9 shrink-0 items-center justify-center rounded-full";
+const circle = "flex size-11 shrink-0 items-center justify-center rounded-full sm:size-9";
 const mentionAtCaret = /(?<![\p{Script=Latin}\p{N}_@-])@([\p{L}\p{N}\p{M}_-]*)$/u;
 
 export function Composer({
   bots,
   selected,
   material,
+  hasMaterial,
   locked,
   running,
   stopping,
   hasPage,
   showExample,
-  defaultRecipients,
   note,
   onChange,
   onToggle,
@@ -32,12 +34,12 @@ export function Composer({
   bots: readonly Bot[];
   selected: readonly BotId[];
   material: string;
+  hasMaterial: boolean;
   locked: boolean;
   running: boolean;
   stopping: boolean;
   hasPage: boolean;
   showExample: boolean;
-  defaultRecipients: boolean;
   note: string;
   onChange: (text: string) => void;
   onToggle: (id: BotId) => void;
@@ -46,6 +48,7 @@ export function Composer({
   onStop: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const wasRunning = useRef(running);
   const roleTrigger = useRef<HTMLButtonElement>(null);
   const firstRole = useRef<HTMLButtonElement>(null);
   const [rolesOpen, setRolesOpen] = useState(true);
@@ -54,6 +57,7 @@ export function Composer({
   const [highlight, setHighlight] = useState(0);
   const nextCaret = useRef<number>(undefined);
   const listId = useId();
+  const rolesId = useId();
   const token =
     caret === undefined || dismissed ? null : mentionAtCaret.exec(material.slice(0, caret));
   const matches = token
@@ -61,10 +65,18 @@ export function Composer({
     : [];
   const active = Math.min(highlight, matches.length - 1);
   const expanded = material.includes("\n");
+  const canSend = !locked && bots.length > 0 && hasMaterial;
 
   useLayoutEffect(() => {
     if (rolesOpen && document.activeElement === roleTrigger.current) firstRole.current?.focus();
   }, [rolesOpen]);
+
+  useLayoutEffect(() => {
+    if (wasRunning.current && !running && document.activeElement === document.body) {
+      textareaRef.current?.focus({ preventScroll: true });
+    }
+    wasRunning.current = running;
+  }, [running]);
 
   useLayoutEffect(() => {
     if (nextCaret.current === undefined) return;
@@ -83,29 +95,19 @@ export function Composer({
     onChange(inserted + (after.startsWith(" ") ? after.slice(1) : after));
   }
 
-  function startMention() {
-    const position = textareaRef.current?.selectionStart ?? material.length;
-    const end = textareaRef.current?.selectionEnd ?? position;
-    const prefix = material.slice(0, position);
-    const inserted = `${prefix}${/[\p{L}\p{N}_@-]$/u.test(prefix) ? " " : ""}@`;
-    nextCaret.current = inserted.length;
-    setCaret(inserted.length);
-    setDismissed(false);
-    setHighlight(0);
-    onChange(inserted + material.slice(end));
-  }
-
   return (
     <form
       className="mx-auto w-full max-w-[60rem] px-3 pb-3 sm:px-6 sm:pb-6"
       onSubmit={(event) => {
         event.preventDefault();
+        if (!canSend) return;
+        textareaRef.current?.focus({ preventScroll: true });
         onSend();
       }}
     >
-      {defaultRecipients || showExample ? (
+      {bots.length > 0 ? (
         <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1">
-          <fieldset id="composer-roles" className="min-w-0" hidden={!rolesOpen}>
+          <fieldset id={rolesId} className="min-w-0" hidden={!rolesOpen}>
             <legend className="sr-only">收件岗位</legend>
             <div className="flex flex-wrap items-center gap-1.5">
               {bots.map((bot, index) => (
@@ -116,7 +118,7 @@ export function Composer({
                   aria-label={bot.name}
                   aria-pressed={selected.includes(bot.id)}
                   onClick={() => onToggle(bot.id)}
-                  className="inline-flex min-h-8 max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-body-sm text-muted-foreground hover:bg-accent aria-pressed:bg-accent aria-pressed:text-foreground"
+                  className="inline-flex min-h-11 max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-body-sm text-muted-foreground hover:bg-accent aria-pressed:bg-accent aria-pressed:text-foreground sm:min-h-8"
                 >
                   <BotAvatar bot={bot} size={17} />
                   <span dir="auto" className="truncate">
@@ -135,7 +137,7 @@ export function Composer({
             <button
               type="button"
               disabled={locked}
-              className="ms-auto inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-2 text-body-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60"
+              className="ms-auto inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full px-2 text-body-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60 sm:min-h-8"
               onClick={() => {
                 onExample();
                 textareaRef.current?.focus();
@@ -152,21 +154,21 @@ export function Composer({
         </p>
       ) : null}
       <div
-        className={`relative grid grid-cols-[auto_minmax(0,1fr)_auto] content-end items-end rounded-[26px] border border-border bg-card pe-2.5 ps-3 transition-colors focus-within:border-input ${
+        className={`relative grid grid-cols-[auto_minmax(0,1fr)_auto] content-end items-end rounded-[26px] border border-border bg-card pe-2.5 ps-3 motion-safe:transition-colors focus-within:border-input ${
           expanded ? "gap-x-2 gap-y-2 pt-3 pb-[9px]" : "gap-x-2.5 py-[7px] sm:gap-x-3.5 sm:py-[9px]"
         }`}
       >
         <button
           ref={roleTrigger}
           type="button"
-          aria-label={defaultRecipients ? "选择收件岗位" : "提及群组成员"}
-          aria-controls={defaultRecipients ? "composer-roles" : undefined}
-          aria-expanded={defaultRecipients ? rolesOpen : undefined}
+          aria-label="选择收件岗位"
+          aria-controls={bots.length ? rolesId : undefined}
+          aria-expanded={rolesOpen}
           disabled={!bots.length}
-          onClick={defaultRecipients ? () => setRolesOpen(!rolesOpen) : startMention}
+          onClick={() => setRolesOpen(!rolesOpen)}
           className={`${circle} col-start-1 border border-border text-muted-foreground hover:bg-accent hover:text-foreground ${expanded ? "row-start-2" : ""}`}
         >
-          {defaultRecipients ? <Plus size={16} strokeWidth={2} /> : <AtSign size={16} />}
+          <Plus size={16} strokeWidth={2} aria-hidden="true" />
         </button>
         {matches.length ? (
           <div className="absolute inset-x-0 bottom-full z-20 mb-2 rounded-xl border border-border bg-popover p-2 shadow-lg">
@@ -187,7 +189,7 @@ export function Composer({
                   aria-selected={active === index}
                   onPointerDown={(event) => event.preventDefault()}
                   onClick={() => choose(bot)}
-                  className="flex min-h-10 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-start text-body-sm hover:bg-accent aria-selected:bg-accent"
+                  className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-start text-body-sm hover:bg-accent aria-selected:bg-accent"
                 >
                   <BotAvatar bot={bot} size={22} />
                   <span dir="auto" className="truncate">
@@ -208,11 +210,9 @@ export function Composer({
             placeholder={
               !bots.length
                 ? "先在群组设置中添加成员"
-                : !defaultRecipients
-                  ? "输入 @ 提及群组成员…"
-                  : hasPage
-                    ? "告诉简报整理，只改哪一处…"
-                    : "贴上会议纪要、排期或几条进展…"
+                : hasPage
+                  ? "告诉简报整理，只改哪一处…"
+                  : "贴上会议纪要、排期或几条进展…"
             }
             rows={1}
             autoComplete="off"
@@ -237,20 +237,29 @@ export function Composer({
               onChange(event.currentTarget.value);
             }}
             onKeyDown={(event) => {
-              if (!matches.length || event.nativeEvent.isComposing || event.keyCode === 229) return;
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (matches.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
                 event.preventDefault();
                 const delta = event.key === "ArrowDown" ? 1 : -1;
                 const next = (active + delta + matches.length) % matches.length;
                 setHighlight(next);
                 document.getElementById(`${listId}-${next}`)?.scrollIntoView({ block: "nearest" });
-              } else if (event.key === "Enter" && !event.shiftKey) {
+              } else if (
+                event.key === "Enter" &&
+                !event.shiftKey &&
+                !event.altKey &&
+                !event.metaKey &&
+                !event.ctrlKey
+              ) {
                 const bot = matches[active];
                 if (bot) {
                   event.preventDefault();
                   choose(bot);
+                } else if (!window.matchMedia("(pointer: coarse)").matches) {
+                  event.preventDefault();
+                  if (canSend) event.currentTarget.form?.requestSubmit();
                 }
-              } else if (event.key === "Escape") {
+              } else if (matches.length && event.key === "Escape") {
                 event.preventDefault();
                 setDismissed(true);
               }
@@ -264,8 +273,8 @@ export function Composer({
           <button
             type="submit"
             aria-label="发送"
-            disabled={locked || !bots.length || !material.trim()}
-            className={`${circle} bg-primary text-primary-foreground transition-transform hover:bg-primary-hover active:scale-95 disabled:bg-primary-disabled disabled:text-foreground/30`}
+            disabled={!canSend}
+            className={`${circle} bg-primary text-primary-foreground motion-safe:transition-transform hover:bg-primary-hover motion-safe:active:scale-95 disabled:bg-primary-disabled disabled:text-foreground/30`}
           >
             <ArrowUp size={16} strokeWidth={2.2} />
           </button>
@@ -276,7 +285,7 @@ export function Composer({
               title="停止运行"
               disabled={stopping}
               onClick={onStop}
-              className={`${circle} border border-border bg-muted text-foreground/80 shadow-sm transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60`}
+              className={`${circle} border border-border bg-muted text-foreground/80 shadow-sm motion-safe:transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60`}
             >
               <Square size={11} strokeWidth={0} fill="currentColor" aria-hidden="true" />
             </button>

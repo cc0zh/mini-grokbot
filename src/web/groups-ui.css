@@ -161,3 +161,15 @@
 .groups-row[data-checked="true"] {
   background: var(--sidebar-accent);
 }
+@media (max-width: 48rem) {
+  .groups-section-title button,
+  .groups-color,
+  .groups-actions button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .groups-field input,
+  .groups-field textarea {
+    min-height: 44px;
+  }
+}
