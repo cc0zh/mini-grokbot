@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serve } from "@hono/node-server";
+import { closeServer, readEvents } from "./shared.mjs";
+
+export async function withT2Service(verify) {
+  assert.equal(process.env.AI_MODE, "mock", "T2 must use the offline relay fixture");
+  const { createService } = await import("../../dist/service/index.js");
+  const { sseEvents } = await import("../../dist/contracts.js");
+  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-t2-"));
+  const token = "local-T2-fixture-credential";
+  let service;
+  let server;
+  let base;
+  let thread;
+
+  async function request(path, options = {}, credential = token) {
+    const headers = new Headers(options.headers);
+    if (credential !== null) headers.set("Authorization", `Bearer ${credential}`);
+    return fetch(`${base}${path}`, {
+      signal: AbortSignal.timeout(8_000),
+      ...options,
+      headers,
+    });
+  }
+
+  async function start(execute, botIds = ["briefing-analyst"]) {
+    assert.equal(service, undefined, "close the previous service before starting another");
+    service = createService({
+      dbPath: join(dir, "t2.sqlite"),
+      accessToken: token,
+      relay: { resolveBotOrder: () => botIds, execute },
+    });
+    server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
+    await once(server, "listening", { signal: AbortSignal.timeout(5_000) });
+    base = `http://127.0.0.1:${server.address().port}`;
+    const { defaultThreadId } = await expectT2Json(await request("/api/v1/workspace"), 200);
+    if (thread) assert.equal(thread, `/api/v1/threads/${defaultThreadId}`, "stable default thread");
+    thread = `/api/v1/threads/${defaultThreadId}`;
+  }
+
+  async function stop() {
+    try {
+      await closeServer(server);
+    } finally {
+      service?.close();
+      service = undefined;
+    }
+  }
+
+  async function openEvents(cursor) {
+    const controller = new AbortController();
+    const response = await request(`${thread}/events`, {
+      headers: { accept: "text/event-stream", "Last-Event-ID": String(cursor) },
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
+    });
+    assert.equal(response.status, 200, "SSE HTTP status");
+    assert.match(response.headers.get("content-type") ?? "", /^text\/event-stream(?:;|$)/);
+    assert.equal(response.headers.get("cache-control"), "no-store", "private SSE is not cacheable");
+    const iterator = readEvents(response.body);
+    return {
+      async next() {
+        const { value, done } = await iterator.next();
+        assert(!done, "SSE ended before the expected frame");
+        assert.match(value.id, /^[1-9]\d*$/, "positive decimal SSE id");
+        const id = Number(value.id);
+        assert(Number.isSafeInteger(id) && id > cursor, "strictly increasing SSE IDs");
+        cursor = id;
+        assert(Object.hasOwn(sseEvents, value.event), `unexpected SSE event ${value.event}`);
+        return {
+          id,
+          event: value.event,
+          data: sseEvents[value.event].parse(JSON.parse(value.data)),
+        };
+      },
+      async close() {
+        controller.abort();
+        await iterator.return().catch((error) => {
+          if (error !== controller.signal.reason) throw error;
+        });
+      },
+    };
+  }
+
+  try {
+    await verify({
+      start,
+      stop,
+      openEvents,
+      read: (credential = token) => request(thread, {}, credential),
+      snapshot: async () => expectT2Json(await request(thread), 200),
+      submit: (body) =>
+        request(`${thread}/runs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+    });
+  } finally {
+    try {
+      await stop();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function expectT2Json(response, status, code) {
+  const body = await response.json();
+  assert.equal(response.status, status, `HTTP ${JSON.stringify(body)}`);
+  if (code) assert.deepEqual(body, { error: { code } });
+  return body;
+}
+
+export async function takeT2Events(stream, predicate) {
+  const events = [];
+  while (true) {
+    const event = await stream.next();
+    events.push(event);
+    if (predicate(event)) return events;
+    assert(
+      !["run.failed", "run.completed"].includes(event.event),
+      `unexpected terminal ${event.event}`,
+    );
+  }
+}
+
+export async function finishT2Run(api, cursor, runId, terminal = "run.completed") {
+  const stream = await api.openEvents(cursor);
+  try {
+    const events = await takeT2Events(stream, ({ event }) => event === terminal);
+    const accepted = events.filter(({ event }) => event === "run.accepted");
+    assert.deepEqual(
+      accepted.map(({ data }) => data.run.id),
+      [runId],
+      "exactly one accepted Run",
+    );
+    const { data } = events.at(-1);
+    assert.equal((data.run ?? data).id, runId, "terminal event belongs to the submitted Run");
+    return { events, terminal: data };
+  } finally {
+    await stream.close();
+  }
+}
+
+export function waitForT2Fixture(promise, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
