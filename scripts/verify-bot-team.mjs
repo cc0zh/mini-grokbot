@@ -16,7 +16,13 @@ try {
 
   process.env.AI_MODE = "mock";
   for (const name of values.case === undefined ? cases : [values.case]) {
-    const { default: verify } = await import(new URL(`${encodeURIComponent(name)}.mjs`, casesDir));
+    const module = await import(new URL(`${encodeURIComponent(name)}.mjs`, casesDir));
+    assert.deepEqual(
+      Object.keys(module),
+      ["default"],
+      `scripts/verify/cases/${name}.mjs must export only its default case function; move shared exports out of cases/`,
+    );
+    const verify = module.default;
     assert.equal(
       typeof verify,
       "function",
