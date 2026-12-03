@@ -1,0 +1,30 @@
+{
+  "name": "mini-grokbot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.4.1",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "lint": "node node_modules/@biomejs/biome/bin/biome check .",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "pretest": "pnpm run build",
+    "test": "node scripts/verify-bot-team.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.23",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "^22.19.0",
+    "typescript": "5.9.3"
+  }
+}
