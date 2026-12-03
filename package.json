@@ -11,7 +11,7 @@
   "scripts": {
     "lint": "node node_modules/@biomejs/biome/bin/biome check .",
     "typecheck": "tsc --noEmit",
-    "build": "tsc",
+    "build": "tsc && tailwindcss -i src/web/workbench.css -o dist/web/workbench.css --minify",
     "pretest": "pnpm run build",
     "test": "node scripts/verify-bot-team.mjs"
   },
@@ -24,7 +24,10 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
+    "@radix-ui/colors": "3",
+    "@tailwindcss/cli": "4",
     "@types/node": "^22.19.0",
+    "tailwindcss": "4",
     "typescript": "5.9.3"
   }
 }

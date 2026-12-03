@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 const here = new URL("./", import.meta.url);
 const files = new Map([
   ["/", [new URL("index.html", here), "text/html; charset=utf-8"]],
-  ["/web/workbench.css", [new URL("workbench.css", here), "text/css; charset=utf-8"]],
+  ["/web/workbench.css", [new URL("../../dist/web/workbench.css", here), "text/css; charset=utf-8"]],
 ]);
 const js = "text/javascript; charset=utf-8";
 const port = Number(process.argv[2] ?? 4173);
