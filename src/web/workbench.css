@@ -114,12 +114,6 @@
 @layer base {
   :root {
     --chat-top-clearance: 4.5rem;
-    --chief-label: #329bff;
-    --analyst-label: #37c3ac;
-  }
-  [data-theme="light"] {
-    --chief-label: #075eb3;
-    --analyst-label: #087966;
   }
   html,
   body,
@@ -184,9 +178,9 @@
   scrollbar-color: var(--scrollbar) transparent;
   scrollbar-width: thin;
 }
-[data-persona="chief-of-staff"] {
-  color: var(--chief-label);
+.bot-byline {
+  color: var(--bot-color, var(--foreground));
 }
-[data-persona="briefing-analyst"] {
-  color: var(--analyst-label);
+[data-theme="light"] .bot-byline {
+  color: color-mix(in srgb, var(--bot-color, var(--foreground)), var(--foreground) 55%);
 }
