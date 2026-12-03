@@ -3,12 +3,18 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { httpEndpoints } from "../contracts.js";
 import { openDatabase } from "../db.js";
+import { BotGroups } from "./bots.js";
 import type { Relay } from "./relay.js";
 import { RunService } from "./runs.js";
 
 export type { Relay, RelayTurn } from "./relay.js";
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
+
+// P1 reads these columns as SQLite TEXT. Reject strings that would be changed on readback:
+// UTF-8 replaces lone surrogates, and Node 22 truncates TEXT at NUL.
+const canRoundTripText = (text: string | undefined) =>
+  text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
 
 export function createService({
   dbPath,
@@ -19,7 +25,17 @@ export function createService({
   accessToken: string;
   relay: Relay;
 }) {
-  const { workspace, thread, submitRun, events } = httpEndpoints;
+  const {
+    workspace,
+    createBot,
+    updateBot,
+    deleteBot,
+    createGroup,
+    updateGroup,
+    thread,
+    submitRun,
+    events,
+  } = httpEndpoints;
   if (!workspace.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success) {
     throw new Error("ACCESS_TOKEN must be nonempty and contain no whitespace");
   }
@@ -32,6 +48,7 @@ export function createService({
     db.close();
     throw error;
   }
+  const botGroups = new BotGroups(db);
   const shutdown = new AbortController();
   const app = new Hono();
   app.onError((_error, c) =>
@@ -48,6 +65,71 @@ export function createService({
   });
 
   app.get(workspace.path, (c) => c.json(workspace.json[200].parse(runs.workspace()), 200));
+
+  app.post(createBot.path, async (c) => {
+    const body = createBot.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripText(body.data.instructions))
+      return c.json(createBot.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    const result = botGroups.createBot(body.data);
+    return "bot" in result
+      ? c.json(createBot.json[201].parse(result.bot), 201)
+      : c.json(createBot.json[409].parse({ error: { code: result.code } }), 409);
+  });
+
+  app.patch(updateBot.path, async (c) => {
+    const params = updateBot.request.params.safeParse(c.req.param());
+    if (!params.success)
+      return c.json(updateBot.json[404].parse({ error: { code: "bot_not_found" } }), 404);
+    const body = updateBot.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripText(body.data.instructions))
+      return c.json(updateBot.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    const result = botGroups.updateBot(params.data.botId, body.data);
+    return "bot" in result
+      ? c.json(updateBot.json[200].parse(result.bot), 200)
+      : c.json(
+          updateBot.json[result.status].parse({ error: { code: result.code } }),
+          result.status,
+        );
+  });
+
+  app.delete(deleteBot.path, (c) => {
+    const params = deleteBot.request.params.safeParse(c.req.param());
+    if (!params.success)
+      return c.json(deleteBot.json[404].parse({ error: { code: "bot_not_found" } }), 404);
+    const result = botGroups.deleteBot(params.data.botId);
+    return "deleted" in result
+      ? c.json(deleteBot.json[200].parse(result.deleted), 200)
+      : c.json(
+          deleteBot.json[result.status].parse({ error: { code: result.code } }),
+          result.status,
+        );
+  });
+
+  app.post(createGroup.path, async (c) => {
+    const body = createGroup.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripText(body.data.name))
+      return c.json(createGroup.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    const result = botGroups.createGroup(body.data);
+    return "group" in result
+      ? c.json(createGroup.json[201].parse(result.group), 201)
+      : c.json(createGroup.json[409].parse({ error: { code: result.code } }), 409);
+  });
+
+  app.patch(updateGroup.path, async (c) => {
+    const params = updateGroup.request.params.safeParse(c.req.param());
+    if (!params.success)
+      return c.json(updateGroup.json[404].parse({ error: { code: "group_not_found" } }), 404);
+    const body = updateGroup.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripText(body.data.name))
+      return c.json(updateGroup.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    const result = botGroups.updateGroup(params.data.groupId, body.data);
+    return "group" in result
+      ? c.json(updateGroup.json[200].parse(result.group), 200)
+      : c.json(
+          updateGroup.json[result.status].parse({ error: { code: result.code } }),
+          result.status,
+        );
+  });
 
   app.get(thread.path, (c) => {
     const params = thread.request.params.safeParse(c.req.param());
