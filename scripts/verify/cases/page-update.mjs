@@ -12,13 +12,14 @@ export default async function verifyT2PageUpdate() {
     await api.start(
       async ({ startBot, signal }) => {
         const chief = startBot("chief-of-staff");
-        chief.appendText(JSON.stringify(chief.writePage(change)));
+        const firstWrite = chief.writePage(change);
+        chief.appendText(JSON.stringify(firstWrite));
         chief.commitMessage();
         const analyst = startBot("briefing-analyst");
         const result = analyst.writePage(change);
         analyst.appendText(JSON.stringify(result));
         if (fail) {
-          staged.resolve(result);
+          staged.resolve(firstWrite);
           await waitForT2Fixture(failRun.promise, signal);
           return "model_error";
         }
@@ -41,10 +42,16 @@ export default async function verifyT2PageUpdate() {
       const { events, terminal } = await finishT2Run(api, cursor, runId);
       const writes = events
         .filter(({ event }) => event === "message.committed")
-        .map(({ data }) => JSON.parse(data.text));
+        .map(({ data }) => ({ botId: data.botId, result: JSON.parse(data.text) }));
       assert.deepEqual(
         writes,
-        [{ accepted: false, code: "forbidden" }, result],
+        [
+          { botId: "chief-of-staff", result },
+          {
+            botId: "briefing-analyst",
+            result: result.accepted ? { accepted: false, code: "change_already_staged" } : result,
+          },
+        ],
         `Page write result for ${id}`,
       );
       return terminal.page;
@@ -67,7 +74,7 @@ export default async function verifyT2PageUpdate() {
       text: revised,
     };
     const second = await complete("update", { accepted: true });
-    assert.deepEqual(second, (await api.snapshot()).page);
+    assert.deepEqual(second, (await api.snapshot()).page, "chief-of-staff's update is persisted");
     assert.equal(second.id, first.id);
     assert.deepEqual(
       second.blocks.map(({ id }) => id),

@@ -1,17 +1,48 @@
 import { DatabaseSync } from "node:sqlite";
-import { botIdSchema, runFailureSchema, runStatusSchema, sseEvents } from "./contracts.js";
+import {
+  botColorSchema,
+  MAX_BOT_INSTRUCTIONS,
+  MAX_BOTS,
+  runFailureSchema,
+  runStatusSchema,
+  sseEvents,
+} from "./contracts.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
-const botIds = sqlEnum(botIdSchema.options);
+const colors = sqlEnum(botColorSchema.options);
 const runStatuses = sqlEnum(runStatusSchema.options);
 const runFailures = sqlEnum(runFailureSchema.options);
 const eventNames = sqlEnum(Object.keys(sseEvents));
 const { running, completed, failed } = runStatusSchema.enum;
+const schemaVersion = 2;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
     created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    color TEXT NOT NULL CHECK (color IN (${colors})),
+    instructions TEXT NOT NULL CHECK (
+      length(instructions) <= ${MAX_BOT_INSTRUCTIONS} AND instr(instructions, char(0)) = 0
+    ),
+    created_at TEXT NOT NULL,
+    deleted_at TEXT
+  ) STRICT;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS live_bot_names ON bots(name_key) WHERE deleted_at IS NULL;
+
+  CREATE TABLE IF NOT EXISTS thread_bots (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    bot_id TEXT NOT NULL REFERENCES bots(id),
+    position INTEGER NOT NULL CHECK (position >= 0 AND position < ${MAX_BOTS}),
+    PRIMARY KEY (thread_id, bot_id),
+    UNIQUE (thread_id, position)
   ) STRICT;
 
   CREATE TABLE IF NOT EXISTS messages (
@@ -20,12 +51,12 @@ const schema = `
     position INTEGER NOT NULL CHECK (position > 0),
     text TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    bot_id TEXT CHECK (bot_id IN (${botIds})),
+    bot_id TEXT REFERENCES bots(id),
     run_id TEXT,
     PRIMARY KEY (thread_id, id),
     UNIQUE (thread_id, position),
     UNIQUE (thread_id, run_id, bot_id),
-    FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id, id),
+    FOREIGN KEY (thread_id, run_id, bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
     CHECK ((bot_id IS NULL) = (run_id IS NULL))
   ) STRICT;
 
@@ -35,11 +66,7 @@ const schema = `
     submission_id TEXT NOT NULL,
     input_message_id TEXT NOT NULL,
     retry_run_id TEXT,
-    first_bot_id TEXT NOT NULL CHECK (first_bot_id IN (${botIds})),
-    second_bot_id TEXT CHECK (second_bot_id IN (${botIds}) AND second_bot_id <> first_bot_id),
-    active_bot_id TEXT CHECK (
-      active_bot_id = first_bot_id OR (second_bot_id IS NOT NULL AND active_bot_id = second_bot_id)
-    ),
+    active_bot_id TEXT,
     status TEXT NOT NULL CHECK (status IN (${runStatuses})),
     started_at TEXT NOT NULL,
     ended_at TEXT,
@@ -48,6 +75,7 @@ const schema = `
     UNIQUE (thread_id, submission_id),
     FOREIGN KEY (thread_id, input_message_id) REFERENCES messages(thread_id, id),
     FOREIGN KEY (thread_id, retry_run_id) REFERENCES runs(thread_id, id),
+    FOREIGN KEY (thread_id, id, active_bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
     CHECK (retry_run_id <> id),
     CHECK (
       (status = '${running}' AND ended_at IS NULL AND failure_code IS NULL)
@@ -59,6 +87,16 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS one_active_run_per_thread
     ON runs(thread_id) WHERE status = '${running}';
   CREATE INDEX IF NOT EXISTS runs_by_thread_started_at ON runs(thread_id, started_at DESC, id DESC);
+
+  CREATE TABLE IF NOT EXISTS run_bots (
+    thread_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0 AND position < ${MAX_BOTS}),
+    bot_id TEXT NOT NULL REFERENCES bots(id),
+    PRIMARY KEY (thread_id, run_id, bot_id),
+    UNIQUE (thread_id, run_id, position),
+    FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id, id)
+  ) STRICT;
 
   CREATE TABLE IF NOT EXISTS pages (
     id TEXT PRIMARY KEY NOT NULL,
@@ -91,7 +129,17 @@ export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
     db.exec("PRAGMA foreign_keys = ON;");
-    db.exec(`BEGIN; ${schema} COMMIT;`);
+    db.exec("BEGIN IMMEDIATE;");
+    const version = db.prepare("PRAGMA user_version").get()?.user_version;
+    if (
+      version !== schemaVersion &&
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get()
+    ) {
+      throw new Error(
+        `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
+      );
+    }
+    db.exec(`${schema} PRAGMA user_version = ${schemaVersion}; COMMIT;`);
     return db;
   } catch (error) {
     db.close();

@@ -4,7 +4,9 @@ import {
   type BotId,
   type BotOrder,
   botMessageSchema,
+  botNameKey,
   botOrderSchema,
+  botSchema,
   type Message,
   mentionErrorSchema,
   messageSchema,
@@ -17,24 +19,31 @@ import {
   type SseEvent,
   type SubmitRun,
   type SubmittedRun,
+  type ThreadBot,
   type ThreadSnapshot,
   threadSchema,
   userMessageSchema,
+  type Workspace,
 } from "../contracts.js";
+import { PRESETS } from "../presets.js";
 import { ThreadEvents } from "./events.js";
 import { checkPageChange, commitPage, readPage } from "./pages.js";
-import type { Relay, RelayTurn } from "./relay.js";
+import type { Relay, RelayTurn, RunRoster } from "./relay.js";
 import { decodeText, encodeText } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
 type SubmitResult =
   | { status: 200 | 202; receipt: SubmittedRun }
   | { status: 404; code: "run_not_found" }
-  | { status: 409; code: "thread_busy" | "submission_conflict" | "run_not_failed" }
+  | {
+      status: 409;
+      code: "thread_busy" | "submission_conflict" | "run_not_failed" | "bot_unavailable";
+    }
   | { status: 422; code: ReturnType<typeof mentionErrorSchema.parse> };
 
 interface ActiveRun {
   run: RunningRun;
+  roster: RunRoster;
   controller: AbortController;
   elapsedFrom: number;
   timer: NodeJS.Timeout;
@@ -44,7 +53,6 @@ interface ActiveRun {
   pageChange?: PageChange;
 }
 
-const DEFAULT_THREAD = "default";
 const TERMINAL_WRITE_RETRY_MS = 1_000;
 const now = () => new Date().toISOString();
 const messageColumns = "id, text, created_at, bot_id, run_id";
@@ -62,13 +70,16 @@ function messageFromRow(row: Row): Message {
   );
 }
 
-function runFromRow(row: Row) {
+function runFromRow(db: DatabaseSync, row: Row) {
   const common = {
     id: row.id,
     inputMessageId: row.input_message_id,
     startedAt: row.started_at,
     status: row.status,
-    botIds: row.second_bot_id === null ? [row.first_bot_id] : [row.first_bot_id, row.second_bot_id],
+    botIds: db
+      .prepare("SELECT bot_id FROM run_bots WHERE thread_id = ? AND run_id = ? ORDER BY position")
+      .all(String(row.thread_id), String(row.id))
+      .map(({ bot_id }) => bot_id),
   };
   return runSchema.parse(
     row.status === "running"
@@ -82,7 +93,6 @@ function runFromRow(row: Row) {
 }
 
 export class RunService {
-  readonly defaultThreadId = DEFAULT_THREAD;
   readonly events: ThreadEvents;
   private readonly active = new Map<string, ActiveRun>();
   private stopped = false;
@@ -92,13 +102,38 @@ export class RunService {
     private readonly relay: Relay,
   ) {
     this.events = new ThreadEvents(db);
-    db.prepare("INSERT INTO threads (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING").run(
-      DEFAULT_THREAD,
-      now(),
-    );
+    this.transaction(() => {
+      if (db.prepare("SELECT 1 FROM threads LIMIT 1").get()) return;
+      const createdAt = now();
+      const insertThread = db.prepare(
+        "INSERT INTO threads (id, name, created_at) VALUES (?, ?, ?)",
+      );
+      const insertBot = db.prepare(`
+        INSERT INTO bots (id, name, name_key, color, instructions, created_at)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+      `);
+      const insertMember = db.prepare(
+        "INSERT INTO thread_bots (thread_id, bot_id, position) VALUES (?, ?, ?)",
+      );
+      for (const preset of PRESETS) {
+        insertThread.run(preset.id, preset.name, createdAt);
+        for (const [position, data] of preset.bots.entries()) {
+          const bot = botSchema.parse(data);
+          insertBot.run(
+            bot.id,
+            bot.name,
+            botNameKey(bot.name),
+            bot.color,
+            bot.instructions,
+            createdAt,
+          );
+          insertMember.run(preset.id, bot.id, position);
+        }
+      }
+    });
     // On process restart, unfinished Runs cannot resume execution. Committed replies stay.
     for (const row of db.prepare("SELECT * FROM runs WHERE status = 'running'").all()) {
-      const run = runFromRow(row);
+      const run = runFromRow(db, row);
       if (run.status === "running") this.finish(String(row.thread_id), run, "interrupted");
     }
   }
@@ -107,10 +142,60 @@ export class RunService {
     return Boolean(this.db.prepare("SELECT 1 FROM threads WHERE id = ?").get(threadId));
   }
 
+  workspace(): Workspace {
+    return this.transaction(() => {
+      const groups = this.db
+        .prepare("SELECT id, name FROM threads ORDER BY rowid")
+        .all()
+        .map((row) => ({
+          id: String(row.id),
+          name: String(row.name),
+          botIds: this.memberIds(String(row.id)),
+        }));
+      const first = groups[0];
+      if (!first) throw new Error("Workspace has no default group");
+      const bots = this.db
+        .prepare(
+          "SELECT id, name, color, instructions FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
+        )
+        .all()
+        .map((row) => {
+          const bot = botSchema.parse(row);
+          return { ...bot, mention: `@${bot.name}` };
+        });
+      return { defaultThreadId: first.id, groups, bots };
+    }, "BEGIN");
+  }
+
+  bots(threadId: string): ThreadBot[] {
+    return this.db
+      .prepare(`
+        SELECT b.id, b.name, b.color, b.instructions, b.deleted_at FROM bots b
+        LEFT JOIN thread_bots m ON m.bot_id = b.id AND m.thread_id = ? AND b.deleted_at IS NULL
+        WHERE m.bot_id IS NOT NULL OR b.id IN (SELECT bot_id FROM messages WHERE thread_id = ?)
+        ORDER BY m.position NULLS LAST, b.rowid
+      `)
+      .all(threadId, threadId)
+      .map(({ deleted_at, ...row }) => ({
+        ...botSchema.parse(row),
+        ...(deleted_at !== null && { removed: true as const }),
+      }));
+  }
+
+  private memberIds(threadId: string): BotId[] {
+    return this.db
+      .prepare(`
+        SELECT m.bot_id FROM thread_bots m JOIN bots b ON b.id = m.bot_id
+        WHERE m.thread_id = ? AND b.deleted_at IS NULL ORDER BY m.position
+      `)
+      .all(threadId)
+      .map(({ bot_id }) => String(bot_id));
+  }
+
   snapshot(threadId: string): ThreadSnapshot | null {
     return this.transaction(() => {
       const row = this.db
-        .prepare("SELECT id, created_at AS createdAt FROM threads WHERE id = ?")
+        .prepare("SELECT id, name, created_at AS createdAt FROM threads WHERE id = ?")
         .get(threadId);
       if (!row) return null;
       const latest = this.db
@@ -122,9 +207,12 @@ export class RunService {
           ? [{ runId: active.run.id, botId: active.run.activeBotId, text: active.draft }]
           : [];
       return {
-        thread: threadSchema.parse({ ...row }),
+        thread: threadSchema.parse({ id: row.id, createdAt: row.createdAt }),
+        name: String(row.name),
+        memberIds: this.memberIds(threadId),
+        bots: this.bots(threadId),
         messages: this.messages(threadId),
-        latestRun: latest ? runFromRow(latest) : null,
+        latestRun: latest ? runFromRow(this.db, latest) : null,
         page: readPage(this.db, threadId),
         eventCursor: this.events.cursor(threadId),
         drafts,
@@ -134,6 +222,7 @@ export class RunService {
 
   submit(threadId: string, submission: SubmitRun): SubmitResult {
     let accepted: SseEvent | undefined;
+    let roster: RunRoster | undefined;
     const result = this.transaction<SubmitResult>(() => {
       const existing = this.db
         .prepare("SELECT * FROM runs WHERE thread_id = ? AND submission_id = ?")
@@ -145,7 +234,7 @@ export class RunService {
             ? existing.retry_run_id === null && submission.text === input.text
             : submission.retryRunId === existing.retry_run_id;
         return identical
-          ? { status: 200, receipt: { run: runFromRow(existing), input } }
+          ? { status: 200, receipt: { run: runFromRow(this.db, existing), input } }
           : { status: 409, code: "submission_conflict" };
       }
       // BEGIN IMMEDIATE serializes admission; the partial unique index enforces the invariant.
@@ -157,6 +246,9 @@ export class RunService {
         return { status: 409, code: "thread_busy" };
       }
       const startedAt = now();
+      const memberIds = this.memberIds(threadId);
+      const bots = this.bots(threadId);
+      const members = bots.filter((bot) => memberIds.includes(bot.id));
       let botIds: BotOrder;
       let input: SubmittedRun["input"];
       let retryRunId: string | null = null;
@@ -165,16 +257,22 @@ export class RunService {
           .prepare("SELECT * FROM runs WHERE thread_id = ? AND id = ?")
           .get(threadId, submission.retryRunId);
         if (!prior) return { status: 404, code: "run_not_found" };
-        const run = runFromRow(prior);
+        const run = runFromRow(this.db, prior);
         if (run.status !== "failed") return { status: 409, code: "run_not_failed" };
+        if (run.botIds.some((botId) => !memberIds.includes(botId))) {
+          return { status: 409, code: "bot_unavailable" };
+        }
         retryRunId = run.id;
         botIds = run.botIds;
         input = this.input(threadId, run.inputMessageId);
       } else {
-        const target = this.relay.resolveBotOrder(submission.text);
+        const target = this.relay.resolveBotOrder(submission.text, members);
         if (typeof target === "string")
           return { status: 422, code: mentionErrorSchema.parse(target) };
         botIds = botOrderSchema.parse(target);
+        if (botIds.some((botId) => !memberIds.includes(botId))) {
+          return { status: 409, code: "bot_unavailable" };
+        }
         input = { author: "user", id: randomUUID(), createdAt: startedAt, text: submission.text };
         this.insertMessage(threadId, input);
       }
@@ -189,8 +287,8 @@ export class RunService {
       this.db
         .prepare(`
         INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
-          first_bot_id, second_bot_id, status, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
+          status, started_at)
+        VALUES (?, ?, ?, ?, ?, 'running', ?)
       `)
         .run(
           threadId,
@@ -198,16 +296,20 @@ export class RunService {
           encodeText(submission.submissionId),
           input.id,
           retryRunId,
-          botIds[0],
-          botIds[1] ?? null,
           startedAt,
         );
+      const insertBot = this.db.prepare(
+        "INSERT INTO run_bots (thread_id, run_id, position, bot_id) VALUES (?, ?, ?, ?)",
+      );
+      for (const [position, botId] of botIds.entries())
+        insertBot.run(threadId, run.id, position, botId);
+      roster = { bots, memberIds };
       accepted = this.events.record(threadId, "run.accepted", { run, input });
       return { status: 202, receipt: { run, input } };
     });
-    if (accepted && result.status === 202 && result.receipt.run.status === "running") {
+    if (accepted && roster && result.status === 202 && result.receipt.run.status === "running") {
       this.events.publish(threadId, accepted);
-      this.launch(threadId, result.receipt.run);
+      this.launch(threadId, result.receipt.run, roster);
     }
     return result;
   }
@@ -221,9 +323,10 @@ export class RunService {
     this.active.clear();
   }
 
-  private launch(threadId: string, run: RunningRun): void {
+  private launch(threadId: string, run: RunningRun, roster: RunRoster): void {
     const active: ActiveRun = {
       run,
+      roster,
       controller: new AbortController(),
       elapsedFrom: performance.now(),
       finishing: false,
@@ -242,6 +345,7 @@ export class RunService {
     let failure: RunFailure | undefined;
     try {
       failure = await this.relay.execute({
+        ...active.roster,
         run: structuredClone(active.run),
         messages: this.messages(threadId),
         page: readPage(this.db, threadId),
@@ -316,7 +420,6 @@ export class RunService {
         this.events.publish(threadId, frame);
       },
       writePage: (change) => {
-        if (botId !== "briefing-analyst") return { accepted: false, code: "forbidden" };
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
         if (active.pageChange) return { accepted: false, code: "change_already_staged" };
         const proposed = pageChangeSchema.parse(change);
@@ -368,7 +471,7 @@ export class RunService {
       `)
         .get(failure ? "failed" : "completed", endedAt, failure ?? null, threadId, run.id);
       if (!row) return null;
-      const ended = runFromRow(row);
+      const ended = runFromRow(this.db, row);
       if (ended.status === "running") throw new Error("Run did not transition to a terminal state");
       return ended.status === "completed"
         ? this.events.record(threadId, "run.completed", {

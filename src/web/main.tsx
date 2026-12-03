@@ -18,6 +18,7 @@ function originalText(text: string, bots: Workspace["bots"] | undefined) {
   const end = text.indexOf("\n");
   if (end < 0 || !bots) return text;
   const [first, second] = bots;
+  if (!first || !second) return text;
   return [first.mention, second.mention, `${first.mention} ${second.mention}`].includes(
     text.slice(0, end),
   )

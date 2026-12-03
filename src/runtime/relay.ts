@@ -1,29 +1,7 @@
-import type {
-  BotId,
-  Message,
-  Page,
-  PageChange,
-  PageWriteResult,
-  RunFailure,
-  RunningRun,
-} from "../contracts.js";
-import { BOT_TEMPLATES } from "../roles.js";
+import type { RunFailure } from "../contracts.js";
+import type { Relay } from "../service/relay.js";
 import { resolveBotOrder } from "./mentions.js";
 import { createPiTurn, type HistoryMessage, type MockScript, ModelError } from "./pi.js";
-
-// The service binds these ports to an admitted Run and owns durable state and its deadline.
-export interface RuntimePorts {
-  run: RunningRun;
-  messages: readonly Message[];
-  page: Page | null;
-  signal: AbortSignal;
-  startBot(botId: BotId): {
-    appendText(text: string): void;
-    // Synchronous durability boundary; the next Bot must not see an uncommitted draft.
-    commitMessage(): void;
-    writePage(change: PageChange): PageWriteResult;
-  };
-}
 
 export function createRelay({
   env = process.env,
@@ -31,17 +9,19 @@ export function createRelay({
 }: {
   env?: NodeJS.ProcessEnv;
   mockScript?: MockScript;
-} = {}) {
+} = {}): Relay {
   const modelTurn = createPiTurn(env, mockScript);
   return {
     resolveBotOrder,
     async execute({
       run,
+      bots,
+      memberIds,
       messages,
       page,
       signal,
       startBot,
-    }: RuntimePorts): Promise<RunFailure | undefined> {
+    }): Promise<RunFailure | undefined> {
       let abort = () => {};
       const stopped = new Promise<never>((_, reject) => {
         abort = () => reject(signal.reason);
@@ -53,9 +33,10 @@ export function createRelay({
         );
         if (input?.author !== "user") throw new Error("Run input missing from committed history");
         const history: HistoryMessage[] = [...messages];
+        const botsById = new Map(bots.map((bot) => [bot.id, bot]));
         for (const botId of run.botIds) {
           signal.throwIfAborted();
-          const bot = BOT_TEMPLATES.find((template) => template.id === botId);
+          const bot = botsById.get(botId);
           if (!bot) throw new Error("Run contains an unknown Bot");
           const turn = startBot(botId);
           signal.throwIfAborted();
@@ -64,6 +45,8 @@ export function createRelay({
             stopped,
             modelTurn({
               bot,
+              botsById,
+              memberIds,
               messages: history,
               input,
               page,
