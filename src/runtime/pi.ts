@@ -78,7 +78,12 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
     if (!model) {
       // The SDK owns protocol events and tool execution in both modes. One faux response
       // queue per turn keeps scripts independent even across concurrent threads.
-      const faux = fauxProvider({ api: "faux", tokenSize: { min: 16, max: 16 } });
+      const faux = fauxProvider({
+        api: "faux",
+        tokenSize: { min: 16, max: 16 },
+        // The default offline demo leaves time to use the same Stop control as live mode.
+        ...(mockScript ? {} : { tokensPerSecond: 1 }),
+      });
       const scripted = createModels();
       scripted.setProvider(faux.provider);
       faux.setResponses(

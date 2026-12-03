@@ -48,7 +48,7 @@ export default async function verifyCustomBot() {
     const workspace = await expectT2Json(await request("/workspace"), 200);
     assert.deepEqual(
       workspace.bots.find(({ id }) => id === bot.id),
-      { ...bot, mention: "@面试官" },
+      bot,
     );
     assert.deepEqual(
       workspace.groups.find(({ id }) => id === preset.id),

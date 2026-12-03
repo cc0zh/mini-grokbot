@@ -2,12 +2,28 @@
 // Keep its React and Tailwind plugins; omit monorepo, PWA and server integrations,
 // and ship the repository's license and notices with the standalone bundle.
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   root: "src/web",
+  server: {
+    fs: {
+      // Do not let Vite's development file server expose the database at the package root.
+      allow: [
+        "src/web",
+        "src/contracts.ts",
+        "src/runtime/mentions.ts",
+        "src/presets.ts",
+        "node_modules",
+      ].map((path) => fileURLToPath(new URL(path, import.meta.url))),
+    },
+    proxy: {
+      "/api/": `http://127.0.0.1:${process.env.PORT ?? loadEnv(mode, process.cwd(), "PORT").PORT ?? "3000"}`,
+    },
+  },
   plugins: [
     react(),
     tailwindcss(),
@@ -26,4 +42,4 @@ export default defineConfig({
     },
   ],
   build: { outDir: "../../dist/web-ui", emptyOutDir: true },
-});
+}));

@@ -1,109 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { httpEndpoints } from "../../../dist/contracts.js";
+import { startChild, stopChild } from "../server-process.mjs";
 
-const root = new URL("../../../", import.meta.url);
 const presetName = "简报团队";
 const presetMembers = ["chief-of-staff", "briefing-analyst"];
-
-// Child process: the real built service, production relay and Hono node server; no stubs.
-const harness = `
-import { serve } from ${JSON.stringify(import.meta.resolve("@hono/node-server"))};
-import { createRelay } from ${JSON.stringify(new URL("dist/runtime/relay.js", root).href)};
-import { createService } from ${JSON.stringify(new URL("dist/service/index.js", root).href)};
-const service = createService({
-  dbPath: process.env.CASE_DB_PATH,
-  accessToken: process.env.CASE_ACCESS_TOKEN,
-  relay: createRelay(),
-});
-const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 }, (info) => {
-  process.stdout.write(JSON.stringify({ port: info.port }) + "\\n");
-});
-process.once("SIGTERM", () => {
-  server.close();
-  service.close();
-  process.exit(0);
-});
-`;
-
-async function startChild(dbPath, accessToken) {
-  const child = spawn(process.execPath, ["--input-type=module", "-e", harness], {
-    cwd: fileURLToPath(root),
-    env: { ...process.env, AI_MODE: "mock", CASE_DB_PATH: dbPath, CASE_ACCESS_TOKEN: accessToken },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr += chunk;
-  });
-  try {
-    const port = await new Promise((resolve, reject) => {
-      let stdout = "";
-      const cleanup = () => {
-        clearTimeout(timer);
-        child.stdout.off("data", onData);
-        child.off("close", onClose);
-        child.off("error", fail);
-      };
-      const fail = (error) => {
-        cleanup();
-        reject(error);
-      };
-      const onClose = (code, signal) =>
-        fail(new Error(`child service exited early (${code ?? signal}): ${stderr}`));
-      const onData = (chunk) => {
-        stdout += chunk;
-        const newline = stdout.indexOf("\n");
-        if (newline === -1) return;
-        try {
-          const { port } = JSON.parse(stdout.slice(0, newline));
-          cleanup();
-          resolve(port);
-        } catch (error) {
-          fail(new Error("child service emitted an invalid readiness record", { cause: error }));
-        }
-      };
-      const timer = setTimeout(
-        () => fail(new Error("child service did not listen in 15 s")),
-        15_000,
-      );
-      child.stdout.setEncoding("utf8").on("data", onData);
-      child.once("close", onClose);
-      child.once("error", fail);
-    });
-    assert(Number.isSafeInteger(port) && port > 0, "child reports a loopback port");
-    return { child, origin: `http://127.0.0.1:${port}` };
-  } catch (error) {
-    await stopChild(child);
-    throw error;
-  }
-}
-
-async function stopChild(child) {
-  if (child.pid && child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, "exit");
-    child.kill("SIGTERM");
-    try {
-      await Promise.race([
-        exited,
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("child did not exit")), 10_000).unref(),
-        ),
-      ]);
-    } catch (error) {
-      child.kill("SIGKILL");
-      await exited;
-      throw error;
-    }
-  }
-  return { code: child.exitCode, signal: child.signalCode };
-}
 
 async function readState(origin, accessToken) {
   const request = async (path, endpoint) => {
@@ -117,7 +21,7 @@ async function readState(origin, accessToken) {
   const workspace = await request(httpEndpoints.workspace.path, httpEndpoints.workspace);
   const threadPath = httpEndpoints.thread.path.replace(
     ":threadId",
-    encodeURIComponent(workspace.defaultThreadId),
+    encodeURIComponent(workspace.groups[0].id),
   );
   const snapshot = await request(threadPath, httpEndpoints.thread);
   return { workspace, snapshot };
@@ -132,7 +36,7 @@ function assertPreset({ workspace, snapshot }, label) {
     [0x7b80, 0x62a5, 0x56e2, 0x961f],
   );
   assert.deepEqual(group.botIds, presetMembers, `${label}: preset members in order`);
-  assert.equal(workspace.defaultThreadId, group.id, `${label}: default thread is the preset group`);
+  assert.equal(snapshot.thread.id, group.id, `${label}: default thread is the preset group`);
   assert.deepEqual(
     workspace.bots.map(({ id }) => id),
     presetMembers,

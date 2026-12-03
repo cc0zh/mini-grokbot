@@ -7,6 +7,7 @@ import {
   botNameKey,
   botOrderSchema,
   botSchema,
+  type FailedRun,
   type Message,
   mentionErrorSchema,
   messageSchema,
@@ -40,6 +41,11 @@ type SubmitResult =
       code: "thread_busy" | "submission_conflict" | "run_not_failed" | "bot_unavailable";
     }
   | { status: 422; code: ReturnType<typeof mentionErrorSchema.parse> };
+type CancelResult =
+  | { run: FailedRun }
+  | { status: 404; code: "run_not_found" }
+  | { status: 409; code: "run_not_running" }
+  | { status: 500; code: "internal_error" };
 
 interface ActiveRun {
   run: RunningRun;
@@ -152,18 +158,13 @@ export class RunService {
           name: String(row.name),
           botIds: this.memberIds(String(row.id)),
         }));
-      const first = groups[0];
-      if (!first) throw new Error("Workspace has no default group");
       const bots = this.db
         .prepare(
           "SELECT id, name, color, instructions FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
         )
         .all()
-        .map((row) => {
-          const bot = botSchema.parse(row);
-          return { ...bot, mention: `@${bot.name}` };
-        });
-      return { defaultThreadId: first.id, groups, bots };
+        .map((row) => botSchema.parse(row));
+      return { groups, bots };
     }, "BEGIN");
   }
 
@@ -314,6 +315,21 @@ export class RunService {
     return result;
   }
 
+  cancel(threadId: string, runId: string): CancelResult {
+    const active = this.active.get(threadId);
+    if (active?.run.id === runId && this.isLive(threadId, active)) {
+      const frame = this.finishActive(threadId, active, "interrupted");
+      if (frame?.event === "run.failed") return { run: frame.data };
+      if (frame === undefined) return { status: 500, code: "internal_error" };
+    }
+    const exists = this.db
+      .prepare("SELECT 1 FROM runs WHERE thread_id = ? AND id = ?")
+      .get(threadId, runId);
+    return exists
+      ? { status: 409, code: "run_not_running" }
+      : { status: 404, code: "run_not_found" };
+  }
+
   stop(): void {
     this.stopped = true;
     for (const [threadId, active] of this.active) {
@@ -430,12 +446,13 @@ export class RunService {
     };
   }
 
-  private finishActive(threadId: string, active: ActiveRun, failure?: RunFailure): void {
+  private finishActive(threadId: string, active: ActiveRun, failure?: RunFailure) {
     clearTimeout(active.timer);
     active.finishing = true;
     const persist = (reason: RunFailure | undefined, retrying: boolean) => {
+      let frame: SseEvent | null | undefined;
       try {
-        this.finish(threadId, active.run, reason, active.pageChange);
+        frame = this.finish(threadId, active.run, reason, active.pageChange);
         this.active.delete(threadId);
       } catch {
         if (!retrying) console.error("Unable to persist Run terminal state");
@@ -452,8 +469,9 @@ export class RunService {
           reason === "timeout" ? new DOMException("Run timed out", "TimeoutError") : undefined,
         );
       }
+      return frame;
     };
-    persist(failure, false);
+    return persist(failure, false);
   }
 
   private finish(
@@ -461,7 +479,7 @@ export class RunService {
     run: RunningRun,
     failure?: RunFailure,
     change?: PageChange,
-  ): void {
+  ): SseEvent | null {
     const frame = this.transaction(() => {
       const endedAt = now();
       const row = this.db
@@ -481,6 +499,7 @@ export class RunService {
         : this.events.record(threadId, "run.failed", ended);
     });
     if (frame) this.events.publish(threadId, frame);
+    return frame;
   }
 
   private input(threadId: string, inputId: SQLOutputValue | undefined) {

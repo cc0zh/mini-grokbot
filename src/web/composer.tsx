@@ -2,7 +2,9 @@
 // {composer,composer-parts,composer-mentions}.tsx (Apache-2.0).
 // Keep its three-column composer bar, overflow field, recipient-pill styling and
 // circle send action; limit the mention suggestions to the current group's roster.
-import { ArrowUp, AtSign, Check, Plus, Sparkles } from "lucide-react";
+// Changes for T4: adapt composer-parts.tsx's adjacent outlined Square stop button
+// to the workbench tokens and keep the draft editable while the Run is active.
+import { ArrowUp, AtSign, Check, Plus, Sparkles, Square } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { type Bot, type BotId, botNameKey } from "../contracts.js";
 import { BotAvatar } from "./bot-avatar.js";
@@ -15,6 +17,8 @@ export function Composer({
   selected,
   material,
   locked,
+  running,
+  stopping,
   hasPage,
   showExample,
   defaultRecipients,
@@ -23,11 +27,14 @@ export function Composer({
   onToggle,
   onExample,
   onSend,
+  onStop,
 }: {
   bots: readonly Bot[];
   selected: readonly BotId[];
   material: string;
   locked: boolean;
+  running: boolean;
+  stopping: boolean;
   hasPage: boolean;
   showExample: boolean;
   defaultRecipients: boolean;
@@ -36,6 +43,7 @@ export function Composer({
   onToggle: (id: BotId) => void;
   onExample: () => void;
   onSend: () => void;
+  onStop: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const roleTrigger = useRef<HTMLButtonElement>(null);
@@ -47,9 +55,7 @@ export function Composer({
   const nextCaret = useRef<number>(undefined);
   const listId = useId();
   const token =
-    caret === undefined || locked || dismissed
-      ? null
-      : mentionAtCaret.exec(material.slice(0, caret));
+    caret === undefined || dismissed ? null : mentionAtCaret.exec(material.slice(0, caret));
   const matches = token
     ? bots.filter(({ name }) => botNameKey(name).startsWith(botNameKey(token[1] ?? "")))
     : [];
@@ -109,7 +115,6 @@ export function Composer({
                   type="button"
                   aria-label={bot.name}
                   aria-pressed={selected.includes(bot.id)}
-                  disabled={locked}
                   onClick={() => onToggle(bot.id)}
                   className="inline-flex min-h-8 max-w-full items-center gap-1 rounded-full border border-border px-2 py-0.5 text-body-sm text-muted-foreground hover:bg-accent aria-pressed:bg-accent aria-pressed:text-foreground"
                 >
@@ -157,7 +162,7 @@ export function Composer({
           aria-label={defaultRecipients ? "选择收件岗位" : "提及群组成员"}
           aria-controls={defaultRecipients ? "composer-roles" : undefined}
           aria-expanded={defaultRecipients ? rolesOpen : undefined}
-          disabled={locked || !bots.length}
+          disabled={!bots.length}
           onClick={defaultRecipients ? () => setRolesOpen(!rolesOpen) : startMention}
           className={`${circle} col-start-1 border border-border text-muted-foreground hover:bg-accent hover:text-foreground ${expanded ? "row-start-2" : ""}`}
         >
@@ -213,7 +218,7 @@ export function Composer({
             autoComplete="off"
             dir="auto"
             value={material}
-            disabled={locked || !bots.length}
+            disabled={!bots.length}
             aria-haspopup="listbox"
             aria-controls={matches.length ? listId : undefined}
             aria-activedescendant={active >= 0 ? `${listId}-${active}` : undefined}
@@ -264,6 +269,18 @@ export function Composer({
           >
             <ArrowUp size={16} strokeWidth={2.2} />
           </button>
+          {running ? (
+            <button
+              type="button"
+              aria-label="停止运行"
+              title="停止运行"
+              disabled={stopping}
+              onClick={onStop}
+              className={`${circle} border border-border bg-muted text-foreground/80 shadow-sm transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60`}
+            >
+              <Square size={11} strokeWidth={0} fill="currentColor" aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
       </div>
     </form>

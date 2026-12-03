@@ -114,10 +114,10 @@ async function relayClient(origin, accessToken) {
   const { workspace, thread, submitRun, events } = httpEndpoints;
   const response = await request(workspace.path);
   assert.equal(response.status, 200, "workspace status");
-  const { defaultThreadId, bots } = workspace.json[200].parse(await response.json());
-  const route = (path) => path.replace(":threadId", encodeURIComponent(defaultThreadId));
+  const { groups, bots } = workspace.json[200].parse(await response.json());
+  const route = (path) => path.replace(":threadId", encodeURIComponent(groups[0].id));
   return {
-    bots: new Map(bots.map(({ id, mention }) => [id, mention])),
+    bots: new Map(bots.map(({ id, name }) => [id, `@${name}`])),
     async snapshot() {
       const response = await request(route(thread.path));
       assert.equal(response.status, 200, "thread status");

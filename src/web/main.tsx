@@ -2,22 +2,48 @@
 // {chat-column,chat-header}.tsx (Apache-2.0): keep the floating center pill,
 // scroll-under transcript and bottom composer, now bound to the selected group.
 import { Check, CircleAlert, FileText, PanelLeft, Radio, Settings, Sparkles } from "lucide-react";
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
-import type { Bot, Group } from "../contracts.js";
+import { type Bot, type Group, httpEndpoints } from "../contracts.js";
+import { AccessEntry } from "./access-entry.js";
 import { ApiError, createApi } from "./api.js";
 import { BotAvatar, GroupAvatar } from "./bot-avatar.js";
 import { BriefingPage } from "./briefing-page.js";
 import { Composer } from "./composer.js";
 import { BotDialog, GroupDialog, GroupsSidebar } from "./groups-ui.js";
 import { MessageView } from "./message-view.js";
-import { createMockFetch } from "./mock.js";
 import { createWorkbench, type RunNotice } from "./workbench.js";
 import "./workbench.css";
 
-const fixture = new URLSearchParams(location.search).get("fixture") ?? "success";
-const api = createApi(createMockFetch(fixture));
-const workbench = createWorkbench(api);
+const tokenKey = "mini-grokbot.access-token";
+
+function storedCredential() {
+  try {
+    return localStorage.getItem(tokenKey) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberCredential(token: string) {
+  try {
+    if (token) localStorage.setItem(tokenKey, token);
+    else localStorage.removeItem(tokenKey);
+  } catch {
+    // Browser storage can be unavailable; this session can still use the credential.
+  }
+}
+
+function canSendCredential(token: string) {
+  const authorization = `Bearer ${token}`;
+  if (!httpEndpoints.workspace.request.headers.safeParse({ authorization }).success) return false;
+  try {
+    new Headers({ authorization });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const problems: Record<string, string> = {
   bot_name_taken: "这个 Bot 名字已被使用，请换一个。",
@@ -27,18 +53,6 @@ const problems: Record<string, string> = {
   thread_busy: "群组正在接力，结束后再修改成员。",
   group_not_found: "这个群组已不在工作区。",
 };
-
-async function save(change: () => Promise<string | undefined>) {
-  let id: string | undefined;
-  try {
-    id = await change();
-  } catch (error) {
-    throw new Error(
-      (error instanceof ApiError && problems[error.code]) || "未能保存更改，请稍后再试。",
-    );
-  }
-  await workbench.open(id ?? workbench.getSnapshot().group?.id);
-}
 
 type Overlay = { kind: "bot"; bot?: Bot } | { kind: "group"; group?: Group };
 
@@ -88,7 +102,11 @@ function Status({ notice, turn }: { notice: RunNotice; turn: Bot | undefined }) 
   );
 }
 
-function Workbench() {
+function Workbench({ request, credential }: { request: typeof fetch; credential?: string }) {
+  const [{ api, workbench }] = useState(() => {
+    const api = createApi(request, credential);
+    return { api, workbench: createWorkbench(api) };
+  });
   const view = useSyncExternalStore(workbench.subscribe, workbench.getSnapshot);
   const { snapshot, bots, group, groups, members, isDefault, notice, turn, draft } = view;
   const thread = useRef<HTMLElement>(null);
@@ -98,6 +116,27 @@ function Workbench() {
   const tail = useRef(true);
   const lastScrollRequest = useRef(0);
   const hasMessages = Boolean(snapshot?.messages.length);
+  const hasSnapshot = Boolean(snapshot);
+
+  useEffect(() => {
+    void workbench.open();
+    return workbench.close;
+  }, [workbench]);
+  useEffect(() => {
+    if (credential && hasSnapshot) rememberCredential(credential);
+  }, [credential, hasSnapshot]);
+
+  async function save(change: () => Promise<string | undefined>) {
+    let id: string | undefined;
+    try {
+      id = await change();
+    } catch (error) {
+      throw new Error(
+        (error instanceof ApiError && problems[error.code]) || "未能保存更改，请稍后再试。",
+      );
+    }
+    await workbench.open(id ?? workbench.getSnapshot().group?.id);
+  }
 
   // Any commit can change the tail height (including composer growth during editing).
   useLayoutEffect(() => {
@@ -108,6 +147,14 @@ function Workbench() {
     }
     lastScrollRequest.current = view.scrollRequest;
   });
+
+  if (!groups.length) {
+    return (
+      <main className="grid min-h-full place-items-center bg-background p-4">
+        <Status notice={notice} turn={undefined} />
+      </main>
+    );
+  }
 
   return (
     <div className="flex h-full min-w-0">
@@ -244,6 +291,8 @@ function Workbench() {
           selected={view.selected}
           note={view.note}
           locked={view.locked}
+          running={view.running}
+          stopping={view.stopping}
           hasPage={Boolean(snapshot?.page)}
           showExample={isDefault && members.length > 0 && !hasMessages && !view.material}
           defaultRecipients={isDefault}
@@ -251,6 +300,7 @@ function Workbench() {
           onToggle={workbench.toggle}
           onExample={workbench.useExample}
           onSend={workbench.send}
+          onStop={workbench.stop}
         />
         <dialog
           ref={dialog}
@@ -306,6 +356,40 @@ function Workbench() {
   );
 }
 
+function Access() {
+  const [{ credential, denied }, setAccess] = useState(() => {
+    const saved = storedCredential();
+    if (!saved || canSendCredential(saved)) return { credential: saved, denied: false };
+    rememberCredential("");
+    return { credential: "", denied: true };
+  });
+  if (!credential) {
+    return (
+      <AccessEntry
+        denied={denied}
+        onSubmit={(token) => {
+          setAccess(
+            canSendCredential(token)
+              ? { credential: token, denied: false }
+              : { credential: "", denied: true },
+          );
+        }}
+      />
+    );
+  }
+  const request: typeof fetch = async (input, init) => {
+    const response = await fetch(input, init);
+    if (response.status === 401) {
+      if (storedCredential() === credential) rememberCredential("");
+      setAccess((state) =>
+        state.credential === credential ? { credential: "", denied: true } : state,
+      );
+    }
+    return response;
+  };
+  return <Workbench request={request} credential={credential} />;
+}
+
 const root = document.getElementById("root");
 if (root) {
   const system = matchMedia("(prefers-color-scheme: light)");
@@ -314,6 +398,11 @@ if (root) {
   };
   applyTheme();
   system.addEventListener("change", applyTheme);
-  createRoot(root).render(<Workbench />);
-  void workbench.open();
+  const app = createRoot(root);
+  const fixture = new URLSearchParams(location.search).get("fixture");
+  if (import.meta.env.DEV && fixture) {
+    void import("./mock.js").then(({ createMockFetch }) => {
+      app.render(<Workbench request={createMockFetch(fixture)} />);
+    });
+  } else app.render(<Access />);
 }

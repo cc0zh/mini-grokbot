@@ -48,8 +48,9 @@ export default async function verifyBotDelete() {
         signal,
       });
 
-    const { defaultThreadId, groups } = await expectT2Json(await request("/workspace"), 200);
-    const preset = groups.find(({ id }) => id === defaultThreadId);
+    const {
+      groups: [preset],
+    } = await expectT2Json(await request("/workspace"), 200);
     const bot = await expectT2Json(
       await request("/bots", {
         method: "POST",

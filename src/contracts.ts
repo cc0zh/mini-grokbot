@@ -110,14 +110,7 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
 ]);
 
 export const workspaceSchema = z.strictObject({
-  /** @deprecated Use groups[0].id. Retained for existing workspace consumers until P3. */
-  defaultThreadId: id,
-  bots: z.array(
-    botSchema.extend({
-      /** @deprecated Derive from name as `@${name}`. Retained until P3. */
-      mention: z.string().startsWith("@").min(2),
-    }),
-  ),
+  bots: z.array(botSchema),
   groups: z.array(groupSchema),
 });
 export const threadSnapshotSchema = z.strictObject({
@@ -249,6 +242,18 @@ export const httpEndpoints = {
       404: apiError("thread_not_found", "run_not_found"),
       409: apiError("thread_busy", "submission_conflict", "run_not_failed", "bot_unavailable"),
       422: apiError(...mentionErrorSchema.options),
+    },
+  },
+  cancelRun: {
+    method: "POST",
+    path: "/api/v1/threads/:threadId/runs/:runId/cancel",
+    request: { headers: privateHeaders, params: threadParams.extend({ runId: id }), body: null },
+    // 200 means the failure is committed; the thread is free to accept another submission.
+    json: {
+      200: failedRunSchema,
+      ...commonErrors,
+      404: apiError("thread_not_found", "run_not_found"),
+      409: apiError("run_not_running"),
     },
   },
   events: {

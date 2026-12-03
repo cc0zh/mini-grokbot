@@ -137,7 +137,7 @@ export default async function verifyRunSnapshot() {
     const threadPath = httpEndpoints.thread.path.replace(":threadId", encodeURIComponent(group.id));
     const oldInstructions = workspace.bots.find(({ id }) => id === order[1]).instructions;
     assert(oldInstructions.length > 0 && oldInstructions !== newInstructions);
-    const mentions = new Map(workspace.bots.map(({ id, mention }) => [id, mention]));
+    const mentions = new Map(workspace.bots.map(({ id, name }) => [id, `@${name}`]));
 
     const before = await json(await request(threadPath), 200, httpEndpoints.thread);
     const events = await request(`${threadPath}/events`, {
