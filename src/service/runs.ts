@@ -26,7 +26,7 @@ import {
   userMessageSchema,
   type Workspace,
 } from "../contracts.js";
-import { PRESETS } from "../presets.js";
+import { PRESETS, toolIdsForBot } from "../presets.js";
 import { ThreadEvents } from "./events.js";
 import { checkPageChange, commitPage, readPage } from "./pages.js";
 import type { Relay, RelayTurn, RunRoster } from "./relay.js";
@@ -403,6 +403,7 @@ export class RunService {
     this.events.publish(threadId, event);
     const isTurn = () =>
       this.isLive(threadId, active) && run.activeBotId === botId && active.draft !== null;
+    const canWritePage = toolIdsForBot(botId).includes("write_page");
     return {
       appendText: (text) => {
         if (!isTurn()) return;
@@ -437,6 +438,7 @@ export class RunService {
       },
       writePage: (change) => {
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
+        if (!canWritePage) throw new Error("Bot is not allowed to use write_page");
         if (active.pageChange) return { accepted: false, code: "change_already_staged" };
         const proposed = pageChangeSchema.parse(change);
         const result = checkPageChange(readPage(this.db, threadId), proposed);

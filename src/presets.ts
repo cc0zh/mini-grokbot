@@ -1,4 +1,5 @@
-import type { Bot } from "./contracts.js";
+import type { Bot, BotId } from "./contracts.js";
+import type { ToolId } from "./runtime/tools.js";
 
 export const PRESETS = [
   {
@@ -22,3 +23,16 @@ export const PRESETS = [
     ],
   },
 ] as const satisfies readonly { id: string; name: string; bots: readonly Bot[] }[];
+
+type PresetBotId = (typeof PRESETS)[number]["bots"][number]["id"];
+const defaultToolIds = Object.freeze(["write_page"] as const);
+const presetToolIds: ReadonlyMap<BotId, readonly ToolId[]> = new Map(
+  Object.entries({
+    "chief-of-staff": Object.freeze([]),
+    "briefing-analyst": Object.freeze(["write_page"] as const),
+  } satisfies Record<PresetBotId, readonly ToolId[]>),
+);
+
+export function toolIdsForBot(botId: BotId): readonly ToolId[] {
+  return presetToolIds.get(botId) ?? defaultToolIds;
+}
