@@ -12,6 +12,8 @@ import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js"
 import { SAMPLE_TEXT } from "./mock.js";
 
 const backoff = [1200, 2000, 3200, 5000];
+const busyNote = "这条线程已有新进度，正在核对。";
+const unavailableNote = "原收件 Bot 已不在当前群组，请重新选择后发送。";
 
 type Connection =
   | "loading"
@@ -74,6 +76,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   let connection: Connection = "loading";
   let workspace: Workspace | undefined;
   let current: ActiveThread | undefined;
+  let navigation = 0;
   let scrollRequest = 0;
   let stream = Promise.resolve();
   const compositions = new Map<string, Composition>();
@@ -98,6 +101,8 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           : group,
       ) ?? [];
     const group = groups.find(({ id }) => id === current?.id);
+    const availableIds = members.map(({ id }) => id);
+    const selected = composition?.selected?.filter((id) => availableIds.includes(id));
     const run = snapshot?.latestRun;
     const activeId = run?.status === "running" ? (run.activeBotId ?? run.botIds[0]) : undefined;
     const active = snapshot?.bots.find(({ id }) => id === activeId);
@@ -144,14 +149,16 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           : "接力提前停下了。材料已保留。";
       notice.style = "failed";
       const runId = run.id;
-      notice.action = [
-        "重试",
-        () => {
-          if (!current || !composition) return;
-          composition.pending = { submissionId: crypto.randomUUID(), retryRunId: runId };
-          void submit(current);
-        },
-      ];
+      if (run.botIds.every((id) => availableIds.includes(id))) {
+        notice.action = [
+          "重试",
+          () => {
+            if (!current || !composition) return;
+            composition.pending = { submissionId: crypto.randomUUID(), retryRunId: runId };
+            void submit(current);
+          },
+        ];
+      }
     } else if (run?.status === "completed") {
       notice.title = "接力完成";
       notice.style = "completed";
@@ -171,8 +178,12 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       draft,
       notice,
       material: composition?.material ?? "",
-      selected: composition?.selected ?? members.map(({ id }) => id),
-      note: composition?.note ?? "",
+      selected: selected?.length ? selected : availableIds,
+      note:
+        composition?.note ||
+        (run?.status === "failed" && run.botIds.some((id) => !availableIds.includes(id))
+          ? unavailableNote
+          : ""),
       locked:
         connection !== "ready" || run?.status === "running" || !!pending || !!composition?.sending,
       scrollRequest,
@@ -186,20 +197,26 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   }
 
   async function open(preferredId?: string) {
+    const request = ++navigation;
+    current?.controller.abort();
     connection = "loading";
     render();
     try {
-      workspace = await client.workspace();
+      const next = await client.workspace();
+      if (request !== navigation) return;
+      workspace = next;
       const group = workspace.groups.find(({ id }) => id === preferredId) ?? workspace.groups[0];
       if (!group) throw new Error("Workspace has no groups");
       await select(group.id);
     } catch {
+      if (request !== navigation) return;
       connection = "offline";
       render();
     }
   }
 
   async function select(id: string) {
+    navigation += 1;
     current?.controller.abort();
     const composition = compositions.get(id) ?? {
       material: "",
@@ -246,6 +263,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     render();
     let sent = false;
     let busy = false;
+    let unavailable = false;
     try {
       const receipt = await client.submit(scope.id, request);
       scope.snapshot = applyReceipt(scope.snapshot, receipt);
@@ -255,28 +273,32 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     } catch (error) {
       if (error instanceof RequestError && error.status < 500) {
         composition.pending = undefined;
-        busy = error.status === 409;
+        const code = error instanceof ApiError ? error.code : undefined;
+        busy = error.status === 409 && (!code || code === "thread_busy");
+        unavailable = code === "bot_unavailable";
         composition.note =
           error.status === 422
-            ? error instanceof ApiError && error.code === "unknown_mention"
+            ? code === "unknown_mention"
               ? "`@名字` 后面请加空格或标点"
               : "请用 @ 选择一位当前群组的 Bot。"
-            : busy
-              ? "这条线程已有新进度，正在核对。"
-              : "材料没有送达，已为你保留。";
+            : unavailable
+              ? unavailableNote
+              : busy
+                ? busyNote
+                : "材料没有送达，已为你保留。";
       }
     }
     composition.sending = false;
     if (current !== scope) {
       if (current?.id === scope.id) {
-        if (sent || busy) void select(scope.id);
+        if (sent || busy || unavailable) void select(scope.id);
         else render();
       }
       return;
     }
     connection = "ready";
     render();
-    if (sent || busy) watch(scope, true);
+    if (sent || busy || unavailable) watch(scope, true);
   }
 
   async function resume() {
@@ -313,8 +335,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           if (switched.aborted) return;
           scope.snapshot = snapshot;
           refresh = false;
-          if (scope.composition.note === "这条线程已有新进度，正在核对。")
-            scope.composition.note = "";
+          if (scope.composition.note === busyNote) scope.composition.note = "";
           render();
         }
         if (scope.snapshot.latestRun?.status !== "running") {

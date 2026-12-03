@@ -19,13 +19,15 @@ export class ApiError extends RequestError {
 export function createApi(request: typeof fetch, accessToken?: string) {
   const { createBot, updateBot, deleteBot, createGroup, updateGroup, submitRun } = httpEndpoints;
 
-  // The existing SSE client owns transport/reconnect. Preserve the 422 body at
+  // The existing SSE client owns transport/reconnect. Preserve submit error codes at
   // its fetch boundary, since its public RequestError only exposes the status.
   const client = createClient(async (input, init) => {
     const response = await request(input, init);
-    if (init?.method === submitRun.method && response.status === 422) {
-      const problem = submitRun.json[422].safeParse(await response.json().catch(() => null));
-      if (problem.success) throw new ApiError(422, problem.data.error.code);
+    if (init?.method === submitRun.method && (response.status === 409 || response.status === 422)) {
+      const problem = submitRun.json[response.status].safeParse(
+        await response.json().catch(() => null),
+      );
+      if (problem.success) throw new ApiError(response.status, problem.data.error.code);
     }
     return response;
   }, accessToken);
