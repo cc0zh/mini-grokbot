@@ -42,11 +42,14 @@ export function Composer({
   const firstRole = useRef<HTMLButtonElement>(null);
   const [rolesOpen, setRolesOpen] = useState(true);
   const [caret, setCaret] = useState<number>();
+  const [dismissed, setDismissed] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const nextCaret = useRef<number>(undefined);
   const listId = useId();
   const token =
-    caret === undefined || locked ? null : mentionAtCaret.exec(material.slice(0, caret));
+    caret === undefined || locked || dismissed
+      ? null
+      : mentionAtCaret.exec(material.slice(0, caret));
   const matches = token
     ? bots.filter(({ name }) => botNameKey(name).startsWith(botNameKey(token[1] ?? "")))
     : [];
@@ -81,6 +84,7 @@ export function Composer({
     const inserted = `${prefix}${/[\p{L}\p{N}_@-]$/u.test(prefix) ? " " : ""}@`;
     nextCaret.current = inserted.length;
     setCaret(inserted.length);
+    setDismissed(false);
     setHighlight(0);
     onChange(inserted + material.slice(end));
   }
@@ -214,9 +218,16 @@ export function Composer({
             aria-controls={matches.length ? listId : undefined}
             aria-activedescendant={active >= 0 ? `${listId}-${active}` : undefined}
             onBlur={() => setCaret(undefined)}
-            onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+            onSelect={(event) => {
+              const position = event.currentTarget.selectionStart;
+              if (position !== caret) {
+                setCaret(position);
+                setDismissed(false);
+              }
+            }}
             onChange={(event) => {
               setCaret(event.currentTarget.selectionStart);
+              setDismissed(false);
               setHighlight(0);
               onChange(event.currentTarget.value);
             }}
@@ -236,7 +247,7 @@ export function Composer({
                 }
               } else if (event.key === "Escape") {
                 event.preventDefault();
-                setCaret(undefined);
+                setDismissed(true);
               }
             }}
             className="block field-sizing-content max-h-[min(7.5rem,25dvh)] min-h-7 w-full resize-none overflow-y-auto rounded-md bg-transparent text-body-lg wrap-anywhere caret-foreground placeholder:text-muted-foreground selection:bg-ring/30"
