@@ -20,6 +20,7 @@ export default async function verifyLiveConfig() {
     }),
     ...[
       ["endpoint suffix", `${root}/chat/completions`],
+      ["mixed-case endpoint suffix", "HTTPS://h/CHAT/completions"],
       ["non-HTTP scheme", root.replace("http:", "ftp:")],
       ["credentials", root.replace("//", "//user-canary:password-canary@")],
       ["query", `${root}?token=query-canary`],

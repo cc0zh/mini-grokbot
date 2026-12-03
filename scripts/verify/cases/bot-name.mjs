@@ -53,6 +53,13 @@ export default async function verifyBotName() {
       "invalid_request",
     );
     await expectT2Json(await patch(second.id, { instructions: "\ud800" }), 400, "invalid_request");
+    for (const fields of [
+      { color: "yellow" },
+      { instructions: "\0不应保存" },
+      { instructions: "🚀".repeat(2001) },
+    ]) {
+      await expectT2Json(await patch(second.id, fields), 400, "invalid_request");
+    }
     const unchanged = (await expectT2Json(await request("/workspace", "GET"), 200)).bots;
     assert.deepEqual(
       unchanged.find(({ id }) => id === second.id),
@@ -70,6 +77,16 @@ export default async function verifyBotName() {
       edited,
     );
     assert.deepEqual(await expectT2Json(await remove(ann.id), 200), { id: ann.id });
+    const maxInstructions = "🚀".repeat(2000);
+    const atLimit = await expectT2Json(
+      await patch(second.id, { instructions: maxInstructions }),
+      200,
+    );
+    assert.equal(
+      atLimit.instructions,
+      maxInstructions,
+      "instruction length counts Unicode code points",
+    );
     await expectT2Json(await patch(ann.id, { name: "Fresh" }), 404, "bot_not_found");
     await expectT2Json(await remove(ann.id), 404, "bot_not_found");
     const reused = await expectT2Json(await create("Ann"), 201);

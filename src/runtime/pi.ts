@@ -73,7 +73,7 @@ export function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
       !url ||
       !/^https?:\/\/[^/@]+(?:\/|$)/i.test(configuredBaseUrl) ||
       /[?#\\\s]/.test(configuredBaseUrl) ||
-      /\/chat\/completions\/*$/.test(url.pathname)
+      /\/chat\/completions\/*$/i.test(url.pathname)
     ) {
       throw new Error(
         "AI_BASE_URL must be an HTTP(S) API root without credentials, query, fragment, or a /chat/completions suffix",

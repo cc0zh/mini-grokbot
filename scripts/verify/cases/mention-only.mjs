@@ -134,6 +134,26 @@ export default async function verifyMentionOnly() {
       assert.equal(countRuns(), 1, `${text} must not create a Run`);
       assert.deepEqual(await expectT2Json(await request(thread), 200), after);
     }
+
+    const fullOrder = [...botIds];
+    for (let i = 0; i < 7; i++) fullOrder.push((await makeBot(`成员${i}`)).id);
+    const full = await expectT2Json(await create(fullOrder), 201);
+    assert.deepEqual(full.botIds, fullOrder, "a group accepts all 10 members in order");
+    const fullThread = `/threads/${full.id}`;
+    assert.deepEqual((await expectT2Json(await request(fullThread), 200)).memberIds, fullOrder);
+
+    const reordered = [...fullOrder.slice(1), fullOrder[0]];
+    await expectT2Json(
+      await request(`/groups/${full.id}`, { method: "PATCH", body: { botIds: reordered } }),
+      200,
+    );
+    for (let read = 0; read < 2; read++) {
+      assert.deepEqual(
+        (await expectT2Json(await request(fullThread), 200)).memberIds,
+        reordered,
+        "thread reads preserve the explicitly saved member order",
+      );
+    }
   } finally {
     stream.abort();
     db?.close();
