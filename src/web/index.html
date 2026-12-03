@@ -3,8 +3,12 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#101116" />
     <title>接力 · 简报工作台</title>
+    <script>
+      const theme = new URLSearchParams(location.search).get("theme");
+      if (theme === "b" || theme === "c") document.documentElement.dataset.theme = theme;
+      if (theme === "c") document.documentElement.classList.add("dark");
+    </script>
     <link rel="stylesheet" href="/web/workbench.css" />
     <script type="importmap">
       {"imports":{"zod":"/vendor/zod/index.js"}}
@@ -16,8 +20,8 @@
       <header class="masthead">
         <div class="wordmark">
           <svg class="mark" viewBox="0 0 36 36" aria-hidden="true" fill="none">
-            <rect width="36" height="36" rx="11" fill="#20263a" />
-            <path d="M9 23.5 17.5 15H9.5m3 14L27 14.5V22m-8.5-12H27v8.5" stroke="#bac9ff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+            <rect width="36" height="36" rx="11" />
+            <path d="M9 23.5 17.5 15H9.5m3 14L27 14.5V22m-8.5-12H27v8.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <strong>接力</strong><span class="wordmark-divider"></span><span>简报工作台</span>
         </div>
@@ -32,19 +36,19 @@
       <main class="workbench">
         <section class="chat pane" aria-labelledby="chat-heading">
           <header class="pane-head chat-head">
-            <div><p class="eyebrow"><span class="section-index">01</span>工作线程</p><h2 id="chat-heading">接力对话</h2></div>
+            <div><h2 id="chat-heading">接力对话</h2><p class="eyebrow"><span class="section-index">01</span>工作线程</p></div>
             <ol class="route" aria-label="默认接力顺序" id="route"></ol>
           </header>
 
           <section class="thread" id="thread" aria-label="对话记录">
             <div class="intro" id="intro">
               <svg class="handoff-mark" viewBox="0 0 160 104" aria-hidden="true" fill="none">
-                <path d="M29 85h102M29 20h102M80 12v80" stroke="#293043" stroke-dasharray="2 5" />
-                <circle cx="53" cy="52" r="32" fill="#192239" stroke="#6075ad" />
-                <circle cx="107" cy="52" r="32" fill="#172b2a" stroke="#4e887c" />
-                <path d="M49 53h49m-8-8 8 8-8 8" stroke="#b9caff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-                <circle cx="51" cy="53" r="5" fill="#b9caff" />
-                <path d="M110 36v8m-4-4h8" stroke="#a7e5d2" stroke-width="1.6" stroke-linecap="round" />
+                <path class="handoff-grid" d="M16 84h128M16 20h128M80 10v84" stroke-dasharray="2 5" />
+                <rect class="handoff-first" x="16" y="26" width="52" height="52" rx="15" />
+                <rect class="handoff-second" x="92" y="26" width="52" height="52" rx="15" />
+                <path class="handoff-first" d="M30 44h19m-19 8h11m-11 8h7" stroke-width="2" stroke-linecap="round" />
+                <path class="handoff-grid" d="M55 52h51m-7-7 7 7-7 7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                <path class="handoff-second" d="M116 43h14m-14 9h14m-14 9h9" stroke-width="2" stroke-linecap="round" />
               </svg>
               <h1>把零散进展，<br />整理成一页。</h1>
               <p>贴入手头的记录。统筹先理清进展，简报整理再写成一页，分清已确认和待确认。</p>
@@ -77,7 +81,7 @@
 
         <section class="brief pane" aria-labelledby="brief-heading">
           <header class="pane-head brief-head">
-            <div><p class="eyebrow"><span class="section-index">02</span>专属文档</p><h2 id="brief-heading">我的简报</h2></div>
+            <div><h2 id="brief-heading">我的简报</h2><p class="eyebrow"><span class="section-index">02</span>专属文档</p></div>
             <span class="page-status" id="page-status">尚未生成</span>
           </header>
           <div class="paper-scroll">

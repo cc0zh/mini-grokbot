@@ -7,8 +7,9 @@
 @import "@radix-ui/colors/lime-dark.css";
 
 @theme {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+    "Noto Sans CJK SC", sans-serif;
   --text-body-sm: 0.8125rem;
   --text-body-sm--line-height: 1.125rem;
   --text-body: 0.9375rem;

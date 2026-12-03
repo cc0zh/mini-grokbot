@@ -29,9 +29,7 @@
    The visual recipes are adapted to native controls; Base UI props/events
    stay with the original components. See root LICENSE and NOTICE. */
 @utility control {
-  @apply inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-control
-    border border-transparent px-2.5 text-body-sm font-medium whitespace-nowrap select-none
-    motion-safe:transition-colors motion-safe:ease-out disabled:cursor-not-allowed;
+  @apply inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-control border border-transparent px-2.5 text-body-sm font-medium whitespace-nowrap select-none motion-safe:transition-colors motion-safe:ease-out disabled:cursor-not-allowed;
 }
 
 @layer components {
@@ -125,11 +123,6 @@
     color: var(--role-color);
   }
 
-  .step.current .avatar {
-    @apply outline-1 outline-offset-2;
-    outline-color: currentColor;
-  }
-
   .route-arrow {
     @apply mr-0.5 text-muted-foreground;
   }
@@ -146,6 +139,11 @@
     @apply grid size-6 shrink-0 place-items-center rounded-control text-body-sm font-semibold;
     color: var(--role-color);
     background: color-mix(in oklab, var(--role-color) 15%, var(--background));
+  }
+
+  .step.current .avatar {
+    @apply outline-1 outline-offset-2;
+    outline-color: currentColor;
   }
 
   .thread,
@@ -228,7 +226,7 @@
   }
 
   .message-text {
-    @apply rounded-bubble px-4 py-2.5;
+    @apply rounded-bubble px-4 py-2.5 text-pretty;
     background: var(--bot-bubble);
   }
 
@@ -281,6 +279,22 @@
     background: color-mix(in oklab, var(--state-color) 12%, var(--dialog));
   }
 
+  .waiting .state-mark::before {
+    content: "·";
+  }
+
+  [data-state="reconnecting"] .state-mark::before {
+    content: "↻";
+  }
+
+  [data-state="recovering"] .state-mark::before {
+    content: "↶";
+  }
+
+  [data-state="timeout"] .state-mark::before {
+    content: "◷";
+  }
+
   .status-copy {
     @apply min-w-0 flex-1 text-body-sm;
   }
@@ -325,8 +339,7 @@
   }
 
   textarea {
-    @apply block min-h-18 w-full resize-none rounded-panel bg-transparent px-3 pt-3 text-base/6
-      wrap-anywhere placeholder:text-muted-foreground focus-visible:outline-none md:text-body;
+    @apply block min-h-18 w-full resize-none rounded-panel bg-transparent px-3 pt-3 text-base/6 wrap-anywhere placeholder:text-muted-foreground focus-visible:outline-none md:text-body;
   }
 
   .composer-actions {

@@ -150,6 +150,7 @@ function renderThread() {
   );
 
   if (snapshot?.messages.length) {
+    const previousDraft = messages.querySelector<HTMLElement>("[data-draft]")?.dataset.draft;
     node("intro").hidden = true;
     messages.hidden = false;
     messages.replaceChildren(
@@ -162,7 +163,12 @@ function renderThread() {
             ),
       ),
     );
-    if (draft?.text && turn) messages.append(message(draft.text, turn, true));
+    if (draft?.text && turn) {
+      const reply = message(draft.text, turn, true);
+      reply.dataset.draft = `${draft.runId}:${turn.id}`;
+      reply.toggleAttribute("data-enter", reply.dataset.draft !== previousDraft);
+      messages.append(reply);
+    }
   } else {
     node("intro").hidden = false;
     messages.hidden = true;
@@ -232,10 +238,15 @@ function renderThread() {
     status.dataset.signature = signature;
     status.hidden = !title;
     status.className = `run-status ${style}`;
+    const state =
+      connection === "ready" && run?.status === "failed" && run.reason === "timeout" && !pending
+        ? "timeout"
+        : connection;
+    status.dataset.state = state;
     const mark = el(
       "span",
       "state-mark",
-      style === "completed" ? "✓" : style === "failed" ? "!" : "",
+      style === "completed" ? "✓" : style === "failed" && state !== "timeout" ? "!" : "",
     );
     mark.setAttribute("aria-hidden", "true");
     const copy = el("div", "status-copy");
@@ -258,6 +269,7 @@ function renderThread() {
 
 function renderPage(page: Page | null) {
   if (renderedPage === page) return;
+  const previousBlocks = new Map(renderedPage?.blocks.map(({ id, text }) => [id, text]));
   renderedPage = page;
   const paper = node("paper");
   const blocks = node("page-blocks");
@@ -298,6 +310,10 @@ function renderPage(page: Page | null) {
     }
     const paragraph = el("p", "page-block", label ? block.text.slice(label[0].length) : block.text);
     paragraph.dataset.blockId = block.id;
+    paragraph.toggleAttribute(
+      "data-updated",
+      previousBlocks.has(block.id) && previousBlocks.get(block.id) !== block.text,
+    );
     section.append(paragraph);
   }
 }
