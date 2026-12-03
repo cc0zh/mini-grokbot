@@ -29,14 +29,14 @@
 
 - **管什么**：维护每线程单调游标和内存窗口，为 SSE 续传、空闲保活与快照恢复提供数据。
 - **硬边界**：不从 SQLite 回放历史、不依赖外部消息总线，断线不决定 Run 生命周期。
-- **源码落点**：`src/service/events.ts`、`src/service/index.ts`（SSE 接入）。
+- **源码落点**：`src/service/events.ts`、`src/service/runs.ts`（事件记录与发布）、`src/service/index.ts`（SSE 接入）、`src/contracts.ts`（事件契约）；工具进行事件随工作流游标流动，快照恢复不恢复瞬时工具状态。
 - **已锁死的决策**：磁盘每线程只留最新事件信封作游标；内存留最近终结的 Run 和当前 Run 的事件，过期游标关流后回读快照；心跳不推进游标。改动代价＝多实例或长回放涉及存储、事件分发、客户端恢复和保留用例。
 
 ## 5. 模型运行时与路由（Agent Runtime & Routing）
 
 - **管什么**：按群内显式 `@` 首次提及顺序去重并串行调用 Pi 1.7.0；转义资料后组装 Prompt，并转交正文增量和工具调用；维护只读工具注册表，通过显式上下文执行工具。
 - **硬边界**：不读写 SQLite、不管理 HTTP 连接，不应被浏览器直接导入；⚠ 当前已被破: 工作台与开发夹具共用运行时提及解析。
-- **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。每 Bot 轮次结构化 stdout 日志包含标识、时间、结果、上游状态、可用 usage 及正文长度；401/403 使用固定消息，其余上游错误先脱敏当前密钥及可识别片段，不记录 prompt/reply 正文。
+- **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。Pi 工具执行开始/结束事件由 Relay 转成通用线程 SSE，注册表提供用户进行中短语；结构化 stdout 记录轮次及工具耗时/成败，不记录工具参数或结果正文。
 - **已锁死的决策**：不自动选 Bot；历史不裁剪、不摘要，与 Page、请求合成一条 user 消息，下位 Bot 能接续前轮已提交回复。每次发送前按字符种类估算完整输入、为输出留额度；超限不调用模型，通过 `context_overflow` 正常收束 Run，保留已提交材料。改动代价＝改轮次输入、Prompt 和接力用例。
   - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型；首次真正调用时由 Pi 动态模型目录入口惰性查询 `GET /models`，显式 `OPENAI_CONTEXT_WINDOW` 优先，其次取同一模型的 `context_window` 并缓存，均不可用时用 273,000。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
   - Pi 只挂当前 Bot 声明的工具：预设「统筹」不挂工具，「简报整理」和自建 Bot 挂 `write_page`。权限由代码决定，不入库、不进 Bot 契约；新增工具须注册并明确授权。

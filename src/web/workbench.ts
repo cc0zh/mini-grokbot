@@ -47,6 +47,7 @@ type ActiveThread = {
   snapshot?: ThreadSnapshot;
   stoppingRunId?: string;
   completedRunId?: string;
+  toolProgress?: { runId: string; botId: BotId; toolName: string; phrase: string };
   composition: Composition;
 };
 
@@ -157,6 +158,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       }
     }
     scope.snapshot = next;
+    if (next.latestRun?.status !== "running") delete scope.toolProgress;
   }
 
   function readView() {
@@ -188,6 +190,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     const draft = snapshot?.drafts.find(
       ({ runId, botId }) => runId === run?.id && botId === turn?.id,
     );
+    const toolProgress = current?.toolProgress;
 
     const notice: RunNotice = {
       title: "",
@@ -243,7 +246,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     } else if (run?.status === "completed" && current?.completedRunId === run.id) {
       notice.title = "接力完成";
       notice.style = "completed";
-    } else if (turn && !draft?.text) notice.title = `${turn.name}正在思考`;
+    } else if (toolProgress && toolProgress.runId === run?.id && turn?.id === toolProgress.botId)
+      notice.title = `${turn.name}${toolProgress.phrase}…`;
+    else if (turn && !draft?.text) notice.title = `${turn.name}正在思考`;
     else if (run?.status === "running" && !turn) {
       notice.title = last?.length === run.botIds.length ? "正在保存结果" : "正在交接";
     }
@@ -387,7 +392,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     }
     connection = "ready";
     render();
-    if (sent || busy || unavailable) watch(scope, true);
+    if (sent || busy || unavailable) watch(scope, !sent);
   }
 
   async function resume() {
@@ -453,6 +458,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
         if (refresh) {
           const snapshot = await client.snapshot(threadId);
           if (switched.aborted) return;
+          delete scope.toolProgress;
           updateSnapshot(scope, snapshot);
           refresh = false;
           if (scope.composition.note === busyNote) scope.composition.note = "";
@@ -488,6 +494,15 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
               for (const id of missing) checkedUnknownBots.add(id);
               refresh = true;
               return false;
+            }
+            if (event.event === "run.tool_started" && event.data.runId === snapshot.latestRun?.id) {
+              scope.toolProgress = event.data;
+            } else if (
+              event.event === "run.tool_finished" &&
+              scope.toolProgress?.runId === event.data.runId &&
+              scope.toolProgress.toolName === event.data.toolName
+            ) {
+              delete scope.toolProgress;
             }
             const next = applyEvent(snapshot, event);
             updateSnapshot(

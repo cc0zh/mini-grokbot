@@ -462,6 +462,31 @@ export class RunService {
         if (result.accepted) active.pageChange = proposed;
         return result;
       },
+      toolStarted: (toolName, phrase) => {
+        if (!isTurn()) return;
+        const frame = this.transaction(() =>
+          this.events.record(threadId, "run.tool_started", {
+            runId: run.id,
+            botId,
+            toolName,
+            phrase,
+          }),
+        );
+        this.events.publish(threadId, frame);
+      },
+      toolFinished: (toolName, durationMs, success) => {
+        if (!isTurn()) return;
+        const frame = this.transaction(() =>
+          this.events.record(threadId, "run.tool_finished", {
+            runId: run.id,
+            botId,
+            toolName,
+            durationMs,
+            success,
+          }),
+        );
+        this.events.publish(threadId, frame);
+      },
     };
   }
 

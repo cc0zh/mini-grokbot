@@ -161,6 +161,10 @@ export function applyEvent(snapshot: ThreadSnapshot, frame: SseEvent): ThreadSna
       ];
       break;
     }
+    case "run.tool_started":
+    case "run.tool_finished":
+      // Tool progress is intentionally ephemeral and absent from snapshots.
+      break;
     case "message.committed": {
       const message = frame.data;
       if (!next.messages.some(({ id }) => id === message.id)) {
