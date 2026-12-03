@@ -13,6 +13,6 @@ Requires Node.js ≥22.19.0 and pnpm 10.4.1.
 
 Before each model call, the runtime estimates the full input and reserves `4096` tokens for output. If the input does not fit, the Run fails with `context_overflow` without sending that request. It keeps submitted material and does not trim or summarize history.
 
-This release creates SQLite schema v3. A nonempty database from an older version is rejected at startup and left untouched. To start fresh, point `DB_PATH` at a new file or remove the old file if you no longer need it.
+This release creates SQLite schema v4. A nonempty database from an older version is rejected at startup and left untouched. To start fresh, point `DB_PATH` at a new file or remove the old file if you no longer need it. The ready banner identifies mock/live mode; live also shows the model and API host, never the key or full URL. A UTF-8 BOM in `.env` is rejected instead of silently falling back to mock.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

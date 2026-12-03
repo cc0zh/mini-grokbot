@@ -12,6 +12,17 @@
 
 ### 验收条件
 
+Run 失败原因码：
+
+| 原因码 | 判定 | 前端重试 |
+|---|---|---|
+| `timeout` | Run 达到既有 90 秒上限 | 是 |
+| `model_error` | 模型请求失败但不符合下列配置错误判定 | 是 |
+| `model_config` | 响应对象的 HTTP 状态为 401/403；或为 400/404 且错误码或上游消息明确指向未支持的模型。无响应状态时不从错误文本猜测 | 否，提示检查 API 地址、密钥和模型名 |
+| `interrupted` | 用户停止或服务中断 | 是 |
+| `internal_error` | 服务内部失败 | 是 |
+| `context_overflow` | 本地请求预检判定超出模型窗口 | 是 |
+
 | AC | 可观察结果 |
 |---|---|
 | AC01 · 预设入口 | 新库只初始化 1 个「简报团队」及统筹、简报整理 2 位 Bot，重启不重复；登录后点「用示例试一次」再点「发送」即可运行，无须先建群或配置模型。 |
@@ -21,7 +32,7 @@
 | AC05 · 显式接力 | 未提及或未知／非成员提及启动 0 个 Run；重复提及只执行一次，按首次提及顺序串行，下位 Bot 可接续已提交回复。20 次离线样本的接收 p95 ≤0.5 秒、首段正文 p95 ≤2 秒。 |
 | AC06 · 单 Run 与幂等 | 同线程 10 次不同提交只有 1 次被接受；原标识与原正文重投只返回原 Run，原标识换正文不创建 Run。 |
 | AC07 · 断线续传 | 主动断开 SSE 3 次，续传的正文逐字节一致，只有 1 条正式回复且不创建新 Run。窄屏首字前显示正在处理的 Bot，断线时显示重连提示、保留原文，不要求再次发送。 |
-| AC08 · 停止、超时、重试 | 停止得到 `interrupted`；在 90 秒到期时得到 `timeout`。保留输入及已提交回复、丢弃草稿和暂存 Page，不自动重跑；失败界面提示重试，显式重试复用原输入。 |
+| AC08 · 停止、超时、重试 | 停止得到 `interrupted`；在 90 秒到期时得到 `timeout`。保留输入及已提交回复、丢弃草稿和暂存 Page，不自动重跑；`model_config` 提示检查配置且不提供重试，其余失败界面提示重试，显式重试复用原输入。 |
 | AC09 · Page 写入 | 创建 3 区块 Page 后只修订目标块，Page ID 与区块顺序不变，其余块逐字节不变，版本只加 1；旧版本、未知区块和失败 Run 不覆盖已提交内容。 |
 | AC10 · 私有回读与生产入口 | 正确凭据在重启后读回原 Page 和对话，无凭据或错误凭据读不到私有内容；生产入口同源提供前端，不含开发夹具。 |
 | AC11 · 修订呈现 | 有 Page 时可由对话卡片打开；修订只高亮相邻版本间变更的区块，可清除。窄屏可键盘点选 Bot，焦点可见、主操作不遮挡。 |
@@ -47,6 +58,6 @@
 
 ## 实现基线与许可
 
-- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL，schema v3 有 9 张表：`threads`、`bots`、`thread_bots`、`messages`、`runs`、`run_bots`、`pages`、`page_blocks`、`thread_events`。旧库不迁移，启动会提示用户重建，不会自动删除文件。
+- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL，schema v4 有 9 张表：`threads`、`bots`、`thread_bots`、`messages`、`runs`、`run_bots`、`pages`、`page_blocks`、`thread_events`。旧库不迁移，启动会提示用户重建，不会自动删除文件。每 Bot 轮次与 Run 汇总仅写 stdout 结构化诊断，不写 prompt/回复正文，密钥及其片段先脱敏。
 - 单一 pnpm 包；Node 最低 `22.19.0`；`@earendil-works/pi-agent-core` 和 `@earendil-works/pi-ai` 均精确锁定 `1.7.0`。
 - 遇到不明确的实现先查 [elie222/rakazo @ 903a9e3](https://github.com/elie222/rakazo/tree/903a9e3)，可复用就只作薄适配；例如 [`escapePromptData`](https://github.com/elie222/rakazo/blob/903a9e3/packages/core/src/primitives/prompt-data.ts)。复用时在 PR 记录 commit、源路径、本地落点及改动，显著标明修改，并随分发保留 Apache-2.0 的 [`LICENSE`](../LICENSE)、适用的 [`NOTICE`](../NOTICE) 与原版权署名。

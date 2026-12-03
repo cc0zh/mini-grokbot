@@ -46,6 +46,7 @@ export const messageSchema = z.discriminatedUnion("author", [userMessageSchema, 
 export const runFailureSchema = z.enum([
   "timeout",
   "model_error",
+  "model_config",
   "interrupted",
   "internal_error",
   "context_overflow",

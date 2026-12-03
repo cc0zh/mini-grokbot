@@ -6,6 +6,7 @@ import {
   createPiTurn,
   type HistoryMessage,
   type MockScript,
+  ModelConfigError,
   ModelError,
 } from "./pi.js";
 
@@ -21,6 +22,7 @@ export async function createRelay({
     resolveBotOrder,
     async execute({
       run,
+      threadId,
       bots,
       memberIds,
       messages,
@@ -50,6 +52,8 @@ export async function createRelay({
           const text = await Promise.race([
             stopped,
             modelTurn({
+              runId: run.id,
+              threadId,
               bot,
               botsById,
               memberIds,
@@ -71,6 +75,7 @@ export async function createRelay({
         if (signal.aborted)
           return signal.reason?.name === "TimeoutError" ? "timeout" : "interrupted";
         if (error instanceof ContextOverflowError) return "context_overflow";
+        if (error instanceof ModelConfigError) return "model_config";
         return error instanceof ModelError ? "model_error" : "internal_error";
       } finally {
         signal.removeEventListener("abort", abort);

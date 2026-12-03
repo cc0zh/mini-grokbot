@@ -223,10 +223,12 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           ? "等了 90 秒，接力还没结束。材料已保留。"
           : run.reason === "context_overflow"
             ? "这个对话太长了，装不下这次请求。材料已保留。"
-            : "接力提前停下了。材料已保留。";
+            : run.reason === "model_config"
+              ? "模型连不上：请检查 API 地址、密钥和模型名。材料已保留。"
+              : "接力提前停下了。材料已保留。";
       notice.style = "failed";
       const runId = run.id;
-      if (run.botIds.every((id) => availableIds.includes(id))) {
+      if (run.reason !== "model_config" && run.botIds.every((id) => availableIds.includes(id))) {
         notice.action = [
           "重试",
           () => {

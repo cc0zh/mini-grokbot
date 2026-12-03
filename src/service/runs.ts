@@ -55,6 +55,7 @@ interface ActiveRun {
   timer: NodeJS.Timeout;
   committed: number;
   draft: string | null;
+  summaryLogged: boolean;
   pageChange?: PageChange;
 }
 
@@ -362,6 +363,7 @@ export class RunService {
       elapsedFrom: performance.now(),
       committed: 0,
       draft: null,
+      summaryLogged: false,
       timer: setTimeout(() => this.finishActive(threadId, active, "timeout"), RUN_TIMEOUT_MS),
     };
     active.timer.unref();
@@ -377,6 +379,7 @@ export class RunService {
       failure = await this.relay.execute({
         ...active.roster,
         run: structuredClone(active.run),
+        threadId,
         messages: this.messages(threadId),
         page: readPage(this.db, threadId),
         signal: active.controller.signal,
@@ -484,6 +487,19 @@ export class RunService {
         });
       }
     } finally {
+      if (!active.summaryLogged) {
+        active.summaryLogged = true;
+        console.log(
+          JSON.stringify({
+            type: "run_summary",
+            runId: active.run.id,
+            threadId,
+            durationMs: Math.round(performance.now() - active.elapsedFrom),
+            result: failure ?? "success",
+            botCount: active.run.botIds.length,
+          }),
+        );
+      }
       if (failure) {
         active.controller.abort(
           failure === "timeout" ? new DOMException("Run timed out", "TimeoutError") : undefined,

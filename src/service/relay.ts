@@ -32,6 +32,7 @@ export interface Relay {
   execute(
     input: RunRoster & {
       run: RunningRun;
+      threadId: string;
       messages: readonly Message[];
       page: Page | null;
       signal: AbortSignal;
