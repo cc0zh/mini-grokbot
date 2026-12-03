@@ -184,3 +184,24 @@
 [data-theme="light"] .bot-byline {
   color: color-mix(in srgb, var(--bot-color, var(--foreground)), var(--foreground) 55%);
 }
+
+[data-block-changed] {
+  border-radius: 0.5rem;
+  outline: 1px solid color-mix(in srgb, var(--status-working), transparent 55%);
+  outline-offset: 0.25rem;
+  background: color-mix(in srgb, var(--status-working), transparent 88%);
+  box-shadow: 0 0 0 0.25rem color-mix(in srgb, var(--status-working), transparent 88%);
+  scroll-margin-block: 1rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .thinking-glyph {
+    animation: thinking-breathe 1.7s ease-in-out infinite;
+  }
+}
+
+@keyframes thinking-breathe {
+  50% {
+    opacity: 0.52;
+  }
+}
