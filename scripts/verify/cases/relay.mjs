@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { httpEndpoints, sseEvents } from "../../../dist/contracts.js";
+import { PRESETS } from "../../../dist/presets.js";
 import { closeServer, readEvents } from "../shared.mjs";
 
 const serviceEntry = new URL("../../../dist/service/index.js", import.meta.url);
@@ -28,7 +29,8 @@ function relayScript(botId) {
       }
       const reference = marker(sample, first);
       const history = text.match(/<history>\n([\s\S]*)\n<\/history>/)?.[1];
-      if (!history?.includes(`<message author="${first}">已整理📌\n${reference}</message>`)) {
+      const firstName = PRESETS[0].bots.find(({ id }) => id === first)?.name;
+      if (!history?.includes(`<message author="${firstName}">已整理📌\n${reference}</message>`)) {
         throw new Error(`Relay fixture cannot find the current committed ${first} reply`);
       }
       return fauxAssistantMessage([fauxText("引用上条：\n"), fauxText(reference)]);

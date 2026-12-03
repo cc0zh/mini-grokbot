@@ -26,7 +26,7 @@ const eyes = {
 };
 
 export function BotAvatar({ id, size = 22 }: { id: BotId; size?: number }) {
-  const { color, body } = roles[id];
+  const { color, body } = roles[id as keyof typeof roles];
   return (
     <svg
       viewBox={VIEWBOX}

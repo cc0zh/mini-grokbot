@@ -57,7 +57,17 @@ export default async function verifyBootstrap() {
     assert.equal(mode, "mock", "AI mode");
     console.log(`SSE: expected 1 t0.ready in mock; got ${events.join(", ")} in ${mode}`);
 
-    const expectedTables = ["messages", "page_blocks", "pages", "runs", "thread_events", "threads"];
+    const expectedTables = [
+      "bots",
+      "messages",
+      "page_blocks",
+      "pages",
+      "run_bots",
+      "runs",
+      "thread_bots",
+      "thread_events",
+      "threads",
+    ];
     assert.deepEqual(
       tables,
       expectedTables.map((name) => ({ name, strict: 1 })),

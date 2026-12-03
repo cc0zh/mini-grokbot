@@ -1,23 +1,36 @@
 import { z } from "zod";
 
 export const RUN_TIMEOUT_MS = 90_000;
-export const botIdSchema = z.enum(["chief-of-staff", "briefing-analyst"]);
-export const botSchema = z.strictObject({
-  id: botIdSchema,
-  name: z.string().min(1),
-  mention: z.string().startsWith("@").min(2),
-});
-
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
 const cursor = z.int().nonnegative();
 const version = z.int().positive();
 
-export const botOrderSchema = z.union([
-  z.tuple([botIdSchema]),
-  z.tuple([botIdSchema, botIdSchema]).refine(([first, second]) => first !== second),
-]);
+export const botIdSchema = id;
+export const botNameSchema = z.string().regex(/^[\p{L}\p{N}_-]{1,20}$/u);
+export const botNameKey = (name: string) => name.normalize("NFKC").toLowerCase();
+export const botColorSchema = z.enum(["blue", "teal", "green", "orange", "pink", "purple"]);
+export const MAX_BOTS = 10;
+export const MAX_BOT_INSTRUCTIONS = 2000;
+const botFields = {
+  name: botNameSchema,
+  color: botColorSchema,
+  instructions: z
+    .string()
+    .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_INSTRUCTIONS),
+};
+export const botSchema = z.strictObject({ id: botIdSchema, ...botFields });
+export const threadBotSchema = botSchema.extend({ removed: z.literal(true).optional() });
+const memberIdsSchema = z
+  .array(botIdSchema)
+  .max(MAX_BOTS)
+  .refine((ids) => new Set(ids).size === ids.length);
+export const botOrderSchema = memberIdsSchema.min(1);
+
+const groupFields = { name: nonblankText, botIds: botOrderSchema };
+// Soft deletion can leave an existing group without any available members.
+export const groupSchema = z.strictObject({ id, name: groupFields.name, botIds: memberIdsSchema });
 
 export const threadSchema = z.strictObject({ id, createdAt: timestamp });
 const messageFields = { id, text: nonblankText, createdAt: timestamp };
@@ -86,7 +99,6 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
   z.strictObject({
     accepted: z.literal(false),
     code: z.enum([
-      "forbidden",
       "inactive_run",
       "page_exists",
       "page_not_found",
@@ -98,11 +110,21 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
 ]);
 
 export const workspaceSchema = z.strictObject({
+  /** @deprecated Use groups[0].id. Retained for existing workspace consumers until P3. */
   defaultThreadId: id,
-  bots: z.tuple([botSchema, botSchema]),
+  bots: z.array(
+    botSchema.extend({
+      /** @deprecated Derive from name as `@${name}`. Retained until P3. */
+      mention: z.string().startsWith("@").min(2),
+    }),
+  ),
+  groups: z.array(groupSchema),
 });
 export const threadSnapshotSchema = z.strictObject({
   thread: threadSchema,
+  name: groupFields.name,
+  memberIds: memberIdsSchema,
+  bots: z.array(threadBotSchema),
   messages: z.array(messageSchema),
   // The latest Run, including a failed Run so retry remains available after refresh.
   latestRun: runSchema.nullable(),
@@ -140,6 +162,11 @@ const commonErrors = {
 const threadErrors = { ...commonErrors, 404: apiError("thread_not_found") };
 const privateHeaders = z.object({ authorization: z.string().regex(/^Bearer \S+$/i) });
 const threadParams = z.strictObject({ threadId: id });
+const botParams = z.strictObject({ botId: botIdSchema });
+const groupParams = z.strictObject({ groupId: id });
+const botNotFound = { 404: apiError("bot_not_found") };
+const groupNotFound = { 404: apiError("group_not_found") };
+const mutationErrors = { 400: apiError("invalid_request"), ...commonErrors };
 
 export const httpEndpoints = {
   workspace: {
@@ -147,6 +174,60 @@ export const httpEndpoints = {
     path: "/api/v1/workspace",
     request: { headers: privateHeaders, params: null, body: null },
     json: { 200: workspaceSchema, ...commonErrors },
+  },
+  createBot: {
+    method: "POST",
+    path: "/api/v1/bots",
+    request: { headers: privateHeaders, params: null, body: z.strictObject(botFields) },
+    json: { 201: botSchema, ...mutationErrors, 409: apiError("bot_name_taken") },
+  },
+  updateBot: {
+    method: "PATCH",
+    path: "/api/v1/bots/:botId",
+    request: {
+      headers: privateHeaders,
+      params: botParams,
+      body: z
+        .strictObject(botFields)
+        .partial()
+        .refine((data) => Object.keys(data).length > 0),
+    },
+    json: { 200: botSchema, ...mutationErrors, ...botNotFound, 409: apiError("bot_name_taken") },
+  },
+  deleteBot: {
+    method: "DELETE",
+    path: "/api/v1/bots/:botId",
+    request: { headers: privateHeaders, params: botParams, body: null },
+    json: {
+      200: z.strictObject({ id: botIdSchema }),
+      ...commonErrors,
+      ...botNotFound,
+      409: apiError("bot_busy"),
+    },
+  },
+  createGroup: {
+    method: "POST",
+    path: "/api/v1/groups",
+    request: { headers: privateHeaders, params: null, body: z.strictObject(groupFields) },
+    json: { 201: groupSchema, ...mutationErrors, 409: apiError("bot_unavailable") },
+  },
+  updateGroup: {
+    method: "PATCH",
+    path: "/api/v1/groups/:groupId",
+    request: {
+      headers: privateHeaders,
+      params: groupParams,
+      body: z
+        .strictObject(groupFields)
+        .partial()
+        .refine((data) => Object.keys(data).length > 0),
+    },
+    json: {
+      200: groupSchema,
+      ...mutationErrors,
+      ...groupNotFound,
+      409: apiError("bot_unavailable", "thread_busy"),
+    },
   },
   thread: {
     method: "GET",
@@ -166,7 +247,7 @@ export const httpEndpoints = {
       400: apiError("invalid_request"),
       ...commonErrors,
       404: apiError("thread_not_found", "run_not_found"),
-      409: apiError("thread_busy", "submission_conflict", "run_not_failed"),
+      409: apiError("thread_busy", "submission_conflict", "run_not_failed", "bot_unavailable"),
       422: apiError(...mentionErrorSchema.options),
     },
   },
@@ -188,7 +269,15 @@ export const httpEndpoints = {
 
 export type BotId = z.infer<typeof botIdSchema>;
 export type Bot = z.infer<typeof botSchema>;
+export type ThreadBot = z.infer<typeof threadBotSchema>;
 export type BotOrder = z.infer<typeof botOrderSchema>;
+export type Group = z.infer<typeof groupSchema>;
+export type CreateBot = z.infer<typeof httpEndpoints.createBot.request.body>;
+export type UpdateBot = z.infer<typeof httpEndpoints.updateBot.request.body>;
+export type DeleteBot = z.infer<typeof httpEndpoints.deleteBot.request.params>;
+export type DeletedBot = z.infer<(typeof httpEndpoints.deleteBot.json)[200]>;
+export type CreateGroup = z.infer<typeof httpEndpoints.createGroup.request.body>;
+export type UpdateGroup = z.infer<typeof httpEndpoints.updateGroup.request.body>;
 export type Thread = z.infer<typeof threadSchema>;
 export type UserMessage = z.infer<typeof userMessageSchema>;
 export type BotMessage = z.infer<typeof botMessageSchema>;

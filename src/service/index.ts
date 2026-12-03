@@ -3,7 +3,6 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { httpEndpoints } from "../contracts.js";
 import { openDatabase } from "../db.js";
-import { BOT_TEMPLATES } from "../roles.js";
 import type { Relay } from "./relay.js";
 import { RunService } from "./runs.js";
 
@@ -48,15 +47,7 @@ export function createService({
     await next();
   });
 
-  app.get(workspace.path, (c) =>
-    c.json(
-      workspace.json[200].parse({
-        defaultThreadId: runs.defaultThreadId,
-        bots: BOT_TEMPLATES.map(({ id, name, mention }) => ({ id, name, mention })),
-      }),
-      200,
-    ),
-  );
+  app.get(workspace.path, (c) => c.json(workspace.json[200].parse(runs.workspace()), 200));
 
   app.get(thread.path, (c) => {
     const params = thread.request.params.safeParse(c.req.param());

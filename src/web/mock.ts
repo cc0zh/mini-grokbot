@@ -12,7 +12,7 @@ import {
   threadSnapshotSchema,
   type UserMessage,
 } from "../contracts.js";
-import { BOT_TEMPLATES } from "../roles.js";
+import { PRESETS } from "../presets.js";
 
 export const SAMPLE_TEXT =
   "灰度已覆盖首批客户，回滚演练通过、演练结果已留档。客服已拿到排查清单，更新说明只发首批客户。\n联调：周会记 6 月 16 日，排期写 6 月 17 日，负责人未定。";
@@ -27,7 +27,9 @@ const revisedDate = "已确认\n联调日期：6 月 18 日。";
 const threadId = "demo-weekly";
 const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
-const bots = BOT_TEMPLATES.map(({ id, name, mention }) => ({ id, name, mention }));
+const preset = PRESETS[0];
+const bots = preset.bots.map((bot) => ({ ...bot, mention: `@${bot.name}` }));
+const group = { id: threadId, name: preset.name, botIds: bots.map(({ id }) => id) };
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 const error = (code: string, status: number) => json({ error: { code } }, status);
 
@@ -47,6 +49,9 @@ export function createMockFetch(scenario: string): typeof fetch {
   const storageKey = `weekly-workspace.fixture.v1.${scenario}`;
   let snapshot: ThreadSnapshot = {
     thread: { id: threadId, createdAt: now() },
+    name: group.name,
+    memberIds: group.botIds,
+    bots: [...preset.bots],
     messages: [],
     latestRun: null,
     drafts: [],
@@ -136,6 +141,8 @@ export function createMockFetch(scenario: string): typeof fetch {
   }
 
   function play(run: RunningRun, input: UserMessage, first: boolean) {
+    const [firstBotId] = run.botIds;
+    if (!firstBotId) return;
     const mode = first ? scenario : "success";
     const text = withoutRecipients(input.text);
     const sample = text === SAMPLE_TEXT;
@@ -155,7 +162,7 @@ export function createMockFetch(scenario: string): typeof fetch {
       snapshot.drafts = [{ runId: run.id, botId, text: "" }];
       publish("run.bot_started", { runId: run.id, botId });
     }
-    start(run.botIds[0]);
+    start(firstBotId);
     if (mode === "stale") interruption = "one-empty";
     if (mode === "reconnect" || mode === "exhausted") {
       setTimeout(() => {
@@ -319,7 +326,8 @@ export function createMockFetch(scenario: string): typeof fetch {
     const path = new URL(request.url).pathname;
     const matches = (endpoint: { method: string; path: string }) =>
       request.method === endpoint.method && path === endpoint.path.replace(":threadId", threadId);
-    if (matches(httpEndpoints.workspace)) return json({ defaultThreadId: threadId, bots });
+    if (matches(httpEndpoints.workspace))
+      return json({ defaultThreadId: threadId, bots, groups: [group] });
     if (matches(httpEndpoints.thread)) return json(snapshot);
     if (matches(httpEndpoints.submitRun)) return submit(request);
     if (matches(httpEndpoints.events)) return subscribe(request);
