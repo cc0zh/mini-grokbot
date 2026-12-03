@@ -35,13 +35,14 @@ type Composition = {
   material: string;
   selected: BotId[] | undefined;
   note: string;
-  pending: SubmitRun | undefined;
+  pending: { body: SubmitRun; material?: string } | undefined;
   sending: boolean;
 };
 type ActiveThread = {
   id: string;
   controller: AbortController;
   snapshot?: ThreadSnapshot;
+  stoppingRunId?: string;
   composition: Composition;
 };
 
@@ -154,7 +155,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           "重试",
           () => {
             if (!current || !composition) return;
-            composition.pending = { submissionId: crypto.randomUUID(), retryRunId: runId };
+            composition.pending = {
+              body: { submissionId: crypto.randomUUID(), retryRunId: runId },
+            };
             void submit(current);
           },
         ];
@@ -186,6 +189,8 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           : ""),
       locked:
         connection !== "ready" || run?.status === "running" || !!pending || !!composition?.sending,
+      running: run?.status === "running",
+      stopping: run?.status === "running" && current?.stoppingRunId === run.id,
       scrollRequest,
     };
   }
@@ -265,9 +270,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     let busy = false;
     let unavailable = false;
     try {
-      const receipt = await client.submit(scope.id, request);
+      const receipt = await client.submit(scope.id, request.body);
       scope.snapshot = applyReceipt(scope.snapshot, receipt);
-      if ("text" in request) composition.material = "";
+      if (composition.material === request.material) composition.material = "";
       composition.pending = undefined;
       sent = true;
     } catch (error) {
@@ -306,6 +311,37 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     connection = "recovering";
     render();
     watch(current, true);
+  }
+
+  async function stop() {
+    const scope = current;
+    const run = scope?.snapshot?.latestRun;
+    if (!scope || run?.status !== "running" || scope.stoppingRunId === run.id) return;
+    scope.stoppingRunId = run.id;
+    scope.composition.note = "";
+    render();
+    const reconcile = () => {
+      // If SSE hasn't delivered the terminal state, replace the reader and recover
+      // from a snapshot rather than leaving Send locked on a stalled connection.
+      const latest = scope.snapshot?.latestRun;
+      if (current === scope && latest?.id === run.id && latest.status === "running") {
+        void select(scope.id);
+      }
+    };
+    try {
+      await client.cancelRun(scope.id, run.id);
+      reconcile();
+    } catch (error) {
+      if (current === scope && scope.snapshot?.latestRun?.id === run.id) {
+        if (error instanceof ApiError && error.code === "run_not_running") reconcile();
+        else if (scope.snapshot.latestRun.status === "running") {
+          scope.composition.note = "没能确认停止，请再试一次。";
+        }
+      }
+    } finally {
+      if (scope.stoppingRunId === run.id) delete scope.stoppingRunId;
+      if (current === scope) render();
+    }
   }
 
   function watch(scope: ActiveThread, refresh = false) {
@@ -405,14 +441,14 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   }
 
   function edit(text: string) {
-    if (!current || view.locked) return;
+    if (!current?.snapshot) return;
     current.composition.material = text;
     current.composition.note = "";
     render();
   }
 
   function toggle(id: BotId) {
-    if (view.locked || !current) return;
+    if (!current?.snapshot) return;
     const { composition } = current;
     const selected = view.selected;
     if (selected.includes(id) && selected.length === 1) composition.note = "至少保留一位收件岗位。";
@@ -434,7 +470,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
         ? members.filter(({ id }) => selected.includes(id)).map(({ name }) => `@${name}`)
         : [];
     const text = mentions.length ? `${mentions.join(" ")}\n${material}` : material;
-    current.composition.pending = { submissionId: crypto.randomUUID(), text };
+    current.composition.pending = { body: { submissionId: crypto.randomUUID(), text }, material };
     void submit(current);
   }
 
@@ -456,6 +492,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     edit,
     toggle,
     send,
+    stop,
     useExample: () => edit(SAMPLE_TEXT),
   };
 }

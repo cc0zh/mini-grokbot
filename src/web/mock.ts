@@ -3,6 +3,7 @@ import {
   type BotId,
   type BotOrder,
   botNameKey,
+  type FailedRun,
   groupSchema,
   httpEndpoints,
   type Page,
@@ -77,6 +78,7 @@ function createMockThread(scenario: string, threadId: string) {
   const listeners = new Set<Listener>();
   const receipts = new Map<string, { request: SubmitRun; response: SubmittedRun }>();
   const encoder = new TextEncoder();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
   let interruption: "none" | "one-empty" | "empty-until-end" = "none";
 
   function publish<N extends keyof Payload>(event: N, data: Payload[N]) {
@@ -141,6 +143,19 @@ function createMockThread(scenario: string, threadId: string) {
     });
   }
 
+  function fail(run: RunningRun, reason: FailedRun["reason"]) {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    const { activeBotId: _, ...fields } = run;
+    const failed: FailedRun = { ...fields, status: "failed", endedAt: now(), reason };
+    snapshot.latestRun = failed;
+    snapshot.drafts = [];
+    interruption = "none";
+    publish("run.failed", failed);
+    save();
+    return failed;
+  }
+
   function play(run: RunningRun, input: UserMessage, members: readonly Bot[], first: boolean) {
     const [firstBotId] = run.botIds;
     if (!firstBotId) return;
@@ -158,6 +173,14 @@ function createMockThread(scenario: string, threadId: string) {
     snapshot.latestRun = run;
     publish("run.accepted", { run, input });
 
+    function later(action: () => void, delay: number) {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        action();
+      }, delay);
+      timers.add(timer);
+    }
+
     function start(botId: BotId) {
       snapshot.latestRun = { ...run, activeBotId: botId };
       snapshot.drafts = [{ runId: run.id, botId, text: "" }];
@@ -166,26 +189,19 @@ function createMockThread(scenario: string, threadId: string) {
     start(firstBotId);
     if (mode === "stale") interruption = "one-empty";
     if (mode === "reconnect" || mode === "exhausted") {
-      setTimeout(() => {
+      later(() => {
         if (mode === "exhausted") interruption = "empty-until-end";
         for (const listener of listeners) listener.drop();
       }, 1_200);
     }
     if (mode === "timeout" || mode === "exhausted") {
-      setTimeout(() => {
-        const { activeBotId: _, ...fields } = run;
-        snapshot.latestRun = { ...fields, status: "failed", endedAt: now(), reason: "timeout" };
-        snapshot.drafts = [];
-        interruption = "none";
-        publish("run.failed", snapshot.latestRun);
-        save();
-      }, RUN_TIMEOUT_MS);
+      later(() => fail(run, "timeout"), RUN_TIMEOUT_MS);
       return;
     }
 
     let delay = mode === "reconnect" ? 3_600 : mode === "stale" ? 400 : 1_000;
     for (const [index, botId] of run.botIds.entries()) {
-      if (index > 0) setTimeout(() => start(botId), delay - 200);
+      if (index > 0) later(() => start(botId), delay - 200);
       const chunks =
         botId === "chief-of-staff"
           ? sample
@@ -210,7 +226,7 @@ function createMockThread(scenario: string, threadId: string) {
                   ]
                 : ["**已保留材料原文。**\n\n", "> 尚未核实的信息不作为确认进展。"];
       for (const chunk of chunks) {
-        setTimeout(() => {
+        later(() => {
           const draft = snapshot.drafts[0];
           if (draft) draft.text += chunk;
           publish("run.text_delta", { runId: run.id, botId, text: chunk });
@@ -218,7 +234,7 @@ function createMockThread(scenario: string, threadId: string) {
         // Give snapshot recovery a stable partial draft in the stale-cursor scenario.
         delay += mode === "stale" && delay === 400 ? 8_000 : 380;
       }
-      setTimeout(() => {
+      later(() => {
         const message = {
           id: uid(),
           author: "bot" as const,
@@ -234,7 +250,7 @@ function createMockThread(scenario: string, threadId: string) {
       }, delay);
       delay += 650;
     }
-    setTimeout(() => {
+    later(() => {
       let changed: Page | null = null;
       if (run.botIds.some((id) => id === "briefing-analyst")) {
         if (!page) {
@@ -312,7 +328,18 @@ function createMockThread(scenario: string, threadId: string) {
     return json(response, 202);
   }
 
-  return { getSnapshot: () => snapshot, submit, subscribe };
+  function cancel(runId: string) {
+    const latest = snapshot.latestRun;
+    if (latest?.id === runId && latest.status === "running") {
+      return json(httpEndpoints.cancelRun.json[200].parse(fail(latest, "interrupted")));
+    }
+    const exists =
+      latest?.id === runId ||
+      [...receipts.values()].some(({ response }) => response.run.id === runId);
+    return exists ? error("run_not_running", 409) : error("run_not_found", 404);
+  }
+
+  return { getSnapshot: () => snapshot, submit, cancel, subscribe };
 }
 
 /** Mock CRUD uses the same schemas, routes and mention rules as the HTTP service. */
@@ -322,6 +349,7 @@ export function createMockFetch(scenario: string): typeof fetch {
     workspace,
     thread,
     submitRun,
+    cancelRun,
     events,
     createBot,
     updateBot,
@@ -468,6 +496,8 @@ export function createMockFetch(scenario: string): typeof fetch {
       const parsed = submitRun.request.body.safeParse(body);
       return parsed.success ? state.submit(parsed.data, members) : error("invalid_request", 400);
     }
+    const runId = decodeURIComponent(path.split("/")[6] ?? "");
+    if (matches(cancelRun, { ...params, runId })) return state.cancel(runId);
     if (matches(events, params)) return state.subscribe(request);
     return error("thread_not_found", 404);
   };

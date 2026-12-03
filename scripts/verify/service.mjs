@@ -93,6 +93,8 @@ export async function withT2Service(verify) {
       openEvents,
       request,
       read: (credential = token) => request(thread, {}, credential),
+      cancel: (runId, path = thread, credential = token) =>
+        request(`${path}/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }, credential),
       snapshot: async () => expectT2Json(await request(thread), 200),
       submit: (body) =>
         request(`${thread}/runs`, {

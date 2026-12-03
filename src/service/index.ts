@@ -34,6 +34,7 @@ export function createService({
     updateGroup,
     thread,
     submitRun,
+    cancelRun,
     events,
   } = httpEndpoints;
   if (!workspace.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success) {
@@ -154,6 +155,21 @@ export function createService({
       submitRun.json[result.status].parse({ error: { code: result.code } }),
       result.status,
     );
+  });
+
+  app.post(cancelRun.path, (c) => {
+    const params = cancelRun.request.params.safeParse(c.req.param());
+    if (!params.success || !runs.hasThread(params.data.threadId)) {
+      return c.json(cancelRun.json[404].parse({ error: { code: "thread_not_found" } }), 404);
+    }
+    const { threadId, runId } = params.data;
+    const result = runs.cancel(threadId, runId);
+    return "run" in result
+      ? c.json(cancelRun.json[200].parse(result.run), 200)
+      : c.json(
+          cancelRun.json[result.status].parse({ error: { code: result.code } }),
+          result.status,
+        );
   });
 
   app.get(events.path, (c) => {

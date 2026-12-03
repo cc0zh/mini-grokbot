@@ -244,6 +244,18 @@ export const httpEndpoints = {
       422: apiError(...mentionErrorSchema.options),
     },
   },
+  cancelRun: {
+    method: "POST",
+    path: "/api/v1/threads/:threadId/runs/:runId/cancel",
+    request: { headers: privateHeaders, params: threadParams.extend({ runId: id }), body: null },
+    // 200 means the failure is committed; the thread is free to accept another submission.
+    json: {
+      200: failedRunSchema,
+      ...commonErrors,
+      404: apiError("thread_not_found", "run_not_found"),
+      409: apiError("run_not_running"),
+    },
+  },
   events: {
     method: "GET",
     path: "/api/v1/threads/:threadId/events",

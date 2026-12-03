@@ -4,7 +4,7 @@
 import { Check, CircleAlert, FileText, PanelLeft, Radio, Settings, Sparkles } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
-import type { Bot, Group } from "../contracts.js";
+import { type Bot, type Group, httpEndpoints } from "../contracts.js";
 import { AccessEntry } from "./access-entry.js";
 import { ApiError, createApi } from "./api.js";
 import { BotAvatar, GroupAvatar } from "./bot-avatar.js";
@@ -31,6 +31,17 @@ function rememberCredential(token: string) {
     else localStorage.removeItem(tokenKey);
   } catch {
     // Browser storage can be unavailable; this session can still use the credential.
+  }
+}
+
+function canSendCredential(token: string) {
+  const authorization = `Bearer ${token}`;
+  if (!httpEndpoints.workspace.request.headers.safeParse({ authorization }).success) return false;
+  try {
+    new Headers({ authorization });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -280,6 +291,8 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
           selected={view.selected}
           note={view.note}
           locked={view.locked}
+          running={view.running}
+          stopping={view.stopping}
           hasPage={Boolean(snapshot?.page)}
           showExample={isDefault && members.length > 0 && !hasMessages && !view.material}
           defaultRecipients={isDefault}
@@ -287,6 +300,7 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
           onToggle={workbench.toggle}
           onExample={workbench.useExample}
           onSend={workbench.send}
+          onStop={workbench.stop}
         />
         <dialog
           ref={dialog}
@@ -343,15 +357,33 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
 }
 
 function Access() {
-  const [credential, setCredential] = useState(storedCredential);
-  const [denied, setDenied] = useState(false);
-  if (!credential) return <AccessEntry denied={denied} onSubmit={setCredential} />;
+  const [{ credential, denied }, setAccess] = useState(() => {
+    const saved = storedCredential();
+    if (!saved || canSendCredential(saved)) return { credential: saved, denied: false };
+    rememberCredential("");
+    return { credential: "", denied: true };
+  });
+  if (!credential) {
+    return (
+      <AccessEntry
+        denied={denied}
+        onSubmit={(token) => {
+          setAccess(
+            canSendCredential(token)
+              ? { credential: token, denied: false }
+              : { credential: "", denied: true },
+          );
+        }}
+      />
+    );
+  }
   const request: typeof fetch = async (input, init) => {
     const response = await fetch(input, init);
     if (response.status === 401) {
       if (storedCredential() === credential) rememberCredential("");
-      setDenied(true);
-      setCredential((current) => (current === credential ? "" : current));
+      setAccess((state) =>
+        state.credential === credential ? { credential: "", denied: true } : state,
+      );
     }
     return response;
   };

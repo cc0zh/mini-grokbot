@@ -17,7 +17,8 @@ export class ApiError extends RequestError {
 }
 
 export function createApi(request: typeof fetch, accessToken?: string) {
-  const { createBot, updateBot, deleteBot, createGroup, updateGroup, submitRun } = httpEndpoints;
+  const { createBot, updateBot, deleteBot, createGroup, updateGroup, submitRun, cancelRun } =
+    httpEndpoints;
 
   // The existing SSE client owns transport/reconnect. Preserve submit error codes at
   // its fetch boundary, since its public RequestError only exposes the status.
@@ -38,7 +39,8 @@ export function createApi(request: typeof fetch, accessToken?: string) {
       | typeof updateBot
       | typeof deleteBot
       | typeof createGroup
-      | typeof updateGroup,
+      | typeof updateGroup
+      | typeof cancelRun,
     path: string,
     body?: unknown,
   ) {
@@ -75,6 +77,15 @@ export function createApi(request: typeof fetch, accessToken?: string) {
 
   return {
     ...client,
+    cancelRun: async (threadId: string, runId: string) =>
+      cancelRun.json[200].parse(
+        await mutate(
+          cancelRun,
+          cancelRun.path
+            .replace(":threadId", encodeURIComponent(threadId))
+            .replace(":runId", encodeURIComponent(runId)),
+        ),
+      ),
     createBot: async (body: CreateBot) =>
       createBot.json[201].parse(await mutate(createBot, createBot.path, body)),
     updateBot: async (id: string, body: UpdateBot) =>
