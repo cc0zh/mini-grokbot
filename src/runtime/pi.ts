@@ -383,8 +383,8 @@ function redactSecret(message: string, key: string): string {
   if (!key) return message;
   const fragments = new Set([
     key,
-    key.length >= 8 ? key.slice(0, 4) : "",
-    key.length >= 8 ? key.slice(-4) : "",
+    key.length >= 4 ? key.slice(0, Math.min(8, Math.ceil(key.length / 2))) : "",
+    key.length >= 4 ? key.slice(-Math.min(8, Math.ceil(key.length / 2))) : "",
   ]);
   return [...fragments]
     .filter(Boolean)

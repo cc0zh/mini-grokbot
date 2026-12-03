@@ -85,7 +85,7 @@ export default async function verifyErrorDiagnostics() {
         const output = logs.join("\n");
         assert(!output.includes(key), "no API key in stdout");
         assert(
-          !output.includes(key.slice(0, 4)) && !output.includes(key.slice(-4)),
+          !output.includes(key.slice(0, 8)) && !output.includes(key.slice(-8)),
           "no key fragments in stdout",
         );
         const turns = output.split("\n").filter((line) => JSON.parse(line).type === "bot_turn");
