@@ -12,6 +12,18 @@
 
 ### 验收条件
 
+SSE 事件表（共享 Zod 契约位于 `src/contracts.ts`）：
+
+| 事件 | 数据 | 用途 |
+|---|---|---|
+| `run.accepted` / `run.bot_started` | Run、输入 / Bot ID | 接受接力与轮次切换 |
+| `run.tool_started` | Run ID、Bot ID、工具名、注册表进行中短语 | 瞬时内存 SSE；展示工具执行进度，不含参数、不落库 |
+| `run.tool_finished` | Run ID、Bot ID、工具名、耗时、成功标记 | 瞬时内存 SSE；清除进度，不含结果正文、不落库 |
+| `run.text_delta` / `message.committed` | 正文增量 / 已提交消息 | 展示和确认回复 |
+| `run.completed` / `run.failed` | 终态 Run（完成时含 Page） | 收束与恢复 |
+
+SQLite `thread_events.event_name` 持久化清单固定为 `run.accepted`、`run.bot_started`、`run.text_delta`、`message.committed`、`run.completed`、`run.failed`，由 `src/db.ts` 显式维护，不能从共享 SSE 契约的完整事件集推导。工具进度仅存在于运行中工作台状态；当前进程内通过单调游标的 SSE feed 续传，快照恢复以最新 Run 和草稿为准，不复原瞬时提示。
+
 Run 失败原因码：
 
 | 原因码 | 判定 | 前端重试 |

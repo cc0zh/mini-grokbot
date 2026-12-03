@@ -13,9 +13,11 @@ import {
 export async function createRelay({
   env = process.env,
   mockScript,
+  beforeToolExecution,
 }: {
   env?: NodeJS.ProcessEnv;
   mockScript?: MockScript;
+  beforeToolExecution?: (toolName: string) => Promise<void>;
 } = {}): Promise<Relay> {
   const modelTurn = await createPiTurn(env, mockScript);
   return {
@@ -62,6 +64,10 @@ export async function createRelay({
               page,
               signal,
               onText: (delta) => turn.appendText(delta),
+              onToolStarted: (toolName, phrase) => turn.toolStarted(toolName, phrase),
+              onToolFinished: (toolName, durationMs, success) =>
+                turn.toolFinished(toolName, durationMs, success),
+              ...(beforeToolExecution ? { beforeToolExecution } : {}),
               writePage: (change) => turn.writePage(change),
             }),
           ]);

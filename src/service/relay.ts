@@ -16,6 +16,8 @@ export interface RelayTurn {
   appendText(text: string): void;
   commitMessage(): void;
   writePage(change: PageChange): PageWriteResult;
+  toolStarted(toolName: string, phrase: string): void;
+  toolFinished(toolName: string, durationMs: number, success: boolean): void;
 }
 
 export interface RunRoster {

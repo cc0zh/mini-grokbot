@@ -15,7 +15,7 @@ import { toolIdsForBot } from "../presets.js";
 import { modelListSchema, positiveContextWindow, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
-import { bindTools, type ToolContext } from "./tools.js";
+import { bindTools, type ToolContext, toolProgressPhrase } from "./tools.js";
 
 export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
 export class ModelError extends Error {}
@@ -37,6 +37,8 @@ export interface TurnRequest extends ToolContext {
   page: Page | null;
   signal: AbortSignal;
   onText: (delta: string) => void;
+  onToolStarted: (toolName: string, phrase: string) => void;
+  onToolFinished: (toolName: string, durationMs: number, success: boolean) => void;
 }
 
 function prompt({ messages, botsById, input, page }: TurnRequest) {
@@ -200,6 +202,7 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
 
     const tools = bindTools(toolIdsForBot(bot.id), {
       writePage: (change) => effect(() => request.writePage(change)),
+      ...(request.beforeToolExecution ? { beforeToolExecution: request.beforeToolExecution } : {}),
     });
     let contextOverflow: ContextOverflowError | undefined;
     const agent = new Agent({
@@ -244,6 +247,26 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
 
     let text = "";
     const unsubscribe = agent.subscribe((event) => {
+      if (event.type === "tool_execution_start") {
+        effect(() => request.onToolStarted(event.toolName, toolProgressPhrase(event.toolName)));
+        return;
+      }
+      if (event.type === "tool_execution_end") {
+        const durationMs = event.durationMs ?? 0;
+        effect(() => request.onToolFinished(event.toolName, durationMs, !event.isError));
+        console.log(
+          JSON.stringify({
+            type: "tool_execution",
+            runId: request.runId,
+            threadId: request.threadId,
+            botId: bot.id,
+            toolName: event.toolName,
+            durationMs,
+            result: event.isError ? "failure" : "success",
+          }),
+        );
+        return;
+      }
       if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta")
         return;
       const { delta } = event.assistantMessageEvent;

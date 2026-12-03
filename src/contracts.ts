@@ -145,6 +145,19 @@ export const submittedRunSchema = z.strictObject({ run: runSchema, input: userMe
 export const sseEvents = {
   "run.accepted": z.strictObject({ run: runningRunSchema, input: userMessageSchema }),
   "run.bot_started": z.strictObject({ runId: id, botId: botIdSchema }),
+  "run.tool_started": z.strictObject({
+    runId: id,
+    botId: botIdSchema,
+    toolName: id,
+    phrase: z.string().min(1),
+  }),
+  "run.tool_finished": z.strictObject({
+    runId: id,
+    botId: botIdSchema,
+    toolName: id,
+    durationMs: z.number().int().nonnegative(),
+    success: z.boolean(),
+  }),
   "run.text_delta": z.strictObject({ runId: id, botId: botIdSchema, text: z.string().min(1) }),
   "message.committed": botMessageSchema,
   // A changed page is only published with the successfully committed Run, otherwise null.

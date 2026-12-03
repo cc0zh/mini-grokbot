@@ -462,6 +462,25 @@ export class RunService {
         if (result.accepted) active.pageChange = proposed;
         return result;
       },
+      toolStarted: (toolName, phrase) => {
+        if (!isTurn()) return;
+        this.events.publishEphemeral(threadId, "run.tool_started", {
+          runId: run.id,
+          botId,
+          toolName,
+          phrase,
+        });
+      },
+      toolFinished: (toolName, durationMs, success) => {
+        if (!isTurn()) return;
+        this.events.publishEphemeral(threadId, "run.tool_finished", {
+          runId: run.id,
+          botId,
+          toolName,
+          durationMs,
+          success,
+        });
+      },
     };
   }
 
