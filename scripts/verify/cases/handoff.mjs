@@ -103,9 +103,29 @@ export default async function verifyHandoff() {
       200,
     );
 
+    const emptyBot = await expectT2Json(
+      await api.request(
+        "/api/v1/bots",
+        json("POST", { name: "待删", color: "pink", instructions: "" }),
+      ),
+      201,
+    );
+    const emptyGroup = await expectT2Json(
+      await api.request("/api/v1/groups", json("POST", { name: "空群", botIds: [emptyBot.id] })),
+      201,
+    );
+    await expectT2Json(await api.request(`/api/v1/bots/${emptyBot.id}`, { method: "DELETE" }), 200);
+    await expectT2Json(
+      await api.request(
+        `/api/v1/threads/${emptyGroup.id}/runs`,
+        json("POST", { submissionId: "empty-group-missing", text: "无成员群组" }),
+      ),
+      422,
+      "missing_mention",
+    );
+
     const before = await api.snapshot();
     for (const [text, code] of [
-      ["请处理但不点名", "missing_mention"],
       ["@unknown", "unknown_mention"],
       ["@统筹 不在当前群", "unknown_mention"],
       ["@文稿 @简报整理 同时处理", "multiple_mentions"],
@@ -114,7 +134,8 @@ export default async function verifyHandoff() {
       assert.deepEqual(await api.snapshot(), before, `${code} creates no message or Run`);
     }
 
-    const stream = await api.openEvents(before.eventCursor);
+    const wire = [];
+    const stream = await api.openEvents(before.eventCursor, (line) => wire.push(line));
     const submission = { submissionId: "handoff-e2e", text: "请检查记录并交棒。@文稿" };
     const { run: root, input } = await expectT2Json(await api.submit(submission), 202);
     assert.equal(root.hop, 0);
@@ -153,6 +174,12 @@ export default async function verifyHandoff() {
         frames.push(frame);
         if (frame.event === "run.completed" && frame.data.nextRun === null) break;
       }
+    } catch (error) {
+      const latest = await api.snapshot().catch(() => null);
+      throw new Error(
+        `${error.message} (beforeCursor=${before.eventCursor}, latestCursor=${latest?.eventCursor}, received frames: ${JSON.stringify(frames.map(({ id, event }) => [id, event]))}, wireLines: ${wire.length}, tail: ${JSON.stringify(wire.slice(-8))})`,
+        { cause: error },
+      );
     } finally {
       await stream.close();
     }

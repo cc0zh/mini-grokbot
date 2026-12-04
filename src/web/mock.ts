@@ -10,6 +10,8 @@ import {
   RUN_TIMEOUT_MS,
   type RunningRun,
   type SseEvent,
+  type SteeredRun,
+  type SteerRun,
   type SubmitRun,
   type SubmittedRun,
   type ThreadSnapshot,
@@ -77,6 +79,10 @@ function createMockThread(scenario: string, threadId: string) {
   const frames: { id: number; frame: string }[] = [];
   const listeners = new Set<Listener>();
   const receipts = new Map<string, { request: SubmitRun; response: SubmittedRun }>();
+  const steerReceipts = new Map<
+    string,
+    { chainId: string; request: SteerRun; response: SteeredRun }
+  >();
   const encoder = new TextEncoder();
   const timers = new Set<ReturnType<typeof setTimeout>>();
   let interruption: "none" | "one-empty" | "empty-until-end" = "none";
@@ -352,7 +358,36 @@ function createMockThread(scenario: string, threadId: string) {
     return exists ? error("run_not_running", 409) : error("run_not_found", 404);
   }
 
-  return { getSnapshot: () => snapshot, submit, cancel, subscribe };
+  function steer(runId: string, body: SteerRun) {
+    const latest = snapshot.latestRun;
+    const known =
+      latest?.id === runId ||
+      latest?.handoffChainId === runId ||
+      [...receipts.values()].some(({ response }) => response.run.id === runId);
+    if (!known) return error("run_not_found", 404);
+    const prior = steerReceipts.get(body.submissionId);
+    if (prior) {
+      return prior.chainId === latest?.handoffChainId && prior.request.text === body.text
+        ? json(prior.response)
+        : error("submission_conflict", 409);
+    }
+    if (latest?.status !== "running" || (latest.handoffChainId !== runId && latest.id !== runId)) {
+      return error("run_not_running", 409);
+    }
+    const message: UserMessage = { author: "user", id: uid(), text: body.text, createdAt: now() };
+    snapshot.messages.push(message);
+    publish("message.committed", message);
+    save();
+    const response: SteeredRun = { run: latest, message };
+    steerReceipts.set(body.submissionId, {
+      chainId: latest.handoffChainId,
+      request: body,
+      response,
+    });
+    return json(response, 200);
+  }
+
+  return { getSnapshot: () => snapshot, submit, cancel, steer, subscribe };
 }
 
 /** Mock CRUD uses the same schemas, routes and mention rules as the HTTP service. */
@@ -363,6 +398,7 @@ export function createMockFetch(scenario: string): typeof fetch {
     thread,
     submitRun,
     cancelRun,
+    steerRun,
     events,
     createBot,
     updateBot,
@@ -511,6 +547,10 @@ export function createMockFetch(scenario: string): typeof fetch {
     }
     const runId = decodeURIComponent(path.split("/")[6] ?? "");
     if (matches(cancelRun, { ...params, runId })) return state.cancel(runId);
+    if (matches(steerRun, { ...params, runId })) {
+      const parsed = steerRun.request.body.safeParse(body);
+      return parsed.success ? state.steer(runId, parsed.data) : error("invalid_request", 400);
+    }
     if (matches(events, params)) return state.subscribe(request);
     return error("thread_not_found", 404);
   };

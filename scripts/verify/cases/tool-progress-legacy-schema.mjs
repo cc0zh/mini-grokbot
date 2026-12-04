@@ -224,7 +224,7 @@ async function verifyLegacyVersion(version) {
     );
     const migrated = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 6);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 7);
       const migratedRuns = migrated
         .prepare(
           "SELECT rowid, id, handoff_chain_id AS handoffChainId, hop FROM runs ORDER BY rowid",
@@ -311,7 +311,7 @@ async function verifyLegacyVersion(version) {
     );
   });
   console.log(
-    `Schema v${version}→v6: populated Run history, Page, event high-water and foreign keys verified`,
+    `Schema v${version}→v7: populated Run history, Page, event high-water and foreign keys verified`,
   );
 }
 

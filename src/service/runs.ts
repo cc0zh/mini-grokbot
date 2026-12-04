@@ -20,6 +20,8 @@ import {
   type RunningRun,
   runSchema,
   type SseEvent,
+  type SteeredRun,
+  type SteerRun,
   type SubmitRun,
   type SubmittedRun,
   type ThreadBot,
@@ -31,7 +33,7 @@ import {
 import { PRESETS, toolIdsForBot } from "../presets.js";
 import { eventEpoch, ThreadEvents } from "./events.js";
 import { checkPageChange, commitPage, readPage } from "./pages.js";
-import type { Relay, RelayTurn, RunRoster } from "./relay.js";
+import type { PendingSteer, Relay, RelayTurn, RunRoster } from "./relay.js";
 import { decodeText, encodeText } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
@@ -54,6 +56,10 @@ type CancelResult =
   | { run: FailedRun }
   | { status: 404; code: "run_not_found" }
   | { status: 409; code: "run_not_running" };
+type SteerResult =
+  | { status: 200; receipt: SteeredRun }
+  | { status: 404; code: "run_not_found" }
+  | { status: 409; code: "run_not_running" | "submission_conflict" };
 
 const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 15_000 };
 type IdleCause = keyof typeof idleWindowMs;
@@ -71,6 +77,7 @@ interface ActiveRun {
   pageChange?: PageChange;
   handoffBotId?: BotId;
   chainStartedAt: number;
+  steerHandler?: ((text: string) => boolean) | undefined;
 }
 
 const now = () => new Date().toISOString();
@@ -116,6 +123,11 @@ function runFromRow(db: DatabaseSync, row: Row) {
 export class RunService {
   readonly events: ThreadEvents;
   private readonly active = new Map<string, ActiveRun>();
+  private readonly pendingSteers = new Map<string, PendingSteer[]>();
+  private readonly steerReceipts = new Map<
+    string,
+    Map<string, Map<string, { text: string; receipt: SteeredRun }>>
+  >();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -267,7 +279,11 @@ export class RunService {
       }
       const memberIds = this.memberIds(threadId);
       const bots = this.bots(threadId);
-      const members = bots.filter((bot) => memberIds.includes(bot.id));
+      const botsById = new Map(bots.map((bot) => [bot.id, bot]));
+      const members = memberIds.flatMap((id) => {
+        const bot = botsById.get(id);
+        return bot && !bot.removed ? [bot] : [];
+      });
       const startedAt = now();
       let botIds: BotOrder;
       let input: SubmittedRun["input"];
@@ -375,6 +391,100 @@ export class RunService {
       : { status: 404, code: "run_not_found" };
   }
 
+  steer(threadId: string, runId: string, submission: SteerRun): SteerResult {
+    const live = this.active.get(threadId);
+    if (live) this.isLive(threadId, live);
+    const outcome = this.transaction<
+      | { status: 200; receipt: SteeredRun; frame?: SseEvent; active?: ActiveRun }
+      | { status: 404; code: "run_not_found" }
+      | { status: 409; code: "run_not_running" | "submission_conflict" }
+    >(() => {
+      const row = this.db
+        .prepare("SELECT handoff_chain_id FROM runs WHERE thread_id = ? AND id = ?")
+        .get(threadId, runId);
+      if (!row) return { status: 404, code: "run_not_found" };
+      const targetChainId = String(row.handoff_chain_id);
+      const threadChains = this.steerReceipts.get(threadId);
+      if (threadChains) {
+        for (const [chainId, receipts] of threadChains) {
+          const prior = receipts.get(submission.submissionId);
+          if (prior) {
+            return chainId === targetChainId && prior.text === submission.text
+              ? { status: 200, receipt: prior.receipt }
+              : { status: 409, code: "submission_conflict" };
+          }
+        }
+      }
+      const active = this.active.get(threadId);
+      if (!active || active.run.handoffChainId !== targetChainId) {
+        return { status: 409, code: "run_not_running" };
+      }
+      if (active.replyReady && !active.handoffBotId) {
+        return { status: 409, code: "run_not_running" };
+      }
+      const running = this.db
+        .prepare("SELECT status FROM runs WHERE thread_id = ? AND id = ?")
+        .get(threadId, active.run.id);
+      if (running?.status !== "running") return { status: 409, code: "run_not_running" };
+      const message = userMessageSchema.parse({
+        author: "user",
+        id: randomUUID(),
+        text: submission.text,
+        createdAt: now(),
+      });
+      this.insertMessage(threadId, message);
+      const frame = this.events.record(threadId, "message.committed", message);
+      const receipt: SteeredRun = { run: structuredClone(active.run), message };
+      return { status: 200, receipt, frame, active };
+    });
+    if (outcome.status === 200 && outcome.frame && outcome.active) {
+      this.rememberSteerReceipt(
+        threadId,
+        outcome.receipt.run.handoffChainId,
+        submission.submissionId,
+        submission.text,
+        outcome.receipt,
+      );
+      this.events.publish(threadId, outcome.frame);
+      const { message } = outcome.receipt;
+      const delivered = outcome.active.steerHandler?.(message.text) ?? false;
+      if (!delivered) {
+        const queue = this.pendingSteers.get(outcome.active.run.handoffChainId) ?? [];
+        queue.push({ id: message.id, text: message.text });
+        this.pendingSteers.set(outcome.active.run.handoffChainId, queue);
+      }
+      return { status: 200, receipt: outcome.receipt };
+    }
+    return outcome.status === 200 ? { status: 200, receipt: outcome.receipt } : outcome;
+  }
+
+  private rememberSteerReceipt(
+    threadId: string,
+    chainId: string,
+    submissionId: string,
+    text: string,
+    receipt: SteeredRun,
+  ): void {
+    let threadChains = this.steerReceipts.get(threadId);
+    if (!threadChains) {
+      threadChains = new Map();
+      this.steerReceipts.set(threadId, threadChains);
+    }
+    let chainReceipts = threadChains.get(chainId);
+    if (!chainReceipts) {
+      chainReceipts = new Map();
+      threadChains.set(chainId, chainReceipts);
+    }
+    chainReceipts.set(submissionId, { text, receipt });
+  }
+
+  private takePendingSteers(chainId: string): PendingSteer[] {
+    const queued = this.pendingSteers.get(chainId);
+    if (!queued) return [];
+    this.pendingSteers.delete(chainId);
+    return queued;
+  }
+
   stop(): void {
     for (const [threadId, active] of this.active) {
       if (this.isLive(threadId, active)) this.finishActive(threadId, active, "interrupted");
@@ -407,6 +517,7 @@ export class RunService {
 
   private async execute(threadId: string, active: ActiveRun): Promise<void> {
     if (!this.isLive(threadId, active)) return;
+    const pendingSteers = this.takePendingSteers(active.run.handoffChainId);
     let failure: RunFailure | undefined;
     try {
       failure = await this.relay.execute({
@@ -416,6 +527,7 @@ export class RunService {
         messages: this.messages(threadId),
         page: readPage(this.db, threadId),
         signal: active.controller.signal,
+        pendingSteers,
         startBot: (botId) => this.startBot(threadId, active, botId),
       });
     } catch {
@@ -577,6 +689,9 @@ export class RunService {
           success,
         });
       },
+      setSteerHandler: (handler) => {
+        active.steerHandler = isTurn() ? handler : undefined;
+      },
     };
   }
 
@@ -588,6 +703,7 @@ export class RunService {
   ) {
     if (this.active.get(threadId) !== active) return;
     clearTimeout(active.timer);
+    active.steerHandler = undefined;
     this.active.delete(threadId);
     try {
       return this.finish(threadId, active, failure);
@@ -608,6 +724,15 @@ export class RunService {
         });
       }
     } finally {
+      if (!this.active.has(threadId)) {
+        this.pendingSteers.delete(active.run.handoffChainId);
+        const threadChains = this.steerReceipts.get(threadId);
+        if (threadChains) {
+          for (const chainId of threadChains.keys()) {
+            if (chainId !== active.run.handoffChainId) threadChains.delete(chainId);
+          }
+        }
+      }
       console.log(
         JSON.stringify({
           type: "run_summary",

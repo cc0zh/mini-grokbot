@@ -28,5 +28,6 @@ export function resolveBotOrder(
     botIds.add(botId);
   }
   if (botIds.size > 1) return "multiple_mentions";
-  return botIds.size ? [...botIds] : mentionErrorSchema.enum.missing_mention;
+  if (botIds.size) return [...botIds];
+  return members[0] ? [members[0].id] : mentionErrorSchema.enum.missing_mention;
 }

@@ -80,14 +80,14 @@ export default async function verifyHandoffControls() {
         202,
       ));
       const completed = [];
-      while (completed.length < 6) {
+      while (completed.length < 21) {
         const { event, data } = await stream.next();
         assert.notEqual(event, "run.failed");
         if (event === "run.completed") completed.push(data);
       }
       assert.deepEqual(
         completed.map(({ run }) => run.hop),
-        [0, 1, 2, 3, 4, 5],
+        Array.from({ length: 21 }, (_, hop) => hop),
       );
       assert(completed.every(({ run }) => run.handoffChainId === first.id));
       assert.equal(completed.at(-1).nextRun, null);
@@ -99,10 +99,7 @@ export default async function verifyHandoffControls() {
           "accepted",
           "handoff_already_staged",
           "handoff_staged",
-          "accepted",
-          "accepted",
-          "accepted",
-          "accepted",
+          ...Array(19).fill("accepted"),
           "hop_limit_reached",
         ],
       );
@@ -186,7 +183,7 @@ export default async function verifyHandoffControls() {
     assert.deepEqual(retry.input, originalInput);
     await finishT2Run(api, after.eventCursor, retry.run.id);
     console.log(
-      "handoff-controls: six hops; invalid tools; chain-root stop; failed-hop retry; four cursor resets",
+      "handoff-controls: 21 hops; invalid tools; chain-root stop; failed-hop retry; four cursor resets",
     );
   });
 }

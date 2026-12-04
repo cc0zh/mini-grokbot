@@ -2,6 +2,7 @@ import {
   type CreateBot,
   type CreateGroup,
   httpEndpoints,
+  type SteerRun,
   type UpdateBot,
   type UpdateGroup,
 } from "../contracts.js";
@@ -17,8 +18,16 @@ export class ApiError extends RequestError {
 }
 
 export function createApi(request: typeof fetch, accessToken?: string) {
-  const { createBot, updateBot, deleteBot, createGroup, updateGroup, submitRun, cancelRun } =
-    httpEndpoints;
+  const {
+    createBot,
+    updateBot,
+    deleteBot,
+    createGroup,
+    updateGroup,
+    submitRun,
+    cancelRun,
+    steerRun,
+  } = httpEndpoints;
 
   // The existing SSE client owns transport/reconnect. Preserve submit error codes at
   // its fetch boundary, since its public RequestError only exposes the status.
@@ -40,7 +49,8 @@ export function createApi(request: typeof fetch, accessToken?: string) {
       | typeof deleteBot
       | typeof createGroup
       | typeof updateGroup
-      | typeof cancelRun,
+      | typeof cancelRun
+      | typeof steerRun,
     path: string,
     body?: unknown,
   ) {
@@ -84,6 +94,16 @@ export function createApi(request: typeof fetch, accessToken?: string) {
           cancelRun.path
             .replace(":threadId", encodeURIComponent(threadId))
             .replace(":runId", encodeURIComponent(runId)),
+        ),
+      ),
+    steerRun: async (threadId: string, runId: string, body: SteerRun) =>
+      steerRun.json[200].parse(
+        await mutate(
+          steerRun,
+          steerRun.path
+            .replace(":threadId", encodeURIComponent(threadId))
+            .replace(":runId", encodeURIComponent(runId)),
+          body,
         ),
       ),
     createBot: async (body: CreateBot) =>

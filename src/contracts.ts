@@ -1,8 +1,8 @@
 import { z } from "zod";
 
 export const RUN_TIMEOUT_MS = 90_000;
-export const CHAIN_TIMEOUT_MS = 180_000;
-export const MAX_HANDOFF_HOPS = 5;
+export const CHAIN_TIMEOUT_MS = 360_000;
+export const MAX_HANDOFF_HOPS = 20;
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -151,6 +151,8 @@ export const submitRunSchema = z.union([
   z.strictObject({ submissionId: id, retryRunId: id }),
 ]);
 export const submittedRunSchema = z.strictObject({ run: runSchema, input: userMessageSchema });
+export const steerRunSchema = z.strictObject({ submissionId: id, text: nonblankText });
+export const steeredRunSchema = z.strictObject({ run: runSchema, message: userMessageSchema });
 
 // Each named event uses JSON data and a positive decimal SSE id, monotonic within its thread.
 // A reconnect replays events with ids strictly greater than Last-Event-ID; keepalives are comments.
@@ -171,7 +173,7 @@ export const sseEvents = {
     success: z.boolean(),
   }),
   "run.text_delta": z.strictObject({ runId: id, botId: botIdSchema, text: z.string().min(1) }),
-  "message.committed": botMessageSchema,
+  "message.committed": messageSchema,
   // A changed page is only published with the successfully committed Run, otherwise null.
   "run.completed": z.strictObject({
     run: completedRunSchema,
@@ -308,6 +310,22 @@ export const httpEndpoints = {
       409: apiError("run_not_running"),
     },
   },
+  steerRun: {
+    method: "POST",
+    path: "/api/v1/threads/:threadId/runs/:runId/steer",
+    request: {
+      headers: privateHeaders,
+      params: threadParams.extend({ runId: id }),
+      body: steerRunSchema,
+    },
+    json: {
+      200: steeredRunSchema,
+      400: apiError("invalid_request"),
+      ...commonErrors,
+      404: apiError("thread_not_found", "run_not_found"),
+      409: apiError("run_not_running", "submission_conflict"),
+    },
+  },
   events: {
     method: "GET",
     path: "/api/v1/threads/:threadId/events",
@@ -367,6 +385,8 @@ export type Workspace = z.infer<typeof workspaceSchema>;
 export type ThreadSnapshot = z.infer<typeof threadSnapshotSchema>;
 export type SubmitRun = z.infer<typeof submitRunSchema>;
 export type SubmittedRun = z.infer<typeof submittedRunSchema>;
+export type SteerRun = z.infer<typeof steerRunSchema>;
+export type SteeredRun = z.infer<typeof steeredRunSchema>;
 export type SseEventName = keyof typeof sseEvents;
 export type SseEvent = {
   [Name in SseEventName]: { id: number; event: Name; data: z.infer<(typeof sseEvents)[Name]> };
