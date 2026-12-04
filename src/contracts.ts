@@ -104,7 +104,8 @@ export const completedRunSchema = z.strictObject({
   status: z.literal(runStatusSchema.enum.completed),
   endedAt: timestamp,
   handoffChainId: id,
-  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
+  // Historical DBs created when MAX_HANDOFF_HOPS was higher may contain terminal rows above the current cap.
+  hop: z.int().nonnegative(),
 });
 export const failedRunSchema = z.strictObject({
   ...runFields,
@@ -112,7 +113,7 @@ export const failedRunSchema = z.strictObject({
   endedAt: timestamp,
   reason: runFailureSchema,
   handoffChainId: id,
-  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
+  hop: z.int().nonnegative(),
 });
 export const runSchema = z.discriminatedUnion("status", [
   runningRunSchema,

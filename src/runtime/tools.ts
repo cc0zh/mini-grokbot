@@ -100,7 +100,7 @@ const TOOL_REGISTRY = Object.freeze({
               !result.accepted && result.code === "hop_limit_reached"
                 ? `${JSON.stringify(result)}。已到接力跳数上限，请直接完成最终答复，不再交棒。`
                 : !result.accepted && result.code === "bot_turn_limit_reached"
-                  ? `${JSON.stringify(result)}。该成员在本条接力链的发言次数已达上限，请直接向用户完成最终答复，不再交棒给该成员。`
+                  ? `${JSON.stringify(result)}。该成员在本条接力链的发言次数已达上限，不再交给该成员；如无其他合适成员接手，请直接向用户完成最终答复。`
                   : JSON.stringify(result),
           },
         ],

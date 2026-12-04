@@ -205,7 +205,7 @@ export default async function verifyHandoffControls() {
     assert.deepEqual(retry.input, originalInput);
     await finishT2Run(api, after.eventCursor, retry.run.id);
     console.log(
-      "handoff-controls: 21 hops; invalid tools; chain-root stop; failed-hop retry; four cursor resets",
+      `handoff-controls: ${MAX_HANDOFF_HOPS + 1} runs (hop 0..${MAX_HANDOFF_HOPS}); invalid tools; chain-root stop; failed-hop retry; four cursor resets`,
     );
   });
 }

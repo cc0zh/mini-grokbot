@@ -88,21 +88,40 @@ export default async function verifyHandoffLoopGuard() {
       `expected bot_turn_limit_reached, got: ${blockedToolResult}`,
     );
     assert(
-      blockedToolResult.includes("发言次数已达上限"),
-      "tool result guides bot to finish directly",
+      blockedToolResult.includes("不再交给该成员") &&
+        blockedToolResult.includes("如无其他合适成员接手"),
+      "tool result allows handing off to another member or finishing directly",
     );
 
-    // hop 0 keeps <request> and reports remaining hops.
+    // System prompt stays byte-identical across hops for the same bot (preserves prompt cache prefix).
+    assert.equal(
+      observed[0].system,
+      observed[2].system,
+      "same bot system prompt must not vary by hop",
+    );
+    assert.equal(
+      observed[1].system,
+      observed[3].system,
+      "same peer system prompt must not vary by hop",
+    );
+    assert(observed[0].system.includes("不要为了确认、汇报或演示再把任务交棒回上一位成员"));
+
+    // hop 0 keeps <request> and puts hop budget in user prompt.
     assert(observed[0].user.includes("<request>你试试怎么交接</request>"));
     assert(!observed[0].user.includes("<origin_request>"));
-    assert(observed[0].system.includes(`还可交棒 ${MAX_HANDOFF_HOPS} 次`));
+    assert(
+      observed[0].user.includes(`<handoff_budget hop="0" remaining_hops="${MAX_HANDOFF_HOPS}" />`),
+    );
 
-    // hop > 0 isolates original user message as <origin_request> and keeps <handoff_note> at top.
+    // hop > 0 isolates original user message as <origin_request>, keeps <handoff_note> at top, and updates <handoff_budget>.
     assert(observed[1].user.startsWith("<handoff_note>第 0 跳交接核对</handoff_note>"));
     assert(observed[1].user.includes("<origin_request>你试试怎么交接</origin_request>"));
     assert(!observed[1].user.includes("<request>"));
-    assert(observed[1].system.includes(`第 1 跳（本链还可交棒 ${MAX_HANDOFF_HOPS - 1} 次）`));
-    assert(observed[1].system.includes("不要为了确认、汇报或演示再把任务交棒回上一位成员"));
+    assert(
+      observed[1].user.includes(
+        `<handoff_budget hop="1" remaining_hops="${MAX_HANDOFF_HOPS - 1}" />`,
+      ),
+    );
 
     const after = await api.snapshot();
     assert.equal(after.latestRun.status, "completed");

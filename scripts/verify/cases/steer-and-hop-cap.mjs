@@ -32,7 +32,7 @@ async function waitUntil(check, message, timeoutMs = 8_000) {
   assert.fail(message);
 }
 
-export default async function verifySteerAndHop20() {
+export default async function verifySteerAndHopCap() {
   // 1. Max-hop chain (hop=0..MAX_HANDOFF_HOPS) started without @ + write_page at final hop + hop_limit_reached.
   await withT2Service(async (api) => {
     let seenFinalHopResult;
@@ -132,7 +132,7 @@ export default async function verifySteerAndHop20() {
       db.close();
     }
     console.log(
-      `steer-hop20 [1/4]: no-@ autostart + ${expectedRuns} Runs (hop=0..${MAX_HANDOFF_HOPS}) + final-hop write_page`,
+      `steer-hop-cap [1/4]: no-@ autostart + ${expectedRuns} Runs (hop=0..${MAX_HANDOFF_HOPS}) + final-hop write_page`,
     );
   });
 
@@ -298,7 +298,7 @@ export default async function verifySteerAndHop20() {
       "run_not_running",
     );
     assert.deepEqual(await api.snapshot(), after, "post-completion 409 leaves snapshot untouched");
-    console.log("steer-hop20 [2/4]: tool-boundary steer + escapePromptData + idempotency + 409");
+    console.log("steer-hop-cap [2/4]: tool-boundary steer + escapePromptData + idempotency + 409");
   });
 
   // 3. Handoff-gap pendingSteers injection into next hop + non-root runId resolution.
@@ -424,7 +424,7 @@ export default async function verifySteerAndHop20() {
       !historyBlock?.includes("交棒空窗插话"),
       "pendingSteers excluded from hop 1 <history> to avoid duplicate injection",
     );
-    console.log("steer-hop20 [3/4]: handoff-gap pendingSteers + non-root runId steer");
+    console.log("steer-hop-cap [3/4]: handoff-gap pendingSteers + non-root runId steer");
   });
 
   // 4. Default AI_MODE=mock (no mockScript) + dual-workbench sync + 409 draft preservation.
@@ -522,7 +522,7 @@ export default async function verifySteerAndHop20() {
         wbRace.close();
       }
       console.log(
-        "steer-hop20 [4/4]: AI_MODE=mock steer + dual-workbench sync + 409 draft preservation",
+        "steer-hop-cap [4/4]: AI_MODE=mock steer + dual-workbench sync + 409 draft preservation",
       );
     } finally {
       wb1.close();
@@ -640,7 +640,7 @@ export default async function verifySteerAndHop20() {
       );
       assert.equal(piDelivered.length, 1, "Pi received steered message exactly once after retry");
       console.log(
-        "steer-hop20 [5]: COMMIT rollback leaves no receipt + same submissionId retry succeeds once",
+        "steer-hop-cap [5]: COMMIT rollback leaves no receipt + same submissionId retry succeeds once",
       );
     } finally {
       try {
@@ -747,7 +747,7 @@ export default async function verifySteerAndHop20() {
         "conflicting payload is never persisted",
       );
       console.log(
-        "steer-hop20 [6]: active chain retains >256 steer submissionIds (409 submission_conflict)",
+        "steer-hop-cap [6]: active chain retains >256 steer submissionIds (409 submission_conflict)",
       );
     } finally {
       releaseTurn.resolve();
@@ -856,7 +856,7 @@ export default async function verifySteerAndHop20() {
         ({ role, text }) => role === "user" && text === `<steer>${draftText}</steer>`,
       );
       assert.equal(piMatches.length, 1, "Pi received dropped-receipt steer exactly once");
-      console.log("steer-hop20 [7]: workbench reuses submissionId after dropped HTTP receipt");
+      console.log("steer-hop-cap [7]: workbench reuses submissionId after dropped HTTP receipt");
     } finally {
       releaseTurn.resolve();
       wb.close();
