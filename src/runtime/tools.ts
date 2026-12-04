@@ -5,6 +5,7 @@ import {
   botIdSchema,
   type HandoffResult,
   handoffNoteSchema,
+  type MemoryWriteResult,
   type PageChange,
   type PageWriteResult,
   pageChangeSchema,
@@ -13,6 +14,7 @@ import type { ToolRisk } from "./tool-gate.js";
 
 export interface ToolContext {
   writePage(change: PageChange): PageWriteResult;
+  writeMemory?(content: string): MemoryWriteResult;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   handoffToBot(botId: BotId, handoffNote?: string): HandoffResult;
 }
@@ -25,6 +27,7 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
 };
 
 const pageToolArgs = z.strictObject({ change: pageChangeSchema });
+const memoryToolArgs = z.strictObject({ content: z.string() });
 const handoffToolArgs = z.strictObject({
   botId: botIdSchema,
   handoffNote: handoffNoteSchema.optional(),
@@ -36,12 +39,37 @@ const TOOL_REGISTRY = Object.freeze({
     label: "写入简报",
     risk: "write",
     progressPhrase: "正在更新 Page",
-    description: "提交一个待保存的 Page 变更。修订时使用当前版本和目标区块 ID。",
+    description:
+      "提交一个待保存的 Page 变更（create / replace_block / insert_block / delete_block）。修订、增删区块时使用当前版本和目标区块 ID。",
     parameters: z.toJSONSchema(pageToolArgs, { io: "input" }),
     async execute(context: ToolContext, args: unknown) {
       await context.beforeToolExecution?.("write_page");
       const { change } = pageToolArgs.parse(args);
       const result = context.writePage(change);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        details: result,
+        isError: !result.accepted,
+      };
+    },
+  } satisfies ToolDefinition),
+  write_memory: Object.freeze({
+    name: "write_memory",
+    label: "写入私有记忆",
+    risk: "write",
+    progressPhrase: "正在更新私有记忆",
+    description:
+      "完整覆写当前 Bot 的持久化私有记忆（上限 4KB UTF-8），用于跨线程保留长期偏好与关键背景。",
+    parameters: z.toJSONSchema(memoryToolArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return memoryToolArgs.parse(args);
+    },
+    async execute(context: ToolContext, args: unknown) {
+      await context.beforeToolExecution?.("write_memory");
+      const { content } = memoryToolArgs.parse(args);
+      const result: MemoryWriteResult = context.writeMemory
+        ? context.writeMemory(content)
+        : { accepted: false, code: "inactive_run" };
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
         details: result,

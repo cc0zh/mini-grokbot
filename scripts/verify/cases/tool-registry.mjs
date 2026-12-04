@@ -77,8 +77,8 @@ export default async function verifyToolRegistry() {
     const rejected = await complete(api, "denied", "@统筹 尝试更新 Page", before.eventCursor);
     const next = await api.snapshot();
     await complete(api, "custom-tools", "@自建 回复", next.eventCursor);
-    const advertisedTools = ["write_page", "handoff_to_bot"];
-    assert.deepEqual(advertised.get(chief), ["handoff_to_bot"], "tools for 统筹");
+    const advertisedTools = ["write_page", "write_memory", "handoff_to_bot"];
+    assert.deepEqual(advertised.get(chief), ["write_memory", "handoff_to_bot"], "tools for 统筹");
     assert.deepEqual(advertised.get(analyst), advertisedTools, "tools for 简报整理");
     assert.deepEqual(advertised.get(bot.id), advertisedTools, "tools for the custom Bot");
     assert.equal(chiefResult?.role, "toolResult");

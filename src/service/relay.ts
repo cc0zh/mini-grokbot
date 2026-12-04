@@ -4,6 +4,7 @@ import type {
   BotId,
   BotOrder,
   HandoffResult,
+  MemoryWriteResult,
   Message,
   mentionErrorSchema,
   Page,
@@ -19,6 +20,7 @@ export interface RelayTurn {
   appendText(text: string): void;
   commitMessage(): void;
   writePage(change: PageChange): PageWriteResult;
+  writeMemory?(content: string): MemoryWriteResult;
   handoffToBot(botId: BotId, handoffNote?: string): HandoffResult;
   toolStarted(toolCallId: string, toolName: string, phrase: string): void;
   toolFinished(toolCallId: string, toolName: string, durationMs: number, success: boolean): void;
@@ -47,6 +49,7 @@ export interface Relay {
       threadId: string;
       messages: readonly Message[];
       page: Page | null;
+      botMemory?: string;
       signal: AbortSignal;
       pendingSteers?: readonly PendingSteer[];
       startBot(botId: BotId): RelayTurn;

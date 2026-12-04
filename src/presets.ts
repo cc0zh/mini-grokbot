@@ -30,11 +30,11 @@ export const PRESETS = [
 ] as const satisfies readonly { id: string; name: string; bots: readonly Bot[] }[];
 
 type PresetBotId = (typeof PRESETS)[number]["bots"][number]["id"];
-const defaultToolIds = Object.freeze(["write_page", "handoff_to_bot"] as const);
+const defaultToolIds = Object.freeze(["write_page", "write_memory", "handoff_to_bot"] as const);
 const presetToolIds: ReadonlyMap<BotId, readonly ToolId[]> = new Map(
   Object.entries({
-    "chief-of-staff": Object.freeze(["handoff_to_bot"] as const),
-    "briefing-analyst": Object.freeze(["write_page", "handoff_to_bot"] as const),
+    "chief-of-staff": Object.freeze(["write_memory", "handoff_to_bot"] as const),
+    "briefing-analyst": Object.freeze(["write_page", "write_memory", "handoff_to_bot"] as const),
   } satisfies Record<PresetBotId, readonly ToolId[]>),
 );
 

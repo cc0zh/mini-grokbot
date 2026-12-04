@@ -12,7 +12,7 @@ import { SAMPLE_TEXT } from "../presets.js";
 import { ApiError, type createApi } from "./api.js";
 import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js";
 import { readDraft, writeDraft } from "./composer-draft.js";
-import { changedPageBlocks } from "./page-changes.js";
+import { changedPageBlocks, deletedPageBlockCount } from "./page-changes.js";
 
 const backoff = [1200, 2000, 3200, 5000];
 const busyNote = "这条线程已有新进度，正在核对。";
@@ -54,7 +54,12 @@ type ActiveThread = {
 };
 
 type Member = Pick<ThreadSnapshot["bots"][number], "id" | "name">;
-type PageResult = { page: Page; runId: string | undefined; changedBlockIds: string[] };
+type PageResult = {
+  page: Page;
+  runId: string | undefined;
+  changedBlockIds: string[];
+  deletedBlockCount: number;
+};
 
 function currentMembers(snapshot: ThreadSnapshot) {
   return snapshot.memberIds.flatMap((id) => {
@@ -144,6 +149,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           page,
           runId: page.updatedByRunId,
           changedBlockIds: changedPageBlocks(previous?.page ?? null, page),
+          deletedBlockCount: deletedPageBlockCount(previous?.page ?? null, page),
         });
       }
     }

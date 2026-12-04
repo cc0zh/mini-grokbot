@@ -57,7 +57,7 @@ export default async function verifyContextPreflight() {
     let calls = 0;
     await api.startRelay(
       await createRelay({
-        env: { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: "5200" },
+        env: { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: "5600" },
         mockScript: () => [
           () => {
             calls++;

@@ -7,15 +7,13 @@ import {
   botNameKey,
   botOrderSchema,
   botSchema,
-  CHAIN_TIMEOUT_MS,
   type FailedRun,
+  MAX_BOT_MEMORY_BYTES,
   MAX_HANDOFF_HOPS,
   type Message,
   mentionErrorSchema,
   messageSchema,
-  type PageChange,
   pageChangeSchema,
-  RUN_TIMEOUT_MS,
   type RunFailure,
   type RunningRun,
   runSchema,
@@ -34,6 +32,8 @@ import { PRESETS, toolIdsForBot } from "../presets.js";
 import { eventEpoch, ThreadEvents } from "./events.js";
 import { checkPageChange, commitPage, readPage } from "./pages.js";
 import type { PendingSteer, Relay, RelayTurn, RunRoster } from "./relay.js";
+import { RunEffects } from "./run-effects.js";
+import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 import { decodeText, encodeText } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
@@ -61,23 +61,16 @@ type SteerResult =
   | { status: 404; code: "run_not_found" }
   | { status: 409; code: "run_not_running" | "submission_conflict" };
 
-const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 15_000 };
-type IdleCause = keyof typeof idleWindowMs;
-type TimeoutCause = IdleCause | "run_hard" | "chain_hard";
-
 interface ActiveRun {
   run: RunningRun;
   roster: RunRoster;
   controller: AbortController;
   elapsedFrom: number;
-  idle: { cause: IdleCause; deadline: number } | undefined;
-  timer?: NodeJS.Timeout;
+  chainStartedAt: number;
+  watchdog: RunWatchdog;
+  effects: RunEffects;
   replyReady: boolean;
   draft: string | null;
-  pageChange?: PageChange;
-  handoffBotId?: BotId;
-  handoffNote?: string | undefined;
-  chainStartedAt: number;
   steerHandler?: ((text: string) => boolean) | undefined;
 }
 
@@ -428,7 +421,7 @@ export class RunService {
       if (!active || active.run.handoffChainId !== targetChainId) {
         return { status: 409, code: "run_not_running" };
       }
-      if (active.replyReady && !active.handoffBotId) {
+      if (active.replyReady && !active.effects.hasHandoff()) {
         return { status: 409, code: "run_not_running" };
       }
       const running = this.db
@@ -513,12 +506,15 @@ export class RunService {
       controller: new AbortController(),
       elapsedFrom,
       chainStartedAt,
-      idle: undefined,
+      watchdog: new RunWatchdog(elapsedFrom, chainStartedAt, (cause) =>
+        this.finishActive(threadId, active, "timeout", cause),
+      ),
+      effects: new RunEffects(),
       replyReady: false,
       draft: null,
     };
     this.active.set(threadId, active);
-    this.armTimeout(threadId, active);
+    active.watchdog.arm();
     if (!this.isLive(threadId, active)) return;
     // Submission commits and returns independently of the executor and of all subscribers.
     setImmediate(() => void this.execute(threadId, active));
@@ -527,6 +523,8 @@ export class RunService {
   private async execute(threadId: string, active: ActiveRun): Promise<void> {
     if (!this.isLive(threadId, active)) return;
     const pendingSteers = this.takePendingSteers(active.run.handoffChainId);
+    const botId = active.run.botIds[0];
+    const botMemory = botId ? this.readBotMemory(botId) : "";
     let failure: RunFailure | undefined;
     try {
       failure = await this.relay.execute({
@@ -535,6 +533,7 @@ export class RunService {
         threadId,
         messages: this.messages(threadId),
         page: readPage(this.db, threadId),
+        botMemory,
         signal: active.controller.signal,
         pendingSteers,
         startBot: (botId) => this.startBot(threadId, active, botId),
@@ -548,18 +547,7 @@ export class RunService {
   }
 
   private isLive(threadId: string, active: ActiveRun): boolean {
-    if (this.active.get(threadId) !== active) return false;
-    const { deadline, cause } = this.nextTimeout(active);
-    const time = performance.now();
-    if (time < deadline) return true;
-    const expired =
-      time >= active.chainStartedAt + CHAIN_TIMEOUT_MS
-        ? "chain_hard"
-        : time >= active.elapsedFrom + RUN_TIMEOUT_MS
-          ? "run_hard"
-          : cause;
-    this.finishActive(threadId, active, "timeout", expired);
-    return false;
+    return this.active.get(threadId) === active && active.watchdog.check();
   }
 
   private finishOrphan(threadId: string, run: RunningRun): void {
@@ -577,33 +565,6 @@ export class RunService {
     if (frame) this.events.publish(threadId, frame);
   }
 
-  private nextTimeout(active: ActiveRun): { deadline: number; cause: TimeoutCause } {
-    const runDeadline = active.elapsedFrom + RUN_TIMEOUT_MS;
-    const chainDeadline = active.chainStartedAt + CHAIN_TIMEOUT_MS;
-    const hard =
-      chainDeadline <= runDeadline
-        ? { deadline: chainDeadline, cause: "chain_hard" as const }
-        : { deadline: runDeadline, cause: "run_hard" as const };
-    return active.idle && active.idle.deadline < hard.deadline ? active.idle : hard;
-  }
-
-  private setIdle(threadId: string, active: ActiveRun, cause?: IdleCause): void {
-    active.idle = cause && { cause, deadline: performance.now() + idleWindowMs[cause] };
-    this.armTimeout(threadId, active);
-  }
-
-  private armTimeout(threadId: string, active: ActiveRun): void {
-    clearTimeout(active.timer);
-    const { deadline } = this.nextTimeout(active);
-    active.timer = setTimeout(
-      () => {
-        // Keep the absolute deadlines even if a timer wakes before the monotonic clock's deadline.
-        if (this.isLive(threadId, active)) this.armTimeout(threadId, active);
-      },
-      Math.ceil(deadline - performance.now()),
-    ).unref();
-  }
-
   private startBot(threadId: string, active: ActiveRun, botId: BotId): RelayTurn {
     const { run } = active;
     if (!this.isLive(threadId, active) || active.draft !== null || run.botIds[0] !== botId) {
@@ -617,11 +578,13 @@ export class RunService {
     });
     run.activeBotId = botId;
     active.draft = "";
-    this.setIdle(threadId, active, "idle_model");
+    active.watchdog.setIdle("idle_model");
     this.events.publish(threadId, event);
     const isTurn = () =>
       this.isLive(threadId, active) && run.activeBotId === botId && active.draft !== null;
-    const canWritePage = toolIdsForBot(botId).includes("write_page");
+    const allowedTools = toolIdsForBot(botId);
+    const canWritePage = allowedTools.includes("write_page");
+    const canWriteMemory = allowedTools.includes("write_memory");
     let tool: { id: string; name: string } | undefined;
     return {
       assertActive: () => {
@@ -632,15 +595,13 @@ export class RunService {
       },
       noteThinking: () => {
         if (!isTurn() || tool) return;
-        this.setIdle(
-          threadId,
-          active,
-          active.idle?.cause === "idle_text" ? "idle_text" : "idle_model",
+        active.watchdog.setIdle(
+          active.watchdog.currentIdleCause() === "idle_text" ? "idle_text" : "idle_model",
         );
       },
       appendText: (text) => {
         if (!isTurn() || !text) return;
-        if (!tool && text.trim()) this.setIdle(threadId, active, "idle_text");
+        if (!tool && text.trim()) active.watchdog.setIdle("idle_text");
         const draft = active.draft + text;
         const frame = this.transaction(() =>
           this.events.record(threadId, "run.text_delta", { runId: run.id, botId, text }),
@@ -652,33 +613,42 @@ export class RunService {
         if (!isTurn() || !active.draft?.trim()) return;
         active.replyReady = true;
         run.activeBotId = null;
-        this.setIdle(threadId, active);
+        active.watchdog.setIdle();
       },
       writePage: (change) => {
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
-        if (active.handoffBotId) return { accepted: false, code: "handoff_staged" };
+        if (active.effects.hasHandoff()) return { accepted: false, code: "handoff_staged" };
         if (!canWritePage) throw new Error("Bot is not allowed to use write_page");
-        if (active.pageChange) return { accepted: false, code: "change_already_staged" };
+        if (active.effects.hasPageChange()) {
+          return { accepted: false, code: "change_already_staged" };
+        }
         const proposed = pageChangeSchema.parse(change);
         const result = checkPageChange(readPage(this.db, threadId), proposed);
-        if (result.accepted) active.pageChange = proposed;
+        if (result.accepted) active.effects.stagePageChange(proposed);
         return result;
+      },
+      writeMemory: (content) => {
+        if (!isTurn()) return { accepted: false, code: "inactive_run" };
+        if (!canWriteMemory) throw new Error("Bot is not allowed to use write_memory");
+        if (content.includes("\0") || Buffer.byteLength(content, "utf8") > MAX_BOT_MEMORY_BYTES) {
+          return { accepted: false, code: "memory_too_large" };
+        }
+        return active.effects.stageMemoryWrite(content);
       },
       handoffToBot: (targetBotId, handoffNote) => {
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
         if (targetBotId === botId) return { accepted: false, code: "self_handoff" };
         if (!active.roster.memberIds.includes(targetBotId))
           return { accepted: false, code: "bot_not_in_thread" };
-        if (active.handoffBotId) return { accepted: false, code: "handoff_already_staged" };
+        if (active.effects.hasHandoff()) return { accepted: false, code: "handoff_already_staged" };
         if (run.hop >= MAX_HANDOFF_HOPS) return { accepted: false, code: "hop_limit_reached" };
-        active.handoffBotId = targetBotId;
-        active.handoffNote = handoffNote;
+        active.effects.stageHandoff(targetBotId, handoffNote);
         return { accepted: true };
       },
       toolStarted: (toolCallId, toolName, phrase) => {
         if (!isTurn() || tool) return;
         tool = { id: toolCallId, name: toolName };
-        this.setIdle(threadId, active, "idle_tool");
+        active.watchdog.setIdle("idle_tool");
         this.events.publishEphemeral(threadId, "run.tool_started", {
           runId: run.id,
           botId,
@@ -690,7 +660,7 @@ export class RunService {
         if (!isTurn() || tool?.id !== toolCallId || tool.name !== toolName) return;
         tool = undefined;
         // A new model response after a tool starts in the first-token/reasoning phase.
-        this.setIdle(threadId, active, "idle_model");
+        active.watchdog.setIdle("idle_model");
         this.events.publishEphemeral(threadId, "run.tool_finished", {
           runId: run.id,
           botId,
@@ -712,7 +682,7 @@ export class RunService {
     timeoutCause?: TimeoutCause,
   ) {
     if (this.active.get(threadId) !== active) return;
-    clearTimeout(active.timer);
+    active.watchdog.dispose();
     active.steerHandler = undefined;
     this.active.delete(threadId);
     try {
@@ -793,13 +763,15 @@ export class RunService {
         createdAt: endedAt,
       });
       this.insertMessage(threadId, message);
-      const page = active.pageChange
-        ? commitPage(this.db, threadId, run.id, endedAt, active.pageChange)
-        : null;
-      if (active.pageChange && !page) throw new Error("Staged Page write did not commit");
+      const { pageChange, handoff, memoryWrite } = active.effects;
+      const page = pageChange ? commitPage(this.db, threadId, run.id, endedAt, pageChange) : null;
+      if (pageChange && !page) throw new Error("Staged Page write did not commit");
+      if (memoryWrite !== undefined && botId) {
+        this.writeBotMemory(botId, memoryWrite, endedAt, run.id);
+      }
       let nextRun: RunningRun | null = null;
-      if (active.handoffBotId) {
-        const bot = active.roster.bots.find(({ id }) => id === active.handoffBotId);
+      if (handoff) {
+        const bot = active.roster.bots.find(({ id }) => id === handoff.botId);
         if (
           !bot ||
           !active.roster.memberIds.includes(bot.id) ||
@@ -812,7 +784,7 @@ export class RunService {
           handoffChainId: run.handoffChainId,
           hop: run.hop + 1,
           inputMessageId: run.inputMessageId,
-          ...(active.handoffNote ? { handoffNote: active.handoffNote } : {}),
+          ...(handoff.handoffNote ? { handoffNote: handoff.handoffNote } : {}),
           botIds: [bot.id],
           status: "running",
           activeBotId: null,
@@ -830,7 +802,7 @@ export class RunService {
             nextRun.inputMessageId,
             nextRun.handoffChainId,
             nextRun.hop,
-            active.handoffNote ? encodeText(active.handoffNote) : null,
+            handoff.handoffNote ? encodeText(handoff.handoffNote) : null,
             endedAt,
           );
         this.db
@@ -857,6 +829,24 @@ export class RunService {
       );
     }
     return result.frames.at(-1) ?? null;
+  }
+
+  private readBotMemory(botId: BotId): string {
+    const row = this.db.prepare("SELECT content FROM bot_memories WHERE bot_id = ?").get(botId);
+    return row ? String(row.content) : "";
+  }
+
+  private writeBotMemory(botId: BotId, content: string, updatedAt: string, runId: string): void {
+    this.db
+      .prepare(`
+      INSERT INTO bot_memories (bot_id, content, updated_at, updated_by_run_id)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(bot_id) DO UPDATE SET
+        content = excluded.content,
+        updated_at = excluded.updated_at,
+        updated_by_run_id = excluded.updated_by_run_id
+    `)
+      .run(botId, content, updatedAt, runId);
   }
 
   private input(threadId: string, inputId: SQLOutputValue | undefined) {

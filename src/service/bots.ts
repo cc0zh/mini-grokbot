@@ -68,6 +68,7 @@ export class BotGroups {
       }
       this.db.prepare("UPDATE bots SET deleted_at = ? WHERE id = ?").run(now(), id);
       this.db.prepare("DELETE FROM thread_bots WHERE bot_id = ?").run(id);
+      this.db.prepare("DELETE FROM bot_memories WHERE bot_id = ?").run(id);
       return { deleted: { id } };
     });
   }

@@ -122,35 +122,53 @@ export default async function verifyModelContextDiscovery() {
     await stopChild(running.child);
     running = undefined;
 
-    assert.deepEqual(caps, [4_096, 4_096, 4_096, 4_096, 4_096], "unknown model stays conservative");
-    model = "deepseek-flash";
+    assert.deepEqual(
+      caps,
+      [32_768, 32_768, 4_096, 32_768, 4_096],
+      "discovered max_output_tokens caps at 32,768 while missing metadata stays at 4,096",
+    );
+    model = "any-reasoning-model";
     const variants = [
-      { label: "deepseek-default", metadata: { context_window: 128_000 }, expected: 32_768 },
-      { label: "deepseek-capped", metadata: { max_output_tokens: 12_345 }, expected: 12_345 },
+      { label: "model-default", metadata: { context_window: 128_000 }, expected: 4_096 },
       {
-        label: "deepseek-malformed",
-        metadata: { context_window: 128_000, max_output_tokens: 12.5 },
+        label: "model-explicit-max",
+        metadata: { context_window: 128_000 },
+        explicitMaxTokens: "32768",
         expected: 32_768,
       },
+      { label: "model-capped", metadata: { max_output_tokens: 12_345 }, expected: 12_345 },
       {
-        label: "deepseek-explicit",
+        label: "model-malformed",
+        metadata: { context_window: 128_000, max_output_tokens: 12.5 },
+        expected: 4_096,
+      },
+      {
+        label: "model-explicit",
         metadata: { context_window: 128, max_output_tokens: 2_500 },
         explicitWindow: "128000",
         expected: 2_500,
       },
       {
-        label: "deepseek-context-clamp",
+        label: "model-context-clamp",
         metadata: { context_window: 12_000, max_output_tokens: 393_216 },
         text: `@统筹 ${"中".repeat(1_000)}`,
         expected: (cap) => assert(cap > 1 && cap <= 10_750, `remaining-context cap: ${cap}`),
       },
       {
-        label: "deepseek-reserve",
+        label: "model-reserve",
         metadata: { context_window: 4_096, max_output_tokens: 1 },
         failure: "context_overflow",
       },
     ];
-    for (const { label, metadata, explicitWindow, text, expected, failure } of variants) {
+    for (const {
+      label,
+      metadata,
+      explicitWindow,
+      explicitMaxTokens,
+      text,
+      expected,
+      failure,
+    } of variants) {
       modelsPayload = {
         data: [
           { id: "not-the-model", max_output_tokens: 1 },
@@ -163,6 +181,7 @@ export default async function verifyModelContextDiscovery() {
         ...env,
         OPENAI_MODEL: model,
         OPENAI_CONTEXT_WINDOW: explicitWindow,
+        OPENAI_MAX_TOKENS: explicitMaxTokens,
       });
       await runExpecting(running.origin, token, text ?? "@统筹 你好", failure ?? "completed");
       assert.deepEqual(
@@ -176,7 +195,7 @@ export default async function verifyModelContextDiscovery() {
       running = undefined;
     }
     console.log(
-      "model-context-discovery: explicit override and 4,096 reserve; lazy cached context and 273,000 fallback; 32,768 DeepSeek, 4,096 unknown, metadata and context clamps verified on the wire",
+      "model-context-discovery: explicit override and 4,096 reserve; lazy cached context and 273,000 fallback; unified 32,768 default, metadata and context clamps verified on the wire",
     );
   } finally {
     try {
