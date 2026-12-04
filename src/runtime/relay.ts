@@ -32,6 +32,7 @@ export async function createRelay({
       memberIds,
       messages,
       page,
+      botMemory,
       signal,
       pendingSteers,
       startBot,
@@ -65,6 +66,7 @@ export async function createRelay({
             messages,
             input,
             page,
+            ...(botMemory ? { botMemory } : {}),
             signal,
             assertActive: turn.assertActive,
             onThinking: () => turn.noteThinking(),
@@ -78,6 +80,12 @@ export async function createRelay({
             ...(run.handoffNote ? { handoffNote: run.handoffNote } : {}),
             handoffToBot: turn.handoffToBot,
             writePage: (change) => turn.writePage(change),
+            ...(turn.writeMemory
+              ? {
+                  writeMemory: (content) =>
+                    turn.writeMemory?.(content) ?? { accepted: false, code: "inactive_run" },
+                }
+              : {}),
             setSteerHandler: turn.setSteerHandler,
           }),
         ]);

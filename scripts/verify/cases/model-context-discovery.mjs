@@ -122,30 +122,34 @@ export default async function verifyModelContextDiscovery() {
     await stopChild(running.child);
     running = undefined;
 
-    assert.deepEqual(caps, [4_096, 4_096, 4_096, 4_096, 4_096], "unknown model stays conservative");
-    model = "deepseek-flash";
+    assert.deepEqual(
+      caps,
+      [32_768, 32_768, 32_768, 32_768, 32_768],
+      "all models share the unified 32,768 default cap unless clamped",
+    );
+    model = "any-reasoning-model";
     const variants = [
-      { label: "deepseek-default", metadata: { context_window: 128_000 }, expected: 32_768 },
-      { label: "deepseek-capped", metadata: { max_output_tokens: 12_345 }, expected: 12_345 },
+      { label: "model-default", metadata: { context_window: 128_000 }, expected: 32_768 },
+      { label: "model-capped", metadata: { max_output_tokens: 12_345 }, expected: 12_345 },
       {
-        label: "deepseek-malformed",
+        label: "model-malformed",
         metadata: { context_window: 128_000, max_output_tokens: 12.5 },
         expected: 32_768,
       },
       {
-        label: "deepseek-explicit",
+        label: "model-explicit",
         metadata: { context_window: 128, max_output_tokens: 2_500 },
         explicitWindow: "128000",
         expected: 2_500,
       },
       {
-        label: "deepseek-context-clamp",
+        label: "model-context-clamp",
         metadata: { context_window: 12_000, max_output_tokens: 393_216 },
         text: `@统筹 ${"中".repeat(1_000)}`,
         expected: (cap) => assert(cap > 1 && cap <= 10_750, `remaining-context cap: ${cap}`),
       },
       {
-        label: "deepseek-reserve",
+        label: "model-reserve",
         metadata: { context_window: 4_096, max_output_tokens: 1 },
         failure: "context_overflow",
       },
@@ -176,7 +180,7 @@ export default async function verifyModelContextDiscovery() {
       running = undefined;
     }
     console.log(
-      "model-context-discovery: explicit override and 4,096 reserve; lazy cached context and 273,000 fallback; 32,768 DeepSeek, 4,096 unknown, metadata and context clamps verified on the wire",
+      "model-context-discovery: explicit override and 4,096 reserve; lazy cached context and 273,000 fallback; unified 32,768 default, metadata and context clamps verified on the wire",
     );
   } finally {
     try {

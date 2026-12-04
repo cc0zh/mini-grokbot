@@ -58,6 +58,7 @@ export default async function verifyBootstrap() {
     console.log(`SSE: expected 1 t0.ready in mock; got ${events.join(", ")} in ${mode}`);
 
     const expectedTables = [
+      "bot_memories",
       "bots",
       "messages",
       "page_blocks",

@@ -24,8 +24,23 @@ export function checkPageChange(page: Page | null, change: PageChange): PageWrit
   }
   if (!page) return { accepted: false, code: "page_not_found" };
   if (page.version !== change.expectedVersion) return { accepted: false, code: "stale_version" };
+  if (change.operation === "replace_block") {
+    if (!page.blocks.some(({ id }) => id === change.blockId)) {
+      return { accepted: false, code: "unknown_block" };
+    }
+    return { accepted: true };
+  }
+  if (change.operation === "insert_block") {
+    if (change.afterBlockId !== null && !page.blocks.some(({ id }) => id === change.afterBlockId)) {
+      return { accepted: false, code: "unknown_block" };
+    }
+    return { accepted: true };
+  }
   if (!page.blocks.some(({ id }) => id === change.blockId)) {
     return { accepted: false, code: "unknown_block" };
+  }
+  if (page.blocks.length <= 1) {
+    return { accepted: false, code: "cannot_delete_last_block" };
   }
   return { accepted: true };
 }
@@ -54,7 +69,7 @@ export function commitPage(
     for (const [position, text] of change.blocks.entries()) {
       insert.run(pageId, randomUUID(), position, encodeText(text));
     }
-  } else {
+  } else if (change.operation === "replace_block") {
     const moved = db
       .prepare(`
       UPDATE pages SET version = version + 1, updated_at = ?, updated_by_run_id = ?
@@ -69,6 +84,46 @@ export function commitPage(
       String(moved.id),
       change.blockId,
     );
+  } else {
+    const moved = db
+      .prepare(`
+      UPDATE pages SET version = version + 1, updated_at = ?, updated_by_run_id = ?
+      WHERE thread_id = ? AND version = ?
+      RETURNING id
+    `)
+      .get(now, runId, threadId, change.expectedVersion);
+    if (!moved) return null;
+    const pageId = String(moved.id);
+    const existing = db
+      .prepare("SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position")
+      .all(pageId)
+      .map((row) => ({ id: String(row.id), encoded: String(row.text) }));
+    let updated: { id: string; encoded: string }[];
+    if (change.operation === "insert_block") {
+      let insertAt = 0;
+      if (change.afterBlockId !== null) {
+        const idx = existing.findIndex((block) => block.id === change.afterBlockId);
+        if (idx === -1) return null;
+        insertAt = idx + 1;
+      }
+      updated = [
+        ...existing.slice(0, insertAt),
+        { id: randomUUID(), encoded: encodeText(change.text) },
+        ...existing.slice(insertAt),
+      ];
+    } else {
+      if (existing.length <= 1 || !existing.some((block) => block.id === change.blockId)) {
+        return null;
+      }
+      updated = existing.filter((block) => block.id !== change.blockId);
+    }
+    db.prepare("DELETE FROM page_blocks WHERE page_id = ?").run(pageId);
+    const insert = db.prepare(
+      "INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)",
+    );
+    for (const [position, block] of updated.entries()) {
+      insert.run(pageId, block.id, position, block.encoded);
+    }
   }
   return readPage(db, threadId);
 }

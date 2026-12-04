@@ -5,8 +5,7 @@ const optionalTokenCount = z
   .unknown()
   .transform((value) => positiveTokenCount.safeParse(value).data)
   .optional();
-const DEFAULT_MAX_TOKENS = 4_096;
-const DEEPSEEK_FLASH_MAX_TOKENS = 32_768;
+const DEFAULT_MAX_TOKENS = 32_768;
 
 export const modelListSchema = z.object({
   data: z.array(
@@ -29,8 +28,22 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   ) {
     throw new Error("OPENAI_CONTEXT_WINDOW must be a positive safe integer");
   }
-  if (mode === "mock")
-    return { mode, contextWindow: explicitWindow, maxTokens: DEFAULT_MAX_TOKENS } as const;
+  const configuredMaxTokens = env.OPENAI_MAX_TOKENS?.trim();
+  const explicitMaxTokens =
+    configuredMaxTokens === undefined ? undefined : Number(configuredMaxTokens);
+  if (
+    configuredMaxTokens !== undefined &&
+    (!/^\d+$/.test(configuredMaxTokens) || !positiveTokenCount.safeParse(explicitMaxTokens).success)
+  ) {
+    throw new Error("OPENAI_MAX_TOKENS must be a positive safe integer");
+  }
+  if (mode === "mock") {
+    return {
+      mode,
+      contextWindow: explicitWindow,
+      maxTokens: explicitMaxTokens ?? DEFAULT_MAX_TOKENS,
+    } as const;
+  }
 
   const configuredBaseUrl = env.OPENAI_BASE_URL?.trim();
   const apiKey = env.OPENAI_API_KEY?.trim();
@@ -52,7 +65,6 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   }
 
   const baseUrl = url.href;
-  const maxTokens =
-    modelId.toLowerCase() === "deepseek-flash" ? DEEPSEEK_FLASH_MAX_TOKENS : DEFAULT_MAX_TOKENS;
+  const maxTokens = explicitMaxTokens ?? DEFAULT_MAX_TOKENS;
   return { mode, baseUrl, apiKey, modelId, contextWindow: explicitWindow, maxTokens } as const;
 }

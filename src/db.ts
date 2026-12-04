@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   botColorSchema,
   MAX_BOT_INSTRUCTIONS,
+  MAX_BOT_MEMORY_BYTES,
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
   MAX_HANDOFF_HOPS,
@@ -24,7 +25,7 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const satisfies readonly SseEventName[];
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 8;
+const schemaVersion = 9;
 
 const runsDefinition = `(
     thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -166,6 +167,15 @@ const schema = `
     payload_json TEXT NOT NULL CHECK (json_type(payload_json) = 'object'),
     PRIMARY KEY (thread_id, seq)
   ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS bot_memories (
+    bot_id TEXT PRIMARY KEY NOT NULL REFERENCES bots(id),
+    content TEXT NOT NULL CHECK (
+      length(CAST(content AS BLOB)) <= ${MAX_BOT_MEMORY_BYTES} AND instr(content, char(0)) = 0
+    ),
+    updated_at TEXT NOT NULL,
+    updated_by_run_id TEXT
+  ) STRICT;
 `;
 
 export function openDatabase(path: string): DatabaseSync {
@@ -192,6 +202,7 @@ export function openDatabase(path: string): DatabaseSync {
         ALTER TABLE runs_v8 RENAME TO runs;
       `);
     } else if (
+      version !== 8 &&
       version !== schemaVersion &&
       (version !== 0 ||
         db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get())

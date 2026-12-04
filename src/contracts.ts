@@ -17,6 +17,12 @@ export const MAX_BOTS = 10;
 export const MAX_BOT_INSTRUCTIONS = 2000;
 export const MAX_BOT_ROLE_SUMMARY = 120;
 export const MAX_HANDOFF_NOTE = 400;
+export const MAX_BOT_MEMORY_BYTES = 4096;
+export const botMemorySchema = z
+  .string()
+  .refine(
+    (text) => !text.includes("\0") && Buffer.byteLength(text, "utf8") <= MAX_BOT_MEMORY_BYTES,
+  );
 export const botRoleSummarySchema = z
   .string()
   .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_ROLE_SUMMARY);
@@ -122,6 +128,17 @@ export const pageChangeSchema = z.discriminatedUnion("operation", [
     blockId: id,
     text: z.string(),
   }),
+  z.strictObject({
+    operation: z.literal("insert_block"),
+    expectedVersion: version,
+    afterBlockId: id.nullable(),
+    text: z.string(),
+  }),
+  z.strictObject({
+    operation: z.literal("delete_block"),
+    expectedVersion: version,
+    blockId: id,
+  }),
 ]);
 
 export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
@@ -134,9 +151,18 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
       "page_not_found",
       "stale_version",
       "unknown_block",
+      "cannot_delete_last_block",
       "change_already_staged",
       "handoff_staged",
     ]),
+  }),
+]);
+
+export const memoryWriteResultSchema = z.discriminatedUnion("accepted", [
+  z.strictObject({ accepted: z.literal(true) }),
+  z.strictObject({
+    accepted: z.literal(false),
+    code: z.enum(["inactive_run", "memory_already_staged", "memory_too_large", "handoff_staged"]),
   }),
 ]);
 
@@ -390,6 +416,7 @@ export type PageBlock = z.infer<typeof pageBlockSchema>;
 export type Page = z.infer<typeof pageSchema>;
 export type PageChange = z.infer<typeof pageChangeSchema>;
 export type PageWriteResult = z.infer<typeof pageWriteResultSchema>;
+export type MemoryWriteResult = z.infer<typeof memoryWriteResultSchema>;
 export type HandoffResult =
   | { accepted: true }
   | {
