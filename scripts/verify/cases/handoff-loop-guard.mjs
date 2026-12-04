@@ -104,7 +104,7 @@ export default async function verifyHandoffLoopGuard() {
       observed[3].system,
       "same peer system prompt must not vary by hop",
     );
-    assert(observed[0].system.includes("不要为了确认、汇报或演示再把任务交棒回上一位成员"));
+    assert(observed[0].system.includes("完成后直接答复，勿回踢"));
 
     // hop 0 keeps <request> and puts hop budget in user prompt.
     assert(observed[0].user.includes("<request>你试试怎么交接</request>"));
