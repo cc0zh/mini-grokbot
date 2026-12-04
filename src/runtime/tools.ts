@@ -20,6 +20,7 @@ export interface ToolContext {
 type ToolDefinition = Omit<AgentTool, "execute"> & {
   risk: ToolRisk;
   progressPhrase: string;
+  prepareArguments?: (args: unknown) => unknown;
   execute(context: ToolContext, args: unknown): ReturnType<AgentTool["execute"]>;
 };
 
@@ -56,6 +57,9 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "将当前任务交给同群另一位成员，建议在 handoffNote 中写明交给对方的具体任务与关注点。交棒成功后只需输出简短交接说明。",
     parameters: z.toJSONSchema(handoffToolArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return handoffToolArgs.parse(args);
+    },
     async execute(context: ToolContext, args: unknown) {
       await context.beforeToolExecution?.("handoff_to_bot");
       const { botId, handoffNote } = handoffToolArgs.parse(args);
@@ -89,10 +93,12 @@ export function toolRisk(toolName: string): ToolRisk {
 
 export function bindTools(ids: readonly ToolId[], context: ToolContext): AgentTool[] {
   return ids.map((id) => {
-    const { execute, progressPhrase: _, risk: _risk, ...declaration } = TOOL_REGISTRY[id];
+    const entry: ToolDefinition = TOOL_REGISTRY[id];
+    const { execute, progressPhrase: _, risk: _risk, prepareArguments, ...declaration } = entry;
     return {
       ...declaration,
       parameters: structuredClone(declaration.parameters),
+      ...(prepareArguments ? { prepareArguments } : {}),
       execute: (_id, args) => execute(context, args),
     };
   });

@@ -19,6 +19,7 @@ export interface ToolGatePolicy {
   blockWritesOnDelegatedHop?: boolean;
   delegatedWriteAllowlist?: readonly BotId[];
   maxWriteHop?: number;
+  dedupeSideEffects?: boolean;
   isTainted?: (input: {
     threadId: string;
     runId: string;
@@ -57,6 +58,7 @@ export type ToolGateDecision =
 export interface ToolGate {
   readonly trustLevel: TrustLevel;
   evaluate(toolName: string, risk: ToolRisk, args: unknown): ToolGateDecision;
+  recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void;
 }
 
 function stableJson(value: unknown): string {
@@ -77,6 +79,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
   const trustLevel: TrustLevel = context.hop === 0 ? "human" : "delegated";
   const seenKeys = new Set<string>();
   const policy = context.policy;
+  const dedupe = Boolean(policy?.dedupeSideEffects);
 
   const logDecision = (
     toolName: string,
@@ -149,15 +152,15 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         return deny(toolName, risk, "approval_required", idempotencyKey);
       }
 
-      if (risk !== "read") {
-        if (seenKeys.has(idempotencyKey)) {
-          return deny(toolName, risk, "duplicate_tool_call", idempotencyKey);
-        }
-        seenKeys.add(idempotencyKey);
+      if (dedupe && risk !== "read" && seenKeys.has(idempotencyKey)) {
+        return deny(toolName, risk, "duplicate_tool_call", idempotencyKey);
       }
 
       logDecision(toolName, risk, "allow");
       return { allowed: true, trustLevel, idempotencyKey };
+    },
+    recordSuccess(_toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+      if (dedupe && risk !== "read") seenKeys.add(idempotencyKey);
     },
   };
 }
@@ -170,7 +173,8 @@ export function wrapToolsWithGate(
   return tools.map((tool) => ({
     ...tool,
     async execute(toolCallId, args, signal, onUpdate) {
-      const decision = gate.evaluate(tool.name, riskOf(tool.name), args);
+      const risk = riskOf(tool.name);
+      const decision = gate.evaluate(tool.name, risk, args);
       if (!decision.allowed) {
         const payload = {
           accepted: false,
@@ -184,7 +188,12 @@ export function wrapToolsWithGate(
           isError: true,
         };
       }
-      return tool.execute(toolCallId, args, signal, onUpdate);
+      const result = await tool.execute(toolCallId, args, signal, onUpdate);
+      const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
+      if (!result.isError && accepted !== false) {
+        gate.recordSuccess(tool.name, risk, decision.idempotencyKey);
+      }
+      return result;
     },
   }));
 }

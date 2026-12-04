@@ -293,6 +293,7 @@ export class RunService {
       let botIds: BotOrder;
       let input: SubmittedRun["input"];
       let retryRunId: string | null = null;
+      let handoffNote: string | undefined;
       if ("retryRunId" in submission) {
         const prior = this.db
           .prepare("SELECT * FROM runs WHERE thread_id = ? AND id = ?")
@@ -307,6 +308,7 @@ export class RunService {
           return { status: 409, code: "bot_unavailable" };
         botIds = priorRun.botIds;
         retryRunId = priorRun.id;
+        handoffNote = priorRun.handoffNote;
         input = this.input(threadId, priorRun.inputMessageId);
       } else {
         const target = this.relay.resolveBotOrder(submission.text, members);
@@ -325,6 +327,7 @@ export class RunService {
         handoffChainId: runId,
         hop: 0,
         inputMessageId: input.id,
+        ...(handoffNote !== undefined ? { handoffNote } : {}),
         botIds,
         status: "running",
         activeBotId: null,
@@ -333,8 +336,8 @@ export class RunService {
       this.db
         .prepare(`
         INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
-          handoff_chain_id, hop, status, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, 0, 'running', ?)
+          handoff_chain_id, hop, handoff_note, status, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'running', ?)
       `)
         .run(
           threadId,
@@ -343,6 +346,7 @@ export class RunService {
           input.id,
           retryRunId,
           run.handoffChainId,
+          handoffNote !== undefined ? encodeText(handoffNote) : null,
           startedAt,
         );
       const insertBot = this.db.prepare(

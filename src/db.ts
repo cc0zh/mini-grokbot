@@ -49,7 +49,7 @@ const runsDefinition = `(
     FOREIGN KEY (thread_id, id, active_bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
     CHECK (retry_run_id <> id),
     CHECK (
-      (hop = 0 AND handoff_chain_id = id AND submission_id IS NOT NULL AND handoff_note IS NULL)
+      (hop = 0 AND handoff_chain_id = id AND submission_id IS NOT NULL AND (handoff_note IS NULL OR retry_run_id IS NOT NULL))
       OR (hop > 0 AND handoff_chain_id <> id AND submission_id IS NULL AND retry_run_id IS NULL)
     ),
     CHECK (

@@ -14,21 +14,67 @@ function lastToolResult(messages) {
 }
 
 export default async function verifyToolGateHopTrust() {
-  // 1) Hop trust degradation + duplicate idempotency key
+  // 1) Default (no policy) preserves main behavior: second write_page in same Run returns change_already_staged
+  await withT2Service(async (api) => {
+    let secondWriteResult;
+    await api.startRelay(
+      await createRelay({
+        mockScript() {
+          const createChange = { operation: "create", blocks: ["Default behavior v1"] };
+          return [
+            fauxAssistantMessage(fauxToolCall("write_page", { change: createChange })),
+            fauxAssistantMessage(fauxToolCall("write_page", { change: createChange })),
+            ({ messages }) => {
+              secondWriteResult = lastToolResult(messages);
+              return fauxAssistantMessage("默认行为保持一致。");
+            },
+          ];
+        },
+      }),
+    );
+
+    const s0 = await api.snapshot();
+    const { run } = await expectT2Json(
+      await api.submit({ submissionId: "gate-default-1", text: "@简报整理 测试默认行为" }),
+      202,
+    );
+    await finishT2Run(api, s0.eventCursor, run.id);
+    assert.equal(secondWriteResult?.isError, true);
+    assert.equal(secondWriteResult?.payload.code, "change_already_staged");
+  });
+
+  // 2) Hop trust degradation + opt-in dedupeSideEffects (failed call retries allowed; success call deduped)
   await withT2Service(async (api) => {
     const ids = { writer: "", delegated: "" };
+    let failedFirstTry;
+    let succeededRetry;
     let duplicateDenial;
     let delegatedDenial;
 
     await api.startRelay(
       await createRelay({
-        toolGatePolicy: { blockWritesOnDelegatedHop: true },
+        toolGatePolicy: { blockWritesOnDelegatedHop: true, dedupeSideEffects: true },
         mockScript(botId) {
           if (botId === ids.writer) {
+            const staleWrite = {
+              operation: "replace_block",
+              expectedVersion: 1,
+              blockId: "missing",
+              text: "Nope",
+            };
             const createChange = { operation: "create", blocks: ["Human hop v1"] };
             return [
-              fauxAssistantMessage(fauxToolCall("write_page", { change: createChange })),
-              // Identical duplicate side-effect call in the same Run must be blocked by idempotency key.
+              // First failed write_page must NOT poison idempotency cache; retrying same args is allowed.
+              fauxAssistantMessage(fauxToolCall("write_page", { change: staleWrite })),
+              ({ messages }) => {
+                failedFirstTry = lastToolResult(messages);
+                return fauxAssistantMessage(fauxToolCall("write_page", { change: staleWrite }));
+              },
+              ({ messages }) => {
+                succeededRetry = lastToolResult(messages);
+                return fauxAssistantMessage(fauxToolCall("write_page", { change: createChange }));
+              },
+              // Identical duplicate after a succeeded write_page is blocked by duplicate_tool_call.
               fauxAssistantMessage(fauxToolCall("write_page", { change: createChange })),
               ({ messages }) => {
                 duplicateDenial = lastToolResult(messages);
@@ -98,6 +144,12 @@ export default async function verifyToolGateHopTrust() {
       await stream.close();
     }
 
+    assert.equal(failedFirstTry?.payload.code, "page_not_found");
+    assert.equal(
+      succeededRetry?.payload.code,
+      "page_not_found",
+      "retrying a failed tool call with identical args is not blocked by dedupe",
+    );
     assert.equal(duplicateDenial?.isError, true);
     assert.equal(duplicateDenial?.payload.code, "duplicate_tool_call");
     assert.equal(delegatedDenial?.isError, true);
@@ -113,7 +165,7 @@ export default async function verifyToolGateHopTrust() {
     );
   });
 
-  // 2) Taint boundary + per-bot deny list
+  // 3) Taint boundary + per-bot deny list
   await withT2Service(async (api) => {
     const ids = { reviewer: "" };
     let taintDenial;

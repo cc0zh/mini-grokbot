@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { expectT2Json, withT2Service } from "../service.mjs";
+import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
 
 function textOf(message) {
   const content = message?.content;
@@ -10,12 +10,22 @@ function textOf(message) {
     : (content?.map((part) => part.text ?? "").join("") ?? "");
 }
 
+function lastToolResult(messages) {
+  const entry = messages.at(-1);
+  assert.equal(entry?.role, "toolResult");
+  return { isError: entry.isError, text: textOf(entry) };
+}
+
 export default async function verifyRoleSummaryAndHandoffNote() {
   await withT2Service(async (api) => {
     const ids = { lead: "", reviewer: "" };
     const handoffInstruction = "请重点核查并发锁与超时边界，不要重写前两段。";
     let leadSystemPrompt = "";
     let reviewerUserPrompt = "";
+    let reviewerRetryPrompt = "";
+    let numberTypeResult;
+    let nullTypeResult;
+    let reviewerTurns = 0;
 
     await api.startRelay(
       await createRelay({
@@ -30,6 +40,24 @@ export default async function verifyRoleSummaryAndHandoffNote() {
                 return fauxAssistantMessage(
                   fauxToolCall("handoff_to_bot", {
                     botId: ids.reviewer,
+                    handoffNote: 123,
+                  }),
+                );
+              },
+              ({ messages }) => {
+                numberTypeResult = lastToolResult(messages);
+                return fauxAssistantMessage(
+                  fauxToolCall("handoff_to_bot", {
+                    botId: ids.reviewer,
+                    handoffNote: null,
+                  }),
+                );
+              },
+              ({ messages }) => {
+                nullTypeResult = lastToolResult(messages);
+                return fauxAssistantMessage(
+                  fauxToolCall("handoff_to_bot", {
+                    botId: ids.reviewer,
                     handoffNote: handoffInstruction,
                   }),
                 );
@@ -37,13 +65,25 @@ export default async function verifyRoleSummaryAndHandoffNote() {
               fauxAssistantMessage("初稿已就绪，交由红队重点核查并发与超时边界。"),
             ];
           }
+          reviewerTurns += 1;
+          if (reviewerTurns === 1) {
+            return [
+              ({ messages }) => {
+                reviewerUserPrompt = messages
+                  .filter((message) => message.role === "user")
+                  .map(textOf)
+                  .join("\n");
+                return fauxAssistantMessage("   ");
+              },
+            ];
+          }
           return [
             ({ messages }) => {
-              reviewerUserPrompt = messages
+              reviewerRetryPrompt = messages
                 .filter((message) => message.role === "user")
                 .map(textOf)
                 .join("\n");
-              return fauxAssistantMessage("已按交接指令完成边界核查。");
+              return fauxAssistantMessage("重试后已按交接指令完成边界核查。");
             },
           ];
         },
@@ -110,18 +150,24 @@ export default async function verifyRoleSummaryAndHandoffNote() {
     );
 
     let nextRunFromEvent = null;
+    let failedRun = null;
     try {
       for (;;) {
         const frame = await stream.next();
         if (frame.event === "run.completed" && frame.data.nextRun) {
           nextRunFromEvent = frame.data.nextRun;
         }
-        if (frame.event === "run.completed" && frame.data.nextRun === null) break;
+        if (frame.event === "run.failed") {
+          failedRun = frame.data;
+          break;
+        }
       }
     } finally {
       await stream.close();
     }
 
+    assert.equal(numberTypeResult?.isError, true, "numeric handoffNote must be rejected");
+    assert.equal(nullTypeResult?.isError, true, "null handoffNote must be rejected");
     assert(
       leadSystemPrompt.includes("专挑架构漏洞与边界条件"),
       "peer directory exposes roleSummary to other bots",
@@ -134,6 +180,19 @@ export default async function verifyRoleSummaryAndHandoffNote() {
     assert(
       reviewerUserPrompt.startsWith(`<handoff_note>${handoffInstruction}</handoff_note>`),
       "receiving bot prompt places <handoff_note> at the top",
+    );
+    assert.equal(failedRun?.handoffNote, handoffInstruction);
+
+    const afterFail = await api.snapshot();
+    const { run: retried } = await expectT2Json(
+      await api.submit({ submissionId: "role-handoff-note-retry", retryRunId: failedRun.id }),
+      202,
+    );
+    assert.equal(retried.handoffNote, handoffInstruction, "retry Run preserves handoffNote");
+    await finishT2Run(api, afterFail.eventCursor, retried.id);
+    assert(
+      reviewerRetryPrompt.startsWith(`<handoff_note>${handoffInstruction}</handoff_note>`),
+      "retried child run still receives <handoff_note> at the top",
     );
   });
 }
