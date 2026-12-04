@@ -239,18 +239,22 @@ export function BriefingPage({
   page,
   groupName,
   changedBlockIds,
+  deletedBlockCount,
   onClose,
 }: {
   page: Page | null;
   groupName?: string | undefined;
   changedBlockIds?: readonly string[] | undefined;
+  deletedBlockCount?: number | undefined;
   onClose: () => void;
 }) {
   const title = groupName ? `${groupName} · 简报` : "本周简报";
   const revision = page ? `${page.id}:${page.version}` : "";
   const [dismissed, setDismissed] = useState("");
   const close = useRef<HTMLButtonElement>(null);
-  const changed = new Set(revision === dismissed ? undefined : changedBlockIds);
+  const activeRevision = revision !== dismissed;
+  const changed = new Set(activeRevision ? changedBlockIds : undefined);
+  const deletedCount = activeRevision ? (deletedBlockCount ?? 0) : 0;
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-hidden bg-card text-foreground">
       <header className="relative flex h-14 shrink-0 items-center justify-center px-[100px]">
@@ -291,9 +295,15 @@ export function BriefingPage({
                 "接力结束后，成果会留在这一页。"
               )}
             </p>
-            {changed.size ? (
+            {changed.size || deletedCount ? (
               <div className="flex flex-wrap items-center gap-x-2 text-body-sm text-muted-foreground">
-                <span>已高亮本次改动（{changed.size} 处）</span>
+                <span>
+                  {changed.size && deletedCount
+                    ? `已高亮本次改动（${changed.size} 处），删除了 ${deletedCount} 块`
+                    : changed.size
+                      ? `已高亮本次改动（${changed.size} 处）`
+                      : `本次删除了 ${deletedCount} 块`}
+                </span>
                 <button
                   type="button"
                   className="min-h-11 rounded-lg px-2 text-foreground underline underline-offset-4 hover:bg-accent"
@@ -302,7 +312,7 @@ export function BriefingPage({
                     setDismissed(revision);
                   }}
                 >
-                  清除高亮
+                  {changed.size ? "清除高亮" : "清除提示"}
                 </button>
               </div>
             ) : null}

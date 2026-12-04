@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRelay } from "../../../dist/runtime/relay.js";
 import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
@@ -178,6 +179,57 @@ export default async function verifyBotMemory() {
       promptsSeen[3].includes("<memory>最新偏好：只保留关键结论。</memory>"),
       "failed run must not alter committed memory",
     );
+
+    // Deleting a bot must purge its plaintext memory row from bot_memories
+    const tempBot = await expectT2Json(
+      await api.request("/api/v1/bots", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "临时参谋", color: "purple", instructions: "" }),
+      }),
+      201,
+    );
+    const tempGroup = await expectT2Json(
+      await api.request("/api/v1/groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "临时群", botIds: [tempBot.id] }),
+      }),
+      201,
+    );
+    mode = "write-v1";
+    await expectT2Json(
+      await api.request(`/api/v1/threads/${tempGroup.id}/runs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ submissionId: "mem-temp-1", text: "记住机密偏好" }),
+      }),
+      202,
+    );
+    for (let i = 0; i < 40; i++) {
+      const snap = await expectT2Json(await api.request(`/api/v1/threads/${tempGroup.id}`), 200);
+      if (snap.latestRun?.status !== "running") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const dbBeforeDelete = new DatabaseSync(api.dbPath, { readOnly: true });
+    try {
+      const row = dbBeforeDelete
+        .prepare("SELECT content FROM bot_memories WHERE bot_id = ?")
+        .get(tempBot.id);
+      assert.equal(row?.content, "偏好：输出保持三段式结构。");
+    } finally {
+      dbBeforeDelete.close();
+    }
+    await expectT2Json(await api.request(`/api/v1/bots/${tempBot.id}`, { method: "DELETE" }), 200);
+    const dbAfterDelete = new DatabaseSync(api.dbPath, { readOnly: true });
+    try {
+      const row = dbAfterDelete
+        .prepare("SELECT content FROM bot_memories WHERE bot_id = ?")
+        .get(tempBot.id);
+      assert.equal(row, undefined, "soft-deleting bot must clear its bot_memories row");
+    } finally {
+      dbAfterDelete.close();
+    }
   });
 
   // 2) Tool-gate enforcement on write_memory (taint + delegated hop)

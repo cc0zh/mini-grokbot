@@ -403,6 +403,7 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
             page={snapshot?.page ?? null}
             groupName={groupPageName}
             changedBlockIds={pageResult?.changedBlockIds}
+            deletedBlockCount={pageResult?.deletedBlockCount}
             onClose={() => dialog.current?.close()}
           />
         </dialog>

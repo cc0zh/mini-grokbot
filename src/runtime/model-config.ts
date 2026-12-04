@@ -5,7 +5,7 @@ const optionalTokenCount = z
   .unknown()
   .transform((value) => positiveTokenCount.safeParse(value).data)
   .optional();
-const DEFAULT_MAX_TOKENS = 32_768;
+const DEFAULT_MAX_TOKENS = 4_096;
 
 export const modelListSchema = z.object({
   data: z.array(
@@ -66,5 +66,13 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
 
   const baseUrl = url.href;
   const maxTokens = explicitMaxTokens ?? DEFAULT_MAX_TOKENS;
-  return { mode, baseUrl, apiKey, modelId, contextWindow: explicitWindow, maxTokens } as const;
+  return {
+    mode,
+    baseUrl,
+    apiKey,
+    modelId,
+    contextWindow: explicitWindow,
+    explicitMaxTokens,
+    maxTokens,
+  } as const;
 }

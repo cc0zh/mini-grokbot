@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRelay } from "../../../dist/runtime/relay.js";
 import { startChild, stopChild } from "../server-process.mjs";
 import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
@@ -59,6 +59,95 @@ export default async function verifyContextWindowTrim() {
     assert(latestPrompt.includes("第6轮输入"), "current request must always be preserved");
     assert(latestPrompt.includes("第5轮回复"), "most recent history must be preserved");
     assert(!latestPrompt.includes("第1轮输入"), "oldest input must be trimmed out");
+  });
+
+  // 1b) Pending steer messages must be reserved in context budget (no premature context_overflow)
+  await withT2Service(async (api) => {
+    const hop1Messages = [];
+    const baseRelay = await createRelay({
+      env: { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: "6400" },
+      mockScript: (botId) => {
+        if (botId === "chief-of-staff") {
+          return [
+            fauxAssistantMessage(
+              fauxToolCall("handoff_to_bot", {
+                botId: "briefing-analyst",
+                handoffNote: "继续整理长上下文",
+              }),
+            ),
+            fauxAssistantMessage(`统筹已交棒：${"历史记录".repeat(120)}`),
+          ];
+        }
+        return [
+          ({ messages }) => {
+            hop1Messages.push(...messages);
+            return fauxAssistantMessage("简报整理已吸收插话并完成。");
+          },
+        ];
+      },
+    });
+    const largeSteer = `紧急插话纠偏：${"关键约束".repeat(160)}`;
+    await api.startRelay({
+      resolveBotOrder: baseRelay.resolveBotOrder,
+      execute(input) {
+        if (input.run.hop === 1) {
+          return baseRelay.execute({
+            ...input,
+            pendingSteers: [{ id: "pending-steer-budget", text: largeSteer }],
+          });
+        }
+        return baseRelay.execute(input);
+      },
+    });
+
+    // Seed several rounds of history so hop 1 would fill the window without steer reservation
+    for (let i = 1; i <= 3; i++) {
+      const s = await api.snapshot();
+      const { run } = await expectT2Json(
+        await api.submit({
+          submissionId: `seed-steer-${i}`,
+          text: `@简报整理 历史第${i}轮：${"背景资料".repeat(120)}`,
+        }),
+        202,
+      );
+      await finishT2Run(api, s.eventCursor, run.id);
+    }
+
+    const beforeChain = await api.snapshot();
+    const stream = await api.openEvents(beforeChain.eventCursor);
+    await expectT2Json(
+      await api.submit({
+        submissionId: "steer-budget-chain",
+        text: "@统筹 发起交棒链并测试插话预算",
+      }),
+      202,
+    );
+
+    let terminalEvent;
+    try {
+      for (;;) {
+        const frame = await stream.next();
+        if (frame.event === "run.failed") {
+          terminalEvent = frame;
+          break;
+        }
+        if (frame.event === "run.completed" && frame.data.nextRun === null) {
+          terminalEvent = frame;
+          break;
+        }
+      }
+    } finally {
+      await stream.close();
+    }
+    assert.equal(
+      terminalEvent?.event,
+      "run.completed",
+      `hop with pendingSteers must not fail with context_overflow: ${JSON.stringify(terminalEvent)}`,
+    );
+    assert(
+      hop1Messages.some((m) => JSON.stringify(m.content).includes("紧急插话纠偏")),
+      "hop 1 must receive the pendingSteer within budget",
+    );
   });
 
   // 2) OPENAI_MAX_TOKENS overrides default 4,096 cap for non-deepseek-flash models

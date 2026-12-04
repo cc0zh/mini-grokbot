@@ -27,6 +27,7 @@ export class ModelOutputTruncatedError extends ModelError {}
 export class ContextOverflowError extends Error {}
 const OUTPUT_RESERVE_TOKENS = 4_096;
 const DEFAULT_CONTEXT_WINDOW = 273_000;
+const DISCOVERED_MAX_TOKENS_CAP = 32_768;
 export type HistoryMessage = UserMessage | Pick<BotMessage, "author" | "botId" | "text">;
 type BotTemplate = Pick<Bot, "id" | "name" | "roleSummary" | "instructions">;
 
@@ -101,6 +102,10 @@ function buildBudgetedPrompt(
         role: "user",
         content: `${handoffSection}${memorySection}<history>\n<omitted count="999" />\n</history>\n${pageSection}\n${requestSection}`,
       },
+      ...(pendingSteers ?? []).map((entry) => ({
+        role: "user",
+        content: steerMessage(entry.text).content,
+      })),
     ]),
   );
   const historyBudget = contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - 64;
@@ -167,7 +172,7 @@ export async function createPiTurn(
   let liveModel: Model<Api> | undefined;
   let prepareLiveModel: (() => Promise<Model<Api>>) | undefined;
   if (config.mode === "live") {
-    const { baseUrl, apiKey, modelId, contextWindow, maxTokens } = config;
+    const { baseUrl, apiKey, modelId, contextWindow, explicitMaxTokens, maxTokens } = config;
     const provider = "openai-compatible";
     const baseLiveModel: Model<Api> = {
       id: modelId,
@@ -210,11 +215,17 @@ export async function createPiTurn(
         const [match, duplicate] = list.data.data.filter(({ id }) => id === modelId);
         if (!match || duplicate) return [];
         const { context_window, max_output_tokens } = match;
+        const resolvedMaxTokens =
+          explicitMaxTokens !== undefined
+            ? Math.min(explicitMaxTokens, max_output_tokens ?? explicitMaxTokens)
+            : max_output_tokens !== undefined
+              ? Math.min(DISCOVERED_MAX_TOKENS_CAP, max_output_tokens)
+              : maxTokens;
         return [
           {
             ...baseLiveModel,
             contextWindow: contextWindow ?? context_window ?? DEFAULT_CONTEXT_WINDOW,
-            maxTokens: Math.min(maxTokens, max_output_tokens ?? maxTokens),
+            maxTokens: resolvedMaxTokens,
           },
         ];
       },

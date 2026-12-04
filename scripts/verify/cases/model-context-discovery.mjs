@@ -124,17 +124,23 @@ export default async function verifyModelContextDiscovery() {
 
     assert.deepEqual(
       caps,
-      [32_768, 32_768, 32_768, 32_768, 32_768],
-      "all models share the unified 32,768 default cap unless clamped",
+      [32_768, 32_768, 4_096, 32_768, 4_096],
+      "discovered max_output_tokens caps at 32,768 while missing metadata stays at 4,096",
     );
     model = "any-reasoning-model";
     const variants = [
-      { label: "model-default", metadata: { context_window: 128_000 }, expected: 32_768 },
+      { label: "model-default", metadata: { context_window: 128_000 }, expected: 4_096 },
+      {
+        label: "model-explicit-max",
+        metadata: { context_window: 128_000 },
+        explicitMaxTokens: "32768",
+        expected: 32_768,
+      },
       { label: "model-capped", metadata: { max_output_tokens: 12_345 }, expected: 12_345 },
       {
         label: "model-malformed",
         metadata: { context_window: 128_000, max_output_tokens: 12.5 },
-        expected: 32_768,
+        expected: 4_096,
       },
       {
         label: "model-explicit",
@@ -154,7 +160,15 @@ export default async function verifyModelContextDiscovery() {
         failure: "context_overflow",
       },
     ];
-    for (const { label, metadata, explicitWindow, text, expected, failure } of variants) {
+    for (const {
+      label,
+      metadata,
+      explicitWindow,
+      explicitMaxTokens,
+      text,
+      expected,
+      failure,
+    } of variants) {
       modelsPayload = {
         data: [
           { id: "not-the-model", max_output_tokens: 1 },
@@ -167,6 +181,7 @@ export default async function verifyModelContextDiscovery() {
         ...env,
         OPENAI_MODEL: model,
         OPENAI_CONTEXT_WINDOW: explicitWindow,
+        OPENAI_MAX_TOKENS: explicitMaxTokens,
       });
       await runExpecting(running.origin, token, text ?? "@统筹 你好", failure ?? "completed");
       assert.deepEqual(

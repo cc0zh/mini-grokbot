@@ -63,6 +63,7 @@ export default async function verifyOutputTruncation() {
       OPENAI_MODEL: model,
       OPENAI_API_KEY: apiKey,
       OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}/compatible`,
+      OPENAI_MAX_TOKENS: String(cap),
     });
     const request = (path, init) =>
       fetch(`${running.origin}${path}`, {

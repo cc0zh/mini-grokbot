@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { changedPageBlocks } from "../../../dist/web/page-changes.js";
+import { changedPageBlocks, deletedPageBlockCount } from "../../../dist/web/page-changes.js";
 import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
 
 function lastToolResult(messages) {
@@ -102,6 +102,9 @@ export default async function verifyPageBlockOps() {
       v4.blocks.map((b) => b.text),
       ["区块 A", "区块 B", "区块 C"],
     );
+    assert.deepEqual(changedPageBlocks(v3, v4), [], "delete does not highlight remaining blocks");
+    assert.equal(deletedPageBlockCount(v3, v4), 1, "delete_block reports 1 deleted block");
+    assert.equal(deletedPageBlockCount(v1, v2), 0, "insert_block reports 0 deleted blocks");
 
     // 5) Reject stale version and unknown block
     const stale = await runPageOp("op-stale", {
