@@ -155,4 +155,59 @@ export default async function verifyBotConfigAndMemoryApi() {
     await finishT2Run(api, s0.eventCursor, presetRun.id);
     assert.deepEqual(advertised[2], ["write_memory", "handoff_to_bot"]);
   });
+
+  // 4) In-flight Run blocks concurrent PUT /api/v1/bots/:botId/memory with 409 bot_busy
+  await withT2Service(async (api) => {
+    const toolEntered = Promise.withResolvers();
+    const releaseTool = Promise.withResolvers();
+
+    await api.startRelay(
+      await createRelay({
+        async beforeToolExecution(toolName) {
+          if (toolName === "write_memory") {
+            toolEntered.resolve();
+            await releaseTool.promise;
+          }
+        },
+        mockScript: () => [
+          fauxAssistantMessage(fauxToolCall("write_memory", { content: "运行中 Bot 写入的记忆" })),
+          fauxAssistantMessage("已写入记忆。"),
+        ],
+      }),
+    );
+
+    const before = await api.snapshot();
+    const { run } = await expectT2Json(
+      await api.submit({ submissionId: "mem-busy-1", text: "@统筹 写入记忆" }),
+      202,
+    );
+    await toolEntered.promise;
+    await expectT2Json(
+      await api.request("/api/v1/bots/chief-of-staff/memory", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "并发人工覆写应被拒" }),
+      }),
+      409,
+      "bot_busy",
+    );
+    releaseTool.resolve();
+    await finishT2Run(api, before.eventCursor, run.id);
+
+    const afterRun = await expectT2Json(
+      await api.request("/api/v1/bots/chief-of-staff/memory"),
+      200,
+    );
+    assert.equal(afterRun.content, "运行中 Bot 写入的记忆");
+
+    const manualAfter = await expectT2Json(
+      await api.request("/api/v1/bots/chief-of-staff/memory", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "结束后人工修改成功" }),
+      }),
+      200,
+    );
+    assert.equal(manualAfter.content, "结束后人工修改成功");
+  });
 }

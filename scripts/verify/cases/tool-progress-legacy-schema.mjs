@@ -259,6 +259,17 @@ async function verifyLegacyVersion(version) {
         after.bots.rows.every((row) => row.role_summary === ""),
         "migrated bots default role_summary to empty string",
       );
+      const migratedToolsByBot = Object.fromEntries(
+        after.bots.rows.map((row) => [row.id, JSON.parse(String(row.allowed_tools))]),
+      );
+      assert.deepEqual(
+        migratedToolsByBot,
+        {
+          "briefing-analyst": ["write_page", "write_memory", "handoff_to_bot"],
+          "chief-of-staff": ["write_memory", "handoff_to_bot"],
+        },
+        "migrated bots backfill preset allowed_tools accurately",
+      );
       assert.deepEqual(
         after.runs.rows.map(
           ({ handoff_chain_id: _, hop: _hop, handoff_note: _note, ...row }) => row,

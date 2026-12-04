@@ -11,6 +11,7 @@ import {
   runStatusSchema,
   type SseEventName,
 } from "./contracts.js";
+import { PRESETS } from "./presets.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
 const colors = sqlEnum(botColorSchema.options);
@@ -28,7 +29,15 @@ const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
 const schemaVersion = 10;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
-const chiefAllowedToolsJson = JSON.stringify(["write_memory", "handoff_to_bot"]);
+
+function backfillPresetAllowedTools(db: DatabaseSync): void {
+  const update = db.prepare("UPDATE bots SET allowed_tools = ? WHERE id = ?");
+  for (const preset of PRESETS) {
+    for (const bot of preset.bots) {
+      update.run(JSON.stringify(bot.allowedTools), bot.id);
+    }
+  }
+}
 
 const runsDefinition = `(
     thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -202,7 +211,6 @@ export function openDatabase(path: string): DatabaseSync {
         ALTER TABLE bots ADD COLUMN allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
           json_type(allowed_tools) = 'array'
         );
-        UPDATE bots SET allowed_tools = '${chiefAllowedToolsJson}' WHERE id = 'chief-of-staff';
         CREATE TABLE runs_v8 ${runsDefinition};
         INSERT INTO runs_v8 (rowid, thread_id, id, submission_id, input_message_id,
           retry_run_id, handoff_chain_id, hop, handoff_note, active_bot_id, status, started_at, ended_at, failure_code)
@@ -211,13 +219,14 @@ export function openDatabase(path: string): DatabaseSync {
         DROP TABLE runs;
         ALTER TABLE runs_v8 RENAME TO runs;
       `);
+      backfillPresetAllowedTools(db);
     } else if (version === 8 || version === 9) {
       db.exec(`
         ALTER TABLE bots ADD COLUMN allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
           json_type(allowed_tools) = 'array'
         );
-        UPDATE bots SET allowed_tools = '${chiefAllowedToolsJson}' WHERE id = 'chief-of-staff';
       `);
+      backfillPresetAllowedTools(db);
     } else if (
       version !== schemaVersion &&
       (version !== 0 ||

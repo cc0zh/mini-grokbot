@@ -288,7 +288,12 @@ export const httpEndpoints = {
       params: botParams,
       body: z.strictObject({ content: botMemorySchema }),
     },
-    json: { 200: botMemoryResponseSchema, ...mutationErrors, ...botNotFound },
+    json: {
+      200: botMemoryResponseSchema,
+      ...mutationErrors,
+      ...botNotFound,
+      409: apiError("bot_busy"),
+    },
   },
   updateBot: {
     method: "PATCH",

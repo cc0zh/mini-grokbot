@@ -112,6 +112,9 @@ export class BotGroups {
       if (!this.db.prepare("SELECT 1 FROM bots WHERE id = ? AND deleted_at IS NULL").get(id)) {
         return { status: 404, code: "bot_not_found" } as const;
       }
+      if (this.candidateIsRunning(id)) {
+        return { status: 409, code: "bot_busy" } as const;
+      }
       if (!content) {
         this.db.prepare("DELETE FROM bot_memories WHERE bot_id = ?").run(id);
         return {

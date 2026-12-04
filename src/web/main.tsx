@@ -431,7 +431,8 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
                 const targetBot = overlay.bot;
                 return {
                   loadMemory: () => api.getBotMemory(targetBot.id),
-                  saveMemory: (content: string) => api.updateBotMemory(targetBot.id, content),
+                  saveMemory: (content: string) =>
+                    save(() => api.updateBotMemory(targetBot.id, content)),
                   onDelete: async () => {
                     await save(() => api.deleteBot(targetBot.id));
                   },

@@ -384,13 +384,17 @@ export function BotDialog({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const hint = useId();
   const radioName = useId();
+  const botId = bot?.id;
+  const loadMemoryRef = useRef(loadMemory);
+  loadMemoryRef.current = loadMemory;
 
   useEffect(() => {
-    if (!bot || !loadMemory) return;
+    const loader = loadMemoryRef.current;
+    if (!botId || !loader) return;
     let active = true;
     setMemoryLoaded(false);
     setMemoryError("");
-    void loadMemory()
+    void loader()
       .then((res) => {
         if (!active) return;
         setInitialMemory(res.content);
@@ -404,7 +408,7 @@ export function BotDialog({
     return () => {
       active = false;
     };
-  }, [bot, loadMemory]);
+  }, [botId]);
 
   const validName = botNameSchema.safeParse(name).success;
   const memoryBytes = utf8ByteLength(memoryContent);
@@ -434,11 +438,10 @@ export function BotDialog({
       valid={httpEndpoints.createBot.request.body.safeParse(value).success && validMemory}
       submitLabel={bot ? "保存更改" : "创建 Bot"}
       onSubmit={async () => {
-        const saved = await onSave(value);
         if (bot && saveMemory && memoryLoaded && memoryContent !== initialMemory) {
           await saveMemory(memoryContent);
         }
-        return saved;
+        return onSave(value);
       }}
       onClose={onClose}
       onSuccess={bot ? onClose : (onCreated ?? onClose)}
