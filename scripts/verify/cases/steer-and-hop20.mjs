@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { MAX_HANDOFF_HOPS } from "../../../dist/contracts.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
 import { ThreadEvents } from "../../../dist/service/events.js";
 import { createApi } from "../../../dist/web/api.js";
@@ -32,16 +33,17 @@ async function waitUntil(check, message, timeoutMs = 8_000) {
 }
 
 export default async function verifySteerAndHop20() {
-  // 1. 20-hop chain (hop=0..20, 21 Runs) started without @ + write_page at hop=20 + hop_limit_reached.
+  // 1. Max-hop chain (hop=0..MAX_HANDOFF_HOPS) started without @ + write_page at final hop + hop_limit_reached.
   await withT2Service(async (api) => {
-    let seenHop20Result;
+    let seenFinalHopResult;
     const hopTurns = [];
+    let ringBots = [analyst, chief];
     const relay = await createRelay({
       mockScript(botId) {
         const hop = hopTurns.length;
         hopTurns.push({ hop, botId });
-        const peer = botId === analyst ? chief : analyst;
-        if (hop < 20) {
+        const peer = ringBots[(ringBots.indexOf(botId) + 1) % ringBots.length];
+        if (hop < MAX_HANDOFF_HOPS) {
           return [
             fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: peer })),
             fauxAssistantMessage(`第 ${hop} 跳交接给 ${peer}`),
@@ -51,27 +53,42 @@ export default async function verifySteerAndHop20() {
           fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: peer })),
           ({ messages }) => {
             const toolResult = messages.findLast((msg) => msg.role === "toolResult");
-            seenHop20Result = messageText(toolResult);
+            seenFinalHopResult = messageText(toolResult);
             return fauxAssistantMessage(
               fauxToolCall("write_page", {
-                change: { operation: "create", blocks: ["第 20 跳落盘简报"] },
+                change: { operation: "create", blocks: [`第 ${MAX_HANDOFF_HOPS} 跳落盘简报`] },
               }),
             );
           },
-          fauxAssistantMessage("已达 20 跳上限，第 20 跳就地写入 Page 并收尾。"),
+          fauxAssistantMessage(`已达 ${MAX_HANDOFF_HOPS} 跳上限，就地写入 Page 并收尾。`),
         ];
       },
     });
     await api.startRelay(relay);
+    const extra1 = await expectT2Json(
+      await api.request(
+        "/api/v1/bots",
+        json("POST", { name: "复核", color: "green", instructions: "" }),
+      ),
+      201,
+    );
+    const extra2 = await expectT2Json(
+      await api.request(
+        "/api/v1/bots",
+        json("POST", { name: "终审", color: "orange", instructions: "" }),
+      ),
+      201,
+    );
+    ringBots = [analyst, chief, extra1.id, extra2.id];
     // Reorder so briefing-analyst is first, then start with plain text (no @).
     await expectT2Json(
-      await api.request("/api/v1/groups/default", json("PATCH", { botIds: [analyst, chief] })),
+      await api.request("/api/v1/groups/default", json("PATCH", { botIds: ringBots })),
       200,
     );
     const before = await api.snapshot();
     const stream = await api.openEvents(before.eventCursor);
     const { run: root } = await expectT2Json(
-      await api.submit({ submissionId: "hop20-autostart", text: "无需点名直接起链到第20跳" }),
+      await api.submit({ submissionId: "hop-cap-autostart", text: "无需点名直接起链到最大跳数" }),
       202,
     );
     assert.deepEqual(root.botIds, [analyst], "no-@ starts with group's first member");
@@ -91,29 +108,32 @@ export default async function verifySteerAndHop20() {
       await stream.close();
     }
 
-    assert.equal(completed.length, 21, "hop=0..20 produces 21 completed Runs");
+    const expectedRuns = MAX_HANDOFF_HOPS + 1;
+    assert.equal(completed.length, expectedRuns, "hop=0..MAX_HANDOFF_HOPS produces expected Runs");
     assert.deepEqual(
       completed.map(({ run }) => run.hop),
-      Array.from({ length: 21 }, (_, hop) => hop),
+      Array.from({ length: expectedRuns }, (_, hop) => hop),
     );
-    assert(seenHop20Result?.includes("hop_limit_reached"), "hop=20 sees hop_limit_reached");
+    assert(seenFinalHopResult?.includes("hop_limit_reached"), "final hop sees hop_limit_reached");
     const after = await api.snapshot();
-    assert.equal(after.latestRun.hop, 20);
+    assert.equal(after.latestRun.hop, MAX_HANDOFF_HOPS);
     assert.equal(after.latestRun.status, "completed");
-    assert.equal(after.page?.blocks[0]?.text, "第 20 跳落盘简报");
-    assert.equal(after.page?.updatedByRunId, completed[20].run.id);
+    assert.equal(after.page?.blocks[0]?.text, `第 ${MAX_HANDOFF_HOPS} 跳落盘简报`);
+    assert.equal(after.page?.updatedByRunId, completed[MAX_HANDOFF_HOPS].run.id);
 
     const db = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
       const count = db
         .prepare("SELECT COUNT(*) AS count FROM runs WHERE handoff_chain_id = ?")
         .get(root.id).count;
-      assert.equal(count, 21);
+      assert.equal(count, expectedRuns);
       assert.equal(db.prepare("PRAGMA foreign_key_check").get(), undefined);
     } finally {
       db.close();
     }
-    console.log("steer-hop20 [1/4]: no-@ autostart + 21 Runs (hop=0..20) + hop=20 write_page");
+    console.log(
+      `steer-hop20 [1/4]: no-@ autostart + ${expectedRuns} Runs (hop=0..${MAX_HANDOFF_HOPS}) + final-hop write_page`,
+    );
   });
 
   // 2. Steer at tool boundary (escapePromptData + Pi Agent.steer) + idempotency + 409 checks.

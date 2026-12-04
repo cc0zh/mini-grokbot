@@ -2,7 +2,8 @@ import { z } from "zod";
 
 export const RUN_TIMEOUT_MS = 90_000;
 export const CHAIN_TIMEOUT_MS = 360_000;
-export const MAX_HANDOFF_HOPS = 20;
+export const MAX_HANDOFF_HOPS = 6;
+export const MAX_BOT_TURNS_PER_CHAIN = 2;
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -461,7 +462,8 @@ export type HandoffResult =
         | "self_handoff"
         | "bot_not_in_thread"
         | "handoff_already_staged"
-        | "hop_limit_reached";
+        | "hop_limit_reached"
+        | "bot_turn_limit_reached";
     };
 export type Workspace = z.infer<typeof workspaceSchema>;
 export type ThreadSnapshot = z.infer<typeof threadSnapshotSchema>;

@@ -10,6 +10,7 @@ import {
   DEFAULT_BOT_TOOLS,
   type FailedRun,
   MAX_BOT_MEMORY_BYTES,
+  MAX_BOT_TURNS_PER_CHAIN,
   MAX_HANDOFF_HOPS,
   type Message,
   mentionErrorSchema,
@@ -655,6 +656,12 @@ export class RunService {
           return { accepted: false, code: "bot_not_in_thread" };
         if (active.effects.hasHandoff()) return { accepted: false, code: "handoff_already_staged" };
         if (run.hop >= MAX_HANDOFF_HOPS) return { accepted: false, code: "hop_limit_reached" };
+        if (
+          this.chainBotTurnCount(threadId, run.handoffChainId, targetBotId) >=
+          MAX_BOT_TURNS_PER_CHAIN
+        ) {
+          return { accepted: false, code: "bot_turn_limit_reached" };
+        }
         active.effects.stageHandoff(targetBotId, handoffNote);
         return { accepted: true };
       },
@@ -789,7 +796,8 @@ export class RunService {
           !bot ||
           !active.roster.memberIds.includes(bot.id) ||
           bot.id === botId ||
-          run.hop >= MAX_HANDOFF_HOPS
+          run.hop >= MAX_HANDOFF_HOPS ||
+          this.chainBotTurnCount(threadId, run.handoffChainId, bot.id) >= MAX_BOT_TURNS_PER_CHAIN
         )
           throw new Error("Staged handoff is no longer valid");
         nextRun = {
@@ -842,6 +850,18 @@ export class RunService {
       );
     }
     return result.frames.at(-1) ?? null;
+  }
+
+  private chainBotTurnCount(threadId: string, handoffChainId: string, botId: BotId): number {
+    const row = this.db
+      .prepare(`
+        SELECT COUNT(*) AS count
+        FROM runs r
+        JOIN run_bots rb ON rb.thread_id = r.thread_id AND rb.run_id = r.id
+        WHERE r.thread_id = ? AND r.handoff_chain_id = ? AND rb.bot_id = ?
+      `)
+      .get(threadId, handoffChainId, botId);
+    return Number(row?.count ?? 0);
   }
 
   private readBotMemory(botId: BotId): string {

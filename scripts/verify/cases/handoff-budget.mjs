@@ -4,7 +4,11 @@ import { ThreadEvents } from "../../../dist/service/events.js";
 import { expectT2Json, waitForT2Fixture, withT2Service } from "../service.mjs";
 import { withWatchdogClock } from "../watchdog-clock.mjs";
 
-const bots = ["chief-of-staff", "briefing-analyst"];
+const json = (method, body) => ({
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
 
 async function verifyBudget(expireAfterCommit) {
   await withT2Service(
@@ -14,6 +18,7 @@ async function verifyBudget(expireAfterCommit) {
         release: Promise.withResolvers(),
       }));
       const invokedHops = [];
+      let ringBots = ["chief-of-staff", "briefing-analyst"];
       await api.startRelay({
         resolveBotOrder,
         async execute({ run, startBot, signal }) {
@@ -22,13 +27,33 @@ async function verifyBudget(expireAfterCommit) {
           const turn = startBot(bot);
           hops[run.hop].started.resolve(turn);
           await waitForT2Fixture(hops[run.hop].release.promise, signal);
-          assert.deepEqual(turn.handoffToBot(bots.find((candidate) => candidate !== bot)), {
+          const nextBot = ringBots[(ringBots.indexOf(bot) + 1) % ringBots.length];
+          assert.deepEqual(turn.handoffToBot(nextBot), {
             accepted: true,
           });
           turn.appendText(`交接说明 ${run.hop}`);
           turn.commitMessage();
         },
       });
+      const extra1 = await expectT2Json(
+        await api.request(
+          "/api/v1/bots",
+          json("POST", { name: "复核", color: "green", instructions: "" }),
+        ),
+        201,
+      );
+      const extra2 = await expectT2Json(
+        await api.request(
+          "/api/v1/bots",
+          json("POST", { name: "终审", color: "orange", instructions: "" }),
+        ),
+        201,
+      );
+      ringBots = ["chief-of-staff", "briefing-analyst", extra1.id, extra2.id];
+      await expectT2Json(
+        await api.request("/api/v1/groups/default", json("PATCH", { botIds: ringBots })),
+        200,
+      );
       await withWatchdogClock(async (at) => {
         const { run } = await expectT2Json(
           await api.submit({ submissionId: "chain-budget", text: "先看一下：@统筹" }),
@@ -83,7 +108,7 @@ async function verifyBudget(expireAfterCommit) {
           return;
         }
         at(360_000, false);
-        assert.deepEqual(last.handoffToBot(bots[1]), { accepted: false, code: "inactive_run" });
+        assert.deepEqual(last.handoffToBot(ringBots[1]), { accepted: false, code: "inactive_run" });
         const after = await api.snapshot();
         assert.equal(after.latestRun.reason, "timeout");
         assert.equal(after.eventCursor, before.eventCursor + 1);
