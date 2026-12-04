@@ -4,7 +4,6 @@ import { resolveBotOrder } from "./mentions.js";
 import {
   ContextOverflowError,
   createPiTurn,
-  type HistoryMessage,
   type MockScript,
   ModelConfigError,
   ModelError,
@@ -43,43 +42,41 @@ export async function createRelay({
           (message) => message.author === "user" && message.id === run.inputMessageId,
         );
         if (input?.author !== "user") throw new Error("Run input missing from committed history");
-        const history: HistoryMessage[] = [...messages];
         const botsById = new Map(bots.map((bot) => [bot.id, bot]));
-        for (const botId of run.botIds) {
-          signal.throwIfAborted();
-          const bot = botsById.get(botId);
-          if (!bot) throw new Error("Run contains an unknown Bot");
-          const turn = startBot(botId);
-          signal.throwIfAborted();
-          signal.addEventListener("abort", abort, { once: true });
-          const text = await Promise.race([
-            stopped,
-            modelTurn({
-              runId: run.id,
-              threadId,
-              bot,
-              botsById,
-              memberIds,
-              messages: history,
-              input,
-              page,
-              signal,
-              onThinking: () => turn.noteThinking(),
-              onText: (delta) => turn.appendText(delta),
-              onToolStarted: (toolCallId, toolName, phrase) =>
-                turn.toolStarted(toolCallId, toolName, phrase),
-              onToolFinished: (toolCallId, toolName, durationMs, success) =>
-                turn.toolFinished(toolCallId, toolName, durationMs, success),
-              ...(beforeToolExecution ? { beforeToolExecution } : {}),
-              writePage: (change) => turn.writePage(change),
-            }),
-          ]);
-          signal.removeEventListener("abort", abort);
-          signal.throwIfAborted();
-          turn.commitMessage();
-          // Commit synchronously before adding the exact submitted reply to the next prompt.
-          history.push({ author: "bot", botId, text });
-        }
+        const botId = run.botIds[0];
+        const bot = botId && botsById.get(botId);
+        if (!bot) throw new Error("Run contains an unknown Bot");
+        const turn = startBot(botId);
+        signal.throwIfAborted();
+        signal.addEventListener("abort", abort, { once: true });
+        const text = await Promise.race([
+          stopped,
+          modelTurn({
+            runId: run.id,
+            threadId,
+            bot,
+            botsById,
+            memberIds,
+            messages,
+            input,
+            page,
+            signal,
+            assertActive: turn.assertActive,
+            onThinking: () => turn.noteThinking(),
+            onText: (delta) => turn.appendText(delta),
+            onToolStarted: (toolCallId, toolName, phrase) =>
+              turn.toolStarted(toolCallId, toolName, phrase),
+            onToolFinished: (toolCallId, toolName, durationMs, success) =>
+              turn.toolFinished(toolCallId, toolName, durationMs, success),
+            ...(beforeToolExecution ? { beforeToolExecution } : {}),
+            handoffToBot: turn.handoffToBot,
+            writePage: (change) => turn.writePage(change),
+          }),
+        ]);
+        signal.removeEventListener("abort", abort);
+        signal.throwIfAborted();
+        if (!text.trim()) return "model_error";
+        turn.commitMessage();
       } catch (error) {
         if (signal.aborted)
           return signal.reason?.name === "TimeoutError" ? "timeout" : "interrupted";

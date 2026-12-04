@@ -33,7 +33,7 @@ export default async function verifyPageRevisionView() {
     async function complete(before, submissionId, text) {
       const { run } = await client.submit(thread, { submissionId, text });
       const signal = AbortSignal.timeout(8_000);
-      const feed = await client.events(thread, before.eventCursor, signal);
+      const feed = await client.events(thread, before.eventCursor, before.eventEpoch, signal);
       let view = before;
       let completed;
       await readEvents(

@@ -4,6 +4,7 @@ import { streamSSE } from "hono/streaming";
 import { httpEndpoints } from "../contracts.js";
 import { openDatabase } from "../db.js";
 import { BotGroups } from "./bots.js";
+import { eventEpoch } from "./events.js";
 import type { Relay } from "./relay.js";
 import { RunService } from "./runs.js";
 
@@ -180,8 +181,17 @@ export function createService({
     const headers = events.request.headers.safeParse(c.req.header());
     if (!headers.success)
       return c.json(events.json[400].parse({ error: { code: "invalid_event_cursor" } }), 400);
-    const cursor = headers.data["last-event-id"] ?? 0;
+    const lastEventId = headers.data["last-event-id"];
+    const match = lastEventId?.match(/^(?:([^:]+):)?(\d+)$/);
+    if (lastEventId !== undefined && !match) {
+      return c.json(events.json[400].parse({ error: { code: "invalid_event_cursor" } }), 400);
+    }
+    const epoch = match?.[1];
+    const cursor = match ? Number(match[2]) : 0;
     const { threadId } = params.data;
+    if (!Number.isSafeInteger(cursor) || !runs.events.accepts(threadId, epoch, cursor)) {
+      return c.json(events.json[409].parse({ error: { code: "event_cursor_reset" } }), 409);
+    }
     const response = streamSSE(c, async (stream) => {
       const disconnected = new AbortController();
       stream.onAbort(() => disconnected.abort());
@@ -191,7 +201,7 @@ export function createService({
       for await (const frame of runs.events.follow(threadId, cursor, signal)) {
         if (frame)
           await stream.writeSSE({
-            id: String(frame.id),
+            id: `${eventEpoch}:${frame.id}`,
             event: frame.event,
             data: JSON.stringify(frame.data),
           });

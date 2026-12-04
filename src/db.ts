@@ -22,14 +22,16 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const satisfies readonly SseEventName[];
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 5;
+const schemaVersion = 6;
 
 const runsDefinition = `(
     thread_id TEXT NOT NULL REFERENCES threads(id),
     id TEXT NOT NULL,
-    submission_id TEXT NOT NULL,
+    submission_id TEXT,
     input_message_id TEXT NOT NULL,
     retry_run_id TEXT,
+    handoff_chain_id TEXT NOT NULL,
+    hop INTEGER NOT NULL CHECK (hop >= 0 AND hop <= 5),
     active_bot_id TEXT,
     status TEXT NOT NULL CHECK (status IN (${runStatuses})),
     started_at TEXT NOT NULL,
@@ -37,10 +39,16 @@ const runsDefinition = `(
     failure_code TEXT CHECK (failure_code IN (${runFailures})),
     PRIMARY KEY (thread_id, id),
     UNIQUE (thread_id, submission_id),
+    UNIQUE (thread_id, handoff_chain_id, hop),
     FOREIGN KEY (thread_id, input_message_id) REFERENCES messages(thread_id, id),
     FOREIGN KEY (thread_id, retry_run_id) REFERENCES runs(thread_id, id),
+    FOREIGN KEY (thread_id, handoff_chain_id) REFERENCES runs(thread_id, id),
     FOREIGN KEY (thread_id, id, active_bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
     CHECK (retry_run_id <> id),
+    CHECK (
+      (hop = 0 AND handoff_chain_id = id AND submission_id IS NOT NULL)
+      OR (hop > 0 AND handoff_chain_id <> id AND submission_id IS NULL AND retry_run_id IS NULL)
+    ),
     CHECK (
       (status = '${running}' AND ended_at IS NULL AND failure_code IS NULL)
       OR (status = '${completed}' AND ended_at IS NOT NULL AND failure_code IS NULL AND active_bot_id IS NULL)
@@ -108,6 +116,25 @@ const schema = `
     FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id, id)
   ) STRICT;
 
+  CREATE TRIGGER IF NOT EXISTS handoff_chain_root_insert
+    BEFORE INSERT ON runs WHEN NEW.hop > 0
+    BEGIN
+      SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM runs root
+        WHERE root.thread_id = NEW.thread_id
+          AND root.id = NEW.handoff_chain_id
+          AND root.hop = 0
+          AND root.handoff_chain_id = root.id
+          AND root.input_message_id = NEW.input_message_id
+      ) THEN RAISE(ABORT, 'invalid handoff chain root') END;
+    END;
+
+  CREATE TRIGGER IF NOT EXISTS handoff_chain_identity_immutable
+    BEFORE UPDATE OF thread_id, id, handoff_chain_id, hop, input_message_id ON runs
+    BEGIN
+      SELECT RAISE(ABORT, 'immutable handoff chain identity');
+    END;
+
   CREATE TABLE IF NOT EXISTS pages (
     id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id),
@@ -143,16 +170,16 @@ export function openDatabase(path: string): DatabaseSync {
     db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN IMMEDIATE;");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 4) {
+    if (version === 4 || version === 5) {
       // Keep rowids: Run history uses them to identify the latest Run in a thread.
       db.exec(`
-        CREATE TABLE runs_v5 ${runsDefinition};
-        INSERT INTO runs_v5 (rowid, thread_id, id, submission_id, input_message_id,
-          retry_run_id, active_bot_id, status, started_at, ended_at, failure_code)
+        CREATE TABLE runs_v6 ${runsDefinition};
+        INSERT INTO runs_v6 (rowid, thread_id, id, submission_id, input_message_id,
+          retry_run_id, handoff_chain_id, hop, active_bot_id, status, started_at, ended_at, failure_code)
           SELECT rowid, thread_id, id, submission_id, input_message_id,
-            retry_run_id, active_bot_id, status, started_at, ended_at, failure_code FROM runs;
+            retry_run_id, id, 0, active_bot_id, status, started_at, ended_at, failure_code FROM runs;
         DROP TABLE runs;
-        ALTER TABLE runs_v5 RENAME TO runs;
+        ALTER TABLE runs_v6 RENAME TO runs;
       `);
     } else if (
       version !== schemaVersion &&
@@ -164,8 +191,8 @@ export function openDatabase(path: string): DatabaseSync {
       );
     }
     db.exec(schema); // Also recreates the two runs indexes dropped by the swap.
-    if (version === 4 && db.prepare("PRAGMA foreign_key_check").get()) {
-      throw new Error("数据库版本 4 升级失败：外键检查不通过。");
+    if ((version === 4 || version === 5) && db.prepare("PRAGMA foreign_key_check").get()) {
+      throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);
     return db;

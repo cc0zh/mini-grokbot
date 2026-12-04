@@ -23,13 +23,14 @@ export default async function verifyBotDelete() {
   let db;
   try {
     const firstId = "chief-of-staff";
+    let activeBotId = firstId;
     service = createService({
       dbPath,
       accessToken: token,
       relay: await createRelay({
         mockScript: (id) => [
           async () => {
-            if (id === firstId) {
+            if (id === activeBotId) {
               entered.resolve();
               await gate.promise;
             }
@@ -58,6 +59,7 @@ export default async function verifyBotDelete() {
       }),
       201,
     );
+    activeBotId = bot.id;
     await expectT2Json(
       await request(`/groups/${preset.id}`, {
         method: "PATCH",
@@ -77,7 +79,7 @@ export default async function verifyBotDelete() {
     const { run } = await expectT2Json(
       await request(`${thread}/runs`, {
         method: "POST",
-        body: { submissionId: "history", text: "@统筹 @发言者 你好" },
+        body: { submissionId: "history", text: "@发言者 你好" },
       }),
       202,
     );
@@ -86,8 +88,8 @@ export default async function verifyBotDelete() {
     assert.equal(running.latestRun.status, "running");
     assert.equal(
       running.latestRun.activeBotId,
-      firstId,
-      "deletion targets the queued member, not the active turn",
+      activeBotId,
+      "the target Bot is active while the chain candidate roster remains frozen",
     );
     const remove = () => request(`/bots/${bot.id}`, { method: "DELETE" });
     await expectT2Json(await remove(), 409, "bot_busy");

@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { httpEndpoints, sseEvents } from "../../../dist/contracts.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
@@ -23,18 +23,22 @@ if (process.argv[2] === childArg && process.send) {
     dbPath: process.env.CASE_DB_PATH,
     accessToken: process.env.CASE_ACCESS_TOKEN,
     relay: await createRelay({
-      mockScript: (botId) => [
-        async ({ messages }) => {
-          if (botId === order[0]) {
-            await gate.promise;
-            return fauxAssistantMessage("第一位 Bot 已回复");
-          }
-          const prompt = getCurrentSystemPrompt(messages);
-          assert(prompt, "second Bot has a system prompt");
-          // This mock-only response exposes what reached the model via normal HTTP readback.
-          return fauxAssistantMessage(prompt);
-        },
-      ],
+      mockScript: (botId) =>
+        botId === order[0]
+          ? [
+              async () => {
+                await gate.promise;
+                return fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: order[1] }));
+              },
+              fauxAssistantMessage("第一位 Bot 已交棒"),
+            ]
+          : [
+              ({ messages }) => {
+                const prompt = getCurrentSystemPrompt(messages);
+                assert(prompt, "second Bot has a system prompt");
+                return fauxAssistantMessage(prompt);
+              },
+            ],
     }),
   });
   const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
@@ -141,7 +145,10 @@ export default async function verifyRunSnapshot() {
 
     const before = await json(await request(threadPath), 200, httpEndpoints.thread);
     const events = await request(`${threadPath}/events`, {
-      headers: { Accept: "text/event-stream", "Last-Event-ID": String(before.eventCursor) },
+      headers: {
+        Accept: "text/event-stream",
+        "Last-Event-ID": `${before.eventEpoch}:${before.eventCursor}`,
+      },
       signal: AbortSignal.any([connection.signal, AbortSignal.timeout(30_000)]),
     });
     assert.equal(events.status, 200, "SSE status");
@@ -152,19 +159,23 @@ export default async function verifyRunSnapshot() {
         method: httpEndpoints.submitRun.method,
         body: JSON.stringify({
           submissionId: randomUUID(),
-          text: `${mentions.get(order[0])} ${mentions.get(order[1])} 整理本周记录`,
+          text: `${mentions.get(order[0])} 整理本周记录`,
         }),
       }),
       202,
       httpEndpoints.submitRun,
     );
-    assert.deepEqual(run.botIds, order, "Run roster is the mentioned order");
+    assert.deepEqual(
+      run.botIds,
+      [order[0]],
+      "Run contains only the explicitly mentioned recipient",
+    );
     await nextEvent(
       stream,
       ({ event, data }) => event === "run.bot_started" && data.botId === order[0],
-      "the first Bot start",
+      "the selected Bot start",
     );
-    // The second Bot has not started: its instructions change while the Run holds its roster.
+    // B is still only a candidate when its saved instructions change.
     const patched = await json(
       await request(httpEndpoints.updateBot.path.replace(":botId", encodeURIComponent(order[1])), {
         method: httpEndpoints.updateBot.method,
@@ -195,14 +206,21 @@ export default async function verifyRunSnapshot() {
       "completion",
     );
     assert.equal(completed.data.run.id, run.id);
-    const firstPrompt = await modelReply(threadPath, run.id);
+    const next = completed.data.nextRun;
+    assert.deepEqual(next.botIds, [order[1]]);
+    await nextEvent(
+      stream,
+      ({ event, data }) => event === "run.completed" && data.run.id === next.id,
+      "handoff completion",
+    );
+    const firstPrompt = await modelReply(threadPath, next.id);
     assert(
       firstPrompt.includes(oldInstructions),
-      "second Bot keeps the instructions captured when the Run was admitted",
+      "the selected Bot keeps the instructions captured when the Run was admitted",
     );
     assert(
       !firstPrompt.includes(newInstructions),
-      "second Bot must not see instructions patched after the Run started",
+      "the selected Bot must not see instructions patched after the Run started",
     );
 
     const follow = await json(

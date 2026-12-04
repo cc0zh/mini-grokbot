@@ -126,7 +126,7 @@ export default async function verifyLiveOpenAiCompat() {
         202,
       );
       const feed = await request(`${thread}/events`, {
-        headers: { "Last-Event-ID": String(before.eventCursor) },
+        headers: { "Last-Event-ID": `${before.eventEpoch}:${before.eventCursor}` },
       });
       assert.equal(feed.status, 200);
       const deltas = [];

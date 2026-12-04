@@ -5,7 +5,6 @@ import { withWatchdogClock } from "../watchdog-clock.mjs";
 export default async function verifyRunTimeout() {
   await withT2Service(
     async (api) => {
-      const chief = "chief-of-staff";
       const analyst = "briefing-analyst";
       const hold = Promise.withResolvers();
       const staged = Promise.withResolvers();
@@ -15,22 +14,19 @@ export default async function verifyRunTimeout() {
         async ({ signal, startBot }) => {
           turnSignal = signal;
           const attempt = ++attempts;
-          const first = startBot(chief);
-          first.appendText("已提交的回复");
-          first.commitMessage();
-          const second = startBot(analyst);
-          second.appendText("未提交的草稿");
-          assert.deepEqual(second.writePage({ operation: "create", blocks: ["暂存简报"] }), {
+          const turn = startBot(analyst);
+          turn.appendText("未提交的草稿");
+          assert.deepEqual(turn.writePage({ operation: "create", blocks: ["暂存简报"] }), {
             accepted: true,
           });
           if (attempt === 1) {
-            second.toolStarted("call", "write_page", "正在更新 Page");
-            staged.resolve(second);
+            turn.toolStarted("call", "write_page", "正在更新 Page");
+            staged.resolve(turn);
             await waitForT2Fixture(hold.promise, signal);
           }
-          second.commitMessage();
+          turn.commitMessage();
         },
-        [chief, analyst],
+        [analyst],
       );
 
       const { eventCursor } = await api.snapshot();
@@ -44,7 +40,7 @@ export default async function verifyRunTimeout() {
       try {
         await withWatchdogClock(async (at) => {
           receipt = await expectT2Json(
-            await api.submit({ submissionId: "deadline", text: "@统筹 @简报整理 等待\n🚀" }),
+            await api.submit({ submissionId: "deadline", text: "@简报整理 等待\n🚀" }),
             202,
           );
           const expiredTurn = await waitForT2Fixture(staged.promise, AbortSignal.timeout(8_000));
@@ -108,7 +104,7 @@ export default async function verifyRunTimeout() {
       );
       assert.deepEqual(
         after.messages.filter(({ author }) => author === "bot").map(({ text }) => text),
-        ["已提交的回复"],
+        [],
       );
       assert.deepEqual(after.drafts, []);
       assert.equal(after.page, null, "a timed-out Run cannot publish a staged Page");

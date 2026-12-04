@@ -6,8 +6,8 @@
 
 - **Bot**：用户只配置名字、头像颜色、指令。名字由 1–20 个 Unicode 字母、数字、`_` 或 `-` 组成，存活 Bot 的名字按 NFKC 后转小写去重；头像有 6 色，指令最多 2000 个 Unicode 码点且不含空字符（NUL）。消息作者以稳定的 Bot ID 标识。
 - **群组**：创建或提交成员名单时须有 1–10 位不重复的存活 Bot，按保存顺序回读。群组 ID 就是线程 ID，Page 首次成功写入时创建；软删除 Bot 可使已有群组暂时无成员，但保留历史署名。
-- **接力**：只解析当前群成员的显式 `@`，按首次提及顺序去重并串行。每线程最多 1 个活跃 Run；整次上限 90 秒。停止或失败不自动重跑；显式重试复用原输入。
-- **简报**：预设的统筹负责梳理，不挂工具；简报整理及自建 Bot 可调用 `write_page`，变更仅在 Run 成功时提交到本线程。简报整理的指令要求区分已确认与待确认、不猜日期或负责人。
+- **接力**：一个用户入口只允许点名一个当前群成员；`@` 词法边界、任意正文位置与重复去重保持稳定。每跳单独 Run，`handoff_to_bot` 最多有效交棒 5 次（6 个 Run，hop 0–5），允许 `A→B→A`；每线程一条活跃链。整跳最多 90 秒、整链最多 180 秒。停止或失败不自动续跑；显式重试只重跑失败 Bot，使用原输入并开启新链。
+- **简报**：预设统筹可调用 `handoff_to_bot`，简报整理及自建 Bot 可调用 `write_page` 与 `handoff_to_bot`。Bot 仍只有 `name`、`color`、`instructions` 三字段。每跳成功事务原子提交正式回复、可选 Page 与后继 Run；下跳读取已提交历史和最新 Page。交棒之后只允许最终非空交接说明，不再接收写入或二次交棒。
 - **运行**：工作台和私有 API 由 Hono 同源提供，以 `ACCESS_TOKEN` 访问。默认 `AI_MODE=mock`，只生成离线演示回复；live 使用 Pi 1.7.0 的 OpenAI 兼容传输，设 `OPENAI_BASE_URL`（API 根地址）、`OPENAI_API_KEY`、`OPENAI_MODEL`。首次真正调用模型时惰性读取并缓存该模型的 `context_window`；显式 `OPENAI_CONTEXT_WINDOW` 优先，元数据不可用时默认 273,000。启动见 [README](../README.md)。
 
 ### 验收条件
@@ -20,7 +20,7 @@ SSE 事件表（共享 Zod 契约位于 `src/contracts.ts`）：
 | `run.tool_started` | Run ID、Bot ID、工具名、注册表进行中短语 | 瞬时内存 SSE；展示工具执行进度，不含参数、不落库 |
 | `run.tool_finished` | Run ID、Bot ID、工具名、耗时、成功标记 | 瞬时内存 SSE；清除进度，不含结果正文、不落库 |
 | `run.text_delta` / `message.committed` | 正文增量 / 已提交消息 | 展示和确认回复 |
-| `run.completed` / `run.failed` | 终态 Run（完成时含 Page） | 收束与恢复 |
+| `run.completed` / `run.failed` | 终态 Run（完成时含 Page 与可选 `nextRun`） | 收束与逐跳切换 |
 
 SQLite `thread_events.event_name` 持久化清单固定为 `run.accepted`、`run.bot_started`、`run.text_delta`、`message.committed`、`run.completed`、`run.failed`，由 `src/db.ts` 显式维护，不能从共享 SSE 契约的完整事件集推导。工具进度仅存在于运行中工作台状态；当前进程内通过单调游标的 SSE feed 续传，快照恢复以最新 Run 和草稿为准，不复原瞬时提示。
 
@@ -42,10 +42,10 @@ Run 失败原因码：
 | AC02 · 自建 Bot | 名字、颜色、指令通过约束才保存；规范化后重名拒绝。可编辑三项，Bot ID 不变，自建 Bot 可入群并被点名执行。 |
 | AC03 · 群组成员 | 空、重复或 11 个成员拒绝；不可用成员拒绝。10 个成员可创建，改序后回读 `memberIds` 保持新顺序；新群用自己的空线程，运行中不可改群。 |
 | AC04 · 软删除 | 活跃 Run 名单中的 Bot 不可删除；其余可移出群成员列表，已有消息仍可查到原 Bot 署名，退役名字可重用。 |
-| AC05 · 显式接力 | 未提及或未知／非成员提及启动 0 个 Run；重复提及只执行一次，按首次提及顺序串行，下位 Bot 可接续已提交回复。20 次离线样本的接收 p95 ≤0.5 秒、首段正文 p95 ≤2 秒。 |
-| AC06 · 单 Run 与幂等 | 同线程 10 次不同提交只有 1 次被接受；原标识与原正文重投只返回原 Run，原标识换正文不创建 Run。 |
-| AC07 · 断线续传 | 主动断开 SSE 3 次，续传的正文逐字节一致，只有 1 条正式回复且不创建新 Run。窄屏首字前显示正在处理的 Bot，断线时显示重连提示、保留原文，不要求再次发送。 |
-| AC08 · 停止、超时、重试 | 停止得到 `interrupted`；无进展或整次到期得到 `timeout`。保留输入及已提交回复、丢弃草稿和暂存 Page，不自动重跑；`model_config` 提示检查配置且不提供重试，其余失败界面提示重试，显式重试复用原输入。 |
+| AC05 · 单收件人与交棒 | 无/未知/非成员/多个不同有效点名均不建 Run、不落用户消息；重复 `@A @A` 只作为 A。服务允许 `A→B→A`，每跳独立 Run，并从已提交消息和最新 Page 继续。 |
+| AC06 · 单链与幂等 | 同线程 10 次不同提交只有 1 个入口被接受；原标识与原正文重投只返回原入口 Run，原标识换正文不创建 Run。 |
+| AC07 · 断线续传 | 主动断开 SSE 3 次，续传正文逐字节一致，链内正式回复不重复、也不创建第二条链。窄屏首字前显示当前 Bot，断线时显示重连提示、保留草稿，不要求再次发送。 |
+| AC08 · 停止、超时、重试 | 以根 Run ID 停止当前跳；无进展、90 秒单跳或 180 秒整链到期得到 `timeout`。保留输入及已提交跳回复/Page、丢弃当前草稿和 Page 暂存，不自动续跑；显式重试仅重跑失败 Bot、复用原输入并开启新链。 |
 | AC09 · Page 写入 | 创建 3 区块 Page 后只修订目标块，Page ID 与区块顺序不变，其余块逐字节不变，版本只加 1；旧版本、未知区块和失败 Run 不覆盖已提交内容。 |
 | AC10 · 私有回读与生产入口 | 正确凭据在重启后读回原 Page 和对话，无凭据或错误凭据读不到私有内容；生产入口同源提供前端，不含开发夹具。 |
 | AC11 · 修订呈现 | 有 Page 时可由对话卡片打开；修订只高亮相邻版本间变更的区块，可清除。窄屏可键盘点选 Bot，焦点可见、主操作不遮挡。 |
@@ -67,10 +67,20 @@ Run 失败原因码：
 - 不做注册、多人账号、权限角色、公开分享或协作编辑；服务仅监听回环地址。
 - 不做自动选 Bot、群发 `@all`、同线程并发、消息排队或自动重试接力；不做群组删除。
 - 不做附件、联网搜索、插件市场、独立长期记忆、富文本 Page 或版本历史浏览。
-- 不做 Web 模型配置、逐 Bot 选模型或额外模型供应商适配；只支持 v4 到 v5 的旧库自动迁移。
+- 不做 Web 模型配置、逐 Bot 选模型或额外模型供应商适配；旧库自动迁移仅支持 v4/v5 到 v6。
+
+### 形态 3 · 独立 Run 与主动交棒
+
+- 多个不同有效 `@` 返回 `422 multiple_mentions`；无点名、未知或非成员仍为 422，不落用户消息、不创建 Run。
+- 根 Run 的 `handoffChainId` 等于根 ID，`hop=0`；每次有效交棒在原终态事务里创建一个单 Bot `running` Run，并继承链 ID、原始 `inputMessageId` 与根级单调截止点。`hop=5` 的交棒请求返回 `hop_limit_reached`，要求当前 Bot 就地收尾；该正常收尾不算失败。
+- 每跳的回复、Page 投影、终态与可选后继 Run 原子提交。提交后依次发布 `message.committed`、`run.completed {run,page,nextRun}`，内部跳不发布 `run.accepted`；有后继时不释放线程。当前跳失败不回滚此前已提交跳。
+- 正在运行时新提交返回 `409 thread_busy`，不落消息、不消费新 `submissionId`、不发 SSE；对原入口 ID 的相同载荷仍幂等返回原回执。停止 API 始终接受链根 Run ID。
+- Schema v6 将 v4/v5 在事务中迁移，保留 rowid、消息、Page、事件高水位并通过 `PRAGMA foreign_key_check`。迁移前多 Bot 失败 Run 不按旧名单重试，须重新提交单收件人请求。
+- SSE ID 为 `eventEpoch:sequence`；当前进程之外的 epoch、过期窗口或未来游标返回 `409 event_cursor_reset`，客户端先读快照再订阅。重启仅收口孤儿 `running` Run 为 `interrupted`，不自动续跑；已提交回复和 Page 保留。
+- PR #22 的 45/30/15 秒进度看门狗与 90 秒单跳上限保留，并增加 180 秒整链硬顶；超时日志区分 `chain_hard`，对外仍使用 `timeout`。工作台观察 180 秒并加 10 秒恢复宽限。
 
 ## 实现基线与许可
 
-- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL。v4 库打开时升级到 v5，其他不支持的旧版本拒绝启动，不会自动删除文件。每 Bot 轮次与 Run 汇总仅写 stdout 结构化诊断，不写 prompt/回复正文，密钥及其片段先脱敏。
+- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL。v4/v5 库打开时升级到 v6，其他不支持的旧版本拒绝启动，不会自动删除文件。每 Bot 轮次与 Run 汇总仅写 stdout 结构化诊断，不写 prompt/回复正文，密钥及其片段先脱敏。
 - 单一 pnpm 包；Node 最低 `22.19.0`；`@earendil-works/pi-agent-core` 和 `@earendil-works/pi-ai` 均精确锁定 `1.7.0`。
 - 遇到不明确的实现先查 [elie222/rakazo @ 903a9e3](https://github.com/elie222/rakazo/tree/903a9e3)，可复用就只作薄适配；例如 [`escapePromptData`](https://github.com/elie222/rakazo/blob/903a9e3/packages/core/src/primitives/prompt-data.ts)。复用时在 PR 记录 commit、源路径、本地落点及改动，显著标明修改，并随分发保留 Apache-2.0 的 [`LICENSE`](../LICENSE)、适用的 [`NOTICE`](../NOTICE) 与原版权署名。

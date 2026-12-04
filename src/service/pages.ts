@@ -6,7 +6,8 @@ import { decodeText, encodeText } from "./storage-text.js";
 export function readPage(db: DatabaseSync, threadId: string): Page | null {
   const page = db
     .prepare(
-      "SELECT id, thread_id AS threadId, version, updated_at AS updatedAt FROM pages WHERE thread_id = ?",
+      `SELECT id, thread_id AS threadId, version, updated_at AS updatedAt,
+        updated_by_run_id AS updatedByRunId FROM pages WHERE thread_id = ?`,
     )
     .get(threadId);
   if (!page) return null;

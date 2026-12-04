@@ -9,7 +9,6 @@ import {
 
 export default async function verifyRunCancel() {
   await withT2Service(async (api) => {
-    const chief = "chief-of-staff";
     const analyst = "briefing-analyst";
     const hold = Promise.withResolvers();
     let calls = 0;
@@ -17,14 +16,11 @@ export default async function verifyRunCancel() {
     await api.start(
       async ({ signal, startBot }) => {
         const attempt = ++calls;
-        const first = startBot(chief);
-        first.appendText("已提交的统筹回复");
-        first.commitMessage();
-        const second = startBot(analyst);
-        assert.deepEqual(second.writePage({ operation: "create", blocks: [`简报 ${attempt}`] }), {
+        const turn = startBot(analyst);
+        assert.deepEqual(turn.writePage({ operation: "create", blocks: [`简报 ${attempt}`] }), {
           accepted: true,
         });
-        second.appendText("简报整理回复");
+        turn.appendText("简报整理回复");
         if (attempt === 1) {
           try {
             await waitForT2Fixture(hold.promise, signal);
@@ -32,9 +28,9 @@ export default async function verifyRunCancel() {
             aborted = signal.aborted;
           }
         }
-        second.commitMessage();
+        turn.commitMessage();
       },
-      [chief, analyst],
+      [analyst],
     );
 
     const other = await expectT2Json(
@@ -46,7 +42,7 @@ export default async function verifyRunCancel() {
       201,
     );
     const { eventCursor } = await api.snapshot();
-    const original = { submissionId: "original", text: "@统筹 @简报整理  保留原文\n🚀" };
+    const original = { submissionId: "original", text: "@简报整理  保留原文\n🚀" };
     const { run, input } = await expectT2Json(await api.submit(original), 202);
     const stream = await api.openEvents(eventCursor);
     let cancelled;
@@ -87,7 +83,7 @@ export default async function verifyRunCancel() {
     );
     assert.deepEqual(
       snapshot.messages.filter(({ author }) => author === "bot").map(({ text }) => text),
-      ["已提交的统筹回复"],
+      [],
     );
     assert.deepEqual(snapshot.drafts, []);
     assert.equal(snapshot.page, null, "a staged Page change must not survive cancellation");

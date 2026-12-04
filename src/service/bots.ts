@@ -60,14 +60,7 @@ export class BotGroups {
         return { status: 404, code: "bot_not_found" } as const;
       }
       // The full Run roster matters, including turns that have not started yet.
-      if (
-        this.db
-          .prepare(`
-            SELECT 1 FROM runs r JOIN run_bots b ON b.thread_id = r.thread_id AND b.run_id = r.id
-            WHERE r.status = 'running' AND b.bot_id = ? LIMIT 1
-          `)
-          .get(id)
-      ) {
+      if (this.candidateIsRunning(id)) {
         return { status: 409, code: "bot_busy" } as const;
       }
       this.db.prepare("UPDATE bots SET deleted_at = ? WHERE id = ?").run(now(), id);
@@ -124,6 +117,17 @@ export class BotGroups {
       this.db
         .prepare("SELECT 1 FROM bots WHERE name_key = ? AND deleted_at IS NULL AND id IS NOT ?")
         .get(key, exceptId),
+    );
+  }
+
+  private candidateIsRunning(id: BotId): boolean {
+    return Boolean(
+      this.db
+        .prepare(`
+      SELECT 1 FROM runs r JOIN thread_bots m ON m.thread_id = r.thread_id
+      WHERE r.status = 'running' AND m.bot_id = ? LIMIT 1
+    `)
+        .get(id),
     );
   }
 

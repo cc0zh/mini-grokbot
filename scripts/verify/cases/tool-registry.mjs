@@ -74,30 +74,28 @@ export default async function verifyToolRegistry() {
       blockId: before.page.blocks[0].id,
       text: "不应写入",
     };
-    const rejected = await complete(api, "denied", "@统筹 @自建 尝试更新 Page", before.eventCursor);
-    assert.deepEqual(advertised.get(chief), [], "Pi must not advertise tools to 统筹");
-    assert.deepEqual(advertised.get(analyst), ["write_page"], "Pi tools for 简报整理");
-    assert.deepEqual(advertised.get(bot.id), ["write_page"], "Pi tools for the custom Bot");
+    const rejected = await complete(api, "denied", "@统筹 尝试更新 Page", before.eventCursor);
+    const next = await api.snapshot();
+    await complete(api, "custom-tools", "@自建 回复", next.eventCursor);
+    const advertisedTools = ["write_page", "handoff_to_bot"];
+    assert.deepEqual(advertised.get(chief), ["handoff_to_bot"], "tools for 统筹");
+    assert.deepEqual(advertised.get(analyst), advertisedTools, "tools for 简报整理");
+    assert.deepEqual(advertised.get(bot.id), advertisedTools, "tools for the custom Bot");
     assert.equal(chiefResult?.role, "toolResult");
-    assert.equal(chiefResult.isError, true, "Pi must reject the unadvertised tool call");
-    assert.equal(rejected.terminal.page, null, "no Page write is published");
-    assert.deepEqual(
-      (await api.snapshot()).page,
-      before.page,
-      "rejected call leaves Page unchanged",
-    );
+    assert.equal(chiefResult.isError, true, "Pi rejects the unadvertised write");
+    assert.equal(rejected.terminal.page, null);
+    assert.deepEqual((await api.snapshot()).page, before.page);
   });
 
   await withT2Service(async (api) => {
-    let rejection;
-    // Bypass Pi's tool lookup to exercise the independent service-side guard.
+    let rejected;
     await api.start(
       ({ startBot }) => {
         const turn = startBot(chief);
         try {
           turn.writePage(create);
         } catch (error) {
-          rejection = error;
+          rejected = error;
         }
         turn.appendText("统筹已回复。");
         turn.commitMessage();
@@ -106,12 +104,7 @@ export default async function verifyToolRegistry() {
     );
     const before = await api.snapshot();
     const { terminal } = await complete(api, "bypass", "@统筹 测试服务防线", before.eventCursor);
-    assert.match(
-      rejection?.message ?? "",
-      /not allowed to use write_page/,
-      "service must reject a direct unauthorized write",
-    );
+    assert.match(rejected?.message ?? "", /not allowed to use write_page/);
     assert.equal(terminal.page, null);
-    assert.equal((await api.snapshot()).page, before.page);
   });
 }

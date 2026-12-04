@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
+import { eventEpoch } from "../../dist/service/events.js";
 import { closeServer, readEvents } from "./shared.mjs";
 
 export async function withT2Service(verify, { freshConnections = false } = {}) {
@@ -62,7 +63,7 @@ export async function withT2Service(verify, { freshConnections = false } = {}) {
   async function openEvents(cursor, observeLine) {
     const controller = new AbortController();
     const response = await request(`${thread}/events`, {
-      headers: { accept: "text/event-stream", "Last-Event-ID": String(cursor) },
+      headers: { accept: "text/event-stream", "Last-Event-ID": `${eventEpoch}:${cursor}` },
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
     });
     assert.equal(response.status, 200, "SSE HTTP status");
@@ -73,8 +74,10 @@ export async function withT2Service(verify, { freshConnections = false } = {}) {
       async next() {
         const { value, done } = await iterator.next();
         assert(!done, "SSE ended before the expected frame");
-        assert.match(value.id, /^[1-9]\d*$/, "positive decimal SSE id");
-        const id = Number(value.id);
+        const [epoch, sequence] = value.id.split(":");
+        assert.equal(epoch, eventEpoch, "SSE event epoch");
+        assert.match(sequence, /^[1-9]\d*$/, "positive decimal event sequence");
+        const id = Number(sequence);
         assert(Number.isSafeInteger(id) && id > cursor, "strictly increasing SSE IDs");
         cursor = id;
         assert(Object.hasOwn(sseEvents, value.event), `unexpected SSE event ${value.event}`);

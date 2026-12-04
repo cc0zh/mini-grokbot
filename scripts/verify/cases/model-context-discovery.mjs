@@ -212,7 +212,7 @@ async function runExpecting(origin, token, text, expected) {
     202,
   );
   const feed = await request(`${thread}/events`, {
-    headers: { "Last-Event-ID": String(before.eventCursor) },
+    headers: { "Last-Event-ID": `${before.eventEpoch}:${before.eventCursor}` },
   });
   assert.equal(feed.status, 200);
   for await (const { event, data } of readEvents(feed.body)) {

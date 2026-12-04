@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { type FailedRun, type SseEvent, type SseEventName, sseEvents } from "../contracts.js";
 
 const KEEPALIVE_MS = 15_000;
+const MAX_REPLAY_EVENTS = 2048;
+export const eventEpoch = randomUUID();
 type RunFailedFrame = Extract<SseEvent, { event: "run.failed" }>;
 
 interface Feed {
@@ -27,6 +30,15 @@ export class ThreadEvents {
     );
     const lastFeedId = this.feeds.get(threadId)?.events.at(-1)?.id ?? 0;
     return Math.max(dbCursor, lastFeedId);
+  }
+
+  accepts(threadId: string, epoch: string | undefined, cursor: number): boolean {
+    const feed = this.feeds.get(threadId);
+    const highWater = this.cursor(threadId);
+    if (cursor === 0 && (epoch === undefined || epoch === eventEpoch)) return true;
+    return (
+      epoch === eventEpoch && cursor <= highWater && cursor >= (feed?.discardedThrough ?? highWater)
+    );
   }
 
   unsavedFailure(threadId: string): RunFailedFrame | undefined {
@@ -55,6 +67,9 @@ export class ThreadEvents {
     event: Exclude<SseEventName, "run.tool_started" | "run.tool_finished">,
     data: SseEvent["data"],
   ): SseEvent {
+    // Establish the in-memory replay floor before the durable high-water mark moves.
+    // This keeps a cursor taken just before admission valid for the newly recorded frame.
+    this.feed(threadId);
     const frame = {
       id: this.cursor(threadId) + 1,
       event,
@@ -92,8 +107,8 @@ export class ThreadEvents {
   publish(threadId: string, event: SseEvent): void {
     const feed = this.feed(threadId);
     feed.events.push(event);
-    if (event.event === "run.completed" || event.event === "run.failed") {
-      // Keep the active Run and latest terminal Run: a Run may finish between
+    if (event.event === "run.failed" || (event.event === "run.completed" && !event.data.nextRun)) {
+      // Keep the active chain and latest terminal chain: a chain may finish between
       // reading a snapshot (or receiving 202) and subscribing. If the cursor is
       // older than this window, close the stream so the client can resnapshot.
       const previousTerminal = feed.events[feed.completedEvents - 1];
@@ -103,6 +118,12 @@ export class ThreadEvents {
       }
       feed.completedEvents = feed.events.length;
     }
+    const excess = feed.events.length - MAX_REPLAY_EVENTS;
+    if (excess > 0) {
+      feed.discardedThrough = feed.events[excess - 1]?.id ?? feed.discardedThrough;
+      feed.events.splice(0, excess);
+      feed.completedEvents = Math.max(0, feed.completedEvents - excess);
+    }
     for (const wake of feed.listeners) wake();
   }
 
@@ -111,6 +132,9 @@ export class ThreadEvents {
   // Changes: single-process feed and abortable waits; no database replay or external fanout.
   async *follow(threadId: string, cursor: number, signal: AbortSignal) {
     const feed = this.feed(threadId);
+    // Cursor zero means a fresh subscription, not a request to replay events that
+    // predate this in-memory process/window. Start at its retained floor.
+    if (cursor === 0) cursor = feed.discardedThrough;
     while (!signal.aborted && cursor >= feed.discardedThrough) {
       const first = feed.events[0];
       const next = first ? feed.events[Math.max(0, cursor - first.id + 1)] : undefined;
@@ -141,7 +165,12 @@ export class ThreadEvents {
   private feed(threadId: string): Feed {
     let feed = this.feeds.get(threadId);
     if (!feed) {
-      feed = { events: [], completedEvents: 0, discardedThrough: 0, listeners: new Set() };
+      const highWater = Number(
+        this.db
+          .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM thread_events WHERE thread_id = ?")
+          .get(threadId)?.seq,
+      );
+      feed = { events: [], completedEvents: 0, discardedThrough: highWater, listeners: new Set() };
       this.feeds.set(threadId, feed);
     }
     return feed;
