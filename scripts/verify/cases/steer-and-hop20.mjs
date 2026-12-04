@@ -509,4 +509,337 @@ export default async function verifySteerAndHop20() {
       wb2.close();
     }
   });
+
+  // 5. Deferred-FK SQLite COMMIT failure leaves no cached steer receipt; retry succeeds cleanly once.
+  await withT2Service(async (api) => {
+    const turnEntered = Promise.withResolvers();
+    const releaseTurn = Promise.withResolvers();
+    let seenMessagesAfterFault;
+    await api.startRelay(
+      await createRelay({
+        mockScript() {
+          return [
+            fauxAssistantMessage(
+              fauxToolCall("write_page", {
+                change: { operation: "create", blocks: ["事务故障测试"] },
+              }),
+            ),
+            async () => {
+              turnEntered.resolve();
+              await releaseTurn.promise;
+              return fauxAssistantMessage("等待事务重试确认。");
+            },
+            ({ messages }) => {
+              seenMessagesAfterFault = messages.map((msg) => ({
+                role: msg.role,
+                text: messageText(msg),
+              }));
+              return fauxAssistantMessage("已确认事务故障恢复后的单次插话。");
+            },
+          ];
+        },
+      }),
+    );
+
+    const before = await api.snapshot();
+    const stream = await api.openEvents(before.eventCursor);
+    const seenEvents = [];
+    const faultDb = new DatabaseSync(api.dbPath);
+    faultDb.exec("PRAGMA busy_timeout = 5000;");
+    try {
+      const { run: root } = await expectT2Json(
+        await api.submit({ submissionId: "fault-root", text: "事务失败回滚幂等回归" }),
+        202,
+      );
+      await waitForT2Fixture(turnEntered.promise, AbortSignal.timeout(8_000));
+
+      faultDb.exec(`
+        CREATE TABLE _steer_fault_parent (id INTEGER PRIMARY KEY) STRICT;
+        CREATE TABLE _steer_fault_child (
+          pid INTEGER REFERENCES _steer_fault_parent(id) DEFERRABLE INITIALLY DEFERRED
+        ) STRICT;
+        CREATE TRIGGER _steer_deferred_fk AFTER INSERT ON messages WHEN NEW.bot_id IS NULL
+        BEGIN
+          INSERT INTO _steer_fault_child (pid) VALUES (999);
+        END;
+      `);
+
+      const steerBody = { submissionId: "fault-retry-id", text: "事务失败后重试插话" };
+      const failedRes = await api.request(
+        `/api/v1/threads/default/runs/${root.id}/steer`,
+        json("POST", steerBody),
+      );
+      assert.equal(failedRes.status, 500, "deferred FK failure rolls back COMMIT with 500");
+
+      faultDb.exec(`
+        DROP TRIGGER _steer_deferred_fk;
+        DROP TABLE _steer_fault_child;
+        DROP TABLE _steer_fault_parent;
+      `);
+
+      const afterRollback = await api.snapshot();
+      assert.equal(
+        afterRollback.messages.some((msg) => msg.text === steerBody.text),
+        false,
+        "rolled-back steer leaves no persisted user message",
+      );
+
+      const retried = await expectT2Json(
+        await api.request(`/api/v1/threads/default/runs/${root.id}/steer`, json("POST", steerBody)),
+        200,
+      );
+      assert.equal(retried.message.text, steerBody.text);
+
+      releaseTurn.resolve();
+      for (;;) {
+        const frame = await stream.next();
+        seenEvents.push(frame);
+        if (frame.event === "run.completed" && frame.data.nextRun === null) break;
+      }
+
+      const finalSnapshot = await api.snapshot();
+      const committedMsgs = finalSnapshot.messages.filter(
+        (msg) => msg.author === "user" && msg.text === steerBody.text,
+      );
+      assert.equal(committedMsgs.length, 1, "steer message persisted exactly once after retry");
+
+      const committedSse = seenEvents.filter(
+        (frame) =>
+          frame.event === "message.committed" &&
+          frame.data.author === "user" &&
+          frame.data.text === steerBody.text,
+      );
+      assert.equal(
+        committedSse.length,
+        1,
+        "message.committed SSE emitted exactly once after retry",
+      );
+
+      const piDelivered = (seenMessagesAfterFault ?? []).filter(
+        ({ role, text }) => role === "user" && text === `<steer>${steerBody.text}</steer>`,
+      );
+      assert.equal(piDelivered.length, 1, "Pi received steered message exactly once after retry");
+      console.log(
+        "steer-hop20 [5]: COMMIT rollback leaves no receipt + same submissionId retry succeeds once",
+      );
+    } finally {
+      try {
+        faultDb.exec(`
+          DROP TRIGGER IF EXISTS _steer_deferred_fk;
+          DROP TABLE IF EXISTS _steer_fault_child;
+          DROP TABLE IF EXISTS _steer_fault_parent;
+        `);
+      } finally {
+        faultDb.close();
+        releaseTurn.resolve();
+        await stream.close();
+      }
+    }
+  });
+
+  // 6. Active chain retains >256 steer submissionIds so reusing #1 with altered text still returns 409.
+  await withT2Service(async (api) => {
+    const turnEntered = Promise.withResolvers();
+    const releaseTurn = Promise.withResolvers();
+    await api.startRelay(
+      await createRelay({
+        mockScript() {
+          return [
+            fauxAssistantMessage(
+              fauxToolCall("write_page", {
+                change: { operation: "create", blocks: ["长链插话幂等"] },
+              }),
+            ),
+            async () => {
+              turnEntered.resolve();
+              await releaseTurn.promise;
+              return fauxAssistantMessage("准备接收批量插话。");
+            },
+            () => fauxAssistantMessage("已接收全部活跃链插话。"),
+          ];
+        },
+      }),
+    );
+
+    try {
+      const { run: root } = await expectT2Json(
+        await api.submit({ submissionId: "retention-root", text: "活跃链超256条插话幂等回归" }),
+        202,
+      );
+      await waitForT2Fixture(turnEntered.promise, AbortSignal.timeout(8_000));
+
+      const totalSteers = 260;
+      let firstReceipt;
+      for (let i = 1; i <= totalSteers; i += 1) {
+        const receipt = await expectT2Json(
+          await api.request(
+            `/api/v1/threads/default/runs/${root.id}/steer`,
+            json("POST", { submissionId: `steer-seq-${i}`, text: `第 ${i} 条活跃链插话` }),
+          ),
+          200,
+        );
+        if (i === 1) firstReceipt = receipt;
+      }
+
+      const replayFirst = await expectT2Json(
+        await api.request(
+          `/api/v1/threads/default/runs/${root.id}/steer`,
+          json("POST", { submissionId: "steer-seq-1", text: "第 1 条活跃链插话" }),
+        ),
+        200,
+      );
+      assert.equal(replayFirst.message.id, firstReceipt.message.id);
+
+      const countBeforeConflict = (await api.snapshot()).messages.length;
+      await expectT2Json(
+        await api.request(
+          `/api/v1/threads/default/runs/${root.id}/steer`,
+          json("POST", { submissionId: "steer-seq-1", text: "篡改第 1 条活跃链插话" }),
+        ),
+        409,
+        "submission_conflict",
+      );
+      assert.equal(
+        (await api.snapshot()).messages.length,
+        countBeforeConflict,
+        "409 submission_conflict after >256 steers adds no message",
+      );
+
+      const beforeRelease = await api.snapshot();
+      const stream = await api.openEvents(beforeRelease.eventCursor);
+      try {
+        releaseTurn.resolve();
+        for (;;) {
+          const frame = await stream.next();
+          if (frame.event === "run.completed" && frame.data.nextRun === null) break;
+        }
+      } finally {
+        await stream.close();
+      }
+      const finalMessages = (await api.snapshot()).messages;
+      const retainedCount = finalMessages.filter(
+        (msg) => msg.author === "user" && msg.text.endsWith("条活跃链插话"),
+      ).length;
+      assert.equal(retainedCount, totalSteers, "exactly 260 active-chain steers committed");
+      assert.equal(
+        finalMessages.some((msg) => msg.text === "篡改第 1 条活跃链插话"),
+        false,
+        "conflicting payload is never persisted",
+      );
+      console.log(
+        "steer-hop20 [6]: active chain retains >256 steer submissionIds (409 submission_conflict)",
+      );
+    } finally {
+      releaseTurn.resolve();
+    }
+  });
+
+  // 7. Workbench reuses submissionId after dropped steer HTTP receipt so resending never double-writes.
+  await withT2Service(async (api) => {
+    const turnEntered = Promise.withResolvers();
+    const releaseTurn = Promise.withResolvers();
+    let seenMessagesOnDelivery;
+    await api.startRelay(
+      await createRelay({
+        mockScript() {
+          return [
+            fauxAssistantMessage(
+              fauxToolCall("write_page", {
+                change: { operation: "create", blocks: ["丢回执重发测试"] },
+              }),
+            ),
+            async () => {
+              turnEntered.resolve();
+              await releaseTurn.promise;
+              return fauxAssistantMessage("等待丢回执重发完成。");
+            },
+            ({ messages }) => {
+              seenMessagesOnDelivery = messages.map((msg) => ({
+                role: msg.role,
+                text: messageText(msg),
+              }));
+              return fauxAssistantMessage("丢回执重发只投递一次。");
+            },
+          ];
+        },
+      }),
+    );
+
+    let steerAttempts = 0;
+    const sentPayloads = [];
+    const flakyClient = createApi(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.endsWith("/steer") && init?.method === "POST") {
+        steerAttempts += 1;
+        sentPayloads.push(JSON.parse(String(init.body)));
+        const response = await api.request(input, init);
+        if (steerAttempts === 1) {
+          assert.equal(
+            response.status,
+            200,
+            "server committed first steer before simulated receipt drop",
+          );
+          throw new Error("simulated network drop after 200 commit");
+        }
+        return response;
+      }
+      return api.request(input, init);
+    });
+
+    const wb = createWorkbench(flakyClient);
+    try {
+      await wb.open();
+      wb.edit("丢回执重发测试起链");
+      wb.send();
+      await waitForT2Fixture(turnEntered.promise, AbortSignal.timeout(8_000));
+      await waitUntil(
+        () => wb.getSnapshot().running && !wb.getSnapshot().locked,
+        "workbench observes unlocked running chain",
+      );
+
+      const draftText = "丢回执后重发插话";
+      wb.edit(draftText);
+      wb.send();
+      await waitUntil(
+        () => steerAttempts === 1 && wb.getSnapshot().note.includes("已为你保留"),
+        "workbench shows failure note and keeps draft on dropped receipt",
+      );
+      assert.equal(wb.getSnapshot().material, draftText, "dropped receipt preserves pending draft");
+
+      wb.send();
+      await waitUntil(
+        () => steerAttempts === 2 && wb.getSnapshot().material === "",
+        "workbench resends pending steer and clears draft on 200 replay",
+      );
+
+      releaseTurn.resolve();
+      await waitUntil(
+        () =>
+          !wb.getSnapshot().running && wb.getSnapshot().snapshot?.latestRun?.status === "completed",
+        "workbench chain completes after resent steer",
+      );
+
+      assert.equal(sentPayloads.length, 2, "two steer HTTP attempts observed");
+      assert.equal(
+        sentPayloads[0].submissionId,
+        sentPayloads[1].submissionId,
+        "workbench reused exact same submissionId across dropped receipt retry",
+      );
+      assert.equal(sentPayloads[1].text, draftText);
+
+      const dbMatches = (await api.snapshot()).messages.filter(
+        (msg) => msg.author === "user" && msg.text === draftText,
+      );
+      assert.equal(dbMatches.length, 1, "DB recorded dropped-receipt steer exactly once");
+
+      const piMatches = (seenMessagesOnDelivery ?? []).filter(
+        ({ role, text }) => role === "user" && text === `<steer>${draftText}</steer>`,
+      );
+      assert.equal(piMatches.length, 1, "Pi received dropped-receipt steer exactly once");
+      console.log("steer-hop20 [7]: workbench reuses submissionId after dropped HTTP receipt");
+    } finally {
+      releaseTurn.resolve();
+      wb.close();
+    }
+  });
 }

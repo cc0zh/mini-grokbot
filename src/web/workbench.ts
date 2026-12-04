@@ -34,10 +34,12 @@ export type RunNotice = {
   action: [string, () => void] | undefined;
 };
 
+type PendingSteerRequest = { chainId: string; text: string; submissionId: string };
 type Composition = {
   material: string | null;
   note: string;
   pending: { body: SubmitRun; material?: string } | undefined;
+  pendingSteer: PendingSteerRequest | undefined;
   sending: boolean;
   steering: boolean;
 };
@@ -315,6 +317,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       material: readDraft(id),
       note: "",
       pending: undefined,
+      pendingSteer: undefined,
       sending: false,
       steering: false,
     };
@@ -404,7 +407,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     if (busy || unavailable) void reconcile(scope);
   }
 
-  async function steer(scope: ActiveThread, chainId: string, text: string) {
+  async function steer(scope: ActiveThread, request: PendingSteerRequest) {
     const { composition } = scope;
     if (
       current !== scope ||
@@ -421,9 +424,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     let sent = false;
     let needsReconcile = false;
     try {
-      const receipt = await client.steerRun(scope.id, chainId, {
-        submissionId: crypto.randomUUID(),
-        text,
+      const receipt = await client.steerRun(scope.id, request.chainId, {
+        submissionId: request.submissionId,
+        text: request.text,
       });
       if (scope.snapshot && !scope.snapshot.messages.some(({ id }) => id === receipt.message.id)) {
         updateSnapshot(scope, {
@@ -431,15 +434,21 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           messages: [...scope.snapshot.messages, receipt.message],
         });
       }
-      if (composition.material === text) {
+      if (composition.pendingSteer === request) composition.pendingSteer = undefined;
+      if (composition.material === request.text) {
         composition.material = "";
         writeDraft(scope.id, null);
       }
       sent = true;
     } catch (error) {
-      if (error instanceof RequestError && (error.status === 409 || error.status === 404)) {
-        needsReconcile = true;
-        composition.note = "接力刚结束，未发出的内容已保留，可直接发送。";
+      if (error instanceof RequestError && error.status < 500) {
+        if (composition.pendingSteer === request) composition.pendingSteer = undefined;
+        if (error.status === 409 || error.status === 404) {
+          needsReconcile = true;
+          composition.note = "接力刚结束，未发出的内容已保留，可直接发送。";
+        } else {
+          composition.note = "插话没有送达，已为你保留。";
+        }
       } else {
         composition.note = "插话没有送达，已为你保留。";
       }
@@ -638,6 +647,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   function edit(text: string) {
     if (!current?.snapshot) return;
     current.composition.material = text;
+    if (current.composition.pendingSteer?.text !== text) {
+      current.composition.pendingSteer = undefined;
+    }
     writeDraft(current.id, text);
     current.composition.note = "";
     render();
@@ -656,9 +668,20 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     const { material } = view;
     const activeRun = current.snapshot?.latestRun;
     if (activeRun?.status === "running") {
-      void steer(current, activeRun.handoffChainId, material);
+      const existing = current.composition.pendingSteer;
+      const request =
+        existing && existing.chainId === activeRun.handoffChainId && existing.text === material
+          ? existing
+          : {
+              chainId: activeRun.handoffChainId,
+              text: material,
+              submissionId: crypto.randomUUID(),
+            };
+      current.composition.pendingSteer = request;
+      void steer(current, request);
       return;
     }
+    current.composition.pendingSteer = undefined;
     current.composition.pending = {
       body: { submissionId: crypto.randomUUID(), text: material },
       material,

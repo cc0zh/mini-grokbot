@@ -62,7 +62,6 @@ type SteerResult =
   | { status: 409; code: "run_not_running" | "submission_conflict" };
 
 const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 15_000 };
-const MAX_STEER_RECEIPTS_PER_THREAD = 256;
 type IdleCause = keyof typeof idleWindowMs;
 type TimeoutCause = IdleCause | "run_hard" | "chain_hard";
 
@@ -127,7 +126,7 @@ export class RunService {
   private readonly pendingSteers = new Map<string, PendingSteer[]>();
   private readonly steerReceipts = new Map<
     string,
-    Map<string, { chainId: string; text: string; receipt: SteeredRun }>
+    Map<string, Map<string, { text: string; receipt: SteeredRun }>>
   >();
 
   constructor(
@@ -405,11 +404,16 @@ export class RunService {
         .get(threadId, runId);
       if (!row) return { status: 404, code: "run_not_found" };
       const targetChainId = String(row.handoff_chain_id);
-      const prior = this.steerReceipts.get(threadId)?.get(submission.submissionId);
-      if (prior) {
-        return prior.chainId === targetChainId && prior.text === submission.text
-          ? { status: 200, receipt: prior.receipt }
-          : { status: 409, code: "submission_conflict" };
+      const threadChains = this.steerReceipts.get(threadId);
+      if (threadChains) {
+        for (const [chainId, receipts] of threadChains) {
+          const prior = receipts.get(submission.submissionId);
+          if (prior) {
+            return chainId === targetChainId && prior.text === submission.text
+              ? { status: 200, receipt: prior.receipt }
+              : { status: 409, code: "submission_conflict" };
+          }
+        }
       }
       const active = this.active.get(threadId);
       if (!active || active.run.handoffChainId !== targetChainId) {
@@ -431,14 +435,16 @@ export class RunService {
       this.insertMessage(threadId, message);
       const frame = this.events.record(threadId, "message.committed", message);
       const receipt: SteeredRun = { run: structuredClone(active.run), message };
-      this.rememberSteerReceipt(threadId, submission.submissionId, {
-        chainId: targetChainId,
-        text: submission.text,
-        receipt,
-      });
       return { status: 200, receipt, frame, active };
     });
     if (outcome.status === 200 && outcome.frame && outcome.active) {
+      this.rememberSteerReceipt(
+        threadId,
+        outcome.receipt.run.handoffChainId,
+        submission.submissionId,
+        submission.text,
+        outcome.receipt,
+      );
       this.events.publish(threadId, outcome.frame);
       const { message } = outcome.receipt;
       const delivered = outcome.active.steerHandler?.(message.text) ?? false;
@@ -454,19 +460,22 @@ export class RunService {
 
   private rememberSteerReceipt(
     threadId: string,
+    chainId: string,
     submissionId: string,
-    entry: { chainId: string; text: string; receipt: SteeredRun },
+    text: string,
+    receipt: SteeredRun,
   ): void {
-    let receipts = this.steerReceipts.get(threadId);
-    if (!receipts) {
-      receipts = new Map();
-      this.steerReceipts.set(threadId, receipts);
+    let threadChains = this.steerReceipts.get(threadId);
+    if (!threadChains) {
+      threadChains = new Map();
+      this.steerReceipts.set(threadId, threadChains);
     }
-    if (receipts.size >= MAX_STEER_RECEIPTS_PER_THREAD) {
-      const oldest = receipts.keys().next().value;
-      if (oldest !== undefined) receipts.delete(oldest);
+    let chainReceipts = threadChains.get(chainId);
+    if (!chainReceipts) {
+      chainReceipts = new Map();
+      threadChains.set(chainId, chainReceipts);
     }
-    receipts.set(submissionId, entry);
+    chainReceipts.set(submissionId, { text, receipt });
   }
 
   private takePendingSteers(chainId: string): PendingSteer[] {
@@ -715,7 +724,15 @@ export class RunService {
         });
       }
     } finally {
-      if (!this.active.has(threadId)) this.pendingSteers.delete(active.run.handoffChainId);
+      if (!this.active.has(threadId)) {
+        this.pendingSteers.delete(active.run.handoffChainId);
+        const threadChains = this.steerReceipts.get(threadId);
+        if (threadChains) {
+          for (const chainId of threadChains.keys()) {
+            if (chainId !== active.run.handoffChainId) threadChains.delete(chainId);
+          }
+        }
+      }
       console.log(
         JSON.stringify({
           type: "run_summary",
