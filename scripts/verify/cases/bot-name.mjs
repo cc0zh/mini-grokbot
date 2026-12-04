@@ -75,6 +75,7 @@ export default async function verifyBotName() {
       color: "teal",
       roleSummary: "",
       instructions: "修订后 📌",
+      allowedTools: ["write_page", "write_memory", "handoff_to_bot"],
     });
     assert.deepEqual(
       (await expectT2Json(await request("/workspace", "GET"), 200)).bots.find(
