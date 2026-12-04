@@ -76,6 +76,7 @@ interface ActiveRun {
   draft: string | null;
   pageChange?: PageChange;
   handoffBotId?: BotId;
+  handoffNote?: string | undefined;
   chainStartedAt: number;
   steerHandler?: ((text: string) => boolean) | undefined;
 }
@@ -103,6 +104,9 @@ function runFromRow(db: DatabaseSync, row: Row) {
     startedAt: row.started_at,
     handoffChainId: row.handoff_chain_id,
     hop: Number(row.hop),
+    ...(row.handoff_note !== null && row.handoff_note !== undefined
+      ? { handoffNote: decodeText(row.handoff_note) }
+      : {}),
     status: row.status,
     botIds: db
       .prepare("SELECT bot_id FROM run_bots WHERE thread_id = ? AND run_id = ? ORDER BY position")
@@ -141,8 +145,8 @@ export class RunService {
         "INSERT INTO threads (id, name, created_at) VALUES (?, ?, ?)",
       );
       const insertBot = db.prepare(`
-        INSERT INTO bots (id, name, name_key, color, instructions, created_at)
-        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+        INSERT INTO bots (id, name, name_key, color, role_summary, instructions, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
       `);
       const insertMember = db.prepare(
         "INSERT INTO thread_bots (thread_id, bot_id, position) VALUES (?, ?, ?)",
@@ -156,6 +160,7 @@ export class RunService {
             bot.name,
             botNameKey(bot.name),
             bot.color,
+            bot.roleSummary,
             bot.instructions,
             createdAt,
           );
@@ -186,7 +191,7 @@ export class RunService {
         }));
       const bots = this.db
         .prepare(
-          "SELECT id, name, color, instructions FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
+          "SELECT id, name, color, role_summary AS roleSummary, instructions FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
         )
         .all()
         .map((row) => botSchema.parse(row));
@@ -197,7 +202,7 @@ export class RunService {
   bots(threadId: string): ThreadBot[] {
     return this.db
       .prepare(`
-        SELECT b.id, b.name, b.color, b.instructions, b.deleted_at FROM bots b
+        SELECT b.id, b.name, b.color, b.role_summary AS roleSummary, b.instructions, b.deleted_at FROM bots b
         LEFT JOIN thread_bots m ON m.bot_id = b.id AND m.thread_id = ? AND b.deleted_at IS NULL
         WHERE m.bot_id IS NOT NULL OR b.id IN (SELECT bot_id FROM messages WHERE thread_id = ?)
         ORDER BY m.position NULLS LAST, b.rowid
@@ -655,7 +660,7 @@ export class RunService {
         if (result.accepted) active.pageChange = proposed;
         return result;
       },
-      handoffToBot: (targetBotId) => {
+      handoffToBot: (targetBotId, handoffNote) => {
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
         if (targetBotId === botId) return { accepted: false, code: "self_handoff" };
         if (!active.roster.memberIds.includes(targetBotId))
@@ -663,6 +668,7 @@ export class RunService {
         if (active.handoffBotId) return { accepted: false, code: "handoff_already_staged" };
         if (run.hop >= MAX_HANDOFF_HOPS) return { accepted: false, code: "hop_limit_reached" };
         active.handoffBotId = targetBotId;
+        active.handoffNote = handoffNote;
         return { accepted: true };
       },
       toolStarted: (toolCallId, toolName, phrase) => {
@@ -802,6 +808,7 @@ export class RunService {
           handoffChainId: run.handoffChainId,
           hop: run.hop + 1,
           inputMessageId: run.inputMessageId,
+          ...(active.handoffNote ? { handoffNote: active.handoffNote } : {}),
           botIds: [bot.id],
           status: "running",
           activeBotId: null,
@@ -810,8 +817,8 @@ export class RunService {
         this.db
           .prepare(`
           INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
-            handoff_chain_id, hop, status, started_at)
-          VALUES (?, ?, NULL, ?, NULL, ?, ?, 'running', ?)
+            handoff_chain_id, hop, handoff_note, status, started_at)
+          VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, 'running', ?)
         `)
           .run(
             threadId,
@@ -819,6 +826,7 @@ export class RunService {
             nextRun.inputMessageId,
             nextRun.handoffChainId,
             nextRun.hop,
+            active.handoffNote ? encodeText(active.handoffNote) : null,
             endedAt,
           );
         this.db

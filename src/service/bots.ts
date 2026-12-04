@@ -19,13 +19,13 @@ export class BotGroups {
     return this.transaction(() => {
       const key = botNameKey(input.name);
       if (this.nameTaken(key)) return { status: 409, code: "bot_name_taken" } as const;
-      const bot = { id: randomUUID(), ...input };
+      const bot = { id: randomUUID(), ...input, roleSummary: input.roleSummary ?? "" };
       this.db
         .prepare(`
-          INSERT INTO bots (id, name, name_key, color, instructions, created_at)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO bots (id, name, name_key, color, role_summary, instructions, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
-        .run(bot.id, bot.name, key, bot.color, bot.instructions, now());
+        .run(bot.id, bot.name, key, bot.color, bot.roleSummary, bot.instructions, now());
       return { bot };
     });
   }
@@ -34,7 +34,7 @@ export class BotGroups {
     return this.transaction(() => {
       const row = this.db
         .prepare(
-          "SELECT id, name, color, instructions FROM bots WHERE id = ? AND deleted_at IS NULL",
+          "SELECT id, name, color, role_summary AS roleSummary, instructions FROM bots WHERE id = ? AND deleted_at IS NULL",
         )
         .get(id);
       if (!row) return { status: 404, code: "bot_not_found" } as const;
@@ -43,13 +43,16 @@ export class BotGroups {
         id,
         name: input.name ?? previous.name,
         color: input.color ?? previous.color,
+        roleSummary: input.roleSummary ?? previous.roleSummary,
         instructions: input.instructions ?? previous.instructions,
       };
       const key = botNameKey(bot.name);
       if (this.nameTaken(key, id)) return { status: 409, code: "bot_name_taken" } as const;
       this.db
-        .prepare("UPDATE bots SET name = ?, name_key = ?, color = ?, instructions = ? WHERE id = ?")
-        .run(bot.name, key, bot.color, bot.instructions, id);
+        .prepare(
+          "UPDATE bots SET name = ?, name_key = ?, color = ?, role_summary = ?, instructions = ? WHERE id = ?",
+        )
+        .run(bot.name, key, bot.color, bot.roleSummary, bot.instructions, id);
       return { bot };
     });
   }

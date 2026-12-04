@@ -4,6 +4,7 @@ import {
   type BotId,
   botIdSchema,
   type HandoffResult,
+  handoffNoteSchema,
   type PageChange,
   type PageWriteResult,
   pageChangeSchema,
@@ -12,7 +13,7 @@ import {
 export interface ToolContext {
   writePage(change: PageChange): PageWriteResult;
   beforeToolExecution?: (toolName: string) => Promise<void>;
-  handoffToBot(botId: BotId): HandoffResult;
+  handoffToBot(botId: BotId, handoffNote?: string): HandoffResult;
 }
 
 type ToolDefinition = Omit<AgentTool, "execute"> & {
@@ -21,7 +22,10 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
 };
 
 const pageToolArgs = z.strictObject({ change: pageChangeSchema });
-const handoffToolArgs = z.strictObject({ botId: botIdSchema });
+const handoffToolArgs = z.strictObject({
+  botId: botIdSchema,
+  handoffNote: handoffNoteSchema.optional(),
+});
 
 const TOOL_REGISTRY = Object.freeze({
   write_page: Object.freeze({
@@ -45,12 +49,13 @@ const TOOL_REGISTRY = Object.freeze({
     name: "handoff_to_bot",
     label: "交棒给 Bot",
     progressPhrase: "正在交棒",
-    description: "将当前任务交给同群另一位成员。交棒成功后只需输出简短交接说明。",
+    description:
+      "将当前任务交给同群另一位成员，建议在 handoffNote 中写明交给对方的具体任务与关注点。交棒成功后只需输出简短交接说明。",
     parameters: z.toJSONSchema(handoffToolArgs, { io: "input" }),
     async execute(context: ToolContext, args: unknown) {
       await context.beforeToolExecution?.("handoff_to_bot");
-      const { botId } = handoffToolArgs.parse(args);
-      const result = context.handoffToBot(botId);
+      const { botId, handoffNote } = handoffToolArgs.parse(args);
+      const result = context.handoffToBot(botId, handoffNote);
       return {
         content: [
           {

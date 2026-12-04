@@ -71,6 +71,7 @@ export async function createRelay({
               turn.toolFinished(toolCallId, toolName, durationMs, success),
             ...(beforeToolExecution ? { beforeToolExecution } : {}),
             ...(pendingSteers?.length ? { pendingSteers } : {}),
+            ...(run.handoffNote ? { handoffNote: run.handoffNote } : {}),
             handoffToBot: turn.handoffToBot,
             writePage: (change) => turn.writePage(change),
             setSteerHandler: turn.setSteerHandler,

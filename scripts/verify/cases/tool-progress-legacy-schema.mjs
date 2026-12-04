@@ -224,7 +224,7 @@ async function verifyLegacyVersion(version) {
     );
     const migrated = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 7);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 8);
       const migratedRuns = migrated
         .prepare(
           "SELECT rowid, id, handoff_chain_id AS handoffChainId, hop FROM runs ORDER BY rowid",
@@ -241,7 +241,6 @@ async function verifyLegacyVersion(version) {
       const after = contents(migrated);
       for (const table of [
         "threads",
-        "bots",
         "thread_bots",
         "messages",
         "run_bots",
@@ -252,7 +251,18 @@ async function verifyLegacyVersion(version) {
         assert.deepEqual(after[table].rows, history[table].rows, `${table} rows survive migration`);
       }
       assert.deepEqual(
-        after.runs.rows.map(({ handoff_chain_id: _, hop: _hop, ...row }) => row),
+        after.bots.rows.map(({ role_summary: _, ...row }) => row),
+        history.bots.rows.map((row) => ({ ...row })),
+        "bots rows survive migration",
+      );
+      assert(
+        after.bots.rows.every((row) => row.role_summary === ""),
+        "migrated bots default role_summary to empty string",
+      );
+      assert.deepEqual(
+        after.runs.rows.map(
+          ({ handoff_chain_id: _, hop: _hop, handoff_note: _note, ...row }) => row,
+        ),
         history.runs.rows.map((row) => ({ ...row })),
         "Run records and rowids survive",
       );
