@@ -17,7 +17,8 @@ import { SAMPLE_TEXT, toolIdsForBot } from "../presets.js";
 import { modelListSchema, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
-import { bindTools, type ToolContext, toolProgressPhrase } from "./tools.js";
+import { createToolGate, type ToolGatePolicy, wrapToolsWithGate } from "./tool-gate.js";
+import { bindTools, type ToolContext, toolProgressPhrase, toolRisk } from "./tools.js";
 
 export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
 export class ModelError extends Error {}
@@ -32,6 +33,7 @@ type BotTemplate = Pick<Bot, "id" | "name" | "instructions">;
 export interface TurnRequest extends ToolContext {
   runId: string;
   threadId: string;
+  hop: number;
   bot: BotTemplate;
   botsById: ReadonlyMap<BotId, Pick<Bot, "name">>;
   memberIds: readonly BotId[];
@@ -102,7 +104,11 @@ function offlineReply({ bot, input, memberIds, page }: TurnRequest) {
   return [fauxAssistantMessage(`${bot.name}已处理请求。`)];
 }
 
-export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScript) {
+export async function createPiTurn(
+  env: NodeJS.ProcessEnv,
+  mockScript?: MockScript,
+  toolGatePolicy?: ToolGatePolicy,
+) {
   const config = await resolveModelConfig(env);
   const apiSecret = config.mode === "live" ? config.apiKey : "";
   const models = createModels();
@@ -242,11 +248,33 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       }
     };
 
-    const tools = bindTools(toolIdsForBot(bot.id), {
-      writePage: (change) => effect(() => request.writePage(change)),
-      ...(request.beforeToolExecution ? { beforeToolExecution: request.beforeToolExecution } : {}),
-      handoffToBot: (botId) => effect(() => request.handoffToBot(botId)),
-    }).map((tool): typeof tool => ({
+    const tainted =
+      toolGatePolicy?.isTainted?.({
+        threadId: request.threadId,
+        runId: request.runId,
+        botId: bot.id,
+        hop: request.hop,
+        inputText: request.input.text,
+      }) ?? false;
+    const gate = createToolGate({
+      runId: request.runId,
+      threadId: request.threadId,
+      botId: bot.id,
+      hop: request.hop,
+      tainted,
+      policy: toolGatePolicy,
+    });
+    const tools = wrapToolsWithGate(
+      bindTools(toolIdsForBot(bot.id), {
+        writePage: (change) => effect(() => request.writePage(change)),
+        ...(request.beforeToolExecution
+          ? { beforeToolExecution: request.beforeToolExecution }
+          : {}),
+        handoffToBot: (botId) => effect(() => request.handoffToBot(botId)),
+      }),
+      gate,
+      toolRisk,
+    ).map((tool): typeof tool => ({
       ...tool,
       execute: (toolCallId, ...args) => {
         // Pi also emits tool_execution_start for calls rejected before execution.

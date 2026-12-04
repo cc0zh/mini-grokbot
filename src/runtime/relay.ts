@@ -9,17 +9,20 @@ import {
   ModelError,
   ModelOutputTruncatedError,
 } from "./pi.js";
+import type { ToolGatePolicy } from "./tool-gate.js";
 
 export async function createRelay({
   env = process.env,
   mockScript,
   beforeToolExecution,
+  toolGatePolicy,
 }: {
   env?: NodeJS.ProcessEnv;
   mockScript?: MockScript;
   beforeToolExecution?: (toolName: string) => Promise<void>;
+  toolGatePolicy?: ToolGatePolicy;
 } = {}): Promise<Relay> {
-  const modelTurn = await createPiTurn(env, mockScript);
+  const modelTurn = await createPiTurn(env, mockScript, toolGatePolicy);
   return {
     resolveBotOrder,
     async execute({
@@ -55,6 +58,7 @@ export async function createRelay({
           modelTurn({
             runId: run.id,
             threadId,
+            hop: run.hop,
             bot,
             botsById,
             memberIds,
