@@ -228,7 +228,9 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
             ? "这个对话太长了，装不下这次请求。材料已保留。"
             : run.reason === "model_config"
               ? "模型连不上：请检查 API 地址、密钥和模型名。材料已保留。"
-              : "接力提前停下了。材料已保留。";
+              : run.reason === "model_output_truncated"
+                ? "模型提前结束，回复未完成。原材料已保留，可缩小任务范围后再试。"
+                : "接力提前停下了。材料已保留。";
       notice.style = "failed";
       const runId = run.id;
       if (run.reason !== "model_config" && run.botIds.every((id) => availableIds.includes(id))) {

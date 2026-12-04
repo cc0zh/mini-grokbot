@@ -8,6 +8,7 @@ import {
   type MockScript,
   ModelConfigError,
   ModelError,
+  ModelOutputTruncatedError,
 } from "./pi.js";
 
 export async function createRelay({
@@ -82,6 +83,7 @@ export async function createRelay({
           return signal.reason?.name === "TimeoutError" ? "timeout" : "interrupted";
         if (error instanceof ContextOverflowError) return "context_overflow";
         if (error instanceof ModelConfigError) return "model_config";
+        if (error instanceof ModelOutputTruncatedError) return "model_output_truncated";
         return error instanceof ModelError ? "model_error" : "internal_error";
       } finally {
         signal.removeEventListener("abort", abort);

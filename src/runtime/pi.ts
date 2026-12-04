@@ -1,6 +1,7 @@
 import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
 import {
   type Api,
+  type AssistantMessage,
   createModels,
   createProvider,
   type FauxResponseStep,
@@ -10,9 +11,9 @@ import {
   type RefreshModelsContext,
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import type { Bot, BotId, BotMessage, Page, UserMessage } from "../contracts.js";
+import type { Bot, BotId, BotMessage, Page, RunFailure, UserMessage } from "../contracts.js";
 import { toolIdsForBot } from "../presets.js";
-import { modelListSchema, positiveContextWindow, resolveModelConfig } from "./model-config.js";
+import { modelListSchema, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
 import { bindTools, type ToolContext, toolProgressPhrase } from "./tools.js";
@@ -20,8 +21,9 @@ import { bindTools, type ToolContext, toolProgressPhrase } from "./tools.js";
 export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
 export class ModelError extends Error {}
 export class ModelConfigError extends ModelError {}
+export class ModelOutputTruncatedError extends ModelError {}
 export class ContextOverflowError extends Error {}
-const MAX_OUTPUT_TOKENS = 4_096;
+const OUTPUT_RESERVE_TOKENS = 4_096;
 const DEFAULT_CONTEXT_WINDOW = 273_000;
 export type HistoryMessage = UserMessage | Pick<BotMessage, "author" | "botId" | "text">;
 type BotTemplate = Pick<Bot, "id" | "name" | "instructions">;
@@ -58,9 +60,9 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
   const apiSecret = config.mode === "live" ? config.apiKey : "";
   const models = createModels();
   let liveModel: Model<Api> | undefined;
-  let modelContextPromise: Promise<void> | undefined;
+  let prepareLiveModel: (() => Promise<Model<Api>>) | undefined;
   if (config.mode === "live") {
-    const { baseUrl, apiKey, modelId, contextWindow } = config;
+    const { baseUrl, apiKey, modelId, contextWindow, maxTokens } = config;
     const provider = "openai-compatible";
     const baseLiveModel: Model<Api> = {
       id: modelId,
@@ -70,9 +72,8 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       api: "openai-completions",
       reasoning: false,
       input: ["text"],
-      // 0 is an uninitialized sentinel; live calls resolve it before preflight or dispatch.
-      contextWindow: contextWindow ?? 0,
-      maxTokens: MAX_OUTPUT_TOKENS,
+      contextWindow: contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+      maxTokens,
       // 未配置价格，不代表免费。
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
@@ -83,77 +84,63 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       auth: { apiKey: { name: "OPENAI_API_KEY", resolve: async () => ({ auth: { apiKey } }) } },
       models: [baseLiveModel],
       api: openAICompletionsApi(),
-      ...(contextWindow === undefined && {
-        fetchModels: async ({
-          baseUrl: refreshedBaseUrl,
-          credential,
+      fetchModels: async ({
+        baseUrl: refreshedBaseUrl,
+        credential,
+        signal,
+      }: RefreshModelsContext) => {
+        if (credential?.type !== "api_key" || !credential.key) return [];
+        const endpoint = `${(refreshedBaseUrl ?? baseUrl).replace(/\/+$/, "")}/models`;
+        const response = await fetch(endpoint, {
+          headers: { Authorization: `Bearer ${credential.key}`, Accept: "application/json" },
+          redirect: "error",
           signal,
-        }: RefreshModelsContext) => {
-          if (credential?.type !== "api_key" || !credential.key) return [];
-          const endpoint = `${(refreshedBaseUrl ?? baseUrl).replace(/\/+$/, "")}/models`;
-          const response = await fetch(endpoint, {
-            headers: { Authorization: `Bearer ${credential.key}`, Accept: "application/json" },
-            redirect: "error",
-            signal: AbortSignal.any([signal, AbortSignal.timeout(4_000)]),
-          });
-          if (!response.ok) {
-            await response.body?.cancel();
-            throw new Error("Model context metadata unavailable");
-          }
-          const list = modelListSchema.safeParse(await response.json());
-          if (!list.success) return [];
-          const matching = list.data.data.filter(({ id }) => id === modelId);
-          if (matching.length !== 1) return [];
-          const actualWindow = positiveContextWindow.safeParse(matching[0]?.context_window).data;
-          return actualWindow === undefined
-            ? []
-            : [{ ...baseLiveModel, contextWindow: actualWindow }];
-        },
-      }),
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error("Model metadata unavailable");
+        }
+        const list = modelListSchema.safeParse(await response.json());
+        if (!list.success) return [];
+        const [match, duplicate] = list.data.data.filter(({ id }) => id === modelId);
+        if (!match || duplicate) return [];
+        const { context_window, max_output_tokens } = match;
+        return [
+          {
+            ...baseLiveModel,
+            contextWindow: contextWindow ?? context_window ?? DEFAULT_CONTEXT_WINDOW,
+            maxTokens: Math.min(maxTokens, max_output_tokens ?? maxTokens),
+          },
+        ];
+      },
     };
     models.setProvider(createProvider(providerDefinition));
 
-    if (contextWindow !== undefined) liveModel.contextWindow = contextWindow;
-
-    async function prepareLiveModel(signal: AbortSignal) {
-      if (config.mode !== "live" || config.contextWindow !== undefined) return;
-      modelContextPromise ??= (async () => {
+    let discovery: Promise<Model<Api>> | undefined;
+    prepareLiveModel = () => {
+      // The catalog is shared across Runs; one user's Stop should not cancel another Run's lookup.
+      discovery ??= (async () => {
         const result = await models.refresh({
           providers: [provider],
           force: true,
-          signal: AbortSignal.any([signal, AbortSignal.timeout(4_000)]),
+          signal: AbortSignal.timeout(4_000),
         });
-        const refreshed = models.getModel(provider, modelId);
-        if (signal.aborted) throw signal.reason;
-        const contextWindow =
-          !result.aborted && !result.errors.has(provider) && refreshed?.contextWindow
-            ? refreshed.contextWindow
-            : DEFAULT_CONTEXT_WINDOW;
-        liveModel = { ...baseLiveModel, contextWindow };
+        return (
+          (!result.aborted && !result.errors.has(provider)
+            ? models.getModel(provider, modelId)
+            : undefined) ?? baseLiveModel
+        );
       })();
-      try {
-        await modelContextPromise;
-      } catch (error) {
-        modelContextPromise = undefined;
-        throw error;
-      }
-    }
-
-    return async function modelTurn(request: TurnRequest): Promise<string> {
-      await prepareLiveModel(request.signal);
-      return runModelTurn(request);
+      return discovery;
     };
   }
 
   return async function modelTurn(request: TurnRequest): Promise<string> {
-    return runModelTurn(request);
-  };
-
-  async function runModelTurn(request: TurnRequest): Promise<string> {
     const { bot, botsById, memberIds, signal } = request;
     const started = performance.now();
     let firstTokenMs: number | undefined;
     let upstreamStatus: number | undefined;
+    let requestedMaxTokens: number | undefined;
     let turnLogged = false;
     const peers = memberIds
       .filter((id) => id !== bot.id)
@@ -181,7 +168,7 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       model = {
         ...mockModel,
         contextWindow: config.contextWindow ?? mockModel.contextWindow,
-        maxTokens: MAX_OUTPUT_TOKENS,
+        maxTokens: config.maxTokens,
       };
       streamFn = (model, context, options) => scripted.streamSimple(model, context, options);
     }
@@ -212,7 +199,7 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
         tools,
       },
       toolExecution: "sequential",
-      streamFn(model, context, options) {
+      async streamFn(model, context, options) {
         // Pi has assembled the system prompt, tool declarations and conversation by now.
         // This boundary also sees assistant/tool messages on calls after tool execution.
         const transcript = context.messages.map((message) => {
@@ -227,16 +214,33 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
           }
           return { role, content };
         });
-        if (
-          estimateTextTokens(JSON.stringify(transcript)) >
-          model.contextWindow - model.maxTokens
-        ) {
+        // An explicit window can reject oversized input without making even a catalog request.
+        const discovered =
+          config.contextWindow === undefined ? await prepareLiveModel?.() : undefined;
+        const remaining =
+          (discovered ?? model).contextWindow - estimateTextTokens(JSON.stringify(transcript));
+        if (remaining < OUTPUT_RESERVE_TOKENS) {
           contextOverflow = new ContextOverflowError("Request exceeds model context budget");
           throw contextOverflow;
         }
+        const requestModel = discovered ?? (await prepareLiveModel?.()) ?? model;
+        signal.throwIfAborted();
         upstreamStatus = undefined;
-        return streamFn(model, context, {
+        requestedMaxTokens = undefined;
+        return streamFn(requestModel, context, {
           ...options,
+          maxTokens: Math.min(requestModel.maxTokens, remaining),
+          async onPayload(payload, payloadModel) {
+            const replacement = await options?.onPayload?.(payload, payloadModel);
+            const actual = replacement === undefined ? payload : replacement;
+            if (actual && typeof actual === "object") {
+              const fields = actual as Record<string, unknown>;
+              const limit = fields.max_tokens ?? fields.max_completion_tokens;
+              if (typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0)
+                requestedMaxTokens = limit;
+            }
+            return replacement;
+          },
           onResponse: (response, responseModel) => {
             if (typeof response.status === "number") upstreamStatus = response.status;
             options?.onResponse?.(response, responseModel);
@@ -246,6 +250,39 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
     });
 
     let text = "";
+    let assistant: AssistantMessage | undefined;
+    function logTurn(result: RunFailure | "success", details?: Record<string, string>) {
+      const usage = assistant?.usage;
+      console.log(
+        JSON.stringify({
+          type: "bot_turn",
+          runId: request.runId,
+          threadId: request.threadId,
+          botId: bot.id,
+          durationMs: Math.round(performance.now() - started),
+          firstTokenMs: firstTokenMs === undefined ? undefined : Math.round(firstTokenMs),
+          result,
+          upstreamStatus,
+          promptLength: userPrompt.length,
+          replyLength: text.length,
+          stopReason: assistant?.stopReason,
+          rawStopReason:
+            typeof assistant?.rawStopReason === "string"
+              ? redactSecret(assistant.rawStopReason, apiSecret).slice(0, 240)
+              : undefined,
+          requestedMaxTokens,
+          usage: usage && {
+            prompt: Number.isFinite(usage.input) ? usage.input : undefined,
+            completion: Number.isFinite(usage.output) ? usage.output : undefined,
+            cacheRead: Number.isFinite(usage.cacheRead) ? usage.cacheRead : undefined,
+            cacheWrite: Number.isFinite(usage.cacheWrite) ? usage.cacheWrite : undefined,
+            reasoning: Number.isFinite(usage.reasoning) ? usage.reasoning : undefined,
+          },
+          ...details,
+        }),
+      );
+      turnLogged = true;
+    }
     const unsubscribe = agent.subscribe((event) => {
       if (event.type === "tool_execution_start") {
         effect(() => request.onToolStarted(event.toolName, toolProgressPhrase(event.toolName)));
@@ -280,12 +317,17 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
     signal.addEventListener("abort", abort, { once: true });
     try {
       await agent.prompt(userPrompt);
+      const last = agent.state.messages.at(-1);
+      assistant = last?.role === "assistant" ? last : undefined;
       signal.throwIfAborted();
       if (effectFailed) throw effectError;
       // Agent converts streamFn throws to an assistant error; recover our business failure here.
       if (contextOverflow) throw contextOverflow;
-      const last = agent.state.messages.at(-1);
-      const assistant = last?.role === "assistant" ? last : undefined;
+      if (assistant?.stopReason === "length") {
+        const message = "Model reply ended at the output limit";
+        logTurn("model_output_truncated", { message });
+        throw new ModelOutputTruncatedError(message);
+      }
       if (
         assistant?.stopReason !== "stop" ||
         !assistant?.content.some((block) => block.type === "text" && block.text.trim()) ||
@@ -306,104 +348,30 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
           authFailure ||
           ((status === 400 || status === 404) &&
             isKnownConfigFailure(details.message ?? raw, details.code));
-        console.log(
-          JSON.stringify({
-            type: "bot_turn",
-            runId: request.runId,
-            threadId: request.threadId,
-            botId: bot.id,
-            durationMs: Math.round(performance.now() - started),
-            ...(firstTokenMs === undefined ? {} : { firstTokenMs: Math.round(firstTokenMs) }),
-            result: reason ? "model_config" : "model_error",
-            ...(status === undefined ? {} : { upstreamStatus: status }),
-            promptLength: userPrompt.length,
-            replyLength: text.length,
-            ...(details.type ? { upstreamType: redactSecret(details.type, apiSecret) } : {}),
-            ...(details.code ? { upstreamCode: redactSecret(details.code, apiSecret) } : {}),
-            message,
-            ...(assistant?.usage
-              ? {
-                  usage: {
-                    ...(Number.isFinite(assistant.usage.input)
-                      ? { prompt: assistant.usage.input }
-                      : {}),
-                    ...(Number.isFinite(assistant.usage.output)
-                      ? { completion: assistant.usage.output }
-                      : {}),
-                    ...(Number.isFinite(assistant.usage.cacheRead)
-                      ? { cacheRead: assistant.usage.cacheRead }
-                      : {}),
-                    ...(Number.isFinite(assistant.usage.cacheWrite)
-                      ? { cacheWrite: assistant.usage.cacheWrite }
-                      : {}),
-                  },
-                }
-              : {}),
-          }),
-        );
-        turnLogged = true;
+        logTurn(reason ? "model_config" : "model_error", {
+          ...(details.type ? { upstreamType: redactSecret(details.type, apiSecret) } : {}),
+          ...(details.code ? { upstreamCode: redactSecret(details.code, apiSecret) } : {}),
+          message,
+        });
         throw reason ? new ModelConfigError(message) : new ModelError(message);
       }
-      console.log(
-        JSON.stringify({
-          type: "bot_turn",
-          runId: request.runId,
-          threadId: request.threadId,
-          botId: bot.id,
-          durationMs: Math.round(performance.now() - started),
-          ...(firstTokenMs === undefined ? {} : { firstTokenMs: Math.round(firstTokenMs) }),
-          result: "success",
-          ...(upstreamStatus === undefined ? {} : { upstreamStatus }),
-          promptLength: userPrompt.length,
-          replyLength: text.length,
-          ...(assistant.usage
-            ? {
-                usage: {
-                  ...(Number.isFinite(assistant.usage.input)
-                    ? { prompt: assistant.usage.input }
-                    : {}),
-                  ...(Number.isFinite(assistant.usage.output)
-                    ? { completion: assistant.usage.output }
-                    : {}),
-                  ...(Number.isFinite(assistant.usage.cacheRead)
-                    ? { cacheRead: assistant.usage.cacheRead }
-                    : {}),
-                  ...(Number.isFinite(assistant.usage.cacheWrite)
-                    ? { cacheWrite: assistant.usage.cacheWrite }
-                    : {}),
-                },
-              }
-            : {}),
-        }),
-      );
-      turnLogged = true;
+      logTurn("success");
       return text;
     } finally {
       if (!turnLogged)
-        console.log(
-          JSON.stringify({
-            type: "bot_turn",
-            runId: request.runId,
-            threadId: request.threadId,
-            botId: bot.id,
-            durationMs: Math.round(performance.now() - started),
-            ...(firstTokenMs === undefined ? {} : { firstTokenMs: Math.round(firstTokenMs) }),
-            result: contextOverflow
-              ? "context_overflow"
-              : signal.aborted
-                ? signal.reason?.name === "TimeoutError"
-                  ? "timeout"
-                  : "interrupted"
-                : "model_error",
-            ...(upstreamStatus === undefined ? {} : { upstreamStatus }),
-            promptLength: userPrompt.length,
-            replyLength: text.length,
-          }),
+        logTurn(
+          contextOverflow
+            ? "context_overflow"
+            : signal.aborted
+              ? signal.reason?.name === "TimeoutError"
+                ? "timeout"
+                : "interrupted"
+              : "model_error",
         );
       signal.removeEventListener("abort", abort);
       unsubscribe();
     }
-  }
+  };
 }
 
 function redactSecret(message: string, key: string): string {

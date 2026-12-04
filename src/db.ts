@@ -22,7 +22,31 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const satisfies readonly SseEventName[];
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 4;
+const schemaVersion = 5;
+
+const runsDefinition = `(
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    id TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    input_message_id TEXT NOT NULL,
+    retry_run_id TEXT,
+    active_bot_id TEXT,
+    status TEXT NOT NULL CHECK (status IN (${runStatuses})),
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    failure_code TEXT CHECK (failure_code IN (${runFailures})),
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, submission_id),
+    FOREIGN KEY (thread_id, input_message_id) REFERENCES messages(thread_id, id),
+    FOREIGN KEY (thread_id, retry_run_id) REFERENCES runs(thread_id, id),
+    FOREIGN KEY (thread_id, id, active_bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
+    CHECK (retry_run_id <> id),
+    CHECK (
+      (status = '${running}' AND ended_at IS NULL AND failure_code IS NULL)
+      OR (status = '${completed}' AND ended_at IS NOT NULL AND failure_code IS NULL AND active_bot_id IS NULL)
+      OR (status = '${failed}' AND ended_at IS NOT NULL AND failure_code IS NOT NULL AND active_bot_id IS NULL)
+    )
+  ) STRICT`;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS threads (
@@ -68,29 +92,7 @@ const schema = `
     CHECK ((bot_id IS NULL) = (run_id IS NULL))
   ) STRICT;
 
-  CREATE TABLE IF NOT EXISTS runs (
-    thread_id TEXT NOT NULL REFERENCES threads(id),
-    id TEXT NOT NULL,
-    submission_id TEXT NOT NULL,
-    input_message_id TEXT NOT NULL,
-    retry_run_id TEXT,
-    active_bot_id TEXT,
-    status TEXT NOT NULL CHECK (status IN (${runStatuses})),
-    started_at TEXT NOT NULL,
-    ended_at TEXT,
-    failure_code TEXT CHECK (failure_code IN (${runFailures})),
-    PRIMARY KEY (thread_id, id),
-    UNIQUE (thread_id, submission_id),
-    FOREIGN KEY (thread_id, input_message_id) REFERENCES messages(thread_id, id),
-    FOREIGN KEY (thread_id, retry_run_id) REFERENCES runs(thread_id, id),
-    FOREIGN KEY (thread_id, id, active_bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
-    CHECK (retry_run_id <> id),
-    CHECK (
-      (status = '${running}' AND ended_at IS NULL AND failure_code IS NULL)
-      OR (status = '${completed}' AND ended_at IS NOT NULL AND failure_code IS NULL AND active_bot_id IS NULL)
-      OR (status = '${failed}' AND ended_at IS NOT NULL AND failure_code IS NOT NULL AND active_bot_id IS NULL)
-    )
-  ) STRICT;
+  CREATE TABLE IF NOT EXISTS runs ${runsDefinition};
 
   CREATE UNIQUE INDEX IF NOT EXISTS one_active_run_per_thread
     ON runs(thread_id) WHERE status = '${running}';
@@ -136,18 +138,36 @@ const schema = `
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
-    db.exec("PRAGMA foreign_keys = ON;");
+    // The v4 table swap must not drop or retarget inbound foreign keys. SQLite
+    // only allows changing FK enforcement outside a transaction.
+    db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN IMMEDIATE;");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (
+    if (version === 4) {
+      // Keep rowids: Run history uses them to identify the latest Run in a thread.
+      db.exec(`
+        CREATE TABLE runs_v5 ${runsDefinition};
+        INSERT INTO runs_v5 (rowid, thread_id, id, submission_id, input_message_id,
+          retry_run_id, active_bot_id, status, started_at, ended_at, failure_code)
+          SELECT rowid, thread_id, id, submission_id, input_message_id,
+            retry_run_id, active_bot_id, status, started_at, ended_at, failure_code FROM runs;
+        DROP TABLE runs;
+        ALTER TABLE runs_v5 RENAME TO runs;
+      `);
+    } else if (
       version !== schemaVersion &&
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get()
+      (version !== 0 ||
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get())
     ) {
       throw new Error(
         `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
       );
     }
-    db.exec(`${schema} PRAGMA user_version = ${schemaVersion}; COMMIT;`);
+    db.exec(schema); // Also recreates the two runs indexes dropped by the swap.
+    if (version === 4 && db.prepare("PRAGMA foreign_key_check").get()) {
+      throw new Error("数据库版本 4 升级失败：外键检查不通过。");
+    }
+    db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);
     return db;
   } catch (error) {
     db.close();
