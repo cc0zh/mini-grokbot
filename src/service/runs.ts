@@ -47,15 +47,19 @@ type CancelResult =
   | { status: 404; code: "run_not_found" }
   | { status: 409; code: "run_not_running" };
 
+const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 15_000 };
+type IdleCause = keyof typeof idleWindowMs;
+type TimeoutCause = IdleCause | "run_hard";
+
 interface ActiveRun {
   run: RunningRun;
   roster: RunRoster;
   controller: AbortController;
   elapsedFrom: number;
-  timer: NodeJS.Timeout;
+  idle: { cause: IdleCause; deadline: number } | undefined;
+  timer?: NodeJS.Timeout;
   committed: number;
   draft: string | null;
-  summaryLogged: boolean;
   pageChange?: PageChange;
 }
 
@@ -236,6 +240,7 @@ export class RunService {
     }
     let accepted: SseEvent | undefined;
     let roster: RunRoster | undefined;
+    const elapsedFrom = performance.now();
     const result = this.transaction<SubmitResult>(() => {
       const replay = this.replaySubmission(threadId, submission);
       if (replay) return replay;
@@ -311,7 +316,7 @@ export class RunService {
     });
     if (accepted && roster && result.status === 202 && result.receipt.run.status === "running") {
       this.events.publish(threadId, accepted);
-      this.launch(threadId, result.receipt.run, roster);
+      this.launch(threadId, result.receipt.run, roster, elapsedFrom);
     }
     return result;
   }
@@ -351,23 +356,22 @@ export class RunService {
 
   stop(): void {
     for (const [threadId, active] of this.active) {
-      this.finishActive(threadId, active, "interrupted");
+      if (this.isLive(threadId, active)) this.finishActive(threadId, active, "interrupted");
     }
   }
 
-  private launch(threadId: string, run: RunningRun, roster: RunRoster): void {
+  private launch(threadId: string, run: RunningRun, roster: RunRoster, elapsedFrom: number): void {
     const active: ActiveRun = {
       run,
       roster,
       controller: new AbortController(),
-      elapsedFrom: performance.now(),
+      elapsedFrom,
+      idle: undefined,
       committed: 0,
       draft: null,
-      summaryLogged: false,
-      timer: setTimeout(() => this.finishActive(threadId, active, "timeout"), RUN_TIMEOUT_MS),
     };
-    active.timer.unref();
     this.active.set(threadId, active);
+    this.armTimeout(threadId, active);
     // Submission commits and returns independently of the executor and of all subscribers.
     setImmediate(() => void this.execute(threadId, active));
   }
@@ -395,9 +399,34 @@ export class RunService {
 
   private isLive(threadId: string, active: ActiveRun): boolean {
     if (this.active.get(threadId) !== active) return false;
-    if (performance.now() - active.elapsedFrom < RUN_TIMEOUT_MS) return true;
-    this.finishActive(threadId, active, "timeout");
+    const { deadline, cause } = this.nextTimeout(active);
+    if (performance.now() < deadline) return true;
+    this.finishActive(threadId, active, "timeout", cause);
     return false;
+  }
+
+  private nextTimeout(active: ActiveRun): { deadline: number; cause: TimeoutCause } {
+    const hard = active.elapsedFrom + RUN_TIMEOUT_MS;
+    return active.idle && active.idle.deadline < hard
+      ? active.idle
+      : { deadline: hard, cause: "run_hard" };
+  }
+
+  private setIdle(threadId: string, active: ActiveRun, cause?: IdleCause): void {
+    active.idle = cause && { cause, deadline: performance.now() + idleWindowMs[cause] };
+    this.armTimeout(threadId, active);
+  }
+
+  private armTimeout(threadId: string, active: ActiveRun): void {
+    clearTimeout(active.timer);
+    const { deadline } = this.nextTimeout(active);
+    active.timer = setTimeout(
+      () => {
+        // Keep the absolute deadlines even if a timer wakes before the monotonic clock's deadline.
+        if (this.isLive(threadId, active)) this.armTimeout(threadId, active);
+      },
+      Math.ceil(deadline - performance.now()),
+    ).unref();
   }
 
   private startBot(threadId: string, active: ActiveRun, botId: BotId): RelayTurn {
@@ -417,13 +446,24 @@ export class RunService {
     });
     run.activeBotId = botId;
     active.draft = "";
+    this.setIdle(threadId, active, "idle_model");
     this.events.publish(threadId, event);
     const isTurn = () =>
       this.isLive(threadId, active) && run.activeBotId === botId && active.draft !== null;
     const canWritePage = toolIdsForBot(botId).includes("write_page");
+    let tool: { id: string; name: string } | undefined;
     return {
+      noteThinking: () => {
+        if (!isTurn() || tool) return;
+        this.setIdle(
+          threadId,
+          active,
+          active.idle?.cause === "idle_text" ? "idle_text" : "idle_model",
+        );
+      },
       appendText: (text) => {
-        if (!isTurn()) return;
+        if (!isTurn() || !text) return;
+        if (!tool && text.trim()) this.setIdle(threadId, active, "idle_text");
         const draft = active.draft + text;
         const frame = this.transaction(() =>
           this.events.record(threadId, "run.text_delta", { runId: run.id, botId, text }),
@@ -451,6 +491,7 @@ export class RunService {
         active.committed += 1;
         active.draft = null;
         run.activeBotId = null;
+        this.setIdle(threadId, active);
         this.events.publish(threadId, frame);
       },
       writePage: (change) => {
@@ -462,8 +503,10 @@ export class RunService {
         if (result.accepted) active.pageChange = proposed;
         return result;
       },
-      toolStarted: (toolName, phrase) => {
-        if (!isTurn()) return;
+      toolStarted: (toolCallId, toolName, phrase) => {
+        if (!isTurn() || tool) return;
+        tool = { id: toolCallId, name: toolName };
+        this.setIdle(threadId, active, "idle_tool");
         this.events.publishEphemeral(threadId, "run.tool_started", {
           runId: run.id,
           botId,
@@ -471,8 +514,11 @@ export class RunService {
           phrase,
         });
       },
-      toolFinished: (toolName, durationMs, success) => {
-        if (!isTurn()) return;
+      toolFinished: (toolCallId, toolName, durationMs, success) => {
+        if (!isTurn() || tool?.id !== toolCallId || tool.name !== toolName) return;
+        tool = undefined;
+        // A new model response after a tool starts in the first-token/reasoning phase.
+        this.setIdle(threadId, active, "idle_model");
         this.events.publishEphemeral(threadId, "run.tool_finished", {
           runId: run.id,
           botId,
@@ -484,7 +530,13 @@ export class RunService {
     };
   }
 
-  private finishActive(threadId: string, active: ActiveRun, failure?: RunFailure) {
+  private finishActive(
+    threadId: string,
+    active: ActiveRun,
+    failure?: RunFailure,
+    timeoutCause?: TimeoutCause,
+  ) {
+    if (this.active.get(threadId) !== active) return;
     clearTimeout(active.timer);
     this.active.delete(threadId);
     try {
@@ -506,19 +558,17 @@ export class RunService {
         });
       }
     } finally {
-      if (!active.summaryLogged) {
-        active.summaryLogged = true;
-        console.log(
-          JSON.stringify({
-            type: "run_summary",
-            runId: active.run.id,
-            threadId,
-            durationMs: Math.round(performance.now() - active.elapsedFrom),
-            result: failure ?? "success",
-            botCount: active.run.botIds.length,
-          }),
-        );
-      }
+      console.log(
+        JSON.stringify({
+          type: "run_summary",
+          runId: active.run.id,
+          threadId,
+          durationMs: Math.round(performance.now() - active.elapsedFrom),
+          result: failure ?? "success",
+          timeoutCause,
+          botCount: active.run.botIds.length,
+        }),
+      );
       if (failure) {
         active.controller.abort(
           failure === "timeout" ? new DOMException("Run timed out", "TimeoutError") : undefined,

@@ -220,10 +220,10 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       notice.style = "failed";
       notice.action = ["核对发送", () => current && void submit(current)];
     } else if (run?.status === "failed") {
-      notice.title = "这次没完成";
+      notice.title = run.reason === "timeout" ? "接力超时" : "这次没完成";
       notice.detail =
         run.reason === "timeout"
-          ? "等了 90 秒，接力还没结束。材料已保留。"
+          ? "这次接力未能及时完成。材料已保留，可以重试，也可以把任务拆小再发送。"
           : run.reason === "context_overflow"
             ? "这个对话太长了，装不下这次请求。材料已保留。"
             : run.reason === "model_config"

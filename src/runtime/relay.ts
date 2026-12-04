@@ -64,10 +64,12 @@ export async function createRelay({
               input,
               page,
               signal,
+              onThinking: () => turn.noteThinking(),
               onText: (delta) => turn.appendText(delta),
-              onToolStarted: (toolName, phrase) => turn.toolStarted(toolName, phrase),
-              onToolFinished: (toolName, durationMs, success) =>
-                turn.toolFinished(toolName, durationMs, success),
+              onToolStarted: (toolCallId, toolName, phrase) =>
+                turn.toolStarted(toolCallId, toolName, phrase),
+              onToolFinished: (toolCallId, toolName, durationMs, success) =>
+                turn.toolFinished(toolCallId, toolName, durationMs, success),
               ...(beforeToolExecution ? { beforeToolExecution } : {}),
               writePage: (change) => turn.writePage(change),
             }),
