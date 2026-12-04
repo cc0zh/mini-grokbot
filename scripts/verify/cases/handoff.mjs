@@ -173,6 +173,11 @@ export default async function verifyHandoff() {
         frames.push(frame);
         if (frame.event === "run.completed" && frame.data.nextRun === null) break;
       }
+    } catch (error) {
+      throw new Error(
+        `${error.message} (received frames: ${JSON.stringify(frames.map(({ id, event }) => [id, event]))})`,
+        { cause: error },
+      );
     } finally {
       await stream.close();
     }
