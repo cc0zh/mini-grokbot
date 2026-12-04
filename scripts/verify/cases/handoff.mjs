@@ -134,7 +134,8 @@ export default async function verifyHandoff() {
       assert.deepEqual(await api.snapshot(), before, `${code} creates no message or Run`);
     }
 
-    const stream = await api.openEvents(before.eventCursor);
+    const wire = [];
+    const stream = await api.openEvents(before.eventCursor, (line) => wire.push(line));
     const submission = { submissionId: "handoff-e2e", text: "请检查记录并交棒。@文稿" };
     const { run: root, input } = await expectT2Json(await api.submit(submission), 202);
     assert.equal(root.hop, 0);
@@ -174,8 +175,9 @@ export default async function verifyHandoff() {
         if (frame.event === "run.completed" && frame.data.nextRun === null) break;
       }
     } catch (error) {
+      const latest = await api.snapshot().catch(() => null);
       throw new Error(
-        `${error.message} (received frames: ${JSON.stringify(frames.map(({ id, event }) => [id, event]))})`,
+        `${error.message} (beforeCursor=${before.eventCursor}, latestCursor=${latest?.eventCursor}, received frames: ${JSON.stringify(frames.map(({ id, event }) => [id, event]))}, wireLines: ${wire.length}, tail: ${JSON.stringify(wire.slice(-8))})`,
         { cause: error },
       );
     } finally {
