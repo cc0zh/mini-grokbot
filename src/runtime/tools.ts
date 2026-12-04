@@ -83,7 +83,7 @@ const TOOL_REGISTRY = Object.freeze({
     risk: "handoff",
     progressPhrase: "正在交棒",
     description:
-      "将当前任务交给同群另一位成员，建议在 handoffNote 中写明交给对方的具体任务与关注点。交棒成功后只需输出简短交接说明。",
+      "将需另一成员接手的下一阶段交棒给对方，建议在 handoffNote 写明任务与约束。已完成或待用户答复时直接结束，不要回踢；成功后只输出简短交接说明。",
     parameters: z.toJSONSchema(handoffToolArgs, { io: "input" }),
     prepareArguments(args: unknown) {
       return handoffToolArgs.parse(args);
@@ -99,7 +99,9 @@ const TOOL_REGISTRY = Object.freeze({
             text:
               !result.accepted && result.code === "hop_limit_reached"
                 ? `${JSON.stringify(result)}。已到接力跳数上限，请直接完成最终答复，不再交棒。`
-                : JSON.stringify(result),
+                : !result.accepted && result.code === "bot_turn_limit_reached"
+                  ? `${JSON.stringify(result)}。该成员在本条接力链的发言次数已达上限，不再交给该成员；如无其他合适成员接手，请直接向用户完成最终答复。`
+                  : JSON.stringify(result),
           },
         ],
         details: result,

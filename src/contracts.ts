@@ -2,7 +2,8 @@ import { z } from "zod";
 
 export const RUN_TIMEOUT_MS = 90_000;
 export const CHAIN_TIMEOUT_MS = 360_000;
-export const MAX_HANDOFF_HOPS = 20;
+export const MAX_HANDOFF_HOPS = 6;
+export const MAX_BOT_TURNS_PER_CHAIN = 2;
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -103,7 +104,8 @@ export const completedRunSchema = z.strictObject({
   status: z.literal(runStatusSchema.enum.completed),
   endedAt: timestamp,
   handoffChainId: id,
-  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
+  // Historical DBs created when MAX_HANDOFF_HOPS was higher may contain terminal rows above the current cap.
+  hop: z.int().nonnegative(),
 });
 export const failedRunSchema = z.strictObject({
   ...runFields,
@@ -111,7 +113,7 @@ export const failedRunSchema = z.strictObject({
   endedAt: timestamp,
   reason: runFailureSchema,
   handoffChainId: id,
-  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
+  hop: z.int().nonnegative(),
 });
 export const runSchema = z.discriminatedUnion("status", [
   runningRunSchema,
@@ -461,7 +463,8 @@ export type HandoffResult =
         | "self_handoff"
         | "bot_not_in_thread"
         | "handoff_already_staged"
-        | "hop_limit_reached";
+        | "hop_limit_reached"
+        | "bot_turn_limit_reached";
     };
 export type Workspace = z.infer<typeof workspaceSchema>;
 export type ThreadSnapshot = z.infer<typeof threadSnapshotSchema>;

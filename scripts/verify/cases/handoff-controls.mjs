@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { MAX_HANDOFF_HOPS } from "../../../dist/contracts.js";
 import { resolveBotOrder } from "../../../dist/runtime/mentions.js";
 import { expectT2Json, finishT2Run, waitForT2Fixture, withT2Service } from "../service.mjs";
 
@@ -16,6 +17,7 @@ export default async function verifyHandoffControls() {
     const downstream = Promise.withResolvers();
     let outsideId;
     let originalInput;
+    let ringBots = [analyst, chief];
     const results = [];
     await api.startRelay({
       resolveBotOrder,
@@ -28,7 +30,7 @@ export default async function verifyHandoffControls() {
           return;
         }
         const request = messages.find(({ id }) => id === run.inputMessageId);
-        const peer = bot === analyst ? chief : analyst;
+        const peer = ringBots[(ringBots.indexOf(bot) + 1) % ringBots.length];
         if (request.text.includes("跳数上限")) {
           if (run.hop === 0) {
             results.push(turn.handoffToBot(bot), turn.handoffToBot(outsideId));
@@ -71,6 +73,25 @@ export default async function verifyHandoffControls() {
       await api.request("/api/v1/groups", json("POST", { name: "其他群", botIds: [outsideId] })),
       201,
     );
+    const extra1 = await expectT2Json(
+      await api.request(
+        "/api/v1/bots",
+        json("POST", { name: "复核", color: "green", instructions: "" }),
+      ),
+      201,
+    );
+    const extra2 = await expectT2Json(
+      await api.request(
+        "/api/v1/bots",
+        json("POST", { name: "终审", color: "orange", instructions: "" }),
+      ),
+      201,
+    );
+    ringBots = [analyst, chief, extra1.id, extra2.id];
+    await expectT2Json(
+      await api.request("/api/v1/groups/default", json("PATCH", { botIds: ringBots })),
+      200,
+    );
     const before = await api.snapshot();
     const stream = await api.openEvents(before.eventCursor);
     let first;
@@ -79,15 +100,16 @@ export default async function verifyHandoffControls() {
         await api.submit({ submissionId: "limit", text: "@简报整理 跳数上限" }),
         202,
       ));
+      const expectedRuns = MAX_HANDOFF_HOPS + 1;
       const completed = [];
-      while (completed.length < 21) {
+      while (completed.length < expectedRuns) {
         const { event, data } = await stream.next();
         assert.notEqual(event, "run.failed");
         if (event === "run.completed") completed.push(data);
       }
       assert.deepEqual(
         completed.map(({ run }) => run.hop),
-        Array.from({ length: 21 }, (_, hop) => hop),
+        Array.from({ length: expectedRuns }, (_, hop) => hop),
       );
       assert(completed.every(({ run }) => run.handoffChainId === first.id));
       assert.equal(completed.at(-1).nextRun, null);
@@ -99,7 +121,7 @@ export default async function verifyHandoffControls() {
           "accepted",
           "handoff_already_staged",
           "handoff_staged",
-          ...Array(19).fill("accepted"),
+          ...Array(MAX_HANDOFF_HOPS - 1).fill("accepted"),
           "hop_limit_reached",
         ],
       );
@@ -183,7 +205,7 @@ export default async function verifyHandoffControls() {
     assert.deepEqual(retry.input, originalInput);
     await finishT2Run(api, after.eventCursor, retry.run.id);
     console.log(
-      "handoff-controls: 21 hops; invalid tools; chain-root stop; failed-hop retry; four cursor resets",
+      `handoff-controls: ${MAX_HANDOFF_HOPS + 1} runs (hop 0..${MAX_HANDOFF_HOPS}); invalid tools; chain-root stop; failed-hop retry; four cursor resets`,
     );
   });
 }
