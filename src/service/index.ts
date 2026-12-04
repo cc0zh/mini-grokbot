@@ -71,7 +71,11 @@ export function createService({
 
   app.post(createBot.path, async (c) => {
     const body = createBot.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripText(body.data.instructions))
+    if (
+      !body.success ||
+      !canRoundTripText(body.data.instructions) ||
+      !canRoundTripText(body.data.roleSummary)
+    )
       return c.json(createBot.json[400].parse({ error: { code: "invalid_request" } }), 400);
     const result = botGroups.createBot(body.data);
     return "bot" in result
@@ -84,7 +88,11 @@ export function createService({
     if (!params.success)
       return c.json(updateBot.json[404].parse({ error: { code: "bot_not_found" } }), 404);
     const body = updateBot.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripText(body.data.instructions))
+    if (
+      !body.success ||
+      !canRoundTripText(body.data.instructions) ||
+      !canRoundTripText(body.data.roleSummary)
+    )
       return c.json(updateBot.json[400].parse({ error: { code: "invalid_request" } }), 400);
     const result = botGroups.updateBot(params.data.botId, body.data);
     return "bot" in result

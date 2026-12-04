@@ -4,29 +4,37 @@ import {
   type BotId,
   botIdSchema,
   type HandoffResult,
+  handoffNoteSchema,
   type PageChange,
   type PageWriteResult,
   pageChangeSchema,
 } from "../contracts.js";
+import type { ToolRisk } from "./tool-gate.js";
 
 export interface ToolContext {
   writePage(change: PageChange): PageWriteResult;
   beforeToolExecution?: (toolName: string) => Promise<void>;
-  handoffToBot(botId: BotId): HandoffResult;
+  handoffToBot(botId: BotId, handoffNote?: string): HandoffResult;
 }
 
 type ToolDefinition = Omit<AgentTool, "execute"> & {
+  risk: ToolRisk;
   progressPhrase: string;
+  prepareArguments?: (args: unknown) => unknown;
   execute(context: ToolContext, args: unknown): ReturnType<AgentTool["execute"]>;
 };
 
 const pageToolArgs = z.strictObject({ change: pageChangeSchema });
-const handoffToolArgs = z.strictObject({ botId: botIdSchema });
+const handoffToolArgs = z.strictObject({
+  botId: botIdSchema,
+  handoffNote: handoffNoteSchema.optional(),
+});
 
 const TOOL_REGISTRY = Object.freeze({
   write_page: Object.freeze({
     name: "write_page",
     label: "写入简报",
+    risk: "write",
     progressPhrase: "正在更新 Page",
     description: "提交一个待保存的 Page 变更。修订时使用当前版本和目标区块 ID。",
     parameters: z.toJSONSchema(pageToolArgs, { io: "input" }),
@@ -44,13 +52,18 @@ const TOOL_REGISTRY = Object.freeze({
   handoff_to_bot: Object.freeze({
     name: "handoff_to_bot",
     label: "交棒给 Bot",
+    risk: "handoff",
     progressPhrase: "正在交棒",
-    description: "将当前任务交给同群另一位成员。交棒成功后只需输出简短交接说明。",
+    description:
+      "将当前任务交给同群另一位成员，建议在 handoffNote 中写明交给对方的具体任务与关注点。交棒成功后只需输出简短交接说明。",
     parameters: z.toJSONSchema(handoffToolArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return handoffToolArgs.parse(args);
+    },
     async execute(context: ToolContext, args: unknown) {
       await context.beforeToolExecution?.("handoff_to_bot");
-      const { botId } = handoffToolArgs.parse(args);
-      const result = context.handoffToBot(botId);
+      const { botId, handoffNote } = handoffToolArgs.parse(args);
+      const result = context.handoffToBot(botId, handoffNote);
       return {
         content: [
           {
@@ -74,12 +87,18 @@ export function toolProgressPhrase(toolName: string): string {
   return TOOL_REGISTRY[toolName as ToolId]?.progressPhrase ?? "正在使用工具";
 }
 
+export function toolRisk(toolName: string): ToolRisk {
+  return TOOL_REGISTRY[toolName as ToolId]?.risk ?? "write";
+}
+
 export function bindTools(ids: readonly ToolId[], context: ToolContext): AgentTool[] {
   return ids.map((id) => {
-    const { execute, progressPhrase: _, ...declaration } = TOOL_REGISTRY[id];
+    const entry: ToolDefinition = TOOL_REGISTRY[id];
+    const { execute, progressPhrase: _, risk: _risk, prepareArguments, ...declaration } = entry;
     return {
       ...declaration,
       parameters: structuredClone(declaration.parameters),
+      ...(prepareArguments ? { prepareArguments } : {}),
       execute: (_id, args) => execute(context, args),
     };
   });

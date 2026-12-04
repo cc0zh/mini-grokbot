@@ -69,10 +69,51 @@ export async function withT2Service(verify, { freshConnections = false } = {}) {
     assert.equal(response.status, 200, "SSE HTTP status");
     assert.match(response.headers.get("content-type") ?? "", /^text\/event-stream(?:;|$)/);
     assert.equal(response.headers.get("cache-control"), "no-store", "private SSE is not cacheable");
-    const iterator = readEvents(response.body, observeLine);
+    // Drain the SSE body eagerly so undici/Hono never stalls or drops an unread stream
+    // while concurrent HTTP requests and multi-hop Runs emit frames before next() is called.
+    const queue = [];
+    const waiters = [];
+    let ended = false;
+    let streamError;
+    let markConnected;
+    const connected = new Promise((resolve) => {
+      markConnected = resolve;
+    });
+    const notify = () => {
+      while (waiters.length > 0 && (queue.length > 0 || ended || streamError)) {
+        const waiter = waiters.shift();
+        if (queue.length > 0) waiter.resolve({ value: queue.shift(), done: false });
+        else if (streamError) waiter.reject(streamError);
+        else waiter.resolve({ value: undefined, done: true });
+      }
+    };
+    const pump = (async () => {
+      try {
+        for await (const frame of readEvents(response.body, (line) => {
+          if (line === ": connected") markConnected();
+          observeLine?.(line);
+        })) {
+          queue.push(frame);
+          notify();
+        }
+        ended = true;
+      } catch (error) {
+        if (controller.signal.aborted && error === controller.signal.reason) ended = true;
+        else streamError = error;
+      } finally {
+        markConnected();
+        notify();
+      }
+    })();
+    await connected;
     return {
       async next() {
-        const { value, done } = await iterator.next();
+        const { value, done } = await new Promise((resolve, reject) => {
+          if (queue.length > 0) resolve({ value: queue.shift(), done: false });
+          else if (streamError) reject(streamError);
+          else if (ended) resolve({ value: undefined, done: true });
+          else waiters.push({ resolve, reject });
+        });
         assert(!done, "SSE ended before the expected frame");
         const [epoch, sequence] = value.id.split(":");
         assert.equal(epoch, eventEpoch, "SSE event epoch");
@@ -89,9 +130,7 @@ export async function withT2Service(verify, { freshConnections = false } = {}) {
       },
       async close() {
         controller.abort();
-        await iterator.return().catch((error) => {
-          if (error !== controller.signal.reason) throw error;
-        });
+        await pump;
       },
     };
   }

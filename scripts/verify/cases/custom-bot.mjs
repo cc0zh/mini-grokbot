@@ -37,7 +37,7 @@ export default async function verifyCustomBot() {
     const botInput = { name: "面试官", color: "purple", instructions: "先问一个问题。" };
     const bot = await expectT2Json(await request("/bots", { method: "POST", body: botInput }), 201);
     assert(bot.id);
-    assert.deepEqual(bot, { id: bot.id, ...botInput });
+    assert.deepEqual(bot, { id: bot.id, roleSummary: "", ...botInput });
 
     const botIds = [...preset.botIds, bot.id];
     const group = await expectT2Json(

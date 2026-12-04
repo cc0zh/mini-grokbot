@@ -69,7 +69,13 @@ export default async function verifyBotName() {
       await patch(ann.id, { name: "ANN", color: "teal", instructions: "修订后 📌" }),
       200,
     );
-    assert.deepEqual(edited, { id: ann.id, name: "ANN", color: "teal", instructions: "修订后 📌" });
+    assert.deepEqual(edited, {
+      id: ann.id,
+      name: "ANN",
+      color: "teal",
+      roleSummary: "",
+      instructions: "修订后 📌",
+    });
     assert.deepEqual(
       (await expectT2Json(await request("/workspace", "GET"), 200)).bots.find(
         ({ id }) => id === ann.id,
