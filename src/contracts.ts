@@ -15,9 +15,21 @@ export const botNameKey = (name: string) => name.normalize("NFKC").toLowerCase()
 export const botColorSchema = z.enum(["blue", "teal", "green", "orange", "pink", "purple"]);
 export const MAX_BOTS = 10;
 export const MAX_BOT_INSTRUCTIONS = 2000;
+export const MAX_BOT_ROLE_SUMMARY = 120;
+export const MAX_HANDOFF_NOTE = 400;
+export const botRoleSummarySchema = z
+  .string()
+  .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_ROLE_SUMMARY);
+export const handoffNoteSchema = z
+  .string()
+  .refine(
+    (text) =>
+      text.trim().length > 0 && !text.includes("\0") && [...text].length <= MAX_HANDOFF_NOTE,
+  );
 const botFields = {
   name: botNameSchema,
   color: botColorSchema,
+  roleSummary: botRoleSummarySchema,
   instructions: z
     .string()
     .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_INSTRUCTIONS),
@@ -60,6 +72,7 @@ const runFields = {
   inputMessageId: id,
   botIds: botOrderSchema,
   startedAt: timestamp,
+  handoffNote: handoffNoteSchema.optional(),
 };
 export const runningRunSchema = z.strictObject({
   ...runFields,
@@ -213,7 +226,14 @@ export const httpEndpoints = {
   createBot: {
     method: "POST",
     path: "/api/v1/bots",
-    request: { headers: privateHeaders, params: null, body: z.strictObject(botFields) },
+    request: {
+      headers: privateHeaders,
+      params: null,
+      body: z.strictObject({
+        ...botFields,
+        roleSummary: botRoleSummarySchema.optional().default(""),
+      }),
+    },
     json: { 201: botSchema, ...mutationErrors, 409: apiError("bot_name_taken") },
   },
   updateBot: {

@@ -21,6 +21,7 @@ import {
   type Group,
   httpEndpoints,
   MAX_BOT_INSTRUCTIONS,
+  MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
 } from "../contracts.js";
 import { BotAvatar, botColor, GroupAvatar } from "./bot-avatar.js";
@@ -355,12 +356,13 @@ export function BotDialog({
 }) {
   const [name, setName] = useState(bot?.name ?? "");
   const [color, setColor] = useState(() => bot?.color ?? newBotColor(bots));
+  const [roleSummary, setRoleSummary] = useState(bot?.roleSummary ?? "");
   const [instructions, setInstructions] = useState(bot?.instructions ?? "");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const hint = useId();
   const radioName = useId();
   const validName = botNameSchema.safeParse(name).success;
-  const value = { name, color, instructions };
+  const value = { name, color, roleSummary, instructions };
   if (confirmDelete && bot && onDelete)
     return (
       <FormDialog
@@ -442,6 +444,19 @@ export function BotDialog({
           ))}
         </div>
       </fieldset>
+      <label className="groups-field">
+        职责摘要（给同群 Bot 看）
+        <input
+          value={roleSummary}
+          onChange={(event) => setRoleSummary(event.target.value)}
+          placeholder="一句话说明擅长什么、什么活该交给它"
+        />
+      </label>
+      {([...roleSummary].length > MAX_BOT_ROLE_SUMMARY || roleSummary.includes("\0")) && (
+        <p role="alert" className="text-label text-destructive">
+          职责摘要最多 {MAX_BOT_ROLE_SUMMARY} 个字符，且不能包含空字符。
+        </p>
+      )}
       <label className="groups-field">
         指令
         <textarea

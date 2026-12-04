@@ -19,7 +19,7 @@ export interface RelayTurn {
   appendText(text: string): void;
   commitMessage(): void;
   writePage(change: PageChange): PageWriteResult;
-  handoffToBot(botId: BotId): HandoffResult;
+  handoffToBot(botId: BotId, handoffNote?: string): HandoffResult;
   toolStarted(toolCallId: string, toolName: string, phrase: string): void;
   toolFinished(toolCallId: string, toolName: string, durationMs: number, success: boolean): void;
   setSteerHandler(handler: ((text: string) => boolean) | undefined): void;

@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   botColorSchema,
   MAX_BOT_INSTRUCTIONS,
+  MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
   MAX_HANDOFF_HOPS,
   runFailureSchema,
@@ -23,7 +24,7 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const satisfies readonly SseEventName[];
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 7;
+const schemaVersion = 8;
 
 const runsDefinition = `(
     thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -33,6 +34,7 @@ const runsDefinition = `(
     retry_run_id TEXT,
     handoff_chain_id TEXT NOT NULL,
     hop INTEGER NOT NULL CHECK (hop >= 0 AND hop <= ${MAX_HANDOFF_HOPS}),
+    handoff_note TEXT,
     active_bot_id TEXT,
     status TEXT NOT NULL CHECK (status IN (${runStatuses})),
     started_at TEXT NOT NULL,
@@ -47,7 +49,7 @@ const runsDefinition = `(
     FOREIGN KEY (thread_id, id, active_bot_id) REFERENCES run_bots(thread_id, run_id, bot_id),
     CHECK (retry_run_id <> id),
     CHECK (
-      (hop = 0 AND handoff_chain_id = id AND submission_id IS NOT NULL)
+      (hop = 0 AND handoff_chain_id = id AND submission_id IS NOT NULL AND handoff_note IS NULL)
       OR (hop > 0 AND handoff_chain_id <> id AND submission_id IS NULL AND retry_run_id IS NULL)
     ),
     CHECK (
@@ -69,6 +71,9 @@ const schema = `
     name TEXT NOT NULL,
     name_key TEXT NOT NULL,
     color TEXT NOT NULL CHECK (color IN (${colors})),
+    role_summary TEXT NOT NULL DEFAULT '' CHECK (
+      length(role_summary) <= ${MAX_BOT_ROLE_SUMMARY} AND instr(role_summary, char(0)) = 0
+    ),
     instructions TEXT NOT NULL CHECK (
       length(instructions) <= ${MAX_BOT_INSTRUCTIONS} AND instr(instructions, char(0)) = 0
     ),
@@ -171,17 +176,20 @@ export function openDatabase(path: string): DatabaseSync {
     db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN IMMEDIATE;");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version === 4 || version === 5 || version === 6) {
+    if (version === 4 || version === 5 || version === 6 || version === 7) {
       // Keep rowids: Run history uses them to identify the latest Run in a thread.
-      const chainValues = version === 6 ? "handoff_chain_id, hop" : "id, 0";
+      const chainValues = version === 6 || version === 7 ? "handoff_chain_id, hop" : "id, 0";
       db.exec(`
-        CREATE TABLE runs_v7 ${runsDefinition};
-        INSERT INTO runs_v7 (rowid, thread_id, id, submission_id, input_message_id,
-          retry_run_id, handoff_chain_id, hop, active_bot_id, status, started_at, ended_at, failure_code)
+        ALTER TABLE bots ADD COLUMN role_summary TEXT NOT NULL DEFAULT '' CHECK (
+          length(role_summary) <= ${MAX_BOT_ROLE_SUMMARY} AND instr(role_summary, char(0)) = 0
+        );
+        CREATE TABLE runs_v8 ${runsDefinition};
+        INSERT INTO runs_v8 (rowid, thread_id, id, submission_id, input_message_id,
+          retry_run_id, handoff_chain_id, hop, handoff_note, active_bot_id, status, started_at, ended_at, failure_code)
           SELECT rowid, thread_id, id, submission_id, input_message_id,
-            retry_run_id, ${chainValues}, active_bot_id, status, started_at, ended_at, failure_code FROM runs;
+            retry_run_id, ${chainValues}, NULL, active_bot_id, status, started_at, ended_at, failure_code FROM runs;
         DROP TABLE runs;
-        ALTER TABLE runs_v7 RENAME TO runs;
+        ALTER TABLE runs_v8 RENAME TO runs;
       `);
     } else if (
       version !== schemaVersion &&
@@ -194,7 +202,7 @@ export function openDatabase(path: string): DatabaseSync {
     }
     db.exec(schema); // Also recreates the two runs indexes dropped by the swap.
     if (
-      (version === 4 || version === 5 || version === 6) &&
+      (version === 4 || version === 5 || version === 6 || version === 7) &&
       db.prepare("PRAGMA foreign_key_check").get()
     ) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
