@@ -9,7 +9,7 @@ const bots = ["chief-of-staff", "briefing-analyst"];
 async function verifyBudget(expireAfterCommit) {
   await withT2Service(
     async (api) => {
-      const hops = Array.from({ length: 3 }, () => ({
+      const hops = Array.from({ length: 6 }, () => ({
         started: Promise.withResolvers(),
         release: Promise.withResolvers(),
       }));
@@ -36,53 +36,53 @@ async function verifyBudget(expireAfterCommit) {
         );
         const awaitHop = (hop) =>
           waitForT2Fixture(hops[hop].started.promise, AbortSignal.timeout(8_000));
-        for (const hop of [0, 1]) {
+        for (const hop of [0, 1, 2, 3, 4]) {
           const turn = await awaitHop(hop);
           at(hop * 60_000 + 30_000);
           turn.noteThinking();
           at((hop + 1) * 60_000);
           hops[hop].release.resolve();
         }
-        const last = await awaitHop(2);
-        at(150_000);
+        const last = await awaitHop(5);
+        at(330_000);
         last.noteThinking();
-        at(179_999);
+        at(359_999);
         last.appendText("尚未提交");
         const before = await api.snapshot();
         assert.equal(before.latestRun.status, "running");
         assert.equal(before.latestRun.handoffChainId, run.id);
-        assert.equal(before.latestRun.hop, 2);
+        assert.equal(before.latestRun.hop, 5);
         assert.equal(before.drafts[0].text, "尚未提交");
         if (expireAfterCommit) {
           const publish = ThreadEvents.prototype.publish;
           const timedOut = Promise.withResolvers();
           ThreadEvents.prototype.publish = function (threadId, frame) {
             publish.call(this, threadId, frame);
-            if (frame.event === "run.completed" && frame.data.run.hop === 2) at(180_000, false);
+            if (frame.event === "run.completed" && frame.data.run.hop === 5) at(360_000, false);
             if (frame.event === "run.failed") timedOut.resolve(frame.data);
           };
           try {
-            hops[2].release.resolve();
+            hops[5].release.resolve();
             const failed = await waitForT2Fixture(timedOut.promise, AbortSignal.timeout(8_000));
-            assert.equal(failed.hop, 3);
+            assert.equal(failed.hop, 6);
             assert.equal(failed.reason, "timeout");
             assert.deepEqual(
               invokedHops,
-              [0, 1, 2],
+              [0, 1, 2, 3, 4, 5],
               "no relay call for a newly committed expired hop",
             );
             const snapshot = await api.snapshot();
             assert.equal(snapshot.messages.length, before.messages.length + 1);
             assert.deepEqual(snapshot.latestRun, failed);
             console.log(
-              "handoff-budget: hop 2 committed, hop 3 expired before the model was invoked",
+              "handoff-budget: hop 5 committed, hop 6 expired before the model was invoked",
             );
           } finally {
             ThreadEvents.prototype.publish = publish;
           }
           return;
         }
-        at(180_000, false);
+        at(360_000, false);
         assert.deepEqual(last.handoffToBot(bots[1]), { accepted: false, code: "inactive_run" });
         const after = await api.snapshot();
         assert.equal(after.latestRun.reason, "timeout");
@@ -96,7 +96,7 @@ async function verifyBudget(expireAfterCommit) {
         last.commitMessage();
         assert.deepEqual(await api.snapshot(), after);
         console.log(
-          "handoff-budget: hop 2 running at 179999ms, chain_hard at 180000ms, no late writes",
+          "handoff-budget: hop 5 running at 359999ms, chain_hard at 360000ms, no late writes",
         );
       });
     },

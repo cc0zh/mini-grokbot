@@ -39,6 +39,7 @@ type Composition = {
   note: string;
   pending: { body: SubmitRun; material?: string } | undefined;
   sending: boolean;
+  steering: boolean;
 };
 type ActiveThread = {
   id: string;
@@ -91,6 +92,8 @@ function eventBotIds(frame: SseEvent): readonly BotId[] {
       return frame.data.nextRun?.botIds ?? frame.data.run.botIds;
     case "run.failed":
       return frame.data.botIds;
+    case "message.committed":
+      return frame.data.author === "bot" ? [frame.data.botId] : [];
     default:
       return [frame.data.botId];
   }
@@ -273,7 +276,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           ? unavailableNote
           : ""),
       locked:
-        connection !== "ready" || run?.status === "running" || !!pending || !!composition?.sending,
+        connection !== "ready" || !!pending || !!composition?.sending || !!composition?.steering,
       running: run?.status === "running",
       stopping: run?.status === "running" && current?.stoppingRunId === run.handoffChainId,
       scrollRequest,
@@ -313,6 +316,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       note: "",
       pending: undefined,
       sending: false,
+      steering: false,
     };
     compositions.set(id, composition);
     const scope: ActiveThread = { id, controller: new AbortController(), composition };
@@ -398,6 +402,59 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     connection = "ready";
     render();
     if (busy || unavailable) void reconcile(scope);
+  }
+
+  async function steer(scope: ActiveThread, chainId: string, text: string) {
+    const { composition } = scope;
+    if (
+      current !== scope ||
+      !scope.snapshot ||
+      composition.sending ||
+      composition.steering ||
+      connection !== "ready"
+    )
+      return;
+    composition.steering = true;
+    composition.note = "";
+    scrollRequest += 1;
+    render();
+    let sent = false;
+    let needsReconcile = false;
+    try {
+      const receipt = await client.steerRun(scope.id, chainId, {
+        submissionId: crypto.randomUUID(),
+        text,
+      });
+      if (scope.snapshot && !scope.snapshot.messages.some(({ id }) => id === receipt.message.id)) {
+        updateSnapshot(scope, {
+          ...scope.snapshot,
+          messages: [...scope.snapshot.messages, receipt.message],
+        });
+      }
+      if (composition.material === text) {
+        composition.material = "";
+        writeDraft(scope.id, null);
+      }
+      sent = true;
+    } catch (error) {
+      if (error instanceof RequestError && (error.status === 409 || error.status === 404)) {
+        needsReconcile = true;
+        composition.note = "接力刚结束，未发出的内容已保留，可直接发送。";
+      } else {
+        composition.note = "插话没有送达，已为你保留。";
+      }
+    } finally {
+      composition.steering = false;
+    }
+    if (current !== scope) {
+      if (current?.id === scope.id) {
+        if (sent || needsReconcile) void select(scope.id);
+        else render();
+      }
+      return;
+    }
+    render();
+    if (needsReconcile) void reconcile(scope);
   }
 
   async function resume() {
@@ -597,6 +654,11 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   function send() {
     if (view.locked || !current || !view.hasMaterial || !view.members.length) return;
     const { material } = view;
+    const activeRun = current.snapshot?.latestRun;
+    if (activeRun?.status === "running") {
+      void steer(current, activeRun.handoffChainId, material);
+      return;
+    }
     current.composition.pending = {
       body: { submissionId: crypto.randomUUID(), text: material },
       material,

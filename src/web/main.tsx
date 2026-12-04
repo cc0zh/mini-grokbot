@@ -341,7 +341,7 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
                       ? "这个群组还没有成员，可以在群组设置中添加。"
                       : isDefault
                         ? "贴入手头的记录。统筹先理清进展，简报整理再区分已确认和待确认。"
-                        : "输入 @ 选择要回复的 Bot，只有被提及的成员会参与接力。"}
+                        : "直接发送由首位成员起头，或输入 @ 指定起头成员。"}
                   </p>
                 </div>
               ) : null}

@@ -132,10 +132,12 @@ async function relayClient(origin, accessToken) {
   };
 }
 
-async function measureRelay(client, before, sample) {
+async function measureRelay(client, before, sample, implicitFirst = false) {
   const order = [sample % 2 ? relayOrder[0] : relayOrder[1]];
   const [first] = order.map((id) => client.bots.get(id));
-  const input = `请${first}\n再次 ${first}\t联系张三@example.com。样本=${sample}`;
+  const input = implicitFirst
+    ? `只整理这些记录，联系人张三@example.com。样本=${sample}`
+    : `请${first}\n再次 ${first}\t联系张三@example.com。样本=${sample}`;
   const stream = new AbortController();
   try {
     const signal = AbortSignal.any([stream.signal, AbortSignal.timeout(5_000)]);
@@ -204,7 +206,7 @@ export default async function verifyRelay() {
     const client = await relayClient(`http://127.0.0.1:${server.address().port}`, accessToken);
     let before = await client.snapshot();
     assert.equal(before.latestRun, null, "isolated thread starts without Runs");
-    await expectNoRun(client, before, "只整理这些记录，联系人张三@example.com", "missing_mention");
+    ({ after: before } = await measureRelay(client, before, 1, true));
     await expectNoRun(client, before, "@不存在", "unknown_mention");
     const receipts = [];
     const firstDeltas = [];

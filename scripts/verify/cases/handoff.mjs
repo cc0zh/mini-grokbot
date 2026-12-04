@@ -103,9 +103,29 @@ export default async function verifyHandoff() {
       200,
     );
 
+    const emptyBot = await expectT2Json(
+      await api.request(
+        "/api/v1/bots",
+        json("POST", { name: "待删", color: "pink", instructions: "" }),
+      ),
+      201,
+    );
+    const emptyGroup = await expectT2Json(
+      await api.request("/api/v1/groups", json("POST", { name: "空群", botIds: [emptyBot.id] })),
+      201,
+    );
+    await expectT2Json(await api.request(`/api/v1/bots/${emptyBot.id}`, { method: "DELETE" }), 200);
+    await expectT2Json(
+      await api.request(
+        `/api/v1/threads/${emptyGroup.id}/runs`,
+        json("POST", { submissionId: "empty-group-missing", text: "无成员群组" }),
+      ),
+      422,
+      "missing_mention",
+    );
+
     const before = await api.snapshot();
     for (const [text, code] of [
-      ["请处理但不点名", "missing_mention"],
       ["@unknown", "unknown_mention"],
       ["@统筹 不在当前群", "unknown_mention"],
       ["@文稿 @简报整理 同时处理", "multiple_mentions"],

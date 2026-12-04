@@ -30,6 +30,7 @@ export async function createRelay({
       messages,
       page,
       signal,
+      pendingSteers,
       startBot,
     }): Promise<RunFailure | undefined> {
       let abort = () => {};
@@ -69,8 +70,10 @@ export async function createRelay({
             onToolFinished: (toolCallId, toolName, durationMs, success) =>
               turn.toolFinished(toolCallId, toolName, durationMs, success),
             ...(beforeToolExecution ? { beforeToolExecution } : {}),
+            ...(pendingSteers?.length ? { pendingSteers } : {}),
             handoffToBot: turn.handoffToBot,
             writePage: (change) => turn.writePage(change),
+            setSteerHandler: turn.setSteerHandler,
           }),
         ]);
         signal.removeEventListener("abort", abort);

@@ -210,9 +210,11 @@ export function Composer({
             placeholder={
               !bots.length
                 ? "先在群组设置中添加成员"
-                : hasPage
-                  ? "告诉简报整理，只改哪一处…"
-                  : "贴上会议纪要、排期或几条进展…"
+                : running
+                  ? "接力进行中，可直接插话补充…"
+                  : hasPage
+                    ? "告诉简报整理，只改哪一处…"
+                    : "贴上会议纪要、排期或几条进展…"
             }
             rows={1}
             autoComplete="off"

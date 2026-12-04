@@ -329,7 +329,7 @@ export function BriefingPage({
           {page ? (
             <p className="m-0 border-t border-border pt-4 text-body-sm text-muted-foreground">
               {groupName
-                ? "在对话中用 @ 指定要修改简报的 Bot。"
+                ? "在对话中直接发送，或用 @ 指定要修改简报的 Bot。"
                 : "在对话中告诉简报整理，只改你指定的内容。"}
             </p>
           ) : null}

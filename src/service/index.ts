@@ -36,6 +36,7 @@ export function createService({
     thread,
     submitRun,
     cancelRun,
+    steerRun,
     events,
   } = httpEndpoints;
   if (!workspace.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success) {
@@ -171,6 +172,20 @@ export function createService({
           cancelRun.json[result.status].parse({ error: { code: result.code } }),
           result.status,
         );
+  });
+
+  app.post(steerRun.path, async (c) => {
+    const params = steerRun.request.params.safeParse(c.req.param());
+    if (!params.success || !runs.hasThread(params.data.threadId)) {
+      return c.json(steerRun.json[404].parse({ error: { code: "thread_not_found" } }), 404);
+    }
+    const body = steerRun.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success)
+      return c.json(steerRun.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    const result = runs.steer(params.data.threadId, params.data.runId, body.data);
+    return "receipt" in result
+      ? c.json(steerRun.json[200].parse(result.receipt), 200)
+      : c.json(steerRun.json[result.status].parse({ error: { code: result.code } }), result.status);
   });
 
   app.get(events.path, (c) => {

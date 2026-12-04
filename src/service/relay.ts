@@ -22,6 +22,12 @@ export interface RelayTurn {
   handoffToBot(botId: BotId): HandoffResult;
   toolStarted(toolCallId: string, toolName: string, phrase: string): void;
   toolFinished(toolCallId: string, toolName: string, durationMs: number, success: boolean): void;
+  setSteerHandler(handler: ((text: string) => boolean) | undefined): void;
+}
+
+export interface PendingSteer {
+  id: string;
+  text: string;
 }
 
 export interface RunRoster {
@@ -42,6 +48,7 @@ export interface Relay {
       messages: readonly Message[];
       page: Page | null;
       signal: AbortSignal;
+      pendingSteers?: readonly PendingSteer[];
       startBot(botId: BotId): RelayTurn;
     },
   ): Promise<RunFailure | undefined>;

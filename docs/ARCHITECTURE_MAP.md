@@ -10,17 +10,17 @@
 ## 2. 数据持久化（Persistence & Schema）
 
 - **管什么**：以 `node:sqlite` 管理 9 张 STRICT 表、约束索引和版本门禁。消息正文、Page 块和提交 ID 用 JSON 包裹保值；Bot 指令和群名存普通文本。
-- **硬边界**：不调度业务、不决定 HTTP 状态；只自动迁移 v4/v5 到 v6。
+- **硬边界**：不调度业务、不决定 HTTP 状态；只自动迁移 v4/v5/v6 到 v7。
 - **源码落点**：`src/db.ts`、`src/service/storage-text.ts`。
-- **已锁死的决策**：schema v6 的 Run 持久化链根 ID 与 hop；用户入口 Run 才有 `submission_id`，内部跳与入口共享 `input_message_id`。v4/v5 在事务内升级，保留 rowid、消息、Page、事件高水位并执行 `foreign_key_check`；其他不兼容版本拒绝启动。唯一约束保证链内 hop 不重复，每线程仍至多一个 running Run。迁移前失败的多 Bot Run 不允许旧名单重跑，须按单收件人重发。
+- **已锁死的决策**：schema v7 的 Run 持久化链根 ID 与 hop（上限 20）；用户入口 Run 才有 `submission_id`，内部跳与入口共享 `input_message_id`。v4/v5/v6 在事务内升级，保留 rowid、消息、Page、事件高水位并执行 `foreign_key_check`；其他不兼容版本拒绝启动。唯一约束保证链内 hop 不重复，每线程仍至多一个 running Run。迁移前失败的多 Bot Run 不允许旧名单重跑，须按单收件人重发。运行中 `steer` 插话直接作为普通 `user` 消息写入 `messages`，`pendingSteers` 只在进程内存保存，不新建数据库队列。
 
 ## 3. 编排与领域状态（Service Orchestration）
 
 - **管什么**：维护 Bot/群组，做 Run 幂等准入和终态提交；接力执行经 Relay 接口注入。
 - **硬边界**：不拼 Prompt、不解析模型流、不拥有 HTTP/SSE 连接；⚠ 当前已被破: 服务返回 HTTP 状态数字，Run 服务还直接记录和发布 SSE 事件。
 - **源码落点**：`src/service/runs.ts`、`src/service/bots.ts`、`src/service/pages.ts`、`src/service/relay.ts`（接口）。Run 结束时诊断汇总只写 stdout；单 Bot 轮次诊断由运行时输出。
-- **已锁死的决策**：每个 Run 只执行一位 Bot；根 hop=0，最多 5 次有效交棒（最多 6 个 Run），允许 A→B→A。链准入冻结成员目录与指令；运行中不可改群或删除候选 Bot，Bot 指令修改只对之后准入的链生效。相同入口提交 ID/载荷只回原入口；新入口忙时 409 且不落消息、不占 ID。显式重试只重跑失败 Bot，并开启新链和新预算。每跳事务原子提交回复、Page 投影、当前终态及可选后继；`message.committed` 先于含 `nextRun` 的 `run.completed` 发布。只有无后继终态才释放线程。
-  - 保留 PR #22 的 45/30/15 秒无进展看门狗与 90 秒单跳硬顶，另有从根准入起算、后继继承的 180 秒整链硬顶。优先级 `chain_hard`、`run_hard`、空闲；公开失败码均为 `timeout`。到期后的回调不能写入或交棒。超时、取消、空答、截断和终态事务失败都不交棒；失败跳不回滚已完成的前跳。重启仅将残留 running 跳收口为 `interrupted`，不续跑。
+- **已锁死的决策**：每个 Run 只执行一位 Bot；根 hop=0，最多 20 次有效交棒（最多 21 个 Run，hop 0–20），允许 A→B→A。链准入冻结成员目录与指令；运行中不可改群或删除候选 Bot，Bot 指令修改只对之后准入的链生效。相同入口提交 ID/载荷只回原入口；新入口忙时 409 `thread_busy` 且不落消息、不占 ID。新增 `POST /api/v1/threads/:threadId/runs/:runId/steer`（允许链根或同链有效 Run ID，解析到当前活跃链；同 `submissionId` 同文本幂等，冲突返回 409 `submission_conflict`；目标链已结束或无活跃链返回 409 且不落库不发 SSE）：运行中插话在锁检查保护下写入 `user` 消息并发布 `message.committed`，再注入当前活跃 `activeAgent`；若处于前跳已提交、后继跳尚未启动的交棒空窗，暂存按 `chainId` 绑定的内存 `pendingSteers`，并在下一跳启动时立即注入（终态无后继或重启孤儿收口时自然清空）。显式重试只重跑失败 Bot，并开启新链和新预算。每跳事务原子提交回复、Page 投影、当前终态及可选后继；`message.committed` 先于含 `nextRun` 的 `run.completed` 发布。只有无后继终态才释放线程。
+  - 保留 PR #22 的 45/30/15 秒无进展看门狗与 90 秒单跳硬顶，并将从根准入起算、后继继承的整链硬顶放宽至 360 秒。优先级 `chain_hard`、`run_hard`、空闲；公开失败码均为 `timeout`。到期后的回调不能写入或交棒。超时、取消、空答、截断和终态事务失败都不交棒；失败跳不回滚已完成的前跳。重启仅将残留 running 跳收口为 `interrupted`，不续跑。
   - `model_output_truncated` 表示模型以 `length` 结束，即使没有正文也单独分类。终态进入 Run、线程快照和 `run.failed`，丢弃当前草稿与暂存 Page、保留原材料和前轮已提交回复，不自动重试，仍支持显式重试。401/403 或明确指向未支持模型的 400/404 才归 `model_config`（包括 DeepSeek 列出支持的模型名并指出传入名称的提示），并禁用前端重试；没有响应状态的网络错误仍为 `model_error`。
   - 终态事务失败时仅尝试一次写入 `internal_error`，不重试 Page 写入或模型调用；仍写不进时，通过进程内事件与快照呈现失败并拒绝该线程的新提交，数据库恢复可写后由重启路径收束残留记录。
   - 模型共用开始时的 Page 快照；每 Run 只收一笔暂存变更，成功时随终态原子提交，失败不落盘。改动代价＝改轮次数据、暂存模型、写入事务及 Page 用例。
@@ -34,10 +34,10 @@
 
 ## 5. 模型运行时与路由（Agent Runtime & Routing）
 
-- **管什么**：按单个群内显式 `@` 调用一个 Pi 1.7.0 Run；转义资料后组装 Prompt，并转交正文增量、工具执行进展和无正文的推理活动信号；维护只读工具注册表，通过显式上下文执行工具。
+- **管什么**：按群内 `@` 或无 `@` 默认首位成员调用一个 Pi 1.7.0 Run；转义资料后组装 Prompt，并通过 `Agent.steer(...)` 注入安全转义后的运行中插话；转交正文增量、工具执行进展和无正文的推理活动信号；维护只读工具注册表，通过显式上下文执行工具。
 - **硬边界**：不读写 SQLite、不管理 HTTP 连接，不应被浏览器直接导入；⚠ 当前已被破: 工作台与开发夹具共用运行时提及解析。
 - **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。绑定工具实际进入执行后才上报开始，配合 Pi 的执行结束通知由 Relay 转成通用线程 SSE，注册表提供用户进行中短语；结构化 stdout 记录轮次及工具耗时/成败，不记录工具参数或结果正文。
-- **已锁死的决策**：不自动选 Bot；每次运行仅执行一个 Bot。下跳从上跳已提交历史和最新 Page 开始，原始用户请求始终作为任务依据。`handoff_to_bot` 由注册表控制，prompt 只注入不含指令的同群 `{id,name}` 目录。交棒成功后不得再次写 Page 或交棒，且必须提交非空交接说明。每次发送前估算完整输入，`outputReserve`（`OUTPUT_RESERVE_TOKENS`）只负责预检：不足 4,096 剩余空间就以 `context_overflow` 收束，不调用模型。生成请求的 `maxTokens` 是独立上限（含推理和正文）：按模型名给 `deepseek-flash` 32,768，其他模型默认 4,096，再由模型元数据上限和剩余上下文向下钳制。
+- **已锁死的决策**：无 `@` 提及时默认选择当前群组第一位成员起链（仅当群无可用成员时返回 422 `missing_mention`）；未知/非成员 `@` 及多个不同有效 `@` 仍返回 422；每次运行仅执行一个 Bot。运行中插话优先经当前跳 `activeAgent` 调用 `Agent.steer(...)`（以 `escapePromptData` 包裹）在工具边界或下轮请求前消费，交棒空窗暂存 `pendingSteers` 并在下一跳启动时注入。下跳从上跳已提交历史和最新 Page 开始，原始用户请求始终作为任务依据。`handoff_to_bot` 由注册表控制，prompt 只注入不含指令的同群 `{id,name}` 目录。交棒成功后不得再次写 Page 或交棒，且必须提交非空交接说明。每次发送前估算完整输入，`outputReserve`（`OUTPUT_RESERVE_TOKENS`）只负责预检：不足 4,096 剩余空间就以 `context_overflow` 收束，不调用模型。生成请求的 `maxTokens` 是独立上限（含推理和正文）：按模型名给 `deepseek-flash` 32,768，其他模型默认 4,096，再由模型元数据上限和剩余上下文向下钳制。
   - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型；Pi 模型目录惰性查询 `GET /models`，缓存匹配模型的有效元数据。显式 `OPENAI_CONTEXT_WINDOW` 优先，其次用 `context_window`，均不可用时用 273,000；合法的 `max_output_tokens` 只限制请求上限，不改预检预留。`bot_turn` 记录终止原因、脱敏并限长的上游原始原因、Pi 载荷中实际生效的请求上限和 SDK 提供的推理用量，不记录请求体和回复正文。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
   - Pi 只挂当前 Bot 声明的工具：预设「统筹」只有 `handoff_to_bot`，「简报整理」和自建 Bot 还可调用 `write_page`。权限由代码决定，不入库、不进 Bot 契约；新增工具须注册并明确授权。
 
@@ -53,7 +53,7 @@
 - **管什么**：维护连接、草稿和聊天 Markdown；展示 Page，并高亮相邻版本的改动块及逐跳状态。
 - **硬边界**：不掌握权威准入、不导入后端运行时代码、不把夹具打进生产包；⚠ 当前已被破: 生产工作台直引提及解析，开发夹具另直引预设，视图解释简报标签。
 - **源码落点**：`src/web/workbench.ts`、`src/web/api.ts`、`src/web/client.ts`、`src/web/composer.tsx`、`src/web/main.tsx`、`src/web/briefing-page.tsx`、`src/web/mock.ts`。
-- **已锁死的决策**：恢复以快照为准，SSE 只补新帧；`nextRun` 到达时一次切换活跃跳，不闪现中间完成态；Page 跟随前跳提交立即呈现。忙时显示 hop/Bot 与「停止接力」，允许编辑草稿但禁发送；中断提示说明已提交回复和 Page 保留。整链观察窗为 180 秒加 10 秒恢复宽限；夹具仅开发加载。
+- **已锁死的决策**：恢复以快照为准，SSE 只补新帧；`nextRun` 到达时一次切换活跃跳，不闪现中间完成态；Page 跟随前跳提交立即呈现。支持不打 `@` 直接发送纯文本由群首位成员起头，同时保留点选收件人 chip 或手打 `@` 指定起头人。链运行期间显示 hop/Bot 与独立的「停止接力」按钮，输入框不禁用发送，发送走 `POST .../steer`（传链根 Run ID）并在成功后清空已发文本；若收到 409（链刚结束）则刷新状态并保留未发草稿不丢。中断提示说明已提交回复和 Page 保留。整链观察窗为 360 秒加 10 秒恢复宽限；夹具仅开发加载。
 
 ## 串层雷区
 

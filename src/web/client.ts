@@ -187,7 +187,7 @@ export function applyEvent(snapshot: ThreadSnapshot, frame: SseEvent): ThreadSna
       if (!next.messages.some(({ id }) => id === message.id)) {
         next.messages = [...next.messages, message];
       }
-      next.drafts = matches(message.runId, message.botId);
+      if (message.author === "bot") next.drafts = matches(message.runId, message.botId);
       break;
     }
     case "run.completed":
