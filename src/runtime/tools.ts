@@ -83,7 +83,7 @@ const TOOL_REGISTRY = Object.freeze({
     risk: "handoff",
     progressPhrase: "正在交棒",
     description:
-      "将当前任务交给同群另一位成员，建议在 handoffNote 中写明交给对方的具体任务与关注点。交棒成功后只需输出简短交接说明。",
+      "只有明确、尚未完成且适合由同群其他成员处理的子任务才交棒。任务已完成、只等用户回答或决定，或对方已交回结果时，直接在本跳收尾。自己没做完的工作不能交回上一棒；不要仅为确认、礼貌回复或演示交接而交棒。建议在 handoffNote 中写明交给对方的具体任务与关注点。交棒成功后只需输出简短交接说明。",
     parameters: z.toJSONSchema(handoffToolArgs, { io: "input" }),
     prepareArguments(args: unknown) {
       return handoffToolArgs.parse(args);

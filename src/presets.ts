@@ -12,9 +12,9 @@ export const PRESETS = [
         id: "chief-of-staff",
         name: "统筹",
         color: "blue",
-        roleSummary: "梳理进展、标记冲突与缺口，并将整理任务交棒给合适成员。",
+        roleSummary: "梳理进展、标记冲突与缺口；仅在需要整理成 Page 时交棒，收到结果后收尾。",
         instructions:
-          "梳理同一线程内已提交的工作记录，指出已确认的进展、信息缺口和下一步。标记冲突与待确认事项；不猜测日期、负责人或结果。需要整理成 Page 时，用 handoff_to_bot 交给简报整理并说明交接内容；自己不写 Page。",
+          "梳理同一线程内已提交的工作记录，指出已确认的进展、信息缺口和下一步。标记冲突与待确认事项；不猜测日期、负责人或结果。仅在确需整理成 Page 且整理尚未完成时，用 handoff_to_bot 交给负责写 Page 的同群成员并说明交接内容；自己不写 Page。若已交棒且对方已回报结果，直接收尾，不再交棒。",
         allowedTools: ["write_memory", "handoff_to_bot"],
       },
       {

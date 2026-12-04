@@ -2,7 +2,7 @@
 
 ## 1. 契约与预设（Contracts & Presets）
 
-- **管什么**：统一实体校验和 HTTP/SSE 格式；无线程时播种默认团队和两位 Bot（含初始 `allowedTools`），已有群不覆盖。
+- **管什么**：统一实体校验和 HTTP/SSE 格式；无线程时播种默认团队和两位 Bot（含初始 `allowedTools`），不改写已有 Bot 的文案。默认统筹仅在确需且尚未完成 Page 整理时交棒，收到结果后收尾。
 - **硬边界**：不依赖数据库、运行时状态或前端视图。
 - **源码落点**：`src/contracts.ts`、`src/presets.ts`、`src/service/runs.ts`（播种）。
 - **已锁死的决策**：Bot 维护名称、六选一颜色、至多 120 码点的对外职责摘要 `roleSummary`（默认空串）、至多 2,000 码点的指令及逐 Bot 可配置的 `allowedTools`（值域受 `botToolIdSchema` 约束），ID 不变；建群或改名单须有 1–10 位不同的存活 Bot。改动代价＝同步契约、SQL 和工作台校验。`handoff_to_bot` 可附带至多 400 码点的非空 `handoffNote`。Page 支持 `create`、按版本 `replace_block`、`insert_block` 及 `delete_block`（至少保留 1 块）；Bot 私有记忆上限 4KB UTF-8 覆写，并开放 `GET/PUT /api/v1/bots/:botId/memory` 供前端查看、编辑与清空。改动代价＝同步工具参数、Page/记忆写入与修订呈现。
@@ -37,7 +37,10 @@
 - **管什么**：按群内 `@` 或无 `@` 默认首位成员调用一个 Pi 1.7.0 Run；转义资料后组装 Prompt，并通过 `Agent.steer(...)` 注入安全转义后的运行中插话；转交正文增量、工具执行进展和无正文的推理活动信号；维护只读工具注册表，通过显式上下文执行工具。
 - **硬边界**：不读写 SQLite、不管理 HTTP 连接，不应被浏览器直接导入；⚠ 当前已被破: 工作台与开发夹具共用运行时提及解析。
 - **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/tool-gate.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。绑定工具实际进入执行后才上报开始，配合 Pi 的执行结束通知由 Relay 转成通用线程 SSE，注册表提供用户进行中短语；结构化 stdout 记录轮次及工具耗时/成败，不记录工具参数或结果正文。
-- **已锁死的决策**：无 `@` 提及时默认选择当前群组第一位成员起链（仅当群无可用成员时返回 422 `missing_mention`）；未知/非成员 `@` 及多个不同有效 `@` 仍返回 422；每次运行仅执行一个 Bot。运行中插话优先经当前跳 `activeAgent` 调用 `Agent.steer(...)`（以 `escapePromptData` 包裹）在工具边界或下轮请求前消费，交棒空窗暂存 `pendingSteers` 并在下一跳启动时注入。下跳从上跳已提交历史、最新 Page 和 `<memory>` 开始，原始用户请求始终作为任务依据；若携带 `handoffNote`，将其以 `<handoff_note>` 置顶注入。`handoff_to_bot` 由注册表控制（并在 `prepareArguments` 先于 Pi SDK 强制类型转换执行 Zod 严格校验），prompt 只注入不含指令的同群 `{id,name,roleSummary?}` 目录。交棒成功后不得再次写 Page、记忆或交棒，且必须提交非空交接说明。组装 Prompt 时按 `contextWindow - OUTPUT_RESERVE_TOKENS` 确定性预算从新到旧保留 `<history>`（超额裁剪旧消息并插入 `<omitted count="N" />`），`outputReserve`（4,096）仍负责发送前预检防爆。生成请求的 `maxTokens` 优先取 `OPENAI_MAX_TOKENS`，未设时若上游 `/models` 返回合法 `max_output_tokens` 则取其值并封顶 32,768，否则保守兜底 4,096（不按模型名硬编码特例），最终再由剩余上下文向下钳制。
+- **已锁死的决策**：无 `@` 提及时默认选择当前群组第一位成员起链（仅当群无可用成员时返回 422 `missing_mention`）；未知/非成员 `@` 及多个不同有效 `@` 仍返回 422；每次运行仅执行一个 Bot。运行中插话优先经当前跳 `activeAgent` 调用 `Agent.steer(...)`（以 `escapePromptData` 包裹）在工具边界或下轮请求前消费，交棒空窗暂存 `pendingSteers` 并在下一跳启动时注入。
+  - 每跳 user prompt 包含 `<handoff_progress>`，由内部 `hop` 和 `MAX_HANDOFF_HOPS` 生成，不含用户可控文本；`hop=20` 明示不能继续交棒、应直接收尾。若携带 `handoffNote`，转义后以 `<handoff_note>` 置顶；之后是进度、可选 `<memory>`、已提交的 `<history>`、最新 `<page>` 与原始 `<request>`。
+  - System prompt 的同群目录只列 `{id,name,roleSummary?}`，不含其他成员的指令；通用协作规则保持静态，不拼入跳数。每个阶段只由一位成员负责，没有实质工作就简短收尾，不把未完成工作交回上一棒。`handoff_to_bot` 工具描述只建议把明确、未完成且适合他人处理的子任务交出去，不为确认、礼貌或演示而交棒；等待用户或已拿到结果时收尾。以上为提示词软约束，不改变 `A→B→A`、跳数和超时边界。工具仍由注册表控制（在 `prepareArguments` 先于 Pi SDK 强制类型转换执行 Zod 严格校验）。交棒成功后不得再次写 Page、记忆或交棒，且必须提交非空交接说明。
+  - 组装 Prompt 时按 `contextWindow - OUTPUT_RESERVE_TOKENS` 确定性预算从新到旧保留 `<history>`（超额裁剪旧消息并插入 `<omitted count="N" />`），`outputReserve`（4,096）仍负责发送前预检防爆。生成请求的 `maxTokens` 优先取 `OPENAI_MAX_TOKENS`，未设时若上游 `/models` 返回合法 `max_output_tokens` 则取其值并封顶 32,768，否则保守兜底 4,096（不按模型名硬编码特例），最终再由剩余上下文向下钳制。
   - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型；Pi 模型目录惰性查询 `GET /models`，缓存匹配模型的有效元数据。显式 `OPENAI_CONTEXT_WINDOW` 优先，其次用 `context_window`，均不可用时用 273,000；合法的 `max_output_tokens` 只限制请求上限，不改预检预留。`bot_turn` 记录终止原因、脱敏并限长的上游原始原因、Pi 载荷中实际生效的请求上限和 SDK 提供的推理用量，不记录请求体和回复正文。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
   - Pi 只挂当前 Bot 在 Run 准入时冻结的 `allowedTools`（受代码注册表白名单约束）：播种「统筹」默认开 `write_memory` + `handoff_to_bot`，「简报整理」和新建 Bot 默认全开，用户可在 Bot 编辑弹窗随时调整（对之后准入的链生效）。`tool-gate.ts` 包裹工具执行（`write_page` 与 `write_memory` 均为 `write` 风险），支持按 `hop` 信任降级（`human` vs `delegated`）、逐 Bot Allow/Block、污点边界与可选成功幂等去重（默认关闭，不改变既有重试与 `change_already_staged` 语义）。
 
