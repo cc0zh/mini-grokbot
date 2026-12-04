@@ -8,7 +8,6 @@ import {
   type ThreadSnapshot,
   type Workspace,
 } from "../contracts.js";
-import { SAMPLE_TEXT } from "../presets.js";
 import { ApiError, type createApi } from "./api.js";
 import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js";
 import { readDraft, writeDraft } from "./composer-draft.js";
@@ -267,7 +266,6 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       bots: workspace?.bots ?? [],
       groups,
       group,
-      isDefault: !!group && group.id === groups[0]?.id,
       members,
       snapshot,
       turn,
@@ -714,6 +712,5 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     toggle,
     send,
     stop,
-    useExample: () => edit(prefixFor(["chief-of-staff"], view.members) + SAMPLE_TEXT),
   };
 }

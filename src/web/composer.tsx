@@ -6,7 +6,7 @@
 // to the workbench tokens and keep the draft editable while the Run is active.
 // T4.5 adapts apps/web/src/lib/composer/composer-enter-to-send-pref.ts (Apache-2.0):
 // use the primary-pointer default without adding settings; mention selection takes priority.
-import { ArrowUp, Check, Plus, Sparkles, Square } from "lucide-react";
+import { ArrowUp, Check, Plus, Square } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { type Bot, type BotId, botNameKey } from "../contracts.js";
 import { BotAvatar } from "./bot-avatar.js";
@@ -23,11 +23,9 @@ export function Composer({
   running,
   stopping,
   hasPage,
-  showExample,
   note,
   onChange,
   onToggle,
-  onExample,
   onSend,
   onStop,
 }: {
@@ -39,11 +37,9 @@ export function Composer({
   running: boolean;
   stopping: boolean;
   hasPage: boolean;
-  showExample: boolean;
   note: string;
   onChange: (text: string) => void;
   onToggle: (id: BotId) => void;
-  onExample: () => void;
   onSend: () => void;
   onStop: () => void;
 }) {
@@ -133,19 +129,6 @@ export function Composer({
               ))}
             </div>
           </fieldset>
-          {showExample ? (
-            <button
-              type="button"
-              disabled={locked}
-              className="ms-auto inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-full px-2 text-body-sm text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60 sm:min-h-8"
-              onClick={() => {
-                onExample();
-                textareaRef.current?.focus();
-              }}
-            >
-              <Sparkles size={14} /> 用示例试一次
-            </button>
-          ) : null}
         </div>
       ) : null}
       {note ? (
@@ -213,8 +196,8 @@ export function Composer({
                 : running
                   ? "接力进行中，可直接插话补充…"
                   : hasPage
-                    ? "告诉简报整理，只改哪一处…"
-                    : "贴上会议纪要、排期或几条进展…"
+                    ? "直接发送，或 @ 指定 Bot 修订文档…"
+                    : "输入问题、背景材料或任务指令…"
             }
             rows={1}
             autoComplete="off"

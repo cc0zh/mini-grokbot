@@ -2,17 +2,17 @@
 
 ## 1. 契约与预设（Contracts & Presets）
 
-- **管什么**：统一实体校验和 HTTP/SSE 格式；无线程时播种「简报团队」和两位 Bot，已有群不覆盖；按固定 Bot ID 声明预设的工具权限。
+- **管什么**：统一实体校验和 HTTP/SSE 格式；无线程时播种默认团队和两位 Bot（含初始 `allowedTools`），已有群不覆盖。
 - **硬边界**：不依赖数据库、运行时状态或前端视图。
 - **源码落点**：`src/contracts.ts`、`src/presets.ts`、`src/service/runs.ts`（播种）。
-- **已锁死的决策**：Bot 维护名称、六选一颜色、至多 120 码点的对外职责摘要 `roleSummary`（默认空串）及至多 2,000 码点的指令，ID 不变；建群或改名单须有 1–10 位不同的存活 Bot。改动代价＝同步契约、SQL 和工作台校验。`handoff_to_bot` 可附带至多 400 码点的非空 `handoffNote`。Page 支持 `create`、按版本 `replace_block`、`insert_block` 及 `delete_block`（至少保留 1 块）；Bot 私有记忆上限 4KB UTF-8 覆写。改动代价＝同步工具参数、Page/记忆写入与修订呈现。
+- **已锁死的决策**：Bot 维护名称、六选一颜色、至多 120 码点的对外职责摘要 `roleSummary`（默认空串）、至多 2,000 码点的指令及逐 Bot 可配置的 `allowedTools`（值域受 `botToolIdSchema` 约束），ID 不变；建群或改名单须有 1–10 位不同的存活 Bot。改动代价＝同步契约、SQL 和工作台校验。`handoff_to_bot` 可附带至多 400 码点的非空 `handoffNote`。Page 支持 `create`、按版本 `replace_block`、`insert_block` 及 `delete_block`（至少保留 1 块）；Bot 私有记忆上限 4KB UTF-8 覆写，并开放 `GET/PUT /api/v1/bots/:botId/memory` 供前端查看、编辑与清空。改动代价＝同步工具参数、Page/记忆写入与修订呈现。
 
 ## 2. 数据持久化（Persistence & Schema）
 
 - **管什么**：以 `node:sqlite` 管理 10 张 STRICT 表、约束索引和版本门禁。消息正文、Page 块和提交 ID 用 JSON 包裹保值；Bot 指令、群名和私有记忆存普通文本。
-- **硬边界**：不调度业务、不决定 HTTP 状态；只自动迁移 v4/v5/v6/v7/v8 到 v9。
+- **硬边界**：不调度业务、不决定 HTTP 状态；只自动迁移 v4/v5/v6/v7/v8/v9 到 v10。
 - **源码落点**：`src/db.ts`、`src/service/storage-text.ts`。
-- **已锁死的决策**：schema v9 新增 `bot_memories`（按 `bot_id` 持久化 4KB UTF-8 定长覆写记忆）；v8 在 `bots` 增加 `role_summary`，在 `runs` 持久化链根 ID、hop（上限 20）与可选 `handoff_note`；用户入口 Run 才有 `submission_id`（仅内部跳或继承原 `handoff_note` 的重试根 Run 可带 `handoff_note`），内部跳与入口共享 `input_message_id`。v4–v8 在事务内升级，保留 rowid、消息、Page、事件高水位并执行 `foreign_key_check`；其他不兼容版本拒绝启动。唯一约束保证链内 hop 不重复，每线程仍至多一个 running Run。迁移前失败的多 Bot Run 不允许旧名单重跑，须按单收件人重发。运行中 `steer` 插话直接作为普通 `user` 消息写入 `messages`，`pendingSteers` 只在进程内存保存，不新建数据库队列。
+- **已锁死的决策**：schema v10 在 `bots` 新增 `allowed_tools`（JSON 数组，支持逐 Bot 工具配置）；v9 新增 `bot_memories`（按 `bot_id` 持久化 4KB UTF-8 定长覆写记忆，软删 Bot 时级联清理）；v8 在 `bots` 增加 `role_summary`，在 `runs` 持久化链根 ID、hop（上限 20）与可选 `handoff_note`；用户入口 Run 才有 `submission_id`（仅内部跳或继承原 `handoff_note` 的重试根 Run 可带 `handoff_note`），内部跳与入口共享 `input_message_id`。v4–v9 在事务内升级，保留 rowid、消息、Page、事件高水位并执行 `foreign_key_check`；其他不兼容版本拒绝启动。唯一约束保证链内 hop 不重复，每线程仍至多一个 running Run。迁移前失败的多 Bot Run 不允许旧名单重跑，须按单收件人重发。运行中 `steer` 插话直接作为普通 `user` 消息写入 `messages`，`pendingSteers` 只在进程内存保存，不新建数据库队列。
 
 ## 3. 编排与领域状态（Service Orchestration）
 
@@ -39,7 +39,7 @@
 - **源码落点**：`src/runtime/relay.ts`、`src/runtime/pi.ts`、`src/runtime/model-config.ts`、`src/runtime/token-estimate.ts`、`src/runtime/tools.ts`、`src/runtime/tool-gate.ts`、`src/runtime/mentions.ts`、`src/runtime/prompt-data.ts`。绑定工具实际进入执行后才上报开始，配合 Pi 的执行结束通知由 Relay 转成通用线程 SSE，注册表提供用户进行中短语；结构化 stdout 记录轮次及工具耗时/成败，不记录工具参数或结果正文。
 - **已锁死的决策**：无 `@` 提及时默认选择当前群组第一位成员起链（仅当群无可用成员时返回 422 `missing_mention`）；未知/非成员 `@` 及多个不同有效 `@` 仍返回 422；每次运行仅执行一个 Bot。运行中插话优先经当前跳 `activeAgent` 调用 `Agent.steer(...)`（以 `escapePromptData` 包裹）在工具边界或下轮请求前消费，交棒空窗暂存 `pendingSteers` 并在下一跳启动时注入。下跳从上跳已提交历史、最新 Page 和 `<memory>` 开始，原始用户请求始终作为任务依据；若携带 `handoffNote`，将其以 `<handoff_note>` 置顶注入。`handoff_to_bot` 由注册表控制（并在 `prepareArguments` 先于 Pi SDK 强制类型转换执行 Zod 严格校验），prompt 只注入不含指令的同群 `{id,name,roleSummary?}` 目录。交棒成功后不得再次写 Page、记忆或交棒，且必须提交非空交接说明。组装 Prompt 时按 `contextWindow - OUTPUT_RESERVE_TOKENS` 确定性预算从新到旧保留 `<history>`（超额裁剪旧消息并插入 `<omitted count="N" />`），`outputReserve`（4,096）仍负责发送前预检防爆。生成请求的 `maxTokens` 优先取 `OPENAI_MAX_TOKENS`，未设时若上游 `/models` 返回合法 `max_output_tokens` 则取其值并封顶 32,768，否则保守兜底 4,096（不按模型名硬编码特例），最终再由剩余上下文向下钳制。
   - 只外发正文增量；mock/live 共用 Pi 轮次。live 单 OpenAI 兼容模型；Pi 模型目录惰性查询 `GET /models`，缓存匹配模型的有效元数据。显式 `OPENAI_CONTEXT_WINDOW` 优先，其次用 `context_window`，均不可用时用 273,000；合法的 `max_output_tokens` 只限制请求上限，不改预检预留。`bot_turn` 记录终止原因、脱敏并限长的上游原始原因、Pi 载荷中实际生效的请求上限和 SDK 提供的推理用量，不记录请求体和回复正文。mock 未显式设置时用 Pi 模拟模型自带的窗口，不联网。改动代价＝改事件消费与模型适配。
-  - Pi 只挂当前 Bot 声明的工具：预设「统筹」有 `write_memory` 和 `handoff_to_bot`，「简报整理」和自建 Bot 还可调用 `write_page`。`tool-gate.ts` 包裹工具执行（`write_page` 与 `write_memory` 均为 `write` 风险），支持按 `hop` 信任降级（`human` vs `delegated`）、逐 Bot Allow/Block、污点边界与可选成功幂等去重（默认关闭，不改变既有重试与 `change_already_staged` 语义）。权限由代码决定，不入库、不进 Bot 契约；新增工具须注册并明确授权。
+  - Pi 只挂当前 Bot 在 Run 准入时冻结的 `allowedTools`（受代码注册表白名单约束）：播种「统筹」默认开 `write_memory` + `handoff_to_bot`，「简报整理」和新建 Bot 默认全开，用户可在 Bot 编辑弹窗随时调整（对之后准入的链生效）。`tool-gate.ts` 包裹工具执行（`write_page` 与 `write_memory` 均为 `write` 风险），支持按 `hop` 信任降级（`human` vs `delegated`）、逐 Bot Allow/Block、污点边界与可选成功幂等去重（默认关闭，不改变既有重试与 `change_already_staged` 语义）。
 
 ## 6. HTTP 接入与静态托管（HTTP Gateway & Hosting）
 
@@ -51,7 +51,7 @@
 ## 7. 前端工作台（Web Workbench）
 
 - **管什么**：维护连接、草稿和聊天 Markdown；展示 Page，并高亮相邻版本的改动块及逐跳状态。
-- **硬边界**：不掌握权威准入、不导入后端运行时代码、不把夹具打进生产包；⚠ 当前已被破: 生产工作台直引提及解析，开发夹具另直引预设，视图解释简报标签。
+- **硬边界**：不掌握权威准入、不导入后端运行时代码、不把夹具打进生产包；⚠ 当前已被破: 生产工作台直引提及解析，开发夹具另直引预设。
 - **源码落点**：`src/web/workbench.ts`、`src/web/api.ts`、`src/web/client.ts`、`src/web/composer.tsx`、`src/web/main.tsx`、`src/web/briefing-page.tsx`、`src/web/mock.ts`。
 - **已锁死的决策**：恢复以快照为准，SSE 只补新帧；`nextRun` 到达时一次切换活跃跳，不闪现中间完成态；Page 跟随前跳提交立即呈现。支持不打 `@` 直接发送纯文本由群首位成员起头，同时保留点选收件人 chip 或手打 `@` 指定起头人。链运行期间显示 hop/Bot 与独立的「停止接力」按钮，输入框不禁用发送，发送走 `POST .../steer`（传链根 Run ID）并在成功后清空已发文本；若收到 409（链刚结束）则刷新状态并保留未发草稿不丢。中断提示说明已提交回复和 Page 保留。整链观察窗为 360 秒加 10 秒恢复宽限；夹具仅开发加载。
 
@@ -59,8 +59,8 @@
 
 1. 浏览器与后端共用 `@` 解析；开发夹具复用入库种子，预设变化也会改变演示数据。Vite 开发文件白名单特许这些路径。
 2. 领域服务携带 HTTP 状态；Run 的事务还记录事件游标，提交后由同一服务发布，Hono 才负责连线。
-3. 首群顺序触发简报文案，Page 视图用普通区块文本识别简报段落，不读取结构化模板。
-4. 预设按固定 Bot ID 授权；Pi 只挂已授权的 `write_page` / `handoff_to_bot`，服务层校验成员、跳数和交棒状态。运行时不能直接写 SQLite。
+3. Page 视图已去简报化，通用渲染区块并展示相邻版本改/增高亮与删除块数提示；无首群演示特例。
+4. 逐 Bot 工具权限由 `bots.allowed_tools` 持久化并在链准入时冻结，Pi 与服务层按冻结快照共同兜底；运行时仍不能直接写 SQLite。
 5. 快照直接使用 Page 的 `updatedByRunId` 关联回复；客户端观察窗依赖服务端硬上限，但超时提示不推测具体阶段或等待时长。
 
 ## 机制债

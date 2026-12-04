@@ -18,11 +18,16 @@ export const MAX_BOT_INSTRUCTIONS = 2000;
 export const MAX_BOT_ROLE_SUMMARY = 120;
 export const MAX_HANDOFF_NOTE = 400;
 export const MAX_BOT_MEMORY_BYTES = 4096;
+const utf8Encoder = new TextEncoder();
+export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
+export const botToolIdSchema = z.enum(["write_page", "write_memory", "handoff_to_bot"]);
+export const DEFAULT_BOT_TOOLS = ["write_page", "write_memory", "handoff_to_bot"] as const;
+export const botAllowedToolsSchema = z
+  .array(botToolIdSchema)
+  .refine((ids) => new Set(ids).size === ids.length);
 export const botMemorySchema = z
   .string()
-  .refine(
-    (text) => !text.includes("\0") && Buffer.byteLength(text, "utf8") <= MAX_BOT_MEMORY_BYTES,
-  );
+  .refine((text) => !text.includes("\0") && utf8ByteLength(text) <= MAX_BOT_MEMORY_BYTES);
 export const botRoleSummarySchema = z
   .string()
   .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_ROLE_SUMMARY);
@@ -39,9 +44,15 @@ const botFields = {
   instructions: z
     .string()
     .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_INSTRUCTIONS),
+  allowedTools: botAllowedToolsSchema,
 };
 export const botSchema = z.strictObject({ id: botIdSchema, ...botFields });
 export const threadBotSchema = botSchema.extend({ removed: z.literal(true).optional() });
+export const botMemoryResponseSchema = z.strictObject({
+  botId: botIdSchema,
+  content: botMemorySchema,
+  updatedAt: timestamp.nullable(),
+});
 const memberIdsSchema = z
   .array(botIdSchema)
   .max(MAX_BOTS)
@@ -258,9 +269,31 @@ export const httpEndpoints = {
       body: z.strictObject({
         ...botFields,
         roleSummary: botRoleSummarySchema.optional().default(""),
+        allowedTools: botAllowedToolsSchema.optional().default([...DEFAULT_BOT_TOOLS]),
       }),
     },
     json: { 201: botSchema, ...mutationErrors, 409: apiError("bot_name_taken") },
+  },
+  getBotMemory: {
+    method: "GET",
+    path: "/api/v1/bots/:botId/memory",
+    request: { headers: privateHeaders, params: botParams, body: null },
+    json: { 200: botMemoryResponseSchema, ...commonErrors, ...botNotFound },
+  },
+  updateBotMemory: {
+    method: "PUT",
+    path: "/api/v1/bots/:botId/memory",
+    request: {
+      headers: privateHeaders,
+      params: botParams,
+      body: z.strictObject({ content: botMemorySchema }),
+    },
+    json: {
+      200: botMemoryResponseSchema,
+      ...mutationErrors,
+      ...botNotFound,
+      409: apiError("bot_busy"),
+    },
   },
   updateBot: {
     method: "PATCH",
@@ -393,7 +426,9 @@ export const httpEndpoints = {
 } as const;
 
 export type BotId = z.infer<typeof botIdSchema>;
+export type BotToolId = z.infer<typeof botToolIdSchema>;
 export type Bot = z.infer<typeof botSchema>;
+export type BotMemoryResponse = z.infer<typeof botMemoryResponseSchema>;
 export type ThreadBot = z.infer<typeof threadBotSchema>;
 export type BotOrder = z.infer<typeof botOrderSchema>;
 export type Group = z.infer<typeof groupSchema>;

@@ -7,6 +7,7 @@ import {
   botNameKey,
   botOrderSchema,
   botSchema,
+  DEFAULT_BOT_TOOLS,
   type FailedRun,
   MAX_BOT_MEMORY_BYTES,
   MAX_HANDOFF_HOPS,
@@ -28,7 +29,7 @@ import {
   userMessageSchema,
   type Workspace,
 } from "../contracts.js";
-import { PRESETS, toolIdsForBot } from "../presets.js";
+import { PRESETS } from "../presets.js";
 import { eventEpoch, ThreadEvents } from "./events.js";
 import { checkPageChange, commitPage, readPage } from "./pages.js";
 import type { PendingSteer, Relay, RelayTurn, RunRoster } from "./relay.js";
@@ -138,8 +139,8 @@ export class RunService {
         "INSERT INTO threads (id, name, created_at) VALUES (?, ?, ?)",
       );
       const insertBot = db.prepare(`
-        INSERT INTO bots (id, name, name_key, color, role_summary, instructions, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+        INSERT INTO bots (id, name, name_key, color, role_summary, instructions, allowed_tools, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
       `);
       const insertMember = db.prepare(
         "INSERT INTO thread_bots (thread_id, bot_id, position) VALUES (?, ?, ?)",
@@ -155,6 +156,7 @@ export class RunService {
             bot.color,
             bot.roleSummary,
             bot.instructions,
+            JSON.stringify(bot.allowedTools),
             createdAt,
           );
           insertMember.run(preset.id, bot.id, position);
@@ -184,10 +186,15 @@ export class RunService {
         }));
       const bots = this.db
         .prepare(
-          "SELECT id, name, color, role_summary AS roleSummary, instructions FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
+          "SELECT id, name, color, role_summary AS roleSummary, instructions, allowed_tools AS allowedTools FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
         )
         .all()
-        .map((row) => botSchema.parse(row));
+        .map((row) =>
+          botSchema.parse({
+            ...row,
+            allowedTools: JSON.parse(String(row.allowedTools ?? JSON.stringify(DEFAULT_BOT_TOOLS))),
+          }),
+        );
       return { groups, bots };
     }, "BEGIN");
   }
@@ -195,14 +202,17 @@ export class RunService {
   bots(threadId: string): ThreadBot[] {
     return this.db
       .prepare(`
-        SELECT b.id, b.name, b.color, b.role_summary AS roleSummary, b.instructions, b.deleted_at FROM bots b
+        SELECT b.id, b.name, b.color, b.role_summary AS roleSummary, b.instructions, b.allowed_tools AS allowedTools, b.deleted_at FROM bots b
         LEFT JOIN thread_bots m ON m.bot_id = b.id AND m.thread_id = ? AND b.deleted_at IS NULL
         WHERE m.bot_id IS NOT NULL OR b.id IN (SELECT bot_id FROM messages WHERE thread_id = ?)
         ORDER BY m.position NULLS LAST, b.rowid
       `)
       .all(threadId, threadId)
-      .map(({ deleted_at, ...row }) => ({
-        ...botSchema.parse(row),
+      .map(({ deleted_at, allowedTools, ...row }) => ({
+        ...botSchema.parse({
+          ...row,
+          allowedTools: JSON.parse(String(allowedTools ?? JSON.stringify(DEFAULT_BOT_TOOLS))),
+        }),
         ...(deleted_at !== null && { removed: true as const }),
       }));
   }
@@ -582,9 +592,11 @@ export class RunService {
     this.events.publish(threadId, event);
     const isTurn = () =>
       this.isLive(threadId, active) && run.activeBotId === botId && active.draft !== null;
-    const allowedTools = toolIdsForBot(botId);
+    const allowedTools =
+      active.roster.bots.find(({ id }) => id === botId)?.allowedTools ?? DEFAULT_BOT_TOOLS;
     const canWritePage = allowedTools.includes("write_page");
     const canWriteMemory = allowedTools.includes("write_memory");
+    const canHandoff = allowedTools.includes("handoff_to_bot");
     let tool: { id: string; name: string } | undefined;
     return {
       assertActive: () => {
@@ -637,6 +649,7 @@ export class RunService {
       },
       handoffToBot: (targetBotId, handoffNote) => {
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
+        if (!canHandoff) throw new Error("Bot is not allowed to use handoff_to_bot");
         if (targetBotId === botId) return { accepted: false, code: "self_handoff" };
         if (!active.roster.memberIds.includes(targetBotId))
           return { accepted: false, code: "bot_not_in_thread" };

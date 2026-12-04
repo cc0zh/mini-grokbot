@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { Bot, BotId, BotMessage, Page, RunFailure, UserMessage } from "../contracts.js";
-import { SAMPLE_TEXT, toolIdsForBot } from "../presets.js";
+import { SAMPLE_TEXT } from "../presets.js";
 import { modelListSchema, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
@@ -29,7 +29,7 @@ const OUTPUT_RESERVE_TOKENS = 4_096;
 const DEFAULT_CONTEXT_WINDOW = 273_000;
 const DISCOVERED_MAX_TOKENS_CAP = 32_768;
 export type HistoryMessage = UserMessage | Pick<BotMessage, "author" | "botId" | "text">;
-type BotTemplate = Pick<Bot, "id" | "name" | "roleSummary" | "instructions">;
+type BotTemplate = Pick<Bot, "id" | "name" | "roleSummary" | "instructions" | "allowedTools">;
 
 export interface TurnRequest extends ToolContext {
   runId: string;
@@ -336,7 +336,7 @@ export async function createPiTurn(
     });
     const writeMemory = request.writeMemory;
     const tools = wrapToolsWithGate(
-      bindTools(toolIdsForBot(bot.id), {
+      bindTools(bot.allowedTools, {
         writePage: (change) => effect(() => request.writePage(change)),
         ...(writeMemory ? { writeMemory: (content) => effect(() => writeMemory(content)) } : {}),
         ...(request.beforeToolExecution

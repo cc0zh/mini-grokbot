@@ -224,7 +224,7 @@ async function verifyLegacyVersion(version) {
     );
     const migrated = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 9);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 10);
       const migratedRuns = migrated
         .prepare(
           "SELECT rowid, id, handoff_chain_id AS handoffChainId, hop FROM runs ORDER BY rowid",
@@ -251,13 +251,24 @@ async function verifyLegacyVersion(version) {
         assert.deepEqual(after[table].rows, history[table].rows, `${table} rows survive migration`);
       }
       assert.deepEqual(
-        after.bots.rows.map(({ role_summary: _, ...row }) => row),
+        after.bots.rows.map(({ role_summary: _, allowed_tools: _tools, ...row }) => row),
         history.bots.rows.map((row) => ({ ...row })),
         "bots rows survive migration",
       );
       assert(
         after.bots.rows.every((row) => row.role_summary === ""),
         "migrated bots default role_summary to empty string",
+      );
+      const migratedToolsByBot = Object.fromEntries(
+        after.bots.rows.map((row) => [row.id, JSON.parse(String(row.allowed_tools))]),
+      );
+      assert.deepEqual(
+        migratedToolsByBot,
+        {
+          "briefing-analyst": ["write_page", "write_memory", "handoff_to_bot"],
+          "chief-of-staff": ["write_memory", "handoff_to_bot"],
+        },
+        "migrated bots backfill preset allowed_tools accurately",
       );
       assert.deepEqual(
         after.runs.rows.map(

@@ -31,6 +31,8 @@ export function createService({
     createBot,
     updateBot,
     deleteBot,
+    getBotMemory,
+    updateBotMemory,
     createGroup,
     updateGroup,
     thread,
@@ -112,6 +114,35 @@ export function createService({
       ? c.json(deleteBot.json[200].parse(result.deleted), 200)
       : c.json(
           deleteBot.json[result.status].parse({ error: { code: result.code } }),
+          result.status,
+        );
+  });
+
+  app.get(getBotMemory.path, (c) => {
+    const params = getBotMemory.request.params.safeParse(c.req.param());
+    if (!params.success)
+      return c.json(getBotMemory.json[404].parse({ error: { code: "bot_not_found" } }), 404);
+    const result = botGroups.getBotMemory(params.data.botId);
+    return "memory" in result
+      ? c.json(getBotMemory.json[200].parse(result.memory), 200)
+      : c.json(
+          getBotMemory.json[result.status].parse({ error: { code: result.code } }),
+          result.status,
+        );
+  });
+
+  app.put(updateBotMemory.path, async (c) => {
+    const params = updateBotMemory.request.params.safeParse(c.req.param());
+    if (!params.success)
+      return c.json(updateBotMemory.json[404].parse({ error: { code: "bot_not_found" } }), 404);
+    const body = updateBotMemory.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripText(body.data.content))
+      return c.json(updateBotMemory.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    const result = botGroups.updateBotMemory(params.data.botId, body.data.content);
+    return "memory" in result
+      ? c.json(updateBotMemory.json[200].parse(result.memory), 200)
+      : c.json(
+          updateBotMemory.json[result.status].parse({ error: { code: result.code } }),
           result.status,
         );
   });
