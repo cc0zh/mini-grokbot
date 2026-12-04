@@ -47,6 +47,7 @@ export const runFailureSchema = z.enum([
   "timeout",
   "model_error",
   "model_config",
+  "model_output_truncated",
   "interrupted",
   "internal_error",
   "context_overflow",

@@ -9,14 +9,16 @@ import { startChild, stopChild } from "../server-process.mjs";
 import { expectT2Json } from "../service.mjs";
 import { closeServer, readEvents } from "../shared.mjs";
 
-const model = "fixture-context-model";
+const unknownModel = "fixture-context-model";
 const key = "metadata-key-canary";
 const largeRequest = `@统筹 ${"中".repeat(230_000)}`;
 
 export default async function verifyModelContextDiscovery() {
   let modelsStatus = 200;
   let modelsPayload;
+  let model = unknownModel;
   const requests = [];
+  const caps = [];
   const upstream = createServer(async (req, res) => {
     if (req.method === "GET" && req.url === "/proxy/v1/models") {
       requests.push("GET /models");
@@ -29,6 +31,7 @@ export default async function verifyModelContextDiscovery() {
     assert.equal(req.headers.authorization, `Bearer ${key}`);
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
     assert.equal(body.model, model);
+    caps.push(body.max_tokens ?? body.max_completion_tokens);
     requests.push("POST /chat/completions");
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const frame = (delta, finish_reason = null) =>
@@ -55,7 +58,7 @@ export default async function verifyModelContextDiscovery() {
       OPENAI_API_KEY: key,
       OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}/proxy/v1/`,
     };
-    // An explicit value is authoritative and skips metadata discovery entirely.
+    // An explicit value is authoritative and can reject input without querying metadata.
     modelsPayload = { data: [{ id: model, context_window: 1_048_576 }] };
     running = await startChild(join(dir, "explicit.sqlite"), token, {
       ...env,
@@ -88,7 +91,7 @@ export default async function verifyModelContextDiscovery() {
     await stopChild(running.child);
     running = undefined;
 
-    // Missing metadata falls back to 273,000: this fits 50K tokens but not 32,768.
+    // Missing metadata falls back to 273,000: this fits 50K input tokens but not a 32,768 window.
     modelsStatus = 503;
     modelsPayload = { error: "upstream-body-canary" };
     requests.length = 0;
@@ -119,8 +122,61 @@ export default async function verifyModelContextDiscovery() {
     await stopChild(running.child);
     running = undefined;
 
+    assert.deepEqual(caps, [4_096, 4_096, 4_096, 4_096, 4_096], "unknown model stays conservative");
+    model = "deepseek-flash";
+    const variants = [
+      { label: "deepseek-default", metadata: { context_window: 128_000 }, expected: 32_768 },
+      { label: "deepseek-capped", metadata: { max_output_tokens: 12_345 }, expected: 12_345 },
+      {
+        label: "deepseek-malformed",
+        metadata: { context_window: 128_000, max_output_tokens: 12.5 },
+        expected: 32_768,
+      },
+      {
+        label: "deepseek-explicit",
+        metadata: { context_window: 128, max_output_tokens: 2_500 },
+        explicitWindow: "128000",
+        expected: 2_500,
+      },
+      {
+        label: "deepseek-context-clamp",
+        metadata: { context_window: 12_000, max_output_tokens: 393_216 },
+        text: `@统筹 ${"中".repeat(1_000)}`,
+        expected: (cap) => assert(cap > 1 && cap <= 10_750, `remaining-context cap: ${cap}`),
+      },
+      {
+        label: "deepseek-reserve",
+        metadata: { context_window: 4_096, max_output_tokens: 1 },
+        failure: "context_overflow",
+      },
+    ];
+    for (const { label, metadata, explicitWindow, text, expected, failure } of variants) {
+      modelsPayload = {
+        data: [
+          { id: "not-the-model", max_output_tokens: 1 },
+          { id: model, ...metadata },
+        ],
+      };
+      requests.length = 0;
+      caps.length = 0;
+      running = await startChild(join(dir, `${label}.sqlite`), token, {
+        ...env,
+        OPENAI_MODEL: model,
+        OPENAI_CONTEXT_WINDOW: explicitWindow,
+      });
+      await runExpecting(running.origin, token, text ?? "@统筹 你好", failure ?? "completed");
+      assert.deepEqual(
+        requests,
+        failure ? ["GET /models"] : ["GET /models", "POST /chat/completions"],
+        label,
+      );
+      if (typeof expected === "function") expected(caps[0]);
+      else assert.deepEqual(caps, failure ? [] : [expected], label);
+      await stopChild(running.child);
+      running = undefined;
+    }
     console.log(
-      "model-context-discovery: explicit override; lazy cached 1,048,576 discovery; 273,000 fallback",
+      "model-context-discovery: explicit override and 4,096 reserve; lazy cached context and 273,000 fallback; 32,768 DeepSeek, 4,096 unknown, metadata and context clamps verified on the wire",
     );
   } finally {
     try {

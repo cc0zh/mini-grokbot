@@ -31,6 +31,7 @@ Run 失败原因码：
 | `timeout` | Run 达到既有 90 秒上限 | 是 |
 | `model_error` | 模型请求失败但不符合下列配置错误判定 | 是 |
 | `model_config` | 响应对象的 HTTP 状态为 401/403；或为 400/404 且错误码或上游消息明确指向未支持的模型。无响应状态时不从错误文本猜测 | 否，提示检查 API 地址、密钥和模型名 |
+| `model_output_truncated` | 模型报告 `length`，部分回复不提交 | 是，建议缩小任务范围 |
 | `interrupted` | 用户停止或服务中断 | 是 |
 | `internal_error` | 服务内部失败 | 是 |
 | `context_overflow` | 本地请求预检判定超出模型窗口 | 是 |
@@ -66,10 +67,10 @@ Run 失败原因码：
 - 不做注册、多人账号、权限角色、公开分享或协作编辑；服务仅监听回环地址。
 - 不做自动选 Bot、群发 `@all`、同线程并发、消息排队或自动重试接力；不做群组删除。
 - 不做附件、联网搜索、插件市场、独立长期记忆、富文本 Page 或版本历史浏览。
-- 不做 Web 模型配置、逐 Bot 选模型或额外模型供应商适配；不做旧库自动迁移。
+- 不做 Web 模型配置、逐 Bot 选模型或额外模型供应商适配；只支持 v4 到 v5 的旧库自动迁移。
 
 ## 实现基线与许可
 
-- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL，schema v4 有 9 张表：`threads`、`bots`、`thread_bots`、`messages`、`runs`、`run_bots`、`pages`、`page_blocks`、`thread_events`。旧库不迁移，启动会提示用户重建，不会自动删除文件。每 Bot 轮次与 Run 汇总仅写 stdout 结构化诊断，不写 prompt/回复正文，密钥及其片段先脱敏。
+- [`src/contracts.ts`](../src/contracts.ts) 定义共享 TypeScript、Zod、HTTP/SSE 契约；[`src/db.ts`](../src/db.ts) 用 `node:sqlite` 直接 SQL。v4 库打开时升级到 v5，其他不支持的旧版本拒绝启动，不会自动删除文件。每 Bot 轮次与 Run 汇总仅写 stdout 结构化诊断，不写 prompt/回复正文，密钥及其片段先脱敏。
 - 单一 pnpm 包；Node 最低 `22.19.0`；`@earendil-works/pi-agent-core` 和 `@earendil-works/pi-ai` 均精确锁定 `1.7.0`。
 - 遇到不明确的实现先查 [elie222/rakazo @ 903a9e3](https://github.com/elie222/rakazo/tree/903a9e3)，可复用就只作薄适配；例如 [`escapePromptData`](https://github.com/elie222/rakazo/blob/903a9e3/packages/core/src/primitives/prompt-data.ts)。复用时在 PR 记录 commit、源路径、本地落点及改动，显著标明修改，并随分发保留 Apache-2.0 的 [`LICENSE`](../LICENSE)、适用的 [`NOTICE`](../NOTICE) 与原版权署名。

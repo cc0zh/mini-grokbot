@@ -1,8 +1,21 @@
 import { z } from "zod";
 
-export const positiveContextWindow = z.int().positive();
+const positiveTokenCount = z.int().positive();
+const optionalTokenCount = z
+  .unknown()
+  .transform((value) => positiveTokenCount.safeParse(value).data)
+  .optional();
+const DEFAULT_MAX_TOKENS = 4_096;
+const DEEPSEEK_FLASH_MAX_TOKENS = 32_768;
+
 export const modelListSchema = z.object({
-  data: z.array(z.object({ id: z.string(), context_window: z.unknown().optional() })),
+  data: z.array(
+    z.object({
+      id: z.string(),
+      context_window: optionalTokenCount,
+      max_output_tokens: optionalTokenCount,
+    }),
+  ),
 });
 
 export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
@@ -12,11 +25,12 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   const explicitWindow = configuredWindow === undefined ? undefined : Number(configuredWindow);
   if (
     configuredWindow !== undefined &&
-    (!/^\d+$/.test(configuredWindow) || !positiveContextWindow.safeParse(explicitWindow).success)
+    (!/^\d+$/.test(configuredWindow) || !positiveTokenCount.safeParse(explicitWindow).success)
   ) {
     throw new Error("OPENAI_CONTEXT_WINDOW must be a positive safe integer");
   }
-  if (mode === "mock") return { mode, contextWindow: explicitWindow } as const;
+  if (mode === "mock")
+    return { mode, contextWindow: explicitWindow, maxTokens: DEFAULT_MAX_TOKENS } as const;
 
   const configuredBaseUrl = env.OPENAI_BASE_URL?.trim();
   const apiKey = env.OPENAI_API_KEY?.trim();
@@ -38,5 +52,7 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   }
 
   const baseUrl = url.href;
-  return { mode, baseUrl, apiKey, modelId, contextWindow: explicitWindow } as const;
+  const maxTokens =
+    modelId.toLowerCase() === "deepseek-flash" ? DEEPSEEK_FLASH_MAX_TOKENS : DEFAULT_MAX_TOKENS;
+  return { mode, baseUrl, apiKey, modelId, contextWindow: explicitWindow, maxTokens } as const;
 }

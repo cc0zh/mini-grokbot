@@ -174,7 +174,14 @@ export default async function verifyLiveOpenAiCompat() {
         );
       } else {
         assert.equal(terminal.status, "failed", `${scenario} must not commit a partial answer`);
-        assert.equal(terminal.reason, scenario === "cancel" ? "interrupted" : "model_error");
+        assert.equal(
+          terminal.reason,
+          scenario === "cancel"
+            ? "interrupted"
+            : scenario === "length"
+              ? "model_output_truncated"
+              : "model_error",
+        );
         assert.equal(requests, 1);
         assert.deepEqual(replies, []);
         assert.deepEqual(after.page, persistedPage);
@@ -188,7 +195,7 @@ export default async function verifyLiveOpenAiCompat() {
     }
     assert.equal(discoveries, 1, "discover context once on first model use, then cache it");
     console.log(
-      "live-openai-compat: tool round trip persisted Page; length/unfinished failed; cancel interrupted and closed upstream",
+      "live-openai-compat: tool round trip persisted Page; length classified as truncation, missing finish as model_error; cancel closed upstream",
     );
   } finally {
     try {
