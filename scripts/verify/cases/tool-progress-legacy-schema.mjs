@@ -144,23 +144,35 @@ function contents(db) {
   );
 }
 
-export default async function verifyToolProgressLegacySchema() {
+async function verifyLegacyVersion(version) {
   await withT2Service(async (api) => {
     const legacy = new DatabaseSync(api.dbPath);
     const at = "2026-01-01T00:00:00.000Z";
     let history;
     try {
-      legacy.exec(v4Schema);
+      legacy.exec(
+        version === 4
+          ? v4Schema
+          : v4Schema
+              .replace("PRAGMA user_version = 4;", "PRAGMA user_version = 5;")
+              .replace(
+                "'model_config', 'interrupted'",
+                "'model_config', 'model_output_truncated', 'interrupted'",
+              ),
+      );
       legacy.exec(`
         INSERT INTO threads VALUES ('default', '旧组', '${at}');
         INSERT INTO bots VALUES ('briefing-analyst', '简报整理', '简报整理', 'blue', '', '${at}', NULL);
+        INSERT INTO bots VALUES ('chief-of-staff', '统筹', '统筹', 'teal', '', '${at}', NULL);
         INSERT INTO thread_bots VALUES ('default', 'briefing-analyst', 0);
         INSERT INTO messages VALUES ('default', 'm1', 1, '"@简报整理 旧请求"', '${at}', NULL, NULL);
         INSERT INTO runs (rowid, thread_id, id, submission_id, input_message_id, retry_run_id,
           status, started_at, ended_at, failure_code) VALUES
+          (3, 'default', 'old-multiple', '"s0"', 'm1', NULL, 'failed', '${at}', '${at}', 'model_error'),
           (7, 'default', 'r1', '"s1"', 'm1', NULL, 'failed', '${at}', '${at}', 'timeout'),
           (21, 'default', 'r2', '"s2"', 'm1', 'r1', 'completed', '${at}', '${at}', NULL);
-        INSERT INTO run_bots VALUES ('default', 'r1', 0, 'briefing-analyst'), ('default', 'r2', 0, 'briefing-analyst');
+        INSERT INTO run_bots VALUES ('default', 'r1', 0, 'briefing-analyst'), ('default', 'r2', 0, 'briefing-analyst'),
+          ('default', 'old-multiple', 0, 'briefing-analyst'), ('default', 'old-multiple', 1, 'chief-of-staff');
         INSERT INTO messages VALUES ('default', 'm2', 2, '"旧回复"', '${at}', 'briefing-analyst', 'r2');
         INSERT INTO pages VALUES ('p', 'default', 1, '${at}', 'r2');
         INSERT INTO page_blocks VALUES ('p', 'b', 0, '"旧正文"');
@@ -183,11 +195,11 @@ export default async function verifyToolProgressLegacySchema() {
       legacy
         .prepare("INSERT INTO thread_events VALUES ('default', 12, 'run.completed', ?)")
         .run(JSON.stringify({ run, page }));
-      assert.equal(legacy.prepare("PRAGMA user_version").get().user_version, 4);
-      assert.throws(
-        () => legacy.exec("UPDATE runs SET failure_code='model_output_truncated' WHERE id='r1'"),
-        /CHECK constraint failed/,
-      );
+      assert.equal(legacy.prepare("PRAGMA user_version").get().user_version, version);
+      const storeTruncation = () =>
+        legacy.exec("UPDATE runs SET failure_code='model_output_truncated' WHERE id='r1'");
+      if (version === 4) assert.throws(storeTruncation, /CHECK constraint failed/);
+      else storeTruncation();
       history = contents(legacy);
     } finally {
       legacy.close();
@@ -212,12 +224,39 @@ export default async function verifyToolProgressLegacySchema() {
     );
     const migrated = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 5);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 6);
+      const migratedRuns = migrated
+        .prepare(
+          "SELECT rowid, id, handoff_chain_id AS handoffChainId, hop FROM runs ORDER BY rowid",
+        )
+        .all();
       assert.deepEqual(
-        contents(migrated),
-        history,
-        "all v4 rows, rowids, indexes and FK definitions survive",
+        migratedRuns.map((row) => ({ ...row })),
+        [
+          { rowid: 3, id: "old-multiple", handoffChainId: "old-multiple", hop: 0 },
+          { rowid: 7, id: "r1", handoffChainId: "r1", hop: 0 },
+          { rowid: 21, id: "r2", handoffChainId: "r2", hop: 0 },
+        ],
       );
+      const after = contents(migrated);
+      for (const table of [
+        "threads",
+        "bots",
+        "thread_bots",
+        "messages",
+        "run_bots",
+        "pages",
+        "page_blocks",
+        "thread_events",
+      ]) {
+        assert.deepEqual(after[table].rows, history[table].rows, `${table} rows survive migration`);
+      }
+      assert.deepEqual(
+        after.runs.rows.map(({ handoff_chain_id: _, hop: _hop, ...row }) => row),
+        history.runs.rows.map((row) => ({ ...row })),
+        "Run records and rowids survive",
+      );
+      assert.equal(after.thread_events.rows[0].seq, 12, "event high-water mark survives");
       assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       migrated.close();
@@ -225,6 +264,12 @@ export default async function verifyToolProgressLegacySchema() {
     const before = await api.snapshot();
     assert.equal(before.latestRun.id, "r2");
     assert.equal(before.eventCursor, 12);
+    await expectT2Json(
+      await api.submit({ submissionId: "legacy-multi-retry", retryRunId: "old-multiple" }),
+      409,
+      "legacy_run_requires_resubmit",
+    );
+    assert.deepEqual(await api.snapshot(), before);
     const { run } = await expectT2Json(
       await api.submit({ submissionId: "legacy-v4-tool-write", text: "@简报整理 更新 Page" }),
       202,
@@ -265,7 +310,13 @@ export default async function verifyToolProgressLegacySchema() {
       "new failure survives restart",
     );
   });
+  console.log(
+    `Schema v${version}→v6: populated Run history, Page, event high-water and foreign keys verified`,
+  );
+}
 
+export default async function verifyToolProgressLegacySchema() {
+  for (const version of [4, 5]) await verifyLegacyVersion(version);
   const { PERSISTED_SSE_EVENT_NAMES } = await import("../../../dist/db.js");
   assert.deepEqual(PERSISTED_SSE_EVENT_NAMES, persistedV4Events);
 }

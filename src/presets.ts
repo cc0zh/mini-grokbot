@@ -1,6 +1,9 @@
 import type { Bot, BotId } from "./contracts.js";
 import type { ToolId } from "./runtime/tools.js";
 
+export const SAMPLE_TEXT =
+  "灰度已覆盖首批客户，回滚演练通过、演练结果已留档。客服已拿到排查清单，更新说明只发首批客户。\n联调：周会记 6 月 16 日，排期写 6 月 17 日，负责人未定。";
+
 export const PRESETS = [
   {
     id: "default",
@@ -11,7 +14,7 @@ export const PRESETS = [
         name: "统筹",
         color: "blue",
         instructions:
-          "梳理同一线程内已提交的工作记录，指出已确认的进展、信息缺口和下一步。标记冲突与待确认事项；不猜测日期、负责人或结果。输出一条可以交给简报整理岗位的回复，不写 Page。",
+          "梳理同一线程内已提交的工作记录，指出已确认的进展、信息缺口和下一步。标记冲突与待确认事项；不猜测日期、负责人或结果。需要整理成 Page 时，用 handoff_to_bot 交给简报整理并说明交接内容；自己不写 Page。",
       },
       {
         id: "briefing-analyst",
@@ -25,11 +28,11 @@ export const PRESETS = [
 ] as const satisfies readonly { id: string; name: string; bots: readonly Bot[] }[];
 
 type PresetBotId = (typeof PRESETS)[number]["bots"][number]["id"];
-const defaultToolIds = Object.freeze(["write_page"] as const);
+const defaultToolIds = Object.freeze(["write_page", "handoff_to_bot"] as const);
 const presetToolIds: ReadonlyMap<BotId, readonly ToolId[]> = new Map(
   Object.entries({
-    "chief-of-staff": Object.freeze([]),
-    "briefing-analyst": Object.freeze(["write_page"] as const),
+    "chief-of-staff": Object.freeze(["handoff_to_bot"] as const),
+    "briefing-analyst": Object.freeze(["write_page", "handoff_to_bot"] as const),
   } satisfies Record<PresetBotId, readonly ToolId[]>),
 );
 

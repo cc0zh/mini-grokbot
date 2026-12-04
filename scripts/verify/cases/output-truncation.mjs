@@ -85,7 +85,10 @@ export default async function verifyOutputTruncation() {
         202,
       );
       const feed = await request(`${thread}/events`, {
-        headers: { Accept: "text/event-stream", "Last-Event-ID": String(before.eventCursor) },
+        headers: {
+          Accept: "text/event-stream",
+          "Last-Event-ID": `${before.eventEpoch}:${before.eventCursor}`,
+        },
       });
       assert.equal(feed.status, 200);
       let received = "";

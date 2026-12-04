@@ -3,6 +3,7 @@ import type {
   Bot,
   BotId,
   BotOrder,
+  HandoffResult,
   Message,
   mentionErrorSchema,
   Page,
@@ -13,10 +14,12 @@ import type {
 } from "../contracts.js";
 
 export interface RelayTurn {
+  assertActive(): void;
   noteThinking(): void;
   appendText(text: string): void;
   commitMessage(): void;
   writePage(change: PageChange): PageWriteResult;
+  handoffToBot(botId: BotId): HandoffResult;
   toolStarted(toolCallId: string, toolName: string, phrase: string): void;
   toolFinished(toolCallId: string, toolName: string, durationMs: number, success: boolean): void;
 }

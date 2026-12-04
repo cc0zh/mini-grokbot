@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { httpEndpoints, sseEvents } from "../../../dist/contracts.js";
-import { PRESETS } from "../../../dist/presets.js";
 import { closeServer, readEvents } from "../shared.mjs";
 
 const serviceEntry = new URL("../../../dist/service/index.js", import.meta.url);
@@ -23,17 +22,10 @@ function relayScript(botId) {
       const request = text?.match(/<request>([\s\S]+)<\/request>/)?.[1];
       const sample = /样本=(\d+)/.exec(request ?? "")?.[1];
       if (!sample) throw new Error("Relay fixture has no sample number");
-      const [first] = Number(sample) % 2 ? relayOrder : [...relayOrder].reverse();
-      if (botId === first) {
-        return fauxAssistantMessage([fauxText("已整理📌\n"), fauxText(marker(sample, botId))]);
+      if (botId !== (Number(sample) % 2 ? relayOrder[0] : relayOrder[1])) {
+        throw new Error(`Unexpected single recipient ${botId} for sample ${sample}`);
       }
-      const reference = marker(sample, first);
-      const history = text.match(/<history>\n([\s\S]*)\n<\/history>/)?.[1];
-      const firstName = PRESETS[0].bots.find(({ id }) => id === first)?.name;
-      if (!history?.includes(`<message author="${firstName}">已整理📌\n${reference}</message>`)) {
-        throw new Error(`Relay fixture cannot find the current committed ${first} reply`);
-      }
-      return fauxAssistantMessage([fauxText("引用上条：\n"), fauxText(reference)]);
+      return fauxAssistantMessage([fauxText("已整理📌\n"), fauxText(marker(sample, botId))]);
     },
   ];
 }
@@ -43,18 +35,20 @@ async function collectRelay(response, startedAt) {
   let firstTextMs;
   for await (const { id, event, data } of readEvents(response.body)) {
     if (event === "run.text_delta") firstTextMs ??= performance.now() - startedAt;
-    assert.match(id, /^[1-9]\d*$/, "SSE event ID");
+    const [epoch, sequence] = id.split(":");
+    assert(epoch, "SSE event epoch");
+    assert.match(sequence, /^[1-9]\d*$/, "SSE event sequence");
     assert(Object.hasOwn(sseEvents, event), `unexpected SSE event: ${event}`);
-    frames.push({ id: Number(id), event, data: sseEvents[event].parse(JSON.parse(data)) });
+    frames.push({ id: Number(sequence), event, data: sseEvents[event].parse(JSON.parse(data)) });
     if (event === "run.completed" || event === "run.failed") return { frames, firstTextMs };
   }
   assert.fail("SSE ended before Run completion");
 }
 
 function assertRelay(frames, runId, order, sample, cursor) {
-  const [first, second] = order;
+  const [first] = order;
   const reference = marker(sample, first);
-  const replies = [`已整理📌\n${reference}`, `引用上条：\n${reference}`];
+  const replies = [`已整理📌\n${reference}`];
   const sequence = frames.map(({ event, data }) => [event, data.botId ?? null]);
   assert.deepEqual(
     sequence,
@@ -64,13 +58,9 @@ function assertRelay(frames, runId, order, sample, cursor) {
       ["run.text_delta", first],
       ["run.text_delta", first],
       ["message.committed", first],
-      ["run.bot_started", second],
-      ["run.text_delta", second],
-      ["run.text_delta", second],
-      ["message.committed", second],
       ["run.completed", null],
     ],
-    `sample ${sample}: exactly 2 serial Bot replies despite repeated @`,
+    `sample ${sample}: exactly one independent Bot Run despite repeated @`,
   );
   for (const frame of frames) {
     assert(frame.id > cursor, `sample ${sample}: SSE IDs must advance`);
@@ -87,7 +77,7 @@ function assertRelay(frames, runId, order, sample, cursor) {
   assert.deepEqual(
     delivered.map(({ text }) => text),
     replies,
-    `sample ${sample}: second reply quotes the first marker`,
+    `sample ${sample}: sole reply includes its marker`,
   );
   for (const botId of order) {
     const streamed = frames
@@ -130,9 +120,9 @@ async function relayClient(origin, accessToken) {
         body: JSON.stringify({ submissionId: randomUUID(), text }),
       });
     },
-    async events(cursor, signal) {
+    async events(cursor, epoch, signal) {
       const response = await request(route(events.path), {
-        headers: { Accept: "text/event-stream", "Last-Event-ID": String(cursor) },
+        headers: { Accept: "text/event-stream", "Last-Event-ID": `${epoch}:${cursor}` },
         signal,
       });
       assert.equal(response.status, 200, "events status");
@@ -143,13 +133,13 @@ async function relayClient(origin, accessToken) {
 }
 
 async function measureRelay(client, before, sample) {
-  const order = sample % 2 ? relayOrder : [...relayOrder].reverse();
-  const [first, second] = order.map((id) => client.bots.get(id));
-  const input = `请${first}，${second}\n再次 ${first}\t${second}。联系张三@example.com。样本=${sample}`;
+  const order = [sample % 2 ? relayOrder[0] : relayOrder[1]];
+  const [first] = order.map((id) => client.bots.get(id));
+  const input = `请${first}\n再次 ${first}\t联系张三@example.com。样本=${sample}`;
   const stream = new AbortController();
   try {
     const signal = AbortSignal.any([stream.signal, AbortSignal.timeout(5_000)]);
-    const feed = await client.events(before.eventCursor, signal);
+    const feed = await client.events(before.eventCursor, before.eventEpoch, signal);
     const startedAt = performance.now();
     const [acceptance, { frames, firstTextMs }] = await Promise.all([
       (async () => {
@@ -230,7 +220,7 @@ export default async function verifyRelay() {
     const receiptMs = p95(receipts);
     const deltaMs = p95(firstDeltas);
     console.log(
-      `A1-2 expected ${count} Runs with exactly 2 serial replies and a cross-reply marker; got ${receipts.length}/${count}`,
+      `single-recipient handoff entry p95 suite: expected ${count} Runs; got ${receipts.length}/${count}`,
     );
     console.log(
       `A1-2 p95 expected acceptance <=500 ms and first SSE delta <=2000 ms; got ${receiptMs.toFixed(1)} ms and ${deltaMs.toFixed(1)} ms`,

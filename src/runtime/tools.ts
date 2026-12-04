@@ -1,10 +1,18 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
-import { type PageChange, type PageWriteResult, pageChangeSchema } from "../contracts.js";
+import {
+  type BotId,
+  botIdSchema,
+  type HandoffResult,
+  type PageChange,
+  type PageWriteResult,
+  pageChangeSchema,
+} from "../contracts.js";
 
 export interface ToolContext {
   writePage(change: PageChange): PageWriteResult;
   beforeToolExecution?: (toolName: string) => Promise<void>;
+  handoffToBot(botId: BotId): HandoffResult;
 }
 
 type ToolDefinition = Omit<AgentTool, "execute"> & {
@@ -13,6 +21,7 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
 };
 
 const pageToolArgs = z.strictObject({ change: pageChangeSchema });
+const handoffToolArgs = z.strictObject({ botId: botIdSchema });
 
 const TOOL_REGISTRY = Object.freeze({
   write_page: Object.freeze({
@@ -27,6 +36,31 @@ const TOOL_REGISTRY = Object.freeze({
       const result = context.writePage(change);
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
+        details: result,
+        isError: !result.accepted,
+      };
+    },
+  } satisfies ToolDefinition),
+  handoff_to_bot: Object.freeze({
+    name: "handoff_to_bot",
+    label: "交棒给 Bot",
+    progressPhrase: "正在交棒",
+    description: "将当前任务交给同群另一位成员。交棒成功后只需输出简短交接说明。",
+    parameters: z.toJSONSchema(handoffToolArgs, { io: "input" }),
+    async execute(context: ToolContext, args: unknown) {
+      await context.beforeToolExecution?.("handoff_to_bot");
+      const { botId } = handoffToolArgs.parse(args);
+      const result = context.handoffToBot(botId);
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              !result.accepted && result.code === "hop_limit_reached"
+                ? `${JSON.stringify(result)}。已到接力跳数上限，请直接完成最终答复，不再交棒。`
+                : JSON.stringify(result),
+          },
+        ],
         details: result,
         isError: !result.accepted,
       };

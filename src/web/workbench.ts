@@ -1,18 +1,17 @@
 import {
   type BotId,
   botNameKey,
+  CHAIN_TIMEOUT_MS,
   type Page,
-  RUN_TIMEOUT_MS,
   type SseEvent,
   type SubmitRun,
   type ThreadSnapshot,
   type Workspace,
 } from "../contracts.js";
-import { resolveBotOrder } from "../runtime/mentions.js";
+import { SAMPLE_TEXT } from "../presets.js";
 import { ApiError, type createApi } from "./api.js";
 import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js";
 import { readDraft, writeDraft } from "./composer-draft.js";
-import { SAMPLE_TEXT } from "./example.js";
 import { changedPageBlocks } from "./page-changes.js";
 
 const backoff = [1200, 2000, 3200, 5000];
@@ -84,22 +83,12 @@ function splitRecipients(text: string, members: readonly Member[]) {
   return { selected, body: text.slice(end) };
 }
 
-function initialMaterial(snapshot: ThreadSnapshot) {
-  const members = currentMembers(snapshot);
-  const lastInput = snapshot.messages.findLast((message) => message.author === "user");
-  const lastRecipients =
-    lastInput &&
-    (snapshot.latestRun?.inputMessageId === lastInput.id
-      ? snapshot.latestRun.botIds
-      : resolveBotOrder(lastInput.text, members));
-  return prefixFor(Array.isArray(lastRecipients) ? lastRecipients : snapshot.memberIds, members);
-}
-
 function eventBotIds(frame: SseEvent): readonly BotId[] {
   switch (frame.event) {
     case "run.accepted":
-    case "run.completed":
       return frame.data.run.botIds;
+    case "run.completed":
+      return frame.data.nextRun?.botIds ?? frame.data.run.botIds;
     case "run.failed":
       return frame.data.botIds;
     default:
@@ -110,10 +99,10 @@ function eventBotIds(frame: SseEvent): readonly BotId[] {
 function waitForRetry(delay: number, signal: AbortSignal) {
   return new Promise<void>((resolve) => {
     if (signal.aborted) return resolve();
-    const timer = window.setTimeout(finish, delay);
+    const timer = setTimeout(finish, delay);
     signal.addEventListener("abort", finish, { once: true });
     function finish() {
-      window.clearTimeout(timer);
+      clearTimeout(timer);
       signal.removeEventListener("abort", finish);
       resolve();
     }
@@ -128,12 +117,11 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
   let current: ActiveThread | undefined;
   let navigation = 0;
   let scrollRequest = 0;
-  let stream = Promise.resolve();
   const compositions = new Map<string, Composition>();
   const pageResults = new Map<string, PageResult>();
   const listeners = new Set<() => void>();
 
-  function updateSnapshot(scope: ActiveThread, next: ThreadSnapshot, pageRunId?: string) {
+  function updateSnapshot(scope: ActiveThread, next: ThreadSnapshot) {
     const previousRun = scope.snapshot?.latestRun;
     const run = next.latestRun;
     if (
@@ -149,16 +137,14 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       if (previous?.page.id !== page.id || previous.page.version !== page.version) {
         pageResults.set(scope.id, {
           page,
-          // A committed Page uses the same timestamp as its completing Run.
-          runId:
-            pageRunId ??
-            (run?.status === "completed" && run.endedAt === page.updatedAt ? run.id : undefined),
+          runId: page.updatedByRunId,
           changedBlockIds: changedPageBlocks(previous?.page ?? null, page),
         });
       }
     }
     scope.snapshot = next;
-    if (next.latestRun?.status !== "running") delete scope.toolProgress;
+    if (scope.toolProgress?.runId !== run?.id || run?.status !== "running")
+      delete scope.toolProgress;
   }
 
   function readView() {
@@ -182,11 +168,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     const { selected, body } = splitRecipients(material, members);
     const run = snapshot?.latestRun;
     const activeId = run?.status === "running" ? (run.activeBotId ?? run.botIds[0]) : undefined;
-    const active = snapshot?.bots.find(({ id }) => id === activeId);
-    const last =
-      run && snapshot?.messages.filter((entry) => entry.author === "bot" && entry.runId === run.id);
-    const turn =
-      run?.status === "running" && run.activeBotId === null && last?.length ? undefined : active;
+    const turn = snapshot?.bots.find(({ id }) => id === activeId);
     const draft = snapshot?.drafts.find(
       ({ runId, botId }) => runId === run?.id && botId === turn?.id,
     );
@@ -224,16 +206,24 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       notice.detail =
         run.reason === "timeout"
           ? "这次接力未能及时完成。材料已保留，可以重试，也可以把任务拆小再发送。"
-          : run.reason === "context_overflow"
-            ? "这个对话太长了，装不下这次请求。材料已保留。"
-            : run.reason === "model_config"
-              ? "模型连不上：请检查 API 地址、密钥和模型名。材料已保留。"
-              : run.reason === "model_output_truncated"
-                ? "模型提前结束，回复未完成。原材料已保留，可缩小任务范围后再试。"
-                : "接力提前停下了。材料已保留。";
+          : run.reason === "interrupted"
+            ? "接力中断，已完成的回复和 Page 已保留。"
+            : run.reason === "context_overflow"
+              ? "这个对话太长了，装不下这次请求。材料已保留。"
+              : run.reason === "model_config"
+                ? "模型连不上：请检查 API 地址、密钥和模型名。材料已保留。"
+                : run.reason === "model_output_truncated"
+                  ? "模型提前结束，回复未完成。原材料已保留，可缩小任务范围后再试。"
+                  : "接力提前停下了。材料已保留。";
       notice.style = "failed";
       const runId = run.id;
-      if (run.reason !== "model_config" && run.botIds.every((id) => availableIds.includes(id))) {
+      if (run.botIds.length !== 1)
+        notice.detail = "旧版多收件接力不能重试，请用单个 @ 重新提交任务。";
+      if (
+        run.reason !== "model_config" &&
+        run.botIds.length === 1 &&
+        run.botIds.every((id) => availableIds.includes(id))
+      ) {
         notice.action = [
           "重试",
           () => {
@@ -251,8 +241,15 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     } else if (toolProgress && toolProgress.runId === run?.id && turn?.id === toolProgress.botId)
       notice.title = `${turn.name}${toolProgress.phrase}…`;
     else if (turn && !draft?.text) notice.title = `${turn.name}正在思考`;
-    else if (run?.status === "running" && !turn) {
-      notice.title = last?.length === run.botIds.length ? "正在保存结果" : "正在交接";
+    else if (run?.status === "running" && !turn) notice.title = "正在交接";
+    if (run?.status === "running" && turn) {
+      if (connection === "ready" && !toolProgress) {
+        notice.title = `第 ${run.hop + 1} 跳 · ${turn.name} 正在处理`;
+        notice.action = ["停止接力", () => void stop()];
+      } else if (connection === "ready" && toolProgress) {
+        notice.detail = `第 ${run.hop + 1} 跳 · ${turn.name} 正在处理`;
+        if (!notice.action) notice.action = ["停止接力", () => void stop()];
+      }
     }
 
     return {
@@ -278,7 +275,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       locked:
         connection !== "ready" || run?.status === "running" || !!pending || !!composition?.sending,
       running: run?.status === "running",
-      stopping: run?.status === "running" && current?.stoppingRunId === run.id,
+      stopping: run?.status === "running" && current?.stoppingRunId === run.handoffChainId,
       scrollRequest,
     };
   }
@@ -327,10 +324,10 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       const snapshot = await client.snapshot(id);
       if (current !== scope) return;
       updateSnapshot(scope, snapshot);
-      composition.material ??= initialMaterial(snapshot);
+      composition.material ??= "";
       connection = "ready";
       render();
-      if (snapshot.latestRun?.status === "running") watch(scope);
+      void follow(scope, false);
     } catch {
       if (current !== scope) return;
       connection = "offline";
@@ -362,7 +359,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
       const snapshot = applyReceipt(scope.snapshot, receipt);
       updateSnapshot(scope, snapshot);
       if (composition.material === request.material) {
-        composition.material = prefixFor(receipt.run.botIds, currentMembers(snapshot));
+        composition.material = "";
         writeDraft(scope.id, null);
       }
       composition.pending = undefined;
@@ -373,16 +370,21 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
         const code = error instanceof ApiError ? error.code : undefined;
         busy = error.status === 409 && (!code || code === "thread_busy");
         unavailable = code === "bot_unavailable";
+        const legacy = code === "legacy_run_requires_resubmit";
         composition.note =
           error.status === 422
             ? code === "unknown_mention"
               ? "`@名字` 后面请加空格或标点"
-              : "请用 @ 选择一位当前群组的 Bot。"
+              : code === "multiple_mentions"
+                ? "一次只能点名一位 Bot。"
+                : "请用 @ 选择一位当前群组的 Bot。"
             : unavailable
               ? unavailableNote
-              : busy
-                ? busyNote
-                : "材料没有送达，已为你保留。";
+              : legacy
+                ? "旧版多收件接力不能继续重试，请以单个 @ 重新提交任务。"
+                : busy
+                  ? busyNote
+                  : "材料没有送达，已为你保留。";
       }
     }
     composition.sending = false;
@@ -395,69 +397,100 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     }
     connection = "ready";
     render();
-    if (sent || busy || unavailable) watch(scope, !sent);
+    if (busy || unavailable) void reconcile(scope);
   }
 
   async function resume() {
     if (connection !== "lost" || !current) return;
     connection = "recovering";
     render();
-    watch(current, true);
+    void follow(current, true);
   }
 
   async function stop() {
     const scope = current;
     const run = scope?.snapshot?.latestRun;
-    if (!scope || run?.status !== "running" || scope.stoppingRunId === run.id) return;
-    scope.stoppingRunId = run.id;
+    if (!scope || run?.status !== "running" || scope.stoppingRunId === run.handoffChainId) return;
+    scope.stoppingRunId = run.handoffChainId;
     delete scope.toolProgress;
     scope.composition.note = "";
     render();
-    const reconcile = () => {
-      // If SSE hasn't delivered the terminal state, replace the reader and recover
-      // from a snapshot rather than leaving Send locked on a stalled connection.
+    const reconcileStop = () => {
       const latest = scope.snapshot?.latestRun;
-      if (current === scope && latest?.id === run.id && latest.status === "running") {
-        void select(scope.id);
+      if (
+        current === scope &&
+        latest?.handoffChainId === run.handoffChainId &&
+        latest.status === "running"
+      ) {
+        return reconcile(scope);
       }
     };
     try {
-      await client.cancelRun(scope.id, run.id);
-      reconcile();
+      await client.cancelRun(scope.id, run.handoffChainId);
+      await reconcileStop();
     } catch (error) {
-      if (current === scope && scope.snapshot?.latestRun?.id === run.id) {
-        if (error instanceof ApiError && error.code === "run_not_running") reconcile();
+      if (current === scope && scope.snapshot?.latestRun?.handoffChainId === run.handoffChainId) {
+        if (error instanceof ApiError && error.code === "run_not_running") await reconcileStop();
         else if (scope.snapshot.latestRun.status === "running") {
           scope.composition.note = "没能确认停止，请再试一次。";
         }
       }
     } finally {
-      if (scope.stoppingRunId === run.id) delete scope.stoppingRunId;
+      if (scope.stoppingRunId === run.handoffChainId) delete scope.stoppingRunId;
       if (current === scope) render();
     }
   }
 
-  function watch(scope: ActiveThread, refresh = false) {
-    // The previous reader's finally/cancel must finish before opening a new stream.
-    stream = stream.then(() => follow(scope, refresh));
+  async function reconcile(scope: ActiveThread) {
+    const baseline = scope.snapshot;
+    try {
+      const next = await client.snapshot(scope.id);
+      if (current !== scope || !scope.snapshot) return;
+      if (
+        scope.snapshot.eventEpoch === next.eventEpoch
+          ? next.eventCursor < scope.snapshot.eventCursor
+          : scope.snapshot !== baseline
+      )
+        return;
+      updateSnapshot(scope, next);
+      if (scope.composition.note === busyNote) scope.composition.note = "";
+      render();
+    } catch {
+      // The live reader still owns transport recovery.
+    }
   }
 
   async function follow(scope: ActiveThread, refresh: boolean) {
     if (scope.controller.signal.aborted || !scope.snapshot) return;
     const threadId = scope.id;
     const switched = scope.controller.signal;
-    const observationWindow = AbortSignal.timeout(RUN_TIMEOUT_MS + 10_000);
-    let cursorExpired = false;
+    let observedChain: string | undefined;
+    let observationDeadline = 0;
     const checkedUnknownBots = new Set<BotId>();
     for (let attempt = 0; attempt <= backoff.length; attempt += 1) {
       if (switched.aborted) return;
       const controller = new AbortController();
-      const signal = AbortSignal.any([controller.signal, observationWindow, switched]);
-      let deadline: number | undefined;
-      const touch = () => {
-        window.clearTimeout(deadline);
-        deadline = window.setTimeout(() => controller.abort(), 24_000);
+      const signal = AbortSignal.any([controller.signal, switched]);
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let chainTimer: ReturnType<typeof setTimeout> | undefined;
+      const observe = (run: ThreadSnapshot["latestRun"]) => {
+        clearTimeout(chainTimer);
+        const chain = run?.status === "running" ? run.handoffChainId : undefined;
+        if (chain !== observedChain) {
+          observedChain = chain;
+          observationDeadline = performance.now() + CHAIN_TIMEOUT_MS + 10_000;
+        }
+        if (chain)
+          chainTimer = setTimeout(
+            () => controller.abort(),
+            Math.max(0, observationDeadline - performance.now()),
+          );
       };
+      const touch = () => {
+        clearTimeout(deadline);
+        deadline = setTimeout(() => controller.abort(), 24_000);
+      };
+      let reset = false;
       try {
         if (refresh) {
           const snapshot = await client.snapshot(threadId);
@@ -468,28 +501,26 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           if (scope.composition.note === busyNote) scope.composition.note = "";
           render();
         }
-        if (scope.snapshot.latestRun?.status !== "running") {
-          connection = "ready";
-          render();
-          if (cursorExpired) {
-            // Use the refreshed cursor even when the snapshot already contains the result.
-            // Failure to open that stream does not hide a committed terminal state.
-            touch();
-            const response = await client
-              .events(threadId, scope.snapshot.eventCursor, signal)
-              .catch(() => null);
-            await response?.body?.cancel().catch(() => undefined);
-          }
-          return;
-        }
-
+        observe(scope.snapshot.latestRun);
         touch();
-        const response = await client.events(threadId, scope.snapshot.eventCursor, signal);
-        const count = await readEvents(
+        const streamEpoch = scope.snapshot.eventEpoch;
+        const response = await client.events(
+          threadId,
+          scope.snapshot.eventCursor,
+          streamEpoch,
+          signal,
+        );
+        if (connection !== "sending") connection = "ready";
+        render();
+        await readEvents(
           response,
           (event) => {
             const snapshot = scope.snapshot;
             if (switched.aborted || !snapshot) return false;
+            if (snapshot.eventEpoch !== streamEpoch) {
+              refresh = true;
+              return false;
+            }
             if (event.id <= snapshot.eventCursor) return true;
             const missing = eventBotIds(event).filter(
               (id) => !checkedUnknownBots.has(id) && !snapshot.bots.some((bot) => bot.id === id),
@@ -509,16 +540,15 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
               delete scope.toolProgress;
             }
             const next = applyEvent(snapshot, event);
-            updateSnapshot(
-              scope,
-              next,
-              event.event === "run.completed" && event.data.page ? event.data.run.id : undefined,
-            );
-            connection = "ready";
+            updateSnapshot(scope, next);
+            observe(next.latestRun);
+            if (connection !== "sending") connection = "ready";
+            attempt = 0;
             render();
-            return next.latestRun?.status === "running";
+            return true;
           },
           touch,
+          streamEpoch,
         );
         if (switched.aborted) return;
         if (refresh) {
@@ -527,22 +557,22 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
           attempt -= 1;
           continue;
         }
-        if (scope.snapshot.latestRun?.status !== "running") return;
-        cursorExpired = count === 0;
-      } catch {
+      } catch (error) {
+        reset = error instanceof RequestError && error.status === 409;
         // A broken transport may have lost the final event across a service restart.
         // Check the snapshot even when the break was not an expired cursor.
       } finally {
-        window.clearTimeout(deadline);
+        clearTimeout(deadline);
+        clearTimeout(chainTimer);
         controller.abort();
       }
       if (switched.aborted) return;
       const wait = backoff[attempt];
       if (wait === undefined) break;
       refresh = true;
-      connection = cursorExpired ? "recovering" : "reconnecting";
+      connection = reset ? "recovering" : "reconnecting";
       render();
-      await waitForRetry(wait, switched);
+      if (!reset) await waitForRetry(wait, switched);
     }
     connection = "lost";
     render();
@@ -560,7 +590,7 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     if (!current?.snapshot) return;
     const { material, members } = view;
     const { selected, body } = splitRecipients(material, members);
-    const next = selected.includes(id) ? selected.filter((bot) => bot !== id) : [...selected, id];
+    const next = selected.includes(id) ? [] : [id];
     edit(prefixFor(next, members) + body);
   }
 
@@ -593,12 +623,6 @@ export function createWorkbench(client: ReturnType<typeof createApi>) {
     toggle,
     send,
     stop,
-    useExample: () =>
-      edit(
-        prefixFor(
-          view.selected.length ? view.selected : view.members.map(({ id }) => id),
-          view.members,
-        ) + SAMPLE_TEXT,
-      ),
+    useExample: () => edit(prefixFor(["chief-of-staff"], view.members) + SAMPLE_TEXT),
   };
 }

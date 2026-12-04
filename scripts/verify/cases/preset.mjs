@@ -86,7 +86,14 @@ export default async function verifyPreset() {
     assertPreset(second, "restarted process");
     assert.deepEqual(counts(second), counts(first), "restart does not reseed or duplicate");
     assert.deepEqual(second.workspace, first.workspace, "workspace identical after restart");
-    assert.deepEqual(second.snapshot, first.snapshot, "thread identical after restart");
+    assert.notEqual(
+      second.snapshot.eventEpoch,
+      first.snapshot.eventEpoch,
+      "process epoch changes on restart",
+    );
+    const { eventEpoch: _oldEpoch, ...firstSnapshot } = first.snapshot;
+    const { eventEpoch: _newEpoch, ...secondSnapshot } = second.snapshot;
+    assert.deepEqual(secondSnapshot, firstSnapshot, "thread state identical after restart");
     console.log(
       `preset expected/got: group ${presetName}/${second.workspace.groups[0].name}; members ${presetMembers.join(",")}/${second.workspace.groups[0].botIds.join(",")}; counts across restart ${JSON.stringify(counts(first))}/${JSON.stringify(counts(second))}`,
     );

@@ -281,8 +281,8 @@ export function Composer({
           {running ? (
             <button
               type="button"
-              aria-label="停止运行"
-              title="停止运行"
+              aria-label="停止接力"
+              title="停止接力"
               disabled={stopping}
               onClick={onStop}
               className={`${circle} border border-border bg-muted text-foreground/80 shadow-sm motion-safe:transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60`}

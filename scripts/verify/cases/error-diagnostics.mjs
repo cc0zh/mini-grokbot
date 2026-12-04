@@ -152,7 +152,10 @@ async function withLiveChild(dir, label, upstreamPort, verify) {
         202,
       );
       const sse = await request(`${thread}/events`, {
-        headers: { Accept: "text/event-stream", "Last-Event-ID": String(before.eventCursor) },
+        headers: {
+          Accept: "text/event-stream",
+          "Last-Event-ID": `${before.eventEpoch}:${before.eventCursor}`,
+        },
       });
       assert.equal(sse.status, 200);
       const accepted = [];
@@ -267,7 +270,7 @@ async function verifyStartupAndSchema(dir) {
 
   const freshDb = new DatabaseSync(join(dir, "mock.sqlite"), { readOnly: true });
   try {
-    assert.equal(freshDb.prepare("PRAGMA user_version").get().user_version, 5);
+    assert.equal(freshDb.prepare("PRAGMA user_version").get().user_version, 6);
   } finally {
     freshDb.close();
   }

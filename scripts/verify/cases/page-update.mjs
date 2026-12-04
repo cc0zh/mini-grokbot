@@ -16,17 +16,14 @@ export default async function verifyT2PageUpdate() {
       async execute({ startBot, signal }) {
         const writer = startBot(writerId);
         const firstWrite = writer.writePage(change);
-        writer.appendText(JSON.stringify(firstWrite));
-        writer.commitMessage();
-        const analyst = startBot("briefing-analyst");
-        const result = analyst.writePage(change);
-        analyst.appendText(JSON.stringify(result));
+        const secondWrite = writer.writePage(change);
+        writer.appendText(JSON.stringify([firstWrite, secondWrite]));
         if (fail) {
           staged.resolve(firstWrite);
           await waitForT2Fixture(failRun.promise, signal);
           return "model_error";
         }
-        analyst.commitMessage();
+        writer.commitMessage();
       },
     });
     const { groups } = await expectT2Json(await api.request("/api/v1/workspace"), 200);
@@ -52,7 +49,7 @@ export default async function verifyT2PageUpdate() {
     async function submitPage(id) {
       const { eventCursor } = await api.snapshot();
       const { run } = await expectT2Json(
-        await api.submit({ submissionId: id, text: `@简报作者 @简报整理 ${id}` }),
+        await api.submit({ submissionId: id, text: `@简报作者 ${id}` }),
         202,
       );
       return { cursor: eventCursor, runId: run.id };
@@ -67,10 +64,12 @@ export default async function verifyT2PageUpdate() {
       assert.deepEqual(
         writes,
         [
-          { botId: writerId, result },
           {
-            botId: "briefing-analyst",
-            result: result.accepted ? { accepted: false, code: "change_already_staged" } : result,
+            botId: writerId,
+            result: [
+              result,
+              result.accepted ? { accepted: false, code: "change_already_staged" } : result,
+            ],
           },
         ],
         `Page write result for ${id}`,
@@ -139,8 +138,8 @@ export default async function verifyT2PageUpdate() {
     assert.equal(terminal.reason, "model_error");
     assert.equal(
       events.filter(({ event }) => event === "message.committed").length,
-      1,
-      "only the earlier reply commits",
+      0,
+      "the current failed Run does not commit its reply",
     );
     const failed = await api.snapshot();
     assert.deepEqual(failed.page, second, "failed Run overwrote 0 Pages");

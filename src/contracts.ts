@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export const RUN_TIMEOUT_MS = 90_000;
+export const CHAIN_TIMEOUT_MS = 180_000;
+export const MAX_HANDOFF_HOPS = 5;
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -63,17 +65,23 @@ export const runningRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.running),
   activeBotId: botIdSchema.nullable(),
+  handoffChainId: id,
+  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
 });
 export const completedRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.completed),
   endedAt: timestamp,
+  handoffChainId: id,
+  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
 });
 export const failedRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.failed),
   endedAt: timestamp,
   reason: runFailureSchema,
+  handoffChainId: id,
+  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
 });
 export const runSchema = z.discriminatedUnion("status", [
   runningRunSchema,
@@ -89,6 +97,7 @@ export const pageSchema = z.strictObject({
   // Array order is the committed block order. Text is literal, not HTML or Markdown.
   blocks: z.array(pageBlockSchema).min(1),
   updatedAt: timestamp,
+  updatedByRunId: id,
 });
 
 export const pageChangeSchema = z.discriminatedUnion("operation", [
@@ -113,6 +122,7 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
       "stale_version",
       "unknown_block",
       "change_already_staged",
+      "handoff_staged",
     ]),
   }),
 ]);
@@ -132,6 +142,7 @@ export const threadSnapshotSchema = z.strictObject({
   page: pageSchema.nullable(),
   // Snapshot (including current drafts) and cursor come from the same DB view.
   eventCursor: cursor,
+  eventEpoch: id,
   drafts: z.array(z.strictObject({ runId: id, botId: botIdSchema, text: z.string() })),
 });
 
@@ -162,11 +173,19 @@ export const sseEvents = {
   "run.text_delta": z.strictObject({ runId: id, botId: botIdSchema, text: z.string().min(1) }),
   "message.committed": botMessageSchema,
   // A changed page is only published with the successfully committed Run, otherwise null.
-  "run.completed": z.strictObject({ run: completedRunSchema, page: pageSchema.nullable() }),
+  "run.completed": z.strictObject({
+    run: completedRunSchema,
+    page: pageSchema.nullable(),
+    nextRun: runningRunSchema.nullable(),
+  }),
   "run.failed": failedRunSchema,
 } as const;
 
-export const mentionErrorSchema = z.enum(["missing_mention", "unknown_mention"]);
+export const mentionErrorSchema = z.enum([
+  "missing_mention",
+  "unknown_mention",
+  "multiple_mentions",
+]);
 const apiError = <const Codes extends readonly string[]>(...codes: Codes) =>
   z.strictObject({ error: z.strictObject({ code: z.enum(codes) }) });
 const commonErrors = {
@@ -206,7 +225,12 @@ export const httpEndpoints = {
         .partial()
         .refine((data) => Object.keys(data).length > 0),
     },
-    json: { 200: botSchema, ...mutationErrors, ...botNotFound, 409: apiError("bot_name_taken") },
+    json: {
+      200: botSchema,
+      ...mutationErrors,
+      ...botNotFound,
+      409: apiError("bot_name_taken"),
+    },
   },
   deleteBot: {
     method: "DELETE",
@@ -261,7 +285,14 @@ export const httpEndpoints = {
       400: apiError("invalid_request"),
       ...commonErrors,
       404: apiError("thread_not_found", "run_not_found"),
-      409: apiError("thread_busy", "submission_conflict", "run_not_failed", "bot_unavailable"),
+      409: apiError(
+        "thread_busy",
+        "submission_conflict",
+        "run_not_failed",
+        "run_not_retryable",
+        "bot_unavailable",
+        "legacy_run_requires_resubmit",
+      ),
       422: apiError(...mentionErrorSchema.options),
     },
   },
@@ -282,14 +313,18 @@ export const httpEndpoints = {
     path: "/api/v1/threads/:threadId/events",
     request: {
       headers: privateHeaders.extend({
-        "last-event-id": z.string().regex(/^\d+$/).transform(Number).pipe(cursor).optional(),
+        "last-event-id": z.string().max(128).optional(),
       }),
       params: threadParams,
       body: null,
     },
     // Absent Last-Event-ID starts from 0. The connection does not own the Run's lifetime.
     sse: { 200: { contentType: "text/event-stream", events: sseEvents } },
-    json: { 400: apiError("invalid_event_cursor"), ...threadErrors },
+    json: {
+      400: apiError("invalid_event_cursor"),
+      409: apiError("event_cursor_reset"),
+      ...threadErrors,
+    },
   },
 } as const;
 
@@ -317,6 +352,17 @@ export type PageBlock = z.infer<typeof pageBlockSchema>;
 export type Page = z.infer<typeof pageSchema>;
 export type PageChange = z.infer<typeof pageChangeSchema>;
 export type PageWriteResult = z.infer<typeof pageWriteResultSchema>;
+export type HandoffResult =
+  | { accepted: true }
+  | {
+      accepted: false;
+      code:
+        | "inactive_run"
+        | "self_handoff"
+        | "bot_not_in_thread"
+        | "handoff_already_staged"
+        | "hop_limit_reached";
+    };
 export type Workspace = z.infer<typeof workspaceSchema>;
 export type ThreadSnapshot = z.infer<typeof threadSnapshotSchema>;
 export type SubmitRun = z.infer<typeof submitRunSchema>;

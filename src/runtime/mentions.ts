@@ -27,5 +27,6 @@ export function resolveBotOrder(
     if (!botId) return mentionErrorSchema.enum.unknown_mention;
     botIds.add(botId);
   }
+  if (botIds.size > 1) return "multiple_mentions";
   return botIds.size ? [...botIds] : mentionErrorSchema.enum.missing_mention;
 }

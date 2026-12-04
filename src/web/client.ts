@@ -46,9 +46,9 @@ export function createClient(request: typeof fetch, accessToken?: string) {
           })
         ).json(),
       ),
-    events: (id: string, cursor: number, signal: AbortSignal) =>
+    events: (id: string, cursor: number, epoch: string, signal: AbortSignal) =>
       get(path(events.path, id), {
-        headers: { Accept: events.sse[200].contentType, "Last-Event-ID": String(cursor) },
+        headers: { Accept: events.sse[200].contentType, "Last-Event-ID": `${epoch}:${cursor}` },
         signal,
       }),
   };
@@ -62,6 +62,7 @@ export async function readEvents(
   response: Response,
   receive: (frame: SseEvent) => boolean,
   touch: () => void,
+  expectedEpoch?: string,
 ) {
   if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
     throw new Error("Invalid event stream");
@@ -81,8 +82,16 @@ export async function readEvents(
       const fields = { name, id, data };
       [name, id, data] = ["", "", []];
       if (!fields.data.length) return true;
-      const sequence = Number(fields.id);
-      if (!/^\d+$/.test(fields.id) || !Number.isSafeInteger(sequence) || sequence < 1) {
+      const [epoch, rawSequence, extra] = fields.id.split(":");
+      const sequence = Number(rawSequence);
+      if (
+        !epoch ||
+        extra !== undefined ||
+        !/^\d+$/.test(rawSequence ?? "") ||
+        !Number.isSafeInteger(sequence) ||
+        sequence < 1 ||
+        (expectedEpoch && epoch !== expectedEpoch)
+      ) {
         throw new Error("Invalid event id");
       }
       if (!Object.hasOwn(sseEvents, event)) throw new Error("Invalid event name");
@@ -126,13 +135,21 @@ export function applyReceipt(
   snapshot: ThreadSnapshot,
   { run, input }: SubmittedRun,
 ): ThreadSnapshot {
+  const latest = snapshot.latestRun;
+  const isOlderThanSnapshot =
+    latest !== null &&
+    (latest.handoffChainId === run.handoffChainId
+      ? latest.hop >= run.hop
+      : latest.startedAt > run.startedAt);
   return {
     ...snapshot,
-    latestRun: run,
+    latestRun: isOlderThanSnapshot ? latest : run,
     messages: snapshot.messages.some(({ id }) => id === input.id)
       ? snapshot.messages
       : [...snapshot.messages, input],
-    drafts: snapshot.drafts.filter(({ runId }) => runId === run.id && run.status === "running"),
+    drafts: isOlderThanSnapshot
+      ? snapshot.drafts
+      : snapshot.drafts.filter(({ runId }) => runId === run.id && run.status === "running"),
   };
 }
 
@@ -171,19 +188,14 @@ export function applyEvent(snapshot: ThreadSnapshot, frame: SseEvent): ThreadSna
         next.messages = [...next.messages, message];
       }
       next.drafts = matches(message.runId, message.botId);
-      if (
-        run?.status === "running" &&
-        run.id === message.runId &&
-        run.activeBotId === message.botId
-      ) {
-        next.latestRun = { ...run, activeBotId: null };
-      }
       break;
     }
     case "run.completed":
-      next.latestRun = frame.data.run;
+      next.latestRun = frame.data.nextRun ?? frame.data.run;
       next.page = frame.data.page ?? snapshot.page;
       next.drafts = matches(frame.data.run.id);
+      if (frame.data.nextRun)
+        next.drafts = next.drafts.filter(({ runId }) => runId === frame.data.nextRun?.id);
       break;
     case "run.failed":
       next.latestRun = frame.data;
