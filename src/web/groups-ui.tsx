@@ -14,15 +14,21 @@ import {
 } from "react";
 import {
   type Bot,
+  type BotMemoryResponse,
+  type BotToolId,
   botColorSchema,
   botNameSchema,
+  botToolIdSchema,
   type CreateBot,
   type CreateGroup,
+  DEFAULT_BOT_TOOLS,
   type Group,
   httpEndpoints,
   MAX_BOT_INSTRUCTIONS,
+  MAX_BOT_MEMORY_BYTES,
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
+  utf8ByteLength,
 } from "../contracts.js";
 import { BotAvatar, botColor, GroupAvatar } from "./bot-avatar.js";
 import "./groups-ui.css";
@@ -339,6 +345,12 @@ function ColorSample({ color, size }: { color: Bot["color"]; size: number }) {
   );
 }
 
+const toolLabels: Record<BotToolId, { name: string; hint: string }> = {
+  write_page: { name: "写入文档", hint: "允许创建、局部修订和增删右侧共享文档区块" },
+  write_memory: { name: "私有记忆", hint: "允许跨线程保存上限 4KB 的个人偏好与背景" },
+  handoff_to_bot: { name: "交棒接力", hint: "允许把任务转交给同群其他成员继续处理" },
+};
+
 export function BotDialog({
   bot,
   bots,
@@ -346,6 +358,8 @@ export function BotDialog({
   onSave,
   onCreated,
   onDelete,
+  loadMemory,
+  saveMemory,
 }: {
   bot?: Bot;
   bots: readonly Bot[];
@@ -353,16 +367,49 @@ export function BotDialog({
   onSave: (value: CreateBot) => Promise<Bot>;
   onCreated?: (bot: Bot) => void;
   onDelete?: () => Promise<void>;
+  loadMemory?: () => Promise<BotMemoryResponse>;
+  saveMemory?: (content: string) => Promise<BotMemoryResponse>;
 }) {
   const [name, setName] = useState(bot?.name ?? "");
   const [color, setColor] = useState(() => bot?.color ?? newBotColor(bots));
   const [roleSummary, setRoleSummary] = useState(bot?.roleSummary ?? "");
   const [instructions, setInstructions] = useState(bot?.instructions ?? "");
+  const [allowedTools, setAllowedTools] = useState<BotToolId[]>(() => [
+    ...(bot?.allowedTools ?? DEFAULT_BOT_TOOLS),
+  ]);
+  const [memoryLoaded, setMemoryLoaded] = useState(!bot || !loadMemory);
+  const [initialMemory, setInitialMemory] = useState("");
+  const [memoryContent, setMemoryContent] = useState("");
+  const [memoryError, setMemoryError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const hint = useId();
   const radioName = useId();
+
+  useEffect(() => {
+    if (!bot || !loadMemory) return;
+    let active = true;
+    setMemoryLoaded(false);
+    setMemoryError("");
+    void loadMemory()
+      .then((res) => {
+        if (!active) return;
+        setInitialMemory(res.content);
+        setMemoryContent(res.content);
+        setMemoryLoaded(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setMemoryError("私有记忆加载失败，保存时不会覆盖原有记忆。");
+      });
+    return () => {
+      active = false;
+    };
+  }, [bot, loadMemory]);
+
   const validName = botNameSchema.safeParse(name).success;
-  const value = { name, color, roleSummary, instructions };
+  const memoryBytes = utf8ByteLength(memoryContent);
+  const validMemory = !memoryContent.includes("\0") && memoryBytes <= MAX_BOT_MEMORY_BYTES;
+  const value = { name, color, roleSummary, instructions, allowedTools };
   if (confirmDelete && bot && onDelete)
     return (
       <FormDialog
@@ -375,16 +422,24 @@ export function BotDialog({
         onClose={() => setConfirmDelete(false)}
         onSuccess={onClose}
       >
-        <p className="text-body">「{bot.name}」将从所有群组移除。历史消息仍会保留。</p>
+        <p className="text-body">
+          「{bot.name}」将从所有群组移除，私有记忆一并清空，历史消息保留。
+        </p>
       </FormDialog>
     );
   return (
     <FormDialog
       key="edit"
       title={bot ? "编辑 Bot" : "新建 Bot"}
-      valid={httpEndpoints.createBot.request.body.safeParse(value).success}
+      valid={httpEndpoints.createBot.request.body.safeParse(value).success && validMemory}
       submitLabel={bot ? "保存更改" : "创建 Bot"}
-      onSubmit={() => onSave(value)}
+      onSubmit={async () => {
+        const saved = await onSave(value);
+        if (bot && saveMemory && memoryLoaded && memoryContent !== initialMemory) {
+          await saveMemory(memoryContent);
+        }
+        return saved;
+      }}
       onClose={onClose}
       onSuccess={bot ? onClose : (onCreated ?? onClose)}
       extra={
@@ -471,6 +526,68 @@ export function BotDialog({
           指令最多 {MAX_BOT_INSTRUCTIONS} 个字符，且不能包含空字符。
         </p>
       )}
+      <fieldset className="min-w-0">
+        <legend className="mb-2 text-body font-medium">工具权限</legend>
+        <div className="grid gap-1.5">
+          {botToolIdSchema.options.map((toolId) => {
+            const checked = allowedTools.includes(toolId);
+            return (
+              <label key={toolId} className="groups-row" data-checked={checked}>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() =>
+                    setAllowedTools(
+                      checked
+                        ? allowedTools.filter((id) => id !== toolId)
+                        : [...allowedTools, toolId],
+                    )
+                  }
+                />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="text-body-sm font-medium">{toolLabels[toolId].name}</span>
+                  <span className="text-label text-muted-foreground">
+                    {toolLabels[toolId].hint}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+      {bot && loadMemory ? (
+        <div className="grid gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={`${hint}-memory`} className="text-body font-medium">
+              私有记忆（{memoryBytes} / {MAX_BOT_MEMORY_BYTES} 字节）
+            </label>
+            {memoryLoaded && memoryContent ? (
+              <button
+                type="button"
+                className="text-label text-destructive underline underline-offset-4"
+                onClick={() => setMemoryContent("")}
+              >
+                清空记忆
+              </button>
+            ) : null}
+          </div>
+          <textarea
+            id={`${hint}-memory`}
+            rows={3}
+            disabled={!memoryLoaded}
+            value={memoryContent}
+            onChange={(event) => setMemoryContent(event.target.value)}
+            placeholder={memoryLoaded ? "跨线程保留的长期偏好与背景（留空则清除）" : "加载中…"}
+          />
+          {memoryError ? (
+            <p className="text-label text-warning">{memoryError}</p>
+          ) : !validMemory ? (
+            <p role="alert" className="text-label text-destructive">
+              私有记忆不能超过 {MAX_BOT_MEMORY_BYTES} 字节（UTF-8），且不能包含空字符。
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </FormDialog>
   );
 }

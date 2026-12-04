@@ -270,7 +270,7 @@ async function verifyStartupAndSchema(dir) {
 
   const freshDb = new DatabaseSync(join(dir, "mock.sqlite"), { readOnly: true });
   try {
-    assert.equal(freshDb.prepare("PRAGMA user_version").get().user_version, 9);
+    assert.equal(freshDb.prepare("PRAGMA user_version").get().user_version, 10);
   } finally {
     freshDb.close();
   }

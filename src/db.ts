@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import {
   botColorSchema,
+  DEFAULT_BOT_TOOLS,
   MAX_BOT_INSTRUCTIONS,
   MAX_BOT_MEMORY_BYTES,
   MAX_BOT_ROLE_SUMMARY,
@@ -25,7 +26,9 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const satisfies readonly SseEventName[];
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 9;
+const schemaVersion = 10;
+const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
+const chiefAllowedToolsJson = JSON.stringify(["write_memory", "handoff_to_bot"]);
 
 const runsDefinition = `(
     thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -77,6 +80,9 @@ const schema = `
     ),
     instructions TEXT NOT NULL CHECK (
       length(instructions) <= ${MAX_BOT_INSTRUCTIONS} AND instr(instructions, char(0)) = 0
+    ),
+    allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
+      json_type(allowed_tools) = 'array'
     ),
     created_at TEXT NOT NULL,
     deleted_at TEXT
@@ -193,6 +199,10 @@ export function openDatabase(path: string): DatabaseSync {
         ALTER TABLE bots ADD COLUMN role_summary TEXT NOT NULL DEFAULT '' CHECK (
           length(role_summary) <= ${MAX_BOT_ROLE_SUMMARY} AND instr(role_summary, char(0)) = 0
         );
+        ALTER TABLE bots ADD COLUMN allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
+          json_type(allowed_tools) = 'array'
+        );
+        UPDATE bots SET allowed_tools = '${chiefAllowedToolsJson}' WHERE id = 'chief-of-staff';
         CREATE TABLE runs_v8 ${runsDefinition};
         INSERT INTO runs_v8 (rowid, thread_id, id, submission_id, input_message_id,
           retry_run_id, handoff_chain_id, hop, handoff_note, active_bot_id, status, started_at, ended_at, failure_code)
@@ -201,8 +211,14 @@ export function openDatabase(path: string): DatabaseSync {
         DROP TABLE runs;
         ALTER TABLE runs_v8 RENAME TO runs;
       `);
+    } else if (version === 8 || version === 9) {
+      db.exec(`
+        ALTER TABLE bots ADD COLUMN allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
+          json_type(allowed_tools) = 'array'
+        );
+        UPDATE bots SET allowed_tools = '${chiefAllowedToolsJson}' WHERE id = 'chief-of-staff';
+      `);
     } else if (
-      version !== 8 &&
       version !== schemaVersion &&
       (version !== 0 ||
         db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get())
@@ -213,7 +229,12 @@ export function openDatabase(path: string): DatabaseSync {
     }
     db.exec(schema); // Also recreates the two runs indexes dropped by the swap.
     if (
-      (version === 4 || version === 5 || version === 6 || version === 7) &&
+      (version === 4 ||
+        version === 5 ||
+        version === 6 ||
+        version === 7 ||
+        version === 8 ||
+        version === 9) &&
       db.prepare("PRAGMA foreign_key_check").get()
     ) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);

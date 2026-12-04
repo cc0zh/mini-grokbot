@@ -36,7 +36,7 @@ const handoffToolArgs = z.strictObject({
 const TOOL_REGISTRY = Object.freeze({
   write_page: Object.freeze({
     name: "write_page",
-    label: "写入简报",
+    label: "写入文档",
     risk: "write",
     progressPhrase: "正在更新 Page",
     description:

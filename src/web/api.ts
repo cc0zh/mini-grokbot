@@ -22,6 +22,8 @@ export function createApi(request: typeof fetch, accessToken?: string) {
     createBot,
     updateBot,
     deleteBot,
+    getBotMemory,
+    updateBotMemory,
     createGroup,
     updateGroup,
     submitRun,
@@ -47,6 +49,8 @@ export function createApi(request: typeof fetch, accessToken?: string) {
       | typeof createBot
       | typeof updateBot
       | typeof deleteBot
+      | typeof getBotMemory
+      | typeof updateBotMemory
       | typeof createGroup
       | typeof updateGroup
       | typeof cancelRun
@@ -69,13 +73,15 @@ export function createApi(request: typeof fetch, accessToken?: string) {
       const status = response.status;
       const schemas = endpoint.json;
       const schema =
-        status === 401 || status === 409 || status === 500
+        status === 401 || status === 500
           ? schemas[status]
-          : status === 400 && 400 in schemas
-            ? schemas[400]
-            : status === 404 && 404 in schemas
-              ? schemas[404]
-              : undefined;
+          : status === 409 && 409 in schemas
+            ? schemas[409]
+            : status === 400 && 400 in schemas
+              ? schemas[400]
+              : status === 404 && 404 in schemas
+                ? schemas[404]
+                : undefined;
       const problem = schema?.safeParse(data);
       if (problem?.success) {
         throw new ApiError(response.status, problem.data.error.code);
@@ -115,6 +121,18 @@ export function createApi(request: typeof fetch, accessToken?: string) {
     deleteBot: async (id: string) =>
       deleteBot.json[200].parse(
         await mutate(deleteBot, deleteBot.path.replace(":botId", encodeURIComponent(id))),
+      ),
+    getBotMemory: async (id: string) =>
+      getBotMemory.json[200].parse(
+        await mutate(getBotMemory, getBotMemory.path.replace(":botId", encodeURIComponent(id))),
+      ),
+    updateBotMemory: async (id: string, content: string) =>
+      updateBotMemory.json[200].parse(
+        await mutate(
+          updateBotMemory,
+          updateBotMemory.path.replace(":botId", encodeURIComponent(id)),
+          { content },
+        ),
       ),
     createGroup: async (body: CreateGroup) =>
       createGroup.json[201].parse(await mutate(createGroup, createGroup.path, body)),

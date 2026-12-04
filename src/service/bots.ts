@@ -2,15 +2,21 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type BotId,
+  botMemoryResponseSchema,
   botNameKey,
   botSchema,
   type CreateBot,
   type CreateGroup,
+  DEFAULT_BOT_TOOLS,
   type UpdateBot,
   type UpdateGroup,
 } from "../contracts.js";
 
 const now = () => new Date().toISOString();
+
+function parseAllowedTools(raw: unknown) {
+  return JSON.parse(String(raw ?? JSON.stringify(DEFAULT_BOT_TOOLS)));
+}
 
 export class BotGroups {
   constructor(private readonly db: DatabaseSync) {}
@@ -19,13 +25,27 @@ export class BotGroups {
     return this.transaction(() => {
       const key = botNameKey(input.name);
       if (this.nameTaken(key)) return { status: 409, code: "bot_name_taken" } as const;
-      const bot = { id: randomUUID(), ...input, roleSummary: input.roleSummary ?? "" };
+      const bot = {
+        id: randomUUID(),
+        ...input,
+        roleSummary: input.roleSummary ?? "",
+        allowedTools: input.allowedTools ?? [...DEFAULT_BOT_TOOLS],
+      };
       this.db
         .prepare(`
-          INSERT INTO bots (id, name, name_key, color, role_summary, instructions, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO bots (id, name, name_key, color, role_summary, instructions, allowed_tools, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `)
-        .run(bot.id, bot.name, key, bot.color, bot.roleSummary, bot.instructions, now());
+        .run(
+          bot.id,
+          bot.name,
+          key,
+          bot.color,
+          bot.roleSummary,
+          bot.instructions,
+          JSON.stringify(bot.allowedTools),
+          now(),
+        );
       return { bot };
     });
   }
@@ -34,26 +54,84 @@ export class BotGroups {
     return this.transaction(() => {
       const row = this.db
         .prepare(
-          "SELECT id, name, color, role_summary AS roleSummary, instructions FROM bots WHERE id = ? AND deleted_at IS NULL",
+          "SELECT id, name, color, role_summary AS roleSummary, instructions, allowed_tools AS allowedTools FROM bots WHERE id = ? AND deleted_at IS NULL",
         )
         .get(id);
       if (!row) return { status: 404, code: "bot_not_found" } as const;
-      const previous = botSchema.parse(row);
+      const previous = botSchema.parse({
+        ...row,
+        allowedTools: parseAllowedTools(row.allowedTools),
+      });
       const bot = {
         id,
         name: input.name ?? previous.name,
         color: input.color ?? previous.color,
         roleSummary: input.roleSummary ?? previous.roleSummary,
         instructions: input.instructions ?? previous.instructions,
+        allowedTools: input.allowedTools ?? previous.allowedTools,
       };
       const key = botNameKey(bot.name);
       if (this.nameTaken(key, id)) return { status: 409, code: "bot_name_taken" } as const;
       this.db
         .prepare(
-          "UPDATE bots SET name = ?, name_key = ?, color = ?, role_summary = ?, instructions = ? WHERE id = ?",
+          "UPDATE bots SET name = ?, name_key = ?, color = ?, role_summary = ?, instructions = ?, allowed_tools = ? WHERE id = ?",
         )
-        .run(bot.name, key, bot.color, bot.roleSummary, bot.instructions, id);
+        .run(
+          bot.name,
+          key,
+          bot.color,
+          bot.roleSummary,
+          bot.instructions,
+          JSON.stringify(bot.allowedTools),
+          id,
+        );
       return { bot };
+    });
+  }
+
+  getBotMemory(id: BotId) {
+    return this.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM bots WHERE id = ? AND deleted_at IS NULL").get(id)) {
+        return { status: 404, code: "bot_not_found" } as const;
+      }
+      const row = this.db
+        .prepare("SELECT content, updated_at AS updatedAt FROM bot_memories WHERE bot_id = ?")
+        .get(id);
+      return {
+        memory: botMemoryResponseSchema.parse({
+          botId: id,
+          content: row ? String(row.content) : "",
+          updatedAt: row ? String(row.updatedAt) : null,
+        }),
+      };
+    });
+  }
+
+  updateBotMemory(id: BotId, content: string) {
+    return this.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM bots WHERE id = ? AND deleted_at IS NULL").get(id)) {
+        return { status: 404, code: "bot_not_found" } as const;
+      }
+      if (!content) {
+        this.db.prepare("DELETE FROM bot_memories WHERE bot_id = ?").run(id);
+        return {
+          memory: botMemoryResponseSchema.parse({ botId: id, content: "", updatedAt: null }),
+        };
+      }
+      const updatedAt = now();
+      this.db
+        .prepare(`
+          INSERT INTO bot_memories (bot_id, content, updated_at, updated_by_run_id)
+          VALUES (?, ?, ?, NULL)
+          ON CONFLICT(bot_id) DO UPDATE SET
+            content = excluded.content,
+            updated_at = excluded.updated_at,
+            updated_by_run_id = NULL
+        `)
+        .run(id, content, updatedAt);
+      return {
+        memory: botMemoryResponseSchema.parse({ botId: id, content, updatedAt }),
+      };
     });
   }
 

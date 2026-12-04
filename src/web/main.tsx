@@ -139,8 +139,8 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
     return { api, workbench: createWorkbench(api) };
   });
   const view = useSyncExternalStore(workbench.subscribe, workbench.getSnapshot);
-  const { snapshot, bots, group, groups, members, isDefault, notice, turn, draft, pageResult } =
-    view;
+  const { snapshot, bots, group, groups, members, notice, turn, draft, pageResult } = view;
+  const pageTitle = group ? `${group.name} · 文档` : "共享文档";
   const thread = useRef<HTMLElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const drawer = useRef<HTMLDialogElement>(null);
@@ -150,7 +150,6 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
   const lastScrollRequest = useRef(0);
   const hasMessages = Boolean(snapshot?.messages.length);
   const hasSnapshot = Boolean(snapshot);
-  const groupPageName = isDefault ? undefined : group?.name;
   const cardAfter =
     pageResult &&
     snapshot?.messages.findLast(
@@ -256,13 +255,13 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
           <button
             type="button"
             aria-haspopup="dialog"
-            aria-label="我的简报"
-            title="我的简报"
+            aria-label="共享文档"
+            title="共享文档"
             onClick={openPage}
             className="pointer-events-auto col-start-3 row-start-1 flex min-h-11 min-w-11 items-center justify-center gap-1.5 justify-self-end rounded-full border border-border bg-background px-2 text-foreground hover:bg-accent sm:px-3"
           >
             <FileText size={17} strokeWidth={1.7} aria-hidden="true" />
-            <span className="hidden text-body-sm sm:inline">我的简报</span>
+            <span className="hidden text-body-sm sm:inline">共享文档</span>
           </button>
         </header>
 
@@ -304,7 +303,7 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
                       />
                       {entry.id === cardAfter && pageResult ? (
                         <PageCard
-                          title={groupPageName ? `${groupPageName} · 简报` : "本周简报"}
+                          title={pageTitle}
                           updatedAt={pageResult.page.updatedAt}
                           onOpen={openPage}
                         />
@@ -324,7 +323,7 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
               ) : snapshot ? (
                 <div className="m-auto w-full max-w-[30rem] py-6 text-center">
                   <div className="mb-6 flex items-center justify-center gap-3" aria-hidden="true">
-                    {isDefault && members.length > 0 && members.length <= 3 ? (
+                    {members.length > 0 && members.length <= 3 ? (
                       members.map((bot) => <BotAvatar key={bot.id} bot={bot} size={54} />)
                     ) : (
                       <GroupAvatar members={members} size={64} />
@@ -334,14 +333,12 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
                     dir="auto"
                     className="text-heading1 font-semibold wrap-anywhere sm:text-display"
                   >
-                    {isDefault ? "把工作进展整理成一页" : snapshot.name}
+                    {snapshot.name}
                   </h1>
                   <p className="mx-auto mt-3 max-w-[24rem] px-1 text-body-lg text-muted-foreground">
                     {!members.length
                       ? "这个群组还没有成员，可以在群组设置中添加。"
-                      : isDefault
-                        ? "贴入手头的记录。统筹先理清进展，简报整理再区分已确认和待确认。"
-                        : "直接发送由首位成员起头，或输入 @ 指定起头成员。"}
+                      : "直接发送由首位成员起头，或输入 @ 指定起头成员。"}
                   </p>
                 </div>
               ) : null}
@@ -387,21 +384,19 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
           running={view.running}
           stopping={view.stopping}
           hasPage={Boolean(snapshot?.page)}
-          showExample={isDefault && members.length > 0 && !hasMessages && !view.hasMaterial}
           onChange={workbench.edit}
           onToggle={workbench.toggle}
-          onExample={workbench.useExample}
           onSend={workbench.send}
           onStop={workbench.stop}
         />
         <dialog
           ref={dialog}
-          aria-label="我的简报"
+          aria-label="共享文档"
           className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none bg-card text-foreground"
         >
           <BriefingPage
             page={snapshot?.page ?? null}
-            groupName={groupPageName}
+            groupName={group?.name}
             changedBlockIds={pageResult?.changedBlockIds}
             deletedBlockCount={pageResult?.deletedBlockCount}
             onClose={() => dialog.current?.close()}
@@ -432,12 +427,16 @@ function Workbench({ request, credential }: { request: typeof fetch; credential?
             save(() => (overlay.bot ? api.updateBot(overlay.bot.id, body) : api.createBot(body)))
           }
           {...(overlay.bot
-            ? {
-                onDelete: async () => {
-                  const bot = overlay.bot;
-                  if (bot) await save(() => api.deleteBot(bot.id));
-                },
-              }
+            ? (() => {
+                const targetBot = overlay.bot;
+                return {
+                  loadMemory: () => api.getBotMemory(targetBot.id),
+                  saveMemory: (content: string) => api.updateBotMemory(targetBot.id, content),
+                  onDelete: async () => {
+                    await save(() => api.deleteBot(targetBot.id));
+                  },
+                };
+              })()
             : {})}
         />
       ) : null}

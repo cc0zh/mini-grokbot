@@ -1,60 +1,11 @@
 /**
- * The briefing page, full height: back to chat at the top left, a centred title pill, and the
- * page itself scrolling under that row.
- *
- * Adapted from elie222/rakazo@903a9e3 (Apache-2.0), with these sources:
- * - `apps/web/src/components/pages/PageView.tsx`: the page shell — the round close control inset
- *   at the top left, the centred title pill with its page icon, and the page in a labelled
- *   section below the top row.
- * - `packages/page-kit/src/kit/layout.tsx`: the `Page` header, `Section` (heading then blocks)
- *   and `Callout` structure, including its `warning` tone icon path.
- * - `packages/page-kit/src/kit/styles.ts` and `packages/page-kit/src/kit/text.tsx`: the
- *   `rk-page` / `rk-title` / `rk-summary` / `rk-heading` / `rk-text` / `rk-callout` type,
- *   spacing and tone treatment, written here as Tailwind utilities.
- * - `packages/chat-ui/src/page-icon.ts` and `packages/chat-ui/src/markdown.web.tsx`
- *   (`PageIcon`): the folded page icon drawn in the title pill.
- *
- * Changes: no rename, Download PDF, sharing, drawing sandbox, desktop window chrome, docked
- * composer or print rules; the dialog, overlay, focus and keyboard handling stay with the caller,
- * so this is a plain `h-full` component that owns only its own vertical scroll. Page content is
- * this service's committed text blocks. Recognise the existing plain-text section labels and
- * lay out numbered plain-text key points while preserving block order; no HTML or Markdown
- * interpretation. The pending section uses the kit's `warning` callout. The centred reading
- * column follows the kit's bounded document layout with this app's Chinese type scale.
- * T4.5: mark changed committed blocks without decorating unchanged content.
+ * Generic live document (Page) view: back to chat at the top left, a centred title pill,
+ * and committed blocks rendered in order with adjacent-version change highlights and
+ * deletion notices.
  */
 import { ArrowLeft } from "lucide-react";
 import { useRef, useState } from "react";
 import type { Page, PageBlock } from "../contracts.js";
-
-/** Optional plain-text section labels; all other text is literal, with no inferred claims. */
-const SECTION_LABEL = /^(已确认(?:进展)?|待确认(?:事项)?)(?:[：:][ \t]*|[ \t]*\r?\n)/u;
-
-type Heading = "已确认" | "待确认" | undefined;
-type Group = { heading: Heading; blocks: PageBlock[] };
-
-/** Committed block order and `renderPage`'s grouping: a label opens a section, the rest follow. */
-function group(blocks: readonly PageBlock[]): Group[] {
-  const groups: Group[] = [];
-  let current: Group | undefined;
-  for (const block of blocks) {
-    const label = SECTION_LABEL.exec(block.text);
-    const heading: Heading = label?.[1]?.startsWith("已确认")
-      ? "已确认"
-      : label
-        ? "待确认"
-        : undefined;
-    if (!current || heading !== current.heading) {
-      current = { heading, blocks: [] };
-      groups.push(current);
-    }
-    current.blocks.push({
-      id: block.id,
-      text: label ? block.text.slice(label[0].length) : block.text,
-    });
-  }
-  return groups;
-}
 
 /** The folded page icon of `PAGE_ICON`, sized by its container. */
 function PageIcon({ className }: { className?: string }) {
@@ -113,24 +64,7 @@ function PageIcon({ className }: { className?: string }) {
   );
 }
 
-/** The kit's `warning` tone icon, drawn on a 16px grid so it sits on the lead's first line. */
-function WarningIcon() {
-  return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 16 16"
-      aria-hidden="true"
-      className="mt-1 shrink-0 fill-none stroke-warning stroke-[1.5] [stroke-linecap:round] [stroke-linejoin:round]"
-    >
-      <path d="M7.13 2.5a1 1 0 011.74 0l5.5 9.75a1 1 0 01-.87 1.5H2.5a1 1 0 01-.87-1.5z" />
-      <path d="M8 6.25v3M8 11.5v.01" />
-    </svg>
-  );
-}
-
 const PROSE = "m-0 text-body-lg text-foreground/90 whitespace-pre-wrap [overflow-wrap:anywhere]";
-const HEADING = "m-0 text-heading2 font-medium text-foreground";
 const updatedAt = new Intl.DateTimeFormat("zh-CN", {
   month: "numeric",
   day: "numeric",
@@ -140,100 +74,37 @@ const updatedAt = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 
-function Blocks({
-  blocks,
-  changed,
-}: {
-  blocks: readonly PageBlock[];
-  changed: ReadonlySet<string>;
-}) {
-  return (
-    <>
-      {blocks.map((block) => (
-        <p
-          key={block.id}
-          data-block-id={block.id}
-          data-block-changed={changed.has(block.id) || undefined}
-          dir="auto"
-          className={PROSE}
-        >
-          {block.text}
-        </p>
-      ))}
-    </>
-  );
-}
-
-/** Blocks under 待确认: a headed section holding the kit's warning callout. */
-function Pending({
-  blocks,
-  changed,
-}: {
-  blocks: readonly PageBlock[];
-  changed: ReadonlySet<string>;
-}) {
-  return (
-    <section className="flex min-w-0 flex-col gap-3" data-headed>
-      <h2 className={HEADING}>待确认</h2>
-      <div
-        role="note"
-        data-tone="warning"
-        className="flex gap-2.5 rounded-xl bg-warning/[0.14] px-4 py-3.5"
-      >
-        <WarningIcon />
-        <div className="flex min-w-0 flex-col gap-2">
-          <Blocks blocks={blocks} changed={changed} />
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function Confirmed({ heading, blocks, changed }: Group & { changed: ReadonlySet<string> }) {
-  return (
-    <section className="flex min-w-0 flex-col gap-3" data-headed={heading ? true : undefined}>
-      {heading ? <h2 className={HEADING}>{heading}</h2> : null}
-      {heading === "已确认" ? (
-        blocks.map((block) => <ConfirmedBlock key={block.id} block={block} changed={changed} />)
-      ) : (
-        <Blocks blocks={blocks} changed={changed} />
-      )}
-    </section>
-  );
-}
-
-function ConfirmedBlock({ block, changed }: { block: PageBlock; changed: ReadonlySet<string> }) {
-  // Only complete, sequential plain-text lists qualify; other blocks stay literal.
+function PageBlockView({ block, changed }: { block: PageBlock; changed: ReadonlySet<string> }) {
+  const isChanged = changed.has(block.id) || undefined;
+  // Format complete sequential plain-text numbered lists; keep all other blocks literal.
   const items = block.text
     .split(/\r?\n/)
     .map((line) => /^(\d+)\. (.{1,32}?[：:])(.+)$/u.exec(line));
-  if (items.length < 2 || !items.every((item, index) => item?.[1] === String(index + 1))) {
-    return <Blocks blocks={[block]} changed={changed} />;
+  if (items.length >= 2 && items.every((item, index) => item?.[1] === String(index + 1))) {
+    return (
+      <ol
+        data-block-id={block.id}
+        data-block-changed={isChanged}
+        className="list-none space-y-3 text-body-lg sm:space-y-5"
+      >
+        {items.map((item) => (
+          <li key={item?.[1]} className="ps-1 text-foreground/90 wrap-anywhere whitespace-pre-wrap">
+            <span aria-hidden="true" className="inline-block pe-2 text-muted-foreground">
+              {item?.[1]}.
+            </span>
+            <strong className="font-semibold text-foreground">{item?.[2]}</strong>
+            {item?.[3]}
+          </li>
+        ))}
+      </ol>
+    );
   }
   return (
-    <ol
-      data-block-id={block.id}
-      data-block-changed={changed.has(block.id) || undefined}
-      className="list-none space-y-3 text-body-lg sm:space-y-5"
-    >
-      {items.map((item) => (
-        <li key={item?.[1]} className="ps-1 text-foreground/90 wrap-anywhere whitespace-pre-wrap">
-          <span aria-hidden="true" className="inline-block pe-2 text-muted-foreground">
-            {item?.[1]}.
-          </span>
-          <strong className="font-semibold text-foreground">{item?.[2]}</strong>
-          {item?.[3]}
-        </li>
-      ))}
-    </ol>
+    <p data-block-id={block.id} data-block-changed={isChanged} dir="auto" className={PROSE}>
+      {block.text}
+    </p>
   );
 }
-
-/** What the page says before the first relay result lands. */
-const PLACEHOLDERS = [
-  ["已确认", "有依据的进展留在这里。"],
-  ["待确认", "还缺的信息和冲突日期另列。"],
-] as const;
 
 export function BriefingPage({
   page,
@@ -248,7 +119,7 @@ export function BriefingPage({
   deletedBlockCount?: number | undefined;
   onClose: () => void;
 }) {
-  const title = groupName ? `${groupName} · 简报` : "本周简报";
+  const title = groupName ? `${groupName} · 文档` : "共享文档";
   const revision = page ? `${page.id}:${page.version}` : "";
   const [dismissed, setDismissed] = useState("");
   const close = useRef<HTMLButtonElement>(null);
@@ -286,13 +157,13 @@ export function BriefingPage({
             <p className="m-0 text-body-sm text-muted-foreground sm:text-body-lg">
               {page ? (
                 <>
-                  整理自对话里的工作记录 · 更新于{" "}
+                  版本 v{page.version} · 更新于{" "}
                   <time dateTime={page.updatedAt}>
                     {updatedAt.format(new Date(page.updatedAt))}
                   </time>
                 </>
               ) : (
-                "接力结束后，成果会留在这一页。"
+                "协作形成的书面成果会沉淀在这一页。"
               )}
             </p>
             {changed.size || deletedCount ? (
@@ -317,30 +188,20 @@ export function BriefingPage({
               </div>
             ) : null}
           </header>
-          {page
-            ? group(page.blocks).map((section) =>
-                section.heading === "待确认" ? (
-                  <Pending key={section.blocks[0]?.id} blocks={section.blocks} changed={changed} />
-                ) : (
-                  <Confirmed
-                    key={section.blocks[0]?.id}
-                    heading={section.heading}
-                    blocks={section.blocks}
-                    changed={changed}
-                  />
-                ),
-              )
-            : PLACEHOLDERS.map(([heading, text]) => (
-                <section key={heading} className="flex min-w-0 flex-col gap-3">
-                  <h2 className={HEADING}>{heading}</h2>
-                  <p className="m-0 text-body-lg text-foreground/60">{text}</p>
-                </section>
+          {page ? (
+            <div className="flex min-w-0 flex-col gap-5">
+              {page.blocks.map((block) => (
+                <PageBlockView key={block.id} block={block} changed={changed} />
               ))}
+            </div>
+          ) : (
+            <p className="m-0 text-body-lg text-foreground/60">
+              尚未创建文档。发送任务后，具备文档写入权限的 Bot 可创建、局部修订或增删区块。
+            </p>
+          )}
           {page ? (
             <p className="m-0 border-t border-border pt-4 text-body-sm text-muted-foreground">
-              {groupName
-                ? "在对话中直接发送，或用 @ 指定要修改简报的 Bot。"
-                : "在对话中告诉简报整理，只改你指定的内容。"}
+              在对话中直接发送，或用 @ 指定具备文档权限的 Bot 修订此页。
             </p>
           ) : null}
         </article>
