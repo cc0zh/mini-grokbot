@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { serve } from "@hono/node-server";
 import { closeServer, readEvents } from "./shared.mjs";
 
-export async function withT2Service(verify) {
+export async function withT2Service(verify, { freshConnections = false } = {}) {
   assert.equal(process.env.AI_MODE, "mock", "T2 must use the offline relay fixture");
   const { createService } = await import("../../dist/service/index.js");
   const { sseEvents } = await import("../../dist/contracts.js");
@@ -20,6 +20,8 @@ export async function withT2Service(verify) {
 
   async function request(path, options = {}, credential = token) {
     const headers = new Headers(options.headers);
+    // A paused test clock must not stall undici waiting to reuse an idle HTTP connection.
+    if (freshConnections) headers.set("Connection", "close");
     if (credential !== null) headers.set("Authorization", `Bearer ${credential}`);
     return fetch(`${base}${path}`, {
       signal: AbortSignal.timeout(8_000),
@@ -57,7 +59,7 @@ export async function withT2Service(verify) {
     }
   }
 
-  async function openEvents(cursor) {
+  async function openEvents(cursor, observeLine) {
     const controller = new AbortController();
     const response = await request(`${thread}/events`, {
       headers: { accept: "text/event-stream", "Last-Event-ID": String(cursor) },
@@ -66,7 +68,7 @@ export async function withT2Service(verify) {
     assert.equal(response.status, 200, "SSE HTTP status");
     assert.match(response.headers.get("content-type") ?? "", /^text\/event-stream(?:;|$)/);
     assert.equal(response.headers.get("cache-control"), "no-store", "private SSE is not cacheable");
-    const iterator = readEvents(response.body);
+    const iterator = readEvents(response.body, observeLine);
     return {
       async next() {
         const { value, done } = await iterator.next();

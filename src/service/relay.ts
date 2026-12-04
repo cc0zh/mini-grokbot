@@ -13,11 +13,12 @@ import type {
 } from "../contracts.js";
 
 export interface RelayTurn {
+  noteThinking(): void;
   appendText(text: string): void;
   commitMessage(): void;
   writePage(change: PageChange): PageWriteResult;
-  toolStarted(toolName: string, phrase: string): void;
-  toolFinished(toolName: string, durationMs: number, success: boolean): void;
+  toolStarted(toolCallId: string, toolName: string, phrase: string): void;
+  toolFinished(toolCallId: string, toolName: string, durationMs: number, success: boolean): void;
 }
 
 export interface RunRoster {

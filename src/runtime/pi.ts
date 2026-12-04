@@ -38,9 +38,15 @@ export interface TurnRequest extends ToolContext {
   input: UserMessage;
   page: Page | null;
   signal: AbortSignal;
+  onThinking: () => void;
   onText: (delta: string) => void;
-  onToolStarted: (toolName: string, phrase: string) => void;
-  onToolFinished: (toolName: string, durationMs: number, success: boolean) => void;
+  onToolStarted: (toolCallId: string, toolName: string, phrase: string) => void;
+  onToolFinished: (
+    toolCallId: string,
+    toolName: string,
+    durationMs: number,
+    success: boolean,
+  ) => void;
 }
 
 function prompt({ messages, botsById, input, page }: TurnRequest) {
@@ -178,7 +184,10 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
     const effect = <T>(perform: () => T): T => {
       signal.throwIfAborted();
       try {
-        return perform();
+        const value = perform();
+        // A service callback can notice an expired deadline before its timer fires.
+        signal.throwIfAborted();
+        return value;
       } catch (error) {
         effectFailed = true;
         effectError = error;
@@ -190,7 +199,14 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
     const tools = bindTools(toolIdsForBot(bot.id), {
       writePage: (change) => effect(() => request.writePage(change)),
       ...(request.beforeToolExecution ? { beforeToolExecution: request.beforeToolExecution } : {}),
-    });
+    }).map((tool): typeof tool => ({
+      ...tool,
+      execute: (toolCallId, ...args) => {
+        // Pi also emits tool_execution_start for calls rejected before execution.
+        effect(() => request.onToolStarted(toolCallId, tool.name, toolProgressPhrase(tool.name)));
+        return tool.execute(toolCallId, ...args);
+      },
+    }));
     let contextOverflow: ContextOverflowError | undefined;
     const agent = new Agent({
       initialState: {
@@ -284,13 +300,13 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
       turnLogged = true;
     }
     const unsubscribe = agent.subscribe((event) => {
-      if (event.type === "tool_execution_start") {
-        effect(() => request.onToolStarted(event.toolName, toolProgressPhrase(event.toolName)));
-        return;
-      }
       if (event.type === "tool_execution_end") {
-        const durationMs = event.durationMs ?? 0;
-        effect(() => request.onToolFinished(event.toolName, durationMs, !event.isError));
+        const { durationMs } = event;
+        // Pi includes execution duration even for a business failure, but not a skipped call.
+        if (durationMs === undefined) return;
+        effect(() =>
+          request.onToolFinished(event.toolCallId, event.toolName, durationMs, !event.isError),
+        );
         console.log(
           JSON.stringify({
             type: "tool_execution",
@@ -304,13 +320,15 @@ export async function createPiTurn(env: NodeJS.ProcessEnv, mockScript?: MockScri
         );
         return;
       }
-      if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta")
-        return;
-      const { delta } = event.assistantMessageEvent;
-      if (!delta) return;
-      firstTokenMs ??= performance.now() - started;
-      effect(() => request.onText(delta));
-      text += delta;
+      if (event.type !== "message_update") return;
+      const update = event.assistantMessageEvent;
+      if (update.type === "thinking_delta" && update.delta.trim()) {
+        effect(request.onThinking);
+      } else if (update.type === "text_delta" && update.delta) {
+        firstTokenMs ??= performance.now() - started;
+        effect(() => request.onText(update.delta));
+        text += update.delta;
+      }
     });
     const abort = () => agent.abort();
     signal.throwIfAborted();

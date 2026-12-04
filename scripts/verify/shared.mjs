@@ -2,7 +2,7 @@ import { once } from "node:events";
 
 // Adapted from Rakazo contributors, elie222/rakazo @ 903a9e3, apps/cli/src/sse.ts.
 // Apache-2.0. Changes: JS for the smoke runner; carries the SSE id as well as event/data.
-export async function* readEvents(body) {
+export async function* readEvents(body, observeLine) {
   const decoder = new TextDecoder();
   let buffer = "";
   let id = "";
@@ -13,6 +13,7 @@ export async function* readEvents(body) {
     let newline = buffer.indexOf("\n");
     while (newline !== -1) {
       const line = buffer.slice(0, newline).replace(/\r$/, "");
+      observeLine?.(line);
       buffer = buffer.slice(newline + 1);
       if (line === "") {
         if (data.length) yield { id, event, data: data.join("\n") };

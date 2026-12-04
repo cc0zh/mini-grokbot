@@ -94,7 +94,7 @@ export default async function verifyToolProgress() {
     const release = Promise.withResolvers();
     await api.start(async ({ startBot, signal }) => {
       const turn = startBot("briefing-analyst");
-      turn.toolStarted("write_page", "正在更新 Page");
+      turn.toolStarted("fixture-call", "write_page", "正在更新 Page");
       started.resolve();
       await waitForT2Fixture(release.promise, signal);
       turn.appendText("cancelled after snapshot recovery");
@@ -133,7 +133,7 @@ export default async function verifyToolProgress() {
     const release = Promise.withResolvers();
     await api.start(async ({ startBot, signal }) => {
       const turn = startBot("briefing-analyst");
-      turn.toolStarted("write_page", "正在更新 Page");
+      turn.toolStarted("fixture-call", "write_page", "正在更新 Page");
       started.resolve();
       await waitForT2Fixture(release.promise, signal);
       turn.appendText("should not commit");
@@ -186,7 +186,11 @@ export default async function verifyToolProgress() {
     const started = Promise.withResolvers();
     const release = Promise.withResolvers();
     await api.start(async ({ startBot, signal }) => {
-      startBot("briefing-analyst").toolStarted("future_tool", toolProgressPhrase("future_tool"));
+      startBot("briefing-analyst").toolStarted(
+        "fixture-call",
+        "future_tool",
+        toolProgressPhrase("future_tool"),
+      );
       started.resolve();
       await waitForT2Fixture(release.promise, signal);
       return "model_error";
