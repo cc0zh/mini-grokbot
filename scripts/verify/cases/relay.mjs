@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
-import { httpEndpoints, sseEvents } from "../../../dist/contracts.js";
+import { httpEndpoints, sseEvents } from "../../../dist/contracts/index.js";
 import { closeServer, readEvents } from "../shared.mjs";
 
-const serviceEntry = new URL("../../../dist/service/index.js", import.meta.url);
+const serviceEntry = new URL("../../../dist/transport/service.js", import.meta.url);
 const relayOrder = ["chief-of-staff", "briefing-analyst"];
 const marker = (sample, botId) => `[relay:${sample}:${botId}]`;
 
@@ -185,7 +185,7 @@ async function expectNoRun(client, before, text, code) {
 export default async function verifyRelay() {
   assert(
     existsSync(serviceEntry),
-    "--case relay needs the built T2 service (dist/service/index.js)",
+    "--case relay needs the built T2 service (dist/transport/service.js)",
   );
   const [{ createService }, { createRelay }] = await Promise.all([
     import(serviceEntry.href),

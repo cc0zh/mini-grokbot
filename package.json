@@ -9,10 +9,14 @@
     "node": ">=22.19.0"
   },
   "scripts": {
+    "arch:check": "node scripts/arch-check.mjs",
+    "arch:accept": "node scripts/arch-check.mjs --accept",
+    "arch:show": "node scripts/arch-check.mjs --show",
+    "check": "pnpm run arch:check && pnpm run lint && pnpm run typecheck",
     "lint": "node node_modules/@biomejs/biome/bin/biome check .",
     "typecheck": "tsc --noEmit",
     "build": "tsc && vite build",
-    "start": "node --env-file-if-exists=.env dist/server.js",
+    "start": "node --env-file-if-exists=.env dist/transport/server.js",
     "dev": "vite",
     "preview": "vite preview",
     "pretest": "pnpm run build",

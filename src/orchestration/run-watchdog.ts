@@ -1,4 +1,4 @@
-import { CHAIN_TIMEOUT_MS, RUN_TIMEOUT_MS } from "../contracts.js";
+import { CHAIN_TIMEOUT_MS, RUN_TIMEOUT_MS } from "../contracts/index.js";
 
 const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 15_000 } as const;
 

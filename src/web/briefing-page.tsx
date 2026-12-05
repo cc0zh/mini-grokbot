@@ -5,7 +5,7 @@
  */
 import { ArrowLeft } from "lucide-react";
 import { useRef, useState } from "react";
-import type { Page, PageBlock } from "../contracts.js";
+import type { Page, PageBlock } from "../contracts/index.js";
 
 /** The folded page icon of `PAGE_ICON`, sized by its container. */
 function PageIcon({ className }: { className?: string }) {

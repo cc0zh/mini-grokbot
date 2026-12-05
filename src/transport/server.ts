@@ -1,8 +1,8 @@
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { createRelay } from "./runtime/relay.js";
-import { createService } from "./service/index.js";
+import { createRelay } from "../runtime/relay.js";
+import { createService } from "./service.js";
 
 const port = Number(process.env.PORT ?? "3000");
 if (Object.keys(process.env).some((key) => key.startsWith("\uFEFF"))) {
@@ -17,7 +17,7 @@ const service = createService({
   accessToken: process.env.ACCESS_TOKEN ?? "",
   relay: await createRelay(),
 });
-const root = fileURLToPath(new URL("./web-ui/", import.meta.url));
+const root = fileURLToPath(new URL("../web-ui/", import.meta.url));
 const assets = serveStatic({ root });
 for (const path of ["/", "/assets/*", "/LICENSE", "/NOTICE"]) {
   service.app.on(["GET", "HEAD"], path, assets);

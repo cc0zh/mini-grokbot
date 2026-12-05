@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { openDatabase } from "../../../dist/db.js";
+import { openDatabase } from "../../../dist/state/db.js";
 import { closeServer, readEvents } from "../shared.mjs";
 
 export default async function verifyBootstrap() {

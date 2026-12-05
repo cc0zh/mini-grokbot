@@ -7,7 +7,7 @@ import {
   type SubmitRun,
   type ThreadSnapshot,
   type Workspace,
-} from "../contracts.js";
+} from "../contracts/index.js";
 import { ApiError, type createApi } from "./api.js";
 import { applyEvent, applyReceipt, RequestError, readEvents } from "./client.js";
 import { readDraft, writeDraft } from "./composer-draft.js";

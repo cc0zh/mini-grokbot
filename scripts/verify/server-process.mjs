@@ -15,8 +15,8 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
       )
     : process.env;
   const args = isolatedModelEnv
-    ? ["dist/server.js"]
-    : ["--env-file-if-exists=.env", "dist/server.js"];
+    ? ["dist/transport/server.js"]
+    : ["--env-file-if-exists=.env", "dist/transport/server.js"];
   const child = spawn(process.execPath, args, {
     cwd: fileURLToPath(root),
     env: {

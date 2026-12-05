@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sseEvents } from "../../../dist/contracts.js";
+import { sseEvents } from "../../../dist/contracts/index.js";
 import { startChild, stopChild } from "../server-process.mjs";
 import { expectT2Json, waitForT2Fixture } from "../service.mjs";
 import { closeServer, readEvents } from "../shared.mjs";

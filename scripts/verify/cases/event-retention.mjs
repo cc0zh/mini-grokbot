@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ThreadEvents } from "../../../dist/service/events.js";
+import { ThreadEvents } from "../../../dist/orchestration/events.js";
 import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
 
 export default async function verifyEventRetention() {

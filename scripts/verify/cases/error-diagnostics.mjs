@@ -280,7 +280,7 @@ async function verifyStartupAndSchema(dir) {
     envPath,
     Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("AI_MODE=mock\n")]),
   );
-  const child = spawn(process.execPath, [`--env-file=${envPath}`, "dist/server.js"], {
+  const child = spawn(process.execPath, [`--env-file=${envPath}`, "dist/transport/server.js"], {
     cwd: process.cwd(),
     env: {
       PATH: process.env.PATH,

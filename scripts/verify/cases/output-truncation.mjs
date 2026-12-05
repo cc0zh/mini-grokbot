@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { sseEvents } from "../../../dist/contracts.js";
+import { sseEvents } from "../../../dist/contracts/index.js";
 import { startChild, stopChild } from "../server-process.mjs";
 import { expectT2Json } from "../service.mjs";
 import { closeServer, readEvents } from "../shared.mjs";

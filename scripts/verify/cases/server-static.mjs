@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { httpEndpoints } from "../../../dist/contracts.js";
+import { httpEndpoints } from "../../../dist/contracts/index.js";
 import { startChild, stopChild } from "../server-process.mjs";
 
 export default async function verifyServerStatic() {

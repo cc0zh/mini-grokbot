@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { type Page, type PageChange, type PageWriteResult, pageSchema } from "../contracts.js";
+import {
+  type Page,
+  type PageChange,
+  type PageWriteResult,
+  pageSchema,
+} from "../contracts/index.js";
 import { decodeText, encodeText } from "./storage-text.js";
 
 export function readPage(db: DatabaseSync, threadId: string): Page | null {

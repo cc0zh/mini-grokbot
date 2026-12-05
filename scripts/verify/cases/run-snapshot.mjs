@@ -8,9 +8,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
-import { httpEndpoints, sseEvents } from "../../../dist/contracts.js";
+import { httpEndpoints, sseEvents } from "../../../dist/contracts/index.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { createService } from "../../../dist/service/index.js";
+import { createService } from "../../../dist/transport/service.js";
 import { closeServer, readEvents } from "../shared.mjs";
 
 const order = ["chief-of-staff", "briefing-analyst"];

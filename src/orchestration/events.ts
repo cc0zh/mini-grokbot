@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { type FailedRun, type SseEvent, type SseEventName, sseEvents } from "../contracts.js";
+import { type FailedRun, type SseEvent, type SseEventName, sseEvents } from "../contracts/index.js";
 
 const KEEPALIVE_MS = 15_000;
 const MAX_REPLAY_EVENTS = 2048;

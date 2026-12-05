@@ -7,7 +7,7 @@ import {
   type SubmittedRun,
   sseEvents,
   type ThreadSnapshot,
-} from "../contracts.js";
+} from "../contracts/index.js";
 
 export class RequestError extends Error {
   constructor(readonly status: number) {

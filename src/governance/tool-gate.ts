@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { BotId } from "../contracts.js";
-import type { ToolId } from "./tools.js";
+import type { BotId } from "../contracts/index.js";
+import type { ToolId } from "../runtime/tools.js";
 
 export type ToolRisk = "read" | "handoff" | "write";
 export type TrustLevel = "human" | "delegated";

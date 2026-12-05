@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
-import { ThreadEvents } from "../../../dist/service/events.js";
-import { createService } from "../../../dist/service/index.js";
+import { ThreadEvents } from "../../../dist/orchestration/events.js";
+import { createService } from "../../../dist/transport/service.js";
 import { expectT2Json } from "../service.mjs";
 import { readEvents } from "../shared.mjs";
 

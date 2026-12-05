@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { createService } from "../../../dist/service/index.js";
+import { createService } from "../../../dist/transport/service.js";
 import { expectT2Json, waitForT2Fixture } from "../service.mjs";
 import { closeServer, readEvents } from "../shared.mjs";
 

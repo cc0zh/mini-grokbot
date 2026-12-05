@@ -2,7 +2,7 @@
 // (Apache-2.0). Port its user/bot bubble and named-author branches for the
 // local text-only transcript. Omit action rails, cards and external links.
 import { type CSSProperties, memo } from "react";
-import type { BotId, ThreadBot } from "../contracts.js";
+import type { BotId, ThreadBot } from "../contracts/index.js";
 import { BotAvatar, botColor } from "./bot-avatar.js";
 import { ChatMarkdown } from "./chat-markdown.js";
 
