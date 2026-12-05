@@ -338,6 +338,6 @@ async function verifyLegacyVersion(version) {
 
 export default async function verifyToolProgressLegacySchema() {
   for (const version of [4, 5]) await verifyLegacyVersion(version);
-  const { PERSISTED_SSE_EVENT_NAMES } = await import("../../../dist/db.js");
+  const { PERSISTED_SSE_EVENT_NAMES } = await import("../../../dist/state/db.js");
   assert.deepEqual(PERSISTED_SSE_EVENT_NAMES, persistedV4Events);
 }

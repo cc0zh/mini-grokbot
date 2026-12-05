@@ -10,8 +10,8 @@ import {
   runFailureSchema,
   runStatusSchema,
   type SseEventName,
-} from "./contracts.js";
-import { PRESETS } from "./presets.js";
+} from "../contracts/index.js";
+import { PRESETS } from "../presets/index.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
 const colors = sqlEnum(botColorSchema.options);

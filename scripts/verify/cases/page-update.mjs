@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { resolveBotOrder } from "../../../dist/runtime/mentions.js";
+import { resolveBotOrder } from "../../../dist/contracts/mentions.js";
 import { expectT2Json, finishT2Run, waitForT2Fixture, withT2Service } from "../service.mjs";
 
 export default async function verifyT2PageUpdate() {

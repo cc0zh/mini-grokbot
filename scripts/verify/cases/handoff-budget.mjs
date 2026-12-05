@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { resolveBotOrder } from "../../../dist/runtime/mentions.js";
-import { ThreadEvents } from "../../../dist/service/events.js";
+import { resolveBotOrder } from "../../../dist/contracts/mentions.js";
+import { ThreadEvents } from "../../../dist/orchestration/events.js";
 import { expectT2Json, waitForT2Fixture, withT2Service } from "../service.mjs";
 import { withWatchdogClock } from "../watchdog-clock.mjs";
 

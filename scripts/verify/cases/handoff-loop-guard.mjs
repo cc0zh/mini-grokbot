@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { MAX_BOT_TURNS_PER_CHAIN, MAX_HANDOFF_HOPS } from "../../../dist/contracts.js";
+import { MAX_BOT_TURNS_PER_CHAIN, MAX_HANDOFF_HOPS } from "../../../dist/contracts/index.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
 import { expectT2Json, withT2Service } from "../service.mjs";
 

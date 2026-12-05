@@ -1,4 +1,4 @@
-import { type Bot, type BotOrder, botNameKey, mentionErrorSchema } from "../contracts.js";
+import { type Bot, type BotOrder, botNameKey, mentionErrorSchema } from "./index.js";
 
 // Adapted from Rakazo contributors, elie222/rakazo @ 903a9e3,
 // packages/core/src/composer/group-mentions.ts (Apache-2.0).

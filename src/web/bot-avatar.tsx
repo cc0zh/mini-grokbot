@@ -3,7 +3,7 @@
 // (Apache-2.0). Keep shipped bodies, bar eyes, identity hash and roster layout;
 // use contract colors, with no pictures or motion.
 import { Users } from "lucide-react";
-import type { Bot } from "../contracts.js";
+import type { Bot } from "../contracts/index.js";
 
 export const botColor = {
   blue: "#329bff",

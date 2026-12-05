@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { MAX_HANDOFF_HOPS } from "../../../dist/contracts.js";
+import { MAX_HANDOFF_HOPS } from "../../../dist/contracts/index.js";
+import { ThreadEvents } from "../../../dist/orchestration/events.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { ThreadEvents } from "../../../dist/service/events.js";
 import { createApi } from "../../../dist/web/api.js";
 import { createWorkbench } from "../../../dist/web/workbench.js";
 import { expectT2Json, finishT2Run, waitForT2Fixture, withT2Service } from "../service.mjs";

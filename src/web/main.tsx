@@ -22,7 +22,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { type Bot, type Group, httpEndpoints } from "../contracts.js";
+import { type Bot, type Group, httpEndpoints } from "../contracts/index.js";
 import { AccessEntry } from "./access-entry.js";
 import { ApiError, createApi } from "./api.js";
 import { BotAvatar, GroupAvatar } from "./bot-avatar.js";

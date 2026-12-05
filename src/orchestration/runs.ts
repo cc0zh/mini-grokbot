@@ -29,14 +29,14 @@ import {
   threadSchema,
   userMessageSchema,
   type Workspace,
-} from "../contracts.js";
-import { PRESETS } from "../presets.js";
+} from "../contracts/index.js";
+import { PRESETS } from "../presets/index.js";
+import { checkPageChange, commitPage, readPage } from "../state/pages.js";
+import { decodeText, encodeText } from "../state/storage-text.js";
 import { eventEpoch, ThreadEvents } from "./events.js";
-import { checkPageChange, commitPage, readPage } from "./pages.js";
 import type { PendingSteer, Relay, RelayTurn, RunRoster } from "./relay.js";
 import { RunEffects } from "./run-effects.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
-import { decodeText, encodeText } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
 type SubmitResult =

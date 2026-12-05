@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { MAX_HANDOFF_HOPS } from "../../../dist/contracts.js";
-import { resolveBotOrder } from "../../../dist/runtime/mentions.js";
+import { MAX_HANDOFF_HOPS } from "../../../dist/contracts/index.js";
+import { resolveBotOrder } from "../../../dist/contracts/mentions.js";
 import { expectT2Json, finishT2Run, waitForT2Fixture, withT2Service } from "../service.mjs";
 
 const chief = "chief-of-staff";

@@ -1,14 +1,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { httpEndpoints } from "../contracts.js";
-import { openDatabase } from "../db.js";
-import { BotGroups } from "./bots.js";
-import { eventEpoch } from "./events.js";
-import type { Relay } from "./relay.js";
-import { RunService } from "./runs.js";
+import { httpEndpoints } from "../contracts/index.js";
+import { eventEpoch } from "../orchestration/events.js";
+import type { Relay } from "../orchestration/relay.js";
+import { RunService } from "../orchestration/runs.js";
+import { BotGroups } from "../state/bots.js";
+import { openDatabase } from "../state/db.js";
 
-export type { Relay, RelayTurn } from "./relay.js";
+export type { Relay, RelayTurn } from "../orchestration/relay.js";
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
 

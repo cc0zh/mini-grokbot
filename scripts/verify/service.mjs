@@ -4,13 +4,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
-import { eventEpoch } from "../../dist/service/events.js";
+import { eventEpoch } from "../../dist/orchestration/events.js";
 import { closeServer, readEvents } from "./shared.mjs";
 
 export async function withT2Service(verify, { freshConnections = false } = {}) {
   assert.equal(process.env.AI_MODE, "mock", "T2 must use the offline relay fixture");
-  const { createService } = await import("../../dist/service/index.js");
-  const { sseEvents } = await import("../../dist/contracts.js");
+  const { createService } = await import("../../dist/transport/service.js");
+  const { sseEvents } = await import("../../dist/contracts/index.js");
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-t2-"));
   const dbPath = join(dir, "t2.sqlite");
   const token = "local-T2-fixture-credential";

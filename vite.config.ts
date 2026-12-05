@@ -12,13 +12,9 @@ export default defineConfig(({ mode }) => ({
   server: {
     fs: {
       // Do not let Vite's development file server expose the database at the package root.
-      allow: [
-        "src/web",
-        "src/contracts.ts",
-        "src/runtime/mentions.ts",
-        "src/presets.ts",
-        "node_modules",
-      ].map((path) => fileURLToPath(new URL(path, import.meta.url))),
+      allow: ["src/web", "src/contracts", "node_modules"].map((path) =>
+        fileURLToPath(new URL(path, import.meta.url)),
+      ),
     },
     proxy: {
       "/api/": `http://127.0.0.1:${process.env.PORT ?? loadEnv(mode, process.cwd(), "PORT").PORT ?? "3000"}`,

@@ -14,7 +14,7 @@ const root = new URL("../../../", import.meta.url);
 const harness = `
 import { serve } from ${JSON.stringify(import.meta.resolve("@hono/node-server"))};
 import { createRelay } from ${JSON.stringify(new URL("dist/runtime/relay.js", root).href)};
-import { createService } from ${JSON.stringify(new URL("dist/service/index.js", root).href)};
+import { createService } from ${JSON.stringify(new URL("dist/transport/service.js", root).href)};
 const service = createService({
   dbPath: process.env.CASE_DB_PATH,
   accessToken: process.env.CASE_ACCESS_TOKEN,

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { httpEndpoints } from "../../../dist/contracts.js";
+import { httpEndpoints } from "../../../dist/contracts/index.js";
 import { startChild, stopChild } from "../server-process.mjs";
 
 const presetName = "简报团队";

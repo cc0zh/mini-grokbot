@@ -1,6 +1,7 @@
-import type { RunFailure } from "../contracts.js";
-import type { Relay } from "../service/relay.js";
-import { resolveBotOrder } from "./mentions.js";
+import type { RunFailure } from "../contracts/index.js";
+import { resolveBotOrder } from "../contracts/mentions.js";
+import type { ToolGatePolicy } from "../governance/tool-gate.js";
+import type { Relay } from "../orchestration/relay.js";
 import {
   ContextOverflowError,
   createPiTurn,
@@ -9,7 +10,6 @@ import {
   ModelError,
   ModelOutputTruncatedError,
 } from "./pi.js";
-import type { ToolGatePolicy } from "./tool-gate.js";
 
 export async function createRelay({
   env = process.env,

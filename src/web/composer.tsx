@@ -8,7 +8,7 @@
 // use the primary-pointer default without adding settings; mention selection takes priority.
 import { ArrowUp, Check, Plus, Square } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { type Bot, type BotId, botNameKey } from "../contracts.js";
+import { type Bot, type BotId, botNameKey } from "../contracts/index.js";
 import { BotAvatar } from "./bot-avatar.js";
 
 const circle = "flex size-11 shrink-0 items-center justify-center rounded-full sm:size-9";

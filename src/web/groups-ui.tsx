@@ -29,7 +29,7 @@ import {
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
   utf8ByteLength,
-} from "../contracts.js";
+} from "../contracts/index.js";
 import { BotAvatar, botColor, GroupAvatar } from "./bot-avatar.js";
 import "./groups-ui.css";
 

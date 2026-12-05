@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { serve } from "@hono/node-server";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { createService } from "../../../dist/service/index.js";
+import { createService } from "../../../dist/transport/service.js";
 import { expectT2Json } from "../service.mjs";
 import { closeServer, readEvents } from "../shared.mjs";
 

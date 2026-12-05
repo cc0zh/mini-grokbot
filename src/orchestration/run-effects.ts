@@ -1,4 +1,4 @@
-import type { BotId, MemoryWriteResult, PageChange } from "../contracts.js";
+import type { BotId, MemoryWriteResult, PageChange } from "../contracts/index.js";
 
 export interface StagedHandoff {
   botId: BotId;

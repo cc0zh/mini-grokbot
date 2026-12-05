@@ -10,7 +10,7 @@ import {
   DEFAULT_BOT_TOOLS,
   type UpdateBot,
   type UpdateGroup,
-} from "../contracts.js";
+} from "../contracts/index.js";
 
 const now = () => new Date().toISOString();
 

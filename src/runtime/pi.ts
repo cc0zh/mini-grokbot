@@ -20,12 +20,11 @@ import {
   type Page,
   type RunFailure,
   type UserMessage,
-} from "../contracts.js";
-import { SAMPLE_TEXT } from "../presets.js";
+} from "../contracts/index.js";
+import { createToolGate, type ToolGatePolicy, wrapToolsWithGate } from "../governance/tool-gate.js";
 import { modelListSchema, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
-import { createToolGate, type ToolGatePolicy, wrapToolsWithGate } from "./tool-gate.js";
 import { bindTools, type ToolContext, toolProgressPhrase, toolRisk } from "./tools.js";
 
 export type MockScript = (botId: BotId) => readonly FauxResponseStep[];
@@ -143,6 +142,9 @@ function buildBudgetedPrompt(
     historyIncluded: formatted.length - omittedCount,
   };
 }
+
+const SAMPLE_TEXT =
+  "灰度已覆盖首批客户，回滚演练通过、演练结果已留档。客服已拿到排查清单，更新说明只发首批客户。\n联调：周会记 6 月 16 日，排期写 6 月 17 日，负责人未定。";
 
 function offlineReply({ bot, input, memberIds, page }: TurnRequest) {
   if (input.text.endsWith(SAMPLE_TEXT)) {

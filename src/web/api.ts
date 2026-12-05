@@ -5,7 +5,7 @@ import {
   type SteerRun,
   type UpdateBot,
   type UpdateGroup,
-} from "../contracts.js";
+} from "../contracts/index.js";
 import { createClient, RequestError } from "./client.js";
 
 export class ApiError extends RequestError {

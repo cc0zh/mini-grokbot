@@ -12,7 +12,7 @@ import type {
   PageWriteResult,
   RunFailure,
   RunningRun,
-} from "../contracts.js";
+} from "../contracts/index.js";
 
 export interface RelayTurn {
   assertActive(): void;

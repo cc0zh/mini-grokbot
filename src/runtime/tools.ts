@@ -9,8 +9,8 @@ import {
   type PageChange,
   type PageWriteResult,
   pageChangeSchema,
-} from "../contracts.js";
-import type { ToolRisk } from "./tool-gate.js";
+} from "../contracts/index.js";
+import type { ToolRisk } from "../governance/tool-gate.js";
 
 export interface ToolContext {
   writePage(change: PageChange): PageWriteResult;

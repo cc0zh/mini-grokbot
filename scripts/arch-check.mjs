@@ -1,0 +1,414 @@
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SRC_DIR = path.join(ROOT, "src");
+const SNAPSHOT_PATH = path.join(ROOT, "arch.snapshot.json");
+
+// Directory IS the architecture: top-level folder under src/ defines the plane.
+const classifyPlane = (relPath) => relPath.split("/")[1] ?? "unknown";
+
+// Allowed cross-plane VALUE import matrix (same-plane imports are always allowed).
+const ALLOWED_EDGES = {
+  contracts: new Set([]),
+  presets: new Set(["contracts"]),
+  governance: new Set(["contracts"]),
+  runtime: new Set(["contracts", "governance"]),
+  state: new Set(["contracts", "presets"]),
+  orchestration: new Set(["contracts", "state", "presets"]),
+  transport: new Set(["contracts", "state", "orchestration", "runtime", "governance", "presets"]),
+  web: new Set(["contracts"]),
+};
+
+// Zero legacy cross-plane exceptions allowed.
+const LEGACY_EXCEPTIONS = new Set();
+
+function walkTsFiles(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const full = path.join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      walkTsFiles(full, out);
+    } else if (/\.tsx?$/.test(entry) && !entry.endsWith(".d.ts")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");
+
+function resolveImport(fromFile, specifier) {
+  if (!specifier.startsWith(".")) return null;
+  const base = path.resolve(path.dirname(fromFile), specifier);
+  const stripped = base.replace(/\.[cm]?js$/, "");
+  for (const candidate of [
+    base,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    path.join(stripped, "index.ts"),
+    path.join(stripped, "index.tsx"),
+  ]) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return toPosix(candidate);
+    }
+  }
+  return null;
+}
+
+function parseSource(filePath) {
+  const text = readFileSync(filePath, "utf8");
+  const kind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  return { text, sf: ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, kind) };
+}
+
+function collectImports(filePath, sf) {
+  const imports = [];
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const clause = stmt.importClause;
+      const isTypeOnly = Boolean(
+        clause?.isTypeOnly ||
+          (!clause?.name &&
+            clause?.namedBindings &&
+            ts.isNamedImports(clause.namedBindings) &&
+            clause.namedBindings.elements.length > 0 &&
+            clause.namedBindings.elements.every((el) => el.isTypeOnly)),
+      );
+      const target = resolveImport(filePath, stmt.moduleSpecifier.text);
+      if (target) imports.push({ target, isTypeOnly });
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.moduleSpecifier &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
+      const target = resolveImport(filePath, stmt.moduleSpecifier.text);
+      if (target) imports.push({ target, isTypeOnly: Boolean(stmt.isTypeOnly) });
+    }
+  }
+  return imports;
+}
+
+function findCycles(graph) {
+  const visited = new Set();
+  const stack = new Set();
+  const pathStack = [];
+  const cycles = [];
+
+  function dfs(node) {
+    visited.add(node);
+    stack.add(node);
+    pathStack.push(node);
+    for (const next of graph.get(node) ?? []) {
+      if (!visited.has(next)) {
+        dfs(next);
+      } else if (stack.has(next)) {
+        const idx = pathStack.indexOf(next);
+        cycles.push([...pathStack.slice(idx), next].join(" -> "));
+      }
+    }
+    pathStack.pop();
+    stack.delete(node);
+  }
+
+  for (const node of [...graph.keys()].sort()) {
+    if (!visited.has(node)) dfs(node);
+  }
+  return cycles;
+}
+
+function extractContractsMeta(sf) {
+  const enums = {};
+  const endpoints = [];
+  const sseEvents = [];
+
+  const getStringArray = (node) => {
+    if (!node || !ts.isArrayLiteralExpression(node)) return null;
+    const vals = [];
+    for (const el of node.elements) {
+      if (ts.isStringLiteral(el)) vals.push(el.text);
+      else return null;
+    }
+    return vals;
+  };
+
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      const name = decl.name.text;
+      let init = decl.initializer;
+      while (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+
+      if (
+        ts.isCallExpression(init) &&
+        ts.isPropertyAccessExpression(init.expression) &&
+        init.expression.name.text === "enum" &&
+        init.arguments.length === 1
+      ) {
+        const vals = getStringArray(init.arguments[0]);
+        if (vals) enums[name] = vals;
+      }
+
+      if (name === "sseEvents" && ts.isObjectLiteralExpression(init)) {
+        for (const prop of init.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const key = ts.isStringLiteral(prop.name)
+              ? prop.name.text
+              : ts.isIdentifier(prop.name)
+                ? prop.name.text
+                : null;
+            if (key) sseEvents.push(key);
+          }
+        }
+      }
+
+      if (name === "httpEndpoints" && ts.isObjectLiteralExpression(init)) {
+        for (const prop of init.properties) {
+          if (!ts.isPropertyAssignment(prop)) continue;
+          const epName = ts.isIdentifier(prop.name) ? prop.name.text : null;
+          let obj = prop.initializer;
+          while (ts.isAsExpression(obj) || ts.isSatisfiesExpression(obj)) obj = obj.expression;
+          if (!epName || !ts.isObjectLiteralExpression(obj)) continue;
+          let method = "";
+          let routePath = "";
+          for (const field of obj.properties) {
+            if (!ts.isPropertyAssignment(field) || !ts.isIdentifier(field.name)) continue;
+            if (field.name.text === "method" && ts.isStringLiteral(field.initializer)) {
+              method = field.initializer.text;
+            }
+            if (field.name.text === "path" && ts.isStringLiteral(field.initializer)) {
+              routePath = field.initializer.text;
+            }
+          }
+          if (method && routePath) endpoints.push(`${method} ${routePath} (${epName})`);
+        }
+      }
+    }
+  }
+  return { enums, endpoints: endpoints.sort(), sseEvents: sseEvents.sort() };
+}
+
+function extractDbMeta(text) {
+  const versionMatch = /const\s+schemaVersion\s*=\s*(\d+)/.exec(text);
+  const schemaVersion = versionMatch ? Number(versionMatch[1]) : null;
+  const tables = [...text.matchAll(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/g)]
+    .map((m) => m[1])
+    .sort();
+  return { schemaVersion, tables };
+}
+
+function extractToolsMeta(sf) {
+  const tools = [];
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "TOOL_REGISTRY" &&
+      node.initializer &&
+      ts.isCallExpression(node.initializer)
+    ) {
+      const arg = node.initializer.arguments[0];
+      if (arg && ts.isObjectLiteralExpression(arg)) {
+        for (const prop of arg.properties) {
+          if (!ts.isPropertyAssignment(prop)) continue;
+          const toolKey = ts.isIdentifier(prop.name)
+            ? prop.name.text
+            : ts.isStringLiteral(prop.name)
+              ? prop.name.text
+              : null;
+          let entry = prop.initializer;
+          if (ts.isCallExpression(entry) && entry.arguments[0]) entry = entry.arguments[0];
+          while (ts.isSatisfiesExpression(entry) || ts.isAsExpression(entry)) {
+            entry = entry.expression;
+          }
+          let risk = "unknown";
+          if (ts.isObjectLiteralExpression(entry)) {
+            for (const f of entry.properties) {
+              if (
+                ts.isPropertyAssignment(f) &&
+                ts.isIdentifier(f.name) &&
+                f.name.text === "risk" &&
+                ts.isStringLiteral(f.initializer)
+              ) {
+                risk = f.initializer.text;
+              }
+            }
+          }
+          if (toolKey) tools.push(`${toolKey} (${risk})`);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return tools.sort();
+}
+
+function analyze() {
+  const files = walkTsFiles(SRC_DIR).sort();
+  const valueGraph = new Map();
+  const planeCounts = {};
+  const planeEdgesSet = new Set();
+  const violations = [];
+  const activeLegacyDebt = new Set();
+
+  let contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
+  let dbMeta = { schemaVersion: null, tables: [] };
+  let toolsMeta = [];
+
+  for (const abs of files) {
+    const rel = toPosix(abs);
+    const fromPlane = classifyPlane(rel);
+    planeCounts[fromPlane] = (planeCounts[fromPlane] ?? 0) + 1;
+
+    const { text, sf } = parseSource(abs);
+    if (rel === "src/contracts/index.ts") contractsMeta = extractContractsMeta(sf);
+    if (rel === "src/state/db.ts") dbMeta = extractDbMeta(text);
+    if (rel === "src/runtime/tools.ts") toolsMeta = extractToolsMeta(sf);
+
+    const imports = collectImports(abs, sf);
+    const valTargets = [];
+    for (const { target, isTypeOnly } of imports) {
+      if (isTypeOnly) continue;
+      valTargets.push(target);
+      const toPlane = classifyPlane(target);
+      if (fromPlane === toPlane) continue;
+
+      const edgeKey = `${rel} -> ${target}`;
+      const allowed = ALLOWED_EDGES[fromPlane]?.has(toPlane) ?? false;
+      if (!allowed) {
+        if (LEGACY_EXCEPTIONS.has(edgeKey)) {
+          activeLegacyDebt.add(edgeKey);
+        } else {
+          violations.push(`[ARCH] ${rel} (${fromPlane}) -> ${target} (${toPlane}) forbidden`);
+        }
+      } else {
+        planeEdgesSet.add(`${fromPlane} -> ${toPlane}`);
+      }
+    }
+    valueGraph.set(rel, valTargets);
+  }
+
+  for (const cycle of findCycles(valueGraph)) {
+    violations.push(`[CYCLE] ${cycle}`);
+  }
+
+  const planes = Object.fromEntries(
+    Object.entries(planeCounts).sort(([a], [b]) => a.localeCompare(b)),
+  );
+  const snapshot = {
+    planes,
+    planeEdges: [...planeEdgesSet].sort(),
+    legacyDebt: [...activeLegacyDebt].sort(),
+    schemaVersion: dbMeta.schemaVersion,
+    tables: dbMeta.tables,
+    tools: toolsMeta,
+    endpoints: contractsMeta.endpoints,
+    sseEvents: contractsMeta.sseEvents,
+    enums: Object.fromEntries(
+      Object.entries(contractsMeta.enums).sort(([a], [b]) => a.localeCompare(b)),
+    ),
+  };
+
+  return { violations, snapshot };
+}
+
+function diffArrays(label, prev = [], next = []) {
+  const lines = [];
+  const prevSet = new Set(prev);
+  const nextSet = new Set(next);
+  for (const item of next) if (!prevSet.has(item)) lines.push(`  + ${label}: ${item}`);
+  for (const item of prev) if (!nextSet.has(item)) lines.push(`  - ${label}: ${item}`);
+  return lines;
+}
+
+function diffSnapshots(prev, next) {
+  const lines = [];
+  if (prev.schemaVersion !== next.schemaVersion) {
+    lines.push(`  ~ schemaVersion: ${prev.schemaVersion} -> ${next.schemaVersion}`);
+  }
+  lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
+  lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
+  lines.push(...diffArrays("table", prev.tables, next.tables));
+  lines.push(...diffArrays("tool", prev.tools, next.tools));
+  lines.push(...diffArrays("endpoint", prev.endpoints, next.endpoints));
+  lines.push(...diffArrays("sse", prev.sseEvents, next.sseEvents));
+
+  const enumKeys = new Set([...Object.keys(prev.enums ?? {}), ...Object.keys(next.enums ?? {})]);
+  for (const key of [...enumKeys].sort()) {
+    const a = JSON.stringify(prev.enums?.[key] ?? null);
+    const b = JSON.stringify(next.enums?.[key] ?? null);
+    if (a !== b) lines.push(`  ~ enum ${key}: ${a} -> ${b}`);
+  }
+  return lines;
+}
+
+function renderShow(snapshot) {
+  console.log("=== Live Architecture (Derived Directly From Code) ===\n");
+  console.log("```mermaid");
+  console.log("flowchart LR");
+  for (const [plane, count] of Object.entries(snapshot.planes)) {
+    console.log(`  ${plane}["${plane} (${count} files)"]`);
+  }
+  for (const edge of snapshot.planeEdges) {
+    const [from, to] = edge.split(" -> ");
+    console.log(`  ${from} --> ${to}`);
+  }
+  console.log("```\n");
+  console.log(
+    `Schema v${snapshot.schemaVersion} Tables (${snapshot.tables.length}): ${snapshot.tables.join(", ")}`,
+  );
+  console.log(`Tools (${snapshot.tools.length}): ${snapshot.tools.join(", ")}`);
+  console.log(`SSE Events (${snapshot.sseEvents.length}): ${snapshot.sseEvents.join(", ")}`);
+  console.log(`HTTP Endpoints (${snapshot.endpoints.length}):`);
+  for (const ep of snapshot.endpoints) console.log(`  - ${ep}`);
+  if (snapshot.legacyDebt.length) {
+    console.log(`\nTracked Legacy Cross-Plane Debt (${snapshot.legacyDebt.length}):`);
+    for (const d of snapshot.legacyDebt) console.log(`  - ${d}`);
+  }
+}
+
+const args = new Set(process.argv.slice(2));
+const { violations, snapshot } = analyze();
+
+if (args.has("--show")) {
+  renderShow(snapshot);
+  process.exit(0);
+}
+
+if (violations.length > 0) {
+  console.error("🔴 RED — Architecture boundary violation:");
+  for (const v of violations) console.error(`  ❌ ${v}`);
+  process.exit(1);
+}
+
+if (args.has("--accept")) {
+  writeFileSync(SNAPSHOT_PATH, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+  console.log(
+    `🟢 ACCEPTED — Updated arch.snapshot.json (${Object.keys(snapshot.planes).length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints)`,
+  );
+  process.exit(0);
+}
+
+if (!existsSync(SNAPSHOT_PATH)) {
+  console.log(
+    "🟡 YELLOW — No arch.snapshot.json baseline found. Run `pnpm arch:accept` to lock current code as baseline.",
+  );
+  process.exit(2);
+}
+
+const prev = JSON.parse(readFileSync(SNAPSHOT_PATH, "utf8"));
+const diffs = diffSnapshots(prev, snapshot);
+if (diffs.length > 0) {
+  console.log("🟡 YELLOW — Architecture evolved (boundaries clean, snapshot changed):");
+  for (const line of diffs) console.log(line);
+  console.log("\nRun `pnpm arch:accept` if this evolution is intentional.");
+  process.exit(2);
+}
+
+console.log(
+  `🟢 GREEN — Arch OK · ${Object.keys(snapshot.planes).length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · 0 violations`,
+);

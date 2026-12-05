@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { createRelay } from "../../../dist/runtime/relay.js";
-import { createService } from "../../../dist/service/index.js";
+import { createService } from "../../../dist/transport/service.js";
 import { applyEvent, createClient, readEvents } from "../../../dist/web/client.js";
 import { closeServer } from "../shared.mjs";
 
