@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { MAX_HANDOFF_HOPS } from "../../../dist/contracts/index.js";
 import { ThreadEvents } from "../../../dist/orchestration/events.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
 import { createApi } from "../../../dist/web/api.js";
@@ -33,74 +32,41 @@ async function waitUntil(check, message, timeoutMs = 8_000) {
 }
 
 export default async function verifySteerAndHopCap() {
-  // 1. Max-hop chain (hop=0..MAX_HANDOFF_HOPS) started without @ + write_page at final hop + hop_limit_reached.
+  // 1. No-@ autostart selects first group member, writes Page, and completes with nextRun=null.
   await withT2Service(async (api) => {
-    let seenFinalHopResult;
-    const hopTurns = [];
-    let ringBots = [analyst, chief];
     const relay = await createRelay({
-      mockScript(botId) {
-        const hop = hopTurns.length;
-        hopTurns.push({ hop, botId });
-        const peer = ringBots[(ringBots.indexOf(botId) + 1) % ringBots.length];
-        if (hop < MAX_HANDOFF_HOPS) {
-          return [
-            fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: peer })),
-            fauxAssistantMessage(`第 ${hop} 跳交接给 ${peer}`),
-          ];
-        }
+      mockScript() {
         return [
-          fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: peer })),
-          ({ messages }) => {
-            const toolResult = messages.findLast((msg) => msg.role === "toolResult");
-            seenFinalHopResult = messageText(toolResult);
-            return fauxAssistantMessage(
-              fauxToolCall("write_page", {
-                change: { operation: "create", blocks: [`第 ${MAX_HANDOFF_HOPS} 跳落盘简报`] },
-              }),
-            );
-          },
-          fauxAssistantMessage(`已达 ${MAX_HANDOFF_HOPS} 跳上限，就地写入 Page 并收尾。`),
+          fauxAssistantMessage(
+            fauxToolCall("write_page", {
+              change: { operation: "create", blocks: ["单轮自动起链落盘简报"] },
+            }),
+          ),
+          fauxAssistantMessage("已完成单轮整理并写入 Page。"),
         ];
       },
     });
     await api.startRelay(relay);
-    const extra1 = await expectT2Json(
-      await api.request(
-        "/api/v1/bots",
-        json("POST", { name: "复核", color: "green", instructions: "" }),
-      ),
-      201,
-    );
-    const extra2 = await expectT2Json(
-      await api.request(
-        "/api/v1/bots",
-        json("POST", { name: "终审", color: "orange", instructions: "" }),
-      ),
-      201,
-    );
-    ringBots = [analyst, chief, extra1.id, extra2.id];
-    // Reorder so briefing-analyst is first, then start with plain text (no @).
     await expectT2Json(
-      await api.request("/api/v1/groups/default", json("PATCH", { botIds: ringBots })),
+      await api.request("/api/v1/groups/default", json("PATCH", { botIds: [analyst, chief] })),
       200,
     );
     const before = await api.snapshot();
     const stream = await api.openEvents(before.eventCursor);
     const { run: root } = await expectT2Json(
-      await api.submit({ submissionId: "hop-cap-autostart", text: "无需点名直接起链到最大跳数" }),
+      await api.submit({ submissionId: "autostart-single", text: "无需点名直接起链" }),
       202,
     );
     assert.deepEqual(root.botIds, [analyst], "no-@ starts with group's first member");
     assert.equal(root.hop, 0);
 
-    const completed = [];
+    let terminal;
     try {
       for (;;) {
         const frame = await stream.next();
         assert.notEqual(frame.event, "run.failed");
         if (frame.event === "run.completed") {
-          completed.push(frame.data);
+          terminal = frame.data;
           if (frame.data.nextRun === null) break;
         }
       }
@@ -108,32 +74,13 @@ export default async function verifySteerAndHopCap() {
       await stream.close();
     }
 
-    const expectedRuns = MAX_HANDOFF_HOPS + 1;
-    assert.equal(completed.length, expectedRuns, "hop=0..MAX_HANDOFF_HOPS produces expected Runs");
-    assert.deepEqual(
-      completed.map(({ run }) => run.hop),
-      Array.from({ length: expectedRuns }, (_, hop) => hop),
-    );
-    assert(seenFinalHopResult?.includes("hop_limit_reached"), "final hop sees hop_limit_reached");
+    assert.equal(terminal?.nextRun, null);
     const after = await api.snapshot();
-    assert.equal(after.latestRun.hop, MAX_HANDOFF_HOPS);
+    assert.equal(after.latestRun.hop, 0);
     assert.equal(after.latestRun.status, "completed");
-    assert.equal(after.page?.blocks[0]?.text, `第 ${MAX_HANDOFF_HOPS} 跳落盘简报`);
-    assert.equal(after.page?.updatedByRunId, completed[MAX_HANDOFF_HOPS].run.id);
-
-    const db = new DatabaseSync(api.dbPath, { readOnly: true });
-    try {
-      const count = db
-        .prepare("SELECT COUNT(*) AS count FROM runs WHERE handoff_chain_id = ?")
-        .get(root.id).count;
-      assert.equal(count, expectedRuns);
-      assert.equal(db.prepare("PRAGMA foreign_key_check").get(), undefined);
-    } finally {
-      db.close();
-    }
-    console.log(
-      `steer-hop-cap [1/4]: no-@ autostart + ${expectedRuns} Runs (hop=0..${MAX_HANDOFF_HOPS}) + final-hop write_page`,
-    );
+    assert.equal(after.page?.blocks[0]?.text, "单轮自动起链落盘简报");
+    assert.equal(after.page?.updatedByRunId, root.id);
+    console.log("steer-hop-cap [1/4]: no-@ autostart + single-turn write_page + nextRun=null");
   });
 
   // 2. Steer at tool boundary (escapePromptData + Pi Agent.steer) + idempotency + 409 checks.
@@ -301,66 +248,45 @@ export default async function verifySteerAndHopCap() {
     console.log("steer-hop-cap [2/4]: tool-boundary steer + escapePromptData + idempotency + 409");
   });
 
-  // 3. Handoff-gap pendingSteers injection into next hop + non-root runId resolution.
+  // 3. PendingSteers delivery on startup when steer arrives before execute() starts.
   await withT2Service(async (api) => {
-    let hop1SeenMessages;
-    const hop1Entered = Promise.withResolvers();
-    const releaseHop1 = Promise.withResolvers();
-    await api.startRelay(
-      await createRelay({
-        mockScript(botId) {
-          if (botId === chief) {
-            return [
-              fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: analyst })),
-              fauxAssistantMessage("交给简报整理。"),
-            ];
-          }
-          return [
-            ({ messages }) => {
-              hop1SeenMessages = messages.map((msg) => ({
-                role: msg.role,
-                text: messageText(msg),
-              }));
-              return fauxAssistantMessage(
-                fauxToolCall("write_page", {
-                  change: { operation: "create", blocks: ["交棒空窗插话已处理"] },
-                }),
-              );
-            },
-            async () => {
-              hop1Entered.resolve();
-              await releaseHop1.promise;
-              return fauxAssistantMessage("已按交棒空窗插话处理。");
-            },
-            ({ messages }) => {
-              const hasHop1Steer = messages.some(
-                (msg) =>
-                  msg.role === "user" && messageText(msg) === "<steer>按当前跳 ID 追加</steer>",
-              );
-              assert(hasHop1Steer, "hop 1 receives mid-hop steer by non-root runId");
-              return fauxAssistantMessage("已按交棒空窗插话及跳内插话完成。");
-            },
-          ];
-        },
-      }),
-    );
+    const seenMessages = [];
+    const baseRelay = await createRelay({
+      mockScript() {
+        return [
+          ({ messages }) => {
+            seenMessages.push(...messages);
+            return fauxAssistantMessage(
+              fauxToolCall("write_page", {
+                change: { operation: "create", blocks: ["挂起插话首步"] },
+              }),
+            );
+          },
+          ({ messages }) => {
+            seenMessages.push(...messages);
+            return fauxAssistantMessage("已接收待投递插话并完成。");
+          },
+        ];
+      },
+    });
+    await api.startRelay(baseRelay);
 
     const originalPublish = ThreadEvents.prototype.publish;
     const originalSetImmediate = globalThis.setImmediate;
-    let holdNextLaunch = false;
+    let holdLaunch = false;
     let heldLaunchCallback;
-    const nextLaunchHeld = Promise.withResolvers();
+    const launchHeld = Promise.withResolvers();
     ThreadEvents.prototype.publish = function (threadId, frame) {
-      if (frame.event === "run.completed" && frame.data.run.hop === 0 && frame.data.nextRun) {
-        holdNextLaunch = true;
+      if (frame.event === "run.accepted") {
+        holdLaunch = true;
       }
       return originalPublish.call(this, threadId, frame);
     };
     globalThis.setImmediate = (fn, ...args) => {
-      if (holdNextLaunch) {
-        holdNextLaunch = false;
+      if (holdLaunch) {
+        holdLaunch = false;
         heldLaunchCallback = () => fn(...args);
-        nextLaunchHeld.resolve();
+        launchHeld.resolve();
         return { unref() {} };
       }
       return originalSetImmediate(fn, ...args);
@@ -368,39 +294,21 @@ export default async function verifySteerAndHopCap() {
 
     const before = await api.snapshot();
     const stream = await api.openEvents(before.eventCursor);
-    let root;
     try {
-      ({ run: root } = await expectT2Json(
-        await api.submit({ submissionId: "gap-root", text: "无艾特起链测试空窗插话" }),
+      const { run: root } = await expectT2Json(
+        await api.submit({ submissionId: "gap-root", text: "测试挂起插话投递" }),
         202,
-      ));
-      await waitForT2Fixture(nextLaunchHeld.promise, AbortSignal.timeout(8_000));
-      // Restore setImmediate before running HTTP steer so hop 1 hasn't started execute() yet.
-      globalThis.setImmediate = originalSetImmediate;
-
-      const gapSteer = await expectT2Json(
-        await api.request(
-          `/api/v1/threads/default/runs/${root.id}/steer`,
-          json("POST", { submissionId: "gap-steer", text: "交棒空窗插话：<待定>" }),
-        ),
-        200,
       );
-      assert.equal(gapSteer.run.hop, 1, "steer during gap resolves to hop 1 active run");
-      heldLaunchCallback();
-
-      await waitForT2Fixture(hop1Entered.promise, AbortSignal.timeout(8_000));
-      const midHop1 = await api.snapshot();
-      assert.equal(midHop1.latestRun.hop, 1);
-      // Also verify steering by the non-root hop-1 runId works.
+      await waitForT2Fixture(launchHeld.promise, AbortSignal.timeout(8_000));
+      globalThis.setImmediate = originalSetImmediate;
       await expectT2Json(
         await api.request(
-          `/api/v1/threads/default/runs/${midHop1.latestRun.id}/steer`,
-          json("POST", { submissionId: "hop1-id-steer", text: "按当前跳 ID 追加" }),
+          `/api/v1/threads/default/runs/${root.id}/steer`,
+          json("POST", { submissionId: "gap-steer", text: "启动前挂起插话：<待定>" }),
         ),
         200,
       );
-      releaseHop1.resolve();
-
+      heldLaunchCallback();
       for (;;) {
         const frame = await stream.next();
         if (frame.event === "run.completed" && frame.data.nextRun === null) break;
@@ -412,19 +320,13 @@ export default async function verifySteerAndHopCap() {
     }
 
     assert(
-      hop1SeenMessages?.some(
-        ({ role, text }) => role === "user" && text === "<steer>交棒空窗插话：&lt;待定&gt;</steer>",
+      seenMessages.some(
+        (msg) =>
+          msg.role === "user" && messageText(msg) === "<steer>启动前挂起插话：&lt;待定&gt;</steer>",
       ),
-      `hop 1 must receive pendingSteers via Agent.steer; got ${JSON.stringify(hop1SeenMessages)}`,
+      `turn must receive queued steer via Agent.steer; got ${JSON.stringify(seenMessages)}`,
     );
-    const historyBlock = hop1SeenMessages?.find(
-      ({ role, text }) => role === "user" && text.includes("<history>"),
-    )?.text;
-    assert(
-      !historyBlock?.includes("交棒空窗插话"),
-      "pendingSteers excluded from hop 1 <history> to avoid duplicate injection",
-    );
-    console.log("steer-hop-cap [3/4]: handoff-gap pendingSteers + non-root runId steer");
+    console.log("steer-hop-cap [3/4]: queued steer delivery verified");
   });
 
   // 4. Default AI_MODE=mock (no mockScript) + dual-workbench sync + 409 draft preservation.

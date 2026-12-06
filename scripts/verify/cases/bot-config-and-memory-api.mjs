@@ -48,12 +48,12 @@ export default async function verifyBotConfigAndMemoryApi() {
           color: "green",
           roleSummary: "只审阅与交棒，不直接修改文档",
           instructions: "只做审阅。",
-          allowedTools: ["handoff_to_bot"],
+          allowedTools: ["write_memory"],
         }),
       ),
       201,
     );
-    assert.deepEqual(reviewer.allowedTools, ["handoff_to_bot"]);
+    assert.deepEqual(reviewer.allowedTools, ["write_memory"]);
 
     const group = await expectT2Json(
       await api.request(
@@ -103,7 +103,7 @@ export default async function verifyBotConfigAndMemoryApi() {
       if (snap.latestRun?.id === run1.id && snap.latestRun.status !== "running") break;
       await new Promise((r) => setTimeout(r, 25));
     }
-    assert.deepEqual(advertised[0], ["handoff_to_bot"]);
+    assert.deepEqual(advertised[0], ["write_memory"]);
     assert(seenPrompts[0].includes("<memory>人工写入偏好：先给结论再给依据。</memory>"));
     const after1 = await expectT2Json(await api.request(`/api/v1/threads/${group.id}`), 200);
     assert.equal(after1.page, null, "restricted bot must not commit Page");
@@ -112,11 +112,11 @@ export default async function verifyBotConfigAndMemoryApi() {
     const updated = await expectT2Json(
       await api.request(
         `/api/v1/bots/${reviewer.id}`,
-        json("PATCH", { allowedTools: ["write_page", "handoff_to_bot"] }),
+        json("PATCH", { allowedTools: ["write_page", "write_memory"] }),
       ),
       200,
     );
-    assert.deepEqual(updated.allowedTools, ["write_page", "handoff_to_bot"]);
+    assert.deepEqual(updated.allowedTools, ["write_page", "write_memory"]);
 
     const memCleared = await expectT2Json(
       await api.request(`/api/v1/bots/${reviewer.id}/memory`, json("PUT", { content: "" })),
@@ -137,7 +137,7 @@ export default async function verifyBotConfigAndMemoryApi() {
       if (snap.latestRun?.id === run2.id && snap.latestRun.status !== "running") break;
       await new Promise((r) => setTimeout(r, 25));
     }
-    assert.deepEqual(advertised[1], ["write_page", "handoff_to_bot"]);
+    assert.deepEqual(advertised[1], ["write_page", "write_memory"]);
     assert(!seenPrompts[1].includes("<memory>"), "cleared memory must not be injected");
     const after2 = await expectT2Json(await api.request(`/api/v1/threads/${group.id}`), 200);
     assert.deepEqual(
@@ -153,7 +153,7 @@ export default async function verifyBotConfigAndMemoryApi() {
       202,
     );
     await finishT2Run(api, s0.eventCursor, presetRun.id);
-    assert.deepEqual(advertised[2], ["write_memory", "handoff_to_bot"]);
+    assert.deepEqual(advertised[2], ["write_memory"]);
   });
 
   // 4) In-flight Run blocks concurrent PUT /api/v1/bots/:botId/memory with 409 bot_busy

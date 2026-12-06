@@ -40,7 +40,7 @@ export default async function verifyCustomBot() {
     assert.deepEqual(bot, {
       id: bot.id,
       roleSummary: "",
-      allowedTools: ["write_page", "write_memory", "handoff_to_bot"],
+      allowedTools: ["write_page", "write_memory"],
       ...botInput,
     });
 
