@@ -2,12 +2,12 @@
   "planes": {
     "contracts": 2,
     "governance": 2,
-    "orchestration": 6,
+    "orchestration": 8,
     "presets": 1,
-    "runtime": 6,
+    "runtime": 8,
     "state": 5,
     "transport": 2,
-    "web": 16
+    "web": 18
   },
   "planeEdges": [
     "governance -> contracts",
@@ -19,6 +19,7 @@
     "state -> contracts",
     "state -> presets",
     "transport -> contracts",
+    "transport -> governance",
     "transport -> orchestration",
     "transport -> runtime",
     "transport -> state",
@@ -59,12 +60,21 @@
   "endpoints": [
     "DELETE /api/v1/bots/:botId (deleteBot)",
     "GET /api/v1/bots/:botId/memory (getBotMemory)",
+    "GET /api/v1/desk (deskSnapshot)",
+    "GET /api/v1/desk/events (deskEvents)",
+    "GET /api/v1/desk/pages/:pageId (deskGetPage)",
+    "GET /api/v1/desk/sessions/:threadId (deskSession)",
     "GET /api/v1/threads/:threadId (thread)",
     "GET /api/v1/threads/:threadId/events (events)",
     "GET /api/v1/workspace (workspace)",
     "PATCH /api/v1/bots/:botId (updateBot)",
     "PATCH /api/v1/groups/:groupId (updateGroup)",
     "POST /api/v1/bots (createBot)",
+    "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
+    "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
+    "POST /api/v1/desk/topics (createTopic)",
+    "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
+    "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)",
     "POST /api/v1/groups (createGroup)",
     "POST /api/v1/threads/:threadId/runs (submitRun)",
     "POST /api/v1/threads/:threadId/runs/:runId/cancel (cancelRun)",
@@ -109,6 +119,19 @@
       "topic_memory",
       "web_search_fetch",
       "topic_page_rw"
+    ],
+    "deskResolveAttentionDecisionSchema": [
+      "approve",
+      "cancel",
+      "resolve",
+      "dismiss"
+    ],
+    "deskUpdateReasonSchema": [
+      "topic_created",
+      "message_committed",
+      "attention_updated",
+      "worker_updated",
+      "page_updated"
     ],
     "mentionErrorSchema": [
       "missing_mention",

@@ -17,12 +17,12 @@ import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 
 export interface ToolContext {
-  writePage(change: PageChange): PageWriteResult;
-  readPage?(): unknown;
+  writePage(change: PageChange, target?: { topicId?: string; pageId?: string }): PageWriteResult;
+  readPage?(args?: { topicId?: string; pageId?: string }): unknown;
   writeMemory?(content: string): MemoryWriteResult;
-  readTopicMemory?(topicId: string): unknown;
-  webSearch?(query: string): unknown;
-  webFetch?(url: string): unknown;
+  readTopicMemory?(topicId: string, query?: string): unknown;
+  webSearch?(query: string): Promise<unknown> | unknown;
+  webFetch?(url: string): Promise<unknown> | unknown;
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
@@ -52,10 +52,20 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
   execute(context: AnyToolContext, args: unknown): ReturnType<AgentTool["execute"]>;
 };
 
-const pageToolArgs = z.strictObject({ change: pageChangeSchema });
-const readPageToolArgs = z.strictObject({ topicId: z.string().min(1).optional() });
+const pageToolArgs = z.strictObject({
+  change: pageChangeSchema,
+  topicId: z.string().min(1).optional(),
+  pageId: z.string().min(1).optional(),
+});
+const readPageToolArgs = z.strictObject({
+  topicId: z.string().min(1).optional(),
+  pageId: z.string().min(1).optional(),
+});
 const memoryToolArgs = z.strictObject({ content: z.string() });
-const topicMemoryToolArgs = z.strictObject({ topicId: z.string().min(1) });
+const topicMemoryToolArgs = z.strictObject({
+  topicId: z.string().min(1),
+  query: z.string().min(1).optional(),
+});
 const webSearchToolArgs = z.strictObject({ query: z.string().min(1) });
 const webFetchToolArgs = z.strictObject({ url: z.string().min(1) });
 const dispatchWorkerArgs = z.strictObject({
@@ -208,8 +218,12 @@ const TOOL_REGISTRY = Object.freeze({
     parameters: z.toJSONSchema(pageToolArgs, { io: "input" }),
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("write_page");
-      const { change } = pageToolArgs.parse(args);
-      const result = context.writePage(change);
+      const { change, topicId, pageId } = pageToolArgs.parse(args);
+      const target =
+        topicId || pageId
+          ? { ...(topicId ? { topicId } : {}), ...(pageId ? { pageId } : {}) }
+          : undefined;
+      const result = context.writePage(change, target);
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
         details: result,
@@ -226,12 +240,16 @@ const TOOL_REGISTRY = Object.freeze({
     parameters: z.toJSONSchema(readPageToolArgs, { io: "input" }),
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("read_page");
-      readPageToolArgs.parse(args);
-      const result = context.readPage ? context.readPage() : null;
+      const { topicId, pageId } = readPageToolArgs.parse(args);
+      const target =
+        topicId || pageId
+          ? { ...(topicId ? { topicId } : {}), ...(pageId ? { pageId } : {}) }
+          : undefined;
+      const result = context.readPage ? context.readPage(target) : null;
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
         details: result,
-        isError: false,
+        isError: (result as { ok?: boolean } | null)?.ok === false,
       };
     },
   } satisfies ToolDefinition),
@@ -271,9 +289,9 @@ const TOOL_REGISTRY = Object.freeze({
     },
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("read_topic_memory");
-      const { topicId } = topicMemoryToolArgs.parse(args);
+      const { topicId, query } = topicMemoryToolArgs.parse(args);
       const result = context.readTopicMemory
-        ? context.readTopicMemory(topicId)
+        ? context.readTopicMemory(topicId, query)
         : { ok: false, code: "unavailable" };
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
@@ -287,7 +305,7 @@ const TOOL_REGISTRY = Object.freeze({
     label: "联网搜索",
     risk: "read",
     progressPhrase: "正在联网搜索",
-    description: "V1 主题联网搜索契约占位（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
+    description: "V1 主题联网搜索（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
     parameters: z.toJSONSchema(webSearchToolArgs, { io: "input" }),
     prepareArguments(args: unknown) {
       return webSearchToolArgs.parse(args);
@@ -296,7 +314,7 @@ const TOOL_REGISTRY = Object.freeze({
       await context.beforeToolExecution?.("web_search");
       const { query } = webSearchToolArgs.parse(args);
       const result = context.webSearch
-        ? context.webSearch(query)
+        ? await context.webSearch(query)
         : { ok: false, code: "web_search_not_configured" };
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
@@ -310,7 +328,7 @@ const TOOL_REGISTRY = Object.freeze({
     label: "读取网页",
     risk: "read",
     progressPhrase: "正在读取网页",
-    description: "V1 主题网页读取契约占位（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
+    description: "V1 主题网页读取（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
     parameters: z.toJSONSchema(webFetchToolArgs, { io: "input" }),
     prepareArguments(args: unknown) {
       return webFetchToolArgs.parse(args);
@@ -319,7 +337,7 @@ const TOOL_REGISTRY = Object.freeze({
       await context.beforeToolExecution?.("web_fetch");
       const { url } = webFetchToolArgs.parse(args);
       const result = context.webFetch
-        ? context.webFetch(url)
+        ? await context.webFetch(url)
         : { ok: false, code: "web_fetch_not_configured" };
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],

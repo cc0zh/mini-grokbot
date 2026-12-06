@@ -21,7 +21,9 @@
     "preview": "vite preview",
     "pretest": "pnpm run build",
     "test": "node scripts/verify-bot-team.mjs",
-    "verify:p0": "node scripts/verify-p0.mjs"
+    "verify:p0": "node scripts/verify-p0.mjs",
+    "verify:p1": "node scripts/verify-p1.mjs",
+    "dev:demo": "node scripts/dev-demo.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",
@@ -42,6 +44,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6",
+    "playwright-core": "^1.65.2",
     "tailwindcss": "^4",
     "typescript": "5.9.3",
     "vite": "^8"
