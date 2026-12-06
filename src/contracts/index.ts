@@ -101,23 +101,12 @@ const botFields = {
   allowedTools: botAllowedToolsSchema,
 };
 export const botSchema = z.strictObject({ id: botIdSchema, ...botFields });
-export const threadBotSchema = botSchema.extend({ removed: z.literal(true).optional() });
-export const botMemoryResponseSchema = z.strictObject({
-  botId: botIdSchema,
-  content: botMemorySchema,
-  updatedAt: timestamp.nullable(),
-});
 const memberIdsSchema = z
   .array(botIdSchema)
   .max(MAX_BOTS)
   .refine((ids) => new Set(ids).size === ids.length);
 export const botOrderSchema = memberIdsSchema.min(1);
 
-const groupFields = { name: nonblankText, botIds: botOrderSchema };
-// Soft deletion can leave an existing group without any available members.
-export const groupSchema = z.strictObject({ id, name: groupFields.name, botIds: memberIdsSchema });
-
-export const threadSchema = z.strictObject({ id, createdAt: timestamp });
 const messageFields = { id, text: nonblankText, createdAt: timestamp };
 export const userMessageSchema = z.strictObject({ ...messageFields, author: z.literal("user") });
 export const botMessageSchema = z.strictObject({
@@ -332,33 +321,6 @@ export const memoryWriteResultSchema = z.discriminatedUnion("accepted", [
   }),
 ]);
 
-export const workspaceSchema = z.strictObject({
-  bots: z.array(botSchema),
-  groups: z.array(groupSchema),
-});
-export const threadSnapshotSchema = z.strictObject({
-  thread: threadSchema,
-  name: groupFields.name,
-  memberIds: memberIdsSchema,
-  bots: z.array(threadBotSchema),
-  messages: z.array(messageSchema),
-  // The latest Run, including a failed Run so retry remains available after refresh.
-  latestRun: runSchema.nullable(),
-  page: pageSchema.nullable(),
-  // Snapshot (including current drafts) and cursor come from the same DB view.
-  eventCursor: cursor,
-  eventEpoch: id,
-  drafts: z.array(z.strictObject({ runId: id, botId: botIdSchema, text: z.string() })),
-});
-
-export const submitRunSchema = z.union([
-  z.strictObject({ submissionId: id, text: nonblankText }),
-  z.strictObject({ submissionId: id, retryRunId: id }),
-]);
-export const submittedRunSchema = z.strictObject({ run: runSchema, input: userMessageSchema });
-export const steerRunSchema = z.strictObject({ submissionId: id, text: nonblankText });
-export const steeredRunSchema = z.strictObject({ run: runSchema, message: userMessageSchema });
-
 export const deskPageSummarySchema = z.strictObject({
   id,
   topicId: id,
@@ -541,40 +503,6 @@ export const deskSseEvents = {
   }),
 } as const;
 
-// Each named event uses JSON data and a positive decimal SSE id, monotonic within its thread.
-// A reconnect replays events with ids strictly greater than Last-Event-ID; keepalives are comments.
-export const sseEvents = {
-  "run.accepted": z.strictObject({ run: runningRunSchema, input: userMessageSchema }),
-  "run.bot_started": z.strictObject({ runId: id, botId: botIdSchema }),
-  "run.tool_started": z.strictObject({
-    runId: id,
-    botId: botIdSchema,
-    toolName: id,
-    phrase: z.string().min(1),
-  }),
-  "run.tool_finished": z.strictObject({
-    runId: id,
-    botId: botIdSchema,
-    toolName: id,
-    durationMs: z.number().int().nonnegative(),
-    success: z.boolean(),
-  }),
-  "run.text_delta": z.strictObject({ runId: id, botId: botIdSchema, text: z.string().min(1) }),
-  "message.committed": messageSchema,
-  // A changed page is only published with the successfully committed Run, otherwise null.
-  "run.completed": z.strictObject({
-    run: completedRunSchema,
-    page: pageSchema.nullable(),
-    nextRun: runningRunSchema.nullable(),
-  }),
-  "run.failed": failedRunSchema,
-} as const;
-
-export const mentionErrorSchema = z.enum([
-  "missing_mention",
-  "unknown_mention",
-  "multiple_mentions",
-]);
 const apiError = <const Codes extends readonly string[]>(...codes: Codes) =>
   z.strictObject({ error: z.strictObject({ code: z.enum(codes) }) });
 const commonErrors = {
@@ -584,182 +512,9 @@ const commonErrors = {
 const threadErrors = { ...commonErrors, 404: apiError("thread_not_found") };
 const privateHeaders = z.object({ authorization: z.string().regex(/^Bearer \S+$/i) });
 const threadParams = z.strictObject({ threadId: id });
-const botParams = z.strictObject({ botId: botIdSchema });
-const groupParams = z.strictObject({ groupId: id });
-const botNotFound = { 404: apiError("bot_not_found") };
-const groupNotFound = { 404: apiError("group_not_found") };
 const mutationErrors = { 400: apiError("invalid_request"), ...commonErrors };
 
 export const httpEndpoints = {
-  workspace: {
-    method: "GET",
-    path: "/api/v1/workspace",
-    request: { headers: privateHeaders, params: null, body: null },
-    json: { 200: workspaceSchema, ...commonErrors },
-  },
-  createBot: {
-    method: "POST",
-    path: "/api/v1/bots",
-    request: {
-      headers: privateHeaders,
-      params: null,
-      body: z.strictObject({
-        ...botFields,
-        roleSummary: botRoleSummarySchema.optional().default(""),
-        allowedTools: botAllowedToolsSchema.optional().default([...DEFAULT_BOT_TOOLS]),
-      }),
-    },
-    json: { 201: botSchema, ...mutationErrors, 409: apiError("bot_name_taken") },
-  },
-  getBotMemory: {
-    method: "GET",
-    path: "/api/v1/bots/:botId/memory",
-    request: { headers: privateHeaders, params: botParams, body: null },
-    json: { 200: botMemoryResponseSchema, ...commonErrors, ...botNotFound },
-  },
-  updateBotMemory: {
-    method: "PUT",
-    path: "/api/v1/bots/:botId/memory",
-    request: {
-      headers: privateHeaders,
-      params: botParams,
-      body: z.strictObject({ content: botMemorySchema }),
-    },
-    json: {
-      200: botMemoryResponseSchema,
-      ...mutationErrors,
-      ...botNotFound,
-      409: apiError("bot_busy"),
-    },
-  },
-  updateBot: {
-    method: "PATCH",
-    path: "/api/v1/bots/:botId",
-    request: {
-      headers: privateHeaders,
-      params: botParams,
-      body: z
-        .strictObject(botFields)
-        .partial()
-        .refine((data) => Object.keys(data).length > 0),
-    },
-    json: {
-      200: botSchema,
-      ...mutationErrors,
-      ...botNotFound,
-      409: apiError("bot_name_taken"),
-    },
-  },
-  deleteBot: {
-    method: "DELETE",
-    path: "/api/v1/bots/:botId",
-    request: { headers: privateHeaders, params: botParams, body: null },
-    json: {
-      200: z.strictObject({ id: botIdSchema }),
-      ...commonErrors,
-      ...botNotFound,
-      409: apiError("bot_busy"),
-    },
-  },
-  createGroup: {
-    method: "POST",
-    path: "/api/v1/groups",
-    request: { headers: privateHeaders, params: null, body: z.strictObject(groupFields) },
-    json: { 201: groupSchema, ...mutationErrors, 409: apiError("bot_unavailable") },
-  },
-  updateGroup: {
-    method: "PATCH",
-    path: "/api/v1/groups/:groupId",
-    request: {
-      headers: privateHeaders,
-      params: groupParams,
-      body: z
-        .strictObject(groupFields)
-        .partial()
-        .refine((data) => Object.keys(data).length > 0),
-    },
-    json: {
-      200: groupSchema,
-      ...mutationErrors,
-      ...groupNotFound,
-      409: apiError("bot_unavailable", "thread_busy"),
-    },
-  },
-  thread: {
-    method: "GET",
-    path: "/api/v1/threads/:threadId",
-    request: { headers: privateHeaders, params: threadParams, body: null },
-    json: { 200: threadSnapshotSchema, ...threadErrors },
-  },
-  submitRun: {
-    method: "POST",
-    path: "/api/v1/threads/:threadId/runs",
-    request: { headers: privateHeaders, params: threadParams, body: submitRunSchema },
-    // 202 accepts a new Run; 200 replays the same submission. Compare the exact text or retry ID.
-    // A retry names a failed Run in this thread, reuses its input, and needs a new submission ID.
-    json: {
-      200: submittedRunSchema,
-      202: submittedRunSchema,
-      400: apiError("invalid_request"),
-      ...commonErrors,
-      404: apiError("thread_not_found", "run_not_found"),
-      409: apiError(
-        "thread_busy",
-        "submission_conflict",
-        "run_not_failed",
-        "run_not_retryable",
-        "bot_unavailable",
-        "legacy_run_requires_resubmit",
-      ),
-      422: apiError(...mentionErrorSchema.options),
-    },
-  },
-  cancelRun: {
-    method: "POST",
-    path: "/api/v1/threads/:threadId/runs/:runId/cancel",
-    request: { headers: privateHeaders, params: threadParams.extend({ runId: id }), body: null },
-    // 200 means the failure is committed; the thread is free to accept another submission.
-    json: {
-      200: failedRunSchema,
-      ...commonErrors,
-      404: apiError("thread_not_found", "run_not_found"),
-      409: apiError("run_not_running"),
-    },
-  },
-  steerRun: {
-    method: "POST",
-    path: "/api/v1/threads/:threadId/runs/:runId/steer",
-    request: {
-      headers: privateHeaders,
-      params: threadParams.extend({ runId: id }),
-      body: steerRunSchema,
-    },
-    json: {
-      200: steeredRunSchema,
-      400: apiError("invalid_request"),
-      ...commonErrors,
-      404: apiError("thread_not_found", "run_not_found"),
-      409: apiError("run_not_running", "submission_conflict"),
-    },
-  },
-  events: {
-    method: "GET",
-    path: "/api/v1/threads/:threadId/events",
-    request: {
-      headers: privateHeaders.extend({
-        "last-event-id": z.string().max(128).optional(),
-      }),
-      params: threadParams,
-      body: null,
-    },
-    // Absent Last-Event-ID starts from 0. The connection does not own the Run's lifetime.
-    sse: { 200: { contentType: "text/event-stream", events: sseEvents } },
-    json: {
-      400: apiError("invalid_event_cursor"),
-      409: apiError("event_cursor_reset"),
-      ...threadErrors,
-    },
-  },
   deskSnapshot: {
     method: "GET",
     path: "/api/v1/desk",
@@ -948,17 +703,6 @@ export const httpEndpoints = {
 export type BotId = z.infer<typeof botIdSchema>;
 export type BotToolId = z.infer<typeof botToolIdSchema>;
 export type Bot = z.infer<typeof botSchema>;
-export type BotMemoryResponse = z.infer<typeof botMemoryResponseSchema>;
-export type ThreadBot = z.infer<typeof threadBotSchema>;
-export type BotOrder = z.infer<typeof botOrderSchema>;
-export type Group = z.infer<typeof groupSchema>;
-export type CreateBot = z.infer<typeof httpEndpoints.createBot.request.body>;
-export type UpdateBot = z.infer<typeof httpEndpoints.updateBot.request.body>;
-export type DeleteBot = z.infer<typeof httpEndpoints.deleteBot.request.params>;
-export type DeletedBot = z.infer<(typeof httpEndpoints.deleteBot.json)[200]>;
-export type CreateGroup = z.infer<typeof httpEndpoints.createGroup.request.body>;
-export type UpdateGroup = z.infer<typeof httpEndpoints.updateGroup.request.body>;
-export type Thread = z.infer<typeof threadSchema>;
 export type UserMessage = z.infer<typeof userMessageSchema>;
 export type BotMessage = z.infer<typeof botMessageSchema>;
 export type Message = z.infer<typeof messageSchema>;
@@ -994,16 +738,6 @@ export type PageCheckState = z.infer<typeof pageCheckStateSchema>;
 export type PageAnnotationStatus = z.infer<typeof pageAnnotationStatusSchema>;
 export type PageAnnotation = z.infer<typeof pageAnnotationSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;
-export type Workspace = z.infer<typeof workspaceSchema>;
-export type ThreadSnapshot = z.infer<typeof threadSnapshotSchema>;
-export type SubmitRun = z.infer<typeof submitRunSchema>;
-export type SubmittedRun = z.infer<typeof submittedRunSchema>;
-export type SteerRun = z.infer<typeof steerRunSchema>;
-export type SteeredRun = z.infer<typeof steeredRunSchema>;
-export type SseEventName = keyof typeof sseEvents;
-export type SseEvent = {
-  [Name in SseEventName]: { id: number; event: Name; data: z.infer<(typeof sseEvents)[Name]> };
-}[SseEventName];
 export type DeskPageSummary = z.infer<typeof deskPageSummarySchema>;
 export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
 export type DeskTopicView = z.infer<typeof deskTopicViewSchema>;

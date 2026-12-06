@@ -1,46 +1,57 @@
 import assert from "node:assert/strict";
-import { ThreadEvents } from "../../../dist/orchestration/events.js";
-import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
+import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 
 export default async function verifyEventRetention() {
-  const runCount = 200;
-  const idleLimit = 9;
-  const sizes = [];
-  const publish = ThreadEvents.prototype.publish;
-  // Observe retention after real publication. SSE replay alone cannot detect
-  // a leak if a cursor filter hides frames that are still held in memory.
-  ThreadEvents.prototype.publish = function (threadId, frame) {
-    publish.call(this, threadId, frame);
-    if (frame.event === "run.completed") sizes.push(this.feeds.get(threadId).events.length);
-  };
-  try {
-    await withT2Service(async (api) => {
-      await api.start(async ({ startBot }) => {
-        const turn = startBot("briefing-analyst");
-        turn.appendText("已确认 ✅");
-        turn.commitMessage();
+  const bus = new DeskEventBus();
+  const totalRuns = 250;
+  const deltasPerRun = 20;
+  const maxBuffer = 4_096;
+
+  for (let i = 1; i <= totalRuns; i++) {
+    const runId = `run-${i}`;
+    for (let d = 1; d <= deltasPerRun; d++) {
+      bus.publish("desk.text_delta", {
+        threadId: "worker-retention",
+        runId,
+        role: "worker",
+        delta: `chunk-${i}-${d}`,
       });
-      let { eventCursor } = await api.snapshot();
-      for (let i = 1; i <= runCount; i++) {
-        const { run } = await expectT2Json(
-          await api.submit({ submissionId: `retention-${i}`, text: `@简报整理 第 ${i} 次` }),
-          202,
-        );
-        const { events } = await finishT2Run(api, eventCursor, run.id);
-        eventCursor = events.at(-1).id;
-      }
-    });
-  } finally {
-    ThreadEvents.prototype.publish = publish;
+    }
   }
 
-  assert.equal(sizes.length, runCount, "measure the idle feed after each completed Run");
-  const [first] = sizes;
-  const last = sizes.at(-1);
-  const peak = Math.max(...sizes);
-  console.log(`Idle feed after ${runCount} Runs: first=${first}, last=${last}, peak=${peak}`);
-  assert(
-    first > 0 && peak <= first && peak <= idleLimit,
-    "idle feed must stay at one Run's size (1–9 events) instead of growing with completed Runs",
+  const totalPublished = totalRuns * deltasPerRun;
+  assert.equal(bus.cursor(), totalPublished, "monotonic SSE cursor tracks total events");
+  assert.equal(
+    bus.accepts(bus.eventEpoch, 1),
+    false,
+    "expired cursor outside retention window must be rejected",
+  );
+  assert.equal(
+    bus.accepts(bus.eventEpoch, totalPublished - maxBuffer),
+    true,
+    "cursor at buffer floor remains accepted",
+  );
+  assert.equal(
+    bus.accepts("wrong-epoch", totalPublished),
+    false,
+    "mismatched epoch must be rejected",
+  );
+
+  const ac = new AbortController();
+  const replayed = [];
+  const resumeFrom = totalPublished - 10;
+  for await (const frame of bus.follow(resumeFrom, ac.signal)) {
+    if (frame) replayed.push(frame);
+    if (replayed.length === 10) {
+      ac.abort();
+      break;
+    }
+  }
+  assert.equal(replayed.length, 10, "active window cursor replays exact trailing events");
+  assert.equal(replayed[0].id, resumeFrom + 1);
+  assert.equal(replayed.at(-1).id, totalPublished);
+
+  console.log(
+    `DeskEventBus retention after ${totalRuns} Runs (${totalPublished} events): capped buffer=${maxBuffer}, expired cursor rejected`,
   );
 }

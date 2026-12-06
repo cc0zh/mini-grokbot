@@ -36,8 +36,7 @@ import {
   V1_CAPABILITY_PACK_IDS,
   type WorkerState,
 } from "../contracts/index.js";
-import { ApiError } from "./api.js";
-import { createDeskApi } from "./desk-api.js";
+import { ApiError, createDeskApi } from "./desk-api.js";
 
 const WORKER_STATE_META: Record<
   WorkerState,

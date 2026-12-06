@@ -5,7 +5,7 @@ const optionalTokenCount = z
   .unknown()
   .transform((value) => positiveTokenCount.safeParse(value).data)
   .optional();
-const DEFAULT_MAX_TOKENS = 4_096;
+const DEFAULT_MAX_TOKENS = 8_192;
 
 export const modelListSchema = z.object({
   data: z.array(

@@ -1,18 +1,17 @@
 {
   "planes": {
-    "contracts": 2,
+    "contracts": 1,
     "governance": 2,
-    "orchestration": 8,
+    "orchestration": 4,
     "presets": 1,
-    "runtime": 9,
-    "state": 5,
+    "runtime": 7,
+    "state": 4,
     "transport": 2,
-    "web": 18
+    "web": 4
   },
   "planeEdges": [
     "governance -> contracts",
     "orchestration -> contracts",
-    "orchestration -> presets",
     "orchestration -> state",
     "runtime -> contracts",
     "runtime -> governance",
@@ -59,19 +58,11 @@
     "write_page (write)"
   ],
   "endpoints": [
-    "DELETE /api/v1/bots/:botId (deleteBot)",
     "DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)",
-    "GET /api/v1/bots/:botId/memory (getBotMemory)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
     "GET /api/v1/desk/pages/:pageId (deskGetPage)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
-    "GET /api/v1/threads/:threadId (thread)",
-    "GET /api/v1/threads/:threadId/events (events)",
-    "GET /api/v1/workspace (workspace)",
-    "PATCH /api/v1/bots/:botId (updateBot)",
-    "PATCH /api/v1/groups/:groupId (updateGroup)",
-    "POST /api/v1/bots (createBot)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
     "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
     "POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)",
@@ -80,22 +71,14 @@
     "POST /api/v1/desk/topics (createTopic)",
     "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
     "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)",
-    "POST /api/v1/groups (createGroup)",
-    "POST /api/v1/threads/:threadId/runs (submitRun)",
-    "POST /api/v1/threads/:threadId/runs/:runId/cancel (cancelRun)",
-    "POST /api/v1/threads/:threadId/runs/:runId/steer (steerRun)",
-    "PUT /api/v1/bots/:botId/memory (updateBotMemory)",
     "PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)"
   ],
   "sseEvents": [
-    "message.committed",
-    "run.accepted",
-    "run.bot_started",
-    "run.completed",
-    "run.failed",
-    "run.text_delta",
-    "run.tool_finished",
-    "run.tool_started"
+    "desk.run_finished",
+    "desk.run_started",
+    "desk.text_delta",
+    "desk.tool_activity",
+    "desk.updated"
   ],
   "enums": {
     "attentionItemStatusSchema": [
@@ -138,11 +121,6 @@
       "attention_updated",
       "worker_updated",
       "page_updated"
-    ],
-    "mentionErrorSchema": [
-      "missing_mention",
-      "unknown_mention",
-      "multiple_mentions"
     ],
     "pageAnnotationStatusSchema": [
       "open",

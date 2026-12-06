@@ -35,14 +35,14 @@ export default async function verifyServerStatic() {
       );
     }
 
-    const { workspace } = httpEndpoints;
-    const response = await get(workspace.path, { headers: { Authorization: `Bearer ${token}` } });
+    const { deskSnapshot } = httpEndpoints;
+    const response = await get(deskSnapshot.path, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
     assert.equal(response.status, 200, "static middleware does not intercept the API");
     assert.equal(response.headers.get("cache-control"), "no-store");
-    assert(workspace.json[200].parse(await response.json()).groups.length > 0);
-    console.log(
-      "server-static: built mount and JavaScript served; workspace JSON; no fixture code",
-    );
+    assert(Array.isArray(deskSnapshot.json[200].parse(await response.json()).topics));
+    console.log("server-static: built mount and JavaScript served; desk JSON; no fixture code");
   } finally {
     try {
       if (running) await stopChild(running.child);

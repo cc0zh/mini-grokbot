@@ -1,6 +1,6 @@
 import { CHAIN_TIMEOUT_MS, RUN_TIMEOUT_MS } from "../contracts/index.js";
 
-const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 15_000 } as const;
+const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 } as const;
 
 export type IdleCause = keyof typeof idleWindowMs;
 export type TimeoutCause = IdleCause | "run_hard" | "chain_hard";

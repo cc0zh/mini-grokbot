@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
+import { resolveChromiumExecutable } from "./verify/chromium.mjs";
 import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -33,45 +33,6 @@ function runNode(args, label) {
     throw new Error(`${label} exited with ${res.status}:\n${res.stdout}\n${res.stderr}`);
   }
   return res;
-}
-
-function resolveChromiumExecutable() {
-  const explicit = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  if (explicit && existsSync(explicit)) return explicit;
-
-  try {
-    const pwDefault = chromium.executablePath();
-    if (pwDefault && existsSync(pwDefault)) return pwDefault;
-  } catch {
-    // Fall back to cached ms-playwright installs below.
-  }
-
-  const cacheRoots = [
-    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "ms-playwright") : "",
-    join(homedir(), ".cache", "ms-playwright"),
-    join(homedir(), "AppData", "Local", "ms-playwright"),
-  ].filter(Boolean);
-
-  for (const cacheDir of cacheRoots) {
-    if (!existsSync(cacheDir)) continue;
-    const dirs = readdirSync(cacheDir)
-      .filter((name) => name.startsWith("chromium-"))
-      .sort()
-      .reverse();
-    for (const dirName of dirs) {
-      for (const rel of [
-        join(cacheDir, dirName, "chrome-win64", "chrome.exe"),
-        join(cacheDir, dirName, "chrome-win", "chrome.exe"),
-        join(cacheDir, dirName, "chrome-linux", "chrome"),
-        join(cacheDir, dirName, "chrome-linux64", "chrome"),
-      ]) {
-        if (existsSync(rel)) return rel;
-      }
-    }
-  }
-  throw new Error(
-    "No Chromium executable found for Playwright; set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH or run `npx playwright install chromium`.",
-  );
 }
 
 async function runCheck(id, name, fn) {

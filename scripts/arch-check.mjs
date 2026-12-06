@@ -152,7 +152,7 @@ function extractContractsMeta(sf) {
         if (vals) enums[name] = vals;
       }
 
-      if (name === "sseEvents" && ts.isObjectLiteralExpression(init)) {
+      if (name === "deskSseEvents" && ts.isObjectLiteralExpression(init)) {
         for (const prop of init.properties) {
           if (ts.isPropertyAssignment(prop)) {
             const key = ts.isStringLiteral(prop.name)
