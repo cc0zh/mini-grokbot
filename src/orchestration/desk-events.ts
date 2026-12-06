@@ -52,7 +52,7 @@ export class DeskEventBus {
       const changed = await new Promise<boolean>((resolve) => {
         const wake = () => finish(true);
         const abort = () => finish(false);
-        const timer = setTimeout(abort, KEEPALIVE_MS);
+        const timer = setTimeout(abort, KEEPALIVE_MS).unref();
         const finish = (arrived: boolean) => {
           clearTimeout(timer);
           this.listeners.delete(wake);

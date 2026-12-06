@@ -14,6 +14,13 @@ const digest = (token: string) => createHash("sha256").update(token).digest();
 const canRoundTripText = (text: string | undefined) =>
   text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
 
+const canRoundTripJson = (value: unknown): boolean => {
+  if (typeof value === "string") return canRoundTripText(value);
+  if (Array.isArray(value)) return value.every(canRoundTripJson);
+  if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
+  return true;
+};
+
 export function createService({
   dbPath,
   accessToken,
@@ -76,11 +83,7 @@ export function createService({
 
   app.post(createTopic.path, async (c) => {
     const body = createTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (
-      !body.success ||
-      !canRoundTripText(body.data.title) ||
-      !canRoundTripText(body.data.memoryDoc)
-    ) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(createTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     const created = desk.createTopic(body.data);
@@ -101,7 +104,7 @@ export function createService({
       return c.json(deskSendMessage.json[404].parse({ error: { code: "thread_not_found" } }), 404);
     }
     const body = deskSendMessage.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripText(body.data.text)) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(deskSendMessage.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     const res = await desk.sendMessage(params.data.threadId, body.data);
@@ -123,7 +126,7 @@ export function createService({
     const body = deskResolveAttention.request.body.safeParse(
       await c.req.json().catch(() => undefined),
     );
-    if (!body.success) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(
         deskResolveAttention.json[400].parse({ error: { code: "invalid_request" } }),
         400,
@@ -190,7 +193,7 @@ export function createService({
     const body = deskSetPageCheckState.request.body.safeParse(
       await c.req.json().catch(() => undefined),
     );
-    if (!body.success) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(
         deskSetPageCheckState.json[400].parse({ error: { code: "invalid_request" } }),
         400,
@@ -214,7 +217,7 @@ export function createService({
     const body = deskCreatePageAnnotation.request.body.safeParse(
       await c.req.json().catch(() => undefined),
     );
-    if (!body.success || !canRoundTripText(body.data.body)) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(
         deskCreatePageAnnotation.json[400].parse({ error: { code: "invalid_request" } }),
         400,
@@ -253,7 +256,7 @@ export function createService({
     const body = deskSubmitPageAnnotations.request.body.safeParse(
       await c.req.json().catch(() => undefined),
     );
-    if (!body.success || !canRoundTripText(body.data.submissionId)) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(
         deskSubmitPageAnnotations.json[400].parse({ error: { code: "invalid_request" } }),
         400,
@@ -280,7 +283,7 @@ export function createService({
     const body = deskApplyPageChange.request.body.safeParse(
       await c.req.json().catch(() => undefined),
     );
-    if (!body.success || !canRoundTripText(body.data.changeSummary)) {
+    if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(
         deskApplyPageChange.json[400].parse({ error: { code: "invalid_request" } }),
         400,
