@@ -39,10 +39,12 @@ import {
   SECRETARY_SYSTEM_PROMPT,
 } from "./desk-context.js";
 import { resolveModelConfig } from "./model-config.js";
+import { escapePromptData } from "./prompt-data.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
   type ToolContext,
+  toolProgressPhrase,
   toolRisk,
 } from "./tools.js";
 import { createWebCapabilityProvider, type WebSearchResponse } from "./web-capabilities.js";
@@ -254,6 +256,40 @@ function buildSynthesizedBlocks(input: {
   return blocks;
 }
 
+function formatToolDetail(toolName: string, args: unknown): string | null {
+  if (!args || typeof args !== "object") return null;
+  const rec = args as Record<string, unknown>;
+  if (toolName === "web_search" && typeof rec.query === "string") {
+    return rec.query.trim().slice(0, 42) || null;
+  }
+  if (toolName === "web_fetch" && typeof rec.url === "string") {
+    try {
+      return new URL(rec.url).hostname.slice(0, 42);
+    } catch {
+      return rec.url.slice(0, 42) || null;
+    }
+  }
+  if (toolName === "dispatch_worker" && typeof rec.brief === "string") {
+    return rec.brief.trim().slice(0, 42) || null;
+  }
+  if (toolName === "request_user_decision" && typeof rec.question === "string") {
+    return rec.question.trim().slice(0, 42) || null;
+  }
+  if (toolName === "write_page") {
+    const op =
+      typeof (rec.change as { operation?: unknown } | undefined)?.operation === "string"
+        ? (rec.change as { operation: string }).operation
+        : typeof rec.operation === "string"
+          ? rec.operation
+          : "";
+    if (op === "create") return "新建活页";
+    if (op === "insert_block") return "新增区块";
+    if (op === "replace_block") return "修订区块";
+    if (op === "delete_block") return "删除区块";
+  }
+  return null;
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -299,7 +335,7 @@ export function createDeskAgentRunner({
       reasoning: false,
       input: ["text"],
       contextWindow: config.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-      maxTokens: config.maxTokens,
+      maxTokens: config.explicitMaxTokens ?? Math.max(config.maxTokens, 8_192),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
     const models = createModels();
@@ -328,6 +364,18 @@ export function createDeskAgentRunner({
 
   return {
     getPaidLlmCallCount: () => paidLlmCalls,
+
+    auditDispatchWorker: (audit) => {
+      const gate = createToolGate({
+        runId: audit.runId,
+        threadId: audit.threadId,
+        botId: "desk-secretary",
+        hop: 0,
+        tainted: false,
+        sessionKind: "secretary",
+      });
+      gate.evaluate("dispatch_worker", toolRisk("dispatch_worker"), audit.args);
+    },
 
     formatDeskUpdates: (updates: readonly DeskQueuedUpdate[]) => formatDeskUpdatesEnvelope(updates),
 
@@ -592,7 +640,13 @@ export function createDeskAgentRunner({
           contextWindow: DEFAULT_CONTEXT_WINDOW,
           maxTokens: 2048,
         };
-        streamFn = (m, ctx, opts) => scripted.streamSimple(m, ctx, opts);
+        const mockStreamDelayMs = Number(env.DESK_MOCK_STREAM_MS ?? 0);
+        streamFn = async (m, ctx, opts) => {
+          if (mockStreamDelayMs > 0) {
+            await sleep(mockStreamDelayMs, opts?.signal ?? input.signal).catch(() => undefined);
+          }
+          return scripted.streamSimple(m, ctx, opts);
+        };
       }
 
       const activeSecretaryTools =
@@ -612,6 +666,7 @@ export function createDeskAgentRunner({
       });
 
       let replyText = "";
+      const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
       const agent = new Agent({
         initialState: { model, systemPrompt, tools: activeSecretaryTools },
         steeringMode: "all",
@@ -619,33 +674,70 @@ export function createDeskAgentRunner({
         streamFn,
       });
 
+      let steerOpen = true;
+      input.setSteerHandler?.((steerText) => {
+        if (!steerOpen || input.signal.aborted) return false;
+        if (faux) {
+          faux.appendResponses([fauxAssistantMessage(`秘书已收到中途插话：${steerText}`)]);
+        }
+        agent.steer({
+          role: "user",
+          content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
+          timestamp: Date.now(),
+        });
+        return true;
+      });
+
       const unsubscribe = agent.subscribe((event) => {
-        if (event.type === "tool_execution_end" && event.toolName === "dispatch_worker" && faux) {
-          const targetTopic = input.topics.find((t) => t.id === dispatchedTopicId);
-          const label = targetTopic ? `「${targetTopic.title}」` : "该主题";
-          if (dispatchResultCode === "worker_human_taken_over") {
-            faux.appendResponses([
-              fauxAssistantMessage(
-                `${label}的 Worker 当前正处于「旁路接管中」，秘书自动派发已强制退避。如需恢复托管，请在该 Worker 会话中点击「交回秘书」。`,
-              ),
-            ]);
-          } else if (dispatchResultCode === "approval_required") {
-            const revCount = input.revisionContext?.annotations.length ?? 0;
-            faux.appendResponses([
-              fauxAssistantMessage(
-                revCount > 0
-                  ? `已汇总 ${revCount} 条批注并生成派活确认卡，请点击「同意派发」由${label} Worker 原地块级修订（保留全部勾选状态）。`
-                  : `已为${label}生成派活确认卡，请在下方点击「同意派发」后由后台 Worker 静默执行。`,
-              ),
-            ]);
-          } else {
-            faux.appendResponses([fauxAssistantMessage(`已直派给${label}的 Worker 后台执行。`)]);
+        if (event.type === "tool_execution_start") {
+          const detail = formatToolDetail(event.toolName, event.args);
+          toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
+          input.onToolActivity?.({
+            phase: "started",
+            toolName: event.toolName,
+            phrase: toolProgressPhrase(event.toolName),
+            detail,
+          });
+        } else if (event.type === "tool_execution_end") {
+          const meta = toolCallsMeta.get(event.toolCallId);
+          toolCallsMeta.delete(event.toolCallId);
+          input.onToolActivity?.({
+            phase: "finished",
+            toolName: event.toolName,
+            phrase: toolProgressPhrase(event.toolName),
+            detail: meta?.detail ?? null,
+            isError: Boolean(event.isError),
+            durationMs:
+              meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
+          });
+          if (event.toolName === "dispatch_worker" && faux) {
+            const targetTopic = input.topics.find((t) => t.id === dispatchedTopicId);
+            const label = targetTopic ? `「${targetTopic.title}」` : "该主题";
+            if (dispatchResultCode === "worker_human_taken_over") {
+              faux.appendResponses([
+                fauxAssistantMessage(
+                  `${label}的 Worker 当前正处于「旁路接管中」，秘书自动派发已强制退避。如需恢复托管，请在该 Worker 会话中点击「交回秘书」。`,
+                ),
+              ]);
+            } else if (dispatchResultCode === "approval_required") {
+              const revCount = input.revisionContext?.annotations.length ?? 0;
+              faux.appendResponses([
+                fauxAssistantMessage(
+                  revCount > 0
+                    ? `已汇总 ${revCount} 条批注并生成派活确认卡，请点击「同意派发」由${label} Worker 原地块级修订（保留全部勾选状态）。`
+                    : `已为${label}生成派活确认卡，请在下方点击「同意派发」后由后台 Worker 静默执行。`,
+                ),
+              ]);
+            } else {
+              faux.appendResponses([fauxAssistantMessage(`已直派给${label}的 Worker 后台执行。`)]);
+            }
           }
         } else if (
           event.type === "message_update" &&
           event.assistantMessageEvent.type === "text_delta"
         ) {
           replyText += event.assistantMessageEvent.delta;
+          input.onTextDelta?.(event.assistantMessageEvent.delta);
         }
       });
 
@@ -654,6 +746,8 @@ export function createDeskAgentRunner({
       try {
         await agent.prompt(assembled.userPrompt);
       } finally {
+        steerOpen = false;
+        input.setSteerHandler?.(undefined);
         input.signal.removeEventListener("abort", onAbort);
         unsubscribe();
       }
@@ -724,7 +818,13 @@ export function createDeskAgentRunner({
         },
         writePage: (change, target) => {
           const res = input.writePage(change, target);
-          if (res.accepted) pageCreatedOrUpdated = true;
+          if (res.accepted) {
+            pageCreatedOrUpdated = true;
+            const refreshed = input.readPage(
+              res.pageId ? { topicId: input.topic.id, pageId: res.pageId } : target,
+            ) as { ok?: boolean; page?: typeof currentPage };
+            if (refreshed?.page !== undefined) currentPage = refreshed.page;
+          }
           return res;
         },
         webSearch: async (query) => {
@@ -768,11 +868,11 @@ export function createDeskAgentRunner({
             ? "这是经秘书转派的活 Page 批注修订任务：必须先调用 read_page，再对目标 block_id 调用 write_page(replace_block/insert_block) 原地修订，严禁重写整页、保留全部勾选状态；严禁只输出计划文字就结束。"
             : [
                 "这是秘书派发的后台任务，执行纪律：",
-                "1) 可先读取本主题记忆与（如已挂载）联网搜索，但严禁只回复“我将先读取/接下来会整理”之类的计划文本后结束；必须在同一回合内实际调用 write_page 完成创建或原地更新后再输出简短总结。",
-                "2) 若 web_search 不可用或返回失败，直接基于主题记忆与专业知识调用 write_page 落页，切勿空手结束。",
+                "1) 主题记忆已预装在 <topic-memory> 中，无需重复调用 read_topic_memory；若需联网查证，可并发调用 web_search/web_fetch，但必须在同一回合内调用 write_page 完成创建或原地更新后再输出简短总结。",
+                "2) 若 web_search 不可用或返回失败，直接基于 <topic-memory> 与专业知识调用 write_page 落页，切勿空手结束。",
                 input.page
-                  ? `3) 本 Worker 已有活 Page（pageId=${input.page.id}, version=${input.page.version}），请先 read_page（或按当前 expectedVersion=${input.page.version}）调用 write_page(operation="insert_block" 或 "replace_block") 原地更新。`
-                  : `3) 当前尚无活 Page，落页时请调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } })，清单项以 "- [ ] " 开头。`,
+                  ? `3) 本 Worker 已有活 Page（pageId=${input.page.id}, version=${input.page.version}），请先 read_page（或按当前 expectedVersion=${input.page.version}）调用 write_page(operation="insert_block" 或 "replace_block") 原地更新；write_page 会立即返回最新 pageId/blockIds，且本回合内 read_page 可立即读到刚写入的内容。`
+                  : `3) 当前尚无活 Page，落页时请调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } })，清单项以 "- [ ] " 开头；若内容较长，可先创建核心块，再用返回的 pageId 与 blockIds 分块调用 insert_block 追加，切勿塞满单次 JSON 导致截断。`,
                 "4) 若遇明显歧义或互斥落页方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
               ].join("\n"),
       ].join("\n");
@@ -802,6 +902,8 @@ export function createDeskAgentRunner({
       const isMockDecision =
         /(?:待拍板|需要拍板|二选一|方案A)/i.test(goalTargetText) &&
         !input.inputText.includes("【用户拍板决定】");
+      const isMockMissingPage =
+        !liveModel && !input.isHumanTakeover && /MOCK_MISSING_PAGE/i.test(goalTargetText);
 
       if (liveModel && liveStreamFn) {
         model = liveModel;
@@ -847,6 +949,8 @@ export function createDeskAgentRunner({
               ),
             ]);
           }
+        } else if (isMockMissingPage) {
+          faux.setResponses([fauxAssistantMessage("我先读取本主题记忆，并同时联网检索权威来源。")]);
         } else if (isMockDecision) {
           faux.setResponses([
             fauxAssistantMessage(
@@ -918,11 +1022,21 @@ export function createDeskAgentRunner({
           contextWindow: DEFAULT_CONTEXT_WINDOW,
           maxTokens: 2048,
         };
-        streamFn = (m, ctx, opts) => scripted.streamSimple(m, ctx, opts);
+        const mockStreamDelayMs = Number(env.DESK_MOCK_STREAM_MS ?? 0);
+        streamFn = async (m, ctx, opts) => {
+          if (mockStreamDelayMs > 0) {
+            await sleep(mockStreamDelayMs, opts?.signal ?? input.signal).catch(() => undefined);
+          }
+          return scripted.streamSimple(m, ctx, opts);
+        };
       }
 
-      let replyText = "";
+      let finalTurnText = "";
+      let lastAnyTurnText = "";
       let currentTurnText = "";
+      let lastTurnStopReason: string | null = null;
+      let lastTurnErrorMessage: string | null = null;
+      let truncationNudgeCount = 0;
       const mounted = new Set(capabilityRegistry.resolveTopicPacks(input.topic.id));
       const shouldRequirePageWrite =
         mounted.has("topic_page_rw") &&
@@ -932,7 +1046,7 @@ export function createDeskAgentRunner({
       const agent = new Agent({
         initialState: { model, systemPrompt, tools: gatedTools },
         steeringMode: "all",
-        toolExecution: "sequential",
+        toolExecution: "parallel",
         streamFn,
       });
 
@@ -941,6 +1055,23 @@ export function createDeskAgentRunner({
           if (turn.message.role !== "assistant") return;
           if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") {
             return;
+          }
+          if (
+            turn.message.stopReason === "length" &&
+            !decisionRequest &&
+            !pageCreatedOrUpdated &&
+            truncationNudgeCount < 1
+          ) {
+            truncationNudgeCount += 1;
+            const hint = currentPage
+              ? `你上一轮输出触发了单次长度上限被截断，导致工具参数未执行。当前已有活 Page（pageId="${currentPage.id}", expectedVersion=${currentPage.version}），请改用精简分块的 write_page(insert_block/replace_block) 分步写入，不要一次性输出过长 JSON。`
+              : `你上一轮输出触发了单次长度上限（write_page 参数被截断未执行）。请立刻先用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "关键数据或方案对比..."] } }) 先落 2–3 个核心块，再用返回的 pageId 与 blockIds 调用 insert_block 追加其余区块。`;
+            agent.followUp({
+              role: "user",
+              content: [{ type: "text", text: hint }],
+              timestamp: Date.now(),
+            });
+            return undefined;
           }
           if (turn.toolResults.length > 0) return;
           if (decisionRequest || pageCreatedOrUpdated || pageNudgeCount >= 1) return;
@@ -963,20 +1094,61 @@ export function createDeskAgentRunner({
         };
       }
 
+      let steerOpen = true;
+      input.setSteerHandler?.((steerText) => {
+        if (!steerOpen || input.signal.aborted) return false;
+        if (faux) {
+          faux.appendResponses([fauxAssistantMessage(`Worker 已收到中途插话：${steerText}`)]);
+        }
+        agent.steer({
+          role: "user",
+          content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
+          timestamp: Date.now(),
+        });
+        return true;
+      });
+
       let pendingRevisionWrites = 0;
       let totalRevisionWrites = 0;
+      const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
       const unsubscribe = agent.subscribe((event) => {
         if (event.type === "turn_start") {
           currentTurnText = "";
           input.onProgress?.("model");
         } else if (event.type === "turn_end") {
-          if (currentTurnText.trim()) {
-            replyText = currentTurnText;
+          const assistantMsg = event.message.role === "assistant" ? event.message : null;
+          lastTurnStopReason = assistantMsg?.stopReason ?? null;
+          lastTurnErrorMessage = assistantMsg?.errorMessage ?? null;
+          const trimmed = currentTurnText.trim();
+          if (trimmed) {
+            lastAnyTurnText = trimmed;
+            if (event.toolResults.length === 0 && assistantMsg?.stopReason === "stop") {
+              finalTurnText = trimmed;
+            }
           }
         } else if (event.type === "tool_execution_start") {
           input.onProgress?.("tool");
+          const detail = formatToolDetail(event.toolName, event.args);
+          toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
+          input.onToolActivity?.({
+            phase: "started",
+            toolName: event.toolName,
+            phrase: toolProgressPhrase(event.toolName),
+            detail,
+          });
         } else if (event.type === "tool_execution_end") {
           input.onProgress?.("model");
+          const meta = toolCallsMeta.get(event.toolCallId);
+          toolCallsMeta.delete(event.toolCallId);
+          input.onToolActivity?.({
+            phase: "finished",
+            toolName: event.toolName,
+            phrase: toolProgressPhrase(event.toolName),
+            detail: meta?.detail ?? null,
+            isError: Boolean(event.isError),
+            durationMs:
+              meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
+          });
           if (!faux || input.isHumanTakeover) return;
           if (event.toolName === "read_page" && input.revisionContext) {
             const page = currentPage;
@@ -1113,12 +1285,14 @@ export function createDeskAgentRunner({
         ) {
           input.onProgress?.("text");
           currentTurnText += event.assistantMessageEvent.delta;
+          input.onTextDelta?.(event.assistantMessageEvent.delta);
         }
       });
 
       const workerPrompt = buildWorkerUserPrompt({
         history: input.history,
         topicPageSkeletons: input.topicPageSkeletons,
+        topicMemoryDoc: input.topic.memoryDoc,
         currentTask: input.inputText,
         systemPrompt,
         tools: gatedTools,
@@ -1136,6 +1310,8 @@ export function createDeskAgentRunner({
         }
         await agent.prompt(workerPrompt.userPrompt);
       } finally {
+        steerOpen = false;
+        input.setSteerHandler?.(undefined);
         input.signal.removeEventListener("abort", onAbort);
         unsubscribe();
       }
@@ -1146,13 +1322,65 @@ export function createDeskAgentRunner({
           : new Error("worker_aborted");
       }
 
+      if (lastTurnStopReason === "error" || agent.state.errorMessage) {
+        const msg =
+          lastTurnErrorMessage || String(agent.state.errorMessage ?? "upstream_model_error");
+        throw new Error(`model_error: ${msg}`);
+      }
+
       const pendingDecision = decisionRequest as {
         question: string;
         options: string[];
         summary?: string;
       } | null;
 
-      const finalReply = replyText.trim() || `已完成「${input.topic.title}」任务。`;
+      const missingRequiredPage =
+        shouldRequirePageWrite && !pendingDecision && !pageCreatedOrUpdated;
+      if (missingRequiredPage && (liveModel || isMockMissingPage)) {
+        const blocker =
+          lastTurnStopReason === "length" ? "model_output_truncated" : "missing_page_artifact";
+        const errSummary =
+          lastTurnStopReason === "length"
+            ? `[${input.topic.title}] 生成内容超出单轮输出上限导致写页被截断，未能生成活 Page。`
+            : `[${input.topic.title}] 本轮仅输出过程说明，未实际写入活 Page。`;
+        const receipt = workerReceiptSchema.parse({
+          status: "error",
+          summary: sanitizePlainSummary(errSummary),
+          blocker,
+          ...(currentPage?.id ? { page_id: currentPage.id } : {}),
+        });
+        console.log(
+          JSON.stringify({
+            type: "desk_turn",
+            role: "worker",
+            mode: liveModel ? "live" : "stub",
+            paidLlmCalls,
+            topicId: input.topic.id,
+            receiptStatus: receipt.status,
+            pageCreatedOrUpdated,
+            pageNudgeCount,
+            truncationNudgeCount,
+            historyTotal: workerPrompt.historyTotal,
+            historyIncluded: workerPrompt.historyIncluded,
+            historyOmitted: workerPrompt.historyOmitted,
+            hasPageOutline: input.topicPageSkeletons.length > 0,
+          }),
+        );
+        return {
+          replyText: errSummary,
+          receipt,
+          blockedToolAttempts,
+          pageId: currentPage?.id ?? null,
+        };
+      }
+
+      const factFallbackReply = currentPage
+        ? `已完成「${input.topic.title}」活 Page 更新（共 ${currentPage.blocks.length} 个区块，v${currentPage.version}）。`
+        : `已完成「${input.topic.title}」任务。`;
+      const finalReply =
+        finalTurnText ||
+        (pageCreatedOrUpdated ? factFallbackReply : lastAnyTurnText) ||
+        factFallbackReply;
       const receipt: WorkerReceipt = pendingDecision
         ? workerReceiptSchema.parse({
             status: "waiting_user",
@@ -1182,6 +1410,7 @@ export function createDeskAgentRunner({
           receiptStatus: receipt.status,
           pageCreatedOrUpdated,
           pageNudgeCount,
+          truncationNudgeCount,
           historyTotal: workerPrompt.historyTotal,
           historyIncluded: workerPrompt.historyIncluded,
           historyOmitted: workerPrompt.historyOmitted,
@@ -1194,6 +1423,7 @@ export function createDeskAgentRunner({
         receipt,
         blockedToolAttempts,
         pageId: currentPage?.id ?? null,
+        ...(currentPage ? { blockCount: currentPage.blocks.length } : {}),
         ...(pendingDecision ? { decisionOptions: pendingDecision.options } : {}),
       };
     },

@@ -142,6 +142,15 @@ export function formatDeskUpdatesEnvelope(updates: readonly DeskQueuedUpdate[]):
       `pageId="${escapeXmlAttr(u.pageId ?? "")}"`,
       `pageTitle="${escapeXmlAttr(u.pageTitle ?? "")}"`,
       `pageVersion="${u.pageVersion !== null ? String(u.pageVersion) : ""}"`,
+      ...(u.pageBlockCount !== undefined && u.pageBlockCount !== null
+        ? [`pageBlockCount="${String(u.pageBlockCount)}"`]
+        : []),
+      ...(u.changedBlockCount !== undefined && u.changedBlockCount !== null
+        ? [`changedBlockCount="${String(u.changedBlockCount)}"`]
+        : []),
+      ...(u.verifiedArtifact !== undefined
+        ? [`verifiedArtifact="${u.verifiedArtifact ? "true" : "false"}"`]
+        : []),
       ...(u.blocker ? [`blocker="${escapeXmlAttr(u.blocker)}"`] : []),
       ...(u.needsUserInput ? [`needsUserInput="${escapeXmlAttr(u.needsUserInput)}"`] : []),
       ...(u.retryBudget !== undefined ? [`retryBudget="${String(u.retryBudget)}"`] : []),
@@ -369,6 +378,7 @@ function buildTopicPagesOutlineXml(skeletons: readonly TopicPageSkeleton[]): str
 export function buildWorkerUserPrompt(input: {
   history: readonly Message[];
   topicPageSkeletons: readonly TopicPageSkeleton[];
+  topicMemoryDoc?: string;
   currentTask: string;
   systemPrompt: string;
   tools: readonly { name: string; description: string; parameters: unknown }[];
@@ -380,9 +390,20 @@ export function buildWorkerUserPrompt(input: {
   historyIncluded: number;
   historyOmitted: number;
 } {
+  const cleanMemory = input.topicMemoryDoc?.trim().slice(0, 4_000) ?? "";
+  const memoryXml = cleanMemory
+    ? `<topic-memory>\n${escapePromptData(cleanMemory)}\n</topic-memory>`
+    : "";
   const outlineXml = buildTopicPagesOutlineXml(input.topicPageSkeletons);
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
-  const baseEnvelope = `${outlineXml}\n<history>\n<omitted count="999" />\n</history>\n${taskSection}`;
+  const baseEnvelope = [
+    memoryXml,
+    outlineXml,
+    '<history>\n<omitted count="999" />\n</history>',
+    taskSection,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
   const baseOverhead = estimateTextTokens(
     JSON.stringify([
@@ -413,7 +434,9 @@ export function buildWorkerUserPrompt(input: {
   });
 
   return {
-    userPrompt: `${outlineXml}\n${trimmed.historyBlock}\n${taskSection}`,
+    userPrompt: [memoryXml, outlineXml, trimmed.historyBlock, taskSection]
+      .filter(Boolean)
+      .join("\n"),
     historyTotal: trimmed.historyTotal,
     historyIncluded: trimmed.historyIncluded,
     historyOmitted: trimmed.historyOmitted,

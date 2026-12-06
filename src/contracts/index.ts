@@ -303,7 +303,13 @@ export const pageChangeSchema = z.discriminatedUnion("operation", [
 ]);
 
 export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
-  z.strictObject({ accepted: z.literal(true) }),
+  z.strictObject({
+    accepted: z.literal(true),
+    pageId: id.optional(),
+    version: version.optional(),
+    blockId: id.optional(),
+    blockIds: z.array(id).optional(),
+  }),
   z.strictObject({
     accepted: z.literal(false),
     code: z.enum([
@@ -500,6 +506,38 @@ export const deskSseEvents = {
     workerSessionId: id.nullable(),
     attentionItemId: id.nullable(),
     pageId: id.nullable(),
+  }),
+  "desk.run_started": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    topicId: id.nullable(),
+  }),
+  "desk.text_delta": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    delta: z.string().min(1),
+  }),
+  "desk.tool_activity": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    topicId: id.nullable(),
+    phase: z.enum(["started", "finished"]),
+    toolName: id,
+    phrase: z.string().min(1),
+    detail: z.string().nullable(),
+    isError: z.boolean().optional(),
+    durationMs: z.number().int().nonnegative().optional(),
+  }),
+  "desk.run_finished": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    topicId: id.nullable(),
+    status: z.enum(["completed", "waiting_user", "stalled", "error", "interrupted"]),
+    blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
   }),
 } as const;
 

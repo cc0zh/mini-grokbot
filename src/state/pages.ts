@@ -322,6 +322,36 @@ export function commitPage(
   return readPage(db, threadId);
 }
 
+export function commitPageWithPresetBlocks(
+  db: DatabaseSync,
+  threadId: string,
+  runId: string,
+  now: string,
+  preset: { pageId: string; blocks: ReadonlyArray<{ id: string; text: string }> },
+): Page | null {
+  if (preset.blocks.length === 0) return null;
+  const thread = db
+    .prepare("SELECT session_kind AS sessionKind, topic_id AS topicId FROM threads WHERE id = ?")
+    .get(threadId);
+  if (thread?.sessionKind !== "worker" || typeof thread.topicId !== "string") {
+    return null;
+  }
+  const created = db
+    .prepare(`
+      INSERT INTO pages (id, topic_id, thread_id, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
+      VALUES (?, ?, ?, 1, ?, ?, '[]', ?) ON CONFLICT(thread_id) DO NOTHING
+    `)
+    .run(preset.pageId, thread.topicId, threadId, now, runId, encodeText(""));
+  if (!created.changes) return null;
+  const insert = db.prepare(
+    "INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)",
+  );
+  for (const [position, block] of preset.blocks.entries()) {
+    insert.run(preset.pageId, block.id, position, encodeText(block.text));
+  }
+  return readPage(db, threadId);
+}
+
 export type CommitPageBatchResult =
   | { ok: true; page: DeskPageDetail; changedBlockIds: string[] }
   | {
@@ -337,6 +367,7 @@ export function commitPageBatch(
     runId?: string;
     now?: string;
     changes: readonly PageBlockMutation[];
+    presetInsertIds?: readonly (string | undefined)[];
     changeSummary?: string;
   },
 ): CommitPageBatchResult {
@@ -370,9 +401,12 @@ export function commitPageBatch(
     .all(input.pageId)
     .map((item) => String(item.id));
 
-  const planned = input.changes.map((change) => ({
+  const planned = input.changes.map((change, idx) => ({
     change,
-    newBlockId: change.operation === "insert_block" ? randomUUID() : undefined,
+    newBlockId:
+      change.operation === "insert_block"
+        ? (input.presetInsertIds?.[idx] ?? randomUUID())
+        : undefined,
   }));
 
   const virtualIds = [...blockIds];

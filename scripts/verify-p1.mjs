@@ -248,6 +248,20 @@ try {
     await pageCard.click();
     const reader = page.locator('[data-testid="fullwidth-page-reader"]');
     await reader.waitFor({ state: "visible" });
+    assert.equal(
+      await reader.getAttribute("data-layout-mode"),
+      "split",
+      "page reader must default to split mode beside timeline",
+    );
+    const splitBox = await reader.boundingBox();
+    assert(
+      splitBox && splitBox.width >= 380 && splitBox.height >= 850,
+      "split page reader must render cleanly beside center column",
+    );
+    await page.click('[data-testid="toggle-page-fullscreen-btn"]');
+    await page.waitForSelector(
+      '[data-testid="fullwidth-page-reader"][data-layout-mode="fullscreen"]',
+    );
     const box = await reader.boundingBox();
     assert(
       box && box.width >= 1400 && box.height >= 850,

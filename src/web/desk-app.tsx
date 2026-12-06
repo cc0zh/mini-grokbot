@@ -11,7 +11,9 @@ import {
   FolderKanban,
   Hand,
   Loader2,
+  Maximize2,
   MessageSquarePlus,
+  Minimize2,
   Plus,
   Send,
   ShieldAlert,
@@ -236,6 +238,24 @@ const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 
+interface LiveToolStep {
+  id: string;
+  toolName: string;
+  phrase: string;
+  detail: string | null;
+  phase: "started" | "finished";
+  isError?: boolean;
+  durationMs?: number;
+}
+
+interface LiveThreadStream {
+  runId: string;
+  role: "secretary" | "worker";
+  topicId: string | null;
+  text: string;
+  activities: LiveToolStep[];
+}
+
 function CreateTopicDialog({
   open,
   onClose,
@@ -383,9 +403,12 @@ function CreateTopicDialog({
 function FullWidthPageReader({
   page,
   topicTitle,
+  layoutMode,
+  liveActivity,
   pendingApprovalItem,
   pendingReviewItem,
   submittingAnnotations,
+  onToggleLayoutMode,
   onToggleCheck,
   onAddAnnotation,
   onDeleteAnnotation,
@@ -396,9 +419,12 @@ function FullWidthPageReader({
 }: {
   page: DeskPageDetail;
   topicTitle: string;
+  layoutMode: "split" | "fullscreen";
+  liveActivity?: LiveToolStep | null;
   pendingApprovalItem: AttentionItem | null;
   pendingReviewItem: AttentionItem | null;
   submittingAnnotations: boolean;
+  onToggleLayoutMode: () => void;
   onToggleCheck: (blockId: string, checked: boolean) => Promise<void>;
   onAddAnnotation: (blockId: string, body: string) => Promise<void>;
   onDeleteAnnotation: (annotationId: string) => Promise<void>;
@@ -506,34 +532,60 @@ function FullWidthPageReader({
   }
 
   return (
-    <div
+    <section
       data-testid="fullwidth-page-reader"
       data-page-version={page.version}
-      role="dialog"
-      aria-modal="true"
+      data-layout-mode={layoutMode}
       aria-label={title}
-      className="fixed inset-0 z-50 flex flex-col bg-card text-foreground"
+      className={
+        layoutMode === "fullscreen"
+          ? "fixed inset-0 z-50 flex flex-col bg-card text-foreground"
+          : "flex h-full min-h-0 w-[42%] min-w-[380px] max-w-[640px] shrink-0 flex-col border-l border-border bg-card text-foreground"
+      }
     >
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border px-4 sm:px-6">
-        <button
-          type="button"
-          data-testid="close-page-btn"
-          onClick={onClose}
-          className="inline-flex min-h-10 items-center gap-1.5 rounded-full border border-input bg-background px-3.5 text-body-sm font-medium hover:bg-accent"
-        >
-          <ArrowLeft size={16} />
-          关闭并返回三栏
-        </button>
+      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="close-page-btn"
+            onClick={onClose}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-input bg-background px-3 text-caption font-medium hover:bg-accent"
+          >
+            {layoutMode === "fullscreen" ? <ArrowLeft size={14} /> : <X size={14} />}
+            {layoutMode === "fullscreen" ? "关闭并返回三栏" : "收起活页"}
+          </button>
+          <button
+            type="button"
+            data-testid="toggle-page-fullscreen-btn"
+            onClick={onToggleLayoutMode}
+            className="inline-flex min-h-9 items-center gap-1 rounded-full border border-input bg-background px-2.5 text-caption text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            {layoutMode === "fullscreen" ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            {layoutMode === "fullscreen" ? "分屏" : "全屏"}
+          </button>
+        </div>
 
-        <div className="flex items-center gap-2 text-body-sm text-muted-foreground">
-          <span className="rounded-full bg-secondary px-2.5 py-0.5 text-label text-foreground">
+        <div className="flex min-w-0 items-center gap-2 text-caption text-muted-foreground">
+          <span className="truncate rounded-full bg-secondary px-2 py-0.5 text-foreground">
             {topicTitle}
           </span>
           <span data-testid="page-version-badge">v{page.version}</span>
-          <span>·</span>
-          <time dateTime={page.updatedAt}>
-            {dateTimeFormatter.format(new Date(page.updatedAt))}
-          </time>
+          {liveActivity ? (
+            <span
+              data-testid="page-live-progress"
+              className="inline-flex items-center gap-1 rounded-full border border-status-working/40 bg-status-working/10 px-2 py-0.5 text-status-working"
+            >
+              <Loader2 size={11} className="animate-spin" />
+              <span className="truncate max-w-[140px]">
+                {liveActivity.phrase}
+                {liveActivity.detail ? `：${liveActivity.detail}` : ""}
+              </span>
+            </span>
+          ) : (
+            <time className="hidden sm:inline" dateTime={page.updatedAt}>
+              {dateTimeFormatter.format(new Date(page.updatedAt))}
+            </time>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -779,7 +831,7 @@ function FullWidthPageReader({
           </div>
         </article>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -804,6 +856,8 @@ export function CommandDeskApp({
   const [openPage, setOpenPage] = useState<{ page: DeskPageDetail; topicTitle: string } | null>(
     null,
   );
+  const [pageLayoutMode, setPageLayoutMode] = useState<"split" | "fullscreen">("split");
+  const [liveStreams, setLiveStreams] = useState<Record<string, LiveThreadStream>>({});
   const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
   const [blockedHint, setBlockedHint] = useState("");
   const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
@@ -814,32 +868,63 @@ export function CommandDeskApp({
   activeThreadRef.current = activeThreadId;
   const openPageIdRef = useRef<string | null>(null);
   openPageIdRef.current = openPage?.page.id ?? null;
+  const refreshTimerRef = useRef<number | null>(null);
+  const loadInFlightRef = useRef<Promise<unknown> | null>(null);
+  const loadQueuedRef = useRef(false);
 
   const loadAll = useCallback(
     async (threadId = activeThreadRef.current) => {
-      const pageIdToRefresh = openPageIdRef.current;
-      const [nextDesk, nextSession, refreshedPage] = await Promise.all([
-        api.getDeskSnapshot(),
-        api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
-        pageIdToRefresh ? api.getPage(pageIdToRefresh).catch(() => null) : Promise.resolve(null),
-      ]);
-      setDesk(nextDesk);
-      if (refreshedPage && openPageIdRef.current === refreshedPage.id) {
-        const topicTitle =
-          nextDesk.topics.find((topic) => topic.id === refreshedPage.topicId)?.title ?? "主题文档";
-        setOpenPage({ page: refreshedPage, topicTitle });
+      if (loadInFlightRef.current) {
+        loadQueuedRef.current = true;
+        return loadInFlightRef.current as Promise<{
+          nextDesk: DeskSnapshot;
+          nextSession: DeskSessionSnapshot;
+        }>;
       }
-      if (activeThreadRef.current === threadId) {
-        setSession(nextSession);
-        if (nextSession.session.id !== threadId) {
-          activeThreadRef.current = nextSession.session.id;
-          setActiveThreadId(nextSession.session.id);
+      const run = (async () => {
+        const pageIdToRefresh = openPageIdRef.current;
+        const [nextDesk, nextSession, refreshedPage] = await Promise.all([
+          api.getDeskSnapshot(),
+          api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
+          pageIdToRefresh ? api.getPage(pageIdToRefresh).catch(() => null) : Promise.resolve(null),
+        ]);
+        setDesk(nextDesk);
+        if (refreshedPage && openPageIdRef.current === refreshedPage.id) {
+          const topicTitle =
+            nextDesk.topics.find((topic) => topic.id === refreshedPage.topicId)?.title ??
+            "主题文档";
+          setOpenPage({ page: refreshedPage, topicTitle });
+        }
+        if (activeThreadRef.current === threadId) {
+          setSession(nextSession);
+          if (nextSession.session.id !== threadId) {
+            activeThreadRef.current = nextSession.session.id;
+            setActiveThreadId(nextSession.session.id);
+          }
+        }
+        return { nextDesk, nextSession };
+      })();
+      loadInFlightRef.current = run;
+      try {
+        return await run;
+      } finally {
+        loadInFlightRef.current = null;
+        if (loadQueuedRef.current) {
+          loadQueuedRef.current = false;
+          void loadAll(activeThreadRef.current);
         }
       }
-      return { nextDesk, nextSession };
     },
     [api],
   );
+
+  const scheduleLoadAll = useCallback(() => {
+    if (refreshTimerRef.current !== null) return;
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void loadAll(activeThreadRef.current);
+    }, 50);
+  }, [loadAll]);
 
   useEffect(() => {
     let active = true;
@@ -856,7 +941,112 @@ export function CommandDeskApp({
             for await (const evt of api.subscribeDeskEvents(epoch, cursor, controller.signal)) {
               cursor = evt.id;
               if (!active) break;
-              await loadAll(activeThreadRef.current);
+              if (evt.event === "desk.run_started") {
+                const { threadId, runId, role, topicId } = evt.data;
+                setLiveStreams((prev) => ({
+                  ...prev,
+                  [threadId]: { runId, role, topicId, text: "", activities: [] },
+                }));
+                continue;
+              }
+              if (evt.event === "desk.text_delta") {
+                const { threadId, runId, role, delta } = evt.data;
+                setLiveStreams((prev) => {
+                  const cur = prev[threadId] ?? {
+                    runId,
+                    role,
+                    topicId: null,
+                    text: "",
+                    activities: [],
+                  };
+                  return {
+                    ...prev,
+                    [threadId]: { ...cur, runId, text: `${cur.text}${delta}` },
+                  };
+                });
+                continue;
+              }
+              if (evt.event === "desk.tool_activity") {
+                const {
+                  threadId,
+                  runId,
+                  role,
+                  topicId,
+                  phase,
+                  toolName,
+                  phrase,
+                  detail,
+                  isError,
+                  durationMs,
+                } = evt.data;
+                setLiveStreams((prev) => {
+                  const cur = prev[threadId] ?? {
+                    runId,
+                    role,
+                    topicId,
+                    text: "",
+                    activities: [],
+                  };
+                  const nextSteps = [...cur.activities];
+                  if (phase === "started") {
+                    nextSteps.push({
+                      id: crypto.randomUUID(),
+                      toolName,
+                      phrase,
+                      detail,
+                      phase: "started",
+                    });
+                  } else {
+                    let updated = false;
+                    for (let i = nextSteps.length - 1; i >= 0; i -= 1) {
+                      const step = nextSteps[i];
+                      if (step && step.toolName === toolName && step.phase === "started") {
+                        nextSteps[i] = {
+                          ...step,
+                          phase: "finished",
+                          ...(isError !== undefined ? { isError } : {}),
+                          ...(durationMs !== undefined ? { durationMs } : {}),
+                        };
+                        updated = true;
+                        break;
+                      }
+                    }
+                    if (!updated) {
+                      nextSteps.push({
+                        id: crypto.randomUUID(),
+                        toolName,
+                        phrase,
+                        detail,
+                        phase: "finished",
+                        ...(isError !== undefined ? { isError } : {}),
+                        ...(durationMs !== undefined ? { durationMs } : {}),
+                      });
+                    }
+                  }
+                  return {
+                    ...prev,
+                    [threadId]: { ...cur, runId, activities: nextSteps.slice(-8) },
+                  };
+                });
+                continue;
+              }
+              if (evt.event === "desk.run_finished") {
+                const { threadId, blockedToolAttempts } = evt.data;
+                setLiveStreams((prev) => {
+                  if (!(threadId in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[threadId];
+                  return next;
+                });
+                if (blockedToolAttempts.length > 0) {
+                  setBlockedHint(
+                    `安全闸门已拦截越权工具：${blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
+                  );
+                }
+                await loadAll(activeThreadRef.current);
+                continue;
+              }
+              scheduleLoadAll();
             }
           } catch {
             if (!active || controller.signal.aborted) break;
@@ -873,17 +1063,23 @@ export function CommandDeskApp({
     void bootstrap();
     return () => {
       active = false;
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       controller.abort();
     };
-  }, [api, loadAll]);
+  }, [api, loadAll, scheduleLoadAll]);
 
   const msgCount = session?.messages.length ?? 0;
   const attnCount = desk?.attentionItems.length ?? 0;
+  const activeLiveStream = liveStreams[activeThreadId];
+  const activeStreamTick = `${activeLiveStream?.text.length ?? 0}-${activeLiveStream?.activities.length ?? 0}`;
   useEffect(() => {
-    if (msgCount >= 0 || attnCount >= 0) {
+    if (msgCount >= 0 || attnCount >= 0 || activeStreamTick) {
       threadEndRef.current?.scrollIntoView({ block: "end" });
     }
-  }, [msgCount, attnCount]);
+  }, [msgCount, attnCount, activeStreamTick]);
 
   const topicMap = useMemo(
     () => new Map((desk?.topics ?? []).map((topic) => [topic.id, topic])),
@@ -1073,6 +1269,10 @@ export function CommandDeskApp({
     activeWorker?.lastReceipt?.page_id ??
     activeWorkerTopic?.workers.find((w) => w.id === activeWorker?.id)?.pageId ??
     null;
+  const isSplitPageOpen = Boolean(openPage && pageLayoutMode === "split");
+  const openPageLiveActivity = openPage
+    ? (liveStreams[openPage.page.threadId]?.activities.at(-1) ?? null)
+    : null;
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 bg-background text-foreground">
@@ -1080,7 +1280,9 @@ export function CommandDeskApp({
       <aside
         data-testid="desk-sidebar"
         aria-label="指挥台导航"
-        className="rk-scroll flex w-[268px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar p-3 text-sidebar-foreground"
+        className={`rk-scroll flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar p-3 text-sidebar-foreground ${
+          isSplitPageOpen ? "w-[228px]" : "w-[268px]"
+        }`}
       >
         <div className="mb-3 flex items-center justify-between px-2 pt-1">
           <div className="flex items-center gap-2">
@@ -1142,9 +1344,10 @@ export function CommandDeskApp({
               >
                 <button
                   type="button"
-                  onClick={() =>
-                    setCollapsedTopics((prev) => ({ ...prev, [topic.id]: !collapsed }))
-                  }
+                  onClick={() => {
+                    setSelectedTopicId(topic.id);
+                    setCollapsedTopics((prev) => ({ ...prev, [topic.id]: !collapsed }));
+                  }}
                   className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-start text-body-sm font-medium hover:bg-sidebar-accent"
                 >
                   {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
@@ -1395,6 +1598,8 @@ export function CommandDeskApp({
                     const liveWorker = allWorkers.find(
                       (entry) => entry.worker.id === parsedDispatch.workerSessionId,
                     )?.worker;
+                    const workerLiveStep =
+                      liveStreams[parsedDispatch.workerSessionId]?.activities.at(-1) ?? null;
                     const canStop = liveWorker?.workerState === "running";
                     return (
                       <li key={msg.id} className="flex flex-col items-stretch">
@@ -1405,12 +1610,31 @@ export function CommandDeskApp({
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="flex min-w-0 flex-1 items-center gap-2 text-foreground">
-                              <Sparkles size={14} className="shrink-0 text-status-working" />
+                              {canStop ? (
+                                <Loader2
+                                  size={14}
+                                  className="shrink-0 animate-spin text-status-working"
+                                />
+                              ) : (
+                                <Sparkles size={14} className="shrink-0 text-status-working" />
+                              )}
                               <span className="truncate">
                                 已派给「{parsedDispatch.topicTitle}」：{parsedDispatch.brief}
                               </span>
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
+                              {canStop || workerLiveStep ? (
+                                <span
+                                  data-testid="live-activity-indicator"
+                                  className="inline-flex items-center gap-1 rounded-full bg-status-working/10 px-2 py-0.5 text-caption text-status-working"
+                                >
+                                  <span className="max-w-[160px] truncate">
+                                    {workerLiveStep
+                                      ? `${workerLiveStep.phrase}${workerLiveStep.detail ? `：${workerLiveStep.detail}` : ""}`
+                                      : "后台启动中…"}
+                                  </span>
+                                </span>
+                              ) : null}
                               <button
                                 type="button"
                                 data-testid={`dispatch-toggle-prompt-${msg.id}`}
@@ -1507,6 +1731,53 @@ export function CommandDeskApp({
               </ol>
             )}
 
+            {/* Live Streaming Bubble for active thread */}
+            {activeLiveStream ? (
+              <div
+                data-testid="live-stream-bubble"
+                className="flex flex-col items-start gap-2 rounded-2xl border border-status-working/35 bg-card/80 px-4 py-3 text-body-sm"
+              >
+                {activeLiveStream.activities.length > 0 ? (
+                  <div className="flex w-full flex-col gap-1">
+                    {activeLiveStream.activities.map((step) => (
+                      <div
+                        key={step.id}
+                        className="flex items-center gap-2 text-caption text-muted-foreground"
+                      >
+                        {step.phase === "started" ? (
+                          <Loader2
+                            size={12}
+                            className="shrink-0 animate-spin text-status-working"
+                          />
+                        ) : step.isError ? (
+                          <AlertTriangle size={12} className="shrink-0 text-destructive" />
+                        ) : (
+                          <CheckCircle2 size={12} className="shrink-0 text-success" />
+                        )}
+                        <span className="truncate">
+                          {step.phrase}
+                          {step.detail ? `：${step.detail}` : ""}
+                        </span>
+                        {step.durationMs !== undefined ? (
+                          <span className="shrink-0 text-faint-foreground">
+                            {step.durationMs}ms
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="text-body text-foreground whitespace-pre-wrap wrap-anywhere">
+                  {activeLiveStream.text || (
+                    <span className="inline-flex items-center gap-1.5 text-caption text-muted-foreground">
+                      <Loader2 size={12} className="animate-spin text-status-working" />
+                      正在组织回应…
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
             {/* Inline 1: Dispatch Approval Cards (APPROVAL_DISPATCH) */}
             {isSecretaryView &&
               openAttentionItems
@@ -1555,70 +1826,90 @@ export function CommandDeskApp({
                   );
                 })}
 
-            {/* Inline 2: Single-line Worker Status Capsules */}
-            {isSecretaryView && allWorkers.length > 0 ? (
-              <section className="flex flex-col gap-2" aria-label="后台 Worker 状态胶囊">
-                {allWorkers.map(({ topic, worker }) => {
-                  const meta = getWorkerStateDisplay(worker);
-                  return (
-                    <button
-                      key={worker.id}
-                      type="button"
-                      data-testid={`worker-capsule-${worker.id}`}
-                      data-state={worker.workerState}
-                      onClick={() => void handleSelectThread(worker.id)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-full border px-3.5 py-2 text-start text-body-sm transition hover:bg-accent ${meta.badgeClass}`}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        {worker.workerState === "running" ? (
-                          <Loader2 size={14} className="shrink-0 animate-spin" />
-                        ) : (
-                          <span className={`size-2 shrink-0 rounded-full ${meta.dotClass}`} />
-                        )}
-                        <span className="truncate font-medium text-foreground">
-                          {topic.title} · {worker.name}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-label font-semibold">{meta.label}</span>
-                    </button>
-                  );
-                })}
-              </section>
-            ) : null}
-
-            {/* Inline 3: Living Page Cards in Secretary Stream */}
-            {isSecretaryView && allPages.size > 0 ? (
-              <section className="flex flex-col gap-2.5" aria-label="已产出 Page 卡片">
-                {[...allPages.values()].map(({ topic, page }) => {
-                  const workerReceipt = topic.workers.find(
-                    (w) => w.id === page.threadId,
-                  )?.lastReceipt;
-                  return (
-                    <button
-                      key={page.id}
-                      type="button"
-                      data-testid={`page-card-${page.id}`}
-                      onClick={() => void handleOpenPage(page.id)}
-                      className="flex w-full items-start gap-3 rounded-2xl border border-border bg-card p-3.5 text-start transition hover:bg-accent"
-                    >
-                      <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-muted text-status-working">
-                        <FileText size={18} />
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-2">
-                          <strong className="truncate text-body font-semibold">{page.title}</strong>
-                          <span className="rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
-                            {topic.title} · v{page.version}
+            {/* Inline 2 & 3: Compact Workspace Dock (Workers + Living Pages) */}
+            {isSecretaryView && (allWorkers.length > 0 || allPages.size > 0) ? (
+              <section
+                aria-label="工作区活页与执行状态"
+                className="flex flex-col gap-2 rounded-2xl border border-border/70 bg-card/40 p-3"
+              >
+                {allWorkers.length > 0 ? (
+                  <section className="flex flex-col gap-1.5" aria-label="后台 Worker 状态胶囊">
+                    {allWorkers.map(({ topic, worker }) => {
+                      const meta = getWorkerStateDisplay(worker);
+                      const workerStep = liveStreams[worker.id]?.activities.at(-1) ?? null;
+                      return (
+                        <button
+                          key={worker.id}
+                          type="button"
+                          data-testid={`worker-capsule-${worker.id}`}
+                          data-state={worker.workerState}
+                          onClick={() => void handleSelectThread(worker.id)}
+                          className={`flex w-full items-center justify-between gap-3 rounded-full border px-3.5 py-1.5 text-start text-body-sm transition hover:bg-accent ${meta.badgeClass}`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            {worker.workerState === "running" ? (
+                              <Loader2 size={14} className="shrink-0 animate-spin" />
+                            ) : (
+                              <span className={`size-2 shrink-0 rounded-full ${meta.dotClass}`} />
+                            )}
+                            <span className="truncate font-medium text-foreground">
+                              {topic.title} · {worker.name}
+                            </span>
+                            {worker.workerState === "running" && workerStep ? (
+                              <span className="truncate text-caption text-status-working">
+                                · {workerStep.phrase}
+                                {workerStep.detail ? `：${workerStep.detail}` : ""}
+                              </span>
+                            ) : null}
                           </span>
-                        </span>
-                        <span className="mt-1 block text-body-sm text-muted-foreground wrap-anywhere">
-                          {workerReceipt?.summary ?? page.preview}
-                        </span>
-                      </span>
-                      <ArrowUpRight size={16} className="mt-1 shrink-0 text-muted-foreground" />
-                    </button>
-                  );
-                })}
+                          <span className="shrink-0 text-label font-semibold">{meta.label}</span>
+                        </button>
+                      );
+                    })}
+                  </section>
+                ) : null}
+
+                {allPages.size > 0 ? (
+                  <section className="flex flex-col gap-2" aria-label="已产出 Page 卡片">
+                    {[...allPages.values()].map(({ topic, page }) => {
+                      const workerReceipt = topic.workers.find(
+                        (w) => w.id === page.threadId,
+                      )?.lastReceipt;
+                      const isOpenNow = openPage?.page.id === page.id;
+                      return (
+                        <button
+                          key={page.id}
+                          type="button"
+                          data-testid={`page-card-${page.id}`}
+                          onClick={() => void handleOpenPage(page.id)}
+                          className={`flex w-full items-start gap-3 rounded-xl border p-3 text-start transition hover:bg-accent ${
+                            isOpenNow
+                              ? "border-status-working/60 bg-status-working/10"
+                              : "border-border bg-card"
+                          }`}
+                        >
+                          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-muted text-status-working">
+                            <FileText size={16} />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-2">
+                              <strong className="min-w-0 flex-1 truncate text-body-sm font-semibold">
+                                {page.title}
+                              </strong>
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
+                                {topic.title} · v{page.version}
+                              </span>
+                            </span>
+                            <span className="mt-0.5 line-clamp-1 block text-caption text-muted-foreground wrap-anywhere">
+                              {workerReceipt?.summary ?? page.preview}
+                            </span>
+                          </span>
+                          <ArrowUpRight size={15} className="mt-1 shrink-0 text-muted-foreground" />
+                        </button>
+                      );
+                    })}
+                  </section>
+                ) : null}
               </section>
             ) : null}
 
@@ -1662,7 +1953,7 @@ export function CommandDeskApp({
             <div className="flex items-end gap-2">
               <textarea
                 data-testid="desk-input"
-                rows={2}
+                rows={1}
                 value={draft}
                 onChange={(e) => setDraft(e.currentTarget.value)}
                 onKeyDown={(e) => {
@@ -1673,10 +1964,14 @@ export function CommandDeskApp({
                 }}
                 placeholder={
                   isSecretaryView
-                    ? "告诉秘书你想推进的任务（如：帮我准备后端系统设计面试）…"
-                    : "向当前 Worker 发送旁路指令（发送后立即切入旁路接管）…"
+                    ? activeLiveStream
+                      ? "输入插话立即纠偏或补充…"
+                      : "给秘书下达任务…"
+                    : activeLiveStream
+                      ? "继续向 Worker 发送插话…"
+                      : "发送旁路指令（立即接管）…"
                 }
-                className="min-h-[44px] flex-1 resize-none bg-transparent px-2 py-1.5 text-body text-foreground focus:outline-none"
+                className="min-h-[42px] flex-1 resize-none bg-transparent px-2 py-2 text-body text-foreground focus:outline-none"
               />
               <button
                 type="submit"
@@ -1685,19 +1980,66 @@ export function CommandDeskApp({
                 className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-primary px-4 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:bg-primary-disabled disabled:text-muted-foreground"
               >
                 <Send size={14} />
-                {sending ? "处理中" : "发送"}
+                {sending ? "发送中" : activeLiveStream ? "插话" : "发送"}
               </button>
             </div>
           </form>
         </footer>
       </main>
 
+      {openPage ? (
+        <FullWidthPageReader
+          key={openPage.page.id}
+          page={openPage.page}
+          topicTitle={openPage.topicTitle}
+          layoutMode={pageLayoutMode}
+          liveActivity={openPageLiveActivity}
+          pendingApprovalItem={
+            openAttentionItems.find(
+              (item) => item.type === "APPROVAL_DISPATCH" && item.pageId === openPage.page.id,
+            ) ?? null
+          }
+          pendingReviewItem={
+            openAttentionItems.find(
+              (item) => item.type === "READY_FOR_REVIEW" && item.pageId === openPage.page.id,
+            ) ?? null
+          }
+          submittingAnnotations={submittingAnnotations}
+          onToggleLayoutMode={() =>
+            setPageLayoutMode((prev) => (prev === "split" ? "fullscreen" : "split"))
+          }
+          onToggleCheck={(blockId, checked) =>
+            handleToggleCheck(openPage.page.id, blockId, checked)
+          }
+          onAddAnnotation={(blockId, body) => handleAddAnnotation(openPage.page.id, blockId, body)}
+          onDeleteAnnotation={(annotationId) =>
+            handleDeleteAnnotation(openPage.page.id, annotationId)
+          }
+          onSubmitAnnotations={() => handleSubmitAnnotations(openPage.page.id)}
+          onGoToSecretary={() => {
+            setPageLayoutMode("split");
+            void handleSelectThread("secretary");
+          }}
+          onAcceptReview={(item) => handleResolveAttention(item, "resolve")}
+          onClose={() => {
+            openPageIdRef.current = null;
+            setOpenPage(null);
+          }}
+        />
+      ) : null}
+
       {/* Right Column: Quiet Attention Queue — MUST BE PHYSICALLY BLANK WHEN EMPTY */}
       <aside
         data-testid="desk-right-rail"
         data-empty={openAttentionItems.length === 0 ? "true" : "false"}
         aria-label="唤醒队列"
-        className="rk-scroll w-[300px] shrink-0 overflow-y-auto border-l border-sidebar-border bg-sidebar"
+        className={`rk-scroll shrink-0 overflow-y-auto bg-sidebar ${
+          openAttentionItems.length === 0 && isSplitPageOpen
+            ? "w-0 overflow-hidden border-l-0"
+            : isSplitPageOpen
+              ? "w-[268px] border-l border-sidebar-border"
+              : "w-[300px] border-l border-sidebar-border"
+        }`}
       >
         {openAttentionItems.length === 0 ? null : (
           <div className="flex flex-col gap-3 p-3.5">
@@ -1945,43 +2287,6 @@ export function CommandDeskApp({
           await loadAll(activeThreadId);
         }}
       />
-
-      {openPage ? (
-        <FullWidthPageReader
-          key={openPage.page.id}
-          page={openPage.page}
-          topicTitle={openPage.topicTitle}
-          pendingApprovalItem={
-            openAttentionItems.find(
-              (item) => item.type === "APPROVAL_DISPATCH" && item.pageId === openPage.page.id,
-            ) ?? null
-          }
-          pendingReviewItem={
-            openAttentionItems.find(
-              (item) => item.type === "READY_FOR_REVIEW" && item.pageId === openPage.page.id,
-            ) ?? null
-          }
-          submittingAnnotations={submittingAnnotations}
-          onToggleCheck={(blockId, checked) =>
-            handleToggleCheck(openPage.page.id, blockId, checked)
-          }
-          onAddAnnotation={(blockId, body) => handleAddAnnotation(openPage.page.id, blockId, body)}
-          onDeleteAnnotation={(annotationId) =>
-            handleDeleteAnnotation(openPage.page.id, annotationId)
-          }
-          onSubmitAnnotations={() => handleSubmitAnnotations(openPage.page.id)}
-          onGoToSecretary={() => {
-            openPageIdRef.current = null;
-            setOpenPage(null);
-            void handleSelectThread("secretary");
-          }}
-          onAcceptReview={(item) => handleResolveAttention(item, "resolve")}
-          onClose={() => {
-            openPageIdRef.current = null;
-            setOpenPage(null);
-          }}
-        />
-      ) : null}
     </div>
   );
 }
