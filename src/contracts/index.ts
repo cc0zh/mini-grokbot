@@ -56,6 +56,7 @@ export const workerToolIdSchema = z.enum([
   "web_search",
   "web_fetch",
   "request_user_decision",
+  "escalate_to_secretary",
 ]);
 export const workerReceiptStatusSchema = z.enum([
   "done",
