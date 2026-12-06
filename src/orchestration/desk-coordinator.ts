@@ -875,8 +875,10 @@ export class DeskCoordinator {
       pageId,
     });
 
-    setImmediate(
-      () => void this.runWorkerInBackground(prep.workerSessionId, prep.promptText, revisionContext),
+    setImmediate(() =>
+      this.runGuarded("worker_background_revision", () =>
+        this.runWorkerInBackground(prep.workerSessionId, prep.promptText, revisionContext),
+      ),
     );
 
     return {
@@ -1093,9 +1095,9 @@ export class DeskCoordinator {
       topicId: admission.topic?.id ?? body.topicId ?? null,
     });
 
-    setImmediate(
-      () =>
-        void this.runForegroundSubmission({
+    setImmediate(() =>
+      this.runGuarded("foreground_submission", () =>
+        this.runForegroundSubmission({
           threadId,
           sessionKind: admission.sessionKind,
           runId: admission.runId,
@@ -1105,6 +1107,7 @@ export class DeskCoordinator {
           ...(admission.worker ? { worker: admission.worker } : {}),
           ...(admission.topic ? { topic: admission.topic } : {}),
         }),
+      ),
     );
 
     return {
@@ -1269,9 +1272,9 @@ export class DeskCoordinator {
               nextQueued.topicId ??
               null,
           });
-          setImmediate(
-            () =>
-              void this.runForegroundSubmission({
+          setImmediate(() =>
+            this.runGuarded("queued_foreground_submission", () =>
+              this.runForegroundSubmission({
                 threadId,
                 sessionKind: nextAdmission.sessionKind,
                 runId: nextAdmission.runId,
@@ -1285,6 +1288,7 @@ export class DeskCoordinator {
                   ? { topic: nextAdmission.topic }
                   : {}),
               }),
+            ),
           );
         }
       }
@@ -1650,8 +1654,10 @@ export class DeskCoordinator {
             }
           : undefined;
         const workerTaskPrompt = turnOut.dispatchedPrompt ?? input.inputText;
-        setImmediate(
-          () => void this.runWorkerInBackground(workerSession.id, workerTaskPrompt, bgRevision),
+        setImmediate(() =>
+          this.runGuarded("worker_background_dispatch", () =>
+            this.runWorkerInBackground(workerSession.id, workerTaskPrompt, bgRevision),
+          ),
         );
       }
 
@@ -1918,13 +1924,10 @@ export class DeskCoordinator {
       });
       if (launchTarget) {
         const target = launchTarget;
-        setImmediate(
-          () =>
-            void this.runWorkerInBackground(
-              target.workerSessionId,
-              target.task,
-              target.revisionContext,
-            ),
+        setImmediate(() =>
+          this.runGuarded("worker_background_resume", () =>
+            this.runWorkerInBackground(target.workerSessionId, target.task, target.revisionContext),
+          ),
         );
       }
     }
@@ -2718,6 +2721,13 @@ export class DeskCoordinator {
         this.activeWorkers.delete(workerSessionId);
       }
     }
+  }
+
+  private runGuarded(label: string, fn: () => Promise<unknown>): void {
+    fn().catch((error: unknown) => {
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+      console.error(JSON.stringify({ type: "desk_background_error", label, message }));
+    });
   }
 
   stop(): void {

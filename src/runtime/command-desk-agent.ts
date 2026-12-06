@@ -300,7 +300,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
       resolve();
-    }, ms);
+    }, ms).unref();
     const onAbort = () => {
       clearTimeout(timer);
       reject(signal.reason);
