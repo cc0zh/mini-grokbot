@@ -31,6 +31,45 @@ export function readPage(db: DatabaseSync, threadId: string): Page | null {
   return pageSchema.parse({ ...page, blocks });
 }
 
+export function readPageById(db: DatabaseSync, pageId: string): TopicPage | null {
+  const row = db
+    .prepare(
+      `SELECT id, topic_id AS topicId, thread_id AS threadId, version, updated_at AS updatedAt,
+        updated_by_run_id AS updatedByRunId FROM pages WHERE id = ?`,
+    )
+    .get(pageId);
+  if (!row) return null;
+  const blocks = db
+    .prepare("SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position")
+    .all(String(row.id))
+    .map(({ id, text }) => ({ id, text: decodeText(text) }));
+  return topicPageSchema.parse({ ...row, blocks });
+}
+
+export function getPageTopicId(db: DatabaseSync, pageId: string): string | null {
+  const row = db.prepare("SELECT topic_id AS topicId FROM pages WHERE id = ?").get(pageId);
+  return row ? String(row.topicId) : null;
+}
+
+export function listPagesByTopic(db: DatabaseSync, topicId: string): TopicPage[] {
+  const rows = db
+    .prepare(
+      `SELECT id, topic_id AS topicId, thread_id AS threadId, version, updated_at AS updatedAt,
+        updated_by_run_id AS updatedByRunId FROM pages WHERE topic_id = ?
+       ORDER BY updated_at DESC, id DESC`,
+    )
+    .all(topicId);
+  const blockStmt = db.prepare(
+    "SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position",
+  );
+  return rows.map((row) => {
+    const blocks = blockStmt
+      .all(String(row.id))
+      .map(({ id, text }) => ({ id, text: decodeText(text) }));
+    return topicPageSchema.parse({ ...row, blocks });
+  });
+}
+
 export type TopicPageReadResult =
   | { ok: true; page: TopicPage }
   | { ok: false; code: "page_not_found" | "cross_topic_denied" };

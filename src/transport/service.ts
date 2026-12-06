@@ -2,9 +2,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { httpEndpoints } from "../contracts/index.js";
+import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
+import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { eventEpoch } from "../orchestration/events.js";
 import type { Relay } from "../orchestration/relay.js";
 import { RunService } from "../orchestration/runs.js";
+import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
 import { BotGroups } from "../state/bots.js";
 import { openDatabase } from "../state/db.js";
 
@@ -21,10 +24,12 @@ export function createService({
   dbPath,
   accessToken,
   relay,
+  env = process.env,
 }: {
   dbPath: string;
   accessToken: string;
   relay: Relay;
+  env?: NodeJS.ProcessEnv;
 }) {
   const {
     workspace,
@@ -40,6 +45,15 @@ export function createService({
     cancelRun,
     steerRun,
     events,
+    deskSnapshot,
+    createTopic,
+    deskSession,
+    deskSendMessage,
+    deskResolveAttention,
+    deskHandBackWorker,
+    deskStopWorker,
+    deskGetPage,
+    deskEvents,
   } = httpEndpoints;
   if (!workspace.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success) {
     throw new Error("ACCESS_TOKEN must be nonempty and contain no whitespace");
@@ -47,8 +61,14 @@ export function createService({
   const key = digest(accessToken);
   const db = openDatabase(dbPath);
   let runs: RunService;
+  let desk: DeskCoordinator;
   try {
     runs = new RunService(db, relay);
+    const capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
+      desk.store.getTopicCapabilityPackIds(topicId),
+    );
+    const deskRunner = createDeskAgentRunner({ env, capabilityRegistry });
+    desk = new DeskCoordinator(db, deskRunner);
   } catch (error) {
     db.close();
     throw error;
@@ -267,12 +287,155 @@ export function createService({
     return response;
   });
 
+  app.get(deskSnapshot.path, (c) =>
+    c.json(deskSnapshot.json[200].parse(desk.getDeskSnapshot()), 200),
+  );
+
+  app.post(createTopic.path, async (c) => {
+    const body = createTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (
+      !body.success ||
+      !canRoundTripText(body.data.title) ||
+      !canRoundTripText(body.data.memoryDoc)
+    ) {
+      return c.json(createTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    }
+    const created = desk.createTopic(body.data);
+    return c.json(createTopic.json[201].parse(created), 201);
+  });
+
+  app.get(deskSession.path, (c) => {
+    const params = deskSession.request.params.safeParse(c.req.param());
+    const snap = params.success ? desk.getSessionSnapshot(params.data.threadId) : null;
+    return snap
+      ? c.json(deskSession.json[200].parse(snap), 200)
+      : c.json(deskSession.json[404].parse({ error: { code: "thread_not_found" } }), 404);
+  });
+
+  app.post(deskSendMessage.path, async (c) => {
+    const params = deskSendMessage.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(deskSendMessage.json[404].parse({ error: { code: "thread_not_found" } }), 404);
+    }
+    const body = deskSendMessage.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripText(body.data.text)) {
+      return c.json(deskSendMessage.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    }
+    const res = await desk.sendMessage(params.data.threadId, body.data);
+    if (res.status === 200) return c.json(deskSendMessage.json[200].parse(res.data), 200);
+    return c.json(
+      deskSendMessage.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.post(deskResolveAttention.path, async (c) => {
+    const params = deskResolveAttention.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskResolveAttention.json[404].parse({ error: { code: "attention_not_found" } }),
+        404,
+      );
+    }
+    const body = deskResolveAttention.request.body.safeParse(
+      await c.req.json().catch(() => undefined),
+    );
+    if (!body.success) {
+      return c.json(
+        deskResolveAttention.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.resolveAttentionItem(params.data.attentionId, body.data.decision);
+    if (res.status === 200) return c.json(deskResolveAttention.json[200].parse(res.data), 200);
+    return c.json(
+      deskResolveAttention.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.post(deskHandBackWorker.path, (c) => {
+    const params = deskHandBackWorker.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskHandBackWorker.json[404].parse({ error: { code: "worker_not_found" } }),
+        404,
+      );
+    }
+    const res = desk.handBackWorker(params.data.workerId);
+    if (res.status === 200) {
+      return c.json(deskHandBackWorker.json[200].parse({ workerSession: res.workerSession }), 200);
+    }
+    return c.json(
+      deskHandBackWorker.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.post(deskStopWorker.path, (c) => {
+    const params = deskStopWorker.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(deskStopWorker.json[404].parse({ error: { code: "worker_not_found" } }), 404);
+    }
+    const res = desk.stopWorker(params.data.workerId);
+    if (res.status === 200) {
+      return c.json(deskStopWorker.json[200].parse({ workerSession: res.workerSession }), 200);
+    }
+    return c.json(deskStopWorker.json[res.status].parse({ error: { code: res.code } }), res.status);
+  });
+
+  app.get(deskGetPage.path, (c) => {
+    const params = deskGetPage.request.params.safeParse(c.req.param());
+    const page = params.success ? desk.getPage(params.data.pageId) : null;
+    return page
+      ? c.json(deskGetPage.json[200].parse(page), 200)
+      : c.json(deskGetPage.json[404].parse({ error: { code: "page_not_found" } }), 404);
+  });
+
+  app.get(deskEvents.path, (c) => {
+    const headers = deskEvents.request.headers.safeParse(c.req.header());
+    if (!headers.success) {
+      return c.json(deskEvents.json[400].parse({ error: { code: "invalid_event_cursor" } }), 400);
+    }
+    const lastEventId = headers.data["last-event-id"];
+    const match = lastEventId?.match(/^(?:([^:]+):)?(\d+)$/);
+    if (lastEventId !== undefined && !match) {
+      return c.json(deskEvents.json[400].parse({ error: { code: "invalid_event_cursor" } }), 400);
+    }
+    const epoch = match?.[1];
+    const cursor = match ? Number(match[2]) : 0;
+    if (!Number.isSafeInteger(cursor) || !desk.events.accepts(epoch, cursor)) {
+      return c.json(deskEvents.json[409].parse({ error: { code: "event_cursor_reset" } }), 409);
+    }
+    const response = streamSSE(c, async (stream) => {
+      const disconnected = new AbortController();
+      stream.onAbort(() => disconnected.abort());
+      const signal = AbortSignal.any([disconnected.signal, shutdown.signal]);
+      await stream.write(": connected\n\n");
+      for await (const frame of desk.events.follow(cursor, signal)) {
+        if (frame) {
+          await stream.writeSSE({
+            id: `${desk.events.eventEpoch}:${frame.id}`,
+            event: frame.event,
+            data: JSON.stringify(frame.data),
+          });
+        } else {
+          await stream.write(": keepalive\n\n");
+        }
+      }
+    });
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  });
+
   return {
     app,
+    desk,
     close() {
       if (shutdown.signal.aborted) return;
       shutdown.abort();
       try {
+        desk.stop();
         runs.stop();
       } finally {
         db.close();

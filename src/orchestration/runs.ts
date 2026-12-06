@@ -181,7 +181,9 @@ export class RunService {
   workspace(): Workspace {
     return this.transaction(() => {
       const groups = this.db
-        .prepare("SELECT id, name FROM threads WHERE session_kind = 'worker' ORDER BY rowid")
+        .prepare(
+          "SELECT id, name FROM threads WHERE session_kind = 'worker' AND parent_thread_id IS NULL ORDER BY rowid",
+        )
         .all()
         .map((row) => ({
           id: String(row.id),
@@ -190,7 +192,7 @@ export class RunService {
         }));
       const bots = this.db
         .prepare(
-          "SELECT id, name, color, role_summary AS roleSummary, instructions, allowed_tools AS allowedTools FROM bots WHERE deleted_at IS NULL ORDER BY rowid",
+          "SELECT id, name, color, role_summary AS roleSummary, instructions, allowed_tools AS allowedTools FROM bots WHERE deleted_at IS NULL AND id NOT IN ('desk-secretary', 'desk-worker') ORDER BY rowid",
         )
         .all()
         .map((row) =>

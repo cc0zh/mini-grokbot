@@ -5,7 +5,17 @@ import {
   type AttentionItemStatus,
   type AttentionItemType,
   attentionItemSchema,
+  type Bot,
+  type BotMessage,
+  botMessageSchema,
+  botNameKey,
+  botSchema,
   type CapabilityPackId,
+  type Message,
+  messageSchema,
+  type Run,
+  type RunFailure,
+  runSchema,
   type Schedule,
   type ScheduleKind,
   type ScheduleStatus,
@@ -14,6 +24,8 @@ import {
   secretarySessionSchema,
   type Topic,
   topicSchema,
+  type UserMessage,
+  userMessageSchema,
   V1_CAPABILITY_PACK_IDS,
   type WorkerReceipt,
   type WorkerSession,
@@ -105,6 +117,8 @@ function scheduleFromRow(row: Row): Schedule {
  * sessions, attention queue items, and lightweight schedules.
  */
 export class CommandDeskStore {
+  private txDepth = 0;
+
   constructor(private readonly db: DatabaseSync) {}
 
   createTopic(input: {
@@ -292,6 +306,276 @@ export class CommandDeskStore {
     return row ? workerFromRow(row) : null;
   }
 
+  listMessages(threadId: string): Message[] {
+    return this.db
+      .prepare(
+        "SELECT id, text, created_at, bot_id, run_id FROM messages WHERE thread_id = ? ORDER BY position",
+      )
+      .all(threadId)
+      .map((row) =>
+        messageSchema.parse(
+          row.bot_id === null
+            ? {
+                author: "user",
+                id: row.id,
+                text: decodeText(row.text),
+                createdAt: row.created_at,
+              }
+            : {
+                author: "bot",
+                id: row.id,
+                botId: row.bot_id,
+                runId: row.run_id,
+                text: decodeText(row.text),
+                createdAt: row.created_at,
+              },
+        ),
+      );
+  }
+
+  hasThread(threadId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM threads WHERE id = ?").get(threadId));
+  }
+
+  getThreadKind(threadId: string): "secretary" | "worker" | null {
+    const row = this.db.prepare("SELECT session_kind FROM threads WHERE id = ?").get(threadId);
+    if (!row) return null;
+    return row.session_kind === "secretary" ? "secretary" : "worker";
+  }
+
+  getActiveRunId(threadId: string): string | null {
+    const row = this.db
+      .prepare("SELECT id FROM runs WHERE thread_id = ? AND status = 'running' LIMIT 1")
+      .get(threadId);
+    return row ? String(row.id) : null;
+  }
+
+  getLatestRun(threadId: string): Run | null {
+    const row = this.db
+      .prepare("SELECT * FROM runs WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1")
+      .get(threadId);
+    if (!row) return null;
+    const botIds = this.db
+      .prepare("SELECT bot_id FROM run_bots WHERE thread_id = ? AND run_id = ? ORDER BY position")
+      .all(threadId, String(row.id))
+      .map((item) => String(item.bot_id));
+    return runSchema.parse(
+      row.status === "running"
+        ? {
+            id: row.id,
+            inputMessageId: row.input_message_id,
+            botIds,
+            startedAt: row.started_at,
+            status: "running",
+            activeBotId: row.active_bot_id,
+            handoffChainId: row.handoff_chain_id,
+            hop: Number(row.hop),
+          }
+        : row.status === "completed"
+          ? {
+              id: row.id,
+              inputMessageId: row.input_message_id,
+              botIds,
+              startedAt: row.started_at,
+              endedAt: row.ended_at,
+              status: "completed",
+              handoffChainId: row.handoff_chain_id,
+              hop: Number(row.hop),
+            }
+          : {
+              id: row.id,
+              inputMessageId: row.input_message_id,
+              botIds,
+              startedAt: row.started_at,
+              endedAt: row.ended_at,
+              reason: row.failure_code,
+              status: "failed",
+              handoffChainId: row.handoff_chain_id,
+              hop: Number(row.hop),
+            },
+    );
+  }
+
+  ensureSystemBot(input: Bot): void {
+    const bot = botSchema.parse(input);
+    const existing = this.db.prepare("SELECT 1 FROM bots WHERE id = ?").get(bot.id);
+    if (existing) return;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO bots (id, name, name_key, color, role_summary, instructions, allowed_tools, created_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(id) DO NOTHING`,
+      )
+      .run(
+        bot.id,
+        bot.name,
+        botNameKey(bot.name),
+        bot.color,
+        bot.roleSummary,
+        bot.instructions,
+        JSON.stringify(bot.allowedTools),
+        ts,
+      );
+  }
+
+  findRunBySubmission(
+    threadId: string,
+    submissionId: string,
+  ): {
+    runId: string;
+    status: string;
+    inputMessage: UserMessage;
+    assistantMessage: BotMessage | null;
+  } | null {
+    const row = this.db
+      .prepare(
+        "SELECT id, input_message_id, status FROM runs WHERE thread_id = ? AND submission_id = ?",
+      )
+      .get(threadId, encodeText(submissionId));
+    if (!row) return null;
+    const inputRow = this.db
+      .prepare("SELECT id, text, created_at FROM messages WHERE thread_id = ? AND id = ?")
+      .get(threadId, String(row.input_message_id));
+    if (!inputRow) return null;
+    const inputMessage = userMessageSchema.parse({
+      author: "user",
+      id: inputRow.id,
+      text: decodeText(inputRow.text),
+      createdAt: inputRow.created_at,
+    });
+    const botRow = this.db
+      .prepare(
+        "SELECT id, text, created_at, bot_id, run_id FROM messages WHERE thread_id = ? AND run_id = ? AND bot_id IS NOT NULL ORDER BY position DESC LIMIT 1",
+      )
+      .get(threadId, String(row.id));
+    const assistantMessage = botRow
+      ? botMessageSchema.parse({
+          author: "bot",
+          id: botRow.id,
+          botId: botRow.bot_id,
+          runId: botRow.run_id,
+          text: decodeText(botRow.text),
+          createdAt: botRow.created_at,
+        })
+      : null;
+    return {
+      runId: String(row.id),
+      status: String(row.status),
+      inputMessage,
+      assistantMessage,
+    };
+  }
+
+  startDeskRun(input: {
+    threadId: string;
+    botId: string;
+    submissionId: string;
+    userText: string;
+    reuseLatestUserMessage?: boolean;
+  }): { runId: string; inputMessage: UserMessage } {
+    const ts = nowIso();
+    let inputMessage: UserMessage | undefined;
+    if (input.reuseLatestUserMessage) {
+      const latestMsg = this.db
+        .prepare(
+          "SELECT id, text, created_at, bot_id FROM messages WHERE thread_id = ? ORDER BY position DESC LIMIT 1",
+        )
+        .get(input.threadId);
+      if (latestMsg && latestMsg.bot_id === null && decodeText(latestMsg.text) === input.userText) {
+        inputMessage = userMessageSchema.parse({
+          author: "user",
+          id: latestMsg.id,
+          text: input.userText,
+          createdAt: latestMsg.created_at,
+        });
+      }
+    }
+    if (!inputMessage) {
+      const msgId = randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO messages (thread_id, id, position, text, created_at, bot_id, run_id)
+           VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), ?, ?, NULL, NULL)`,
+        )
+        .run(input.threadId, msgId, input.threadId, encodeText(input.userText), ts);
+      inputMessage = userMessageSchema.parse({
+        author: "user",
+        id: msgId,
+        text: input.userText,
+        createdAt: ts,
+      });
+    }
+    const runId = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
+           handoff_chain_id, hop, handoff_note, active_bot_id, status, started_at)
+         VALUES (?, ?, ?, ?, NULL, ?, 0, NULL, NULL, 'running', ?)`,
+      )
+      .run(input.threadId, runId, encodeText(input.submissionId), inputMessage.id, runId, ts);
+    this.db
+      .prepare("INSERT INTO run_bots (thread_id, run_id, position, bot_id) VALUES (?, ?, 0, ?)")
+      .run(input.threadId, runId, input.botId);
+    this.db
+      .prepare("UPDATE runs SET active_bot_id = ? WHERE thread_id = ? AND id = ?")
+      .run(input.botId, input.threadId, runId);
+    return { runId, inputMessage };
+  }
+
+  completeDeskRun(input: {
+    threadId: string;
+    runId: string;
+    botId: string;
+    replyText: string;
+  }): BotMessage {
+    const ts = nowIso();
+    const message = botMessageSchema.parse({
+      author: "bot",
+      id: randomUUID(),
+      botId: input.botId,
+      runId: input.runId,
+      text: input.replyText,
+      createdAt: ts,
+    });
+    this.db
+      .prepare(
+        `UPDATE runs SET status = 'completed', active_bot_id = NULL, ended_at = ?
+         WHERE thread_id = ? AND id = ? AND status = 'running'`,
+      )
+      .run(ts, input.threadId, input.runId);
+    this.db
+      .prepare(
+        `INSERT INTO messages (thread_id, id, position, text, created_at, bot_id, run_id)
+         VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), ?, ?, ?, ?)`,
+      )
+      .run(
+        input.threadId,
+        message.id,
+        input.threadId,
+        encodeText(message.text),
+        ts,
+        message.botId,
+        message.runId,
+      );
+    return message;
+  }
+
+  failDeskRun(threadId: string, runId: string, reason: RunFailure): void {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE runs SET status = 'failed', active_bot_id = NULL, ended_at = ?, failure_code = ?
+         WHERE thread_id = ? AND id = ? AND status = 'running'`,
+      )
+      .run(ts, reason, threadId, runId);
+  }
+
+  getAttentionItem(id: string): AttentionItem | null {
+    const row = this.db.prepare("SELECT * FROM attention_items WHERE id = ?").get(id);
+    return row ? attentionFromRow(row) : null;
+  }
+
   appendUserMessage(threadId: string, text: string): string {
     const id = randomUUID();
     const ts = nowIso();
@@ -465,6 +749,21 @@ export class CommandDeskStore {
   }
 
   transaction<T>(operation: () => T, begin = "BEGIN IMMEDIATE"): T {
+    if (this.txDepth > 0) {
+      const sp = `sp_desk_${this.txDepth++}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const value = operation();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return value;
+      } catch (error) {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
+        throw error;
+      } finally {
+        this.txDepth--;
+      }
+    }
+    this.txDepth++;
     this.db.exec(begin);
     try {
       const value = operation();
@@ -473,6 +772,8 @@ export class CommandDeskStore {
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
+    } finally {
+      this.txDepth--;
     }
   }
 }

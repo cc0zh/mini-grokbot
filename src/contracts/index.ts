@@ -324,6 +324,117 @@ export const submittedRunSchema = z.strictObject({ run: runSchema, input: userMe
 export const steerRunSchema = z.strictObject({ submissionId: id, text: nonblankText });
 export const steeredRunSchema = z.strictObject({ run: runSchema, message: userMessageSchema });
 
+export const deskPageSummarySchema = z.strictObject({
+  id,
+  topicId: id,
+  threadId: id,
+  title: nonblankText,
+  version,
+  updatedAt: timestamp,
+  blockCount: z.int().nonnegative(),
+  preview: z.string(),
+});
+
+export const deskWorkerSummarySchema = workerSessionSchema.extend({
+  pageId: id.nullable(),
+  activeRunId: id.nullable(),
+});
+
+export const deskTopicViewSchema = topicSchema.extend({
+  workers: z.array(deskWorkerSummarySchema),
+  pages: z.array(deskPageSummarySchema),
+});
+
+export const deskSnapshotSchema = z.strictObject({
+  secretary: secretarySessionSchema,
+  topics: z.array(deskTopicViewSchema),
+  attentionItems: z.array(attentionItemSchema),
+  eventCursor: cursor,
+  eventEpoch: id,
+});
+
+export const deskSessionSnapshotSchema = z.strictObject({
+  session: z.union([secretarySessionSchema, workerSessionSchema]),
+  topic: topicSchema.nullable(),
+  messages: z.array(messageSchema),
+  page: topicPageSchema.nullable(),
+  attentionItems: z.array(attentionItemSchema),
+  latestRun: runSchema.nullable(),
+  eventCursor: cursor,
+  eventEpoch: id,
+});
+
+export const createTopicBodySchema = z.strictObject({
+  title: nonblankText.refine((text) => !text.includes("\0")),
+  capabilityPackIds: z
+    .array(capabilityPackIdSchema)
+    .refine((ids) => new Set(ids).size === ids.length)
+    .optional(),
+  autoDispatch: z.boolean().optional(),
+  memoryDoc: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+});
+
+export const deskSendMessageBodySchema = z.strictObject({
+  submissionId: id,
+  text: nonblankText.refine((text) => !text.includes("\0")),
+  topicId: id.optional(),
+});
+
+export const deskBlockedToolAttemptSchema = z.strictObject({
+  toolName: id,
+  code: id,
+});
+
+export const deskSendMessageResponseSchema = z.strictObject({
+  userMessage: userMessageSchema,
+  assistantMessage: botMessageSchema.nullable(),
+  workerSession: workerSessionSchema.nullable(),
+  attentionItem: attentionItemSchema.nullable(),
+  blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
+});
+
+export const deskResolveAttentionDecisionSchema = z.enum([
+  "approve",
+  "cancel",
+  "resolve",
+  "dismiss",
+]);
+
+export const deskResolveAttentionBodySchema = z.strictObject({
+  decision: deskResolveAttentionDecisionSchema,
+});
+
+export const deskResolveAttentionResponseSchema = z.strictObject({
+  attentionItem: attentionItemSchema,
+  workerSession: workerSessionSchema.nullable(),
+});
+
+export const deskWorkerActionResponseSchema = z.strictObject({
+  workerSession: workerSessionSchema,
+});
+
+export const deskUpdateReasonSchema = z.enum([
+  "topic_created",
+  "message_committed",
+  "attention_updated",
+  "worker_updated",
+  "page_updated",
+]);
+
+export const deskSseEvents = {
+  "desk.updated": z.strictObject({
+    reason: deskUpdateReasonSchema,
+    topicId: id.nullable(),
+    threadId: id.nullable(),
+    workerSessionId: id.nullable(),
+    attentionItemId: id.nullable(),
+    pageId: id.nullable(),
+  }),
+} as const;
+
 // Each named event uses JSON data and a positive decimal SSE id, monotonic within its thread.
 // A reconnect replays events with ids strictly greater than Last-Event-ID; keepalives are comments.
 export const sseEvents = {
@@ -543,6 +654,111 @@ export const httpEndpoints = {
       ...threadErrors,
     },
   },
+  deskSnapshot: {
+    method: "GET",
+    path: "/api/v1/desk",
+    request: { headers: privateHeaders, params: null, body: null },
+    json: { 200: deskSnapshotSchema, ...commonErrors },
+  },
+  createTopic: {
+    method: "POST",
+    path: "/api/v1/desk/topics",
+    request: { headers: privateHeaders, params: null, body: createTopicBodySchema },
+    json: { 201: deskTopicViewSchema, ...mutationErrors },
+  },
+  deskSession: {
+    method: "GET",
+    path: "/api/v1/desk/sessions/:threadId",
+    request: { headers: privateHeaders, params: threadParams, body: null },
+    json: { 200: deskSessionSnapshotSchema, ...threadErrors },
+  },
+  deskSendMessage: {
+    method: "POST",
+    path: "/api/v1/desk/sessions/:threadId/messages",
+    request: { headers: privateHeaders, params: threadParams, body: deskSendMessageBodySchema },
+    json: {
+      200: deskSendMessageResponseSchema,
+      ...mutationErrors,
+      404: apiError("thread_not_found"),
+      409: apiError("thread_busy", "worker_human_taken_over", "submission_conflict"),
+    },
+  },
+  deskResolveAttention: {
+    method: "POST",
+    path: "/api/v1/desk/attention/:attentionId/resolve",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ attentionId: id }),
+      body: deskResolveAttentionBodySchema,
+    },
+    json: {
+      200: deskResolveAttentionResponseSchema,
+      ...mutationErrors,
+      404: apiError("attention_not_found"),
+      409: apiError("attention_not_open", "worker_human_taken_over", "topic_not_found"),
+    },
+  },
+  deskHandBackWorker: {
+    method: "POST",
+    path: "/api/v1/desk/workers/:workerId/hand-back",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ workerId: id }),
+      body: null,
+    },
+    json: {
+      200: deskWorkerActionResponseSchema,
+      ...commonErrors,
+      404: apiError("worker_not_found"),
+      409: apiError("not_taken_over"),
+    },
+  },
+  deskStopWorker: {
+    method: "POST",
+    path: "/api/v1/desk/workers/:workerId/stop",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ workerId: id }),
+      body: null,
+    },
+    json: {
+      200: deskWorkerActionResponseSchema,
+      ...commonErrors,
+      404: apiError("worker_not_found"),
+      409: apiError("worker_human_taken_over"),
+    },
+  },
+  deskGetPage: {
+    method: "GET",
+    path: "/api/v1/desk/pages/:pageId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: null,
+    },
+    json: {
+      200: topicPageSchema,
+      ...commonErrors,
+      404: apiError("page_not_found"),
+    },
+  },
+  deskEvents: {
+    method: "GET",
+    path: "/api/v1/desk/events",
+    request: {
+      headers: privateHeaders.extend({
+        "last-event-id": z.string().max(128).optional(),
+      }),
+      params: null,
+      body: null,
+    },
+    sse: { 200: { contentType: "text/event-stream", events: deskSseEvents } },
+    json: {
+      400: apiError("invalid_event_cursor"),
+      409: apiError("event_cursor_reset"),
+      ...commonErrors,
+    },
+  },
 } as const;
 
 export type BotId = z.infer<typeof botIdSchema>;
@@ -602,3 +818,25 @@ export type SseEventName = keyof typeof sseEvents;
 export type SseEvent = {
   [Name in SseEventName]: { id: number; event: Name; data: z.infer<(typeof sseEvents)[Name]> };
 }[SseEventName];
+export type DeskPageSummary = z.infer<typeof deskPageSummarySchema>;
+export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
+export type DeskTopicView = z.infer<typeof deskTopicViewSchema>;
+export type DeskSnapshot = z.infer<typeof deskSnapshotSchema>;
+export type DeskSessionSnapshot = z.infer<typeof deskSessionSnapshotSchema>;
+export type CreateTopicBody = z.infer<typeof createTopicBodySchema>;
+export type DeskSendMessageBody = z.infer<typeof deskSendMessageBodySchema>;
+export type DeskBlockedToolAttempt = z.infer<typeof deskBlockedToolAttemptSchema>;
+export type DeskSendMessageResponse = z.infer<typeof deskSendMessageResponseSchema>;
+export type DeskResolveAttentionDecision = z.infer<typeof deskResolveAttentionDecisionSchema>;
+export type DeskResolveAttentionBody = z.infer<typeof deskResolveAttentionBodySchema>;
+export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
+export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
+export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
+export type DeskSseEventName = keyof typeof deskSseEvents;
+export type DeskSseEvent = {
+  [Name in DeskSseEventName]: {
+    id: number;
+    event: Name;
+    data: z.infer<(typeof deskSseEvents)[Name]>;
+  };
+}[DeskSseEventName];
