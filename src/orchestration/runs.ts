@@ -10,8 +10,6 @@ import {
   DEFAULT_BOT_TOOLS,
   type FailedRun,
   MAX_BOT_MEMORY_BYTES,
-  MAX_BOT_TURNS_PER_CHAIN,
-  MAX_HANDOFF_HOPS,
   type Message,
   mentionErrorSchema,
   messageSchema,
@@ -28,6 +26,7 @@ import {
   type ThreadSnapshot,
   threadSchema,
   userMessageSchema,
+  V1_CAPABILITY_PACK_IDS,
   type Workspace,
 } from "../contracts/index.js";
 import { PRESETS } from "../presets/index.js";
@@ -99,9 +98,6 @@ function runFromRow(db: DatabaseSync, row: Row) {
     startedAt: row.started_at,
     handoffChainId: row.handoff_chain_id,
     hop: Number(row.hop),
-    ...(row.handoff_note !== null && row.handoff_note !== undefined
-      ? { handoffNote: decodeText(row.handoff_note) }
-      : {}),
     status: row.status,
     botIds: db
       .prepare("SELECT bot_id FROM run_bots WHERE thread_id = ? AND run_id = ? ORDER BY position")
@@ -136,8 +132,13 @@ export class RunService {
     this.transaction(() => {
       if (db.prepare("SELECT 1 FROM threads LIMIT 1").get()) return;
       const createdAt = now();
+      const insertTopic = db.prepare(
+        `INSERT OR IGNORE INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
+         VALUES (?, ?, ?, 0, '', ?, ?)`,
+      );
       const insertThread = db.prepare(
-        "INSERT INTO threads (id, name, created_at) VALUES (?, ?, ?)",
+        `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+         VALUES (?, ?, 'worker', ?, NULL, 'idle', NULL, ?, ?)`,
       );
       const insertBot = db.prepare(`
         INSERT INTO bots (id, name, name_key, color, role_summary, instructions, allowed_tools, created_at)
@@ -146,8 +147,10 @@ export class RunService {
       const insertMember = db.prepare(
         "INSERT INTO thread_bots (thread_id, bot_id, position) VALUES (?, ?, ?)",
       );
+      const packsJson = JSON.stringify(V1_CAPABILITY_PACK_IDS);
       for (const preset of PRESETS) {
-        insertThread.run(preset.id, preset.name, createdAt);
+        insertTopic.run(preset.id, preset.name, packsJson, createdAt, createdAt);
+        insertThread.run(preset.id, preset.name, preset.id, createdAt, createdAt);
         for (const [position, data] of preset.bots.entries()) {
           const bot = botSchema.parse(data);
           insertBot.run(
@@ -178,7 +181,7 @@ export class RunService {
   workspace(): Workspace {
     return this.transaction(() => {
       const groups = this.db
-        .prepare("SELECT id, name FROM threads ORDER BY rowid")
+        .prepare("SELECT id, name FROM threads WHERE session_kind = 'worker' ORDER BY rowid")
         .all()
         .map((row) => ({
           id: String(row.id),
@@ -297,7 +300,6 @@ export class RunService {
       let botIds: BotOrder;
       let input: SubmittedRun["input"];
       let retryRunId: string | null = null;
-      let handoffNote: string | undefined;
       if ("retryRunId" in submission) {
         const prior = this.db
           .prepare("SELECT * FROM runs WHERE thread_id = ? AND id = ?")
@@ -312,7 +314,6 @@ export class RunService {
           return { status: 409, code: "bot_unavailable" };
         botIds = priorRun.botIds;
         retryRunId = priorRun.id;
-        handoffNote = priorRun.handoffNote;
         input = this.input(threadId, priorRun.inputMessageId);
       } else {
         const target = this.relay.resolveBotOrder(submission.text, members);
@@ -331,7 +332,6 @@ export class RunService {
         handoffChainId: runId,
         hop: 0,
         inputMessageId: input.id,
-        ...(handoffNote !== undefined ? { handoffNote } : {}),
         botIds,
         status: "running",
         activeBotId: null,
@@ -341,7 +341,7 @@ export class RunService {
         .prepare(`
         INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
           handoff_chain_id, hop, handoff_note, status, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'running', ?)
+        VALUES (?, ?, ?, ?, ?, ?, 0, NULL, 'running', ?)
       `)
         .run(
           threadId,
@@ -350,7 +350,6 @@ export class RunService {
           input.id,
           retryRunId,
           run.handoffChainId,
-          handoffNote !== undefined ? encodeText(handoffNote) : null,
           startedAt,
         );
       const insertBot = this.db.prepare(
@@ -432,20 +431,27 @@ export class RunService {
       if (!active || active.run.handoffChainId !== targetChainId) {
         return { status: 409, code: "run_not_running" };
       }
-      if (active.replyReady && !active.effects.hasHandoff()) {
+      if (active.replyReady) {
         return { status: 409, code: "run_not_running" };
       }
       const running = this.db
         .prepare("SELECT status FROM runs WHERE thread_id = ? AND id = ?")
         .get(threadId, active.run.id);
       if (running?.status !== "running") return { status: 409, code: "run_not_running" };
+      const ts = now();
       const message = userMessageSchema.parse({
         author: "user",
         id: randomUUID(),
         text: submission.text,
-        createdAt: now(),
+        createdAt: ts,
       });
       this.insertMessage(threadId, message);
+      this.db
+        .prepare(
+          `UPDATE threads SET worker_state = 'human_taken_over', updated_at = ?
+           WHERE id = ? AND session_kind = 'worker' AND parent_thread_id IS NOT NULL`,
+        )
+        .run(ts, threadId);
       const frame = this.events.record(threadId, "message.committed", message);
       const receipt: SteeredRun = { run: structuredClone(active.run), message };
       return { status: 200, receipt, frame, active };
@@ -597,7 +603,6 @@ export class RunService {
       active.roster.bots.find(({ id }) => id === botId)?.allowedTools ?? DEFAULT_BOT_TOOLS;
     const canWritePage = allowedTools.includes("write_page");
     const canWriteMemory = allowedTools.includes("write_memory");
-    const canHandoff = allowedTools.includes("handoff_to_bot");
     let tool: { id: string; name: string } | undefined;
     return {
       assertActive: () => {
@@ -630,7 +635,6 @@ export class RunService {
       },
       writePage: (change) => {
         if (!isTurn()) return { accepted: false, code: "inactive_run" };
-        if (active.effects.hasHandoff()) return { accepted: false, code: "handoff_staged" };
         if (!canWritePage) throw new Error("Bot is not allowed to use write_page");
         if (active.effects.hasPageChange()) {
           return { accepted: false, code: "change_already_staged" };
@@ -647,23 +651,6 @@ export class RunService {
           return { accepted: false, code: "memory_too_large" };
         }
         return active.effects.stageMemoryWrite(content);
-      },
-      handoffToBot: (targetBotId, handoffNote) => {
-        if (!isTurn()) return { accepted: false, code: "inactive_run" };
-        if (!canHandoff) throw new Error("Bot is not allowed to use handoff_to_bot");
-        if (targetBotId === botId) return { accepted: false, code: "self_handoff" };
-        if (!active.roster.memberIds.includes(targetBotId))
-          return { accepted: false, code: "bot_not_in_thread" };
-        if (active.effects.hasHandoff()) return { accepted: false, code: "handoff_already_staged" };
-        if (run.hop >= MAX_HANDOFF_HOPS) return { accepted: false, code: "hop_limit_reached" };
-        if (
-          this.chainBotTurnCount(threadId, run.handoffChainId, targetBotId) >=
-          MAX_BOT_TURNS_PER_CHAIN
-        ) {
-          return { accepted: false, code: "bot_turn_limit_reached" };
-        }
-        active.effects.stageHandoff(targetBotId, handoffNote);
-        return { accepted: true };
       },
       toolStarted: (toolCallId, toolName, phrase) => {
         if (!isTurn() || tool) return;
@@ -783,85 +770,23 @@ export class RunService {
         createdAt: endedAt,
       });
       this.insertMessage(threadId, message);
-      const { pageChange, handoff, memoryWrite } = active.effects;
+      const { pageChange, memoryWrite } = active.effects;
       const page = pageChange ? commitPage(this.db, threadId, run.id, endedAt, pageChange) : null;
       if (pageChange && !page) throw new Error("Staged Page write did not commit");
       if (memoryWrite !== undefined && botId) {
         this.writeBotMemory(botId, memoryWrite, endedAt, run.id);
       }
-      let nextRun: RunningRun | null = null;
-      if (handoff) {
-        const bot = active.roster.bots.find(({ id }) => id === handoff.botId);
-        if (
-          !bot ||
-          !active.roster.memberIds.includes(bot.id) ||
-          bot.id === botId ||
-          run.hop >= MAX_HANDOFF_HOPS ||
-          this.chainBotTurnCount(threadId, run.handoffChainId, bot.id) >= MAX_BOT_TURNS_PER_CHAIN
-        )
-          throw new Error("Staged handoff is no longer valid");
-        nextRun = {
-          id: randomUUID(),
-          handoffChainId: run.handoffChainId,
-          hop: run.hop + 1,
-          inputMessageId: run.inputMessageId,
-          ...(handoff.handoffNote ? { handoffNote: handoff.handoffNote } : {}),
-          botIds: [bot.id],
-          status: "running",
-          activeBotId: null,
-          startedAt: endedAt,
-        };
-        this.db
-          .prepare(`
-          INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
-            handoff_chain_id, hop, handoff_note, status, started_at)
-          VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, 'running', ?)
-        `)
-          .run(
-            threadId,
-            nextRun.id,
-            nextRun.inputMessageId,
-            nextRun.handoffChainId,
-            nextRun.hop,
-            handoff.handoffNote ? encodeText(handoff.handoffNote) : null,
-            endedAt,
-          );
-        this.db
-          .prepare("INSERT INTO run_bots (thread_id, run_id, position, bot_id) VALUES (?, ?, 0, ?)")
-          .run(threadId, nextRun.id, bot.id);
-      }
       const messageFrame = this.events.record(threadId, "message.committed", message);
       const completedFrame = this.events.record(threadId, "run.completed", {
         run: ended,
         page,
-        nextRun,
+        nextRun: null,
       });
-      return { frames: [messageFrame, completedFrame], nextRun };
+      return { frames: [messageFrame, completedFrame] };
     });
     if (!result) return null;
     for (const frame of result.frames) this.events.publish(threadId, frame);
-    if (result.nextRun) {
-      this.launch(
-        threadId,
-        result.nextRun,
-        active.roster,
-        performance.now(),
-        active.chainStartedAt,
-      );
-    }
     return result.frames.at(-1) ?? null;
-  }
-
-  private chainBotTurnCount(threadId: string, handoffChainId: string, botId: BotId): number {
-    const row = this.db
-      .prepare(`
-        SELECT COUNT(*) AS count
-        FROM runs r
-        JOIN run_bots rb ON rb.thread_id = r.thread_id AND rb.run_id = r.id
-        WHERE r.thread_id = ? AND r.handoff_chain_id = ? AND rb.bot_id = ?
-      `)
-      .get(threadId, handoffChainId, botId);
-    return Number(row?.count ?? 0);
   }
 
   private readBotMemory(botId: BotId): string {

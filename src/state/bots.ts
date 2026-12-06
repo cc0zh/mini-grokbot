@@ -10,6 +10,7 @@ import {
   DEFAULT_BOT_TOOLS,
   type UpdateBot,
   type UpdateGroup,
+  V1_CAPABILITY_PACK_IDS,
 } from "../contracts/index.js";
 
 const now = () => new Date().toISOString();
@@ -160,9 +161,19 @@ export class BotGroups {
         return { status: 409, code: "bot_unavailable" } as const;
       }
       const group = { id: randomUUID(), ...input };
+      const ts = now();
       this.db
-        .prepare("INSERT INTO threads (id, name, created_at) VALUES (?, ?, ?)")
-        .run(group.id, group.name, now());
+        .prepare(
+          `INSERT OR IGNORE INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
+           VALUES (?, ?, ?, 0, '', ?, ?)`,
+        )
+        .run(group.id, group.name, JSON.stringify(V1_CAPABILITY_PACK_IDS), ts, ts);
+      this.db
+        .prepare(
+          `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+           VALUES (?, ?, 'worker', ?, NULL, 'idle', NULL, ?, ?)`,
+        )
+        .run(group.id, group.name, group.id, ts, ts);
       this.insertMembers(group.id, group.botIds);
       return { group };
     });

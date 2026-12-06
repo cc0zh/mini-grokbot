@@ -2,8 +2,7 @@ import { z } from "zod";
 
 export const RUN_TIMEOUT_MS = 90_000;
 export const CHAIN_TIMEOUT_MS = 360_000;
-export const MAX_HANDOFF_HOPS = 6;
-export const MAX_BOT_TURNS_PER_CHAIN = 2;
+export const MAX_WORKER_RECEIPT_SUMMARY = 300;
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -17,12 +16,51 @@ export const botColorSchema = z.enum(["blue", "teal", "green", "orange", "pink",
 export const MAX_BOTS = 10;
 export const MAX_BOT_INSTRUCTIONS = 2000;
 export const MAX_BOT_ROLE_SUMMARY = 120;
-export const MAX_HANDOFF_NOTE = 400;
 export const MAX_BOT_MEMORY_BYTES = 4096;
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
-export const botToolIdSchema = z.enum(["write_page", "write_memory", "handoff_to_bot"]);
-export const DEFAULT_BOT_TOOLS = ["write_page", "write_memory", "handoff_to_bot"] as const;
+export const botToolIdSchema = z.enum(["write_page", "write_memory"]);
+export const DEFAULT_BOT_TOOLS = ["write_page", "write_memory"] as const;
+export const sessionKindSchema = z.enum(["secretary", "worker"]);
+export const workerStateSchema = z.enum([
+  "idle",
+  "running",
+  "waiting_user",
+  "human_taken_over",
+  "paused",
+  "done",
+  "stalled",
+]);
+export const attentionItemTypeSchema = z.enum([
+  "APPROVAL_DISPATCH",
+  "NEED_DECISION",
+  "READY_FOR_REVIEW",
+  "STALLED_OR_ERROR",
+]);
+export const attentionItemStatusSchema = z.enum(["open", "resolved", "dismissed"]);
+export const scheduleKindSchema = z.enum(["once", "recurring"]);
+export const scheduleStatusSchema = z.enum(["active", "paused", "completed"]);
+export const capabilityPackIdSchema = z.enum(["topic_memory", "web_search_fetch", "topic_page_rw"]);
+export const secretaryToolIdSchema = z.enum([
+  "dispatch_worker",
+  "stop_worker",
+  "get_worker_receipt",
+  "manage_schedule",
+  "list_topics",
+]);
+export const workerToolIdSchema = z.enum([
+  "write_page",
+  "read_page",
+  "write_memory",
+  "read_topic_memory",
+  "web_search",
+  "web_fetch",
+]);
+export const workerReceiptStatusSchema = z.enum(["done", "waiting_user", "stalled", "error"]);
+export const SECRETARY_TOOL_IDS = secretaryToolIdSchema.options;
+export const SECRETARY_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_IDS);
+export const WORKER_TOOL_IDS = workerToolIdSchema.options;
+export const V1_CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
 export const botAllowedToolsSchema = z
   .array(botToolIdSchema)
   .refine((ids) => new Set(ids).size === ids.length);
@@ -32,12 +70,20 @@ export const botMemorySchema = z
 export const botRoleSummarySchema = z
   .string()
   .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_ROLE_SUMMARY);
-export const handoffNoteSchema = z
-  .string()
-  .refine(
-    (text) =>
-      text.trim().length > 0 && !text.includes("\0") && [...text].length <= MAX_HANDOFF_NOTE,
-  );
+const receiptPlainText = nonblankText.refine(
+  (text) =>
+    !text.includes("\0") &&
+    [...text].length <= MAX_WORKER_RECEIPT_SUMMARY &&
+    !/<[a-zA-Z!/][^>]*>/.test(text) &&
+    !text.includes("```"),
+);
+export const workerReceiptSchema = z.strictObject({
+  status: workerReceiptStatusSchema,
+  summary: receiptPlainText,
+  page_id: id.optional(),
+  needs_user_input: receiptPlainText.optional(),
+  blocker: receiptPlainText.optional(),
+});
 const botFields = {
   name: botNameSchema,
   color: botColorSchema,
@@ -90,14 +136,13 @@ const runFields = {
   inputMessageId: id,
   botIds: botOrderSchema,
   startedAt: timestamp,
-  handoffNote: handoffNoteSchema.optional(),
 };
 export const runningRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.running),
   activeBotId: botIdSchema.nullable(),
   handoffChainId: id,
-  hop: z.int().min(0).max(MAX_HANDOFF_HOPS),
+  hop: z.int().nonnegative(),
 });
 export const completedRunSchema = z.strictObject({
   ...runFields,
@@ -130,6 +175,80 @@ export const pageSchema = z.strictObject({
   blocks: z.array(pageBlockSchema).min(1),
   updatedAt: timestamp,
   updatedByRunId: id,
+});
+export const topicPageSchema = pageSchema.extend({ topicId: id });
+export const topicSchema = z.strictObject({
+  id,
+  title: nonblankText.refine((text) => !text.includes("\0")),
+  capabilityPackIds: z
+    .array(capabilityPackIdSchema)
+    .refine((ids) => new Set(ids).size === ids.length),
+  autoDispatch: z.boolean(),
+  memoryDoc: z.string().refine((text) => !text.includes("\0")),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const workerSessionSchema = z.strictObject({
+  id,
+  name: nonblankText.refine((text) => !text.includes("\0")),
+  sessionKind: z.literal("worker"),
+  topicId: id,
+  parentThreadId: id.nullable(),
+  workerState: workerStateSchema,
+  lastReceipt: workerReceiptSchema.nullable(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const secretarySessionSchema = z.strictObject({
+  id,
+  name: nonblankText.refine((text) => !text.includes("\0")),
+  sessionKind: z.literal("secretary"),
+  topicId: z.null(),
+  parentThreadId: z.null(),
+  workerState: z.null(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const attentionItemSchema = z.strictObject({
+  id,
+  type: attentionItemTypeSchema,
+  status: attentionItemStatusSchema,
+  topicId: id,
+  workerSessionId: id.nullable(),
+  pageId: id.nullable(),
+  payload: z.record(z.string(), z.unknown()),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+  resolvedAt: timestamp.nullable(),
+});
+export const pageCheckStateSchema = z.strictObject({
+  pageId: id,
+  blockId: id,
+  checked: z.boolean(),
+  updatedAt: timestamp,
+});
+export const pageAnnotationSchema = z.strictObject({
+  id,
+  pageId: id,
+  blockId: id,
+  body: nonblankText.refine((text) => !text.includes("\0")),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const scheduleSchema = z.strictObject({
+  id,
+  topicId: id,
+  workerSessionId: id.nullable(),
+  kind: scheduleKindSchema,
+  cronExpr: z.string().nullable(),
+  runAt: timestamp.nullable(),
+  taskPrompt: nonblankText.refine((text) => !text.includes("\0")),
+  status: scheduleStatusSchema,
+  lastDigestHash: z.string().nullable(),
+  lastRunAt: timestamp.nullable(),
+  nextRunAt: timestamp.nullable(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
 });
 
 export const pageChangeSchema = z.discriminatedUnion("operation", [
@@ -166,7 +285,6 @@ export const pageWriteResultSchema = z.discriminatedUnion("accepted", [
       "unknown_block",
       "cannot_delete_last_block",
       "change_already_staged",
-      "handoff_staged",
     ]),
   }),
 ]);
@@ -175,7 +293,7 @@ export const memoryWriteResultSchema = z.discriminatedUnion("accepted", [
   z.strictObject({ accepted: z.literal(true) }),
   z.strictObject({
     accepted: z.literal(false),
-    code: z.enum(["inactive_run", "memory_already_staged", "memory_too_large", "handoff_staged"]),
+    code: z.enum(["inactive_run", "memory_already_staged", "memory_too_large"]),
   }),
 ]);
 
@@ -451,21 +569,29 @@ export type FailedRun = z.infer<typeof failedRunSchema>;
 export type RunFailure = z.infer<typeof runFailureSchema>;
 export type PageBlock = z.infer<typeof pageBlockSchema>;
 export type Page = z.infer<typeof pageSchema>;
+export type TopicPage = z.infer<typeof topicPageSchema>;
 export type PageChange = z.infer<typeof pageChangeSchema>;
 export type PageWriteResult = z.infer<typeof pageWriteResultSchema>;
 export type MemoryWriteResult = z.infer<typeof memoryWriteResultSchema>;
-export type HandoffResult =
-  | { accepted: true }
-  | {
-      accepted: false;
-      code:
-        | "inactive_run"
-        | "self_handoff"
-        | "bot_not_in_thread"
-        | "handoff_already_staged"
-        | "hop_limit_reached"
-        | "bot_turn_limit_reached";
-    };
+export type SessionKind = z.infer<typeof sessionKindSchema>;
+export type WorkerState = z.infer<typeof workerStateSchema>;
+export type AttentionItemType = z.infer<typeof attentionItemTypeSchema>;
+export type AttentionItemStatus = z.infer<typeof attentionItemStatusSchema>;
+export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
+export type ScheduleStatus = z.infer<typeof scheduleStatusSchema>;
+export type CapabilityPackId = z.infer<typeof capabilityPackIdSchema>;
+export type SecretaryToolId = z.infer<typeof secretaryToolIdSchema>;
+export type WorkerToolId = z.infer<typeof workerToolIdSchema>;
+export type ToolId = SecretaryToolId | WorkerToolId;
+export type WorkerReceiptStatus = z.infer<typeof workerReceiptStatusSchema>;
+export type WorkerReceipt = z.infer<typeof workerReceiptSchema>;
+export type Topic = z.infer<typeof topicSchema>;
+export type WorkerSession = z.infer<typeof workerSessionSchema>;
+export type SecretarySession = z.infer<typeof secretarySessionSchema>;
+export type AttentionItem = z.infer<typeof attentionItemSchema>;
+export type PageCheckState = z.infer<typeof pageCheckStateSchema>;
+export type PageAnnotation = z.infer<typeof pageAnnotationSchema>;
+export type Schedule = z.infer<typeof scheduleSchema>;
 export type Workspace = z.infer<typeof workspaceSchema>;
 export type ThreadSnapshot = z.infer<typeof threadSnapshotSchema>;
 export type SubmitRun = z.infer<typeof submitRunSchema>;

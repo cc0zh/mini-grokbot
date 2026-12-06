@@ -20,7 +20,8 @@
     "dev": "vite",
     "preview": "vite preview",
     "pretest": "pnpm run build",
-    "test": "node scripts/verify-bot-team.mjs"
+    "test": "node scripts/verify-bot-team.mjs",
+    "verify:p0": "node scripts/verify-p0.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",
