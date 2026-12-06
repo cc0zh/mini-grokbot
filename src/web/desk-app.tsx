@@ -26,11 +26,13 @@ import type {
   DeskWorkerSummary,
 } from "../contracts/index.js";
 import { AttentionRail } from "./desk/AttentionRail.js";
+import { CommandPalette } from "./desk/CommandPalette.js";
 import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
 import { FullWidthPageReader } from "./desk/LivingPageReader.js";
 import { getWorkerStateDisplay, type LiveThreadStream, timeFormatter } from "./desk/meta.js";
 import { parseAnnotationFastLane, parseDeskDispatch, parseDeskUpdates } from "./desk/parsers.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
+import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
 import { ApiError, createDeskApi } from "./desk-api.js";
 
 export function CommandDeskApp({
@@ -51,6 +53,28 @@ export function CommandDeskApp({
   const [bannerError, setBannerError] = useState("");
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [sidebarCompact, setSidebarCompact] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
+
+  const handleChangeThemeMode = useCallback((mode: ThemeMode) => {
+    setThemeMode(mode);
+    applyThemeMode(mode);
+  }, []);
+
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      } else if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
+        event.preventDefault();
+        setSidebarCompact((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
   const [openPage, setOpenPage] = useState<{ page: DeskPageDetail; topicTitle: string } | null>(
     null,
   );
@@ -480,6 +504,8 @@ export function CommandDeskApp({
         activeThreadId={activeThreadId}
         isSecretaryView={isSecretaryView}
         isSplitPageOpen={isSplitPageOpen}
+        compact={sidebarCompact}
+        themeMode={themeMode}
         openAttentionCount={openAttentionItems.length}
         collapsedTopics={collapsedTopics}
         onSelectThread={(threadId) => void handleSelectThread(threadId)}
@@ -489,11 +515,14 @@ export function CommandDeskApp({
           setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
         }
         onOpenCreateTopic={() => setCreateTopicOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onToggleCompact={() => setSidebarCompact((prev) => !prev)}
+        onChangeThemeMode={handleChangeThemeMode}
       />
 
       {/* Center Column: Secretary Command Thread OR Direct Worker Bypass Thread */}
       <main data-testid="desk-center" className="flex min-w-0 flex-1 flex-col bg-background">
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-border px-4 sm:px-6">
+        <header className="desk-glass-bar flex h-14 shrink-0 items-center justify-between border-b border-border/80 px-4 sm:px-6">
           {isSecretaryView ? (
             <div className="flex items-center gap-2.5">
               <h1 className="text-heading3 font-semibold">秘书</h1>
@@ -1046,6 +1075,22 @@ export function CommandDeskApp({
           </div>
         </section>
 
+        {/* Docked Attention Tray above Composer — physically blank when empty */}
+        <AttentionRail
+          items={openAttentionItems}
+          topicMap={topicMap}
+          busyActionId={busyActionId}
+          decisionNotes={decisionNotes}
+          onChangeDecisionNote={(attentionId, note) =>
+            setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }))
+          }
+          onResolveAttention={(item, decision, note) =>
+            void handleResolveAttention(item, decision, note)
+          }
+          onSelectThread={(threadId) => void handleSelectThread(threadId)}
+          onOpenPage={(pageId) => void handleOpenPage(pageId)}
+        />
+
         {/* Bottom Composer */}
         <footer
           data-testid="desk-composer"
@@ -1157,23 +1202,6 @@ export function CommandDeskApp({
         />
       ) : null}
 
-      {/* Right Column: Quiet Attention Queue — MUST BE PHYSICALLY BLANK WHEN EMPTY */}
-      <AttentionRail
-        items={openAttentionItems}
-        topicMap={topicMap}
-        isSplitPageOpen={isSplitPageOpen}
-        busyActionId={busyActionId}
-        decisionNotes={decisionNotes}
-        onChangeDecisionNote={(attentionId, note) =>
-          setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }))
-        }
-        onResolveAttention={(item, decision, note) =>
-          void handleResolveAttention(item, decision, note)
-        }
-        onSelectThread={(threadId) => void handleSelectThread(threadId)}
-        onOpenPage={(pageId) => void handleOpenPage(pageId)}
-      />
-
       <CreateTopicDialog
         open={createTopicOpen}
         onClose={() => setCreateTopicOpen(false)}
@@ -1181,6 +1209,20 @@ export function CommandDeskApp({
           await api.createTopic(input);
           await loadAll(activeThreadId);
         }}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        topics={desk?.topics ?? []}
+        attentionItems={openAttentionItems}
+        themeMode={themeMode}
+        sidebarCompact={sidebarCompact}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectThread={(threadId) => void handleSelectThread(threadId)}
+        onOpenPage={(pageId) => void handleOpenPage(pageId)}
+        onOpenCreateTopic={() => setCreateTopicOpen(true)}
+        onChangeThemeMode={handleChangeThemeMode}
+        onToggleSidebarCompact={() => setSidebarCompact((prev) => !prev)}
       />
     </div>
   );

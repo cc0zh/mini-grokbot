@@ -5,7 +5,6 @@ import { ATTENTION_TITLE } from "./meta.js";
 export function AttentionRail({
   items,
   topicMap,
-  isSplitPageOpen,
   busyActionId,
   decisionNotes,
   onChangeDecisionNote,
@@ -15,7 +14,6 @@ export function AttentionRail({
 }: {
   items: AttentionItem[];
   topicMap: Map<string, DeskTopicView>;
-  isSplitPageOpen: boolean;
   busyActionId: string | null;
   decisionNotes: Record<string, string>;
   onChangeDecisionNote: (attentionId: string, note: string) => void;
@@ -28,22 +26,20 @@ export function AttentionRail({
   onOpenPage: (pageId: string) => void;
 }) {
   return (
-    <aside
+    <section
       data-testid="desk-right-rail"
       data-empty={items.length === 0 ? "true" : "false"}
       aria-label="唤醒队列"
-      className={`rk-scroll shrink-0 overflow-y-auto bg-sidebar ${
-        items.length === 0 && isSplitPageOpen
-          ? "w-0 overflow-hidden border-l-0"
-          : isSplitPageOpen
-            ? "w-[268px] border-l border-sidebar-border"
-            : "w-[300px] border-l border-sidebar-border"
-      }`}
+      className={
+        items.length === 0
+          ? "min-h-[1px] w-full shrink-0"
+          : "rk-scroll max-h-[36vh] w-full shrink-0 overflow-y-auto border-t border-border/80 bg-sidebar/75 px-4 py-2.5 backdrop-blur-md sm:px-6"
+      }
     >
       {items.length === 0 ? null : (
-        <div className="flex flex-col gap-3 p-3.5">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-body-sm font-semibold text-foreground">需要你的注意力</h2>
+        <div className="mx-auto flex w-full max-w-[48rem] flex-col gap-2.5">
+          <div className="flex items-center justify-between px-0.5">
+            <h2 className="text-label font-semibold text-foreground">需要你的注意力</h2>
             <span className="rounded-full bg-warning/20 px-2 py-0.5 text-caption font-semibold text-warning">
               {items.length}
             </span>
@@ -76,10 +72,10 @@ export function AttentionRail({
                 key={item.id}
                 data-testid={`attention-item-${item.id}`}
                 data-attention-type={item.type}
-                className={`rounded-2xl border p-3.5 ${
+                className={`desk-fade-up rounded-2xl border p-3.5 shadow-2xs transition ${
                   isStalledOrError
                     ? "border-destructive/40 bg-destructive/5"
-                    : "border-border bg-card"
+                    : "border-border/80 bg-card"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -265,6 +261,6 @@ export function AttentionRail({
           })}
         </div>
       )}
-    </aside>
+    </section>
   );
 }
