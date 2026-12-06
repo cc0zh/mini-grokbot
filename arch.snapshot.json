@@ -4,7 +4,7 @@
     "governance": 2,
     "orchestration": 8,
     "presets": 1,
-    "runtime": 8,
+    "runtime": 9,
     "state": 5,
     "transport": 2,
     "web": 18
@@ -51,6 +51,7 @@
     "manage_schedule (control)",
     "read_page (read)",
     "read_topic_memory (read)",
+    "request_user_decision (control)",
     "stop_worker (control)",
     "web_fetch (read)",
     "web_search (read)",
@@ -186,7 +187,8 @@
       "done",
       "waiting_user",
       "stalled",
-      "error"
+      "error",
+      "interrupted"
     ],
     "workerStateSchema": [
       "idle",
@@ -203,7 +205,8 @@
       "write_memory",
       "read_topic_memory",
       "web_search",
-      "web_fetch"
+      "web_fetch",
+      "request_user_decision"
     ]
   }
 }

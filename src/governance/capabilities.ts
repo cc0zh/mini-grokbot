@@ -31,16 +31,15 @@ export const V1_CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPa
     }),
   });
 
-export const TOOL_CAPABILITY_PACK: Readonly<Record<WorkerToolId, CapabilityPackId>> = Object.freeze(
-  {
+export const TOOL_CAPABILITY_PACK: Readonly<Partial<Record<WorkerToolId, CapabilityPackId>>> =
+  Object.freeze({
     read_topic_memory: "topic_memory",
     write_memory: "topic_memory",
     web_search: "web_search_fetch",
     web_fetch: "web_search_fetch",
     read_page: "topic_page_rw",
     write_page: "topic_page_rw",
-  },
-);
+  });
 
 export type TopicAccessDecision =
   | { allowed: true }
@@ -83,6 +82,9 @@ export function createTopicCapabilityRegistry(
         for (const tool of pack.tools) {
           if (!tools.includes(tool)) tools.push(tool);
         }
+      }
+      if (!tools.includes("request_user_decision")) {
+        tools.push("request_user_decision");
       }
       return tools;
     },

@@ -78,6 +78,26 @@ const WORKER_STATE_META: Record<
   },
 };
 
+function getWorkerStateDisplay(worker: {
+  workerState: WorkerState;
+  lastReceipt: { status: string } | null;
+}): {
+  statusKey: string;
+  label: string;
+  dotClass: string;
+  badgeClass: string;
+} {
+  if (worker.workerState === "stalled" && worker.lastReceipt?.status === "interrupted") {
+    return {
+      statusKey: "interrupted",
+      label: "重启中断",
+      dotClass: "bg-destructive",
+      badgeClass: "border-destructive/40 bg-destructive/10 text-destructive",
+    };
+  }
+  return { statusKey: worker.workerState, ...WORKER_STATE_META[worker.workerState] };
+}
+
 const CAPABILITY_LABELS: Record<CapabilityPackId, string> = {
   topic_memory: "主题资料 / 记忆",
   web_search_fetch: "联网搜索 / 读网页",
@@ -788,6 +808,7 @@ export function CommandDeskApp({
   const [blockedHint, setBlockedHint] = useState("");
   const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
   const [expandedUpdates, setExpandedUpdates] = useState<Record<string, boolean>>({});
+  const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const threadEndRef = useRef<HTMLDivElement>(null);
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
@@ -995,11 +1016,18 @@ export function CommandDeskApp({
   async function handleResolveAttention(
     item: AttentionItem,
     decision: "approve" | "cancel" | "resolve" | "dismiss",
+    note?: string,
   ) {
     setBusyActionId(item.id);
     setBannerError("");
     try {
-      await api.resolveAttention(item.id, decision);
+      await api.resolveAttention(item.id, decision, note);
+      setDecisionNotes((prev) => {
+        if (!(item.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
       await loadAll(activeThreadId);
     } catch (error) {
       setBannerError(
@@ -1128,13 +1156,14 @@ export function CommandDeskApp({
                 {!collapsed ? (
                   <div className="mt-1 space-y-1 pl-3">
                     {topic.workers.map((worker) => {
-                      const meta = WORKER_STATE_META[worker.workerState];
+                      const meta = getWorkerStateDisplay(worker);
                       const active = activeThreadId === worker.id;
                       return (
                         <button
                           key={worker.id}
                           type="button"
                           data-testid={`nav-worker-${worker.id}`}
+                          data-worker-status={meta.statusKey}
                           aria-current={active ? "page" : undefined}
                           onClick={() => void handleSelectThread(worker.id)}
                           className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-label transition ${
@@ -1259,7 +1288,7 @@ export function CommandDeskApp({
               <span>
                 当前状态：
                 <strong className="mx-1 text-foreground">
-                  {WORKER_STATE_META[activeWorker.workerState].label}
+                  {getWorkerStateDisplay(activeWorker).label}
                 </strong>
                 · 在下方直接发消息将立即切入「旁路接管中」
               </span>
@@ -1530,7 +1559,7 @@ export function CommandDeskApp({
             {isSecretaryView && allWorkers.length > 0 ? (
               <section className="flex flex-col gap-2" aria-label="后台 Worker 状态胶囊">
                 {allWorkers.map(({ topic, worker }) => {
-                  const meta = WORKER_STATE_META[worker.workerState];
+                  const meta = getWorkerStateDisplay(worker);
                   return (
                     <button
                       key={worker.id}
@@ -1680,6 +1709,9 @@ export function CommandDeskApp({
             </div>
             {openAttentionItems.map((item) => {
               const topicTitle = topicMap.get(item.topicId)?.title ?? item.topicId;
+              const isInterrupted =
+                item.type === "STALLED_OR_ERROR" && item.payload.status === "interrupted";
+              const isStalledOrError = item.type === "STALLED_OR_ERROR";
               const summary =
                 typeof item.payload.summary === "string"
                   ? item.payload.summary
@@ -1688,21 +1720,41 @@ export function CommandDeskApp({
                     : typeof item.payload.blocker === "string"
                       ? item.payload.blocker
                       : "";
+              const needsUserInput =
+                typeof item.payload.needs_user_input === "string"
+                  ? item.payload.needs_user_input
+                  : "";
+              const decisionOptions = Array.isArray(item.payload.options)
+                ? item.payload.options.filter(
+                    (opt): opt is string => typeof opt === "string" && opt.trim().length > 0,
+                  )
+                : [];
+              const currentDecisionNote = decisionNotes[item.id] ?? "";
               return (
                 <div
                   key={item.id}
                   data-testid={`attention-item-${item.id}`}
                   data-attention-type={item.type}
-                  className="rounded-2xl border border-border bg-card p-3.5"
+                  className={`rounded-2xl border p-3.5 ${
+                    isStalledOrError
+                      ? "border-destructive/40 bg-destructive/5"
+                      : "border-border bg-card"
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1 text-label font-semibold text-warning">
+                    <span
+                      className={`inline-flex items-center gap-1 text-label font-semibold ${
+                        isStalledOrError ? "text-destructive" : "text-warning"
+                      }`}
+                    >
                       {item.type === "READY_FOR_REVIEW" ? (
                         <CheckCircle2 size={14} className="text-success" />
+                      ) : isStalledOrError ? (
+                        <AlertTriangle size={14} className="text-destructive" />
                       ) : (
                         <Bell size={14} />
                       )}
-                      {ATTENTION_TITLE[item.type]}
+                      {isInterrupted ? "重启中断" : ATTENTION_TITLE[item.type]}
                     </span>
                     <span className="rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
                       {topicTitle}
@@ -1711,61 +1763,79 @@ export function CommandDeskApp({
                   {summary ? (
                     <p className="mt-2 text-body-sm text-foreground wrap-anywhere">{summary}</p>
                   ) : null}
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {item.type === "APPROVAL_DISPATCH" ? (
-                      <>
+                  {item.type === "NEED_DECISION" && needsUserInput ? (
+                    <p className="mt-1.5 text-caption text-muted-foreground wrap-anywhere">
+                      {needsUserInput}
+                    </p>
+                  ) : null}
+                  {item.type === "NEED_DECISION" ? (
+                    <div className="mt-2.5 flex flex-col gap-2">
+                      {decisionOptions.length > 0 ? (
+                        <div className="flex flex-col gap-1.5">
+                          {decisionOptions.map((opt, idx) => {
+                            const selected = currentDecisionNote === opt;
+                            return (
+                              <button
+                                key={opt}
+                                type="button"
+                                data-testid={`rail-decision-option-${item.id}-${idx}`}
+                                onClick={() =>
+                                  setDecisionNotes((prev) => ({
+                                    ...prev,
+                                    [item.id]: opt,
+                                  }))
+                                }
+                                className={`rounded-xl border px-2.5 py-1.5 text-start text-caption transition ${
+                                  selected
+                                    ? "border-primary bg-primary/10 font-medium text-foreground"
+                                    : "border-input bg-background/80 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                }`}
+                              >
+                                {opt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      <input
+                        type="text"
+                        data-testid={`rail-decision-input-${item.id}`}
+                        value={currentDecisionNote}
+                        onChange={(e) =>
+                          setDecisionNotes((prev) => ({
+                            ...prev,
+                            [item.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="输入你的拍板决定（或点上方选项）…"
+                        className="w-full rounded-xl border border-input bg-background px-2.5 py-1.5 text-caption text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                      />
+                      <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          data-testid={`rail-approve-${item.id}`}
+                          data-testid={`rail-decision-submit-${item.id}`}
                           disabled={busyActionId === item.id}
-                          onClick={() => void handleResolveAttention(item, "approve")}
-                          className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
+                          onClick={() =>
+                            void handleResolveAttention(
+                              item,
+                              "resolve",
+                              currentDecisionNote.trim() || decisionOptions[0] || undefined,
+                            )
+                          }
+                          className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
                         >
-                          同意派发
+                          拍板并续跑
                         </button>
-                        <button
-                          type="button"
-                          data-testid={`rail-cancel-${item.id}`}
-                          disabled={busyActionId === item.id}
-                          onClick={() => void handleResolveAttention(item, "cancel")}
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                        >
-                          取消
-                        </button>
-                      </>
-                    ) : item.type === "READY_FOR_REVIEW" ? (
-                      <>
-                        {item.pageId ? (
-                          <button
-                            type="button"
-                            data-testid={`rail-open-page-${item.id}`}
-                            onClick={() => item.pageId && void handleOpenPage(item.pageId)}
-                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
-                          >
-                            查看 Page
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          data-testid={`rail-resolve-${item.id}`}
-                          disabled={busyActionId === item.id}
-                          onClick={() => void handleResolveAttention(item, "resolve")}
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                        >
-                          已验收
-                        </button>
-                      </>
-                    ) : (
-                      <>
                         {item.workerSessionId ? (
                           <button
                             type="button"
+                            data-testid={`rail-inspect-${item.id}`}
                             onClick={() =>
                               item.workerSessionId && void handleSelectThread(item.workerSessionId)
                             }
-                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
+                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
                           >
-                            查看 Worker
+                            跳进 Worker 接管
                           </button>
                         ) : null}
                         <button
@@ -1776,9 +1846,90 @@ export function CommandDeskApp({
                         >
                           忽略
                         </button>
-                      </>
-                    )}
-                  </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {item.type === "APPROVAL_DISPATCH" ? (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`rail-approve-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() => void handleResolveAttention(item, "approve")}
+                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
+                          >
+                            同意派发
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`rail-cancel-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() => void handleResolveAttention(item, "cancel")}
+                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : item.type === "READY_FOR_REVIEW" ? (
+                        <>
+                          {item.pageId ? (
+                            <button
+                              type="button"
+                              data-testid={`rail-open-page-${item.id}`}
+                              onClick={() => item.pageId && void handleOpenPage(item.pageId)}
+                              className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
+                            >
+                              查看 Page
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            data-testid={`rail-resolve-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() => void handleResolveAttention(item, "resolve")}
+                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                          >
+                            已验收
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`rail-retry-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() => void handleResolveAttention(item, "approve")}
+                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                          >
+                            重新派发
+                          </button>
+                          {item.workerSessionId ? (
+                            <button
+                              type="button"
+                              data-testid={`rail-inspect-${item.id}`}
+                              onClick={() =>
+                                item.workerSessionId &&
+                                void handleSelectThread(item.workerSessionId)
+                              }
+                              className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                            >
+                              查看/接管 Worker
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            data-testid={`rail-dismiss-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() => void handleResolveAttention(item, "dismiss")}
+                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                          >
+                            忽略
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

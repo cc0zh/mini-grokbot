@@ -25,6 +25,7 @@
     "verify:p1": "node scripts/verify-p1.mjs",
     "verify:p2": "node scripts/verify-p2.mjs",
     "verify:p3": "node scripts/verify-p3.mjs",
+    "verify:p4": "node scripts/verify-p4.mjs",
     "dev:demo": "node scripts/dev-demo.mjs"
   },
   "dependencies": {
