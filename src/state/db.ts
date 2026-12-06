@@ -9,6 +9,9 @@ import {
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
   pageAnnotationStatusSchema,
+  pageBlockEditorSchema,
+  pageBlockSuggestionStatusSchema,
+  pageKindSchema,
   runFailureSchema,
   runStatusSchema,
   scheduleKindSchema,
@@ -31,6 +34,9 @@ const attentionItemStatuses = sqlEnum(attentionItemStatusSchema.options);
 const scheduleKinds = sqlEnum(scheduleKindSchema.options);
 const scheduleStatuses = sqlEnum(scheduleStatusSchema.options);
 const pageAnnotationStatuses = sqlEnum(pageAnnotationStatusSchema.options);
+const pageKinds = sqlEnum(pageKindSchema.options);
+const pageBlockEditors = sqlEnum(pageBlockEditorSchema.options);
+const pageBlockSuggestionStatuses = sqlEnum(pageBlockSuggestionStatusSchema.options);
 export const PERSISTED_SSE_EVENT_NAMES = [
   "run.accepted",
   "run.bot_started",
@@ -41,7 +47,7 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const;
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 12;
+const schemaVersion = 13;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 const defaultCapabilityPacksJson = JSON.stringify(V1_CAPABILITY_PACK_IDS);
 
@@ -85,10 +91,12 @@ const threadsDefinition = `(
 const pagesDefinition = `(
     id TEXT PRIMARY KEY NOT NULL,
     topic_id TEXT NOT NULL REFERENCES topics(id),
-    thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id),
+    thread_id TEXT REFERENCES threads(id),
+    kind TEXT NOT NULL DEFAULT 'hub' CHECK (kind IN (${pageKinds})),
+    title TEXT NOT NULL DEFAULT '' CHECK (instr(title, char(0)) = 0),
     version INTEGER NOT NULL CHECK (version >= 1),
     updated_at TEXT NOT NULL,
-    updated_by_run_id TEXT NOT NULL,
+    updated_by_run_id TEXT,
     last_changed_block_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_changed_block_ids) = 'array'),
     last_change_summary TEXT NOT NULL DEFAULT '' CHECK (instr(last_change_summary, char(0)) = 0),
     FOREIGN KEY (thread_id, updated_by_run_id) REFERENCES runs(thread_id, id)
@@ -232,9 +240,12 @@ const schema = `
   CREATE TABLE IF NOT EXISTS pages ${pagesDefinition};
 
   CREATE INDEX IF NOT EXISTS pages_by_topic ON pages(topic_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS one_hub_page_per_topic
+    ON pages(topic_id) WHERE kind = 'hub';
 
   CREATE TRIGGER IF NOT EXISTS pages_worker_topic_guard
     BEFORE INSERT ON pages
+    WHEN NEW.thread_id IS NOT NULL
     BEGIN
       SELECT CASE WHEN NOT EXISTS (
         SELECT 1 FROM threads t
@@ -245,9 +256,9 @@ const schema = `
     END;
 
   CREATE TRIGGER IF NOT EXISTS pages_topic_thread_immutable
-    BEFORE UPDATE OF topic_id, thread_id ON pages
+    BEFORE UPDATE OF topic_id ON pages
     BEGIN
-      SELECT RAISE(ABORT, 'immutable page topic or thread');
+      SELECT RAISE(ABORT, 'immutable page topic');
     END;
 
   CREATE TABLE IF NOT EXISTS page_blocks (
@@ -255,9 +266,43 @@ const schema = `
     id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position >= 0),
     text TEXT NOT NULL,
+    block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1),
+    last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors})),
+    locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
     PRIMARY KEY (page_id, id),
     UNIQUE (page_id, position)
   ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS page_block_revisions (
+    id TEXT PRIMARY KEY NOT NULL,
+    page_id TEXT NOT NULL REFERENCES pages(id),
+    block_id TEXT NOT NULL,
+    prev_text TEXT NOT NULL,
+    next_text TEXT NOT NULL,
+    edited_by TEXT NOT NULL CHECK (edited_by IN (${pageBlockEditors})),
+    reason TEXT NOT NULL DEFAULT '' CHECK (instr(reason, char(0)) = 0),
+    run_id TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS page_block_revisions_by_page_block
+    ON page_block_revisions(page_id, block_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS page_block_suggestions (
+    id TEXT PRIMARY KEY NOT NULL,
+    page_id TEXT NOT NULL REFERENCES pages(id),
+    block_id TEXT NOT NULL,
+    proposed_text TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '' CHECK (instr(reason, char(0)) = 0),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageBlockSuggestionStatuses})),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS page_block_suggestions_by_page_status
+    ON page_block_suggestions(page_id, status, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS page_checkstates (
     page_id TEXT NOT NULL REFERENCES pages(id),
@@ -381,6 +426,7 @@ export function openDatabase(path: string): DatabaseSync {
     } else if (
       version !== 10 &&
       version !== 11 &&
+      version !== 12 &&
       version !== schemaVersion &&
       (version !== 0 ||
         db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get())
@@ -409,24 +455,53 @@ export function openDatabase(path: string): DatabaseSync {
         DROP TABLE threads;
         ALTER TABLE threads_v11 RENAME TO threads;
 
-        CREATE TABLE pages_v11 ${pagesDefinition};
-        INSERT INTO pages_v11 (rowid, id, topic_id, thread_id, version, updated_at, updated_by_run_id)
-          SELECT rowid, id, (SELECT topic_id FROM threads WHERE threads.id = pages.thread_id), thread_id, version, updated_at, updated_by_run_id FROM pages;
+        CREATE TABLE pages_v13 ${pagesDefinition};
+        INSERT INTO pages_v13 (rowid, id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id)
+          SELECT rowid, id, (SELECT topic_id FROM threads WHERE threads.id = pages.thread_id), thread_id,
+            CASE WHEN row_number() OVER (PARTITION BY (SELECT topic_id FROM threads WHERE threads.id = pages.thread_id) ORDER BY rowid) = 1 THEN 'hub' ELSE 'subpage' END,
+            '', version, updated_at, updated_by_run_id FROM pages;
         DROP TABLE pages;
-        ALTER TABLE pages_v11 RENAME TO pages;
+        ALTER TABLE pages_v13 RENAME TO pages;
+        ALTER TABLE page_blocks ADD COLUMN block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1);
+        ALTER TABLE page_blocks ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors}));
+        ALTER TABLE page_blocks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1));
       `);
       stripLegacyHandoffTool(db);
       backfillPresetAllowedTools(db);
     } else if (version === 11) {
       db.exec(`
-        ALTER TABLE pages ADD COLUMN last_changed_block_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_changed_block_ids) = 'array');
-        ALTER TABLE pages ADD COLUMN last_change_summary TEXT NOT NULL DEFAULT '' CHECK (instr(last_change_summary, char(0)) = 0);
         ALTER TABLE page_annotations ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageAnnotationStatuses}));
+        CREATE TABLE pages_v13 ${pagesDefinition};
+        INSERT INTO pages_v13 (rowid, id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
+          SELECT rowid, id, topic_id, thread_id,
+            CASE WHEN row_number() OVER (PARTITION BY topic_id ORDER BY rowid) = 1 THEN 'hub' ELSE 'subpage' END,
+            '', version, updated_at, updated_by_run_id, '[]', '' FROM pages;
+        DROP TABLE pages;
+        ALTER TABLE pages_v13 RENAME TO pages;
+        ALTER TABLE page_blocks ADD COLUMN block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1);
+        ALTER TABLE page_blocks ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors}));
+        ALTER TABLE page_blocks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1));
+      `);
+    } else if (version === 12) {
+      db.exec(`
+        CREATE TABLE pages_v13 ${pagesDefinition};
+        INSERT INTO pages_v13 (rowid, id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
+          SELECT rowid, id, topic_id, thread_id,
+            CASE WHEN row_number() OVER (PARTITION BY topic_id ORDER BY rowid) = 1 THEN 'hub' ELSE 'subpage' END,
+            '', version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary FROM pages;
+        DROP TABLE pages;
+        ALTER TABLE pages_v13 RENAME TO pages;
+        ALTER TABLE page_blocks ADD COLUMN block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1);
+        ALTER TABLE page_blocks ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors}));
+        ALTER TABLE page_blocks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1));
       `);
     }
 
     db.exec(schema); // Also creates/recreates indexes and triggers dropped by swaps.
-    if ((isMigratingFromLegacy || version === 11) && db.prepare("PRAGMA foreign_key_check").get()) {
+    if (
+      (isMigratingFromLegacy || version === 11 || version === 12) &&
+      db.prepare("PRAGMA foreign_key_check").get()
+    ) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);

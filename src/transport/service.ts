@@ -44,6 +44,11 @@ export function createService({
     deskDeletePageAnnotation,
     deskSubmitPageAnnotations,
     deskApplyPageChange,
+    deskCreateTopicPage,
+    deskUserEditPageBlock,
+    deskUserMutatePageBlocks,
+    deskRevertPageBlock,
+    deskResolvePageSuggestion,
     deskEvents,
   } = httpEndpoints;
   if (!deskSnapshot.request.headers.safeParse({ authorization: `Bearer ${accessToken}` }).success) {
@@ -295,6 +300,136 @@ export function createService({
     }
     return c.json(
       deskApplyPageChange.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.post(deskCreateTopicPage.path, async (c) => {
+    const params = deskCreateTopicPage.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskCreateTopicPage.json[404].parse({ error: { code: "topic_not_found" } }),
+        404,
+      );
+    }
+    const body = deskCreateTopicPage.request.body.safeParse(
+      await c.req.json().catch(() => undefined),
+    );
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(
+        deskCreateTopicPage.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.createTopicPage(params.data.topicId, body.data);
+    if (res.status === 201) {
+      return c.json(deskCreateTopicPage.json[201].parse(res.page), 201);
+    }
+    return c.json(
+      deskCreateTopicPage.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.patch(deskUserEditPageBlock.path, async (c) => {
+    const params = deskUserEditPageBlock.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskUserEditPageBlock.json[404].parse({ error: { code: "page_not_found" } }),
+        404,
+      );
+    }
+    const body = deskUserEditPageBlock.request.body.safeParse(
+      await c.req.json().catch(() => undefined),
+    );
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(
+        deskUserEditPageBlock.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.editPageBlockByUser(params.data.pageId, params.data.blockId, body.data);
+    if (res.status === 200) {
+      return c.json(deskUserEditPageBlock.json[200].parse(res.page), 200);
+    }
+    return c.json(
+      deskUserEditPageBlock.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.post(deskUserMutatePageBlocks.path, async (c) => {
+    const params = deskUserMutatePageBlocks.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskUserMutatePageBlocks.json[404].parse({ error: { code: "page_not_found" } }),
+        404,
+      );
+    }
+    const body = deskUserMutatePageBlocks.request.body.safeParse(
+      await c.req.json().catch(() => undefined),
+    );
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(
+        deskUserMutatePageBlocks.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.mutatePageBlocksByUser(params.data.pageId, body.data);
+    if (res.status === 200) {
+      return c.json(deskUserMutatePageBlocks.json[200].parse(res.page), 200);
+    }
+    return c.json(
+      deskUserMutatePageBlocks.json[res.status].parse({ error: { code: res.code } }),
+      res.status,
+    );
+  });
+
+  app.post(deskRevertPageBlock.path, async (c) => {
+    const params = deskRevertPageBlock.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskRevertPageBlock.json[404].parse({ error: { code: "page_not_found" } }),
+        404,
+      );
+    }
+    const body = deskRevertPageBlock.request.body.safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(
+        deskRevertPageBlock.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.revertPageBlock(params.data.pageId, params.data.blockId, body.data);
+    if (res.status === 200) {
+      return c.json(deskRevertPageBlock.json[200].parse(res.page), 200);
+    }
+    return c.json(deskRevertPageBlock.json[404].parse({ error: { code: res.code } }), 404);
+  });
+
+  app.post(deskResolvePageSuggestion.path, async (c) => {
+    const params = deskResolvePageSuggestion.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskResolvePageSuggestion.json[404].parse({ error: { code: "page_not_found" } }),
+        404,
+      );
+    }
+    const body = deskResolvePageSuggestion.request.body.safeParse(
+      await c.req.json().catch(() => undefined),
+    );
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(
+        deskResolvePageSuggestion.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.resolvePageSuggestion(params.data.pageId, params.data.suggestionId, body.data);
+    if (res.status === 200) {
+      return c.json(deskResolvePageSuggestion.json[200].parse(res.page), 200);
+    }
+    return c.json(
+      deskResolvePageSuggestion.json[res.status].parse({ error: { code: res.code } }),
       res.status,
     );
   });

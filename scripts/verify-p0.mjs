@@ -82,11 +82,14 @@ try {
     const freshPath = join(dir, "fresh-p0.sqlite");
     const db = openDatabase(freshPath);
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 12);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 13);
       const expectedTables = [
         "topics",
         "threads",
         "pages",
+        "page_blocks",
+        "page_block_revisions",
+        "page_block_suggestions",
         "page_checkstates",
         "page_annotations",
         "attention_items",
@@ -131,10 +134,10 @@ try {
       db.close();
     }
 
-    // Reopen existing v11 DB idempotently
+    // Reopen existing v13 DB idempotently
     const reopened = openDatabase(freshPath);
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 12);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 13);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
@@ -179,7 +182,7 @@ try {
     }
     const migrated = openDatabase(v10Path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 12);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 13);
       const migratedThread = migrated
         .prepare("SELECT session_kind, topic_id, worker_state FROM threads WHERE id = 't-old'")
         .get();

@@ -6,10 +6,13 @@ import {
   type CreateTopicBody,
   type DeskApplyPageChangeBody,
   type DeskBlockedToolAttempt,
+  type DeskCreateTopicPageBody,
   type DeskPageDetail,
   type DeskPageSummary,
   type DeskResolveAttentionDecision,
   type DeskResolveAttentionResponse,
+  type DeskResolvePageSuggestionBody,
+  type DeskRevertPageBlockBody,
   type DeskSendMessageBody,
   type DeskSendMessageResponse,
   type DeskSessionSnapshot,
@@ -18,6 +21,8 @@ import {
   type DeskSubmitPageAnnotationsResponse,
   type DeskTopicView,
   type DeskUpdateReason,
+  type DeskUserEditPageBlockBody,
+  type DeskUserMutatePageBlocksBody,
   type DeskWorkerSummary,
   type Message,
   type PageAnnotation,
@@ -39,13 +44,19 @@ import {
   addPageAnnotation,
   commitPageBatch,
   commitPageWithPresetBlocks,
+  createTopicPageByUser,
   deletePageAnnotation,
+  deletePageBlockByUser,
+  editPageBlockByUser,
   getPageTopicId,
+  insertPageBlockByUser,
   listPagesByTopic,
   readPage,
   readPageById,
   readPageByIdForTopic,
   readPageDetail,
+  resolvePageBlockSuggestion,
+  revertPageBlockRevision,
   setPageBlockCheckState,
   updatePageAnnotationsStatus,
 } from "../state/pages.js";
@@ -262,6 +273,7 @@ function summarizePage(page: TopicPage, workerName?: string): DeskPageSummary {
       .map((line) => line.trim())
       .find(Boolean) ?? "";
   const title =
+    page.title.trim() ||
     firstLine.replace(/^#+\s*/, "").slice(0, 48) ||
     (workerName ? `${workerName} · 活页` : "主题活页");
   const preview = page.blocks
@@ -273,6 +285,7 @@ function summarizePage(page: TopicPage, workerName?: string): DeskPageSummary {
     id: page.id,
     topicId: page.topicId,
     threadId: page.threadId,
+    kind: page.kind,
     title,
     version: page.version,
     updatedAt: page.updatedAt,
@@ -472,7 +485,9 @@ export class DeskCoordinator {
     return {
       ...topic,
       workers: workerSummaries,
-      pages: pages.map((page) => summarizePage(page, workerNameByThread.get(page.threadId))),
+      pages: pages.map((page) =>
+        summarizePage(page, page.threadId ? workerNameByThread.get(page.threadId) : undefined),
+      ),
     };
   }
 
@@ -670,6 +685,153 @@ export class DeskCoordinator {
     return result;
   }
 
+  createTopicPage(
+    topicId: string,
+    body: DeskCreateTopicPageBody,
+  ):
+    | { status: 201; page: DeskPageDetail }
+    | { status: 404; code: "topic_not_found" }
+    | { status: 409; code: "hub_page_exists" } {
+    const res = this.store.transaction(() => {
+      const primaryWorker = this.store.listWorkerSessions(topicId)[0] ?? null;
+      return createTopicPageByUser(this.db, {
+        topicId,
+        kind: body.kind,
+        title: body.title,
+        ...(body.blocks ? { blocks: body.blocks } : {}),
+        threadId: primaryWorker?.id ?? null,
+      });
+    });
+    if (!res.ok) {
+      return res.code === "hub_page_exists"
+        ? { status: 409, code: "hub_page_exists" }
+        : { status: 404, code: "topic_not_found" };
+    }
+    this.emitUpdate("page_updated", {
+      topicId: res.page.topicId,
+      threadId: res.page.threadId,
+      workerSessionId: res.page.threadId,
+      pageId: res.page.id,
+    });
+    return { status: 201, page: res.page };
+  }
+
+  editPageBlockByUser(
+    pageId: string,
+    blockId: string,
+    body: DeskUserEditPageBlockBody,
+  ):
+    | { status: 200; page: DeskPageDetail }
+    | { status: 404; code: "page_not_found" | "unknown_block" }
+    | { status: 409; code: "stale_block_version" } {
+    const res = this.store.transaction(() =>
+      editPageBlockByUser(this.db, {
+        pageId,
+        blockId,
+        ...(body.text !== undefined ? { text: body.text } : {}),
+        ...(body.locked !== undefined ? { locked: body.locked } : {}),
+        ...(body.expectedBlockVersion !== undefined
+          ? { expectedBlockVersion: body.expectedBlockVersion }
+          : {}),
+      }),
+    );
+    if (!res.ok) {
+      return res.code === "stale_block_version"
+        ? { status: 409, code: "stale_block_version" }
+        : { status: 404, code: res.code };
+    }
+    this.emitUpdate("page_updated", {
+      topicId: res.page.topicId,
+      threadId: res.page.threadId,
+      workerSessionId: res.page.threadId,
+      pageId: res.page.id,
+    });
+    return { status: 200, page: res.page };
+  }
+
+  mutatePageBlocksByUser(
+    pageId: string,
+    body: DeskUserMutatePageBlocksBody,
+  ):
+    | { status: 200; page: DeskPageDetail }
+    | { status: 404; code: "page_not_found" | "unknown_block" }
+    | { status: 409; code: "cannot_delete_last_block" } {
+    const res = this.store.transaction(() =>
+      body.operation === "insert_block"
+        ? insertPageBlockByUser(this.db, {
+            pageId,
+            afterBlockId: body.afterBlockId,
+            text: body.text,
+          })
+        : deletePageBlockByUser(this.db, { pageId, blockId: body.blockId }),
+    );
+    if (!res.ok) {
+      return res.code === "cannot_delete_last_block"
+        ? { status: 409, code: "cannot_delete_last_block" }
+        : { status: 404, code: res.code };
+    }
+    this.emitUpdate("page_updated", {
+      topicId: res.page.topicId,
+      threadId: res.page.threadId,
+      workerSessionId: res.page.threadId,
+      pageId: res.page.id,
+    });
+    return { status: 200, page: res.page };
+  }
+
+  revertPageBlock(
+    pageId: string,
+    blockId: string,
+    body: DeskRevertPageBlockBody,
+  ):
+    | { status: 200; page: DeskPageDetail }
+    | { status: 404; code: "page_not_found" | "unknown_block" | "revision_not_found" } {
+    const res = this.store.transaction(() =>
+      revertPageBlockRevision(this.db, {
+        pageId,
+        blockId,
+        ...(body.revisionId ? { revisionId: body.revisionId } : {}),
+      }),
+    );
+    if (!res.ok) return { status: 404, code: res.code };
+    this.emitUpdate("page_updated", {
+      topicId: res.page.topicId,
+      threadId: res.page.threadId,
+      workerSessionId: res.page.threadId,
+      pageId: res.page.id,
+    });
+    return { status: 200, page: res.page };
+  }
+
+  resolvePageSuggestion(
+    pageId: string,
+    suggestionId: string,
+    body: DeskResolvePageSuggestionBody,
+  ):
+    | { status: 200; page: DeskPageDetail }
+    | { status: 404; code: "page_not_found" | "suggestion_not_found" }
+    | { status: 409; code: "suggestion_not_open" } {
+    const res = this.store.transaction(() =>
+      resolvePageBlockSuggestion(this.db, {
+        pageId,
+        suggestionId,
+        decision: body.decision,
+      }),
+    );
+    if (!res.ok) {
+      return res.code === "suggestion_not_open"
+        ? { status: 409, code: "suggestion_not_open" }
+        : { status: 404, code: res.code };
+    }
+    this.emitUpdate("page_updated", {
+      topicId: res.page.topicId,
+      threadId: res.page.threadId,
+      workerSessionId: res.page.threadId,
+      pageId: res.page.id,
+    });
+    return { status: 200, page: res.page };
+  }
+
   async submitPageAnnotations(
     pageId: string,
     submissionId: string,
@@ -745,7 +907,9 @@ export class DeskCoordinator {
         return { status: 409, code: "no_open_annotations" };
       }
 
-      const ownerWorker = this.store.getWorkerSession(detail.threadId);
+      const ownerWorker = detail.threadId
+        ? this.store.getWorkerSession(detail.threadId)
+        : (this.store.listWorkerSessions(detail.topicId)[0] ?? null);
       if (ownerWorker?.workerState === "human_taken_over") {
         return { status: 409, code: "worker_human_taken_over" };
       }
@@ -781,6 +945,7 @@ export class DeskCoordinator {
         userText: promptText,
       });
 
+      const dispatchWorkerSessionId = ownerWorker?.id;
       const brief = `按 ${openAnnotations.length} 条批注修订「${topicTitle}」活页`.slice(0, 30);
       this.runner.auditDispatchWorker?.({
         runId: started.runId,
@@ -790,7 +955,7 @@ export class DeskCoordinator {
           brief,
           prompt: promptText,
           requiresApproval: false,
-          workerSessionId: detail.threadId,
+          ...(dispatchWorkerSessionId ? { workerSessionId: dispatchWorkerSessionId } : {}),
         },
       });
 
@@ -800,7 +965,7 @@ export class DeskCoordinator {
         prompt: promptText,
         task: promptText,
         requiresApproval: false,
-        workerSessionId: detail.threadId,
+        ...(dispatchWorkerSessionId ? { workerSessionId: dispatchWorkerSessionId } : {}),
         pageId: detail.id,
         requestedBy: "secretary",
         approvalConfirmed: true,
@@ -1324,7 +1489,10 @@ export class DeskCoordinator {
               latestReceiptOneLiner: w.lastReceipt?.summary ?? null,
             })),
             pages: pages.map((p) => {
-              const summary = summarizePage(p, workerNameByThread.get(p.threadId));
+              const summary = summarizePage(
+                p,
+                p.threadId ? workerNameByThread.get(p.threadId) : undefined,
+              );
               return { pageId: p.id, title: summary.title, version: p.version };
             }),
           };
@@ -1339,7 +1507,10 @@ export class DeskCoordinator {
       const workerNameByThread = new Map(workers.map((w) => [w.id, w.name]));
       return listPagesByTopic(this.db, topicId).map((page) => ({
         pageId: page.id,
-        title: summarizePage(page, workerNameByThread.get(page.threadId)).title,
+        title: summarizePage(
+          page,
+          page.threadId ? workerNameByThread.get(page.threadId) : undefined,
+        ).title,
         version: page.version,
         blockIds: page.blocks.map((block) => block.id),
       }));
@@ -2094,7 +2265,7 @@ export class DeskCoordinator {
     let virtualPage: {
       id: string;
       topicId: string;
-      threadId: string;
+      threadId: string | null;
       version: number;
       blocks: Array<{ id: string; text: string }>;
       isNew: boolean;
@@ -2109,6 +2280,9 @@ export class DeskCoordinator {
         }
       : null;
     let baseVersion: number | null = currentPage ? currentPage.version : null;
+    const expectedBlockVersions: Record<string, number> = Object.fromEntries(
+      (currentPage?.blocks ?? []).map((b) => [b.id, b.blockVersion]),
+    );
     const stagedMutations: PageBlockMutation[] = [];
     const presetInsertIds: Array<string | undefined> = [];
     let pageTouched = false;
@@ -2372,8 +2546,10 @@ export class DeskCoordinator {
           now,
           changes: stagedMutations,
           presetInsertIds,
+          expectedBlockVersions,
           ...(revisionContext
             ? {
+                explicitBlockIds: new Set(revisionContext.annotations.map((ann) => ann.blockId)),
                 changeSummary: `已按 ${revisionContext.annotations.length} 条批注原地修订 ${stagedMutations.length} 个区块`,
               }
             : {}),

@@ -7,7 +7,7 @@
     "runtime": 7,
     "state": 4,
     "transport": 2,
-    "web": 4
+    "web": 12
   },
   "planeEdges": [
     "governance -> contracts",
@@ -25,13 +25,15 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 12,
+  "schemaVersion": 13,
   "tables": [
     "attention_items",
     "bot_memories",
     "bots",
     "messages",
     "page_annotations",
+    "page_block_revisions",
+    "page_block_suggestions",
     "page_blocks",
     "page_checkstates",
     "pages",
@@ -63,12 +65,17 @@
     "GET /api/v1/desk/events (deskEvents)",
     "GET /api/v1/desk/pages/:pageId (deskGetPage)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
+    "PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
     "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
     "POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)",
+    "POST /api/v1/desk/pages/:pageId/blocks (deskUserMutatePageBlocks)",
+    "POST /api/v1/desk/pages/:pageId/blocks/:blockId/revert (deskRevertPageBlock)",
     "POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)",
+    "POST /api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve (deskResolvePageSuggestion)",
     "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
     "POST /api/v1/desk/topics (createTopic)",
+    "POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)",
     "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
     "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)",
     "PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)"
@@ -126,6 +133,19 @@
       "open",
       "submitted",
       "resolved"
+    ],
+    "pageBlockEditorSchema": [
+      "user",
+      "coworker"
+    ],
+    "pageBlockSuggestionStatusSchema": [
+      "open",
+      "accepted",
+      "dismissed"
+    ],
+    "pageKindSchema": [
+      "hub",
+      "subpage"
     ],
     "runFailureSchema": [
       "timeout",
