@@ -139,6 +139,8 @@ export class CommandDeskService {
     workerName?: string;
     requestedBy: "secretary" | "schedule";
     approvalConfirmed?: boolean;
+    pageId?: string;
+    extraPayload?: Record<string, unknown>;
   }): DispatchWorkerResult {
     return this.store.transaction(() => {
       const topic = this.store.getTopic(input.topicId);
@@ -167,9 +169,11 @@ export class CommandDeskService {
           type: "APPROVAL_DISPATCH",
           topicId: topic.id,
           workerSessionId: targetWorker?.id ?? null,
+          pageId: input.pageId ?? null,
           payload: {
             requestedBy: input.requestedBy,
             task: input.task,
+            ...input.extraPayload,
           },
         });
         return { accepted: false, code: "approval_required", attentionItemId: item.id };
@@ -232,7 +236,7 @@ export class CommandDeskService {
   recordWorkerReceipt(
     workerSessionId: string,
     rawReceipt: unknown,
-    options: { emitAttention?: boolean } = {},
+    options: { emitAttention?: boolean; extraPayload?: Record<string, unknown> } = {},
   ): { worker: WorkerSession; receipt: WorkerReceipt; attentionItem?: AttentionItem } | null {
     const receipt = workerReceiptSchema.parse(rawReceipt);
     return this.store.transaction(() => {
@@ -265,6 +269,7 @@ export class CommandDeskService {
           summary: receipt.summary,
           ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
           ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
+          ...options.extraPayload,
         },
       });
       return { worker, receipt, attentionItem };

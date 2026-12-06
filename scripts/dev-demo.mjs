@@ -24,6 +24,7 @@ if (
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
+const { commitPageForTopic, listPagesByTopic } = await import("../dist/state/pages.js");
 const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 
 const db = openDatabase(dbPath);
@@ -31,6 +32,15 @@ try {
   const store = new CommandDeskStore(db);
   store.transaction(() => {
     store.ensureSecretarySession();
+    store.ensureSystemBot({
+      id: "desk-worker",
+      name: "DeskWorker",
+      color: "teal",
+      roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包产出或更新活 Page。",
+      instructions:
+        "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并原地更新活 Page，绝不跨 Topic 访问。",
+      allowedTools: ["write_page", "write_memory"],
+    });
     const demoTopics = [
       {
         id: "topic-interview",
@@ -54,6 +64,55 @@ try {
           autoDispatch: false,
           memoryDoc: demo.memoryDoc,
         });
+      }
+    }
+
+    if (listPagesByTopic(db, "topic-interview").length === 0) {
+      const worker = store.createWorkerSession({
+        id: "worker-interview-demo",
+        topicId: "topic-interview",
+        name: "岗位面试准备-Worker",
+        parentThreadId: "secretary",
+        workerState: "done",
+      });
+      const started = store.startDeskRun({
+        threadId: worker.id,
+        botId: "desk-worker",
+        submissionId: "demo-seed-interview-v1",
+        userText: "整理 AI Agent 与后端系统设计面试冲刺活 Page",
+      });
+      const created = commitPageForTopic(db, {
+        actorTopicId: "topic-interview",
+        threadId: worker.id,
+        runId: started.runId,
+        change: {
+          operation: "create",
+          blocks: [
+            "岗位面试准备 · 后端与 Agent 系统设计冲刺页\n聚焦高并发限流、分布式幂等状态机与 AI 指挥台控制面边界。",
+            "高频架构追问要点\n1. 限流与背压：令牌桶、漏桶与滑动窗口在突发流量下的取舍。\n2. 状态一致性：SQLite STRICT 乐观锁（version 校验）防止并发静默覆盖。",
+            "- [ ] 整理高并发限流与熔断降级对比卡片（含压测指标）",
+            "- [ ] 复盘幂等提交（submission_id）与单活串行锁实现细节",
+            "- [ ] 准备 ToolGate 控制面/执行面隔离与防间接提示注入问答",
+          ],
+        },
+      });
+      store.completeDeskRun({
+        threadId: worker.id,
+        runId: started.runId,
+        botId: "desk-worker",
+        replyText: "已生成「岗位面试准备」预置活 Page（包含正文要点与 3 条可勾选冲刺清单）。",
+      });
+      if (created.ok) {
+        store.saveWorkerReceipt(
+          worker.id,
+          {
+            status: "done",
+            summary:
+              "已产出「后端与 Agent 系统设计冲刺页」（含 3 条可勾选清单），可直接勾选或留批注。",
+            page_id: created.page.id,
+          },
+          "done",
+        );
       }
     }
   });
@@ -86,11 +145,13 @@ child.stdout.setEncoding("utf8").on("data", (chunk) => {
       console.log(`Database: ${dbPath}`);
       console.log("3-Step Walkthrough:");
       console.log(
-        "  1. 确认右栏完全空白；在中栏对秘书发送任务（例如「帮我整理后端系统设计面试高频考点」），点击「同意派发」",
+        "  1. 确认右栏空白；点开预置 Page 卡片全宽视图，勾选 1-2 条清单项并刷新浏览器验证勾选 100% 保持",
       );
-      console.log("  2. 待中栏胶囊转为「已完成」后，点击 Page 卡片全宽阅读并关闭回到三栏");
       console.log(
-        "  3. 点击左栏主题下的 Worker 发一句话切入「旁路接管中」，再点击「交回秘书」恢复托管",
+        "  2. 对正文块留一条批注后点「交给秘书修订」→ 前往秘书点「同意派发」并回看原 Page",
+      );
+      console.log(
+        "  3. 观察 Page 原地无闪烁刷新到新版：先前勾选 100% 保留、修订块轻量高亮，点「已知晓 / 清除高亮」并验收后右栏恢复空白",
       );
       console.log("");
     }

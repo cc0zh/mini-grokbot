@@ -224,7 +224,7 @@ async function verifyLegacyVersion(version) {
     );
     const migrated = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 11);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 12);
       const migratedRuns = migrated
         .prepare(
           "SELECT rowid, id, handoff_chain_id AS handoffChainId, hop FROM runs ORDER BY rowid",
@@ -258,9 +258,12 @@ async function verifyLegacyVersion(version) {
         "threads rows survive v11 migration",
       );
       assert.deepEqual(
-        after.pages.rows.map(({ topic_id: _tid, ...row }) => row),
+        after.pages.rows.map(
+          ({ topic_id: _tid, last_changed_block_ids: _lcbi, last_change_summary: _lcs, ...row }) =>
+            row,
+        ),
         history.pages.rows.map((row) => ({ ...row })),
-        "pages rows survive v11 migration",
+        "pages rows survive v12 migration",
       );
       assert.deepEqual(
         after.bots.rows.map(({ role_summary: _, allowed_tools: _tools, ...row }) => row),
