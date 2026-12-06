@@ -47,6 +47,7 @@
   ],
   "tools": [
     "dispatch_worker (control)",
+    "escalate_to_secretary (control)",
     "get_worker_receipt (read)",
     "list_topics (read)",
     "manage_schedule (control)",
@@ -204,7 +205,8 @@
       "read_topic_memory",
       "web_search",
       "web_fetch",
-      "request_user_decision"
+      "request_user_decision",
+      "escalate_to_secretary"
     ]
   }
 }

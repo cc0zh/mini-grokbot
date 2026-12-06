@@ -28,6 +28,14 @@ export interface ToolContext {
     accepted: boolean;
     recorded: boolean;
   };
+  escalateToSecretary?(input: {
+    reason: string;
+    targetTopicHint?: string;
+    suggestedAction?: string;
+  }): {
+    accepted: boolean;
+    attentionItemId?: string;
+  };
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
@@ -85,6 +93,11 @@ const requestUserDecisionArgs = z.strictObject({
   question: z.string().trim().min(1).max(300),
   options: z.array(z.string().trim().min(1).max(120)).max(4).optional(),
   summary: z.string().trim().min(1).max(300).optional(),
+});
+const escalateToSecretaryArgs = z.strictObject({
+  reason: z.string().trim().min(1).max(300),
+  targetTopicHint: z.string().trim().min(1).max(120).optional(),
+  suggestedAction: z.string().trim().min(1).max(240).optional(),
 });
 const dispatchWorkerArgs = z.strictObject({
   topicId: z.string().min(1),
@@ -544,6 +557,35 @@ const TOOL_REGISTRY = Object.freeze({
             ...(parsed.summary ? { summary: parsed.summary } : {}),
           })
         : { accepted: false, recorded: false };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        details: result,
+        isError: !result.accepted,
+      };
+    },
+  } satisfies ToolDefinition),
+  escalate_to_secretary: Object.freeze({
+    name: "escalate_to_secretary",
+    label: "上浮至秘书协同",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在上浮至秘书协同",
+    description:
+      "当遇到需要跨主题引用、跨主题对齐或超出本主题权限边界的诉求时，将其结构化上浮给全局秘书协调，绝不越权访问其他主题。",
+    parameters: z.toJSONSchema(escalateToSecretaryArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return escalateToSecretaryArgs.parse(args);
+    },
+    async execute(context: AnyToolContext, args: unknown) {
+      await context.beforeToolExecution?.("escalate_to_secretary");
+      const parsed = escalateToSecretaryArgs.parse(args);
+      const result = context.escalateToSecretary
+        ? context.escalateToSecretary({
+            reason: parsed.reason,
+            ...(parsed.targetTopicHint ? { targetTopicHint: parsed.targetTopicHint } : {}),
+            ...(parsed.suggestedAction ? { suggestedAction: parsed.suggestedAction } : {}),
+          })
+        : { accepted: false };
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
         details: result,

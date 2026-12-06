@@ -85,6 +85,9 @@ export function CommandDeskApp({
   const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
   const [expandedUpdates, setExpandedUpdates] = useState<Record<string, boolean>>({});
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
+  const [promotingMsgId, setPromotingMsgId] = useState<string | null>(null);
+  const [promoteNewTopicTitle, setPromoteNewTopicTitle] = useState("");
+  const [promotingBusy, setPromotingBusy] = useState(false);
   const threadEndRef = useRef<HTMLDivElement>(null);
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
@@ -462,6 +465,55 @@ export function CommandDeskApp({
       await loadAll(activeThreadRef.current);
     } catch {
       setBannerError("新建活页失败，请重试。");
+    }
+  }
+
+  async function handlePromoteMessageToPage(
+    msgText: string,
+    target: { topicId: string } | { newTopicTitle: string },
+  ) {
+    if (promotingBusy) return;
+    setPromotingBusy(true);
+    setBannerError("");
+    try {
+      let topicId: string;
+      let topicTitle: string;
+      let hasHub = false;
+      if ("newTopicTitle" in target) {
+        const title = target.newTopicTitle.trim();
+        if (!title) return;
+        const createdTopic = await api.createTopic({ title });
+        topicId = createdTopic.id;
+        topicTitle = createdTopic.title;
+      } else {
+        topicId = target.topicId;
+        const topic = topicMap.get(topicId);
+        topicTitle = topic?.title ?? "主题";
+        hasHub = Boolean(topic?.pages.some((p) => p.kind === "hub"));
+      }
+      const blocks = msgText
+        .split(/\r?\n{2,}/)
+        .map((chunk) => chunk.trim())
+        .filter(Boolean);
+      const firstLine = (blocks[0] ?? "沉淀笔记")
+        .split(/\r?\n/)[0]
+        ?.replace(/^#+\s*/, "")
+        .trim();
+      const pageTitle = firstLine?.slice(0, 40) || `${topicTitle} · 沉淀活页`;
+      const createdPage = await api.createTopicPage(topicId, {
+        kind: hasHub ? "subpage" : "hub",
+        title: pageTitle,
+        blocks: blocks.length > 0 ? [`# ${pageTitle}`, ...blocks] : [`# ${pageTitle}`, msgText],
+      });
+      setPromotingMsgId(null);
+      setPromoteNewTopicTitle("");
+      openPageIdRef.current = createdPage.id;
+      setOpenPage({ page: createdPage, topicTitle });
+      await loadAll(activeThreadRef.current);
+    } catch {
+      setBannerError("沉淀为活页失败，请重试。");
+    } finally {
+      setPromotingBusy(false);
     }
   }
 
@@ -956,14 +1008,82 @@ export function CommandDeskApp({
                           ))}
                         </div>
                       ) : null}
-                      <span className="mt-1 px-1 text-caption text-faint-foreground">
-                        {isUser
-                          ? "你"
-                          : isSecretaryView
-                            ? "秘书"
-                            : (activeWorker?.name ?? "Worker")}{" "}
-                        · {timeFormatter.format(new Date(msg.createdAt))}
-                      </span>
+                      <div className="mt-1 flex items-center gap-2 px-1 text-caption text-faint-foreground">
+                        <span>
+                          {isUser
+                            ? "你"
+                            : isSecretaryView
+                              ? "秘书"
+                              : (activeWorker?.name ?? "Worker")}{" "}
+                          · {timeFormatter.format(new Date(msg.createdAt))}
+                        </span>
+                        {isSecretaryView && !isUser ? (
+                          <button
+                            type="button"
+                            data-testid={`promote-reply-${msg.id}`}
+                            onClick={() => {
+                              setPromotingMsgId(promotingMsgId === msg.id ? null : msg.id);
+                              setPromoteNewTopicTitle("");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-caption text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                          >
+                            <FileText size={11} />
+                            沉淀为活页
+                          </button>
+                        ) : null}
+                      </div>
+                      {promotingMsgId === msg.id ? (
+                        <div
+                          data-testid={`promote-popover-${msg.id}`}
+                          className="mt-1.5 w-full max-w-[360px] rounded-2xl border border-border bg-card p-3 text-body-sm shadow-sm"
+                        >
+                          <p className="mb-2 text-caption font-medium text-muted-foreground">
+                            选择已有主题沉淀为子活页，或直接立项为新主题
+                          </p>
+                          {(desk?.topics ?? []).length > 0 ? (
+                            <div className="mb-2 flex flex-wrap gap-1.5">
+                              {(desk?.topics ?? []).map((topic) => (
+                                <button
+                                  key={topic.id}
+                                  type="button"
+                                  disabled={promotingBusy}
+                                  onClick={() =>
+                                    void handlePromoteMessageToPage(msg.text, { topicId: topic.id })
+                                  }
+                                  className="rounded-full border border-input bg-background px-2.5 py-1 text-caption hover:bg-accent disabled:opacity-50"
+                                >
+                                  {topic.title}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+                          <form
+                            className="flex items-center gap-1.5"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              if (!promoteNewTopicTitle.trim()) return;
+                              void handlePromoteMessageToPage(msg.text, {
+                                newTopicTitle: promoteNewTopicTitle,
+                              });
+                            }}
+                          >
+                            <input
+                              type="text"
+                              value={promoteNewTopicTitle}
+                              onChange={(e) => setPromoteNewTopicTitle(e.currentTarget.value)}
+                              placeholder="或输入新主题名直接立项…"
+                              className="min-w-0 flex-1 rounded-full border border-input bg-background px-3 py-1 text-caption text-foreground focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={!promoteNewTopicTitle.trim() || promotingBusy}
+                              className="shrink-0 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
+                            >
+                              立项
+                            </button>
+                          </form>
+                        </div>
+                      ) : null}
                     </li>
                   );
                 })}

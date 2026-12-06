@@ -863,6 +863,8 @@ export function createDeskAgentRunner({
           };
           return { accepted: true, recorded: true };
         },
+        escalateToSecretary: (args) =>
+          input.escalateToSecretary ? input.escalateToSecretary(args) : { accepted: false },
       };
 
       const gatedTools = wrapToolsWithGate(
@@ -874,7 +876,7 @@ export function createDeskAgentRunner({
       const { liveModel, liveStreamFn } = await resolveOptionalLiveModel();
       const systemPrompt = [
         `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
-        "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问。",
+        "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
         input.isHumanTakeover
           ? [
               "当前由用户直接旁路对话接管中：直接回应用户需求；如用户要求补充/写入/更新 Page，必须在本回合调用 write_page 完成原地修订或新增块后再回复，严禁只说“我将写入”。",

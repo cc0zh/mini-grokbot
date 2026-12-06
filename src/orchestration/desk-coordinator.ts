@@ -94,6 +94,7 @@ export interface PageRevisionContext {
 export interface DeskSituationTopic {
   topicId: string;
   title: string;
+  memoryExcerpt: string;
   openAttentionCount: number;
   workers: Array<{
     workerSessionId: string;
@@ -104,6 +105,7 @@ export interface DeskSituationTopic {
   }>;
   pages: Array<{
     pageId: string;
+    kind: "hub" | "subpage";
     title: string;
     version: number;
   }>;
@@ -239,6 +241,14 @@ export interface WorkerTurnInput {
     | { accepted: false; code: "inactive_run" | "memory_already_staged" | "memory_too_large" };
   readPage(target?: { topicId?: string; pageId?: string }): unknown;
   writePage(change: PageChange, target?: { topicId?: string; pageId?: string }): PageWriteResult;
+  escalateToSecretary?(input: {
+    reason: string;
+    targetTopicHint?: string;
+    suggestedAction?: string;
+  }): {
+    accepted: boolean;
+    attentionItemId?: string;
+  };
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
 }
 
@@ -315,6 +325,7 @@ export class DeskCoordinator {
   private readonly pendingUpdates = new Map<string, DeskQueuedUpdate>();
   private readonly takeoverBaselineMsgId = new Map<string, string | null>();
   private readonly autoRetryCountByWorker = new Map<string, number>();
+  private readonly focusLeaseUntilByTopic = new Map<string, number>();
   private activeCallbackDrain: Promise<void> | null = null;
   private activeCallbackController: AbortController | null = null;
   private activeCallbackBatch: DeskQueuedUpdate[] = [];
@@ -407,6 +418,46 @@ export class DeskCoordinator {
 
   getPaidLlmCallCount(): number {
     return this.runner.getPaidLlmCallCount();
+  }
+
+  private getFocusLeaseMs(): number {
+    return parsePositiveIntEnv(this.env.DESK_FOCUS_LEASE_MS) ?? 120_000;
+  }
+
+  touchTopicFocusLease(topicId: string, nowMs = Date.now()): number {
+    const expiresAt = nowMs + this.getFocusLeaseMs();
+    this.focusLeaseUntilByTopic.set(topicId, expiresAt);
+    return expiresAt;
+  }
+
+  isTopicFocusLeaseActive(topicId: string, nowMs = Date.now()): boolean {
+    const expiresAt = this.focusLeaseUntilByTopic.get(topicId);
+    if (expiresAt === undefined) return false;
+    if (nowMs >= expiresAt) {
+      this.focusLeaseUntilByTopic.delete(topicId);
+      return false;
+    }
+    return true;
+  }
+
+  evaluateScheduleWithLease(
+    input: Parameters<CommandDeskService["evaluateSchedule"]>[0],
+    nowMs = Date.now(),
+  ):
+    | ReturnType<CommandDeskService["evaluateSchedule"]>
+    | { executed: false; reason: "focus_lease_active"; attentionCreated: false } {
+    const schedule = this.store.transaction(
+      () => this.store.getSchedule(input.scheduleId),
+      "BEGIN",
+    );
+    if (schedule && this.isTopicFocusLeaseActive(schedule.topicId, nowMs)) {
+      return { executed: false, reason: "focus_lease_active", attentionCreated: false };
+    }
+    return this.desk.evaluateSchedule(input);
+  }
+
+  getSituationSnapshot(): DeskSituationSnapshot {
+    return this.buildSituationSnapshot();
   }
 
   private ensureSystemBots(): void {
@@ -597,6 +648,7 @@ export class DeskCoordinator {
       };
     }
     const topicId = this.store.transaction(() => getPageTopicId(this.db, pageId), "BEGIN");
+    if (topicId) this.touchTopicFocusLease(topicId);
     this.emitUpdate("page_updated", { topicId, pageId });
     return { status: 201, annotation: res.annotation };
   }
@@ -740,6 +792,7 @@ export class DeskCoordinator {
         ? { status: 409, code: "stale_block_version" }
         : { status: 404, code: res.code };
     }
+    this.touchTopicFocusLease(res.page.topicId);
     this.emitUpdate("page_updated", {
       topicId: res.page.topicId,
       threadId: res.page.threadId,
@@ -1480,6 +1533,7 @@ export class DeskCoordinator {
           return {
             topicId: topic.id,
             title: topic.title,
+            memoryExcerpt: topic.memoryDoc.replace(/\s+/g, " ").trim().slice(0, 240),
             openAttentionCount: openItems.filter((item) => item.topicId === topic.id).length,
             workers: workers.map((w) => ({
               workerSessionId: w.id,
@@ -1493,7 +1547,7 @@ export class DeskCoordinator {
                 p,
                 p.threadId ? workerNameByThread.get(p.threadId) : undefined,
               );
-              return { pageId: p.id, title: summary.title, version: p.version };
+              return { pageId: p.id, kind: p.kind, title: summary.title, version: p.version };
             }),
           };
         }),
@@ -2323,6 +2377,31 @@ export class DeskCoordinator {
           this.store.writeTopicMemory(worker.topicId, topic.id, content),
         );
         return res.ok ? { accepted: true } : { accepted: false, code: "inactive_run" };
+      },
+      escalateToSecretary: (args) => {
+        const created = this.store.transaction(() =>
+          this.store.createAttentionItem({
+            type: "NEED_DECISION",
+            topicId: worker.topicId,
+            workerSessionId: worker.id,
+            pageId: virtualPage?.id ?? null,
+            payload: {
+              kind: "cross_topic_escalation",
+              reason: args.reason,
+              ...(args.targetTopicHint ? { targetTopicHint: args.targetTopicHint } : {}),
+              ...(args.suggestedAction ? { suggestedAction: args.suggestedAction } : {}),
+              summary: args.reason,
+              needs_user_input: args.suggestedAction ?? args.reason,
+            },
+          }),
+        );
+        this.emitUpdate("attention_updated", {
+          topicId: worker.topicId,
+          workerSessionId: worker.id,
+          attentionItemId: created.id,
+          pageId: virtualPage?.id ?? null,
+        });
+        return { accepted: true, attentionItemId: created.id };
       },
       readPage: (target) => {
         if (target?.topicId && target.topicId !== worker.topicId) {

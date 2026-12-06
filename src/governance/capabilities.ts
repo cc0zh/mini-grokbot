@@ -86,6 +86,9 @@ export function createTopicCapabilityRegistry(
       if (!tools.includes("request_user_decision")) {
         tools.push("request_user_decision");
       }
+      if (!tools.includes("escalate_to_secretary")) {
+        tools.push("escalate_to_secretary");
+      }
       return tools;
     },
     assertAccess({ actorTopicId, targetTopicId, requiredPack }) {
