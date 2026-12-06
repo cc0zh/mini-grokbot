@@ -24,6 +24,8 @@ export interface WebCapabilityProvider {
   webFetch(url: string): Promise<WebFetchResponse | { ok: false; code: string }>;
 }
 
+const MAX_WEB_FETCH_BODY_CHARS = 4_096;
+
 function stripHtmlToText(html: string): string {
   return html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
@@ -35,7 +37,7 @@ function stripHtmlToText(html: string): string {
     .replace(/&gt;/gi, ">")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 16_384);
+    .slice(0, MAX_WEB_FETCH_BODY_CHARS);
 }
 
 function stubSearchResults(query: string): WebSearchResult[] {
@@ -256,7 +258,7 @@ async function fetchViaDeepSeek(
       mode: "live",
       url,
       title: (data.title ?? "").trim().slice(0, 120) || new URL(url).hostname,
-      rawBody: content.slice(0, 16_384),
+      rawBody: content.slice(0, MAX_WEB_FETCH_BODY_CHARS),
     };
   } catch {
     return null;

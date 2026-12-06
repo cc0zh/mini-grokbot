@@ -97,6 +97,93 @@ const manageScheduleArgs = z.strictObject({
 });
 const listTopicsArgs = z.strictObject({});
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function normalizeWritePageArgs(raw: unknown): unknown {
+  const decoded = typeof raw === "string" ? safeParseJson(raw) : raw;
+  if (!isPlainRecord(decoded)) return decoded;
+
+  const rec: Record<string, unknown> = { ...decoded };
+  if (rec.topicId === undefined && typeof rec.topic_id === "string") {
+    rec.topicId = rec.topic_id;
+  }
+  delete rec.topic_id;
+  if (rec.pageId === undefined && typeof rec.page_id === "string") {
+    rec.pageId = rec.page_id;
+  }
+  delete rec.page_id;
+
+  if (typeof rec.change === "string") {
+    const parsedChange = safeParseJson(rec.change);
+    if (isPlainRecord(parsedChange)) {
+      rec.change = parsedChange;
+    }
+  }
+
+  if (rec.change === undefined && typeof rec.operation === "string") {
+    const flatKeys = [
+      "operation",
+      "blocks",
+      "expectedVersion",
+      "expected_version",
+      "blockId",
+      "block_id",
+      "afterBlockId",
+      "after_block_id",
+      "text",
+    ] as const;
+    const builtChange: Record<string, unknown> = {};
+    for (const key of flatKeys) {
+      if (rec[key] !== undefined) {
+        builtChange[key] = rec[key];
+        delete rec[key];
+      }
+    }
+    rec.change = builtChange;
+  }
+
+  if (isPlainRecord(rec.change)) {
+    const change: Record<string, unknown> = { ...rec.change };
+    if (change.expectedVersion === undefined && change.expected_version !== undefined) {
+      change.expectedVersion = change.expected_version;
+    }
+    delete change.expected_version;
+    if (change.blockId === undefined && typeof change.block_id === "string") {
+      change.blockId = change.block_id;
+    }
+    delete change.block_id;
+    if (change.afterBlockId === undefined && change.after_block_id !== undefined) {
+      change.afterBlockId = change.after_block_id;
+    }
+    delete change.after_block_id;
+
+    if (typeof change.blocks === "string" && change.blocks.trim().length > 0) {
+      change.blocks = [change.blocks];
+    } else if (Array.isArray(change.blocks)) {
+      change.blocks = change.blocks.map((item) =>
+        isPlainRecord(item) && typeof item.text === "string" ? item.text : item,
+      );
+    }
+
+    if (typeof change.expectedVersion === "string" && /^\d+$/.test(change.expectedVersion.trim())) {
+      change.expectedVersion = Number.parseInt(change.expectedVersion.trim(), 10);
+    }
+    rec.change = change;
+  }
+
+  return rec;
+}
+
 const TOOL_REGISTRY = Object.freeze({
   dispatch_worker: Object.freeze({
     name: "dispatch_worker",
@@ -252,9 +339,12 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "提交一个待保存的 Page 变更（create / replace_block / insert_block / delete_block）。修订、增删区块时使用当前版本和目标区块 ID。",
     parameters: z.toJSONSchema(pageToolArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return pageToolArgs.parse(normalizeWritePageArgs(args));
+    },
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("write_page");
-      const { change, topicId, pageId } = pageToolArgs.parse(args);
+      const { change, topicId, pageId } = pageToolArgs.parse(normalizeWritePageArgs(args));
       const target =
         topicId || pageId
           ? { ...(topicId ? { topicId } : {}), ...(pageId ? { pageId } : {}) }

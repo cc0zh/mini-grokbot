@@ -648,6 +648,7 @@ export function createDeskAgentRunner({
       let latestFetchTitle: string | null = null;
       let currentPage = input.page;
       let pageCreatedOrUpdated = false;
+      let pageNudgeCount = 0;
 
       const workerContext: ToolContext = {
         readTopicMemory: (targetTopicId, query) => {
@@ -826,6 +827,13 @@ export function createDeskAgentRunner({
       }
 
       let replyText = "";
+      let currentTurnText = "";
+      const mounted = new Set(capabilityRegistry.resolveTopicPacks(input.topic.id));
+      const shouldRequirePageWrite =
+        mounted.has("topic_page_rw") &&
+        (!input.isHumanTakeover ||
+          /(?:写入|更新|补充|加一条|加一段|落页|写进).*(?:Page|活页|文档)/i.test(input.inputText));
+
       const agent = new Agent({
         initialState: { model, systemPrompt, tools: gatedTools },
         steeringMode: "all",
@@ -833,11 +841,43 @@ export function createDeskAgentRunner({
         streamFn,
       });
 
-      const mounted = new Set(capabilityRegistry.resolveTopicPacks(input.topic.id));
+      if (liveModel && shouldRequirePageWrite) {
+        agent.finishTurn = (turn) => {
+          if (turn.message.role !== "assistant") return;
+          if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") {
+            return;
+          }
+          if (turn.toolResults.length > 0) return;
+          if (pageCreatedOrUpdated || pageNudgeCount >= 1) return;
+
+          pageNudgeCount += 1;
+          const shapeHint = currentPage
+            ? `当前已有活 Page（pageId="${currentPage.id}", expectedVersion=${currentPage.version}, afterBlockId="${currentPage.blocks.at(-1)?.id ?? ""}"），请立即调用 write_page({ topicId: "${input.topic.id}", pageId: "${currentPage.id}", change: { operation: "insert_block", expectedVersion: ${currentPage.version}, afterBlockId: "${currentPage.blocks.at(-1)?.id ?? ""}", text: "..." } }) 或 replace_block 原地更新。`
+            : `当前尚无活 Page，请立即调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } }) 创建活 Page。`;
+          const nudgeText = [
+            "你刚刚只输出了文字而未实际调用 write_page，本主题活 Page 尚未更新。",
+            shapeHint,
+            "请立刻执行 write_page 落页后再输出简短总结。",
+          ].join("\n");
+          agent.followUp({
+            role: "user",
+            content: [{ type: "text", text: nudgeText }],
+            timestamp: Date.now(),
+          });
+          return undefined;
+        };
+      }
+
       let pendingRevisionWrites = 0;
       let totalRevisionWrites = 0;
       const unsubscribe = agent.subscribe((event) => {
-        if (event.type === "tool_execution_end" && faux && !input.isHumanTakeover) {
+        if (event.type === "turn_start") {
+          currentTurnText = "";
+        } else if (event.type === "turn_end") {
+          if (currentTurnText.trim()) {
+            replyText = currentTurnText;
+          }
+        } else if (event.type === "tool_execution_end" && faux && !input.isHumanTakeover) {
           if (event.toolName === "read_page" && input.revisionContext) {
             const page = currentPage;
             if (!page) {
@@ -971,7 +1011,7 @@ export function createDeskAgentRunner({
           event.type === "message_update" &&
           event.assistantMessageEvent.type === "text_delta"
         ) {
-          replyText += event.assistantMessageEvent.delta;
+          currentTurnText += event.assistantMessageEvent.delta;
         }
       });
 
@@ -1001,6 +1041,7 @@ export function createDeskAgentRunner({
           paidLlmCalls,
           topicId: input.topic.id,
           pageCreatedOrUpdated,
+          pageNudgeCount,
           historyTotal: workerPrompt.historyTotal,
           historyIncluded: workerPrompt.historyIncluded,
           historyOmitted: workerPrompt.historyOmitted,
