@@ -230,6 +230,23 @@ function detectForbiddenSecretaryTargets(inputText: string): string[] {
   return targets;
 }
 
+function extractCleanTaskGoal(rawTask: string): string {
+  const lines = rawTask
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const goalLine = lines.find((line) => line.startsWith("【执行目标】"));
+  if (goalLine) {
+    const stripped = goalLine
+      .replace(/^【执行目标】\s*/, "")
+      .replace(/^围绕主题「[^」]+」完成[：:]\s*/, "")
+      .trim();
+    if (stripped) return stripped.slice(0, 120);
+  }
+  const firstPlain = lines.find((line) => !line.startsWith("【")) ?? lines[0] ?? rawTask.trim();
+  return firstPlain.slice(0, 120);
+}
+
 function buildSynthesizedBlocks(input: {
   topic: Topic;
   task: string;
@@ -244,8 +261,9 @@ function buildSynthesizedBlocks(input: {
   const cleanMemory = input.memorySnippet.trim()
     ? input.memorySnippet.trim().slice(0, 240)
     : "（当前主题暂无额外背景文档，按任务上下文推进）";
+  const cleanGoal = extractCleanTaskGoal(input.task);
   const blocks = [
-    `${input.topic.title} · 阶段结论\n任务目标：${input.task.trim().slice(0, 120)}`,
+    `${input.topic.title} · 阶段结论\n任务目标：${cleanGoal}`,
     `主题记忆与依据\n${cleanMemory}`,
     highlights
       ? `联网调研要点（${input.fetchTitle ?? "公开资料"}）\n${highlights}`
