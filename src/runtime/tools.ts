@@ -60,6 +60,7 @@ type AnyToolContext = ToolContext & Partial<SecretaryToolContext>;
 type ToolDefinition = Omit<AgentTool, "execute"> & {
   risk: ToolRisk;
   progressPhrase: string;
+  executionMode?: "sequential" | "parallel";
   prepareArguments?: (args: unknown) => unknown;
   execute(context: AnyToolContext, args: unknown): ReturnType<AgentTool["execute"]>;
 };
@@ -233,6 +234,7 @@ const TOOL_REGISTRY = Object.freeze({
     name: "dispatch_worker",
     label: "派发 Worker",
     risk: "control",
+    executionMode: "sequential",
     progressPhrase: "正在派发任务",
     description:
       "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（默认 false 直派，仅高风险或明确要求确认时传 true）。",
@@ -285,6 +287,7 @@ const TOOL_REGISTRY = Object.freeze({
     name: "stop_worker",
     label: "叫停 Worker",
     risk: "control",
+    executionMode: "sequential",
     progressPhrase: "正在叫停任务",
     description: "暂停指定的 Topic Worker 会话（若用户已接管则退避）。",
     parameters: z.toJSONSchema(stopWorkerArgs, { io: "input" }),
@@ -329,6 +332,7 @@ const TOOL_REGISTRY = Object.freeze({
     name: "manage_schedule",
     label: "管理定时",
     risk: "control",
+    executionMode: "sequential",
     progressPhrase: "正在更新定时任务",
     description: "创建、暂停、恢复、删除或列出 Topic 轻量定时任务。",
     parameters: z.toJSONSchema(manageScheduleArgs, { io: "input" }),
@@ -379,6 +383,7 @@ const TOOL_REGISTRY = Object.freeze({
     name: "write_page",
     label: "写入文档",
     risk: "write",
+    executionMode: "sequential",
     progressPhrase: "正在更新 Page",
     description:
       "提交一个待保存的 Page 变更（create / replace_block / insert_block / delete_block）。修订、增删区块时使用当前版本和目标区块 ID。",
@@ -427,6 +432,7 @@ const TOOL_REGISTRY = Object.freeze({
     name: "write_memory",
     label: "写入私有记忆",
     risk: "write",
+    executionMode: "sequential",
     progressPhrase: "正在更新私有记忆",
     description:
       "完整覆写当前 Bot 的持久化私有记忆（上限 4KB UTF-8），用于跨线程保留长期偏好与关键背景。",
@@ -520,6 +526,7 @@ const TOOL_REGISTRY = Object.freeze({
     name: "request_user_decision",
     label: "请求用户拍板",
     risk: "control",
+    executionMode: "sequential",
     progressPhrase: "正在请求用户拍板",
     description:
       "当任务遇到明显歧义、互斥方案或需要用户拍板后才能写入活 Page 时，结构化上报卡点问题与 2–3 个可选方案，挂起任务等待用户拍板。",
@@ -556,10 +563,18 @@ export function toolRisk(toolName: string): ToolRisk {
 
 function instantiateTool(id: ToolId, context: AnyToolContext): AgentTool {
   const entry: ToolDefinition = TOOL_REGISTRY[id];
-  const { execute, progressPhrase: _, risk: _risk, prepareArguments, ...declaration } = entry;
+  const {
+    execute,
+    progressPhrase: _,
+    risk: _risk,
+    executionMode,
+    prepareArguments,
+    ...declaration
+  } = entry;
   return {
     ...declaration,
     parameters: structuredClone(declaration.parameters),
+    ...(executionMode ? { executionMode } : {}),
     ...(prepareArguments ? { prepareArguments } : {}),
     execute: (_id, args) => execute(context, args),
   };

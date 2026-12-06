@@ -45,7 +45,7 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       method,
       headers,
       body: body === undefined ? null : JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(30_000),
       cache: "no-store",
     });
     const data: unknown = await response.json().catch(() => null);

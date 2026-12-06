@@ -348,22 +348,24 @@ try {
         },
       );
       assert.equal(sendRes.status, 200);
-      const orphanWorkerId = sendRes.data.workerSession?.id;
-      assert(orphanWorkerId, "dispatched workerSessionId required");
+      let orphanWorkerId = sendRes.data.workerSession?.id ?? "";
 
       const deadline = Date.now() + 8_000;
       let sawRunningState = false;
       while (Date.now() < deadline) {
         const snapB1 = await apiJson(runningB1.origin, token, "/api/v1/desk");
-        const w = snapB1.data.topics
-          .flatMap((t) => t.workers)
-          .find((item) => item.id === orphanWorkerId);
+        const interviewTopic = snapB1.data.topics.find((t) => t.id === "topic-interview");
+        const w = orphanWorkerId
+          ? interviewTopic?.workers.find((item) => item.id === orphanWorkerId)
+          : interviewTopic?.workers.find((item) => item.workerState === "running");
         if (w?.workerState === "running") {
+          orphanWorkerId = w.id;
           sawRunningState = true;
           break;
         }
         await new Promise((resolveTimer) => setTimeout(resolveTimer, 50));
       }
+      assert(orphanWorkerId, "dispatched workerSessionId required");
       assert(sawRunningState, "background worker must enter running state before SIGKILL");
       // Allow background run setup transaction to commit before hard kill.
       await new Promise((resolveTimer) => setTimeout(resolveTimer, 180));

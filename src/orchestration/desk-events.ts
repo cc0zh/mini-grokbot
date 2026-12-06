@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { type DeskSseEvent, type DeskSseEventName, deskSseEvents } from "../contracts/index.js";
 
 const KEEPALIVE_MS = 15_000;
-const MAX_BUFFER = 512;
+const MAX_BUFFER = 4_096;
+
+export type DeskSseDataMap = {
+  [Name in DeskSseEventName]: Extract<DeskSseEvent, { event: Name }>["data"];
+};
 
 export class DeskEventBus {
   readonly eventEpoch = randomUUID();
@@ -20,7 +24,7 @@ export class DeskEventBus {
     return epoch === this.eventEpoch && cursor <= this.seq && cursor >= this.floor;
   }
 
-  publish<Name extends DeskSseEventName>(event: Name, data: DeskSseEvent["data"]): DeskSseEvent {
+  publish<Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]): DeskSseEvent {
     const id = ++this.seq;
     const frame = {
       id,
