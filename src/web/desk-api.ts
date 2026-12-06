@@ -2,9 +2,14 @@ import {
   type CreateTopicBody,
   type DeskApplyPageChangeBody,
   type DeskCreatePageAnnotationBody,
+  type DeskCreateTopicPageBody,
   type DeskResolveAttentionDecision,
+  type DeskResolvePageSuggestionBody,
+  type DeskRevertPageBlockBody,
   type DeskSendMessageBody,
   type DeskSseEvent,
+  type DeskUserEditPageBlockBody,
+  type DeskUserMutatePageBlocksBody,
   deskSseEvents,
   httpEndpoints,
 } from "../contracts/index.js";
@@ -39,6 +44,11 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskDeletePageAnnotation,
     deskSubmitPageAnnotations,
     deskApplyPageChange,
+    deskCreateTopicPage,
+    deskUserEditPageBlock,
+    deskUserMutatePageBlocks,
+    deskRevertPageBlock,
+    deskResolvePageSuggestion,
     deskEvents,
   } = httpEndpoints;
 
@@ -214,6 +224,71 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskApplyPageChange.json,
       );
       return deskApplyPageChange.json[200].parse(data);
+    },
+
+    async createTopicPage(topicId: string, body: DeskCreateTopicPageBody) {
+      const validBody = deskCreateTopicPage.request.body.parse(body);
+      const data = await call(
+        deskCreateTopicPage.method,
+        deskCreateTopicPage.path.replace(":topicId", encodeURIComponent(topicId)),
+        validBody,
+        deskCreateTopicPage.json,
+      );
+      return deskCreateTopicPage.json[201].parse(data);
+    },
+
+    async editPageBlock(pageId: string, blockId: string, body: DeskUserEditPageBlockBody) {
+      const validBody = deskUserEditPageBlock.request.body.parse(body);
+      const data = await call(
+        deskUserEditPageBlock.method,
+        deskUserEditPageBlock.path
+          .replace(":pageId", encodeURIComponent(pageId))
+          .replace(":blockId", encodeURIComponent(blockId)),
+        validBody,
+        deskUserEditPageBlock.json,
+      );
+      return deskUserEditPageBlock.json[200].parse(data);
+    },
+
+    async mutatePageBlocks(pageId: string, body: DeskUserMutatePageBlocksBody) {
+      const validBody = deskUserMutatePageBlocks.request.body.parse(body);
+      const data = await call(
+        deskUserMutatePageBlocks.method,
+        deskUserMutatePageBlocks.path.replace(":pageId", encodeURIComponent(pageId)),
+        validBody,
+        deskUserMutatePageBlocks.json,
+      );
+      return deskUserMutatePageBlocks.json[200].parse(data);
+    },
+
+    async revertPageBlock(pageId: string, blockId: string, body: DeskRevertPageBlockBody = {}) {
+      const validBody = deskRevertPageBlock.request.body.parse(body);
+      const data = await call(
+        deskRevertPageBlock.method,
+        deskRevertPageBlock.path
+          .replace(":pageId", encodeURIComponent(pageId))
+          .replace(":blockId", encodeURIComponent(blockId)),
+        validBody,
+        deskRevertPageBlock.json,
+      );
+      return deskRevertPageBlock.json[200].parse(data);
+    },
+
+    async resolvePageSuggestion(
+      pageId: string,
+      suggestionId: string,
+      decision: DeskResolvePageSuggestionBody["decision"],
+    ) {
+      const validBody = deskResolvePageSuggestion.request.body.parse({ decision });
+      const data = await call(
+        deskResolvePageSuggestion.method,
+        deskResolvePageSuggestion.path
+          .replace(":pageId", encodeURIComponent(pageId))
+          .replace(":suggestionId", encodeURIComponent(suggestionId)),
+        validBody,
+        deskResolvePageSuggestion.json,
+      );
+      return deskResolvePageSuggestion.json[200].parse(data);
     },
 
     async *subscribeDeskEvents(
