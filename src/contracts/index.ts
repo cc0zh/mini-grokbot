@@ -162,15 +162,27 @@ export const runSchema = z.discriminatedUnion("status", [
   failedRunSchema,
 ]);
 
-export const pageBlockSchema = z.strictObject({ id, text: z.string() });
+export const pageKindSchema = z.enum(["hub", "subpage"]);
+export const pageBlockEditorSchema = z.enum(["user", "coworker"]);
+export const pageBlockSuggestionStatusSchema = z.enum(["open", "accepted", "dismissed"]);
+
+export const pageBlockSchema = z.strictObject({
+  id,
+  text: z.string(),
+  blockVersion: version.default(1),
+  lastEditedBy: pageBlockEditorSchema.default("coworker"),
+  locked: z.boolean().default(false),
+});
 export const pageSchema = z.strictObject({
   id,
-  threadId: id,
+  threadId: id.nullable(),
+  kind: pageKindSchema.default("hub"),
+  title: z.string().default(""),
   version,
-  // Array order is the committed block order. Text is literal, not HTML or Markdown.
+  // Array order is the committed block order.
   blocks: z.array(pageBlockSchema).min(1),
   updatedAt: timestamp,
-  updatedByRunId: id,
+  updatedByRunId: id.nullable(),
 });
 export const topicPageSchema = pageSchema.extend({ topicId: id });
 export const topicSchema = z.strictObject({
@@ -230,6 +242,27 @@ export const pageAnnotationSchema = z.strictObject({
   blockId: id,
   body: nonblankText.refine((text) => !text.includes("\0")),
   status: pageAnnotationStatusSchema,
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const pageBlockRevisionSchema = z.strictObject({
+  id,
+  pageId: id,
+  blockId: id,
+  prevText: z.string(),
+  nextText: z.string(),
+  editedBy: pageBlockEditorSchema,
+  reason: z.string(),
+  runId: id.nullable(),
+  createdAt: timestamp,
+});
+export const pageBlockSuggestionSchema = z.strictObject({
+  id,
+  pageId: id,
+  blockId: id,
+  proposedText: z.string(),
+  reason: z.string(),
+  status: pageBlockSuggestionStatusSchema,
   createdAt: timestamp,
   updatedAt: timestamp,
 });
@@ -324,7 +357,8 @@ export const memoryWriteResultSchema = z.discriminatedUnion("accepted", [
 export const deskPageSummarySchema = z.strictObject({
   id,
   topicId: id,
-  threadId: id,
+  threadId: id.nullable(),
+  kind: pageKindSchema.default("hub"),
   title: nonblankText,
   version,
   updatedAt: timestamp,
@@ -417,8 +451,52 @@ export const deskWorkerActionResponseSchema = z.strictObject({
 export const deskPageDetailSchema = topicPageSchema.extend({
   checkStates: z.array(pageCheckStateSchema),
   annotations: z.array(pageAnnotationSchema),
+  revisions: z.array(pageBlockRevisionSchema).default([]),
+  suggestions: z.array(pageBlockSuggestionSchema).default([]),
   lastChangedBlockIds: z.array(id),
   lastChangeSummary: z.string(),
+});
+
+export const deskCreateTopicPageBodySchema = z.strictObject({
+  kind: pageKindSchema.default("subpage"),
+  title: nonblankText.refine((text) => !text.includes("\0")),
+  blocks: z
+    .array(z.string().refine((text) => !text.includes("\0")))
+    .min(1)
+    .optional(),
+});
+
+export const deskUserEditPageBlockBodySchema = z
+  .strictObject({
+    text: z
+      .string()
+      .refine((text) => !text.includes("\0"))
+      .optional(),
+    locked: z.boolean().optional(),
+    expectedBlockVersion: version.optional(),
+  })
+  .refine((value) => value.text !== undefined || value.locked !== undefined, {
+    message: "text or locked is required",
+  });
+
+export const deskUserMutatePageBlocksBodySchema = z.discriminatedUnion("operation", [
+  z.strictObject({
+    operation: z.literal("insert_block"),
+    afterBlockId: id.nullable(),
+    text: z.string().refine((text) => !text.includes("\0")),
+  }),
+  z.strictObject({
+    operation: z.literal("delete_block"),
+    blockId: id,
+  }),
+]);
+
+export const deskRevertPageBlockBodySchema = z.strictObject({
+  revisionId: id.optional(),
+});
+
+export const deskResolvePageSuggestionBodySchema = z.strictObject({
+  decision: z.enum(["accept", "dismiss"]),
 });
 
 export const deskSetPageCheckStateBodySchema = z.strictObject({
@@ -681,6 +759,80 @@ export const httpEndpoints = {
       409: apiError("stale_version", "cannot_delete_last_block"),
     },
   },
+  deskCreateTopicPage: {
+    method: "POST",
+    path: "/api/v1/desk/topics/:topicId/pages",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: deskCreateTopicPageBodySchema,
+    },
+    json: {
+      201: deskPageDetailSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found"),
+      409: apiError("hub_page_exists"),
+    },
+  },
+  deskUserEditPageBlock: {
+    method: "PATCH",
+    path: "/api/v1/desk/pages/:pageId/blocks/:blockId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id, blockId: id }),
+      body: deskUserEditPageBlockBodySchema,
+    },
+    json: {
+      200: deskPageDetailSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found", "unknown_block"),
+      409: apiError("stale_block_version"),
+    },
+  },
+  deskUserMutatePageBlocks: {
+    method: "POST",
+    path: "/api/v1/desk/pages/:pageId/blocks",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: deskUserMutatePageBlocksBodySchema,
+    },
+    json: {
+      200: deskPageDetailSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found", "unknown_block"),
+      409: apiError("cannot_delete_last_block"),
+    },
+  },
+  deskRevertPageBlock: {
+    method: "POST",
+    path: "/api/v1/desk/pages/:pageId/blocks/:blockId/revert",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id, blockId: id }),
+      body: deskRevertPageBlockBodySchema,
+    },
+    json: {
+      200: deskPageDetailSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found", "unknown_block", "revision_not_found"),
+    },
+  },
+  deskResolvePageSuggestion: {
+    method: "POST",
+    path: "/api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id, suggestionId: id }),
+      body: deskResolvePageSuggestionBodySchema,
+    },
+    json: {
+      200: deskPageDetailSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found", "suggestion_not_found"),
+      409: apiError("suggestion_not_open"),
+    },
+  },
   deskEvents: {
     method: "GET",
     path: "/api/v1/desk/events",
@@ -711,7 +863,12 @@ export type RunningRun = z.infer<typeof runningRunSchema>;
 export type CompletedRun = z.infer<typeof completedRunSchema>;
 export type FailedRun = z.infer<typeof failedRunSchema>;
 export type RunFailure = z.infer<typeof runFailureSchema>;
+export type PageKind = z.infer<typeof pageKindSchema>;
+export type PageBlockEditor = z.infer<typeof pageBlockEditorSchema>;
+export type PageBlockSuggestionStatus = z.infer<typeof pageBlockSuggestionStatusSchema>;
 export type PageBlock = z.infer<typeof pageBlockSchema>;
+export type PageBlockRevision = z.infer<typeof pageBlockRevisionSchema>;
+export type PageBlockSuggestion = z.infer<typeof pageBlockSuggestionSchema>;
 export type Page = z.infer<typeof pageSchema>;
 export type TopicPage = z.infer<typeof topicPageSchema>;
 export type PageBlockMutation = z.infer<typeof pageBlockMutationSchema>;
@@ -759,6 +916,11 @@ export type DeskSubmitPageAnnotationsResponse = z.infer<
   typeof deskSubmitPageAnnotationsResponseSchema
 >;
 export type DeskApplyPageChangeBody = z.infer<typeof deskApplyPageChangeBodySchema>;
+export type DeskCreateTopicPageBody = z.infer<typeof deskCreateTopicPageBodySchema>;
+export type DeskUserEditPageBlockBody = z.infer<typeof deskUserEditPageBlockBodySchema>;
+export type DeskUserMutatePageBlocksBody = z.infer<typeof deskUserMutatePageBlocksBodySchema>;
+export type DeskRevertPageBlockBody = z.infer<typeof deskRevertPageBlockBodySchema>;
+export type DeskResolvePageSuggestionBody = z.infer<typeof deskResolvePageSuggestionBodySchema>;
 export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
 export type DeskSseEvent = {

@@ -6,11 +6,18 @@ import {
   type Page,
   type PageAnnotation,
   type PageAnnotationStatus,
+  type PageBlock,
   type PageBlockMutation,
+  type PageBlockRevision,
+  type PageBlockSuggestion,
   type PageChange,
   type PageCheckState,
+  type PageKind,
   type PageWriteResult,
   pageAnnotationSchema,
+  pageBlockRevisionSchema,
+  pageBlockSchema,
+  pageBlockSuggestionSchema,
   pageCheckStateSchema,
   pageSchema,
   type TopicPage,
@@ -19,39 +26,119 @@ import {
 import { decodeText, encodeText } from "./storage-text.js";
 
 const nowIso = () => new Date().toISOString();
-const decodeSummaryText = (stored: unknown): string => {
+const decodeOptionalText = (stored: unknown): string => {
   const raw = String(stored ?? "");
   return raw === "" ? "" : String(decodeText(raw));
 };
 
+function derivePageTitle(blocks: readonly string[]): string {
+  const firstLine =
+    blocks[0]
+      ?.split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) ?? "";
+  return firstLine.replace(/^#+\s*/, "").slice(0, 80);
+}
+
+function chooseKindForNewTopicPage(db: DatabaseSync, topicId: string): PageKind {
+  const hasHub = db
+    .prepare("SELECT 1 FROM pages WHERE topic_id = ? AND kind = 'hub' LIMIT 1")
+    .get(topicId);
+  return hasHub ? "subpage" : "hub";
+}
+
+function readPageBlocks(db: DatabaseSync, pageId: string): PageBlock[] {
+  return db
+    .prepare(
+      `SELECT id, text, block_version AS blockVersion, last_edited_by AS lastEditedBy, locked
+       FROM page_blocks WHERE page_id = ? ORDER BY position`,
+    )
+    .all(pageId)
+    .map((row) =>
+      pageBlockSchema.parse({
+        id: row.id,
+        text: decodeText(row.text),
+        blockVersion: Number(row.blockVersion ?? 1),
+        lastEditedBy: row.lastEditedBy ?? "coworker",
+        locked: Number(row.locked ?? 0) === 1,
+      }),
+    );
+}
+
+function recordBlockRevision(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    blockId: string;
+    prevText: string;
+    nextText: string;
+    editedBy: "user" | "coworker";
+    reason: string;
+    runId?: string | null;
+    now: string;
+  },
+): void {
+  if (input.prevText === input.nextText) return;
+  db.prepare(
+    `INSERT INTO page_block_revisions (id, page_id, block_id, prev_text, next_text, edited_by, reason, run_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(),
+    input.pageId,
+    input.blockId,
+    encodeText(input.prevText),
+    encodeText(input.nextText),
+    input.editedBy,
+    encodeText(input.reason),
+    input.runId ?? null,
+    input.now,
+  );
+}
+
 export function readPage(db: DatabaseSync, threadId: string): Page | null {
   const page = db
     .prepare(
-      `SELECT id, thread_id AS threadId, version, updated_at AS updatedAt,
-        updated_by_run_id AS updatedByRunId FROM pages WHERE thread_id = ?`,
+      `SELECT id, thread_id AS threadId, kind, title, version, updated_at AS updatedAt,
+        updated_by_run_id AS updatedByRunId
+       FROM pages WHERE thread_id = ?
+       ORDER BY CASE WHEN kind = 'hub' THEN 0 ELSE 1 END, updated_at DESC
+       LIMIT 1`,
     )
     .get(threadId);
   if (!page) return null;
-  const blocks = db
-    .prepare("SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position")
-    .all(String(page.id))
-    .map(({ id, text }) => ({ id, text: decodeText(text) }));
-  return pageSchema.parse({ ...page, blocks });
+  const blocks = readPageBlocks(db, String(page.id));
+  return pageSchema.parse({
+    id: page.id,
+    threadId: page.threadId ?? null,
+    kind: page.kind ?? "hub",
+    title: decodeOptionalText(page.title),
+    version: page.version,
+    blocks,
+    updatedAt: page.updatedAt,
+    updatedByRunId: page.updatedByRunId ?? null,
+  });
 }
 
 export function readPageById(db: DatabaseSync, pageId: string): TopicPage | null {
   const row = db
     .prepare(
-      `SELECT id, topic_id AS topicId, thread_id AS threadId, version, updated_at AS updatedAt,
+      `SELECT id, topic_id AS topicId, thread_id AS threadId, kind, title, version, updated_at AS updatedAt,
         updated_by_run_id AS updatedByRunId FROM pages WHERE id = ?`,
     )
     .get(pageId);
   if (!row) return null;
-  const blocks = db
-    .prepare("SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position")
-    .all(String(row.id))
-    .map(({ id, text }) => ({ id, text: decodeText(text) }));
-  return topicPageSchema.parse({ ...row, blocks });
+  const blocks = readPageBlocks(db, String(row.id));
+  return topicPageSchema.parse({
+    id: row.id,
+    topicId: row.topicId,
+    threadId: row.threadId ?? null,
+    kind: row.kind ?? "hub",
+    title: decodeOptionalText(row.title),
+    version: row.version,
+    blocks,
+    updatedAt: row.updatedAt,
+    updatedByRunId: row.updatedByRunId ?? null,
+  });
 }
 
 export function getPageTopicId(db: DatabaseSync, pageId: string): string | null {
@@ -62,17 +149,14 @@ export function getPageTopicId(db: DatabaseSync, pageId: string): string | null 
 export function readPageDetail(db: DatabaseSync, pageId: string): DeskPageDetail | null {
   const row = db
     .prepare(
-      `SELECT id, topic_id AS topicId, thread_id AS threadId, version, updated_at AS updatedAt,
+      `SELECT id, topic_id AS topicId, thread_id AS threadId, kind, title, version, updated_at AS updatedAt,
         updated_by_run_id AS updatedByRunId, last_changed_block_ids AS lastChangedBlockIds,
         last_change_summary AS lastChangeSummary
        FROM pages WHERE id = ?`,
     )
     .get(pageId);
   if (!row) return null;
-  const blocks = db
-    .prepare("SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position")
-    .all(pageId)
-    .map(({ id, text }) => ({ id, text: decodeText(text) }));
+  const blocks = readPageBlocks(db, pageId);
   const checkStates = db
     .prepare(
       `SELECT pc.page_id AS pageId, pc.block_id AS blockId, pc.checked, pc.updated_at AS updatedAt
@@ -106,37 +190,87 @@ export function readPageDetail(db: DatabaseSync, pageId: string): DeskPageDetail
         updatedAt: item.updatedAt,
       }),
     );
+  const revisions: PageBlockRevision[] = db
+    .prepare(
+      `SELECT id, page_id AS pageId, block_id AS blockId, prev_text AS prevText, next_text AS nextText,
+        edited_by AS editedBy, reason, run_id AS runId, created_at AS createdAt
+       FROM page_block_revisions WHERE page_id = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 40`,
+    )
+    .all(pageId)
+    .map((item) =>
+      pageBlockRevisionSchema.parse({
+        id: item.id,
+        pageId: item.pageId,
+        blockId: item.blockId,
+        prevText: decodeText(item.prevText),
+        nextText: decodeText(item.nextText),
+        editedBy: item.editedBy,
+        reason: decodeOptionalText(item.reason),
+        runId: item.runId ?? null,
+        createdAt: item.createdAt,
+      }),
+    );
+  const suggestions: PageBlockSuggestion[] = db
+    .prepare(
+      `SELECT id, page_id AS pageId, block_id AS blockId, proposed_text AS proposedText,
+        reason, status, created_at AS createdAt, updated_at AS updatedAt
+       FROM page_block_suggestions WHERE page_id = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 40`,
+    )
+    .all(pageId)
+    .map((item) =>
+      pageBlockSuggestionSchema.parse({
+        id: item.id,
+        pageId: item.pageId,
+        blockId: item.blockId,
+        proposedText: decodeText(item.proposedText),
+        reason: decodeOptionalText(item.reason),
+        status: item.status,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+      }),
+    );
   return deskPageDetailSchema.parse({
     id: row.id,
     topicId: row.topicId,
-    threadId: row.threadId,
+    threadId: row.threadId ?? null,
+    kind: row.kind ?? "hub",
+    title: decodeOptionalText(row.title),
     version: row.version,
     blocks,
     updatedAt: row.updatedAt,
-    updatedByRunId: row.updatedByRunId,
+    updatedByRunId: row.updatedByRunId ?? null,
     checkStates,
     annotations,
+    revisions,
+    suggestions,
     lastChangedBlockIds: JSON.parse(String(row.lastChangedBlockIds ?? "[]")),
-    lastChangeSummary: decodeSummaryText(row.lastChangeSummary),
+    lastChangeSummary: decodeOptionalText(row.lastChangeSummary),
   });
 }
 
 export function listPagesByTopic(db: DatabaseSync, topicId: string): TopicPage[] {
   const rows = db
     .prepare(
-      `SELECT id, topic_id AS topicId, thread_id AS threadId, version, updated_at AS updatedAt,
+      `SELECT id, topic_id AS topicId, thread_id AS threadId, kind, title, version, updated_at AS updatedAt,
         updated_by_run_id AS updatedByRunId FROM pages WHERE topic_id = ?
-       ORDER BY updated_at DESC, id DESC`,
+       ORDER BY CASE WHEN kind = 'hub' THEN 0 ELSE 1 END, updated_at DESC, id DESC`,
     )
     .all(topicId);
-  const blockStmt = db.prepare(
-    "SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position",
-  );
   return rows.map((row) => {
-    const blocks = blockStmt
-      .all(String(row.id))
-      .map(({ id, text }) => ({ id, text: decodeText(text) }));
-    return topicPageSchema.parse({ ...row, blocks });
+    const blocks = readPageBlocks(db, String(row.id));
+    return topicPageSchema.parse({
+      id: row.id,
+      topicId: row.topicId,
+      threadId: row.threadId ?? null,
+      kind: row.kind ?? "hub",
+      title: decodeOptionalText(row.title),
+      version: row.version,
+      blocks,
+      updatedAt: row.updatedAt,
+      updatedByRunId: row.updatedByRunId ?? null,
+    });
   });
 }
 
@@ -149,19 +283,10 @@ export function readPageByIdForTopic(
   pageId: string,
   actorTopicId: string,
 ): TopicPageReadResult {
-  const row = db
-    .prepare(
-      `SELECT id, topic_id AS topicId, thread_id AS threadId, version, updated_at AS updatedAt,
-        updated_by_run_id AS updatedByRunId FROM pages WHERE id = ?`,
-    )
-    .get(pageId);
-  if (!row) return { ok: false, code: "page_not_found" };
-  if (String(row.topicId) !== actorTopicId) return { ok: false, code: "cross_topic_denied" };
-  const blocks = db
-    .prepare("SELECT id, text FROM page_blocks WHERE page_id = ? ORDER BY position")
-    .all(String(row.id))
-    .map(({ id, text }) => ({ id, text: decodeText(text) }));
-  return { ok: true, page: topicPageSchema.parse({ ...row, blocks }) };
+  const page = readPageById(db, pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  if (page.topicId !== actorTopicId) return { ok: false, code: "cross_topic_denied" };
+  return { ok: true, page };
 }
 
 export function checkPageChange(page: Page | null, change: PageChange): PageWriteResult {
@@ -207,27 +332,39 @@ export function commitPage(
     if (thread?.sessionKind !== "worker" || typeof thread.topicId !== "string") {
       return null;
     }
+    const existingForThread = db
+      .prepare("SELECT 1 FROM pages WHERE thread_id = ? LIMIT 1")
+      .get(threadId);
+    if (existingForThread) return null;
     const pageId = randomUUID();
-    const created = db
-      .prepare(`
-      INSERT INTO pages (id, topic_id, thread_id, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
-      VALUES (?, ?, ?, 1, ?, ?, '[]', ?) ON CONFLICT(thread_id) DO NOTHING
-    `)
-      .run(pageId, thread.topicId, threadId, now, runId, encodeText(""));
-    if (!created.changes) return null;
+    const kind = chooseKindForNewTopicPage(db, thread.topicId);
+    const title = derivePageTitle(change.blocks);
+    db.prepare(`
+      INSERT INTO pages (id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, '[]', ?)
+    `).run(pageId, thread.topicId, threadId, kind, encodeText(title), now, runId, encodeText(""));
     const insert = db.prepare(
-      "INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)",
+      "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'coworker', 0)",
     );
     for (const [position, text] of change.blocks.entries()) {
       insert.run(pageId, randomUUID(), position, encodeText(text));
     }
   } else if (change.operation === "replace_block") {
+    const existingBlock = db
+      .prepare(
+        `SELECT pb.page_id AS pageId, pb.text FROM page_blocks pb
+         JOIN pages p ON p.id = pb.page_id
+         WHERE p.thread_id = ? AND p.version = ? AND pb.id = ?`,
+      )
+      .get(threadId, change.expectedVersion, change.blockId);
+    if (!existingBlock) return null;
+    const pageId = String(existingBlock.pageId);
+    const prevText = String(decodeText(existingBlock.text));
     const moved = db
       .prepare(`
       UPDATE pages SET version = version + 1, updated_at = ?, updated_by_run_id = ?,
         last_changed_block_ids = ?, last_change_summary = ?
-      WHERE thread_id = ? AND version = ?
-        AND EXISTS (SELECT 1 FROM page_blocks WHERE page_id = pages.id AND id = ?)
+      WHERE id = ? AND version = ?
       RETURNING id
     `)
       .get(
@@ -235,26 +372,40 @@ export function commitPage(
         runId,
         JSON.stringify([change.blockId]),
         encodeText("已原地修订 1 个区块"),
-        threadId,
+        pageId,
         change.expectedVersion,
-        change.blockId,
       );
     if (!moved) return null;
-    db.prepare("UPDATE page_blocks SET text = ? WHERE page_id = ? AND id = ?").run(
-      encodeText(change.text),
-      String(moved.id),
-      change.blockId,
-    );
+    db.prepare(
+      "UPDATE page_blocks SET text = ?, block_version = block_version + 1, last_edited_by = 'coworker' WHERE page_id = ? AND id = ?",
+    ).run(encodeText(change.text), pageId, change.blockId);
+    recordBlockRevision(db, {
+      pageId,
+      blockId: change.blockId,
+      prevText,
+      nextText: change.text,
+      editedBy: "coworker",
+      reason: "Coworker 原地修订",
+      runId,
+      now,
+    });
   } else {
+    const targetPage = db
+      .prepare(
+        `SELECT id FROM pages WHERE thread_id = ? AND version = ?
+         ORDER BY CASE WHEN kind = 'hub' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+      )
+      .get(threadId, change.expectedVersion);
+    if (!targetPage) return null;
+    const pageId = String(targetPage.id);
     const moved = db
       .prepare(`
       UPDATE pages SET version = version + 1, updated_at = ?, updated_by_run_id = ?
-      WHERE thread_id = ? AND version = ?
+      WHERE id = ? AND version = ?
       RETURNING id
     `)
-      .get(now, runId, threadId, change.expectedVersion);
+      .get(now, runId, pageId, change.expectedVersion);
     if (!moved) return null;
-    const pageId = String(moved.id);
     const existing = db
       .prepare("SELECT id, position FROM page_blocks WHERE page_id = ? ORDER BY position")
       .all(pageId)
@@ -268,29 +419,21 @@ export function commitPage(
         insertAt = idx + 1;
       }
       const newBlockId = randomUUID();
-      // Shift surviving blocks in-place so existing block_ids are never deleted and
-      // page_checkstates / page_annotations remain intact.
       if (insertAt < existing.length) {
         const offset = existing.length + 1;
         db.prepare(
           "UPDATE page_blocks SET position = position + ? WHERE page_id = ? AND position >= ?",
         ).run(offset, pageId, insertAt);
-        db.prepare("INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)").run(
-          pageId,
-          newBlockId,
-          insertAt,
-          encodeText(change.text),
-        );
+        db.prepare(
+          "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'coworker', 0)",
+        ).run(pageId, newBlockId, insertAt, encodeText(change.text));
         db.prepare(
           "UPDATE page_blocks SET position = position - ? WHERE page_id = ? AND position >= ?",
         ).run(offset - 1, pageId, insertAt + offset);
       } else {
-        db.prepare("INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)").run(
-          pageId,
-          newBlockId,
-          insertAt,
-          encodeText(change.text),
-        );
+        db.prepare(
+          "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'coworker', 0)",
+        ).run(pageId, newBlockId, insertAt, encodeText(change.text));
       }
       db.prepare(
         "UPDATE pages SET last_changed_block_ids = ?, last_change_summary = ? WHERE id = ?",
@@ -327,7 +470,12 @@ export function commitPageWithPresetBlocks(
   threadId: string,
   runId: string,
   now: string,
-  preset: { pageId: string; blocks: ReadonlyArray<{ id: string; text: string }> },
+  preset: {
+    pageId: string;
+    kind?: PageKind;
+    title?: string;
+    blocks: ReadonlyArray<{ id: string; text: string }>;
+  },
 ): Page | null {
   if (preset.blocks.length === 0) return null;
   const thread = db
@@ -336,24 +484,34 @@ export function commitPageWithPresetBlocks(
   if (thread?.sessionKind !== "worker" || typeof thread.topicId !== "string") {
     return null;
   }
-  const created = db
-    .prepare(`
-      INSERT INTO pages (id, topic_id, thread_id, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
-      VALUES (?, ?, ?, 1, ?, ?, '[]', ?) ON CONFLICT(thread_id) DO NOTHING
-    `)
-    .run(preset.pageId, thread.topicId, threadId, now, runId, encodeText(""));
-  if (!created.changes) return null;
+  const existing = db.prepare("SELECT 1 FROM pages WHERE id = ? LIMIT 1").get(preset.pageId);
+  if (existing) return null;
+  const kind = preset.kind ?? chooseKindForNewTopicPage(db, thread.topicId);
+  const title = preset.title?.trim() || derivePageTitle(preset.blocks.map((b) => b.text));
+  db.prepare(`
+      INSERT INTO pages (id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
+      VALUES (?, ?, ?, ?, ?, 1, ?, ?, '[]', ?)
+    `).run(
+    preset.pageId,
+    thread.topicId,
+    threadId,
+    kind,
+    encodeText(title),
+    now,
+    runId,
+    encodeText(""),
+  );
   const insert = db.prepare(
-    "INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)",
+    "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'coworker', 0)",
   );
   for (const [position, block] of preset.blocks.entries()) {
     insert.run(preset.pageId, block.id, position, encodeText(block.text));
   }
-  return readPage(db, threadId);
+  return readPageById(db, preset.pageId);
 }
 
 export type CommitPageBatchResult =
-  | { ok: true; page: DeskPageDetail; changedBlockIds: string[] }
+  | { ok: true; page: DeskPageDetail; changedBlockIds: string[]; suggestedBlockIds: string[] }
   | {
       ok: false;
       code: "page_not_found" | "stale_version" | "unknown_block" | "cannot_delete_last_block";
@@ -369,12 +527,15 @@ export function commitPageBatch(
     changes: readonly PageBlockMutation[];
     presetInsertIds?: readonly (string | undefined)[];
     changeSummary?: string;
+    expectedBlockVersions?: Readonly<Record<string, number>>;
+    explicitBlockIds?: ReadonlySet<string>;
+    reason?: string;
   },
 ): CommitPageBatchResult {
   if (input.changes.length === 0) {
     const existingPage = readPageDetail(db, input.pageId);
     return existingPage
-      ? { ok: true, page: existingPage, changedBlockIds: [] }
+      ? { ok: true, page: existingPage, changedBlockIds: [], suggestedBlockIds: [] }
       : { ok: false, code: "page_not_found" };
   }
   const pageRow = db
@@ -383,23 +544,40 @@ export function commitPageBatch(
     )
     .get(input.pageId);
   if (!pageRow) return { ok: false, code: "page_not_found" };
-  if (Number(pageRow.version) !== input.expectedVersion) {
+
+  const currentPageVersion = Number(pageRow.version);
+  const allowBlockLevelMerge = input.expectedBlockVersions !== undefined;
+  if (!allowBlockLevelMerge && currentPageVersion !== input.expectedVersion) {
     return { ok: false, code: "stale_version" };
   }
 
-  const threadId = String(pageRow.threadId);
-  let effectiveRunId = String(pageRow.updatedByRunId);
-  if (input.runId) {
+  const threadId = pageRow.threadId ? String(pageRow.threadId) : null;
+  let effectiveRunId = pageRow.updatedByRunId ? String(pageRow.updatedByRunId) : null;
+  if (input.runId && threadId) {
     const hasRun = db
       .prepare("SELECT 1 FROM runs WHERE thread_id = ? AND id = ?")
       .get(threadId, input.runId);
     if (hasRun) effectiveRunId = input.runId;
   }
 
-  const blockIds = db
-    .prepare("SELECT id FROM page_blocks WHERE page_id = ? ORDER BY position")
-    .all(input.pageId)
-    .map((item) => String(item.id));
+  const blockRows = db
+    .prepare(
+      `SELECT id, text, block_version AS blockVersion, last_edited_by AS lastEditedBy, locked
+       FROM page_blocks WHERE page_id = ? ORDER BY position`,
+    )
+    .all(input.pageId);
+  const blockIds = blockRows.map((item) => String(item.id));
+  const blockMetaMap = new Map(
+    blockRows.map((item) => [
+      String(item.id),
+      {
+        text: String(decodeText(item.text)),
+        blockVersion: Number(item.blockVersion ?? 1),
+        lastEditedBy: String(item.lastEditedBy ?? "coworker"),
+        locked: Number(item.locked ?? 0) === 1,
+      },
+    ]),
+  );
 
   const planned = input.changes.map((change, idx) => ({
     change,
@@ -412,7 +590,7 @@ export function commitPageBatch(
   const virtualIds = [...blockIds];
   for (const step of planned) {
     const { change, newBlockId } = step;
-    if (change.expectedVersion !== input.expectedVersion) {
+    if (!allowBlockLevelMerge && change.expectedVersion !== input.expectedVersion) {
       return { ok: false, code: "stale_version" };
     }
     if (change.operation === "replace_block") {
@@ -439,17 +617,62 @@ export function commitPageBatch(
       `UPDATE pages SET version = version + 1, updated_at = ?, updated_by_run_id = ?
        WHERE id = ? AND version = ? RETURNING id`,
     )
-    .get(ts, effectiveRunId, input.pageId, input.expectedVersion);
+    .get(ts, effectiveRunId, input.pageId, currentPageVersion);
   if (!moved) return { ok: false, code: "stale_version" };
 
   const changedIds = new Set<string>();
+  const suggestedIds = new Set<string>();
+  const revisionReason = input.reason?.trim() || input.changeSummary?.trim() || "Coworker 原地修订";
+
   for (const { change, newBlockId } of planned) {
     if (change.operation === "replace_block") {
-      db.prepare("UPDATE page_blocks SET text = ? WHERE page_id = ? AND id = ?").run(
-        encodeText(change.text),
-        input.pageId,
-        change.blockId,
-      );
+      const meta = blockMetaMap.get(change.blockId);
+      const expectedBv = input.expectedBlockVersions?.[change.blockId];
+      const versionCollided = expectedBv !== undefined && meta && meta.blockVersion !== expectedBv;
+      const userOwnedUnannotated =
+        meta?.lastEditedBy === "user" && !input.explicitBlockIds?.has(change.blockId);
+      const isProtected = Boolean(meta?.locked || versionCollided || userOwnedUnannotated);
+
+      if (isProtected && meta) {
+        const suggestionReason = meta.locked
+          ? "该区块已锁定，已将修订保存为建议供你确认"
+          : versionCollided
+            ? "检测到你刚编辑过此区块，已将 Coworker 修订转为建议以避免覆盖"
+            : "该区块由你亲手编辑，已将 Coworker 修订转为建议供你确认";
+        db.prepare(
+          `INSERT INTO page_block_suggestions (id, page_id, block_id, proposed_text, reason, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
+        ).run(
+          randomUUID(),
+          input.pageId,
+          change.blockId,
+          encodeText(change.text),
+          encodeText(suggestionReason),
+          ts,
+          ts,
+        );
+        suggestedIds.add(change.blockId);
+        continue;
+      }
+
+      db.prepare(
+        "UPDATE page_blocks SET text = ?, block_version = block_version + 1, last_edited_by = 'coworker' WHERE page_id = ? AND id = ?",
+      ).run(encodeText(change.text), input.pageId, change.blockId);
+      if (meta) {
+        recordBlockRevision(db, {
+          pageId: input.pageId,
+          blockId: change.blockId,
+          prevText: meta.text,
+          nextText: change.text,
+          editedBy: "coworker",
+          reason: revisionReason,
+          runId: effectiveRunId,
+          now: ts,
+        });
+        meta.text = change.text;
+        meta.blockVersion += 1;
+        meta.lastEditedBy = "coworker";
+      }
       changedIds.add(change.blockId);
       continue;
     }
@@ -470,22 +693,16 @@ export function commitPageBatch(
         db.prepare(
           "UPDATE page_blocks SET position = position + ? WHERE page_id = ? AND position >= ?",
         ).run(offset, input.pageId, insertAt);
-        db.prepare("INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)").run(
-          input.pageId,
-          insertedId,
-          insertAt,
-          encodeText(change.text),
-        );
+        db.prepare(
+          "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'coworker', 0)",
+        ).run(input.pageId, insertedId, insertAt, encodeText(change.text));
         db.prepare(
           "UPDATE page_blocks SET position = position - ? WHERE page_id = ? AND position >= ?",
         ).run(offset - 1, input.pageId, insertAt + offset);
       } else {
-        db.prepare("INSERT INTO page_blocks (page_id, id, position, text) VALUES (?, ?, ?, ?)").run(
-          input.pageId,
-          insertedId,
-          insertAt,
-          encodeText(change.text),
-        );
+        db.prepare(
+          "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'coworker', 0)",
+        ).run(input.pageId, insertedId, insertAt, encodeText(change.text));
       }
       changedIds.add(insertedId);
     } else {
@@ -509,18 +726,352 @@ export function commitPageBatch(
   }
 
   const changedBlockIds = [...changedIds];
+  const suggestedBlockIds = [...suggestedIds];
   const summary =
     input.changeSummary?.trim() ||
-    (changedBlockIds.length > 0
-      ? `已原地修订 ${changedBlockIds.length} 个区块`
-      : "已完成块级结构调整");
+    (changedBlockIds.length > 0 && suggestedBlockIds.length > 0
+      ? `已原地修订 ${changedBlockIds.length} 个区块，另有 ${suggestedBlockIds.length} 处转为建议`
+      : suggestedBlockIds.length > 0
+        ? `已生成 ${suggestedBlockIds.length} 条块级修订建议`
+        : changedBlockIds.length > 0
+          ? `已原地修订 ${changedBlockIds.length} 个区块`
+          : "已完成块级结构调整");
   db.prepare(
     "UPDATE pages SET last_changed_block_ids = ?, last_change_summary = ? WHERE id = ?",
   ).run(JSON.stringify(changedBlockIds), encodeText(summary), input.pageId);
 
   const detail = readPageDetail(db, input.pageId);
   if (!detail) return { ok: false, code: "page_not_found" };
-  return { ok: true, page: detail, changedBlockIds };
+  return { ok: true, page: detail, changedBlockIds, suggestedBlockIds };
+}
+
+export function createTopicPageByUser(
+  db: DatabaseSync,
+  input: {
+    topicId: string;
+    kind: PageKind;
+    title: string;
+    blocks?: readonly string[];
+    threadId?: string | null;
+    now?: string;
+  },
+): { ok: true; page: DeskPageDetail } | { ok: false; code: "topic_not_found" | "hub_page_exists" } {
+  const topic = db.prepare("SELECT 1 FROM topics WHERE id = ?").get(input.topicId);
+  if (!topic) return { ok: false, code: "topic_not_found" };
+  if (input.kind === "hub") {
+    const existingHub = db
+      .prepare("SELECT 1 FROM pages WHERE topic_id = ? AND kind = 'hub' LIMIT 1")
+      .get(input.topicId);
+    if (existingHub) return { ok: false, code: "hub_page_exists" };
+  }
+  const ts = input.now ?? nowIso();
+  const pageId = randomUUID();
+  const trimmedTitle = input.title.trim();
+  const initialBlocks =
+    input.blocks && input.blocks.length > 0 ? [...input.blocks] : [`# ${trimmedTitle}`];
+  db.prepare(
+    `INSERT INTO pages (id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
+     VALUES (?, ?, ?, ?, ?, 1, ?, NULL, '[]', ?)`,
+  ).run(
+    pageId,
+    input.topicId,
+    input.threadId ?? null,
+    input.kind,
+    encodeText(trimmedTitle),
+    ts,
+    encodeText(""),
+  );
+  const insertBlock = db.prepare(
+    `INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked)
+     VALUES (?, ?, ?, ?, 1, 'user', 0)`,
+  );
+  for (const [position, text] of initialBlocks.entries()) {
+    insertBlock.run(pageId, randomUUID(), position, encodeText(text));
+  }
+  const detail = readPageDetail(db, pageId);
+  if (!detail) return { ok: false, code: "topic_not_found" };
+  return { ok: true, page: detail };
+}
+
+export function editPageBlockByUser(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    blockId: string;
+    text?: string;
+    locked?: boolean;
+    expectedBlockVersion?: number;
+    now?: string;
+  },
+):
+  | { ok: true; page: DeskPageDetail }
+  | { ok: false; code: "page_not_found" | "unknown_block" | "stale_block_version" } {
+  const page = db.prepare("SELECT id FROM pages WHERE id = ?").get(input.pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  const block = db
+    .prepare(
+      "SELECT text, block_version AS blockVersion, locked FROM page_blocks WHERE page_id = ? AND id = ?",
+    )
+    .get(input.pageId, input.blockId);
+  if (!block) return { ok: false, code: "unknown_block" };
+  const currentBlockVersion = Number(block.blockVersion ?? 1);
+  if (
+    input.expectedBlockVersion !== undefined &&
+    currentBlockVersion !== input.expectedBlockVersion
+  ) {
+    return { ok: false, code: "stale_block_version" };
+  }
+  const ts = input.now ?? nowIso();
+  const prevText = String(decodeText(block.text));
+  const nextText = input.text !== undefined ? input.text : prevText;
+  const nextLocked =
+    input.locked !== undefined ? (input.locked ? 1 : 0) : Number(block.locked ?? 0);
+  const textChanged = input.text !== undefined && nextText !== prevText;
+
+  db.prepare(
+    `UPDATE page_blocks
+     SET text = ?, block_version = block_version + 1, last_edited_by = 'user', locked = ?
+     WHERE page_id = ? AND id = ?`,
+  ).run(encodeText(nextText), nextLocked, input.pageId, input.blockId);
+
+  if (textChanged) {
+    recordBlockRevision(db, {
+      pageId: input.pageId,
+      blockId: input.blockId,
+      prevText,
+      nextText,
+      editedBy: "user",
+      reason: "手动编辑",
+      runId: null,
+      now: ts,
+    });
+  }
+
+  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+    ts,
+    input.pageId,
+  );
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
+}
+
+export function insertPageBlockByUser(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    afterBlockId: string | null;
+    text: string;
+    now?: string;
+  },
+): { ok: true; page: DeskPageDetail } | { ok: false; code: "page_not_found" | "unknown_block" } {
+  const page = db.prepare("SELECT id FROM pages WHERE id = ?").get(input.pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  const existing = db
+    .prepare("SELECT id, position FROM page_blocks WHERE page_id = ? ORDER BY position")
+    .all(input.pageId)
+    .map((item) => ({ id: String(item.id), position: Number(item.position) }));
+
+  let insertAt = 0;
+  if (input.afterBlockId !== null) {
+    const idx = existing.findIndex((block) => block.id === input.afterBlockId);
+    if (idx === -1) return { ok: false, code: "unknown_block" };
+    insertAt = idx + 1;
+  }
+  const newBlockId = randomUUID();
+  if (insertAt < existing.length) {
+    const offset = existing.length + 1;
+    db.prepare(
+      "UPDATE page_blocks SET position = position + ? WHERE page_id = ? AND position >= ?",
+    ).run(offset, input.pageId, insertAt);
+    db.prepare(
+      "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'user', 0)",
+    ).run(input.pageId, newBlockId, insertAt, encodeText(input.text));
+    db.prepare(
+      "UPDATE page_blocks SET position = position - ? WHERE page_id = ? AND position >= ?",
+    ).run(offset - 1, input.pageId, insertAt + offset);
+  } else {
+    db.prepare(
+      "INSERT INTO page_blocks (page_id, id, position, text, block_version, last_edited_by, locked) VALUES (?, ?, ?, ?, 1, 'user', 0)",
+    ).run(input.pageId, newBlockId, insertAt, encodeText(input.text));
+  }
+  const ts = input.now ?? nowIso();
+  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+    ts,
+    input.pageId,
+  );
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
+}
+
+export function deletePageBlockByUser(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    blockId: string;
+    now?: string;
+  },
+):
+  | { ok: true; page: DeskPageDetail }
+  | { ok: false; code: "page_not_found" | "unknown_block" | "cannot_delete_last_block" } {
+  const page = db.prepare("SELECT id FROM pages WHERE id = ?").get(input.pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  const existing = db
+    .prepare("SELECT id, position FROM page_blocks WHERE page_id = ? ORDER BY position")
+    .all(input.pageId)
+    .map((item) => ({ id: String(item.id), position: Number(item.position) }));
+  const targetIndex = existing.findIndex((block) => block.id === input.blockId);
+  if (targetIndex === -1) return { ok: false, code: "unknown_block" };
+  if (existing.length <= 1) return { ok: false, code: "cannot_delete_last_block" };
+  const deletedPos = existing[targetIndex]?.position ?? targetIndex;
+  db.prepare("DELETE FROM page_blocks WHERE page_id = ? AND id = ?").run(
+    input.pageId,
+    input.blockId,
+  );
+  if (deletedPos < existing.length - 1) {
+    const offset = existing.length + 1;
+    db.prepare(
+      "UPDATE page_blocks SET position = position + ? WHERE page_id = ? AND position > ?",
+    ).run(offset, input.pageId, deletedPos);
+    db.prepare(
+      "UPDATE page_blocks SET position = position - ? WHERE page_id = ? AND position > ?",
+    ).run(offset + 1, input.pageId, deletedPos + offset);
+  }
+  const ts = input.now ?? nowIso();
+  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+    ts,
+    input.pageId,
+  );
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
+}
+
+export function revertPageBlockRevision(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    blockId: string;
+    revisionId?: string;
+    now?: string;
+  },
+):
+  | { ok: true; page: DeskPageDetail }
+  | { ok: false; code: "page_not_found" | "unknown_block" | "revision_not_found" } {
+  const page = db.prepare("SELECT id FROM pages WHERE id = ?").get(input.pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  const block = db
+    .prepare("SELECT text FROM page_blocks WHERE page_id = ? AND id = ?")
+    .get(input.pageId, input.blockId);
+  if (!block) return { ok: false, code: "unknown_block" };
+
+  const rev = input.revisionId
+    ? db
+        .prepare(
+          "SELECT id, prev_text AS prevText FROM page_block_revisions WHERE page_id = ? AND block_id = ? AND id = ?",
+        )
+        .get(input.pageId, input.blockId, input.revisionId)
+    : db
+        .prepare(
+          `SELECT id, prev_text AS prevText FROM page_block_revisions
+           WHERE page_id = ? AND block_id = ?
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
+        .get(input.pageId, input.blockId);
+  if (!rev) return { ok: false, code: "revision_not_found" };
+
+  const ts = input.now ?? nowIso();
+  const prevText = String(decodeText(block.text));
+  const restoredText = String(decodeText(rev.prevText));
+
+  db.prepare(
+    `UPDATE page_blocks
+     SET text = ?, block_version = block_version + 1, last_edited_by = 'user'
+     WHERE page_id = ? AND id = ?`,
+  ).run(encodeText(restoredText), input.pageId, input.blockId);
+
+  recordBlockRevision(db, {
+    pageId: input.pageId,
+    blockId: input.blockId,
+    prevText,
+    nextText: restoredText,
+    editedBy: "user",
+    reason: "一键撤销修订",
+    runId: null,
+    now: ts,
+  });
+
+  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+    ts,
+    input.pageId,
+  );
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
+}
+
+export function resolvePageBlockSuggestion(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    suggestionId: string;
+    decision: "accept" | "dismiss";
+    now?: string;
+  },
+):
+  | { ok: true; page: DeskPageDetail }
+  | { ok: false; code: "page_not_found" | "suggestion_not_found" | "suggestion_not_open" } {
+  const page = db.prepare("SELECT id FROM pages WHERE id = ?").get(input.pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  const suggestion = db
+    .prepare(
+      `SELECT id, block_id AS blockId, proposed_text AS proposedText, status
+       FROM page_block_suggestions WHERE page_id = ? AND id = ?`,
+    )
+    .get(input.pageId, input.suggestionId);
+  if (!suggestion) return { ok: false, code: "suggestion_not_found" };
+  if (String(suggestion.status) !== "open") return { ok: false, code: "suggestion_not_open" };
+
+  const ts = input.now ?? nowIso();
+  const nextStatus = input.decision === "accept" ? "accepted" : "dismissed";
+  db.prepare(
+    "UPDATE page_block_suggestions SET status = ?, updated_at = ? WHERE page_id = ? AND id = ?",
+  ).run(nextStatus, ts, input.pageId, input.suggestionId);
+
+  if (input.decision === "accept") {
+    const blockId = String(suggestion.blockId);
+    const block = db
+      .prepare("SELECT text FROM page_blocks WHERE page_id = ? AND id = ?")
+      .get(input.pageId, blockId);
+    if (block) {
+      const prevText = String(decodeText(block.text));
+      const proposedText = String(decodeText(suggestion.proposedText));
+      db.prepare(
+        `UPDATE page_blocks
+         SET text = ?, block_version = block_version + 1, last_edited_by = 'user'
+         WHERE page_id = ? AND id = ?`,
+      ).run(encodeText(proposedText), input.pageId, blockId);
+      recordBlockRevision(db, {
+        pageId: input.pageId,
+        blockId,
+        prevText,
+        nextText: proposedText,
+        editedBy: "user",
+        reason: "采纳 Coworker 修订建议",
+        runId: null,
+        now: ts,
+      });
+      db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+        ts,
+        input.pageId,
+      );
+    }
+  }
+
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
 }
 
 export type TopicPageWriteResult =

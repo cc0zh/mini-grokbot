@@ -492,7 +492,7 @@ export function CommandDeskApp({
     activeWorkerTopic?.workers.find((w) => w.id === activeWorker?.id)?.pageId ??
     null;
   const isSplitPageOpen = Boolean(openPage && pageLayoutMode === "split");
-  const openPageLiveActivity = openPage
+  const openPageLiveActivity = openPage?.page.threadId
     ? (liveStreams[openPage.page.threadId]?.activities.at(-1) ?? null)
     : null;
 
