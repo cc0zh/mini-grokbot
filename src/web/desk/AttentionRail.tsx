@@ -36,8 +36,8 @@ export function AttentionRail({
         items.length === 0 && isSplitPageOpen
           ? "w-0 overflow-hidden border-l-0"
           : isSplitPageOpen
-            ? "w-[268px] border-l border-sidebar-border"
-            : "w-[300px] border-l border-sidebar-border"
+            ? "desk-spring-width w-[264px] border-l border-sidebar-border"
+            : "desk-spring-width w-[300px] border-l border-sidebar-border"
       }`}
     >
       {items.length === 0 ? null : (
@@ -76,10 +76,10 @@ export function AttentionRail({
                 key={item.id}
                 data-testid={`attention-item-${item.id}`}
                 data-attention-type={item.type}
-                className={`rounded-2xl border p-3.5 ${
+                className={`desk-fade-up rounded-2xl border p-3.5 shadow-2xs transition ${
                   isStalledOrError
                     ? "border-destructive/40 bg-destructive/5"
-                    : "border-border bg-card"
+                    : "border-border/80 bg-card"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">

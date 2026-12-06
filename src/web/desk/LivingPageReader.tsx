@@ -156,11 +156,11 @@ export function FullWidthPageReader({
       aria-label={title}
       className={
         layoutMode === "fullscreen"
-          ? "fixed inset-0 z-50 flex flex-col bg-card text-foreground"
-          : "flex h-full min-h-0 w-[42%] min-w-[380px] max-w-[640px] shrink-0 flex-col border-l border-border bg-card text-foreground"
+          ? "desk-fade-up fixed inset-0 z-50 flex flex-col bg-card text-foreground"
+          : "desk-fade-up flex h-full min-h-0 w-[42%] min-w-[380px] max-w-[640px] shrink-0 flex-col border-l border-border/80 bg-card text-foreground shadow-sm"
       }
     >
-      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+      <header className="desk-glass-bar flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/80 px-4">
         <div className="flex items-center gap-1.5">
           <button
             type="button"

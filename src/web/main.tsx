@@ -8,6 +8,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { httpEndpoints } from "../contracts/index.js";
 import { AccessEntry } from "./access-entry.js";
+import { initThemeSystem } from "./desk/theme.js";
 import { CommandDeskApp } from "./desk-app.js";
 import "./workbench.css";
 
@@ -98,12 +99,7 @@ function Access() {
 
 const root = document.getElementById("root");
 if (root) {
-  const system = matchMedia("(prefers-color-scheme: light)");
-  const applyTheme = () => {
-    document.documentElement.dataset.theme = system.matches ? "light" : "dark";
-  };
-  applyTheme();
-  system.addEventListener("change", applyTheme);
+  initThemeSystem();
   const app = createRoot(root);
   app.render(<Access />);
 }
