@@ -378,10 +378,90 @@ export function CommandDeskApp({
       setBannerError(
         error instanceof ApiError
           ? `提交修订失败：${error.code}`
-          : "交给秘书修订失败，请稍后重试。",
+          : "交给搭档修订失败，请稍后重试。",
       );
     } finally {
       setSubmittingAnnotations(false);
+    }
+  }
+
+  async function handleEditBlock(
+    pageId: string,
+    blockId: string,
+    patch: { text?: string; locked?: boolean; expectedBlockVersion?: number },
+  ) {
+    const updated = await api.editPageBlock(pageId, blockId, patch);
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+    await loadAll(activeThreadRef.current);
+  }
+
+  async function handleInsertBlock(pageId: string, afterBlockId: string | null, text: string) {
+    const updated = await api.mutatePageBlocks(pageId, {
+      operation: "insert_block",
+      afterBlockId,
+      text,
+    });
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+    await loadAll(activeThreadRef.current);
+  }
+
+  async function handleDeleteBlock(pageId: string, blockId: string) {
+    const updated = await api.mutatePageBlocks(pageId, {
+      operation: "delete_block",
+      blockId,
+    });
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+    await loadAll(activeThreadRef.current);
+  }
+
+  async function handleRevertBlock(pageId: string, blockId: string, revisionId?: string) {
+    const updated = await api.revertPageBlock(pageId, blockId, revisionId ? { revisionId } : {});
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+    await loadAll(activeThreadRef.current);
+  }
+
+  async function handleResolveSuggestion(
+    pageId: string,
+    suggestionId: string,
+    decision: "accept" | "dismiss",
+  ) {
+    const updated = await api.resolvePageSuggestion(pageId, suggestionId, decision);
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+    await loadAll(activeThreadRef.current);
+  }
+
+  async function handleCreateTopicPage(topicId: string, hasHub: boolean) {
+    const topic = topicMap.get(topicId);
+    const topicTitle = topic?.title ?? "主题";
+    const kind = hasHub ? "subpage" : "hub";
+    const subCount = (topic?.pages.length ?? 0) + 1;
+    const title = kind === "hub" ? `${topicTitle} · 总览` : `${topicTitle} · 专题活页 ${subCount}`;
+    try {
+      const created = await api.createTopicPage(topicId, {
+        kind,
+        title,
+        blocks: [`# ${title}`, "在此直接记录核心结论，或添加 `- [ ]` 待办清单。"],
+      });
+      openPageIdRef.current = created.id;
+      setOpenPage({ page: created, topicTitle });
+      await loadAll(activeThreadRef.current);
+    } catch {
+      setBannerError("新建活页失败，请重试。");
     }
   }
 
@@ -510,6 +590,7 @@ export function CommandDeskApp({
         collapsedTopics={collapsedTopics}
         onSelectThread={(threadId) => void handleSelectThread(threadId)}
         onOpenPage={(pageId) => void handleOpenPage(pageId)}
+        onCreatePage={(topicId, hasHub) => void handleCreateTopicPage(topicId, hasHub)}
         onSelectTopic={(topicId) => setSelectedTopicId(topicId)}
         onToggleTopicCollapse={(topicId) =>
           setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
@@ -527,7 +608,7 @@ export function CommandDeskApp({
             <div className="flex items-center gap-2.5">
               <h1 className="text-heading3 font-semibold">秘书</h1>
               <span className="rounded-full bg-secondary px-2.5 py-0.5 text-caption text-muted-foreground">
-                全局调度 · 只派不干
+                幕僚总控
               </span>
             </div>
           ) : activeWorker ? (
@@ -1190,6 +1271,17 @@ export function CommandDeskApp({
             handleDeleteAnnotation(openPage.page.id, annotationId)
           }
           onSubmitAnnotations={() => handleSubmitAnnotations(openPage.page.id)}
+          onEditBlock={(blockId, patch) => handleEditBlock(openPage.page.id, blockId, patch)}
+          onInsertBlock={(afterBlockId, text) =>
+            handleInsertBlock(openPage.page.id, afterBlockId, text)
+          }
+          onDeleteBlock={(blockId) => handleDeleteBlock(openPage.page.id, blockId)}
+          onRevertBlock={(blockId, revisionId) =>
+            handleRevertBlock(openPage.page.id, blockId, revisionId)
+          }
+          onResolveSuggestion={(suggestionId, decision) =>
+            handleResolveSuggestion(openPage.page.id, suggestionId, decision)
+          }
           onGoToSecretary={() => {
             setPageLayoutMode("split");
             void handleSelectThread("secretary");

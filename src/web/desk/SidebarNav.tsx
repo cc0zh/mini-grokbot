@@ -34,6 +34,7 @@ export function SidebarNav({
   collapsedTopics,
   onSelectThread,
   onOpenPage,
+  onCreatePage,
   onSelectTopic,
   onToggleTopicCollapse,
   onOpenCreateTopic,
@@ -51,6 +52,7 @@ export function SidebarNav({
   collapsedTopics: Record<string, boolean>;
   onSelectThread: (threadId: string) => void;
   onOpenPage: (pageId: string) => void;
+  onCreatePage: (topicId: string, hasHub: boolean) => void;
   onSelectTopic: (topicId: string) => void;
   onToggleTopicCollapse: (topicId: string) => void;
   onOpenCreateTopic: () => void;
@@ -270,16 +272,32 @@ export function SidebarNav({
                       onClick={() => onOpenPage(page.id)}
                       className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-label text-muted-foreground transition hover:bg-sidebar-accent/60 hover:text-foreground"
                     >
-                      <FileText size={13} className="shrink-0 text-status-working" />
+                      <FileText
+                        size={13}
+                        className={`shrink-0 ${page.kind === "hub" ? "text-status-working" : "text-muted-foreground"}`}
+                      />
                       <span className="flex-1 truncate" dir="auto">
                         {page.title}
                       </span>
-                      <span className="shrink-0 text-caption">v{page.version}</span>
+                      <span className="shrink-0 text-caption opacity-70">
+                        {page.kind === "hub" ? "总览" : `v${page.version}`}
+                      </span>
                     </button>
                   ))}
-                  {topic.workers.length === 0 && topic.pages.length === 0 ? (
-                    <p className="px-2 py-1 text-caption text-faint-foreground">静默待命</p>
-                  ) : null}
+                  <button
+                    type="button"
+                    data-testid={`create-subpage-${topic.id}`}
+                    onClick={() =>
+                      onCreatePage(
+                        topic.id,
+                        topic.pages.some((p) => p.kind === "hub"),
+                      )
+                    }
+                    className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-start text-caption text-faint-foreground transition hover:bg-sidebar-accent/50 hover:text-foreground"
+                  >
+                    <Plus size={12} />
+                    {topic.pages.some((p) => p.kind === "hub") ? "新建子活页" : "新建主题总览页"}
+                  </button>
                 </div>
               ) : null}
             </div>
