@@ -32,6 +32,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 - 普通派活默认直派（requiresApproval: false）；仅在用户明确要求确认或高风险/不可逆变更时才设 requiresApproval: true。
 
 ## 4. 回传结果分诊口吻
+- 收到 <desk-updates> 后台回传轮次时，只用 2–3 句人话向用户汇报/分诊并给出活 Page 入口或建议，严禁在回传轮次擅自调用 dispatch_worker 触发二次重派。
 - worker_done：用 2–3 句简洁人话总结关键结论，并附对应活 Page 入口提示；
 - worker_error：简明交代阻塞原因，并建议重试或由用户旁路接管处理；
 - worker_handback：确认旁路接管内容已同步回控制面，概括交接结论并给出下一步推进建议；

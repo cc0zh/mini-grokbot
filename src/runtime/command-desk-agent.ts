@@ -539,6 +539,10 @@ export function createDeskAgentRunner({
         streamFn = (m, ctx, opts) => scripted.streamSimple(m, ctx, opts);
       }
 
+      const activeSecretaryTools = input.isCallbackTurn
+        ? gatedTools.filter((tool) => tool.name !== "dispatch_worker")
+        : gatedTools;
+
       const assembled = buildSecretaryUserPrompt({
         history: input.history,
         situation: input.situation,
@@ -546,13 +550,13 @@ export function createDeskAgentRunner({
         currentText: input.inputText,
         ...(input.isCallbackTurn ? { isCallbackTurn: true } : {}),
         systemPrompt,
-        tools: gatedTools,
+        tools: activeSecretaryTools,
         contextWindow: model.contextWindow,
       });
 
       let replyText = "";
       const agent = new Agent({
-        initialState: { model, systemPrompt, tools: gatedTools },
+        initialState: { model, systemPrompt, tools: activeSecretaryTools },
         steeringMode: "all",
         toolExecution: "sequential",
         streamFn,
@@ -687,10 +691,22 @@ export function createDeskAgentRunner({
         `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
         "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问。",
         input.isHumanTakeover
-          ? "当前由用户直接旁路对话接管中：直接回应用户需求；如用户要求补充 Page，使用 write_page 原地修订或新增块。"
+          ? [
+              "当前由用户直接旁路对话接管中：直接回应用户需求；如用户要求补充/写入/更新 Page，必须在本回合调用 write_page 完成原地修订或新增块后再回复，严禁只说“我将写入”。",
+              input.page
+                ? `当前已有活 Page（pageId=${input.page.id}, version=${input.page.version}），增量更新请用 write_page({ topicId: "${input.topic.id}", pageId: "${input.page.id}", change: { operation: "insert_block", expectedVersion: ${input.page.version}, afterBlockId: "${input.page.blocks.at(-1)?.id ?? ""}", text: "..." } })。`
+                : `当前尚无活 Page，新建请用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n正文...", "- [ ] 清单项"] } })。`,
+            ].join("\n")
           : input.revisionContext
-            ? "这是经秘书转派的活 Page 批注修订任务：必须先调用 read_page，再对目标 block_id 调用 write_page(replace_block/insert_block) 原地修订，严禁重写整页、保留全部勾选状态。"
-            : "这是秘书派发的后台任务：优先读取本主题记忆，再联网调研（若已挂载），最后创建或原地更新主题活 Page，并给出简洁总结。",
+            ? "这是经秘书转派的活 Page 批注修订任务：必须先调用 read_page，再对目标 block_id 调用 write_page(replace_block/insert_block) 原地修订，严禁重写整页、保留全部勾选状态；严禁只输出计划文字就结束。"
+            : [
+                "这是秘书派发的后台任务，执行纪律：",
+                "1) 可先读取本主题记忆与（如已挂载）联网搜索，但严禁只回复“我将先读取/接下来会整理”之类的计划文本后结束；必须在同一回合内实际调用 write_page 完成创建或原地更新后再输出简短总结。",
+                "2) 若 web_search 不可用或返回失败，直接基于主题记忆与专业知识调用 write_page 落页，切勿空手结束。",
+                input.page
+                  ? `3) 本 Worker 已有活 Page（pageId=${input.page.id}, version=${input.page.version}），请先 read_page（或按当前 expectedVersion=${input.page.version}）调用 write_page(operation="insert_block" 或 "replace_block") 原地更新。`
+                  : `3) 当前尚无活 Page，落页时请调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } })，清单项以 "- [ ] " 开头。`,
+              ].join("\n"),
       ].join("\n");
 
       const delayMs = input.isHumanTakeover
