@@ -107,6 +107,7 @@ export function FullWidthPageReader({
   const [editingDraft, setEditingDraft] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [diffBlockId, setDiffBlockId] = useState<string | null>(null);
+  const [confirmDeleteBlockId, setConfirmDeleteBlockId] = useState<string | null>(null);
   const [addingBlock, setAddingBlock] = useState(false);
   const [newBlockDraft, setNewBlockDraft] = useState("");
   const [jumpCursor, setJumpCursor] = useState(0);
@@ -267,14 +268,25 @@ export function FullWidthPageReader({
     try {
       await onEditBlock(blockId, { text: editingDraft, expectedBlockVersion });
       setEditingBlockId(null);
-      if (stagedPage) {
-        setDisplayedPage(stagedPage);
-        setStagedPage(null);
-      }
+      setStagedPage(null);
     } catch {
       setLocalError("保存修改失败，可能存在更新的版本，请刷新后重试。");
     } finally {
       setSavingEdit(false);
+    }
+  }
+
+  async function handleDeleteBlock(blockId: string) {
+    if (busyBlockId === blockId) return;
+    setBusyBlockId(blockId);
+    setLocalError("");
+    try {
+      await onDeleteBlock(blockId);
+      setConfirmDeleteBlockId(null);
+    } catch {
+      setLocalError("删除区块失败，请重试。");
+    } finally {
+      setBusyBlockId(null);
     }
   }
 
@@ -345,7 +357,7 @@ export function FullWidthPageReader({
       className={
         layoutMode === "fullscreen"
           ? "desk-fade-up fixed inset-0 z-50 flex flex-col bg-background text-foreground"
-          : "desk-fade-up flex h-full min-h-0 w-[44%] min-w-[380px] max-w-[680px] shrink-0 flex-col border-l border-border/70 bg-background text-foreground"
+          : "desk-fade-up flex h-full min-h-0 w-[42%] min-w-[380px] max-w-[640px] shrink-0 flex-col border-l border-border/70 bg-background text-foreground"
       }
     >
       <header className="desk-glass-bar flex h-13 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4">
@@ -447,7 +459,25 @@ export function FullWidthPageReader({
       >
         <article className="mx-auto flex w-full max-w-[46rem] flex-col gap-6">
           <header className="pb-2">
-            <h1 className="text-display font-semibold tracking-tight wrap-anywhere">{title}</h1>
+            {page.blocks[0] ? (
+              <button
+                type="button"
+                title="点击编辑标题"
+                onClick={() => {
+                  const first = page.blocks[0];
+                  if (!first) return;
+                  setEditingBlockId(first.id);
+                  setEditingDraft(first.text);
+                }}
+                className="group/title block w-full text-start"
+              >
+                <h1 className="text-display font-semibold tracking-tight wrap-anywhere transition group-hover/title:text-foreground/80">
+                  {title}
+                </h1>
+              </button>
+            ) : (
+              <h1 className="text-display font-semibold tracking-tight wrap-anywhere">{title}</h1>
+            )}
           </header>
 
           {localError ? (
@@ -612,9 +642,7 @@ export function FullWidthPageReader({
                           </span>
                         </label>
                       ) : isPureTitleBlock ? (
-                        <p className="text-caption text-muted-foreground/60">
-                          标题块 · 点击右侧可编辑或批注
-                        </p>
+                        <div className="h-1" aria-hidden="true" />
                       ) : (
                         <div className="prose-desk text-body-lg leading-relaxed text-foreground/95 wrap-anywhere [&_a]:text-link [&_a]:underline [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-body-sm [&_h1]:text-heading1 [&_h1]:font-semibold [&_h2]:text-heading2 [&_h2]:font-semibold [&_h3]:text-heading3 [&_h3]:font-semibold [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-1 [&_ul]:list-disc [&_ul]:pl-5">
                           <Markdown remarkPlugins={[remarkBreaks]}>{displayBody}</Markdown>
@@ -687,15 +715,38 @@ export function FullWidthPageReader({
                           批注
                         </button>
                         {page.blocks.length > 1 ? (
-                          <button
-                            type="button"
-                            title="删除区块"
-                            data-testid={`delete-block-${block.id}`}
-                            onClick={() => void onDeleteBlock(block.id)}
-                            className="grid size-6 place-items-center rounded-full text-muted-foreground opacity-0 transition group-hover:opacity-100 hover:bg-accent hover:text-destructive"
-                          >
-                            <Trash2 size={12} />
-                          </button>
+                          confirmDeleteBlockId === block.id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid={`confirm-delete-block-${block.id}`}
+                                disabled={busyBlockId === block.id}
+                                onClick={() => void handleDeleteBlock(block.id)}
+                                className="rounded-full bg-destructive px-2 py-0.5 text-caption font-medium text-destructive-foreground hover:opacity-90 disabled:opacity-60"
+                              >
+                                {busyBlockId === block.id ? "删除中…" : "确认删除"}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="取消删除"
+                                onClick={() => setConfirmDeleteBlockId(null)}
+                                className="grid size-5 place-items-center rounded-full text-muted-foreground hover:bg-accent"
+                              >
+                                <X size={11} />
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              title="删除区块"
+                              data-testid={`delete-block-${block.id}`}
+                              disabled={busyBlockId === block.id}
+                              onClick={() => setConfirmDeleteBlockId(block.id)}
+                              className="grid size-6 place-items-center rounded-full text-muted-foreground opacity-0 transition group-hover:opacity-100 hover:bg-accent hover:text-destructive disabled:opacity-40"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )
                         ) : null}
                       </div>
                     ) : null}
@@ -783,7 +834,7 @@ export function FullWidthPageReader({
                             </div>
                           </div>
                           <p className="rounded-lg bg-card/80 px-2.5 py-1.5 text-foreground whitespace-pre-wrap wrap-anywhere">
-                            {sug.proposedText}
+                            {sug.proposedText || "（建议删除此区块）"}
                           </p>
                         </div>
                       ))}
