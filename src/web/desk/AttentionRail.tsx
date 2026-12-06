@@ -33,7 +33,7 @@ export function AttentionRail({
       className={
         items.length === 0
           ? "min-h-[1px] w-full shrink-0"
-          : "rk-scroll max-h-[38vh] w-full shrink-0 overflow-y-auto border-b border-border/80 bg-sidebar/75 px-4 py-3 backdrop-blur-md sm:px-6"
+          : "rk-scroll max-h-[36vh] w-full shrink-0 overflow-y-auto border-t border-border/80 bg-sidebar/75 px-4 py-2.5 backdrop-blur-md sm:px-6"
       }
     >
       {items.length === 0 ? null : (
