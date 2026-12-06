@@ -117,6 +117,91 @@ function parseChecklistBlock(
   return { isChecklist: true, label: match[1] ?? text };
 }
 
+function unescapePromptText(value: string): string {
+  return value
+    .replaceAll("&quot;", '"')
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function readXmlAttr(attrText: string, name: string): string {
+  const match = new RegExp(`${name}="([^"]*)"`).exec(attrText);
+  return match?.[1] ? unescapePromptText(match[1]) : "";
+}
+
+function parseDeskDispatch(text: string): {
+  topicId: string;
+  topicTitle: string;
+  workerSessionId: string;
+  brief: string;
+  prompt: string;
+} | null {
+  const trimmed = text.trim();
+  const match = /^<desk-dispatch\s+([^>]*)>([\s\S]*?)<\/desk-dispatch>$/.exec(trimmed);
+  if (!match) return null;
+  const attrs = match[1] ?? "";
+  return {
+    topicId: readXmlAttr(attrs, "topicId"),
+    topicTitle: readXmlAttr(attrs, "topicTitle"),
+    workerSessionId: readXmlAttr(attrs, "workerSessionId"),
+    brief: readXmlAttr(attrs, "brief"),
+    prompt: unescapePromptText((match[2] ?? "").trim()),
+  };
+}
+
+function parseDeskUpdates(text: string): {
+  count: number;
+  summary: string;
+  items: Array<{
+    kind: string;
+    topicId: string;
+    topicTitle: string;
+    workerSessionId: string;
+    pageId: string;
+    pageTitle: string;
+    pageVersion: string;
+    content: string;
+  }>;
+} | null {
+  const trimmed = text.trim();
+  const match = /^<desk-updates\s+([^>]*)>([\s\S]*?)<\/desk-updates>$/.exec(trimmed);
+  if (!match) return null;
+  const attrs = match[1] ?? "";
+  const body = match[2] ?? "";
+  const items: Array<{
+    kind: string;
+    topicId: string;
+    topicTitle: string;
+    workerSessionId: string;
+    pageId: string;
+    pageTitle: string;
+    pageVersion: string;
+    content: string;
+  }> = [];
+  for (const itemMatch of body.matchAll(/<update\s+([^>]*)>([\s\S]*?)<\/update>/g)) {
+    const itemAttrs = itemMatch[1] ?? "";
+    const itemBody = itemMatch[2] ?? "";
+    const untrusted = /<untrusted-content\b[^>]*>([\s\S]*?)<\/untrusted-content>/.exec(itemBody);
+    items.push({
+      kind: readXmlAttr(itemAttrs, "kind"),
+      topicId: readXmlAttr(itemAttrs, "topicId"),
+      topicTitle: readXmlAttr(itemAttrs, "topicTitle"),
+      workerSessionId: readXmlAttr(itemAttrs, "workerSessionId"),
+      pageId: readXmlAttr(itemAttrs, "pageId"),
+      pageTitle: readXmlAttr(itemAttrs, "pageTitle"),
+      pageVersion: readXmlAttr(itemAttrs, "pageVersion"),
+      content: unescapePromptText((untrusted?.[1] ?? itemBody).trim()),
+    });
+  }
+  const parsedCount = Number(readXmlAttr(attrs, "count"));
+  return {
+    count: Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : items.length,
+    summary: readXmlAttr(attrs, "summary") || `${items.length} 条后台动态`,
+    items,
+  };
+}
+
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
   minute: "2-digit",
@@ -701,6 +786,8 @@ export function CommandDeskApp({
   );
   const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
   const [blockedHint, setBlockedHint] = useState("");
+  const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
+  const [expandedUpdates, setExpandedUpdates] = useState<Record<string, boolean>>({});
   const threadEndRef = useRef<HTMLDivElement>(null);
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
@@ -931,6 +1018,19 @@ export function CommandDeskApp({
       await loadAll(activeThreadId);
     } catch (error) {
       setBannerError(error instanceof ApiError ? `交回失败：${error.code}` : "交回秘书失败。");
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleStopWorker(workerId: string) {
+    setBusyActionId(workerId);
+    setBannerError("");
+    try {
+      await api.stopWorker(workerId);
+      await loadAll(activeThreadRef.current);
+    } catch (error) {
+      setBannerError(error instanceof ApiError ? `叫停失败：${error.code}` : "叫停 Worker 失败。");
     } finally {
       setBusyActionId(null);
     }
@@ -1201,14 +1301,135 @@ export function CommandDeskApp({
                 </h2>
                 <p className="mt-2 text-body-sm text-muted-foreground">
                   {isSecretaryView
-                    ? "默认通过派活确认卡拍板后，后台主题 Worker 静默产生活 Page，绝不刷屏。"
+                    ? "日常任务直接派发给主题 Worker 后台静默执行，完成后自动汇总交差（如需拍板会显式弹出确认卡）。"
                     : "在此可直接与当前 Worker 旁路协作。"}
                 </p>
               </div>
             ) : (
               <ol className="flex flex-col gap-3">
-                {session?.messages.map((msg) => {
+                {session?.messages.map((msg, msgIndex, allMessages) => {
                   const isUser = msg.author === "user";
+                  const parsedUpdates =
+                    isSecretaryView && isUser ? parseDeskUpdates(msg.text) : null;
+                  if (parsedUpdates) {
+                    const isExpanded = Boolean(expandedUpdates[msg.id]);
+                    return (
+                      <li key={msg.id} className="flex flex-col items-stretch">
+                        <div
+                          data-testid={`desk-updates-bar-${msg.id}`}
+                          data-updates-count={parsedUpdates.count}
+                          className="rounded-xl border border-border/70 bg-muted/40 px-3 py-1.5 text-caption text-muted-foreground"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              data-testid={`desk-updates-toggle-${msg.id}`}
+                              onClick={() =>
+                                setExpandedUpdates((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !isExpanded,
+                                }))
+                              }
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-start hover:text-foreground"
+                            >
+                              {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                              <span className="truncate">后台回传：{parsedUpdates.summary}</span>
+                            </button>
+                            <span className="shrink-0 text-caption text-faint-foreground">
+                              {timeFormatter.format(new Date(msg.createdAt))}
+                            </span>
+                          </div>
+                          {isExpanded ? (
+                            <div
+                              data-testid={`desk-updates-detail-${msg.id}`}
+                              className="mt-2 space-y-1.5 border-t border-border/60 pt-2 text-caption text-foreground/90"
+                            >
+                              {parsedUpdates.items.map((item) => (
+                                <div
+                                  key={`${item.kind}-${item.topicId}-${item.workerSessionId}-${item.pageId}-${item.pageVersion}`}
+                                >
+                                  <span className="font-medium">「{item.topicTitle}」</span>
+                                  <span className="text-muted-foreground">：{item.content}</span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  }
+
+                  const parsedDispatch =
+                    isSecretaryView && !isUser ? parseDeskDispatch(msg.text) : null;
+                  if (parsedDispatch) {
+                    const isExpanded = Boolean(expandedDispatches[msg.id]);
+                    const liveWorker = allWorkers.find(
+                      (entry) => entry.worker.id === parsedDispatch.workerSessionId,
+                    )?.worker;
+                    const canStop = liveWorker?.workerState === "running";
+                    return (
+                      <li key={msg.id} className="flex flex-col items-stretch">
+                        <div
+                          data-testid={`dispatch-bar-${msg.id}`}
+                          data-worker-id={parsedDispatch.workerSessionId}
+                          className="rounded-xl border border-status-working/35 bg-card px-3.5 py-2 text-body-sm"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="flex min-w-0 flex-1 items-center gap-2 text-foreground">
+                              <Sparkles size={14} className="shrink-0 text-status-working" />
+                              <span className="truncate">
+                                已派给「{parsedDispatch.topicTitle}」：{parsedDispatch.brief}
+                              </span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid={`dispatch-toggle-prompt-${msg.id}`}
+                                onClick={() =>
+                                  setExpandedDispatches((prev) => ({
+                                    ...prev,
+                                    [msg.id]: !isExpanded,
+                                  }))
+                                }
+                                className="rounded-full border border-input bg-background px-2.5 py-0.5 text-caption text-muted-foreground hover:bg-accent hover:text-foreground"
+                              >
+                                {isExpanded ? "收起指令" : "展开指令"}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`dispatch-stop-btn-${msg.id}`}
+                                disabled={
+                                  !canStop || busyActionId === parsedDispatch.workerSessionId
+                                }
+                                onClick={() =>
+                                  void handleStopWorker(parsedDispatch.workerSessionId)
+                                }
+                                className="rounded-full border border-border px-2.5 py-0.5 text-caption text-muted-foreground hover:bg-accent hover:text-destructive disabled:opacity-50"
+                              >
+                                叫停
+                              </button>
+                            </span>
+                          </div>
+                          {isExpanded ? (
+                            <pre
+                              data-testid={`dispatch-prompt-panel-${msg.id}`}
+                              className="mt-2.5 rounded-xl border border-border/70 bg-background/70 p-3 font-sans text-caption text-foreground whitespace-pre-wrap wrap-anywhere"
+                            >
+                              {parsedDispatch.prompt}
+                            </pre>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  }
+
+                  const prevMsg = msgIndex > 0 ? allMessages[msgIndex - 1] : undefined;
+                  const prevUpdates =
+                    isSecretaryView && !isUser && prevMsg?.author === "user"
+                      ? parseDeskUpdates(prevMsg.text)
+                      : null;
+                  const callbackPages = (prevUpdates?.items ?? []).filter((item) => item.pageId);
+
                   return (
                     <li
                       key={msg.id}
@@ -1223,6 +1444,26 @@ export function CommandDeskApp({
                       >
                         {msg.text}
                       </div>
+                      {callbackPages.length > 0 ? (
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {callbackPages.map((entry) => (
+                            <button
+                              key={`${msg.id}-${entry.pageId}`}
+                              type="button"
+                              data-testid={`callback-page-link-${entry.pageId}`}
+                              onClick={() => void handleOpenPage(entry.pageId)}
+                              className="inline-flex items-center gap-1 rounded-full border border-status-working/40 bg-status-working/10 px-3 py-1 text-caption font-medium text-foreground hover:bg-status-working/20"
+                            >
+                              <FileText size={12} className="text-status-working" />
+                              <span>
+                                打开活 Page「{entry.pageTitle || entry.topicTitle}」
+                                {entry.pageVersion ? ` v${entry.pageVersion}` : ""}
+                              </span>
+                              <ArrowUpRight size={12} />
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
                       <span className="mt-1 px-1 text-caption text-faint-foreground">
                         {isUser
                           ? "你"

@@ -315,24 +315,15 @@ try {
       await page.waitForSelector(
         `[data-testid="annotation-item-${createdAnnotationId}"][data-annotation-status="submitted"]`,
       );
-      await page.waitForSelector('[data-testid="go-to-secretary-from-page-btn"]');
-      await page.click('[data-testid="go-to-secretary-from-page-btn"]');
-      await page.waitForSelector('[data-testid="secretary-timeline"]');
 
-      const timelineText =
-        (await page.locator('[data-testid="secretary-timeline"]').textContent()) ?? "";
-      assert(
-        timelineText.includes(annotationBody),
-        "secretary timeline must receive the annotation revision request",
+      // Direct dispatch runs immediately in background and updates the open Page in place v1 -> v2.
+      await page.waitForSelector('[data-testid="fullwidth-page-reader"][data-page-version="2"]', {
+        timeout: 10_000,
+      });
+      await page.waitForSelector(
+        `[data-testid="annotation-item-${createdAnnotationId}"][data-annotation-status="resolved"]`,
+        { timeout: 10_000 },
       );
-
-      const approvalCard = page.locator('[data-testid^="approval-card-"]').first();
-      await approvalCard.waitFor({ state: "visible" });
-      const cardId = (await approvalCard.getAttribute("data-testid"))?.replace(
-        "approval-card-",
-        "",
-      );
-      assert(cardId, "APPROVAL_DISPATCH card must render after annotation submit");
 
       // Inspect ToolGate stdout logs so far: Secretary must have 0 write_page / web_search calls.
       const gateEvents = running
@@ -348,21 +339,16 @@ try {
         assert.equal(evt.toolName, "dispatch_worker", "secretary only calls dispatch_worker");
       }
 
-      // Approve dispatch and IMMEDIATELY reopen the Page to observe live in-place refresh v1 -> v2.
-      await page.click(`[data-testid="approve-dispatch-${cardId}"]`);
-      await page.click(`[data-testid="page-card-${seedPageId}"]`);
-      await page.waitForSelector('[data-testid="fullwidth-page-reader"]');
-
-      await page.waitForSelector('[data-testid="fullwidth-page-reader"][data-page-version="2"]', {
-        timeout: 10_000,
-      });
-      await page.waitForSelector(
-        `[data-testid="annotation-item-${createdAnnotationId}"][data-annotation-status="resolved"]`,
-        { timeout: 10_000 },
-      );
-
       const dbVerify = new DatabaseSync(dbPath, { readOnly: true });
       try {
+        const secMsgs = dbVerify
+          .prepare("SELECT text FROM messages WHERE thread_id = 'secretary' ORDER BY position")
+          .all()
+          .map((r) => String(r.text));
+        assert(
+          secMsgs.some((t) => t.includes(annotationBody)),
+          "secretary thread must receive the annotation revision request",
+        );
         const annRow = dbVerify
           .prepare("SELECT status FROM page_annotations WHERE id = ?")
           .get(createdAnnotationId);

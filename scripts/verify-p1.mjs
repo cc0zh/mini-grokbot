@@ -192,7 +192,10 @@ try {
     await snap(page, "01-quiet-empty-rail.png");
 
     await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
-    await page.fill('[data-testid="desk-input"]', "帮我整理后端系统设计面试高频考点");
+    await page.fill(
+      '[data-testid="desk-input"]',
+      "请先发确认卡再派发：帮我整理后端系统设计面试高频考点",
+    );
     await page.click('[data-testid="desk-send-btn"]');
 
     const approvalCard = page.locator('[data-testid^="approval-card-"]').first();
@@ -412,14 +415,17 @@ try {
       dbCheck2.close();
     }
 
-    // Back to Secretary and verify dispatch works cleanly again.
+    // Back to Secretary and verify direct re-dispatch works cleanly again after hand-back.
     await page.click('[data-testid="back-to-secretary-btn"]');
     await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
     await page.fill('[data-testid="desk-input"]', "已交回，继续整理第二轮追问要点");
     await page.click('[data-testid="desk-send-btn"]');
-    await page.locator('[data-testid^="approval-card-"]').first().waitFor({ state: "visible" });
+    await page.locator('[data-testid^="dispatch-bar-"]').first().waitFor({ state: "visible" });
+    await page
+      .locator(`[data-testid="worker-capsule-${interviewWorkerId}"][data-state="done"]`)
+      .waitFor({ state: "visible", timeout: 10_000 });
 
-    return "human_taken_over forced secretary backoff -> handBack restored idle -> re-dispatch succeeded";
+    return "human_taken_over forced secretary backoff -> handBack restored idle -> direct re-dispatch succeeded";
   });
 
   // Final verification on Check 5: zero paid LLM calls throughout entire E2E server execution.

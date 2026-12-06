@@ -134,7 +134,10 @@ export class CommandDeskService {
 
   dispatchWorker(input: {
     topicId: string;
-    task: string;
+    task?: string;
+    prompt?: string;
+    brief?: string;
+    requiresApproval?: boolean;
     workerSessionId?: string;
     workerName?: string;
     requestedBy: "secretary" | "schedule";
@@ -145,6 +148,10 @@ export class CommandDeskService {
     return this.store.transaction(() => {
       const topic = this.store.getTopic(input.topicId);
       if (!topic) return { accepted: false, code: "topic_not_found" };
+
+      const effectivePrompt = (input.prompt ?? input.task ?? "").trim() || "执行主题任务";
+      const rawBrief = (input.brief ?? "").trim();
+      const effectiveBrief = rawBrief ? [...rawBrief].slice(0, 30).join("") : undefined;
 
       const secretary = this.store.ensureSecretarySession();
       let targetWorker: WorkerSession | null = null;
@@ -164,7 +171,8 @@ export class CommandDeskService {
         }
       }
 
-      if (!topic.autoDispatch && !input.approvalConfirmed) {
+      const shouldRequireApproval = input.requiresApproval ?? !topic.autoDispatch;
+      if (shouldRequireApproval && !input.approvalConfirmed) {
         const item = this.store.createAttentionItem({
           type: "APPROVAL_DISPATCH",
           topicId: topic.id,
@@ -172,7 +180,9 @@ export class CommandDeskService {
           pageId: input.pageId ?? null,
           payload: {
             requestedBy: input.requestedBy,
-            task: input.task,
+            task: effectivePrompt,
+            prompt: effectivePrompt,
+            ...(effectiveBrief ? { brief: effectiveBrief } : {}),
             ...input.extraPayload,
           },
         });
@@ -191,7 +201,7 @@ export class CommandDeskService {
         if (!targetWorker) return { accepted: false, code: "worker_not_found" };
       }
 
-      this.store.appendUserMessage(targetWorker.id, input.task);
+      this.store.appendUserMessage(targetWorker.id, effectivePrompt);
       return {
         accepted: true,
         workerSessionId: targetWorker.id,
