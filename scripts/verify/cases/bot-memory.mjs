@@ -237,42 +237,40 @@ export default async function verifyBotMemory() {
     let taintDenial;
     let delegatedDenial;
 
-    await api.startRelay(
-      await createRelay({
-        toolGatePolicy: {
-          blockWritesOnDelegatedHop: true,
-          isTainted: ({ inputText }) => inputText.includes("[TAINTED]"),
-        },
-        mockScript: (botId) => {
-          if (botId === "chief-of-staff") {
-            return [
-              fauxAssistantMessage(fauxToolCall("write_memory", { content: "不应写入" })),
-              ({ messages }) => {
-                const res = lastToolResult(messages);
-                if (res.payload.code === "tainted_context_denied") {
-                  taintDenial = res;
-                  return fauxAssistantMessage("污点写入已拦截。");
-                }
-                return fauxAssistantMessage(
-                  fauxToolCall("handoff_to_bot", {
-                    botId: "briefing-analyst",
-                    handoffNote: "检查委托写记忆拦截",
-                  }),
-                );
-              },
-              fauxAssistantMessage("已交棒。"),
-            ];
-          }
+    const baseRelay = await createRelay({
+      toolGatePolicy: {
+        blockWritesOnDelegatedHop: true,
+        isTainted: ({ inputText }) => inputText.includes("[TAINTED]"),
+      },
+      mockScript: (botId) => {
+        if (botId === "chief-of-staff") {
           return [
-            fauxAssistantMessage(fauxToolCall("write_memory", { content: "委托跳记忆" })),
+            fauxAssistantMessage(fauxToolCall("write_memory", { content: "不应写入" })),
             ({ messages }) => {
-              delegatedDenial = lastToolResult(messages);
-              return fauxAssistantMessage("委托跳写记忆已拦截。");
+              taintDenial = lastToolResult(messages);
+              return fauxAssistantMessage("污点写入已拦截。");
             },
           ];
-        },
-      }),
-    );
+        }
+        return [
+          fauxAssistantMessage(fauxToolCall("write_memory", { content: "委托跳记忆" })),
+          ({ messages }) => {
+            delegatedDenial = lastToolResult(messages);
+            return fauxAssistantMessage("委托跳写记忆已拦截。");
+          },
+        ];
+      },
+    });
+    await api.startRelay({
+      resolveBotOrder: baseRelay.resolveBotOrder,
+      execute(input) {
+        const botId = input.run.botIds[0];
+        return baseRelay.execute({
+          ...input,
+          run: botId === "briefing-analyst" ? { ...input.run, hop: 1 } : input.run,
+        });
+      },
+    });
 
     const s1 = await api.snapshot();
     const r1 = await expectT2Json(
@@ -284,19 +282,11 @@ export default async function verifyBotMemory() {
     assert.equal(taintDenial?.payload.code, "tainted_context_denied");
 
     const s2 = await api.snapshot();
-    const stream = await api.openEvents(s2.eventCursor);
-    await expectT2Json(
-      await api.submit({ submissionId: "mem-hop", text: "@统筹 交棒给简报整理" }),
+    const r2 = await expectT2Json(
+      await api.submit({ submissionId: "mem-hop", text: "@简报整理 检查委托写记忆拦截" }),
       202,
     );
-    try {
-      for (;;) {
-        const frame = await stream.next();
-        if (frame.event === "run.completed" && frame.data.nextRun === null) break;
-      }
-    } finally {
-      await stream.close();
-    }
+    await finishT2Run(api, s2.eventCursor, r2.run.id);
     assert.equal(delegatedDenial?.isError, true);
     assert.equal(delegatedDenial?.payload.code, "delegated_hop_denied");
   });

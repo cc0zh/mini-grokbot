@@ -51,54 +51,59 @@ export default async function verifyToolGateHopTrust() {
     let duplicateDenial;
     let delegatedDenial;
 
-    await api.startRelay(
-      await createRelay({
-        toolGatePolicy: { blockWritesOnDelegatedHop: true, dedupeSideEffects: true },
-        mockScript(botId) {
-          if (botId === ids.writer) {
-            const staleWrite = {
-              operation: "replace_block",
-              expectedVersion: 1,
-              blockId: "missing",
-              text: "Nope",
-            };
-            const createChange = { operation: "create", blocks: ["Human hop v1"] };
-            return [
-              // First failed write_page must NOT poison idempotency cache; retrying same args is allowed.
-              fauxAssistantMessage(fauxToolCall("write_page", { change: staleWrite })),
-              ({ messages }) => {
-                failedFirstTry = lastToolResult(messages);
-                return fauxAssistantMessage(fauxToolCall("write_page", { change: staleWrite }));
-              },
-              ({ messages }) => {
-                succeededRetry = lastToolResult(messages);
-                return fauxAssistantMessage(fauxToolCall("write_page", { change: createChange }));
-              },
-              // Identical duplicate after a succeeded write_page is blocked by duplicate_tool_call.
-              fauxAssistantMessage(fauxToolCall("write_page", { change: createChange })),
-              ({ messages }) => {
-                duplicateDenial = lastToolResult(messages);
-                return fauxAssistantMessage(
-                  fauxToolCall("handoff_to_bot", { botId: ids.delegated }),
-                );
-              },
-              fauxAssistantMessage("已写入 v1 并交棒给下游核对。"),
-            ];
-          }
+    const baseRelay = await createRelay({
+      toolGatePolicy: { blockWritesOnDelegatedHop: true, dedupeSideEffects: true },
+      mockScript(botId) {
+        if (botId === ids.writer) {
+          const staleWrite = {
+            operation: "replace_block",
+            expectedVersion: 1,
+            blockId: "missing",
+            text: "Nope",
+          };
+          const createChange = { operation: "create", blocks: ["Human hop v1"] };
           return [
-            fauxAssistantMessage(
-              fauxToolCall("write_page", {
-                change: { operation: "create", blocks: ["Should be blocked on hop 1"] },
-              }),
-            ),
+            // First failed write_page must NOT poison idempotency cache; retrying same args is allowed.
+            fauxAssistantMessage(fauxToolCall("write_page", { change: staleWrite })),
             ({ messages }) => {
-              delegatedDenial = lastToolResult(messages);
-              return fauxAssistantMessage("下游无写权限，已只读收尾。");
+              failedFirstTry = lastToolResult(messages);
+              return fauxAssistantMessage(fauxToolCall("write_page", { change: staleWrite }));
+            },
+            ({ messages }) => {
+              succeededRetry = lastToolResult(messages);
+              return fauxAssistantMessage(fauxToolCall("write_page", { change: createChange }));
+            },
+            // Identical duplicate after a succeeded write_page is blocked by duplicate_tool_call.
+            fauxAssistantMessage(fauxToolCall("write_page", { change: createChange })),
+            ({ messages }) => {
+              duplicateDenial = lastToolResult(messages);
+              return fauxAssistantMessage("已写入 v1 并校验幂等拦截。");
             },
           ];
-        },
-      }),
-    );
+        }
+        return [
+          fauxAssistantMessage(
+            fauxToolCall("write_page", {
+              change: { operation: "create", blocks: ["Should be blocked on hop 1"] },
+            }),
+          ),
+          ({ messages }) => {
+            delegatedDenial = lastToolResult(messages);
+            return fauxAssistantMessage("下游无写权限，已只读收尾。");
+          },
+        ];
+      },
+    });
+    await api.startRelay({
+      resolveBotOrder: baseRelay.resolveBotOrder,
+      execute(input) {
+        const botId = input.run.botIds[0];
+        return baseRelay.execute({
+          ...input,
+          run: botId === ids.delegated ? { ...input.run, hop: 1 } : input.run,
+        });
+      },
+    });
 
     const json = (method, body) => ({
       method,
@@ -129,20 +134,19 @@ export default async function verifyToolGateHopTrust() {
       200,
     );
 
-    const before = await api.snapshot();
-    const stream = await api.openEvents(before.eventCursor);
-    await expectT2Json(
-      await api.submit({ submissionId: "gate-hop-1", text: "请起草并交给下游核对。" }),
+    const b1 = await api.snapshot();
+    const r1 = await expectT2Json(
+      await api.submit({ submissionId: "gate-hop-1", text: "@起草人 请起草文档。" }),
       202,
     );
-    try {
-      for (;;) {
-        const frame = await stream.next();
-        if (frame.event === "run.completed" && frame.data.nextRun === null) break;
-      }
-    } finally {
-      await stream.close();
-    }
+    await finishT2Run(api, b1.eventCursor, r1.run.id);
+
+    const b2 = await api.snapshot();
+    const r2 = await expectT2Json(
+      await api.submit({ submissionId: "gate-hop-2", text: "@核对人 请在委托态尝试写入。" }),
+      202,
+    );
+    await finishT2Run(api, b2.eventCursor, r2.run.id);
 
     assert.equal(failedFirstTry?.payload.code, "page_not_found");
     assert.equal(

@@ -224,7 +224,7 @@ async function verifyLegacyVersion(version) {
     );
     const migrated = new DatabaseSync(api.dbPath, { readOnly: true });
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 10);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 12);
       const migratedRuns = migrated
         .prepare(
           "SELECT rowid, id, handoff_chain_id AS handoffChainId, hop FROM runs ORDER BY rowid",
@@ -239,17 +239,32 @@ async function verifyLegacyVersion(version) {
         ],
       );
       const after = contents(migrated);
-      for (const table of [
-        "threads",
-        "thread_bots",
-        "messages",
-        "run_bots",
-        "pages",
-        "page_blocks",
-        "thread_events",
-      ]) {
+      for (const table of ["thread_bots", "messages", "run_bots", "page_blocks", "thread_events"]) {
         assert.deepEqual(after[table].rows, history[table].rows, `${table} rows survive migration`);
       }
+      assert.deepEqual(
+        after.threads.rows.map(
+          ({
+            session_kind: _sk,
+            topic_id: _tid,
+            parent_thread_id: _pt,
+            worker_state: _ws,
+            last_receipt_json: _lr,
+            updated_at: _ua,
+            ...row
+          }) => row,
+        ),
+        history.threads.rows.map((row) => ({ ...row })),
+        "threads rows survive v11 migration",
+      );
+      assert.deepEqual(
+        after.pages.rows.map(
+          ({ topic_id: _tid, last_changed_block_ids: _lcbi, last_change_summary: _lcs, ...row }) =>
+            row,
+        ),
+        history.pages.rows.map((row) => ({ ...row })),
+        "pages rows survive v12 migration",
+      );
       assert.deepEqual(
         after.bots.rows.map(({ role_summary: _, allowed_tools: _tools, ...row }) => row),
         history.bots.rows.map((row) => ({ ...row })),
@@ -265,8 +280,8 @@ async function verifyLegacyVersion(version) {
       assert.deepEqual(
         migratedToolsByBot,
         {
-          "briefing-analyst": ["write_page", "write_memory", "handoff_to_bot"],
-          "chief-of-staff": ["write_memory", "handoff_to_bot"],
+          "briefing-analyst": ["write_page", "write_memory"],
+          "chief-of-staff": ["write_memory"],
         },
         "migrated bots backfill preset allowed_tools accurately",
       );

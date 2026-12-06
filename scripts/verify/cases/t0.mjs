@@ -58,16 +58,21 @@ export default async function verifyBootstrap() {
     console.log(`SSE: expected 1 t0.ready in mock; got ${events.join(", ")} in ${mode}`);
 
     const expectedTables = [
+      "attention_items",
       "bot_memories",
       "bots",
       "messages",
+      "page_annotations",
       "page_blocks",
+      "page_checkstates",
       "pages",
       "run_bots",
       "runs",
+      "schedules",
       "thread_bots",
       "thread_events",
       "threads",
+      "topics",
     ];
     assert.deepEqual(
       tables,

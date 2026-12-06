@@ -348,7 +348,6 @@ function ColorSample({ color, size }: { color: Bot["color"]; size: number }) {
 const toolLabels: Record<BotToolId, { name: string; hint: string }> = {
   write_page: { name: "写入文档", hint: "允许创建、局部修订和增删右侧共享文档区块" },
   write_memory: { name: "私有记忆", hint: "允许跨线程保存上限 4KB 的个人偏好与背景" },
-  handoff_to_bot: { name: "交棒接力", hint: "允许把任务转交给同群其他成员继续处理" },
 };
 
 export function BotDialog({

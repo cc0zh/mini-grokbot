@@ -3,7 +3,6 @@ import type {
   Bot,
   BotId,
   BotOrder,
-  HandoffResult,
   MemoryWriteResult,
   Message,
   mentionErrorSchema,
@@ -21,7 +20,6 @@ export interface RelayTurn {
   commitMessage(): void;
   writePage(change: PageChange): PageWriteResult;
   writeMemory?(content: string): MemoryWriteResult;
-  handoffToBot(botId: BotId, handoffNote?: string): HandoffResult;
   toolStarted(toolCallId: string, toolName: string, phrase: string): void;
   toolFinished(toolCallId: string, toolName: string, durationMs: number, success: boolean): void;
   setSteerHandler(handler: ((text: string) => boolean) | undefined): void;

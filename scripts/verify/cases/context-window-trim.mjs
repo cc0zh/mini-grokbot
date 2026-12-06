@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { createRelay } from "../../../dist/runtime/relay.js";
 import { startChild, stopChild } from "../server-process.mjs";
 import { expectT2Json, finishT2Run, withT2Service } from "../service.mjs";
@@ -63,34 +63,22 @@ export default async function verifyContextWindowTrim() {
 
   // 1b) Pending steer messages must be reserved in context budget (no premature context_overflow)
   await withT2Service(async (api) => {
-    const hop1Messages = [];
+    const seenMessages = [];
     const baseRelay = await createRelay({
       env: { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: "6400" },
-      mockScript: (botId) => {
-        if (botId === "chief-of-staff") {
-          return [
-            fauxAssistantMessage(
-              fauxToolCall("handoff_to_bot", {
-                botId: "briefing-analyst",
-                handoffNote: "继续整理长上下文",
-              }),
-            ),
-            fauxAssistantMessage(`统筹已交棒：${"历史记录".repeat(120)}`),
-          ];
-        }
-        return [
-          ({ messages }) => {
-            hop1Messages.push(...messages);
-            return fauxAssistantMessage("简报整理已吸收插话并完成。");
-          },
-        ];
-      },
+      mockScript: () => [
+        ({ messages }) => {
+          seenMessages.push(...messages);
+          return fauxAssistantMessage("简报整理已吸收插话并完成。");
+        },
+      ],
     });
     const largeSteer = `紧急插话纠偏：${"关键约束".repeat(160)}`;
+    let injectSteer = false;
     await api.startRelay({
       resolveBotOrder: baseRelay.resolveBotOrder,
       execute(input) {
-        if (input.run.hop === 1) {
+        if (injectSteer) {
           return baseRelay.execute({
             ...input,
             pendingSteers: [{ id: "pending-steer-budget", text: largeSteer }],
@@ -100,7 +88,7 @@ export default async function verifyContextWindowTrim() {
       },
     });
 
-    // Seed several rounds of history so hop 1 would fill the window without steer reservation
+    // Seed several rounds of history so the next turn would fill the window without steer reservation
     for (let i = 1; i <= 3; i++) {
       const s = await api.snapshot();
       const { run } = await expectT2Json(
@@ -113,12 +101,13 @@ export default async function verifyContextWindowTrim() {
       await finishT2Run(api, s.eventCursor, run.id);
     }
 
+    injectSteer = true;
     const beforeChain = await api.snapshot();
     const stream = await api.openEvents(beforeChain.eventCursor);
     await expectT2Json(
       await api.submit({
         submissionId: "steer-budget-chain",
-        text: "@统筹 发起交棒链并测试插话预算",
+        text: "@简报整理 测试插话预算预留",
       }),
       202,
     );
@@ -142,11 +131,11 @@ export default async function verifyContextWindowTrim() {
     assert.equal(
       terminalEvent?.event,
       "run.completed",
-      `hop with pendingSteers must not fail with context_overflow: ${JSON.stringify(terminalEvent)}`,
+      `turn with pendingSteers must not fail with context_overflow: ${JSON.stringify(terminalEvent)}`,
     );
     assert(
-      hop1Messages.some((m) => JSON.stringify(m.content).includes("紧急插话纠偏")),
-      "hop 1 must receive the pendingSteer within budget",
+      seenMessages.some((m) => JSON.stringify(m.content).includes("紧急插话纠偏")),
+      "turn must receive the pendingSteer within budget",
     );
   });
 

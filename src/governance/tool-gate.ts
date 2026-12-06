@@ -1,12 +1,21 @@
 import { createHash } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { BotId } from "../contracts/index.js";
-import type { ToolId } from "../runtime/tools.js";
+import {
+  type BotId,
+  SECRETARY_TOOL_SET,
+  type SessionKind,
+  type ToolId,
+} from "../contracts/index.js";
+import type { TopicCapabilityRegistry } from "./capabilities.js";
 
-export type ToolRisk = "read" | "handoff" | "write";
+export type ToolRisk = "read" | "control" | "write";
 export type TrustLevel = "human" | "delegated";
 
 export type ToolGateDenialCode =
+  | "secretary_tool_forbidden"
+  | "worker_control_tool_forbidden"
+  | "capability_not_mounted"
+  | "cross_topic_denied"
   | "tool_denied_by_policy"
   | "delegated_hop_denied"
   | "tainted_context_denied"
@@ -42,7 +51,19 @@ export interface ToolGateContext {
   botId: BotId;
   hop: number;
   tainted: boolean;
+  sessionKind?: SessionKind | undefined;
+  topicId?: string | undefined;
+  capabilityRegistry?: TopicCapabilityRegistry | undefined;
+  resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
   policy?: ToolGatePolicy | undefined;
+}
+
+function extractTopicIdFromArgs(args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const record = args as Record<string, unknown>;
+  if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
+  if (typeof record.topic_id === "string" && record.topic_id.length > 0) return record.topic_id;
+  return undefined;
 }
 
 export type ToolGateDecision =
@@ -118,6 +139,38 @@ export function createToolGate(context: ToolGateContext): ToolGate {
     evaluate(toolName: string, risk: ToolRisk, args: unknown): ToolGateDecision {
       const idempotencyKey = computeIdempotencyKey(context.runId, toolName, args);
       const toolId = toolName as ToolId;
+      const sessionKind: SessionKind = context.sessionKind ?? "worker";
+
+      if (sessionKind === "secretary") {
+        if (!SECRETARY_TOOL_SET.has(toolName)) {
+          return deny(toolName, risk, "secretary_tool_forbidden", idempotencyKey);
+        }
+      } else {
+        if (SECRETARY_TOOL_SET.has(toolName)) {
+          return deny(toolName, risk, "worker_control_tool_forbidden", idempotencyKey);
+        }
+        if (context.capabilityRegistry) {
+          const requiredPack = context.capabilityRegistry.requiredPackForTool(toolName);
+          const explicitTarget =
+            context.resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
+          if (!context.topicId) {
+            return deny(toolName, risk, "cross_topic_denied", idempotencyKey);
+          }
+          if (explicitTarget !== undefined && explicitTarget !== context.topicId) {
+            return deny(toolName, risk, "cross_topic_denied", idempotencyKey);
+          }
+          if (requiredPack) {
+            const access = context.capabilityRegistry.assertAccess({
+              actorTopicId: context.topicId,
+              targetTopicId: explicitTarget ?? context.topicId,
+              requiredPack,
+            });
+            if (!access.allowed) {
+              return deny(toolName, risk, access.code, idempotencyKey);
+            }
+          }
+        }
+      }
 
       if (
         policy?.deniedTools?.includes(toolId) ||

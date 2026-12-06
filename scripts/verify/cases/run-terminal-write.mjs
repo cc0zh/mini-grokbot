@@ -18,7 +18,6 @@ export default async function verifyRunTerminalWrite() {
           turn.writePage({ operation: "create", blocks: ["未提交的简报"] }).accepted,
           true,
         );
-        if (calls === 1) assert.equal(turn.handoffToBot("chief-of-staff").accepted, true);
         turn.commitMessage();
       };
       await api.start(execute);

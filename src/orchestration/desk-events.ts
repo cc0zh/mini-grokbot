@@ -1,0 +1,68 @@
+import { randomUUID } from "node:crypto";
+import { type DeskSseEvent, type DeskSseEventName, deskSseEvents } from "../contracts/index.js";
+
+const KEEPALIVE_MS = 15_000;
+const MAX_BUFFER = 4_096;
+
+export type DeskSseDataMap = {
+  [Name in DeskSseEventName]: Extract<DeskSseEvent, { event: Name }>["data"];
+};
+
+export class DeskEventBus {
+  readonly eventEpoch = randomUUID();
+  private seq = 0;
+  private floor = 0;
+  private readonly buffer: DeskSseEvent[] = [];
+  private readonly listeners = new Set<() => void>();
+
+  cursor(): number {
+    return this.seq;
+  }
+
+  accepts(epoch: string | undefined, cursor: number): boolean {
+    if (cursor === 0 && (epoch === undefined || epoch === this.eventEpoch)) return true;
+    return epoch === this.eventEpoch && cursor <= this.seq && cursor >= this.floor;
+  }
+
+  publish<Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]): DeskSseEvent {
+    const id = ++this.seq;
+    const frame = {
+      id,
+      event,
+      data: deskSseEvents[event].parse(data),
+    } as DeskSseEvent;
+    this.buffer.push(frame);
+    if (this.buffer.length > MAX_BUFFER) {
+      const removed = this.buffer.splice(0, this.buffer.length - MAX_BUFFER);
+      this.floor = removed.at(-1)?.id ?? this.floor;
+    }
+    for (const wake of this.listeners) wake();
+    return frame;
+  }
+
+  async *follow(cursor: number, signal: AbortSignal) {
+    if (cursor < this.floor) cursor = this.floor;
+    while (!signal.aborted) {
+      const next = this.buffer.find((item) => item.id > cursor);
+      if (next) {
+        cursor = next.id;
+        yield next;
+        continue;
+      }
+      const changed = await new Promise<boolean>((resolve) => {
+        const wake = () => finish(true);
+        const abort = () => finish(false);
+        const timer = setTimeout(abort, KEEPALIVE_MS);
+        const finish = (arrived: boolean) => {
+          clearTimeout(timer);
+          this.listeners.delete(wake);
+          signal.removeEventListener("abort", abort);
+          resolve(arrived);
+        };
+        this.listeners.add(wake);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      if (!changed && !signal.aborted) yield null;
+    }
+  }
+}

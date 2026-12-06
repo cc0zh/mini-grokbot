@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { serve } from "@hono/node-server";
 import { httpEndpoints, sseEvents } from "../../../dist/contracts/index.js";
 import { createRelay } from "../../../dist/runtime/relay.js";
@@ -23,22 +23,14 @@ if (process.argv[2] === childArg && process.send) {
     dbPath: process.env.CASE_DB_PATH,
     accessToken: process.env.CASE_ACCESS_TOKEN,
     relay: await createRelay({
-      mockScript: (botId) =>
-        botId === order[0]
-          ? [
-              async () => {
-                await gate.promise;
-                return fauxAssistantMessage(fauxToolCall("handoff_to_bot", { botId: order[1] }));
-              },
-              fauxAssistantMessage("第一位 Bot 已交棒"),
-            ]
-          : [
-              ({ messages }) => {
-                const prompt = getCurrentSystemPrompt(messages);
-                assert(prompt, "second Bot has a system prompt");
-                return fauxAssistantMessage(prompt);
-              },
-            ],
+      mockScript: () => [
+        async ({ messages }) => {
+          await gate.promise;
+          const prompt = getCurrentSystemPrompt(messages);
+          assert(prompt, "selected Bot has a system prompt");
+          return fauxAssistantMessage(prompt);
+        },
+      ],
     }),
   });
   const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
@@ -125,9 +117,9 @@ export default async function verifyRunSnapshot() {
     const modelReply = async (threadPath, runId) => {
       const snapshot = await json(await request(threadPath), 200, httpEndpoints.thread);
       const message = snapshot.messages.find(
-        ({ botId, runId: replyRunId }) => botId === order[1] && replyRunId === runId,
+        ({ botId, runId: replyRunId }) => botId === order[0] && replyRunId === runId,
       );
-      assert(message, "second Bot committed a reply showing its prompt");
+      assert(message, "selected Bot committed a reply showing its prompt");
       return message.text;
     };
 
@@ -139,7 +131,7 @@ export default async function verifyRunSnapshot() {
     const [group] = workspace.groups;
     assert.deepEqual(group.botIds, order, "preset roster order");
     const threadPath = httpEndpoints.thread.path.replace(":threadId", encodeURIComponent(group.id));
-    const oldInstructions = workspace.bots.find(({ id }) => id === order[1]).instructions;
+    const oldInstructions = workspace.bots.find(({ id }) => id === order[0]).instructions;
     assert(oldInstructions.length > 0 && oldInstructions !== newInstructions);
     const mentions = new Map(workspace.bots.map(({ id, name }) => [id, `@${name}`]));
 
@@ -177,7 +169,7 @@ export default async function verifyRunSnapshot() {
     );
     // B is still only a candidate when its saved instructions change.
     const patched = await json(
-      await request(httpEndpoints.updateBot.path.replace(":botId", encodeURIComponent(order[1])), {
+      await request(httpEndpoints.updateBot.path.replace(":botId", encodeURIComponent(order[0])), {
         method: httpEndpoints.updateBot.method,
         body: JSON.stringify({ instructions: newInstructions }),
       }),
@@ -206,14 +198,8 @@ export default async function verifyRunSnapshot() {
       "completion",
     );
     assert.equal(completed.data.run.id, run.id);
-    const next = completed.data.nextRun;
-    assert.deepEqual(next.botIds, [order[1]]);
-    await nextEvent(
-      stream,
-      ({ event, data }) => event === "run.completed" && data.run.id === next.id,
-      "handoff completion",
-    );
-    const firstPrompt = await modelReply(threadPath, next.id);
+    assert.equal(completed.data.nextRun, null);
+    const firstPrompt = await modelReply(threadPath, run.id);
     assert(
       firstPrompt.includes(oldInstructions),
       "the selected Bot keeps the instructions captured when the Run was admitted",
@@ -228,13 +214,13 @@ export default async function verifyRunSnapshot() {
         method: httpEndpoints.submitRun.method,
         body: JSON.stringify({
           submissionId: randomUUID(),
-          text: `${mentions.get(order[1])} 按新指令重写`,
+          text: `${mentions.get(order[0])} 按新指令重写`,
         }),
       }),
       202,
       httpEndpoints.submitRun,
     );
-    assert.deepEqual(follow.run.botIds, [order[1]]);
+    assert.deepEqual(follow.run.botIds, [order[0]]);
     await nextEvent(
       stream,
       ({ event, data }) => event === "run.completed" && data.run.id === follow.run.id,
@@ -252,7 +238,7 @@ export default async function verifyRunSnapshot() {
 
     const after = await json(await request(threadPath), 200, httpEndpoints.thread);
     assert.deepEqual(after.memberIds, order, "refused roster change left no trace");
-    assert.equal(after.messages.filter(({ author }) => author === "bot").length, 3);
+    assert.equal(after.messages.filter(({ author }) => author === "bot").length, 2);
     console.log(
       `run-snapshot expected/got: mid-Run roster PATCH 409 thread_busy/${busy.error.code}; in-flight Run sees old instructions true/${firstPrompt.includes(oldInstructions)}; next Run sees new instructions true/${latestPrompt.includes(newInstructions)}`,
     );

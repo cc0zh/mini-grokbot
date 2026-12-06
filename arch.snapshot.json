@@ -1,15 +1,16 @@
 {
   "planes": {
     "contracts": 2,
-    "governance": 1,
-    "orchestration": 5,
+    "governance": 2,
+    "orchestration": 8,
     "presets": 1,
-    "runtime": 6,
-    "state": 4,
+    "runtime": 9,
+    "state": 5,
     "transport": 2,
-    "web": 16
+    "web": 18
   },
   "planeEdges": [
+    "governance -> contracts",
     "orchestration -> contracts",
     "orchestration -> presets",
     "orchestration -> state",
@@ -18,44 +19,73 @@
     "state -> contracts",
     "state -> presets",
     "transport -> contracts",
+    "transport -> governance",
     "transport -> orchestration",
     "transport -> runtime",
     "transport -> state",
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 10,
+  "schemaVersion": 12,
   "tables": [
+    "attention_items",
     "bot_memories",
     "bots",
     "messages",
+    "page_annotations",
     "page_blocks",
+    "page_checkstates",
     "pages",
     "run_bots",
     "runs",
+    "schedules",
     "thread_bots",
     "thread_events",
-    "threads"
+    "threads",
+    "topics"
   ],
   "tools": [
-    "handoff_to_bot (handoff)",
+    "dispatch_worker (control)",
+    "get_worker_receipt (read)",
+    "list_topics (read)",
+    "manage_schedule (control)",
+    "read_page (read)",
+    "read_topic_memory (read)",
+    "request_user_decision (control)",
+    "stop_worker (control)",
+    "web_fetch (read)",
+    "web_search (read)",
     "write_memory (write)",
     "write_page (write)"
   ],
   "endpoints": [
     "DELETE /api/v1/bots/:botId (deleteBot)",
+    "DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)",
     "GET /api/v1/bots/:botId/memory (getBotMemory)",
+    "GET /api/v1/desk (deskSnapshot)",
+    "GET /api/v1/desk/events (deskEvents)",
+    "GET /api/v1/desk/pages/:pageId (deskGetPage)",
+    "GET /api/v1/desk/sessions/:threadId (deskSession)",
     "GET /api/v1/threads/:threadId (thread)",
     "GET /api/v1/threads/:threadId/events (events)",
     "GET /api/v1/workspace (workspace)",
     "PATCH /api/v1/bots/:botId (updateBot)",
     "PATCH /api/v1/groups/:groupId (updateGroup)",
     "POST /api/v1/bots (createBot)",
+    "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
+    "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
+    "POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)",
+    "POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)",
+    "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
+    "POST /api/v1/desk/topics (createTopic)",
+    "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
+    "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)",
     "POST /api/v1/groups (createGroup)",
     "POST /api/v1/threads/:threadId/runs (submitRun)",
     "POST /api/v1/threads/:threadId/runs/:runId/cancel (cancelRun)",
     "POST /api/v1/threads/:threadId/runs/:runId/steer (steerRun)",
-    "PUT /api/v1/bots/:botId/memory (updateBotMemory)"
+    "PUT /api/v1/bots/:botId/memory (updateBotMemory)",
+    "PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)"
   ],
   "sseEvents": [
     "message.committed",
@@ -68,6 +98,17 @@
     "run.tool_started"
   ],
   "enums": {
+    "attentionItemStatusSchema": [
+      "open",
+      "resolved",
+      "dismissed"
+    ],
+    "attentionItemTypeSchema": [
+      "APPROVAL_DISPATCH",
+      "NEED_DECISION",
+      "READY_FOR_REVIEW",
+      "STALLED_OR_ERROR"
+    ],
     "botColorSchema": [
       "blue",
       "teal",
@@ -78,13 +119,35 @@
     ],
     "botToolIdSchema": [
       "write_page",
-      "write_memory",
-      "handoff_to_bot"
+      "write_memory"
+    ],
+    "capabilityPackIdSchema": [
+      "topic_memory",
+      "web_search_fetch",
+      "topic_page_rw"
+    ],
+    "deskResolveAttentionDecisionSchema": [
+      "approve",
+      "cancel",
+      "resolve",
+      "dismiss"
+    ],
+    "deskUpdateReasonSchema": [
+      "topic_created",
+      "message_committed",
+      "attention_updated",
+      "worker_updated",
+      "page_updated"
     ],
     "mentionErrorSchema": [
       "missing_mention",
       "unknown_mention",
       "multiple_mentions"
+    ],
+    "pageAnnotationStatusSchema": [
+      "open",
+      "submitted",
+      "resolved"
     ],
     "runFailureSchema": [
       "timeout",
@@ -99,6 +162,51 @@
       "running",
       "completed",
       "failed"
+    ],
+    "scheduleKindSchema": [
+      "once",
+      "recurring"
+    ],
+    "scheduleStatusSchema": [
+      "active",
+      "paused",
+      "completed"
+    ],
+    "secretaryToolIdSchema": [
+      "dispatch_worker",
+      "stop_worker",
+      "get_worker_receipt",
+      "manage_schedule",
+      "list_topics"
+    ],
+    "sessionKindSchema": [
+      "secretary",
+      "worker"
+    ],
+    "workerReceiptStatusSchema": [
+      "done",
+      "waiting_user",
+      "stalled",
+      "error",
+      "interrupted"
+    ],
+    "workerStateSchema": [
+      "idle",
+      "running",
+      "waiting_user",
+      "human_taken_over",
+      "paused",
+      "done",
+      "stalled"
+    ],
+    "workerToolIdSchema": [
+      "write_page",
+      "read_page",
+      "write_memory",
+      "read_topic_memory",
+      "web_search",
+      "web_fetch",
+      "request_user_decision"
     ]
   }
 }
