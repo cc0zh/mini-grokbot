@@ -11,23 +11,26 @@ import {
   FolderKanban,
   Hand,
   Loader2,
+  MessageSquarePlus,
   Plus,
   Send,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Undo2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type AttentionItem,
   type CapabilityPackId,
+  type DeskPageDetail,
   type DeskPageSummary,
   type DeskSessionSnapshot,
   type DeskSnapshot,
   type DeskTopicView,
   type DeskWorkerSummary,
-  type TopicPage,
+  type PageAnnotation,
   V1_CAPABILITY_PACK_IDS,
   type WorkerState,
 } from "../contracts/index.js";
@@ -87,6 +90,32 @@ const ATTENTION_TITLE: Record<AttentionItem["type"], string> = {
   READY_FOR_REVIEW: "待验收成品",
   STALLED_OR_ERROR: "异常停滞",
 };
+
+const ANNOTATION_STATUS_META: Record<
+  PageAnnotation["status"],
+  { label: string; badgeClass: string }
+> = {
+  open: {
+    label: "待修订",
+    badgeClass: "border-warning/40 bg-warning/10 text-warning",
+  },
+  submitted: {
+    label: "已交秘书",
+    badgeClass: "border-status-working/40 bg-status-working/10 text-status-working",
+  },
+  resolved: {
+    label: "已修订",
+    badgeClass: "border-success/40 bg-success/10 text-success",
+  },
+};
+
+function parseChecklistBlock(
+  text: string,
+): { isChecklist: true; label: string } | { isChecklist: false } {
+  const match = /^(?:-\s*\[[ xX]\]\s*|\[[ xX]\]\s*|☐\s*|☑\s*)(.+)$/s.exec(text);
+  if (!match) return { isChecklist: false };
+  return { isChecklist: true, label: match[1] ?? text };
+}
 
 const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit",
@@ -249,12 +278,49 @@ function CreateTopicDialog({
 function FullWidthPageReader({
   page,
   topicTitle,
+  pendingApprovalItem,
+  pendingReviewItem,
+  submittingAnnotations,
+  onToggleCheck,
+  onAddAnnotation,
+  onDeleteAnnotation,
+  onSubmitAnnotations,
+  onGoToSecretary,
+  onAcceptReview,
   onClose,
 }: {
-  page: TopicPage;
+  page: DeskPageDetail;
   topicTitle: string;
+  pendingApprovalItem: AttentionItem | null;
+  pendingReviewItem: AttentionItem | null;
+  submittingAnnotations: boolean;
+  onToggleCheck: (blockId: string, checked: boolean) => Promise<void>;
+  onAddAnnotation: (blockId: string, body: string) => Promise<void>;
+  onDeleteAnnotation: (annotationId: string) => Promise<void>;
+  onSubmitAnnotations: () => Promise<void>;
+  onGoToSecretary: () => void;
+  onAcceptReview: (item: AttentionItem) => Promise<void>;
   onClose: () => void;
 }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef(0);
+  const lastVersionRef = useRef(page.version);
+  const [dismissedVersion, setDismissedVersion] = useState<number | null>(null);
+  const [pendingChecks, setPendingChecks] = useState<Record<string, boolean>>({});
+  const [annotatingBlockId, setAnnotatingBlockId] = useState<string | null>(null);
+  const [annotationDraft, setAnnotationDraft] = useState("");
+  const [savingAnnotation, setSavingAnnotation] = useState(false);
+  const [localError, setLocalError] = useState("");
+
+  useLayoutEffect(() => {
+    if (lastVersionRef.current !== page.version) {
+      lastVersionRef.current = page.version;
+      if (scrollRef.current && savedScrollTopRef.current > 0) {
+        scrollRef.current.scrollTop = savedScrollTopRef.current;
+      }
+    }
+  }, [page.version]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -263,6 +329,38 @@ function FullWidthPageReader({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  const checkMap = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const item of page.checkStates) {
+      map.set(item.blockId, item.checked);
+    }
+    for (const [blockId, checked] of Object.entries(pendingChecks)) {
+      map.set(blockId, checked);
+    }
+    return map;
+  }, [page.checkStates, pendingChecks]);
+
+  const annotationsByBlock = useMemo(() => {
+    const map = new Map<string, PageAnnotation[]>();
+    for (const ann of page.annotations) {
+      const list = map.get(ann.blockId) ?? [];
+      list.push(ann);
+      map.set(ann.blockId, list);
+    }
+    return map;
+  }, [page.annotations]);
+
+  const openAnnotations = useMemo(
+    () => page.annotations.filter((ann) => ann.status === "open"),
+    [page.annotations],
+  );
+
+  const showHighlights = page.lastChangedBlockIds.length > 0 && dismissedVersion !== page.version;
+  const changedSet = useMemo(
+    () => new Set(showHighlights ? page.lastChangedBlockIds : []),
+    [showHighlights, page.lastChangedBlockIds],
+  );
+
   const title =
     page.blocks[0]?.text
       .split(/\r?\n/)
@@ -270,15 +368,48 @@ function FullWidthPageReader({
       .find(Boolean)
       ?.replace(/^#+\s*/, "") ?? `${topicTitle} · 活 Page`;
 
+  async function handleToggle(blockId: string, nextChecked: boolean) {
+    setLocalError("");
+    setPendingChecks((prev) => ({ ...prev, [blockId]: nextChecked }));
+    try {
+      await onToggleCheck(blockId, nextChecked);
+    } catch {
+      setLocalError("勾选保存失败，请重试。");
+    } finally {
+      setPendingChecks((prev) => {
+        const next = { ...prev };
+        delete next[blockId];
+        return next;
+      });
+    }
+  }
+
+  async function handleSaveAnnotation(blockId: string) {
+    const text = annotationDraft.trim();
+    if (!text || savingAnnotation) return;
+    setSavingAnnotation(true);
+    setLocalError("");
+    try {
+      await onAddAnnotation(blockId, text);
+      setAnnotationDraft("");
+      setAnnotatingBlockId(null);
+    } catch {
+      setLocalError("保存批注失败，请重试。");
+    } finally {
+      setSavingAnnotation(false);
+    }
+  }
+
   return (
     <div
       data-testid="fullwidth-page-reader"
+      data-page-version={page.version}
       role="dialog"
       aria-modal="true"
       aria-label={title}
       className="fixed inset-0 z-50 flex flex-col bg-card text-foreground"
     >
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-border px-4 sm:px-6">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border px-4 sm:px-6">
         <button
           type="button"
           data-testid="close-page-btn"
@@ -288,35 +419,258 @@ function FullWidthPageReader({
           <ArrowLeft size={16} />
           关闭并返回三栏
         </button>
+
         <div className="flex items-center gap-2 text-body-sm text-muted-foreground">
           <span className="rounded-full bg-secondary px-2.5 py-0.5 text-label text-foreground">
             {topicTitle}
           </span>
-          <span>v{page.version}</span>
+          <span data-testid="page-version-badge">v{page.version}</span>
           <span>·</span>
           <time dateTime={page.updatedAt}>
             {dateTimeFormatter.format(new Date(page.updatedAt))}
           </time>
         </div>
+
+        <div className="flex items-center gap-2">
+          {openAnnotations.length > 0 ? (
+            <button
+              type="button"
+              data-testid="submit-annotations-btn"
+              disabled={submittingAnnotations}
+              onClick={() => void onSubmitAnnotations()}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-primary px-4 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+            >
+              <Send size={14} />
+              {submittingAnnotations ? "回流中…" : `交给秘书修订 (${openAnnotations.length})`}
+            </button>
+          ) : null}
+          {pendingReviewItem ? (
+            <button
+              type="button"
+              data-testid="accept-review-from-page-btn"
+              onClick={() => void onAcceptReview(pendingReviewItem)}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-success/50 bg-success/10 px-3.5 text-body-sm font-medium text-success hover:bg-success/20"
+            >
+              <CheckCircle2 size={14} />
+              验收完成
+            </button>
+          ) : null}
+        </div>
       </header>
-      <div className="rk-scroll min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-8">
-        <article className="mx-auto flex w-full max-w-[52rem] flex-col gap-6">
+
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          savedScrollTopRef.current = e.currentTarget.scrollTop;
+        }}
+        className="rk-scroll min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-8"
+      >
+        <article className="mx-auto flex w-full max-w-[52rem] flex-col gap-5">
           <header className="border-b border-border pb-5">
             <h1 className="text-display font-semibold wrap-anywhere">{title}</h1>
             <p className="mt-2 text-body-sm text-muted-foreground">
-              主题活 Page · 由「{topicTitle}」Worker 维护，支持全宽专注阅读
+              主题活 Page · 支持随手勾选持久化与块级批注回流，所有修订均经秘书派发本主题 Worker
+              原地刷新
             </p>
           </header>
-          <div className="grid gap-5">
-            {page.blocks.map((block) => (
-              <section
-                key={block.id}
-                data-block-id={block.id}
-                className="rounded-2xl border border-border bg-background/60 p-4 text-body-lg whitespace-pre-wrap wrap-anywhere"
+
+          {localError ? (
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-body-sm text-destructive"
+            >
+              <AlertTriangle size={15} />
+              <span>{localError}</span>
+            </div>
+          ) : null}
+
+          {pendingApprovalItem ? (
+            <div
+              data-testid="page-pending-approval-banner"
+              className="flex items-center justify-between gap-3 rounded-xl border border-warning/40 bg-warning/10 px-4 py-2.5 text-body-sm"
+            >
+              <span className="flex items-center gap-2 text-warning">
+                <Bell size={15} className="shrink-0" />
+                批注已回流秘书并生成派活确认卡，拍板「同意派发」后将在本页原地无闪烁刷新。
+              </span>
+              <button
+                type="button"
+                data-testid="go-to-secretary-from-page-btn"
+                onClick={onGoToSecretary}
+                className="shrink-0 rounded-full bg-primary px-3.5 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
               >
-                {block.text}
-              </section>
-            ))}
+                前往秘书确认
+              </button>
+            </div>
+          ) : null}
+
+          {showHighlights ? (
+            <div
+              data-testid="page-change-banner"
+              className="flex items-center justify-between gap-3 rounded-xl border border-status-working/40 bg-status-working/10 px-4 py-2.5 text-body-sm"
+            >
+              <span className="flex items-center gap-2 font-medium text-foreground">
+                <Sparkles size={15} className="shrink-0 text-status-working" />
+                {page.lastChangeSummary ||
+                  `本次修订已原地更新 ${page.lastChangedBlockIds.length} 个区块（既有勾选状态 100% 保留）`}
+              </span>
+              <button
+                type="button"
+                data-testid="dismiss-page-highlights-btn"
+                onClick={() => setDismissedVersion(page.version)}
+                className="shrink-0 rounded-full border border-input bg-card px-3 py-1 text-label hover:bg-accent"
+              >
+                已知晓 / 清除高亮
+              </button>
+            </div>
+          ) : null}
+
+          <div className="grid gap-4">
+            {page.blocks.map((block) => {
+              const isChanged = changedSet.has(block.id);
+              const checklist = parseChecklistBlock(block.text);
+              const checked = checkMap.get(block.id) ?? false;
+              const blockAnnotations = annotationsByBlock.get(block.id) ?? [];
+              const isAnnotating = annotatingBlockId === block.id;
+
+              return (
+                <section
+                  key={block.id}
+                  data-block-id={block.id}
+                  data-block-changed={isChanged ? "true" : undefined}
+                  className={`rounded-2xl border p-4 transition ${
+                    isChanged
+                      ? "border-status-working/60 bg-status-working/10 ring-1 ring-status-working/30"
+                      : "border-border bg-background/60"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      {checklist.isChecklist ? (
+                        <label className="flex cursor-pointer items-start gap-3 text-body-lg">
+                          <input
+                            type="checkbox"
+                            data-testid={`block-checkbox-${block.id}`}
+                            checked={checked}
+                            onChange={(e) => void handleToggle(block.id, e.currentTarget.checked)}
+                            className="mt-1.5 size-4 shrink-0 cursor-pointer accent-primary"
+                          />
+                          <span
+                            className={`whitespace-pre-wrap wrap-anywhere ${
+                              checked ? "text-muted-foreground line-through" : "text-foreground"
+                            }`}
+                          >
+                            {checklist.label}
+                          </span>
+                        </label>
+                      ) : (
+                        <div className="text-body-lg whitespace-pre-wrap wrap-anywhere">
+                          {block.text}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {isChanged ? (
+                        <span
+                          data-testid={`block-changed-badge-${block.id}`}
+                          className="rounded-full bg-status-working/20 px-2 py-0.5 text-caption font-semibold text-status-working"
+                        >
+                          已更新
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-testid={`open-annotate-${block.id}`}
+                        onClick={() => {
+                          setAnnotatingBlockId(isAnnotating ? null : block.id);
+                          setAnnotationDraft("");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full border border-border px-2.5 py-1 text-caption text-muted-foreground hover:bg-accent hover:text-foreground"
+                      >
+                        <MessageSquarePlus size={12} />
+                        批注
+                      </button>
+                    </div>
+                  </div>
+
+                  {blockAnnotations.length > 0 ? (
+                    <div className="mt-3 space-y-2 border-t border-border/70 pt-3">
+                      {blockAnnotations.map((ann) => {
+                        const meta = ANNOTATION_STATUS_META[ann.status];
+                        return (
+                          <div
+                            key={ann.id}
+                            data-testid={`annotation-item-${ann.id}`}
+                            data-annotation-status={ann.status}
+                            className="flex items-start justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-body-sm"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span
+                                className={`mr-2 inline-block rounded-full border px-2 py-0.5 text-caption font-medium ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                              <span className="text-foreground wrap-anywhere">{ann.body}</span>
+                            </div>
+                            {ann.status === "open" ? (
+                              <button
+                                type="button"
+                                aria-label="删除批注"
+                                data-testid={`delete-annotation-${ann.id}`}
+                                onClick={() => void onDeleteAnnotation(ann.id)}
+                                className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent hover:text-destructive"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {isAnnotating ? (
+                    <form
+                      className="mt-3 flex flex-col gap-2 border-t border-border/70 pt-3"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveAnnotation(block.id);
+                      }}
+                    >
+                      <textarea
+                        data-testid={`annotation-input-${block.id}`}
+                        rows={2}
+                        value={annotationDraft}
+                        onChange={(e) => setAnnotationDraft(e.currentTarget.value)}
+                        placeholder="写下针对本块的修订建议（稍后可一键交给秘书转派修订）…"
+                        className="w-full rounded-xl border border-input bg-card px-3 py-2 text-body-sm text-foreground focus:outline-none"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnnotatingBlockId(null);
+                            setAnnotationDraft("");
+                          }}
+                          className="rounded-full border border-input px-3 py-1 text-caption hover:bg-accent"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          data-testid={`save-annotation-${block.id}`}
+                          disabled={!annotationDraft.trim() || savingAnnotation}
+                          className="rounded-full bg-primary px-3.5 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                        >
+                          {savingAnnotation ? "保存中…" : "保存批注"}
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
+                </section>
+              );
+            })}
           </div>
         </article>
       </div>
@@ -342,19 +696,31 @@ export function CommandDeskApp({
   const [bannerError, setBannerError] = useState("");
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
-  const [openPage, setOpenPage] = useState<{ page: TopicPage; topicTitle: string } | null>(null);
+  const [openPage, setOpenPage] = useState<{ page: DeskPageDetail; topicTitle: string } | null>(
+    null,
+  );
+  const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
   const [blockedHint, setBlockedHint] = useState("");
   const threadEndRef = useRef<HTMLDivElement>(null);
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
+  const openPageIdRef = useRef<string | null>(null);
+  openPageIdRef.current = openPage?.page.id ?? null;
 
   const loadAll = useCallback(
     async (threadId = activeThreadRef.current) => {
-      const [nextDesk, nextSession] = await Promise.all([
+      const pageIdToRefresh = openPageIdRef.current;
+      const [nextDesk, nextSession, refreshedPage] = await Promise.all([
         api.getDeskSnapshot(),
         api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
+        pageIdToRefresh ? api.getPage(pageIdToRefresh).catch(() => null) : Promise.resolve(null),
       ]);
       setDesk(nextDesk);
+      if (refreshedPage && openPageIdRef.current === refreshedPage.id) {
+        const topicTitle =
+          nextDesk.topics.find((topic) => topic.id === refreshedPage.topicId)?.title ?? "主题文档";
+        setOpenPage({ page: refreshedPage, topicTitle });
+      }
       if (activeThreadRef.current === threadId) {
         setSession(nextSession);
         if (nextSession.session.id !== threadId) {
@@ -438,11 +804,58 @@ export function CommandDeskApp({
 
   async function handleOpenPage(pageId: string) {
     try {
+      openPageIdRef.current = pageId;
       const page = await api.getPage(pageId);
       const topicTitle = topicMap.get(page.topicId)?.title ?? "主题文档";
       setOpenPage({ page, topicTitle });
     } catch {
+      openPageIdRef.current = null;
       setBannerError("未能读取该 Page。");
+    }
+  }
+
+  async function handleToggleCheck(pageId: string, blockId: string, checked: boolean) {
+    await api.setPageCheckState(pageId, blockId, checked);
+    const updated = await api.getPage(pageId);
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+  }
+
+  async function handleAddAnnotation(pageId: string, blockId: string, body: string) {
+    await api.createPageAnnotation(pageId, { blockId, body });
+    const updated = await api.getPage(pageId);
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+  }
+
+  async function handleDeleteAnnotation(pageId: string, annotationId: string) {
+    await api.deletePageAnnotation(pageId, annotationId);
+    const updated = await api.getPage(pageId);
+    const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
+    if (openPageIdRef.current === pageId) {
+      setOpenPage({ page: updated, topicTitle });
+    }
+  }
+
+  async function handleSubmitAnnotations(pageId: string) {
+    if (submittingAnnotations) return;
+    setSubmittingAnnotations(true);
+    setBannerError("");
+    try {
+      await api.submitPageAnnotations(pageId, crypto.randomUUID());
+      await loadAll(activeThreadRef.current);
+    } catch (error) {
+      setBannerError(
+        error instanceof ApiError
+          ? `提交修订失败：${error.code}`
+          : "交给秘书修订失败，请稍后重试。",
+      );
+    } finally {
+      setSubmittingAnnotations(false);
     }
   }
 
@@ -1143,9 +1556,38 @@ export function CommandDeskApp({
 
       {openPage ? (
         <FullWidthPageReader
+          key={openPage.page.id}
           page={openPage.page}
           topicTitle={openPage.topicTitle}
-          onClose={() => setOpenPage(null)}
+          pendingApprovalItem={
+            openAttentionItems.find(
+              (item) => item.type === "APPROVAL_DISPATCH" && item.pageId === openPage.page.id,
+            ) ?? null
+          }
+          pendingReviewItem={
+            openAttentionItems.find(
+              (item) => item.type === "READY_FOR_REVIEW" && item.pageId === openPage.page.id,
+            ) ?? null
+          }
+          submittingAnnotations={submittingAnnotations}
+          onToggleCheck={(blockId, checked) =>
+            handleToggleCheck(openPage.page.id, blockId, checked)
+          }
+          onAddAnnotation={(blockId, body) => handleAddAnnotation(openPage.page.id, blockId, body)}
+          onDeleteAnnotation={(annotationId) =>
+            handleDeleteAnnotation(openPage.page.id, annotationId)
+          }
+          onSubmitAnnotations={() => handleSubmitAnnotations(openPage.page.id)}
+          onGoToSecretary={() => {
+            openPageIdRef.current = null;
+            setOpenPage(null);
+            void handleSelectThread("secretary");
+          }}
+          onAcceptReview={(item) => handleResolveAttention(item, "resolve")}
+          onClose={() => {
+            openPageIdRef.current = null;
+            setOpenPage(null);
+          }}
         />
       ) : null}
     </div>

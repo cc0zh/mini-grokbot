@@ -227,11 +227,13 @@ export const pageCheckStateSchema = z.strictObject({
   checked: z.boolean(),
   updatedAt: timestamp,
 });
+export const pageAnnotationStatusSchema = z.enum(["open", "submitted", "resolved"]);
 export const pageAnnotationSchema = z.strictObject({
   id,
   pageId: id,
   blockId: id,
   body: nonblankText.refine((text) => !text.includes("\0")),
+  status: pageAnnotationStatusSchema,
   createdAt: timestamp,
   updatedAt: timestamp,
 });
@@ -250,6 +252,26 @@ export const scheduleSchema = z.strictObject({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
+
+export const pageBlockMutationSchema = z.discriminatedUnion("operation", [
+  z.strictObject({
+    operation: z.literal("replace_block"),
+    expectedVersion: version,
+    blockId: id,
+    text: z.string(),
+  }),
+  z.strictObject({
+    operation: z.literal("insert_block"),
+    expectedVersion: version,
+    afterBlockId: id.nullable(),
+    text: z.string(),
+  }),
+  z.strictObject({
+    operation: z.literal("delete_block"),
+    expectedVersion: version,
+    blockId: id,
+  }),
+]);
 
 export const pageChangeSchema = z.discriminatedUnion("operation", [
   // Storage assigns stable page and block IDs when the creating Run completes.
@@ -414,6 +436,44 @@ export const deskResolveAttentionResponseSchema = z.strictObject({
 
 export const deskWorkerActionResponseSchema = z.strictObject({
   workerSession: workerSessionSchema,
+});
+
+export const deskPageDetailSchema = topicPageSchema.extend({
+  checkStates: z.array(pageCheckStateSchema),
+  annotations: z.array(pageAnnotationSchema),
+  lastChangedBlockIds: z.array(id),
+  lastChangeSummary: z.string(),
+});
+
+export const deskSetPageCheckStateBodySchema = z.strictObject({
+  checked: z.boolean(),
+});
+
+export const deskCreatePageAnnotationBodySchema = z.strictObject({
+  blockId: id,
+  body: nonblankText.refine((text) => !text.includes("\0")),
+});
+
+export const deskSubmitPageAnnotationsBodySchema = z.strictObject({
+  submissionId: id,
+});
+
+export const deskSubmitPageAnnotationsResponseSchema = z.strictObject({
+  submittedAnnotationIds: z.array(id),
+  userMessage: userMessageSchema,
+  assistantMessage: botMessageSchema.nullable(),
+  attentionItem: attentionItemSchema.nullable(),
+  blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
+});
+
+export const deskApplyPageChangeBodySchema = z.strictObject({
+  workerSessionId: id,
+  change: pageBlockMutationSchema,
+  changeSummary: z
+    .string()
+    .max(160)
+    .refine((text) => !text.includes("\0"))
+    .optional(),
 });
 
 export const deskUpdateReasonSchema = z.enum([
@@ -737,9 +797,87 @@ export const httpEndpoints = {
       body: null,
     },
     json: {
-      200: topicPageSchema,
+      200: deskPageDetailSchema,
       ...commonErrors,
       404: apiError("page_not_found"),
+    },
+  },
+  deskSetPageCheckState: {
+    method: "PUT",
+    path: "/api/v1/desk/pages/:pageId/checkstates/:blockId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id, blockId: id }),
+      body: deskSetPageCheckStateBodySchema,
+    },
+    json: {
+      200: pageCheckStateSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found", "unknown_block"),
+    },
+  },
+  deskCreatePageAnnotation: {
+    method: "POST",
+    path: "/api/v1/desk/pages/:pageId/annotations",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: deskCreatePageAnnotationBodySchema,
+    },
+    json: {
+      201: pageAnnotationSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found", "unknown_block"),
+    },
+  },
+  deskDeletePageAnnotation: {
+    method: "DELETE",
+    path: "/api/v1/desk/pages/:pageId/annotations/:annotationId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id, annotationId: id }),
+      body: null,
+    },
+    json: {
+      200: z.strictObject({ id }),
+      ...commonErrors,
+      404: apiError("page_not_found", "annotation_not_found"),
+    },
+  },
+  deskSubmitPageAnnotations: {
+    method: "POST",
+    path: "/api/v1/desk/pages/:pageId/annotations/submit",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: deskSubmitPageAnnotationsBodySchema,
+    },
+    json: {
+      200: deskSubmitPageAnnotationsResponseSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found"),
+      409: apiError(
+        "no_open_annotations",
+        "thread_busy",
+        "worker_human_taken_over",
+        "submission_conflict",
+      ),
+    },
+  },
+  deskApplyPageChange: {
+    method: "POST",
+    path: "/api/v1/desk/pages/:pageId/changes",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: deskApplyPageChangeBodySchema,
+    },
+    json: {
+      200: deskPageDetailSchema,
+      ...mutationErrors,
+      403: apiError("secretary_forbidden", "cross_topic_denied", "capability_not_mounted"),
+      404: apiError("page_not_found", "worker_not_found", "unknown_block"),
+      409: apiError("stale_version", "cannot_delete_last_block"),
     },
   },
   deskEvents: {
@@ -786,6 +924,7 @@ export type RunFailure = z.infer<typeof runFailureSchema>;
 export type PageBlock = z.infer<typeof pageBlockSchema>;
 export type Page = z.infer<typeof pageSchema>;
 export type TopicPage = z.infer<typeof topicPageSchema>;
+export type PageBlockMutation = z.infer<typeof pageBlockMutationSchema>;
 export type PageChange = z.infer<typeof pageChangeSchema>;
 export type PageWriteResult = z.infer<typeof pageWriteResultSchema>;
 export type MemoryWriteResult = z.infer<typeof memoryWriteResultSchema>;
@@ -806,6 +945,7 @@ export type WorkerSession = z.infer<typeof workerSessionSchema>;
 export type SecretarySession = z.infer<typeof secretarySessionSchema>;
 export type AttentionItem = z.infer<typeof attentionItemSchema>;
 export type PageCheckState = z.infer<typeof pageCheckStateSchema>;
+export type PageAnnotationStatus = z.infer<typeof pageAnnotationStatusSchema>;
 export type PageAnnotation = z.infer<typeof pageAnnotationSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;
 export type Workspace = z.infer<typeof workspaceSchema>;
@@ -831,6 +971,14 @@ export type DeskResolveAttentionDecision = z.infer<typeof deskResolveAttentionDe
 export type DeskResolveAttentionBody = z.infer<typeof deskResolveAttentionBodySchema>;
 export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
 export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
+export type DeskPageDetail = z.infer<typeof deskPageDetailSchema>;
+export type DeskSetPageCheckStateBody = z.infer<typeof deskSetPageCheckStateBodySchema>;
+export type DeskCreatePageAnnotationBody = z.infer<typeof deskCreatePageAnnotationBodySchema>;
+export type DeskSubmitPageAnnotationsBody = z.infer<typeof deskSubmitPageAnnotationsBodySchema>;
+export type DeskSubmitPageAnnotationsResponse = z.infer<
+  typeof deskSubmitPageAnnotationsResponseSchema
+>;
+export type DeskApplyPageChangeBody = z.infer<typeof deskApplyPageChangeBodySchema>;
 export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
 export type DeskSseEvent = {

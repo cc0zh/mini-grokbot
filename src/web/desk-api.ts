@@ -1,5 +1,7 @@
 import {
   type CreateTopicBody,
+  type DeskApplyPageChangeBody,
+  type DeskCreatePageAnnotationBody,
   type DeskResolveAttentionDecision,
   type DeskSendMessageBody,
   type DeskSseEvent,
@@ -19,6 +21,11 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskHandBackWorker,
     deskStopWorker,
     deskGetPage,
+    deskSetPageCheckState,
+    deskCreatePageAnnotation,
+    deskDeletePageAnnotation,
+    deskSubmitPageAnnotations,
+    deskApplyPageChange,
     deskEvents,
   } = httpEndpoints;
 
@@ -129,6 +136,64 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskGetPage.json,
       );
       return deskGetPage.json[200].parse(data);
+    },
+
+    async setPageCheckState(pageId: string, blockId: string, checked: boolean) {
+      const validBody = deskSetPageCheckState.request.body.parse({ checked });
+      const data = await call(
+        deskSetPageCheckState.method,
+        deskSetPageCheckState.path
+          .replace(":pageId", encodeURIComponent(pageId))
+          .replace(":blockId", encodeURIComponent(blockId)),
+        validBody,
+        deskSetPageCheckState.json,
+      );
+      return deskSetPageCheckState.json[200].parse(data);
+    },
+
+    async createPageAnnotation(pageId: string, body: DeskCreatePageAnnotationBody) {
+      const validBody = deskCreatePageAnnotation.request.body.parse(body);
+      const data = await call(
+        deskCreatePageAnnotation.method,
+        deskCreatePageAnnotation.path.replace(":pageId", encodeURIComponent(pageId)),
+        validBody,
+        deskCreatePageAnnotation.json,
+      );
+      return deskCreatePageAnnotation.json[201].parse(data);
+    },
+
+    async deletePageAnnotation(pageId: string, annotationId: string) {
+      const data = await call(
+        deskDeletePageAnnotation.method,
+        deskDeletePageAnnotation.path
+          .replace(":pageId", encodeURIComponent(pageId))
+          .replace(":annotationId", encodeURIComponent(annotationId)),
+        undefined,
+        deskDeletePageAnnotation.json,
+      );
+      return deskDeletePageAnnotation.json[200].parse(data);
+    },
+
+    async submitPageAnnotations(pageId: string, submissionId: string) {
+      const validBody = deskSubmitPageAnnotations.request.body.parse({ submissionId });
+      const data = await call(
+        deskSubmitPageAnnotations.method,
+        deskSubmitPageAnnotations.path.replace(":pageId", encodeURIComponent(pageId)),
+        validBody,
+        deskSubmitPageAnnotations.json,
+      );
+      return deskSubmitPageAnnotations.json[200].parse(data);
+    },
+
+    async applyPageChange(pageId: string, body: DeskApplyPageChangeBody) {
+      const validBody = deskApplyPageChange.request.body.parse(body);
+      const data = await call(
+        deskApplyPageChange.method,
+        deskApplyPageChange.path.replace(":pageId", encodeURIComponent(pageId)),
+        validBody,
+        deskApplyPageChange.json,
+      );
+      return deskApplyPageChange.json[200].parse(data);
     },
 
     async *subscribeDeskEvents(

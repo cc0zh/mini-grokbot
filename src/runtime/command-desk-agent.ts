@@ -120,7 +120,8 @@ function buildSynthesizedBlocks(input: {
     highlights
       ? `联网调研要点（${input.fetchTitle ?? "公开资料"}）\n${highlights}`
       : "执行摘要\n已完成主题内资料梳理与要点归纳。",
-    "下一步建议\n1. 在全宽阅读视图核对上述结论与行动项\n2. 如需调整执行方向，可随时点进本 Worker 旁路接管补充指令",
+    `- [ ] 核对「${input.topic.title}」核心结论与关键指标`,
+    "- [ ] 在全宽阅读视图验证清单项或补充块级批注后交回修订",
   ];
   return blocks;
 }
@@ -219,7 +220,21 @@ export function createDeskAgentRunner({
       const trackedTools = bindSecretaryTools({
         ...input.tools,
         dispatchWorker: (args) => {
-          const res = input.tools.dispatchWorker(args);
+          const rev = input.revisionContext;
+          const res = input.tools.dispatchWorker({
+            ...args,
+            ...(rev
+              ? {
+                  pageId: rev.pageId,
+                  extraPayload: {
+                    kind: "page_revision",
+                    pageId: rev.pageId,
+                    annotationIds: rev.annotations.map((ann) => ann.annotationId),
+                    annotations: rev.annotations,
+                  },
+                }
+              : {}),
+          });
           dispatchedTopicId = args.topicId;
           if (res.accepted) {
             workerSessionId = res.workerSessionId;
@@ -254,8 +269,30 @@ export function createDeskAgentRunner({
         const scripted = createModels();
         scripted.setProvider(faux.provider);
 
-        const forbiddenTargets = detectForbiddenSecretaryTargets(input.inputText);
-        if (forbiddenTargets.length > 0) {
+        const forbiddenTargets = input.revisionContext
+          ? []
+          : detectForbiddenSecretaryTargets(input.inputText);
+        if (input.revisionContext) {
+          const rev = input.revisionContext;
+          const targetTopic = pickTargetTopic(
+            input.inputText,
+            input.topics,
+            input.preferredTopicId,
+          );
+          if (!targetTopic) {
+            faux.setResponses([fauxAssistantMessage("未找到关联主题，无法派发修订。 ")]);
+          } else {
+            faux.setResponses([
+              fauxAssistantMessage(
+                fauxToolCall("dispatch_worker", {
+                  topicId: targetTopic.id,
+                  task: input.inputText,
+                  workerSessionId: rev.workerSessionId,
+                }),
+              ),
+            ]);
+          }
+        } else if (forbiddenTargets.length > 0) {
           for (const target of forbiddenTargets) {
             const dec = secretaryGate.evaluate(target, toolRisk(target), {
               query: input.inputText,
@@ -354,9 +391,12 @@ export function createDeskAgentRunner({
               ),
             ]);
           } else if (dispatchResultCode === "approval_required") {
+            const revCount = input.revisionContext?.annotations.length ?? 0;
             faux.appendResponses([
               fauxAssistantMessage(
-                `已为${label}生成派活确认卡，请在下方点击「同意派发」后由后台 Worker 静默执行。`,
+                revCount > 0
+                  ? `已汇总 ${revCount} 条批注并生成派活确认卡，请点击「同意派发」由${label} Worker 原地块级修订（保留全部勾选状态）。`
+                  : `已为${label}生成派活确认卡，请在下方点击「同意派发」后由后台 Worker 静默执行。`,
               ),
             ]);
           } else {
@@ -465,7 +505,9 @@ export function createDeskAgentRunner({
         "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问。",
         input.isHumanTakeover
           ? "当前由用户直接旁路对话接管中：直接回应用户需求；如用户要求补充 Page，使用 write_page 原地修订或新增块。"
-          : "这是秘书派发的后台任务：优先读取本主题记忆，再联网调研（若已挂载），最后创建或原地更新主题活 Page，并给出简洁总结。",
+          : input.revisionContext
+            ? "这是经秘书转派的活 Page 批注修订任务：必须先调用 read_page，再对目标 block_id 调用 write_page(replace_block/insert_block) 原地修订，严禁重写整页、保留全部勾选状态。"
+            : "这是秘书派发的后台任务：优先读取本主题记忆，再联网调研（若已挂载），最后创建或原地更新主题活 Page，并给出简洁总结。",
       ].join("\n");
 
       const delayMs = input.isHumanTakeover
@@ -523,6 +565,15 @@ export function createDeskAgentRunner({
               ),
             ]);
           }
+        } else if (input.revisionContext && hasPage) {
+          faux.setResponses([
+            fauxAssistantMessage(
+              fauxToolCall("read_page", {
+                topicId: input.topic.id,
+                pageId: input.revisionContext.pageId,
+              }),
+            ),
+          ]);
         } else if (hasMemory) {
           faux.setResponses([
             fauxAssistantMessage(
@@ -584,9 +635,65 @@ export function createDeskAgentRunner({
       });
 
       const mounted = new Set(capabilityRegistry.resolveTopicPacks(input.topic.id));
+      let pendingRevisionWrites = 0;
+      let totalRevisionWrites = 0;
       const unsubscribe = agent.subscribe((event) => {
         if (event.type === "tool_execution_end" && faux && !input.isHumanTakeover) {
-          if (event.toolName === "read_topic_memory") {
+          if (event.toolName === "read_page" && input.revisionContext) {
+            const page = currentPage;
+            if (!page) {
+              faux.appendResponses([fauxAssistantMessage("未找到待修订的 Page。")]);
+              return;
+            }
+            const grouped = new Map<string, string[]>();
+            for (const item of input.revisionContext.annotations) {
+              const list = grouped.get(item.blockId) ?? [];
+              list.push(item.body.trim());
+              grouped.set(item.blockId, list);
+            }
+            const toolMessages = [];
+            for (const [blockId, notes] of grouped.entries()) {
+              const block = page.blocks.find((b) => b.id === blockId);
+              if (!block) continue;
+              const combined = notes.join("；");
+              const checklistMatch = /^((?:-\s*\[[ xX]\]|\[[ xX]\]|☐|☑)\s*)(.*)$/s.exec(block.text);
+              const revisedText = checklistMatch
+                ? `${checklistMatch[1]}${checklistMatch[2]}（已按批注修订：${combined}）`
+                : `${block.text}\n【按批注修订】${combined}`;
+              toolMessages.push(
+                fauxAssistantMessage(
+                  fauxToolCall("write_page", {
+                    topicId: input.topic.id,
+                    pageId: page.id,
+                    change: {
+                      operation: "replace_block",
+                      expectedVersion: page.version,
+                      blockId,
+                      text: revisedText,
+                    },
+                  }),
+                ),
+              );
+            }
+            if (toolMessages.length === 0) {
+              faux.appendResponses([
+                fauxAssistantMessage("未匹配到可修订的目标区块，已保留原 Page。"),
+              ]);
+              return;
+            }
+            pendingRevisionWrites = toolMessages.length;
+            totalRevisionWrites = toolMessages.length;
+            faux.appendResponses(toolMessages);
+          } else if (event.toolName === "write_page" && input.revisionContext) {
+            pendingRevisionWrites -= 1;
+            if (pendingRevisionWrites === 0 && currentPage) {
+              faux.appendResponses([
+                fauxAssistantMessage(
+                  `已按 ${input.revisionContext.annotations.length} 条批注原地修订 ${totalRevisionWrites} 个区块（v${currentPage.version + 1}），全部既有勾选状态已完整保留。`,
+                ),
+              ]);
+            }
+          } else if (event.toolName === "read_topic_memory") {
             if (mounted.has("web_search_fetch")) {
               faux.appendResponses([
                 fauxAssistantMessage(

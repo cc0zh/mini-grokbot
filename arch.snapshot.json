@@ -26,7 +26,7 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 11,
+  "schemaVersion": 12,
   "tables": [
     "attention_items",
     "bot_memories",
@@ -59,6 +59,7 @@
   ],
   "endpoints": [
     "DELETE /api/v1/bots/:botId (deleteBot)",
+    "DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)",
     "GET /api/v1/bots/:botId/memory (getBotMemory)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
@@ -71,6 +72,9 @@
     "PATCH /api/v1/groups/:groupId (updateGroup)",
     "POST /api/v1/bots (createBot)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
+    "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
+    "POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)",
+    "POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)",
     "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
     "POST /api/v1/desk/topics (createTopic)",
     "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
@@ -79,7 +83,8 @@
     "POST /api/v1/threads/:threadId/runs (submitRun)",
     "POST /api/v1/threads/:threadId/runs/:runId/cancel (cancelRun)",
     "POST /api/v1/threads/:threadId/runs/:runId/steer (steerRun)",
-    "PUT /api/v1/bots/:botId/memory (updateBotMemory)"
+    "PUT /api/v1/bots/:botId/memory (updateBotMemory)",
+    "PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)"
   ],
   "sseEvents": [
     "message.committed",
@@ -137,6 +142,11 @@
       "missing_mention",
       "unknown_mention",
       "multiple_mentions"
+    ],
+    "pageAnnotationStatusSchema": [
+      "open",
+      "submitted",
+      "resolved"
     ],
     "runFailureSchema": [
       "timeout",

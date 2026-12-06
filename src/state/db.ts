@@ -8,6 +8,7 @@ import {
   MAX_BOT_MEMORY_BYTES,
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
+  pageAnnotationStatusSchema,
   runFailureSchema,
   runStatusSchema,
   type SseEventName,
@@ -29,6 +30,7 @@ const attentionItemTypes = sqlEnum(attentionItemTypeSchema.options);
 const attentionItemStatuses = sqlEnum(attentionItemStatusSchema.options);
 const scheduleKinds = sqlEnum(scheduleKindSchema.options);
 const scheduleStatuses = sqlEnum(scheduleStatusSchema.options);
+const pageAnnotationStatuses = sqlEnum(pageAnnotationStatusSchema.options);
 export const PERSISTED_SSE_EVENT_NAMES = [
   "run.accepted",
   "run.bot_started",
@@ -39,7 +41,7 @@ export const PERSISTED_SSE_EVENT_NAMES = [
 ] as const satisfies readonly SseEventName[];
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 11;
+const schemaVersion = 12;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 const defaultCapabilityPacksJson = JSON.stringify(V1_CAPABILITY_PACK_IDS);
 
@@ -87,6 +89,8 @@ const pagesDefinition = `(
     version INTEGER NOT NULL CHECK (version >= 1),
     updated_at TEXT NOT NULL,
     updated_by_run_id TEXT NOT NULL,
+    last_changed_block_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_changed_block_ids) = 'array'),
+    last_change_summary TEXT NOT NULL DEFAULT '' CHECK (instr(last_change_summary, char(0)) = 0),
     FOREIGN KEY (thread_id, updated_by_run_id) REFERENCES runs(thread_id, id)
   ) STRICT`;
 
@@ -269,6 +273,7 @@ const schema = `
     page_id TEXT NOT NULL REFERENCES pages(id),
     block_id TEXT NOT NULL,
     body TEXT NOT NULL CHECK (length(trim(body)) > 0 AND instr(body, char(0)) = 0),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageAnnotationStatuses})),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
@@ -375,6 +380,7 @@ export function openDatabase(path: string): DatabaseSync {
       `);
     } else if (
       version !== 10 &&
+      version !== 11 &&
       version !== schemaVersion &&
       (version !== 0 ||
         db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get())
@@ -411,10 +417,16 @@ export function openDatabase(path: string): DatabaseSync {
       `);
       stripLegacyHandoffTool(db);
       backfillPresetAllowedTools(db);
+    } else if (version === 11) {
+      db.exec(`
+        ALTER TABLE pages ADD COLUMN last_changed_block_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_changed_block_ids) = 'array');
+        ALTER TABLE pages ADD COLUMN last_change_summary TEXT NOT NULL DEFAULT '' CHECK (instr(last_change_summary, char(0)) = 0);
+        ALTER TABLE page_annotations ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageAnnotationStatuses}));
+      `);
     }
 
     db.exec(schema); // Also creates/recreates indexes and triggers dropped by swaps.
-    if (isMigratingFromLegacy && db.prepare("PRAGMA foreign_key_check").get()) {
+    if ((isMigratingFromLegacy || version === 11) && db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);
