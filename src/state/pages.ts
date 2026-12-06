@@ -706,6 +706,35 @@ export function commitPageBatch(
       }
       changedIds.add(insertedId);
     } else {
+      const meta = blockMetaMap.get(change.blockId);
+      const expectedBv = input.expectedBlockVersions?.[change.blockId];
+      const versionCollided = expectedBv !== undefined && meta && meta.blockVersion !== expectedBv;
+      const userOwnedUnannotated =
+        meta?.lastEditedBy === "user" && !input.explicitBlockIds?.has(change.blockId);
+      const isProtected = Boolean(meta?.locked || versionCollided || userOwnedUnannotated);
+
+      if (isProtected && meta) {
+        const suggestionReason = meta.locked
+          ? "该区块已锁定，Coworker 提议删除，已转为建议供你确认"
+          : versionCollided
+            ? "检测到你刚编辑过此区块，已拦截 Coworker 删除并转为建议"
+            : "该区块由你亲手编辑，已拦截 Coworker 删除并转为建议供你确认";
+        db.prepare(
+          `INSERT INTO page_block_suggestions (id, page_id, block_id, proposed_text, reason, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
+        ).run(
+          randomUUID(),
+          input.pageId,
+          change.blockId,
+          encodeText(""),
+          encodeText(suggestionReason),
+          ts,
+          ts,
+        );
+        suggestedIds.add(change.blockId);
+        continue;
+      }
+
       const targetIndex = existing.findIndex((block) => block.id === change.blockId);
       const deletedPos = existing[targetIndex]?.position ?? targetIndex;
       db.prepare("DELETE FROM page_blocks WHERE page_id = ? AND id = ?").run(
@@ -810,7 +839,8 @@ export function editPageBlockByUser(
   if (!page) return { ok: false, code: "page_not_found" };
   const block = db
     .prepare(
-      "SELECT text, block_version AS blockVersion, locked FROM page_blocks WHERE page_id = ? AND id = ?",
+      `SELECT position, text, block_version AS blockVersion, last_edited_by AS lastEditedBy, locked
+       FROM page_blocks WHERE page_id = ? AND id = ?`,
     )
     .get(input.pageId, input.blockId);
   if (!block) return { ok: false, code: "unknown_block" };
@@ -827,12 +857,21 @@ export function editPageBlockByUser(
   const nextLocked =
     input.locked !== undefined ? (input.locked ? 1 : 0) : Number(block.locked ?? 0);
   const textChanged = input.text !== undefined && nextText !== prevText;
+  const nextEditedBy = textChanged ? "user" : String(block.lastEditedBy ?? "coworker");
+  const nextBlockVersion = textChanged ? currentBlockVersion + 1 : currentBlockVersion;
 
   db.prepare(
     `UPDATE page_blocks
-     SET text = ?, block_version = block_version + 1, last_edited_by = 'user', locked = ?
+     SET text = ?, block_version = ?, last_edited_by = ?, locked = ?
      WHERE page_id = ? AND id = ?`,
-  ).run(encodeText(nextText), nextLocked, input.pageId, input.blockId);
+  ).run(
+    encodeText(nextText),
+    nextBlockVersion,
+    nextEditedBy,
+    nextLocked,
+    input.pageId,
+    input.blockId,
+  );
 
   if (textChanged) {
     recordBlockRevision(db, {
@@ -847,10 +886,17 @@ export function editPageBlockByUser(
     });
   }
 
-  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
-    ts,
-    input.pageId,
-  );
+  if (textChanged && Number(block.position) === 0) {
+    const derivedTitle = derivePageTitle([nextText]);
+    db.prepare(
+      "UPDATE pages SET title = ?, version = version + 1, updated_at = ? WHERE id = ?",
+    ).run(encodeText(derivedTitle), ts, input.pageId);
+  } else {
+    db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+      ts,
+      input.pageId,
+    );
+  }
   const detail = readPageDetail(db, input.pageId);
   if (!detail) return { ok: false, code: "page_not_found" };
   return { ok: true, page: detail };
@@ -1047,25 +1093,29 @@ export function resolvePageBlockSuggestion(
     if (block) {
       const prevText = String(decodeText(block.text));
       const proposedText = String(decodeText(suggestion.proposedText));
-      db.prepare(
-        `UPDATE page_blocks
-         SET text = ?, block_version = block_version + 1, last_edited_by = 'user'
-         WHERE page_id = ? AND id = ?`,
-      ).run(encodeText(proposedText), input.pageId, blockId);
-      recordBlockRevision(db, {
-        pageId: input.pageId,
-        blockId,
-        prevText,
-        nextText: proposedText,
-        editedBy: "user",
-        reason: "采纳 Coworker 修订建议",
-        runId: null,
-        now: ts,
-      });
-      db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
-        ts,
-        input.pageId,
-      );
+      if (proposedText === "") {
+        deletePageBlockByUser(db, { pageId: input.pageId, blockId, now: ts });
+      } else {
+        db.prepare(
+          `UPDATE page_blocks
+           SET text = ?, block_version = block_version + 1, last_edited_by = 'user'
+           WHERE page_id = ? AND id = ?`,
+        ).run(encodeText(proposedText), input.pageId, blockId);
+        recordBlockRevision(db, {
+          pageId: input.pageId,
+          blockId,
+          prevText,
+          nextText: proposedText,
+          editedBy: "user",
+          reason: "采纳 Coworker 修订建议",
+          runId: null,
+          now: ts,
+        });
+        db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+          ts,
+          input.pageId,
+        );
+      }
     }
   }
 

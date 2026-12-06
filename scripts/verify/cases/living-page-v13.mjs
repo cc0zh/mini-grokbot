@@ -181,6 +181,58 @@ export default async function verifyLivingPageV13() {
       assert.equal(batch.ok, true, "non-colliding block merges even when page.version advanced");
       assert.deepEqual(batch.changedBlockIds, [blockB.id]);
       assert.deepEqual(batch.suggestedBlockIds, []);
+
+      // 7. Review fixes verification:
+      // 7a. Toggling lock/unlock on a coworker block preserves lastEditedBy = "coworker"
+      const lockedB = await api(
+        service.app,
+        "PATCH",
+        `/api/v1/desk/pages/${pageId}/blocks/${blockB.id}`,
+        { locked: true },
+      );
+      assert.equal(lockedB.status, 200);
+      assert.equal(lockedB.json.blocks.find((b) => b.id === blockB.id).locked, true);
+      assert.equal(lockedB.json.blocks.find((b) => b.id === blockB.id).lastEditedBy, "coworker");
+
+      // 7b. Coworker delete_block on a locked block is intercepted -> turned into suggestion, NOT deleted
+      const delLocked = commitPageBatch(rawDb, {
+        pageId,
+        expectedVersion: lockedB.json.version,
+        changes: [
+          {
+            operation: "delete_block",
+            expectedVersion: lockedB.json.version,
+            blockId: blockB.id,
+          },
+        ],
+      });
+      assert.equal(delLocked.ok, true);
+      assert.deepEqual(delLocked.suggestedBlockIds, [blockB.id]);
+      assert(
+        delLocked.page.blocks.some((b) => b.id === blockB.id),
+        "locked block must survive coworker delete_block",
+      );
+
+      // Unlocking blockB still keeps lastEditedBy = "coworker"
+      const unlockedB = await api(
+        service.app,
+        "PATCH",
+        `/api/v1/desk/pages/${pageId}/blocks/${blockB.id}`,
+        { locked: false },
+      );
+      assert.equal(unlockedB.status, 200);
+      assert.equal(unlockedB.json.blocks.find((b) => b.id === blockB.id).lastEditedBy, "coworker");
+
+      // 7c. Editing block 0 updates pages.title in sync
+      const block0 = unlockedB.json.blocks[0];
+      const renamed = await api(
+        service.app,
+        "PATCH",
+        `/api/v1/desk/pages/${pageId}/blocks/${block0.id}`,
+        { text: "# 架构演进总览（修订版）" },
+      );
+      assert.equal(renamed.status, 200);
+      assert.equal(renamed.json.title, "架构演进总览（修订版）");
     } finally {
       rawDb.close();
     }
