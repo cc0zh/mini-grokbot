@@ -73,7 +73,7 @@ export function createService({
       desk.store.getTopicCapabilityPackIds(topicId),
     );
     const deskRunner = createDeskAgentRunner({ env, capabilityRegistry });
-    desk = new DeskCoordinator(db, deskRunner);
+    desk = new DeskCoordinator(db, deskRunner, env);
   } catch (error) {
     db.close();
     throw error;
@@ -351,7 +351,11 @@ export function createService({
         400,
       );
     }
-    const res = desk.resolveAttentionItem(params.data.attentionId, body.data.decision);
+    const res = desk.resolveAttentionItem(
+      params.data.attentionId,
+      body.data.decision,
+      body.data.note,
+    );
     if (res.status === 200) return c.json(deskResolveAttention.json[200].parse(res.data), 200);
     return c.json(
       deskResolveAttention.json[res.status].parse({ error: { code: res.code } }),

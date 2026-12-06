@@ -55,8 +55,15 @@ export const workerToolIdSchema = z.enum([
   "read_topic_memory",
   "web_search",
   "web_fetch",
+  "request_user_decision",
 ]);
-export const workerReceiptStatusSchema = z.enum(["done", "waiting_user", "stalled", "error"]);
+export const workerReceiptStatusSchema = z.enum([
+  "done",
+  "waiting_user",
+  "stalled",
+  "error",
+  "interrupted",
+]);
 export const SECRETARY_TOOL_IDS = secretaryToolIdSchema.options;
 export const SECRETARY_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_IDS);
 export const WORKER_TOOL_IDS = workerToolIdSchema.options;
@@ -427,6 +434,7 @@ export const deskResolveAttentionDecisionSchema = z.enum([
 
 export const deskResolveAttentionBodySchema = z.strictObject({
   decision: deskResolveAttentionDecisionSchema,
+  note: z.string().trim().max(500).optional(),
 });
 
 export const deskResolveAttentionResponseSchema = z.strictObject({

@@ -32,11 +32,14 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 - 普通派活默认直派（requiresApproval: false）；仅在用户明确要求确认或高风险/不可逆变更时才设 requiresApproval: true。
 
 ## 4. 回传结果分诊口吻
-- 收到 <desk-updates> 后台回传轮次时，只用 2–3 句人话向用户汇报/分诊并给出活 Page 入口或建议，严禁在回传轮次擅自调用 dispatch_worker 触发二次重派。
-- worker_done：用 2–3 句简洁人话总结关键结论，并附对应活 Page 入口提示；
-- worker_error：简明交代阻塞原因，并建议重试或由用户旁路接管处理；
-- worker_handback：确认旁路接管内容已同步回控制面，概括交接结论并给出下一步推进建议；
-- dispatch_canceled：仅静默记入上下文，不要主动打扰或刷屏。
+- 收到 <desk-updates> 后台回传轮次时，根据不同终态用 2–3 句人话向用户分诊：
+  - worker_done：总结关键结论并附对应活 Page 入口提示；严禁再次派发（禁止调用 dispatch_worker）。
+  - worker_waiting_user：简明列出 Worker 卡点与可选方案，提醒用户到右栏「待拍板审批」卡片直接拍板或点进 Worker 接管；严禁擅自替用户拍板重派。
+  - worker_stalled：2 句人话交代看门狗超时或停滞原因，并建议重新派发或旁路接管。
+  - worker_error：仅当回传带 retryBudget="1" 且判断为可恢复的临时异常时，可自行收窄范围调用 dispatch_worker 优雅自动重试 1 次并简短告知用户；若判断需人工介入或 retryBudget="0"，直接用 2 句人话说明失败原因并建议重派或接管。
+  - worker_interrupted：明确告知哪项任务因服务重启已中断收口，询问是否需要重派；严禁擅自重派。
+  - worker_handback：确认旁路接管内容已同步回控制面，概括交接结论并给出下一步推进建议。
+  - dispatch_canceled：仅静默记入上下文，不要主动打扰或刷屏。
 
 ## 5. 防噪原则
 - 非里程碑动态绝不刷屏、绝不重复播报。
@@ -93,6 +96,15 @@ function summarizeSingleUpdate(u: DeskQueuedUpdate): string {
       ? `主题「${u.topicTitle}」已完成（v${u.pageVersion}）`
       : `主题「${u.topicTitle}」已完成`;
   }
+  if (u.kind === "worker_waiting_user") {
+    return `主题「${u.topicTitle}」等待用户拍板`;
+  }
+  if (u.kind === "worker_stalled") {
+    return `主题「${u.topicTitle}」执行超时已停滞`;
+  }
+  if (u.kind === "worker_interrupted") {
+    return `主题「${u.topicTitle}」因服务重启中断收口`;
+  }
   if (u.kind === "worker_handback") {
     return `「${u.topicTitle}」已从旁路交回秘书`;
   }
@@ -111,11 +123,17 @@ export function formatDeskUpdatesEnvelope(updates: readonly DeskQueuedUpdate[]):
     const source =
       u.kind === "worker_handback"
         ? "worker_handback"
-        : u.kind === "worker_error"
-          ? "worker_error"
-          : u.kind === "dispatch_canceled"
-            ? "dispatch_canceled"
-            : "worker_receipt";
+        : u.kind === "worker_waiting_user"
+          ? "worker_waiting_user"
+          : u.kind === "worker_stalled"
+            ? "worker_stalled"
+            : u.kind === "worker_interrupted"
+              ? "worker_interrupted"
+              : u.kind === "worker_error"
+                ? "worker_error"
+                : u.kind === "dispatch_canceled"
+                  ? "dispatch_canceled"
+                  : "worker_receipt";
     const attrs = [
       `kind="${escapeXmlAttr(u.kind)}"`,
       `topicId="${escapeXmlAttr(u.topicId)}"`,
@@ -124,8 +142,15 @@ export function formatDeskUpdatesEnvelope(updates: readonly DeskQueuedUpdate[]):
       `pageId="${escapeXmlAttr(u.pageId ?? "")}"`,
       `pageTitle="${escapeXmlAttr(u.pageTitle ?? "")}"`,
       `pageVersion="${u.pageVersion !== null ? String(u.pageVersion) : ""}"`,
+      ...(u.blocker ? [`blocker="${escapeXmlAttr(u.blocker)}"`] : []),
+      ...(u.needsUserInput ? [`needsUserInput="${escapeXmlAttr(u.needsUserInput)}"`] : []),
+      ...(u.retryBudget !== undefined ? [`retryBudget="${String(u.retryBudget)}"`] : []),
     ].join(" ");
-    return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, u.summary)}\n  </update>`;
+    const bodyText =
+      u.kind === "worker_waiting_user" && u.needsUserInput
+        ? `${u.summary}\n待拍板问题：${u.needsUserInput}`
+        : u.summary;
+    return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyText)}\n  </update>`;
   });
   return [
     `<desk-updates count="${updates.length}" summary="${escapeXmlAttr(summary)}">`,

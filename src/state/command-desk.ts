@@ -571,6 +571,63 @@ export class CommandDeskStore {
       .run(ts, reason, threadId, runId);
   }
 
+  failAllRunningRuns(threadId: string, reason: RunFailure): number {
+    const ts = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE runs SET status = 'failed', active_bot_id = NULL, ended_at = ?, failure_code = ?
+         WHERE thread_id = ? AND status = 'running'`,
+      )
+      .run(ts, reason, threadId);
+    return Number(res.changes);
+  }
+
+  failOrphanSecretaryRuns(): number {
+    return this.failAllRunningRuns("secretary", "interrupted");
+  }
+
+  listOrphanRunningWorkers(): Array<{
+    worker: WorkerSession;
+    topicTitle: string;
+    activeRunIds: string[];
+    lastUserTask: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT t.*, tp.title AS topic_title
+         FROM threads t
+         LEFT JOIN topics tp ON tp.id = t.topic_id
+         WHERE t.session_kind = 'worker'
+           AND (
+             t.worker_state = 'running'
+             OR EXISTS (SELECT 1 FROM runs r WHERE r.thread_id = t.id AND r.status = 'running')
+           )
+         ORDER BY t.rowid`,
+      )
+      .all();
+    return rows.map((row) => {
+      const worker = workerFromRow(row);
+      const activeRunIds = this.db
+        .prepare("SELECT id FROM runs WHERE thread_id = ? AND status = 'running'")
+        .all(worker.id)
+        .map((r) => String(r.id));
+      const latestUser = this.db
+        .prepare(
+          "SELECT text FROM messages WHERE thread_id = ? AND bot_id IS NULL ORDER BY position DESC LIMIT 1",
+        )
+        .get(worker.id);
+      const decodedTitle = row.topic_title != null ? decodeText(row.topic_title) : null;
+      const decodedTask = latestUser?.text != null ? decodeText(latestUser.text) : null;
+      return {
+        worker,
+        topicTitle:
+          typeof decodedTitle === "string" && decodedTitle ? decodedTitle : worker.topicId,
+        activeRunIds,
+        lastUserTask: typeof decodedTask === "string" ? decodedTask : "",
+      };
+    });
+  }
+
   getAttentionItem(id: string): AttentionItem | null {
     const row = this.db.prepare("SELECT * FROM attention_items WHERE id = ?").get(id);
     return row ? attentionFromRow(row) : null;
@@ -653,6 +710,38 @@ export class CommandDeskStore {
       )
       .get(status, ts, ts, id);
     return row ? attentionFromRow(row) : null;
+  }
+
+  findOpenAttentionForWorker(
+    workerSessionId: string,
+    type: AttentionItemType,
+    blocker?: string,
+  ): AttentionItem | null {
+    const items = this.db
+      .prepare(
+        `SELECT * FROM attention_items
+         WHERE worker_session_id = ? AND type = ? AND status = 'open'
+         ORDER BY rowid DESC`,
+      )
+      .all(workerSessionId, type)
+      .map(attentionFromRow);
+    if (!blocker) return items[0] ?? null;
+    return items.find((item) => item.payload.blocker === blocker) ?? null;
+  }
+
+  resolveOpenAttentionForWorker(
+    workerSessionId: string,
+    type: AttentionItemType,
+    status: "resolved" | "dismissed",
+  ): number {
+    const ts = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE attention_items SET status = ?, updated_at = ?, resolved_at = ?
+         WHERE worker_session_id = ? AND type = ? AND status = 'open'`,
+      )
+      .run(status, ts, ts, workerSessionId, type);
+    return Number(res.changes);
   }
 
   createSchedule(input: {

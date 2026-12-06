@@ -24,6 +24,10 @@ export interface ToolContext {
   readTopicMemory?(topicId: string, query?: string): unknown;
   webSearch?(query: string): Promise<unknown> | unknown;
   webFetch?(url: string): Promise<unknown> | unknown;
+  requestUserDecision?(input: { question: string; options?: string[]; summary?: string }): {
+    accepted: boolean;
+    recorded: boolean;
+  };
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
@@ -76,6 +80,11 @@ const topicMemoryToolArgs = z.strictObject({
 });
 const webSearchToolArgs = z.strictObject({ query: z.string().min(1) });
 const webFetchToolArgs = z.strictObject({ url: z.string().min(1) });
+const requestUserDecisionArgs = z.strictObject({
+  question: z.string().trim().min(1).max(300),
+  options: z.array(z.string().trim().min(1).max(120)).max(4).optional(),
+  summary: z.string().trim().min(1).max(300).optional(),
+});
 const dispatchWorkerArgs = z.strictObject({
   topicId: z.string().min(1),
   brief: z.string().trim().min(1).optional(),
@@ -182,6 +191,41 @@ function normalizeWritePageArgs(raw: unknown): unknown {
   }
 
   return rec;
+}
+
+function normalizeRequestUserDecisionArgs(raw: unknown): unknown {
+  const decoded = typeof raw === "string" ? safeParseJson(raw) : raw;
+  if (!isPlainRecord(decoded)) return decoded;
+
+  const out: Record<string, unknown> = {};
+  const qCandidate =
+    typeof decoded.question === "string"
+      ? decoded.question
+      : typeof decoded.needs_user_input === "string"
+        ? decoded.needs_user_input
+        : typeof decoded.prompt === "string"
+          ? decoded.prompt
+          : undefined;
+  if (qCandidate !== undefined) {
+    out.question = qCandidate.trim().slice(0, 300);
+  }
+  if (typeof decoded.options === "string" && decoded.options.trim().length > 0) {
+    out.options = decoded.options
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 4)
+      .map((item) => item.slice(0, 120));
+  } else if (Array.isArray(decoded.options)) {
+    out.options = decoded.options
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .slice(0, 4)
+      .map((item) => item.trim().slice(0, 120));
+  }
+  if (typeof decoded.summary === "string" && decoded.summary.trim().length > 0) {
+    out.summary = decoded.summary.trim().slice(0, 300);
+  }
+  return out;
 }
 
 const TOOL_REGISTRY = Object.freeze({
@@ -469,6 +513,34 @@ const TOOL_REGISTRY = Object.freeze({
         content: [{ type: "text", text: JSON.stringify(result) }],
         details: result,
         isError: (result as { ok?: boolean }).ok === false,
+      };
+    },
+  } satisfies ToolDefinition),
+  request_user_decision: Object.freeze({
+    name: "request_user_decision",
+    label: "请求用户拍板",
+    risk: "control",
+    progressPhrase: "正在请求用户拍板",
+    description:
+      "当任务遇到明显歧义、互斥方案或需要用户拍板后才能写入活 Page 时，结构化上报卡点问题与 2–3 个可选方案，挂起任务等待用户拍板。",
+    parameters: z.toJSONSchema(requestUserDecisionArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args));
+    },
+    async execute(context: AnyToolContext, args: unknown) {
+      await context.beforeToolExecution?.("request_user_decision");
+      const parsed = requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args));
+      const result = context.requestUserDecision
+        ? context.requestUserDecision({
+            question: parsed.question,
+            ...(parsed.options ? { options: parsed.options } : {}),
+            ...(parsed.summary ? { summary: parsed.summary } : {}),
+          })
+        : { accepted: false, recorded: false };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        details: result,
+        isError: !result.accepted,
       };
     },
   } satisfies ToolDefinition),

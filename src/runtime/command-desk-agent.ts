@@ -62,18 +62,26 @@ function parseCallbackUpdates(xml: string): Array<{
   kind: string;
   topicId: string;
   topicTitle: string;
+  workerSessionId: string;
   pageId: string;
   pageTitle: string;
   pageVersion: string;
+  blocker: string;
+  needsUserInput: string;
+  retryBudget: string;
   summary: string;
 }> {
   const items: Array<{
     kind: string;
     topicId: string;
     topicTitle: string;
+    workerSessionId: string;
     pageId: string;
     pageTitle: string;
     pageVersion: string;
+    blocker: string;
+    needsUserInput: string;
+    retryBudget: string;
     summary: string;
   }> = [];
   const updateRe = /<update\s+([^>]*)>([\s\S]*?)<\/update>/g;
@@ -90,9 +98,13 @@ function parseCallbackUpdates(xml: string): Array<{
       kind: attr("kind"),
       topicId: attr("topicId"),
       topicTitle: attr("topicTitle"),
+      workerSessionId: attr("workerSessionId"),
       pageId: attr("pageId"),
       pageTitle: attr("pageTitle"),
       pageVersion: attr("pageVersion"),
+      blocker: attr("blocker"),
+      needsUserInput: attr("needsUserInput"),
+      retryBudget: attr("retryBudget"),
       summary,
     });
   }
@@ -133,6 +145,16 @@ function formatCallbackTriageReply(xml: string): string {
   }
   const sentences = updates.slice(0, 3).map((u) => {
     const cleanSummary = u.summary.replace(/[。！!;；]+$/u, "");
+    if (u.kind === "worker_waiting_user") {
+      const detail = u.needsUserInput || cleanSummary;
+      return `主题「${u.topicTitle}」需要你拍板决定：${detail}。\n请直接在右侧「待拍板审批」卡片选择方案并点击确认续跑，或点进该 Worker 旁路接管。`;
+    }
+    if (u.kind === "worker_stalled") {
+      return `主题「${u.topicTitle}」后台执行超时已自动中止：${cleanSummary}。\n建议在右侧异常卡片点击「重新派发」，或点进该 Worker 会话旁路接管排查。`;
+    }
+    if (u.kind === "worker_interrupted") {
+      return `主题「${u.topicTitle}」的任务因服务重启已中断并安全收口：${cleanSummary}。\n如需继续执行，请在右侧卡片点击「重新派发」或直接告诉我新的指示。`;
+    }
     if (u.kind === "worker_error") {
       return `主题「${u.topicTitle}」后台执行异常：${cleanSummary}。你可以让我重新派发，或点进该 Worker 旁路排查。`;
     }
@@ -385,7 +407,41 @@ export function createDeskAgentRunner({
             ? []
             : detectForbiddenSecretaryTargets(input.inputText);
         if (input.isCallbackTurn) {
-          faux.setResponses([fauxAssistantMessage(formatCallbackTriageReply(input.inputText))]);
+          const parsedUpdates = parseCallbackUpdates(input.inputText);
+          const recoverable = input.allowCallbackDispatch
+            ? parsedUpdates.find(
+                (u) =>
+                  u.kind === "worker_error" &&
+                  u.retryBudget === "1" &&
+                  (/TRANSIENT_/i.test(u.blocker) || /临时异常|限流|timeout/i.test(u.summary)),
+              )
+            : undefined;
+          if (recoverable) {
+            const targetTopic = pickTargetTopic(
+              recoverable.summary,
+              input.topics,
+              recoverable.topicId,
+            );
+            if (targetTopic) {
+              faux.setResponses([
+                fauxAssistantMessage(
+                  fauxToolCall("dispatch_worker", {
+                    topicId: targetTopic.id,
+                    brief: extractBrief(`自动重试：${targetTopic.title}任务`, 30),
+                    prompt: `【自动重试】上一轮因临时异常失败（${recoverable.summary}），请收窄查询范围后重新完成「${targetTopic.title}」任务并更新活 Page。`,
+                    requiresApproval: false,
+                    ...(recoverable.workerSessionId
+                      ? { workerSessionId: recoverable.workerSessionId }
+                      : {}),
+                  }),
+                ),
+              ]);
+            } else {
+              faux.setResponses([fauxAssistantMessage(formatCallbackTriageReply(input.inputText))]);
+            }
+          } else {
+            faux.setResponses([fauxAssistantMessage(formatCallbackTriageReply(input.inputText))]);
+          }
         } else if (input.revisionContext) {
           const rev = input.revisionContext;
           const targetTopic = pickTargetTopic(
@@ -539,9 +595,10 @@ export function createDeskAgentRunner({
         streamFn = (m, ctx, opts) => scripted.streamSimple(m, ctx, opts);
       }
 
-      const activeSecretaryTools = input.isCallbackTurn
-        ? gatedTools.filter((tool) => tool.name !== "dispatch_worker")
-        : gatedTools;
+      const activeSecretaryTools =
+        input.isCallbackTurn && !input.allowCallbackDispatch
+          ? gatedTools.filter((tool) => tool.name !== "dispatch_worker")
+          : gatedTools;
 
       const assembled = buildSecretaryUserPrompt({
         history: input.history,
@@ -649,6 +706,7 @@ export function createDeskAgentRunner({
       let currentPage = input.page;
       let pageCreatedOrUpdated = false;
       let pageNudgeCount = 0;
+      let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;
 
       const workerContext: ToolContext = {
         readTopicMemory: (targetTopicId, query) => {
@@ -679,6 +737,14 @@ export function createDeskAgentRunner({
           if (res.ok) latestFetchTitle = res.title;
           return res;
         },
+        requestUserDecision: (args) => {
+          decisionRequest = {
+            question: args.question,
+            options: args.options ?? [],
+            ...(args.summary ? { summary: args.summary } : {}),
+          };
+          return { accepted: true, recorded: true };
+        },
       };
 
       const gatedTools = wrapToolsWithGate(
@@ -707,6 +773,7 @@ export function createDeskAgentRunner({
                 input.page
                   ? `3) 本 Worker 已有活 Page（pageId=${input.page.id}, version=${input.page.version}），请先 read_page（或按当前 expectedVersion=${input.page.version}）调用 write_page(operation="insert_block" 或 "replace_block") 原地更新。`
                   : `3) 当前尚无活 Page，落页时请调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } })，清单项以 "- [ ] " 开头。`,
+                "4) 若遇明显歧义或互斥落页方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
               ].join("\n"),
       ].join("\n");
 
@@ -720,6 +787,21 @@ export function createDeskAgentRunner({
       let model: Model<Api>;
       let streamFn: StreamFn;
       let faux: ReturnType<typeof fauxProvider> | undefined;
+      const goalTargetText =
+        input.inputText.split(/\r?\n/).find((line) => line.startsWith("【执行目标】")) ??
+        input.inputText;
+      const isMockStall =
+        !liveModel &&
+        !input.isHumanTakeover &&
+        /(?:模拟卡死|WATCHDOG_STALL|长时间阻塞)/i.test(goalTargetText);
+      const isMockTransientError =
+        !liveModel &&
+        !input.isHumanTakeover &&
+        /(?:模拟可恢复异常|TRANSIENT_ERROR)/i.test(goalTargetText) &&
+        !input.inputText.includes("【自动重试】");
+      const isMockDecision =
+        /(?:待拍板|需要拍板|二选一|方案A)/i.test(goalTargetText) &&
+        !input.inputText.includes("【用户拍板决定】");
 
       if (liveModel && liveStreamFn) {
         model = liveModel;
@@ -765,6 +847,19 @@ export function createDeskAgentRunner({
               ),
             ]);
           }
+        } else if (isMockDecision) {
+          faux.setResponses([
+            fauxAssistantMessage(
+              fauxToolCall("request_user_decision", {
+                question: "请拍板落页侧重点：优先补齐线上压测数据，还是先收敛故障降级预案？",
+                options: ["方案 A：优先线上压测与容量指标", "方案 B：优先故障降级与熔断预案"],
+                summary: "存在两个互斥落页方向，等待用户拍板后再产出活 Page。",
+              }),
+            ),
+            fauxAssistantMessage(
+              "当前存在两个互斥方案需要你拍板：方案 A（优先线上压测与容量指标）或方案 B（优先故障降级与熔断预案），请在右侧卡片确认。",
+            ),
+          ]);
         } else if (input.revisionContext && hasPage) {
           faux.setResponses([
             fauxAssistantMessage(
@@ -848,7 +943,7 @@ export function createDeskAgentRunner({
             return;
           }
           if (turn.toolResults.length > 0) return;
-          if (pageCreatedOrUpdated || pageNudgeCount >= 1) return;
+          if (decisionRequest || pageCreatedOrUpdated || pageNudgeCount >= 1) return;
 
           pageNudgeCount += 1;
           const shapeHint = currentPage
@@ -873,11 +968,16 @@ export function createDeskAgentRunner({
       const unsubscribe = agent.subscribe((event) => {
         if (event.type === "turn_start") {
           currentTurnText = "";
+          input.onProgress?.("model");
         } else if (event.type === "turn_end") {
           if (currentTurnText.trim()) {
             replyText = currentTurnText;
           }
-        } else if (event.type === "tool_execution_end" && faux && !input.isHumanTakeover) {
+        } else if (event.type === "tool_execution_start") {
+          input.onProgress?.("tool");
+        } else if (event.type === "tool_execution_end") {
+          input.onProgress?.("model");
+          if (!faux || input.isHumanTakeover) return;
           if (event.toolName === "read_page" && input.revisionContext) {
             const page = currentPage;
             if (!page) {
@@ -1011,6 +1111,7 @@ export function createDeskAgentRunner({
           event.type === "message_update" &&
           event.assistantMessageEvent.type === "text_delta"
         ) {
+          input.onProgress?.("text");
           currentTurnText += event.assistantMessageEvent.delta;
         }
       });
@@ -1027,11 +1128,49 @@ export function createDeskAgentRunner({
       const onAbort = () => agent.abort();
       input.signal.addEventListener("abort", onAbort, { once: true });
       try {
+        if (isMockTransientError) {
+          throw new Error("TRANSIENT_UPSTREAM_TIMEOUT: 上游短暂限流，收窄范围后可重试");
+        }
+        if (isMockStall) {
+          await sleep(Number(env.DESK_MOCK_STALL_MS ?? 30_000), input.signal);
+        }
         await agent.prompt(workerPrompt.userPrompt);
       } finally {
         input.signal.removeEventListener("abort", onAbort);
         unsubscribe();
       }
+
+      if (input.signal.aborted) {
+        throw input.signal.reason instanceof Error
+          ? input.signal.reason
+          : new Error("worker_aborted");
+      }
+
+      const pendingDecision = decisionRequest as {
+        question: string;
+        options: string[];
+        summary?: string;
+      } | null;
+
+      const finalReply = replyText.trim() || `已完成「${input.topic.title}」任务。`;
+      const receipt: WorkerReceipt = pendingDecision
+        ? workerReceiptSchema.parse({
+            status: "waiting_user",
+            summary: sanitizePlainSummary(
+              `[${input.topic.title}] ${pendingDecision.summary || pendingDecision.question}`,
+            ),
+            needs_user_input: sanitizePlainSummary(
+              pendingDecision.options.length > 0
+                ? `${pendingDecision.question}（可选：${pendingDecision.options.join(" / ")}）`
+                : pendingDecision.question,
+            ),
+            ...(currentPage?.id ? { page_id: currentPage.id } : {}),
+          })
+        : workerReceiptSchema.parse({
+            status: "done",
+            summary: sanitizePlainSummary(`[${input.topic.title}] ${finalReply}`),
+            ...(currentPage?.id ? { page_id: currentPage.id } : {}),
+          });
 
       console.log(
         JSON.stringify({
@@ -1040,6 +1179,7 @@ export function createDeskAgentRunner({
           mode: liveModel ? "live" : "stub",
           paidLlmCalls,
           topicId: input.topic.id,
+          receiptStatus: receipt.status,
           pageCreatedOrUpdated,
           pageNudgeCount,
           historyTotal: workerPrompt.historyTotal,
@@ -1049,19 +1189,12 @@ export function createDeskAgentRunner({
         }),
       );
 
-      const finalReply = replyText.trim() || `已完成「${input.topic.title}」任务。`;
-      const summary = sanitizePlainSummary(`[${input.topic.title}] ${finalReply}`);
-      const receipt: WorkerReceipt = workerReceiptSchema.parse({
-        status: "done",
-        summary,
-        ...(currentPage?.id ? { page_id: currentPage.id } : {}),
-      });
-
       return {
         replyText: finalReply,
         receipt,
         blockedToolAttempts,
         pageId: currentPage?.id ?? null,
+        ...(pendingDecision ? { decisionOptions: pendingDecision.options } : {}),
       };
     },
   };

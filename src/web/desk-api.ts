@@ -97,8 +97,15 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       return deskSendMessage.json[200].parse(data);
     },
 
-    async resolveAttention(attentionId: string, decision: DeskResolveAttentionDecision) {
-      const validBody = deskResolveAttention.request.body.parse({ decision });
+    async resolveAttention(
+      attentionId: string,
+      decision: DeskResolveAttentionDecision,
+      note?: string,
+    ) {
+      const validBody = deskResolveAttention.request.body.parse({
+        decision,
+        ...(note?.trim() ? { note: note.trim() } : {}),
+      });
       const data = await call(
         deskResolveAttention.method,
         deskResolveAttention.path.replace(":attentionId", encodeURIComponent(attentionId)),
