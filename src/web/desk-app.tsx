@@ -608,6 +608,22 @@ export function CommandDeskApp({
           </div>
         ) : null}
 
+        {/* Top Quiet Attention Tray — physically blank when empty */}
+        <AttentionRail
+          items={openAttentionItems}
+          topicMap={topicMap}
+          busyActionId={busyActionId}
+          decisionNotes={decisionNotes}
+          onChangeDecisionNote={(attentionId, note) =>
+            setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }))
+          }
+          onResolveAttention={(item, decision, note) =>
+            void handleResolveAttention(item, decision, note)
+          }
+          onSelectThread={(threadId) => void handleSelectThread(threadId)}
+          onOpenPage={(pageId) => void handleOpenPage(pageId)}
+        />
+
         {/* Center Message Timeline + Lightweight Inline Cards */}
         <section
           data-testid={isSecretaryView ? "secretary-timeline" : "worker-timeline"}
@@ -1185,23 +1201,6 @@ export function CommandDeskApp({
           }}
         />
       ) : null}
-
-      {/* Right Column: Quiet Attention Queue — MUST BE PHYSICALLY BLANK WHEN EMPTY */}
-      <AttentionRail
-        items={openAttentionItems}
-        topicMap={topicMap}
-        isSplitPageOpen={isSplitPageOpen}
-        busyActionId={busyActionId}
-        decisionNotes={decisionNotes}
-        onChangeDecisionNote={(attentionId, note) =>
-          setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }))
-        }
-        onResolveAttention={(item, decision, note) =>
-          void handleResolveAttention(item, decision, note)
-        }
-        onSelectThread={(threadId) => void handleSelectThread(threadId)}
-        onOpenPage={(pageId) => void handleOpenPage(pageId)}
-      />
 
       <CreateTopicDialog
         open={createTopicOpen}
