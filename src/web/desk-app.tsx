@@ -3,836 +3,35 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Bell,
-  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   FileText,
-  FolderKanban,
   Hand,
   Loader2,
-  Maximize2,
   MessageSquarePlus,
-  Minimize2,
-  Plus,
   Send,
   ShieldAlert,
   Sparkles,
-  Trash2,
   Undo2,
-  X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  type AttentionItem,
-  type CapabilityPackId,
-  type DeskPageDetail,
-  type DeskPageSummary,
-  type DeskSessionSnapshot,
-  type DeskSnapshot,
-  type DeskTopicView,
-  type DeskWorkerSummary,
-  type PageAnnotation,
-  V1_CAPABILITY_PACK_IDS,
-  type WorkerState,
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AttentionItem,
+  DeskPageDetail,
+  DeskPageSummary,
+  DeskSessionSnapshot,
+  DeskSnapshot,
+  DeskTopicView,
+  DeskWorkerSummary,
 } from "../contracts/index.js";
+import { AttentionRail } from "./desk/AttentionRail.js";
+import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
+import { FullWidthPageReader } from "./desk/LivingPageReader.js";
+import { getWorkerStateDisplay, type LiveThreadStream, timeFormatter } from "./desk/meta.js";
+import { parseAnnotationFastLane, parseDeskDispatch, parseDeskUpdates } from "./desk/parsers.js";
+import { SidebarNav } from "./desk/SidebarNav.js";
 import { ApiError, createDeskApi } from "./desk-api.js";
-
-const WORKER_STATE_META: Record<
-  WorkerState,
-  { label: string; dotClass: string; badgeClass: string }
-> = {
-  running: {
-    label: "执行中",
-    dotClass: "bg-status-working animate-pulse",
-    badgeClass: "border-status-working/40 bg-status-working/10 text-status-working",
-  },
-  done: {
-    label: "已完成",
-    dotClass: "bg-success",
-    badgeClass: "border-success/40 bg-success/10 text-success",
-  },
-  human_taken_over: {
-    label: "旁路接管中",
-    dotClass: "bg-warning",
-    badgeClass: "border-warning/40 bg-warning/15 text-warning",
-  },
-  waiting_user: {
-    label: "待拍板",
-    dotClass: "bg-warning",
-    badgeClass: "border-warning/40 bg-warning/10 text-warning",
-  },
-  stalled: {
-    label: "异常",
-    dotClass: "bg-destructive",
-    badgeClass: "border-destructive/40 bg-destructive/10 text-destructive",
-  },
-  paused: {
-    label: "已暂停",
-    dotClass: "bg-muted-foreground",
-    badgeClass: "border-border bg-muted text-muted-foreground",
-  },
-  idle: {
-    label: "待命",
-    dotClass: "bg-muted-foreground/60",
-    badgeClass: "border-border bg-muted text-muted-foreground",
-  },
-};
-
-function getWorkerStateDisplay(worker: {
-  workerState: WorkerState;
-  lastReceipt: { status: string } | null;
-}): {
-  statusKey: string;
-  label: string;
-  dotClass: string;
-  badgeClass: string;
-} {
-  if (worker.workerState === "stalled" && worker.lastReceipt?.status === "interrupted") {
-    return {
-      statusKey: "interrupted",
-      label: "重启中断",
-      dotClass: "bg-destructive",
-      badgeClass: "border-destructive/40 bg-destructive/10 text-destructive",
-    };
-  }
-  return { statusKey: worker.workerState, ...WORKER_STATE_META[worker.workerState] };
-}
-
-const CAPABILITY_LABELS: Record<CapabilityPackId, string> = {
-  topic_memory: "主题资料 / 记忆",
-  web_search_fetch: "联网搜索 / 读网页",
-  topic_page_rw: "主题活 Page 读写",
-};
-
-const ATTENTION_TITLE: Record<AttentionItem["type"], string> = {
-  APPROVAL_DISPATCH: "待确认派活",
-  NEED_DECISION: "待拍板审批",
-  READY_FOR_REVIEW: "待验收成品",
-  STALLED_OR_ERROR: "异常停滞",
-};
-
-const ANNOTATION_STATUS_META: Record<
-  PageAnnotation["status"],
-  { label: string; badgeClass: string }
-> = {
-  open: {
-    label: "待修订",
-    badgeClass: "border-warning/40 bg-warning/10 text-warning",
-  },
-  submitted: {
-    label: "已交秘书",
-    badgeClass: "border-status-working/40 bg-status-working/10 text-status-working",
-  },
-  resolved: {
-    label: "已修订",
-    badgeClass: "border-success/40 bg-success/10 text-success",
-  },
-};
-
-function parseChecklistBlock(
-  text: string,
-): { isChecklist: true; label: string } | { isChecklist: false } {
-  const match = /^(?:-\s*\[[ xX]\]\s*|\[[ xX]\]\s*|☐\s*|☑\s*)(.+)$/s.exec(text);
-  if (!match) return { isChecklist: false };
-  return { isChecklist: true, label: match[1] ?? text };
-}
-
-function unescapePromptText(value: string): string {
-  return value
-    .replaceAll("&quot;", '"')
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
-}
-
-function readXmlAttr(attrText: string, name: string): string {
-  const match = new RegExp(`${name}="([^"]*)"`).exec(attrText);
-  return match?.[1] ? unescapePromptText(match[1]) : "";
-}
-
-function parseDeskDispatch(text: string): {
-  topicId: string;
-  topicTitle: string;
-  workerSessionId: string;
-  brief: string;
-  prompt: string;
-} | null {
-  const trimmed = text.trim();
-  const match = /^<desk-dispatch\s+([^>]*)>([\s\S]*?)<\/desk-dispatch>$/.exec(trimmed);
-  if (!match) return null;
-  const attrs = match[1] ?? "";
-  return {
-    topicId: readXmlAttr(attrs, "topicId"),
-    topicTitle: readXmlAttr(attrs, "topicTitle"),
-    workerSessionId: readXmlAttr(attrs, "workerSessionId"),
-    brief: readXmlAttr(attrs, "brief"),
-    prompt: unescapePromptText((match[2] ?? "").trim()),
-  };
-}
-
-function parseDeskUpdates(text: string): {
-  count: number;
-  summary: string;
-  items: Array<{
-    kind: string;
-    topicId: string;
-    topicTitle: string;
-    workerSessionId: string;
-    pageId: string;
-    pageTitle: string;
-    pageVersion: string;
-    content: string;
-  }>;
-} | null {
-  const trimmed = text.trim();
-  const match = /^<desk-updates\s+([^>]*)>([\s\S]*?)<\/desk-updates>$/.exec(trimmed);
-  if (!match) return null;
-  const attrs = match[1] ?? "";
-  const body = match[2] ?? "";
-  const items: Array<{
-    kind: string;
-    topicId: string;
-    topicTitle: string;
-    workerSessionId: string;
-    pageId: string;
-    pageTitle: string;
-    pageVersion: string;
-    content: string;
-  }> = [];
-  for (const itemMatch of body.matchAll(/<update\s+([^>]*)>([\s\S]*?)<\/update>/g)) {
-    const itemAttrs = itemMatch[1] ?? "";
-    const itemBody = itemMatch[2] ?? "";
-    const untrusted = /<untrusted-content\b[^>]*>([\s\S]*?)<\/untrusted-content>/.exec(itemBody);
-    items.push({
-      kind: readXmlAttr(itemAttrs, "kind"),
-      topicId: readXmlAttr(itemAttrs, "topicId"),
-      topicTitle: readXmlAttr(itemAttrs, "topicTitle"),
-      workerSessionId: readXmlAttr(itemAttrs, "workerSessionId"),
-      pageId: readXmlAttr(itemAttrs, "pageId"),
-      pageTitle: readXmlAttr(itemAttrs, "pageTitle"),
-      pageVersion: readXmlAttr(itemAttrs, "pageVersion"),
-      content: unescapePromptText((untrusted?.[1] ?? itemBody).trim()),
-    });
-  }
-  const parsedCount = Number(readXmlAttr(attrs, "count"));
-  return {
-    count: Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : items.length,
-    summary: readXmlAttr(attrs, "summary") || `${items.length} 条后台动态`,
-    items,
-  };
-}
-
-const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
-
-const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
-  month: "numeric",
-  day: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
-
-interface LiveToolStep {
-  id: string;
-  toolName: string;
-  phrase: string;
-  detail: string | null;
-  phase: "started" | "finished";
-  isError?: boolean;
-  durationMs?: number;
-}
-
-interface LiveThreadStream {
-  runId: string;
-  role: "secretary" | "worker";
-  topicId: string | null;
-  text: string;
-  activities: LiveToolStep[];
-}
-
-function CreateTopicDialog({
-  open,
-  onClose,
-  onCreate,
-}: {
-  open: boolean;
-  onClose: () => void;
-  onCreate: (input: {
-    title: string;
-    memoryDoc: string;
-    capabilityPackIds: CapabilityPackId[];
-  }) => Promise<void>;
-}) {
-  const [title, setTitle] = useState("");
-  const [memoryDoc, setMemoryDoc] = useState("");
-  const [packs, setPacks] = useState<CapabilityPackId[]>([...V1_CAPABILITY_PACK_IDS]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const ref = useRef<HTMLDialogElement>(null);
-
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
-
-  if (!open) return null;
-
-  return (
-    <dialog
-      ref={ref}
-      aria-label="新建长期主题"
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy) onClose();
-      }}
-      className="m-auto w-full max-w-md rounded-2xl border border-border bg-card p-5 text-foreground backdrop:bg-overlay"
-    >
-      <form
-        className="grid gap-4"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (!title.trim() || busy) return;
-          setBusy(true);
-          setError("");
-          try {
-            await onCreate({
-              title: title.trim(),
-              memoryDoc: memoryDoc.trim(),
-              capabilityPackIds: packs,
-            });
-            setTitle("");
-            setMemoryDoc("");
-            setPacks([...V1_CAPABILITY_PACK_IDS]);
-            onClose();
-          } catch (err) {
-            setError(err instanceof Error ? err.message : "创建主题失败");
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <div className="flex items-center justify-between">
-          <h2 className="text-heading3 font-semibold">新建长期主题</h2>
-          <button
-            type="button"
-            aria-label="关闭弹窗"
-            onClick={onClose}
-            className="grid size-8 place-items-center rounded-full hover:bg-accent"
-          >
-            <X size={16} />
-          </button>
-        </div>
-        <label className="grid gap-1.5 text-body-sm font-medium">
-          主题名称
-          <input
-            data-testid="new-topic-title-input"
-            required
-            value={title}
-            onChange={(e) => setTitle(e.currentTarget.value)}
-            placeholder="例如：Q2 架构重构 / 英文论文精读"
-            className="rounded-lg border border-input bg-background px-3 py-2 text-body font-normal"
-          />
-        </label>
-        <label className="grid gap-1.5 text-body-sm font-medium">
-          主题背景资料（仅本主题 Worker 可见）
-          <textarea
-            data-testid="new-topic-memory-input"
-            rows={3}
-            value={memoryDoc}
-            onChange={(e) => setMemoryDoc(e.currentTarget.value)}
-            placeholder="补充长期目标、约束、关键上下文…"
-            className="rounded-lg border border-input bg-background px-3 py-2 text-body font-normal"
-          />
-        </label>
-        <fieldset className="grid gap-2">
-          <legend className="text-body-sm font-medium">挂载 V1 能力包</legend>
-          {V1_CAPABILITY_PACK_IDS.map((packId) => {
-            const checked = packs.includes(packId);
-            return (
-              <label
-                key={packId}
-                className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border px-3 py-2 text-body-sm hover:bg-accent"
-              >
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() =>
-                    setPacks(checked ? packs.filter((id) => id !== packId) : [...packs, packId])
-                  }
-                />
-                <span>{CAPABILITY_LABELS[packId]}</span>
-              </label>
-            );
-          })}
-        </fieldset>
-        {error ? (
-          <p role="alert" className="text-body-sm text-destructive">
-            {error}
-          </p>
-        ) : null}
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-input px-4 py-2 text-body-sm hover:bg-accent"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            data-testid="confirm-create-topic-btn"
-            disabled={!title.trim() || busy}
-            className="rounded-full bg-primary px-4 py-2 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:bg-primary-disabled disabled:text-muted-foreground"
-          >
-            {busy ? "创建中…" : "创建主题"}
-          </button>
-        </div>
-      </form>
-    </dialog>
-  );
-}
-
-function FullWidthPageReader({
-  page,
-  topicTitle,
-  layoutMode,
-  liveActivity,
-  pendingApprovalItem,
-  pendingReviewItem,
-  submittingAnnotations,
-  onToggleLayoutMode,
-  onToggleCheck,
-  onAddAnnotation,
-  onDeleteAnnotation,
-  onSubmitAnnotations,
-  onGoToSecretary,
-  onAcceptReview,
-  onClose,
-}: {
-  page: DeskPageDetail;
-  topicTitle: string;
-  layoutMode: "split" | "fullscreen";
-  liveActivity?: LiveToolStep | null;
-  pendingApprovalItem: AttentionItem | null;
-  pendingReviewItem: AttentionItem | null;
-  submittingAnnotations: boolean;
-  onToggleLayoutMode: () => void;
-  onToggleCheck: (blockId: string, checked: boolean) => Promise<void>;
-  onAddAnnotation: (blockId: string, body: string) => Promise<void>;
-  onDeleteAnnotation: (annotationId: string) => Promise<void>;
-  onSubmitAnnotations: () => Promise<void>;
-  onGoToSecretary: () => void;
-  onAcceptReview: (item: AttentionItem) => Promise<void>;
-  onClose: () => void;
-}) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const savedScrollTopRef = useRef(0);
-  const lastVersionRef = useRef(page.version);
-  const [dismissedVersion, setDismissedVersion] = useState<number | null>(null);
-  const [pendingChecks, setPendingChecks] = useState<Record<string, boolean>>({});
-  const [annotatingBlockId, setAnnotatingBlockId] = useState<string | null>(null);
-  const [annotationDraft, setAnnotationDraft] = useState("");
-  const [savingAnnotation, setSavingAnnotation] = useState(false);
-  const [localError, setLocalError] = useState("");
-
-  useLayoutEffect(() => {
-    if (lastVersionRef.current !== page.version) {
-      lastVersionRef.current = page.version;
-      if (scrollRef.current && savedScrollTopRef.current > 0) {
-        scrollRef.current.scrollTop = savedScrollTopRef.current;
-      }
-    }
-  }, [page.version]);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
-  const checkMap = useMemo(() => {
-    const map = new Map<string, boolean>();
-    for (const item of page.checkStates) {
-      map.set(item.blockId, item.checked);
-    }
-    for (const [blockId, checked] of Object.entries(pendingChecks)) {
-      map.set(blockId, checked);
-    }
-    return map;
-  }, [page.checkStates, pendingChecks]);
-
-  const annotationsByBlock = useMemo(() => {
-    const map = new Map<string, PageAnnotation[]>();
-    for (const ann of page.annotations) {
-      const list = map.get(ann.blockId) ?? [];
-      list.push(ann);
-      map.set(ann.blockId, list);
-    }
-    return map;
-  }, [page.annotations]);
-
-  const openAnnotations = useMemo(
-    () => page.annotations.filter((ann) => ann.status === "open"),
-    [page.annotations],
-  );
-
-  const showHighlights = page.lastChangedBlockIds.length > 0 && dismissedVersion !== page.version;
-  const changedSet = useMemo(
-    () => new Set(showHighlights ? page.lastChangedBlockIds : []),
-    [showHighlights, page.lastChangedBlockIds],
-  );
-
-  const title =
-    page.blocks[0]?.text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean)
-      ?.replace(/^#+\s*/, "") ?? `${topicTitle} · 活 Page`;
-
-  async function handleToggle(blockId: string, nextChecked: boolean) {
-    setLocalError("");
-    setPendingChecks((prev) => ({ ...prev, [blockId]: nextChecked }));
-    try {
-      await onToggleCheck(blockId, nextChecked);
-    } catch {
-      setLocalError("勾选保存失败，请重试。");
-    } finally {
-      setPendingChecks((prev) => {
-        const next = { ...prev };
-        delete next[blockId];
-        return next;
-      });
-    }
-  }
-
-  async function handleSaveAnnotation(blockId: string) {
-    const text = annotationDraft.trim();
-    if (!text || savingAnnotation) return;
-    setSavingAnnotation(true);
-    setLocalError("");
-    try {
-      await onAddAnnotation(blockId, text);
-      setAnnotationDraft("");
-      setAnnotatingBlockId(null);
-    } catch {
-      setLocalError("保存批注失败，请重试。");
-    } finally {
-      setSavingAnnotation(false);
-    }
-  }
-
-  return (
-    <section
-      data-testid="fullwidth-page-reader"
-      data-page-version={page.version}
-      data-layout-mode={layoutMode}
-      aria-label={title}
-      className={
-        layoutMode === "fullscreen"
-          ? "fixed inset-0 z-50 flex flex-col bg-card text-foreground"
-          : "flex h-full min-h-0 w-[42%] min-w-[380px] max-w-[640px] shrink-0 flex-col border-l border-border bg-card text-foreground"
-      }
-    >
-      <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            data-testid="close-page-btn"
-            onClick={onClose}
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-input bg-background px-3 text-caption font-medium hover:bg-accent"
-          >
-            {layoutMode === "fullscreen" ? <ArrowLeft size={14} /> : <X size={14} />}
-            {layoutMode === "fullscreen" ? "关闭并返回三栏" : "收起活页"}
-          </button>
-          <button
-            type="button"
-            data-testid="toggle-page-fullscreen-btn"
-            onClick={onToggleLayoutMode}
-            className="inline-flex min-h-9 items-center gap-1 rounded-full border border-input bg-background px-2.5 text-caption text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            {layoutMode === "fullscreen" ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            {layoutMode === "fullscreen" ? "分屏" : "全屏"}
-          </button>
-        </div>
-
-        <div className="flex min-w-0 items-center gap-2 text-caption text-muted-foreground">
-          <span className="truncate rounded-full bg-secondary px-2 py-0.5 text-foreground">
-            {topicTitle}
-          </span>
-          <span data-testid="page-version-badge">v{page.version}</span>
-          {liveActivity ? (
-            <span
-              data-testid="page-live-progress"
-              className="inline-flex items-center gap-1 rounded-full border border-status-working/40 bg-status-working/10 px-2 py-0.5 text-status-working"
-            >
-              <Loader2 size={11} className="animate-spin" />
-              <span className="truncate max-w-[140px]">
-                {liveActivity.phrase}
-                {liveActivity.detail ? `：${liveActivity.detail}` : ""}
-              </span>
-            </span>
-          ) : (
-            <time className="hidden sm:inline" dateTime={page.updatedAt}>
-              {dateTimeFormatter.format(new Date(page.updatedAt))}
-            </time>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {openAnnotations.length > 0 ? (
-            <button
-              type="button"
-              data-testid="submit-annotations-btn"
-              disabled={submittingAnnotations}
-              onClick={() => void onSubmitAnnotations()}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-primary px-4 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-            >
-              <Send size={14} />
-              {submittingAnnotations ? "回流中…" : `交给秘书修订 (${openAnnotations.length})`}
-            </button>
-          ) : null}
-          {pendingReviewItem ? (
-            <button
-              type="button"
-              data-testid="accept-review-from-page-btn"
-              onClick={() => void onAcceptReview(pendingReviewItem)}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-success/50 bg-success/10 px-3.5 text-body-sm font-medium text-success hover:bg-success/20"
-            >
-              <CheckCircle2 size={14} />
-              验收完成
-            </button>
-          ) : null}
-        </div>
-      </header>
-
-      <div
-        ref={scrollRef}
-        onScroll={(e) => {
-          savedScrollTopRef.current = e.currentTarget.scrollTop;
-        }}
-        className="rk-scroll min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-8"
-      >
-        <article className="mx-auto flex w-full max-w-[52rem] flex-col gap-5">
-          <header className="border-b border-border pb-5">
-            <h1 className="text-display font-semibold wrap-anywhere">{title}</h1>
-            <p className="mt-2 text-body-sm text-muted-foreground">
-              主题活 Page · 支持随手勾选持久化与块级批注回流，所有修订均经秘书派发本主题 Worker
-              原地刷新
-            </p>
-          </header>
-
-          {localError ? (
-            <div
-              role="alert"
-              className="flex items-center gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-body-sm text-destructive"
-            >
-              <AlertTriangle size={15} />
-              <span>{localError}</span>
-            </div>
-          ) : null}
-
-          {pendingApprovalItem ? (
-            <div
-              data-testid="page-pending-approval-banner"
-              className="flex items-center justify-between gap-3 rounded-xl border border-warning/40 bg-warning/10 px-4 py-2.5 text-body-sm"
-            >
-              <span className="flex items-center gap-2 text-warning">
-                <Bell size={15} className="shrink-0" />
-                批注已回流秘书并生成派活确认卡，拍板「同意派发」后将在本页原地无闪烁刷新。
-              </span>
-              <button
-                type="button"
-                data-testid="go-to-secretary-from-page-btn"
-                onClick={onGoToSecretary}
-                className="shrink-0 rounded-full bg-primary px-3.5 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
-              >
-                前往秘书确认
-              </button>
-            </div>
-          ) : null}
-
-          {showHighlights ? (
-            <div
-              data-testid="page-change-banner"
-              className="flex items-center justify-between gap-3 rounded-xl border border-status-working/40 bg-status-working/10 px-4 py-2.5 text-body-sm"
-            >
-              <span className="flex items-center gap-2 font-medium text-foreground">
-                <Sparkles size={15} className="shrink-0 text-status-working" />
-                {page.lastChangeSummary ||
-                  `本次修订已原地更新 ${page.lastChangedBlockIds.length} 个区块（既有勾选状态 100% 保留）`}
-              </span>
-              <button
-                type="button"
-                data-testid="dismiss-page-highlights-btn"
-                onClick={() => setDismissedVersion(page.version)}
-                className="shrink-0 rounded-full border border-input bg-card px-3 py-1 text-label hover:bg-accent"
-              >
-                已知晓 / 清除高亮
-              </button>
-            </div>
-          ) : null}
-
-          <div className="grid gap-4">
-            {page.blocks.map((block) => {
-              const isChanged = changedSet.has(block.id);
-              const checklist = parseChecklistBlock(block.text);
-              const checked = checkMap.get(block.id) ?? false;
-              const blockAnnotations = annotationsByBlock.get(block.id) ?? [];
-              const isAnnotating = annotatingBlockId === block.id;
-
-              return (
-                <section
-                  key={block.id}
-                  data-block-id={block.id}
-                  data-block-changed={isChanged ? "true" : undefined}
-                  className={`rounded-2xl border p-4 transition ${
-                    isChanged
-                      ? "border-status-working/60 bg-status-working/10 ring-1 ring-status-working/30"
-                      : "border-border bg-background/60"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      {checklist.isChecklist ? (
-                        <label className="flex cursor-pointer items-start gap-3 text-body-lg">
-                          <input
-                            type="checkbox"
-                            data-testid={`block-checkbox-${block.id}`}
-                            checked={checked}
-                            onChange={(e) => void handleToggle(block.id, e.currentTarget.checked)}
-                            className="mt-1.5 size-4 shrink-0 cursor-pointer accent-primary"
-                          />
-                          <span
-                            className={`whitespace-pre-wrap wrap-anywhere ${
-                              checked ? "text-muted-foreground line-through" : "text-foreground"
-                            }`}
-                          >
-                            {checklist.label}
-                          </span>
-                        </label>
-                      ) : (
-                        <div className="text-body-lg whitespace-pre-wrap wrap-anywhere">
-                          {block.text}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {isChanged ? (
-                        <span
-                          data-testid={`block-changed-badge-${block.id}`}
-                          className="rounded-full bg-status-working/20 px-2 py-0.5 text-caption font-semibold text-status-working"
-                        >
-                          已更新
-                        </span>
-                      ) : null}
-                      <button
-                        type="button"
-                        data-testid={`open-annotate-${block.id}`}
-                        onClick={() => {
-                          setAnnotatingBlockId(isAnnotating ? null : block.id);
-                          setAnnotationDraft("");
-                        }}
-                        className="inline-flex items-center gap-1 rounded-full border border-border px-2.5 py-1 text-caption text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <MessageSquarePlus size={12} />
-                        批注
-                      </button>
-                    </div>
-                  </div>
-
-                  {blockAnnotations.length > 0 ? (
-                    <div className="mt-3 space-y-2 border-t border-border/70 pt-3">
-                      {blockAnnotations.map((ann) => {
-                        const meta = ANNOTATION_STATUS_META[ann.status];
-                        return (
-                          <div
-                            key={ann.id}
-                            data-testid={`annotation-item-${ann.id}`}
-                            data-annotation-status={ann.status}
-                            className="flex items-start justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-body-sm"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <span
-                                className={`mr-2 inline-block rounded-full border px-2 py-0.5 text-caption font-medium ${meta.badgeClass}`}
-                              >
-                                {meta.label}
-                              </span>
-                              <span className="text-foreground wrap-anywhere">{ann.body}</span>
-                            </div>
-                            {ann.status === "open" ? (
-                              <button
-                                type="button"
-                                aria-label="删除批注"
-                                data-testid={`delete-annotation-${ann.id}`}
-                                onClick={() => void onDeleteAnnotation(ann.id)}
-                                className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent hover:text-destructive"
-                              >
-                                <Trash2 size={13} />
-                              </button>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-
-                  {isAnnotating ? (
-                    <form
-                      className="mt-3 flex flex-col gap-2 border-t border-border/70 pt-3"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleSaveAnnotation(block.id);
-                      }}
-                    >
-                      <textarea
-                        data-testid={`annotation-input-${block.id}`}
-                        rows={2}
-                        value={annotationDraft}
-                        onChange={(e) => setAnnotationDraft(e.currentTarget.value)}
-                        placeholder="写下针对本块的修订建议（稍后可一键交给秘书转派修订）…"
-                        className="w-full rounded-xl border border-input bg-card px-3 py-2 text-body-sm text-foreground focus:outline-none"
-                      />
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAnnotatingBlockId(null);
-                            setAnnotationDraft("");
-                          }}
-                          className="rounded-full border border-input px-3 py-1 text-caption hover:bg-accent"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="submit"
-                          data-testid={`save-annotation-${block.id}`}
-                          disabled={!annotationDraft.trim() || savingAnnotation}
-                          className="rounded-full bg-primary px-3.5 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-                        >
-                          {savingAnnotation ? "保存中…" : "保存批注"}
-                        </button>
-                      </div>
-                    </form>
-                  ) : null}
-                </section>
-              );
-            })}
-          </div>
-        </article>
-      </div>
-    </section>
-  );
-}
 
 export function CommandDeskApp({
   request,
@@ -1276,139 +475,21 @@ export function CommandDeskApp({
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 bg-background text-foreground">
       {/* Left Column: Secretary + Long-Lived Topics -> Workers & Living Pages */}
-      <aside
-        data-testid="desk-sidebar"
-        aria-label="指挥台导航"
-        className={`rk-scroll flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar p-3 text-sidebar-foreground ${
-          isSplitPageOpen ? "w-[228px]" : "w-[268px]"
-        }`}
-      >
-        <div className="mb-3 flex items-center justify-between px-2 pt-1">
-          <div className="flex items-center gap-2">
-            <Sparkles size={16} className="text-status-working" />
-            <span className="text-body font-semibold tracking-tight">AI 指挥台</span>
-          </div>
-          <span className="rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
-            V2
-          </span>
-        </div>
-
-        <button
-          type="button"
-          data-testid="nav-secretary"
-          aria-current={isSecretaryView ? "page" : undefined}
-          onClick={() => void handleSelectThread("secretary")}
-          className={`flex items-center justify-between rounded-xl px-3 py-2.5 text-start text-body-sm font-medium transition ${
-            isSecretaryView ? "bg-sidebar-accent text-foreground" : "hover:bg-sidebar-accent/70"
-          }`}
-        >
-          <span className="flex items-center gap-2.5">
-            <Bot size={17} className="text-status-working" />
-            <span>秘书</span>
-          </span>
-          {openAttentionItems.length > 0 ? (
-            <span
-              data-testid="secretary-attention-badge"
-              className="rounded-full bg-warning/20 px-2 py-0.5 text-caption font-semibold text-warning"
-            >
-              {openAttentionItems.length}
-            </span>
-          ) : null}
-        </button>
-
-        <div className="mt-5 mb-2 flex items-center justify-between px-2">
-          <span className="text-label font-medium text-muted-foreground">长期主题</span>
-          <button
-            type="button"
-            data-testid="create-topic-btn"
-            onClick={() => setCreateTopicOpen(true)}
-            className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-caption font-medium text-foreground hover:bg-sidebar-accent"
-          >
-            <Plus size={13} />
-            新建
-          </button>
-        </div>
-
-        <nav
-          aria-label="长期主题列表"
-          className="rk-scroll flex-1 space-y-1.5 overflow-y-auto pr-0.5"
-        >
-          {(desk?.topics ?? []).map((topic) => {
-            const collapsed = Boolean(collapsedTopics[topic.id]);
-            return (
-              <div
-                key={topic.id}
-                data-testid={`topic-item-${topic.id}`}
-                className="rounded-xl border border-sidebar-border/80 bg-background/30 p-1.5"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedTopicId(topic.id);
-                    setCollapsedTopics((prev) => ({ ...prev, [topic.id]: !collapsed }));
-                  }}
-                  className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-start text-body-sm font-medium hover:bg-sidebar-accent"
-                >
-                  {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                  <FolderKanban size={14} className="shrink-0 text-muted-foreground" />
-                  <span className="flex-1 truncate" dir="auto">
-                    {topic.title}
-                  </span>
-                </button>
-                {!collapsed ? (
-                  <div className="mt-1 space-y-1 pl-3">
-                    {topic.workers.map((worker) => {
-                      const meta = getWorkerStateDisplay(worker);
-                      const active = activeThreadId === worker.id;
-                      return (
-                        <button
-                          key={worker.id}
-                          type="button"
-                          data-testid={`nav-worker-${worker.id}`}
-                          data-worker-status={meta.statusKey}
-                          aria-current={active ? "page" : undefined}
-                          onClick={() => void handleSelectThread(worker.id)}
-                          className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-label transition ${
-                            active
-                              ? "bg-sidebar-accent text-foreground"
-                              : "hover:bg-sidebar-accent/60"
-                          }`}
-                        >
-                          <span className={`size-2 shrink-0 rounded-full ${meta.dotClass}`} />
-                          <span className="flex-1 truncate" dir="auto">
-                            {worker.name}
-                          </span>
-                          <span className="shrink-0 text-caption text-muted-foreground">
-                            {meta.label}
-                          </span>
-                        </button>
-                      );
-                    })}
-                    {topic.pages.map((page) => (
-                      <button
-                        key={page.id}
-                        type="button"
-                        data-testid={`nav-page-${page.id}`}
-                        onClick={() => void handleOpenPage(page.id)}
-                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-label text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
-                      >
-                        <FileText size={13} className="shrink-0 text-status-working" />
-                        <span className="flex-1 truncate" dir="auto">
-                          {page.title}
-                        </span>
-                        <span className="shrink-0 text-caption">v{page.version}</span>
-                      </button>
-                    ))}
-                    {topic.workers.length === 0 && topic.pages.length === 0 ? (
-                      <p className="px-2 py-1 text-caption text-faint-foreground">静默待命</p>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </nav>
-      </aside>
+      <SidebarNav
+        topics={desk?.topics ?? []}
+        activeThreadId={activeThreadId}
+        isSecretaryView={isSecretaryView}
+        isSplitPageOpen={isSplitPageOpen}
+        openAttentionCount={openAttentionItems.length}
+        collapsedTopics={collapsedTopics}
+        onSelectThread={(threadId) => void handleSelectThread(threadId)}
+        onOpenPage={(pageId) => void handleOpenPage(pageId)}
+        onSelectTopic={(topicId) => setSelectedTopicId(topicId)}
+        onToggleTopicCollapse={(topicId) =>
+          setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
+        }
+        onOpenCreateTopic={() => setCreateTopicOpen(true)}
+      />
 
       {/* Center Column: Secretary Command Thread OR Direct Worker Bypass Thread */}
       <main data-testid="desk-center" className="flex min-w-0 flex-1 flex-col bg-background">
@@ -1586,6 +667,55 @@ export function CommandDeskApp({
                             </div>
                           ) : null}
                         </div>
+                      </li>
+                    );
+                  }
+
+                  const parsedFastLane =
+                    isSecretaryView && isUser ? parseAnnotationFastLane(msg.text) : null;
+                  if (parsedFastLane) {
+                    return (
+                      <li key={msg.id} className="flex flex-col items-end">
+                        <div
+                          data-testid={`annotation-fastlane-card-${msg.id}`}
+                          className="max-w-[85%] rounded-2xl border border-status-working/30 bg-card px-4 py-3 text-card-foreground shadow-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-caption text-muted-foreground">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                              <MessageSquarePlus size={13} className="text-status-working" />
+                              已提交 {parsedFastLane.items.length} 条批注修订 · 「
+                              {parsedFastLane.topicTitle}」
+                            </span>
+                            {parsedFastLane.pageId ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenPage(parsedFastLane.pageId)}
+                                className="inline-flex items-center gap-0.5 text-status-working hover:underline"
+                              >
+                                查看活页
+                                <ArrowUpRight size={11} />
+                              </button>
+                            ) : null}
+                          </div>
+                          <ul className="mt-2 space-y-1.5">
+                            {parsedFastLane.items.map((item) => (
+                              <li
+                                key={`${msg.id}-ann-${item.index}`}
+                                className="rounded-xl bg-muted/50 px-3 py-2 text-body-sm"
+                              >
+                                {item.excerpt ? (
+                                  <p className="truncate text-caption text-muted-foreground">
+                                    「{item.excerpt}」
+                                  </p>
+                                ) : null}
+                                <p className="mt-0.5 text-foreground wrap-anywhere">{item.note}</p>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                        <span className="mt-1 px-1 text-caption text-faint-foreground">
+                          你 · {timeFormatter.format(new Date(msg.createdAt))}
+                        </span>
                       </li>
                     );
                   }
@@ -2028,255 +1158,21 @@ export function CommandDeskApp({
       ) : null}
 
       {/* Right Column: Quiet Attention Queue — MUST BE PHYSICALLY BLANK WHEN EMPTY */}
-      <aside
-        data-testid="desk-right-rail"
-        data-empty={openAttentionItems.length === 0 ? "true" : "false"}
-        aria-label="唤醒队列"
-        className={`rk-scroll shrink-0 overflow-y-auto bg-sidebar ${
-          openAttentionItems.length === 0 && isSplitPageOpen
-            ? "w-0 overflow-hidden border-l-0"
-            : isSplitPageOpen
-              ? "w-[268px] border-l border-sidebar-border"
-              : "w-[300px] border-l border-sidebar-border"
-        }`}
-      >
-        {openAttentionItems.length === 0 ? null : (
-          <div className="flex flex-col gap-3 p-3.5">
-            <div className="flex items-center justify-between px-1">
-              <h2 className="text-body-sm font-semibold text-foreground">需要你的注意力</h2>
-              <span className="rounded-full bg-warning/20 px-2 py-0.5 text-caption font-semibold text-warning">
-                {openAttentionItems.length}
-              </span>
-            </div>
-            {openAttentionItems.map((item) => {
-              const topicTitle = topicMap.get(item.topicId)?.title ?? item.topicId;
-              const isInterrupted =
-                item.type === "STALLED_OR_ERROR" && item.payload.status === "interrupted";
-              const isStalledOrError = item.type === "STALLED_OR_ERROR";
-              const summary =
-                typeof item.payload.summary === "string"
-                  ? item.payload.summary
-                  : typeof item.payload.task === "string"
-                    ? item.payload.task
-                    : typeof item.payload.blocker === "string"
-                      ? item.payload.blocker
-                      : "";
-              const needsUserInput =
-                typeof item.payload.needs_user_input === "string"
-                  ? item.payload.needs_user_input
-                  : "";
-              const decisionOptions = Array.isArray(item.payload.options)
-                ? item.payload.options.filter(
-                    (opt): opt is string => typeof opt === "string" && opt.trim().length > 0,
-                  )
-                : [];
-              const currentDecisionNote = decisionNotes[item.id] ?? "";
-              return (
-                <div
-                  key={item.id}
-                  data-testid={`attention-item-${item.id}`}
-                  data-attention-type={item.type}
-                  className={`rounded-2xl border p-3.5 ${
-                    isStalledOrError
-                      ? "border-destructive/40 bg-destructive/5"
-                      : "border-border bg-card"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1 text-label font-semibold ${
-                        isStalledOrError ? "text-destructive" : "text-warning"
-                      }`}
-                    >
-                      {item.type === "READY_FOR_REVIEW" ? (
-                        <CheckCircle2 size={14} className="text-success" />
-                      ) : isStalledOrError ? (
-                        <AlertTriangle size={14} className="text-destructive" />
-                      ) : (
-                        <Bell size={14} />
-                      )}
-                      {isInterrupted ? "重启中断" : ATTENTION_TITLE[item.type]}
-                    </span>
-                    <span className="rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
-                      {topicTitle}
-                    </span>
-                  </div>
-                  {summary ? (
-                    <p className="mt-2 text-body-sm text-foreground wrap-anywhere">{summary}</p>
-                  ) : null}
-                  {item.type === "NEED_DECISION" && needsUserInput ? (
-                    <p className="mt-1.5 text-caption text-muted-foreground wrap-anywhere">
-                      {needsUserInput}
-                    </p>
-                  ) : null}
-                  {item.type === "NEED_DECISION" ? (
-                    <div className="mt-2.5 flex flex-col gap-2">
-                      {decisionOptions.length > 0 ? (
-                        <div className="flex flex-col gap-1.5">
-                          {decisionOptions.map((opt, idx) => {
-                            const selected = currentDecisionNote === opt;
-                            return (
-                              <button
-                                key={opt}
-                                type="button"
-                                data-testid={`rail-decision-option-${item.id}-${idx}`}
-                                onClick={() =>
-                                  setDecisionNotes((prev) => ({
-                                    ...prev,
-                                    [item.id]: opt,
-                                  }))
-                                }
-                                className={`rounded-xl border px-2.5 py-1.5 text-start text-caption transition ${
-                                  selected
-                                    ? "border-primary bg-primary/10 font-medium text-foreground"
-                                    : "border-input bg-background/80 text-muted-foreground hover:bg-accent hover:text-foreground"
-                                }`}
-                              >
-                                {opt}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                      <input
-                        type="text"
-                        data-testid={`rail-decision-input-${item.id}`}
-                        value={currentDecisionNote}
-                        onChange={(e) =>
-                          setDecisionNotes((prev) => ({
-                            ...prev,
-                            [item.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="输入你的拍板决定（或点上方选项）…"
-                        className="w-full rounded-xl border border-input bg-background px-2.5 py-1.5 text-caption text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          data-testid={`rail-decision-submit-${item.id}`}
-                          disabled={busyActionId === item.id}
-                          onClick={() =>
-                            void handleResolveAttention(
-                              item,
-                              "resolve",
-                              currentDecisionNote.trim() || decisionOptions[0] || undefined,
-                            )
-                          }
-                          className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-                        >
-                          拍板并续跑
-                        </button>
-                        {item.workerSessionId ? (
-                          <button
-                            type="button"
-                            data-testid={`rail-inspect-${item.id}`}
-                            onClick={() =>
-                              item.workerSessionId && void handleSelectThread(item.workerSessionId)
-                            }
-                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                          >
-                            跳进 Worker 接管
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          disabled={busyActionId === item.id}
-                          onClick={() => void handleResolveAttention(item, "dismiss")}
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                        >
-                          忽略
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {item.type === "APPROVAL_DISPATCH" ? (
-                        <>
-                          <button
-                            type="button"
-                            data-testid={`rail-approve-${item.id}`}
-                            disabled={busyActionId === item.id}
-                            onClick={() => void handleResolveAttention(item, "approve")}
-                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
-                          >
-                            同意派发
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`rail-cancel-${item.id}`}
-                            disabled={busyActionId === item.id}
-                            onClick={() => void handleResolveAttention(item, "cancel")}
-                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                          >
-                            取消
-                          </button>
-                        </>
-                      ) : item.type === "READY_FOR_REVIEW" ? (
-                        <>
-                          {item.pageId ? (
-                            <button
-                              type="button"
-                              data-testid={`rail-open-page-${item.id}`}
-                              onClick={() => item.pageId && void handleOpenPage(item.pageId)}
-                              className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
-                            >
-                              查看 Page
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            data-testid={`rail-resolve-${item.id}`}
-                            disabled={busyActionId === item.id}
-                            onClick={() => void handleResolveAttention(item, "resolve")}
-                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                          >
-                            已验收
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            data-testid={`rail-retry-${item.id}`}
-                            disabled={busyActionId === item.id}
-                            onClick={() => void handleResolveAttention(item, "approve")}
-                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-                          >
-                            重新派发
-                          </button>
-                          {item.workerSessionId ? (
-                            <button
-                              type="button"
-                              data-testid={`rail-inspect-${item.id}`}
-                              onClick={() =>
-                                item.workerSessionId &&
-                                void handleSelectThread(item.workerSessionId)
-                              }
-                              className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                            >
-                              查看/接管 Worker
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            data-testid={`rail-dismiss-${item.id}`}
-                            disabled={busyActionId === item.id}
-                            onClick={() => void handleResolveAttention(item, "dismiss")}
-                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                          >
-                            忽略
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </aside>
+      <AttentionRail
+        items={openAttentionItems}
+        topicMap={topicMap}
+        isSplitPageOpen={isSplitPageOpen}
+        busyActionId={busyActionId}
+        decisionNotes={decisionNotes}
+        onChangeDecisionNote={(attentionId, note) =>
+          setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }))
+        }
+        onResolveAttention={(item, decision, note) =>
+          void handleResolveAttention(item, decision, note)
+        }
+        onSelectThread={(threadId) => void handleSelectThread(threadId)}
+        onOpenPage={(pageId) => void handleOpenPage(pageId)}
+      />
 
       <CreateTopicDialog
         open={createTopicOpen}
