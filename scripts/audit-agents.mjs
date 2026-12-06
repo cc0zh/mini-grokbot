@@ -10,7 +10,7 @@ const enforcementFile =
 // Approved exceptions only: arbitrary text cannot be used to waive a checkable rule.
 const docsOnlyRules = new Set([
   "Use one pnpm package, TypeScript, direct `node:sqlite` SQL (no ORM), Hono REST/SSE, and Zod.",
-  "Use `src/contracts.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.",
+  "Use `src/contracts/index.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.",
   "Consult `elie222/rakazo@903a9e3` for unclear implementation work; retain attribution and Apache-2.0 notices when reusing code.",
   "Stay within task scope; do not add speculative interfaces, persistence, configuration, or abstractions.",
 ]);

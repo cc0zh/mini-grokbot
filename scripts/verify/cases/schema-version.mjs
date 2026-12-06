@@ -10,15 +10,12 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../../../", import.meta.url);
 
-// Child process: the real built service, production relay and Hono node server; no stubs.
 const harness = `
 import { serve } from ${JSON.stringify(import.meta.resolve("@hono/node-server"))};
-import { createRelay } from ${JSON.stringify(new URL("dist/runtime/relay.js", root).href)};
 import { createService } from ${JSON.stringify(new URL("dist/transport/service.js", root).href)};
 const service = createService({
   dbPath: process.env.CASE_DB_PATH,
   accessToken: process.env.CASE_ACCESS_TOKEN,
-  relay: await createRelay(),
 });
 const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 }, (info) => {
   process.stdout.write(JSON.stringify({ port: info.port }) + "\\n");

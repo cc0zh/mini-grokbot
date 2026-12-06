@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { createRelay } from "../runtime/relay.js";
+import { resolveModelConfig } from "../runtime/model-config.js";
 import { createService } from "./service.js";
 
 const port = Number(process.env.PORT ?? "3000");
@@ -12,10 +12,10 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || process.env.PORT?.tri
   throw new Error("PORT must be an integer from 0 to 65535");
 }
 
+await resolveModelConfig(process.env);
 const service = createService({
   dbPath: process.env.DB_PATH ?? "./mini-grokbot.sqlite",
   accessToken: process.env.ACCESS_TOKEN ?? "",
-  relay: await createRelay(),
 });
 const root = fileURLToPath(new URL("../web-ui/", import.meta.url));
 const assets = serveStatic({ root });

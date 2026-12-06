@@ -11,7 +11,6 @@ import {
   pageAnnotationStatusSchema,
   runFailureSchema,
   runStatusSchema,
-  type SseEventName,
   scheduleKindSchema,
   scheduleStatusSchema,
   sessionKindSchema,
@@ -39,7 +38,7 @@ export const PERSISTED_SSE_EVENT_NAMES = [
   "message.committed",
   "run.completed",
   "run.failed",
-] as const satisfies readonly SseEventName[];
+] as const;
 const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
 const schemaVersion = 12;

@@ -8,8 +8,21 @@ import {
   deskSseEvents,
   httpEndpoints,
 } from "../contracts/index.js";
-import { ApiError } from "./api.js";
-import { RequestError } from "./client.js";
+
+export class RequestError extends Error {
+  constructor(readonly status: number) {
+    super(`HTTP ${status}`);
+  }
+}
+
+export class ApiError extends RequestError {
+  constructor(
+    status: number,
+    readonly code: string,
+  ) {
+    super(status);
+  }
+}
 
 export function createDeskApi(request: typeof fetch, accessToken?: string) {
   const {

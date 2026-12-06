@@ -12,6 +12,6 @@
 | Do not add unit tests. Put new end-to-end cases in `scripts/verify/cases/`.                                                    | [CI diff audit](scripts/audit-diff.mjs)                                                |
 | Pin both Pi SDK dependencies to exact `1.7.0` and `engines.node` to `>=22.19.0`.                                               | [Manifest audit in CI](scripts/audit-agents.mjs)                                       |
 | Use one pnpm package, TypeScript, direct `node:sqlite` SQL (no ORM), Hono REST/SSE, and Zod.                                   | docs-only: [V1 handoff](docs/handoff.md)                                               |
-| Use `src/contracts.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.                | docs-only: [V1 handoff](docs/handoff.md)                                               |
+| Use `src/contracts/index.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.          | docs-only: [V1 handoff](docs/handoff.md)                                               |
 | Consult `elie222/rakazo@903a9e3` for unclear implementation work; retain attribution and Apache-2.0 notices when reusing code. | docs-only: [V1 handoff](docs/handoff.md)                                               |
 | Stay within task scope; do not add speculative interfaces, persistence, configuration, or abstractions.                        | docs-only: [V1 handoff](docs/handoff.md)                                               |

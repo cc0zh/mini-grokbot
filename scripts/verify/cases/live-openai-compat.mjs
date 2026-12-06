@@ -5,23 +5,25 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sseEvents } from "../../../dist/contracts/index.js";
+import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { CommandDeskStore } from "../../../dist/state/command-desk.js";
+import { openDatabase } from "../../../dist/state/db.js";
 import { startChild, stopChild } from "../server-process.mjs";
-import { expectT2Json, waitForT2Fixture } from "../service.mjs";
-import { closeServer, readEvents } from "../shared.mjs";
 
 const model = "fixture-chat-model";
 const key = "offline-bearer-credential";
-const callId = "call_page_37";
 const blocks = ["已确认 🚀", "待确认"];
-const reply = ["整理完成：", "请看简报。"];
+
+async function closeServer(server) {
+  await new Promise((resolve) => server.close(resolve));
+}
 
 export default async function verifyLiveOpenAiCompat() {
-  let scenario;
-  let requests = 0;
   let discoveries = 0;
+  let maxTokensSeen = 0;
+  let sawWritePageToolCall = false;
   let fixtureError;
-  const closed = Promise.withResolvers();
+
   const upstream = createServer(async (req, res) => {
     try {
       if (req.method === "GET" && req.url === "/models") {
@@ -37,51 +39,90 @@ export default async function verifyLiveOpenAiCompat() {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
       assert.equal(body.model, model);
       assert.equal(body.stream, true);
-      assert(
-        body.tools?.some((tool) => tool.type === "function" && tool.function.name === "write_page"),
-        "write_page not declared",
+      const tokenCap = body.max_completion_tokens ?? body.max_tokens;
+      if (typeof tokenCap === "number") {
+        maxTokensSeen = Math.max(maxTokensSeen, tokenCap);
+      }
+
+      const toolNames = new Set(
+        (body.tools ?? []).map((t) => (t.type === "function" ? t.function?.name : "")),
       );
-      const attempt = ++requests;
+      const lastMsg = body.messages?.at(-1);
+      const lastUserText = [...(body.messages ?? [])]
+        .reverse()
+        .find((m) => m.role === "user")?.content;
+      const lastUserStr = typeof lastUserText === "string" ? lastUserText : "";
+
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const chunk = (delta, finish_reason = null) => {
-        const frame = {
-          id: `chatcmpl-${attempt}`,
-          object: "chat.completion.chunk",
-          created: 1,
-          model,
-          choices: [{ index: 0, delta, finish_reason }],
-        };
-        res.write(`data: ${JSON.stringify(frame)}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            id: `chatcmpl-${randomUUID().slice(0, 8)}`,
+            object: "chat.completion.chunk",
+            created: 1,
+            model,
+            choices: [{ index: 0, delta, finish_reason }],
+          })}\n\n`,
+        );
       };
       chunk({ role: "assistant" });
-      if (scenario === "page" && attempt === 1) {
-        const args = JSON.stringify({ change: { operation: "create", blocks } });
-        const split = args.indexOf("🚀");
-        const start = { name: "write_page", arguments: args.slice(0, split) };
-        chunk({ tool_calls: [{ index: 0, id: callId, type: "function", function: start }] });
-        chunk({ tool_calls: [{ index: 0, function: { arguments: args.slice(split) } }] });
-        chunk({}, "tool_calls");
-      } else if (scenario === "page") {
-        assert.equal(attempt, 2, "one follow-up completion after the tool call");
-        const tool = body.messages.at(-1);
-        assert.equal(tool.role, "tool");
-        assert.equal(tool.tool_call_id, callId);
-        const result = Array.isArray(tool.content)
-          ? tool.content.map((part) => part.text).join("")
-          : tool.content;
-        assert.deepEqual(JSON.parse(result), { accepted: true });
-        for (const content of reply) chunk({ content });
-        chunk({}, "stop");
-      } else {
-        assert.equal(attempt, 1, `${scenario} must not retry`);
-        chunk({ content: `partial ${scenario}` });
-        if (scenario === "cancel") {
-          // No finish, end or timeout here: only the real client can close this response.
-          res.once("close", () => closed.resolve());
-          return;
+
+      if (toolNames.has("dispatch_worker")) {
+        if (lastMsg?.role === "tool") {
+          chunk({ content: "已派发到「岗位面试准备」。" });
+          chunk({}, "stop");
+        } else if (lastUserStr.includes("<desk-updates")) {
+          chunk({ content: "活页已写好，可直接右侧查看。" });
+          chunk({}, "stop");
+        } else {
+          const callId = `call_sec_${randomUUID().slice(0, 8)}`;
+          const args = JSON.stringify({
+            topicId: "topic-interview",
+            brief: "整理面试活页",
+            prompt: "帮我整理面试活页并落库",
+            requiresApproval: false,
+          });
+          chunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: callId,
+                type: "function",
+                function: { name: "dispatch_worker", arguments: args },
+              },
+            ],
+          });
+          chunk({}, "tool_calls");
         }
-        if (scenario === "length") chunk({}, "length");
-        else assert.equal(scenario, "no-finish");
+      } else if (toolNames.has("write_page")) {
+        if (lastMsg?.role === "tool") {
+          const raw = Array.isArray(lastMsg.content)
+            ? lastMsg.content.map((p) => p.text ?? "").join("")
+            : lastMsg.content;
+          assert.equal(JSON.parse(raw).accepted, true, "write_page tool result must be accepted");
+          chunk({ content: "整理完成：请看活页。" });
+          chunk({}, "stop");
+        } else {
+          sawWritePageToolCall = true;
+          const callId = `call_wrk_${randomUUID().slice(0, 8)}`;
+          const args = JSON.stringify({ change: { operation: "create", blocks } });
+          const split = args.indexOf("🚀");
+          chunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: callId,
+                type: "function",
+                function: { name: "write_page", arguments: args.slice(0, split) },
+              },
+            ],
+          });
+          chunk({ tool_calls: [{ index: 0, function: { arguments: args.slice(split) } }] });
+          chunk({}, "tool_calls");
+        }
+      } else {
+        chunk({ content: "OK" });
+        chunk({}, "stop");
       }
       res.end("data: [DONE]\n\n");
     } catch (error) {
@@ -92,110 +133,101 @@ export default async function verifyLiveOpenAiCompat() {
   });
 
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-live-api-"));
+  const dbPath = join(dir, "live.sqlite");
+  {
+    const seedDb = openDatabase(dbPath);
+    try {
+      const store = new CommandDeskStore(seedDb);
+      store.transaction(() => {
+        store.ensureSecretarySession();
+        store.createTopic({
+          id: "topic-interview",
+          title: "岗位面试准备",
+          capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+          autoDispatch: false,
+          memoryDoc: "Redis 限流重点。",
+        });
+      });
+    } finally {
+      seedDb.close();
+    }
+  }
+
   const token = randomUUID();
   let running;
   try {
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
-    running = await startChild(join(dir, "live.sqlite"), token, {
+    running = await startChild(dbPath, token, {
       AI_MODE: "live",
       OPENAI_MODEL: model,
       OPENAI_API_KEY: key,
       OPENAI_BASE_URL: `http://127.0.0.1:${upstream.address().port}`,
     });
-    assert.equal(discoveries, 0, "live startup must not block on context discovery");
-    const request = (path, options = {}) =>
-      fetch(`${running.origin}${path}`, {
+    assert.equal(discoveries, 0, "live startup must not block on /models discovery");
+
+    const api = async (path, init = {}) => {
+      const res = await fetch(`${running.origin}${path}`, {
         signal: AbortSignal.timeout(10_000),
-        ...options,
-        headers: { Authorization: `Bearer ${token}`, ...options.headers },
+        ...init,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(init.body ? { "Content-Type": "application/json" } : {}),
+          ...init.headers,
+        },
       });
-    const { groups } = await expectT2Json(await request("/api/v1/workspace"), 200);
-    const thread = `/api/v1/threads/${encodeURIComponent(groups[0].id)}`;
-    const snapshot = async () => expectT2Json(await request(thread), 200);
-    let persistedPage;
-    for (scenario of ["page", "length", "no-finish", "cancel"]) {
-      requests = 0;
-      const before = await snapshot();
-      const { run } = await expectT2Json(
-        await request(`${thread}/runs`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ submissionId: scenario, text: `@简报整理 ${scenario}` }),
-        }),
-        202,
-      );
-      const feed = await request(`${thread}/events`, {
-        headers: { "Last-Event-ID": `${before.eventEpoch}:${before.eventCursor}` },
-      });
-      assert.equal(feed.status, 200);
-      const deltas = [];
-      let terminal;
-      for await (const { event, data } of readEvents(feed.body)) {
-        const frame = sseEvents[event].parse(JSON.parse(data));
-        if (fixtureError) throw fixtureError;
-        if (event === "run.text_delta") {
-          assert.equal(frame.runId, run.id);
-          deltas.push(frame.text);
-          if (scenario === "cancel") {
-            const cancelled = await expectT2Json(
-              await request(`${thread}/runs/${run.id}/cancel`, { method: "POST" }),
-              200,
-            );
-            assert.equal(cancelled.reason, "interrupted");
-          }
-        }
-        if (event === "run.failed" || event === "run.completed") {
-          terminal = frame.run ?? frame;
-          break;
-        }
+      return { status: res.status, body: await res.json() };
+    };
+
+    const send = await api("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        topicId: "topic-interview",
+        text: "帮我整理面试活页",
+      }),
+    });
+    assert.equal(send.status, 200);
+
+    const deadline = Date.now() + 15_000;
+    let pageId = "";
+    while (Date.now() < deadline) {
+      if (fixtureError) throw fixtureError;
+      const desk = await api("/api/v1/desk");
+      const sec = await api("/api/v1/desk/sessions/secretary");
+      const topic = desk.body.topics.find((t) => t.id === "topic-interview");
+      const worker = topic?.workers?.[0];
+      const page = topic?.pages?.[0];
+      const last = sec.body.messages?.at(-1);
+      if (
+        worker &&
+        worker.workerState !== "running" &&
+        page &&
+        last?.author === "bot" &&
+        sec.body.messages.some((m) => m.text.includes("<desk-updates"))
+      ) {
+        pageId = page.id;
+        break;
       }
-      assert.equal(terminal?.id, run.id, `${scenario}: missing terminal event`);
-      const after = await snapshot();
-      assert.deepEqual(after.latestRun, terminal);
-      assert.deepEqual(after.drafts, []);
-      const replies = after.messages.filter((msg) => msg.runId === run.id);
-      if (scenario === "page") {
-        assert.equal(
-          terminal.status,
-          "completed",
-          `tool round trip ended ${terminal.status}/${terminal.reason}`,
-        );
-        assert.equal(requests, 2);
-        assert.deepEqual(deltas, reply);
-        assert.deepEqual(
-          replies.map((msg) => msg.text),
-          [reply.join("")],
-        );
-        persistedPage = after.page;
-        assert.deepEqual(
-          persistedPage?.blocks.map((block) => block.text),
-          blocks,
-        );
-      } else {
-        assert.equal(terminal.status, "failed", `${scenario} must not commit a partial answer`);
-        assert.equal(
-          terminal.reason,
-          scenario === "cancel"
-            ? "interrupted"
-            : scenario === "length"
-              ? "model_output_truncated"
-              : "model_error",
-        );
-        assert.equal(requests, 1);
-        assert.deepEqual(replies, []);
-        assert.deepEqual(after.page, persistedPage);
-        if (scenario === "cancel") {
-          assert.deepEqual(deltas, ["partial cancel"]);
-          await waitForT2Fixture(closed.promise, AbortSignal.timeout(3_000)).catch(() => {
-            assert.fail("cancel did not close the upstream streaming response before cleanup");
-          });
-        }
-      }
+      await new Promise((r) => setTimeout(r, 150));
     }
-    assert.equal(discoveries, 1, "discover context once on first model use, then cache it");
+    assert(pageId, "live OpenAI-compatible round trip must persist a Desk Page");
+    const pageDetail = await api(`/api/v1/desk/pages/${encodeURIComponent(pageId)}`);
+    assert.equal(pageDetail.status, 200);
+    assert.deepEqual(
+      pageDetail.body.blocks.map((b) => b.text),
+      blocks,
+    );
+    assert.equal(sawWritePageToolCall, true);
+    assert.equal(
+      discoveries,
+      0,
+      "live agent uses configured/default context window without blocking on /models",
+    );
+    assert(maxTokensSeen >= 8_192, `live max_tokens should be >= 8192, got ${maxTokensSeen}`);
+
     console.log(
-      "live-openai-compat: tool round trip persisted Page; length classified as truncation, missing finish as model_error; cancel closed upstream",
+      "live-openai-compat: split UTF-8 write_page SSE tool call -> callback persisted Page with max_tokens>=8192",
     );
   } finally {
     try {

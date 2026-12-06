@@ -26,9 +26,35 @@ jobs:
       - run: node scripts/audit-agents.mjs
       - run: pnpm typecheck
       - run: pnpm build
+      - run: pnpm run verify:p0
       - run: node scripts/verify-bot-team.mjs
         env:
           AI_MODE: mock
+
+  desk-e2e:
+    name: desk-e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.4.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright-core install --with-deps chromium
+      - run: pnpm build
+      - name: Run Command Desk E2E suites (P1-P5)
+        env:
+          AI_MODE: mock
+        run: |
+          node scripts/verify-p1.mjs --screenshots "${{ runner.temp }}/p1"
+          node scripts/verify-p2.mjs --screenshots "${{ runner.temp }}/p2"
+          node scripts/verify-p3.mjs --screenshots "${{ runner.temp }}/p3"
+          node scripts/verify-p4.mjs --screenshots "${{ runner.temp }}/p4"
+          node scripts/verify-p5.mjs --screenshots "${{ runner.temp }}/p5"
 
   diff-policy-audit:
     name: diff-policy-audit

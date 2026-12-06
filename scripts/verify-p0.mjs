@@ -46,12 +46,10 @@ await runCheck(
     runNode(["node_modules/@biomejs/biome/bin/biome", "check", "."], "biome check");
 
     const coreFiles = [
-      "src/orchestration/runs.ts",
-      "src/orchestration/run-effects.ts",
-      "src/orchestration/relay.ts",
+      "src/orchestration/desk-coordinator.ts",
+      "src/orchestration/command-desk.ts",
+      "src/runtime/command-desk-agent.ts",
       "src/runtime/tools.ts",
-      "src/runtime/pi.ts",
-      "src/runtime/relay.ts",
       "src/presets/index.ts",
     ];
     const forbiddenPattern =

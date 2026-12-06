@@ -32,7 +32,8 @@ function rememberCredential(token: string) {
 
 function canSendCredential(token: string) {
   const authorization = `Bearer ${token}`;
-  if (!httpEndpoints.workspace.request.headers.safeParse({ authorization }).success) return false;
+  if (!httpEndpoints.deskSnapshot.request.headers.safeParse({ authorization }).success)
+    return false;
   try {
     new Headers({ authorization });
     return true;
