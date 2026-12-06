@@ -1,18 +1,19 @@
 import {
-  Bot,
   ChevronDown,
   ChevronRight,
+  Command,
   FileText,
-  FolderKanban,
+  Folder,
+  Inbox,
   Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Search,
-  Sparkles,
   Sun,
 } from "lucide-react";
+import { motion } from "motion/react";
 import type { DeskTopicView } from "../../contracts/index.js";
 import { getWorkerStateDisplay } from "./meta.js";
 import type { ThemeMode } from "./theme.js";
@@ -26,6 +27,7 @@ const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string }> = [
 export function SidebarNav({
   topics,
   activeThreadId,
+  activePageId,
   isSecretaryView,
   isSplitPageOpen,
   compact,
@@ -44,6 +46,7 @@ export function SidebarNav({
 }: {
   topics: DeskTopicView[];
   activeThreadId: string;
+  activePageId: string | null;
   isSecretaryView: boolean;
   isSplitPageOpen: boolean;
   compact: boolean;
@@ -60,24 +63,39 @@ export function SidebarNav({
   onToggleCompact: () => void;
   onChangeThemeMode: (mode: ThemeMode) => void;
 }) {
-  const widthClass = compact ? "w-[68px]" : isSplitPageOpen ? "w-[216px]" : "w-[260px]";
+  const widthClass = compact ? "w-[60px]" : isSplitPageOpen ? "w-[224px]" : "w-[248px]";
 
   return (
     <aside
       data-testid="desk-sidebar"
       data-compact={compact ? "true" : "false"}
       aria-label="指挥台导航"
-      className={`desk-spring-width rk-scroll flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar p-2.5 text-sidebar-foreground ${widthClass}`}
+      className={`apple-vibrancy-sidebar apple-spring-width flex shrink-0 flex-col text-sidebar-foreground select-none ${widthClass}`}
     >
-      <div className="mb-2.5 flex items-center justify-between px-1.5 pt-1">
+      {/* Top Toolbar */}
+      <div className="flex h-12 shrink-0 items-center justify-between px-3">
         {!compact ? (
           <div className="flex min-w-0 items-center gap-2">
-            <Sparkles size={15} className="shrink-0 text-status-working" />
-            <span className="truncate text-body font-semibold tracking-tight">AI 指挥台</span>
+            <span className="grid size-6 shrink-0 place-items-center rounded-[7px] bg-primary text-primary-foreground shadow-sm">
+              <Command size={13} strokeWidth={2.2} />
+            </span>
+            <span className="truncate text-body-sm font-semibold tracking-[-0.015em]">
+              AI 指挥台
+            </span>
           </div>
         ) : (
-          <Sparkles size={16} className="mx-auto text-status-working" />
+          <button
+            type="button"
+            data-testid="sidebar-expand-btn"
+            aria-label="展开侧边栏"
+            title="展开侧边栏 (⌘\)"
+            onClick={onToggleCompact}
+            className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <PanelLeftOpen size={15} strokeWidth={1.8} />
+          </button>
         )}
+
         {!compact ? (
           <button
             type="button"
@@ -85,117 +103,110 @@ export function SidebarNav({
             aria-label="收起侧边栏"
             title="收起侧边栏 (⌘\)"
             onClick={onToggleCompact}
-            className="grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground transition hover:bg-sidebar-accent hover:text-foreground"
+            className="apple-press apple-hit-slop grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
-            <PanelLeftClose size={14} />
+            <PanelLeftClose size={14} strokeWidth={1.8} />
           </button>
         ) : null}
       </div>
 
-      {compact ? (
-        <div className="mb-2 flex flex-col items-center gap-1.5">
-          <button
-            type="button"
-            data-testid="sidebar-expand-btn"
-            aria-label="展开侧边栏"
-            title="展开侧边栏 (⌘\)"
-            onClick={onToggleCompact}
-            className="grid size-9 place-items-center rounded-xl text-muted-foreground transition hover:bg-sidebar-accent hover:text-foreground"
-          >
-            <PanelLeftOpen size={16} />
-          </button>
+      {/* Spotlight Search Trigger */}
+      <div className="px-2.5 pb-2">
+        {compact ? (
           <button
             type="button"
             data-testid="open-command-palette-btn"
             aria-label="打开命令面板"
-            title="命令面板 (⌘K)"
+            title="搜索或命令 (⌘K)"
             onClick={onOpenCommandPalette}
-            className="grid size-9 place-items-center rounded-xl border border-sidebar-border bg-background/40 text-muted-foreground transition hover:bg-sidebar-accent hover:text-foreground"
+            className="apple-press mx-auto grid size-9 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
-            <Search size={15} />
+            <Search size={15} strokeWidth={1.8} />
           </button>
-        </div>
-      ) : (
+        ) : (
+          <button
+            type="button"
+            data-testid="open-command-palette-btn"
+            onClick={onOpenCommandPalette}
+            className="apple-press flex w-full items-center justify-between gap-2 rounded-lg bg-secondary/85 px-2.5 py-1.5 text-caption text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <Search size={13} strokeWidth={1.9} className="shrink-0 opacity-75" />
+              <span className="truncate">搜索</span>
+            </span>
+            <kbd className="tabular-nums shrink-0 font-mono text-[10px] text-faint-foreground">
+              ⌘K
+            </kbd>
+          </button>
+        )}
+      </div>
+
+      {/* Global Secretary Item */}
+      <div className="px-2.5">
         <button
           type="button"
-          data-testid="open-command-palette-btn"
-          onClick={onOpenCommandPalette}
-          className="mb-2.5 flex items-center justify-between gap-2 rounded-xl border border-sidebar-border/90 bg-background/45 px-2.5 py-1.5 text-caption text-muted-foreground transition hover:border-border hover:bg-sidebar-accent/70 hover:text-foreground"
+          data-testid="nav-secretary"
+          aria-current={isSecretaryView ? "page" : undefined}
+          title="秘书"
+          onClick={() => onSelectThread("secretary")}
+          className={`apple-press relative flex w-full items-center rounded-lg transition ${
+            compact
+              ? "justify-center p-2"
+              : "justify-between px-2.5 py-1.5 text-start text-body-sm font-medium"
+          } ${
+            isSecretaryView
+              ? "surface-control font-semibold text-foreground"
+              : "text-foreground/90 hover:bg-sidebar-accent"
+          }`}
         >
-          <span className="flex items-center gap-1.5 truncate">
-            <Search size={13} className="shrink-0" />
-            <span className="truncate">快速跳转或命令…</span>
+          <span className="flex items-center gap-2">
+            <Inbox size={16} strokeWidth={isSecretaryView ? 2.1 : 1.75} className="shrink-0" />
+            {!compact ? <span>秘书</span> : null}
           </span>
-          <kbd className="shrink-0 rounded border border-sidebar-border bg-sidebar px-1.5 py-0.5 font-mono text-[10px] leading-none">
-            ⌘K
-          </kbd>
+          {!compact && openAttentionCount > 0 ? (
+            <span
+              data-testid="secretary-attention-badge"
+              className="tabular-nums rounded-full bg-[var(--attention-dot)]/18 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-[var(--attention-dot)]"
+            >
+              {openAttentionCount}
+            </span>
+          ) : null}
         </button>
-      )}
+      </div>
 
-      <button
-        type="button"
-        data-testid="nav-secretary"
-        aria-current={isSecretaryView ? "page" : undefined}
-        title="秘书"
-        onClick={() => onSelectThread("secretary")}
-        className={`flex items-center rounded-xl transition ${
-          compact
-            ? "justify-center p-2.5"
-            : "justify-between px-3 py-2 text-start text-body-sm font-medium"
-        } ${
-          isSecretaryView
-            ? "bg-sidebar-accent text-foreground shadow-2xs"
-            : "hover:bg-sidebar-accent/70"
-        }`}
-      >
-        <span className="flex items-center gap-2.5">
-          <Bot size={17} className="shrink-0 text-status-working" />
-          {!compact ? <span>秘书</span> : null}
-        </span>
-        {!compact && openAttentionCount > 0 ? (
-          <span
-            data-testid="secretary-attention-badge"
-            className="rounded-full bg-warning/20 px-2 py-0.5 text-caption font-semibold text-warning"
-          >
-            {openAttentionCount}
-          </span>
-        ) : null}
-      </button>
-
+      {/* Topics Section Header */}
       {!compact ? (
-        <div className="mt-4 mb-1.5 flex items-center justify-between px-2">
-          <span className="text-caption font-medium tracking-wide text-muted-foreground">
+        <div className="mt-4 mb-1 flex items-center justify-between px-4">
+          <span className="text-[11px] font-semibold tracking-[0.03em] text-faint-foreground uppercase">
             长期主题
           </span>
           <button
             type="button"
             data-testid="create-topic-btn"
             onClick={onOpenCreateTopic}
-            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-caption font-medium text-foreground transition hover:bg-sidebar-accent"
+            className="apple-press apple-hit-slop inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-caption font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
-            <Plus size={13} />
-            新建
+            <Plus size={12} strokeWidth={2} />
+            <span>新建</span>
           </button>
         </div>
       ) : (
-        <div className="mt-3 mb-1.5 flex justify-center">
+        <div className="mt-3 mb-1 flex justify-center">
           <button
             type="button"
             data-testid="create-topic-btn"
             aria-label="新建长期主题"
             title="新建长期主题"
             onClick={onOpenCreateTopic}
-            className="grid size-9 place-items-center rounded-xl text-muted-foreground transition hover:bg-sidebar-accent hover:text-foreground"
+            className="apple-press grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
-            <Plus size={16} />
+            <Plus size={15} strokeWidth={1.9} />
           </button>
         </div>
       )}
 
-      <nav
-        aria-label="长期主题列表"
-        className="rk-scroll flex-1 space-y-1.5 overflow-y-auto pr-0.5"
-      >
+      {/* Flat macOS Source List */}
+      <nav aria-label="长期主题列表" className="apple-scroll flex-1 space-y-0.5 px-2.5 pb-3">
         {topics.map((topic) => {
           const collapsed = Boolean(collapsedTopics[topic.id]);
           if (compact) {
@@ -209,34 +220,40 @@ export function SidebarNav({
                   onSelectTopic(topic.id);
                   onToggleCompact();
                 }}
-                className="mx-auto grid size-9 place-items-center rounded-xl border border-sidebar-border/80 bg-background/30 text-muted-foreground transition hover:bg-sidebar-accent hover:text-foreground"
+                className="apple-press mx-auto grid size-9 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
               >
-                <FolderKanban size={15} />
+                <Folder size={15} strokeWidth={1.8} />
               </button>
             );
           }
+
           return (
-            <div
-              key={topic.id}
-              data-testid={`topic-item-${topic.id}`}
-              className="rounded-xl border border-sidebar-border/70 bg-background/25 p-1 transition hover:border-sidebar-border"
-            >
+            <div key={topic.id} data-testid={`topic-item-${topic.id}`} className="py-0.5">
               <button
                 type="button"
                 onClick={() => {
                   onSelectTopic(topic.id);
                   onToggleTopicCollapse(topic.id);
                 }}
-                className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-start text-body-sm font-medium transition hover:bg-sidebar-accent"
+                className="apple-press flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-start text-label font-medium text-foreground/90 hover:bg-sidebar-accent"
               >
-                {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                <FolderKanban size={14} className="shrink-0 text-muted-foreground" />
+                <span className="text-faint-foreground">
+                  {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                </span>
+                <Folder
+                  size={14}
+                  strokeWidth={1.9}
+                  className="shrink-0 text-[var(--folder-blue)]"
+                  fill="currentColor"
+                  fillOpacity={0.18}
+                />
                 <span className="flex-1 truncate" dir="auto">
                   {topic.title}
                 </span>
               </button>
+
               {!collapsed ? (
-                <div className="mt-0.5 space-y-0.5 pl-3">
+                <div className="mt-0.5 space-y-0.5 pl-4">
                   {topic.workers.map((worker) => {
                     const meta = getWorkerStateDisplay(worker);
                     const active = activeThreadId === worker.id;
@@ -248,42 +265,54 @@ export function SidebarNav({
                         data-worker-status={meta.statusKey}
                         aria-current={active ? "page" : undefined}
                         onClick={() => onSelectThread(worker.id)}
-                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-label transition ${
+                        className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
                           active
-                            ? "bg-sidebar-accent text-foreground"
-                            : "hover:bg-sidebar-accent/60"
+                            ? "surface-control font-medium text-foreground"
+                            : "text-foreground/80 hover:bg-sidebar-accent hover:text-foreground"
                         }`}
                       >
-                        <span className={`size-2 shrink-0 rounded-full ${meta.dotClass}`} />
+                        <span className={`size-[7px] shrink-0 rounded-full ${meta.dotClass}`} />
                         <span className="flex-1 truncate" dir="auto">
                           {worker.name}
                         </span>
-                        <span className="shrink-0 text-caption text-muted-foreground">
+                        <span className="shrink-0 text-[11px] text-faint-foreground">
                           {meta.label}
                         </span>
                       </button>
                     );
                   })}
-                  {topic.pages.map((page) => (
-                    <button
-                      key={page.id}
-                      type="button"
-                      data-testid={`nav-page-${page.id}`}
-                      onClick={() => onOpenPage(page.id)}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-label text-muted-foreground transition hover:bg-sidebar-accent/60 hover:text-foreground"
-                    >
-                      <FileText
-                        size={13}
-                        className={`shrink-0 ${page.kind === "hub" ? "text-status-working" : "text-muted-foreground"}`}
-                      />
-                      <span className="flex-1 truncate" dir="auto">
-                        {page.title}
-                      </span>
-                      <span className="shrink-0 text-caption opacity-70">
-                        {page.kind === "hub" ? "总览" : `v${page.version}`}
-                      </span>
-                    </button>
-                  ))}
+
+                  {topic.pages.map((page) => {
+                    const isOpen = activePageId === page.id;
+                    return (
+                      <button
+                        key={page.id}
+                        type="button"
+                        data-testid={`nav-page-${page.id}`}
+                        onClick={() => onOpenPage(page.id)}
+                        className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
+                          isOpen
+                            ? "bg-sidebar-accent font-medium text-foreground"
+                            : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                        }`}
+                      >
+                        <FileText
+                          size={13}
+                          strokeWidth={1.8}
+                          className={`shrink-0 ${
+                            page.kind === "hub" ? "text-primary" : "text-faint-foreground"
+                          }`}
+                        />
+                        <span className="flex-1 truncate" dir="auto">
+                          {page.title}
+                        </span>
+                        <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">
+                          {page.kind === "hub" ? "总览" : `v${page.version}`}
+                        </span>
+                      </button>
+                    );
+                  })}
+
                   <button
                     type="button"
                     data-testid={`create-subpage-${topic.id}`}
@@ -293,10 +322,12 @@ export function SidebarNav({
                         topic.pages.some((p) => p.kind === "hub"),
                       )
                     }
-                    className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-start text-caption text-faint-foreground transition hover:bg-sidebar-accent/50 hover:text-foreground"
+                    className="apple-press flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-start text-caption text-faint-foreground hover:bg-sidebar-accent/70 hover:text-foreground"
                   >
                     <Plus size={12} />
-                    {topic.pages.some((p) => p.kind === "hub") ? "新建子活页" : "新建主题总览页"}
+                    <span>
+                      {topic.pages.some((p) => p.kind === "hub") ? "新建子活页" : "新建总览页"}
+                    </span>
                   </button>
                 </div>
               ) : null}
@@ -305,8 +336,8 @@ export function SidebarNav({
         })}
       </nav>
 
-      {/* Footer: 3-Way Segmented Theme Control */}
-      <div className="mt-2.5 border-t border-sidebar-border/80 pt-2.5">
+      {/* Footer: Motion Shared-Layout Spring Segmented Theme Control */}
+      <div className="shrink-0 border-t border-sidebar-border p-2.5">
         {compact ? (
           <button
             type="button"
@@ -318,21 +349,21 @@ export function SidebarNav({
               const next = order[(order.indexOf(themeMode) + 1) % order.length] ?? "system";
               onChangeThemeMode(next);
             }}
-            className="mx-auto grid size-9 place-items-center rounded-xl text-muted-foreground transition hover:bg-sidebar-accent hover:text-foreground"
+            className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
             {themeMode === "light" ? (
-              <Sun size={15} />
+              <Sun size={14} />
             ) : themeMode === "dark" ? (
-              <Moon size={15} />
+              <Moon size={14} />
             ) : (
-              <Monitor size={15} />
+              <Monitor size={14} />
             )}
           </button>
         ) : (
           <fieldset
             aria-label="主题外观"
             data-testid="theme-segmented-control"
-            className="grid grid-cols-3 gap-1 rounded-xl bg-background/50 p-1"
+            className="grid grid-cols-3 gap-0.5 rounded-[10px] bg-secondary/95 p-0.5"
           >
             {THEME_OPTIONS.map((opt) => {
               const active = themeMode === opt.mode;
@@ -343,20 +374,27 @@ export function SidebarNav({
                   aria-pressed={active}
                   data-testid={`theme-option-${opt.mode}`}
                   onClick={() => onChangeThemeMode(opt.mode)}
-                  className={`inline-flex items-center justify-center gap-1 rounded-lg py-1 text-caption transition ${
-                    active
-                      ? "bg-card font-medium text-foreground shadow-2xs"
-                      : "text-muted-foreground hover:text-foreground"
+                  className={`relative inline-flex items-center justify-center gap-1 rounded-[7.5px] py-1 text-[11px] font-medium transition-colors ${
+                    active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  {opt.mode === "light" ? (
-                    <Sun size={12} />
-                  ) : opt.mode === "dark" ? (
-                    <Moon size={12} />
-                  ) : (
-                    <Monitor size={12} />
-                  )}
-                  <span>{opt.label}</span>
+                  {active ? (
+                    <motion.span
+                      layoutId="theme-segmented-thumb"
+                      transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.7 }}
+                      className="surface-control absolute inset-0 rounded-[7.5px]"
+                    />
+                  ) : null}
+                  <span className="relative z-10 inline-flex items-center gap-1">
+                    {opt.mode === "light" ? (
+                      <Sun size={11} />
+                    ) : opt.mode === "dark" ? (
+                      <Moon size={11} />
+                    ) : (
+                      <Monitor size={11} />
+                    )}
+                    <span>{opt.label}</span>
+                  </span>
                 </button>
               );
             })}

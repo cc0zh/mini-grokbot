@@ -1,0 +1,171 @@
+import { Select } from "@base-ui/react/select";
+import { ArrowUp, Check, ChevronDown, Folder, Laptop, Loader2 } from "lucide-react";
+import { useEffect, useRef } from "react";
+import type { DeskTopicView } from "../../contracts/index.js";
+
+export function ComposerBar({
+  isSecretaryView,
+  topics,
+  selectedTopicId,
+  onSelectTopic,
+  draft,
+  onChangeDraft,
+  sending,
+  workerRunning,
+  openAttentionCount,
+  onSend,
+}: {
+  isSecretaryView: boolean;
+  topics: DeskTopicView[];
+  selectedTopicId: string;
+  onSelectTopic: (topicId: string) => void;
+  draft: string;
+  onChangeDraft: (value: string) => void;
+  sending: boolean;
+  workerRunning: boolean;
+  openAttentionCount: number;
+  onSend: () => void;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    void draft;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(180, Math.max(40, el.scrollHeight))}px`;
+  }, [draft]);
+
+  const activeTopic = topics.find((t) => t.id === selectedTopicId) ?? topics[0];
+  const activeTopicTitle = activeTopic?.title ?? "选择主题";
+  const activePageCount = activeTopic?.pages.length ?? 0;
+
+  const placeholder = isSecretaryView
+    ? "向秘书下达任务，或聊聊下一步…"
+    : workerRunning
+      ? "Worker 执行中 · 直接发消息可中场插话（steer）…"
+      : "直接向当前 Worker 发送指令（将进入旁路接管）…";
+
+  return (
+    <div data-testid="desk-composer" className="shrink-0 px-4 pt-1 pb-3.5 sm:px-6">
+      <div className="mx-auto w-full max-w-[44rem]">
+        {/* Kettu-style whisper-quiet status heartbeat above composer */}
+        {openAttentionCount > 0 || workerRunning ? (
+          <div className="mb-1.5 flex items-center gap-2 px-1 text-[11px] text-muted-foreground">
+            <span
+              className={`size-2 rounded-full ${
+                openAttentionCount > 0
+                  ? "bg-[var(--attention-dot)] ring-4 ring-[var(--attention-dot)]/20"
+                  : "animate-pulse bg-primary ring-4 ring-primary/20"
+              }`}
+            />
+            <span className="tabular-nums">
+              {openAttentionCount > 0
+                ? `${openAttentionCount} 项等待你处理`
+                : "Worker 正在后台执行中…"}
+            </span>
+          </div>
+        ) : null}
+
+        {/* Kettu Dual-Tier Composer Container (Input + Attached Bottom Telemetry Footer) */}
+        <div className="surface-composer overflow-hidden rounded-2xl transition-shadow focus-within:ring-2 focus-within:ring-primary/20">
+          <div className="px-3.5 pt-2.5 pb-2">
+            <textarea
+              ref={textareaRef}
+              data-testid="desk-input"
+              rows={1}
+              value={draft}
+              onChange={(e) => onChangeDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  onSend();
+                }
+              }}
+              placeholder={placeholder}
+              className="max-h-[180px] min-h-[40px] w-full resize-none bg-transparent py-1 text-body-sm leading-relaxed text-foreground placeholder:text-faint-foreground focus:outline-none"
+            />
+
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              {isSecretaryView && topics.length > 0 ? (
+                <Select.Root
+                  value={selectedTopicId}
+                  onValueChange={(val) => {
+                    if (typeof val === "string") onSelectTopic(val);
+                  }}
+                >
+                  <Select.Trigger
+                    data-testid="topic-selector"
+                    aria-label="选择派发主题"
+                    className="apple-press inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                  >
+                    <Folder size={13} className="text-[var(--folder-blue)]" />
+                    <Select.Value>{activeTopicTitle}</Select.Value>
+                    <Select.Icon className="opacity-60">
+                      <ChevronDown size={12} />
+                    </Select.Icon>
+                  </Select.Trigger>
+                  <Select.Portal>
+                    <Select.Positioner sideOffset={6} align="start" className="z-50">
+                      <Select.Popup className="surface-popover min-w-[11rem] overflow-hidden rounded-xl p-1 text-caption text-popover-foreground">
+                        {topics.map((topic) => (
+                          <Select.Item
+                            key={topic.id}
+                            value={topic.id}
+                            data-testid={`topic-option-${topic.id}`}
+                            className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-foreground outline-none data-[highlighted]:bg-primary data-[highlighted]:text-primary-foreground"
+                          >
+                            <Select.ItemText>{topic.title}</Select.ItemText>
+                            <Select.ItemIndicator>
+                              <Check size={12} strokeWidth={2.4} />
+                            </Select.ItemIndicator>
+                          </Select.Item>
+                        ))}
+                      </Select.Popup>
+                    </Select.Positioner>
+                  </Select.Portal>
+                </Select.Root>
+              ) : (
+                <span className="text-[11px] text-faint-foreground">
+                  {workerRunning ? "中场插话模式" : "旁路接管模式"}
+                </span>
+              )}
+
+              <button
+                type="button"
+                data-testid="desk-send-btn"
+                disabled={sending || !draft.trim()}
+                onClick={onSend}
+                aria-label="发送"
+                className="apple-press grid size-7 shrink-0 place-items-center rounded-full bg-foreground text-background shadow-sm hover:opacity-85 disabled:bg-primary-disabled disabled:text-faint-foreground disabled:shadow-none"
+              >
+                {sending ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <ArrowUp size={15} strokeWidth={2.3} />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Attached Kettu Bottom Telemetry Strip */}
+          <div className="flex items-center justify-between gap-3 border-t border-border/70 bg-secondary/45 px-3.5 py-1.5 text-[11px] text-faint-foreground">
+            <div className="flex min-w-0 items-center gap-3 truncate">
+              <span className="inline-flex items-center gap-1">
+                <Laptop size={11} />
+                <span>Local Desk</span>
+              </span>
+              {activeTopic ? (
+                <span className="inline-flex items-center gap-1 truncate">
+                  <Folder size={11} className="shrink-0 text-[var(--folder-blue)]" />
+                  <span className="truncate">{activeTopic.title}</span>
+                </span>
+              ) : null}
+            </div>
+            <span className="tabular-nums shrink-0">{activePageCount} 份活页 · Enter 发送</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

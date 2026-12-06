@@ -210,7 +210,8 @@ try {
     1,
     "秒级受理与零黑盒直播（<500ms 响应 + live tool_activity + 流式文本）",
     async () => {
-      await page.selectOption('[data-testid="topic-selector"]', "topic-research");
+      await page.click('[data-testid="topic-selector"]');
+      await page.click('[data-testid="topic-option-topic-research"]');
       await page.fill(
         '[data-testid="desk-input"]',
         "帮我调研本地状态持久层选型并生成个人项目调研活页",
@@ -420,10 +421,10 @@ try {
       const checkedBlockId = checkboxAttr?.replace("block-checkbox-", "") ?? "";
       assert(checkedBlockId, "checklist blockId required");
       await firstCheckbox.click();
-      await page.waitForFunction(
-        (id) => Boolean(document.querySelector(`[data-testid="block-checkbox-${id}"]`)?.checked),
-        checkedBlockId,
-      );
+      await page.waitForFunction((id) => {
+        const el = document.querySelector(`[data-testid="block-checkbox-${id}"]`);
+        return Boolean(el?.checked || el?.getAttribute("aria-checked") === "true");
+      }, checkedBlockId);
 
       // Add an annotation on the first prose block.
       const pageDetailBefore = await apiJson(

@@ -1,7 +1,11 @@
-import { AlertTriangle, Bell, CheckCircle2 } from "lucide-react";
+import { AlertTriangle, Check, CornerDownLeft, X } from "lucide-react";
 import type { AttentionItem, DeskTopicView } from "../../contracts/index.js";
 import { ATTENTION_TITLE } from "./meta.js";
 
+/**
+ * Kettu-style inline structured decision & approval card.
+ * Physically empty (0 child nodes) when `items.length === 0`.
+ */
 export function AttentionRail({
   items,
   topicMap,
@@ -33,17 +37,11 @@ export function AttentionRail({
       className={
         items.length === 0
           ? "min-h-[1px] w-full shrink-0"
-          : "rk-scroll max-h-[36vh] w-full shrink-0 overflow-y-auto border-t border-border/80 bg-sidebar/75 px-4 py-2.5 backdrop-blur-md sm:px-6"
+          : "apple-scroll max-h-[36vh] w-full shrink-0 px-4 pt-1 pb-2 sm:px-6"
       }
     >
       {items.length === 0 ? null : (
-        <div className="mx-auto flex w-full max-w-[48rem] flex-col gap-2.5">
-          <div className="flex items-center justify-between px-0.5">
-            <h2 className="text-label font-semibold text-foreground">需要你的注意力</h2>
-            <span className="rounded-full bg-warning/20 px-2 py-0.5 text-caption font-semibold text-warning">
-              {items.length}
-            </span>
-          </div>
+        <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-2">
           {items.map((item) => {
             const topicTitle = topicMap.get(item.topicId)?.title ?? item.topicId;
             const isInterrupted =
@@ -67,44 +65,51 @@ export function AttentionRail({
                 )
               : [];
             const currentDecisionNote = decisionNotes[item.id] ?? "";
+
             return (
               <div
                 key={item.id}
                 data-testid={`attention-item-${item.id}`}
                 data-attention-type={item.type}
-                className={`desk-fade-up rounded-2xl border p-3.5 shadow-2xs transition ${
+                className={`rounded-xl border p-3.5 transition ${
                   isStalledOrError
-                    ? "border-destructive/40 bg-destructive/5"
-                    : "border-border/80 bg-card"
+                    ? "border-destructive/30 bg-destructive/[0.05]"
+                    : "border-border-strong bg-card/80"
                 }`}
               >
+                {/* Kettu compact header: status pill + topic */}
                 <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`inline-flex items-center gap-1 text-label font-semibold ${
-                      isStalledOrError ? "text-destructive" : "text-warning"
-                    }`}
-                  >
-                    {item.type === "READY_FOR_REVIEW" ? (
-                      <CheckCircle2 size={14} className="text-success" />
-                    ) : isStalledOrError ? (
-                      <AlertTriangle size={14} className="text-destructive" />
-                    ) : (
-                      <Bell size={14} />
-                    )}
-                    {isInterrupted ? "重启中断" : ATTENTION_TITLE[item.type]}
-                  </span>
-                  <span className="rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
-                    {topicTitle}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        isStalledOrError
+                          ? "bg-destructive/12 text-destructive"
+                          : "bg-warning/12 text-warning"
+                      }`}
+                    >
+                      {isStalledOrError ? (
+                        <AlertTriangle size={11} />
+                      ) : (
+                        <span className="size-1.5 rounded-full bg-[var(--attention-dot)]" />
+                      )}
+                      <span>{isInterrupted ? "重启中断" : ATTENTION_TITLE[item.type]}</span>
+                    </span>
+                    <span className="text-[11px] text-faint-foreground">{topicTitle}</span>
+                  </div>
                 </div>
+
                 {summary ? (
-                  <p className="mt-2 text-body-sm text-foreground wrap-anywhere">{summary}</p>
+                  <p className="mt-2 text-body-sm leading-relaxed text-foreground wrap-anywhere">
+                    {summary}
+                  </p>
                 ) : null}
+
                 {item.type === "NEED_DECISION" && needsUserInput ? (
-                  <p className="mt-1.5 text-caption text-muted-foreground wrap-anywhere">
+                  <p className="mt-1 text-caption text-muted-foreground wrap-anywhere">
                     {needsUserInput}
                   </p>
                 ) : null}
+
                 {item.type === "NEED_DECISION" ? (
                   <div className="mt-2.5 flex flex-col gap-2">
                     {decisionOptions.length > 0 ? (
@@ -117,27 +122,59 @@ export function AttentionRail({
                               type="button"
                               data-testid={`rail-decision-option-${item.id}-${idx}`}
                               onClick={() => onChangeDecisionNote(item.id, opt)}
-                              className={`rounded-xl border px-2.5 py-1.5 text-start text-caption transition ${
+                              className={`apple-press flex items-center gap-2.5 rounded-lg border px-3 py-2 text-start text-caption transition ${
                                 selected
-                                  ? "border-primary bg-primary/10 font-medium text-foreground"
-                                  : "border-input bg-background/80 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                  ? "border-primary/50 bg-primary/[0.08] font-medium text-foreground"
+                                  : "border-border bg-background/70 text-foreground/90 hover:bg-secondary"
                               }`}
                             >
-                              {opt}
+                              <span
+                                className={`tabular-nums grid size-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold ${
+                                  selected
+                                    ? "bg-primary text-primary-foreground"
+                                    : "bg-primary/12 text-primary"
+                                }`}
+                              >
+                                {idx + 1}
+                              </span>
+                              <span className="flex-1">{opt}</span>
                             </button>
                           );
                         })}
                       </div>
                     ) : null}
+
                     <input
                       type="text"
                       data-testid={`rail-decision-input-${item.id}`}
                       value={currentDecisionNote}
                       onChange={(e) => onChangeDecisionNote(item.id, e.target.value)}
-                      placeholder="输入你的拍板决定（或点上方选项）…"
-                      className="w-full rounded-xl border border-input bg-background px-2.5 py-1.5 text-caption text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                      placeholder="输入你的拍板决定，或点选上方序号…"
+                      className="w-full rounded-lg border border-input bg-background px-3 py-1.5 text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none"
                     />
-                    <div className="flex flex-wrap gap-2">
+
+                    <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={busyActionId === item.id}
+                        onClick={() => onResolveAttention(item, "dismiss")}
+                        className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-caption text-muted-foreground hover:bg-secondary hover:text-foreground"
+                      >
+                        <X size={12} />
+                        <span>忽略</span>
+                      </button>
+                      {item.workerSessionId ? (
+                        <button
+                          type="button"
+                          data-testid={`rail-inspect-${item.id}`}
+                          onClick={() =>
+                            item.workerSessionId && onSelectThread(item.workerSessionId)
+                          }
+                          className="apple-press rounded-lg border border-border px-2.5 py-1 text-caption text-foreground hover:bg-secondary"
+                        >
+                          接管 Worker
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         data-testid={`rail-decision-submit-${item.id}`}
@@ -149,53 +186,46 @@ export function AttentionRail({
                             currentDecisionNote.trim() || decisionOptions[0] || undefined,
                           )
                         }
-                        className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                        className="apple-press inline-flex items-center gap-1.5 rounded-lg bg-primary/12 px-3 py-1 text-caption font-medium text-primary hover:bg-primary/20 disabled:opacity-60"
                       >
-                        拍板并续跑
-                      </button>
-                      {item.workerSessionId ? (
-                        <button
-                          type="button"
-                          data-testid={`rail-inspect-${item.id}`}
-                          onClick={() =>
-                            item.workerSessionId && onSelectThread(item.workerSessionId)
-                          }
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                        >
-                          跳进 Worker 接管
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        disabled={busyActionId === item.id}
-                        onClick={() => onResolveAttention(item, "dismiss")}
-                        className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
-                      >
-                        忽略
+                        <Check size={12} strokeWidth={2.4} />
+                        <span>拍板并续跑</span>
+                        <kbd className="rounded bg-primary/15 px-1 py-0.5 font-mono text-[10px] leading-none">
+                          <CornerDownLeft size={9} />
+                        </kbd>
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <div className="mt-3 flex flex-wrap gap-2">
+                  /* Kettu Signature Right-Aligned Action Bar (Deny Esc | Allow once ↵ | Always allow) */
+                  <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
                     {item.type === "APPROVAL_DISPATCH" ? (
                       <>
-                        <button
-                          type="button"
-                          data-testid={`rail-approve-${item.id}`}
-                          disabled={busyActionId === item.id}
-                          onClick={() => onResolveAttention(item, "approve")}
-                          className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
-                        >
-                          同意派发
-                        </button>
                         <button
                           type="button"
                           data-testid={`rail-cancel-${item.id}`}
                           disabled={busyActionId === item.id}
                           onClick={() => onResolveAttention(item, "cancel")}
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                          className="apple-press inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-caption font-medium text-destructive hover:bg-destructive/10"
                         >
-                          取消
+                          <X size={12} />
+                          <span>取消</span>
+                          <kbd className="rounded bg-secondary px-1 py-0.5 font-mono text-[10px] text-faint-foreground">
+                            Esc
+                          </kbd>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`rail-approve-${item.id}`}
+                          disabled={busyActionId === item.id}
+                          onClick={() => onResolveAttention(item, "approve")}
+                          className="apple-press inline-flex items-center gap-1.5 rounded-lg bg-primary/12 px-3 py-1 text-caption font-medium text-primary hover:bg-primary/20"
+                        >
+                          <Check size={12} strokeWidth={2.4} />
+                          <span>同意派发</span>
+                          <kbd className="rounded bg-primary/15 px-1 py-0.5 font-mono text-[10px]">
+                            ↵
+                          </kbd>
                         </button>
                       </>
                     ) : item.type === "READY_FOR_REVIEW" ? (
@@ -205,9 +235,9 @@ export function AttentionRail({
                             type="button"
                             data-testid={`rail-open-page-${item.id}`}
                             onClick={() => item.pageId && onOpenPage(item.pageId)}
-                            className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover"
+                            className="apple-press inline-flex items-center gap-1.5 rounded-lg bg-primary/12 px-3 py-1 text-caption font-medium text-primary hover:bg-primary/20"
                           >
-                            查看 Page
+                            <span>查看活页</span>
                           </button>
                         ) : null}
                         <button
@@ -215,21 +245,23 @@ export function AttentionRail({
                           data-testid={`rail-resolve-${item.id}`}
                           disabled={busyActionId === item.id}
                           onClick={() => onResolveAttention(item, "resolve")}
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                          className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1 text-caption font-medium text-success hover:bg-success/10"
                         >
-                          已验收
+                          <Check size={12} strokeWidth={2.4} />
+                          <span>已验收</span>
                         </button>
                       </>
                     ) : (
                       <>
                         <button
                           type="button"
-                          data-testid={`rail-retry-${item.id}`}
+                          data-testid={`rail-dismiss-${item.id}`}
                           disabled={busyActionId === item.id}
-                          onClick={() => onResolveAttention(item, "approve")}
-                          className="rounded-full bg-primary px-3 py-1 text-label font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                          onClick={() => onResolveAttention(item, "dismiss")}
+                          className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-caption text-destructive hover:bg-destructive/10"
                         >
-                          重新派发
+                          <X size={12} />
+                          <span>忽略</span>
                         </button>
                         {item.workerSessionId ? (
                           <button
@@ -238,19 +270,20 @@ export function AttentionRail({
                             onClick={() =>
                               item.workerSessionId && onSelectThread(item.workerSessionId)
                             }
-                            className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                            className="apple-press rounded-lg border border-border px-2.5 py-1 text-caption text-foreground hover:bg-secondary"
                           >
-                            查看/接管 Worker
+                            接管 Worker
                           </button>
                         ) : null}
                         <button
                           type="button"
-                          data-testid={`rail-dismiss-${item.id}`}
+                          data-testid={`rail-retry-${item.id}`}
                           disabled={busyActionId === item.id}
-                          onClick={() => onResolveAttention(item, "dismiss")}
-                          className="rounded-full border border-input px-3 py-1 text-label hover:bg-accent"
+                          onClick={() => onResolveAttention(item, "approve")}
+                          className="apple-press inline-flex items-center gap-1 rounded-lg bg-primary/12 px-3 py-1 text-caption font-medium text-primary hover:bg-primary/20 disabled:opacity-60"
                         >
-                          忽略
+                          <Check size={12} strokeWidth={2.4} />
+                          <span>重新派发</span>
                         </button>
                       </>
                     )}

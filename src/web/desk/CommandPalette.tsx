@@ -1,8 +1,9 @@
+import { Command } from "cmdk";
 import {
   Bell,
-  Bot,
   FileText,
-  FolderKanban,
+  Folder,
+  Inbox,
   Monitor,
   Moon,
   PanelLeft,
@@ -10,29 +11,10 @@ import {
   Search,
   Sun,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import type { AttentionItem, DeskTopicView } from "../../contracts/index.js";
 import { ATTENTION_TITLE, getWorkerStateDisplay } from "./meta.js";
 import type { ThemeMode } from "./theme.js";
-
-export interface PaletteCommand {
-  id: string;
-  group: "导航" | "活 Page" | "注意力" | "工作台";
-  title: string;
-  subtitle?: string;
-  keywords: string;
-  icon:
-    | "bot"
-    | "worker"
-    | "page"
-    | "attention"
-    | "plus"
-    | "theme-light"
-    | "theme-dark"
-    | "theme-sys"
-    | "sidebar";
-  run: () => void;
-}
 
 export function CommandPalette({
   open,
@@ -59,294 +41,229 @@ export function CommandPalette({
   onChangeThemeMode: (mode: ThemeMode) => void;
   onToggleSidebarCompact: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  const commands = useMemo<PaletteCommand[]>(() => {
-    const list: PaletteCommand[] = [
-      {
-        id: "nav-secretary",
-        group: "导航",
-        title: "返回全局秘书",
-        subtitle: "全局调度 · 只派不干",
-        keywords: "secretary 秘书 主会话 home",
-        icon: "bot",
-        run: () => onSelectThread("secretary"),
-      },
-    ];
-
-    for (const topic of topics) {
-      for (const worker of topic.workers) {
-        const state = getWorkerStateDisplay(worker);
-        list.push({
-          id: `worker-${worker.id}`,
-          group: "导航",
-          title: `${topic.title} · ${worker.name}`,
-          subtitle: `Worker · ${state.label}`,
-          keywords: `${topic.title} ${worker.name} ${state.label} worker`,
-          icon: "worker",
-          run: () => onSelectThread(worker.id),
-        });
-      }
-      for (const page of topic.pages) {
-        list.push({
-          id: `page-${page.id}`,
-          group: "活 Page",
-          title: page.title,
-          subtitle: `${topic.title} · v${page.version}`,
-          keywords: `${topic.title} ${page.title} page 活页 v${page.version}`,
-          icon: "page",
-          run: () => onOpenPage(page.id),
-        });
-      }
-    }
-
-    for (const item of attentionItems) {
-      const topicTitle = topics.find((t) => t.id === item.topicId)?.title ?? item.topicId;
-      const summary =
-        typeof item.payload.summary === "string"
-          ? item.payload.summary
-          : typeof item.payload.task === "string"
-            ? item.payload.task
-            : ATTENTION_TITLE[item.type];
-      list.push({
-        id: `att-${item.id}`,
-        group: "注意力",
-        title: `${ATTENTION_TITLE[item.type]} · ${topicTitle}`,
-        subtitle: summary.slice(0, 64),
-        keywords: `${ATTENTION_TITLE[item.type]} ${topicTitle} ${summary} attention`,
-        icon: "attention",
-        run: () => {
-          if (item.pageId) onOpenPage(item.pageId);
-          else if (item.workerSessionId) onSelectThread(item.workerSessionId);
-          else onSelectThread("secretary");
-        },
-      });
-    }
-
-    list.push(
-      {
-        id: "action-create-topic",
-        group: "工作台",
-        title: "新建长期主题",
-        subtitle: "创建隔离背景记忆与能力包",
-        keywords: "new topic 新建 主题",
-        icon: "plus",
-        run: onOpenCreateTopic,
-      },
-      {
-        id: "action-toggle-sidebar",
-        group: "工作台",
-        title: sidebarCompact ? "展开左侧导航栏" : "收起左侧导航栏（专注模式）",
-        subtitle: "快捷键 ⌘\\ / Ctrl+\\",
-        keywords: "sidebar focus 专注 导航 收起 展开",
-        icon: "sidebar",
-        run: onToggleSidebarCompact,
-      },
-      {
-        id: "action-theme-light",
-        group: "工作台",
-        title: "切换浅色外观",
-        subtitle: themeMode === "light" ? "当前已启用" : "Light Mode",
-        keywords: "theme light 浅色 亮色 外观",
-        icon: "theme-light",
-        run: () => onChangeThemeMode("light"),
-      },
-      {
-        id: "action-theme-dark",
-        group: "工作台",
-        title: "切换深色外观",
-        subtitle: themeMode === "dark" ? "当前已启用" : "Dark Mode",
-        keywords: "theme dark 深色 暗色 外观",
-        icon: "theme-dark",
-        run: () => onChangeThemeMode("dark"),
-      },
-      {
-        id: "action-theme-system",
-        group: "工作台",
-        title: "外观跟随系统",
-        subtitle: themeMode === "system" ? "当前已启用" : "Auto System Theme",
-        keywords: "theme system auto 跟随系统 外观",
-        icon: "theme-sys",
-        run: () => onChangeThemeMode("system"),
-      },
-    );
-
-    return list;
-  }, [
-    topics,
-    attentionItems,
-    themeMode,
-    sidebarCompact,
-    onSelectThread,
-    onOpenPage,
-    onOpenCreateTopic,
-    onChangeThemeMode,
-    onToggleSidebarCompact,
-  ]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return commands;
-    return commands.filter(
-      (cmd) =>
-        cmd.title.toLowerCase().includes(q) ||
-        (cmd.subtitle?.toLowerCase().includes(q) ?? false) ||
-        cmd.keywords.toLowerCase().includes(q),
-    );
-  }, [commands, query]);
-
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
-    return () => window.clearTimeout(timer);
-  }, [open]);
-
-  useEffect(() => {
-    if (activeIndex >= filtered.length) {
-      setActiveIndex(Math.max(0, filtered.length - 1));
-    }
-  }, [filtered.length, activeIndex]);
-
-  if (!open) return null;
-
-  function renderIcon(icon: PaletteCommand["icon"]) {
-    switch (icon) {
-      case "bot":
-        return <Bot size={15} className="text-status-working" />;
-      case "worker":
-        return <FolderKanban size={15} className="text-muted-foreground" />;
-      case "page":
-        return <FileText size={15} className="text-status-working" />;
-      case "attention":
-        return <Bell size={15} className="text-warning" />;
-      case "plus":
-        return <Plus size={15} className="text-foreground" />;
-      case "theme-light":
-        return <Sun size={15} className="text-warning" />;
-      case "theme-dark":
-        return <Moon size={15} className="text-status-working" />;
-      case "theme-sys":
-        return <Monitor size={15} className="text-muted-foreground" />;
-      case "sidebar":
-        return <PanelLeft size={15} className="text-muted-foreground" />;
-    }
-  }
+  const runAndClose = (fn: () => void) => {
+    onClose();
+    fn();
+  };
 
   return (
-    <dialog
-      open
-      data-testid="command-palette"
-      aria-label="全局命令面板"
-      onCancel={(e) => {
-        e.preventDefault();
-        onClose();
-      }}
-      className="fixed inset-0 z-50 m-0 flex size-full max-h-none max-w-none items-start justify-center border-0 bg-overlay/70 px-4 pt-[12vh] text-foreground backdrop-blur-sm"
-    >
-      <button
-        type="button"
-        aria-label="关闭命令面板"
-        onClick={onClose}
-        className="fixed inset-0 -z-10 cursor-default bg-transparent"
-      />
-      <div className="desk-fade-up w-full max-w-xl overflow-hidden rounded-2xl border border-border/80 bg-card/95 text-foreground shadow-2xl backdrop-blur-xl">
-        <div className="flex items-center gap-3 border-b border-border/80 px-4 py-3">
-          <Search size={16} className="shrink-0 text-muted-foreground" />
-          <input
-            ref={inputRef}
-            data-testid="command-palette-input"
-            type="text"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.currentTarget.value);
-              setActiveIndex(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                onClose();
-              } else if (e.key === "ArrowDown") {
-                e.preventDefault();
-                setActiveIndex((idx) => (filtered.length === 0 ? 0 : (idx + 1) % filtered.length));
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setActiveIndex((idx) =>
-                  filtered.length === 0 ? 0 : (idx - 1 + filtered.length) % filtered.length,
-                );
-              } else if (e.key === "Enter" && filtered[activeIndex]) {
-                e.preventDefault();
-                filtered[activeIndex].run();
-                onClose();
-              }
-            }}
-            placeholder="跳转主题、活 Page、注意力项，或切换外观…"
-            className="w-full bg-transparent text-body text-foreground placeholder:text-muted-foreground focus:outline-none"
-          />
-          <kbd className="rounded-md border border-border bg-secondary px-1.5 py-0.5 font-mono text-caption text-muted-foreground">
-            ESC
-          </kbd>
-        </div>
+    <AnimatePresence>
+      {open ? (
+        <motion.div
+          key="cmdk-backdrop"
+          data-testid="command-palette"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Spotlight 命令面板"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.14 }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onClose();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") onClose();
+          }}
+          className="fixed inset-0 z-50 flex items-start justify-center bg-overlay px-4 pt-[13vh]"
+        >
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: -8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.97, y: -6 }}
+            transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.7 }}
+            className="apple-vibrancy-sheet w-full max-w-[34rem] overflow-hidden rounded-2xl"
+          >
+            <Command label="指挥台命令菜单" loop>
+              <div className="flex items-center gap-2.5 border-b border-border px-4 py-3">
+                <Search size={17} className="shrink-0 text-faint-foreground" />
+                <Command.Input
+                  data-testid="command-palette-input"
+                  autoFocus
+                  placeholder="搜索主题、活页或工作台命令…"
+                  className="flex-1 bg-transparent text-body text-foreground placeholder:text-faint-foreground focus:outline-none"
+                />
+                <kbd className="rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-faint-foreground">
+                  ESC
+                </kbd>
+              </div>
 
-        <div className="rk-scroll max-h-[52vh] overflow-y-auto p-2">
-          {filtered.length === 0 ? (
-            <p className="px-4 py-8 text-center text-body-sm text-muted-foreground">
-              未找到匹配的命令或内容
-            </p>
-          ) : (
-            <ul className="space-y-0.5">
-              {filtered.map((cmd, idx) => {
-                const active = idx === activeIndex;
-                return (
-                  <li key={cmd.id}>
-                    <button
-                      type="button"
-                      data-testid={`palette-item-${cmd.id}`}
-                      onMouseEnter={() => setActiveIndex(idx)}
-                      onClick={() => {
-                        cmd.run();
-                        onClose();
-                      }}
-                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-start transition-colors ${
-                        active
-                          ? "bg-accent text-foreground"
-                          : "text-foreground/90 hover:bg-accent/60"
-                      }`}
-                    >
-                      <span className="flex min-w-0 items-center gap-2.5">
-                        <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-secondary/80">
-                          {renderIcon(cmd.icon)}
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block truncate text-body-sm font-medium">
-                            {cmd.title}
-                          </span>
-                          {cmd.subtitle ? (
-                            <span className="block truncate text-caption text-muted-foreground">
-                              {cmd.subtitle}
+              <Command.List className="apple-scroll overflow-y-auto">
+                <Command.Empty className="px-4 py-8 text-center text-caption text-faint-foreground">
+                  没有找到匹配的命令或活页
+                </Command.Empty>
+
+                <Command.Group heading="导航">
+                  <Command.Item
+                    data-testid="palette-item-nav-secretary"
+                    value="返回全局秘书 secretary home"
+                    onSelect={() => runAndClose(() => onSelectThread("secretary"))}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Inbox size={15} className="opacity-85" />
+                      <span className="font-medium">返回全局秘书</span>
+                    </span>
+                    <span className="text-[11px] opacity-70">全局调度</span>
+                  </Command.Item>
+
+                  {topics.flatMap((topic) =>
+                    topic.workers.map((worker) => {
+                      const state = getWorkerStateDisplay(worker);
+                      return (
+                        <Command.Item
+                          key={worker.id}
+                          data-testid={`palette-item-worker-${worker.id}`}
+                          value={`${topic.title} ${worker.name} ${state.label} worker`}
+                          onSelect={() => runAndClose(() => onSelectThread(worker.id))}
+                          className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <Folder size={15} className="shrink-0 opacity-80" />
+                            <span className="truncate font-medium">
+                              {topic.title} · {worker.name}
                             </span>
-                          ) : null}
-                        </span>
-                      </span>
-                      <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-caption text-muted-foreground">
-                        {cmd.group}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
+                          </span>
+                          <span className="shrink-0 text-[11px] opacity-70">{state.label}</span>
+                        </Command.Item>
+                      );
+                    }),
+                  )}
+                </Command.Group>
 
-        <footer className="flex items-center justify-between border-t border-border/70 px-4 py-2 text-caption text-faint-foreground">
-          <span>↑↓ 选择 · Enter 执行</span>
-          <span>⌘K / Ctrl+K 随时呼出</span>
-        </footer>
-      </div>
-    </dialog>
+                {topics.some((t) => t.pages.length > 0) ? (
+                  <Command.Group heading="活页">
+                    {topics.flatMap((topic) =>
+                      topic.pages.map((page) => (
+                        <Command.Item
+                          key={page.id}
+                          data-testid={`palette-item-page-${page.id}`}
+                          value={`${topic.title} ${page.title} page 活页 v${page.version}`}
+                          onSelect={() => runAndClose(() => onOpenPage(page.id))}
+                          className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <FileText size={15} className="shrink-0 opacity-85" />
+                            <span className="truncate font-medium">{page.title}</span>
+                          </span>
+                          <span className="tabular-nums shrink-0 text-[11px] opacity-70">
+                            {topic.title} · v{page.version}
+                          </span>
+                        </Command.Item>
+                      )),
+                    )}
+                  </Command.Group>
+                ) : null}
+
+                {attentionItems.length > 0 ? (
+                  <Command.Group heading="注意力">
+                    {attentionItems.map((item) => {
+                      const topicTitle =
+                        topics.find((t) => t.id === item.topicId)?.title ?? item.topicId;
+                      return (
+                        <Command.Item
+                          key={item.id}
+                          data-testid={`palette-item-att-${item.id}`}
+                          value={`${ATTENTION_TITLE[item.type]} ${topicTitle} attention`}
+                          onSelect={() =>
+                            runAndClose(() => {
+                              if (item.pageId) onOpenPage(item.pageId);
+                              else if (item.workerSessionId) onSelectThread(item.workerSessionId);
+                              else onSelectThread("secretary");
+                            })
+                          }
+                          className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <Bell size={15} className="shrink-0 opacity-85" />
+                            <span className="truncate font-medium">
+                              {ATTENTION_TITLE[item.type]} · {topicTitle}
+                            </span>
+                          </span>
+                        </Command.Item>
+                      );
+                    })}
+                  </Command.Group>
+                ) : null}
+
+                <Command.Group heading="工作台">
+                  <Command.Item
+                    data-testid="palette-item-action-create-topic"
+                    value="新建长期主题 new create topic"
+                    onSelect={() => runAndClose(onOpenCreateTopic)}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Plus size={15} className="opacity-80" />
+                      <span className="font-medium">新建长期主题</span>
+                    </span>
+                  </Command.Item>
+
+                  <Command.Item
+                    data-testid="palette-item-action-toggle-sidebar"
+                    value="收起 展开 侧边栏 sidebar focus"
+                    onSelect={() => runAndClose(onToggleSidebarCompact)}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <PanelLeft size={15} className="opacity-80" />
+                      <span className="font-medium">
+                        {sidebarCompact ? "展开侧边栏" : "收起侧边栏"}
+                      </span>
+                    </span>
+                    <kbd className="font-mono text-[11px] opacity-70">⌘\</kbd>
+                  </Command.Item>
+
+                  <Command.Item
+                    data-testid="palette-item-theme-light"
+                    value="切换到浅色外观 light theme 亮色"
+                    onSelect={() => runAndClose(() => onChangeThemeMode("light"))}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Sun size={15} className="opacity-80" />
+                      <span className="font-medium">切换到浅色外观</span>
+                    </span>
+                    {themeMode === "light" ? (
+                      <span className="text-[11px] opacity-70">当前</span>
+                    ) : null}
+                  </Command.Item>
+
+                  <Command.Item
+                    data-testid="palette-item-theme-dark"
+                    value="切换到深色外观 dark theme 暗色"
+                    onSelect={() => runAndClose(() => onChangeThemeMode("dark"))}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Moon size={15} className="opacity-80" />
+                      <span className="font-medium">切换到深色外观</span>
+                    </span>
+                    {themeMode === "dark" ? (
+                      <span className="text-[11px] opacity-70">当前</span>
+                    ) : null}
+                  </Command.Item>
+
+                  <Command.Item
+                    data-testid="palette-item-theme-system"
+                    value="外观跟随系统 system auto theme"
+                    onSelect={() => runAndClose(() => onChangeThemeMode("system"))}
+                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Monitor size={15} className="opacity-80" />
+                      <span className="font-medium">外观跟随系统</span>
+                    </span>
+                    {themeMode === "system" ? (
+                      <span className="text-[11px] opacity-70">当前</span>
+                    ) : null}
+                  </Command.Item>
+                </Command.Group>
+              </Command.List>
+            </Command>
+          </motion.div>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
   );
 }

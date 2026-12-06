@@ -152,7 +152,8 @@ try {
 
     await snap(page, "01-quiet-empty-rail.png");
 
-    await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-interview"]');
     await page.fill(
       '[data-testid="desk-input"]',
       "请先发确认卡再派发：帮我整理后端系统设计面试高频考点",
@@ -359,7 +360,8 @@ try {
 
     // Go back to Secretary and try dispatching to the taken-over topic -> must back off.
     await page.click('[data-testid="back-to-secretary-btn"]');
-    await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-interview"]');
     await page.fill('[data-testid="desk-input"]', "继续帮我追加一版系统设计题库");
     await page.click('[data-testid="desk-send-btn"]');
 
@@ -392,7 +394,8 @@ try {
 
     // Back to Secretary and verify direct re-dispatch works cleanly again after hand-back.
     await page.click('[data-testid="back-to-secretary-btn"]');
-    await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-interview"]');
     await page.fill('[data-testid="desk-input"]', "已交回，继续整理第二轮追问要点");
     await page.click('[data-testid="desk-send-btn"]');
     await page.locator('[data-testid^="dispatch-bar-"]').first().waitFor({ state: "visible" });
