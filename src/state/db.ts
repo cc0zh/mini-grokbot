@@ -19,6 +19,7 @@ import {
   workerStateSchema,
 } from "../contracts/index.js";
 import { PRESETS } from "../presets/index.js";
+import { encodeText } from "./storage-text.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
 const colors = sqlEnum(botColorSchema.options);
@@ -399,8 +400,8 @@ export function openDatabase(path: string): DatabaseSync {
         const ts = String(firstThread.createdAt);
         db.prepare(
           `INSERT OR IGNORE INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
-           VALUES ('default', '默认主题', ?, 0, '', ?, ?)`,
-        ).run(defaultCapabilityPacksJson, ts, ts);
+           VALUES ('default', ?, ?, 0, ?, ?, ?)`,
+        ).run(encodeText("默认主题"), defaultCapabilityPacksJson, encodeText(""), ts, ts);
       }
       db.exec(`
         CREATE TABLE threads_v11 ${threadsDefinition};

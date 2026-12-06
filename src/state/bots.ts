@@ -12,6 +12,7 @@ import {
   type UpdateGroup,
   V1_CAPABILITY_PACK_IDS,
 } from "../contracts/index.js";
+import { encodeText } from "./storage-text.js";
 
 const now = () => new Date().toISOString();
 
@@ -165,9 +166,16 @@ export class BotGroups {
       this.db
         .prepare(
           `INSERT OR IGNORE INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
-           VALUES (?, ?, ?, 0, '', ?, ?)`,
+           VALUES (?, ?, ?, 0, ?, ?, ?)`,
         )
-        .run(group.id, group.name, JSON.stringify(V1_CAPABILITY_PACK_IDS), ts, ts);
+        .run(
+          group.id,
+          encodeText(group.name),
+          JSON.stringify(V1_CAPABILITY_PACK_IDS),
+          encodeText(""),
+          ts,
+          ts,
+        );
       this.db
         .prepare(
           `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)

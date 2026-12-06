@@ -134,7 +134,7 @@ export class RunService {
       const createdAt = now();
       const insertTopic = db.prepare(
         `INSERT OR IGNORE INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
-         VALUES (?, ?, ?, 0, '', ?, ?)`,
+         VALUES (?, ?, ?, 0, ?, ?, ?)`,
       );
       const insertThread = db.prepare(
         `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
@@ -149,7 +149,14 @@ export class RunService {
       );
       const packsJson = JSON.stringify(V1_CAPABILITY_PACK_IDS);
       for (const preset of PRESETS) {
-        insertTopic.run(preset.id, preset.name, packsJson, createdAt, createdAt);
+        insertTopic.run(
+          preset.id,
+          encodeText(preset.name),
+          packsJson,
+          encodeText(""),
+          createdAt,
+          createdAt,
+        );
         insertThread.run(preset.id, preset.name, preset.id, createdAt, createdAt);
         for (const [position, data] of preset.bots.entries()) {
           const bot = botSchema.parse(data);
