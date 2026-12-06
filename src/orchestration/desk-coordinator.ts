@@ -17,6 +17,7 @@ import {
   type DeskTopicView,
   type DeskUpdateReason,
   type DeskWorkerSummary,
+  type Message,
   type PageAnnotation,
   type PageBlockMutation,
   type PageChange,
@@ -69,10 +70,64 @@ export interface PageRevisionContext {
   annotations: PageRevisionItem[];
 }
 
+export interface DeskSituationTopic {
+  topicId: string;
+  title: string;
+  openAttentionCount: number;
+  workers: Array<{
+    workerSessionId: string;
+    name: string;
+    state: string;
+    pageId: string | null;
+    latestReceiptOneLiner: string | null;
+  }>;
+  pages: Array<{
+    pageId: string;
+    title: string;
+    version: number;
+  }>;
+}
+
+export interface DeskSituationSnapshot {
+  openAttentionCount: number;
+  topics: DeskSituationTopic[];
+}
+
+export interface TopicPageSkeleton {
+  pageId: string;
+  title: string;
+  version: number;
+  blockIds: string[];
+}
+
+export type DeskQueuedUpdateKind =
+  | "worker_done"
+  | "worker_error"
+  | "worker_handback"
+  | "dispatch_canceled";
+
+export interface DeskQueuedUpdate {
+  kind: DeskQueuedUpdateKind;
+  wakeSecretary: boolean;
+  topicId: string;
+  topicTitle: string;
+  workerSessionId: string | null;
+  workerName: string | null;
+  summary: string;
+  pageId: string | null;
+  pageTitle: string | null;
+  pageVersion: number | null;
+  blocker: string | null;
+  timestamp: string;
+}
+
 export interface SecretaryRunnerTools {
   dispatchWorker(input: {
     topicId: string;
+    brief?: string;
+    prompt?: string;
     task: string;
+    requiresApproval?: boolean;
     workerSessionId?: string;
     pageId?: string;
     extraPayload?: Record<string, unknown>;
@@ -95,6 +150,10 @@ export interface SecretaryTurnInput {
   runId: string;
   threadId: string;
   inputText: string;
+  history: readonly Message[];
+  situation: DeskSituationSnapshot;
+  isCallbackTurn?: boolean;
+  silentUpdates?: readonly DeskQueuedUpdate[];
   preferredTopicId?: string;
   revisionContext?: PageRevisionContext & { workerSessionId: string };
   topics: TopicSummaryView[];
@@ -106,6 +165,8 @@ export interface SecretaryTurnOutput {
   replyText: string;
   blockedToolAttempts: DeskBlockedToolAttempt[];
   dispatchedTopicId?: string;
+  dispatchedBrief?: string;
+  dispatchedPrompt?: string;
   workerSessionId?: string;
   attentionItemId?: string;
 }
@@ -116,6 +177,8 @@ export interface WorkerTurnInput {
   topic: Topic;
   worker: WorkerSession;
   inputText: string;
+  history: readonly Message[];
+  topicPageSkeletons: readonly TopicPageSkeleton[];
   page: TopicPage | null;
   revisionContext?: PageRevisionContext;
   signal: AbortSignal;
@@ -140,6 +203,14 @@ export interface WorkerTurnOutput {
 
 export interface DeskAgentRunner {
   getPaidLlmCallCount(): number;
+  formatDeskUpdates(updates: readonly DeskQueuedUpdate[]): string;
+  formatDeskDispatch(info: {
+    topicId: string;
+    topicTitle: string;
+    workerSessionId: string;
+    brief: string;
+    prompt: string;
+  }): string;
   runSecretaryTurn(input: SecretaryTurnInput): Promise<SecretaryTurnOutput>;
   runWorkerTurn(input: WorkerTurnInput): Promise<WorkerTurnOutput>;
 }
@@ -176,6 +247,10 @@ export class DeskCoordinator {
   readonly events = new DeskEventBus();
   private readonly activeWorkers = new Map<string, AbortController>();
   private readonly activeForeground = new Set<string>();
+  private readonly pendingUpdates = new Map<string, DeskQueuedUpdate>();
+  private readonly takeoverBaselineMsgId = new Map<string, string | null>();
+  private activeCallbackDrain: Promise<void> | null = null;
+  private callbackScheduled = false;
   private closed = false;
 
   constructor(
@@ -457,6 +532,9 @@ export class DeskCoordinator {
           | "submission_conflict";
       }
   > {
+    if (this.activeCallbackDrain) {
+      await this.activeCallbackDrain;
+    }
     if (this.activeForeground.has("secretary")) {
       return { status: 409, code: "thread_busy" };
     }
@@ -625,6 +703,8 @@ export class DeskCoordinator {
         });
       });
       throw error;
+    } finally {
+      this.scheduleCallbackDrain();
     }
   }
 
@@ -636,6 +716,9 @@ export class DeskCoordinator {
     | { status: 404; code: "thread_not_found" }
     | { status: 409; code: "thread_busy" | "worker_human_taken_over" | "submission_conflict" }
   > {
+    if (threadId === "secretary" && this.activeCallbackDrain) {
+      await this.activeCallbackDrain;
+    }
     if (this.activeForeground.has(threadId)) {
       return { status: 409, code: "thread_busy" };
     }
@@ -691,6 +774,11 @@ export class DeskCoordinator {
         const activeRunId = this.store.getActiveRunId(threadId);
         if (activeRunId) {
           this.store.failDeskRun(threadId, activeRunId, "interrupted");
+        }
+        const prevWorker = this.store.getWorkerSession(threadId);
+        if (prevWorker && prevWorker.workerState !== "human_taken_over") {
+          const existingMsgs = this.store.listMessages(threadId);
+          this.takeoverBaselineMsgId.set(threadId, existingMsgs.at(-1)?.id ?? null);
         }
         const worker = this.store.updateWorkerState(threadId, "human_taken_over");
         if (!worker) return { status: 404, code: "thread_not_found" };
@@ -793,6 +881,129 @@ export class DeskCoordinator {
       throw error;
     } finally {
       this.activeForeground.delete(threadId);
+      if (threadId === "secretary") {
+        this.scheduleCallbackDrain();
+      }
+    }
+  }
+
+  private buildSituationSnapshot(): DeskSituationSnapshot {
+    return this.store.transaction(() => {
+      const topics = this.store.listTopics();
+      const openItems = this.store.listAttentionItems({ status: "open" });
+      return {
+        openAttentionCount: openItems.length,
+        topics: topics.map((topic) => {
+          const workers = this.store.listWorkerSessions(topic.id);
+          const pages = listPagesByTopic(this.db, topic.id);
+          const pageByThread = new Map(pages.map((p) => [p.threadId, p]));
+          const workerNameByThread = new Map(workers.map((w) => [w.id, w.name]));
+          return {
+            topicId: topic.id,
+            title: topic.title,
+            openAttentionCount: openItems.filter((item) => item.topicId === topic.id).length,
+            workers: workers.map((w) => ({
+              workerSessionId: w.id,
+              name: w.name,
+              state: w.workerState,
+              pageId: pageByThread.get(w.id)?.id ?? w.lastReceipt?.page_id ?? null,
+              latestReceiptOneLiner: w.lastReceipt?.summary ?? null,
+            })),
+            pages: pages.map((p) => {
+              const summary = summarizePage(p, workerNameByThread.get(p.threadId));
+              return { pageId: p.id, title: summary.title, version: p.version };
+            }),
+          };
+        }),
+      };
+    }, "BEGIN");
+  }
+
+  private buildTopicPageSkeletons(topicId: string): TopicPageSkeleton[] {
+    return this.store.transaction(() => {
+      const workers = this.store.listWorkerSessions(topicId);
+      const workerNameByThread = new Map(workers.map((w) => [w.id, w.name]));
+      return listPagesByTopic(this.db, topicId).map((page) => ({
+        pageId: page.id,
+        title: summarizePage(page, workerNameByThread.get(page.threadId)).title,
+        version: page.version,
+        blockIds: page.blocks.map((block) => block.id),
+      }));
+    }, "BEGIN");
+  }
+
+  private enqueueDeskUpdate(dedupKey: string, update: DeskQueuedUpdate): void {
+    if (this.closed) return;
+    this.pendingUpdates.set(dedupKey, update);
+    if (update.wakeSecretary) {
+      this.scheduleCallbackDrain();
+    }
+  }
+
+  private scheduleCallbackDrain(): void {
+    if (this.closed || this.activeForeground.has("secretary") || this.activeCallbackDrain) {
+      return;
+    }
+    const hasWake = [...this.pendingUpdates.values()].some((u) => u.wakeSecretary);
+    if (!hasWake || this.callbackScheduled) return;
+    this.callbackScheduled = true;
+    setImmediate(() => {
+      this.callbackScheduled = false;
+      if (this.closed || this.activeForeground.has("secretary") || this.activeCallbackDrain) {
+        return;
+      }
+      const stillHasWake = [...this.pendingUpdates.values()].some((u) => u.wakeSecretary);
+      if (!stillHasWake) return;
+      const drain = this.drainCallbackQueue().finally(() => {
+        if (this.activeCallbackDrain === drain) {
+          this.activeCallbackDrain = null;
+        }
+        this.scheduleCallbackDrain();
+      });
+      this.activeCallbackDrain = drain;
+    });
+  }
+
+  private async drainCallbackQueue(): Promise<void> {
+    if (this.closed || this.activeForeground.has("secretary")) return;
+    const hasWake = [...this.pendingUpdates.values()].some((u) => u.wakeSecretary);
+    if (!hasWake) return;
+
+    const batch = [...this.pendingUpdates.values()];
+    const envelope = this.runner.formatDeskUpdates(batch);
+    const setup = this.store.transaction(() => {
+      if (this.closed || this.activeForeground.has("secretary")) return null;
+      if (this.store.getActiveRunId("secretary")) return null;
+      this.store.ensureSecretarySession();
+      this.ensureSystemBots();
+      this.pendingUpdates.clear();
+      return this.store.startDeskRun({
+        threadId: "secretary",
+        botId: DESK_SECRETARY_BOT_ID,
+        submissionId: `cb-${randomUUID()}`,
+        userText: envelope,
+      });
+    });
+    if (!setup) {
+      // Re-restore batch if admission couldn't proceed (e.g., busy race).
+      for (const item of batch) {
+        const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
+        if (!this.pendingUpdates.has(key)) this.pendingUpdates.set(key, item);
+      }
+      return;
+    }
+
+    try {
+      await this.executeSecretaryRun({
+        runId: setup.runId,
+        inputMessage: setup.inputMessage,
+        inputText: envelope,
+        isCallbackTurn: true,
+      });
+    } catch {
+      this.store.transaction(() => {
+        this.store.failDeskRun("secretary", setup.runId, "internal_error");
+      });
     }
   }
 
@@ -800,6 +1011,7 @@ export class DeskCoordinator {
     runId: string;
     inputMessage: UserMessage;
     inputText: string;
+    isCallbackTurn?: boolean;
     preferredTopicId?: string;
     revisionContext?: PageRevisionContext & { workerSessionId: string };
     signal?: AbortSignal;
@@ -812,10 +1024,28 @@ export class DeskCoordinator {
 
     try {
       const topics = this.desk.listTopics();
+      const history = this.store
+        .transaction(() => this.store.listMessages(threadId), "BEGIN")
+        .filter((msg) => msg.id !== input.inputMessage.id);
+      const situation = this.buildSituationSnapshot();
+      const silentUpdates: DeskQueuedUpdate[] = [];
+      if (!input.isCallbackTurn) {
+        for (const [key, item] of this.pendingUpdates.entries()) {
+          if (!item.wakeSecretary) {
+            silentUpdates.push(item);
+            this.pendingUpdates.delete(key);
+          }
+        }
+      }
+
       const turnOut = await this.runner.runSecretaryTurn({
         runId: input.runId,
         threadId,
         inputText: input.inputText,
+        history,
+        situation,
+        ...(input.isCallbackTurn ? { isCallbackTurn: true } : {}),
+        ...(silentUpdates.length > 0 ? { silentUpdates } : {}),
         ...(input.preferredTopicId ? { preferredTopicId: input.preferredTopicId } : {}),
         ...(input.revisionContext ? { revisionContext: input.revisionContext } : {}),
         topics,
@@ -824,7 +1054,10 @@ export class DeskCoordinator {
           dispatchWorker: (args) =>
             this.desk.dispatchWorker({
               topicId: args.topicId,
+              ...(args.brief ? { brief: args.brief } : {}),
+              ...(args.prompt ? { prompt: args.prompt } : {}),
               task: args.task,
+              requiresApproval: args.requiresApproval ?? false,
               ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
               ...(args.pageId ? { pageId: args.pageId } : {}),
               ...(args.extraPayload ? { extraPayload: args.extraPayload } : {}),
@@ -862,22 +1095,41 @@ export class DeskCoordinator {
         },
       });
 
-      const assistantMessage = this.store.transaction(() =>
-        this.store.completeDeskRun({
-          threadId,
-          runId: input.runId,
-          botId: DESK_SECRETARY_BOT_ID,
-          replyText: turnOut.replyText,
-        }),
-      );
-      const attentionItemId = turnOut.attentionItemId;
       const workerSessionId = turnOut.workerSessionId;
+      const attentionItemId = turnOut.attentionItemId;
       const attentionItem = attentionItemId
         ? this.store.transaction(() => this.store.getAttentionItem(attentionItemId), "BEGIN")
         : null;
       const workerSession = workerSessionId
         ? this.store.transaction(() => this.store.getWorkerSession(workerSessionId), "BEGIN")
         : null;
+
+      let committedReplyText = turnOut.replyText;
+      if (
+        workerSession &&
+        workerSession.workerState === "running" &&
+        !attentionItem &&
+        turnOut.dispatchedPrompt
+      ) {
+        const targetTopicTitle =
+          topics.find((t) => t.id === workerSession.topicId)?.title ?? workerSession.topicId;
+        committedReplyText = this.runner.formatDeskDispatch({
+          topicId: workerSession.topicId,
+          topicTitle: targetTopicTitle,
+          workerSessionId: workerSession.id,
+          brief: turnOut.dispatchedBrief ?? turnOut.dispatchedPrompt.slice(0, 30),
+          prompt: turnOut.dispatchedPrompt,
+        });
+      }
+
+      const assistantMessage = this.store.transaction(() =>
+        this.store.completeDeskRun({
+          threadId,
+          runId: input.runId,
+          botId: DESK_SECRETARY_BOT_ID,
+          replyText: committedReplyText,
+        }),
+      );
 
       this.emitUpdate(attentionItem ? "attention_updated" : "message_committed", {
         threadId,
@@ -894,8 +1146,9 @@ export class DeskCoordinator {
               annotations: input.revisionContext.annotations,
             }
           : undefined;
+        const workerTaskPrompt = turnOut.dispatchedPrompt ?? input.inputText;
         setImmediate(
-          () => void this.runWorkerInBackground(workerSession.id, input.inputText, bgRevision),
+          () => void this.runWorkerInBackground(workerSession.id, workerTaskPrompt, bgRevision),
         );
       }
 
@@ -951,9 +1204,11 @@ export class DeskCoordinator {
 
       if (item.type === "APPROVAL_DISPATCH" && decision === "approve") {
         const task =
-          typeof item.payload.task === "string" && item.payload.task.trim()
-            ? item.payload.task
-            : "执行已确认的主题任务";
+          typeof item.payload.prompt === "string" && item.payload.prompt.trim()
+            ? item.payload.prompt
+            : typeof item.payload.task === "string" && item.payload.task.trim()
+              ? item.payload.task
+              : "执行已确认的主题任务";
         const dispatch = this.desk.dispatchWorker({
           topicId: item.topicId,
           task,
@@ -1041,7 +1296,40 @@ export class DeskCoordinator {
       };
     });
 
+    let canceledTopicTitle = "";
+    let canceledBrief = "";
     if (result.status === 200) {
+      if (
+        result.data.attentionItem.type === "APPROVAL_DISPATCH" &&
+        result.data.attentionItem.status === "dismissed"
+      ) {
+        const canceledTopic = this.store.transaction(
+          () => this.store.getTopic(result.data.attentionItem.topicId),
+          "BEGIN",
+        );
+        canceledTopicTitle = canceledTopic?.title ?? result.data.attentionItem.topicId;
+        const p = result.data.attentionItem.payload;
+        canceledBrief =
+          typeof p.brief === "string"
+            ? p.brief
+            : typeof p.task === "string"
+              ? p.task.slice(0, 60)
+              : "派活请求";
+        this.enqueueDeskUpdate(`cancel:${result.data.attentionItem.id}`, {
+          kind: "dispatch_canceled",
+          wakeSecretary: false,
+          topicId: result.data.attentionItem.topicId,
+          topicTitle: canceledTopicTitle,
+          workerSessionId: result.data.attentionItem.workerSessionId,
+          workerName: result.data.workerSession?.name ?? null,
+          summary: `用户取消了对主题「${canceledTopicTitle}」的派活确认（${canceledBrief}）。`,
+          pageId: result.data.attentionItem.pageId,
+          pageTitle: null,
+          pageVersion: null,
+          blocker: null,
+          timestamp: new Date().toISOString(),
+        });
+      }
       this.emitUpdate("attention_updated", {
         topicId: result.data.attentionItem.topicId,
         workerSessionId: result.data.workerSession?.id ?? null,
@@ -1069,14 +1357,75 @@ export class DeskCoordinator {
     | { status: 200; workerSession: WorkerSession }
     | { status: 404; code: "worker_not_found" }
     | { status: 409; code: "not_taken_over" } {
+    const handbackContext = this.store.transaction(() => {
+      const worker = this.store.getWorkerSession(workerId);
+      if (!worker) return null;
+      const topic = this.store.getTopic(worker.topicId);
+      const msgs = this.store.listMessages(workerId);
+      const rawPage = readPage(this.db, workerId);
+      return { worker, topic, msgs, rawPage };
+    }, "BEGIN");
+
     const res = this.desk.handBackWorker(workerId);
     if (!res.accepted) {
       return res.code === "worker_not_found"
         ? { status: 404, code: "worker_not_found" }
         : { status: 409, code: "not_taken_over" };
     }
+    const baselineId = this.takeoverBaselineMsgId.get(workerId) ?? null;
+    this.takeoverBaselineMsgId.delete(workerId);
+
     const worker = this.store.transaction(() => this.store.getWorkerSession(workerId), "BEGIN");
     if (!worker) return { status: 404, code: "worker_not_found" };
+
+    if (handbackContext) {
+      const allMsgs = handbackContext.msgs;
+      const baseIdx = baselineId ? allMsgs.findIndex((m) => m.id === baselineId) : -1;
+      const takeoverMsgs = baseIdx >= 0 ? allMsgs.slice(baseIdx + 1) : allMsgs.slice(-4);
+      const recentUsers = takeoverMsgs
+        .filter((m) => m.author === "user")
+        .slice(-2)
+        .map((m) => m.text.replace(/\s+/g, " ").trim());
+      const recentBot = takeoverMsgs
+        .filter((m) => m.author === "bot")
+        .slice(-1)
+        .map((m) =>
+          m.text
+            .replace(/\s+/g, " ")
+            .trim()
+            .replace(/[。！!;；]+$/u, ""),
+        );
+      const pageVersionNote = handbackContext.rawPage
+        ? `（活Page v${handbackContext.rawPage.version}）`
+        : "";
+      const rawSummary = [
+        recentUsers.length > 0 ? `旁路改动：${recentUsers.join(" / ")}` : "用户已结束旁路接管",
+        recentBot.length > 0 ? `处理结果：${recentBot[0]}${pageVersionNote}` : pageVersionNote,
+      ]
+        .filter(Boolean)
+        .join("；");
+      const summary = [...rawSummary].slice(0, 220).join("");
+      const topicTitle = handbackContext.topic?.title ?? worker.topicId;
+      const pageSummary = handbackContext.rawPage
+        ? summarizePage({ ...handbackContext.rawPage, topicId: worker.topicId }, worker.name)
+        : null;
+
+      this.enqueueDeskUpdate(`worker:${worker.id}`, {
+        kind: "worker_handback",
+        wakeSecretary: true,
+        topicId: worker.topicId,
+        topicTitle,
+        workerSessionId: worker.id,
+        workerName: worker.name,
+        summary,
+        pageId: handbackContext.rawPage?.id ?? null,
+        pageTitle: pageSummary?.title ?? null,
+        pageVersion: handbackContext.rawPage?.version ?? null,
+        blocker: null,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
     this.emitUpdate("worker_updated", {
       topicId: worker.topicId,
       threadId: worker.id,
@@ -1102,6 +1451,12 @@ export class DeskCoordinator {
       active.abort();
       this.activeWorkers.delete(workerId);
     }
+    this.store.transaction(() => {
+      const activeRunId = this.store.getActiveRunId(workerId);
+      if (activeRunId) {
+        this.store.failDeskRun(workerId, activeRunId, "interrupted");
+      }
+    });
     const worker = this.store.transaction(() => this.store.getWorkerSession(workerId), "BEGIN");
     if (!worker) return { status: 404, code: "worker_not_found" };
     this.emitUpdate("worker_updated", {
@@ -1146,12 +1501,24 @@ export class DeskCoordinator {
       return raw ? { ...raw, topicId: worker.topicId } : null;
     }, "BEGIN");
 
+    const workerHistory = this.store.transaction(() => {
+      const msgs = this.store.listMessages(worker.id);
+      const last = msgs.at(-1);
+      if (last && last.author === "user" && last.text === task) {
+        return msgs.slice(0, -1);
+      }
+      return msgs;
+    }, "BEGIN");
+    const topicPageSkeletons = this.buildTopicPageSkeletons(topic.id);
+
     const turnOut = await this.runner.runWorkerTurn({
       runId,
       threadId: worker.id,
       topic,
       worker,
       inputText: task,
+      history: workerHistory,
+      topicPageSkeletons,
       page: currentPage,
       ...(revisionContext ? { revisionContext } : {}),
       signal,
@@ -1400,6 +1767,34 @@ export class DeskCoordinator {
             }
           : {}),
       });
+      const updatedPageInfo = outcome.receipt.page_id
+        ? this.store.transaction(() => {
+            const p = readPageById(this.db, outcome.receipt.page_id as string);
+            if (!p) return null;
+            return {
+              id: p.id,
+              title: summarizePage(p, setup.worker.name).title,
+              version: p.version,
+            };
+          }, "BEGIN")
+        : null;
+      this.enqueueDeskUpdate(`worker:${workerSessionId}`, {
+        kind:
+          outcome.receipt.status === "error" || outcome.receipt.status === "stalled"
+            ? "worker_error"
+            : "worker_done",
+        wakeSecretary: true,
+        topicId: setup.topic.id,
+        topicTitle: setup.topic.title,
+        workerSessionId,
+        workerName: setup.worker.name,
+        summary: outcome.receipt.summary,
+        pageId: updatedPageInfo?.id ?? outcome.receipt.page_id ?? null,
+        pageTitle: updatedPageInfo?.title ?? null,
+        pageVersion: updatedPageInfo?.version ?? null,
+        blocker: outcome.receipt.blocker ?? null,
+        timestamp: new Date().toISOString(),
+      });
       this.emitUpdate(outcome.pageUpdated ? "page_updated" : "worker_updated", {
         topicId: setup.topic.id,
         threadId: workerSessionId,
@@ -1424,6 +1819,20 @@ export class DeskCoordinator {
           );
         }
       });
+      this.enqueueDeskUpdate(`worker:${workerSessionId}`, {
+        kind: "worker_error",
+        wakeSecretary: true,
+        topicId: setup.topic.id,
+        topicTitle: setup.topic.title,
+        workerSessionId,
+        workerName: setup.worker.name,
+        summary: "后台执行异常中断，请检查或人工接管。",
+        pageId: null,
+        pageTitle: null,
+        pageVersion: null,
+        blocker: "background_worker_error",
+        timestamp: new Date().toISOString(),
+      });
       this.emitUpdate("attention_updated", {
         topicId: setup.topic.id,
         threadId: workerSessionId,
@@ -1438,6 +1847,7 @@ export class DeskCoordinator {
 
   stop(): void {
     this.closed = true;
+    this.pendingUpdates.clear();
     for (const controller of this.activeWorkers.values()) {
       controller.abort();
     }

@@ -24,6 +24,8 @@ export interface WebCapabilityProvider {
   webFetch(url: string): Promise<WebFetchResponse | { ok: false; code: string }>;
 }
 
+const MAX_WEB_FETCH_BODY_CHARS = 4_096;
+
 function stripHtmlToText(html: string): string {
   return html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
@@ -35,7 +37,7 @@ function stripHtmlToText(html: string): string {
     .replace(/&gt;/gi, ">")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 16_384);
+    .slice(0, MAX_WEB_FETCH_BODY_CHARS);
 }
 
 function stubSearchResults(query: string): WebSearchResult[] {
@@ -113,6 +115,156 @@ function stubFetchBody(url: string): WebFetchResponse {
   };
 }
 
+function isDeepSeekHost(baseUrl?: string): boolean {
+  if (!baseUrl) return false;
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "api.deepseek.com";
+  } catch {
+    return false;
+  }
+}
+
+function deepSeekRoot(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "");
+}
+
+function parseSseDataEvents(raw: string): Record<string, unknown>[] {
+  const events: Record<string, unknown>[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    try {
+      events.push(JSON.parse(payload) as Record<string, unknown>);
+    } catch {
+      // Ignore partial SSE frames.
+    }
+  }
+  return events;
+}
+
+// Fallback pattern inspired by J3n5en/EnsoCode (src/agent/tools/webSearch.ts): zero-key Exa MCP.
+async function searchViaExaMcp(query: string): Promise<WebSearchResult[] | null> {
+  try {
+    const response = await fetch("https://mcp.exa.ai/mcp?tools=web_search_exa", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "web_search_exa", arguments: { query, numResults: 5 } },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return null;
+    const raw = await response.text();
+    const frames = raw.trimStart().startsWith("{")
+      ? [JSON.parse(raw) as Record<string, unknown>]
+      : parseSseDataEvents(raw);
+    const msg = frames.find((f) => "result" in f || "error" in f) as
+      | { result?: { isError?: boolean; content?: Array<{ text?: string }> } }
+      | undefined;
+    if (!msg?.result || msg.result.isError) return null;
+    const text = (msg.result.content ?? []).map((p) => p.text ?? "").join("\n");
+    if (!text.trim()) return null;
+
+    const results: WebSearchResult[] = [];
+    for (const match of text.matchAll(
+      /^Title:\s*(.+)\r?\nURL:\s*(\S+)(?:\r?\nText:\s*([^\n]+))?/gm,
+    )) {
+      const title = (match[1] ?? "").trim();
+      const url = (match[2] ?? "").trim();
+      const snippet = (match[3] ?? "").trim().slice(0, 400);
+      if (!/^https?:\/\//.test(url)) continue;
+      if (results.some((r) => r.url === url)) continue;
+      results.push({ title: title || url, url, snippet });
+      if (results.length >= 5) break;
+    }
+    return results.length > 0 ? results : null;
+  } catch {
+    return null;
+  }
+}
+
+async function searchViaDeepSeek(
+  query: string,
+  baseUrl: string,
+  apiKey: string,
+): Promise<WebSearchResult[] | null> {
+  try {
+    const response = await fetch(`${deepSeekRoot(baseUrl)}/v1/tools/search`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        query: query.slice(0, 128),
+        count: 5,
+        need_content: false,
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as {
+      results?: Array<{
+        title?: string;
+        url?: string;
+        snippet?: string;
+        summary?: string;
+      }>;
+    };
+    const results: WebSearchResult[] = [];
+    for (const item of data.results ?? []) {
+      const url = typeof item.url === "string" ? item.url.trim() : "";
+      if (!/^https?:\/\//.test(url)) continue;
+      results.push({
+        title: (item.title ?? "").trim() || url,
+        url,
+        snippet: (item.summary || item.snippet || "").trim().slice(0, 400),
+      });
+    }
+    return results.length > 0 ? results : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchViaDeepSeek(
+  url: string,
+  baseUrl: string,
+  apiKey: string,
+): Promise<WebFetchResponse | null> {
+  try {
+    const response = await fetch(`${deepSeekRoot(baseUrl)}/v1/tools/fetch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ url: url.slice(0, 8192) }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as { title?: string; content?: string };
+    const content = typeof data.content === "string" ? data.content.trim() : "";
+    if (!content) return null;
+    return {
+      ok: true,
+      mode: "live",
+      url,
+      title: (data.title ?? "").trim().slice(0, 120) || new URL(url).hostname,
+      rawBody: content.slice(0, MAX_WEB_FETCH_BODY_CHARS),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Provides V1 web_search and web_fetch implementations strictly for Topic Workers.
  * Uses deterministic offline stubs unless AI_MODE=live (and WEB_CAPABILITY_MODE !== 'stub').
@@ -132,28 +284,40 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
           results: stubSearchResults(clean),
         };
       }
-      try {
-        const endpoint =
-          env.WEB_SEARCH_ENDPOINT?.trim() ||
-          `https://html.duckduckgo.com/html/?q=${encodeURIComponent(clean)}`;
-        const response = await fetch(endpoint, {
-          headers: { Accept: "text/html,application/json" },
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!response.ok) return { ok: false, code: `search_http_${response.status}` };
-        const html = await response.text();
-        const links = [
-          ...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
-        ];
-        const results = links.slice(0, 5).map((match) => ({
-          title: stripHtmlToText(match[2] ?? "").slice(0, 120) || clean,
-          url: match[1] ?? "",
-          snippet: "",
-        }));
-        return { ok: true, mode: "live", query: clean, results };
-      } catch {
-        return { ok: false, code: "web_search_failed" };
+      const customEndpoint = env.WEB_SEARCH_ENDPOINT?.trim();
+      if (customEndpoint) {
+        try {
+          const response = await fetch(customEndpoint, {
+            headers: { Accept: "text/html,application/json" },
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (!response.ok) return { ok: false, code: `search_http_${response.status}` };
+          const html = await response.text();
+          const links = [
+            ...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
+          ];
+          const results = links.slice(0, 5).map((match) => ({
+            title: stripHtmlToText(match[2] ?? "").slice(0, 120) || clean,
+            url: match[1] ?? "",
+            snippet: "",
+          }));
+          return { ok: true, mode: "live", query: clean, results };
+        } catch {
+          return { ok: false, code: "web_search_failed" };
+        }
       }
+
+      const baseUrl = env.OPENAI_BASE_URL?.trim();
+      const apiKey = env.OPENAI_API_KEY?.trim();
+      if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
+        const dsResults = await searchViaDeepSeek(clean, baseUrl, apiKey);
+        if (dsResults) return { ok: true, mode: "live", query: clean, results: dsResults };
+      }
+
+      const exaResults = await searchViaExaMcp(clean);
+      if (exaResults) return { ok: true, mode: "live", query: clean, results: exaResults };
+
+      return { ok: false, code: "web_search_failed" };
     },
 
     async webFetch(url) {
@@ -169,6 +333,14 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
       const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
       if (!liveEnabled && !isLoopback) {
         return stubFetchBody(url);
+      }
+      if (liveEnabled && !isLoopback) {
+        const baseUrl = env.OPENAI_BASE_URL?.trim();
+        const apiKey = env.OPENAI_API_KEY?.trim();
+        if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
+          const dsFetched = await fetchViaDeepSeek(url, baseUrl, apiKey);
+          if (dsFetched) return dsFetched;
+        }
       }
       try {
         const response = await fetch(parsed, {

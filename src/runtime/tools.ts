@@ -15,6 +15,7 @@ import {
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
+import { extractBrief } from "./desk-context.js";
 
 export interface ToolContext {
   writePage(change: PageChange, target?: { topicId?: string; pageId?: string }): PageWriteResult;
@@ -28,7 +29,14 @@ export interface ToolContext {
 
 export interface SecretaryToolContext {
   beforeToolExecution?: (toolName: string) => Promise<void>;
-  dispatchWorker(input: { topicId: string; task: string; workerSessionId?: string }): unknown;
+  dispatchWorker(input: {
+    topicId: string;
+    brief: string;
+    prompt: string;
+    task: string;
+    requiresApproval: boolean;
+    workerSessionId?: string;
+  }): unknown;
   stopWorker(input: { workerSessionId: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
   manageSchedule(input: {
@@ -70,7 +78,10 @@ const webSearchToolArgs = z.strictObject({ query: z.string().min(1) });
 const webFetchToolArgs = z.strictObject({ url: z.string().min(1) });
 const dispatchWorkerArgs = z.strictObject({
   topicId: z.string().min(1),
-  task: z.string().min(1),
+  brief: z.string().trim().min(1).optional(),
+  prompt: z.string().trim().min(1).optional(),
+  task: z.string().trim().min(1).optional(),
+  requiresApproval: z.boolean().optional(),
   workerSessionId: z.string().min(1).optional(),
 });
 const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
@@ -86,24 +97,136 @@ const manageScheduleArgs = z.strictObject({
 });
 const listTopicsArgs = z.strictObject({});
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function normalizeWritePageArgs(raw: unknown): unknown {
+  const decoded = typeof raw === "string" ? safeParseJson(raw) : raw;
+  if (!isPlainRecord(decoded)) return decoded;
+
+  const rec: Record<string, unknown> = { ...decoded };
+  if (rec.topicId === undefined && typeof rec.topic_id === "string") {
+    rec.topicId = rec.topic_id;
+  }
+  delete rec.topic_id;
+  if (rec.pageId === undefined && typeof rec.page_id === "string") {
+    rec.pageId = rec.page_id;
+  }
+  delete rec.page_id;
+
+  if (typeof rec.change === "string") {
+    const parsedChange = safeParseJson(rec.change);
+    if (isPlainRecord(parsedChange)) {
+      rec.change = parsedChange;
+    }
+  }
+
+  if (rec.change === undefined && typeof rec.operation === "string") {
+    const flatKeys = [
+      "operation",
+      "blocks",
+      "expectedVersion",
+      "expected_version",
+      "blockId",
+      "block_id",
+      "afterBlockId",
+      "after_block_id",
+      "text",
+    ] as const;
+    const builtChange: Record<string, unknown> = {};
+    for (const key of flatKeys) {
+      if (rec[key] !== undefined) {
+        builtChange[key] = rec[key];
+        delete rec[key];
+      }
+    }
+    rec.change = builtChange;
+  }
+
+  if (isPlainRecord(rec.change)) {
+    const change: Record<string, unknown> = { ...rec.change };
+    if (change.expectedVersion === undefined && change.expected_version !== undefined) {
+      change.expectedVersion = change.expected_version;
+    }
+    delete change.expected_version;
+    if (change.blockId === undefined && typeof change.block_id === "string") {
+      change.blockId = change.block_id;
+    }
+    delete change.block_id;
+    if (change.afterBlockId === undefined && change.after_block_id !== undefined) {
+      change.afterBlockId = change.after_block_id;
+    }
+    delete change.after_block_id;
+
+    if (typeof change.blocks === "string" && change.blocks.trim().length > 0) {
+      change.blocks = [change.blocks];
+    } else if (Array.isArray(change.blocks)) {
+      change.blocks = change.blocks.map((item) =>
+        isPlainRecord(item) && typeof item.text === "string" ? item.text : item,
+      );
+    }
+
+    if (typeof change.expectedVersion === "string" && /^\d+$/.test(change.expectedVersion.trim())) {
+      change.expectedVersion = Number.parseInt(change.expectedVersion.trim(), 10);
+    }
+    rec.change = change;
+  }
+
+  return rec;
+}
+
 const TOOL_REGISTRY = Object.freeze({
   dispatch_worker: Object.freeze({
     name: "dispatch_worker",
     label: "派发 Worker",
     risk: "control",
     progressPhrase: "正在派发任务",
-    description: "在指定 Topic 下派发或唤醒独立 Worker 会话执行任务。",
+    description:
+      "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（默认 false 直派，仅高风险或明确要求确认时传 true）。",
     parameters: z.toJSONSchema(dispatchWorkerArgs, { io: "input" }),
     prepareArguments(args: unknown) {
-      return dispatchWorkerArgs.parse(args);
+      const parsed = dispatchWorkerArgs.parse(args);
+      const effectivePrompt = parsed.prompt ?? parsed.task;
+      if (!effectivePrompt) {
+        throw new Error("dispatch_worker requires non-empty prompt or task");
+      }
+      if (parsed.brief && [...parsed.brief].length > 30) {
+        throw new Error("dispatch_worker brief must be at most 30 characters");
+      }
+      return {
+        ...parsed,
+        prompt: effectivePrompt,
+        brief: parsed.brief ?? extractBrief(effectivePrompt, 30),
+        requiresApproval: parsed.requiresApproval ?? false,
+      };
     },
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("dispatch_worker");
       const parsed = dispatchWorkerArgs.parse(args);
+      const effectivePrompt = parsed.prompt ?? parsed.task;
+      if (!effectivePrompt) {
+        throw new Error("dispatch_worker requires non-empty prompt or task");
+      }
+      const effectiveBrief = parsed.brief
+        ? [...parsed.brief].slice(0, 30).join("")
+        : extractBrief(effectivePrompt, 30);
+      const requiresApproval = parsed.requiresApproval ?? false;
       const result = context.dispatchWorker
         ? context.dispatchWorker({
             topicId: parsed.topicId,
-            task: parsed.task,
+            brief: effectiveBrief,
+            prompt: effectivePrompt,
+            task: effectivePrompt,
+            requiresApproval,
             ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
           })
         : { accepted: false, code: "unavailable" };
@@ -216,9 +339,12 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "提交一个待保存的 Page 变更（create / replace_block / insert_block / delete_block）。修订、增删区块时使用当前版本和目标区块 ID。",
     parameters: z.toJSONSchema(pageToolArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return pageToolArgs.parse(normalizeWritePageArgs(args));
+    },
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("write_page");
-      const { change, topicId, pageId } = pageToolArgs.parse(args);
+      const { change, topicId, pageId } = pageToolArgs.parse(normalizeWritePageArgs(args));
       const target =
         topicId || pageId
           ? { ...(topicId ? { topicId } : {}), ...(pageId ? { pageId } : {}) }
