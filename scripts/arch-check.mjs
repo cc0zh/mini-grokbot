@@ -6,6 +6,24 @@ import ts from "typescript";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(ROOT, "src");
 const SNAPSHOT_PATH = path.join(ROOT, "arch.snapshot.json");
+const TOKENS_CSS_PATH = path.join(SRC_DIR, "web", "tokens.css");
+const PACKAGE_JSON_PATH = path.join(ROOT, "package.json");
+
+const TOKEN_KEYS = [
+  "--shell",
+  "--surface-0",
+  "--surface-1",
+  "--surface-2",
+  "--foreground",
+  "--muted-foreground",
+  "--faint-foreground",
+  "--primary",
+  "--attention-dot",
+  "--success",
+  "--warning",
+  "--destructive",
+  "--border",
+];
 
 // Directory IS the architecture: top-level folder under src/ defines the plane.
 const classifyPlane = (relPath) => relPath.split("/")[1] ?? "unknown";
@@ -247,6 +265,24 @@ function extractToolsMeta(sf) {
   return tools.sort();
 }
 
+function extractTokensCss() {
+  if (!existsSync(TOKENS_CSS_PATH)) return { light: {}, dark: {} };
+  const css = readFileSync(TOKENS_CSS_PATH, "utf8").replace(/\r\n/g, "\n");
+  const parseBlock = (pattern) => {
+    const match = pattern.exec(css);
+    const out = {};
+    if (!match) return out;
+    for (const lineMatch of match[1].matchAll(/^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/gm)) {
+      out[lineMatch[1]] = lineMatch[2].trim();
+    }
+    return out;
+  };
+  return {
+    dark: parseBlock(/\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/),
+    light: parseBlock(/\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/),
+  };
+}
+
 function analyze() {
   const files = walkTsFiles(SRC_DIR).sort();
   const valueGraph = new Map();
@@ -313,7 +349,12 @@ function analyze() {
     ),
   };
 
-  return { violations, snapshot };
+  const checkPipeline = existsSync(PACKAGE_JSON_PATH)
+    ? (JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf8")).scripts?.check ?? "")
+    : "";
+  const tokens = extractTokensCss();
+
+  return { violations, snapshot, docContext: { checkPipeline, tokens } };
 }
 
 function diffArrays(label, prev = [], next = []) {
@@ -329,6 +370,12 @@ function diffSnapshots(prev, next) {
   const lines = [];
   if (prev.schemaVersion !== next.schemaVersion) {
     lines.push(`  ~ schemaVersion: ${prev.schemaVersion} -> ${next.schemaVersion}`);
+  }
+  const planeKeys = new Set([...Object.keys(prev.planes ?? {}), ...Object.keys(next.planes ?? {})]);
+  for (const plane of [...planeKeys].sort()) {
+    const a = prev.planes?.[plane];
+    const b = next.planes?.[plane];
+    if (a !== b) lines.push(`  ~ plane ${plane}: ${a ?? "missing"} -> ${b ?? "missing"}`);
   }
   lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
   lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
@@ -371,8 +418,129 @@ function renderShow(snapshot) {
   }
 }
 
+function renderGeneratedBlocks(snapshot, docContext) {
+  const planeCount = Object.keys(snapshot.planes).length;
+  const readmeFacts = [
+    `- **Persistence**: Node.js built-in \`node:sqlite\` (\`STRICT\` tables, **Schema v${snapshot.schemaVersion}**, ${snapshot.tables.length} tables, no ORM).`,
+    `- **Architecture Surface**: ${planeCount} planes, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} \`/api/v1/desk/*\` HTTP endpoints, ${snapshot.sseEvents.length} Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).`,
+    `- **Static & Architecture Gate (\`pnpm check\`)**: \`${docContext.checkPipeline}\``,
+  ].join("\n");
+
+  const mermaidLines = ["```mermaid", "flowchart LR"];
+  for (const [plane, count] of Object.entries(snapshot.planes)) {
+    mermaidLines.push(`  ${plane}["${plane} (${count} files)"]`);
+  }
+  for (const edge of snapshot.planeEdges) {
+    const [from, to] = edge.split(" -> ");
+    mermaidLines.push(`  ${from} --> ${to}`);
+  }
+  mermaidLines.push("```");
+
+  const archSnapshot = [
+    ...mermaidLines,
+    "",
+    `- **Schema v${snapshot.schemaVersion}（${snapshot.tables.length} 张 STRICT 表）**：${snapshot.tables.map((t) => `\`${t}\``).join("、")}`,
+    `- **工具注册表（${snapshot.tools.length} 个）**：${snapshot.tools.map((t) => `\`${t}\``).join("、")}`,
+    `- **Desk SSE 事件（${snapshot.sseEvents.length} 类）**：${snapshot.sseEvents.map((e) => `\`${e}\``).join("、")}`,
+    `- **HTTP 契约路由（${snapshot.endpoints.length} 条）**：`,
+    ...snapshot.endpoints.map((ep) => `  - \`${ep}\``),
+  ].join("\n");
+
+  const rawTokenRows = [
+    ["Token", "Light Mode", "Dark Mode"],
+    ...TOKEN_KEYS.map((key) => [
+      `\`${key}\``,
+      `\`${docContext.tokens.light[key] ?? "missing"}\``,
+      `\`${docContext.tokens.dark[key] ?? "missing"}\``,
+    ]),
+  ];
+  const colWidths = [0, 1, 2].map((col) => Math.max(...rawTokenRows.map((row) => row[col].length)));
+  const formatTableRow = (row) =>
+    `| ${row.map((cell, i) => cell.padEnd(colWidths[i])).join(" | ")} |`;
+  const tokenRows = [
+    formatTableRow(rawTokenRows[0]),
+    `| ${colWidths.map((w) => "-".repeat(w)).join(" | ")} |`,
+    ...rawTokenRows.slice(1).map(formatTableRow),
+  ].join("\n");
+
+  return [
+    { relPath: "README.md", id: "README_FACTS", content: readmeFacts },
+    { relPath: "docs/ARCHITECTURE_MAP.md", id: "ARCH_SNAPSHOT", content: archSnapshot },
+    { relPath: "DESIGN.md", id: "DESIGN_TOKENS", content: tokenRows },
+  ];
+}
+
+function findGeneratedBlock(rawText, id) {
+  const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
+  const lfText = rawText.replace(/\r\n/g, "\n");
+  const beginMarker = `<!-- GENERATED:${id}:BEGIN -->`;
+  const endMarker = `<!-- GENERATED:${id}:END -->`;
+  const beginIdx = lfText.indexOf(beginMarker);
+  const endIdx = lfText.indexOf(endMarker);
+  if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) {
+    return { found: false, eol, lfText, beginMarker, endMarker };
+  }
+  const contentStart = beginIdx + beginMarker.length;
+  const rawInner = lfText.slice(contentStart, endIdx);
+  const actual = rawInner.replace(/^\n/, "").replace(/\n$/, "");
+  return {
+    found: true,
+    eol,
+    lfText,
+    beginIdx,
+    contentStart,
+    endIdx,
+    beginMarker,
+    endMarker,
+    actual,
+  };
+}
+
+function checkDocBlocks(blocks) {
+  const drifted = [];
+  for (const block of blocks) {
+    const absPath = path.join(ROOT, block.relPath);
+    if (!existsSync(absPath)) {
+      drifted.push(`  ~ doc ${block.relPath} (${block.id}): file missing`);
+      continue;
+    }
+    const parsed = findGeneratedBlock(readFileSync(absPath, "utf8"), block.id);
+    if (!parsed.found) {
+      drifted.push(`  ~ doc ${block.relPath} (${block.id}): missing GENERATED markers`);
+      continue;
+    }
+    if (parsed.actual !== block.content) {
+      drifted.push(`  ~ doc ${block.relPath} (${block.id}): out of sync with code`);
+    }
+  }
+  return drifted;
+}
+
+function syncDocBlocks(blocks) {
+  const updatedFiles = [];
+  for (const block of blocks) {
+    const absPath = path.join(ROOT, block.relPath);
+    if (!existsSync(absPath)) {
+      throw new Error(`Missing target doc file for GENERATED block ${block.id}: ${block.relPath}`);
+    }
+    const raw = readFileSync(absPath, "utf8");
+    const parsed = findGeneratedBlock(raw, block.id);
+    if (!parsed.found) {
+      throw new Error(`Missing ${parsed.beginMarker} / ${parsed.endMarker} in ${block.relPath}`);
+    }
+    const nextLf = `${parsed.lfText.slice(0, parsed.contentStart)}\n${block.content}\n${parsed.lfText.slice(parsed.endIdx)}`;
+    const nextRaw = parsed.eol === "\r\n" ? nextLf.replace(/\n/g, "\r\n") : nextLf;
+    if (nextRaw !== raw) {
+      writeFileSync(absPath, nextRaw, "utf8");
+      updatedFiles.push(`${block.relPath}#${block.id}`);
+    }
+  }
+  return updatedFiles;
+}
+
 const args = new Set(process.argv.slice(2));
-const { violations, snapshot } = analyze();
+const { violations, snapshot, docContext } = analyze();
+const generatedBlocks = renderGeneratedBlocks(snapshot, docContext);
 
 if (args.has("--show")) {
   renderShow(snapshot);
@@ -387,8 +555,15 @@ if (violations.length > 0) {
 
 if (args.has("--accept")) {
   writeFileSync(SNAPSHOT_PATH, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+  let updatedDocs = [];
+  try {
+    updatedDocs = syncDocBlocks(generatedBlocks);
+  } catch (error) {
+    console.error(`🔴 RED — ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
   console.log(
-    `🟢 ACCEPTED — Updated arch.snapshot.json (${Object.keys(snapshot.planes).length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints)`,
+    `🟢 ACCEPTED — Updated arch.snapshot.json (${Object.keys(snapshot.planes).length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints) and synced ${generatedBlocks.length} doc blocks (${updatedDocs.length} changed)`,
   );
   process.exit(0);
 }
@@ -401,14 +576,16 @@ if (!existsSync(SNAPSHOT_PATH)) {
 }
 
 const prev = JSON.parse(readFileSync(SNAPSHOT_PATH, "utf8"));
-const diffs = diffSnapshots(prev, snapshot);
+const diffs = [...diffSnapshots(prev, snapshot), ...checkDocBlocks(generatedBlocks)];
 if (diffs.length > 0) {
-  console.log("🟡 YELLOW — Architecture evolved (boundaries clean, snapshot changed):");
+  console.log(
+    "🟡 YELLOW — Architecture or docs evolved (boundaries clean, snapshot/docs changed):",
+  );
   for (const line of diffs) console.log(line);
   console.log("\nRun `pnpm arch:accept` if this evolution is intentional.");
   process.exit(2);
 }
 
 console.log(
-  `🟢 GREEN — Arch OK · ${Object.keys(snapshot.planes).length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · 0 violations`,
+  `🟢 GREEN — Arch OK · ${Object.keys(snapshot.planes).length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · ${generatedBlocks.length} doc blocks synced · 0 violations`,
 );

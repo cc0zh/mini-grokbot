@@ -6,7 +6,7 @@
 
 - **Control Plane (Secretary)**: One global Secretary thread that delegates, tracks, summarizes, and escalates—never executes raw search or page writes directly.
 - **Execution Plane (Topics & Workers)**: Long-lived isolated Topics, each owning scoped memory, dedicated Workers, and block-level **Living Pages**.
-- **Human-AI Loop (Living Pages & Attention Rail)**: Users read, check off tasks, edit blocks, and leave block-level annotations on Living Pages. The Attention Rail remains physically blank unless one of four actionable states requires human input (`APPROVAL_DISPATCH`, `NEED_DECISION`, `READY_FOR_REVIEW`, `STALLED_OR_ERROR`).
+- **Human-AI Loop (Living Pages & Attention Deck)**: Users read, check off tasks, edit blocks, and leave block-level annotations on Living Pages. The inline Attention Deck above the composer remains physically blank unless one of four actionable states requires human input (`APPROVAL_DISPATCH`, `NEED_DECISION`, `READY_FOR_REVIEW`, `STALLED_OR_ERROR`).
 
 ## Target User & Usage Mode
 
@@ -17,8 +17,8 @@
 
 ## Core Product Invariants (Non-Negotiable)
 
-1. **8-Plane Boundary**: `src/web/` imports only from `src/contracts/`. All data flows through the 14 `/api/v1/desk/*` HTTP endpoints and 5 Desk SSE events.
-2. **Quiet by Default**: When `attentionItems.length === 0`, the Attention Rail (`data-testid="desk-right-rail"`) renders zero children (`data-empty="true"`).
+1. **8-Plane Boundary**: `src/web/` imports only from `src/contracts/`. All data flows through the `/api/v1/desk/*` HTTP/SSE contracts (see [Architecture Map](docs/ARCHITECTURE_MAP.md) for the live code-derived route, tool, and schema snapshot).
+2. **Quiet by Default**: When `attentionItems.length === 0`, the Attention Deck (`data-testid="desk-right-rail"`) renders zero children (`data-empty="true"`).
 3. **Zero Prompt Leakage**: Internal fast-lane annotation prompts (containing 36-char `blockId` UUIDs) must render as clean, human-readable revision cards in the timeline.
 4. **Mixed-Initiative Co-Authoring**: Checkstates and annotations survive in-place Worker block revisions; remote page updates stage non-destructively while the user is actively editing a block.
 5. **Verification Gates**: All static checks (`pnpm check`: `arch:check`, `audit:v2`, `lint`, `typecheck`) and Playwright E2E gates (`verify:p1`–`verify:p5`) must remain green.
