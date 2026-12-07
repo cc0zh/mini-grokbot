@@ -9,6 +9,11 @@ import type {
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
 import { ApiError, createDeskApi } from "../desk-api.js";
+import {
+  applyOptimisticCheckState,
+  reduceLiveStreamEvent,
+  rollbackOptimisticCheckState,
+} from "./desk-stream-state.js";
 
 export interface OpenPageState {
   page: DeskPageDetail;
@@ -118,115 +123,20 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
             for await (const evt of api.subscribeDeskEvents(epoch, cursor, controller.signal)) {
               cursor = evt.id;
               if (!active) break;
-              if (evt.event === "desk.run_started") {
-                const { threadId, runId, role, topicId } = evt.data;
-                setLiveStreams((prev) => ({
-                  ...prev,
-                  [threadId]: { runId, role, topicId, text: "", activities: [] },
-                }));
-                continue;
-              }
-              if (evt.event === "desk.text_delta") {
-                const { threadId, runId, role, delta } = evt.data;
-                setLiveStreams((prev) => {
-                  const cur = prev[threadId] ?? {
-                    runId,
-                    role,
-                    topicId: null,
-                    text: "",
-                    activities: [],
-                  };
-                  return {
-                    ...prev,
-                    [threadId]: { ...cur, runId, text: `${cur.text}${delta}` },
-                  };
-                });
-                continue;
-              }
-              if (evt.event === "desk.tool_activity") {
-                const {
-                  threadId,
-                  runId,
-                  role,
-                  topicId,
-                  phase,
-                  toolName,
-                  phrase,
-                  detail,
-                  isError,
-                  durationMs,
-                } = evt.data;
-                setLiveStreams((prev) => {
-                  const cur = prev[threadId] ?? {
-                    runId,
-                    role,
-                    topicId,
-                    text: "",
-                    activities: [],
-                  };
-                  const nextSteps = [...cur.activities];
-                  if (phase === "started") {
-                    nextSteps.push({
-                      id: crypto.randomUUID(),
-                      toolName,
-                      phrase,
-                      detail,
-                      phase: "started",
-                    });
-                  } else {
-                    let updated = false;
-                    for (let i = nextSteps.length - 1; i >= 0; i -= 1) {
-                      const step = nextSteps[i];
-                      if (step && step.toolName === toolName && step.phase === "started") {
-                        nextSteps[i] = {
-                          ...step,
-                          phase: "finished",
-                          ...(isError !== undefined ? { isError } : {}),
-                          ...(durationMs !== undefined ? { durationMs } : {}),
-                        };
-                        updated = true;
-                        break;
-                      }
-                    }
-                    if (!updated) {
-                      nextSteps.push({
-                        id: crypto.randomUUID(),
-                        toolName,
-                        phrase,
-                        detail,
-                        phase: "finished",
-                        ...(isError !== undefined ? { isError } : {}),
-                        ...(durationMs !== undefined ? { durationMs } : {}),
-                      });
-                    }
-                  }
-                  return {
-                    ...prev,
-                    [threadId]: { ...cur, runId, activities: nextSteps.slice(-16) },
-                  };
-                });
+              if (evt.event === "desk.updated") {
+                scheduleLoadAll();
                 continue;
               }
               if (evt.event === "desk.run_finished") {
-                const { threadId, runId, blockedToolAttempts } = evt.data;
+                const { threadId, blockedToolAttempts } = evt.data;
                 if (blockedToolAttempts.length > 0 && threadId === activeThreadRef.current) {
                   setBlockedHint(
                     `安全闸门已拦截越权工具：${blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
                   );
                 }
-                setLiveStreams((prev) => {
-                  const cur = prev[threadId];
-                  if (!cur || cur.runId !== runId) return prev;
-                  const next = { ...prev };
-                  delete next[threadId];
-                  return next;
-                });
-                scheduleLoadAll();
-                continue;
-              }
-              if (evt.event === "desk.updated") {
                 scheduleLoadAll();
               }
+              setLiveStreams((prev) => reduceLiveStreamEvent(prev, evt));
             }
           } catch {
             if (!active || controller.signal.aborted) break;
@@ -513,15 +423,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
           // Client-first optimistic patch (next-frame instant response)
           setOpenPage((prev) => {
             if (!prev || prev.page.id !== pageId) return prev;
-            previousEntry = prev.page.checkStates.find((c) => c.blockId === blockId);
-            hadEntry = previousEntry !== undefined;
-            const nextCheckStates = hadEntry
-              ? prev.page.checkStates.map((c) => (c.blockId === blockId ? { ...c, checked } : c))
-              : [
-                  ...prev.page.checkStates,
-                  { pageId, blockId, checked, updatedAt: new Date().toISOString() },
-                ];
-            return { ...prev, page: { ...prev.page, checkStates: nextCheckStates } };
+            const patched = applyOptimisticCheckState(prev.page, blockId, checked);
+            previousEntry = patched.previousEntry;
+            hadEntry = patched.hadEntry;
+            return { ...prev, page: patched.nextPage };
           });
 
           try {
@@ -532,12 +437,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
             // Roll back optimistic checkState on failure
             setOpenPage((prev) => {
               if (!prev || prev.page.id !== pageId) return prev;
-              const rolledBack = hadEntry
-                ? prev.page.checkStates.map((c) =>
-                    c.blockId === blockId && previousEntry ? previousEntry : c,
-                  )
-                : prev.page.checkStates.filter((c) => c.blockId !== blockId);
-              return { ...prev, page: { ...prev.page, checkStates: rolledBack } };
+              return {
+                ...prev,
+                page: rollbackOptimisticCheckState(prev.page, blockId, hadEntry, previousEntry),
+              };
             });
             throw error;
           }

@@ -25,18 +25,19 @@ const TOKEN_KEYS = [
   "--border",
 ];
 
+const MAX_SOURCE_LINES = 650;
+
 // Directory IS the architecture: top-level folder under src/ defines the plane.
 const classifyPlane = (relPath) => relPath.split("/")[1] ?? "unknown";
 
 // Allowed cross-plane VALUE import matrix (same-plane imports are always allowed).
 const ALLOWED_EDGES = {
   contracts: new Set([]),
-  presets: new Set(["contracts"]),
   governance: new Set(["contracts"]),
   runtime: new Set(["contracts", "governance"]),
-  state: new Set(["contracts", "presets"]),
-  orchestration: new Set(["contracts", "state", "presets"]),
-  transport: new Set(["contracts", "state", "orchestration", "runtime", "governance", "presets"]),
+  state: new Set(["contracts"]),
+  orchestration: new Set(["contracts", "state"]),
+  transport: new Set(["contracts", "state", "orchestration", "runtime", "governance"]),
   web: new Set(["contracts"]),
 };
 
@@ -291,7 +292,7 @@ function analyze() {
   const violations = [];
   const activeLegacyDebt = new Set();
 
-  let contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
+  const contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
   let dbMeta = { schemaVersion: null, tables: [] };
   let toolsMeta = [];
 
@@ -301,7 +302,16 @@ function analyze() {
     planeCounts[fromPlane] = (planeCounts[fromPlane] ?? 0) + 1;
 
     const { text, sf } = parseSource(abs);
-    if (rel === "src/contracts/index.ts") contractsMeta = extractContractsMeta(sf);
+    const lineCount = text.split(/\r?\n/).length;
+    if (lineCount > MAX_SOURCE_LINES) {
+      violations.push(`[LINE_LIMIT] ${rel} has ${lineCount} lines (max ${MAX_SOURCE_LINES})`);
+    }
+    if (rel.startsWith("src/contracts/")) {
+      const part = extractContractsMeta(sf);
+      Object.assign(contractsMeta.enums, part.enums);
+      contractsMeta.endpoints.push(...part.endpoints);
+      contractsMeta.sseEvents.push(...part.sseEvents);
+    }
     if (rel === "src/state/db.ts") dbMeta = extractDbMeta(text);
     if (rel === "src/runtime/tools.ts") toolsMeta = extractToolsMeta(sf);
 
@@ -331,6 +341,9 @@ function analyze() {
   for (const cycle of findCycles(valueGraph)) {
     violations.push(`[CYCLE] ${cycle}`);
   }
+
+  contractsMeta.endpoints.sort();
+  contractsMeta.sseEvents.sort();
 
   const planes = Object.fromEntries(
     Object.entries(planeCounts).sort(([a], [b]) => a.localeCompare(b)),

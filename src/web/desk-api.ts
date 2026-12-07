@@ -1,6 +1,5 @@
 import {
   type CreateTopicBody,
-  type DeskApplyPageChangeBody,
   type DeskCreatePageAnnotationBody,
   type DeskCreateTopicPageBody,
   type DeskResolveAttentionDecision,
@@ -43,7 +42,6 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskCreatePageAnnotation,
     deskDeletePageAnnotation,
     deskSubmitPageAnnotations,
-    deskApplyPageChange,
     deskCreateTopicPage,
     deskUserEditPageBlock,
     deskUserMutatePageBlocks,
@@ -213,17 +211,6 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskSubmitPageAnnotations.json,
       );
       return deskSubmitPageAnnotations.json[200].parse(data);
-    },
-
-    async applyPageChange(pageId: string, body: DeskApplyPageChangeBody) {
-      const validBody = deskApplyPageChange.request.body.parse(body);
-      const data = await call(
-        deskApplyPageChange.method,
-        deskApplyPageChange.path.replace(":pageId", encodeURIComponent(pageId)),
-        validBody,
-        deskApplyPageChange.json,
-      );
-      return deskApplyPageChange.json[200].parse(data);
     },
 
     async createTopicPage(topicId: string, body: DeskCreateTopicPageBody) {

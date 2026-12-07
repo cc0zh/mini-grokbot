@@ -1,8 +1,8 @@
 # Mini-Grokbot · V2 Personal AI Command Desk
 
-A private, local-first AI Command Desk built on an **8-plane architecture**: one global **Secretary** (control plane — delegates, tracks, and escalates, never executes directly), isolated long-lived **Topics** with scoped **Workers** (execution plane),原地 block-level **Living Pages** with persistent checklists and fast-lane annotations, and a quiet **Attention Rail** that stays blank unless a decision, approval, review, or stall needs you.
+A private, local-first AI Command Desk built on a **7-plane architecture**: one global **Secretary** (control plane — delegates, tracks, and escalates, never executes directly), isolated long-lived **Topics** with scoped **Workers** (execution plane),原地 block-level **Living Pages** with persistent checklists and fast-lane annotations, and a quiet **Attention Rail** that stays blank unless a decision, approval, review, or stall needs you.
 
-See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the 8-plane boundaries, [Project Plan](docs/PLAN.md) for current milestones and decisions, and [V1 Handoff & Upstream Attribution](docs/handoff.md) for baseline history.
+See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the 7-plane boundaries, [Project Plan](docs/PLAN.md) for current milestones and decisions, and [V1 Handoff & Upstream Attribution](docs/handoff.md) for baseline history.
 
 ## Quick Start
 
@@ -22,8 +22,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 ## Persistence & Verification Gates
 
 <!-- GENERATED:README_FACTS:BEGIN -->
-- **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, **Schema v13**, 17 tables, no ORM).
-- **Architecture Surface**: 8 planes, 13 tools, 19 `/api/v1/desk/*` HTTP endpoints, 5 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
+- **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, **Schema v14**, 14 tables, no ORM).
+- **Architecture Surface**: 7 planes, 13 tools, 19 `/api/v1/desk/*` HTTP endpoints, 5 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
 - **Static & Architecture Gate (`pnpm check`)**: `pnpm run arch:check && pnpm run audit:v2 && pnpm run lint && pnpm run typecheck`
 <!-- GENERATED:README_FACTS:END -->
 

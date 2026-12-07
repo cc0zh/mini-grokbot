@@ -1,13 +1,12 @@
 {
   "planes": {
-    "contracts": 1,
+    "contracts": 3,
     "governance": 2,
-    "orchestration": 4,
-    "presets": 1,
-    "runtime": 7,
-    "state": 4,
+    "orchestration": 11,
+    "runtime": 11,
+    "state": 8,
     "transport": 2,
-    "web": 21
+    "web": 22
   },
   "planeEdges": [
     "governance -> contracts",
@@ -16,7 +15,6 @@
     "runtime -> contracts",
     "runtime -> governance",
     "state -> contracts",
-    "state -> presets",
     "transport -> contracts",
     "transport -> governance",
     "transport -> orchestration",
@@ -25,10 +23,9 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 13,
+  "schemaVersion": 14,
   "tables": [
     "attention_items",
-    "bot_memories",
     "bots",
     "messages",
     "page_annotations",
@@ -40,8 +37,6 @@
     "run_bots",
     "runs",
     "schedules",
-    "thread_bots",
-    "thread_events",
     "threads",
     "topics"
   ],

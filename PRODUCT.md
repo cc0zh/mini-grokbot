@@ -2,7 +2,7 @@
 
 ## Product Identity
 
-**Mini-Grokbot** is a private, local-first **Personal AI Command Desk** built on an 8-plane architecture:
+**Mini-Grokbot** is a private, local-first **Personal AI Command Desk** built on a 7-plane architecture:
 
 - **Control Plane (Secretary)**: One global Secretary thread that delegates, tracks, summarizes, and escalates—never executes raw search or page writes directly.
 - **Execution Plane (Topics & Workers)**: Long-lived isolated Topics, each owning scoped memory, dedicated Workers, and block-level **Living Pages**.
@@ -17,7 +17,7 @@
 
 ## Core Product Invariants (Non-Negotiable)
 
-1. **8-Plane Boundary**: `src/web/` imports only from `src/contracts/`. All data flows through the `/api/v1/desk/*` HTTP/SSE contracts (see [Architecture Map](docs/ARCHITECTURE_MAP.md) for the live code-derived route, tool, and schema snapshot).
+1. **7-Plane Boundary**: `src/web/` imports only from `src/contracts/`. All data flows through the `/api/v1/desk/*` HTTP/SSE contracts (see [Architecture Map](docs/ARCHITECTURE_MAP.md) for the live code-derived route, tool, and schema snapshot).
 2. **Quiet by Default**: When `attentionItems.length === 0`, the Attention Deck (`data-testid="desk-right-rail"`) renders zero children (`data-empty="true"`).
 3. **Zero Prompt Leakage**: Internal fast-lane annotation prompts (containing 36-char `blockId` UUIDs) must render as clean, human-readable revision cards in the timeline.
 4. **Mixed-Initiative Co-Authoring**: Checkstates and annotations survive in-place Worker block revisions; remote page updates stage non-destructively while the user is actively editing a block.
