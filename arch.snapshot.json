@@ -1,12 +1,12 @@
 {
   "planes": {
-    "contracts": 4,
+    "contracts": 5,
     "governance": 2,
-    "orchestration": 11,
+    "orchestration": 12,
     "runtime": 11,
     "state": 8,
-    "transport": 2,
-    "web": 25
+    "transport": 3,
+    "web": 26
   },
   "planeEdges": [
     "governance -> contracts",
@@ -58,12 +58,15 @@
   "endpoints": [
     "DELETE /api/v1/desk/pages/:pageId (deskDeletePage)",
     "DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)",
+    "DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
     "GET /api/v1/desk/pages/:pageId (deskGetPage)",
     "GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)",
+    "GET /api/v1/desk/schedules (deskListSchedules)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
     "PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)",
+    "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
     "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
     "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
@@ -72,6 +75,8 @@
     "POST /api/v1/desk/pages/:pageId/blocks/:blockId/revert (deskRevertPageBlock)",
     "POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)",
     "POST /api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve (deskResolvePageSuggestion)",
+    "POST /api/v1/desk/schedules (deskCreateSchedule)",
+    "POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)",
     "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
     "POST /api/v1/desk/topics (createTopic)",
     "POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)",
@@ -127,7 +132,8 @@
       "message_committed",
       "attention_updated",
       "worker_updated",
-      "page_updated"
+      "page_updated",
+      "schedule_updated"
     ],
     "pageAnnotationStatusSchema": [
       "open",

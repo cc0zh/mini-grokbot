@@ -7,7 +7,6 @@ import {
   type CapabilityPackId,
   type Schedule,
   type ScheduleKind,
-  type ScheduleStatus,
   type SecretarySession,
   type Topic,
   type WorkerReceipt,
@@ -16,6 +15,7 @@ import {
   workerReceiptSchema,
 } from "../contracts/index.js";
 import { CommandDeskStore } from "../state/command-desk.js";
+import { computeNextRunAt } from "./schedule-runner.js";
 
 export type DispatchWorkerResult =
   | { accepted: true; workerSessionId: string; workerState: "running" }
@@ -66,6 +66,7 @@ export type ManageScheduleCommand =
       cronExpr?: string | null;
       runAt?: string | null;
       taskPrompt: string;
+      nextRunAt?: string | null;
     }
   | { action: "pause"; scheduleId: string }
   | { action: "resume"; scheduleId: string }
@@ -304,11 +305,16 @@ export class CommandDeskService {
     }, "BEGIN");
   }
 
-  manageSchedule(
-    command: ManageScheduleCommand,
-  ):
+  manageSchedule(command: ManageScheduleCommand):
     | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
-    | { ok: false; code: "schedule_not_found" | "topic_not_found" | "cross_topic_denied" } {
+    | {
+        ok: false;
+        code:
+          | "schedule_not_found"
+          | "topic_not_found"
+          | "cross_topic_denied"
+          | "schedule_already_completed";
+      } {
     return this.store.transaction(() => {
       if (command.action === "list") {
         return { ok: true, schedules: this.store.listSchedules(command.topicId) };
@@ -322,15 +328,34 @@ export class CommandDeskService {
             return { ok: false, code: "cross_topic_denied" };
           }
         }
-        const schedule = this.store.createSchedule(command);
+        const nextRunAt = command.nextRunAt ?? computeNextRunAt(command);
+        const schedule = this.store.createSchedule({
+          ...command,
+          ...(nextRunAt !== null ? { nextRunAt } : {}),
+        });
         return { ok: true, schedule };
       }
       if (command.action === "delete") {
         const deleted = this.store.deleteSchedule(command.scheduleId);
         return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
       }
-      const nextStatus: ScheduleStatus = command.action === "pause" ? "paused" : "active";
-      const updated = this.store.updateScheduleStatus(command.scheduleId, nextStatus);
+      if (command.action === "pause") {
+        const updated = this.store.updateScheduleStatus(command.scheduleId, "paused");
+        return updated
+          ? { ok: true, schedule: updated }
+          : { ok: false, code: "schedule_not_found" };
+      }
+      const existing = this.store.getSchedule(command.scheduleId);
+      if (!existing) return { ok: false, code: "schedule_not_found" };
+      if (existing.status === "completed") {
+        return { ok: false, code: "schedule_already_completed" };
+      }
+      const nowIso = new Date().toISOString();
+      const nextRunAt =
+        existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= nowIso)
+          ? computeNextRunAt(existing)
+          : existing.nextRunAt;
+      const updated = this.store.updateScheduleStatus(command.scheduleId, "active", nextRunAt);
       return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
     });
   }
@@ -340,6 +365,7 @@ export class CommandDeskService {
     digestInput: string;
     wakeupType?: AttentionItemType;
     pageId?: string | null;
+    nextRunAt?: string | null;
     payload?: Record<string, unknown>;
   }): ScheduleEvaluationResult {
     return this.store.transaction(() => {
@@ -364,23 +390,21 @@ export class CommandDeskService {
 
       const digestHash = sha256Hex(input.digestInput);
       const ranAt = new Date().toISOString();
+      const runRecord = {
+        digestHash,
+        ranAt,
+        markCompleted: schedule.kind === "once",
+        ...(input.nextRunAt !== undefined ? { nextRunAt: input.nextRunAt } : {}),
+      };
       if (schedule.lastDigestHash === digestHash) {
-        this.store.recordScheduleRun(schedule.id, {
-          digestHash,
-          ranAt,
-          markCompleted: schedule.kind === "once",
-        });
+        this.store.recordScheduleRun(schedule.id, runRecord);
         return { executed: true, changed: false, digestHash, attentionCreated: false };
       }
 
       const topic = this.store.getTopic(schedule.topicId);
       const itemType: AttentionItemType =
         input.wakeupType ?? (topic?.autoDispatch ? "READY_FOR_REVIEW" : "APPROVAL_DISPATCH");
-      this.store.recordScheduleRun(schedule.id, {
-        digestHash,
-        ranAt,
-        markCompleted: schedule.kind === "once",
-      });
+      this.store.recordScheduleRun(schedule.id, runRecord);
       const item = this.store.createAttentionItem({
         type: itemType,
         topicId: schedule.topicId,

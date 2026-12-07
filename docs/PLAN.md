@@ -33,9 +33,9 @@
   - [x] 界面只读显示当前模型模式与 `modelId`（不回显密钥），新增写路由全过 `ROUNDTRIP_JSON` / `ENCODED_SQL_TEXT` 门禁
   - **绑定验收命令**：`pnpm check && AI_MODE=mock node scripts/verify-bot-team.mjs --case daily-crud && node scripts/verify-p6-daily.mjs`
 - **M3｜定时巡检（`schedules`）真调度闭环**
-  - [ ] 新增后台 `ScheduleRunner`（`setInterval(...).unref()`，关闭耗时 `< 2s`），触发时走 `evaluateScheduleWithLease`
-  - [ ] `once` 到点执行 1 次转 `completed`；`recurring` 同指纹 `0` 新增唤醒、有变化 `1` 次唤醒；`human_taken_over` 与活跃 Focus Lease 下 `0` 越权触发
-  - [ ] 补齐 `/api/v1/desk/schedules` 接口与前端新建/暂停/恢复/删除/试跑面板
+  - [x] 新增后台 `ScheduleRunner`（`setInterval(...).unref()`，关闭耗时 `< 2s`），触发时走 `evaluateScheduleWithLease`
+  - [x] `once` 到点执行 1 次转 `completed`；`recurring` 同指纹 `0` 新增唤醒、有变化 `1` 次唤醒；`human_taken_over` 与活跃 Focus Lease 下 `0` 越权触发
+  - [x] 补齐 `/api/v1/desk/schedules` 接口与前端新建/暂停/恢复/删除/试跑面板
   - **绑定验收命令**：`pnpm check && AI_MODE=mock node scripts/verify-bot-team.mjs --case schedule-runner && node scripts/verify-p7-schedules.mjs`
 - **M4｜深度活页系统（子页 · 引用 · 拖拽 · 富文本）**
   - [ ] 完善同主题子页树（新建/改名/删/切换 Hub）、块级指针拖拽重排（勾选与批注按 `block_id` `100%` 留存）
@@ -97,7 +97,7 @@ flowchart LR
 
 ## 第三层：开工前再拍板的 3 个方向取舍
 
-1. **M3 前定｜定时周期语法**：**A（推荐）固定周期**（一次性时间点 / 每 N 小时 / 每天几点，0 依赖、表单直选，放弃复杂 UNIX cron） vs **B 完整 5 段 cron**（兼容复杂周期，承担解析与时区边界复杂度）。
+1. **M3 已锁定｜定时周期语法**：已按 **A（推荐）固定周期**（`every:<N>s/m/h`、`daily:<HH>:<MM>`，兼容旧版 5 段日常 cron `MM HH * * *`）落地，表单直选零复杂度。
 2. **M4 前定｜页间引用存储**：**A（推荐）正文 `[[pageId|标题]]` 令牌**（0 新表、导出天然兼容，放弃反向链接列表） vs **B 新增 `page_links` 关系表**（支持反向链接与删除预警，每次改块/撤销需同步维护）。
 3. **M5 实测后定｜免费联网是否加可选付费搜索 Key**：`verify-live.mjs` 免费联网成功率 `>= 85%` 锁 **A（零配置）**；`< 85%` 自动启 **B（可选 `TAVILY_API_KEY`/`BRAVE_API_KEY` 优先、不配仍免费兜底）**。
 

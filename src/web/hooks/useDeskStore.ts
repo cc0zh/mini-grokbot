@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AttentionItem,
   CapabilityPackId,
+  DeskCreateScheduleBody,
   DeskPageDetail,
   DeskSessionSnapshot,
   DeskSnapshot,
@@ -432,6 +433,42 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll, promotingBusy, topicMap],
   );
 
+  const createSchedule = useCallback(
+    async (body: DeskCreateScheduleBody) => {
+      const created = await api.createSchedule(body);
+      await loadAll(activeThreadRef.current);
+      return created;
+    },
+    [api, loadAll],
+  );
+
+  const updateSchedule = useCallback(
+    async (scheduleId: string, action: "pause" | "resume") => {
+      const updated = await api.updateSchedule(scheduleId, { action });
+      await loadAll(activeThreadRef.current);
+      return updated;
+    },
+    [api, loadAll],
+  );
+
+  const deleteSchedule = useCallback(
+    async (scheduleId: string) => {
+      const res = await api.deleteSchedule(scheduleId);
+      await loadAll(activeThreadRef.current);
+      return res;
+    },
+    [api, loadAll],
+  );
+
+  const runScheduleNow = useCallback(
+    async (scheduleId: string) => {
+      const res = await api.runScheduleNow(scheduleId);
+      await loadAll(activeThreadRef.current);
+      return res;
+    },
+    [api, loadAll],
+  );
+
   const pageActions = useDeskPageActions({
     api,
     activeThreadRef,
@@ -476,6 +513,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     deletePage,
     exportPageMarkdown,
     promoteMessageToPage,
+    createSchedule,
+    updateSchedule,
+    deleteSchedule,
+    runScheduleNow,
     ...pageActions,
   };
 }

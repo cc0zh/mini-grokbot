@@ -26,13 +26,13 @@
 <!-- GENERATED:ARCH_SNAPSHOT:BEGIN -->
 ```mermaid
 flowchart LR
-  contracts["contracts (4 files)"]
+  contracts["contracts (5 files)"]
   governance["governance (2 files)"]
-  orchestration["orchestration (11 files)"]
+  orchestration["orchestration (12 files)"]
   runtime["runtime (11 files)"]
   state["state (8 files)"]
-  transport["transport (2 files)"]
-  web["web (25 files)"]
+  transport["transport (3 files)"]
+  web["web (26 files)"]
   governance --> contracts
   orchestration --> contracts
   orchestration --> state
@@ -50,15 +50,18 @@ flowchart LR
 - **Schema v15（14 张 STRICT 表）**：`attention_items`、`bots`、`messages`、`page_annotations`、`page_block_revisions`、`page_block_suggestions`、`page_blocks`、`page_checkstates`、`pages`、`run_bots`、`runs`、`schedules`、`threads`、`topics`
 - **工具注册表（13 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_topics (read)`、`manage_schedule (control)`、`read_page (read)`、`read_topic_memory (read)`、`request_user_decision (control)`、`stop_worker (control)`、`web_fetch (read)`、`web_search (read)`、`write_memory (write)`、`write_page (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
-- **HTTP 契约路由（22 条）**：
+- **HTTP 契约路由（27 条）**：
   - `DELETE /api/v1/desk/pages/:pageId (deskDeletePage)`
   - `DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)`
+  - `DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)`
   - `GET /api/v1/desk (deskSnapshot)`
   - `GET /api/v1/desk/events (deskEvents)`
   - `GET /api/v1/desk/pages/:pageId (deskGetPage)`
   - `GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)`
+  - `GET /api/v1/desk/schedules (deskListSchedules)`
   - `GET /api/v1/desk/sessions/:threadId (deskSession)`
   - `PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)`
+  - `PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)`
   - `PATCH /api/v1/desk/topics/:topicId (updateTopic)`
   - `POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)`
   - `POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)`
@@ -67,6 +70,8 @@ flowchart LR
   - `POST /api/v1/desk/pages/:pageId/blocks/:blockId/revert (deskRevertPageBlock)`
   - `POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)`
   - `POST /api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve (deskResolvePageSuggestion)`
+  - `POST /api/v1/desk/schedules (deskCreateSchedule)`
+  - `POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)`
   - `POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)`
   - `POST /api/v1/desk/topics (createTopic)`
   - `POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)`

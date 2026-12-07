@@ -7,6 +7,7 @@ import { ComposerBar } from "./desk/ComposerBar.js";
 import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
 import { FullWidthPageReader } from "./desk/LivingPageReader.js";
 import { getWorkerStateDisplay } from "./desk/meta.js";
+import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
 import { TimelineView } from "./desk/TimelineView.js";
 import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
@@ -28,6 +29,7 @@ export function CommandDeskApp({
 
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
+  const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [sidebarCompact, setSidebarCompact] = useState(false);
@@ -119,6 +121,9 @@ export function CommandDeskApp({
             compact={sidebarCompact}
             themeMode={themeMode}
             openAttentionCount={openAttentionItems.length}
+            activeScheduleCount={
+              (store.desk?.schedules ?? []).filter((s) => s.status === "active").length
+            }
             collapsedTopics={collapsedTopics}
             onSelectThread={(threadId) => void store.selectThread(threadId)}
             onOpenPage={handleOpenPage}
@@ -130,6 +135,7 @@ export function CommandDeskApp({
             onOpenCreateTopic={() => setCreateTopicOpen(true)}
             onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
             onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
+            onOpenSchedules={() => setSchedulesOpen(true)}
             onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             onToggleCompact={() => setSidebarCompact((prev) => !prev)}
             onChangeThemeMode={handleChangeThemeMode}
@@ -390,6 +396,17 @@ export function CommandDeskApp({
           onSave={async (topicId, patch) => {
             await store.updateTopic(topicId, patch);
           }}
+        />
+
+        <SchedulePanelDialog
+          open={schedulesOpen}
+          topics={activeTopics}
+          schedules={store.desk?.schedules ?? []}
+          onClose={() => setSchedulesOpen(false)}
+          onCreateSchedule={store.createSchedule}
+          onToggleSchedule={store.updateSchedule}
+          onDeleteSchedule={store.deleteSchedule}
+          onRunScheduleNow={store.runScheduleNow}
         />
       </div>
     </MotionConfig>

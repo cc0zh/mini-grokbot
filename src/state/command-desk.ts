@@ -37,6 +37,7 @@ import {
   findOpenAttentionForWorkerRow,
   getLatestRunRow,
   listAttentionItemRows,
+  listDueSchedulesRows,
   listOrphanRunningWorkersRows,
   nowIso,
   recordScheduleRunRow,
@@ -575,8 +576,16 @@ export class CommandDeskStore {
     return rows.map(scheduleFromRow);
   }
 
-  updateScheduleStatus(id: string, status: ScheduleStatus): Schedule | null {
-    return updateScheduleStatusRow(this.db, id, status);
+  listDueSchedules(nowIsoStr: string): Schedule[] {
+    return listDueSchedulesRows(this.db, nowIsoStr);
+  }
+
+  updateScheduleStatus(
+    id: string,
+    status: ScheduleStatus,
+    nextRunAt?: string | null,
+  ): Schedule | null {
+    return updateScheduleStatusRow(this.db, id, status, nextRunAt);
   }
 
   deleteSchedule(id: string): boolean {
@@ -586,7 +595,12 @@ export class CommandDeskStore {
 
   recordScheduleRun(
     id: string,
-    input: { digestHash: string; ranAt?: string; markCompleted?: boolean },
+    input: {
+      digestHash: string;
+      ranAt?: string;
+      markCompleted?: boolean;
+      nextRunAt?: string | null;
+    },
   ): Schedule | null {
     return recordScheduleRunRow(this.db, id, input);
   }
