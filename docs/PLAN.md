@@ -38,8 +38,8 @@
   - [x] 补齐 `/api/v1/desk/schedules` 接口与前端新建/暂停/恢复/删除/试跑面板
   - **绑定验收命令**：`pnpm check && AI_MODE=mock node scripts/verify-bot-team.mjs --case schedule-runner && node scripts/verify-p7-schedules.mjs`
 - **M4｜深度活页系统（子页 · 引用 · 拖拽 · 富文本）**
-  - [ ] 完善同主题子页树（新建/改名/删/切换 Hub）、块级指针拖拽重排（勾选与批注按 `block_id` `100%` 留存）
-  - [ ] 支持页间引用点击跳转（跨主题引用受 `ToolGate` `100%` 拦截）与 6 类富文本格式（H2/加粗/代码/无序列表/任务清单/引用）无损往返
+  - [x] 完善同主题子页树（新建/改名/删/切换 Hub）、块级指针拖拽重排（勾选与批注按 `block_id` `100%` 留存）
+  - [x] 支持页间引用点击跳转（跨主题引用受 `ToolGate` `100%` 拦截）与 6 类富文本格式（H2/加粗/代码/无序列表/任务清单/引用）无损往返
   - **绑定验收命令**：`pnpm check && AI_MODE=mock node scripts/verify-bot-team.mjs --case living-page-v14 && node scripts/verify-p8-living-page.mjs`
 - **M5｜真实 `AI_MODE=live` 实战验收与对外收口**
   - [ ] 加固免费联网重试与降级（`Exa MCP` 超时重试 1 次 → 直连 `fetch` → 基于 `<topic-memory>` 落页，0 空手退出）
@@ -98,7 +98,7 @@ flowchart LR
 ## 第三层：开工前再拍板的 3 个方向取舍
 
 1. **M3 已锁定｜定时周期语法**：已按 **A（推荐）固定周期**（`every:<N>s/m/h`、`daily:<HH>:<MM>`，兼容旧版 5 段日常 cron `MM HH * * *`）落地，表单直选零复杂度。
-2. **M4 前定｜页间引用存储**：**A（推荐）正文 `[[pageId|标题]]` 令牌**（0 新表、导出天然兼容，放弃反向链接列表） vs **B 新增 `page_links` 关系表**（支持反向链接与删除预警，每次改块/撤销需同步维护）。
+2. **M4 已锁定｜页间引用存储**：已按 **A（推荐）正文 `[[pageId|标题]]` 令牌**（0 新表、导出天然兼容，放弃反向链接列表）落地，前端经 `linkifyPageRefsForMarkdown` 转为页内可点按钮。
 3. **M5 实测后定｜免费联网是否加可选付费搜索 Key**：`verify-live.mjs` 免费联网成功率 `>= 85%` 锁 **A（零配置）**；`< 85%` 自动启 **B（可选 `TAVILY_API_KEY`/`BRAVE_API_KEY` 优先、不配仍免费兜底）**。
 
 ## 随时查现状（4 条速查命令）

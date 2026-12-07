@@ -29,6 +29,7 @@ import type {
   deskSubmitPageAnnotationsBodySchema,
   deskSubmitPageAnnotationsResponseSchema,
   deskTopicViewSchema,
+  deskUpdatePageMetaBodySchema,
   deskUpdateReasonSchema,
   deskUpdateScheduleBodySchema,
   deskUserEditPageBlockBodySchema,
@@ -70,6 +71,7 @@ export type DeskSubmitPageAnnotationsResponse = z.infer<
 >;
 export type DeskApplyPageChangeBody = z.infer<typeof deskApplyPageChangeBodySchema>;
 export type DeskCreateTopicPageBody = z.infer<typeof deskCreateTopicPageBodySchema>;
+export type DeskUpdatePageMetaBody = z.infer<typeof deskUpdatePageMetaBodySchema>;
 export type DeskUserEditPageBlockBody = z.infer<typeof deskUserEditPageBlockBodySchema>;
 export type DeskUserMutatePageBlocksBody = z.infer<typeof deskUserMutatePageBlocksBodySchema>;
 export type DeskRevertPageBlockBody = z.infer<typeof deskRevertPageBlockBodySchema>;

@@ -1,5 +1,6 @@
 import { Checkbox } from "@base-ui/react/checkbox";
 import {
+  GripVertical,
   History,
   Lock,
   MessageSquarePlus,
@@ -10,10 +11,11 @@ import {
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useState } from "react";
+import { type ReactNode, type PointerEvent as ReactPointerEvent, useMemo, useState } from "react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import type {
+  DeskPageSummary,
   PageAnnotation,
   PageBlock,
   PageBlockRevision,
@@ -23,6 +25,7 @@ import { useHoverIntent } from "../hooks/useHoverIntent.js";
 import { BlockRichEditor } from "./BlockRichEditor.js";
 import { ANNOTATION_STATUS_META } from "./meta.js";
 import { parseChecklistBlock } from "./parsers.js";
+import { linkifyPageRefsForMarkdown } from "./rich-markdown.js";
 
 function stripLeadingHeadingLine(text: string, title: string): string {
   const lines = text.split(/\r?\n/);
@@ -49,6 +52,11 @@ export function LivingPageBlock({
   suggestions,
   isEditing,
   isBusy,
+  siblingPages,
+  isDragging,
+  isDropTarget,
+  onStartDrag,
+  onOpenPageRef,
   onStartEdit,
   onCancelEdit,
   onSaveEdit,
@@ -70,6 +78,11 @@ export function LivingPageBlock({
   suggestions: PageBlockSuggestion[];
   isEditing: boolean;
   isBusy: boolean;
+  siblingPages: DeskPageSummary[];
+  isDragging?: boolean;
+  isDropTarget?: boolean;
+  onStartDrag?: (blockId: string, event: ReactPointerEvent<HTMLButtonElement>) => void;
+  onOpenPageRef?: (pageId: string) => void;
   onStartEdit: () => void;
   onCancelEdit: () => void;
   onSaveEdit: (nextText: string) => Promise<void>;
@@ -93,6 +106,37 @@ export function LivingPageBlock({
 
   const displayText = isFirstBlock ? stripLeadingHeadingLine(block.text, pageTitle) : block.text;
   const checklist = parseChecklistBlock(displayText);
+  const rawDisplay = checklist.isChecklist ? checklist.label : displayText;
+  const renderedMarkdown = useMemo(() => linkifyPageRefsForMarkdown(rawDisplay), [rawDisplay]);
+  const markdownComponents = useMemo(
+    () => ({
+      a: ({ href, children }: { href?: string | undefined; children?: ReactNode | undefined }) => {
+        if (href?.startsWith("#page-ref=")) {
+          const refId = decodeURIComponent(href.slice("#page-ref=".length));
+          return (
+            <button
+              type="button"
+              data-testid={`page-ref-${refId}`}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onOpenPageRef?.(refId);
+              }}
+              className="apple-press inline-flex items-center gap-1 rounded-md bg-primary/10 px-1.5 py-0.5 text-[0.92em] font-medium text-primary hover:bg-primary/18"
+            >
+              {children}
+            </button>
+          );
+        }
+        return (
+          <a href={href} target="_blank" rel="noreferrer">
+            {children}
+          </a>
+        );
+      },
+    }),
+    [onOpenPageRef],
+  );
 
   const commitEdit = async (nextMarkdown: string) => {
     const trimmed = nextMarkdown.trim();
@@ -131,19 +175,42 @@ export function LivingPageBlock({
       transition={{ type: "spring", stiffness: 460, damping: 38, mass: 0.7 }}
       data-block-id={block.id}
       data-block-changed={isChanged ? "true" : "false"}
+      data-drop-target={isDropTarget ? "true" : "false"}
       {...intentHandlers}
-      className={`group relative scroll-mt-24 rounded-xl px-3.5 py-2.5 transition-colors duration-150 ${
-        isChanged
-          ? "border-l-2 border-primary bg-primary/[0.045] pl-4"
-          : isEditing
-            ? "bg-transparent"
-            : "hover:bg-secondary/45"
+      className={`group relative scroll-mt-24 rounded-xl py-2.5 pr-3.5 pl-6 transition-colors duration-150 ${
+        isDropTarget && !isDragging
+          ? "border-t-2 border-primary bg-primary/[0.045]"
+          : isDragging
+            ? "bg-secondary/65 opacity-60 ring-1 ring-primary/40"
+            : isChanged
+              ? "border-l-2 border-primary bg-primary/[0.045]"
+              : isEditing
+                ? "bg-transparent"
+                : "hover:bg-secondary/45"
       }`}
     >
+      {!isEditing && onStartDrag ? (
+        <button
+          type="button"
+          data-testid={`drag-block-${block.id}`}
+          disabled={isBusy}
+          onPointerDown={(event) => onStartDrag(block.id, event)}
+          aria-label="拖拽排序区块"
+          title="按住上下拖拽排序"
+          className={`apple-press absolute top-2.5 left-0.5 z-10 grid size-5 cursor-grab place-items-center rounded-md text-faint-foreground transition-opacity active:cursor-grabbing hover:bg-secondary hover:text-foreground ${
+            showControls || isDragging
+              ? "opacity-100"
+              : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          }`}
+        >
+          <GripVertical size={12} />
+        </button>
+      ) : null}
+
       {/* Floating Hover-Intent Action Pill (zero vertical space at rest) */}
       {!isEditing ? (
         <div
-          className={`apple-vibrancy-bar surface-control absolute top-2 right-2.5 z-10 flex items-center gap-0.5 rounded-lg px-1 py-0.5 transition-opacity duration-150 ${
+          className={`apple-vibrancy-bar surface-control absolute -top-3.5 right-2.5 z-20 flex items-center gap-0.5 rounded-lg px-1 py-0.5 transition-opacity duration-150 ${
             showControls ? "opacity-100" : "opacity-0 focus-within:opacity-100"
           }`}
         >
@@ -252,6 +319,7 @@ export function LivingPageBlock({
           blockId={block.id}
           initialText={block.text}
           saving={savingEdit}
+          siblingPages={siblingPages}
           onSave={(nextMd) => void commitEdit(nextMd)}
           onCancel={onCancelEdit}
         />
@@ -295,12 +363,16 @@ export function LivingPageBlock({
               checked ? "text-faint-foreground line-through" : "text-foreground"
             }`}
           >
-            <Markdown remarkPlugins={[remarkBreaks]}>{checklist.label}</Markdown>
+            <Markdown remarkPlugins={[remarkBreaks]} components={markdownComponents}>
+              {renderedMarkdown}
+            </Markdown>
           </span>
         </div>
       ) : displayText ? (
         <div className="living-prose select-text">
-          <Markdown remarkPlugins={[remarkBreaks]}>{displayText}</Markdown>
+          <Markdown remarkPlugins={[remarkBreaks]} components={markdownComponents}>
+            {renderedMarkdown}
+          </Markdown>
         </div>
       ) : null}
 

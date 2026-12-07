@@ -5,7 +5,7 @@ import {
   useCallback,
   useRef,
 } from "react";
-import type { DeskPageDetail } from "../../contracts/index.js";
+import type { DeskPageDetail, DeskUpdatePageMetaBody } from "../../contracts/index.js";
 import { ApiError, type createDeskApi } from "../desk-api.js";
 import { applyOptimisticCheckState, rollbackOptimisticCheckState } from "./desk-stream-state.js";
 
@@ -226,6 +226,29 @@ export function useDeskPageActions({
     [activeThreadRef, api, loadAll, syncOpenPage],
   );
 
+  const updatePageMeta = useCallback(
+    async (pageId: string, body: DeskUpdatePageMetaBody) => {
+      const updated = await api.updatePageMeta(pageId, body);
+      syncOpenPage(updated);
+      await loadAll(activeThreadRef.current);
+      return updated;
+    },
+    [activeThreadRef, api, loadAll, syncOpenPage],
+  );
+
+  const reorderBlocks = useCallback(
+    async (pageId: string, orderedBlockIds: string[]) => {
+      const updated = await api.mutatePageBlocks(pageId, {
+        operation: "reorder_blocks",
+        orderedBlockIds,
+      });
+      syncOpenPage(updated);
+      await loadAll(activeThreadRef.current);
+      return updated;
+    },
+    [activeThreadRef, api, loadAll, syncOpenPage],
+  );
+
   return {
     toggleCheck,
     addAnnotation,
@@ -236,5 +259,7 @@ export function useDeskPageActions({
     deleteBlock,
     revertBlock,
     resolveSuggestion,
+    updatePageMeta,
+    reorderBlocks,
   };
 }

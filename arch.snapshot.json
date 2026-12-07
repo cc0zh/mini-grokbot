@@ -4,9 +4,9 @@
     "governance": 2,
     "orchestration": 12,
     "runtime": 11,
-    "state": 8,
+    "state": 9,
     "transport": 3,
-    "web": 26
+    "web": 28
   },
   "planeEdges": [
     "governance -> contracts",
@@ -65,6 +65,7 @@
     "GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)",
     "GET /api/v1/desk/schedules (deskListSchedules)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
+    "PATCH /api/v1/desk/pages/:pageId (deskUpdatePageMeta)",
     "PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)",
     "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
     "PATCH /api/v1/desk/topics/:topicId (updateTopic)",

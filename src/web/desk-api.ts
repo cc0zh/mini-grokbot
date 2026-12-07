@@ -9,6 +9,7 @@ import {
   type DeskRunScheduleBody,
   type DeskSendMessageBody,
   type DeskSseEvent,
+  type DeskUpdatePageMetaBody,
   type DeskUpdateScheduleBody,
   type DeskUserEditPageBlockBody,
   type DeskUserMutatePageBlocksBody,
@@ -50,6 +51,7 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskDeletePageAnnotation,
     deskSubmitPageAnnotations,
     deskCreateTopicPage,
+    deskUpdatePageMeta,
     deskListSchedules,
     deskCreateSchedule,
     deskUpdateSchedule,
@@ -265,6 +267,17 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskCreateTopicPage.json,
       );
       return deskCreateTopicPage.json[201].parse(data);
+    },
+
+    async updatePageMeta(pageId: string, body: DeskUpdatePageMetaBody) {
+      const validBody = deskUpdatePageMeta.request.body.parse(body);
+      const data = await call(
+        deskUpdatePageMeta.method,
+        deskUpdatePageMeta.path.replace(":pageId", encodeURIComponent(pageId)),
+        validBody,
+        deskUpdatePageMeta.json,
+      );
+      return deskUpdatePageMeta.json[200].parse(data);
     },
 
     async editPageBlock(pageId: string, blockId: string, body: DeskUserEditPageBlockBody) {

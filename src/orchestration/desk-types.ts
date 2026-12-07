@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  Bot,
   DeskBlockedToolAttempt,
   DeskPageSummary,
   DeskSendMessageResponse,
@@ -22,6 +23,27 @@ import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
 export const MAX_CALLBACK_AUTO_RETRIES = 1;
 export const DESK_SECRETARY_BOT_ID = "desk-secretary";
 export const DESK_WORKER_BOT_ID = "desk-worker";
+
+export const DESK_SYSTEM_BOTS: readonly Bot[] = [
+  {
+    id: DESK_SECRETARY_BOT_ID,
+    name: "DeskSecretary",
+    color: "blue",
+    roleSummary: "全局秘书：拆活、派发/叫停 Worker、读取结构化回执，绝不直接干活。",
+    instructions:
+      "你是个人 AI 指挥台的唯一全局秘书。只能使用 dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics。严禁直接搜索、读网页或写 Page。",
+    allowedTools: [],
+  },
+  {
+    id: DESK_WORKER_BOT_ID,
+    name: "DeskWorker",
+    color: "teal",
+    roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包产出或更新活 Page。",
+    instructions:
+      "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并原地更新活 Page，绝不跨 Topic 访问。",
+    allowedTools: ["write_page", "write_memory"],
+  },
+];
 
 export function parsePositiveIntEnv(value: string | undefined): number | undefined {
   if (!value) return undefined;
