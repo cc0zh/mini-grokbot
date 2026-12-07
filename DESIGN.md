@@ -2,28 +2,31 @@
 
 ## Visual World & Aesthetic Direction
 
-**Benchmark**: Native macOS Sequoia & iPadOS productivity craft (Apple Notes, Apple Mail, Spotlight).
+**Benchmark**: Kettu-calibrated physical surface, lighting, and depth system (`src/web/tokens.css`) paired with macOS-style vibrancy, hairline precision, and calm operational hierarchy.
 **Redesign Stance**: Complete replacement of the legacy gray-card-stack UI. Zero nested card clutter, zero gratuitous gradients, zero decorative AI chrome. Every pixel serves clarity, hierarchy, and calm operational control.
 
 ## Surface Hierarchy & Material System
 
-- **Light Mode (Daylight Paper & Vibrancy)**
-  - Primary Reading / Chat Canvas: `#ffffff`
-  - Sidebar Vibrancy Surface: `rgba(245, 245, 247, 0.84)` with `backdrop-filter: saturate(180%) blur(20px)`
-  - Elevated Glass / Floating Bar: `rgba(255, 255, 255, 0.82)` with `backdrop-filter: saturate(180%) blur(20px)`
-  - Subtle Secondary Fill: `rgba(0, 0, 0, 0.04)` / Hover `rgba(0, 0, 0, 0.065)`
-  - Hairline Separator: `rgba(0, 0, 0, 0.08)`
-  - Ink Hierarchy: Primary `#1d1d1f`, Secondary `rgba(29, 29, 31, 0.64)`, Tertiary `rgba(29, 29, 31, 0.42)`
-  - System Accents: Blue `#007aff`, Green `#248a3d`, Orange `#c96a00`, Red `#d70015`
+- **Light Mode (Daylight Paper & Navy Hairlines)**: `#f8f8f8` shell, `#ffffff` floating panes, `0.5px` navy hairlines (`rgba(20, 26, 51, 0.08)`), negative-spread ambient shadows, and `inset 0 1px 0 #ffffff` top specular highlights.
+- **Dark Mode (Deep Graphite & Specular Depth)**: `#0e0e10` shell, `#141316` / `#1b1a1d` / `#232226` tonal elevation ladder, subtle `inset 0 1px 0 rgba(255, 255, 255, 0.065)` top specular rim, and negative-spread shadows.
 
-- **Dark Mode (Deep Graphite & Translucent Depth)**
-  - Primary Reading / Chat Canvas: `#161618`
-  - Sidebar Vibrancy Surface: `rgba(28, 28, 30, 0.82)` with `backdrop-filter: saturate(180%) blur(20px)`
-  - Elevated Glass / Floating Bar: `rgba(38, 38, 41, 0.82)` with `backdrop-filter: saturate(180%) blur(20px)`
-  - Subtle Secondary Fill: `rgba(255, 255, 255, 0.06)` / Hover `rgba(255, 255, 255, 0.095)`
-  - Hairline Separator: `rgba(255, 255, 255, 0.10)`
-  - Ink Hierarchy: Primary `#f5f5f7`, Secondary `rgba(245, 245, 247, 0.68)`, Tertiary `rgba(245, 245, 247, 0.44)`
-  - System Accents: Blue `#0a84ff`, Green `#30d158`, Orange `#ff9f0a`, Red `#ff453a`
+<!-- GENERATED:DESIGN_TOKENS:BEGIN -->
+| Token                | Light Mode               | Dark Mode                    |
+| -------------------- | ------------------------ | ---------------------------- |
+| `--shell`            | `#f8f8f8`                | `#0e0e10`                    |
+| `--surface-0`        | `#ffffff`                | `#141316`                    |
+| `--surface-1`        | `#f6f8fc`                | `#1b1a1d`                    |
+| `--surface-2`        | `#f1f2f4`                | `#232226`                    |
+| `--foreground`       | `#383838`                | `#ececef`                    |
+| `--muted-foreground` | `#5c5c5c`                | `#9d9ca2`                    |
+| `--faint-foreground` | `#8e8e8e`                | `#717076`                    |
+| `--primary`          | `#0a59cc`                | `#4b8df8`                    |
+| `--attention-dot`    | `#f2581b`                | `#f2581b`                    |
+| `--success`          | `#1f9d63`                | `#2cc27a`                    |
+| `--warning`          | `#c98a14`                | `#e0a526`                    |
+| `--destructive`      | `#d8423b`                | `#e85850`                    |
+| `--border`           | `rgba(20, 26, 51, 0.08)` | `rgba(255, 255, 255, 0.075)` |
+<!-- GENERATED:DESIGN_TOKENS:END -->
 
 ## Typography & Optical Craft
 
