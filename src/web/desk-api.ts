@@ -1,12 +1,15 @@
 import {
   type CreateTopicBody,
   type DeskCreatePageAnnotationBody,
+  type DeskCreateScheduleBody,
   type DeskCreateTopicPageBody,
   type DeskResolveAttentionDecision,
   type DeskResolvePageSuggestionBody,
   type DeskRevertPageBlockBody,
+  type DeskRunScheduleBody,
   type DeskSendMessageBody,
   type DeskSseEvent,
+  type DeskUpdateScheduleBody,
   type DeskUserEditPageBlockBody,
   type DeskUserMutatePageBlocksBody,
   deskSseEvents,
@@ -47,6 +50,11 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskDeletePageAnnotation,
     deskSubmitPageAnnotations,
     deskCreateTopicPage,
+    deskListSchedules,
+    deskCreateSchedule,
+    deskUpdateSchedule,
+    deskDeleteSchedule,
+    deskRunScheduleNow,
     deskUserEditPageBlock,
     deskUserMutatePageBlocks,
     deskRevertPageBlock,
@@ -311,6 +319,60 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskResolvePageSuggestion.json,
       );
       return deskResolvePageSuggestion.json[200].parse(data);
+    },
+
+    async listSchedules(topicId?: string) {
+      const qs = topicId ? `?topicId=${encodeURIComponent(topicId)}` : "";
+      const data = await call(
+        deskListSchedules.method,
+        `${deskListSchedules.path}${qs}`,
+        undefined,
+        deskListSchedules.json,
+      );
+      return deskListSchedules.json[200].parse(data);
+    },
+
+    async createSchedule(body: DeskCreateScheduleBody) {
+      const validBody = deskCreateSchedule.request.body.parse(body);
+      const data = await call(
+        deskCreateSchedule.method,
+        deskCreateSchedule.path,
+        validBody,
+        deskCreateSchedule.json,
+      );
+      return deskCreateSchedule.json[201].parse(data);
+    },
+
+    async updateSchedule(scheduleId: string, body: DeskUpdateScheduleBody) {
+      const validBody = deskUpdateSchedule.request.body.parse(body);
+      const data = await call(
+        deskUpdateSchedule.method,
+        deskUpdateSchedule.path.replace(":scheduleId", encodeURIComponent(scheduleId)),
+        validBody,
+        deskUpdateSchedule.json,
+      );
+      return deskUpdateSchedule.json[200].parse(data);
+    },
+
+    async deleteSchedule(scheduleId: string) {
+      const data = await call(
+        deskDeleteSchedule.method,
+        deskDeleteSchedule.path.replace(":scheduleId", encodeURIComponent(scheduleId)),
+        undefined,
+        deskDeleteSchedule.json,
+      );
+      return deskDeleteSchedule.json[200].parse(data);
+    },
+
+    async runScheduleNow(scheduleId: string, body: DeskRunScheduleBody = {}) {
+      const validBody = deskRunScheduleNow.request.body.parse(body);
+      const data = await call(
+        deskRunScheduleNow.method,
+        deskRunScheduleNow.path.replace(":scheduleId", encodeURIComponent(scheduleId)),
+        validBody,
+        deskRunScheduleNow.json,
+      );
+      return deskRunScheduleNow.json[200].parse(data);
     },
 
     async *subscribeDeskEvents(

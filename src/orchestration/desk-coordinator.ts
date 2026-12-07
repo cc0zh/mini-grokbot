@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   type CreateTopicBody,
   type DeskApplyPageChangeBody,
+  type DeskCreateScheduleBody,
   type DeskCreateTopicPageBody,
   type DeskPageDetail,
   type DeskResolveAttentionDecision,
@@ -64,6 +65,13 @@ import {
 import { runWorkerInBackgroundOp } from "./desk-worker-background.js";
 import { executeWorkerTurnOp } from "./desk-worker-turn.js";
 import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
+import {
+  createScheduleOp,
+  deleteScheduleOp,
+  runScheduleNowOp,
+  ScheduleRunner,
+  updateScheduleOp,
+} from "./schedule-runner.js";
 
 export * from "./desk-types.js";
 
@@ -96,6 +104,7 @@ export class DeskCoordinator {
     scheduled: false,
   };
   private closed = false;
+  private readonly scheduleRunner: ScheduleRunner;
   private readonly ctx: DeskRuntimeContext;
 
   constructor(
@@ -134,7 +143,14 @@ export class DeskCoordinator {
       runWorkerInBackground: (workerSessionId, task, revisionContext) =>
         runWorkerInBackgroundOp(this.ctx, workerSessionId, task, revisionContext),
     };
+    this.scheduleRunner = new ScheduleRunner({
+      pollIntervalMs: parsePositiveIntEnv(this.env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
+      onTick: () => this.runDueSchedules(),
+    });
     this.reconcileOrphansOnStartup();
+    if (this.env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") {
+      this.scheduleRunner.start();
+    }
   }
 
   private readWatchdogLimits(): RunWatchdogLimits | undefined {
@@ -380,10 +396,12 @@ export class DeskCoordinator {
       const secretary: SecretarySession = this.store.ensureSecretarySession();
       const topics = this.store.listTopics().map((topic) => this.buildTopicView(topic));
       const attentionItems = this.store.listAttentionItems({ status: "open" });
+      const schedules = this.store.listSchedules();
       return {
         secretary,
         topics,
         attentionItems,
+        schedules,
         runtime: this.getRuntimeInfo(),
         eventCursor: this.events.cursor(),
         eventEpoch: this.events.eventEpoch,
@@ -527,6 +545,54 @@ export class DeskCoordinator {
     return stopWorkerOp(this.ctx, workerId);
   }
 
+  listSchedules(topicId?: string) {
+    return this.store.transaction(() => this.store.listSchedules(topicId), "BEGIN");
+  }
+
+  createSchedule(body: DeskCreateScheduleBody) {
+    return createScheduleOp(this.desk, (reason, refs) => this.emitUpdate(reason, refs), body);
+  }
+
+  updateSchedule(scheduleId: string, action: "pause" | "resume") {
+    return updateScheduleOp(
+      this.desk,
+      (reason, refs) => this.emitUpdate(reason, refs),
+      scheduleId,
+      action,
+    );
+  }
+
+  deleteSchedule(scheduleId: string) {
+    return deleteScheduleOp(
+      this.desk,
+      this.store,
+      (reason, refs) => this.emitUpdate(reason, refs),
+      scheduleId,
+    );
+  }
+
+  runScheduleNow(scheduleId: string, options?: { digestInput?: string; nowMs?: number }) {
+    return runScheduleNowOp(
+      this.db,
+      this.store,
+      (reason, refs) => this.emitUpdate(reason, refs),
+      (input, nowMs) => this.evaluateScheduleWithLease(input, nowMs),
+      scheduleId,
+      options,
+    );
+  }
+
+  runDueSchedules(nowMs = Date.now()): void {
+    const due = this.store.transaction(
+      () => this.store.listDueSchedules(new Date(nowMs).toISOString()),
+      "BEGIN",
+    );
+    for (const schedule of due) {
+      if (this.closed) return;
+      this.runScheduleNow(schedule.id, { nowMs });
+    }
+  }
+
   executeWorkerTurn(
     worker: WorkerSession,
     topic: Topic,
@@ -565,6 +631,7 @@ export class DeskCoordinator {
 
   stop(): void {
     this.closed = true;
+    this.scheduleRunner.stop();
     this.pendingUpdates.clear();
     this.pendingUserQueue.clear();
     this.callbackState.activeController?.abort(new Error("coordinator_stopped"));

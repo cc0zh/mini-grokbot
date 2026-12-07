@@ -234,23 +234,49 @@ export function createScheduleRow(
 export function recordScheduleRunRow(
   db: DatabaseSync,
   id: string,
-  input: { digestHash: string; ranAt?: string; markCompleted?: boolean },
+  input: {
+    digestHash: string;
+    ranAt?: string;
+    markCompleted?: boolean;
+    nextRunAt?: string | null;
+  },
 ): Schedule | null {
   const ts = input.ranAt ?? nowIso();
   const nextStatus = input.markCompleted ? "completed" : undefined;
-  const row = nextStatus
-    ? db
-        .prepare(
-          `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, status = ?, updated_at = ?
-           WHERE id = ? RETURNING *`,
-        )
-        .get(input.digestHash, ts, nextStatus, ts, id)
-    : db
-        .prepare(
-          `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, updated_at = ?
-           WHERE id = ? RETURNING *`,
-        )
-        .get(input.digestHash, ts, ts, id);
+  const resolvedNextRunAt = input.markCompleted ? null : input.nextRunAt;
+  if (nextStatus && resolvedNextRunAt !== undefined) {
+    const row = db
+      .prepare(
+        `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, status = ?, next_run_at = ?, updated_at = ?
+         WHERE id = ? RETURNING *`,
+      )
+      .get(input.digestHash, ts, nextStatus, resolvedNextRunAt, ts, id);
+    return row ? scheduleFromRow(row) : null;
+  }
+  if (nextStatus) {
+    const row = db
+      .prepare(
+        `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, status = ?, updated_at = ?
+         WHERE id = ? RETURNING *`,
+      )
+      .get(input.digestHash, ts, nextStatus, ts, id);
+    return row ? scheduleFromRow(row) : null;
+  }
+  if (resolvedNextRunAt !== undefined) {
+    const row = db
+      .prepare(
+        `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, next_run_at = ?, updated_at = ?
+         WHERE id = ? RETURNING *`,
+      )
+      .get(input.digestHash, ts, resolvedNextRunAt, ts, id);
+    return row ? scheduleFromRow(row) : null;
+  }
+  const row = db
+    .prepare(
+      `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, updated_at = ?
+       WHERE id = ? RETURNING *`,
+    )
+    .get(input.digestHash, ts, ts, id);
   return row ? scheduleFromRow(row) : null;
 }
 
@@ -258,12 +284,35 @@ export function updateScheduleStatusRow(
   db: DatabaseSync,
   id: string,
   status: ScheduleStatus,
+  nextRunAt?: string | null,
 ): Schedule | null {
   const ts = nowIso();
-  const row = db
-    .prepare("UPDATE schedules SET status = ?, updated_at = ? WHERE id = ? RETURNING *")
-    .get(status, ts, id);
+  const row =
+    nextRunAt !== undefined
+      ? db
+          .prepare(
+            "UPDATE schedules SET status = ?, next_run_at = ?, updated_at = ? WHERE id = ? RETURNING *",
+          )
+          .get(status, nextRunAt, ts, id)
+      : db
+          .prepare("UPDATE schedules SET status = ?, updated_at = ? WHERE id = ? RETURNING *")
+          .get(status, ts, id);
   return row ? scheduleFromRow(row) : null;
+}
+
+export function listDueSchedulesRows(db: DatabaseSync, nowIsoStr: string): Schedule[] {
+  return db
+    .prepare(
+      `SELECT s.* FROM schedules s
+       INNER JOIN topics t ON t.id = s.topic_id
+       WHERE s.status = 'active'
+         AND t.archived_at IS NULL
+         AND s.next_run_at IS NOT NULL
+         AND s.next_run_at <= ?
+       ORDER BY s.next_run_at ASC, s.rowid ASC`,
+    )
+    .all(nowIsoStr)
+    .map(scheduleFromRow);
 }
 
 export function listOrphanRunningWorkersRows(db: DatabaseSync): Array<{

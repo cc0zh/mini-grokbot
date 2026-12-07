@@ -4,9 +4,12 @@ import type {
   deskApplyPageChangeBodySchema,
   deskBlockedToolAttemptSchema,
   deskCreatePageAnnotationBodySchema,
+  deskCreateScheduleBodySchema,
   deskCreateTopicPageBodySchema,
   deskDeletePageResponseSchema,
+  deskDeleteScheduleResponseSchema,
   deskExportPageMarkdownResponseSchema,
+  deskListSchedulesResponseSchema,
   deskPageDetailSchema,
   deskPageSummarySchema,
   deskResolveAttentionBodySchema,
@@ -14,6 +17,8 @@ import type {
   deskResolveAttentionResponseSchema,
   deskResolvePageSuggestionBodySchema,
   deskRevertPageBlockBodySchema,
+  deskRunScheduleBodySchema,
+  deskRunScheduleResponseSchema,
   deskRuntimeInfoSchema,
   deskSendMessageBodySchema,
   deskSendMessageResponseSchema,
@@ -25,12 +30,13 @@ import type {
   deskSubmitPageAnnotationsResponseSchema,
   deskTopicViewSchema,
   deskUpdateReasonSchema,
+  deskUpdateScheduleBodySchema,
   deskUserEditPageBlockBodySchema,
   deskUserMutatePageBlocksBodySchema,
   deskWorkerActionResponseSchema,
   deskWorkerSummarySchema,
   updateTopicBodySchema,
-} from "./http.js";
+} from "./http-schemas.js";
 
 export type DeskPageSummary = z.infer<typeof deskPageSummarySchema>;
 export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
@@ -42,6 +48,12 @@ export type CreateTopicBody = z.infer<typeof createTopicBodySchema>;
 export type UpdateTopicBody = z.infer<typeof updateTopicBodySchema>;
 export type DeskDeletePageResponse = z.infer<typeof deskDeletePageResponseSchema>;
 export type DeskExportPageMarkdownResponse = z.infer<typeof deskExportPageMarkdownResponseSchema>;
+export type DeskListSchedulesResponse = z.infer<typeof deskListSchedulesResponseSchema>;
+export type DeskCreateScheduleBody = z.infer<typeof deskCreateScheduleBodySchema>;
+export type DeskUpdateScheduleBody = z.infer<typeof deskUpdateScheduleBodySchema>;
+export type DeskDeleteScheduleResponse = z.infer<typeof deskDeleteScheduleResponseSchema>;
+export type DeskRunScheduleBody = z.infer<typeof deskRunScheduleBodySchema>;
+export type DeskRunScheduleResponse = z.infer<typeof deskRunScheduleResponseSchema>;
 export type DeskSendMessageBody = z.infer<typeof deskSendMessageBodySchema>;
 export type DeskBlockedToolAttempt = z.infer<typeof deskBlockedToolAttemptSchema>;
 export type DeskSendMessageResponse = z.infer<typeof deskSendMessageResponseSchema>;

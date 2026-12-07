@@ -2,6 +2,7 @@ import {
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
+  Clock,
   Command,
   Cpu,
   FileText,
@@ -38,6 +39,7 @@ export function SidebarNav({
   compact,
   themeMode,
   openAttentionCount,
+  activeScheduleCount,
   collapsedTopics,
   onSelectThread,
   onOpenPage,
@@ -47,6 +49,7 @@ export function SidebarNav({
   onOpenCreateTopic,
   onOpenTopicSettings,
   onUnarchiveTopic,
+  onOpenSchedules,
   onOpenCommandPalette,
   onToggleCompact,
   onChangeThemeMode,
@@ -60,6 +63,7 @@ export function SidebarNav({
   compact: boolean;
   themeMode: ThemeMode;
   openAttentionCount: number;
+  activeScheduleCount: number;
   collapsedTopics: Record<string, boolean>;
   onSelectThread: (threadId: string) => void;
   onOpenPage: (pageId: string) => void;
@@ -69,6 +73,7 @@ export function SidebarNav({
   onOpenCreateTopic: () => void;
   onOpenTopicSettings: (topicId: string) => void;
   onUnarchiveTopic: (topicId: string) => void;
+  onOpenSchedules: () => void;
   onOpenCommandPalette: () => void;
   onToggleCompact: () => void;
   onChangeThemeMode: (mode: ThemeMode) => void;
@@ -182,6 +187,28 @@ export function SidebarNav({
               className="tabular-nums rounded-full bg-[var(--attention-dot)]/18 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-[var(--attention-dot)]"
             >
               {openAttentionCount}
+            </span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          data-testid="open-schedules-btn"
+          title="后台定时巡检"
+          onClick={onOpenSchedules}
+          className={`apple-press mt-0.5 flex w-full items-center rounded-lg text-foreground/85 transition hover:bg-sidebar-accent hover:text-foreground ${
+            compact
+              ? "justify-center p-2"
+              : "justify-between px-2.5 py-1.5 text-start text-body-sm font-medium"
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Clock size={15} strokeWidth={1.75} className="shrink-0 opacity-80" />
+            {!compact ? <span>定时巡检</span> : null}
+          </span>
+          {!compact && activeScheduleCount > 0 ? (
+            <span className="tabular-nums rounded-full bg-secondary px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground">
+              {activeScheduleCount}
             </span>
           ) : null}
         </button>

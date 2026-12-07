@@ -6,6 +6,7 @@ import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
 import { openDatabase } from "../state/db.js";
+import { registerScheduleRoutes } from "./schedule-routes.js";
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
 
@@ -473,6 +474,8 @@ export function createService({
       res.status,
     );
   });
+
+  registerScheduleRoutes(app, desk, canRoundTripJson);
 
   app.get(deskEvents.path, (c) => {
     const headers = deskEvents.request.headers.safeParse(c.req.header());
