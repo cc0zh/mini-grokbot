@@ -35,6 +35,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
   const openPageIdRef = useRef<string | null>(null);
+  const checkQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
 
   const refreshTimerRef = useRef<number | null>(null);
   const loadInFlightRef = useRef<Promise<{
@@ -499,22 +500,56 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const toggleCheck = useCallback(
-    async (pageId: string, blockId: string, checked: boolean) => {
-      // Client-first optimistic patch (next-frame instant response)
-      setOpenPage((prev) => {
-        if (!prev || prev.page.id !== pageId) return prev;
-        const exists = prev.page.checkStates.some((c) => c.blockId === blockId);
-        const nextCheckStates = exists
-          ? prev.page.checkStates.map((c) => (c.blockId === blockId ? { ...c, checked } : c))
-          : [
-              ...prev.page.checkStates,
-              { pageId, blockId, checked, updatedAt: new Date().toISOString() },
-            ];
-        return { ...prev, page: { ...prev.page, checkStates: nextCheckStates } };
+    (pageId: string, blockId: string, checked: boolean) => {
+      const queueKey = `${pageId}:${blockId}`;
+      const previousQueue = checkQueuesRef.current.get(queueKey) ?? Promise.resolve();
+
+      const nextTask = previousQueue
+        .catch(() => {})
+        .then(async () => {
+          let previousEntry: DeskPageDetail["checkStates"][number] | undefined;
+          let hadEntry = false;
+
+          // Client-first optimistic patch (next-frame instant response)
+          setOpenPage((prev) => {
+            if (!prev || prev.page.id !== pageId) return prev;
+            previousEntry = prev.page.checkStates.find((c) => c.blockId === blockId);
+            hadEntry = previousEntry !== undefined;
+            const nextCheckStates = hadEntry
+              ? prev.page.checkStates.map((c) => (c.blockId === blockId ? { ...c, checked } : c))
+              : [
+                  ...prev.page.checkStates,
+                  { pageId, blockId, checked, updatedAt: new Date().toISOString() },
+                ];
+            return { ...prev, page: { ...prev.page, checkStates: nextCheckStates } };
+          });
+
+          try {
+            await api.setPageCheckState(pageId, blockId, checked);
+            const updated = await api.getPage(pageId);
+            syncOpenPage(updated);
+          } catch (error) {
+            // Roll back optimistic checkState on failure
+            setOpenPage((prev) => {
+              if (!prev || prev.page.id !== pageId) return prev;
+              const rolledBack = hadEntry
+                ? prev.page.checkStates.map((c) =>
+                    c.blockId === blockId && previousEntry ? previousEntry : c,
+                  )
+                : prev.page.checkStates.filter((c) => c.blockId !== blockId);
+              return { ...prev, page: { ...prev.page, checkStates: rolledBack } };
+            });
+            throw error;
+          }
+        });
+
+      const tracked = nextTask.finally(() => {
+        if (checkQueuesRef.current.get(queueKey) === tracked) {
+          checkQueuesRef.current.delete(queueKey);
+        }
       });
-      await api.setPageCheckState(pageId, blockId, checked);
-      const updated = await api.getPage(pageId);
-      syncOpenPage(updated);
+      checkQueuesRef.current.set(queueKey, tracked);
+      return nextTask;
     },
     [api, syncOpenPage],
   );
@@ -530,8 +565,14 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
 
   const deleteAnnotation = useCallback(
     async (pageId: string, annotationId: string) => {
+      let removedAnnotation: DeskPageDetail["annotations"][number] | undefined;
+      let removedIndex = -1;
+
       setOpenPage((prev) => {
         if (!prev || prev.page.id !== pageId) return prev;
+        removedIndex = prev.page.annotations.findIndex((a) => a.id === annotationId);
+        if (removedIndex === -1) return prev;
+        removedAnnotation = prev.page.annotations[removedIndex];
         return {
           ...prev,
           page: {
@@ -540,9 +581,28 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
           },
         };
       });
-      await api.deletePageAnnotation(pageId, annotationId);
-      const updated = await api.getPage(pageId);
-      syncOpenPage(updated);
+
+      try {
+        await api.deletePageAnnotation(pageId, annotationId);
+        const updated = await api.getPage(pageId);
+        syncOpenPage(updated);
+      } catch (error) {
+        if (removedAnnotation) {
+          const restored = removedAnnotation;
+          setOpenPage((prev) => {
+            if (!prev || prev.page.id !== pageId) return prev;
+            if (prev.page.annotations.some((a) => a.id === restored.id)) return prev;
+            const nextAnnotations = [...prev.page.annotations];
+            const insertAt =
+              removedIndex >= 0 && removedIndex <= nextAnnotations.length
+                ? removedIndex
+                : nextAnnotations.length;
+            nextAnnotations.splice(insertAt, 0, restored);
+            return { ...prev, page: { ...prev.page, annotations: nextAnnotations } };
+          });
+        }
+        throw error;
+      }
     },
     [api, syncOpenPage],
   );
@@ -574,9 +634,17 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       blockId: string,
       patch: { text?: string; locked?: boolean; expectedBlockVersion?: number },
     ) => {
-      const updated = await api.editPageBlock(pageId, blockId, patch);
-      syncOpenPage(updated);
-      await loadAll(activeThreadRef.current);
+      try {
+        const updated = await api.editPageBlock(pageId, blockId, patch);
+        syncOpenPage(updated);
+        await loadAll(activeThreadRef.current);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) {
+          const latest = await api.getPage(pageId).catch(() => null);
+          if (latest) syncOpenPage(latest);
+        }
+        throw error;
+      }
     },
     [api, loadAll, syncOpenPage],
   );

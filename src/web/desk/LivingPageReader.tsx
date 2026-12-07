@@ -18,6 +18,7 @@ import type {
   PageBlockRevision,
   PageBlockSuggestion,
 } from "../../contracts/index.js";
+import { ApiError } from "../desk-api.js";
 import { LivingPageBlock } from "./LivingPageBlock.js";
 import { dateTimeFormatter, type LiveToolStep } from "./meta.js";
 
@@ -195,8 +196,15 @@ export function FullWidthPageReader({
     setLocalError("");
     try {
       await fn();
-    } catch {
-      setLocalError(fallbackError);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        setLocalError(
+          "保存失败：该区块已有更新版本，请先应用最新版本或刷新后重试（当前草稿已保留）。",
+        );
+      } else {
+        setLocalError(fallbackError);
+      }
+      throw error;
     } finally {
       setBusyBlockId(null);
     }
@@ -215,15 +223,19 @@ export function FullWidthPageReader({
     const trimmed = newBlockDraft.trim();
     if (!trimmed) return;
     const lastBlockId = page.blocks[page.blocks.length - 1]?.id ?? null;
-    await runBlockAction(
-      "__new__",
-      async () => {
-        await onInsertBlock(lastBlockId, trimmed);
-        setNewBlockDraft("");
-        setAddingBlock(false);
-      },
-      "新增内容块失败，请重试。",
-    );
+    try {
+      await runBlockAction(
+        "__new__",
+        async () => {
+          await onInsertBlock(lastBlockId, trimmed);
+          setNewBlockDraft("");
+          setAddingBlock(false);
+        },
+        "新增内容块失败，请重试。",
+      );
+    } catch {
+      // Keep newBlockDraft open so user does not lose input.
+    }
   };
 
   return (

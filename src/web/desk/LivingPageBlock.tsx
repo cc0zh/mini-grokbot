@@ -101,6 +101,8 @@ export function LivingPageBlock({
     try {
       await onSaveEdit(trimmed);
       onCancelEdit();
+    } catch {
+      // Keep editor open with user draft intact; reader surfaces error banner.
     } finally {
       setSavingEdit(false);
     }
@@ -114,6 +116,8 @@ export function LivingPageBlock({
       await onAddAnnotation(trimmed);
       setAnnotationDraft("");
       setAnnotating(false);
+    } catch {
+      // Keep annotation draft open on failure.
     } finally {
       setSavingAnnotation(false);
     }
@@ -198,7 +202,7 @@ export function LivingPageBlock({
             type="button"
             data-testid={`toggle-lock-${block.id}`}
             disabled={isBusy}
-            onClick={() => void onToggleLock()}
+            onClick={() => void onToggleLock().catch(() => {})}
             title={block.locked ? "解除锁定" : "锁定区块"}
             className="apple-press grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
           >
@@ -213,7 +217,7 @@ export function LivingPageBlock({
                 disabled={isBusy}
                 onClick={() => {
                   setConfirmDelete(false);
-                  void onDeleteBlock();
+                  void onDeleteBlock().catch(() => {});
                 }}
                 className="text-[11px] font-medium text-destructive hover:underline"
               >
@@ -319,8 +323,9 @@ export function LivingPageBlock({
                 data-testid={`revert-block-${block.id}`}
                 disabled={isBusy}
                 onClick={() => {
-                  setShowDiff(false);
-                  void onRevertBlock(latestRevision.id);
+                  void onRevertBlock(latestRevision.id)
+                    .then(() => setShowDiff(false))
+                    .catch(() => {});
                 }}
                 className="apple-press inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-secondary"
               >
@@ -356,7 +361,7 @@ export function LivingPageBlock({
                     type="button"
                     data-testid={`dismiss-suggestion-${sug.id}`}
                     disabled={isBusy}
-                    onClick={() => void onResolveSuggestion(sug.id, "dismiss")}
+                    onClick={() => void onResolveSuggestion(sug.id, "dismiss").catch(() => {})}
                     className="apple-press rounded-md px-2 py-0.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
                   >
                     忽略
@@ -365,7 +370,7 @@ export function LivingPageBlock({
                     type="button"
                     data-testid={`accept-suggestion-${sug.id}`}
                     disabled={isBusy}
-                    onClick={() => void onResolveSuggestion(sug.id, "accept")}
+                    onClick={() => void onResolveSuggestion(sug.id, "accept").catch(() => {})}
                     className="apple-press rounded-md bg-primary px-2.5 py-0.5 font-medium text-primary-foreground hover:bg-primary-hover"
                   >
                     采纳
@@ -402,7 +407,7 @@ export function LivingPageBlock({
                   <button
                     type="button"
                     data-testid={`delete-annotation-${ann.id}`}
-                    onClick={() => void onDeleteAnnotation(ann.id)}
+                    onClick={() => void onDeleteAnnotation(ann.id).catch(() => {})}
                     aria-label="删除批注"
                     className="apple-press shrink-0 rounded p-0.5 text-faint-foreground hover:bg-background hover:text-destructive"
                   >
