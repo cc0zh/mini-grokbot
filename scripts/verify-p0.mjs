@@ -50,7 +50,6 @@ await runCheck(
       "src/orchestration/command-desk.ts",
       "src/runtime/command-desk-agent.ts",
       "src/runtime/tools.ts",
-      "src/presets/index.ts",
     ];
     const forbiddenPattern =
       /\b(?:handoff_to_bot|handoffToBot|stageHandoff|handoff_staged|MAX_HANDOFF_HOPS)\b/;
@@ -82,7 +81,7 @@ try {
     const freshPath = join(dir, "fresh-p0.sqlite");
     const db = openDatabase(freshPath);
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 13);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14);
       const expectedTables = [
         "topics",
         "threads",
@@ -101,6 +100,12 @@ try {
           .get(table);
         assert(info?.sql, `missing table ${table}`);
         assert(info.sql.includes("STRICT"), `${table} must be STRICT`);
+      }
+      for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
+        const gone = db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(retiredTable);
+        assert.equal(gone, undefined, `retired V1 table ${retiredTable} must not exist in v14`);
       }
 
       const store = new CommandDeskStore(db);
@@ -134,74 +139,78 @@ try {
       db.close();
     }
 
-    // Reopen existing v13 DB idempotently
+    // Reopen existing v14 DB idempotently
     const reopened = openDatabase(freshPath);
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 13);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 14);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
     }
 
-    // Migrate a v10 database -> v11
-    const v10Path = join(dir, "legacy-v10.sqlite");
-    const v10 = new DatabaseSync(v10Path);
+    // Migrate a v13 database -> v14 (drops V1 legacy tables while keeping all v13 user data)
+    const v13Path = join(dir, "legacy-v13.sqlite");
+    const v13 = new DatabaseSync(v13Path);
     try {
       const ts = "2026-01-01T00:00:00.000Z";
-      v10.exec(`
-        CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL) STRICT;
-        CREATE TABLE bots (
-          id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL,
-          color TEXT NOT NULL, role_summary TEXT NOT NULL DEFAULT '',
-          instructions TEXT NOT NULL, allowed_tools TEXT NOT NULL DEFAULT '["write_page","write_memory"]',
-          created_at TEXT NOT NULL, deleted_at TEXT
-        ) STRICT;
+      v13.exec(`
+        CREATE TABLE topics (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, capability_pack_ids TEXT NOT NULL, auto_dispatch INTEGER NOT NULL, memory_doc TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+        CREATE TABLE threads (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, session_kind TEXT NOT NULL, topic_id TEXT REFERENCES topics(id), parent_thread_id TEXT REFERENCES threads(id), worker_state TEXT, last_receipt_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
+        CREATE TABLE bots (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL, color TEXT NOT NULL, role_summary TEXT NOT NULL, instructions TEXT NOT NULL, allowed_tools TEXT NOT NULL, created_at TEXT NOT NULL, deleted_at TEXT) STRICT;
         CREATE TABLE thread_bots (thread_id TEXT NOT NULL, bot_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (thread_id, bot_id)) STRICT;
         CREATE TABLE messages (thread_id TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, bot_id TEXT, run_id TEXT, PRIMARY KEY (thread_id, id)) STRICT;
-        CREATE TABLE runs (
-          thread_id TEXT NOT NULL, id TEXT NOT NULL, submission_id TEXT, input_message_id TEXT NOT NULL,
-          retry_run_id TEXT, handoff_chain_id TEXT NOT NULL, hop INTEGER NOT NULL, handoff_note TEXT,
-          active_bot_id TEXT, status TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, failure_code TEXT,
-          PRIMARY KEY (thread_id, id)
-        ) STRICT;
+        CREATE TABLE runs (thread_id TEXT NOT NULL, id TEXT NOT NULL, submission_id TEXT, input_message_id TEXT NOT NULL, retry_run_id TEXT, handoff_chain_id TEXT NOT NULL, hop INTEGER NOT NULL, handoff_note TEXT, active_bot_id TEXT, status TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, failure_code TEXT, PRIMARY KEY (thread_id, id)) STRICT;
         CREATE TABLE run_bots (thread_id TEXT NOT NULL, run_id TEXT NOT NULL, position INTEGER NOT NULL, bot_id TEXT NOT NULL, PRIMARY KEY (thread_id, run_id, bot_id)) STRICT;
-        CREATE TABLE pages (id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, updated_at TEXT NOT NULL, updated_by_run_id TEXT NOT NULL) STRICT;
-        CREATE TABLE page_blocks (page_id TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (page_id, id)) STRICT;
+        CREATE TABLE pages (id TEXT PRIMARY KEY NOT NULL, topic_id TEXT NOT NULL REFERENCES topics(id), thread_id TEXT REFERENCES threads(id), kind TEXT NOT NULL, title TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, updated_by_run_id TEXT, last_changed_block_ids TEXT NOT NULL, last_change_summary TEXT NOT NULL) STRICT;
+        CREATE TABLE page_blocks (page_id TEXT NOT NULL REFERENCES pages(id), id TEXT NOT NULL, position INTEGER NOT NULL, text TEXT NOT NULL, block_version INTEGER NOT NULL, last_edited_by TEXT NOT NULL, locked INTEGER NOT NULL, PRIMARY KEY (page_id, id)) STRICT;
+        CREATE TABLE page_checkstates (page_id TEXT NOT NULL REFERENCES pages(id), block_id TEXT NOT NULL, checked INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (page_id, block_id)) STRICT;
+        CREATE TABLE page_annotations (id TEXT PRIMARY KEY NOT NULL, page_id TEXT NOT NULL REFERENCES pages(id), block_id TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
         CREATE TABLE thread_events (thread_id TEXT NOT NULL, seq INTEGER NOT NULL, event_name TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (thread_id, seq)) STRICT;
         CREATE TABLE bot_memories (bot_id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by_run_id TEXT) STRICT;
-        INSERT INTO threads VALUES ('t-old', '旧工作组', '${ts}');
-        INSERT INTO bots VALUES ('b1', '旧助手', '旧助手', 'blue', '', '', '["write_page","handoff_to_bot"]', '${ts}', NULL);
-        INSERT INTO messages VALUES ('t-old', 'm1', 1, '"hi"', '${ts}', NULL, NULL);
-        INSERT INTO runs VALUES ('t-old', 'r1', '"s1"', 'm1', NULL, 'r1', 0, NULL, NULL, 'completed', '${ts}', '${ts}', NULL);
-        INSERT INTO pages VALUES ('p1', 't-old', 1, '${ts}', 'r1');
-        INSERT INTO page_blocks VALUES ('p1', 'blk-1', 0, '"旧块"');
-        PRAGMA user_version = 10;
+        INSERT INTO topics VALUES ('t1', '"主题一"', '["topic_memory","topic_page_rw"]', 0, '"记忆"', '${ts}', '${ts}');
+        INSERT INTO threads VALUES ('w1', 'Worker', 'worker', 't1', NULL, 'idle', NULL, '${ts}', '${ts}');
+        INSERT INTO bots VALUES ('b1', 'Bot', 'bot', 'blue', '', '', '["write_page"]', '${ts}', NULL);
+        INSERT INTO messages VALUES ('w1', 'm1', 1, '"hi"', '${ts}', NULL, NULL);
+        INSERT INTO runs VALUES ('w1', 'r1', '"s1"', 'm1', NULL, 'r1', 0, NULL, NULL, 'completed', '${ts}', '${ts}', NULL);
+        INSERT INTO pages VALUES ('p1', 't1', 'w1', 'hub', '"主页"', 1, '${ts}', 'r1', '[]', '""');
+        INSERT INTO page_blocks VALUES ('p1', 'blk-1', 0, '"- [ ] 任务一"', 1, 'user', 0);
+        INSERT INTO page_checkstates VALUES ('p1', 'blk-1', 1, '${ts}');
+        INSERT INTO page_annotations VALUES ('ann-1', 'p1', 'blk-1', '"批注一"', 'open', '${ts}', '${ts}');
+        PRAGMA user_version = 13;
       `);
     } finally {
-      v10.close();
+      v13.close();
     }
-    const migrated = openDatabase(v10Path);
+    const migrated = openDatabase(v13Path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 13);
-      const migratedThread = migrated
-        .prepare("SELECT session_kind, topic_id, worker_state FROM threads WHERE id = 't-old'")
-        .get();
-      assert.equal(migratedThread.session_kind, "worker");
-      assert.equal(migratedThread.topic_id, "default");
-      assert.equal(migratedThread.worker_state, "idle");
-      const migratedPage = migrated.prepare("SELECT topic_id FROM pages WHERE id = 'p1'").get();
-      assert.equal(migratedPage.topic_id, "default");
-      const botTools = JSON.parse(
-        String(
-          migrated.prepare("SELECT allowed_tools FROM bots WHERE id = 'b1'").get().allowed_tools,
-        ),
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 14);
+      for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
+        const gone = migrated
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(retiredTable);
+        assert.equal(gone, undefined, `v13->v14 must drop ${retiredTable}`);
+      }
+      assert.equal(
+        migrated.prepare("SELECT topic_id FROM pages WHERE id = 'p1'").get().topic_id,
+        "t1",
       );
-      assert.deepEqual(botTools, ["write_page"]);
+      assert.equal(
+        migrated
+          .prepare(
+            "SELECT checked FROM page_checkstates WHERE page_id = 'p1' AND block_id = 'blk-1'",
+          )
+          .get().checked,
+        1,
+      );
+      assert.equal(
+        migrated.prepare("SELECT status FROM page_annotations WHERE id = 'ann-1'").get().status,
+        "open",
+      );
       assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       migrated.close();
     }
-    return "v11 STRICT tables, FKs, unique secretary index, and v10->v11 idempotent migration verified";
+    return "v14 STRICT tables, FKs, unique secretary index, and v13->v14 idempotent migration verified";
   });
 
   await runCheck(2, "秘书白名单铁律（静态注册 + tool-gate 100% 拦截）", async () => {

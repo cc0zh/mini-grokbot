@@ -8,12 +8,12 @@
 
 ## 代码瘦身清单（保全部核心功能，砍冗余代码与假功能）
 
-| 编号 | 砍掉什么（代码出处）                                                                                                                                                                                       | 为什么要砍                                     | 放弃什么                                              | 砍完跑什么验                             |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------- | ---------------------------------------- |
-| C1   | 3 张 0 读写 V1 空表（`thread_bots`/`thread_events`/`bot_memories`）、`v4–v10` 迁移（`src/state/db.ts`）与 `presets` plane（`src/presets/index.ts`）                                                        | 代码中 0 次业务读写，拖累心智与多出一个空层    | 放弃打开 `v4–v10` 远古库（保留 `v13 → v14` 无损迁移） | `pnpm arch:check` + `schema-version.mjs` |
-| C2   | 0 调用接口 `POST /api/v1/desk/pages/:pageId/changes`（`src/transport/service.ts`）、未用 `modelListSchema`（`src/runtime/model-config.ts`）、未接线 `ToolGatePolicy` 钩子（`src/governance/tool-gate.ts`） | 前端 0 调用，制造“文档写有、实际没接”幻觉      | 去掉重复端点与空壳策略字段                            | `pnpm check` + `verify:p0`–`p5`          |
-| C3   | 拆解 `src/orchestration/desk-coordinator.ts`（2,868 行）与 `src/runtime/command-desk-agent.ts` 里的 `fauxProvider` 脚本                                                                                    | 避免单文件过大失控、假数据逻辑混入真实模型链路 | 文件数增 4–5 个，单文件上限 `<= 650` 行               | `pnpm check` + `verify:p0`–`p5`          |
-| C4   | 文档中手写的表数、路由数、工具数、配色 hex（`README.md` / `DESIGN.md` / `docs/ARCHITECTURE_MAP.md`）                                                                                                       | 消除手工同步带来的文档漂移                     | 不再在散文里手写易变数字和色号                        | `pnpm arch:check`（1 字节漂移即报错）    |
+| 编号 | 砍掉什么（代码出处）                                                                                                                                                                       | 为什么要砍                                                                                             | 放弃什么                                              | 砍完跑什么验                             |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------------- |
+| C1   | 3 张 0 读写 V1 空表（`thread_bots`/`thread_events`/`bot_memories`）、`v4–v10` 迁移（`src/state/db.ts`）与 `presets` plane（`src/presets/index.ts`）                                        | 代码中 0 次业务读写，拖累心智与多出一个空层                                                            | 放弃打开 `v4–v10` 远古库（保留 `v13 → v14` 无损迁移） | `pnpm arch:check` + `schema-version.mjs` |
+| C2   | 前端 0 调用方法 `deskApi.applyPageChange`（`src/web/desk-api.ts`）、未用 `modelListSchema`（`src/runtime/model-config.ts`）、未接线 `ToolGatePolicy` 钩子（`src/governance/tool-gate.ts`） | 前端无调用、策略未接线，造成“文档写有、实际没接”幻觉（后端 `/changes` 留作 P2/v13 并发与权限用例入口） | 去掉前端死封装与空壳策略字段                          | `pnpm check` + `verify:p0`–`p5`          |
+| C3   | 拆解 `src/orchestration/desk-coordinator.ts`（2,868 行）与 `src/runtime/command-desk-agent.ts` 里的 `fauxProvider` 脚本                                                                    | 避免单文件过大失控、假数据逻辑混入真实模型链路                                                         | 文件数增 4–5 个，单文件上限 `<= 650` 行               | `pnpm check` + `verify:p0`–`p5`          |
+| C4   | 文档中手写的表数、路由数、工具数、配色 hex（`README.md` / `DESIGN.md` / `docs/ARCHITECTURE_MAP.md`）                                                                                       | 消除手工同步带来的文档漂移                                                                             | 不再在散文里手写易变数字和色号                        | `pnpm arch:check`（1 字节漂移即报错）    |
 
 ## 第一层：可执行清单
 
@@ -25,8 +25,8 @@
   - [x] 清零已有文档与代码的 7 处漂移并落盘 `docs/PLAN.md`
   - **绑定验收命令**：`pnpm check && node scripts/audit-agents.mjs && pnpm run verify:p0`
 - **M1｜Schema v14 清债与大文件拆解**
-  - [ ] `src/state/db.ts` 升至 `v14`（幂等 `v13 → v14` 迁移），删 3 张 V1 空表、`v4–v10` 迁移与 `presets` plane，删 C2 死代码
-  - [ ] 拆解 `desk-coordinator.ts` 与 `command-desk-agent.ts`（独立 `mock-script.ts`），`arch-check.mjs` 强制 `src/` 单文件 `<= 650` 行
+  - [x] `src/state/db.ts` 升至 `v14`（幂等 `v13 → v14` 迁移），删 3 张 V1 空表、`v4–v10` 迁移与 `presets` plane，删 C2 死代码
+  - [x] 拆解 `desk-coordinator.ts` 与 `command-desk-agent.ts`（独立 `desk-mock-script.ts`）等大文件，`arch-check.mjs` 强制 `src/` 单文件 `<= 650` 行
   - **绑定验收命令**：`pnpm check && pnpm run verify:p0 && AI_MODE=mock pnpm test && pnpm run verify:p1 && pnpm run verify:p2 && pnpm run verify:p3 && pnpm run verify:p4 && pnpm run verify:p5`
 - **M2｜补齐日常刚需（Topic / Memory / Page / 运行态）**
   - [ ] 支持 Topic 改名、查看/编辑 `memory_doc`、归档；支持子页删除、活页导出 Markdown（含 `- [x]`/`- [ ]` 实时勾选）

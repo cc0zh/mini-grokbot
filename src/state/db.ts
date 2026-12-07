@@ -5,7 +5,6 @@ import {
   botColorSchema,
   DEFAULT_BOT_TOOLS,
   MAX_BOT_INSTRUCTIONS,
-  MAX_BOT_MEMORY_BYTES,
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
   pageAnnotationStatusSchema,
@@ -17,11 +16,8 @@ import {
   scheduleKindSchema,
   scheduleStatusSchema,
   sessionKindSchema,
-  V1_CAPABILITY_PACK_IDS,
   workerStateSchema,
 } from "../contracts/index.js";
-import { PRESETS } from "../presets/index.js";
-import { encodeText } from "./storage-text.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
 const colors = sqlEnum(botColorSchema.options);
@@ -37,40 +33,9 @@ const pageAnnotationStatuses = sqlEnum(pageAnnotationStatusSchema.options);
 const pageKinds = sqlEnum(pageKindSchema.options);
 const pageBlockEditors = sqlEnum(pageBlockEditorSchema.options);
 const pageBlockSuggestionStatuses = sqlEnum(pageBlockSuggestionStatusSchema.options);
-export const PERSISTED_SSE_EVENT_NAMES = [
-  "run.accepted",
-  "run.bot_started",
-  "run.text_delta",
-  "message.committed",
-  "run.completed",
-  "run.failed",
-] as const;
-const eventNames = sqlEnum(PERSISTED_SSE_EVENT_NAMES);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 13;
+const schemaVersion = 14;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
-const defaultCapabilityPacksJson = JSON.stringify(V1_CAPABILITY_PACK_IDS);
-
-function backfillPresetAllowedTools(db: DatabaseSync): void {
-  const update = db.prepare("UPDATE bots SET allowed_tools = ? WHERE id = ?");
-  for (const preset of PRESETS) {
-    for (const bot of preset.bots) {
-      update.run(JSON.stringify(bot.allowedTools), bot.id);
-    }
-  }
-}
-
-function stripLegacyHandoffTool(db: DatabaseSync): void {
-  const rows = db.prepare("SELECT id, allowed_tools FROM bots").all();
-  const update = db.prepare("UPDATE bots SET allowed_tools = ? WHERE id = ?");
-  for (const row of rows) {
-    const parsed = JSON.parse(String(row.allowed_tools ?? defaultAllowedToolsJson));
-    if (Array.isArray(parsed) && parsed.includes("handoff_to_bot")) {
-      const filtered = parsed.filter((tool) => tool !== "handoff_to_bot");
-      update.run(JSON.stringify(filtered), String(row.id));
-    }
-  }
-}
 
 const threadsDefinition = `(
     id TEXT PRIMARY KEY NOT NULL,
@@ -178,14 +143,6 @@ const schema = `
   ) STRICT;
 
   CREATE UNIQUE INDEX IF NOT EXISTS live_bot_names ON bots(name_key) WHERE deleted_at IS NULL;
-
-  CREATE TABLE IF NOT EXISTS thread_bots (
-    thread_id TEXT NOT NULL REFERENCES threads(id),
-    bot_id TEXT NOT NULL REFERENCES bots(id),
-    position INTEGER NOT NULL CHECK (position >= 0 AND position < ${MAX_BOTS}),
-    PRIMARY KEY (thread_id, bot_id),
-    UNIQUE (thread_id, position)
-  ) STRICT;
 
   CREATE TABLE IF NOT EXISTS messages (
     thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -371,137 +328,34 @@ const schema = `
 
   CREATE INDEX IF NOT EXISTS schedules_by_topic_status
     ON schedules(topic_id, status);
-
-  CREATE TABLE IF NOT EXISTS thread_events (
-    thread_id TEXT NOT NULL REFERENCES threads(id),
-    seq INTEGER NOT NULL CHECK (seq > 0),
-    event_name TEXT NOT NULL CHECK (event_name IN (${eventNames})),
-    payload_json TEXT NOT NULL CHECK (json_type(payload_json) = 'object'),
-    PRIMARY KEY (thread_id, seq)
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS bot_memories (
-    bot_id TEXT PRIMARY KEY NOT NULL REFERENCES bots(id),
-    content TEXT NOT NULL CHECK (
-      length(CAST(content AS BLOB)) <= ${MAX_BOT_MEMORY_BYTES} AND instr(content, char(0)) = 0
-    ),
-    updated_at TEXT NOT NULL,
-    updated_by_run_id TEXT
-  ) STRICT;
 `;
 
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
-    // The v4 table swap must not drop or retarget inbound foreign keys. SQLite
-    // only allows changing FK enforcement outside a transaction.
+    // SQLite only allows changing FK enforcement outside a transaction.
     db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN IMMEDIATE;");
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-    const isMigratingFromLegacy = version >= 4 && version <= 10;
-    if (version >= 4 && version <= 7) {
-      // Keep rowids: Run history uses them to identify the latest Run in a thread.
-      const chainValues = version === 6 || version === 7 ? "handoff_chain_id, hop" : "id, 0";
-      db.exec(`
-        ALTER TABLE bots ADD COLUMN role_summary TEXT NOT NULL DEFAULT '' CHECK (
-          length(role_summary) <= ${MAX_BOT_ROLE_SUMMARY} AND instr(role_summary, char(0)) = 0
-        );
-        ALTER TABLE bots ADD COLUMN allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
-          json_type(allowed_tools) = 'array'
-        );
-        CREATE TABLE runs_v8 ${runsDefinition};
-        INSERT INTO runs_v8 (rowid, thread_id, id, submission_id, input_message_id,
-          retry_run_id, handoff_chain_id, hop, handoff_note, active_bot_id, status, started_at, ended_at, failure_code)
-          SELECT rowid, thread_id, id, submission_id, input_message_id,
-            retry_run_id, ${chainValues}, NULL, active_bot_id, status, started_at, ended_at, failure_code FROM runs;
-        DROP TABLE runs;
-        ALTER TABLE runs_v8 RENAME TO runs;
-      `);
-    } else if (version === 8 || version === 9) {
-      db.exec(`
-        ALTER TABLE bots ADD COLUMN allowed_tools TEXT NOT NULL DEFAULT '${defaultAllowedToolsJson}' CHECK (
-          json_type(allowed_tools) = 'array'
-        );
-      `);
-    } else if (
-      version !== 10 &&
-      version !== 11 &&
-      version !== 12 &&
-      version !== schemaVersion &&
-      (version !== 0 ||
-        db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get())
-    ) {
+    const isFreshEmpty =
+      version === 0 &&
+      !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
+    if (!isFreshEmpty && version !== 13 && version !== schemaVersion) {
       throw new Error(
         `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
       );
     }
 
-    if (isMigratingFromLegacy) {
-      db.exec(topicsTableSql);
-      const firstThread = db
-        .prepare("SELECT created_at AS createdAt FROM threads ORDER BY rowid LIMIT 1")
-        .get();
-      if (firstThread) {
-        const ts = String(firstThread.createdAt);
-        db.prepare(
-          `INSERT OR IGNORE INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
-           VALUES ('default', ?, ?, 0, ?, ?, ?)`,
-        ).run(encodeText("默认主题"), defaultCapabilityPacksJson, encodeText(""), ts, ts);
-      }
+    if (version === 13) {
       db.exec(`
-        CREATE TABLE threads_v11 ${threadsDefinition};
-        INSERT INTO threads_v11 (rowid, id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
-          SELECT rowid, id, name, 'worker', 'default', NULL, 'idle', NULL, created_at, created_at FROM threads;
-        DROP TABLE threads;
-        ALTER TABLE threads_v11 RENAME TO threads;
-
-        CREATE TABLE pages_v13 ${pagesDefinition};
-        INSERT INTO pages_v13 (rowid, id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id)
-          SELECT rowid, id, (SELECT topic_id FROM threads WHERE threads.id = pages.thread_id), thread_id,
-            CASE WHEN row_number() OVER (PARTITION BY (SELECT topic_id FROM threads WHERE threads.id = pages.thread_id) ORDER BY rowid) = 1 THEN 'hub' ELSE 'subpage' END,
-            '', version, updated_at, updated_by_run_id FROM pages;
-        DROP TABLE pages;
-        ALTER TABLE pages_v13 RENAME TO pages;
-        ALTER TABLE page_blocks ADD COLUMN block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1);
-        ALTER TABLE page_blocks ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors}));
-        ALTER TABLE page_blocks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1));
-      `);
-      stripLegacyHandoffTool(db);
-      backfillPresetAllowedTools(db);
-    } else if (version === 11) {
-      db.exec(`
-        ALTER TABLE page_annotations ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageAnnotationStatuses}));
-        CREATE TABLE pages_v13 ${pagesDefinition};
-        INSERT INTO pages_v13 (rowid, id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
-          SELECT rowid, id, topic_id, thread_id,
-            CASE WHEN row_number() OVER (PARTITION BY topic_id ORDER BY rowid) = 1 THEN 'hub' ELSE 'subpage' END,
-            '', version, updated_at, updated_by_run_id, '[]', '' FROM pages;
-        DROP TABLE pages;
-        ALTER TABLE pages_v13 RENAME TO pages;
-        ALTER TABLE page_blocks ADD COLUMN block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1);
-        ALTER TABLE page_blocks ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors}));
-        ALTER TABLE page_blocks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1));
-      `);
-    } else if (version === 12) {
-      db.exec(`
-        CREATE TABLE pages_v13 ${pagesDefinition};
-        INSERT INTO pages_v13 (rowid, id, topic_id, thread_id, kind, title, version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary)
-          SELECT rowid, id, topic_id, thread_id,
-            CASE WHEN row_number() OVER (PARTITION BY topic_id ORDER BY rowid) = 1 THEN 'hub' ELSE 'subpage' END,
-            '', version, updated_at, updated_by_run_id, last_changed_block_ids, last_change_summary FROM pages;
-        DROP TABLE pages;
-        ALTER TABLE pages_v13 RENAME TO pages;
-        ALTER TABLE page_blocks ADD COLUMN block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1);
-        ALTER TABLE page_blocks ADD COLUMN last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors}));
-        ALTER TABLE page_blocks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1));
+        DROP TABLE IF EXISTS thread_bots;
+        DROP TABLE IF EXISTS thread_events;
+        DROP TABLE IF EXISTS bot_memories;
       `);
     }
 
-    db.exec(schema); // Also creates/recreates indexes and triggers dropped by swaps.
-    if (
-      (isMigratingFromLegacy || version === 11 || version === 12) &&
-      db.prepare("PRAGMA foreign_key_check").get()
-    ) {
+    db.exec(schema); // Also creates/recreates indexes and triggers if missing.
+    if (version === 13 && db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);

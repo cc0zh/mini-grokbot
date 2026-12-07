@@ -1,21 +1,7 @@
 import { z } from "zod";
 
 const positiveTokenCount = z.int().positive();
-const optionalTokenCount = z
-  .unknown()
-  .transform((value) => positiveTokenCount.safeParse(value).data)
-  .optional();
 const DEFAULT_MAX_TOKENS = 8_192;
-
-export const modelListSchema = z.object({
-  data: z.array(
-    z.object({
-      id: z.string(),
-      context_window: optionalTokenCount,
-      max_output_tokens: optionalTokenCount,
-    }),
-  ),
-});
 
 export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   const mode = env.AI_MODE ?? "mock";

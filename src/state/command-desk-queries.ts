@@ -1,0 +1,377 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import {
+  type AttentionItem,
+  type AttentionItemStatus,
+  type AttentionItemType,
+  attentionItemSchema,
+  type Run,
+  runSchema,
+  type Schedule,
+  type ScheduleKind,
+  type ScheduleStatus,
+  type SecretarySession,
+  scheduleSchema,
+  secretarySessionSchema,
+  type Topic,
+  topicSchema,
+  type WorkerSession,
+  workerReceiptSchema,
+  workerSessionSchema,
+} from "../contracts/index.js";
+import { decodeText, encodeText } from "./storage-text.js";
+
+export type Row = Record<string, SQLOutputValue>;
+export const nowIso = () => new Date().toISOString();
+
+export function topicFromRow(row: Row): Topic {
+  return topicSchema.parse({
+    id: row.id,
+    title: decodeText(row.title),
+    capabilityPackIds: JSON.parse(String(row.capability_pack_ids ?? "[]")),
+    autoDispatch: Number(row.auto_dispatch) === 1,
+    memoryDoc: decodeText(row.memory_doc),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+export function workerFromRow(row: Row): WorkerSession {
+  return workerSessionSchema.parse({
+    id: row.id,
+    name: row.name,
+    sessionKind: "worker",
+    topicId: row.topic_id,
+    parentThreadId: row.parent_thread_id ?? null,
+    workerState: row.worker_state,
+    lastReceipt: row.last_receipt_json
+      ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
+      : null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+export function secretaryFromRow(row: Row): SecretarySession {
+  return secretarySessionSchema.parse({
+    id: row.id,
+    name: row.name,
+    sessionKind: "secretary",
+    topicId: null,
+    parentThreadId: null,
+    workerState: null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+export function attentionFromRow(row: Row): AttentionItem {
+  return attentionItemSchema.parse({
+    id: row.id,
+    type: row.type,
+    status: row.status,
+    topicId: row.topic_id,
+    workerSessionId: row.worker_session_id ?? null,
+    pageId: row.page_id ?? null,
+    payload: JSON.parse(String(row.payload_json ?? "{}")),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    resolvedAt: row.resolved_at ?? null,
+  });
+}
+
+export function scheduleFromRow(row: Row): Schedule {
+  return scheduleSchema.parse({
+    id: row.id,
+    topicId: row.topic_id,
+    workerSessionId: row.worker_session_id ?? null,
+    kind: row.kind,
+    cronExpr: row.cron_expr ?? null,
+    runAt: row.run_at ?? null,
+    taskPrompt: decodeText(row.task_prompt),
+    status: row.status,
+    lastDigestHash: row.last_digest_hash ?? null,
+    lastRunAt: row.last_run_at ?? null,
+    nextRunAt: row.next_run_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+export function createAttentionItemRow(
+  db: DatabaseSync,
+  input: {
+    type: AttentionItemType;
+    topicId: string;
+    workerSessionId?: string | null;
+    pageId?: string | null;
+    payload?: Record<string, unknown>;
+  },
+): AttentionItem {
+  const ts = nowIso();
+  const item = attentionItemSchema.parse({
+    id: randomUUID(),
+    type: input.type,
+    status: "open",
+    topicId: input.topicId,
+    workerSessionId: input.workerSessionId ?? null,
+    pageId: input.pageId ?? null,
+    payload: input.payload ?? {},
+    createdAt: ts,
+    updatedAt: ts,
+    resolvedAt: null,
+  });
+  db.prepare(
+    `INSERT INTO attention_items (id, type, status, topic_id, worker_session_id, page_id, payload_json, created_at, updated_at, resolved_at)
+     VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, NULL)`,
+  ).run(
+    item.id,
+    item.type,
+    item.topicId,
+    item.workerSessionId,
+    item.pageId,
+    JSON.stringify(item.payload),
+    ts,
+    ts,
+  );
+  return item;
+}
+
+export function listAttentionItemRows(
+  db: DatabaseSync,
+  filter?: { status?: AttentionItemStatus; topicId?: string },
+): AttentionItem[] {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (filter?.status) {
+    clauses.push("status = ?");
+    params.push(filter.status);
+  }
+  if (filter?.topicId) {
+    clauses.push("topic_id = ?");
+    params.push(filter.topicId);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  return db
+    .prepare(`SELECT * FROM attention_items ${where} ORDER BY created_at DESC, rowid DESC`)
+    .all(...params)
+    .map(attentionFromRow);
+}
+
+export function createScheduleRow(
+  db: DatabaseSync,
+  input: {
+    topicId: string;
+    workerSessionId?: string | null;
+    kind: ScheduleKind;
+    cronExpr?: string | null;
+    runAt?: string | null;
+    taskPrompt: string;
+    nextRunAt?: string | null;
+  },
+): Schedule {
+  const ts = nowIso();
+  const schedule = scheduleSchema.parse({
+    id: randomUUID(),
+    topicId: input.topicId,
+    workerSessionId: input.workerSessionId ?? null,
+    kind: input.kind,
+    cronExpr: input.cronExpr ?? null,
+    runAt: input.runAt ?? null,
+    taskPrompt: input.taskPrompt,
+    status: "active",
+    lastDigestHash: null,
+    lastRunAt: null,
+    nextRunAt: input.nextRunAt ?? input.runAt ?? null,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  db.prepare(
+    `INSERT INTO schedules (id, topic_id, worker_session_id, kind, cron_expr, run_at, task_prompt, status, last_digest_hash, last_run_at, next_run_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
+  ).run(
+    schedule.id,
+    schedule.topicId,
+    schedule.workerSessionId,
+    schedule.kind,
+    schedule.cronExpr,
+    schedule.runAt,
+    encodeText(schedule.taskPrompt),
+    schedule.status,
+    schedule.nextRunAt,
+    ts,
+    ts,
+  );
+  return schedule;
+}
+
+export function recordScheduleRunRow(
+  db: DatabaseSync,
+  id: string,
+  input: { digestHash: string; ranAt?: string; markCompleted?: boolean },
+): Schedule | null {
+  const ts = input.ranAt ?? nowIso();
+  const nextStatus = input.markCompleted ? "completed" : undefined;
+  const row = nextStatus
+    ? db
+        .prepare(
+          `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, status = ?, updated_at = ?
+           WHERE id = ? RETURNING *`,
+        )
+        .get(input.digestHash, ts, nextStatus, ts, id)
+    : db
+        .prepare(
+          `UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, updated_at = ?
+           WHERE id = ? RETURNING *`,
+        )
+        .get(input.digestHash, ts, ts, id);
+  return row ? scheduleFromRow(row) : null;
+}
+
+export function updateScheduleStatusRow(
+  db: DatabaseSync,
+  id: string,
+  status: ScheduleStatus,
+): Schedule | null {
+  const ts = nowIso();
+  const row = db
+    .prepare("UPDATE schedules SET status = ?, updated_at = ? WHERE id = ? RETURNING *")
+    .get(status, ts, id);
+  return row ? scheduleFromRow(row) : null;
+}
+
+export function listOrphanRunningWorkersRows(db: DatabaseSync): Array<{
+  worker: WorkerSession;
+  topicTitle: string;
+  activeRunIds: string[];
+  lastUserTask: string;
+}> {
+  const rows = db
+    .prepare(
+      `SELECT t.*, tp.title AS topic_title
+       FROM threads t
+       LEFT JOIN topics tp ON tp.id = t.topic_id
+       WHERE t.session_kind = 'worker'
+         AND (
+           t.worker_state = 'running'
+           OR EXISTS (SELECT 1 FROM runs r WHERE r.thread_id = t.id AND r.status = 'running')
+         )
+       ORDER BY t.rowid`,
+    )
+    .all();
+  return rows.map((row) => {
+    const worker = workerFromRow(row);
+    const activeRunIds = db
+      .prepare("SELECT id FROM runs WHERE thread_id = ? AND status = 'running'")
+      .all(worker.id)
+      .map((r) => String(r.id));
+    const latestUser = db
+      .prepare(
+        "SELECT text FROM messages WHERE thread_id = ? AND bot_id IS NULL ORDER BY position DESC LIMIT 1",
+      )
+      .get(worker.id);
+    const decodedTitle = row.topic_title != null ? decodeText(row.topic_title) : null;
+    const decodedTask = latestUser?.text != null ? decodeText(latestUser.text) : null;
+    return {
+      worker,
+      topicTitle: typeof decodedTitle === "string" && decodedTitle ? decodedTitle : worker.topicId,
+      activeRunIds,
+      lastUserTask: typeof decodedTask === "string" ? decodedTask : "",
+    };
+  });
+}
+
+export function resolveAttentionItemRow(
+  db: DatabaseSync,
+  id: string,
+  status: "resolved" | "dismissed",
+): AttentionItem | null {
+  const ts = nowIso();
+  const row = db
+    .prepare(
+      `UPDATE attention_items SET status = ?, updated_at = ?, resolved_at = ?
+       WHERE id = ? RETURNING *`,
+    )
+    .get(status, ts, ts, id);
+  return row ? attentionFromRow(row) : null;
+}
+
+export function findOpenAttentionForWorkerRow(
+  db: DatabaseSync,
+  workerSessionId: string,
+  type: AttentionItemType,
+  blocker?: string,
+): AttentionItem | null {
+  const items = db
+    .prepare(
+      `SELECT * FROM attention_items
+       WHERE worker_session_id = ? AND type = ? AND status = 'open'
+       ORDER BY rowid DESC`,
+    )
+    .all(workerSessionId, type)
+    .map(attentionFromRow);
+  if (!blocker) return items[0] ?? null;
+  return items.find((item) => item.payload.blocker === blocker) ?? null;
+}
+
+export function resolveOpenAttentionForWorkerRow(
+  db: DatabaseSync,
+  workerSessionId: string,
+  type: AttentionItemType,
+  status: "resolved" | "dismissed",
+): number {
+  const ts = nowIso();
+  const res = db
+    .prepare(
+      `UPDATE attention_items SET status = ?, updated_at = ?, resolved_at = ?
+       WHERE worker_session_id = ? AND type = ? AND status = 'open'`,
+    )
+    .run(status, ts, ts, workerSessionId, type);
+  return Number(res.changes);
+}
+
+export function getLatestRunRow(db: DatabaseSync, threadId: string): Run | null {
+  const row = db
+    .prepare("SELECT * FROM runs WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1")
+    .get(threadId);
+  if (!row) return null;
+  const botIds = db
+    .prepare("SELECT bot_id FROM run_bots WHERE thread_id = ? AND run_id = ? ORDER BY position")
+    .all(threadId, String(row.id))
+    .map((item) => String(item.bot_id));
+  return runSchema.parse(
+    row.status === "running"
+      ? {
+          id: row.id,
+          inputMessageId: row.input_message_id,
+          botIds,
+          startedAt: row.started_at,
+          status: "running",
+          activeBotId: row.active_bot_id,
+          handoffChainId: row.handoff_chain_id,
+          hop: Number(row.hop),
+        }
+      : row.status === "completed"
+        ? {
+            id: row.id,
+            inputMessageId: row.input_message_id,
+            botIds,
+            startedAt: row.started_at,
+            endedAt: row.ended_at,
+            status: "completed",
+            handoffChainId: row.handoff_chain_id,
+            hop: Number(row.hop),
+          }
+        : {
+            id: row.id,
+            inputMessageId: row.input_message_id,
+            botIds,
+            startedAt: row.started_at,
+            endedAt: row.ended_at,
+            reason: row.failure_code,
+            status: "failed",
+            handoffChainId: row.handoff_chain_id,
+            hop: Number(row.hop),
+          },
+  );
+}
