@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const results = [];
@@ -92,7 +92,7 @@ let browser;
 let createdScheduleId = "";
 
 try {
-  running = await startChild(dbPath, token, { AI_MODE: "mock" });
+  running = await startChild(dbPath, token, TEST_LIVE_ENV);
   const executablePath = resolveChromiumExecutable();
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });

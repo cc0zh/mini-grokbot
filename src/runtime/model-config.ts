@@ -4,8 +4,10 @@ const positiveTokenCount = z.int().positive();
 const DEFAULT_MAX_TOKENS = 8_192;
 
 export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
-  const mode = env.AI_MODE ?? "mock";
-  if (mode !== "live" && mode !== "mock") throw new Error("AI_MODE must be mock or live");
+  const mode = env.AI_MODE ?? "live";
+  if (mode !== "live") {
+    throw new Error("AI_MODE must be 'live'; offline fake modes are disabled");
+  }
   const configuredWindow = env.OPENAI_CONTEXT_WINDOW?.trim();
   const explicitWindow = configuredWindow === undefined ? undefined : Number(configuredWindow);
   if (
@@ -22,13 +24,6 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
     (!/^\d+$/.test(configuredMaxTokens) || !positiveTokenCount.safeParse(explicitMaxTokens).success)
   ) {
     throw new Error("OPENAI_MAX_TOKENS must be a positive safe integer");
-  }
-  if (mode === "mock") {
-    return {
-      mode,
-      contextWindow: explicitWindow,
-      maxTokens: explicitMaxTokens ?? DEFAULT_MAX_TOKENS,
-    } as const;
   }
 
   const configuredBaseUrl = env.OPENAI_BASE_URL?.trim();

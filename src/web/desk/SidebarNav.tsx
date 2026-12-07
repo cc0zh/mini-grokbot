@@ -458,20 +458,20 @@ export function SidebarNav({
           compact ? (
             <div
               data-testid="runtime-model-badge"
-              title={`运行模式：${runtime.aiMode} · 模型：${runtime.modelId ?? "未配置"}`}
+              title={`运行模式：live · 模型：${runtime.modelId ?? "未配置"}`}
               className="mx-auto mb-2 grid size-7 place-items-center rounded-md bg-secondary/75 text-[10px] font-semibold text-muted-foreground"
             >
-              {runtime.aiMode === "live" ? "L" : "M"}
+              L
             </div>
           ) : (
             <div
               data-testid="runtime-model-badge"
-              title={`只读运行态 · 模式：${runtime.aiMode} · 模型：${runtime.modelId ?? "未配置"}`}
+              title={`只读运行态 · 模式：live · 模型：${runtime.modelId ?? "未配置"}`}
               className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-secondary/75 px-2.5 py-1 text-[11px] text-muted-foreground"
             >
               <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
                 <Cpu size={11} className="opacity-80" />
-                <span>{runtime.aiMode === "live" ? "LIVE" : "MOCK"}</span>
+                <span>LIVE</span>
               </span>
               <span className="min-w-0 truncate font-mono text-[10px] text-faint-foreground">
                 {runtime.modelId ?? "未配置"}

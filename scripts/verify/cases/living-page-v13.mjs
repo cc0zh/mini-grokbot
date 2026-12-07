@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commitPageBatch } from "../../../dist/state/pages.js";
 import { createService } from "../../../dist/transport/service.js";
+import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const TOKEN = "living-page-v13-token";
 
@@ -22,7 +23,7 @@ async function api(app, method, path, body) {
 export default async function verifyLivingPageV13() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-v13-"));
   const dbPath = join(dir, "desk.sqlite");
-  const service = createService({ dbPath, accessToken: TOKEN, env: { AI_MODE: "mock" } });
+  const service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
   try {
     // 1. Create a Topic, then create 1 Hub + 2 Subpages (and assert 2nd Hub returns 409)
     const createdTopic = await api(service.app, "POST", "/api/v1/desk/topics", {

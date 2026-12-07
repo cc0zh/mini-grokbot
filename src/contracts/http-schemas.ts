@@ -54,7 +54,7 @@ export const deskTopicViewSchema = topicSchema.extend({
 });
 
 export const deskRuntimeInfoSchema = z.strictObject({
-  aiMode: z.enum(["mock", "live"]),
+  aiMode: z.literal("live"),
   modelId: z.string().nullable(),
 });
 

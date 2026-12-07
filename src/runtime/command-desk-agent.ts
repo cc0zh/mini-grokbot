@@ -1,17 +1,14 @@
 import { createHash } from "node:crypto";
 import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
-import {
-  type Api,
-  createModels,
-  createProvider,
-  fauxAssistantMessage,
-  type fauxProvider,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import type { DeskBlockedToolAttempt } from "../contracts/index.js";
+import { type DeskBlockedToolAttempt, SECRETARY_TOOL_SET } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import { createToolGate, wrapToolsWithGate } from "../governance/tool-gate.js";
+import {
+  createToolGate,
+  extractToolGateDenialCode,
+  wrapToolsWithGate,
+} from "../governance/tool-gate.js";
 import type {
   DeskAgentRunner,
   DeskQueuedUpdate,
@@ -25,12 +22,7 @@ import {
   formatDeskUpdatesEnvelope,
   SECRETARY_SYSTEM_PROMPT,
 } from "./desk-context.js";
-import { formatToolDetail } from "./desk-mock-helpers.js";
-import {
-  appendSecretaryDispatchAck,
-  configureSecretaryMockResponses,
-  createMockFauxRuntime,
-} from "./desk-mock-script.js";
+import { formatToolDetail } from "./desk-formatters.js";
 import { executeWorkerTurn } from "./desk-worker-turn.js";
 import { resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
@@ -49,12 +41,11 @@ export function createDeskAgentRunner({
   const webProvider = createWebCapabilityProvider(env);
   let paidLlmCalls = 0;
 
-  async function resolveOptionalLiveModel(): Promise<{
-    liveModel?: Model<Api>;
-    liveStreamFn?: StreamFn;
+  async function resolveLiveModel(): Promise<{
+    liveModel: Model<Api>;
+    liveStreamFn: StreamFn;
   }> {
     const config = await resolveModelConfig(env);
-    if (config.mode !== "live") return {};
     const provider = "openai-compatible";
     const model: Model<Api> = {
       id: config.modelId,
@@ -118,7 +109,6 @@ export function createDeskAgentRunner({
       let dispatchedPrompt: string | undefined;
       let workerSessionId: string | undefined;
       let attentionItemId: string | undefined;
-      let dispatchResultCode: string | undefined;
 
       const secretaryGate = createToolGate({
         runId: input.runId,
@@ -154,7 +144,6 @@ export function createDeskAgentRunner({
           if (res.accepted) {
             workerSessionId = res.workerSessionId;
           } else {
-            dispatchResultCode = res.code;
             if (res.code === "approval_required") {
               attentionItemId = res.attentionItemId;
             }
@@ -164,29 +153,9 @@ export function createDeskAgentRunner({
       });
       const gatedTools = wrapToolsWithGate(trackedTools, secretaryGate, toolRisk);
 
-      const { liveModel, liveStreamFn } = await resolveOptionalLiveModel();
+      const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
       const systemPrompt = SECRETARY_SYSTEM_PROMPT;
       const systemPromptHash = createHash("sha256").update(systemPrompt).digest("hex");
-
-      let model: Model<Api>;
-      let streamFn: StreamFn;
-      let faux: ReturnType<typeof fauxProvider> | undefined;
-
-      if (liveModel && liveStreamFn) {
-        model = liveModel;
-        streamFn = liveStreamFn;
-      } else {
-        const mock = createMockFauxRuntime(env, input.signal);
-        faux = mock.faux;
-        model = mock.model;
-        streamFn = mock.streamFn;
-        configureSecretaryMockResponses({
-          faux,
-          turn: input,
-          secretaryGate,
-          blockedToolAttempts,
-        });
-      }
 
       const activeSecretaryTools =
         input.isCallbackTurn && !input.allowCallbackDispatch
@@ -213,12 +182,12 @@ export function createDeskAgentRunner({
         streamFn,
       });
 
+      const activeSecretaryToolNames = new Set(activeSecretaryTools.map((tool) => tool.name));
+      const recordedBlockedCallIds = new Set<string>();
+
       let steerOpen = true;
       input.setSteerHandler?.((steerText) => {
         if (!steerOpen || input.signal.aborted) return false;
-        if (faux) {
-          faux.appendResponses([fauxAssistantMessage(`秘书已收到中途插话：${steerText}`)]);
-        }
         agent.steer({
           role: "user",
           content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
@@ -229,6 +198,20 @@ export function createDeskAgentRunner({
 
       const unsubscribe = agent.subscribe((event) => {
         if (event.type === "tool_execution_start") {
+          if (
+            !activeSecretaryToolNames.has(event.toolName) &&
+            !SECRETARY_TOOL_SET.has(event.toolName)
+          ) {
+            const decision = secretaryGate.evaluate(
+              event.toolName,
+              toolRisk(event.toolName),
+              event.args,
+            );
+            if (!decision.allowed) {
+              blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
+              recordedBlockedCallIds.add(event.toolCallId);
+            }
+          }
           const detail = formatToolDetail(event.toolName, event.args);
           toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
           input.onToolActivity?.({
@@ -238,6 +221,13 @@ export function createDeskAgentRunner({
             detail,
           });
         } else if (event.type === "tool_execution_end") {
+          if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
+            const denialCode = extractToolGateDenialCode(event.result);
+            if (denialCode) {
+              blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
+              recordedBlockedCallIds.add(event.toolCallId);
+            }
+          }
           const meta = toolCallsMeta.get(event.toolCallId);
           toolCallsMeta.delete(event.toolCallId);
           input.onToolActivity?.({
@@ -249,14 +239,6 @@ export function createDeskAgentRunner({
             durationMs:
               meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
           });
-          if (event.toolName === "dispatch_worker" && faux) {
-            appendSecretaryDispatchAck({
-              faux,
-              turn: input,
-              ...(dispatchedTopicId !== undefined ? { dispatchedTopicId } : {}),
-              ...(dispatchResultCode !== undefined ? { dispatchResultCode } : {}),
-            });
-          }
         } else if (
           event.type === "message_update" &&
           event.assistantMessageEvent.type === "text_delta"
@@ -281,7 +263,7 @@ export function createDeskAgentRunner({
         JSON.stringify({
           type: "desk_turn",
           role: "secretary",
-          mode: liveModel ? "live" : "stub",
+          mode: "live",
           paidLlmCalls,
           blockedCount: blockedToolAttempts.length,
           systemPromptHash,
@@ -311,7 +293,7 @@ export function createDeskAgentRunner({
         env,
         capabilityRegistry,
         webProvider,
-        resolveOptionalLiveModel,
+        resolveLiveModel,
         getPaidLlmCallCount: () => paidLlmCalls,
       }),
   };

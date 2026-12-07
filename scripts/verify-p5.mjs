@@ -8,7 +8,14 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import {
+  extractLastUserText,
+  isSecretaryRequest,
+  sseText,
+  sseToolCalls,
+  startOpenAiFixture,
+} from "./verify/openai-fixture.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const results = [];
@@ -182,13 +189,190 @@ let runningMain;
 let runningSteer;
 let browser;
 let researchPageId = null;
+let fixtureMain;
+let fixtureSteer;
+let p5SavedPageId = "";
+let p5ProseBlockId = "";
 
 try {
-  runningMain = await startChild(dbMain, token, {
-    AI_MODE: "mock",
-    WORKER_STEP_DELAY_MS: "500",
-    DESK_MOCK_STREAM_MS: "80",
+  fixtureMain = await startOpenAiFixture(async ({ res, body }) => {
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const lastMsg = messages.at(-1);
+    const userStr = extractLastUserText(body);
+
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已派发后台 Worker 执行。", { delayMs: 20, chunkSize: 6 });
+      } else if (userStr.includes("<desk-updates")) {
+        if (userStr.includes("missing_page_artifact")) {
+          await sseText(res, "后台任务未落地活 Page，已拦截假绿灯完成状态，请重试或接管。");
+        } else {
+          await sseText(res, "后台任务已完成，活 Page 已更新。", { delayMs: 20, chunkSize: 6 });
+        }
+      } else if (userStr.includes("验证无写页拦截")) {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              brief: "整理面试复盘活页",
+              prompt: "请整理面试复盘活页（验证无写页拦截）",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      } else {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-research",
+              brief: "调研本地状态持久层选型",
+              prompt: "帮我调研本地状态持久层选型并生成个人项目调研活页",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      }
+      return;
+    }
+
+    // Worker turns
+    if (userStr.includes("验证无写页拦截")) {
+      await sseText(res, "已梳理面试复盘思路，暂未调用写页工具。");
+      return;
+    }
+
+    if (lastMsg?.role === "tool") {
+      const rawTool = Array.isArray(lastMsg.content)
+        ? lastMsg.content.map((p) => p.text ?? "").join("")
+        : String(lastMsg.content);
+      try {
+        const parsed = JSON.parse(rawTool);
+        if (parsed?.accepted && parsed?.pageId) {
+          p5SavedPageId = parsed.pageId;
+          p5ProseBlockId = parsed.blockIds?.[1] ?? parsed.blockIds?.[0] ?? "";
+        }
+      } catch {
+        // Ignore non-JSON tool payload.
+      }
+      if (rawTool.includes("memoryDoc")) {
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "write_page",
+              arguments: {
+                topicId: "topic-research",
+                change: {
+                  operation: "create",
+                  blocks: [
+                    "个人项目调研 · 持久层选型\nSQLite WAL 与边缘缓存一致性对比总结。",
+                    "核心结论：单机高并发读优先采用 SQLite WAL + 乐观锁。",
+                    "- [ ] 验证 SQLite WAL 写入并发表现",
+                  ],
+                },
+              },
+            },
+          ],
+          { delayMs: 350 },
+        );
+      } else {
+        await sseText(res, "已完成个人项目调研活页写入与更新。", { delayMs: 35, chunkSize: 6 });
+      }
+      return;
+    }
+
+    if (userStr.includes("补充本地 SQLite WAL 与边缘缓存一致性压测数字")) {
+      const blockMatch = userStr.match(/blockId="([^"]+)"/);
+      const targetBlockId = blockMatch?.[1] ?? p5ProseBlockId;
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-research",
+            pageId: p5SavedPageId,
+            change: {
+              operation: "replace_block",
+              expectedVersion: 1,
+              blockId: targetBlockId,
+              text: "已按批注补充：SQLite WAL 与边缘缓存一致性压测 QPS=12k，P99=4.2ms。",
+            },
+          },
+        },
+      ]);
+      return;
+    }
+
+    await sseToolCalls(
+      res,
+      [
+        {
+          name: "read_topic_memory",
+          arguments: { topicId: "topic-research" },
+        },
+      ],
+      { delayMs: 350 },
+    );
   });
+
+  fixtureSteer = await startOpenAiFixture(async ({ res, body }) => {
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const lastMsg = messages.at(-1);
+    const userStr = extractLastUserText(body);
+
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已派发持久化对比任务。");
+      } else if (userStr.includes("列出全部主题")) {
+        await sseText(res, "当前共有 2 个主题：个人项目调研、岗位面试准备。");
+      } else if (userStr.includes("<desk-updates")) {
+        await sseText(res, "后台本地持久化对比活页已完成，已同步至主时间线供你审阅。", {
+          delayMs: 120,
+          chunkSize: 4,
+        });
+      } else if (userStr.includes("中途插话补充")) {
+        await sseText(res, "收到中途插话补充，已把 SQLite WAL 写入并发纳入技术选型报告考量。");
+      } else if (userStr.includes("帮我整理本地持久化对比活页")) {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-research",
+              brief: "整理本地持久化对比活页",
+              prompt: "帮我整理本地持久化对比活页",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      } else {
+        await sseText(res, "已收到技术选型背景，正在梳理要点并等待补充细节。", {
+          delayMs: 120,
+          chunkSize: 4,
+        });
+      }
+      return;
+    }
+
+    if (lastMsg?.role === "tool") {
+      await sseText(res, "已完成持久化对比活页。");
+    } else {
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-research",
+            change: {
+              operation: "create",
+              blocks: ["本地持久化对比活页\nSQLite WAL 并发性能对比。", "- [ ] 核对并发写入表现"],
+            },
+          },
+        },
+      ]);
+    }
+  });
+
+  runningMain = await startChild(dbMain, token, fixtureMain.env);
 
   const sseMain = startSseCollector(runningMain.origin, token);
   await sseMain.ready;
@@ -278,11 +462,7 @@ try {
     2,
     "中场 steer 插话与回调不堵人（并发 sendMessage 0 409 + 抢占耗时 <500ms）",
     async () => {
-      runningSteer = await startChild(dbSteer, token, {
-        AI_MODE: "mock",
-        DESK_MOCK_STREAM_MS: "550",
-        WORKER_STEP_DELAY_MS: "0",
-      });
+      runningSteer = await startChild(dbSteer, token, fixtureSteer.env);
 
       const first = await apiJson(
         runningSteer.origin,
@@ -560,7 +740,7 @@ try {
           },
         };
 
-        const coord = new DeskCoordinator(ryowDb, fakeRunner, { AI_MODE: "mock" });
+        const coord = new DeskCoordinator(ryowDb, fakeRunner, TEST_LIVE_ENV);
         try {
           coord.store.transaction(() => {
             coord.store.ensureSystemBot({
@@ -614,7 +794,7 @@ try {
         ryowDb.close();
       }
 
-      // Part B: Verify MOCK_MISSING_PAGE fails physical artifact gate instead of faking green done.
+      // Part B: Verify missing page artifact fails physical gate instead of faking green done.
       const missingSend = await apiJson(
         runningMain.origin,
         token,
@@ -624,7 +804,7 @@ try {
           body: JSON.stringify({
             submissionId: randomUUID(),
             topicId: "topic-interview",
-            text: "请整理面试复盘活页，MOCK_MISSING_PAGE",
+            text: "请整理面试复盘活页（验证无写页拦截）",
           }),
         },
       );
@@ -663,16 +843,22 @@ try {
   );
 
   const turns = collectTurns(runningMain.stdout());
-  const totalPaidCalls = Math.max(0, ...turns.map((t) => t.paidLlmCalls ?? 0));
-  assert.equal(totalPaidCalls, 0, `verify-p5 must make 0 paid LLM calls, got ${totalPaidCalls}`);
+  assert(turns.length > 0, "verify-p5 must record live turn telemetry");
+  assert(
+    turns.every((t) => t.mode === "live"),
+    "verify-p5 turns must run in live mode",
+  );
+  assert(fixtureMain.getRequestCount() > 0, "verify-p5 must call local OpenAI SSE HTTP fixture");
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (runningSteer) await stopChild(runningSteer.child).catch(() => {});
   if (runningMain) await stopChild(runningMain.child).catch(() => {});
+  if (fixtureSteer) await fixtureSteer.close().catch(() => {});
+  if (fixtureMain) await fixtureMain.close().catch(() => {});
   await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 }
 
-console.log("\n=== P5 核心闭环极限重构体检单（AI_MODE=mock · 0 费用） ===");
+console.log("\n=== P5 核心闭环极限重构体检单（Live · Local OpenAI Fixture） ===");
 for (const r of results) {
   console.log(`${r.ok ? "🟢" : "🔴"} [${r.id}/4] ${r.name} — ${r.detail}`);
 }

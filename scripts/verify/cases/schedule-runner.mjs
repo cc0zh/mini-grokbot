@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createService } from "../../../dist/transport/service.js";
+import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const TOKEN = "schedule-runner-token";
 
@@ -27,7 +28,7 @@ export default async function verifyScheduleRunner() {
     dbPath,
     accessToken: TOKEN,
     env: {
-      AI_MODE: "mock",
+      ...TEST_LIVE_ENV,
       DESK_SCHEDULE_POLL_MS: "40",
       DESK_FOCUS_LEASE_MS: "220",
     },

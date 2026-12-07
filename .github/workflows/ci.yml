@@ -29,8 +29,6 @@ jobs:
       - run: pnpm build
       - run: pnpm run verify:p0
       - run: node scripts/verify-bot-team.mjs
-        env:
-          AI_MODE: mock
 
   desk-e2e:
     name: desk-e2e
@@ -48,8 +46,6 @@ jobs:
       - run: pnpm exec playwright-core install --with-deps chromium
       - run: pnpm build
       - name: Run Command Desk E2E suites (P1-P8)
-        env:
-          AI_MODE: mock
         run: |
           node scripts/verify-p1.mjs --screenshots "${{ runner.temp }}/p1"
           node scripts/verify-p2.mjs --screenshots "${{ runner.temp }}/p2"

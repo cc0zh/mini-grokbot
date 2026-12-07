@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const root = new URL("../../../", import.meta.url);
 
@@ -34,7 +35,7 @@ async function runChild(dbPath) {
     cwd: fileURLToPath(root),
     env: {
       ...process.env,
-      AI_MODE: "mock",
+      ...TEST_LIVE_ENV,
       CASE_DB_PATH: dbPath,
       CASE_ACCESS_TOKEN: "schema-version-fixture-credential",
     },

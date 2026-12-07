@@ -14,7 +14,6 @@ try {
   assert(cases.length > 0, "Add a verification case to scripts/verify/cases/");
   assert(values.case === undefined || cases.includes(values.case), `Unknown case: ${values.case}`);
 
-  process.env.AI_MODE = "mock";
   for (const name of values.case === undefined ? cases : [values.case]) {
     const module = await import(new URL(`${encodeURIComponent(name)}.mjs`, casesDir));
     assert.deepEqual(

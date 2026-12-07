@@ -518,6 +518,40 @@ function checkFloatingVoidCalls(relPath, sf) {
   return violations;
 }
 
+const BANNED_MOCK_IDENTIFIER_RE = /^(?:fauxProvider|fauxAssistantMessage|DESK_MOCK_.*)$/;
+
+function checkNoMockInSrc(relPath, sf) {
+  const violations = [];
+  if (/mock/i.test(relPath)) {
+    violations.push({
+      rule: "NO_MOCK_IN_SRC",
+      file: relPath,
+      line: 1,
+      message: `Mock/fake source files are forbidden inside src/: ${relPath}`,
+    });
+  }
+  const visit = (node) => {
+    if (ts.isIdentifier(node) && BANNED_MOCK_IDENTIFIER_RE.test(node.text)) {
+      violations.push({
+        rule: "NO_MOCK_IN_SRC",
+        file: relPath,
+        line: lineOf(sf, node.getStart(sf)),
+        message: `Forbidden mock/faux identifier \`${node.text}\` inside src/`,
+      });
+    } else if (ts.isStringLiteralLike(node) && node.text.trim().toLowerCase() === "mock") {
+      violations.push({
+        rule: "NO_MOCK_IN_SRC",
+        file: relPath,
+        line: lineOf(sf, node.getStart(sf)),
+        message: `Forbidden "mock" mode string literal inside src/`,
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
 export function auditFile(relPath, sourceText) {
   const kind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, kind);
@@ -526,6 +560,7 @@ export function auditFile(relPath, sourceText) {
     ...checkEncodedSqlWrites(relPath, sf),
     ...checkTimersUnref(relPath, sf),
     ...checkFloatingVoidCalls(relPath, sf),
+    ...checkNoMockInSrc(relPath, sf),
   ];
 }
 
@@ -582,6 +617,15 @@ function runSelfTests() {
         function scheduleWork() {
           setImmediate(() => void this.runWorkerInBackground("w1", "task"));
         }
+      `,
+    },
+    {
+      name: "NO_MOCK_IN_SRC catches fauxProvider and mock string literal inside src/",
+      file: "src/runtime/model-config.ts",
+      expectedRule: "NO_MOCK_IN_SRC",
+      code: `
+        const mode = env.AI_MODE ?? "mock";
+        const provider = fauxProvider();
       `,
     },
   ];
@@ -676,6 +720,6 @@ if (allViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `🟢 GREEN — V2 invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC)`,
+    `🟢 GREEN — V2 invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC)`,
   );
 }

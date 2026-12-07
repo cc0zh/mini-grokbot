@@ -7,7 +7,15 @@ const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const dbPath = resolve(rootDir, process.env.DB_PATH ?? "./mini-grokbot-demo.sqlite");
 const port = process.env.PORT ?? "3000";
 const accessToken = process.env.ACCESS_TOKEN ?? "demo-token";
-const aiMode = process.env.AI_MODE ?? "mock";
+const missingLiveVars = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"].filter(
+  (key) => !process.env[key]?.trim(),
+);
+if (missingLiveVars.length > 0 && !existsSync(resolve(rootDir, ".env"))) {
+  console.error(
+    `[dev:demo] Missing required live model config (${missingLiveVars.join(", ")}); copy .env.example to .env first.`,
+  );
+  process.exit(1);
+}
 
 if (
   !existsSync(resolve(rootDir, "dist/transport/server.js")) ||
@@ -120,11 +128,11 @@ try {
   db.close();
 }
 
-const child = spawn(process.execPath, ["dist/transport/server.js"], {
+const child = spawn(process.execPath, ["--env-file-if-exists=.env", "dist/transport/server.js"], {
   cwd: rootDir,
   env: {
     ...process.env,
-    AI_MODE: aiMode,
+    AI_MODE: "live",
     PORT: port,
     DB_PATH: dbPath,
     ACCESS_TOKEN: accessToken,

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const results = [];
@@ -91,7 +91,7 @@ let running;
 let browser;
 
 try {
-  running = await startChild(dbPath, token, { AI_MODE: "mock" });
+  running = await startChild(dbPath, token, TEST_LIVE_ENV);
   const executablePath = resolveChromiumExecutable();
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({
@@ -107,7 +107,10 @@ try {
 
   await runCheck(1, "只读模型运行态徽标", async () => {
     const badgeText = (await page.getByTestId("runtime-model-badge").textContent()) ?? "";
-    assert(/mock/i.test(badgeText), `expected mock in runtime badge, got: ${badgeText}`);
+    assert(
+      /live/i.test(badgeText) && badgeText.includes(TEST_LIVE_ENV.OPENAI_MODEL),
+      `expected LIVE & modelId in runtime badge, got: ${badgeText}`,
+    );
     return `runtime badge displayed "${badgeText.replace(/\s+/g, " ").trim()}"`;
   });
 

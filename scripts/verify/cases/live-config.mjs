@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startChild, stopChild } from "../server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "../server-process.mjs";
 
 export default async function verifyLiveConfig() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-live-config-"));
@@ -18,6 +18,8 @@ export default async function verifyLiveConfig() {
     OPENAI_MODEL: "fixture",
   };
   const cases = [
+    ["disabled mock mode", "AI_MODE", { ...valid, AI_MODE: "mock" }],
+    ["invalid AI_MODE value", "AI_MODE", { ...valid, AI_MODE: "invalid" }],
     ...Object.entries({ AI_API_KEY: key, AI_BASE_URL: root, AI_MODEL: "fixture" }).flatMap(
       ([legacy, value]) => {
         const field = `OPEN${legacy}`;
@@ -29,17 +31,10 @@ export default async function verifyLiveConfig() {
         ];
       },
     ),
-    ...["not-a-number", "0", "-1", "10.5", "", "9007199254740992"].flatMap((value) => [
-      [
-        `invalid live window: ${JSON.stringify(value)}`,
-        "OPENAI_CONTEXT_WINDOW",
-        { ...valid, OPENAI_CONTEXT_WINDOW: value },
-      ],
-      [
-        `invalid mock window: ${JSON.stringify(value)}`,
-        "OPENAI_CONTEXT_WINDOW",
-        { AI_MODE: "mock", OPENAI_CONTEXT_WINDOW: value },
-      ],
+    ...["not-a-number", "0", "-1", "10.5", "", "9007199254740992"].map((value) => [
+      `invalid live window: ${JSON.stringify(value)}`,
+      "OPENAI_CONTEXT_WINDOW",
+      { ...valid, OPENAI_CONTEXT_WINDOW: value },
     ]),
     ...[
       ["endpoint suffix", `${root}/chat/completions`],
@@ -51,8 +46,8 @@ export default async function verifyLiveConfig() {
     ].map(([label, url]) => [label, "OPENAI_BASE_URL", { ...valid, OPENAI_BASE_URL: url }]),
   ];
   try {
-    const mock = await startChild(dbPath, token, { AI_MODE: "mock" });
-    await stopChild(mock.child);
+    const liveOk = await startChild(dbPath, token, TEST_LIVE_ENV);
+    await stopChild(liveOk.child);
 
     const failures = [];
     for (const [label, field, env] of cases) {
@@ -73,7 +68,7 @@ export default async function verifyLiveConfig() {
     }
     assert.equal(failures.length, 0, failures.join("; "));
     console.log(
-      `live-config: mock ready without live settings; ${cases.length} invalid configurations rejected before ready`,
+      `live-config: valid live config ready; mock mode and ${cases.length - 1} invalid configurations rejected before ready`,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

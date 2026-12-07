@@ -9,6 +9,14 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import {
+  extractLastUserText,
+  extractTopicWorkerId,
+  isSecretaryRequest,
+  sseText,
+  sseToolCalls,
+  startOpenAiFixture,
+} from "./verify/openai-fixture.mjs";
 import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -57,14 +65,14 @@ async function snap(page, fileName) {
 
 // Check 5 first: ensure fresh typecheck + build + arch:check + lint pass before booting real server.
 let buildAndStaticOk = false;
-await runCheck(5, "构建与 0 成本门禁（typecheck + build + paidLlmCalls === 0）", async () => {
+await runCheck(5, "构建与零外网本地回路门禁（typecheck + build + local OpenAI HTTP）", async () => {
   runNode(["node_modules/typescript/bin/tsc", "--noEmit"], "tsc --noEmit");
   runNode(["node_modules/typescript/bin/tsc"], "tsc");
   runNode(["node_modules/vite/bin/vite.js", "build"], "vite build");
   runNode(["scripts/arch-check.mjs"], "arch:check");
   runNode(["node_modules/@biomejs/biome/bin/biome", "check", "."], "biome check");
   buildAndStaticOk = true;
-  return "typecheck/build/arch:check/lint exit=0 (runtime paidLlmCalls check runs after E2E)";
+  return "typecheck/build/arch:check/lint exit=0 (runtime live loopback check runs after E2E)";
 });
 
 if (!buildAndStaticOk) {
@@ -112,14 +120,145 @@ const token = `p1-token-${randomUUID().slice(0, 8)}`;
 
 let running;
 let browser;
+let fixture;
 let createdInterviewPageId = null;
 let interviewWorkerId = null;
 
 try {
-  running = await startChild(dbPath, token, {
-    AI_MODE: "mock",
-    WORKER_STEP_DELAY_MS: "220",
+  let savedPageId = "";
+  let savedVersion = 0;
+  let savedLastBlockId = "";
+
+  fixture = await startOpenAiFixture(async ({ res, body }) => {
+    const messages = body.messages ?? [];
+    const lastMsg = messages.at(-1);
+    const userStr = extractLastUserText(body);
+
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已完成请求处理。");
+      } else if (userStr.includes("<desk-updates")) {
+        await sseText(res, "已汇总 Worker 执行结果，可打开活 Page 查看详情。");
+      } else if (userStr.includes("别派 Worker")) {
+        await sseToolCalls(res, [
+          { name: "web_search", arguments: { query: "test" } },
+          {
+            name: "write_page",
+            arguments: { change: { operation: "create", blocks: ["forbidden"] } },
+          },
+        ]);
+      } else if (userStr.includes("继续帮我追加一版系统设计题库")) {
+        await sseText(res, "当前该主题 Worker 处于人工接管状态，已强制退避并暂停自动派发。");
+      } else if (userStr.includes("已交回")) {
+        const interviewWorkerIdFromSit = extractTopicWorkerId(body, "topic-interview");
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              ...(interviewWorkerIdFromSit ? { workerSessionId: interviewWorkerIdFromSit } : {}),
+              brief: "整理第二轮追问要点",
+              prompt: "围绕主题「岗位面试准备」整理第二轮系统设计追问要点并更新活 Page",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      } else {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              brief: "整理系统设计高频考点",
+              prompt: "围绕主题「岗位面试准备」整理后端系统设计面试高频考点并写活 Page",
+              requiresApproval: true,
+            },
+          },
+        ]);
+      }
+      return;
+    }
+
+    // Worker turns
+    if (lastMsg?.role === "tool") {
+      const toolTexts = messages
+        .filter((m) => m.role === "tool")
+        .map((m) =>
+          Array.isArray(m.content)
+            ? m.content.map((p) => p.text ?? "").join("")
+            : String(m.content),
+        );
+      for (const raw of toolTexts) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed?.accepted && parsed?.pageId) {
+            savedPageId = parsed.pageId;
+            savedVersion = parsed.version ?? 1;
+            savedLastBlockId = parsed.blockIds?.at(-1) ?? "";
+          }
+        } catch {
+          // Ignore non-JSON tool result.
+        }
+      }
+      const justReadMemory = Array.isArray(lastMsg.content)
+        ? lastMsg.content.some((p) => (p.text ?? "").includes("memoryDoc"))
+        : String(lastMsg.content).includes("memoryDoc");
+      if (justReadMemory) {
+        await sseToolCalls(res, [
+          {
+            name: "write_page",
+            arguments: {
+              topicId: "topic-interview",
+              change: {
+                operation: "create",
+                blocks: [
+                  "岗位面试准备 · 核心结论\n覆盖限流熔断与幂等状态机要点。",
+                  "- [ ] 高并发限流与熔断策略",
+                  "- [ ] ToolGate 越权拦截边界",
+                ],
+              },
+            },
+          },
+        ]);
+      } else {
+        await sseText(res, "已完成主题活 Page 编写。");
+      }
+      return;
+    }
+
+    if (userStr.includes("我自己来补充")) {
+      await sseText(res, "收到，我先暂停自动总结，由您直接补充分布式事务案例。");
+      return;
+    }
+
+    if (savedPageId) {
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-interview",
+            pageId: savedPageId,
+            change: {
+              operation: "insert_block",
+              expectedVersion: savedVersion,
+              afterBlockId: savedLastBlockId,
+              text: "第二轮系统设计追问要点已补充更新。",
+            },
+          },
+        },
+      ]);
+      return;
+    }
+
+    await sseToolCalls(res, [
+      {
+        name: "read_topic_memory",
+        arguments: { topicId: "topic-interview" },
+      },
+    ]);
   });
+
+  running = await startChild(dbPath, token, fixture.env);
   const executablePath = resolveChromiumExecutable();
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -406,7 +545,7 @@ try {
     return "human_taken_over forced secretary backoff -> handBack restored idle -> direct re-dispatch succeeded";
   });
 
-  // Final verification on Check 5: zero paid LLM calls throughout entire E2E server execution.
+  // Final verification on Check 5: all turns ran through local live HTTP fixture (0 external calls).
   const logs = running.stdout();
   const deskTurns = logs
     .split(/\r?\n/)
@@ -414,15 +553,17 @@ try {
     .map((line) => JSON.parse(line));
   assert(deskTurns.length >= 4, `expected >= 4 real desk_turn logs, got ${deskTurns.length}`);
   for (const turn of deskTurns) {
-    assert.equal(turn.mode, "stub", "desk turn must run in zero-cost stub mode");
-    assert.equal(turn.paidLlmCalls, 0, "paidLlmCalls must strictly equal 0");
+    assert.equal(turn.mode, "live", "desk turn must run exclusively in live mode");
+    assert(turn.paidLlmCalls > 0, "live desk turns must hit local HTTP fixture");
   }
+  assert(fixture.getRequestCount() >= 4, "loopback OpenAI fixture must serve real HTTP requests");
   console.log(
-    `PASS [5/5-RUNTIME] 0 付费 LLM 门禁核验通过（${deskTurns.length} 次真实 desk_turn，paidLlmCalls=0）`,
+    `PASS [5/5-RUNTIME] 本地 Live HTTP 协议门禁核验通过（${deskTurns.length} 次 live desk_turn，loopbackReqs=${fixture.getRequestCount()}）`,
   );
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (running) await stopChild(running.child).catch(() => {});
+  if (fixture) await fixture.close().catch(() => {});
   await rm(tempDir, { recursive: true, force: true });
 }
 
