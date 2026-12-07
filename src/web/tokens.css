@@ -1,221 +1,195 @@
-/* Physical Surface, Lighting & Depth System (OKLCH Perceptually Uniform Palette).
-   - Zero disco gradients; single unified neutral temperature per mode.
-   - Light mode: 4-layer Color-Matched Layered Shadows from a single global light source.
-   - Dark mode: 4-tier Tonal Surface Elevation + subtle top specular rim. */
+/* Kettu-Calibrated Physical Surface, Lighting & Depth System.
+   - Grounded in live measurements from app.kettu.sh & www.kettu.sh via extract-taste.
+   - Light mode: pure #f8f8f8 shell, #ffffff floating panes, #383838/#5c5c5c ink,
+     0.5px navy hairlines (#141a33) + negative-spread ambient shadows + inset 0 1px 0 #fff.
+   - Dark mode: #0e0e10 shell, #141316 floating panes, #1b1a1d cards + top specular rim. */
 
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* 4-Tier Perceptual Surface Elevation Ladder (Studio Carbon) */
-  --shell: oklch(0.138 0.004 260);
-  --surface-0: oklch(0.178 0.005 260);
-  --surface-1: oklch(0.212 0.006 260);
-  --surface-2: oklch(0.246 0.006 260);
-  --surface-3: oklch(0.285 0.007 260);
+  /* 4-Tier Surface Elevation Ladder (Measured Kettu Dark) */
+  --shell: #0e0e10;
+  --surface-0: #141316;
+  --surface-1: #1b1a1d;
+  --surface-2: #232226;
+  --surface-3: #2a292e;
 
   --background: var(--surface-0);
   --sidebar: var(--shell);
   --dialog: var(--surface-2);
   --card: var(--surface-1);
-  --card-foreground: oklch(0.955 0.003 260);
+  --card-foreground: #ededef;
   --popover: var(--surface-2);
-  --popover-foreground: oklch(0.955 0.003 260);
+  --popover-foreground: #ededef;
 
   --vibrancy-sidebar: var(--shell);
-  --vibrancy-bar: oklch(0.178 0.005 260 / 78%);
-  --vibrancy-sheet: oklch(0.215 0.006 260 / 92%);
-  --glass-fill: oklch(0.22 0.006 260 / 78%);
-  --glass-stroke: oklch(1 0 0 / 8%);
+  --vibrancy-bar: rgba(20, 19, 22, 0.8);
+  --vibrancy-sheet: rgba(27, 26, 29, 0.94);
+  --glass-fill: rgba(27, 26, 29, 0.82);
+  --glass-stroke: rgba(255, 255, 255, 0.075);
 
-  /* Dark Mode Depth: Tonal Elevation + Top Specular Rim + Consistent Global Light Source */
-  --specular-top: inset 0 1px 0 oklch(1 0 0 / 8%);
+  /* Dark Mode Depth: Tonal Elevation + Top Specular Rim + Negative-Spread Ambient Shadow */
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.065);
   --shadow-pane:
-    var(--specular-top),
-    0 0 0 0.5px oklch(1 0 0 / 8.5%),
-    0.5px 1px 1px oklch(0.05 0.005 260 / 28%),
-    1px 2px 3px oklch(0.05 0.005 260 / 24%),
-    2px 5px 10px oklch(0.05 0.005 260 / 22%),
-    4px 10px 22px oklch(0.05 0.005 260 / 20%);
+    var(--specular-top), 0 0 0 0.5px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.28),
+    0 10px 28px -18px rgba(0, 0, 0, 0.55);
   --shadow-control:
-    var(--specular-top), 0 0 0 0.5px oklch(1 0 0 / 9%), 0.5px 1px 1.5px oklch(0.05 0.005 260 / 32%);
+    var(--specular-top), 0 0 0 0.5px rgba(255, 255, 255, 0.085), 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-composer:
-    var(--specular-top),
-    0 0 0 0.5px oklch(1 0 0 / 10%),
-    0.5px 1px 2px oklch(0.05 0.005 260 / 24%),
-    1px 3px 6px oklch(0.05 0.005 260 / 20%),
-    2px 6px 14px oklch(0.05 0.005 260 / 18%);
+    var(--specular-top), 0 0 0 0.5px rgba(255, 255, 255, 0.095), 0 1px 2px rgba(0, 0, 0, 0.28),
+    0 10px 28px -18px rgba(0, 0, 0, 0.52);
   --shadow-popover:
-    var(--specular-top),
-    0 0 0 0.5px oklch(1 0 0 / 11%),
-    1px 2px 4px oklch(0.04 0.005 260 / 30%),
-    3px 6px 12px oklch(0.04 0.005 260 / 28%),
-    6px 14px 28px oklch(0.04 0.005 260 / 32%);
+    var(--specular-top), 0 0 0 0.5px rgba(255, 255, 255, 0.11),
+    0 14px 36px -14px rgba(0, 0, 0, 0.65);
   --shadow-sheet:
-    var(--specular-top),
-    0 0 0 0.5px oklch(1 0 0 / 12%),
-    2px 4px 8px oklch(0.03 0.005 260 / 32%),
-    6px 12px 24px oklch(0.03 0.005 260 / 34%),
-    12px 24px 52px oklch(0.03 0.005 260 / 42%);
+    var(--specular-top), 0 0 0 0.5px rgba(255, 255, 255, 0.12),
+    0 18px 36px -20px rgba(0, 0, 0, 0.6), 0 40px 80px -38px rgba(0, 0, 0, 0.78);
 
   /* Ink Hierarchy */
-  --foreground: oklch(0.955 0.003 260);
+  --foreground: #ececef;
   --muted: var(--surface-1);
-  --muted-foreground: oklch(0.73 0.005 260);
-  --faint-foreground: oklch(0.575 0.005 260);
+  --muted-foreground: #9d9ca2;
+  --faint-foreground: #717076;
 
   /* Interactive Fills */
-  --surface-subtle: oklch(1 0 0 / 4.5%);
-  --surface-hover: oklch(1 0 0 / 7.5%);
-  --surface-active: oklch(1 0 0 / 11%);
-  --secondary: oklch(1 0 0 / 6%);
+  --surface-subtle: rgba(255, 255, 255, 0.04);
+  --surface-hover: rgba(255, 255, 255, 0.07);
+  --surface-active: rgba(255, 255, 255, 0.105);
+  --secondary: rgba(255, 255, 255, 0.055);
   --secondary-foreground: var(--foreground);
-  --accent: oklch(1 0 0 / 8%);
+  --accent: rgba(255, 255, 255, 0.08);
   --accent-foreground: var(--foreground);
 
   /* Neutral Carbon User Prompt */
   --chat-user: var(--surface-2);
   --chat-user-foreground: var(--foreground);
 
-  /* Semantic Accents */
-  --primary: oklch(0.655 0.19 256);
-  --primary-hover: oklch(0.71 0.18 256);
-  --primary-foreground: oklch(0.99 0 0);
-  --primary-disabled: oklch(1 0 0 / 10%);
-  --folder-blue: oklch(0.74 0.145 232);
-  --attention-dot: oklch(0.71 0.185 48);
+  /* Semantic Accents (Kettu-Calibrated) */
+  --primary: #4b8df8;
+  --primary-hover: #639cf9;
+  --primary-foreground: #ffffff;
+  --primary-disabled: rgba(255, 255, 255, 0.09);
+  --folder-blue: #4bb2e8;
+  --attention-dot: #f2581b;
 
-  --link: oklch(0.73 0.175 256);
-  --ring: oklch(0.67 0.185 256);
-  --success: oklch(0.735 0.17 148);
-  --warning: oklch(0.78 0.165 68);
-  --destructive: oklch(0.68 0.21 24);
-  --destructive-fill: oklch(0.56 0.22 25);
-  --destructive-foreground: oklch(0.99 0 0);
+  --link: #68a0fa;
+  --ring: #4b8df8;
+  --success: #2cc27a;
+  --warning: #e0a526;
+  --destructive: #e85850;
+  --destructive-fill: #d8423b;
+  --destructive-foreground: #ffffff;
   --status-working: var(--primary);
   --unread: var(--attention-dot);
   --working-dot: var(--success);
 
-  --border: oklch(1 0 0 / 7.5%);
-  --border-strong: oklch(1 0 0 / 12.5%);
-  --input: oklch(1 0 0 / 11%);
-  --overlay: oklch(0.05 0.005 260 / 58%);
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --input: rgba(255, 255, 255, 0.105);
+  --overlay: rgba(5, 5, 8, 0.62);
 
-  --sidebar-foreground: oklch(0.9 0.004 260);
+  --sidebar-foreground: #d8d7dc;
   --sidebar-border: transparent;
-  --sidebar-accent: oklch(1 0 0 / 7%);
+  --sidebar-accent: rgba(255, 255, 255, 0.065);
   --sidebar-accent-foreground: var(--foreground);
 
-  --scrollbar: oklch(1 0 0 / 15%);
-  --scrollbar-hover: oklch(1 0 0 / 30%);
+  --scrollbar: rgba(255, 255, 255, 0.14);
+  --scrollbar-hover: rgba(255, 255, 255, 0.28);
 
-  --radius: 0.75rem;
-  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+  --radius: 0.375rem;
+  --scroll-fade-size: 28px;
+  --ease-apple: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 [data-theme="light"] {
   color-scheme: light;
 
-  /* 4-Tier Perceptual Surface Elevation Ladder (Warm Studio Stone + Paper) */
-  --shell: oklch(0.952 0.005 250);
-  --surface-0: oklch(0.999 0.001 250);
-  --surface-1: oklch(0.976 0.004 250);
-  --surface-2: oklch(0.954 0.005 250);
-  --surface-3: oklch(1 0 0);
+  /* 4-Tier Surface Elevation Ladder (Measured Kettu Light: #f8f8f8 shell + #ffffff panes) */
+  --shell: #f8f8f8;
+  --surface-0: #ffffff;
+  --surface-1: #f6f8fc;
+  --surface-2: #f1f2f4;
+  --surface-3: #ffffff;
 
   --background: var(--surface-0);
   --sidebar: var(--shell);
   --dialog: var(--surface-3);
   --card: var(--surface-1);
-  --card-foreground: oklch(0.21 0.008 250);
+  --card-foreground: #383838;
   --popover: var(--surface-3);
-  --popover-foreground: oklch(0.21 0.008 250);
+  --popover-foreground: #383838;
 
   --vibrancy-sidebar: var(--shell);
-  --vibrancy-bar: oklch(0.999 0.001 250 / 82%);
-  --vibrancy-sheet: oklch(0.999 0.001 250 / 94%);
-  --glass-fill: oklch(1 0 0 / 84%);
-  --glass-stroke: oklch(0.32 0.02 250 / 7%);
+  --vibrancy-bar: rgba(255, 255, 255, 0.84);
+  --vibrancy-sheet: rgba(255, 255, 255, 0.94);
+  --glass-fill: rgba(255, 255, 255, 0.84);
+  --glass-stroke: rgba(20, 26, 51, 0.08);
 
-  /* Light Mode Depth: Color-Matched Layered Shadows (zero muddy gray/black!)
-     Consistent global light source: y = 2x geometric progression */
-  --specular-top: inset 0 1px 0 oklch(1 0 0 / 92%);
+  /* Light Mode Depth: Kettu 0.5px Navy Hairline + Negative-Spread Ambient Shadows + Top Specular */
+  --specular-top: inset 0 1px 0 #ffffff;
   --shadow-pane:
-    var(--specular-top),
-    0 0 0 0.5px oklch(0.34 0.02 250 / 7.5%),
-    0.5px 1px 1px oklch(0.34 0.028 250 / 3.5%),
-    1px 2px 2.5px oklch(0.34 0.028 250 / 3%),
-    2px 4px 6px oklch(0.34 0.028 250 / 2.8%),
-    4px 8px 16px oklch(0.34 0.028 250 / 2.5%);
+    var(--specular-top), 0 0 0 0.5px rgba(20, 26, 51, 0.085), 0 1px 2px rgba(20, 26, 51, 0.04),
+    0 10px 28px -20px rgba(20, 26, 51, 0.22);
   --shadow-control:
-    var(--specular-top), 0 0 0 0.5px oklch(0.34 0.02 250 / 8%),
-    0.5px 1px 1.5px oklch(0.34 0.028 250 / 5%);
+    var(--specular-top), 0 0 0 0.5px rgba(20, 26, 51, 0.085), 0 1px 2px rgba(20, 26, 51, 0.06);
   --shadow-composer:
-    var(--specular-top),
-    0 0 0 0.5px oklch(0.34 0.02 250 / 9%),
-    0.5px 1px 1.5px oklch(0.34 0.028 250 / 3.5%),
-    1px 2.5px 5px oklch(0.34 0.028 250 / 3%),
-    2.5px 6px 14px oklch(0.34 0.028 250 / 2.8%);
+    var(--specular-top), 0 0 0 0.5px rgba(20, 26, 51, 0.1), 0 1px 2px rgba(20, 26, 51, 0.05),
+    0 10px 28px -20px rgba(20, 26, 51, 0.2);
   --shadow-popover:
-    var(--specular-top),
-    0 0 0 0.5px oklch(0.34 0.02 250 / 9%),
-    1px 2px 4px oklch(0.34 0.028 250 / 6%),
-    2.5px 6px 12px oklch(0.34 0.028 250 / 6%),
-    5px 12px 28px oklch(0.34 0.028 250 / 7%);
+    var(--specular-top), 0 0 0 0.5px rgba(20, 26, 51, 0.1), 0 14px 36px -14px rgba(20, 26, 51, 0.24);
   --shadow-sheet:
-    var(--specular-top),
-    0 0 0 0.5px oklch(0.34 0.02 250 / 9%),
-    1.5px 3px 6px oklch(0.34 0.028 250 / 6%),
-    4px 9px 18px oklch(0.34 0.028 250 / 7%),
-    10px 22px 48px oklch(0.34 0.028 250 / 10%);
+    var(--specular-top), 0 0 0 0.5px rgba(20, 26, 51, 0.11),
+    0 18px 36px -20px rgba(20, 26, 51, 0.2), 0 40px 80px -38px rgba(20, 26, 51, 0.44);
 
-  /* Ink Hierarchy */
-  --foreground: oklch(0.21 0.008 250);
+  /* Ink Hierarchy (Measured Kettu App: #383838 / #5c5c5c / #8e8e8e) */
+  --foreground: #383838;
   --muted: var(--surface-2);
-  --muted-foreground: oklch(0.47 0.01 250);
-  --faint-foreground: oklch(0.585 0.008 250);
+  --muted-foreground: #5c5c5c;
+  --faint-foreground: #8e8e8e;
 
   /* Interactive Fills */
-  --surface-subtle: oklch(0.32 0.015 250 / 3.2%);
-  --surface-hover: oklch(0.32 0.015 250 / 5.5%);
-  --surface-active: oklch(0.32 0.015 250 / 8.5%);
-  --secondary: oklch(0.32 0.015 250 / 4.5%);
+  --surface-subtle: rgba(20, 26, 51, 0.032);
+  --surface-hover: rgba(20, 26, 51, 0.055);
+  --surface-active: rgba(20, 26, 51, 0.085);
+  --secondary: rgba(20, 26, 51, 0.045);
   --secondary-foreground: var(--foreground);
-  --accent: oklch(0.32 0.015 250 / 6%);
+  --accent: rgba(20, 26, 51, 0.06);
   --accent-foreground: var(--foreground);
 
   /* Soft Stone User Prompt */
   --chat-user: var(--surface-2);
   --chat-user-foreground: var(--foreground);
 
-  --primary: oklch(0.56 0.21 257);
-  --primary-hover: oklch(0.51 0.21 257);
-  --primary-foreground: oklch(0.99 0 0);
-  --primary-disabled: oklch(0.32 0.015 250 / 8%);
-  --folder-blue: oklch(0.67 0.155 234);
-  --attention-dot: oklch(0.67 0.19 46);
+  /* Semantic Accents (Measured Kettu App + Site) */
+  --primary: #0a59cc;
+  --primary-hover: #084ab0;
+  --primary-foreground: #ffffff;
+  --primary-disabled: rgba(20, 26, 51, 0.08);
+  --folder-blue: #85cef5;
+  --attention-dot: #f2581b;
 
-  --link: oklch(0.51 0.2 257);
-  --ring: oklch(0.56 0.21 257);
-  --success: oklch(0.52 0.16 149);
-  --warning: oklch(0.6 0.17 54);
-  --destructive: oklch(0.545 0.215 25);
-  --destructive-fill: oklch(0.57 0.22 25);
-  --destructive-foreground: oklch(0.99 0 0);
+  --link: #0a59cc;
+  --ring: #2f6fe4;
+  --success: #1f9d63;
+  --warning: #c98a14;
+  --destructive: #d8423b;
+  --destructive-fill: #d8423b;
+  --destructive-foreground: #ffffff;
   --status-working: var(--primary);
   --unread: var(--attention-dot);
   --working-dot: var(--success);
 
-  --border: oklch(0.34 0.018 250 / 7.5%);
-  --border-strong: oklch(0.34 0.018 250 / 12%);
-  --input: oklch(0.34 0.018 250 / 11%);
-  --overlay: oklch(0.2 0.015 250 / 24%);
+  --border: rgba(20, 26, 51, 0.08);
+  --border-strong: rgba(20, 26, 51, 0.13);
+  --input: rgba(20, 26, 51, 0.11);
+  --overlay: rgba(20, 26, 51, 0.22);
 
-  --sidebar-foreground: oklch(0.26 0.008 250);
+  --sidebar-foreground: #383838;
   --sidebar-border: transparent;
-  --sidebar-accent: oklch(0.32 0.015 250 / 5.5%);
+  --sidebar-accent: rgba(20, 26, 51, 0.05);
   --sidebar-accent-foreground: var(--foreground);
 
-  --scrollbar: oklch(0.34 0.015 250 / 16%);
-  --scrollbar-hover: oklch(0.34 0.015 250 / 30%);
+  --scrollbar: rgba(20, 26, 51, 0.15);
+  --scrollbar-hover: rgba(20, 26, 51, 0.28);
 }

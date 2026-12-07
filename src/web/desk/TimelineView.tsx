@@ -108,7 +108,7 @@ export function TimelineView({
   return (
     <div
       data-testid={isSecretaryView ? "secretary-timeline" : "worker-timeline"}
-      className="apple-scroll flex-1 px-4 py-6 sm:px-6"
+      className="apple-scroll kettu-scroll-fade flex-1 px-4 py-6 sm:px-6"
     >
       <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-4">
         <AnimatePresence initial={false}>

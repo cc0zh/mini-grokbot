@@ -76,6 +76,7 @@
 
   html {
     font-family: var(--font-sans);
+    font-feature-settings: "cv11";
     font-kerning: normal;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
@@ -190,14 +191,32 @@
   box-shadow: var(--shadow-popover);
 }
 
-/* Subtle tactile press feedback */
+/* Subtle tactile press feedback (Kettu 150ms cubic-bezier(0.2, 0.8, 0.2, 1)) */
 .apple-press {
   transition:
-    transform 130ms var(--ease-apple),
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    opacity 140ms ease;
+    transform 150ms var(--ease-apple),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    opacity 150ms ease;
+}
+
+/* Kettu 28px soft edge scroll fade */
+.kettu-scroll-fade {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black var(--scroll-fade-size, 28px),
+    black calc(100% - var(--scroll-fade-size, 28px)),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black var(--scroll-fade-size, 28px),
+    black calc(100% - var(--scroll-fade-size, 28px)),
+    transparent 100%
+  );
 }
 
 .apple-press:active:not(:disabled) {

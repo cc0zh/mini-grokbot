@@ -72,8 +72,8 @@ export function SidebarNav({
       aria-label="指挥台导航"
       className={`apple-vibrancy-sidebar apple-spring-width flex shrink-0 flex-col text-sidebar-foreground select-none ${widthClass}`}
     >
-      {/* Top Toolbar */}
-      <div className="flex h-12 shrink-0 items-center justify-between px-3">
+      {/* Top Toolbar (40px aligned with pane titlebars) */}
+      <div className="flex h-10 shrink-0 items-center justify-between px-3">
         {!compact ? (
           <div className="flex min-w-0 items-center gap-2">
             <span className="grid size-6 shrink-0 place-items-center rounded-[7px] bg-primary text-primary-foreground shadow-sm">

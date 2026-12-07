@@ -140,8 +140,8 @@ export function CommandDeskApp({
               data-testid="desk-center"
               className="surface-pane flex min-w-[20rem] flex-1 flex-col overflow-hidden rounded-2xl"
             >
-              {/* Apple Translucent Titlebar */}
-              <header className="flex h-11 shrink-0 items-center justify-between gap-3 px-4 sm:px-6">
+              {/* Kettu 40px Titlebar */}
+              <header className="flex h-10 shrink-0 items-center justify-between gap-3 px-4 sm:px-5">
                 <div className="flex min-w-0 items-center gap-2.5">
                   {!isSecretaryView ? (
                     <button
