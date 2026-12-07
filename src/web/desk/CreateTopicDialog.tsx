@@ -1,148 +1,194 @@
-import { X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { type CapabilityPackId, V1_CAPABILITY_PACK_IDS } from "../../contracts/index.js";
+import { Checkbox } from "@base-ui/react/checkbox";
+import { Check, X } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { useState } from "react";
+import type { CapabilityPackId } from "../../contracts/index.js";
 import { CAPABILITY_LABELS } from "./meta.js";
+
+const ALL_PACKS: CapabilityPackId[] = ["topic_memory", "web_search_fetch", "topic_page_rw"];
 
 export function CreateTopicDialog({
   open,
   onClose,
-  onCreate,
+  onSubmit,
 }: {
   open: boolean;
   onClose: () => void;
-  onCreate: (input: {
+  onSubmit: (payload: {
     title: string;
     memoryDoc: string;
-    capabilityPackIds: CapabilityPackId[];
+    capabilityPacks: CapabilityPackId[];
   }) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
   const [memoryDoc, setMemoryDoc] = useState("");
-  const [packs, setPacks] = useState<CapabilityPackId[]>([...V1_CAPABILITY_PACK_IDS]);
-  const [busy, setBusy] = useState(false);
+  const [packs, setPacks] = useState<CapabilityPackId[]>(ALL_PACKS);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const ref = useRef<HTMLDialogElement>(null);
 
-  useEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
-  }, [open]);
+  const togglePack = (pack: CapabilityPackId) => {
+    setPacks((prev) => (prev.includes(pack) ? prev.filter((p) => p !== pack) : [...prev, pack]));
+  };
 
-  if (!open) return null;
+  const handleConfirm = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = title.trim();
+    if (!trimmed || submitting) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      await onSubmit({
+        title: trimmed,
+        memoryDoc: memoryDoc.trim(),
+        capabilityPacks: packs,
+      });
+      setTitle("");
+      setMemoryDoc("");
+      setPacks(ALL_PACKS);
+      onClose();
+    } catch {
+      setError("创建主题失败，请稍后重试。");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
-    <dialog
-      ref={ref}
-      aria-label="新建长期主题"
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy) onClose();
-      }}
-      className="m-auto w-full max-w-md rounded-2xl border border-border bg-card p-5 text-foreground backdrop:bg-overlay"
-    >
-      <form
-        className="grid gap-4"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (!title.trim() || busy) return;
-          setBusy(true);
-          setError("");
-          try {
-            await onCreate({
-              title: title.trim(),
-              memoryDoc: memoryDoc.trim(),
-              capabilityPackIds: packs,
-            });
-            setTitle("");
-            setMemoryDoc("");
-            setPacks([...V1_CAPABILITY_PACK_IDS]);
-            onClose();
-          } catch (err) {
-            setError(err instanceof Error ? err.message : "创建主题失败");
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <div className="flex items-center justify-between">
-          <h2 className="text-heading3 font-semibold">新建长期主题</h2>
-          <button
-            type="button"
-            aria-label="关闭弹窗"
-            onClick={onClose}
-            className="grid size-8 place-items-center rounded-full hover:bg-accent"
+    <AnimatePresence>
+      {open ? (
+        <motion.div
+          key="create-topic-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="新建长期主题"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.14 }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onClose();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") onClose();
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4"
+        >
+          <motion.form
+            initial={{ opacity: 0, scale: 0.96, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.97, y: 4 }}
+            transition={{ type: "spring", stiffness: 500, damping: 36, mass: 0.7 }}
+            onSubmit={handleConfirm}
+            className="apple-vibrancy-sheet w-full max-w-[27rem] rounded-2xl p-6"
           >
-            <X size={16} />
-          </button>
-        </div>
-        <label className="grid gap-1.5 text-body-sm font-medium">
-          主题名称
-          <input
-            data-testid="new-topic-title-input"
-            required
-            value={title}
-            onChange={(e) => setTitle(e.currentTarget.value)}
-            placeholder="例如：Q2 架构重构 / 英文论文精读"
-            className="rounded-lg border border-input bg-background px-3 py-2 text-body font-normal"
-          />
-        </label>
-        <label className="grid gap-1.5 text-body-sm font-medium">
-          主题背景资料（仅本主题 Worker 可见）
-          <textarea
-            data-testid="new-topic-memory-input"
-            rows={3}
-            value={memoryDoc}
-            onChange={(e) => setMemoryDoc(e.currentTarget.value)}
-            placeholder="补充长期目标、约束、关键上下文…"
-            className="rounded-lg border border-input bg-background px-3 py-2 text-body font-normal"
-          />
-        </label>
-        <fieldset className="grid gap-2">
-          <legend className="text-body-sm font-medium">挂载 V1 能力包</legend>
-          {V1_CAPABILITY_PACK_IDS.map((packId) => {
-            const checked = packs.includes(packId);
-            return (
-              <label
-                key={packId}
-                className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border px-3 py-2 text-body-sm hover:bg-accent"
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-title font-semibold tracking-[-0.015em] text-foreground">
+                新建长期主题
+              </h2>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={onClose}
+                className="apple-press grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground"
               >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label
+                  htmlFor="new-topic-title"
+                  className="block text-caption font-medium text-muted-foreground"
+                >
+                  主题名称
+                </label>
                 <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() =>
-                    setPacks(checked ? packs.filter((id) => id !== packId) : [...packs, packId])
-                  }
+                  id="new-topic-title"
+                  data-testid="new-topic-title-input"
+                  type="text"
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="例如：Q4 架构重构调研"
+                  className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
                 />
-                <span>{CAPABILITY_LABELS[packId]}</span>
-              </label>
-            );
-          })}
-        </fieldset>
-        {error ? (
-          <p role="alert" className="text-body-sm text-destructive">
-            {error}
-          </p>
-        ) : null}
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-input px-4 py-2 text-body-sm hover:bg-accent"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            data-testid="confirm-create-topic-btn"
-            disabled={!title.trim() || busy}
-            className="rounded-full bg-primary px-4 py-2 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:bg-primary-disabled disabled:text-muted-foreground"
-          >
-            {busy ? "创建中…" : "创建主题"}
-          </button>
-        </div>
-      </form>
-    </dialog>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="new-topic-memory"
+                  className="block text-caption font-medium text-muted-foreground"
+                >
+                  主题背景资料与约束（可选）
+                </label>
+                <textarea
+                  id="new-topic-memory"
+                  data-testid="new-topic-memory-input"
+                  rows={3}
+                  value={memoryDoc}
+                  onChange={(e) => setMemoryDoc(e.target.value)}
+                  placeholder="该主题的长期目标、技术约束或偏好…"
+                  className="mt-1.5 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+
+              <div>
+                <span className="block text-caption font-medium text-muted-foreground">
+                  挂载能力包
+                </span>
+                <div className="mt-1.5 space-y-1.5">
+                  {ALL_PACKS.map((pack) => {
+                    const checked = packs.includes(pack);
+                    return (
+                      <div
+                        key={pack}
+                        className="flex items-center gap-2.5 rounded-xl bg-secondary/55 px-3 py-2 text-caption text-foreground transition hover:bg-secondary"
+                      >
+                        <Checkbox.Root
+                          checked={checked}
+                          onCheckedChange={() => togglePack(pack)}
+                          aria-label={CAPABILITY_LABELS[pack]}
+                          className={`apple-press grid size-4 shrink-0 place-items-center rounded-[4.5px] border transition-colors ${
+                            checked
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border-strong bg-background"
+                          }`}
+                        >
+                          <Checkbox.Indicator>
+                            <Check size={11} strokeWidth={2.6} />
+                          </Checkbox.Indicator>
+                        </Checkbox.Root>
+                        <span>{CAPABILITY_LABELS[pack]}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {error ? <p className="text-caption text-destructive">{error}</p> : null}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="apple-press rounded-xl px-3.5 py-2 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  data-testid="confirm-create-topic-btn"
+                  disabled={submitting || !title.trim()}
+                  className="apple-press rounded-xl bg-primary px-4 py-2 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
+                >
+                  {submitting ? "创建中…" : "创建主题"}
+                </button>
+              </div>
+            </div>
+          </motion.form>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
   );
 }

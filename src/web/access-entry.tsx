@@ -1,3 +1,4 @@
+import { ArrowRight, Lock } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 export function AccessEntry({
@@ -9,21 +10,36 @@ export function AccessEntry({
 }) {
   const [credential, setCredential] = useState("");
   const input = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     if (denied) input.current?.focus();
   }, [denied]);
 
   return (
-    <main className="grid min-h-full place-items-center bg-background p-4">
+    <main className="grid min-h-full place-items-center bg-background p-6">
       <form
-        className="w-full max-w-sm rounded-2xl border border-border bg-card p-6"
+        className="apple-vibrancy-sheet apple-fade-in w-full max-w-[22rem] rounded-2xl border border-border p-7"
         onSubmit={(event) => {
           event.preventDefault();
           if (credential.trim()) onSubmit(credential.trim());
         }}
       >
-        <h1 className="mb-5 text-heading1 font-semibold">打开工作台</h1>
-        <label htmlFor="access-token" className="text-body-sm font-medium">
+        <div className="mb-6 flex flex-col items-center text-center">
+          <div className="mb-3.5 grid size-11 place-items-center rounded-2xl bg-secondary text-foreground">
+            <Lock size={18} strokeWidth={1.8} />
+          </div>
+          <h1 className="text-title font-semibold tracking-[-0.02em] text-foreground">
+            打开 AI 指挥台
+          </h1>
+          <p className="mt-1 text-caption text-muted-foreground">
+            本地私有会话 · 输入访问凭证以解锁
+          </p>
+        </div>
+
+        <label
+          htmlFor="access-token"
+          className="block text-caption font-medium text-muted-foreground"
+        >
           访问凭证
         </label>
         <input
@@ -31,24 +47,32 @@ export function AccessEntry({
           id="access-token"
           type="password"
           autoComplete="off"
+          placeholder="输入 ACCESS_TOKEN"
           value={credential}
           required
           aria-invalid={denied || undefined}
           aria-describedby={denied ? "access-error" : undefined}
           onChange={(event) => setCredential(event.currentTarget.value)}
-          className="mt-2 block w-full rounded-lg border border-input bg-background px-3 py-2"
+          className="mt-1.5 block w-full rounded-xl border border-input bg-background/80 px-3.5 py-2.5 text-body-sm text-foreground placeholder:text-faint-foreground transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
         />
+
         {denied ? (
-          <p id="access-error" className="mt-2 text-body-sm text-warning" role="alert">
+          <p
+            id="access-error"
+            className="mt-2 text-caption font-medium text-destructive"
+            role="alert"
+          >
             访问凭证不对，请重新输入。
           </p>
         ) : null}
+
         <button
           type="submit"
           disabled={!credential.trim()}
-          className="mt-4 w-full rounded-full bg-primary px-4 py-2 text-primary-foreground hover:bg-primary-hover disabled:bg-primary-disabled disabled:text-muted-foreground"
+          className="apple-press mt-5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:bg-primary-disabled disabled:text-muted-foreground"
         >
-          进入工作台
+          <span>进入工作台</span>
+          <ArrowRight size={15} />
         </button>
       </form>
     </main>

@@ -222,7 +222,10 @@ try {
       await box.check();
       await page.waitForFunction((id) => {
         const el = document.querySelector(`[data-testid="block-checkbox-${id}"]`);
-        return el instanceof HTMLInputElement && el.checked;
+        return Boolean(
+          (el instanceof HTMLInputElement && el.checked) ||
+            el?.getAttribute("aria-checked") === "true",
+        );
       }, blockId);
     }
 

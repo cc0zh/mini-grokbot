@@ -168,7 +168,8 @@ try {
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
     // Turn 1: Background setup -> should NOT dispatch yet.
-    await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-interview"]');
     await page.fill(
       '[data-testid="desk-input"]',
       "下周二有个后端系统设计面试，重点考 Redis 令牌桶限流和高并发熔断，先帮你同步下背景",
@@ -354,7 +355,8 @@ try {
     const msgCountBeforeCancelFlow = await page
       .locator('[data-testid="secretary-timeline"] ol > li')
       .count();
-    await page.selectOption('[data-testid="topic-selector"]', "topic-research");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-research"]');
     await page.fill('[data-testid="desk-input"]', "请先发确认卡再派发：调研边缘缓存架构");
     await page.click('[data-testid="desk-send-btn"]');
 

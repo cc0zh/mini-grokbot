@@ -31,11 +31,17 @@
     "dev:demo": "node scripts/dev-demo.mjs"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
     "@earendil-works/pi-agent-core": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
     "@hono/node-server": "^2.1.11",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
+    "cmdk": "^1.1.1",
     "hono": "^4.13.23",
     "lucide-react": "^1.86.0",
+    "motion": "^15.0.1",
     "react": "^19",
     "react-dom": "^19",
     "react-markdown": "10",

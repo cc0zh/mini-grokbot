@@ -143,7 +143,8 @@ try {
     await page.click('button[type="submit"]');
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
-    await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-interview"]');
     await page.fill(
       '[data-testid="desk-input"]',
       "需要拍板：整理后端系统设计面试活页，方案A或方案B请先让我二选一确认",
@@ -197,7 +198,8 @@ try {
   await runCheck(2, "临时异常优雅自判重试（上限 1）+ 看门狗超时停滞红卡 + 接管强互斥", async () => {
     // 2a) Transient error -> Secretary self-judges and auto-retries ONCE cleanly.
     const retriesBefore = await page.locator('[data-testid^="dispatch-bar-"]').count();
-    await page.selectOption('[data-testid="topic-selector"]', "topic-interview");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-interview"]');
     await page.fill(
       '[data-testid="desk-input"]',
       "模拟可恢复异常：补充一份高并发限流与缓存压测清单",
@@ -224,7 +226,8 @@ try {
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
     // 2b) Simulated hang -> Watchdog aborts cleanly -> STALLED_OR_ERROR red card + 2-sentence callback.
-    await page.selectOption('[data-testid="topic-selector"]', "topic-research");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-research"]');
     await page.fill('[data-testid="desk-input"]', "模拟卡死：执行长时间阻塞调研任务");
     await page.click('[data-testid="desk-send-btn"]');
 
@@ -248,7 +251,8 @@ try {
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
     // 2c) human_taken_over mutual exclusion: bypass intervention disposes watchdog silently.
-    await page.selectOption('[data-testid="topic-selector"]', "topic-research");
+    await page.click('[data-testid="topic-selector"]');
+    await page.click('[data-testid="topic-option-topic-research"]');
     await page.fill('[data-testid="desk-input"]', "模拟卡死：验证接管强互斥不误报超时");
     await page.click('[data-testid="desk-send-btn"]');
 
