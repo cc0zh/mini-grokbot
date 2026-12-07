@@ -125,6 +125,7 @@ try {
       .getByTestId("topic-settings-topic-daily")
       .waitFor({ state: "visible", timeout: 10_000 });
     await page.getByTestId("topic-settings-topic-daily").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
     assert.equal(
       await page.getByTestId("topic-settings-title-input").inputValue(),
       "重构后日常主题",
@@ -133,6 +134,7 @@ try {
       await page.getByTestId("topic-settings-memory-input").inputValue(),
       "已更新记忆：\n- 保留真实勾选状态",
     );
+    await snap(page, "01-topic-settings-and-badge.png");
 
     await page.getByTestId("topic-settings-archive-btn").click();
     await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
@@ -140,7 +142,7 @@ try {
 
     await page.getByTestId("toggle-archived-topics-btn").click();
     await page.getByTestId("archived-topic-item-topic-daily").waitFor({ state: "visible" });
-    await snap(page, "01-archived-topic.png");
+    await snap(page, "02-archived-topic.png");
 
     await page.getByTestId("unarchive-topic-topic-daily").click();
     await page.getByTestId("topic-item-topic-daily").waitFor({ state: "visible" });
@@ -182,7 +184,7 @@ try {
     assert(dlPath, "expected download path");
     const md = await readFile(dlPath, "utf8");
     assert(md.includes("- [x] 导出一份实时勾选清单"), `exported MD missing checked item: ${md}`);
-    await snap(page, "02-subpage-export.png");
+    await snap(page, "03-subpage-export.png");
     return `exported ${download.suggestedFilename()} with live checked item`;
   });
 
@@ -191,6 +193,8 @@ try {
       .locator('[data-testid="topic-item-topic-daily"] [data-testid^="nav-page-"]')
       .count();
     await page.getByTestId("delete-subpage-btn").click();
+    await page.getByTestId("confirm-delete-subpage-btn").waitFor({ state: "visible" });
+    await snap(page, "04-subpage-delete-confirm.png");
     await page.getByTestId("confirm-delete-subpage-btn").click();
     await page.getByTestId("fullwidth-page-reader").waitFor({ state: "detached" });
 
