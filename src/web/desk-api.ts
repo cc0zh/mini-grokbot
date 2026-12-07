@@ -11,6 +11,7 @@ import {
   type DeskUserMutatePageBlocksBody,
   deskSseEvents,
   httpEndpoints,
+  type UpdateTopicBody,
 } from "../contracts/index.js";
 
 export class RequestError extends Error {
@@ -32,12 +33,15 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
   const {
     deskSnapshot,
     createTopic,
+    updateTopic,
     deskSession,
     deskSendMessage,
     deskResolveAttention,
     deskHandBackWorker,
     deskStopWorker,
     deskGetPage,
+    deskDeletePage,
+    deskExportPageMarkdown,
     deskSetPageCheckState,
     deskCreatePageAnnotation,
     deskDeletePageAnnotation,
@@ -95,6 +99,17 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       const validBody = createTopic.request.body.parse(body);
       const data = await call(createTopic.method, createTopic.path, validBody, createTopic.json);
       return createTopic.json[201].parse(data);
+    },
+
+    async updateTopic(topicId: string, body: UpdateTopicBody) {
+      const validBody = updateTopic.request.body.parse(body);
+      const data = await call(
+        updateTopic.method,
+        updateTopic.path.replace(":topicId", encodeURIComponent(topicId)),
+        validBody,
+        updateTopic.json,
+      );
+      return updateTopic.json[200].parse(data);
     },
 
     async getSessionSnapshot(threadId: string) {
@@ -164,6 +179,26 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskGetPage.json,
       );
       return deskGetPage.json[200].parse(data);
+    },
+
+    async deletePage(pageId: string) {
+      const data = await call(
+        deskDeletePage.method,
+        deskDeletePage.path.replace(":pageId", encodeURIComponent(pageId)),
+        undefined,
+        deskDeletePage.json,
+      );
+      return deskDeletePage.json[200].parse(data);
+    },
+
+    async exportPageMarkdown(pageId: string) {
+      const data = await call(
+        deskExportPageMarkdown.method,
+        deskExportPageMarkdown.path.replace(":pageId", encodeURIComponent(pageId)),
+        undefined,
+        deskExportPageMarkdown.json,
+      );
+      return deskExportPageMarkdown.json[200].parse(data);
     },
 
     async setPageCheckState(pageId: string, blockId: string, checked: boolean) {

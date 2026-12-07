@@ -33,12 +33,15 @@ export function createService({
   const {
     deskSnapshot,
     createTopic,
+    updateTopic,
     deskSession,
     deskSendMessage,
     deskResolveAttention,
     deskHandBackWorker,
     deskStopWorker,
     deskGetPage,
+    deskDeletePage,
+    deskExportPageMarkdown,
     deskSetPageCheckState,
     deskCreatePageAnnotation,
     deskDeletePageAnnotation,
@@ -93,6 +96,20 @@ export function createService({
     }
     const created = desk.createTopic(body.data);
     return c.json(createTopic.json[201].parse(created), 201);
+  });
+
+  app.patch(updateTopic.path, async (c) => {
+    const params = updateTopic.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(updateTopic.json[404].parse({ error: { code: "topic_not_found" } }), 404);
+    }
+    const body = updateTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(updateTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
+    }
+    const res = desk.updateTopic(params.data.topicId, body.data);
+    if (res.status === 200) return c.json(updateTopic.json[200].parse(res.data), 200);
+    return c.json(updateTopic.json[404].parse({ error: { code: res.code } }), 404);
   });
 
   app.get(deskSession.path, (c) => {
@@ -185,6 +202,29 @@ export function createService({
     return page
       ? c.json(deskGetPage.json[200].parse(page), 200)
       : c.json(deskGetPage.json[404].parse({ error: { code: "page_not_found" } }), 404);
+  });
+
+  app.delete(deskDeletePage.path, (c) => {
+    const params = deskDeletePage.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(deskDeletePage.json[404].parse({ error: { code: "page_not_found" } }), 404);
+    }
+    const res = desk.deletePage(params.data.pageId);
+    if (res.status === 200) return c.json(deskDeletePage.json[200].parse(res.data), 200);
+    return c.json(deskDeletePage.json[res.status].parse({ error: { code: res.code } }), res.status);
+  });
+
+  app.get(deskExportPageMarkdown.path, (c) => {
+    const params = deskExportPageMarkdown.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(
+        deskExportPageMarkdown.json[404].parse({ error: { code: "page_not_found" } }),
+        404,
+      );
+    }
+    const res = desk.exportPageMarkdown(params.data.pageId);
+    if (res.status === 200) return c.json(deskExportPageMarkdown.json[200].parse(res.data), 200);
+    return c.json(deskExportPageMarkdown.json[404].parse({ error: { code: res.code } }), 404);
   });
 
   app.put(deskSetPageCheckState.path, async (c) => {

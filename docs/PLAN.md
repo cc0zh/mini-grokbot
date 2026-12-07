@@ -29,8 +29,8 @@
   - [x] 拆解 `desk-coordinator.ts` 与 `command-desk-agent.ts`（独立 `desk-mock-script.ts`）等大文件，`arch-check.mjs` 强制 `src/` 单文件 `<= 650` 行
   - **绑定验收命令**：`pnpm check && pnpm run verify:p0 && AI_MODE=mock pnpm test && pnpm run verify:p1 && pnpm run verify:p2 && pnpm run verify:p3 && pnpm run verify:p4 && pnpm run verify:p5`
 - **M2｜补齐日常刚需（Topic / Memory / Page / 运行态）**
-  - [ ] 支持 Topic 改名、查看/编辑 `memory_doc`、归档；支持子页删除、活页导出 Markdown（含 `- [x]`/`- [ ]` 实时勾选）
-  - [ ] 界面只读显示当前模型模式与 `modelId`（不回显密钥），新增写路由全过 `ROUNDTRIP_JSON` / `ENCODED_SQL_TEXT` 门禁
+  - [x] 支持 Topic 改名、查看/编辑 `memory_doc`、归档；支持子页删除、活页导出 Markdown（含 `- [x]`/`- [ ]` 实时勾选）
+  - [x] 界面只读显示当前模型模式与 `modelId`（不回显密钥），新增写路由全过 `ROUNDTRIP_JSON` / `ENCODED_SQL_TEXT` 门禁
   - **绑定验收命令**：`pnpm check && AI_MODE=mock node scripts/verify-bot-team.mjs --case daily-crud && node scripts/verify-p6-daily.mjs`
 - **M3｜定时巡检（`schedules`）真调度闭环**
   - [ ] 新增后台 `ScheduleRunner`（`setInterval(...).unref()`，关闭耗时 `< 2s`），触发时走 `evaluateScheduleWithLease`

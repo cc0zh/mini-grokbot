@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type DeskExportPageMarkdownResponse,
   type DeskPageDetail,
   deskPageDetailSchema,
   type Page,
@@ -324,4 +325,28 @@ export function checkPageChange(page: Page | null, change: PageChange): PageWrit
     return { accepted: false, code: "cannot_delete_last_block" };
   }
   return { accepted: true };
+}
+
+export function renderPageMarkdown(detail: DeskPageDetail): DeskExportPageMarkdownResponse {
+  const checkMap = new Map(detail.checkStates.map((item) => [item.blockId, item.checked]));
+  const renderedBlocks = detail.blocks.map((block) => {
+    const match = /^(?:-\s*\[([ xX])\]\s*|\[([ xX])\]\s*|(☐)\s*|(☑)\s*)(.+)$/s.exec(block.text);
+    if (!match) return block.text;
+    const initialChecked =
+      match[1]?.toLowerCase() === "x" || match[2]?.toLowerCase() === "x" || Boolean(match[4]);
+    const checked = checkMap.has(block.id) ? Boolean(checkMap.get(block.id)) : initialChecked;
+    return `- [${checked ? "x" : " "}] ${match[5] ?? block.text}`;
+  });
+  const body = renderedBlocks.join("\n\n");
+  const trimmedTitle = detail.title.trim();
+  const hasLeadingHeading = trimmedTitle.length > 0 && /^#\s+/.test(renderedBlocks[0] ?? "");
+  const markdown =
+    trimmedTitle.length > 0 && !hasLeadingHeading ? `# ${trimmedTitle}\n\n${body}` : body;
+  const safeBase = (trimmedTitle || detail.id).replace(/[\\/:*?"<>|]+/g, "-").slice(0, 80);
+  return {
+    pageId: detail.id,
+    title: detail.title,
+    filename: `${safeBase}.md`,
+    markdown,
+  };
 }

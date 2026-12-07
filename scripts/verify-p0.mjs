@@ -81,7 +81,7 @@ try {
     const freshPath = join(dir, "fresh-p0.sqlite");
     const db = openDatabase(freshPath);
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
       const expectedTables = [
         "topics",
         "threads",
@@ -139,16 +139,16 @@ try {
       db.close();
     }
 
-    // Reopen existing v14 DB idempotently
+    // Reopen existing v15 DB idempotently
     const reopened = openDatabase(freshPath);
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 14);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 15);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
     }
 
-    // Migrate a v13 database -> v14 (drops V1 legacy tables while keeping all v13 user data)
+    // Migrate a v13 database -> v15 (drops V1 legacy tables and adds archived_at while keeping all v13 user data)
     const v13Path = join(dir, "legacy-v13.sqlite");
     const v13 = new DatabaseSync(v13Path);
     try {
@@ -183,13 +183,17 @@ try {
     }
     const migrated = openDatabase(v13Path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 14);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 15);
       for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
         const gone = migrated
           .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
           .get(retiredTable);
-        assert.equal(gone, undefined, `v13->v14 must drop ${retiredTable}`);
+        assert.equal(gone, undefined, `v13->v15 must drop ${retiredTable}`);
       }
+      assert.equal(
+        migrated.prepare("SELECT archived_at FROM topics WHERE id = 't1'").get().archived_at,
+        null,
+      );
       assert.equal(
         migrated.prepare("SELECT topic_id FROM pages WHERE id = 'p1'").get().topic_id,
         "t1",
@@ -210,7 +214,40 @@ try {
     } finally {
       migrated.close();
     }
-    return "v14 STRICT tables, FKs, unique secretary index, and v13->v14 idempotent migration verified";
+
+    // Migrate a v14 database -> v15 (adds archived_at column idempotently)
+    const v14Path = join(dir, "legacy-v14.sqlite");
+    const v14 = openDatabase(v14Path);
+    v14.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE topics_v14 (
+        id TEXT PRIMARY KEY NOT NULL,
+        title TEXT NOT NULL,
+        capability_pack_ids TEXT NOT NULL,
+        auto_dispatch INTEGER NOT NULL,
+        memory_doc TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      INSERT INTO topics_v14 (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
+      VALUES ('t14', '"旧十四"', '["topic_memory"]', 0, '""', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+      DROP TABLE topics;
+      ALTER TABLE topics_v14 RENAME TO topics;
+      PRAGMA user_version = 14;
+    `);
+    v14.close();
+    const migratedV14 = openDatabase(v14Path);
+    try {
+      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(
+        migratedV14.prepare("SELECT archived_at FROM topics WHERE id = 't14'").get().archived_at,
+        null,
+      );
+      assert.deepEqual(migratedV14.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      migratedV14.close();
+    }
+    return "v15 STRICT tables, FKs, unique secretary index, and v13/v14->v15 idempotent migrations verified";
   });
 
   await runCheck(2, "秘书白名单铁律（静态注册 + tool-gate 100% 拦截）", async () => {

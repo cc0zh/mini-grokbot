@@ -1,7 +1,9 @@
 import {
+  ArchiveRestore,
   ChevronDown,
   ChevronRight,
   Command,
+  Cpu,
   FileText,
   Folder,
   Inbox,
@@ -11,10 +13,12 @@ import {
   PanelLeftOpen,
   Plus,
   Search,
+  Settings2,
   Sun,
 } from "lucide-react";
 import { motion } from "motion/react";
-import type { DeskTopicView } from "../../contracts/index.js";
+import { useState } from "react";
+import type { DeskRuntimeInfo, DeskTopicView } from "../../contracts/index.js";
 import { getWorkerStateDisplay } from "./meta.js";
 import type { ThemeMode } from "./theme.js";
 
@@ -26,6 +30,7 @@ const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string }> = [
 
 export function SidebarNav({
   topics,
+  runtime,
   activeThreadId,
   activePageId,
   isSecretaryView,
@@ -40,11 +45,14 @@ export function SidebarNav({
   onSelectTopic,
   onToggleTopicCollapse,
   onOpenCreateTopic,
+  onOpenTopicSettings,
+  onUnarchiveTopic,
   onOpenCommandPalette,
   onToggleCompact,
   onChangeThemeMode,
 }: {
   topics: DeskTopicView[];
+  runtime: DeskRuntimeInfo | null;
   activeThreadId: string;
   activePageId: string | null;
   isSecretaryView: boolean;
@@ -59,10 +67,15 @@ export function SidebarNav({
   onSelectTopic: (topicId: string) => void;
   onToggleTopicCollapse: (topicId: string) => void;
   onOpenCreateTopic: () => void;
+  onOpenTopicSettings: (topicId: string) => void;
+  onUnarchiveTopic: (topicId: string) => void;
   onOpenCommandPalette: () => void;
   onToggleCompact: () => void;
   onChangeThemeMode: (mode: ThemeMode) => void;
 }) {
+  const [showArchived, setShowArchived] = useState(false);
+  const activeTopics = topics.filter((topic) => !topic.archivedAt);
+  const archivedTopics = topics.filter((topic) => Boolean(topic.archivedAt));
   const widthClass = compact ? "w-[60px]" : isSplitPageOpen ? "w-[224px]" : "w-[248px]";
 
   return (
@@ -207,7 +220,7 @@ export function SidebarNav({
 
       {/* Flat macOS Source List */}
       <nav aria-label="长期主题列表" className="apple-scroll flex-1 space-y-0.5 px-2.5 pb-3">
-        {topics.map((topic) => {
+        {activeTopics.map((topic) => {
           const collapsed = Boolean(collapsedTopics[topic.id]);
           if (compact) {
             return (
@@ -229,28 +242,40 @@ export function SidebarNav({
 
           return (
             <div key={topic.id} data-testid={`topic-item-${topic.id}`} className="py-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectTopic(topic.id);
-                  onToggleTopicCollapse(topic.id);
-                }}
-                className="apple-press flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-start text-label font-medium text-foreground/90 hover:bg-sidebar-accent"
-              >
-                <span className="text-faint-foreground">
-                  {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                </span>
-                <Folder
-                  size={14}
-                  strokeWidth={1.9}
-                  className="shrink-0 text-[var(--folder-blue)]"
-                  fill="currentColor"
-                  fillOpacity={0.18}
-                />
-                <span className="flex-1 truncate" dir="auto">
-                  {topic.title}
-                </span>
-              </button>
+              <div className="group flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectTopic(topic.id);
+                    onToggleTopicCollapse(topic.id);
+                  }}
+                  className="apple-press flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-start text-label font-medium text-foreground/90 hover:bg-sidebar-accent"
+                >
+                  <span className="text-faint-foreground">
+                    {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                  </span>
+                  <Folder
+                    size={14}
+                    strokeWidth={1.9}
+                    className="shrink-0 text-[var(--folder-blue)]"
+                    fill="currentColor"
+                    fillOpacity={0.18}
+                  />
+                  <span className="flex-1 truncate" dir="auto">
+                    {topic.title}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-testid={`topic-settings-${topic.id}`}
+                  aria-label={`管理主题 ${topic.title}`}
+                  title="管理主题 / 查看记忆"
+                  onClick={() => onOpenTopicSettings(topic.id)}
+                  className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-faint-foreground opacity-80 transition hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100"
+                >
+                  <Settings2 size={12} />
+                </button>
+              </div>
 
               {!collapsed ? (
                 <div className="mt-0.5 space-y-0.5 pl-4">
@@ -334,10 +359,81 @@ export function SidebarNav({
             </div>
           );
         })}
+
+        {!compact && archivedTopics.length > 0 ? (
+          <div className="pt-2">
+            <button
+              type="button"
+              data-testid="toggle-archived-topics-btn"
+              onClick={() => setShowArchived((prev) => !prev)}
+              className="apple-press flex w-full items-center justify-between rounded-lg px-2 py-1 text-caption text-faint-foreground hover:bg-sidebar-accent/70 hover:text-foreground"
+            >
+              <span className="inline-flex items-center gap-1">
+                {showArchived ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                <span>已归档 ({archivedTopics.length})</span>
+              </span>
+            </button>
+            {showArchived ? (
+              <div className="mt-1 space-y-1 pl-2">
+                {archivedTopics.map((topic) => (
+                  <div
+                    key={topic.id}
+                    data-testid={`archived-topic-item-${topic.id}`}
+                    className="flex items-center gap-1 rounded-lg px-2 py-1 text-caption text-muted-foreground hover:bg-sidebar-accent/60"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenTopicSettings(topic.id)}
+                      className="min-w-0 flex-1 truncate text-start hover:text-foreground"
+                      dir="auto"
+                    >
+                      {topic.title}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`unarchive-topic-${topic.id}`}
+                      aria-label={`恢复主题 ${topic.title}`}
+                      title="取消归档"
+                      onClick={() => onUnarchiveTopic(topic.id)}
+                      className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+                    >
+                      <ArchiveRestore size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </nav>
 
-      {/* Footer: Motion Shared-Layout Spring Segmented Theme Control */}
+      {/* Footer: Runtime Model Badge + Motion Shared-Layout Spring Segmented Theme Control */}
       <div className="shrink-0 border-t border-sidebar-border p-2.5">
+        {runtime ? (
+          compact ? (
+            <div
+              data-testid="runtime-model-badge"
+              title={`运行模式：${runtime.aiMode} · 模型：${runtime.modelId ?? "未配置"}`}
+              className="mx-auto mb-2 grid size-7 place-items-center rounded-md bg-secondary/75 text-[10px] font-semibold text-muted-foreground"
+            >
+              {runtime.aiMode === "live" ? "L" : "M"}
+            </div>
+          ) : (
+            <div
+              data-testid="runtime-model-badge"
+              title={`只读运行态 · 模式：${runtime.aiMode} · 模型：${runtime.modelId ?? "未配置"}`}
+              className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-secondary/75 px-2.5 py-1 text-[11px] text-muted-foreground"
+            >
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
+                <Cpu size={11} className="opacity-80" />
+                <span>{runtime.aiMode === "live" ? "LIVE" : "MOCK"}</span>
+              </span>
+              <span className="min-w-0 truncate font-mono text-[10px] text-faint-foreground">
+                {runtime.modelId ?? "未配置"}
+              </span>
+            </div>
+          )
+        ) : null}
         {compact ? (
           <button
             type="button"

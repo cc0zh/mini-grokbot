@@ -31,9 +31,35 @@ export function topicFromRow(row: Row): Topic {
     capabilityPackIds: JSON.parse(String(row.capability_pack_ids ?? "[]")),
     autoDispatch: Number(row.auto_dispatch) === 1,
     memoryDoc: decodeText(row.memory_doc),
+    archivedAt: row.archived_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+}
+
+export function updateTopicRow(
+  db: DatabaseSync,
+  topicId: string,
+  patch: { title?: string; memoryDoc?: string; archived?: boolean },
+): Topic | null {
+  const existingRow = db.prepare("SELECT * FROM topics WHERE id = ?").get(topicId);
+  if (!existingRow) return null;
+  const existing = topicFromRow(existingRow);
+  const ts = nowIso();
+  const nextTitle = patch.title ?? existing.title;
+  const nextMemoryDoc = patch.memoryDoc ?? existing.memoryDoc;
+  const nextArchivedAt =
+    patch.archived === true
+      ? (existing.archivedAt ?? ts)
+      : patch.archived === false
+        ? null
+        : existing.archivedAt;
+  const row = db
+    .prepare(
+      "UPDATE topics SET title = ?, memory_doc = ?, archived_at = ?, updated_at = ? WHERE id = ? RETURNING *",
+    )
+    .get(encodeText(nextTitle), encodeText(nextMemoryDoc), nextArchivedAt, ts, topicId);
+  return row ? topicFromRow(row) : null;
 }
 
 export function workerFromRow(row: Row): WorkerSession {

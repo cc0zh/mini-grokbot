@@ -9,6 +9,7 @@ import { FullWidthPageReader } from "./desk/LivingPageReader.js";
 import { getWorkerStateDisplay } from "./desk/meta.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
 import { TimelineView } from "./desk/TimelineView.js";
+import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
 import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
 import { useDeskStore } from "./hooks/useDeskStore.js";
 import { useDraftBuffer } from "./hooks/useDraftBuffer.js";
@@ -27,6 +28,7 @@ export function CommandDeskApp({
 
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
+  const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [sidebarCompact, setSidebarCompact] = useState(false);
   const [pageLayoutMode, setPageLayoutMode] = useState<"split" | "fullscreen">("split");
@@ -52,6 +54,8 @@ export function CommandDeskApp({
   }, []);
 
   const topics = store.desk?.topics ?? [];
+  const activeTopics = topics.filter((t) => !t.archivedAt);
+  const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
   const openAttentionItems = store.desk?.attentionItems ?? [];
   const isSecretaryView = store.activeThreadId === "secretary";
   const activeWorker =
@@ -107,6 +111,7 @@ export function CommandDeskApp({
         {!isFullscreenPageOpen ? (
           <SidebarNav
             topics={topics}
+            runtime={store.desk?.runtime ?? null}
             activeThreadId={store.activeThreadId}
             activePageId={store.openPage?.page.id ?? null}
             isSecretaryView={isSecretaryView}
@@ -123,6 +128,8 @@ export function CommandDeskApp({
               setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
             }
             onOpenCreateTopic={() => setCreateTopicOpen(true)}
+            onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
+            onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
             onOpenCommandPalette={() => setCommandPaletteOpen(true)}
             onToggleCompact={() => setSidebarCompact((prev) => !prev)}
             onChangeThemeMode={handleChangeThemeMode}
@@ -254,7 +261,7 @@ export function CommandDeskApp({
               {/* Elevated Glass Composer */}
               <ComposerBar
                 isSecretaryView={isSecretaryView}
-                topics={topics}
+                topics={activeTopics}
                 selectedTopicId={store.selectedTopicId}
                 onSelectTopic={store.setSelectedTopicId}
                 draft={draft}
@@ -340,6 +347,10 @@ export function CommandDeskApp({
                         onAcceptReview={async (item) => {
                           await store.resolveAttention(item, "resolve");
                         }}
+                        onExportMarkdown={() => store.exportPageMarkdown(openPageId)}
+                        onDeletePage={async () => {
+                          await store.deletePage(openPageId);
+                        }}
                         onClose={store.closePage}
                       />
                     </motion.div>
@@ -352,7 +363,7 @@ export function CommandDeskApp({
         {/* cmdk Spotlight Command Palette */}
         <CommandPalette
           open={commandPaletteOpen}
-          topics={topics}
+          topics={activeTopics}
           attentionItems={openAttentionItems}
           themeMode={themeMode}
           sidebarCompact={sidebarCompact}
@@ -370,6 +381,14 @@ export function CommandDeskApp({
           onClose={() => setCreateTopicOpen(false)}
           onSubmit={async (payload) => {
             await store.createTopic(payload);
+          }}
+        />
+
+        <TopicSettingsDialog
+          topic={editingTopic}
+          onClose={() => setEditingTopicId(null)}
+          onSave={async (topicId, patch) => {
+            await store.updateTopic(topicId, patch);
           }}
         />
       </div>

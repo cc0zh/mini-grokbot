@@ -1,18 +1,8 @@
-import {
-  ArrowDown,
-  Bell,
-  CheckCircle2,
-  Loader2,
-  Maximize2,
-  Minimize2,
-  Plus,
-  Send,
-  Sparkles,
-  X,
-} from "lucide-react";
+import { ArrowDown, Bell, Plus } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   AttentionItem,
+  DeskExportPageMarkdownResponse,
   DeskPageDetail,
   PageAnnotation,
   PageBlockRevision,
@@ -20,7 +10,8 @@ import type {
 } from "../../contracts/index.js";
 import { ApiError } from "../desk-api.js";
 import { LivingPageBlock } from "./LivingPageBlock.js";
-import { dateTimeFormatter, type LiveToolStep } from "./meta.js";
+import { LivingPageHeader } from "./LivingPageHeader.js";
+import type { LiveToolStep } from "./meta.js";
 
 export function FullWidthPageReader({
   page: incomingPage,
@@ -42,6 +33,8 @@ export function FullWidthPageReader({
   onResolveSuggestion,
   onGoToSecretary,
   onAcceptReview,
+  onExportMarkdown,
+  onDeletePage,
   onClose,
 }: {
   page: DeskPageDetail;
@@ -66,10 +59,13 @@ export function FullWidthPageReader({
   onResolveSuggestion: (suggestionId: string, decision: "accept" | "dismiss") => Promise<void>;
   onGoToSecretary: () => void;
   onAcceptReview: (item: AttentionItem) => Promise<void>;
+  onExportMarkdown: () => Promise<DeskExportPageMarkdownResponse>;
+  onDeletePage: () => Promise<void>;
   onClose: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const savedScrollTopRef = useRef(0);
+  const exportTimerRef = useRef<number | undefined>(undefined);
   const [displayedPage, setDisplayedPage] = useState<DeskPageDetail>(incomingPage);
   const [stagedPage, setStagedPage] = useState<DeskPageDetail | null>(null);
   const lastVersionRef = useRef(incomingPage.version);
@@ -80,7 +76,17 @@ export function FullWidthPageReader({
   const [newBlockDraft, setNewBlockDraft] = useState("");
   const [jumpCursor, setJumpCursor] = useState(0);
   const [busyBlockId, setBusyBlockId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportDone, setExportDone] = useState(false);
   const [localError, setLocalError] = useState("");
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current !== undefined) {
+        window.clearTimeout(exportTimerRef.current);
+      }
+    };
+  }, []);
 
   // Mixed-initiative staging: hold remote updates quietly while user is editing a block
   useEffect(() => {
@@ -238,6 +244,34 @@ export function FullWidthPageReader({
     }
   };
 
+  const handleExportMarkdown = async () => {
+    if (exporting) return;
+    setExporting(true);
+    setLocalError("");
+    try {
+      const exported = await onExportMarkdown();
+      const blob = new Blob([exported.markdown], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = exported.filename;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setExportDone(true);
+      if (exportTimerRef.current !== undefined) {
+        window.clearTimeout(exportTimerRef.current);
+      }
+      exportTimerRef.current = window.setTimeout(() => setExportDone(false), 2000);
+    } catch {
+      setLocalError("导出 Markdown 失败，请重试。");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <section
       data-testid="fullwidth-page-reader"
@@ -246,109 +280,36 @@ export function FullWidthPageReader({
       aria-label={`活页：${page.title}`}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
-      {/* Extended Frosted Glass 40px Document Toolbar */}
-      <header className="glass-header relative flex h-10 shrink-0 items-center justify-between gap-2 px-4">
-        <div className="glass-header-backdrop" aria-hidden="true" />
-        <div className="glass-header-edge" aria-hidden="true" />
-        <div className="relative z-10 flex min-w-0 items-center gap-1.5">
-          <button
-            type="button"
-            data-testid="close-page-btn"
-            onClick={onClose}
-            aria-label="收起活页"
-            title="收起活页 (Esc)"
-            className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-          >
-            <X size={14} />
-            <span className="hidden sm:inline">收起</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="toggle-page-fullscreen-btn"
-            onClick={onToggleLayoutMode}
-            title={layoutMode === "fullscreen" ? "恢复分屏" : "全屏专注阅读"}
-            className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-          >
-            {layoutMode === "fullscreen" ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            <span className="hidden sm:inline">
-              {layoutMode === "fullscreen" ? "分屏" : "全屏"}
-            </span>
-          </button>
-
-          <span className="mx-1 h-3.5 w-px bg-border" aria-hidden="true" />
-
-          <span className="truncate text-caption font-medium text-muted-foreground">
-            {topicTitle}
-          </span>
-          <span
-            data-testid="page-version-badge"
-            className="tabular-nums shrink-0 rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-          >
-            v{page.version}
-          </span>
-          <span className="tabular-nums hidden shrink-0 text-[11px] text-faint-foreground md:inline">
-            {dateTimeFormatter.format(new Date(page.updatedAt))}
-          </span>
-        </div>
-
-        <div className="relative z-10 flex shrink-0 items-center gap-1.5">
-          {liveActivity ? (
-            <span
-              data-testid="page-live-progress"
-              className="inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-1 text-[11px] font-medium text-primary"
-            >
-              <Loader2 size={11} className="animate-spin" />
-              <span className="max-w-[10rem] truncate">{liveActivity.phrase}</span>
-            </span>
-          ) : null}
-
-          {stagedPage ? (
-            <button
-              type="button"
-              data-testid="sync-staged-page-btn"
-              onClick={() => {
-                setDisplayedPage(stagedPage);
-                setStagedPage(null);
-                setEditingBlockId(null);
-              }}
-              className="apple-press inline-flex items-center gap-1 rounded-full bg-primary/12 px-2.5 py-1 text-caption font-medium text-primary hover:bg-primary/20"
-            >
-              <Sparkles size={12} />
-              <span className="tabular-nums">应用 v{stagedPage.version}</span>
-            </button>
-          ) : null}
-
-          {openAnnotationCount > 0 ? (
-            <button
-              type="button"
-              data-testid="submit-annotations-btn"
-              disabled={submittingAnnotations}
-              onClick={() => void onSubmitAnnotations()}
-              className="apple-press inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-            >
-              {submittingAnnotations ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <Send size={12} />
-              )}
-              <span className="tabular-nums">提交 {openAnnotationCount} 条批注</span>
-            </button>
-          ) : null}
-
-          {pendingReviewItem ? (
-            <button
-              type="button"
-              data-testid="accept-review-from-page-btn"
-              onClick={() => void onAcceptReview(pendingReviewItem)}
-              className="apple-press inline-flex items-center gap-1 rounded-full bg-success/14 px-3 py-1 text-caption font-medium text-success hover:bg-success/22"
-            >
-              <CheckCircle2 size={13} />
-              <span>验收完成</span>
-            </button>
-          ) : null}
-        </div>
-      </header>
+      <LivingPageHeader
+        page={page}
+        topicTitle={topicTitle}
+        layoutMode={layoutMode}
+        liveActivity={liveActivity ?? null}
+        stagedPage={stagedPage}
+        openAnnotationCount={openAnnotationCount}
+        submittingAnnotations={submittingAnnotations}
+        pendingReviewItem={pendingReviewItem}
+        exporting={exporting}
+        exportDone={exportDone}
+        onToggleLayoutMode={onToggleLayoutMode}
+        onApplyStaged={() => {
+          if (!stagedPage) return;
+          setDisplayedPage(stagedPage);
+          setStagedPage(null);
+          setEditingBlockId(null);
+        }}
+        onSubmitAnnotations={onSubmitAnnotations}
+        onAcceptReview={onAcceptReview}
+        onExportMarkdown={handleExportMarkdown}
+        onDeletePage={async () => {
+          try {
+            await onDeletePage();
+          } catch {
+            setLocalError("删除子活页失败，请重试。");
+          }
+        }}
+        onClose={onClose}
+      />
 
       {/* Editorial Document Scroll Surface */}
       <div
