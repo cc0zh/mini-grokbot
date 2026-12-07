@@ -2,7 +2,7 @@
 
 A private, local-first AI Command Desk built on a **7-plane architecture**: one global **Secretary** (control plane — delegates, tracks, and escalates, never executes directly), isolated long-lived **Topics** with scoped **Workers** (execution plane),原地 block-level **Living Pages** with persistent checklists and fast-lane annotations, and a quiet **Attention Rail** that stays blank unless a decision, approval, review, or stall needs you.
 
-See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the 7-plane boundaries, [Project Plan](docs/PLAN.md) for current milestones and decisions, and [V1 Handoff & Upstream Attribution](docs/handoff.md) for baseline history.
+See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the 7-plane boundaries and [V1 Handoff & Upstream Attribution](docs/handoff.md) for baseline history.
 
 ## Quick Start
 
@@ -36,9 +36,9 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 
 ## Model & Web Modes
 
-- `AI_MODE=mock` (default) runs deterministic offline flows with zero model credentials.
-- For live runs, set `AI_MODE=live`, `OPENAI_BASE_URL` (API root such as `https://api.openai.com/v1` or `https://api.deepseek.com`, not `/chat/completions`), `OPENAI_API_KEY`, and `OPENAI_MODEL` (streaming tool-call capable). Context window defaults to `273000` (override with `OPENAI_CONTEXT_WINDOW`), and max output tokens default to `8192` (override with `OPENAI_MAX_TOKENS`; see [src/runtime/model-config.ts](src/runtime/model-config.ts)).
-- Live web lookup works zero-config (with automatic Exa MCP retry + direct `fetch` + `<topic-memory>` fallback); read-only runtime mode & model ID are surfaced in the Desk sidebar without exposing credentials.
+- Always runs in `AI_MODE=live` (all offline fake/mock model paths are removed and disallowed in `src/`).
+- Set `OPENAI_BASE_URL` (API root such as `https://api.openai.com/v1` or `https://api.deepseek.com`, not `/chat/completions`), `OPENAI_API_KEY`, and `OPENAI_MODEL` (streaming tool-call capable) in `.env`. Context window defaults to `273000` (override with `OPENAI_CONTEXT_WINDOW`), and max output tokens default to `8192` (override with `OPENAI_MAX_TOKENS`; see [src/runtime/model-config.ts](src/runtime/model-config.ts)).
+- Live web lookup works zero-config (DeepSeek search/fetch -> automatic Exa MCP retry -> direct `fetch` -> `<topic-memory>` fallback); read-only runtime mode & model ID are surfaced in the Desk sidebar without exposing credentials.
 - History sent to the Secretary/Worker prompt is heuristically trimmed via `estimateTextTokens` ([src/runtime/desk-context.ts](src/runtime/desk-context.ts)). A UTF-8 BOM in `.env` is rejected at startup.
 
 ## Persistence & Verification Gates
@@ -50,8 +50,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 <!-- GENERATED:README_FACTS:END -->
 
 - Incompatible older databases (outside supported migration paths) are rejected untouched; point `DB_PATH` at a new file to start fresh.
-- Core smoke & P0 invariants: `pnpm run verify:p0` and `AI_MODE=mock pnpm test`
-- Full Playwright Command Desk E2E (P1–P8): `pnpm run verify:p1` through `pnpm run verify:p8`
-- 10-turn live model & web probe acceptance (requires `.env` `AI_MODE=live` creds): `pnpm run verify:live`
+- Core smoke & P0 invariants: `pnpm run verify:p0` and `pnpm test`
+- Full Playwright Command Desk E2E (P1–P8, using local OpenAI SSE HTTP fixtures for LLM steps): `pnpm run verify:p1` through `pnpm run verify:p8`
+- 10-turn real API & web probe acceptance (requires `.env` creds): `pnpm run verify:live`
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

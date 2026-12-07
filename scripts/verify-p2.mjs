@@ -9,6 +9,13 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import {
+  extractLastUserText,
+  isSecretaryRequest,
+  sseText,
+  sseToolCalls,
+  startOpenAiFixture,
+} from "./verify/openai-fixture.mjs";
 import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -57,15 +64,19 @@ async function snap(page, fileName) {
 
 // Check 5 first: fresh typecheck + build + arch:check + lint before booting real server.
 let buildAndStaticOk = false;
-await runCheck(5, "构建与 0 成本门禁（typecheck + build + paidLlmCalls === 0）", async () => {
-  runNode(["node_modules/typescript/bin/tsc", "--noEmit"], "tsc --noEmit");
-  runNode(["node_modules/typescript/bin/tsc"], "tsc");
-  runNode(["node_modules/vite/bin/vite.js", "build"], "vite build");
-  runNode(["scripts/arch-check.mjs"], "arch:check");
-  runNode(["node_modules/@biomejs/biome/bin/biome", "check", "."], "biome check");
-  buildAndStaticOk = true;
-  return "typecheck/build/arch:check/lint exit=0 (runtime paidLlmCalls check runs after E2E)";
-});
+await runCheck(
+  5,
+  "构建与本地 Live HTTP 回路门禁（typecheck + build + local OpenAI HTTP）",
+  async () => {
+    runNode(["node_modules/typescript/bin/tsc", "--noEmit"], "tsc --noEmit");
+    runNode(["node_modules/typescript/bin/tsc"], "tsc");
+    runNode(["node_modules/vite/bin/vite.js", "build"], "vite build");
+    runNode(["scripts/arch-check.mjs"], "arch:check");
+    runNode(["node_modules/@biomejs/biome/bin/biome", "check", "."], "biome check");
+    buildAndStaticOk = true;
+    return "typecheck/build/arch:check/lint exit=0 (runtime live loopback check runs after E2E)";
+  },
+);
 
 if (!buildAndStaticOk) {
   process.exit(1);
@@ -186,15 +197,61 @@ const checklistBlockIds = [];
 
 let running;
 let browser;
+let fixture;
 const checkedBlockIds = [checklistBlockIds[0], checklistBlockIds[2]];
 let createdAnnotationId = "";
 const annotationBody = "请补充 Redis 令牌桶 Lua 原子脚本关键要点";
 
 try {
-  running = await startChild(dbPath, token, {
-    AI_MODE: "mock",
-    WORKER_STEP_DELAY_MS: "350",
+  fixture = await startOpenAiFixture(async ({ res, body }) => {
+    const messages = body.messages ?? [];
+    const lastMsg = messages.at(-1);
+    const userStr = extractLastUserText(body);
+
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已转派主题 Worker 处理活页批注修订。");
+      } else if (userStr.includes("<desk-updates")) {
+        await sseText(res, "Worker 已按批注原地完成 v2 修订。");
+      } else {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              brief: "按批注修订活页段落",
+              prompt: `请原地更新活页 ${seedPageId} 的区块 ${proseBlockId}：${annotationBody}`,
+              requiresApproval: false,
+            },
+          },
+        ]);
+      }
+      return;
+    }
+
+    if (lastMsg?.role === "tool") {
+      await sseText(res, "已根据批注原地完成段落更新，既有勾选状态已完整保留。");
+      return;
+    }
+
+    await sseToolCalls(res, [
+      {
+        name: "write_page",
+        arguments: {
+          topicId: "topic-interview",
+          pageId: seedPageId,
+          change: {
+            operation: "replace_block",
+            expectedVersion: 1,
+            blockId: proseBlockId,
+            text: `限流方案与并发架构：${annotationBody}`,
+          },
+        },
+      },
+    ]);
   });
+
+  running = await startChild(dbPath, token, fixture.env);
   const executablePath = resolveChromiumExecutable();
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -507,7 +564,7 @@ try {
     },
   );
 
-  // Runtime part of Check 5: zero paid LLM calls throughout the entire real E2E session.
+  // Runtime part of Check 5: all turns ran through local loopback OpenAI fixture.
   const deskTurns = running
     .stdout()
     .split(/\r?\n/)
@@ -515,15 +572,17 @@ try {
     .map((line) => JSON.parse(line));
   assert(deskTurns.length >= 2, `expected >= 2 real desk_turn logs, got ${deskTurns.length}`);
   for (const turn of deskTurns) {
-    assert.equal(turn.mode, "stub", "desk turn must run in zero-cost stub mode");
-    assert.equal(turn.paidLlmCalls, 0, "paidLlmCalls must strictly equal 0");
+    assert.equal(turn.mode, "live", "desk turn must run exclusively in live mode");
+    assert(turn.paidLlmCalls > 0, "live desk turns must hit local HTTP fixture");
   }
+  assert(fixture.getRequestCount() >= 2, "loopback OpenAI fixture must serve real HTTP requests");
   console.log(
-    `PASS [5/5-RUNTIME] 0 付费 LLM 门禁核验通过（${deskTurns.length} 次真实 desk_turn，paidLlmCalls=0）`,
+    `PASS [5/5-RUNTIME] 本地 Live HTTP 协议门禁核验通过（${deskTurns.length} 次 live desk_turn，loopbackReqs=${fixture.getRequestCount()}）`,
   );
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (running) await stopChild(running.child).catch(() => {});
+  if (fixture) await fixture.close().catch(() => {});
   await rm(tempDir, { recursive: true, force: true });
 }
 

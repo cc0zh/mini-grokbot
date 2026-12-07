@@ -5,8 +5,15 @@ import { fileURLToPath } from "node:url";
 
 const root = new URL("../../", import.meta.url);
 
+export const TEST_LIVE_ENV = Object.freeze({
+  AI_MODE: "live",
+  OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
+  OPENAI_API_KEY: "local-test-key",
+  OPENAI_MODEL: "local-test-model",
+});
+
 export async function startChild(dbPath, accessToken, isolatedModelEnv) {
-  // Explicit model fixtures supply AI_MODE and OPENAI_* independently of local SDK settings or .env.
+  // Explicit model fixtures supply AI_MODE=live and OPENAI_* independently of local SDK settings or .env.
   const inherited = isolatedModelEnv
     ? Object.fromEntries(
         Object.entries(process.env).filter(([key]) =>
@@ -21,7 +28,6 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
     cwd: fileURLToPath(root),
     env: {
       ...inherited,
-      AI_MODE: "mock",
       ...isolatedModelEnv,
       PORT: "0",
       DB_PATH: dbPath,
@@ -59,7 +65,7 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
         );
       const onData = (_chunk) => {
         const ready =
-          /^Mini-Grokbot ready at http:\/\/127\.0\.0\.1:(\d+) mode=(?:mock|live)(?: model=\S+ host=\S+)?\r?$/m.exec(
+          /^Mini-Grokbot ready at http:\/\/127\.0\.0\.1:(\d+) mode=live model=\S+ host=\S+\r?$/m.exec(
             stdout,
           );
         if (!ready) return;

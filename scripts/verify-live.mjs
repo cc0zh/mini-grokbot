@@ -11,7 +11,7 @@ import { chromium } from "playwright-core";
 import { createWebCapabilityProvider } from "../dist/runtime/web-capabilities.js";
 import { createService } from "../dist/transport/service.js";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { values: cli } = parseArgs({
@@ -550,7 +550,7 @@ try {
 // Capture real live screenshots in Playwright if --screenshots requested
 if (screenshotDir) {
   const executablePath = resolveChromiumExecutable();
-  const running = await startChild(dbPath, TOKEN, { AI_MODE: "mock" });
+  const running = await startChild(dbPath, TOKEN, TEST_LIVE_ENV);
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });

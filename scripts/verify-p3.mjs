@@ -8,6 +8,13 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import {
+  extractLastUserText,
+  isSecretaryRequest,
+  sseText,
+  sseToolCalls,
+  startOpenAiFixture,
+} from "./verify/openai-fixture.mjs";
 import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -100,14 +107,126 @@ const token = `p3-token-${randomUUID().slice(0, 8)}`;
 
 let running;
 let browser;
+let fixture;
 let dispatchBarMsgId = "";
 let interviewWorkerId = "";
 
 try {
-  running = await startChild(dbPath, token, {
-    AI_MODE: "mock",
-    WORKER_STEP_DELAY_MS: "700",
+  let createdPageId = "";
+  let createdLastBlockId = "";
+
+  fixture = await startOpenAiFixture(async ({ res, body }) => {
+    const messages = body.messages ?? [];
+    const lastMsg = messages.at(-1);
+    const userStr = extractLastUserText(body);
+
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已按要求处理派发。");
+      } else if (userStr.includes("<desk-updates")) {
+        if (userStr.includes('kind="worker_handback"')) {
+          await sseText(res, "已接收旁路交回同步：分布式滑窗+Lua脚本。后续会延续这些调整推进。");
+        } else {
+          await sseText(res, "后台任务已完成，活 Page 已更新。");
+        }
+      } else if (userStr.includes("先帮你同步下背景")) {
+        await sseText(res, "已记下这部分背景，等你有明确输出目标我就立刻派发。");
+      } else if (userStr.includes("刚才旁路改了什么")) {
+        await sseText(
+          res,
+          "根据交回同步信息，你刚才已把限流方案调整为优先讲解「分布式滑窗+Lua脚本」。",
+        );
+      } else if (userStr.includes("请先发确认卡再派发")) {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-research",
+              brief: "调研边缘缓存架构",
+              prompt: "围绕边缘缓存架构与本地状态持久层完成对比并输出活 Page",
+              requiresApproval: true,
+            },
+          },
+        ]);
+      } else {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              brief: "整理限流熔断与乐观锁活页",
+              prompt:
+                "请结合 Redis 令牌桶限流、高并发熔断以及 SQLite 乐观锁对比，生成并落地岗位面试准备活 Page。",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      }
+      return;
+    }
+
+    if (lastMsg?.role === "tool") {
+      const raw = Array.isArray(lastMsg.content)
+        ? lastMsg.content.map((p) => p.text ?? "").join("")
+        : String(lastMsg.content);
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.accepted && parsed?.pageId) {
+          createdPageId = parsed.pageId;
+          createdLastBlockId = parsed.blockIds?.at(-1) ?? "";
+        }
+      } catch {
+        // Ignore parse failures.
+      }
+      if (userStr.includes("分布式滑窗+Lua脚本")) {
+        await sseText(res, "已按你的要求原地更新主题活 Page，优先聚焦分布式滑窗+Lua脚本。");
+      } else {
+        await sseText(res, "已完成冲刺活 Page 创建。");
+      }
+      return;
+    }
+
+    if (userStr.includes("分布式滑窗+Lua脚本") && createdPageId) {
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-interview",
+            pageId: createdPageId,
+            change: {
+              operation: "insert_block",
+              expectedVersion: 1,
+              afterBlockId: createdLastBlockId,
+              text: "补充调整：优先讲分布式滑窗+Lua脚本。",
+            },
+          },
+        },
+      ]);
+      return;
+    }
+
+    await sseToolCalls(
+      res,
+      [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-interview",
+            change: {
+              operation: "create",
+              blocks: [
+                "岗位面试准备 · 冲刺活页\n涵盖 Redis 令牌桶与 SQLite 乐观锁对比。",
+                "- [ ] 掌握高并发限流与熔断策略",
+              ],
+            },
+          },
+        },
+      ],
+      { delayMs: 650 },
+    );
   });
+
+  running = await startChild(dbPath, token, fixture.env);
   const executablePath = resolveChromiumExecutable();
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -289,10 +408,11 @@ try {
         "callback turn must wrap downstream summaries in <untrusted-content>",
       );
       for (const t of turns) {
-        assert.equal(t.paidLlmCalls, 0, "paidLlmCalls must strictly equal 0");
+        assert.equal(t.mode, "live", "desk turn must run exclusively in live mode");
+        assert(t.paidLlmCalls > 0, "live desk turn must call loopback OpenAI fixture");
       }
 
-      return `callback arrived passively (${secTurns.length} static-hash turns, paidLlmCalls=0)`;
+      return `callback arrived passively (${secTurns.length} static-hash live turns, loopbackReqs=${fixture.getRequestCount()})`;
     },
   );
 
@@ -381,16 +501,18 @@ try {
     return "handback summarized cleanly -> follow-up cited bypass changes -> cancel stayed silent";
   });
 
-  // Final runtime zero-cost check across all desk_turn events.
+  // Final runtime check across all desk_turn events.
   const allTurns = running
     .stdout()
     .split(/\r?\n/)
     .filter((line) => line.includes('"type":"desk_turn"'))
     .map((line) => JSON.parse(line));
-  assert(allTurns.every((t) => t.mode === "stub" && t.paidLlmCalls === 0));
+  assert(allTurns.every((t) => t.mode === "live" && t.paidLlmCalls > 0));
+  assert(fixture.getRequestCount() >= 6, "loopback OpenAI fixture must serve all P3 turns");
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (running) await stopChild(running.child).catch(() => {});
+  if (fixture) await fixture.close().catch(() => {});
   await rm(tempDir, { recursive: true, force: true });
 }
 

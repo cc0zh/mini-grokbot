@@ -12,6 +12,22 @@ export type ToolGateDenialCode =
   | "capability_not_mounted"
   | "cross_topic_denied";
 
+const TOOL_GATE_DENIAL_CODE_SET = new Set<string>([
+  "secretary_tool_forbidden",
+  "worker_control_tool_forbidden",
+  "capability_not_mounted",
+  "cross_topic_denied",
+]);
+
+export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode | null {
+  if (!result || typeof result !== "object") return null;
+  const details = (result as { details?: unknown }).details;
+  if (!details || typeof details !== "object") return null;
+  const rec = details as { accepted?: unknown; code?: unknown };
+  if (rec.accepted !== false || typeof rec.code !== "string") return null;
+  return TOOL_GATE_DENIAL_CODE_SET.has(rec.code) ? (rec.code as ToolGateDenialCode) : null;
+}
+
 export interface ToolGateContext {
   runId: string;
   threadId: string;

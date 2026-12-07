@@ -4,14 +4,14 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { httpEndpoints } from "../../../dist/contracts/index.js";
-import { startChild, stopChild } from "../server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "../server-process.mjs";
 
 export default async function verifyServerStatic() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-static-"));
   const token = randomUUID();
   let running;
   try {
-    running = await startChild(join(dir, "workspace.sqlite"), token);
+    running = await startChild(join(dir, "workspace.sqlite"), token, TEST_LIVE_ENV);
     const get = (path, options) =>
       fetch(`${running.origin}${path}`, { ...options, signal: AbortSignal.timeout(5_000) });
 
@@ -28,7 +28,7 @@ export default async function verifyServerStatic() {
     for (const name of assets.filter((name) => name.endsWith(".js"))) {
       const asset = await get(`/assets/${encodeURIComponent(name)}`);
       assert.equal(asset.status, 200, `production asset ${name} is served`);
-      // Inspect all JS chunks, not just the entry: a dynamic import also ships the mock.
+      // Inspect all JS chunks, not just the entry.
       assert(
         !/weekly-workspace\.fixture\.|https?:\/\/fixture\.local/.test(await asset.text()),
         `production asset ${name} must not ship the browser fixture transport`,

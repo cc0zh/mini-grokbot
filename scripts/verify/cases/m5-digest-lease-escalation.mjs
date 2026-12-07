@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createToolGate } from "../../../dist/governance/tool-gate.js";
 import { toolRisk } from "../../../dist/runtime/tools.js";
 import { createService } from "../../../dist/transport/service.js";
+import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const TOKEN = "m5-digest-lease-token";
 
@@ -14,7 +15,7 @@ export default async function verifyM5DigestLeaseEscalation() {
   const service = createService({
     dbPath,
     accessToken: TOKEN,
-    env: { AI_MODE: "mock", DESK_FOCUS_LEASE_MS: "100" },
+    env: { ...TEST_LIVE_ENV, DESK_FOCUS_LEASE_MS: "100" },
   });
 
   try {

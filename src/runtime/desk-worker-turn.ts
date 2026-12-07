@@ -1,25 +1,19 @@
 import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
-import {
-  type Api,
-  fauxAssistantMessage,
-  type fauxProvider,
-  type Model,
-} from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   type DeskBlockedToolAttempt,
   type WorkerReceipt,
   workerReceiptSchema,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import { createToolGate, wrapToolsWithGate } from "../governance/tool-gate.js";
+import {
+  createToolGate,
+  extractToolGateDenialCode,
+  wrapToolsWithGate,
+} from "../governance/tool-gate.js";
 import type { WorkerTurnInput, WorkerTurnOutput } from "../orchestration/desk-coordinator.js";
 import { buildWorkerUserPrompt } from "./desk-context.js";
-import { formatToolDetail, sanitizePlainSummary, sleep } from "./desk-mock-helpers.js";
-import {
-  configureWorkerMockResponses,
-  createMockFauxRuntime,
-  handleWorkerMockToolEnd,
-} from "./desk-mock-script.js";
+import { formatToolDetail, sanitizePlainSummary } from "./desk-formatters.js";
 import { escapePromptData } from "./prompt-data.js";
 import {
   bindWorkerToolsForTopic,
@@ -27,15 +21,15 @@ import {
   toolProgressPhrase,
   toolRisk,
 } from "./tools.js";
-import type { WebCapabilityProvider, WebSearchResponse } from "./web-capabilities.js";
+import type { WebCapabilityProvider } from "./web-capabilities.js";
 
 export type LiveModelResolution = {
-  liveModel?: Model<Api>;
-  liveStreamFn?: StreamFn;
+  liveModel: Model<Api>;
+  liveStreamFn: StreamFn;
 };
 
 function logWorkerTurnTelemetry(payload: {
-  mode: "live" | "stub";
+  mode: "live";
   paidLlmCalls: number;
   topicId: string;
   receiptStatus: WorkerReceipt["status"];
@@ -58,17 +52,17 @@ function logWorkerTurnTelemetry(payload: {
 
 export async function executeWorkerTurn({
   input,
-  env,
+  env: _env,
   capabilityRegistry,
   webProvider,
-  resolveOptionalLiveModel,
+  resolveLiveModel,
   getPaidLlmCallCount,
 }: {
   input: WorkerTurnInput;
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
-  resolveOptionalLiveModel: () => Promise<LiveModelResolution>;
+  resolveLiveModel: () => Promise<LiveModelResolution>;
   getPaidLlmCallCount: () => number;
 }): Promise<WorkerTurnOutput> {
   const blockedToolAttempts: DeskBlockedToolAttempt[] = [];
@@ -84,22 +78,16 @@ export async function executeWorkerTurn({
     resolveTargetTopicId: input.resolveTargetTopicId,
   });
 
-  let memorySnippet = input.topic.memoryDoc;
-  let latestSearch: WebSearchResponse | null = null;
-  let latestFetchTitle: string | null = null;
   let currentPage = input.page;
   let pageCreatedOrUpdated = false;
   let pageNudgeCount = 0;
   let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;
 
   const workerContext: ToolContext = {
-    readTopicMemory: (targetTopicId, query) => {
-      const res = input.readTopicMemory(targetTopicId, query) as
+    readTopicMemory: (targetTopicId, query) =>
+      input.readTopicMemory(targetTopicId, query) as
         | { ok: true; memoryDoc: string }
-        | { ok: false; code: string };
-      if (res.ok) memorySnippet = res.memoryDoc;
-      return res;
-    },
+        | { ok: false; code: string },
     writeMemory: (content) => input.writeMemory(content),
     readPage: (target) => {
       const res = input.readPage(target) as { ok?: boolean; page?: typeof currentPage };
@@ -117,16 +105,8 @@ export async function executeWorkerTurn({
       }
       return res;
     },
-    webSearch: async (query) => {
-      const res = await webProvider.webSearch(query);
-      if (res.ok) latestSearch = res;
-      return res;
-    },
-    webFetch: async (url) => {
-      const res = await webProvider.webFetch(url);
-      if (res.ok) latestFetchTitle = res.title;
-      return res;
-    },
+    webSearch: (query) => webProvider.webSearch(query),
+    webFetch: (url) => webProvider.webFetch(url),
     requestUserDecision: (args) => {
       decisionRequest = {
         question: args.question,
@@ -145,7 +125,7 @@ export async function executeWorkerTurn({
     toolRisk,
   );
 
-  const { liveModel, liveStreamFn } = await resolveOptionalLiveModel();
+  const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
   const systemPrompt = [
     `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
     "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
@@ -169,53 +149,7 @@ export async function executeWorkerTurn({
           ].join("\n"),
   ].join("\n");
 
-  const delayMs = input.isHumanTakeover
-    ? 0
-    : Number(env.WORKER_STEP_DELAY_MS ?? (liveModel ? 0 : 120));
-  if (delayMs > 0) {
-    await sleep(delayMs, input.signal);
-  }
-
-  let model: Model<Api>;
-  let streamFn: StreamFn;
-  let faux: ReturnType<typeof fauxProvider> | undefined;
-  const goalTargetText =
-    input.inputText.split(/\r?\n/).find((line) => line.startsWith("【执行目标】")) ??
-    input.inputText;
-  const isMockStall =
-    !liveModel &&
-    !input.isHumanTakeover &&
-    /(?:模拟卡死|WATCHDOG_STALL|长时间阻塞)/i.test(goalTargetText);
-  const isMockTransientError =
-    !liveModel &&
-    !input.isHumanTakeover &&
-    /(?:模拟可恢复异常|TRANSIENT_ERROR)/i.test(goalTargetText) &&
-    !input.inputText.includes("【自动重试】");
-  const isMockDecision =
-    /(?:待拍板|需要拍板|二选一|方案A)/i.test(goalTargetText) &&
-    !input.inputText.includes("【用户拍板决定】");
-  const isMockMissingPage =
-    !liveModel && !input.isHumanTakeover && /MOCK_MISSING_PAGE/i.test(goalTargetText);
   const mounted = new Set(capabilityRegistry.resolveTopicPacks(input.topic.id));
-
-  if (liveModel && liveStreamFn) {
-    model = liveModel;
-    streamFn = liveStreamFn;
-  } else {
-    const mock = createMockFauxRuntime(env, input.signal);
-    faux = mock.faux;
-    model = mock.model;
-    streamFn = mock.streamFn;
-    configureWorkerMockResponses({
-      faux,
-      turn: input,
-      mounted,
-      currentPage,
-      memorySnippet,
-      isMockMissingPage,
-      isMockDecision,
-    });
-  }
 
   let finalTurnText = "";
   let lastAnyTurnText = "";
@@ -235,7 +169,7 @@ export async function executeWorkerTurn({
     streamFn,
   });
 
-  if (liveModel && shouldRequirePageWrite) {
+  if (shouldRequirePageWrite) {
     agent.finishTurn = (turn) => {
       if (turn.message.role !== "assistant") return;
       if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") {
@@ -282,9 +216,6 @@ export async function executeWorkerTurn({
   let steerOpen = true;
   input.setSteerHandler?.((steerText) => {
     if (!steerOpen || input.signal.aborted) return false;
-    if (faux) {
-      faux.appendResponses([fauxAssistantMessage(`Worker 已收到中途插话：${steerText}`)]);
-    }
     agent.steer({
       role: "user",
       content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
@@ -293,7 +224,8 @@ export async function executeWorkerTurn({
     return true;
   });
 
-  const revisionState = { pending: 0, total: 0 };
+  const boundWorkerToolNames = new Set(gatedTools.map((tool) => tool.name));
+  const recordedBlockedCallIds = new Set<string>();
   const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
   const unsubscribe = agent.subscribe((event) => {
     if (event.type === "turn_start") {
@@ -311,6 +243,13 @@ export async function executeWorkerTurn({
         }
       }
     } else if (event.type === "tool_execution_start") {
+      if (!boundWorkerToolNames.has(event.toolName)) {
+        const decision = workerGate.evaluate(event.toolName, toolRisk(event.toolName), event.args);
+        if (!decision.allowed) {
+          blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
+          recordedBlockedCallIds.add(event.toolCallId);
+        }
+      }
       input.onProgress?.("tool");
       const detail = formatToolDetail(event.toolName, event.args);
       toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
@@ -321,6 +260,13 @@ export async function executeWorkerTurn({
         detail,
       });
     } else if (event.type === "tool_execution_end") {
+      if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
+        const denialCode = extractToolGateDenialCode(event.result);
+        if (denialCode) {
+          blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
+          recordedBlockedCallIds.add(event.toolCallId);
+        }
+      }
       input.onProgress?.("model");
       const meta = toolCallsMeta.get(event.toolCallId);
       toolCallsMeta.delete(event.toolCallId);
@@ -333,19 +279,6 @@ export async function executeWorkerTurn({
         durationMs:
           meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
       });
-      if (faux && !input.isHumanTakeover) {
-        handleWorkerMockToolEnd({
-          toolName: event.toolName,
-          faux,
-          turn: input,
-          mounted,
-          currentPage,
-          memorySnippet,
-          latestSearch,
-          latestFetchTitle,
-          revisionState,
-        });
-      }
     } else if (
       event.type === "message_update" &&
       event.assistantMessageEvent.type === "text_delta"
@@ -369,12 +302,6 @@ export async function executeWorkerTurn({
   const onAbort = () => agent.abort();
   input.signal.addEventListener("abort", onAbort, { once: true });
   try {
-    if (isMockTransientError) {
-      throw new Error("TRANSIENT_UPSTREAM_TIMEOUT: 上游短暂限流，收窄范围后可重试");
-    }
-    if (isMockStall) {
-      await sleep(Number(env.DESK_MOCK_STALL_MS ?? 30_000), input.signal);
-    }
     await agent.prompt(workerPrompt.userPrompt);
   } finally {
     steerOpen = false;
@@ -399,7 +326,7 @@ export async function executeWorkerTurn({
   } | null;
 
   const missingRequiredPage = shouldRequirePageWrite && !pendingDecision && !pageCreatedOrUpdated;
-  if (missingRequiredPage && (liveModel || isMockMissingPage)) {
+  if (missingRequiredPage) {
     const blocker =
       lastTurnStopReason === "length" ? "model_output_truncated" : "missing_page_artifact";
     const errSummary =
@@ -413,7 +340,7 @@ export async function executeWorkerTurn({
       ...(currentPage?.id ? { page_id: currentPage.id } : {}),
     });
     logWorkerTurnTelemetry({
-      mode: liveModel ? "live" : "stub",
+      mode: "live",
       paidLlmCalls: getPaidLlmCallCount(),
       topicId: input.topic.id,
       receiptStatus: receipt.status,
@@ -460,7 +387,7 @@ export async function executeWorkerTurn({
       });
 
   logWorkerTurnTelemetry({
-    mode: liveModel ? "live" : "stub",
+    mode: "live",
     paidLlmCalls: getPaidLlmCallCount(),
     topicId: input.topic.id,
     receiptStatus: receipt.status,

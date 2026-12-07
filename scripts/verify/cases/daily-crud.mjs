@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { commitPageBatch } from "../../../dist/state/pages.js";
 import { createService } from "../../../dist/transport/service.js";
+import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const TOKEN = "daily-crud-test-token";
 
@@ -23,13 +24,13 @@ async function api(app, method, path, body) {
 export default async function verifyDailyCrud() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-m2-"));
   const dbPath = join(dir, "desk.sqlite");
-  const service = createService({ dbPath, accessToken: TOKEN, env: { AI_MODE: "mock" } });
+  const service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
 
   try {
-    // 1. Runtime badge metadata in mock mode (never exposing secrets)
+    // 1. Runtime badge metadata strips secrets & surfaces aiMode=live + modelId
     const snap0 = await api(service.app, "GET", "/api/v1/desk");
     assert.equal(snap0.status, 200);
-    assert.deepEqual(snap0.json.runtime, { aiMode: "mock", modelId: "mock" });
+    assert.deepEqual(snap0.json.runtime, { aiMode: "live", modelId: TEST_LIVE_ENV.OPENAI_MODEL });
     assert.equal("apiKey" in snap0.json.runtime, false);
     assert.equal("baseUrl" in snap0.json.runtime, false);
 

@@ -5,7 +5,7 @@
 ## 1. 四条锁定架构不变量
 
 1. **主题域隔离与工作区布局**：全局唯一 `secretary` 主会话 + 多个长期主题（`topics`）；左侧边栏负责主题与活页导航，中栏为对话时间线与内联唤醒区，右侧按需展开分屏或全屏活 `pages`。每个主题物理隔离背景资料/记忆（`memory_doc`）、独立可见 `worker` 会话及活 `pages`。
-2. **控制面与执行面解耦（秘书只派不干）**：秘书仅负责拆活、派发/叫停 Worker、管理定时配置、读取结构化 `WorkerReceipt`；物理禁止秘书执行搜索、读网页、读原始工具输出或写 Page。所有 Page 仅由归属对应 Topic 的 Worker 创建与原地更新（`schedules` 存储、工具与同指纹评估器已落位，后台自动调度循环将在 M3 接通，见 [PLAN.md](PLAN.md)）。
+2. **控制面与执行面解耦（秘书只派不干）**：秘书仅负责拆活、派发/叫停 Worker、管理定时配置、读取结构化 `WorkerReceipt`；物理禁止秘书执行搜索、读网页、读原始工具输出或写 Page。所有 Page 仅由归属对应 Topic 的 Worker 创建与原地更新（`schedules` 存储、工具、同指纹评估器与后台调度循环均已落位）。
 3. **作用域级能力挂载**：能力包按 Topic 声明与解析（V1 预留 `topic_memory`、`web_search_fetch`、`topic_page_rw`），上层秘书与调度骨架不耦合具体执行工具。
 4. **注意力降噪与人机闭环**：仅 4 类节点允许写入 `attention_items`（`APPROVAL_DISPATCH` / `NEED_DECISION` / `READY_FOR_REVIEW` / `STALLED_OR_ERROR`）；用户旁路插话切入 `human_taken_over` 后秘书与定时退避；`page_checkstates` 与 `page_annotations` 独立于正文块变更保留。
 
@@ -29,7 +29,7 @@ flowchart LR
   contracts["contracts (5 files)"]
   governance["governance (2 files)"]
   orchestration["orchestration (12 files)"]
-  runtime["runtime (11 files)"]
+  runtime["runtime (10 files)"]
   state["state (9 files)"]
   transport["transport (3 files)"]
   web["web (28 files)"]

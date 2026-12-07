@@ -6,18 +6,11 @@ export interface WebSearchResult {
   snippet: string;
 }
 
-export type WebSearchSource =
-  | "stub"
-  | "custom"
-  | "deepseek"
-  | "exa_mcp"
-  | "direct_fetch"
-  | "tavily"
-  | "brave";
+export type WebSearchSource = "custom" | "deepseek" | "exa_mcp" | "direct_fetch";
 
 export interface WebSearchResponse {
   ok: true;
-  mode: "stub" | "live";
+  mode: "live";
   source?: WebSearchSource;
   query: string;
   results: WebSearchResult[];
@@ -25,7 +18,7 @@ export interface WebSearchResponse {
 
 export interface WebFetchResponse {
   ok: true;
-  mode: "stub" | "live";
+  mode: "live";
   url: string;
   title: string;
   rawBody: string;
@@ -68,81 +61,6 @@ function stripHtmlToText(html: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, MAX_WEB_FETCH_BODY_CHARS);
-}
-
-function stubSearchResults(query: string): WebSearchResult[] {
-  const q = query.trim();
-  if (/面试|系统设计|岗位|八股|算法/.test(q)) {
-    return [
-      {
-        title: "高并发系统设计高频考点清单（2026 后端岗）",
-        url: "https://desk.local.invalid/interview/system-design-checklist",
-        snippet: "覆盖限流熔断、幂等状态机、读写分离与延迟队列排查套路，建议配合最近项目案例复盘。",
-      },
-      {
-        title: "AI Agent 工程化面试追问 12 题",
-        url: "https://desk.local.invalid/interview/agent-engineering-qa",
-        snippet: "重点考察工具鉴权闸门、上下文预算裁剪、长任务失败恢复与人机协同边界。",
-      },
-    ];
-  }
-  if (/调研|项目|架构|竞品|sqlite|hono/i.test(q)) {
-    return [
-      {
-        title: "本地优先个人 AI 指挥台架构实践",
-        url: "https://desk.local.invalid/research/local-first-command-desk",
-        snippet:
-          "采用控制面/执行面解耦与按主题隔离的能力包设计，减少主对话噪音并保留可验证状态层。",
-      },
-      {
-        title: "Node.js 22 SQLite STRICT + SSE 断线重连模式对比",
-        url: "https://desk.local.invalid/research/sqlite-strict-sse-notes",
-        snippet: "原地块级刷新配合独立状态表可保证 100% 用户勾选留存率，并维持低延迟长连接恢复。",
-      },
-    ];
-  }
-  return [
-    {
-      title: `主题资料索引：${q.slice(0, 40)}`,
-      url: "https://desk.local.invalid/notes/topic-brief",
-      snippet: `围绕「${q.slice(0, 60)}」整理的最新公开参考要点与可执行行动项。`,
-    },
-    {
-      title: "结构化行动清单与风险核对模板",
-      url: "https://desk.local.invalid/notes/action-template",
-      snippet: "将调研结论拆分为已确认事实、关键风险与下一步核对项，便于直接沉淀到主题 Page。",
-    },
-  ];
-}
-
-function stubFetchBody(url: string): WebFetchResponse {
-  if (url.includes("interview")) {
-    return {
-      ok: true,
-      mode: "stub",
-      url,
-      title: "后端与 AI 工程面试冲刺参考正文",
-      rawBody:
-        "[RAW_WEB_BODY] 第一部分：系统设计必考限流（令牌桶/漏桶）、幂等提交（submission_id 去重）与乐观锁版本控制。第二部分：Agent 架构需讲清 ToolGate 越权拦截与上下文隔离。第三部分：建议准备 2 个量化指标支撑的项目深挖案例。",
-    };
-  }
-  if (url.includes("research")) {
-    return {
-      ok: true,
-      mode: "stub",
-      url,
-      title: "个人项目调研参考正文",
-      rawBody:
-        "[RAW_WEB_BODY] 调研对比发现，多面板同时弹窗会显著拉高认知负担；通过唯一唤醒队列 + 后台 Worker 静默沉淀活 Page，可在不打断主线的前提下持续推进项目调研。",
-    };
-  }
-  return {
-    ok: true,
-    mode: "stub",
-    url,
-    title: "网页参考正文",
-    rawBody: `[RAW_WEB_BODY] 目标页面（${url}）核心要点：1) 先核对主题历史背景，再补充外部依据；2) 所有结论以简洁区块写入主题活 Page；3) 原始网页正文仅停留在 Worker 沙箱内。`,
-  };
 }
 
 function isDeepSeekHost(baseUrl?: string): boolean {
@@ -242,7 +160,6 @@ function unwrapDuckDuckGoUrl(rawHref: string): string {
 async function fetchDirectWebPage(
   url: string,
   fetchImpl: typeof fetch,
-  mode: "live" | "stub",
 ): Promise<{ ok: true; page: WebFetchResponse } | { ok: false; code: string; retryable: boolean }> {
   try {
     const response = await fetchImpl(url, {
@@ -263,7 +180,7 @@ async function fetchDirectWebPage(
       ok: true,
       page: {
         ok: true,
-        mode,
+        mode: "live",
         url,
         title: titleMatch ? stripHtmlToText(titleMatch[1] ?? "").slice(0, 120) : parsed.hostname,
         rawBody: stripHtmlToText(html),
@@ -282,7 +199,7 @@ async function searchViaDirectFetch(
   const inlineUrlMatch = /https?:\/\/[^\s"'<>]+/i.exec(query);
   if (inlineUrlMatch) {
     const targetUrl = inlineUrlMatch[0];
-    const directPage = await fetchDirectWebPage(targetUrl, fetchImpl, "live");
+    const directPage = await fetchDirectWebPage(targetUrl, fetchImpl);
     if (directPage.ok && directPage.page.rawBody) {
       return [
         {
@@ -405,14 +322,12 @@ async function fetchViaDeepSeek(
 }
 
 /**
- * Provides V1 web_search and web_fetch implementations strictly for Topic Workers.
- * Uses deterministic offline stubs unless AI_MODE=live (and WEB_CAPABILITY_MODE !== 'stub').
+ * Provides web_search and web_fetch implementations strictly for Topic Workers.
  */
 export function createWebCapabilityProvider(
   env: NodeJS.ProcessEnv,
   options: WebCapabilityProviderOptions = {},
 ): WebCapabilityProvider {
-  const liveEnabled = env.AI_MODE === "live" && env.WEB_CAPABILITY_MODE !== "stub";
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const exaEndpoint = options.exaEndpoint ?? "https://mcp.exa.ai/mcp?tools=web_search_exa";
   const directSearchBaseUrl = options.directSearchBaseUrl ?? "https://html.duckduckgo.com/html/";
@@ -422,15 +337,6 @@ export function createWebCapabilityProvider(
     async webSearch(query) {
       const clean = query.trim();
       if (!clean) return { ok: false, code: "invalid_query" };
-      if (!liveEnabled) {
-        return {
-          ok: true,
-          mode: "stub",
-          source: "stub",
-          query: clean,
-          results: stubSearchResults(clean),
-        };
-      }
       const customEndpoint = env.WEB_SEARCH_ENDPOINT?.trim();
       if (customEndpoint) {
         try {
@@ -505,10 +411,7 @@ export function createWebCapabilityProvider(
         return { ok: false, code: "unsupported_protocol" };
       }
       const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-      if (!liveEnabled && !isLoopback) {
-        return stubFetchBody(url);
-      }
-      if (liveEnabled && !isLoopback) {
+      if (!isLoopback) {
         const baseUrl = env.OPENAI_BASE_URL?.trim();
         const apiKey = env.OPENAI_API_KEY?.trim();
         if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
@@ -516,12 +419,11 @@ export function createWebCapabilityProvider(
           if (dsFetched) return dsFetched;
         }
       }
-      const mode = liveEnabled ? "live" : "stub";
-      const firstAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl, mode);
+      const firstAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl);
       if (firstAttempt.ok) return firstAttempt.page;
       if (firstAttempt.retryable) {
         await delayRetry(retryDelayMs);
-        const retryAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl, mode);
+        const retryAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl);
         if (retryAttempt.ok) return retryAttempt.page;
         return {
           ok: false,

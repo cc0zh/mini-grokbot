@@ -9,7 +9,17 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import {
+  extractLastUserText,
+  extractTopicWorkerId,
+  isSecretaryRequest,
+  sseError,
+  sseHang,
+  sseText,
+  sseToolCalls,
+  startOpenAiFixture,
+} from "./verify/openai-fixture.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const results = [];
@@ -122,14 +132,192 @@ let runningB1;
 let runningB2;
 let runningB3;
 let browser;
+let fixture;
+let transientFailedOnce = false;
 
 try {
+  fixture = await startOpenAiFixture(async ({ req, res, body }) => {
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    const lastMsg = messages.at(-1);
+    const userStr = extractLastUserText(body);
+
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已按要求完成后台调度。");
+      } else if (userStr.includes("<desk-updates")) {
+        const retryMatch = userStr.match(/kind="worker_error"[^>]*retryBudget="1"/);
+        if (retryMatch) {
+          const workerMatch = userStr.match(/workerSessionId="([^"]+)"/);
+          await sseToolCalls(res, [
+            {
+              name: "dispatch_worker",
+              arguments: {
+                topicId: "topic-interview",
+                ...(workerMatch?.[1] ? { workerSessionId: workerMatch[1] } : {}),
+                brief: "自动重试：高并发限流与缓存压测清单",
+                prompt: "收窄范围重试：补充一份高并发限流与缓存压测清单并落地活 Page",
+                requiresApproval: false,
+              },
+            },
+          ]);
+        } else if (userStr.includes("worker_waiting_user")) {
+          await sseText(res, "后台任务遇到方案分歧，需要你拍板决定：请选择方案 A 或方案 B。");
+        } else if (userStr.includes("worker_stalled")) {
+          await sseText(res, "后台调研任务超时已自动中止，建议重新派发或旁路接管。");
+        } else if (userStr.includes("worker_interrupted")) {
+          await sseText(
+            res,
+            "检测到此前执行中的架构调研任务因服务重启已中断收口，请确认是否重新派发。",
+          );
+        } else {
+          await sseText(res, "后台任务已完成，活 Page 已更新。");
+        }
+      } else if (userStr.includes("需要拍板")) {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              brief: "整理后端面试活页方案待拍板",
+              prompt: "需要拍板：整理后端系统设计面试活页，方案A或方案B请先让我二选一确认",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      } else if (userStr.includes("模拟可恢复异常")) {
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: "topic-interview",
+              brief: "补充限流与缓存压测清单",
+              prompt: "模拟可恢复异常：补充一份高并发限流与缓存压测清单",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      } else if (userStr.includes("模拟卡死")) {
+        const isInterview = userStr.includes("架构调研");
+        const targetTopicId = isInterview ? "topic-interview" : "topic-research";
+        const existingWorkerId = isInterview
+          ? undefined
+          : extractTopicWorkerId(body, targetTopicId);
+        await sseToolCalls(res, [
+          {
+            name: "dispatch_worker",
+            arguments: {
+              topicId: targetTopicId,
+              ...(existingWorkerId ? { workerSessionId: existingWorkerId } : {}),
+              brief: isInterview ? "执行架构调研任务" : "执行阻塞调研任务",
+              prompt: isInterview
+                ? "模拟卡死：服务强杀重启前正在执行的后端架构调研"
+                : "模拟卡死：验证阻塞超时与接管互斥",
+              requiresApproval: false,
+            },
+          },
+        ]);
+      } else {
+        await sseText(res, "已收到，请告知具体主题任务。");
+      }
+      return;
+    }
+
+    // Worker turns
+    if (lastMsg?.role === "tool") {
+      await sseText(res, "已完成本轮工具执行。");
+      return;
+    }
+
+    if (userStr.includes("旁路接管")) {
+      await sseText(res, "收到，先暂停自动调研，已由你直接接手。");
+      return;
+    }
+
+    if (userStr.includes("【用户拍板决定】")) {
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-interview",
+            change: {
+              operation: "create",
+              blocks: [
+                "后端系统设计面试活页（方案 A）\n聚焦高并发限流、熔断策略与压测基线。",
+                "- [ ] 梳理令牌桶与熔断降级阈值",
+              ],
+            },
+          },
+        },
+      ]);
+      return;
+    }
+
+    if (userStr.includes("需要拍板")) {
+      await sseToolCalls(res, [
+        {
+          name: "request_user_decision",
+          arguments: {
+            question: "请选择后端系统设计面试活页的重点方案：",
+            options: ["方案 A：高并发限流与熔断深度剖析", "方案 B：分布式一致性与事务实战"],
+            summary: "存在互斥方案，需用户先拍板后再落地活 Page",
+          },
+        },
+      ]);
+      return;
+    }
+
+    if (userStr.includes("收窄范围重试")) {
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-interview",
+            change: {
+              operation: "create",
+              blocks: [
+                "高并发限流与缓存压测清单\n已完成限流阈值与缓存压测关键指标整理。",
+                "- [ ] 核对压测基线与雪崩预案",
+              ],
+            },
+          },
+        },
+      ]);
+      return;
+    }
+
+    if (userStr.includes("模拟可恢复异常")) {
+      if (!transientFailedOnce) {
+        transientFailedOnce = true;
+        sseError(res, 500, "TRANSIENT_UPSTREAM_TIMEOUT");
+        return;
+      }
+      await sseToolCalls(res, [
+        {
+          name: "write_page",
+          arguments: {
+            topicId: "topic-interview",
+            change: {
+              operation: "create",
+              blocks: ["高并发限流与缓存压测清单\n已完成限流与缓存压测梳理。"],
+            },
+          },
+        },
+      ]);
+      return;
+    }
+
+    if (userStr.includes("模拟卡死")) {
+      await sseHang(req, res, 60_000);
+      return;
+    }
+
+    await sseText(res, "收到任务。");
+  });
+
   runningA = await startChild(dbPathA, token, {
-    AI_MODE: "mock",
-    WORKER_STEP_DELAY_MS: "80",
+    ...fixture.env,
     DESK_WORKER_IDLE_MS: "1200",
     DESK_WORKER_HARD_TIMEOUT_MS: "2200",
-    DESK_MOCK_STALL_MS: "20000",
   });
   const executablePath = resolveChromiumExecutable();
   browser = await chromium.launch({ executablePath, headless: true });
@@ -292,11 +480,9 @@ try {
     "服务强杀重启孤儿收口（无僵尸绿灯 + 幂等异常卡 + 秘书提示重启中断）",
     async () => {
       runningB1 = await startChild(dbPathB, token, {
-        AI_MODE: "mock",
-        WORKER_STEP_DELAY_MS: "50",
+        ...fixture.env,
         DESK_WORKER_IDLE_MS: "15000",
         DESK_WORKER_HARD_TIMEOUT_MS: "25000",
-        DESK_MOCK_STALL_MS: "60000",
       });
 
       const sendRes = await apiJson(
@@ -365,8 +551,7 @@ try {
 
       // Boot fresh server against same DB -> startup reconciliation must clear orphans & notify Secretary.
       runningB2 = await startChild(dbPathB, token, {
-        AI_MODE: "mock",
-        WORKER_STEP_DELAY_MS: "50",
+        ...fixture.env,
         DESK_WORKER_IDLE_MS: "15000",
         DESK_WORKER_HARD_TIMEOUT_MS: "25000",
       });
@@ -425,7 +610,7 @@ try {
       const b2Turns = collectTurns(runningB2.stdout());
       runningB2 = undefined;
 
-      runningB3 = await startChild(dbPathB, token, { AI_MODE: "mock" });
+      runningB3 = await startChild(dbPathB, token, TEST_LIVE_ENV);
       const b3Snap = await apiJson(runningB3.origin, token, "/api/v1/desk");
       assert.equal(
         b3Snap.data.attentionItems.filter(
@@ -436,25 +621,27 @@ try {
       );
 
       for (const t of b2Turns) {
-        assert.equal(t.mode, "stub");
-        assert.equal(t.paidLlmCalls, 0);
+        assert.equal(t.mode, "live");
+        assert(t.paidLlmCalls > 0);
       }
 
       return `orphan ${orphanWorkerId} reconciled -> interrupted badge + idempotent red card + callback notice`;
     },
   );
 
-  // Final zero-cost assertion across Phase A + Phase B.
+  // Final live loopback assertion across Phase A + Phase B.
   for (const stdoutText of [runningA.stdout(), runningB3?.stdout() ?? ""]) {
     const turns = collectTurns(stdoutText);
-    assert(turns.every((t) => t.mode === "stub" && t.paidLlmCalls === 0));
+    assert(turns.every((t) => t.mode === "live"));
   }
+  assert(fixture.getRequestCount() > 0, "P4 must exercise local OpenAI SSE HTTP fixture");
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (runningA) await stopChild(runningA.child).catch(() => {});
   if (runningB1) await stopChild(runningB1.child).catch(() => {});
   if (runningB2) await stopChild(runningB2.child).catch(() => {});
   if (runningB3) await stopChild(runningB3.child).catch(() => {});
+  if (fixture) await fixture.close().catch(() => {});
   await rm(tempDir, { recursive: true, force: true });
 }
 

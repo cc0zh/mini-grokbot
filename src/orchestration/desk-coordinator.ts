@@ -372,9 +372,7 @@ export class DeskCoordinator {
   }
 
   getRuntimeInfo(): DeskRuntimeInfo {
-    return this.env.AI_MODE === "live"
-      ? { aiMode: "live", modelId: this.env.OPENAI_MODEL?.trim() || null }
-      : { aiMode: "mock", modelId: "mock" };
+    return { aiMode: "live", modelId: this.env.OPENAI_MODEL?.trim() || null };
   }
 
   getDeskSnapshot(): DeskSnapshot {

@@ -14,6 +14,7 @@ import {
   linkifyPageRefsForMarkdown,
   markdownToInitialHtml,
 } from "../../../dist/web/desk/rich-markdown.js";
+import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const TOKEN = "living-page-v14-token";
 
@@ -63,7 +64,7 @@ export default async function verifyLivingPageV14() {
     }
   }
 
-  const service = createService({ dbPath, accessToken: TOKEN, env: { AI_MODE: "mock" } });
+  const service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
 
   try {
     // 1. Subpage tree & meta: rename + promote Hub swap + lone surrogate rejection

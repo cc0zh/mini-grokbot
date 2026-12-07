@@ -12,7 +12,7 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || process.env.PORT?.tri
   throw new Error("PORT must be an integer from 0 to 65535");
 }
 
-await resolveModelConfig(process.env);
+const modelConfig = await resolveModelConfig(process.env);
 const service = createService({
   dbPath: process.env.DB_PATH ?? "./mini-grokbot.sqlite",
   accessToken: process.env.ACCESS_TOKEN ?? "",
@@ -24,11 +24,9 @@ for (const path of ["/", "/assets/*", "/LICENSE", "/NOTICE"]) {
 }
 
 const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port }, (info) => {
-  const mode = process.env.AI_MODE ?? "mock";
-  const model = mode === "live" ? process.env.OPENAI_MODEL?.trim() : undefined;
-  const host = mode === "live" ? URL.parse(process.env.OPENAI_BASE_URL ?? "")?.hostname : undefined;
+  const host = URL.parse(modelConfig.baseUrl)?.hostname ?? "unknown";
   console.log(
-    `Mini-Grokbot ready at http://127.0.0.1:${info.port} mode=${mode}${mode === "live" ? ` model=${model} host=${host}` : ""}`,
+    `Mini-Grokbot ready at http://127.0.0.1:${info.port} mode=live model=${modelConfig.modelId} host=${host}`,
   );
 });
 function stop() {
