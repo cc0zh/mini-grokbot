@@ -46,6 +46,7 @@ import {
   secretaryFromRow,
   topicFromRow,
   updateScheduleStatusRow,
+  updateTopicRow,
   workerFromRow,
 } from "./command-desk-queries.js";
 import { decodeText, encodeText } from "./storage-text.js";
@@ -73,6 +74,7 @@ export class CommandDeskStore {
       capabilityPackIds: [...(input.capabilityPackIds ?? V1_CAPABILITY_PACK_IDS)],
       autoDispatch: input.autoDispatch ?? false,
       memoryDoc: input.memoryDoc ?? "",
+      archivedAt: null,
       createdAt: ts,
       updatedAt: ts,
     });
@@ -100,6 +102,13 @@ export class CommandDeskStore {
 
   listTopics(): Topic[] {
     return this.db.prepare("SELECT * FROM topics ORDER BY rowid").all().map(topicFromRow);
+  }
+
+  updateTopic(
+    topicId: string,
+    patch: { title?: string; memoryDoc?: string; archived?: boolean },
+  ): Topic | null {
+    return updateTopicRow(this.db, topicId, patch);
   }
 
   getTopicCapabilityPackIds(topicId: string): readonly CapabilityPackId[] {

@@ -51,10 +51,16 @@ export const deskTopicViewSchema = topicSchema.extend({
   pages: z.array(deskPageSummarySchema),
 });
 
+export const deskRuntimeInfoSchema = z.strictObject({
+  aiMode: z.enum(["mock", "live"]),
+  modelId: z.string().nullable(),
+});
+
 export const deskSnapshotSchema = z.strictObject({
   secretary: secretarySessionSchema,
   topics: z.array(deskTopicViewSchema),
   attentionItems: z.array(attentionItemSchema),
+  runtime: deskRuntimeInfoSchema,
   eventCursor: cursor,
   eventEpoch: id,
 });
@@ -81,6 +87,34 @@ export const createTopicBodySchema = z.strictObject({
     .string()
     .refine((text) => !text.includes("\0"))
     .optional(),
+});
+
+export const updateTopicBodySchema = z
+  .strictObject({
+    title: nonblankText.refine((text) => !text.includes("\0")).optional(),
+    memoryDoc: z
+      .string()
+      .refine((text) => !text.includes("\0"))
+      .optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine(
+    (value) =>
+      value.title !== undefined || value.memoryDoc !== undefined || value.archived !== undefined,
+    { message: "at least one field is required" },
+  );
+
+export const deskDeletePageResponseSchema = z.strictObject({
+  deleted: z.literal(true),
+  pageId: id,
+  topicId: id,
+});
+
+export const deskExportPageMarkdownResponseSchema = z.strictObject({
+  pageId: id,
+  title: z.string(),
+  filename: z.string(),
+  markdown: z.string(),
 });
 
 export const deskSendMessageBodySchema = z.strictObject({
@@ -207,6 +241,7 @@ export const deskApplyPageChangeBodySchema = z.strictObject({
 
 export const deskUpdateReasonSchema = z.enum([
   "topic_created",
+  "topic_updated",
   "message_committed",
   "attention_updated",
   "worker_updated",
@@ -280,6 +315,20 @@ export const httpEndpoints = {
     request: { headers: privateHeaders, params: null, body: createTopicBodySchema },
     json: { 201: deskTopicViewSchema, ...mutationErrors },
   },
+  updateTopic: {
+    method: "PATCH",
+    path: "/api/v1/desk/topics/:topicId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: updateTopicBodySchema,
+    },
+    json: {
+      200: deskTopicViewSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
   deskSession: {
     method: "GET",
     path: "/api/v1/desk/sessions/:threadId",
@@ -352,6 +401,35 @@ export const httpEndpoints = {
     },
     json: {
       200: deskPageDetailSchema,
+      ...commonErrors,
+      404: apiError("page_not_found"),
+    },
+  },
+  deskDeletePage: {
+    method: "DELETE",
+    path: "/api/v1/desk/pages/:pageId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: null,
+    },
+    json: {
+      200: deskDeletePageResponseSchema,
+      ...commonErrors,
+      404: apiError("page_not_found"),
+      409: apiError("cannot_delete_hub_page"),
+    },
+  },
+  deskExportPageMarkdown: {
+    method: "GET",
+    path: "/api/v1/desk/pages/:pageId/export",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: null,
+    },
+    json: {
+      200: deskExportPageMarkdownResponseSchema,
       ...commonErrors,
       404: apiError("page_not_found"),
     },
@@ -526,39 +604,3 @@ export const httpEndpoints = {
     },
   },
 } as const;
-
-export type DeskPageSummary = z.infer<typeof deskPageSummarySchema>;
-export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
-export type DeskTopicView = z.infer<typeof deskTopicViewSchema>;
-export type DeskSnapshot = z.infer<typeof deskSnapshotSchema>;
-export type DeskSessionSnapshot = z.infer<typeof deskSessionSnapshotSchema>;
-export type CreateTopicBody = z.infer<typeof createTopicBodySchema>;
-export type DeskSendMessageBody = z.infer<typeof deskSendMessageBodySchema>;
-export type DeskBlockedToolAttempt = z.infer<typeof deskBlockedToolAttemptSchema>;
-export type DeskSendMessageResponse = z.infer<typeof deskSendMessageResponseSchema>;
-export type DeskResolveAttentionDecision = z.infer<typeof deskResolveAttentionDecisionSchema>;
-export type DeskResolveAttentionBody = z.infer<typeof deskResolveAttentionBodySchema>;
-export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
-export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
-export type DeskPageDetail = z.infer<typeof deskPageDetailSchema>;
-export type DeskSetPageCheckStateBody = z.infer<typeof deskSetPageCheckStateBodySchema>;
-export type DeskCreatePageAnnotationBody = z.infer<typeof deskCreatePageAnnotationBodySchema>;
-export type DeskSubmitPageAnnotationsBody = z.infer<typeof deskSubmitPageAnnotationsBodySchema>;
-export type DeskSubmitPageAnnotationsResponse = z.infer<
-  typeof deskSubmitPageAnnotationsResponseSchema
->;
-export type DeskApplyPageChangeBody = z.infer<typeof deskApplyPageChangeBodySchema>;
-export type DeskCreateTopicPageBody = z.infer<typeof deskCreateTopicPageBodySchema>;
-export type DeskUserEditPageBlockBody = z.infer<typeof deskUserEditPageBlockBodySchema>;
-export type DeskUserMutatePageBlocksBody = z.infer<typeof deskUserMutatePageBlocksBodySchema>;
-export type DeskRevertPageBlockBody = z.infer<typeof deskRevertPageBlockBodySchema>;
-export type DeskResolvePageSuggestionBody = z.infer<typeof deskResolvePageSuggestionBodySchema>;
-export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
-export type DeskSseEventName = keyof typeof deskSseEvents;
-export type DeskSseEvent = {
-  [Name in DeskSseEventName]: {
-    id: number;
-    event: Name;
-    data: z.infer<(typeof deskSseEvents)[Name]>;
-  };
-}[DeskSseEventName];

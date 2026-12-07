@@ -557,3 +557,22 @@ export function updatePageAnnotationsStatus(
   }
   return updated;
 }
+
+export function deleteTopicSubpageByUser(
+  db: DatabaseSync,
+  pageId: string,
+):
+  | { ok: true; pageId: string; topicId: string }
+  | { ok: false; code: "page_not_found" | "cannot_delete_hub_page" } {
+  const row = db.prepare("SELECT id, topic_id, kind FROM pages WHERE id = ?").get(pageId);
+  if (!row) return { ok: false, code: "page_not_found" };
+  if (row.kind === "hub") return { ok: false, code: "cannot_delete_hub_page" };
+  db.prepare("UPDATE attention_items SET page_id = NULL WHERE page_id = ?").run(pageId);
+  db.prepare("DELETE FROM page_annotations WHERE page_id = ?").run(pageId);
+  db.prepare("DELETE FROM page_checkstates WHERE page_id = ?").run(pageId);
+  db.prepare("DELETE FROM page_block_revisions WHERE page_id = ?").run(pageId);
+  db.prepare("DELETE FROM page_block_suggestions WHERE page_id = ?").run(pageId);
+  db.prepare("DELETE FROM page_blocks WHERE page_id = ?").run(pageId);
+  db.prepare("DELETE FROM pages WHERE id = ?").run(pageId);
+  return { ok: true, pageId: String(row.id), topicId: String(row.topic_id) };
+}

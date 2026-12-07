@@ -199,6 +199,7 @@ export const topicSchema = z.strictObject({
     .refine((ids) => new Set(ids).size === ids.length),
   autoDispatch: z.boolean(),
   memoryDoc: z.string().refine((text) => !text.includes("\0")),
+  archivedAt: timestamp.nullable().default(null),
   createdAt: timestamp,
   updatedAt: timestamp,
 });

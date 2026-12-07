@@ -1,12 +1,12 @@
 {
   "planes": {
-    "contracts": 3,
+    "contracts": 4,
     "governance": 2,
     "orchestration": 11,
     "runtime": 11,
     "state": 8,
     "transport": 2,
-    "web": 22
+    "web": 25
   },
   "planeEdges": [
     "governance -> contracts",
@@ -23,7 +23,7 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 14,
+  "schemaVersion": 15,
   "tables": [
     "attention_items",
     "bots",
@@ -56,12 +56,15 @@
     "write_page (write)"
   ],
   "endpoints": [
+    "DELETE /api/v1/desk/pages/:pageId (deskDeletePage)",
     "DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
     "GET /api/v1/desk/pages/:pageId (deskGetPage)",
+    "GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
     "PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)",
+    "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
     "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
     "POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)",
@@ -120,6 +123,7 @@
     ],
     "deskUpdateReasonSchema": [
       "topic_created",
+      "topic_updated",
       "message_committed",
       "attention_updated",
       "worker_updated",

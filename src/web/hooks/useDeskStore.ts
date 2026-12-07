@@ -9,16 +9,10 @@ import type {
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
 import { ApiError, createDeskApi } from "../desk-api.js";
-import {
-  applyOptimisticCheckState,
-  reduceLiveStreamEvent,
-  rollbackOptimisticCheckState,
-} from "./desk-stream-state.js";
+import { reduceLiveStreamEvent } from "./desk-stream-state.js";
+import { type OpenPageState, useDeskPageActions } from "./useDeskPageActions.js";
 
-export interface OpenPageState {
-  page: DeskPageDetail;
-  topicTitle: string;
-}
+export type { OpenPageState };
 
 export function useDeskStore(request: typeof fetch, credential?: string) {
   const [api] = useState(() => createDeskApi(request, credential));
@@ -40,7 +34,6 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
   const openPageIdRef = useRef<string | null>(null);
-  const checkQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
 
   const refreshTimerRef = useRef<number | null>(null);
   const loadInFlightRef = useRef<Promise<{
@@ -336,6 +329,36 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
+  const updateTopic = useCallback(
+    async (topicId: string, patch: { title?: string; memoryDoc?: string; archived?: boolean }) => {
+      const updated = await api.updateTopic(topicId, patch);
+      if (patch.archived === true && selectedTopicId === topicId) {
+        const nextActive = desk?.topics.find((t) => t.id !== topicId && !t.archivedAt);
+        setSelectedTopicId(nextActive?.id ?? "");
+      } else if (patch.archived === false && !selectedTopicId) {
+        setSelectedTopicId(updated.id);
+      }
+      await loadAll(activeThreadRef.current);
+      return updated;
+    },
+    [api, desk?.topics, loadAll, selectedTopicId],
+  );
+
+  const deletePage = useCallback(
+    async (pageId: string) => {
+      const res = await api.deletePage(pageId);
+      if (openPageIdRef.current === pageId) {
+        openPageIdRef.current = null;
+        setOpenPage(null);
+      }
+      await loadAll(activeThreadRef.current);
+      return res;
+    },
+    [api, loadAll],
+  );
+
+  const exportPageMarkdown = useCallback((pageId: string) => api.exportPageMarkdown(pageId), [api]);
+
   const createTopicPage = useCallback(
     async (topicId: string, hasHub: boolean) => {
       const topic = topicMap.get(topicId);
@@ -409,191 +432,16 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll, promotingBusy, topicMap],
   );
 
-  const toggleCheck = useCallback(
-    (pageId: string, blockId: string, checked: boolean) => {
-      const queueKey = `${pageId}:${blockId}`;
-      const previousQueue = checkQueuesRef.current.get(queueKey) ?? Promise.resolve();
-
-      const nextTask = previousQueue
-        .catch(() => {})
-        .then(async () => {
-          let previousEntry: DeskPageDetail["checkStates"][number] | undefined;
-          let hadEntry = false;
-
-          // Client-first optimistic patch (next-frame instant response)
-          setOpenPage((prev) => {
-            if (!prev || prev.page.id !== pageId) return prev;
-            const patched = applyOptimisticCheckState(prev.page, blockId, checked);
-            previousEntry = patched.previousEntry;
-            hadEntry = patched.hadEntry;
-            return { ...prev, page: patched.nextPage };
-          });
-
-          try {
-            await api.setPageCheckState(pageId, blockId, checked);
-            const updated = await api.getPage(pageId);
-            syncOpenPage(updated);
-          } catch (error) {
-            // Roll back optimistic checkState on failure
-            setOpenPage((prev) => {
-              if (!prev || prev.page.id !== pageId) return prev;
-              return {
-                ...prev,
-                page: rollbackOptimisticCheckState(prev.page, blockId, hadEntry, previousEntry),
-              };
-            });
-            throw error;
-          }
-        });
-
-      const tracked = nextTask.finally(() => {
-        if (checkQueuesRef.current.get(queueKey) === tracked) {
-          checkQueuesRef.current.delete(queueKey);
-        }
-      });
-      checkQueuesRef.current.set(queueKey, tracked);
-      return nextTask;
-    },
-    [api, syncOpenPage],
-  );
-
-  const addAnnotation = useCallback(
-    async (pageId: string, blockId: string, body: string) => {
-      await api.createPageAnnotation(pageId, { blockId, body });
-      const updated = await api.getPage(pageId);
-      syncOpenPage(updated);
-    },
-    [api, syncOpenPage],
-  );
-
-  const deleteAnnotation = useCallback(
-    async (pageId: string, annotationId: string) => {
-      let removedAnnotation: DeskPageDetail["annotations"][number] | undefined;
-      let removedIndex = -1;
-
-      setOpenPage((prev) => {
-        if (!prev || prev.page.id !== pageId) return prev;
-        removedIndex = prev.page.annotations.findIndex((a) => a.id === annotationId);
-        if (removedIndex === -1) return prev;
-        removedAnnotation = prev.page.annotations[removedIndex];
-        return {
-          ...prev,
-          page: {
-            ...prev.page,
-            annotations: prev.page.annotations.filter((a) => a.id !== annotationId),
-          },
-        };
-      });
-
-      try {
-        await api.deletePageAnnotation(pageId, annotationId);
-        const updated = await api.getPage(pageId);
-        syncOpenPage(updated);
-      } catch (error) {
-        if (removedAnnotation) {
-          const restored = removedAnnotation;
-          setOpenPage((prev) => {
-            if (!prev || prev.page.id !== pageId) return prev;
-            if (prev.page.annotations.some((a) => a.id === restored.id)) return prev;
-            const nextAnnotations = [...prev.page.annotations];
-            const insertAt =
-              removedIndex >= 0 && removedIndex <= nextAnnotations.length
-                ? removedIndex
-                : nextAnnotations.length;
-            nextAnnotations.splice(insertAt, 0, restored);
-            return { ...prev, page: { ...prev.page, annotations: nextAnnotations } };
-          });
-        }
-        throw error;
-      }
-    },
-    [api, syncOpenPage],
-  );
-
-  const submitAnnotations = useCallback(
-    async (pageId: string) => {
-      if (submittingAnnotations) return;
-      setSubmittingAnnotations(true);
-      setBannerError("");
-      try {
-        await api.submitPageAnnotations(pageId, crypto.randomUUID());
-        await loadAll(activeThreadRef.current);
-      } catch (error) {
-        setBannerError(
-          error instanceof ApiError
-            ? `提交修订失败：${error.code}`
-            : "交给搭档修订失败，请稍后重试。",
-        );
-      } finally {
-        setSubmittingAnnotations(false);
-      }
-    },
-    [api, loadAll, submittingAnnotations],
-  );
-
-  const editBlock = useCallback(
-    async (
-      pageId: string,
-      blockId: string,
-      patch: { text?: string; locked?: boolean; expectedBlockVersion?: number },
-    ) => {
-      try {
-        const updated = await api.editPageBlock(pageId, blockId, patch);
-        syncOpenPage(updated);
-        await loadAll(activeThreadRef.current);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 409) {
-          const latest = await api.getPage(pageId).catch(() => null);
-          if (latest) syncOpenPage(latest);
-        }
-        throw error;
-      }
-    },
-    [api, loadAll, syncOpenPage],
-  );
-
-  const insertBlock = useCallback(
-    async (pageId: string, afterBlockId: string | null, text: string) => {
-      const updated = await api.mutatePageBlocks(pageId, {
-        operation: "insert_block",
-        afterBlockId,
-        text,
-      });
-      syncOpenPage(updated);
-      await loadAll(activeThreadRef.current);
-    },
-    [api, loadAll, syncOpenPage],
-  );
-
-  const deleteBlock = useCallback(
-    async (pageId: string, blockId: string) => {
-      const updated = await api.mutatePageBlocks(pageId, {
-        operation: "delete_block",
-        blockId,
-      });
-      syncOpenPage(updated);
-      await loadAll(activeThreadRef.current);
-    },
-    [api, loadAll, syncOpenPage],
-  );
-
-  const revertBlock = useCallback(
-    async (pageId: string, blockId: string, revisionId?: string) => {
-      const updated = await api.revertPageBlock(pageId, blockId, revisionId ? { revisionId } : {});
-      syncOpenPage(updated);
-      await loadAll(activeThreadRef.current);
-    },
-    [api, loadAll, syncOpenPage],
-  );
-
-  const resolveSuggestion = useCallback(
-    async (pageId: string, suggestionId: string, decision: "accept" | "dismiss") => {
-      const updated = await api.resolvePageSuggestion(pageId, suggestionId, decision);
-      syncOpenPage(updated);
-      await loadAll(activeThreadRef.current);
-    },
-    [api, loadAll, syncOpenPage],
-  );
+  const pageActions = useDeskPageActions({
+    api,
+    activeThreadRef,
+    loadAll,
+    syncOpenPage,
+    setOpenPage,
+    setBannerError,
+    submittingAnnotations,
+    setSubmittingAnnotations,
+  });
 
   return {
     desk,
@@ -623,16 +471,11 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     handBackWorker,
     stopWorker,
     createTopic,
+    updateTopic,
     createTopicPage,
+    deletePage,
+    exportPageMarkdown,
     promoteMessageToPage,
-    toggleCheck,
-    addAnnotation,
-    deleteAnnotation,
-    submitAnnotations,
-    editBlock,
-    insertBlock,
-    deleteBlock,
-    revertBlock,
-    resolveSuggestion,
+    ...pageActions,
   };
 }

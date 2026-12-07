@@ -7,6 +7,7 @@ import {
   type DeskResolveAttentionDecision,
   type DeskResolvePageSuggestionBody,
   type DeskRevertPageBlockBody,
+  type DeskRuntimeInfo,
   type DeskSendMessageBody,
   type DeskSendMessageResponse,
   type DeskSessionSnapshot,
@@ -20,6 +21,7 @@ import {
   type SecretarySession,
   type Topic,
   type TopicPage,
+  type UpdateTopicBody,
   type UserMessage,
   V1_CAPABILITY_PACK_IDS,
   type WorkerSession,
@@ -36,7 +38,9 @@ import {
   createPageAnnotationOp,
   createTopicPageOp,
   deletePageAnnotationOp,
+  deletePageOp,
   editPageBlockByUserOp,
+  exportPageMarkdownOp,
   mutatePageBlocksByUserOp,
   resolvePageSuggestionOp,
   revertPageBlockOp,
@@ -365,6 +369,12 @@ export class DeskCoordinator {
     };
   }
 
+  getRuntimeInfo(): DeskRuntimeInfo {
+    return this.env.AI_MODE === "live"
+      ? { aiMode: "live", modelId: this.env.OPENAI_MODEL?.trim() || null }
+      : { aiMode: "mock", modelId: "mock" };
+  }
+
   getDeskSnapshot(): DeskSnapshot {
     return this.store.transaction(() => {
       const secretary: SecretarySession = this.store.ensureSecretarySession();
@@ -374,6 +384,7 @@ export class DeskCoordinator {
         secretary,
         topics,
         attentionItems,
+        runtime: this.getRuntimeInfo(),
         eventCursor: this.events.cursor(),
         eventEpoch: this.events.eventEpoch,
       };
@@ -393,6 +404,23 @@ export class DeskCoordinator {
     });
     this.emitUpdate("topic_created", { topicId: view.id });
     return view;
+  }
+
+  updateTopic(
+    topicId: string,
+    body: UpdateTopicBody,
+  ): { status: 200; data: DeskTopicView } | { status: 404; code: "topic_not_found" } {
+    const view = this.store.transaction(() => {
+      const updated = this.store.updateTopic(topicId, {
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.memoryDoc !== undefined ? { memoryDoc: body.memoryDoc } : {}),
+        ...(body.archived !== undefined ? { archived: body.archived } : {}),
+      });
+      return updated ? this.buildTopicView(updated) : null;
+    });
+    if (!view) return { status: 404, code: "topic_not_found" };
+    this.emitUpdate("topic_updated", { topicId: view.id });
+    return { status: 200, data: view };
   }
 
   getSessionSnapshot(threadId: string): DeskSessionSnapshot | null {
@@ -453,6 +481,14 @@ export class DeskCoordinator {
 
   createTopicPage(topicId: string, body: DeskCreateTopicPageBody) {
     return createTopicPageOp(this.ctx, topicId, body);
+  }
+
+  deletePage(pageId: string) {
+    return deletePageOp(this.ctx, pageId);
+  }
+
+  exportPageMarkdown(pageId: string) {
+    return exportPageMarkdownOp(this.ctx, pageId);
   }
 
   editPageBlockByUser(pageId: string, blockId: string, body: DeskUserEditPageBlockBody) {

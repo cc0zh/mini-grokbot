@@ -13,7 +13,7 @@ import {
 
 export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituationSnapshot {
   return ctx.store.transaction(() => {
-    const topics = ctx.store.listTopics();
+    const topics = ctx.store.listTopics().filter((t) => !t.archivedAt);
     const openItems = ctx.store.listAttentionItems({ status: "open" });
     return {
       openAttentionCount: openItems.length,

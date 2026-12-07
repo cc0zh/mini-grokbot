@@ -34,7 +34,7 @@ const pageKinds = sqlEnum(pageKindSchema.options);
 const pageBlockEditors = sqlEnum(pageBlockEditorSchema.options);
 const pageBlockSuggestionStatuses = sqlEnum(pageBlockSuggestionStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 14;
+const schemaVersion = 15;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const threadsDefinition = `(
@@ -107,6 +107,7 @@ const topicsTableSql = `
     capability_pack_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(capability_pack_ids) = 'array'),
     auto_dispatch INTEGER NOT NULL DEFAULT 0 CHECK (auto_dispatch IN (0, 1)),
     memory_doc TEXT NOT NULL DEFAULT '' CHECK (instr(memory_doc, char(0)) = 0),
+    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   ) STRICT;
@@ -340,7 +341,7 @@ export function openDatabase(path: string): DatabaseSync {
     const isFreshEmpty =
       version === 0 &&
       !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
-    if (!isFreshEmpty && version !== 13 && version !== schemaVersion) {
+    if (!isFreshEmpty && version !== 13 && version !== 14 && version !== schemaVersion) {
       throw new Error(
         `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
       );
@@ -354,8 +355,18 @@ export function openDatabase(path: string): DatabaseSync {
       `);
     }
 
+    if (version === 13 || version === 14) {
+      const topicCols = db
+        .prepare("PRAGMA table_info(topics)")
+        .all()
+        .map((row) => String(row.name));
+      if (!topicCols.includes("archived_at")) {
+        db.exec("ALTER TABLE topics ADD COLUMN archived_at TEXT;");
+      }
+    }
+
     db.exec(schema); // Also creates/recreates indexes and triggers if missing.
-    if (version === 13 && db.prepare("PRAGMA foreign_key_check").get()) {
+    if ((version === 13 || version === 14) && db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);

@@ -3,6 +3,8 @@ import type {
   BotMessage,
   DeskApplyPageChangeBody,
   DeskCreateTopicPageBody,
+  DeskDeletePageResponse,
+  DeskExportPageMarkdownResponse,
   DeskPageDetail,
   DeskResolvePageSuggestionBody,
   DeskRevertPageBlockBody,
@@ -19,11 +21,13 @@ import {
   createTopicPageByUser,
   deletePageAnnotation,
   deletePageBlockByUser,
+  deleteTopicSubpageByUser,
   editPageBlockByUser,
   getPageTopicId,
   insertPageBlockByUser,
   readPageById,
   readPageDetail,
+  renderPageMarkdown,
   resolvePageBlockSuggestion,
   revertPageBlockRevision,
   setPageBlockCheckState,
@@ -530,4 +534,33 @@ export async function submitPageAnnotationsOp(
       blockedToolAttempts: [],
     },
   };
+}
+
+export function deletePageOp(
+  ctx: DeskRuntimeContext,
+  pageId: string,
+):
+  | { status: 200; data: DeskDeletePageResponse }
+  | { status: 404; code: "page_not_found" }
+  | { status: 409; code: "cannot_delete_hub_page" } {
+  const res = ctx.store.transaction(() => deleteTopicSubpageByUser(ctx.db, pageId));
+  if (!res.ok) {
+    return res.code === "page_not_found"
+      ? { status: 404, code: res.code }
+      : { status: 409, code: res.code };
+  }
+  ctx.emitUpdate("page_updated", { topicId: res.topicId, pageId: res.pageId });
+  return {
+    status: 200,
+    data: { deleted: true, pageId: res.pageId, topicId: res.topicId },
+  };
+}
+
+export function exportPageMarkdownOp(
+  ctx: DeskRuntimeContext,
+  pageId: string,
+): { status: 200; data: DeskExportPageMarkdownResponse } | { status: 404; code: "page_not_found" } {
+  const detail = ctx.store.transaction(() => readPageDetail(ctx.db, pageId), "BEGIN");
+  if (!detail) return { status: 404, code: "page_not_found" };
+  return { status: 200, data: renderPageMarkdown(detail) };
 }
