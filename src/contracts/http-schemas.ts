@@ -236,6 +236,15 @@ export const deskUserEditPageBlockBodySchema = z
     message: "text or locked is required",
   });
 
+export const deskUpdatePageMetaBodySchema = z
+  .strictObject({
+    title: nonblankText.refine((text) => !text.includes("\0")).optional(),
+    makeHub: z.literal(true).optional(),
+  })
+  .refine((value) => value.title !== undefined || value.makeHub === true, {
+    message: "title or makeHub is required",
+  });
+
 export const deskUserMutatePageBlocksBodySchema = z.discriminatedUnion("operation", [
   z.strictObject({
     operation: z.literal("insert_block"),
@@ -245,6 +254,10 @@ export const deskUserMutatePageBlocksBodySchema = z.discriminatedUnion("operatio
   z.strictObject({
     operation: z.literal("delete_block"),
     blockId: id,
+  }),
+  z.strictObject({
+    operation: z.literal("reorder_blocks"),
+    orderedBlockIds: z.array(id).min(1),
   }),
 ]);
 

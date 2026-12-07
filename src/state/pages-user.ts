@@ -1,21 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import {
-  type DeskPageDetail,
-  type PageAnnotation,
-  type PageAnnotationStatus,
-  type PageCheckState,
-  type PageKind,
-  pageAnnotationSchema,
-  pageCheckStateSchema,
-} from "../contracts/index.js";
-import {
-  assertPageTopicAccess,
-  derivePageTitle,
-  nowIso,
-  readPageDetail,
-  recordBlockRevision,
-} from "./pages-read.js";
+import type { DeskPageDetail, PageKind } from "../contracts/index.js";
+import { derivePageTitle, nowIso, readPageDetail, recordBlockRevision } from "./pages-read.js";
 import { decodeText, encodeText } from "./storage-text.js";
 
 export function createTopicPageByUser(
@@ -368,194 +354,84 @@ export function resolvePageBlockSuggestion(
   return { ok: true, page: detail };
 }
 
-export function setPageBlockCheckState(
+export function updatePageMetaByUser(
   db: DatabaseSync,
   input: {
     pageId: string;
-    blockId: string;
-    checked: boolean;
-    actorTopicId?: string;
+    title?: string;
+    makeHub?: true;
     now?: string;
   },
-):
-  | { ok: true; checkState: PageCheckState }
-  | { ok: false; code: "page_not_found" | "cross_topic_denied" | "unknown_block" } {
-  const access = assertPageTopicAccess(db, input.pageId, input.actorTopicId);
-  if (!access.ok) return access;
-  const block = db
-    .prepare("SELECT 1 FROM page_blocks WHERE page_id = ? AND id = ?")
-    .get(input.pageId, input.blockId);
-  if (!block) return { ok: false, code: "unknown_block" };
-  const updatedAt = input.now ?? nowIso();
-  db.prepare(
-    `INSERT INTO page_checkstates (page_id, block_id, checked, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(page_id, block_id) DO UPDATE SET
-       checked = excluded.checked,
-       updated_at = excluded.updated_at`,
-  ).run(input.pageId, input.blockId, input.checked ? 1 : 0, updatedAt);
-  return {
-    ok: true,
-    checkState: pageCheckStateSchema.parse({
-      pageId: input.pageId,
-      blockId: input.blockId,
-      checked: input.checked,
-      updatedAt,
-    }),
-  };
-}
-
-export function listPageCheckStates(
-  db: DatabaseSync,
-  pageId: string,
-  actorTopicId?: string,
-):
-  | { ok: true; checkStates: PageCheckState[] }
-  | { ok: false; code: "page_not_found" | "cross_topic_denied" } {
-  const access = assertPageTopicAccess(db, pageId, actorTopicId);
-  if (!access.ok) return access;
-  const rows = db
-    .prepare(
-      `SELECT pc.page_id AS pageId, pc.block_id AS blockId, pc.checked, pc.updated_at AS updatedAt
-       FROM page_checkstates pc
-       JOIN page_blocks pb ON pb.page_id = pc.page_id AND pb.id = pc.block_id
-       WHERE pc.page_id = ? ORDER BY pb.position`,
-    )
-    .all(pageId);
-  return {
-    ok: true,
-    checkStates: rows.map((row) =>
-      pageCheckStateSchema.parse({
-        pageId: row.pageId,
-        blockId: row.blockId,
-        checked: Number(row.checked) === 1,
-        updatedAt: row.updatedAt,
-      }),
-    ),
-  };
-}
-
-export function addPageAnnotation(
-  db: DatabaseSync,
-  input: {
-    pageId: string;
-    blockId: string;
-    body: string;
-    actorTopicId?: string;
-    now?: string;
-  },
-):
-  | { ok: true; annotation: PageAnnotation }
-  | { ok: false; code: "page_not_found" | "cross_topic_denied" | "unknown_block" } {
-  const access = assertPageTopicAccess(db, input.pageId, input.actorTopicId);
-  if (!access.ok) return access;
-  const block = db
-    .prepare("SELECT 1 FROM page_blocks WHERE page_id = ? AND id = ?")
-    .get(input.pageId, input.blockId);
-  if (!block) return { ok: false, code: "unknown_block" };
+): { ok: true; page: DeskPageDetail } | { ok: false; code: "page_not_found" } {
+  const row = db.prepare("SELECT id, topic_id, kind FROM pages WHERE id = ?").get(input.pageId);
+  if (!row) return { ok: false, code: "page_not_found" };
   const ts = input.now ?? nowIso();
-  const id = randomUUID();
-  const annotation = pageAnnotationSchema.parse({
-    id,
-    pageId: input.pageId,
-    blockId: input.blockId,
-    body: input.body,
-    status: "open",
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  db.prepare(
-    `INSERT INTO page_annotations (id, page_id, block_id, body, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'open', ?, ?)`,
-  ).run(id, input.pageId, input.blockId, encodeText(annotation.body), ts, ts);
-  return { ok: true, annotation };
-}
-
-export function listPageAnnotations(
-  db: DatabaseSync,
-  pageId: string,
-  actorTopicId?: string,
-):
-  | { ok: true; annotations: PageAnnotation[] }
-  | { ok: false; code: "page_not_found" | "cross_topic_denied" } {
-  const access = assertPageTopicAccess(db, pageId, actorTopicId);
-  if (!access.ok) return access;
-  const rows = db
-    .prepare(
-      `SELECT id, page_id AS pageId, block_id AS blockId, body, status, created_at AS createdAt, updated_at AS updatedAt
-       FROM page_annotations WHERE page_id = ? ORDER BY created_at, id`,
-    )
-    .all(pageId);
-  return {
-    ok: true,
-    annotations: rows.map((row) =>
-      pageAnnotationSchema.parse({
-        id: row.id,
-        pageId: row.pageId,
-        blockId: row.blockId,
-        body: decodeText(row.body),
-        status: row.status,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      }),
-    ),
-  };
-}
-
-export function deletePageAnnotation(
-  db: DatabaseSync,
-  input: {
-    pageId: string;
-    annotationId: string;
-    actorTopicId?: string;
-  },
-):
-  | { ok: true; id: string }
-  | { ok: false; code: "page_not_found" | "cross_topic_denied" | "annotation_not_found" } {
-  const access = assertPageTopicAccess(db, input.pageId, input.actorTopicId);
-  if (!access.ok) return access;
-  const deleted = db
-    .prepare("DELETE FROM page_annotations WHERE page_id = ? AND id = ?")
-    .run(input.pageId, input.annotationId);
-  return deleted.changes > 0
-    ? { ok: true, id: input.annotationId }
-    : { ok: false, code: "annotation_not_found" };
-}
-
-export function updatePageAnnotationsStatus(
-  db: DatabaseSync,
-  input: {
-    pageId: string;
-    annotationIds: readonly string[];
-    status: PageAnnotationStatus;
-    now?: string;
-  },
-): PageAnnotation[] {
-  if (input.annotationIds.length === 0) return [];
-  const ts = input.now ?? nowIso();
-  const stmt = db.prepare(
-    `UPDATE page_annotations SET status = ?, updated_at = ?
-     WHERE page_id = ? AND id = ?
-     RETURNING id, page_id AS pageId, block_id AS blockId, body, status, created_at AS createdAt, updated_at AS updatedAt`,
-  );
-  const updated: PageAnnotation[] = [];
-  for (const annotationId of input.annotationIds) {
-    const row = stmt.get(input.status, ts, input.pageId, annotationId);
-    if (row) {
-      updated.push(
-        pageAnnotationSchema.parse({
-          id: row.id,
-          pageId: row.pageId,
-          blockId: row.blockId,
-          body: decodeText(row.body),
-          status: row.status,
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
-        }),
-      );
-    }
+  if (input.makeHub === true && row.kind !== "hub") {
+    db.prepare(
+      "UPDATE pages SET kind = 'subpage', updated_at = ? WHERE topic_id = ? AND kind = 'hub' AND id <> ?",
+    ).run(ts, String(row.topic_id), input.pageId);
+    db.prepare("UPDATE pages SET kind = 'hub', updated_at = ? WHERE id = ?").run(ts, input.pageId);
   }
-  return updated;
+  if (input.title !== undefined) {
+    db.prepare("UPDATE pages SET title = ?, updated_at = ? WHERE id = ?").run(
+      encodeText(input.title.trim()),
+      ts,
+      input.pageId,
+    );
+  }
+  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+    ts,
+    input.pageId,
+  );
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
+}
+
+export function reorderPageBlocksByUser(
+  db: DatabaseSync,
+  input: {
+    pageId: string;
+    orderedBlockIds: readonly string[];
+    now?: string;
+  },
+):
+  | { ok: true; page: DeskPageDetail }
+  | { ok: false; code: "page_not_found" | "invalid_block_order" } {
+  const page = db.prepare("SELECT id FROM pages WHERE id = ?").get(input.pageId);
+  if (!page) return { ok: false, code: "page_not_found" };
+  const existing = db
+    .prepare("SELECT id FROM page_blocks WHERE page_id = ? ORDER BY position")
+    .all(input.pageId)
+    .map((item) => String(item.id));
+  if (input.orderedBlockIds.length !== existing.length) {
+    return { ok: false, code: "invalid_block_order" };
+  }
+  const existingSet = new Set(existing);
+  const seen = new Set<string>();
+  for (const blockId of input.orderedBlockIds) {
+    if (!existingSet.has(blockId) || seen.has(blockId)) {
+      return { ok: false, code: "invalid_block_order" };
+    }
+    seen.add(blockId);
+  }
+  const offset = existing.length + 10;
+  db.prepare("UPDATE page_blocks SET position = position + ? WHERE page_id = ?").run(
+    offset,
+    input.pageId,
+  );
+  const setPos = db.prepare("UPDATE page_blocks SET position = ? WHERE page_id = ? AND id = ?");
+  for (const [index, blockId] of input.orderedBlockIds.entries()) {
+    setPos.run(index, input.pageId, blockId);
+  }
+  const ts = input.now ?? nowIso();
+  db.prepare("UPDATE pages SET version = version + 1, updated_at = ? WHERE id = ?").run(
+    ts,
+    input.pageId,
+  );
+  const detail = readPageDetail(db, input.pageId);
+  if (!detail) return { ok: false, code: "page_not_found" };
+  return { ok: true, page: detail };
 }
 
 export function deleteTopicSubpageByUser(

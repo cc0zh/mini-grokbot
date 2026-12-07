@@ -315,6 +315,7 @@ export function CommandDeskApp({
                       <FullWidthPageReader
                         page={store.openPage.page}
                         topicTitle={store.openPage.topicTitle}
+                        topicPages={openPageTopic?.pages ?? []}
                         layoutMode={pageLayoutMode}
                         liveActivity={openPageLiveActivity}
                         pendingApprovalItem={openPagePendingApproval}
@@ -340,6 +341,9 @@ export function CommandDeskApp({
                           store.insertBlock(openPageId, afterBlockId, text)
                         }
                         onDeleteBlock={(blockId) => store.deleteBlock(openPageId, blockId)}
+                        onReorderBlocks={(orderedBlockIds) =>
+                          store.reorderBlocks(openPageId, orderedBlockIds).then(() => {})
+                        }
                         onRevertBlock={(blockId, revisionId) =>
                           store.revertBlock(openPageId, blockId, revisionId)
                         }
@@ -354,9 +358,16 @@ export function CommandDeskApp({
                           await store.resolveAttention(item, "resolve");
                         }}
                         onExportMarkdown={() => store.exportPageMarkdown(openPageId)}
+                        onRenamePage={(title) =>
+                          store.updatePageMeta(openPageId, { title }).then(() => {})
+                        }
+                        onPromoteToHub={() =>
+                          store.updatePageMeta(openPageId, { makeHub: true }).then(() => {})
+                        }
                         onDeletePage={async () => {
                           await store.deletePage(openPageId);
                         }}
+                        onOpenPage={handleOpenPage}
                         onClose={store.closePage}
                       />
                     </motion.div>

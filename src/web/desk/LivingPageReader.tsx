@@ -4,11 +4,13 @@ import type {
   AttentionItem,
   DeskExportPageMarkdownResponse,
   DeskPageDetail,
+  DeskPageSummary,
   PageAnnotation,
   PageBlockRevision,
   PageBlockSuggestion,
 } from "../../contracts/index.js";
 import { ApiError } from "../desk-api.js";
+import { useBlockDragReorder } from "../hooks/useBlockDragReorder.js";
 import { LivingPageBlock } from "./LivingPageBlock.js";
 import { LivingPageHeader } from "./LivingPageHeader.js";
 import type { LiveToolStep } from "./meta.js";
@@ -16,6 +18,7 @@ import type { LiveToolStep } from "./meta.js";
 export function FullWidthPageReader({
   page: incomingPage,
   topicTitle,
+  topicPages,
   layoutMode,
   liveActivity,
   pendingApprovalItem,
@@ -29,16 +32,21 @@ export function FullWidthPageReader({
   onEditBlock,
   onInsertBlock,
   onDeleteBlock,
+  onReorderBlocks,
   onRevertBlock,
   onResolveSuggestion,
   onGoToSecretary,
   onAcceptReview,
   onExportMarkdown,
+  onRenamePage,
+  onPromoteToHub,
   onDeletePage,
+  onOpenPage,
   onClose,
 }: {
   page: DeskPageDetail;
   topicTitle: string;
+  topicPages: DeskPageSummary[];
   layoutMode: "split" | "fullscreen";
   liveActivity?: LiveToolStep | null;
   pendingApprovalItem: AttentionItem | null;
@@ -55,12 +63,16 @@ export function FullWidthPageReader({
   ) => Promise<void>;
   onInsertBlock: (afterBlockId: string | null, text: string) => Promise<void>;
   onDeleteBlock: (blockId: string) => Promise<void>;
+  onReorderBlocks: (orderedBlockIds: string[]) => Promise<void>;
   onRevertBlock: (blockId: string, revisionId?: string) => Promise<void>;
   onResolveSuggestion: (suggestionId: string, decision: "accept" | "dismiss") => Promise<void>;
   onGoToSecretary: () => void;
   onAcceptReview: (item: AttentionItem) => Promise<void>;
   onExportMarkdown: () => Promise<DeskExportPageMarkdownResponse>;
+  onRenamePage: (title: string) => Promise<void>;
+  onPromoteToHub: () => Promise<void>;
   onDeletePage: () => Promise<void>;
+  onOpenPage: (pageId: string) => void;
   onClose: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -79,6 +91,8 @@ export function FullWidthPageReader({
   const [exporting, setExporting] = useState(false);
   const [exportDone, setExportDone] = useState(false);
   const [localError, setLocalError] = useState("");
+  const incomingPageRef = useRef(incomingPage);
+  incomingPageRef.current = incomingPage;
 
   useEffect(() => {
     return () => {
@@ -87,6 +101,43 @@ export function FullWidthPageReader({
       }
     };
   }, []);
+
+  const { draggingBlockId, dropTargetBlockId, handleStartDrag } = useBlockDragReorder({
+    containerRef: scrollRef,
+    blocks: displayedPage.blocks,
+    onOptimisticReorder: (nextIds) => {
+      setLocalError("");
+      setDisplayedPage((prev) => {
+        const byId = new Map(prev.blocks.map((block) => [block.id, block]));
+        const reordered = nextIds
+          .map((id, idx) => {
+            const block = byId.get(id);
+            return block ? { ...block, position: idx } : null;
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null);
+        return { ...prev, blocks: reordered };
+      });
+    },
+    onReorderBlocks,
+    onReorderError: () => {
+      setDisplayedPage(incomingPageRef.current);
+      setLocalError("拖拽调整顺序失败，请重试。");
+    },
+  });
+
+  const handleOpenPageRef = (refPageId: string) => {
+    if (topicPages.some((item) => item.id === refPageId)) {
+      setLocalError("");
+      onOpenPage(refPageId);
+      return;
+    }
+    setLocalError("无法跳转：仅支持访问当前主题内的活页");
+  };
+
+  const siblingPages = useMemo(
+    () => topicPages.filter((item) => item.id !== displayedPage.id),
+    [topicPages, displayedPage.id],
+  );
 
   // Mixed-initiative staging: hold remote updates quietly while user is editing a block
   useEffect(() => {
@@ -301,6 +352,23 @@ export function FullWidthPageReader({
         onSubmitAnnotations={onSubmitAnnotations}
         onAcceptReview={onAcceptReview}
         onExportMarkdown={handleExportMarkdown}
+        onRenamePage={async (nextTitle) => {
+          try {
+            setLocalError("");
+            await onRenamePage(nextTitle);
+          } catch {
+            setLocalError("重命名活页失败，请重试。");
+            throw new Error("rename_failed");
+          }
+        }}
+        onPromoteToHub={async () => {
+          try {
+            setLocalError("");
+            await onPromoteToHub();
+          } catch {
+            setLocalError("设为总览失败，请重试。");
+          }
+        }}
         onDeletePage={async () => {
           try {
             await onDeletePage();
@@ -430,6 +498,11 @@ export function FullWidthPageReader({
                 suggestions={openSuggestionsByBlock.get(block.id) ?? []}
                 isEditing={editingBlockId === block.id}
                 isBusy={busyBlockId === block.id}
+                siblingPages={siblingPages}
+                isDragging={draggingBlockId === block.id}
+                isDropTarget={dropTargetBlockId === block.id}
+                onStartDrag={handleStartDrag}
+                onOpenPageRef={handleOpenPageRef}
                 onStartEdit={() => setEditingBlockId(block.id)}
                 onCancelEdit={() => setEditingBlockId(null)}
                 onSaveEdit={(nextText) =>

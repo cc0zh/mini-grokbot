@@ -334,36 +334,54 @@ export function SidebarNav({
                     );
                   })}
 
-                  {topic.pages.map((page) => {
-                    const isOpen = activePageId === page.id;
-                    return (
-                      <button
-                        key={page.id}
-                        type="button"
-                        data-testid={`nav-page-${page.id}`}
-                        onClick={() => onOpenPage(page.id)}
-                        className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
-                          isOpen
-                            ? "bg-sidebar-accent font-medium text-foreground"
-                            : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-                        }`}
-                      >
-                        <FileText
-                          size={13}
-                          strokeWidth={1.8}
-                          className={`shrink-0 ${
-                            page.kind === "hub" ? "text-primary" : "text-faint-foreground"
+                  {(() => {
+                    const hubPage = topic.pages.find((page) => page.kind === "hub") ?? null;
+                    const subPages = topic.pages.filter((page) => page.kind !== "hub");
+                    const renderPageButton = (page: (typeof topic.pages)[number]) => {
+                      const isOpen = activePageId === page.id;
+                      return (
+                        <button
+                          key={page.id}
+                          type="button"
+                          data-testid={`nav-page-${page.id}`}
+                          data-page-kind={page.kind}
+                          onClick={() => onOpenPage(page.id)}
+                          className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
+                            isOpen
+                              ? "bg-sidebar-accent font-medium text-foreground"
+                              : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
                           }`}
-                        />
-                        <span className="flex-1 truncate" dir="auto">
-                          {page.title}
-                        </span>
-                        <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">
-                          {page.kind === "hub" ? "总览" : `v${page.version}`}
-                        </span>
-                      </button>
+                        >
+                          <FileText
+                            size={13}
+                            strokeWidth={1.8}
+                            className={`shrink-0 ${
+                              page.kind === "hub" ? "text-primary" : "text-faint-foreground"
+                            }`}
+                          />
+                          <span className="flex-1 truncate" dir="auto">
+                            {page.title}
+                          </span>
+                          <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">
+                            {page.kind === "hub" ? "总览" : `v${page.version}`}
+                          </span>
+                        </button>
+                      );
+                    };
+                    return (
+                      <>
+                        {hubPage ? renderPageButton(hubPage) : null}
+                        {subPages.length > 0 ? (
+                          <div
+                            data-testid={`topic-subpage-tree-${topic.id}`}
+                            className="ml-2.5 space-y-0.5 border-l border-sidebar-border/80 pl-2"
+                          >
+                            {subPages.map(renderPageButton)}
+                          </div>
+                        ) : null}
+                      </>
                     );
-                  })}
+                  })()}
 
                   <button
                     type="button"

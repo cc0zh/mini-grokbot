@@ -9,6 +9,7 @@ import type {
   DeskResolvePageSuggestionBody,
   DeskRevertPageBlockBody,
   DeskSubmitPageAnnotationsResponse,
+  DeskUpdatePageMetaBody,
   DeskUserEditPageBlockBody,
   DeskUserMutatePageBlocksBody,
   PageAnnotation,
@@ -28,10 +29,12 @@ import {
   readPageById,
   readPageDetail,
   renderPageMarkdown,
+  reorderPageBlocksByUser,
   resolvePageBlockSuggestion,
   revertPageBlockRevision,
   setPageBlockCheckState,
   updatePageAnnotationsStatus,
+  updatePageMetaByUser,
 } from "../state/pages.js";
 import {
   DESK_SECRETARY_BOT_ID,
@@ -232,6 +235,29 @@ export function editPageBlockByUserOp(
   return { status: 200, page: res.page };
 }
 
+export function updatePageMetaOp(
+  ctx: DeskRuntimeContext,
+  pageId: string,
+  body: DeskUpdatePageMetaBody,
+): { status: 200; page: DeskPageDetail } | { status: 404; code: "page_not_found" } {
+  const res = ctx.store.transaction(() =>
+    updatePageMetaByUser(ctx.db, {
+      pageId,
+      ...(body.title !== undefined ? { title: body.title } : {}),
+      ...(body.makeHub === true ? { makeHub: true } : {}),
+    }),
+  );
+  if (!res.ok) return { status: 404, code: res.code };
+  ctx.touchTopicFocusLease(res.page.topicId);
+  ctx.emitUpdate("page_updated", {
+    topicId: res.page.topicId,
+    threadId: res.page.threadId,
+    workerSessionId: res.page.threadId,
+    pageId: res.page.id,
+  });
+  return { status: 200, page: res.page };
+}
+
 export function mutatePageBlocksByUserOp(
   ctx: DeskRuntimeContext,
   pageId: string,
@@ -239,7 +265,7 @@ export function mutatePageBlocksByUserOp(
 ):
   | { status: 200; page: DeskPageDetail }
   | { status: 404; code: "page_not_found" | "unknown_block" }
-  | { status: 409; code: "cannot_delete_last_block" } {
+  | { status: 409; code: "cannot_delete_last_block" | "invalid_block_order" } {
   const res = ctx.store.transaction(() =>
     body.operation === "insert_block"
       ? insertPageBlockByUser(ctx.db, {
@@ -247,13 +273,19 @@ export function mutatePageBlocksByUserOp(
           afterBlockId: body.afterBlockId,
           text: body.text,
         })
-      : deletePageBlockByUser(ctx.db, { pageId, blockId: body.blockId }),
+      : body.operation === "delete_block"
+        ? deletePageBlockByUser(ctx.db, { pageId, blockId: body.blockId })
+        : reorderPageBlocksByUser(ctx.db, {
+            pageId,
+            orderedBlockIds: body.orderedBlockIds,
+          }),
   );
   if (!res.ok) {
-    return res.code === "cannot_delete_last_block"
-      ? { status: 409, code: "cannot_delete_last_block" }
+    return res.code === "cannot_delete_last_block" || res.code === "invalid_block_order"
+      ? { status: 409, code: res.code }
       : { status: 404, code: res.code };
   }
+  ctx.touchTopicFocusLease(res.page.topicId);
   ctx.emitUpdate("page_updated", {
     topicId: res.page.topicId,
     threadId: res.page.threadId,

@@ -31,6 +31,7 @@ import {
   deskSubmitPageAnnotationsBodySchema,
   deskSubmitPageAnnotationsResponseSchema,
   deskTopicViewSchema,
+  deskUpdatePageMetaBodySchema,
   deskUpdateScheduleBodySchema,
   deskUserEditPageBlockBodySchema,
   deskUserMutatePageBlocksBodySchema,
@@ -276,6 +277,20 @@ export const httpEndpoints = {
       409: apiError("hub_page_exists"),
     },
   },
+  deskUpdatePageMeta: {
+    method: "PATCH",
+    path: "/api/v1/desk/pages/:pageId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ pageId: id }),
+      body: deskUpdatePageMetaBodySchema,
+    },
+    json: {
+      200: deskPageDetailSchema,
+      ...mutationErrors,
+      404: apiError("page_not_found"),
+    },
+  },
   deskUserEditPageBlock: {
     method: "PATCH",
     path: "/api/v1/desk/pages/:pageId/blocks/:blockId",
@@ -303,7 +318,7 @@ export const httpEndpoints = {
       200: deskPageDetailSchema,
       ...mutationErrors,
       404: apiError("page_not_found", "unknown_block"),
-      409: apiError("cannot_delete_last_block"),
+      409: apiError("cannot_delete_last_block", "invalid_block_order"),
     },
   },
   deskRevertPageBlock: {

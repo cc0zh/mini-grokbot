@@ -49,6 +49,7 @@ export function createService({
     deskSubmitPageAnnotations,
     deskApplyPageChange,
     deskCreateTopicPage,
+    deskUpdatePageMeta,
     deskUserEditPageBlock,
     deskUserMutatePageBlocks,
     deskRevertPageBlock,
@@ -370,6 +371,27 @@ export function createService({
       deskCreateTopicPage.json[res.status].parse({ error: { code: res.code } }),
       res.status,
     );
+  });
+
+  app.patch(deskUpdatePageMeta.path, async (c) => {
+    const params = deskUpdatePageMeta.request.params.safeParse(c.req.param());
+    if (!params.success) {
+      return c.json(deskUpdatePageMeta.json[404].parse({ error: { code: "page_not_found" } }), 404);
+    }
+    const body = deskUpdatePageMeta.request.body.safeParse(
+      await c.req.json().catch(() => undefined),
+    );
+    if (!body.success || !canRoundTripJson(body.data)) {
+      return c.json(
+        deskUpdatePageMeta.json[400].parse({ error: { code: "invalid_request" } }),
+        400,
+      );
+    }
+    const res = desk.updatePageMeta(params.data.pageId, body.data);
+    if (res.status === 200) {
+      return c.json(deskUpdatePageMeta.json[200].parse(res.page), 200);
+    }
+    return c.json(deskUpdatePageMeta.json[404].parse({ error: { code: res.code } }), 404);
   });
 
   app.patch(deskUserEditPageBlock.path, async (c) => {
