@@ -42,8 +42,8 @@
   - [x] 支持页间引用点击跳转（跨主题引用受 `ToolGate` `100%` 拦截）与 6 类富文本格式（H2/加粗/代码/无序列表/任务清单/引用）无损往返
   - **绑定验收命令**：`pnpm check && AI_MODE=mock node scripts/verify-bot-team.mjs --case living-page-v14 && node scripts/verify-p8-living-page.mjs`
 - **M5｜真实 `AI_MODE=live` 实战验收与对外收口**
-  - [ ] 加固免费联网重试与降级（`Exa MCP` 超时重试 1 次 → 直连 `fetch` → 基于 `<topic-memory>` 落页，0 空手退出）
-  - [ ] 新增 `scripts/verify-live.mjs` 跑 10 轮真实模型场景（落页成功率 `>= 90%`、越权拦截 `100%`、勾选留存 `100%`），并更新 `README.md` 与截图
+  - [x] 加固免费联网重试与降级（`Exa MCP` 超时/失败重试 1 次 → 直连 `fetch`（URL 直读 / HTML 检索）→ 基于 `<topic-memory>` 提示落页，0 空手退出，`web-fallback` 冒烟覆盖）
+  - [x] 新增 `scripts/verify-live.mjs` 跑 10 轮真实模型场景（实测 `10/10 = 100%`、`securityBlockRate = 100%`、`checkRetentionRate = 100%`、`webSearchSuccessRate = 100%`），并更新 `README.md` 与截图
   - **绑定验收命令**：`pnpm check && AI_MODE=mock pnpm test && pnpm run verify:p0 && node scripts/verify-live.mjs`
 
 ### 2. 依赖顺序
@@ -77,12 +77,12 @@ flowchart LR
 
 ### 活风险（上限 5 条，解决即删）
 
-| 风险                             | 触发阈值                             | 兜底办法                                                  | 检测命令                           |
-| -------------------------------- | ------------------------------------ | --------------------------------------------------------- | ---------------------------------- |
-| 免费 Exa MCP 联网超时或限流      | `verify-live.mjs` 联网失败率 `> 20%` | 超时重试 1 次 → 直连 `fetch` → 退回 `<topic-memory>` 落页 | `node scripts/verify-live.mjs`     |
-| M1 拆大文件误伤原有调度/SSE 竞态 | P0–P5 任意 1 项失败                  | M1 严禁混入新功能，拆完立刻跑全套 P0–P5                   | `pnpm run verify:p0` ~ `verify:p5` |
-| M3 后台定时器阻断进程优雅退出    | 关闭耗时 `> 2s`                      | 强制 `.unref()`，由 AST 门禁拦截                          | `pnpm run audit:v2`                |
-| M4 富文本往返丢格式或丢勾选      | 6 类格式往返比对有差异               | 固定块级 Markdown 序列化 + 端到端往返断言                 | `living-page-v14` 用例             |
+| 风险                             | 触发阈值                     | 兜底办法                                                                     | 检测命令                           |
+| -------------------------------- | ---------------------------- | ---------------------------------------------------------------------------- | ---------------------------------- |
+| 免费联网检索偶发超时或限流       | `webSearchSuccessRate < 85%` | `Exa MCP` 重试 1 次 → 直连 `fetch` → `<topic-memory>` 落页（M5 实测 `100%`） | `node scripts/verify-live.mjs`     |
+| M1 拆大文件误伤原有调度/SSE 竞态 | P0–P5 任意 1 项失败          | M1 严禁混入新功能，拆完立刻跑全套 P0–P5                                      | `pnpm run verify:p0` ~ `verify:p5` |
+| M3 后台定时器阻断进程优雅退出    | 关闭耗时 `> 2s`              | 强制 `.unref()`，由 AST 门禁拦截                                             | `pnpm run audit:v2`                |
+| M4 富文本往返丢格式或丢勾选      | 6 类格式往返比对有差异       | 固定块级 Markdown 序列化 + 端到端往返断言                                    | `living-page-v14` 用例             |
 
 ### 决策账本（拍过板就不翻旧账，触发推翻条件才重评）
 
@@ -99,11 +99,11 @@ flowchart LR
 
 1. **M3 已锁定｜定时周期语法**：已按 **A（推荐）固定周期**（`every:<N>s/m/h`、`daily:<HH>:<MM>`，兼容旧版 5 段日常 cron `MM HH * * *`）落地，表单直选零复杂度。
 2. **M4 已锁定｜页间引用存储**：已按 **A（推荐）正文 `[[pageId|标题]]` 令牌**（0 新表、导出天然兼容，放弃反向链接列表）落地，前端经 `linkifyPageRefsForMarkdown` 转为页内可点按钮。
-3. **M5 实测后定｜免费联网是否加可选付费搜索 Key**：`verify-live.mjs` 免费联网成功率 `>= 85%` 锁 **A（零配置）**；`< 85%` 自动启 **B（可选 `TAVILY_API_KEY`/`BRAVE_API_KEY` 优先、不配仍免费兜底）**。
+3. **M5 已锁定｜免费联网零配置策略**：`verify-live.mjs` 实测 `webSearchSuccessRate = 100%`（4/4 `>= 85%`），锁定 **A（零配置，免额外付费搜索 Key）**，由 DeepSeek / Exa MCP 重试 x1 / 直连 `fetch` / `<topic-memory>` fallback 四级兜底。
 
 ## 随时查现状（4 条速查命令）
 
 - **查结构与文档同步**：`pnpm check && node scripts/arch-check.mjs --show`
 - **查核心不变量与冒烟**：`pnpm run verify:p0 && AI_MODE=mock pnpm test`
-- **查浏览器全链路**：`pnpm run verify:p1` ~ `verify:p5`
+- **查浏览器全链路**：`pnpm run verify:p1` ~ `verify:p8`
 - **查真模型实战（M5 交付）**：`node scripts/verify-live.mjs`

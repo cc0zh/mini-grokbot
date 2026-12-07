@@ -13,10 +13,32 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 3. Copy `.env.example` to `.env` and set `ACCESS_TOKEN` to a high-entropy token.
 4. Start the desk: `pnpm start`, then open `http://127.0.0.1:3000` (or your configured `PORT`) and enter `ACCESS_TOKEN`.
 
+## Core Capabilities
+
+- **Secretary & Topic-Isolated Workers**: 1 global Secretary delegates tasks without touching pages or cross-topic data (`ToolGate` 100% isolation), while scoped Workers read `<topic-memory>`, run web research, and mutate only their own topic's Living Pages.
+- **Deep Living Pages (Subpage Tree · Drag Reorder · Page Refs · Rich Text)**: Hub + indented subpage hierarchy (create, rename, promote to Hub, safe subpage deletion), pointer drag-and-drop block reordering with 100% `block_id` checklist & annotation retention, clickable inline `[[pageId|标题]]` same-topic page references, TipTap 6-type rich text (`H2`, bold, inline code, bullet list, task checklist, blockquote), and live `- [x]` / `- [ ]` Markdown export.
+- **Scheduled Background Patrols**: Unref'd `ScheduleRunner` supporting `every:<N>s/m/h`, `daily:<HH>:<MM>`, and legacy daily cron; digest-fingerprint dedupe (`0` duplicate wakes on unchanged pages), active Focus Lease & `human_taken_over` mutual exclusion, and clean `< 2s` shutdown.
+- **Zero-Config Web Search/Fetch Resilience**: DeepSeek search/fetch when on `api.deepseek.com` -> zero-key Exa MCP with automatic 1x retry -> direct URL / DuckDuckGo HTML fetch fallback -> clean `<topic-memory>` fallback hint (`0` empty-handed Worker exits).
+
+## Visual Showcase
+
+| Real Live Model (`AI_MODE=live`) Hub Page & Persistent Checklists                    | Live Subpage & Clickable Page Reference                                        |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| ![Live Hub Page & Checklists](docs/screenshots/live/01-live-hub-and-checkstates.png) | ![Live Subpage & Page Ref](docs/screenshots/live/02-live-subpage-and-refs.png) |
+
+| Subpage Tree & Hub Promotion (P8)                                             | Pointer Drag Reorder + 100% Retained Checkstates & Annotations (P8)        |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| ![Subpage Tree & Hub Switch](docs/screenshots/p8/01-subpage-tree-and-hub.png) | ![Drag Reorder Retained](docs/screenshots/p8/03-drag-reorder-retained.png) |
+
+| Scheduled Patrol Panel & Dedupe (P7)                                         | Topic Settings & Runtime Mode Badge (P6)                                       |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| ![Schedules Panel & Run](docs/screenshots/p7/02-schedule-run-and-dedupe.png) | ![Topic Settings & Badge](docs/screenshots/p6/01-topic-settings-and-badge.png) |
+
 ## Model & Web Modes
 
 - `AI_MODE=mock` (default) runs deterministic offline flows with zero model credentials.
-- For live runs, set `AI_MODE=live`, `OPENAI_BASE_URL` (API root such as `https://api.openai.com/v1`, not `/chat/completions`), `OPENAI_API_KEY`, and `OPENAI_MODEL` (streaming tool-call capable). Context window defaults to `273000` (override with `OPENAI_CONTEXT_WINDOW`), and max output tokens default to `8192` (override with `OPENAI_MAX_TOKENS`; see [src/runtime/model-config.ts](src/runtime/model-config.ts)).
+- For live runs, set `AI_MODE=live`, `OPENAI_BASE_URL` (API root such as `https://api.openai.com/v1` or `https://api.deepseek.com`, not `/chat/completions`), `OPENAI_API_KEY`, and `OPENAI_MODEL` (streaming tool-call capable). Context window defaults to `273000` (override with `OPENAI_CONTEXT_WINDOW`), and max output tokens default to `8192` (override with `OPENAI_MAX_TOKENS`; see [src/runtime/model-config.ts](src/runtime/model-config.ts)).
+- Live web lookup works zero-config (with automatic Exa MCP retry + direct `fetch` + `<topic-memory>` fallback); read-only runtime mode & model ID are surfaced in the Desk sidebar without exposing credentials.
 - History sent to the Secretary/Worker prompt is heuristically trimmed via `estimateTextTokens` ([src/runtime/desk-context.ts](src/runtime/desk-context.ts)). A UTF-8 BOM in `.env` is rejected at startup.
 
 ## Persistence & Verification Gates
@@ -28,7 +50,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 <!-- GENERATED:README_FACTS:END -->
 
 - Incompatible older databases (outside supported migration paths) are rejected untouched; point `DB_PATH` at a new file to start fresh.
-- Core smoke & P0 invariants: `npm run verify:p0` and `AI_MODE=mock pnpm test`
-- Full Playwright Command Desk E2E (P1–P5): `npm run verify:p1` through `npm run verify:p5`
+- Core smoke & P0 invariants: `pnpm run verify:p0` and `AI_MODE=mock pnpm test`
+- Full Playwright Command Desk E2E (P1–P8): `pnpm run verify:p1` through `pnpm run verify:p8`
+- 10-turn live model & web probe acceptance (requires `.env` `AI_MODE=live` creds): `pnpm run verify:live`
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

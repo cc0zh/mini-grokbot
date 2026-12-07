@@ -1,12 +1,24 @@
+import { setTimeout as waitMs } from "node:timers/promises";
+
 export interface WebSearchResult {
   title: string;
   url: string;
   snippet: string;
 }
 
+export type WebSearchSource =
+  | "stub"
+  | "custom"
+  | "deepseek"
+  | "exa_mcp"
+  | "direct_fetch"
+  | "tavily"
+  | "brave";
+
 export interface WebSearchResponse {
   ok: true;
   mode: "stub" | "live";
+  source?: WebSearchSource;
   query: string;
   results: WebSearchResult[];
 }
@@ -19,9 +31,27 @@ export interface WebFetchResponse {
   rawBody: string;
 }
 
+export interface WebCapabilityFailure {
+  ok: false;
+  code: string;
+  fallbackHint?: string;
+}
+
 export interface WebCapabilityProvider {
-  webSearch(query: string): Promise<WebSearchResponse | { ok: false; code: string }>;
-  webFetch(url: string): Promise<WebFetchResponse | { ok: false; code: string }>;
+  webSearch(query: string): Promise<WebSearchResponse | WebCapabilityFailure>;
+  webFetch(url: string): Promise<WebFetchResponse | WebCapabilityFailure>;
+}
+
+export interface WebCapabilityProviderOptions {
+  fetchImpl?: typeof fetch;
+  exaEndpoint?: string;
+  directSearchBaseUrl?: string;
+  retryDelayMs?: number;
+}
+
+async function delayRetry(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await waitMs(ms);
 }
 
 const MAX_WEB_FETCH_BODY_CHARS = 4_096;
@@ -144,9 +174,13 @@ function parseSseDataEvents(raw: string): Record<string, unknown>[] {
 }
 
 // Fallback pattern inspired by J3n5en/EnsoCode (src/agent/tools/webSearch.ts): zero-key Exa MCP.
-async function searchViaExaMcp(query: string): Promise<WebSearchResult[] | null> {
+async function searchViaExaMcp(
+  query: string,
+  fetchImpl: typeof fetch,
+  exaEndpoint: string,
+): Promise<WebSearchResult[] | null> {
   try {
-    const response = await fetch("https://mcp.exa.ai/mcp?tools=web_search_exa", {
+    const response = await fetchImpl(exaEndpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -182,6 +216,111 @@ async function searchViaExaMcp(query: string): Promise<WebSearchResult[] | null>
       if (!/^https?:\/\//.test(url)) continue;
       if (results.some((r) => r.url === url)) continue;
       results.push({ title: title || url, url, snippet });
+      if (results.length >= 5) break;
+    }
+    return results.length > 0 ? results : null;
+  } catch {
+    return null;
+  }
+}
+
+function unwrapDuckDuckGoUrl(rawHref: string): string {
+  const href = rawHref.trim();
+  if (!href) return "";
+  try {
+    const normalized = href.startsWith("//") ? `https:${href}` : href;
+    const parsed = new URL(normalized, "https://html.duckduckgo.com");
+    const uddg = parsed.searchParams.get("uddg");
+    if (uddg && /^https?:\/\//.test(uddg)) return uddg;
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
+  } catch {
+    return /^https?:\/\//.test(href) ? href : "";
+  }
+  return "";
+}
+
+async function fetchDirectWebPage(
+  url: string,
+  fetchImpl: typeof fetch,
+  mode: "live" | "stub",
+): Promise<{ ok: true; page: WebFetchResponse } | { ok: false; code: string; retryable: boolean }> {
+  try {
+    const response = await fetchImpl(url, {
+      headers: { Accept: "text/html,text/plain,application/json" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: `fetch_http_${response.status}`,
+        retryable: response.status >= 500 || response.status === 429,
+      };
+    }
+    const html = await response.text();
+    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+    const parsed = new URL(url);
+    return {
+      ok: true,
+      page: {
+        ok: true,
+        mode,
+        url,
+        title: titleMatch ? stripHtmlToText(titleMatch[1] ?? "").slice(0, 120) : parsed.hostname,
+        rawBody: stripHtmlToText(html),
+      },
+    };
+  } catch {
+    return { ok: false, code: "web_fetch_failed", retryable: true };
+  }
+}
+
+async function searchViaDirectFetch(
+  query: string,
+  fetchImpl: typeof fetch,
+  directSearchBaseUrl: string,
+): Promise<WebSearchResult[] | null> {
+  const inlineUrlMatch = /https?:\/\/[^\s"'<>]+/i.exec(query);
+  if (inlineUrlMatch) {
+    const targetUrl = inlineUrlMatch[0];
+    const directPage = await fetchDirectWebPage(targetUrl, fetchImpl, "live");
+    if (directPage.ok && directPage.page.rawBody) {
+      return [
+        {
+          title: directPage.page.title || targetUrl,
+          url: targetUrl,
+          snippet: directPage.page.rawBody.slice(0, 400),
+        },
+      ];
+    }
+  }
+  try {
+    const endpoint = `${directSearchBaseUrl}?q=${encodeURIComponent(query)}`;
+    const response = await fetchImpl(endpoint, {
+      headers: {
+        Accept: "text/html,application/xhtml+xml",
+        "User-Agent": "mini-grokbot/0.1 (local-research-desk)",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) return null;
+    const html = await response.text();
+    const linkMatches = [
+      ...html.matchAll(
+        /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
+      ),
+    ];
+    const snippetMatches = [
+      ...html.matchAll(
+        /<(?:a|div|span)[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi,
+      ),
+    ];
+    const results: WebSearchResult[] = [];
+    for (const [idx, match] of linkMatches.entries()) {
+      const url = unwrapDuckDuckGoUrl(match[1] ?? "");
+      if (!url || results.some((r) => r.url === url)) continue;
+      const title = stripHtmlToText(match[2] ?? "").slice(0, 140) || url;
+      const snippet = stripHtmlToText(snippetMatches[idx]?.[1] ?? "").slice(0, 400);
+      results.push({ title, url, snippet });
       if (results.length >= 5) break;
     }
     return results.length > 0 ? results : null;
@@ -269,8 +408,15 @@ async function fetchViaDeepSeek(
  * Provides V1 web_search and web_fetch implementations strictly for Topic Workers.
  * Uses deterministic offline stubs unless AI_MODE=live (and WEB_CAPABILITY_MODE !== 'stub').
  */
-export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabilityProvider {
+export function createWebCapabilityProvider(
+  env: NodeJS.ProcessEnv,
+  options: WebCapabilityProviderOptions = {},
+): WebCapabilityProvider {
   const liveEnabled = env.AI_MODE === "live" && env.WEB_CAPABILITY_MODE !== "stub";
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const exaEndpoint = options.exaEndpoint ?? "https://mcp.exa.ai/mcp?tools=web_search_exa";
+  const directSearchBaseUrl = options.directSearchBaseUrl ?? "https://html.duckduckgo.com/html/";
+  const retryDelayMs = options.retryDelayMs ?? 400;
 
   return {
     async webSearch(query) {
@@ -280,6 +426,7 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
         return {
           ok: true,
           mode: "stub",
+          source: "stub",
           query: clean,
           results: stubSearchResults(clean),
         };
@@ -287,7 +434,7 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
       const customEndpoint = env.WEB_SEARCH_ENDPOINT?.trim();
       if (customEndpoint) {
         try {
-          const response = await fetch(customEndpoint, {
+          const response = await fetchImpl(customEndpoint, {
             headers: { Accept: "text/html,application/json" },
             signal: AbortSignal.timeout(8_000),
           });
@@ -301,7 +448,7 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
             url: match[1] ?? "",
             snippet: "",
           }));
-          return { ok: true, mode: "live", query: clean, results };
+          return { ok: true, mode: "live", source: "custom", query: clean, results };
         } catch {
           return { ok: false, code: "web_search_failed" };
         }
@@ -311,13 +458,40 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
       const apiKey = env.OPENAI_API_KEY?.trim();
       if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
         const dsResults = await searchViaDeepSeek(clean, baseUrl, apiKey);
-        if (dsResults) return { ok: true, mode: "live", query: clean, results: dsResults };
+        if (dsResults) {
+          return { ok: true, mode: "live", source: "deepseek", query: clean, results: dsResults };
+        }
       }
 
-      const exaResults = await searchViaExaMcp(clean);
-      if (exaResults) return { ok: true, mode: "live", query: clean, results: exaResults };
+      // Tier 1: Exa MCP with 1 automatic retry
+      let exaResults = await searchViaExaMcp(clean, fetchImpl, exaEndpoint);
+      if (!exaResults) {
+        await delayRetry(retryDelayMs);
+        exaResults = await searchViaExaMcp(clean, fetchImpl, exaEndpoint);
+      }
+      if (exaResults) {
+        return { ok: true, mode: "live", source: "exa_mcp", query: clean, results: exaResults };
+      }
 
-      return { ok: false, code: "web_search_failed" };
+      // Tier 2: Direct URL or HTML fetch fallback
+      const directResults = await searchViaDirectFetch(clean, fetchImpl, directSearchBaseUrl);
+      if (directResults) {
+        return {
+          ok: true,
+          mode: "live",
+          source: "direct_fetch",
+          query: clean,
+          results: directResults,
+        };
+      }
+
+      // Tier 3: Fall back cleanly to <topic-memory> + write_page
+      return {
+        ok: false,
+        code: "web_search_failed",
+        fallbackHint:
+          "联网搜索暂时不可用（Exa MCP 重试及直连抓取均失败）。请立即基于 <topic-memory> 与已有知识调用 write_page 落页，并在文末简注“待联网复核”，切勿空手退出。",
+      };
     },
 
     async webFetch(url) {
@@ -342,24 +516,26 @@ export function createWebCapabilityProvider(env: NodeJS.ProcessEnv): WebCapabili
           if (dsFetched) return dsFetched;
         }
       }
-      try {
-        const response = await fetch(parsed, {
-          headers: { Accept: "text/html,text/plain,application/json" },
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!response.ok) return { ok: false, code: `fetch_http_${response.status}` };
-        const html = await response.text();
-        const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+      const mode = liveEnabled ? "live" : "stub";
+      const firstAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl, mode);
+      if (firstAttempt.ok) return firstAttempt.page;
+      if (firstAttempt.retryable) {
+        await delayRetry(retryDelayMs);
+        const retryAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl, mode);
+        if (retryAttempt.ok) return retryAttempt.page;
         return {
-          ok: true,
-          mode: liveEnabled ? "live" : "stub",
-          url,
-          title: titleMatch ? stripHtmlToText(titleMatch[1] ?? "").slice(0, 120) : parsed.hostname,
-          rawBody: stripHtmlToText(html),
+          ok: false,
+          code: retryAttempt.code,
+          fallbackHint:
+            "目标网页抓取失败，请直接基于 <topic-memory> 与已有检索摘要调用 write_page 落页，切勿空手退出。",
         };
-      } catch {
-        return { ok: false, code: "web_fetch_failed" };
       }
+      return {
+        ok: false,
+        code: firstAttempt.code,
+        fallbackHint:
+          "目标网页抓取失败，请直接基于 <topic-memory> 与已有检索摘要调用 write_page 落页，切勿空手退出。",
+      };
     },
   };
 }

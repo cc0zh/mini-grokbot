@@ -270,7 +270,7 @@ export async function executeWorkerTurn({
         content: [
           {
             type: "text",
-            text: `你刚刚只输出了文字而未实际调用 write_page，本主题活 Page 尚未更新。\n${shapeHint}\n请立刻执行 write_page 落页后再输出简短总结。`,
+            text: `你刚刚只输出了文字而未实际调用 write_page，本主题活 Page 尚未更新。\n${shapeHint}\n若联网搜索失败，请直接基于 <topic-memory> 与已有知识调用 write_page 落页，切勿空手结束。`,
           },
         ],
         timestamp: Date.now(),
