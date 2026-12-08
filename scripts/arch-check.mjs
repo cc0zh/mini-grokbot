@@ -5,6 +5,7 @@ import ts from "typescript";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(ROOT, "src");
+const VERIFY_CASES_DIR = path.join(ROOT, "scripts", "verify", "cases");
 const SNAPSHOT_PATH = path.join(ROOT, "arch.snapshot.json");
 const TOKENS_CSS_PATH = path.join(SRC_DIR, "web", "tokens.css");
 const PACKAGE_JSON_PATH = path.join(ROOT, "package.json");
@@ -43,6 +44,56 @@ const ALLOWED_EDGES = {
 
 // Zero legacy cross-plane exceptions allowed.
 const LEGACY_EXCEPTIONS = new Set();
+
+// Black-box boundary for E2E verify cases: only public entry points may be imported from dist/.
+const ALLOWED_VERIFY_DIST_TARGETS = new Set([
+  "dist/transport/service.js",
+  "dist/contracts/index.js",
+]);
+
+// Frozen ratchet of pre-existing internal dist/ imports in scripts/verify/cases/*.mjs.
+// Shrink-only: adding new internal imports triggers a hard RED [TEST_BOUNDARY] violation.
+const LEGACY_VERIFY_INTERNAL_IMPORTS = new Set([
+  "scripts/verify/cases/auth-entry.mjs -> dist/state/command-desk.js",
+  "scripts/verify/cases/auth-entry.mjs -> dist/state/db.js",
+  "scripts/verify/cases/daily-crud.mjs -> dist/runtime/desk-context.js",
+  "scripts/verify/cases/daily-crud.mjs -> dist/state/runtime-state.js",
+  "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
+  "scripts/verify/cases/live-openai-compat.mjs -> dist/state/command-desk.js",
+  "scripts/verify/cases/live-openai-compat.mjs -> dist/state/db.js",
+  "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
+  "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/governance/capabilities.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/governance/tool-gate.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/orchestration/desk-coordinator.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/orchestration/desk-events.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/orchestration/desk-secretary-runner.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/runtime/desk-context.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/checkpoints.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/command-desk.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/db.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/memory-mirror.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/memory.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/runtime-state.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/standalone-sessions.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/task-meta.js",
+  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/workspace-fs.js",
+  "scripts/verify/cases/schema-version.mjs -> dist/state/db.js",
+  "scripts/verify/cases/token-estimate.mjs -> dist/runtime/token-estimate.js",
+  "scripts/verify/cases/v2-core-workflow.mjs -> dist/runtime/project-exec.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/governance/capabilities.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/governance/tool-gate.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/runtime/desk-context.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/runtime/tools.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/state/db.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/state/memory-mirror.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/state/memory.js",
+  "scripts/verify/cases/v2-memory.mjs -> dist/state/storage-text.js",
+  "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/capabilities.js",
+  "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/tool-gate.js",
+  "scripts/verify/cases/v2-production-hardening.mjs -> dist/runtime/tools.js",
+  "scripts/verify/cases/web-fallback.mjs -> dist/runtime/web-capabilities.js",
+]);
 
 function walkTsFiles(dir, out = []) {
   for (const entry of readdirSync(dir)) {
@@ -342,6 +393,52 @@ function analyze() {
     violations.push(`[CYCLE] ${cycle}`);
   }
 
+  const activeVerifyLegacyDebt = new Set();
+  if (existsSync(VERIFY_CASES_DIR)) {
+    const caseFiles = readdirSync(VERIFY_CASES_DIR)
+      .filter((name) => name.endsWith(".mjs"))
+      .sort();
+    for (const fileName of caseFiles) {
+      const abs = path.join(VERIFY_CASES_DIR, fileName);
+      const rel = toPosix(abs);
+      const text = readFileSync(abs, "utf8");
+      const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+      const specifiers = new Set();
+      const visit = (node) => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          specifiers.add(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length > 0 &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          specifiers.add(node.arguments[0].text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      for (const spec of specifiers) {
+        if (!spec.startsWith(".")) continue;
+        const resolved = toPosix(path.resolve(path.dirname(abs), spec));
+        if (!resolved.startsWith("dist/")) continue;
+        if (ALLOWED_VERIFY_DIST_TARGETS.has(resolved)) continue;
+        const edgeKey = `${rel} -> ${resolved}`;
+        if (LEGACY_VERIFY_INTERNAL_IMPORTS.has(edgeKey)) {
+          activeVerifyLegacyDebt.add(edgeKey);
+        } else {
+          violations.push(
+            `[TEST_BOUNDARY] ${edgeKey} forbidden (verify cases may only import public boundaries: ${[...ALLOWED_VERIFY_DIST_TARGETS].join(", ")})`,
+          );
+        }
+      }
+    }
+  }
+
   contractsMeta.endpoints.sort();
   contractsMeta.sseEvents.sort();
 
@@ -352,6 +449,7 @@ function analyze() {
     planes,
     planeEdges: [...planeEdgesSet].sort(),
     legacyDebt: [...activeLegacyDebt].sort(),
+    verifyLegacyDebt: [...activeVerifyLegacyDebt].sort(),
     schemaVersion: dbMeta.schemaVersion,
     tables: dbMeta.tables,
     tools: toolsMeta,
@@ -392,6 +490,7 @@ function diffSnapshots(prev, next) {
   }
   lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
   lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
+  lines.push(...diffArrays("verifyLegacyDebt", prev.verifyLegacyDebt, next.verifyLegacyDebt));
   lines.push(...diffArrays("table", prev.tables, next.tables));
   lines.push(...diffArrays("tool", prev.tools, next.tools));
   lines.push(...diffArrays("endpoint", prev.endpoints, next.endpoints));
