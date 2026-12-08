@@ -177,6 +177,9 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
                   if (threadId && threadId === activeThreadRef.current) {
                     scheduleSessionRefresh(threadId);
                   }
+                  if (workerSessionId) {
+                    scheduleDeskRefresh();
+                  }
                 } else {
                   scheduleDeskRefresh();
                   if (
