@@ -7,7 +7,7 @@ export function sanitizePlainSummary(text: string): string {
     .replace(/\s+/g, " ")
     .trim();
   const chars = [...cleaned];
-  if (chars.length === 0) return "已完成主题任务并更新活 Page。";
+  if (chars.length === 0) return "已完成主题任务。";
   return chars.slice(0, MAX_WORKER_RECEIPT_SUMMARY).join("");
 }
 
@@ -30,17 +30,17 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
   if (toolName === "request_user_decision" && typeof rec.question === "string") {
     return rec.question.trim().slice(0, 42) || null;
   }
-  if (toolName === "write_page") {
-    const op =
-      typeof (rec.change as { operation?: unknown } | undefined)?.operation === "string"
-        ? (rec.change as { operation: string }).operation
-        : typeof rec.operation === "string"
-          ? rec.operation
-          : "";
-    if (op === "create") return "新建活页";
-    if (op === "insert_block") return "新增区块";
-    if (op === "replace_block") return "修订区块";
-    if (op === "delete_block") return "删除区块";
+  if (
+    (toolName === "read_project_file" || toolName === "write_project_file") &&
+    typeof rec.path === "string"
+  ) {
+    return rec.path.trim().slice(0, 42) || null;
+  }
+  if (toolName === "run_project_script" && typeof rec.command === "string") {
+    return rec.command.trim().slice(0, 42) || null;
+  }
+  if (toolName === "update_task_progress" && typeof rec.stage === "string") {
+    return rec.stage.trim().slice(0, 42) || null;
   }
   return null;
 }

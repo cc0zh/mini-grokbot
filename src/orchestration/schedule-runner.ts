@@ -7,7 +7,6 @@ import type {
   ScheduleKind,
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
-import { listPagesByTopic, readPageDetail } from "../state/pages.js";
 import type { CommandDeskService } from "./command-desk.js";
 
 const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
@@ -86,25 +85,15 @@ export function buildScheduleDigestInput(
   store: CommandDeskStore,
   schedule: Schedule,
 ): string {
+  void db;
   return store.transaction(() => {
     const topic = store.getTopic(schedule.topicId);
     const workers = store.listWorkerSessions(schedule.topicId);
-    const pages = listPagesByTopic(db, schedule.topicId).map((page) => {
-      const detail = readPageDetail(db, page.id);
-      return {
-        id: page.id,
-        version: page.version,
-        blocks: page.blocks.map((block) => block.text),
-        checkStates:
-          detail?.checkStates.map((c) => ({ blockId: c.blockId, checked: c.checked })) ?? [],
-      };
-    });
     return JSON.stringify({
       topicId: schedule.topicId,
       topicTitle: topic?.title ?? "",
       memoryDoc: topic?.memoryDoc ?? "",
       taskPrompt: schedule.taskPrompt,
-      pages,
       workerReceipts: workers.map((w) => ({
         id: w.id,
         state: w.workerState,

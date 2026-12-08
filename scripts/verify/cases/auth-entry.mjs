@@ -8,15 +8,13 @@ import { serve } from "@hono/node-server";
 import { httpEndpoints, V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
 import { CommandDeskStore } from "../../../dist/state/command-desk.js";
 import { openDatabase } from "../../../dist/state/db.js";
-import { commitPageForTopic } from "../../../dist/state/pages.js";
 import { createService } from "../../../dist/transport/service.js";
 
 export default async function verifyAuthEntry() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-auth-"));
   const dbPath = join(dir, "auth.sqlite");
   const token = `auth-${randomUUID()}`;
-  const privateText = "只给授权人员的内部活页：核对口令 🚀";
-  let pageId = "";
+  const privateText = "只给授权人员的内部纪要：核对口令 🚀";
 
   {
     const seedDb = openDatabase(dbPath);
@@ -29,8 +27,8 @@ export default async function verifyAuthEntry() {
           name: "DeskWorker",
           color: "teal",
           roleSummary: "Theme worker",
-          instructions: "Write private topic pages.",
-          allowedTools: ["write_page", "write_memory"],
+          instructions: "Handle private topic work.",
+          allowedTools: ["write_memory"],
         });
         store.createTopic({
           id: "topic-auth",
@@ -50,21 +48,13 @@ export default async function verifyAuthEntry() {
           threadId: worker.id,
           botId: "desk-worker",
           submissionId: "auth-seed-run",
-          userText: "生成私密活页",
+          userText: "生成私密纪要",
         });
-        const created = commitPageForTopic(seedDb, {
-          actorTopicId: "topic-auth",
-          threadId: worker.id,
-          runId: started.runId,
-          change: { operation: "create", blocks: [privateText] },
-        });
-        assert.equal(created.ok, true);
-        pageId = created.page.id;
         store.completeDeskRun({
           threadId: worker.id,
           runId: started.runId,
           botId: "desk-worker",
-          replyText: "已生成。",
+          replyText: privateText,
         });
       });
     } finally {
@@ -78,11 +68,14 @@ export default async function verifyAuthEntry() {
     await once(server, "listening");
     const addr = server.address();
     const origin = `http://127.0.0.1:${addr.port}`;
-    const { deskSnapshot, deskGetPage } = httpEndpoints;
-    const pagePath = deskGetPage.path.replace(":pageId", encodeURIComponent(pageId));
+    const { deskSnapshot, deskSession } = httpEndpoints;
+    const workerSessionPath = deskSession.path.replace(
+      ":threadId",
+      encodeURIComponent("worker-auth"),
+    );
 
     for (const headers of [{}, { Authorization: "Bearer local-wrong-credential" }]) {
-      for (const path of [deskSnapshot.path, pagePath]) {
+      for (const path of [deskSnapshot.path, workerSessionPath]) {
         const res = await fetch(`${origin}${path}`, {
           headers,
           signal: AbortSignal.timeout(5_000),
@@ -101,15 +94,15 @@ export default async function verifyAuthEntry() {
     const snap = deskSnapshot.json[200].parse(await okSnap.json());
     assert(snap.topics.some((t) => t.id === "topic-auth"));
 
-    const okPage = await fetch(`${origin}${pagePath}`, {
+    const okSession = await fetch(`${origin}${workerSessionPath}`, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(5_000),
     });
-    assert.equal(okPage.status, 200);
-    const detail = deskGetPage.json[200].parse(await okPage.json());
-    assert.equal(detail.blocks[0].text, privateText);
+    assert.equal(okSession.status, 200);
+    const detail = deskSession.json[200].parse(await okSession.json());
+    assert(detail.messages.some((m) => m.text === privateText));
 
-    console.log("auth-entry: incorrect/missing Bearer 401 on desk & page; valid Bearer 200");
+    console.log("auth-entry: incorrect/missing Bearer 401 on desk & session; valid Bearer 200");
   } finally {
     await new Promise((resolve) => server.close(resolve));
     service.close();

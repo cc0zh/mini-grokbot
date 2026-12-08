@@ -1,21 +1,24 @@
 import { randomUUID } from "node:crypto";
-import { readPageById } from "../state/pages.js";
+import { snapshotBaselineBlobs } from "../state/checkpoints.js";
+import { getAutoRetryCount, setAutoRetryCount } from "../state/runtime-state.js";
+import {
+  getTaskMeta,
+  setTaskUndeliveredCompletion,
+  touchTaskHeartbeat,
+} from "../state/task-meta.js";
 import {
   DESK_WORKER_BOT_ID,
   type DeskQueuedUpdateKind,
   type DeskRuntimeContext,
   MAX_CALLBACK_AUTO_RETRIES,
-  type PageRevisionContext,
-  summarizePage,
 } from "./desk-types.js";
-import { executeWorkerTurnOp } from "./desk-worker-turn.js";
+import { executeWorkerTurnOp, recordTaskCompletionCheckpoint } from "./desk-worker-turn.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 
 export async function runWorkerInBackgroundOp(
   ctx: DeskRuntimeContext,
   workerSessionId: string,
   task: string,
-  revisionContext?: PageRevisionContext,
 ): Promise<void> {
   if (ctx.isClosed()) return;
   const setup = ctx.store.transaction(() => {
@@ -80,9 +83,6 @@ export async function runWorkerInBackgroundOp(
         workerSessionId,
         workerName: setup.worker.name,
         summary,
-        pageId: null,
-        pageTitle: null,
-        pageVersion: null,
         blocker,
         retryBudget: 0,
         originalTask: task,
@@ -107,6 +107,8 @@ export async function runWorkerInBackgroundOp(
   );
   const activeEntry = { controller, watchdog };
   ctx.activeWorkers.set(workerSessionId, activeEntry);
+  const baselineManifest = snapshotBaselineBlobs(setup.topic.workspacePath);
+  ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, workerSessionId));
   watchdog.setIdle("idle_model");
   ctx.emitStreamEvent("desk.run_started", {
     threadId: workerSessionId,
@@ -124,11 +126,13 @@ export async function runWorkerInBackgroundOp(
       task,
       controller.signal,
       false,
-      revisionContext,
       (cause) => {
         if (cause === "text") watchdog.setIdle("idle_text");
         else if (cause === "tool") watchdog.setIdle("idle_tool");
         else watchdog.setIdle("idle_model");
+        if (!ctx.isClosed()) {
+          ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, workerSessionId));
+        }
       },
       (delta) =>
         ctx.emitStreamEvent("desk.text_delta", {
@@ -154,6 +158,21 @@ export async function runWorkerInBackgroundOp(
       return;
     }
     watchdog.dispose();
+    if (outcome.receipt.status === "done") {
+      const cpResult = recordTaskCompletionCheckpoint(ctx, {
+        worker: outcome.updatedWorker,
+        topic: setup.topic,
+        baselineManifest,
+        receipt: outcome.receipt,
+        task,
+        replyText: outcome.replyText,
+      });
+      if (cpResult.guardedRunning) {
+        ctx.store.transaction(() => ctx.store.updateWorkerState(workerSessionId, "running"));
+        return;
+      }
+    }
+
     const recorded = ctx.desk.recordWorkerReceipt(workerSessionId, outcome.receipt, {
       emitAttention: true,
       extraPayload: {
@@ -161,29 +180,16 @@ export async function runWorkerInBackgroundOp(
         ...(outcome.decisionOptions && outcome.decisionOptions.length > 0
           ? { options: outcome.decisionOptions }
           : {}),
-        ...(outcome.changedBlockIds.length > 0
-          ? {
-              changedBlockIds: outcome.changedBlockIds,
-              changeSummary: outcome.changeSummary,
-            }
-          : {}),
       },
     });
+    const taskMeta = ctx.store.transaction(() => getTaskMeta(ctx.db, workerSessionId), "BEGIN");
+    const targetSessionId = taskMeta?.originSessionId ?? "secretary";
     if (outcome.receipt.status === "done" || outcome.receipt.status === "waiting_user") {
-      ctx.autoRetryCountByWorker.set(workerSessionId, 0);
+      ctx.store.transaction(() => {
+        setAutoRetryCount(ctx.db, workerSessionId, 0);
+        setTaskUndeliveredCompletion(ctx.db, workerSessionId, true);
+      });
     }
-    const updatedPageInfo = outcome.receipt.page_id
-      ? ctx.store.transaction(() => {
-          const p = readPageById(ctx.db, outcome.receipt.page_id as string);
-          if (!p) return null;
-          return {
-            id: p.id,
-            title: summarizePage(p, setup.worker.name).title,
-            version: p.version,
-            blockCount: p.blocks.length,
-          };
-        }, "BEGIN")
-      : null;
     const updateKind: DeskQueuedUpdateKind =
       outcome.receipt.status === "waiting_user"
         ? "worker_waiting_user"
@@ -194,10 +200,12 @@ export async function runWorkerInBackgroundOp(
             : outcome.receipt.status === "error"
               ? "worker_error"
               : "worker_done";
-    const usedRetries = ctx.autoRetryCountByWorker.get(workerSessionId) ?? 0;
+    const usedRetries = ctx.store.transaction(
+      () => getAutoRetryCount(ctx.db, workerSessionId),
+      "BEGIN",
+    );
     const isTruncatedRetryable =
       outcome.receipt.blocker === "model_output_truncated" ||
-      outcome.receipt.blocker === "missing_page_artifact" ||
       Boolean(outcome.receipt.blocker && /TRANSIENT_/i.test(outcome.receipt.blocker));
     const retryBudget =
       updateKind === "worker_error" &&
@@ -208,17 +216,12 @@ export async function runWorkerInBackgroundOp(
     ctx.enqueueDeskUpdate(`worker:${workerSessionId}`, {
       kind: updateKind,
       wakeSecretary: true,
+      targetSessionId,
       topicId: setup.topic.id,
       topicTitle: setup.topic.title,
       workerSessionId,
       workerName: setup.worker.name,
       summary: outcome.receipt.summary,
-      pageId: updatedPageInfo?.id ?? outcome.receipt.page_id ?? null,
-      pageTitle: updatedPageInfo?.title ?? null,
-      pageVersion: updatedPageInfo?.version ?? null,
-      pageBlockCount: updatedPageInfo?.blockCount ?? outcome.blockCount ?? null,
-      changedBlockCount: outcome.changedBlockIds.length > 0 ? outcome.changedBlockIds.length : null,
-      verifiedArtifact: Boolean(updatedPageInfo?.id ?? outcome.receipt.page_id),
       blocker: outcome.receipt.blocker ?? null,
       needsUserInput: outcome.receipt.needs_user_input ?? null,
       ...(outcome.decisionOptions ? { decisionOptions: outcome.decisionOptions } : {}),
@@ -241,12 +244,11 @@ export async function runWorkerInBackgroundOp(
               : "completed",
       blockedToolAttempts: outcome.blockedToolAttempts,
     });
-    ctx.emitUpdate(outcome.pageUpdated ? "page_updated" : "worker_updated", {
+    ctx.emitUpdate("worker_updated", {
       topicId: setup.topic.id,
       threadId: workerSessionId,
       workerSessionId,
       attentionItemId: recorded?.attentionItem?.id ?? null,
-      pageId: outcome.receipt.page_id ?? null,
     });
   } catch (error) {
     if (ctx.isClosed() || timedOutCause || controller.signal.aborted) return;
@@ -257,7 +259,10 @@ export async function runWorkerInBackgroundOp(
     const summary = isTransient
       ? `后台任务遇到临时异常（${rawMessage.slice(0, 120)}），可收窄范围重试。`
       : "后台执行异常中断，请检查或人工接管。";
-    const usedRetries = ctx.autoRetryCountByWorker.get(workerSessionId) ?? 0;
+    const usedRetries = ctx.store.transaction(
+      () => getAutoRetryCount(ctx.db, workerSessionId),
+      "BEGIN",
+    );
     const retryBudget = usedRetries < MAX_CALLBACK_AUTO_RETRIES ? 1 : 0;
     ctx.store.transaction(() => {
       ctx.store.failDeskRun(workerSessionId, setup.runId, "internal_error");
@@ -278,10 +283,6 @@ export async function runWorkerInBackgroundOp(
       workerSessionId,
       workerName: setup.worker.name,
       summary,
-      pageId: null,
-      pageTitle: null,
-      pageVersion: null,
-      verifiedArtifact: false,
       blocker,
       retryBudget,
       originalTask: task,

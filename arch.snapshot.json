@@ -1,12 +1,12 @@
 {
   "planes": {
-    "contracts": 5,
+    "contracts": 7,
     "governance": 2,
-    "orchestration": 12,
-    "runtime": 10,
+    "orchestration": 14,
+    "runtime": 12,
     "state": 9,
-    "transport": 3,
-    "web": 28
+    "transport": 4,
+    "web": 25
   },
   "planeEdges": [
     "governance -> contracts",
@@ -23,67 +23,67 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 15,
+  "schemaVersion": 17,
   "tables": [
     "attention_items",
     "bots",
+    "checkpoints",
     "messages",
-    "page_annotations",
-    "page_block_revisions",
-    "page_block_suggestions",
-    "page_blocks",
-    "page_checkstates",
-    "pages",
+    "pending_updates",
+    "pending_user_queue",
     "run_bots",
     "runs",
     "schedules",
+    "steered_receipts",
+    "task_meta",
     "threads",
-    "topics"
+    "topic_focus_leases",
+    "topics",
+    "worker_runtime_meta"
   ],
   "tools": [
     "dispatch_worker (control)",
     "escalate_to_secretary (control)",
     "get_worker_receipt (read)",
+    "list_project_files (read)",
     "list_topics (read)",
     "manage_schedule (control)",
-    "read_page (read)",
+    "read_project_file (read)",
     "read_topic_memory (read)",
     "request_user_decision (control)",
+    "run_project_script (write)",
     "stop_worker (control)",
+    "update_task_progress (control)",
     "web_fetch (read)",
     "web_search (read)",
     "write_memory (write)",
-    "write_page (write)"
+    "write_project_file (write)"
   ],
   "endpoints": [
-    "DELETE /api/v1/desk/pages/:pageId (deskDeletePage)",
-    "DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)",
     "DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
-    "GET /api/v1/desk/pages/:pageId (deskGetPage)",
-    "GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)",
+    "GET /api/v1/desk/projects/:topicId/checkpoints (deskListCheckpoints)",
+    "GET /api/v1/desk/projects/:topicId/explain (deskExplainFile)",
+    "GET /api/v1/desk/projects/:topicId/stage-loop (deskStageLoopView)",
+    "GET /api/v1/desk/projects/:topicId/workspace/file (deskWorkspaceFile)",
+    "GET /api/v1/desk/projects/:topicId/workspace/tree (deskWorkspaceTree)",
     "GET /api/v1/desk/schedules (deskListSchedules)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
-    "PATCH /api/v1/desk/pages/:pageId (deskUpdatePageMeta)",
-    "PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)",
     "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
+    "PATCH /api/v1/desk/tasks/:taskId (deskUpdateTaskMeta)",
     "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
-    "POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)",
-    "POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)",
-    "POST /api/v1/desk/pages/:pageId/blocks (deskUserMutatePageBlocks)",
-    "POST /api/v1/desk/pages/:pageId/blocks/:blockId/revert (deskRevertPageBlock)",
-    "POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)",
-    "POST /api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve (deskResolvePageSuggestion)",
+    "POST /api/v1/desk/checkpoints/:checkpointId/rewind (deskRewindCheckpoint)",
+    "POST /api/v1/desk/projects/:topicId/workspace/open (deskWorkspaceOpen)",
     "POST /api/v1/desk/schedules (deskCreateSchedule)",
     "POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)",
+    "POST /api/v1/desk/sessions (deskCreateSession)",
+    "POST /api/v1/desk/sessions/:threadId/handoff (deskHandoffSession)",
     "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
     "POST /api/v1/desk/topics (createTopic)",
-    "POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)",
     "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
-    "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)",
-    "PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)"
+    "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)"
   ],
   "sseEvents": [
     "desk.run_finished",
@@ -113,13 +113,24 @@
       "purple"
     ],
     "botToolIdSchema": [
-      "write_page",
       "write_memory"
     ],
     "capabilityPackIdSchema": [
       "topic_memory",
       "web_search_fetch",
-      "topic_page_rw"
+      "project_fs",
+      "project_exec"
+    ],
+    "checkpointFileChangeKindSchema": [
+      "added",
+      "modified",
+      "deleted"
+    ],
+    "checkpointKindSchema": [
+      "task_complete",
+      "manual",
+      "rewind_backup",
+      "rewind"
     ],
     "deskResolveAttentionDecisionSchema": [
       "approve",
@@ -133,26 +144,9 @@
       "message_committed",
       "attention_updated",
       "worker_updated",
-      "page_updated",
-      "schedule_updated"
-    ],
-    "pageAnnotationStatusSchema": [
-      "open",
-      "submitted",
-      "resolved"
-    ],
-    "pageBlockEditorSchema": [
-      "user",
-      "coworker"
-    ],
-    "pageBlockSuggestionStatusSchema": [
-      "open",
-      "accepted",
-      "dismissed"
-    ],
-    "pageKindSchema": [
-      "hub",
-      "subpage"
+      "schedule_updated",
+      "checkpoint_updated",
+      "session_handoff"
     ],
     "runFailureSchema": [
       "timeout",
@@ -186,7 +180,29 @@
     ],
     "sessionKindSchema": [
       "secretary",
+      "standalone",
       "worker"
+    ],
+    "stageLoopStatusBucketSchema": [
+      "waiting_user",
+      "in_progress",
+      "bounced",
+      "done"
+    ],
+    "taskLifecycleModeSchema": [
+      "ephemeral",
+      "long_running"
+    ],
+    "taskStageVisitStatusSchema": [
+      "active",
+      "passed",
+      "bounced",
+      "done"
+    ],
+    "taskTodoStatusSchema": [
+      "pending",
+      "in_progress",
+      "done"
     ],
     "workerReceiptStatusSchema": [
       "done",
@@ -205,12 +221,15 @@
       "stalled"
     ],
     "workerToolIdSchema": [
-      "write_page",
-      "read_page",
       "write_memory",
       "read_topic_memory",
       "web_search",
       "web_fetch",
+      "list_project_files",
+      "read_project_file",
+      "write_project_file",
+      "run_project_script",
+      "update_task_progress",
       "request_user_decision",
       "escalate_to_secretary"
     ]

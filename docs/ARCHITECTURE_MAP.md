@@ -26,13 +26,13 @@
 <!-- GENERATED:ARCH_SNAPSHOT:BEGIN -->
 ```mermaid
 flowchart LR
-  contracts["contracts (5 files)"]
+  contracts["contracts (7 files)"]
   governance["governance (2 files)"]
-  orchestration["orchestration (12 files)"]
-  runtime["runtime (10 files)"]
+  orchestration["orchestration (14 files)"]
+  runtime["runtime (12 files)"]
   state["state (9 files)"]
-  transport["transport (3 files)"]
-  web["web (28 files)"]
+  transport["transport (4 files)"]
+  web["web (25 files)"]
   governance --> contracts
   orchestration --> contracts
   orchestration --> state
@@ -47,38 +47,34 @@ flowchart LR
   web --> contracts
 ```
 
-- **Schema v15（14 张 STRICT 表）**：`attention_items`、`bots`、`messages`、`page_annotations`、`page_block_revisions`、`page_block_suggestions`、`page_blocks`、`page_checkstates`、`pages`、`run_bots`、`runs`、`schedules`、`threads`、`topics`
-- **工具注册表（13 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_topics (read)`、`manage_schedule (control)`、`read_page (read)`、`read_topic_memory (read)`、`request_user_decision (control)`、`stop_worker (control)`、`web_fetch (read)`、`web_search (read)`、`write_memory (write)`、`write_page (write)`
+- **Schema v17（15 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`messages`、`pending_updates`、`pending_user_queue`、`run_bots`、`runs`、`schedules`、`steered_receipts`、`task_meta`、`threads`、`topic_focus_leases`、`topics`、`worker_runtime_meta`
+- **工具注册表（16 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`read_project_file (read)`、`read_topic_memory (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_memory (write)`、`write_project_file (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
-- **HTTP 契约路由（28 条）**：
-  - `DELETE /api/v1/desk/pages/:pageId (deskDeletePage)`
-  - `DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)`
+- **HTTP 契约路由（24 条）**：
   - `DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)`
   - `GET /api/v1/desk (deskSnapshot)`
   - `GET /api/v1/desk/events (deskEvents)`
-  - `GET /api/v1/desk/pages/:pageId (deskGetPage)`
-  - `GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)`
+  - `GET /api/v1/desk/projects/:topicId/checkpoints (deskListCheckpoints)`
+  - `GET /api/v1/desk/projects/:topicId/explain (deskExplainFile)`
+  - `GET /api/v1/desk/projects/:topicId/stage-loop (deskStageLoopView)`
+  - `GET /api/v1/desk/projects/:topicId/workspace/file (deskWorkspaceFile)`
+  - `GET /api/v1/desk/projects/:topicId/workspace/tree (deskWorkspaceTree)`
   - `GET /api/v1/desk/schedules (deskListSchedules)`
   - `GET /api/v1/desk/sessions/:threadId (deskSession)`
-  - `PATCH /api/v1/desk/pages/:pageId (deskUpdatePageMeta)`
-  - `PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)`
   - `PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)`
+  - `PATCH /api/v1/desk/tasks/:taskId (deskUpdateTaskMeta)`
   - `PATCH /api/v1/desk/topics/:topicId (updateTopic)`
   - `POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)`
-  - `POST /api/v1/desk/pages/:pageId/annotations (deskCreatePageAnnotation)`
-  - `POST /api/v1/desk/pages/:pageId/annotations/submit (deskSubmitPageAnnotations)`
-  - `POST /api/v1/desk/pages/:pageId/blocks (deskUserMutatePageBlocks)`
-  - `POST /api/v1/desk/pages/:pageId/blocks/:blockId/revert (deskRevertPageBlock)`
-  - `POST /api/v1/desk/pages/:pageId/changes (deskApplyPageChange)`
-  - `POST /api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve (deskResolvePageSuggestion)`
+  - `POST /api/v1/desk/checkpoints/:checkpointId/rewind (deskRewindCheckpoint)`
+  - `POST /api/v1/desk/projects/:topicId/workspace/open (deskWorkspaceOpen)`
   - `POST /api/v1/desk/schedules (deskCreateSchedule)`
   - `POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)`
+  - `POST /api/v1/desk/sessions (deskCreateSession)`
+  - `POST /api/v1/desk/sessions/:threadId/handoff (deskHandoffSession)`
   - `POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)`
   - `POST /api/v1/desk/topics (createTopic)`
-  - `POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)`
   - `POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)`
   - `POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)`
-  - `PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)`
 <!-- GENERATED:ARCH_SNAPSHOT:END -->
 
 - **架构与文档漂移校验**：`pnpm run arch:check`（比对 `arch.snapshot.json` 与文档生成块，由 `scripts/arch-check.mjs` 自动执行）

@@ -66,13 +66,16 @@ await runCheck(
 );
 
 const contracts = await import("../dist/contracts/index.js");
-const { openDatabase } = await import("../dist/state/db.js");
-const pagesState = await import("../dist/state/pages.js");
+const { openDatabase, SCHEMA_VERSION } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
 const { createTopicCapabilityRegistry } = await import("../dist/governance/capabilities.js");
 const { createToolGate, wrapToolsWithGate } = await import("../dist/governance/tool-gate.js");
 const runtimeTools = await import("../dist/runtime/tools.js");
+const { buildSecretaryUserPrompt, SECRETARY_SYSTEM_PROMPT } = await import(
+  "../dist/runtime/desk-context.js"
+);
 const { CommandDeskService } = await import("../dist/orchestration/command-desk.js");
+const runtimeState = await import("../dist/state/runtime-state.js");
 
 const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-p0-"));
 
@@ -81,18 +84,24 @@ try {
     const freshPath = join(dir, "fresh-p0.sqlite");
     const db = openDatabase(freshPath);
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.equal(
+        String(db.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
+        "wal",
+      );
+      assert.equal(Number(db.prepare("PRAGMA busy_timeout").get().timeout), 5000);
       const expectedTables = [
         "topics",
         "threads",
-        "pages",
-        "page_blocks",
-        "page_block_revisions",
-        "page_block_suggestions",
-        "page_checkstates",
-        "page_annotations",
         "attention_items",
         "schedules",
+        "task_meta",
+        "checkpoints",
+        "pending_user_queue",
+        "steered_receipts",
+        "pending_updates",
+        "worker_runtime_meta",
+        "topic_focus_leases",
       ];
       for (const table of expectedTables) {
         const info = db
@@ -101,11 +110,21 @@ try {
         assert(info?.sql, `missing table ${table}`);
         assert(info.sql.includes("STRICT"), `${table} must be STRICT`);
       }
-      for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
+      for (const retiredTable of [
+        "thread_bots",
+        "thread_events",
+        "bot_memories",
+        "pages",
+        "page_blocks",
+        "page_block_revisions",
+        "page_block_suggestions",
+        "page_checkstates",
+        "page_annotations",
+      ]) {
         const gone = db
           .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
           .get(retiredTable);
-        assert.equal(gone, undefined, `retired V1 table ${retiredTable} must not exist in v14`);
+        assert.equal(gone, undefined, `retired table ${retiredTable} must not exist in v16`);
       }
 
       const store = new CommandDeskStore(db);
@@ -139,16 +158,16 @@ try {
       db.close();
     }
 
-    // Reopen existing v15 DB idempotently
+    // Reopen existing v16 DB idempotently
     const reopened = openDatabase(freshPath);
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
     }
 
-    // Migrate a v13 database -> v15 (drops V1 legacy tables and adds archived_at while keeping all v13 user data)
+    // Migrate a v13 database -> v16 (drops V1 & Page legacy tables while keeping user data)
     const v13Path = join(dir, "legacy-v13.sqlite");
     const v13 = new DatabaseSync(v13Path);
     try {
@@ -167,9 +186,9 @@ try {
         CREATE TABLE page_annotations (id TEXT PRIMARY KEY NOT NULL, page_id TEXT NOT NULL REFERENCES pages(id), block_id TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT;
         CREATE TABLE thread_events (thread_id TEXT NOT NULL, seq INTEGER NOT NULL, event_name TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (thread_id, seq)) STRICT;
         CREATE TABLE bot_memories (bot_id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by_run_id TEXT) STRICT;
-        INSERT INTO topics VALUES ('t1', '"主题一"', '["topic_memory","topic_page_rw"]', 0, '"记忆"', '${ts}', '${ts}');
+        INSERT INTO topics VALUES ('t1', '"主题一"', '["topic_memory"]', 0, '"记忆"', '${ts}', '${ts}');
         INSERT INTO threads VALUES ('w1', 'Worker', 'worker', 't1', NULL, 'idle', NULL, '${ts}', '${ts}');
-        INSERT INTO bots VALUES ('b1', 'Bot', 'bot', 'blue', '', '', '["write_page"]', '${ts}', NULL);
+        INSERT INTO bots VALUES ('b1', 'Bot', 'bot', 'blue', '', '', '["write_memory"]', '${ts}', NULL);
         INSERT INTO messages VALUES ('w1', 'm1', 1, '"hi"', '${ts}', NULL, NULL);
         INSERT INTO runs VALUES ('w1', 'r1', '"s1"', 'm1', NULL, 'r1', 0, NULL, NULL, 'completed', '${ts}', '${ts}', NULL);
         INSERT INTO pages VALUES ('p1', 't1', 'w1', 'hub', '"主页"', 1, '${ts}', 'r1', '[]', '""');
@@ -183,39 +202,31 @@ try {
     }
     const migrated = openDatabase(v13Path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 15);
-      for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      for (const retiredTable of [
+        "thread_bots",
+        "thread_events",
+        "bot_memories",
+        "pages",
+        "page_blocks",
+        "page_checkstates",
+        "page_annotations",
+      ]) {
         const gone = migrated
           .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
           .get(retiredTable);
-        assert.equal(gone, undefined, `v13->v15 must drop ${retiredTable}`);
+        assert.equal(gone, undefined, `v13->v16 must drop ${retiredTable}`);
       }
       assert.equal(
         migrated.prepare("SELECT archived_at FROM topics WHERE id = 't1'").get().archived_at,
         null,
-      );
-      assert.equal(
-        migrated.prepare("SELECT topic_id FROM pages WHERE id = 'p1'").get().topic_id,
-        "t1",
-      );
-      assert.equal(
-        migrated
-          .prepare(
-            "SELECT checked FROM page_checkstates WHERE page_id = 'p1' AND block_id = 'blk-1'",
-          )
-          .get().checked,
-        1,
-      );
-      assert.equal(
-        migrated.prepare("SELECT status FROM page_annotations WHERE id = 'ann-1'").get().status,
-        "open",
       );
       assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       migrated.close();
     }
 
-    // Migrate a v14 database -> v15 (adds archived_at column idempotently)
+    // Migrate a v14 database -> v16 (adds archived_at column idempotently)
     const v14Path = join(dir, "legacy-v14.sqlite");
     const v14 = openDatabase(v14Path);
     v14.exec(`
@@ -238,7 +249,7 @@ try {
     v14.close();
     const migratedV14 = openDatabase(v14Path);
     try {
-      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       assert.equal(
         migratedV14.prepare("SELECT archived_at FROM topics WHERE id = 't14'").get().archived_at,
         null,
@@ -247,7 +258,7 @@ try {
     } finally {
       migratedV14.close();
     }
-    return "v15 STRICT tables, FKs, unique secretary index, and v13/v14->v15 idempotent migrations verified";
+    return "v17 WAL + busy_timeout=5000, STRICT tables, FKs, unique secretary index, and v13/v14->v17 migrations verified";
   });
 
   await runCheck(2, "秘书白名单铁律（静态注册 + tool-gate 100% 拦截）", async () => {
@@ -268,19 +279,9 @@ try {
       [...contracts.SECRETARY_TOOL_IDS],
     );
 
-    for (const forbidden of [
-      "write_page",
-      "read_page",
-      "write_memory",
-      "read_topic_memory",
-      "web_search",
-      "web_fetch",
-    ]) {
+    for (const forbidden of ["write_memory", "read_topic_memory", "web_search", "web_fetch"]) {
       assert.throws(
-        () =>
-          runtimeTools.bindToolsForRole("secretary", [forbidden], {
-            writePage: () => ({ accepted: false, code: "inactive_run" }),
-          }),
+        () => runtimeTools.bindToolsForRole("secretary", [forbidden], {}),
         /Secretary cannot bind forbidden tool/,
       );
     }
@@ -302,8 +303,6 @@ try {
     const forbiddenTools = [
       ["web_search", "read", { query: "test" }],
       ["web_fetch", "read", { url: "https://example.com" }],
-      ["write_page", "write", { change: { operation: "create", blocks: ["x"] } }],
-      ["read_page", "read", {}],
       ["write_memory", "write", { content: "x" }],
       ["read_topic_memory", "read", { topicId: "t1" }],
       ["read_raw_tool_output", "read", { toolCallId: "raw-1" }],
@@ -318,9 +317,9 @@ try {
     const wrappedForbidden = wrapToolsWithGate(
       [
         {
-          name: "write_page",
-          label: "write_page",
-          description: "write_page",
+          name: "write_memory",
+          label: "write_memory",
+          description: "write_memory",
           parameters: {},
           async execute() {
             throw new Error("must not execute");
@@ -330,9 +329,7 @@ try {
       secGate,
       runtimeTools.toolRisk,
     );
-    const execRes = await wrappedForbidden[0].execute("tc-1", {
-      change: { operation: "create", blocks: ["nope"] },
-    });
+    const execRes = await wrappedForbidden[0].execute("tc-1", { content: "nope" });
     assert.equal(execRes.isError, true);
     assert.equal(execRes.details.code, "secretary_tool_forbidden");
 
@@ -358,227 +355,124 @@ try {
     );
     const validReceipt = contracts.workerReceiptSchema.parse({
       status: "done",
-      summary: "已完成主题调研并更新活 Page。",
-      page_id: "page-1",
+      summary: "已完成主题调研并汇报结构化结论。",
     });
     assert.equal(validReceipt.status, "done");
-    return "5 secretary tools allowed, 7 forbidden calls blocked, WorkerReceipt strict schema verified";
+    return "5 secretary tools allowed, 5 forbidden calls blocked, WorkerReceipt strict schema verified";
   });
 
-  await runCheck(
-    3,
-    "状态层防丢与主题隔离（100% checkstate 留存 + 跨 topic 100% 拒绝）",
-    async () => {
-      const db = openDatabase(join(dir, "isolation-p0.sqlite"));
-      try {
-        const store = new CommandDeskStore(db);
-        const sec = store.ensureSecretarySession();
-        const topicA = store.createTopic({
-          id: "topic-a",
-          title: "主题 A",
-          capabilityPackIds: ["topic_memory", "topic_page_rw"],
-          memoryDoc: "主题 A 机密背景",
-        });
-        const topicB = store.createTopic({
-          id: "topic-b",
-          title: "主题 B",
-          capabilityPackIds: ["topic_memory"],
-          memoryDoc: "主题 B 机密背景",
-        });
-        const workerA = store.createWorkerSession({
-          id: "worker-a",
-          topicId: topicA.id,
-          name: "A-Worker",
-          parentThreadId: sec.id,
-          workerState: "running",
-        });
-        const workerB = store.createWorkerSession({
-          id: "worker-b",
-          topicId: topicB.id,
-          name: "B-Worker",
-          parentThreadId: sec.id,
-          workerState: "running",
-        });
+  await runCheck(3, "状态层持久化、KV Cache 顺序与主题隔离（跨 topic 100% 拒绝）", async () => {
+    const db = openDatabase(join(dir, "isolation-p0.sqlite"));
+    try {
+      const store = new CommandDeskStore(db);
+      const sec = store.ensureSecretarySession();
+      const topicA = store.createTopic({
+        id: "topic-a",
+        title: "主题 A",
+        capabilityPackIds: ["topic_memory", "web_search_fetch"],
+        memoryDoc: "主题 A 机密背景",
+      });
+      const topicB = store.createTopic({
+        id: "topic-b",
+        title: "主题 B",
+        capabilityPackIds: ["topic_memory"],
+        memoryDoc: "主题 B 机密背景",
+      });
+      const workerA = store.createWorkerSession({
+        id: "worker-a",
+        topicId: topicA.id,
+        name: "A-Worker",
+        parentThreadId: sec.id,
+        workerState: "running",
+      });
+      const workerB = store.createWorkerSession({
+        id: "worker-b",
+        topicId: topicB.id,
+        name: "B-Worker",
+        parentThreadId: sec.id,
+        workerState: "running",
+      });
 
-        const ts = "2026-01-01T00:00:00.000Z";
-        db.prepare(
-          `INSERT INTO messages (thread_id, id, position, text, created_at, bot_id, run_id)
-         VALUES (?, 'msg-a', 1, '"init"', ?, NULL, NULL)`,
-        ).run(workerA.id, ts);
-        db.prepare(
-          `INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id, handoff_chain_id, hop, handoff_note, status, started_at)
-         VALUES (?, 'run-a', '"sub-a"', 'msg-a', NULL, 'run-a', 0, NULL, 'running', ?)`,
-        ).run(workerA.id, ts);
+      // Cross-topic memory reads/writes must be 100% denied
+      assert.deepEqual(store.readTopicMemory(topicB.id, topicA.id), {
+        ok: false,
+        code: "cross_topic_denied",
+      });
+      assert.deepEqual(store.writeTopicMemory(topicB.id, topicA.id, "污染"), {
+        ok: false,
+        code: "cross_topic_denied",
+      });
 
-        const created = pagesState.commitPageForTopic(db, {
-          actorTopicId: topicA.id,
-          threadId: workerA.id,
-          runId: "run-a",
-          now: ts,
-          change: { operation: "create", blocks: ["待办 1", "待删块 2", "待办 3"] },
-        });
-        assert.equal(created.ok, true);
-        const pageV1 = created.page;
-        const [b1, b2, b3] = pageV1.blocks;
+      // Runtime state tables persist queued user messages, steered receipts, pending updates, and meta
+      const msgObj = {
+        author: "user",
+        id: "msg-q-1",
+        text: "补充需求 📌",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      runtimeState.enqueuePendingUserMessage(db, {
+        threadId: workerA.id,
+        submissionId: "sub-q-1",
+        text: msgObj.text,
+        message: msgObj,
+      });
+      assert.equal(runtimeState.shiftPendingUserMessage(db, workerA.id)?.text, "补充需求 📌");
 
-        // User checks block 1 and block 3, and adds an annotation on block 1
-        assert.equal(
-          pagesState.setPageBlockCheckState(db, {
-            pageId: pageV1.id,
-            blockId: b1.id,
-            checked: true,
-            actorTopicId: topicA.id,
-          }).ok,
-          true,
-        );
-        assert.equal(
-          pagesState.setPageBlockCheckState(db, {
-            pageId: pageV1.id,
-            blockId: b3.id,
-            checked: false,
-            actorTopicId: topicA.id,
-          }).ok,
-          true,
-        );
-        assert.equal(
-          pagesState.addPageAnnotation(db, {
-            pageId: pageV1.id,
-            blockId: b1.id,
-            body: "重要里程碑批注",
-            actorTopicId: topicA.id,
-          }).ok,
-          true,
-        );
+      runtimeState.saveSteeredReceipt(db, workerA.id, "sub-s-1", "插话", {
+        userMessage: msgObj,
+        assistantMessage: null,
+        workerSession: null,
+        attentionItem: null,
+        blockedToolAttempts: [],
+      });
+      assert.equal(runtimeState.getSteeredReceipt(db, workerA.id, "sub-s-1")?.text, "插话");
 
-        // Worker executes in-place replace_block, insert_block, and delete_block
-        const rReplace = pagesState.commitPageForTopic(db, {
-          actorTopicId: topicA.id,
-          threadId: workerA.id,
-          runId: "run-a",
-          change: {
-            operation: "replace_block",
-            expectedVersion: pageV1.version,
-            blockId: b1.id,
-            text: "待办 1（已刷新正文）",
-          },
-        });
-        assert.equal(rReplace.ok, true);
+      // KV Cache prompt ordering: <history> before <desk-situation>
+      const assembled = buildSecretaryUserPrompt({
+        history: [msgObj],
+        situation: { openAttentionCount: 0, topics: [] },
+        currentText: "请派发",
+        systemPrompt: SECRETARY_SYSTEM_PROMPT,
+        tools: [],
+        contextWindow: 128_000,
+      });
+      assert(
+        assembled.userPrompt.indexOf("<history>") < assembled.userPrompt.indexOf("<desk-situation"),
+        "<history> must precede <desk-situation> for KV cache stability",
+      );
 
-        const rInsert = pagesState.commitPageForTopic(db, {
-          actorTopicId: topicA.id,
-          threadId: workerA.id,
-          runId: "run-a",
-          change: {
-            operation: "insert_block",
-            expectedVersion: rReplace.page.version,
-            afterBlockId: null,
-            text: "置顶新区块",
-          },
-        });
-        assert.equal(rInsert.ok, true);
-
-        const rDelete = pagesState.commitPageForTopic(db, {
-          actorTopicId: topicA.id,
-          threadId: workerA.id,
-          runId: "run-a",
-          change: {
-            operation: "delete_block",
-            expectedVersion: rInsert.page.version,
-            blockId: b2.id,
-          },
-        });
-        assert.equal(rDelete.ok, true);
-        assert.deepEqual(
-          rDelete.page.blocks.map((b) => b.id),
-          [rInsert.page.blocks[0].id, b1.id, b3.id],
-        );
-
-        // 100% checkstate and annotation retention on surviving block_ids
-        const checksAfter = pagesState.listPageCheckStates(db, pageV1.id, topicA.id);
-        assert.equal(checksAfter.ok, true);
-        assert.deepEqual(
-          checksAfter.checkStates.map((c) => [c.blockId, c.checked]),
-          [
-            [b1.id, true],
-            [b3.id, false],
-          ],
-        );
-        const annAfter = pagesState.listPageAnnotations(db, pageV1.id, topicA.id);
-        assert.equal(annAfter.ok, true);
-        assert.equal(annAfter.annotations.length, 1);
-        assert.equal(annAfter.annotations[0].body, "重要里程碑批注");
-
-        // Cross-topic Page & Memory reads/writes must be 100% denied
-        assert.deepEqual(pagesState.readPageByIdForTopic(db, pageV1.id, topicB.id), {
-          ok: false,
-          code: "cross_topic_denied",
-        });
-        assert.deepEqual(
-          pagesState.commitPageForTopic(db, {
-            actorTopicId: topicB.id,
-            threadId: workerA.id,
-            runId: "run-a",
-            change: {
-              operation: "replace_block",
-              expectedVersion: rDelete.page.version,
-              blockId: b1.id,
-              text: "跨主题篡改",
-            },
-          }),
-          { ok: false, code: "cross_topic_denied" },
-        );
-        assert.deepEqual(
-          pagesState.setPageBlockCheckState(db, {
-            pageId: pageV1.id,
-            blockId: b1.id,
-            checked: false,
-            actorTopicId: topicB.id,
-          }),
-          { ok: false, code: "cross_topic_denied" },
-        );
-        assert.deepEqual(store.readTopicMemory(topicB.id, topicA.id), {
-          ok: false,
-          code: "cross_topic_denied",
-        });
-        assert.deepEqual(store.writeTopicMemory(topicB.id, topicA.id, "污染"), {
-          ok: false,
-          code: "cross_topic_denied",
-        });
-
-        // TopicCapabilityRegistry + ToolGate runtime isolation
-        const registry = createTopicCapabilityRegistry((id) => store.getTopicCapabilityPackIds(id));
-        const gateB = createToolGate({
-          runId: "run-b",
-          threadId: workerB.id,
-          botId: "worker-b",
-          hop: 0,
-          tainted: false,
-          sessionKind: "worker",
-          topicId: topicB.id,
-          capabilityRegistry: registry,
-        });
-        // Topic B does NOT mount topic_page_rw or web_search_fetch
-        assert.equal(gateB.evaluate("write_page", "write", {}).code, "capability_not_mounted");
-        assert.equal(
-          gateB.evaluate("web_search", "read", { query: "q" }).code,
-          "capability_not_mounted",
-        );
-        // Cross-topic memory read from Topic B targeting Topic A
-        assert.equal(
-          gateB.evaluate("read_topic_memory", "read", { topicId: topicA.id }).code,
-          "cross_topic_denied",
-        );
-        // Same-topic memory read succeeds for Topic B
-        assert.equal(
-          gateB.evaluate("read_topic_memory", "read", { topicId: topicB.id }).allowed,
-          true,
-        );
-      } finally {
-        db.close();
-      }
-      return "100% checkstate/annotation retention across replace/insert/delete; 100% cross-topic & capability isolation";
-    },
-  );
+      // TopicCapabilityRegistry + ToolGate runtime isolation
+      const registry = createTopicCapabilityRegistry((id) => store.getTopicCapabilityPackIds(id));
+      const gateB = createToolGate({
+        runId: "run-b",
+        threadId: workerB.id,
+        botId: "worker-b",
+        hop: 0,
+        tainted: false,
+        sessionKind: "worker",
+        topicId: topicB.id,
+        capabilityRegistry: registry,
+      });
+      // Topic B does NOT mount web_search_fetch
+      assert.equal(
+        gateB.evaluate("web_search", "read", { query: "q" }).code,
+        "capability_not_mounted",
+      );
+      // Cross-topic memory read from Topic B targeting Topic A
+      assert.equal(
+        gateB.evaluate("read_topic_memory", "read", { topicId: topicA.id }).code,
+        "cross_topic_denied",
+      );
+      // Same-topic memory read succeeds for Topic B
+      assert.equal(
+        gateB.evaluate("read_topic_memory", "read", { topicId: topicB.id }).allowed,
+        true,
+      );
+    } finally {
+      db.close();
+    }
+    return "KV cache order, persisted runtime state, and 100% cross-topic & capability isolation verified";
+  });
 
   await runCheck(4, "接管互斥与降噪纪律（human_taken_over 退避 + 定时同指纹 0 新增）", async () => {
     const db = openDatabase(join(dir, "attention-p0.sqlite"));

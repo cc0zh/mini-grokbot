@@ -211,7 +211,7 @@ function extractContractsMeta(sf) {
 }
 
 function extractDbMeta(text) {
-  const versionMatch = /const\s+schemaVersion\s*=\s*(\d+)/.exec(text);
+  const versionMatch = /const\s+(?:schemaVersion|SCHEMA_VERSION)\s*=\s*(\d+)/.exec(text);
   const schemaVersion = versionMatch ? Number(versionMatch[1]) : null;
   const tables = [...text.matchAll(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/g)]
     .map((m) => m[1])

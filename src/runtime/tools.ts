@@ -2,28 +2,36 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
 import {
   type MemoryWriteResult,
-  type PageChange,
-  type PageWriteResult,
-  pageChangeSchema,
   SECRETARY_TOOL_IDS,
   SECRETARY_TOOL_SET,
   type SecretaryToolId,
   type SessionKind,
   scheduleKindSchema,
+  type TaskLifecycleMode,
   type ToolId,
+  taskLifecycleModeSchema,
   type WorkerToolId,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 import { extractBrief } from "./desk-context.js";
 import {
-  normalizeRequestUserDecisionArgs,
-  normalizeWritePageArgs,
-} from "./tool-arg-normalizers.js";
+  listProjectFilesArgs,
+  PROJECT_TOOL_SCHEMAS,
+  type ProjectToolRuntimeContext,
+  readProjectFileArgs,
+  runListProjectFilesTool,
+  runProjectScriptArgs,
+  runProjectScriptTool,
+  runReadProjectFileTool,
+  runUpdateTaskProgressTool,
+  runWriteProjectFileTool,
+  updateTaskProgressArgs,
+  writeProjectFileArgs,
+} from "./project-tools.js";
+import { normalizeRequestUserDecisionArgs } from "./tool-arg-normalizers.js";
 
-export interface ToolContext {
-  writePage(change: PageChange, target?: { topicId?: string; pageId?: string }): PageWriteResult;
-  readPage?(args?: { topicId?: string; pageId?: string }): unknown;
+export interface ToolContext extends ProjectToolRuntimeContext {
   writeMemory?(content: string): MemoryWriteResult;
   readTopicMemory?(topicId: string, query?: string): unknown;
   webSearch?(query: string): Promise<unknown> | unknown;
@@ -52,6 +60,8 @@ export interface SecretaryToolContext {
     task: string;
     requiresApproval: boolean;
     workerSessionId?: string;
+    lifecycleMode?: TaskLifecycleMode;
+    stage?: string;
   }): unknown;
   stopWorker(input: { workerSessionId: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
@@ -77,15 +87,6 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
   execute(context: AnyToolContext, args: unknown): ReturnType<AgentTool["execute"]>;
 };
 
-const pageToolArgs = z.strictObject({
-  change: pageChangeSchema,
-  topicId: z.string().min(1).optional(),
-  pageId: z.string().min(1).optional(),
-});
-const readPageToolArgs = z.strictObject({
-  topicId: z.string().min(1).optional(),
-  pageId: z.string().min(1).optional(),
-});
 const memoryToolArgs = z.strictObject({ content: z.string() });
 const topicMemoryToolArgs = z.strictObject({
   topicId: z.string().min(1),
@@ -110,6 +111,8 @@ const dispatchWorkerArgs = z.strictObject({
   task: z.string().trim().min(1).optional(),
   requiresApproval: z.boolean().optional(),
   workerSessionId: z.string().min(1).optional(),
+  lifecycleMode: taskLifecycleModeSchema.optional(),
+  stage: z.string().trim().min(1).max(60).optional(),
 });
 const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
 const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
@@ -169,6 +172,8 @@ const TOOL_REGISTRY = Object.freeze({
             task: effectivePrompt,
             requiresApproval,
             ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
+            ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
+            ...(parsed.stage ? { stage: parsed.stage } : {}),
           })
         : { accepted: false, code: "unavailable" };
       return {
@@ -274,55 +279,6 @@ const TOOL_REGISTRY = Object.freeze({
       };
     },
   } satisfies ToolDefinition),
-  write_page: Object.freeze({
-    name: "write_page",
-    label: "写入文档",
-    risk: "write",
-    executionMode: "sequential",
-    progressPhrase: "正在更新 Page",
-    description:
-      "提交一个待保存的 Page 变更（create / replace_block / insert_block / delete_block）。修订、增删区块时使用当前版本和目标区块 ID。",
-    parameters: z.toJSONSchema(pageToolArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return pageToolArgs.parse(normalizeWritePageArgs(args));
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("write_page");
-      const { change, topicId, pageId } = pageToolArgs.parse(normalizeWritePageArgs(args));
-      const target =
-        topicId || pageId
-          ? { ...(topicId ? { topicId } : {}), ...(pageId ? { pageId } : {}) }
-          : undefined;
-      const result = context.writePage(change, target);
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: !result.accepted,
-      };
-    },
-  } satisfies ToolDefinition),
-  read_page: Object.freeze({
-    name: "read_page",
-    label: "读取文档",
-    risk: "read",
-    progressPhrase: "正在读取 Page",
-    description: "读取当前主题下的活 Page 正文区块。",
-    parameters: z.toJSONSchema(readPageToolArgs, { io: "input" }),
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("read_page");
-      const { topicId, pageId } = readPageToolArgs.parse(args);
-      const target =
-        topicId || pageId
-          ? { ...(topicId ? { topicId } : {}), ...(pageId ? { pageId } : {}) }
-          : undefined;
-      const result = context.readPage ? context.readPage(target) : null;
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: (result as { ok?: boolean } | null)?.ok === false,
-      };
-    },
-  } satisfies ToolDefinition),
   write_memory: Object.freeze({
     name: "write_memory",
     label: "写入私有记忆",
@@ -424,7 +380,7 @@ const TOOL_REGISTRY = Object.freeze({
     executionMode: "sequential",
     progressPhrase: "正在请求用户拍板",
     description:
-      "当任务遇到明显歧义、互斥方案或需要用户拍板后才能写入活 Page 时，结构化上报卡点问题与 2–3 个可选方案，挂起任务等待用户拍板。",
+      "当任务遇到明显歧义、互斥方案或需要用户拍板后才能继续推进时，结构化上报卡点问题与 2–3 个可选方案，挂起任务等待用户拍板。",
     parameters: z.toJSONSchema(requestUserDecisionArgs, { io: "input" }),
     prepareArguments(args: unknown) {
       return requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args));
@@ -445,6 +401,59 @@ const TOOL_REGISTRY = Object.freeze({
         isError: !result.accepted,
       };
     },
+  } satisfies ToolDefinition),
+  list_project_files: Object.freeze({
+    name: "list_project_files",
+    label: "列出项目文件",
+    risk: "read",
+    progressPhrase: "正在扫描项目文件夹",
+    description: "列出当前项目绑定文件夹下的目录与文件清单（自动屏蔽 .desk 元信息区）。",
+    parameters: PROJECT_TOOL_SCHEMAS.listProjectFiles,
+    prepareArguments: (args: unknown) => listProjectFilesArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runListProjectFilesTool(context, args),
+  } satisfies ToolDefinition),
+  read_project_file: Object.freeze({
+    name: "read_project_file",
+    label: "读取项目文件",
+    risk: "read",
+    progressPhrase: "正在读取项目文件",
+    description: "读取当前项目文件夹内的文本/Markdown/CSV/JSON 文件内容。",
+    parameters: PROJECT_TOOL_SCHEMAS.readProjectFile,
+    prepareArguments: (args: unknown) => readProjectFileArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runReadProjectFileTool(context, args),
+  } satisfies ToolDefinition),
+  write_project_file: Object.freeze({
+    name: "write_project_file",
+    label: "写入项目文件",
+    risk: "write",
+    executionMode: "sequential",
+    progressPhrase: "正在写入项目文件",
+    description: "写入或更新当前项目文件夹内的文件（如 Markdown、CSV、脚本、一次性 HTML 图表）。",
+    parameters: PROJECT_TOOL_SCHEMAS.writeProjectFile,
+    prepareArguments: (args: unknown) => writeProjectFileArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runWriteProjectFileTool(context, args),
+  } satisfies ToolDefinition),
+  run_project_script: Object.freeze({
+    name: "run_project_script",
+    label: "运行项目脚本",
+    risk: "write",
+    executionMode: "sequential",
+    progressPhrase: "正在运行数据处理脚本",
+    description: "在当前项目文件夹内运行数据处理脚本（禁止访问 .desk 或越出项目目录）。",
+    parameters: PROJECT_TOOL_SCHEMAS.runProjectScript,
+    prepareArguments: (args: unknown) => runProjectScriptArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runProjectScriptTool(context, args),
+  } satisfies ToolDefinition),
+  update_task_progress: Object.freeze({
+    name: "update_task_progress",
+    label: "更新任务进度",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在更新任务阶段与清单",
+    description: "更新当前任务所在阶段（含被打回状态）、内部 todo 进度及生命周期模式。",
+    parameters: PROJECT_TOOL_SCHEMAS.updateTaskProgress,
+    prepareArguments: (args: unknown) => updateTaskProgressArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runUpdateTaskProgressTool(context, args),
   } satisfies ToolDefinition),
   escalate_to_secretary: Object.freeze({
     name: "escalate_to_secretary",
@@ -504,9 +513,7 @@ function instantiateTool(id: ToolId, context: AnyToolContext): AgentTool {
   };
 }
 
-const noopWorkerContext: ToolContext = {
-  writePage: () => ({ accepted: false, code: "inactive_run" }),
-};
+const noopWorkerContext: ToolContext = {};
 
 export function bindSecretaryTools(context: SecretaryToolContext): AgentTool[] {
   const fullContext: AnyToolContext = { ...noopWorkerContext, ...context };

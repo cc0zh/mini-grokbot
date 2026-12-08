@@ -5,6 +5,8 @@ import type { DeskTopicView } from "../../contracts/index.js";
 
 export function ComposerBar({
   isSecretaryView,
+  isDispatcherView = isSecretaryView,
+  isLongRunningTask = false,
   topics,
   selectedTopicId,
   onSelectTopic,
@@ -16,6 +18,8 @@ export function ComposerBar({
   onSend,
 }: {
   isSecretaryView: boolean;
+  isDispatcherView?: boolean;
+  isLongRunningTask?: boolean;
   topics: DeskTopicView[];
   selectedTopicId: string;
   onSelectTopic: (topicId: string) => void;
@@ -37,14 +41,16 @@ export function ComposerBar({
   }, [draft]);
 
   const activeTopic = topics.find((t) => t.id === selectedTopicId) ?? topics[0];
-  const activeTopicTitle = activeTopic?.title ?? "选择主题";
-  const activePageCount = activeTopic?.pages.length ?? 0;
+  const activeTopicTitle = activeTopic?.title ?? "选择项目";
+  const activeWorkerCount = activeTopic?.workers.length ?? 0;
 
-  const placeholder = isSecretaryView
-    ? "向秘书下达任务，或聊聊下一步…"
+  const placeholder = isDispatcherView
+    ? "下达任务或追问进展（自动关联项目并记录归属会话）…"
     : workerRunning
-      ? "Worker 执行中 · 直接发消息可中场插话（steer）…"
-      : "直接向当前 Worker 发送指令（将进入旁路接管）…";
+      ? "任务执行中 · 直接发消息可中场插话（steer）…"
+      : isLongRunningTask
+        ? "针对此长线任务直接续跑（绕过秘书二次转述）…"
+        : "直接向当前任务发送指令（将进入旁路接管）…";
 
   return (
     <div data-testid="desk-composer" className="shrink-0 px-4 pt-1 pb-3.5 sm:px-6">
@@ -87,7 +93,7 @@ export function ComposerBar({
             />
 
             <div className="mt-1.5 flex items-center justify-between gap-2">
-              {isSecretaryView && topics.length > 0 ? (
+              {isDispatcherView && topics.length > 0 ? (
                 <Select.Root
                   value={selectedTopicId}
                   onValueChange={(val) => {
@@ -96,7 +102,7 @@ export function ComposerBar({
                 >
                   <Select.Trigger
                     data-testid="topic-selector"
-                    aria-label="选择派发主题"
+                    aria-label="选择所属项目"
                     className="apple-press inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                   >
                     <Folder size={13} className="text-[var(--folder-blue)]" />
@@ -127,7 +133,11 @@ export function ComposerBar({
                 </Select.Root>
               ) : (
                 <span className="text-[11px] text-faint-foreground">
-                  {workerRunning ? "中场插话模式" : "旁路接管模式"}
+                  {workerRunning
+                    ? "中场插话模式"
+                    : isLongRunningTask
+                      ? "长线任务直通续跑"
+                      : "旁路接管模式"}
                 </span>
               )}
 
@@ -162,7 +172,9 @@ export function ComposerBar({
                 </span>
               ) : null}
             </div>
-            <span className="tabular-nums shrink-0">{activePageCount} 份活页 · Enter 发送</span>
+            <span className="tabular-nums shrink-0">
+              {activeWorkerCount} 个后台任务 · Enter 发送
+            </span>
           </div>
         </div>
       </div>

@@ -23,7 +23,7 @@ import {
   SECRETARY_SYSTEM_PROMPT,
 } from "./desk-context.js";
 import { formatToolDetail } from "./desk-formatters.js";
-import { executeWorkerTurn } from "./desk-worker-turn.js";
+import { executeWorkerTurn, type WorkspaceToolHooks } from "./desk-worker-turn.js";
 import { resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { bindSecretaryTools, toolProgressPhrase, toolRisk } from "./tools.js";
@@ -34,9 +34,11 @@ const DEFAULT_CONTEXT_WINDOW = 273_000;
 export function createDeskAgentRunner({
   env,
   capabilityRegistry,
+  workspaceHooks,
 }: {
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
+  workspaceHooks?: WorkspaceToolHooks;
 }): DeskAgentRunner {
   const webProvider = createWebCapabilityProvider(env);
   let paidLlmCalls = 0;
@@ -116,27 +118,15 @@ export function createDeskAgentRunner({
         botId: "desk-secretary",
         hop: 0,
         tainted: false,
-        sessionKind: "secretary",
+        sessionKind: input.sessionKind ?? "secretary",
       });
 
       const trackedTools = bindSecretaryTools({
         ...input.tools,
         dispatchWorker: (args) => {
-          const rev = input.revisionContext;
           const res = input.tools.dispatchWorker({
             ...args,
             requiresApproval: args.requiresApproval ?? false,
-            ...(rev
-              ? {
-                  pageId: rev.pageId,
-                  extraPayload: {
-                    kind: "page_revision",
-                    pageId: rev.pageId,
-                    annotationIds: rev.annotations.map((ann) => ann.annotationId),
-                    annotations: rev.annotations,
-                  },
-                }
-              : {}),
           });
           dispatchedTopicId = args.topicId;
           dispatchedBrief = args.brief;
@@ -165,6 +155,7 @@ export function createDeskAgentRunner({
       const assembled = buildSecretaryUserPrompt({
         history: input.history,
         situation: input.situation,
+        ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
         ...(input.silentUpdates ? { silentUpdates: input.silentUpdates } : {}),
         currentText: input.inputText,
         ...(input.isCallbackTurn ? { isCallbackTurn: true } : {}),
@@ -293,6 +284,7 @@ export function createDeskAgentRunner({
         env,
         capabilityRegistry,
         webProvider,
+        ...(workspaceHooks ? { workspaceHooks } : {}),
         resolveLiveModel,
         getPaidLlmCallCount: () => paidLlmCalls,
       }),

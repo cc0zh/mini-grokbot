@@ -1,0 +1,151 @@
+import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import path from "node:path";
+
+const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
+const MAX_EXEC_TIMEOUT_MS = 60_000;
+const MAX_OUTPUT_BYTES = 16 * 1024;
+const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
+const TRAVERSAL_PATTERN = /(?:^|[/\\\s])\.\.(?:[/\\\s]|$)/;
+
+export interface ProjectExecResult {
+  ok: boolean;
+  code?: "workspace_not_bound" | "invalid_command" | "desk_meta_forbidden" | "invalid_path";
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+function validateTokenSafety(token: string, rootDir: string): ProjectExecResult["code"] | null {
+  if (!token || token.includes("\0")) return "invalid_command";
+  if (BLOCKED_DESK_PATTERN.test(token)) return "desk_meta_forbidden";
+  if (TRAVERSAL_PATTERN.test(token)) return "invalid_path";
+  if (path.isAbsolute(token)) {
+    const rel = path.relative(path.resolve(rootDir), path.resolve(token));
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      return "invalid_path";
+    }
+  }
+  return null;
+}
+
+function truncateUtf8(buf: Buffer): string {
+  if (buf.length <= MAX_OUTPUT_BYTES) return buf.toString("utf8");
+  return `${buf.subarray(0, MAX_OUTPUT_BYTES).toString("utf8")}\n...[truncated]`;
+}
+
+/**
+ * Executes a script inside the project's bound local folder while blocking access
+ * to `.desk/` metadata and parent-directory traversal.
+ */
+export async function runProjectScript(input: {
+  rootDir: string | null | undefined;
+  command: string;
+  args?: readonly string[];
+  timeoutMs?: number;
+}): Promise<ProjectExecResult> {
+  const startedAt = Date.now();
+  if (!input.rootDir || !existsSync(input.rootDir) || !statSync(input.rootDir).isDirectory()) {
+    return {
+      ok: false,
+      code: "workspace_not_bound",
+      exitCode: null,
+      stdout: "",
+      stderr: "Project workspacePath is missing or not a directory.",
+      timedOut: false,
+      durationMs: 0,
+    };
+  }
+
+  const trimmedCmd = input.command.trim();
+  const cmdViolation = validateTokenSafety(trimmedCmd, input.rootDir);
+  if (cmdViolation) {
+    return {
+      ok: false,
+      code: cmdViolation,
+      exitCode: null,
+      stdout: "",
+      stderr: `Blocked script command: ${cmdViolation}`,
+      timedOut: false,
+      durationMs: 0,
+    };
+  }
+
+  const argList = [...(input.args ?? [])];
+  for (const arg of argList) {
+    const argViolation = validateTokenSafety(arg, input.rootDir);
+    if (argViolation) {
+      return {
+        ok: false,
+        code: argViolation,
+        exitCode: null,
+        stdout: "",
+        stderr: `Blocked script argument: ${argViolation}`,
+        timedOut: false,
+        durationMs: 0,
+      };
+    }
+  }
+
+  const timeoutMs = Math.min(
+    MAX_EXEC_TIMEOUT_MS,
+    Math.max(1_000, input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
+  );
+
+  const isBareNodeScript = argList.length === 0 && /\.(?:mjs|cjs|js)$/i.test(trimmedCmd);
+  const useShell = argList.length === 0 && !isBareNodeScript;
+  const execBin = isBareNodeScript ? process.execPath : trimmedCmd;
+  const execArgs = isBareNodeScript ? [trimmedCmd] : argList;
+
+  return new Promise<ProjectExecResult>((resolve) => {
+    const child = spawn(execBin, execArgs, {
+      cwd: input.rootDir ?? undefined,
+      shell: useShell,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, DESK_PROJECT_ROOT: input.rootDir ?? "" },
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let timedOut = false;
+
+    child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeoutMs).unref();
+
+    const finish = (exitCode: number | null) => {
+      clearTimeout(timer);
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const stdout = truncateUtf8(Buffer.concat(stdoutChunks));
+      const stderr = truncateUtf8(Buffer.concat(stderrChunks));
+      resolve({
+        ok: !timedOut && exitCode === 0,
+        exitCode,
+        stdout,
+        stderr,
+        timedOut,
+        durationMs,
+      });
+    };
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        exitCode: 1,
+        stdout: truncateUtf8(Buffer.concat(stdoutChunks)),
+        stderr: err.message,
+        timedOut: false,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    });
+    child.once("close", (code) => finish(code));
+  });
+}

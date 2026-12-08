@@ -3,7 +3,6 @@ import type {
   AttentionItem,
   CapabilityPackId,
   DeskCreateScheduleBody,
-  DeskPageDetail,
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
@@ -11,9 +10,6 @@ import type {
 import type { LiveThreadStream } from "../desk/meta.js";
 import { ApiError, createDeskApi } from "../desk-api.js";
 import { reduceLiveStreamEvent } from "./desk-stream-state.js";
-import { type OpenPageState, useDeskPageActions } from "./useDeskPageActions.js";
-
-export type { OpenPageState };
 
 export function useDeskStore(request: typeof fetch, credential?: string) {
   const [api] = useState(() => createDeskApi(request, credential));
@@ -21,22 +17,22 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   const [activeThreadId, setActiveThreadId] = useState<string>("secretary");
   const [session, setSession] = useState<DeskSessionSnapshot | null>(null);
   const [selectedTopicId, setSelectedTopicId] = useState<string>("");
-  const [openPage, setOpenPage] = useState<OpenPageState | null>(null);
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveThreadStream>>({});
 
   const [sending, setSending] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
-  const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
-  const [promotingBusy, setPromotingBusy] = useState(false);
   const [bannerError, setBannerError] = useState("");
   const [blockedHint, setBlockedHint] = useState("");
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
+  const [v2RefreshTick, setV2RefreshTick] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
-  const openPageIdRef = useRef<string | null>(null);
 
-  const refreshTimerRef = useRef<number | null>(null);
+  const refreshDeskTimerRef = useRef<number | null>(null);
+  const refreshSessionTimerRef = useRef<number | null>(null);
   const loadInFlightRef = useRef<Promise<{
     nextDesk: DeskSnapshot;
     nextSession: DeskSessionSnapshot;
@@ -58,18 +54,11 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         return loadInFlightRef.current;
       }
       const run = (async () => {
-        const pageIdToRefresh = openPageIdRef.current;
-        const [nextDesk, nextSession, refreshedPage] = await Promise.all([
+        const [nextDesk, nextSession] = await Promise.all([
           api.getDeskSnapshot(),
           api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
-          pageIdToRefresh ? api.getPage(pageIdToRefresh).catch(() => null) : Promise.resolve(null),
         ]);
         setDesk(nextDesk);
-        if (refreshedPage && openPageIdRef.current === refreshedPage.id) {
-          const topicTitle =
-            nextDesk.topics.find((t) => t.id === refreshedPage.topicId)?.title ?? "主题文档";
-          setOpenPage({ page: refreshedPage, topicTitle });
-        }
         if (activeThreadRef.current === threadId) {
           setSession(nextSession);
           if (nextSession.session.id !== threadId) {
@@ -93,15 +82,38 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api],
   );
 
-  const scheduleLoadAll = useCallback(() => {
-    if (refreshTimerRef.current !== null) return;
-    refreshTimerRef.current = window.setTimeout(() => {
-      refreshTimerRef.current = null;
-      void loadAll(activeThreadRef.current);
+  const scheduleDeskRefresh = useCallback(() => {
+    if (refreshDeskTimerRef.current !== null) return;
+    refreshDeskTimerRef.current = window.setTimeout(() => {
+      refreshDeskTimerRef.current = null;
+      void api
+        .getDeskSnapshot()
+        .then((nextDesk) => setDesk(nextDesk))
+        .catch(() => {});
     }, 50);
-  }, [loadAll]);
+  }, [api]);
 
-  // SSE subscription & resilient reconnect loop
+  const scheduleSessionRefresh = useCallback(
+    (targetThreadId: string) => {
+      if (targetThreadId !== activeThreadRef.current) return;
+      if (refreshSessionTimerRef.current !== null) return;
+      refreshSessionTimerRef.current = window.setTimeout(() => {
+        refreshSessionTimerRef.current = null;
+        const currentThreadId = activeThreadRef.current;
+        void api
+          .getSessionSnapshot(currentThreadId)
+          .then((nextSession) => {
+            if (activeThreadRef.current === currentThreadId) {
+              setSession(nextSession);
+            }
+          })
+          .catch(() => {});
+      }, 50);
+    },
+    [api],
+  );
+
+  // SSE subscription & targeted incremental updates
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
@@ -118,7 +130,28 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
               cursor = evt.id;
               if (!active) break;
               if (evt.event === "desk.updated") {
-                scheduleLoadAll();
+                const { reason, threadId, workerSessionId } = evt.data;
+                if (
+                  reason === "checkpoint_updated" ||
+                  reason === "worker_updated" ||
+                  reason === "topic_updated" ||
+                  reason === "session_handoff"
+                ) {
+                  setV2RefreshTick((prev) => prev + 1);
+                }
+                if (reason === "message_committed") {
+                  if (threadId && threadId === activeThreadRef.current) {
+                    scheduleSessionRefresh(threadId);
+                  }
+                } else {
+                  scheduleDeskRefresh();
+                  if (
+                    threadId === activeThreadRef.current ||
+                    workerSessionId === activeThreadRef.current
+                  ) {
+                    scheduleSessionRefresh(activeThreadRef.current);
+                  }
+                }
                 continue;
               }
               if (evt.event === "desk.run_finished") {
@@ -128,7 +161,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
                     `安全闸门已拦截越权工具：${blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
                   );
                 }
-                scheduleLoadAll();
+                if (threadId === activeThreadRef.current) {
+                  scheduleSessionRefresh(threadId);
+                }
+                scheduleDeskRefresh();
               }
               setLiveStreams((prev) => reduceLiveStreamEvent(prev, evt));
             }
@@ -154,11 +190,17 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     return () => {
       active = false;
       controller.abort();
-      if (refreshTimerRef.current !== null) {
-        window.clearTimeout(refreshTimerRef.current);
+      if (refreshDeskTimerRef.current !== null) {
+        window.clearTimeout(refreshDeskTimerRef.current);
+      }
+      if (refreshSessionTimerRef.current !== null) {
+        window.clearTimeout(refreshSessionTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
       }
     };
-  }, [api, loadAll, scheduleLoadAll]);
+  }, [api, loadAll, scheduleDeskRefresh, scheduleSessionRefresh]);
 
   // Keep selectedTopicId synchronized with available topics
   useEffect(() => {
@@ -184,37 +226,21 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api],
   );
 
-  const openPageById = useCallback(
-    async (pageId: string) => {
-      openPageIdRef.current = pageId;
-      setBannerError("");
-      try {
-        const detail = await api.getPage(pageId);
-        const topicTitle = topicMap.get(detail.topicId)?.title ?? "主题文档";
-        if (openPageIdRef.current === pageId) {
-          setOpenPage({ page: detail, topicTitle });
-        }
-      } catch {
-        openPageIdRef.current = null;
-        setBannerError("未能读取该活页。");
+  const jumpToMessage = useCallback(
+    async (threadId: string, messageId: string | null) => {
+      await selectThread(threadId);
+      setHighlightedMessageId(messageId);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (messageId) {
+        highlightTimerRef.current = window.setTimeout(() => {
+          highlightTimerRef.current = null;
+          setHighlightedMessageId(null);
+        }, 4_000);
       }
     },
-    [api, topicMap],
-  );
-
-  const closePage = useCallback(() => {
-    openPageIdRef.current = null;
-    setOpenPage(null);
-  }, []);
-
-  const syncOpenPage = useCallback(
-    (updated: DeskPageDetail) => {
-      const topicTitle = topicMap.get(updated.topicId)?.title ?? "主题文档";
-      if (openPageIdRef.current === updated.id) {
-        setOpenPage({ page: updated, topicTitle });
-      }
-    },
-    [topicMap],
+    [selectThread],
   );
 
   const sendMessage = useCallback(
@@ -226,19 +252,26 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       setBannerError("");
       setBlockedHint("");
       try {
+        const isWorkerTarget =
+          session?.session.id === targetThreadId && session.session.sessionKind === "worker";
         const res = await api.sendMessage(targetThreadId, {
           submissionId: crypto.randomUUID(),
           text: trimmed,
-          ...(targetThreadId === "secretary" && selectedTopicId
-            ? { topicId: selectedTopicId }
-            : {}),
+          ...(!isWorkerTarget && selectedTopicId ? { topicId: selectedTopicId } : {}),
         });
         if (res.blockedToolAttempts.length > 0) {
           setBlockedHint(
             `安全闸门已拦截越权工具：${res.blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
           );
         }
-        await loadAll(activeThreadRef.current);
+        setSession((prev) => {
+          if (!prev || prev.session.id !== targetThreadId) return prev;
+          if (prev.messages.some((m) => m.id === res.userMessage.id)) return prev;
+          return {
+            ...prev,
+            messages: [...prev.messages, res.userMessage],
+          };
+        });
         return true;
       } catch (error) {
         if (error instanceof ApiError) {
@@ -255,7 +288,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         setSending(false);
       }
     },
-    [api, loadAll, selectedTopicId, sending],
+    [api, selectedTopicId, sending, session],
   );
 
   const resolveAttention = useCallback(
@@ -321,7 +354,13 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const createTopic = useCallback(
-    async (payload: { title: string; memoryDoc: string; capabilityPacks: CapabilityPackId[] }) => {
+    async (payload: {
+      title: string;
+      memoryDoc: string;
+      capabilityPackIds: CapabilityPackId[];
+      workspacePath?: string | null;
+      stages?: string[];
+    }) => {
       const created = await api.createTopic(payload);
       setSelectedTopicId(created.id);
       await loadAll(activeThreadRef.current);
@@ -331,7 +370,16 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const updateTopic = useCallback(
-    async (topicId: string, patch: { title?: string; memoryDoc?: string; archived?: boolean }) => {
+    async (
+      topicId: string,
+      patch: {
+        title?: string;
+        memoryDoc?: string;
+        workspacePath?: string | null;
+        stages?: string[];
+        archived?: boolean;
+      },
+    ) => {
       const updated = await api.updateTopic(topicId, patch);
       if (patch.archived === true && selectedTopicId === topicId) {
         const nextActive = desk?.topics.find((t) => t.id !== topicId && !t.archivedAt);
@@ -345,92 +393,36 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, desk?.topics, loadAll, selectedTopicId],
   );
 
-  const deletePage = useCallback(
-    async (pageId: string) => {
-      const res = await api.deletePage(pageId);
-      if (openPageIdRef.current === pageId) {
-        openPageIdRef.current = null;
-        setOpenPage(null);
+  const createStandaloneSession = useCallback(
+    async (payload?: { name?: string; topicId?: string | null }) => {
+      const created = await api.createStandaloneSession(payload);
+      await selectThread(created.id);
+      await loadAll(created.id);
+      return created;
+    },
+    [api, loadAll, selectThread],
+  );
+
+  const handoffSession = useCallback(
+    async (threadId: string, reason?: string) => {
+      const res = await api.handoffSession(threadId, reason ? { reason } : {});
+      await loadAll(res.activeSessionId);
+      if (res.activeSessionId !== threadId) {
+        await selectThread(res.activeSessionId);
       }
+      return res;
+    },
+    [api, loadAll, selectThread],
+  );
+
+  const rewindCheckpoint = useCallback(
+    async (checkpointId: string, note?: string) => {
+      const res = await api.rewindCheckpoint(checkpointId, note);
+      setV2RefreshTick((prev) => prev + 1);
       await loadAll(activeThreadRef.current);
       return res;
     },
     [api, loadAll],
-  );
-
-  const exportPageMarkdown = useCallback((pageId: string) => api.exportPageMarkdown(pageId), [api]);
-
-  const createTopicPage = useCallback(
-    async (topicId: string, hasHub: boolean) => {
-      const topic = topicMap.get(topicId);
-      const topicTitle = topic?.title ?? "主题";
-      const kind = hasHub ? "subpage" : "hub";
-      const subCount = (topic?.pages.length ?? 0) + 1;
-      const title =
-        kind === "hub" ? `${topicTitle} · 总览` : `${topicTitle} · 专题活页 ${subCount}`;
-      try {
-        const created = await api.createTopicPage(topicId, {
-          kind,
-          title,
-          blocks: [`# ${title}`, "在此直接记录核心结论，或添加 `- [ ]` 待办清单。"],
-        });
-        openPageIdRef.current = created.id;
-        setOpenPage({ page: created, topicTitle });
-        await loadAll(activeThreadRef.current);
-      } catch {
-        setBannerError("新建活页失败，请重试。");
-      }
-    },
-    [api, loadAll, topicMap],
-  );
-
-  const promoteMessageToPage = useCallback(
-    async (msgText: string, target: { topicId: string } | { newTopicTitle: string }) => {
-      if (promotingBusy) return false;
-      setPromotingBusy(true);
-      setBannerError("");
-      try {
-        let topicId: string;
-        let topicTitle: string;
-        let hasHub = false;
-        if ("newTopicTitle" in target) {
-          const title = target.newTopicTitle.trim();
-          if (!title) return false;
-          const createdTopic = await api.createTopic({ title });
-          topicId = createdTopic.id;
-          topicTitle = createdTopic.title;
-        } else {
-          topicId = target.topicId;
-          const topic = topicMap.get(topicId);
-          topicTitle = topic?.title ?? "主题";
-          hasHub = Boolean(topic?.pages.some((p) => p.kind === "hub"));
-        }
-        const blocks = msgText
-          .split(/\r?\n{2,}/)
-          .map((chunk) => chunk.trim())
-          .filter(Boolean);
-        const firstLine = (blocks[0] ?? "沉淀笔记")
-          .split(/\r?\n/)[0]
-          ?.replace(/^#+\s*/, "")
-          .trim();
-        const pageTitle = firstLine?.slice(0, 40) || `${topicTitle} · 沉淀活页`;
-        const createdPage = await api.createTopicPage(topicId, {
-          kind: hasHub ? "subpage" : "hub",
-          title: pageTitle,
-          blocks: blocks.length > 0 ? [`# ${pageTitle}`, ...blocks] : [`# ${pageTitle}`, msgText],
-        });
-        openPageIdRef.current = createdPage.id;
-        setOpenPage({ page: createdPage, topicTitle });
-        await loadAll(activeThreadRef.current);
-        return true;
-      } catch {
-        setBannerError("沉淀为活页失败，请重试。");
-        return false;
-      } finally {
-        setPromotingBusy(false);
-      }
-    },
-    [api, loadAll, promotingBusy, topicMap],
   );
 
   const createSchedule = useCallback(
@@ -469,54 +461,40 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
-  const pageActions = useDeskPageActions({
-    api,
-    activeThreadRef,
-    loadAll,
-    syncOpenPage,
-    setOpenPage,
-    setBannerError,
-    submittingAnnotations,
-    setSubmittingAnnotations,
-  });
-
   return {
+    api,
     desk,
     topicMap,
     activeThreadId,
     session,
     selectedTopicId,
     setSelectedTopicId,
-    openPage,
     liveStreams,
     sending,
     busyActionId,
-    submittingAnnotations,
-    promotingBusy,
     bannerError,
     setBannerError,
     blockedHint,
     decisionNotes,
+    v2RefreshTick,
+    highlightedMessageId,
     setDecisionNote: useCallback((attentionId: string, note: string) => {
       setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }));
     }, []),
     selectThread,
-    openPageById,
-    closePage,
+    jumpToMessage,
     sendMessage,
     resolveAttention,
     handBackWorker,
     stopWorker,
     createTopic,
     updateTopic,
-    createTopicPage,
-    deletePage,
-    exportPageMarkdown,
-    promoteMessageToPage,
+    createStandaloneSession,
+    handoffSession,
+    rewindCheckpoint,
     createSchedule,
     updateSchedule,
     deleteSchedule,
     runScheduleNow,
-    ...pageActions,
   };
 }

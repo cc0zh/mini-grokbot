@@ -1,41 +1,36 @@
 import { z } from "zod";
-import {
-  contractId,
-  pageAnnotationSchema,
-  pageCheckStateSchema,
-  scheduleSchema,
-} from "./domain.js";
+import { contractId, scheduleSchema, standaloneSessionSchema } from "./domain.js";
 import {
   createTopicBodySchema,
-  deskApplyPageChangeBodySchema,
-  deskCreatePageAnnotationBodySchema,
   deskCreateScheduleBodySchema,
-  deskCreateTopicPageBodySchema,
-  deskDeletePageResponseSchema,
+  deskCreateSessionBodySchema,
   deskDeleteScheduleResponseSchema,
-  deskExportPageMarkdownResponseSchema,
+  deskExplainFileResponseSchema,
+  deskHandoffSessionBodySchema,
+  deskListCheckpointsResponseSchema,
   deskListSchedulesResponseSchema,
-  deskPageDetailSchema,
   deskResolveAttentionBodySchema,
   deskResolveAttentionResponseSchema,
-  deskResolvePageSuggestionBodySchema,
-  deskRevertPageBlockBodySchema,
+  deskRewindCheckpointBodySchema,
+  deskRewindCheckpointResponseSchema,
   deskRunScheduleBodySchema,
   deskRunScheduleResponseSchema,
   deskSendMessageBodySchema,
   deskSendMessageResponseSchema,
   deskSessionSnapshotSchema,
-  deskSetPageCheckStateBodySchema,
   deskSnapshotSchema,
   deskSseEvents,
-  deskSubmitPageAnnotationsBodySchema,
-  deskSubmitPageAnnotationsResponseSchema,
   deskTopicViewSchema,
-  deskUpdatePageMetaBodySchema,
   deskUpdateScheduleBodySchema,
-  deskUserEditPageBlockBodySchema,
-  deskUserMutatePageBlocksBodySchema,
+  deskUpdateTaskMetaBodySchema,
   deskWorkerActionResponseSchema,
+  deskWorkspaceFileResponseSchema,
+  deskWorkspaceOpenBodySchema,
+  deskWorkspaceOpenResponseSchema,
+  deskWorkspaceTreeResponseSchema,
+  sessionHandoffResultSchema,
+  stageLoopViewSchema,
+  taskMetaSchema,
   updateTopicBodySchema,
 } from "./http-schemas.js";
 
@@ -84,6 +79,148 @@ export const httpEndpoints = {
     path: "/api/v1/desk/sessions/:threadId",
     request: { headers: privateHeaders, params: threadParams, body: null },
     json: { 200: deskSessionSnapshotSchema, ...threadErrors },
+  },
+  deskCreateSession: {
+    method: "POST",
+    path: "/api/v1/desk/sessions",
+    request: { headers: privateHeaders, params: null, body: deskCreateSessionBodySchema },
+    json: {
+      201: standaloneSessionSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskHandoffSession: {
+    method: "POST",
+    path: "/api/v1/desk/sessions/:threadId/handoff",
+    request: {
+      headers: privateHeaders,
+      params: threadParams,
+      body: deskHandoffSessionBodySchema,
+    },
+    json: {
+      200: sessionHandoffResultSchema,
+      ...mutationErrors,
+      404: apiError("thread_not_found"),
+      409: apiError("handoff_not_supported"),
+    },
+  },
+  deskWorkspaceTree: {
+    method: "GET",
+    path: "/api/v1/desk/projects/:topicId/workspace/tree",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: null,
+    },
+    json: {
+      200: deskWorkspaceTreeResponseSchema,
+      ...commonErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskWorkspaceFile: {
+    method: "GET",
+    path: "/api/v1/desk/projects/:topicId/workspace/file",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: null,
+    },
+    json: {
+      200: deskWorkspaceFileResponseSchema,
+      400: apiError("invalid_path"),
+      403: apiError("desk_meta_forbidden"),
+      ...commonErrors,
+      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
+    },
+  },
+  deskWorkspaceOpen: {
+    method: "POST",
+    path: "/api/v1/desk/projects/:topicId/workspace/open",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: deskWorkspaceOpenBodySchema,
+    },
+    json: {
+      200: deskWorkspaceOpenResponseSchema,
+      ...mutationErrors,
+      403: apiError("desk_meta_forbidden"),
+      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
+    },
+  },
+  deskListCheckpoints: {
+    method: "GET",
+    path: "/api/v1/desk/projects/:topicId/checkpoints",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: null,
+    },
+    json: {
+      200: deskListCheckpointsResponseSchema,
+      ...commonErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskExplainFile: {
+    method: "GET",
+    path: "/api/v1/desk/projects/:topicId/explain",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: null,
+    },
+    json: {
+      200: deskExplainFileResponseSchema,
+      400: apiError("invalid_path"),
+      403: apiError("desk_meta_forbidden"),
+      ...commonErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskRewindCheckpoint: {
+    method: "POST",
+    path: "/api/v1/desk/checkpoints/:checkpointId/rewind",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ checkpointId: id }),
+      body: deskRewindCheckpointBodySchema,
+    },
+    json: {
+      200: deskRewindCheckpointResponseSchema,
+      ...mutationErrors,
+      404: apiError("checkpoint_not_found", "workspace_not_bound", "manifest_missing"),
+    },
+  },
+  deskStageLoopView: {
+    method: "GET",
+    path: "/api/v1/desk/projects/:topicId/stage-loop",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: null,
+    },
+    json: {
+      200: stageLoopViewSchema,
+      ...commonErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskUpdateTaskMeta: {
+    method: "PATCH",
+    path: "/api/v1/desk/tasks/:taskId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ taskId: id }),
+      body: deskUpdateTaskMetaBodySchema,
+    },
+    json: {
+      200: taskMetaSchema,
+      ...mutationErrors,
+      404: apiError("task_not_found"),
+    },
   },
   deskSendMessage: {
     method: "POST",
@@ -139,215 +276,6 @@ export const httpEndpoints = {
       ...commonErrors,
       404: apiError("worker_not_found"),
       409: apiError("worker_human_taken_over"),
-    },
-  },
-  deskGetPage: {
-    method: "GET",
-    path: "/api/v1/desk/pages/:pageId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: null,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...commonErrors,
-      404: apiError("page_not_found"),
-    },
-  },
-  deskDeletePage: {
-    method: "DELETE",
-    path: "/api/v1/desk/pages/:pageId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: null,
-    },
-    json: {
-      200: deskDeletePageResponseSchema,
-      ...commonErrors,
-      404: apiError("page_not_found"),
-      409: apiError("cannot_delete_hub_page"),
-    },
-  },
-  deskExportPageMarkdown: {
-    method: "GET",
-    path: "/api/v1/desk/pages/:pageId/export",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: null,
-    },
-    json: {
-      200: deskExportPageMarkdownResponseSchema,
-      ...commonErrors,
-      404: apiError("page_not_found"),
-    },
-  },
-  deskSetPageCheckState: {
-    method: "PUT",
-    path: "/api/v1/desk/pages/:pageId/checkstates/:blockId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id, blockId: id }),
-      body: deskSetPageCheckStateBodySchema,
-    },
-    json: {
-      200: pageCheckStateSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found", "unknown_block"),
-    },
-  },
-  deskCreatePageAnnotation: {
-    method: "POST",
-    path: "/api/v1/desk/pages/:pageId/annotations",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: deskCreatePageAnnotationBodySchema,
-    },
-    json: {
-      201: pageAnnotationSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found", "unknown_block"),
-    },
-  },
-  deskDeletePageAnnotation: {
-    method: "DELETE",
-    path: "/api/v1/desk/pages/:pageId/annotations/:annotationId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id, annotationId: id }),
-      body: null,
-    },
-    json: {
-      200: z.strictObject({ id }),
-      ...commonErrors,
-      404: apiError("page_not_found", "annotation_not_found"),
-    },
-  },
-  deskSubmitPageAnnotations: {
-    method: "POST",
-    path: "/api/v1/desk/pages/:pageId/annotations/submit",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: deskSubmitPageAnnotationsBodySchema,
-    },
-    json: {
-      200: deskSubmitPageAnnotationsResponseSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found"),
-      409: apiError(
-        "no_open_annotations",
-        "thread_busy",
-        "worker_human_taken_over",
-        "submission_conflict",
-      ),
-    },
-  },
-  deskApplyPageChange: {
-    method: "POST",
-    path: "/api/v1/desk/pages/:pageId/changes",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: deskApplyPageChangeBodySchema,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...mutationErrors,
-      403: apiError("secretary_forbidden", "cross_topic_denied", "capability_not_mounted"),
-      404: apiError("page_not_found", "worker_not_found", "unknown_block"),
-      409: apiError("stale_version", "cannot_delete_last_block"),
-    },
-  },
-  deskCreateTopicPage: {
-    method: "POST",
-    path: "/api/v1/desk/topics/:topicId/pages",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: deskCreateTopicPageBodySchema,
-    },
-    json: {
-      201: deskPageDetailSchema,
-      ...mutationErrors,
-      404: apiError("topic_not_found"),
-      409: apiError("hub_page_exists"),
-    },
-  },
-  deskUpdatePageMeta: {
-    method: "PATCH",
-    path: "/api/v1/desk/pages/:pageId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: deskUpdatePageMetaBodySchema,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found"),
-    },
-  },
-  deskUserEditPageBlock: {
-    method: "PATCH",
-    path: "/api/v1/desk/pages/:pageId/blocks/:blockId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id, blockId: id }),
-      body: deskUserEditPageBlockBodySchema,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found", "unknown_block"),
-      409: apiError("stale_block_version"),
-    },
-  },
-  deskUserMutatePageBlocks: {
-    method: "POST",
-    path: "/api/v1/desk/pages/:pageId/blocks",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id }),
-      body: deskUserMutatePageBlocksBodySchema,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found", "unknown_block"),
-      409: apiError("cannot_delete_last_block", "invalid_block_order"),
-    },
-  },
-  deskRevertPageBlock: {
-    method: "POST",
-    path: "/api/v1/desk/pages/:pageId/blocks/:blockId/revert",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id, blockId: id }),
-      body: deskRevertPageBlockBodySchema,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found", "unknown_block", "revision_not_found"),
-    },
-  },
-  deskResolvePageSuggestion: {
-    method: "POST",
-    path: "/api/v1/desk/pages/:pageId/suggestions/:suggestionId/resolve",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ pageId: id, suggestionId: id }),
-      body: deskResolvePageSuggestionBodySchema,
-    },
-    json: {
-      200: deskPageDetailSchema,
-      ...mutationErrors,
-      404: apiError("page_not_found", "suggestion_not_found"),
-      409: apiError("suggestion_not_open"),
     },
   },
   deskListSchedules: {

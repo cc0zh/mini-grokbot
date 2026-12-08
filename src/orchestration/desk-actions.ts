@@ -3,13 +3,12 @@ import type {
   DeskResolveAttentionResponse,
   WorkerSession,
 } from "../contracts/index.js";
-import { readPage, updatePageAnnotationsStatus } from "../state/pages.js";
 import {
-  type DeskRuntimeContext,
-  type PageRevisionContext,
-  type PageRevisionItem,
-  summarizePage,
-} from "./desk-types.js";
+  clearTakeoverBaseline,
+  getTakeoverBaseline,
+  setAutoRetryCount,
+} from "../state/runtime-state.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
 
 export function resolveAttentionItemOp(
   ctx: DeskRuntimeContext,
@@ -28,7 +27,6 @@ export function resolveAttentionItemOp(
         workerSessionId: string;
         task: string;
         topicId: string;
-        revisionContext?: PageRevisionContext;
       }
     | undefined;
 
@@ -49,7 +47,7 @@ export function resolveAttentionItemOp(
         note?.trim() ||
         (Array.isArray(item.payload.options) && typeof item.payload.options[0] === "string"
           ? item.payload.options[0]
-          : "请按推荐方案继续推进并更新活 Page。");
+          : "请按推荐方案继续推进并完成主题任务。");
       const resumeTask = `【用户拍板决定】${decisionNote}`;
       const dispatch = ctx.desk.dispatchWorker({
         topicId: item.topicId,
@@ -71,7 +69,7 @@ export function resolveAttentionItemOp(
       const resolved = ctx.store.resolveAttentionItem(attentionId, "resolved");
       if (!resolved) return { status: 404, code: "attention_not_found" };
       const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      ctx.autoRetryCountByWorker.set(dispatch.workerSessionId, 0);
+      setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
       launchTarget = {
         workerSessionId: dispatch.workerSessionId,
         task: resumeTask,
@@ -87,7 +85,7 @@ export function resolveAttentionItemOp(
       const originalTask =
         typeof item.payload.originalTask === "string" && item.payload.originalTask.trim()
           ? item.payload.originalTask.trim()
-          : "请继续完成此前中断的主题任务并更新活 Page。";
+          : "请继续完成此前中断的主题任务。";
       const dispatch = ctx.desk.dispatchWorker({
         topicId: item.topicId,
         task: originalTask,
@@ -108,7 +106,7 @@ export function resolveAttentionItemOp(
       const resolved = ctx.store.resolveAttentionItem(attentionId, "resolved");
       if (!resolved) return { status: 404, code: "attention_not_found" };
       const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      ctx.autoRetryCountByWorker.set(dispatch.workerSessionId, 0);
+      setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
       launchTarget = {
         workerSessionId: dispatch.workerSessionId,
         task: originalTask,
@@ -127,9 +125,23 @@ export function resolveAttentionItemOp(
           : typeof item.payload.task === "string" && item.payload.task.trim()
             ? item.payload.task
             : "执行已确认的主题任务";
+      const lifecycleMode =
+        item.payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral";
       const dispatch = ctx.desk.dispatchWorker({
         topicId: item.topicId,
         task,
+        ...(typeof item.payload.brief === "string" ? { brief: item.payload.brief } : {}),
+        lifecycleMode,
+        ...(typeof item.payload.stage === "string" ? { stage: item.payload.stage } : {}),
+        ...(typeof item.payload.originSessionId === "string"
+          ? { originSessionId: item.payload.originSessionId }
+          : {}),
+        ...(typeof item.payload.originMessageId === "string"
+          ? { originMessageId: item.payload.originMessageId }
+          : {}),
+        ...(typeof item.payload.originText === "string"
+          ? { originText: item.payload.originText }
+          : {}),
         ...(item.workerSessionId ? { workerSessionId: item.workerSessionId } : {}),
         requestedBy: "secretary",
         approvalConfirmed: true,
@@ -146,42 +158,10 @@ export function resolveAttentionItemOp(
       const resolved = ctx.store.resolveAttentionItem(attentionId, "resolved");
       if (!resolved) return { status: 404, code: "attention_not_found" };
       const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-
-      let revisionContext: PageRevisionContext | undefined;
-      if (
-        item.payload.kind === "page_revision" &&
-        typeof item.payload.pageId === "string" &&
-        Array.isArray(item.payload.annotations)
-      ) {
-        const validItems: PageRevisionItem[] = [];
-        for (const raw of item.payload.annotations) {
-          if (raw && typeof raw === "object") {
-            const rec = raw as Record<string, unknown>;
-            if (
-              typeof rec.annotationId === "string" &&
-              typeof rec.blockId === "string" &&
-              typeof rec.blockExcerpt === "string" &&
-              typeof rec.body === "string"
-            ) {
-              validItems.push({
-                annotationId: rec.annotationId,
-                blockId: rec.blockId,
-                blockExcerpt: rec.blockExcerpt,
-                body: rec.body,
-              });
-            }
-          }
-        }
-        if (validItems.length > 0) {
-          revisionContext = { pageId: item.payload.pageId, annotations: validItems };
-        }
-      }
-
       launchTarget = {
         workerSessionId: dispatch.workerSessionId,
         task,
         topicId: item.topicId,
-        ...(revisionContext ? { revisionContext } : {}),
       };
       return {
         status: 200,
@@ -192,19 +172,6 @@ export function resolveAttentionItemOp(
     const nextStatus = decision === "cancel" || decision === "dismiss" ? "dismissed" : "resolved";
     const updated = ctx.store.resolveAttentionItem(attentionId, nextStatus);
     if (!updated) return { status: 404, code: "attention_not_found" };
-    if (
-      nextStatus === "dismissed" &&
-      item.payload.kind === "page_revision" &&
-      typeof item.payload.pageId === "string" &&
-      Array.isArray(item.payload.annotationIds)
-    ) {
-      const ids = item.payload.annotationIds.filter((v): v is string => typeof v === "string");
-      updatePageAnnotationsStatus(ctx.db, {
-        pageId: item.payload.pageId,
-        annotationIds: ids,
-        status: "open",
-      });
-    }
     const worker = updated.workerSessionId
       ? ctx.store.getWorkerSession(updated.workerSessionId)
       : null;
@@ -239,9 +206,6 @@ export function resolveAttentionItemOp(
         workerSessionId: result.data.attentionItem.workerSessionId,
         workerName: result.data.workerSession?.name ?? null,
         summary: `用户取消了对主题「${canceledTopicTitle}」的派活确认（${canceledBrief}）。`,
-        pageId: result.data.attentionItem.pageId,
-        pageTitle: null,
-        pageVersion: null,
         blocker: null,
         timestamp: new Date().toISOString(),
       });
@@ -250,13 +214,12 @@ export function resolveAttentionItemOp(
       topicId: result.data.attentionItem.topicId,
       workerSessionId: result.data.workerSession?.id ?? null,
       attentionItemId: result.data.attentionItem.id,
-      pageId: result.data.attentionItem.pageId,
     });
     if (launchTarget) {
       const target = launchTarget;
       setImmediate(() =>
         ctx.runGuarded("worker_background_resume", () =>
-          ctx.runWorkerInBackground(target.workerSessionId, target.task, target.revisionContext),
+          ctx.runWorkerInBackground(target.workerSessionId, target.task),
         ),
       );
     }
@@ -276,8 +239,7 @@ export function handBackWorkerOp(
     if (!worker) return null;
     const topic = ctx.store.getTopic(worker.topicId);
     const msgs = ctx.store.listMessages(workerId);
-    const rawPage = readPage(ctx.db, workerId);
-    return { worker, topic, msgs, rawPage };
+    return { worker, topic, msgs };
   }, "BEGIN");
 
   const res = ctx.desk.handBackWorker(workerId);
@@ -286,9 +248,12 @@ export function handBackWorkerOp(
       ? { status: 404, code: "worker_not_found" }
       : { status: 409, code: "not_taken_over" };
   }
-  const baselineId = ctx.takeoverBaselineMsgId.get(workerId) ?? null;
-  ctx.takeoverBaselineMsgId.delete(workerId);
-  ctx.autoRetryCountByWorker.delete(workerId);
+  const baselineId = ctx.store.transaction(() => {
+    const prev = getTakeoverBaseline(ctx.db, workerId);
+    clearTakeoverBaseline(ctx.db, workerId);
+    setAutoRetryCount(ctx.db, workerId, 0);
+    return prev;
+  });
 
   const worker = ctx.store.transaction(() => ctx.store.getWorkerSession(workerId), "BEGIN");
   if (!worker) return { status: 404, code: "worker_not_found" };
@@ -312,16 +277,9 @@ export function handBackWorkerOp(
           .replace(/[。！!;；]+$/u, "")
           .slice(0, 90),
       );
-    const pageSummary = handbackContext.rawPage
-      ? summarizePage({ ...handbackContext.rawPage, topicId: worker.topicId }, worker.name)
-      : null;
-    const pageNote = handbackContext.rawPage
-      ? `活Page「${pageSummary?.title ?? "未命名"}」v${handbackContext.rawPage.version}（${handbackContext.rawPage.blocks.length}块）`
-      : "";
     const rawSummary = [
       recentUsers.length > 0 ? `旁路约束/指令：${recentUsers.join(" | ")}` : "用户已结束旁路接管",
       recentBot.length > 0 ? `处理结果：${recentBot[0]}` : "",
-      pageNote,
     ]
       .filter(Boolean)
       .join("；");
@@ -336,11 +294,6 @@ export function handBackWorkerOp(
       workerSessionId: worker.id,
       workerName: worker.name,
       summary,
-      pageId: handbackContext.rawPage?.id ?? null,
-      pageTitle: pageSummary?.title ?? null,
-      pageVersion: handbackContext.rawPage?.version ?? null,
-      pageBlockCount: handbackContext.rawPage?.blocks.length ?? null,
-      verifiedArtifact: Boolean(handbackContext.rawPage),
       blocker: null,
       timestamp: new Date().toISOString(),
     });

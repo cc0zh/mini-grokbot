@@ -76,6 +76,8 @@ const { buildSecretaryUserPrompt, formatDeskUpdatesEnvelope, SECRETARY_SYSTEM_PR
 
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-p3-"));
 const dbPath = join(tempDir, "p3-desk.sqlite");
+const interviewDir = join(tempDir, "interview");
+await mkdir(interviewDir, { recursive: true });
 const token = `p3-token-${randomUUID().slice(0, 8)}`;
 
 {
@@ -87,6 +89,7 @@ const token = `p3-token-${randomUUID().slice(0, 8)}`;
       store.createTopic({
         id: "topic-interview",
         title: "岗位面试准备",
+        workspacePath: interviewDir,
         capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc:
@@ -112,8 +115,7 @@ let dispatchBarMsgId = "";
 let interviewWorkerId = "";
 
 try {
-  let createdPageId = "";
-  let createdLastBlockId = "";
+  let wroteSprintFile = false;
 
   fixture = await startOpenAiFixture(async ({ res, body }) => {
     const messages = body.messages ?? [];
@@ -127,7 +129,7 @@ try {
         if (userStr.includes('kind="worker_handback"')) {
           await sseText(res, "已接收旁路交回同步：分布式滑窗+Lua脚本。后续会延续这些调整推进。");
         } else {
-          await sseText(res, "后台任务已完成，活 Page 已更新。");
+          await sseText(res, "后台任务已完成，冲刺笔记已更新。");
         }
       } else if (userStr.includes("先帮你同步下背景")) {
         await sseText(res, "已记下这部分背景，等你有明确输出目标我就立刻派发。");
@@ -143,7 +145,7 @@ try {
             arguments: {
               topicId: "topic-research",
               brief: "调研边缘缓存架构",
-              prompt: "围绕边缘缓存架构与本地状态持久层完成对比并输出活 Page",
+              prompt: "围绕边缘缓存架构与本地状态持久层完成对比并整理结论",
               requiresApproval: true,
             },
           },
@@ -154,9 +156,9 @@ try {
             name: "dispatch_worker",
             arguments: {
               topicId: "topic-interview",
-              brief: "整理限流熔断与乐观锁活页",
+              brief: "整理限流熔断与乐观锁笔记",
               prompt:
-                "请结合 Redis 令牌桶限流、高并发熔断以及 SQLite 乐观锁对比，生成并落地岗位面试准备活 Page。",
+                "请结合 Redis 令牌桶限流、高并发熔断以及 SQLite 乐观锁对比，生成并落地 notes/sprint.md 冲刺笔记。",
               requiresApproval: false,
             },
           },
@@ -166,39 +168,23 @@ try {
     }
 
     if (lastMsg?.role === "tool") {
-      const raw = Array.isArray(lastMsg.content)
-        ? lastMsg.content.map((p) => p.text ?? "").join("")
-        : String(lastMsg.content);
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed?.accepted && parsed?.pageId) {
-          createdPageId = parsed.pageId;
-          createdLastBlockId = parsed.blockIds?.at(-1) ?? "";
-        }
-      } catch {
-        // Ignore parse failures.
-      }
+      wroteSprintFile = true;
       if (userStr.includes("分布式滑窗+Lua脚本")) {
-        await sseText(res, "已按你的要求原地更新主题活 Page，优先聚焦分布式滑窗+Lua脚本。");
+        await sseText(res, "已按你的要求原地更新主题冲刺笔记，优先聚焦分布式滑窗+Lua脚本。");
       } else {
-        await sseText(res, "已完成冲刺活 Page 创建。");
+        await sseText(res, "已完成冲刺笔记创建。");
       }
       return;
     }
 
-    if (userStr.includes("分布式滑窗+Lua脚本") && createdPageId) {
+    if (userStr.includes("分布式滑窗+Lua脚本") && wroteSprintFile) {
       await sseToolCalls(res, [
         {
-          name: "write_page",
+          name: "write_project_file",
           arguments: {
-            topicId: "topic-interview",
-            pageId: createdPageId,
-            change: {
-              operation: "insert_block",
-              expectedVersion: 1,
-              afterBlockId: createdLastBlockId,
-              text: "补充调整：优先讲分布式滑窗+Lua脚本。",
-            },
+            path: "notes/sprint.md",
+            content:
+              "# 岗位面试准备 · 冲刺笔记\n涵盖 Redis 令牌桶与 SQLite 乐观锁对比。\n\n补充调整：优先讲分布式滑窗+Lua脚本。",
           },
         },
       ]);
@@ -209,16 +195,11 @@ try {
       res,
       [
         {
-          name: "write_page",
+          name: "write_project_file",
           arguments: {
-            topicId: "topic-interview",
-            change: {
-              operation: "create",
-              blocks: [
-                "岗位面试准备 · 冲刺活页\n涵盖 Redis 令牌桶与 SQLite 乐观锁对比。",
-                "- [ ] 掌握高并发限流与熔断策略",
-              ],
-            },
+            path: "notes/sprint.md",
+            content:
+              "# 岗位面试准备 · 冲刺笔记\n涵盖 Redis 令牌桶与 SQLite 乐观锁对比。\n- [ ] 掌握高并发限流与熔断策略",
           },
         },
       ],
@@ -339,8 +320,8 @@ try {
     return `0 approval cards, collapsed 1-line bar rendered (${dispatchBarMsgId})`;
   });
 
-  // Check 2: Expand prompt -> verifies Secretary synthesized both Turn 1 + Turn 2 + Page target.
-  await runCheck(2, "自包含里子指令整合多轮意图（展开可见两轮要点 + 活 Page 要求）", async () => {
+  // Check 2: Expand prompt -> verifies Secretary synthesized both Turn 1 + Turn 2 + file target.
+  await runCheck(2, "自包含里子指令整合多轮意图（展开可见两轮要点 + 冲刺笔记目标）", async () => {
     await page.click(`[data-testid="dispatch-toggle-prompt-${dispatchBarMsgId}"]`);
     const panel = page.locator(`[data-testid="dispatch-prompt-panel-${dispatchBarMsgId}"]`);
     await panel.waitFor({ state: "visible" });
@@ -354,12 +335,12 @@ try {
       `prompt must incorporate Turn 2 instruction, got: ${promptText}`,
     );
     assert(
-      promptText.includes("活 Page"),
-      `prompt must state living Page requirements, got: ${promptText}`,
+      promptText.includes("notes/sprint.md") || promptText.includes("冲刺笔记"),
+      `prompt must state notes/sprint.md target, got: ${promptText}`,
     );
 
     await snap(page, "02-expanded-prompt.png");
-    return "expanded prompt verified with Turn 1 + Turn 2 constraints and Page landing goal";
+    return "expanded prompt verified with Turn 1 + Turn 2 constraints and notes/sprint.md goal";
   });
 
   // Check 3: Wait passively -> collapsed <desk-updates> bar + proactive 2-3 sentence report + 3-layer logs.
@@ -377,8 +358,15 @@ try {
         "<desk-updates> detail must be collapsed to 1 gray line by default",
       );
 
-      const callbackPageLink = page.locator('[data-testid^="callback-page-link-"]').first();
-      await callbackPageLink.waitFor({ state: "visible", timeout: 10_000 });
+      await page.waitForFunction(
+        () => {
+          const text =
+            document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "";
+          return text.includes("后台任务已完成");
+        },
+        null,
+        { timeout: 10_000 },
+      );
 
       await snap(page, "03-auto-callback-report.png");
 

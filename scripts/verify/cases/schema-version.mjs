@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { openDatabase } from "../../../dist/state/db.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const root = new URL("../../../", import.meta.url);
@@ -71,7 +72,7 @@ async function runChild(dbPath) {
 export default async function verifySchemaVersion() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schema-"));
   try {
-    for (const version of [0, 1, 2, 3, 10, 12, 16]) {
+    for (const version of [0, 1, 2, 3, 10, 12, 18]) {
       const dbPath = join(dir, `legacy-v${version}.sqlite`);
       const fixture = new DatabaseSync(dbPath);
       try {
@@ -94,7 +95,7 @@ export default async function verifySchemaVersion() {
         result.stderr.includes("删除数据库文件"),
         `stderr names the remedy (删除数据库文件); got: ${result.stderr}`,
       );
-      assert.match(result.stderr, new RegExp(`数据库版本 ${version} 不兼容（需要 15）`));
+      assert.match(result.stderr, new RegExp(`数据库版本 ${version} 不兼容（需要 17）`));
       assert.equal(after, before, "DB file bytes unchanged");
       const check = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -112,9 +113,19 @@ export default async function verifySchemaVersion() {
     assert(JSON.parse(started.stdout).port > 0, "fresh database reaches ready");
     const check = new DatabaseSync(fresh, { readOnly: true });
     try {
-      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 17);
+      assert.equal(
+        String(check.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
+        "wal",
+      );
     } finally {
       check.close();
+    }
+    const opened = openDatabase(fresh);
+    try {
+      assert.equal(Number(opened.prepare("PRAGMA busy_timeout").get().timeout), 5000);
+    } finally {
+      opened.close();
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

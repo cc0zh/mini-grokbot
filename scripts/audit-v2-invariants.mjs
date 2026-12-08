@@ -13,12 +13,12 @@ const ENCODED_COLUMNS = new Map([
   ["topics", new Set(["title", "memory_doc"])],
   ["messages", new Set(["text"])],
   ["runs", new Set(["submission_id"])],
-  ["page_blocks", new Set(["text"])],
-  ["page_annotations", new Set(["body"])],
-  ["pages", new Set(["title", "last_change_summary"])],
-  ["page_block_revisions", new Set(["prev_text", "next_text", "reason"])],
-  ["page_block_suggestions", new Set(["proposed_text", "reason"])],
   ["schedules", new Set(["task_prompt"])],
+  ["pending_user_queue", new Set(["text"])],
+  ["steered_receipts", new Set(["text"])],
+  ["threads", new Set(["handoff_summary"])],
+  ["task_meta", new Set(["origin_text"])],
+  ["checkpoints", new Set(["intent_summary", "decision_notes"])],
 ]);
 
 const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");
@@ -92,7 +92,13 @@ function containsReqJsonCall(root) {
 }
 
 function checkTransportRoundTrip(relPath, sf) {
-  if (relPath !== "src/transport/service.ts") return [];
+  if (
+    relPath !== "src/transport/service.ts" &&
+    relPath !== "src/transport/schedule-routes.ts" &&
+    relPath !== "src/transport/v2-routes.ts"
+  ) {
+    return [];
+  }
   const violations = [];
   const visit = (node) => {
     if (
@@ -589,13 +595,13 @@ function runSelfTests() {
       `,
     },
     {
-      name: "ENCODED_SQL_TEXT catches unencoded INSERT into v13 page_block_revisions",
-      file: "src/state/pages.ts",
+      name: "ENCODED_SQL_TEXT catches unencoded INSERT into pending_user_queue",
+      file: "src/state/runtime-state.ts",
       expectedRule: "ENCODED_SQL_TEXT",
       code: `
         db.prepare(
-          "INSERT INTO page_block_revisions (id, page_id, block_id, prev_text, next_text, edited_by, reason, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ).run(id, pageId, blockId, prevText, nextText, editedBy, reason, runId, now);
+          "INSERT INTO pending_user_queue (thread_id, submission_id, text, topic_id, message_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(threadId, submissionId, text, null, msgJson, now);
       `,
     },
     {
@@ -660,11 +666,11 @@ function runSelfTests() {
         db.prepare(
           "INSERT INTO topics (id, title, memory_doc) VALUES (?, ?, ?)",
         ).run(id, encodeText(title), encodeText(memoryDoc));
-        db.prepare("UPDATE pages SET version = version + 1, title = ?, last_change_summary = ? WHERE id = ?")
-          .run(encodeText("Title"), encodeText("ok"), pageId);
+        db.prepare("UPDATE topics SET title = ?, memory_doc = ? WHERE id = ?")
+          .run(encodeText("Title"), encodeText("memo"), topicId);
         db.prepare(
-          "INSERT INTO page_block_revisions (id, page_id, block_id, prev_text, next_text, edited_by, reason, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ).run(id, pageId, blockId, encodeText(prevText), encodeText(nextText), editedBy, encodeText(reason), runId, now);
+          "INSERT INTO pending_user_queue (thread_id, submission_id, text, topic_id, message_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run(threadId, submissionId, encodeText(text), null, msgJson, now);
       `,
     },
     {

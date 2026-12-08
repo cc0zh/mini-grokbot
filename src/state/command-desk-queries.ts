@@ -5,6 +5,7 @@ import {
   type AttentionItemStatus,
   type AttentionItemType,
   attentionItemSchema,
+  type CapabilityPackId,
   type Run,
   runSchema,
   type Schedule,
@@ -15,6 +16,7 @@ import {
   secretarySessionSchema,
   type Topic,
   topicSchema,
+  V1_CAPABILITY_PACK_IDS,
   type WorkerSession,
   workerReceiptSchema,
   workerSessionSchema,
@@ -24,6 +26,48 @@ import { decodeText, encodeText } from "./storage-text.js";
 export type Row = Record<string, SQLOutputValue>;
 export const nowIso = () => new Date().toISOString();
 
+export function createTopicRow(
+  db: DatabaseSync,
+  input: {
+    id?: string;
+    title: string;
+    capabilityPackIds?: readonly CapabilityPackId[];
+    autoDispatch?: boolean;
+    memoryDoc?: string;
+    workspacePath?: string | null;
+    stages?: readonly string[];
+  },
+): Topic {
+  const ts = nowIso();
+  const topic = topicSchema.parse({
+    id: input.id ?? randomUUID(),
+    title: input.title,
+    capabilityPackIds: [...(input.capabilityPackIds ?? V1_CAPABILITY_PACK_IDS)],
+    autoDispatch: input.autoDispatch ?? false,
+    memoryDoc: input.memoryDoc ?? "",
+    workspacePath: input.workspacePath ?? null,
+    stages: [...(input.stages ?? [])],
+    archivedAt: null,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  db.prepare(
+    `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, workspace_path, stages_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    topic.id,
+    encodeText(topic.title),
+    JSON.stringify(topic.capabilityPackIds),
+    topic.autoDispatch ? 1 : 0,
+    encodeText(topic.memoryDoc),
+    topic.workspacePath,
+    JSON.stringify(topic.stages),
+    topic.createdAt,
+    topic.updatedAt,
+  );
+  return topic;
+}
+
 export function topicFromRow(row: Row): Topic {
   return topicSchema.parse({
     id: row.id,
@@ -31,6 +75,8 @@ export function topicFromRow(row: Row): Topic {
     capabilityPackIds: JSON.parse(String(row.capability_pack_ids ?? "[]")),
     autoDispatch: Number(row.auto_dispatch) === 1,
     memoryDoc: decodeText(row.memory_doc),
+    workspacePath: row.workspace_path ?? null,
+    stages: JSON.parse(String(row.stages_json ?? "[]")),
     archivedAt: row.archived_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -40,7 +86,13 @@ export function topicFromRow(row: Row): Topic {
 export function updateTopicRow(
   db: DatabaseSync,
   topicId: string,
-  patch: { title?: string; memoryDoc?: string; archived?: boolean },
+  patch: {
+    title?: string;
+    memoryDoc?: string;
+    workspacePath?: string | null;
+    stages?: string[];
+    archived?: boolean;
+  },
 ): Topic | null {
   const existingRow = db.prepare("SELECT * FROM topics WHERE id = ?").get(topicId);
   if (!existingRow) return null;
@@ -48,6 +100,9 @@ export function updateTopicRow(
   const ts = nowIso();
   const nextTitle = patch.title ?? existing.title;
   const nextMemoryDoc = patch.memoryDoc ?? existing.memoryDoc;
+  const nextWorkspacePath =
+    patch.workspacePath !== undefined ? patch.workspacePath : existing.workspacePath;
+  const nextStages = patch.stages ?? existing.stages;
   const nextArchivedAt =
     patch.archived === true
       ? (existing.archivedAt ?? ts)
@@ -56,9 +111,19 @@ export function updateTopicRow(
         : existing.archivedAt;
   const row = db
     .prepare(
-      "UPDATE topics SET title = ?, memory_doc = ?, archived_at = ?, updated_at = ? WHERE id = ? RETURNING *",
+      `UPDATE topics
+       SET title = ?, memory_doc = ?, workspace_path = ?, stages_json = ?, archived_at = ?, updated_at = ?
+       WHERE id = ? RETURNING *`,
     )
-    .get(encodeText(nextTitle), encodeText(nextMemoryDoc), nextArchivedAt, ts, topicId);
+    .get(
+      encodeText(nextTitle),
+      encodeText(nextMemoryDoc),
+      nextWorkspacePath,
+      JSON.stringify(nextStages),
+      nextArchivedAt,
+      ts,
+      topicId,
+    );
   return row ? topicFromRow(row) : null;
 }
 
@@ -73,6 +138,7 @@ export function workerFromRow(row: Row): WorkerSession {
     lastReceipt: row.last_receipt_json
       ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
       : null,
+    taskMeta: null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -86,6 +152,10 @@ export function secretaryFromRow(row: Row): SecretarySession {
     topicId: null,
     parentThreadId: null,
     workerState: null,
+    handoffSummary:
+      row.handoff_summary !== null && row.handoff_summary !== undefined
+        ? String(decodeText(row.handoff_summary))
+        : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -98,7 +168,6 @@ export function attentionFromRow(row: Row): AttentionItem {
     status: row.status,
     topicId: row.topic_id,
     workerSessionId: row.worker_session_id ?? null,
-    pageId: row.page_id ?? null,
     payload: JSON.parse(String(row.payload_json ?? "{}")),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -130,7 +199,6 @@ export function createAttentionItemRow(
     type: AttentionItemType;
     topicId: string;
     workerSessionId?: string | null;
-    pageId?: string | null;
     payload?: Record<string, unknown>;
   },
 ): AttentionItem {
@@ -141,21 +209,19 @@ export function createAttentionItemRow(
     status: "open",
     topicId: input.topicId,
     workerSessionId: input.workerSessionId ?? null,
-    pageId: input.pageId ?? null,
     payload: input.payload ?? {},
     createdAt: ts,
     updatedAt: ts,
     resolvedAt: null,
   });
   db.prepare(
-    `INSERT INTO attention_items (id, type, status, topic_id, worker_session_id, page_id, payload_json, created_at, updated_at, resolved_at)
-     VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, NULL)`,
+    `INSERT INTO attention_items (id, type, status, topic_id, worker_session_id, payload_json, created_at, updated_at, resolved_at)
+     VALUES (?, ?, 'open', ?, ?, ?, ?, ?, NULL)`,
   ).run(
     item.id,
     item.type,
     item.topicId,
     item.workerSessionId,
-    item.pageId,
     JSON.stringify(item.payload),
     ts,
     ts,

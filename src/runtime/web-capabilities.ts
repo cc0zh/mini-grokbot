@@ -391,12 +391,12 @@ export function createWebCapabilityProvider(
         };
       }
 
-      // Tier 3: Fall back cleanly to <topic-memory> + write_page
+      // Tier 3: Fall back cleanly to <topic-memory> + direct conclusion
       return {
         ok: false,
         code: "web_search_failed",
         fallbackHint:
-          "联网搜索暂时不可用（Exa MCP 重试及直连抓取均失败）。请立即基于 <topic-memory> 与已有知识调用 write_page 落页，并在文末简注“待联网复核”，切勿空手退出。",
+          "联网搜索暂时不可用（Exa MCP 重试及直连抓取均失败）。请立即基于 <topic-memory> 与已有知识直接整理结论（必要时调用 write_memory 记录要点），并在文末简注“待联网复核”，切勿空手退出。",
       };
     },
 
@@ -429,7 +429,7 @@ export function createWebCapabilityProvider(
           ok: false,
           code: retryAttempt.code,
           fallbackHint:
-            "目标网页抓取失败，请直接基于 <topic-memory> 与已有检索摘要调用 write_page 落页，切勿空手退出。",
+            "目标网页抓取失败，请直接基于 <topic-memory> 与已有检索摘要整理结论（必要时调用 write_memory 记录要点），切勿空手退出。",
         };
       }
       return {

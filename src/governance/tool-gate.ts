@@ -119,7 +119,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       const idempotencyKey = computeIdempotencyKey(context.runId, toolName, args);
       const sessionKind: SessionKind = context.sessionKind ?? "worker";
 
-      if (sessionKind === "secretary") {
+      if (sessionKind === "secretary" || sessionKind === "standalone") {
         if (!SECRETARY_TOOL_SET.has(toolName)) {
           return deny(toolName, risk, "secretary_tool_forbidden", idempotencyKey);
         }

@@ -12,7 +12,7 @@ import { startChild, stopChild } from "../server-process.mjs";
 
 const model = "fixture-chat-model";
 const key = "offline-bearer-credential";
-const blocks = ["已确认 🚀", "待确认"];
+const memoryNote = "已确认 🚀\n待确认";
 
 async function closeServer(server) {
   await new Promise((resolve) => server.close(resolve));
@@ -21,7 +21,7 @@ async function closeServer(server) {
 export default async function verifyLiveOpenAiCompat() {
   let discoveries = 0;
   let maxTokensSeen = 0;
-  let sawWritePageToolCall = false;
+  let sawWriteMemoryToolCall = false;
   let fixtureError;
 
   const upstream = createServer(async (req, res) => {
@@ -72,14 +72,14 @@ export default async function verifyLiveOpenAiCompat() {
           chunk({ content: "已派发到「岗位面试准备」。" });
           chunk({}, "stop");
         } else if (lastUserStr.includes("<desk-updates")) {
-          chunk({ content: "活页已写好，可直接右侧查看。" });
+          chunk({ content: "面试要点已整理完成。" });
           chunk({}, "stop");
         } else {
           const callId = `call_sec_${randomUUID().slice(0, 8)}`;
           const args = JSON.stringify({
             topicId: "topic-interview",
-            brief: "整理面试活页",
-            prompt: "帮我整理面试活页并落库",
+            brief: "整理面试要点",
+            prompt: "帮我整理面试要点并记录",
             requiresApproval: false,
           });
           chunk({
@@ -94,18 +94,18 @@ export default async function verifyLiveOpenAiCompat() {
           });
           chunk({}, "tool_calls");
         }
-      } else if (toolNames.has("write_page")) {
+      } else if (toolNames.has("write_memory")) {
         if (lastMsg?.role === "tool") {
           const raw = Array.isArray(lastMsg.content)
             ? lastMsg.content.map((p) => p.text ?? "").join("")
             : lastMsg.content;
-          assert.equal(JSON.parse(raw).accepted, true, "write_page tool result must be accepted");
-          chunk({ content: "整理完成：请看活页。" });
+          assert.equal(JSON.parse(raw).accepted, true, "write_memory tool result must be accepted");
+          chunk({ content: "整理完成：已写入私有记忆 🚀。" });
           chunk({}, "stop");
         } else {
-          sawWritePageToolCall = true;
+          sawWriteMemoryToolCall = true;
           const callId = `call_wrk_${randomUUID().slice(0, 8)}`;
-          const args = JSON.stringify({ change: { operation: "create", blocks } });
+          const args = JSON.stringify({ content: memoryNote });
           const split = args.indexOf("🚀");
           chunk({
             tool_calls: [
@@ -113,7 +113,7 @@ export default async function verifyLiveOpenAiCompat() {
                 index: 0,
                 id: callId,
                 type: "function",
-                function: { name: "write_page", arguments: args.slice(0, split) },
+                function: { name: "write_memory", arguments: args.slice(0, split) },
               },
             ],
           });
@@ -184,41 +184,39 @@ export default async function verifyLiveOpenAiCompat() {
       body: JSON.stringify({
         submissionId: randomUUID(),
         topicId: "topic-interview",
-        text: "帮我整理面试活页",
+        text: "帮我整理面试要点",
       }),
     });
     assert.equal(send.status, 200);
 
     const deadline = Date.now() + 15_000;
-    let pageId = "";
+    let workerId = "";
     while (Date.now() < deadline) {
       if (fixtureError) throw fixtureError;
       const desk = await api("/api/v1/desk");
       const sec = await api("/api/v1/desk/sessions/secretary");
       const topic = desk.body.topics.find((t) => t.id === "topic-interview");
       const worker = topic?.workers?.[0];
-      const page = topic?.pages?.[0];
       const last = sec.body.messages?.at(-1);
       if (
         worker &&
         worker.workerState !== "running" &&
-        page &&
         last?.author === "bot" &&
         sec.body.messages.some((m) => m.text.includes("<desk-updates"))
       ) {
-        pageId = page.id;
+        workerId = worker.id;
         break;
       }
       await new Promise((r) => setTimeout(r, 150));
     }
-    assert(pageId, "live OpenAI-compatible round trip must persist a Desk Page");
-    const pageDetail = await api(`/api/v1/desk/pages/${encodeURIComponent(pageId)}`);
-    assert.equal(pageDetail.status, 200);
-    assert.deepEqual(
-      pageDetail.body.blocks.map((b) => b.text),
-      blocks,
+    assert(workerId, "live OpenAI-compatible round trip must complete a Worker turn");
+    const workerSession = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+    assert.equal(workerSession.status, 200);
+    assert(
+      workerSession.body.messages.some((m) => m.text.includes("整理完成：已写入私有记忆 🚀。")),
+      "worker session must persist final bot reply after split UTF-8 write_memory call",
     );
-    assert.equal(sawWritePageToolCall, true);
+    assert.equal(sawWriteMemoryToolCall, true);
     assert.equal(
       discoveries,
       0,
@@ -227,7 +225,7 @@ export default async function verifyLiveOpenAiCompat() {
     assert(maxTokensSeen >= 8_192, `live max_tokens should be >= 8192, got ${maxTokensSeen}`);
 
     console.log(
-      "live-openai-compat: split UTF-8 write_page SSE tool call -> callback persisted Page with max_tokens>=8192",
+      "live-openai-compat: split UTF-8 write_memory SSE tool call -> callback persisted update with max_tokens>=8192",
     );
   } finally {
     try {

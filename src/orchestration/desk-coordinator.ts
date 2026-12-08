@@ -1,55 +1,42 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   type CreateTopicBody,
-  type DeskApplyPageChangeBody,
   type DeskCreateScheduleBody,
-  type DeskCreateTopicPageBody,
-  type DeskPageDetail,
+  type DeskCreateSessionBody,
   type DeskResolveAttentionDecision,
-  type DeskResolvePageSuggestionBody,
-  type DeskRevertPageBlockBody,
   type DeskRuntimeInfo,
   type DeskSendMessageBody,
-  type DeskSendMessageResponse,
   type DeskSessionSnapshot,
   type DeskSnapshot,
   type DeskSseEventName,
   type DeskTopicView,
-  type DeskUpdatePageMetaBody,
   type DeskUpdateReason,
-  type DeskUserEditPageBlockBody,
-  type DeskUserMutatePageBlocksBody,
+  type DeskUpdateTaskMetaBody,
   type DeskWorkerSummary,
   type SecretarySession,
   type Topic,
-  type TopicPage,
   type UpdateTopicBody,
-  type UserMessage,
   V1_CAPABILITY_PACK_IDS,
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
-import { listPagesByTopic, readPage, readPageDetail } from "../state/pages.js";
+import {
+  deleteTopicFocusLease,
+  getTopicFocusLease,
+  hasPendingUpdate,
+  hasWakePendingUpdates,
+  setTopicFocusLease,
+  upsertPendingUpdate,
+} from "../state/runtime-state.js";
+import {
+  getStandaloneSessionRow,
+  listStandaloneSessionRows,
+} from "../state/standalone-sessions.js";
 import { CommandDeskService } from "./command-desk.js";
 import { handBackWorkerOp, resolveAttentionItemOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import { sendMessageOp } from "./desk-foreground.js";
-import {
-  applyPageChangeOp,
-  createPageAnnotationOp,
-  createTopicPageOp,
-  deletePageAnnotationOp,
-  deletePageOp,
-  editPageBlockByUserOp,
-  exportPageMarkdownOp,
-  mutatePageBlocksByUserOp,
-  resolvePageSuggestionOp,
-  revertPageBlockOp,
-  setPageCheckStateOp,
-  submitPageAnnotationsOp,
-  updatePageMetaOp,
-} from "./desk-pages.js";
 import { buildSituationSnapshotOp, drainCallbackQueueOp } from "./desk-secretary-runner.js";
 import {
   DESK_SYSTEM_BOTS,
@@ -59,9 +46,7 @@ import {
   type DeskRuntimeContext,
   type DeskSituationSnapshot,
   type DeskToolActivityEvent,
-  type PageRevisionContext,
   parsePositiveIntEnv,
-  summarizePage,
 } from "./desk-types.js";
 import { runWorkerInBackgroundOp } from "./desk-worker-background.js";
 import { executeWorkerTurnOp } from "./desk-worker-turn.js";
@@ -73,6 +58,16 @@ import {
   ScheduleRunner,
   updateScheduleOp,
 } from "./schedule-runner.js";
+import { TaskWatchdog } from "./task-watchdog.js";
+import {
+  createStandaloneSessionOp,
+  explainFileOp,
+  getStageLoopViewOp,
+  handoffSessionOp,
+  listCheckpointsOp,
+  rewindCheckpointOp,
+  updateTaskMetaOp,
+} from "./v2-operations.js";
 
 export * from "./desk-types.js";
 
@@ -86,18 +81,6 @@ export class DeskCoordinator {
   >();
   private readonly activeForeground = new Set<string>();
   private readonly activeSteerHandlers = new Map<string, (text: string) => boolean>();
-  private readonly pendingUserQueue = new Map<
-    string,
-    Array<{ submissionId: string; text: string; topicId?: string; message: UserMessage }>
-  >();
-  private readonly steeredReceipts = new Map<
-    string,
-    Map<string, { text: string; response: DeskSendMessageResponse }>
-  >();
-  private readonly pendingUpdates = new Map<string, DeskQueuedUpdate>();
-  private readonly takeoverBaselineMsgId = new Map<string, string | null>();
-  private readonly autoRetryCountByWorker = new Map<string, number>();
-  private readonly focusLeaseUntilByTopic = new Map<string, number>();
   private readonly callbackState: DeskCallbackState = {
     activeDrain: null,
     activeController: null,
@@ -106,6 +89,7 @@ export class DeskCoordinator {
   };
   private closed = false;
   private readonly scheduleRunner: ScheduleRunner;
+  private readonly taskWatchdog: TaskWatchdog;
   private readonly ctx: DeskRuntimeContext;
 
   constructor(
@@ -125,11 +109,6 @@ export class DeskCoordinator {
       activeWorkers: this.activeWorkers,
       activeForeground: this.activeForeground,
       activeSteerHandlers: this.activeSteerHandlers,
-      pendingUserQueue: this.pendingUserQueue,
-      steeredReceipts: this.steeredReceipts,
-      pendingUpdates: this.pendingUpdates,
-      takeoverBaselineMsgId: this.takeoverBaselineMsgId,
-      autoRetryCountByWorker: this.autoRetryCountByWorker,
       callbackState: this.callbackState,
       isClosed: () => this.closed,
       readWatchdogLimits: () => this.readWatchdogLimits(),
@@ -141,17 +120,25 @@ export class DeskCoordinator {
       scheduleCallbackDrain: () => this.scheduleCallbackDrain(),
       preemptCallbackDrain: () => this.preemptCallbackDrain(),
       runGuarded: (label, fn) => this.runGuarded(label, fn),
-      runWorkerInBackground: (workerSessionId, task, revisionContext) =>
-        runWorkerInBackgroundOp(this.ctx, workerSessionId, task, revisionContext),
+      runWorkerInBackground: (workerSessionId, task) =>
+        runWorkerInBackgroundOp(this.ctx, workerSessionId, task),
     };
     this.scheduleRunner = new ScheduleRunner({
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
       onTick: () => this.runDueSchedules(),
     });
+    this.taskWatchdog = new TaskWatchdog(this.ctx, {
+      pollIntervalMs: parsePositiveIntEnv(this.env.DESK_WATCHDOG_POLL_MS) ?? 15_000,
+      stallThresholdMs: parsePositiveIntEnv(this.env.DESK_TASK_STALL_MS) ?? 120_000,
+    });
     this.reconcileOrphansOnStartup();
     if (this.env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") {
       this.scheduleRunner.start();
     }
+    if (this.env.DESK_DISABLE_WATCHDOG !== "1") {
+      this.taskWatchdog.start();
+    }
+    this.scheduleCallbackDrain();
   }
 
   private readWatchdogLimits(): RunWatchdogLimits | undefined {
@@ -194,7 +181,6 @@ export class DeskCoordinator {
             type: "STALLED_OR_ERROR",
             topicId: orphan.worker.topicId,
             workerSessionId: orphan.worker.id,
-            pageId: null,
             payload: {
               status: "interrupted",
               summary,
@@ -211,9 +197,6 @@ export class DeskCoordinator {
           workerSessionId: orphan.worker.id,
           workerName: orphan.worker.name,
           summary,
-          pageId: null,
-          pageTitle: null,
-          pageVersion: null,
           blocker: "restart_interrupted",
           retryBudget: 0,
           ...(orphan.lastUserTask ? { originalTask: orphan.lastUserTask } : {}),
@@ -238,18 +221,22 @@ export class DeskCoordinator {
 
   touchTopicFocusLease(topicId: string, nowMs = Date.now()): number {
     const expiresAt = nowMs + this.getFocusLeaseMs();
-    this.focusLeaseUntilByTopic.set(topicId, expiresAt);
+    this.store.transaction(() => {
+      setTopicFocusLease(this.db, topicId, expiresAt);
+    });
     return expiresAt;
   }
 
   isTopicFocusLeaseActive(topicId: string, nowMs = Date.now()): boolean {
-    const expiresAt = this.focusLeaseUntilByTopic.get(topicId);
-    if (expiresAt === undefined) return false;
-    if (nowMs >= expiresAt) {
-      this.focusLeaseUntilByTopic.delete(topicId);
-      return false;
-    }
-    return true;
+    return this.store.transaction(() => {
+      const expiresAt = getTopicFocusLease(this.db, topicId);
+      if (expiresAt === null) return false;
+      if (nowMs >= expiresAt) {
+        deleteTopicFocusLease(this.db, topicId);
+        return false;
+      }
+      return true;
+    });
   }
 
   evaluateScheduleWithLease(
@@ -285,7 +272,6 @@ export class DeskCoordinator {
       threadId?: string | null;
       workerSessionId?: string | null;
       attentionItemId?: string | null;
-      pageId?: string | null;
     } = {},
   ): void {
     this.events.publish("desk.updated", {
@@ -294,7 +280,6 @@ export class DeskCoordinator {
       threadId: refs.threadId ?? null,
       workerSessionId: refs.workerSessionId ?? null,
       attentionItemId: refs.attentionItemId ?? null,
-      pageId: refs.pageId ?? null,
     });
   }
 
@@ -308,7 +293,9 @@ export class DeskCoordinator {
 
   private enqueueDeskUpdate(dedupKey: string, update: DeskQueuedUpdate): void {
     if (this.closed) return;
-    this.pendingUpdates.set(dedupKey, update);
+    this.store.transaction(() => {
+      upsertPendingUpdate(this.db, dedupKey, update);
+    });
     if (update.wakeSecretary) {
       this.scheduleCallbackDrain();
     }
@@ -320,27 +307,29 @@ export class DeskCoordinator {
     this.callbackState.activeBatch = [];
     this.callbackState.activeController.abort(new Error("preempted_by_user"));
     this.callbackState.activeController = null;
-    for (const item of batch) {
-      const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
-      if (!this.pendingUpdates.has(key)) {
-        this.pendingUpdates.set(key, { ...item, wakeSecretary: false });
+    this.store.transaction(() => {
+      for (const item of batch) {
+        const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
+        if (!hasPendingUpdate(this.db, key)) {
+          upsertPendingUpdate(this.db, key, { ...item, wakeSecretary: false });
+        }
       }
-    }
+    });
   }
 
   private scheduleCallbackDrain(): void {
-    if (this.closed || this.activeForeground.has("secretary") || this.callbackState.activeDrain) {
+    if (this.closed || this.callbackState.activeDrain) {
       return;
     }
-    const hasWake = [...this.pendingUpdates.values()].some((u) => u.wakeSecretary);
+    const hasWake = this.store.transaction(() => hasWakePendingUpdates(this.db), "BEGIN");
     if (!hasWake || this.callbackState.scheduled) return;
     this.callbackState.scheduled = true;
     setImmediate(() => {
       this.callbackState.scheduled = false;
-      if (this.closed || this.activeForeground.has("secretary") || this.callbackState.activeDrain) {
+      if (this.closed || this.callbackState.activeDrain) {
         return;
       }
-      const stillHasWake = [...this.pendingUpdates.values()].some((u) => u.wakeSecretary);
+      const stillHasWake = this.store.transaction(() => hasWakePendingUpdates(this.db), "BEGIN");
       if (!stillHasWake) return;
       const drain = drainCallbackQueueOp(this.ctx).finally(() => {
         if (this.callbackState.activeDrain === drain) {
@@ -354,20 +343,13 @@ export class DeskCoordinator {
 
   private buildTopicView(topic: Topic): DeskTopicView {
     const workers = this.store.listWorkerSessions(topic.id);
-    const pages = listPagesByTopic(this.db, topic.id);
-    const pageByThread = new Map(pages.map((page) => [page.threadId, page]));
-    const workerNameByThread = new Map(workers.map((worker) => [worker.id, worker.name]));
     const workerSummaries: DeskWorkerSummary[] = workers.map((worker) => ({
       ...worker,
-      pageId: pageByThread.get(worker.id)?.id ?? null,
       activeRunId: this.store.getActiveRunId(worker.id),
     }));
     return {
       ...topic,
       workers: workerSummaries,
-      pages: pages.map((page) =>
-        summarizePage(page, page.threadId ? workerNameByThread.get(page.threadId) : undefined),
-      ),
     };
   }
 
@@ -378,11 +360,13 @@ export class DeskCoordinator {
   getDeskSnapshot(): DeskSnapshot {
     return this.store.transaction(() => {
       const secretary: SecretarySession = this.store.ensureSecretarySession();
+      const standaloneSessions = listStandaloneSessionRows(this.db);
       const topics = this.store.listTopics().map((topic) => this.buildTopicView(topic));
       const attentionItems = this.store.listAttentionItems({ status: "open" });
       const schedules = this.store.listSchedules();
       return {
         secretary,
+        standaloneSessions,
         topics,
         attentionItems,
         schedules,
@@ -401,6 +385,8 @@ export class DeskCoordinator {
         capabilityPackIds: input.capabilityPackIds ?? [...V1_CAPABILITY_PACK_IDS],
         autoDispatch: input.autoDispatch ?? false,
         memoryDoc: input.memoryDoc ?? "",
+        workspacePath: input.workspacePath ?? null,
+        stages: input.stages ?? [],
       });
       return this.buildTopicView(topic);
     });
@@ -416,6 +402,8 @@ export class DeskCoordinator {
       const updated = this.store.updateTopic(topicId, {
         ...(body.title !== undefined ? { title: body.title } : {}),
         ...(body.memoryDoc !== undefined ? { memoryDoc: body.memoryDoc } : {}),
+        ...(body.workspacePath !== undefined ? { workspacePath: body.workspacePath } : {}),
+        ...(body.stages !== undefined ? { stages: body.stages } : {}),
         ...(body.archived !== undefined ? { archived: body.archived } : {}),
       });
       return updated ? this.buildTopicView(updated) : null;
@@ -433,9 +421,24 @@ export class DeskCoordinator {
           session: secretary,
           topic: null,
           messages: this.store.listMessages(secretary.id),
-          page: null,
           attentionItems: this.store.listAttentionItems({ status: "open" }),
           latestRun: this.store.getLatestRun(secretary.id),
+          eventCursor: this.events.cursor(),
+          eventEpoch: this.events.eventEpoch,
+        };
+      }
+      const standalone = getStandaloneSessionRow(this.db, threadId);
+      if (standalone) {
+        const topic = standalone.topicId ? this.store.getTopic(standalone.topicId) : null;
+        return {
+          session: standalone,
+          topic,
+          messages: this.store.listMessages(standalone.id),
+          attentionItems: this.store.listAttentionItems({
+            status: "open",
+            ...(standalone.topicId ? { topicId: standalone.topicId } : {}),
+          }),
+          latestRun: this.store.getLatestRun(standalone.id),
           eventCursor: this.events.cursor(),
           eventEpoch: this.events.eventEpoch,
         };
@@ -443,8 +446,6 @@ export class DeskCoordinator {
       const worker = this.store.getWorkerSession(threadId);
       if (!worker) return null;
       const topic = this.store.getTopic(worker.topicId);
-      const rawPage = readPage(this.db, worker.id);
-      const page: TopicPage | null = rawPage ? { ...rawPage, topicId: worker.topicId } : null;
       const attentionItems = this.store
         .listAttentionItems({ status: "open", topicId: worker.topicId })
         .filter((item) => item.workerSessionId === worker.id || item.workerSessionId === null);
@@ -452,69 +453,12 @@ export class DeskCoordinator {
         session: worker,
         topic,
         messages: this.store.listMessages(worker.id),
-        page,
         attentionItems,
         latestRun: this.store.getLatestRun(worker.id),
         eventCursor: this.events.cursor(),
         eventEpoch: this.events.eventEpoch,
       };
     }, "BEGIN");
-  }
-
-  getPage(pageId: string): DeskPageDetail | null {
-    return this.store.transaction(() => readPageDetail(this.db, pageId), "BEGIN");
-  }
-
-  setPageCheckState(pageId: string, blockId: string, checked: boolean) {
-    return setPageCheckStateOp(this.ctx, pageId, blockId, checked);
-  }
-
-  createPageAnnotation(pageId: string, blockId: string, body: string) {
-    return createPageAnnotationOp(this.ctx, pageId, blockId, body);
-  }
-
-  deletePageAnnotation(pageId: string, annotationId: string) {
-    return deletePageAnnotationOp(this.ctx, pageId, annotationId);
-  }
-
-  applyPageChange(pageId: string, body: DeskApplyPageChangeBody) {
-    return applyPageChangeOp(this.ctx, pageId, body);
-  }
-
-  createTopicPage(topicId: string, body: DeskCreateTopicPageBody) {
-    return createTopicPageOp(this.ctx, topicId, body);
-  }
-
-  updatePageMeta(pageId: string, body: DeskUpdatePageMetaBody) {
-    return updatePageMetaOp(this.ctx, pageId, body);
-  }
-
-  deletePage(pageId: string) {
-    return deletePageOp(this.ctx, pageId);
-  }
-
-  exportPageMarkdown(pageId: string) {
-    return exportPageMarkdownOp(this.ctx, pageId);
-  }
-
-  editPageBlockByUser(pageId: string, blockId: string, body: DeskUserEditPageBlockBody) {
-    return editPageBlockByUserOp(this.ctx, pageId, blockId, body);
-  }
-
-  mutatePageBlocksByUser(pageId: string, body: DeskUserMutatePageBlocksBody) {
-    return mutatePageBlocksByUserOp(this.ctx, pageId, body);
-  }
-
-  revertPageBlock(pageId: string, blockId: string, body: DeskRevertPageBlockBody) {
-    return revertPageBlockOp(this.ctx, pageId, blockId, body);
-  }
-
-  resolvePageSuggestion(pageId: string, suggestionId: string, body: DeskResolvePageSuggestionBody) {
-    return resolvePageSuggestionOp(this.ctx, pageId, suggestionId, body);
-  }
-
-  submitPageAnnotations(pageId: string, submissionId: string) {
-    return submitPageAnnotationsOp(this.ctx, pageId, submissionId);
   }
 
   sendMessage(threadId: string, body: DeskSendMessageBody) {
@@ -531,6 +475,42 @@ export class DeskCoordinator {
 
   stopWorker(workerId: string) {
     return stopWorkerOp(this.ctx, workerId);
+  }
+
+  getTopicById(topicId: string): Topic | null {
+    return this.store.transaction(() => this.store.getTopic(topicId), "BEGIN");
+  }
+
+  createStandaloneSession(body: DeskCreateSessionBody) {
+    return createStandaloneSessionOp(this.ctx, body);
+  }
+
+  handoffSession(threadId: string, reason?: string) {
+    return handoffSessionOp(this.ctx, threadId, reason);
+  }
+
+  getStageLoopView(topicId: string) {
+    return getStageLoopViewOp(this.ctx, topicId);
+  }
+
+  updateTaskMeta(taskId: string, body: DeskUpdateTaskMetaBody) {
+    return updateTaskMetaOp(this.ctx, taskId, body);
+  }
+
+  listCheckpoints(topicId: string) {
+    return listCheckpointsOp(this.ctx, topicId);
+  }
+
+  explainFile(topicId: string, relPath: string) {
+    return explainFileOp(this.ctx, topicId, relPath);
+  }
+
+  rewindCheckpoint(checkpointId: string, note?: string) {
+    return rewindCheckpointOp(this.ctx, checkpointId, note);
+  }
+
+  runWatchdogTick(nowMs?: number) {
+    return this.taskWatchdog.tick(nowMs);
   }
 
   listSchedules(topicId?: string) {
@@ -588,7 +568,6 @@ export class DeskCoordinator {
     task: string,
     signal: AbortSignal,
     isHumanTakeover: boolean,
-    revisionContext?: PageRevisionContext,
     onProgress?: (cause: "model" | "text" | "tool") => void,
     onTextDelta?: (delta: string) => void,
     onToolActivity?: (evt: DeskToolActivityEvent) => void,
@@ -602,7 +581,6 @@ export class DeskCoordinator {
       task,
       signal,
       isHumanTakeover,
-      revisionContext,
       onProgress,
       onTextDelta,
       onToolActivity,
@@ -620,8 +598,7 @@ export class DeskCoordinator {
   stop(): void {
     this.closed = true;
     this.scheduleRunner.stop();
-    this.pendingUpdates.clear();
-    this.pendingUserQueue.clear();
+    this.taskWatchdog.stop();
     this.callbackState.activeController?.abort(new Error("coordinator_stopped"));
     this.callbackState.activeController = null;
     for (const active of this.activeWorkers.values()) {

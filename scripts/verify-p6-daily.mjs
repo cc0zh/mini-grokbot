@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,11 +40,11 @@ async function runCheck(id, name, fn) {
   try {
     const detail = await fn();
     results.push({ id, name, ok: true, detail });
-    console.log(`PASS [${id}/4] ${name}: ${detail}`);
+    console.log(`PASS [${id}/2] ${name}: ${detail}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     results.push({ id, name, ok: false, detail: message });
-    console.error(`FAIL [${id}/4] ${name}: ${message}`);
+    console.error(`FAIL [${id}/2] ${name}: ${message}`);
     process.exitCode = 1;
   }
 }
@@ -114,11 +114,18 @@ try {
     return `runtime badge displayed "${badgeText.replace(/\s+/g, " ").trim()}"`;
   });
 
-  await runCheck(2, "主题改名、记忆编辑与归档/恢复持久化", async () => {
+  await runCheck(2, "主题改名、路径/阶段/资料编辑与归档/恢复持久化", async () => {
+    const workspaceDir = join(tempDir, "daily-work");
+    await mkdir(workspaceDir, { recursive: true });
+
     await page.getByTestId("topic-settings-topic-daily").click();
     await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
     await page.getByTestId("topic-settings-title-input").fill("重构后日常主题");
-    await page.getByTestId("topic-settings-memory-input").fill("已更新记忆：\n- 保留真实勾选状态");
+    await page.getByTestId("topic-settings-workspace-input").fill(workspaceDir);
+    await page.getByTestId("topic-settings-stages-input").fill("调研, 初稿, 复核, 归档");
+    await page
+      .getByTestId("topic-settings-memory-input")
+      .fill("已更新记忆：\n- 保留项目阶段与路径配置");
     await page.getByTestId("topic-settings-save-btn").click();
     await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
     await page.getByTestId("topic-item-topic-daily").getByText("重构后日常主题").waitFor();
@@ -134,8 +141,16 @@ try {
       "重构后日常主题",
     );
     assert.equal(
+      await page.getByTestId("topic-settings-workspace-input").inputValue(),
+      workspaceDir,
+    );
+    assert.equal(
+      await page.getByTestId("topic-settings-stages-input").inputValue(),
+      "调研, 初稿, 复核, 归档",
+    );
+    assert.equal(
       await page.getByTestId("topic-settings-memory-input").inputValue(),
-      "已更新记忆：\n- 保留真实勾选状态",
+      "已更新记忆：\n- 保留项目阶段与路径配置",
     );
     await snap(page, "01-topic-settings-and-badge.png");
 
@@ -149,65 +164,7 @@ try {
 
     await page.getByTestId("unarchive-topic-topic-daily").click();
     await page.getByTestId("topic-item-topic-daily").waitFor({ state: "visible" });
-    return "topic renamed, memory edited, reload-persisted, archived & unarchived cleanly";
-  });
-
-  await runCheck(3, "总览页保护与带实时勾选的 Markdown 导出", async () => {
-    await page.getByTestId("create-subpage-topic-daily").click();
-    await page.getByTestId("fullwidth-page-reader").waitFor({ state: "visible" });
-    assert.equal(await page.getByTestId("delete-subpage-btn").count(), 0, "hub cannot be deleted");
-
-    await page.getByTestId("create-subpage-topic-daily").click();
-    await page.getByRole("region", { name: /总览/ }).waitFor({ state: "detached" });
-    await page.getByTestId("delete-subpage-btn").waitFor({ state: "visible" });
-
-    await page.getByTestId("add-block-btn").click();
-    await page.getByTestId("new-block-input").fill("- [ ] 导出一份实时勾选清单");
-    await page.getByTestId("confirm-new-block-btn").click();
-
-    const checkBlock = page.locator("[data-block-id]").filter({
-      hasText: "导出一份实时勾选清单",
-    });
-    await checkBlock.waitFor({ state: "visible" });
-    const checkbox = checkBlock.getByRole("checkbox");
-    await checkbox.click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector("[data-block-id] [role='checkbox'][aria-checked='true']") !== null,
-      null,
-      { timeout: 5_000 },
-    );
-
-    const [download] = await Promise.all([
-      page.waitForEvent("download"),
-      page.getByTestId("export-page-md-btn").click(),
-    ]);
-    await page.getByTestId("export-page-md-done").waitFor({ state: "visible" });
-    const dlPath = await download.path();
-    assert(dlPath, "expected download path");
-    const md = await readFile(dlPath, "utf8");
-    assert(md.includes("- [x] 导出一份实时勾选清单"), `exported MD missing checked item: ${md}`);
-    await snap(page, "03-subpage-export.png");
-    return `exported ${download.suggestedFilename()} with live checked item`;
-  });
-
-  await runCheck(4, "子活页二次确认删除并持久化移除", async () => {
-    const pagesBefore = await page
-      .locator('[data-testid="topic-item-topic-daily"] [data-testid^="nav-page-"]')
-      .count();
-    await page.getByTestId("delete-subpage-btn").click();
-    await page.getByTestId("confirm-delete-subpage-btn").waitFor({ state: "visible" });
-    await snap(page, "04-subpage-delete-confirm.png");
-    await page.getByTestId("confirm-delete-subpage-btn").click();
-    await page.getByTestId("fullwidth-page-reader").waitFor({ state: "detached" });
-
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
-    const pagesAfter = await page
-      .locator('[data-testid="topic-item-topic-daily"] [data-testid^="nav-page-"]')
-      .count();
-    assert.equal(pagesAfter, pagesBefore - 1);
-    return `subpage deleted (${pagesBefore} -> ${pagesAfter} pages after reload)`;
+    return "topic renamed, workspacePath/stages/memory edited, reload-persisted, archived & unarchived cleanly";
   });
 } finally {
   if (browser) await browser.close();
@@ -217,8 +174,8 @@ try {
 
 console.log("\n=== P6 日常刚需闭环体检单 ===");
 for (const item of results) {
-  console.log(`${item.ok ? "🟢" : "🔴"} [${item.id}/4] ${item.name} — ${item.detail}`);
+  console.log(`${item.ok ? "🟢" : "🔴"} [${item.id}/2] ${item.name} — ${item.detail}`);
 }
-if (results.length !== 4 || results.some((r) => !r.ok)) {
+if (results.length !== 2 || results.some((r) => !r.ok)) {
   process.exitCode = 1;
 }

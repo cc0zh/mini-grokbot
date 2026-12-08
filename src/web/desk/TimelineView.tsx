@@ -1,11 +1,8 @@
 import {
   AlertTriangle,
-  ArrowUpRight,
   ChevronDown,
   ChevronRight,
-  FileText,
   Loader2,
-  MessageSquarePlus,
   ShieldAlert,
   Sparkles,
   Square,
@@ -16,7 +13,6 @@ import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import type {
   AttentionItem,
-  DeskPageSummary,
   DeskSessionSnapshot,
   DeskTopicView,
   DeskWorkerSummary,
@@ -26,29 +22,29 @@ import { projectTimelineEntries } from "./projection.js";
 
 export function TimelineView({
   isSecretaryView,
+  isDispatcherView = isSecretaryView,
+  highlightedMessageId = null,
   session,
   topics,
   topicMap,
   openAttentionItems,
   liveStreams,
   busyActionId,
-  promotingBusy,
   bannerError,
   blockedHint,
   onResolveAttention,
   onSelectThread,
-  onOpenPage,
   onStopWorker,
-  onPromoteMessage,
 }: {
   isSecretaryView: boolean;
+  isDispatcherView?: boolean;
+  highlightedMessageId?: string | null;
   session: DeskSessionSnapshot | null;
   topics: DeskTopicView[];
   topicMap: Map<string, DeskTopicView>;
   openAttentionItems: AttentionItem[];
   liveStreams: Record<string, LiveThreadStream>;
   busyActionId: string | null;
-  promotingBusy: boolean;
   bannerError: string;
   blockedHint: string;
   onResolveAttention: (
@@ -56,43 +52,34 @@ export function TimelineView({
     decision: "approve" | "cancel" | "resolve" | "dismiss",
   ) => void;
   onSelectThread: (threadId: string) => void;
-  onOpenPage: (pageId: string) => void;
   onStopWorker: (workerId: string) => void;
-  onPromoteMessage: (
-    msgText: string,
-    target: { topicId: string } | { newTopicTitle: string },
-  ) => Promise<boolean>;
 }) {
   const endRef = useRef<HTMLDivElement>(null);
   const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
   const [expandedUpdates, setExpandedUpdates] = useState<Record<string, boolean>>({});
-  const [promotingMsgId, setPromotingMsgId] = useState<string | null>(null);
-  const [promoteNewTopicTitle, setPromoteNewTopicTitle] = useState("");
 
   const messages = session?.messages ?? [];
   const activeThreadId = session?.session.id ?? "secretary";
   const activeLiveStream = liveStreams[activeThreadId];
 
-  const { workerById, pageById } = useMemo(() => {
+  const workerById = useMemo(() => {
     const workers = new Map<string, { worker: DeskWorkerSummary; topicTitle: string }>();
-    const pages = new Map<string, { page: DeskPageSummary; topicTitle: string }>();
     for (const topic of topics) {
       for (const worker of topic.workers)
         workers.set(worker.id, { worker, topicTitle: topic.title });
-      for (const page of topic.pages) pages.set(page.id, { page, topicTitle: topic.title });
     }
-    return { workerById: workers, pageById: pages };
+    return workers;
   }, [topics]);
 
-  const entries = useMemo(() => projectTimelineEntries(messages, pageById), [messages, pageById]);
+  const entries = useMemo(() => projectTimelineEntries(messages), [messages]);
 
   const approvalItems = openAttentionItems.filter((item) => item.type === "APPROVAL_DISPATCH");
 
   const activeWorkers: Array<{ worker: DeskWorkerSummary; topic: DeskTopicView }> = [];
-  if (isSecretaryView) {
+  if (isDispatcherView) {
     for (const topic of topics) {
       for (const worker of topic.workers) {
-        if (worker.workerState !== "idle" || topic.pages.length > 0) {
+        if (worker.workerState !== "idle") {
           activeWorkers.push({ worker, topic });
         }
       }
@@ -102,8 +89,17 @@ export function TimelineView({
   const scrollSignal = `${entries.length}:${activeLiveStream?.text.length ?? 0}:${activeLiveStream?.activities.length ?? 0}`;
   useEffect(() => {
     void scrollSignal;
+    if (highlightedMessageId) {
+      const target = document.querySelector(
+        `[data-message-id="${CSS.escape(highlightedMessageId)}"]`,
+      );
+      if (target instanceof HTMLElement) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+    }
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [scrollSignal]);
+  }, [scrollSignal, highlightedMessageId]);
 
   return (
     <div
@@ -283,7 +279,7 @@ export function TimelineView({
                           >
                             {updates.items.map((item) => (
                               <div
-                                key={`${item.topicId}-${item.pageId}-${item.kind}-${item.content.slice(0, 24)}`}
+                                key={`${item.topicId}-${item.workerSessionId}-${item.kind}-${item.content.slice(0, 24)}`}
                                 className="leading-relaxed"
                               >
                                 <span className="font-medium text-foreground">
@@ -302,62 +298,24 @@ export function TimelineView({
               );
             }
 
-            // 2. Fast-lane annotation revision receipt (zero UUID leakage)
-            if (entry.kind === "fastlane_annotation") {
-              const { msg, parsed } = entry;
-              const timestamp = timeFormatter.format(new Date(msg.createdAt));
-              return (
-                <li
-                  key={entry.key}
-                  data-testid={`annotation-fastlane-card-${msg.id}`}
-                  className="flex list-none flex-col items-end"
-                >
-                  <div className="max-w-[82%] rounded-2xl border border-primary/20 bg-primary/[0.07] px-4 py-3 text-body-sm text-foreground">
-                    <div className="mb-1.5 flex items-center justify-between gap-3">
-                      <span className="inline-flex items-center gap-1.5 text-caption font-semibold text-primary">
-                        <MessageSquarePlus size={13} />
-                        <span>
-                          提交了 {parsed.items.length} 条批注修订 · {parsed.topicTitle}
-                        </span>
-                      </span>
-                      {parsed.pageId ? (
-                        <button
-                          type="button"
-                          onClick={() => onOpenPage(parsed.pageId)}
-                          className="apple-press text-[11px] font-medium text-primary hover:underline"
-                        >
-                          查看活页
-                        </button>
-                      ) : null}
-                    </div>
-                    <ul className="space-y-1 text-caption text-foreground/90">
-                      {parsed.items.map((item) => (
-                        <li key={item.index} className="leading-relaxed">
-                          <span className="font-medium">{item.note}</span>
-                          {item.excerpt ? (
-                            <span className="ml-1.5 text-faint-foreground">
-                              「{item.excerpt.slice(0, 28)}
-                              {item.excerpt.length > 28 ? "…" : ""}」
-                            </span>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                  <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
-                    你 · {timestamp}
-                  </span>
-                </li>
-              );
-            }
-
-            // 3. User message bubble
+            // 2. User message bubble
             if (entry.kind === "user_message") {
               const { msg } = entry;
               const timestamp = timeFormatter.format(new Date(msg.createdAt));
+              const isHighlighted = highlightedMessageId === msg.id;
               return (
-                <li key={entry.key} className="flex list-none flex-col items-end">
-                  <div className="max-w-[82%] rounded-2xl bg-chat-user px-4 py-2.5 text-body-sm leading-relaxed text-chat-user-foreground wrap-anywhere">
+                <li
+                  key={entry.key}
+                  data-message-id={msg.id}
+                  className="flex list-none flex-col items-end"
+                >
+                  <div
+                    className={`max-w-[82%] rounded-2xl bg-chat-user px-4 py-2.5 text-body-sm leading-relaxed text-chat-user-foreground wrap-anywhere transition ${
+                      isHighlighted
+                        ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                        : ""
+                    }`}
+                  >
                     {msg.text}
                   </div>
                   <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
@@ -367,110 +325,33 @@ export function TimelineView({
               );
             }
 
-            // 4. Assistant reply (borderless editorial prose)
-            const { msg, callbackLinks } = entry;
+            // 3. Assistant reply (borderless editorial prose)
+            const { msg } = entry;
             const timestamp = timeFormatter.format(new Date(msg.createdAt));
-            const authorLabel = isSecretaryView ? "秘书" : "Worker";
-            const isPromoting = promotingMsgId === msg.id;
+            const authorLabel = isDispatcherView ? "助手" : "任务执行";
+            const isHighlighted = highlightedMessageId === msg.id;
 
             return (
-              <li key={entry.key} className="group/msg flex list-none flex-col items-start">
-                <div className="w-full max-w-[92%] py-0.5 text-foreground">
+              <li
+                key={entry.key}
+                data-message-id={msg.id}
+                className="group/msg flex list-none flex-col items-start"
+              >
+                <div
+                  className={`w-full max-w-[92%] rounded-xl py-0.5 text-foreground transition ${
+                    isHighlighted ? "bg-primary/10 px-2.5 ring-1 ring-primary/40" : ""
+                  }`}
+                >
                   <div className="chat-prose">
                     <Markdown remarkPlugins={[remarkBreaks]}>{msg.text}</Markdown>
                   </div>
-
-                  {callbackLinks.length > 0 ? (
-                    <div className="mt-2.5 flex flex-wrap gap-2">
-                      {callbackLinks.map((link) => (
-                        <button
-                          key={link.pageId}
-                          type="button"
-                          data-testid={`callback-page-link-${link.pageId}`}
-                          onClick={() => onOpenPage(link.pageId)}
-                          className="apple-press inline-flex items-center gap-1.5 rounded-full border border-primary/25 bg-primary/[0.08] px-3 py-1 text-caption font-medium text-primary hover:bg-primary/15"
-                        >
-                          <FileText size={13} />
-                          <span>打开活页「{link.title}」</span>
-                          {link.version ? (
-                            <span className="tabular-nums opacity-80">v{link.version}</span>
-                          ) : null}
-                          <ArrowUpRight size={13} />
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
                 </div>
 
                 <div className="mt-1 flex items-center gap-2 px-0.5 text-[11px] text-faint-foreground">
                   <span className="tabular-nums">
                     {authorLabel} · {timestamp}
                   </span>
-                  {isSecretaryView && msg.author === "bot" ? (
-                    <button
-                      type="button"
-                      data-testid={`promote-reply-${msg.id}`}
-                      onClick={() => setPromotingMsgId(isPromoting ? null : msg.id)}
-                      className="apple-press rounded px-1.5 py-0.5 text-[11px] text-muted-foreground opacity-0 transition group-hover/msg:opacity-100 focus:opacity-100 hover:bg-secondary hover:text-foreground"
-                    >
-                      沉淀为活页
-                    </button>
-                  ) : null}
                 </div>
-
-                {isPromoting ? (
-                  <div
-                    data-testid={`promote-popover-${msg.id}`}
-                    className="surface-popover mt-2 w-full max-w-sm rounded-xl p-3"
-                  >
-                    <p className="mb-2 text-caption font-medium text-foreground">
-                      沉淀到哪个主题活页？
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {topics.map((topic) => (
-                        <button
-                          key={topic.id}
-                          type="button"
-                          disabled={promotingBusy}
-                          onClick={() => {
-                            void onPromoteMessage(msg.text, { topicId: topic.id }).then((ok) => {
-                              if (ok) setPromotingMsgId(null);
-                            });
-                          }}
-                          className="apple-press rounded-lg bg-secondary px-2.5 py-1 text-caption text-foreground hover:bg-accent"
-                        >
-                          {topic.title}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="mt-2.5 flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={promoteNewTopicTitle}
-                        onChange={(e) => setPromoteNewTopicTitle(e.target.value)}
-                        placeholder="或新建主题名称…"
-                        className="flex-1 rounded-lg border border-input bg-background px-2.5 py-1 text-caption text-foreground focus:border-primary focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        disabled={promotingBusy || !promoteNewTopicTitle.trim()}
-                        onClick={() => {
-                          void onPromoteMessage(msg.text, {
-                            newTopicTitle: promoteNewTopicTitle,
-                          }).then((ok) => {
-                            if (ok) {
-                              setPromotingMsgId(null);
-                              setPromoteNewTopicTitle("");
-                            }
-                          });
-                        }}
-                        className="apple-press rounded-lg bg-primary px-2.5 py-1 text-caption font-medium text-primary-foreground disabled:opacity-50"
-                      >
-                        创建
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
               </li>
             );
           })}
@@ -508,7 +389,7 @@ export function TimelineView({
         ) : null}
 
         {/* Inline Approval Cards */}
-        {isSecretaryView && approvalItems.length > 0 ? (
+        {isDispatcherView && approvalItems.length > 0 ? (
           <div className="space-y-2.5 pt-1">
             {approvalItems.map((item) => {
               const topicTitle = topicMap.get(item.topicId)?.title ?? item.topicId;
@@ -588,21 +469,6 @@ export function TimelineView({
                       </span>
                     )}
                   </button>
-
-                  {topic.pages.map((page) => (
-                    <button
-                      key={page.id}
-                      type="button"
-                      data-testid={`page-card-${page.id}`}
-                      onClick={() => onOpenPage(page.id)}
-                      className="apple-press surface-control inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-foreground hover:text-primary"
-                    >
-                      <FileText size={11} className="text-primary" />
-                      <span className="max-w-[11rem] truncate">{page.title}</span>
-                      <span className="tabular-nums text-faint-foreground">v{page.version}</span>
-                      <ArrowUpRight size={11} className="text-faint-foreground" />
-                    </button>
-                  ))}
                 </div>
               );
             })}

@@ -3,7 +3,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { commitPageBatch } from "../../../dist/state/pages.js";
+import {
+  buildSecretaryUserPrompt,
+  SECRETARY_SYSTEM_PROMPT,
+} from "../../../dist/runtime/desk-context.js";
+import {
+  enqueuePendingUserMessage,
+  getAutoRetryCount,
+  getTakeoverBaseline,
+  listPendingUpdates,
+  setAutoRetryCount,
+  setTakeoverBaseline,
+  shiftPendingUserMessage,
+  upsertPendingUpdate,
+} from "../../../dist/state/runtime-state.js";
 import { createService } from "../../../dist/transport/service.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
@@ -18,13 +31,18 @@ async function api(app, method, path, body) {
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
-  return { status: res.status, json: await res.json() };
+  const text = await res.text();
+  let json = null;
+  if (text && (res.headers.get("content-type") ?? "").includes("application/json")) {
+    json = JSON.parse(text);
+  }
+  return { status: res.status, json, text };
 }
 
 export default async function verifyDailyCrud() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-m2-"));
   const dbPath = join(dir, "desk.sqlite");
-  const service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
+  let service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
 
   try {
     // 1. Runtime badge metadata strips secrets & surfaces aiMode=live + modelId
@@ -43,7 +61,7 @@ export default async function verifyDailyCrud() {
     const topicId = createdTopic.json.id;
     assert.equal(createdTopic.json.archivedAt, null);
 
-    const updatedMemory = '核心约定：\n- 第一条 "严格不丢勾选"\n- 第二条 📌 仅做本地私有部署';
+    const updatedMemory = '核心约定：\n- 第一条 "严格不丢消息"\n- 第二条 📌 仅做本地私有部署';
     const patched = await api(service.app, "PATCH", `/api/v1/desk/topics/${topicId}`, {
       title: "重构后主题 📌",
       memoryDoc: updatedMemory,
@@ -78,80 +96,68 @@ export default async function verifyDailyCrud() {
     assert.equal(restored.status, 200);
     assert.equal(restored.json.archivedAt, null);
 
-    // 4. Hub protection on DELETE + live checkstate Markdown export + Subpage delete FK cleanliness
-    const hub = await api(service.app, "POST", `/api/v1/desk/topics/${topicId}/pages`, {
-      kind: "hub",
-      title: "总览活页",
-      blocks: ["# 总览活页", "- [ ] 未勾事项", "- [ ] 已勾事项"],
-    });
-    assert.equal(hub.status, 201);
-    const hubId = hub.json.id;
-    const uncheckedBlockId = hub.json.blocks[1].id;
-    const checkedBlockId = hub.json.blocks[2].id;
+    // 4. Removed Page routes return 404
+    const pageGone = await api(service.app, "GET", "/api/v1/desk/pages/nonexistent");
+    assert.equal(pageGone.status, 404);
 
-    const checkRes = await api(
-      service.app,
-      "PUT",
-      `/api/v1/desk/pages/${hubId}/checkstates/${checkedBlockId}`,
-      { checked: true },
+    // 5. KV Cache ordering: <history> precedes <desk-situation> in Secretary prompt
+    const built = buildSecretaryUserPrompt({
+      history: [{ author: "user", id: "m1", text: "你好", createdAt: "2026-01-01T00:00:00.000Z" }],
+      situation: service.desk.getSituationSnapshot(),
+      currentText: "请汇总现状",
+      systemPrompt: SECRETARY_SYSTEM_PROMPT,
+      tools: [],
+      contextWindow: 128_000,
+    });
+    const histIdx = built.userPrompt.indexOf("<history>");
+    const sitIdx = built.userPrompt.indexOf("<desk-situation");
+    const reqIdx = built.userPrompt.indexOf("<request>");
+    assert(
+      histIdx >= 0 && sitIdx > histIdx && reqIdx > sitIdx,
+      "history must precede dynamic situation",
     );
-    assert.equal(checkRes.status, 200);
 
-    const exported = await api(service.app, "GET", `/api/v1/desk/pages/${hubId}/export`);
-    assert.equal(exported.status, 200);
-    assert.equal(exported.json.filename, "总览活页.md");
-    assert(exported.json.markdown.includes("- [ ] 未勾事项"));
-    assert(exported.json.markdown.includes("- [x] 已勾事项"));
-    assert(exported.json.markdown.includes("# 总览活页"));
-    assert(!exported.json.markdown.includes(`- [x] ${uncheckedBlockId}`));
-
-    const hubDel = await api(service.app, "DELETE", `/api/v1/desk/pages/${hubId}`);
-    assert.equal(hubDel.status, 409);
-    assert.equal(hubDel.json.error.code, "cannot_delete_hub_page");
-
-    const sub = await api(service.app, "POST", `/api/v1/desk/topics/${topicId}/pages`, {
-      kind: "subpage",
-      title: "临时调研子页",
-      blocks: ["# 临时调研子页", "- [ ] 子页任务"],
-    });
-    assert.equal(sub.status, 201);
-    const subId = sub.json.id;
-    const subBlockId = sub.json.blocks[1].id;
-
-    // Populate checkstate, annotation, revision, and coworker suggestion before deleting subpage
-    await api(service.app, "PUT", `/api/v1/desk/pages/${subId}/checkstates/${subBlockId}`, {
-      checked: true,
-    });
-    await api(service.app, "POST", `/api/v1/desk/pages/${subId}/annotations`, {
-      blockId: subBlockId,
-      body: "待删子页的批注",
-    });
-    await api(service.app, "PATCH", `/api/v1/desk/pages/${subId}/blocks/${subBlockId}`, {
-      text: "- [ ] 子页任务（已手工改写）",
-      expectedBlockVersion: 1,
+    // 6. Persisted runtime maps survive Coordinator restart on the same SQLite DB
+    const worker = service.desk.store.createWorkerSession({
+      topicId,
+      name: "持久测试-Worker",
     });
     service.desk.store.transaction(() => {
-      commitPageBatch(service.desk.db, {
-        pageId: subId,
-        expectedVersion: 1,
-        changes: [
-          {
-            operation: "replace_block",
-            blockId: subBlockId,
-            expectedVersion: 1,
-            text: "建议稿",
-          },
-        ],
+      upsertPendingUpdate(service.desk.store.db ?? service.desk.db, "worker:test-1", {
+        kind: "worker_done",
+        wakeSecretary: false,
+        topicId,
+        topicTitle: "重构后主题 📌",
+        workerSessionId: worker.id,
+        workerName: worker.name,
+        summary: "持久化回调",
+        blocker: null,
+        timestamp: new Date().toISOString(),
       });
+      enqueuePendingUserMessage(service.desk.db, {
+        threadId: worker.id,
+        submissionId: "sub-q-1",
+        text: "排队中的追问 📌",
+        message: {
+          author: "user",
+          id: "q-msg-1",
+          text: "排队中的追问 📌",
+          createdAt: new Date().toISOString(),
+        },
+      });
+      setTakeoverBaseline(service.desk.db, worker.id, "base-msg-1");
+      setAutoRetryCount(service.desk.db, worker.id, 1);
     });
+    service.close();
 
-    const subDel = await api(service.app, "DELETE", `/api/v1/desk/pages/${subId}`);
-    assert.equal(subDel.status, 200);
-    assert.equal(subDel.json.deleted, true);
-    assert.equal(subDel.json.pageId, subId);
-
-    const subAfter = await api(service.app, "GET", `/api/v1/desk/pages/${subId}`);
-    assert.equal(subAfter.status, 404);
+    service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
+    const reopenedUpdates = listPendingUpdates(service.desk.db);
+    assert.equal(reopenedUpdates.length, 1);
+    assert.equal(reopenedUpdates[0]?.dedupKey, "worker:test-1");
+    assert.equal(getTakeoverBaseline(service.desk.db, worker.id), "base-msg-1");
+    assert.equal(getAutoRetryCount(service.desk.db, worker.id), 1);
+    const shifted = shiftPendingUserMessage(service.desk.db, worker.id);
+    assert.equal(shifted?.text, "排队中的追问 📌");
   } finally {
     service.close();
   }

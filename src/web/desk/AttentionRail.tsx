@@ -14,7 +14,6 @@ export function AttentionRail({
   onChangeDecisionNote,
   onResolveAttention,
   onSelectThread,
-  onOpenPage,
 }: {
   items: AttentionItem[];
   topicMap: Map<string, DeskTopicView>;
@@ -27,7 +26,6 @@ export function AttentionRail({
     note?: string,
   ) => void;
   onSelectThread: (threadId: string) => void;
-  onOpenPage: (pageId: string) => void;
 }) {
   return (
     <section
@@ -229,28 +227,16 @@ export function AttentionRail({
                         </button>
                       </>
                     ) : item.type === "READY_FOR_REVIEW" ? (
-                      <>
-                        {item.pageId ? (
-                          <button
-                            type="button"
-                            data-testid={`rail-open-page-${item.id}`}
-                            onClick={() => item.pageId && onOpenPage(item.pageId)}
-                            className="apple-press inline-flex items-center gap-1.5 rounded-lg bg-primary/12 px-3 py-1 text-caption font-medium text-primary hover:bg-primary/20"
-                          >
-                            <span>查看活页</span>
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          data-testid={`rail-resolve-${item.id}`}
-                          disabled={busyActionId === item.id}
-                          onClick={() => onResolveAttention(item, "resolve")}
-                          className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1 text-caption font-medium text-success hover:bg-success/10"
-                        >
-                          <Check size={12} strokeWidth={2.4} />
-                          <span>已验收</span>
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        data-testid={`rail-resolve-${item.id}`}
+                        disabled={busyActionId === item.id}
+                        onClick={() => onResolveAttention(item, "resolve")}
+                        className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1 text-caption font-medium text-success hover:bg-success/10"
+                      >
+                        <Check size={12} strokeWidth={2.4} />
+                        <span>已验收</span>
+                      </button>
                     ) : (
                       <>
                         <button

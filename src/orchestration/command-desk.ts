@@ -8,6 +8,7 @@ import {
   type Schedule,
   type ScheduleKind,
   type SecretarySession,
+  type TaskLifecycleMode,
   type Topic,
   type WorkerReceipt,
   type WorkerSession,
@@ -15,6 +16,7 @@ import {
   workerReceiptSchema,
 } from "../contracts/index.js";
 import { CommandDeskStore } from "../state/command-desk.js";
+import { ensureTaskMeta } from "../state/task-meta.js";
 import { computeNextRunAt } from "./schedule-runner.js";
 
 export type DispatchWorkerResult =
@@ -97,7 +99,7 @@ function sha256Hex(input: string): string {
 export class CommandDeskService {
   readonly store: CommandDeskStore;
 
-  constructor(db: DatabaseSync) {
+  constructor(private readonly db: DatabaseSync) {
     this.store = new CommandDeskStore(db);
   }
 
@@ -111,6 +113,8 @@ export class CommandDeskService {
     capabilityPackIds?: readonly CapabilityPackId[];
     autoDispatch?: boolean;
     memoryDoc?: string;
+    workspacePath?: string | null;
+    stages?: readonly string[];
   }): Topic {
     return this.store.transaction(() => this.store.createTopic(input));
   }
@@ -141,9 +145,13 @@ export class CommandDeskService {
     requiresApproval?: boolean;
     workerSessionId?: string;
     workerName?: string;
+    lifecycleMode?: TaskLifecycleMode;
+    stage?: string;
+    originSessionId?: string;
+    originMessageId?: string;
+    originText?: string;
     requestedBy: "secretary" | "schedule";
     approvalConfirmed?: boolean;
-    pageId?: string;
     extraPayload?: Record<string, unknown>;
   }): DispatchWorkerResult {
     return this.store.transaction(() => {
@@ -155,6 +163,7 @@ export class CommandDeskService {
       const effectiveBrief = rawBrief ? [...rawBrief].slice(0, 30).join("") : undefined;
 
       const secretary = this.store.ensureSecretarySession();
+      const parentId = input.originSessionId ?? secretary.id;
       let targetWorker: WorkerSession | null = null;
       if (input.workerSessionId) {
         targetWorker = this.store.getWorkerSession(input.workerSessionId);
@@ -178,12 +187,16 @@ export class CommandDeskService {
           type: "APPROVAL_DISPATCH",
           topicId: topic.id,
           workerSessionId: targetWorker?.id ?? null,
-          pageId: input.pageId ?? null,
           payload: {
             requestedBy: input.requestedBy,
             task: effectivePrompt,
             prompt: effectivePrompt,
             ...(effectiveBrief ? { brief: effectiveBrief } : {}),
+            ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
+            ...(input.stage ? { stage: input.stage } : {}),
+            originSessionId: parentId,
+            ...(input.originMessageId ? { originMessageId: input.originMessageId } : {}),
+            ...(input.originText ? { originText: input.originText } : {}),
             ...input.extraPayload,
           },
         });
@@ -193,14 +206,23 @@ export class CommandDeskService {
       if (!targetWorker) {
         targetWorker = this.store.createWorkerSession({
           topicId: topic.id,
-          name: input.workerName ?? `${topic.title}-Worker`,
-          parentThreadId: secretary.id,
+          name: input.workerName ?? effectiveBrief ?? `${topic.title}-Task`,
+          parentThreadId: parentId,
           workerState: "running",
         });
       } else {
         targetWorker = this.store.updateWorkerState(targetWorker.id, "running");
         if (!targetWorker) return { accepted: false, code: "worker_not_found" };
       }
+
+      ensureTaskMeta(this.db, {
+        taskId: targetWorker.id,
+        ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
+        stage: input.stage ?? topic.stages[0] ?? null,
+        originSessionId: parentId,
+        originMessageId: input.originMessageId ?? null,
+        originText: input.originText ?? effectivePrompt,
+      });
 
       this.store.appendUserMessage(targetWorker.id, effectivePrompt);
       return {
@@ -274,7 +296,6 @@ export class CommandDeskService {
         type: attentionType,
         topicId: worker.topicId,
         workerSessionId: worker.id,
-        pageId: receipt.page_id ?? null,
         payload: {
           status: receipt.status,
           summary: receipt.summary,
@@ -364,7 +385,6 @@ export class CommandDeskService {
     scheduleId: string;
     digestInput: string;
     wakeupType?: AttentionItemType;
-    pageId?: string | null;
     nextRunAt?: string | null;
     payload?: Record<string, unknown>;
   }): ScheduleEvaluationResult {
@@ -409,7 +429,6 @@ export class CommandDeskService {
         type: itemType,
         topicId: schedule.topicId,
         workerSessionId: schedule.workerSessionId,
-        pageId: input.pageId ?? null,
         payload: {
           scheduleId: schedule.id,
           digestHash,

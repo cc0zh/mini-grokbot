@@ -1,4 +1,4 @@
-import type { DeskPageDetail, DeskSseEvent } from "../../contracts/index.js";
+import type { DeskSseEvent } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
 
 export function reduceLiveStreamEvent(
@@ -86,40 +86,4 @@ export function reduceLiveStreamEvent(
   const next = { ...prev };
   delete next[threadId];
   return next;
-}
-
-export function applyOptimisticCheckState(
-  page: DeskPageDetail,
-  blockId: string,
-  checked: boolean,
-): {
-  nextPage: DeskPageDetail;
-  hadEntry: boolean;
-  previousEntry: DeskPageDetail["checkStates"][number] | undefined;
-} {
-  const previousEntry = page.checkStates.find((c) => c.blockId === blockId);
-  const hadEntry = previousEntry !== undefined;
-  const nextCheckStates = hadEntry
-    ? page.checkStates.map((c) => (c.blockId === blockId ? { ...c, checked } : c))
-    : [
-        ...page.checkStates,
-        { pageId: page.id, blockId, checked, updatedAt: new Date().toISOString() },
-      ];
-  return {
-    nextPage: { ...page, checkStates: nextCheckStates },
-    hadEntry,
-    previousEntry,
-  };
-}
-
-export function rollbackOptimisticCheckState(
-  page: DeskPageDetail,
-  blockId: string,
-  hadEntry: boolean,
-  previousEntry: DeskPageDetail["checkStates"][number] | undefined,
-): DeskPageDetail {
-  const rolledBack = hadEntry
-    ? page.checkStates.map((c) => (c.blockId === blockId && previousEntry ? previousEntry : c))
-    : page.checkStates.filter((c) => c.blockId !== blockId);
-  return { ...page, checkStates: rolledBack };
 }
