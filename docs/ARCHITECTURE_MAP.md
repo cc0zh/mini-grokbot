@@ -26,13 +26,13 @@
 <!-- GENERATED:ARCH_SNAPSHOT:BEGIN -->
 ```mermaid
 flowchart LR
-  contracts["contracts (7 files)"]
+  contracts["contracts (8 files)"]
   governance["governance (2 files)"]
-  orchestration["orchestration (14 files)"]
-  runtime["runtime (12 files)"]
-  state["state (9 files)"]
-  transport["transport (4 files)"]
-  web["web (25 files)"]
+  orchestration["orchestration (15 files)"]
+  runtime["runtime (13 files)"]
+  state["state (11 files)"]
+  transport["transport (5 files)"]
+  web["web (26 files)"]
   governance --> contracts
   orchestration --> contracts
   orchestration --> state
@@ -47,13 +47,15 @@ flowchart LR
   web --> contracts
 ```
 
-- **Schema v17（15 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`messages`、`pending_updates`、`pending_user_queue`、`run_bots`、`runs`、`schedules`、`steered_receipts`、`task_meta`、`threads`、`topic_focus_leases`、`topics`、`worker_runtime_meta`
-- **工具注册表（16 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`read_project_file (read)`、`read_topic_memory (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_memory (write)`、`write_project_file (write)`
+- **Schema v18（16 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`memory_items`、`messages`、`pending_updates`、`pending_user_queue`、`run_bots`、`runs`、`schedules`、`steered_receipts`、`task_meta`、`threads`、`topic_focus_leases`、`topics`、`worker_runtime_meta`
+- **工具注册表（17 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
-- **HTTP 契约路由（24 条）**：
+- **HTTP 契约路由（29 条）**：
+  - `DELETE /api/v1/desk/memory/:memoryId (deskDeleteMemory)`
   - `DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)`
   - `GET /api/v1/desk (deskSnapshot)`
   - `GET /api/v1/desk/events (deskEvents)`
+  - `GET /api/v1/desk/memory (deskListMemory)`
   - `GET /api/v1/desk/projects/:topicId/checkpoints (deskListCheckpoints)`
   - `GET /api/v1/desk/projects/:topicId/explain (deskExplainFile)`
   - `GET /api/v1/desk/projects/:topicId/stage-loop (deskStageLoopView)`
@@ -61,11 +63,14 @@ flowchart LR
   - `GET /api/v1/desk/projects/:topicId/workspace/tree (deskWorkspaceTree)`
   - `GET /api/v1/desk/schedules (deskListSchedules)`
   - `GET /api/v1/desk/sessions/:threadId (deskSession)`
+  - `PATCH /api/v1/desk/memory/:memoryId (deskUpdateMemory)`
   - `PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)`
   - `PATCH /api/v1/desk/tasks/:taskId (deskUpdateTaskMeta)`
   - `PATCH /api/v1/desk/topics/:topicId (updateTopic)`
   - `POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)`
   - `POST /api/v1/desk/checkpoints/:checkpointId/rewind (deskRewindCheckpoint)`
+  - `POST /api/v1/desk/memory (deskCreateMemory)`
+  - `POST /api/v1/desk/memory/open-mirror (deskOpenMemoryMirror)`
   - `POST /api/v1/desk/projects/:topicId/workspace/open (deskWorkspaceOpen)`
   - `POST /api/v1/desk/schedules (deskCreateSchedule)`
   - `POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)`

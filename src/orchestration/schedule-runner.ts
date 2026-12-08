@@ -7,6 +7,7 @@ import type {
   ScheduleKind,
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
+import { listActiveExperienceIndexForPrompt, listActiveRulesForPrompt } from "../state/memory.js";
 import type { CommandDeskService } from "./command-desk.js";
 
 const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
@@ -85,14 +86,16 @@ export function buildScheduleDigestInput(
   store: CommandDeskStore,
   schedule: Schedule,
 ): string {
-  void db;
   return store.transaction(() => {
     const topic = store.getTopic(schedule.topicId);
     const workers = store.listWorkerSessions(schedule.topicId);
+    const rules = listActiveRulesForPrompt(db, schedule.topicId);
+    const experiences = listActiveExperienceIndexForPrompt(db, schedule.topicId, 8);
     return JSON.stringify({
       topicId: schedule.topicId,
       topicTitle: topic?.title ?? "",
-      memoryDoc: topic?.memoryDoc ?? "",
+      memoryRuleSummaries: [...rules.globalRules, ...rules.topicRules].map((r) => r.summary),
+      memoryExperienceSummaries: experiences.map((item) => item.summary),
       taskPrompt: schedule.taskPrompt,
       workerReceipts: workers.map((w) => ({
         id: w.id,

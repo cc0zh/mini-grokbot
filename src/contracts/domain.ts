@@ -24,8 +24,8 @@ export const MAX_BOT_ROLE_SUMMARY = 120;
 export const MAX_BOT_MEMORY_BYTES = 4096;
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
-export const botToolIdSchema = z.enum(["write_memory"]);
-export const DEFAULT_BOT_TOOLS = ["write_memory"] as const;
+export const botToolIdSchema = z.enum(["memory_upsert"]);
+export const DEFAULT_BOT_TOOLS = ["memory_upsert"] as const;
 export const sessionKindSchema = z.enum(["secretary", "standalone", "worker"]);
 export const workerStateSchema = z.enum([
   "idle",
@@ -51,16 +51,26 @@ export const capabilityPackIdSchema = z.enum([
   "project_fs",
   "project_exec",
 ]);
-export const secretaryToolIdSchema = z.enum([
+export const secretaryControlToolIdSchema = z.enum([
   "dispatch_worker",
   "stop_worker",
   "get_worker_receipt",
   "manage_schedule",
   "list_topics",
 ]);
+export const secretaryToolIdSchema = z.enum([
+  "dispatch_worker",
+  "stop_worker",
+  "get_worker_receipt",
+  "manage_schedule",
+  "list_topics",
+  "memory_search",
+  "memory_upsert",
+]);
 export const workerToolIdSchema = z.enum([
-  "write_memory",
-  "read_topic_memory",
+  "memory_search",
+  "memory_read",
+  "memory_upsert",
   "web_search",
   "web_fetch",
   "list_project_files",
@@ -78,6 +88,8 @@ export const workerReceiptStatusSchema = z.enum([
   "error",
   "interrupted",
 ]);
+export const SECRETARY_CONTROL_TOOL_IDS = secretaryControlToolIdSchema.options;
+export const SECRETARY_CONTROL_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_CONTROL_TOOL_IDS);
 export const SECRETARY_TOOL_IDS = secretaryToolIdSchema.options;
 export const SECRETARY_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_IDS);
 export const WORKER_TOOL_IDS = workerToolIdSchema.options;
@@ -285,6 +297,7 @@ export type AttentionItemStatus = z.infer<typeof attentionItemStatusSchema>;
 export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
 export type ScheduleStatus = z.infer<typeof scheduleStatusSchema>;
 export type CapabilityPackId = z.infer<typeof capabilityPackIdSchema>;
+export type SecretaryControlToolId = z.infer<typeof secretaryControlToolIdSchema>;
 export type SecretaryToolId = z.infer<typeof secretaryToolIdSchema>;
 export type WorkerToolId = z.infer<typeof workerToolIdSchema>;
 export type ToolId = SecretaryToolId | WorkerToolId;
@@ -296,8 +309,3 @@ export type StandaloneSession = z.infer<typeof standaloneSessionSchema>;
 export type SecretarySession = z.infer<typeof secretarySessionSchema>;
 export type AttentionItem = z.infer<typeof attentionItemSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;
-
-export interface ProjectMemoryPort {
-  read(projectId: string): string;
-  write(projectId: string, content: string): void;
-}

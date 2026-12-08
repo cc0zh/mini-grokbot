@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
+import { listActiveRulesForPrompt, listMemoryItems } from "../state/memory.js";
 import {
   clearPendingUpdates,
   deletePendingUpdate,
@@ -11,6 +12,7 @@ import {
   upsertPendingUpdate,
 } from "../state/runtime-state.js";
 import {
+  getStandaloneSessionRow,
   getThreadHandoffContext,
   listMessagesSinceHandoffBoundary,
   resolveLiveTargetSessionId,
@@ -23,6 +25,7 @@ import {
   type DeskSituationSnapshot,
   type DeskToolActivityEvent,
 } from "./desk-types.js";
+import { searchAgentMemoryOp, upsertAgentMemoryOp } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 
 export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituationSnapshot {
@@ -207,12 +210,37 @@ export async function executeSecretaryRunOp(
 
   try {
     const topics = ctx.desk.listTopics();
-    const { history, handoffSummary } = ctx.store.transaction(() => {
+    const { history, handoffSummary, hardRules } = ctx.store.transaction(() => {
       const msgs = listMessagesSinceHandoffBoundary(ctx.db, threadId).filter(
         (msg) => msg.id !== input.inputMessage.id,
       );
       const handoff = getThreadHandoffContext(ctx.db, threadId);
-      return { history: msgs, handoffSummary: handoff.handoffSummary };
+      const standalone =
+        threadId === "secretary" ? null : getStandaloneSessionRow(ctx.db, threadId);
+      const scopedTopicId = input.preferredTopicId ?? standalone?.topicId ?? null;
+      const rules = listActiveRulesForPrompt(ctx.db, scopedTopicId);
+      const activeTopicIds = new Set(
+        ctx.store
+          .listTopics()
+          .filter((topic) => !topic.archivedAt)
+          .map((topic) => topic.id),
+      );
+      const topicRules = scopedTopicId
+        ? rules.topicRules
+        : listMemoryItems(ctx.db, {
+            scope: "topic",
+            kind: "rule",
+            status: "active",
+            limit: 20,
+          }).filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
+      return {
+        history: msgs,
+        handoffSummary: handoff.handoffSummary,
+        hardRules: {
+          global: rules.globalRules,
+          topic: topicRules,
+        },
+      };
     }, "BEGIN");
     const situation = buildSituationSnapshotOp(ctx);
     const silentUpdates: DeskQueuedUpdate[] = [];
@@ -232,6 +260,7 @@ export async function executeSecretaryRunOp(
       threadId,
       sessionKind,
       handoffSummary,
+      hardRules,
       inputText: input.inputText,
       history,
       situation,
@@ -290,6 +319,17 @@ export async function executeSecretaryRunOp(
           });
         },
         listTopics: () => ctx.desk.listTopics(),
+        memorySearch: (args) =>
+          searchAgentMemoryOp(ctx, {
+            ...args,
+            actorRole: sessionKind,
+          }),
+        memoryUpsert: (args) =>
+          upsertAgentMemoryOp(ctx, {
+            ...args,
+            actorRole: sessionKind,
+            originMessageId: input.inputMessage.id,
+          }),
       },
     });
 

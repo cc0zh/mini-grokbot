@@ -123,9 +123,7 @@ try {
     await page.getByTestId("topic-settings-title-input").fill("重构后日常主题");
     await page.getByTestId("topic-settings-workspace-input").fill(workspaceDir);
     await page.getByTestId("topic-settings-stages-input").fill("调研, 初稿, 复核, 归档");
-    await page
-      .getByTestId("topic-settings-memory-input")
-      .fill("已更新记忆：\n- 保留项目阶段与路径配置");
+    await page.getByTestId("topic-settings-open-memory-btn").waitFor({ state: "visible" });
     await page.getByTestId("topic-settings-save-btn").click();
     await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
     await page.getByTestId("topic-item-topic-daily").getByText("重构后日常主题").waitFor();
@@ -148,10 +146,7 @@ try {
       await page.getByTestId("topic-settings-stages-input").inputValue(),
       "调研, 初稿, 复核, 归档",
     );
-    assert.equal(
-      await page.getByTestId("topic-settings-memory-input").inputValue(),
-      "已更新记忆：\n- 保留项目阶段与路径配置",
-    );
+    await page.getByTestId("topic-settings-open-memory-btn").waitFor({ state: "visible" });
     await snap(page, "01-topic-settings-and-badge.png");
 
     await page.getByTestId("topic-settings-archive-btn").click();

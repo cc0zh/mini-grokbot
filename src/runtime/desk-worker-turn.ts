@@ -94,11 +94,9 @@ export async function executeWorkerTurn({
   let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;
 
   const workerContext: ToolContext = {
-    readTopicMemory: (targetTopicId, query) =>
-      input.readTopicMemory(targetTopicId, query) as
-        | { ok: true; memoryDoc: string }
-        | { ok: false; code: string },
-    writeMemory: (content) => input.writeMemory(content),
+    memorySearch: (searchInput) => input.memorySearch(searchInput),
+    memoryRead: (readInput) => input.memoryRead(readInput),
+    memoryUpsert: (upsertInput) => input.memoryUpsert(upsertInput),
     webSearch: (query) => webProvider.webSearch(query),
     webFetch: (url) => webProvider.webFetch(url),
     listProjectFiles: () =>
@@ -159,8 +157,8 @@ export async function executeWorkerTurn({
       ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
       : [
           "这是秘书派发的后台任务，执行纪律：",
-          "1) 主题记忆已预装在 <topic-memory> 中，无需重复调用 read_topic_memory；若需联网查证，可并发调用 web_search/web_fetch，并在完成调研后输出简明结构化结论。",
-          "2) 若 web_search 不可用或返回失败，直接基于 <topic-memory> 与专业知识给出可执行结论。",
+          "1) 全局与本主题硬规矩已在 <hard-rules> 中置顶注入，必须严格遵守；本主题经验摘要索引在 <memory-index> 中，需要细节时按需调用 memory_read(id) 读取，或用 memory_search 检索（仅限 global 与当前主题）。",
+          "2) 若在任务中验证了可跨任务复用的关键经验或推翻旧结论，可调用 memory_upsert(summary, detail, supersedesId?) 沉淀（仅限当前主题，严禁修改主人硬规矩）；若需联网查证，可并发调用 web_search/web_fetch，并在完成调研后输出简明结构化结论；若联网不可用则基于已知记忆与专业知识给出可执行结论。",
           "3) 若遇明显歧义或互斥方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
         ].join("\n"),
   ].join("\n");
@@ -256,7 +254,8 @@ export async function executeWorkerTurn({
 
   const workerPrompt = buildWorkerUserPrompt({
     history: input.history,
-    topicMemoryDoc: input.topic.memoryDoc,
+    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+    ...(input.memoryIndex ? { memoryIndex: input.memoryIndex } : {}),
     ...(input.recentCheckpoints ? { recentCheckpoints: input.recentCheckpoints } : {}),
     currentTask: input.inputText,
     systemPrompt,

@@ -156,6 +156,7 @@ export function createDeskAgentRunner({
         history: input.history,
         situation: input.situation,
         ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
+        ...(input.hardRules ? { hardRules: input.hardRules } : {}),
         ...(input.silentUpdates ? { silentUpdates: input.silentUpdates } : {}),
         currentText: input.inputText,
         ...(input.isCallbackTurn ? { isCallbackTurn: true } : {}),

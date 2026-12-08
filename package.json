@@ -30,6 +30,7 @@
     "verify:p6": "node scripts/verify-p6-daily.mjs",
     "verify:p7": "node scripts/verify-p7-schedules.mjs",
     "verify:v2-ui": "node scripts/verify-v2-ui.mjs",
+    "verify:v2-memory-ui": "node scripts/verify-v2-memory-ui.mjs",
     "verify:live": "node scripts/verify-live.mjs",
     "dev:demo": "node scripts/dev-demo.mjs"
   },

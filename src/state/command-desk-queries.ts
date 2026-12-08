@@ -21,6 +21,7 @@ import {
   workerReceiptSchema,
   workerSessionSchema,
 } from "../contracts/index.js";
+import { migrateTopicMemoryDocIfNeeded } from "./memory.js";
 import { decodeText, encodeText } from "./storage-text.js";
 
 export type Row = Record<string, SQLOutputValue>;
@@ -44,7 +45,7 @@ export function createTopicRow(
     title: input.title,
     capabilityPackIds: [...(input.capabilityPackIds ?? V1_CAPABILITY_PACK_IDS)],
     autoDispatch: input.autoDispatch ?? false,
-    memoryDoc: input.memoryDoc ?? "",
+    memoryDoc: "",
     workspacePath: input.workspacePath ?? null,
     stages: [...(input.stages ?? [])],
     archivedAt: null,
@@ -65,6 +66,13 @@ export function createTopicRow(
     topic.createdAt,
     topic.updatedAt,
   );
+  if (input.memoryDoc?.trim()) {
+    migrateTopicMemoryDocIfNeeded(db, {
+      topicId: topic.id,
+      memoryDoc: input.memoryDoc,
+      createdAt: topic.createdAt,
+    });
+  }
   return topic;
 }
 

@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AttentionItem,
   CapabilityPackId,
+  DeskCreateMemoryBody,
   DeskCreateScheduleBody,
+  DeskOpenMemoryMirrorBody,
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
+  DeskUpdateMemoryBody,
+  MemoryItem,
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
 import { ApiError, createDeskApi } from "../desk-api.js";
@@ -25,6 +29,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   const [blockedHint, setBlockedHint] = useState("");
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [v2RefreshTick, setV2RefreshTick] = useState(0);
+  const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
+  const [memorySearchQuery, setMemorySearchQuery] = useState("");
+  const memorySearchRef = useRef("");
+  memorySearchRef.current = memorySearchQuery;
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
 
@@ -47,6 +55,18 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     return map;
   }, [desk?.topics]);
 
+  const refreshMemory = useCallback(
+    async (query = memorySearchRef.current) => {
+      const res = await api.listMemory({
+        status: "all",
+        ...(query.trim() ? { q: query.trim() } : {}),
+      });
+      setMemoryItems(res.items);
+      return res.items;
+    },
+    [api],
+  );
+
   const loadAll = useCallback(
     async (threadId = activeThreadRef.current) => {
       if (loadInFlightRef.current) {
@@ -54,11 +74,16 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         return loadInFlightRef.current;
       }
       const run = (async () => {
-        const [nextDesk, nextSession] = await Promise.all([
+        const [nextDesk, nextSession, nextMemory] = await Promise.all([
           api.getDeskSnapshot(),
           api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
+          api.listMemory({
+            status: "all",
+            ...(memorySearchRef.current.trim() ? { q: memorySearchRef.current.trim() } : {}),
+          }),
         ]);
         setDesk(nextDesk);
+        setMemoryItems(nextMemory.items);
         if (activeThreadRef.current === threadId) {
           setSession(nextSession);
           if (nextSession.session.id !== threadId) {
@@ -135,9 +160,18 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
                   reason === "checkpoint_updated" ||
                   reason === "worker_updated" ||
                   reason === "topic_updated" ||
-                  reason === "session_handoff"
+                  reason === "session_handoff" ||
+                  reason === "memory_updated"
                 ) {
                   setV2RefreshTick((prev) => prev + 1);
+                }
+                if (
+                  reason === "memory_updated" ||
+                  reason === "checkpoint_updated" ||
+                  reason === "topic_created" ||
+                  reason === "topic_updated"
+                ) {
+                  void refreshMemory().catch(() => {});
                 }
                 if (reason === "message_committed") {
                   if (threadId && threadId === activeThreadRef.current) {
@@ -200,7 +234,11 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         window.clearTimeout(highlightTimerRef.current);
       }
     };
-  }, [api, loadAll, scheduleDeskRefresh, scheduleSessionRefresh]);
+  }, [api, loadAll, refreshMemory, scheduleDeskRefresh, scheduleSessionRefresh]);
+
+  useEffect(() => {
+    void refreshMemory(memorySearchQuery).catch(() => {});
+  }, [memorySearchQuery, refreshMemory]);
 
   // Keep selectedTopicId synchronized with available topics
   useEffect(() => {
@@ -461,6 +499,43 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
+  const createMemoryItem = useCallback(
+    async (body: DeskCreateMemoryBody) => {
+      const created = await api.createMemory(body);
+      await refreshMemory();
+      return created;
+    },
+    [api, refreshMemory],
+  );
+
+  const updateMemoryItem = useCallback(
+    async (memoryId: string, body: DeskUpdateMemoryBody) => {
+      const updated = await api.updateMemory(memoryId, body);
+      await refreshMemory();
+      return updated;
+    },
+    [api, refreshMemory],
+  );
+
+  const pinMemoryAsRule = useCallback(
+    async (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
+    [updateMemoryItem],
+  );
+
+  const deleteMemoryItem = useCallback(
+    async (memoryId: string) => {
+      const res = await api.deleteMemory(memoryId);
+      await refreshMemory();
+      return res;
+    },
+    [api, refreshMemory],
+  );
+
+  const openMemoryMirror = useCallback(
+    (body: DeskOpenMemoryMirrorBody) => api.openMemoryMirror(body),
+    [api],
+  );
+
   return {
     api,
     desk,
@@ -477,6 +552,9 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     blockedHint,
     decisionNotes,
     v2RefreshTick,
+    memoryItems,
+    memorySearchQuery,
+    setMemorySearchQuery,
     highlightedMessageId,
     setDecisionNote: useCallback((attentionId: string, note: string) => {
       setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }));
@@ -496,5 +574,11 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     updateSchedule,
     deleteSchedule,
     runScheduleNow,
+    refreshMemory,
+    createMemoryItem,
+    updateMemoryItem,
+    pinMemoryAsRule,
+    deleteMemoryItem,
+    openMemoryMirror,
   };
 }

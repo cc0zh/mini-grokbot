@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import path from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { httpEndpoints } from "../contracts/index.js";
@@ -12,6 +13,7 @@ import {
   previewWorkspaceFile,
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
+import { registerMemoryRoutes } from "./memory-routes.js";
 import { registerScheduleRoutes } from "./schedule-routes.js";
 import { registerV2Routes } from "./v2-routes.js";
 
@@ -84,7 +86,10 @@ export function createService({
           }),
       },
     });
-    desk = new DeskCoordinator(db, deskRunner, env);
+    const globalMemoryDir =
+      env.DESK_GLOBAL_MEMORY_DIR?.trim() ||
+      (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "memory"));
+    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir);
   } catch (error) {
     db.close();
     throw error;
@@ -217,6 +222,7 @@ export function createService({
 
   registerScheduleRoutes(app, desk, canRoundTripJson);
   registerV2Routes(app, desk, canRoundTripJson, env);
+  registerMemoryRoutes(app, desk, canRoundTripJson, env);
 
   app.get(deskEvents.path, (c) => {
     const headers = deskEvents.request.headers.safeParse(c.req.header());

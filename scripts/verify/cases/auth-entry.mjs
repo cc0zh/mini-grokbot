@@ -28,7 +28,7 @@ export default async function verifyAuthEntry() {
           color: "teal",
           roleSummary: "Theme worker",
           instructions: "Handle private topic work.",
-          allowedTools: ["write_memory"],
+          allowedTools: ["memory_upsert"],
         });
         store.createTopic({
           id: "topic-auth",

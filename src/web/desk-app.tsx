@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  BookMarked,
   FolderOpen,
   Hand,
   LayoutGrid,
@@ -13,6 +14,7 @@ import { AttentionRail } from "./desk/AttentionRail.js";
 import { CommandPalette } from "./desk/CommandPalette.js";
 import { ComposerBar } from "./desk/ComposerBar.js";
 import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
+import { MemoryDrawer } from "./desk/MemoryDrawer.js";
 import { getWorkerStateDisplay } from "./desk/meta.js";
 import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
@@ -42,6 +44,7 @@ export function CommandDeskApp({
   const [sidebarCompact, setSidebarCompact] = useState(false);
   const [viewMode, setViewMode] = useState<"chat" | "stage-loop">("chat");
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
 
@@ -224,8 +227,43 @@ export function CommandDeskApp({
 
                 <button
                   type="button"
+                  data-testid="toggle-memory-drawer-btn"
+                  onClick={() => {
+                    setMemoryDrawerOpen((prev) => {
+                      const next = !prev;
+                      if (next) setWorkspaceOpen(false);
+                      return next;
+                    });
+                  }}
+                  className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    memoryDrawerOpen
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-secondary text-foreground hover:bg-secondary/80"
+                  }`}
+                >
+                  <BookMarked size={12} />
+                  <span>记忆</span>
+                  {store.memoryItems.filter((m) => m.kind === "rule" && m.status === "active")
+                    .length > 0 ? (
+                    <span className="tabular-nums rounded-full bg-background/25 px-1.5 text-[10px]">
+                      {
+                        store.memoryItems.filter((m) => m.kind === "rule" && m.status === "active")
+                          .length
+                      }
+                    </span>
+                  ) : null}
+                </button>
+
+                <button
+                  type="button"
                   data-testid="toggle-workspace-panel-btn"
-                  onClick={() => setWorkspaceOpen((prev) => !prev)}
+                  onClick={() => {
+                    setWorkspaceOpen((prev) => {
+                      const next = !prev;
+                      if (next) setMemoryDrawerOpen(false);
+                      return next;
+                    });
+                  }}
                   className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                     workspaceOpen
                       ? "bg-primary text-primary-foreground"
@@ -316,6 +354,7 @@ export function CommandDeskApp({
                   topicMap={store.topicMap}
                   openAttentionItems={openAttentionItems}
                   liveStreams={store.liveStreams}
+                  memoryItems={store.memoryItems}
                   busyActionId={store.busyActionId}
                   bannerError={store.bannerError}
                   blockedHint={store.blockedHint}
@@ -324,6 +363,9 @@ export function CommandDeskApp({
                   }
                   onSelectThread={(threadId) => void store.selectThread(threadId)}
                   onStopWorker={(workerId) => void store.stopWorker(workerId)}
+                  onPinMemory={(memoryId) => store.pinMemoryAsRule(memoryId)}
+                  onUpdateMemory={(memoryId, patch) => store.updateMemoryItem(memoryId, patch)}
+                  onDeleteMemory={(memoryId) => store.deleteMemoryItem(memoryId)}
                 />
 
                 <AttentionRail
@@ -355,6 +397,22 @@ export function CommandDeskApp({
               </>
             )}
           </main>
+
+          <MemoryDrawer
+            open={memoryDrawerOpen}
+            topics={topics}
+            currentTopicId={currentProjectId}
+            currentTopic={currentProject}
+            items={store.memoryItems}
+            searchQuery={store.memorySearchQuery}
+            onChangeSearchQuery={store.setMemorySearchQuery}
+            onCreate={store.createMemoryItem}
+            onUpdate={store.updateMemoryItem}
+            onPinAsRule={store.pinMemoryAsRule}
+            onDelete={store.deleteMemoryItem}
+            onOpenMirror={store.openMemoryMirror}
+            onClose={() => setMemoryDrawerOpen(false)}
+          />
 
           <WorkspaceSidebar
             key={currentProjectId || "no-project"}
@@ -403,6 +461,11 @@ export function CommandDeskApp({
           onClose={() => setEditingTopicId(null)}
           onSave={async (topicId, patch) => {
             await store.updateTopic(topicId, patch);
+          }}
+          onOpenMemoryDrawer={(topicId) => {
+            store.setSelectedTopicId(topicId);
+            setWorkspaceOpen(false);
+            setMemoryDrawerOpen(true);
           }}
         />
 

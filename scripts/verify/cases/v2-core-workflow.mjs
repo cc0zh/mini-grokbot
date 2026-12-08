@@ -419,7 +419,7 @@ console.log("normalized");
       service?.close();
     } finally {
       await new Promise((resolve) => upstream.close(resolve));
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
   }
 }

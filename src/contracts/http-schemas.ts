@@ -294,6 +294,7 @@ export const deskUpdateReasonSchema = z.enum([
   "schedule_updated",
   "checkpoint_updated",
   "session_handoff",
+  "memory_updated",
 ]);
 
 export const deskSseEvents = {

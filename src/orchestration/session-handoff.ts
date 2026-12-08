@@ -37,6 +37,10 @@ export function buildCompactHandoffSummary(
   messages: readonly Message[],
   prevSummary: string | null,
   reason?: string,
+  anchors?: {
+    openAttentions?: readonly string[];
+    activeWorkers?: readonly string[];
+  },
 ): string {
   const recentUsers = messages
     .filter((m) => m.author === "user" && !m.text.trim().startsWith("<desk-updates"))
@@ -46,8 +50,13 @@ export function buildCompactHandoffSummary(
     .filter((m) => m.author === "bot")
     .slice(-3)
     .map((m) => `- 最新进展：${m.text.replace(/\s+/g, " ").trim().slice(0, 160)}`);
+  const unresolvedLines = [
+    ...(anchors?.openAttentions ?? []).slice(0, 5).map((item) => `- 待拍板：${item}`),
+    ...(anchors?.activeWorkers ?? []).slice(0, 5).map((item) => `- 推进中：${item}`),
+  ];
   const lines = [
     reason ? `【交接原因】${reason}` : "【自动滚动交接摘要】",
+    ...(unresolvedLines.length > 0 ? ["【未决事项（优先跟进）】", ...unresolvedLines] : []),
     ...(prevSummary ? [`前序摘要：${prevSummary.slice(0, 220)}`] : []),
     ...recentUsers,
     ...recentBots,
@@ -83,10 +92,36 @@ export function rollSessionIfNeeded(
       };
     }
 
+    const scopedTopicId =
+      kind === "standalone" ? (getStandaloneSessionRow(db, threadId)?.topicId ?? null) : null;
+    const openAttentions = store
+      .listAttentionItems({ status: "open", ...(scopedTopicId ? { topicId: scopedTopicId } : {}) })
+      .map((item) => {
+        const summary =
+          typeof item.payload.summary === "string"
+            ? item.payload.summary
+            : typeof item.payload.question === "string"
+              ? item.payload.question
+              : item.type;
+        return `${item.type}: ${summary.replace(/\s+/g, " ").trim().slice(0, 90)}`;
+      });
+    const activeWorkers = store
+      .listWorkerSessions(scopedTopicId ?? undefined)
+      .filter(
+        (w) =>
+          w.workerState === "running" ||
+          w.workerState === "waiting_user" ||
+          w.workerState === "stalled",
+      )
+      .map(
+        (w) =>
+          `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
+      );
     const handoffSummary = buildCompactHandoffSummary(
       activeMessages,
       prev.handoffSummary,
       options.reason,
+      { openAttentions, activeWorkers },
     );
     const latestMsgId = activeMessages.at(-1)?.id ?? prev.boundaryMsgId;
 

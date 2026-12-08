@@ -24,12 +24,14 @@ export default async function verifyM5DigestLeaseEscalation() {
       topicId: topicA.id,
       name: "行程搭档",
     });
-    const memWrite = service.desk.store.writeTopicMemory(
-      topicA.id,
-      topicA.id,
-      "预算上限调整为 2 万人民币，优先住新宿附近",
-    );
-    assert.equal(memWrite.ok, true);
+    const memWrite = service.desk.createMemory({
+      scope: "topic",
+      topicId: topicA.id,
+      kind: "experience",
+      summary: "预算上限调整为 2 万人民币，优先住新宿附近",
+      detail: "预算上限调整为 2 万人民币，优先住新宿附近",
+    });
+    assert.equal(memWrite.status, 201);
     service.desk.desk.recordWorkerReceipt(
       workerA.id,
       { status: "done", summary: "已按新预算 2 万更新酒店备选" },

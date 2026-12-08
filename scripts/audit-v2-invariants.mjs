@@ -19,6 +19,7 @@ const ENCODED_COLUMNS = new Map([
   ["threads", new Set(["handoff_summary"])],
   ["task_meta", new Set(["origin_text"])],
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
+  ["memory_items", new Set(["summary", "detail"])],
 ]);
 
 const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");
@@ -95,7 +96,8 @@ function checkTransportRoundTrip(relPath, sf) {
   if (
     relPath !== "src/transport/service.ts" &&
     relPath !== "src/transport/schedule-routes.ts" &&
-    relPath !== "src/transport/v2-routes.ts"
+    relPath !== "src/transport/v2-routes.ts" &&
+    relPath !== "src/transport/memory-routes.ts"
   ) {
     return [];
   }

@@ -1,0 +1,200 @@
+import type {
+  DeskCreateMemoryBody,
+  DeskDeleteMemoryResponse,
+  DeskListMemoryResponse,
+  DeskOpenMemoryMirrorBody,
+  DeskUpdateMemoryBody,
+  MemoryItem,
+  MemoryKind,
+  MemoryScope,
+  MemoryStatus,
+} from "../contracts/index.js";
+import {
+  createOwnerMemoryItem,
+  deleteOwnerMemoryItem,
+  getMemoryItemById,
+  listMemoryItems,
+  readMemoryItemForActor,
+  searchMemoryItems,
+  updateOwnerMemoryItem,
+  upsertAgentMemoryItem,
+} from "../state/memory.js";
+import {
+  resolveMemoryMirrorPath,
+  syncGlobalMemoryMirrors,
+  syncTopicMemoryMirrors,
+} from "../state/memory-mirror.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+
+export function syncMirrorsForScope(
+  ctx: DeskRuntimeContext,
+  scope: MemoryScope,
+  topicId: string | null | undefined,
+): void {
+  if (scope === "global") {
+    syncGlobalMemoryMirrors(ctx.db, ctx.globalMemoryDir);
+    return;
+  }
+  if (!topicId) return;
+  const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
+  if (!topic) return;
+  syncTopicMemoryMirrors(ctx.db, topic.id, topic.title, topic.workspacePath);
+}
+
+export function syncAllMirrorsForTopicOp(ctx: DeskRuntimeContext, topicId: string): void {
+  syncMirrorsForScope(ctx, "topic", topicId);
+}
+
+export function searchAgentMemoryOp(
+  ctx: DeskRuntimeContext,
+  input: {
+    query: string;
+    scope?: "all" | "global" | "topic";
+    topicId?: string;
+    actorRole: "secretary" | "standalone" | "worker";
+    actorTopicId?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  },
+) {
+  return ctx.store.transaction(() => searchMemoryItems(ctx.db, input), "BEGIN");
+}
+
+export function readAgentMemoryOp(
+  ctx: DeskRuntimeContext,
+  input: { id: string; actorTopicId?: string },
+) {
+  return ctx.store.transaction(() => readMemoryItemForActor(ctx.db, input), "BEGIN");
+}
+
+export function resolveMemoryTargetTopicId(
+  ctx: DeskRuntimeContext,
+  memoryId: string,
+): string | undefined {
+  const item = ctx.store.transaction(() => getMemoryItemById(ctx.db, memoryId), "BEGIN");
+  if (item?.scope !== "topic") return undefined;
+  return item.topicId ?? undefined;
+}
+
+export function upsertAgentMemoryOp(
+  ctx: DeskRuntimeContext,
+  input: {
+    summary: string;
+    detail: string;
+    scope?: MemoryScope;
+    topicId?: string;
+    actorRole: "secretary" | "standalone" | "worker";
+    actorTopicId?: string;
+    originMessageId?: string | null;
+    supersedesId?: string;
+  },
+) {
+  const res = ctx.store.transaction(() => upsertAgentMemoryItem(ctx.db, input));
+  if (!res.ok) return res;
+  syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
+  ctx.emitUpdate("memory_updated", {
+    topicId: res.item.topicId,
+  });
+  return res;
+}
+
+export function listMemoryOp(
+  ctx: DeskRuntimeContext,
+  filter?: {
+    scope?: MemoryScope | "all";
+    topicId?: string;
+    kind?: MemoryKind | "all";
+    status?: MemoryStatus | "all";
+    q?: string;
+    limit?: number;
+  },
+): DeskListMemoryResponse {
+  const items = ctx.store.transaction(() => listMemoryItems(ctx.db, filter), "BEGIN");
+  return { items };
+}
+
+export function createMemoryOp(
+  ctx: DeskRuntimeContext,
+  body: DeskCreateMemoryBody,
+): { status: 201; data: MemoryItem } | { status: 404; code: "topic_not_found" } {
+  const res = ctx.store.transaction(() =>
+    createOwnerMemoryItem(ctx.db, {
+      scope: body.scope,
+      topicId: body.topicId ?? null,
+      kind: body.kind,
+      summary: body.summary,
+      detail: body.detail,
+      checkpointId: body.checkpointId ?? null,
+      originMessageId: body.originMessageId ?? null,
+    }),
+  );
+  if (!res.ok) return { status: 404, code: res.code };
+  syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
+  ctx.emitUpdate("memory_updated", { topicId: res.item.topicId });
+  return { status: 201, data: res.item };
+}
+
+export function updateMemoryOp(
+  ctx: DeskRuntimeContext,
+  memoryId: string,
+  patch: DeskUpdateMemoryBody,
+): { status: 200; data: MemoryItem } | { status: 404; code: "memory_not_found" } {
+  const updated = ctx.store.transaction(() =>
+    updateOwnerMemoryItem(ctx.db, memoryId, {
+      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+      ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
+      ...(patch.pinAsRule !== undefined ? { pinAsRule: patch.pinAsRule } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+    }),
+  );
+  if (!updated) return { status: 404, code: "memory_not_found" };
+  syncMirrorsForScope(ctx, updated.scope, updated.topicId);
+  ctx.emitUpdate("memory_updated", { topicId: updated.topicId });
+  return { status: 200, data: updated };
+}
+
+export function deleteMemoryOp(
+  ctx: DeskRuntimeContext,
+  memoryId: string,
+): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
+  const res = ctx.store.transaction(() => deleteOwnerMemoryItem(ctx.db, memoryId));
+  if (!res.ok) return { status: 404, code: res.code };
+  syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
+  ctx.emitUpdate("memory_updated", { topicId: res.item.topicId });
+  return {
+    status: 200,
+    data: {
+      deleted: true,
+      memoryId: res.item.id,
+      restoredIds: res.restoredIds,
+    },
+  };
+}
+
+export function openMemoryMirrorOp(
+  ctx: DeskRuntimeContext,
+  body: DeskOpenMemoryMirrorBody,
+):
+  | { status: 200; absPath: string }
+  | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
+  let workspacePath: string | null = null;
+  if (body.scope === "topic") {
+    const targetTopicId = body.topicId;
+    const topic = targetTopicId
+      ? ctx.store.transaction(() => ctx.store.getTopic(targetTopicId), "BEGIN")
+      : null;
+    if (!topic) return { status: 404, code: "topic_not_found" };
+    workspacePath = topic.workspacePath;
+    syncTopicMemoryMirrors(ctx.db, topic.id, topic.title, topic.workspacePath);
+  } else {
+    syncGlobalMemoryMirrors(ctx.db, ctx.globalMemoryDir);
+  }
+  const resolved = resolveMemoryMirrorPath({
+    scope: body.scope,
+    file: body.file,
+    globalMemoryDir: ctx.globalMemoryDir,
+    workspacePath,
+  });
+  if (!resolved.ok) return { status: 404, code: resolved.code };
+  return { status: 200, absPath: resolved.absPath };
+}

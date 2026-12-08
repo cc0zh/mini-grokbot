@@ -7,6 +7,10 @@ import {
   MAX_BOT_INSTRUCTIONS,
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
+  memoryKindSchema,
+  memoryScopeSchema,
+  memorySourceSchema,
+  memoryStatusSchema,
   runFailureSchema,
   runStatusSchema,
   scheduleKindSchema,
@@ -14,6 +18,8 @@ import {
   sessionKindSchema,
   workerStateSchema,
 } from "../contracts/index.js";
+import { migrateTopicMemoryDocIfNeeded } from "./memory.js";
+import { decodeText } from "./storage-text.js";
 
 const sqlEnum = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
 const colors = sqlEnum(botColorSchema.options);
@@ -25,8 +31,12 @@ const attentionItemTypes = sqlEnum(attentionItemTypeSchema.options);
 const attentionItemStatuses = sqlEnum(attentionItemStatusSchema.options);
 const scheduleKinds = sqlEnum(scheduleKindSchema.options);
 const scheduleStatuses = sqlEnum(scheduleStatusSchema.options);
+const memoryScopes = sqlEnum(memoryScopeSchema.options);
+const memoryKinds = sqlEnum(memoryKindSchema.options);
+const memorySources = sqlEnum(memorySourceSchema.options);
+const memoryStatuses = sqlEnum(memoryStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const threadsDefinition = `(
@@ -300,6 +310,40 @@ const schema = `
 
   CREATE INDEX IF NOT EXISTS checkpoints_by_topic_created
     ON checkpoints(topic_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS memory_items (
+    id TEXT PRIMARY KEY NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
+    topic_id TEXT REFERENCES topics(id),
+    kind TEXT NOT NULL CHECK (kind IN (${memoryKinds})),
+    summary TEXT NOT NULL CHECK (length(trim(summary)) > 0 AND instr(summary, char(0)) = 0),
+    detail TEXT NOT NULL CHECK (instr(detail, char(0)) = 0),
+    source TEXT NOT NULL CHECK (source IN (${memorySources})),
+    checkpoint_id TEXT REFERENCES checkpoints(id) ON DELETE SET NULL,
+    origin_message_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${memoryStatuses})),
+    superseded_by TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (
+      (scope = 'global' AND topic_id IS NULL)
+      OR (scope = 'topic' AND topic_id IS NOT NULL)
+    ),
+    CHECK (superseded_by IS NULL OR superseded_by <> id),
+    CHECK ((status = 'active' AND superseded_by IS NULL) OR status = 'superseded')
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS memory_items_by_scope_topic_status
+    ON memory_items(scope, topic_id, status, kind, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS memory_items_by_checkpoint
+    ON memory_items(checkpoint_id);
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+    memory_id UNINDEXED,
+    summary,
+    detail,
+    tokenize='trigram'
+  );
 `;
 
 export function openDatabase(path: string): DatabaseSync {
@@ -316,6 +360,7 @@ export function openDatabase(path: string): DatabaseSync {
       initialVersion !== 14 &&
       initialVersion !== 15 &&
       initialVersion !== 16 &&
+      initialVersion !== 17 &&
       initialVersion !== SCHEMA_VERSION
     ) {
       throw new Error(
@@ -337,6 +382,7 @@ export function openDatabase(path: string): DatabaseSync {
       version !== 14 &&
       version !== 15 &&
       version !== 16 &&
+      version !== 17 &&
       version !== SCHEMA_VERSION
     ) {
       throw new Error(
@@ -431,7 +477,24 @@ export function openDatabase(path: string): DatabaseSync {
     }
 
     db.exec(schema); // Also creates/recreates indexes and triggers if missing.
-    if (version >= 13 && version <= 16 && db.prepare("PRAGMA foreign_key_check").get()) {
+    if (version >= 13 && version <= 17) {
+      db.prepare("UPDATE bots SET allowed_tools = ? WHERE allowed_tools = ?").run(
+        defaultAllowedToolsJson,
+        '["write_memory"]',
+      );
+      const legacyTopics = db.prepare("SELECT id, memory_doc, created_at FROM topics").all();
+      for (const row of legacyTopics) {
+        const legacyDoc = String(decodeText(row.memory_doc ?? ""));
+        if (legacyDoc.trim().length > 0) {
+          migrateTopicMemoryDocIfNeeded(db, {
+            topicId: String(row.id),
+            memoryDoc: legacyDoc,
+            createdAt: String(row.created_at),
+          });
+        }
+      }
+    }
+    if (version >= 13 && version <= 17 && db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON;`);

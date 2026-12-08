@@ -76,6 +76,7 @@ const { buildSecretaryUserPrompt, SECRETARY_SYSTEM_PROMPT } = await import(
 );
 const { CommandDeskService } = await import("../dist/orchestration/command-desk.js");
 const runtimeState = await import("../dist/state/runtime-state.js");
+const memoryState = await import("../dist/state/memory.js");
 
 const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-p0-"));
 
@@ -221,6 +222,17 @@ try {
         migrated.prepare("SELECT archived_at FROM topics WHERE id = 't1'").get().archived_at,
         null,
       );
+      assert.equal(
+        migrated.prepare("SELECT allowed_tools FROM bots WHERE id = 'b1'").get().allowed_tools,
+        '["memory_upsert"]',
+      );
+      assert.equal(
+        Number(
+          migrated.prepare("SELECT count(*) AS cnt FROM memory_items WHERE topic_id = 't1'").get()
+            .cnt,
+        ),
+        1,
+      );
       assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       migrated.close();
@@ -258,13 +270,21 @@ try {
     } finally {
       migratedV14.close();
     }
-    return "v17 WAL + busy_timeout=5000, STRICT tables, FKs, unique secretary index, and v13/v14->v17 migrations verified";
+    return "v18 WAL + busy_timeout=5000, STRICT tables, FTS5, FKs, unique secretary index, and v13/v14->v18 migrations verified";
   });
 
   await runCheck(2, "秘书白名单铁律（静态注册 + tool-gate 100% 拦截）", async () => {
     assert.deepEqual(
       [...contracts.SECRETARY_TOOL_IDS],
-      ["dispatch_worker", "stop_worker", "get_worker_receipt", "manage_schedule", "list_topics"],
+      [
+        "dispatch_worker",
+        "stop_worker",
+        "get_worker_receipt",
+        "manage_schedule",
+        "list_topics",
+        "memory_search",
+        "memory_upsert",
+      ],
     );
 
     const boundSecretary = runtimeTools.bindSecretaryTools({
@@ -273,13 +293,22 @@ try {
       getWorkerReceipt: () => ({ receipt: null }),
       manageSchedule: () => ({ ok: true }),
       listTopics: () => [],
+      memorySearch: () => ({ ok: true, items: [] }),
+      memoryUpsert: () => ({ ok: true }),
     });
     assert.deepEqual(
       boundSecretary.map((t) => t.name),
       [...contracts.SECRETARY_TOOL_IDS],
     );
 
-    for (const forbidden of ["write_memory", "read_topic_memory", "web_search", "web_fetch"]) {
+    for (const forbidden of [
+      "memory_read",
+      "web_search",
+      "web_fetch",
+      "read_project_file",
+      "write_project_file",
+      "run_project_script",
+    ]) {
       assert.throws(
         () => runtimeTools.bindToolsForRole("secretary", [forbidden], {}),
         /Secretary cannot bind forbidden tool/,
@@ -301,10 +330,12 @@ try {
     }
 
     const forbiddenTools = [
+      ["memory_read", "read", { id: "mem-1" }],
       ["web_search", "read", { query: "test" }],
       ["web_fetch", "read", { url: "https://example.com" }],
-      ["write_memory", "write", { content: "x" }],
-      ["read_topic_memory", "read", { topicId: "t1" }],
+      ["read_project_file", "read", { path: "notes/a.md" }],
+      ["write_project_file", "write", { path: "notes/a.md", content: "x" }],
+      ["run_project_script", "write", { command: "echo hi" }],
       ["read_raw_tool_output", "read", { toolCallId: "raw-1" }],
     ];
     for (const [name, risk, args] of forbiddenTools) {
@@ -317,9 +348,9 @@ try {
     const wrappedForbidden = wrapToolsWithGate(
       [
         {
-          name: "write_memory",
-          label: "write_memory",
-          description: "write_memory",
+          name: "memory_read",
+          label: "memory_read",
+          description: "memory_read",
           parameters: {},
           async execute() {
             throw new Error("must not execute");
@@ -329,7 +360,7 @@ try {
       secGate,
       runtimeTools.toolRisk,
     );
-    const execRes = await wrappedForbidden[0].execute("tc-1", { content: "nope" });
+    const execRes = await wrappedForbidden[0].execute("tc-1", { id: "mem-1" });
     assert.equal(execRes.isError, true);
     assert.equal(execRes.details.code, "secretary_tool_forbidden");
 
@@ -394,14 +425,35 @@ try {
       });
 
       // Cross-topic memory reads/writes must be 100% denied
-      assert.deepEqual(store.readTopicMemory(topicB.id, topicA.id), {
-        ok: false,
-        code: "cross_topic_denied",
-      });
-      assert.deepEqual(store.writeTopicMemory(topicB.id, topicA.id, "污染"), {
-        ok: false,
-        code: "cross_topic_denied",
-      });
+      const topicAMem = memoryState.listMemoryItems(db, { scope: "topic", topicId: topicA.id })[0];
+      assert(topicAMem, "migrated topic A memory exists");
+      assert.deepEqual(
+        memoryState.searchMemoryItems(db, {
+          query: "",
+          actorRole: "worker",
+          actorTopicId: topicB.id,
+          topicId: topicA.id,
+        }),
+        { ok: false, code: "cross_topic_denied" },
+      );
+      assert.deepEqual(
+        memoryState.readMemoryItemForActor(db, {
+          id: topicAMem.id,
+          actorTopicId: topicB.id,
+        }),
+        { ok: false, code: "cross_topic_denied" },
+      );
+      assert.deepEqual(
+        memoryState.upsertAgentMemoryItem(db, {
+          summary: "污染",
+          detail: "污染",
+          scope: "topic",
+          topicId: topicA.id,
+          actorRole: "worker",
+          actorTopicId: topicB.id,
+        }),
+        { ok: false, code: "scope_forbidden" },
+      );
 
       // Runtime state tables persist queued user messages, steered receipts, pending updates, and meta
       const msgObj = {
@@ -458,15 +510,21 @@ try {
         gateB.evaluate("web_search", "read", { query: "q" }).code,
         "capability_not_mounted",
       );
-      // Cross-topic memory read from Topic B targeting Topic A
+      // Cross-topic memory search from Topic B targeting Topic A
       assert.equal(
-        gateB.evaluate("read_topic_memory", "read", { topicId: topicA.id }).code,
+        gateB.evaluate("memory_search", "read", { query: "机密", topicId: topicA.id }).code,
         "cross_topic_denied",
       );
-      // Same-topic memory read succeeds for Topic B
+      // Same-topic memory search succeeds for Topic B
       assert.equal(
-        gateB.evaluate("read_topic_memory", "read", { topicId: topicB.id }).allowed,
+        gateB.evaluate("memory_search", "read", { query: "背景", topicId: topicB.id }).allowed,
         true,
+      );
+      // Worker memory_upsert on global scope is forbidden
+      assert.equal(
+        gateB.evaluate("memory_upsert", "write", { summary: "x", detail: "y", scope: "global" })
+          .code,
+        "scope_forbidden",
       );
     } finally {
       db.close();

@@ -42,5 +42,14 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
   if (toolName === "update_task_progress" && typeof rec.stage === "string") {
     return rec.stage.trim().slice(0, 42) || null;
   }
+  if (toolName === "memory_search" && typeof rec.query === "string") {
+    return rec.query.trim().slice(0, 42) || null;
+  }
+  if (toolName === "memory_read" && typeof rec.id === "string") {
+    return rec.id.trim().slice(0, 42) || null;
+  }
+  if (toolName === "memory_upsert" && typeof rec.summary === "string") {
+    return rec.summary.trim().slice(0, 42) || null;
+  }
   return null;
 }
