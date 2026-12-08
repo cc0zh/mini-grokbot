@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
@@ -303,7 +304,7 @@ try {
     assert.equal(payload.decision.status, "pinned");
     assert(payload.dispatchedWorkerSessionId, "expected worker dispatch on 1-click decide");
 
-    const verifyDb = openDatabase(dbPath);
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const surfaceAfter = readTopicSurface(verifyDb, topicId);
       const updated = surfaceAfter.decisions.find((d) => d.id === "dec-open-1");
