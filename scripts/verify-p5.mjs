@@ -219,7 +219,7 @@ try {
       const rawTool = Array.isArray(lastMsg.content)
         ? lastMsg.content.map((p) => p.text ?? "").join("")
         : String(lastMsg.content);
-      if (rawTool.includes("memoryDoc")) {
+      if (rawTool.includes('"items"')) {
         await sseToolCalls(
           res,
           [
@@ -244,8 +244,8 @@ try {
       res,
       [
         {
-          name: "read_topic_memory",
-          arguments: { topicId: "topic-research" },
+          name: "memory_search",
+          arguments: { query: "" },
         },
       ],
       { delayMs: 350 },

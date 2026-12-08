@@ -1,16 +1,22 @@
 import {
   type CreateTopicBody,
+  type DeskCreateMemoryBody,
   type DeskCreateScheduleBody,
   type DeskCreateSessionBody,
   type DeskHandoffSessionBody,
+  type DeskOpenMemoryMirrorBody,
   type DeskResolveAttentionDecision,
   type DeskRunScheduleBody,
   type DeskSendMessageBody,
   type DeskSseEvent,
+  type DeskUpdateMemoryBody,
   type DeskUpdateScheduleBody,
   type DeskUpdateTaskMetaBody,
   deskSseEvents,
   httpEndpoints,
+  type MemoryKind,
+  type MemoryScope,
+  type MemoryStatus,
   type UpdateTopicBody,
 } from "../contracts/index.js";
 
@@ -54,6 +60,11 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskRewindCheckpoint,
     deskStageLoopView,
     deskUpdateTaskMeta,
+    deskListMemory,
+    deskCreateMemory,
+    deskUpdateMemory,
+    deskDeleteMemory,
+    deskOpenMemoryMirror,
     deskEvents,
   } = httpEndpoints;
 
@@ -348,6 +359,74 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskUpdateTaskMeta.json,
       );
       return deskUpdateTaskMeta.json[200].parse(data);
+    },
+
+    async listMemory(filter?: {
+      scope?: MemoryScope | "all";
+      topicId?: string;
+      kind?: MemoryKind | "all";
+      status?: MemoryStatus | "all";
+      q?: string;
+      limit?: number;
+    }) {
+      const params = new URLSearchParams();
+      if (filter?.scope) params.set("scope", filter.scope);
+      if (filter?.topicId) params.set("topicId", filter.topicId);
+      if (filter?.kind) params.set("kind", filter.kind);
+      if (filter?.status) params.set("status", filter.status);
+      if (filter?.q?.trim()) params.set("q", filter.q.trim());
+      if (filter?.limit !== undefined) params.set("limit", String(filter.limit));
+      const qs = params.toString();
+      const data = await call(
+        deskListMemory.method,
+        qs ? `${deskListMemory.path}?${qs}` : deskListMemory.path,
+        undefined,
+        deskListMemory.json,
+      );
+      return deskListMemory.json[200].parse(data);
+    },
+
+    async createMemory(body: DeskCreateMemoryBody) {
+      const validBody = deskCreateMemory.request.body.parse(body);
+      const data = await call(
+        deskCreateMemory.method,
+        deskCreateMemory.path,
+        validBody,
+        deskCreateMemory.json,
+      );
+      return deskCreateMemory.json[201].parse(data);
+    },
+
+    async updateMemory(memoryId: string, body: DeskUpdateMemoryBody) {
+      const validBody = deskUpdateMemory.request.body.parse(body);
+      const data = await call(
+        deskUpdateMemory.method,
+        deskUpdateMemory.path.replace(":memoryId", encodeURIComponent(memoryId)),
+        validBody,
+        deskUpdateMemory.json,
+      );
+      return deskUpdateMemory.json[200].parse(data);
+    },
+
+    async deleteMemory(memoryId: string) {
+      const data = await call(
+        deskDeleteMemory.method,
+        deskDeleteMemory.path.replace(":memoryId", encodeURIComponent(memoryId)),
+        undefined,
+        deskDeleteMemory.json,
+      );
+      return deskDeleteMemory.json[200].parse(data);
+    },
+
+    async openMemoryMirror(body: DeskOpenMemoryMirrorBody) {
+      const validBody = deskOpenMemoryMirror.request.body.parse(body);
+      const data = await call(
+        deskOpenMemoryMirror.method,
+        deskOpenMemoryMirror.path,
+        validBody,
+        deskOpenMemoryMirror.json,
+      );
+      return deskOpenMemoryMirror.json[200].parse(data);
     },
 
     async *subscribeDeskEvents(

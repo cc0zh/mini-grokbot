@@ -46,7 +46,7 @@ try {
       roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包完成调研与总结。",
       instructions:
         "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并回报结果，绝不跨 Topic 访问。",
-      allowedTools: ["write_memory"],
+      allowedTools: ["memory_upsert"],
     });
     const demoTopics = [
       {

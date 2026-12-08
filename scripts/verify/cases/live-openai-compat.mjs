@@ -94,18 +94,21 @@ export default async function verifyLiveOpenAiCompat() {
           });
           chunk({}, "tool_calls");
         }
-      } else if (toolNames.has("write_memory")) {
+      } else if (toolNames.has("memory_upsert")) {
         if (lastMsg?.role === "tool") {
           const raw = Array.isArray(lastMsg.content)
             ? lastMsg.content.map((p) => p.text ?? "").join("")
             : lastMsg.content;
-          assert.equal(JSON.parse(raw).accepted, true, "write_memory tool result must be accepted");
+          assert.equal(JSON.parse(raw).ok, true, "memory_upsert tool result must succeed");
           chunk({ content: "整理完成：已写入私有记忆 🚀。" });
           chunk({}, "stop");
         } else {
           sawWriteMemoryToolCall = true;
           const callId = `call_wrk_${randomUUID().slice(0, 8)}`;
-          const args = JSON.stringify({ content: memoryNote });
+          const args = JSON.stringify({
+            summary: "UTF-8 记忆 🚀",
+            detail: memoryNote,
+          });
           const split = args.indexOf("🚀");
           chunk({
             tool_calls: [
@@ -113,7 +116,7 @@ export default async function verifyLiveOpenAiCompat() {
                 index: 0,
                 id: callId,
                 type: "function",
-                function: { name: "write_memory", arguments: args.slice(0, split) },
+                function: { name: "memory_upsert", arguments: args.slice(0, split) },
               },
             ],
           });
@@ -214,7 +217,7 @@ export default async function verifyLiveOpenAiCompat() {
     assert.equal(workerSession.status, 200);
     assert(
       workerSession.body.messages.some((m) => m.text.includes("整理完成：已写入私有记忆 🚀。")),
-      "worker session must persist final bot reply after split UTF-8 write_memory call",
+      "worker session must persist final bot reply after split UTF-8 memory_upsert call",
     );
     assert.equal(sawWriteMemoryToolCall, true);
     assert.equal(
@@ -225,7 +228,7 @@ export default async function verifyLiveOpenAiCompat() {
     assert(maxTokensSeen >= 8_192, `live max_tokens should be >= 8192, got ${maxTokensSeen}`);
 
     console.log(
-      "live-openai-compat: split UTF-8 write_memory SSE tool call -> callback persisted update with max_tokens>=8192",
+      "live-openai-compat: split UTF-8 memory_upsert SSE tool call -> callback persisted update with max_tokens>=8192",
     );
   } finally {
     try {

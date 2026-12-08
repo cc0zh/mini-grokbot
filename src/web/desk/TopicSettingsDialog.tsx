@@ -18,6 +18,7 @@ function TopicSettingsForm({
   topic,
   onClose,
   onSave,
+  onOpenMemoryDrawer,
 }: {
   topic: DeskTopicView;
   onClose: () => void;
@@ -25,15 +26,14 @@ function TopicSettingsForm({
     topicId: string,
     patch: {
       title?: string;
-      memoryDoc?: string;
       workspacePath?: string | null;
       stages?: string[];
       archived?: boolean;
     },
   ) => Promise<void>;
+  onOpenMemoryDrawer?: (topicId: string) => void;
 }) {
   const [title, setTitle] = useState(topic.title);
-  const [memoryDoc, setMemoryDoc] = useState(topic.memoryDoc);
   const [workspacePath, setWorkspacePath] = useState(topic.workspacePath ?? "");
   const [stagesText, setStagesText] = useState(topic.stages.join(", "));
   const [saving, setSaving] = useState(false);
@@ -52,7 +52,6 @@ function TopicSettingsForm({
     try {
       await onSave(topic.id, {
         title: trimmedTitle,
-        memoryDoc,
         workspacePath: workspacePath.trim() || null,
         stages: parseStages(stagesText),
       });
@@ -172,22 +171,28 @@ function TopicSettingsForm({
             />
           </div>
 
-          <div>
-            <label
-              htmlFor="topic-settings-memory"
-              className="block text-caption font-medium text-muted-foreground"
-            >
-              项目背景资料
-            </label>
-            <textarea
-              id="topic-settings-memory"
-              data-testid="topic-settings-memory-input"
-              rows={6}
-              value={memoryDoc}
-              onChange={(e) => setMemoryDoc(e.target.value)}
-              placeholder="记录本主题的长期背景、偏好、边界与事实约束…"
-              className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm leading-relaxed text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-            />
+          <div className="rounded-xl border border-border bg-secondary/40 px-3 py-2.5 text-caption">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-medium text-foreground">项目记忆与硬规矩</div>
+                <div className="text-[11px] text-muted-foreground">
+                  已升级为双层结构化记忆库，支持硬规矩置顶与 FTS5 检索。
+                </div>
+              </div>
+              {onOpenMemoryDrawer ? (
+                <button
+                  type="button"
+                  data-testid="topic-settings-open-memory-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenMemoryDrawer(topic.id);
+                  }}
+                  className="apple-press shrink-0 rounded-lg bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground"
+                >
+                  打开记忆抽屉
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {error ? <p className="text-caption text-destructive">{error}</p> : null}
@@ -232,6 +237,7 @@ export function TopicSettingsDialog({
   topic,
   onClose,
   onSave,
+  onOpenMemoryDrawer,
 }: {
   topic: DeskTopicView | null;
   onClose: () => void;
@@ -239,17 +245,23 @@ export function TopicSettingsDialog({
     topicId: string,
     patch: {
       title?: string;
-      memoryDoc?: string;
       workspacePath?: string | null;
       stages?: string[];
       archived?: boolean;
     },
   ) => Promise<void>;
+  onOpenMemoryDrawer?: (topicId: string) => void;
 }) {
   return (
     <AnimatePresence>
       {topic ? (
-        <TopicSettingsForm key={topic.id} topic={topic} onClose={onClose} onSave={onSave} />
+        <TopicSettingsForm
+          key={topic.id}
+          topic={topic}
+          onClose={onClose}
+          onSave={onSave}
+          {...(onOpenMemoryDrawer ? { onOpenMemoryDrawer } : {})}
+        />
       ) : null}
     </AnimatePresence>
   );

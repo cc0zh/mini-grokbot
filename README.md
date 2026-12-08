@@ -44,8 +44,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 ## Persistence & Verification Gates
 
 <!-- GENERATED:README_FACTS:BEGIN -->
-- **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, **Schema v17**, 15 tables, no ORM).
-- **Architecture Surface**: 7 planes, 16 tools, 24 `/api/v1/desk/*` HTTP endpoints, 5 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
+- **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, **Schema v18**, 16 tables, no ORM).
+- **Architecture Surface**: 7 planes, 17 tools, 29 `/api/v1/desk/*` HTTP endpoints, 5 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
 - **Static & Architecture Gate (`pnpm check`)**: `pnpm run arch:check && pnpm run audit:v2 && pnpm run lint && pnpm run typecheck`
 <!-- GENERATED:README_FACTS:END -->
 

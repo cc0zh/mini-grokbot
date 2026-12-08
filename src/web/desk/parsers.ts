@@ -39,6 +39,7 @@ export function parseDeskUpdates(text: string): {
     topicId: string;
     topicTitle: string;
     workerSessionId: string;
+    checkpointId?: string;
     content: string;
   }>;
 } | null {
@@ -52,17 +53,20 @@ export function parseDeskUpdates(text: string): {
     topicId: string;
     topicTitle: string;
     workerSessionId: string;
+    checkpointId?: string;
     content: string;
   }> = [];
   for (const itemMatch of body.matchAll(/<update\s+([^>]*)>([\s\S]*?)<\/update>/g)) {
     const itemAttrs = itemMatch[1] ?? "";
     const itemBody = itemMatch[2] ?? "";
     const untrusted = /<untrusted-content\b[^>]*>([\s\S]*?)<\/untrusted-content>/.exec(itemBody);
+    const checkpointId = readXmlAttr(itemAttrs, "checkpointId");
     items.push({
       kind: readXmlAttr(itemAttrs, "kind"),
       topicId: readXmlAttr(itemAttrs, "topicId"),
       topicTitle: readXmlAttr(itemAttrs, "topicTitle"),
       workerSessionId: readXmlAttr(itemAttrs, "workerSessionId"),
+      ...(checkpointId ? { checkpointId } : {}),
       content: unescapePromptText((untrusted?.[1] ?? itemBody).trim()),
     });
   }

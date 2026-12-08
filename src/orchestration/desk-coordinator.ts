@@ -1,8 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   type CreateTopicBody,
+  type DeskCreateMemoryBody,
   type DeskCreateScheduleBody,
   type DeskCreateSessionBody,
+  type DeskOpenMemoryMirrorBody,
   type DeskResolveAttentionDecision,
   type DeskRuntimeInfo,
   type DeskSendMessageBody,
@@ -10,6 +12,7 @@ import {
   type DeskSnapshot,
   type DeskSseEventName,
   type DeskTopicView,
+  type DeskUpdateMemoryBody,
   type DeskUpdateReason,
   type DeskUpdateTaskMetaBody,
   type DeskWorkerSummary,
@@ -50,6 +53,14 @@ import {
 } from "./desk-types.js";
 import { runWorkerInBackgroundOp } from "./desk-worker-background.js";
 import { executeWorkerTurnOp } from "./desk-worker-turn.js";
+import {
+  createMemoryOp,
+  deleteMemoryOp,
+  listMemoryOp,
+  openMemoryMirrorOp,
+  syncAllMirrorsForTopicOp,
+  updateMemoryOp,
+} from "./memory-operations.js";
 import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
 import {
   createScheduleOp,
@@ -96,6 +107,7 @@ export class DeskCoordinator {
     private readonly db: DatabaseSync,
     private readonly runner: DeskAgentRunner,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
   ) {
     this.desk = new CommandDeskService(db);
     this.store = this.desk.store;
@@ -106,6 +118,7 @@ export class DeskCoordinator {
       runner: this.runner,
       events: this.events,
       env: this.env,
+      globalMemoryDir: this.globalMemoryDir,
       activeWorkers: this.activeWorkers,
       activeForeground: this.activeForeground,
       activeSteerHandlers: this.activeSteerHandlers,
@@ -390,6 +403,7 @@ export class DeskCoordinator {
       });
       return this.buildTopicView(topic);
     });
+    if (view.workspacePath) syncAllMirrorsForTopicOp(this.ctx, view.id);
     this.emitUpdate("topic_created", { topicId: view.id });
     return view;
   }
@@ -409,6 +423,7 @@ export class DeskCoordinator {
       return updated ? this.buildTopicView(updated) : null;
     });
     if (!view) return { status: 404, code: "topic_not_found" };
+    if (view.workspacePath) syncAllMirrorsForTopicOp(this.ctx, view.id);
     this.emitUpdate("topic_updated", { topicId: view.id });
     return { status: 200, data: view };
   }
@@ -471,6 +486,26 @@ export class DeskCoordinator {
 
   handBackWorker(workerId: string) {
     return handBackWorkerOp(this.ctx, workerId);
+  }
+
+  listMemory(filter?: Parameters<typeof listMemoryOp>[1]) {
+    return listMemoryOp(this.ctx, filter);
+  }
+
+  createMemory(body: DeskCreateMemoryBody) {
+    return createMemoryOp(this.ctx, body);
+  }
+
+  updateMemory(memoryId: string, patch: DeskUpdateMemoryBody) {
+    return updateMemoryOp(this.ctx, memoryId, patch);
+  }
+
+  deleteMemory(memoryId: string) {
+    return deleteMemoryOp(this.ctx, memoryId);
+  }
+
+  openMemoryMirror(body: DeskOpenMemoryMirrorBody) {
+    return openMemoryMirrorOp(this.ctx, body);
   }
 
   stopWorker(workerId: string) {

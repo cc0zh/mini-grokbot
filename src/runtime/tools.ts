@@ -1,7 +1,7 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
 import {
-  type MemoryWriteResult,
+  SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   SECRETARY_TOOL_SET,
   type SecretaryToolId,
@@ -15,6 +15,16 @@ import {
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 import { extractBrief } from "./desk-context.js";
+import {
+  MEMORY_TOOL_SCHEMAS,
+  type MemoryToolRuntimeContext,
+  memoryReadArgs,
+  memorySearchArgs,
+  memoryUpsertArgs,
+  runMemoryReadTool,
+  runMemorySearchTool,
+  runMemoryUpsertTool,
+} from "./memory-tools.js";
 import {
   listProjectFilesArgs,
   PROJECT_TOOL_SCHEMAS,
@@ -31,9 +41,7 @@ import {
 } from "./project-tools.js";
 import { normalizeRequestUserDecisionArgs } from "./tool-arg-normalizers.js";
 
-export interface ToolContext extends ProjectToolRuntimeContext {
-  writeMemory?(content: string): MemoryWriteResult;
-  readTopicMemory?(topicId: string, query?: string): unknown;
+export interface ToolContext extends ProjectToolRuntimeContext, MemoryToolRuntimeContext {
   webSearch?(query: string): Promise<unknown> | unknown;
   webFetch?(url: string): Promise<unknown> | unknown;
   requestUserDecision?(input: { question: string; options?: string[]; summary?: string }): {
@@ -51,7 +59,8 @@ export interface ToolContext extends ProjectToolRuntimeContext {
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
-export interface SecretaryToolContext {
+export interface SecretaryToolContext
+  extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert"> {
   beforeToolExecution?: (toolName: string) => Promise<void>;
   dispatchWorker(input: {
     topicId: string;
@@ -87,11 +96,6 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
   execute(context: AnyToolContext, args: unknown): ReturnType<AgentTool["execute"]>;
 };
 
-const memoryToolArgs = z.strictObject({ content: z.string() });
-const topicMemoryToolArgs = z.strictObject({
-  topicId: z.string().min(1),
-  query: z.string().min(1).optional(),
-});
 const webSearchToolArgs = z.strictObject({ query: z.string().min(1) });
 const webFetchToolArgs = z.strictObject({ url: z.string().min(1) });
 const requestUserDecisionArgs = z.strictObject({
@@ -279,53 +283,41 @@ const TOOL_REGISTRY = Object.freeze({
       };
     },
   } satisfies ToolDefinition),
-  write_memory: Object.freeze({
-    name: "write_memory",
-    label: "写入私有记忆",
+  memory_search: Object.freeze({
+    name: "memory_search",
+    label: "检索记忆摘要",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在检索记忆摘要",
+    description:
+      "按关键词检索记忆摘要索引（只返回 <=80 字一句话摘要与元信息，不吐出长正文；Worker 仅可查 global 与当前 Topic，秘书可跨 Topic 查）。",
+    parameters: MEMORY_TOOL_SCHEMAS.memorySearch,
+    prepareArguments: (args: unknown) => memorySearchArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runMemorySearchTool(context, args),
+  } satisfies ToolDefinition),
+  memory_read: Object.freeze({
+    name: "memory_read",
+    label: "读取记忆正文",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在读取记忆详情",
+    description:
+      "按记忆 ID 读取完整正文与来源锚点（仅限已挂载 topic_memory 能力包的 Worker 在 global 与当前 Topic 内使用；秘书禁止调用）。",
+    parameters: MEMORY_TOOL_SCHEMAS.memoryRead,
+    prepareArguments: (args: unknown) => memoryReadArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runMemoryReadTool(context, args),
+  } satisfies ToolDefinition),
+  memory_upsert: Object.freeze({
+    name: "memory_upsert",
+    label: "沉淀经验记忆",
     risk: "write",
     executionMode: "sequential",
-    progressPhrase: "正在更新私有记忆",
+    progressPhrase: "正在沉淀经验记忆",
     description:
-      "完整覆写当前 Bot 的持久化私有记忆（上限 4KB UTF-8），用于跨线程保留长期偏好与关键背景。",
-    parameters: z.toJSONSchema(memoryToolArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return memoryToolArgs.parse(args);
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("write_memory");
-      const { content } = memoryToolArgs.parse(args);
-      const result: MemoryWriteResult = context.writeMemory
-        ? context.writeMemory(content)
-        : { accepted: false, code: "inactive_run" };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: !result.accepted,
-      };
-    },
-  } satisfies ToolDefinition),
-  read_topic_memory: Object.freeze({
-    name: "read_topic_memory",
-    label: "读取主题记忆",
-    risk: "read",
-    progressPhrase: "正在读取主题背景资料",
-    description: "读取当前所属主题的隔离背景资料与长期记忆文档。",
-    parameters: z.toJSONSchema(topicMemoryToolArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return topicMemoryToolArgs.parse(args);
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("read_topic_memory");
-      const { topicId, query } = topicMemoryToolArgs.parse(args);
-      const result = context.readTopicMemory
-        ? context.readTopicMemory(topicId, query)
-        : { ok: false, code: "unavailable" };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: (result as { ok?: boolean }).ok === false,
-      };
-    },
+      "新增或推翻可跨任务复用的经验条目（固定写入 kind='experience'、source='agent_inferred'；Worker 强制锁死仅可写当前 Topic；严禁修改、覆盖或 supersedes 主人硬规矩）。",
+    parameters: MEMORY_TOOL_SCHEMAS.memoryUpsert,
+    prepareArguments: (args: unknown) => memoryUpsertArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runMemoryUpsertTool(context, args),
   } satisfies ToolDefinition),
   web_search: Object.freeze({
     name: "web_search",
@@ -529,7 +521,7 @@ export function bindToolsForRole(
     if (role === "secretary" && !SECRETARY_TOOL_SET.has(id)) {
       throw new Error(`Secretary cannot bind forbidden tool: ${id}`);
     }
-    if (role === "worker" && SECRETARY_TOOL_SET.has(id)) {
+    if (role === "worker" && SECRETARY_CONTROL_TOOL_SET.has(id)) {
       throw new Error(`Worker cannot bind secretary control tool: ${id}`);
     }
   }

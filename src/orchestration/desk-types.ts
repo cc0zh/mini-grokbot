@@ -4,6 +4,8 @@ import type {
   DeskBlockedToolAttempt,
   DeskSseEventName,
   DeskUpdateReason,
+  MemoryItem,
+  MemorySummaryItem,
   Message,
   SessionKind,
   TaskLifecycleMode,
@@ -28,7 +30,7 @@ export const DESK_SYSTEM_BOTS: readonly Bot[] = [
     color: "blue",
     roleSummary: "全局秘书：拆活、派发/叫停 Worker、读取结构化回执，绝不直接干活。",
     instructions:
-      "你是个人 AI 指挥台的唯一全局秘书。只能使用 dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics。严禁直接搜索或读网页。",
+      "你是个人 AI 指挥台的唯一全局秘书。只能使用 dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics、memory_search、memory_upsert。严禁直接搜索、读网页、调用 memory_read 或操作本地文件/脚本。",
     allowedTools: [],
   },
   {
@@ -38,7 +40,7 @@ export const DESK_SYSTEM_BOTS: readonly Bot[] = [
     roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包执行任务并回报结构化结论。",
     instructions:
       "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并产出结构化结论，绝不跨 Topic 访问。",
-    allowedTools: ["write_memory"],
+    allowedTools: ["memory_upsert"],
   },
 ];
 
@@ -87,6 +89,7 @@ export interface DeskQueuedUpdate {
   needsUserInput?: string | null;
   decisionOptions?: readonly string[];
   retryBudget?: number;
+  checkpointId?: string | null;
   originalTask?: string;
   timestamp: string;
 }
@@ -127,6 +130,20 @@ export interface SecretaryRunnerTools {
     taskPrompt?: string;
   }): unknown;
   listTopics(): TopicSummaryView[];
+  memorySearch?(input: {
+    query: string;
+    scope?: "all" | "global" | "topic";
+    topicId?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): unknown;
+  memoryUpsert?(input: {
+    summary: string;
+    detail: string;
+    scope?: "global" | "topic";
+    topicId?: string;
+    supersedesId?: string;
+  }): unknown;
 }
 
 export interface SecretaryTurnInput {
@@ -134,6 +151,7 @@ export interface SecretaryTurnInput {
   threadId: string;
   sessionKind?: SessionKind;
   handoffSummary?: string | null;
+  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   inputText: string;
   history: readonly Message[];
   situation: DeskSituationSnapshot;
@@ -168,6 +186,8 @@ export interface WorkerTurnInput {
   history: readonly Message[];
   signal: AbortSignal;
   isHumanTakeover: boolean;
+  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
+  memoryIndex?: readonly MemorySummaryItem[];
   recentCheckpoints?: ReadonlyArray<{
     id: string;
     stage: string | null;
@@ -181,12 +201,21 @@ export interface WorkerTurnInput {
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
-  readTopicMemory(targetTopicId: string, query?: string): unknown;
-  writeMemory(
-    content: string,
-  ):
-    | { accepted: true }
-    | { accepted: false; code: "inactive_run" | "memory_already_staged" | "memory_too_large" };
+  memorySearch(input: {
+    query: string;
+    scope?: "all" | "global" | "topic";
+    topicId?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): unknown;
+  memoryRead(input: { id: string }): unknown;
+  memoryUpsert(input: {
+    summary: string;
+    detail: string;
+    scope?: "global" | "topic";
+    topicId?: string;
+    supersedesId?: string;
+  }): unknown;
   escalateToSecretary?(input: {
     reason: string;
     targetTopicHint?: string;
@@ -242,6 +271,7 @@ export interface DeskRuntimeContext {
   readonly runner: DeskAgentRunner;
   readonly events: DeskEventBus;
   readonly env: NodeJS.ProcessEnv;
+  readonly globalMemoryDir: string | null;
   readonly activeWorkers: Map<string, { controller: AbortController; watchdog?: RunWatchdog }>;
   readonly activeForeground: Set<string>;
   readonly activeSteerHandlers: Map<string, (text: string) => boolean>;

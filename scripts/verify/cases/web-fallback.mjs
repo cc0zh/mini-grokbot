@@ -79,7 +79,7 @@ export default async function verifyWebFallback() {
     assert.equal(res.results[0]?.title, "SQLite STRICT Tables");
   }
 
-  // Case C: Both Exa MCP & Direct fetch fail -> clean <topic-memory> fallbackHint
+  // Case C: Both Exa MCP & Direct fetch fail -> clean <memory-index> / memory_upsert fallbackHint
   {
     const provider = createWebCapabilityProvider(
       { AI_MODE: "live" },
@@ -93,8 +93,8 @@ export default async function verifyWebFallback() {
     const res = await provider.webSearch("offline fallback");
     assert.equal(res.ok, false);
     assert.equal(res.code, "web_search_failed");
-    assert.equal(res.fallbackHint?.includes("<topic-memory>"), true);
-    assert.equal(res.fallbackHint?.includes("write_memory"), true);
+    assert.equal(res.fallbackHint?.includes("<memory-index>"), true);
+    assert.equal(res.fallbackHint?.includes("memory_upsert"), true);
   }
 
   // Case D: webFetch retries once on transient failure, and returns fallbackHint when exhausted
@@ -132,6 +132,6 @@ export default async function verifyWebFallback() {
     const failRes = await failProvider.webFetch("https://example.com/down");
     assert.equal(failRes.ok, false);
     assert.equal(failRes.code, "fetch_http_502");
-    assert.equal(failRes.fallbackHint?.includes("<topic-memory>"), true);
+    assert.equal(failRes.fallbackHint?.includes("<memory-index>"), true);
   }
 }

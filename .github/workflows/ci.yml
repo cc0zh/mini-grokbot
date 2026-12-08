@@ -54,6 +54,7 @@ jobs:
           node scripts/verify-p6-daily.mjs --screenshots "${{ runner.temp }}/p6"
           node scripts/verify-p7-schedules.mjs --screenshots "${{ runner.temp }}/p7"
           node scripts/verify-v2-ui.mjs --screenshots "${{ runner.temp }}/v2-ui"
+          node scripts/verify-v2-memory-ui.mjs --screenshots "${{ runner.temp }}/v2-memory-ui"
 
   diff-policy-audit:
     name: diff-policy-audit

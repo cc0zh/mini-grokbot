@@ -81,6 +81,7 @@ if (!buildAndStaticOk) {
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
+const { searchMemoryItems } = await import("../dist/state/memory.js");
 const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 const { createTopicCapabilityRegistry } = await import("../dist/governance/capabilities.js");
 const { createToolGate } = await import("../dist/governance/tool-gate.js");
@@ -181,8 +182,8 @@ try {
     // Worker turns
     if (lastMsg?.role === "tool") {
       const justReadMemory = Array.isArray(lastMsg.content)
-        ? lastMsg.content.some((p) => (p.text ?? "").includes("memoryDoc"))
-        : String(lastMsg.content).includes("memoryDoc");
+        ? lastMsg.content.some((p) => (p.text ?? "").includes('"items"'))
+        : String(lastMsg.content).includes('"items"');
       if (justReadMemory) {
         wroteInitialDesign = true;
         await sseToolCalls(res, [
@@ -225,8 +226,8 @@ try {
 
     await sseToolCalls(res, [
       {
-        name: "read_topic_memory",
-        arguments: { topicId: "topic-interview" },
+        name: "memory_search",
+        arguments: { query: "" },
       },
     ]);
   });
@@ -355,10 +356,18 @@ try {
     const db = openDatabase(dbPath);
     try {
       const store = new CommandDeskStore(db);
-      assert.deepEqual(store.readTopicMemory("topic-research", "topic-interview"), {
-        ok: false,
-        code: "cross_topic_denied",
-      });
+      assert.deepEqual(
+        searchMemoryItems(db, {
+          query: "",
+          actorRole: "worker",
+          actorTopicId: "topic-research",
+          topicId: "topic-interview",
+        }),
+        {
+          ok: false,
+          code: "cross_topic_denied",
+        },
+      );
 
       const registry = createTopicCapabilityRegistry((id) => store.getTopicCapabilityPackIds(id));
       const researchGate = createToolGate({

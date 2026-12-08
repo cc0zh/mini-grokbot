@@ -16,6 +16,7 @@ import type {
   DeskSessionSnapshot,
   DeskTopicView,
   DeskWorkerSummary,
+  MemoryItem,
 } from "../../contracts/index.js";
 import { getWorkerStateDisplay, type LiveThreadStream, timeFormatter } from "./meta.js";
 import { projectTimelineEntries } from "./projection.js";
@@ -29,12 +30,16 @@ export function TimelineView({
   topicMap,
   openAttentionItems,
   liveStreams,
+  memoryItems = [],
   busyActionId,
   bannerError,
   blockedHint,
   onResolveAttention,
   onSelectThread,
   onStopWorker,
+  onPinMemory,
+  onUpdateMemory,
+  onDeleteMemory,
 }: {
   isSecretaryView: boolean;
   isDispatcherView?: boolean;
@@ -44,6 +49,7 @@ export function TimelineView({
   topicMap: Map<string, DeskTopicView>;
   openAttentionItems: AttentionItem[];
   liveStreams: Record<string, LiveThreadStream>;
+  memoryItems?: readonly MemoryItem[];
   busyActionId: string | null;
   bannerError: string;
   blockedHint: string;
@@ -53,10 +59,19 @@ export function TimelineView({
   ) => void;
   onSelectThread: (threadId: string) => void;
   onStopWorker: (workerId: string) => void;
+  onPinMemory?: (memoryId: string) => Promise<unknown>;
+  onUpdateMemory?: (
+    memoryId: string,
+    body: { summary?: string; detail?: string },
+  ) => Promise<unknown>;
+  onDeleteMemory?: (memoryId: string) => Promise<unknown>;
 }) {
   const endRef = useRef<HTMLDivElement>(null);
   const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
   const [expandedUpdates, setExpandedUpdates] = useState<Record<string, boolean>>({});
+  const [editingMemId, setEditingMemId] = useState<string | null>(null);
+  const [editMemSummary, setEditMemSummary] = useState("");
+  const [editMemDetail, setEditMemDetail] = useState("");
 
   const messages = session?.messages ?? [];
   const activeThreadId = session?.session.id ?? "secretary";
@@ -291,6 +306,127 @@ export function TimelineView({
                             ))}
                           </div>
                         ) : null}
+
+                        {(() => {
+                          const checkpointIds = new Set(
+                            updates.items
+                              .map((item) => item.checkpointId)
+                              .filter((id): id is string => Boolean(id)),
+                          );
+                          const learned =
+                            checkpointIds.size > 0
+                              ? memoryItems.filter((mem) =>
+                                  Boolean(mem.checkpointId && checkpointIds.has(mem.checkpointId)),
+                                )
+                              : [];
+                          if (learned.length === 0) return null;
+                          return (
+                            <div
+                              data-testid={`timeline-learned-memories-${updatesMsg.id}`}
+                              className="mt-1.5 space-y-1.5 rounded-lg border border-border/60 bg-background/70 px-2.5 py-2 text-[11px]"
+                            >
+                              <div className="font-medium text-muted-foreground">本轮记下了：</div>
+                              {learned.map((mem) => (
+                                <div
+                                  key={mem.id}
+                                  data-testid={`learned-memory-${mem.id}`}
+                                  className="flex flex-wrap items-center justify-between gap-2"
+                                >
+                                  {editingMemId === mem.id ? (
+                                    <div className="flex w-full flex-col gap-1">
+                                      <input
+                                        type="text"
+                                        maxLength={80}
+                                        data-testid={`learned-edit-summary-${mem.id}`}
+                                        value={editMemSummary}
+                                        onChange={(e) => setEditMemSummary(e.target.value)}
+                                        className="rounded border border-input bg-background px-2 py-1 text-[11px] text-foreground"
+                                      />
+                                      <input
+                                        type="text"
+                                        data-testid={`learned-edit-detail-${mem.id}`}
+                                        value={editMemDetail}
+                                        onChange={(e) => setEditMemDetail(e.target.value)}
+                                        className="rounded border border-input bg-background px-2 py-1 text-[11px] text-muted-foreground"
+                                      />
+                                      <div className="flex justify-end gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingMemId(null)}
+                                          className="rounded px-2 py-0.5 text-muted-foreground hover:bg-secondary"
+                                        >
+                                          取消
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`learned-edit-save-${mem.id}`}
+                                          onClick={() => {
+                                            const summary = editMemSummary.trim();
+                                            if (!summary || !onUpdateMemory) return;
+                                            void onUpdateMemory(mem.id, {
+                                              summary,
+                                              detail: editMemDetail.trim() || summary,
+                                            }).then(() => setEditingMemId(null));
+                                          }}
+                                          className="rounded bg-primary px-2 py-0.5 text-primary-foreground"
+                                        >
+                                          保存
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <span className="min-w-0 flex-1 text-foreground">
+                                        {mem.summary}
+                                        {mem.kind === "rule" ? (
+                                          <span className="ml-1.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">
+                                            已钉选硬规矩
+                                          </span>
+                                        ) : null}
+                                      </span>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        {mem.kind !== "rule" && onPinMemory ? (
+                                          <button
+                                            type="button"
+                                            data-testid={`pin-memory-btn-${mem.id}`}
+                                            onClick={() => void onPinMemory(mem.id)}
+                                            className="rounded px-1.5 py-0.5 text-primary hover:bg-primary/10"
+                                          >
+                                            钉选为硬规矩
+                                          </button>
+                                        ) : null}
+                                        {onUpdateMemory ? (
+                                          <button
+                                            type="button"
+                                            data-testid={`edit-memory-btn-${mem.id}`}
+                                            onClick={() => {
+                                              setEditingMemId(mem.id);
+                                              setEditMemSummary(mem.summary);
+                                              setEditMemDetail(mem.detail);
+                                            }}
+                                            className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                                          >
+                                            修改
+                                          </button>
+                                        ) : null}
+                                        {onDeleteMemory ? (
+                                          <button
+                                            type="button"
+                                            data-testid={`delete-memory-btn-${mem.id}`}
+                                            onClick={() => void onDeleteMemory(mem.id)}
+                                            className="rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
+                                          >
+                                            撤回
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
                       </div>
                     ) : null}
                   </div>

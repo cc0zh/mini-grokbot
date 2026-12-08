@@ -122,11 +122,15 @@ export default async function verifyScheduleRunner() {
     assert.equal(run2.json.changed, false);
     assert.equal(run2.json.attentionCreated, false);
 
-    // Mutate topic memoryDoc -> digest changes -> next run creates 1 attention item
-    const patchTopic = await api(service.app, "PATCH", `/api/v1/desk/topics/${topicId}`, {
-      memoryDoc: "更新后的记忆 v2（触发巡检变化提醒）",
+    // Add topic memory item -> digest changes -> next run creates 1 attention item
+    const addMemory = await api(service.app, "POST", "/api/v1/desk/memory", {
+      scope: "topic",
+      topicId,
+      kind: "experience",
+      summary: "更新后的记忆 v2（触发巡检变化提醒）",
+      detail: "更新后的记忆 v2（触发巡检变化提醒）",
     });
-    assert.equal(patchTopic.status, 200);
+    assert.equal(addMemory.status, 201);
 
     const run3 = await api(service.app, "POST", `/api/v1/desk/schedules/${recId}/run`, {});
     assert.equal(run3.status, 200);

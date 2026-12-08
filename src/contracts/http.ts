@@ -33,6 +33,15 @@ import {
   taskMetaSchema,
   updateTopicBodySchema,
 } from "./http-schemas.js";
+import {
+  deskCreateMemoryBodySchema,
+  deskDeleteMemoryResponseSchema,
+  deskListMemoryResponseSchema,
+  deskOpenMemoryMirrorBodySchema,
+  deskOpenMemoryMirrorResponseSchema,
+  deskUpdateMemoryBodySchema,
+  memoryItemSchema,
+} from "./memory-schemas.js";
 
 const id = contractId;
 
@@ -220,6 +229,64 @@ export const httpEndpoints = {
       200: taskMetaSchema,
       ...mutationErrors,
       404: apiError("task_not_found"),
+    },
+  },
+  deskListMemory: {
+    method: "GET",
+    path: "/api/v1/desk/memory",
+    request: { headers: privateHeaders, params: null, body: null },
+    json: { 200: deskListMemoryResponseSchema, ...commonErrors },
+  },
+  deskCreateMemory: {
+    method: "POST",
+    path: "/api/v1/desk/memory",
+    request: { headers: privateHeaders, params: null, body: deskCreateMemoryBodySchema },
+    json: {
+      201: memoryItemSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskUpdateMemory: {
+    method: "PATCH",
+    path: "/api/v1/desk/memory/:memoryId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ memoryId: id }),
+      body: deskUpdateMemoryBodySchema,
+    },
+    json: {
+      200: memoryItemSchema,
+      ...mutationErrors,
+      404: apiError("memory_not_found"),
+    },
+  },
+  deskDeleteMemory: {
+    method: "DELETE",
+    path: "/api/v1/desk/memory/:memoryId",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ memoryId: id }),
+      body: null,
+    },
+    json: {
+      200: deskDeleteMemoryResponseSchema,
+      ...commonErrors,
+      404: apiError("memory_not_found"),
+    },
+  },
+  deskOpenMemoryMirror: {
+    method: "POST",
+    path: "/api/v1/desk/memory/open-mirror",
+    request: {
+      headers: privateHeaders,
+      params: null,
+      body: deskOpenMemoryMirrorBodySchema,
+    },
+    json: {
+      200: deskOpenMemoryMirrorResponseSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
     },
   },
   deskSendMessage: {

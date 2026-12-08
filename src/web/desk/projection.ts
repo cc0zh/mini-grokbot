@@ -19,6 +19,7 @@ export interface ParsedUpdates {
     topicId: string;
     topicTitle: string;
     workerSessionId: string;
+    checkpointId?: string;
     content: string;
   }>;
 }

@@ -158,6 +158,7 @@ export async function runWorkerInBackgroundOp(
       return;
     }
     watchdog.dispose();
+    let completedCheckpointId: string | null = null;
     if (outcome.receipt.status === "done") {
       const cpResult = recordTaskCompletionCheckpoint(ctx, {
         worker: outcome.updatedWorker,
@@ -166,11 +167,13 @@ export async function runWorkerInBackgroundOp(
         receipt: outcome.receipt,
         task,
         replyText: outcome.replyText,
+        memoryIds: outcome.createdMemoryIds,
       });
       if (cpResult.guardedRunning) {
         ctx.store.transaction(() => ctx.store.updateWorkerState(workerSessionId, "running"));
         return;
       }
+      completedCheckpointId = cpResult.checkpoint?.id ?? null;
     }
 
     const recorded = ctx.desk.recordWorkerReceipt(workerSessionId, outcome.receipt, {
@@ -226,6 +229,7 @@ export async function runWorkerInBackgroundOp(
       needsUserInput: outcome.receipt.needs_user_input ?? null,
       ...(outcome.decisionOptions ? { decisionOptions: outcome.decisionOptions } : {}),
       retryBudget,
+      ...(completedCheckpointId ? { checkpointId: completedCheckpointId } : {}),
       originalTask: task,
       timestamp: new Date().toISOString(),
     });

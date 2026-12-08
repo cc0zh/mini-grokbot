@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { type BotId, SECRETARY_TOOL_SET, type SessionKind } from "../contracts/index.js";
+import {
+  type BotId,
+  SECRETARY_CONTROL_TOOL_SET,
+  SECRETARY_TOOL_SET,
+  type SessionKind,
+} from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
 
 export type ToolRisk = "read" | "control" | "write";
@@ -10,13 +15,15 @@ export type ToolGateDenialCode =
   | "secretary_tool_forbidden"
   | "worker_control_tool_forbidden"
   | "capability_not_mounted"
-  | "cross_topic_denied";
+  | "cross_topic_denied"
+  | "scope_forbidden";
 
 const TOOL_GATE_DENIAL_CODE_SET = new Set<string>([
   "secretary_tool_forbidden",
   "worker_control_tool_forbidden",
   "capability_not_mounted",
   "cross_topic_denied",
+  "scope_forbidden",
 ]);
 
 export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode | null {
@@ -124,8 +131,17 @@ export function createToolGate(context: ToolGateContext): ToolGate {
           return deny(toolName, risk, "secretary_tool_forbidden", idempotencyKey);
         }
       } else {
-        if (SECRETARY_TOOL_SET.has(toolName)) {
+        if (SECRETARY_CONTROL_TOOL_SET.has(toolName)) {
           return deny(toolName, risk, "worker_control_tool_forbidden", idempotencyKey);
+        }
+        if (toolName === "memory_upsert" && args && typeof args === "object") {
+          const rec = args as Record<string, unknown>;
+          if (rec.scope === "global") {
+            return deny(toolName, risk, "scope_forbidden", idempotencyKey);
+          }
+          if (typeof rec.topicId === "string" && rec.topicId !== context.topicId) {
+            return deny(toolName, risk, "scope_forbidden", idempotencyKey);
+          }
         }
         if (context.capabilityRegistry) {
           const requiredPack = context.capabilityRegistry.requiredPackForTool(toolName);

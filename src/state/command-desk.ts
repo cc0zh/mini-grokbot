@@ -94,32 +94,6 @@ export class CommandDeskStore {
     return topic ? topic.capabilityPackIds : [];
   }
 
-  readTopicMemory(
-    actorTopicId: string,
-    targetTopicId: string,
-  ):
-    | { ok: true; memoryDoc: string }
-    | { ok: false; code: "cross_topic_denied" | "topic_not_found" } {
-    if (actorTopicId !== targetTopicId) return { ok: false, code: "cross_topic_denied" };
-    const topic = this.getTopic(targetTopicId);
-    if (!topic) return { ok: false, code: "topic_not_found" };
-    return { ok: true, memoryDoc: topic.memoryDoc };
-  }
-
-  writeTopicMemory(
-    actorTopicId: string,
-    targetTopicId: string,
-    content: string,
-  ): { ok: true; topic: Topic } | { ok: false; code: "cross_topic_denied" | "topic_not_found" } {
-    if (actorTopicId !== targetTopicId) return { ok: false, code: "cross_topic_denied" };
-    const ts = nowIso();
-    const updated = this.db
-      .prepare("UPDATE topics SET memory_doc = ?, updated_at = ? WHERE id = ? RETURNING *")
-      .get(encodeText(content), ts, targetTopicId);
-    if (!updated) return { ok: false, code: "topic_not_found" };
-    return { ok: true, topic: topicFromRow(updated) };
-  }
-
   ensureSecretarySession(name = "秘书控制台"): SecretarySession {
     const existing = this.getSecretarySession();
     if (existing) return existing;

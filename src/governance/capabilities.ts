@@ -12,8 +12,8 @@ export const V1_CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPa
     topic_memory: Object.freeze({
       id: "topic_memory",
       description:
-        "Read and write the active topic's isolated memory document and private bot memory.",
-      tools: Object.freeze(["read_topic_memory", "write_memory"] as const),
+        "Search summaries, read full topic/global experiences, and record active topic experiences.",
+      tools: Object.freeze(["memory_search", "memory_read", "memory_upsert"] as const),
       topicScoped: true,
     }),
     web_search_fetch: Object.freeze({
@@ -43,8 +43,9 @@ export const V1_CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPa
 
 export const TOOL_CAPABILITY_PACK: Readonly<Partial<Record<WorkerToolId, CapabilityPackId>>> =
   Object.freeze({
-    read_topic_memory: "topic_memory",
-    write_memory: "topic_memory",
+    memory_search: "topic_memory",
+    memory_read: "topic_memory",
+    memory_upsert: "topic_memory",
     web_search: "web_search_fetch",
     web_fetch: "web_search_fetch",
     list_project_files: "project_fs",

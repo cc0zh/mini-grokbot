@@ -10,7 +10,7 @@ import {
   resolveSafeWorkspacePath,
 } from "../state/workspace-fs.js";
 
-function openInOsApp(absPath: string): void {
+export function openInOsApp(absPath: string): void {
   if (process.platform === "win32") {
     const child = spawn("cmd", ["/c", "start", "", absPath], {
       detached: true,

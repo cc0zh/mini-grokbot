@@ -12,6 +12,11 @@ import {
   createCheckpointFromDiff,
   listRecentCheckpointSummariesForRelay,
 } from "../state/checkpoints.js";
+import {
+  bindMemoriesToCheckpoint,
+  listActiveExperienceIndexForPrompt,
+  listActiveRulesForPrompt,
+} from "../state/memory.js";
 import { adjustTaskActiveExecCount, getTaskMeta, updateTaskMeta } from "../state/task-meta.js";
 import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
 import {
@@ -19,6 +24,15 @@ import {
   type DeskRuntimeContext,
   type DeskToolActivityEvent,
 } from "./desk-types.js";
+import {
+  readAgentMemoryOp,
+  resolveMemoryTargetTopicId,
+  searchAgentMemoryOp,
+  syncMirrorsForScope,
+  upsertAgentMemoryOp,
+} from "./memory-operations.js";
+
+const MAX_WORKER_UPSERTS_PER_RUN = 2;
 
 export interface WorkerTurnOutcome {
   assistantMessage: BotMessage | null;
@@ -27,6 +41,7 @@ export interface WorkerTurnOutcome {
   replyText: string;
   blockedToolAttempts: DeskBlockedToolAttempt[];
   decisionOptions?: string[];
+  createdMemoryIds: string[];
 }
 
 export function recordTaskCompletionCheckpoint(
@@ -39,6 +54,7 @@ export function recordTaskCompletionCheckpoint(
     task: string;
     replyText: string;
     kind?: CheckpointKind;
+    memoryIds?: readonly string[];
   },
 ): { guardedRunning: boolean; checkpoint: Checkpoint | null } {
   const meta = ctx.store.transaction(() => getTaskMeta(ctx.db, input.worker.id), "BEGIN");
@@ -64,12 +80,23 @@ export function recordTaskCompletionCheckpoint(
         messages,
       },
     });
+    if (input.memoryIds && input.memoryIds.length > 0) {
+      bindMemoriesToCheckpoint(ctx.db, input.memoryIds, cp.id);
+    }
     updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
       checkpointId: cp.id,
       markDone: true,
     });
     return cp;
   });
+  if (input.memoryIds && input.memoryIds.length > 0) {
+    syncMirrorsForScope(ctx, "topic", input.topic.id);
+    ctx.emitUpdate("memory_updated", {
+      topicId: input.topic.id,
+      threadId: input.worker.id,
+      workerSessionId: input.worker.id,
+    });
+  }
   ctx.emitUpdate("checkpoint_updated", {
     topicId: input.topic.id,
     threadId: input.worker.id,
@@ -99,10 +126,18 @@ export async function executeWorkerTurnOp(
     }
     return msgs;
   }, "BEGIN");
-  const recentCheckpoints = ctx.store.transaction(
-    () => listRecentCheckpointSummariesForRelay(ctx.db, topic.id, 5),
-    "BEGIN",
-  );
+  const { recentCheckpoints, hardRules, memoryIndex } = ctx.store.transaction(() => {
+    const rules = listActiveRulesForPrompt(ctx.db, topic.id);
+    return {
+      recentCheckpoints: listRecentCheckpointSummariesForRelay(ctx.db, topic.id, 5),
+      hardRules: {
+        global: rules.globalRules,
+        topic: rules.topicRules,
+      },
+      memoryIndex: listActiveExperienceIndexForPrompt(ctx.db, topic.id, 12),
+    };
+  }, "BEGIN");
+  const createdMemoryIds: string[] = [];
 
   const turnOut = await ctx.runner.runWorkerTurn({
     runId,
@@ -111,6 +146,8 @@ export async function executeWorkerTurnOp(
     worker,
     inputText: task,
     history: workerHistory,
+    hardRules,
+    ...(memoryIndex.length > 0 ? { memoryIndex } : {}),
     ...(recentCheckpoints.length > 0 ? { recentCheckpoints } : {}),
     signal,
     isHumanTakeover,
@@ -137,16 +174,30 @@ export async function executeWorkerTurnOp(
     onExecEnd: () => {
       ctx.store.transaction(() => adjustTaskActiveExecCount(ctx.db, worker.id, -1));
     },
-    readTopicMemory: (targetTopicId) =>
-      ctx.store.transaction(
-        () => ctx.store.readTopicMemory(worker.topicId, targetTopicId),
-        "BEGIN",
-      ),
-    writeMemory: (content) => {
-      const res = ctx.store.transaction(() =>
-        ctx.store.writeTopicMemory(worker.topicId, topic.id, content),
-      );
-      return res.ok ? { accepted: true } : { accepted: false, code: "inactive_run" };
+    memorySearch: (args) =>
+      searchAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: "worker",
+        actorTopicId: worker.topicId,
+      }),
+    memoryRead: (args) =>
+      readAgentMemoryOp(ctx, {
+        id: args.id,
+        actorTopicId: worker.topicId,
+      }),
+    memoryUpsert: (args) => {
+      if (createdMemoryIds.length >= MAX_WORKER_UPSERTS_PER_RUN) {
+        return { ok: false, code: "memory_upsert_limit_reached" };
+      }
+      const res = upsertAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: "worker",
+        actorTopicId: worker.topicId,
+      });
+      if (res.ok) {
+        createdMemoryIds.push(res.item.id);
+      }
+      return res;
     },
     escalateToSecretary: (args) => {
       const created = ctx.store.transaction(() =>
@@ -171,9 +222,12 @@ export async function executeWorkerTurnOp(
       });
       return { accepted: true, attentionItemId: created.id };
     },
-    resolveTargetTopicId: (_toolName, args) => {
+    resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
+      if (toolName === "memory_read" && typeof record.id === "string" && record.id.length > 0) {
+        return resolveMemoryTargetTopicId(ctx, record.id);
+      }
       if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
       if (typeof record.topic_id === "string" && record.topic_id.length > 0) {
         return record.topic_id;
@@ -192,6 +246,7 @@ export async function executeWorkerTurnOp(
         receipt: turnOut.receipt,
         replyText: turnOut.replyText,
         blockedToolAttempts: turnOut.blockedToolAttempts,
+        createdMemoryIds,
       };
     }
 
@@ -212,6 +267,7 @@ export async function executeWorkerTurnOp(
       replyText: turnOut.replyText,
       blockedToolAttempts: turnOut.blockedToolAttempts,
       ...(turnOut.decisionOptions ? { decisionOptions: turnOut.decisionOptions } : {}),
+      createdMemoryIds,
     };
   });
 }

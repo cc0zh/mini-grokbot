@@ -1,12 +1,12 @@
 {
   "planes": {
-    "contracts": 7,
+    "contracts": 8,
     "governance": 2,
-    "orchestration": 14,
-    "runtime": 12,
-    "state": 9,
-    "transport": 4,
-    "web": 25
+    "orchestration": 15,
+    "runtime": 13,
+    "state": 11,
+    "transport": 5,
+    "web": 26
   },
   "planeEdges": [
     "governance -> contracts",
@@ -23,11 +23,12 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 17,
+  "schemaVersion": 18,
   "tables": [
     "attention_items",
     "bots",
     "checkpoints",
+    "memory_items",
     "messages",
     "pending_updates",
     "pending_user_queue",
@@ -48,21 +49,24 @@
     "list_project_files (read)",
     "list_topics (read)",
     "manage_schedule (control)",
+    "memory_read (read)",
+    "memory_search (read)",
+    "memory_upsert (write)",
     "read_project_file (read)",
-    "read_topic_memory (read)",
     "request_user_decision (control)",
     "run_project_script (write)",
     "stop_worker (control)",
     "update_task_progress (control)",
     "web_fetch (read)",
     "web_search (read)",
-    "write_memory (write)",
     "write_project_file (write)"
   ],
   "endpoints": [
+    "DELETE /api/v1/desk/memory/:memoryId (deskDeleteMemory)",
     "DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
+    "GET /api/v1/desk/memory (deskListMemory)",
     "GET /api/v1/desk/projects/:topicId/checkpoints (deskListCheckpoints)",
     "GET /api/v1/desk/projects/:topicId/explain (deskExplainFile)",
     "GET /api/v1/desk/projects/:topicId/stage-loop (deskStageLoopView)",
@@ -70,11 +74,14 @@
     "GET /api/v1/desk/projects/:topicId/workspace/tree (deskWorkspaceTree)",
     "GET /api/v1/desk/schedules (deskListSchedules)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
+    "PATCH /api/v1/desk/memory/:memoryId (deskUpdateMemory)",
     "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
     "PATCH /api/v1/desk/tasks/:taskId (deskUpdateTaskMeta)",
     "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
     "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
     "POST /api/v1/desk/checkpoints/:checkpointId/rewind (deskRewindCheckpoint)",
+    "POST /api/v1/desk/memory (deskCreateMemory)",
+    "POST /api/v1/desk/memory/open-mirror (deskOpenMemoryMirror)",
     "POST /api/v1/desk/projects/:topicId/workspace/open (deskWorkspaceOpen)",
     "POST /api/v1/desk/schedules (deskCreateSchedule)",
     "POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)",
@@ -113,7 +120,7 @@
       "purple"
     ],
     "botToolIdSchema": [
-      "write_memory"
+      "memory_upsert"
     ],
     "capabilityPackIdSchema": [
       "topic_memory",
@@ -146,7 +153,28 @@
       "worker_updated",
       "schedule_updated",
       "checkpoint_updated",
-      "session_handoff"
+      "session_handoff",
+      "memory_updated"
+    ],
+    "memoryKindSchema": [
+      "rule",
+      "experience"
+    ],
+    "memoryMirrorFileSchema": [
+      "RULES.md",
+      "MEMORY.md"
+    ],
+    "memoryScopeSchema": [
+      "global",
+      "topic"
+    ],
+    "memorySourceSchema": [
+      "owner",
+      "agent_inferred"
+    ],
+    "memoryStatusSchema": [
+      "active",
+      "superseded"
     ],
     "runFailureSchema": [
       "timeout",
@@ -171,12 +199,21 @@
       "paused",
       "completed"
     ],
-    "secretaryToolIdSchema": [
+    "secretaryControlToolIdSchema": [
       "dispatch_worker",
       "stop_worker",
       "get_worker_receipt",
       "manage_schedule",
       "list_topics"
+    ],
+    "secretaryToolIdSchema": [
+      "dispatch_worker",
+      "stop_worker",
+      "get_worker_receipt",
+      "manage_schedule",
+      "list_topics",
+      "memory_search",
+      "memory_upsert"
     ],
     "sessionKindSchema": [
       "secretary",
@@ -221,8 +258,9 @@
       "stalled"
     ],
     "workerToolIdSchema": [
-      "write_memory",
-      "read_topic_memory",
+      "memory_search",
+      "memory_read",
+      "memory_upsert",
       "web_search",
       "web_fetch",
       "list_project_files",
