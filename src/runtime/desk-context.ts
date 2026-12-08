@@ -214,7 +214,7 @@ export function trimThreadHistory(input: {
         fitStart = i;
       }
       const chunkAligned = Math.ceil(fitStart / chunkSize) * chunkSize;
-      startIdx = Math.min(totalMessages, chunkAligned);
+      startIdx = chunkAligned < totalMessages ? chunkAligned : fitStart;
     }
   }
 

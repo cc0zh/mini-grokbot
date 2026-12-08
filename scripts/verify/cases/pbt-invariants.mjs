@@ -9,7 +9,9 @@ import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { executeSecretaryRunOp } from "../../../dist/orchestration/desk-secretary-runner.js";
 import {
   buildSecretaryUserPrompt,
+  HISTORY_CHUNK_SIZE,
   SECRETARY_SYSTEM_PROMPT,
+  trimThreadHistory,
 } from "../../../dist/runtime/desk-context.js";
 import {
   createCheckpointFromDiff,
@@ -430,6 +432,33 @@ function verifyMultiProjectInvariantAndKvCache() {
         assert(out.userPrompt.includes(t.topicId), `topic ${t.topicId} must never be hidden`);
       }
     },
+  );
+
+  // Regression property: chunk-aligned eviction must never round past totalMessages and wipe a fitting recent turn.
+  runProperty(
+    "chunk-eviction-preserves-fitting-tail",
+    16,
+    (rng) => ({
+      count: 2 + Math.floor(rng() * 20),
+      repeatOld: 20 + Math.floor(rng() * 40),
+    }),
+    ({ count, repeatOld }) => {
+      const messages = Array.from({ length: count }, (_, i) => ({
+        id: `m-${i}`,
+        author: i % 2 === 0 ? "user" : "bot",
+        text: i === count - 1 ? "最新一条简短消息" : "历史超长上下文填充内容 ".repeat(repeatOld),
+        createdAt: "2026-12-09T00:00:00.000Z",
+      }));
+      const res = trimThreadHistory({
+        messages,
+        roleLabels: { user: "user", bot: "assistant" },
+        budgetTokens: 200,
+        chunkSize: HISTORY_CHUNK_SIZE,
+      });
+      assert(res.historyIncluded >= 1, "fitting newest turn must never be wiped by chunk rounding");
+      assert(res.historyBlock.includes("最新一条简短消息"), "newest turn text must be retained");
+    },
+    (s) => (s.count > 2 ? [{ ...s, count: 2 }] : []),
   );
 }
 
