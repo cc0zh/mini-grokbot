@@ -81,7 +81,7 @@ try {
     const freshPath = join(dir, "fresh-p0.sqlite");
     const db = openDatabase(freshPath);
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 16);
       const expectedTables = [
         "topics",
         "threads",
@@ -93,6 +93,9 @@ try {
         "page_annotations",
         "attention_items",
         "schedules",
+        "topic_decisions",
+        "topic_tracks",
+        "topic_claims",
       ];
       for (const table of expectedTables) {
         const info = db
@@ -139,10 +142,10 @@ try {
       db.close();
     }
 
-    // Reopen existing v15 DB idempotently
+    // Reopen existing v16 DB idempotently
     const reopened = openDatabase(freshPath);
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 16);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
@@ -183,7 +186,7 @@ try {
     }
     const migrated = openDatabase(v13Path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 16);
       for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
         const gone = migrated
           .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -238,7 +241,7 @@ try {
     v14.close();
     const migratedV14 = openDatabase(v14Path);
     try {
-      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, 16);
       assert.equal(
         migratedV14.prepare("SELECT archived_at FROM topics WHERE id = 't14'").get().archived_at,
         null,

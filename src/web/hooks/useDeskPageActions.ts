@@ -140,7 +140,25 @@ export function useDeskPageActions({
       setSubmittingAnnotations(true);
       setBannerError("");
       try {
-        await api.submitPageAnnotations(pageId, crypto.randomUUID());
+        const res = await api.submitPageAnnotations(pageId, crypto.randomUUID());
+        const submittedSet = new Set(res.submittedAnnotationIds);
+        if (submittedSet.size > 0) {
+          setOpenPage((prev) =>
+            prev && prev.page.id === pageId
+              ? {
+                  ...prev,
+                  page: {
+                    ...prev.page,
+                    annotations: prev.page.annotations.map((ann) =>
+                      submittedSet.has(ann.id) && ann.status === "open"
+                        ? { ...ann, status: "submitted" }
+                        : ann,
+                    ),
+                  },
+                }
+              : prev,
+          );
+        }
         await loadAll(activeThreadRef.current);
       } catch (error) {
         setBannerError(
@@ -157,6 +175,7 @@ export function useDeskPageActions({
       api,
       loadAll,
       setBannerError,
+      setOpenPage,
       setSubmittingAnnotations,
       submittingAnnotations,
     ],

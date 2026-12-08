@@ -149,7 +149,10 @@ export function CommandDeskApp({
             collapsedTopics={collapsedTopics}
             onSelectThread={(threadId) => void store.selectThread(threadId)}
             onOpenPage={handleOpenPage}
-            onCreatePage={(topicId, hasHub) => void store.createTopicPage(topicId, hasHub)}
+            onCreatePage={(topicId, hasHub) => {
+              setRightPaneTab("deliverable");
+              void store.createTopicPage(topicId, hasHub);
+            }}
             onSelectTopic={store.setSelectedTopicId}
             onToggleTopicCollapse={(topicId) =>
               setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
@@ -269,7 +272,11 @@ export function CommandDeskApp({
                 onSelectThread={(threadId) => void store.selectThread(threadId)}
                 onOpenPage={handleOpenPage}
                 onStopWorker={(workerId) => void store.stopWorker(workerId)}
-                onPromoteMessage={store.promoteMessageToPage}
+                onPromoteMessage={async (msgText, target) => {
+                  const ok = await store.promoteMessageToPage(msgText, target);
+                  if (ok) setRightPaneTab("deliverable");
+                  return ok;
+                }}
               />
 
               {/* Quiet-by-default Attention Deck */}
@@ -336,43 +343,45 @@ export function CommandDeskApp({
                 className={`surface-pane flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl ${isFullscreenPageOpen ? "flex-1" : "shrink-0"}`}
               >
                 {/* Right Pane Top Tab Bar */}
-                <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
-                  <div className="flex items-center gap-1" role="tablist" aria-label="主题工作面">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={rightPaneTab === "state"}
-                      data-testid="right-tab-state"
-                      onClick={() => handleSelectRightTab("state")}
-                      className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition ${
-                        rightPaneTab === "state"
-                          ? "bg-surface-2 text-foreground"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      作战态
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={rightPaneTab === "deliverable"}
-                      data-testid="right-tab-deliverable"
-                      onClick={() => handleSelectRightTab("deliverable")}
-                      className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition ${
-                        rightPaneTab === "deliverable"
-                          ? "bg-surface-2 text-foreground"
-                          : "text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      成品文档
-                    </button>
+                {!isFullscreenPageOpen ? (
+                  <div className="flex h-7 shrink-0 items-center justify-between border-b border-border px-3">
+                    <div className="flex items-center gap-1" role="tablist" aria-label="主题工作面">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={rightPaneTab === "state"}
+                        data-testid="right-tab-state"
+                        onClick={() => handleSelectRightTab("state")}
+                        className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition ${
+                          rightPaneTab === "state"
+                            ? "bg-surface-2 text-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        作战态
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={rightPaneTab === "deliverable"}
+                        data-testid="right-tab-deliverable"
+                        onClick={() => handleSelectRightTab("deliverable")}
+                        className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition ${
+                          rightPaneTab === "deliverable"
+                            ? "bg-surface-2 text-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        成品文档
+                      </button>
+                    </div>
+                    {surfaceTopic ? (
+                      <span className="truncate text-[11px] text-faint-foreground">
+                        {surfaceTopic.title}
+                      </span>
+                    ) : null}
                   </div>
-                  {surfaceTopic ? (
-                    <span className="truncate text-[11px] text-faint-foreground">
-                      {surfaceTopic.title}
-                    </span>
-                  ) : null}
-                </div>
+                ) : null}
 
                 {rightPaneTab === "state" && surfaceTopic ? (
                   <TopicSurfacePanel

@@ -63,22 +63,17 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       }
       const run = (async () => {
         const pageIdToRefresh = openPageIdRef.current;
-        const [nextDesk, nextSession, refreshedPage] = await Promise.all([
+        const surfaceIdToRefresh = surfaceTopicIdRef.current;
+        const [nextDesk, nextSession, refreshedPage, refreshedSurface] = await Promise.all([
           api.getDeskSnapshot(),
           api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
           pageIdToRefresh ? api.getPage(pageIdToRefresh).catch(() => null) : Promise.resolve(null),
+          surfaceIdToRefresh
+            ? api.getTopicSurface(surfaceIdToRefresh).catch(() => null)
+            : Promise.resolve(null),
         ]);
-        const targetSurfaceTopicId =
-          (nextSession.session.sessionKind === "worker" ? nextSession.session.topicId : "") ||
-          surfaceTopicIdRef.current ||
-          nextDesk.topics.find((t) => !t.archivedAt)?.id ||
-          "";
-        if (targetSurfaceTopicId) {
-          surfaceTopicIdRef.current = targetSurfaceTopicId;
-          const nextSurface = await api.getTopicSurface(targetSurfaceTopicId).catch(() => null);
-          if (nextSurface && surfaceTopicIdRef.current === targetSurfaceTopicId) {
-            setTopicSurfaceRef.current?.(nextSurface);
-          }
+        if (refreshedSurface && surfaceTopicIdRef.current === surfaceIdToRefresh) {
+          setTopicSurfaceRef.current?.(refreshedSurface);
         }
         setDesk(nextDesk);
         if (refreshedPage && openPageIdRef.current === refreshedPage.id) {
