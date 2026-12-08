@@ -52,6 +52,7 @@ export const capabilityPackIdSchema = z.enum([
   "project_exec",
 ]);
 export const secretaryControlToolIdSchema = z.enum([
+  "create_topic",
   "dispatch_worker",
   "stop_worker",
   "get_worker_receipt",
@@ -59,6 +60,7 @@ export const secretaryControlToolIdSchema = z.enum([
   "list_topics",
 ]);
 export const secretaryToolIdSchema = z.enum([
+  "create_topic",
   "dispatch_worker",
   "stop_worker",
   "get_worker_receipt",

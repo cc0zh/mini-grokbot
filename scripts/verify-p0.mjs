@@ -277,6 +277,7 @@ try {
     assert.deepEqual(
       [...contracts.SECRETARY_TOOL_IDS],
       [
+        "create_topic",
         "dispatch_worker",
         "stop_worker",
         "get_worker_receipt",
@@ -288,6 +289,7 @@ try {
     );
 
     const boundSecretary = runtimeTools.bindSecretaryTools({
+      createTopic: () => ({ ok: true }),
       dispatchWorker: () => ({ accepted: true }),
       stopWorker: () => ({ accepted: true }),
       getWorkerReceipt: () => ({ receipt: null }),
@@ -525,6 +527,10 @@ try {
         gateB.evaluate("memory_upsert", "write", { summary: "x", detail: "y", scope: "global" })
           .code,
         "scope_forbidden",
+      );
+      assert.equal(
+        gateB.evaluate("create_topic", "control", { title: "私自建主题" }).code,
+        "worker_control_tool_forbidden",
       );
     } finally {
       db.close();

@@ -97,6 +97,11 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
       const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
       upsertPendingUpdate(ctx.db, key, item);
     }
+    for (const item of batch) {
+      if (item.workerSessionId) {
+        setTaskUndeliveredCompletion(ctx.db, item.workerSessionId, false);
+      }
+    }
     return ctx.store.startDeskRun({
       threadId: targetThreadId,
       botId: DESK_SECRETARY_BOT_ID,
@@ -149,13 +154,6 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
           topicId: batch[0]?.topicId ?? null,
           ...evt,
         }),
-    });
-    ctx.store.transaction(() => {
-      for (const item of batch) {
-        if (item.workerSessionId) {
-          setTaskUndeliveredCompletion(ctx.db, item.workerSessionId, false);
-        }
-      }
     });
     ctx.emitStreamEvent("desk.run_finished", {
       threadId: targetThreadId,
@@ -274,6 +272,15 @@ export async function executeSecretaryRunOp(
       ...(input.onToolActivity ? { onToolActivity: input.onToolActivity } : {}),
       ...(input.setSteerHandler ? { setSteerHandler: input.setSteerHandler } : {}),
       tools: {
+        createTopic: (args) => ({
+          ok: true,
+          topic: ctx.createTopic({
+            title: args.title,
+            ...(args.stages ? { stages: args.stages } : {}),
+            ...(args.workspacePath ? { workspacePath: args.workspacePath } : {}),
+            autoDispatch: args.autoDispatch ?? true,
+          }),
+        }),
         dispatchWorker: (args) =>
           ctx.desk.dispatchWorker({
             topicId: args.topicId,

@@ -1,14 +1,35 @@
 import { MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/index.js";
 
-export function sanitizePlainSummary(text: string): string {
-  const cleaned = text
-    .replaceAll("```", " ")
+export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {
+  const withoutCode = text.replace(/```[\s\S]*?```/g, " ");
+  const lines = withoutCode
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^\|?[\s:-]+\|[\s|:-]*$/.test(line));
+  const proseLines = lines.filter((line) => !/^\|.*\|$/.test(line));
+  const selected =
+    proseLines.length > 0
+      ? proseLines
+      : lines.map((line) =>
+          line
+            .replace(/^\|+|\|+$/g, "")
+            .split("|")
+            .map((cell) => cell.trim())
+            .filter(Boolean)
+            .join(" / "),
+        );
+  const cleaned = selected
+    .join(" ")
+    .replace(/^#+\s*/gm, "")
+    .replace(/^[-*+>]\s+/gm, "")
+    .replace(/[*_`]/g, "")
     .replace(/<[a-zA-Z!/][^>]*>/g, "")
     .replace(/\s+/g, " ")
     .trim();
   const chars = [...cleaned];
   if (chars.length === 0) return "已完成主题任务。";
-  return chars.slice(0, MAX_WORKER_RECEIPT_SUMMARY).join("");
+  if (chars.length <= maxChars) return cleaned;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
 export function formatToolDetail(toolName: string, args: unknown): string | null {
@@ -23,6 +44,9 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
     } catch {
       return rec.url.slice(0, 42) || null;
     }
+  }
+  if (toolName === "create_topic" && typeof rec.title === "string") {
+    return rec.title.trim().slice(0, 42) || null;
   }
   if (toolName === "dispatch_worker" && typeof rec.brief === "string") {
     return rec.brief.trim().slice(0, 42) || null;

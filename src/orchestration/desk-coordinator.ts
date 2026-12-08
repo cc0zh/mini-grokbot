@@ -19,7 +19,6 @@ import {
   type SecretarySession,
   type Topic,
   type UpdateTopicBody,
-  V1_CAPABILITY_PACK_IDS,
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
@@ -72,6 +71,7 @@ import {
 import { TaskWatchdog } from "./task-watchdog.js";
 import {
   createStandaloneSessionOp,
+  createTopicOp,
   explainFileOp,
   getStageLoopViewOp,
   handoffSessionOp,
@@ -108,6 +108,7 @@ export class DeskCoordinator {
     private readonly runner: DeskAgentRunner,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
+    private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
   ) {
     this.desk = new CommandDeskService(db);
     this.store = this.desk.store;
@@ -119,6 +120,8 @@ export class DeskCoordinator {
       events: this.events,
       env: this.env,
       globalMemoryDir: this.globalMemoryDir,
+      defaultWorkspacesDir: this.defaultWorkspacesDir,
+      createTopic: (input) => this.createTopic(input),
       activeWorkers: this.activeWorkers,
       activeForeground: this.activeForeground,
       activeSteerHandlers: this.activeSteerHandlers,
@@ -391,21 +394,7 @@ export class DeskCoordinator {
   }
 
   createTopic(input: CreateTopicBody): DeskTopicView {
-    const view = this.store.transaction(() => {
-      this.store.ensureSecretarySession();
-      const topic = this.store.createTopic({
-        title: input.title,
-        capabilityPackIds: input.capabilityPackIds ?? [...V1_CAPABILITY_PACK_IDS],
-        autoDispatch: input.autoDispatch ?? false,
-        memoryDoc: input.memoryDoc ?? "",
-        workspacePath: input.workspacePath ?? null,
-        stages: input.stages ?? [],
-      });
-      return this.buildTopicView(topic);
-    });
-    if (view.workspacePath) syncAllMirrorsForTopicOp(this.ctx, view.id);
-    this.emitUpdate("topic_created", { topicId: view.id });
-    return view;
+    return createTopicOp(this.ctx, input, (topic) => this.buildTopicView(topic));
   }
 
   updateTopic(

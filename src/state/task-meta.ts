@@ -137,6 +137,28 @@ export function ensureTaskMeta(
   return row ? taskMetaFromRow(row) : existing;
 }
 
+export function validateTaskStage(
+  topicStages: readonly string[],
+  stage: string | null | undefined,
+):
+  | { ok: true; stage: string | null | undefined }
+  | { ok: false; code: "invalid_stage"; allowedStages: readonly string[] } {
+  if (stage === undefined || stage === null) return { ok: true, stage };
+  const trimmed = stage.trim();
+  if (!trimmed) {
+    return { ok: false, code: "invalid_stage", allowedStages: [...topicStages] };
+  }
+  if (topicStages.length > 0) {
+    return topicStages.includes(trimmed)
+      ? { ok: true, stage: trimmed }
+      : { ok: false, code: "invalid_stage", allowedStages: [...topicStages] };
+  }
+  if ([...trimmed].length > 16 || /[\s，,。；;：:（）()[\]|]/.test(trimmed)) {
+    return { ok: false, code: "invalid_stage", allowedStages: [] };
+  }
+  return { ok: true, stage: trimmed };
+}
+
 export function updateTaskMeta(
   db: DatabaseSync,
   topicStages: readonly string[],
@@ -156,12 +178,15 @@ export function updateTaskMeta(
   const nextHistory = existing.stageHistory.map((item) => ({ ...item }));
   let nextStage = existing.stage;
   let nextBounce = existing.bounceCount;
+  const stageCheck = validateTaskStage(topicStages, patch.stage);
+  const safePatchStage = stageCheck.ok ? stageCheck.stage : undefined;
 
-  if (patch.stage !== undefined && patch.stage !== existing.stage) {
+  if (safePatchStage !== undefined && safePatchStage !== existing.stage) {
     const prevIdx = existing.stage ? topicStages.indexOf(existing.stage) : -1;
-    const nextIdx = patch.stage ? topicStages.indexOf(patch.stage) : -1;
+    const nextIdx = safePatchStage ? topicStages.indexOf(safePatchStage) : -1;
     const revisited =
-      patch.stage !== null && existing.stageHistory.some((entry) => entry.stage === patch.stage);
+      safePatchStage !== null &&
+      existing.stageHistory.some((entry) => entry.stage === safePatchStage);
     const isBounce =
       patch.bounce === true || (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx) || revisited;
 
@@ -174,15 +199,15 @@ export function updateTaskMeta(
       };
     }
     if (isBounce) nextBounce += 1;
-    if (patch.stage !== null) {
+    if (safePatchStage !== null) {
       nextHistory.push({
-        stage: patch.stage,
+        stage: safePatchStage,
         enteredAt: ts,
         status: patch.markDone ? "done" : "active",
         checkpointId: patch.checkpointId ?? null,
       });
     }
-    nextStage = patch.stage;
+    nextStage = safePatchStage;
   } else {
     if (patch.bounce === true) nextBounce += 1;
     const lastIdx = nextHistory.length - 1;
@@ -310,7 +335,7 @@ export function listUndeliveredCompletedTasks(db: DatabaseSync): Array<{
        FROM threads t
        JOIN task_meta m ON m.task_id = t.id
        WHERE t.session_kind = 'worker'
-         AND t.worker_state IN ('done', 'waiting_user', 'stalled')
+         AND t.worker_state = 'done'
          AND m.undelivered_completion = 1`,
     )
     .all();
@@ -388,7 +413,11 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
       ? workerReceiptSchema.parse(JSON.parse(String(w.last_receipt_json)))
       : null;
     const taskCheckpoints = allCheckpoints.filter((cp) => cp.taskId === taskId);
-    const currentStage = meta?.stage ?? topic.stages[0] ?? null;
+    const rawStage = meta?.stage ?? topic.stages[0] ?? null;
+    const currentStage =
+      rawStage && (topic.stages.length === 0 || topic.stages.includes(rawStage))
+        ? rawStage
+        : (topic.stages[0] ?? null);
     const bounceCount = meta?.bounceCount ?? 0;
 
     let bucket: StageLoopStatusBucket = "in_progress";
@@ -412,6 +441,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
 
     const nodeByStage = new Map<string, StageLoopNode>();
     for (const visit of meta?.stageHistory ?? []) {
+      if (topic.stages.length > 0 && !topic.stages.includes(visit.stage)) continue;
       const cp =
         (visit.checkpointId ? taskCheckpoints.find((c) => c.id === visit.checkpointId) : null) ??
         taskCheckpoints.filter((c) => c.stage === visit.stage).at(-1) ??

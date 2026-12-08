@@ -16,7 +16,7 @@ import {
   workerReceiptSchema,
 } from "../contracts/index.js";
 import { CommandDeskStore } from "../state/command-desk.js";
-import { ensureTaskMeta } from "../state/task-meta.js";
+import { ensureTaskMeta, validateTaskStage } from "../state/task-meta.js";
 import { computeNextRunAt } from "./schedule-runner.js";
 
 export type DispatchWorkerResult =
@@ -215,10 +215,16 @@ export class CommandDeskService {
         if (!targetWorker) return { accepted: false, code: "worker_not_found" };
       }
 
+      const stageValidation = validateTaskStage(topic.stages, input.stage);
+      const initialStage =
+        stageValidation.ok && stageValidation.stage !== undefined
+          ? stageValidation.stage
+          : (topic.stages[0] ?? null);
+
       ensureTaskMeta(this.db, {
         taskId: targetWorker.id,
         ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
-        stage: input.stage ?? topic.stages[0] ?? null,
+        stage: initialStage,
         originSessionId: parentId,
         originMessageId: input.originMessageId ?? null,
         originText: input.originText ?? effectivePrompt,

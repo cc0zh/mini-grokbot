@@ -1,4 +1,5 @@
 import { workerReceiptSchema } from "../contracts/index.js";
+import { hasPendingUpdate } from "../state/runtime-state.js";
 import {
   listStalledTaskCandidates,
   listUndeliveredCompletedTasks,
@@ -45,6 +46,14 @@ export class TaskWatchdog {
       );
       for (const item of undelivered) {
         if (this.ctx.activeWorkers.has(item.taskId)) continue;
+        if (this.ctx.callbackState.activeBatch.some((u) => u.workerSessionId === item.taskId)) {
+          continue;
+        }
+        const alreadyQueued = this.ctx.store.transaction(
+          () => hasPendingUpdate(this.ctx.db, `worker:${item.taskId}`),
+          "BEGIN",
+        );
+        if (alreadyQueued) continue;
         const topic = this.ctx.store.transaction(
           () => this.ctx.store.getTopic(item.topicId),
           "BEGIN",

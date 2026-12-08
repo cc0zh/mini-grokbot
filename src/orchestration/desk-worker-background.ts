@@ -177,7 +177,7 @@ export async function runWorkerInBackgroundOp(
     }
 
     const recorded = ctx.desk.recordWorkerReceipt(workerSessionId, outcome.receipt, {
-      emitAttention: true,
+      emitAttention: !outcome.escalated,
       extraPayload: {
         originalTask: task,
         ...(outcome.decisionOptions && outcome.decisionOptions.length > 0
@@ -190,7 +190,9 @@ export async function runWorkerInBackgroundOp(
     if (outcome.receipt.status === "done" || outcome.receipt.status === "waiting_user") {
       ctx.store.transaction(() => {
         setAutoRetryCount(ctx.db, workerSessionId, 0);
-        setTaskUndeliveredCompletion(ctx.db, workerSessionId, true);
+        if (outcome.receipt.status === "done") {
+          setTaskUndeliveredCompletion(ctx.db, workerSessionId, true);
+        }
       });
     }
     const updateKind: DeskQueuedUpdateKind =

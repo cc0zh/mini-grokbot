@@ -92,6 +92,7 @@ export async function executeWorkerTurn({
   });
 
   let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;
+  let escalationRequest: { reason: string; suggestedAction?: string } | null = null;
 
   const workerContext: ToolContext = {
     memorySearch: (searchInput) => input.memorySearch(searchInput),
@@ -139,8 +140,16 @@ export async function executeWorkerTurn({
       };
       return { accepted: true, recorded: true };
     },
-    escalateToSecretary: (args) =>
-      input.escalateToSecretary ? input.escalateToSecretary(args) : { accepted: false },
+    escalateToSecretary: (args) => {
+      const res = input.escalateToSecretary ? input.escalateToSecretary(args) : { accepted: false };
+      if (res.accepted) {
+        escalationRequest = {
+          reason: args.reason,
+          ...(args.suggestedAction ? { suggestedAction: args.suggestedAction } : {}),
+        };
+      }
+      return res;
+    },
   };
 
   const gatedTools = wrapToolsWithGate(
@@ -150,9 +159,14 @@ export async function executeWorkerTurn({
   );
 
   const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
+  const stagesHint =
+    input.topic.stages.length > 0
+      ? `本项目阶段列：[${input.topic.stages.join(" / ")}]。调用 update_task_progress 更新 stage 时必须严格使用上述阶段名之一，严禁写入状态说明或长句。`
+      : "调用 update_task_progress 更新 stage 时只传简短阶段名，严禁写入状态说明或长句。";
   const systemPrompt = [
     `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
-    "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
+    "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，或目录未绑定/缺失导致当前任务受阻无法完成，请调用 escalate_to_secretary 上浮给全局秘书协调并结束本回合。",
+    stagesHint,
     input.isHumanTakeover
       ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
       : [
@@ -288,6 +302,10 @@ export async function executeWorkerTurn({
     options: string[];
     summary?: string;
   } | null;
+  const pendingEscalation = escalationRequest as {
+    reason: string;
+    suggestedAction?: string;
+  } | null;
 
   const factFallbackReply = `已完成「${input.topic.title}」任务。`;
   const finalReply = finalTurnText || lastAnyTurnText || factFallbackReply;
@@ -303,10 +321,18 @@ export async function executeWorkerTurn({
             : pendingDecision.question,
         ),
       })
-    : workerReceiptSchema.parse({
-        status: "done",
-        summary: sanitizePlainSummary(`[${input.topic.title}] ${finalReply}`),
-      });
+    : pendingEscalation
+      ? workerReceiptSchema.parse({
+          status: "waiting_user",
+          summary: sanitizePlainSummary(`[${input.topic.title}] ${pendingEscalation.reason}`),
+          needs_user_input: sanitizePlainSummary(
+            pendingEscalation.suggestedAction ?? pendingEscalation.reason,
+          ),
+        })
+      : workerReceiptSchema.parse({
+          status: "done",
+          summary: sanitizePlainSummary(`[${input.topic.title}] ${finalReply}`),
+        });
 
   logWorkerTurnTelemetry({
     mode: "live",
@@ -323,5 +349,6 @@ export async function executeWorkerTurn({
     receipt,
     blockedToolAttempts,
     ...(pendingDecision ? { decisionOptions: pendingDecision.options } : {}),
+    ...(pendingEscalation && !pendingDecision ? { escalated: true } : {}),
   };
 }
