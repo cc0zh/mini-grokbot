@@ -1,12 +1,29 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
+
+const rootDir = fileURLToPath(new URL("../", import.meta.url));
+const { values: cli } = parseArgs({
+  options: {
+    screenshots: { type: "string" },
+  },
+});
+const screenshotDir = cli.screenshots ? resolve(rootDir, cli.screenshots) : null;
+if (screenshotDir) {
+  await mkdir(screenshotDir, { recursive: true });
+}
+async function snap(page, fileName) {
+  if (!screenshotDir) return;
+  await page.screenshot({ path: join(screenshotDir, fileName), fullPage: false });
+}
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
@@ -275,6 +292,7 @@ try {
       renderedText.length <= 900,
       `first-screen rendered text length ${renderedText.length} > 900`,
     );
+    await snap(page, "01-state-surface-first-screen.png");
   });
 
   // Gate 4 (checked before mutating all open decisions, plus export check)
@@ -319,6 +337,10 @@ try {
     } finally {
       verifyDb.close();
     }
+    await page
+      .getByTestId("open-decision-dec-open-1")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    await snap(page, "02-zero-typing-decide-pinned.png");
   });
 
   // Gate 4: Typora Non-Replaceability == PASS
@@ -327,6 +349,7 @@ try {
 
     await page.getByTestId("right-tab-deliverable").click();
     await page.getByTestId("fullwidth-page-reader").waitFor({ state: "visible", timeout: 10_000 });
+    await snap(page, "03-deliverable-tab-clean-doc.png");
 
     const exportRes = await fetch(
       `${running.origin}/api/v1/desk/pages/${encodeURIComponent(deliverablePageId)}/export`,
