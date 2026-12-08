@@ -45,16 +45,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright-core install --with-deps chromium
       - run: pnpm build
-      - name: Run Command Desk E2E suites (P1-P7 + v2 UI)
-        run: |
-          node scripts/verify-p1.mjs --screenshots "${{ runner.temp }}/p1"
-          node scripts/verify-p3.mjs --screenshots "${{ runner.temp }}/p3"
-          node scripts/verify-p4.mjs --screenshots "${{ runner.temp }}/p4"
-          node scripts/verify-p5.mjs --screenshots "${{ runner.temp }}/p5"
-          node scripts/verify-p6-daily.mjs --screenshots "${{ runner.temp }}/p6"
-          node scripts/verify-p7-schedules.mjs --screenshots "${{ runner.temp }}/p7"
-          node scripts/verify-v2-ui.mjs --screenshots "${{ runner.temp }}/v2-ui"
-          node scripts/verify-v2-memory-ui.mjs --screenshots "${{ runner.temp }}/v2-memory-ui"
+      - name: Run V3 Surgical UI E2E suite
+        run: node scripts/verify-v3-ui.mjs --screenshots "${{ runner.temp }}/v3-ui"
 
   diff-policy-audit:
     name: diff-policy-audit
