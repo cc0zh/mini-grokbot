@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
+  canonicalLawKey,
+  encodeLawRule,
+  type LawSpec,
   MAX_MEMORY_DETAIL_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
   type MemoryItem,
@@ -564,4 +567,73 @@ export function listActiveExperienceIndexForPrompt(
     .all(topicId, limit)
     .map(rowToMemoryItem)
     .map(toSummaryItem);
+}
+
+export function upsertCompiledLawMemories(
+  db: DatabaseSync,
+  input: { topicId: string; specs: readonly LawSpec[]; checkpointId?: string | null },
+): MemoryItem[] {
+  if (input.specs.length === 0) return [];
+  const existing = listActiveRulesForPrompt(db, input.topicId).topicRules;
+  const existingKeys = new Set<string>();
+  for (const item of existing) {
+    try {
+      const parsed = JSON.parse(item.detail) as Partial<LawSpec>;
+      if (parsed.family && parsed.scope && parsed.pattern) {
+        existingKeys.add(
+          canonicalLawKey({
+            family: parsed.family,
+            scope: parsed.scope,
+            pattern: parsed.pattern,
+          }),
+        );
+      }
+    } catch {
+      // ignore non-JSON rules
+    }
+  }
+  const inserted: MemoryItem[] = [];
+  const ts = nowIso();
+  for (const spec of input.specs) {
+    const key = canonicalLawKey(spec);
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    const encoded = encodeLawRule(spec);
+    const item = memoryItemSchema.parse({
+      id: randomUUID(),
+      scope: "topic",
+      topicId: input.topicId,
+      kind: "rule",
+      summary: encoded.summary,
+      detail: encoded.detail,
+      source: "owner",
+      checkpointId: input.checkpointId ?? null,
+      originMessageId: null,
+      status: "active",
+      supersededBy: null,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    db.prepare(
+      `INSERT INTO memory_items (
+         id, scope, topic_id, kind, summary, detail, source,
+         checkpoint_id, origin_message_id, status, superseded_by, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)`,
+    ).run(
+      item.id,
+      item.scope,
+      item.topicId,
+      item.kind,
+      encodeText(item.summary),
+      encodeText(item.detail),
+      item.source,
+      item.checkpointId,
+      item.status,
+      item.createdAt,
+      item.updatedAt,
+    );
+    syncMemoryFtsRow(db, item.id, item.summary, item.detail);
+    inserted.push(item);
+  }
+  return inserted;
 }

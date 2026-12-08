@@ -1,7 +1,7 @@
 {
   "planes": {
-    "contracts": 8,
-    "governance": 2,
+    "contracts": 9,
+    "governance": 3,
     "orchestration": 15,
     "runtime": 13,
     "state": 11,

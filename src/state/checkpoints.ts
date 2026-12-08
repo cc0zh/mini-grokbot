@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -374,69 +375,94 @@ export function rewindToCheckpoint(
   const parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
   const targetTree = parsed.treeManifest ?? {};
   const { blobsDir } = ensureDeskDirs(workspacePath);
+  const currentManifest = scanWorkspaceManifest(workspacePath);
 
-  const currentManifest = snapshotBaselineBlobs(workspacePath);
-  const backupCheckpoint = createCheckpointFromDiff(db, {
-    topicId: target.topicId,
-    workspacePath,
-    baselineManifest: targetTree,
-    taskId: target.taskId,
-    parentSessionId: target.parentSessionId,
-    stage: target.stage,
-    kind: "rewind_backup",
-    intentSummary: `回退前自动备份（目标 Checkpoint ${checkpointId.slice(0, 8)}）`,
-    decisionNotes: note ?? "",
-  });
+  // Phase 1: Validate every target blob & SHA-256 and stage into .desk/.rewind_stage_* with ZERO live mutations.
+  const stageDir = path.join(workspacePath, ".desk", `.rewind_stage_${randomUUID()}`);
+  const stagedWrites: Array<{ relPath: string; stageAbs: string; targetAbs: string }> = [];
+  const toDelete: Array<{ relPath: string; absPath: string; rootRealPath: string }> = [];
 
-  const restoredFiles: string[] = [];
-  for (const relPath of Object.keys(currentManifest)) {
-    if (!(relPath in targetTree)) {
-      const safe = resolveSafeWorkspacePath(workspacePath, relPath);
-      if (safe.ok && existsSync(safe.absPath)) {
-        rmSync(safe.absPath, { force: true });
-        pruneEmptyParents(path.dirname(safe.absPath), safe.rootRealPath);
-        restoredFiles.push(relPath);
+  try {
+    for (const relPath of Object.keys(currentManifest)) {
+      if (!(relPath in targetTree)) {
+        const safe = resolveSafeWorkspacePath(workspacePath, relPath);
+        if (safe.ok && existsSync(safe.absPath)) {
+          toDelete.push({ relPath, absPath: safe.absPath, rootRealPath: safe.rootRealPath });
+        }
       }
     }
-  }
 
-  for (const [relPath, entry] of Object.entries(targetTree)) {
-    const safe = resolveSafeWorkspacePath(workspacePath, relPath);
-    if (!safe.ok) continue;
-    const blobPath = path.join(blobsDir, entry.sha256);
-    if (!existsSync(blobPath)) {
-      return { ok: false, code: "manifest_missing" };
-    }
-    const cur = currentManifest[relPath];
-    if (!cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath)) {
-      mkdirSync(path.dirname(safe.absPath), { recursive: true });
+    for (const [relPath, entry] of Object.entries(targetTree)) {
+      const safe = resolveSafeWorkspacePath(workspacePath, relPath);
+      if (!safe.ok) continue;
+      const blobPath = path.join(blobsDir, entry.sha256);
+      if (!existsSync(blobPath)) {
+        return { ok: false, code: "manifest_missing" };
+      }
       const blobBytes = readFileSync(blobPath);
       const actualHash = createHash("sha256").update(blobBytes).digest("hex");
       if (actualHash !== entry.sha256) {
         return { ok: false, code: "manifest_missing" };
       }
-      writeFileSync(safe.absPath, blobBytes);
-      restoredFiles.push(relPath);
+      const cur = currentManifest[relPath];
+      if (!cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath)) {
+        const stageAbs = path.join(stageDir, ...relPath.split("/"));
+        mkdirSync(path.dirname(stageAbs), { recursive: true });
+        writeFileSync(stageAbs, blobBytes);
+        stagedWrites.push({ relPath, stageAbs, targetAbs: safe.absPath });
+      }
+    }
+
+    // Phase 2: All target blobs verified; persist backup checkpoint and atomically commit staged changes.
+    snapshotBaselineBlobs(workspacePath);
+    const backupCheckpoint = createCheckpointFromDiff(db, {
+      topicId: target.topicId,
+      workspacePath,
+      baselineManifest: targetTree,
+      taskId: target.taskId,
+      parentSessionId: target.parentSessionId,
+      stage: target.stage,
+      kind: "rewind_backup",
+      intentSummary: `回退前自动备份（目标 Checkpoint ${checkpointId.slice(0, 8)}）`,
+      decisionNotes: note ?? "",
+    });
+
+    const restoredFiles: string[] = [];
+    for (const item of toDelete) {
+      if (existsSync(item.absPath)) {
+        rmSync(item.absPath, { force: true });
+        pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
+        restoredFiles.push(item.relPath);
+      }
+    }
+    for (const item of stagedWrites) {
+      mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+      renameSync(item.stageAbs, item.targetAbs);
+      restoredFiles.push(item.relPath);
+    }
+
+    const rewindCheckpoint = createCheckpointFromDiff(db, {
+      topicId: target.topicId,
+      workspacePath,
+      baselineManifest: currentManifest,
+      taskId: target.taskId,
+      parentSessionId: target.parentSessionId,
+      stage: target.stage,
+      kind: "rewind",
+      intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${target.intentSummary.slice(0, 60)}）`,
+      decisionNotes: note ?? "",
+    });
+
+    return {
+      ok: true,
+      rewoundTo: target,
+      backupCheckpoint,
+      rewindCheckpoint,
+      restoredFiles: [...new Set(restoredFiles)].sort(),
+    };
+  } finally {
+    if (existsSync(stageDir)) {
+      rmSync(stageDir, { recursive: true, force: true });
     }
   }
-
-  const rewindCheckpoint = createCheckpointFromDiff(db, {
-    topicId: target.topicId,
-    workspacePath,
-    baselineManifest: currentManifest,
-    taskId: target.taskId,
-    parentSessionId: target.parentSessionId,
-    stage: target.stage,
-    kind: "rewind",
-    intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${target.intentSummary.slice(0, 60)}）`,
-    decisionNotes: note ?? "",
-  });
-
-  return {
-    ok: true,
-    rewoundTo: target,
-    backupCheckpoint,
-    rewindCheckpoint,
-    restoredFiles: [...new Set(restoredFiles)].sort(),
-  };
 }

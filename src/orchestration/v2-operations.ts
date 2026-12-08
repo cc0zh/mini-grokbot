@@ -12,13 +12,14 @@ import type {
   TaskMeta,
   Topic,
 } from "../contracts/index.js";
-import { V1_CAPABILITY_PACK_IDS } from "../contracts/index.js";
+import { compileLawsFromNote, V1_CAPABILITY_PACK_IDS } from "../contracts/index.js";
 import {
   explainProjectFile,
   getCheckpointById,
   listProjectCheckpoints,
   rewindToCheckpoint,
 } from "../state/checkpoints.js";
+import { upsertCompiledLawMemories } from "../state/memory.js";
 import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
 import {
   buildStageLoopView,
@@ -208,9 +209,23 @@ export function rewindCheckpointOp(
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
-    return rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
+    const rewound = rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
+    if (!rewound.ok) return rewound;
+    const compiledSpecs = note
+      ? compileLawsFromNote({ note, touchedFiles: rewound.restoredFiles })
+      : [];
+    const compiledLaws = upsertCompiledLawMemories(ctx.db, {
+      topicId: rewound.rewoundTo.topicId,
+      specs: compiledSpecs,
+      checkpointId: rewound.rewindCheckpoint.id,
+    });
+    return { ...rewound, compiledLaws };
   });
   if (!res.ok) return { status: 404, code: res.code };
+  if (res.compiledLaws.length > 0) {
+    syncAllMirrorsForTopicOp(ctx, res.rewoundTo.topicId);
+    ctx.emitUpdate("memory_updated", { topicId: res.rewoundTo.topicId });
+  }
   ctx.emitUpdate("checkpoint_updated", {
     topicId: res.rewoundTo.topicId,
     ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),

@@ -26,8 +26,8 @@
 <!-- GENERATED:ARCH_SNAPSHOT:BEGIN -->
 ```mermaid
 flowchart LR
-  contracts["contracts (8 files)"]
-  governance["governance (2 files)"]
+  contracts["contracts (9 files)"]
+  governance["governance (3 files)"]
   orchestration["orchestration (15 files)"]
   runtime["runtime (13 files)"]
   state["state (11 files)"]

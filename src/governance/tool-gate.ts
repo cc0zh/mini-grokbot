@@ -7,6 +7,7 @@ import {
   type SessionKind,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
+import { type CompiledLaw, evaluateLawGate } from "./law-gate.js";
 
 export type ToolRisk = "read" | "control" | "write";
 export type TrustLevel = "human" | "delegated";
@@ -16,7 +17,8 @@ export type ToolGateDenialCode =
   | "worker_control_tool_forbidden"
   | "capability_not_mounted"
   | "cross_topic_denied"
-  | "scope_forbidden";
+  | "scope_forbidden"
+  | "law_violated";
 
 const TOOL_GATE_DENIAL_CODE_SET = new Set<string>([
   "secretary_tool_forbidden",
@@ -24,6 +26,7 @@ const TOOL_GATE_DENIAL_CODE_SET = new Set<string>([
   "capability_not_mounted",
   "cross_topic_denied",
   "scope_forbidden",
+  "law_violated",
 ]);
 
 export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode | null {
@@ -45,6 +48,7 @@ export interface ToolGateContext {
   topicId?: string | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
+  laws?: readonly CompiledLaw[] | undefined;
 }
 
 function extractTopicIdFromArgs(args: unknown): string | undefined {
@@ -163,6 +167,13 @@ export function createToolGate(context: ToolGateContext): ToolGate {
               return deny(toolName, risk, access.code, idempotencyKey);
             }
           }
+        }
+      }
+
+      if (context.laws && context.laws.length > 0) {
+        const lawVerdict = evaluateLawGate(context.laws, toolName, args);
+        if (!lawVerdict.allowed) {
+          return deny(toolName, risk, "law_violated", idempotencyKey);
         }
       }
 
