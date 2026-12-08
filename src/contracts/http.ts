@@ -6,14 +6,11 @@ import {
   deskCreateSessionBodySchema,
   deskDeleteScheduleResponseSchema,
   deskExplainFileResponseSchema,
-  deskHandoffSessionBodySchema,
   deskListCheckpointsResponseSchema,
   deskListSchedulesResponseSchema,
-  deskResolveAttentionBodySchema,
+  deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
-  deskRewindCheckpointBodySchema,
   deskRewindCheckpointResponseSchema,
-  deskRunScheduleBodySchema,
   deskRunScheduleResponseSchema,
   deskSendMessageBodySchema,
   deskSendMessageResponseSchema,
@@ -21,11 +18,8 @@ import {
   deskSnapshotSchema,
   deskSseEvents,
   deskTopicViewSchema,
-  deskUpdateScheduleBodySchema,
-  deskUpdateTaskMetaBodySchema,
   deskWorkerActionResponseSchema,
   deskWorkspaceFileResponseSchema,
-  deskWorkspaceOpenBodySchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
   sessionHandoffResultSchema,
@@ -42,8 +36,10 @@ import {
   deskUpdateMemoryBodySchema,
   memoryItemSchema,
 } from "./memory-schemas.js";
+import { taskLifecycleModeSchema, taskTodoSchema } from "./v2-schemas.js";
 
 const id = contractId;
+const nonblankText = z.string().refine((text) => text.trim().length > 0 && !text.includes("\0"));
 
 const apiError = <const Codes extends readonly string[]>(...codes: Codes) =>
   z.strictObject({ error: z.strictObject({ code: z.enum(codes) }) });
@@ -51,10 +47,76 @@ const commonErrors = {
   401: apiError("unauthorized"),
   500: apiError("internal_error"),
 };
-const threadErrors = { ...commonErrors, 404: apiError("thread_not_found") };
+const mutationErrors = { 400: apiError("invalid_request"), ...commonErrors };
 const privateHeaders = z.object({ authorization: z.string().regex(/^Bearer \S+$/i) });
 const threadParams = z.strictObject({ threadId: id });
-const mutationErrors = { 400: apiError("invalid_request"), ...commonErrors };
+const topicParams = z.strictObject({ topicId: id });
+
+export const deskActionBodySchema = z.union([
+  z.strictObject({
+    action: z.literal("resolve_attention"),
+    attentionId: id,
+    decision: deskResolveAttentionDecisionSchema,
+    note: z.string().trim().max(500).optional(),
+  }),
+  z.strictObject({ action: z.literal("hand_back_worker"), workerId: id }),
+  z.strictObject({ action: z.literal("stop_worker"), workerId: id }),
+  z.strictObject({
+    action: z.literal("handoff_session"),
+    threadId: id,
+    reason: z
+      .string()
+      .trim()
+      .max(200)
+      .refine((t) => !t.includes("\0"))
+      .optional(),
+  }),
+  z.strictObject({
+    action: z.literal("update_task_meta"),
+    taskId: id,
+    stage: nonblankText.nullable().optional(),
+    bounce: z.boolean().optional(),
+    todos: z.array(taskTodoSchema).optional(),
+    lifecycleMode: taskLifecycleModeSchema.optional(),
+  }),
+  z.strictObject({
+    action: z.literal("rewind_checkpoint"),
+    checkpointId: id,
+    note: z
+      .string()
+      .trim()
+      .max(300)
+      .refine((t) => !t.includes("\0"))
+      .optional(),
+  }),
+  z.strictObject({
+    action: z.literal("open_workspace"),
+    topicId: id,
+    path: nonblankText,
+  }),
+  deskOpenMemoryMirrorBodySchema.and(z.object({ action: z.literal("open_memory_mirror") })),
+]);
+
+export const deskMutateMemoryBodySchema = z.union([
+  deskCreateMemoryBodySchema.and(z.object({ action: z.literal("create") })),
+  deskUpdateMemoryBodySchema.and(z.object({ action: z.literal("update"), memoryId: id })),
+  z.strictObject({ action: z.literal("delete"), memoryId: id }),
+]);
+
+export const deskMutateScheduleBodySchema = z.union([
+  deskCreateScheduleBodySchema.and(z.object({ action: z.literal("create") })),
+  z.strictObject({ action: z.literal("pause"), scheduleId: id }),
+  z.strictObject({ action: z.literal("resume"), scheduleId: id }),
+  z.strictObject({ action: z.literal("delete"), scheduleId: id }),
+  z.strictObject({
+    action: z.literal("run"),
+    scheduleId: id,
+    digestInput: z
+      .string()
+      .refine((t) => !t.includes("\0"))
+      .optional(),
+  }),
+]);
 
 export const httpEndpoints = {
   deskSnapshot: {
@@ -62,6 +124,21 @@ export const httpEndpoints = {
     path: "/api/v1/desk",
     request: { headers: privateHeaders, params: null, body: null },
     json: { 200: deskSnapshotSchema, ...commonErrors },
+  },
+  deskEvents: {
+    method: "GET",
+    path: "/api/v1/desk/events",
+    request: {
+      headers: privateHeaders.extend({ "last-event-id": z.string().max(128).optional() }),
+      params: null,
+      body: null,
+    },
+    sse: { 200: { contentType: "text/event-stream", events: deskSseEvents } },
+    json: {
+      400: apiError("invalid_event_cursor"),
+      409: apiError("event_cursor_reset"),
+      ...commonErrors,
+    },
   },
   createTopic: {
     method: "POST",
@@ -72,70 +149,30 @@ export const httpEndpoints = {
   updateTopic: {
     method: "PATCH",
     path: "/api/v1/desk/topics/:topicId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: updateTopicBodySchema,
-    },
-    json: {
-      200: deskTopicViewSchema,
-      ...mutationErrors,
-      404: apiError("topic_not_found"),
-    },
+    request: { headers: privateHeaders, params: topicParams, body: updateTopicBodySchema },
+    json: { 200: deskTopicViewSchema, ...mutationErrors, 404: apiError("topic_not_found") },
   },
-  deskSession: {
+  deskProjectView: {
     method: "GET",
-    path: "/api/v1/desk/sessions/:threadId",
-    request: { headers: privateHeaders, params: threadParams, body: null },
-    json: { 200: deskSessionSnapshotSchema, ...threadErrors },
-  },
-  deskCreateSession: {
-    method: "POST",
-    path: "/api/v1/desk/sessions",
-    request: { headers: privateHeaders, params: null, body: deskCreateSessionBodySchema },
+    path: "/api/v1/desk/projects/:topicId",
+    request: { headers: privateHeaders, params: topicParams, body: null },
     json: {
-      201: standaloneSessionSchema,
-      ...mutationErrors,
-      404: apiError("topic_not_found"),
-    },
-  },
-  deskHandoffSession: {
-    method: "POST",
-    path: "/api/v1/desk/sessions/:threadId/handoff",
-    request: {
-      headers: privateHeaders,
-      params: threadParams,
-      body: deskHandoffSessionBodySchema,
-    },
-    json: {
-      200: sessionHandoffResultSchema,
-      ...mutationErrors,
-      404: apiError("thread_not_found"),
-      409: apiError("handoff_not_supported"),
-    },
-  },
-  deskWorkspaceTree: {
-    method: "GET",
-    path: "/api/v1/desk/projects/:topicId/workspace/tree",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: null,
-    },
-    json: {
-      200: deskWorkspaceTreeResponseSchema,
+      200: z.union([
+        deskWorkspaceTreeResponseSchema,
+        deskListCheckpointsResponseSchema,
+        deskExplainFileResponseSchema,
+        stageLoopViewSchema,
+      ]),
+      400: apiError("invalid_path", "invalid_request"),
+      403: apiError("desk_meta_forbidden"),
       ...commonErrors,
       404: apiError("topic_not_found"),
     },
   },
   deskWorkspaceFile: {
     method: "GET",
-    path: "/api/v1/desk/projects/:topicId/workspace/file",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: null,
-    },
+    path: "/api/v1/desk/projects/:topicId/file",
+    request: { headers: privateHeaders, params: topicParams, body: null },
     json: {
       200: deskWorkspaceFileResponseSchema,
       400: apiError("invalid_path"),
@@ -144,150 +181,17 @@ export const httpEndpoints = {
       404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
     },
   },
-  deskWorkspaceOpen: {
+  deskCreateSession: {
     method: "POST",
-    path: "/api/v1/desk/projects/:topicId/workspace/open",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: deskWorkspaceOpenBodySchema,
-    },
-    json: {
-      200: deskWorkspaceOpenResponseSchema,
-      ...mutationErrors,
-      403: apiError("desk_meta_forbidden"),
-      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
-    },
+    path: "/api/v1/desk/sessions",
+    request: { headers: privateHeaders, params: null, body: deskCreateSessionBodySchema },
+    json: { 201: standaloneSessionSchema, ...mutationErrors, 404: apiError("topic_not_found") },
   },
-  deskListCheckpoints: {
+  deskSession: {
     method: "GET",
-    path: "/api/v1/desk/projects/:topicId/checkpoints",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: null,
-    },
-    json: {
-      200: deskListCheckpointsResponseSchema,
-      ...commonErrors,
-      404: apiError("topic_not_found"),
-    },
-  },
-  deskExplainFile: {
-    method: "GET",
-    path: "/api/v1/desk/projects/:topicId/explain",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: null,
-    },
-    json: {
-      200: deskExplainFileResponseSchema,
-      400: apiError("invalid_path"),
-      403: apiError("desk_meta_forbidden"),
-      ...commonErrors,
-      404: apiError("topic_not_found"),
-    },
-  },
-  deskRewindCheckpoint: {
-    method: "POST",
-    path: "/api/v1/desk/checkpoints/:checkpointId/rewind",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ checkpointId: id }),
-      body: deskRewindCheckpointBodySchema,
-    },
-    json: {
-      200: deskRewindCheckpointResponseSchema,
-      ...mutationErrors,
-      404: apiError("checkpoint_not_found", "workspace_not_bound", "manifest_missing"),
-    },
-  },
-  deskStageLoopView: {
-    method: "GET",
-    path: "/api/v1/desk/projects/:topicId/stage-loop",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ topicId: id }),
-      body: null,
-    },
-    json: {
-      200: stageLoopViewSchema,
-      ...commonErrors,
-      404: apiError("topic_not_found"),
-    },
-  },
-  deskUpdateTaskMeta: {
-    method: "PATCH",
-    path: "/api/v1/desk/tasks/:taskId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ taskId: id }),
-      body: deskUpdateTaskMetaBodySchema,
-    },
-    json: {
-      200: taskMetaSchema,
-      ...mutationErrors,
-      404: apiError("task_not_found"),
-    },
-  },
-  deskListMemory: {
-    method: "GET",
-    path: "/api/v1/desk/memory",
-    request: { headers: privateHeaders, params: null, body: null },
-    json: { 200: deskListMemoryResponseSchema, ...commonErrors },
-  },
-  deskCreateMemory: {
-    method: "POST",
-    path: "/api/v1/desk/memory",
-    request: { headers: privateHeaders, params: null, body: deskCreateMemoryBodySchema },
-    json: {
-      201: memoryItemSchema,
-      ...mutationErrors,
-      404: apiError("topic_not_found"),
-    },
-  },
-  deskUpdateMemory: {
-    method: "PATCH",
-    path: "/api/v1/desk/memory/:memoryId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ memoryId: id }),
-      body: deskUpdateMemoryBodySchema,
-    },
-    json: {
-      200: memoryItemSchema,
-      ...mutationErrors,
-      404: apiError("memory_not_found"),
-    },
-  },
-  deskDeleteMemory: {
-    method: "DELETE",
-    path: "/api/v1/desk/memory/:memoryId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ memoryId: id }),
-      body: null,
-    },
-    json: {
-      200: deskDeleteMemoryResponseSchema,
-      ...commonErrors,
-      404: apiError("memory_not_found"),
-    },
-  },
-  deskOpenMemoryMirror: {
-    method: "POST",
-    path: "/api/v1/desk/memory/open-mirror",
-    request: {
-      headers: privateHeaders,
-      params: null,
-      body: deskOpenMemoryMirrorBodySchema,
-    },
-    json: {
-      200: deskOpenMemoryMirrorResponseSchema,
-      ...mutationErrors,
-      404: apiError("topic_not_found", "workspace_not_bound", "file_not_found"),
-    },
+    path: "/api/v1/desk/sessions/:threadId",
+    request: { headers: privateHeaders, params: threadParams, body: null },
+    json: { 200: deskSessionSnapshotSchema, ...commonErrors, 404: apiError("thread_not_found") },
   },
   deskSendMessage: {
     method: "POST",
@@ -300,49 +204,58 @@ export const httpEndpoints = {
       409: apiError("thread_busy", "worker_human_taken_over", "submission_conflict"),
     },
   },
-  deskResolveAttention: {
+  deskAction: {
     method: "POST",
-    path: "/api/v1/desk/attention/:attentionId/resolve",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ attentionId: id }),
-      body: deskResolveAttentionBodySchema,
-    },
+    path: "/api/v1/desk/actions",
+    request: { headers: privateHeaders, params: null, body: deskActionBodySchema },
     json: {
-      200: deskResolveAttentionResponseSchema,
+      200: z.union([
+        deskResolveAttentionResponseSchema,
+        deskWorkerActionResponseSchema,
+        sessionHandoffResultSchema,
+        taskMetaSchema,
+        deskRewindCheckpointResponseSchema,
+        deskWorkspaceOpenResponseSchema,
+        deskOpenMemoryMirrorResponseSchema,
+      ]),
       ...mutationErrors,
-      404: apiError("attention_not_found"),
-      409: apiError("attention_not_open", "worker_human_taken_over", "topic_not_found"),
+      403: apiError("desk_meta_forbidden"),
+      404: apiError(
+        "attention_not_found",
+        "worker_not_found",
+        "thread_not_found",
+        "task_not_found",
+        "checkpoint_not_found",
+        "topic_not_found",
+        "workspace_not_bound",
+        "manifest_missing",
+        "file_not_found",
+      ),
+      409: apiError(
+        "attention_not_open",
+        "worker_human_taken_over",
+        "topic_not_found",
+        "not_taken_over",
+        "handoff_not_supported",
+        "worker_running",
+      ),
     },
   },
-  deskHandBackWorker: {
-    method: "POST",
-    path: "/api/v1/desk/workers/:workerId/hand-back",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ workerId: id }),
-      body: null,
-    },
-    json: {
-      200: deskWorkerActionResponseSchema,
-      ...commonErrors,
-      404: apiError("worker_not_found"),
-      409: apiError("not_taken_over"),
-    },
+  deskListMemory: {
+    method: "GET",
+    path: "/api/v1/desk/memory",
+    request: { headers: privateHeaders, params: null, body: null },
+    json: { 200: deskListMemoryResponseSchema, ...commonErrors },
   },
-  deskStopWorker: {
+  deskMutateMemory: {
     method: "POST",
-    path: "/api/v1/desk/workers/:workerId/stop",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ workerId: id }),
-      body: null,
-    },
+    path: "/api/v1/desk/memory",
+    request: { headers: privateHeaders, params: null, body: deskMutateMemoryBodySchema },
     json: {
-      200: deskWorkerActionResponseSchema,
-      ...commonErrors,
-      404: apiError("worker_not_found"),
-      409: apiError("worker_human_taken_over"),
+      200: z.union([memoryItemSchema, deskDeleteMemoryResponseSchema]),
+      201: memoryItemSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found", "memory_not_found"),
     },
   },
   deskListSchedules: {
@@ -351,75 +264,20 @@ export const httpEndpoints = {
     request: { headers: privateHeaders, params: null, body: null },
     json: { 200: deskListSchedulesResponseSchema, ...commonErrors },
   },
-  deskCreateSchedule: {
+  deskMutateSchedule: {
     method: "POST",
     path: "/api/v1/desk/schedules",
-    request: { headers: privateHeaders, params: null, body: deskCreateScheduleBodySchema },
+    request: { headers: privateHeaders, params: null, body: deskMutateScheduleBodySchema },
     json: {
+      200: z.union([
+        scheduleSchema,
+        deskDeleteScheduleResponseSchema,
+        deskRunScheduleResponseSchema,
+      ]),
       201: scheduleSchema,
       ...mutationErrors,
-      404: apiError("topic_not_found"),
-      409: apiError("invalid_schedule_cadence", "cross_topic_denied"),
-    },
-  },
-  deskUpdateSchedule: {
-    method: "PATCH",
-    path: "/api/v1/desk/schedules/:scheduleId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ scheduleId: id }),
-      body: deskUpdateScheduleBodySchema,
-    },
-    json: {
-      200: scheduleSchema,
-      ...mutationErrors,
-      404: apiError("schedule_not_found"),
-      409: apiError("schedule_already_completed"),
-    },
-  },
-  deskDeleteSchedule: {
-    method: "DELETE",
-    path: "/api/v1/desk/schedules/:scheduleId",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ scheduleId: id }),
-      body: null,
-    },
-    json: {
-      200: deskDeleteScheduleResponseSchema,
-      ...commonErrors,
-      404: apiError("schedule_not_found"),
-    },
-  },
-  deskRunScheduleNow: {
-    method: "POST",
-    path: "/api/v1/desk/schedules/:scheduleId/run",
-    request: {
-      headers: privateHeaders,
-      params: z.strictObject({ scheduleId: id }),
-      body: deskRunScheduleBodySchema,
-    },
-    json: {
-      200: deskRunScheduleResponseSchema,
-      ...mutationErrors,
-      404: apiError("schedule_not_found"),
-    },
-  },
-  deskEvents: {
-    method: "GET",
-    path: "/api/v1/desk/events",
-    request: {
-      headers: privateHeaders.extend({
-        "last-event-id": z.string().max(128).optional(),
-      }),
-      params: null,
-      body: null,
-    },
-    sse: { 200: { contentType: "text/event-stream", events: deskSseEvents } },
-    json: {
-      400: apiError("invalid_event_cursor"),
-      409: apiError("event_cursor_reset"),
-      ...commonErrors,
+      404: apiError("topic_not_found", "schedule_not_found"),
+      409: apiError("invalid_schedule_cadence", "cross_topic_denied", "schedule_already_completed"),
     },
   },
 } as const;

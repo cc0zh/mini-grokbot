@@ -15,49 +15,83 @@ import {
   topicSchema,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import { decodeText, encodeText } from "./storage-text.js";
+import { decodeText, stmt } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
 
-function taskMetaFromRow(row: Row): TaskMeta {
+interface StoredTaskMetaJson {
+  initialized?: boolean;
+  lifecycleMode?: TaskLifecycleMode;
+  stage?: string | null;
+  stageHistory?: TaskStageVisit[];
+  bounceCount?: number;
+  todos?: TaskTodo[];
+  originSessionId?: string | null;
+  originMessageId?: string | null;
+  originText?: string;
+  activeExecCount?: number;
+}
+
+export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
+  let raw: StoredTaskMetaJson = {};
+  try {
+    raw = JSON.parse(String(row.meta_json ?? "{}")) as StoredTaskMetaJson;
+  } catch {
+    return null;
+  }
+  if (!raw.initialized) return null;
+  const ts = String(row.updated_at ?? nowIso());
   return taskMetaSchema.parse({
-    taskId: row.task_id,
-    lifecycleMode: row.lifecycle_mode,
-    stage: row.stage ?? null,
-    stageHistory: JSON.parse(String(row.stage_history_json ?? "[]")),
-    bounceCount: Number(row.bounce_count ?? 0),
-    todos: JSON.parse(String(row.todos_json ?? "[]")),
-    originSessionId: row.origin_session_id ?? null,
-    originMessageId: row.origin_message_id ?? null,
-    originText: String(decodeText(row.origin_text)),
-    activeExecCount: Number(row.active_exec_count ?? 0),
-    lastHeartbeatAt: row.last_heartbeat_at,
+    taskId: String(row.id),
+    lifecycleMode: raw.lifecycleMode ?? "ephemeral",
+    stage: raw.stage ?? null,
+    stageHistory: Array.isArray(raw.stageHistory) ? raw.stageHistory : [],
+    bounceCount: Number(raw.bounceCount ?? 0),
+    todos: Array.isArray(raw.todos) ? raw.todos : [],
+    originSessionId: raw.originSessionId ?? null,
+    originMessageId: raw.originMessageId ?? null,
+    originText: typeof raw.originText === "string" ? raw.originText : "",
+    activeExecCount: Number(raw.activeExecCount ?? 0),
+    lastHeartbeatAt: String(row.last_heartbeat_at ?? ts),
     undeliveredCompletion: Number(row.undelivered_completion ?? 0) === 1,
-    updatedAt: row.updated_at,
+    updatedAt: ts,
   });
 }
 
-function checkpointFromRow(row: Row): Checkpoint {
-  return checkpointSchema.parse({
-    id: row.id,
-    topicId: row.topic_id,
-    taskId: row.task_id ?? null,
-    parentSessionId: row.parent_session_id ?? null,
-    originMessageId: row.origin_message_id ?? null,
-    stage: row.stage ?? null,
-    kind: row.kind,
-    intentSummary: String(decodeText(row.intent_summary)),
-    decisionNotes: String(decodeText(row.decision_notes)),
-    files: JSON.parse(String(row.files_json ?? "[]")),
-    transcriptRelPath: row.transcript_rel_path ?? null,
-    createdAt: row.created_at,
-  });
+function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
+  const payload: StoredTaskMetaJson = {
+    initialized: true,
+    lifecycleMode: meta.lifecycleMode,
+    stage: meta.stage,
+    stageHistory: meta.stageHistory,
+    bounceCount: meta.bounceCount,
+    todos: meta.todos,
+    originSessionId: meta.originSessionId,
+    originMessageId: meta.originMessageId,
+    originText: meta.originText,
+    activeExecCount: meta.activeExecCount,
+  };
+  stmt(
+    db,
+    `UPDATE threads
+     SET meta_json = ?, last_heartbeat_at = ?, undelivered_completion = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(
+    JSON.stringify(payload),
+    meta.lastHeartbeatAt,
+    meta.undeliveredCompletion ? 1 : 0,
+    meta.updatedAt,
+    meta.taskId,
+  );
 }
 
 export function getTaskMeta(db: DatabaseSync, taskId: string): TaskMeta | null {
-  const row = db.prepare("SELECT * FROM task_meta WHERE task_id = ?").get(taskId);
-  return row ? taskMetaFromRow(row) : null;
+  const row = stmt(
+    db,
+    "SELECT id, meta_json, last_heartbeat_at, undelivered_completion, updated_at FROM threads WHERE id = ?",
+  ).get(taskId);
+  return row ? parseTaskMetaFromThreadRow(row) : null;
 }
 
 export function ensureTaskMeta(
@@ -92,49 +126,20 @@ export function ensureTaskMeta(
       undeliveredCompletion: false,
       updatedAt: ts,
     });
-    db.prepare(
-      `INSERT INTO task_meta (
-         task_id, lifecycle_mode, stage, stage_history_json, bounce_count,
-         todos_json, origin_session_id, origin_message_id, origin_text,
-         active_exec_count, last_heartbeat_at, undelivered_completion, updated_at
-       ) VALUES (?, ?, ?, ?, 0, '[]', ?, ?, ?, 0, ?, 0, ?)`,
-    ).run(
-      meta.taskId,
-      meta.lifecycleMode,
-      meta.stage,
-      JSON.stringify(meta.stageHistory),
-      meta.originSessionId,
-      meta.originMessageId,
-      encodeText(meta.originText),
-      meta.lastHeartbeatAt,
-      meta.updatedAt,
-    );
+    writeTaskMeta(db, meta);
     return meta;
   }
-
-  const nextOriginText = input.originText ? input.originText : existing.originText;
-  const row = db
-    .prepare(
-      `UPDATE task_meta
-       SET lifecycle_mode = ?,
-           origin_session_id = COALESCE(?, origin_session_id),
-           origin_message_id = COALESCE(?, origin_message_id),
-           origin_text = ?,
-           last_heartbeat_at = ?,
-           updated_at = ?
-       WHERE task_id = ?
-       RETURNING *`,
-    )
-    .get(
-      input.lifecycleMode ?? existing.lifecycleMode,
-      input.originSessionId ?? null,
-      input.originMessageId ?? null,
-      encodeText(nextOriginText),
-      ts,
-      ts,
-      input.taskId,
-    );
-  return row ? taskMetaFromRow(row) : existing;
+  const updated = taskMetaSchema.parse({
+    ...existing,
+    lifecycleMode: input.lifecycleMode ?? existing.lifecycleMode,
+    originSessionId: input.originSessionId ?? existing.originSessionId,
+    originMessageId: input.originMessageId ?? existing.originMessageId,
+    originText: input.originText ? input.originText : existing.originText,
+    lastHeartbeatAt: ts,
+    updatedAt: ts,
+  });
+  writeTaskMeta(db, updated);
+  return updated;
 }
 
 export function validateTaskStage(
@@ -145,9 +150,7 @@ export function validateTaskStage(
   | { ok: false; code: "invalid_stage"; allowedStages: readonly string[] } {
   if (stage === undefined || stage === null) return { ok: true, stage };
   const trimmed = stage.trim();
-  if (!trimmed) {
-    return { ok: false, code: "invalid_stage", allowedStages: [...topicStages] };
-  }
+  if (!trimmed) return { ok: false, code: "invalid_stage", allowedStages: [...topicStages] };
   if (topicStages.length > 0) {
     return topicStages.includes(trimmed)
       ? { ok: true, stage: trimmed }
@@ -185,18 +188,13 @@ export function updateTaskMeta(
     const prevIdx = existing.stage ? topicStages.indexOf(existing.stage) : -1;
     const nextIdx = safePatchStage ? topicStages.indexOf(safePatchStage) : -1;
     const revisited =
-      safePatchStage !== null &&
-      existing.stageHistory.some((entry) => entry.stage === safePatchStage);
+      safePatchStage !== null && existing.stageHistory.some((e) => e.stage === safePatchStage);
     const isBounce =
       patch.bounce === true || (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx) || revisited;
-
     const lastIdx = nextHistory.length - 1;
     const prevVisit = lastIdx >= 0 ? nextHistory[lastIdx] : undefined;
     if (prevVisit && prevVisit.status === "active") {
-      nextHistory[lastIdx] = {
-        ...prevVisit,
-        status: isBounce ? "bounced" : "passed",
-      };
+      nextHistory[lastIdx] = { ...prevVisit, status: isBounce ? "bounced" : "passed" };
     }
     if (isBounce) nextBounce += 1;
     if (safePatchStage !== null) {
@@ -228,35 +226,23 @@ export function updateTaskMeta(
     }
   }
 
-  const row = db
-    .prepare(
-      `UPDATE task_meta
-       SET lifecycle_mode = ?,
-           stage = ?,
-           stage_history_json = ?,
-           bounce_count = ?,
-           todos_json = ?,
-           last_heartbeat_at = ?,
-           updated_at = ?
-       WHERE task_id = ?
-       RETURNING *`,
-    )
-    .get(
-      patch.lifecycleMode ?? existing.lifecycleMode,
-      nextStage,
-      JSON.stringify(nextHistory),
-      nextBounce,
-      JSON.stringify(patch.todos ?? existing.todos),
-      ts,
-      ts,
-      taskId,
-    );
-  return row ? taskMetaFromRow(row) : null;
+  const updated = taskMetaSchema.parse({
+    ...existing,
+    lifecycleMode: patch.lifecycleMode ?? existing.lifecycleMode,
+    stage: nextStage,
+    stageHistory: nextHistory,
+    bounceCount: nextBounce,
+    todos: patch.todos ?? existing.todos,
+    lastHeartbeatAt: ts,
+    updatedAt: ts,
+  });
+  writeTaskMeta(db, updated);
+  return updated;
 }
 
 export function touchTaskHeartbeat(db: DatabaseSync, taskId: string): void {
   const ts = nowIso();
-  db.prepare("UPDATE task_meta SET last_heartbeat_at = ?, updated_at = ? WHERE task_id = ?").run(
+  stmt(db, "UPDATE threads SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?").run(
     ts,
     ts,
     taskId,
@@ -264,18 +250,12 @@ export function touchTaskHeartbeat(db: DatabaseSync, taskId: string): void {
 }
 
 export function adjustTaskActiveExecCount(db: DatabaseSync, taskId: string, delta: number): number {
+  const existing = getTaskMeta(db, taskId);
+  if (!existing) return 0;
+  const next = Math.max(0, existing.activeExecCount + delta);
   const ts = nowIso();
-  const row = db
-    .prepare(
-      `UPDATE task_meta
-       SET active_exec_count = MAX(0, active_exec_count + ?),
-           last_heartbeat_at = ?,
-           updated_at = ?
-       WHERE task_id = ?
-       RETURNING active_exec_count`,
-    )
-    .get(delta, ts, ts, taskId);
-  return Number(row?.active_exec_count ?? 0);
+  writeTaskMeta(db, { ...existing, activeExecCount: next, lastHeartbeatAt: ts, updatedAt: ts });
+  return next;
 }
 
 export function setTaskUndeliveredCompletion(
@@ -283,78 +263,74 @@ export function setTaskUndeliveredCompletion(
   taskId: string,
   undelivered: boolean,
 ): void {
-  const ts = nowIso();
-  db.prepare(
-    "UPDATE task_meta SET undelivered_completion = ?, updated_at = ? WHERE task_id = ?",
-  ).run(undelivered ? 1 : 0, ts, taskId);
+  stmt(db, "UPDATE threads SET undelivered_completion = ?, updated_at = ? WHERE id = ?").run(
+    undelivered ? 1 : 0,
+    nowIso(),
+    taskId,
+  );
 }
 
-export function listStalledTaskCandidates(
-  db: DatabaseSync,
-  staleBeforeIso: string,
-): Array<{
-  taskId: string;
-  topicId: string;
-  taskName: string;
-  originSessionId: string | null;
-  lastHeartbeatAt: string;
-  activeExecCount: number;
-}> {
-  const rows = db
-    .prepare(
-      `SELECT t.id AS task_id, t.topic_id, t.name AS task_name, m.origin_session_id,
-              m.last_heartbeat_at, m.active_exec_count
-       FROM threads t
-       JOIN task_meta m ON m.task_id = t.id
-       WHERE t.session_kind = 'worker'
-         AND t.worker_state = 'running'
-         AND m.last_heartbeat_at < ?`,
-    )
-    .all(staleBeforeIso);
-  return rows.map((row) => ({
-    taskId: String(row.task_id),
-    topicId: String(row.topic_id),
-    taskName: String(row.task_name),
-    originSessionId: row.origin_session_id ? String(row.origin_session_id) : null,
-    lastHeartbeatAt: String(row.last_heartbeat_at),
-    activeExecCount: Number(row.active_exec_count ?? 0),
-  }));
-}
-
-export function listUndeliveredCompletedTasks(db: DatabaseSync): Array<{
-  taskId: string;
-  topicId: string;
-  taskName: string;
-  originSessionId: string | null;
-  summary: string;
-}> {
-  const rows = db
-    .prepare(
-      `SELECT t.id AS task_id, t.topic_id, t.name AS task_name, t.last_receipt_json,
-              m.origin_session_id
-       FROM threads t
-       JOIN task_meta m ON m.task_id = t.id
-       WHERE t.session_kind = 'worker'
-         AND t.worker_state = 'done'
-         AND m.undelivered_completion = 1`,
-    )
-    .all();
+export function listStalledTaskCandidates(db: DatabaseSync, staleBeforeIso: string) {
+  const rows = stmt(
+    db,
+    `SELECT id, topic_id, name, meta_json, last_heartbeat_at, undelivered_completion, updated_at
+     FROM threads
+     WHERE session_kind = 'worker' AND worker_state = 'running' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < ?`,
+  ).all(staleBeforeIso);
   return rows.map((row) => {
+    const meta = parseTaskMetaFromThreadRow(row);
+    return {
+      taskId: String(row.id),
+      topicId: String(row.topic_id),
+      taskName: String(row.name),
+      originSessionId: meta?.originSessionId ?? null,
+      lastHeartbeatAt: String(row.last_heartbeat_at),
+      activeExecCount: meta?.activeExecCount ?? 0,
+    };
+  });
+}
+
+export function listUndeliveredCompletedTasks(db: DatabaseSync) {
+  const rows = stmt(
+    db,
+    `SELECT id, topic_id, name, last_receipt_json, meta_json, last_heartbeat_at, undelivered_completion, updated_at
+     FROM threads
+     WHERE session_kind = 'worker' AND worker_state = 'done' AND undelivered_completion = 1`,
+  ).all();
+  return rows.map((row) => {
+    const meta = parseTaskMetaFromThreadRow(row);
     const receipt = row.last_receipt_json
       ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
       : null;
     return {
-      taskId: String(row.task_id),
+      taskId: String(row.id),
       topicId: String(row.topic_id),
-      taskName: String(row.task_name),
-      originSessionId: row.origin_session_id ? String(row.origin_session_id) : null,
+      taskName: String(row.name),
+      originSessionId: meta?.originSessionId ?? null,
       summary: receipt?.summary ?? "后台任务已完成（巡检补投递）。",
     };
   });
 }
 
+function checkpointFromRow(row: Row): Checkpoint {
+  return checkpointSchema.parse({
+    id: row.id,
+    topicId: row.topic_id,
+    taskId: row.task_id ?? null,
+    parentSessionId: row.parent_session_id ?? null,
+    originMessageId: row.origin_message_id ?? null,
+    stage: row.stage ?? null,
+    kind: row.kind,
+    intentSummary: String(decodeText(row.intent_summary)),
+    decisionNotes: String(decodeText(row.decision_notes)),
+    files: JSON.parse(String(row.files_json ?? "[]")),
+    transcriptRelPath: row.transcript_rel_path ?? null,
+    createdAt: row.created_at,
+  });
+}
+
 export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoopView | null {
-  const topicRow = db.prepare("SELECT * FROM topics WHERE id = ?").get(topicId);
+  const topicRow = stmt(db, "SELECT * FROM topics WHERE id = ?").get(topicId);
   if (!topicRow) return null;
   const topic = topicSchema.parse({
     id: topicRow.id,
@@ -369,46 +345,34 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     updatedAt: topicRow.updated_at,
   });
 
-  const workerRows = db
-    .prepare(
-      "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
-    )
-    .all(topicId);
-  const metaRows = db
-    .prepare(
-      `SELECT m.* FROM task_meta m
-       JOIN threads t ON t.id = m.task_id
-       WHERE t.topic_id = ?`,
-    )
-    .all(topicId);
-  const metaByTask = new Map(metaRows.map((row) => [String(row.task_id), taskMetaFromRow(row)]));
-
+  const workerRows = stmt(
+    db,
+    "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
+  ).all(topicId);
   const openAttentionTaskIds = new Set(
-    db
-      .prepare(
-        "SELECT worker_session_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL AND type != 'READY_FOR_REVIEW'",
-      )
+    stmt(
+      db,
+      "SELECT worker_session_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL AND type != 'READY_FOR_REVIEW'",
+    )
       .all(topicId)
-      .map((row) => String(row.worker_session_id)),
+      .map((r) => String(r.worker_session_id)),
   );
-
-  const allCheckpoints = db
-    .prepare("SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC")
+  const allCheckpoints = stmt(
+    db,
+    "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
+  )
     .all(topicId)
     .map(checkpointFromRow);
 
   const stageCounts: Record<string, number> = {};
-  for (const stage of topic.stages) {
-    stageCounts[stage] = 0;
-  }
-
+  for (const s of topic.stages) stageCounts[s] = 0;
   const counts: StageLoopCounts = { waitingUser: 0, inProgress: 0, bounced: 0, done: 0, total: 0 };
   const items: StageLoopItem[] = [];
 
   for (const w of workerRows) {
     const taskId = String(w.id);
     const workerState = String(w.worker_state);
-    const meta = metaByTask.get(taskId) ?? null;
+    const meta = parseTaskMetaFromThreadRow(w);
     const receipt = w.last_receipt_json
       ? workerReceiptSchema.parse(JSON.parse(String(w.last_receipt_json)))
       : null;
@@ -431,13 +395,10 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
       bucket = "done";
       counts.done += 1;
     } else {
-      bucket = "in_progress";
       counts.inProgress += 1;
     }
     counts.total += 1;
-    if (currentStage) {
-      stageCounts[currentStage] = (stageCounts[currentStage] ?? 0) + 1;
-    }
+    if (currentStage) stageCounts[currentStage] = (stageCounts[currentStage] ?? 0) + 1;
 
     const nodeByStage = new Map<string, StageLoopNode>();
     for (const visit of meta?.stageHistory ?? []) {
@@ -447,9 +408,6 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
         taskCheckpoints.filter((c) => c.stage === visit.stage).at(-1) ??
         null;
       const prev = nodeByStage.get(visit.stage);
-      const files = [
-        ...new Set([...(prev?.linkedFiles ?? []), ...(cp?.files.map((f) => f.path) ?? [])]),
-      ];
       nodeByStage.set(visit.stage, {
         stage: visit.stage,
         status: visit.status,
@@ -459,7 +417,9 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
         checkpointId: cp?.id ?? visit.checkpointId ?? prev?.checkpointId ?? null,
         intentSummary: cp?.intentSummary ?? prev?.intentSummary ?? null,
         decisionNotes: cp?.decisionNotes ?? prev?.decisionNotes ?? null,
-        linkedFiles: files,
+        linkedFiles: [
+          ...new Set([...(prev?.linkedFiles ?? []), ...(cp?.files.map((f) => f.path) ?? [])]),
+        ],
       });
     }
     for (const cp of taskCheckpoints) {
@@ -478,9 +438,6 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
       });
     }
 
-    const linkedFiles = [
-      ...new Set(taskCheckpoints.flatMap((cp) => cp.files.map((file) => file.path))),
-    ];
     items.push({
       taskId,
       title: String(w.name),
@@ -497,7 +454,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
       createdAt: String(w.created_at),
       updatedAt: String(w.updated_at),
       nodes: [...nodeByStage.values()],
-      linkedFiles,
+      linkedFiles: [...new Set(taskCheckpoints.flatMap((cp) => cp.files.map((f) => f.path)))],
       checkpoints: taskCheckpoints,
     });
   }

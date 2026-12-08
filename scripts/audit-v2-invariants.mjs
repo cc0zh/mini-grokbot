@@ -16,6 +16,7 @@ const ENCODED_COLUMNS = new Map([
   ["schedules", new Set(["task_prompt"])],
   ["pending_user_queue", new Set(["text"])],
   ["steered_receipts", new Set(["text"])],
+  ["runtime_queue", new Set(["text"])],
   ["threads", new Set(["handoff_summary"])],
   ["task_meta", new Set(["origin_text"])],
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],

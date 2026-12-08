@@ -1,11 +1,11 @@
 {
   "planes": {
-    "contracts": 9,
-    "governance": 3,
+    "contracts": 8,
+    "governance": 2,
     "orchestration": 15,
     "runtime": 13,
-    "state": 11,
-    "transport": 5,
+    "state": 12,
+    "transport": 2,
     "web": 26
   },
   "planeEdges": [
@@ -23,24 +23,18 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 18,
+  "schemaVersion": 19,
   "tables": [
     "attention_items",
     "bots",
     "checkpoints",
     "memory_items",
     "messages",
-    "pending_updates",
-    "pending_user_queue",
-    "run_bots",
     "runs",
+    "runtime_queue",
     "schedules",
-    "steered_receipts",
-    "task_meta",
     "threads",
-    "topic_focus_leases",
-    "topics",
-    "worker_runtime_meta"
+    "topics"
   ],
   "tools": [
     "create_topic (control)",
@@ -63,35 +57,20 @@
     "write_project_file (write)"
   ],
   "endpoints": [
-    "DELETE /api/v1/desk/memory/:memoryId (deskDeleteMemory)",
-    "DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)",
     "GET /api/v1/desk (deskSnapshot)",
     "GET /api/v1/desk/events (deskEvents)",
     "GET /api/v1/desk/memory (deskListMemory)",
-    "GET /api/v1/desk/projects/:topicId/checkpoints (deskListCheckpoints)",
-    "GET /api/v1/desk/projects/:topicId/explain (deskExplainFile)",
-    "GET /api/v1/desk/projects/:topicId/stage-loop (deskStageLoopView)",
-    "GET /api/v1/desk/projects/:topicId/workspace/file (deskWorkspaceFile)",
-    "GET /api/v1/desk/projects/:topicId/workspace/tree (deskWorkspaceTree)",
+    "GET /api/v1/desk/projects/:topicId (deskProjectView)",
+    "GET /api/v1/desk/projects/:topicId/file (deskWorkspaceFile)",
     "GET /api/v1/desk/schedules (deskListSchedules)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
-    "PATCH /api/v1/desk/memory/:memoryId (deskUpdateMemory)",
-    "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
-    "PATCH /api/v1/desk/tasks/:taskId (deskUpdateTaskMeta)",
     "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
-    "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
-    "POST /api/v1/desk/checkpoints/:checkpointId/rewind (deskRewindCheckpoint)",
-    "POST /api/v1/desk/memory (deskCreateMemory)",
-    "POST /api/v1/desk/memory/open-mirror (deskOpenMemoryMirror)",
-    "POST /api/v1/desk/projects/:topicId/workspace/open (deskWorkspaceOpen)",
-    "POST /api/v1/desk/schedules (deskCreateSchedule)",
-    "POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)",
+    "POST /api/v1/desk/actions (deskAction)",
+    "POST /api/v1/desk/memory (deskMutateMemory)",
+    "POST /api/v1/desk/schedules (deskMutateSchedule)",
     "POST /api/v1/desk/sessions (deskCreateSession)",
-    "POST /api/v1/desk/sessions/:threadId/handoff (deskHandoffSession)",
     "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
-    "POST /api/v1/desk/topics (createTopic)",
-    "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
-    "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)"
+    "POST /api/v1/desk/topics (createTopic)"
   ],
   "sseEvents": [
     "desk.run_finished",

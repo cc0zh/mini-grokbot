@@ -6,7 +6,6 @@ import {
   workerReceiptSchema,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import { compileLawsFromMemoryItems } from "../governance/law-gate.js";
 import {
   createToolGate,
   extractToolGateDenialCode,
@@ -80,10 +79,6 @@ export async function executeWorkerTurn({
   getPaidLlmCallCount: () => number;
 }): Promise<WorkerTurnOutput> {
   const blockedToolAttempts: DeskBlockedToolAttempt[] = [];
-  const compiledLaws = compileLawsFromMemoryItems([
-    ...(input.hardRules?.global ?? []),
-    ...(input.hardRules?.topic ?? []),
-  ]);
   const workerGate = createToolGate({
     runId: input.runId,
     threadId: input.threadId,
@@ -94,7 +89,6 @@ export async function executeWorkerTurn({
     topicId: input.topic.id,
     capabilityRegistry,
     resolveTargetTopicId: input.resolveTargetTopicId,
-    laws: compiledLaws,
   });
 
   let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;

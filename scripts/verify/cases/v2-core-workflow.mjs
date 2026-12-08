@@ -227,7 +227,7 @@ console.log("normalized");
     });
 
     // 2. Verify workspace tree & preview & traversal blocking
-    const tree = await api("GET", "/api/v1/desk/projects/proj-interview/workspace/tree");
+    const tree = await api("GET", "/api/v1/desk/projects/proj-interview?view=tree");
     assert.equal(tree.status, 200);
     const paths = tree.json.entries.map((e) => e.path);
     assert(paths.includes("resume/main.md"));
@@ -237,7 +237,7 @@ console.log("normalized");
 
     const csvPreview = await api(
       "GET",
-      "/api/v1/desk/projects/proj-interview/workspace/file?path=tracker.csv",
+      "/api/v1/desk/projects/proj-interview/file?path=tracker.csv",
     );
     assert.equal(csvPreview.status, 200);
     assert.equal(csvPreview.json.preview.previewKind, "csv");
@@ -245,24 +245,26 @@ console.log("normalized");
 
     const htmlRaw = await api(
       "GET",
-      "/api/v1/desk/projects/proj-interview/workspace/file?path=score-chart.html&raw=1",
+      "/api/v1/desk/projects/proj-interview/file?path=score-chart.html&raw=1",
     );
     assert.equal(htmlRaw.status, 200);
     assert(htmlRaw.text.includes("<h1>Interview Progress</h1>"));
 
     const traversal = await api(
       "GET",
-      "/api/v1/desk/projects/proj-interview/workspace/file?path=../secret.txt",
+      "/api/v1/desk/projects/proj-interview/file?path=../secret.txt",
     );
     assert.equal(traversal.status, 400);
 
     const deskBlocked = await api(
       "GET",
-      "/api/v1/desk/projects/proj-interview/workspace/file?path=.desk/checkpoints/x.json",
+      "/api/v1/desk/projects/proj-interview/file?path=.desk/checkpoints/x.json",
     );
     assert.equal(deskBlocked.status, 403);
 
-    const opened = await api("POST", "/api/v1/desk/projects/proj-interview/workspace/open", {
+    const opened = await api("POST", "/api/v1/desk/actions", {
+      action: "open_workspace",
+      topicId: "proj-interview",
       path: "resume/main.md",
     });
     assert.equal(opened.status, 200);
@@ -351,7 +353,7 @@ console.log("normalized");
     // 6. Check Explain decision chain & Stage Loop View & Rewind
     const explain = await api(
       "GET",
-      "/api/v1/desk/projects/proj-interview/explain?path=resume/main.md",
+      "/api/v1/desk/projects/proj-interview?view=explain&path=resume/main.md",
     );
     assert.equal(explain.status, 200);
     assert.equal(explain.json.history.length, 2, "Explain shows both v2 and v1 checkpoints");
@@ -361,7 +363,9 @@ console.log("normalized");
     );
 
     const cp1Id = explain.json.history.at(-1).checkpointId;
-    const rewindRes = await api("POST", `/api/v1/desk/checkpoints/${cp1Id}/rewind`, {
+    const rewindRes = await api("POST", "/api/v1/desk/actions", {
+      action: "rewind_checkpoint",
+      checkpointId: cp1Id,
       note: "回退对比 v1",
     });
     assert.equal(rewindRes.status, 200);
@@ -369,7 +373,7 @@ console.log("normalized");
     const restoredResume = await readFile(join(interviewDir, "resume", "main.md"), "utf8");
     assert(restoredResume.includes("# 精修简历 v1"), "Rewind restored resume/main.md back to v1");
 
-    const loopView = await api("GET", "/api/v1/desk/projects/proj-interview/stage-loop");
+    const loopView = await api("GET", "/api/v1/desk/projects/proj-interview?view=stage-loop");
     assert.equal(loopView.status, 200);
     assert.deepEqual(loopView.json.stages, ["JD", "简历", "一面", "复盘", "终面", "Offer"]);
     assert.equal(loopView.json.counts.total, 1);
@@ -403,7 +407,7 @@ console.log("normalized");
     try {
       db.prepare("UPDATE threads SET worker_state = 'running' WHERE id = ?").run(taskId);
       db.prepare(
-        "UPDATE task_meta SET last_heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE task_id = ?",
+        "UPDATE threads SET last_heartbeat_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
       ).run(taskId);
     } finally {
       db.close();

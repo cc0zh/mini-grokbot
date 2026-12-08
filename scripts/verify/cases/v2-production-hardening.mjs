@@ -292,7 +292,7 @@ export default async function verifyV2ProductionHardening() {
     assert.equal(doneMessages.length, 1, "worker_done callback must be delivered exactly once");
 
     // Checkpoints created cleanly without |---| table artifacts
-    const cps1 = (await api(`/api/v1/desk/projects/${createdTopicId}/checkpoints`)).body
+    const cps1 = (await api(`/api/v1/desk/projects/${createdTopicId}?view=checkpoints`)).body
       .checkpoints;
     assert.equal(cps1.length, 1);
     assert(cps1[0].files.length >= 1, "checkpoint must contain changed files");
@@ -300,9 +300,13 @@ export default async function verifyV2ProductionHardening() {
     assert(cps1[0].intentSummary.includes("核心结论"));
 
     // Task meta HTTP PATCH rejects invalid stage & preserves valid "成稿"
-    const badPatch = await api(`/api/v1/desk/tasks/${createdWorkerId}`, {
-      method: "PATCH",
-      body: { stage: "不存在的长句子阶段名称" },
+    const badPatch = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "update_task_meta",
+        taskId: createdWorkerId,
+        stage: "不存在的长句子阶段名称",
+      },
     });
     assert.equal(badPatch.status, 400);
 
@@ -314,7 +318,7 @@ export default async function verifyV2ProductionHardening() {
     });
     assert.equal(msg2.status, 200);
     await waitSecretaryDone(2);
-    const cps2 = (await api(`/api/v1/desk/projects/${createdTopicId}/checkpoints`)).body
+    const cps2 = (await api(`/api/v1/desk/projects/${createdTopicId}?view=checkpoints`)).body
       .checkpoints;
     assert.equal(
       cps2.length,
@@ -362,7 +366,7 @@ export default async function verifyV2ProductionHardening() {
     );
     assert.equal(openItems.filter((item) => item.type === "NEED_DECISION").length, 1);
 
-    const cpsBroken = (await api(`/api/v1/desk/projects/${brokenTopic.id}/checkpoints`)).body
+    const cpsBroken = (await api(`/api/v1/desk/projects/${brokenTopic.id}?view=checkpoints`)).body
       .checkpoints;
     assert.equal(cpsBroken.length, 0, "escalated blocked task must create 0 empty checkpoints");
 
@@ -371,7 +375,7 @@ export default async function verifyV2ProductionHardening() {
     const checkDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const stillPending = checkDb
-        .prepare("SELECT count(*) AS cnt FROM task_meta WHERE undelivered_completion = 1")
+        .prepare("SELECT count(*) AS cnt FROM threads WHERE undelivered_completion = 1")
         .get().cnt;
       assert.equal(Number(stillPending), 0);
     } finally {

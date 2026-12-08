@@ -487,61 +487,40 @@ export class DeskCoordinator {
     return handBackWorkerOp(this.ctx, workerId);
   }
 
-  listMemory(filter?: Parameters<typeof listMemoryOp>[1]) {
-    return listMemoryOp(this.ctx, filter);
-  }
+  listMemory = (filter?: Parameters<typeof listMemoryOp>[1]) => listMemoryOp(this.ctx, filter);
 
-  createMemory(body: DeskCreateMemoryBody) {
-    return createMemoryOp(this.ctx, body);
-  }
+  createMemory = (body: DeskCreateMemoryBody) => createMemoryOp(this.ctx, body);
 
-  updateMemory(memoryId: string, patch: DeskUpdateMemoryBody) {
-    return updateMemoryOp(this.ctx, memoryId, patch);
-  }
+  updateMemory = (memoryId: string, patch: DeskUpdateMemoryBody) =>
+    updateMemoryOp(this.ctx, memoryId, patch);
 
-  deleteMemory(memoryId: string) {
-    return deleteMemoryOp(this.ctx, memoryId);
-  }
+  deleteMemory = (memoryId: string) => deleteMemoryOp(this.ctx, memoryId);
 
-  openMemoryMirror(body: DeskOpenMemoryMirrorBody) {
-    return openMemoryMirrorOp(this.ctx, body);
-  }
+  openMemoryMirror = (body: DeskOpenMemoryMirrorBody) => openMemoryMirrorOp(this.ctx, body);
 
-  stopWorker(workerId: string) {
-    return stopWorkerOp(this.ctx, workerId);
-  }
+  stopWorker = (workerId: string) => stopWorkerOp(this.ctx, workerId);
 
   getTopicById(topicId: string): Topic | null {
     return this.store.transaction(() => this.store.getTopic(topicId), "BEGIN");
   }
 
-  createStandaloneSession(body: DeskCreateSessionBody) {
-    return createStandaloneSessionOp(this.ctx, body);
-  }
+  createStandaloneSession = (body: DeskCreateSessionBody) =>
+    createStandaloneSessionOp(this.ctx, body);
 
-  handoffSession(threadId: string, reason?: string) {
-    return handoffSessionOp(this.ctx, threadId, reason);
-  }
+  handoffSession = (threadId: string, reason?: string) =>
+    handoffSessionOp(this.ctx, threadId, reason);
 
-  getStageLoopView(topicId: string) {
-    return getStageLoopViewOp(this.ctx, topicId);
-  }
+  getStageLoopView = (topicId: string) => getStageLoopViewOp(this.ctx, topicId);
 
-  updateTaskMeta(taskId: string, body: DeskUpdateTaskMetaBody) {
-    return updateTaskMetaOp(this.ctx, taskId, body);
-  }
+  updateTaskMeta = (taskId: string, body: DeskUpdateTaskMetaBody) =>
+    updateTaskMetaOp(this.ctx, taskId, body);
 
-  listCheckpoints(topicId: string) {
-    return listCheckpointsOp(this.ctx, topicId);
-  }
+  listCheckpoints = (topicId: string) => listCheckpointsOp(this.ctx, topicId);
 
-  explainFile(topicId: string, relPath: string) {
-    return explainFileOp(this.ctx, topicId, relPath);
-  }
+  explainFile = (topicId: string, relPath: string) => explainFileOp(this.ctx, topicId, relPath);
 
-  rewindCheckpoint(checkpointId: string, note?: string) {
-    return rewindCheckpointOp(this.ctx, checkpointId, note);
-  }
+  rewindCheckpoint = (checkpointId: string, note?: string) =>
+    rewindCheckpointOp(this.ctx, checkpointId, note);
 
   runWatchdogTick(nowMs?: number) {
     return this.taskWatchdog.tick(nowMs);
@@ -580,7 +559,16 @@ export class DeskCoordinator {
       (reason, refs) => this.emitUpdate(reason, refs),
       (input, nowMs) => this.evaluateScheduleWithLease(input, nowMs),
       scheduleId,
-      options,
+      {
+        ...options,
+        onLaunchWorker: (workerSessionId, taskPrompt) => {
+          setImmediate(() =>
+            this.runGuarded("schedule_worker_dispatch", () =>
+              this.ctx.runWorkerInBackground(workerSessionId, taskPrompt),
+            ),
+          );
+        },
+      },
     );
   }
 

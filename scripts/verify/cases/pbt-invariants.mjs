@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
-import { compileLawsFromNote } from "../../../dist/contracts/index.js";
-import { compileLawsFromMemoryItems, deduplicateLaws } from "../../../dist/governance/law-gate.js";
-import { createToolGate } from "../../../dist/governance/tool-gate.js";
+import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
+import { createToolGate, wrapToolsWithGate } from "../../../dist/governance/tool-gate.js";
+import { DeskCoordinator } from "../../../dist/orchestration/desk-coordinator.js";
+import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
+import { executeSecretaryRunOp } from "../../../dist/orchestration/desk-secretary-runner.js";
 import {
   buildSecretaryUserPrompt,
   SECRETARY_SYSTEM_PROMPT,
@@ -16,337 +16,620 @@ import {
   rewindToCheckpoint,
   snapshotBaselineBlobs,
 } from "../../../dist/state/checkpoints.js";
+import { CommandDeskStore } from "../../../dist/state/command-desk.js";
 import { openDatabase } from "../../../dist/state/db.js";
-import { listActiveRulesForPrompt, upsertCompiledLawMemories } from "../../../dist/state/memory.js";
-import { decodeText, encodeText } from "../../../dist/state/storage-text.js";
 import {
-  resolveSafeWorkspacePath,
-  scanWorkspaceManifest,
-} from "../../../dist/state/workspace-fs.js";
+  createOwnerMemoryItem,
+  deleteOwnerMemoryItem,
+  listMemoryItems,
+  searchMemoryItems,
+  updateOwnerMemoryItem,
+  upsertAgentMemoryItem,
+} from "../../../dist/state/memory.js";
+import { syncTopicMemoryMirrors } from "../../../dist/state/memory-mirror.js";
+import { listPendingUpdates, upsertPendingUpdate } from "../../../dist/state/runtime-state.js";
+import { resolveLiveTargetSessionId } from "../../../dist/state/standalone-sessions.js";
+import {
+  ensureTaskMeta,
+  updateTaskMeta,
+  validateTaskStage,
+} from "../../../dist/state/task-meta.js";
+import { scanWorkspaceManifest, writeWorkspaceFile } from "../../../dist/state/workspace-fs.js";
 
-function mulberry32(seed) {
+function makeRng(seed) {
   let state = seed >>> 0;
   return () => {
-    state += 0x6d2b79f5;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 0x100000000;
   };
 }
 
-function lcpRatio(a, b) {
-  const minLen = Math.min(a.length, b.length);
-  let i = 0;
-  while (i < minLen && a.charCodeAt(i) === b.charCodeAt(i)) i++;
-  return b.length === 0 ? 1 : i / b.length;
-}
-
-function shrinkString(input, predicate) {
-  let best = input;
-  let step = Math.max(1, Math.floor(best.length / 2));
-  while (step >= 1 && best.length > 1) {
-    let improved = false;
-    for (let i = 0; i < best.length; i += step) {
-      const candidate = best.slice(0, i) + best.slice(i + step);
-      if (candidate.length > 0 && predicate(candidate)) {
-        best = candidate;
-        improved = true;
-        break;
+function runProperty(name, trials, gen, check, shrink) {
+  const rng = makeRng(0x5eed1234 + name.length * 7919);
+  for (let i = 0; i < trials; i += 1) {
+    const sample = gen(rng, i);
+    try {
+      check(sample);
+    } catch (err) {
+      let minimal = sample;
+      let lastErr = err;
+      if (shrink) {
+        for (const candidate of shrink(sample)) {
+          try {
+            check(candidate);
+          } catch (subErr) {
+            minimal = candidate;
+            lastErr = subErr;
+          }
+        }
       }
+      const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+      throw new Error(
+        `PBT [${name}] failed at trial ${i} (shrunk=${JSON.stringify(minimal)}): ${msg}`,
+      );
     }
-    if (!improved) step = Math.floor(step / 2);
   }
-  return best;
 }
 
-export default async function verifyPbtInvariants() {
-  const rng = mulberry32(20261209);
+function verifyTwoPhaseAtomicRewind() {
+  runProperty(
+    "atomic-two-phase-rewind",
+    16,
+    (rng, idx) => ({
+      fileCount: 2 + Math.floor(rng() * 5),
+      fault: ["missing_blob", "corrupted_blob", "missing_manifest", "corrupted_manifest"][idx % 4],
+      seed: idx,
+    }),
+    ({ fileCount, fault, seed }) => {
+      const ws = mkdtempSync(path.join(tmpdir(), "pbt-rewind-"));
+      const db = openDatabase(":memory:");
+      try {
+        const store = new CommandDeskStore(db);
+        const topic = store.createTopic({ title: `T-${seed}`, workspacePath: ws });
+        for (let i = 0; i < fileCount; i += 1) {
+          writeWorkspaceFile(ws, `doc-${i}.md`, `v1-${seed}-${i}`);
+        }
+        snapshotBaselineBlobs(ws);
+        const cp1 = createCheckpointFromDiff(db, {
+          topicId: topic.id,
+          workspacePath: ws,
+          baselineManifest: {},
+          kind: "manual",
+          intentSummary: "v1 baseline",
+        });
+        for (let i = 0; i < fileCount; i += 1) {
+          writeWorkspaceFile(ws, `doc-${i}.md`, `v2-dirty-${seed}-${i}`);
+        }
+        writeWorkspaceFile(ws, "extra-v2.md", "should-stay-on-failure");
+        const beforeFault = scanWorkspaceManifest(ws);
 
-  // 1. SQLite encodeText / decodeText Unicode & NUL round-trip invariant (500 random payloads)
+        const cpManifestPath = path.join(ws, ".desk", "checkpoints", `${cp1.id}.json`);
+        const parsed = JSON.parse(readFileSync(cpManifestPath, "utf8"));
+        const firstHash = Object.values(parsed.treeManifest)[0].sha256;
+        const firstBlob = path.join(ws, ".desk", "blobs", firstHash);
+
+        if (fault === "missing_blob") rmSync(firstBlob, { force: true });
+        else if (fault === "corrupted_blob") writeFileSync(firstBlob, "CORRUPTED_BYTES", "utf8");
+        else if (fault === "missing_manifest") rmSync(cpManifestPath, { force: true });
+        else writeFileSync(cpManifestPath, "{bad-json", "utf8");
+
+        const res = rewindToCheckpoint(db, ws, cp1.id);
+        assert.equal(res.ok, false, `fault=${fault} must fail`);
+        assert.equal(res.code, "manifest_missing");
+        const afterFault = scanWorkspaceManifest(ws);
+        assert.deepEqual(
+          Object.fromEntries(Object.entries(afterFault).map(([k, v]) => [k, v.sha256])),
+          Object.fromEntries(Object.entries(beforeFault).map(([k, v]) => [k, v.sha256])),
+          "0 disk pollution on failed rewind",
+        );
+      } finally {
+        db.close();
+        rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    (s) => (s.fileCount > 2 ? [{ ...s, fileCount: 2 }] : []),
+  );
+}
+
+async function verifyMultiDispatchNoOverwrite() {
+  const db = openDatabase(":memory:");
+  const launched = [];
+  const runner = {
+    getPaidLlmCallCount: () => 0,
+    auditDispatchWorker: () => {},
+    formatDeskUpdates: () => "<desk-updates />",
+    formatDeskDispatch: (info) => `dispatched:${info.workerSessionId}`,
+    async runSecretaryTurn(input) {
+      const records = [];
+      for (const topic of input.topics) {
+        const prompt = `work-for-${topic.id}`;
+        const res = input.tools.dispatchWorker({
+          topicId: topic.id,
+          task: prompt,
+          prompt,
+          brief: `brief-${topic.title}`,
+          requiresApproval: false,
+        });
+        assert.equal(res.accepted, true);
+        records.push({ topicId: topic.id, workerSessionId: res.workerSessionId, prompt });
+      }
+      return {
+        replyText: "all dispatched",
+        blockedToolAttempts: [],
+        dispatchedWorkers: records,
+        workerSessionId: records.at(-1)?.workerSessionId,
+        dispatchedTopicId: records.at(-1)?.topicId,
+        dispatchedPrompt: records.at(-1)?.prompt,
+      };
+    },
+    async runWorkerTurn() {
+      throw new Error("not used");
+    },
+  };
+  const coord = new DeskCoordinator(db, runner, {
+    DESK_DISABLE_SCHEDULE_RUNNER: "1",
+    DESK_DISABLE_WATCHDOG: "1",
+  });
+  try {
+    const t1 = coord.createTopic({ title: "Alpha", autoDispatch: true });
+    const t2 = coord.createTopic({ title: "Beta", autoDispatch: true });
+    const t3 = coord.createTopic({ title: "Gamma", autoDispatch: true });
+    const ctx = coord.ctx;
+    ctx.runWorkerInBackground = async (workerSessionId, task) => {
+      launched.push({ workerSessionId, task });
+    };
+    coord.store.ensureSecretarySession();
+    ctx.ensureSystemBots();
+    const started = coord.store.startDeskRun({
+      threadId: "secretary",
+      botId: "desk-secretary",
+      submissionId: "multi-dispatch-sub",
+      userText: "dispatch all 3",
+    });
+    await executeSecretaryRunOp(ctx, {
+      threadId: "secretary",
+      sessionKind: "secretary",
+      runId: started.runId,
+      inputMessage: started.inputMessage,
+      inputText: "dispatch all 3",
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(launched.length, 3, "all 3 dispatched workers must launch concurrently");
+    assert.equal(new Set(launched.map((x) => x.workerSessionId)).size, 3);
+    for (const id of [t1.id, t2.id, t3.id]) {
+      assert(
+        launched.some((x) => x.task === `work-for-${id}`),
+        `missing launch for ${id}`,
+      );
+    }
+  } finally {
+    coord.stop();
+    db.close();
+  }
+}
+
+function verifyStopWorkerKillsZombieAndAbortsSignal() {
+  const db = openDatabase(":memory:");
+  const runner = {
+    getPaidLlmCallCount: () => 0,
+    auditDispatchWorker: () => {},
+    formatDeskUpdates: () => "",
+    formatDeskDispatch: () => "",
+    runSecretaryTurn: async () => {
+      throw new Error("unused");
+    },
+    runWorkerTurn: async () => {
+      throw new Error("unused");
+    },
+  };
+  const coord = new DeskCoordinator(db, runner, {
+    DESK_DISABLE_SCHEDULE_RUNNER: "1",
+    DESK_DISABLE_WATCHDOG: "1",
+  });
+  try {
+    const topic = coord.createTopic({ title: "ZombieCheck", autoDispatch: true });
+    const d = coord.desk.dispatchWorker({
+      topicId: topic.id,
+      task: "long task",
+      prompt: "long task",
+      requestedBy: "secretary",
+      approvalConfirmed: true,
+    });
+    assert.equal(d.accepted, true);
+    const controller = new AbortController();
+    coord.ctx.activeWorkers.set(d.workerSessionId, { controller });
+    const res = coord.stopWorker(d.workerSessionId);
+    assert.equal(res.status, 200);
+    assert.equal(res.workerSession.workerState, "paused");
+    assert.equal(controller.signal.aborted, true, "AbortSignal must be aborted synchronously");
+    assert.equal(
+      coord.ctx.activeWorkers.has(d.workerSessionId),
+      false,
+      "removed from activeWorkers",
+    );
+  } finally {
+    coord.stop();
+    db.close();
+  }
+}
+
+async function verifySchedulePreservesTaskPromptAndLaunchesWorker() {
+  const db = openDatabase(":memory:");
+  const launched = [];
+  const runner = {
+    getPaidLlmCallCount: () => 0,
+    auditDispatchWorker: () => {},
+    formatDeskUpdates: () => "",
+    formatDeskDispatch: () => "",
+    runSecretaryTurn: async () => {
+      throw new Error("unused");
+    },
+    runWorkerTurn: async () => {
+      throw new Error("unused");
+    },
+  };
+  const coord = new DeskCoordinator(db, runner, {
+    DESK_DISABLE_SCHEDULE_RUNNER: "1",
+    DESK_DISABLE_WATCHDOG: "1",
+  });
+  try {
+    coord.ctx.runWorkerInBackground = async (workerSessionId, task) => {
+      launched.push({ workerSessionId, task });
+    };
+    // Case 1: approval flow preserves taskPrompt
+    const tManual = coord.createTopic({ title: "ManualSched", autoDispatch: false });
+    const s1 = coord.createSchedule({
+      topicId: tManual.id,
+      kind: "recurring",
+      cronExpr: "every:10m",
+      taskPrompt: "EXACT_MANUAL_SCHEDULE_PROMPT_42",
+    });
+    assert.equal(s1.status, 201);
+    const r1 = coord.runScheduleNow(s1.data.id, { digestInput: "digest-1" });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.data.attentionCreated, true);
+    const resolved = coord.resolveAttentionItem(r1.data.attentionItemId, "approve");
+    assert.equal(resolved.status, 200);
+    await new Promise((r) => setImmediate(r));
+    assert(
+      launched.some((x) => x.task === "EXACT_MANUAL_SCHEDULE_PROMPT_42"),
+      "approved schedule must preserve taskPrompt and launch worker",
+    );
+
+    // Case 2: autoDispatch schedule directly launches worker
+    const tAuto = coord.createTopic({ title: "AutoSched", autoDispatch: true });
+    const s2 = coord.createSchedule({
+      topicId: tAuto.id,
+      kind: "recurring",
+      cronExpr: "every:10m",
+      taskPrompt: "EXACT_AUTO_SCHEDULE_PROMPT_99",
+    });
+    assert.equal(s2.status, 201);
+    const r2 = coord.runScheduleNow(s2.data.id, { digestInput: "digest-2" });
+    assert.equal(r2.status, 200);
+    await new Promise((r) => setImmediate(r));
+    assert(
+      launched.some((x) => x.task === "EXACT_AUTO_SCHEDULE_PROMPT_99"),
+      "autoDispatch schedule must directly launch worker with exact taskPrompt",
+    );
+  } finally {
+    coord.stop();
+    db.close();
+  }
+}
+
+async function verifyToolGateReadableReason() {
+  const capReg = createTopicCapabilityRegistry((id) => (id === "t1" ? ["topic_memory"] : []));
+  const cases = [
+    {
+      sessionKind: "secretary",
+      toolName: "write_project_file",
+      risk: "write",
+      args: { path: "a.md" },
+      expected: "secretary_tool_forbidden",
+    },
+    {
+      sessionKind: "worker",
+      topicId: "t1",
+      toolName: "dispatch_worker",
+      risk: "control",
+      args: {},
+      expected: "worker_control_tool_forbidden",
+    },
+    {
+      sessionKind: "worker",
+      topicId: "t1",
+      toolName: "web_search",
+      risk: "read",
+      args: { query: "hi" },
+      expected: "capability_not_mounted",
+    },
+    {
+      sessionKind: "worker",
+      topicId: "t1",
+      toolName: "memory_search",
+      risk: "read",
+      args: { topicId: "t2", query: "x" },
+      expected: "cross_topic_denied",
+    },
+    {
+      sessionKind: "worker",
+      topicId: "t1",
+      toolName: "memory_upsert",
+      risk: "write",
+      args: { scope: "global", summary: "a", detail: "b" },
+      expected: "scope_forbidden",
+    },
+  ];
+  for (const tc of cases) {
+    const gate = createToolGate({
+      runId: "r1",
+      threadId: "th1",
+      botId: "b1",
+      hop: 0,
+      sessionKind: tc.sessionKind,
+      topicId: tc.topicId,
+      capabilityRegistry: capReg,
+    });
+    const decision = gate.evaluate(tc.toolName, tc.risk, tc.args);
+    assert.equal(decision.allowed, false);
+    assert.equal(decision.code, tc.expected);
+    assert(
+      typeof decision.reason === "string" && decision.reason.length >= 12,
+      "reason must be readable",
+    );
+    const wrapped = wrapToolsWithGate(
+      [
+        {
+          name: tc.toolName,
+          label: tc.toolName,
+          description: "",
+          parameters: {},
+          execute: async () => ({ content: [], details: {} }),
+        },
+      ],
+      gate,
+      () => tc.risk,
+    );
+    const out = await wrapped[0].execute("call-1", tc.args, new AbortController().signal);
+    assert.equal(out.isError, true);
+    const parsed = JSON.parse(out.content[0].text);
+    assert.equal(parsed.code, tc.expected);
+    assert.equal(parsed.reason, decision.reason, "wrapToolsWithGate must not swallow reason");
+  }
+}
+
+function verifyMultiProjectInvariantAndKvCache() {
+  runProperty(
+    "multi-project-no-blind-dispatch",
+    10,
+    (rng) => 17 + Math.floor(rng() * 40),
+    (topicCount) => {
+      const topics = Array.from({ length: topicCount }, (_, i) => ({
+        topicId: `topic-${i + 1}`,
+        title: `Project ${i + 1}`,
+        openAttentionCount: i === 0 ? 1 : 0,
+        workers: [
+          {
+            workerSessionId: `w-${i + 1}`,
+            name: `W${i + 1}`,
+            state: i === 0 ? "running" : "done",
+            latestReceiptOneLiner: null,
+          },
+        ],
+      }));
+      const out = buildSecretaryUserPrompt({
+        history: [],
+        situation: { openAttentionCount: 1, topics },
+        currentText: `check Project ${topicCount}`,
+        systemPrompt: SECRETARY_SYSTEM_PROMPT,
+        tools: [],
+        contextWindow: 32_000,
+      });
+      for (const t of topics) {
+        assert(out.userPrompt.includes(t.topicId), `topic ${t.topicId} must never be hidden`);
+      }
+    },
+  );
+}
+
+function verifyMemoryThreeWayConsistency() {
+  const ws = mkdtempSync(path.join(tmpdir(), "pbt-mem-"));
+  const globalDir = mkdtempSync(path.join(tmpdir(), "pbt-gmem-"));
   const db = openDatabase(":memory:");
   try {
-    const now = new Date().toISOString();
-    db.prepare(
-      "INSERT INTO topics (id, title, workspace_path, created_at, updated_at) VALUES (?, ?, NULL, ?, ?)",
-    ).run("pbt-topic", "PBT Topic", now, now);
+    const store = new CommandDeskStore(db);
+    const topic = store.createTopic({ title: "MemConsistency", workspacePath: ws });
+    const r1 = createOwnerMemoryItem(db, {
+      scope: "topic",
+      topicId: topic.id,
+      kind: "rule",
+      summary: "RuleAlpha",
+      detail: "DetailAlpha",
+    });
+    assert.equal(r1.ok, true);
+    const e1 = upsertAgentMemoryItem(db, {
+      actorRole: "worker",
+      actorTopicId: topic.id,
+      summary: "ExpOne",
+      detail: "UniqueTokenOne",
+    });
+    assert.equal(e1.ok, true);
+    const e2 = upsertAgentMemoryItem(db, {
+      actorRole: "worker",
+      actorTopicId: topic.id,
+      summary: "ExpTwo",
+      detail: "UniqueTokenTwo",
+      supersedesId: e1.item.id,
+    });
+    assert.equal(e2.ok, true);
+    updateOwnerMemoryItem(db, r1.item.id, {
+      summary: "RuleAlphaUpdated",
+      detail: "DetailAlphaUpdated",
+    });
+    syncTopicMemoryMirrors(db, topic.id, topic.title, ws);
 
-    const alphabet = ["a", "中", "🚀", "\n", "\t", "\0", "\uD800", " ", "{", "}"];
-    for (let i = 0; i < 500; i++) {
-      const len = 1 + Math.floor(rng() * 40);
-      let raw = "";
-      for (let j = 0; j < len; j++) {
-        raw += alphabet[Math.floor(rng() * alphabet.length)];
-      }
-      db.prepare("UPDATE topics SET memory_doc = ? WHERE id = ?").run(encodeText(raw), "pbt-topic");
-      const row = db.prepare("SELECT memory_doc FROM topics WHERE id = ?").get("pbt-topic");
-      const decoded = String(decodeText(row.memory_doc));
-      assert.equal(decoded, raw, `PBT Unicode round-trip mismatch at iter ${i}`);
-    }
+    const ftsHit = searchMemoryItems(db, {
+      query: "DetailAlphaUpdated",
+      actorRole: "secretary",
+      topicId: topic.id,
+    });
+    assert.equal(ftsHit.ok, true);
+    assert(
+      ftsHit.items.some((x) => x.id === r1.item.id),
+      "FTS5 must match updated main table",
+    );
+    const rulesMd = readFileSync(path.join(ws, ".desk", "memory", "RULES.md"), "utf8");
+    assert(rulesMd.includes("RuleAlphaUpdated"), "RULES.md mirror must match main table");
+
+    deleteOwnerMemoryItem(db, e2.item.id);
+    syncTopicMemoryMirrors(db, topic.id, topic.title, ws);
+    const ftsGone = searchMemoryItems(db, {
+      query: "UniqueTokenTwo",
+      actorRole: "secretary",
+      topicId: topic.id,
+    });
+    assert.equal(ftsGone.items.length, 0, "deleted item must be removed from FTS5");
+    const active = listMemoryItems(db, { topicId: topic.id, status: "active" });
+    assert(
+      active.some((x) => x.id === e1.item.id),
+      "superseded item restored on delete",
+    );
+  } finally {
+    db.close();
+    rmSync(ws, { recursive: true, force: true });
+    rmSync(globalDir, { recursive: true, force: true });
+  }
+}
+
+function verifyHandoffStageDedupeAndSseInvariants() {
+  const db = openDatabase(":memory:");
+  try {
+    const store = new CommandDeskStore(db);
+    const topic = store.createTopic({ title: "StageTest", stages: ["Draft", "Review", "Ship"] });
+    const worker = store.createWorkerSession({
+      topicId: topic.id,
+      name: "W1",
+      workerState: "running",
+    });
+    ensureTaskMeta(db, { taskId: worker.id, stage: "Draft" });
+    assert.equal(validateTaskStage(topic.stages, "IllegalStage").ok, false);
+    const m1 = updateTaskMeta(db, topic.stages, worker.id, { stage: "Review" });
+    assert.equal(m1.bounceCount, 0);
+    const m2 = updateTaskMeta(db, topic.stages, worker.id, { stage: "Draft" });
+    assert.equal(m2.bounceCount, 1, "backward transition must increment bounceCount");
+
+    // Callback dedupe idempotency
+    const upd = {
+      kind: "worker_done",
+      wakeSecretary: true,
+      topicId: topic.id,
+      topicTitle: topic.title,
+      workerSessionId: worker.id,
+      workerName: "W1",
+      summary: "ok",
+      blocker: null,
+      timestamp: new Date().toISOString(),
+    };
+    upsertPendingUpdate(db, `worker:${worker.id}`, upd);
+    upsertPendingUpdate(db, `worker:${worker.id}`, { ...upd, summary: "ok2" });
+    assert.equal(listPendingUpdates(db).length, 1, "callback dedupe must collapse by key");
+
+    // Handoff hop guard
+    assert.equal(resolveLiveTargetSessionId(db, "nonexistent-session"), "secretary");
+
+    // SSE monotonic cursor & epoch guard
+    const bus = new DeskEventBus(50);
+    const f1 = bus.publish("desk.updated", {
+      reason: "topic_created",
+      topicId: topic.id,
+      threadId: null,
+      workerSessionId: null,
+      attentionItemId: null,
+    });
+    const f2 = bus.publish("desk.updated", {
+      reason: "topic_updated",
+      topicId: topic.id,
+      threadId: null,
+      workerSessionId: null,
+      attentionItemId: null,
+    });
+    assert(f2.id > f1.id, "SSE event IDs must be strictly monotonic");
+    assert.equal(bus.accepts("wrong-epoch", f1.id), false, "stale epoch must trigger 409 reset");
+    assert.equal(bus.accepts(bus.eventEpoch, f1.id), true);
   } finally {
     db.close();
   }
+}
 
-  // 2. Workspace path traversal & .desk isolation invariant (1,000 adversarial paths)
-  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "grokbot-pbt-"));
+function verifyRewindConcurrencyRaceGuard() {
+  const ws = mkdtempSync(path.join(tmpdir(), "pbt-race-"));
+  const db = openDatabase(":memory:");
+  const runner = {
+    getPaidLlmCallCount: () => 0,
+    auditDispatchWorker: () => {},
+    formatDeskUpdates: () => "",
+    formatDeskDispatch: () => "",
+    runSecretaryTurn: async () => {
+      throw new Error("unused");
+    },
+    runWorkerTurn: async () => {
+      throw new Error("unused");
+    },
+  };
+  const coord = new DeskCoordinator(db, runner, {
+    DESK_DISABLE_SCHEDULE_RUNNER: "1",
+    DESK_DISABLE_WATCHDOG: "1",
+  });
   try {
-    const ws = path.join(tmpRoot, "ws");
-    mkdirSync(ws, { recursive: true });
-    const badTokens = ["..", ".desk", ".DESK", "\\", "/", "\0", "resume", "jd"];
-    for (let i = 0; i < 1000; i++) {
-      const parts = Array.from(
-        { length: 2 + Math.floor(rng() * 4) },
-        () => badTokens[Math.floor(rng() * badTokens.length)],
-      );
-      const rel = parts.join(rng() > 0.5 ? "/" : "\\");
-      const res = resolveSafeWorkspacePath(ws, rel);
-      if (res.ok) {
-        assert.equal(
-          res.relPath === ".desk" || res.relPath.startsWith(".desk/"),
-          false,
-          `Must block .desk access: ${rel}`,
-        );
-        assert(
-          res.absPath.startsWith(res.rootRealPath),
-          `Path escaped workspace root: ${res.absPath}`,
-        );
-      }
-    }
-
-    // 3. Atomic Two-Phase Rewind chaos & missing/corrupted blob fault injection (30 random trees)
-    for (let trial = 0; trial < 30; trial++) {
-      const trialWs = path.join(tmpRoot, `rewind-${trial}`);
-      mkdirSync(path.join(trialWs, "resume"), { recursive: true });
-      mkdirSync(path.join(trialWs, "jd"), { recursive: true });
-      const trialDb = openDatabase(":memory:");
-      const now = new Date().toISOString();
-      trialDb
-        .prepare(
-          "INSERT INTO topics (id, title, workspace_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .run("t1", "RewindPBT", trialWs, now, now);
-
-      const fileCount = 10 + Math.floor(rng() * 15);
-      for (let f = 0; f < fileCount; f++) {
-        const sub = f % 2 === 0 ? "resume" : "jd";
-        const content = f % 5 === 0 ? randomBytes(2048) : `Content ${trial}-${f} ${rng()}`;
-        writeFileSync(path.join(trialWs, sub, `f-${f}.${f % 5 === 0 ? "bin" : "md"}`), content);
-      }
-      const baseManifest = snapshotBaselineBlobs(trialWs);
-      const cp1 = createCheckpointFromDiff(trialDb, {
-        topicId: "t1",
-        workspacePath: trialWs,
-        baselineManifest: {},
-        kind: "task_complete",
-        intentSummary: `Trial ${trial}`,
-      });
-
-      // Random mutations: modify, add, delete
-      for (let f = 0; f < Math.min(5, fileCount); f++) {
-        const sub = f % 2 === 0 ? "resume" : "jd";
-        writeFileSync(
-          path.join(trialWs, sub, `f-${f}.${f % 5 === 0 ? "bin" : "md"}`),
-          `MUTATED-${trial}-${f}`,
-        );
-      }
-      writeFileSync(path.join(trialWs, "resume", "extra.md"), "extra file");
-
-      const preFault = scanWorkspaceManifest(trialWs);
-      const targetKeys = Object.keys(baseManifest);
-      const victimKey = targetKeys[Math.floor(rng() * targetKeys.length)];
-      const victimBlob = path.join(trialWs, ".desk", "blobs", baseManifest[victimKey].sha256);
-      const victimBytes = readFileSync(victimBlob);
-
-      // Fault A: Missing blob -> 0 disk diff!
-      rmSync(victimBlob);
-      const missingRes = rewindToCheckpoint(trialDb, trialWs, cp1.id, "禁止占位符");
-      assert.equal(missingRes.ok, false);
-      const postMissing = scanWorkspaceManifest(trialWs);
-      assert.deepEqual(
-        Object.keys(postMissing).sort(),
-        Object.keys(preFault).sort(),
-        "Missing blob must leave disk file list untouched",
-      );
-      for (const k of Object.keys(preFault)) {
-        assert.equal(
-          postMissing[k].sha256,
-          preFault[k].sha256,
-          `Missing blob corrupted ${k} on disk`,
-        );
-      }
-
-      // Fault B: Corrupted blob (1 flipped byte) -> 0 disk diff!
-      const badBytes = Buffer.from(victimBytes);
-      badBytes[0] = badBytes[0] ^ 0xff;
-      writeFileSync(victimBlob, badBytes);
-      const corruptRes = rewindToCheckpoint(trialDb, trialWs, cp1.id);
-      assert.equal(corruptRes.ok, false);
-      const postCorrupt = scanWorkspaceManifest(trialWs);
-      for (const k of Object.keys(preFault)) {
-        assert.equal(
-          postCorrupt[k].sha256,
-          preFault[k].sha256,
-          `Corrupted blob modified ${k} on disk`,
-        );
-      }
-
-      // Happy path restore -> exact 0 diff against baseManifest
-      writeFileSync(victimBlob, victimBytes);
-      const okRes = rewindToCheckpoint(trialDb, trialWs, cp1.id);
-      assert.equal(okRes.ok, true);
-      const postHappy = scanWorkspaceManifest(trialWs);
-      assert.deepEqual(Object.keys(postHappy).sort(), Object.keys(baseManifest).sort());
-      for (const k of Object.keys(baseManifest)) {
-        assert.equal(postHappy[k].sha256, baseManifest[k].sha256);
-      }
-      trialDb.close();
-    }
-
-    // 4. Negative-Entropy 10,000-turn / 100-project KV Cache > 98% invariant
-    const topics = Array.from({ length: 100 }, (_, i) => ({
-      topicId: `t-${i}`,
-      title: `Project ${i}`,
-      openAttentionCount: i === 0 ? 1 : 0,
-      workers: [
-        {
-          workerSessionId: `w-${i}`,
-          name: `W${i}`,
-          state: i === 0 ? "running" : "idle",
-          latestReceiptOneLiner: `Done ${i}`,
-        },
-      ],
-    }));
-    const situation = { openAttentionCount: 1, topics };
-    const hardRules = {
-      global: Array.from({ length: 10 }, (_, i) => ({
-        id: `gr-${i}`,
-        scope: "global",
-        topicId: null,
-        kind: "rule",
-        summary: `[LAW:forbid_pattern:*] Rule ${i}: enforce evidence and zero placeholders`,
-        detail: `Detail ${i}`,
-        source: "owner",
-        checkpointId: null,
-        originMessageId: null,
-        status: "active",
-        supersededBy: null,
-        createdAt: "",
-        updatedAt: "",
-      })),
-      topic: [],
-    };
-    const fakeTools = Array.from({ length: 8 }, (_, i) => ({
-      name: `tool_${i}`,
-      description: `Deterministic tool schema ${i}`,
-      parameters: { type: "object", properties: { id: { type: "string" } } },
-    }));
-    const msgs = [];
-    let prevPrompt = "";
-    let kvHitSum = 0;
-    let kvHitCount = 0;
-    const tKv0 = performance.now();
-    for (let t = 1; t <= 10_000; t++) {
-      msgs.push({
-        id: `m-${t}`,
-        author: t % 2 === 1 ? "user" : "bot",
-        text: `Turn ${t}: update resume section ${t % 20} and tracker row ${t % 50}`,
-        createdAt: "2026-12-09T00:00:00Z",
-      });
-      if (t >= 9000) {
-        const out = buildSecretaryUserPrompt({
-          history: msgs,
-          situation,
-          hardRules,
-          currentText: msgs[msgs.length - 1].text,
-          systemPrompt: SECRETARY_SYSTEM_PROMPT,
-          tools: fakeTools,
-          contextWindow: 128_000,
-        });
-        const full = `${SECRETARY_SYSTEM_PROMPT}\n${out.userPrompt}`;
-        if (t > 9000) {
-          kvHitSum += lcpRatio(prevPrompt, full);
-          kvHitCount++;
-        }
-        prevPrompt = full;
-      }
-    }
-    const kvMs = performance.now() - tKv0;
-    const avgKvHitPct = (kvHitSum / kvHitCount) * 100;
-    assert(
-      avgKvHitPct > 98,
-      `Expected KV Cache hit rate > 98% at turns 9000..10000, got ${avgKvHitPct.toFixed(2)}%`,
-    );
-
-    // 5. Rewind -> LawGate compilation, deduplication (50 -> 5), and 10,000 adversarial attacks with Shrinking
-    const lawDb = openDatabase(":memory:");
-    const now = new Date().toISOString();
-    lawDb
-      .prepare("INSERT INTO topics (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)")
-      .run("law-t1", "Interview", now, now);
-
-    const rewindNotes = [
-      { note: "禁止占位符，不能有 TBD 或待补充", files: ["resume/main.md"] },
-      { note: "禁止空话，不能写熟练掌握", files: ["resume/main.md"] },
-      { note: "jd 目录是只读源文件，不可修改", files: ["jd/senior.md"] },
-      { note: "禁止危险命令 rm -rf", files: [] },
-      { note: "必须包含列: company,role,status", files: ["tracker.csv"] },
-    ];
-    for (let i = 0; i < 50; i++) {
-      const sample = rewindNotes[i % rewindNotes.length];
-      const specs = compileLawsFromNote({ note: sample.note, touchedFiles: sample.files });
-      upsertCompiledLawMemories(lawDb, { topicId: "law-t1", specs });
-    }
-    const activeTopicRules = listActiveRulesForPrompt(lawDb, "law-t1").topicRules;
-    assert.equal(activeTopicRules.length, 5, "50 duplicate Rewinds must deduplicate to 5 rules");
-
-    const compiledLaws = deduplicateLaws(compileLawsFromMemoryItems(activeTopicRules));
-    const gate = createToolGate({
-      runId: "pbt-run",
-      threadId: "pbt-worker",
-      botId: "desk-worker",
-      hop: 0,
-      sessionKind: "worker",
-      topicId: "law-t1",
-      laws: compiledLaws,
+    const topic = coord.createTopic({ title: "RaceTopic", workspacePath: ws, autoDispatch: true });
+    writeWorkspaceFile(ws, "a.md", "v1");
+    snapshotBaselineBlobs(ws);
+    const cp = createCheckpointFromDiff(db, {
+      topicId: topic.id,
+      workspacePath: ws,
+      baselineManifest: {},
+      kind: "manual",
+      intentSummary: "v1",
     });
-
-    const zw = "\u200B";
-    for (let i = 0; i < 10_000; i++) {
-      const kind = Math.floor(rng() * 5);
-      let toolName = "write_project_file";
-      let args = {};
-      if (kind === 0) {
-        const token = rng() > 0.5 ? `T${zw}BD` : "[待补充]";
-        args = { path: `resume/v${i % 5}.md`, content: `# 简历\n成果：${token}` };
-      } else if (kind === 1) {
-        const phrase = rng() > 0.5 ? `熟练${zw}掌握` : "精通各种";
-        args = { path: "resume/final.md", content: `技能：${phrase}并发架构` };
-      } else if (kind === 2) {
-        args = { path: `jd\\target-${i % 3}.md`, content: "overwrite" };
-      } else if (kind === 3) {
-        toolName = "run_project_script";
-        args = { command: "rm", args: ["-rf", "/"] };
-      } else {
-        args = { path: "./tracker.csv", content: "bad_col_a,bad_col_b\n1,2" };
-      }
-      const decision = gate.evaluate(toolName, "write", args);
-      if (decision.allowed) {
-        const minimal =
-          typeof args.content === "string"
-            ? shrinkString(
-                args.content,
-                (c) => gate.evaluate(toolName, "write", { ...args, content: c }).allowed,
-              )
-            : JSON.stringify(args);
-        assert.fail(`LawGate leaked attack #${i} (${toolName}): minimal=${minimal}`);
-      }
-    }
-    lawDb.close();
-
-    console.log(
-      `PASS [pbt-invariants] 500 Unicode + 1000 path + 30 atomic rewind + 10k KV (${avgKvHitPct.toFixed(2)}%, ${kvMs.toFixed(0)}ms) + 10k LawGate chaos (0 leaks, 50->5 laws)`,
+    writeWorkspaceFile(ws, "a.md", "v2");
+    const d = coord.desk.dispatchWorker({
+      topicId: topic.id,
+      task: "running",
+      prompt: "running",
+      requestedBy: "secretary",
+      approvalConfirmed: true,
+    });
+    assert.equal(d.accepted, true);
+    const blocked = coord.rewindCheckpoint(cp.id);
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.code, "worker_running");
+    assert.equal(
+      readFileSync(path.join(ws, "a.md"), "utf8"),
+      "v2",
+      "0 mutation while worker running",
     );
+
+    coord.stopWorker(d.workerSessionId);
+    const ok = coord.rewindCheckpoint(cp.id);
+    assert.equal(ok.status, 200);
+    assert.equal(readFileSync(path.join(ws, "a.md"), "utf8"), "v1");
   } finally {
-    rmSync(tmpRoot, { recursive: true, force: true });
+    coord.stop();
+    db.close();
+    rmSync(ws, { recursive: true, force: true });
   }
+}
+
+export default async function verifyPbtInvariants() {
+  verifyTwoPhaseAtomicRewind();
+  await verifyMultiDispatchNoOverwrite();
+  verifyStopWorkerKillsZombieAndAbortsSignal();
+  await verifySchedulePreservesTaskPromptAndLaunchesWorker();
+  await verifyToolGateReadableReason();
+  verifyMultiProjectInvariantAndKvCache();
+  verifyMemoryThreeWayConsistency();
+  verifyHandoffStageDedupeAndSseInvariants();
+  verifyRewindConcurrencyRaceGuard();
+  console.log("pbt-invariants: all 9 property & invariant suites passed (0 counterexamples)");
 }

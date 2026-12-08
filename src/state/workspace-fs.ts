@@ -20,6 +20,7 @@ const MAX_TREE_ENTRIES = 500;
 const MAX_TREE_DEPTH = 6;
 const MAX_PREVIEW_BYTES = 256 * 1024;
 const MAX_MANIFEST_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_HASH_CACHE_ENTRIES = 10_000;
 
 export interface WorkspaceManifestEntry {
   sha256: string;
@@ -33,6 +34,20 @@ export type ResolveWorkspacePathResult =
       ok: false;
       code: "workspace_not_bound" | "invalid_path" | "desk_meta_forbidden" | "path_outside_root";
     };
+
+// Fast-path content hash cache keyed by absolute path -> (mtimeMs, size, sha256).
+const fileHashCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+
+export function hashFileCached(absPath: string, size: number, mtimeMs: number): string {
+  const cached = fileHashCache.get(absPath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.sha256;
+  }
+  const sha256 = createHash("sha256").update(readFileSync(absPath)).digest("hex");
+  if (fileHashCache.size >= MAX_HASH_CACHE_ENTRIES) fileHashCache.clear();
+  fileHashCache.set(absPath, { mtimeMs, size, sha256 });
+  return sha256;
+}
 
 function isInsideRoot(rootReal: string, candidate: string): boolean {
   const rel = path.relative(rootReal, candidate);
@@ -65,8 +80,7 @@ export function provisionManagedWorkspaceDir(
     .replace(/-+/g, "-")
     .replace(/^[-.]+|[-.]+$/g, "")
     .slice(0, 32);
-  const folderName = `${safeBase || "project"}-${topicId.slice(0, 8)}`;
-  const absDir = path.join(workspacesRoot, folderName);
+  const absDir = path.join(workspacesRoot, `${safeBase || "project"}-${topicId.slice(0, 8)}`);
   mkdirSync(absDir, { recursive: true });
   return absDir;
 }
@@ -75,17 +89,12 @@ export function resolveSafeWorkspacePath(
   rootDir: string | null | undefined,
   rawRelPath: string,
 ): ResolveWorkspacePathResult {
-  if (!isBoundWorkspaceDir(rootDir)) {
-    return { ok: false, code: "workspace_not_bound" };
-  }
+  if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
   const normalized = normalizeWorkspaceRelPath(rawRelPath);
   if (!normalized.ok) return normalized;
-
   const rootRealPath = realpathSync(rootDir);
   const absPath = path.resolve(rootRealPath, ...normalized.relPath.split("/"));
-  if (!isInsideRoot(rootRealPath, absPath)) {
-    return { ok: false, code: "path_outside_root" };
-  }
+  if (!isInsideRoot(rootRealPath, absPath)) return { ok: false, code: "path_outside_root" };
   const nearestReal = resolveNearestExistingRealPath(absPath);
   if (!nearestReal || !isInsideRoot(rootRealPath, nearestReal)) {
     return { ok: false, code: "path_outside_root" };
@@ -100,10 +109,13 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
 
   const walk = (dirAbs: string, relPrefix: string, depth: number) => {
     if (depth > MAX_TREE_DEPTH || entries.length >= MAX_TREE_ENTRIES) return;
-    const dirEntries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => {
-      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
+    const dirEntries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
+      a.isDirectory() !== b.isDirectory()
+        ? a.isDirectory()
+          ? -1
+          : 1
+        : a.name.localeCompare(b.name),
+    );
     for (const dirent of dirEntries) {
       if (entries.length >= MAX_TREE_ENTRIES) break;
       if (IGNORED_DIRS.has(dirent.name)) continue;
@@ -111,8 +123,7 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      const real = realpathSync(fullAbs);
-      if (!isInsideRoot(rootReal, real)) continue;
+      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
       const kind = st.isDirectory() ? "dir" : "file";
       entries.push({
         path: relPath,
@@ -122,9 +133,7 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
         mtimeMs: Math.round(st.mtimeMs),
         ext: kind === "file" ? path.extname(dirent.name).toLowerCase() : "",
       });
-      if (kind === "dir") {
-        walk(fullAbs, relPath, depth + 1);
-      }
+      if (kind === "dir") walk(fullAbs, relPath, depth + 1);
     }
   };
 
@@ -137,23 +146,18 @@ export function parseDelimitedRows(text: string, delimiter: string, maxRows = 20
   let row: string[] = [];
   let cell = "";
   let inQuotes = false;
-
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (inQuotes) {
       if (ch === '"' && text[i + 1] === '"') {
         cell += '"';
         i += 1;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cell += ch;
-      }
+      } else if (ch === '"') inQuotes = false;
+      else cell += ch;
       continue;
     }
-    if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === delimiter) {
+    if (ch === '"') inQuotes = true;
+    else if (ch === delimiter) {
       row.push(cell);
       cell = "";
     } else if (ch === "\n" || ch === "\r") {
@@ -163,9 +167,7 @@ export function parseDelimitedRows(text: string, delimiter: string, maxRows = 20
       row = [];
       cell = "";
       if (rows.length >= maxRows) return rows;
-    } else {
-      cell += ch;
-    }
+    } else cell += ch;
   }
   if (cell.length > 0 || row.length > 0) {
     row.push(cell);
@@ -194,31 +196,21 @@ const TEXT_EXTS = new Set([
   ".env",
   ".css",
 ]);
+const CONTENT_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".json": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+};
 
-export function contentTypeForExt(ext: string): string {
-  switch (ext) {
-    case ".html":
-    case ".htm":
-      return "text/html; charset=utf-8";
-    case ".svg":
-      return "image/svg+xml";
-    case ".png":
-      return "image/png";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".webp":
-      return "image/webp";
-    case ".gif":
-      return "image/gif";
-    case ".json":
-      return "application/json; charset=utf-8";
-    case ".csv":
-      return "text/csv; charset=utf-8";
-    default:
-      return "application/octet-stream";
-  }
-}
+export const contentTypeForExt = (ext: string): string =>
+  CONTENT_TYPES[ext] ?? "application/octet-stream";
 
 export function previewWorkspaceFile(
   rootDir: string,
@@ -232,16 +224,16 @@ export function previewWorkspaceFile(
     } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
   if (!resolved.ok) {
-    if (resolved.code === "path_outside_root") return { ok: false, code: "invalid_path" };
-    return { ok: false, code: resolved.code };
+    return {
+      ok: false,
+      code: resolved.code === "path_outside_root" ? "invalid_path" : resolved.code,
+    };
   }
-  if (!existsSync(resolved.absPath) || !statSync(resolved.absPath).isFile()) {
-    return { ok: false, code: "file_not_found" };
-  }
-  const st = statSync(resolved.absPath);
+  const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+  if (!st?.isFile()) return { ok: false, code: "file_not_found" };
   const mtimeMs = Math.round(st.mtimeMs);
   const ext = path.extname(resolved.relPath).toLowerCase();
-  const rawUrl = `/api/v1/desk/projects/${encodeURIComponent(topicId)}/workspace/file?path=${encodeURIComponent(resolved.relPath)}&raw=1&v=${mtimeMs}`;
+  const rawUrl = `/api/v1/desk/projects/${encodeURIComponent(topicId)}/file?path=${encodeURIComponent(resolved.relPath)}&raw=1&v=${mtimeMs}`;
 
   if (IMAGE_EXTS.has(ext)) {
     return {
@@ -268,57 +260,20 @@ export function previewWorkspaceFile(
     }
   }
   const content = slice.toString("utf8");
-  if (ext === ".md") {
-    return {
-      ok: true,
-      preview: {
-        previewKind: "markdown",
-        path: resolved.relPath,
-        size: st.size,
-        mtimeMs,
-        content,
-        truncated,
-      },
-    };
-  }
+  const base = { path: resolved.relPath, size: st.size, mtimeMs, content, truncated };
+  if (ext === ".md") return { ok: true, preview: { previewKind: "markdown", ...base } };
   if (ext === ".csv" || ext === ".tsv") {
     return {
       ok: true,
       preview: {
         previewKind: "csv",
-        path: resolved.relPath,
-        size: st.size,
-        mtimeMs,
-        content,
+        ...base,
         rows: parseDelimitedRows(content, ext === ".tsv" ? "\t" : ","),
-        truncated,
       },
     };
   }
-  if (ext === ".json") {
-    return {
-      ok: true,
-      preview: {
-        previewKind: "json",
-        path: resolved.relPath,
-        size: st.size,
-        mtimeMs,
-        content,
-        truncated,
-      },
-    };
-  }
-  return {
-    ok: true,
-    preview: {
-      previewKind: "text",
-      path: resolved.relPath,
-      size: st.size,
-      mtimeMs,
-      content,
-      truncated,
-    },
-  };
+  if (ext === ".json") return { ok: true, preview: { previewKind: "json", ...base } };
+  return { ok: true, preview: { previewKind: "text", ...base } };
 }
 
 export function readWorkspaceRawFile(
@@ -332,13 +287,13 @@ export function readWorkspaceRawFile(
     } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
   if (!resolved.ok) {
-    if (resolved.code === "path_outside_root") return { ok: false, code: "invalid_path" };
-    return { ok: false, code: resolved.code };
+    return {
+      ok: false,
+      code: resolved.code === "path_outside_root" ? "invalid_path" : resolved.code,
+    };
   }
-  if (!existsSync(resolved.absPath) || !statSync(resolved.absPath).isFile()) {
-    return { ok: false, code: "file_not_found" };
-  }
-  const st = statSync(resolved.absPath);
+  const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+  if (!st?.isFile()) return { ok: false, code: "file_not_found" };
   return {
     ok: true,
     bytes: readFileSync(resolved.absPath),
@@ -364,6 +319,7 @@ export function writeWorkspaceFile(
   mkdirSync(path.dirname(resolved.absPath), { recursive: true });
   writeFileSync(resolved.absPath, content, "utf8");
   const st = statSync(resolved.absPath);
+  fileHashCache.delete(resolved.absPath);
   return { ok: true, path: resolved.relPath, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
 }
 
@@ -379,13 +335,13 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      if (!isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
+      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
       if (st.isDirectory()) {
         walk(fullAbs, relPath);
       } else if (st.isFile() && st.size <= MAX_MANIFEST_FILE_BYTES) {
-        const bytes = readFileSync(fullAbs);
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
-        manifest[relPath] = { sha256, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
+        const mtimeMs = Math.round(st.mtimeMs);
+        const sha256 = hashFileCached(fullAbs, st.size, mtimeMs);
+        manifest[relPath] = { sha256, size: st.size, mtimeMs };
       }
     }
   };

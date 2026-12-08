@@ -57,6 +57,7 @@ export type ScheduleEvaluationResult =
       digestHash: string;
       attentionCreated: true;
       attentionItemId: string;
+      workerSessionId?: string;
     };
 
 export type ManageScheduleCommand =
@@ -431,13 +432,28 @@ export class CommandDeskService {
       const itemType: AttentionItemType =
         input.wakeupType ?? (topic?.autoDispatch ? "READY_FOR_REVIEW" : "APPROVAL_DISPATCH");
       this.store.recordScheduleRun(schedule.id, runRecord);
+      let dispatchedWorkerSessionId: string | undefined;
+      if (topic?.autoDispatch && !input.wakeupType) {
+        const dispatched = this.dispatchWorker({
+          topicId: schedule.topicId,
+          task: schedule.taskPrompt,
+          prompt: schedule.taskPrompt,
+          ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
+          requestedBy: "secretary",
+          approvalConfirmed: true,
+        });
+        if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
+      }
       const item = this.store.createAttentionItem({
         type: itemType,
         topicId: schedule.topicId,
-        workerSessionId: schedule.workerSessionId,
+        workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
         payload: {
           scheduleId: schedule.id,
           digestHash,
+          taskPrompt: schedule.taskPrompt,
+          prompt: schedule.taskPrompt,
+          task: schedule.taskPrompt,
           ...input.payload,
         },
       });
@@ -447,6 +463,7 @@ export class CommandDeskService {
         digestHash,
         attentionCreated: true,
         attentionItemId: item.id,
+        ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
       };
     });
   }
