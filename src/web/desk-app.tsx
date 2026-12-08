@@ -1,485 +1,255 @@
-import {
-  ArrowLeft,
-  BookMarked,
-  FolderOpen,
-  Hand,
-  LayoutGrid,
-  MessageSquare,
-  RefreshCw,
-  Undo2,
-} from "lucide-react";
-import { MotionConfig } from "motion/react";
 import { useCallback, useEffect, useState } from "react";
-import { AttentionRail } from "./desk/AttentionRail.js";
-import { CommandPalette } from "./desk/CommandPalette.js";
-import { ComposerBar } from "./desk/ComposerBar.js";
-import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
-import { MemoryDrawer } from "./desk/MemoryDrawer.js";
-import { getWorkerStateDisplay } from "./desk/meta.js";
-import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
-import { SidebarNav } from "./desk/SidebarNav.js";
-import { StageLoopView } from "./desk/StageLoopView.js";
-import { TimelineView } from "./desk/TimelineView.js";
-import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
-import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
-import { WorkspaceSidebar } from "./desk/WorkspaceSidebar.js";
-import { useDeskStore } from "./hooks/useDeskStore.js";
-import { useDraftBuffer } from "./hooks/useDraftBuffer.js";
+import type { BlindReviewCard, Checkpoint, Law, Project } from "../contracts/index.js";
+
+interface ProjectView extends Project {
+  latestCheckpoint: Checkpoint | null;
+  activeLaws: Law[];
+}
 
 export function CommandDeskApp({
   request,
   credential,
 }: {
   request: typeof fetch;
-  credential?: string;
+  credential: string;
 }) {
-  const store = useDeskStore(request, credential);
-  const { draft, setDraft, clearDraft } = useDraftBuffer(store.activeThreadId);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [command, setCommand] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [card, setCard] = useState<BlindReviewCard | null>(null);
+  const [rewindReason, setRewindReason] = useState("");
+  const [explainFile, setExplainFile] = useState("");
+  const [lineage, setLineage] = useState<
+    Array<{ checkpointId: string; kind: string; intent: string; why: string }>
+  >([]);
+  const [statusMsg, setStatusMsg] = useState("");
 
-  const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
-  const [createTopicOpen, setCreateTopicOpen] = useState(false);
-  const [schedulesOpen, setSchedulesOpen] = useState(false);
-  const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [sidebarCompact, setSidebarCompact] = useState(false);
-  const [viewMode, setViewMode] = useState<"chat" | "stage-loop">("chat");
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
-  const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
-
-  const handleChangeThemeMode = useCallback((mode: ThemeMode) => {
-    setThemeMode(mode);
-    applyThemeMode(mode);
-  }, []);
-
-  useEffect(() => {
-    const onGlobalKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-      } else if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
-        event.preventDefault();
-        setSidebarCompact((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", onGlobalKeyDown);
-    return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, []);
-
-  const topics = store.desk?.topics ?? [];
-  const activeTopics = topics.filter((t) => !t.archivedAt);
-  const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
-  const openAttentionItems = store.desk?.attentionItems ?? [];
-  const isSecretaryView = store.activeThreadId === "secretary";
-  const activeStandalone =
-    store.session?.session.sessionKind === "standalone" ? store.session.session : null;
-  const isDispatcherView = isSecretaryView || Boolean(activeStandalone);
-  const activeWorker =
-    store.session?.session.sessionKind === "worker" ? store.session.session : null;
-  const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
-  const currentProjectId =
-    activeWorker?.topicId ??
-    activeStandalone?.topicId ??
-    store.selectedTopicId ??
-    activeTopics[0]?.id ??
-    "";
-  const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
-  const activeHandoffSummary =
-    activeStandalone?.handoffSummary ??
-    (isSecretaryView ? (store.desk?.secretary.handoffSummary ?? null) : null);
-
-  const handleSend = async () => {
-    const threadId = store.activeThreadId;
-    const ok = await store.sendMessage(draft);
-    if (ok) clearDraft(threadId);
+  const headers = {
+    Authorization: `Bearer ${credential}`,
+    "Content-Type": "application/json",
   };
 
-  const handleJumpToOrigin = useCallback(
-    (sessionId: string, messageId: string | null) => {
-      setViewMode("chat");
-      void store.jumpToMessage(sessionId, messageId);
-    },
-    [store],
-  );
+  const refreshProjects = useCallback(async () => {
+    const res = await request("/api/v3/projects", {
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { projects: ProjectView[] };
+    setProjects(data.projects);
+    setSelectedId((prev) => prev || data.projects[0]?.id || "");
+  }, [credential, request]);
+
+  useEffect(() => {
+    void refreshProjects();
+  }, [refreshProjects]);
+
+  const submitCommand = async () => {
+    const text = command.trim();
+    if (!text || busy) return;
+    setBusy(true);
+    setStatusMsg("");
+    try {
+      const res = await request("/api/v3/submit", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ command: text, projectId: selectedId || undefined }),
+      });
+      const data = (await res.json()) as BlindReviewCard;
+      if (res.ok) {
+        setCard(data);
+        setCommand("");
+        await refreshProjects();
+      } else {
+        setStatusMsg("执行失败，请检查门禁或项目配置。");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inspectFile = async (projId: string, relFile: string) => {
+    setExplainFile(relFile);
+    const res = await request(
+      `/api/v3/explain?project=${encodeURIComponent(projId)}&file=${encodeURIComponent(relFile)}`,
+      { headers: { Authorization: `Bearer ${credential}` } },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        lineage: Array<{ checkpointId: string; kind: string; intent: string; why: string }>;
+      };
+      setLineage(data.lineage);
+    }
+  };
+
+  const runRewind = async (checkpointId: string) => {
+    const res = await request("/api/v3/rewind", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ checkpointId, reason: rewindReason.trim() }),
+    });
+    const data = (await res.json()) as {
+      ok: boolean;
+      diskDiff?: number;
+      compiledLawIds?: string[];
+    };
+    if (data.ok) {
+      setStatusMsg(
+        `原子回滚完成 (diskDiff=${data.diskDiff ?? 0})，新编译物理定律 ${data.compiledLawIds?.length ?? 0} 条。`,
+      );
+      setRewindReason("");
+      await refreshProjects();
+    }
+  };
+
+  const activeProj = projects.find((p) => p.id === selectedId) ?? projects[0] ?? null;
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="surface-shell flex h-full w-full overflow-hidden text-foreground">
-        <SidebarNav
-          topics={topics}
-          standaloneSessions={store.desk?.standaloneSessions ?? []}
-          runtime={store.desk?.runtime ?? null}
-          activeThreadId={store.activeThreadId}
-          isSecretaryView={isSecretaryView}
-          compact={sidebarCompact}
-          themeMode={themeMode}
-          openAttentionCount={openAttentionItems.length}
-          activeScheduleCount={
-            (store.desk?.schedules ?? []).filter((s) => s.status === "active").length
-          }
-          collapsedTopics={collapsedTopics}
-          onSelectThread={(threadId) => {
-            setViewMode("chat");
-            void store.selectThread(threadId);
-          }}
-          onSelectTopic={(topicId) => {
-            store.setSelectedTopicId(topicId);
-            setRequestedFilePath(null);
-          }}
-          onToggleTopicCollapse={(topicId) =>
-            setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
-          }
-          onOpenCreateTopic={() => setCreateTopicOpen(true)}
-          onCreateStandaloneSession={() => {
-            setViewMode("chat");
-            void store.createStandaloneSession({
-              topicId: currentProjectId || null,
-            });
-          }}
-          onOpenStageLoop={(topicId) => {
-            store.setSelectedTopicId(topicId);
-            setViewMode("stage-loop");
-          }}
-          onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
-          onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
-          onOpenSchedules={() => setSchedulesOpen(true)}
-          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-          onToggleCompact={() => setSidebarCompact((prev) => !prev)}
-          onChangeThemeMode={handleChangeThemeMode}
-        />
+    <div
+      data-testid="desk-sidebar"
+      className="flex h-screen bg-background text-foreground font-sans text-sm"
+    >
+      <aside className="w-64 border-r border-border p-4 flex flex-col gap-3">
+        <div className="font-semibold tracking-tight text-base">mini-grokbot v3</div>
+        <div className="text-xs text-muted-foreground">项目工作区 ({projects.length})</div>
+        <div className="flex flex-col gap-1">
+          {projects.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => setSelectedId(p.id)}
+              className={`text-left px-2.5 py-1.5 rounded-[6px] border ${
+                activeProj?.id === p.id
+                  ? "border-primary bg-secondary font-medium"
+                  : "border-transparent hover:bg-secondary/60"
+              }`}
+            >
+              <div>{p.name}</div>
+              <div className="text-[11px] text-muted-foreground">
+                物理定律 {p.activeLaws.length} 条
+              </div>
+            </button>
+          ))}
+        </div>
+        {activeProj && activeProj.activeLaws.length > 0 ? (
+          <div className="mt-4 border-t border-border pt-3">
+            <div className="text-xs font-medium mb-1.5">已固化物理定律</div>
+            <ul className="space-y-1 text-xs text-muted-foreground">
+              {activeProj.activeLaws.map((law) => (
+                <li key={law.id} className="truncate">
+                  [{law.ruleType}] {JSON.stringify(law.spec)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+      </aside>
 
-        <div className="flex min-w-0 flex-1 overflow-hidden py-2 pr-2 pl-0.5">
-          <main
-            data-testid="desk-center"
-            className="surface-pane flex min-w-[20rem] flex-1 flex-col overflow-hidden rounded-2xl"
+      <main className="flex-1 flex flex-col p-6 max-w-4xl mx-auto w-full gap-5 overflow-auto">
+        <div className="flex gap-2">
+          <textarea
+            rows={1}
+            value={command}
+            onChange={(e) => setCommand(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void submitCommand();
+              }
+            }}
+            placeholder="输入一句话指令（如：字节后端全套）..."
+            className="flex-1 rounded-[6px] border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:border-primary"
+          />
+          <button
+            type="button"
+            disabled={busy || !command.trim()}
+            onClick={() => void submitCommand()}
+            className="rounded-[6px] bg-primary text-primary-foreground px-4 py-2 text-sm font-medium disabled:opacity-50"
           >
-            <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 sm:px-5">
-              <div className="flex min-w-0 items-center gap-2.5">
-                {!isSecretaryView ? (
-                  <button
-                    type="button"
-                    data-testid="back-to-secretary-btn"
-                    onClick={() => {
-                      setViewMode("chat");
-                      void store.selectThread("secretary");
-                    }}
-                    className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-                  >
-                    <ArrowLeft size={14} />
-                    <span>秘书</span>
-                  </button>
-                ) : null}
-
-                <h1 className="truncate text-body font-semibold tracking-[-0.015em] text-foreground">
-                  {viewMode === "stage-loop"
-                    ? `${currentProject?.title ?? "项目"} · 阶段闭环视图`
-                    : isSecretaryView
-                      ? "常驻秘书会话"
-                      : activeStandalone
-                        ? activeStandalone.name
-                        : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "任务"}`}
-                </h1>
-
-                {isDispatcherView && viewMode === "chat" ? (
-                  <button
-                    type="button"
-                    data-testid="session-handoff-btn"
-                    title="写入交接摘要并滚动开启清爽上下文"
-                    onClick={() => void store.handoffSession(store.activeThreadId, "手动滚动交接")}
-                    className="apple-press hidden items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground sm:inline-flex"
-                  >
-                    <RefreshCw size={10} />
-                    <span>滚动交接</span>
-                  </button>
-                ) : null}
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1.5">
-                <div className="flex items-center rounded-lg bg-secondary p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    data-testid="view-mode-chat"
-                    onClick={() => setViewMode("chat")}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                      viewMode === "chat"
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <MessageSquare size={11} />
-                    <span>对话</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="view-mode-stage-loop"
-                    onClick={() => setViewMode("stage-loop")}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                      viewMode === "stage-loop"
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <LayoutGrid size={11} />
-                    <span>阶段闭环</span>
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="toggle-memory-drawer-btn"
-                  onClick={() => {
-                    setMemoryDrawerOpen((prev) => {
-                      const next = !prev;
-                      if (next) setWorkspaceOpen(false);
-                      return next;
-                    });
-                  }}
-                  className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                    memoryDrawerOpen
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-secondary text-foreground hover:bg-secondary/80"
-                  }`}
-                >
-                  <BookMarked size={12} />
-                  <span>记忆</span>
-                  {store.memoryItems.filter((m) => m.kind === "rule" && m.status === "active")
-                    .length > 0 ? (
-                    <span className="tabular-nums rounded-full bg-background/25 px-1.5 text-[10px]">
-                      {
-                        store.memoryItems.filter((m) => m.kind === "rule" && m.status === "active")
-                          .length
-                      }
-                    </span>
-                  ) : null}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="toggle-workspace-panel-btn"
-                  onClick={() => {
-                    setWorkspaceOpen((prev) => {
-                      const next = !prev;
-                      if (next) setMemoryDrawerOpen(false);
-                      return next;
-                    });
-                  }}
-                  className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                    workspaceOpen
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-secondary text-foreground hover:bg-secondary/80"
-                  }`}
-                >
-                  <FolderOpen size={12} />
-                  <span>项目文件</span>
-                </button>
-              </div>
-            </header>
-
-            {viewMode === "stage-loop" ? (
-              <StageLoopView
-                topicId={currentProjectId}
-                v2RefreshTick={store.v2RefreshTick}
-                getStageLoopView={store.api.getStageLoopView}
-                onJumpToOrigin={handleJumpToOrigin}
-                onOpenFile={(relPath) => {
-                  setRequestedFilePath(relPath);
-                  setWorkspaceOpen(true);
-                }}
-                onOpenTaskThread={(taskId) => {
-                  setViewMode("chat");
-                  void store.selectThread(taskId);
-                }}
-                onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
-              />
-            ) : (
-              <>
-                {activeHandoffSummary ? (
-                  <div
-                    data-testid="session-handoff-banner"
-                    className="shrink-0 border-b border-border bg-secondary/45 px-4 py-2 text-[11px] text-muted-foreground sm:px-6"
-                  >
-                    <span className="font-semibold text-foreground">前序交接摘要：</span>
-                    <span className="whitespace-pre-wrap">{activeHandoffSummary}</span>
-                  </div>
-                ) : null}
-
-                {activeWorker ? (
-                  <div
-                    data-testid="worker-control-bar"
-                    data-worker-state={activeWorker.workerState}
-                    className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/45 px-4 py-2 text-caption sm:px-6"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`size-2 rounded-full ${getWorkerStateDisplay(activeWorker).dotClass}`}
-                      />
-                      <span className="font-medium text-foreground">
-                        {getWorkerStateDisplay(activeWorker).label}
-                      </span>
-                      {activeWorker.taskMeta?.stage ? (
-                        <span className="rounded bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                          阶段：{activeWorker.taskMeta.stage}
-                        </span>
-                      ) : null}
-                      {activeWorker.workerState === "human_taken_over" ? (
-                        <span className="inline-flex items-center gap-1 text-warning">
-                          <Hand size={12} />
-                          <span>已由你直接接管，秘书自动派发已退避</span>
-                        </span>
-                      ) : null}
-                    </div>
-
-                    {activeWorker.workerState === "human_taken_over" ? (
-                      <button
-                        type="button"
-                        data-testid="hand-back-btn"
-                        disabled={store.busyActionId === activeWorker.id}
-                        onClick={() => void store.handBackWorker(activeWorker.id)}
-                        className="apple-press inline-flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-                      >
-                        <Undo2 size={12} />
-                        <span>交回秘书管理</span>
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <TimelineView
-                  isSecretaryView={isSecretaryView}
-                  isDispatcherView={isDispatcherView}
-                  highlightedMessageId={store.highlightedMessageId}
-                  session={store.session}
-                  topics={topics}
-                  topicMap={store.topicMap}
-                  openAttentionItems={openAttentionItems}
-                  liveStreams={store.liveStreams}
-                  memoryItems={store.memoryItems}
-                  busyActionId={store.busyActionId}
-                  bannerError={store.bannerError}
-                  blockedHint={store.blockedHint}
-                  onResolveAttention={(item, decision) =>
-                    void store.resolveAttention(item, decision)
-                  }
-                  onSelectThread={(threadId) => void store.selectThread(threadId)}
-                  onStopWorker={(workerId) => void store.stopWorker(workerId)}
-                  onPinMemory={(memoryId) => store.pinMemoryAsRule(memoryId)}
-                  onUpdateMemory={(memoryId, patch) => store.updateMemoryItem(memoryId, patch)}
-                  onDeleteMemory={(memoryId) => store.deleteMemoryItem(memoryId)}
-                />
-
-                <AttentionRail
-                  items={openAttentionItems}
-                  topicMap={store.topicMap}
-                  busyActionId={store.busyActionId}
-                  decisionNotes={store.decisionNotes}
-                  onChangeDecisionNote={store.setDecisionNote}
-                  onResolveAttention={(item, decision, note) =>
-                    void store.resolveAttention(item, decision, note)
-                  }
-                  onSelectThread={(threadId) => void store.selectThread(threadId)}
-                />
-
-                <ComposerBar
-                  isSecretaryView={isSecretaryView}
-                  isDispatcherView={isDispatcherView}
-                  isLongRunningTask={activeWorker?.taskMeta?.lifecycleMode === "long_running"}
-                  topics={activeTopics}
-                  selectedTopicId={store.selectedTopicId}
-                  onSelectTopic={store.setSelectedTopicId}
-                  draft={draft}
-                  onChangeDraft={setDraft}
-                  sending={store.sending}
-                  workerRunning={activeWorker?.workerState === "running"}
-                  openAttentionCount={openAttentionItems.length}
-                  onSend={() => void handleSend()}
-                />
-              </>
-            )}
-          </main>
-
-          <MemoryDrawer
-            open={memoryDrawerOpen}
-            topics={topics}
-            currentTopicId={currentProjectId}
-            currentTopic={currentProject}
-            items={store.memoryItems}
-            searchQuery={store.memorySearchQuery}
-            onChangeSearchQuery={store.setMemorySearchQuery}
-            onCreate={store.createMemoryItem}
-            onUpdate={store.updateMemoryItem}
-            onPinAsRule={store.pinMemoryAsRule}
-            onDelete={store.deleteMemoryItem}
-            onOpenMirror={store.openMemoryMirror}
-            onClose={() => setMemoryDrawerOpen(false)}
-          />
-
-          <WorkspaceSidebar
-            key={currentProjectId || "no-project"}
-            open={workspaceOpen}
-            topic={currentProject}
-            v2RefreshTick={store.v2RefreshTick}
-            requestedFilePath={requestedFilePath}
-            onClose={() => setWorkspaceOpen(false)}
-            onOpenProjectSettings={(topicId) => setEditingTopicId(topicId)}
-            getWorkspaceTree={store.api.getWorkspaceTree}
-            getWorkspaceFile={store.api.getWorkspaceFile}
-            fetchWorkspaceRaw={store.api.fetchWorkspaceRaw}
-            openWorkspaceFile={store.api.openWorkspaceFile}
-            explainFile={store.api.explainFile}
-            onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
-            onJumpToOrigin={handleJumpToOrigin}
-          />
+            {busy ? "执行中..." : "派发"}
+          </button>
         </div>
 
-        <CommandPalette
-          open={commandPaletteOpen}
-          topics={activeTopics}
-          attentionItems={openAttentionItems}
-          themeMode={themeMode}
-          sidebarCompact={sidebarCompact}
-          onClose={() => setCommandPaletteOpen(false)}
-          onSelectThread={(threadId) => {
-            setViewMode("chat");
-            void store.selectThread(threadId);
-          }}
-          onOpenCreateTopic={() => setCreateTopicOpen(true)}
-          onChangeThemeMode={handleChangeThemeMode}
-          onToggleSidebarCompact={() => setSidebarCompact((prev) => !prev)}
-        />
+        {statusMsg ? (
+          <div className="rounded-[6px] border border-border bg-secondary/50 px-3 py-2 text-xs">
+            {statusMsg}
+          </div>
+        ) : null}
 
-        <CreateTopicDialog
-          open={createTopicOpen}
-          onClose={() => setCreateTopicOpen(false)}
-          onSubmit={async (payload) => {
-            await store.createTopic(payload);
-          }}
-        />
+        {card ? (
+          <section
+            data-testid="blind-review-card"
+            className="rounded-[6px] border border-border p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <div className="font-semibold">{card.intentResolved}</div>
+              <div className="text-xs text-muted-foreground">
+                {card.elapsedMs}ms · 门禁核验 {card.lawsVerified} 条 · 自动修复 {card.repairRounds}{" "}
+                次
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">{card.why}</p>
+            <div>
+              <div className="text-xs font-medium mb-1">改了哪些文件（点选 1 跳溯源）</div>
+              <div className="flex flex-wrap gap-2">
+                {card.changedFiles.map((f) => (
+                  <button
+                    key={f.file}
+                    type="button"
+                    onClick={() => void inspectFile(card.projectId, f.file)}
+                    className="rounded-[6px] border border-border px-2.5 py-1 text-xs hover:bg-secondary"
+                  >
+                    {f.file} ({f.bytes}B · {f.sha256})
+                  </button>
+                ))}
+              </div>
+            </div>
 
-        <TopicSettingsDialog
-          topic={editingTopic}
-          onClose={() => setEditingTopicId(null)}
-          onSave={async (topicId, patch) => {
-            await store.updateTopic(topicId, patch);
-          }}
-          onOpenMemoryDrawer={(topicId) => {
-            store.setSelectedTopicId(topicId);
-            setWorkspaceOpen(false);
-            setMemoryDrawerOpen(true);
-          }}
-        />
+            {card.evidence.length > 0 ? (
+              <div>
+                <div className="text-xs font-medium mb-1">1 跳原始证据</div>
+                <ul className="space-y-1 text-xs text-muted-foreground">
+                  {card.evidence.slice(0, 5).map((ev) => (
+                    <li key={`${ev.artifact}-${ev.source}`}>
+                      {ev.artifact} ← {ev.source}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
 
-        <SchedulePanelDialog
-          open={schedulesOpen}
-          topics={activeTopics}
-          schedules={store.desk?.schedules ?? []}
-          onClose={() => setSchedulesOpen(false)}
-          onCreateSchedule={store.createSchedule}
-          onToggleSchedule={store.updateSchedule}
-          onDeleteSchedule={store.deleteSchedule}
-          onRunScheduleNow={store.runScheduleNow}
-        />
-      </div>
-    </MotionConfig>
+            <div className="pt-2 border-t border-border flex gap-2 items-center">
+              <input
+                type="text"
+                value={rewindReason}
+                onChange={(e) => setRewindReason(e.currentTarget.value)}
+                placeholder="反悔原因（如：禁止赋能，不超过200字）"
+                className="flex-1 rounded-[6px] border border-border px-2.5 py-1 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => void runRewind(card.checkpointId)}
+                className="rounded-[6px] border border-border px-3 py-1 text-xs hover:bg-secondary"
+              >
+                原子 Rewind + 编译定律
+              </button>
+            </div>
+          </section>
+        ) : null}
+
+        {explainFile ? (
+          <section className="rounded-[6px] border border-border p-4 space-y-2">
+            <div className="text-xs font-semibold">Explain 溯源：{explainFile}</div>
+            <ul className="space-y-1 text-xs text-muted-foreground">
+              {lineage.map((item) => (
+                <li key={item.checkpointId}>
+                  [{item.kind}] {item.intent} — {item.why}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+      </main>
+    </div>
   );
 }

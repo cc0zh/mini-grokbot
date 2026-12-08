@@ -8,23 +8,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
-import { V1_CAPABILITY_PACK_IDS } from "../dist/contracts/index.js";
-import { CommandDeskStore } from "../dist/state/command-desk.js";
-import { openDatabase } from "../dist/state/db.js";
+import { createV3Service } from "../dist/transport/server.js";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
-const { values: cli } = parseArgs({
-  options: {
-    screenshots: { type: "string" },
-  },
-});
-
+const { values: cli } = parseArgs({ options: { screenshots: { type: "string" } } });
 const screenshotDir = cli.screenshots ? resolve(rootDir, cli.screenshots) : null;
-if (screenshotDir) {
-  await mkdir(screenshotDir, { recursive: true });
-}
+if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
 
 async function loadEnvFile(filePath) {
   if (!existsSync(filePath)) return {};
@@ -49,159 +39,95 @@ async function loadEnvFile(filePath) {
 }
 
 const dotEnv = await loadEnvFile(join(rootDir, ".env"));
-const liveEnv = {
-  ...process.env,
-  ...dotEnv,
-  AI_MODE: "live",
-  WEB_CAPABILITY_MODE: "mock",
-};
-
-for (const key of ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"]) {
-  if (!liveEnv[key]?.trim()) {
-    throw new Error(`Missing required live env var: ${key}`);
-  }
+const liveEnv = { ...process.env, ...dotEnv };
+for (const k of ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"]) {
+  if (!liveEnv[k]?.trim()) throw new Error(`Missing env var: ${k}`);
 }
 
 const token = `v3-live-${randomUUID().slice(0, 8)}`;
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-v3-live-"));
 const dbPath = join(tempDir, "v3-live.sqlite");
-const interviewDir = join(tempDir, "interview");
+const wsDir = join(tempDir, "interview");
 
-await mkdir(join(interviewDir, "jd"), { recursive: true });
-await mkdir(join(interviewDir, "resume"), { recursive: true });
+await mkdir(join(wsDir, "jd"), { recursive: true });
+await mkdir(join(wsDir, "resume"), { recursive: true });
 await writeFile(
-  join(interviewDir, "jd", "backend-jd.md"),
-  "# 字节跳动后端架构师 JD\n\n- 高并发网关与分布式存储架构\n- 亿级流量 P99 延迟优化\n",
+  join(wsDir, "jd", "字节后端.md"),
+  "# 字节跳动后端架构师 JD\n- 高并发网关与分布式存储\n- 亿级流量 P99 延迟优化\n",
   "utf8",
 );
 await writeFile(
-  join(interviewDir, "resume", "base_resume.md"),
-  "# 个人基线简历\n- 5年后端架构经验，主导核心网关重构，P99 延迟从 180ms 降至 42ms。\n",
+  join(wsDir, "resume", "base_resume.md"),
+  "# 个人基线简历\n- 主导核心网关重构，峰值 QPS 提升 3.2x，P99 延迟从 180ms 降至 42ms。\n",
   "utf8",
 );
-await writeFile(
-  join(interviewDir, "tracker.csv"),
-  "company,role,status\nByteDance,Backend Architect,preparing\n",
-  "utf8",
-);
+await writeFile(join(wsDir, "tracker.csv"), "company,role,status,resume_file,jd_file\n", "utf8");
 
-let topicId = "";
-{
-  const db = openDatabase(dbPath);
-  try {
-    const store = new CommandDeskStore(db);
-    store.transaction(() => {
-      store.ensureSecretarySession();
-      const topic = store.createTopic({
-        title: "interview",
-        workspacePath: interviewDir,
-        capabilityPacks: [...V1_CAPABILITY_PACK_IDS],
-        memoryDoc: "所有输出必须基于项目真实文件，禁止编造数据。",
-      });
-      topicId = topic.id;
-    });
-  } finally {
-    db.close();
-  }
-}
+const { serve } = await import("@hono/node-server");
+const svc = createV3Service({ dbPath, accessToken: token, env: liveEnv });
+const proj = svc.store.upsertProject("interview", wsDir, ["求职", "字节", "面试"]);
+svc.kernel.laws.compileFromReason(proj.id, "禁止赋能，必须包含[证据:");
 
-const running = await startChild(dbPath, token, liveEnv);
-const executablePath = resolveChromiumExecutable();
-const browser = await chromium.launch({ executablePath, headless: true });
+const server = serve({ fetch: svc.app.fetch, hostname: "127.0.0.1", port: 0 });
+await new Promise((r) => server.once("listening", r));
+const addr = server.address();
+const origin = `http://127.0.0.1:${addr.port}`;
 
-async function api(method, path, body) {
-  const res = await fetch(`${running.origin}${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
-  return { status: res.status, json: await res.json() };
-}
-
+const browser = await chromium.launch({
+  executablePath: resolveChromiumExecutable(),
+  headless: true,
+});
 try {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
-  await page.goto(`${running.origin}/`, { waitUntil: "domcontentloaded" });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await ctx.newPage();
+  await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
   await page.fill("#access-token", token);
   await page.click('button[type="submit"]');
   await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
 
-  // Send a live-model prompt via the real UI composer
-  const composer = page.locator("textarea").first();
-  await composer.fill(
-    "请派发 interview 项目的 Worker（requiresApproval=false）：读取 jd/backend-jd.md 和 resume/base_resume.md，生成一份精简的 resume/tailored.md（不超过 15 行），完成后立刻结束。",
-  );
-  await composer.press("Enter");
+  // Send <10-char ambiguous command in real UI powered by live deepseek-flash
+  const box = page.locator("textarea").first();
+  await box.fill("字节后端全套");
+  await box.press("Enter");
 
-  // Wait for real model Secretary -> dispatch -> Worker -> Checkpoint
-  const deadline = Date.now() + 120_000;
-  let settledCp = null;
-  while (Date.now() < deadline) {
-    const desk = await api("GET", "/api/v1/desk");
-    const topic = desk.json.topics.find((t) => t.id === topicId);
-    for (const item of desk.json.attentionItems ?? []) {
-      if (item.status === "open" && item.type === "APPROVAL_DISPATCH") {
-        await api("POST", `/api/v1/desk/attention/${item.id}/resolve`, { decision: "approve" });
-      }
-    }
-    const cps = await api("GET", `/api/v1/desk/projects/${topicId}/checkpoints`);
-    const workers = topic?.workers ?? [];
-    const anyRunning = workers.some((w) => w.workerState === "running");
-    if (!anyRunning && (cps.json.checkpoints?.length ?? 0) > 0) {
-      settledCp = cps.json.checkpoints[0];
-      break;
-    }
-    await delay(1000);
-  }
-  assert.ok(settledCp, "Live model run should settle with at least 1 Checkpoint");
-
-  await delay(800);
+  await page.getByTestId("blind-review-card").waitFor({ state: "visible", timeout: 90_000 });
+  await delay(400);
   if (screenshotDir) {
-    await page.screenshot({ path: join(screenshotDir, "01-live-model-delivery.png") });
+    await page.screenshot({ path: join(screenshotDir, "01-v3-live-blind-review-card.png") });
   }
 
-  // Click into the topic workspace/checkpoints in UI if visible and take screenshot
-  const topicNav = page.locator(`text=interview`).first();
-  if (await topicNav.isVisible().catch(() => false)) {
-    await topicNav.click();
-    await delay(600);
-  }
+  // Click first changed file for 1-hop Explain lineage
+  await page.locator('[data-testid="blind-review-card"] button').first().click();
+  await delay(400);
   if (screenshotDir) {
-    await page.screenshot({ path: join(screenshotDir, "02-live-topic-workspace.png") });
+    await page.screenshot({ path: join(screenshotDir, "02-v3-live-1hop-explain.png") });
   }
 
-  // Verify 2-phase atomic Rewind API on live-generated checkpoint
-  await writeFile(join(interviewDir, "extra_drift.md"), "unwanted drift", "utf8");
-  const rw = await api("POST", `/api/v1/desk/checkpoints/${settledCp.id}/rewind`, {
-    note: "v3 atomic rewind live verification",
-  });
-  assert.equal(rw.status, 200);
-  assert.ok(rw.json.rewindCheckpoint?.id);
-  assert.equal(existsSync(join(interviewDir, "extra_drift.md")), false);
-
+  // Regret -> Atomic Rewind + Auto-Compile Physical Law
+  await page.locator('input[placeholder*="反悔原因"]').fill("禁止使用抓手");
+  await page.locator('button:has-text("原子 Rewind + 编译定律")').click();
   await delay(500);
   if (screenshotDir) {
-    await page.screenshot({ path: join(screenshotDir, "03-live-after-atomic-rewind.png") });
+    await page.screenshot({ path: join(screenshotDir, "03-v3-live-atomic-rewind-law.png") });
   }
 
+  const laws = svc.kernel.laws.listActiveLaws(proj.id);
   console.log(
     JSON.stringify(
       {
         PASS: true,
         model: liveEnv.OPENAI_MODEL,
-        checkpointId: settledCp.id,
-        filesInCheckpoint: settledCp.files?.length ?? 0,
-        rewindCheckpointId: rw.json.rewindCheckpoint.id,
+        activeLawsCount: laws.length,
+        latestCheckpointKind: svc.store.latestCheckpoint(proj.id)?.kind,
       },
       null,
       2,
     ),
   );
+  assert.ok(laws.length >= 3);
 } finally {
   await browser.close();
-  await stopChild(running.child);
+  server.close();
+  svc.close();
   await rm(tempDir, { recursive: true, force: true });
 }

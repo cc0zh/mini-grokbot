@@ -1,16 +1,8 @@
-// The chat shell adapts elie222/rakazo@903a9e3 apps/web/src/pages/shell/chat/
-// {chat-column,chat-header}.tsx (Apache-2.0): keep the floating center pill,
-// scroll-under transcript and bottom composer, now bound to the selected group.
-// T4.5 adapts shell/chat/transcript.tsx and components/ai/CollaborationMarker.tsx:
-// use a native jump button with the existing tail threshold and a breathing glyph
-// instead of the upstream overlay transition and text shimmer (Apache-2.0).
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { httpEndpoints } from "../contracts/index.js";
 import { AccessEntry } from "./access-entry.js";
-import { initThemeSystem } from "./desk/theme.js";
 import { CommandDeskApp } from "./desk-app.js";
-import "./workbench.css";
+import "./tokens.css";
 
 const tokenKey = "mini-grokbot.access-token";
 
@@ -27,48 +19,28 @@ function rememberCredential(token: string) {
     if (token) localStorage.setItem(tokenKey, token);
     else localStorage.removeItem(tokenKey);
   } catch {
-    // Browser storage can be unavailable; this session can still use the credential.
+    // ignore storage errors
   }
 }
 
 function canSendCredential(token: string) {
-  const authorization = `Bearer ${token}`;
-  if (!httpEndpoints.deskSnapshot.request.headers.safeParse({ authorization }).success)
-    return false;
+  if (!token.trim()) return false;
   try {
-    new Headers({ authorization });
+    new Headers({ authorization: `Bearer ${token}` });
     return true;
   } catch {
     return false;
   }
 }
 
-function extractHashToken(): string {
-  try {
-    const hash = location.hash;
-    if (!hash.startsWith("#")) return "";
-    const token = new URLSearchParams(hash.slice(1)).get("token") ?? "";
-    if (token) {
-      history.replaceState(null, "", `${location.pathname}${location.search}`);
-    }
-    return token;
-  } catch {
-    return "";
-  }
-}
-
 function Access() {
   const [{ credential, denied }, setAccess] = useState(() => {
-    const fromHash = extractHashToken();
-    if (fromHash && canSendCredential(fromHash)) {
-      rememberCredential(fromHash);
-      return { credential: fromHash, denied: false };
-    }
     const saved = storedCredential();
-    if (!saved || canSendCredential(saved)) return { credential: saved, denied: false };
-    rememberCredential("");
-    return { credential: "", denied: true };
+    return saved && canSendCredential(saved)
+      ? { credential: saved, denied: false }
+      : { credential: "", denied: false };
   });
+
   if (!credential) {
     return (
       <AccessEntry
@@ -84,22 +56,20 @@ function Access() {
       />
     );
   }
+
   const request: typeof fetch = async (input, init) => {
     const response = await fetch(input, init);
     if (response.status === 401) {
       if (storedCredential() === credential) rememberCredential("");
-      setAccess((state) =>
-        state.credential === credential ? { credential: "", denied: true } : state,
-      );
+      setAccess({ credential: "", denied: true });
     }
     return response;
   };
+
   return <CommandDeskApp request={request} credential={credential} />;
 }
 
 const root = document.getElementById("root");
 if (root) {
-  initThemeSystem();
-  const app = createRoot(root);
-  app.render(<Access />);
+  createRoot(root).render(<Access />);
 }

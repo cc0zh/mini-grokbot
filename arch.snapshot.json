@@ -1,278 +1,37 @@
 {
   "planes": {
-    "contracts": 8,
-    "governance": 2,
-    "orchestration": 15,
-    "runtime": 13,
-    "state": 11,
-    "transport": 5,
-    "web": 26
+    "contracts": 1,
+    "governance": 1,
+    "orchestration": 1,
+    "runtime": 1,
+    "state": 1,
+    "transport": 1,
+    "web": 3
   },
   "planeEdges": [
     "governance -> contracts",
     "orchestration -> contracts",
     "orchestration -> state",
-    "runtime -> contracts",
-    "runtime -> governance",
     "state -> contracts",
     "transport -> contracts",
     "transport -> governance",
     "transport -> orchestration",
     "transport -> runtime",
-    "transport -> state",
-    "web -> contracts"
+    "transport -> state"
   ],
   "legacyDebt": [],
-  "schemaVersion": 18,
-  "tables": [
-    "attention_items",
-    "bots",
-    "checkpoints",
-    "memory_items",
-    "messages",
-    "pending_updates",
-    "pending_user_queue",
-    "run_bots",
-    "runs",
-    "schedules",
-    "steered_receipts",
-    "task_meta",
-    "threads",
-    "topic_focus_leases",
-    "topics",
-    "worker_runtime_meta"
-  ],
-  "tools": [
-    "create_topic (control)",
-    "dispatch_worker (control)",
-    "escalate_to_secretary (control)",
-    "get_worker_receipt (read)",
-    "list_project_files (read)",
-    "list_topics (read)",
-    "manage_schedule (control)",
-    "memory_read (read)",
-    "memory_search (read)",
-    "memory_upsert (write)",
-    "read_project_file (read)",
-    "request_user_decision (control)",
-    "run_project_script (write)",
-    "stop_worker (control)",
-    "update_task_progress (control)",
-    "web_fetch (read)",
-    "web_search (read)",
-    "write_project_file (write)"
-  ],
-  "endpoints": [
-    "DELETE /api/v1/desk/memory/:memoryId (deskDeleteMemory)",
-    "DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)",
-    "GET /api/v1/desk (deskSnapshot)",
-    "GET /api/v1/desk/events (deskEvents)",
-    "GET /api/v1/desk/memory (deskListMemory)",
-    "GET /api/v1/desk/projects/:topicId/checkpoints (deskListCheckpoints)",
-    "GET /api/v1/desk/projects/:topicId/explain (deskExplainFile)",
-    "GET /api/v1/desk/projects/:topicId/stage-loop (deskStageLoopView)",
-    "GET /api/v1/desk/projects/:topicId/workspace/file (deskWorkspaceFile)",
-    "GET /api/v1/desk/projects/:topicId/workspace/tree (deskWorkspaceTree)",
-    "GET /api/v1/desk/schedules (deskListSchedules)",
-    "GET /api/v1/desk/sessions/:threadId (deskSession)",
-    "PATCH /api/v1/desk/memory/:memoryId (deskUpdateMemory)",
-    "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
-    "PATCH /api/v1/desk/tasks/:taskId (deskUpdateTaskMeta)",
-    "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
-    "POST /api/v1/desk/attention/:attentionId/resolve (deskResolveAttention)",
-    "POST /api/v1/desk/checkpoints/:checkpointId/rewind (deskRewindCheckpoint)",
-    "POST /api/v1/desk/memory (deskCreateMemory)",
-    "POST /api/v1/desk/memory/open-mirror (deskOpenMemoryMirror)",
-    "POST /api/v1/desk/projects/:topicId/workspace/open (deskWorkspaceOpen)",
-    "POST /api/v1/desk/schedules (deskCreateSchedule)",
-    "POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)",
-    "POST /api/v1/desk/sessions (deskCreateSession)",
-    "POST /api/v1/desk/sessions/:threadId/handoff (deskHandoffSession)",
-    "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
-    "POST /api/v1/desk/topics (createTopic)",
-    "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
-    "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)"
-  ],
-  "sseEvents": [
-    "desk.run_finished",
-    "desk.run_started",
-    "desk.text_delta",
-    "desk.tool_activity",
-    "desk.updated"
-  ],
+  "schemaVersion": null,
+  "tables": [],
+  "tools": [],
+  "endpoints": [],
+  "sseEvents": [],
   "enums": {
-    "attentionItemStatusSchema": [
-      "open",
-      "resolved",
-      "dismissed"
-    ],
-    "attentionItemTypeSchema": [
-      "APPROVAL_DISPATCH",
-      "NEED_DECISION",
-      "READY_FOR_REVIEW",
-      "STALLED_OR_ERROR"
-    ],
-    "botColorSchema": [
-      "blue",
-      "teal",
-      "green",
-      "orange",
-      "pink",
-      "purple"
-    ],
-    "botToolIdSchema": [
-      "memory_upsert"
-    ],
-    "capabilityPackIdSchema": [
-      "topic_memory",
-      "web_search_fetch",
-      "project_fs",
-      "project_exec"
-    ],
-    "checkpointFileChangeKindSchema": [
-      "added",
-      "modified",
-      "deleted"
-    ],
-    "checkpointKindSchema": [
-      "task_complete",
-      "manual",
-      "rewind_backup",
-      "rewind"
-    ],
-    "deskResolveAttentionDecisionSchema": [
-      "approve",
-      "cancel",
-      "resolve",
-      "dismiss"
-    ],
-    "deskUpdateReasonSchema": [
-      "topic_created",
-      "topic_updated",
-      "message_committed",
-      "attention_updated",
-      "worker_updated",
-      "schedule_updated",
-      "checkpoint_updated",
-      "session_handoff",
-      "memory_updated"
-    ],
-    "memoryKindSchema": [
-      "rule",
-      "experience"
-    ],
-    "memoryMirrorFileSchema": [
-      "RULES.md",
-      "MEMORY.md"
-    ],
-    "memoryScopeSchema": [
-      "global",
-      "topic"
-    ],
-    "memorySourceSchema": [
-      "owner",
-      "agent_inferred"
-    ],
-    "memoryStatusSchema": [
-      "active",
-      "superseded"
-    ],
-    "runFailureSchema": [
-      "timeout",
-      "model_error",
-      "model_config",
-      "model_output_truncated",
-      "interrupted",
-      "internal_error",
-      "context_overflow"
-    ],
-    "runStatusSchema": [
-      "running",
-      "completed",
-      "failed"
-    ],
-    "scheduleKindSchema": [
-      "once",
-      "recurring"
-    ],
-    "scheduleStatusSchema": [
-      "active",
-      "paused",
-      "completed"
-    ],
-    "secretaryControlToolIdSchema": [
-      "create_topic",
-      "dispatch_worker",
-      "stop_worker",
-      "get_worker_receipt",
-      "manage_schedule",
-      "list_topics"
-    ],
-    "secretaryToolIdSchema": [
-      "create_topic",
-      "dispatch_worker",
-      "stop_worker",
-      "get_worker_receipt",
-      "manage_schedule",
-      "list_topics",
-      "memory_search",
-      "memory_upsert"
-    ],
-    "sessionKindSchema": [
-      "secretary",
-      "standalone",
-      "worker"
-    ],
-    "stageLoopStatusBucketSchema": [
-      "waiting_user",
-      "in_progress",
-      "bounced",
-      "done"
-    ],
-    "taskLifecycleModeSchema": [
-      "ephemeral",
-      "long_running"
-    ],
-    "taskStageVisitStatusSchema": [
-      "active",
-      "passed",
-      "bounced",
-      "done"
-    ],
-    "taskTodoStatusSchema": [
-      "pending",
-      "in_progress",
-      "done"
-    ],
-    "workerReceiptStatusSchema": [
-      "done",
-      "waiting_user",
-      "stalled",
-      "error",
-      "interrupted"
-    ],
-    "workerStateSchema": [
-      "idle",
-      "running",
-      "waiting_user",
-      "human_taken_over",
-      "paused",
-      "done",
-      "stalled"
-    ],
-    "workerToolIdSchema": [
-      "memory_search",
-      "memory_read",
-      "memory_upsert",
-      "web_search",
-      "web_fetch",
-      "list_project_files",
-      "read_project_file",
-      "write_project_file",
-      "run_project_script",
-      "update_task_progress",
-      "request_user_decision",
-      "escalate_to_secretary"
+    "lawRuleTypeSchema": [
+      "forbid_pattern",
+      "require_pattern",
+      "max_length",
+      "protected_path",
+      "csv_schema"
     ]
   }
 }
