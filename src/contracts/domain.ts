@@ -62,7 +62,13 @@ export const workerToolIdSchema = z.enum([
   "web_fetch",
   "request_user_decision",
   "escalate_to_secretary",
+  "record_topic_decision",
+  "upsert_topic_track",
+  "upsert_topic_claim",
 ]);
+export const topicDecisionStatusSchema = z.enum(["open", "pinned", "superseded"]);
+export const topicTrackStatusSchema = z.enum(["todo", "running", "blocked", "done"]);
+export const topicClaimStatusSchema = z.enum(["verified", "unverified", "stale"]);
 export const workerReceiptStatusSchema = z.enum([
   "done",
   "waiting_user",
@@ -289,6 +295,53 @@ export const scheduleSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
+export const topicDecisionOptionSchema = z.strictObject({
+  id,
+  label: nonblankText,
+  tradeoff: z.string().default(""),
+});
+
+export const topicDecisionSchema = z.strictObject({
+  id,
+  topicId: id,
+  status: topicDecisionStatusSchema,
+  question: nonblankText,
+  chosenOptionId: id.nullable().default(null),
+  decisionText: z.string().default(""),
+  rationale: z.string().default(""),
+  options: z.array(topicDecisionOptionSchema).max(4).default([]),
+  supersededById: id.nullable().default(null),
+  updatedAt: timestamp,
+});
+
+export const topicTrackSchema = z.strictObject({
+  id,
+  topicId: id,
+  title: nonblankText,
+  status: topicTrackStatusSchema,
+  workerSessionId: id.nullable().default(null),
+  blockerReason: z.string().nullable().default(null),
+  nextAction: z.string().default(""),
+  updatedAt: timestamp,
+});
+
+export const topicClaimSchema = z.strictObject({
+  id,
+  topicId: id,
+  statement: nonblankText,
+  sourceUrl: z.string().nullable().default(null),
+  sourceLabel: z.string().default(""),
+  status: topicClaimStatusSchema,
+  checkedAt: timestamp,
+});
+
+export const topicSurfaceSnapshotSchema = z.strictObject({
+  topicId: id,
+  decisions: z.array(topicDecisionSchema),
+  tracks: z.array(topicTrackSchema),
+  claims: z.array(topicClaimSchema),
+});
+
 export const pageBlockMutationSchema = z.discriminatedUnion("operation", [
   z.strictObject({
     operation: z.literal("replace_block"),
@@ -404,3 +457,11 @@ export type PageCheckState = z.infer<typeof pageCheckStateSchema>;
 export type PageAnnotationStatus = z.infer<typeof pageAnnotationStatusSchema>;
 export type PageAnnotation = z.infer<typeof pageAnnotationSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;
+export type TopicDecisionStatus = z.infer<typeof topicDecisionStatusSchema>;
+export type TopicTrackStatus = z.infer<typeof topicTrackStatusSchema>;
+export type TopicClaimStatus = z.infer<typeof topicClaimStatusSchema>;
+export type TopicDecisionOption = z.infer<typeof topicDecisionOptionSchema>;
+export type TopicDecision = z.infer<typeof topicDecisionSchema>;
+export type TopicTrack = z.infer<typeof topicTrackSchema>;
+export type TopicClaim = z.infer<typeof topicClaimSchema>;
+export type TopicSurfaceSnapshot = z.infer<typeof topicSurfaceSnapshotSchema>;

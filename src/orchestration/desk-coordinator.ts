@@ -7,6 +7,8 @@ import {
   type DeskPageDetail,
   type DeskResolveAttentionDecision,
   type DeskResolvePageSuggestionBody,
+  type DeskResolveTopicDecisionBody,
+  type DeskReverifyTopicClaimBody,
   type DeskRevertPageBlockBody,
   type DeskRuntimeInfo,
   type DeskSendMessageBody,
@@ -14,6 +16,8 @@ import {
   type DeskSessionSnapshot,
   type DeskSnapshot,
   type DeskSseEventName,
+  type DeskSupersedeTopicDecisionBody,
+  type DeskTopicTrackActionBody,
   type DeskTopicView,
   type DeskUpdatePageMetaBody,
   type DeskUpdateReason,
@@ -27,7 +31,6 @@ import {
   type UserMessage,
   V1_CAPABILITY_PACK_IDS,
   type WorkerSession,
-  workerReceiptSchema,
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import { listPagesByTopic, readPage, readPageDetail } from "../state/pages.js";
@@ -51,6 +54,14 @@ import {
   updatePageMetaOp,
 } from "./desk-pages.js";
 import { buildSituationSnapshotOp, drainCallbackQueueOp } from "./desk-secretary-runner.js";
+import { reconcileOrphansOnStartupOp } from "./desk-startup.js";
+import {
+  getTopicSurfaceOp,
+  resolveTopicDecisionOp,
+  reverifyTopicClaimOp,
+  supersedeTopicDecisionOp,
+  topicTrackActionOp,
+} from "./desk-surface.js";
 import {
   DESK_SYSTEM_BOTS,
   type DeskAgentRunner,
@@ -148,7 +159,7 @@ export class DeskCoordinator {
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
       onTick: () => this.runDueSchedules(),
     });
-    this.reconcileOrphansOnStartup();
+    reconcileOrphansOnStartupOp(this.ctx);
     if (this.env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") {
       this.scheduleRunner.start();
     }
@@ -165,67 +176,6 @@ export class DeskCoordinator {
       },
       ...(hardMs !== undefined ? { runTimeoutMs: hardMs, chainTimeoutMs: hardMs } : {}),
     };
-  }
-
-  private reconcileOrphansOnStartup(): void {
-    const orphanUpdates: DeskQueuedUpdate[] = [];
-    this.store.transaction(() => {
-      this.store.failOrphanSecretaryRuns();
-      const orphans = this.store.listOrphanRunningWorkers();
-      if (orphans.length === 0) return;
-      this.ensureSystemBots();
-      for (const orphan of orphans) {
-        this.store.failAllRunningRuns(orphan.worker.id, "interrupted");
-        if (orphan.worker.workerState === "human_taken_over") continue;
-        const summary = `服务重启导致「${orphan.topicTitle}」后台任务中断，已安全收口，请确认是否重派。`;
-        const receipt = workerReceiptSchema.parse({
-          status: "interrupted",
-          summary,
-          blocker: "restart_interrupted",
-        });
-        this.store.saveWorkerReceipt(orphan.worker.id, receipt, "stalled");
-        const existingOpen = this.store.findOpenAttentionForWorker(
-          orphan.worker.id,
-          "STALLED_OR_ERROR",
-          "restart_interrupted",
-        );
-        if (!existingOpen) {
-          this.store.createAttentionItem({
-            type: "STALLED_OR_ERROR",
-            topicId: orphan.worker.topicId,
-            workerSessionId: orphan.worker.id,
-            pageId: null,
-            payload: {
-              status: "interrupted",
-              summary,
-              blocker: "restart_interrupted",
-              ...(orphan.lastUserTask ? { originalTask: orphan.lastUserTask } : {}),
-            },
-          });
-        }
-        orphanUpdates.push({
-          kind: "worker_interrupted",
-          wakeSecretary: true,
-          topicId: orphan.worker.topicId,
-          topicTitle: orphan.topicTitle,
-          workerSessionId: orphan.worker.id,
-          workerName: orphan.worker.name,
-          summary,
-          pageId: null,
-          pageTitle: null,
-          pageVersion: null,
-          blocker: "restart_interrupted",
-          retryBudget: 0,
-          ...(orphan.lastUserTask ? { originalTask: orphan.lastUserTask } : {}),
-          timestamp: new Date().toISOString(),
-        });
-      }
-    });
-    for (const update of orphanUpdates) {
-      if (update.workerSessionId) {
-        this.enqueueDeskUpdate(`worker:${update.workerSessionId}`, update);
-      }
-    }
   }
 
   getPaidLlmCallCount(): number {
@@ -531,6 +481,30 @@ export class DeskCoordinator {
 
   stopWorker(workerId: string) {
     return stopWorkerOp(this.ctx, workerId);
+  }
+
+  getTopicSurface(topicId: string) {
+    return getTopicSurfaceOp(this.ctx, topicId);
+  }
+
+  resolveTopicDecision(topicId: string, decisionId: string, body: DeskResolveTopicDecisionBody) {
+    return resolveTopicDecisionOp(this.ctx, topicId, decisionId, body);
+  }
+
+  supersedeTopicDecision(
+    topicId: string,
+    decisionId: string,
+    body: DeskSupersedeTopicDecisionBody,
+  ) {
+    return supersedeTopicDecisionOp(this.ctx, topicId, decisionId, body);
+  }
+
+  topicTrackAction(topicId: string, trackId: string, body: DeskTopicTrackActionBody) {
+    return topicTrackActionOp(this.ctx, topicId, trackId, body);
+  }
+
+  reverifyTopicClaim(topicId: string, claimId: string, body: DeskReverifyTopicClaimBody) {
+    return reverifyTopicClaimOp(this.ctx, topicId, claimId, body);
   }
 
   listSchedules(topicId?: string) {

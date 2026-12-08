@@ -19,8 +19,12 @@ import {
   scheduleSchema,
   secretarySessionSchema,
   sessionKindSchema,
+  topicClaimSchema,
+  topicDecisionSchema,
   topicPageSchema,
   topicSchema,
+  topicSurfaceSnapshotSchema,
+  topicTrackSchema,
   userMessageSchema,
   workerSessionSchema,
 } from "./domain.js";
@@ -300,6 +304,69 @@ export const deskApplyPageChangeBodySchema = z.strictObject({
     .optional(),
 });
 
+export const deskResolveTopicDecisionBodySchema = z.strictObject({
+  chosenOptionId: id.optional(),
+  decisionText: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+  rationale: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+  dispatchFollowup: z.boolean().optional(),
+});
+
+export const deskResolveTopicDecisionResponseSchema = z.strictObject({
+  decision: topicDecisionSchema,
+  surface: topicSurfaceSnapshotSchema,
+  dispatchedWorkerSessionId: id.nullable(),
+});
+
+export const deskSupersedeTopicDecisionBodySchema = z.strictObject({
+  question: nonblankText.refine((text) => !text.includes("\0")).optional(),
+  decisionText: nonblankText.refine((text) => !text.includes("\0")),
+  rationale: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+  dispatchFollowup: z.boolean().optional(),
+});
+
+export const deskSupersedeTopicDecisionResponseSchema = z.strictObject({
+  supersededDecision: topicDecisionSchema,
+  newDecision: topicDecisionSchema,
+  surface: topicSurfaceSnapshotSchema,
+  dispatchedWorkerSessionId: id.nullable(),
+});
+
+export const deskTopicTrackActionBodySchema = z.strictObject({
+  action: z.enum(["run", "unblock", "mark_done"]),
+  note: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+});
+
+export const deskTopicTrackActionResponseSchema = z.strictObject({
+  track: topicTrackSchema,
+  surface: topicSurfaceSnapshotSchema,
+  dispatchedWorkerSessionId: id.nullable(),
+});
+
+export const deskReverifyTopicClaimBodySchema = z.strictObject({
+  note: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+});
+
+export const deskReverifyTopicClaimResponseSchema = z.strictObject({
+  claim: topicClaimSchema,
+  surface: topicSurfaceSnapshotSchema,
+  dispatchedWorkerSessionId: id.nullable(),
+});
+
 export const deskUpdateReasonSchema = z.enum([
   "topic_created",
   "topic_updated",
@@ -308,6 +375,7 @@ export const deskUpdateReasonSchema = z.enum([
   "worker_updated",
   "page_updated",
   "schedule_updated",
+  "surface_updated",
 ]);
 
 export const deskSseEvents = {

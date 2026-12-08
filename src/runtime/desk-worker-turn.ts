@@ -117,6 +117,12 @@ export async function executeWorkerTurn({
     },
     escalateToSecretary: (args) =>
       input.escalateToSecretary ? input.escalateToSecretary(args) : { accepted: false },
+    recordTopicDecision: (args) =>
+      input.recordTopicDecision ? input.recordTopicDecision(args) : { accepted: false },
+    upsertTopicTrack: (args) =>
+      input.upsertTopicTrack ? input.upsertTopicTrack(args) : { accepted: false },
+    upsertTopicClaim: (args) =>
+      input.upsertTopicClaim ? input.upsertTopicClaim(args) : { accepted: false },
   };
 
   const gatedTools = wrapToolsWithGate(
@@ -128,7 +134,8 @@ export async function executeWorkerTurn({
   const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
   const systemPrompt = [
     `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
-    "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
+    "你只能操作当前主题内的记忆、搜索结果、Topic 作战面与活 Page，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
+    "作战面纪律：严格遵守 <topic-surface> 中所有 <pinned> 已锁决策，严禁违背；遇到路线分歧必须调用 record_topic_decision（status='open'）上报选项与利弊，不得把选择题埋进 Markdown 段落；推进状态与卡点用 upsert_topic_track，关键论断与来源用 upsert_topic_claim；write_page 只写干净的成品正文。",
     input.isHumanTakeover
       ? [
           "当前由用户直接旁路对话接管中：直接回应用户需求；如用户要求补充/写入/更新 Page，必须在本回合调用 write_page 完成原地修订或新增块后再回复，严禁只说“我将写入”。",
@@ -292,6 +299,7 @@ export async function executeWorkerTurn({
   const workerPrompt = buildWorkerUserPrompt({
     history: input.history,
     topicPageSkeletons: input.topicPageSkeletons,
+    activeSurface: input.activeSurface,
     topicMemoryDoc: input.topic.memoryDoc,
     currentTask: input.inputText,
     systemPrompt,

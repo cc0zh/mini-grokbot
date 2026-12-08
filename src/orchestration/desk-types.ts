@@ -10,7 +10,14 @@ import type {
   PageChange,
   PageWriteResult,
   Topic,
+  TopicClaim,
+  TopicClaimStatus,
+  TopicDecision,
+  TopicDecisionOption,
+  TopicDecisionStatus,
   TopicPage,
+  TopicTrack,
+  TopicTrackStatus,
   UserMessage,
   WorkerReceipt,
   WorkerSession,
@@ -63,11 +70,19 @@ export interface PageRevisionContext {
   annotations: PageRevisionItem[];
 }
 
+export interface TopicActiveSurface {
+  pinnedDecisions: Array<{ id: string; text: string }>;
+  openQuestions: Array<{ id: string; question: string; options: string[] }>;
+  tracks: Array<{ id: string; title: string; status: string; blocker: string | null }>;
+  flaggedClaims: Array<{ id: string; statement: string; status: string }>;
+}
+
 export interface DeskSituationTopic {
   topicId: string;
   title: string;
   memoryExcerpt: string;
   openAttentionCount: number;
+  activeSurface: TopicActiveSurface;
   workers: Array<{
     workerSessionId: string;
     name: string;
@@ -197,6 +212,7 @@ export interface WorkerTurnInput {
   inputText: string;
   history: readonly Message[];
   topicPageSkeletons: readonly TopicPageSkeleton[];
+  activeSurface: TopicActiveSurface;
   page: TopicPage | null;
   revisionContext?: PageRevisionContext;
   signal: AbortSignal;
@@ -221,6 +237,29 @@ export interface WorkerTurnInput {
     accepted: boolean;
     attentionItemId?: string;
   };
+  recordTopicDecision?(input: {
+    id?: string;
+    status: TopicDecisionStatus;
+    question: string;
+    chosenOptionId?: string | null;
+    decisionText?: string;
+    rationale?: string;
+    options?: readonly TopicDecisionOption[];
+  }): { accepted: boolean; decision?: TopicDecision };
+  upsertTopicTrack?(input: {
+    id?: string;
+    title: string;
+    status: TopicTrackStatus;
+    blockerReason?: string | null;
+    nextAction?: string;
+  }): { accepted: boolean; track?: TopicTrack };
+  upsertTopicClaim?(input: {
+    id?: string;
+    statement: string;
+    sourceUrl?: string | null;
+    sourceLabel?: string;
+    status: TopicClaimStatus;
+  }): { accepted: boolean; claim?: TopicClaim };
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
 }
 

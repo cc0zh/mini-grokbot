@@ -5,10 +5,14 @@ import {
   type DeskCreateTopicPageBody,
   type DeskResolveAttentionDecision,
   type DeskResolvePageSuggestionBody,
+  type DeskResolveTopicDecisionBody,
+  type DeskReverifyTopicClaimBody,
   type DeskRevertPageBlockBody,
   type DeskRunScheduleBody,
   type DeskSendMessageBody,
   type DeskSseEvent,
+  type DeskSupersedeTopicDecisionBody,
+  type DeskTopicTrackActionBody,
   type DeskUpdatePageMetaBody,
   type DeskUpdateScheduleBody,
   type DeskUserEditPageBlockBody,
@@ -61,6 +65,11 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     deskUserMutatePageBlocks,
     deskRevertPageBlock,
     deskResolvePageSuggestion,
+    deskGetTopicSurface,
+    deskResolveTopicDecision,
+    deskSupersedeTopicDecision,
+    deskTopicTrackAction,
+    deskReverifyTopicClaim,
     deskEvents,
   } = httpEndpoints;
 
@@ -386,6 +395,80 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
         deskRunScheduleNow.json,
       );
       return deskRunScheduleNow.json[200].parse(data);
+    },
+
+    async getTopicSurface(topicId: string) {
+      const data = await call(
+        deskGetTopicSurface.method,
+        deskGetTopicSurface.path.replace(":topicId", encodeURIComponent(topicId)),
+        undefined,
+        deskGetTopicSurface.json,
+      );
+      return deskGetTopicSurface.json[200].parse(data);
+    },
+
+    async resolveTopicDecision(
+      topicId: string,
+      decisionId: string,
+      body: DeskResolveTopicDecisionBody,
+    ) {
+      const validBody = deskResolveTopicDecision.request.body.parse(body);
+      const data = await call(
+        deskResolveTopicDecision.method,
+        deskResolveTopicDecision.path
+          .replace(":topicId", encodeURIComponent(topicId))
+          .replace(":decisionId", encodeURIComponent(decisionId)),
+        validBody,
+        deskResolveTopicDecision.json,
+      );
+      return deskResolveTopicDecision.json[200].parse(data);
+    },
+
+    async supersedeTopicDecision(
+      topicId: string,
+      decisionId: string,
+      body: DeskSupersedeTopicDecisionBody,
+    ) {
+      const validBody = deskSupersedeTopicDecision.request.body.parse(body);
+      const data = await call(
+        deskSupersedeTopicDecision.method,
+        deskSupersedeTopicDecision.path
+          .replace(":topicId", encodeURIComponent(topicId))
+          .replace(":decisionId", encodeURIComponent(decisionId)),
+        validBody,
+        deskSupersedeTopicDecision.json,
+      );
+      return deskSupersedeTopicDecision.json[200].parse(data);
+    },
+
+    async topicTrackAction(topicId: string, trackId: string, body: DeskTopicTrackActionBody) {
+      const validBody = deskTopicTrackAction.request.body.parse(body);
+      const data = await call(
+        deskTopicTrackAction.method,
+        deskTopicTrackAction.path
+          .replace(":topicId", encodeURIComponent(topicId))
+          .replace(":trackId", encodeURIComponent(trackId)),
+        validBody,
+        deskTopicTrackAction.json,
+      );
+      return deskTopicTrackAction.json[200].parse(data);
+    },
+
+    async reverifyTopicClaim(
+      topicId: string,
+      claimId: string,
+      body: DeskReverifyTopicClaimBody = {},
+    ) {
+      const validBody = deskReverifyTopicClaim.request.body.parse(body);
+      const data = await call(
+        deskReverifyTopicClaim.method,
+        deskReverifyTopicClaim.path
+          .replace(":topicId", encodeURIComponent(topicId))
+          .replace(":claimId", encodeURIComponent(claimId)),
+        validBody,
+        deskReverifyTopicClaim.json,
+      );
+      return deskReverifyTopicClaim.json[200].parse(data);
     },
 
     async *subscribeDeskEvents(

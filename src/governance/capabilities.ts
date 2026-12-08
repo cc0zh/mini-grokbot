@@ -89,6 +89,15 @@ export function createTopicCapabilityRegistry(
       if (!tools.includes("escalate_to_secretary")) {
         tools.push("escalate_to_secretary");
       }
+      for (const surfaceTool of [
+        "record_topic_decision",
+        "upsert_topic_track",
+        "upsert_topic_claim",
+      ] as const) {
+        if (!tools.includes(surfaceTool)) {
+          tools.push(surfaceTool);
+        }
+      }
       return tools;
     },
     assertAccess({ actorTopicId, targetTopicId, requiredPack }) {

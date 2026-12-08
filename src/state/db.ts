@@ -16,6 +16,9 @@ import {
   scheduleKindSchema,
   scheduleStatusSchema,
   sessionKindSchema,
+  topicClaimStatusSchema,
+  topicDecisionStatusSchema,
+  topicTrackStatusSchema,
   workerStateSchema,
 } from "../contracts/index.js";
 
@@ -33,8 +36,11 @@ const pageAnnotationStatuses = sqlEnum(pageAnnotationStatusSchema.options);
 const pageKinds = sqlEnum(pageKindSchema.options);
 const pageBlockEditors = sqlEnum(pageBlockEditorSchema.options);
 const pageBlockSuggestionStatuses = sqlEnum(pageBlockSuggestionStatusSchema.options);
+const topicDecisionStatuses = sqlEnum(topicDecisionStatusSchema.options);
+const topicTrackStatuses = sqlEnum(topicTrackStatusSchema.options);
+const topicClaimStatuses = sqlEnum(topicClaimStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 15;
+const schemaVersion = 16;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const threadsDefinition = `(
@@ -98,6 +104,40 @@ const runsDefinition = `(
       OR (status = '${completed}' AND ended_at IS NOT NULL AND failure_code IS NULL AND active_bot_id IS NULL)
       OR (status = '${failed}' AND ended_at IS NOT NULL AND failure_code IS NOT NULL AND active_bot_id IS NULL)
     )
+  ) STRICT`;
+
+const topicDecisionsDefinition = `(
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    status TEXT NOT NULL CHECK (status IN (${topicDecisionStatuses})),
+    question TEXT NOT NULL CHECK (instr(question, char(0)) = 0),
+    chosen_option_id TEXT,
+    decision_text TEXT NOT NULL DEFAULT '' CHECK (instr(decision_text, char(0)) = 0),
+    rationale TEXT NOT NULL DEFAULT '' CHECK (instr(rationale, char(0)) = 0),
+    options_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(options_json) = 'array'),
+    superseded_by_id TEXT REFERENCES topic_decisions(id),
+    updated_at TEXT NOT NULL
+  ) STRICT`;
+
+const topicTracksDefinition = `(
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    title TEXT NOT NULL CHECK (instr(title, char(0)) = 0),
+    status TEXT NOT NULL CHECK (status IN (${topicTrackStatuses})),
+    worker_session_id TEXT REFERENCES threads(id),
+    blocker_reason TEXT CHECK (blocker_reason IS NULL OR instr(blocker_reason, char(0)) = 0),
+    next_action TEXT NOT NULL DEFAULT '' CHECK (instr(next_action, char(0)) = 0),
+    updated_at TEXT NOT NULL
+  ) STRICT`;
+
+const topicClaimsDefinition = `(
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    statement TEXT NOT NULL CHECK (instr(statement, char(0)) = 0),
+    source_url TEXT CHECK (source_url IS NULL OR instr(source_url, char(0)) = 0),
+    source_label TEXT NOT NULL DEFAULT '' CHECK (instr(source_label, char(0)) = 0),
+    status TEXT NOT NULL CHECK (status IN (${topicClaimStatuses})),
+    checked_at TEXT NOT NULL
   ) STRICT`;
 
 const topicsTableSql = `
@@ -329,6 +369,18 @@ const schema = `
 
   CREATE INDEX IF NOT EXISTS schedules_by_topic_status
     ON schedules(topic_id, status);
+
+  CREATE TABLE IF NOT EXISTS topic_decisions ${topicDecisionsDefinition};
+  CREATE INDEX IF NOT EXISTS topic_decisions_by_topic_status
+    ON topic_decisions(topic_id, status, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS topic_tracks ${topicTracksDefinition};
+  CREATE INDEX IF NOT EXISTS topic_tracks_by_topic_status
+    ON topic_tracks(topic_id, status, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS topic_claims ${topicClaimsDefinition};
+  CREATE INDEX IF NOT EXISTS topic_claims_by_topic_status
+    ON topic_claims(topic_id, status, checked_at DESC);
 `;
 
 export function openDatabase(path: string): DatabaseSync {
@@ -341,7 +393,13 @@ export function openDatabase(path: string): DatabaseSync {
     const isFreshEmpty =
       version === 0 &&
       !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
-    if (!isFreshEmpty && version !== 13 && version !== 14 && version !== schemaVersion) {
+    if (
+      !isFreshEmpty &&
+      version !== 13 &&
+      version !== 14 &&
+      version !== 15 &&
+      version !== schemaVersion
+    ) {
       throw new Error(
         `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
       );
@@ -366,7 +424,10 @@ export function openDatabase(path: string): DatabaseSync {
     }
 
     db.exec(schema); // Also creates/recreates indexes and triggers if missing.
-    if ((version === 13 || version === 14) && db.prepare("PRAGMA foreign_key_check").get()) {
+    if (
+      (version === 13 || version === 14 || version === 15) &&
+      db.prepare("PRAGMA foreign_key_check").get()
+    ) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
     db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);

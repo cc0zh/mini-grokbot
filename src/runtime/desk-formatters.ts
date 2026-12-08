@@ -27,8 +27,17 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
   if (toolName === "dispatch_worker" && typeof rec.brief === "string") {
     return rec.brief.trim().slice(0, 42) || null;
   }
-  if (toolName === "request_user_decision" && typeof rec.question === "string") {
+  if (
+    (toolName === "request_user_decision" || toolName === "record_topic_decision") &&
+    typeof rec.question === "string"
+  ) {
     return rec.question.trim().slice(0, 42) || null;
+  }
+  if (toolName === "upsert_topic_track" && typeof rec.title === "string") {
+    return rec.title.trim().slice(0, 42) || null;
+  }
+  if (toolName === "upsert_topic_claim" && typeof rec.statement === "string") {
+    return rec.statement.trim().slice(0, 42) || null;
   }
   if (toolName === "write_page") {
     const op =

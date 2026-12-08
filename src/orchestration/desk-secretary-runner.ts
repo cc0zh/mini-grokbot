@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
 import { listPagesByTopic } from "../state/pages.js";
+import { readTopicSurface } from "../state/topic-surface.js";
+import { buildActiveSurface } from "./desk-surface.js";
 import {
   DESK_SECRETARY_BOT_ID,
   type DeskQueuedUpdate,
@@ -20,6 +22,7 @@ export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituation
       topics: topics.map((topic) => {
         const workers = ctx.store.listWorkerSessions(topic.id);
         const pages = listPagesByTopic(ctx.db, topic.id);
+        const surface = readTopicSurface(ctx.db, topic.id);
         const pageByThread = new Map(pages.map((p) => [p.threadId, p]));
         const workerNameByThread = new Map(workers.map((w) => [w.id, w.name]));
         return {
@@ -27,6 +30,7 @@ export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituation
           title: topic.title,
           memoryExcerpt: topic.memoryDoc.replace(/\s+/g, " ").trim().slice(0, 240),
           openAttentionCount: openItems.filter((item) => item.topicId === topic.id).length,
+          activeSurface: buildActiveSurface(surface),
           workers: workers.map((w) => ({
             workerSessionId: w.id,
             name: w.name,

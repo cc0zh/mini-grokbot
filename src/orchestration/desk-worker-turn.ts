@@ -20,6 +20,13 @@ import {
   updatePageAnnotationsStatus,
 } from "../state/pages.js";
 import {
+  readTopicSurface,
+  upsertTopicClaim,
+  upsertTopicDecision,
+  upsertTopicTrack,
+} from "../state/topic-surface.js";
+import { buildActiveSurface } from "./desk-surface.js";
+import {
   DESK_WORKER_BOT_ID,
   type DeskRuntimeContext,
   type DeskToolActivityEvent,
@@ -114,6 +121,10 @@ export async function executeWorkerTurnOp(
     return msgs;
   }, "BEGIN");
   const topicPageSkeletons = buildTopicPageSkeletonsOp(ctx, topic.id);
+  const activeSurface = ctx.store.transaction(
+    () => buildActiveSurface(readTopicSurface(ctx.db, topic.id)),
+    "BEGIN",
+  );
 
   const turnOut = await ctx.runner.runWorkerTurn({
     runId,
@@ -123,6 +134,7 @@ export async function executeWorkerTurnOp(
     inputText: task,
     history: workerHistory,
     topicPageSkeletons,
+    activeSurface,
     page: currentPage,
     ...(revisionContext ? { revisionContext } : {}),
     signal,
@@ -166,6 +178,60 @@ export async function executeWorkerTurnOp(
         pageId: virtualPage?.id ?? null,
       });
       return { accepted: true, attentionItemId: created.id };
+    },
+    recordTopicDecision: (args) => {
+      const decision = ctx.store.transaction(() =>
+        upsertTopicDecision(ctx.db, {
+          ...(args.id ? { id: args.id } : {}),
+          topicId: worker.topicId,
+          status: args.status,
+          question: args.question,
+          ...(args.chosenOptionId !== undefined ? { chosenOptionId: args.chosenOptionId } : {}),
+          ...(args.decisionText !== undefined ? { decisionText: args.decisionText } : {}),
+          ...(args.rationale !== undefined ? { rationale: args.rationale } : {}),
+          ...(args.options !== undefined ? { options: args.options } : {}),
+        }),
+      );
+      ctx.emitUpdate("surface_updated", {
+        topicId: worker.topicId,
+        workerSessionId: worker.id,
+      });
+      return { accepted: true, decision };
+    },
+    upsertTopicTrack: (args) => {
+      const track = ctx.store.transaction(() =>
+        upsertTopicTrack(ctx.db, {
+          ...(args.id ? { id: args.id } : {}),
+          topicId: worker.topicId,
+          title: args.title,
+          status: args.status,
+          workerSessionId: worker.id,
+          ...(args.blockerReason !== undefined ? { blockerReason: args.blockerReason } : {}),
+          ...(args.nextAction !== undefined ? { nextAction: args.nextAction } : {}),
+        }),
+      );
+      ctx.emitUpdate("surface_updated", {
+        topicId: worker.topicId,
+        workerSessionId: worker.id,
+      });
+      return { accepted: true, track };
+    },
+    upsertTopicClaim: (args) => {
+      const claim = ctx.store.transaction(() =>
+        upsertTopicClaim(ctx.db, {
+          ...(args.id ? { id: args.id } : {}),
+          topicId: worker.topicId,
+          statement: args.statement,
+          ...(args.sourceUrl !== undefined ? { sourceUrl: args.sourceUrl } : {}),
+          ...(args.sourceLabel !== undefined ? { sourceLabel: args.sourceLabel } : {}),
+          status: args.status,
+        }),
+      );
+      ctx.emitUpdate("surface_updated", {
+        topicId: worker.topicId,
+        workerSessionId: worker.id,
+      });
+      return { accepted: true, claim };
     },
     readPage: (target) => {
       if (target?.topicId && target.topicId !== worker.topicId) {

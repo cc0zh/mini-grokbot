@@ -11,6 +11,7 @@ import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
 import { TimelineView } from "./desk/TimelineView.js";
 import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
+import { TopicSurfacePanel } from "./desk/TopicSurfacePanel.js";
 import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
 import { useDeskStore } from "./hooks/useDeskStore.js";
 import { useDraftBuffer } from "./hooks/useDraftBuffer.js";
@@ -34,6 +35,7 @@ export function CommandDeskApp({
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [sidebarCompact, setSidebarCompact] = useState(false);
   const [pageLayoutMode, setPageLayoutMode] = useState<"split" | "fullscreen">("split");
+  const [rightPaneTab, setRightPaneTab] = useState<"state" | "deliverable">("state");
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
 
   const handleChangeThemeMode = useCallback((mode: ThemeMode) => {
@@ -65,8 +67,14 @@ export function CommandDeskApp({
   const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
   const activeWorkerPageId = activeWorkerTopic?.pages[0]?.id ?? null;
 
-  const isSplitPageOpen = Boolean(store.openPage && pageLayoutMode === "split");
-  const isFullscreenPageOpen = Boolean(store.openPage && pageLayoutMode === "fullscreen");
+  const surfaceTopic = store.activeSurfaceTopicId
+    ? (store.topicMap.get(store.activeSurfaceTopicId) ?? null)
+    : null;
+  const hasRightPane = Boolean((rightPaneTab === "deliverable" && store.openPage) || surfaceTopic);
+  const isFullscreenPageOpen = Boolean(
+    rightPaneTab === "deliverable" && store.openPage && pageLayoutMode === "fullscreen",
+  );
+  const isSplitPageOpen = hasRightPane && !isFullscreenPageOpen;
 
   const openPageTopic = store.openPage ? store.topicMap.get(store.openPage.page.topicId) : null;
   const openPageLiveActivity = (() => {
@@ -103,7 +111,21 @@ export function CommandDeskApp({
 
   const handleOpenPage = (pageId: string) => {
     setPageLayoutMode("split");
+    setRightPaneTab("deliverable");
     void store.openPageById(pageId);
+  };
+
+  const handleSelectRightTab = (tab: "state" | "deliverable") => {
+    setRightPaneTab(tab);
+    if (tab === "deliverable" && !store.openPage) {
+      const fallbackPageId = surfaceTopic?.pages[0]?.id;
+      if (fallbackPageId) {
+        void store.openPageById(fallbackPageId);
+      }
+    }
+    if (tab === "state") {
+      setPageLayoutMode("split");
+    }
   };
 
   return (
@@ -295,23 +317,85 @@ export function CommandDeskApp({
             </div>
           ) : null}
 
-          {/* Interruptible Spring Living Page Pane */}
+          {/* Right Topic State Surface & Deliverable Pane */}
           <AnimatePresence initial={false}>
-            {store.openPage
-              ? (() => {
-                  const openPageId = store.openPage.page.id;
-                  return (
-                    <motion.div
-                      key={openPageId}
-                      initial={{ opacity: 0, x: 16 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{ opacity: 0, x: 12 }}
-                      transition={{ type: "spring", stiffness: 460, damping: 38, mass: 0.75 }}
-                      {...(isSplitPageOpen
-                        ? { style: { width: `${(splitPane.ratio * 100).toFixed(2)}%` } }
-                        : {})}
-                      className={`surface-pane flex min-h-0 min-w-0 overflow-hidden rounded-2xl ${isFullscreenPageOpen ? "flex-1" : "shrink-0"}`}
+            {hasRightPane ? (
+              <motion.div
+                key={
+                  rightPaneTab === "deliverable" && store.openPage
+                    ? `deliverable-${store.openPage.page.id}`
+                    : `surface-${surfaceTopic?.id ?? "none"}`
+                }
+                initial={{ opacity: 0, x: 16 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 12 }}
+                transition={{ type: "spring", stiffness: 460, damping: 38, mass: 0.75 }}
+                {...(isSplitPageOpen
+                  ? { style: { width: `${(splitPane.ratio * 100).toFixed(2)}%` } }
+                  : {})}
+                className={`surface-pane flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl ${isFullscreenPageOpen ? "flex-1" : "shrink-0"}`}
+              >
+                {/* Right Pane Top Tab Bar */}
+                <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
+                  <div className="flex items-center gap-1" role="tablist" aria-label="主题工作面">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rightPaneTab === "state"}
+                      data-testid="right-tab-state"
+                      onClick={() => handleSelectRightTab("state")}
+                      className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition ${
+                        rightPaneTab === "state"
+                          ? "bg-surface-2 text-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
                     >
+                      作战态
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rightPaneTab === "deliverable"}
+                      data-testid="right-tab-deliverable"
+                      onClick={() => handleSelectRightTab("deliverable")}
+                      className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition ${
+                        rightPaneTab === "deliverable"
+                          ? "bg-surface-2 text-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      成品文档
+                    </button>
+                  </div>
+                  {surfaceTopic ? (
+                    <span className="truncate text-[11px] text-faint-foreground">
+                      {surfaceTopic.title}
+                    </span>
+                  ) : null}
+                </div>
+
+                {rightPaneTab === "state" && surfaceTopic ? (
+                  <TopicSurfacePanel
+                    topicTitle={surfaceTopic.title}
+                    surface={store.topicSurface}
+                    busyActionId={store.busyActionId}
+                    onResolveDecision={(decisionId, body) =>
+                      store.resolveTopicDecision(surfaceTopic.id, decisionId, body)
+                    }
+                    onSupersedeDecision={(decisionId, body) =>
+                      store.supersedeTopicDecision(surfaceTopic.id, decisionId, body)
+                    }
+                    onTrackAction={(trackId, body) =>
+                      store.topicTrackAction(surfaceTopic.id, trackId, body)
+                    }
+                    onReverifyClaim={(claimId) =>
+                      store.reverifyTopicClaim(surfaceTopic.id, claimId)
+                    }
+                  />
+                ) : store.openPage ? (
+                  (() => {
+                    const openPageId = store.openPage.page.id;
+                    return (
                       <FullWidthPageReader
                         page={store.openPage.page}
                         topicTitle={store.openPage.topicTitle}
@@ -352,6 +436,7 @@ export function CommandDeskApp({
                         }
                         onGoToSecretary={() => {
                           store.closePage();
+                          setRightPaneTab("state");
                           void store.selectThread("secretary");
                         }}
                         onAcceptReview={async (item) => {
@@ -368,12 +453,29 @@ export function CommandDeskApp({
                           await store.deletePage(openPageId);
                         }}
                         onOpenPage={handleOpenPage}
-                        onClose={store.closePage}
+                        onClose={() => {
+                          store.closePage();
+                          setRightPaneTab("state");
+                        }}
                       />
-                    </motion.div>
-                  );
-                })()
-              : null}
+                    );
+                  })()
+                ) : (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 px-4 text-caption text-muted-foreground">
+                    <span>当前主题尚未生成成品文档。</span>
+                    {surfaceTopic ? (
+                      <button
+                        type="button"
+                        onClick={() => void store.createTopicPage(surfaceTopic.id, false)}
+                        className="rounded-[5px] bg-primary px-3 py-1 text-[12px] font-medium text-primary-foreground"
+                      >
+                        新建总览文档
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </motion.div>
+            ) : null}
           </AnimatePresence>
         </div>
 

@@ -7,11 +7,13 @@ import type {
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
+  TopicSurfaceSnapshot,
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
 import { ApiError, createDeskApi } from "../desk-api.js";
 import { reduceLiveStreamEvent } from "./desk-stream-state.js";
 import { type OpenPageState, useDeskPageActions } from "./useDeskPageActions.js";
+import { useTopicSurface } from "./useTopicSurface.js";
 
 export type { OpenPageState };
 
@@ -35,6 +37,8 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
   const openPageIdRef = useRef<string | null>(null);
+  const surfaceTopicIdRef = useRef<string>("");
+  const setTopicSurfaceRef = useRef<((snap: TopicSurfaceSnapshot | null) => void) | null>(null);
 
   const refreshTimerRef = useRef<number | null>(null);
   const loadInFlightRef = useRef<Promise<{
@@ -64,6 +68,18 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
           api.getSessionSnapshot(threadId).catch(() => api.getSessionSnapshot("secretary")),
           pageIdToRefresh ? api.getPage(pageIdToRefresh).catch(() => null) : Promise.resolve(null),
         ]);
+        const targetSurfaceTopicId =
+          (nextSession.session.sessionKind === "worker" ? nextSession.session.topicId : "") ||
+          surfaceTopicIdRef.current ||
+          nextDesk.topics.find((t) => !t.archivedAt)?.id ||
+          "";
+        if (targetSurfaceTopicId) {
+          surfaceTopicIdRef.current = targetSurfaceTopicId;
+          const nextSurface = await api.getTopicSurface(targetSurfaceTopicId).catch(() => null);
+          if (nextSurface && surfaceTopicIdRef.current === targetSurfaceTopicId) {
+            setTopicSurfaceRef.current?.(nextSurface);
+          }
+        }
         setDesk(nextDesk);
         if (refreshedPage && openPageIdRef.current === refreshedPage.id) {
           const topicTitle =
@@ -163,12 +179,17 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   // Keep selectedTopicId synchronized with available topics
   useEffect(() => {
     const topics = desk?.topics ?? [];
-    if (!selectedTopicId && topics[0]) {
-      setSelectedTopicId(topics[0].id);
-    } else if (selectedTopicId && !topics.some((t) => t.id === selectedTopicId) && topics[0]) {
-      setSelectedTopicId(topics[0].id);
+    const active = topics.filter((t) => !t.archivedAt);
+    const first = active[0] ?? topics[0];
+    if (!selectedTopicId && first) {
+      setSelectedTopicId(first.id);
+    } else if (selectedTopicId && !topics.some((t) => t.id === selectedTopicId) && first) {
+      setSelectedTopicId(first.id);
     }
   }, [desk?.topics, selectedTopicId]);
+
+  const activeSurfaceTopicId =
+    (session?.session.sessionKind === "worker" ? session.session.topicId : "") || selectedTopicId;
 
   const selectThread = useCallback(
     async (threadId: string) => {
@@ -469,6 +490,17 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
+  const surfaceState = useTopicSurface({
+    api,
+    activeSurfaceTopicId,
+    surfaceTopicIdRef,
+    activeThreadRef,
+    loadAll,
+    setBusyActionId,
+    setBannerError,
+  });
+  setTopicSurfaceRef.current = surfaceState.setTopicSurface;
+
   const pageActions = useDeskPageActions({
     api,
     activeThreadRef,
@@ -487,6 +519,8 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     session,
     selectedTopicId,
     setSelectedTopicId,
+    activeSurfaceTopicId,
+    topicSurface: surfaceState.topicSurface,
     openPage,
     liveStreams,
     sending,
@@ -517,6 +551,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     updateSchedule,
     deleteSchedule,
     runScheduleNow,
+    resolveTopicDecision: surfaceState.resolveTopicDecision,
+    supersedeTopicDecision: surfaceState.supersedeTopicDecision,
+    topicTrackAction: surfaceState.topicTrackAction,
+    reverifyTopicClaim: surfaceState.reverifyTopicClaim,
     ...pageActions,
   };
 }

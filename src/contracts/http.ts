@@ -4,6 +4,7 @@ import {
   pageAnnotationSchema,
   pageCheckStateSchema,
   scheduleSchema,
+  topicSurfaceSnapshotSchema,
 } from "./domain.js";
 import {
   createTopicBodySchema,
@@ -19,6 +20,10 @@ import {
   deskResolveAttentionBodySchema,
   deskResolveAttentionResponseSchema,
   deskResolvePageSuggestionBodySchema,
+  deskResolveTopicDecisionBodySchema,
+  deskResolveTopicDecisionResponseSchema,
+  deskReverifyTopicClaimBodySchema,
+  deskReverifyTopicClaimResponseSchema,
   deskRevertPageBlockBodySchema,
   deskRunScheduleBodySchema,
   deskRunScheduleResponseSchema,
@@ -30,6 +35,10 @@ import {
   deskSseEvents,
   deskSubmitPageAnnotationsBodySchema,
   deskSubmitPageAnnotationsResponseSchema,
+  deskSupersedeTopicDecisionBodySchema,
+  deskSupersedeTopicDecisionResponseSchema,
+  deskTopicTrackActionBodySchema,
+  deskTopicTrackActionResponseSchema,
   deskTopicViewSchema,
   deskUpdatePageMetaBodySchema,
   deskUpdateScheduleBodySchema,
@@ -408,6 +417,80 @@ export const httpEndpoints = {
       200: deskRunScheduleResponseSchema,
       ...mutationErrors,
       404: apiError("schedule_not_found"),
+    },
+  },
+  deskGetTopicSurface: {
+    method: "GET",
+    path: "/api/v1/desk/topics/:topicId/surface",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id }),
+      body: null,
+    },
+    json: {
+      200: topicSurfaceSnapshotSchema,
+      ...commonErrors,
+      404: apiError("topic_not_found"),
+    },
+  },
+  deskResolveTopicDecision: {
+    method: "POST",
+    path: "/api/v1/desk/topics/:topicId/decisions/:decisionId/resolve",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id, decisionId: id }),
+      body: deskResolveTopicDecisionBodySchema,
+    },
+    json: {
+      200: deskResolveTopicDecisionResponseSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found", "decision_not_found"),
+      409: apiError("decision_not_open", "invalid_option", "worker_human_taken_over"),
+    },
+  },
+  deskSupersedeTopicDecision: {
+    method: "POST",
+    path: "/api/v1/desk/topics/:topicId/decisions/:decisionId/supersede",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id, decisionId: id }),
+      body: deskSupersedeTopicDecisionBodySchema,
+    },
+    json: {
+      200: deskSupersedeTopicDecisionResponseSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found", "decision_not_found"),
+      409: apiError("decision_already_superseded", "worker_human_taken_over"),
+    },
+  },
+  deskTopicTrackAction: {
+    method: "POST",
+    path: "/api/v1/desk/topics/:topicId/tracks/:trackId/action",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id, trackId: id }),
+      body: deskTopicTrackActionBodySchema,
+    },
+    json: {
+      200: deskTopicTrackActionResponseSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found", "track_not_found"),
+      409: apiError("worker_human_taken_over"),
+    },
+  },
+  deskReverifyTopicClaim: {
+    method: "POST",
+    path: "/api/v1/desk/topics/:topicId/claims/:claimId/reverify",
+    request: {
+      headers: privateHeaders,
+      params: z.strictObject({ topicId: id, claimId: id }),
+      body: deskReverifyTopicClaimBodySchema,
+    },
+    json: {
+      200: deskReverifyTopicClaimResponseSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found", "claim_not_found"),
+      409: apiError("worker_human_taken_over"),
     },
   },
   deskEvents: {

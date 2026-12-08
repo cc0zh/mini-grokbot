@@ -11,11 +11,16 @@ import {
   type SessionKind,
   scheduleKindSchema,
   type ToolId,
+  type TopicClaimStatus,
+  type TopicDecisionOption,
+  type TopicDecisionStatus,
+  type TopicTrackStatus,
   type WorkerToolId,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 import { extractBrief } from "./desk-context.js";
+import { SURFACE_TOOL_DEFINITIONS } from "./surface-tools.js";
 import {
   normalizeRequestUserDecisionArgs,
   normalizeWritePageArgs,
@@ -40,6 +45,29 @@ export interface ToolContext {
     accepted: boolean;
     attentionItemId?: string;
   };
+  recordTopicDecision?(input: {
+    id?: string;
+    status: TopicDecisionStatus;
+    question: string;
+    chosenOptionId?: string | null;
+    decisionText?: string;
+    rationale?: string;
+    options?: readonly TopicDecisionOption[];
+  }): { accepted: boolean; decision?: unknown };
+  upsertTopicTrack?(input: {
+    id?: string;
+    title: string;
+    status: TopicTrackStatus;
+    blockerReason?: string | null;
+    nextAction?: string;
+  }): { accepted: boolean; track?: unknown };
+  upsertTopicClaim?(input: {
+    id?: string;
+    statement: string;
+    sourceUrl?: string | null;
+    sourceLabel?: string;
+    status: TopicClaimStatus;
+  }): { accepted: boolean; claim?: unknown };
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
@@ -103,6 +131,7 @@ const escalateToSecretaryArgs = z.strictObject({
   targetTopicHint: z.string().trim().min(1).max(120).optional(),
   suggestedAction: z.string().trim().min(1).max(240).optional(),
 });
+
 const dispatchWorkerArgs = z.strictObject({
   topicId: z.string().min(1),
   brief: z.string().trim().min(1).optional(),
@@ -475,6 +504,7 @@ const TOOL_REGISTRY = Object.freeze({
       };
     },
   } satisfies ToolDefinition),
+  ...SURFACE_TOOL_DEFINITIONS,
 });
 
 export function toolProgressPhrase(toolName: string): string {

@@ -16,6 +16,10 @@ import type {
   deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
   deskResolvePageSuggestionBodySchema,
+  deskResolveTopicDecisionBodySchema,
+  deskResolveTopicDecisionResponseSchema,
+  deskReverifyTopicClaimBodySchema,
+  deskReverifyTopicClaimResponseSchema,
   deskRevertPageBlockBodySchema,
   deskRunScheduleBodySchema,
   deskRunScheduleResponseSchema,
@@ -28,6 +32,10 @@ import type {
   deskSseEvents,
   deskSubmitPageAnnotationsBodySchema,
   deskSubmitPageAnnotationsResponseSchema,
+  deskSupersedeTopicDecisionBodySchema,
+  deskSupersedeTopicDecisionResponseSchema,
+  deskTopicTrackActionBodySchema,
+  deskTopicTrackActionResponseSchema,
   deskTopicViewSchema,
   deskUpdatePageMetaBodySchema,
   deskUpdateReasonSchema,
@@ -76,6 +84,18 @@ export type DeskUserEditPageBlockBody = z.infer<typeof deskUserEditPageBlockBody
 export type DeskUserMutatePageBlocksBody = z.infer<typeof deskUserMutatePageBlocksBodySchema>;
 export type DeskRevertPageBlockBody = z.infer<typeof deskRevertPageBlockBodySchema>;
 export type DeskResolvePageSuggestionBody = z.infer<typeof deskResolvePageSuggestionBodySchema>;
+export type DeskResolveTopicDecisionBody = z.infer<typeof deskResolveTopicDecisionBodySchema>;
+export type DeskResolveTopicDecisionResponse = z.infer<
+  typeof deskResolveTopicDecisionResponseSchema
+>;
+export type DeskSupersedeTopicDecisionBody = z.infer<typeof deskSupersedeTopicDecisionBodySchema>;
+export type DeskSupersedeTopicDecisionResponse = z.infer<
+  typeof deskSupersedeTopicDecisionResponseSchema
+>;
+export type DeskTopicTrackActionBody = z.infer<typeof deskTopicTrackActionBodySchema>;
+export type DeskTopicTrackActionResponse = z.infer<typeof deskTopicTrackActionResponseSchema>;
+export type DeskReverifyTopicClaimBody = z.infer<typeof deskReverifyTopicClaimBodySchema>;
+export type DeskReverifyTopicClaimResponse = z.infer<typeof deskReverifyTopicClaimResponseSchema>;
 export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
 export type DeskSseEvent = {

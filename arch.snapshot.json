@@ -2,11 +2,11 @@
   "planes": {
     "contracts": 5,
     "governance": 2,
-    "orchestration": 12,
-    "runtime": 10,
-    "state": 9,
-    "transport": 3,
-    "web": 28
+    "orchestration": 14,
+    "runtime": 11,
+    "state": 10,
+    "transport": 4,
+    "web": 30
   },
   "planeEdges": [
     "governance -> contracts",
@@ -23,7 +23,7 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 15,
+  "schemaVersion": 16,
   "tables": [
     "attention_items",
     "bots",
@@ -38,6 +38,9 @@
     "runs",
     "schedules",
     "threads",
+    "topic_claims",
+    "topic_decisions",
+    "topic_tracks",
     "topics"
   ],
   "tools": [
@@ -65,6 +68,7 @@
     "GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)",
     "GET /api/v1/desk/schedules (deskListSchedules)",
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
+    "GET /api/v1/desk/topics/:topicId/surface (deskGetTopicSurface)",
     "PATCH /api/v1/desk/pages/:pageId (deskUpdatePageMeta)",
     "PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)",
     "PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)",
@@ -80,7 +84,11 @@
     "POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)",
     "POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)",
     "POST /api/v1/desk/topics (createTopic)",
+    "POST /api/v1/desk/topics/:topicId/claims/:claimId/reverify (deskReverifyTopicClaim)",
+    "POST /api/v1/desk/topics/:topicId/decisions/:decisionId/resolve (deskResolveTopicDecision)",
+    "POST /api/v1/desk/topics/:topicId/decisions/:decisionId/supersede (deskSupersedeTopicDecision)",
     "POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)",
+    "POST /api/v1/desk/topics/:topicId/tracks/:trackId/action (deskTopicTrackAction)",
     "POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)",
     "POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)",
     "PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)"
@@ -134,7 +142,8 @@
       "attention_updated",
       "worker_updated",
       "page_updated",
-      "schedule_updated"
+      "schedule_updated",
+      "surface_updated"
     ],
     "pageAnnotationStatusSchema": [
       "open",
@@ -188,6 +197,22 @@
       "secretary",
       "worker"
     ],
+    "topicClaimStatusSchema": [
+      "verified",
+      "unverified",
+      "stale"
+    ],
+    "topicDecisionStatusSchema": [
+      "open",
+      "pinned",
+      "superseded"
+    ],
+    "topicTrackStatusSchema": [
+      "todo",
+      "running",
+      "blocked",
+      "done"
+    ],
     "workerReceiptStatusSchema": [
       "done",
       "waiting_user",
@@ -212,7 +237,10 @@
       "web_search",
       "web_fetch",
       "request_user_decision",
-      "escalate_to_secretary"
+      "escalate_to_secretary",
+      "record_topic_decision",
+      "upsert_topic_track",
+      "upsert_topic_claim"
     ]
   }
 }

@@ -19,6 +19,9 @@ const ENCODED_COLUMNS = new Map([
   ["page_block_revisions", new Set(["prev_text", "next_text", "reason"])],
   ["page_block_suggestions", new Set(["proposed_text", "reason"])],
   ["schedules", new Set(["task_prompt"])],
+  ["topic_decisions", new Set(["question", "decision_text", "rationale"])],
+  ["topic_tracks", new Set(["title", "next_action"])],
+  ["topic_claims", new Set(["statement", "source_label"])],
 ]);
 
 const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");

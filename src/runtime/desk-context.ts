@@ -2,6 +2,7 @@ import type { Message } from "../contracts/index.js";
 import type {
   DeskQueuedUpdate,
   DeskSituationSnapshot,
+  TopicActiveSurface,
   TopicPageSkeleton,
 } from "../orchestration/desk-coordinator.js";
 import { escapePromptData } from "./prompt-data.js";
@@ -229,6 +230,31 @@ export function trimThreadHistory(input: {
   };
 }
 
+function buildActiveSurfaceXml(surface: TopicActiveSurface, indent: string): string[] {
+  const lines: string[] = [];
+  for (const d of surface.pinnedDecisions) {
+    lines.push(`${indent}<pinned id="${escapeXmlAttr(d.id)}">${escapePromptData(d.text)}</pinned>`);
+  }
+  for (const q of surface.openQuestions) {
+    const opts = q.options.length > 0 ? ` options="${escapeXmlAttr(q.options.join("|"))}"` : "";
+    lines.push(
+      `${indent}<open id="${escapeXmlAttr(q.id)}"${opts}>${escapePromptData(q.question)}</open>`,
+    );
+  }
+  for (const t of surface.tracks) {
+    const blocker = t.blocker ? ` blocker="${escapeXmlAttr(t.blocker)}"` : "";
+    lines.push(
+      `${indent}<track id="${escapeXmlAttr(t.id)}" status="${escapeXmlAttr(t.status)}"${blocker}>${escapePromptData(t.title)}</track>`,
+    );
+  }
+  for (const c of surface.flaggedClaims) {
+    lines.push(
+      `${indent}<claim id="${escapeXmlAttr(c.id)}" status="${escapeXmlAttr(c.status)}">${escapePromptData(c.statement)}</claim>`,
+    );
+  }
+  return lines;
+}
+
 function buildSituationXml(situation: DeskSituationSnapshot): {
   xml: string;
   hasUntrusted: boolean;
@@ -246,8 +272,12 @@ function buildSituationXml(situation: DeskSituationSnapshot): {
       (p) =>
         `      <page id="${escapeXmlAttr(p.pageId)}" title="${escapeXmlAttr(p.title)}" version="${p.version}" />`,
     );
+    const surfaceInner = buildActiveSurfaceXml(topic.activeSurface, "        ");
+    const surfaceLines =
+      surfaceInner.length > 0 ? ["      <surface>", ...surfaceInner, "      </surface>"] : [];
     return [
       `    <topic id="${escapeXmlAttr(topic.topicId)}" title="${escapeXmlAttr(topic.title)}" openAttentionCount="${topic.openAttentionCount}">`,
+      ...surfaceLines,
       ...workerLines,
       ...pageLines,
       "    </topic>",
@@ -378,6 +408,7 @@ function buildTopicPagesOutlineXml(skeletons: readonly TopicPageSkeleton[]): str
 export function buildWorkerUserPrompt(input: {
   history: readonly Message[];
   topicPageSkeletons: readonly TopicPageSkeleton[];
+  activeSurface?: TopicActiveSurface;
   topicMemoryDoc?: string;
   currentTask: string;
   systemPrompt: string;
@@ -394,9 +425,15 @@ export function buildWorkerUserPrompt(input: {
   const memoryXml = cleanMemory
     ? `<topic-memory>\n${escapePromptData(cleanMemory)}\n</topic-memory>`
     : "";
+  const surfaceLines = input.activeSurface ? buildActiveSurfaceXml(input.activeSurface, "  ") : [];
+  const surfaceXml =
+    surfaceLines.length > 0
+      ? ["<topic-surface>", ...surfaceLines, "</topic-surface>"].join("\n")
+      : "";
   const outlineXml = buildTopicPagesOutlineXml(input.topicPageSkeletons);
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
   const baseEnvelope = [
+    surfaceXml,
     memoryXml,
     outlineXml,
     '<history>\n<omitted count="999" />\n</history>',
@@ -434,7 +471,7 @@ export function buildWorkerUserPrompt(input: {
   });
 
   return {
-    userPrompt: [memoryXml, outlineXml, trimmed.historyBlock, taskSection]
+    userPrompt: [surfaceXml, memoryXml, outlineXml, trimmed.historyBlock, taskSection]
       .filter(Boolean)
       .join("\n"),
     historyTotal: trimmed.historyTotal,

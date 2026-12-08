@@ -28,11 +28,11 @@
 flowchart LR
   contracts["contracts (5 files)"]
   governance["governance (2 files)"]
-  orchestration["orchestration (12 files)"]
-  runtime["runtime (10 files)"]
-  state["state (9 files)"]
-  transport["transport (3 files)"]
-  web["web (28 files)"]
+  orchestration["orchestration (14 files)"]
+  runtime["runtime (11 files)"]
+  state["state (10 files)"]
+  transport["transport (4 files)"]
+  web["web (30 files)"]
   governance --> contracts
   orchestration --> contracts
   orchestration --> state
@@ -47,10 +47,10 @@ flowchart LR
   web --> contracts
 ```
 
-- **Schema v15（14 张 STRICT 表）**：`attention_items`、`bots`、`messages`、`page_annotations`、`page_block_revisions`、`page_block_suggestions`、`page_blocks`、`page_checkstates`、`pages`、`run_bots`、`runs`、`schedules`、`threads`、`topics`
+- **Schema v16（17 张 STRICT 表）**：`attention_items`、`bots`、`messages`、`page_annotations`、`page_block_revisions`、`page_block_suggestions`、`page_blocks`、`page_checkstates`、`pages`、`run_bots`、`runs`、`schedules`、`threads`、`topic_claims`、`topic_decisions`、`topic_tracks`、`topics`
 - **工具注册表（13 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_topics (read)`、`manage_schedule (control)`、`read_page (read)`、`read_topic_memory (read)`、`request_user_decision (control)`、`stop_worker (control)`、`web_fetch (read)`、`web_search (read)`、`write_memory (write)`、`write_page (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
-- **HTTP 契约路由（28 条）**：
+- **HTTP 契约路由（33 条）**：
   - `DELETE /api/v1/desk/pages/:pageId (deskDeletePage)`
   - `DELETE /api/v1/desk/pages/:pageId/annotations/:annotationId (deskDeletePageAnnotation)`
   - `DELETE /api/v1/desk/schedules/:scheduleId (deskDeleteSchedule)`
@@ -60,6 +60,7 @@ flowchart LR
   - `GET /api/v1/desk/pages/:pageId/export (deskExportPageMarkdown)`
   - `GET /api/v1/desk/schedules (deskListSchedules)`
   - `GET /api/v1/desk/sessions/:threadId (deskSession)`
+  - `GET /api/v1/desk/topics/:topicId/surface (deskGetTopicSurface)`
   - `PATCH /api/v1/desk/pages/:pageId (deskUpdatePageMeta)`
   - `PATCH /api/v1/desk/pages/:pageId/blocks/:blockId (deskUserEditPageBlock)`
   - `PATCH /api/v1/desk/schedules/:scheduleId (deskUpdateSchedule)`
@@ -75,7 +76,11 @@ flowchart LR
   - `POST /api/v1/desk/schedules/:scheduleId/run (deskRunScheduleNow)`
   - `POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)`
   - `POST /api/v1/desk/topics (createTopic)`
+  - `POST /api/v1/desk/topics/:topicId/claims/:claimId/reverify (deskReverifyTopicClaim)`
+  - `POST /api/v1/desk/topics/:topicId/decisions/:decisionId/resolve (deskResolveTopicDecision)`
+  - `POST /api/v1/desk/topics/:topicId/decisions/:decisionId/supersede (deskSupersedeTopicDecision)`
   - `POST /api/v1/desk/topics/:topicId/pages (deskCreateTopicPage)`
+  - `POST /api/v1/desk/topics/:topicId/tracks/:trackId/action (deskTopicTrackAction)`
   - `POST /api/v1/desk/workers/:workerId/hand-back (deskHandBackWorker)`
   - `POST /api/v1/desk/workers/:workerId/stop (deskStopWorker)`
   - `PUT /api/v1/desk/pages/:pageId/checkstates/:blockId (deskSetPageCheckState)`
