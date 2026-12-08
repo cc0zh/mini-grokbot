@@ -164,6 +164,7 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
       blockedToolAttempts: out.blockedToolAttempts,
     });
   } catch {
+    if (ctx.isClosed()) return;
     const reason = cbController.signal.aborted ? "interrupted" : "internal_error";
     ctx.store.transaction(() => {
       ctx.store.failDeskRun(targetThreadId, setup.runId, reason);
@@ -340,6 +341,16 @@ export async function executeSecretaryRunOp(
       },
     });
 
+    if (ctx.isClosed()) {
+      return {
+        userMessage: input.inputMessage,
+        assistantMessage: null,
+        workerSession: null,
+        attentionItem: null,
+        blockedToolAttempts: [],
+      };
+    }
+
     if (signal.aborted) {
       ctx.store.transaction(() => {
         ctx.store.failDeskRun(threadId, input.runId, "interrupted");
@@ -445,13 +456,15 @@ export async function executeSecretaryRunOp(
       blockedToolAttempts: turnOut.blockedToolAttempts,
     };
   } catch (error) {
-    ctx.store.transaction(() => {
-      ctx.store.failDeskRun(
-        threadId,
-        input.runId,
-        signal.aborted ? "interrupted" : "internal_error",
-      );
-    });
+    if (!ctx.isClosed()) {
+      ctx.store.transaction(() => {
+        ctx.store.failDeskRun(
+          threadId,
+          input.runId,
+          signal.aborted ? "interrupted" : "internal_error",
+        );
+      });
+    }
     throw error;
   }
 }

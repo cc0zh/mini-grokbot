@@ -347,12 +347,22 @@ export class DeskCoordinator {
       }
       const stillHasWake = this.store.transaction(() => hasWakePendingUpdates(this.db), "BEGIN");
       if (!stillHasWake) return;
-      const drain = drainCallbackQueueOp(this.ctx).finally(() => {
-        if (this.callbackState.activeDrain === drain) {
-          this.callbackState.activeDrain = null;
-        }
-        this.scheduleCallbackDrain();
-      });
+      const drain = drainCallbackQueueOp(this.ctx)
+        .catch((error: unknown) => {
+          if (this.closed) return;
+          const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+          console.error(
+            JSON.stringify({ type: "desk_background_error", label: "callback_drain", message }),
+          );
+        })
+        .finally(() => {
+          if (this.callbackState.activeDrain === drain) {
+            this.callbackState.activeDrain = null;
+          }
+          if (!this.closed) {
+            this.scheduleCallbackDrain();
+          }
+        });
       this.callbackState.activeDrain = drain;
     });
   }
