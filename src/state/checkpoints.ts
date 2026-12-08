@@ -375,6 +375,23 @@ export function rewindToCheckpoint(
   const targetTree = parsed.treeManifest ?? {};
   const { blobsDir } = ensureDeskDirs(workspacePath);
 
+  // Phase 1: Pre-flight verify all target blobs exist & match SHA-256 BEFORE any disk or DB mutation
+  const verifiedBlobs = new Map<string, Buffer>();
+  for (const [relPath, entry] of Object.entries(targetTree)) {
+    const safe = resolveSafeWorkspacePath(workspacePath, relPath);
+    if (!safe.ok) continue;
+    const blobPath = path.join(blobsDir, entry.sha256);
+    if (!existsSync(blobPath)) {
+      return { ok: false, code: "manifest_missing" };
+    }
+    const blobBytes = readFileSync(blobPath);
+    const actualHash = createHash("sha256").update(blobBytes).digest("hex");
+    if (actualHash !== entry.sha256) {
+      return { ok: false, code: "manifest_missing" };
+    }
+    verifiedBlobs.set(relPath, blobBytes);
+  }
+
   const currentManifest = snapshotBaselineBlobs(workspacePath);
   const backupCheckpoint = createCheckpointFromDiff(db, {
     topicId: target.topicId,
@@ -388,6 +405,7 @@ export function rewindToCheckpoint(
     decisionNotes: note ?? "",
   });
 
+  // Phase 2: Apply exact diff cleanly using pre-verified blobs
   const restoredFiles: string[] = [];
   for (const relPath of Object.keys(currentManifest)) {
     if (!(relPath in targetTree)) {
@@ -403,18 +421,13 @@ export function rewindToCheckpoint(
   for (const [relPath, entry] of Object.entries(targetTree)) {
     const safe = resolveSafeWorkspacePath(workspacePath, relPath);
     if (!safe.ok) continue;
-    const blobPath = path.join(blobsDir, entry.sha256);
-    if (!existsSync(blobPath)) {
+    const blobBytes = verifiedBlobs.get(relPath);
+    if (!blobBytes) {
       return { ok: false, code: "manifest_missing" };
     }
     const cur = currentManifest[relPath];
     if (!cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath)) {
       mkdirSync(path.dirname(safe.absPath), { recursive: true });
-      const blobBytes = readFileSync(blobPath);
-      const actualHash = createHash("sha256").update(blobBytes).digest("hex");
-      if (actualHash !== entry.sha256) {
-        return { ok: false, code: "manifest_missing" };
-      }
       writeFileSync(safe.absPath, blobBytes);
       restoredFiles.push(relPath);
     }
