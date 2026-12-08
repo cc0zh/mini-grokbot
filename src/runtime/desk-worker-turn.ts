@@ -28,18 +28,29 @@ export type LiveModelResolution = {
   liveStreamFn: StreamFn;
 };
 
+export interface WorkspaceToolHooks {
+  listProjectFiles(topicId: string, workspacePath: string | null): unknown;
+  readProjectFile(topicId: string, workspacePath: string | null, relPath: string): unknown;
+  writeProjectFile(
+    topicId: string,
+    workspacePath: string | null,
+    relPath: string,
+    content: string,
+  ): unknown;
+  runProjectScript(
+    workspacePath: string | null,
+    input: { command: string; args?: string[]; timeoutMs?: number },
+  ): Promise<unknown> | unknown;
+}
+
 function logWorkerTurnTelemetry(payload: {
   mode: "live";
   paidLlmCalls: number;
   topicId: string;
   receiptStatus: WorkerReceipt["status"];
-  pageCreatedOrUpdated: boolean;
-  pageNudgeCount: number;
-  truncationNudgeCount: number;
   historyTotal: number;
   historyIncluded: number;
   historyOmitted: number;
-  hasPageOutline: boolean;
 }): void {
   console.log(
     JSON.stringify({
@@ -55,6 +66,7 @@ export async function executeWorkerTurn({
   env: _env,
   capabilityRegistry,
   webProvider,
+  workspaceHooks,
   resolveLiveModel,
   getPaidLlmCallCount,
 }: {
@@ -62,6 +74,7 @@ export async function executeWorkerTurn({
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
+  workspaceHooks?: WorkspaceToolHooks;
   resolveLiveModel: () => Promise<LiveModelResolution>;
   getPaidLlmCallCount: () => number;
 }): Promise<WorkerTurnOutput> {
@@ -78,9 +91,6 @@ export async function executeWorkerTurn({
     resolveTargetTopicId: input.resolveTargetTopicId,
   });
 
-  let currentPage = input.page;
-  let pageCreatedOrUpdated = false;
-  let pageNudgeCount = 0;
   let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;
 
   const workerContext: ToolContext = {
@@ -89,24 +99,40 @@ export async function executeWorkerTurn({
         | { ok: true; memoryDoc: string }
         | { ok: false; code: string },
     writeMemory: (content) => input.writeMemory(content),
-    readPage: (target) => {
-      const res = input.readPage(target) as { ok?: boolean; page?: typeof currentPage };
-      if (res?.page !== undefined) currentPage = res.page;
-      return res;
-    },
-    writePage: (change, target) => {
-      const res = input.writePage(change, target);
-      if (res.accepted) {
-        pageCreatedOrUpdated = true;
-        const refreshed = input.readPage(
-          res.pageId ? { topicId: input.topic.id, pageId: res.pageId } : target,
-        ) as { ok?: boolean; page?: typeof currentPage };
-        if (refreshed?.page !== undefined) currentPage = refreshed.page;
-      }
-      return res;
-    },
     webSearch: (query) => webProvider.webSearch(query),
     webFetch: (url) => webProvider.webFetch(url),
+    listProjectFiles: () =>
+      workspaceHooks
+        ? workspaceHooks.listProjectFiles(input.topic.id, input.topic.workspacePath)
+        : { ok: false, code: "workspace_not_bound" },
+    readProjectFile: (relPath) =>
+      workspaceHooks
+        ? workspaceHooks.readProjectFile(input.topic.id, input.topic.workspacePath, relPath)
+        : { ok: false, code: "workspace_not_bound" },
+    writeProjectFile: (relPath, content) =>
+      workspaceHooks
+        ? workspaceHooks.writeProjectFile(
+            input.topic.id,
+            input.topic.workspacePath,
+            relPath,
+            content,
+          )
+        : { ok: false, code: "workspace_not_bound" },
+    runProjectScript: (args) =>
+      workspaceHooks
+        ? workspaceHooks.runProjectScript(input.topic.workspacePath, args)
+        : { ok: false, code: "workspace_not_bound" },
+    updateTaskProgress: (args) =>
+      input.updateTaskProgress
+        ? input.updateTaskProgress({
+            ...(args.stage !== undefined ? { stage: args.stage } : {}),
+            ...(args.bounce !== undefined ? { bounce: args.bounce } : {}),
+            ...(args.todos !== undefined ? { todos: args.todos } : {}),
+            ...(args.lifecycleMode !== undefined ? { lifecycleMode: args.lifecycleMode } : {}),
+          })
+        : { ok: false, code: "unavailable" },
+    ...(input.onExecStart ? { onExecStart: () => input.onExecStart?.() } : {}),
+    ...(input.onExecEnd ? { onExecEnd: () => input.onExecEnd?.() } : {}),
     requestUserDecision: (args) => {
       decisionRequest = {
         question: args.question,
@@ -128,39 +154,22 @@ export async function executeWorkerTurn({
   const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
   const systemPrompt = [
     `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
-    "你只能操作当前主题内的记忆、搜索结果与活 Page，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
+    "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，请调用 escalate_to_secretary 上浮给全局秘书协调。",
     input.isHumanTakeover
-      ? [
-          "当前由用户直接旁路对话接管中：直接回应用户需求；如用户要求补充/写入/更新 Page，必须在本回合调用 write_page 完成原地修订或新增块后再回复，严禁只说“我将写入”。",
-          input.page
-            ? `当前已有活 Page（pageId=${input.page.id}, version=${input.page.version}），增量更新请用 write_page({ topicId: "${input.topic.id}", pageId: "${input.page.id}", change: { operation: "insert_block", expectedVersion: ${input.page.version}, afterBlockId: "${input.page.blocks.at(-1)?.id ?? ""}", text: "..." } })。`
-            : `当前尚无活 Page，新建请用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n正文...", "- [ ] 清单项"] } })。`,
-        ].join("\n")
-      : input.revisionContext
-        ? "这是经秘书转派的活 Page 批注修订任务：必须先调用 read_page，再对目标 block_id 调用 write_page(replace_block/insert_block) 原地修订，严禁重写整页、保留全部勾选状态；严禁只输出计划文字就结束。"
-        : [
-            "这是秘书派发的后台任务，执行纪律：",
-            "1) 主题记忆已预装在 <topic-memory> 中，无需重复调用 read_topic_memory；若需联网查证，可并发调用 web_search/web_fetch，但必须在同一回合内调用 write_page 完成创建或原地更新后再输出简短总结。",
-            "2) 若 web_search 不可用或返回失败，直接基于 <topic-memory> 与专业知识调用 write_page 落页，切勿空手结束。",
-            input.page
-              ? `3) 本 Worker 已有活 Page（pageId=${input.page.id}, version=${input.page.version}），请先 read_page（或按当前 expectedVersion=${input.page.version}）调用 write_page(operation="insert_block" 或 "replace_block") 原地更新；write_page 会立即返回最新 pageId/blockIds，且本回合内 read_page 可立即读到刚写入的内容。`
-              : `3) 当前尚无活 Page，落页时请调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } })，清单项以 "- [ ] " 开头；若内容较长，可先创建核心块，再用返回的 pageId 与 blockIds 分块调用 insert_block 追加，切勿塞满单次 JSON 导致截断。`,
-            "4) 若遇明显歧义或互斥落页方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
-          ].join("\n"),
+      ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
+      : [
+          "这是秘书派发的后台任务，执行纪律：",
+          "1) 主题记忆已预装在 <topic-memory> 中，无需重复调用 read_topic_memory；若需联网查证，可并发调用 web_search/web_fetch，并在完成调研后输出简明结构化结论。",
+          "2) 若 web_search 不可用或返回失败，直接基于 <topic-memory> 与专业知识给出可执行结论。",
+          "3) 若遇明显歧义或互斥方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
+        ].join("\n"),
   ].join("\n");
-
-  const mounted = new Set(capabilityRegistry.resolveTopicPacks(input.topic.id));
 
   let finalTurnText = "";
   let lastAnyTurnText = "";
   let currentTurnText = "";
   let lastTurnStopReason: string | null = null;
   let lastTurnErrorMessage: string | null = null;
-  let truncationNudgeCount = 0;
-  const shouldRequirePageWrite =
-    mounted.has("topic_page_rw") &&
-    (!input.isHumanTakeover ||
-      /(?:写入|更新|补充|加一条|加一段|落页|写进).*(?:Page|活页|文档)/i.test(input.inputText));
 
   const agent = new Agent({
     initialState: { model, systemPrompt, tools: gatedTools },
@@ -168,50 +177,6 @@ export async function executeWorkerTurn({
     toolExecution: "parallel",
     streamFn,
   });
-
-  if (shouldRequirePageWrite) {
-    agent.finishTurn = (turn) => {
-      if (turn.message.role !== "assistant") return;
-      if (turn.message.stopReason === "error" || turn.message.stopReason === "aborted") {
-        return;
-      }
-      if (
-        turn.message.stopReason === "length" &&
-        !decisionRequest &&
-        !pageCreatedOrUpdated &&
-        truncationNudgeCount < 1
-      ) {
-        truncationNudgeCount += 1;
-        const hint = currentPage
-          ? `你上一轮输出触发了单次长度上限被截断，导致工具参数未执行。当前已有活 Page（pageId="${currentPage.id}", expectedVersion=${currentPage.version}），请改用精简分块的 write_page(insert_block/replace_block) 分步写入，不要一次性输出过长 JSON。`
-          : `你上一轮输出触发了单次长度上限（write_page 参数被截断未执行）。请立刻先用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "关键数据或方案对比..."] } }) 先落 2–3 个核心块，再用返回的 pageId 与 blockIds 调用 insert_block 追加其余区块。`;
-        agent.followUp({
-          role: "user",
-          content: [{ type: "text", text: hint }],
-          timestamp: Date.now(),
-        });
-        return undefined;
-      }
-      if (turn.toolResults.length > 0) return;
-      if (decisionRequest || pageCreatedOrUpdated || pageNudgeCount >= 1) return;
-
-      pageNudgeCount += 1;
-      const shapeHint = currentPage
-        ? `当前已有活 Page（pageId="${currentPage.id}", expectedVersion=${currentPage.version}, afterBlockId="${currentPage.blocks.at(-1)?.id ?? ""}"），请立即调用 write_page({ topicId: "${input.topic.id}", pageId: "${currentPage.id}", change: { operation: "insert_block", expectedVersion: ${currentPage.version}, afterBlockId: "${currentPage.blocks.at(-1)?.id ?? ""}", text: "..." } }) 或 replace_block 原地更新。`
-        : `当前尚无活 Page，请立即调用 write_page({ topicId: "${input.topic.id}", change: { operation: "create", blocks: ["标题\\n核心结论...", "- [ ] 可勾选行动项"] } }) 创建活 Page。`;
-      agent.followUp({
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: `你刚刚只输出了文字而未实际调用 write_page，本主题活 Page 尚未更新。\n${shapeHint}\n若联网搜索失败，请直接基于 <topic-memory> 与已有知识调用 write_page 落页，切勿空手结束。`,
-          },
-        ],
-        timestamp: Date.now(),
-      });
-      return undefined;
-    };
-  }
 
   let steerOpen = true;
   input.setSteerHandler?.((steerText) => {
@@ -291,8 +256,8 @@ export async function executeWorkerTurn({
 
   const workerPrompt = buildWorkerUserPrompt({
     history: input.history,
-    topicPageSkeletons: input.topicPageSkeletons,
     topicMemoryDoc: input.topic.memoryDoc,
+    ...(input.recentCheckpoints ? { recentCheckpoints: input.recentCheckpoints } : {}),
     currentTask: input.inputText,
     systemPrompt,
     tools: gatedTools,
@@ -325,48 +290,8 @@ export async function executeWorkerTurn({
     summary?: string;
   } | null;
 
-  const missingRequiredPage = shouldRequirePageWrite && !pendingDecision && !pageCreatedOrUpdated;
-  if (missingRequiredPage) {
-    const blocker =
-      lastTurnStopReason === "length" ? "model_output_truncated" : "missing_page_artifact";
-    const errSummary =
-      lastTurnStopReason === "length"
-        ? `[${input.topic.title}] 生成内容超出单轮输出上限导致写页被截断，未能生成活 Page。`
-        : `[${input.topic.title}] 本轮仅输出过程说明，未实际写入活 Page。`;
-    const receipt = workerReceiptSchema.parse({
-      status: "error",
-      summary: sanitizePlainSummary(errSummary),
-      blocker,
-      ...(currentPage?.id ? { page_id: currentPage.id } : {}),
-    });
-    logWorkerTurnTelemetry({
-      mode: "live",
-      paidLlmCalls: getPaidLlmCallCount(),
-      topicId: input.topic.id,
-      receiptStatus: receipt.status,
-      pageCreatedOrUpdated,
-      pageNudgeCount,
-      truncationNudgeCount,
-      historyTotal: workerPrompt.historyTotal,
-      historyIncluded: workerPrompt.historyIncluded,
-      historyOmitted: workerPrompt.historyOmitted,
-      hasPageOutline: input.topicPageSkeletons.length > 0,
-    });
-    return {
-      replyText: errSummary,
-      receipt,
-      blockedToolAttempts,
-      pageId: currentPage?.id ?? null,
-    };
-  }
-
-  const factFallbackReply = currentPage
-    ? `已完成「${input.topic.title}」活 Page 更新（共 ${currentPage.blocks.length} 个区块，v${currentPage.version}）。`
-    : `已完成「${input.topic.title}」任务。`;
-  const finalReply =
-    finalTurnText ||
-    (pageCreatedOrUpdated ? factFallbackReply : lastAnyTurnText) ||
-    factFallbackReply;
+  const factFallbackReply = `已完成「${input.topic.title}」任务。`;
+  const finalReply = finalTurnText || lastAnyTurnText || factFallbackReply;
   const receipt: WorkerReceipt = pendingDecision
     ? workerReceiptSchema.parse({
         status: "waiting_user",
@@ -378,12 +303,10 @@ export async function executeWorkerTurn({
             ? `${pendingDecision.question}（可选：${pendingDecision.options.join(" / ")}）`
             : pendingDecision.question,
         ),
-        ...(currentPage?.id ? { page_id: currentPage.id } : {}),
       })
     : workerReceiptSchema.parse({
         status: "done",
         summary: sanitizePlainSummary(`[${input.topic.title}] ${finalReply}`),
-        ...(currentPage?.id ? { page_id: currentPage.id } : {}),
       });
 
   logWorkerTurnTelemetry({
@@ -391,21 +314,15 @@ export async function executeWorkerTurn({
     paidLlmCalls: getPaidLlmCallCount(),
     topicId: input.topic.id,
     receiptStatus: receipt.status,
-    pageCreatedOrUpdated,
-    pageNudgeCount,
-    truncationNudgeCount,
     historyTotal: workerPrompt.historyTotal,
     historyIncluded: workerPrompt.historyIncluded,
     historyOmitted: workerPrompt.historyOmitted,
-    hasPageOutline: input.topicPageSkeletons.length > 0,
   });
 
   return {
     replyText: finalReply,
     receipt,
     blockedToolAttempts,
-    pageId: currentPage?.id ?? null,
-    ...(currentPage ? { blockCount: currentPage.blocks.length } : {}),
     ...(pendingDecision ? { decisionOptions: pendingDecision.options } : {}),
   };
 }

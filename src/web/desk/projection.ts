@@ -1,10 +1,5 @@
-import type { DeskPageSummary, DeskSessionSnapshot } from "../../contracts/index.js";
-import {
-  type ParsedAnnotationFastLane,
-  parseAnnotationFastLane,
-  parseDeskDispatch,
-  parseDeskUpdates,
-} from "./parsers.js";
+import type { DeskSessionSnapshot } from "../../contracts/index.js";
+import { parseDeskDispatch, parseDeskUpdates } from "./parsers.js";
 
 export type SessionMessage = DeskSessionSnapshot["messages"][number];
 
@@ -24,9 +19,6 @@ export interface ParsedUpdates {
     topicId: string;
     topicTitle: string;
     workerSessionId: string;
-    pageId: string;
-    pageTitle: string;
-    pageVersion: string;
     content: string;
   }>;
 }
@@ -41,12 +33,6 @@ export type TimelineEntry =
       updates: ParsedUpdates | null;
     }
   | {
-      kind: "fastlane_annotation";
-      key: string;
-      msg: SessionMessage;
-      parsed: ParsedAnnotationFastLane;
-    }
-  | {
       kind: "user_message";
       key: string;
       msg: SessionMessage;
@@ -55,7 +41,6 @@ export type TimelineEntry =
       kind: "assistant_reply";
       key: string;
       msg: SessionMessage;
-      callbackLinks: Array<{ pageId: string; title: string; version: string }>;
     };
 
 /**
@@ -63,10 +48,7 @@ export type TimelineEntry =
  * Collapses adjacent `<desk-dispatch>` and `<desk-updates>` messages for the same worker/topic
  * into a single quiet Execution Unit, reducing visual noise while preserving full provenance.
  */
-export function projectTimelineEntries(
-  messages: SessionMessage[],
-  pagesById: Map<string, { page: DeskPageSummary; topicTitle: string }>,
-): TimelineEntry[] {
+export function projectTimelineEntries(messages: SessionMessage[]): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
 
   for (let i = 0; i < messages.length; i += 1) {
@@ -75,7 +57,6 @@ export function projectTimelineEntries(
 
     const dispatch = parseDeskDispatch(msg.text);
     if (dispatch) {
-      // Check if the immediately following message is the matching <desk-updates> callback
       const nextMsg = messages[i + 1];
       const nextUpdates = nextMsg ? parseDeskUpdates(nextMsg.text) : null;
       const matchesWorker = nextUpdates?.items.some(
@@ -120,43 +101,14 @@ export function projectTimelineEntries(
     }
 
     if (msg.author === "user") {
-      const fastLane = parseAnnotationFastLane(msg.text);
-      if (fastLane) {
-        entries.push({
-          kind: "fastlane_annotation",
-          key: msg.id,
-          msg,
-          parsed: fastLane,
-        });
-        continue;
-      }
       entries.push({ kind: "user_message", key: msg.id, msg });
       continue;
-    }
-
-    // Assistant reply: attach page links if immediately preceded by <desk-updates>
-    const prev = messages[i - 1];
-    const prevUpdates = prev ? parseDeskUpdates(prev.text) : null;
-    const callbackLinks: Array<{ pageId: string; title: string; version: string }> = [];
-    if (prevUpdates) {
-      const seen = new Set<string>();
-      for (const item of prevUpdates.items) {
-        if (!item.pageId || seen.has(item.pageId)) continue;
-        seen.add(item.pageId);
-        const known = pagesById.get(item.pageId);
-        callbackLinks.push({
-          pageId: item.pageId,
-          title: item.pageTitle || known?.page.title || "查看活页",
-          version: item.pageVersion || (known ? String(known.page.version) : ""),
-        });
-      }
     }
 
     entries.push({
       kind: "assistant_reply",
       key: msg.id,
       msg,
-      callbackLinks,
     });
   }
 

@@ -18,12 +18,12 @@ import {
   type ScheduleKind,
   type ScheduleStatus,
   type SecretarySession,
+  type SessionKind,
   secretarySessionSchema,
+  sessionKindSchema,
   type Topic,
-  topicSchema,
   type UserMessage,
   userMessageSchema,
-  V1_CAPABILITY_PACK_IDS,
   type WorkerReceipt,
   type WorkerSession,
   type WorkerState,
@@ -34,6 +34,7 @@ import {
   attentionFromRow,
   createAttentionItemRow,
   createScheduleRow,
+  createTopicRow,
   findOpenAttentionForWorkerRow,
   getLatestRunRow,
   listAttentionItemRows,
@@ -51,6 +52,7 @@ import {
   workerFromRow,
 } from "./command-desk-queries.js";
 import { decodeText, encodeText } from "./storage-text.js";
+import { getTaskMeta } from "./task-meta.js";
 
 /**
  * Direct SQLite persistence store for Command Desk entities: topics, secretary/worker
@@ -61,39 +63,8 @@ export class CommandDeskStore {
 
   constructor(private readonly db: DatabaseSync) {}
 
-  createTopic(input: {
-    id?: string;
-    title: string;
-    capabilityPackIds?: readonly CapabilityPackId[];
-    autoDispatch?: boolean;
-    memoryDoc?: string;
-  }): Topic {
-    const ts = nowIso();
-    const topic = topicSchema.parse({
-      id: input.id ?? randomUUID(),
-      title: input.title,
-      capabilityPackIds: [...(input.capabilityPackIds ?? V1_CAPABILITY_PACK_IDS)],
-      autoDispatch: input.autoDispatch ?? false,
-      memoryDoc: input.memoryDoc ?? "",
-      archivedAt: null,
-      createdAt: ts,
-      updatedAt: ts,
-    });
-    this.db
-      .prepare(
-        `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        topic.id,
-        encodeText(topic.title),
-        JSON.stringify(topic.capabilityPackIds),
-        topic.autoDispatch ? 1 : 0,
-        encodeText(topic.memoryDoc),
-        topic.createdAt,
-        topic.updatedAt,
-      );
-    return topic;
+  createTopic(input: Parameters<typeof createTopicRow>[1]): Topic {
+    return createTopicRow(this.db, input);
   }
 
   getTopic(topicId: string): Topic | null {
@@ -107,7 +78,13 @@ export class CommandDeskStore {
 
   updateTopic(
     topicId: string,
-    patch: { title?: string; memoryDoc?: string; archived?: boolean },
+    patch: {
+      title?: string;
+      memoryDoc?: string;
+      workspacePath?: string | null;
+      stages?: string[];
+      archived?: boolean;
+    },
   ): Topic | null {
     return updateTopicRow(this.db, topicId, patch);
   }
@@ -213,7 +190,9 @@ export class CommandDeskStore {
     const row = this.db
       .prepare("SELECT * FROM threads WHERE id = ? AND session_kind = 'worker'")
       .get(workerSessionId);
-    return row ? workerFromRow(row) : null;
+    if (!row) return null;
+    const worker = workerFromRow(row);
+    return { ...worker, taskMeta: getTaskMeta(this.db, worker.id) };
   }
 
   listWorkerSessions(topicId?: string): WorkerSession[] {
@@ -224,7 +203,10 @@ export class CommandDeskStore {
           )
           .all(topicId)
       : this.db.prepare("SELECT * FROM threads WHERE session_kind = 'worker' ORDER BY rowid").all();
-    return rows.map(workerFromRow);
+    return rows.map((row) => {
+      const worker = workerFromRow(row);
+      return { ...worker, taskMeta: getTaskMeta(this.db, worker.id) };
+    });
   }
 
   updateWorkerState(workerSessionId: string, state: WorkerState): WorkerSession | null {
@@ -285,10 +267,10 @@ export class CommandDeskStore {
     return Boolean(this.db.prepare("SELECT 1 FROM threads WHERE id = ?").get(threadId));
   }
 
-  getThreadKind(threadId: string): "secretary" | "worker" | null {
+  getThreadKind(threadId: string): SessionKind | null {
     const row = this.db.prepare("SELECT session_kind FROM threads WHERE id = ?").get(threadId);
     if (!row) return null;
-    return row.session_kind === "secretary" ? "secretary" : "worker";
+    return sessionKindSchema.parse(row.session_kind);
   }
 
   getActiveRunId(threadId: string): string | null {
@@ -522,7 +504,6 @@ export class CommandDeskStore {
     type: AttentionItemType;
     topicId: string;
     workerSessionId?: string | null;
-    pageId?: string | null;
     payload?: Record<string, unknown>;
   }): AttentionItem {
     return createAttentionItemRow(this.db, input);

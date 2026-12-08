@@ -7,10 +7,6 @@ import {
   MAX_BOT_INSTRUCTIONS,
   MAX_BOT_ROLE_SUMMARY,
   MAX_BOTS,
-  pageAnnotationStatusSchema,
-  pageBlockEditorSchema,
-  pageBlockSuggestionStatusSchema,
-  pageKindSchema,
   runFailureSchema,
   runStatusSchema,
   scheduleKindSchema,
@@ -29,12 +25,8 @@ const attentionItemTypes = sqlEnum(attentionItemTypeSchema.options);
 const attentionItemStatuses = sqlEnum(attentionItemStatusSchema.options);
 const scheduleKinds = sqlEnum(scheduleKindSchema.options);
 const scheduleStatuses = sqlEnum(scheduleStatusSchema.options);
-const pageAnnotationStatuses = sqlEnum(pageAnnotationStatusSchema.options);
-const pageKinds = sqlEnum(pageKindSchema.options);
-const pageBlockEditors = sqlEnum(pageBlockEditorSchema.options);
-const pageBlockSuggestionStatuses = sqlEnum(pageBlockSuggestionStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 15;
+export const SCHEMA_VERSION = 17;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const threadsDefinition = `(
@@ -45,26 +37,16 @@ const threadsDefinition = `(
     parent_thread_id TEXT REFERENCES threads(id),
     worker_state TEXT CHECK (worker_state IN (${workerStates})),
     last_receipt_json TEXT CHECK (last_receipt_json IS NULL OR json_type(last_receipt_json) = 'object'),
+    handoff_summary TEXT,
+    handoff_boundary_msg_id TEXT,
+    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (
       (session_kind = 'secretary' AND topic_id IS NULL AND parent_thread_id IS NULL AND worker_state IS NULL)
+      OR (session_kind = 'standalone' AND worker_state IS NULL)
       OR (session_kind = 'worker' AND topic_id IS NOT NULL AND worker_state IS NOT NULL)
     )
-  ) STRICT`;
-
-const pagesDefinition = `(
-    id TEXT PRIMARY KEY NOT NULL,
-    topic_id TEXT NOT NULL REFERENCES topics(id),
-    thread_id TEXT REFERENCES threads(id),
-    kind TEXT NOT NULL DEFAULT 'hub' CHECK (kind IN (${pageKinds})),
-    title TEXT NOT NULL DEFAULT '' CHECK (instr(title, char(0)) = 0),
-    version INTEGER NOT NULL CHECK (version >= 1),
-    updated_at TEXT NOT NULL,
-    updated_by_run_id TEXT,
-    last_changed_block_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_changed_block_ids) = 'array'),
-    last_change_summary TEXT NOT NULL DEFAULT '' CHECK (instr(last_change_summary, char(0)) = 0),
-    FOREIGN KEY (thread_id, updated_by_run_id) REFERENCES runs(thread_id, id)
   ) STRICT`;
 
 const runsDefinition = `(
@@ -107,6 +89,8 @@ const topicsTableSql = `
     capability_pack_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(capability_pack_ids) = 'array'),
     auto_dispatch INTEGER NOT NULL DEFAULT 0 CHECK (auto_dispatch IN (0, 1)),
     memory_doc TEXT NOT NULL DEFAULT '' CHECK (instr(memory_doc, char(0)) = 0),
+    workspace_path TEXT CHECK (workspace_path IS NULL OR instr(workspace_path, char(0)) = 0),
+    stages_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(stages_json) = 'array'),
     archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -195,103 +179,12 @@ const schema = `
       SELECT RAISE(ABORT, 'immutable handoff chain identity');
     END;
 
-  CREATE TABLE IF NOT EXISTS pages ${pagesDefinition};
-
-  CREATE INDEX IF NOT EXISTS pages_by_topic ON pages(topic_id);
-  CREATE UNIQUE INDEX IF NOT EXISTS one_hub_page_per_topic
-    ON pages(topic_id) WHERE kind = 'hub';
-
-  CREATE TRIGGER IF NOT EXISTS pages_worker_topic_guard
-    BEFORE INSERT ON pages
-    WHEN NEW.thread_id IS NOT NULL
-    BEGIN
-      SELECT CASE WHEN NOT EXISTS (
-        SELECT 1 FROM threads t
-        WHERE t.id = NEW.thread_id
-          AND t.session_kind = 'worker'
-          AND t.topic_id = NEW.topic_id
-      ) THEN RAISE(ABORT, 'page must belong to a worker session in the same topic') END;
-    END;
-
-  CREATE TRIGGER IF NOT EXISTS pages_topic_thread_immutable
-    BEFORE UPDATE OF topic_id ON pages
-    BEGIN
-      SELECT RAISE(ABORT, 'immutable page topic');
-    END;
-
-  CREATE TABLE IF NOT EXISTS page_blocks (
-    page_id TEXT NOT NULL REFERENCES pages(id),
-    id TEXT NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    text TEXT NOT NULL,
-    block_version INTEGER NOT NULL DEFAULT 1 CHECK (block_version >= 1),
-    last_edited_by TEXT NOT NULL DEFAULT 'coworker' CHECK (last_edited_by IN (${pageBlockEditors})),
-    locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
-    PRIMARY KEY (page_id, id),
-    UNIQUE (page_id, position)
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS page_block_revisions (
-    id TEXT PRIMARY KEY NOT NULL,
-    page_id TEXT NOT NULL REFERENCES pages(id),
-    block_id TEXT NOT NULL,
-    prev_text TEXT NOT NULL,
-    next_text TEXT NOT NULL,
-    edited_by TEXT NOT NULL CHECK (edited_by IN (${pageBlockEditors})),
-    reason TEXT NOT NULL DEFAULT '' CHECK (instr(reason, char(0)) = 0),
-    run_id TEXT,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS page_block_revisions_by_page_block
-    ON page_block_revisions(page_id, block_id, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS page_block_suggestions (
-    id TEXT PRIMARY KEY NOT NULL,
-    page_id TEXT NOT NULL REFERENCES pages(id),
-    block_id TEXT NOT NULL,
-    proposed_text TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '' CHECK (instr(reason, char(0)) = 0),
-    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageBlockSuggestionStatuses})),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS page_block_suggestions_by_page_status
-    ON page_block_suggestions(page_id, status, created_at DESC);
-
-  CREATE TABLE IF NOT EXISTS page_checkstates (
-    page_id TEXT NOT NULL REFERENCES pages(id),
-    block_id TEXT NOT NULL,
-    checked INTEGER NOT NULL DEFAULT 0 CHECK (checked IN (0, 1)),
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (page_id, block_id),
-    FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
-  ) STRICT;
-
-  CREATE TABLE IF NOT EXISTS page_annotations (
-    id TEXT PRIMARY KEY NOT NULL,
-    page_id TEXT NOT NULL REFERENCES pages(id),
-    block_id TEXT NOT NULL,
-    body TEXT NOT NULL CHECK (length(trim(body)) > 0 AND instr(body, char(0)) = 0),
-    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${pageAnnotationStatuses})),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (page_id, block_id) REFERENCES page_blocks(page_id, id) ON DELETE CASCADE
-  ) STRICT;
-
-  CREATE INDEX IF NOT EXISTS page_annotations_by_page_block
-    ON page_annotations(page_id, block_id, created_at);
-
   CREATE TABLE IF NOT EXISTS attention_items (
     id TEXT PRIMARY KEY NOT NULL,
     type TEXT NOT NULL CHECK (type IN (${attentionItemTypes})),
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${attentionItemStatuses})),
     topic_id TEXT NOT NULL REFERENCES topics(id),
     worker_session_id TEXT REFERENCES threads(id),
-    page_id TEXT REFERENCES pages(id),
     payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(payload_json) = 'object'),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -306,6 +199,47 @@ const schema = `
     ON attention_items(status, created_at DESC);
   CREATE INDEX IF NOT EXISTS attention_items_by_topic
     ON attention_items(topic_id, status, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS pending_user_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    submission_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    topic_id TEXT,
+    message_json TEXT NOT NULL CHECK (json_type(message_json) = 'object'),
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS pending_user_queue_by_thread
+    ON pending_user_queue(thread_id, id);
+
+  CREATE TABLE IF NOT EXISTS steered_receipts (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    submission_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    response_json TEXT NOT NULL CHECK (json_type(response_json) = 'object'),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, submission_id)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS pending_updates (
+    dedup_key TEXT PRIMARY KEY NOT NULL,
+    wake_secretary INTEGER NOT NULL CHECK (wake_secretary IN (0, 1)),
+    payload_json TEXT NOT NULL CHECK (json_type(payload_json) = 'object'),
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS worker_runtime_meta (
+    worker_session_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id),
+    takeover_baseline_msg_id TEXT,
+    auto_retry_count INTEGER NOT NULL DEFAULT 0 CHECK (auto_retry_count >= 0),
+    updated_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS topic_focus_leases (
+    topic_id TEXT PRIMARY KEY NOT NULL REFERENCES topics(id),
+    expires_at_ms INTEGER NOT NULL
+  ) STRICT;
 
   CREATE TABLE IF NOT EXISTS schedules (
     id TEXT PRIMARY KEY NOT NULL,
@@ -329,11 +263,67 @@ const schema = `
 
   CREATE INDEX IF NOT EXISTS schedules_by_topic_status
     ON schedules(topic_id, status);
+
+  CREATE TABLE IF NOT EXISTS task_meta (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES threads(id),
+    lifecycle_mode TEXT NOT NULL DEFAULT 'ephemeral' CHECK (lifecycle_mode IN ('ephemeral', 'long_running')),
+    stage TEXT,
+    stage_history_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(stage_history_json) = 'array'),
+    bounce_count INTEGER NOT NULL DEFAULT 0 CHECK (bounce_count >= 0),
+    todos_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(todos_json) = 'array'),
+    origin_session_id TEXT REFERENCES threads(id),
+    origin_message_id TEXT,
+    origin_text TEXT NOT NULL DEFAULT '',
+    active_exec_count INTEGER NOT NULL DEFAULT 0 CHECK (active_exec_count >= 0),
+    last_heartbeat_at TEXT NOT NULL,
+    undelivered_completion INTEGER NOT NULL DEFAULT 0 CHECK (undelivered_completion IN (0, 1)),
+    updated_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS task_meta_by_heartbeat
+    ON task_meta(last_heartbeat_at);
+
+  CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    task_id TEXT REFERENCES threads(id),
+    parent_session_id TEXT REFERENCES threads(id),
+    origin_message_id TEXT,
+    stage TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('task_complete', 'manual', 'rewind_backup', 'rewind')),
+    intent_summary TEXT NOT NULL,
+    decision_notes TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(files_json) = 'array'),
+    transcript_rel_path TEXT,
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS checkpoints_by_topic_created
+    ON checkpoints(topic_id, created_at DESC);
 `;
 
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    const initialVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+    const initialFreshEmpty =
+      initialVersion === 0 &&
+      !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
+    if (
+      !initialFreshEmpty &&
+      initialVersion !== 13 &&
+      initialVersion !== 14 &&
+      initialVersion !== 15 &&
+      initialVersion !== 16 &&
+      initialVersion !== SCHEMA_VERSION
+    ) {
+      throw new Error(
+        `数据库版本 ${initialVersion} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
+      );
+    }
+
+    db.exec("PRAGMA journal_mode = WAL;");
     // SQLite only allows changing FK enforcement outside a transaction.
     db.exec("PRAGMA foreign_keys = OFF;");
     db.exec("BEGIN IMMEDIATE;");
@@ -341,9 +331,16 @@ export function openDatabase(path: string): DatabaseSync {
     const isFreshEmpty =
       version === 0 &&
       !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get();
-    if (!isFreshEmpty && version !== 13 && version !== 14 && version !== schemaVersion) {
+    if (
+      !isFreshEmpty &&
+      version !== 13 &&
+      version !== 14 &&
+      version !== 15 &&
+      version !== 16 &&
+      version !== SCHEMA_VERSION
+    ) {
       throw new Error(
-        `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
+        `数据库版本 ${version} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
       );
     }
 
@@ -365,11 +362,79 @@ export function openDatabase(path: string): DatabaseSync {
       }
     }
 
+    if (version >= 13 && version <= 15) {
+      db.exec(`
+        DROP TABLE IF EXISTS page_annotations;
+        DROP TABLE IF EXISTS page_checkstates;
+        DROP TABLE IF EXISTS page_block_suggestions;
+        DROP TABLE IF EXISTS page_block_revisions;
+        DROP TABLE IF EXISTS page_blocks;
+        DROP TABLE IF EXISTS pages;
+      `);
+      const attentionCols = db
+        .prepare("PRAGMA table_info(attention_items)")
+        .all()
+        .map((row) => String(row.name));
+      if (attentionCols.includes("page_id")) {
+        db.exec(`
+          CREATE TABLE attention_items_v16 (
+            id TEXT PRIMARY KEY NOT NULL,
+            type TEXT NOT NULL CHECK (type IN (${attentionItemTypes})),
+            status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (${attentionItemStatuses})),
+            topic_id TEXT NOT NULL REFERENCES topics(id),
+            worker_session_id TEXT REFERENCES threads(id),
+            payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(payload_json) = 'object'),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            resolved_at TEXT,
+            CHECK (
+              (status = 'open' AND resolved_at IS NULL)
+              OR (status IN ('resolved', 'dismissed') AND resolved_at IS NOT NULL)
+            )
+          ) STRICT;
+          INSERT INTO attention_items_v16 (id, type, status, topic_id, worker_session_id, payload_json, created_at, updated_at, resolved_at)
+          SELECT id, type, status, topic_id, worker_session_id, payload_json, created_at, updated_at, resolved_at FROM attention_items;
+          DROP TABLE attention_items;
+          ALTER TABLE attention_items_v16 RENAME TO attention_items;
+        `);
+      }
+    }
+
+    if (version >= 13 && version <= 16) {
+      const topicCols = db
+        .prepare("PRAGMA table_info(topics)")
+        .all()
+        .map((row) => String(row.name));
+      if (!topicCols.includes("workspace_path")) {
+        db.exec(
+          "ALTER TABLE topics ADD COLUMN workspace_path TEXT CHECK (workspace_path IS NULL OR instr(workspace_path, char(0)) = 0);",
+        );
+      }
+      if (!topicCols.includes("stages_json")) {
+        db.exec(
+          "ALTER TABLE topics ADD COLUMN stages_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(stages_json) = 'array');",
+        );
+      }
+      const threadCols = db
+        .prepare("PRAGMA table_info(threads)")
+        .all()
+        .map((row) => String(row.name));
+      if (!threadCols.includes("handoff_summary")) {
+        db.exec(`
+          CREATE TABLE threads_v17 ${threadsDefinition};
+          INSERT INTO threads_v17 (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+          SELECT id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at FROM threads;
+          DROP TABLE threads;
+          ALTER TABLE threads_v17 RENAME TO threads;
+        `);
+      }
+    }
+
     db.exec(schema); // Also creates/recreates indexes and triggers if missing.
-    if ((version === 13 || version === 14) && db.prepare("PRAGMA foreign_key_check").get()) {
+    if (version >= 13 && version <= 16 && db.prepare("PRAGMA foreign_key_check").get()) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
-    db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON;`);
     return db;
   } catch (error) {
     db.close();

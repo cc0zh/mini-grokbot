@@ -1,17 +1,30 @@
 import type {
   DeskSendMessageBody,
   DeskSendMessageResponse,
+  SessionKind,
   Topic,
   UserMessage,
   WorkerSession,
 } from "../contracts/index.js";
+import { snapshotBaselineBlobs } from "../state/checkpoints.js";
+import {
+  enqueuePendingUserMessage,
+  getSteeredReceipt,
+  resetAllAutoRetryCounts,
+  saveSteeredReceipt,
+  setAutoRetryCount,
+  setTakeoverBaseline,
+  shiftPendingUserMessage,
+} from "../state/runtime-state.js";
+import { getStandaloneSessionRow } from "../state/standalone-sessions.js";
+import { getTaskMeta, touchTaskHeartbeat } from "../state/task-meta.js";
 import { executeSecretaryRunOp } from "./desk-secretary-runner.js";
 import {
   DESK_SECRETARY_BOT_ID,
   DESK_WORKER_BOT_ID,
   type DeskRuntimeContext,
 } from "./desk-types.js";
-import { executeWorkerTurnOp } from "./desk-worker-turn.js";
+import { executeWorkerTurnOp, recordTaskCompletionCheckpoint } from "./desk-worker-turn.js";
 
 export async function sendMessageOp(
   ctx: DeskRuntimeContext,
@@ -30,15 +43,16 @@ export async function sendMessageOp(
     | { kind: "replay"; data: DeskSendMessageResponse }
     | {
         kind: "steered";
-        sessionKind: "secretary" | "worker";
+        sessionKind: SessionKind;
         userMessage: UserMessage;
         worker: WorkerSession | null;
       }
     | {
         kind: "admitted";
-        sessionKind: "secretary" | "worker";
+        sessionKind: SessionKind;
         runId: string;
         inputMessage: UserMessage;
+        isDirectFollowUp?: boolean;
         worker?: WorkerSession;
         topic?: Topic;
       }
@@ -69,7 +83,7 @@ export async function sendMessageOp(
       };
     }
 
-    const steeredPrev = ctx.steeredReceipts.get(threadId)?.get(body.submissionId);
+    const steeredPrev = getSteeredReceipt(ctx.db, threadId, body.submissionId);
     if (steeredPrev) {
       if (steeredPrev.text !== body.text) {
         return { status: 409, code: "submission_conflict" };
@@ -107,18 +121,27 @@ export async function sendMessageOp(
         runningBg.controller.abort();
         ctx.activeWorkers.delete(threadId);
       }
-      ctx.autoRetryCountByWorker.delete(threadId);
+      setAutoRetryCount(ctx.db, threadId, 0);
       const activeRunId = ctx.store.getActiveRunId(threadId);
       if (activeRunId) {
         ctx.store.failDeskRun(threadId, activeRunId, "interrupted");
       }
       const prevWorker = ctx.store.getWorkerSession(threadId);
-      if (prevWorker && prevWorker.workerState !== "human_taken_over") {
+      const taskMeta = getTaskMeta(ctx.db, threadId);
+      const isDirectFollowUp =
+        taskMeta?.lifecycleMode === "long_running" &&
+        prevWorker !== null &&
+        prevWorker.workerState !== "human_taken_over" &&
+        prevWorker.workerState !== "running";
+
+      if (!isDirectFollowUp && prevWorker && prevWorker.workerState !== "human_taken_over") {
         const existingMsgs = ctx.store.listMessages(threadId);
-        ctx.takeoverBaselineMsgId.set(threadId, existingMsgs.at(-1)?.id ?? null);
+        setTakeoverBaseline(ctx.db, threadId, existingMsgs.at(-1)?.id ?? null);
       }
-      const worker = ctx.store.updateWorkerState(threadId, "human_taken_over");
+      const nextState = isDirectFollowUp ? "running" : "human_taken_over";
+      const worker = ctx.store.updateWorkerState(threadId, nextState);
       if (!worker) return { status: 404, code: "thread_not_found" };
+      if (isDirectFollowUp) touchTaskHeartbeat(ctx.db, threadId);
       const topic = ctx.store.getTopic(worker.topicId);
       if (!topic) return { status: 404, code: "thread_not_found" };
       const started = ctx.store.startDeskRun({
@@ -132,13 +155,21 @@ export async function sendMessageOp(
         sessionKind: "worker",
         runId: started.runId,
         inputMessage: started.inputMessage,
+        isDirectFollowUp,
         worker,
         topic,
       };
     }
 
+    if (kind === "standalone") {
+      const standalone = getStandaloneSessionRow(ctx.db, threadId);
+      if (!standalone || standalone.archivedAt) {
+        return { status: 404, code: "thread_not_found" };
+      }
+    }
+
     ctx.store.failAllRunningRuns(threadId, "interrupted");
-    ctx.autoRetryCountByWorker.clear();
+    resetAllAutoRetryCounts(ctx.db);
     const started = ctx.store.startDeskRun({
       threadId,
       botId: DESK_SECRETARY_BOT_ID,
@@ -147,7 +178,7 @@ export async function sendMessageOp(
     });
     return {
       kind: "admitted",
-      sessionKind: "secretary",
+      sessionKind: kind,
       runId: started.runId,
       inputMessage: started.inputMessage,
     };
@@ -164,12 +195,9 @@ export async function sendMessageOp(
       attentionItem: null,
       blockedToolAttempts: [],
     };
-    let threadSteers = ctx.steeredReceipts.get(threadId);
-    if (!threadSteers) {
-      threadSteers = new Map();
-      ctx.steeredReceipts.set(threadId, threadSteers);
-    }
-    threadSteers.set(body.submissionId, { text: body.text, response });
+    ctx.store.transaction(() => {
+      saveSteeredReceipt(ctx.db, threadId, body.submissionId, body.text, response);
+    });
     ctx.emitUpdate("message_committed", {
       threadId,
       ...(admission.worker
@@ -178,14 +206,15 @@ export async function sendMessageOp(
     });
     const delivered = ctx.activeSteerHandlers.get(threadId)?.(body.text) ?? false;
     if (!delivered) {
-      const q = ctx.pendingUserQueue.get(threadId) ?? [];
-      q.push({
-        submissionId: body.submissionId,
-        text: body.text,
-        ...(body.topicId ? { topicId: body.topicId } : {}),
-        message: admission.userMessage,
+      ctx.store.transaction(() => {
+        enqueuePendingUserMessage(ctx.db, {
+          threadId,
+          submissionId: body.submissionId,
+          text: body.text,
+          ...(body.topicId ? { topicId: body.topicId } : {}),
+          message: admission.userMessage,
+        });
       });
-      ctx.pendingUserQueue.set(threadId, q);
     }
     return { status: 200, data: response };
   }
@@ -219,6 +248,7 @@ export async function sendMessageOp(
         runId: admission.runId,
         inputMessage: admission.inputMessage,
         inputText: body.text,
+        ...(admission.isDirectFollowUp ? { isDirectFollowUp: true } : {}),
         ...(body.topicId ? { preferredTopicId: body.topicId } : {}),
         ...(admission.worker ? { worker: admission.worker } : {}),
         ...(admission.topic ? { topic: admission.topic } : {}),
@@ -242,10 +272,11 @@ export async function runForegroundSubmissionOp(
   ctx: DeskRuntimeContext,
   input: {
     threadId: string;
-    sessionKind: "secretary" | "worker";
+    sessionKind: SessionKind;
     runId: string;
     inputMessage: UserMessage;
     inputText: string;
+    isDirectFollowUp?: boolean;
     preferredTopicId?: string;
     worker?: WorkerSession;
     topic?: Topic;
@@ -254,8 +285,11 @@ export async function runForegroundSubmissionOp(
   const controller = new AbortController();
   const { threadId } = input;
   try {
-    if (input.sessionKind === "secretary") {
+    if (input.sessionKind === "secretary" || input.sessionKind === "standalone") {
+      const role = input.sessionKind;
       const out = await executeSecretaryRunOp(ctx, {
+        threadId,
+        sessionKind: role,
         runId: input.runId,
         inputMessage: input.inputMessage,
         inputText: input.inputText,
@@ -265,14 +299,14 @@ export async function runForegroundSubmissionOp(
           ctx.emitStreamEvent("desk.text_delta", {
             threadId,
             runId: input.runId,
-            role: "secretary",
+            role,
             delta,
           }),
         onToolActivity: (evt) =>
           ctx.emitStreamEvent("desk.tool_activity", {
             threadId,
             runId: input.runId,
-            role: "secretary",
+            role,
             topicId: input.preferredTopicId ?? null,
             ...evt,
           }),
@@ -284,12 +318,15 @@ export async function runForegroundSubmissionOp(
       ctx.emitStreamEvent("desk.run_finished", {
         threadId,
         runId: input.runId,
-        role: "secretary",
+        role,
         topicId: out.workerSession?.topicId ?? out.attentionItem?.topicId ?? null,
         status: "completed",
         blockedToolAttempts: out.blockedToolAttempts,
       });
     } else if (input.worker && input.topic) {
+      const baselineManifest = input.isDirectFollowUp
+        ? snapshotBaselineBlobs(input.topic.workspacePath)
+        : {};
       const out = await executeWorkerTurnOp(
         ctx,
         input.worker,
@@ -297,9 +334,14 @@ export async function runForegroundSubmissionOp(
         input.runId,
         input.inputText,
         controller.signal,
-        true,
-        undefined,
-        undefined,
+        !input.isDirectFollowUp,
+        input.isDirectFollowUp
+          ? () => {
+              if (!ctx.isClosed()) {
+                ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, threadId));
+              }
+            }
+          : undefined,
         (delta) =>
           ctx.emitStreamEvent("desk.text_delta", {
             threadId,
@@ -320,19 +362,34 @@ export async function runForegroundSubmissionOp(
           else ctx.activeSteerHandlers.delete(threadId);
         },
       );
+      if (input.isDirectFollowUp) {
+        if (out.receipt.status === "done") {
+          recordTaskCompletionCheckpoint(ctx, {
+            worker: out.updatedWorker,
+            topic: input.topic,
+            baselineManifest,
+            receipt: out.receipt,
+            task: input.inputText,
+            replyText: out.replyText,
+          });
+        }
+        ctx.desk.recordWorkerReceipt(threadId, out.receipt, {
+          emitAttention: out.receipt.status === "waiting_user",
+          extraPayload: { originalTask: input.inputText },
+        });
+      }
       ctx.emitStreamEvent("desk.run_finished", {
         threadId,
         runId: input.runId,
         role: "worker",
         topicId: input.topic.id,
-        status: "completed",
+        status: out.receipt.status === "waiting_user" ? "waiting_user" : "completed",
         blockedToolAttempts: out.blockedToolAttempts,
       });
-      ctx.emitUpdate(out.pageUpdated ? "page_updated" : "worker_updated", {
+      ctx.emitUpdate("worker_updated", {
         topicId: input.topic.id,
         threadId: input.worker.id,
         workerSessionId: input.worker.id,
-        pageId: out.pageUpdated,
       });
     }
   } catch {
@@ -354,8 +411,10 @@ export async function runForegroundSubmissionOp(
   } finally {
     ctx.activeSteerHandlers.delete(threadId);
     let chained = false;
-    const nextQueued = ctx.pendingUserQueue.get(threadId)?.shift();
-    if (nextQueued && !ctx.isClosed()) {
+    const nextQueued = !ctx.isClosed()
+      ? ctx.store.transaction(() => shiftPendingUserMessage(ctx.db, threadId))
+      : null;
+    if (nextQueued) {
       const nextAdmission = ctx.store.transaction(() => {
         const kind = ctx.store.getThreadKind(threadId);
         if (!kind) return null;
@@ -379,7 +438,7 @@ export async function runForegroundSubmissionOp(
           userText: nextQueued.text,
           reuseLatestUserMessage: true,
         });
-        return { sessionKind: "secretary" as const, runId: started.runId };
+        return { sessionKind: kind, runId: started.runId };
       });
       if (nextAdmission) {
         chained = true;
@@ -414,7 +473,7 @@ export async function runForegroundSubmissionOp(
     }
     if (!chained) {
       ctx.activeForeground.delete(threadId);
-      if (threadId === "secretary") {
+      if (threadId === "secretary" || ctx.store.getThreadKind(threadId) === "standalone") {
         ctx.scheduleCallbackDrain();
       }
     }

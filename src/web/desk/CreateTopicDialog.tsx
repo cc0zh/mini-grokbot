@@ -5,7 +5,23 @@ import { useState } from "react";
 import type { CapabilityPackId } from "../../contracts/index.js";
 import { CAPABILITY_LABELS } from "./meta.js";
 
-const ALL_PACKS: CapabilityPackId[] = ["topic_memory", "web_search_fetch", "topic_page_rw"];
+const ALL_PACKS: CapabilityPackId[] = [
+  "topic_memory",
+  "web_search_fetch",
+  "project_fs",
+  "project_exec",
+];
+
+function parseStageList(raw: string): string[] {
+  return [
+    ...new Set(
+      raw
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, 16);
+}
 
 export function CreateTopicDialog({
   open,
@@ -17,11 +33,15 @@ export function CreateTopicDialog({
   onSubmit: (payload: {
     title: string;
     memoryDoc: string;
-    capabilityPacks: CapabilityPackId[];
+    capabilityPackIds: CapabilityPackId[];
+    workspacePath?: string | null;
+    stages?: string[];
   }) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
   const [memoryDoc, setMemoryDoc] = useState("");
+  const [workspacePath, setWorkspacePath] = useState("");
+  const [stagesText, setStagesText] = useState("JD, 简历, 一面, 复盘, 终面, Offer");
   const [packs, setPacks] = useState<CapabilityPackId[]>(ALL_PACKS);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -40,14 +60,18 @@ export function CreateTopicDialog({
       await onSubmit({
         title: trimmed,
         memoryDoc: memoryDoc.trim(),
-        capabilityPacks: packs,
+        capabilityPackIds: packs,
+        workspacePath: workspacePath.trim() || null,
+        stages: parseStageList(stagesText),
       });
       setTitle("");
       setMemoryDoc("");
+      setWorkspacePath("");
+      setStagesText("JD, 简历, 一面, 复盘, 终面, Offer");
       setPacks(ALL_PACKS);
       onClose();
     } catch {
-      setError("创建主题失败，请稍后重试。");
+      setError("创建项目失败，请稍后重试。");
     } finally {
       setSubmitting(false);
     }
@@ -60,7 +84,7 @@ export function CreateTopicDialog({
           key="create-topic-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="新建长期主题"
+          aria-label="新建项目"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -83,7 +107,7 @@ export function CreateTopicDialog({
           >
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-title font-semibold tracking-[-0.015em] text-foreground">
-                新建长期主题
+                新建项目
               </h2>
               <button
                 type="button"
@@ -101,7 +125,7 @@ export function CreateTopicDialog({
                   htmlFor="new-topic-title"
                   className="block text-caption font-medium text-muted-foreground"
                 >
-                  主题名称
+                  项目名称
                 </label>
                 <input
                   id="new-topic-title"
@@ -110,7 +134,61 @@ export function CreateTopicDialog({
                   required
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="例如：Q4 架构重构调研"
+                  placeholder="例如：后端面试准备 / 小红书选题调研"
+                  className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="new-topic-workspace"
+                  className="block text-caption font-medium text-muted-foreground"
+                >
+                  绑定本地文件夹（可选）
+                </label>
+                <input
+                  id="new-topic-workspace"
+                  data-testid="new-topic-workspace-input"
+                  type="text"
+                  value={workspacePath}
+                  onChange={(e) => setWorkspacePath(e.target.value)}
+                  placeholder="例如：D:\\work\\interview"
+                  className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 font-mono text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="new-topic-stages"
+                    className="block text-caption font-medium text-muted-foreground"
+                  >
+                    阶段列表（逗号分隔）
+                  </label>
+                  <div className="flex items-center gap-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setStagesText("JD, 简历, 一面, 复盘, 终面, Offer")}
+                      className="rounded-md bg-secondary px-1.5 py-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      面试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStagesText("抓取, 清洗, 选题, 成稿, 发布")}
+                      className="rounded-md bg-secondary px-1.5 py-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      小红书
+                    </button>
+                  </div>
+                </div>
+                <input
+                  id="new-topic-stages"
+                  data-testid="new-topic-stages-input"
+                  type="text"
+                  value={stagesText}
+                  onChange={(e) => setStagesText(e.target.value)}
+                  placeholder="JD, 简历, 一面, 复盘, 终面, Offer"
                   className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
                 />
               </div>
@@ -120,7 +198,7 @@ export function CreateTopicDialog({
                   htmlFor="new-topic-memory"
                   className="block text-caption font-medium text-muted-foreground"
                 >
-                  主题背景资料与约束（可选）
+                  项目背景与约束（可选）
                 </label>
                 <textarea
                   id="new-topic-memory"
@@ -182,7 +260,7 @@ export function CreateTopicDialog({
                   disabled={submitting || !title.trim()}
                   className="apple-press rounded-xl bg-primary px-4 py-2 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
                 >
-                  {submitting ? "创建中…" : "创建主题"}
+                  {submitting ? "创建中…" : "创建项目"}
                 </button>
               </div>
             </div>

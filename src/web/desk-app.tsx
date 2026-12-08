@@ -1,20 +1,28 @@
-import { ArrowLeft, FileText, Hand, Undo2 } from "lucide-react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import {
+  ArrowLeft,
+  FolderOpen,
+  Hand,
+  LayoutGrid,
+  MessageSquare,
+  RefreshCw,
+  Undo2,
+} from "lucide-react";
+import { MotionConfig } from "motion/react";
 import { useCallback, useEffect, useState } from "react";
 import { AttentionRail } from "./desk/AttentionRail.js";
 import { CommandPalette } from "./desk/CommandPalette.js";
 import { ComposerBar } from "./desk/ComposerBar.js";
 import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
-import { FullWidthPageReader } from "./desk/LivingPageReader.js";
 import { getWorkerStateDisplay } from "./desk/meta.js";
 import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
+import { StageLoopView } from "./desk/StageLoopView.js";
 import { TimelineView } from "./desk/TimelineView.js";
 import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
 import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
+import { WorkspaceSidebar } from "./desk/WorkspaceSidebar.js";
 import { useDeskStore } from "./hooks/useDeskStore.js";
 import { useDraftBuffer } from "./hooks/useDraftBuffer.js";
-import { useSplitPane } from "./hooks/useSplitPane.js";
 
 export function CommandDeskApp({
   request,
@@ -25,7 +33,6 @@ export function CommandDeskApp({
 }) {
   const store = useDeskStore(request, credential);
   const { draft, setDraft, clearDraft } = useDraftBuffer(store.activeThreadId);
-  const splitPane = useSplitPane();
 
   const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
@@ -33,7 +40,9 @@ export function CommandDeskApp({
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [sidebarCompact, setSidebarCompact] = useState(false);
-  const [pageLayoutMode, setPageLayoutMode] = useState<"split" | "fullscreen">("split");
+  const [viewMode, setViewMode] = useState<"chat" | "stage-loop">("chat");
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
 
   const handleChangeThemeMode = useCallback((mode: ThemeMode) => {
@@ -60,40 +69,22 @@ export function CommandDeskApp({
   const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
   const openAttentionItems = store.desk?.attentionItems ?? [];
   const isSecretaryView = store.activeThreadId === "secretary";
+  const activeStandalone =
+    store.session?.session.sessionKind === "standalone" ? store.session.session : null;
+  const isDispatcherView = isSecretaryView || Boolean(activeStandalone);
   const activeWorker =
     store.session?.session.sessionKind === "worker" ? store.session.session : null;
   const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
-  const activeWorkerPageId = activeWorkerTopic?.pages[0]?.id ?? null;
-
-  const isSplitPageOpen = Boolean(store.openPage && pageLayoutMode === "split");
-  const isFullscreenPageOpen = Boolean(store.openPage && pageLayoutMode === "fullscreen");
-
-  const openPageTopic = store.openPage ? store.topicMap.get(store.openPage.page.topicId) : null;
-  const openPageLiveActivity = (() => {
-    if (!openPageTopic) return null;
-    for (const worker of openPageTopic.workers) {
-      const stream = store.liveStreams[worker.id];
-      const step = stream?.activities.findLast((a) => a.phase === "started");
-      if (step) return step;
-    }
-    return null;
-  })();
-
-  const openPagePendingApproval = store.openPage
-    ? (openAttentionItems.find(
-        (item) =>
-          item.type === "APPROVAL_DISPATCH" && item.topicId === store.openPage?.page.topicId,
-      ) ?? null)
-    : null;
-
-  const openPagePendingReview = store.openPage
-    ? (openAttentionItems.find(
-        (item) =>
-          item.type === "READY_FOR_REVIEW" &&
-          (item.pageId === store.openPage?.page.id ||
-            item.topicId === store.openPage?.page.topicId),
-      ) ?? null)
-    : null;
+  const currentProjectId =
+    activeWorker?.topicId ??
+    activeStandalone?.topicId ??
+    store.selectedTopicId ??
+    activeTopics[0]?.id ??
+    "";
+  const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
+  const activeHandoffSummary =
+    activeStandalone?.handoffSummary ??
+    (isSecretaryView ? (store.desk?.secretary.handoffSummary ?? null) : null);
 
   const handleSend = async () => {
     const threadId = store.activeThreadId;
@@ -101,283 +92,288 @@ export function CommandDeskApp({
     if (ok) clearDraft(threadId);
   };
 
-  const handleOpenPage = (pageId: string) => {
-    setPageLayoutMode("split");
-    void store.openPageById(pageId);
-  };
+  const handleJumpToOrigin = useCallback(
+    (sessionId: string, messageId: string | null) => {
+      setViewMode("chat");
+      void store.jumpToMessage(sessionId, messageId);
+    },
+    [store],
+  );
 
   return (
     <MotionConfig reducedMotion="user">
       <div className="surface-shell flex h-full w-full overflow-hidden text-foreground">
-        {/* Left macOS Vibrancy Source List */}
-        {!isFullscreenPageOpen ? (
-          <SidebarNav
-            topics={topics}
-            runtime={store.desk?.runtime ?? null}
-            activeThreadId={store.activeThreadId}
-            activePageId={store.openPage?.page.id ?? null}
-            isSecretaryView={isSecretaryView}
-            isSplitPageOpen={isSplitPageOpen}
-            compact={sidebarCompact}
-            themeMode={themeMode}
-            openAttentionCount={openAttentionItems.length}
-            activeScheduleCount={
-              (store.desk?.schedules ?? []).filter((s) => s.status === "active").length
-            }
-            collapsedTopics={collapsedTopics}
-            onSelectThread={(threadId) => void store.selectThread(threadId)}
-            onOpenPage={handleOpenPage}
-            onCreatePage={(topicId, hasHub) => void store.createTopicPage(topicId, hasHub)}
-            onSelectTopic={store.setSelectedTopicId}
-            onToggleTopicCollapse={(topicId) =>
-              setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
-            }
-            onOpenCreateTopic={() => setCreateTopicOpen(true)}
-            onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
-            onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
-            onOpenSchedules={() => setSchedulesOpen(true)}
-            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-            onToggleCompact={() => setSidebarCompact((prev) => !prev)}
-            onChangeThemeMode={handleChangeThemeMode}
-          />
-        ) : null}
+        <SidebarNav
+          topics={topics}
+          standaloneSessions={store.desk?.standaloneSessions ?? []}
+          runtime={store.desk?.runtime ?? null}
+          activeThreadId={store.activeThreadId}
+          isSecretaryView={isSecretaryView}
+          compact={sidebarCompact}
+          themeMode={themeMode}
+          openAttentionCount={openAttentionItems.length}
+          activeScheduleCount={
+            (store.desk?.schedules ?? []).filter((s) => s.status === "active").length
+          }
+          collapsedTopics={collapsedTopics}
+          onSelectThread={(threadId) => {
+            setViewMode("chat");
+            void store.selectThread(threadId);
+          }}
+          onSelectTopic={(topicId) => {
+            store.setSelectedTopicId(topicId);
+            setRequestedFilePath(null);
+          }}
+          onToggleTopicCollapse={(topicId) =>
+            setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
+          }
+          onOpenCreateTopic={() => setCreateTopicOpen(true)}
+          onCreateStandaloneSession={() => {
+            setViewMode("chat");
+            void store.createStandaloneSession({
+              topicId: currentProjectId || null,
+            });
+          }}
+          onOpenStageLoop={(topicId) => {
+            store.setSelectedTopicId(topicId);
+            setViewMode("stage-loop");
+          }}
+          onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
+          onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
+          onOpenSchedules={() => setSchedulesOpen(true)}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onToggleCompact={() => setSidebarCompact((prev) => !prev)}
+          onChangeThemeMode={handleChangeThemeMode}
+        />
 
-        {/* Main Split Workspace Container */}
-        <div
-          ref={splitPane.containerRef}
-          className={`flex min-w-0 flex-1 overflow-hidden ${isFullscreenPageOpen ? "p-2" : "py-2 pr-2 pl-0.5"} ${splitPane.dragging ? "select-none" : ""}`}
-        >
-          {/* Center Conversation + Quiet Attention Deck */}
-          {!isFullscreenPageOpen ? (
-            <main
-              data-testid="desk-center"
-              className="surface-pane flex min-w-[20rem] flex-1 flex-col overflow-hidden rounded-2xl"
-            >
-              {/* Kettu 40px Titlebar */}
-              <header className="flex h-10 shrink-0 items-center justify-between gap-3 px-4 sm:px-5">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  {!isSecretaryView ? (
-                    <button
-                      type="button"
-                      data-testid="back-to-secretary-btn"
-                      onClick={() => void store.selectThread("secretary")}
-                      className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-                    >
-                      <ArrowLeft size={14} />
-                      <span>秘书</span>
-                    </button>
-                  ) : null}
-
-                  <h1 className="truncate text-body font-semibold tracking-[-0.015em] text-foreground">
-                    {isSecretaryView
-                      ? "秘书"
-                      : `${activeWorkerTopic?.title ?? "主题"} · ${activeWorker?.name ?? "Worker"}`}
-                  </h1>
-
-                  {isSecretaryView ? (
-                    <span className="hidden rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground sm:inline">
-                      全局调度 · 只派不干
-                    </span>
-                  ) : null}
-                </div>
-
-                {!isSecretaryView && activeWorkerPageId ? (
+        <div className="flex min-w-0 flex-1 overflow-hidden py-2 pr-2 pl-0.5">
+          <main
+            data-testid="desk-center"
+            className="surface-pane flex min-w-[20rem] flex-1 flex-col overflow-hidden rounded-2xl"
+          >
+            <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 sm:px-5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                {!isSecretaryView ? (
                   <button
                     type="button"
-                    data-testid={`open-worker-page-${activeWorkerPageId}`}
-                    onClick={() => handleOpenPage(activeWorkerPageId)}
-                    className="apple-press inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-secondary px-2.5 py-1 text-caption font-medium text-foreground hover:bg-accent"
+                    data-testid="back-to-secretary-btn"
+                    onClick={() => {
+                      setViewMode("chat");
+                      void store.selectThread("secretary");
+                    }}
+                    className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
                   >
-                    <FileText size={13} className="text-primary" />
-                    <span>打开活页</span>
+                    <ArrowLeft size={14} />
+                    <span>秘书</span>
                   </button>
                 ) : null}
-              </header>
 
-              {/* Adjustable Autonomy Control Bar (Worker view only) */}
-              {activeWorker ? (
-                <div
-                  data-testid="worker-control-bar"
-                  data-worker-state={activeWorker.workerState}
-                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/45 px-4 py-2 text-caption sm:px-6"
+                <h1 className="truncate text-body font-semibold tracking-[-0.015em] text-foreground">
+                  {viewMode === "stage-loop"
+                    ? `${currentProject?.title ?? "项目"} · 阶段闭环视图`
+                    : isSecretaryView
+                      ? "常驻秘书会话"
+                      : activeStandalone
+                        ? activeStandalone.name
+                        : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "任务"}`}
+                </h1>
+
+                {isDispatcherView && viewMode === "chat" ? (
+                  <button
+                    type="button"
+                    data-testid="session-handoff-btn"
+                    title="写入交接摘要并滚动开启清爽上下文"
+                    onClick={() => void store.handoffSession(store.activeThreadId, "手动滚动交接")}
+                    className="apple-press hidden items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground sm:inline-flex"
+                  >
+                    <RefreshCw size={10} />
+                    <span>滚动交接</span>
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex items-center rounded-lg bg-secondary p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    data-testid="view-mode-chat"
+                    onClick={() => setViewMode("chat")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                      viewMode === "chat"
+                        ? "bg-background text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <MessageSquare size={11} />
+                    <span>对话</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="view-mode-stage-loop"
+                    onClick={() => setViewMode("stage-loop")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                      viewMode === "stage-loop"
+                        ? "bg-background text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <LayoutGrid size={11} />
+                    <span>阶段闭环</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="toggle-workspace-panel-btn"
+                  onClick={() => setWorkspaceOpen((prev) => !prev)}
+                  className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                    workspaceOpen
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-secondary text-foreground hover:bg-secondary/80"
+                  }`}
                 >
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`size-2 rounded-full ${getWorkerStateDisplay(activeWorker).dotClass}`}
-                    />
-                    <span className="font-medium text-foreground">
-                      {getWorkerStateDisplay(activeWorker).label}
-                    </span>
-                    {activeWorker.workerState === "human_taken_over" ? (
-                      <span className="inline-flex items-center gap-1 text-warning">
-                        <Hand size={12} />
-                        <span>已由你直接接管，秘书自动派发已退避</span>
+                  <FolderOpen size={12} />
+                  <span>项目文件</span>
+                </button>
+              </div>
+            </header>
+
+            {viewMode === "stage-loop" ? (
+              <StageLoopView
+                topicId={currentProjectId}
+                v2RefreshTick={store.v2RefreshTick}
+                getStageLoopView={store.api.getStageLoopView}
+                onJumpToOrigin={handleJumpToOrigin}
+                onOpenFile={(relPath) => {
+                  setRequestedFilePath(relPath);
+                  setWorkspaceOpen(true);
+                }}
+                onOpenTaskThread={(taskId) => {
+                  setViewMode("chat");
+                  void store.selectThread(taskId);
+                }}
+                onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
+              />
+            ) : (
+              <>
+                {activeHandoffSummary ? (
+                  <div
+                    data-testid="session-handoff-banner"
+                    className="shrink-0 border-b border-border bg-secondary/45 px-4 py-2 text-[11px] text-muted-foreground sm:px-6"
+                  >
+                    <span className="font-semibold text-foreground">前序交接摘要：</span>
+                    <span className="whitespace-pre-wrap">{activeHandoffSummary}</span>
+                  </div>
+                ) : null}
+
+                {activeWorker ? (
+                  <div
+                    data-testid="worker-control-bar"
+                    data-worker-state={activeWorker.workerState}
+                    className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/45 px-4 py-2 text-caption sm:px-6"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`size-2 rounded-full ${getWorkerStateDisplay(activeWorker).dotClass}`}
+                      />
+                      <span className="font-medium text-foreground">
+                        {getWorkerStateDisplay(activeWorker).label}
                       </span>
+                      {activeWorker.taskMeta?.stage ? (
+                        <span className="rounded bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          阶段：{activeWorker.taskMeta.stage}
+                        </span>
+                      ) : null}
+                      {activeWorker.workerState === "human_taken_over" ? (
+                        <span className="inline-flex items-center gap-1 text-warning">
+                          <Hand size={12} />
+                          <span>已由你直接接管，秘书自动派发已退避</span>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {activeWorker.workerState === "human_taken_over" ? (
+                      <button
+                        type="button"
+                        data-testid="hand-back-btn"
+                        disabled={store.busyActionId === activeWorker.id}
+                        onClick={() => void store.handBackWorker(activeWorker.id)}
+                        className="apple-press inline-flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                      >
+                        <Undo2 size={12} />
+                        <span>交回秘书管理</span>
+                      </button>
                     ) : null}
                   </div>
+                ) : null}
 
-                  {activeWorker.workerState === "human_taken_over" ? (
-                    <button
-                      type="button"
-                      data-testid="hand-back-btn"
-                      disabled={store.busyActionId === activeWorker.id}
-                      onClick={() => void store.handBackWorker(activeWorker.id)}
-                      className="apple-press inline-flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-                    >
-                      <Undo2 size={12} />
-                      <span>交回秘书管理</span>
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+                <TimelineView
+                  isSecretaryView={isSecretaryView}
+                  isDispatcherView={isDispatcherView}
+                  highlightedMessageId={store.highlightedMessageId}
+                  session={store.session}
+                  topics={topics}
+                  topicMap={store.topicMap}
+                  openAttentionItems={openAttentionItems}
+                  liveStreams={store.liveStreams}
+                  busyActionId={store.busyActionId}
+                  bannerError={store.bannerError}
+                  blockedHint={store.blockedHint}
+                  onResolveAttention={(item, decision) =>
+                    void store.resolveAttention(item, decision)
+                  }
+                  onSelectThread={(threadId) => void store.selectThread(threadId)}
+                  onStopWorker={(workerId) => void store.stopWorker(workerId)}
+                />
 
-              {/* Projected Timeline */}
-              <TimelineView
-                isSecretaryView={isSecretaryView}
-                session={store.session}
-                topics={topics}
-                topicMap={store.topicMap}
-                openAttentionItems={openAttentionItems}
-                liveStreams={store.liveStreams}
-                busyActionId={store.busyActionId}
-                promotingBusy={store.promotingBusy}
-                bannerError={store.bannerError}
-                blockedHint={store.blockedHint}
-                onResolveAttention={(item, decision) => void store.resolveAttention(item, decision)}
-                onSelectThread={(threadId) => void store.selectThread(threadId)}
-                onOpenPage={handleOpenPage}
-                onStopWorker={(workerId) => void store.stopWorker(workerId)}
-                onPromoteMessage={store.promoteMessageToPage}
-              />
+                <AttentionRail
+                  items={openAttentionItems}
+                  topicMap={store.topicMap}
+                  busyActionId={store.busyActionId}
+                  decisionNotes={store.decisionNotes}
+                  onChangeDecisionNote={store.setDecisionNote}
+                  onResolveAttention={(item, decision, note) =>
+                    void store.resolveAttention(item, decision, note)
+                  }
+                  onSelectThread={(threadId) => void store.selectThread(threadId)}
+                />
 
-              {/* Quiet-by-default Attention Deck */}
-              <AttentionRail
-                items={openAttentionItems}
-                topicMap={store.topicMap}
-                busyActionId={store.busyActionId}
-                decisionNotes={store.decisionNotes}
-                onChangeDecisionNote={store.setDecisionNote}
-                onResolveAttention={(item, decision, note) =>
-                  void store.resolveAttention(item, decision, note)
-                }
-                onSelectThread={(threadId) => void store.selectThread(threadId)}
-                onOpenPage={handleOpenPage}
-              />
+                <ComposerBar
+                  isSecretaryView={isSecretaryView}
+                  isDispatcherView={isDispatcherView}
+                  isLongRunningTask={activeWorker?.taskMeta?.lifecycleMode === "long_running"}
+                  topics={activeTopics}
+                  selectedTopicId={store.selectedTopicId}
+                  onSelectTopic={store.setSelectedTopicId}
+                  draft={draft}
+                  onChangeDraft={setDraft}
+                  sending={store.sending}
+                  workerRunning={activeWorker?.workerState === "running"}
+                  openAttentionCount={openAttentionItems.length}
+                  onSend={() => void handleSend()}
+                />
+              </>
+            )}
+          </main>
 
-              {/* Elevated Glass Composer */}
-              <ComposerBar
-                isSecretaryView={isSecretaryView}
-                topics={activeTopics}
-                selectedTopicId={store.selectedTopicId}
-                onSelectTopic={store.setSelectedTopicId}
-                draft={draft}
-                onChangeDraft={setDraft}
-                sending={store.sending}
-                workerRunning={activeWorker?.workerState === "running"}
-                openAttentionCount={openAttentionItems.length}
-                onSend={() => void handleSend()}
-              />
-            </main>
-          ) : null}
-
-          {/* Draggable Hairline Split Divider */}
-          {isSplitPageOpen ? (
-            <div
-              title="拖拽调整宽度 · 双击复位"
-              {...splitPane.dividerHandlers}
-              className="group relative z-10 w-[10px] shrink-0 cursor-col-resize touch-none bg-transparent select-none"
-            >
-              <div
-                className={`mx-auto my-auto h-10 w-[3px] rounded-full transition-colors ${
-                  splitPane.dragging ? "bg-primary" : "bg-transparent group-hover:bg-border-strong"
-                }`}
-              />
-            </div>
-          ) : null}
-
-          {/* Interruptible Spring Living Page Pane */}
-          <AnimatePresence initial={false}>
-            {store.openPage
-              ? (() => {
-                  const openPageId = store.openPage.page.id;
-                  return (
-                    <motion.div
-                      key={openPageId}
-                      initial={{ opacity: 0, x: 16 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{ opacity: 0, x: 12 }}
-                      transition={{ type: "spring", stiffness: 460, damping: 38, mass: 0.75 }}
-                      {...(isSplitPageOpen
-                        ? { style: { width: `${(splitPane.ratio * 100).toFixed(2)}%` } }
-                        : {})}
-                      className={`surface-pane flex min-h-0 min-w-0 overflow-hidden rounded-2xl ${isFullscreenPageOpen ? "flex-1" : "shrink-0"}`}
-                    >
-                      <FullWidthPageReader
-                        page={store.openPage.page}
-                        topicTitle={store.openPage.topicTitle}
-                        topicPages={openPageTopic?.pages ?? []}
-                        layoutMode={pageLayoutMode}
-                        liveActivity={openPageLiveActivity}
-                        pendingApprovalItem={openPagePendingApproval}
-                        pendingReviewItem={openPagePendingReview}
-                        submittingAnnotations={store.submittingAnnotations}
-                        onToggleLayoutMode={() =>
-                          setPageLayoutMode((prev) => (prev === "split" ? "fullscreen" : "split"))
-                        }
-                        onToggleCheck={(blockId, checked) =>
-                          store.toggleCheck(openPageId, blockId, checked)
-                        }
-                        onAddAnnotation={(blockId, body) =>
-                          store.addAnnotation(openPageId, blockId, body)
-                        }
-                        onDeleteAnnotation={(annotationId) =>
-                          store.deleteAnnotation(openPageId, annotationId)
-                        }
-                        onSubmitAnnotations={() => store.submitAnnotations(openPageId)}
-                        onEditBlock={(blockId, patch) =>
-                          store.editBlock(openPageId, blockId, patch)
-                        }
-                        onInsertBlock={(afterBlockId, text) =>
-                          store.insertBlock(openPageId, afterBlockId, text)
-                        }
-                        onDeleteBlock={(blockId) => store.deleteBlock(openPageId, blockId)}
-                        onReorderBlocks={(orderedBlockIds) =>
-                          store.reorderBlocks(openPageId, orderedBlockIds).then(() => {})
-                        }
-                        onRevertBlock={(blockId, revisionId) =>
-                          store.revertBlock(openPageId, blockId, revisionId)
-                        }
-                        onResolveSuggestion={(suggestionId, decision) =>
-                          store.resolveSuggestion(openPageId, suggestionId, decision)
-                        }
-                        onGoToSecretary={() => {
-                          store.closePage();
-                          void store.selectThread("secretary");
-                        }}
-                        onAcceptReview={async (item) => {
-                          await store.resolveAttention(item, "resolve");
-                        }}
-                        onExportMarkdown={() => store.exportPageMarkdown(openPageId)}
-                        onRenamePage={(title) =>
-                          store.updatePageMeta(openPageId, { title }).then(() => {})
-                        }
-                        onPromoteToHub={() =>
-                          store.updatePageMeta(openPageId, { makeHub: true }).then(() => {})
-                        }
-                        onDeletePage={async () => {
-                          await store.deletePage(openPageId);
-                        }}
-                        onOpenPage={handleOpenPage}
-                        onClose={store.closePage}
-                      />
-                    </motion.div>
-                  );
-                })()
-              : null}
-          </AnimatePresence>
+          <WorkspaceSidebar
+            key={currentProjectId || "no-project"}
+            open={workspaceOpen}
+            topic={currentProject}
+            v2RefreshTick={store.v2RefreshTick}
+            requestedFilePath={requestedFilePath}
+            onClose={() => setWorkspaceOpen(false)}
+            onOpenProjectSettings={(topicId) => setEditingTopicId(topicId)}
+            getWorkspaceTree={store.api.getWorkspaceTree}
+            getWorkspaceFile={store.api.getWorkspaceFile}
+            fetchWorkspaceRaw={store.api.fetchWorkspaceRaw}
+            openWorkspaceFile={store.api.openWorkspaceFile}
+            explainFile={store.api.explainFile}
+            onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
+            onJumpToOrigin={handleJumpToOrigin}
+          />
         </div>
 
-        {/* cmdk Spotlight Command Palette */}
         <CommandPalette
           open={commandPaletteOpen}
           topics={activeTopics}
@@ -385,14 +381,15 @@ export function CommandDeskApp({
           themeMode={themeMode}
           sidebarCompact={sidebarCompact}
           onClose={() => setCommandPaletteOpen(false)}
-          onSelectThread={(threadId) => void store.selectThread(threadId)}
-          onOpenPage={handleOpenPage}
+          onSelectThread={(threadId) => {
+            setViewMode("chat");
+            void store.selectThread(threadId);
+          }}
           onOpenCreateTopic={() => setCreateTopicOpen(true)}
           onChangeThemeMode={handleChangeThemeMode}
           onToggleSidebarCompact={() => setSidebarCompact((prev) => !prev)}
         />
 
-        {/* Spring Sheet Create Topic Dialog */}
         <CreateTopicDialog
           open={createTopicOpen}
           onClose={() => setCreateTopicOpen(false)}

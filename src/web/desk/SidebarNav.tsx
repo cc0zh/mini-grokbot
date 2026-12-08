@@ -5,9 +5,10 @@ import {
   Clock,
   Command,
   Cpu,
-  FileText,
   Folder,
   Inbox,
+  LayoutGrid,
+  MessageSquare,
   Monitor,
   Moon,
   PanelLeftClose,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useState } from "react";
-import type { DeskRuntimeInfo, DeskTopicView } from "../../contracts/index.js";
+import type { DeskRuntimeInfo, DeskTopicView, StandaloneSession } from "../../contracts/index.js";
 import { getWorkerStateDisplay } from "./meta.js";
 import type { ThemeMode } from "./theme.js";
 
@@ -31,22 +32,21 @@ const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string }> = [
 
 export function SidebarNav({
   topics,
+  standaloneSessions,
   runtime,
   activeThreadId,
-  activePageId,
   isSecretaryView,
-  isSplitPageOpen,
   compact,
   themeMode,
   openAttentionCount,
   activeScheduleCount,
   collapsedTopics,
   onSelectThread,
-  onOpenPage,
-  onCreatePage,
   onSelectTopic,
   onToggleTopicCollapse,
   onOpenCreateTopic,
+  onCreateStandaloneSession,
+  onOpenStageLoop,
   onOpenTopicSettings,
   onUnarchiveTopic,
   onOpenSchedules,
@@ -55,22 +55,21 @@ export function SidebarNav({
   onChangeThemeMode,
 }: {
   topics: DeskTopicView[];
+  standaloneSessions: StandaloneSession[];
   runtime: DeskRuntimeInfo | null;
   activeThreadId: string;
-  activePageId: string | null;
   isSecretaryView: boolean;
-  isSplitPageOpen: boolean;
   compact: boolean;
   themeMode: ThemeMode;
   openAttentionCount: number;
   activeScheduleCount: number;
   collapsedTopics: Record<string, boolean>;
   onSelectThread: (threadId: string) => void;
-  onOpenPage: (pageId: string) => void;
-  onCreatePage: (topicId: string, hasHub: boolean) => void;
   onSelectTopic: (topicId: string) => void;
   onToggleTopicCollapse: (topicId: string) => void;
   onOpenCreateTopic: () => void;
+  onCreateStandaloneSession: () => void;
+  onOpenStageLoop: (topicId: string) => void;
   onOpenTopicSettings: (topicId: string) => void;
   onUnarchiveTopic: (topicId: string) => void;
   onOpenSchedules: () => void;
@@ -81,7 +80,7 @@ export function SidebarNav({
   const [showArchived, setShowArchived] = useState(false);
   const activeTopics = topics.filter((topic) => !topic.archivedAt);
   const archivedTopics = topics.filter((topic) => Boolean(topic.archivedAt));
-  const widthClass = compact ? "w-[60px]" : isSplitPageOpen ? "w-[224px]" : "w-[248px]";
+  const widthClass = compact ? "w-[60px]" : "w-[248px]";
 
   return (
     <aside
@@ -214,11 +213,57 @@ export function SidebarNav({
         </button>
       </div>
 
-      {/* Topics Section Header */}
+      {/* Standalone Sessions + Projects Header */}
+      {!compact ? (
+        <div className="mt-3 px-2.5">
+          <div className="mb-1 flex items-center justify-between px-1.5">
+            <span className="text-[11px] font-semibold tracking-[0.03em] text-faint-foreground uppercase">
+              独立会话
+            </span>
+            <button
+              type="button"
+              data-testid="create-standalone-session-btn"
+              onClick={onCreateStandaloneSession}
+              className="apple-press inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-caption font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <Plus size={12} strokeWidth={2} />
+              <span>会话</span>
+            </button>
+          </div>
+          {standaloneSessions.length > 0 ? (
+            <div className="space-y-0.5">
+              {standaloneSessions.map((sess) => {
+                const active = activeThreadId === sess.id;
+                return (
+                  <button
+                    key={sess.id}
+                    type="button"
+                    data-testid={`nav-session-${sess.id}`}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => onSelectThread(sess.id)}
+                    className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
+                      active
+                        ? "surface-control font-medium text-foreground"
+                        : "text-foreground/85 hover:bg-sidebar-accent hover:text-foreground"
+                    }`}
+                  >
+                    <MessageSquare size={13} className="shrink-0 text-muted-foreground" />
+                    <span className="flex-1 truncate" dir="auto">
+                      {sess.name}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Projects Section Header */}
       {!compact ? (
         <div className="mt-4 mb-1 flex items-center justify-between px-4">
           <span className="text-[11px] font-semibold tracking-[0.03em] text-faint-foreground uppercase">
-            长期主题
+            项目列表
           </span>
           <button
             type="button"
@@ -235,8 +280,8 @@ export function SidebarNav({
           <button
             type="button"
             data-testid="create-topic-btn"
-            aria-label="新建长期主题"
-            title="新建长期主题"
+            aria-label="新建项目"
+            title="新建项目"
             onClick={onOpenCreateTopic}
             className="apple-press grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
@@ -294,9 +339,19 @@ export function SidebarNav({
                 </button>
                 <button
                   type="button"
+                  data-testid={`topic-stage-loop-${topic.id}`}
+                  aria-label={`查看项目 ${topic.title} 阶段闭环视图`}
+                  title="阶段闭环视图"
+                  onClick={() => onOpenStageLoop(topic.id)}
+                  className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-faint-foreground opacity-80 transition hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100"
+                >
+                  <LayoutGrid size={12} />
+                </button>
+                <button
+                  type="button"
                   data-testid={`topic-settings-${topic.id}`}
-                  aria-label={`管理主题 ${topic.title}`}
-                  title="管理主题 / 查看记忆"
+                  aria-label={`项目设置 ${topic.title}`}
+                  title="项目设置 / 本地目录与阶段"
                   onClick={() => onOpenTopicSettings(topic.id)}
                   className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-faint-foreground opacity-80 transition hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100"
                 >
@@ -327,78 +382,17 @@ export function SidebarNav({
                         <span className="flex-1 truncate" dir="auto">
                           {worker.name}
                         </span>
+                        {worker.taskMeta?.stage ? (
+                          <span className="shrink-0 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">
+                            {worker.taskMeta.stage}
+                          </span>
+                        ) : null}
                         <span className="shrink-0 text-[11px] text-faint-foreground">
                           {meta.label}
                         </span>
                       </button>
                     );
                   })}
-
-                  {(() => {
-                    const hubPage = topic.pages.find((page) => page.kind === "hub") ?? null;
-                    const subPages = topic.pages.filter((page) => page.kind !== "hub");
-                    const renderPageButton = (page: (typeof topic.pages)[number]) => {
-                      const isOpen = activePageId === page.id;
-                      return (
-                        <button
-                          key={page.id}
-                          type="button"
-                          data-testid={`nav-page-${page.id}`}
-                          data-page-kind={page.kind}
-                          onClick={() => onOpenPage(page.id)}
-                          className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
-                            isOpen
-                              ? "bg-sidebar-accent font-medium text-foreground"
-                              : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-                          }`}
-                        >
-                          <FileText
-                            size={13}
-                            strokeWidth={1.8}
-                            className={`shrink-0 ${
-                              page.kind === "hub" ? "text-primary" : "text-faint-foreground"
-                            }`}
-                          />
-                          <span className="flex-1 truncate" dir="auto">
-                            {page.title}
-                          </span>
-                          <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">
-                            {page.kind === "hub" ? "总览" : `v${page.version}`}
-                          </span>
-                        </button>
-                      );
-                    };
-                    return (
-                      <>
-                        {hubPage ? renderPageButton(hubPage) : null}
-                        {subPages.length > 0 ? (
-                          <div
-                            data-testid={`topic-subpage-tree-${topic.id}`}
-                            className="ml-2.5 space-y-0.5 border-l border-sidebar-border/80 pl-2"
-                          >
-                            {subPages.map(renderPageButton)}
-                          </div>
-                        ) : null}
-                      </>
-                    );
-                  })()}
-
-                  <button
-                    type="button"
-                    data-testid={`create-subpage-${topic.id}`}
-                    onClick={() =>
-                      onCreatePage(
-                        topic.id,
-                        topic.pages.some((p) => p.kind === "hub"),
-                      )
-                    }
-                    className="apple-press flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-start text-caption text-faint-foreground hover:bg-sidebar-accent/70 hover:text-foreground"
-                  >
-                    <Plus size={12} />
-                    <span>
-                      {topic.pages.some((p) => p.kind === "hub") ? "新建子活页" : "新建总览页"}
-                    </span>
-                  </button>
                 </div>
               ) : null}
             </div>

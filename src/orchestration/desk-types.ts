@@ -2,16 +2,13 @@ import type { DatabaseSync } from "node:sqlite";
 import type {
   Bot,
   DeskBlockedToolAttempt,
-  DeskPageSummary,
-  DeskSendMessageResponse,
   DeskSseEventName,
   DeskUpdateReason,
   Message,
-  PageChange,
-  PageWriteResult,
+  SessionKind,
+  TaskLifecycleMode,
+  TaskTodo,
   Topic,
-  TopicPage,
-  UserMessage,
   WorkerReceipt,
   WorkerSession,
 } from "../contracts/index.js";
@@ -31,17 +28,17 @@ export const DESK_SYSTEM_BOTS: readonly Bot[] = [
     color: "blue",
     roleSummary: "全局秘书：拆活、派发/叫停 Worker、读取结构化回执，绝不直接干活。",
     instructions:
-      "你是个人 AI 指挥台的唯一全局秘书。只能使用 dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics。严禁直接搜索、读网页或写 Page。",
+      "你是个人 AI 指挥台的唯一全局秘书。只能使用 dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics。严禁直接搜索或读网页。",
     allowedTools: [],
   },
   {
     id: DESK_WORKER_BOT_ID,
     name: "DeskWorker",
     color: "teal",
-    roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包产出或更新活 Page。",
+    roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包执行任务并回报结构化结论。",
     instructions:
-      "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并原地更新活 Page，绝不跨 Topic 访问。",
-    allowedTools: ["write_page", "write_memory"],
+      "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并产出结构化结论，绝不跨 Topic 访问。",
+    allowedTools: ["write_memory"],
   },
 ];
 
@@ -51,48 +48,21 @@ export function parsePositiveIntEnv(value: string | undefined): number | undefin
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-export interface PageRevisionItem {
-  annotationId: string;
-  blockId: string;
-  blockExcerpt: string;
-  body: string;
-}
-
-export interface PageRevisionContext {
-  pageId: string;
-  annotations: PageRevisionItem[];
-}
-
 export interface DeskSituationTopic {
   topicId: string;
   title: string;
-  memoryExcerpt: string;
   openAttentionCount: number;
   workers: Array<{
     workerSessionId: string;
     name: string;
     state: string;
-    pageId: string | null;
     latestReceiptOneLiner: string | null;
-  }>;
-  pages: Array<{
-    pageId: string;
-    kind: "hub" | "subpage";
-    title: string;
-    version: number;
   }>;
 }
 
 export interface DeskSituationSnapshot {
   openAttentionCount: number;
   topics: DeskSituationTopic[];
-}
-
-export interface TopicPageSkeleton {
-  pageId: string;
-  title: string;
-  version: number;
-  blockIds: string[];
 }
 
 export type DeskQueuedUpdateKind =
@@ -107,17 +77,12 @@ export type DeskQueuedUpdateKind =
 export interface DeskQueuedUpdate {
   kind: DeskQueuedUpdateKind;
   wakeSecretary: boolean;
+  targetSessionId?: string | null;
   topicId: string;
   topicTitle: string;
   workerSessionId: string | null;
   workerName: string | null;
   summary: string;
-  pageId: string | null;
-  pageTitle: string | null;
-  pageVersion: number | null;
-  pageBlockCount?: number | null;
-  changedBlockCount?: number | null;
-  verifiedArtifact?: boolean;
   blocker: string | null;
   needsUserInput?: string | null;
   decisionOptions?: readonly string[];
@@ -143,7 +108,11 @@ export interface SecretaryRunnerTools {
     task: string;
     requiresApproval?: boolean;
     workerSessionId?: string;
-    pageId?: string;
+    lifecycleMode?: TaskLifecycleMode;
+    stage?: string;
+    originSessionId?: string;
+    originMessageId?: string;
+    originText?: string;
     extraPayload?: Record<string, unknown>;
   }): DispatchWorkerResult;
   stopWorker(input: { workerSessionId: string }): unknown;
@@ -163,6 +132,8 @@ export interface SecretaryRunnerTools {
 export interface SecretaryTurnInput {
   runId: string;
   threadId: string;
+  sessionKind?: SessionKind;
+  handoffSummary?: string | null;
   inputText: string;
   history: readonly Message[];
   situation: DeskSituationSnapshot;
@@ -170,7 +141,6 @@ export interface SecretaryTurnInput {
   allowCallbackDispatch?: boolean;
   silentUpdates?: readonly DeskQueuedUpdate[];
   preferredTopicId?: string;
-  revisionContext?: PageRevisionContext & { workerSessionId: string };
   topics: TopicSummaryView[];
   signal: AbortSignal;
   onTextDelta?: (delta: string) => void;
@@ -196,11 +166,17 @@ export interface WorkerTurnInput {
   worker: WorkerSession;
   inputText: string;
   history: readonly Message[];
-  topicPageSkeletons: readonly TopicPageSkeleton[];
-  page: TopicPage | null;
-  revisionContext?: PageRevisionContext;
   signal: AbortSignal;
   isHumanTakeover: boolean;
+  recentCheckpoints?: ReadonlyArray<{
+    id: string;
+    stage: string | null;
+    kind: string;
+    intentSummary: string;
+    decisionNotes: string;
+    files: string[];
+    createdAt: string;
+  }>;
   onProgress?: (cause: "model" | "text" | "tool") => void;
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
@@ -211,8 +187,6 @@ export interface WorkerTurnInput {
   ):
     | { accepted: true }
     | { accepted: false; code: "inactive_run" | "memory_already_staged" | "memory_too_large" };
-  readPage(target?: { topicId?: string; pageId?: string }): unknown;
-  writePage(change: PageChange, target?: { topicId?: string; pageId?: string }): PageWriteResult;
   escalateToSecretary?(input: {
     reason: string;
     targetTopicHint?: string;
@@ -221,6 +195,14 @@ export interface WorkerTurnInput {
     accepted: boolean;
     attentionItemId?: string;
   };
+  updateTaskProgress?(input: {
+    stage?: string;
+    bounce?: boolean;
+    todos?: TaskTodo[];
+    lifecycleMode?: TaskLifecycleMode;
+  }): unknown;
+  onExecStart?(): void;
+  onExecEnd?(): void;
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
 }
 
@@ -228,8 +210,6 @@ export interface WorkerTurnOutput {
   replyText: string;
   receipt: WorkerReceipt;
   blockedToolAttempts: DeskBlockedToolAttempt[];
-  pageId: string | null;
-  blockCount?: number;
   decisionOptions?: string[];
 }
 
@@ -246,34 +226,6 @@ export interface DeskAgentRunner {
   }): string;
   runSecretaryTurn(input: SecretaryTurnInput): Promise<SecretaryTurnOutput>;
   runWorkerTurn(input: WorkerTurnInput): Promise<WorkerTurnOutput>;
-}
-
-export function summarizePage(page: TopicPage, workerName?: string): DeskPageSummary {
-  const firstLine =
-    page.blocks[0]?.text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean) ?? "";
-  const title =
-    page.title.trim() ||
-    firstLine.replace(/^#+\s*/, "").slice(0, 48) ||
-    (workerName ? `${workerName} · 活页` : "主题活页");
-  const preview = page.blocks
-    .map((block) => block.text.trim())
-    .filter(Boolean)
-    .join(" · ")
-    .slice(0, 140);
-  return {
-    id: page.id,
-    topicId: page.topicId,
-    threadId: page.threadId,
-    kind: page.kind,
-    title,
-    version: page.version,
-    updatedAt: page.updatedAt,
-    blockCount: page.blocks.length,
-    preview,
-  };
 }
 
 export interface DeskCallbackState {
@@ -293,17 +245,6 @@ export interface DeskRuntimeContext {
   readonly activeWorkers: Map<string, { controller: AbortController; watchdog?: RunWatchdog }>;
   readonly activeForeground: Set<string>;
   readonly activeSteerHandlers: Map<string, (text: string) => boolean>;
-  readonly pendingUserQueue: Map<
-    string,
-    Array<{ submissionId: string; text: string; topicId?: string; message: UserMessage }>
-  >;
-  readonly steeredReceipts: Map<
-    string,
-    Map<string, { text: string; response: DeskSendMessageResponse }>
-  >;
-  readonly pendingUpdates: Map<string, DeskQueuedUpdate>;
-  readonly takeoverBaselineMsgId: Map<string, string | null>;
-  readonly autoRetryCountByWorker: Map<string, number>;
   readonly callbackState: DeskCallbackState;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;
@@ -316,7 +257,6 @@ export interface DeskRuntimeContext {
       threadId?: string | null;
       workerSessionId?: string | null;
       attentionItemId?: string | null;
-      pageId?: string | null;
     },
   ): void;
   emitStreamEvent<Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]): void;
@@ -324,9 +264,5 @@ export interface DeskRuntimeContext {
   scheduleCallbackDrain(): void;
   preemptCallbackDrain(): void;
   runGuarded(label: string, fn: () => Promise<unknown>): void;
-  runWorkerInBackground(
-    workerSessionId: string,
-    task: string,
-    revisionContext?: PageRevisionContext,
-  ): Promise<void>;
+  runWorkerInBackground(workerSessionId: string, task: string): Promise<void>;
 }

@@ -1,54 +1,57 @@
 import type { z } from "zod";
 import type {
   createTopicBodySchema,
-  deskApplyPageChangeBodySchema,
   deskBlockedToolAttemptSchema,
-  deskCreatePageAnnotationBodySchema,
   deskCreateScheduleBodySchema,
-  deskCreateTopicPageBodySchema,
-  deskDeletePageResponseSchema,
+  deskCreateSessionBodySchema,
   deskDeleteScheduleResponseSchema,
-  deskExportPageMarkdownResponseSchema,
+  deskExplainFileResponseSchema,
+  deskHandoffSessionBodySchema,
+  deskListCheckpointsResponseSchema,
   deskListSchedulesResponseSchema,
-  deskPageDetailSchema,
-  deskPageSummarySchema,
   deskResolveAttentionBodySchema,
   deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
-  deskResolvePageSuggestionBodySchema,
-  deskRevertPageBlockBodySchema,
+  deskRewindCheckpointBodySchema,
+  deskRewindCheckpointResponseSchema,
   deskRunScheduleBodySchema,
   deskRunScheduleResponseSchema,
-  deskRuntimeInfoSchema,
   deskSendMessageBodySchema,
   deskSendMessageResponseSchema,
   deskSessionSnapshotSchema,
-  deskSetPageCheckStateBodySchema,
   deskSnapshotSchema,
   deskSseEvents,
-  deskSubmitPageAnnotationsBodySchema,
-  deskSubmitPageAnnotationsResponseSchema,
   deskTopicViewSchema,
-  deskUpdatePageMetaBodySchema,
   deskUpdateReasonSchema,
   deskUpdateScheduleBodySchema,
-  deskUserEditPageBlockBodySchema,
-  deskUserMutatePageBlocksBodySchema,
+  deskUpdateTaskMetaBodySchema,
   deskWorkerActionResponseSchema,
   deskWorkerSummarySchema,
+  deskWorkspaceFileResponseSchema,
+  deskWorkspaceOpenBodySchema,
+  deskWorkspaceOpenResponseSchema,
+  deskWorkspaceTreeResponseSchema,
   updateTopicBodySchema,
 } from "./http-schemas.js";
 
-export type DeskPageSummary = z.infer<typeof deskPageSummarySchema>;
 export type DeskWorkerSummary = z.infer<typeof deskWorkerSummarySchema>;
 export type DeskTopicView = z.infer<typeof deskTopicViewSchema>;
-export type DeskRuntimeInfo = z.infer<typeof deskRuntimeInfoSchema>;
+export type DeskRuntimeInfo = z.infer<typeof import("./http-schemas.js").deskRuntimeInfoSchema>;
 export type DeskSnapshot = z.infer<typeof deskSnapshotSchema>;
 export type DeskSessionSnapshot = z.infer<typeof deskSessionSnapshotSchema>;
 export type CreateTopicBody = z.infer<typeof createTopicBodySchema>;
 export type UpdateTopicBody = z.infer<typeof updateTopicBodySchema>;
-export type DeskDeletePageResponse = z.infer<typeof deskDeletePageResponseSchema>;
-export type DeskExportPageMarkdownResponse = z.infer<typeof deskExportPageMarkdownResponseSchema>;
+export type DeskCreateSessionBody = z.infer<typeof deskCreateSessionBodySchema>;
+export type DeskHandoffSessionBody = z.infer<typeof deskHandoffSessionBodySchema>;
+export type DeskWorkspaceTreeResponse = z.infer<typeof deskWorkspaceTreeResponseSchema>;
+export type DeskWorkspaceFileResponse = z.infer<typeof deskWorkspaceFileResponseSchema>;
+export type DeskWorkspaceOpenBody = z.infer<typeof deskWorkspaceOpenBodySchema>;
+export type DeskWorkspaceOpenResponse = z.infer<typeof deskWorkspaceOpenResponseSchema>;
+export type DeskListCheckpointsResponse = z.infer<typeof deskListCheckpointsResponseSchema>;
+export type DeskExplainFileResponse = z.infer<typeof deskExplainFileResponseSchema>;
+export type DeskRewindCheckpointBody = z.infer<typeof deskRewindCheckpointBodySchema>;
+export type DeskRewindCheckpointResponse = z.infer<typeof deskRewindCheckpointResponseSchema>;
+export type DeskUpdateTaskMetaBody = z.infer<typeof deskUpdateTaskMetaBodySchema>;
 export type DeskListSchedulesResponse = z.infer<typeof deskListSchedulesResponseSchema>;
 export type DeskCreateScheduleBody = z.infer<typeof deskCreateScheduleBodySchema>;
 export type DeskUpdateScheduleBody = z.infer<typeof deskUpdateScheduleBodySchema>;
@@ -62,20 +65,6 @@ export type DeskResolveAttentionDecision = z.infer<typeof deskResolveAttentionDe
 export type DeskResolveAttentionBody = z.infer<typeof deskResolveAttentionBodySchema>;
 export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
 export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
-export type DeskPageDetail = z.infer<typeof deskPageDetailSchema>;
-export type DeskSetPageCheckStateBody = z.infer<typeof deskSetPageCheckStateBodySchema>;
-export type DeskCreatePageAnnotationBody = z.infer<typeof deskCreatePageAnnotationBodySchema>;
-export type DeskSubmitPageAnnotationsBody = z.infer<typeof deskSubmitPageAnnotationsBodySchema>;
-export type DeskSubmitPageAnnotationsResponse = z.infer<
-  typeof deskSubmitPageAnnotationsResponseSchema
->;
-export type DeskApplyPageChangeBody = z.infer<typeof deskApplyPageChangeBodySchema>;
-export type DeskCreateTopicPageBody = z.infer<typeof deskCreateTopicPageBodySchema>;
-export type DeskUpdatePageMetaBody = z.infer<typeof deskUpdatePageMetaBodySchema>;
-export type DeskUserEditPageBlockBody = z.infer<typeof deskUserEditPageBlockBodySchema>;
-export type DeskUserMutatePageBlocksBody = z.infer<typeof deskUserMutatePageBlocksBodySchema>;
-export type DeskRevertPageBlockBody = z.infer<typeof deskRevertPageBlockBodySchema>;
-export type DeskResolvePageSuggestionBody = z.infer<typeof deskResolvePageSuggestionBodySchema>;
 export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
 export type DeskSseEvent = {

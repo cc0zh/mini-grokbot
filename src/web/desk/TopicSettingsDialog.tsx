@@ -3,6 +3,17 @@ import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import type { DeskTopicView } from "../../contracts/index.js";
 
+function parseStages(raw: string): string[] {
+  return [
+    ...new Set(
+      raw
+        .split(/[,，\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, 16);
+}
+
 function TopicSettingsForm({
   topic,
   onClose,
@@ -12,11 +23,19 @@ function TopicSettingsForm({
   onClose: () => void;
   onSave: (
     topicId: string,
-    patch: { title?: string; memoryDoc?: string; archived?: boolean },
+    patch: {
+      title?: string;
+      memoryDoc?: string;
+      workspacePath?: string | null;
+      stages?: string[];
+      archived?: boolean;
+    },
   ) => Promise<void>;
 }) {
   const [title, setTitle] = useState(topic.title);
   const [memoryDoc, setMemoryDoc] = useState(topic.memoryDoc);
+  const [workspacePath, setWorkspacePath] = useState(topic.workspacePath ?? "");
+  const [stagesText, setStagesText] = useState(topic.stages.join(", "));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -25,13 +44,18 @@ function TopicSettingsForm({
     if (!topic || saving) return;
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      setError("主题名称不能为空。");
+      setError("项目名称不能为空。");
       return;
     }
     setSaving(true);
     setError("");
     try {
-      await onSave(topic.id, { title: trimmedTitle, memoryDoc });
+      await onSave(topic.id, {
+        title: trimmedTitle,
+        memoryDoc,
+        workspacePath: workspacePath.trim() || null,
+        stages: parseStages(stagesText),
+      });
       onClose();
     } catch {
       setError("保存失败，请检查输入并重试。");
@@ -82,7 +106,7 @@ function TopicSettingsForm({
         className="apple-vibrancy-sheet w-full max-w-[29rem] rounded-2xl p-6"
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-title font-semibold tracking-[-0.015em] text-foreground">管理主题</h2>
+          <h2 className="text-title font-semibold tracking-[-0.015em] text-foreground">项目设置</h2>
           <button
             type="button"
             aria-label="关闭"
@@ -114,10 +138,46 @@ function TopicSettingsForm({
 
           <div>
             <label
+              htmlFor="topic-settings-workspace"
+              className="block text-caption font-medium text-muted-foreground"
+            >
+              绑定本地文件夹路径
+            </label>
+            <input
+              id="topic-settings-workspace"
+              data-testid="topic-settings-workspace-input"
+              type="text"
+              value={workspacePath}
+              onChange={(e) => setWorkspacePath(e.target.value)}
+              placeholder="例如：D:\\work\\interview"
+              className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 font-mono text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="topic-settings-stages"
+              className="block text-caption font-medium text-muted-foreground"
+            >
+              阶段闭环列配置（逗号分隔）
+            </label>
+            <input
+              id="topic-settings-stages"
+              data-testid="topic-settings-stages-input"
+              type="text"
+              value={stagesText}
+              onChange={(e) => setStagesText(e.target.value)}
+              placeholder="JD, 简历, 一面, 复盘, 终面, Offer"
+              className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+            />
+          </div>
+
+          <div>
+            <label
               htmlFor="topic-settings-memory"
               className="block text-caption font-medium text-muted-foreground"
             >
-              长期记忆（Topic Memory）
+              项目背景资料
             </label>
             <textarea
               id="topic-settings-memory"
@@ -177,7 +237,13 @@ export function TopicSettingsDialog({
   onClose: () => void;
   onSave: (
     topicId: string,
-    patch: { title?: string; memoryDoc?: string; archived?: boolean },
+    patch: {
+      title?: string;
+      memoryDoc?: string;
+      workspacePath?: string | null;
+      stages?: string[];
+      archived?: boolean;
+    },
   ) => Promise<void>;
 }) {
   return (

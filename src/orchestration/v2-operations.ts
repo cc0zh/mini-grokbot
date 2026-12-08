@@ -1,0 +1,171 @@
+import type {
+  Checkpoint,
+  DeskCreateSessionBody,
+  DeskUpdateTaskMetaBody,
+  FileExplainEntry,
+  SessionHandoffResult,
+  StageLoopView,
+  StandaloneSession,
+  TaskMeta,
+} from "../contracts/index.js";
+import {
+  explainProjectFile,
+  getCheckpointById,
+  listProjectCheckpoints,
+  rewindToCheckpoint,
+} from "../state/checkpoints.js";
+import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
+import { buildStageLoopView, getTaskMeta, updateTaskMeta } from "../state/task-meta.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
+
+export function createStandaloneSessionOp(
+  ctx: DeskRuntimeContext,
+  body: DeskCreateSessionBody,
+): { status: 201; data: StandaloneSession } | { status: 404; code: "topic_not_found" } {
+  const created = ctx.store.transaction(() => {
+    if (body.topicId) {
+      const topic = ctx.store.getTopic(body.topicId);
+      if (!topic) return null;
+    }
+    return createStandaloneSessionRow(ctx.db, {
+      ...(body.name ? { name: body.name } : {}),
+      topicId: body.topicId ?? null,
+    });
+  });
+  if (!created) return { status: 404, code: "topic_not_found" };
+  ctx.emitUpdate("message_committed", { threadId: created.id, topicId: created.topicId });
+  return { status: 201, data: created };
+}
+
+export function handoffSessionOp(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  reason?: string,
+):
+  | { status: 200; data: SessionHandoffResult }
+  | { status: 404; code: "thread_not_found" }
+  | { status: 409; code: "handoff_not_supported" } {
+  const kind = ctx.store.transaction(() => ctx.store.getThreadKind(threadId), "BEGIN");
+  if (!kind) return { status: 404, code: "thread_not_found" };
+  if (kind === "worker") return { status: 409, code: "handoff_not_supported" };
+  const rolled = rollSessionIfNeeded(ctx.db, ctx.store, threadId, {
+    thresholdTokens: resolveSessionRollThreshold(ctx.env),
+    force: true,
+    ...(reason ? { reason } : {}),
+  });
+  if (!rolled) return { status: 404, code: "thread_not_found" };
+  if (rolled.rolled) {
+    ctx.emitUpdate("session_handoff", { threadId: rolled.activeSessionId });
+  }
+  return { status: 200, data: rolled };
+}
+
+export function getStageLoopViewOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" } {
+  const view = ctx.store.transaction(() => buildStageLoopView(ctx.db, topicId), "BEGIN");
+  if (!view) return { status: 404, code: "topic_not_found" };
+  return { status: 200, data: view };
+}
+
+export function updateTaskMetaOp(
+  ctx: DeskRuntimeContext,
+  taskId: string,
+  body: DeskUpdateTaskMetaBody,
+): { status: 200; data: TaskMeta } | { status: 404; code: "task_not_found" } {
+  const updated = ctx.store.transaction(() => {
+    const worker = ctx.store.getWorkerSession(taskId);
+    if (!worker) return null;
+    const topic = ctx.store.getTopic(worker.topicId);
+    if (!topic) return null;
+    if (!getTaskMeta(ctx.db, taskId)) return null;
+    return updateTaskMeta(ctx.db, topic.stages, taskId, {
+      ...(body.stage !== undefined ? { stage: body.stage } : {}),
+      ...(body.bounce !== undefined ? { bounce: body.bounce } : {}),
+      ...(body.todos !== undefined ? { todos: body.todos } : {}),
+      ...(body.lifecycleMode !== undefined ? { lifecycleMode: body.lifecycleMode } : {}),
+    });
+  });
+  if (!updated) return { status: 404, code: "task_not_found" };
+  ctx.emitUpdate("worker_updated", { threadId: taskId, workerSessionId: taskId });
+  return { status: 200, data: updated };
+}
+
+export function listCheckpointsOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+): { status: 200; data: { checkpoints: Checkpoint[] } } | { status: 404; code: "topic_not_found" } {
+  const res = ctx.store.transaction(() => {
+    const topic = ctx.store.getTopic(topicId);
+    if (!topic) return null;
+    return { checkpoints: listProjectCheckpoints(ctx.db, topicId) };
+  }, "BEGIN");
+  if (!res) return { status: 404, code: "topic_not_found" };
+  return { status: 200, data: res };
+}
+
+export function explainFileOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+  relPath: string,
+):
+  | { status: 200; data: { path: string; history: FileExplainEntry[] } }
+  | { status: 400; code: "invalid_path" }
+  | { status: 403; code: "desk_meta_forbidden" }
+  | { status: 404; code: "topic_not_found" } {
+  const res = ctx.store.transaction<
+    | { kind: "topic_not_found" }
+    | { kind: "invalid_path" | "desk_meta_forbidden" }
+    | { kind: "ok"; path: string; history: FileExplainEntry[] }
+  >(() => {
+    const topic = ctx.store.getTopic(topicId);
+    if (!topic) return { kind: "topic_not_found" };
+    const explained = explainProjectFile(ctx.db, topicId, relPath);
+    if (!explained.ok) return { kind: explained.code };
+    return { kind: "ok", path: explained.path, history: explained.history };
+  }, "BEGIN");
+  if (res.kind === "ok") return { status: 200, data: { path: res.path, history: res.history } };
+  if (res.kind === "topic_not_found") return { status: 404, code: "topic_not_found" };
+  if (res.kind === "desk_meta_forbidden") return { status: 403, code: "desk_meta_forbidden" };
+  return { status: 400, code: "invalid_path" };
+}
+
+export function rewindCheckpointOp(
+  ctx: DeskRuntimeContext,
+  checkpointId: string,
+  note?: string,
+):
+  | {
+      status: 200;
+      data: {
+        rewoundTo: Checkpoint;
+        backupCheckpoint: Checkpoint;
+        rewindCheckpoint: Checkpoint;
+        restoredFiles: string[];
+      };
+    }
+  | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  const res = ctx.store.transaction(() => {
+    const cp = getCheckpointById(ctx.db, checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    return rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
+  });
+  if (!res.ok) return { status: 404, code: res.code };
+  ctx.emitUpdate("checkpoint_updated", {
+    topicId: res.rewoundTo.topicId,
+    ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
+  });
+  return {
+    status: 200,
+    data: {
+      rewoundTo: res.rewoundTo,
+      backupCheckpoint: res.backupCheckpoint,
+      rewindCheckpoint: res.rewindCheckpoint,
+      restoredFiles: res.restoredFiles,
+    },
+  };
+}

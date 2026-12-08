@@ -1,15 +1,29 @@
 import { randomUUID } from "node:crypto";
 import type { DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
-import { listPagesByTopic } from "../state/pages.js";
+import {
+  clearPendingUpdates,
+  deletePendingUpdate,
+  getAutoRetryCount,
+  hasPendingUpdate,
+  hasWakePendingUpdates,
+  listPendingUpdates,
+  setAutoRetryCount,
+  upsertPendingUpdate,
+} from "../state/runtime-state.js";
+import {
+  getThreadHandoffContext,
+  listMessagesSinceHandoffBoundary,
+  resolveLiveTargetSessionId,
+} from "../state/standalone-sessions.js";
+import { setTaskUndeliveredCompletion } from "../state/task-meta.js";
 import {
   DESK_SECRETARY_BOT_ID,
   type DeskQueuedUpdate,
   type DeskRuntimeContext,
   type DeskSituationSnapshot,
   type DeskToolActivityEvent,
-  type PageRevisionContext,
-  summarizePage,
 } from "./desk-types.js";
+import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 
 export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituationSnapshot {
   return ctx.store.transaction(() => {
@@ -19,28 +33,16 @@ export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituation
       openAttentionCount: openItems.length,
       topics: topics.map((topic) => {
         const workers = ctx.store.listWorkerSessions(topic.id);
-        const pages = listPagesByTopic(ctx.db, topic.id);
-        const pageByThread = new Map(pages.map((p) => [p.threadId, p]));
-        const workerNameByThread = new Map(workers.map((w) => [w.id, w.name]));
         return {
           topicId: topic.id,
           title: topic.title,
-          memoryExcerpt: topic.memoryDoc.replace(/\s+/g, " ").trim().slice(0, 240),
           openAttentionCount: openItems.filter((item) => item.topicId === topic.id).length,
           workers: workers.map((w) => ({
             workerSessionId: w.id,
             name: w.name,
             state: w.workerState,
-            pageId: pageByThread.get(w.id)?.id ?? w.lastReceipt?.page_id ?? null,
             latestReceiptOneLiner: w.lastReceipt?.summary ?? null,
           })),
-          pages: pages.map((p) => {
-            const summary = summarizePage(
-              p,
-              p.threadId ? workerNameByThread.get(p.threadId) : undefined,
-            );
-            return { pageId: p.id, kind: p.kind, title: summary.title, version: p.version };
-          }),
         };
       }),
     };
@@ -48,48 +50,81 @@ export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituation
 }
 
 export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<void> {
-  if (ctx.isClosed() || ctx.activeForeground.has("secretary")) return;
-  const hasWake = [...ctx.pendingUpdates.values()].some((u) => u.wakeSecretary);
-  if (!hasWake) return;
+  if (ctx.isClosed()) return;
+  const snapshot = ctx.store.transaction(() => {
+    if (!hasWakePendingUpdates(ctx.db)) return null;
+    return listPendingUpdates(ctx.db).map((item) => item.update);
+  }, "BEGIN");
+  if (!snapshot || snapshot.length === 0) return;
 
-  const batch = [...ctx.pendingUpdates.values()];
+  const resolvedSnapshot = ctx.store.transaction(
+    () =>
+      snapshot.map((u) => ({
+        update: u,
+        resolvedTarget: resolveLiveTargetSessionId(ctx.db, u.targetSessionId),
+      })),
+    "BEGIN",
+  );
+  const firstWake =
+    resolvedSnapshot.find((item) => item.update.wakeSecretary) ?? resolvedSnapshot[0];
+  if (!firstWake) return;
+  const targetThreadId = firstWake.resolvedTarget;
+  const targetRole: "secretary" | "standalone" =
+    targetThreadId === "secretary" ? "secretary" : "standalone";
+  if (ctx.activeForeground.has(targetThreadId)) return;
+
+  const batch = resolvedSnapshot
+    .filter((item) => item.resolvedTarget === targetThreadId)
+    .map((item) => item.update);
+  const deferred = resolvedSnapshot
+    .filter((item) => item.resolvedTarget !== targetThreadId)
+    .map((item) => item.update);
+  if (batch.length === 0) return;
   const allowCallbackDispatch = batch.some(
     (u) => u.kind === "worker_error" && (u.retryBudget ?? 0) > 0,
   );
   const envelope = ctx.runner.formatDeskUpdates(batch);
   const setup = ctx.store.transaction(() => {
-    if (ctx.isClosed() || ctx.activeForeground.has("secretary")) return null;
-    if (ctx.store.getActiveRunId("secretary")) return null;
-    ctx.store.ensureSecretarySession();
+    if (ctx.isClosed() || ctx.activeForeground.has(targetThreadId)) return null;
+    if (ctx.store.getActiveRunId(targetThreadId)) return null;
+    if (targetThreadId === "secretary") ctx.store.ensureSecretarySession();
     ctx.ensureSystemBots();
-    ctx.pendingUpdates.clear();
+    clearPendingUpdates(ctx.db);
+    for (const item of deferred) {
+      const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
+      upsertPendingUpdate(ctx.db, key, item);
+    }
     return ctx.store.startDeskRun({
-      threadId: "secretary",
+      threadId: targetThreadId,
       botId: DESK_SECRETARY_BOT_ID,
       submissionId: `cb-${randomUUID()}`,
       userText: envelope,
     });
   });
   if (!setup) {
-    for (const item of batch) {
-      const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
-      if (!ctx.pendingUpdates.has(key)) ctx.pendingUpdates.set(key, item);
-    }
+    ctx.store.transaction(() => {
+      for (const item of batch) {
+        const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
+        if (!hasPendingUpdate(ctx.db, key)) upsertPendingUpdate(ctx.db, key, item);
+      }
+    });
     return;
   }
 
   const cbController = new AbortController();
   ctx.callbackState.activeController = cbController;
   ctx.callbackState.activeBatch = batch;
-  ctx.emitUpdate("message_committed", { threadId: "secretary" });
+  ctx.emitUpdate("message_committed", { threadId: targetThreadId });
   ctx.emitStreamEvent("desk.run_started", {
-    threadId: "secretary",
+    threadId: targetThreadId,
     runId: setup.runId,
-    role: "secretary",
+    role: targetRole,
     topicId: batch[0]?.topicId ?? null,
   });
   try {
     const out = await executeSecretaryRunOp(ctx, {
+      threadId: targetThreadId,
+      sessionKind: targetRole,
       runId: setup.runId,
       inputMessage: setup.inputMessage,
       inputText: envelope,
@@ -98,24 +133,31 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
       signal: cbController.signal,
       onTextDelta: (delta) =>
         ctx.emitStreamEvent("desk.text_delta", {
-          threadId: "secretary",
+          threadId: targetThreadId,
           runId: setup.runId,
-          role: "secretary",
+          role: targetRole,
           delta,
         }),
       onToolActivity: (evt) =>
         ctx.emitStreamEvent("desk.tool_activity", {
-          threadId: "secretary",
+          threadId: targetThreadId,
           runId: setup.runId,
-          role: "secretary",
+          role: targetRole,
           topicId: batch[0]?.topicId ?? null,
           ...evt,
         }),
     });
+    ctx.store.transaction(() => {
+      for (const item of batch) {
+        if (item.workerSessionId) {
+          setTaskUndeliveredCompletion(ctx.db, item.workerSessionId, false);
+        }
+      }
+    });
     ctx.emitStreamEvent("desk.run_finished", {
-      threadId: "secretary",
+      threadId: targetThreadId,
       runId: setup.runId,
-      role: "secretary",
+      role: targetRole,
       topicId: out.workerSession?.topicId ?? batch[0]?.topicId ?? null,
       status: cbController.signal.aborted ? "interrupted" : "completed",
       blockedToolAttempts: out.blockedToolAttempts,
@@ -123,12 +165,12 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
   } catch {
     const reason = cbController.signal.aborted ? "interrupted" : "internal_error";
     ctx.store.transaction(() => {
-      ctx.store.failDeskRun("secretary", setup.runId, reason);
+      ctx.store.failDeskRun(targetThreadId, setup.runId, reason);
     });
     ctx.emitStreamEvent("desk.run_finished", {
-      threadId: "secretary",
+      threadId: targetThreadId,
       runId: setup.runId,
-      role: "secretary",
+      role: targetRole,
       topicId: batch[0]?.topicId ?? null,
       status: reason === "interrupted" ? "interrupted" : "error",
       blockedToolAttempts: [],
@@ -144,42 +186,52 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
 export async function executeSecretaryRunOp(
   ctx: DeskRuntimeContext,
   input: {
+    threadId?: string;
+    sessionKind?: "secretary" | "standalone";
     runId: string;
     inputMessage: UserMessage;
     inputText: string;
     isCallbackTurn?: boolean;
     allowCallbackDispatch?: boolean;
     preferredTopicId?: string;
-    revisionContext?: PageRevisionContext & { workerSessionId: string };
     signal?: AbortSignal;
     onTextDelta?: (delta: string) => void;
     onToolActivity?: (evt: DeskToolActivityEvent) => void;
     setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
   },
 ): Promise<DeskSendMessageResponse> {
-  const threadId = "secretary";
+  const threadId = input.threadId ?? "secretary";
+  const sessionKind = input.sessionKind ?? "secretary";
   const localController = new AbortController();
   const signal = input.signal ?? localController.signal;
 
   try {
     const topics = ctx.desk.listTopics();
-    const history = ctx.store
-      .transaction(() => ctx.store.listMessages(threadId), "BEGIN")
-      .filter((msg) => msg.id !== input.inputMessage.id);
+    const { history, handoffSummary } = ctx.store.transaction(() => {
+      const msgs = listMessagesSinceHandoffBoundary(ctx.db, threadId).filter(
+        (msg) => msg.id !== input.inputMessage.id,
+      );
+      const handoff = getThreadHandoffContext(ctx.db, threadId);
+      return { history: msgs, handoffSummary: handoff.handoffSummary };
+    }, "BEGIN");
     const situation = buildSituationSnapshotOp(ctx);
     const silentUpdates: DeskQueuedUpdate[] = [];
-    if (!input.isCallbackTurn) {
-      for (const [key, item] of ctx.pendingUpdates.entries()) {
-        if (!item.wakeSecretary) {
-          silentUpdates.push(item);
-          ctx.pendingUpdates.delete(key);
+    if (!input.isCallbackTurn && threadId === "secretary") {
+      ctx.store.transaction(() => {
+        for (const { dedupKey, update } of listPendingUpdates(ctx.db)) {
+          if (!update.wakeSecretary) {
+            silentUpdates.push(update);
+            deletePendingUpdate(ctx.db, dedupKey);
+          }
         }
-      }
+      });
     }
 
     const turnOut = await ctx.runner.runSecretaryTurn({
       runId: input.runId,
       threadId,
+      sessionKind,
+      handoffSummary,
       inputText: input.inputText,
       history,
       situation,
@@ -187,7 +239,6 @@ export async function executeSecretaryRunOp(
       ...(input.allowCallbackDispatch ? { allowCallbackDispatch: true } : {}),
       ...(silentUpdates.length > 0 ? { silentUpdates } : {}),
       ...(input.preferredTopicId ? { preferredTopicId: input.preferredTopicId } : {}),
-      ...(input.revisionContext ? { revisionContext: input.revisionContext } : {}),
       topics,
       signal,
       ...(input.onTextDelta ? { onTextDelta: input.onTextDelta } : {}),
@@ -202,7 +253,11 @@ export async function executeSecretaryRunOp(
             task: args.task,
             requiresApproval: args.requiresApproval ?? false,
             ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
-            ...(args.pageId ? { pageId: args.pageId } : {}),
+            ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
+            ...(args.stage ? { stage: args.stage } : {}),
+            originSessionId: args.originSessionId ?? threadId,
+            originMessageId: args.originMessageId ?? input.inputMessage.id,
+            originText: args.originText ?? input.inputText,
             ...(args.extraPayload ? { extraPayload: args.extraPayload } : {}),
             requestedBy: "secretary",
           }),
@@ -285,12 +340,17 @@ export async function executeSecretaryRunOp(
       workerSession &&
       workerSession.workerState === "running"
     ) {
-      const prevRetries = ctx.autoRetryCountByWorker.get(workerSession.id) ?? 0;
-      ctx.autoRetryCountByWorker.set(workerSession.id, prevRetries + 1);
-      clearedSupersededCards =
-        ctx.store.transaction(() =>
-          ctx.store.resolveOpenAttentionForWorker(workerSession.id, "STALLED_OR_ERROR", "resolved"),
-        ) > 0;
+      clearedSupersededCards = ctx.store.transaction(() => {
+        const prevRetries = getAutoRetryCount(ctx.db, workerSession.id);
+        setAutoRetryCount(ctx.db, workerSession.id, prevRetries + 1);
+        return (
+          ctx.store.resolveOpenAttentionForWorker(
+            workerSession.id,
+            "STALLED_OR_ERROR",
+            "resolved",
+          ) > 0
+        );
+      });
     }
 
     const assistantMessage = ctx.store.transaction(() =>
@@ -309,23 +369,25 @@ export async function executeSecretaryRunOp(
         topicId: turnOut.dispatchedTopicId ?? attentionItem?.topicId ?? null,
         workerSessionId: turnOut.workerSessionId ?? null,
         attentionItemId: attentionItem?.id ?? null,
-        pageId: input.revisionContext?.pageId ?? null,
       },
     );
 
     if (workerSession && workerSession.workerState === "running") {
-      const bgRevision = input.revisionContext
-        ? {
-            pageId: input.revisionContext.pageId,
-            annotations: input.revisionContext.annotations,
-          }
-        : undefined;
       const workerTaskPrompt = turnOut.dispatchedPrompt ?? input.inputText;
       setImmediate(() =>
         ctx.runGuarded("worker_background_dispatch", () =>
-          ctx.runWorkerInBackground(workerSession.id, workerTaskPrompt, bgRevision),
+          ctx.runWorkerInBackground(workerSession.id, workerTaskPrompt),
         ),
       );
+    }
+
+    if (!input.isCallbackTurn) {
+      const rolled = rollSessionIfNeeded(ctx.db, ctx.store, threadId, {
+        thresholdTokens: resolveSessionRollThreshold(ctx.env),
+      });
+      if (rolled?.rolled) {
+        ctx.emitUpdate("session_handoff", { threadId: rolled.activeSessionId });
+      }
     }
 
     return {

@@ -1,16 +1,5 @@
 import { Command } from "cmdk";
-import {
-  Bell,
-  FileText,
-  Folder,
-  Inbox,
-  Monitor,
-  Moon,
-  PanelLeft,
-  Plus,
-  Search,
-  Sun,
-} from "lucide-react";
+import { Bell, Folder, Inbox, Monitor, Moon, PanelLeft, Plus, Search, Sun } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import type { AttentionItem, DeskTopicView } from "../../contracts/index.js";
 import { ATTENTION_TITLE, getWorkerStateDisplay } from "./meta.js";
@@ -24,7 +13,6 @@ export function CommandPalette({
   sidebarCompact,
   onClose,
   onSelectThread,
-  onOpenPage,
   onOpenCreateTopic,
   onChangeThemeMode,
   onToggleSidebarCompact,
@@ -36,7 +24,6 @@ export function CommandPalette({
   sidebarCompact: boolean;
   onClose: () => void;
   onSelectThread: (threadId: string) => void;
-  onOpenPage: (pageId: string) => void;
   onOpenCreateTopic: () => void;
   onChangeThemeMode: (mode: ThemeMode) => void;
   onToggleSidebarCompact: () => void;
@@ -80,7 +67,7 @@ export function CommandPalette({
                 <Command.Input
                   data-testid="command-palette-input"
                   autoFocus
-                  placeholder="搜索主题、活页或工作台命令…"
+                  placeholder="搜索主题或工作台命令…"
                   className="flex-1 bg-transparent text-body text-foreground placeholder:text-faint-foreground focus:outline-none"
                 />
                 <kbd className="rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-faint-foreground">
@@ -90,7 +77,7 @@ export function CommandPalette({
 
               <Command.List className="apple-scroll overflow-y-auto">
                 <Command.Empty className="px-4 py-8 text-center text-caption text-faint-foreground">
-                  没有找到匹配的命令或活页
+                  没有找到匹配的命令或主题
                 </Command.Empty>
 
                 <Command.Group heading="导航">
@@ -131,30 +118,6 @@ export function CommandPalette({
                   )}
                 </Command.Group>
 
-                {topics.some((t) => t.pages.length > 0) ? (
-                  <Command.Group heading="活页">
-                    {topics.flatMap((topic) =>
-                      topic.pages.map((page) => (
-                        <Command.Item
-                          key={page.id}
-                          data-testid={`palette-item-page-${page.id}`}
-                          value={`${topic.title} ${page.title} page 活页 v${page.version}`}
-                          onSelect={() => runAndClose(() => onOpenPage(page.id))}
-                          className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-body-sm text-foreground outline-none data-[selected=true]:bg-primary data-[selected=true]:text-primary-foreground"
-                        >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <FileText size={15} className="shrink-0 opacity-85" />
-                            <span className="truncate font-medium">{page.title}</span>
-                          </span>
-                          <span className="tabular-nums shrink-0 text-[11px] opacity-70">
-                            {topic.title} · v{page.version}
-                          </span>
-                        </Command.Item>
-                      )),
-                    )}
-                  </Command.Group>
-                ) : null}
-
                 {attentionItems.length > 0 ? (
                   <Command.Group heading="注意力">
                     {attentionItems.map((item) => {
@@ -167,8 +130,7 @@ export function CommandPalette({
                           value={`${ATTENTION_TITLE[item.type]} ${topicTitle} attention`}
                           onSelect={() =>
                             runAndClose(() => {
-                              if (item.pageId) onOpenPage(item.pageId);
-                              else if (item.workerSessionId) onSelectThread(item.workerSessionId);
+                              if (item.workerSessionId) onSelectThread(item.workerSessionId);
                               else onSelectThread("secretary");
                             })
                           }

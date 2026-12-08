@@ -1,7 +1,7 @@
 import type {
   AttentionItem,
   CapabilityPackId,
-  PageAnnotation,
+  SessionKind,
   WorkerState,
 } from "../../contracts/index.js";
 
@@ -69,7 +69,8 @@ export function getWorkerStateDisplay(worker: {
 export const CAPABILITY_LABELS: Record<CapabilityPackId, string> = {
   topic_memory: "主题资料 / 记忆",
   web_search_fetch: "联网搜索 / 读网页",
-  topic_page_rw: "主题活 Page 读写",
+  project_fs: "项目文件夹读写",
+  project_exec: "项目内运行脚本",
 };
 
 export const ATTENTION_TITLE: Record<AttentionItem["type"], string> = {
@@ -77,24 +78,6 @@ export const ATTENTION_TITLE: Record<AttentionItem["type"], string> = {
   NEED_DECISION: "待拍板审批",
   READY_FOR_REVIEW: "待验收成品",
   STALLED_OR_ERROR: "异常停滞",
-};
-
-export const ANNOTATION_STATUS_META: Record<
-  PageAnnotation["status"],
-  { label: string; badgeClass: string }
-> = {
-  open: {
-    label: "待修订",
-    badgeClass: "border-warning/40 bg-warning/10 text-warning",
-  },
-  submitted: {
-    label: "已交秘书",
-    badgeClass: "border-status-working/40 bg-status-working/10 text-status-working",
-  },
-  resolved: {
-    label: "已修订",
-    badgeClass: "border-success/40 bg-success/10 text-success",
-  },
 };
 
 export const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
@@ -123,7 +106,7 @@ export interface LiveToolStep {
 
 export interface LiveThreadStream {
   runId: string;
-  role: "secretary" | "worker";
+  role: SessionKind;
   topicId: string | null;
   text: string;
   activities: LiveToolStep[];

@@ -94,7 +94,7 @@ export default async function verifyWebFallback() {
     assert.equal(res.ok, false);
     assert.equal(res.code, "web_search_failed");
     assert.equal(res.fallbackHint?.includes("<topic-memory>"), true);
-    assert.equal(res.fallbackHint?.includes("write_page"), true);
+    assert.equal(res.fallbackHint?.includes("write_memory"), true);
   }
 
   // Case D: webFetch retries once on transient failure, and returns fallbackHint when exhausted

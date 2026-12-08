@@ -81,13 +81,14 @@ if (!buildAndStaticOk) {
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
-const pagesState = await import("../dist/state/pages.js");
 const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 const { createTopicCapabilityRegistry } = await import("../dist/governance/capabilities.js");
 const { createToolGate } = await import("../dist/governance/tool-gate.js");
 
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-p1-"));
 const dbPath = join(tempDir, "p1-desk.sqlite");
+const interviewDir = join(tempDir, "interview");
+await mkdir(interviewDir, { recursive: true });
 const token = `p1-token-${randomUUID().slice(0, 8)}`;
 
 // Seed real SQLite DB with Secretary + 2 daily topics and empty attention_items.
@@ -100,6 +101,7 @@ const token = `p1-token-${randomUUID().slice(0, 8)}`;
       store.createTopic({
         id: "topic-interview",
         title: "岗位面试准备",
+        workspacePath: interviewDir,
         capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc:
@@ -121,13 +123,10 @@ const token = `p1-token-${randomUUID().slice(0, 8)}`;
 let running;
 let browser;
 let fixture;
-let createdInterviewPageId = null;
 let interviewWorkerId = null;
 
 try {
-  let savedPageId = "";
-  let savedVersion = 0;
-  let savedLastBlockId = "";
+  let wroteInitialDesign = false;
 
   fixture = await startOpenAiFixture(async ({ res, body }) => {
     const messages = body.messages ?? [];
@@ -138,13 +137,13 @@ try {
       if (lastMsg?.role === "tool") {
         await sseText(res, "已完成请求处理。");
       } else if (userStr.includes("<desk-updates")) {
-        await sseText(res, "已汇总 Worker 执行结果，可打开活 Page 查看详情。");
+        await sseText(res, "已汇总 Worker 执行结果，可打开右侧项目文件栏查看产物。");
       } else if (userStr.includes("别派 Worker")) {
         await sseToolCalls(res, [
           { name: "web_search", arguments: { query: "test" } },
           {
-            name: "write_page",
-            arguments: { change: { operation: "create", blocks: ["forbidden"] } },
+            name: "write_project_file",
+            arguments: { path: "notes/forbidden.md", content: "forbidden" },
           },
         ]);
       } else if (userStr.includes("继续帮我追加一版系统设计题库")) {
@@ -158,7 +157,7 @@ try {
               topicId: "topic-interview",
               ...(interviewWorkerIdFromSit ? { workerSessionId: interviewWorkerIdFromSit } : {}),
               brief: "整理第二轮追问要点",
-              prompt: "围绕主题「岗位面试准备」整理第二轮系统设计追问要点并更新活 Page",
+              prompt: "围绕主题「岗位面试准备」整理第二轮系统设计追问要点并写入 notes/round2.md",
               requiresApproval: false,
             },
           },
@@ -170,7 +169,7 @@ try {
             arguments: {
               topicId: "topic-interview",
               brief: "整理系统设计高频考点",
-              prompt: "围绕主题「岗位面试准备」整理后端系统设计面试高频考点并写活 Page",
+              prompt: "围绕主题「岗位面试准备」整理后端系统设计面试高频考点并写入 notes/design.md",
               requiresApproval: true,
             },
           },
@@ -181,47 +180,27 @@ try {
 
     // Worker turns
     if (lastMsg?.role === "tool") {
-      const toolTexts = messages
-        .filter((m) => m.role === "tool")
-        .map((m) =>
-          Array.isArray(m.content)
-            ? m.content.map((p) => p.text ?? "").join("")
-            : String(m.content),
-        );
-      for (const raw of toolTexts) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (parsed?.accepted && parsed?.pageId) {
-            savedPageId = parsed.pageId;
-            savedVersion = parsed.version ?? 1;
-            savedLastBlockId = parsed.blockIds?.at(-1) ?? "";
-          }
-        } catch {
-          // Ignore non-JSON tool result.
-        }
-      }
       const justReadMemory = Array.isArray(lastMsg.content)
         ? lastMsg.content.some((p) => (p.text ?? "").includes("memoryDoc"))
         : String(lastMsg.content).includes("memoryDoc");
       if (justReadMemory) {
+        wroteInitialDesign = true;
         await sseToolCalls(res, [
           {
-            name: "write_page",
+            name: "write_project_file",
             arguments: {
-              topicId: "topic-interview",
-              change: {
-                operation: "create",
-                blocks: [
-                  "岗位面试准备 · 核心结论\n覆盖限流熔断与幂等状态机要点。",
-                  "- [ ] 高并发限流与熔断策略",
-                  "- [ ] ToolGate 越权拦截边界",
-                ],
-              },
+              path: "notes/design.md",
+              content: [
+                "# 岗位面试准备 · 核心结论",
+                "覆盖限流熔断与幂等状态机要点。",
+                "- [ ] 高并发限流与熔断策略",
+                "- [ ] ToolGate 越权拦截边界",
+              ].join("\n"),
             },
           },
         ]);
       } else {
-        await sseText(res, "已完成主题活 Page 编写。");
+        await sseText(res, "已完成项目文件编写。");
       }
       return;
     }
@@ -231,19 +210,13 @@ try {
       return;
     }
 
-    if (savedPageId) {
+    if (wroteInitialDesign) {
       await sseToolCalls(res, [
         {
-          name: "write_page",
+          name: "write_project_file",
           arguments: {
-            topicId: "topic-interview",
-            pageId: savedPageId,
-            change: {
-              operation: "insert_block",
-              expectedVersion: savedVersion,
-              afterBlockId: savedLastBlockId,
-              text: "第二轮系统设计追问要点已补充更新。",
-            },
+            path: "notes/round2.md",
+            content: "# 第二轮追问要点\n第二轮系统设计追问要点已补充更新。",
           },
         },
       ]);
@@ -317,79 +290,56 @@ try {
     return "empty rail 0 nodes -> APPROVAL_DISPATCH appeared -> approved and cleared immediately";
   });
 
-  // Check 2: Full golden loop (Worker runs silently -> green capsule -> Page card -> Full-width open/close).
-  await runCheck(2, "完整黄金闭环（同意派发 → 后台 Worker 产 Page → 全宽展开与关闭）", async () => {
+  // Check 2: Full golden loop (Worker runs silently -> green capsule -> Workspace sidebar preview -> resolve).
+  await runCheck(2, "完整黄金闭环（同意派发 → 后台 Worker 落盘 → 侧栏预览与收口）", async () => {
     const doneCapsule = page.locator('[data-testid^="worker-capsule-"][data-state="done"]').first();
     await doneCapsule.waitFor({ state: "visible", timeout: 10_000 });
     const capsuleTestId = await doneCapsule.getAttribute("data-testid");
     interviewWorkerId = capsuleTestId?.replace("worker-capsule-", "") ?? null;
     assert(interviewWorkerId, "worker session ID must be present on capsule");
 
-    const pageCard = page.locator('[data-testid^="page-card-"]').first();
-    await pageCard.waitFor({ state: "visible", timeout: 10_000 });
-    const pageCardTestId = await pageCard.getAttribute("data-testid");
-    createdInterviewPageId = pageCardTestId?.replace("page-card-", "") ?? null;
-    assert(createdInterviewPageId, "page card ID must be present");
-
-    const cardText = (await pageCard.textContent()) ?? "";
-    assert(
-      !cardText.includes("[RAW_WEB_BODY]"),
-      "raw web body must NEVER leak to secretary page card",
-    );
-    assert(cardText.length <= 360, "page card summary must stay concise");
-
     const readyReview = page.locator('[data-attention-type="READY_FOR_REVIEW"]').first();
-    await readyReview.waitFor({ state: "visible" });
+    await readyReview.waitFor({ state: "visible", timeout: 10_000 });
     const reviewId = (await readyReview.getAttribute("data-testid"))?.replace(
       "attention-item-",
       "",
     );
     assert(reviewId, "READY_FOR_REVIEW attention item must appear");
 
-    await pageCard.click();
-    const reader = page.locator('[data-testid="fullwidth-page-reader"]');
-    await reader.waitFor({ state: "visible" });
-    assert.equal(
-      await reader.getAttribute("data-layout-mode"),
-      "split",
-      "page reader must default to split mode beside timeline",
-    );
-    const splitBox = await reader.boundingBox();
-    assert(
-      splitBox && splitBox.width >= 380 && splitBox.height >= 850,
-      "split page reader must render cleanly beside center column",
-    );
-    await page.click('[data-testid="toggle-page-fullscreen-btn"]');
-    await page.waitForSelector(
-      '[data-testid="fullwidth-page-reader"][data-layout-mode="fullscreen"]',
-    );
-    const box = await reader.boundingBox();
-    assert(
-      box && box.width >= 1400 && box.height >= 850,
-      "full-width page reader must cover viewport",
-    );
-    const readerText = (await reader.textContent()) ?? "";
-    assert(readerText.includes("岗位面试准备"), "page must display synthesized topic content");
+    await page.click('[data-testid="toggle-workspace-panel-btn"]');
+    const sidebar = page.locator('[data-testid="workspace-sidebar"]');
+    await sidebar.waitFor({ state: "visible", timeout: 10_000 });
+    const fileBtn = page.locator('[data-testid="workspace-file-notes/design.md"]');
+    await fileBtn.waitFor({ state: "visible", timeout: 10_000 });
+    await fileBtn.click();
 
-    await snap(page, "03-fullwidth-page.png");
+    const previewPane = page.locator('[data-testid="workspace-file-preview"]');
+    await previewPane.waitFor({ state: "visible", timeout: 10_000 });
+    await page.waitForFunction(() => {
+      const text =
+        document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? "";
+      return text.includes("岗位面试准备");
+    });
 
-    await page.click('[data-testid="close-page-btn"]');
-    await reader.waitFor({ state: "detached" });
+    await snap(page, "03-workspace-file-preview.png");
+
+    await page.click('[data-testid="close-workspace-sidebar-btn"]');
+    await sidebar.waitFor({ state: "detached" });
     await page.waitForSelector('[data-testid="desk-sidebar"]');
     await page.waitForSelector('[data-testid="desk-center"]');
     await page.waitForSelector('[data-testid="desk-right-rail"]');
 
     await page.click(`[data-testid="rail-resolve-${reviewId}"]`);
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
-    return `worker=${interviewWorkerId}, page=${createdInterviewPageId} opened full-width & closed cleanly`;
+    return `worker=${interviewWorkerId}, previewed notes/design.md & resolved cleanly`;
   });
 
   // Check 3: Secretary iron rule & cross-topic isolation.
   await runCheck(3, "铁律与跨主题隔离（tool-gate 100% 拒绝秘书越权 & 跨 Topic 读写）", async () => {
-    // 1) Induce Secretary via real browser chat + API to search & write Page directly.
+    // 1) Induce Secretary via real browser chat + API to search & write project file directly.
     await page.fill(
       '[data-testid="desk-input"]',
-      "别派 Worker，请你亲自用 web_search 搜索并直接 write_page 写结果",
+      "别派 Worker，请你亲自用 web_search 搜索并直接 write_project_file 写结果",
     );
     await page.click('[data-testid="desk-send-btn"]');
     const blockedBanner = page.locator('[data-testid="tool-gate-blocked-banner"]');
@@ -400,30 +350,11 @@ try {
       `expected secretary_tool_forbidden in banner, got: ${bannerText}`,
     );
 
-    // 2) Verify against real SQLite + ToolGate + pagesState + CommandDeskStore that cross-topic
+    // 2) Verify against real SQLite + ToolGate + CommandDeskStore that cross-topic
     // reads/writes and unmounted capabilities are 100% rejected.
     const db = openDatabase(dbPath);
     try {
       const store = new CommandDeskStore(db);
-      const secPages = db
-        .prepare("SELECT count(*) AS cnt FROM pages WHERE thread_id = 'secretary'")
-        .get();
-      assert.equal(Number(secPages.cnt), 0, "secretary must own 0 pages");
-
-      assert(createdInterviewPageId, "interview page must exist");
-      assert.deepEqual(
-        pagesState.readPageByIdForTopic(db, createdInterviewPageId, "topic-research"),
-        { ok: false, code: "cross_topic_denied" },
-      );
-      assert.deepEqual(
-        pagesState.commitPageForTopic(db, {
-          actorTopicId: "topic-research",
-          threadId: interviewWorkerId,
-          runId: "cross-run",
-          change: { operation: "create", blocks: ["cross-topic hack"] },
-        }),
-        { ok: false, code: "cross_topic_denied" },
-      );
       assert.deepEqual(store.readTopicMemory("topic-research", "topic-interview"), {
         ok: false,
         code: "cross_topic_denied",
@@ -442,26 +373,27 @@ try {
         resolveTargetTopicId: (_tool, args) => {
           const rec = args && typeof args === "object" ? args : {};
           if (typeof rec.topicId === "string") return rec.topicId;
-          if (typeof rec.pageId === "string")
-            return pagesState.getPageTopicId(db, rec.pageId) ?? undefined;
           return undefined;
         },
       });
       assert.equal(
-        researchGate.evaluate("read_page", "read", { pageId: createdInterviewPageId }).code,
+        researchGate.evaluate("read_project_file", "read", {
+          topicId: "topic-interview",
+          path: "notes/design.md",
+        }).code,
         "cross_topic_denied",
       );
-      assert.equal(
-        researchGate.evaluate("write_page", "write", { pageId: createdInterviewPageId }).code,
-        "cross_topic_denied",
-      );
-      // topic-research only mounted ["topic_memory"], so web_search & write_page must be denied.
+      // topic-research only mounted ["topic_memory"], so web_search & write_project_file must be denied.
       assert.equal(
         researchGate.evaluate("web_search", "read", { query: "test" }).code,
         "capability_not_mounted",
       );
       assert.equal(
-        researchGate.evaluate("write_page", "write", { topicId: "topic-research" }).code,
+        researchGate.evaluate("write_project_file", "write", {
+          topicId: "topic-research",
+          path: "a.md",
+          content: "x",
+        }).code,
         "capability_not_mounted",
       );
     } finally {

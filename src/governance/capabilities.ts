@@ -22,11 +22,21 @@ export const V1_CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPa
       tools: Object.freeze(["web_search", "web_fetch"] as const),
       topicScoped: true,
     }),
-    topic_page_rw: Object.freeze({
-      id: "topic_page_rw",
+    project_fs: Object.freeze({
+      id: "project_fs",
       description:
-        "Read and perform block-level in-place updates on pages owned by the active topic.",
-      tools: Object.freeze(["read_page", "write_page"] as const),
+        "List, read, and write files inside the bound project folder (excluding .desk metadata).",
+      tools: Object.freeze([
+        "list_project_files",
+        "read_project_file",
+        "write_project_file",
+      ] as const),
+      topicScoped: true,
+    }),
+    project_exec: Object.freeze({
+      id: "project_exec",
+      description: "Run data processing scripts inside the bound project folder.",
+      tools: Object.freeze(["run_project_script"] as const),
       topicScoped: true,
     }),
   });
@@ -37,8 +47,10 @@ export const TOOL_CAPABILITY_PACK: Readonly<Partial<Record<WorkerToolId, Capabil
     write_memory: "topic_memory",
     web_search: "web_search_fetch",
     web_fetch: "web_search_fetch",
-    read_page: "topic_page_rw",
-    write_page: "topic_page_rw",
+    list_project_files: "project_fs",
+    read_project_file: "project_fs",
+    write_project_file: "project_fs",
+    run_project_script: "project_exec",
   });
 
 export type TopicAccessDecision =
@@ -82,6 +94,9 @@ export function createTopicCapabilityRegistry(
         for (const tool of pack.tools) {
           if (!tools.includes(tool)) tools.push(tool);
         }
+      }
+      if (!tools.includes("update_task_progress")) {
+        tools.push("update_task_progress");
       }
       if (!tools.includes("request_user_decision")) {
         tools.push("request_user_decision");

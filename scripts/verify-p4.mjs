@@ -92,7 +92,7 @@ const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
 const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 
-function seedDeskDb(pathToDb) {
+function seedDeskDb(pathToDb, interviewDir) {
   const seedDb = openDatabase(pathToDb);
   try {
     const store = new CommandDeskStore(seedDb);
@@ -101,6 +101,7 @@ function seedDeskDb(pathToDb) {
       store.createTopic({
         id: "topic-interview",
         title: "岗位面试准备",
+        workspacePath: interviewDir,
         capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc:
@@ -109,7 +110,7 @@ function seedDeskDb(pathToDb) {
       store.createTopic({
         id: "topic-research",
         title: "个人项目调研",
-        capabilityPackIds: ["topic_memory", "topic_page_rw"],
+        capabilityPackIds: ["topic_memory", "project_fs"],
         autoDispatch: false,
         memoryDoc: "调研边缘缓存与本地状态持久层一致性方案。",
       });
@@ -122,10 +123,12 @@ function seedDeskDb(pathToDb) {
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-p4-"));
 const dbPathA = join(tempDir, "p4-phase-a.sqlite");
 const dbPathB = join(tempDir, "p4-phase-b.sqlite");
+const interviewDir = join(tempDir, "interview");
+await mkdir(interviewDir, { recursive: true });
 const token = `p4-token-${randomUUID().slice(0, 8)}`;
 
-seedDeskDb(dbPathA);
-seedDeskDb(dbPathB);
+seedDeskDb(dbPathA, interviewDir);
+seedDeskDb(dbPathB, interviewDir);
 
 let runningA;
 let runningB1;
@@ -236,16 +239,11 @@ try {
     if (userStr.includes("【用户拍板决定】")) {
       await sseToolCalls(res, [
         {
-          name: "write_page",
+          name: "write_project_file",
           arguments: {
-            topicId: "topic-interview",
-            change: {
-              operation: "create",
-              blocks: [
-                "后端系统设计面试活页（方案 A）\n聚焦高并发限流、熔断策略与压测基线。",
-                "- [ ] 梳理令牌桶与熔断降级阈值",
-              ],
-            },
+            path: "notes/plan.md",
+            content:
+              "# 后端系统设计面试方案（方案 A）\n聚焦高并发限流、熔断策略与压测基线。\n- [ ] 梳理令牌桶与熔断降级阈值",
           },
         },
       ]);
@@ -257,9 +255,9 @@ try {
         {
           name: "request_user_decision",
           arguments: {
-            question: "请选择后端系统设计面试活页的重点方案：",
+            question: "请选择后端系统设计面试方案的重点方向：",
             options: ["方案 A：高并发限流与熔断深度剖析", "方案 B：分布式一致性与事务实战"],
-            summary: "存在互斥方案，需用户先拍板后再落地活 Page",
+            summary: "存在互斥方案，需用户先拍板后再落地项目文档",
           },
         },
       ]);
@@ -269,16 +267,11 @@ try {
     if (userStr.includes("收窄范围重试")) {
       await sseToolCalls(res, [
         {
-          name: "write_page",
+          name: "write_project_file",
           arguments: {
-            topicId: "topic-interview",
-            change: {
-              operation: "create",
-              blocks: [
-                "高并发限流与缓存压测清单\n已完成限流阈值与缓存压测关键指标整理。",
-                "- [ ] 核对压测基线与雪崩预案",
-              ],
-            },
+            path: "notes/plan.md",
+            content:
+              "# 高并发限流与缓存压测清单\n已完成限流阈值与缓存压测关键指标整理。\n- [ ] 核对压测基线与雪崩预案",
           },
         },
       ]);
@@ -293,13 +286,10 @@ try {
       }
       await sseToolCalls(res, [
         {
-          name: "write_page",
+          name: "write_project_file",
           arguments: {
-            topicId: "topic-interview",
-            change: {
-              operation: "create",
-              blocks: ["高并发限流与缓存压测清单\n已完成限流与缓存压测梳理。"],
-            },
+            path: "notes/plan.md",
+            content: "# 高并发限流与缓存压测清单\n已完成限流与缓存压测梳理。",
           },
         },
       ]);
@@ -360,18 +350,13 @@ try {
     const attentionId = cardAttr?.replace("attention-item-", "");
     assert(attentionId, "NEED_DECISION attention id required");
 
-    const pageLinksBefore = await page.locator('[data-testid^="callback-page-link-"]').count();
     await page.click(`[data-testid="rail-decision-option-${attentionId}-0"]`);
     await page.click(`[data-testid="rail-decision-submit-${attentionId}"]`);
     await decisionCard.waitFor({ state: "detached", timeout: 10_000 });
 
     await page.waitForFunction(
-      (minLinks) => {
-        const links = document.querySelectorAll('[data-testid^="callback-page-link-"]');
-        const review = document.querySelector('[data-attention-type="READY_FOR_REVIEW"]');
-        return links.length > minLinks && Boolean(review);
-      },
-      pageLinksBefore,
+      () => Boolean(document.querySelector('[data-attention-type="READY_FOR_REVIEW"]')),
+      null,
       { timeout: 10_000 },
     );
 
@@ -379,7 +364,7 @@ try {
     await resolveBtn.click();
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
-    return "waiting_user NEED_DECISION raised -> user decided option A -> resumed to done + Page linked";
+    return "waiting_user NEED_DECISION raised -> user decided option A -> resumed to done + plan.md written";
   });
 
   // Check 2: Graceful transient auto-retry (ceiling=1) + Watchdog stall + human_taken_over mutual exclusion.

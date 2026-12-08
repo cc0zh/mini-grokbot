@@ -7,50 +7,39 @@ import {
   contractId,
   contractNonblankText,
   contractTimestamp,
-  contractVersion,
-  pageAnnotationSchema,
-  pageBlockMutationSchema,
-  pageBlockRevisionSchema,
-  pageBlockSuggestionSchema,
-  pageCheckStateSchema,
-  pageKindSchema,
   runSchema,
   scheduleKindSchema,
   scheduleSchema,
   secretarySessionSchema,
   sessionKindSchema,
-  topicPageSchema,
+  standaloneSessionSchema,
   topicSchema,
   userMessageSchema,
   workerSessionSchema,
 } from "./domain.js";
+import {
+  checkpointSchema,
+  fileExplainEntrySchema,
+  sessionHandoffResultSchema,
+  stageLoopViewSchema,
+  taskLifecycleModeSchema,
+  taskMetaSchema,
+  taskTodoSchema,
+  workspaceEntrySchema,
+  workspacePreviewSchema,
+} from "./v2-schemas.js";
 
 const id = contractId;
 const timestamp = contractTimestamp;
 const nonblankText = contractNonblankText;
 const cursor = contractCursor;
-const version = contractVersion;
-
-export const deskPageSummarySchema = z.strictObject({
-  id,
-  topicId: id,
-  threadId: id.nullable(),
-  kind: pageKindSchema.default("hub"),
-  title: nonblankText,
-  version,
-  updatedAt: timestamp,
-  blockCount: z.int().nonnegative(),
-  preview: z.string(),
-});
 
 export const deskWorkerSummarySchema = workerSessionSchema.extend({
-  pageId: id.nullable(),
   activeRunId: id.nullable(),
 });
 
 export const deskTopicViewSchema = topicSchema.extend({
   workers: z.array(deskWorkerSummarySchema),
-  pages: z.array(deskPageSummarySchema),
 });
 
 export const deskRuntimeInfoSchema = z.strictObject({
@@ -60,6 +49,7 @@ export const deskRuntimeInfoSchema = z.strictObject({
 
 export const deskSnapshotSchema = z.strictObject({
   secretary: secretarySessionSchema,
+  standaloneSessions: z.array(standaloneSessionSchema).default([]),
   topics: z.array(deskTopicViewSchema),
   attentionItems: z.array(attentionItemSchema),
   schedules: z.array(scheduleSchema).default([]),
@@ -69,10 +59,9 @@ export const deskSnapshotSchema = z.strictObject({
 });
 
 export const deskSessionSnapshotSchema = z.strictObject({
-  session: z.union([secretarySessionSchema, workerSessionSchema]),
+  session: z.union([secretarySessionSchema, standaloneSessionSchema, workerSessionSchema]),
   topic: topicSchema.nullable(),
   messages: z.array(z.union([userMessageSchema, botMessageSchema])),
-  page: topicPageSchema.nullable(),
   attentionItems: z.array(attentionItemSchema),
   latestRun: runSchema.nullable(),
   eventCursor: cursor,
@@ -90,6 +79,15 @@ export const createTopicBodySchema = z.strictObject({
     .string()
     .refine((text) => !text.includes("\0"))
     .optional(),
+  workspacePath: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .nullable()
+    .optional(),
+  stages: z
+    .array(nonblankText.refine((text) => !text.includes("\0")))
+    .max(16)
+    .optional(),
 });
 
 export const updateTopicBodySchema = z
@@ -99,26 +97,108 @@ export const updateTopicBodySchema = z
       .string()
       .refine((text) => !text.includes("\0"))
       .optional(),
+    workspacePath: z
+      .string()
+      .refine((text) => !text.includes("\0"))
+      .nullable()
+      .optional(),
+    stages: z
+      .array(nonblankText.refine((text) => !text.includes("\0")))
+      .max(16)
+      .optional(),
     archived: z.boolean().optional(),
   })
   .refine(
     (value) =>
-      value.title !== undefined || value.memoryDoc !== undefined || value.archived !== undefined,
+      value.title !== undefined ||
+      value.memoryDoc !== undefined ||
+      value.workspacePath !== undefined ||
+      value.stages !== undefined ||
+      value.archived !== undefined,
     { message: "at least one field is required" },
   );
 
-export const deskDeletePageResponseSchema = z.strictObject({
-  deleted: z.literal(true),
-  pageId: id,
-  topicId: id,
+export const deskCreateSessionBodySchema = z.strictObject({
+  name: nonblankText
+    .refine((text) => !text.includes("\0"))
+    .max(80)
+    .optional(),
+  topicId: id.nullable().optional(),
 });
 
-export const deskExportPageMarkdownResponseSchema = z.strictObject({
-  pageId: id,
-  title: z.string(),
-  filename: z.string(),
-  markdown: z.string(),
+export const deskHandoffSessionBodySchema = z.strictObject({
+  reason: z
+    .string()
+    .trim()
+    .max(200)
+    .refine((text) => !text.includes("\0"))
+    .optional(),
 });
+
+export const deskWorkspaceTreeResponseSchema = z.strictObject({
+  workspacePath: z.string().nullable(),
+  entries: z.array(workspaceEntrySchema),
+});
+
+export const deskWorkspaceFileResponseSchema = z.strictObject({
+  workspacePath: nonblankText,
+  preview: workspacePreviewSchema,
+});
+
+export const deskWorkspaceOpenBodySchema = z.strictObject({
+  path: nonblankText.refine((text) => !text.includes("\0")),
+});
+
+export const deskWorkspaceOpenResponseSchema = z.strictObject({
+  opened: z.literal(true),
+  path: nonblankText,
+});
+
+export const deskListCheckpointsResponseSchema = z.strictObject({
+  checkpoints: z.array(checkpointSchema),
+});
+
+export const deskExplainFileResponseSchema = z.strictObject({
+  path: nonblankText,
+  history: z.array(fileExplainEntrySchema),
+});
+
+export const deskRewindCheckpointBodySchema = z.strictObject({
+  note: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((text) => !text.includes("\0"))
+    .optional(),
+});
+
+export const deskRewindCheckpointResponseSchema = z.strictObject({
+  rewoundTo: checkpointSchema,
+  backupCheckpoint: checkpointSchema,
+  rewindCheckpoint: checkpointSchema,
+  restoredFiles: z.array(z.string()),
+});
+
+export const deskUpdateTaskMetaBodySchema = z
+  .strictObject({
+    stage: nonblankText
+      .refine((text) => !text.includes("\0"))
+      .nullable()
+      .optional(),
+    bounce: z.boolean().optional(),
+    todos: z.array(taskTodoSchema).optional(),
+    lifecycleMode: taskLifecycleModeSchema.optional(),
+  })
+  .refine(
+    (value) =>
+      value.stage !== undefined ||
+      value.bounce !== undefined ||
+      value.todos !== undefined ||
+      value.lifecycleMode !== undefined,
+    { message: "at least one field is required" },
+  );
+
+export { sessionHandoffResultSchema, stageLoopViewSchema, taskMetaSchema };
 
 export const deskListSchedulesResponseSchema = z.strictObject({
   schedules: z.array(scheduleSchema),
@@ -205,109 +285,15 @@ export const deskWorkerActionResponseSchema = z.strictObject({
   workerSession: workerSessionSchema,
 });
 
-export const deskPageDetailSchema = topicPageSchema.extend({
-  checkStates: z.array(pageCheckStateSchema),
-  annotations: z.array(pageAnnotationSchema),
-  revisions: z.array(pageBlockRevisionSchema).default([]),
-  suggestions: z.array(pageBlockSuggestionSchema).default([]),
-  lastChangedBlockIds: z.array(id),
-  lastChangeSummary: z.string(),
-});
-
-export const deskCreateTopicPageBodySchema = z.strictObject({
-  kind: pageKindSchema.default("subpage"),
-  title: nonblankText.refine((text) => !text.includes("\0")),
-  blocks: z
-    .array(z.string().refine((text) => !text.includes("\0")))
-    .min(1)
-    .optional(),
-});
-
-export const deskUserEditPageBlockBodySchema = z
-  .strictObject({
-    text: z
-      .string()
-      .refine((text) => !text.includes("\0"))
-      .optional(),
-    locked: z.boolean().optional(),
-    expectedBlockVersion: version.optional(),
-  })
-  .refine((value) => value.text !== undefined || value.locked !== undefined, {
-    message: "text or locked is required",
-  });
-
-export const deskUpdatePageMetaBodySchema = z
-  .strictObject({
-    title: nonblankText.refine((text) => !text.includes("\0")).optional(),
-    makeHub: z.literal(true).optional(),
-  })
-  .refine((value) => value.title !== undefined || value.makeHub === true, {
-    message: "title or makeHub is required",
-  });
-
-export const deskUserMutatePageBlocksBodySchema = z.discriminatedUnion("operation", [
-  z.strictObject({
-    operation: z.literal("insert_block"),
-    afterBlockId: id.nullable(),
-    text: z.string().refine((text) => !text.includes("\0")),
-  }),
-  z.strictObject({
-    operation: z.literal("delete_block"),
-    blockId: id,
-  }),
-  z.strictObject({
-    operation: z.literal("reorder_blocks"),
-    orderedBlockIds: z.array(id).min(1),
-  }),
-]);
-
-export const deskRevertPageBlockBodySchema = z.strictObject({
-  revisionId: id.optional(),
-});
-
-export const deskResolvePageSuggestionBodySchema = z.strictObject({
-  decision: z.enum(["accept", "dismiss"]),
-});
-
-export const deskSetPageCheckStateBodySchema = z.strictObject({
-  checked: z.boolean(),
-});
-
-export const deskCreatePageAnnotationBodySchema = z.strictObject({
-  blockId: id,
-  body: nonblankText.refine((text) => !text.includes("\0")),
-});
-
-export const deskSubmitPageAnnotationsBodySchema = z.strictObject({
-  submissionId: id,
-});
-
-export const deskSubmitPageAnnotationsResponseSchema = z.strictObject({
-  submittedAnnotationIds: z.array(id),
-  userMessage: userMessageSchema,
-  assistantMessage: botMessageSchema.nullable(),
-  attentionItem: attentionItemSchema.nullable(),
-  blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
-});
-
-export const deskApplyPageChangeBodySchema = z.strictObject({
-  workerSessionId: id,
-  change: pageBlockMutationSchema,
-  changeSummary: z
-    .string()
-    .max(160)
-    .refine((text) => !text.includes("\0"))
-    .optional(),
-});
-
 export const deskUpdateReasonSchema = z.enum([
   "topic_created",
   "topic_updated",
   "message_committed",
   "attention_updated",
   "worker_updated",
-  "page_updated",
   "schedule_updated",
+  "checkpoint_updated",
+  "session_handoff",
 ]);
 
 export const deskSseEvents = {
@@ -317,7 +303,6 @@ export const deskSseEvents = {
     threadId: id.nullable(),
     workerSessionId: id.nullable(),
     attentionItemId: id.nullable(),
-    pageId: id.nullable(),
   }),
   "desk.run_started": z.strictObject({
     threadId: id,
