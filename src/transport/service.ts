@@ -9,6 +9,7 @@ import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
 import {
+  isBoundWorkspaceDir,
   listWorkspaceTree,
   previewWorkspaceFile,
   writeWorkspaceFile,
@@ -66,7 +67,7 @@ export function createService({
       capabilityRegistry,
       workspaceHooks: {
         listProjectFiles: (_topicId, workspacePath) =>
-          workspacePath
+          isBoundWorkspaceDir(workspacePath)
             ? { ok: true, entries: listWorkspaceTree(workspacePath) }
             : { ok: false, code: "workspace_not_bound" },
         readProjectFile: (topicId, workspacePath, relPath) =>
@@ -89,7 +90,10 @@ export function createService({
     const globalMemoryDir =
       env.DESK_GLOBAL_MEMORY_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "memory"));
-    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir);
+    const defaultWorkspacesDir =
+      env.DESK_WORKSPACES_DIR?.trim() ||
+      (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
+    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir, defaultWorkspacesDir);
   } catch (error) {
     db.close();
     throw error;

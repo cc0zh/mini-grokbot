@@ -1,13 +1,18 @@
+import { randomUUID } from "node:crypto";
 import type {
   Checkpoint,
+  CreateTopicBody,
   DeskCreateSessionBody,
+  DeskTopicView,
   DeskUpdateTaskMetaBody,
   FileExplainEntry,
   SessionHandoffResult,
   StageLoopView,
   StandaloneSession,
   TaskMeta,
+  Topic,
 } from "../contracts/index.js";
+import { V1_CAPABILITY_PACK_IDS } from "../contracts/index.js";
 import {
   explainProjectFile,
   getCheckpointById,
@@ -15,9 +20,47 @@ import {
   rewindToCheckpoint,
 } from "../state/checkpoints.js";
 import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
-import { buildStageLoopView, getTaskMeta, updateTaskMeta } from "../state/task-meta.js";
+import {
+  buildStageLoopView,
+  getTaskMeta,
+  updateTaskMeta,
+  validateTaskStage,
+} from "../state/task-meta.js";
+import { provisionManagedWorkspaceDir } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { syncAllMirrorsForTopicOp } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
+
+export function createTopicOp(
+  ctx: DeskRuntimeContext,
+  input: CreateTopicBody,
+  buildTopicView: (topic: Topic) => DeskTopicView,
+): DeskTopicView {
+  const topicId = randomUUID();
+  const explicitWorkspace = input.workspacePath?.trim();
+  const resolvedWorkspace = explicitWorkspace
+    ? explicitWorkspace
+    : ctx.defaultWorkspacesDir
+      ? provisionManagedWorkspaceDir(ctx.defaultWorkspacesDir, topicId, input.title)
+      : null;
+
+  const view = ctx.store.transaction(() => {
+    ctx.store.ensureSecretarySession();
+    const topic = ctx.store.createTopic({
+      id: topicId,
+      title: input.title,
+      capabilityPackIds: input.capabilityPackIds ?? [...V1_CAPABILITY_PACK_IDS],
+      autoDispatch: input.autoDispatch ?? false,
+      memoryDoc: input.memoryDoc ?? "",
+      workspacePath: resolvedWorkspace,
+      stages: input.stages ?? [],
+    });
+    return buildTopicView(topic);
+  });
+  if (view.workspacePath) syncAllMirrorsForTopicOp(ctx, view.id);
+  ctx.emitUpdate("topic_created", { topicId: view.id });
+  return view;
+}
 
 export function createStandaloneSessionOp(
   ctx: DeskRuntimeContext,
@@ -74,23 +117,36 @@ export function updateTaskMetaOp(
   ctx: DeskRuntimeContext,
   taskId: string,
   body: DeskUpdateTaskMetaBody,
-): { status: 200; data: TaskMeta } | { status: 404; code: "task_not_found" } {
-  const updated = ctx.store.transaction(() => {
+):
+  | { status: 200; data: TaskMeta }
+  | { status: 400; code: "invalid_request" }
+  | { status: 404; code: "task_not_found" } {
+  const res = ctx.store.transaction<
+    | { status: 200; data: TaskMeta }
+    | { status: 400; code: "invalid_request" }
+    | { status: 404; code: "task_not_found" }
+  >(() => {
     const worker = ctx.store.getWorkerSession(taskId);
-    if (!worker) return null;
+    if (!worker) return { status: 404, code: "task_not_found" };
     const topic = ctx.store.getTopic(worker.topicId);
-    if (!topic) return null;
-    if (!getTaskMeta(ctx.db, taskId)) return null;
-    return updateTaskMeta(ctx.db, topic.stages, taskId, {
+    if (!topic) return { status: 404, code: "task_not_found" };
+    if (!getTaskMeta(ctx.db, taskId)) return { status: 404, code: "task_not_found" };
+    if (body.stage !== undefined) {
+      const check = validateTaskStage(topic.stages, body.stage);
+      if (!check.ok) return { status: 400, code: "invalid_request" };
+    }
+    const updated = updateTaskMeta(ctx.db, topic.stages, taskId, {
       ...(body.stage !== undefined ? { stage: body.stage } : {}),
       ...(body.bounce !== undefined ? { bounce: body.bounce } : {}),
       ...(body.todos !== undefined ? { todos: body.todos } : {}),
       ...(body.lifecycleMode !== undefined ? { lifecycleMode: body.lifecycleMode } : {}),
     });
+    return updated ? { status: 200, data: updated } : { status: 404, code: "task_not_found" };
   });
-  if (!updated) return { status: 404, code: "task_not_found" };
-  ctx.emitUpdate("worker_updated", { threadId: taskId, workerSessionId: taskId });
-  return { status: 200, data: updated };
+  if (res.status === 200) {
+    ctx.emitUpdate("worker_updated", { threadId: taskId, workerSessionId: taskId });
+  }
+  return res;
 }
 
 export function listCheckpointsOp(

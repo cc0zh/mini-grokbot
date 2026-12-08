@@ -186,6 +186,7 @@ try {
         : String(lastMsg.content).includes('"items"');
       if (justReadMemory) {
         wroteInitialDesign = true;
+        await new Promise((r) => setTimeout(r, 450));
         await sseToolCalls(res, [
           {
             name: "write_project_file",

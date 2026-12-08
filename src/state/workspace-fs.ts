@@ -49,11 +49,33 @@ function resolveNearestExistingRealPath(targetAbs: string): string | null {
   }
 }
 
+export function isBoundWorkspaceDir(rootDir: string | null | undefined): rootDir is string {
+  return Boolean(rootDir && existsSync(rootDir) && statSync(rootDir).isDirectory());
+}
+
+export function provisionManagedWorkspaceDir(
+  workspacesRoot: string,
+  topicId: string,
+  title: string,
+): string {
+  const safeBase = Array.from(title, (ch) => (ch.charCodeAt(0) < 32 ? "-" : ch))
+    .join("")
+    .replace(/[<>:"/\\|?*]/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 32);
+  const folderName = `${safeBase || "project"}-${topicId.slice(0, 8)}`;
+  const absDir = path.join(workspacesRoot, folderName);
+  mkdirSync(absDir, { recursive: true });
+  return absDir;
+}
+
 export function resolveSafeWorkspacePath(
   rootDir: string | null | undefined,
   rawRelPath: string,
 ): ResolveWorkspacePathResult {
-  if (!rootDir || !existsSync(rootDir)) {
+  if (!isBoundWorkspaceDir(rootDir)) {
     return { ok: false, code: "workspace_not_bound" };
   }
   const normalized = normalizeWorkspaceRelPath(rawRelPath);

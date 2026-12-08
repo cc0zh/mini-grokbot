@@ -1,8 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   Bot,
+  CreateTopicBody,
   DeskBlockedToolAttempt,
   DeskSseEventName,
+  DeskTopicView,
   DeskUpdateReason,
   MemoryItem,
   MemorySummaryItem,
@@ -30,7 +32,7 @@ export const DESK_SYSTEM_BOTS: readonly Bot[] = [
     color: "blue",
     roleSummary: "全局秘书：拆活、派发/叫停 Worker、读取结构化回执，绝不直接干活。",
     instructions:
-      "你是个人 AI 指挥台的唯一全局秘书。只能使用 dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics、memory_search、memory_upsert。严禁直接搜索、读网页、调用 memory_read 或操作本地文件/脚本。",
+      "你是个人 AI 指挥台的唯一全局秘书。只能使用 create_topic、dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics、memory_search、memory_upsert。严禁直接搜索、读网页、调用 memory_read 或操作本地文件/脚本。",
     allowedTools: [],
   },
   {
@@ -104,6 +106,12 @@ export interface DeskToolActivityEvent {
 }
 
 export interface SecretaryRunnerTools {
+  createTopic(input: {
+    title: string;
+    stages?: string[];
+    workspacePath?: string;
+    autoDispatch?: boolean;
+  }): unknown;
   dispatchWorker(input: {
     topicId: string;
     brief?: string;
@@ -240,6 +248,7 @@ export interface WorkerTurnOutput {
   receipt: WorkerReceipt;
   blockedToolAttempts: DeskBlockedToolAttempt[];
   decisionOptions?: string[];
+  escalated?: boolean;
 }
 
 export interface DeskAgentRunner {
@@ -272,6 +281,8 @@ export interface DeskRuntimeContext {
   readonly events: DeskEventBus;
   readonly env: NodeJS.ProcessEnv;
   readonly globalMemoryDir: string | null;
+  readonly defaultWorkspacesDir: string | null;
+  createTopic(input: CreateTopicBody): DeskTopicView;
   readonly activeWorkers: Map<string, { controller: AbortController; watchdog?: RunWatchdog }>;
   readonly activeForeground: Set<string>;
   readonly activeSteerHandlers: Map<string, (text: string) => boolean>;

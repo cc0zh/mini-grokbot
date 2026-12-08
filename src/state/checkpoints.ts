@@ -151,6 +151,38 @@ export function diffManifests(
   return changes;
 }
 
+export function cleanCheckpointIntentSummary(text: string, maxChars = 140): string {
+  const withoutCode = text.replace(/```[\s\S]*?```/g, " ");
+  const lines = withoutCode
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^\|?[\s:-]+\|[\s|:-]*$/.test(line));
+  const proseLines = lines.filter((line) => !/^\|.*\|$/.test(line));
+  const selected =
+    proseLines.length > 0
+      ? proseLines
+      : lines.map((line) =>
+          line
+            .replace(/^\|+|\|+$/g, "")
+            .split("|")
+            .map((cell) => cell.trim())
+            .filter(Boolean)
+            .join(" · "),
+        );
+  const cleaned = selected
+    .join(" ")
+    .replace(/^#+\s*/gm, "")
+    .replace(/^[-*+>]\s+/gm, "")
+    .replace(/[*_`]/g, "")
+    .replace(/<[a-zA-Z!/][^>]*>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = [...cleaned];
+  if (chars.length === 0) return "任务检查点";
+  if (chars.length <= maxChars) return cleaned;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
 export function createCheckpointFromDiff(
   db: DatabaseSync,
   input: {
@@ -208,7 +240,7 @@ export function createCheckpointFromDiff(
     originMessageId: input.originMessageId ?? null,
     stage: input.stage ?? null,
     kind: input.kind,
-    intentSummary: input.intentSummary.trim() || "任务检查点",
+    intentSummary: cleanCheckpointIntentSummary(input.intentSummary),
     decisionNotes: input.decisionNotes ?? "",
     files,
     transcriptRelPath,

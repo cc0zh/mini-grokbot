@@ -1,5 +1,8 @@
 .env
+.desk/
 .scratch/
+/memory/
+/workspaces/
 node_modules/
 dist/
 *.sqlite

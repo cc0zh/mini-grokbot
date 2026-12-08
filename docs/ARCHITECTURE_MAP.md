@@ -48,7 +48,7 @@ flowchart LR
 ```
 
 - **Schema v18（16 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`memory_items`、`messages`、`pending_updates`、`pending_user_queue`、`run_bots`、`runs`、`schedules`、`steered_receipts`、`task_meta`、`threads`、`topic_focus_leases`、`topics`、`worker_runtime_meta`
-- **工具注册表（17 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
+- **工具注册表（18 个）**：`create_topic (control)`、`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
 - **HTTP 契约路由（29 条）**：
   - `DELETE /api/v1/desk/memory/:memoryId (deskDeleteMemory)`

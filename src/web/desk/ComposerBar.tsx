@@ -131,6 +131,10 @@ export function ComposerBar({
                     </Select.Positioner>
                   </Select.Portal>
                 </Select.Root>
+              ) : isDispatcherView ? (
+                <span data-testid="empty-topics-hint" className="text-[11px] text-faint-foreground">
+                  暂无项目 · 可直接让秘书新建，或在左侧点「+ 新建」
+                </span>
               ) : (
                 <span className="text-[11px] text-faint-foreground">
                   {workerRunning

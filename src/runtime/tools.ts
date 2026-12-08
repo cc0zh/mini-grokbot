@@ -62,6 +62,12 @@ export interface ToolContext extends ProjectToolRuntimeContext, MemoryToolRuntim
 export interface SecretaryToolContext
   extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert"> {
   beforeToolExecution?: (toolName: string) => Promise<void>;
+  createTopic(input: {
+    title: string;
+    stages?: string[];
+    workspacePath?: string;
+    autoDispatch?: boolean;
+  }): unknown;
   dispatchWorker(input: {
     topicId: string;
     brief: string;
@@ -108,6 +114,12 @@ const escalateToSecretaryArgs = z.strictObject({
   targetTopicHint: z.string().trim().min(1).max(120).optional(),
   suggestedAction: z.string().trim().min(1).max(240).optional(),
 });
+const createTopicArgs = z.strictObject({
+  title: z.string().trim().min(1).max(80),
+  stages: z.array(z.string().trim().min(1).max(30)).max(16).optional(),
+  workspacePath: z.string().trim().min(1).max(400).optional(),
+  autoDispatch: z.boolean().optional(),
+});
 const dispatchWorkerArgs = z.strictObject({
   topicId: z.string().min(1),
   brief: z.string().trim().min(1).optional(),
@@ -132,6 +144,36 @@ const manageScheduleArgs = z.strictObject({
 const listTopicsArgs = z.strictObject({});
 
 const TOOL_REGISTRY = Object.freeze({
+  create_topic: Object.freeze({
+    name: "create_topic",
+    label: "创建新项目",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在创建新项目",
+    description:
+      "当 <desk-situation> 或 list_topics 中不存在匹配主题（Topic）时，立即创建新项目并自动分配本地工作目录，随后可直接用返回的 topic.id 调用 dispatch_worker 派发任务。",
+    parameters: z.toJSONSchema(createTopicArgs, { io: "input" }),
+    prepareArguments(args: unknown) {
+      return createTopicArgs.parse(args);
+    },
+    async execute(context: AnyToolContext, args: unknown) {
+      await context.beforeToolExecution?.("create_topic");
+      const parsed = createTopicArgs.parse(args);
+      const result = context.createTopic
+        ? context.createTopic({
+            title: parsed.title,
+            ...(parsed.stages ? { stages: parsed.stages } : {}),
+            ...(parsed.workspacePath ? { workspacePath: parsed.workspacePath } : {}),
+            autoDispatch: parsed.autoDispatch ?? true,
+          })
+        : { ok: false, code: "unavailable" };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        details: result,
+        isError: (result as { ok?: boolean }).ok === false,
+      };
+    },
+  } satisfies ToolDefinition),
   dispatch_worker: Object.freeze({
     name: "dispatch_worker",
     label: "派发 Worker",
@@ -442,7 +484,8 @@ const TOOL_REGISTRY = Object.freeze({
     risk: "control",
     executionMode: "sequential",
     progressPhrase: "正在更新任务阶段与清单",
-    description: "更新当前任务所在阶段（含被打回状态）、内部 todo 进度及生命周期模式。",
+    description:
+      "更新当前任务所在阶段（stage 必须严格匹配项目已配置的 stages 之一，严禁写入状态说明或长句）、内部 todo 进度及生命周期模式。",
     parameters: PROJECT_TOOL_SCHEMAS.updateTaskProgress,
     prepareArguments: (args: unknown) => updateTaskProgressArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runUpdateTaskProgressTool(context, args),

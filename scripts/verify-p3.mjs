@@ -293,6 +293,9 @@ try {
     dispatchBarMsgId = barAttr.replace("dispatch-bar-", "");
     interviewWorkerId = (await bar.getAttribute("data-worker-id")) ?? "";
     assert(interviewWorkerId, "dispatch bar must carry workerSessionId");
+    await page
+      .locator(`[data-testid="dispatch-stop-btn-${dispatchBarMsgId}"]`)
+      .waitFor({ state: "visible", timeout: 5_000 });
 
     assert.equal(
       await page.locator('[data-testid^="approval-card-"]').count(),

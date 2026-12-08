@@ -10,6 +10,7 @@ import {
 } from "../contracts/index.js";
 import {
   createCheckpointFromDiff,
+  diffManifests,
   listRecentCheckpointSummariesForRelay,
 } from "../state/checkpoints.js";
 import {
@@ -17,8 +18,17 @@ import {
   listActiveExperienceIndexForPrompt,
   listActiveRulesForPrompt,
 } from "../state/memory.js";
-import { adjustTaskActiveExecCount, getTaskMeta, updateTaskMeta } from "../state/task-meta.js";
-import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
+import {
+  adjustTaskActiveExecCount,
+  getTaskMeta,
+  updateTaskMeta,
+  validateTaskStage,
+} from "../state/task-meta.js";
+import {
+  isBoundWorkspaceDir,
+  scanWorkspaceManifest,
+  type WorkspaceManifestEntry,
+} from "../state/workspace-fs.js";
 import {
   DESK_WORKER_BOT_ID,
   type DeskRuntimeContext,
@@ -41,6 +51,7 @@ export interface WorkerTurnOutcome {
   replyText: string;
   blockedToolAttempts: DeskBlockedToolAttempt[];
   decisionOptions?: string[];
+  escalated?: boolean;
   createdMemoryIds: string[];
 }
 
@@ -60,6 +71,19 @@ export function recordTaskCompletionCheckpoint(
   const meta = ctx.store.transaction(() => getTaskMeta(ctx.db, input.worker.id), "BEGIN");
   if ((meta?.activeExecCount ?? 0) > 0) {
     return { guardedRunning: true, checkpoint: null };
+  }
+  const effectiveKind = input.kind ?? "task_complete";
+  if (effectiveKind === "task_complete") {
+    const currentManifest = isBoundWorkspaceDir(input.topic.workspacePath)
+      ? scanWorkspaceManifest(input.topic.workspacePath)
+      : {};
+    const changedFiles = diffManifests(input.baselineManifest, currentManifest);
+    if (changedFiles.length === 0 && (input.memoryIds?.length ?? 0) === 0) {
+      ctx.store.transaction(() =>
+        updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, { markDone: true }),
+      );
+      return { guardedRunning: false, checkpoint: null };
+    }
   }
   const messages = ctx.store.transaction(() => ctx.store.listMessages(input.worker.id), "BEGIN");
   const checkpoint = ctx.store.transaction(() => {
@@ -156,6 +180,12 @@ export async function executeWorkerTurnOp(
     ...(onToolActivity ? { onToolActivity } : {}),
     ...(setSteerHandler ? { setSteerHandler } : {}),
     updateTaskProgress: (patch) => {
+      if (patch.stage !== undefined) {
+        const stageCheck = validateTaskStage(topic.stages, patch.stage);
+        if (!stageCheck.ok) {
+          return stageCheck;
+        }
+      }
       const updated = ctx.store.transaction(() =>
         updateTaskMeta(ctx.db, topic.stages, worker.id, patch),
       );
@@ -246,6 +276,7 @@ export async function executeWorkerTurnOp(
         receipt: turnOut.receipt,
         replyText: turnOut.replyText,
         blockedToolAttempts: turnOut.blockedToolAttempts,
+        ...(turnOut.escalated ? { escalated: true } : {}),
         createdMemoryIds,
       };
     }
@@ -267,6 +298,7 @@ export async function executeWorkerTurnOp(
       replyText: turnOut.replyText,
       blockedToolAttempts: turnOut.blockedToolAttempts,
       ...(turnOut.decisionOptions ? { decisionOptions: turnOut.decisionOptions } : {}),
+      ...(turnOut.escalated ? { escalated: true } : {}),
       createdMemoryIds,
     };
   });

@@ -244,6 +244,9 @@ export function registerV2Routes(
     }
     const res = desk.updateTaskMeta(params.data.taskId, body.data);
     if (res.status === 200) return c.json(deskUpdateTaskMeta.json[200].parse(res.data), 200);
+    if (res.status === 400) {
+      return c.json(deskUpdateTaskMeta.json[400].parse({ error: { code: res.code } }), 400);
+    }
     return c.json(deskUpdateTaskMeta.json[404].parse({ error: { code: res.code } }), 404);
   });
 }

@@ -97,6 +97,11 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
       const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
       upsertPendingUpdate(ctx.db, key, item);
     }
+    for (const item of batch) {
+      if (item.workerSessionId) {
+        setTaskUndeliveredCompletion(ctx.db, item.workerSessionId, false);
+      }
+    }
     return ctx.store.startDeskRun({
       threadId: targetThreadId,
       botId: DESK_SECRETARY_BOT_ID,
@@ -150,13 +155,6 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
           ...evt,
         }),
     });
-    ctx.store.transaction(() => {
-      for (const item of batch) {
-        if (item.workerSessionId) {
-          setTaskUndeliveredCompletion(ctx.db, item.workerSessionId, false);
-        }
-      }
-    });
     ctx.emitStreamEvent("desk.run_finished", {
       threadId: targetThreadId,
       runId: setup.runId,
@@ -166,6 +164,7 @@ export async function drainCallbackQueueOp(ctx: DeskRuntimeContext): Promise<voi
       blockedToolAttempts: out.blockedToolAttempts,
     });
   } catch {
+    if (ctx.isClosed()) return;
     const reason = cbController.signal.aborted ? "interrupted" : "internal_error";
     ctx.store.transaction(() => {
       ctx.store.failDeskRun(targetThreadId, setup.runId, reason);
@@ -274,6 +273,15 @@ export async function executeSecretaryRunOp(
       ...(input.onToolActivity ? { onToolActivity: input.onToolActivity } : {}),
       ...(input.setSteerHandler ? { setSteerHandler: input.setSteerHandler } : {}),
       tools: {
+        createTopic: (args) => ({
+          ok: true,
+          topic: ctx.createTopic({
+            title: args.title,
+            ...(args.stages ? { stages: args.stages } : {}),
+            ...(args.workspacePath ? { workspacePath: args.workspacePath } : {}),
+            autoDispatch: args.autoDispatch ?? true,
+          }),
+        }),
         dispatchWorker: (args) =>
           ctx.desk.dispatchWorker({
             topicId: args.topicId,
@@ -332,6 +340,16 @@ export async function executeSecretaryRunOp(
           }),
       },
     });
+
+    if (ctx.isClosed()) {
+      return {
+        userMessage: input.inputMessage,
+        assistantMessage: null,
+        workerSession: null,
+        attentionItem: null,
+        blockedToolAttempts: [],
+      };
+    }
 
     if (signal.aborted) {
       ctx.store.transaction(() => {
@@ -438,13 +456,15 @@ export async function executeSecretaryRunOp(
       blockedToolAttempts: turnOut.blockedToolAttempts,
     };
   } catch (error) {
-    ctx.store.transaction(() => {
-      ctx.store.failDeskRun(
-        threadId,
-        input.runId,
-        signal.aborted ? "interrupted" : "internal_error",
-      );
-    });
+    if (!ctx.isClosed()) {
+      ctx.store.transaction(() => {
+        ctx.store.failDeskRun(
+          threadId,
+          input.runId,
+          signal.aborted ? "interrupted" : "internal_error",
+        );
+      });
+    }
     throw error;
   }
 }
