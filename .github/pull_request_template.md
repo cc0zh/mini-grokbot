@@ -1,23 +1,29 @@
 ## 一句话目标
 
-<!-- 用一句话说明本 PR 要锁定或交付的核心变更 -->
+<!-- 用一句话说明本 PR 解决的根因或交付的核心能力 -->
+
+## 实证对比（Before / After）
+
+| 维度 | 改动前 | 改动后 |
+| --- | --- | --- |
+| <!-- 例：原子 Rewind / KV Cache / 耗时 --> | | |
 
 ## 机器红绿灯门禁
 
-- [ ] `npm run verify:p0` 全绿（5/5 PASS，真实临时 SQLite 实证）
-- [ ] `pnpm run check` 通过（`arch:check` + `lint` + `typecheck`）
-- [ ] `pnpm run build` 通过
-- [ ] `pnpm test`（mock 模式全量冒烟）通过
+- [ ] `pnpm run check`（`arch:check` + `audit:v2` + `lint` + `typecheck`）
+- [ ] `pnpm run build` & `pnpm run verify:p0`（5/5）
+- [ ] `pnpm test`（无 mock 全量 E2E + PBT 套件）
+- [ ] `node scripts/audit-agents.mjs` & `node scripts/audit-diff.mjs origin/main`
+- [ ] Playwright E2E（无 UI/交互改动填 N/A，有改动勾选并附截图）
 
-## 架构红线与关键取舍
+## 架构红线、取舍与边界
 
-- **架构红线状态**：<!-- 无越界写“0 越界”；有则高亮说明 -->
-- **关键取舍（最多 3 条）**：
+- **架构红线 & 兼容性**：<!-- 0 越界 / Schema 与路由是否向后兼容 / 能否无损回滚 -->
+- **关键取舍（≤3 条）**：
   1. <!-- 取舍 1 -->
-  2. <!-- 取舍 2 -->
-  3. <!-- 取舍 3 -->
+- **诚实边界（未覆盖或妥协项）**：<!-- 无则填“无”；有则明说，绝不藏在正文里 -->
 
 ## System 1 体感验收区
 
-- 截图 / 录屏：<!-- Phase 0 无 UI 改动填 N/A；有 UI 改动附截图 -->
-- 人工验收结论：<!-- 一句话给出是否可合入结论 -->
+- 截图 / 录屏：<!-- 附归档至 docs/screenshots/<branch>/ 的 GitHub blob ?raw=true 链接；无 UI 改动填 N/A -->
+- 人工验收结论：<!-- 一句话：可合入 / 待修改 -->
