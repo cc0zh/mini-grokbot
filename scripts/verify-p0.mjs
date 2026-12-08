@@ -66,7 +66,7 @@ await runCheck(
 );
 
 const contracts = await import("../dist/contracts/index.js");
-const { openDatabase } = await import("../dist/state/db.js");
+const { openDatabase, SCHEMA_VERSION } = await import("../dist/state/db.js");
 const pagesState = await import("../dist/state/pages.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
 const { createTopicCapabilityRegistry } = await import("../dist/governance/capabilities.js");
@@ -81,7 +81,7 @@ try {
     const freshPath = join(dir, "fresh-p0.sqlite");
     const db = openDatabase(freshPath);
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 16);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       const expectedTables = [
         "topics",
         "threads",
@@ -145,7 +145,7 @@ try {
     // Reopen existing v16 DB idempotently
     const reopened = openDatabase(freshPath);
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, 16);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
@@ -186,7 +186,7 @@ try {
     }
     const migrated = openDatabase(v13Path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 16);
+      assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       for (const retiredTable of ["thread_bots", "thread_events", "bot_memories"]) {
         const gone = migrated
           .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
@@ -241,7 +241,7 @@ try {
     v14.close();
     const migratedV14 = openDatabase(v14Path);
     try {
-      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, 16);
+      assert.equal(migratedV14.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       assert.equal(
         migratedV14.prepare("SELECT archived_at FROM topics WHERE id = 't14'").get().archived_at,
         null,
@@ -250,7 +250,7 @@ try {
     } finally {
       migratedV14.close();
     }
-    return "v15 STRICT tables, FKs, unique secretary index, and v13/v14->v15 idempotent migrations verified";
+    return `v${SCHEMA_VERSION} STRICT tables, FKs, unique secretary index, and idempotent migrations verified`;
   });
 
   await runCheck(2, "秘书白名单铁律（静态注册 + tool-gate 100% 拦截）", async () => {

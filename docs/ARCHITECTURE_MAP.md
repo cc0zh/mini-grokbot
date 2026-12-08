@@ -47,7 +47,7 @@ flowchart LR
   web --> contracts
 ```
 
-- **Schema v16（17 张 STRICT 表）**：`attention_items`、`bots`、`messages`、`page_annotations`、`page_block_revisions`、`page_block_suggestions`、`page_blocks`、`page_checkstates`、`pages`、`run_bots`、`runs`、`schedules`、`threads`、`topic_claims`、`topic_decisions`、`topic_tracks`、`topics`
+- **Schema vnull（17 张 STRICT 表）**：`attention_items`、`bots`、`messages`、`page_annotations`、`page_block_revisions`、`page_block_suggestions`、`page_blocks`、`page_checkstates`、`pages`、`run_bots`、`runs`、`schedules`、`threads`、`topic_claims`、`topic_decisions`、`topic_tracks`、`topics`
 - **工具注册表（13 个）**：`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_topics (read)`、`manage_schedule (control)`、`read_page (read)`、`read_topic_memory (read)`、`request_user_decision (control)`、`stop_worker (control)`、`web_fetch (read)`、`web_search (read)`、`write_memory (write)`、`write_page (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
 - **HTTP 契约路由（33 条）**：

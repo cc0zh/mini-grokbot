@@ -40,7 +40,7 @@ const topicDecisionStatuses = sqlEnum(topicDecisionStatusSchema.options);
 const topicTrackStatuses = sqlEnum(topicTrackStatusSchema.options);
 const topicClaimStatuses = sqlEnum(topicClaimStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-const schemaVersion = 16;
+export const SCHEMA_VERSION = 16;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const threadsDefinition = `(
@@ -398,10 +398,10 @@ export function openDatabase(path: string): DatabaseSync {
       version !== 13 &&
       version !== 14 &&
       version !== 15 &&
-      version !== schemaVersion
+      version !== SCHEMA_VERSION
     ) {
       throw new Error(
-        `数据库版本 ${version} 不兼容（需要 ${schemaVersion}）；请删除数据库文件后重启。`,
+        `数据库版本 ${version} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
       );
     }
 
@@ -430,7 +430,7 @@ export function openDatabase(path: string): DatabaseSync {
     ) {
       throw new Error(`数据库版本 ${version} 升级失败：外键检查不通过。`);
     }
-    db.exec(`PRAGMA user_version = ${schemaVersion}; COMMIT; PRAGMA foreign_keys = ON;`);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON;`);
     return db;
   } catch (error) {
     db.close();

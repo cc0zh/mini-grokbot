@@ -23,7 +23,7 @@
     "web -> contracts"
   ],
   "legacyDebt": [],
-  "schemaVersion": 16,
+  "schemaVersion": null,
   "tables": [
     "attention_items",
     "bots",
