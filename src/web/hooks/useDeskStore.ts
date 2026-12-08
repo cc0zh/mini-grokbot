@@ -284,6 +284,11 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       setBannerError("");
       try {
         await api.resolveAttention(item.id, decision, note);
+        setDesk((prev) =>
+          prev
+            ? { ...prev, attentionItems: prev.attentionItems.filter((a) => a.id !== item.id) }
+            : prev,
+        );
         setDecisionNotes((prev) => {
           if (!(item.id in prev)) return prev;
           const next = { ...prev };
