@@ -71,7 +71,7 @@ async function runChild(dbPath) {
 export default async function verifySchemaVersion() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schema-"));
   try {
-    for (const version of [0, 1, 2, 3, 10, 12, 16]) {
+    for (const version of [0, 1, 2, 3, 10, 12, 17]) {
       const dbPath = join(dir, `legacy-v${version}.sqlite`);
       const fixture = new DatabaseSync(dbPath);
       try {
@@ -94,7 +94,7 @@ export default async function verifySchemaVersion() {
         result.stderr.includes("删除数据库文件"),
         `stderr names the remedy (删除数据库文件); got: ${result.stderr}`,
       );
-      assert.match(result.stderr, new RegExp(`数据库版本 ${version} 不兼容（需要 15）`));
+      assert.match(result.stderr, new RegExp(`数据库版本 ${version} 不兼容（需要 16）`));
       assert.equal(after, before, "DB file bytes unchanged");
       const check = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -112,7 +112,7 @@ export default async function verifySchemaVersion() {
     assert(JSON.parse(started.stdout).port > 0, "fresh database reaches ready");
     const check = new DatabaseSync(fresh, { readOnly: true });
     try {
-      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 15);
+      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 16);
     } finally {
       check.close();
     }
