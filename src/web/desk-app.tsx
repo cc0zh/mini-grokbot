@@ -337,9 +337,11 @@ export function CommandDeskApp({
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: 12 }}
                 transition={{ type: "spring", stiffness: 460, damping: 38, mass: 0.75 }}
-                {...(isSplitPageOpen
-                  ? { style: { width: `${(splitPane.ratio * 100).toFixed(2)}%` } }
-                  : {})}
+                style={
+                  isSplitPageOpen
+                    ? { width: `${(splitPane.ratio * 100).toFixed(2)}%` }
+                    : { width: "100%" }
+                }
                 className={`surface-pane flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl ${isFullscreenPageOpen ? "flex-1" : "shrink-0"}`}
               >
                 {/* Right Pane Top Tab Bar */}
