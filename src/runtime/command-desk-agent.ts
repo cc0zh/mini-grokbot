@@ -106,11 +106,13 @@ export function createDeskAgentRunner({
 
     async runSecretaryTurn(input: SecretaryTurnInput): Promise<SecretaryTurnOutput> {
       const blockedToolAttempts: DeskBlockedToolAttempt[] = [];
-      let dispatchedTopicId: string | undefined;
-      let dispatchedBrief: string | undefined;
-      let dispatchedPrompt: string | undefined;
-      let workerSessionId: string | undefined;
-      let attentionItemId: string | undefined;
+      const dispatchedWorkers: Array<{
+        topicId: string;
+        workerSessionId?: string;
+        attentionItemId?: string;
+        brief?: string;
+        prompt: string;
+      }> = [];
 
       const secretaryGate = createToolGate({
         runId: input.runId,
@@ -128,16 +130,16 @@ export function createDeskAgentRunner({
             ...args,
             requiresApproval: args.requiresApproval ?? false,
           });
-          dispatchedTopicId = args.topicId;
-          dispatchedBrief = args.brief;
-          dispatchedPrompt = args.prompt || args.task;
-          if (res.accepted) {
-            workerSessionId = res.workerSessionId;
-          } else {
-            if (res.code === "approval_required") {
-              attentionItemId = res.attentionItemId;
-            }
-          }
+          dispatchedWorkers.push({
+            topicId: args.topicId,
+            ...(args.brief ? { brief: args.brief } : {}),
+            prompt: args.prompt || args.task,
+            ...(res.accepted
+              ? { workerSessionId: res.workerSessionId }
+              : res.code === "approval_required"
+                ? { attentionItemId: res.attentionItemId }
+                : {}),
+          });
           return res;
         },
       });
@@ -170,7 +172,7 @@ export function createDeskAgentRunner({
       const agent = new Agent({
         initialState: { model, systemPrompt, tools: activeSecretaryTools },
         steeringMode: "all",
-        toolExecution: "sequential",
+        toolExecution: "parallel",
         streamFn,
       });
 
@@ -268,14 +270,20 @@ export function createDeskAgentRunner({
         }),
       );
 
+      const lastDispatched = dispatchedWorkers.at(-1);
       return {
         replyText: replyText.trim() || "已处理请求。",
         blockedToolAttempts,
-        ...(dispatchedTopicId ? { dispatchedTopicId } : {}),
-        ...(dispatchedBrief ? { dispatchedBrief } : {}),
-        ...(dispatchedPrompt ? { dispatchedPrompt } : {}),
-        ...(workerSessionId ? { workerSessionId } : {}),
-        ...(attentionItemId ? { attentionItemId } : {}),
+        ...(dispatchedWorkers.length > 0 ? { dispatchedWorkers } : {}),
+        ...(lastDispatched?.topicId ? { dispatchedTopicId: lastDispatched.topicId } : {}),
+        ...(lastDispatched?.brief ? { dispatchedBrief: lastDispatched.brief } : {}),
+        ...(lastDispatched?.prompt ? { dispatchedPrompt: lastDispatched.prompt } : {}),
+        ...(lastDispatched?.workerSessionId
+          ? { workerSessionId: lastDispatched.workerSessionId }
+          : {}),
+        ...(lastDispatched?.attentionItemId
+          ? { attentionItemId: lastDispatched.attentionItemId }
+          : {}),
       };
     },
 

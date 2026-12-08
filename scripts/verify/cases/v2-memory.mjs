@@ -180,8 +180,8 @@ export default async function verifyV2Memory() {
               "worker prompt must contain high-priority hard rules",
             );
             assert(
-              lastUserText.indexOf("<history>") < lastUserText.indexOf("<hard-rules"),
-              "<hard-rules> must sit after <history>",
+              lastUserText.indexOf("<hard-rules") < lastUserText.indexOf("<history>"),
+              "<hard-rules> must sit in stable prefix before <history>",
             );
             sendToolCall("memory_upsert", {
               summary: "高并发题目需量化 QPS 与 P99",
@@ -276,6 +276,7 @@ export default async function verifyV2Memory() {
       const globalRuleRes = await api("/api/v1/desk/memory", {
         method: "POST",
         body: {
+          action: "create",
           scope: "global",
           kind: "rule",
           summary: "所有结论必须给可验证出处",
@@ -288,6 +289,7 @@ export default async function verifyV2Memory() {
       const topicRuleRes = await api("/api/v1/desk/memory", {
         method: "POST",
         body: {
+          action: "create",
           scope: "topic",
           topicId: topicA.id,
           kind: "rule",
@@ -302,6 +304,7 @@ export default async function verifyV2Memory() {
         await api("/api/v1/desk/memory", {
           method: "POST",
           body: {
+            action: "create",
             scope: "topic",
             topicId: topicB.id,
             kind: "rule",
@@ -324,17 +327,22 @@ export default async function verifyV2Memory() {
       assert(topicRulesMd.includes("简历只保留后端与 AI Agent 项目"));
 
       // Dry-run open-mirror endpoint
-      const openGlobalRes = await api("/api/v1/desk/memory/open-mirror", {
+      const openGlobalRes = await api("/api/v1/desk/actions", {
         method: "POST",
-        body: { scope: "global", file: "RULES.md" },
+        body: { action: "open_memory_mirror", scope: "global", file: "RULES.md" },
       });
       assert.equal(openGlobalRes.status, 200);
       assert.equal(openGlobalRes.body.opened, true);
       assert(openGlobalRes.body.path.endsWith("RULES.md"));
 
-      const openTopicRes = await api("/api/v1/desk/memory/open-mirror", {
+      const openTopicRes = await api("/api/v1/desk/actions", {
         method: "POST",
-        body: { scope: "topic", topicId: topicA.id, file: "MEMORY.md" },
+        body: {
+          action: "open_memory_mirror",
+          scope: "topic",
+          topicId: topicA.id,
+          file: "MEMORY.md",
+        },
       });
       assert.equal(openTopicRes.status, 200);
       assert.equal(openTopicRes.body.opened, true);
@@ -501,7 +509,10 @@ export default async function verifyV2Memory() {
         assert.equal(exp2.supersededItem.status, "superseded");
         assert.equal(exp2.supersededItem.supersededBy, exp2.item.id);
 
-        const delRes = await api(`/api/v1/desk/memory/${exp2.item.id}`, { method: "DELETE" });
+        const delRes = await api("/api/v1/desk/memory", {
+          method: "POST",
+          body: { action: "delete", memoryId: exp2.item.id },
+        });
         assert.equal(delRes.status, 200);
         assert.equal(delRes.body.deleted, true);
         assert.deepEqual(delRes.body.restoredIds, [exp1.item.id]);
@@ -520,7 +531,10 @@ export default async function verifyV2Memory() {
         );
 
         // Clean up exp1 before live turn check
-        await api(`/api/v1/desk/memory/${exp1.item.id}`, { method: "DELETE" });
+        await api("/api/v1/desk/memory", {
+          method: "POST",
+          body: { action: "delete", memoryId: exp1.item.id },
+        });
 
         // KV Cache static hash & <hard-rules> ordering + handoff anchor check
         const hash1 = createHash("sha256").update(SECRETARY_SYSTEM_PROMPT).digest("hex");
@@ -547,9 +561,9 @@ export default async function verifyV2Memory() {
           "SECRETARY_SYSTEM_PROMPT must remain 100% static",
         );
         assert(
-          secPrompt.userPrompt.indexOf("<history>") <
-            secPrompt.userPrompt.indexOf('<hard-rules priority="must-follow">'),
-          "secretary <hard-rules> must sit strictly after <history>",
+          secPrompt.userPrompt.indexOf('<hard-rules priority="must-follow">') <
+            secPrompt.userPrompt.indexOf("<history>"),
+          "secretary <hard-rules> must sit in stable prefix before <history>",
         );
 
         const workerPrompt = buildWorkerUserPrompt({
@@ -564,9 +578,9 @@ export default async function verifyV2Memory() {
           contextWindow: 128_000,
         });
         assert(
-          workerPrompt.userPrompt.indexOf("<history>") <
-            workerPrompt.userPrompt.indexOf('<hard-rules priority="must-follow">'),
-          "worker <hard-rules> must sit after <history>",
+          workerPrompt.userPrompt.indexOf('<hard-rules priority="must-follow">') <
+            workerPrompt.userPrompt.indexOf("<history>"),
+          "worker <hard-rules> must sit in stable prefix before <history>",
         );
 
         // Handoff anchors open attention items & retains hard rules after rolling
@@ -589,9 +603,9 @@ export default async function verifyV2Memory() {
           payload: { summary: "终面时间是否选周四上午" },
         });
       });
-      const handoffRes = await api("/api/v1/desk/sessions/secretary/handoff", {
+      const handoffRes = await api("/api/v1/desk/actions", {
         method: "POST",
-        body: { reason: "阈值触发交接" },
+        body: { action: "handoff_session", threadId: "secretary", reason: "阈值触发交接" },
       });
       assert.equal(handoffRes.status, 200);
       assert.equal(handoffRes.body.rolled, true);

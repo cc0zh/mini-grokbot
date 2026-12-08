@@ -122,9 +122,11 @@ export function resolveAttentionItemOp(
       const task =
         typeof item.payload.prompt === "string" && item.payload.prompt.trim()
           ? item.payload.prompt
-          : typeof item.payload.task === "string" && item.payload.task.trim()
-            ? item.payload.task
-            : "执行已确认的主题任务";
+          : typeof item.payload.taskPrompt === "string" && item.payload.taskPrompt.trim()
+            ? item.payload.taskPrompt
+            : typeof item.payload.task === "string" && item.payload.task.trim()
+              ? item.payload.task
+              : "执行已确认的主题任务";
       const lifecycleMode =
         item.payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral";
       const dispatch = ctx.desk.dispatchWorker({

@@ -97,11 +97,9 @@ export function buildScheduleDigestInput(
       memoryRuleSummaries: [...rules.globalRules, ...rules.topicRules].map((r) => r.summary),
       memoryExperienceSummaries: experiences.map((item) => item.summary),
       taskPrompt: schedule.taskPrompt,
-      workerReceipts: workers.map((w) => ({
-        id: w.id,
-        state: w.workerState,
-        receipt: w.lastReceipt?.summary ?? null,
-      })),
+      workerReceipts: workers
+        .filter((w) => w.lastReceipt !== null)
+        .map((w) => ({ id: w.id, state: w.workerState, receipt: w.lastReceipt?.summary ?? null })),
     });
   }, "BEGIN");
 }
@@ -236,7 +234,11 @@ export function runScheduleNowOp(
     | ReturnType<CommandDeskService["evaluateSchedule"]>
     | { executed: false; reason: "focus_lease_active"; attentionCreated: false },
   scheduleId: string,
-  options: { digestInput?: string; nowMs?: number } = {},
+  options: {
+    digestInput?: string;
+    nowMs?: number;
+    onLaunchWorker?: (workerSessionId: string, taskPrompt: string) => void;
+  } = {},
 ): { status: 200; data: DeskRunScheduleResponse } | { status: 404; code: "schedule_not_found" } {
   const schedule = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
   if (!schedule) return { status: 404, code: "schedule_not_found" };
@@ -260,6 +262,9 @@ export function runScheduleNowOp(
         topicId: schedule.topicId,
         attentionItemId: evalRes.attentionItemId,
       });
+      if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
+        options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);
+      }
     }
   }
   return {

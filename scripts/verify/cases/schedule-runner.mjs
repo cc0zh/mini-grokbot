@@ -45,6 +45,7 @@ export default async function verifyScheduleRunner() {
 
     // 1. Reject bad cadence (409) & lone surrogate (400)
     const badCadence = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "create",
       topicId,
       kind: "recurring",
       cronExpr: "invalid-cron-syntax",
@@ -54,6 +55,7 @@ export default async function verifyScheduleRunner() {
     assert.equal(badCadence.json.error.code, "invalid_schedule_cadence");
 
     const badSurrogate = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "create",
       topicId,
       kind: "recurring",
       cronExpr: "every:1h",
@@ -64,6 +66,7 @@ export default async function verifyScheduleRunner() {
 
     // 2. Real background ScheduleRunner fires due `once` schedule -> transitions to completed once
     const onceRes = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "create",
       topicId,
       kind: "once",
       runAt: new Date(Date.now() + 25).toISOString(),
@@ -94,14 +97,16 @@ export default async function verifyScheduleRunner() {
     assert.equal(snapLater.json.attentionItems.length, 1);
 
     // Attempting to resume completed schedule returns 409
-    const resumeCompleted = await api(service.app, "PATCH", `/api/v1/desk/schedules/${onceId}`, {
+    const resumeCompleted = await api(service.app, "POST", "/api/v1/desk/schedules", {
       action: "resume",
+      scheduleId: onceId,
     });
     assert.equal(resumeCompleted.status, 409);
     assert.equal(resumeCompleted.json.error.code, "schedule_already_completed");
 
     // 3. Recurring digest dedupe: unchanged = 0 new attention items, changed = 1 new attention item
     const recRes = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "create",
       topicId,
       kind: "recurring",
       cronExpr: "every:1h",
@@ -110,13 +115,19 @@ export default async function verifyScheduleRunner() {
     assert.equal(recRes.status, 201);
     const recId = recRes.json.id;
 
-    const run1 = await api(service.app, "POST", `/api/v1/desk/schedules/${recId}/run`, {});
+    const run1 = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: recId,
+    });
     assert.equal(run1.status, 200);
     assert.equal(run1.json.executed, true);
     assert.equal(run1.json.changed, true);
     assert.equal(run1.json.attentionCreated, true);
 
-    const run2 = await api(service.app, "POST", `/api/v1/desk/schedules/${recId}/run`, {});
+    const run2 = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: recId,
+    });
     assert.equal(run2.status, 200);
     assert.equal(run2.json.executed, true);
     assert.equal(run2.json.changed, false);
@@ -124,6 +135,7 @@ export default async function verifyScheduleRunner() {
 
     // Add topic memory item -> digest changes -> next run creates 1 attention item
     const addMemory = await api(service.app, "POST", "/api/v1/desk/memory", {
+      action: "create",
       scope: "topic",
       topicId,
       kind: "experience",
@@ -132,7 +144,10 @@ export default async function verifyScheduleRunner() {
     });
     assert.equal(addMemory.status, 201);
 
-    const run3 = await api(service.app, "POST", `/api/v1/desk/schedules/${recId}/run`, {});
+    const run3 = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: recId,
+    });
     assert.equal(run3.status, 200);
     assert.equal(run3.json.executed, true);
     assert.equal(run3.json.changed, true);
@@ -140,7 +155,9 @@ export default async function verifyScheduleRunner() {
 
     // 4. Focus Lease protection: touching focus lease blocks schedule until expiry
     service.desk.touchTopicFocusLease(topicId);
-    const blockedByLease = await api(service.app, "POST", `/api/v1/desk/schedules/${recId}/run`, {
+    const blockedByLease = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: recId,
       digestInput: "lease-test-digest",
     });
     assert.equal(blockedByLease.status, 200);
@@ -148,7 +165,9 @@ export default async function verifyScheduleRunner() {
     assert.equal(blockedByLease.json.reason, "focus_lease_active");
 
     await sleep(260);
-    const afterLease = await api(service.app, "POST", `/api/v1/desk/schedules/${recId}/run`, {
+    const afterLease = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: recId,
       digestInput: "lease-test-digest",
     });
     assert.equal(afterLease.status, 200);
@@ -162,30 +181,34 @@ export default async function verifyScheduleRunner() {
       workerState: "human_taken_over",
     });
     assert.equal(worker.workerState, "human_taken_over");
-    const blockedByTakeover = await api(
-      service.app,
-      "POST",
-      `/api/v1/desk/schedules/${recId}/run`,
-      { digestInput: "takeover-digest" },
-    );
+    const blockedByTakeover = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: recId,
+      digestInput: "takeover-digest",
+    });
     assert.equal(blockedByTakeover.status, 200);
     assert.equal(blockedByTakeover.json.executed, false);
     assert.equal(blockedByTakeover.json.reason, "worker_human_taken_over");
 
     // 6. Pause, resume, delete REST CRUD
-    const paused = await api(service.app, "PATCH", `/api/v1/desk/schedules/${recId}`, {
+    const paused = await api(service.app, "POST", "/api/v1/desk/schedules", {
       action: "pause",
+      scheduleId: recId,
     });
     assert.equal(paused.status, 200);
     assert.equal(paused.json.status, "paused");
 
-    const resumed = await api(service.app, "PATCH", `/api/v1/desk/schedules/${recId}`, {
+    const resumed = await api(service.app, "POST", "/api/v1/desk/schedules", {
       action: "resume",
+      scheduleId: recId,
     });
     assert.equal(resumed.status, 200);
     assert.equal(resumed.json.status, "active");
 
-    const deleted = await api(service.app, "DELETE", `/api/v1/desk/schedules/${recId}`);
+    const deleted = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "delete",
+      scheduleId: recId,
+    });
     assert.equal(deleted.status, 200);
     assert.equal(deleted.json.deleted, true);
 

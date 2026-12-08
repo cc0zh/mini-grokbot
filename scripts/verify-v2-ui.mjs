@@ -267,9 +267,7 @@ try {
     });
 
     const openResPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/v1/desk/projects/topic-interview/workspace/open") &&
-        res.request().method() === "POST",
+      (res) => res.url().includes("/api/v1/desk/actions") && res.request().method() === "POST",
     );
     await page.getByTestId("file-open-native-btn").click();
     const openRes = await openResPromise;

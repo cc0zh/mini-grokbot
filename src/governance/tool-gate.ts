@@ -18,7 +18,7 @@ export type ToolGateDenialCode =
   | "cross_topic_denied"
   | "scope_forbidden";
 
-const TOOL_GATE_DENIAL_CODE_SET = new Set<string>([
+const DENIAL_CODES = new Set<string>([
   "secretary_tool_forbidden",
   "worker_control_tool_forbidden",
   "capability_not_mounted",
@@ -26,13 +26,32 @@ const TOOL_GATE_DENIAL_CODE_SET = new Set<string>([
   "scope_forbidden",
 ]);
 
+export function formatToolGateDenialReason(
+  code: ToolGateDenialCode,
+  toolName: string,
+  detail?: string,
+): string {
+  switch (code) {
+    case "secretary_tool_forbidden":
+      return `Secretary cannot execute "${toolName}" directly; dispatch a project Worker with dispatch_worker instead.`;
+    case "worker_control_tool_forbidden":
+      return `Worker cannot invoke control-plane tool "${toolName}"; use escalate_to_secretary or request_user_decision instead.`;
+    case "capability_not_mounted":
+      return `Tool "${toolName}" requires a capability pack that is not mounted on this project${detail ? ` (${detail})` : ""}.`;
+    case "cross_topic_denied":
+      return `Tool "${toolName}" attempted cross-project access outside the bound topic${detail ? ` (${detail})` : ""}.`;
+    case "scope_forbidden":
+      return `Tool "${toolName}" cannot write outside the current topic scope${detail ? ` (${detail})` : ""}.`;
+  }
+}
+
 export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode | null {
   if (!result || typeof result !== "object") return null;
   const details = (result as { details?: unknown }).details;
   if (!details || typeof details !== "object") return null;
   const rec = details as { accepted?: unknown; code?: unknown };
   if (rec.accepted !== false || typeof rec.code !== "string") return null;
-  return TOOL_GATE_DENIAL_CODE_SET.has(rec.code) ? (rec.code as ToolGateDenialCode) : null;
+  return DENIAL_CODES.has(rec.code) ? (rec.code as ToolGateDenialCode) : null;
 }
 
 export interface ToolGateContext {
@@ -49,9 +68,9 @@ export interface ToolGateContext {
 
 function extractTopicIdFromArgs(args: unknown): string | undefined {
   if (!args || typeof args !== "object") return undefined;
-  const record = args as Record<string, unknown>;
-  if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
-  if (typeof record.topic_id === "string" && record.topic_id.length > 0) return record.topic_id;
+  const rec = args as Record<string, unknown>;
+  if (typeof rec.topicId === "string" && rec.topicId.length > 0) return rec.topicId;
+  if (typeof rec.topic_id === "string" && rec.topic_id.length > 0) return rec.topic_id;
   return undefined;
 }
 
@@ -60,6 +79,7 @@ export type ToolGateDecision =
   | {
       allowed: false;
       code: ToolGateDenialCode;
+      reason: string;
       trustLevel: TrustLevel;
       hop: number;
       idempotencyKey: string;
@@ -76,13 +96,8 @@ function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`);
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`);
   return `{${entries.join(",")}}`;
-}
-
-function computeIdempotencyKey(runId: string, toolName: string, args: unknown): string {
-  const digest = createHash("sha256").update(stableJson(args)).digest("hex").slice(0, 16);
-  return `${runId}:${toolName}:${digest}`;
 }
 
 export function createToolGate(context: ToolGateContext): ToolGate {
@@ -115,15 +130,24 @@ export function createToolGate(context: ToolGateContext): ToolGate {
     risk: ToolRisk,
     code: ToolGateDenialCode,
     idempotencyKey: string,
+    detail?: string,
   ): ToolGateDecision => {
     logDecision(toolName, risk, "deny", code);
-    return { allowed: false, code, trustLevel, hop: context.hop, idempotencyKey };
+    return {
+      allowed: false,
+      code,
+      reason: formatToolGateDenialReason(code, toolName, detail),
+      trustLevel,
+      hop: context.hop,
+      idempotencyKey,
+    };
   };
 
   return {
     trustLevel,
     evaluate(toolName: string, risk: ToolRisk, args: unknown): ToolGateDecision {
-      const idempotencyKey = computeIdempotencyKey(context.runId, toolName, args);
+      const digest = createHash("sha256").update(stableJson(args)).digest("hex").slice(0, 16);
+      const idempotencyKey = `${context.runId}:${toolName}:${digest}`;
       const sessionKind: SessionKind = context.sessionKind ?? "worker";
 
       if (sessionKind === "secretary" || sessionKind === "standalone") {
@@ -137,10 +161,10 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         if (toolName === "memory_upsert" && args && typeof args === "object") {
           const rec = args as Record<string, unknown>;
           if (rec.scope === "global") {
-            return deny(toolName, risk, "scope_forbidden", idempotencyKey);
+            return deny(toolName, risk, "scope_forbidden", idempotencyKey, "global scope");
           }
           if (typeof rec.topicId === "string" && rec.topicId !== context.topicId) {
-            return deny(toolName, risk, "scope_forbidden", idempotencyKey);
+            return deny(toolName, risk, "scope_forbidden", idempotencyKey, `target ${rec.topicId}`);
           }
         }
         if (context.capabilityRegistry) {
@@ -148,10 +172,22 @@ export function createToolGate(context: ToolGateContext): ToolGate {
           const explicitTarget =
             context.resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
           if (!context.topicId) {
-            return deny(toolName, risk, "cross_topic_denied", idempotencyKey);
+            return deny(
+              toolName,
+              risk,
+              "cross_topic_denied",
+              idempotencyKey,
+              "missing actor topicId",
+            );
           }
           if (explicitTarget !== undefined && explicitTarget !== context.topicId) {
-            return deny(toolName, risk, "cross_topic_denied", idempotencyKey);
+            return deny(
+              toolName,
+              risk,
+              "cross_topic_denied",
+              idempotencyKey,
+              `actor=${context.topicId}, target=${explicitTarget}`,
+            );
           }
           if (requiredPack) {
             const access = context.capabilityRegistry.assertAccess({
@@ -160,7 +196,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
               requiredPack,
             });
             if (!access.allowed) {
-              return deny(toolName, risk, access.code, idempotencyKey);
+              return deny(toolName, risk, access.code, idempotencyKey, requiredPack);
             }
           }
         }
@@ -187,6 +223,7 @@ export function wrapToolsWithGate(
         const payload = {
           accepted: false,
           code: decision.code,
+          reason: decision.reason,
           trustLevel: decision.trustLevel,
           hop: decision.hop,
         };

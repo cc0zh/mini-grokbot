@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
 import type { DeskQueuedUpdate } from "../orchestration/desk-types.js";
-import { decodeText, encodeText } from "./storage-text.js";
+import { decodeText, encodeText, stmt } from "./storage-text.js";
 
 export interface QueuedUserMessageItem {
   id: number;
@@ -24,15 +25,19 @@ export function enqueuePendingUserMessage(
     message: UserMessage;
   },
 ): void {
-  db.prepare(
-    `INSERT INTO pending_user_queue (thread_id, submission_id, text, topic_id, message_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+  stmt(
+    db,
+    `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
+     VALUES ('user_queue', ?, ?, 0, ?, ?, ?)`,
   ).run(
     input.threadId,
-    input.submissionId,
+    `${input.submissionId}:${randomUUID().slice(0, 8)}`,
     encodeText(input.text),
-    input.topicId ?? null,
-    JSON.stringify(input.message),
+    JSON.stringify({
+      submissionId: input.submissionId,
+      ...(input.topicId ? { topicId: input.topicId } : {}),
+      message: input.message,
+    }),
     nowIso(),
   );
 }
@@ -41,33 +46,37 @@ export function shiftPendingUserMessage(
   db: DatabaseSync,
   threadId: string,
 ): QueuedUserMessageItem | null {
-  const row = db
-    .prepare(
-      `SELECT id, thread_id, submission_id, text, topic_id, message_json
-       FROM pending_user_queue
-       WHERE thread_id = ?
-       ORDER BY id ASC
-       LIMIT 1`,
-    )
-    .get(threadId);
+  const row = stmt(
+    db,
+    `SELECT id, scope_key, text, payload_json
+     FROM runtime_queue
+     WHERE queue_kind = 'user_queue' AND scope_key = ?
+     ORDER BY id ASC LIMIT 1`,
+  ).get(threadId);
   if (!row) return null;
-  db.prepare("DELETE FROM pending_user_queue WHERE id = ?").run(Number(row.id));
-  const topicId = row.topic_id ? String(row.topic_id) : undefined;
+  stmt(db, "DELETE FROM runtime_queue WHERE id = ?").run(Number(row.id));
+  const payload = JSON.parse(String(row.payload_json)) as {
+    submissionId: string;
+    topicId?: string;
+    message: UserMessage;
+  };
   return {
     id: Number(row.id),
-    threadId: String(row.thread_id),
-    submissionId: String(row.submission_id),
+    threadId: String(row.scope_key),
+    submissionId: payload.submissionId,
     text: String(decodeText(row.text)),
-    ...(topicId ? { topicId } : {}),
-    message: JSON.parse(String(row.message_json)) as UserMessage,
+    ...(payload.topicId ? { topicId: payload.topicId } : {}),
+    message: payload.message,
   };
 }
 
 export function clearPendingUserQueue(db: DatabaseSync, threadId?: string): void {
   if (threadId) {
-    db.prepare("DELETE FROM pending_user_queue WHERE thread_id = ?").run(threadId);
+    stmt(db, "DELETE FROM runtime_queue WHERE queue_kind = 'user_queue' AND scope_key = ?").run(
+      threadId,
+    );
   } else {
-    db.prepare("DELETE FROM pending_user_queue").run();
+    stmt(db, "DELETE FROM runtime_queue WHERE queue_kind = 'user_queue'").run();
   }
 }
 
@@ -76,16 +85,15 @@ export function getSteeredReceipt(
   threadId: string,
   submissionId: string,
 ): { text: string; response: DeskSendMessageResponse } | null {
-  const row = db
-    .prepare(
-      `SELECT text, response_json FROM steered_receipts
-       WHERE thread_id = ? AND submission_id = ?`,
-    )
-    .get(threadId, submissionId);
+  const row = stmt(
+    db,
+    `SELECT text, payload_json FROM runtime_queue
+     WHERE queue_kind = 'steered_receipt' AND scope_key = ? AND item_key = ?`,
+  ).get(threadId, submissionId);
   if (!row) return null;
   return {
     text: String(decodeText(row.text)),
-    response: JSON.parse(String(row.response_json)) as DeskSendMessageResponse,
+    response: JSON.parse(String(row.payload_json)) as DeskSendMessageResponse,
   };
 }
 
@@ -96,13 +104,12 @@ export function saveSteeredReceipt(
   text: string,
   response: DeskSendMessageResponse,
 ): void {
-  db.prepare(
-    `INSERT INTO steered_receipts (thread_id, submission_id, text, response_json, created_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(thread_id, submission_id) DO UPDATE SET
-       text = excluded.text,
-       response_json = excluded.response_json,
-       created_at = excluded.created_at`,
+  stmt(
+    db,
+    `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
+     VALUES ('steered_receipt', ?, ?, 0, ?, ?, ?)
+     ON CONFLICT(queue_kind, scope_key, item_key) DO UPDATE SET
+       text = excluded.text, payload_json = excluded.payload_json, created_at = excluded.created_at`,
   ).run(threadId, submissionId, encodeText(text), JSON.stringify(response), nowIso());
 }
 
@@ -111,50 +118,62 @@ export function upsertPendingUpdate(
   dedupKey: string,
   update: DeskQueuedUpdate,
 ): void {
-  db.prepare(
-    `INSERT INTO pending_updates (dedup_key, wake_secretary, payload_json, created_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(dedup_key) DO UPDATE SET
-       wake_secretary = excluded.wake_secretary,
-       payload_json = excluded.payload_json,
-       created_at = excluded.created_at`,
+  stmt(
+    db,
+    `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
+     VALUES ('pending_update', 'desk', ?, ?, '', ?, ?)
+     ON CONFLICT(queue_kind, scope_key, item_key) DO UPDATE SET
+       flag = excluded.flag, payload_json = excluded.payload_json, created_at = excluded.created_at`,
   ).run(dedupKey, update.wakeSecretary ? 1 : 0, JSON.stringify(update), nowIso());
 }
 
 export function hasPendingUpdate(db: DatabaseSync, dedupKey: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM pending_updates WHERE dedup_key = ?").get(dedupKey));
+  return Boolean(
+    stmt(
+      db,
+      "SELECT 1 FROM runtime_queue WHERE queue_kind = 'pending_update' AND scope_key = 'desk' AND item_key = ?",
+    ).get(dedupKey),
+  );
 }
 
 export function listPendingUpdates(
   db: DatabaseSync,
 ): Array<{ dedupKey: string; update: DeskQueuedUpdate }> {
-  return db
-    .prepare("SELECT dedup_key, payload_json FROM pending_updates ORDER BY rowid ASC")
+  return stmt(
+    db,
+    "SELECT item_key, payload_json FROM runtime_queue WHERE queue_kind = 'pending_update' ORDER BY id ASC",
+  )
     .all()
     .map((row) => ({
-      dedupKey: String(row.dedup_key),
+      dedupKey: String(row.item_key),
       update: JSON.parse(String(row.payload_json)) as DeskQueuedUpdate,
     }));
 }
 
 export function hasWakePendingUpdates(db: DatabaseSync): boolean {
   return Boolean(
-    db.prepare("SELECT 1 FROM pending_updates WHERE wake_secretary = 1 LIMIT 1").get(),
+    stmt(
+      db,
+      "SELECT 1 FROM runtime_queue WHERE queue_kind = 'pending_update' AND flag = 1 LIMIT 1",
+    ).get(),
   );
 }
 
 export function deletePendingUpdate(db: DatabaseSync, dedupKey: string): void {
-  db.prepare("DELETE FROM pending_updates WHERE dedup_key = ?").run(dedupKey);
+  stmt(
+    db,
+    "DELETE FROM runtime_queue WHERE queue_kind = 'pending_update' AND scope_key = 'desk' AND item_key = ?",
+  ).run(dedupKey);
 }
 
 export function clearPendingUpdates(db: DatabaseSync): void {
-  db.prepare("DELETE FROM pending_updates").run();
+  stmt(db, "DELETE FROM runtime_queue WHERE queue_kind = 'pending_update'").run();
 }
 
 export function getTakeoverBaseline(db: DatabaseSync, workerSessionId: string): string | null {
-  const row = db
-    .prepare("SELECT takeover_baseline_msg_id FROM worker_runtime_meta WHERE worker_session_id = ?")
-    .get(workerSessionId);
+  const row = stmt(db, "SELECT takeover_baseline_msg_id FROM threads WHERE id = ?").get(
+    workerSessionId,
+  );
   return row && row.takeover_baseline_msg_id != null ? String(row.takeover_baseline_msg_id) : null;
 }
 
@@ -163,58 +182,46 @@ export function setTakeoverBaseline(
   workerSessionId: string,
   messageId: string | null,
 ): void {
-  db.prepare(
-    `INSERT INTO worker_runtime_meta (worker_session_id, takeover_baseline_msg_id, auto_retry_count, updated_at)
-     VALUES (?, ?, 0, ?)
-     ON CONFLICT(worker_session_id) DO UPDATE SET
-       takeover_baseline_msg_id = excluded.takeover_baseline_msg_id,
-       updated_at = excluded.updated_at`,
-  ).run(workerSessionId, messageId, nowIso());
+  stmt(db, "UPDATE threads SET takeover_baseline_msg_id = ?, updated_at = ? WHERE id = ?").run(
+    messageId,
+    nowIso(),
+    workerSessionId,
+  );
 }
 
 export function clearTakeoverBaseline(db: DatabaseSync, workerSessionId: string): void {
-  db.prepare(
-    `UPDATE worker_runtime_meta SET takeover_baseline_msg_id = NULL, updated_at = ?
-     WHERE worker_session_id = ?`,
-  ).run(nowIso(), workerSessionId);
+  setTakeoverBaseline(db, workerSessionId, null);
 }
 
 export function getAutoRetryCount(db: DatabaseSync, workerSessionId: string): number {
-  const row = db
-    .prepare("SELECT auto_retry_count FROM worker_runtime_meta WHERE worker_session_id = ?")
-    .get(workerSessionId);
-  return row ? Number(row.auto_retry_count) : 0;
+  const row = stmt(db, "SELECT auto_retry_count FROM threads WHERE id = ?").get(workerSessionId);
+  return row ? Number(row.auto_retry_count ?? 0) : 0;
 }
 
 export function setAutoRetryCount(db: DatabaseSync, workerSessionId: string, count: number): void {
-  db.prepare(
-    `INSERT INTO worker_runtime_meta (worker_session_id, takeover_baseline_msg_id, auto_retry_count, updated_at)
-     VALUES (?, NULL, ?, ?)
-     ON CONFLICT(worker_session_id) DO UPDATE SET
-       auto_retry_count = excluded.auto_retry_count,
-       updated_at = excluded.updated_at`,
-  ).run(workerSessionId, count, nowIso());
+  stmt(db, "UPDATE threads SET auto_retry_count = ?, updated_at = ? WHERE id = ?").run(
+    count,
+    nowIso(),
+    workerSessionId,
+  );
 }
 
 export function resetAllAutoRetryCounts(db: DatabaseSync): void {
-  db.prepare("UPDATE worker_runtime_meta SET auto_retry_count = 0, updated_at = ?").run(nowIso());
+  stmt(db, "UPDATE threads SET auto_retry_count = 0, updated_at = ?").run(nowIso());
 }
 
 export function getTopicFocusLease(db: DatabaseSync, topicId: string): number | null {
-  const row = db
-    .prepare("SELECT expires_at_ms FROM topic_focus_leases WHERE topic_id = ?")
-    .get(topicId);
-  return row ? Number(row.expires_at_ms) : null;
+  const row = stmt(db, "SELECT focus_expires_at_ms FROM topics WHERE id = ?").get(topicId);
+  return row && row.focus_expires_at_ms != null ? Number(row.focus_expires_at_ms) : null;
 }
 
 export function setTopicFocusLease(db: DatabaseSync, topicId: string, expiresAtMs: number): void {
-  db.prepare(
-    `INSERT INTO topic_focus_leases (topic_id, expires_at_ms)
-     VALUES (?, ?)
-     ON CONFLICT(topic_id) DO UPDATE SET expires_at_ms = excluded.expires_at_ms`,
-  ).run(topicId, Math.trunc(expiresAtMs));
+  stmt(db, "UPDATE topics SET focus_expires_at_ms = ? WHERE id = ?").run(
+    Math.trunc(expiresAtMs),
+    topicId,
+  );
 }
 
 export function deleteTopicFocusLease(db: DatabaseSync, topicId: string): void {
-  db.prepare("DELETE FROM topic_focus_leases WHERE topic_id = ?").run(topicId);
+  stmt(db, "UPDATE topics SET focus_expires_at_ms = NULL WHERE id = ?").run(topicId);
 }

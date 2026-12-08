@@ -202,15 +202,25 @@ export function rewindCheckpointOp(
         restoredFiles: string[];
       };
     }
-  | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" }
+  | { status: 409; code: "worker_running" } {
   const res = ctx.store.transaction(() => {
     const cp = getCheckpointById(ctx.db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    const runningWorkers = ctx.store
+      .listWorkerSessions(cp.topicId)
+      .filter((w) => w.workerState === "running" || ctx.activeWorkers.has(w.id));
+    if (runningWorkers.length > 0) {
+      return { ok: false as const, code: "worker_running" as const };
+    }
     return rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
   });
-  if (!res.ok) return { status: 404, code: res.code };
+  if (!res.ok) {
+    if (res.code === "worker_running") return { status: 409, code: "worker_running" as const };
+    return { status: 404, code: res.code };
+  }
   ctx.emitUpdate("checkpoint_updated", {
     topicId: res.rewoundTo.topicId,
     ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),

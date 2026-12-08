@@ -274,6 +274,7 @@ export async function runWorkerInBackgroundOp(
       ctx.store.failDeskRun(workerSessionId, setup.runId, "internal_error");
       const latest = ctx.store.getWorkerSession(workerSessionId);
       if (latest && latest.workerState !== "human_taken_over") {
+        ctx.store.resolveOpenAttentionForWorker(workerSessionId, "READY_FOR_REVIEW", "dismissed");
         ctx.desk.recordWorkerReceipt(
           workerSessionId,
           { status: "error", summary, blocker },

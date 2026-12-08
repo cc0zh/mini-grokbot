@@ -94,15 +94,14 @@ try {
       const expectedTables = [
         "topics",
         "threads",
+        "bots",
+        "messages",
+        "runs",
         "attention_items",
         "schedules",
-        "task_meta",
         "checkpoints",
-        "pending_user_queue",
-        "steered_receipts",
-        "pending_updates",
-        "worker_runtime_meta",
-        "topic_focus_leases",
+        "memory_items",
+        "runtime_queue",
       ];
       for (const table of expectedTables) {
         const info = db

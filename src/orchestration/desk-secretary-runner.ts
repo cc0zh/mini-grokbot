@@ -18,6 +18,7 @@ import {
   resolveLiveTargetSessionId,
 } from "../state/standalone-sessions.js";
 import { setTaskUndeliveredCompletion } from "../state/task-meta.js";
+import { stopWorkerOp } from "./desk-actions.js";
 import {
   DESK_SECRETARY_BOT_ID,
   type DeskQueuedUpdate,
@@ -298,7 +299,16 @@ export async function executeSecretaryRunOp(
             ...(args.extraPayload ? { extraPayload: args.extraPayload } : {}),
             requestedBy: "secretary",
           }),
-        stopWorker: (args) => ctx.desk.stopWorker(args.workerSessionId),
+        stopWorker: (args) => {
+          const stopped = stopWorkerOp(ctx, args.workerSessionId);
+          return stopped.status === 200
+            ? {
+                accepted: true,
+                workerSessionId: stopped.workerSession.id,
+                workerState: "paused" as const,
+              }
+            : { accepted: false, code: stopped.code };
+        },
         getWorkerReceipt: (args) => ctx.desk.getWorkerReceipt(args.workerSessionId),
         manageSchedule: (args) => {
           if (args.action === "create") {
@@ -430,13 +440,32 @@ export async function executeSecretaryRunOp(
       },
     );
 
-    if (workerSession && workerSession.workerState === "running") {
-      const workerTaskPrompt = turnOut.dispatchedPrompt ?? input.inputText;
-      setImmediate(() =>
-        ctx.runGuarded("worker_background_dispatch", () =>
-          ctx.runWorkerInBackground(workerSession.id, workerTaskPrompt),
-        ),
-      );
+    const allDispatched =
+      turnOut.dispatchedWorkers && turnOut.dispatchedWorkers.length > 0
+        ? turnOut.dispatchedWorkers
+        : workerSession
+          ? [
+              {
+                topicId: workerSession.topicId,
+                workerSessionId: workerSession.id,
+                prompt: turnOut.dispatchedPrompt ?? input.inputText,
+              },
+            ]
+          : [];
+    const launchedIds = new Set<string>();
+    for (const d of allDispatched) {
+      const wid = d.workerSessionId;
+      if (!wid || launchedIds.has(wid)) continue;
+      const targetWorker = ctx.store.transaction(() => ctx.store.getWorkerSession(wid), "BEGIN");
+      if (targetWorker && targetWorker.workerState === "running") {
+        launchedIds.add(targetWorker.id);
+        const workerTaskPrompt = d.prompt || input.inputText;
+        setImmediate(() =>
+          ctx.runGuarded("worker_background_dispatch", () =>
+            ctx.runWorkerInBackground(targetWorker.id, workerTaskPrompt),
+          ),
+        );
+      }
     }
 
     if (!input.isCallbackTurn) {

@@ -11,7 +11,7 @@ import {
   memoryItemSchema,
   memorySummaryItemSchema,
 } from "../contracts/index.js";
-import { decodeText, encodeText } from "./storage-text.js";
+import { decodeText, encodeText, stmt } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
@@ -24,18 +24,20 @@ export function deriveMemorySummary(text: string): string {
       .find((line) => line.length > 0) ?? text.trim();
   const normalized = firstLine.replace(/\s+/g, " ").trim() || "项目背景";
   const chars = [...normalized];
-  if (chars.length <= MAX_MEMORY_SUMMARY_CHARS) return normalized;
-  return `${chars.slice(0, MAX_MEMORY_SUMMARY_CHARS - 1).join("")}…`;
+  return chars.length <= MAX_MEMORY_SUMMARY_CHARS
+    ? normalized
+    : `${chars.slice(0, MAX_MEMORY_SUMMARY_CHARS - 1).join("")}…`;
 }
 
-function clampDetail(text: string): string {
+const clampDetail = (text: string): string => {
   const chars = [...text];
-  if (chars.length <= MAX_MEMORY_DETAIL_CHARS) return text;
-  return chars.slice(0, MAX_MEMORY_DETAIL_CHARS).join("");
-}
+  return chars.length <= MAX_MEMORY_DETAIL_CHARS
+    ? text
+    : chars.slice(0, MAX_MEMORY_DETAIL_CHARS).join("");
+};
 
-function rowToMemoryItem(row: Row): MemoryItem {
-  return memoryItemSchema.parse({
+const rowToMemoryItem = (row: Row): MemoryItem =>
+  memoryItemSchema.parse({
     id: row.id,
     scope: row.scope,
     topicId: row.topic_id ?? null,
@@ -50,10 +52,9 @@ function rowToMemoryItem(row: Row): MemoryItem {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
-}
 
-function toSummaryItem(item: MemoryItem): MemorySummaryItem {
-  return memorySummaryItemSchema.parse({
+const toSummaryItem = (item: MemoryItem): MemorySummaryItem =>
+  memorySummaryItemSchema.parse({
     id: item.id,
     scope: item.scope,
     topicId: item.topicId,
@@ -64,7 +65,6 @@ function toSummaryItem(item: MemoryItem): MemorySummaryItem {
     checkpointId: item.checkpointId,
     updatedAt: item.updatedAt,
   });
-}
 
 export function syncMemoryFtsRow(
   db: DatabaseSync,
@@ -72,8 +72,8 @@ export function syncMemoryFtsRow(
   summary: string,
   detail: string,
 ): void {
-  db.prepare("DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
-  db.prepare("INSERT INTO memory_items_fts (memory_id, summary, detail) VALUES (?, ?, ?)").run(
+  stmt(db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
+  stmt(db, "INSERT INTO memory_items_fts (memory_id, summary, detail) VALUES (?, ?, ?)").run(
     memoryId,
     summary,
     detail,
@@ -81,49 +81,16 @@ export function syncMemoryFtsRow(
 }
 
 export function deleteMemoryFtsRow(db: DatabaseSync, memoryId: string): void {
-  db.prepare("DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
+  stmt(db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
 }
 
-function escapeLikePattern(term: string): string {
-  return `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-}
-
-function escapeFtsPhrase(term: string): string {
-  return `"${term.replaceAll('"', '""')}"`;
-}
-
-export function migrateTopicMemoryDocIfNeeded(
-  db: DatabaseSync,
-  input: { topicId: string; memoryDoc: string; createdAt?: string },
-): MemoryItem | null {
-  const cleaned = input.memoryDoc.trim();
-  if (!cleaned) return null;
-  const existingCount = Number(
-    db.prepare("SELECT count(*) AS cnt FROM memory_items WHERE topic_id = ?").get(input.topicId)
-      ?.cnt ?? 0,
-  );
-  if (existingCount > 0) return null;
-  const ts = input.createdAt ?? nowIso();
-  const item = memoryItemSchema.parse({
-    id: randomUUID(),
-    scope: "topic",
-    topicId: input.topicId,
-    kind: "experience",
-    summary: deriveMemorySummary(cleaned),
-    detail: clampDetail(cleaned),
-    source: "owner",
-    checkpointId: null,
-    originMessageId: null,
-    status: "active",
-    supersededBy: null,
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  db.prepare(
+function insertMemoryRow(db: DatabaseSync, item: MemoryItem): MemoryItem {
+  stmt(
+    db,
     `INSERT INTO memory_items (
        id, scope, topic_id, kind, summary, detail, source,
        checkpoint_id, origin_message_id, status, superseded_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
   ).run(
     item.id,
     item.scope,
@@ -132,6 +99,8 @@ export function migrateTopicMemoryDocIfNeeded(
     encodeText(item.summary),
     encodeText(item.detail),
     item.source,
+    item.checkpointId,
+    item.originMessageId,
     item.status,
     item.createdAt,
     item.updatedAt,
@@ -140,8 +109,43 @@ export function migrateTopicMemoryDocIfNeeded(
   return item;
 }
 
+const escapeLike = (term: string) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+const escapeFtsPhrase = (term: string) => `"${term.replaceAll('"', '""')}"`;
+
+export function migrateTopicMemoryDocIfNeeded(
+  db: DatabaseSync,
+  input: { topicId: string; memoryDoc: string; createdAt?: string },
+): MemoryItem | null {
+  const cleaned = input.memoryDoc.trim();
+  if (!cleaned) return null;
+  const cnt = Number(
+    stmt(db, "SELECT count(*) AS cnt FROM memory_items WHERE topic_id = ?").get(input.topicId)
+      ?.cnt ?? 0,
+  );
+  if (cnt > 0) return null;
+  const ts = input.createdAt ?? nowIso();
+  return insertMemoryRow(
+    db,
+    memoryItemSchema.parse({
+      id: randomUUID(),
+      scope: "topic",
+      topicId: input.topicId,
+      kind: "experience",
+      summary: deriveMemorySummary(cleaned),
+      detail: clampDetail(cleaned),
+      source: "owner",
+      checkpointId: null,
+      originMessageId: null,
+      status: "active",
+      supersededBy: null,
+      createdAt: ts,
+      updatedAt: ts,
+    }),
+  );
+}
+
 export function getMemoryItemById(db: DatabaseSync, id: string): MemoryItem | null {
-  const row = db.prepare("SELECT * FROM memory_items WHERE id = ?").get(id);
+  const row = stmt(db, "SELECT * FROM memory_items WHERE id = ?").get(id);
   return row ? rowToMemoryItem(row) : null;
 }
 
@@ -166,13 +170,12 @@ export function listMemoryItems(
     params.push(filter.scope);
   }
   if (filter?.topicId) {
-    if (filter.scope === "all" || !filter.scope) {
-      conditions.push("(m.scope = 'global' OR m.topic_id = ?)");
-      params.push(filter.topicId);
-    } else {
-      conditions.push("m.topic_id = ?");
-      params.push(filter.topicId);
-    }
+    conditions.push(
+      filter.scope === "all" || !filter.scope
+        ? "(m.scope = 'global' OR m.topic_id = ?)"
+        : "m.topic_id = ?",
+    );
+    params.push(filter.topicId);
   }
   if (filter?.kind && filter.kind !== "all") {
     conditions.push("m.kind = ?");
@@ -185,50 +188,40 @@ export function listMemoryItems(
 
   if (!query) {
     const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = db
-      .prepare(
-        `SELECT m.* FROM memory_items m ${whereSql} ORDER BY m.kind ASC, m.updated_at DESC, m.rowid DESC LIMIT ?`,
-      )
-      .all(...params, limit);
-    return rows.map(rowToMemoryItem);
+    return stmt(
+      db,
+      `SELECT m.* FROM memory_items m ${whereSql} ORDER BY m.kind ASC, m.updated_at DESC, m.rowid DESC LIMIT ?`,
+    )
+      .all(...params, limit)
+      .map(rowToMemoryItem);
   }
 
   const tokens = query.split(/\s+/).filter(Boolean);
-  const useFtsMatch = tokens.length > 0 && tokens.every((tok) => [...tok].length >= 3);
-
-  if (useFtsMatch) {
+  if (tokens.length > 0 && tokens.every((tok) => [...tok].length >= 3)) {
     const ftsQuery = tokens.map(escapeFtsPhrase).join(" AND ");
     const whereSql = ["memory_items_fts MATCH ?", ...conditions].join(" AND ");
-    const rows = db
-      .prepare(
-        `SELECT m.*
-         FROM memory_items_fts f
-         JOIN memory_items m ON m.id = f.memory_id
-         WHERE ${whereSql}
-         ORDER BY bm25(memory_items_fts), m.updated_at DESC
-         LIMIT ?`,
-      )
-      .all(ftsQuery, ...params, limit);
-    return rows.map(rowToMemoryItem);
+    return stmt(
+      db,
+      `SELECT m.* FROM memory_items_fts f JOIN memory_items m ON m.id = f.memory_id
+       WHERE ${whereSql} ORDER BY bm25(memory_items_fts), m.updated_at DESC LIMIT ?`,
+    )
+      .all(ftsQuery, ...params, limit)
+      .map(rowToMemoryItem);
   }
 
   for (const tok of tokens) {
-    const pat = escapeLikePattern(tok);
+    const pat = escapeLike(tok);
     conditions.push("(f.summary LIKE ? ESCAPE '\\' OR f.detail LIKE ? ESCAPE '\\')");
     params.push(pat, pat);
   }
   const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const rows = db
-    .prepare(
-      `SELECT m.*
-       FROM memory_items_fts f
-       JOIN memory_items m ON m.id = f.memory_id
-       ${whereSql}
-       ORDER BY m.updated_at DESC, m.rowid DESC
-       LIMIT ?`,
-    )
-    .all(...params, limit);
-  return rows.map(rowToMemoryItem);
+  return stmt(
+    db,
+    `SELECT m.* FROM memory_items_fts f JOIN memory_items m ON m.id = f.memory_id
+     ${whereSql} ORDER BY m.updated_at DESC, m.rowid DESC LIMIT ?`,
+  )
+    .all(...params, limit)
+    .map(rowToMemoryItem);
 }
 
 export function searchMemoryItems(
@@ -247,27 +240,22 @@ export function searchMemoryItems(
   | { ok: false; code: "cross_topic_denied" | "invalid_request" } {
   const scope = input.scope ?? "all";
   let effectiveTopicId = input.topicId;
-
   if (input.actorRole === "worker") {
     if (!input.actorTopicId) return { ok: false, code: "cross_topic_denied" };
     if (input.topicId && input.topicId !== input.actorTopicId) {
       return { ok: false, code: "cross_topic_denied" };
     }
-    if (scope !== "global") {
-      effectiveTopicId = input.actorTopicId;
-    }
+    if (scope !== "global") effectiveTopicId = input.actorTopicId;
   } else if (scope === "topic" && input.topicId) {
     effectiveTopicId = input.topicId;
   }
-
   const items = listMemoryItems(db, {
-    scope: scope === "all" && input.actorRole === "worker" ? "all" : scope,
+    scope,
     ...(effectiveTopicId && scope !== "global" ? { topicId: effectiveTopicId } : {}),
     status: input.includeSuperseded ? "all" : "active",
     q: input.query,
     limit: Math.min(20, Math.max(1, input.limit ?? 10)),
   });
-
   const filtered =
     input.actorRole === "worker"
       ? items.filter((item) => item.scope === "global" || item.topicId === input.actorTopicId)
@@ -315,86 +303,58 @@ export function upsertAgentMemoryItem(
         | "already_superseded";
     } {
   const requestedScope = input.scope ?? (input.topicId || input.actorTopicId ? "topic" : "global");
-
   if (input.actorRole === "worker") {
-    if (!input.actorTopicId || requestedScope === "global") {
+    if (!input.actorTopicId || requestedScope === "global")
       return { ok: false, code: "scope_forbidden" };
-    }
-    if (input.topicId && input.topicId !== input.actorTopicId) {
+    if (input.topicId && input.topicId !== input.actorTopicId)
       return { ok: false, code: "scope_forbidden" };
-    }
   }
-
   const targetTopicId =
     requestedScope === "global" ? null : (input.topicId ?? input.actorTopicId ?? null);
   if (requestedScope === "topic") {
-    if (!targetTopicId) return { ok: false, code: "topic_not_found" };
-    const topicExists = db.prepare("SELECT id FROM topics WHERE id = ?").get(targetTopicId);
-    if (!topicExists) return { ok: false, code: "topic_not_found" };
+    if (!targetTopicId || !stmt(db, "SELECT id FROM topics WHERE id = ?").get(targetTopicId)) {
+      return { ok: false, code: "topic_not_found" };
+    }
   }
-
   let supersededTarget: MemoryItem | null = null;
   if (input.supersedesId) {
     supersededTarget = getMemoryItemById(db, input.supersedesId);
     if (!supersededTarget) return { ok: false, code: "memory_not_found" };
-    if (supersededTarget.kind === "rule") {
-      return { ok: false, code: "owner_rule_immutable" };
-    }
+    if (supersededTarget.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
     if (
       input.actorRole === "worker" &&
       (supersededTarget.scope !== "topic" || supersededTarget.topicId !== input.actorTopicId)
     ) {
       return { ok: false, code: "scope_forbidden" };
     }
-    if (supersededTarget.status === "superseded") {
-      return { ok: false, code: "already_superseded" };
-    }
+    if (supersededTarget.status === "superseded") return { ok: false, code: "already_superseded" };
   }
-
   const ts = nowIso();
-  const created = memoryItemSchema.parse({
-    id: randomUUID(),
-    scope: requestedScope,
-    topicId: targetTopicId,
-    kind: "experience",
-    summary: deriveMemorySummary(input.summary),
-    detail: clampDetail(input.detail),
-    source: "agent_inferred",
-    checkpointId: null,
-    originMessageId: input.originMessageId ?? null,
-    status: "active",
-    supersededBy: null,
-    createdAt: ts,
-    updatedAt: ts,
-  });
-
-  db.prepare(
-    `INSERT INTO memory_items (
-       id, scope, topic_id, kind, summary, detail, source,
-       checkpoint_id, origin_message_id, status, superseded_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?)`,
-  ).run(
-    created.id,
-    created.scope,
-    created.topicId,
-    created.kind,
-    encodeText(created.summary),
-    encodeText(created.detail),
-    created.source,
-    created.originMessageId,
-    created.status,
-    created.createdAt,
-    created.updatedAt,
+  const created = insertMemoryRow(
+    db,
+    memoryItemSchema.parse({
+      id: randomUUID(),
+      scope: requestedScope,
+      topicId: targetTopicId,
+      kind: "experience",
+      summary: deriveMemorySummary(input.summary),
+      detail: clampDetail(input.detail),
+      source: "agent_inferred",
+      checkpointId: null,
+      originMessageId: input.originMessageId ?? null,
+      status: "active",
+      supersededBy: null,
+      createdAt: ts,
+      updatedAt: ts,
+    }),
   );
-  syncMemoryFtsRow(db, created.id, created.summary, created.detail);
-
   if (supersededTarget) {
-    db.prepare(
+    stmt(
+      db,
       "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
     ).run(created.id, ts, supersededTarget.id);
     supersededTarget = getMemoryItemById(db, supersededTarget.id);
   }
-
   return { ok: true, item: created, supersededItem: supersededTarget };
 }
 
@@ -405,10 +365,9 @@ export function bindMemoriesToCheckpoint(
 ): number {
   let bound = 0;
   const ts = nowIso();
-  const stmt = db.prepare("UPDATE memory_items SET checkpoint_id = ?, updated_at = ? WHERE id = ?");
+  const s = stmt(db, "UPDATE memory_items SET checkpoint_id = ?, updated_at = ? WHERE id = ?");
   for (const memoryId of memoryIds) {
-    const info = stmt.run(checkpointId, ts, memoryId);
-    if (info.changes > 0) bound += 1;
+    if (Number(s.run(checkpointId, ts, memoryId).changes) > 0) bound += 1;
   }
   return bound;
 }
@@ -426,58 +385,35 @@ export function createOwnerMemoryItem(
   },
 ): { ok: true; item: MemoryItem } | { ok: false; code: "topic_not_found" } {
   const topicId = input.scope === "global" ? null : (input.topicId ?? null);
-  if (topicId) {
-    const topicExists = db.prepare("SELECT id FROM topics WHERE id = ?").get(topicId);
-    if (!topicExists) return { ok: false, code: "topic_not_found" };
+  if (topicId && !stmt(db, "SELECT id FROM topics WHERE id = ?").get(topicId)) {
+    return { ok: false, code: "topic_not_found" };
   }
   const ts = nowIso();
-  const created = memoryItemSchema.parse({
-    id: randomUUID(),
-    scope: input.scope,
-    topicId,
-    kind: input.kind,
-    summary: deriveMemorySummary(input.summary),
-    detail: clampDetail(input.detail),
-    source: "owner",
-    checkpointId: input.checkpointId ?? null,
-    originMessageId: input.originMessageId ?? null,
-    status: "active",
-    supersededBy: null,
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  db.prepare(
-    `INSERT INTO memory_items (
-       id, scope, topic_id, kind, summary, detail, source,
-       checkpoint_id, origin_message_id, status, superseded_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-  ).run(
-    created.id,
-    created.scope,
-    created.topicId,
-    created.kind,
-    encodeText(created.summary),
-    encodeText(created.detail),
-    created.source,
-    created.checkpointId,
-    created.originMessageId,
-    created.status,
-    created.createdAt,
-    created.updatedAt,
+  const created = insertMemoryRow(
+    db,
+    memoryItemSchema.parse({
+      id: randomUUID(),
+      scope: input.scope,
+      topicId,
+      kind: input.kind,
+      summary: deriveMemorySummary(input.summary),
+      detail: clampDetail(input.detail),
+      source: "owner",
+      checkpointId: input.checkpointId ?? null,
+      originMessageId: input.originMessageId ?? null,
+      status: "active",
+      supersededBy: null,
+      createdAt: ts,
+      updatedAt: ts,
+    }),
   );
-  syncMemoryFtsRow(db, created.id, created.summary, created.detail);
   return { ok: true, item: created };
 }
 
 export function updateOwnerMemoryItem(
   db: DatabaseSync,
   memoryId: string,
-  patch: {
-    summary?: string;
-    detail?: string;
-    pinAsRule?: boolean;
-    status?: MemoryStatus;
-  },
+  patch: { summary?: string; detail?: string; pinAsRule?: boolean; status?: MemoryStatus },
 ): MemoryItem | null {
   const existing = getMemoryItemById(db, memoryId);
   if (!existing) return null;
@@ -489,23 +425,21 @@ export function updateOwnerMemoryItem(
   const nextSource = patch.pinAsRule === true ? "owner" : existing.source;
   const nextStatus: MemoryStatus = patch.status ?? existing.status;
   const nextSupersededBy = nextStatus === "active" ? null : existing.supersededBy;
-
-  const row = db
-    .prepare(
-      `UPDATE memory_items
-       SET kind = ?, summary = ?, detail = ?, source = ?, status = ?, superseded_by = ?, updated_at = ?
-       WHERE id = ? RETURNING *`,
-    )
-    .get(
-      nextKind,
-      encodeText(nextSummary),
-      encodeText(nextDetail),
-      nextSource,
-      nextStatus,
-      nextSupersededBy,
-      ts,
-      memoryId,
-    );
+  const row = stmt(
+    db,
+    `UPDATE memory_items
+     SET kind = ?, summary = ?, detail = ?, source = ?, status = ?, superseded_by = ?, updated_at = ?
+     WHERE id = ? RETURNING *`,
+  ).get(
+    nextKind,
+    encodeText(nextSummary),
+    encodeText(nextDetail),
+    nextSource,
+    nextStatus,
+    nextSupersededBy,
+    ts,
+    memoryId,
+  );
   const updated = row ? rowToMemoryItem(row) : existing;
   syncMemoryFtsRow(db, updated.id, updated.summary, updated.detail);
   return updated;
@@ -518,34 +452,30 @@ export function deleteOwnerMemoryItem(
   const existing = getMemoryItemById(db, memoryId);
   if (!existing) return { ok: false, code: "memory_not_found" };
   const ts = nowIso();
-  const restoredRows = db
-    .prepare("SELECT id FROM memory_items WHERE superseded_by = ?")
-    .all(memoryId);
-  const restoredIds = restoredRows.map((row) => String(row.id));
-
-  db.prepare(
+  const restoredIds = stmt(db, "SELECT id FROM memory_items WHERE superseded_by = ?")
+    .all(memoryId)
+    .map((r) => String(r.id));
+  stmt(
+    db,
     "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE superseded_by = ?",
   ).run(ts, memoryId);
-  db.prepare("DELETE FROM memory_items WHERE id = ?").run(memoryId);
+  stmt(db, "DELETE FROM memory_items WHERE id = ?").run(memoryId);
   deleteMemoryFtsRow(db, memoryId);
   return { ok: true, item: existing, restoredIds };
 }
 
-export function listActiveRulesForPrompt(
-  db: DatabaseSync,
-  topicId?: string | null,
-): { globalRules: MemoryItem[]; topicRules: MemoryItem[] } {
-  const globalRules = db
-    .prepare(
-      "SELECT * FROM memory_items WHERE scope = 'global' AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 20",
-    )
+export function listActiveRulesForPrompt(db: DatabaseSync, topicId?: string | null) {
+  const globalRules = stmt(
+    db,
+    "SELECT * FROM memory_items WHERE scope = 'global' AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 20",
+  )
     .all()
     .map(rowToMemoryItem);
   const topicRules = topicId
-    ? db
-        .prepare(
-          "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 20",
-        )
+    ? stmt(
+        db,
+        "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 20",
+      )
         .all(topicId)
         .map(rowToMemoryItem)
     : [];
@@ -557,10 +487,10 @@ export function listActiveExperienceIndexForPrompt(
   topicId: string,
   limit = 12,
 ): MemorySummaryItem[] {
-  return db
-    .prepare(
-      "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'experience' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT ?",
-    )
+  return stmt(
+    db,
+    "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'experience' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+  )
     .all(topicId, limit)
     .map(rowToMemoryItem)
     .map(toSummaryItem);

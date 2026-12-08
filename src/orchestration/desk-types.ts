@@ -175,9 +175,18 @@ export interface SecretaryTurnInput {
   tools: SecretaryRunnerTools;
 }
 
+export interface DispatchedWorkerRecord {
+  topicId: string;
+  workerSessionId?: string;
+  attentionItemId?: string;
+  brief?: string;
+  prompt: string;
+}
+
 export interface SecretaryTurnOutput {
   replyText: string;
   blockedToolAttempts: DeskBlockedToolAttempt[];
+  dispatchedWorkers?: DispatchedWorkerRecord[];
   dispatchedTopicId?: string;
   dispatchedBrief?: string;
   dispatchedPrompt?: string;
