@@ -71,4 +71,5 @@ jobs:
       - name: Audit PR diff against base branch
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: node scripts/audit-diff.mjs "origin/${BASE_REF}"

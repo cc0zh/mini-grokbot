@@ -25,5 +25,5 @@
 
 ## System 1 体感验收区
 
-- 截图 / 录屏：<!-- 附归档至 docs/screenshots/<branch>/ 的 GitHub blob ?raw=true 链接；无 UI 改动填 N/A -->
+- 截图 / 录屏：<!-- 必须使用 40 位 Commit SHA 的 raw 直链（禁止分支名或 /blob/，防止删分支后 404）：https://raw.githubusercontent.com/<owner>/<repo>/<40位SHA>/docs/screenshots/<dir>/<file>.png ；无 UI 改动填 N/A -->
 - 人工验收结论：<!-- 一句话：可合入 / 待修改 -->
