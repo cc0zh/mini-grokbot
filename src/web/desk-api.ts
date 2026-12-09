@@ -12,6 +12,7 @@ import {
   type DeskUpdateMemoryBody,
   type DeskUpdateScheduleBody,
   type DeskUpdateTaskMetaBody,
+  deskBrowseDirectoriesResponseSchema,
   deskDeleteMemoryResponseSchema,
   deskDeleteScheduleResponseSchema,
   deskExplainFileResponseSchema,
@@ -291,6 +292,15 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
     async openWorkspaceFile(topicId: string, relPath: string) {
       return deskWorkspaceOpenResponseSchema.parse(
         await postAction({ action: "open_workspace", topicId, path: relPath }),
+      );
+    },
+
+    async browseDirectories(dirPath?: string) {
+      return deskBrowseDirectoriesResponseSchema.parse(
+        await postAction({
+          action: "browse_directories",
+          ...(dirPath?.trim() ? { path: dirPath.trim() } : {}),
+        }),
       );
     },
 

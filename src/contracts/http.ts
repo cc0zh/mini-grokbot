@@ -2,6 +2,7 @@ import { z } from "zod";
 import { contractId, scheduleSchema, standaloneSessionSchema } from "./domain.js";
 import {
   createTopicBodySchema,
+  deskBrowseDirectoriesResponseSchema,
   deskCreateScheduleBodySchema,
   deskCreateSessionBodySchema,
   deskDeleteScheduleResponseSchema,
@@ -101,6 +102,13 @@ export const deskActionBodySchema = z.union([
     action: z.literal("open_workspace"),
     topicId: id,
     path: nonblankText,
+  }),
+  z.strictObject({
+    action: z.literal("browse_directories"),
+    path: z
+      .string()
+      .refine((t) => !t.includes("\0"))
+      .optional(),
   }),
   deskOpenMemoryMirrorBodySchema.and(z.object({ action: z.literal("open_memory_mirror") })),
 ]);
@@ -225,6 +233,7 @@ export const httpEndpoints = {
         deskRewindCheckpointResponseSchema,
         deskRewindCheckpointPreviewSchema,
         deskWorkspaceOpenResponseSchema,
+        deskBrowseDirectoriesResponseSchema,
         deskOpenMemoryMirrorResponseSchema,
       ]),
       ...mutationErrors,

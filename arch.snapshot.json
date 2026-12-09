@@ -6,7 +6,7 @@
     "runtime": 13,
     "state": 12,
     "transport": 2,
-    "web": 26
+    "web": 27
   },
   "planeEdges": [
     "governance -> contracts",

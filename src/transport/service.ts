@@ -16,6 +16,7 @@ import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
 import {
+  browseLocalDirectories,
   isBoundWorkspaceDir,
   listWorkspaceTree,
   previewWorkspaceFile,
@@ -413,6 +414,13 @@ export function createService({
       }
       if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(safe.absPath);
       return c.json(ep.deskAction.json[200].parse({ opened: true, path: safe.relPath }), 200);
+    }
+    if (act.action === "browse_directories") {
+      const res = browseLocalDirectories(act.path);
+      if (!res.ok) {
+        return c.json(ep.deskAction.json[404].parse({ error: { code: res.code } }), 404);
+      }
+      return c.json(ep.deskAction.json[200].parse(res.data), 200);
     }
     const res = desk.openMemoryMirror({
       scope: act.scope,

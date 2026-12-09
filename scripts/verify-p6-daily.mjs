@@ -40,11 +40,11 @@ async function runCheck(id, name, fn) {
   try {
     const detail = await fn();
     results.push({ id, name, ok: true, detail });
-    console.log(`PASS [${id}/2] ${name}: ${detail}`);
+    console.log(`PASS [${id}/3] ${name}: ${detail}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     results.push({ id, name, ok: false, detail: message });
-    console.error(`FAIL [${id}/2] ${name}: ${message}`);
+    console.error(`FAIL [${id}/3] ${name}: ${message}`);
     process.exitCode = 1;
   }
 }
@@ -161,6 +161,64 @@ try {
     await page.getByTestId("topic-item-topic-daily").waitFor({ state: "visible" });
     return "topic renamed, workspacePath/stages/memory edited, reload-persisted, archived & unarchived cleanly";
   });
+
+  await runCheck(3, "新建项目渐进式交互、本地文件夹浏览选择与零配置默认阶段", async () => {
+    await page.getByTestId("create-topic-btn").click();
+    await page.getByTestId("new-topic-title-input").waitFor({ state: "visible" });
+    await page.waitForFunction(() => {
+      const dialog = document.querySelector('[aria-label="新建项目"]');
+      const form = dialog?.querySelector("form");
+      return (
+        Boolean(dialog && form) &&
+        getComputedStyle(dialog).opacity === "1" &&
+        getComputedStyle(form).opacity === "1"
+      );
+    });
+    assert.equal(
+      await page.getByTestId("new-topic-stages-input").count(),
+      0,
+      "advanced settings must stay collapsed by default",
+    );
+    await snap(page, "03-create-topic-minimal.png");
+
+    await page.getByTestId("new-topic-browse-btn").click();
+    await page.getByTestId("folder-picker-modal").waitFor({ state: "visible" });
+    await page.waitForFunction(() => {
+      const modal = document.querySelector('[data-testid="folder-picker-modal"]');
+      const sheet = modal?.querySelector(".apple-vibrancy-sheet");
+      const btn = document.querySelector('[data-testid="folder-picker-confirm-btn"]');
+      return (
+        Boolean(modal && sheet && btn) &&
+        getComputedStyle(modal).opacity === "1" &&
+        getComputedStyle(sheet).opacity === "1" &&
+        !btn.hasAttribute("disabled")
+      );
+    });
+    await snap(page, "04-folder-picker-modal.png");
+
+    await page.getByTestId("folder-picker-confirm-btn").click();
+    await page.getByTestId("folder-picker-modal").waitFor({ state: "hidden" });
+    const pickedPath = await page.getByTestId("new-topic-workspace-input").inputValue();
+    assert(pickedPath.trim().length > 0, "folder picker must populate workspace path");
+
+    await page.getByTestId("new-topic-advanced-toggle").click();
+    await page.getByTestId("new-topic-stages-input").waitFor({ state: "visible" });
+    assert.equal(
+      await page.getByTestId("new-topic-stages-input").inputValue(),
+      "",
+      "stages input must default to empty for AI inference",
+    );
+    await snap(page, "05-create-topic-advanced.png");
+
+    await page.getByTestId("new-topic-title-input").fill("极简新建测试项目");
+    await page.getByTestId("confirm-create-topic-btn").click();
+    await page.getByTestId("new-topic-title-input").waitFor({ state: "hidden" });
+    await page
+      .getByTestId("desk-sidebar")
+      .getByText("极简新建测试项目")
+      .waitFor({ state: "visible" });
+    return "minimal dialog, local folder picker, empty AI-inferred stages & topic creation verified";
+  });
 } finally {
   if (browser) await browser.close();
   if (running) await stopChild(running.child);
@@ -169,8 +227,8 @@ try {
 
 console.log("\n=== P6 日常刚需闭环体检单 ===");
 for (const item of results) {
-  console.log(`${item.ok ? "🟢" : "🔴"} [${item.id}/2] ${item.name} — ${item.detail}`);
+  console.log(`${item.ok ? "🟢" : "🔴"} [${item.id}/3] ${item.name} — ${item.detail}`);
 }
-if (results.length !== 2 || results.some((r) => !r.ok)) {
+if (results.length !== 3 || results.some((r) => !r.ok)) {
   process.exitCode = 1;
 }

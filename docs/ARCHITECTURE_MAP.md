@@ -32,7 +32,7 @@ flowchart LR
   runtime["runtime (13 files)"]
   state["state (12 files)"]
   transport["transport (2 files)"]
-  web["web (26 files)"]
+  web["web (27 files)"]
   governance --> contracts
   orchestration --> contracts
   orchestration --> state

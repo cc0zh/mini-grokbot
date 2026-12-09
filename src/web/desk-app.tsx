@@ -455,6 +455,7 @@ export function CommandDeskApp({
         <CreateTopicDialog
           open={createTopicOpen}
           onClose={() => setCreateTopicOpen(false)}
+          onBrowseDirectories={(dirPath) => store.api.browseDirectories(dirPath)}
           onSubmit={async (payload) => {
             await store.createTopic(payload);
           }}
@@ -463,6 +464,7 @@ export function CommandDeskApp({
         <TopicSettingsDialog
           topic={editingTopic}
           onClose={() => setEditingTopicId(null)}
+          onBrowseDirectories={(dirPath) => store.api.browseDirectories(dirPath)}
           onSave={async (topicId, patch) => {
             await store.updateTopic(topicId, patch);
           }}

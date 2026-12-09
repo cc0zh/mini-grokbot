@@ -584,6 +584,17 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
       });
     }
 
+    for (const st of nodeByStage.keys()) {
+      if (!combinedStages.includes(st)) {
+        combinedStages.push(st);
+        stageCounts[st] = stageCounts[st] ?? 0;
+      }
+    }
+    if (currentStage && !combinedStages.includes(currentStage)) {
+      combinedStages.push(currentStage);
+      stageCounts[currentStage] = stageCounts[currentStage] ?? 0;
+    }
+
     items.push({
       taskId,
       topicId: wTopic.id,
