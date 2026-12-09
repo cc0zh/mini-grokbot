@@ -68,6 +68,7 @@ flowchart LR
 <!-- GENERATED:ARCH_SNAPSHOT:END -->
 
 - **架构与文档漂移校验**：`pnpm run arch:check`（比对 `arch.snapshot.json` 与文档生成块，由 `scripts/arch-check.mjs` 自动执行）
-- **核心底座冒烟用例**：`pnpm test`（`scripts/verify-bot-team.mjs` 自动发现 `scripts/verify/cases/`）
-- **本地 CI 门禁**：`pnpm run verify:ci`（串联静态门禁、构建、冒烟套件与 diff 审计）
-- **浏览器 E2E 套件**：`pnpm run verify:p1`–`verify:v2-memory-ui`（已接入 CI `desk-e2e` job）
+- **属性与不变量测试（PBT 通道）**：`pnpm run verify:pbt`（`scripts/verify-pbt.mjs` 自动发现 `scripts/verify/pbt/`，仅需 `pnpm run build:server`）
+- **黑盒契约冒烟用例**：`pnpm test`（`scripts/verify-bot-team.mjs` 自动发现 `scripts/verify/cases/`）
+- **本地 CI 门禁**：`pnpm run verify:ci`（串联静态门禁、构建、PBT、黑盒套件与 diff 审计）
+- **浏览器 E2E 旅程套件**：`pnpm run verify:e2e`（`verify:e2e:core` / `verify:e2e:workspace` / `verify:e2e:resilience`，已接入 CI `desk-e2e` job）

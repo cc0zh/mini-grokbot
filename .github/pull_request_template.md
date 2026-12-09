@@ -11,9 +11,9 @@
 ## 机器红绿灯门禁
 
 - [ ] `pnpm run check`（`arch:check` + `audit:v2` + `lint` + `audit:agents` + `typecheck`）
-- [ ] `pnpm run build` & `pnpm test`（无 mock 全量 E2E + PBT 套件，或一键 `pnpm run verify:ci`）
+- [ ] `pnpm run build`、`pnpm run verify:pbt` & `pnpm test`（或一键 `pnpm run verify:ci`）
 - [ ] `node scripts/audit-agents.mjs` & `node scripts/audit-diff.mjs origin/main`
-- [ ] Playwright E2E（无 UI/交互改动填 N/A，有改动勾选并附截图）
+- [ ] `pnpm run verify:e2e`（Playwright E2E：无 UI/交互改动填 N/A，有改动勾选并附截图）
 
 ## 架构红线、取舍与边界
 

@@ -28,6 +28,7 @@ jobs:
       - run: node scripts/audit-agents.mjs
       - run: pnpm typecheck
       - run: pnpm build
+      - run: node scripts/verify-pbt.mjs
       - run: node scripts/verify-bot-team.mjs
 
   desk-e2e:
@@ -45,16 +46,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright-core install --with-deps chromium
       - run: pnpm build
-      - name: Run Command Desk E2E suites (P1-P7 + v2 UI)
+      - name: Run Command Desk E2E journeys (core, workspace-memory, resilience)
         run: |
-          node scripts/verify-p1.mjs --screenshots "${{ runner.temp }}/p1"
-          node scripts/verify-p3.mjs --screenshots "${{ runner.temp }}/p3"
-          node scripts/verify-p4.mjs --screenshots "${{ runner.temp }}/p4"
-          node scripts/verify-p5.mjs --screenshots "${{ runner.temp }}/p5"
-          node scripts/verify-p6-daily.mjs --screenshots "${{ runner.temp }}/p6"
-          node scripts/verify-p7-schedules.mjs --screenshots "${{ runner.temp }}/p7"
-          node scripts/verify-v2-ui.mjs --screenshots "${{ runner.temp }}/v2-ui"
-          node scripts/verify-v2-memory-ui.mjs --screenshots "${{ runner.temp }}/v2-memory-ui"
+          node scripts/verify-e2e-core-loop.mjs --screenshots "${{ runner.temp }}/e2e-core"
+          node scripts/verify-e2e-workspace-memory.mjs --screenshots "${{ runner.temp }}/e2e-workspace"
+          node scripts/verify-e2e-resilience.mjs --screenshots "${{ runner.temp }}/e2e-resilience"
 
   diff-policy-audit:
     name: diff-policy-audit
