@@ -21,6 +21,7 @@ export const runProjectScriptArgs = z.strictObject({
 export const updateTaskProgressArgs = z.strictObject({
   stage: z.string().trim().min(1).max(60).optional(),
   bounce: z.boolean().optional(),
+  note: z.string().trim().min(1).max(300).optional(),
   todos: z.array(taskTodoSchema).max(32).optional(),
   lifecycleMode: taskLifecycleModeSchema.optional(),
 });

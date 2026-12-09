@@ -162,7 +162,8 @@
       "approve",
       "cancel",
       "resolve",
-      "dismiss"
+      "dismiss",
+      "reject"
     ],
     "deskUpdateReasonSchema": [
       "topic_created",
@@ -240,6 +241,12 @@
       "secretary",
       "standalone",
       "worker"
+    ],
+    "stageLoopReviewStateSchema": [
+      "none",
+      "pending_review",
+      "approved",
+      "rejected"
     ],
     "stageLoopStatusBucketSchema": [
       "waiting_user",

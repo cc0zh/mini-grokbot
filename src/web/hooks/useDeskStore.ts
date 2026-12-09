@@ -335,7 +335,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   const resolveAttention = useCallback(
     async (
       item: AttentionItem,
-      decision: "approve" | "cancel" | "resolve" | "dismiss",
+      decision: "approve" | "cancel" | "resolve" | "dismiss" | "reject",
       note?: string,
     ) => {
       setBusyActionId(item.id);

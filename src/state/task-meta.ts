@@ -169,6 +169,7 @@ export function updateTaskMeta(
   patch: {
     stage?: string | null;
     bounce?: boolean;
+    note?: string;
     todos?: TaskTodo[];
     lifecycleMode?: TaskLifecycleMode;
     checkpointId?: string | null;
@@ -178,6 +179,7 @@ export function updateTaskMeta(
   const existing = getTaskMeta(db, taskId);
   if (!existing) return null;
   const ts = nowIso();
+  const cleanNote = patch.note?.trim().slice(0, 300) || undefined;
   const nextHistory = existing.stageHistory.map((item) => ({ ...item }));
   let nextStage = existing.stage;
   let nextBounce = existing.bounceCount;
@@ -203,26 +205,54 @@ export function updateTaskMeta(
         enteredAt: ts,
         status: patch.markDone ? "done" : "active",
         checkpointId: patch.checkpointId ?? null,
+        ...(cleanNote ? { note: cleanNote } : {}),
       });
     }
     nextStage = safePatchStage;
   } else {
-    if (patch.bounce === true) nextBounce += 1;
-    const lastIdx = nextHistory.length - 1;
-    const lastVisit = lastIdx >= 0 ? nextHistory[lastIdx] : undefined;
-    if (lastVisit) {
-      nextHistory[lastIdx] = {
-        ...lastVisit,
-        ...(patch.markDone ? { status: "done" as const } : {}),
-        ...(patch.checkpointId !== undefined ? { checkpointId: patch.checkpointId } : {}),
-      };
-    } else if (nextStage && patch.markDone) {
+    const targetStage = nextStage ?? topicStages[0] ?? null;
+    if (patch.bounce === true) {
+      nextBounce += 1;
+      if (targetStage) {
+        nextHistory.push({
+          stage: targetStage,
+          enteredAt: ts,
+          status: "bounced",
+          checkpointId: patch.checkpointId ?? null,
+          ...(cleanNote ? { note: cleanNote } : {}),
+        });
+      }
+    } else if (cleanNote && targetStage && !patch.markDone && patch.checkpointId === undefined) {
       nextHistory.push({
-        stage: nextStage,
+        stage: targetStage,
         enteredAt: ts,
-        status: "done",
-        checkpointId: patch.checkpointId ?? null,
+        status: "active",
+        checkpointId: null,
+        note: cleanNote,
       });
+    } else {
+      const lastIdx = nextHistory.length - 1;
+      const lastVisit = lastIdx >= 0 ? nextHistory[lastIdx] : undefined;
+      if (
+        lastVisit &&
+        lastVisit.status !== "bounced" &&
+        (!cleanNote || !lastVisit.note || lastVisit.note === cleanNote)
+      ) {
+        nextHistory[lastIdx] = {
+          ...lastVisit,
+          ...(patch.markDone ? { status: "done" as const } : {}),
+          ...(patch.checkpointId !== undefined ? { checkpointId: patch.checkpointId } : {}),
+          ...(cleanNote ? { note: cleanNote } : {}),
+        };
+      } else if (targetStage && (patch.markDone || cleanNote)) {
+        nextHistory.push({
+          stage: targetStage,
+          enteredAt: ts,
+          status: patch.markDone ? "done" : "active",
+          checkpointId: patch.checkpointId ?? null,
+          ...(cleanNote ? { note: cleanNote } : {}),
+        });
+      }
     }
   }
 
@@ -329,63 +359,137 @@ function checkpointFromRow(row: Row): Checkpoint {
   });
 }
 
-export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoopView | null {
-  const topicRow = stmt(db, "SELECT * FROM topics WHERE id = ?").get(topicId);
-  if (!topicRow) return null;
-  const topic = topicSchema.parse({
-    id: topicRow.id,
-    title: decodeText(topicRow.title),
-    capabilityPackIds: JSON.parse(String(topicRow.capability_pack_ids ?? "[]")),
-    autoDispatch: Number(topicRow.auto_dispatch) === 1,
-    memoryDoc: decodeText(topicRow.memory_doc),
-    workspacePath: topicRow.workspace_path ?? null,
-    stages: JSON.parse(String(topicRow.stages_json ?? "[]")),
-    archivedAt: topicRow.archived_at ?? null,
-    createdAt: topicRow.created_at,
-    updatedAt: topicRow.updated_at,
+function parseTopicRow(row: Row) {
+  return topicSchema.parse({
+    id: row.id,
+    title: decodeText(row.title),
+    capabilityPackIds: JSON.parse(String(row.capability_pack_ids ?? "[]")),
+    autoDispatch: Number(row.auto_dispatch) === 1,
+    memoryDoc: decodeText(row.memory_doc),
+    workspacePath: row.workspace_path ?? null,
+    stages: JSON.parse(String(row.stages_json ?? "[]")),
+    archivedAt: row.archived_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   });
+}
 
-  const workerRows = stmt(
-    db,
-    "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
-  ).all(topicId);
-  const openAttentionTaskIds = new Set(
-    stmt(
-      db,
-      "SELECT worker_session_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL AND type != 'READY_FOR_REVIEW'",
-    )
-      .all(topicId)
-      .map((r) => String(r.worker_session_id)),
-  );
-  const allCheckpoints = stmt(
-    db,
-    "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
-  )
-    .all(topicId)
-    .map(checkpointFromRow);
+export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoopView | null {
+  const isGlobal = topicId === "__all__";
+  const topicRows = isGlobal
+    ? stmt(db, "SELECT * FROM topics WHERE archived_at IS NULL ORDER BY updated_at DESC").all()
+    : stmt(db, "SELECT * FROM topics WHERE id = ?").all(topicId);
+  if (!isGlobal && topicRows.length === 0) return null;
+
+  const topics = topicRows.map(parseTopicRow);
+  const topicById = new Map(topics.map((t) => [t.id, t]));
+  const combinedStages: string[] = [];
+  for (const t of topics) {
+    for (const st of t.stages) {
+      if (!combinedStages.includes(st)) combinedStages.push(st);
+    }
+  }
+
+  const workerRows = isGlobal
+    ? stmt(
+        db,
+        "SELECT * FROM threads WHERE session_kind = 'worker' ORDER BY created_at DESC, rowid DESC",
+      )
+        .all()
+        .filter((r) => topicById.has(String(r.topic_id)))
+    : stmt(
+        db,
+        "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
+      ).all(topicId);
+
+  const openAttentionRows = isGlobal
+    ? stmt(
+        db,
+        "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
+      ).all()
+    : stmt(
+        db,
+        "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
+      ).all(topicId);
+
+  const openBlockingTaskIds = new Set<string>();
+  const openReviewByTaskId = new Map<string, string>();
+  for (const r of openAttentionRows) {
+    const wid = String(r.worker_session_id);
+    if (String(r.type) === "READY_FOR_REVIEW") {
+      if (!openReviewByTaskId.has(wid)) openReviewByTaskId.set(wid, String(r.id));
+    } else {
+      openBlockingTaskIds.add(wid);
+    }
+  }
+
+  const resolvedReviewRows = isGlobal
+    ? stmt(
+        db,
+        "SELECT worker_session_id, status FROM attention_items WHERE type = 'READY_FOR_REVIEW' AND status != 'open' AND worker_session_id IS NOT NULL ORDER BY updated_at DESC",
+      ).all()
+    : stmt(
+        db,
+        "SELECT worker_session_id, status FROM attention_items WHERE topic_id = ? AND type = 'READY_FOR_REVIEW' AND status != 'open' AND worker_session_id IS NOT NULL ORDER BY updated_at DESC",
+      ).all(topicId);
+  const lastClosedReviewByTaskId = new Map<string, string>();
+  for (const r of resolvedReviewRows) {
+    const wid = String(r.worker_session_id);
+    if (!lastClosedReviewByTaskId.has(wid)) lastClosedReviewByTaskId.set(wid, String(r.status));
+  }
+
+  const allCheckpoints = (
+    isGlobal
+      ? stmt(db, "SELECT * FROM checkpoints ORDER BY created_at ASC, rowid ASC").all()
+      : stmt(
+          db,
+          "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
+        ).all(topicId)
+  ).map(checkpointFromRow);
 
   const stageCounts: Record<string, number> = {};
-  for (const s of topic.stages) stageCounts[s] = 0;
-  const counts: StageLoopCounts = { waitingUser: 0, inProgress: 0, bounced: 0, done: 0, total: 0 };
+  for (const s of combinedStages) stageCounts[s] = 0;
+  const counts: StageLoopCounts = {
+    waitingUser: 0,
+    pendingReview: 0,
+    inProgress: 0,
+    bounced: 0,
+    done: 0,
+    total: 0,
+  };
   const items: StageLoopItem[] = [];
+  const nowMs = Date.now();
 
   for (const w of workerRows) {
     const taskId = String(w.id);
+    const wTopic = topicById.get(String(w.topic_id));
+    if (!wTopic) continue;
     const workerState = String(w.worker_state);
     const meta = parseTaskMetaFromThreadRow(w);
     const receipt = w.last_receipt_json
       ? workerReceiptSchema.parse(JSON.parse(String(w.last_receipt_json)))
       : null;
     const taskCheckpoints = allCheckpoints.filter((cp) => cp.taskId === taskId);
-    const rawStage = meta?.stage ?? topic.stages[0] ?? null;
+    const rawStage = meta?.stage ?? wTopic.stages[0] ?? null;
     const currentStage =
-      rawStage && (topic.stages.length === 0 || topic.stages.includes(rawStage))
+      rawStage && (wTopic.stages.length === 0 || wTopic.stages.includes(rawStage))
         ? rawStage
-        : (topic.stages[0] ?? null);
+        : (wTopic.stages[0] ?? null);
     const bounceCount = meta?.bounceCount ?? 0;
+    const pendingReviewAttentionId = openReviewByTaskId.get(taskId) ?? null;
+
+    let reviewState: StageLoopItem["reviewState"] = "none";
+    if (pendingReviewAttentionId) {
+      reviewState = "pending_review";
+      counts.pendingReview += 1;
+    } else if (workerState === "done") {
+      reviewState = lastClosedReviewByTaskId.get(taskId) === "resolved" ? "approved" : "none";
+    } else if (bounceCount > 0 && lastClosedReviewByTaskId.get(taskId) === "dismissed") {
+      reviewState = "rejected";
+    }
 
     let bucket: StageLoopStatusBucket = "in_progress";
-    if (workerState === "waiting_user" || openAttentionTaskIds.has(taskId)) {
+    if (workerState === "waiting_user" || openBlockingTaskIds.has(taskId)) {
       bucket = "waiting_user";
       counts.waitingUser += 1;
     } else if (bounceCount > 0 && workerState !== "done") {
@@ -400,14 +504,30 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     counts.total += 1;
     if (currentStage) stageCounts[currentStage] = (stageCounts[currentStage] ?? 0) + 1;
 
+    const updatedAtStr = String(w.updated_at);
+    const updatedMs = Date.parse(updatedAtStr);
+    const isTrulyClosed = workerState === "done" && !pendingReviewAttentionId;
+    const staleHours =
+      isTrulyClosed || !Number.isFinite(updatedMs)
+        ? 0
+        : Math.max(0, Math.floor((nowMs - updatedMs) / 3_600_000));
+
     const nodeByStage = new Map<string, StageLoopNode>();
     for (const visit of meta?.stageHistory ?? []) {
-      if (topic.stages.length > 0 && !topic.stages.includes(visit.stage)) continue;
+      if (wTopic.stages.length > 0 && !wTopic.stages.includes(visit.stage)) continue;
       const cp =
         (visit.checkpointId ? taskCheckpoints.find((c) => c.id === visit.checkpointId) : null) ??
         taskCheckpoints.filter((c) => c.stage === visit.stage).at(-1) ??
         null;
       const prev = nodeByStage.get(visit.stage);
+      const nextNotes = [...(prev?.notes ?? [])];
+      if (visit.note?.trim()) {
+        nextNotes.push({
+          at: visit.enteredAt,
+          status: visit.status,
+          note: visit.note.trim(),
+        });
+      }
       nodeByStage.set(visit.stage, {
         stage: visit.stage,
         status: visit.status,
@@ -420,6 +540,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
         linkedFiles: [
           ...new Set([...(prev?.linkedFiles ?? []), ...(cp?.files.map((f) => f.path) ?? [])]),
         ],
+        notes: nextNotes,
       });
     }
     for (const cp of taskCheckpoints) {
@@ -435,15 +556,27 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
         intentSummary: cp.intentSummary,
         decisionNotes: cp.decisionNotes,
         linkedFiles: cp.files.map((f) => f.path),
+        notes: [
+          {
+            at: cp.createdAt,
+            status: workerState === "done" ? "done" : "passed",
+            note: cp.intentSummary,
+          },
+        ],
       });
     }
 
     items.push({
       taskId,
+      topicId: wTopic.id,
+      topicTitle: wTopic.title,
       title: String(w.name),
       lifecycleMode: meta?.lifecycleMode ?? "ephemeral",
       workerState,
       bucket,
+      reviewState,
+      pendingReviewAttentionId,
+      staleHours,
       currentStage,
       bounceCount,
       summary: receipt?.summary ?? (meta?.originText || String(w.name)),
@@ -452,7 +585,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
       originMessageId: meta?.originMessageId ?? null,
       originText: meta?.originText ?? "",
       createdAt: String(w.created_at),
-      updatedAt: String(w.updated_at),
+      updatedAt: updatedAtStr,
       nodes: [...nodeByStage.values()],
       linkedFiles: [...new Set(taskCheckpoints.flatMap((cp) => cp.files.map((f) => f.path)))],
       checkpoints: taskCheckpoints,
@@ -460,10 +593,10 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
   }
 
   return {
-    projectId: topic.id,
-    projectTitle: topic.title,
-    workspacePath: topic.workspacePath,
-    stages: topic.stages,
+    projectId: isGlobal ? "__all__" : (topics[0]?.id ?? topicId),
+    projectTitle: isGlobal ? "全部项目" : (topics[0]?.title ?? "项目"),
+    workspacePath: isGlobal ? null : (topics[0]?.workspacePath ?? null),
+    stages: combinedStages,
     counts,
     stageCounts,
     items,

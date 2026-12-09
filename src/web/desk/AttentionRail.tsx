@@ -22,7 +22,7 @@ export function AttentionRail({
   onChangeDecisionNote: (attentionId: string, note: string) => void;
   onResolveAttention: (
     item: AttentionItem,
-    decision: "approve" | "cancel" | "resolve" | "dismiss",
+    decision: "approve" | "cancel" | "resolve" | "dismiss" | "reject",
     note?: string,
   ) => void;
   onSelectThread: (threadId: string) => void;
@@ -227,16 +227,50 @@ export function AttentionRail({
                         </button>
                       </>
                     ) : item.type === "READY_FOR_REVIEW" ? (
-                      <button
-                        type="button"
-                        data-testid={`rail-resolve-${item.id}`}
-                        disabled={busyActionId === item.id}
-                        onClick={() => onResolveAttention(item, "resolve")}
-                        className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1 text-caption font-medium text-success hover:bg-success/10"
-                      >
-                        <Check size={12} strokeWidth={2.4} />
-                        <span>已验收</span>
-                      </button>
+                      <div className="flex w-full flex-col gap-2">
+                        <input
+                          type="text"
+                          data-testid={`rail-review-note-${item.id}`}
+                          value={currentDecisionNote}
+                          onChange={(e) => onChangeDecisionNote(item.id, e.target.value)}
+                          placeholder="可选：填写打回修改意见，或直接点已验收…"
+                          className="w-full rounded-lg border border-input bg-background px-3 py-1.5 text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`rail-reject-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() =>
+                              onResolveAttention(
+                                item,
+                                "reject",
+                                currentDecisionNote.trim() || undefined,
+                              )
+                            }
+                            className="apple-press inline-flex items-center gap-1 rounded-lg border border-destructive/30 px-2.5 py-1 text-caption font-medium text-destructive hover:bg-destructive/10 disabled:opacity-60"
+                          >
+                            <X size={12} />
+                            <span>打回重做</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`rail-resolve-${item.id}`}
+                            disabled={busyActionId === item.id}
+                            onClick={() =>
+                              onResolveAttention(
+                                item,
+                                "resolve",
+                                currentDecisionNote.trim() || undefined,
+                              )
+                            }
+                            className="apple-press inline-flex items-center gap-1 rounded-lg bg-success/12 px-3 py-1 text-caption font-medium text-success hover:bg-success/20 disabled:opacity-60"
+                          >
+                            <Check size={12} strokeWidth={2.4} />
+                            <span>已验收</span>
+                          </button>
+                        </div>
+                      </div>
                     ) : (
                       <>
                         <button

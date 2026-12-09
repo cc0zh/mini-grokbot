@@ -21,6 +21,7 @@ export const taskStageVisitSchema = z.strictObject({
   enteredAt: timestamp,
   status: taskStageVisitStatusSchema,
   checkpointId: id.nullable().default(null),
+  note: safeText.max(300).optional(),
 });
 
 export const taskMetaSchema = z.strictObject({
@@ -154,6 +155,19 @@ export const stageLoopStatusBucketSchema = z.enum([
   "done",
 ]);
 
+export const stageLoopNodeNoteSchema = z.strictObject({
+  at: timestamp,
+  status: taskStageVisitStatusSchema,
+  note: z.string(),
+});
+
+export const stageLoopReviewStateSchema = z.enum([
+  "none",
+  "pending_review",
+  "approved",
+  "rejected",
+]);
+
 export const stageLoopNodeSchema = z.strictObject({
   stage: nonblankText,
   status: z.enum(["passed", "active", "bounced", "done"]),
@@ -164,14 +178,20 @@ export const stageLoopNodeSchema = z.strictObject({
   intentSummary: z.string().nullable(),
   decisionNotes: z.string().nullable(),
   linkedFiles: z.array(z.string()),
+  notes: z.array(stageLoopNodeNoteSchema).default([]),
 });
 
 export const stageLoopItemSchema = z.strictObject({
   taskId: id,
+  topicId: id.optional(),
+  topicTitle: z.string().optional(),
   title: nonblankText,
   lifecycleMode: taskLifecycleModeSchema,
   workerState: z.string(),
   bucket: stageLoopStatusBucketSchema,
+  reviewState: stageLoopReviewStateSchema.default("none"),
+  pendingReviewAttentionId: id.nullable().default(null),
+  staleHours: z.number().nonnegative().default(0),
   currentStage: nonblankText.nullable(),
   bounceCount: z.int().nonnegative(),
   summary: z.string(),
@@ -187,6 +207,7 @@ export const stageLoopItemSchema = z.strictObject({
 
 export const stageLoopCountsSchema = z.strictObject({
   waitingUser: z.int().nonnegative(),
+  pendingReview: z.int().nonnegative().default(0),
   inProgress: z.int().nonnegative(),
   bounced: z.int().nonnegative(),
   done: z.int().nonnegative(),

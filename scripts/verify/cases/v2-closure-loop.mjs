@@ -1,0 +1,324 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { createService } from "../../../dist/transport/service.js";
+
+const MODEL = "fixture-closure-model";
+const KEY = "closure-test-key";
+
+export default async function verifyV2ClosureLoop() {
+  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-closure-"));
+  const ws1 = join(dir, "proj-a");
+  const ws2 = join(dir, "proj-b");
+  const dbPath = join(dir, "closure.sqlite");
+  const token = `closure-${randomUUID()}`;
+
+  await mkdir(ws1, { recursive: true });
+  await mkdir(ws2, { recursive: true });
+  await writeFile(join(ws1, "doc.md"), "# Draft v0\n", "utf8");
+  await writeFile(join(ws2, "notes.md"), "# Notes\n", "utf8");
+
+  let workerRuns = 0;
+  let fixtureError = null;
+
+  const upstream = createServer(async (req, res) => {
+    try {
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+      const toolNames = new Set(
+        (body.tools ?? []).map((t) => (t.type === "function" ? t.function?.name : "")),
+      );
+      const msgs = body.messages ?? [];
+      const lastMsg = msgs.at(-1);
+      const readContent = (msg) =>
+        typeof msg?.content === "string"
+          ? msg.content
+          : Array.isArray(msg?.content)
+            ? msg.content.map((p) => p?.text ?? "").join("")
+            : "";
+      const lastUser = readContent([...msgs].reverse().find((m) => m.role === "user"));
+
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunk = (delta, finish_reason = null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id: `chatcmpl-${randomUUID().slice(0, 8)}`,
+            object: "chat.completion.chunk",
+            created: 1,
+            model: MODEL,
+            choices: [{ index: 0, delta, finish_reason }],
+          })}\n\n`,
+        );
+      };
+      const sendToolCall = (name, argsObj) => {
+        chunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: `call_${randomUUID().slice(0, 8)}`,
+              type: "function",
+              function: { name, arguments: JSON.stringify(argsObj) },
+            },
+          ],
+        });
+        chunk({}, "tool_calls");
+      };
+
+      chunk({ role: "assistant" });
+      if (toolNames.has("dispatch_worker")) {
+        if (lastMsg?.role === "tool") {
+          chunk({ content: "已派发任务。" });
+          chunk({}, "stop");
+        } else if (lastUser.includes("<desk-updates")) {
+          chunk({ content: "任务已交回，待你验收。" });
+          chunk({}, "stop");
+        } else if (lastUser.includes("请整理项目B调研要点")) {
+          sendToolCall("dispatch_worker", {
+            topicId: "proj-b",
+            brief: "整理项目B要点",
+            prompt: "整理项目B要点（无需改文件）",
+            stage: "调研",
+            requiresApproval: false,
+          });
+        } else {
+          sendToolCall("dispatch_worker", {
+            topicId: "proj-a",
+            brief: "起草方案文档",
+            prompt: "更新 doc.md 产出第一版方案",
+            stage: "方案",
+            requiresApproval: false,
+          });
+        }
+      } else if (toolNames.has("write_project_file")) {
+        const toolCount = msgs.filter((m) => m.role === "tool").length;
+        if (lastUser.includes("整理项目B要点")) {
+          chunk({ content: "已完成项目B口头调研结论。" });
+          chunk({}, "stop");
+        } else if (lastUser.includes("【用户打回重做】")) {
+          if (toolCount === 0) {
+            workerRuns += 1;
+            sendToolCall("write_project_file", {
+              path: "doc.md",
+              content: "# Draft v2\n已补齐压测指标 P99 < 15ms\n",
+            });
+          } else {
+            chunk({ content: "已按打回意见补齐压测指标并产出 v2。" });
+            chunk({}, "stop");
+          }
+        } else {
+          if (toolCount === 0) {
+            workerRuns += 1;
+            sendToolCall("write_project_file", {
+              path: "doc.md",
+              content: "# Draft v1\n初版方案\n",
+            });
+          } else {
+            chunk({ content: "已完成初版方案 doc.md。" });
+            chunk({}, "stop");
+          }
+        }
+      } else {
+        chunk({ content: "OK" });
+        chunk({}, "stop");
+      }
+      res.end("data: [DONE]\n\n");
+    } catch (error) {
+      fixtureError ??= error;
+      if (!res.headersSent) res.writeHead(400);
+      res.end();
+    }
+  });
+
+  await once(upstream.listen(0, "127.0.0.1"), "listening");
+  const addr = upstream.address();
+  assert(addr && typeof addr === "object");
+
+  const service = createService({
+    dbPath,
+    accessToken: token,
+    env: {
+      ...process.env,
+      AI_MODE: "live",
+      OPENAI_API_KEY: KEY,
+      OPENAI_BASE_URL: `http://127.0.0.1:${addr.port}`,
+      OPENAI_MODEL: MODEL,
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+    },
+  });
+
+  const api = async (method, path, body) => {
+    const res = await service.app.request(`http://desk.local${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, json: await res.json() };
+  };
+
+  try {
+    const t1 = await api("POST", "/api/v1/desk/topics", {
+      title: "项目A",
+      workspacePath: ws1,
+      stages: ["方案", "验收"],
+      capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+      autoDispatch: true,
+    });
+    assert.equal(t1.status, 201);
+    const topicAId = t1.json.id;
+
+    // Seed fixed IDs for deterministic fixture routing
+    service.desk.store.transaction(() => {
+      service.desk.store.createTopic({
+        id: "proj-a",
+        title: "核心方案项目",
+        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        autoDispatch: true,
+        memoryDoc: "",
+        workspacePath: ws1,
+        stages: ["方案", "验收"],
+      });
+      service.desk.store.createTopic({
+        id: "proj-b",
+        title: "项目B调研",
+        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        autoDispatch: true,
+        memoryDoc: "",
+        workspacePath: ws2,
+        stages: ["调研", "总结"],
+      });
+    });
+    assert(topicAId);
+
+    // 1. Dispatch task in proj-a -> completes -> enters pending_review gate
+    const s1 = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: "proj-a",
+      text: "帮我起草项目A的方案文档",
+    });
+    assert.equal(s1.status, 200);
+
+    let loop1 = null;
+    const dl1 = Date.now() + 15_000;
+    while (Date.now() < dl1) {
+      if (fixtureError) throw fixtureError;
+      const res = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
+      if (res.status === 200 && res.json.items[0]?.pendingReviewAttentionId) {
+        loop1 = res.json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert(loop1, "task must surface pendingReviewAttentionId after worker done");
+    assert.equal(loop1.counts.pendingReview, 1);
+    assert.equal(loop1.items[0].reviewState, "pending_review");
+    assert.equal(loop1.items[0].bounceCount, 0);
+    const reviewId1 = loop1.items[0].pendingReviewAttentionId;
+
+    // 2. Reject & Redo -> deterministically increments bounceCount + writes stage note + re-runs worker
+    const rej = await api("POST", "/api/v1/desk/actions", {
+      action: "resolve_attention",
+      attentionId: reviewId1,
+      decision: "reject",
+      note: "缺少压测指标",
+    });
+    assert.equal(rej.status, 200);
+
+    let loop2 = null;
+    const dl2 = Date.now() + 15_000;
+    while (Date.now() < dl2) {
+      if (fixtureError) throw fixtureError;
+      const res = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
+      const item = res.json.items[0];
+      if (
+        res.status === 200 &&
+        workerRuns >= 2 &&
+        item?.pendingReviewAttentionId &&
+        item.pendingReviewAttentionId !== reviewId1
+      ) {
+        loop2 = res.json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert(loop2, "rejected task must re-run and enter second pending_review");
+    assert.equal(
+      loop2.items[0].bounceCount,
+      1,
+      "reject must deterministically increment bounceCount",
+    );
+    const stageNotes = loop2.items[0].nodes.flatMap((n) => n.notes.map((x) => x.note));
+    assert(
+      stageNotes.some((n) => n.includes("缺少压测指标")),
+      "reject reason must be recorded in stage node notes",
+    );
+
+    // 3. Approve review -> reviewState becomes approved & pendingReview drops to 0
+    const appr = await api("POST", "/api/v1/desk/actions", {
+      action: "resolve_attention",
+      attentionId: loop2.items[0].pendingReviewAttentionId,
+      decision: "resolve",
+    });
+    assert.equal(appr.status, 200);
+    const loop3 = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
+    assert.equal(loop3.json.counts.pendingReview, 0);
+    assert.equal(loop3.json.items[0].reviewState, "approved");
+    assert.equal(loop3.json.items[0].pendingReviewAttentionId, null);
+
+    // 4. Rewind checkpoint -> deterministically increments bounceCount again
+    const firstCp = loop3.json.items[0].checkpoints[0];
+    assert(firstCp, "checkpoint must exist for rewind test");
+    const rw = await api("POST", "/api/v1/desk/actions", {
+      action: "rewind_checkpoint",
+      checkpointId: firstCp.id,
+      note: "回退对照初版",
+    });
+    assert.equal(rw.status, 200);
+    const loop4 = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
+    assert.equal(
+      loop4.json.items[0].bounceCount,
+      2,
+      "rewind must deterministically increment bounceCount",
+    );
+
+    // 5. Dispatch read-only task in proj-b -> verify global __all__ stage-loop aggregates both topics
+    const s2 = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: "proj-b",
+      text: "请整理项目B调研要点",
+    });
+    assert.equal(s2.status, 200);
+
+    let globalView = null;
+    const dl3 = Date.now() + 15_000;
+    while (Date.now() < dl3) {
+      if (fixtureError) throw fixtureError;
+      const res = await api("GET", "/api/v1/desk/projects/__all__?view=stage-loop");
+      if (res.status === 200 && res.json.items.length >= 2) {
+        globalView = res.json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert(globalView, "global __all__ stage-loop must aggregate tasks across topics");
+    assert.equal(globalView.projectId, "__all__");
+    assert(globalView.items.some((i) => i.topicId === "proj-a" && i.topicTitle === "核心方案项目"));
+    assert(globalView.items.some((i) => i.topicId === "proj-b" && i.topicTitle === "项目B调研"));
+
+    console.log(
+      "v2-closure-loop: review gate (pending_review -> reject/redo -> approved), deterministic bounce on reject & rewind, stage notes, and global __all__ stage-loop PASS",
+    );
+  } finally {
+    service.close();
+    upstream.closeAllConnections?.();
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+}
