@@ -50,8 +50,8 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 <!-- GENERATED:README_FACTS:END -->
 
 - Incompatible older databases (outside supported migration paths) are rejected untouched; point `DB_PATH` at a new file to start fresh.
-- Core smoke & P0 invariants: `pnpm run verify:p0` and `pnpm test`
-- Full Playwright Command Desk E2E (P1–P8, using local OpenAI SSE HTTP fixtures for LLM steps): `pnpm run verify:p1` through `pnpm run verify:p8`
+- Full local CI gate (`check` + `build` + 18 verify/PBT cases + `audit:diff`): `pnpm run verify:ci` (or `pnpm test` for the verify/PBT suite alone)
+- Full Playwright Command Desk E2E (using local OpenAI SSE HTTP fixtures for LLM steps; reuses `dist/` by default, pass `--build` to rebuild): `pnpm run verify:p1` through `pnpm run verify:v2-memory-ui`
 - 10-turn real API & web probe acceptance (requires `.env` creds): `pnpm run verify:live`
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
