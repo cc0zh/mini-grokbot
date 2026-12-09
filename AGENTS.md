@@ -14,6 +14,7 @@
 | Do not add unit tests. Put new end-to-end cases in `scripts/verify/cases/`.                                                    | [CI diff audit](scripts/audit-diff.mjs)                                                |
 | Keep verify cases black-box: only import `dist/transport/service.js` or `dist/contracts/index.js` (no new internal `dist/*`).  | [Verify import boundary gate](scripts/arch-check.mjs)                                  |
 | Pin both Pi SDK dependencies to exact `1.7.0` and `engines.node` to `>=22.19.0`.                                               | [Manifest audit in CI](scripts/audit-agents.mjs)                                       |
+| Embed PR screenshots via 40-char commit SHA `raw.githubusercontent.com` URLs (never branch refs or `/blob/`).                  | [PR diff and screenshot audit in CI](scripts/audit-diff.mjs)                           |
 | Use one pnpm package, TypeScript, direct `node:sqlite` SQL (no ORM), Hono REST/SSE, and Zod.                                   | docs-only: [V1 handoff](docs/handoff.md)                                               |
 | Use `src/contracts/index.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.          | docs-only: [V1 handoff](docs/handoff.md)                                               |
 | Consult `elie222/rakazo@903a9e3` for unclear implementation work; retain attribution and Apache-2.0 notices when reusing code. | docs-only: [V1 handoff](docs/handoff.md)                                               |

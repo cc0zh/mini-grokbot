@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 const excluded = (path) =>
   path.startsWith(".github/workflows/") ||
@@ -75,6 +76,65 @@ function auditPatch(patch, addedPaths = []) {
   return violations;
 }
 
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function extractPrImageUrls(body) {
+  const urls = [];
+  const mdRe = /!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+["'][^"']*["'])?\s*\)/g;
+  for (const match of body.matchAll(mdRe)) {
+    if (match[1]) urls.push(match[1]);
+  }
+  const htmlRe = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  for (const match of body.matchAll(htmlRe)) {
+    const src = match[1] ?? match[2];
+    if (src) urls.push(src);
+  }
+  return urls;
+}
+
+function commitHasFile(sha, relPath) {
+  try {
+    execFileSync("git", ["cat-file", "-e", `${sha}:${relPath}`], {
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function auditPrBody(body, checkCommitFile) {
+  const violations = [];
+  for (const rawUrl of extractPrImageUrls(body)) {
+    if (/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:blob|raw)\//i.test(rawUrl)) {
+      violations.push(
+        `${rawUrl}: use https://raw.githubusercontent.com/<owner>/<repo>/<40-char-sha>/<path> instead of github.com/(blob|raw)`,
+      );
+      continue;
+    }
+    const rawMatch =
+      /^https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+\/([^?#]+)(?:[?#].*)?$/i.exec(rawUrl);
+    if (!rawMatch) continue;
+    const rest = rawMatch[1];
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx <= 0) continue;
+    const ref = rest.startsWith("refs/") ? rest.split("/", 3).join("/") : rest.slice(0, slashIdx);
+    if (!COMMIT_SHA_RE.test(ref)) {
+      violations.push(
+        `${rawUrl}: mutable ref "${ref}" breaks after branch deletion; pin to a 40-char commit SHA`,
+      );
+      continue;
+    }
+    if (checkCommitFile) {
+      const relPath = decodeURIComponent(rest.slice(slashIdx + 1));
+      if (!checkCommitFile(ref, relPath)) {
+        violations.push(`${rawUrl}: missing file "${relPath}" at commit ${ref}`);
+      }
+    }
+  }
+  return violations;
+}
+
 if (process.argv.includes("--self-test")) {
   const assertClean = (label, patch, addedPaths) =>
     assert.deepEqual(auditPatch(patch, addedPaths), [], label);
@@ -131,15 +191,78 @@ if (process.argv.includes("--self-test")) {
     ["scripts/verify/cases/example.mjs"],
   );
   assertClean("ordinary new file", "+++ b/src/foo.ts\n+export const foo = 1;", ["src/foo.ts"]);
-  console.log("Diff audit self-test: 15 positive/negative policy cases passed");
+
+  const sampleSha = "03a1d45a832c8ac64db06da9ad248645a929305c";
+  assert(
+    auditPrBody(
+      "![a](https://github.com/cc0zh/mini-grokbot/blob/feat/project-creation-ux/docs/screenshots/a.png?raw=true)",
+    ).some((v) => v.includes("github.com/(blob|raw)")),
+    "PR body github.com/blob branch URL flagged",
+  );
+  assert(
+    auditPrBody(
+      `![a](https://github.com/cc0zh/mini-grokbot/blob/${sampleSha}/docs/screenshots/a.png?raw=true)`,
+    ).some((v) => v.includes("github.com/(blob|raw)")),
+    "PR body github.com/blob SHA URL flagged",
+  );
+  assert(
+    auditPrBody(
+      "![a](https://raw.githubusercontent.com/cc0zh/mini-grokbot/main/docs/screenshots/a.png)",
+    ).some((v) => v.includes("mutable ref")),
+    "PR body mutable branch ref on raw.githubusercontent.com flagged",
+  );
+  assert(
+    auditPrBody(
+      "![a](https://raw.githubusercontent.com/cc0zh/mini-grokbot/refs/heads/feat/x/docs/screenshots/a.png)",
+    ).some((v) => v.includes("mutable ref")),
+    "PR body refs/heads mutable ref flagged",
+  );
+  assert(
+    auditPrBody(
+      `![a](https://raw.githubusercontent.com/cc0zh/mini-grokbot/${sampleSha}/docs/screenshots/missing.png)`,
+      () => false,
+    ).some((v) => v.includes("missing file")),
+    "PR body missing file at SHA flagged",
+  );
+  assert.deepEqual(
+    auditPrBody(
+      `![a](https://raw.githubusercontent.com/cc0zh/mini-grokbot/${sampleSha}/docs/screenshots/ok.png)`,
+      (sha, rel) => sha === sampleSha && rel === "docs/screenshots/ok.png",
+    ),
+    [],
+    "PR body 40-char SHA raw URL allowed",
+  );
+  assert.deepEqual(
+    auditPrBody(
+      `<img src="https://raw.githubusercontent.com/cc0zh/mini-grokbot/${sampleSha}/docs/screenshots/ok.png" />`,
+      (sha, rel) => sha === sampleSha && rel === "docs/screenshots/ok.png",
+    ),
+    [],
+    "PR body HTML img 40-char SHA raw URL allowed",
+  );
+  console.log("Diff audit self-test: 22 positive/negative policy cases passed");
 } else {
-  const base = process.argv[2] ?? "origin/main";
+  const args = process.argv.slice(2);
+  let base = "origin/main";
+  let prBodyFile = "";
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--pr-body-file" && args[i + 1]) {
+      prBodyFile = args[i + 1];
+      i += 1;
+    } else if (!args[i].startsWith("--")) {
+      base = args[i];
+    }
+  }
+  const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
   try {
     // Use Git's path list so empty, binary, and quoted additions are visible too.
     const addedPaths = diff(base, "--no-renames", "--diff-filter=A", "--name-only", "-z")
       .split("\0")
       .filter(Boolean);
-    const violations = auditPatch(diff(base, "--unified=0"), addedPaths);
+    const violations = [
+      ...auditPatch(diff(base, "--unified=0"), addedPaths),
+      ...(prBody ? auditPrBody(prBody, commitHasFile) : []),
+    ];
     if (violations.length) {
       console.error(violations.join("\n"));
       process.exitCode = 1;
