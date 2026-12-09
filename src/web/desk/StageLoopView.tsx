@@ -8,7 +8,7 @@ import type {
   StageLoopStatusBucket,
   StageLoopView as StageLoopViewData,
 } from "../../contracts/index.js";
-import { dateTimeFormatter } from "./meta.js";
+import { dateTimeFormatter, toLocalDateKey } from "./meta.js";
 import { StageNodeDrawer } from "./StageNodeDrawer.js";
 
 type BucketFilter = "all" | "pending_review" | StageLoopStatusBucket;
@@ -83,7 +83,7 @@ function matchesSearchTokens(item: StageLoopItem, rawQuery: string): boolean {
     item.bucket === "waiting_user" ? "等你 拍板" : "",
     item.pendingReviewAttentionId ? "待验 待你验 验收" : "",
     item.bucket === "bounced" || item.bounceCount > 0 ? "打回 被打回 返工" : "",
-    item.bucket === "done" ? "完成 做完了 闭环" : "",
+    item.bucket === "done" ? "完成 做完了 闭环 已交付" : "",
     item.bucket === "in_progress" ? "进行中" : "",
   ].join(" ");
   const haystack = [
@@ -163,7 +163,8 @@ export function StageLoopView({
   const distinctDates = useMemo(() => {
     const dates = new Set<string>();
     for (const item of view?.items ?? []) {
-      dates.add(item.createdAt.slice(0, 10));
+      const key = toLocalDateKey(item.createdAt);
+      if (key) dates.add(key);
     }
     return [...dates].sort().reverse();
   }, [view?.items]);
@@ -176,7 +177,7 @@ export function StageLoopView({
       } else if (bucketFilter !== "all" && item.bucket !== bucketFilter) {
         return false;
       }
-      if (dateFilter !== "all" && !item.createdAt.startsWith(dateFilter)) return false;
+      if (dateFilter !== "all" && toLocalDateKey(item.createdAt) !== dateFilter) return false;
       return matchesSearchTokens(item, query);
     });
   }, [bucketFilter, dateFilter, query, view?.items]);
@@ -184,7 +185,7 @@ export function StageLoopView({
   const groupedByDate = useMemo(() => {
     const groups = new Map<string, StageLoopItem[]>();
     for (const item of filteredItems) {
-      const day = item.createdAt.slice(0, 10);
+      const day = toLocalDateKey(item.createdAt) || "未知日期";
       const list = groups.get(day) ?? [];
       list.push(item);
       groups.set(day, list);
@@ -225,11 +226,17 @@ export function StageLoopView({
   const openCount = view.items.filter(
     (item) => item.bucket !== "done" || Boolean(item.pendingReviewAttentionId),
   ).length;
+  const closedCount = view.items.filter(
+    (item) => item.bucket === "done" && !item.pendingReviewAttentionId,
+  ).length;
   const stages = view.stages.length > 0 ? view.stages : ["未分阶段"];
 
   return (
-    <div data-testid="stage-loop-view" className="flex min-h-0 flex-1 overflow-hidden">
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden px-5 py-4">
+    <div
+      data-testid="stage-loop-view"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
+    >
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden px-4 py-3 sm:px-5 sm:py-4">
         {/* Top Summary & Filter Strip */}
         <div className="shrink-0 space-y-3 border-b border-border pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -238,7 +245,7 @@ export function StageLoopView({
                 {view.projectTitle} · 阶段闭环视图
               </h2>
               <p className="tabular-nums text-caption text-muted-foreground">
-                共 {view.counts.total} 项 · 未闭环 {openCount} 件 · 待你验{" "}
+                共 {view.counts.total} 项 · 未闭环 {openCount} 件 · 已闭环 {closedCount} 件 · 待你验{" "}
                 {view.counts.pendingReview} 件 · 等你 {view.counts.waitingUser} 件 · 打回{" "}
                 {totalBounces} 次
               </p>
@@ -280,7 +287,7 @@ export function StageLoopView({
                 { key: "waiting_user", label: `等你 ${view.counts.waitingUser}` },
                 { key: "in_progress", label: `进行中 ${view.counts.inProgress}` },
                 { key: "bounced", label: `被打回 ${view.counts.bounced}` },
-                { key: "done", label: `做完了 ${view.counts.done}` },
+                { key: "done", label: `已交付 ${view.counts.done}` },
               ] as const
             ).map((pill) => {
               const active = bucketFilter === pill.key;
@@ -333,12 +340,12 @@ export function StageLoopView({
 
         {/* Stage Matrix */}
         <div className="apple-scroll min-h-0 flex-1 overflow-x-auto pt-3">
-          <div className="min-w-[700px]">
+          <div className="min-w-[580px]">
             {/* Matrix Column Header */}
             <div
               className="grid items-center gap-2 border-b border-border pb-2 text-[11px]"
               style={{
-                gridTemplateColumns: `210px repeat(${stages.length}, minmax(72px, 1fr)) 240px`,
+                gridTemplateColumns: `minmax(160px, 200px) repeat(${stages.length}, minmax(56px, 1fr)) minmax(180px, 240px)`,
               }}
             >
               <div className="font-medium text-muted-foreground">事项（首次提及）</div>
@@ -380,7 +387,7 @@ export function StageLoopView({
                       <div
                         className="grid items-center gap-2 bg-secondary/35 px-1 py-1.5 text-[11px]"
                         style={{
-                          gridTemplateColumns: `210px repeat(${stages.length}, minmax(72px, 1fr)) 240px`,
+                          gridTemplateColumns: `minmax(160px, 200px) repeat(${stages.length}, minmax(56px, 1fr)) minmax(180px, 240px)`,
                         }}
                       >
                         <div className="tabular-nums font-medium text-muted-foreground">
@@ -424,7 +431,7 @@ export function StageLoopView({
                                 isSelected ? "bg-primary/[0.06]" : "hover:bg-secondary/40"
                               }`}
                               style={{
-                                gridTemplateColumns: `210px repeat(${stages.length}, minmax(72px, 1fr)) 240px`,
+                                gridTemplateColumns: `minmax(160px, 200px) repeat(${stages.length}, minmax(56px, 1fr)) minmax(180px, 240px)`,
                               }}
                             >
                               <button
@@ -436,7 +443,7 @@ export function StageLoopView({
                                 className="min-w-0 pr-2 text-start"
                               >
                                 <span className="mr-1.5 font-mono text-[10px] text-faint-foreground">
-                                  {item.createdAt.slice(5, 10)}
+                                  {toLocalDateKey(item.createdAt).slice(5)}
                                 </span>
                                 {scope === "all" && item.topicTitle ? (
                                   <span className="mr-1 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">

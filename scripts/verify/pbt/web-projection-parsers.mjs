@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { toLocalDateKey } from "../../../dist/web/desk/meta.js";
 import { parseDeskDispatch, parseDeskUpdates } from "../../../dist/web/desk/parsers.js";
 import { projectTimelineEntries } from "../../../dist/web/desk/projection.js";
 import { runProperty } from "../pbt-harness.mjs";
@@ -218,7 +219,65 @@ function verifyProjectionConservationAndCollapse() {
   );
 }
 
+function verifyToLocalDateKey() {
+  runProperty(
+    "local-date-key-matches-calendar-day",
+    24,
+    (rng, idx) => {
+      const year = 2025 + (idx % 3);
+      const month = Math.floor(rng() * 12);
+      const day = 1 + Math.floor(rng() * 28);
+      // Bias half the trials toward UTC boundary hours (00:xx / 16:xx / 23:xx) where UTC slice diverges from local timezones.
+      const boundaryHours = [0, 1, 16, 17, 23];
+      const hour =
+        idx % 2 === 0
+          ? boundaryHours[Math.floor(rng() * boundaryHours.length)]
+          : Math.floor(rng() * 24);
+      const minute = Math.floor(rng() * 60);
+      const second = Math.floor(rng() * 60);
+      return {
+        iso: new Date(Date.UTC(year, month, day, hour, minute, second)).toISOString(),
+        invalid: idx % 5 === 0 ? `bad-date-${idx}-${Math.floor(rng() * 100)}` : "",
+      };
+    },
+    ({ iso, invalid }) => {
+      const parsed = new Date(iso);
+      const expectedLocal = [
+        String(parsed.getFullYear()),
+        String(parsed.getMonth() + 1).padStart(2, "0"),
+        String(parsed.getDate()).padStart(2, "0"),
+      ].join("-");
+      const actual = toLocalDateKey(iso);
+      assert.equal(
+        actual,
+        expectedLocal,
+        `toLocalDateKey(${iso}) must match local calendar date ${expectedLocal}, got ${actual}`,
+      );
+      const offsetMin = parsed.getTimezoneOffset();
+      const localMinutesOfDay = parsed.getHours() * 60 + parsed.getMinutes();
+      const utcDay = iso.slice(0, 10);
+      if (offsetMin < 0 && localMinutesOfDay < -offsetMin) {
+        assert.notEqual(
+          actual,
+          utcDay,
+          `local early-morning ${iso} must not fall into yesterday's UTC bucket ${utcDay}`,
+        );
+      } else if (offsetMin > 0 && localMinutesOfDay >= 24 * 60 - offsetMin) {
+        assert.notEqual(
+          actual,
+          utcDay,
+          `local late-evening ${iso} must not fall into tomorrow's UTC bucket ${utcDay}`,
+        );
+      }
+      if (invalid) {
+        assert.equal(typeof toLocalDateKey(invalid), "string");
+      }
+    },
+  );
+}
+
 export default function verifyWebProjectionParsersPbt() {
   verifyParsersXmlRoundtripAndFuzz();
   verifyProjectionConservationAndCollapse();
+  verifyToLocalDateKey();
 }

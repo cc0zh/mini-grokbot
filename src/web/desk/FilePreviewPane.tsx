@@ -2,6 +2,7 @@ import { ArrowUpRight, ExternalLink, History, Loader2, RotateCcw } from "lucide-
 import { useEffect, useMemo, useState } from "react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
 import type { FileExplainEntry, WorkspacePreview } from "../../contracts/index.js";
 import { dateTimeFormatter } from "./meta.js";
 
@@ -159,7 +160,7 @@ export function FilePreviewPane({
             }`}
           >
             <History size={12} />
-            <span>Explain</span>
+            <span>变更溯源</span>
           </button>
           <button
             type="button"
@@ -243,8 +244,8 @@ export function FilePreviewPane({
 
       <div className="apple-scroll min-h-0 flex-1 p-3">
         {preview.previewKind === "markdown" ? (
-          <div className="chat-prose text-body-sm text-foreground">
-            <Markdown remarkPlugins={[remarkBreaks]}>{preview.content}</Markdown>
+          <div className="workspace-prose overflow-x-auto text-body-sm text-foreground">
+            <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>{preview.content}</Markdown>
           </div>
         ) : preview.previewKind === "csv" ? (
           <div className="overflow-x-auto rounded-lg border border-border">

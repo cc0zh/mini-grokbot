@@ -1,4 +1,5 @@
-import { AlertTriangle, Check, CornerDownLeft, X } from "lucide-react";
+import { AlertTriangle, Check, CornerDownLeft, FileText, X } from "lucide-react";
+import { useState } from "react";
 import type { AttentionItem, DeskTopicView } from "../../contracts/index.js";
 import { ATTENTION_TITLE } from "./meta.js";
 
@@ -27,6 +28,9 @@ export function AttentionRail({
   ) => void;
   onSelectThread: (threadId: string) => void;
 }) {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const hasExpandedCard = items.some((item) => Boolean(expandedIds[item.id]));
+
   return (
     <section
       data-testid="desk-right-rail"
@@ -35,7 +39,9 @@ export function AttentionRail({
       className={
         items.length === 0
           ? "min-h-[1px] w-full shrink-0"
-          : "apple-scroll max-h-[36vh] w-full shrink-0 px-4 pt-1 pb-2 sm:px-6"
+          : `apple-scroll w-full shrink-0 px-4 pt-1 pb-2 sm:px-6 ${
+              hasExpandedCard ? "max-h-[48vh]" : "max-h-[36vh]"
+            }`
       }
     >
       {items.length === 0 ? null : (
@@ -63,6 +69,14 @@ export function AttentionRail({
                 )
               : [];
             const currentDecisionNote = decisionNotes[item.id] ?? "";
+            const changedFiles = Array.isArray(item.payload.changedFiles)
+              ? item.payload.changedFiles.filter(
+                  (f): f is string => typeof f === "string" && f.trim().length > 0,
+                )
+              : [];
+            const isLongReviewSummary =
+              item.type === "READY_FOR_REVIEW" && (summary.length > 180 || summary.includes("\n"));
+            const isSummaryExpanded = Boolean(expandedIds[item.id]);
 
             return (
               <div
@@ -97,9 +111,44 @@ export function AttentionRail({
                 </div>
 
                 {summary ? (
-                  <p className="mt-2 text-body-sm leading-relaxed text-foreground wrap-anywhere">
-                    {summary}
-                  </p>
+                  <div className="mt-2">
+                    <p
+                      className={`whitespace-pre-wrap text-body-sm leading-relaxed text-foreground wrap-anywhere ${
+                        isLongReviewSummary && !isSummaryExpanded ? "line-clamp-3" : ""
+                      }`}
+                    >
+                      {summary}
+                    </p>
+                    {isLongReviewSummary ? (
+                      <button
+                        type="button"
+                        data-testid={`rail-toggle-summary-${item.id}`}
+                        onClick={() =>
+                          setExpandedIds((prev) => ({
+                            ...prev,
+                            [item.id]: !prev[item.id],
+                          }))
+                        }
+                        className="mt-1 text-[11px] font-medium text-primary hover:underline"
+                      >
+                        {isSummaryExpanded ? "收起" : "展开全文"}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {changedFiles.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    {changedFiles.map((filePath) => (
+                      <span
+                        key={filePath}
+                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-secondary/70 px-2 py-0.5 font-mono text-[11px] text-foreground/85"
+                      >
+                        <FileText size={11} className="shrink-0 text-primary" />
+                        <span className="truncate">{filePath}</span>
+                      </span>
+                    ))}
+                  </div>
                 ) : null}
 
                 {item.type === "NEED_DECISION" && needsUserInput ? (
@@ -170,7 +219,7 @@ export function AttentionRail({
                           }
                           className="apple-press rounded-lg border border-border px-2.5 py-1 text-caption text-foreground hover:bg-secondary"
                         >
-                          接管 Worker
+                          直接接管
                         </button>
                       ) : null}
                       <button
@@ -292,7 +341,7 @@ export function AttentionRail({
                             }
                             className="apple-press rounded-lg border border-border px-2.5 py-1 text-caption text-foreground hover:bg-secondary"
                           >
-                            接管 Worker
+                            直接接管
                           </button>
                         ) : null}
                         <button

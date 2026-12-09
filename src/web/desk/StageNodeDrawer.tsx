@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, FileText, RotateCcw, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   deskRewindCheckpointPreviewSchema,
   RewindCheckpointMode,
@@ -19,7 +19,7 @@ const BUCKET_LABEL: Record<StageLoopItem["bucket"], string> = {
   waiting_user: "等你拍板",
   in_progress: "进行中",
   bounced: "被打回",
-  done: "做完了",
+  done: "已交付",
 };
 
 const VISIT_STATUS_LABEL: Record<string, string> = {
@@ -68,6 +68,13 @@ export function StageNodeDrawer({
   const [selectedMemoryIds, setSelectedMemoryIds] = useState<string[]>([]);
   const [reviewNote, setReviewNote] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
+  const rewindConfirmRef = useRef<HTMLDivElement | null>(null);
+  const rewindTargetId = rewindPreview?.targetCheckpoint.id ?? null;
+
+  useEffect(() => {
+    if (!rewindTargetId) return;
+    rewindConfirmRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [rewindTargetId]);
 
   if (!item) return null;
 
@@ -91,7 +98,7 @@ export function StageNodeDrawer({
     <aside
       data-testid="stage-node-drawer"
       aria-label="阶段节点详情"
-      className="surface-pane ml-2 flex w-[340px] shrink-0 flex-col overflow-hidden rounded-2xl border-l border-border xl:w-[380px]"
+      className="surface-pane flex max-h-[55%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-t border-border lg:my-2.5 lg:mr-2.5 lg:max-h-none lg:w-[340px] lg:rounded-2xl lg:border xl:w-[380px]"
     >
       <div className="flex items-start justify-between gap-2 border-b border-border px-4 py-3">
         <div className="min-w-0">
@@ -121,7 +128,9 @@ export function StageNodeDrawer({
 
       <div className="apple-scroll flex-1 space-y-4 p-4 text-caption">
         <div>
-          <p className="text-body-sm font-medium text-foreground leading-relaxed">{item.summary}</p>
+          <p className="whitespace-pre-wrap text-body-sm font-medium leading-relaxed text-foreground wrap-anywhere">
+            {item.summary}
+          </p>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-faint-foreground">
             <span>{item.lifecycleMode === "long_running" ? "长线任务" : "一次性任务"}</span>
             {item.bounceCount > 0 ? (
@@ -307,11 +316,25 @@ export function StageNodeDrawer({
                       {dateTimeFormatter.format(new Date(cp.createdAt))}
                     </span>
                   </div>
-                  <p className="mt-1 text-foreground/90">{cp.intentSummary}</p>
+                  <p className="mt-1 whitespace-pre-wrap text-foreground/90 wrap-anywhere">
+                    {cp.intentSummary}
+                  </p>
                   {cp.files.length > 0 ? (
-                    <p className="mt-1 font-mono text-[10px] text-muted-foreground">
-                      {cp.files.map((f) => `${f.change}:${f.path}`).join(", ")}
-                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {cp.files.map((f) => (
+                        <button
+                          key={`${cp.id}-${f.change}-${f.path}`}
+                          type="button"
+                          onClick={() => onOpenFile(f.path)}
+                          className="apple-press inline-flex max-w-full items-center gap-1 rounded bg-secondary/70 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 hover:bg-secondary"
+                        >
+                          <FileText size={10} className="shrink-0 text-primary" />
+                          <span className="truncate">
+                            {f.change}:{f.path}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
                   ) : null}
                   <button
                     type="button"
@@ -345,6 +368,7 @@ export function StageNodeDrawer({
 
                   {rewindPreview?.targetCheckpoint.id === cp.id ? (
                     <div
+                      ref={rewindConfirmRef}
                       data-testid="drawer-rewind-confirm-panel"
                       className="mt-2.5 space-y-2 rounded-lg border border-warning/35 bg-warning/[0.06] p-2.5 text-[11px]"
                     >
