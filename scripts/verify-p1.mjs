@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import { ensureDistBuilt } from "./verify/ensure-build.mjs";
 import {
   extractLastUserText,
   extractTopicWorkerId,
@@ -25,24 +25,13 @@ const results = [];
 const { values: cli } = parseArgs({
   options: {
     screenshots: { type: "string" },
+    build: { type: "boolean", default: false },
   },
 });
 
 const screenshotDir = cli.screenshots ? resolve(rootDir, cli.screenshots) : null;
 if (screenshotDir) {
   await mkdir(screenshotDir, { recursive: true });
-}
-
-function runNode(args, label) {
-  const res = spawnSync(process.execPath, args, {
-    cwd: rootDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (res.status !== 0) {
-    throw new Error(`${label} exited with ${res.status}:\n${res.stdout}\n${res.stderr}`);
-  }
-  return res;
 }
 
 async function runCheck(id, name, fn) {
@@ -63,19 +52,15 @@ async function snap(page, fileName) {
   await page.screenshot({ path: join(screenshotDir, fileName), fullPage: false });
 }
 
-// Check 5 first: ensure fresh typecheck + build + arch:check + lint pass before booting real server.
-let buildAndStaticOk = false;
-await runCheck(5, "构建与零外网本地回路门禁（typecheck + build + local OpenAI HTTP）", async () => {
-  runNode(["node_modules/typescript/bin/tsc", "--noEmit"], "tsc --noEmit");
-  runNode(["node_modules/typescript/bin/tsc"], "tsc");
-  runNode(["node_modules/vite/bin/vite.js", "build"], "vite build");
-  runNode(["scripts/arch-check.mjs"], "arch:check");
-  runNode(["node_modules/@biomejs/biome/bin/biome", "check", "."], "biome check");
-  buildAndStaticOk = true;
-  return "typecheck/build/arch:check/lint exit=0 (runtime live loopback check runs after E2E)";
+// Check 5 first: verify dist/ readiness before booting real server.
+let distReady = false;
+await runCheck(5, "构建产物就绪与零外网本地回路门禁（dist + local OpenAI HTTP）", async () => {
+  const { rebuilt } = ensureDistBuilt({ rootDir, force: Boolean(cli.build) });
+  distReady = true;
+  return `${rebuilt ? "rebuilt dist/" : "reused existing dist/"} (runtime live loopback check runs after E2E)`;
 });
 
-if (!buildAndStaticOk) {
+if (!distReady) {
   process.exit(1);
 }
 

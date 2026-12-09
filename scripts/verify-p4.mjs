@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -9,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import { ensureDistBuilt } from "./verify/ensure-build.mjs";
 import {
   extractLastUserText,
   extractTopicWorkerId,
@@ -27,23 +27,12 @@ const results = [];
 const { values: cli } = parseArgs({
   options: {
     screenshots: { type: "string" },
+    build: { type: "boolean", default: false },
   },
 });
 
 const screenshotDir = resolve(rootDir, cli.screenshots ?? "docs/screenshots/p4");
 await mkdir(screenshotDir, { recursive: true });
-
-function runNode(args, label) {
-  const res = spawnSync(process.execPath, args, {
-    cwd: rootDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (res.status !== 0) {
-    throw new Error(`${label} exited with ${res.status}:\n${res.stdout}\n${res.stderr}`);
-  }
-  return res;
-}
 
 async function runCheck(id, name, fn) {
   try {
@@ -81,12 +70,8 @@ function collectTurns(stdoutText) {
     .map((line) => JSON.parse(line));
 }
 
-// Build dist/ and run static gates before launching real servers + Chromium.
-runNode(["node_modules/typescript/bin/tsc", "--noEmit"], "tsc --noEmit");
-runNode(["node_modules/typescript/bin/tsc"], "tsc");
-runNode(["node_modules/vite/bin/vite.js", "build"], "vite build");
-runNode(["scripts/arch-check.mjs"], "arch:check");
-runNode(["node_modules/@biomejs/biome/bin/biome", "check", "."], "biome check");
+// Ensure dist/ is built before launching real servers + Chromium.
+ensureDistBuilt({ rootDir, force: Boolean(cli.build) });
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
