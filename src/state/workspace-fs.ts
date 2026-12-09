@@ -8,20 +8,35 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   normalizeWorkspaceRelPath,
   type WorkspaceEntry,
   type WorkspacePreview,
 } from "../contracts/index.js";
+import { parseDelimitedRows } from "./workspace-browse.js";
+
+export {
+  browseLocalDirectories,
+  isSafeWorkspaceRootPath,
+  parseDelimitedRows,
+} from "./workspace-browse.js";
 
 const IGNORED_DIRS = new Set([".desk", ".git", "node_modules"]);
 const MAX_TREE_ENTRIES = 500;
 const MAX_TREE_DEPTH = 6;
 const MAX_PREVIEW_BYTES = 256 * 1024;
+const MAX_RANGE_BYTES = 64 * 1024;
+const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_SEARCH_DEPTH = 12;
 const MAX_MANIFEST_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_HASH_CACHE_ENTRIES = 10_000;
+
+type WorkspacePathErrorCode = "invalid_path" | "desk_meta_forbidden" | "workspace_not_bound";
+
+const mapResolveCode = (
+  code: "workspace_not_bound" | "invalid_path" | "desk_meta_forbidden" | "path_outside_root",
+): WorkspacePathErrorCode => (code === "path_outside_root" ? "invalid_path" : code);
 
 export interface WorkspaceManifestEntry {
   sha256: string;
@@ -142,61 +157,10 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
   return entries;
 }
 
-export function parseDelimitedRows(text: string, delimiter: string, maxRows = 200): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
-        i += 1;
-      } else if (ch === '"') inQuotes = false;
-      else cell += ch;
-      continue;
-    }
-    if (ch === '"') inQuotes = true;
-    else if (ch === delimiter) {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && text[i + 1] === "\n") i += 1;
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-      if (rows.length >= maxRows) return rows;
-    } else cell += ch;
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows;
-}
-
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
-const TEXT_EXTS = new Set([
-  ".txt",
-  ".log",
-  ".py",
-  ".ts",
-  ".tsx",
-  ".js",
-  ".mjs",
-  ".cjs",
-  ".sh",
-  ".ps1",
-  ".sql",
-  ".yml",
-  ".yaml",
-  ".toml",
-  ".ini",
-  ".env",
-  ".css",
-]);
+const TEXT_EXTS = new Set(
+  ".txt,.log,.py,.ts,.tsx,.js,.mjs,.cjs,.sh,.ps1,.sql,.yml,.yaml,.toml,.ini,.env,.css".split(","),
+);
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -210,6 +174,14 @@ const CONTENT_TYPES: Record<string, string> = {
   ".csv": "text/csv; charset=utf-8",
 };
 
+const isBinaryBuffer = (buf: Buffer, ext: string): boolean =>
+  !TEXT_EXTS.has(ext) &&
+  ext !== ".md" &&
+  ext !== ".csv" &&
+  ext !== ".tsv" &&
+  ext !== ".json" &&
+  buf.subarray(0, Math.min(buf.length, 8192)).includes(0);
+
 export const contentTypeForExt = (ext: string): string =>
   CONTENT_TYPES[ext] ?? "application/octet-stream";
 
@@ -219,17 +191,9 @@ export function previewWorkspaceFile(
   rawRelPath: string,
 ):
   | { ok: true; preview: WorkspacePreview }
-  | {
-      ok: false;
-      code: "invalid_path" | "desk_meta_forbidden" | "workspace_not_bound" | "file_not_found";
-    } {
+  | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
-  if (!resolved.ok) {
-    return {
-      ok: false,
-      code: resolved.code === "path_outside_root" ? "invalid_path" : resolved.code,
-    };
-  }
+  if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
   if (!st?.isFile()) return { ok: false, code: "file_not_found" };
   const mtimeMs = Math.round(st.mtimeMs);
@@ -252,13 +216,11 @@ export function previewWorkspaceFile(
   const buf = readFileSync(resolved.absPath);
   const truncated = buf.length > MAX_PREVIEW_BYTES;
   const slice = truncated ? buf.subarray(0, MAX_PREVIEW_BYTES) : buf;
-  if (!TEXT_EXTS.has(ext) && ext !== ".md" && ext !== ".csv" && ext !== ".tsv" && ext !== ".json") {
-    if (slice.includes(0)) {
-      return {
-        ok: true,
-        preview: { previewKind: "binary", path: resolved.relPath, size: st.size, mtimeMs },
-      };
-    }
+  if (isBinaryBuffer(slice, ext)) {
+    return {
+      ok: true,
+      preview: { previewKind: "binary", path: resolved.relPath, size: st.size, mtimeMs },
+    };
   }
   const content = slice.toString("utf8");
   const base = { path: resolved.relPath, size: st.size, mtimeMs, content, truncated };
@@ -277,22 +239,354 @@ export function previewWorkspaceFile(
   return { ok: true, preview: { previewKind: "text", ...base } };
 }
 
+export function readWorkspaceFileRange(
+  rootDir: string,
+  rawRelPath: string,
+  options?: { offset?: number; limit?: number },
+):
+  | {
+      ok: true;
+      path: string;
+      content: string;
+      startLine: number;
+      endLine: number;
+      totalLines: number;
+      truncated: boolean;
+      nextOffset: number | null;
+      size: number;
+      mtimeMs: number;
+    }
+  | { ok: false; code: WorkspacePathErrorCode | "file_not_found" | "binary_file" } {
+  const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
+  if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
+  const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+  if (!st?.isFile()) return { ok: false, code: "file_not_found" };
+  const buf = readFileSync(resolved.absPath);
+  const ext = path.extname(resolved.relPath).toLowerCase();
+  if (isBinaryBuffer(buf, ext)) return { ok: false, code: "binary_file" };
+
+  const text = buf.toString("utf8");
+  const allLines = text.length === 0 ? [] : text.replace(/\r\n/g, "\n").split("\n");
+  const totalLines = allLines.length;
+  const offset = Math.max(1, Math.trunc(options?.offset ?? 1));
+  const limit = Math.min(500, Math.max(1, Math.trunc(options?.limit ?? 200)));
+  const mtimeMs = Math.round(st.mtimeMs);
+  if (totalLines === 0 || offset > totalLines) {
+    return {
+      ok: true,
+      path: resolved.relPath,
+      content: "",
+      startLine: totalLines === 0 ? 0 : offset,
+      endLine: 0,
+      totalLines,
+      truncated: false,
+      nextOffset: null,
+      size: st.size,
+      mtimeMs,
+    };
+  }
+
+  const picked: string[] = [];
+  let usedBytes = 0;
+  let byteTruncated = false;
+  for (let i = offset - 1; i < totalLines && picked.length < limit; i += 1) {
+    const line = allLines[i] ?? "";
+    const addBytes = Buffer.byteLength(line, "utf8") + (picked.length > 0 ? 1 : 0);
+    if (usedBytes + addBytes > MAX_RANGE_BYTES) {
+      if (picked.length === 0) {
+        picked.push(Buffer.from(line, "utf8").subarray(0, MAX_RANGE_BYTES).toString("utf8"));
+      }
+      byteTruncated = true;
+      break;
+    }
+    picked.push(line);
+    usedBytes += addBytes;
+  }
+  const endLine = offset + picked.length - 1;
+  return {
+    ok: true,
+    path: resolved.relPath,
+    content: picked.join("\n"),
+    startLine: offset,
+    endLine,
+    totalLines,
+    truncated: endLine < totalLines || byteTruncated,
+    nextOffset: endLine < totalLines ? endLine + 1 : null,
+    size: st.size,
+    mtimeMs,
+  };
+}
+
+export function editWorkspaceFile(
+  rootDir: string,
+  rawRelPath: string,
+  input: { oldText: string; newText: string; replaceAll?: boolean },
+):
+  | {
+      ok: true;
+      path: string;
+      replacements: number;
+      size: number;
+      mtimeMs: number;
+      diffPreview: string;
+    }
+  | {
+      ok: false;
+      code:
+        | WorkspacePathErrorCode
+        | "file_not_found"
+        | "invalid_edit"
+        | "not_found"
+        | "ambiguous_match";
+      matchCount?: number;
+      message: string;
+    } {
+  const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
+  if (!resolved.ok) {
+    const code = mapResolveCode(resolved.code);
+    return { ok: false, code, message: `Invalid target path: ${code}` };
+  }
+  const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+  if (!st?.isFile()) return { ok: false, code: "file_not_found", message: "File not found." };
+  if (!input.oldText) {
+    return { ok: false, code: "invalid_edit", message: "oldText must be non-empty." };
+  }
+
+  const raw = readFileSync(resolved.absPath, "utf8");
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const normOld = input.oldText.replace(/\r\n/g, "\n");
+  const normNew = input.newText.replace(/\r\n/g, "\n");
+
+  let matchCount = 0;
+  let cursor = 0;
+  while (true) {
+    const idx = normalized.indexOf(normOld, cursor);
+    if (idx === -1) break;
+    matchCount += 1;
+    cursor = idx + normOld.length;
+  }
+  if (matchCount === 0) {
+    return { ok: false, code: "not_found", matchCount: 0, message: "oldText not found in file." };
+  }
+  if (matchCount > 1 && input.replaceAll !== true) {
+    return {
+      ok: false,
+      code: "ambiguous_match",
+      matchCount,
+      message: `oldText matched ${matchCount} locations; include more context or set replaceAll: true.`,
+    };
+  }
+
+  const updatedNorm = input.replaceAll
+    ? normalized.split(normOld).join(normNew)
+    : normalized.replace(normOld, () => normNew);
+  const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
+  writeFileSync(resolved.absPath, finalContent, "utf8");
+  fileHashCache.delete(resolved.absPath);
+  const nextSt = statSync(resolved.absPath);
+  const diffLines = [
+    ...normOld.split("\n").map((l) => `- ${l}`),
+    ...normNew.split("\n").map((l) => `+ ${l}`),
+  ].join("\n");
+  const diffPreview = diffLines.length > 600 ? `${diffLines.slice(0, 599)}…` : diffLines;
+  return {
+    ok: true,
+    path: resolved.relPath,
+    replacements: input.replaceAll ? matchCount : 1,
+    size: nextSt.size,
+    mtimeMs: Math.round(nextSt.mtimeMs),
+    diffPreview,
+  };
+}
+
+function globToRegExp(glob: string): RegExp {
+  const norm = glob.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+  let re = "^";
+  for (let i = 0; i < norm.length; i += 1) {
+    const ch = norm[i] ?? "";
+    if (ch === "*" && norm[i + 1] === "*") {
+      if (norm[i + 2] === "/") {
+        re += "(?:.*/)?";
+        i += 2;
+      } else {
+        re += ".*";
+        i += 1;
+      }
+    } else if (ch === "*") re += "[^/]*";
+    else if (ch === "?") re += "[^/]";
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`${re}$`, "i");
+}
+
+function resolveSearchTarget(
+  rootDir: string,
+  subPath?: string,
+):
+  | { ok: true; rootReal: string; targetAbs: string; relPrefix: string; isFile: boolean }
+  | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
+  if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
+  const rootReal = realpathSync(rootDir);
+  const trimmed = subPath?.trim();
+  if (!trimmed || trimmed === "." || trimmed === "./") {
+    return { ok: true, rootReal, targetAbs: rootReal, relPrefix: "", isFile: false };
+  }
+  const resolved = resolveSafeWorkspacePath(rootDir, trimmed);
+  if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
+  const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+  if (!st) return { ok: false, code: "file_not_found" };
+  return {
+    ok: true,
+    rootReal: resolved.rootRealPath,
+    targetAbs: resolved.absPath,
+    relPrefix: resolved.relPath,
+    isFile: st.isFile(),
+  };
+}
+
+function walkWorkspaceFiles(
+  target: { rootReal: string; targetAbs: string; relPrefix: string; isFile: boolean },
+  visitFile: (absPath: string, relPath: string, size: number, mtimeMs: number) => boolean,
+): void {
+  if (target.isFile) {
+    const st = statSync(target.targetAbs, { throwIfNoEntry: false });
+    if (st?.isFile())
+      visitFile(target.targetAbs, target.relPrefix, st.size, Math.round(st.mtimeMs));
+    return;
+  }
+  let stopped = false;
+  const walk = (dirAbs: string, relPrefix: string, depth: number) => {
+    if (stopped || depth > MAX_SEARCH_DEPTH) return;
+    const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const dirent of entries) {
+      if (stopped) return;
+      if (IGNORED_DIRS.has(dirent.name)) continue;
+      const fullAbs = path.join(dirAbs, dirent.name);
+      const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      const st = statSync(fullAbs, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (dirent.isSymbolicLink() && !isInsideRoot(target.rootReal, realpathSync(fullAbs))) {
+        continue;
+      }
+      if (st.isDirectory()) walk(fullAbs, relPath, depth + 1);
+      else if (st.isFile()) {
+        if (!visitFile(fullAbs, relPath, st.size, Math.round(st.mtimeMs))) stopped = true;
+      }
+    }
+  };
+  walk(target.targetAbs, target.relPrefix, 0);
+}
+
+export function grepWorkspaceFiles(
+  rootDir: string,
+  input: {
+    pattern: string;
+    path?: string;
+    glob?: string;
+    caseSensitive?: boolean;
+    maxResults?: number;
+  },
+):
+  | { ok: true; matches: Array<{ path: string; line: number; text: string }>; truncated: boolean }
+  | {
+      ok: false;
+      code: WorkspacePathErrorCode | "file_not_found" | "invalid_pattern";
+      message?: string;
+    } {
+  const target = resolveSearchTarget(rootDir, input.path);
+  if (!target.ok) return target;
+  let matcher: RegExp;
+  try {
+    matcher = new RegExp(input.pattern, input.caseSensitive ? "" : "i");
+  } catch (err) {
+    return {
+      ok: false,
+      code: "invalid_pattern",
+      message: err instanceof Error ? err.message : "Invalid regular expression.",
+    };
+  }
+  const globStr = input.glob?.trim();
+  const globRe = globStr ? globToRegExp(globStr) : null;
+  const globMatchBasename = Boolean(globStr && !globStr.replaceAll("\\", "/").includes("/"));
+  const maxResults = Math.min(100, Math.max(1, Math.trunc(input.maxResults ?? 40)));
+  const matches: Array<{ path: string; line: number; text: string }> = [];
+  let truncated = false;
+
+  walkWorkspaceFiles(target, (absPath, relPath, size) => {
+    if (size > MAX_SEARCH_FILE_BYTES) return true;
+    if (
+      globRe &&
+      !globRe.test(relPath) &&
+      (!globMatchBasename || !globRe.test(path.posix.basename(relPath)))
+    ) {
+      return true;
+    }
+    const buf = readFileSync(absPath);
+    if (buf.subarray(0, Math.min(buf.length, 8192)).includes(0)) return true;
+    const lines = buf.toString("utf8").replace(/\r\n/g, "\n").split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? "";
+      if (!matcher.test(line)) continue;
+      if (matches.length >= maxResults) {
+        truncated = true;
+        return false;
+      }
+      matches.push({
+        path: relPath,
+        line: i + 1,
+        text: line.length > 300 ? `${line.slice(0, 299)}…` : line,
+      });
+    }
+    return true;
+  });
+  return { ok: true, matches, truncated };
+}
+
+export function findWorkspaceFiles(
+  rootDir: string,
+  input: { pattern?: string; path?: string; maxResults?: number },
+):
+  | { ok: true; files: Array<{ path: string; size: number; mtimeMs: number }>; truncated: boolean }
+  | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
+  const target = resolveSearchTarget(rootDir, input.path);
+  if (!target.ok) return target;
+  const maxResults = Math.min(200, Math.max(1, Math.trunc(input.maxResults ?? 100)));
+  const pat = input.pattern?.trim();
+  const isGlob = Boolean(pat && /[*?]/.test(pat));
+  const globRe = pat && isGlob ? globToRegExp(pat) : null;
+  const globMatchBasename = Boolean(pat && isGlob && !pat.replaceAll("\\", "/").includes("/"));
+  const needle = pat && !isGlob ? pat.toLowerCase() : null;
+  const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
+  let truncated = false;
+
+  walkWorkspaceFiles(target, (_absPath, relPath, size, mtimeMs) => {
+    if (globRe) {
+      const base = path.posix.basename(relPath);
+      if (!globRe.test(relPath) && (!globMatchBasename || !globRe.test(base))) return true;
+    } else if (needle && !relPath.toLowerCase().includes(needle)) {
+      return true;
+    }
+    if (files.length >= maxResults) {
+      truncated = true;
+      return false;
+    }
+    files.push({ path: relPath, size, mtimeMs });
+    return true;
+  });
+  return { ok: true, files, truncated };
+}
+
 export function readWorkspaceRawFile(
   rootDir: string,
   rawRelPath: string,
 ):
   | { ok: true; bytes: Buffer; contentType: string; mtimeMs: number }
-  | {
-      ok: false;
-      code: "invalid_path" | "desk_meta_forbidden" | "workspace_not_bound" | "file_not_found";
-    } {
+  | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
-  if (!resolved.ok) {
-    return {
-      ok: false,
-      code: resolved.code === "path_outside_root" ? "invalid_path" : resolved.code,
-    };
-  }
+  if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
   if (!st?.isFile()) return { ok: false, code: "file_not_found" };
   return {
@@ -309,14 +603,9 @@ export function writeWorkspaceFile(
   content: string,
 ):
   | { ok: true; path: string; size: number; mtimeMs: number }
-  | { ok: false; code: "invalid_path" | "desk_meta_forbidden" | "workspace_not_bound" } {
+  | { ok: false; code: WorkspacePathErrorCode } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
-  if (!resolved.ok) {
-    return {
-      ok: false,
-      code: resolved.code === "path_outside_root" ? "invalid_path" : resolved.code,
-    };
-  }
+  if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
   mkdirSync(path.dirname(resolved.absPath), { recursive: true });
   writeFileSync(resolved.absPath, content, "utf8");
   const st = statSync(resolved.absPath);
@@ -349,168 +638,4 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
 
   walk(rootReal, "");
   return manifest;
-}
-
-const WINDOWS_FORBIDDEN_ROOTS = new Set([
-  "c:\\windows",
-  "c:\\program files",
-  "c:\\program files (x86)",
-  "c:\\programdata",
-]);
-const POSIX_FORBIDDEN_ROOTS = new Set([
-  "/etc",
-  "/usr",
-  "/bin",
-  "/sbin",
-  "/lib",
-  "/lib64",
-  "/system",
-  "/library",
-  "/var",
-  "/proc",
-  "/sys",
-  "/dev",
-]);
-
-export function isSafeWorkspaceRootPath(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0")) return false;
-  const resolved = path.resolve(trimmed);
-  if (path.dirname(resolved) === resolved) return false;
-  const normalized = resolved.replace(/[\\/]+$/, "").toLowerCase();
-  if (process.platform === "win32") {
-    return !WINDOWS_FORBIDDEN_ROOTS.has(normalized);
-  }
-  return !POSIX_FORBIDDEN_ROOTS.has(normalized);
-}
-
-const BROWSE_IGNORED_DIRS = new Set([
-  "$RECYCLE.BIN",
-  "System Volume Information",
-  "node_modules",
-  ".git",
-  ".desk",
-]);
-const MAX_BROWSE_ENTRIES = 300;
-
-function normalizeRootCompare(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-export function browseLocalDirectories(
-  rawPath?: string,
-  env?: NodeJS.ProcessEnv,
-):
-  | {
-      ok: true;
-      data: {
-        currentPath: string;
-        parentPath: string | null;
-        roots: Array<{ label: string; path: string }>;
-        entries: Array<{ name: string; path: string }>;
-      };
-    }
-  | { ok: false; code: "file_not_found" } {
-  const configuredRaw = env?.DESK_BROWSE_ROOTS?.trim();
-  const configuredRoots = configuredRaw
-    ? configuredRaw
-        .split(process.platform === "win32" ? /[;,]/ : /[:,]/)
-        .map((item) => item.trim())
-        .filter(Boolean)
-        .map((item) => path.resolve(item))
-    : [];
-
-  const roots: Array<{ label: string; path: string }> = [];
-  const seenRoots = new Set<string>();
-  const addRoot = (label: string, dirPath: string) => {
-    const resolved = path.resolve(dirPath);
-    if (seenRoots.has(resolved)) return;
-    const st = statSync(resolved, { throwIfNoEntry: false });
-    if (!st?.isDirectory()) return;
-    seenRoots.add(resolved);
-    roots.push({ label, path: resolved });
-  };
-
-  if (configuredRoots.length > 0) {
-    for (const rootDir of configuredRoots) {
-      addRoot(path.basename(rootDir) || rootDir, rootDir);
-    }
-  } else {
-    const home = os.homedir();
-    addRoot("主目录", home);
-    addRoot("桌面", path.join(home, "Desktop"));
-    addRoot("文档", path.join(home, "Documents"));
-    if (process.platform === "win32") {
-      for (let code = 67; code <= 90; code += 1) {
-        const letter = String.fromCharCode(code);
-        const drive = `${letter}:\\`;
-        if (existsSync(drive)) addRoot(`${letter}:`, drive);
-      }
-    } else {
-      addRoot("根目录 /", "/");
-    }
-  }
-
-  const allowedRoots = configuredRoots.length > 0 ? roots.map((r) => r.path) : null;
-  const isAllowedPath = (candidate: string) =>
-    !allowedRoots ||
-    allowedRoots.some((rootDir) =>
-      isInsideRoot(normalizeRootCompare(rootDir), normalizeRootCompare(candidate)),
-    );
-
-  const home = os.homedir();
-  const trimmed = rawPath?.trim();
-  const fallbackRoot = allowedRoots?.[0] ?? (existsSync(home) ? home : process.cwd());
-  const currentPath = trimmed ? path.resolve(trimmed) : path.resolve(fallbackRoot);
-  if (!isAllowedPath(currentPath)) {
-    return { ok: false, code: "file_not_found" };
-  }
-  const targetStat = statSync(currentPath, { throwIfNoEntry: false });
-  if (!targetStat?.isDirectory()) {
-    return { ok: false, code: "file_not_found" };
-  }
-
-  const parent = path.dirname(currentPath);
-  const parentPath = parent !== currentPath && isAllowedPath(parent) ? parent : null;
-
-  const entries: Array<{ name: string; path: string }> = [];
-  try {
-    const dirents = readdirSync(currentPath, { withFileTypes: true });
-    for (const dirent of dirents) {
-      if (
-        dirent.name.startsWith("$") ||
-        dirent.name.startsWith(".") ||
-        BROWSE_IGNORED_DIRS.has(dirent.name)
-      ) {
-        continue;
-      }
-      const fullPath = path.join(currentPath, dirent.name);
-      const isDir =
-        dirent.isDirectory() ||
-        (dirent.isSymbolicLink() &&
-          Boolean(statSync(fullPath, { throwIfNoEntry: false })?.isDirectory()));
-      if (!isDir) continue;
-      entries.push({ name: dirent.name, path: fullPath });
-    }
-  } catch {
-    // Return empty entries when directory permissions deny listing.
-  }
-
-  entries.sort((a, b) => {
-    const aDot = a.name.startsWith(".");
-    const bDot = b.name.startsWith(".");
-    if (aDot !== bDot) return aDot ? 1 : -1;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-  });
-
-  return {
-    ok: true,
-    data: {
-      currentPath,
-      parentPath,
-      roots,
-      entries: entries.slice(0, MAX_BROWSE_ENTRIES),
-    },
-  };
 }

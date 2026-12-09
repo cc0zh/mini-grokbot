@@ -245,7 +245,12 @@ export function rewindCheckpointOp(
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
     const runningWorkers = ctx.store
       .listWorkerSessions(cp.topicId)
-      .filter((w) => w.workerState === "running" || ctx.activeWorkers.has(w.id));
+      .filter(
+        (w) =>
+          w.workerState === "running" ||
+          ctx.activeWorkers.has(w.id) ||
+          ctx.activeForeground.has(w.id),
+      );
     if (runningWorkers.length > 0) {
       return { ok: false as const, code: "worker_running" as const };
     }

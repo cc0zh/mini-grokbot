@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
+import type { DeskSendMessageResponse, UserMessage, WorkerReceipt } from "../contracts/index.js";
 import { listActiveRulesForPrompt, listMemoryItems } from "../state/memory.js";
 import {
   clearPendingUpdates,
@@ -35,6 +35,19 @@ import { searchAgentMemoryOp, upsertAgentMemoryOp } from "./memory-operations.js
 import { manageSchedule } from "./schedule-runner.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 
+function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
+  if (!receipt) return null;
+  const parts = [receipt.summary];
+  if (receipt.changedFiles && receipt.changedFiles.length > 0) {
+    const shown = receipt.changedFiles.slice(0, 8).join(", ");
+    const suffix = receipt.changedFiles.length > 8 ? ` 等${receipt.changedFiles.length}个` : "";
+    parts.push(`变更文件：${shown}${suffix}`);
+  }
+  if (receipt.verification) parts.push(`验证结果：${receipt.verification}`);
+  if (receipt.unverified) parts.push(`未验证项：${receipt.unverified}`);
+  return parts.join(" | ");
+}
+
 export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituationSnapshot {
   return ctx.store.transaction(() => {
     const topics = ctx.store.listTopics().filter((t) => !t.archivedAt);
@@ -51,7 +64,7 @@ export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituation
             workerSessionId: w.id,
             name: w.name,
             state: w.workerState,
-            latestReceiptOneLiner: w.lastReceipt?.summary ?? null,
+            latestReceiptOneLiner: formatReceiptOneLiner(w.lastReceipt),
           })),
         };
       }),
@@ -295,7 +308,9 @@ export async function executeSecretaryRunOp(
             ...(args.brief ? { brief: args.brief } : {}),
             ...(args.prompt ? { prompt: args.prompt } : {}),
             task: args.task,
-            requiresApproval: args.requiresApproval ?? false,
+            ...(args.requiresApproval !== undefined
+              ? { requiresApproval: args.requiresApproval }
+              : {}),
             ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
             ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
             ...(args.stage ? { stage: args.stage } : {}),

@@ -30,7 +30,7 @@ flowchart LR
   governance["governance (2 files)"]
   orchestration["orchestration (15 files)"]
   runtime["runtime (15 files)"]
-  state["state (12 files)"]
+  state["state (13 files)"]
   transport["transport (2 files)"]
   web["web (28 files)"]
   governance --> contracts
@@ -48,7 +48,7 @@ flowchart LR
 ```
 
 - **Schema v19（10 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`memory_items`、`messages`、`runs`、`runtime_queue`、`schedules`、`threads`、`topics`
-- **工具注册表（18 个）**：`create_topic (control)`、`dispatch_worker (control)`、`escalate_to_secretary (control)`、`get_worker_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
+- **工具注册表（21 个）**：`create_topic (control)`、`dispatch_worker (control)`、`edit_project_file (write)`、`escalate_to_secretary (control)`、`find_project_files (read)`、`get_worker_receipt (read)`、`grep_project_files (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
 - **HTTP 契约路由（14 条）**：
   - `GET /api/v1/desk (deskSnapshot)`

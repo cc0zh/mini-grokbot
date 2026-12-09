@@ -26,10 +26,16 @@ import {
   runMemoryUpsertTool,
 } from "./memory-tools.js";
 import {
+  editProjectFileArgs,
+  findProjectFilesArgs,
+  grepProjectFilesArgs,
   listProjectFilesArgs,
   PROJECT_TOOL_SCHEMAS,
   type ProjectToolRuntimeContext,
   readProjectFileArgs,
+  runEditProjectFileTool,
+  runFindProjectFilesTool,
+  runGrepProjectFilesTool,
   runListProjectFilesTool,
   runProjectScriptArgs,
   runProjectScriptTool,
@@ -73,7 +79,7 @@ export interface SecretaryToolContext
     brief: string;
     prompt: string;
     task: string;
-    requiresApproval: boolean;
+    requiresApproval?: boolean;
     workerSessionId?: string;
     lifecycleMode?: TaskLifecycleMode;
     stage?: string;
@@ -181,7 +187,7 @@ const TOOL_REGISTRY = Object.freeze({
     executionMode: "sequential",
     progressPhrase: "正在派发任务",
     description:
-      "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（默认 false 直派，仅高风险或明确要求确认时传 true）。",
+      "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（省略时遵循项目 autoDispatch 策略，仅高风险或明确要求确认时传 true）。",
     parameters: z.toJSONSchema(dispatchWorkerArgs, { io: "input" }),
     prepareArguments(args: unknown) {
       const parsed = dispatchWorkerArgs.parse(args);
@@ -196,7 +202,9 @@ const TOOL_REGISTRY = Object.freeze({
         ...parsed,
         prompt: effectivePrompt,
         brief: parsed.brief ?? extractBrief(effectivePrompt, 30),
-        requiresApproval: parsed.requiresApproval ?? false,
+        ...(parsed.requiresApproval !== undefined
+          ? { requiresApproval: parsed.requiresApproval }
+          : {}),
       };
     },
     async execute(context: AnyToolContext, args: unknown) {
@@ -209,14 +217,15 @@ const TOOL_REGISTRY = Object.freeze({
       const effectiveBrief = parsed.brief
         ? [...parsed.brief].slice(0, 30).join("")
         : extractBrief(effectivePrompt, 30);
-      const requiresApproval = parsed.requiresApproval ?? false;
       const result = context.dispatchWorker
         ? context.dispatchWorker({
             topicId: parsed.topicId,
             brief: effectiveBrief,
             prompt: effectivePrompt,
             task: effectivePrompt,
-            requiresApproval,
+            ...(parsed.requiresApproval !== undefined
+              ? { requiresApproval: parsed.requiresApproval }
+              : {}),
             ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
             ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
             ...(parsed.stage ? { stage: parsed.stage } : {}),
@@ -451,7 +460,8 @@ const TOOL_REGISTRY = Object.freeze({
     label: "读取项目文件",
     risk: "read",
     progressPhrase: "正在读取项目文件",
-    description: "读取当前项目文件夹内的文本/Markdown/CSV/JSON 文件内容。",
+    description:
+      "读取当前项目文件夹内的文本/Markdown/CSV/JSON 文件内容，支持可选 offset（1-based 起始行）与 limit（行数上限）分页读取。",
     parameters: PROJECT_TOOL_SCHEMAS.readProjectFile,
     prepareArguments: (args: unknown) => readProjectFileArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runReadProjectFileTool(context, args),
@@ -466,6 +476,42 @@ const TOOL_REGISTRY = Object.freeze({
     parameters: PROJECT_TOOL_SCHEMAS.writeProjectFile,
     prepareArguments: (args: unknown) => writeProjectFileArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runWriteProjectFileTool(context, args),
+  } satisfies ToolDefinition),
+  edit_project_file: Object.freeze({
+    name: "edit_project_file",
+    label: "局部编辑项目文件",
+    risk: "write",
+    executionMode: "sequential",
+    progressPhrase: "正在局部编辑项目文件",
+    description:
+      "对项目文件执行精确局部文本替换（oldText 默认需唯一匹配，或传 replaceAll: true）；修改已有文件时优先使用而非整文件覆盖。",
+    parameters: PROJECT_TOOL_SCHEMAS.editProjectFile,
+    prepareArguments: (args: unknown) => editProjectFileArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runEditProjectFileTool(context, args),
+  } satisfies ToolDefinition),
+  grep_project_files: Object.freeze({
+    name: "grep_project_files",
+    label: "搜索项目文件内容",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在搜索项目文件内容",
+    description:
+      "在项目文件夹内按文本或正则检索匹配行（自动跳过 .desk、.git、node_modules 与二进制文件）。",
+    parameters: PROJECT_TOOL_SCHEMAS.grepProjectFiles,
+    prepareArguments: (args: unknown) => grepProjectFilesArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runGrepProjectFilesTool(context, args),
+  } satisfies ToolDefinition),
+  find_project_files: Object.freeze({
+    name: "find_project_files",
+    label: "查找项目文件",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在查找项目文件",
+    description:
+      "按路径子串或 glob 模式在项目文件夹内查找文件路径（自动跳过 .desk、.git、node_modules）。",
+    parameters: PROJECT_TOOL_SCHEMAS.findProjectFiles,
+    prepareArguments: (args: unknown) => findProjectFilesArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runFindProjectFilesTool(context, args),
   } satisfies ToolDefinition),
   run_project_script: Object.freeze({
     name: "run_project_script",

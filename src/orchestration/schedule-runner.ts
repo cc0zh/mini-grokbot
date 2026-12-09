@@ -305,7 +305,7 @@ export function evaluateSchedule(
         task: schedule.taskPrompt,
         prompt: schedule.taskPrompt,
         ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
-        requestedBy: "secretary",
+        requestedBy: "schedule",
         approvalConfirmed: true,
       });
       if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
@@ -320,6 +320,7 @@ export function evaluateSchedule(
         taskPrompt: schedule.taskPrompt,
         prompt: schedule.taskPrompt,
         task: schedule.taskPrompt,
+        ...(dispatchedWorkerSessionId ? { pendingCompletion: true } : {}),
         ...input.payload,
       },
     });

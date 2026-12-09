@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
@@ -7,6 +7,68 @@ const MAX_EXEC_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
 const TRAVERSAL_PATTERN = /(?:^|[/\\\s])\.\.(?:[/\\\s]|$)/;
+const SENSITIVE_ENV_KEY_RE =
+  /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
+const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
+  "OPENAI_API_KEY",
+  "DESK_ACCESS_TOKEN",
+  "ACCESS_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+]);
+
+export function buildSanitizedExecEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  projectRoot: string,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (EXPLICIT_BLOCKED_ENV_KEYS.has(key.toUpperCase()) || SENSITIVE_ENV_KEY_RE.test(key)) {
+      continue;
+    }
+    sanitized[key] = value;
+  }
+  sanitized.DESK_PROJECT_ROOT = projectRoot;
+  return sanitized;
+}
+
+function terminateProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (process.platform === "win32") {
+    if (pid !== undefined) {
+      try {
+        spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+        }).unref();
+      } catch {
+        // Fallback to direct kill below if taskkill is unavailable.
+      }
+    }
+    try {
+      child.kill();
+    } catch {
+      // Child already terminated.
+    }
+    return;
+  }
+  if (pid !== undefined) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      // Fallback to direct child kill when process group is already gone.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Child already terminated.
+  }
+}
 
 export interface ProjectExecResult {
   ok: boolean;
@@ -45,6 +107,7 @@ export async function runProjectScript(input: {
   command: string;
   args?: readonly string[];
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }): Promise<ProjectExecResult> {
   const startedAt = Date.now();
   if (!input.rootDir || !existsSync(input.rootDir) || !statSync(input.rootDir).isDirectory()) {
@@ -103,9 +166,13 @@ export async function runProjectScript(input: {
     const child = spawn(execBin, execArgs, {
       cwd: input.rootDir ?? undefined,
       shell: useShell,
+      detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, DESK_PROJECT_ROOT: input.rootDir ?? "" },
+      env: buildSanitizedExecEnv(
+        input.env ? { ...process.env, ...input.env } : process.env,
+        input.rootDir ?? "",
+      ),
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -117,7 +184,7 @@ export async function runProjectScript(input: {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill();
+      terminateProcessTree(child);
     }, timeoutMs).unref();
 
     const finish = (exitCode: number | null) => {

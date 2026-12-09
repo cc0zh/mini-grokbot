@@ -146,7 +146,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 ## 3. 派活规范
 - 优先结合 <desk-situation>、项目索引与最近状态解析目标主题与上下文；仅在目标存在真实歧义或高风险不可逆变更时，简短确认后再行动。
 - 遇到跨步骤复合任务时，可拆解为清晰的自包含任务派发给对应 Worker；涉及多个独立项目时可单轮并行调用多次 dispatch_worker。
-- 调用 dispatch_worker 时，提供 brief（≤30 字的一句话人话意图）和 prompt（自包含完整执行指令）。普通派活默认直派（requiresApproval: false）；高风险或不可逆变更设 requiresApproval: true。
+- 调用 dispatch_worker 时，提供 brief（≤30 字的一句话人话意图）和 prompt（自包含完整执行指令）。省略 requiresApproval 以遵循主题的 autoDispatch 策略；高风险或不可逆变更显式设 requiresApproval: true。
 
 ## 4. 回传结果分诊口吻
 - 收到 <desk-updates> 后台回传轮次时，用 2–3 句简洁人话给出变更结果、核心依据与证据路径：
@@ -218,7 +218,13 @@ function summarizeSingleUpdate(u: DeskQueuedUpdate): string {
   }
 }
 
-export function formatDeskUpdatesEnvelope(updates: readonly DeskQueuedUpdate[]): string {
+export function formatDeskUpdatesEnvelope(
+  updates: readonly (DeskQueuedUpdate & {
+    changedFiles?: readonly string[];
+    verification?: string | null;
+    unverified?: string | null;
+  })[],
+): string {
   const summary =
     updates.length === 1 && updates[0]
       ? summarizeSingleUpdate(updates[0])
@@ -235,11 +241,20 @@ export function formatDeskUpdatesEnvelope(updates: readonly DeskQueuedUpdate[]):
       ...(u.retryBudget !== undefined ? [`retryBudget="${String(u.retryBudget)}"`] : []),
       ...(u.checkpointId ? [`checkpointId="${escapeXmlAttr(u.checkpointId)}"`] : []),
     ].join(" ");
-    const bodyText =
-      u.kind === "worker_waiting_user" && u.needsUserInput
-        ? `${u.summary}\n待拍板问题：${u.needsUserInput}`
-        : u.summary;
-    return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyText)}\n  </update>`;
+    const bodyLines = [u.summary];
+    if (u.kind === "worker_waiting_user" && u.needsUserInput) {
+      bodyLines.push(`待拍板问题：${u.needsUserInput}`);
+    }
+    if (u.changedFiles && u.changedFiles.length > 0 && !u.summary.includes("变更文件：")) {
+      bodyLines.push(`变更文件：${u.changedFiles.join(", ")}`);
+    }
+    if (u.verification && !u.summary.includes("验证结果：")) {
+      bodyLines.push(`验证结果：${u.verification}`);
+    }
+    if (u.unverified && !u.summary.includes("未验证项：")) {
+      bodyLines.push(`未验证项：${u.unverified}`);
+    }
+    return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyLines.join("\n"))}\n  </update>`;
   });
   return [
     `<desk-updates count="${updates.length}" summary="${escapeXmlAttr(summary)}">`,

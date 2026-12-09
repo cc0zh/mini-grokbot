@@ -104,7 +104,7 @@ export function dispatchWorker(
       if (targetWorker.workerState === "human_taken_over") {
         return { accepted: false, code: "worker_human_taken_over" };
       }
-    } else {
+    } else if (input.requestedBy === "schedule") {
       const existingWorkers = store.listWorkerSessions(input.topicId);
       if (existingWorkers.some((worker) => worker.workerState === "human_taken_over")) {
         return { accepted: false, code: "worker_human_taken_over" };
@@ -190,6 +190,7 @@ export function recordWorkerReceipt(
       return { worker, receipt };
     }
 
+    store.resolveOpenAttentionForWorker(worker.id, "READY_FOR_REVIEW", "dismissed");
     const attentionType: AttentionItemType =
       receipt.status === "done"
         ? "READY_FOR_REVIEW"
@@ -205,6 +206,9 @@ export function recordWorkerReceipt(
         summary: receipt.summary,
         ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
         ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
+        ...(receipt.changedFiles?.length ? { changedFiles: receipt.changedFiles } : {}),
+        ...(receipt.verification ? { verification: receipt.verification } : {}),
+        ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
         ...options.extraPayload,
       },
     });
@@ -342,7 +346,7 @@ export function resolveAttentionItemOp(
     }
 
     if (item.type === "APPROVAL_DISPATCH" && decision === "approve") {
-      const task =
+      const baseTask =
         typeof item.payload.prompt === "string" && item.payload.prompt.trim()
           ? item.payload.prompt
           : typeof item.payload.taskPrompt === "string" && item.payload.taskPrompt.trim()
@@ -350,11 +354,14 @@ export function resolveAttentionItemOp(
             : typeof item.payload.task === "string" && item.payload.task.trim()
               ? item.payload.task
               : "执行已确认的主题任务";
+      const trimmedNote = note?.trim();
+      const task = trimmedNote ? `${baseTask}\n\n【审批补充要求】${trimmedNote}` : baseTask;
       const lifecycleMode =
         item.payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral";
       const dispatch = dispatchWorker(ctx.db, ctx.store, {
         topicId: item.topicId,
         task,
+        prompt: task,
         ...(typeof item.payload.brief === "string" ? { brief: item.payload.brief } : {}),
         lifecycleMode,
         ...(typeof item.payload.stage === "string" ? { stage: item.payload.stage } : {}),
@@ -512,7 +519,7 @@ export function handBackWorkerOp(
 ):
   | { status: 200; workerSession: WorkerSession }
   | { status: 404; code: "worker_not_found" }
-  | { status: 409; code: "not_taken_over" } {
+  | { status: 409; code: "not_taken_over" | "worker_running" } {
   const handbackContext = ctx.store.transaction(() => {
     const worker = ctx.store.getWorkerSession(workerId);
     if (!worker) return null;
@@ -525,6 +532,9 @@ export function handBackWorkerOp(
     const target = ctx.store.getWorkerSession(workerId);
     if (!target)
       return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
+    if (ctx.activeForeground.has(workerId) || ctx.activeWorkers.has(workerId)) {
+      return { ok: false as const, status: 409 as const, code: "worker_running" as const };
+    }
     if (target.workerState !== "human_taken_over") {
       return { ok: false as const, status: 409 as const, code: "not_taken_over" as const };
     }
@@ -537,7 +547,7 @@ export function handBackWorkerOp(
   if (!handback.ok) {
     return handback.status === 404
       ? { status: 404, code: "worker_not_found" }
-      : { status: 409, code: "not_taken_over" };
+      : { status: 409, code: handback.code };
   }
   const baselineId = handback.baselineId;
 

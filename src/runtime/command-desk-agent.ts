@@ -124,9 +124,10 @@ export function createDeskAgentRunner({
       const trackedTools = bindSecretaryTools({
         ...input.tools,
         dispatchWorker: (args) => {
+          const { requiresApproval, ...rest } = args;
           const res = input.tools.dispatchWorker({
-            ...args,
-            requiresApproval: args.requiresApproval ?? false,
+            ...rest,
+            ...(requiresApproval !== undefined ? { requiresApproval } : {}),
           });
           dispatchedWorkers.push({
             topicId: args.topicId,

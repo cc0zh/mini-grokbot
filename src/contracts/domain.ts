@@ -88,6 +88,9 @@ export const workerToolIdSchema = z.enum([
   "list_project_files",
   "read_project_file",
   "write_project_file",
+  "edit_project_file",
+  "grep_project_files",
+  "find_project_files",
   "run_project_script",
   "update_task_progress",
   "request_user_decision",
@@ -127,6 +130,18 @@ export const workerReceiptSchema = z.strictObject({
   summary: receiptPlainText,
   needs_user_input: receiptPlainText.optional(),
   blocker: receiptPlainText.optional(),
+  changedFiles: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(260)
+        .refine((t) => !t.includes("\0")),
+    )
+    .max(32)
+    .optional(),
+  verification: receiptPlainText.optional(),
+  unverified: receiptPlainText.optional(),
 });
 const botFields = {
   name: botNameSchema,

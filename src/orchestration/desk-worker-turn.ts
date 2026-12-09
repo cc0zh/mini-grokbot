@@ -45,6 +45,40 @@ import {
 
 const MAX_WORKER_UPSERTS_PER_RUN = 2;
 
+function sanitizeReceiptField(text: string): string {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/<[a-zA-Z!/][^>]*>/g, "")
+    .replaceAll("\0", "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = [...cleaned];
+  if (chars.length <= 300) return cleaned;
+  return `${chars.slice(0, 299).join("")}…`;
+}
+
+function mergeEnrichedReceipt(receipt: WorkerReceipt, diffPaths: readonly string[]): WorkerReceipt {
+  const mergedFiles = [...new Set([...(receipt.changedFiles ?? []), ...diffPaths])]
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.length <= 260 && !p.includes("\0"))
+    .slice(0, 32);
+  const unverified =
+    receipt.verification || receipt.unverified
+      ? receipt.unverified
+      : mergedFiles.length > 0
+        ? "未运行项目脚本验证"
+        : undefined;
+  return workerReceiptSchema.parse({
+    status: receipt.status,
+    summary: receipt.summary,
+    ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
+    ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
+    ...(mergedFiles.length > 0 ? { changedFiles: mergedFiles } : {}),
+    ...(receipt.verification ? { verification: receipt.verification } : {}),
+    ...(unverified ? { unverified } : {}),
+  });
+}
+
 export interface WorkerTurnOutcome {
   assistantMessage: BotMessage | null;
   updatedWorker: WorkerSession;
@@ -68,25 +102,58 @@ export function recordTaskCompletionCheckpoint(
     kind?: CheckpointKind;
     memoryIds?: readonly string[];
   },
-): { guardedRunning: boolean; checkpoint: Checkpoint | null } {
+): { guardedRunning: boolean; checkpoint: Checkpoint | null; enrichedReceipt: WorkerReceipt } {
   const meta = ctx.store.transaction(() => getTaskMeta(ctx.db, input.worker.id), "BEGIN");
   if ((meta?.activeExecCount ?? 0) > 0) {
-    return { guardedRunning: true, checkpoint: null };
+    return { guardedRunning: true, checkpoint: null, enrichedReceipt: input.receipt };
   }
   const effectiveKind = input.kind ?? "task_complete";
+  const currentManifest = isBoundWorkspaceDir(input.topic.workspacePath)
+    ? scanWorkspaceManifest(input.topic.workspacePath)
+    : {};
+  const siblingActiveCount = ctx.store.transaction(
+    () =>
+      ctx.store
+        .listWorkerSessions(input.topic.id)
+        .filter(
+          (w) =>
+            w.id !== input.worker.id &&
+            (w.workerState === "running" ||
+              ctx.activeWorkers.has(w.id) ||
+              ctx.activeForeground.has(w.id)),
+        ).length,
+    "BEGIN",
+  );
+  const trackedPaths = new Set(input.receipt.changedFiles ?? []);
+  let effectiveCurrentManifest = currentManifest;
+  let concurrencyNote = "";
+  if (siblingActiveCount > 0) {
+    if (trackedPaths.size > 0) {
+      const scoped: Record<string, WorkspaceManifestEntry> = { ...input.baselineManifest };
+      for (const relPath of trackedPaths) {
+        const nextEntry = currentManifest[relPath];
+        if (nextEntry) scoped[relPath] = nextEntry;
+        else delete scoped[relPath];
+      }
+      effectiveCurrentManifest = scoped;
+    } else if (diffManifests(input.baselineManifest, currentManifest).length > 0) {
+      concurrencyNote = `\n[并发写入提示：同主题有 ${siblingActiveCount} 个并行 Worker 正在运行，工作区差异可能包含并发修改]`;
+    }
+  }
+  const changedFiles = diffManifests(input.baselineManifest, effectiveCurrentManifest);
+  const enrichedReceipt = mergeEnrichedReceipt(
+    input.receipt,
+    changedFiles.map((f) => f.path),
+  );
   if (effectiveKind === "task_complete") {
-    const currentManifest = isBoundWorkspaceDir(input.topic.workspacePath)
-      ? scanWorkspaceManifest(input.topic.workspacePath)
-      : {};
-    const changedFiles = diffManifests(input.baselineManifest, currentManifest);
     if (changedFiles.length === 0 && (input.memoryIds?.length ?? 0) === 0) {
       ctx.store.transaction(() =>
         updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
           markDone: true,
-          note: input.receipt.summary,
+          note: enrichedReceipt.summary,
         }),
       );
-      return { guardedRunning: false, checkpoint: null };
+      return { guardedRunning: false, checkpoint: null, enrichedReceipt };
     }
   }
   const messages = ctx.store.transaction(
@@ -101,13 +168,14 @@ export function recordTaskCompletionCheckpoint(
       topicId: input.topic.id,
       workspacePath: input.topic.workspacePath,
       baselineManifest: input.baselineManifest,
+      currentManifest: effectiveCurrentManifest,
       taskId: input.worker.id,
       parentSessionId: meta?.originSessionId ?? input.worker.parentThreadId,
       originMessageId: meta?.originMessageId ?? null,
       stage: meta?.stage ?? input.topic.stages[0] ?? null,
       kind: input.kind ?? "task_complete",
-      intentSummary: input.receipt.summary,
-      decisionNotes: input.replyText.slice(0, 600),
+      intentSummary: enrichedReceipt.summary,
+      decisionNotes: `${input.replyText.slice(0, 600)}${concurrencyNote}`,
       transcript: {
         task: input.task,
         replyText: input.replyText,
@@ -120,7 +188,7 @@ export function recordTaskCompletionCheckpoint(
     updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
       checkpointId: cp.id,
       markDone: true,
-      note: input.receipt.summary,
+      note: enrichedReceipt.summary,
     });
     return cp;
   });
@@ -137,7 +205,7 @@ export function recordTaskCompletionCheckpoint(
     threadId: input.worker.id,
     workerSessionId: input.worker.id,
   });
-  return { guardedRunning: false, checkpoint };
+  return { guardedRunning: false, checkpoint, enrichedReceipt };
 }
 
 export async function executeWorkerTurnOp(
@@ -176,6 +244,14 @@ export async function executeWorkerTurnOp(
     };
   }, "BEGIN");
   const createdMemoryIds: string[] = [];
+  const observedScripts: string[] = [];
+  const wrappedOnToolActivity = (evt: DeskToolActivityEvent) => {
+    if (evt.phase === "finished" && evt.toolName === "run_project_script") {
+      const label = evt.detail || "script";
+      observedScripts.push(`${label}: ${evt.isError ? "failed" : "ok"}`);
+    }
+    onToolActivity?.(evt);
+  };
 
   const turnOut = await ctx.runner.runWorkerTurn({
     runId,
@@ -191,7 +267,7 @@ export async function executeWorkerTurnOp(
     isHumanTakeover,
     ...(onProgress ? { onProgress } : {}),
     ...(onTextDelta ? { onTextDelta } : {}),
-    ...(onToolActivity ? { onToolActivity } : {}),
+    onToolActivity: wrappedOnToolActivity,
     ...(setSteerHandler ? { setSteerHandler } : {}),
     updateTaskProgress: (patch) => {
       if (patch.stage !== undefined) {
@@ -301,7 +377,14 @@ export async function executeWorkerTurnOp(
       botId: DESK_WORKER_BOT_ID,
       replyText: turnOut.replyText,
     });
-    const finalReceipt = workerReceiptSchema.parse(turnOut.receipt);
+    const fallbackVerification =
+      !turnOut.receipt.verification && observedScripts.length > 0
+        ? sanitizeReceiptField(observedScripts.slice(-4).join("; "))
+        : undefined;
+    const finalReceipt = workerReceiptSchema.parse({
+      ...turnOut.receipt,
+      ...(fallbackVerification ? { verification: fallbackVerification } : {}),
+    });
     const nextState = isHumanTakeover ? "human_taken_over" : latestWorker.workerState;
     const savedWorker =
       ctx.store.saveWorkerReceipt(worker.id, finalReceipt, nextState) ?? latestWorker;

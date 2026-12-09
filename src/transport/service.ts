@@ -22,10 +22,14 @@ import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
 import {
   browseLocalDirectories,
+  editWorkspaceFile,
+  findWorkspaceFiles,
+  grepWorkspaceFiles,
   isBoundWorkspaceDir,
   isSafeWorkspaceRootPath,
   listWorkspaceTree,
   previewWorkspaceFile,
+  readWorkspaceFileRange,
   readWorkspaceRawFile,
   resolveSafeWorkspacePath,
   writeWorkspaceFile,
@@ -87,20 +91,37 @@ export function createService({
           isBoundWorkspaceDir(wp)
             ? { ok: true, entries: listWorkspaceTree(wp) }
             : { ok: false, code: "workspace_not_bound" },
-        readProjectFile: (topicId, wp, relPath) =>
-          wp
-            ? previewWorkspaceFile(wp, topicId, relPath)
-            : { ok: false, code: "workspace_not_bound" },
+        readProjectFile: (topicId, wp, relPath, options) => {
+          if (!wp) return { ok: false, code: "workspace_not_bound" };
+          if (options?.offset !== undefined || options?.limit !== undefined) {
+            return readWorkspaceFileRange(wp, relPath, options);
+          }
+          const res = previewWorkspaceFile(wp, topicId, relPath);
+          if (res.ok && "content" in res.preview) {
+            const c = res.preview.content;
+            return { ...res, totalLines: c.length === 0 ? 0 : c.split(/\r?\n/).length };
+          }
+          return res;
+        },
         writeProjectFile: (_topicId, wp, relPath, content) =>
           wp
             ? writeWorkspaceFile(wp, relPath, content)
             : { ok: false, code: "workspace_not_bound" },
+        editProjectFile: (_topicId, wp, input) =>
+          wp
+            ? editWorkspaceFile(wp, input.path, input)
+            : { ok: false, code: "workspace_not_bound" },
+        grepProjectFiles: (_topicId, wp, input) =>
+          wp ? grepWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" },
+        findProjectFiles: (_topicId, wp, input) =>
+          wp ? findWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" },
         runProjectScript: (wp, input) =>
           runProjectScript({
             rootDir: wp,
             command: input.command,
             ...(input.args ? { args: input.args } : {}),
             ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+            env,
           }),
       },
     });

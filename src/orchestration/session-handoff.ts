@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Message, SessionHandoffResult } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
+import { listActiveRulesForPrompt, listMemoryItems } from "../state/memory.js";
 import {
   archiveStandaloneSessionRow,
   createStandaloneSessionRow,
@@ -33,6 +34,68 @@ export function resolveSessionRollThreshold(env: NodeJS.ProcessEnv): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SESSION_ROLL_TOKENS;
 }
 
+const HARD_RULES_HEADER = "【硬规矩与长期约束（必须持续遵守）】";
+const UNRESOLVED_HEADER = "【未决事项（优先跟进）】";
+const ROLLED_COUNT_RE = /^【已滚动归档消息】累计\s*(\d+)\s*条/;
+const INLINE_CONSTRAINT_RE =
+  /(?:硬性规则|硬规矩|严禁|禁止|必须|务必|绝对不|切勿|底线|约束|原则|要求[:：]|never\b|must\b|do not\b|don't\b)/i;
+const MAX_HANDOFF_SUMMARY_CHARS = 1600;
+
+function extractInlineConstraints(messages: readonly Message[]): string[] {
+  const out: string[] = [];
+  for (const msg of messages) {
+    if (msg.author !== "user" || msg.text.trim().startsWith("<desk-updates")) continue;
+    for (const rawClause of msg.text.split(/[\r\n。！？!?]+/u)) {
+      const clause = rawClause.replace(/\s+/g, " ").trim();
+      if (clause.length < 4 || !INLINE_CONSTRAINT_RE.test(clause)) continue;
+      out.push(clause.slice(0, 120));
+    }
+  }
+  return out;
+}
+
+function extractPrevHandoffMeta(prevSummary: string | null): {
+  pinnedRules: string[];
+  prevRolledCount: number;
+  narrative: string;
+} {
+  if (!prevSummary) return { pinnedRules: [], prevRolledCount: 0, narrative: "" };
+  const pinnedRules: string[] = [];
+  const narrativeLines: string[] = [];
+  let prevRolledCount = 0;
+  let inRulesSection = false;
+  for (const rawLine of prevSummary.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line === HARD_RULES_HEADER) {
+      inRulesSection = true;
+      continue;
+    }
+    if (line.startsWith("【")) {
+      inRulesSection = false;
+      const rolledMatch = ROLLED_COUNT_RE.exec(line);
+      if (rolledMatch) {
+        prevRolledCount = Number.parseInt(rolledMatch[1] ?? "0", 10) || 0;
+        continue;
+      }
+      if (line.startsWith("【交接原因】") || line === "【自动滚动交接摘要】") {
+        continue;
+      }
+    }
+    if (inRulesSection && line.startsWith("- ")) {
+      const rule = line.slice(2).trim();
+      if (rule) pinnedRules.push(rule);
+      continue;
+    }
+    narrativeLines.push(line);
+  }
+  return {
+    pinnedRules,
+    prevRolledCount,
+    narrative: narrativeLines.join(" ").replace(/\s+/g, " ").trim(),
+  };
+}
+
 export function buildCompactHandoffSummary(
   messages: readonly Message[],
   prevSummary: string | null,
@@ -40,8 +103,21 @@ export function buildCompactHandoffSummary(
   anchors?: {
     openAttentions?: readonly string[];
     activeWorkers?: readonly string[];
+    hardRules?: readonly string[];
+    rolledMessageCount?: number;
   },
 ): string {
+  const prevMeta = extractPrevHandoffMeta(prevSummary);
+  const inlineConstraints = extractInlineConstraints(messages);
+  const mergedRules = [
+    ...new Set([...(anchors?.hardRules ?? []), ...prevMeta.pinnedRules, ...inlineConstraints]),
+  ]
+    .map((rule) => rule.replace(/\s+/g, " ").trim().slice(0, 120))
+    .filter(Boolean)
+    .slice(0, 8);
+  const rolledThisTurn = messages.length;
+  const totalRolled = anchors?.rolledMessageCount ?? prevMeta.prevRolledCount + rolledThisTurn;
+
   const recentUsers = messages
     .filter((m) => m.author === "user" && !m.text.trim().startsWith("<desk-updates"))
     .slice(-4)
@@ -54,14 +130,36 @@ export function buildCompactHandoffSummary(
     ...(anchors?.openAttentions ?? []).slice(0, 5).map((item) => `- 待拍板：${item}`),
     ...(anchors?.activeWorkers ?? []).slice(0, 5).map((item) => `- 推进中：${item}`),
   ];
-  const lines = [
+
+  // Priority-ordered pinned lines (never truncated by narrative history)
+  const pinnedLines = [
     reason ? `【交接原因】${reason}` : "【自动滚动交接摘要】",
-    ...(unresolvedLines.length > 0 ? ["【未决事项（优先跟进）】", ...unresolvedLines] : []),
-    ...(prevSummary ? [`前序摘要：${prevSummary.slice(0, 220)}`] : []),
+    ...(mergedRules.length > 0
+      ? [HARD_RULES_HEADER, ...mergedRules.map((rule) => `- ${rule}`)]
+      : []),
+    ...(unresolvedLines.length > 0 ? [UNRESOLVED_HEADER, ...unresolvedLines] : []),
+    `【已滚动归档消息】累计 ${totalRolled} 条（本轮归档 ${rolledThisTurn} 条）`,
+  ];
+  const tailLines = [
+    ...(prevMeta.narrative ? [`前序摘要：${prevMeta.narrative.slice(0, 220)}`] : []),
     ...recentUsers,
     ...recentBots,
   ];
-  return lines.join("\n").slice(0, 1200);
+
+  const pinnedText = pinnedLines.join("\n");
+  if (pinnedText.length >= MAX_HANDOFF_SUMMARY_CHARS) {
+    return pinnedText.slice(0, MAX_HANDOFF_SUMMARY_CHARS);
+  }
+  const out = [...pinnedLines];
+  let used = pinnedText.length;
+  for (const line of tailLines) {
+    const remaining = MAX_HANDOFF_SUMMARY_CHARS - used - 1;
+    if (remaining <= 16) break;
+    const fitted = line.length <= remaining ? line : `${line.slice(0, remaining - 1)}…`;
+    out.push(fitted);
+    used += 1 + fitted.length;
+  }
+  return out.join("\n");
 }
 
 /**
@@ -117,11 +215,29 @@ export function rollSessionIfNeeded(
         (w) =>
           `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
       );
+    const rules = listActiveRulesForPrompt(db, scopedTopicId);
+    const activeTopicIds = new Set(
+      store
+        .listTopics()
+        .filter((topic) => !topic.archivedAt)
+        .map((topic) => topic.id),
+    );
+    const topicRules = scopedTopicId
+      ? rules.topicRules
+      : listMemoryItems(db, {
+          scope: "topic",
+          kind: "rule",
+          status: "active",
+          limit: 12,
+        }).filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
+    const hardRules = [...rules.globalRules, ...topicRules]
+      .map((item) => item.summary.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
     const handoffSummary = buildCompactHandoffSummary(
       activeMessages,
       prev.handoffSummary,
       options.reason,
-      { openAttentions, activeWorkers },
+      { openAttentions, activeWorkers, hardRules },
     );
     const latestMsgId = activeMessages.at(-1)?.id ?? prev.boundaryMsgId;
 

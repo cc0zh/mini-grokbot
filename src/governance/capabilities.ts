@@ -25,11 +25,14 @@ export const V1_CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPa
     project_fs: Object.freeze({
       id: "project_fs",
       description:
-        "List, read, and write files inside the bound project folder (excluding .desk metadata).",
+        "List, find, search, read, edit, and write files inside the bound project folder (excluding .desk metadata).",
       tools: Object.freeze([
         "list_project_files",
         "read_project_file",
         "write_project_file",
+        "edit_project_file",
+        "grep_project_files",
+        "find_project_files",
       ] as const),
       topicScoped: true,
     }),
@@ -51,6 +54,9 @@ export const TOOL_CAPABILITY_PACK: Readonly<Partial<Record<WorkerToolId, Capabil
     list_project_files: "project_fs",
     read_project_file: "project_fs",
     write_project_file: "project_fs",
+    edit_project_file: "project_fs",
+    grep_project_files: "project_fs",
+    find_project_files: "project_fs",
     run_project_script: "project_exec",
   });
 

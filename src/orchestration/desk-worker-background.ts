@@ -151,6 +151,11 @@ export async function runWorkerInBackgroundOp(
           topicId: setup.topic.id,
           ...evt,
         }),
+      (handler) => {
+        if (ctx.activeWorkers.get(workerSessionId) !== activeEntry) return;
+        if (handler) ctx.activeSteerHandlers.set(workerSessionId, handler);
+        else ctx.activeSteerHandlers.delete(workerSessionId);
+      },
     );
     if (
       timedOutCause ||
@@ -161,6 +166,7 @@ export async function runWorkerInBackgroundOp(
     }
     watchdog.dispose();
     let completedCheckpointId: string | null = null;
+    let finalReceipt = outcome.receipt;
     if (outcome.receipt.status === "done") {
       const cpResult = recordTaskCompletionCheckpoint(ctx, {
         worker: outcome.updatedWorker,
@@ -176,9 +182,10 @@ export async function runWorkerInBackgroundOp(
         return;
       }
       completedCheckpointId = cpResult.checkpoint?.id ?? null;
+      finalReceipt = cpResult.enrichedReceipt;
     }
 
-    const recorded = recordWorkerReceipt(ctx.store, workerSessionId, outcome.receipt, {
+    const recorded = recordWorkerReceipt(ctx.store, workerSessionId, finalReceipt, {
       emitAttention: !outcome.escalated,
       extraPayload: {
         originalTask: task,
@@ -189,22 +196,22 @@ export async function runWorkerInBackgroundOp(
     });
     const taskMeta = ctx.store.transaction(() => getTaskMeta(ctx.db, workerSessionId), "BEGIN");
     const targetSessionId = taskMeta?.originSessionId ?? "secretary";
-    if (outcome.receipt.status === "done" || outcome.receipt.status === "waiting_user") {
+    if (finalReceipt.status === "done" || finalReceipt.status === "waiting_user") {
       ctx.store.transaction(() => {
         setAutoRetryCount(ctx.db, workerSessionId, 0);
-        if (outcome.receipt.status === "done") {
+        if (finalReceipt.status === "done") {
           setTaskUndeliveredCompletion(ctx.db, workerSessionId, true);
         }
       });
     }
     const updateKind: DeskQueuedUpdateKind =
-      outcome.receipt.status === "waiting_user"
+      finalReceipt.status === "waiting_user"
         ? "worker_waiting_user"
-        : outcome.receipt.status === "stalled"
+        : finalReceipt.status === "stalled"
           ? "worker_stalled"
-          : outcome.receipt.status === "interrupted"
+          : finalReceipt.status === "interrupted"
             ? "worker_interrupted"
-            : outcome.receipt.status === "error"
+            : finalReceipt.status === "error"
               ? "worker_error"
               : "worker_done";
     const usedRetries = ctx.store.transaction(
@@ -212,14 +219,24 @@ export async function runWorkerInBackgroundOp(
       "BEGIN",
     );
     const isTruncatedRetryable =
-      outcome.receipt.blocker === "model_output_truncated" ||
-      Boolean(outcome.receipt.blocker && /TRANSIENT_/i.test(outcome.receipt.blocker));
+      finalReceipt.blocker === "model_output_truncated" ||
+      Boolean(finalReceipt.blocker && /TRANSIENT_/i.test(finalReceipt.blocker));
     const retryBudget =
       updateKind === "worker_error" &&
       usedRetries < MAX_CALLBACK_AUTO_RETRIES &&
       isTruncatedRetryable
         ? 1
         : 0;
+    const summaryLines = [finalReceipt.summary];
+    if (finalReceipt.changedFiles && finalReceipt.changedFiles.length > 0) {
+      summaryLines.push(`变更文件：${finalReceipt.changedFiles.join(", ")}`);
+    }
+    if (finalReceipt.verification) {
+      summaryLines.push(`验证结果：${finalReceipt.verification}`);
+    }
+    if (finalReceipt.unverified) {
+      summaryLines.push(`未验证项：${finalReceipt.unverified}`);
+    }
     ctx.enqueueDeskUpdate(`worker:${workerSessionId}`, {
       kind: updateKind,
       wakeSecretary: true,
@@ -228,9 +245,9 @@ export async function runWorkerInBackgroundOp(
       topicTitle: setup.topic.title,
       workerSessionId,
       workerName: setup.worker.name,
-      summary: outcome.receipt.summary,
-      blocker: outcome.receipt.blocker ?? null,
-      needsUserInput: outcome.receipt.needs_user_input ?? null,
+      summary: summaryLines.join("\n"),
+      blocker: finalReceipt.blocker ?? null,
+      needsUserInput: finalReceipt.needs_user_input ?? null,
       ...(outcome.decisionOptions ? { decisionOptions: outcome.decisionOptions } : {}),
       retryBudget,
       ...(completedCheckpointId ? { checkpointId: completedCheckpointId } : {}),
@@ -315,6 +332,7 @@ export async function runWorkerInBackgroundOp(
     watchdog.dispose();
     if (ctx.activeWorkers.get(workerSessionId) === activeEntry) {
       ctx.activeWorkers.delete(workerSessionId);
+      ctx.activeSteerHandlers.delete(workerSessionId);
     }
   }
 }
