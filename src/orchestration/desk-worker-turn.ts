@@ -151,7 +151,7 @@ export async function executeWorkerTurnOp(
     const taskMeta = getTaskMeta(ctx.db, worker.id);
     const msgs = ctx.store
       .listMessages(worker.id)
-      .filter((_, idx) => !isMessageExcludedByRewind(idx + 1, taskMeta?.rewoundMessageRanges));
+      .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
     const last = msgs.at(-1);
     if (last && last.author === "user" && last.text === task) {
       return msgs.slice(0, -1);

@@ -24,10 +24,10 @@ export const taskStageVisitSchema = z.strictObject({
   note: safeText.max(300).optional(),
 });
 
-export const taskRewoundMessageRangeSchema = z.strictObject({
-  fromPosition: z.int().positive(),
-  toPosition: z.int().positive(),
+export const taskRewoundMessageGroupSchema = z.strictObject({
   checkpointId: id,
+  anchorMessageId: id.nullable().default(null),
+  excludedMessageIds: z.array(id),
 });
 
 export const taskMetaSchema = z.strictObject({
@@ -43,7 +43,7 @@ export const taskMetaSchema = z.strictObject({
   activeExecCount: z.int().nonnegative(),
   lastHeartbeatAt: timestamp,
   undeliveredCompletion: z.boolean(),
-  rewoundMessageRanges: z.array(taskRewoundMessageRangeSchema).default([]),
+  rewoundMessageGroups: z.array(taskRewoundMessageGroupSchema).default([]),
   updatedAt: timestamp,
 });
 
@@ -246,7 +246,7 @@ export type TaskTodoStatus = z.infer<typeof taskTodoStatusSchema>;
 export type TaskTodo = z.infer<typeof taskTodoSchema>;
 export type TaskStageVisitStatus = z.infer<typeof taskStageVisitStatusSchema>;
 export type TaskStageVisit = z.infer<typeof taskStageVisitSchema>;
-export type TaskRewoundMessageRange = z.infer<typeof taskRewoundMessageRangeSchema>;
+export type TaskRewoundMessageGroup = z.infer<typeof taskRewoundMessageGroupSchema>;
 export type RewindCheckpointMode = z.infer<typeof rewindCheckpointModeSchema>;
 export type TaskMeta = z.infer<typeof taskMetaSchema>;
 export type CheckpointKind = z.infer<typeof checkpointKindSchema>;

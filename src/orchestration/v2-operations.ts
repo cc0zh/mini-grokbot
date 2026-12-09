@@ -254,16 +254,16 @@ export function rewindCheckpointOp(
 
     let excludedMessageCount = 0;
     const shouldRewindContext = mode === "files_and_context" || mode === "full";
-    const addRewoundRange =
-      shouldRewindContext && pre.ok && cp.taskId && pre.maxCurrentPosition > pre.cutoffPosition
+    const addRewoundGroup =
+      shouldRewindContext && pre.ok && cp.taskId && pre.excludedMessageIds.length > 0
         ? {
-            fromPosition: pre.cutoffPosition + 1,
-            toPosition: pre.maxCurrentPosition,
             checkpointId: cp.id,
+            anchorMessageId: pre.anchorMessageId,
+            excludedMessageIds: pre.excludedMessageIds,
           }
         : undefined;
-    if (addRewoundRange && pre.ok) {
-      excludedMessageCount = pre.preview.excludedMessageCount;
+    if (addRewoundGroup) {
+      excludedMessageCount = addRewoundGroup.excludedMessageIds.length;
     }
 
     const revertedMemoryIds: string[] = [];
@@ -290,7 +290,7 @@ export function rewindCheckpointOp(
         note: note?.trim()
           ? `Checkpoint 回退：${note.trim()}${suffix}`
           : `Checkpoint 回退重做${suffix}`,
-        ...(addRewoundRange ? { addRewoundRange } : {}),
+        ...(addRewoundGroup ? { addRewoundGroup } : {}),
       });
     }
     return {

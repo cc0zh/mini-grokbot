@@ -87,12 +87,16 @@ export function TimelineView({
   }, [topics]);
 
   const entries = useMemo(() => projectTimelineEntries(messages), [messages]);
-  const msgPosById = useMemo(() => new Map(messages.map((m, idx) => [m.id, idx + 1])), [messages]);
-  const rewoundRanges = workerById.get(activeThreadId)?.worker.taskMeta?.rewoundMessageRanges ?? [];
-  const isRewoundMsg = (msgId: string) => {
-    const pos = msgPosById.get(msgId) ?? 0;
-    return pos > 0 && rewoundRanges.some((r) => pos >= r.fromPosition && pos <= r.toPosition);
-  };
+  const rewoundMsgIds = useMemo(
+    () =>
+      new Set(
+        (workerById.get(activeThreadId)?.worker.taskMeta?.rewoundMessageGroups ?? []).flatMap(
+          (g) => g.excludedMessageIds,
+        ),
+      ),
+    [workerById, activeThreadId],
+  );
+  const isRewoundMsg = (msgId: string) => rewoundMsgIds.has(msgId);
 
   const approvalItems = openAttentionItems.filter((item) => item.type === "APPROVAL_DISPATCH");
 

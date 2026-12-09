@@ -487,32 +487,38 @@ export function rewindToCheckpoint(
   }
 }
 
-function resolveCheckpointMessageCutoff(
+function resolveCheckpointKeptMessageIds(
   db: DatabaseSync,
   workspacePath: string,
   target: Checkpoint,
-): number {
-  if (!target.taskId) return 0;
+): { keptIds: Set<string>; anchorMessageId: string | null } {
+  if (!target.taskId) return { keptIds: new Set(), anchorMessageId: null };
   if (target.transcriptRelPath) {
     const abs = path.join(workspacePath, ...target.transcriptRelPath.split("/"));
     if (existsSync(abs)) {
       try {
         const raw = JSON.parse(readFileSync(abs, "utf8")) as {
-          messages?: Array<{ position?: unknown }>;
+          messages?: Array<{ id?: unknown }>;
         };
-        if (Array.isArray(raw.messages) && raw.messages.length > 0) {
-          return raw.messages.length;
+        if (Array.isArray(raw.messages)) {
+          const ids = raw.messages
+            .map((m) => (typeof m?.id === "string" ? m.id : null))
+            .filter((id): id is string => Boolean(id));
+          if (ids.length > 0) {
+            return { keptIds: new Set(ids), anchorMessageId: ids.at(-1) ?? null };
+          }
         }
       } catch {
         // Fallback to DB timestamp lookup below
       }
     }
   }
-  const row = stmt(
+  const rows = stmt(
     db,
-    "SELECT MAX(position) AS pos FROM messages WHERE thread_id = ? AND created_at <= ?",
-  ).get(target.taskId, target.createdAt);
-  return typeof row?.pos === "number" ? row.pos : 0;
+    "SELECT id FROM messages WHERE thread_id = ? AND created_at <= ? ORDER BY position ASC",
+  ).all(target.taskId, target.createdAt);
+  const ids = rows.map((r) => String(r.id));
+  return { keptIds: new Set(ids), anchorMessageId: ids.at(-1) ?? null };
 }
 
 export function previewCheckpointRewind(
@@ -523,8 +529,8 @@ export function previewCheckpointRewind(
   | {
       ok: true;
       preview: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
-      cutoffPosition: number;
-      maxCurrentPosition: number;
+      anchorMessageId: string | null;
+      excludedMessageIds: string[];
     }
   | { ok: false; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
   const target = getCheckpointById(db, checkpointId);
@@ -547,23 +553,23 @@ export function previewCheckpointRewind(
     change: f.change,
   }));
 
-  let cutoffPosition = 0;
-  let maxCurrentPosition = 0;
+  let anchorMessageId: string | null = null;
+  const excludedMessageIds: string[] = [];
   const excludedSnippets: string[] = [];
-  let excludedMessageCount = 0;
 
   if (target.taskId) {
-    cutoffPosition = resolveCheckpointMessageCutoff(db, workspacePath, target);
+    const kept = resolveCheckpointKeptMessageIds(db, workspacePath, target);
+    anchorMessageId = kept.anchorMessageId;
     const meta = getTaskMeta(db, target.taskId);
     const rows = stmt(
       db,
-      "SELECT position, text, bot_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position ASC",
-    ).all(target.taskId, cutoffPosition);
+      "SELECT id, text, bot_id FROM messages WHERE thread_id = ? ORDER BY position ASC",
+    ).all(target.taskId);
     for (const row of rows) {
-      const pos = Number(row.position);
-      if (pos > maxCurrentPosition) maxCurrentPosition = pos;
-      if (isMessageExcludedByRewind(pos, meta?.rewoundMessageRanges)) continue;
-      excludedMessageCount += 1;
+      const msgId = String(row.id);
+      if (kept.keptIds.has(msgId)) continue;
+      if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
+      excludedMessageIds.push(msgId);
       if (excludedSnippets.length < 6) {
         const prefix = row.bot_id ? "[AI]" : "[你]";
         const clean = String(decodeText(row.text)).replace(/\s+/g, " ").trim().slice(0, 80);
@@ -585,13 +591,13 @@ export function previewCheckpointRewind(
 
   return {
     ok: true,
-    cutoffPosition,
-    maxCurrentPosition,
+    anchorMessageId,
+    excludedMessageIds,
     preview: deskRewindCheckpointPreviewSchema.parse({
       dryRun: true,
       targetCheckpoint: target,
       fileChanges,
-      excludedMessageCount,
+      excludedMessageCount: excludedMessageIds.length,
       excludedMessageSnippets: excludedSnippets,
       agentMemoriesToRevert: agentMemories,
     }),

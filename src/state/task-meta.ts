@@ -9,7 +9,7 @@ import {
   type StageLoopView,
   type TaskLifecycleMode,
   type TaskMeta,
-  type TaskRewoundMessageRange,
+  type TaskRewoundMessageGroup,
   type TaskStageVisit,
   type TaskTodo,
   taskMetaSchema,
@@ -32,15 +32,15 @@ interface StoredTaskMetaJson {
   originMessageId?: string | null;
   originText?: string;
   activeExecCount?: number;
-  rewoundMessageRanges?: TaskRewoundMessageRange[];
+  rewoundMessageGroups?: TaskRewoundMessageGroup[];
 }
 
 export function isMessageExcludedByRewind(
-  position: number,
-  ranges: readonly TaskRewoundMessageRange[] | undefined,
+  messageId: string,
+  groups: readonly TaskRewoundMessageGroup[] | undefined,
 ): boolean {
-  if (!ranges || ranges.length === 0) return false;
-  return ranges.some((r) => position >= r.fromPosition && position <= r.toPosition);
+  if (!groups || groups.length === 0) return false;
+  return groups.some((g) => g.excludedMessageIds.includes(messageId));
 }
 
 export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
@@ -65,7 +65,7 @@ export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
     activeExecCount: Number(raw.activeExecCount ?? 0),
     lastHeartbeatAt: String(row.last_heartbeat_at ?? ts),
     undeliveredCompletion: Number(row.undelivered_completion ?? 0) === 1,
-    rewoundMessageRanges: Array.isArray(raw.rewoundMessageRanges) ? raw.rewoundMessageRanges : [],
+    rewoundMessageGroups: Array.isArray(raw.rewoundMessageGroups) ? raw.rewoundMessageGroups : [],
     updatedAt: ts,
   });
 }
@@ -82,7 +82,7 @@ function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
     originMessageId: meta.originMessageId,
     originText: meta.originText,
     activeExecCount: meta.activeExecCount,
-    rewoundMessageRanges: meta.rewoundMessageRanges,
+    rewoundMessageGroups: meta.rewoundMessageGroups,
   };
   stmt(
     db,
@@ -186,7 +186,7 @@ export function updateTaskMeta(
     lifecycleMode?: TaskLifecycleMode;
     checkpointId?: string | null;
     markDone?: boolean;
-    addRewoundRange?: TaskRewoundMessageRange;
+    addRewoundGroup?: TaskRewoundMessageGroup;
   },
 ): TaskMeta | null {
   const existing = getTaskMeta(db, taskId);
@@ -269,9 +269,9 @@ export function updateTaskMeta(
     }
   }
 
-  const nextRewoundRanges = patch.addRewoundRange
-    ? [...existing.rewoundMessageRanges, patch.addRewoundRange]
-    : existing.rewoundMessageRanges;
+  const nextRewoundGroups = patch.addRewoundGroup
+    ? [...existing.rewoundMessageGroups, patch.addRewoundGroup]
+    : existing.rewoundMessageGroups;
 
   const updated = taskMetaSchema.parse({
     ...existing,
@@ -280,7 +280,7 @@ export function updateTaskMeta(
     stageHistory: nextHistory,
     bounceCount: nextBounce,
     todos: patch.todos ?? existing.todos,
-    rewoundMessageRanges: nextRewoundRanges,
+    rewoundMessageGroups: nextRewoundGroups,
     lastHeartbeatAt: ts,
     updatedAt: ts,
   });
