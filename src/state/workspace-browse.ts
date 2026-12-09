@@ -82,6 +82,18 @@ const BROWSE_IGNORED_DIRS = new Set([
   ".git",
   ".desk",
 ]);
+const WINDOWS_LEGACY_JUNCTIONS = new Set([
+  "application data",
+  "cookies",
+  "local settings",
+  "my documents",
+  "nethood",
+  "printhood",
+  "recent",
+  "sendto",
+  "start menu",
+  "templates",
+]);
 const MAX_BROWSE_ENTRIES = 300;
 
 function normalizeRootCompare(targetPath: string): string {
@@ -92,6 +104,7 @@ function normalizeRootCompare(targetPath: string): string {
 export function browseLocalDirectories(
   rawPath?: string,
   env?: NodeJS.ProcessEnv,
+  options?: { showHidden?: boolean },
 ):
   | {
       ok: true;
@@ -165,22 +178,28 @@ export function browseLocalDirectories(
   const parent = path.dirname(currentPath);
   const parentPath = parent !== currentPath && isAllowedPath(parent) ? parent : null;
 
+  const showHidden = options?.showHidden === true;
   const entries: Array<{ name: string; path: string }> = [];
   try {
     const dirents = readdirSync(currentPath, { withFileTypes: true });
     for (const dirent of dirents) {
       if (
         dirent.name.startsWith("$") ||
-        dirent.name.startsWith(".") ||
-        BROWSE_IGNORED_DIRS.has(dirent.name)
+        (!showHidden && dirent.name.startsWith(".")) ||
+        BROWSE_IGNORED_DIRS.has(dirent.name) ||
+        (process.platform === "win32" && WINDOWS_LEGACY_JUNCTIONS.has(dirent.name.toLowerCase()))
       ) {
         continue;
       }
       const fullPath = path.join(currentPath, dirent.name);
-      const isDir =
-        dirent.isDirectory() ||
-        (dirent.isSymbolicLink() &&
-          Boolean(statSync(fullPath, { throwIfNoEntry: false })?.isDirectory()));
+      let isDir = dirent.isDirectory();
+      if (!isDir && dirent.isSymbolicLink()) {
+        try {
+          isDir = Boolean(statSync(fullPath, { throwIfNoEntry: false })?.isDirectory());
+        } catch {
+          isDir = false;
+        }
+      }
       if (!isDir) continue;
       entries.push({ name: dirent.name, path: fullPath });
     }

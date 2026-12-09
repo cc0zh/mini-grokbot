@@ -474,7 +474,9 @@ export function createService({
       return c.json(ep.deskAction.json[200].parse({ opened: true, path: safe.relPath }), 200);
     }
     if (act.action === "browse_directories") {
-      const res = browseLocalDirectories(act.path, env);
+      const res = browseLocalDirectories(act.path, env, {
+        ...(act.showHidden !== undefined ? { showHidden: act.showHidden } : {}),
+      });
       if (!res.ok) {
         return c.json(ep.deskAction.json[404].parse({ error: { code: res.code } }), 404);
       }

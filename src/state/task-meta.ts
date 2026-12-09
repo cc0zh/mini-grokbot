@@ -509,7 +509,11 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     }
 
     let bucket: StageLoopStatusBucket = "in_progress";
-    if (workerState === "waiting_user" || openBlockingTaskIds.has(taskId)) {
+    if (
+      workerState === "waiting_user" ||
+      openBlockingTaskIds.has(taskId) ||
+      pendingReviewAttentionId !== null
+    ) {
       bucket = "waiting_user";
       counts.waitingUser += 1;
     } else if (bounceCount > 0 && workerState !== "done") {
@@ -566,9 +570,10 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     for (const cp of taskCheckpoints) {
       const st = cp.stage ?? currentStage;
       if (!st || nodeByStage.has(st)) continue;
+      const stageStatus = workerState === "done" && !pendingReviewAttentionId ? "done" : "passed";
       nodeByStage.set(st, {
         stage: st,
-        status: workerState === "done" ? "done" : "passed",
+        status: stageStatus,
         visitedCount: 1,
         bounceCount: 0,
         lastEnteredAt: cp.createdAt,
@@ -579,7 +584,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
         notes: [
           {
             at: cp.createdAt,
-            status: workerState === "done" ? "done" : "passed",
+            status: stageStatus,
             note: cp.intentSummary,
           },
         ],
