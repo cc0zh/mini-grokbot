@@ -31,35 +31,32 @@
 ## Typography & Optical Craft
 
 - **Font Stack**: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, sans-serif`
-- **Monospace**: `"SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`
-- **Dynamic Type**: All sizes expressed in `rem` (`0.75rem` caption → `0.8125rem` subhead → `0.9375rem` body → `1.125rem` title → `1.625rem` page display) so OS/browser font scaling never breaks alignment.
-- **Kerning & Tracking**: `font-kerning: normal; text-rendering: optimizeLegibility;` with tightened optical tracking (`-0.025em` display, `-0.015em` titles).
-- **Tabular Numerals**: `font-variant-numeric: tabular-nums` enforced on all timestamps, version numbers (`v1`, `v2`), attention counters, and durations to eliminate layout jitter.
+- **Monospace**: `"SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace`
+- **Dynamic Type**: All sizes expressed in `rem` (`0.75rem` caption → `0.8125rem` label → `0.875rem` body-sm → `0.9375rem` body → `1.0625rem` title → `1.625rem` heading1) so OS/browser font scaling never breaks alignment.
+- **Kerning & Tracking**: `font-kerning: normal; text-rendering: optimizeLegibility;` with tightened optical tracking (`-0.015em` titles, `-0.005em` chat prose).
+- **Tabular Numerals**: `font-variant-numeric: tabular-nums` enforced on timestamps, attention counters, context token telemetry, file sizes, and stage bounce/stale counters to eliminate layout jitter.
 
 ## Four Pillars of Interaction Craft
 
 ### 1. Manipulation Feel & Precision
 
-- **Pointer Capture & Pointer Cancel**: Split-pane divider uses `setPointerCapture` / `releasePointerCapture` and handles `onPointerCancel` cleanly to restore prior width on interrupted drags.
-- **Gesture Disambiguation**: Divider handle sets `touch-action: none` and `select-none`; document blocks preserve native text selection without triggering block actions.
-- **Hysteresis**: Split-pane snap boundaries and hover-intent timers (`110ms` enter / `160ms` leave) prevent boundary flickering and toolbar strobing.
-- **Hover Intent**: Living Page block toolbars (Edit, Annotate, Lock, Diff, Delete) stay invisible at rest and appear smoothly on deliberate hover or keyboard focus (`:focus-within`).
-- **Touch / Hit Slop**: Small icon controls maintain at least `32px` hit targets via padding or invisible hit-area expansion.
-- **Input Buffering**: Per-thread composer drafts persist across thread switches, live streaming, and SSE reconnects; IME composition (`isComposing`) is guarded so CJK input never misfires submit.
-- **Inertial Scrolling, Scroll Snap & Rubber-Band Physics**: Smooth momentum scrolling (`overscroll-behavior: contain`), `scroll-margin-top` snap positioning for revision jumps, and crisp spring tactile feedback (`active:scale-[0.97]`, `cubic-bezier(0.22, 1, 0.36, 1)`).
+- **Hit Slop & Focus Precision**: Compact icon controls maintain generous touch/pointer hit areas via `.apple-hit-slop`, while interactive surfaces preserve native text selection inside chat prose and file previews.
+- **Input Buffering**: Per-thread composer drafts persist via `useDraftBuffer` across thread switches, live streaming, and SSE reconnects; IME composition (`isComposing`) is guarded so CJK input never misfires submit.
+- **Inertial Scrolling & Edge Polish**: Smooth momentum scrolling (`.apple-scroll` with `overscroll-behavior-y: contain` and macOS auto-hiding scrollbars), `.kettu-scroll-fade` soft edge fading, sticky frosted `.glass-header` bars, and crisp tactile press feedback (`.apple-press`, `scale(0.975)` with `cubic-bezier(0.2, 0.8, 0.2, 1)`).
+- **Non-Intrusive Side Drawers**: `WorkspaceSidebar` (`FilePreviewPane`), `MemoryDrawer`, and `StageNodeDrawer` open cleanly beside the center pane (`desk-center`) without stacking modal clutter or disrupting the active timeline.
 
 ### 2. Responsiveness & Motion Restraint
 
-- Zero decorative animations. Transitions are fast (`150ms–240ms`) and spring-weighted for spatial continuity (sidebar width, split pane, spotlight sheet, subtle block reveal).
-- Every animation respects `@media (prefers-reduced-motion: reduce)`.
+- Zero decorative animations. Transitions are fast (`150ms–220ms`) and spring-weighted (`--ease-apple`) for sidebar width, `cmdk` command palette height, and subtle timeline updates.
+- Every animation respects `@media (prefers-reduced-motion: reduce)` and `MotionConfig reducedMotion="user"`.
 
 ### 3. Accessibility & Situational Constraints
 
-- Full keyboard operability (`⌘K` Spotlight palette, `⌘\` sidebar toggle, `Esc` dismiss, visible `2px` Apple focus rings `:focus-visible`).
+- Full keyboard operability (`⌘K` / `Ctrl+K` Command Palette, `⌘\` / `Ctrl+\` sidebar compact toggle, `Esc` modal/palette dismiss, visible `2px` focus rings `:focus-visible`).
 - Responsive layout adapts gracefully under narrow viewports without crushing text into unreadable columns.
 
 ### 4. AI Interaction Design
 
-- **Mixed-Initiative**: Living Page is a borderless editorial canvas. Remote updates while editing stage into a non-intrusive glass pill (`有新版本 vN · 应用`). Checkboxes and margin annotations stay visually quiet and persistent.
-- **Adjustable Autonomy**: Delegation, mid-run `steer`, Worker takeover (`human_taken_over`), and hand-back are surfaced through one clear, predictable control grammar—eliminating stacked duplicate status cards.
-- **Trust Calibration**: Live tool progress appears as a single calm status pill; block changes show a clean hairline accent + inline diff with 1-click revert; right rail stays physically blank when empty.
+- **Control vs. Execution Clarity**: Secretary and standalone dispatcher views surface delegation cards (`dispatch_worker`) and rolling session handoff (`handoffSession`), while Worker views expose a calm status bar (`worker-control-bar`) with stage badge, mid-run `steer`, human takeover (`human_taken_over`), and one-click hand-back (`交回秘书管理`).
+- **Closure & Rewind Trust**: Stage Loop (`阶段闭环`) visualizes stage nodes, review gates (`READY_FOR_REVIEW` approve/reject), and bounce logs; `FilePreviewPane` and `StageNodeDrawer` present file-explain provenance and explicit Rewind impact previews (`files_and_context` vs. `files_only` + optional Agent memory revert) before applying changes.
+- **Quiet Attention & Context Telemetry**: Live tool activity renders as compact inline progress; `ContextWindowPopover` surfaces token segments (`messages`, `system_prompt`, `system_tools`, `capability_tools`, `rules`, `memory_context`, `subagents`) and prompt cache split; the Attention Rail (`desk-right-rail`) stays physically blank when empty.
