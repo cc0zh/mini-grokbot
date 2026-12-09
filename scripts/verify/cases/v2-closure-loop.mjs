@@ -105,6 +105,11 @@ export default async function verifyV2ClosureLoop() {
               path: "doc.md",
               content: "# Draft v2\n已补齐压测指标 P99 < 15ms\n",
             });
+          } else if (toolCount === 1) {
+            sendToolCall("memory_upsert", {
+              summary: "压测指标必须标注 P99 基线",
+              detail: "打回重做后补充的 P99 < 15ms 压测经验",
+            });
           } else {
             chunk({ content: "已按打回意见补齐压测指标并产出 v2。" });
             chunk({}, "stop");
@@ -309,11 +314,19 @@ export default async function verifyV2ClosureLoop() {
       !preview.json.agentMemoriesToRevert.some((m) => m.id === ownerRule.json.id),
       "owner-written rule must never appear in agentMemoriesToRevert",
     );
+    const agentMemToRevert = preview.json.agentMemoriesToRevert.find((m) =>
+      m.summary.includes("P99"),
+    );
+    assert(
+      agentMemToRevert,
+      "agent-inferred memory created after earlierCp must appear in preview",
+    );
 
     const rw = await api("POST", "/api/v1/desk/actions", {
       action: "rewind_checkpoint",
       checkpointId: earlierCp.id,
       mode: "files_and_context",
+      revertMemoryIds: [agentMemToRevert.id],
       note: "回退对照初版",
     });
     assert.equal(rw.status, 200);
@@ -322,16 +335,40 @@ export default async function verifyV2ClosureLoop() {
       rw.json.excludedMessageCount > 0,
       "files_and_context rewind must exclude post-checkpoint detour messages",
     );
+    assert.deepEqual(rw.json.revertedMemoryIds, [agentMemToRevert.id]);
     const loop4 = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
     assert.equal(
       loop4.json.items[0].bounceCount,
       2,
       "rewind must deterministically increment bounceCount",
     );
-    const memAfter = await api("GET", "/api/v1/desk/memory?scope=topic&topicId=proj-a");
+    const memAfter = await api("GET", "/api/v1/desk/memory?scope=topic&topicId=proj-a&status=all");
     assert(
-      memAfter.json.items.some((m) => m.id === ownerRule.json.id),
+      memAfter.json.items.some((m) => m.id === ownerRule.json.id && m.status === "active"),
       "owner-written rule must survive rewind intact",
+    );
+    const revertedMemRow = memAfter.json.items.find((m) => m.id === agentMemToRevert.id);
+    assert(
+      revertedMemRow && revertedMemRow.status === "superseded",
+      "reverted agent memory must be soft-marked superseded instead of hard-deleted",
+    );
+
+    // Undo rewind via backupCheckpoint must restore both files and excluded context messages
+    const undoRw = await api("POST", "/api/v1/desk/actions", {
+      action: "rewind_checkpoint",
+      checkpointId: rw.json.backupCheckpoint.id,
+      mode: "files_and_context",
+      note: "撤销误回退",
+    });
+    assert.equal(undoRw.status, 200);
+    const deskAfterUndo = await api("GET", "/api/v1/desk");
+    const projAWorker = deskAfterUndo.json.topics
+      .find((t) => t.id === "proj-a")
+      ?.workers.find((w) => w.id === loop4.json.items[0].taskId);
+    assert.equal(
+      projAWorker?.taskMeta?.rewoundMessageGroups?.length ?? 0,
+      0,
+      "rewinding to backupCheckpoint must clear excluded message groups",
     );
 
     // 5. Dispatch read-only task in proj-b -> verify global __all__ stage-loop aggregates both topics
@@ -358,9 +395,17 @@ export default async function verifyV2ClosureLoop() {
     assert(globalView.items.some((i) => i.topicId === "proj-a" && i.topicTitle === "核心方案项目"));
     assert(globalView.items.some((i) => i.topicId === "proj-b" && i.topicTitle === "项目B调研"));
 
-    // 6. Directory browsing action & zero-config dynamic stage emergence
+    // 6. Directory browsing action, root path rejection, & zero-config dynamic stage emergence
+    const badRoot = await api("POST", "/api/v1/desk/topics", {
+      title: "危险根目录",
+      workspacePath: process.platform === "win32" ? "C:\\" : "/",
+    });
+    assert.equal(badRoot.status, 400);
+    assert.equal(badRoot.json.error.code, "invalid_request");
+
     const probeDir = join(dir, "browse-probe");
     await mkdir(join(probeDir, "sub-alpha"), { recursive: true });
+    await mkdir(join(probeDir, ".secret-hidden"), { recursive: true });
     const browseOk = await api("POST", "/api/v1/desk/actions", {
       action: "browse_directories",
       path: probeDir,
@@ -371,6 +416,10 @@ export default async function verifyV2ClosureLoop() {
     assert(
       browseOk.json.entries.some((e) => e.name === "sub-alpha"),
       "browse_directories must list created child folder",
+    );
+    assert(
+      !browseOk.json.entries.some((e) => e.name === ".secret-hidden"),
+      "browse_directories must skip hidden dot-directories",
     );
 
     const browseMissing = await api("POST", "/api/v1/desk/actions", {

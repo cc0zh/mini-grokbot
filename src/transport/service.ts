@@ -10,14 +10,20 @@ import {
   type MemoryScope,
   type MemoryStatus,
 } from "../contracts/index.js";
-import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
+import {
+  createTopicCapabilityRegistry,
+  type TopicCapabilityRegistry,
+} from "../governance/capabilities.js";
+import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
+import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
 import {
   browseLocalDirectories,
   isBoundWorkspaceDir,
+  isSafeWorkspaceRootPath,
   listWorkspaceTree,
   previewWorkspaceFile,
   readWorkspaceRawFile,
@@ -68,8 +74,9 @@ export function createService({
   const key = digest(accessToken);
   const db = openDatabase(dbPath);
   let desk: DeskCoordinator;
+  let capabilityRegistry: TopicCapabilityRegistry;
   try {
-    const capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
+    capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
       desk.store.getTopicCapabilityPackIds(topicId),
     );
     const deskRunner = createDeskAgentRunner({
@@ -175,7 +182,11 @@ export function createService({
   // 3. POST /api/v1/desk/topics
   app.post(ep.createTopic.path, async (c) => {
     const body = ep.createTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripJson(body.data)) {
+    if (
+      !body.success ||
+      !canRoundTripJson(body.data) ||
+      (body.data.workspacePath?.trim() && !isSafeWorkspaceRootPath(body.data.workspacePath))
+    ) {
       return c.json(ep.createTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     return c.json(ep.createTopic.json[201].parse(desk.createTopic(body.data)), 201);
@@ -188,7 +199,13 @@ export function createService({
       return c.json(ep.updateTopic.json[404].parse({ error: { code: "topic_not_found" } }), 404);
     }
     const body = ep.updateTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripJson(body.data)) {
+    if (
+      !body.success ||
+      !canRoundTripJson(body.data) ||
+      (typeof body.data.workspacePath === "string" &&
+        body.data.workspacePath.trim() &&
+        !isSafeWorkspaceRootPath(body.data.workspacePath))
+    ) {
       return c.json(ep.updateTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     const res = desk.updateTopic(params.data.topicId, body.data);
@@ -308,9 +325,29 @@ export function createService({
   app.get(ep.deskSession.path, (c) => {
     const params = ep.deskSession.request.params.safeParse(c.req.param());
     const snap = params.success ? desk.getSessionSnapshot(params.data.threadId) : null;
-    return snap
-      ? c.json(ep.deskSession.json[200].parse(snap), 200)
-      : c.json(ep.deskSession.json[404].parse({ error: { code: "thread_not_found" } }), 404);
+    if (!snap || !params.success) {
+      return c.json(ep.deskSession.json[404].parse({ error: { code: "thread_not_found" } }), 404);
+    }
+    const preferredTopicId = c.req.query("topicId")?.trim() || undefined;
+    const includePeers = c.req.query("peers") !== "0";
+    const collected = collectSessionContextData(
+      db,
+      desk.store,
+      env,
+      params.data.threadId,
+      preferredTopicId,
+      { includePeers },
+    );
+    const contextTelemetry = collected
+      ? buildContextWindowTelemetry({ collected, env, capabilityRegistry })
+      : undefined;
+    return c.json(
+      ep.deskSession.json[200].parse({
+        ...snap,
+        ...(contextTelemetry ? { contextTelemetry } : {}),
+      }),
+      200,
+    );
   });
 
   // 9. POST /api/v1/desk/sessions/:threadId/messages
@@ -416,7 +453,7 @@ export function createService({
       return c.json(ep.deskAction.json[200].parse({ opened: true, path: safe.relPath }), 200);
     }
     if (act.action === "browse_directories") {
-      const res = browseLocalDirectories(act.path);
+      const res = browseLocalDirectories(act.path, env);
       if (!res.ok) {
         return c.json(ep.deskAction.json[404].parse({ error: { code: res.code } }), 404);
       }

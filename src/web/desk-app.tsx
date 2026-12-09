@@ -396,6 +396,20 @@ export function CommandDeskApp({
                   sending={store.sending}
                   workerRunning={activeWorker?.workerState === "running"}
                   openAttentionCount={openAttentionItems.length}
+                  contextTelemetry={store.session?.contextTelemetry ?? null}
+                  runtime={store.desk?.runtime ?? null}
+                  activeSessionLabel={
+                    isSecretaryView ? "秘书" : activeStandalone ? "独立调度" : "Worker"
+                  }
+                  hasCommittedMessages={(store.session?.messages.length ?? 0) > 0}
+                  onSelectThread={(threadId) => {
+                    setViewMode("chat");
+                    void store.selectThread(threadId);
+                  }}
+                  onHandoffSession={() => {
+                    void store.handoffSession(store.activeThreadId, "手动滚动交接");
+                  }}
+                  onTelemetryOpenChange={store.setTelemetryPopoverOpen}
                   onSend={() => void handleSend()}
                 />
               </>

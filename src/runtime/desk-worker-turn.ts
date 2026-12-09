@@ -14,6 +14,7 @@ import {
 import type { WorkerTurnInput, WorkerTurnOutput } from "../orchestration/desk-coordinator.js";
 import { buildWorkerUserPrompt } from "./desk-context.js";
 import { formatToolDetail, sanitizePlainSummary } from "./desk-formatters.js";
+import { buildWorkerSystemPromptText } from "./desk-prompt-parts.js";
 import { escapePromptData } from "./prompt-data.js";
 import {
   bindWorkerToolsForTopic,
@@ -159,23 +160,13 @@ export async function executeWorkerTurn({
   );
 
   const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
-  const stagesHint =
-    input.topic.stages.length > 0
-      ? `本项目阶段列：[${input.topic.stages.join(" / ")}]。调用 update_task_progress 更新 stage 时必须严格使用上述阶段名之一，严禁写入状态说明或长句。`
-      : "本项目未预设阶段列：推进任务时请用 2~6 字简短阶段名（如 调研/方案/实现/验收）调用 update_task_progress 更新 stage，严禁写入状态说明或长句。";
-  const systemPrompt = [
-    `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
-    "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，或目录未绑定/缺失导致当前任务受阻无法完成，请调用 escalate_to_secretary 上浮给全局秘书协调并结束本回合。",
-    stagesHint,
-    input.isHumanTakeover
-      ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
-      : [
-          "这是秘书派发的后台任务，执行纪律：",
-          "1) 全局与本主题硬规矩已在 <hard-rules> 中置顶注入，必须严格遵守；本主题经验摘要索引在 <memory-index> 中，需要细节时按需调用 memory_read(id) 读取，或用 memory_search 检索（仅限 global 与当前主题）。",
-          "2) 若在任务中验证了可跨任务复用的关键经验或推翻旧结论，可调用 memory_upsert(summary, detail, supersedesId?) 沉淀（仅限当前主题，严禁修改主人硬规矩）；若需联网查证，可并发调用 web_search/web_fetch，并在完成调研后输出简明结构化结论；若联网不可用则基于已知记忆与专业知识给出可执行结论。",
-          "3) 若遇明显歧义或互斥方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
-        ].join("\n"),
-  ].join("\n");
+  const systemPrompt = buildWorkerSystemPromptText({
+    topicTitle: input.topic.title,
+    topicId: input.topic.id,
+    workerName: input.worker.name,
+    stages: input.topic.stages,
+    isHumanTakeover: input.isHumanTakeover,
+  });
 
   let finalTurnText = "";
   let lastAnyTurnText = "";

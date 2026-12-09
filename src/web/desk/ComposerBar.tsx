@@ -1,7 +1,12 @@
 import { Select } from "@base-ui/react/select";
-import { ArrowUp, Check, ChevronDown, Folder, Laptop, Loader2 } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, Cpu, Folder, Loader2 } from "lucide-react";
 import { useEffect, useRef } from "react";
-import type { DeskTopicView } from "../../contracts/index.js";
+import type {
+  DeskContextTelemetry,
+  DeskRuntimeInfo,
+  DeskTopicView,
+} from "../../contracts/index.js";
+import { ContextWindowPopover } from "./ContextWindowPopover.js";
 
 export function ComposerBar({
   isSecretaryView,
@@ -15,6 +20,13 @@ export function ComposerBar({
   sending,
   workerRunning,
   openAttentionCount,
+  contextTelemetry,
+  runtime,
+  activeSessionLabel,
+  hasCommittedMessages = false,
+  onSelectThread,
+  onHandoffSession,
+  onTelemetryOpenChange,
   onSend,
 }: {
   isSecretaryView: boolean;
@@ -28,6 +40,13 @@ export function ComposerBar({
   sending: boolean;
   workerRunning: boolean;
   openAttentionCount: number;
+  contextTelemetry?: DeskContextTelemetry | null;
+  runtime?: DeskRuntimeInfo | null;
+  activeSessionLabel?: string;
+  hasCommittedMessages?: boolean;
+  onSelectThread?: (threadId: string) => void;
+  onHandoffSession?: () => void;
+  onTelemetryOpenChange?: (open: boolean) => void;
   onSend: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -43,6 +62,9 @@ export function ComposerBar({
   const activeTopic = topics.find((t) => t.id === selectedTopicId) ?? topics[0];
   const activeTopicTitle = activeTopic?.title ?? "选择项目";
   const activeWorkerCount = activeTopic?.workers.length ?? 0;
+  const roleName =
+    activeSessionLabel ?? (isSecretaryView ? "秘书" : isDispatcherView ? "独立调度" : "Worker");
+  const modelName = contextTelemetry?.modelId ?? runtime?.modelId ?? "Local Desk";
 
   const placeholder = isDispatcherView
     ? "下达任务或追问进展（自动关联项目并记录归属会话）…"
@@ -163,22 +185,37 @@ export function ComposerBar({
           </div>
 
           {/* Attached Kettu Bottom Telemetry Strip */}
-          <div className="flex items-center justify-between gap-3 border-t border-border/70 bg-secondary/45 px-3.5 py-1.5 text-[11px] text-faint-foreground">
-            <div className="flex min-w-0 items-center gap-3 truncate">
-              <span className="inline-flex items-center gap-1">
-                <Laptop size={11} />
-                <span>Local Desk</span>
+          <div className="flex items-center justify-between gap-2.5 border-t border-border/70 bg-secondary/45 px-3.5 py-1.5 text-[11px] text-faint-foreground">
+            <div className="flex min-w-0 items-center gap-2.5 truncate">
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                <Cpu size={11} className="shrink-0 opacity-80" />
+                <span className="font-medium text-muted-foreground">{roleName}</span>
+                <span className="truncate">{modelName}</span>
               </span>
               {activeTopic ? (
-                <span className="inline-flex items-center gap-1 truncate">
+                <span className="hidden min-w-0 items-center gap-1 truncate sm:inline-flex">
                   <Folder size={11} className="shrink-0 text-[var(--folder-blue)]" />
                   <span className="truncate">{activeTopic.title}</span>
                 </span>
               ) : null}
+              {activeWorkerCount > 0 ? (
+                <span className="tabular-nums hidden shrink-0 md:inline">
+                  {activeWorkerCount} 个后台任务
+                </span>
+              ) : null}
             </div>
-            <span className="tabular-nums shrink-0">
-              {activeWorkerCount} 个后台任务 · Enter 发送
-            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="hidden sm:inline">Enter 发送</span>
+              <ContextWindowPopover
+                telemetry={contextTelemetry}
+                draft={draft}
+                isDispatcherView={isDispatcherView}
+                hasCommittedMessages={hasCommittedMessages}
+                onSelectThread={(threadId) => onSelectThread?.(threadId)}
+                {...(onHandoffSession ? { onHandoffSession } : {})}
+                {...(onTelemetryOpenChange ? { onOpenChange: onTelemetryOpenChange } : {})}
+              />
+            </div>
           </div>
         </div>
       </div>

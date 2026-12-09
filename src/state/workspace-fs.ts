@@ -351,6 +351,39 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
   return manifest;
 }
 
+const WINDOWS_FORBIDDEN_ROOTS = new Set([
+  "c:\\windows",
+  "c:\\program files",
+  "c:\\program files (x86)",
+  "c:\\programdata",
+]);
+const POSIX_FORBIDDEN_ROOTS = new Set([
+  "/etc",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/system",
+  "/library",
+  "/var",
+  "/proc",
+  "/sys",
+  "/dev",
+]);
+
+export function isSafeWorkspaceRootPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+  const resolved = path.resolve(trimmed);
+  if (path.dirname(resolved) === resolved) return false;
+  const normalized = resolved.replace(/[\\/]+$/, "").toLowerCase();
+  if (process.platform === "win32") {
+    return !WINDOWS_FORBIDDEN_ROOTS.has(normalized);
+  }
+  return !POSIX_FORBIDDEN_ROOTS.has(normalized);
+}
+
 const BROWSE_IGNORED_DIRS = new Set([
   "$RECYCLE.BIN",
   "System Volume Information",
@@ -360,7 +393,15 @@ const BROWSE_IGNORED_DIRS = new Set([
 ]);
 const MAX_BROWSE_ENTRIES = 300;
 
-export function browseLocalDirectories(rawPath?: string):
+function normalizeRootCompare(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function browseLocalDirectories(
+  rawPath?: string,
+  env?: NodeJS.ProcessEnv,
+):
   | {
       ok: true;
       data: {
@@ -371,6 +412,15 @@ export function browseLocalDirectories(rawPath?: string):
       };
     }
   | { ok: false; code: "file_not_found" } {
+  const configuredRaw = env?.DESK_BROWSE_ROOTS?.trim();
+  const configuredRoots = configuredRaw
+    ? configuredRaw
+        .split(process.platform === "win32" ? /[;,]/ : /[:,]/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((item) => path.resolve(item))
+    : [];
+
   const roots: Array<{ label: string; path: string }> = [];
   const seenRoots = new Set<string>();
   const addRoot = (label: string, dirPath: string) => {
@@ -382,37 +432,59 @@ export function browseLocalDirectories(rawPath?: string):
     roots.push({ label, path: resolved });
   };
 
-  const home = os.homedir();
-  addRoot("主目录", home);
-  addRoot("桌面", path.join(home, "Desktop"));
-  addRoot("文档", path.join(home, "Documents"));
-  if (process.platform === "win32") {
-    for (let code = 67; code <= 90; code += 1) {
-      const letter = String.fromCharCode(code);
-      const drive = `${letter}:\\`;
-      if (existsSync(drive)) addRoot(`${letter}:`, drive);
+  if (configuredRoots.length > 0) {
+    for (const rootDir of configuredRoots) {
+      addRoot(path.basename(rootDir) || rootDir, rootDir);
     }
   } else {
-    addRoot("根目录 /", "/");
+    const home = os.homedir();
+    addRoot("主目录", home);
+    addRoot("桌面", path.join(home, "Desktop"));
+    addRoot("文档", path.join(home, "Documents"));
+    if (process.platform === "win32") {
+      for (let code = 67; code <= 90; code += 1) {
+        const letter = String.fromCharCode(code);
+        const drive = `${letter}:\\`;
+        if (existsSync(drive)) addRoot(`${letter}:`, drive);
+      }
+    } else {
+      addRoot("根目录 /", "/");
+    }
   }
 
+  const allowedRoots = configuredRoots.length > 0 ? roots.map((r) => r.path) : null;
+  const isAllowedPath = (candidate: string) =>
+    !allowedRoots ||
+    allowedRoots.some((rootDir) =>
+      isInsideRoot(normalizeRootCompare(rootDir), normalizeRootCompare(candidate)),
+    );
+
+  const home = os.homedir();
   const trimmed = rawPath?.trim();
-  const currentPath = trimmed
-    ? path.resolve(trimmed)
-    : path.resolve(existsSync(home) ? home : process.cwd());
+  const fallbackRoot = allowedRoots?.[0] ?? (existsSync(home) ? home : process.cwd());
+  const currentPath = trimmed ? path.resolve(trimmed) : path.resolve(fallbackRoot);
+  if (!isAllowedPath(currentPath)) {
+    return { ok: false, code: "file_not_found" };
+  }
   const targetStat = statSync(currentPath, { throwIfNoEntry: false });
   if (!targetStat?.isDirectory()) {
     return { ok: false, code: "file_not_found" };
   }
 
   const parent = path.dirname(currentPath);
-  const parentPath = parent !== currentPath ? parent : null;
+  const parentPath = parent !== currentPath && isAllowedPath(parent) ? parent : null;
 
   const entries: Array<{ name: string; path: string }> = [];
   try {
     const dirents = readdirSync(currentPath, { withFileTypes: true });
     for (const dirent of dirents) {
-      if (dirent.name.startsWith("$") || BROWSE_IGNORED_DIRS.has(dirent.name)) continue;
+      if (
+        dirent.name.startsWith("$") ||
+        dirent.name.startsWith(".") ||
+        BROWSE_IGNORED_DIRS.has(dirent.name)
+      ) {
+        continue;
+      }
       const fullPath = path.join(currentPath, dirent.name);
       const isDir =
         dirent.isDirectory() ||

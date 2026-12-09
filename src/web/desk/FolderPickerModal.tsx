@@ -1,9 +1,13 @@
 import { ArrowUp, Check, Folder, Loader2, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { deskBrowseDirectoriesResponseSchema } from "../../contracts/index.js";
 
 export type BrowseDirectoriesResult = ReturnType<typeof deskBrowseDirectoriesResponseSchema.parse>;
+
+function normalizePathKey(p: string): string {
+  return /^[a-zA-Z]:[\\/]/.test(p) ? p.toLowerCase() : p;
+}
 
 export function FolderPickerModal({
   open,
@@ -22,19 +26,24 @@ export function FolderPickerModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
+  const requestIdRef = useRef(0);
 
   const loadDir = useCallback(
     async (targetPath?: string, allowFallbackToHome = false) => {
+      const reqId = ++requestIdRef.current;
       setLoading(true);
       setError("");
       try {
         const res = await browseDirectories(targetPath);
+        if (requestIdRef.current !== reqId) return;
         setData(res);
         setFilter("");
       } catch {
+        if (requestIdRef.current !== reqId) return;
         if (allowFallbackToHome && targetPath) {
           try {
             const fallback = await browseDirectories(undefined);
+            if (requestIdRef.current !== reqId) return;
             setData(fallback);
             setFilter("");
             return;
@@ -42,9 +51,13 @@ export function FolderPickerModal({
             // Fall through to error message below.
           }
         }
-        setError("无法读取该目录，请检查路径是否存在或是否有访问权限。");
+        if (requestIdRef.current === reqId) {
+          setError("无法读取该目录，请检查路径是否存在或是否有访问权限。");
+        }
       } finally {
-        setLoading(false);
+        if (requestIdRef.current === reqId) {
+          setLoading(false);
+        }
       }
     },
     [browseDirectories],
@@ -52,34 +65,33 @@ export function FolderPickerModal({
 
   useEffect(() => {
     if (!open) return;
-    let active = true;
+    const reqId = ++requestIdRef.current;
     setError("");
     setFilter("");
     setLoading(true);
     const trimmed = initialPath?.trim() || undefined;
     void browseDirectories(trimmed)
       .then((res) => {
-        if (active) setData(res);
+        if (requestIdRef.current === reqId) setData(res);
       })
       .catch(async () => {
-        if (!active) return;
+        if (requestIdRef.current !== reqId) return;
         if (trimmed) {
           try {
             const fallback = await browseDirectories(undefined);
-            if (active) setData(fallback);
+            if (requestIdRef.current === reqId) setData(fallback);
             return;
           } catch {
             // Fall through to error message below.
           }
         }
-        if (active) setError("无法读取本地目录列表，请检查服务权限。");
+        if (requestIdRef.current === reqId) {
+          setError("无法读取本地目录列表，请检查服务权限。");
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (requestIdRef.current === reqId) setLoading(false);
       });
-    return () => {
-      active = false;
-    };
   }, [open, initialPath, browseDirectories]);
 
   useEffect(() => {
@@ -146,7 +158,8 @@ export function FolderPickerModal({
             {data && data.roots.length > 0 ? (
               <div className="mb-3 flex flex-wrap gap-1.5">
                 {data.roots.map((root) => {
-                  const isActive = data.currentPath === root.path;
+                  const isActive =
+                    normalizePathKey(data.currentPath) === normalizePathKey(root.path);
                   return (
                     <button
                       key={root.path}

@@ -19,6 +19,7 @@ import {
 } from "./domain.js";
 import {
   checkpointSchema,
+  deskContextTelemetrySchema,
   fileExplainEntrySchema,
   rewindCheckpointModeSchema,
   sessionHandoffResultSchema,
@@ -65,6 +66,7 @@ export const deskSessionSnapshotSchema = z.strictObject({
   messages: z.array(z.union([userMessageSchema, botMessageSchema])),
   attentionItems: z.array(attentionItemSchema),
   latestRun: runSchema.nullable(),
+  contextTelemetry: deskContextTelemetrySchema.optional(),
   eventCursor: cursor,
   eventEpoch: id,
 });
@@ -241,7 +243,12 @@ export const deskUpdateTaskMetaBodySchema = z
     { message: "at least one field is required" },
   );
 
-export { sessionHandoffResultSchema, stageLoopViewSchema, taskMetaSchema };
+export {
+  deskContextTelemetrySchema,
+  sessionHandoffResultSchema,
+  stageLoopViewSchema,
+  taskMetaSchema,
+};
 
 export const deskListSchedulesResponseSchema = z.strictObject({
   schedules: z.array(scheduleSchema),

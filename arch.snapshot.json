@@ -2,11 +2,11 @@
   "planes": {
     "contracts": 8,
     "governance": 2,
-    "orchestration": 14,
-    "runtime": 13,
+    "orchestration": 15,
+    "runtime": 15,
     "state": 12,
     "transport": 2,
-    "web": 27
+    "web": 28
   },
   "planeEdges": [
     "governance -> contracts",
@@ -157,6 +157,15 @@
       "manual",
       "rewind_backup",
       "rewind"
+    ],
+    "contextSegmentIdSchema": [
+      "messages",
+      "system_prompt",
+      "system_tools",
+      "capability_tools",
+      "rules",
+      "memory_context",
+      "subagents"
     ],
     "deskResolveAttentionDecisionSchema": [
       "approve",

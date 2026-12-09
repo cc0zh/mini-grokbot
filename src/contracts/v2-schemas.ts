@@ -241,6 +241,59 @@ export const sessionHandoffResultSchema = z.strictObject({
   estimatedTokens: z.int().nonnegative(),
 });
 
+export const contextSegmentIdSchema = z.enum([
+  "messages",
+  "system_prompt",
+  "system_tools",
+  "capability_tools",
+  "rules",
+  "memory_context",
+  "subagents",
+]);
+
+export const contextSegmentDetailSchema = z.strictObject({
+  id,
+  label: nonblankText,
+  meta: safeText.optional(),
+  tokens: z.int().nonnegative(),
+});
+
+export const contextSegmentSchema = z.strictObject({
+  id: contextSegmentIdSchema,
+  label: nonblankText,
+  tokens: z.int().nonnegative(),
+  details: z.array(contextSegmentDetailSchema).default([]),
+});
+
+export const contextPeerSessionSchema = z.strictObject({
+  threadId: id,
+  name: nonblankText,
+  sessionKind: z.enum(["secretary", "standalone", "worker"]),
+  roleTag: z.enum(["调度", "执行"]),
+  topicId: id.nullable(),
+  topicTitle: safeText.nullable(),
+  workerState: z.string().nullable(),
+  isCurrent: z.boolean(),
+  usedTokens: z.int().nonnegative(),
+  contextWindow: z.int().positive(),
+});
+
+export const deskContextTelemetrySchema = z.strictObject({
+  modelId: z.string().nullable(),
+  roleLabel: nonblankText,
+  contextWindow: z.int().positive(),
+  outputReserveTokens: z.int().nonnegative(),
+  usedTokens: z.int().nonnegative(),
+  remainingTokens: z.int().nonnegative(),
+  cachedPrefixTokens: z.int().nonnegative(),
+  newInputTokens: z.int().nonnegative(),
+  historyIncluded: z.int().nonnegative(),
+  historyOmitted: z.int().nonnegative(),
+  rollThresholdTokens: z.int().positive().nullable(),
+  segments: z.array(contextSegmentSchema),
+  peerSessions: z.array(contextPeerSessionSchema),
+});
+
 export type TaskLifecycleMode = z.infer<typeof taskLifecycleModeSchema>;
 export type TaskTodoStatus = z.infer<typeof taskTodoStatusSchema>;
 export type TaskTodo = z.infer<typeof taskTodoSchema>;
@@ -262,3 +315,8 @@ export type StageLoopItem = z.infer<typeof stageLoopItemSchema>;
 export type StageLoopCounts = z.infer<typeof stageLoopCountsSchema>;
 export type StageLoopView = z.infer<typeof stageLoopViewSchema>;
 export type SessionHandoffResult = z.infer<typeof sessionHandoffResultSchema>;
+export type ContextSegmentId = z.infer<typeof contextSegmentIdSchema>;
+export type ContextSegmentDetail = z.infer<typeof contextSegmentDetailSchema>;
+export type ContextSegment = z.infer<typeof contextSegmentSchema>;
+export type ContextPeerSession = z.infer<typeof contextPeerSessionSchema>;
+export type DeskContextTelemetry = z.infer<typeof deskContextTelemetrySchema>;
