@@ -82,7 +82,100 @@ export default async function verifyM5DigestLeaseEscalation() {
       now + 150,
     );
     assert.equal(resumed.executed, true);
+    assert.equal(resumed.changed, true);
     assert.equal(resumed.attentionCreated, true);
+
+    const listAttn = (topicId) =>
+      service.desk.store.transaction(
+        () => service.desk.store.listAttentionItems({ topicId }),
+        "BEGIN",
+      );
+    const countAfterFirstDigest = listAttn(topicA.id).length;
+
+    // Same digest fingerprint -> 0 new attention items
+    const deduped = service.desk.evaluateScheduleWithLease(
+      { scheduleId, digestInput: "flight-price-v1" },
+      now + 200,
+    );
+    assert.equal(deduped.executed, true);
+    assert.equal(deduped.changed, false);
+    assert.equal(deduped.attentionCreated, false);
+    assert.equal(listAttn(topicA.id).length, countAfterFirstDigest);
+
+    // Changed digest fingerprint -> +1 attention item
+    const changed = service.desk.evaluateScheduleWithLease(
+      { scheduleId, digestInput: "flight-price-v2" },
+      now + 250,
+    );
+    assert.equal(changed.executed, true);
+    assert.equal(changed.changed, true);
+    assert.equal(changed.attentionCreated, true);
+    assert.equal(listAttn(topicA.id).length, countAfterFirstDigest + 1);
+
+    // human_taken_over mutual exclusion + explicit handBackWorker restore
+    const takeoverTopic = service.desk.createTopic({ title: "接管互斥主题", autoDispatch: false });
+    const unapproved = service.desk.dispatchWorker({
+      topicId: takeoverTopic.id,
+      task: "巡检仓库变更",
+      requestedBy: "secretary",
+    });
+    assert.equal(unapproved.accepted, false);
+    assert.equal(unapproved.code, "approval_required");
+    assert.equal(listAttn(takeoverTopic.id).length, 1);
+    assert.equal(listAttn(takeoverTopic.id)[0].type, "APPROVAL_DISPATCH");
+
+    const started = service.desk.dispatchWorker({
+      topicId: takeoverTopic.id,
+      task: "巡检仓库变更",
+      requestedBy: "secretary",
+      approvalConfirmed: true,
+    });
+    assert.equal(started.accepted, true);
+    const workerId = started.workerSessionId;
+
+    const taken = service.desk.store.transaction(() => {
+      service.desk.store.appendUserMessage(workerId, "先别动，我自己排查一下");
+      return service.desk.store.updateWorkerState(workerId, "human_taken_over");
+    });
+    assert.equal(taken?.workerState, "human_taken_over");
+
+    assert.deepEqual(
+      service.desk.dispatchWorker({
+        topicId: takeoverTopic.id,
+        workerSessionId: workerId,
+        task: "自动覆盖任务",
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      }),
+      { accepted: false, code: "worker_human_taken_over" },
+    );
+    assert.deepEqual(
+      service.desk.dispatchWorker({
+        topicId: takeoverTopic.id,
+        task: "定时自动派发",
+        requestedBy: "schedule",
+        approvalConfirmed: true,
+      }),
+      { accepted: false, code: "worker_human_taken_over" },
+    );
+    assert.deepEqual(service.desk.stopWorker(workerId), {
+      status: 409,
+      code: "worker_human_taken_over",
+    });
+
+    const handedBack = service.desk.handBackWorker(workerId);
+    assert.equal(handedBack.status, 200);
+    assert.equal(handedBack.workerSession.workerState, "idle");
+    assert.equal(
+      service.desk.dispatchWorker({
+        topicId: takeoverTopic.id,
+        workerSessionId: workerId,
+        task: "交回后继续巡检",
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      }).accepted,
+      true,
+    );
 
     const secGate = createToolGate({
       runId: "sec-m5-1",

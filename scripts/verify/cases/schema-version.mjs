@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { openDatabase } from "../../../dist/state/db.js";
+import { openDatabase, SCHEMA_VERSION } from "../../../dist/state/db.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const root = new URL("../../../", import.meta.url);
@@ -113,7 +113,7 @@ export default async function verifySchemaVersion() {
     assert(JSON.parse(started.stdout).port > 0, "fresh database reaches ready");
     const check = new DatabaseSync(fresh, { readOnly: true });
     try {
-      assert.equal(check.prepare("PRAGMA user_version").get().user_version, 19);
+      assert.equal(check.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       assert.equal(
         String(check.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
         "wal",
@@ -126,6 +126,104 @@ export default async function verifySchemaVersion() {
       assert.equal(Number(opened.prepare("PRAGMA busy_timeout").get().timeout), 5000);
     } finally {
       opened.close();
+    }
+
+    // Schema v19 invariants: STRICT tables, FTS5, no retired tables, unique secretary index, CHECK constraints, FKs, idempotent reopen
+    const v19Path = join(dir, "v19-invariants.sqlite");
+    const v19Db = openDatabase(v19Path);
+    try {
+      assert.equal(v19Db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.equal(
+        String(v19Db.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
+        "wal",
+      );
+      assert.equal(Number(v19Db.prepare("PRAGMA busy_timeout").get().timeout), 5000);
+
+      const expectedStrictTables = [
+        "topics",
+        "threads",
+        "bots",
+        "messages",
+        "runs",
+        "attention_items",
+        "schedules",
+        "checkpoints",
+        "memory_items",
+        "runtime_queue",
+      ];
+      for (const table of expectedStrictTables) {
+        const info = v19Db
+          .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(table);
+        assert(info?.sql, `missing v19 table ${table}`);
+        assert(info.sql.includes("STRICT"), `v19 table ${table} must be STRICT`);
+      }
+      assert(
+        v19Db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_items_fts'")
+          .get(),
+        "missing memory_items_fts virtual table",
+      );
+      for (const retiredTable of [
+        "thread_bots",
+        "thread_events",
+        "bot_memories",
+        "pages",
+        "page_blocks",
+        "page_block_revisions",
+        "page_block_suggestions",
+        "page_checkstates",
+        "page_annotations",
+      ]) {
+        const gone = v19Db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+          .get(retiredTable);
+        assert.equal(gone, undefined, `retired table ${retiredTable} must not exist in v19`);
+      }
+
+      const ts = "2026-01-01T00:00:00.000Z";
+      v19Db
+        .prepare("INSERT INTO topics (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .run("t1", '"主题一"', ts, ts);
+      v19Db
+        .prepare(
+          `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+           VALUES ('sec-1', '主秘书', 'secretary', NULL, NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(ts, ts);
+      assert.throws(
+        () =>
+          v19Db
+            .prepare(
+              `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+               VALUES ('sec-2', '第二秘书', 'secretary', NULL, NULL, NULL, NULL, ?, ?)`,
+            )
+            .run(ts, ts),
+        /UNIQUE constraint failed/,
+        "only one global secretary session allowed",
+      );
+      assert.throws(
+        () =>
+          v19Db
+            .prepare(
+              `INSERT INTO attention_items (id, type, status, topic_id, payload_json, created_at, updated_at, resolved_at)
+               VALUES ('bad-attn', 'INVALID_TYPE', 'open', 't1', '{}', ?, ?, NULL)`,
+            )
+            .run(ts, ts),
+        /CHECK constraint failed/,
+        "attention_items must reject invalid type",
+      );
+      assert.deepEqual(v19Db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      v19Db.close();
+    }
+
+    const reopened = openDatabase(v19Path);
+    try {
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      reopened.close();
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
