@@ -31,12 +31,38 @@ export type LiveModelResolution = {
 
 export interface WorkspaceToolHooks {
   listProjectFiles(topicId: string, workspacePath: string | null): unknown;
-  readProjectFile(topicId: string, workspacePath: string | null, relPath: string): unknown;
+  readProjectFile(
+    topicId: string,
+    workspacePath: string | null,
+    relPath: string,
+    options?: { offset?: number; limit?: number },
+  ): unknown;
   writeProjectFile(
     topicId: string,
     workspacePath: string | null,
     relPath: string,
     content: string,
+  ): unknown;
+  editProjectFile?(
+    topicId: string,
+    workspacePath: string | null,
+    input: { path: string; oldText: string; newText: string; replaceAll?: boolean },
+  ): unknown;
+  grepProjectFiles?(
+    topicId: string,
+    workspacePath: string | null,
+    input: {
+      pattern: string;
+      path?: string;
+      glob?: string;
+      caseSensitive?: boolean;
+      maxResults?: number;
+    },
+  ): unknown;
+  findProjectFiles?(
+    topicId: string,
+    workspacePath: string | null,
+    input: { pattern?: string; path?: string; maxResults?: number },
   ): unknown;
   runProjectScript(
     workspacePath: string | null,
@@ -94,6 +120,38 @@ export async function executeWorkerTurn({
 
   let decisionRequest: { question: string; options: string[]; summary?: string } | null = null;
   let escalationRequest: { reason: string; suggestedAction?: string } | null = null;
+  const observedChangedFiles = new Set<string>();
+  const verificationNotes: string[] = [];
+
+  const recordChangedFile = (fallbackPath: string, result: unknown) => {
+    if (!result || typeof result !== "object" || (result as { ok?: unknown }).ok !== true) return;
+    const rawPath = (result as { path?: unknown }).path;
+    const relPath = typeof rawPath === "string" && rawPath.length > 0 ? rawPath : fallbackPath;
+    if (relPath.length > 0 && relPath.length <= 260 && !relPath.includes("\0")) {
+      observedChangedFiles.add(relPath);
+    }
+  };
+
+  const recordScriptVerification = (command: string, result: unknown) => {
+    if (!result || typeof result !== "object") return;
+    const rec = result as {
+      ok?: unknown;
+      exitCode?: unknown;
+      timedOut?: unknown;
+      code?: unknown;
+    };
+    const label = command.trim().slice(0, 60) || "script";
+    if (rec.ok === true) {
+      verificationNotes.push(`${label}: ok (exit 0)`);
+    } else if (rec.timedOut === true) {
+      verificationNotes.push(`${label}: timeout`);
+    } else if (typeof rec.code === "string") {
+      verificationNotes.push(`${label}: blocked (${rec.code})`);
+    } else {
+      const codeText = typeof rec.exitCode === "number" ? String(rec.exitCode) : "error";
+      verificationNotes.push(`${label}: failed (exit ${codeText})`);
+    }
+  };
 
   const workerContext: ToolContext = {
     memorySearch: (searchInput) => input.memorySearch(searchInput),
@@ -105,23 +163,49 @@ export async function executeWorkerTurn({
       workspaceHooks
         ? workspaceHooks.listProjectFiles(input.topic.id, input.topic.workspacePath)
         : { ok: false, code: "workspace_not_bound" },
-    readProjectFile: (relPath) =>
+    readProjectFile: (relPath, options) =>
       workspaceHooks
-        ? workspaceHooks.readProjectFile(input.topic.id, input.topic.workspacePath, relPath)
+        ? workspaceHooks.readProjectFile(
+            input.topic.id,
+            input.topic.workspacePath,
+            relPath,
+            options,
+          )
         : { ok: false, code: "workspace_not_bound" },
-    writeProjectFile: (relPath, content) =>
-      workspaceHooks
+    writeProjectFile: (relPath, content) => {
+      const res = workspaceHooks
         ? workspaceHooks.writeProjectFile(
             input.topic.id,
             input.topic.workspacePath,
             relPath,
             content,
           )
+        : { ok: false, code: "workspace_not_bound" };
+      recordChangedFile(relPath, res);
+      return res;
+    },
+    editProjectFile: (editInput) => {
+      const res = workspaceHooks?.editProjectFile
+        ? workspaceHooks.editProjectFile(input.topic.id, input.topic.workspacePath, editInput)
+        : { ok: false, code: "workspace_not_bound" };
+      recordChangedFile(editInput.path, res);
+      return res;
+    },
+    grepProjectFiles: (grepInput) =>
+      workspaceHooks?.grepProjectFiles
+        ? workspaceHooks.grepProjectFiles(input.topic.id, input.topic.workspacePath, grepInput)
         : { ok: false, code: "workspace_not_bound" },
-    runProjectScript: (args) =>
-      workspaceHooks
-        ? workspaceHooks.runProjectScript(input.topic.workspacePath, args)
+    findProjectFiles: (findInput) =>
+      workspaceHooks?.findProjectFiles
+        ? workspaceHooks.findProjectFiles(input.topic.id, input.topic.workspacePath, findInput)
         : { ok: false, code: "workspace_not_bound" },
+    runProjectScript: async (args) => {
+      const res = workspaceHooks
+        ? await workspaceHooks.runProjectScript(input.topic.workspacePath, args)
+        : { ok: false, code: "workspace_not_bound" };
+      recordScriptVerification(args.command, res);
+      return res;
+    },
     updateTaskProgress: (args) =>
       input.updateTaskProgress
         ? input.updateTaskProgress({
@@ -237,7 +321,18 @@ export async function executeWorkerTurn({
         }
       }
       input.onProgress?.("tool");
-      const detail = formatToolDetail(event.toolName, event.args);
+      const rawDetail = formatToolDetail(event.toolName, event.args);
+      const argsRec =
+        event.args && typeof event.args === "object"
+          ? (event.args as Record<string, unknown>)
+          : null;
+      const detail =
+        rawDetail ??
+        (typeof argsRec?.path === "string"
+          ? argsRec.path.trim().slice(0, 42) || null
+          : typeof argsRec?.pattern === "string"
+            ? argsRec.pattern.trim().slice(0, 42) || null
+            : null);
       toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
       input.onToolActivity?.({
         phase: "started",
@@ -307,6 +402,13 @@ export async function executeWorkerTurn({
 
   const factFallbackReply = `已完成「${input.topic.title}」任务。`;
   const finalReply = finalTurnText || lastAnyTurnText || factFallbackReply;
+  const changedFiles = [...observedChangedFiles].slice(0, 32);
+  const verification =
+    verificationNotes.length > 0 ? sanitizePlainSummary(verificationNotes.join("; ")) : undefined;
+  const receiptEvidence = {
+    ...(changedFiles.length > 0 ? { changedFiles } : {}),
+    ...(verification ? { verification } : {}),
+  };
   const receipt: WorkerReceipt = pendingDecision
     ? workerReceiptSchema.parse({
         status: "waiting_user",
@@ -318,6 +420,7 @@ export async function executeWorkerTurn({
             ? `${pendingDecision.question}（可选：${pendingDecision.options.join(" / ")}）`
             : pendingDecision.question,
         ),
+        ...receiptEvidence,
       })
     : pendingEscalation
       ? workerReceiptSchema.parse({
@@ -326,10 +429,12 @@ export async function executeWorkerTurn({
           needs_user_input: sanitizePlainSummary(
             pendingEscalation.suggestedAction ?? pendingEscalation.reason,
           ),
+          ...receiptEvidence,
         })
       : workerReceiptSchema.parse({
           status: "done",
           summary: sanitizePlainSummary(`[${input.topic.title}] ${finalReply}`),
+          ...receiptEvidence,
         });
 
   logWorkerTurnTelemetry({

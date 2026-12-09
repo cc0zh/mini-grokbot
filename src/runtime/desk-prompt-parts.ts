@@ -88,10 +88,13 @@ export function buildWorkerSystemPromptText(input: {
     input.stages.length > 0
       ? `本项目阶段列：[${input.stages.join(" / ")}]。调用 update_task_progress 更新 stage 时必须严格使用上述阶段名之一，严禁写入状态说明或长句。`
       : "本项目未预设阶段列：推进任务时请用 2~6 字简短阶段名（如 调研/方案/实现/验收）调用 update_task_progress 更新 stage，严禁写入状态说明或长句。";
+  const toolsHint =
+    "项目文件工具规范：查文件/代码优先用 find_project_files、grep_project_files 和分页 read_project_file(path, offset?, limit?)；修改已有文件优先用 edit_project_file 做精准局部替换（避免整文件 write_project_file 重写）；改动代码或脚本后尽量用 run_project_script 实测验证。";
   return [
     `你是主题「${input.topicTitle}」（topicId=${input.topicId}）的独立 Worker（${input.workerName}）。`,
     "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，或目录未绑定/缺失导致当前任务受阻无法完成，请调用 escalate_to_secretary 上浮给全局秘书协调并结束本回合。",
     stagesHint,
+    toolsHint,
     input.isHumanTakeover
       ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
       : [

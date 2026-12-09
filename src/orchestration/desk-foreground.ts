@@ -117,10 +117,30 @@ export async function sendMessageOp(
 
     if (kind === "worker") {
       const runningBg = ctx.activeWorkers.get(threadId);
+      if (runningBg && body.mode === "steer" && ctx.activeSteerHandlers.has(threadId)) {
+        const currentWorker = ctx.store.getWorkerSession(threadId);
+        if (currentWorker && currentWorker.workerState === "running") {
+          const msgId = ctx.store.appendUserMessage(threadId, body.text);
+          touchTaskHeartbeat(ctx.db, threadId);
+          const userMessage: UserMessage = {
+            author: "user",
+            id: msgId,
+            text: body.text,
+            createdAt: new Date().toISOString(),
+          };
+          return {
+            kind: "steered",
+            sessionKind: "worker",
+            userMessage,
+            worker: currentWorker,
+          };
+        }
+      }
       if (runningBg) {
         runningBg.watchdog?.dispose();
         runningBg.controller.abort();
         ctx.activeWorkers.delete(threadId);
+        ctx.activeSteerHandlers.delete(threadId);
       }
       setAutoRetryCount(ctx.db, threadId, 0);
       const activeRunId = ctx.store.getActiveRunId(threadId);
@@ -364,8 +384,9 @@ export async function runForegroundSubmissionOp(
         },
       );
       if (input.isDirectFollowUp) {
+        let finalReceipt = out.receipt;
         if (out.receipt.status === "done") {
-          recordTaskCompletionCheckpoint(ctx, {
+          const cpResult = recordTaskCompletionCheckpoint(ctx, {
             worker: out.updatedWorker,
             topic: input.topic,
             baselineManifest,
@@ -373,9 +394,10 @@ export async function runForegroundSubmissionOp(
             task: input.inputText,
             replyText: out.replyText,
           });
+          finalReceipt = cpResult.enrichedReceipt;
         }
-        recordWorkerReceipt(ctx.store, threadId, out.receipt, {
-          emitAttention: out.receipt.status === "waiting_user",
+        recordWorkerReceipt(ctx.store, threadId, finalReceipt, {
+          emitAttention: finalReceipt.status === "waiting_user",
           extraPayload: { originalTask: input.inputText },
         });
       }
