@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
 import { createService } from "../../../dist/transport/service.js";
 
@@ -357,6 +357,53 @@ export default async function verifyV2ClosureLoop() {
     assert.equal(globalView.projectId, "__all__");
     assert(globalView.items.some((i) => i.topicId === "proj-a" && i.topicTitle === "核心方案项目"));
     assert(globalView.items.some((i) => i.topicId === "proj-b" && i.topicTitle === "项目B调研"));
+
+    // 6. Directory browsing action & zero-config dynamic stage emergence
+    const probeDir = join(dir, "browse-probe");
+    await mkdir(join(probeDir, "sub-alpha"), { recursive: true });
+    const browseOk = await api("POST", "/api/v1/desk/actions", {
+      action: "browse_directories",
+      path: probeDir,
+    });
+    assert.equal(browseOk.status, 200);
+    assert.equal(browseOk.json.currentPath, resolve(probeDir));
+    assert(browseOk.json.roots.length > 0, "browse_directories must expose quick roots");
+    assert(
+      browseOk.json.entries.some((e) => e.name === "sub-alpha"),
+      "browse_directories must list created child folder",
+    );
+
+    const browseMissing = await api("POST", "/api/v1/desk/actions", {
+      action: "browse_directories",
+      path: join(dir, "does-not-exist-xyz"),
+    });
+    assert.equal(browseMissing.status, 404);
+    assert.equal(browseMissing.json.error.code, "file_not_found");
+
+    const zeroConfigTopic = await api("POST", "/api/v1/desk/topics", {
+      title: "零配置项目",
+      stages: [],
+    });
+    assert.equal(zeroConfigTopic.status, 201);
+    assert.deepEqual(zeroConfigTopic.json.stages, []);
+
+    const projBItem = globalView.items.find((i) => i.topicId === "proj-b");
+    assert(projBItem, "proj-b task must exist in global stage-loop view");
+    const clearStages = await api("PATCH", "/api/v1/desk/topics/proj-b", { stages: [] });
+    assert.equal(clearStages.status, 200);
+    const dynamicStageRes = await api("POST", "/api/v1/desk/actions", {
+      action: "update_task_meta",
+      taskId: projBItem.taskId,
+      stage: "动态阶段",
+    });
+    assert.equal(dynamicStageRes.status, 200);
+    const dynamicLoop = await api("GET", "/api/v1/desk/projects/proj-b?view=stage-loop");
+    assert.equal(dynamicLoop.status, 200);
+    assert(
+      dynamicLoop.json.stages.includes("动态阶段"),
+      "zero-config topic must surface emerged stages in stage-loop view",
+    );
+    assert.equal(dynamicLoop.json.stageCounts.动态阶段, 1);
 
     console.log(
       "v2-closure-loop: review gate (pending_review -> reject/redo -> approved), deterministic bounce on reject & rewind, stage notes, and global __all__ stage-loop PASS",

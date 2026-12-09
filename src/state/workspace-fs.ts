@@ -8,6 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   normalizeWorkspaceRelPath,
@@ -348,4 +349,96 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
 
   walk(rootReal, "");
   return manifest;
+}
+
+const BROWSE_IGNORED_DIRS = new Set([
+  "$RECYCLE.BIN",
+  "System Volume Information",
+  "node_modules",
+  ".git",
+  ".desk",
+]);
+const MAX_BROWSE_ENTRIES = 300;
+
+export function browseLocalDirectories(rawPath?: string):
+  | {
+      ok: true;
+      data: {
+        currentPath: string;
+        parentPath: string | null;
+        roots: Array<{ label: string; path: string }>;
+        entries: Array<{ name: string; path: string }>;
+      };
+    }
+  | { ok: false; code: "file_not_found" } {
+  const roots: Array<{ label: string; path: string }> = [];
+  const seenRoots = new Set<string>();
+  const addRoot = (label: string, dirPath: string) => {
+    const resolved = path.resolve(dirPath);
+    if (seenRoots.has(resolved)) return;
+    const st = statSync(resolved, { throwIfNoEntry: false });
+    if (!st?.isDirectory()) return;
+    seenRoots.add(resolved);
+    roots.push({ label, path: resolved });
+  };
+
+  const home = os.homedir();
+  addRoot("主目录", home);
+  addRoot("桌面", path.join(home, "Desktop"));
+  addRoot("文档", path.join(home, "Documents"));
+  if (process.platform === "win32") {
+    for (let code = 67; code <= 90; code += 1) {
+      const letter = String.fromCharCode(code);
+      const drive = `${letter}:\\`;
+      if (existsSync(drive)) addRoot(`${letter}:`, drive);
+    }
+  } else {
+    addRoot("根目录 /", "/");
+  }
+
+  const trimmed = rawPath?.trim();
+  const currentPath = trimmed
+    ? path.resolve(trimmed)
+    : path.resolve(existsSync(home) ? home : process.cwd());
+  const targetStat = statSync(currentPath, { throwIfNoEntry: false });
+  if (!targetStat?.isDirectory()) {
+    return { ok: false, code: "file_not_found" };
+  }
+
+  const parent = path.dirname(currentPath);
+  const parentPath = parent !== currentPath ? parent : null;
+
+  const entries: Array<{ name: string; path: string }> = [];
+  try {
+    const dirents = readdirSync(currentPath, { withFileTypes: true });
+    for (const dirent of dirents) {
+      if (dirent.name.startsWith("$") || BROWSE_IGNORED_DIRS.has(dirent.name)) continue;
+      const fullPath = path.join(currentPath, dirent.name);
+      const isDir =
+        dirent.isDirectory() ||
+        (dirent.isSymbolicLink() &&
+          Boolean(statSync(fullPath, { throwIfNoEntry: false })?.isDirectory()));
+      if (!isDir) continue;
+      entries.push({ name: dirent.name, path: fullPath });
+    }
+  } catch {
+    // Return empty entries when directory permissions deny listing.
+  }
+
+  entries.sort((a, b) => {
+    const aDot = a.name.startsWith(".");
+    const bDot = b.name.startsWith(".");
+    if (aDot !== bDot) return aDot ? 1 : -1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  });
+
+  return {
+    ok: true,
+    data: {
+      currentPath,
+      parentPath,
+      roots,
+      entries: entries.slice(0, MAX_BROWSE_ENTRIES),
+    },
+  };
 }

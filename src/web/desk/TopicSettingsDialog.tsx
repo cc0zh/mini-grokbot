@@ -1,7 +1,8 @@
-import { Archive, ArchiveRestore, X } from "lucide-react";
+import { Archive, ArchiveRestore, FolderOpen, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import type { DeskTopicView } from "../../contracts/index.js";
+import { type BrowseDirectoriesResult, FolderPickerModal } from "./FolderPickerModal.js";
 
 function parseStages(raw: string): string[] {
   return [
@@ -17,11 +18,13 @@ function parseStages(raw: string): string[] {
 function TopicSettingsForm({
   topic,
   onClose,
+  onBrowseDirectories,
   onSave,
   onOpenMemoryDrawer,
 }: {
   topic: DeskTopicView;
   onClose: () => void;
+  onBrowseDirectories?: (dirPath?: string) => Promise<BrowseDirectoriesResult>;
   onSave: (
     topicId: string,
     patch: {
@@ -36,6 +39,7 @@ function TopicSettingsForm({
   const [title, setTitle] = useState(topic.title);
   const [workspacePath, setWorkspacePath] = useState(topic.workspacePath ?? "");
   const [stagesText, setStagesText] = useState(topic.stages.join(", "));
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -92,7 +96,7 @@ function TopicSettingsForm({
         if (e.target === e.currentTarget) onClose();
       }}
       onKeyDown={(e) => {
-        if (e.key === "Escape") onClose();
+        if (e.key === "Escape" && !folderPickerOpen) onClose();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4"
     >
@@ -142,15 +146,28 @@ function TopicSettingsForm({
             >
               绑定本地文件夹路径
             </label>
-            <input
-              id="topic-settings-workspace"
-              data-testid="topic-settings-workspace-input"
-              type="text"
-              value={workspacePath}
-              onChange={(e) => setWorkspacePath(e.target.value)}
-              placeholder="例如：D:\\work\\interview"
-              className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 font-mono text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-            />
+            <div className="mt-1.5 flex items-center gap-1.5">
+              <input
+                id="topic-settings-workspace"
+                data-testid="topic-settings-workspace-input"
+                type="text"
+                value={workspacePath}
+                onChange={(e) => setWorkspacePath(e.target.value)}
+                placeholder="例如：D:\\work\\interview"
+                className="min-w-0 flex-1 rounded-xl border border-input bg-background px-3 py-2 font-mono text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+              />
+              {onBrowseDirectories ? (
+                <button
+                  type="button"
+                  data-testid="topic-settings-browse-btn"
+                  onClick={() => setFolderPickerOpen(true)}
+                  className="apple-press inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-input bg-secondary/70 px-3 py-2 text-caption font-medium text-foreground hover:bg-secondary"
+                >
+                  <FolderOpen size={14} />
+                  <span>浏览…</span>
+                </button>
+              ) : null}
+            </div>
           </div>
 
           <div>
@@ -158,7 +175,7 @@ function TopicSettingsForm({
               htmlFor="topic-settings-stages"
               className="block text-caption font-medium text-muted-foreground"
             >
-              阶段闭环列配置（逗号分隔）
+              阶段流程（留空由 AI 自动归纳）
             </label>
             <input
               id="topic-settings-stages"
@@ -166,7 +183,7 @@ function TopicSettingsForm({
               type="text"
               value={stagesText}
               onChange={(e) => setStagesText(e.target.value)}
-              placeholder="JD, 简历, 一面, 复盘, 终面, Offer"
+              placeholder="留空由 AI 自动归纳，或用逗号分隔自定义"
               className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
             />
           </div>
@@ -229,6 +246,15 @@ function TopicSettingsForm({
           </div>
         </div>
       </motion.form>
+      {onBrowseDirectories ? (
+        <FolderPickerModal
+          open={folderPickerOpen}
+          {...(workspacePath.trim() ? { initialPath: workspacePath.trim() } : {})}
+          browseDirectories={onBrowseDirectories}
+          onSelect={(picked) => setWorkspacePath(picked)}
+          onClose={() => setFolderPickerOpen(false)}
+        />
+      ) : null}
     </motion.div>
   );
 }
@@ -236,11 +262,13 @@ function TopicSettingsForm({
 export function TopicSettingsDialog({
   topic,
   onClose,
+  onBrowseDirectories,
   onSave,
   onOpenMemoryDrawer,
 }: {
   topic: DeskTopicView | null;
   onClose: () => void;
+  onBrowseDirectories?: (dirPath?: string) => Promise<BrowseDirectoriesResult>;
   onSave: (
     topicId: string,
     patch: {
@@ -259,6 +287,7 @@ export function TopicSettingsDialog({
           key={topic.id}
           topic={topic}
           onClose={onClose}
+          {...(onBrowseDirectories ? { onBrowseDirectories } : {})}
           onSave={onSave}
           {...(onOpenMemoryDrawer ? { onOpenMemoryDrawer } : {})}
         />

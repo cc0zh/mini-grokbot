@@ -155,6 +155,18 @@ export const deskWorkspaceOpenResponseSchema = z.strictObject({
   path: nonblankText,
 });
 
+export const deskDirectoryEntrySchema = z.strictObject({
+  name: nonblankText,
+  path: nonblankText,
+});
+
+export const deskBrowseDirectoriesResponseSchema = z.strictObject({
+  currentPath: nonblankText,
+  parentPath: nonblankText.nullable(),
+  roots: z.array(z.strictObject({ label: nonblankText, path: nonblankText })),
+  entries: z.array(deskDirectoryEntrySchema),
+});
+
 export const deskListCheckpointsResponseSchema = z.strictObject({
   checkpoints: z.array(checkpointSchema),
 });

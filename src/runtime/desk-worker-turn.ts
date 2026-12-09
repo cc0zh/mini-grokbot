@@ -162,7 +162,7 @@ export async function executeWorkerTurn({
   const stagesHint =
     input.topic.stages.length > 0
       ? `本项目阶段列：[${input.topic.stages.join(" / ")}]。调用 update_task_progress 更新 stage 时必须严格使用上述阶段名之一，严禁写入状态说明或长句。`
-      : "调用 update_task_progress 更新 stage 时只传简短阶段名，严禁写入状态说明或长句。";
+      : "本项目未预设阶段列：推进任务时请用 2~6 字简短阶段名（如 调研/方案/实现/验收）调用 update_task_progress 更新 stage，严禁写入状态说明或长句。";
   const systemPrompt = [
     `你是主题「${input.topic.title}」（topicId=${input.topic.id}）的独立 Worker（${input.worker.name}）。`,
     "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，或目录未绑定/缺失导致当前任务受阻无法完成，请调用 escalate_to_secretary 上浮给全局秘书协调并结束本回合。",
