@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import {
   type ContextSegmentId,
   type DeskContextTelemetry,
-  utf8ByteLength,
+  estimateTextTokens,
 } from "../../contracts/index.js";
 
 const SEGMENT_COLORS: Record<ContextSegmentId, string> = {
@@ -17,17 +17,11 @@ const SEGMENT_COLORS: Record<ContextSegmentId, string> = {
   subagents: "#6366f1",
 };
 
-function estimateDraftTokens(draft: string): number {
+function estimateDraftTokens(draft: string, isDispatcherView: boolean): number {
   const trimmed = draft.trim();
   if (!trimmed) return 0;
-  const wrapped = `<request>${draft}</request>`;
-  let latin = 0;
-  let other = 0;
-  for (const ch of wrapped) {
-    if (ch <= "\x7f" || /\p{Script=Latin}/u.test(ch)) latin += 1;
-    else other += 1;
-  }
-  return Math.min(Math.ceil(latin / 3.3 + other * 1.25), utf8ByteLength(wrapped));
+  const wrapped = isDispatcherView ? `<request>${draft}</request>` : `<task>${draft}</task>`;
+  return estimateTextTokens(wrapped);
 }
 
 function formatTokens(tokens: number): string {
@@ -54,6 +48,7 @@ export function ContextWindowPopover({
   hasCommittedMessages,
   onSelectThread,
   onHandoffSession,
+  onOpenChange,
 }: {
   telemetry: DeskContextTelemetry | null | undefined;
   draft: string;
@@ -61,13 +56,14 @@ export function ContextWindowPopover({
   hasCommittedMessages: boolean;
   onSelectThread: (threadId: string) => void;
   onHandoffSession?: () => void;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [expandedSegments, setExpandedSegments] = useState<Record<string, boolean>>({});
 
   const live = useMemo(() => {
     if (!telemetry) return null;
-    const draftTokens = estimateDraftTokens(draft);
+    const draftTokens = estimateDraftTokens(draft, isDispatcherView);
     const draftChars = [...draft.trim()].length;
     const segments = telemetry.segments.map((seg) => {
       if (seg.id !== "messages" || draftTokens === 0) return seg;
@@ -102,7 +98,7 @@ export function ContextWindowPopover({
       segments,
       peerSessions,
     };
-  }, [telemetry, draft]);
+  }, [telemetry, draft, isDispatcherView]);
 
   if (!live) return null;
 
@@ -117,7 +113,13 @@ export function ContextWindowPopover({
   };
 
   return (
-    <Popover.Root open={open} onOpenChange={setOpen}>
+    <Popover.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        setOpen(nextOpen);
+        onOpenChange?.(nextOpen);
+      }}
+    >
       <Popover.Trigger
         type="button"
         data-testid="context-gauge-trigger"

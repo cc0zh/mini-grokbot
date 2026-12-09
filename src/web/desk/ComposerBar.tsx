@@ -26,6 +26,7 @@ export function ComposerBar({
   hasCommittedMessages = false,
   onSelectThread,
   onHandoffSession,
+  onTelemetryOpenChange,
   onSend,
 }: {
   isSecretaryView: boolean;
@@ -45,6 +46,7 @@ export function ComposerBar({
   hasCommittedMessages?: boolean;
   onSelectThread?: (threadId: string) => void;
   onHandoffSession?: () => void;
+  onTelemetryOpenChange?: (open: boolean) => void;
   onSend: () => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -211,6 +213,7 @@ export function ComposerBar({
                 hasCommittedMessages={hasCommittedMessages}
                 onSelectThread={(threadId) => onSelectThread?.(threadId)}
                 {...(onHandoffSession ? { onHandoffSession } : {})}
+                {...(onTelemetryOpenChange ? { onOpenChange: onTelemetryOpenChange } : {})}
               />
             </div>
           </div>

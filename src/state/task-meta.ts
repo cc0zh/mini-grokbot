@@ -187,6 +187,7 @@ export function updateTaskMeta(
     checkpointId?: string | null;
     markDone?: boolean;
     addRewoundGroup?: TaskRewoundMessageGroup;
+    restoreMessageIds?: readonly string[];
   },
 ): TaskMeta | null {
   const existing = getTaskMeta(db, taskId);
@@ -269,9 +270,21 @@ export function updateTaskMeta(
     }
   }
 
-  const nextRewoundGroups = patch.addRewoundGroup
-    ? [...existing.rewoundMessageGroups, patch.addRewoundGroup]
+  const restoreSet =
+    patch.restoreMessageIds && patch.restoreMessageIds.length > 0
+      ? new Set(patch.restoreMessageIds)
+      : null;
+  const baseRewoundGroups = restoreSet
+    ? existing.rewoundMessageGroups
+        .map((g) => ({
+          ...g,
+          excludedMessageIds: g.excludedMessageIds.filter((id) => !restoreSet.has(id)),
+        }))
+        .filter((g) => g.excludedMessageIds.length > 0)
     : existing.rewoundMessageGroups;
+  const nextRewoundGroups = patch.addRewoundGroup
+    ? [...baseRewoundGroups, patch.addRewoundGroup]
+    : baseRewoundGroups;
 
   const updated = taskMetaSchema.parse({
     ...existing,
@@ -408,27 +421,18 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     }
   }
 
-  const workerRows = isGlobal
-    ? stmt(
-        db,
-        "SELECT * FROM threads WHERE session_kind = 'worker' ORDER BY created_at DESC, rowid DESC",
-      )
-        .all()
-        .filter((r) => topicById.has(String(r.topic_id)))
-    : stmt(
-        db,
-        "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
-      ).all(topicId);
+  const queryRows = (allSql: string, scopedSql: string) =>
+    isGlobal ? stmt(db, allSql).all() : stmt(db, scopedSql).all(topicId);
 
-  const openAttentionRows = isGlobal
-    ? stmt(
-        db,
-        "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
-      ).all()
-    : stmt(
-        db,
-        "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
-      ).all(topicId);
+  const workerRows = queryRows(
+    "SELECT * FROM threads WHERE session_kind = 'worker' ORDER BY created_at DESC, rowid DESC",
+    "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
+  ).filter((r) => topicById.has(String(r.topic_id)));
+
+  const openAttentionRows = queryRows(
+    "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
+    "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
+  );
 
   const openBlockingTaskIds = new Set<string>();
   const openReviewByTaskId = new Map<string, string>();
@@ -441,29 +445,27 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     }
   }
 
-  const resolvedReviewRows = isGlobal
-    ? stmt(
-        db,
-        "SELECT worker_session_id, status FROM attention_items WHERE type = 'READY_FOR_REVIEW' AND status != 'open' AND worker_session_id IS NOT NULL ORDER BY updated_at DESC",
-      ).all()
-    : stmt(
-        db,
-        "SELECT worker_session_id, status FROM attention_items WHERE topic_id = ? AND type = 'READY_FOR_REVIEW' AND status != 'open' AND worker_session_id IS NOT NULL ORDER BY updated_at DESC",
-      ).all(topicId);
+  const resolvedReviewRows = queryRows(
+    "SELECT worker_session_id, status FROM attention_items WHERE type = 'READY_FOR_REVIEW' AND status != 'open' AND worker_session_id IS NOT NULL ORDER BY updated_at DESC",
+    "SELECT worker_session_id, status FROM attention_items WHERE topic_id = ? AND type = 'READY_FOR_REVIEW' AND status != 'open' AND worker_session_id IS NOT NULL ORDER BY updated_at DESC",
+  );
   const lastClosedReviewByTaskId = new Map<string, string>();
   for (const r of resolvedReviewRows) {
     const wid = String(r.worker_session_id);
     if (!lastClosedReviewByTaskId.has(wid)) lastClosedReviewByTaskId.set(wid, String(r.status));
   }
 
-  const allCheckpoints = (
-    isGlobal
-      ? stmt(db, "SELECT * FROM checkpoints ORDER BY created_at ASC, rowid ASC").all()
-      : stmt(
-          db,
-          "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
-        ).all(topicId)
-  ).map(checkpointFromRow);
+  const checkpointsByTaskId = new Map<string, Checkpoint[]>();
+  for (const row of queryRows(
+    "SELECT * FROM checkpoints ORDER BY created_at ASC, rowid ASC",
+    "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
+  )) {
+    const cp = checkpointFromRow(row);
+    if (!cp.taskId || !topicById.has(cp.topicId)) continue;
+    const list = checkpointsByTaskId.get(cp.taskId);
+    if (list) list.push(cp);
+    else checkpointsByTaskId.set(cp.taskId, [cp]);
+  }
 
   const stageCounts: Record<string, number> = {};
   for (const s of combinedStages) stageCounts[s] = 0;
@@ -487,7 +489,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     const receipt = w.last_receipt_json
       ? workerReceiptSchema.parse(JSON.parse(String(w.last_receipt_json)))
       : null;
-    const taskCheckpoints = allCheckpoints.filter((cp) => cp.taskId === taskId);
+    const taskCheckpoints = checkpointsByTaskId.get(taskId) ?? [];
     const rawStage = meta?.stage ?? wTopic.stages[0] ?? null;
     const currentStage =
       rawStage && (wTopic.stages.length === 0 || wTopic.stages.includes(rawStage))

@@ -2,8 +2,25 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, ProviderId, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { MemoryItem, MemorySummaryItem, Message } from "../contracts/index.js";
 import type { DeskQueuedUpdate, DeskSituationSnapshot } from "../orchestration/desk-coordinator.js";
+import {
+  buildSituationXml,
+  escapeXmlAttr,
+  formatHardRulesXml,
+  formatHistoryMessageLine,
+  formatMemoryIndexXml,
+  formatRecentCheckpointsXml,
+  wrapUntrustedContent,
+} from "./desk-prompt-parts.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
+
+export {
+  buildSituationXml,
+  escapeXmlAttr,
+  formatHardRulesXml,
+  formatMemoryIndexXml,
+  wrapUntrustedContent,
+};
 
 const OUTPUT_RESERVE_TOKENS = 4_096;
 const PROMPT_SAFETY_MARGIN_TOKENS = 128;
@@ -144,12 +161,6 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 ## 5. 防噪原则
 - 非里程碑动态不刷屏、不重复播报；每轮对外汇报控制在 2–3 句清晰人话。`;
 
-export const escapeXmlAttr = (value: string): string =>
-  escapePromptData(value).replaceAll('"', "&quot;");
-
-export const wrapUntrustedContent = (source: string, content: string): string =>
-  `<untrusted-content source="${escapeXmlAttr(source)}">${escapePromptData(content)}</untrusted-content>`;
-
 export function extractBrief(prompt: string, maxChars = 30): string {
   const firstMeaningful =
     prompt
@@ -172,37 +183,6 @@ export function extractBrief(prompt: string, maxChars = 30): string {
   return chars.length <= maxChars
     ? clause
     : `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
-}
-
-export function formatHardRulesXml(
-  hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] } | undefined,
-  options: { includeDetail: boolean },
-): string {
-  if (!hardRules) return "";
-  const rules = [...hardRules.global, ...hardRules.topic].sort((a, b) =>
-    a.scope === b.scope ? a.id.localeCompare(b.id) : a.scope.localeCompare(b.scope),
-  );
-  if (rules.length === 0) return "";
-  const lines = rules.map((rule) => {
-    const summaryText = rule.summary.trim();
-    const detailText = rule.detail.trim();
-    const body =
-      options.includeDetail && detailText && detailText !== summaryText
-        ? `${summaryText} | ${detailText}`
-        : summaryText;
-    const topicAttr = rule.topicId ? ` topicId="${escapeXmlAttr(rule.topicId)}"` : "";
-    return `  <rule id="${escapeXmlAttr(rule.id)}" scope="${escapeXmlAttr(rule.scope)}"${topicAttr} source="owner">${escapePromptData(body)}</rule>`;
-  });
-  return `<hard-rules priority="must-follow">\n${lines.join("\n")}\n</hard-rules>`;
-}
-
-export function formatMemoryIndexXml(memoryIndex?: readonly MemorySummaryItem[]): string {
-  if (!memoryIndex || memoryIndex.length === 0) return "";
-  const lines = memoryIndex.map((item) => {
-    const cpAttr = item.checkpointId ? ` checkpointId="${escapeXmlAttr(item.checkpointId)}"` : "";
-    return `  <item id="${escapeXmlAttr(item.id)}" scope="${escapeXmlAttr(item.scope)}" kind="${escapeXmlAttr(item.kind)}" source="${escapeXmlAttr(item.source)}"${cpAttr}>${escapePromptData(item.summary)}</item>`;
-  });
-  return `<memory-index hint="use memory_read(id) for full detail">\n${lines.join("\n")}\n</memory-index>`;
 }
 
 export function formatDeskDispatchEnvelope(info: {
@@ -288,18 +268,7 @@ export function trimThreadHistory(input: {
 } {
   const chunkSize = Math.max(1, input.chunkSize ?? HISTORY_CHUNK_SIZE);
   const totalMessages = input.messages.length;
-  const formatted = input.messages.map((msg) => {
-    const trimmed = msg.text.trim();
-    if (
-      msg.author === "user" &&
-      trimmed.startsWith("<desk-updates") &&
-      trimmed.endsWith("</desk-updates>")
-    ) {
-      return `<message role="system-updates">\n${trimmed}\n</message>`;
-    }
-    const role = msg.author === "user" ? input.roleLabels.user : input.roleLabels.bot;
-    return `<message role="${escapeXmlAttr(role)}">${escapePromptData(msg.text)}</message>`;
-  });
+  const formatted = input.messages.map((msg) => formatHistoryMessageLine(msg, input.roleLabels));
   const tokenCosts = formatted.map((line) => estimateTextTokens(`${line}\n`));
 
   let startIdx = 0;
@@ -337,62 +306,6 @@ export function trimThreadHistory(input: {
     historyIncluded: totalMessages - omitted,
     historyOmitted: omitted,
     hasUntrustedWrapper: joined.includes("<untrusted-content"),
-  };
-}
-
-/**
- * Multi-project invariant: NEVER hide any active topic from Secretary.
- * When topics > 16, include full worker detail for active/attention topics AND a compact
- * <topic-index> covering ALL remaining topics so Secretary never blind-dispatches.
- */
-export function buildSituationXml(situation: DeskSituationSnapshot): {
-  xml: string;
-  hasUntrusted: boolean;
-} {
-  let hasUntrusted = false;
-  const detailedTopics =
-    situation.topics.length <= 16
-      ? situation.topics
-      : situation.topics
-          .filter(
-            (t) =>
-              t.openAttentionCount > 0 ||
-              t.workers.some((w) => w.state === "running" || w.state === "waiting_user"),
-          )
-          .slice(0, 12);
-  const detailedIds = new Set(detailedTopics.map((t) => t.topicId));
-  const remainingTopics = situation.topics.filter((t) => !detailedIds.has(t.topicId));
-
-  const topicBlocks = detailedTopics.map((topic) => {
-    const workerLines = topic.workers.map((w) => {
-      const receiptXml = w.latestReceiptOneLiner
-        ? wrapUntrustedContent("worker_receipt", w.latestReceiptOneLiner)
-        : "";
-      if (receiptXml) hasUntrusted = true;
-      return `      <worker id="${escapeXmlAttr(w.workerSessionId)}" name="${escapeXmlAttr(w.name)}" state="${escapeXmlAttr(w.state)}">${receiptXml}</worker>`;
-    });
-    return [
-      `    <topic id="${escapeXmlAttr(topic.topicId)}" title="${escapeXmlAttr(topic.title)}" openAttentionCount="${topic.openAttentionCount}">`,
-      ...workerLines,
-      "    </topic>",
-    ].join("\n");
-  });
-
-  const indexLines = remainingTopics.map(
-    (t) =>
-      `    <topic-ref id="${escapeXmlAttr(t.topicId)}" title="${escapeXmlAttr(t.title)}" workers="${t.workers.length}" />`,
-  );
-  const indexBlock =
-    indexLines.length > 0 ? ["  <topic-index>", ...indexLines, "  </topic-index>"] : [];
-
-  return {
-    xml: [
-      `<desk-situation openAttentionCount="${situation.openAttentionCount}" totalTopics="${situation.topics.length}">`,
-      ...topicBlocks,
-      ...indexBlock,
-      "</desk-situation>",
-    ].join("\n"),
-    hasUntrusted,
   };
 }
 
@@ -543,12 +456,7 @@ export function buildWorkerUserPrompt(input: {
 } {
   const hardRulesXml = formatHardRulesXml(input.hardRules, { includeDetail: true });
   const memoryIndexXml = formatMemoryIndexXml(input.memoryIndex);
-  const cpLines = (input.recentCheckpoints ?? []).map(
-    (cp) =>
-      `  <checkpoint id="${escapeXmlAttr(cp.id)}" stage="${escapeXmlAttr(cp.stage ?? "")}" kind="${escapeXmlAttr(cp.kind)}">${escapePromptData(cp.intentSummary)}${cp.files.length > 0 ? ` [${escapePromptData(cp.files.join(", "))}]` : ""}</checkpoint>`,
-  );
-  const checkpointsXml =
-    cpLines.length > 0 ? `<recent-checkpoints>\n${cpLines.join("\n")}\n</recent-checkpoints>` : "";
+  const checkpointsXml = formatRecentCheckpointsXml(input.recentCheckpoints);
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
   const promptMessage = [memoryIndexXml, checkpointsXml, taskSection].filter(Boolean).join("\n");
   const baseEnvelope = [

@@ -23,6 +23,7 @@ import { openDatabase } from "../state/db.js";
 import {
   browseLocalDirectories,
   isBoundWorkspaceDir,
+  isSafeWorkspaceRootPath,
   listWorkspaceTree,
   previewWorkspaceFile,
   readWorkspaceRawFile,
@@ -181,7 +182,11 @@ export function createService({
   // 3. POST /api/v1/desk/topics
   app.post(ep.createTopic.path, async (c) => {
     const body = ep.createTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripJson(body.data)) {
+    if (
+      !body.success ||
+      !canRoundTripJson(body.data) ||
+      (body.data.workspacePath?.trim() && !isSafeWorkspaceRootPath(body.data.workspacePath))
+    ) {
       return c.json(ep.createTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     return c.json(ep.createTopic.json[201].parse(desk.createTopic(body.data)), 201);
@@ -194,7 +199,13 @@ export function createService({
       return c.json(ep.updateTopic.json[404].parse({ error: { code: "topic_not_found" } }), 404);
     }
     const body = ep.updateTopic.request.body.safeParse(await c.req.json().catch(() => undefined));
-    if (!body.success || !canRoundTripJson(body.data)) {
+    if (
+      !body.success ||
+      !canRoundTripJson(body.data) ||
+      (typeof body.data.workspacePath === "string" &&
+        body.data.workspacePath.trim() &&
+        !isSafeWorkspaceRootPath(body.data.workspacePath))
+    ) {
       return c.json(ep.updateTopic.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
     const res = desk.updateTopic(params.data.topicId, body.data);
@@ -318,12 +329,14 @@ export function createService({
       return c.json(ep.deskSession.json[404].parse({ error: { code: "thread_not_found" } }), 404);
     }
     const preferredTopicId = c.req.query("topicId")?.trim() || undefined;
+    const includePeers = c.req.query("peers") !== "0";
     const collected = collectSessionContextData(
       db,
       desk.store,
       env,
       params.data.threadId,
       preferredTopicId,
+      { includePeers },
     );
     const contextTelemetry = collected
       ? buildContextWindowTelemetry({ collected, env, capabilityRegistry })
@@ -440,7 +453,7 @@ export function createService({
       return c.json(ep.deskAction.json[200].parse({ opened: true, path: safe.relPath }), 200);
     }
     if (act.action === "browse_directories") {
-      const res = browseLocalDirectories(act.path);
+      const res = browseLocalDirectories(act.path, env);
       if (!res.ok) {
         return c.json(ep.deskAction.json[404].parse({ error: { code: res.code } }), 404);
       }

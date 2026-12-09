@@ -24,6 +24,16 @@ export const MAX_BOT_ROLE_SUMMARY = 120;
 export const MAX_BOT_MEMORY_BYTES = 4096;
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
+/** Heuristic inspired by rakazo's weighted text estimate; not a provider tokenizer. */
+export function estimateTextTokens(text: string): number {
+  let latin = 0;
+  let other = 0;
+  for (const character of text) {
+    if (character <= "\x7f" || /\p{Script=Latin}/u.test(character)) latin++;
+    else other++;
+  }
+  return Math.min(Math.ceil(latin / 3.3 + other * 1.25), utf8ByteLength(text));
+}
 export const botToolIdSchema = z.enum(["memory_upsert"]);
 export const DEFAULT_BOT_TOOLS = ["memory_upsert"] as const;
 export const sessionKindSchema = z.enum(["secretary", "standalone", "worker"]);

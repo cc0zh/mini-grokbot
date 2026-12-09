@@ -40,6 +40,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   activeThreadRef.current = activeThreadId;
   const selectedTopicIdRef = useRef(selectedTopicId);
   selectedTopicIdRef.current = selectedTopicId;
+  const telemetryPopoverOpenRef = useRef(false);
 
   const refreshDeskTimerRef = useRef<number | null>(null);
   const refreshSessionTimerRef = useRef<number | null>(null);
@@ -77,11 +78,15 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       }
       const run = (async () => {
         const topicQuery = selectedTopicIdRef.current || undefined;
+        const sessionOpts = {
+          ...(topicQuery ? { topicId: topicQuery } : {}),
+          includePeers: telemetryPopoverOpenRef.current,
+        };
         const [nextDesk, nextSession, nextMemory] = await Promise.all([
           api.getDeskSnapshot(),
           api
-            .getSessionSnapshot(threadId, topicQuery)
-            .catch(() => api.getSessionSnapshot("secretary", topicQuery)),
+            .getSessionSnapshot(threadId, sessionOpts)
+            .catch(() => api.getSessionSnapshot("secretary", sessionOpts)),
           api.listMemory({
             status: "all",
             ...(memorySearchRef.current.trim() ? { q: memorySearchRef.current.trim() } : {}),
@@ -131,7 +136,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         refreshSessionTimerRef.current = null;
         const currentThreadId = activeThreadRef.current;
         void api
-          .getSessionSnapshot(currentThreadId, selectedTopicIdRef.current || undefined)
+          .getSessionSnapshot(currentThreadId, {
+            ...(selectedTopicIdRef.current ? { topicId: selectedTopicIdRef.current } : {}),
+            includePeers: telemetryPopoverOpenRef.current,
+          })
           .then((nextSession) => {
             if (activeThreadRef.current === currentThreadId) {
               setSession(nextSession);
@@ -278,13 +286,33 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       setActiveThreadId(threadId);
       setBannerError("");
       setBlockedHint("");
-      const nextSession = await api.getSessionSnapshot(
-        threadId,
-        selectedTopicIdRef.current || undefined,
-      );
+      const nextSession = await api.getSessionSnapshot(threadId, {
+        ...(selectedTopicIdRef.current ? { topicId: selectedTopicIdRef.current } : {}),
+        includePeers: telemetryPopoverOpenRef.current,
+      });
       if (activeThreadRef.current === threadId) {
         setSession(nextSession);
       }
+    },
+    [api],
+  );
+
+  const setTelemetryPopoverOpen = useCallback(
+    (open: boolean) => {
+      telemetryPopoverOpenRef.current = open;
+      if (!open) return;
+      const currentThreadId = activeThreadRef.current;
+      void api
+        .getSessionSnapshot(currentThreadId, {
+          ...(selectedTopicIdRef.current ? { topicId: selectedTopicIdRef.current } : {}),
+          includePeers: true,
+        })
+        .then((nextSession) => {
+          if (activeThreadRef.current === currentThreadId) {
+            setSession(nextSession);
+          }
+        })
+        .catch(() => {});
     },
     [api],
   );
@@ -585,6 +613,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       setDecisionNotes((prev) => ({ ...prev, [attentionId]: note }));
     }, []),
     selectThread,
+    setTelemetryPopoverOpen,
     jumpToMessage,
     sendMessage,
     resolveAttention,

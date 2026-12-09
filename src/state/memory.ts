@@ -464,6 +464,29 @@ export function deleteOwnerMemoryItem(
   return { ok: true, item: existing, restoredIds };
 }
 
+export function revertAgentMemoryItem(
+  db: DatabaseSync,
+  memoryId: string,
+): { ok: true; item: MemoryItem; restoredIds: string[] } | { ok: false; code: "memory_not_found" } {
+  const existing = getMemoryItemById(db, memoryId);
+  if (!existing) return { ok: false, code: "memory_not_found" };
+  const ts = nowIso();
+  const restoredIds = stmt(db, "SELECT id FROM memory_items WHERE superseded_by = ?")
+    .all(memoryId)
+    .map((r) => String(r.id));
+  stmt(
+    db,
+    "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE superseded_by = ?",
+  ).run(ts, memoryId);
+  stmt(db, "UPDATE memory_items SET status = 'superseded', updated_at = ? WHERE id = ?").run(
+    ts,
+    memoryId,
+  );
+  const updated = getMemoryItemById(db, memoryId) ?? existing;
+  syncMemoryFtsRow(db, updated.id, updated.summary, updated.detail);
+  return { ok: true, item: updated, restoredIds };
+}
+
 export function listActiveRulesForPrompt(db: DatabaseSync, topicId?: string | null) {
   const globalRules = stmt(
     db,

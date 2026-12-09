@@ -169,6 +169,7 @@ export function collectSessionContextData(
   env: NodeJS.ProcessEnv,
   threadId: string,
   preferredTopicId?: string,
+  options?: { includePeers?: boolean },
 ): CollectedSessionContextData | null {
   return store.transaction(() => {
     const allTopics = store.listTopics();
@@ -201,7 +202,6 @@ export function collectSessionContextData(
     };
 
     const secretarySession = store.ensureSecretarySession();
-    const standaloneRows = listStandaloneSessionRows(db);
     let current: RawSessionContextData | null = null;
     let focusTopicId: string | null = preferredTopicId || null;
 
@@ -240,6 +240,12 @@ export function collectSessionContextData(
         current = buildWorkerData(db, store, worker, topic);
       }
     }
+
+    if (options?.includePeers === false) {
+      return { current, peers: [] };
+    }
+
+    const standaloneRows = listStandaloneSessionRows(db);
 
     const peers: RawSessionContextData[] = [];
     const seenIds = new Set<string>();

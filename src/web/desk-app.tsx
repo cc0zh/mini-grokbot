@@ -409,6 +409,7 @@ export function CommandDeskApp({
                   onHandoffSession={() => {
                     void store.handoffSession(store.activeThreadId, "手动滚动交接");
                   }}
+                  onTelemetryOpenChange={store.setTelemetryPopoverOpen}
                   onSend={() => void handleSend()}
                 />
               </>

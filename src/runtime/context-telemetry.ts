@@ -6,8 +6,6 @@ import {
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
   type MemoryItem,
-  type Message,
-  SECRETARY_CONTROL_TOOL_IDS,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   type ToolId,
@@ -19,19 +17,21 @@ import type {
   RawSessionContextData,
   RawWorkerContextData,
 } from "../orchestration/context-snapshot.js";
+import { SECRETARY_SYSTEM_PROMPT, trimThreadHistory } from "./desk-context.js";
 import {
   buildSituationXml,
-  escapeXmlAttr,
+  buildWorkerSystemPromptText,
   formatHardRulesXml,
+  formatHistoryMessageLine,
   formatMemoryIndexXml,
-  SECRETARY_SYSTEM_PROMPT,
-  trimThreadHistory,
-} from "./desk-context.js";
+  formatRecentCheckpointsXml,
+  isDeskUpdateMessage,
+} from "./desk-prompt-parts.js";
+import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { estimateTextTokens } from "./token-estimate.js";
 import { getToolSchemaMeta } from "./tools.js";
 
-const DEFAULT_CONTEXT_WINDOW = 273_000;
 const OUTPUT_RESERVE_TOKENS = 4_096;
 const PROMPT_SAFETY_MARGIN_TOKENS = 128;
 
@@ -57,48 +57,6 @@ function resolveContextWindow(env: NodeJS.ProcessEnv): number {
     }
   }
   return DEFAULT_CONTEXT_WINDOW;
-}
-
-function buildWorkerSystemPromptText(data: RawWorkerContextData): string {
-  const stagesHint =
-    data.topic.stages.length > 0
-      ? `本项目阶段列：[${data.topic.stages.join(" / ")}]。调用 update_task_progress 更新 stage 时必须严格使用上述阶段名之一，严禁写入状态说明或长句。`
-      : "本项目未预设阶段列：推进任务时请用 2~6 字简短阶段名（如 调研/方案/实现/验收）调用 update_task_progress 更新 stage，严禁写入状态说明或长句。";
-  return [
-    `你是主题「${data.topic.title}」（topicId=${data.topic.id}）的独立 Worker（${data.worker.name}）。`,
-    "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，或目录未绑定/缺失导致当前任务受阻无法完成，请调用 escalate_to_secretary 上浮给全局秘书协调并结束本回合。",
-    stagesHint,
-    data.isHumanTakeover
-      ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
-      : [
-          "这是秘书派发的后台任务，执行纪律：",
-          "1) 全局与本主题硬规矩已在 <hard-rules> 中置顶注入，必须严格遵守；本主题经验摘要索引在 <memory-index> 中，需要细节时按需调用 memory_read(id) 读取，或用 memory_search 检索（仅限 global 与当前主题）。",
-          "2) 若在任务中验证了可跨任务复用的关键经验或推翻旧结论，可调用 memory_upsert(summary, detail, supersedesId?) 沉淀（仅限当前主题，严禁修改主人硬规矩）；若需联网查证，可并发调用 web_search/web_fetch，并在完成调研后输出简明结构化结论；若联网不可用则基于已知记忆与专业知识给出可执行结论。",
-          "3) 若遇明显歧义或互斥方案需要用户拍板，调用 request_user_decision(question, options, summary) 上报卡点并结束本回合等待用户决定。",
-        ].join("\n"),
-  ].join("\n");
-}
-
-function formatMessageXmlLine(msg: Message, roleLabels: { user: string; bot: string }): string {
-  const trimmed = msg.text.trim();
-  if (
-    msg.author === "user" &&
-    trimmed.startsWith("<desk-updates") &&
-    trimmed.endsWith("</desk-updates>")
-  ) {
-    return `<message role="system-updates">\n${trimmed}\n</message>`;
-  }
-  const role = msg.author === "user" ? roleLabels.user : roleLabels.bot;
-  return `<message role="${escapeXmlAttr(role)}">${escapePromptData(msg.text)}</message>`;
-}
-
-function isDeskUpdateMessage(msg: Message): boolean {
-  const trimmed = msg.text.trim();
-  return (
-    msg.author === "user" &&
-    trimmed.startsWith("<desk-updates") &&
-    trimmed.endsWith("</desk-updates>")
-  );
 }
 
 function buildRuleDetails(
@@ -178,27 +136,37 @@ function buildToolBreakdown(
   };
 }
 
+function computeBudgetTokens(
+  contextWindow: number,
+  systemPrompt: string,
+  toolPayloads: Array<{ name: string; description: string; parameters: unknown }>,
+  baseEnvelope: string,
+): number {
+  const baseOverhead = estimateTextTokens(
+    JSON.stringify([
+      { role: "system", content: systemPrompt, tools: toolPayloads },
+      { role: "user", content: baseEnvelope },
+    ]),
+  );
+  return Math.max(
+    0,
+    contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - PROMPT_SAFETY_MARGIN_TOKENS,
+  );
+}
+
 function computeDispatcherMetrics(
   data: RawDispatcherContextData,
   contextWindow: number,
   registry: TopicCapabilityRegistry,
-): {
-  roleLabel: string;
-  usedTokens: number;
-  cachedPrefixTokens: number;
-  newInputTokens: number;
-  historyIncluded: number;
-  historyOmitted: number;
-  rollThresholdTokens: number;
-  segments: ContextSegment[];
-} {
+) {
   const systemPrompt = SECRETARY_SYSTEM_PROMPT;
   const toolBreakdown = buildToolBreakdown(SECRETARY_TOOL_IDS, false, registry);
   const hardRulesXml = formatHardRulesXml(data.hardRules, { includeDetail: false });
   const handoffXml = data.handoffSummary?.trim()
     ? `<handoff-summary>\n${escapePromptData(data.handoffSummary.trim())}\n</handoff-summary>`
     : "";
-  const situationXml = buildSituationXml(data.situation).xml;
+  const situationRendered = buildSituationXml(data.situation);
+  const situationXml = situationRendered.xml;
 
   const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
   const baseEnvelope = [
@@ -209,27 +177,14 @@ function computeDispatcherMetrics(
     .filter(Boolean)
     .join("\n");
 
-  const baseOverhead = estimateTextTokens(
-    JSON.stringify([
-      {
-        role: "system",
-        content: systemPrompt,
-        tools: toolBreakdown.toolPayloads,
-      },
-      { role: "user", content: baseEnvelope },
-    ]),
-  );
-
-  const budgetTokens = Math.max(
-    0,
-    contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - PROMPT_SAFETY_MARGIN_TOKENS,
+  const budgetTokens = computeBudgetTokens(
+    contextWindow,
+    systemPrompt,
+    toolBreakdown.toolPayloads,
+    baseEnvelope,
   );
   const roleLabels = { user: "user", bot: "secretary" };
-  const trimmed = trimThreadHistory({
-    messages: data.history,
-    roleLabels,
-    budgetTokens,
-  });
+  const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
 
   let userMsgTokens = 0;
   let userMsgCount = 0;
@@ -240,7 +195,7 @@ function computeDispatcherMetrics(
   let lastLineTokens = 0;
 
   for (const msg of trimmed.retainedMessages) {
-    const lineTokens = estimateTextTokens(`${formatMessageXmlLine(msg, roleLabels)}\n`);
+    const lineTokens = estimateTextTokens(`${formatHistoryMessageLine(msg, roleLabels)}\n`);
     lastLineTokens = lineTokens;
     if (isDeskUpdateMessage(msg)) {
       updateMsgTokens += lineTokens;
@@ -307,12 +262,21 @@ function computeDispatcherMetrics(
   const rulesTokens = hardRulesXml ? estimateTextTokens(hardRulesXml) : 0;
   const subagentsTokens = estimateTextTokens(situationXml);
 
-  const subagentDetails: ContextSegmentDetail[] = data.situation.topics.slice(0, 8).map((t) => ({
+  const renderedTopics = situationRendered.topicBreakdown.map((t) => ({
     id: t.topicId,
     label: t.title,
-    meta: `${t.workers.length} 个任务`,
-    tokens: estimateTextTokens(`<topic id="${t.topicId}" title="${t.title}" />`),
+    meta: `${t.workerCount} 个任务`,
+    tokens: estimateTextTokens(t.xml),
   }));
+  const subagentDetails: ContextSegmentDetail[] = renderedTopics.slice(0, 8);
+  if (renderedTopics.length > 8) {
+    const rest = renderedTopics.slice(8);
+    subagentDetails.push({
+      id: "other_topics",
+      label: `其余 ${rest.length} 个项目`,
+      tokens: rest.reduce((sum, item) => sum + item.tokens, 0),
+    });
+  }
 
   const segments: ContextSegment[] = [
     { id: "messages", label: "消息", tokens: messagesTokens, details: messageDetails },
@@ -358,7 +322,9 @@ function computeDispatcherMetrics(
   const usedTokens = segments.reduce((sum, seg) => sum + seg.tokens, 0);
   const trailingUserTokens =
     data.hasActiveRun && trimmed.retainedMessages.at(-1)?.author === "user" ? lastLineTokens : 0;
-  const newInputTokens = Math.min(usedTokens, subagentsTokens + trailingUserTokens);
+  // Prefix is only cached once at least one assistant turn has populated the provider KV cache.
+  const newInputTokens =
+    botMsgCount === 0 ? usedTokens : Math.min(usedTokens, subagentsTokens + trailingUserTokens);
   const cachedPrefixTokens = usedTokens - newInputTokens;
 
   return {
@@ -377,28 +343,20 @@ function computeWorkerMetrics(
   data: RawWorkerContextData,
   contextWindow: number,
   registry: TopicCapabilityRegistry,
-): {
-  roleLabel: string;
-  usedTokens: number;
-  cachedPrefixTokens: number;
-  newInputTokens: number;
-  historyIncluded: number;
-  historyOmitted: number;
-  rollThresholdTokens: number | null;
-  segments: ContextSegment[];
-} {
-  const systemPrompt = buildWorkerSystemPromptText(data);
+) {
+  const systemPrompt = buildWorkerSystemPromptText({
+    topicTitle: data.topic.title,
+    topicId: data.topic.id,
+    workerName: data.worker.name,
+    stages: data.topic.stages,
+    isHumanTakeover: data.isHumanTakeover,
+  });
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
 
   const hardRulesXml = formatHardRulesXml(data.hardRules, { includeDetail: true });
   const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex);
-  const cpLines = data.recentCheckpoints.map(
-    (cp) =>
-      `  <checkpoint id="${escapeXmlAttr(cp.id)}" stage="${escapeXmlAttr(cp.stage ?? "")}" kind="${escapeXmlAttr(cp.kind)}">${escapePromptData(cp.intentSummary)}${cp.files.length > 0 ? ` [${escapePromptData(cp.files.join(", "))}]` : ""}</checkpoint>`,
-  );
-  const checkpointsXml =
-    cpLines.length > 0 ? `<recent-checkpoints>\n${cpLines.join("\n")}\n</recent-checkpoints>` : "";
+  const checkpointsXml = formatRecentCheckpointsXml(data.recentCheckpoints);
   const dynamicContextBlock = [memoryIndexXml, checkpointsXml].filter(Boolean).join("\n");
   const baseEnvelope = [
     hardRulesXml,
@@ -408,27 +366,14 @@ function computeWorkerMetrics(
     .filter(Boolean)
     .join("\n");
 
-  const baseOverhead = estimateTextTokens(
-    JSON.stringify([
-      {
-        role: "system",
-        content: systemPrompt,
-        tools: toolBreakdown.toolPayloads,
-      },
-      { role: "user", content: baseEnvelope },
-    ]),
-  );
-
-  const budgetTokens = Math.max(
-    0,
-    contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - PROMPT_SAFETY_MARGIN_TOKENS,
+  const budgetTokens = computeBudgetTokens(
+    contextWindow,
+    systemPrompt,
+    toolBreakdown.toolPayloads,
+    baseEnvelope,
   );
   const roleLabels = { user: "user", bot: "worker" };
-  const trimmed = trimThreadHistory({
-    messages: data.history,
-    roleLabels,
-    budgetTokens,
-  });
+  const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
 
   let userMsgTokens = 0;
   let userMsgCount = 0;
@@ -437,7 +382,7 @@ function computeWorkerMetrics(
   let lastLineTokens = 0;
 
   for (const msg of trimmed.retainedMessages) {
-    const lineTokens = estimateTextTokens(`${formatMessageXmlLine(msg, roleLabels)}\n`);
+    const lineTokens = estimateTextTokens(`${formatHistoryMessageLine(msg, roleLabels)}\n`);
     lastLineTokens = lineTokens;
     if (msg.author === "user") {
       userMsgTokens += lineTokens;
@@ -548,7 +493,8 @@ function computeWorkerMetrics(
   const usedTokens = segments.reduce((sum, seg) => sum + seg.tokens, 0);
   const trailingUserTokens =
     data.hasActiveRun && trimmed.retainedMessages.at(-1)?.author === "user" ? lastLineTokens : 0;
-  const newInputTokens = Math.min(usedTokens, memoryContextTokens + trailingUserTokens);
+  const newInputTokens =
+    botMsgCount === 0 ? usedTokens : Math.min(usedTokens, memoryContextTokens + trailingUserTokens);
   const cachedPrefixTokens = usedTokens - newInputTokens;
 
   return {
@@ -609,9 +555,6 @@ export function buildContextWindowTelemetry(input: {
   const peerSessions = peers.map((peer) =>
     computePeerEntry(peer, current.threadId, contextWindow, input.capabilityRegistry),
   );
-
-  // Keep SECRETARY_CONTROL_TOOL_IDS referenced cleanly if needed for invariants
-  void SECRETARY_CONTROL_TOOL_IDS;
 
   return deskContextTelemetrySchema.parse({
     modelId,

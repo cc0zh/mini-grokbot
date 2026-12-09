@@ -3,7 +3,7 @@
     "contracts": 8,
     "governance": 2,
     "orchestration": 15,
-    "runtime": 14,
+    "runtime": 15,
     "state": 12,
     "transport": 2,
     "web": 28

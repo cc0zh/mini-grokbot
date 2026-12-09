@@ -571,6 +571,7 @@ export function StageLoopView({
       </div>
 
       <StageNodeDrawer
+        key={selectedItem?.taskId ?? "none"}
         item={selectedItem}
         stages={stages}
         focusedStage={focusedStage}

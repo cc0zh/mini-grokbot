@@ -126,8 +126,19 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async getSessionSnapshot(threadId: string, topicId?: string) {
-      const qs = topicId ? `?topicId=${encodeURIComponent(topicId)}` : "";
+    async getSessionSnapshot(
+      threadId: string,
+      topicIdOrOptions?: string | { topicId?: string; includePeers?: boolean },
+    ) {
+      const opts =
+        typeof topicIdOrOptions === "string"
+          ? { topicId: topicIdOrOptions }
+          : (topicIdOrOptions ?? {});
+      const search = new URLSearchParams();
+      if (opts.topicId) search.set("topicId", opts.topicId);
+      if (opts.includePeers === false) search.set("peers", "0");
+      const query = search.toString();
+      const qs = query ? `?${query}` : "";
       return ep.deskSession.json[200].parse(
         await call(
           ep.deskSession.method,

@@ -24,12 +24,10 @@ import {
 } from "./desk-context.js";
 import { formatToolDetail } from "./desk-formatters.js";
 import { executeWorkerTurn, type WorkspaceToolHooks } from "./desk-worker-turn.js";
-import { resolveModelConfig } from "./model-config.js";
+import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
 import { escapePromptData } from "./prompt-data.js";
 import { bindSecretaryTools, toolProgressPhrase, toolRisk } from "./tools.js";
 import { createWebCapabilityProvider } from "./web-capabilities.js";
-
-const DEFAULT_CONTEXT_WINDOW = 273_000;
 
 export function createDeskAgentRunner({
   env,
@@ -177,7 +175,8 @@ export function createDeskAgentRunner({
           tools: activeSecretaryTools,
           messages: assembled.historyMessages,
         },
-        sessionId: "desk:secretary",
+        sessionId:
+          input.threadId === "secretary" ? "desk:secretary" : `desk:standalone:${input.threadId}`,
         steeringMode: "all",
         toolExecution: "parallel",
         streamFn,

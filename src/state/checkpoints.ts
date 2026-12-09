@@ -355,6 +355,10 @@ export function rewindToCheckpoint(
   workspacePath: string | null | undefined,
   checkpointId: string,
   note?: string,
+  options?: {
+    currentManifest?: Record<string, WorkspaceManifestEntry>;
+    backupTranscriptMessages?: ReadonlyArray<{ id: string }>;
+  },
 ):
   | {
       ok: true;
@@ -379,7 +383,7 @@ export function rewindToCheckpoint(
   }
   const targetTree = parsed.treeManifest ?? {};
   const { blobsDir } = ensureDeskDirs(workspacePath);
-  const currentManifest = scanWorkspaceManifest(workspacePath);
+  const currentManifest = options?.currentManifest ?? scanWorkspaceManifest(workspacePath);
 
   // Phase 1: Validate every target blob & SHA-256 (mtime/size cached for unchanged blobs)
   // and stage only changed files into .desk/.rewind_stage_* with ZERO live mutations.
@@ -439,27 +443,57 @@ export function rewindToCheckpoint(
       kind: "rewind_backup",
       intentSummary: `回退前自动备份（目标 Checkpoint ${checkpointId.slice(0, 8)}）`,
       decisionNotes: note ?? "",
+      ...(options?.backupTranscriptMessages
+        ? { transcript: { messages: options.backupTranscriptMessages } }
+        : {}),
     });
 
     const restoredFiles: string[] = [];
-    for (const item of toDelete) {
-      if (existsSync(item.absPath)) {
-        rmSync(item.absPath, { force: true });
-        pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
+    const deletedItems: Array<{ relPath: string; absPath: string }> = [];
+    const writtenItems: Array<{ relPath: string; targetAbs: string }> = [];
+    const postRewindManifest: Record<string, WorkspaceManifestEntry> = { ...targetTree };
+    try {
+      for (const item of toDelete) {
+        if (existsSync(item.absPath)) {
+          rmSync(item.absPath, { force: true });
+          pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
+          deletedItems.push({ relPath: item.relPath, absPath: item.absPath });
+          restoredFiles.push(item.relPath);
+        }
+      }
+      for (const item of stagedWrites) {
+        mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+        renameSync(item.stageAbs, item.targetAbs);
+        writtenItems.push({ relPath: item.relPath, targetAbs: item.targetAbs });
+        const st = statSync(item.targetAbs);
+        postRewindManifest[item.relPath] = {
+          sha256: item.entry.sha256,
+          size: st.size,
+          mtimeMs: Math.round(st.mtimeMs),
+        };
         restoredFiles.push(item.relPath);
       }
-    }
-    const postRewindManifest: Record<string, WorkspaceManifestEntry> = { ...targetTree };
-    for (const item of stagedWrites) {
-      mkdirSync(path.dirname(item.targetAbs), { recursive: true });
-      renameSync(item.stageAbs, item.targetAbs);
-      const st = statSync(item.targetAbs);
-      postRewindManifest[item.relPath] = {
-        sha256: item.entry.sha256,
-        size: st.size,
-        mtimeMs: Math.round(st.mtimeMs),
-      };
-      restoredFiles.push(item.relPath);
+    } catch (err) {
+      // Best-effort filesystem rollback to pre-rewind manifest if any rename/delete fails mid-commit.
+      for (const item of writtenItems) {
+        const prev = currentManifest[item.relPath];
+        const prevBlob = prev ? path.join(blobsDir, prev.sha256) : null;
+        if (prevBlob && existsSync(prevBlob)) {
+          mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+          copyFileSync(prevBlob, item.targetAbs);
+        } else if (existsSync(item.targetAbs)) {
+          rmSync(item.targetAbs, { force: true });
+        }
+      }
+      for (const item of deletedItems) {
+        const prev = currentManifest[item.relPath];
+        const prevBlob = prev ? path.join(blobsDir, prev.sha256) : null;
+        if (prevBlob && existsSync(prevBlob)) {
+          mkdirSync(path.dirname(item.absPath), { recursive: true });
+          copyFileSync(prevBlob, item.absPath);
+        }
+      }
+      throw err;
     }
 
     const rewindCheckpoint = createCheckpointFromDiff(db, {
@@ -525,11 +559,13 @@ export function previewCheckpointRewind(
   db: DatabaseSync,
   workspacePath: string | null | undefined,
   checkpointId: string,
+  precomputedManifest?: Record<string, WorkspaceManifestEntry>,
 ):
   | {
       ok: true;
       preview: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
       anchorMessageId: string | null;
+      keptMessageIds: string[];
       excludedMessageIds: string[];
     }
   | { ok: false; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
@@ -547,19 +583,21 @@ export function previewCheckpointRewind(
     return { ok: false, code: "manifest_missing" };
   }
   const targetTree = parsed.treeManifest ?? {};
-  const currentManifest = scanWorkspaceManifest(workspacePath);
+  const currentManifest = precomputedManifest ?? scanWorkspaceManifest(workspacePath);
   const fileChanges = diffManifests(currentManifest, targetTree).map((f) => ({
     path: f.path,
     change: f.change,
   }));
 
   let anchorMessageId: string | null = null;
+  let keptMessageIds: string[] = [];
   const excludedMessageIds: string[] = [];
   const excludedSnippets: string[] = [];
 
   if (target.taskId) {
     const kept = resolveCheckpointKeptMessageIds(db, workspacePath, target);
     anchorMessageId = kept.anchorMessageId;
+    keptMessageIds = [...kept.keptIds];
     const meta = getTaskMeta(db, target.taskId);
     const rows = stmt(
       db,
@@ -592,6 +630,7 @@ export function previewCheckpointRewind(
   return {
     ok: true,
     anchorMessageId,
+    keptMessageIds,
     excludedMessageIds,
     preview: deskRewindCheckpointPreviewSchema.parse({
       dryRun: true,

@@ -96,6 +96,22 @@ export default async function verifyContextTelemetry() {
     assert.equal(segSum0, tel0.usedTokens);
     assert.equal(tel0.usedTokens + tel0.remainingTokens, tel0.contextWindow);
     assert.equal(tel0.cachedPrefixTokens + tel0.newInputTokens, tel0.usedTokens);
+    assert.equal(
+      tel0.cachedPrefixTokens,
+      0,
+      "Empty Turn-0 thread must report 0 cached prefix tokens",
+    );
+    assert.equal(tel0.newInputTokens, tel0.usedTokens);
+
+    const secPeersOff = await api(service.app, "GET", "/api/v1/desk/sessions/secretary?peers=0");
+    assert.equal(secPeersOff.status, 200);
+    const telPeersOff = deskContextTelemetrySchema.parse(secPeersOff.json.contextTelemetry);
+    assert.equal(
+      telPeersOff.peerSessions.length,
+      0,
+      "?peers=0 must omit peer context calculations",
+    );
+    assert.equal(telPeersOff.usedTokens, tel0.usedTokens);
 
     const sysTools0 = tel0.segments.find((s) => s.id === "system_tools");
     const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
@@ -176,6 +192,24 @@ export default async function verifyContextTelemetry() {
     );
     assert.equal(workerTel.usedTokens + workerTel.remainingTokens, workerTel.contextWindow);
     assert.equal(workerTel.cachedPrefixTokens + workerTel.newInputTokens, workerTel.usedTokens);
+    assert(
+      workerTel.cachedPrefixTokens > 0,
+      "Completed worker thread with assistant reply must report positive cachedPrefixTokens",
+    );
+
+    const secAfterRes = await api(
+      service.app,
+      "GET",
+      `/api/v1/desk/sessions/secretary?topicId=${encodeURIComponent(topicId)}`,
+    );
+    assert.equal(secAfterRes.status, 200);
+    const secAfterTel = deskContextTelemetrySchema.parse(secAfterRes.json.contextTelemetry);
+    const subagentsSeg = secAfterTel.segments.find((s) => s.id === "subagents");
+    const subDetailSum = subagentsSeg?.details.reduce((acc, d) => acc + d.tokens, 0) ?? 0;
+    assert(
+      subagentsSeg && subDetailSum > 0 && subDetailSum <= subagentsSeg.tokens,
+      `subagents detail tokens (${subDetailSum}) must reflect real rendered XML <= ${subagentsSeg?.tokens}`,
+    );
 
     const workerCapTools = workerTel.segments.find((s) => s.id === "capability_tools");
     assert(

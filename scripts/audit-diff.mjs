@@ -103,7 +103,22 @@ function commitHasFile(sha, relPath) {
   }
 }
 
-function auditPrBody(body, checkCommitFile) {
+function detectCurrentRepo() {
+  const fromEnv = process.env.GITHUB_REPOSITORY?.trim();
+  if (fromEnv && /^[^/]+\/[^/]+$/.test(fromEnv)) return fromEnv;
+  try {
+    const remote = execFileSync("git", ["remote", "get-url", "origin"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const match = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i.exec(remote);
+    return match?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function auditPrBody(body, checkCommitFile, currentRepo) {
   const violations = [];
   for (const rawUrl of extractPrImageUrls(body)) {
     if (/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:blob|raw)\//i.test(rawUrl)) {
@@ -113,9 +128,10 @@ function auditPrBody(body, checkCommitFile) {
       continue;
     }
     const rawMatch =
-      /^https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+\/([^?#]+)(?:[?#].*)?$/i.exec(rawUrl);
+      /^https:\/\/raw\.githubusercontent\.com\/([^/]+\/[^/]+)\/([^?#]+)(?:[?#].*)?$/i.exec(rawUrl);
     if (!rawMatch) continue;
-    const rest = rawMatch[1];
+    const urlRepo = rawMatch[1];
+    const rest = rawMatch[2];
     const slashIdx = rest.indexOf("/");
     if (slashIdx <= 0) continue;
     const ref = rest.startsWith("refs/") ? rest.split("/", 3).join("/") : rest.slice(0, slashIdx);
@@ -125,11 +141,16 @@ function auditPrBody(body, checkCommitFile) {
       );
       continue;
     }
-    if (checkCommitFile) {
-      const relPath = decodeURIComponent(rest.slice(slashIdx + 1));
-      if (!checkCommitFile(ref, relPath)) {
-        violations.push(`${rawUrl}: missing file "${relPath}" at commit ${ref}`);
-      }
+    let relPath;
+    try {
+      relPath = decodeURIComponent(rest.slice(slashIdx + 1));
+    } catch {
+      violations.push(`${rawUrl}: invalid URL encoding in path`);
+      continue;
+    }
+    const isSameRepo = !currentRepo || urlRepo.toLowerCase() === currentRepo.toLowerCase();
+    if (checkCommitFile && isSameRepo && !checkCommitFile(ref, relPath)) {
+      violations.push(`${rawUrl}: missing file "${relPath}" at commit ${ref}`);
     }
   }
   return violations;
@@ -236,11 +257,29 @@ if (process.argv.includes("--self-test")) {
     auditPrBody(
       `<img src="https://raw.githubusercontent.com/cc0zh/mini-grokbot/${sampleSha}/docs/screenshots/ok.png" />`,
       (sha, rel) => sha === sampleSha && rel === "docs/screenshots/ok.png",
+      "cc0zh/mini-grokbot",
     ),
     [],
     "PR body HTML img 40-char SHA raw URL allowed",
   );
-  console.log("Diff audit self-test: 22 positive/negative policy cases passed");
+  assert.deepEqual(
+    auditPrBody(
+      `![ext](https://raw.githubusercontent.com/other-org/other-repo/${sampleSha}/assets/demo.png)`,
+      () => false,
+      "cc0zh/mini-grokbot",
+    ),
+    [],
+    "PR body external repo 40-char SHA raw URL allowed without local git lookup",
+  );
+  assert(
+    auditPrBody(
+      `![bad](https://raw.githubusercontent.com/cc0zh/mini-grokbot/${sampleSha}/docs/%ZZ.png)`,
+      () => true,
+      "cc0zh/mini-grokbot",
+    ).some((v) => v.includes("invalid URL encoding")),
+    "PR body malformed percent encoding flagged cleanly",
+  );
+  console.log("Diff audit self-test: 24 positive/negative policy cases passed");
 } else {
   const args = process.argv.slice(2);
   let base = "origin/main";
@@ -259,9 +298,10 @@ if (process.argv.includes("--self-test")) {
     const addedPaths = diff(base, "--no-renames", "--diff-filter=A", "--name-only", "-z")
       .split("\0")
       .filter(Boolean);
+    const currentRepo = detectCurrentRepo();
     const violations = [
       ...auditPatch(diff(base, "--unified=0"), addedPaths),
-      ...(prBody ? auditPrBody(prBody, commitHasFile) : []),
+      ...(prBody ? auditPrBody(prBody, commitHasFile, currentRepo) : []),
     ];
     if (violations.length) {
       console.error(violations.join("\n"));

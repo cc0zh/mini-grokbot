@@ -2,6 +2,7 @@ import { z } from "zod";
 
 const positiveTokenCount = z.int().positive();
 const DEFAULT_MAX_TOKENS = 8_192;
+export const DEFAULT_CONTEXT_WINDOW = 273_000;
 
 export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   const mode = env.AI_MODE ?? "live";

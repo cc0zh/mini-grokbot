@@ -89,7 +89,13 @@ export function recordTaskCompletionCheckpoint(
       return { guardedRunning: false, checkpoint: null };
     }
   }
-  const messages = ctx.store.transaction(() => ctx.store.listMessages(input.worker.id), "BEGIN");
+  const messages = ctx.store.transaction(
+    () =>
+      ctx.store
+        .listMessages(input.worker.id)
+        .filter((m) => !isMessageExcludedByRewind(m.id, meta?.rewoundMessageGroups)),
+    "BEGIN",
+  );
   const checkpoint = ctx.store.transaction(() => {
     const cp = createCheckpointFromDiff(ctx.db, {
       topicId: input.topic.id,

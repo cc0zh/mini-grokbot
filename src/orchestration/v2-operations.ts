@@ -24,15 +24,16 @@ import {
   previewCheckpointRewind,
   rewindToCheckpoint,
 } from "../state/checkpoints.js";
-import { deleteOwnerMemoryItem } from "../state/memory.js";
+import { revertAgentMemoryItem } from "../state/memory.js";
 import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
 import {
   buildStageLoopView,
   getTaskMeta,
+  isMessageExcludedByRewind,
   updateTaskMeta,
   validateTaskStage,
 } from "../state/task-meta.js";
-import { provisionManagedWorkspaceDir } from "../state/workspace-fs.js";
+import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
@@ -248,8 +249,19 @@ export function rewindCheckpointOp(
     if (runningWorkers.length > 0) {
       return { ok: false as const, code: "worker_running" as const };
     }
-    const pre = previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId);
-    const rewound = rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
+    const currentManifest = scanWorkspaceManifest(topic.workspacePath);
+    const pre = previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId, currentManifest);
+    const taskMetaBefore = cp.taskId ? getTaskMeta(ctx.db, cp.taskId) : null;
+    const backupTranscriptMessages = cp.taskId
+      ? ctx.store
+          .listMessages(cp.taskId)
+          .filter((m) => !isMessageExcludedByRewind(m.id, taskMetaBefore?.rewoundMessageGroups))
+          .map((m) => ({ id: m.id }))
+      : undefined;
+    const rewound = rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note, {
+      currentManifest,
+      ...(backupTranscriptMessages ? { backupTranscriptMessages } : {}),
+    });
     if (!rewound.ok) return rewound;
 
     let excludedMessageCount = 0;
@@ -261,6 +273,10 @@ export function rewindCheckpointOp(
             anchorMessageId: pre.anchorMessageId,
             excludedMessageIds: pre.excludedMessageIds,
           }
+        : undefined;
+    const restoreMessageIds =
+      shouldRewindContext && pre.ok && cp.taskId && pre.keptMessageIds.length > 0
+        ? pre.keptMessageIds
         : undefined;
     if (addRewoundGroup) {
       excludedMessageCount = addRewoundGroup.excludedMessageIds.length;
@@ -275,8 +291,8 @@ export function rewindCheckpointOp(
         ? [...eligibleMemoryIds]
         : (options?.revertMemoryIds ?? []).filter((mid) => eligibleMemoryIds.has(mid));
     for (const mid of requestedMemoryIds) {
-      const deleted = deleteOwnerMemoryItem(ctx.db, mid);
-      if (deleted.ok) revertedMemoryIds.push(mid);
+      const reverted = revertAgentMemoryItem(ctx.db, mid);
+      if (reverted.ok) revertedMemoryIds.push(mid);
     }
 
     if (cp.taskId) {
@@ -291,6 +307,7 @@ export function rewindCheckpointOp(
           ? `Checkpoint 回退：${note.trim()}${suffix}`
           : `Checkpoint 回退重做${suffix}`,
         ...(addRewoundGroup ? { addRewoundGroup } : {}),
+        ...(restoreMessageIds ? { restoreMessageIds } : {}),
       });
     }
     return {
