@@ -7,10 +7,14 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import {
+  SECRETARY_TOOL_IDS,
+  V1_CAPABILITY_PACK_IDS,
+  workerReceiptSchema,
+} from "../../../dist/contracts/index.js";
 import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { createToolGate } from "../../../dist/governance/tool-gate.js";
-import { bindToolsForRole } from "../../../dist/runtime/tools.js";
+import { bindSecretaryTools, bindToolsForRole, toolRisk } from "../../../dist/runtime/tools.js";
 import { createService } from "../../../dist/transport/service.js";
 
 const MODEL = "fixture-hardening-model";
@@ -221,6 +225,108 @@ export default async function verifyV2ProductionHardening() {
   };
 
   try {
+    // Secretary tool whitelist + strict WorkerReceipt contract guards
+    assert.deepEqual(
+      [...SECRETARY_TOOL_IDS],
+      [
+        "create_topic",
+        "dispatch_worker",
+        "stop_worker",
+        "get_worker_receipt",
+        "manage_schedule",
+        "list_topics",
+        "memory_search",
+        "memory_upsert",
+      ],
+    );
+    const boundSecretary = bindSecretaryTools({
+      createTopic: () => ({ ok: true }),
+      dispatchWorker: () => ({ accepted: true }),
+      stopWorker: () => ({ accepted: true }),
+      getWorkerReceipt: () => ({ receipt: null }),
+      manageSchedule: () => ({ ok: true }),
+      listTopics: () => [],
+      memorySearch: () => ({ ok: true, items: [] }),
+      memoryUpsert: () => ({ ok: true }),
+    });
+    assert.deepEqual(
+      boundSecretary.map((t) => t.name),
+      [...SECRETARY_TOOL_IDS],
+    );
+    for (const forbidden of [
+      "memory_read",
+      "web_search",
+      "web_fetch",
+      "read_project_file",
+      "write_project_file",
+      "run_project_script",
+    ]) {
+      assert.throws(
+        () => bindToolsForRole("secretary", [forbidden], {}),
+        /Secretary cannot bind forbidden tool/,
+      );
+    }
+    const secGate = createToolGate({
+      runId: "sec-gate",
+      threadId: "secretary",
+      botId: "desk-secretary",
+      hop: 0,
+      tainted: false,
+      sessionKind: "secretary",
+    });
+    for (const toolName of SECRETARY_TOOL_IDS) {
+      assert.equal(
+        secGate.evaluate(toolName, toolRisk(toolName), {}).allowed,
+        true,
+        `whitelisted secretary tool ${toolName} must be allowed`,
+      );
+    }
+    for (const [name, risk, args] of [
+      ["memory_read", "read", { id: "mem-1" }],
+      ["web_search", "read", { query: "test" }],
+      ["web_fetch", "read", { url: "https://example.com" }],
+      ["read_project_file", "read", { path: "notes/a.md" }],
+      ["write_project_file", "write", { path: "notes/a.md", content: "x" }],
+      ["run_project_script", "write", { command: "echo hi" }],
+      ["read_raw_tool_output", "read", { toolCallId: "raw-1" }],
+    ]) {
+      const decision = secGate.evaluate(name, risk, args);
+      assert.equal(decision.allowed, false, `secretary must be denied ${name}`);
+      assert.equal(decision.code, "secretary_tool_forbidden");
+    }
+    assert.throws(
+      () =>
+        workerReceiptSchema.parse({
+          status: "done",
+          summary: "ok",
+          raw_tool_output: "secret",
+        }),
+      "workerReceiptSchema must reject unknown raw_tool_output property",
+    );
+    assert.throws(
+      () =>
+        workerReceiptSchema.parse({
+          status: "done",
+          summary: "<b>injected</b>",
+        }),
+      "workerReceiptSchema must reject HTML tags in summary",
+    );
+    assert.throws(
+      () =>
+        workerReceiptSchema.parse({
+          status: "done",
+          summary: "字".repeat(301),
+        }),
+      "workerReceiptSchema must reject summary longer than 300 chars",
+    );
+    assert.equal(
+      workerReceiptSchema.parse({
+        status: "done",
+        summary: "已完成主题调研并汇报结构化结论。",
+      }).status,
+      "done",
+    );
+
     // Worker cannot bind or pass ToolGate for create_topic
     assert.throws(
       () => bindToolsForRole("worker", ["create_topic"], {}),

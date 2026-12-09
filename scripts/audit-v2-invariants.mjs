@@ -14,11 +14,8 @@ const ENCODED_COLUMNS = new Map([
   ["messages", new Set(["text"])],
   ["runs", new Set(["submission_id"])],
   ["schedules", new Set(["task_prompt"])],
-  ["pending_user_queue", new Set(["text"])],
-  ["steered_receipts", new Set(["text"])],
   ["runtime_queue", new Set(["text"])],
   ["threads", new Set(["handoff_summary"])],
-  ["task_meta", new Set(["origin_text"])],
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
   ["memory_items", new Set(["summary", "detail"])],
 ]);
@@ -94,12 +91,7 @@ function containsReqJsonCall(root) {
 }
 
 function checkTransportRoundTrip(relPath, sf) {
-  if (
-    relPath !== "src/transport/service.ts" &&
-    relPath !== "src/transport/schedule-routes.ts" &&
-    relPath !== "src/transport/v2-routes.ts" &&
-    relPath !== "src/transport/memory-routes.ts"
-  ) {
+  if (!relPath.startsWith("src/transport/") || !relPath.endsWith(".ts")) {
     return [];
   }
   const violations = [];
@@ -363,6 +355,22 @@ function auditSqlStatement({ sql, args, relPath, line }) {
   return violations;
 }
 
+function extractPreparedSql(callExpr) {
+  if (!callExpr || !ts.isCallExpression(callExpr)) return null;
+  const callee = unwrapExpr(callExpr.expression);
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    callee.name.text === "prepare" &&
+    callExpr.arguments.length >= 1
+  ) {
+    return sqlTemplateToString(callExpr.arguments[0]);
+  }
+  if (ts.isIdentifier(callee) && callee.text === "stmt" && callExpr.arguments.length >= 2) {
+    return sqlTemplateToString(callExpr.arguments[1]);
+  }
+  return null;
+}
+
 function checkEncodedSqlWrites(relPath, sf) {
   if (!relPath.startsWith("src/state/")) return [];
   const violations = [];
@@ -379,16 +387,8 @@ function checkEncodedSqlWrites(relPath, sf) {
     const opensScope = ts.isBlock(node) || ts.isFunctionLike(node);
     if (opensScope) scopes.push(new Map());
 
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      ts.isCallExpression(node.initializer) &&
-      ts.isPropertyAccessExpression(node.initializer.expression) &&
-      node.initializer.expression.name.text === "prepare" &&
-      node.initializer.arguments.length >= 1
-    ) {
-      const sql = sqlTemplateToString(node.initializer.arguments[0]);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const sql = extractPreparedSql(unwrapExpr(node.initializer));
       if (sql) scopes[scopes.length - 1].set(node.name.text, sql);
     }
 
@@ -398,16 +398,8 @@ function checkEncodedSqlWrites(relPath, sf) {
       /^(?:run|get|all)$/.test(node.expression.name.text)
     ) {
       const target = unwrapExpr(node.expression.expression);
-      let sql = null;
-      if (
-        target &&
-        ts.isCallExpression(target) &&
-        ts.isPropertyAccessExpression(target.expression) &&
-        target.expression.name.text === "prepare" &&
-        target.arguments.length >= 1
-      ) {
-        sql = sqlTemplateToString(target.arguments[0]);
-      } else if (target && ts.isIdentifier(target)) {
+      let sql = extractPreparedSql(target);
+      if (!sql && target && ts.isIdentifier(target)) {
         sql = lookupStmtSql(target.text);
       }
       if (sql) {
@@ -588,6 +580,18 @@ function runSelfTests() {
       `,
     },
     {
+      name: "ROUNDTRIP_JSON auto-scans newly named src/transport/*.ts route modules",
+      file: "src/transport/custom-routes.ts",
+      expectedRule: "ROUNDTRIP_JSON",
+      code: `
+        app.patch("/api/v1/desk/custom/:id", async (c) => {
+          const body = schema.safeParse(await c.req.json().catch(() => undefined));
+          if (!body.success) return c.json({ error: { code: "invalid_request" } }, 400);
+          return c.json({ ok: true }, 200);
+        });
+      `,
+    },
+    {
       name: "ENCODED_SQL_TEXT catches 2abecf4-style unencoded INSERT into topics",
       file: "src/state/db.ts",
       expectedRule: "ENCODED_SQL_TEXT",
@@ -598,13 +602,24 @@ function runSelfTests() {
       `,
     },
     {
-      name: "ENCODED_SQL_TEXT catches unencoded INSERT into pending_user_queue",
+      name: "ENCODED_SQL_TEXT catches unencoded INSERT into runtime_queue",
       file: "src/state/runtime-state.ts",
       expectedRule: "ENCODED_SQL_TEXT",
       code: `
         db.prepare(
-          "INSERT INTO pending_user_queue (thread_id, submission_id, text, topic_id, message_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ).run(threadId, submissionId, text, null, msgJson, now);
+          "INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at) VALUES ('user_queue', ?, ?, 0, ?, ?, ?)",
+        ).run(threadId, itemKey, text, payloadJson, now);
+      `,
+    },
+    {
+      name: "ENCODED_SQL_TEXT catches unencoded stmt(db, sql) INSERT into topics",
+      file: "src/state/command-desk.ts",
+      expectedRule: "ENCODED_SQL_TEXT",
+      code: `
+        stmt(
+          this.db,
+          "INSERT INTO topics (id, title, memory_doc) VALUES (?, ?, ?)",
+        ).run(id, topic.title, encodeText(topic.memoryDoc));
       `,
     },
     {
@@ -672,8 +687,12 @@ function runSelfTests() {
         db.prepare("UPDATE topics SET title = ?, memory_doc = ? WHERE id = ?")
           .run(encodeText("Title"), encodeText("memo"), topicId);
         db.prepare(
-          "INSERT INTO pending_user_queue (thread_id, submission_id, text, topic_id, message_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        ).run(threadId, submissionId, encodeText(text), null, msgJson, now);
+          "INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at) VALUES ('user_queue', ?, ?, 0, ?, ?, ?)",
+        ).run(threadId, itemKey, encodeText(text), payloadJson, now);
+        stmt(
+          this.db,
+          "INSERT INTO topics (id, title, memory_doc) VALUES (?, ?, ?)",
+        ).run(id, encodeText(topic.title), encodeText(topic.memoryDoc));
       `,
     },
     {

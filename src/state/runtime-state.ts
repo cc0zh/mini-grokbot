@@ -121,10 +121,10 @@ export function upsertPendingUpdate(
   stmt(
     db,
     `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
-     VALUES ('pending_update', 'desk', ?, ?, '', ?, ?)
+     VALUES ('pending_update', 'desk', ?, ?, ?, ?, ?)
      ON CONFLICT(queue_kind, scope_key, item_key) DO UPDATE SET
        flag = excluded.flag, payload_json = excluded.payload_json, created_at = excluded.created_at`,
-  ).run(dedupKey, update.wakeSecretary ? 1 : 0, JSON.stringify(update), nowIso());
+  ).run(dedupKey, update.wakeSecretary ? 1 : 0, encodeText(""), JSON.stringify(update), nowIso());
 }
 
 export function hasPendingUpdate(db: DatabaseSync, dedupKey: string): boolean {

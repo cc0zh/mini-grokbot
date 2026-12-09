@@ -6,6 +6,10 @@ import ts from "typescript";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(ROOT, "src");
 const VERIFY_CASES_DIR = path.join(ROOT, "scripts", "verify", "cases");
+const VERIFY_PBT_DIR = path.join(ROOT, "scripts", "verify", "pbt");
+const PBT_HARNESS_REL = "scripts/verify/pbt-harness.mjs";
+const BANNED_PBT_MOCK_IDENTIFIER_RE =
+  /^(?:fauxProvider|fauxAssistantMessage|DESK_MOCK_.*|mock|faux|(?:mock|faux)[A-Z_].*|.*(?:Mock|Faux)(?:[A-Z0-9_].*)?)$/;
 const SNAPSHOT_PATH = path.join(ROOT, "arch.snapshot.json");
 const TOKENS_CSS_PATH = path.join(SRC_DIR, "web", "tokens.css");
 const PACKAGE_JSON_PATH = path.join(ROOT, "package.json");
@@ -61,21 +65,6 @@ const LEGACY_VERIFY_INTERNAL_IMPORTS = new Set([
   "scripts/verify/cases/live-openai-compat.mjs -> dist/state/db.js",
   "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
   "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/governance/capabilities.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/orchestration/desk-coordinator.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/orchestration/desk-events.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/orchestration/desk-secretary-runner.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/runtime/desk-context.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/checkpoints.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/command-desk.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/db.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/memory-mirror.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/memory.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/runtime-state.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/standalone-sessions.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/task-meta.js",
-  "scripts/verify/cases/pbt-invariants.mjs -> dist/state/workspace-fs.js",
   "scripts/verify/cases/schema-version.mjs -> dist/state/db.js",
   "scripts/verify/cases/token-estimate.mjs -> dist/runtime/token-estimate.js",
   "scripts/verify/cases/v2-core-workflow.mjs -> dist/runtime/project-exec.js",
@@ -336,7 +325,7 @@ function extractTokensCss() {
 function analyze() {
   const files = walkTsFiles(SRC_DIR).sort();
   const valueGraph = new Map();
-  const planeCounts = {};
+  const planesSet = new Set();
   const planeEdgesSet = new Set();
   const violations = [];
   const activeLegacyDebt = new Set();
@@ -348,7 +337,7 @@ function analyze() {
   for (const abs of files) {
     const rel = toPosix(abs);
     const fromPlane = classifyPlane(rel);
-    planeCounts[fromPlane] = (planeCounts[fromPlane] ?? 0) + 1;
+    planesSet.add(fromPlane);
 
     const { text, sf } = parseSource(abs);
     const lineCount = text.split(/\r?\n/).length;
@@ -437,12 +426,143 @@ function analyze() {
     }
   }
 
+  if (existsSync(VERIFY_PBT_DIR)) {
+    const pbtFiles = readdirSync(VERIFY_PBT_DIR)
+      .filter((name) => name.endsWith(".mjs"))
+      .sort();
+    for (const fileName of pbtFiles) {
+      const abs = path.join(VERIFY_PBT_DIR, fileName);
+      const rel = toPosix(abs);
+      if (/mock|faux/i.test(fileName)) {
+        violations.push(`[PBT_LANE] ${rel}: mock/faux filenames are forbidden in PBT suites`);
+      }
+      const text = readFileSync(abs, "utf8");
+      const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+      const specifiers = new Set();
+      let importsHarness = false;
+      let hasRunPropertyCall = false;
+      const visit = (node) => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          specifiers.add(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length > 0 &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          specifiers.add(node.arguments[0].text);
+        } else if (
+          ts.isCallExpression(node) &&
+          ((ts.isIdentifier(node.expression) && node.expression.text === "runProperty") ||
+            (ts.isPropertyAccessExpression(node.expression) &&
+              node.expression.name.text === "runProperty"))
+        ) {
+          let callValid = true;
+          if (node.arguments.length < 4) {
+            violations.push(
+              `[PBT_LANE] ${rel}: runProperty(...) must pass (name, trials, gen, check)`,
+            );
+            callValid = false;
+          } else {
+            let trialsArg = node.arguments[1];
+            while (
+              ts.isParenthesizedExpression(trialsArg) ||
+              ts.isAsExpression(trialsArg) ||
+              ts.isSatisfiesExpression(trialsArg)
+            ) {
+              trialsArg = trialsArg.expression;
+            }
+            if (ts.isNumericLiteral(trialsArg) && Number(trialsArg.text) < 8) {
+              violations.push(
+                `[PBT_LANE] ${rel}: runProperty trials must be >= 8 (got ${trialsArg.text})`,
+              );
+              callValid = false;
+            }
+            let genArg = node.arguments[2];
+            while (
+              ts.isParenthesizedExpression(genArg) ||
+              ts.isAsExpression(genArg) ||
+              ts.isSatisfiesExpression(genArg)
+            ) {
+              genArg = genArg.expression;
+            }
+            if (
+              (ts.isArrowFunction(genArg) || ts.isFunctionExpression(genArg)) &&
+              genArg.parameters.length === 0
+            ) {
+              violations.push(
+                `[PBT_LANE] ${rel}: runProperty generator must accept (rng, trialIndex) and vary inputs`,
+              );
+              callValid = false;
+            }
+          }
+          if (callValid) hasRunPropertyCall = true;
+        }
+        if (ts.isIdentifier(node) && BANNED_PBT_MOCK_IDENTIFIER_RE.test(node.text)) {
+          violations.push(
+            `[PBT_LANE] ${rel}: forbidden mock/faux identifier \`${node.text}\` in PBT suite`,
+          );
+        } else if (ts.isStringLiteralLike(node) && node.text.trim().toLowerCase() === "mock") {
+          violations.push(`[PBT_LANE] ${rel}: forbidden "mock" mode string literal in PBT suite`);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+
+      for (const spec of specifiers) {
+        if (spec.startsWith("node:")) continue;
+        if (spec === "playwright-core" || spec.includes("playwright-core")) {
+          violations.push(
+            `[PBT_LANE] ${rel} -> ${spec} forbidden (playwright-core is not allowed in PBT suites)`,
+          );
+          continue;
+        }
+        if (!spec.startsWith(".")) {
+          violations.push(
+            `[PBT_LANE] ${rel} -> ${spec} forbidden (PBT suites may only import dist/*, node:*, or ../pbt-harness.mjs)`,
+          );
+          continue;
+        }
+        const resolved = toPosix(path.resolve(path.dirname(abs), spec));
+        if (resolved === PBT_HARNESS_REL) {
+          importsHarness = true;
+          continue;
+        }
+        if (resolved.endsWith("/openai-fixture.mjs") || resolved === "openai-fixture.mjs") {
+          violations.push(
+            `[PBT_LANE] ${rel} -> ${resolved} forbidden (openai-fixture.mjs is not allowed in PBT suites)`,
+          );
+          continue;
+        }
+        if (resolved.startsWith("src/")) {
+          violations.push(
+            `[PBT_LANE] ${rel} -> ${resolved} forbidden (PBT suites must import compiled dist/*, never src/*)`,
+          );
+          continue;
+        }
+        if (!resolved.startsWith("dist/")) {
+          violations.push(
+            `[PBT_LANE] ${rel} -> ${resolved} forbidden (PBT suites may only import dist/*, node:*, or ../pbt-harness.mjs)`,
+          );
+        }
+      }
+      if (!importsHarness) {
+        violations.push(`[PBT_LANE] ${rel} must import ../pbt-harness.mjs`);
+      }
+      if (!hasRunPropertyCall) {
+        violations.push(`[PBT_LANE] ${rel} must contain at least one runProperty(...) call`);
+      }
+    }
+  }
+
   contractsMeta.endpoints.sort();
   contractsMeta.sseEvents.sort();
 
-  const planes = Object.fromEntries(
-    Object.entries(planeCounts).sort(([a], [b]) => a.localeCompare(b)),
-  );
+  const planes = [...planesSet].sort((a, b) => a.localeCompare(b));
   const snapshot = {
     planes,
     planeEdges: [...planeEdgesSet].sort(),
@@ -480,11 +600,10 @@ function diffSnapshots(prev, next) {
   if (prev.schemaVersion !== next.schemaVersion) {
     lines.push(`  ~ schemaVersion: ${prev.schemaVersion} -> ${next.schemaVersion}`);
   }
-  const planeKeys = new Set([...Object.keys(prev.planes ?? {}), ...Object.keys(next.planes ?? {})]);
-  for (const plane of [...planeKeys].sort()) {
-    const a = prev.planes?.[plane];
-    const b = next.planes?.[plane];
-    if (a !== b) lines.push(`  ~ plane ${plane}: ${a ?? "missing"} -> ${b ?? "missing"}`);
+  if (!Array.isArray(prev.planes)) {
+    lines.push("  ~ planes: legacy file-count map -> plane list");
+  } else {
+    lines.push(...diffArrays("plane", prev.planes, next.planes));
   }
   lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
   lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
@@ -507,8 +626,8 @@ function renderShow(snapshot) {
   console.log("=== Live Architecture (Derived Directly From Code) ===\n");
   console.log("```mermaid");
   console.log("flowchart LR");
-  for (const [plane, count] of Object.entries(snapshot.planes)) {
-    console.log(`  ${plane}["${plane} (${count} files)"]`);
+  for (const plane of snapshot.planes) {
+    console.log(`  ${plane}["${plane}"]`);
   }
   for (const edge of snapshot.planeEdges) {
     const [from, to] = edge.split(" -> ");
@@ -529,7 +648,7 @@ function renderShow(snapshot) {
 }
 
 function renderGeneratedBlocks(snapshot, docContext) {
-  const planeCount = Object.keys(snapshot.planes).length;
+  const planeCount = snapshot.planes.length;
   const readmeFacts = [
     `- **Persistence**: Node.js built-in \`node:sqlite\` (\`STRICT\` tables, **Schema v${snapshot.schemaVersion}**, ${snapshot.tables.length} tables, no ORM).`,
     `- **Architecture Surface**: ${planeCount} planes, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} \`/api/v1/desk/*\` HTTP endpoints, ${snapshot.sseEvents.length} Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).`,
@@ -537,8 +656,8 @@ function renderGeneratedBlocks(snapshot, docContext) {
   ].join("\n");
 
   const mermaidLines = ["```mermaid", "flowchart LR"];
-  for (const [plane, count] of Object.entries(snapshot.planes)) {
-    mermaidLines.push(`  ${plane}["${plane} (${count} files)"]`);
+  for (const plane of snapshot.planes) {
+    mermaidLines.push(`  ${plane}["${plane}"]`);
   }
   for (const edge of snapshot.planeEdges) {
     const [from, to] = edge.split(" -> ");
@@ -673,7 +792,7 @@ if (args.has("--accept")) {
     process.exit(1);
   }
   console.log(
-    `🟢 ACCEPTED — Updated arch.snapshot.json (${Object.keys(snapshot.planes).length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints) and synced ${generatedBlocks.length} doc blocks (${updatedDocs.length} changed)`,
+    `🟢 ACCEPTED — Updated arch.snapshot.json (${snapshot.planes.length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints) and synced ${generatedBlocks.length} doc blocks (${updatedDocs.length} changed)`,
   );
   process.exit(0);
 }
@@ -697,5 +816,5 @@ if (diffs.length > 0) {
 }
 
 console.log(
-  `🟢 GREEN — Arch OK · ${Object.keys(snapshot.planes).length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · ${generatedBlocks.length} doc blocks synced · 0 violations`,
+  `🟢 GREEN — Arch OK · ${snapshot.planes.length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · ${generatedBlocks.length} doc blocks synced · 0 violations`,
 );
