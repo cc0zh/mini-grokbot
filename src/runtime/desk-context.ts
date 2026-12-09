@@ -1,3 +1,5 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Api, AssistantMessage, ProviderId, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { MemoryItem, MemorySummaryItem, Message } from "../contracts/index.js";
 import type { DeskQueuedUpdate, DeskSituationSnapshot } from "../orchestration/desk-coordinator.js";
 import { escapePromptData } from "./prompt-data.js";
@@ -6,6 +8,108 @@ import { estimateTextTokens } from "./token-estimate.js";
 const OUTPUT_RESERVE_TOKENS = 4_096;
 const PROMPT_SAFETY_MARGIN_TOKENS = 128;
 export const HISTORY_CHUNK_SIZE = 8;
+
+const ZERO_USAGE: Usage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+export type HistoryModelMeta = {
+  api: Api;
+  provider: ProviderId;
+  id: string;
+};
+
+const DEFAULT_HISTORY_MODEL: HistoryModelMeta = {
+  api: "openai-completions",
+  provider: "openai",
+  id: "history",
+};
+
+function makeUserMsg(text: string, timestamp: number): UserMessage {
+  return { role: "user", content: [{ type: "text", text }], timestamp };
+}
+
+function makeAssistantMsg(
+  text: string,
+  timestamp: number,
+  modelMeta: HistoryModelMeta,
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: modelMeta.api,
+    provider: modelMeta.provider,
+    model: modelMeta.id,
+    usage: ZERO_USAGE,
+    stopReason: "stop",
+    timestamp,
+  };
+}
+
+/**
+ * Convert static prefix + chunk-evicted thread history into strictly alternating native
+ * User/Assistant messages so provider KV caches remain byte-identical across turns.
+ */
+function buildNativeHistoryMessages(input: {
+  stablePrefix: string;
+  retainedMessages: readonly Message[];
+  omittedCount: number;
+  model?: HistoryModelMeta;
+}): AgentMessage[] {
+  const modelMeta = input.model ?? DEFAULT_HISTORY_MODEL;
+  const out: AgentMessage[] = [];
+
+  const pushMessage = (role: "user" | "assistant", text: string, timestamp: number) => {
+    const prev = out.at(-1);
+    if (prev && prev.role === role) {
+      if (prev.role === "user") {
+        const prevText =
+          typeof prev.content === "string"
+            ? prev.content
+            : prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+        out[out.length - 1] = makeUserMsg(`${prevText}\n\n${text}`, prev.timestamp);
+      } else if (prev.role === "assistant") {
+        const prevText = prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+        out[out.length - 1] = makeAssistantMsg(`${prevText}\n\n${text}`, prev.timestamp, modelMeta);
+      }
+      return;
+    }
+    out.push(
+      role === "user" ? makeUserMsg(text, timestamp) : makeAssistantMsg(text, timestamp, modelMeta),
+    );
+  };
+
+  if (input.stablePrefix) {
+    pushMessage("user", input.stablePrefix, 0);
+    pushMessage("assistant", "已确认规则与上下文。", 0);
+  }
+  if (input.omittedCount > 0) {
+    pushMessage("user", `<omitted count="${input.omittedCount}" />`, 0);
+    pushMessage("assistant", "已了解早期对话已省略。", 0);
+  }
+  for (const msg of input.retainedMessages) {
+    const ts = Number.isFinite(Date.parse(msg.createdAt)) ? Date.parse(msg.createdAt) : 0;
+    const trimmed = msg.text.trim();
+    if (msg.author === "user") {
+      const content =
+        trimmed.startsWith("<desk-updates") && trimmed.endsWith("</desk-updates>")
+          ? trimmed
+          : msg.text;
+      pushMessage("user", content, ts);
+    } else {
+      pushMessage("assistant", msg.text, ts);
+    }
+  }
+  if (out.at(-1)?.role === "user") {
+    pushMessage("assistant", "收到。", out.at(-1)?.timestamp ?? 0);
+  }
+  return out;
+}
 
 /**
  * 100% static Secretary system prompt prefix so provider KV caches remain physically stable from Turn 1.
@@ -176,6 +280,7 @@ export function trimThreadHistory(input: {
   chunkSize?: number;
 }): {
   historyBlock: string;
+  retainedMessages: readonly Message[];
   historyTotal: number;
   historyIncluded: number;
   historyOmitted: number;
@@ -219,6 +324,7 @@ export function trimThreadHistory(input: {
   }
 
   const included = formatted.slice(startIdx);
+  const retainedMessages = input.messages.slice(startIdx);
   const omitted = startIdx;
   if (omitted > 0) {
     included.unshift(`<omitted count="${omitted}" />`);
@@ -226,6 +332,7 @@ export function trimThreadHistory(input: {
   const joined = included.join("\n");
   return {
     historyBlock: `<history>\n${joined}\n</history>`,
+    retainedMessages,
     historyTotal: totalMessages,
     historyIncluded: totalMessages - omitted,
     historyOmitted: omitted,
@@ -313,8 +420,11 @@ export function buildSecretaryUserPrompt(input: {
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
   historyTokenBudgetOverride?: number;
+  model?: HistoryModelMeta;
 }): {
   userPrompt: string;
+  historyMessages: AgentMessage[];
+  promptMessage: string;
   historyTotal: number;
   historyIncluded: number;
   historyOmitted: number;
@@ -340,15 +450,14 @@ export function buildSecretaryUserPrompt(input: {
 
   // Physical KV cache order:
   // 1. Stable prefix: hardRules + handoffSummary (byte 0..P invariant across turns)
-  // 2. Chunk-evicted history (append-only, evicts in fixed multiples of 8)
-  // 3. Dynamic suffix: situation + silentUpdates + request
+  // 2. Native multi-turn messages[] history (append-only, evicts in fixed multiples of 8)
+  // 3. Dynamic suffix in the final user message: situation + silentUpdates + request
+  const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
+  const promptMessage = [situationXml, silentXml, requestSection].filter(Boolean).join("\n");
   const baseEnvelope = [
-    hardRulesXml,
-    handoffXml,
+    stablePrefix,
     '<history>\n<omitted count="999" />\n</history>',
-    situationXml,
-    silentXml,
-    requestSection,
+    promptMessage,
   ]
     .filter(Boolean)
     .join("\n");
@@ -381,19 +490,19 @@ export function buildSecretaryUserPrompt(input: {
     budgetTokens,
   });
 
-  const userPrompt = [
-    hardRulesXml,
-    handoffXml,
-    trimmed.historyBlock,
-    situationXml,
-    silentXml,
-    requestSection,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const historyMessages = buildNativeHistoryMessages({
+    stablePrefix,
+    retainedMessages: trimmed.retainedMessages,
+    omittedCount: trimmed.historyOmitted,
+    ...(input.model ? { model: input.model } : {}),
+  });
+
+  const userPrompt = [stablePrefix, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n");
 
   return {
     userPrompt,
+    historyMessages,
+    promptMessage,
     historyTotal: trimmed.historyTotal,
     historyIncluded: trimmed.historyIncluded,
     historyOmitted: trimmed.historyOmitted,
@@ -423,8 +532,11 @@ export function buildWorkerUserPrompt(input: {
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
   historyTokenBudgetOverride?: number;
+  model?: HistoryModelMeta;
 }): {
   userPrompt: string;
+  historyMessages: AgentMessage[];
+  promptMessage: string;
   historyTotal: number;
   historyIncluded: number;
   historyOmitted: number;
@@ -438,12 +550,11 @@ export function buildWorkerUserPrompt(input: {
   const checkpointsXml =
     cpLines.length > 0 ? `<recent-checkpoints>\n${cpLines.join("\n")}\n</recent-checkpoints>` : "";
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
+  const promptMessage = [memoryIndexXml, checkpointsXml, taskSection].filter(Boolean).join("\n");
   const baseEnvelope = [
     hardRulesXml,
     '<history>\n<omitted count="999" />\n</history>',
-    memoryIndexXml,
-    checkpointsXml,
-    taskSection,
+    promptMessage,
   ]
     .filter(Boolean)
     .join("\n");
@@ -476,10 +587,17 @@ export function buildWorkerUserPrompt(input: {
     budgetTokens,
   });
 
+  const historyMessages = buildNativeHistoryMessages({
+    stablePrefix: hardRulesXml,
+    retainedMessages: trimmed.retainedMessages,
+    omittedCount: trimmed.historyOmitted,
+    ...(input.model ? { model: input.model } : {}),
+  });
+
   return {
-    userPrompt: [hardRulesXml, trimmed.historyBlock, memoryIndexXml, checkpointsXml, taskSection]
-      .filter(Boolean)
-      .join("\n"),
+    userPrompt: [hardRulesXml, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n"),
+    historyMessages,
+    promptMessage,
     historyTotal: trimmed.historyTotal,
     historyIncluded: trimmed.historyIncluded,
     historyOmitted: trimmed.historyOmitted,

@@ -175,13 +175,22 @@ export default async function verifyV2Memory() {
         } else {
           if (lastMsg?.role !== "tool") {
             workerTurnCount += 1;
-            assert(
-              lastUserText.includes('<hard-rules priority="must-follow">'),
-              "worker prompt must contain high-priority hard rules",
+            const userMsgs = msgs.filter((m) => m.role === "user").map((m) => readContent(m));
+            const hardRulesIdx = userMsgs.findIndex((t) =>
+              t.includes('<hard-rules priority="must-follow">'),
+            );
+            assert.equal(
+              hardRulesIdx,
+              0,
+              "worker leading user message must contain high-priority hard rules in stable prefix",
             );
             assert(
-              lastUserText.indexOf("<hard-rules") < lastUserText.indexOf("<history>"),
-              "<hard-rules> must sit in stable prefix before <history>",
+              lastUserText.includes("<task>"),
+              "worker final user message must contain current <task>",
+            );
+            assert(
+              userMsgs.length >= 2 && !lastUserText.includes("<hard-rules"),
+              "<hard-rules> must sit in stable leading prefix separate from final dynamic turn",
             );
             sendToolCall("memory_upsert", {
               summary: "高并发题目需量化 QPS 与 P99",

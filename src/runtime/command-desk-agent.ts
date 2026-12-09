@@ -165,12 +165,19 @@ export function createDeskAgentRunner({
         systemPrompt,
         tools: activeSecretaryTools,
         contextWindow: model.contextWindow,
+        model: { api: model.api, provider: model.provider, id: model.id },
       });
 
       let replyText = "";
       const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
       const agent = new Agent({
-        initialState: { model, systemPrompt, tools: activeSecretaryTools },
+        initialState: {
+          model,
+          systemPrompt,
+          tools: activeSecretaryTools,
+          messages: assembled.historyMessages,
+        },
+        sessionId: "desk:secretary",
         steeringMode: "all",
         toolExecution: "parallel",
         streamFn,
@@ -245,7 +252,7 @@ export function createDeskAgentRunner({
       const onAbort = () => agent.abort();
       input.signal.addEventListener("abort", onAbort, { once: true });
       try {
-        await agent.prompt(assembled.userPrompt);
+        await agent.prompt(assembled.promptMessage);
       } finally {
         steerOpen = false;
         input.setSteerHandler?.(undefined);

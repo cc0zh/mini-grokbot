@@ -183,8 +183,26 @@ export async function executeWorkerTurn({
   let lastTurnStopReason: string | null = null;
   let lastTurnErrorMessage: string | null = null;
 
+  const workerPrompt = buildWorkerUserPrompt({
+    history: input.history,
+    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+    ...(input.memoryIndex ? { memoryIndex: input.memoryIndex } : {}),
+    ...(input.recentCheckpoints ? { recentCheckpoints: input.recentCheckpoints } : {}),
+    currentTask: input.inputText,
+    systemPrompt,
+    tools: gatedTools,
+    contextWindow: model.contextWindow,
+    model: { api: model.api, provider: model.provider, id: model.id },
+  });
+
   const agent = new Agent({
-    initialState: { model, systemPrompt, tools: gatedTools },
+    initialState: {
+      model,
+      systemPrompt,
+      tools: gatedTools,
+      messages: workerPrompt.historyMessages,
+    },
+    sessionId: `desk:worker:${input.worker.id}`,
     steeringMode: "all",
     toolExecution: "parallel",
     streamFn,
@@ -266,21 +284,10 @@ export async function executeWorkerTurn({
     }
   });
 
-  const workerPrompt = buildWorkerUserPrompt({
-    history: input.history,
-    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
-    ...(input.memoryIndex ? { memoryIndex: input.memoryIndex } : {}),
-    ...(input.recentCheckpoints ? { recentCheckpoints: input.recentCheckpoints } : {}),
-    currentTask: input.inputText,
-    systemPrompt,
-    tools: gatedTools,
-    contextWindow: model.contextWindow,
-  });
-
   const onAbort = () => agent.abort();
   input.signal.addEventListener("abort", onAbort, { once: true });
   try {
-    await agent.prompt(workerPrompt.userPrompt);
+    await agent.prompt(workerPrompt.promptMessage);
   } finally {
     steerOpen = false;
     input.setSteerHandler?.(undefined);
