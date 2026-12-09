@@ -101,7 +101,7 @@ async function verifyToolGateReadableReason() {
 function verifyMemoryThreeWayConsistency() {
   runProperty(
     "memory-three-way-consistency",
-    6,
+    8,
     (rng, idx) => ({
       extraRules: Math.floor(rng() * 3),
       seed: idx,

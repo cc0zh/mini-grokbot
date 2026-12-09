@@ -355,6 +355,22 @@ function auditSqlStatement({ sql, args, relPath, line }) {
   return violations;
 }
 
+function extractPreparedSql(callExpr) {
+  if (!callExpr || !ts.isCallExpression(callExpr)) return null;
+  const callee = unwrapExpr(callExpr.expression);
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    callee.name.text === "prepare" &&
+    callExpr.arguments.length >= 1
+  ) {
+    return sqlTemplateToString(callExpr.arguments[0]);
+  }
+  if (ts.isIdentifier(callee) && callee.text === "stmt" && callExpr.arguments.length >= 2) {
+    return sqlTemplateToString(callExpr.arguments[1]);
+  }
+  return null;
+}
+
 function checkEncodedSqlWrites(relPath, sf) {
   if (!relPath.startsWith("src/state/")) return [];
   const violations = [];
@@ -371,16 +387,8 @@ function checkEncodedSqlWrites(relPath, sf) {
     const opensScope = ts.isBlock(node) || ts.isFunctionLike(node);
     if (opensScope) scopes.push(new Map());
 
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      ts.isCallExpression(node.initializer) &&
-      ts.isPropertyAccessExpression(node.initializer.expression) &&
-      node.initializer.expression.name.text === "prepare" &&
-      node.initializer.arguments.length >= 1
-    ) {
-      const sql = sqlTemplateToString(node.initializer.arguments[0]);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const sql = extractPreparedSql(unwrapExpr(node.initializer));
       if (sql) scopes[scopes.length - 1].set(node.name.text, sql);
     }
 
@@ -390,16 +398,8 @@ function checkEncodedSqlWrites(relPath, sf) {
       /^(?:run|get|all)$/.test(node.expression.name.text)
     ) {
       const target = unwrapExpr(node.expression.expression);
-      let sql = null;
-      if (
-        target &&
-        ts.isCallExpression(target) &&
-        ts.isPropertyAccessExpression(target.expression) &&
-        target.expression.name.text === "prepare" &&
-        target.arguments.length >= 1
-      ) {
-        sql = sqlTemplateToString(target.arguments[0]);
-      } else if (target && ts.isIdentifier(target)) {
+      let sql = extractPreparedSql(target);
+      if (!sql && target && ts.isIdentifier(target)) {
         sql = lookupStmtSql(target.text);
       }
       if (sql) {
@@ -612,6 +612,17 @@ function runSelfTests() {
       `,
     },
     {
+      name: "ENCODED_SQL_TEXT catches unencoded stmt(db, sql) INSERT into topics",
+      file: "src/state/command-desk.ts",
+      expectedRule: "ENCODED_SQL_TEXT",
+      code: `
+        stmt(
+          this.db,
+          "INSERT INTO topics (id, title, memory_doc) VALUES (?, ?, ?)",
+        ).run(id, topic.title, encodeText(topic.memoryDoc));
+      `,
+    },
+    {
       name: "TIMER_UNREF catches server setTimeout missing .unref()",
       file: "src/orchestration/desk-events.ts",
       expectedRule: "TIMER_UNREF",
@@ -678,6 +689,10 @@ function runSelfTests() {
         db.prepare(
           "INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at) VALUES ('user_queue', ?, ?, 0, ?, ?, ?)",
         ).run(threadId, itemKey, encodeText(text), payloadJson, now);
+        stmt(
+          this.db,
+          "INSERT INTO topics (id, title, memory_doc) VALUES (?, ?, ?)",
+        ).run(id, encodeText(topic.title), encodeText(topic.memoryDoc));
       `,
     },
     {

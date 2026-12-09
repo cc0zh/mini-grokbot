@@ -461,7 +461,46 @@ function analyze() {
             (ts.isPropertyAccessExpression(node.expression) &&
               node.expression.name.text === "runProperty"))
         ) {
-          hasRunPropertyCall = true;
+          let callValid = true;
+          if (node.arguments.length < 4) {
+            violations.push(
+              `[PBT_LANE] ${rel}: runProperty(...) must pass (name, trials, gen, check)`,
+            );
+            callValid = false;
+          } else {
+            let trialsArg = node.arguments[1];
+            while (
+              ts.isParenthesizedExpression(trialsArg) ||
+              ts.isAsExpression(trialsArg) ||
+              ts.isSatisfiesExpression(trialsArg)
+            ) {
+              trialsArg = trialsArg.expression;
+            }
+            if (ts.isNumericLiteral(trialsArg) && Number(trialsArg.text) < 8) {
+              violations.push(
+                `[PBT_LANE] ${rel}: runProperty trials must be >= 8 (got ${trialsArg.text})`,
+              );
+              callValid = false;
+            }
+            let genArg = node.arguments[2];
+            while (
+              ts.isParenthesizedExpression(genArg) ||
+              ts.isAsExpression(genArg) ||
+              ts.isSatisfiesExpression(genArg)
+            ) {
+              genArg = genArg.expression;
+            }
+            if (
+              (ts.isArrowFunction(genArg) || ts.isFunctionExpression(genArg)) &&
+              genArg.parameters.length === 0
+            ) {
+              violations.push(
+                `[PBT_LANE] ${rel}: runProperty generator must accept (rng, trialIndex) and vary inputs`,
+              );
+              callValid = false;
+            }
+          }
+          if (callValid) hasRunPropertyCall = true;
         }
         if (ts.isIdentifier(node) && BANNED_PBT_MOCK_IDENTIFIER_RE.test(node.text)) {
           violations.push(

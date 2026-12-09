@@ -5,13 +5,19 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import {
+  apiJson,
+  collectTurns,
+  createE2eContext,
+  loginDeskPage,
+  openSseCollector,
+} from "./verify/e2e-harness.mjs";
 import { ensureDistBuilt } from "./verify/ensure-build.mjs";
 import {
   extractLastUserText,
@@ -25,112 +31,11 @@ import { startChild, stopChild } from "./verify/server-process.mjs";
 import { createStageDrawerActions } from "./verify/ui-actions.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
-const results = [];
-const suiteStartedAt = Date.now();
-
-const { values: cli } = parseArgs({
-  options: {
-    screenshots: { type: "string" },
-    build: { type: "boolean", default: false },
-  },
+const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
+  rootDir,
+  totalChecks: 4,
+  title: "E2E Core Loop Summary",
 });
-
-const screenshotDir = cli.screenshots ? resolve(rootDir, cli.screenshots) : null;
-if (screenshotDir) {
-  await mkdir(screenshotDir, { recursive: true });
-}
-
-async function runCheck(id, name, fn) {
-  const t0 = Date.now();
-  try {
-    const detail = await fn();
-    const ms = Date.now() - t0;
-    results.push({ id, name, ok: true, detail, ms });
-    console.log(`PASS [${id}/4] ${name} (${ms}ms): ${detail}`);
-  } catch (error) {
-    const ms = Date.now() - t0;
-    const message = error instanceof Error ? error.message : String(error);
-    results.push({ id, name, ok: false, detail: message, ms });
-    console.error(`FAIL [${id}/4] ${name} (${ms}ms): ${message}`);
-    process.exitCode = 1;
-  }
-}
-
-async function snap(page, fileName) {
-  if (!screenshotDir) return;
-  await page.screenshot({ path: join(screenshotDir, fileName), fullPage: false });
-}
-
-async function apiJson(origin, token, path, init) {
-  const headers = { Authorization: `Bearer ${token}` };
-  if (init?.body) headers["Content-Type"] = "application/json";
-  const res = await fetch(`${origin}${path}`, {
-    ...init,
-    headers: { ...headers, ...init?.headers },
-    signal: AbortSignal.timeout(10_000),
-  });
-  const data = await res.json();
-  return { status: res.status, data };
-}
-
-function startSseCollector(origin, token) {
-  const events = [];
-  const abort = new AbortController();
-  const ready = (async () => {
-    const res = await fetch(`${origin}/api/v1/desk/events`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
-      signal: abort.signal,
-    });
-    assert.equal(res.status, 200, "SSE endpoint must return 200");
-    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buffer = "";
-    let eventName = "";
-    let eventId = "";
-    let dataLines = [];
-    void (async () => {
-      try {
-        while (!abort.signal.aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += value;
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line === "") {
-              if (eventName && dataLines.length > 0) {
-                events.push({
-                  id: eventId,
-                  event: eventName,
-                  data: JSON.parse(dataLines.join("\n")),
-                  ts: Date.now(),
-                });
-              }
-              eventName = "";
-              eventId = "";
-              dataLines = [];
-            } else if (line.startsWith("event:")) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith("id:")) {
-              eventId = line.slice(3).trim();
-            } else if (line.startsWith("data:")) {
-              dataLines.push(line.slice(5).trim());
-            }
-          }
-        }
-      } catch {
-        // Stream aborted cleanly on teardown.
-      }
-    })();
-  })();
-  return { events, ready, stop: () => abort.abort() };
-}
-
-function collectTurns(stdoutText) {
-  return stdoutText
-    .split(/\r?\n/)
-    .filter((line) => line.includes('"type":"desk_turn"'))
-    .map((line) => JSON.parse(line));
-}
 
 function extractRequestText(userStr) {
   const match = userStr.match(/<request>([\s\S]*?)<\/request>/);
@@ -178,7 +83,7 @@ async function resolveAllOpenReviews(page) {
   }
 }
 
-ensureDistBuilt({ rootDir, force: Boolean(cli.build) });
+ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
@@ -521,7 +426,7 @@ try {
     DESK_OPEN_DRY_RUN: "1",
   });
 
-  sseCollector = startSseCollector(running.origin, token);
+  sseCollector = openSseCollector(running.origin, token);
   await sseCollector.ready;
 
   const executablePath = resolveChromiumExecutable();
@@ -531,9 +436,7 @@ try {
 
   // Check 1: Quiet rail, <500ms async send, live SSE streaming & approval dispatch golden loop.
   await runCheck(1, "安静右栏、<500ms 异步受理、实时 SSE 流式直播与派发审批闭环", async () => {
-    await page.goto(running.origin, { waitUntil: "networkidle" });
-    await page.fill("#access-token", token);
-    await page.click('button[type="submit"]');
+    await loginDeskPage(page, running.origin, token);
 
     await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
     await page.getByTestId("desk-center").waitFor({ state: "visible", timeout: 10_000 });
@@ -1124,12 +1027,4 @@ try {
   await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 }
 
-const totalMs = Date.now() - suiteStartedAt;
-console.log(`\n=== E2E Core Loop Summary (${totalMs}ms) ===`);
-for (const r of results) {
-  console.log(`${r.ok ? "PASS" : "FAIL"} [${r.id}/4] ${r.name} (${r.ms}ms) — ${r.detail}`);
-}
-
-if (results.some((r) => !r.ok) || results.length !== 4) {
-  process.exitCode = 1;
-}
+printSummary();

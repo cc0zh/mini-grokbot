@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import { createE2eContext, loginDeskPage } from "./verify/e2e-harness.mjs";
 import { ensureDistBuilt } from "./verify/ensure-build.mjs";
 import {
   extractLastUserText,
@@ -18,45 +18,18 @@ import {
 import { startChild, stopChild } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
-const results = [];
-const TOTAL_CHECKS = 4;
-
-const { values: cli } = parseArgs({
-  options: {
-    screenshots: { type: "string" },
-    build: { type: "boolean", default: false },
-  },
+const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
+  rootDir,
+  totalChecks: 4,
+  title: "E2E Journey 2: Workspace, Memory & Schedules Summary",
 });
-
-const screenshotDir = cli.screenshots ? resolve(rootDir, cli.screenshots) : null;
-if (screenshotDir) {
-  await mkdir(screenshotDir, { recursive: true });
-}
-
-async function runCheck(id, name, fn) {
-  try {
-    const detail = await fn();
-    results.push({ id, name, ok: true, detail });
-    console.log(`PASS [${id}/${TOTAL_CHECKS}] ${name}: ${detail}`);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    results.push({ id, name, ok: false, detail: message });
-    console.error(`FAIL [${id}/${TOTAL_CHECKS}] ${name}: ${message}`);
-    process.exitCode = 1;
-  }
-}
-
-async function snap(page, fileName) {
-  if (!screenshotDir) return;
-  await page.screenshot({ path: join(screenshotDir, fileName), fullPage: false });
-}
 
 async function selectTopic(page, topicId) {
   await page.getByTestId("topic-selector").click();
   await page.getByTestId(`topic-option-${topicId}`).click();
 }
 
-ensureDistBuilt({ rootDir, force: Boolean(cli.build) });
+ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
@@ -189,9 +162,7 @@ try {
   });
   const page = await context.newPage();
 
-  await page.goto(`${running.origin}/`, { waitUntil: "domcontentloaded" });
-  await page.fill("#access-token", token);
-  await page.click('button[type="submit"]');
+  await loginDeskPage(page, `${running.origin}/`, token, { waitUntil: "domcontentloaded" });
   await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
 
   // Check 1: Runtime badge, progressive Topic creation, local folder picker & Topic CRUD
@@ -662,12 +633,4 @@ try {
   await rm(tempDir, { recursive: true, force: true });
 }
 
-console.log("\n=== E2E Journey 2: Workspace, Memory & Schedules Summary ===");
-for (const item of results) {
-  console.log(
-    `${item.ok ? "PASS" : "FAIL"} [${item.id}/${TOTAL_CHECKS}] ${item.name} — ${item.detail}`,
-  );
-}
-if (results.length !== TOTAL_CHECKS || results.some((r) => !r.ok)) {
-  process.exitCode = 1;
-}
+printSummary();

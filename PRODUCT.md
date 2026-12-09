@@ -21,4 +21,4 @@
 2. **Quiet by Default**: When `attentionItems.length === 0`, the Attention Deck (`data-testid="desk-right-rail"`) renders zero children (`data-empty="true"`).
 3. **Zero Prompt Leakage**: Internal fast-lane annotation prompts (containing 36-char `blockId` UUIDs) must render as clean, human-readable revision cards in the timeline.
 4. **Mixed-Initiative Co-Authoring**: Checkstates and annotations survive in-place Worker block revisions; remote page updates stage non-destructively while the user is actively editing a block.
-5. **Verification Gates**: All static checks (`pnpm check`: `arch:check`, `audit:v2`, `lint`, `typecheck`) and Playwright E2E gates (`verify:p1`–`verify:p5`) must remain green.
+5. **Verification Gates**: All static checks (`pnpm check`: `arch:check`, `audit:v2`, `lint`, `audit:agents`, `typecheck`), PBT (`pnpm run verify:pbt`), black-box cases (`pnpm test`), and consolidated Playwright E2E journeys (`pnpm run verify:e2e`) must remain green.

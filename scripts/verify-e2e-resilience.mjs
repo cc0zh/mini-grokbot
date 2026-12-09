@@ -4,11 +4,11 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
+import { apiJson, collectTurns, createE2eContext, loginDeskPage } from "./verify/e2e-harness.mjs";
 import { ensureDistBuilt } from "./verify/ensure-build.mjs";
 import {
   extractLastUserText,
@@ -23,54 +23,11 @@ import {
 import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
-const results = [];
-const suiteStart = Date.now();
-
-const { values: cli } = parseArgs({
-  options: {
-    screenshots: { type: "string" },
-    build: { type: "boolean", default: false },
-  },
+const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
+  rootDir,
+  totalChecks: 4,
+  title: "E2E Journey 3: Resilience & Crash Recovery",
 });
-
-const screenshotDir = cli.screenshots ? resolve(rootDir, cli.screenshots) : null;
-if (screenshotDir) {
-  await mkdir(screenshotDir, { recursive: true });
-}
-
-async function runCheck(id, name, fn) {
-  const t0 = Date.now();
-  try {
-    const detail = await fn();
-    const ms = Date.now() - t0;
-    results.push({ id, name, ok: true, detail, ms });
-    console.log(`PASS [${id}/4] ${name} (${ms}ms): ${detail}`);
-  } catch (error) {
-    const ms = Date.now() - t0;
-    const message = error instanceof Error ? error.message : String(error);
-    results.push({ id, name, ok: false, detail: message, ms });
-    console.error(`FAIL [${id}/4] ${name} (${ms}ms): ${message}`);
-    process.exitCode = 1;
-  }
-}
-
-async function snap(page, fileName) {
-  if (!screenshotDir) return;
-  await page.screenshot({ path: join(screenshotDir, fileName), fullPage: false });
-}
-
-async function apiJson(origin, token, path, init) {
-  const headers = { Authorization: `Bearer ${token}` };
-  if (init?.body) headers["Content-Type"] = "application/json";
-  const t0 = Date.now();
-  const res = await fetch(`${origin}${path}`, {
-    ...init,
-    headers: { ...headers, ...init?.headers },
-    signal: AbortSignal.timeout(10_000),
-  });
-  const data = await res.json();
-  return { status: res.status, data, ms: Date.now() - t0 };
-}
 
 async function waitUntil(fn, { timeoutMs = 10_000, intervalMs = 60, label = "condition" } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -90,21 +47,8 @@ async function waitUntil(fn, { timeoutMs = 10_000, intervalMs = 60, label = "con
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms${suffix}`);
 }
 
-function collectTurns(stdoutText) {
-  return stdoutText
-    .split(/\r?\n/)
-    .filter((line) => line.includes('"type":"desk_turn"'))
-    .map((line) => JSON.parse(line));
-}
-
-async function loginToDesk(page, origin, token) {
-  await page.goto(origin, { waitUntil: "networkidle" });
-  await page.fill("#access-token", token);
-  await page.click('button[type="submit"]');
-}
-
 // Ensure dist/ is built before launching real servers + Chromium.
-ensureDistBuilt({ rootDir, force: Boolean(cli.build) });
+ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { openDatabase } = await import("../dist/state/db.js");
 const { CommandDeskStore } = await import("../dist/state/command-desk.js");
@@ -397,7 +341,7 @@ try {
 
   // Check 1: Worker waiting_user decision closure loop & background resume (absorbs p4 Check 1).
   await runCheck(1, "Worker waiting_user decision closure loop & background resume", async () => {
-    await loginToDesk(page, runningA.origin, token);
+    await loginDeskPage(page, runningA.origin, token);
     await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
     await page.getByTestId("topic-selector").click();
@@ -576,7 +520,7 @@ try {
     // Verify rendered timeline in Chromium preserves both steer + callback preemption without error banner.
     const pageSteer = await context.newPage();
     try {
-      await loginToDesk(pageSteer, runningSteer.origin, token);
+      await loginDeskPage(pageSteer, runningSteer.origin, token);
       await pageSteer
         .getByTestId("secretary-timeline")
         .waitFor({ state: "visible", timeout: 10_000 });
@@ -789,7 +733,7 @@ try {
 
     const pageB = await context.newPage();
     try {
-      await loginToDesk(pageB, runningB2.origin, token);
+      await loginDeskPage(pageB, runningB2.origin, token);
 
       await pageB.locator('[data-attention-type="STALLED_OR_ERROR"]').first().waitFor({
         state: "visible",
@@ -893,12 +837,4 @@ try {
   await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 }
 
-const totalMs = Date.now() - suiteStart;
-console.log(`\n=== E2E Journey 3: Resilience & Crash Recovery (${totalMs}ms) ===`);
-for (const r of results) {
-  console.log(`${r.ok ? "🟢" : "🔴"} [${r.id}/4] ${r.name} (${r.ms}ms) — ${r.detail}`);
-}
-
-if (results.some((r) => !r.ok) || results.length !== 4) {
-  process.exitCode = 1;
-}
+printSummary({ passIcon: "🟢", failIcon: "🔴" });
