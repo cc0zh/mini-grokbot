@@ -17,11 +17,14 @@ import {
   type CheckpointFileChange,
   type CheckpointKind,
   checkpointSchema,
+  deskRewindCheckpointPreviewSchema,
   type FileExplainEntry,
   fileExplainEntrySchema,
   normalizeWorkspaceRelPath,
 } from "../contracts/index.js";
+import { listAgentMemoriesAfterCheckpoint } from "./memory.js";
 import { decodeText, encodeText, stmt } from "./storage-text.js";
+import { getTaskMeta, isMessageExcludedByRewind } from "./task-meta.js";
 import {
   hashFileCached,
   resolveSafeWorkspacePath,
@@ -482,4 +485,115 @@ export function rewindToCheckpoint(
   } finally {
     if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
   }
+}
+
+function resolveCheckpointMessageCutoff(
+  db: DatabaseSync,
+  workspacePath: string,
+  target: Checkpoint,
+): number {
+  if (!target.taskId) return 0;
+  if (target.transcriptRelPath) {
+    const abs = path.join(workspacePath, ...target.transcriptRelPath.split("/"));
+    if (existsSync(abs)) {
+      try {
+        const raw = JSON.parse(readFileSync(abs, "utf8")) as {
+          messages?: Array<{ position?: unknown }>;
+        };
+        if (Array.isArray(raw.messages) && raw.messages.length > 0) {
+          return raw.messages.length;
+        }
+      } catch {
+        // Fallback to DB timestamp lookup below
+      }
+    }
+  }
+  const row = stmt(
+    db,
+    "SELECT MAX(position) AS pos FROM messages WHERE thread_id = ? AND created_at <= ?",
+  ).get(target.taskId, target.createdAt);
+  return typeof row?.pos === "number" ? row.pos : 0;
+}
+
+export function previewCheckpointRewind(
+  db: DatabaseSync,
+  workspacePath: string | null | undefined,
+  checkpointId: string,
+):
+  | {
+      ok: true;
+      preview: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
+      cutoffPosition: number;
+      maxCurrentPosition: number;
+    }
+  | { ok: false; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  const target = getCheckpointById(db, checkpointId);
+  if (!target) return { ok: false, code: "checkpoint_not_found" };
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${checkpointId}.json`);
+  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
+  let parsed: PersistedCheckpointManifest;
+  try {
+    parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
+  } catch {
+    return { ok: false, code: "manifest_missing" };
+  }
+  const targetTree = parsed.treeManifest ?? {};
+  const currentManifest = scanWorkspaceManifest(workspacePath);
+  const fileChanges = diffManifests(currentManifest, targetTree).map((f) => ({
+    path: f.path,
+    change: f.change,
+  }));
+
+  let cutoffPosition = 0;
+  let maxCurrentPosition = 0;
+  const excludedSnippets: string[] = [];
+  let excludedMessageCount = 0;
+
+  if (target.taskId) {
+    cutoffPosition = resolveCheckpointMessageCutoff(db, workspacePath, target);
+    const meta = getTaskMeta(db, target.taskId);
+    const rows = stmt(
+      db,
+      "SELECT position, text, bot_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position ASC",
+    ).all(target.taskId, cutoffPosition);
+    for (const row of rows) {
+      const pos = Number(row.position);
+      if (pos > maxCurrentPosition) maxCurrentPosition = pos;
+      if (isMessageExcludedByRewind(pos, meta?.rewoundMessageRanges)) continue;
+      excludedMessageCount += 1;
+      if (excludedSnippets.length < 6) {
+        const prefix = row.bot_id ? "[AI]" : "[你]";
+        const clean = String(decodeText(row.text)).replace(/\s+/g, " ").trim().slice(0, 80);
+        if (clean) excludedSnippets.push(`${prefix} ${clean}`);
+      }
+    }
+  }
+
+  const agentMemories = listAgentMemoriesAfterCheckpoint(
+    db,
+    target.topicId,
+    target.createdAt,
+    target.id,
+  ).map((m) => ({
+    id: m.id,
+    summary: m.summary,
+    createdAt: m.createdAt,
+  }));
+
+  return {
+    ok: true,
+    cutoffPosition,
+    maxCurrentPosition,
+    preview: deskRewindCheckpointPreviewSchema.parse({
+      dryRun: true,
+      targetCheckpoint: target,
+      fileChanges,
+      excludedMessageCount,
+      excludedMessageSnippets: excludedSnippets,
+      agentMemoriesToRevert: agentMemories,
+    }),
+  };
 }

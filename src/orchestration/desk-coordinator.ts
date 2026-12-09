@@ -532,8 +532,8 @@ export class DeskCoordinator {
 
   explainFile = (topicId: string, relPath: string) => explainFileOp(this.ctx, topicId, relPath);
 
-  rewindCheckpoint = (checkpointId: string, note?: string) =>
-    rewindCheckpointOp(this.ctx, checkpointId, note);
+  rewindCheckpoint = (checkpointId: string, options?: Parameters<typeof rewindCheckpointOp>[2]) =>
+    rewindCheckpointOp(this.ctx, checkpointId, options);
 
   runWatchdogTick(nowMs?: number) {
     return this.taskWatchdog.tick(nowMs);

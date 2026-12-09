@@ -6,19 +6,25 @@ import type {
   DeskTopicView,
   DeskUpdateTaskMetaBody,
   FileExplainEntry,
+  RewindCheckpointMode,
   SessionHandoffResult,
   StageLoopView,
   StandaloneSession,
   TaskMeta,
   Topic,
 } from "../contracts/index.js";
-import { V1_CAPABILITY_PACK_IDS } from "../contracts/index.js";
+import {
+  type deskRewindCheckpointPreviewSchema,
+  V1_CAPABILITY_PACK_IDS,
+} from "../contracts/index.js";
 import {
   explainProjectFile,
   getCheckpointById,
   listProjectCheckpoints,
+  previewCheckpointRewind,
   rewindToCheckpoint,
 } from "../state/checkpoints.js";
+import { deleteOwnerMemoryItem } from "../state/memory.js";
 import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
 import {
   buildStageLoopView,
@@ -28,7 +34,7 @@ import {
 } from "../state/task-meta.js";
 import { provisionManagedWorkspaceDir } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { syncAllMirrorsForTopicOp } from "./memory-operations.js";
+import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 
 export function createTopicOp(
@@ -192,19 +198,45 @@ export function explainFileOp(
 export function rewindCheckpointOp(
   ctx: DeskRuntimeContext,
   checkpointId: string,
-  note?: string,
+  options?: {
+    note?: string;
+    mode?: RewindCheckpointMode;
+    dryRun?: boolean;
+    revertMemoryIds?: string[];
+  },
 ):
   | {
       status: 200;
-      data: {
-        rewoundTo: Checkpoint;
-        backupCheckpoint: Checkpoint;
-        rewindCheckpoint: Checkpoint;
-        restoredFiles: string[];
-      };
+      data:
+        | ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>
+        | {
+            rewoundTo: Checkpoint;
+            backupCheckpoint: Checkpoint;
+            rewindCheckpoint: Checkpoint;
+            restoredFiles: string[];
+            mode: RewindCheckpointMode;
+            excludedMessageCount: number;
+            revertedMemoryIds: string[];
+          };
     }
   | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" }
   | { status: 409; code: "worker_running" } {
+  const note = options?.note;
+  const mode: RewindCheckpointMode = options?.mode ?? "files_only";
+
+  if (options?.dryRun === true) {
+    const previewRes = ctx.store.transaction(() => {
+      const cp = getCheckpointById(ctx.db, checkpointId);
+      if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+      const topic = ctx.store.getTopic(cp.topicId);
+      if (!topic?.workspacePath)
+        return { ok: false as const, code: "workspace_not_bound" as const };
+      return previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId);
+    }, "BEGIN");
+    if (!previewRes.ok) return { status: 404, code: previewRes.code };
+    return { status: 200, data: previewRes.preview };
+  }
+
   const res = ctx.store.transaction(() => {
     const cp = getCheckpointById(ctx.db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
@@ -216,18 +248,68 @@ export function rewindCheckpointOp(
     if (runningWorkers.length > 0) {
       return { ok: false as const, code: "worker_running" as const };
     }
+    const pre = previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId);
     const rewound = rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
-    if (rewound.ok && cp.taskId) {
+    if (!rewound.ok) return rewound;
+
+    let excludedMessageCount = 0;
+    const shouldRewindContext = mode === "files_and_context" || mode === "full";
+    const addRewoundRange =
+      shouldRewindContext && pre.ok && cp.taskId && pre.maxCurrentPosition > pre.cutoffPosition
+        ? {
+            fromPosition: pre.cutoffPosition + 1,
+            toPosition: pre.maxCurrentPosition,
+            checkpointId: cp.id,
+          }
+        : undefined;
+    if (addRewoundRange && pre.ok) {
+      excludedMessageCount = pre.preview.excludedMessageCount;
+    }
+
+    const revertedMemoryIds: string[] = [];
+    const eligibleMemoryIds = new Set(
+      pre.ok ? pre.preview.agentMemoriesToRevert.map((m) => m.id) : [],
+    );
+    const requestedMemoryIds =
+      mode === "full"
+        ? [...eligibleMemoryIds]
+        : (options?.revertMemoryIds ?? []).filter((mid) => eligibleMemoryIds.has(mid));
+    for (const mid of requestedMemoryIds) {
+      const deleted = deleteOwnerMemoryItem(ctx.db, mid);
+      if (deleted.ok) revertedMemoryIds.push(mid);
+    }
+
+    if (cp.taskId) {
+      const suffixParts: string[] = [];
+      if (excludedMessageCount > 0) suffixParts.push(`屏蔽 ${excludedMessageCount} 条后续对话`);
+      if (revertedMemoryIds.length > 0)
+        suffixParts.push(`撤回 ${revertedMemoryIds.length} 条 AI 笔记`);
+      const suffix = suffixParts.length > 0 ? `（${suffixParts.join("，")}）` : "";
       updateTaskMeta(ctx.db, topic.stages, cp.taskId, {
         bounce: true,
-        note: note?.trim() ? `Checkpoint 回退：${note.trim()}` : "Checkpoint 回退重做",
+        note: note?.trim()
+          ? `Checkpoint 回退：${note.trim()}${suffix}`
+          : `Checkpoint 回退重做${suffix}`,
+        ...(addRewoundRange ? { addRewoundRange } : {}),
       });
     }
-    return rewound;
+    return {
+      ...rewound,
+      mode,
+      excludedMessageCount,
+      revertedMemoryIds,
+    };
   });
   if (!res.ok) {
     if (res.code === "worker_running") return { status: 409, code: "worker_running" as const };
     return { status: 404, code: res.code };
+  }
+  if (res.revertedMemoryIds.length > 0) {
+    syncMirrorsForScope(ctx, "topic", res.rewoundTo.topicId);
+    ctx.emitUpdate("memory_updated", {
+      topicId: res.rewoundTo.topicId,
+      ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
+    });
   }
   ctx.emitUpdate("checkpoint_updated", {
     topicId: res.rewoundTo.topicId,
@@ -240,6 +322,9 @@ export function rewindCheckpointOp(
       backupCheckpoint: res.backupCheckpoint,
       rewindCheckpoint: res.rewindCheckpoint,
       restoredFiles: res.restoredFiles,
+      mode: res.mode,
+      excludedMessageCount: res.excludedMessageCount,
+      revertedMemoryIds: res.revertedMemoryIds,
     },
   };
 }

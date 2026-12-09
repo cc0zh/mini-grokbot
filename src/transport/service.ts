@@ -382,7 +382,12 @@ export function createService({
         : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
     }
     if (act.action === "rewind_checkpoint") {
-      const res = desk.rewindCheckpoint(act.checkpointId, act.note);
+      const res = desk.rewindCheckpoint(act.checkpointId, {
+        ...(act.note !== undefined ? { note: act.note } : {}),
+        ...(act.mode !== undefined ? { mode: act.mode } : {}),
+        ...(act.dryRun !== undefined ? { dryRun: act.dryRun } : {}),
+        ...(act.revertMemoryIds !== undefined ? { revertMemoryIds: act.revertMemoryIds } : {}),
+      });
       return res.status === 200
         ? c.json(ep.deskAction.json[200].parse(res.data), 200)
         : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);

@@ -495,3 +495,24 @@ export function listActiveExperienceIndexForPrompt(
     .map(rowToMemoryItem)
     .map(toSummaryItem);
 }
+
+export function listAgentMemoriesAfterCheckpoint(
+  db: DatabaseSync,
+  topicId: string,
+  afterCreatedAt: string,
+  excludeCheckpointId: string,
+): MemoryItem[] {
+  return stmt(
+    db,
+    `SELECT * FROM memory_items
+     WHERE scope = 'topic'
+       AND topic_id = ?
+       AND source = 'agent_inferred'
+       AND status = 'active'
+       AND created_at > ?
+       AND (checkpoint_id IS NULL OR checkpoint_id <> ?)
+     ORDER BY created_at DESC, rowid DESC`,
+  )
+    .all(topicId, afterCreatedAt, excludeCheckpointId)
+    .map(rowToMemoryItem);
+}

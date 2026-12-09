@@ -1,6 +1,8 @@
 import { Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
+  deskRewindCheckpointPreviewSchema,
+  RewindCheckpointMode,
   StageLoopItem,
   StageLoopNode,
   StageLoopStatusBucket,
@@ -104,6 +106,7 @@ export function StageLoopView({
   onJumpToOrigin,
   onOpenFile,
   onOpenTaskThread,
+  onPreviewRewindCheckpoint,
   onRewindCheckpoint,
   onResolveReview,
 }: {
@@ -113,7 +116,13 @@ export function StageLoopView({
   onJumpToOrigin: (sessionId: string, messageId: string | null) => void;
   onOpenFile: (relPath: string) => void;
   onOpenTaskThread: (taskId: string) => void;
-  onRewindCheckpoint: (checkpointId: string) => Promise<unknown>;
+  onPreviewRewindCheckpoint: (
+    checkpointId: string,
+  ) => Promise<ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>>;
+  onRewindCheckpoint: (
+    checkpointId: string,
+    options?: { note?: string; mode?: RewindCheckpointMode; revertMemoryIds?: string[] },
+  ) => Promise<unknown>;
   onResolveReview?: (
     attentionId: string,
     decision: "resolve" | "reject",
@@ -570,8 +579,9 @@ export function StageLoopView({
         onJumpToOrigin={onJumpToOrigin}
         onOpenFile={onOpenFile}
         onOpenTaskThread={onOpenTaskThread}
-        onRewindCheckpoint={async (cpId) => {
-          await onRewindCheckpoint(cpId);
+        onPreviewRewindCheckpoint={onPreviewRewindCheckpoint}
+        onRewindCheckpoint={async (cpId, opts) => {
+          await onRewindCheckpoint(cpId, opts);
           await loadView();
         }}
         onResolveReview={

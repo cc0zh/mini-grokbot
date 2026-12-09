@@ -272,20 +272,66 @@ export default async function verifyV2ClosureLoop() {
     assert.equal(loop3.json.items[0].reviewState, "approved");
     assert.equal(loop3.json.items[0].pendingReviewAttentionId, null);
 
-    // 4. Rewind checkpoint -> deterministically increments bounceCount again
-    const firstCp = loop3.json.items[0].checkpoints[0];
-    assert(firstCp, "checkpoint must exist for rewind test");
+    // 4. Dry-run preview & synchronized rewind (files_and_context) on earlier checkpoint
+    const cps = [...loop3.json.items[0].checkpoints].sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt),
+    );
+    assert(cps.length >= 2, `expected >= 2 checkpoints before rewind, got ${cps.length}`);
+    const earlierCp = cps[0];
+
+    // Owner-written rule created after earlierCp must NEVER be offered for revert
+    const ownerRule = await api("POST", "/api/v1/desk/memory", {
+      action: "create",
+      scope: "topic",
+      topicId: "proj-a",
+      kind: "rule",
+      summary: "禁止编造压测数据",
+      detail: "所有指标必须有实测来源",
+    });
+    assert.equal(ownerRule.status, 201);
+
+    const preview = await api("POST", "/api/v1/desk/actions", {
+      action: "rewind_checkpoint",
+      checkpointId: earlierCp.id,
+      dryRun: true,
+    });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.json.dryRun, true);
+    assert(
+      preview.json.fileChanges.some((f) => f.path === "doc.md"),
+      "dryRun preview must report doc.md file impact",
+    );
+    assert(
+      preview.json.excludedMessageCount > 0,
+      `dryRun preview must count post-checkpoint messages to exclude, got ${preview.json.excludedMessageCount}`,
+    );
+    assert(
+      !preview.json.agentMemoriesToRevert.some((m) => m.id === ownerRule.json.id),
+      "owner-written rule must never appear in agentMemoriesToRevert",
+    );
+
     const rw = await api("POST", "/api/v1/desk/actions", {
       action: "rewind_checkpoint",
-      checkpointId: firstCp.id,
+      checkpointId: earlierCp.id,
+      mode: "files_and_context",
       note: "回退对照初版",
     });
     assert.equal(rw.status, 200);
+    assert.equal(rw.json.mode, "files_and_context");
+    assert(
+      rw.json.excludedMessageCount > 0,
+      "files_and_context rewind must exclude post-checkpoint detour messages",
+    );
     const loop4 = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
     assert.equal(
       loop4.json.items[0].bounceCount,
       2,
       "rewind must deterministically increment bounceCount",
+    );
+    const memAfter = await api("GET", "/api/v1/desk/memory?scope=topic&topicId=proj-a");
+    assert(
+      memAfter.json.items.some((m) => m.id === ownerRule.json.id),
+      "owner-written rule must survive rewind intact",
     );
 
     // 5. Dispatch read-only task in proj-b -> verify global __all__ stage-loop aggregates both topics

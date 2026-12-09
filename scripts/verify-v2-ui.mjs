@@ -409,6 +409,10 @@ try {
     await rewindBtn.waitFor({ state: "visible" });
     await rewindBtn.click();
 
+    await page.getByTestId("drawer-rewind-confirm-panel").waitFor({ state: "visible" });
+    await snap(page, "05-rewind-confirm-panel.png");
+    await page.getByTestId("drawer-rewind-confirm-btn").click();
+
     await page.waitForFunction(() => {
       const text = document.querySelector('[data-testid="stage-node-drawer"]')?.textContent ?? "";
       return text.includes("回退至检查点");

@@ -1,7 +1,19 @@
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, FileText, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
-import type { StageLoopItem } from "../../contracts/index.js";
+import type {
+  deskRewindCheckpointPreviewSchema,
+  RewindCheckpointMode,
+  StageLoopItem,
+} from "../../contracts/index.js";
 import { dateTimeFormatter } from "./meta.js";
+
+type RewindPreview = ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
+
+const FILE_CHANGE_LABEL: Record<"added" | "modified" | "deleted", string> = {
+  added: "恢复",
+  modified: "改回",
+  deleted: "移除",
+};
 
 const BUCKET_LABEL: Record<StageLoopItem["bucket"], string> = {
   waiting_user: "等你拍板",
@@ -26,6 +38,7 @@ export function StageNodeDrawer({
   onJumpToOrigin,
   onOpenFile,
   onOpenTaskThread,
+  onPreviewRewindCheckpoint,
   onRewindCheckpoint,
   onResolveReview,
 }: {
@@ -37,12 +50,22 @@ export function StageNodeDrawer({
   onJumpToOrigin: (sessionId: string, messageId: string | null) => void;
   onOpenFile: (relPath: string) => void;
   onOpenTaskThread: (taskId: string) => void;
-  onRewindCheckpoint: (checkpointId: string) => Promise<void>;
+  onPreviewRewindCheckpoint: (checkpointId: string) => Promise<RewindPreview>;
+  onRewindCheckpoint: (
+    checkpointId: string,
+    options?: { note?: string; mode?: RewindCheckpointMode; revertMemoryIds?: string[] },
+  ) => Promise<void>;
   onResolveReview?:
     | ((attentionId: string, decision: "resolve" | "reject", note?: string) => Promise<void>)
     | undefined;
 }) {
   const [rewindingId, setRewindingId] = useState<string | null>(null);
+  const [previewingId, setPreviewingId] = useState<string | null>(null);
+  const [rewindPreview, setRewindPreview] = useState<RewindPreview | null>(null);
+  const [rewindMode, setRewindMode] = useState<"files_and_context" | "files_only">(
+    "files_and_context",
+  );
+  const [selectedMemoryIds, setSelectedMemoryIds] = useState<string[]>([]);
   const [reviewNote, setReviewNote] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
 
@@ -293,16 +316,168 @@ export function StageNodeDrawer({
                   <button
                     type="button"
                     data-testid={`drawer-rewind-${cp.id}`}
-                    disabled={rewindingId === cp.id}
+                    disabled={rewindingId === cp.id || previewingId === cp.id}
                     onClick={() => {
-                      setRewindingId(cp.id);
-                      void onRewindCheckpoint(cp.id).finally(() => setRewindingId(null));
+                      if (rewindPreview?.targetCheckpoint.id === cp.id) {
+                        setRewindPreview(null);
+                        return;
+                      }
+                      setPreviewingId(cp.id);
+                      void onPreviewRewindCheckpoint(cp.id)
+                        .then((preview) => {
+                          setRewindPreview(preview);
+                          setRewindMode("files_and_context");
+                          setSelectedMemoryIds([]);
+                        })
+                        .finally(() => setPreviewingId(null));
                     }}
                     className="apple-press mt-2 inline-flex items-center gap-1 rounded-md bg-warning/15 px-2 py-0.5 font-medium text-warning hover:bg-warning/25 disabled:opacity-50"
                   >
                     <RotateCcw size={11} />
-                    <span>{rewindingId === cp.id ? "回退中…" : "Rewind 回退到此版"}</span>
+                    <span>
+                      {previewingId === cp.id
+                        ? "检查影响中…"
+                        : rewindingId === cp.id
+                          ? "回退中…"
+                          : "Rewind 回退到此版"}
+                    </span>
                   </button>
+
+                  {rewindPreview?.targetCheckpoint.id === cp.id ? (
+                    <div
+                      data-testid="drawer-rewind-confirm-panel"
+                      className="mt-2.5 space-y-2 rounded-lg border border-warning/35 bg-warning/[0.06] p-2.5 text-[11px]"
+                    >
+                      <div className="font-semibold text-foreground">
+                        确认回退范围（不会删历史）
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="drawer-rewind-mode-files_and_context"
+                          onClick={() => setRewindMode("files_and_context")}
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
+                            rewindMode === "files_and_context"
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-secondary text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          文件 + 对话（推荐）
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="drawer-rewind-mode-files_only"
+                          onClick={() => setRewindMode("files_only")}
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition ${
+                            rewindMode === "files_only"
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-secondary text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          仅回退文件
+                        </button>
+                      </div>
+
+                      <div className="space-y-1 text-[10px] text-muted-foreground">
+                        <div>
+                          <span className="font-medium text-foreground">文件影响：</span>
+                          {rewindPreview.fileChanges.length === 0
+                            ? "当前目录与该检查点一致（0 变更）"
+                            : `${rewindPreview.fileChanges.length} 个文件将变动`}
+                        </div>
+                        {rewindPreview.fileChanges.length > 0 ? (
+                          <div className="max-h-20 space-y-0.5 overflow-y-auto rounded bg-background/80 p-1.5 font-mono">
+                            {rewindPreview.fileChanges.map((fc) => (
+                              <div
+                                key={`${fc.change}-${fc.path}`}
+                                className={
+                                  fc.change === "deleted"
+                                    ? "text-destructive"
+                                    : "text-foreground/85"
+                                }
+                              >
+                                [{FILE_CHANGE_LABEL[fc.change]}] {fc.path}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {rewindMode === "files_and_context" ? (
+                          <div>
+                            <span className="font-medium text-foreground">对话影响：</span>
+                            {rewindPreview.excludedMessageCount > 0
+                              ? `将屏蔽此后 ${rewindPreview.excludedMessageCount} 条对话（页面保留灰显，模型不再读取）`
+                              : "无后续新增对话需要屏蔽"}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {rewindPreview.agentMemoriesToRevert.length > 0 ? (
+                        <div className="space-y-1 rounded bg-background/80 p-1.5 text-[10px]">
+                          <div className="font-medium text-foreground">
+                            可选：同时撤回此后 AI 自动记的笔记（不动你手写的规则）
+                          </div>
+                          {rewindPreview.agentMemoriesToRevert.map((mem) => {
+                            const checked = selectedMemoryIds.includes(mem.id);
+                            return (
+                              <label
+                                key={mem.id}
+                                className="flex cursor-pointer items-start gap-1.5 text-muted-foreground"
+                              >
+                                <input
+                                  type="checkbox"
+                                  data-testid={`drawer-rewind-mem-${mem.id}`}
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    setSelectedMemoryIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, mem.id]
+                                        : prev.filter((id) => id !== mem.id),
+                                    );
+                                  }}
+                                  className="mt-0.5"
+                                />
+                                <span className="leading-snug text-foreground/90">
+                                  {mem.summary}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+
+                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          data-testid="drawer-rewind-cancel-btn"
+                          onClick={() => setRewindPreview(null)}
+                          className="rounded-md px-2 py-1 text-[11px] text-muted-foreground hover:bg-secondary"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="drawer-rewind-confirm-btn"
+                          disabled={rewindingId === cp.id}
+                          onClick={() => {
+                            setRewindingId(cp.id);
+                            void onRewindCheckpoint(cp.id, {
+                              mode: rewindMode,
+                              ...(selectedMemoryIds.length > 0
+                                ? { revertMemoryIds: selectedMemoryIds }
+                                : {}),
+                            })
+                              .then(() => setRewindPreview(null))
+                              .finally(() => setRewindingId(null));
+                          }}
+                          className="apple-press rounded-md bg-warning px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                        >
+                          {rewindingId === cp.id ? "回退中…" : "确认回退"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

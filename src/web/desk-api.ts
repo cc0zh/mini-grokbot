@@ -18,6 +18,7 @@ import {
   deskListCheckpointsResponseSchema,
   deskOpenMemoryMirrorResponseSchema,
   deskResolveAttentionResponseSchema,
+  deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
   deskRunScheduleResponseSchema,
   deskSseEvents,
@@ -29,6 +30,7 @@ import {
   type MemoryScope,
   type MemoryStatus,
   memoryItemSchema,
+  type RewindCheckpointMode,
   scheduleSchema,
   sessionHandoffResultSchema,
   stageLoopViewSchema,
@@ -316,12 +318,36 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async rewindCheckpoint(checkpointId: string, note?: string) {
+    async previewRewindCheckpoint(checkpointId: string) {
+      return deskRewindCheckpointPreviewSchema.parse(
+        await postAction({
+          action: "rewind_checkpoint",
+          checkpointId,
+          dryRun: true,
+        }),
+      );
+    },
+
+    async rewindCheckpoint(
+      checkpointId: string,
+      options?:
+        | string
+        | {
+            note?: string;
+            mode?: RewindCheckpointMode;
+            revertMemoryIds?: string[];
+          },
+    ) {
+      const normalized = typeof options === "string" ? { note: options } : (options ?? {});
       return deskRewindCheckpointResponseSchema.parse(
         await postAction({
           action: "rewind_checkpoint",
           checkpointId,
-          ...(note?.trim() ? { note: note.trim() } : {}),
+          ...(normalized.note?.trim() ? { note: normalized.note.trim() } : {}),
+          ...(normalized.mode ? { mode: normalized.mode } : {}),
+          ...(normalized.revertMemoryIds && normalized.revertMemoryIds.length > 0
+            ? { revertMemoryIds: normalized.revertMemoryIds }
+            : {}),
         }),
       );
     },

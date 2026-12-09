@@ -21,6 +21,7 @@ import {
 import {
   adjustTaskActiveExecCount,
   getTaskMeta,
+  isMessageExcludedByRewind,
   updateTaskMeta,
   validateTaskStage,
 } from "../state/task-meta.js";
@@ -147,7 +148,10 @@ export async function executeWorkerTurnOp(
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void,
 ): Promise<WorkerTurnOutcome> {
   const workerHistory = ctx.store.transaction(() => {
-    const msgs = ctx.store.listMessages(worker.id);
+    const taskMeta = getTaskMeta(ctx.db, worker.id);
+    const msgs = ctx.store
+      .listMessages(worker.id)
+      .filter((_, idx) => !isMessageExcludedByRewind(idx + 1, taskMeta?.rewoundMessageRanges));
     const last = msgs.at(-1);
     if (last && last.author === "user" && last.text === task) {
       return msgs.slice(0, -1);

@@ -10,6 +10,7 @@ import {
   deskListSchedulesResponseSchema,
   deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
+  deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
   deskRunScheduleResponseSchema,
   deskSendMessageBodySchema,
@@ -36,7 +37,11 @@ import {
   deskUpdateMemoryBodySchema,
   memoryItemSchema,
 } from "./memory-schemas.js";
-import { taskLifecycleModeSchema, taskTodoSchema } from "./v2-schemas.js";
+import {
+  rewindCheckpointModeSchema,
+  taskLifecycleModeSchema,
+  taskTodoSchema,
+} from "./v2-schemas.js";
 
 const id = contractId;
 const nonblankText = z.string().refine((text) => text.trim().length > 0 && !text.includes("\0"));
@@ -88,6 +93,9 @@ export const deskActionBodySchema = z.union([
       .max(300)
       .refine((t) => !t.includes("\0"))
       .optional(),
+    mode: rewindCheckpointModeSchema.optional(),
+    dryRun: z.boolean().optional(),
+    revertMemoryIds: z.array(id).max(100).optional(),
   }),
   z.strictObject({
     action: z.literal("open_workspace"),
@@ -215,6 +223,7 @@ export const httpEndpoints = {
         sessionHandoffResultSchema,
         taskMetaSchema,
         deskRewindCheckpointResponseSchema,
+        deskRewindCheckpointPreviewSchema,
         deskWorkspaceOpenResponseSchema,
         deskOpenMemoryMirrorResponseSchema,
       ]),
