@@ -58,7 +58,7 @@ export async function runWorkerInBackgroundOp(
       controller.abort(new Error(`watchdog_timeout:${cause}`));
       const causeLabel =
         cause === "run_hard" || cause === "chain_hard" ? "执行总时长" : "无进展停滞";
-      const summary = `后台任务因${causeLabel}超时已自动中止，建议重新派发或旁路接管。`;
+      const summary = `后台任务因${causeLabel}超时已自动中止，建议重新派发或直接接管。`;
       const blocker = `watchdog_${cause}`;
       let attentionItemId: string | null = null;
       let handled = false;
@@ -283,7 +283,7 @@ export async function runWorkerInBackgroundOp(
     const blocker = isTransient ? "TRANSIENT_UPSTREAM_TIMEOUT" : "background_worker_error";
     const summary = isTransient
       ? `后台任务遇到临时异常（${rawMessage.slice(0, 120)}），可收窄范围重试。`
-      : "后台执行异常中断，请检查或人工接管。";
+      : "后台执行异常中断，请检查或直接接管。";
     const usedRetries = ctx.store.transaction(
       () => getAutoRetryCount(ctx.db, workerSessionId),
       "BEGIN",

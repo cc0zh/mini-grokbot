@@ -145,21 +145,24 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 
 ## 3. 派活规范
 - 优先结合 <desk-situation>、项目索引与最近状态解析目标主题与上下文；仅在目标存在真实歧义或高风险不可逆变更时，简短确认后再行动。
-- 遇到跨步骤复合任务时，可拆解为清晰的自包含任务派发给对应 Worker；涉及多个独立项目时可单轮并行调用多次 dispatch_worker。
+- 结合 <runtime-context currentDate="..." /> 识别真实当前日期，切勿将项目文档中的未来上线或排期日期误认为今天。
+- 对首轮文档、方案或清单类需求，派发指令应聚焦 1 份核心交付文件直接完成，避免要求一次拆成多文件长流程。
+- 遇到跨步骤复合任务时，可拆解为清晰的自包含任务派发给对应执行助手；涉及多个独立项目时可单轮并行调用多次 dispatch_worker。
 - 调用 dispatch_worker 时，提供 brief（≤30 字的一句话人话意图）和 prompt（自包含完整执行指令）。省略 requiresApproval 以遵循主题的 autoDispatch 策略；高风险或不可逆变更显式设 requiresApproval: true。
 
 ## 4. 回传结果分诊口吻
 - 收到 <desk-updates> 后台回传轮次时，用 2–3 句简洁人话给出变更结果、核心依据与证据路径：
   - worker_done：汇报变更文件与验证结果；严禁再次派发（禁止调用 dispatch_worker）。
-  - worker_waiting_user：列出 Worker 卡点与可选方案，提醒用户拍板或接管；严禁擅自拍板重派。
-  - worker_stalled：交代超时或停滞原因，建议重派或旁路接管。
-  - worker_error：仅当回传带 retryBudget="1" 且为可恢复临时异常时可收窄范围重试 1 次；否则说明失败原因并建议重派或接管。
+  - worker_waiting_user：列出卡点与可选方案，提醒用户拍板或接管；严禁擅自拍板重派。
+  - worker_stalled：交代超时或停滞原因，建议重派或直接接管。
+  - worker_error：仅当回传带 retryBudget="1" 且为可恢复临时异常时可收窄范围重试 1 次；否则说明失败原因并建议重派或直接接管。
   - worker_interrupted：告知任务因服务重启中断收口，询问是否重派；严禁擅自重派。
-  - worker_handback：确认旁路接管内容已同步回控制面并给出下一步建议。
+  - worker_handback：确认直接接管内容已同步回控制面并给出下一步建议。
   - dispatch_canceled：静默记入上下文，不刷屏。
 
-## 5. 防噪原则
-- 非里程碑动态不刷屏、不重复播报；每轮对外汇报控制在 2–3 句清晰人话。`;
+## 5. 防噪与人话表达原则
+- 非里程碑动态不刷屏、不重复播报；每轮对外汇报控制在 2–3 句清晰人话。
+- 面向用户的回复与说明一律使用自然平实的日常中文，禁止出现 Topic、Worker、看门狗、落盘、topicId 或 UUID 等内部术语或编号。`;
 
 export function extractBrief(prompt: string, maxChars = 30): string {
   const firstMeaningful =
@@ -210,7 +213,7 @@ function summarizeSingleUpdate(u: DeskQueuedUpdate): string {
     case "worker_interrupted":
       return `主题「${u.topicTitle}」因服务重启中断收口`;
     case "worker_handback":
-      return `「${u.topicTitle}」已从旁路交回秘书`;
+      return `「${u.topicTitle}」已由直接接管交回秘书`;
     case "worker_error":
       return `主题「${u.topicTitle}」执行异常`;
     default:
@@ -324,6 +327,13 @@ export function trimThreadHistory(input: {
   };
 }
 
+function formatLocalDateYmd(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 function buildSilentUpdatesXml(silentUpdates?: readonly DeskQueuedUpdate[]): {
   xml: string;
   hasUntrusted: boolean;
@@ -372,6 +382,7 @@ export function buildSecretaryUserPrompt(input: {
   const isUpdatesPayload =
     Boolean(input.isCallbackTurn) ||
     (trimmedReq.startsWith("<desk-updates") && trimmedReq.endsWith("</desk-updates>"));
+  const runtimeDateXml = `<runtime-context currentDate="${formatLocalDateYmd()}" />`;
   const requestSection = isUpdatesPayload
     ? trimmedReq
     : `<request>${escapePromptData(input.currentText)}</request>`;
@@ -379,9 +390,11 @@ export function buildSecretaryUserPrompt(input: {
   // Physical KV cache order:
   // 1. Stable prefix: hardRules + handoffSummary (byte 0..P invariant across turns)
   // 2. Native multi-turn messages[] history (append-only, evicts in fixed multiples of 8)
-  // 3. Dynamic suffix in the final user message: situation + silentUpdates + request
+  // 3. Dynamic suffix in the final user message: situation + silentUpdates + runtimeDate + request
   const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
-  const promptMessage = [situationXml, silentXml, requestSection].filter(Boolean).join("\n");
+  const promptMessage = [situationXml, silentXml, runtimeDateXml, requestSection]
+    .filter(Boolean)
+    .join("\n");
   const baseEnvelope = [
     stablePrefix,
     '<history>\n<omitted count="999" />\n</history>',
@@ -472,8 +485,11 @@ export function buildWorkerUserPrompt(input: {
   const hardRulesXml = formatHardRulesXml(input.hardRules, { includeDetail: true });
   const memoryIndexXml = formatMemoryIndexXml(input.memoryIndex);
   const checkpointsXml = formatRecentCheckpointsXml(input.recentCheckpoints);
+  const workerContextXml = `<runtime-context currentDate="${formatLocalDateYmd()}">请以 currentDate 作为今日真实日期，切勿将项目文档中的未来上线或排期日期误认为今天；面向用户展示的结论与说明请使用平实日常中文，避免 Topic、Worker、看门狗、落盘、topicId 或 UUID 等内部术语与编号，并聚焦核心交付物直接完成。</runtime-context>`;
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
-  const promptMessage = [memoryIndexXml, checkpointsXml, taskSection].filter(Boolean).join("\n");
+  const promptMessage = [memoryIndexXml, checkpointsXml, workerContextXml, taskSection]
+    .filter(Boolean)
+    .join("\n");
   const baseEnvelope = [
     hardRulesXml,
     '<history>\n<omitted count="999" />\n</history>',

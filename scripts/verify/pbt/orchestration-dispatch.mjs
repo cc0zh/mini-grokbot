@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import {
+  MAX_WORKER_RECEIPT_SUMMARY,
+  RUN_TIMEOUT_MS,
+  workerReceiptSchema,
+} from "../../../dist/contracts/index.js";
 import { DeskCoordinator } from "../../../dist/orchestration/desk-coordinator.js";
 import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { executeSecretaryRunOp } from "../../../dist/orchestration/desk-secretary-runner.js";
+import { RunWatchdog } from "../../../dist/orchestration/run-watchdog.js";
+import { sanitizePlainSummary } from "../../../dist/runtime/desk-formatters.js";
 import { CommandDeskStore } from "../../../dist/state/command-desk.js";
 import { openDatabase } from "../../../dist/state/db.js";
 import { listPendingUpdates, upsertPendingUpdate } from "../../../dist/state/runtime-state.js";
@@ -283,9 +290,133 @@ function verifyHandoffStageDedupeAndSseInvariants() {
   );
 }
 
+function verifyWatchdogSeparationAndReceiptLayering() {
+  assert.equal(RUN_TIMEOUT_MS, 240_000, "RUN_TIMEOUT_MS must allow 240s active budget");
+  assert.equal(
+    MAX_WORKER_RECEIPT_SUMMARY,
+    1200,
+    "MAX_WORKER_RECEIPT_SUMMARY must preserve 1200-char structured findings",
+  );
+
+  runProperty(
+    "watchdog-idle-vs-hard-and-receipt-summary-1200",
+    10,
+    (rng, idx) => ({
+      idleOverrunMs: 5 + Math.floor(rng() * 50),
+      runBudgetMs: 1_000 + Math.floor(rng() * 5_000),
+      chainExtraMs: 500 + Math.floor(rng() * 3_000),
+      extraPadChars: 40 + Math.floor(rng() * 500),
+      overflowChars: 1 + Math.floor(rng() * 120),
+      priceA: 99 + idx,
+      priceB: 129 + idx,
+    }),
+    ({
+      idleOverrunMs,
+      runBudgetMs,
+      chainExtraMs,
+      extraPadChars,
+      overflowChars,
+      priceA,
+      priceB,
+    }) => {
+      // 1) Idle stall aborts on idle_* even while active run_hard / chain_hard budgets remain large.
+      const idleCauses = [];
+      const now1 = performance.now();
+      const idleWd = new RunWatchdog(now1, now1, (cause) => idleCauses.push(cause), {
+        idleWindowMs: { idle_tool: -idleOverrunMs },
+        runTimeoutMs: runBudgetMs,
+        chainTimeoutMs: runBudgetMs + chainExtraMs,
+      });
+      try {
+        idleWd.setIdle("idle_tool");
+        assert.equal(idleWd.check(), false);
+        assert.deepEqual(idleCauses, ["idle_tool"]);
+      } finally {
+        idleWd.dispose();
+      }
+
+      // 2) Active heartbeats reset idle window, while run_hard enforces total active budget separation.
+      const hardCauses = [];
+      const now2 = performance.now();
+      const hardWd = new RunWatchdog(
+        now2 - runBudgetMs - idleOverrunMs,
+        now2,
+        (cause) => hardCauses.push(cause),
+        {
+          idleWindowMs: { idle_model: runBudgetMs },
+          runTimeoutMs: runBudgetMs,
+          chainTimeoutMs: runBudgetMs + chainExtraMs,
+        },
+      );
+      try {
+        hardWd.setIdle("idle_model");
+        assert.equal(hardWd.check(), false);
+        assert.deepEqual(hardCauses, ["run_hard"]);
+      } finally {
+        hardWd.dispose();
+      }
+
+      // 3) Within both idle and hard budgets, check() stays alive without firing.
+      const activeCauses = [];
+      const now3 = performance.now();
+      const activeWd = new RunWatchdog(now3, now3, (cause) => activeCauses.push(cause), {
+        idleWindowMs: { idle_model: runBudgetMs },
+        runTimeoutMs: runBudgetMs * 2,
+        chainTimeoutMs: runBudgetMs * 3,
+      });
+      try {
+        activeWd.setIdle("idle_model");
+        assert.equal(activeWd.check(), true);
+        assert.deepEqual(activeCauses, []);
+      } finally {
+        activeWd.dispose();
+      }
+
+      // 4) Structured receipt summaries up to 1200 chars preserve table comparisons and pass schema; >1200 rejected.
+      const structuredMarkdown = [
+        "已完成两份文档关键差异核对：",
+        "| 项目 | 版本A | 版本B |",
+        "| --- | --- | --- |",
+        `| 会员定价 | ¥${priceA} | ¥${priceB} |`,
+        `补充核查记录：${"细".repeat(extraPadChars)}`,
+      ].join("\n");
+      const sanitized = sanitizePlainSummary(structuredMarkdown);
+      assert(sanitized.includes(`¥${priceA}`) && sanitized.includes(`¥${priceB}`));
+      assert([...sanitized].length <= MAX_WORKER_RECEIPT_SUMMARY);
+      const parsed = workerReceiptSchema.parse({
+        status: "done",
+        summary: sanitized,
+        changedFiles: ["docs/pricing_compare.md"],
+      });
+      assert.equal(parsed.status, "done");
+
+      const boundaryValid = workerReceiptSchema.safeParse({
+        status: "done",
+        summary: "字".repeat(MAX_WORKER_RECEIPT_SUMMARY),
+      });
+      assert.equal(boundaryValid.success, true, "1200-char summary must be accepted");
+
+      const boundaryInvalid = workerReceiptSchema.safeParse({
+        status: "done",
+        summary: "字".repeat(MAX_WORKER_RECEIPT_SUMMARY + overflowChars),
+      });
+      assert.equal(boundaryInvalid.success, false, "summary > 1200 chars must be rejected");
+      assert(
+        [...sanitizePlainSummary("字".repeat(MAX_WORKER_RECEIPT_SUMMARY + overflowChars))].length <=
+          MAX_WORKER_RECEIPT_SUMMARY,
+      );
+    },
+    (s) =>
+      s.extraPadChars > 40 || s.overflowChars > 1
+        ? [{ ...s, extraPadChars: 40, overflowChars: 1 }]
+        : [],
+  );
+}
+
 export default async function verifyOrchestrationDispatchPbt() {
   await verifyMultiDispatchNoOverwrite();
   verifyStopWorkerKillsZombieAndAbortsSignal();
   await verifySchedulePreservesTaskPromptAndLaunchesWorker();
   verifyHandoffStageDedupeAndSseInvariants();
+  verifyWatchdogSeparationAndReceiptLayering();
 }

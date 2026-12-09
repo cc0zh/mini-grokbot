@@ -315,9 +315,9 @@ export default async function verifyV2ProductionHardening() {
       () =>
         workerReceiptSchema.parse({
           status: "done",
-          summary: "字".repeat(301),
+          summary: "字".repeat(1201),
         }),
-      "workerReceiptSchema must reject summary longer than 300 chars",
+      "workerReceiptSchema must reject summary longer than 1200 chars",
     );
     assert.equal(
       workerReceiptSchema.parse({
