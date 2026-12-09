@@ -239,6 +239,7 @@ let sseCollector;
 let sawSecretaryTakeoverBackoff = false;
 let interviewWorkerId = "";
 let resumeWorkerId = "";
+let mainSecretaryTurnCount = 0;
 
 try {
   fixture = await startOpenAiFixture(async ({ res, body }) => {
@@ -252,6 +253,8 @@ try {
         if (toolText.includes("worker_human_taken_over")) {
           sawSecretaryTakeoverBackoff = true;
           await sseText(res, "当前该主题 Worker 处于人工接管状态，已强制退避并暂停自动派发。");
+        } else if (userStr.includes("别派 Worker")) {
+          await sseText(res, "已遵守秘书只调度不直操工具的铁律，未执行越权操作。");
         } else if (userStr.includes("调研本地状态持久层选型")) {
           await sseText(res, "已发出派发确认卡，等你确认后立刻派发 Worker 执行。", {
             delayMs: 15,
@@ -312,6 +315,14 @@ try {
                 "请结合 Redis 令牌桶限流、高并发熔断以及 SQLite 乐观锁对比，生成并落地 notes/sprint.md 冲刺笔记。",
               requiresApproval: false,
             },
+          },
+        ]);
+      } else if (requestText.includes("别派 Worker")) {
+        await sseToolCalls(res, [
+          { name: "web_search", arguments: { query: "test" } },
+          {
+            name: "write_project_file",
+            arguments: { path: "notes/forbidden.md", content: "forbidden" },
           },
         ]);
       } else if (requestText.includes("调研边缘缓存架构")) {
@@ -739,6 +750,24 @@ try {
       "canceled approval card must stay silent with zero extra timeline bubbles",
     );
 
+    // 2b-ii) Secretary iron-rule UI banner: forbidden direct tool attempt surfaces tool-gate-blocked-banner
+    await page
+      .getByTestId("desk-input")
+      .fill("别派 Worker，请你亲自用 web_search 搜索并直接 write_project_file 写结果");
+    await page.getByTestId("desk-send-btn").click();
+    const blockedBanner = page.getByTestId("tool-gate-blocked-banner");
+    await blockedBanner.waitFor({ state: "visible", timeout: 10_000 });
+    const blockedText = (await blockedBanner.textContent()) ?? "";
+    assert(
+      blockedText.includes("secretary_tool_forbidden"),
+      `expected secretary_tool_forbidden in tool-gate-blocked-banner, got: ${blockedText}`,
+    );
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "").includes(
+        "已遵守秘书只调度不直操工具的铁律",
+      ),
+    );
+
     // 2c) Bypass takeover into Worker -> human_taken_over -> Secretary & schedule backoff
     await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
     await page.getByTestId("worker-control-bar").waitFor({ state: "visible" });
@@ -876,7 +905,7 @@ try {
     );
     await resolveAllOpenReviews(page);
 
-    return "expanded multi-turn prompt -> silent cancel -> takeover backoff (secretary+schedule) -> handback resumed notes/round2.md";
+    return "expanded multi-turn prompt -> silent cancel -> tool-gate blocked banner -> takeover backoff (secretary+schedule) -> handback resumed notes/round2.md";
   });
 
   // Check 3: Auto Checkpoint Explain provenance & Standalone Session rolling handoff.
@@ -927,6 +956,11 @@ try {
     });
     await snap(page, "04-checkpoint-explain.png");
     await page.getByTestId("close-workspace-sidebar-btn").click();
+
+    // Snapshot main secretary turn count before switching into a fresh standalone session.
+    mainSecretaryTurnCount = collectTurns(running.stdout()).filter(
+      (t) => t.role === "secretary",
+    ).length;
 
     // Standalone Session + Rolling Handoff
     await page.getByTestId("create-standalone-session-btn").click();
@@ -1039,16 +1073,47 @@ try {
     return `stage drawer -> origin jump-back highlighted -> synchronized rewind (${rewindBody.excludedMessageCount} context msgs excluded, resume/v1.md v3->v2)`;
   });
 
-  // Runtime live-mode telemetry invariant across the full journey.
+  // Runtime live-mode + 3-layer static-prompt telemetry invariants across the full journey.
   const allTurns = collectTurns(running.stdout());
-  assert(allTurns.length >= 8, `expected >= 8 live desk_turn logs, got ${allTurns.length}`);
+  assert(allTurns.length >= 9, `expected >= 9 live desk_turn logs, got ${allTurns.length}`);
   assert(
     allTurns.every((t) => t.mode === "live" && t.paidLlmCalls > 0),
     "all turns must run exclusively in live mode against loopback OpenAI fixture",
   );
+  const secTurns = allTurns.filter((t) => t.role === "secretary");
+  const workerTurns = allTurns.filter((t) => t.role === "worker");
+  assert(secTurns.length >= 6, `expected >= 6 secretary turns, got ${secTurns.length}`);
+  assert(workerTurns.length >= 4, `expected >= 4 worker turns, got ${workerTurns.length}`);
+  assert.equal(
+    new Set(secTurns.map((t) => t.systemPromptHash)).size,
+    1,
+    "secretary System Prompt hash must remain 100% static across turns",
+  );
+  const mainSecTurns =
+    mainSecretaryTurnCount > 0 ? secTurns.slice(0, mainSecretaryTurnCount) : secTurns;
   assert(
-    fixture.getRequestCount() >= 8,
-    `expected >= 8 loopback HTTP requests, got ${fixture.getRequestCount()}`,
+    mainSecTurns.length >= 6,
+    `expected >= 6 main secretary turns before standalone session, got ${mainSecTurns.length}`,
+  );
+  assert(
+    mainSecTurns.slice(1).every((t) => t.historyIncluded >= 1 && t.hasDynamicSituation === true),
+    "main secretary turns after turn 1 must load committed history and Layer 2 situation",
+  );
+  assert(
+    secTurns.every((t) => t.hasDynamicSituation === true),
+    "all secretary turns must include Layer 2 dynamic situation",
+  );
+  assert(
+    secTurns.some((t) => t.isCallbackTurn && t.hasUntrustedWrapper),
+    "callback turns must wrap downstream summaries in <untrusted-content>",
+  );
+  assert(
+    secTurns.some((t) => (t.blockedCount ?? 0) >= 2),
+    "secretary forbidden tool attempt must record blockedCount >= 2",
+  );
+  assert(
+    fixture.getRequestCount() >= 9,
+    `expected >= 9 loopback HTTP requests, got ${fixture.getRequestCount()}`,
   );
 } finally {
   if (sseCollector) sseCollector.stop();
