@@ -12,15 +12,25 @@ import type {
   MemoryItem,
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
+import {
+  patchStoredDeskNavState,
+  readStoredDeskNavState,
+  threadExistsInDesk,
+} from "../desk/parsers.js";
 import { ApiError, createDeskApi } from "../desk-api.js";
 import { reduceLiveStreamEvent } from "./desk-stream-state.js";
 
 export function useDeskStore(request: typeof fetch, credential?: string) {
   const [api] = useState(() => createDeskApi(request, credential));
+  const [initialNav] = useState(() => readStoredDeskNavState());
   const [desk, setDesk] = useState<DeskSnapshot | null>(null);
-  const [activeThreadId, setActiveThreadId] = useState<string>("secretary");
+  const [activeThreadId, setActiveThreadId] = useState<string>(
+    () => initialNav.activeThreadId ?? "secretary",
+  );
   const [session, setSession] = useState<DeskSessionSnapshot | null>(null);
-  const [selectedTopicId, setSelectedTopicId] = useState<string>("");
+  const [selectedTopicId, setSelectedTopicId] = useState<string>(
+    () => initialNav.activeTopicId ?? "",
+  );
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveThreadStream>>({});
 
   const [sending, setSending] = useState(false);
@@ -82,7 +92,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
           ...(topicQuery ? { topicId: topicQuery } : {}),
           includePeers: telemetryPopoverOpenRef.current,
         };
-        const [nextDesk, nextSession, nextMemory] = await Promise.all([
+        const [nextDesk, fetchedSession, nextMemory] = await Promise.all([
           api.getDeskSnapshot(),
           api
             .getSessionSnapshot(threadId, sessionOpts)
@@ -92,6 +102,11 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
             ...(memorySearchRef.current.trim() ? { q: memorySearchRef.current.trim() } : {}),
           }),
         ]);
+        const nextSession =
+          fetchedSession.session.id !== "secretary" &&
+          !threadExistsInDesk(nextDesk, fetchedSession.session.id)
+            ? await api.getSessionSnapshot("secretary", sessionOpts)
+            : fetchedSession;
         setDesk(nextDesk);
         setMemoryItems(nextMemory.items);
         if (activeThreadRef.current === threadId) {
@@ -262,15 +277,19 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     void refreshMemory(memorySearchQuery).catch(() => {});
   }, [memorySearchQuery, refreshMemory]);
 
+  // Persist active thread & topic in sessionStorage for F5 reload restoration
+  useEffect(() => {
+    patchStoredDeskNavState({ activeThreadId, activeTopicId: selectedTopicId });
+  }, [activeThreadId, selectedTopicId]);
+
   // Keep selectedTopicId synchronized with available topics
   useEffect(() => {
-    const topics = desk?.topics ?? [];
-    if (!selectedTopicId && topics[0]) {
-      setSelectedTopicId(topics[0].id);
-    } else if (selectedTopicId && !topics.some((t) => t.id === selectedTopicId) && topics[0]) {
-      setSelectedTopicId(topics[0].id);
+    if (!desk) return;
+    const topics = desk.topics;
+    if (!selectedTopicId || !topics.some((t) => t.id === selectedTopicId)) {
+      setSelectedTopicId(topics[0]?.id ?? "");
     }
-  }, [desk?.topics, selectedTopicId]);
+  }, [desk, selectedTopicId]);
 
   // Refresh telemetry when selectedTopicId changes in dispatcher view
   useEffect(() => {
@@ -368,7 +387,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         if (error instanceof ApiError) {
           setBannerError(
             error.code === "worker_human_taken_over"
-              ? "Worker 正处于旁路接管中，秘书自动派发已退避。"
+              ? "执行助手正处于直接接管中，秘书自动派发已退避。"
               : `操作被拒绝：${error.code}`,
           );
         } else {
@@ -435,7 +454,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         await loadAll(activeThreadRef.current);
       } catch (error) {
         setBannerError(
-          error instanceof ApiError ? `叫停失败：${error.code}` : "叫停 Worker 失败。",
+          error instanceof ApiError ? `叫停失败：${error.code}` : "叫停执行助手失败。",
         );
       } finally {
         setBusyActionId(null);
@@ -506,82 +525,74 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll, selectThread],
   );
 
-  const rewindCheckpoint = useCallback(
-    async (checkpointId: string, options?: Parameters<typeof api.rewindCheckpoint>[1]) => {
-      const res = await api.rewindCheckpoint(checkpointId, options);
-      setV2RefreshTick((prev) => prev + 1);
+  const withReload = useCallback(
+    async <T>(fn: () => Promise<T>): Promise<T> => {
+      const res = await fn();
       await loadAll(activeThreadRef.current);
       return res;
     },
-    [api, loadAll],
+    [loadAll],
+  );
+
+  const withMemoryRefresh = useCallback(
+    async <T>(fn: () => Promise<T>): Promise<T> => {
+      const res = await fn();
+      await refreshMemory();
+      return res;
+    },
+    [refreshMemory],
+  );
+
+  const rewindCheckpoint = useCallback(
+    (checkpointId: string, options?: Parameters<typeof api.rewindCheckpoint>[1]) =>
+      withReload(async () => {
+        const res = await api.rewindCheckpoint(checkpointId, options);
+        setV2RefreshTick((prev) => prev + 1);
+        return res;
+      }),
+    [api, withReload],
   );
 
   const createSchedule = useCallback(
-    async (body: DeskCreateScheduleBody) => {
-      const created = await api.createSchedule(body);
-      await loadAll(activeThreadRef.current);
-      return created;
-    },
-    [api, loadAll],
+    (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
+    [api, withReload],
   );
 
   const updateSchedule = useCallback(
-    async (scheduleId: string, action: "pause" | "resume") => {
-      const updated = await api.updateSchedule(scheduleId, { action });
-      await loadAll(activeThreadRef.current);
-      return updated;
-    },
-    [api, loadAll],
+    (scheduleId: string, action: "pause" | "resume") =>
+      withReload(() => api.updateSchedule(scheduleId, { action })),
+    [api, withReload],
   );
 
   const deleteSchedule = useCallback(
-    async (scheduleId: string) => {
-      const res = await api.deleteSchedule(scheduleId);
-      await loadAll(activeThreadRef.current);
-      return res;
-    },
-    [api, loadAll],
+    (scheduleId: string) => withReload(() => api.deleteSchedule(scheduleId)),
+    [api, withReload],
   );
 
   const runScheduleNow = useCallback(
-    async (scheduleId: string) => {
-      const res = await api.runScheduleNow(scheduleId);
-      await loadAll(activeThreadRef.current);
-      return res;
-    },
-    [api, loadAll],
+    (scheduleId: string) => withReload(() => api.runScheduleNow(scheduleId)),
+    [api, withReload],
   );
 
   const createMemoryItem = useCallback(
-    async (body: DeskCreateMemoryBody) => {
-      const created = await api.createMemory(body);
-      await refreshMemory();
-      return created;
-    },
-    [api, refreshMemory],
+    (body: DeskCreateMemoryBody) => withMemoryRefresh(() => api.createMemory(body)),
+    [api, withMemoryRefresh],
   );
 
   const updateMemoryItem = useCallback(
-    async (memoryId: string, body: DeskUpdateMemoryBody) => {
-      const updated = await api.updateMemory(memoryId, body);
-      await refreshMemory();
-      return updated;
-    },
-    [api, refreshMemory],
+    (memoryId: string, body: DeskUpdateMemoryBody) =>
+      withMemoryRefresh(() => api.updateMemory(memoryId, body)),
+    [api, withMemoryRefresh],
   );
 
   const pinMemoryAsRule = useCallback(
-    async (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
+    (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
     [updateMemoryItem],
   );
 
   const deleteMemoryItem = useCallback(
-    async (memoryId: string) => {
-      const res = await api.deleteMemory(memoryId);
-      await refreshMemory();
-      return res;
-    },
-    [api, refreshMemory],
+    (memoryId: string) => withMemoryRefresh(() => api.deleteMemory(memoryId)),
+    [api, withMemoryRefresh],
   );
 
   const openMemoryMirror = useCallback(

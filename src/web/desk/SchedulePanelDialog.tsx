@@ -11,7 +11,7 @@ import { dateTimeFormatter } from "./meta.js";
 
 const CADENCE_OPTIONS = [
   { value: "every:15m", label: "每 15 分钟" },
-  { value: "every:1h", label: "每 1 小时" },
+  { value: "every:1h", label: "每小时" },
   { value: "every:6h", label: "每 6 小时" },
   { value: "every:12h", label: "每 12 小时" },
   { value: "daily:09:00", label: "每天 09:00" },
@@ -28,8 +28,34 @@ function formatCadenceLabel(schedule: Schedule): string {
   if (schedule.kind === "once") {
     return schedule.runAt ? `单次 · ${dateTimeFormatter.format(new Date(schedule.runAt))}` : "单次";
   }
-  const found = CADENCE_OPTIONS.find((opt) => opt.value === schedule.cronExpr);
-  return found ? `周期 · ${found.label}` : `周期 · ${schedule.cronExpr ?? ""}`;
+  const raw = (schedule.cronExpr ?? "").trim();
+  const everyMatch = /^every:(\d+)(s|m|h)$/i.exec(raw);
+  if (everyMatch) {
+    const count = Number.parseInt(everyMatch[1] ?? "0", 10);
+    const unit = (everyMatch[2] ?? "").toLowerCase();
+    if (unit === "h") return count === 1 ? "每小时" : `每 ${count} 小时`;
+    if (unit === "m") return `每 ${count} 分钟`;
+    if (unit === "s") return `每 ${count} 秒`;
+  }
+  const dailyMatch = /^daily:(\d{1,2}):(\d{2})$/i.exec(raw);
+  if (dailyMatch) {
+    const hour = Number.parseInt(dailyMatch[1] ?? "-1", 10);
+    const minute = Number.parseInt(dailyMatch[2] ?? "-1", 10);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return `每天 ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+    }
+  }
+  const cronDailyMatch = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/.exec(raw);
+  if (cronDailyMatch) {
+    const minute = Number.parseInt(cronDailyMatch[1] ?? "-1", 10);
+    const hour = Number.parseInt(cronDailyMatch[2] ?? "-1", 10);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return `每天 ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+    }
+  }
+  const found = CADENCE_OPTIONS.find((opt) => opt.value === raw);
+  if (found) return found.label;
+  return raw ? `周期 · ${raw}` : "周期";
 }
 
 function statusMeta(status: Schedule["status"]) {
@@ -74,6 +100,19 @@ export function SchedulePanelDialog({
     }
     setError("");
   }, [open, topicId, topics]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
 
   const topicTitles = useMemo(() => new Map(topics.map((t) => [t.id, t.title])), [topics]);
 
@@ -122,7 +161,7 @@ export function SchedulePanelDialog({
         ? res.reason === "focus_lease_active"
           ? "焦点锁定保护中 · 稍后恢复"
           : res.reason === "worker_human_taken_over"
-            ? "旁路接管中 · 自动退避"
+            ? "直接接管中 · 自动退避"
             : "当前状态未执行"
         : res.changed
           ? "检测到变化 · 已生成提醒"

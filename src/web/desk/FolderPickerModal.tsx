@@ -18,7 +18,7 @@ export function FolderPickerModal({
 }: {
   open: boolean;
   initialPath?: string;
-  browseDirectories: (dirPath?: string) => Promise<BrowseDirectoriesResult>;
+  browseDirectories: (dirPath?: string, showHidden?: boolean) => Promise<BrowseDirectoriesResult>;
   onSelect: (absPath: string) => void;
   onClose: () => void;
 }) {
@@ -26,25 +26,29 @@ export function FolderPickerModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
+  const [pathInput, setPathInput] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
   const requestIdRef = useRef(0);
 
   const loadDir = useCallback(
-    async (targetPath?: string, allowFallbackToHome = false) => {
+    async (targetPath?: string, allowFallbackToHome = false, hidden = showHidden) => {
       const reqId = ++requestIdRef.current;
       setLoading(true);
       setError("");
       try {
-        const res = await browseDirectories(targetPath);
+        const res = await browseDirectories(targetPath, hidden);
         if (requestIdRef.current !== reqId) return;
         setData(res);
+        setPathInput(res.currentPath);
         setFilter("");
       } catch {
         if (requestIdRef.current !== reqId) return;
         if (allowFallbackToHome && targetPath) {
           try {
-            const fallback = await browseDirectories(undefined);
+            const fallback = await browseDirectories(undefined, hidden);
             if (requestIdRef.current !== reqId) return;
             setData(fallback);
+            setPathInput(fallback.currentPath);
             setFilter("");
             return;
           } catch {
@@ -60,7 +64,7 @@ export function FolderPickerModal({
         }
       }
     },
-    [browseDirectories],
+    [browseDirectories, showHidden],
   );
 
   useEffect(() => {
@@ -68,18 +72,26 @@ export function FolderPickerModal({
     const reqId = ++requestIdRef.current;
     setError("");
     setFilter("");
+    setShowHidden(false);
     setLoading(true);
     const trimmed = initialPath?.trim() || undefined;
-    void browseDirectories(trimmed)
+    setPathInput(trimmed ?? "");
+    void browseDirectories(trimmed, false)
       .then((res) => {
-        if (requestIdRef.current === reqId) setData(res);
+        if (requestIdRef.current === reqId) {
+          setData(res);
+          setPathInput(res.currentPath);
+        }
       })
       .catch(async () => {
         if (requestIdRef.current !== reqId) return;
         if (trimmed) {
           try {
-            const fallback = await browseDirectories(undefined);
-            if (requestIdRef.current === reqId) setData(fallback);
+            const fallback = await browseDirectories(undefined, false);
+            if (requestIdRef.current === reqId) {
+              setData(fallback);
+              setPathInput(fallback.currentPath);
+            }
             return;
           } catch {
             // Fall through to error message below.
@@ -184,7 +196,7 @@ export function FolderPickerModal({
                 data-testid="folder-picker-up-btn"
                 disabled={loading || !data?.parentPath}
                 onClick={() => {
-                  if (data?.parentPath) void loadDir(data.parentPath);
+                  if (data?.parentPath) void loadDir(data.parentPath, false, showHidden);
                 }}
                 title="返回上级目录"
                 className="apple-press inline-flex shrink-0 items-center gap-1 rounded-xl border border-input bg-background px-2.5 py-1.5 text-caption font-medium text-foreground hover:bg-secondary disabled:opacity-40"
@@ -192,21 +204,65 @@ export function FolderPickerModal({
                 <ArrowUp size={13} />
                 <span>上级</span>
               </button>
-              <div
-                title={data?.currentPath ?? ""}
-                className="min-w-0 flex-1 truncate rounded-xl border border-border bg-secondary/45 px-3 py-1.5 font-mono text-[11px] text-foreground"
-              >
-                {data?.currentPath ?? "加载中…"}
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="folder-picker-path-input"
+                  aria-label="当前目录路径"
+                  value={pathInput}
+                  onChange={(e) => setPathInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const trimmed = pathInput.trim();
+                      if (trimmed) void loadDir(trimmed, false, showHidden);
+                    }
+                  }}
+                  placeholder="输入或粘贴目录路径（支持隐藏目录）…"
+                  className="min-w-0 flex-1 rounded-xl border border-input bg-background px-3 py-1.5 font-mono text-[11px] text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+                <button
+                  type="button"
+                  data-testid="folder-picker-go-btn"
+                  disabled={loading || !pathInput.trim()}
+                  onClick={() => {
+                    const trimmed = pathInput.trim();
+                    if (trimmed) void loadDir(trimmed, false, showHidden);
+                  }}
+                  className="apple-press shrink-0 rounded-xl border border-input bg-secondary px-2.5 py-1.5 text-caption font-medium text-foreground hover:bg-secondary/80 disabled:opacity-40"
+                >
+                  进入
+                </button>
               </div>
             </div>
 
-            <input
-              type="text"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="筛选当前目录子文件夹…"
-              className="mb-2.5 w-full rounded-xl border border-input bg-background px-3 py-1.5 text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-            />
+            <div className="mb-2.5 flex items-center gap-2">
+              <input
+                type="text"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder="筛选当前目录子文件夹…"
+                className="min-w-0 flex-1 rounded-xl border border-input bg-background px-3 py-1.5 text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+              />
+              <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground select-none">
+                <input
+                  type="checkbox"
+                  data-testid="folder-picker-show-hidden-toggle"
+                  checked={showHidden}
+                  onChange={(e) => {
+                    const nextShowHidden = e.target.checked;
+                    setShowHidden(nextShowHidden);
+                    void loadDir(
+                      data?.currentPath || pathInput.trim() || undefined,
+                      false,
+                      nextShowHidden,
+                    );
+                  }}
+                  className="rounded border-input"
+                />
+                <span>显示隐藏目录</span>
+              </label>
+            </div>
 
             <div className="relative h-60 overflow-y-auto rounded-xl border border-border bg-background/70 p-1.5">
               {loading ? (

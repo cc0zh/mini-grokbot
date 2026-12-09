@@ -307,11 +307,12 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async browseDirectories(dirPath?: string) {
+    async browseDirectories(dirPath?: string, showHidden?: boolean) {
       return deskBrowseDirectoriesResponseSchema.parse(
         await postAction({
           action: "browse_directories",
           ...(dirPath?.trim() ? { path: dirPath.trim() } : {}),
+          ...(showHidden ? { showHidden: true } : {}),
         }),
       );
     },

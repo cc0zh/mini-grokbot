@@ -3,6 +3,7 @@ import { Bell, Folder, Inbox, Monitor, Moon, PanelLeft, Plus, Search, Sun } from
 import { AnimatePresence, motion } from "motion/react";
 import type { AttentionItem, DeskTopicView } from "../../contracts/index.js";
 import { ATTENTION_TITLE, getWorkerStateDisplay } from "./meta.js";
+import { isMacPlatform } from "./parsers.js";
 import type { ThemeMode } from "./theme.js";
 
 export function CommandPalette({
@@ -28,6 +29,7 @@ export function CommandPalette({
   onChangeThemeMode: (mode: ThemeMode) => void;
   onToggleSidebarCompact: () => void;
 }) {
+  const sidebarShortcut = isMacPlatform() ? "⌘\\" : "Ctrl+\\";
   const runAndClose = (fn: () => void) => {
     onClose();
     fn();
@@ -173,7 +175,7 @@ export function CommandPalette({
                         {sidebarCompact ? "展开侧边栏" : "收起侧边栏"}
                       </span>
                     </span>
-                    <kbd className="font-mono text-[11px] opacity-70">⌘\</kbd>
+                    <kbd className="font-mono text-[11px] opacity-70">{sidebarShortcut}</kbd>
                   </Command.Item>
 
                   <Command.Item

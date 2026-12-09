@@ -47,7 +47,7 @@ export function AccessEntry({
           id="access-token"
           type="password"
           autoComplete="off"
-          placeholder="输入 ACCESS_TOKEN"
+          placeholder="输入访问口令"
           value={credential}
           required
           aria-invalid={denied || undefined}

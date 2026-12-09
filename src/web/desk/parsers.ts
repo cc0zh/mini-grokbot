@@ -1,3 +1,91 @@
+import type { DeskSnapshot, MemoryItem } from "../../contracts/index.js";
+
+const DESK_NAV_STORAGE_KEY = "mini-grokbot.desk-nav-state";
+
+export interface StoredDeskNavState {
+  activeThreadId?: string;
+  viewMode?: "chat" | "stage-loop";
+  activeTopicId?: string;
+}
+
+export function readStoredDeskNavState(): StoredDeskNavState {
+  try {
+    if (typeof sessionStorage === "undefined") return {};
+    const raw = sessionStorage.getItem(DESK_NAV_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const rec = parsed as Record<string, unknown>;
+    return {
+      ...(typeof rec.activeThreadId === "string" && rec.activeThreadId.trim()
+        ? { activeThreadId: rec.activeThreadId }
+        : {}),
+      ...(rec.viewMode === "chat" || rec.viewMode === "stage-loop"
+        ? { viewMode: rec.viewMode }
+        : {}),
+      ...(typeof rec.activeTopicId === "string" && rec.activeTopicId.trim()
+        ? { activeTopicId: rec.activeTopicId }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function patchStoredDeskNavState(patch: StoredDeskNavState): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    sessionStorage.setItem(
+      DESK_NAV_STORAGE_KEY,
+      JSON.stringify({ ...readStoredDeskNavState(), ...patch }),
+    );
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
+export function threadExistsInDesk(snap: DeskSnapshot, id: string): boolean {
+  if (id === "secretary") return true;
+  if (snap.standaloneSessions.some((s) => s.id === id)) return true;
+  return snap.topics.some((t) => t.workers.some((w) => w.id === id));
+}
+
+export function stripInternalTaskJargon(text: string): string {
+  if (!/待办项\s*[#:]?\s*[0-9a-f]{8}/i.test(text)) return text;
+  return text
+    .replace(
+      /待办项\s*[#:]?\s*[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\s*(?:[·：:—-]\s*)?/gi,
+      "",
+    )
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+export function formatOpeningDispatchText(text: string): string {
+  const cleaned = stripInternalTaskJargon(text);
+  return (
+    cleaned.replace(/^<desk-brief\b[^>]*>([\s\S]*?)<\/desk-brief>\s*/i, "$1\n").trim() || cleaned
+  );
+}
+
+export function collectLearnedMemories(
+  items: readonly { checkpointId?: string }[],
+  memoryItems: readonly MemoryItem[],
+): MemoryItem[] {
+  const cpIds = new Set(items.map((i) => i.checkpointId).filter((id): id is string => Boolean(id)));
+  if (cpIds.size === 0) return [];
+  return memoryItems.filter((mem) => Boolean(mem.checkpointId && cpIds.has(mem.checkpointId)));
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = nav.userAgentData?.platform ?? navigator.platform ?? "";
+  return (
+    /mac|iphone|ipad|ipod/i.test(platform) || /mac os x|macintosh/i.test(navigator.userAgent ?? "")
+  );
+}
+
 export function unescapePromptText(value: string): string {
   return value
     .replaceAll("&quot;", '"')
