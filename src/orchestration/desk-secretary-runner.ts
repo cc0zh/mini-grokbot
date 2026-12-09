@@ -18,7 +18,12 @@ import {
   resolveLiveTargetSessionId,
 } from "../state/standalone-sessions.js";
 import { setTaskUndeliveredCompletion } from "../state/task-meta.js";
-import { stopWorkerOp } from "./desk-actions.js";
+import {
+  dispatchWorker,
+  getWorkerReceipt,
+  listTopicsSummary,
+  stopWorkerOp,
+} from "./desk-actions.js";
 import {
   DESK_SECRETARY_BOT_ID,
   type DeskQueuedUpdate,
@@ -27,6 +32,7 @@ import {
   type DeskToolActivityEvent,
 } from "./desk-types.js";
 import { searchAgentMemoryOp, upsertAgentMemoryOp } from "./memory-operations.js";
+import { manageSchedule } from "./schedule-runner.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 
 export function buildSituationSnapshotOp(ctx: DeskRuntimeContext): DeskSituationSnapshot {
@@ -209,7 +215,7 @@ export async function executeSecretaryRunOp(
   const signal = input.signal ?? localController.signal;
 
   try {
-    const topics = ctx.desk.listTopics();
+    const topics = listTopicsSummary(ctx.store);
     const { history, handoffSummary, hardRules } = ctx.store.transaction(() => {
       const msgs = listMessagesSinceHandoffBoundary(ctx.db, threadId).filter(
         (msg) => msg.id !== input.inputMessage.id,
@@ -284,7 +290,7 @@ export async function executeSecretaryRunOp(
           }),
         }),
         dispatchWorker: (args) =>
-          ctx.desk.dispatchWorker({
+          dispatchWorker(ctx.db, ctx.store, {
             topicId: args.topicId,
             ...(args.brief ? { brief: args.brief } : {}),
             ...(args.prompt ? { prompt: args.prompt } : {}),
@@ -309,13 +315,13 @@ export async function executeSecretaryRunOp(
               }
             : { accepted: false, code: stopped.code };
         },
-        getWorkerReceipt: (args) => ctx.desk.getWorkerReceipt(args.workerSessionId),
+        getWorkerReceipt: (args) => getWorkerReceipt(ctx.store, args.workerSessionId),
         manageSchedule: (args) => {
           if (args.action === "create") {
             if (!args.topicId || !args.kind || !args.taskPrompt) {
               return { ok: false, code: "invalid_request" };
             }
-            return ctx.desk.manageSchedule({
+            return manageSchedule(ctx.store, {
               action: "create",
               topicId: args.topicId,
               kind: args.kind,
@@ -325,18 +331,18 @@ export async function executeSecretaryRunOp(
             });
           }
           if (args.action === "list") {
-            return ctx.desk.manageSchedule({
+            return manageSchedule(ctx.store, {
               action: "list",
               ...(args.topicId ? { topicId: args.topicId } : {}),
             });
           }
           if (!args.scheduleId) return { ok: false, code: "invalid_request" };
-          return ctx.desk.manageSchedule({
+          return manageSchedule(ctx.store, {
             action: args.action,
             scheduleId: args.scheduleId,
           });
         },
-        listTopics: () => ctx.desk.listTopics(),
+        listTopics: () => listTopicsSummary(ctx.store),
         memorySearch: (args) =>
           searchAgentMemoryOp(ctx, {
             ...args,

@@ -18,6 +18,7 @@ import {
 } from "../state/runtime-state.js";
 import { getStandaloneSessionRow } from "../state/standalone-sessions.js";
 import { getTaskMeta, touchTaskHeartbeat } from "../state/task-meta.js";
+import { recordWorkerReceipt } from "./desk-actions.js";
 import { executeSecretaryRunOp } from "./desk-secretary-runner.js";
 import {
   DESK_SECRETARY_BOT_ID,
@@ -373,7 +374,7 @@ export async function runForegroundSubmissionOp(
             replyText: out.replyText,
           });
         }
-        ctx.desk.recordWorkerReceipt(threadId, out.receipt, {
+        recordWorkerReceipt(ctx.store, threadId, out.receipt, {
           emitAttention: out.receipt.status === "waiting_user",
           extraPayload: { originalTask: input.inputText },
         });

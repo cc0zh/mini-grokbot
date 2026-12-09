@@ -54,8 +54,6 @@ const ALLOWED_VERIFY_DIST_TARGETS = new Set([
 // Frozen ratchet of pre-existing internal dist/ imports in scripts/verify/cases/*.mjs.
 // Shrink-only: adding new internal imports triggers a hard RED [TEST_BOUNDARY] violation.
 const LEGACY_VERIFY_INTERNAL_IMPORTS = new Set([
-  "scripts/verify/cases/auth-entry.mjs -> dist/state/command-desk.js",
-  "scripts/verify/cases/auth-entry.mjs -> dist/state/db.js",
   "scripts/verify/cases/daily-crud.mjs -> dist/runtime/desk-context.js",
   "scripts/verify/cases/daily-crud.mjs -> dist/state/runtime-state.js",
   "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
