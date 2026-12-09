@@ -138,6 +138,7 @@ export function updateTaskMetaOp(
     const updated = updateTaskMeta(ctx.db, topic.stages, taskId, {
       ...(body.stage !== undefined ? { stage: body.stage } : {}),
       ...(body.bounce !== undefined ? { bounce: body.bounce } : {}),
+      ...(body.note !== undefined ? { note: body.note } : {}),
       ...(body.todos !== undefined ? { todos: body.todos } : {}),
       ...(body.lifecycleMode !== undefined ? { lifecycleMode: body.lifecycleMode } : {}),
     });
@@ -215,7 +216,14 @@ export function rewindCheckpointOp(
     if (runningWorkers.length > 0) {
       return { ok: false as const, code: "worker_running" as const };
     }
-    return rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
+    const rewound = rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note);
+    if (rewound.ok && cp.taskId) {
+      updateTaskMeta(ctx.db, topic.stages, cp.taskId, {
+        bounce: true,
+        note: note?.trim() ? `Checkpoint 回退：${note.trim()}` : "Checkpoint 回退重做",
+      });
+    }
+    return rewound;
   });
   if (!res.ok) {
     if (res.code === "worker_running") return { status: 409, code: "worker_running" as const };

@@ -80,7 +80,10 @@ export function recordTaskCompletionCheckpoint(
     const changedFiles = diffManifests(input.baselineManifest, currentManifest);
     if (changedFiles.length === 0 && (input.memoryIds?.length ?? 0) === 0) {
       ctx.store.transaction(() =>
-        updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, { markDone: true }),
+        updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
+          markDone: true,
+          note: input.receipt.summary,
+        }),
       );
       return { guardedRunning: false, checkpoint: null };
     }
@@ -110,6 +113,7 @@ export function recordTaskCompletionCheckpoint(
     updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
       checkpointId: cp.id,
       markDone: true,
+      note: input.receipt.summary,
     });
     return cp;
   });

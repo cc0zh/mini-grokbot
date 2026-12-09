@@ -186,6 +186,12 @@ export const deskUpdateTaskMetaBodySchema = z
       .nullable()
       .optional(),
     bounce: z.boolean().optional(),
+    note: z
+      .string()
+      .trim()
+      .max(300)
+      .refine((text) => !text.includes("\0"))
+      .optional(),
     todos: z.array(taskTodoSchema).optional(),
     lifecycleMode: taskLifecycleModeSchema.optional(),
   })
@@ -193,6 +199,7 @@ export const deskUpdateTaskMetaBodySchema = z
     (value) =>
       value.stage !== undefined ||
       value.bounce !== undefined ||
+      value.note !== undefined ||
       value.todos !== undefined ||
       value.lifecycleMode !== undefined,
     { message: "at least one field is required" },
@@ -269,6 +276,7 @@ export const deskResolveAttentionDecisionSchema = z.enum([
   "cancel",
   "resolve",
   "dismiss",
+  "reject",
 ]);
 
 export const deskResolveAttentionBodySchema = z.strictObject({

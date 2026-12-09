@@ -291,6 +291,9 @@ export function CommandDeskApp({
                   void store.selectThread(taskId);
                 }}
                 onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
+                onResolveReview={async (attentionId, decision, note) => {
+                  await store.api.resolveAttention(attentionId, decision, note);
+                }}
               />
             ) : (
               <>

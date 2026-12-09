@@ -1,4 +1,4 @@
-import { ArrowUpRight, FileText, RotateCcw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, FileText, RotateCcw, X } from "lucide-react";
 import { useState } from "react";
 import type { StageLoopItem } from "../../contracts/index.js";
 import { dateTimeFormatter } from "./meta.js";
@@ -10,30 +10,59 @@ const BUCKET_LABEL: Record<StageLoopItem["bucket"], string> = {
   done: "做完了",
 };
 
+const VISIT_STATUS_LABEL: Record<string, string> = {
+  active: "进行中",
+  passed: "走过",
+  bounced: "被打回",
+  done: "完成",
+};
+
 export function StageNodeDrawer({
   item,
+  stages,
   focusedStage,
+  onSelectStage,
   onClose,
   onJumpToOrigin,
   onOpenFile,
   onOpenTaskThread,
   onRewindCheckpoint,
+  onResolveReview,
 }: {
   item: StageLoopItem | null;
+  stages: readonly string[];
   focusedStage: string | null;
+  onSelectStage: (stage: string) => void;
   onClose: () => void;
   onJumpToOrigin: (sessionId: string, messageId: string | null) => void;
   onOpenFile: (relPath: string) => void;
   onOpenTaskThread: (taskId: string) => void;
   onRewindCheckpoint: (checkpointId: string) => Promise<void>;
+  onResolveReview?:
+    | ((attentionId: string, decision: "resolve" | "reject", note?: string) => Promise<void>)
+    | undefined;
 }) {
   const [rewindingId, setRewindingId] = useState<string | null>(null);
+  const [reviewNote, setReviewNote] = useState("");
+  const [reviewBusy, setReviewBusy] = useState(false);
 
   if (!item) return null;
 
-  const matchingNode = focusedStage
-    ? (item.nodes.find((n) => n.stage === focusedStage) ?? null)
+  const activeStage = focusedStage ?? item.currentStage ?? item.nodes.at(-1)?.stage ?? null;
+  const matchingNode = activeStage
+    ? (item.nodes.find((n) => n.stage === activeStage) ?? null)
     : (item.nodes.at(-1) ?? null);
+
+  const stageIdx = activeStage ? stages.indexOf(activeStage) : -1;
+  const prevStage = stageIdx > 0 ? (stages[stageIdx - 1] ?? null) : null;
+  const nextStage =
+    stageIdx >= 0 && stageIdx < stages.length - 1 ? (stages[stageIdx + 1] ?? null) : null;
+
+  const statusBadge = item.pendingReviewAttentionId
+    ? { label: "待你验收", cls: "bg-[var(--attention-dot)]/15 text-[var(--attention-dot)]" }
+    : item.reviewState === "approved"
+      ? { label: "已验收闭环", cls: "bg-success/15 text-success" }
+      : { label: BUCKET_LABEL[item.bucket], cls: "bg-secondary text-foreground" };
 
   return (
     <aside
@@ -45,13 +74,16 @@ export function StageNodeDrawer({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-body-sm font-semibold text-foreground">
-              {focusedStage ?? item.currentStage ?? "任务详情"}
+              {activeStage ?? "任务详情"}
             </span>
-            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-foreground">
-              {BUCKET_LABEL[item.bucket]}
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${statusBadge.cls}`}>
+              {statusBadge.label}
             </span>
           </div>
-          <p className="mt-0.5 truncate text-caption text-muted-foreground">{item.title}</p>
+          <p className="mt-0.5 truncate text-caption text-muted-foreground">
+            {item.topicTitle ? `${item.topicTitle} · ` : ""}
+            {item.title}
+          </p>
         </div>
         <button
           type="button"
@@ -67,11 +99,76 @@ export function StageNodeDrawer({
       <div className="apple-scroll flex-1 space-y-4 p-4 text-caption">
         <div>
           <p className="text-body-sm font-medium text-foreground leading-relaxed">{item.summary}</p>
-          <div className="mt-1.5 flex items-center gap-2 text-[11px] text-faint-foreground">
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-faint-foreground">
             <span>{item.lifecycleMode === "long_running" ? "长线任务" : "一次性任务"}</span>
-            {item.bounceCount > 0 ? <span>· 被打回 {item.bounceCount} 次</span> : null}
+            {item.bounceCount > 0 ? (
+              <span className="text-destructive">· 被打回 {item.bounceCount} 次</span>
+            ) : null}
+            {item.staleHours >= 24 ? (
+              <span className="text-warning">· 已滞留 {item.staleHours}h</span>
+            ) : null}
           </div>
         </div>
+
+        {/* Review Gate Action Card (AI 自验完 -> 待你验收/打回重做) */}
+        {item.pendingReviewAttentionId && onResolveReview ? (
+          <div
+            data-testid="drawer-review-gate"
+            className="rounded-xl border border-[var(--attention-dot)]/35 bg-[var(--attention-dot)]/[0.06] p-3"
+          >
+            <p className="text-[11px] font-semibold text-foreground">AI 已自检完成，待你验收</p>
+            <input
+              type="text"
+              data-testid="drawer-review-note-input"
+              value={reviewNote}
+              onChange={(e) => setReviewNote(e.target.value)}
+              placeholder="可选：写一句打回原因或验收备注…"
+              className="mt-2 w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none"
+            />
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                data-testid="drawer-reject-review-btn"
+                disabled={reviewBusy}
+                onClick={() => {
+                  const aid = item.pendingReviewAttentionId;
+                  if (!aid) return;
+                  setReviewBusy(true);
+                  void onResolveReview(aid, "reject", reviewNote.trim() || undefined).finally(
+                    () => {
+                      setReviewBusy(false);
+                      setReviewNote("");
+                    },
+                  );
+                }}
+                className="apple-press inline-flex items-center gap-1 rounded-lg border border-destructive/35 px-2.5 py-1 text-[11px] font-medium text-destructive hover:bg-destructive/10 disabled:opacity-50"
+              >
+                <X size={11} />
+                <span>打回重做</span>
+              </button>
+              <button
+                type="button"
+                data-testid="drawer-approve-review-btn"
+                disabled={reviewBusy}
+                onClick={() => {
+                  const aid = item.pendingReviewAttentionId;
+                  if (!aid) return;
+                  setReviewBusy(true);
+                  void onResolveReview(aid, "resolve", reviewNote.trim() || undefined).finally(
+                    () => {
+                      setReviewBusy(false);
+                      setReviewNote("");
+                    },
+                  );
+                }}
+                className="apple-press inline-flex items-center gap-1 rounded-lg bg-success/15 px-2.5 py-1 text-[11px] font-medium text-success hover:bg-success/25 disabled:opacity-50"
+              >
+                <Check size={11} strokeWidth={2.4} />
+                <span>确认已验收</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {/* Origin message jump card */}
         <div className="rounded-xl border border-border bg-secondary/45 p-3">
@@ -104,7 +201,40 @@ export function StageNodeDrawer({
           <ArrowUpRight size={13} />
         </button>
 
-        {matchingNode?.intentSummary ? (
+        {/* Per-stage chronological notes/bounce log */}
+        {matchingNode && matchingNode.notes.length > 0 ? (
+          <div>
+            <p className="mb-1.5 text-[11px] font-semibold text-muted-foreground">
+              「{matchingNode.stage}」阶段流转记录（{matchingNode.notes.length}）
+            </p>
+            <div className="space-y-1.5">
+              {matchingNode.notes.map((entry) => (
+                <div
+                  key={`${entry.at}-${entry.status}-${entry.note}`}
+                  className={`rounded-xl border p-2.5 text-[11px] ${
+                    entry.status === "bounced"
+                      ? "border-destructive/30 bg-destructive/[0.04]"
+                      : "border-border bg-background/80"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`font-medium ${
+                        entry.status === "bounced" ? "text-destructive" : "text-foreground"
+                      }`}
+                    >
+                      {VISIT_STATUS_LABEL[entry.status] ?? entry.status}
+                    </span>
+                    <span className="tabular-nums text-faint-foreground">
+                      {dateTimeFormatter.format(new Date(entry.at))}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-foreground/90 leading-relaxed">{entry.note}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : matchingNode?.intentSummary ? (
           <div className="rounded-xl border border-border bg-background/80 p-3">
             <p className="text-[11px] font-semibold text-muted-foreground">当前节点意图摘要</p>
             <p className="mt-1 text-foreground">{matchingNode.intentSummary}</p>
@@ -136,13 +266,17 @@ export function StageNodeDrawer({
             推进记录与 Checkpoints（{item.checkpoints.length}）
           </p>
           {item.checkpoints.length === 0 ? (
-            <p className="text-[11px] text-faint-foreground">任务尚未产生 Checkpoint。</p>
+            <p className="text-[11px] text-faint-foreground">任务尚未产生文件变更 Checkpoint。</p>
           ) : (
             <div className="space-y-2">
               {item.checkpoints.map((cp) => (
                 <div
                   key={cp.id}
-                  className="rounded-xl border border-border bg-background/80 p-2.5 text-[11px]"
+                  className={`rounded-xl border p-2.5 text-[11px] ${
+                    activeStage && cp.stage === activeStage
+                      ? "border-primary/40 bg-primary/[0.04]"
+                      : "border-border bg-background/80"
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">{cp.stage ?? cp.kind}</span>
@@ -175,6 +309,38 @@ export function StageNodeDrawer({
           )}
         </div>
       </div>
+
+      {/* Prev / Next stage quick navigation */}
+      {prevStage || nextStage ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-[11px]">
+          {prevStage ? (
+            <button
+              type="button"
+              data-testid="drawer-prev-stage-btn"
+              onClick={() => onSelectStage(prevStage)}
+              className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-muted-foreground hover:bg-secondary hover:text-foreground"
+            >
+              <ArrowLeft size={11} />
+              <span>{prevStage}</span>
+            </button>
+          ) : (
+            <span />
+          )}
+          {nextStage ? (
+            <button
+              type="button"
+              data-testid="drawer-next-stage-btn"
+              onClick={() => onSelectStage(nextStage)}
+              className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-muted-foreground hover:bg-secondary hover:text-foreground"
+            >
+              <span>{nextStage}</span>
+              <ArrowRight size={11} />
+            </button>
+          ) : (
+            <span />
+          )}
+        </div>
+      ) : null}
     </aside>
   );
 }

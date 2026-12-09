@@ -17,7 +17,7 @@ import {
   getTakeoverBaseline,
   setAutoRetryCount,
 } from "../state/runtime-state.js";
-import { ensureTaskMeta, validateTaskStage } from "../state/task-meta.js";
+import { ensureTaskMeta, updateTaskMeta, validateTaskStage } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
 export type DispatchWorkerResult =
@@ -394,7 +394,61 @@ export function resolveAttentionItemOp(
       };
     }
 
-    const nextStatus = decision === "cancel" || decision === "dismiss" ? "dismissed" : "resolved";
+    if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {
+      const rejectNote = note?.trim() || "验收未通过，请结合反馈修正并重新验证。";
+      const topic = ctx.store.getTopic(item.topicId);
+      if (!topic) return { status: 409, code: "topic_not_found" };
+      const resumeTask = `【用户打回重做】${rejectNote}`;
+      const dispatch = dispatchWorker(ctx.db, ctx.store, {
+        topicId: item.topicId,
+        task: resumeTask,
+        prompt: resumeTask,
+        workerSessionId: item.workerSessionId,
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      });
+      if (!dispatch.accepted) {
+        if (dispatch.code === "worker_human_taken_over") {
+          return { status: 409, code: "worker_human_taken_over" };
+        }
+        if (dispatch.code === "topic_not_found") {
+          return { status: 409, code: "topic_not_found" };
+        }
+        return { status: 409, code: "attention_not_open" };
+      }
+      updateTaskMeta(ctx.db, topic.stages, item.workerSessionId, {
+        bounce: true,
+        note: `打回重做：${rejectNote}`,
+      });
+      const resolved = ctx.store.resolveAttentionItem(attentionId, "dismissed");
+      if (!resolved) return { status: 404, code: "attention_not_found" };
+      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
+      setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
+      launchTarget = {
+        workerSessionId: dispatch.workerSessionId,
+        task: resumeTask,
+        topicId: item.topicId,
+      };
+      return {
+        status: 200,
+        data: { attentionItem: resolved, workerSession: worker },
+      };
+    }
+
+    if (item.type === "READY_FOR_REVIEW" && decision === "resolve" && item.workerSessionId) {
+      const topic = ctx.store.getTopic(item.topicId);
+      if (topic) {
+        updateTaskMeta(ctx.db, topic.stages, item.workerSessionId, {
+          markDone: true,
+          note: note?.trim() ? `验收通过：${note.trim()}` : "用户已验收通过",
+        });
+      }
+    }
+
+    const nextStatus =
+      decision === "cancel" || decision === "dismiss" || decision === "reject"
+        ? "dismissed"
+        : "resolved";
     const updated = ctx.store.resolveAttentionItem(attentionId, nextStatus);
     if (!updated) return { status: 404, code: "attention_not_found" };
     const worker = updated.workerSessionId
