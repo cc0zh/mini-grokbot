@@ -336,7 +336,7 @@ function extractTokensCss() {
 function analyze() {
   const files = walkTsFiles(SRC_DIR).sort();
   const valueGraph = new Map();
-  const planeCounts = {};
+  const planesSet = new Set();
   const planeEdgesSet = new Set();
   const violations = [];
   const activeLegacyDebt = new Set();
@@ -348,7 +348,7 @@ function analyze() {
   for (const abs of files) {
     const rel = toPosix(abs);
     const fromPlane = classifyPlane(rel);
-    planeCounts[fromPlane] = (planeCounts[fromPlane] ?? 0) + 1;
+    planesSet.add(fromPlane);
 
     const { text, sf } = parseSource(abs);
     const lineCount = text.split(/\r?\n/).length;
@@ -440,9 +440,7 @@ function analyze() {
   contractsMeta.endpoints.sort();
   contractsMeta.sseEvents.sort();
 
-  const planes = Object.fromEntries(
-    Object.entries(planeCounts).sort(([a], [b]) => a.localeCompare(b)),
-  );
+  const planes = [...planesSet].sort((a, b) => a.localeCompare(b));
   const snapshot = {
     planes,
     planeEdges: [...planeEdgesSet].sort(),
@@ -480,11 +478,10 @@ function diffSnapshots(prev, next) {
   if (prev.schemaVersion !== next.schemaVersion) {
     lines.push(`  ~ schemaVersion: ${prev.schemaVersion} -> ${next.schemaVersion}`);
   }
-  const planeKeys = new Set([...Object.keys(prev.planes ?? {}), ...Object.keys(next.planes ?? {})]);
-  for (const plane of [...planeKeys].sort()) {
-    const a = prev.planes?.[plane];
-    const b = next.planes?.[plane];
-    if (a !== b) lines.push(`  ~ plane ${plane}: ${a ?? "missing"} -> ${b ?? "missing"}`);
+  if (!Array.isArray(prev.planes)) {
+    lines.push("  ~ planes: legacy file-count map -> plane list");
+  } else {
+    lines.push(...diffArrays("plane", prev.planes, next.planes));
   }
   lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
   lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
@@ -507,8 +504,8 @@ function renderShow(snapshot) {
   console.log("=== Live Architecture (Derived Directly From Code) ===\n");
   console.log("```mermaid");
   console.log("flowchart LR");
-  for (const [plane, count] of Object.entries(snapshot.planes)) {
-    console.log(`  ${plane}["${plane} (${count} files)"]`);
+  for (const plane of snapshot.planes) {
+    console.log(`  ${plane}["${plane}"]`);
   }
   for (const edge of snapshot.planeEdges) {
     const [from, to] = edge.split(" -> ");
@@ -529,7 +526,7 @@ function renderShow(snapshot) {
 }
 
 function renderGeneratedBlocks(snapshot, docContext) {
-  const planeCount = Object.keys(snapshot.planes).length;
+  const planeCount = snapshot.planes.length;
   const readmeFacts = [
     `- **Persistence**: Node.js built-in \`node:sqlite\` (\`STRICT\` tables, **Schema v${snapshot.schemaVersion}**, ${snapshot.tables.length} tables, no ORM).`,
     `- **Architecture Surface**: ${planeCount} planes, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} \`/api/v1/desk/*\` HTTP endpoints, ${snapshot.sseEvents.length} Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).`,
@@ -537,8 +534,8 @@ function renderGeneratedBlocks(snapshot, docContext) {
   ].join("\n");
 
   const mermaidLines = ["```mermaid", "flowchart LR"];
-  for (const [plane, count] of Object.entries(snapshot.planes)) {
-    mermaidLines.push(`  ${plane}["${plane} (${count} files)"]`);
+  for (const plane of snapshot.planes) {
+    mermaidLines.push(`  ${plane}["${plane}"]`);
   }
   for (const edge of snapshot.planeEdges) {
     const [from, to] = edge.split(" -> ");
@@ -673,7 +670,7 @@ if (args.has("--accept")) {
     process.exit(1);
   }
   console.log(
-    `🟢 ACCEPTED — Updated arch.snapshot.json (${Object.keys(snapshot.planes).length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints) and synced ${generatedBlocks.length} doc blocks (${updatedDocs.length} changed)`,
+    `🟢 ACCEPTED — Updated arch.snapshot.json (${snapshot.planes.length} planes, ${snapshot.tables.length} tables, ${snapshot.tools.length} tools, ${snapshot.endpoints.length} endpoints) and synced ${generatedBlocks.length} doc blocks (${updatedDocs.length} changed)`,
   );
   process.exit(0);
 }
@@ -697,5 +694,5 @@ if (diffs.length > 0) {
 }
 
 console.log(
-  `🟢 GREEN — Arch OK · ${Object.keys(snapshot.planes).length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · ${generatedBlocks.length} doc blocks synced · 0 violations`,
+  `🟢 GREEN — Arch OK · ${snapshot.planes.length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · ${generatedBlocks.length} doc blocks synced · 0 violations`,
 );

@@ -1,13 +1,13 @@
 {
-  "planes": {
-    "contracts": 8,
-    "governance": 2,
-    "orchestration": 15,
-    "runtime": 15,
-    "state": 13,
-    "transport": 2,
-    "web": 28
-  },
+  "planes": [
+    "contracts",
+    "governance",
+    "orchestration",
+    "runtime",
+    "state",
+    "transport",
+    "web"
+  ],
   "planeEdges": [
     "governance -> contracts",
     "orchestration -> contracts",

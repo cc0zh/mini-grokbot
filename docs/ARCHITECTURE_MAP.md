@@ -26,13 +26,13 @@
 <!-- GENERATED:ARCH_SNAPSHOT:BEGIN -->
 ```mermaid
 flowchart LR
-  contracts["contracts (8 files)"]
-  governance["governance (2 files)"]
-  orchestration["orchestration (15 files)"]
-  runtime["runtime (15 files)"]
-  state["state (13 files)"]
-  transport["transport (2 files)"]
-  web["web (28 files)"]
+  contracts["contracts"]
+  governance["governance"]
+  orchestration["orchestration"]
+  runtime["runtime"]
+  state["state"]
+  transport["transport"]
+  web["web"]
   governance --> contracts
   orchestration --> contracts
   orchestration --> state
@@ -68,6 +68,6 @@ flowchart LR
 <!-- GENERATED:ARCH_SNAPSHOT:END -->
 
 - **架构与文档漂移校验**：`pnpm run arch:check`（比对 `arch.snapshot.json` 与文档生成块，由 `scripts/arch-check.mjs` 自动执行）
-- **核心底座冒烟用例**：`AI_MODE=mock pnpm test`（`scripts/verify-bot-team.mjs` 自动发现 `scripts/verify/cases/`）
-- **Phase 0 不变量与 SQLite 实证**：`npm run verify:p0`（`scripts/verify-p0.mjs`，已接入 CI）
-- **Phase 1–5 浏览器 E2E**：`npm run verify:p1`–`verify:p5`（已接入 CI `desk-e2e` job）
+- **核心底座冒烟用例**：`pnpm test`（`scripts/verify-bot-team.mjs` 自动发现 `scripts/verify/cases/`）
+- **本地 CI 门禁**：`pnpm run verify:ci`（串联静态门禁、构建、冒烟套件与 diff 审计）
+- **浏览器 E2E 套件**：`pnpm run verify:p1`–`verify:v2-memory-ui`（已接入 CI `desk-e2e` job）
