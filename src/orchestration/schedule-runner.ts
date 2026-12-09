@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  AttentionItemType,
   DeskCreateScheduleBody,
   DeskRunScheduleResponse,
   DeskUpdateReason,
@@ -8,7 +10,54 @@ import type {
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import { listActiveExperienceIndexForPrompt, listActiveRulesForPrompt } from "../state/memory.js";
-import type { CommandDeskService } from "./command-desk.js";
+import { dispatchWorker } from "./desk-actions.js";
+
+export type ScheduleEvaluationResult =
+  | {
+      executed: false;
+      reason: "schedule_not_found" | "schedule_not_active" | "worker_human_taken_over";
+      attentionCreated: false;
+    }
+  | {
+      executed: true;
+      changed: false;
+      digestHash: string;
+      attentionCreated: false;
+    }
+  | {
+      executed: true;
+      changed: true;
+      digestHash: string;
+      attentionCreated: true;
+      attentionItemId: string;
+      workerSessionId?: string;
+    };
+
+export type ManageScheduleCommand =
+  | {
+      action: "create";
+      topicId: string;
+      workerSessionId?: string | null;
+      kind: ScheduleKind;
+      cronExpr?: string | null;
+      runAt?: string | null;
+      taskPrompt: string;
+      nextRunAt?: string | null;
+    }
+  | { action: "pause"; scheduleId: string }
+  | { action: "resume"; scheduleId: string }
+  | { action: "delete"; scheduleId: string }
+  | { action: "list"; topicId?: string };
+
+export interface EvaluateScheduleInput {
+  scheduleId: string;
+  digestInput: string;
+  wakeupType?: AttentionItemType;
+  nextRunAt?: string | null;
+  payload?: Record<string, unknown>;
+}
+
+const sha256Hex = (input: string) => createHash("sha256").update(input).digest("hex");
 
 const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
 const DAILY_PATTERN = /^daily:(\d{1,2}):(\d{2})$/i;
@@ -151,8 +200,142 @@ export type ScheduleEmitFn = (
   },
 ) => void;
 
+export function manageSchedule(
+  store: CommandDeskStore,
+  command: ManageScheduleCommand,
+):
+  | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
+  | {
+      ok: false;
+      code:
+        | "schedule_not_found"
+        | "topic_not_found"
+        | "cross_topic_denied"
+        | "schedule_already_completed";
+    } {
+  return store.transaction(() => {
+    if (command.action === "list") {
+      return { ok: true, schedules: store.listSchedules(command.topicId) };
+    }
+    if (command.action === "create") {
+      const topic = store.getTopic(command.topicId);
+      if (!topic) return { ok: false, code: "topic_not_found" };
+      if (command.workerSessionId) {
+        const worker = store.getWorkerSession(command.workerSessionId);
+        if (!worker || worker.topicId !== command.topicId) {
+          return { ok: false, code: "cross_topic_denied" };
+        }
+      }
+      const nextRunAt = command.nextRunAt ?? computeNextRunAt(command);
+      const schedule = store.createSchedule({
+        ...command,
+        ...(nextRunAt !== null ? { nextRunAt } : {}),
+      });
+      return { ok: true, schedule };
+    }
+    if (command.action === "delete") {
+      const deleted = store.deleteSchedule(command.scheduleId);
+      return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
+    }
+    if (command.action === "pause") {
+      const updated = store.updateScheduleStatus(command.scheduleId, "paused");
+      return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+    }
+    const existing = store.getSchedule(command.scheduleId);
+    if (!existing) return { ok: false, code: "schedule_not_found" };
+    if (existing.status === "completed") {
+      return { ok: false, code: "schedule_already_completed" };
+    }
+    const nowIso = new Date().toISOString();
+    const nextRunAt =
+      existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= nowIso)
+        ? computeNextRunAt(existing)
+        : existing.nextRunAt;
+    const updated = store.updateScheduleStatus(command.scheduleId, "active", nextRunAt);
+    return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+  });
+}
+
+export function evaluateSchedule(
+  db: DatabaseSync,
+  store: CommandDeskStore,
+  input: EvaluateScheduleInput,
+): ScheduleEvaluationResult {
+  return store.transaction(() => {
+    const schedule = store.getSchedule(input.scheduleId);
+    if (!schedule) {
+      return { executed: false, reason: "schedule_not_found", attentionCreated: false };
+    }
+    if (schedule.status !== "active") {
+      return { executed: false, reason: "schedule_not_active", attentionCreated: false };
+    }
+    if (schedule.workerSessionId) {
+      const worker = store.getWorkerSession(schedule.workerSessionId);
+      if (worker?.workerState === "human_taken_over") {
+        return { executed: false, reason: "worker_human_taken_over", attentionCreated: false };
+      }
+    } else {
+      const workers = store.listWorkerSessions(schedule.topicId);
+      if (workers.some((worker) => worker.workerState === "human_taken_over")) {
+        return { executed: false, reason: "worker_human_taken_over", attentionCreated: false };
+      }
+    }
+
+    const digestHash = sha256Hex(input.digestInput);
+    const ranAt = new Date().toISOString();
+    const runRecord = {
+      digestHash,
+      ranAt,
+      markCompleted: schedule.kind === "once",
+      ...(input.nextRunAt !== undefined ? { nextRunAt: input.nextRunAt } : {}),
+    };
+    if (schedule.lastDigestHash === digestHash) {
+      store.recordScheduleRun(schedule.id, runRecord);
+      return { executed: true, changed: false, digestHash, attentionCreated: false };
+    }
+
+    const topic = store.getTopic(schedule.topicId);
+    const itemType: AttentionItemType =
+      input.wakeupType ?? (topic?.autoDispatch ? "READY_FOR_REVIEW" : "APPROVAL_DISPATCH");
+    store.recordScheduleRun(schedule.id, runRecord);
+    let dispatchedWorkerSessionId: string | undefined;
+    if (topic?.autoDispatch && !input.wakeupType) {
+      const dispatched = dispatchWorker(db, store, {
+        topicId: schedule.topicId,
+        task: schedule.taskPrompt,
+        prompt: schedule.taskPrompt,
+        ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      });
+      if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
+    }
+    const item = store.createAttentionItem({
+      type: itemType,
+      topicId: schedule.topicId,
+      workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
+      payload: {
+        scheduleId: schedule.id,
+        digestHash,
+        taskPrompt: schedule.taskPrompt,
+        prompt: schedule.taskPrompt,
+        task: schedule.taskPrompt,
+        ...input.payload,
+      },
+    });
+    return {
+      executed: true,
+      changed: true,
+      digestHash,
+      attentionCreated: true,
+      attentionItemId: item.id,
+      ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
+    };
+  });
+}
+
 export function createScheduleOp(
-  desk: CommandDeskService,
+  store: CommandDeskStore,
   emitUpdate: ScheduleEmitFn,
   body: DeskCreateScheduleBody,
 ):
@@ -163,7 +346,7 @@ export function createScheduleOp(
   if (!nextRunAt) {
     return { status: 409, code: "invalid_schedule_cadence" };
   }
-  const res = desk.manageSchedule({
+  const res = manageSchedule(store, {
     action: "create",
     topicId: body.topicId,
     workerSessionId: body.workerSessionId ?? null,
@@ -186,7 +369,7 @@ export function createScheduleOp(
 }
 
 export function updateScheduleOp(
-  desk: CommandDeskService,
+  store: CommandDeskStore,
   emitUpdate: ScheduleEmitFn,
   scheduleId: string,
   action: "pause" | "resume",
@@ -194,7 +377,7 @@ export function updateScheduleOp(
   | { status: 200; data: Schedule }
   | { status: 404; code: "schedule_not_found" }
   | { status: 409; code: "schedule_already_completed" } {
-  const res = desk.manageSchedule({ action, scheduleId });
+  const res = manageSchedule(store, { action, scheduleId });
   if (!res.ok) {
     return res.code === "schedule_already_completed"
       ? { status: 409, code: "schedule_already_completed" }
@@ -208,7 +391,6 @@ export function updateScheduleOp(
 }
 
 export function deleteScheduleOp(
-  desk: CommandDeskService,
   store: CommandDeskStore,
   emitUpdate: ScheduleEmitFn,
   scheduleId: string,
@@ -217,7 +399,7 @@ export function deleteScheduleOp(
   | { status: 404; code: "schedule_not_found" } {
   const existing = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
   if (!existing) return { status: 404, code: "schedule_not_found" };
-  const res = desk.manageSchedule({ action: "delete", scheduleId });
+  const res = manageSchedule(store, { action: "delete", scheduleId });
   if (!res.ok) return { status: 404, code: "schedule_not_found" };
   emitUpdate("schedule_updated", { topicId: existing.topicId });
   return { status: 200, data: { deleted: true, scheduleId } };
@@ -228,10 +410,10 @@ export function runScheduleNowOp(
   store: CommandDeskStore,
   emitUpdate: ScheduleEmitFn,
   evaluateWithLease: (
-    input: Parameters<CommandDeskService["evaluateSchedule"]>[0],
+    input: EvaluateScheduleInput,
     nowMs?: number,
   ) =>
-    | ReturnType<CommandDeskService["evaluateSchedule"]>
+    | ScheduleEvaluationResult
     | { executed: false; reason: "focus_lease_active"; attentionCreated: false },
   scheduleId: string,
   options: {

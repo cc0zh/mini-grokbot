@@ -230,7 +230,7 @@ function verifyStopWorkerKillsZombieAndAbortsSignal() {
   });
   try {
     const topic = coord.createTopic({ title: "ZombieCheck", autoDispatch: true });
-    const d = coord.desk.dispatchWorker({
+    const d = coord.dispatchWorker({
       topicId: topic.id,
       task: "long task",
       prompt: "long task",
@@ -622,7 +622,7 @@ function verifyRewindConcurrencyRaceGuard() {
       intentSummary: "v1",
     });
     writeWorkspaceFile(ws, "a.md", "v2");
-    const d = coord.desk.dispatchWorker({
+    const d = coord.dispatchWorker({
       topicId: topic.id,
       task: "running",
       prompt: "running",

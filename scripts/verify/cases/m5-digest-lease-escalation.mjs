@@ -32,7 +32,7 @@ export default async function verifyM5DigestLeaseEscalation() {
       detail: "预算上限调整为 2 万人民币，优先住新宿附近",
     });
     assert.equal(memWrite.status, 201);
-    service.desk.desk.recordWorkerReceipt(
+    service.desk.recordWorkerReceipt(
       workerA.id,
       { status: "done", summary: "已按新预算 2 万更新酒店备选" },
       { emitAttention: false },
@@ -48,7 +48,7 @@ export default async function verifyM5DigestLeaseEscalation() {
       "Secretary sees latest structured receipt from direct Coworker work",
     );
 
-    const scheduleRes = service.desk.desk.manageSchedule({
+    const scheduleRes = service.desk.manageSchedule({
       action: "create",
       topicId: topicA.id,
       kind: "recurring",

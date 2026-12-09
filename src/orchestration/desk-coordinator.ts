@@ -22,7 +22,7 @@ import {
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
+import { CommandDeskStore } from "../state/command-desk.js";
 import {
   deleteTopicFocusLease,
   getTopicFocusLease,
@@ -35,8 +35,13 @@ import {
   getStandaloneSessionRow,
   listStandaloneSessionRows,
 } from "../state/standalone-sessions.js";
-import { CommandDeskService } from "./command-desk.js";
-import { handBackWorkerOp, resolveAttentionItemOp, stopWorkerOp } from "./desk-actions.js";
+import {
+  dispatchWorker,
+  handBackWorkerOp,
+  recordWorkerReceipt,
+  resolveAttentionItemOp,
+  stopWorkerOp,
+} from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import { sendMessageOp } from "./desk-foreground.js";
 import { buildSituationSnapshotOp, drainCallbackQueueOp } from "./desk-secretary-runner.js";
@@ -64,7 +69,12 @@ import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
 import {
   createScheduleOp,
   deleteScheduleOp,
+  type EvaluateScheduleInput,
+  evaluateSchedule,
+  type ManageScheduleCommand,
+  manageSchedule,
   runScheduleNowOp,
+  type ScheduleEvaluationResult,
   ScheduleRunner,
   updateScheduleOp,
 } from "./schedule-runner.js";
@@ -83,7 +93,6 @@ import {
 export * from "./desk-types.js";
 
 export class DeskCoordinator {
-  readonly desk: CommandDeskService;
   readonly store: CommandDeskStore;
   readonly events = new DeskEventBus();
   private readonly activeWorkers = new Map<
@@ -110,11 +119,9 @@ export class DeskCoordinator {
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
   ) {
-    this.desk = new CommandDeskService(db);
-    this.store = this.desk.store;
+    this.store = new CommandDeskStore(db);
     this.ctx = {
       db: this.db,
-      desk: this.desk,
       store: this.store,
       runner: this.runner,
       events: this.events,
@@ -255,11 +262,20 @@ export class DeskCoordinator {
     });
   }
 
+  dispatchWorker = (input: Parameters<typeof dispatchWorker>[2]) =>
+    dispatchWorker(this.db, this.store, input);
+  recordWorkerReceipt = (
+    workerSessionId: string,
+    rawReceipt: unknown,
+    options?: { emitAttention?: boolean; extraPayload?: Record<string, unknown> },
+  ) => recordWorkerReceipt(this.store, workerSessionId, rawReceipt, options);
+  manageSchedule = (command: ManageScheduleCommand) => manageSchedule(this.store, command);
+
   evaluateScheduleWithLease(
-    input: Parameters<CommandDeskService["evaluateSchedule"]>[0],
+    input: EvaluateScheduleInput,
     nowMs = Date.now(),
   ):
-    | ReturnType<CommandDeskService["evaluateSchedule"]>
+    | ScheduleEvaluationResult
     | { executed: false; reason: "focus_lease_active"; attentionCreated: false } {
     const schedule = this.store.transaction(
       () => this.store.getSchedule(input.scheduleId),
@@ -268,7 +284,7 @@ export class DeskCoordinator {
     if (schedule && this.isTopicFocusLeaseActive(schedule.topicId, nowMs)) {
       return { executed: false, reason: "focus_lease_active", attentionCreated: false };
     }
-    return this.desk.evaluateSchedule(input);
+    return evaluateSchedule(this.db, this.store, input);
   }
 
   getSituationSnapshot(): DeskSituationSnapshot {
@@ -475,17 +491,14 @@ export class DeskCoordinator {
     }, "BEGIN");
   }
 
-  sendMessage(threadId: string, body: DeskSendMessageBody) {
-    return sendMessageOp(this.ctx, threadId, body);
-  }
-
-  resolveAttentionItem(attentionId: string, decision: DeskResolveAttentionDecision, note?: string) {
-    return resolveAttentionItemOp(this.ctx, attentionId, decision, note);
-  }
-
-  handBackWorker(workerId: string) {
-    return handBackWorkerOp(this.ctx, workerId);
-  }
+  sendMessage = (threadId: string, body: DeskSendMessageBody) =>
+    sendMessageOp(this.ctx, threadId, body);
+  resolveAttentionItem = (
+    attentionId: string,
+    decision: DeskResolveAttentionDecision,
+    note?: string,
+  ) => resolveAttentionItemOp(this.ctx, attentionId, decision, note);
+  handBackWorker = (workerId: string) => handBackWorkerOp(this.ctx, workerId);
 
   listMemory = (filter?: Parameters<typeof listMemoryOp>[1]) => listMemoryOp(this.ctx, filter);
 
@@ -531,12 +544,12 @@ export class DeskCoordinator {
   }
 
   createSchedule(body: DeskCreateScheduleBody) {
-    return createScheduleOp(this.desk, (reason, refs) => this.emitUpdate(reason, refs), body);
+    return createScheduleOp(this.store, (reason, refs) => this.emitUpdate(reason, refs), body);
   }
 
   updateSchedule(scheduleId: string, action: "pause" | "resume") {
     return updateScheduleOp(
-      this.desk,
+      this.store,
       (reason, refs) => this.emitUpdate(reason, refs),
       scheduleId,
       action,
@@ -545,7 +558,6 @@ export class DeskCoordinator {
 
   deleteSchedule(scheduleId: string) {
     return deleteScheduleOp(
-      this.desk,
       this.store,
       (reason, refs) => this.emitUpdate(reason, refs),
       scheduleId,

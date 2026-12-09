@@ -2,7 +2,7 @@
   "planes": {
     "contracts": 8,
     "governance": 2,
-    "orchestration": 15,
+    "orchestration": 14,
     "runtime": 13,
     "state": 12,
     "transport": 2,
@@ -24,8 +24,6 @@
   ],
   "legacyDebt": [],
   "verifyLegacyDebt": [
-    "scripts/verify/cases/auth-entry.mjs -> dist/state/command-desk.js",
-    "scripts/verify/cases/auth-entry.mjs -> dist/state/db.js",
     "scripts/verify/cases/daily-crud.mjs -> dist/runtime/desk-context.js",
     "scripts/verify/cases/daily-crud.mjs -> dist/state/runtime-state.js",
     "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",

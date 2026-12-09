@@ -6,6 +6,7 @@ import {
   setTaskUndeliveredCompletion,
   touchTaskHeartbeat,
 } from "../state/task-meta.js";
+import { recordWorkerReceipt } from "./desk-actions.js";
 import {
   DESK_WORKER_BOT_ID,
   type DeskQueuedUpdateKind,
@@ -66,7 +67,8 @@ export async function runWorkerInBackgroundOp(
         if (!latest || latest.workerState === "human_taken_over") return;
         handled = true;
         ctx.store.failDeskRun(workerSessionId, setup.runId, "timeout");
-        const recorded = ctx.desk.recordWorkerReceipt(
+        const recorded = recordWorkerReceipt(
+          ctx.store,
           workerSessionId,
           { status: "stalled", summary, blocker },
           { emitAttention: true, extraPayload: { timeoutCause: cause, originalTask: task } },
@@ -176,7 +178,7 @@ export async function runWorkerInBackgroundOp(
       completedCheckpointId = cpResult.checkpoint?.id ?? null;
     }
 
-    const recorded = ctx.desk.recordWorkerReceipt(workerSessionId, outcome.receipt, {
+    const recorded = recordWorkerReceipt(ctx.store, workerSessionId, outcome.receipt, {
       emitAttention: !outcome.escalated,
       extraPayload: {
         originalTask: task,
@@ -275,7 +277,8 @@ export async function runWorkerInBackgroundOp(
       const latest = ctx.store.getWorkerSession(workerSessionId);
       if (latest && latest.workerState !== "human_taken_over") {
         ctx.store.resolveOpenAttentionForWorker(workerSessionId, "READY_FOR_REVIEW", "dismissed");
-        ctx.desk.recordWorkerReceipt(
+        recordWorkerReceipt(
+          ctx.store,
           workerSessionId,
           { status: "error", summary, blocker },
           { emitAttention: true, extraPayload: { originalTask: task } },

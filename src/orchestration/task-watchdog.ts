@@ -5,6 +5,7 @@ import {
   listUndeliveredCompletedTasks,
   setTaskUndeliveredCompletion,
 } from "../state/task-meta.js";
+import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
 const DEFAULT_POLL_MS = 15_000;
@@ -100,7 +101,7 @@ export class TaskWatchdog {
         this.ctx.store.transaction(() => {
           const activeRun = this.ctx.store.getActiveRunId(candidate.taskId);
           if (activeRun) this.ctx.store.failDeskRun(candidate.taskId, activeRun, "timeout");
-          const recorded = this.ctx.desk.recordWorkerReceipt(candidate.taskId, receipt, {
+          const recorded = recordWorkerReceipt(this.ctx.store, candidate.taskId, receipt, {
             emitAttention: true,
             extraPayload: { blocker: "heartbeat_stalled" },
           });

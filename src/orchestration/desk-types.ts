@@ -17,7 +17,7 @@ import type {
   WorkerSession,
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
-import type { CommandDeskService, DispatchWorkerResult, TopicSummaryView } from "./command-desk.js";
+import type { DispatchWorkerResult, TopicSummaryView } from "./desk-actions.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
 
@@ -284,7 +284,6 @@ export interface DeskCallbackState {
 
 export interface DeskRuntimeContext {
   readonly db: DatabaseSync;
-  readonly desk: CommandDeskService;
   readonly store: CommandDeskStore;
   readonly runner: DeskAgentRunner;
   readonly events: DeskEventBus;

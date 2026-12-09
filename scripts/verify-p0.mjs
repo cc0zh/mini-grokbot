@@ -47,7 +47,7 @@ await runCheck(
 
     const coreFiles = [
       "src/orchestration/desk-coordinator.ts",
-      "src/orchestration/command-desk.ts",
+      "src/orchestration/desk-actions.ts",
       "src/runtime/command-desk-agent.ts",
       "src/runtime/tools.ts",
     ];
@@ -74,7 +74,7 @@ const runtimeTools = await import("../dist/runtime/tools.js");
 const { buildSecretaryUserPrompt, SECRETARY_SYSTEM_PROMPT } = await import(
   "../dist/runtime/desk-context.js"
 );
-const { CommandDeskService } = await import("../dist/orchestration/command-desk.js");
+const { createService } = await import("../dist/transport/service.js");
 const runtimeState = await import("../dist/state/runtime-state.js");
 const memoryState = await import("../dist/state/memory.js");
 
@@ -538,10 +538,13 @@ try {
   });
 
   await runCheck(4, "接管互斥与降噪纪律（human_taken_over 退避 + 定时同指纹 0 新增）", async () => {
-    const db = openDatabase(join(dir, "attention-p0.sqlite"));
+    const service = createService({
+      dbPath: join(dir, "attention-p0.sqlite"),
+      accessToken: "p0-token",
+      env: { ...process.env, DESK_DISABLE_SCHEDULE_RUNNER: "1", DESK_DISABLE_WATCHDOG: "1" },
+    });
+    const svc = service.desk;
     try {
-      const svc = new CommandDeskService(db);
-      svc.ensureSecretarySession();
       const topic = svc.createTopic({ title: "监控主题", autoDispatch: false });
 
       // auto_dispatch=0 -> APPROVAL_DISPATCH
@@ -552,8 +555,10 @@ try {
       });
       assert.equal(firstAttempt.accepted, false);
       assert.equal(firstAttempt.code, "approval_required");
-      assert.equal(svc.listAttentionItems({ topicId: topic.id }).length, 1);
-      assert.equal(svc.listAttentionItems({ topicId: topic.id })[0].type, "APPROVAL_DISPATCH");
+      const listAttn = () =>
+        svc.store.transaction(() => svc.store.listAttentionItems({ topicId: topic.id }), "BEGIN");
+      assert.equal(listAttn().length, 1);
+      assert.equal(listAttn()[0].type, "APPROVAL_DISPATCH");
 
       // Confirmed dispatch starts worker
       const started = svc.dispatchWorker({
@@ -566,7 +571,10 @@ try {
       const workerId = started.workerSessionId;
 
       // User bypasses into Worker -> human_taken_over
-      const taken = svc.userInterveneWorker(workerId, "先别动，我自己排查一下");
+      const taken = svc.store.transaction(() => {
+        svc.store.appendUserMessage(workerId, "先别动，我自己排查一下");
+        return svc.store.updateWorkerState(workerId, "human_taken_over");
+      });
       assert.equal(taken?.workerState, "human_taken_over");
 
       // Both Secretary dispatch and Schedule dispatch/stop must back off
@@ -590,16 +598,14 @@ try {
         { accepted: false, code: "worker_human_taken_over" },
       );
       assert.deepEqual(svc.stopWorker(workerId), {
-        accepted: false,
+        status: 409,
         code: "worker_human_taken_over",
       });
 
       // Explicit hand-back restores idle and allows dispatch again
-      assert.deepEqual(svc.handBackWorker(workerId), {
-        accepted: true,
-        workerSessionId: workerId,
-        workerState: "idle",
-      });
+      const handedBack = svc.handBackWorker(workerId);
+      assert.equal(handedBack.status, 200);
+      assert.equal(handedBack.workerSession.workerState, "idle");
       assert.equal(
         svc.dispatchWorker({
           topicId: topic.id,
@@ -623,8 +629,8 @@ try {
       assert.equal(createdSchedule.ok, true);
       const scheduleId = createdSchedule.schedule.id;
 
-      const beforeItems = svc.listAttentionItems({ topicId: topic.id }).length;
-      const eval1 = svc.evaluateSchedule({
+      const beforeItems = listAttn().length;
+      const eval1 = svc.evaluateScheduleWithLease({
         scheduleId,
         digestInput: "digest-v1-unchanged",
         wakeupType: "READY_FOR_REVIEW",
@@ -632,10 +638,10 @@ try {
       assert.equal(eval1.executed, true);
       assert.equal(eval1.changed, true);
       assert.equal(eval1.attentionCreated, true);
-      assert.equal(svc.listAttentionItems({ topicId: topic.id }).length, beforeItems + 1);
+      assert.equal(listAttn().length, beforeItems + 1);
 
       // Same digest fingerprint -> 0 new attention_items
-      const eval2 = svc.evaluateSchedule({
+      const eval2 = svc.evaluateScheduleWithLease({
         scheduleId,
         digestInput: "digest-v1-unchanged",
         wakeupType: "READY_FOR_REVIEW",
@@ -643,10 +649,10 @@ try {
       assert.equal(eval2.executed, true);
       assert.equal(eval2.changed, false);
       assert.equal(eval2.attentionCreated, false);
-      assert.equal(svc.listAttentionItems({ topicId: topic.id }).length, beforeItems + 1);
+      assert.equal(listAttn().length, beforeItems + 1);
 
       // Changed digest -> +1 attention_item
-      const eval3 = svc.evaluateSchedule({
+      const eval3 = svc.evaluateScheduleWithLease({
         scheduleId,
         digestInput: "digest-v2-changed",
         wakeupType: "READY_FOR_REVIEW",
@@ -654,9 +660,9 @@ try {
       assert.equal(eval3.executed, true);
       assert.equal(eval3.changed, true);
       assert.equal(eval3.attentionCreated, true);
-      assert.equal(svc.listAttentionItems({ topicId: topic.id }).length, beforeItems + 2);
+      assert.equal(listAttn().length, beforeItems + 2);
     } finally {
-      db.close();
+      service.close();
     }
     return "human_taken_over mutual exclusion + handBack + schedule digest dedupe (0 duplicate rows)";
   });

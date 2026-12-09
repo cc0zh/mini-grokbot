@@ -1,14 +1,237 @@
-import type {
-  DeskResolveAttentionDecision,
-  DeskResolveAttentionResponse,
-  WorkerSession,
+import type { DatabaseSync } from "node:sqlite";
+import {
+  type AttentionItem,
+  type AttentionItemType,
+  type CapabilityPackId,
+  type DeskResolveAttentionDecision,
+  type DeskResolveAttentionResponse,
+  type TaskLifecycleMode,
+  type WorkerReceipt,
+  type WorkerSession,
+  type WorkerState,
+  workerReceiptSchema,
 } from "../contracts/index.js";
+import type { CommandDeskStore } from "../state/command-desk.js";
 import {
   clearTakeoverBaseline,
   getTakeoverBaseline,
   setAutoRetryCount,
 } from "../state/runtime-state.js";
+import { ensureTaskMeta, validateTaskStage } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+
+export type DispatchWorkerResult =
+  | { accepted: true; workerSessionId: string; workerState: "running" }
+  | {
+      accepted: false;
+      code:
+        | "topic_not_found"
+        | "worker_not_found"
+        | "cross_topic_denied"
+        | "worker_human_taken_over";
+    }
+  | { accepted: false; code: "approval_required"; attentionItemId: string };
+
+export interface TopicSummaryView {
+  id: string;
+  title: string;
+  capabilityPackIds: CapabilityPackId[];
+  autoDispatch: boolean;
+  workers: Array<{
+    id: string;
+    name: string;
+    workerState: WorkerState;
+    lastReceipt: WorkerReceipt | null;
+  }>;
+}
+
+export function listTopicsSummary(store: CommandDeskStore): TopicSummaryView[] {
+  return store.transaction(() => {
+    const topics = store.listTopics();
+    return topics.map((topic) => ({
+      id: topic.id,
+      title: topic.title,
+      capabilityPackIds: topic.capabilityPackIds,
+      autoDispatch: topic.autoDispatch,
+      workers: store.listWorkerSessions(topic.id).map((worker) => ({
+        id: worker.id,
+        name: worker.name,
+        workerState: worker.workerState,
+        lastReceipt: worker.lastReceipt,
+      })),
+    }));
+  }, "BEGIN");
+}
+
+export function dispatchWorker(
+  db: DatabaseSync,
+  store: CommandDeskStore,
+  input: {
+    topicId: string;
+    task?: string;
+    prompt?: string;
+    brief?: string;
+    requiresApproval?: boolean;
+    workerSessionId?: string;
+    workerName?: string;
+    lifecycleMode?: TaskLifecycleMode;
+    stage?: string;
+    originSessionId?: string;
+    originMessageId?: string;
+    originText?: string;
+    requestedBy: "secretary" | "schedule";
+    approvalConfirmed?: boolean;
+    extraPayload?: Record<string, unknown>;
+  },
+): DispatchWorkerResult {
+  return store.transaction(() => {
+    const topic = store.getTopic(input.topicId);
+    if (!topic) return { accepted: false, code: "topic_not_found" };
+
+    const effectivePrompt = (input.prompt ?? input.task ?? "").trim() || "执行主题任务";
+    const rawBrief = (input.brief ?? "").trim();
+    const effectiveBrief = rawBrief ? [...rawBrief].slice(0, 30).join("") : undefined;
+
+    const secretary = store.ensureSecretarySession();
+    const parentId = input.originSessionId ?? secretary.id;
+    let targetWorker: WorkerSession | null = null;
+    if (input.workerSessionId) {
+      targetWorker = store.getWorkerSession(input.workerSessionId);
+      if (!targetWorker) return { accepted: false, code: "worker_not_found" };
+      if (targetWorker.topicId !== input.topicId) {
+        return { accepted: false, code: "cross_topic_denied" };
+      }
+      if (targetWorker.workerState === "human_taken_over") {
+        return { accepted: false, code: "worker_human_taken_over" };
+      }
+    } else {
+      const existingWorkers = store.listWorkerSessions(input.topicId);
+      if (existingWorkers.some((worker) => worker.workerState === "human_taken_over")) {
+        return { accepted: false, code: "worker_human_taken_over" };
+      }
+    }
+
+    const shouldRequireApproval = input.requiresApproval ?? !topic.autoDispatch;
+    if (shouldRequireApproval && !input.approvalConfirmed) {
+      const item = store.createAttentionItem({
+        type: "APPROVAL_DISPATCH",
+        topicId: topic.id,
+        workerSessionId: targetWorker?.id ?? null,
+        payload: {
+          requestedBy: input.requestedBy,
+          task: effectivePrompt,
+          prompt: effectivePrompt,
+          ...(effectiveBrief ? { brief: effectiveBrief } : {}),
+          ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
+          ...(input.stage ? { stage: input.stage } : {}),
+          originSessionId: parentId,
+          ...(input.originMessageId ? { originMessageId: input.originMessageId } : {}),
+          ...(input.originText ? { originText: input.originText } : {}),
+          ...input.extraPayload,
+        },
+      });
+      return { accepted: false, code: "approval_required", attentionItemId: item.id };
+    }
+
+    if (!targetWorker) {
+      targetWorker = store.createWorkerSession({
+        topicId: topic.id,
+        name: input.workerName ?? effectiveBrief ?? `${topic.title}-Task`,
+        parentThreadId: parentId,
+        workerState: "running",
+      });
+    } else {
+      targetWorker = store.updateWorkerState(targetWorker.id, "running");
+      if (!targetWorker) return { accepted: false, code: "worker_not_found" };
+    }
+
+    const stageValidation = validateTaskStage(topic.stages, input.stage);
+    const initialStage =
+      stageValidation.ok && stageValidation.stage !== undefined
+        ? stageValidation.stage
+        : (topic.stages[0] ?? null);
+
+    ensureTaskMeta(db, {
+      taskId: targetWorker.id,
+      ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
+      stage: initialStage,
+      originSessionId: parentId,
+      originMessageId: input.originMessageId ?? null,
+      originText: input.originText ?? effectivePrompt,
+    });
+
+    store.appendUserMessage(targetWorker.id, effectivePrompt);
+    return {
+      accepted: true,
+      workerSessionId: targetWorker.id,
+      workerState: "running",
+    };
+  });
+}
+
+export function recordWorkerReceipt(
+  store: CommandDeskStore,
+  workerSessionId: string,
+  rawReceipt: unknown,
+  options: { emitAttention?: boolean; extraPayload?: Record<string, unknown> } = {},
+): { worker: WorkerSession; receipt: WorkerReceipt; attentionItem?: AttentionItem } | null {
+  const receipt = workerReceiptSchema.parse(rawReceipt);
+  return store.transaction(() => {
+    const nextState: WorkerState =
+      receipt.status === "done"
+        ? "done"
+        : receipt.status === "waiting_user"
+          ? "waiting_user"
+          : "stalled";
+    const worker = store.saveWorkerReceipt(workerSessionId, receipt, nextState);
+    if (!worker) return null;
+
+    if (options.emitAttention === false) {
+      return { worker, receipt };
+    }
+
+    const attentionType: AttentionItemType =
+      receipt.status === "done"
+        ? "READY_FOR_REVIEW"
+        : receipt.status === "waiting_user"
+          ? "NEED_DECISION"
+          : "STALLED_OR_ERROR";
+    const attentionItem = store.createAttentionItem({
+      type: attentionType,
+      topicId: worker.topicId,
+      workerSessionId: worker.id,
+      payload: {
+        status: receipt.status,
+        summary: receipt.summary,
+        ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
+        ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
+        ...options.extraPayload,
+      },
+    });
+    return { worker, receipt, attentionItem };
+  });
+}
+
+export function getWorkerReceipt(
+  store: CommandDeskStore,
+  workerSessionId: string,
+): {
+  workerSessionId: string;
+  topicId: string;
+  workerState: WorkerState;
+  receipt: WorkerReceipt | null;
+} | null {
+  return store.transaction(() => {
+    const worker = store.getWorkerSession(workerSessionId);
+    if (!worker) return null;
+    return {
+      workerSessionId: worker.id,
+      topicId: worker.topicId,
+      workerState: worker.workerState,
+      receipt: worker.lastReceipt,
+    };
+  }, "BEGIN");
+}
 
 export function resolveAttentionItemOp(
   ctx: DeskRuntimeContext,
@@ -49,7 +272,7 @@ export function resolveAttentionItemOp(
           ? item.payload.options[0]
           : "请按推荐方案继续推进并完成主题任务。");
       const resumeTask = `【用户拍板决定】${decisionNote}`;
-      const dispatch = ctx.desk.dispatchWorker({
+      const dispatch = dispatchWorker(ctx.db, ctx.store, {
         topicId: item.topicId,
         task: resumeTask,
         prompt: resumeTask,
@@ -86,7 +309,7 @@ export function resolveAttentionItemOp(
         typeof item.payload.originalTask === "string" && item.payload.originalTask.trim()
           ? item.payload.originalTask.trim()
           : "请继续完成此前中断的主题任务。";
-      const dispatch = ctx.desk.dispatchWorker({
+      const dispatch = dispatchWorker(ctx.db, ctx.store, {
         topicId: item.topicId,
         task: originalTask,
         prompt: originalTask,
@@ -129,7 +352,7 @@ export function resolveAttentionItemOp(
               : "执行已确认的主题任务";
       const lifecycleMode =
         item.payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral";
-      const dispatch = ctx.desk.dispatchWorker({
+      const dispatch = dispatchWorker(ctx.db, ctx.store, {
         topicId: item.topicId,
         task,
         ...(typeof item.payload.brief === "string" ? { brief: item.payload.brief } : {}),
@@ -244,18 +467,25 @@ export function handBackWorkerOp(
     return { worker, topic, msgs };
   }, "BEGIN");
 
-  const res = ctx.desk.handBackWorker(workerId);
-  if (!res.accepted) {
-    return res.code === "worker_not_found"
-      ? { status: 404, code: "worker_not_found" }
-      : { status: 409, code: "not_taken_over" };
-  }
-  const baselineId = ctx.store.transaction(() => {
+  const handback = ctx.store.transaction(() => {
+    const target = ctx.store.getWorkerSession(workerId);
+    if (!target)
+      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
+    if (target.workerState !== "human_taken_over") {
+      return { ok: false as const, status: 409 as const, code: "not_taken_over" as const };
+    }
+    ctx.store.updateWorkerState(workerId, "idle");
     const prev = getTakeoverBaseline(ctx.db, workerId);
     clearTakeoverBaseline(ctx.db, workerId);
     setAutoRetryCount(ctx.db, workerId, 0);
-    return prev;
+    return { ok: true as const, baselineId: prev };
   });
+  if (!handback.ok) {
+    return handback.status === 404
+      ? { status: 404, code: "worker_not_found" }
+      : { status: 409, code: "not_taken_over" };
+  }
+  const baselineId = handback.baselineId;
 
   const worker = ctx.store.transaction(() => ctx.store.getWorkerSession(workerId), "BEGIN");
   if (!worker) return { status: 404, code: "worker_not_found" };
@@ -316,9 +546,18 @@ export function stopWorkerOp(
   | { status: 200; workerSession: WorkerSession }
   | { status: 404; code: "worker_not_found" }
   | { status: 409; code: "worker_human_taken_over" } {
-  const res = ctx.desk.stopWorker(workerId);
-  if (!res.accepted) {
-    return res.code === "worker_not_found"
+  const stopped = ctx.store.transaction(() => {
+    const target = ctx.store.getWorkerSession(workerId);
+    if (!target)
+      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
+    if (target.workerState === "human_taken_over") {
+      return { ok: false as const, status: 409 as const, code: "worker_human_taken_over" as const };
+    }
+    ctx.store.updateWorkerState(workerId, "paused");
+    return { ok: true as const };
+  });
+  if (!stopped.ok) {
+    return stopped.status === 404
       ? { status: 404, code: "worker_not_found" }
       : { status: 409, code: "worker_human_taken_over" };
   }

@@ -28,7 +28,7 @@
 flowchart LR
   contracts["contracts (8 files)"]
   governance["governance (2 files)"]
-  orchestration["orchestration (15 files)"]
+  orchestration["orchestration (14 files)"]
   runtime["runtime (13 files)"]
   state["state (12 files)"]
   transport["transport (2 files)"]
