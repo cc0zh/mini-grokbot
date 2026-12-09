@@ -87,6 +87,16 @@ export function TimelineView({
   }, [topics]);
 
   const entries = useMemo(() => projectTimelineEntries(messages), [messages]);
+  const rewoundMsgIds = useMemo(
+    () =>
+      new Set(
+        (workerById.get(activeThreadId)?.worker.taskMeta?.rewoundMessageGroups ?? []).flatMap(
+          (g) => g.excludedMessageIds,
+        ),
+      ),
+    [workerById, activeThreadId],
+  );
+  const isRewoundMsg = (msgId: string) => rewoundMsgIds.has(msgId);
 
   const approvalItems = openAttentionItems.filter((item) => item.type === "APPROVAL_DISPATCH");
 
@@ -439,11 +449,13 @@ export function TimelineView({
               const { msg } = entry;
               const timestamp = timeFormatter.format(new Date(msg.createdAt));
               const isHighlighted = highlightedMessageId === msg.id;
+              const rewound = isRewoundMsg(msg.id);
               return (
                 <li
                   key={entry.key}
                   data-message-id={msg.id}
-                  className="flex list-none flex-col items-end"
+                  data-rewound={rewound ? "true" : undefined}
+                  className={`flex list-none flex-col items-end ${rewound ? "opacity-50" : ""}`}
                 >
                   <div
                     className={`max-w-[82%] rounded-2xl bg-chat-user px-4 py-2.5 text-body-sm leading-relaxed text-chat-user-foreground wrap-anywhere transition ${
@@ -456,6 +468,7 @@ export function TimelineView({
                   </div>
                   <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
                     你 · {timestamp}
+                    {rewound ? " · 已回退（模型不再读取）" : ""}
                   </span>
                 </li>
               );
@@ -466,12 +479,14 @@ export function TimelineView({
             const timestamp = timeFormatter.format(new Date(msg.createdAt));
             const authorLabel = isDispatcherView ? "助手" : "任务执行";
             const isHighlighted = highlightedMessageId === msg.id;
+            const rewound = isRewoundMsg(msg.id);
 
             return (
               <li
                 key={entry.key}
                 data-message-id={msg.id}
-                className="group/msg flex list-none flex-col items-start"
+                data-rewound={rewound ? "true" : undefined}
+                className={`group/msg flex list-none flex-col items-start ${rewound ? "opacity-50" : ""}`}
               >
                 <div
                   className={`w-full max-w-[92%] rounded-xl py-0.5 text-foreground transition ${
@@ -486,6 +501,7 @@ export function TimelineView({
                 <div className="mt-1 flex items-center gap-2 px-0.5 text-[11px] text-faint-foreground">
                   <span className="tabular-nums">
                     {authorLabel} · {timestamp}
+                    {rewound ? " · 已回退（模型不再读取）" : ""}
                   </span>
                 </div>
               </li>

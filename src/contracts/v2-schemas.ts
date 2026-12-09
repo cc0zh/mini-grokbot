@@ -24,6 +24,12 @@ export const taskStageVisitSchema = z.strictObject({
   note: safeText.max(300).optional(),
 });
 
+export const taskRewoundMessageGroupSchema = z.strictObject({
+  checkpointId: id,
+  anchorMessageId: id.nullable().default(null),
+  excludedMessageIds: z.array(id),
+});
+
 export const taskMetaSchema = z.strictObject({
   taskId: id,
   lifecycleMode: taskLifecycleModeSchema,
@@ -37,8 +43,11 @@ export const taskMetaSchema = z.strictObject({
   activeExecCount: z.int().nonnegative(),
   lastHeartbeatAt: timestamp,
   undeliveredCompletion: z.boolean(),
+  rewoundMessageGroups: z.array(taskRewoundMessageGroupSchema).default([]),
   updatedAt: timestamp,
 });
+
+export const rewindCheckpointModeSchema = z.enum(["files_only", "files_and_context", "full"]);
 
 export const checkpointKindSchema = z.enum(["task_complete", "manual", "rewind_backup", "rewind"]);
 
@@ -237,6 +246,8 @@ export type TaskTodoStatus = z.infer<typeof taskTodoStatusSchema>;
 export type TaskTodo = z.infer<typeof taskTodoSchema>;
 export type TaskStageVisitStatus = z.infer<typeof taskStageVisitStatusSchema>;
 export type TaskStageVisit = z.infer<typeof taskStageVisitSchema>;
+export type TaskRewoundMessageGroup = z.infer<typeof taskRewoundMessageGroupSchema>;
+export type RewindCheckpointMode = z.infer<typeof rewindCheckpointModeSchema>;
 export type TaskMeta = z.infer<typeof taskMetaSchema>;
 export type CheckpointKind = z.infer<typeof checkpointKindSchema>;
 export type CheckpointFileChangeKind = z.infer<typeof checkpointFileChangeKindSchema>;

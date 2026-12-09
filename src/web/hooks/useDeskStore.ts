@@ -457,8 +457,8 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const rewindCheckpoint = useCallback(
-    async (checkpointId: string, note?: string) => {
-      const res = await api.rewindCheckpoint(checkpointId, note);
+    async (checkpointId: string, options?: Parameters<typeof api.rewindCheckpoint>[1]) => {
+      const res = await api.rewindCheckpoint(checkpointId, options);
       setV2RefreshTick((prev) => prev + 1);
       await loadAll(activeThreadRef.current);
       return res;

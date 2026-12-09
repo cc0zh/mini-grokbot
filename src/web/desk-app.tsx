@@ -290,7 +290,8 @@ export function CommandDeskApp({
                   setViewMode("chat");
                   void store.selectThread(taskId);
                 }}
-                onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
+                onPreviewRewindCheckpoint={(cpId) => store.api.previewRewindCheckpoint(cpId)}
+                onRewindCheckpoint={(cpId, opts) => store.rewindCheckpoint(cpId, opts)}
                 onResolveReview={async (attentionId, decision, note) => {
                   await store.api.resolveAttention(attentionId, decision, note);
                 }}

@@ -9,6 +9,7 @@ import {
   type StageLoopView,
   type TaskLifecycleMode,
   type TaskMeta,
+  type TaskRewoundMessageGroup,
   type TaskStageVisit,
   type TaskTodo,
   taskMetaSchema,
@@ -31,6 +32,15 @@ interface StoredTaskMetaJson {
   originMessageId?: string | null;
   originText?: string;
   activeExecCount?: number;
+  rewoundMessageGroups?: TaskRewoundMessageGroup[];
+}
+
+export function isMessageExcludedByRewind(
+  messageId: string,
+  groups: readonly TaskRewoundMessageGroup[] | undefined,
+): boolean {
+  if (!groups || groups.length === 0) return false;
+  return groups.some((g) => g.excludedMessageIds.includes(messageId));
 }
 
 export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
@@ -55,6 +65,7 @@ export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
     activeExecCount: Number(raw.activeExecCount ?? 0),
     lastHeartbeatAt: String(row.last_heartbeat_at ?? ts),
     undeliveredCompletion: Number(row.undelivered_completion ?? 0) === 1,
+    rewoundMessageGroups: Array.isArray(raw.rewoundMessageGroups) ? raw.rewoundMessageGroups : [],
     updatedAt: ts,
   });
 }
@@ -71,6 +82,7 @@ function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
     originMessageId: meta.originMessageId,
     originText: meta.originText,
     activeExecCount: meta.activeExecCount,
+    rewoundMessageGroups: meta.rewoundMessageGroups,
   };
   stmt(
     db,
@@ -174,6 +186,7 @@ export function updateTaskMeta(
     lifecycleMode?: TaskLifecycleMode;
     checkpointId?: string | null;
     markDone?: boolean;
+    addRewoundGroup?: TaskRewoundMessageGroup;
   },
 ): TaskMeta | null {
   const existing = getTaskMeta(db, taskId);
@@ -256,6 +269,10 @@ export function updateTaskMeta(
     }
   }
 
+  const nextRewoundGroups = patch.addRewoundGroup
+    ? [...existing.rewoundMessageGroups, patch.addRewoundGroup]
+    : existing.rewoundMessageGroups;
+
   const updated = taskMetaSchema.parse({
     ...existing,
     lifecycleMode: patch.lifecycleMode ?? existing.lifecycleMode,
@@ -263,6 +280,7 @@ export function updateTaskMeta(
     stageHistory: nextHistory,
     bounceCount: nextBounce,
     todos: patch.todos ?? existing.todos,
+    rewoundMessageGroups: nextRewoundGroups,
     lastHeartbeatAt: ts,
     updatedAt: ts,
   });

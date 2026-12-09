@@ -20,6 +20,7 @@ import {
 import {
   checkpointSchema,
   fileExplainEntrySchema,
+  rewindCheckpointModeSchema,
   sessionHandoffResultSchema,
   stageLoopViewSchema,
   taskLifecycleModeSchema,
@@ -177,6 +178,29 @@ export const deskRewindCheckpointResponseSchema = z.strictObject({
   backupCheckpoint: checkpointSchema,
   rewindCheckpoint: checkpointSchema,
   restoredFiles: z.array(z.string()),
+  mode: rewindCheckpointModeSchema.optional(),
+  excludedMessageCount: z.int().nonnegative().optional(),
+  revertedMemoryIds: z.array(id).optional(),
+});
+
+export const deskRewindCheckpointPreviewSchema = z.strictObject({
+  dryRun: z.literal(true),
+  targetCheckpoint: checkpointSchema,
+  fileChanges: z.array(
+    z.strictObject({
+      path: nonblankText,
+      change: z.enum(["added", "modified", "deleted"]),
+    }),
+  ),
+  excludedMessageCount: z.int().nonnegative(),
+  excludedMessageSnippets: z.array(z.string()),
+  agentMemoriesToRevert: z.array(
+    z.strictObject({
+      id,
+      summary: z.string(),
+      createdAt: timestamp,
+    }),
+  ),
 });
 
 export const deskUpdateTaskMetaBodySchema = z

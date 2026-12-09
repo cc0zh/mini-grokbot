@@ -17,11 +17,14 @@ import {
   type CheckpointFileChange,
   type CheckpointKind,
   checkpointSchema,
+  deskRewindCheckpointPreviewSchema,
   type FileExplainEntry,
   fileExplainEntrySchema,
   normalizeWorkspaceRelPath,
 } from "../contracts/index.js";
+import { listAgentMemoriesAfterCheckpoint } from "./memory.js";
 import { decodeText, encodeText, stmt } from "./storage-text.js";
+import { getTaskMeta, isMessageExcludedByRewind } from "./task-meta.js";
 import {
   hashFileCached,
   resolveSafeWorkspacePath,
@@ -482,4 +485,121 @@ export function rewindToCheckpoint(
   } finally {
     if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
   }
+}
+
+function resolveCheckpointKeptMessageIds(
+  db: DatabaseSync,
+  workspacePath: string,
+  target: Checkpoint,
+): { keptIds: Set<string>; anchorMessageId: string | null } {
+  if (!target.taskId) return { keptIds: new Set(), anchorMessageId: null };
+  if (target.transcriptRelPath) {
+    const abs = path.join(workspacePath, ...target.transcriptRelPath.split("/"));
+    if (existsSync(abs)) {
+      try {
+        const raw = JSON.parse(readFileSync(abs, "utf8")) as {
+          messages?: Array<{ id?: unknown }>;
+        };
+        if (Array.isArray(raw.messages)) {
+          const ids = raw.messages
+            .map((m) => (typeof m?.id === "string" ? m.id : null))
+            .filter((id): id is string => Boolean(id));
+          if (ids.length > 0) {
+            return { keptIds: new Set(ids), anchorMessageId: ids.at(-1) ?? null };
+          }
+        }
+      } catch {
+        // Fallback to DB timestamp lookup below
+      }
+    }
+  }
+  const rows = stmt(
+    db,
+    "SELECT id FROM messages WHERE thread_id = ? AND created_at <= ? ORDER BY position ASC",
+  ).all(target.taskId, target.createdAt);
+  const ids = rows.map((r) => String(r.id));
+  return { keptIds: new Set(ids), anchorMessageId: ids.at(-1) ?? null };
+}
+
+export function previewCheckpointRewind(
+  db: DatabaseSync,
+  workspacePath: string | null | undefined,
+  checkpointId: string,
+):
+  | {
+      ok: true;
+      preview: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
+      anchorMessageId: string | null;
+      excludedMessageIds: string[];
+    }
+  | { ok: false; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  const target = getCheckpointById(db, checkpointId);
+  if (!target) return { ok: false, code: "checkpoint_not_found" };
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${checkpointId}.json`);
+  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
+  let parsed: PersistedCheckpointManifest;
+  try {
+    parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
+  } catch {
+    return { ok: false, code: "manifest_missing" };
+  }
+  const targetTree = parsed.treeManifest ?? {};
+  const currentManifest = scanWorkspaceManifest(workspacePath);
+  const fileChanges = diffManifests(currentManifest, targetTree).map((f) => ({
+    path: f.path,
+    change: f.change,
+  }));
+
+  let anchorMessageId: string | null = null;
+  const excludedMessageIds: string[] = [];
+  const excludedSnippets: string[] = [];
+
+  if (target.taskId) {
+    const kept = resolveCheckpointKeptMessageIds(db, workspacePath, target);
+    anchorMessageId = kept.anchorMessageId;
+    const meta = getTaskMeta(db, target.taskId);
+    const rows = stmt(
+      db,
+      "SELECT id, text, bot_id FROM messages WHERE thread_id = ? ORDER BY position ASC",
+    ).all(target.taskId);
+    for (const row of rows) {
+      const msgId = String(row.id);
+      if (kept.keptIds.has(msgId)) continue;
+      if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
+      excludedMessageIds.push(msgId);
+      if (excludedSnippets.length < 6) {
+        const prefix = row.bot_id ? "[AI]" : "[你]";
+        const clean = String(decodeText(row.text)).replace(/\s+/g, " ").trim().slice(0, 80);
+        if (clean) excludedSnippets.push(`${prefix} ${clean}`);
+      }
+    }
+  }
+
+  const agentMemories = listAgentMemoriesAfterCheckpoint(
+    db,
+    target.topicId,
+    target.createdAt,
+    target.id,
+  ).map((m) => ({
+    id: m.id,
+    summary: m.summary,
+    createdAt: m.createdAt,
+  }));
+
+  return {
+    ok: true,
+    anchorMessageId,
+    excludedMessageIds,
+    preview: deskRewindCheckpointPreviewSchema.parse({
+      dryRun: true,
+      targetCheckpoint: target,
+      fileChanges,
+      excludedMessageCount: excludedMessageIds.length,
+      excludedMessageSnippets: excludedSnippets,
+      agentMemoriesToRevert: agentMemories,
+    }),
+  };
 }

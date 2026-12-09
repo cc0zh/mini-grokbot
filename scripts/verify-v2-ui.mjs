@@ -16,6 +16,7 @@ import {
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
 import { startChild, stopChild } from "./verify/server-process.mjs";
+import { createStageDrawerActions } from "./verify/ui-actions.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const results = [];
@@ -375,23 +376,20 @@ try {
 
   // Check 4: Universal Stage Loop View + Right Drawer + Origin Jump-Back + Rewind (v3 -> v2)
   await runCheck(4, "通用阶段闭环视图、右侧抽屉「你的原话 ↗」跳回与 Rewind 一键回退", async () => {
-    await page.getByTestId("view-mode-stage-loop").click();
-    await page.getByTestId("stage-loop-view").waitFor({ state: "visible", timeout: 10_000 });
+    const stageUi = createStageDrawerActions(page);
+    await stageUi.openStageLoop();
+    await stageUi.filterBy("done");
 
-    await page.getByTestId("stage-filter-done").click();
     const stageRow = page.getByTestId(`stage-row-${workerId}`);
     await stageRow.waitFor({ state: "visible", timeout: 10_000 });
 
-    const searchInput = page.getByPlaceholder("筛选事项、阶段或现状关键词…");
-    await searchInput.fill("简历");
+    await stageUi.search("简历");
     await stageRow.waitFor({ state: "visible" });
 
-    await page.getByTestId(`stage-dot-${workerId}-简历`).click();
-    await page.getByTestId("stage-node-drawer").waitFor({ state: "visible" });
+    await stageUi.openNode(workerId, "简历");
     await snap(page, "04-stage-loop-and-drawer.png");
 
-    await page.getByTestId("jump-to-origin-btn").click();
-    await page.getByTestId("desk-center").waitFor({ state: "visible" });
+    await stageUi.jumpToOrigin();
     await page.waitForFunction(() => {
       const msgs = [...document.querySelectorAll("[data-message-id]")];
       return msgs.some(
@@ -400,18 +398,10 @@ try {
       );
     });
 
-    await page.getByTestId("view-mode-stage-loop").click();
-    await page.getByTestId("stage-loop-view").waitFor({ state: "visible" });
-    await page.getByTestId(`stage-dot-${workerId}-简历`).click();
-    await page.getByTestId("stage-node-drawer").waitFor({ state: "visible" });
-
-    const rewindBtn = page.locator('[data-testid^="drawer-rewind-"]').first();
-    await rewindBtn.waitFor({ state: "visible" });
-    await rewindBtn.click();
-
-    await page.waitForFunction(() => {
-      const text = document.querySelector('[data-testid="stage-node-drawer"]')?.textContent ?? "";
-      return text.includes("回退至检查点");
+    await stageUi.openStageLoop();
+    await stageUi.openNode(workerId, "简历");
+    await stageUi.rewindFirstCheckpoint({
+      beforeConfirm: () => snap(page, "05-rewind-confirm-panel.png"),
     });
 
     const restored = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");

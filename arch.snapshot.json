@@ -196,6 +196,11 @@
       "active",
       "superseded"
     ],
+    "rewindCheckpointModeSchema": [
+      "files_only",
+      "files_and_context",
+      "full"
+    ],
     "runFailureSchema": [
       "timeout",
       "model_error",
