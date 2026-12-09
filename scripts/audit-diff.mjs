@@ -19,7 +19,7 @@ function auditPatch(patch, addedPaths = []) {
     .filter((path) => /(?:^|\/)__tests__\/|\.(?:test|spec)\.[^/]+$/i.test(path))
     .map(
       (path) =>
-        `${path}: do not add unit tests; add an end-to-end case in scripts/verify/cases/<name>.mjs instead`,
+        `${path}: do not add unit tests; add a property/invariant suite in scripts/verify/pbt/<name>.mjs or a black-box end-to-end case in scripts/verify/cases/<name>.mjs instead`,
     );
   let path = "";
   let deletedPath = "";
@@ -202,10 +202,13 @@ if (process.argv.includes("--self-test")) {
     assertFlagged(
       "new unit test path",
       `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n+// test`,
-      "add an end-to-end case in scripts/verify/cases/<name>.mjs",
+      "scripts/verify/pbt/<name>.mjs or a black-box end-to-end case in scripts/verify/cases/<name>.mjs",
       [path],
     );
   }
+  assertClean("new pbt suite", "+++ b/scripts/verify/pbt/example.mjs\n+export default () => {};", [
+    "scripts/verify/pbt/example.mjs",
+  ]);
   assertClean(
     "new smoke case",
     "+++ b/scripts/verify/cases/example.mjs\n+export default () => {};",
@@ -279,7 +282,7 @@ if (process.argv.includes("--self-test")) {
     ).some((v) => v.includes("invalid URL encoding")),
     "PR body malformed percent encoding flagged cleanly",
   );
-  console.log("Diff audit self-test: 24 positive/negative policy cases passed");
+  console.log("Diff audit self-test: 25 positive/negative policy cases passed");
 } else {
   const args = process.argv.slice(2);
   let base = "origin/main";
