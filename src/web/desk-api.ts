@@ -126,11 +126,12 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async getSessionSnapshot(threadId: string) {
+    async getSessionSnapshot(threadId: string, topicId?: string) {
+      const qs = topicId ? `?topicId=${encodeURIComponent(topicId)}` : "";
       return ep.deskSession.json[200].parse(
         await call(
           ep.deskSession.method,
-          ep.deskSession.path.replace(":threadId", encodeURIComponent(threadId)),
+          `${ep.deskSession.path.replace(":threadId", encodeURIComponent(threadId))}${qs}`,
           undefined,
           ep.deskSession.json,
         ),

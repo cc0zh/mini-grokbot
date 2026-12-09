@@ -345,7 +345,7 @@ export function trimThreadHistory(input: {
  * When topics > 16, include full worker detail for active/attention topics AND a compact
  * <topic-index> covering ALL remaining topics so Secretary never blind-dispatches.
  */
-function buildSituationXml(situation: DeskSituationSnapshot): {
+export function buildSituationXml(situation: DeskSituationSnapshot): {
   xml: string;
   hasUntrusted: boolean;
 } {

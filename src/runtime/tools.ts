@@ -580,6 +580,21 @@ export function bindWorkerToolsForTopic(
   return bindTools(allowed, context);
 }
 
+export function getToolSchemaMeta(id: ToolId): {
+  name: ToolId;
+  label: string;
+  description: string;
+  parameters: unknown;
+} {
+  const entry: ToolDefinition = TOOL_REGISTRY[id];
+  return {
+    name: id,
+    label: entry.label,
+    description: entry.description,
+    parameters: entry.parameters,
+  };
+}
+
 export function bindTools(ids: readonly WorkerToolId[], context: ToolContext): AgentTool[] {
   return bindToolsForRole("worker", ids, context);
 }

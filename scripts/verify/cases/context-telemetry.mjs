@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  deskContextTelemetrySchema,
+  deskSessionSnapshotSchema,
+  V1_CAPABILITY_PACK_IDS,
+} from "../../../dist/contracts/index.js";
+import { createService } from "../../../dist/transport/service.js";
+import {
+  isSecretaryRequest,
+  sseText,
+  sseToolCalls,
+  startOpenAiFixture,
+} from "../openai-fixture.mjs";
+
+const TOKEN = `ctx-telemetry-${randomUUID().slice(0, 8)}`;
+
+async function api(app, method, path, body) {
+  const res = await app.request(path, {
+    method,
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  return {
+    status: res.status,
+    json: text ? JSON.parse(text) : null,
+  };
+}
+
+export default async function verifyContextTelemetry() {
+  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-ctx-telemetry-"));
+  const dbPath = join(dir, "ctx-telemetry.sqlite");
+
+  let topicId = "";
+  const fixture = await startOpenAiFixture(async ({ res, body }) => {
+    const lastMsg = Array.isArray(body?.messages) ? body.messages.at(-1) : null;
+    if (isSecretaryRequest(body)) {
+      if (lastMsg?.role === "tool") {
+        await sseText(res, "已派发后台任务整理上下文结构。");
+        return;
+      }
+      const lastUser = [...(body.messages ?? [])].reverse().find((m) => m.role === "user");
+      const userText =
+        typeof lastUser?.content === "string"
+          ? lastUser.content
+          : Array.isArray(lastUser?.content)
+            ? lastUser.content.map((p) => p.text ?? "").join("")
+            : "";
+      if (userText.includes("<desk-updates")) {
+        await sseText(res, "后台任务已完成并返回摘要。");
+        return;
+      }
+      await sseToolCalls(res, [
+        {
+          name: "dispatch_worker",
+          arguments: {
+            topicId,
+            brief: "验证上下文遥测",
+            prompt: "请输出一段简短结论验证上下文遥测。",
+            requiresApproval: false,
+          },
+        },
+      ]);
+      return;
+    }
+    await sseText(res, "Worker 已完成上下文遥测验证。");
+  });
+
+  const service = createService({
+    dbPath,
+    accessToken: TOKEN,
+    env: {
+      ...fixture.env,
+      OPENAI_CONTEXT_WINDOW: "128000",
+    },
+  });
+
+  try {
+    // 1. Initial secretary telemetry invariants & tool counts
+    const secRes0 = await api(service.app, "GET", "/api/v1/desk/sessions/secretary");
+    assert.equal(secRes0.status, 200);
+    const secSnap0 = deskSessionSnapshotSchema.parse(secRes0.json);
+    const tel0 = deskContextTelemetrySchema.parse(secSnap0.contextTelemetry);
+    assert.equal(tel0.contextWindow, 128_000);
+    assert.equal(tel0.modelId, fixture.model);
+
+    const segSum0 = tel0.segments.reduce((acc, s) => acc + s.tokens, 0);
+    assert.equal(segSum0, tel0.usedTokens);
+    assert.equal(tel0.usedTokens + tel0.remainingTokens, tel0.contextWindow);
+    assert.equal(tel0.cachedPrefixTokens + tel0.newInputTokens, tel0.usedTokens);
+
+    const sysTools0 = tel0.segments.find((s) => s.id === "system_tools");
+    const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
+    assert.equal(sysTools0?.details.length, 6, "Secretary has 6 control tools");
+    assert.equal(capTools0?.details.length, 2, "Secretary has 2 memory tools");
+
+    // 2. Topic + scoped rule populates rules segment when ?topicId= is passed
+    const createdTopic = await api(service.app, "POST", "/api/v1/desk/topics", {
+      title: "上下文遥测项目",
+      capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+      autoDispatch: true,
+    });
+    assert.equal(createdTopic.status, 201);
+    topicId = createdTopic.json.id;
+
+    const ruleSummary = "所有接口必须严格保留 UTF-8 文本";
+    const createdRule = await api(service.app, "POST", "/api/v1/desk/memory", {
+      action: "create",
+      scope: "topic",
+      topicId,
+      kind: "rule",
+      summary: ruleSummary,
+      detail: `${ruleSummary}并验证往返一致`,
+    });
+    assert.equal(createdRule.status, 201);
+
+    const secResWithTopic = await api(
+      service.app,
+      "GET",
+      `/api/v1/desk/sessions/secretary?topicId=${encodeURIComponent(topicId)}`,
+    );
+    assert.equal(secResWithTopic.status, 200);
+    const telWithTopic = deskContextTelemetrySchema.parse(secResWithTopic.json.contextTelemetry);
+    const rulesSeg = telWithTopic.segments.find((s) => s.id === "rules");
+    assert(rulesSeg && rulesSeg.tokens > 0, "Scoped topic rule must add tokens to rules segment");
+    assert(
+      rulesSeg.details.some((d) => d.label.includes("UTF-8")),
+      "Rule details should list the active rule",
+    );
+
+    // 3. Dispatch a worker and inspect its isolated contextTelemetry & peerSessions
+    const sendRes = await api(service.app, "POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      text: "帮我验证一下上下文遥测项目",
+      topicId,
+    });
+    assert.equal(sendRes.status, 200);
+
+    let workerId = "";
+    for (let i = 0; i < 80; i += 1) {
+      const deskRes = await api(service.app, "GET", "/api/v1/desk");
+      const topicView = deskRes.json?.topics?.find((t) => t.id === topicId);
+      const worker = topicView?.workers?.[0];
+      if (worker && worker.workerState !== "running") {
+        workerId = worker.id;
+        break;
+      }
+      await delay(50);
+    }
+    assert(workerId, "Secretary should dispatch a worker session and finish within timeout");
+
+    const workerRes = await api(
+      service.app,
+      "GET",
+      `/api/v1/desk/sessions/${encodeURIComponent(workerId)}`,
+    );
+    assert.equal(workerRes.status, 200);
+    const workerSnap = deskSessionSnapshotSchema.parse(workerRes.json);
+
+    const workerTel = deskContextTelemetrySchema.parse(workerSnap.contextTelemetry);
+    assert(
+      workerTel.roleLabel.startsWith("执行 · "),
+      `Unexpected roleLabel: ${workerTel.roleLabel}`,
+    );
+    assert.equal(
+      workerTel.segments.reduce((acc, s) => acc + s.tokens, 0),
+      workerTel.usedTokens,
+    );
+    assert.equal(workerTel.usedTokens + workerTel.remainingTokens, workerTel.contextWindow);
+    assert.equal(workerTel.cachedPrefixTokens + workerTel.newInputTokens, workerTel.usedTokens);
+
+    const workerCapTools = workerTel.segments.find((s) => s.id === "capability_tools");
+    assert(
+      workerCapTools && workerCapTools.details.length >= 6,
+      "Worker should include mounted capability pack tools",
+    );
+
+    const secPeer = workerTel.peerSessions.find((p) => p.threadId === "secretary");
+    const workerPeer = workerTel.peerSessions.find((p) => p.threadId === workerId);
+    assert(secPeer && secPeer.roleTag === "调度" && !secPeer.isCurrent);
+    assert(workerPeer && workerPeer.roleTag === "执行" && workerPeer.isCurrent);
+  } finally {
+    try {
+      service.close();
+    } finally {
+      try {
+        await fixture.close();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  }
+}
