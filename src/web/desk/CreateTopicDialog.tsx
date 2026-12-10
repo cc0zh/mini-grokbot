@@ -4,14 +4,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import type { CapabilityPackId } from "../../contracts/index.js";
 import { type BrowseDirectoriesResult, FolderPickerModal } from "./FolderPickerModal.js";
-import { CAPABILITY_LABELS } from "./meta.js";
-
-const ALL_PACKS: CapabilityPackId[] = [
-  "topic_memory",
-  "web_search_fetch",
-  "project_fs",
-  "project_exec",
-];
+import { ALL_CAPABILITY_PACKS, CAPABILITY_LABELS } from "./meta.js";
 
 function parseStageList(raw: string): string[] {
   return [
@@ -37,6 +30,7 @@ export function CreateTopicDialog({
     title: string;
     memoryDoc: string;
     capabilityPackIds: CapabilityPackId[];
+    autoDispatch: boolean;
     workspacePath?: string | null;
     stages?: string[];
   }) => Promise<void>;
@@ -45,7 +39,8 @@ export function CreateTopicDialog({
   const [memoryDoc, setMemoryDoc] = useState("");
   const [workspacePath, setWorkspacePath] = useState("");
   const [stagesText, setStagesText] = useState("");
-  const [packs, setPacks] = useState<CapabilityPackId[]>(ALL_PACKS);
+  const [packs, setPacks] = useState<CapabilityPackId[]>([...ALL_CAPABILITY_PACKS]);
+  const [autoDispatch, setAutoDispatch] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -66,6 +61,7 @@ export function CreateTopicDialog({
         title: trimmed,
         memoryDoc: memoryDoc.trim(),
         capabilityPackIds: packs,
+        autoDispatch,
         workspacePath: workspacePath.trim() || null,
         stages: parseStageList(stagesText),
       });
@@ -73,7 +69,8 @@ export function CreateTopicDialog({
       setMemoryDoc("");
       setWorkspacePath("");
       setStagesText("");
-      setPacks(ALL_PACKS);
+      setPacks([...ALL_CAPABILITY_PACKS]);
+      setAutoDispatch(true);
       setAdvancedOpen(false);
       onClose();
     } catch {
@@ -85,9 +82,9 @@ export function CreateTopicDialog({
 
   const advancedSummary = [
     stagesText.trim() ? "已自定义阶段" : "阶段自动归纳",
-    packs.length === ALL_PACKS.length
+    packs.length === ALL_CAPABILITY_PACKS.length
       ? "能力默认全开"
-      : `已启用 ${packs.length}/${ALL_PACKS.length} 项能力`,
+      : `已启用 ${packs.length}/${ALL_CAPABILITY_PACKS.length} 项能力`,
   ].join(" · ");
 
   return (
@@ -197,6 +194,38 @@ export function CreateTopicDialog({
                   </p>
                 </div>
 
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-secondary/35 px-3 py-2.5">
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="new-topic-auto-dispatch"
+                      className="block text-caption font-medium text-foreground"
+                    >
+                      允许秘书自动派活
+                    </label>
+                    <p className="text-[11px] text-muted-foreground">
+                      开启后秘书可自动向执行助手派发任务；关闭则先发确认卡。
+                    </p>
+                  </div>
+                  <button
+                    id="new-topic-auto-dispatch"
+                    type="button"
+                    role="switch"
+                    aria-checked={autoDispatch}
+                    aria-label="允许秘书自动派活"
+                    data-testid="new-topic-auto-dispatch-toggle"
+                    onClick={() => setAutoDispatch((prev) => !prev)}
+                    className={`apple-press relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                      autoDispatch ? "border-primary bg-primary" : "border-border-strong bg-muted"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block size-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                        autoDispatch ? "translate-x-4" : "translate-x-0.5"
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <div className="rounded-xl border border-border/80 bg-secondary/35">
                   <button
                     type="button"
@@ -282,7 +311,7 @@ export function CreateTopicDialog({
                           能力权限（默认全开，按需限制）
                         </span>
                         <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-                          {ALL_PACKS.map((pack) => {
+                          {ALL_CAPABILITY_PACKS.map((pack) => {
                             const checked = packs.includes(pack);
                             return (
                               <div

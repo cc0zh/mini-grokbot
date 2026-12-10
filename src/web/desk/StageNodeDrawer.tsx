@@ -428,11 +428,34 @@ export function StageNodeDrawer({
                         ) : null}
 
                         {rewindMode === "files_and_context" ? (
-                          <div>
-                            <span className="font-medium text-foreground">对话影响：</span>
-                            {rewindPreview.excludedMessageCount > 0
-                              ? `将屏蔽此后 ${rewindPreview.excludedMessageCount} 条对话（页面保留灰显，模型不再读取）`
-                              : "无后续新增对话需要屏蔽"}
+                          <div className="space-y-1">
+                            <div>
+                              <span className="font-medium text-foreground">
+                                对话影响（Topic 一致性切面）：
+                              </span>
+                              {rewindPreview.excludedMessageCount > 0
+                                ? `将屏蔽项目内此后 ${rewindPreview.excludedMessageCount} 条对话（页面保留灰显，模型不再读取）`
+                                : "项目内无后续新增对话需要屏蔽"}
+                            </div>
+                            {rewindPreview.excludedMessageSnippets.length > 0 ? (
+                              <div
+                                data-testid="drawer-rewind-excluded-snippets"
+                                className="max-h-24 space-y-0.5 overflow-y-auto rounded bg-background/80 p-1.5 text-[10px] text-muted-foreground"
+                              >
+                                {(() => {
+                                  const counts = new Map<string, number>();
+                                  return rewindPreview.excludedMessageSnippets.map((snippet) => {
+                                    const seq = (counts.get(snippet) ?? 0) + 1;
+                                    counts.set(snippet, seq);
+                                    return (
+                                      <div key={`${snippet}-${seq}`} className="truncate">
+                                        · {snippet}
+                                      </div>
+                                    );
+                                  });
+                                })()}
+                              </div>
+                            ) : null}
                           </div>
                         ) : null}
                       </div>
