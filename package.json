@@ -34,7 +34,8 @@
     "verify:e2e:workspace": "node scripts/verify-e2e-workspace-memory.mjs",
     "verify:e2e:resilience": "node scripts/verify-e2e-resilience.mjs",
     "verify:e2e": "pnpm run verify:e2e:core && pnpm run verify:e2e:workspace && pnpm run verify:e2e:resilience",
-    "dev:demo": "node scripts/dev-demo.mjs"
+    "dev:demo": "node scripts/dev-demo.mjs",
+    "trace": "node scripts/replay-trace.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

@@ -3,6 +3,7 @@ import path from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import {
+  type ExternalTapeResolver,
   httpEndpoints,
   type MemoryKind,
   type MemoryScope,
@@ -18,6 +19,7 @@ import { EventCursorResetError } from "../orchestration/desk-events.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import { openDatabase } from "../state/db.js";
+import { resolveTraceDir } from "../state/trace-store.js";
 import { isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
 import {
   listWorkspaceTree,
@@ -32,10 +34,14 @@ export function createService({
   dbPath,
   accessToken,
   env = process.env,
+  externalTape,
+  traceDir,
 }: {
   dbPath: string;
   accessToken: string;
   env?: NodeJS.ProcessEnv;
+  externalTape?: ExternalTapeResolver;
+  traceDir?: string | null;
 }) {
   const ep = httpEndpoints;
   if (
@@ -55,6 +61,7 @@ export function createService({
       env,
       capabilityRegistry,
       workspaceHooks: createWorkspaceHooks(env),
+      ...(externalTape ? { externalTape } : {}),
     });
     const globalMemoryDir =
       env.DESK_GLOBAL_MEMORY_DIR?.trim() ||
@@ -62,7 +69,15 @@ export function createService({
     const defaultWorkspacesDir =
       env.DESK_WORKSPACES_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
-    desk = new DeskCoordinator(db, turnDriver, env, globalMemoryDir, defaultWorkspacesDir);
+    const effectiveTraceDir = traceDir !== undefined ? traceDir : resolveTraceDir(dbPath, env);
+    desk = new DeskCoordinator(
+      db,
+      turnDriver,
+      env,
+      globalMemoryDir,
+      defaultWorkspacesDir,
+      effectiveTraceDir,
+    );
   } catch (error) {
     db.close();
     throw error;

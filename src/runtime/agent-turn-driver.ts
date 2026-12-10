@@ -9,9 +9,11 @@ import {
   type DeskQueuedUpdate,
   type DispatchedWorkerRecord,
   type EmpiricalTurnEvidence,
+  type ExternalTapeResolver,
   SECRETARY_TOOL_SET,
   type TurnPromptContextSpec,
   type TurnToolBindingSpec,
+  type TurnTraceCollector,
   type WorkspaceToolHooks,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
@@ -32,6 +34,12 @@ import {
   type ToolContext,
   toolRisk,
 } from "./tools.js";
+import {
+  runTappedProjectScript,
+  runTappedWebFetch,
+  runTappedWebSearch,
+  wrapStreamFnWithTraceTap,
+} from "./trace-tap.js";
 import { createWebCapabilityProvider, type WebCapabilityProvider } from "./web-capabilities.js";
 
 export { runSessionLoop };
@@ -89,6 +97,8 @@ function buildWorkspaceToolContext(
   livenessCheck: (() => boolean) | undefined,
   workspaceHooks: WorkspaceToolHooks | undefined,
   collector: MutableEvidenceCollector,
+  externalTape: ExternalTapeResolver | undefined,
+  traceCollector: TurnTraceCollector | undefined,
 ): Partial<ToolContext> {
   const unbound = { ok: false, code: "workspace_not_bound" };
   const stale = { ok: false, code: "stale_epoch" };
@@ -126,9 +136,15 @@ function buildWorkspaceToolContext(
         : unbound,
     runProjectScript: async (args) => {
       if (isTurnStale()) return stale;
-      const res = workspaceHooks
-        ? await workspaceHooks.runProjectScript(workspacePath, { ...args, signal })
-        : unbound;
+      const res = await runTappedProjectScript(
+        args,
+        async () =>
+          workspaceHooks
+            ? workspaceHooks.runProjectScript(workspacePath, { ...args, signal })
+            : unbound,
+        externalTape,
+        traceCollector,
+      );
       recordObservedScriptRun(collector.verificationNotes, args.command, res);
       return res;
     },
@@ -142,8 +158,17 @@ function bindGatedTurnTools(params: {
   webProvider: WebCapabilityProvider;
   workspaceHooks: WorkspaceToolHooks | undefined;
   collector: MutableEvidenceCollector;
+  externalTape: ExternalTapeResolver | undefined;
 }): { tools: AgentTool[]; gate: ToolGate; allowedToolNames?: ReadonlySet<string> } {
-  const { request, toolSpec, capabilityRegistry, webProvider, workspaceHooks, collector } = params;
+  const {
+    request,
+    toolSpec,
+    capabilityRegistry,
+    webProvider,
+    workspaceHooks,
+    collector,
+    externalTape,
+  } = params;
   if (toolSpec.plane === "control") {
     const gate = createToolGate({
       runId: request.runId,
@@ -198,8 +223,15 @@ function bindGatedTurnTools(params: {
     memorySearch: (s) => toolSpec.handlers.memorySearch(s),
     memoryRead: (r) => toolSpec.handlers.memoryRead(r),
     memoryUpsert: (u) => toolSpec.handlers.memoryUpsert(u),
-    webSearch: (query) => webProvider.webSearch(query),
-    webFetch: (url) => webProvider.webFetch(url),
+    webSearch: (query) =>
+      runTappedWebSearch(
+        query,
+        (q) => webProvider.webSearch(q),
+        externalTape,
+        request.traceCollector,
+      ),
+    webFetch: (url) =>
+      runTappedWebFetch(url, (u) => webProvider.webFetch(u), externalTape, request.traceCollector),
     ...buildWorkspaceToolContext(
       toolSpec.topic.id,
       toolSpec.topic.workspacePath,
@@ -207,6 +239,8 @@ function bindGatedTurnTools(params: {
       request.livenessCheck,
       workspaceHooks,
       collector,
+      externalTape,
+      request.traceCollector,
     ),
     updateTaskProgress: (args) =>
       toolSpec.handlers.updateTaskProgress
@@ -320,10 +354,12 @@ export function createAgentTurnDriver({
   env,
   capabilityRegistry,
   workspaceHooks,
+  externalTape,
 }: {
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   workspaceHooks?: WorkspaceToolHooks;
+  externalTape?: ExternalTapeResolver;
 }): AgentTurnDriver {
   const webProvider = createWebCapabilityProvider(env);
   let paidLlmCalls = 0;
@@ -390,8 +426,9 @@ export function createAgentTurnDriver({
         webProvider,
         workspaceHooks,
         collector,
+        externalTape,
       });
-      const { liveModel: model, liveStreamFn: streamFn } = await resolveLiveModel();
+      const { liveModel: model, liveStreamFn } = await resolveLiveModel();
       const assembled = assembleEnvelopeForSpec({
         request,
         promptSpec: request.promptSpec,
@@ -399,6 +436,15 @@ export function createAgentTurnDriver({
         model,
       });
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
+      const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
+        traceCollector: request.traceCollector,
+        systemPromptHash,
+        historyStats: {
+          historyTotal: assembled.historyTotal,
+          historyIncluded: assembled.historyIncluded,
+          historyOmitted: assembled.historyOmitted,
+        },
+      });
 
       const loopResult = await runSessionLoop({
         model,
@@ -418,6 +464,7 @@ export function createAgentTurnDriver({
         ...(request.onActivity ? { onActivity: request.onActivity } : {}),
         ...(request.onTextDelta ? { onTextDelta: request.onTextDelta } : {}),
         ...(request.onToolActivity ? { onToolActivity: request.onToolActivity } : {}),
+        ...(request.traceCollector ? { traceCollector: request.traceCollector } : {}),
       });
 
       const promptSpec = request.promptSpec;

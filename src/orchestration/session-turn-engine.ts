@@ -5,8 +5,10 @@ import type {
   DeskSendMessageBody,
   DeskSendMessageResponse,
   DeskToolActivityEvent,
+  RunFailure,
   RunOwnerKind,
   SessionActivityEvent,
+  WorkerReceipt,
 } from "../contracts/index.js";
 import type { AttentionMutationPlan } from "../governance/execution-policies.js";
 import { type LivenessEvent, LivenessPolicy } from "../governance/execution-policies.js";
@@ -33,6 +35,7 @@ import {
   type DeliverSignalResult,
   deliverSignal as mailboxDeliverSignal,
 } from "./session-mailbox.js";
+import { createTurnTraceSession, type TurnTraceSession } from "./turn-trace-recorder.js";
 
 interface TurnLivenessMonitor {
   readonly watchdog: RunWatchdog;
@@ -194,9 +197,9 @@ function commitFencedTurnFailure(params: {
   livenessReason: string | null;
   aborted: boolean;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
-}): void {
+}): { failureCode: RunFailure | null; receipt: WorkerReceipt | null } {
   const { ctx, turn, roleSpec, prepared } = params;
-  if (ctx.isClosed()) return;
+  if (ctx.isClosed()) return { failureCode: null, receipt: null };
   const nowStr = new Date().toISOString();
   const summaryOverride =
     params.livenessReason && !params.livenessReason.startsWith("watchdog_")
@@ -244,14 +247,22 @@ function commitFencedTurnFailure(params: {
     }
     persistCoalescedParentNoticeInTx(ctx, reduced.parentNotice);
     ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
-    return reduced.effects.map((eff) =>
-      eff.type === "emit_desk_update" && createdAttentionId
-        ? { ...eff, refs: { ...eff.refs, attentionItemId: createdAttentionId } }
-        : eff,
-    );
+    return {
+      failureCode: reduced.failReason,
+      receipt: reduced.receipt,
+      effects: reduced.effects.map((eff) =>
+        eff.type === "emit_desk_update" && createdAttentionId
+          ? { ...eff, refs: { ...eff.refs, attentionItemId: createdAttentionId } }
+          : eff,
+      ),
+    };
   });
 
-  if (fenced.committed) interpretKernelEffects(ctx, fenced.value);
+  if (fenced.committed) {
+    interpretKernelEffects(ctx, fenced.value.effects);
+    return { failureCode: fenced.value.failureCode, receipt: fenced.value.receipt };
+  }
+  return { failureCode: null, receipt: null };
 }
 
 function commitFencedTurnCompletion(params: {
@@ -261,7 +272,7 @@ function commitFencedTurnCompletion(params: {
   prepared: PreparedRoleTurn;
   translated: TranslatedRoleTurn;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
-}): void {
+}): { checkpointId: string | null } {
   const { ctx, turn, roleSpec, prepared, translated } = params;
   const nowStr = new Date().toISOString();
   const turnFence = resolveTurnFence(turn);
@@ -325,18 +336,25 @@ function commitFencedTurnCompletion(params: {
     persistCoalescedParentNoticeInTx(ctx, reduction.parentNotice);
     ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
 
-    return reduction.effects.map((eff): KernelEffect => {
-      if (eff.type !== "emit_desk_update") return eff;
-      const promote = artifacts.clearedSupersededCards && eff.reason === "message_committed";
-      return {
-        ...eff,
-        reason: promote ? "attention_updated" : eff.reason,
-        refs: { ...eff.refs, ...(attentionItemId ? { attentionItemId } : {}) },
-      };
-    });
+    return {
+      checkpointId: artifacts.checkpointId,
+      effects: reduction.effects.map((eff): KernelEffect => {
+        if (eff.type !== "emit_desk_update") return eff;
+        const promote = artifacts.clearedSupersededCards && eff.reason === "message_committed";
+        return {
+          ...eff,
+          reason: promote ? "attention_updated" : eff.reason,
+          refs: { ...eff.refs, ...(attentionItemId ? { attentionItemId } : {}) },
+        };
+      }),
+    };
   });
 
-  if (fenced.committed) interpretKernelEffects(ctx, fenced.value);
+  if (fenced.committed) {
+    interpretKernelEffects(ctx, fenced.value.effects);
+    return { checkpointId: fenced.value.checkpointId };
+  }
+  return { checkpointId: null };
 }
 
 export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
@@ -356,8 +374,10 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     });
 
     let prepared: PreparedRoleTurn | null = null;
+    let traceSession: TurnTraceSession | null = null;
     try {
       prepared = roleSpec.prepareTurnInput(ctx, turn);
+      traceSession = createTurnTraceSession(ctx, turn, prepared);
       monitor.watchdog.setIdle("idle_model");
 
       const execResult = await ctx.driver.executeTurn({
@@ -396,6 +416,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         },
         setSteerHandler: (handler) =>
           ctx.liveHandles.setSteerHandler(turn.threadId, turn.runId, handler),
+        ...(traceSession.collector ? { traceCollector: traceSession.collector } : {}),
       });
       monitor.watchdog.dispose();
 
@@ -407,7 +428,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         execResult.status === "aborted" ||
         execResult.status === "error";
       if (failedOrAborted) {
-        commitFencedTurnFailure({
+        const failed = commitFencedTurnFailure({
           ctx,
           turn,
           roleSpec,
@@ -417,6 +438,16 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           livenessReason,
           aborted: controller.signal.aborted || execResult.status === "aborted",
           blockedToolAttempts: execResult.blockedToolAttempts,
+        });
+        traceSession.finalizeFailure({
+          execResult,
+          failureCode: failed.failureCode,
+          stopReason: execResult.stopReason,
+          livenessReason,
+          errorMessage: execResult.errorMessage,
+          aborted: controller.signal.aborted || execResult.status === "aborted",
+          blockedToolAttempts: execResult.blockedToolAttempts,
+          receipt: failed.receipt,
         });
         return;
       }
@@ -432,7 +463,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         return;
       }
 
-      commitFencedTurnCompletion({
+      const committed = commitFencedTurnCompletion({
         ctx,
         turn,
         roleSpec,
@@ -440,19 +471,34 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         translated,
         blockedToolAttempts: execResult.blockedToolAttempts,
       });
+      traceSession.finalizeSuccess({
+        execResult,
+        translated,
+        checkpointId: committed.checkpointId,
+      });
     } catch (error) {
       monitor.watchdog.dispose();
       const rawMessage = error instanceof Error ? error.message.trim() : String(error);
-      commitFencedTurnFailure({
+      const livenessReason = monitor.getLivenessReason();
+      const failed = commitFencedTurnFailure({
         ctx,
         turn,
         roleSpec,
         prepared,
         rawError: rawMessage,
         stopReason: null,
-        livenessReason: monitor.getLivenessReason(),
+        livenessReason,
         aborted: controller.signal.aborted,
         blockedToolAttempts: [],
+      });
+      traceSession?.finalizeFailure({
+        failureCode: failed.failureCode,
+        stopReason: null,
+        livenessReason,
+        errorMessage: rawMessage,
+        aborted: controller.signal.aborted,
+        blockedToolAttempts: [],
+        receipt: failed.receipt,
       });
     } finally {
       monitor.watchdog.dispose();

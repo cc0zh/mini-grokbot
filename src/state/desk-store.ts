@@ -57,6 +57,7 @@ import {
   touchTaskHeartbeat,
   updateTaskMeta,
 } from "./task-meta.js";
+import { TraceStore } from "./trace-store.js";
 
 /**
  * Encapsulated state gateway ("Information Hiding" & "Poka-Yoke").
@@ -69,11 +70,17 @@ export class DeskStore extends SessionStore {
   readonly sessions;
   readonly memory;
   readonly checkpoints;
+  readonly traces: TraceStore;
   private readonly rawDb: DatabaseSync;
 
-  constructor(db: DatabaseSync) {
+  constructor(
+    db: DatabaseSync,
+    traceDir: string | null = null,
+    env: NodeJS.ProcessEnv = process.env,
+  ) {
     super(db);
     this.rawDb = db;
+    this.traces = new TraceStore(db, traceDir, env);
 
     this.mailbox = Object.freeze({
       enqueueHumanTurn: (input: Parameters<typeof MailboxStore.enqueueHumanTurn>[1]) =>
