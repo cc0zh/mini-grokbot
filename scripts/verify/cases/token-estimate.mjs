@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { estimateTextTokens } from "../../../dist/runtime/token-estimate.js";
+import { estimateTextTokens } from "../../../dist/contracts/index.js";
 
 export default function verifyTokenEstimate() {
   const chinese = "这是中文材料。".repeat(10);

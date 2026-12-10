@@ -62,14 +62,32 @@ function auditPatch(patch, addedPaths = []) {
     changed.set(path, entry);
   }
 
+  const assertions = (line) =>
+    /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|expectTypeOf|should|snapshot)\s*\(/.test(line);
+  const isUnitTestFile = (file) => /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file);
+  const isVerifyFile = (file) => /^scripts\/verify\/(?:cases|pbt)\/[^/]+\.mjs$/.test(file);
+
+  let totalVerifyDelta = 0;
   for (const [file, lines] of changed) {
-    if (!/(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)) continue;
+    if (!isVerifyFile(file)) continue;
+    totalVerifyDelta +=
+      lines.added.filter(assertions).length - lines.removed.filter(assertions).length;
+  }
+
+  for (const [file, lines] of changed) {
+    const unit = isUnitTestFile(file);
+    const verify = isVerifyFile(file);
+    if (!unit && !verify) continue;
     if (deletedFiles.has(file)) {
-      violations.push(`${file}: deleted test file`);
+      if (unit || totalVerifyDelta <= 0) {
+        violations.push(
+          unit
+            ? `${file}: deleted test file`
+            : `${file}: deleted verify file without increasing total PBT/case assertion coverage (total delta: ${totalVerifyDelta})`,
+        );
+      }
       continue;
     }
-    const assertions = (line) =>
-      /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|expectTypeOf|should|snapshot)\s*\(/.test(line);
     const delta = lines.added.filter(assertions).length - lines.removed.filter(assertions).length;
     if (delta < 0) violations.push(`${file}: net assertion decrease (${delta})`);
   }
@@ -198,6 +216,31 @@ if (process.argv.includes("--self-test")) {
     "assertions balanced",
     "+++ b/src/a.test.ts\n-assert.equal(a, b);\n+assert.equal(a, c);",
   );
+  assertFlagged(
+    "reduced verify case assertions",
+    "+++ b/scripts/verify/cases/example.mjs\n-assert.equal(a, b);",
+    "net assertion decrease",
+  );
+  assertFlagged(
+    "reduced verify pbt assertions",
+    "+++ b/scripts/verify/pbt/example.mjs\n-assert.equal(a, b);",
+    "net assertion decrease",
+  );
+  assertFlagged(
+    "deleted verify case without replacement coverage increase",
+    "--- a/scripts/verify/cases/old-whitebox.mjs\n+++ /dev/null\n-assert.equal(a, b);\n+++ b/scripts/verify/pbt/replacement.mjs\n+assert.equal(x, y);",
+    "deleted verify file",
+    ["scripts/verify/pbt/replacement.mjs"],
+  );
+  assertClean(
+    "deleted obsolete verify case replaced by stronger pbt",
+    "--- a/scripts/verify/cases/old-whitebox.mjs\n+++ /dev/null\n-assert.equal(a, b);\n+++ b/scripts/verify/pbt/replacement.mjs\n+assert.equal(x, y);\n+assert.equal(z, w);",
+    ["scripts/verify/pbt/replacement.mjs"],
+  );
+  assertClean(
+    "verify case assertions balanced",
+    "+++ b/scripts/verify/cases/example.mjs\n-assert.equal(a, b);\n+assert.equal(a, c);",
+  );
   for (const path of ["src/foo.test.ts", "src/foo.spec.mts", "src/__tests__/fixture.json"]) {
     assertFlagged(
       "new unit test path",
@@ -282,7 +325,7 @@ if (process.argv.includes("--self-test")) {
     ).some((v) => v.includes("invalid URL encoding")),
     "PR body malformed percent encoding flagged cleanly",
   );
-  console.log("Diff audit self-test: 25 positive/negative policy cases passed");
+  console.log("Diff audit self-test: 30 positive/negative policy cases passed");
 } else {
   const args = process.argv.slice(2);
   let base = "origin/main";

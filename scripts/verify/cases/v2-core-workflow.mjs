@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
-import { runProjectScript } from "../../../dist/runtime/project-exec.js";
 import { createService } from "../../../dist/transport/service.js";
 
 const MODEL = "fixture-v2-model";
@@ -51,6 +50,7 @@ console.log("normalized");
 
   let dispatcherCalls = 0;
   let workerTurn = 0;
+  let sawBlockedDeskExec = false;
   let fixtureError;
 
   const upstream = createServer(async (req, res) => {
@@ -135,8 +135,14 @@ console.log("normalized");
               content: "# 精修简历 v1\n突出高并发限流与 Agent 调度骨架",
             });
           } else if (toolResultsCount === 1) {
-            sendToolCall("run_project_script", { command: "normalize.mjs" });
+            sendToolCall("run_project_script", { command: "node .desk/blobs/abc" });
           } else if (toolResultsCount === 2) {
+            const blockedRes = JSON.parse(msgText(lastMsg));
+            assert.equal(blockedRes.ok, false);
+            assert.equal(blockedRes.code, "desk_meta_forbidden");
+            sawBlockedDeskExec = true;
+            sendToolCall("run_project_script", { command: "normalize.mjs" });
+          } else if (toolResultsCount === 3) {
             sendToolCall("update_task_progress", {
               stage: "一面",
               todos: [{ id: "td-1", text: "完成简历 v1 与脚本统计", status: "done" }],
@@ -270,15 +276,7 @@ console.log("normalized");
     assert.equal(opened.status, 200);
     assert.equal(opened.json.opened, true);
 
-    // 3. Direct project_exec safety check against .desk access
-    const blockedExec = await runProjectScript({
-      rootDir: interviewDir,
-      command: "node .desk/blobs/abc",
-    });
-    assert.equal(blockedExec.ok, false);
-    assert.equal(blockedExec.code, "desk_meta_forbidden");
-
-    // 4. Create standalone session -> dispatch long_running task -> wait for Checkpoint #1 & callback
+    // 3. Create standalone session -> dispatch long_running task -> wait for Checkpoint #1 & callback
     const createdSession = await api("POST", "/api/v1/desk/sessions", {
       name: "面试主线会话",
       topicId: "proj-interview",
@@ -317,6 +315,7 @@ console.log("normalized");
       "long-running task must finish and callback into originating standalone session",
     );
     assert.equal(workerTurn, 1);
+    assert.equal(sawBlockedDeskExec, true, "worker run_project_script must reject .desk access");
     assert(
       (await readFile(join(interviewDir, "tracker.csv"), "utf8")).includes("BetaAI"),
       "project_exec script output persisted in workspace",

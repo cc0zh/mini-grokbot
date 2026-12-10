@@ -1,22 +1,11 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import {
-  buildSecretaryUserPrompt,
-  SECRETARY_SYSTEM_PROMPT,
-} from "../../../dist/runtime/desk-context.js";
-import {
-  enqueuePendingUserMessage,
-  getAutoRetryCount,
-  getTakeoverBaseline,
-  listPendingUpdates,
-  setAutoRetryCount,
-  setTakeoverBaseline,
-  shiftPendingUserMessage,
-  upsertPendingUpdate,
-} from "../../../dist/state/runtime-state.js";
 import { createService } from "../../../dist/transport/service.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
@@ -100,64 +89,187 @@ export default async function verifyDailyCrud() {
     const pageGone = await api(service.app, "GET", "/api/v1/desk/pages/nonexistent");
     assert.equal(pageGone.status, 404);
 
-    // 5. KV Cache ordering: <history> precedes <desk-situation> in Secretary prompt
-    const built = buildSecretaryUserPrompt({
-      history: [{ author: "user", id: "m1", text: "你好", createdAt: "2026-01-01T00:00:00.000Z" }],
-      situation: service.desk.getSituationSnapshot(),
-      currentText: "请汇总现状",
-      systemPrompt: SECRETARY_SYSTEM_PROMPT,
-      tools: [],
-      contextWindow: 128_000,
+    // 5. KV Cache ordering: <history> precedes <desk-situation> and <request> in Secretary prompt
+    const recordedBodies = [];
+    let kvUpstreamError;
+    const kvUpstream = createServer(async (req, res) => {
+      try {
+        assert.equal(req.method, "POST");
+        assert.equal(req.url, "/chat/completions");
+        const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+        recordedBodies.push(body);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (delta, finish_reason = null) => {
+          res.write(
+            `data: ${JSON.stringify({
+              id: `chatcmpl-${randomUUID().slice(0, 8)}`,
+              object: "chat.completion.chunk",
+              created: 1,
+              model: TEST_LIVE_ENV.OPENAI_MODEL,
+              choices: [{ index: 0, delta, finish_reason }],
+            })}\n\n`,
+          );
+        };
+        chunk({ role: "assistant" });
+        chunk({ content: "收到，已记录。" });
+        chunk({}, "stop");
+        res.end("data: [DONE]\n\n");
+      } catch (error) {
+        kvUpstreamError ??= error;
+        if (!res.headersSent) res.writeHead(400);
+        res.end();
+      }
     });
-    const histIdx = built.userPrompt.indexOf("<history>");
-    const sitIdx = built.userPrompt.indexOf("<desk-situation");
-    const reqIdx = built.userPrompt.indexOf("<request>");
-    assert(
-      histIdx >= 0 && sitIdx > histIdx && reqIdx > sitIdx,
-      "history must precede dynamic situation",
-    );
-
-    // 6. Persisted runtime maps survive Coordinator restart on the same SQLite DB
-    const worker = service.desk.store.createWorkerSession({
-      topicId,
-      name: "持久测试-Worker",
-    });
-    service.desk.store.transaction(() => {
-      upsertPendingUpdate(service.desk.store.db ?? service.desk.db, "worker:test-1", {
-        kind: "worker_done",
-        wakeSecretary: false,
-        topicId,
-        topicTitle: "重构后主题 📌",
-        workerSessionId: worker.id,
-        workerName: worker.name,
-        summary: "持久化回调",
-        blocker: null,
-        timestamp: new Date().toISOString(),
-      });
-      enqueuePendingUserMessage(service.desk.db, {
-        threadId: worker.id,
-        submissionId: "sub-q-1",
-        text: "排队中的追问 📌",
-        message: {
-          author: "user",
-          id: "q-msg-1",
-          text: "排队中的追问 📌",
-          createdAt: new Date().toISOString(),
+    const kvDbPath = join(dir, "kv-order.sqlite");
+    let kvService;
+    try {
+      kvUpstream.listen(0, "127.0.0.1");
+      await once(kvUpstream, "listening");
+      kvService = createService({
+        dbPath: kvDbPath,
+        accessToken: TOKEN,
+        env: {
+          ...TEST_LIVE_ENV,
+          OPENAI_BASE_URL: `http://127.0.0.1:${kvUpstream.address().port}`,
+          DESK_DISABLE_SCHEDULE_RUNNER: "1",
+          DESK_DISABLE_WATCHDOG: "1",
         },
       });
-      setTakeoverBaseline(service.desk.db, worker.id, "base-msg-1");
-      setAutoRetryCount(service.desk.db, worker.id, 1);
-    });
+      const waitForBotCount = async (expectedBotCount) => {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          if (kvUpstreamError) throw kvUpstreamError;
+          const snap = await api(kvService.app, "GET", "/api/v1/desk/sessions/secretary");
+          assert.equal(snap.status, 200);
+          const botCount = snap.json.messages.filter((m) => m.author === "bot").length;
+          if (botCount >= expectedBotCount) return snap.json;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        throw new Error(`timed out waiting for ${expectedBotCount} secretary replies`);
+      };
+      const t1 = await api(kvService.app, "POST", "/api/v1/desk/sessions/secretary/messages", {
+        submissionId: randomUUID(),
+        text: "你好",
+      });
+      assert.equal(t1.status, 200);
+      await waitForBotCount(1);
+
+      const t2 = await api(kvService.app, "POST", "/api/v1/desk/sessions/secretary/messages", {
+        submissionId: randomUUID(),
+        text: "请汇总现状",
+      });
+      assert.equal(t2.status, 200);
+      await waitForBotCount(2);
+
+      const turn2Msgs = recordedBodies.at(-1)?.messages ?? [];
+      const msgText = (m) =>
+        typeof m?.content === "string"
+          ? m.content
+          : Array.isArray(m?.content)
+            ? m.content.map((p) => p?.text ?? "").join("")
+            : "";
+      const histIdx = turn2Msgs.findIndex((m) => msgText(m).includes("你好"));
+      const finalMsgText = msgText(turn2Msgs.at(-1));
+      const sitIdx = finalMsgText.indexOf("<desk-situation");
+      const reqIdx = finalMsgText.indexOf("<request>");
+      assert(
+        histIdx >= 0 && histIdx < turn2Msgs.length - 1 && sitIdx >= 0 && reqIdx > sitIdx,
+        "history must precede dynamic situation and request",
+      );
+    } finally {
+      kvService?.close();
+      await new Promise((resolve) => kvUpstream.close(resolve));
+    }
+
+    // 6. Persisted runtime maps survive Coordinator restart on the same SQLite DB
+    const workerId = `worker-${randomUUID()}`;
+    const now = new Date().toISOString();
     service.close();
+    const seedDb = new DatabaseSync(dbPath);
+    try {
+      seedDb
+        .prepare(
+          `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, takeover_baseline_msg_id, auto_retry_count, created_at, updated_at)
+           VALUES (?, '持久测试-Worker', 'worker', ?, NULL, 'idle', ?, ?, ?, ?)`,
+        )
+        .run(workerId, topicId, "base-msg-1", 1, now, now);
+      seedDb
+        .prepare(
+          `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
+           VALUES ('pending_update', 'desk', 'worker:test-1', 0, ?, ?, ?)`,
+        )
+        .run(
+          JSON.stringify(""),
+          JSON.stringify({
+            kind: "worker_done",
+            wakeSecretary: false,
+            topicId,
+            topicTitle: "重构后主题 📌",
+            workerSessionId: workerId,
+            workerName: "持久测试-Worker",
+            summary: "持久化回调",
+            blocker: null,
+            timestamp: now,
+          }),
+          now,
+        );
+      seedDb
+        .prepare(
+          `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
+           VALUES ('user_queue', ?, ?, 0, ?, ?, ?)`,
+        )
+        .run(
+          workerId,
+          "sub-q-1:test",
+          JSON.stringify("排队中的追问 📌"),
+          JSON.stringify({
+            submissionId: "sub-q-1",
+            message: {
+              author: "user",
+              id: "q-msg-1",
+              text: "排队中的追问 📌",
+              createdAt: now,
+            },
+          }),
+          now,
+        );
+    } finally {
+      seedDb.close();
+    }
 
     service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
-    const reopenedUpdates = listPendingUpdates(service.desk.db);
-    assert.equal(reopenedUpdates.length, 1);
-    assert.equal(reopenedUpdates[0]?.dedupKey, "worker:test-1");
-    assert.equal(getTakeoverBaseline(service.desk.db, worker.id), "base-msg-1");
-    assert.equal(getAutoRetryCount(service.desk.db, worker.id), 1);
-    const shifted = shiftPendingUserMessage(service.desk.db, worker.id);
-    assert.equal(shifted?.text, "排队中的追问 📌");
+    const restartedSnap = await api(service.app, "GET", "/api/v1/desk");
+    assert.equal(restartedSnap.status, 200);
+    assert(
+      restartedSnap.json.topics.some((t) => t.workers.some((w) => w.id === workerId)),
+      "reopened service must expose persisted worker thread",
+    );
+    service.close();
+
+    const reopenedDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const pendingRows = reopenedDb
+        .prepare(
+          "SELECT item_key, payload_json FROM runtime_queue WHERE queue_kind = 'pending_update' AND scope_key = 'desk'",
+        )
+        .all();
+      assert.equal(pendingRows.length, 1);
+      assert.equal(pendingRows[0]?.item_key, "worker:test-1");
+      assert.equal(JSON.parse(String(pendingRows[0]?.payload_json)).summary, "持久化回调");
+      const threadRow = reopenedDb
+        .prepare("SELECT takeover_baseline_msg_id, auto_retry_count FROM threads WHERE id = ?")
+        .get(workerId);
+      assert.equal(threadRow?.takeover_baseline_msg_id, "base-msg-1");
+      assert.equal(Number(threadRow?.auto_retry_count), 1);
+      const queuedRow = reopenedDb
+        .prepare(
+          "SELECT text FROM runtime_queue WHERE queue_kind = 'user_queue' AND scope_key = ? ORDER BY id ASC LIMIT 1",
+        )
+        .get(workerId);
+      assert.equal(JSON.parse(String(queuedRow?.text)), "排队中的追问 📌");
+    } finally {
+      reopenedDb.close();
+    }
   } finally {
     service.close();
   }

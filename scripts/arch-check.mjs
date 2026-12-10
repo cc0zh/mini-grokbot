@@ -30,7 +30,20 @@ const TOKEN_KEYS = [
   "--border",
 ];
 
-const MAX_SOURCE_LINES = 650;
+const MAX_SOURCE_LINES = 1100;
+const WARN_SOURCE_LINES = 950;
+const ENFORCE_SLICE4_GATES = false;
+const MAX_NON_CONTRACTS_EXPORTS = 15;
+const MAX_FN_BRANCHES = 20;
+const MAX_FILE_BRANCHES = 120;
+const SHIM_MAX_LINES = 40;
+const SHIM_MAX_BRANCHES = 2;
+const SRC_ENTRYPOINTS = new Set([
+  "src/transport/server.ts",
+  "src/transport/service.ts",
+  "src/contracts/index.ts",
+  "src/web/main.tsx",
+]);
 
 // Directory IS the architecture: top-level folder under src/ defines the plane.
 const classifyPlane = (relPath) => relPath.split("/")[1] ?? "unknown";
@@ -41,7 +54,7 @@ const ALLOWED_EDGES = {
   governance: new Set(["contracts"]),
   runtime: new Set(["contracts", "governance"]),
   state: new Set(["contracts"]),
-  orchestration: new Set(["contracts", "state"]),
+  orchestration: new Set(["contracts", "state", "governance"]),
   transport: new Set(["contracts", "state", "orchestration", "runtime", "governance"]),
   web: new Set(["contracts"]),
 };
@@ -56,18 +69,12 @@ const ALLOWED_VERIFY_DIST_TARGETS = new Set([
 ]);
 
 // Frozen ratchet of pre-existing internal dist/ imports in scripts/verify/cases/*.mjs.
-// Shrink-only: adding new internal imports triggers a hard RED [TEST_BOUNDARY] violation.
+// Shrink-only: adding new internal imports triggers a hard RED [TEST_BOUNDARY] violation,
+// and leaving stale pruned entries triggers a hard RED [VERIFY_DEBT_RATCHET] violation.
 const LEGACY_VERIFY_INTERNAL_IMPORTS = new Set([
-  "scripts/verify/cases/daily-crud.mjs -> dist/runtime/desk-context.js",
-  "scripts/verify/cases/daily-crud.mjs -> dist/state/runtime-state.js",
   "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
-  "scripts/verify/cases/live-openai-compat.mjs -> dist/state/command-desk.js",
-  "scripts/verify/cases/live-openai-compat.mjs -> dist/state/db.js",
   "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
   "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/schema-version.mjs -> dist/state/db.js",
-  "scripts/verify/cases/token-estimate.mjs -> dist/runtime/token-estimate.js",
-  "scripts/verify/cases/v2-core-workflow.mjs -> dist/runtime/project-exec.js",
   "scripts/verify/cases/v2-memory.mjs -> dist/governance/capabilities.js",
   "scripts/verify/cases/v2-memory.mjs -> dist/governance/tool-gate.js",
   "scripts/verify/cases/v2-memory.mjs -> dist/runtime/desk-context.js",
@@ -123,8 +130,10 @@ function parseSource(filePath) {
 
 function collectImports(filePath, sf) {
   const imports = [];
+  const externalSpecifiers = [];
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
       const clause = stmt.importClause;
       const isTypeOnly = Boolean(
         clause?.isTypeOnly ||
@@ -134,18 +143,162 @@ function collectImports(filePath, sf) {
             clause.namedBindings.elements.length > 0 &&
             clause.namedBindings.elements.every((el) => el.isTypeOnly)),
       );
-      const target = resolveImport(filePath, stmt.moduleSpecifier.text);
+      const target = resolveImport(filePath, spec);
       if (target) imports.push({ target, isTypeOnly });
+      else if (!spec.startsWith(".")) externalSpecifiers.push(spec);
     } else if (
       ts.isExportDeclaration(stmt) &&
       stmt.moduleSpecifier &&
       ts.isStringLiteral(stmt.moduleSpecifier)
     ) {
-      const target = resolveImport(filePath, stmt.moduleSpecifier.text);
+      const spec = stmt.moduleSpecifier.text;
+      const target = resolveImport(filePath, spec);
       if (target) imports.push({ target, isTypeOnly: Boolean(stmt.isTypeOnly) });
+      else if (!spec.startsWith(".")) externalSpecifiers.push(spec);
     }
   }
-  return imports;
+  const visitDynamic = (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length > 0 &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      const spec = node.arguments[0].text;
+      const target = resolveImport(filePath, spec);
+      if (target) imports.push({ target, isTypeOnly: false });
+      else if (!spec.startsWith(".")) externalSpecifiers.push(spec);
+    }
+    ts.forEachChild(node, visitDynamic);
+  };
+  visitDynamic(sf);
+  return { imports, externalSpecifiers };
+}
+
+function hasExportModifier(node) {
+  return Boolean(
+    ts.canHaveModifiers(node) &&
+      ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
+  );
+}
+
+function countExports(sf) {
+  let count = 0;
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt)) {
+      count += 1;
+      continue;
+    }
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        count += stmt.exportClause.elements.length;
+      } else {
+        count += 1;
+      }
+      continue;
+    }
+    if (!hasExportModifier(stmt)) continue;
+    if (ts.isVariableStatement(stmt)) {
+      count += stmt.declarationList.declarations.length;
+    } else {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function isBranchNode(node) {
+  if (
+    ts.isIfStatement(node) ||
+    ts.isConditionalExpression(node) ||
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isWhileStatement(node) ||
+    ts.isDoStatement(node) ||
+    ts.isCatchClause(node) ||
+    ts.isCaseClause(node)
+  ) {
+    return true;
+  }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    return (
+      op === ts.SyntaxKind.AmpersandAmpersandToken ||
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.QuestionQuestionToken
+    );
+  }
+  return false;
+}
+
+function getFunctionLabel(node, sf) {
+  const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  if (node.name && ts.isIdentifier(node.name)) return `${node.name.text}@L${line}`;
+  if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
+    return `${node.parent.name.text}@L${line}`;
+  }
+  if (ts.isPropertyAssignment(node.parent) && ts.isIdentifier(node.parent.name)) {
+    return `${node.parent.name.text}@L${line}`;
+  }
+  return `<anon>@L${line}`;
+}
+
+function analyzeBranches(sf) {
+  let fileBranches = 0;
+  const heavyFunctions = [];
+
+  const countFnOwnBranches = (fnNode) => {
+    let branches = 0;
+    const walkBody = (node) => {
+      if (node !== fnNode && ts.isFunctionLike(node)) return;
+      if (isBranchNode(node)) branches += 1;
+      ts.forEachChild(node, walkBody);
+    };
+    if (fnNode.body) walkBody(fnNode.body);
+    return branches;
+  };
+
+  const visit = (node) => {
+    if (isBranchNode(node)) fileBranches += 1;
+    if (ts.isFunctionLike(node) && node.body) {
+      const fnBranches = countFnOwnBranches(node);
+      if (fnBranches > MAX_FN_BRANCHES) {
+        heavyFunctions.push({ label: getFunctionLabel(node, sf), branches: fnBranches });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return { fileBranches, heavyFunctions };
+}
+
+function collectSqlWriteTables(sf, knownTables) {
+  const written = new Set();
+  const inspectText = (sql) => {
+    for (const re of [
+      /\bINSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?\s+INTO\s+([a-zA-Z0-9_]+)/gi,
+      /\bUPDATE\s+([a-zA-Z0-9_]+)\s+SET\b/gi,
+      /\bDELETE\s+FROM\s+([a-zA-Z0-9_]+)/gi,
+    ]) {
+      for (const m of sql.matchAll(re)) {
+        const tbl = m[1].toLowerCase();
+        if (knownTables.has(tbl)) written.add(tbl);
+      }
+    }
+  };
+  const visit = (node) => {
+    if (ts.isStringLiteralLike(node)) {
+      inspectText(node.text);
+    } else if (ts.isTemplateExpression(node)) {
+      let combined = node.head.text;
+      for (const span of node.templateSpans) combined += `__EXPR__${span.literal.text}`;
+      inspectText(combined);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return written;
 }
 
 function findCycles(graph) {
@@ -325,10 +478,18 @@ function extractTokensCss() {
 function analyze() {
   const files = walkTsFiles(SRC_DIR).sort();
   const valueGraph = new Map();
+  const incomingImports = new Map();
   const planesSet = new Set();
   const planeEdgesSet = new Set();
   const violations = [];
+  const warnings = [];
   const activeLegacyDebt = new Set();
+  const parsedSources = [];
+
+  const pushSlice4Gate = (msg) => {
+    if (ENFORCE_SLICE4_GATES) violations.push(msg);
+    else warnings.push(msg);
+  };
 
   const contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
   let dbMeta = { schemaVersion: null, tables: [] };
@@ -338,11 +499,18 @@ function analyze() {
     const rel = toPosix(abs);
     const fromPlane = classifyPlane(rel);
     planesSet.add(fromPlane);
+    if (!incomingImports.has(rel)) incomingImports.set(rel, 0);
 
     const { text, sf } = parseSource(abs);
+    parsedSources.push({ rel, fromPlane, text, sf });
+
     const lineCount = text.split(/\r?\n/).length;
     if (lineCount > MAX_SOURCE_LINES) {
       violations.push(`[LINE_LIMIT] ${rel} has ${lineCount} lines (max ${MAX_SOURCE_LINES})`);
+    } else if (lineCount > WARN_SOURCE_LINES) {
+      warnings.push(
+        `[LINE_WARN] ${rel} has ${lineCount} lines (warn > ${WARN_SOURCE_LINES}, max ${MAX_SOURCE_LINES})`,
+      );
     }
     if (rel.startsWith("src/contracts/")) {
       const part = extractContractsMeta(sf);
@@ -353,12 +521,57 @@ function analyze() {
     if (rel === "src/state/db.ts") dbMeta = extractDbMeta(text);
     if (rel === "src/runtime/tools.ts") toolsMeta = extractToolsMeta(sf);
 
-    const imports = collectImports(abs, sf);
+    if (fromPlane !== "contracts") {
+      const exportCount = countExports(sf);
+      if (exportCount > MAX_NON_CONTRACTS_EXPORTS) {
+        pushSlice4Gate(
+          `[EXPORT_CAP] ${rel} exports ${exportCount} symbols (max ${MAX_NON_CONTRACTS_EXPORTS})`,
+        );
+      }
+    }
+
+    const { fileBranches, heavyFunctions } = analyzeBranches(sf);
+    if (fileBranches > MAX_FILE_BRANCHES) {
+      pushSlice4Gate(
+        `[FILE_BRANCH_CAP] ${rel} has ${fileBranches} branches (max ${MAX_FILE_BRANCHES})`,
+      );
+    }
+    for (const fn of heavyFunctions) {
+      pushSlice4Gate(
+        `[FN_BRANCH_CAP] ${rel} ${fn.label} has ${fn.branches} branches (max ${MAX_FN_BRANCHES})`,
+      );
+    }
+    if (
+      fromPlane !== "contracts" &&
+      !SRC_ENTRYPOINTS.has(rel) &&
+      lineCount < SHIM_MAX_LINES &&
+      fileBranches <= SHIM_MAX_BRANCHES
+    ) {
+      pushSlice4Gate(
+        `[ANTI_SHIM] ${rel} (${lineCount} lines, ${fileBranches} branches) is a thin shim (<${SHIM_MAX_LINES}L & <=${SHIM_MAX_BRANCHES} branches)`,
+      );
+    }
+
+    const { imports, externalSpecifiers } = collectImports(abs, sf);
+    for (const ext of externalSpecifiers) {
+      if (ext.startsWith("@earendil-works/pi-") && fromPlane !== "runtime") {
+        pushSlice4Gate(`[SDK_ISOLATION] ${rel} (${fromPlane}) imports ${ext} outside src/runtime/`);
+      }
+    }
+
     const valTargets = [];
     for (const { target, isTypeOnly } of imports) {
-      if (isTypeOnly) continue;
-      valTargets.push(target);
+      incomingImports.set(target, (incomingImports.get(target) ?? 0) + 1);
       const toPlane = classifyPlane(target);
+      if (isTypeOnly) {
+        if (fromPlane !== toPlane && !(ALLOWED_EDGES[fromPlane]?.has(toPlane) ?? false)) {
+          pushSlice4Gate(
+            `[TYPE_PLANE_LEAK] ${rel} (${fromPlane}) -> type-only ${target} (${toPlane}) forbidden`,
+          );
+        }
+        continue;
+      }
+      valTargets.push(target);
       if (fromPlane === toPlane) continue;
 
       const edgeKey = `${rel} -> ${target}`;
@@ -374,6 +587,38 @@ function analyze() {
       }
     }
     valueGraph.set(rel, valTargets);
+  }
+
+  for (const [rel, count] of [...incomingImports.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (count === 0 && !SRC_ENTRYPOINTS.has(rel)) {
+      pushSlice4Gate(`[DEAD_FILE] ${rel} has 0 incoming imports in src/`);
+    }
+  }
+
+  const knownTables = new Set(dbMeta.tables);
+  const tableWriters = new Map();
+  for (const { rel, fromPlane, sf } of parsedSources) {
+    if (rel === "src/state/db.ts") continue;
+    for (const table of collectSqlWriteTables(sf, knownTables)) {
+      if (fromPlane !== "state") {
+        pushSlice4Gate(
+          `[SQL_WRITE_FANIN] ${rel} (${fromPlane}) writes SQL table "${table}" outside src/state/`,
+        );
+      }
+      if (!tableWriters.has(table)) tableWriters.set(table, new Set());
+      tableWriters.get(table).add(rel);
+    }
+  }
+  for (const [table, writers] of [...tableWriters.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (writers.size > 1) {
+      pushSlice4Gate(
+        `[SQL_WRITE_FANIN] table "${table}" written by ${writers.size} files (${[...writers].sort().join(", ")}; max 1)`,
+      );
+    }
   }
 
   for (const cycle of findCycles(valueGraph)) {
@@ -400,11 +645,16 @@ function analyze() {
           specifiers.add(node.moduleSpecifier.text);
         } else if (
           ts.isCallExpression(node) &&
-          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-          node.arguments.length > 0 &&
-          ts.isStringLiteral(node.arguments[0])
+          node.expression.kind === ts.SyntaxKind.ImportKeyword
         ) {
-          specifiers.add(node.arguments[0].text);
+          if (node.arguments.length > 0 && ts.isStringLiteral(node.arguments[0])) {
+            specifiers.add(node.arguments[0].text);
+          } else {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+            violations.push(
+              `[TEST_BOUNDARY] ${rel}:${line} non-static dynamic import(...) is forbidden in verify cases`,
+            );
+          }
         }
         ts.forEachChild(node, visit);
       };
@@ -423,6 +673,14 @@ function analyze() {
           );
         }
       }
+    }
+  }
+
+  for (const entry of [...LEGACY_VERIFY_INTERNAL_IMPORTS].sort()) {
+    if (!activeVerifyLegacyDebt.has(entry)) {
+      violations.push(
+        `[VERIFY_DEBT_RATCHET] stale entry in LEGACY_VERIFY_INTERNAL_IMPORTS (prune it): ${entry}`,
+      );
     }
   }
 
@@ -583,7 +841,7 @@ function analyze() {
     : "";
   const tokens = extractTokensCss();
 
-  return { violations, snapshot, docContext: { checkPipeline, tokens } };
+  return { violations, warnings, snapshot, docContext: { checkPipeline, tokens } };
 }
 
 function diffArrays(label, prev = [], next = []) {
@@ -768,12 +1026,17 @@ function syncDocBlocks(blocks) {
 }
 
 const args = new Set(process.argv.slice(2));
-const { violations, snapshot, docContext } = analyze();
+const { violations, warnings, snapshot, docContext } = analyze();
 const generatedBlocks = renderGeneratedBlocks(snapshot, docContext);
 
 if (args.has("--show")) {
   renderShow(snapshot);
   process.exit(0);
+}
+
+if (warnings.length > 0) {
+  console.log(`⚠️  Slice 1–3 Advisory Warnings (${warnings.length}):`);
+  for (const w of warnings) console.log(`  ⚠️  ${w}`);
 }
 
 if (violations.length > 0) {

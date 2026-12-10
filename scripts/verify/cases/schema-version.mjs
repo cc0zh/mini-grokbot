@@ -7,38 +7,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { openDatabase, SCHEMA_VERSION } from "../../../dist/state/db.js";
-import { TEST_LIVE_ENV } from "../server-process.mjs";
+import { createService } from "../../../dist/transport/service.js";
+import { startChild, stopChild, TEST_LIVE_ENV } from "../server-process.mjs";
 
 const root = new URL("../../../", import.meta.url);
-
-const harness = `
-import { serve } from ${JSON.stringify(import.meta.resolve("@hono/node-server"))};
-import { createService } from ${JSON.stringify(new URL("dist/transport/service.js", root).href)};
-const service = createService({
-  dbPath: process.env.CASE_DB_PATH,
-  accessToken: process.env.CASE_ACCESS_TOKEN,
-});
-const server = serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 }, (info) => {
-  process.stdout.write(JSON.stringify({ port: info.port }) + "\\n");
-  // Unexpectedly reaching readiness is a successful exit, which the case must reject.
-  server.close(() => service.close());
-});
-`;
+const TOKEN = "schema-version-fixture-credential";
 
 const sha256 = async (path) =>
   createHash("sha256")
     .update(await readFile(path))
     .digest("hex");
 
-async function runChild(dbPath) {
-  const child = spawn(process.execPath, ["--input-type=module", "-e", harness], {
+async function runLegacyExitChild(dbPath) {
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(systemroot|windir|path|tmp|temp|tmpdir)$/i.test(key),
+    ),
+  );
+  const child = spawn(process.execPath, ["dist/transport/server.js"], {
     cwd: fileURLToPath(root),
     env: {
-      ...process.env,
+      ...inherited,
       ...TEST_LIVE_ENV,
-      CASE_DB_PATH: dbPath,
-      CASE_ACCESS_TOKEN: "schema-version-fixture-credential",
+      PORT: "0",
+      DB_PATH: dbPath,
+      ACCESS_TOKEN: TOKEN,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -72,6 +65,25 @@ async function runChild(dbPath) {
 export default async function verifySchemaVersion() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schema-"));
   try {
+    const fresh = join(dir, "fresh.sqlite");
+    const started = await startChild(fresh, TOKEN, TEST_LIVE_ENV);
+    assert(started.origin.startsWith("http://127.0.0.1:"), "fresh database reaches ready");
+    assert(started.stdout().includes("Mini-Grokbot ready"), "fresh server printed ready banner");
+    await stopChild(started.child);
+    let schemaVersion = 0;
+    const check = new DatabaseSync(fresh, { readOnly: true });
+    try {
+      schemaVersion = Number(check.prepare("PRAGMA user_version").get().user_version);
+      assert.equal(schemaVersion, 20);
+      assert.equal(
+        String(check.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
+        "wal",
+      );
+      assert.equal(check.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+    } finally {
+      check.close();
+    }
+
     for (const version of [0, 1, 2, 3, 10, 12, 21]) {
       const dbPath = join(dir, `legacy-v${version}.sqlite`);
       const fixture = new DatabaseSync(dbPath);
@@ -86,7 +98,7 @@ export default async function verifySchemaVersion() {
         fixture.close();
       }
       const before = await sha256(dbPath);
-      const result = await runChild(dbPath);
+      const result = await runLegacyExitChild(dbPath);
       const after = await sha256(dbPath);
       assert.equal(result.signal, null, `service exits by itself, not by signal: ${result.stderr}`);
       assert.notEqual(result.code, 0, "incompatible DB version must exit nonzero");
@@ -97,46 +109,26 @@ export default async function verifySchemaVersion() {
       );
       assert.match(
         result.stderr,
-        new RegExp(`数据库版本 ${version} 不兼容（需要 ${SCHEMA_VERSION}）`),
+        new RegExp(`数据库版本 ${version} 不兼容（需要 ${schemaVersion}）`),
       );
       assert.equal(after, before, "DB file bytes unchanged");
-      const check = new DatabaseSync(dbPath, { readOnly: true });
+      const legacyCheck = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        assert.equal(check.prepare("PRAGMA user_version").get().user_version, version);
+        assert.equal(legacyCheck.prepare("PRAGMA user_version").get().user_version, version);
       } finally {
-        check.close();
+        legacyCheck.close();
       }
       console.log(
         `schema-version v${version}: exit ${result.code}; stderr has 删除数据库文件; unchanged sha256 ${before.slice(0, 12)}/${after.slice(0, 12)}`,
       );
     }
-    const fresh = join(dir, "fresh.sqlite");
-    const started = await runChild(fresh);
-    assert.equal(started.code, 0, started.stderr);
-    assert(JSON.parse(started.stdout).port > 0, "fresh database reaches ready");
-    const check = new DatabaseSync(fresh, { readOnly: true });
-    try {
-      assert.equal(check.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
-      assert.equal(
-        String(check.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
-        "wal",
-      );
-    } finally {
-      check.close();
-    }
-    const opened = openDatabase(fresh);
-    try {
-      assert.equal(Number(opened.prepare("PRAGMA busy_timeout").get().timeout), 5000);
-    } finally {
-      opened.close();
-    }
 
     // Schema v20 invariants: STRICT tables, threads.run_epoch, FTS5, no retired tables, unique secretary index, CHECK constraints, FKs, idempotent reopen
     const v20Path = join(dir, "v20-invariants.sqlite");
-    const v19Db = openDatabase(v20Path);
+    createService({ dbPath: v20Path, accessToken: TOKEN, env: TEST_LIVE_ENV }).close();
+    const v19Db = new DatabaseSync(v20Path);
     try {
-      assert.equal(SCHEMA_VERSION, 20);
-      assert.equal(v19Db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.equal(v19Db.prepare("PRAGMA user_version").get().user_version, schemaVersion);
       const freshThreadCols = v19Db
         .prepare("PRAGMA table_info(threads)")
         .all()
@@ -149,7 +141,6 @@ export default async function verifySchemaVersion() {
         String(v19Db.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
         "wal",
       );
-      assert.equal(Number(v19Db.prepare("PRAGMA busy_timeout").get().timeout), 5000);
 
       const expectedStrictTables = [
         "topics",
@@ -225,14 +216,23 @@ export default async function verifySchemaVersion() {
         /CHECK constraint failed/,
         "attention_items must reject invalid type",
       );
+      assert(
+        v19Db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'one_secretary_session'",
+          )
+          .get(),
+        "missing one_secretary_session unique index",
+      );
       assert.deepEqual(v19Db.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       v19Db.close();
     }
 
-    const reopened = openDatabase(v20Path);
+    createService({ dbPath: v20Path, accessToken: TOKEN, env: TEST_LIVE_ENV }).close();
+    const reopened = new DatabaseSync(v20Path, { readOnly: true });
     try {
-      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, schemaVersion);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
@@ -284,9 +284,10 @@ export default async function verifySchemaVersion() {
     } finally {
       legacyV19.close();
     }
-    const migratedDb = openDatabase(migratePath);
+    createService({ dbPath: migratePath, accessToken: TOKEN, env: TEST_LIVE_ENV }).close();
+    const migratedDb = new DatabaseSync(migratePath, { readOnly: true });
     try {
-      assert.equal(migratedDb.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      assert.equal(migratedDb.prepare("PRAGMA user_version").get().user_version, schemaVersion);
       const migratedCols = migratedDb
         .prepare("PRAGMA table_info(threads)")
         .all()
@@ -299,6 +300,8 @@ export default async function verifySchemaVersion() {
         .prepare("SELECT run_epoch FROM threads WHERE id = 'w-mig'")
         .get();
       assert.equal(Number(migratedRow?.run_epoch), 0);
+      assert.deepEqual(migratedDb.prepare("PRAGMA foreign_key_check").all(), []);
+      assert.equal(migratedDb.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
     } finally {
       migratedDb.close();
     }

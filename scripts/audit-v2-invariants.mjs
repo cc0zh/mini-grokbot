@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -18,6 +18,137 @@ const ENCODED_COLUMNS = new Map([
   ["threads", new Set(["handoff_summary"])],
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
   ["memory_items", new Set(["summary", "detail"])],
+]);
+
+// Explicitly audited raw TEXT columns in src/state/db.ts (IDs, timestamps, enums, JSON, paths).
+// Any new TEXT column in db.ts DDL not listed here or in ENCODED_COLUMNS fails ENCODED_SQL_TEXT.
+const RAW_TEXT_COLUMNS = new Map([
+  [
+    "topics",
+    new Set([
+      "id",
+      "capability_pack_ids",
+      "workspace_path",
+      "stages_json",
+      "archived_at",
+      "created_at",
+      "updated_at",
+    ]),
+  ],
+  [
+    "threads",
+    new Set([
+      "id",
+      "name",
+      "session_kind",
+      "topic_id",
+      "parent_thread_id",
+      "worker_state",
+      "last_receipt_json",
+      "handoff_boundary_msg_id",
+      "meta_json",
+      "last_heartbeat_at",
+      "takeover_baseline_msg_id",
+      "archived_at",
+      "created_at",
+      "updated_at",
+    ]),
+  ],
+  [
+    "bots",
+    new Set([
+      "id",
+      "name",
+      "name_key",
+      "color",
+      "role_summary",
+      "instructions",
+      "allowed_tools",
+      "created_at",
+      "deleted_at",
+    ]),
+  ],
+  [
+    "runs",
+    new Set([
+      "thread_id",
+      "id",
+      "input_message_id",
+      "retry_run_id",
+      "handoff_chain_id",
+      "handoff_note",
+      "bot_ids_json",
+      "active_bot_id",
+      "status",
+      "started_at",
+      "ended_at",
+      "failure_code",
+    ]),
+  ],
+  ["messages", new Set(["thread_id", "id", "created_at", "bot_id", "run_id"])],
+  [
+    "attention_items",
+    new Set([
+      "id",
+      "type",
+      "status",
+      "topic_id",
+      "worker_session_id",
+      "payload_json",
+      "created_at",
+      "updated_at",
+      "resolved_at",
+    ]),
+  ],
+  [
+    "schedules",
+    new Set([
+      "id",
+      "topic_id",
+      "worker_session_id",
+      "kind",
+      "cron_expr",
+      "run_at",
+      "status",
+      "last_digest_hash",
+      "last_run_at",
+      "next_run_at",
+      "created_at",
+      "updated_at",
+    ]),
+  ],
+  [
+    "checkpoints",
+    new Set([
+      "id",
+      "topic_id",
+      "task_id",
+      "parent_session_id",
+      "origin_message_id",
+      "stage",
+      "kind",
+      "files_json",
+      "transcript_rel_path",
+      "created_at",
+    ]),
+  ],
+  [
+    "memory_items",
+    new Set([
+      "id",
+      "scope",
+      "topic_id",
+      "kind",
+      "source",
+      "checkpoint_id",
+      "origin_message_id",
+      "status",
+      "superseded_by",
+      "created_at",
+      "updated_at",
+    ]),
+  ],
+  ["runtime_queue", new Set(["queue_kind", "scope_key", "item_key", "payload_json", "created_at"])],
 ]);
 
 const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");
@@ -70,10 +201,70 @@ function containsCallTo(root, fnName) {
   return found;
 }
 
-function containsReqJsonCall(root) {
-  let found = false;
+function collectBindingNames(binding, out) {
+  if (!binding) return;
+  if (ts.isIdentifier(binding)) {
+    out.add(binding.text);
+  } else if (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding)) {
+    for (const el of binding.elements) {
+      if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+    }
+  }
+}
+
+function exprReferencesAny(root, names) {
+  let hit = false;
   const visit = (node) => {
-    if (found) return;
+    if (hit) return;
+    if (ts.isIdentifier(node) && names.has(node.text)) {
+      hit = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return hit;
+}
+
+function isInsideCanRoundTripJson(node, stopAt) {
+  let cur = node.parent;
+  while (cur && cur !== stopAt) {
+    if (ts.isCallExpression(cur)) {
+      const callee = unwrapExpr(cur.expression);
+      if (ts.isIdentifier(callee) && callee.text === "canRoundTripJson") return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function findEnclosingTargetNames(node, stopAt) {
+  const names = new Set();
+  let cur = node.parent;
+  while (cur && cur !== stopAt) {
+    if (ts.isVariableDeclaration(cur) && cur.initializer) {
+      collectBindingNames(cur.name, names);
+      return names;
+    }
+    if (
+      ts.isBinaryExpression(cur) &&
+      cur.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(cur.left)
+    ) {
+      names.add(cur.left.text);
+      return names;
+    }
+    cur = cur.parent;
+  }
+  return names;
+}
+
+function checkHandlerRoundTripFlow(handler) {
+  const reqJsonCalls = [];
+  const roundTripArgs = [];
+  const varEdges = [];
+
+  const visit = (node) => {
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
@@ -81,13 +272,60 @@ function containsReqJsonCall(root) {
       ts.isPropertyAccessExpression(node.expression.expression) &&
       node.expression.expression.name.text === "req"
     ) {
-      found = true;
-      return;
+      reqJsonCalls.push(node);
+    } else if (ts.isCallExpression(node)) {
+      const callee = unwrapExpr(node.expression);
+      if (ts.isIdentifier(callee) && callee.text === "canRoundTripJson" && node.arguments[0]) {
+        roundTripArgs.push(node.arguments[0]);
+      }
+    }
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      const lhs = new Set();
+      collectBindingNames(node.name, lhs);
+      if (lhs.size > 0) varEdges.push({ lhs, rhs: node.initializer });
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left)
+    ) {
+      varEdges.push({ lhs: new Set([node.left.text]), rhs: node.right });
     }
     ts.forEachChild(node, visit);
   };
-  visit(root);
-  return found;
+  visit(handler);
+
+  if (reqJsonCalls.length === 0) return { hasReqJson: false, unvalidatedVars: [] };
+  if (roundTripArgs.length === 0) return { hasReqJson: true, unvalidatedVars: null };
+
+  const unvalidatedVars = [];
+  for (const call of reqJsonCalls) {
+    if (isInsideCanRoundTripJson(call, handler)) continue;
+    const seeds = findEnclosingTargetNames(call, handler);
+    if (seeds.size === 0) {
+      unvalidatedVars.push("c.req.json()");
+      continue;
+    }
+    const tainted = new Set(seeds);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const edge of varEdges) {
+        if (exprReferencesAny(edge.rhs, tainted)) {
+          for (const name of edge.lhs) {
+            if (!tainted.has(name)) {
+              tainted.add(name);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+    const flowsToCheck = roundTripArgs.some((arg) => exprReferencesAny(arg, tainted));
+    if (!flowsToCheck) {
+      unvalidatedVars.push([...seeds].join(", "));
+    }
+  }
+  return { hasReqJson: true, unvalidatedVars };
 }
 
 function checkTransportRoundTrip(relPath, sf) {
@@ -106,12 +344,20 @@ function checkTransportRoundTrip(relPath, sf) {
     ) {
       const handler = node.arguments[node.arguments.length - 1];
       const line = lineOf(sf, node.getStart(sf));
-      if (containsReqJsonCall(handler) && !containsCallTo(handler, "canRoundTripJson")) {
+      const flow = checkHandlerRoundTripFlow(handler);
+      if (flow.hasReqJson && flow.unvalidatedVars === null) {
         violations.push({
           rule: "ROUNDTRIP_JSON",
           file: relPath,
           line,
           message: `${node.expression.name.text.toUpperCase()} JSON route reads c.req.json() without recursive canRoundTripJson(body.data) check`,
+        });
+      } else if (flow.hasReqJson && flow.unvalidatedVars.length > 0) {
+        violations.push({
+          rule: "ROUNDTRIP_JSON",
+          file: relPath,
+          line,
+          message: `${node.expression.name.text.toUpperCase()} JSON route parses c.req.json() (${flow.unvalidatedVars.join("; ")}) without flowing it into canRoundTripJson(...)`,
         });
       }
       if (containsCallTo(handler, "canRoundTripText")) {
@@ -371,9 +617,58 @@ function extractPreparedSql(callExpr) {
   return null;
 }
 
+function checkDbSchemaTextColumns(relPath, sf) {
+  if (relPath !== "src/state/db.ts") return [];
+  const violations = [];
+  const checkCol = (table, col, line) => {
+    if (table.endsWith("_v19")) return;
+    const isEncoded = ENCODED_COLUMNS.get(table)?.has(col) ?? false;
+    const isRaw = RAW_TEXT_COLUMNS.get(table)?.has(col) ?? false;
+    if (!isEncoded && !isRaw) {
+      violations.push({
+        rule: "ENCODED_SQL_TEXT",
+        file: relPath,
+        line,
+        message: `DDL TEXT column ${table}.${col} in db.ts is neither in ENCODED_COLUMNS nor RAW_TEXT_COLUMNS (new non-raw TEXT columns must use encodeText)`,
+      });
+    }
+  };
+
+  const inspectSqlLiteral = (sql, line) => {
+    const createRe = /\bCREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-zA-Z0-9_]+)\s*\(/gi;
+    for (const match of sql.matchAll(createRe)) {
+      const table = match[1].toLowerCase();
+      const bodyGroup = extractParenGroup(sql, match.index + match[0].length - 1);
+      if (!bodyGroup) continue;
+      for (const item of splitTopLevelSql(bodyGroup.content)) {
+        if (/^(?:PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|CONSTRAINT)\b/i.test(item)) continue;
+        const colMatch = /^[`"[]?([a-zA-Z0-9_]+)[`"\]]?\s+TEXT\b/i.exec(item);
+        if (colMatch) checkCol(table, colMatch[1].toLowerCase(), line);
+      }
+    }
+    const alterRe =
+      /\bALTER\s+TABLE\s+([a-zA-Z0-9_]+)\s+ADD\s+(?:COLUMN\s+)?[`"[]?([a-zA-Z0-9_]+)[`"\]]?\s+TEXT\b/gi;
+    for (const match of sql.matchAll(alterRe)) {
+      checkCol(match[1].toLowerCase(), match[2].toLowerCase(), line);
+    }
+  };
+
+  const visit = (node) => {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) {
+      const sql = sqlTemplateToString(node);
+      if (sql && /\b(?:CREATE\s+TABLE|ALTER\s+TABLE)\b/i.test(sql)) {
+        inspectSqlLiteral(sql, lineOf(sf, node.getStart(sf)));
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
 function checkEncodedSqlWrites(relPath, sf) {
   if (!relPath.startsWith("src/state/")) return [];
-  const violations = [];
+  const violations = checkDbSchemaTextColumns(relPath, sf);
   const scopes = [new Map()];
 
   const lookupStmtSql = (name) => {
@@ -496,21 +791,98 @@ function isCatchChained(expr) {
   );
 }
 
-function checkFloatingVoidCalls(relPath, sf) {
+function isPromiseLikeType(checker, type, anchor, seen = new Set()) {
+  if (!type || seen.has(type)) return false;
+  seen.add(type);
+  if (
+    type.flags &
+    (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Void | ts.TypeFlags.Never)
+  ) {
+    return false;
+  }
+  if (type.isUnion() || type.isIntersection()) {
+    return type.types.some((t) => isPromiseLikeType(checker, t, anchor, seen));
+  }
+  const thenProp = checker.getPropertyOfType(type, "then");
+  if (!thenProp) return false;
+  const thenType = checker.getTypeOfSymbolAtLocation(thenProp, anchor);
+  return checker.getSignaturesOfType(thenType, ts.SignatureKind.Call).length > 0;
+}
+
+function checkFloatingAsyncCalls(relPath, sf, checker) {
   const plane = relPath.split("/")[1] ?? "";
   if (!SERVER_PLANES.has(plane)) return [];
   const violations = [];
-  const visit = (node) => {
-    if (ts.isVoidExpression(node)) {
-      const operand = unwrapExpr(node.expression);
+
+  const checkFloatingExpr = (rawExpr, nodeForLine) => {
+    const expr = unwrapExpr(rawExpr);
+    if (!expr) return;
+    if (ts.isVoidExpression(expr)) {
+      const operand = unwrapExpr(expr.expression);
       if (operand && ts.isCallExpression(operand) && !isCatchChained(operand)) {
-        violations.push({
-          rule: "FLOATING_ASYNC",
-          file: relPath,
-          line: lineOf(sf, node.getStart(sf)),
-          message:
-            "Avoid bare `void asyncCall()`; wrap with runGuarded(...) or handle rejections with .catch(...)",
-        });
+        if (!checker) {
+          violations.push({
+            rule: "FLOATING_ASYNC",
+            file: relPath,
+            line: lineOf(sf, nodeForLine.getStart(sf)),
+            message:
+              "Avoid bare `void asyncCall()`; wrap with runGuarded(...) or handle rejections with .catch(...)",
+          });
+          return;
+        }
+        const opType = checker.getTypeAtLocation(operand);
+        if (
+          isPromiseLikeType(checker, opType, operand) ||
+          (opType.flags & ts.TypeFlags.Any) !== 0
+        ) {
+          violations.push({
+            rule: "FLOATING_ASYNC",
+            file: relPath,
+            line: lineOf(sf, nodeForLine.getStart(sf)),
+            message:
+              "Avoid bare `void asyncCall()`; wrap with runGuarded(...) or handle rejections with .catch(...)",
+          });
+        }
+      }
+      return;
+    }
+
+    if (!checker || ts.isAwaitExpression(expr) || isCatchChained(expr)) return;
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      return;
+    }
+    const exprType = checker.getTypeAtLocation(expr);
+    if (isPromiseLikeType(checker, exprType, expr)) {
+      violations.push({
+        rule: "FLOATING_ASYNC",
+        file: relPath,
+        line: lineOf(sf, nodeForLine.getStart(sf)),
+        message:
+          "Avoid bare unawaited PromiseLike expression; await it, wrap with runGuarded(...), or handle rejections with .catch(...)",
+      });
+    }
+  };
+
+  const visit = (node) => {
+    if (ts.isExpressionStatement(node)) {
+      checkFloatingExpr(node.expression, node);
+    } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) {
+      const bodyExpr = unwrapExpr(node.body);
+      if (bodyExpr && ts.isVoidExpression(bodyExpr)) {
+        checkFloatingExpr(bodyExpr, bodyExpr);
+      } else if (checker) {
+        const contextual = checker.getContextualType(node);
+        const sigs = contextual
+          ? checker.getSignaturesOfType(contextual, ts.SignatureKind.Call)
+          : [];
+        const expectsVoid =
+          sigs.length > 0 &&
+          sigs.every(
+            (sig) => (checker.getReturnTypeOfSignature(sig).flags & ts.TypeFlags.Void) !== 0,
+          );
+        if (expectsVoid) {
+          checkFloatingExpr(node.body, node.body);
+        }
       }
     }
     ts.forEachChild(node, visit);
@@ -553,16 +925,96 @@ function checkNoMockInSrc(relPath, sf) {
   return violations;
 }
 
-export function auditFile(relPath, sourceText) {
+let cachedBaseCompilerOptions;
+let cachedBaseHost;
+const cachedLibSourceFiles = new Map();
+
+function getTsOptions() {
+  if (cachedBaseCompilerOptions) return cachedBaseCompilerOptions;
+  const tsconfigPath = path.join(ROOT, "tsconfig.json");
+  if (existsSync(tsconfigPath)) {
+    const read = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+    if (!read.error) {
+      const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, ROOT);
+      cachedBaseCompilerOptions = {
+        ...parsed.options,
+        noEmit: true,
+        skipLibCheck: true,
+      };
+      return cachedBaseCompilerOptions;
+    }
+  }
+  cachedBaseCompilerOptions = {
+    target: ts.ScriptTarget.ES2023,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+  };
+  return cachedBaseCompilerOptions;
+}
+
+function createVirtualProgram(relPath, sourceText) {
+  const options = { ...getTsOptions(), types: [] };
+  if (!cachedBaseHost) cachedBaseHost = ts.createCompilerHost(options);
+  const absTarget = path.resolve(ROOT, relPath);
+  const normTarget = process.platform === "win32" ? absTarget.toLowerCase() : absTarget;
   const kind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(relPath, sourceText, ts.ScriptTarget.Latest, true, kind);
+  const targetSf = ts.createSourceFile(absTarget, sourceText, ts.ScriptTarget.Latest, true, kind);
+
+  const host = {
+    ...cachedBaseHost,
+    fileExists: (fileName) => {
+      const norm =
+        process.platform === "win32"
+          ? path.resolve(fileName).toLowerCase()
+          : path.resolve(fileName);
+      if (norm === normTarget) return true;
+      return cachedBaseHost.fileExists(fileName);
+    },
+    readFile: (fileName) => {
+      const norm =
+        process.platform === "win32"
+          ? path.resolve(fileName).toLowerCase()
+          : path.resolve(fileName);
+      if (norm === normTarget) return sourceText;
+      return cachedBaseHost.readFile(fileName);
+    },
+    getSourceFile: (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+      const norm =
+        process.platform === "win32"
+          ? path.resolve(fileName).toLowerCase()
+          : path.resolve(fileName);
+      if (norm === normTarget) return targetSf;
+      if (cachedLibSourceFiles.has(norm)) return cachedLibSourceFiles.get(norm);
+      const sf = cachedBaseHost.getSourceFile(
+        fileName,
+        languageVersion,
+        onError,
+        shouldCreateNewSourceFile,
+      );
+      if (sf && fileName.includes("typescript")) cachedLibSourceFiles.set(norm, sf);
+      return sf;
+    },
+  };
+  const program = ts.createProgram([absTarget], options, host);
+  return { sf: program.getSourceFile(absTarget) ?? targetSf, checker: program.getTypeChecker() };
+}
+
+function auditSourceFile(relPath, sf, checker) {
   return [
     ...checkTransportRoundTrip(relPath, sf),
     ...checkEncodedSqlWrites(relPath, sf),
     ...checkTimersUnref(relPath, sf),
-    ...checkFloatingVoidCalls(relPath, sf),
+    ...checkFloatingAsyncCalls(relPath, sf, checker),
     ...checkNoMockInSrc(relPath, sf),
   ];
+}
+
+export function auditFile(relPath, sourceText) {
+  const { sf, checker } = createVirtualProgram(relPath, sourceText);
+  return auditSourceFile(relPath, sf, checker);
 }
 
 function runSelfTests() {
@@ -589,6 +1041,41 @@ function runSelfTests() {
           if (!body.success) return c.json({ error: { code: "invalid_request" } }, 400);
           return c.json({ ok: true }, 200);
         });
+      `,
+    },
+    {
+      name: "ROUNDTRIP_JSON catches c.req.json() parsed variable not flowing into canRoundTripJson",
+      file: "src/transport/service.ts",
+      expectedRule: "ROUNDTRIP_JSON",
+      code: `
+        app.post("/api/v1/desk/topics", async (c) => {
+          const body = schema.safeParse(await c.req.json().catch(() => undefined));
+          if (!body.success || !canRoundTripJson({ dummy: true })) {
+            return c.json({ error: { code: "invalid_request" } }, 400);
+          }
+          return c.json({ ok: true }, 200);
+        });
+      `,
+    },
+    {
+      name: "ENCODED_SQL_TEXT catches unregistered non-raw TEXT column in db.ts CREATE TABLE DDL",
+      file: "src/state/db.ts",
+      expectedRule: "ENCODED_SQL_TEXT",
+      code: `
+        const schema = \`
+          CREATE TABLE IF NOT EXISTS notes (
+            id TEXT PRIMARY KEY NOT NULL,
+            user_note TEXT NOT NULL
+          ) STRICT;
+        \`;
+      `,
+    },
+    {
+      name: "ENCODED_SQL_TEXT catches unregistered ALTER TABLE ADD COLUMN TEXT in db.ts",
+      file: "src/state/db.ts",
+      expectedRule: "ENCODED_SQL_TEXT",
+      code: `
+        db.exec("ALTER TABLE topics ADD COLUMN custom_note TEXT;");
       `,
     },
     {
@@ -644,6 +1131,29 @@ function runSelfTests() {
       `,
     },
     {
+      name: "FLOATING_ASYNC catches bare unawaited PromiseLike expression statement",
+      file: "src/orchestration/desk-coordinator.ts",
+      expectedRule: "FLOATING_ASYNC",
+      code: `
+        async function work(): Promise<void> {}
+        function trigger() {
+          work();
+        }
+      `,
+    },
+    {
+      name: "FLOATING_ASYNC catches unawaited PromiseLike concise arrow body in void callback",
+      file: "src/orchestration/desk-coordinator.ts",
+      expectedRule: "FLOATING_ASYNC",
+      code: `
+        async function work(): Promise<void> {}
+        function runCb(cb: () => void) { cb(); }
+        function trigger() {
+          runCb(() => work());
+        }
+      `,
+    },
+    {
       name: "NO_MOCK_IN_SRC catches fauxProvider and mock string literal inside src/",
       file: "src/runtime/model-config.ts",
       expectedRule: "NO_MOCK_IN_SRC",
@@ -678,6 +1188,33 @@ function runSelfTests() {
       `,
     },
     {
+      name: "ROUNDTRIP_JSON allows intermediate variable flowing from c.req.json() into canRoundTripJson",
+      file: "src/transport/service.ts",
+      code: `
+        app.post("/api/v1/desk/attention/:id/resolve", async (c) => {
+          const raw = await c.req.json().catch(() => undefined);
+          const body = schema.safeParse(raw);
+          if (!body.success || !canRoundTripJson(body.data)) {
+            return c.json({ error: { code: "invalid_request" } }, 400);
+          }
+          return c.json({ ok: true }, 200);
+        });
+      `,
+    },
+    {
+      name: "ENCODED_SQL_TEXT allows registered encoded and raw TEXT columns in db.ts DDL",
+      file: "src/state/db.ts",
+      code: `
+        const schema = \`
+          CREATE TABLE IF NOT EXISTS topics (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          ) STRICT;
+        \`;
+      `,
+    },
+    {
       name: "ENCODED_SQL_TEXT allows encodeText-bound INSERT and UPDATE",
       file: "src/state/command-desk.ts",
       code: `
@@ -706,12 +1243,17 @@ function runSelfTests() {
       `,
     },
     {
-      name: "FLOATING_ASYNC allows runGuarded wrapper and .catch()",
+      name: "FLOATING_ASYNC allows runGuarded wrapper, awaited calls, and .catch()",
       file: "src/orchestration/desk-coordinator.ts",
       code: `
+        async function work(): Promise<void> {}
         function scheduleWork() {
           setImmediate(() => this.runGuarded("bg", () => this.runWorkerInBackground("w1", "task")));
           void this.runWorkerInBackground("w2", "task").catch(() => {});
+          work().catch(() => {});
+        }
+        async function awaitedWork() {
+          await work();
         }
       `,
     },
@@ -734,10 +1276,27 @@ if (args.has("--self-test")) {
 }
 
 const files = walkTsFiles(SRC_DIR).sort();
+const tsconfigPath = path.join(ROOT, "tsconfig.json");
+const parsedTsconfig = ts.parseJsonConfigFileContent(
+  ts.readConfigFile(tsconfigPath, ts.sys.readFile).config,
+  ts.sys,
+  ROOT,
+);
+const program = ts.createProgram({
+  rootNames: parsedTsconfig.fileNames,
+  options: { ...parsedTsconfig.options, noEmit: true, skipLibCheck: true },
+});
+const checker = program.getTypeChecker();
+
 const allViolations = [];
 for (const abs of files) {
   const rel = toPosix(abs);
-  allViolations.push(...auditFile(rel, readFileSync(abs, "utf8")));
+  const sf = program.getSourceFile(abs);
+  if (sf) {
+    allViolations.push(...auditSourceFile(rel, sf, checker));
+  } else {
+    allViolations.push(...auditFile(rel, readFileSync(abs, "utf8")));
+  }
 }
 
 if (allViolations.length > 0) {
