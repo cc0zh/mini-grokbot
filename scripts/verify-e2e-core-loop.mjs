@@ -758,6 +758,9 @@ try {
 
     // Secretary dispatch backoff while worker has active human turn
     await page.getByTestId("back-to-secretary-btn").click();
+    await page.waitForSelector('[data-testid="secretary-timeline"][data-session-id="secretary"]', {
+      timeout: 10_000,
+    });
     await page.getByTestId("topic-selector").click();
     await page.getByTestId("topic-option-topic-interview").click();
     const dispatchesBeforeBackoff = await page.locator('[data-testid^="dispatch-bar-"]').count();
@@ -815,6 +818,9 @@ try {
     }
 
     await page.getByTestId("back-to-secretary-btn").click();
+    await page.waitForSelector('[data-testid="secretary-timeline"][data-session-id="secretary"]', {
+      timeout: 10_000,
+    });
     const dispatchesBeforeResume = await page.locator('[data-testid^="dispatch-bar-"]').count();
     const updatesBeforeResume = await page.locator('[data-testid^="desk-updates-bar-"]').count();
     await page.getByTestId("topic-selector").click();

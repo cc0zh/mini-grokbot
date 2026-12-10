@@ -703,7 +703,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     desk,
     topicMap,
     activeThreadId,
-    session,
+    session: session?.session.id === activeThreadId ? session : null,
     selectedTopicId,
     setSelectedTopicId,
     liveStreams,
