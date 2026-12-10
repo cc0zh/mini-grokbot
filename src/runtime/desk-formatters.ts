@@ -55,11 +55,16 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
   if (toolName === "dispatch_worker" && typeof rec.brief === "string") {
     return rec.brief.trim().slice(0, 42) || null;
   }
+  if (toolName === "steer_worker" && typeof rec.instruction === "string") {
+    return rec.instruction.trim().slice(0, 42) || null;
+  }
   if (toolName === "request_user_decision" && typeof rec.question === "string") {
     return rec.question.trim().slice(0, 42) || null;
   }
   if (
-    (toolName === "read_project_file" || toolName === "write_project_file") &&
+    (toolName === "read_project_file" ||
+      toolName === "write_project_file" ||
+      toolName === "edit_project_file") &&
     typeof rec.path === "string"
   ) {
     return rec.path.trim().slice(0, 42) || null;
@@ -78,6 +83,12 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
   }
   if (toolName === "memory_upsert" && typeof rec.summary === "string") {
     return rec.summary.trim().slice(0, 42) || null;
+  }
+  if (typeof rec.path === "string") {
+    return rec.path.trim().slice(0, 42) || null;
+  }
+  if (typeof rec.pattern === "string") {
+    return rec.pattern.trim().slice(0, 42) || null;
   }
   return null;
 }

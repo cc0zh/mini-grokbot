@@ -37,7 +37,7 @@ export const findProjectFilesArgs = z.strictObject({
 
 export const runProjectScriptArgs = z.strictObject({
   command: z.string().trim().min(1).max(500),
-  args: z.array(z.string().max(500)).max(24).optional(),
+  args: z.array(z.string().max(4096)).max(24).optional(),
   timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
 });
 

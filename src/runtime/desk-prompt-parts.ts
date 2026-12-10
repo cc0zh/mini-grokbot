@@ -89,12 +89,15 @@ export function buildWorkerSystemPromptText(input: {
       ? `本项目阶段列：[${input.stages.join(" / ")}]。调用 update_task_progress 更新 stage 时必须严格使用上述阶段名之一，严禁写入状态说明或长句。`
       : "本项目未预设阶段列：推进任务时请用 2~6 字简短阶段名（如 调研/方案/实现/验收）调用 update_task_progress 更新 stage，严禁写入状态说明或长句。";
   const toolsHint =
-    "项目文件工具规范：查文件/代码优先用 find_project_files、grep_project_files 和分页 read_project_file(path, offset?, limit?)；修改已有文件优先用 edit_project_file 做精准局部替换（避免整文件 write_project_file 重写）；改动代码或脚本后尽量用 run_project_script 实测验证。";
+    "项目文件工具规范：查文件/代码优先用 find_project_files、grep_project_files 和分页 read_project_file(path, offset?, limit?)；修改已有文件优先用 edit_project_file 做精准局部替换（避免整文件 write_project_file 重写）；对于轻量文案、标题或样式微调，直接用 edit_project_file 局部修改即可，无需整文件重写或运行重量级校验脚本；仅在修改了可执行代码、脚本或配置逻辑后，按需用 run_project_script 实测验证。";
+  const workflowHint =
+    "工作流与中场插话（Goal + Todo + Steer）规范：复杂或跨阶段任务开工前，先用 update_task_progress 明确当前 stage 与拆解 todos（按进度及时将对应 todo 更新为 in_progress / done）；执行过程中一旦收到 <steer>...</steer> 中场新指令或目标修订，必须立即采纳并调整后续步骤与 todos，不得忽略或继续沿用已过期目标。";
   return [
     `你是主题「${input.topicTitle}」（topicId=${input.topicId}）的独立 Worker（${input.workerName}）。`,
     "你只能操作当前主题内的记忆与搜索结果，严禁跨主题访问；若遇到需要跨主题引用或对齐的诉求，或目录未绑定/缺失导致当前任务受阻无法完成，请调用 escalate_to_secretary 上浮给全局秘书协调并结束本回合。",
     stagesHint,
     toolsHint,
+    workflowHint,
     input.isHumanTakeover
       ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
       : [

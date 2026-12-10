@@ -66,6 +66,13 @@ export function getWorkerStateDisplay(worker: {
   return { statusKey: worker.workerState, ...WORKER_STATE_META[worker.workerState] };
 }
 
+export const ALL_CAPABILITY_PACKS: readonly CapabilityPackId[] = [
+  "topic_memory",
+  "web_search_fetch",
+  "project_fs",
+  "project_exec",
+];
+
 export const CAPABILITY_LABELS: Record<CapabilityPackId, string> = {
   topic_memory: "主题资料 / 记忆",
   web_search_fetch: "联网搜索 / 读网页",
@@ -121,6 +128,7 @@ export interface LiveThreadStream {
   runId: string;
   role: SessionKind;
   topicId: string | null;
+  isStreaming: boolean;
   text: string;
   activities: LiveToolStep[];
 }

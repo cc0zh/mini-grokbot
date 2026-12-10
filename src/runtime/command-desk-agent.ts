@@ -1,14 +1,10 @@
 import { createHash } from "node:crypto";
-import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import { type DeskBlockedToolAttempt, SECRETARY_TOOL_SET } from "../contracts/index.js";
+import { SECRETARY_TOOL_SET } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import {
-  createToolGate,
-  extractToolGateDenialCode,
-  wrapToolsWithGate,
-} from "../governance/tool-gate.js";
+import { createToolGate, wrapToolsWithGate } from "../governance/tool-gate.js";
 import type {
   DeskAgentRunner,
   DeskQueuedUpdate,
@@ -22,12 +18,13 @@ import {
   formatDeskUpdatesEnvelope,
   SECRETARY_SYSTEM_PROMPT,
 } from "./desk-context.js";
-import { formatToolDetail } from "./desk-formatters.js";
 import { executeWorkerTurn, type WorkspaceToolHooks } from "./desk-worker-turn.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
-import { escapePromptData } from "./prompt-data.js";
-import { bindSecretaryTools, toolProgressPhrase, toolRisk } from "./tools.js";
+import { type RunSessionLoopPort, runSessionLoop, runSessionLoopPort } from "./session-loop.js";
+import { bindSecretaryTools, toolRisk } from "./tools.js";
 import { createWebCapabilityProvider } from "./web-capabilities.js";
+
+export { type RunSessionLoopPort, runSessionLoop, runSessionLoopPort };
 
 export function createDeskAgentRunner({
   env,
@@ -103,7 +100,6 @@ export function createDeskAgentRunner({
     formatDeskDispatch: (info) => formatDeskDispatchEnvelope(info),
 
     async runSecretaryTurn(input: SecretaryTurnInput): Promise<SecretaryTurnOutput> {
-      const blockedToolAttempts: DeskBlockedToolAttempt[] = [];
       const dispatchedWorkers: Array<{
         topicId: string;
         workerSessionId?: string;
@@ -167,98 +163,22 @@ export function createDeskAgentRunner({
         model: { api: model.api, provider: model.provider, id: model.id },
       });
 
-      let replyText = "";
-      const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
-      const agent = new Agent({
-        initialState: {
-          model,
-          systemPrompt,
-          tools: activeSecretaryTools,
-          messages: assembled.historyMessages,
-        },
+      const loopResult = await runSessionLoop({
+        model,
+        streamFn,
+        systemPrompt,
+        historyMessages: assembled.historyMessages,
+        promptMessage: assembled.promptMessage,
+        tools: activeSecretaryTools,
+        gate: secretaryGate,
+        allowedToolNames: SECRETARY_TOOL_SET,
         sessionId:
           input.threadId === "secretary" ? "desk:secretary" : `desk:standalone:${input.threadId}`,
-        steeringMode: "all",
-        toolExecution: "parallel",
-        streamFn,
+        signal: input.signal,
+        ...(input.setSteerHandler ? { setSteerHandler: input.setSteerHandler } : {}),
+        ...(input.onTextDelta ? { onTextDelta: input.onTextDelta } : {}),
+        ...(input.onToolActivity ? { onToolActivity: input.onToolActivity } : {}),
       });
-
-      const activeSecretaryToolNames = new Set(activeSecretaryTools.map((tool) => tool.name));
-      const recordedBlockedCallIds = new Set<string>();
-
-      let steerOpen = true;
-      input.setSteerHandler?.((steerText) => {
-        if (!steerOpen || input.signal.aborted) return false;
-        agent.steer({
-          role: "user",
-          content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
-          timestamp: Date.now(),
-        });
-        return true;
-      });
-
-      const unsubscribe = agent.subscribe((event) => {
-        if (event.type === "tool_execution_start") {
-          if (
-            !activeSecretaryToolNames.has(event.toolName) &&
-            !SECRETARY_TOOL_SET.has(event.toolName)
-          ) {
-            const decision = secretaryGate.evaluate(
-              event.toolName,
-              toolRisk(event.toolName),
-              event.args,
-            );
-            if (!decision.allowed) {
-              blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
-              recordedBlockedCallIds.add(event.toolCallId);
-            }
-          }
-          const detail = formatToolDetail(event.toolName, event.args);
-          toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
-          input.onToolActivity?.({
-            phase: "started",
-            toolName: event.toolName,
-            phrase: toolProgressPhrase(event.toolName),
-            detail,
-          });
-        } else if (event.type === "tool_execution_end") {
-          if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
-            const denialCode = extractToolGateDenialCode(event.result);
-            if (denialCode) {
-              blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
-              recordedBlockedCallIds.add(event.toolCallId);
-            }
-          }
-          const meta = toolCallsMeta.get(event.toolCallId);
-          toolCallsMeta.delete(event.toolCallId);
-          input.onToolActivity?.({
-            phase: "finished",
-            toolName: event.toolName,
-            phrase: toolProgressPhrase(event.toolName),
-            detail: meta?.detail ?? null,
-            isError: Boolean(event.isError),
-            durationMs:
-              meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
-          });
-        } else if (
-          event.type === "message_update" &&
-          event.assistantMessageEvent.type === "text_delta"
-        ) {
-          replyText += event.assistantMessageEvent.delta;
-          input.onTextDelta?.(event.assistantMessageEvent.delta);
-        }
-      });
-
-      const onAbort = () => agent.abort();
-      input.signal.addEventListener("abort", onAbort, { once: true });
-      try {
-        await agent.prompt(assembled.promptMessage);
-      } finally {
-        steerOpen = false;
-        input.setSteerHandler?.(undefined);
-        input.signal.removeEventListener("abort", onAbort);
-        unsubscribe();
-      }
 
       console.log(
         JSON.stringify({
@@ -266,7 +186,7 @@ export function createDeskAgentRunner({
           role: "secretary",
           mode: "live",
           paidLlmCalls,
-          blockedCount: blockedToolAttempts.length,
+          blockedCount: loopResult.blockedToolAttempts.length,
           systemPromptHash,
           historyTotal: assembled.historyTotal,
           historyIncluded: assembled.historyIncluded,
@@ -274,13 +194,46 @@ export function createDeskAgentRunner({
           hasDynamicSituation: true,
           hasUntrustedWrapper: assembled.hasUntrustedWrapper,
           isCallbackTurn: Boolean(input.isCallbackTurn),
+          outcomeStatus: loopResult.status,
+          stopReason: loopResult.stopReason,
+          llmTurnCount: loopResult.llmTurnCount,
+          toolCallCount: loopResult.toolCallCount,
         }),
       );
 
+      if (loopResult.status === "aborted") {
+        if (input.signal.aborted && input.signal.reason instanceof Error) {
+          throw input.signal.reason;
+        }
+        throw new Error(loopResult.errorMessage || "secretary_aborted");
+      }
+
+      if (loopResult.status === "truncated") {
+        throw new Error(
+          loopResult.errorMessage
+            ? `model_output_truncated: ${loopResult.errorMessage}`
+            : "model_output_truncated",
+        );
+      }
+
+      if (loopResult.status === "error") {
+        throw new Error(`model_error: ${loopResult.errorMessage ?? "upstream_model_error"}`);
+      }
+
+      const rawReply = loopResult.finalTurnText || loopResult.lastAnyTurnText;
       const lastDispatched = dispatchedWorkers.at(-1);
+      if (!rawReply && dispatchedWorkers.length === 0) {
+        throw new Error("model_error: empty_model_response");
+      }
+      const replyText =
+        rawReply ||
+        (lastDispatched?.attentionItemId && !lastDispatched.workerSessionId
+          ? `已提交派发审批：${lastDispatched.brief ?? lastDispatched.topicId}`
+          : `已派发任务：${lastDispatched?.brief ?? lastDispatched?.topicId ?? ""}`);
+
       return {
-        replyText: replyText.trim() || "已处理请求。",
-        blockedToolAttempts,
+        replyText,
+        blockedToolAttempts: loopResult.blockedToolAttempts,
         ...(dispatchedWorkers.length > 0 ? { dispatchedWorkers } : {}),
         ...(lastDispatched?.topicId ? { dispatchedTopicId: lastDispatched.topicId } : {}),
         ...(lastDispatched?.brief ? { dispatchedBrief: lastDispatched.brief } : {}),

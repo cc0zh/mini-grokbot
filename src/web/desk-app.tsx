@@ -416,14 +416,17 @@ export function CommandDeskApp({
                 <ComposerBar
                   isSecretaryView={isSecretaryView}
                   isDispatcherView={isDispatcherView}
-                  isLongRunningTask={activeWorker?.taskMeta?.lifecycleMode === "long_running"}
                   topics={activeTopics}
                   selectedTopicId={store.selectedTopicId}
                   onSelectTopic={store.setSelectedTopicId}
                   draft={draft}
                   onChangeDraft={setDraft}
                   sending={store.sending}
-                  workerRunning={activeWorker?.workerState === "running"}
+                  workerRunning={Boolean(
+                    activeWorker &&
+                      (activeWorker.workerState === "running" ||
+                        store.liveStreams[activeWorker.id]?.isStreaming),
+                  )}
                   openAttentionCount={openAttentionItems.length}
                   contextTelemetry={store.session?.contextTelemetry ?? null}
                   runtime={store.desk?.runtime ?? null}

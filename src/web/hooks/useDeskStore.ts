@@ -1,14 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AttentionItem,
-  CapabilityPackId,
-  DeskCreateMemoryBody,
-  DeskCreateScheduleBody,
-  DeskOpenMemoryMirrorBody,
   DeskSessionSnapshot,
   DeskSnapshot,
   DeskTopicView,
-  DeskUpdateMemoryBody,
   MemoryItem,
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
@@ -17,7 +12,14 @@ import {
   readStoredDeskNavState,
   threadExistsInDesk,
 } from "../desk/parsers.js";
-import { ApiError, createDeskApi } from "../desk-api.js";
+import { ApiError, createDeskApi, type DeskUpdateTopicPatch } from "../desk-api.js";
+import {
+  buildSendMessageRequest,
+  type CreateTopicPayload,
+  createDeskCrudActions,
+  formatBlockedToolHint,
+  formatSendMessageError,
+} from "./desk-store-actions.js";
 import { reduceLiveStreamEvent } from "./desk-stream-state.js";
 
 export function useDeskStore(request: typeof fetch, credential?: string) {
@@ -32,6 +34,8 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     () => initialNav.activeTopicId ?? "",
   );
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveThreadStream>>({});
+  const liveStreamsRef = useRef<Record<string, LiveThreadStream>>({});
+  liveStreamsRef.current = liveStreams;
 
   const [sending, setSending] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
@@ -228,9 +232,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
               if (evt.event === "desk.run_finished") {
                 const { threadId, blockedToolAttempts } = evt.data;
                 if (blockedToolAttempts.length > 0 && threadId === activeThreadRef.current) {
-                  setBlockedHint(
-                    `安全闸门已拦截越权工具：${blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
-                  );
+                  setBlockedHint(formatBlockedToolHint(blockedToolAttempts));
                 }
                 if (threadId === activeThreadRef.current) {
                   scheduleSessionRefresh(threadId);
@@ -362,17 +364,18 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       setBannerError("");
       setBlockedHint("");
       try {
-        const isWorkerTarget =
-          session?.session.id === targetThreadId && session.session.sessionKind === "worker";
-        const res = await api.sendMessage(targetThreadId, {
-          submissionId: crypto.randomUUID(),
-          text: trimmed,
-          ...(!isWorkerTarget && selectedTopicId ? { topicId: selectedTopicId } : {}),
-        });
+        const res = await api.sendMessage(
+          targetThreadId,
+          buildSendMessageRequest({
+            targetThreadId,
+            text: trimmed,
+            selectedTopicId,
+            session,
+            liveStream: liveStreamsRef.current[targetThreadId],
+          }),
+        );
         if (res.blockedToolAttempts.length > 0) {
-          setBlockedHint(
-            `安全闸门已拦截越权工具：${res.blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
-          );
+          setBlockedHint(formatBlockedToolHint(res.blockedToolAttempts));
         }
         setSession((prev) => {
           if (!prev || prev.session.id !== targetThreadId) return prev;
@@ -384,15 +387,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         });
         return true;
       } catch (error) {
-        if (error instanceof ApiError) {
-          setBannerError(
-            error.code === "worker_human_taken_over"
-              ? "执行助手正处于直接接管中，秘书自动派发已退避。"
-              : `操作被拒绝：${error.code}`,
-          );
-        } else {
-          setBannerError("发送失败，请重试。");
-        }
+        setBannerError(formatSendMessageError(error));
         return false;
       } finally {
         setSending(false);
@@ -464,13 +459,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const createTopic = useCallback(
-    async (payload: {
-      title: string;
-      memoryDoc: string;
-      capabilityPackIds: CapabilityPackId[];
-      workspacePath?: string | null;
-      stages?: string[];
-    }) => {
+    async (payload: CreateTopicPayload) => {
       const created = await api.createTopic(payload);
       setSelectedTopicId(created.id);
       await loadAll(activeThreadRef.current);
@@ -480,16 +469,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const updateTopic = useCallback(
-    async (
-      topicId: string,
-      patch: {
-        title?: string;
-        memoryDoc?: string;
-        workspacePath?: string | null;
-        stages?: string[];
-        archived?: boolean;
-      },
-    ) => {
+    async (topicId: string, patch: DeskUpdateTopicPatch) => {
       const updated = await api.updateTopic(topicId, patch);
       if (patch.archived === true && selectedTopicId === topicId) {
         const nextActive = desk?.topics.find((t) => t.id !== topicId && !t.archivedAt);
@@ -543,61 +523,15 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [refreshMemory],
   );
 
-  const rewindCheckpoint = useCallback(
-    (checkpointId: string, options?: Parameters<typeof api.rewindCheckpoint>[1]) =>
-      withReload(async () => {
-        const res = await api.rewindCheckpoint(checkpointId, options);
-        setV2RefreshTick((prev) => prev + 1);
-        return res;
+  const crudActions = useMemo(
+    () =>
+      createDeskCrudActions({
+        api,
+        withReload,
+        withMemoryRefresh,
+        onRewound: () => setV2RefreshTick((prev) => prev + 1),
       }),
-    [api, withReload],
-  );
-
-  const createSchedule = useCallback(
-    (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
-    [api, withReload],
-  );
-
-  const updateSchedule = useCallback(
-    (scheduleId: string, action: "pause" | "resume") =>
-      withReload(() => api.updateSchedule(scheduleId, { action })),
-    [api, withReload],
-  );
-
-  const deleteSchedule = useCallback(
-    (scheduleId: string) => withReload(() => api.deleteSchedule(scheduleId)),
-    [api, withReload],
-  );
-
-  const runScheduleNow = useCallback(
-    (scheduleId: string) => withReload(() => api.runScheduleNow(scheduleId)),
-    [api, withReload],
-  );
-
-  const createMemoryItem = useCallback(
-    (body: DeskCreateMemoryBody) => withMemoryRefresh(() => api.createMemory(body)),
-    [api, withMemoryRefresh],
-  );
-
-  const updateMemoryItem = useCallback(
-    (memoryId: string, body: DeskUpdateMemoryBody) =>
-      withMemoryRefresh(() => api.updateMemory(memoryId, body)),
-    [api, withMemoryRefresh],
-  );
-
-  const pinMemoryAsRule = useCallback(
-    (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
-    [updateMemoryItem],
-  );
-
-  const deleteMemoryItem = useCallback(
-    (memoryId: string) => withMemoryRefresh(() => api.deleteMemory(memoryId)),
-    [api, withMemoryRefresh],
-  );
-
-  const openMemoryMirror = useCallback(
-    (body: DeskOpenMemoryMirrorBody) => api.openMemoryMirror(body),
-    [api],
+    [api, withReload, withMemoryRefresh],
   );
 
   return {
@@ -634,16 +568,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     updateTopic,
     createStandaloneSession,
     handoffSession,
-    rewindCheckpoint,
-    createSchedule,
-    updateSchedule,
-    deleteSchedule,
-    runScheduleNow,
     refreshMemory,
-    createMemoryItem,
-    updateMemoryItem,
-    pinMemoryAsRule,
-    deleteMemoryItem,
-    openMemoryMirror,
+    ...crudActions,
   };
 }

@@ -9,7 +9,7 @@ export function reduceLiveStreamEvent(
     const { threadId, runId, role, topicId } = evt.data;
     return {
       ...prev,
-      [threadId]: { runId, role, topicId, text: "", activities: [] },
+      [threadId]: { runId, role, topicId, isStreaming: true, text: "", activities: [] },
     };
   }
 
@@ -19,12 +19,13 @@ export function reduceLiveStreamEvent(
       runId,
       role,
       topicId: null,
+      isStreaming: true,
       text: "",
       activities: [],
     };
     return {
       ...prev,
-      [threadId]: { ...cur, runId, text: `${cur.text}${delta}` },
+      [threadId]: { ...cur, runId, isStreaming: true, text: `${cur.text}${delta}` },
     };
   }
 
@@ -35,6 +36,7 @@ export function reduceLiveStreamEvent(
       runId,
       role,
       topicId,
+      isStreaming: true,
       text: "",
       activities: [],
     };
@@ -76,7 +78,7 @@ export function reduceLiveStreamEvent(
     }
     return {
       ...prev,
-      [threadId]: { ...cur, runId, activities: nextSteps.slice(-16) },
+      [threadId]: { ...cur, runId, isStreaming: true, activities: nextSteps.slice(-16) },
     };
   }
 

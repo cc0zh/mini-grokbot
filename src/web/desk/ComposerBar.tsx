@@ -11,7 +11,6 @@ import { ContextWindowPopover } from "./ContextWindowPopover.js";
 export function ComposerBar({
   isSecretaryView,
   isDispatcherView = isSecretaryView,
-  isLongRunningTask = false,
   topics,
   selectedTopicId,
   onSelectTopic,
@@ -31,7 +30,6 @@ export function ComposerBar({
 }: {
   isSecretaryView: boolean;
   isDispatcherView?: boolean;
-  isLongRunningTask?: boolean;
   topics: DeskTopicView[];
   selectedTopicId: string;
   onSelectTopic: (topicId: string) => void;
@@ -69,10 +67,8 @@ export function ComposerBar({
   const placeholder = isDispatcherView
     ? "下达任务或追问进展（自动关联项目并记录归属会话）…"
     : workerRunning
-      ? "任务执行中 · 直接发消息可中场插话（steer）…"
-      : isLongRunningTask
-        ? "针对此长线任务直接续跑（绕过秘书二次转述）…"
-        : "直接向当前任务发送指令（将进入直接接管）…";
+      ? "任务执行中 · 中场插话（steer，更新目标并继续执行）…"
+      : "直接发送（自动留存检查点并回传秘书）…";
 
   return (
     <div data-testid="desk-composer" className="shrink-0 px-4 pt-1 pb-3.5 sm:px-6">
@@ -158,12 +154,13 @@ export function ComposerBar({
                   暂无项目 · 可直接让秘书新建，或在左侧点「+ 新建」
                 </span>
               ) : (
-                <span className="text-[11px] text-faint-foreground">
+                <span
+                  data-testid="worker-composer-hint"
+                  className="text-[11px] text-faint-foreground"
+                >
                   {workerRunning
-                    ? "中场插话模式"
-                    : isLongRunningTask
-                      ? "长线任务直通续跑"
-                      : "直接接管模式"}
+                    ? "中场插话（steer，更新目标并继续执行）"
+                    : "直接发送（自动留存检查点并回传秘书）"}
                 </span>
               )}
 

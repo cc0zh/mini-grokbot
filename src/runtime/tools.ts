@@ -4,17 +4,12 @@ import {
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   SECRETARY_TOOL_SET,
-  type SecretaryToolId,
   type SessionKind,
-  scheduleKindSchema,
-  type TaskLifecycleMode,
   type ToolId,
-  taskLifecycleModeSchema,
   type WorkerToolId,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
-import { extractBrief } from "./desk-context.js";
 import {
   MEMORY_TOOL_SCHEMAS,
   type MemoryToolRuntimeContext,
@@ -45,7 +40,26 @@ import {
   updateTaskProgressArgs,
   writeProjectFileArgs,
 } from "./project-tools.js";
+import {
+  createTopicArgs,
+  getWorkerReceiptArgs,
+  manageScheduleArgs,
+  prepareDispatchWorkerArgs,
+  runCreateTopicTool,
+  runDispatchWorkerTool,
+  runGetWorkerReceiptTool,
+  runListTopicsTool,
+  runManageScheduleTool,
+  runSteerWorkerTool,
+  runStopWorkerTool,
+  SECRETARY_TOOL_SCHEMAS,
+  type SecretaryToolContext,
+  steerWorkerArgs,
+  stopWorkerArgs,
+} from "./secretary-tools.js";
 import { normalizeRequestUserDecisionArgs } from "./tool-arg-normalizers.js";
+
+export type { SecretaryToolContext };
 
 export interface ToolContext extends ProjectToolRuntimeContext, MemoryToolRuntimeContext {
   webSearch?(query: string): Promise<unknown> | unknown;
@@ -65,40 +79,8 @@ export interface ToolContext extends ProjectToolRuntimeContext, MemoryToolRuntim
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
-export interface SecretaryToolContext
-  extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert"> {
-  beforeToolExecution?: (toolName: string) => Promise<void>;
-  createTopic(input: {
-    title: string;
-    stages?: string[];
-    workspacePath?: string;
-    autoDispatch?: boolean;
-  }): unknown;
-  dispatchWorker(input: {
-    topicId: string;
-    brief: string;
-    prompt: string;
-    task: string;
-    requiresApproval?: boolean;
-    workerSessionId?: string;
-    lifecycleMode?: TaskLifecycleMode;
-    stage?: string;
-  }): unknown;
-  stopWorker(input: { workerSessionId: string }): unknown;
-  getWorkerReceipt(input: { workerSessionId: string }): unknown;
-  manageSchedule(input: {
-    action: "create" | "pause" | "resume" | "delete" | "list";
-    topicId?: string;
-    scheduleId?: string;
-    kind?: "once" | "recurring";
-    cronExpr?: string;
-    runAt?: string;
-    taskPrompt?: string;
-  }): unknown;
-  listTopics(): unknown;
-}
-
 type AnyToolContext = ToolContext & Partial<SecretaryToolContext>;
+type RuntimeToolId = ToolId | "steer_worker";
 
 type ToolDefinition = Omit<AgentTool, "execute"> & {
   risk: ToolRisk;
@@ -120,34 +102,6 @@ const escalateToSecretaryArgs = z.strictObject({
   targetTopicHint: z.string().trim().min(1).max(120).optional(),
   suggestedAction: z.string().trim().min(1).max(240).optional(),
 });
-const createTopicArgs = z.strictObject({
-  title: z.string().trim().min(1).max(80),
-  stages: z.array(z.string().trim().min(1).max(30)).max(16).optional(),
-  workspacePath: z.string().trim().min(1).max(400).optional(),
-  autoDispatch: z.boolean().optional(),
-});
-const dispatchWorkerArgs = z.strictObject({
-  topicId: z.string().min(1),
-  brief: z.string().trim().min(1).optional(),
-  prompt: z.string().trim().min(1).optional(),
-  task: z.string().trim().min(1).optional(),
-  requiresApproval: z.boolean().optional(),
-  workerSessionId: z.string().min(1).optional(),
-  lifecycleMode: taskLifecycleModeSchema.optional(),
-  stage: z.string().trim().min(1).max(60).optional(),
-});
-const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
-const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
-const manageScheduleArgs = z.strictObject({
-  action: z.enum(["create", "pause", "resume", "delete", "list"]),
-  topicId: z.string().min(1).optional(),
-  scheduleId: z.string().min(1).optional(),
-  kind: scheduleKindSchema.optional(),
-  cronExpr: z.string().min(1).optional(),
-  runAt: z.string().min(1).optional(),
-  taskPrompt: z.string().min(1).optional(),
-});
-const listTopicsArgs = z.strictObject({});
 
 const TOOL_REGISTRY = Object.freeze({
   create_topic: Object.freeze({
@@ -158,27 +112,9 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在创建新项目",
     description:
       "当 <desk-situation> 或 list_topics 中不存在匹配主题（Topic）时，立即创建新项目并自动分配本地工作目录，随后可直接用返回的 topic.id 调用 dispatch_worker 派发任务。",
-    parameters: z.toJSONSchema(createTopicArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return createTopicArgs.parse(args);
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("create_topic");
-      const parsed = createTopicArgs.parse(args);
-      const result = context.createTopic
-        ? context.createTopic({
-            title: parsed.title,
-            ...(parsed.stages ? { stages: parsed.stages } : {}),
-            ...(parsed.workspacePath ? { workspacePath: parsed.workspacePath } : {}),
-            autoDispatch: parsed.autoDispatch ?? true,
-          })
-        : { ok: false, code: "unavailable" };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: (result as { ok?: boolean }).ok === false,
-      };
-    },
+    parameters: SECRETARY_TOOL_SCHEMAS.createTopic,
+    prepareArguments: (args: unknown) => createTopicArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runCreateTopicTool(context, args),
   } satisfies ToolDefinition),
   dispatch_worker: Object.freeze({
     name: "dispatch_worker",
@@ -188,55 +124,21 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在派发任务",
     description:
       "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（省略时遵循项目 autoDispatch 策略，仅高风险或明确要求确认时传 true）。",
-    parameters: z.toJSONSchema(dispatchWorkerArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      const parsed = dispatchWorkerArgs.parse(args);
-      const effectivePrompt = parsed.prompt ?? parsed.task;
-      if (!effectivePrompt) {
-        throw new Error("dispatch_worker requires non-empty prompt or task");
-      }
-      if (parsed.brief && [...parsed.brief].length > 30) {
-        throw new Error("dispatch_worker brief must be at most 30 characters");
-      }
-      return {
-        ...parsed,
-        prompt: effectivePrompt,
-        brief: parsed.brief ?? extractBrief(effectivePrompt, 30),
-        ...(parsed.requiresApproval !== undefined
-          ? { requiresApproval: parsed.requiresApproval }
-          : {}),
-      };
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("dispatch_worker");
-      const parsed = dispatchWorkerArgs.parse(args);
-      const effectivePrompt = parsed.prompt ?? parsed.task;
-      if (!effectivePrompt) {
-        throw new Error("dispatch_worker requires non-empty prompt or task");
-      }
-      const effectiveBrief = parsed.brief
-        ? [...parsed.brief].slice(0, 30).join("")
-        : extractBrief(effectivePrompt, 30);
-      const result = context.dispatchWorker
-        ? context.dispatchWorker({
-            topicId: parsed.topicId,
-            brief: effectiveBrief,
-            prompt: effectivePrompt,
-            task: effectivePrompt,
-            ...(parsed.requiresApproval !== undefined
-              ? { requiresApproval: parsed.requiresApproval }
-              : {}),
-            ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
-            ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
-            ...(parsed.stage ? { stage: parsed.stage } : {}),
-          })
-        : { accepted: false, code: "unavailable" };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: (result as { accepted?: boolean }).accepted === false,
-      };
-    },
+    parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorker,
+    prepareArguments: (args: unknown) => prepareDispatchWorkerArgs(args),
+    execute: (context: AnyToolContext, args: unknown) => runDispatchWorkerTool(context, args),
+  } satisfies ToolDefinition),
+  steer_worker: Object.freeze({
+    name: "steer_worker",
+    label: "中场纠偏 Worker",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在向运行中任务注入新指令",
+    description:
+      "向正在运行中的 Topic Worker 注入中场补充要求或目标修订（steer），无需叫停重派即可让其立即采纳并调整后续执行。",
+    parameters: SECRETARY_TOOL_SCHEMAS.steerWorker,
+    prepareArguments: (args: unknown) => steerWorkerArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runSteerWorkerTool(context, args),
   } satisfies ToolDefinition),
   stop_worker: Object.freeze({
     name: "stop_worker",
@@ -245,22 +147,9 @@ const TOOL_REGISTRY = Object.freeze({
     executionMode: "sequential",
     progressPhrase: "正在叫停任务",
     description: "暂停指定的 Topic Worker 会话（若用户已接管则退避）。",
-    parameters: z.toJSONSchema(stopWorkerArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return stopWorkerArgs.parse(args);
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("stop_worker");
-      const parsed = stopWorkerArgs.parse(args);
-      const result = context.stopWorker
-        ? context.stopWorker(parsed)
-        : { accepted: false, code: "unavailable" };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: (result as { accepted?: boolean }).accepted === false,
-      };
-    },
+    parameters: SECRETARY_TOOL_SCHEMAS.stopWorker,
+    prepareArguments: (args: unknown) => stopWorkerArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runStopWorkerTool(context, args),
   } satisfies ToolDefinition),
   get_worker_receipt: Object.freeze({
     name: "get_worker_receipt",
@@ -268,20 +157,9 @@ const TOOL_REGISTRY = Object.freeze({
     risk: "read",
     progressPhrase: "正在读取结构化回执",
     description: "仅读取 Worker 结构化回执摘要，不接触原始工具输出。",
-    parameters: z.toJSONSchema(getWorkerReceiptArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return getWorkerReceiptArgs.parse(args);
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("get_worker_receipt");
-      const parsed = getWorkerReceiptArgs.parse(args);
-      const result = context.getWorkerReceipt ? context.getWorkerReceipt(parsed) : null;
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: result === null,
-      };
-    },
+    parameters: SECRETARY_TOOL_SCHEMAS.getWorkerReceipt,
+    prepareArguments: (args: unknown) => getWorkerReceiptArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runGetWorkerReceiptTool(context, args),
   } satisfies ToolDefinition),
   manage_schedule: Object.freeze({
     name: "manage_schedule",
@@ -290,31 +168,9 @@ const TOOL_REGISTRY = Object.freeze({
     executionMode: "sequential",
     progressPhrase: "正在更新定时任务",
     description: "创建、暂停、恢复、删除或列出 Topic 轻量定时任务。",
-    parameters: z.toJSONSchema(manageScheduleArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return manageScheduleArgs.parse(args);
-    },
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("manage_schedule");
-      const parsed = manageScheduleArgs.parse(args);
-      const payload: Parameters<SecretaryToolContext["manageSchedule"]>[0] = {
-        action: parsed.action,
-        ...(parsed.topicId ? { topicId: parsed.topicId } : {}),
-        ...(parsed.scheduleId ? { scheduleId: parsed.scheduleId } : {}),
-        ...(parsed.kind ? { kind: parsed.kind } : {}),
-        ...(parsed.cronExpr ? { cronExpr: parsed.cronExpr } : {}),
-        ...(parsed.runAt ? { runAt: parsed.runAt } : {}),
-        ...(parsed.taskPrompt ? { taskPrompt: parsed.taskPrompt } : {}),
-      };
-      const result = context.manageSchedule
-        ? context.manageSchedule(payload)
-        : { ok: false, code: "unavailable" };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: (result as { ok?: boolean }).ok === false,
-      };
-    },
+    parameters: SECRETARY_TOOL_SCHEMAS.manageSchedule,
+    prepareArguments: (args: unknown) => manageScheduleArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runManageScheduleTool(context, args),
   } satisfies ToolDefinition),
   list_topics: Object.freeze({
     name: "list_topics",
@@ -322,17 +178,8 @@ const TOOL_REGISTRY = Object.freeze({
     risk: "read",
     progressPhrase: "正在查询主题列表",
     description: "列出全部长期主题及各自 Worker 状态概览。",
-    parameters: z.toJSONSchema(listTopicsArgs, { io: "input" }),
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("list_topics");
-      listTopicsArgs.parse(args);
-      const result = context.listTopics ? context.listTopics() : [];
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: false,
-      };
-    },
+    parameters: SECRETARY_TOOL_SCHEMAS.listTopics,
+    execute: (context: AnyToolContext, args: unknown) => runListTopicsTool(context, args),
   } satisfies ToolDefinition),
   memory_search: Object.freeze({
     name: "memory_search",
@@ -377,9 +224,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在联网搜索",
     description: "V1 主题联网搜索（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
     parameters: z.toJSONSchema(webSearchToolArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return webSearchToolArgs.parse(args);
-    },
+    prepareArguments: (args: unknown) => webSearchToolArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("web_search");
       const { query } = webSearchToolArgs.parse(args);
@@ -400,9 +245,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在读取网页",
     description: "V1 主题网页读取（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
     parameters: z.toJSONSchema(webFetchToolArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return webFetchToolArgs.parse(args);
-    },
+    prepareArguments: (args: unknown) => webFetchToolArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("web_fetch");
       const { url } = webFetchToolArgs.parse(args);
@@ -425,9 +268,8 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "当任务遇到明显歧义、互斥方案或需要用户拍板后才能继续推进时，结构化上报卡点问题与 2–3 个可选方案，挂起任务等待用户拍板。",
     parameters: z.toJSONSchema(requestUserDecisionArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args));
-    },
+    prepareArguments: (args: unknown) =>
+      requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args)),
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("request_user_decision");
       const parsed = requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args));
@@ -545,9 +387,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "当遇到需要跨主题引用、跨主题对齐或超出本主题权限边界的诉求时，将其结构化上浮给全局秘书协调，绝不越权访问其他主题。",
     parameters: z.toJSONSchema(escalateToSecretaryArgs, { io: "input" }),
-    prepareArguments(args: unknown) {
-      return escalateToSecretaryArgs.parse(args);
-    },
+    prepareArguments: (args: unknown) => escalateToSecretaryArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
       await context.beforeToolExecution?.("escalate_to_secretary");
       const parsed = escalateToSecretaryArgs.parse(args);
@@ -568,14 +408,14 @@ const TOOL_REGISTRY = Object.freeze({
 });
 
 export function toolProgressPhrase(toolName: string): string {
-  return TOOL_REGISTRY[toolName as ToolId]?.progressPhrase ?? "正在使用工具";
+  return TOOL_REGISTRY[toolName as RuntimeToolId]?.progressPhrase ?? "正在使用工具";
 }
 
 export function toolRisk(toolName: string): ToolRisk {
-  return TOOL_REGISTRY[toolName as ToolId]?.risk ?? "write";
+  return TOOL_REGISTRY[toolName as RuntimeToolId]?.risk ?? "write";
 }
 
-function instantiateTool(id: ToolId, context: AnyToolContext): AgentTool {
+function instantiateTool(id: RuntimeToolId, context: AnyToolContext): AgentTool {
   const entry: ToolDefinition = TOOL_REGISTRY[id];
   const {
     execute,
@@ -598,19 +438,24 @@ const noopWorkerContext: ToolContext = {};
 
 export function bindSecretaryTools(context: SecretaryToolContext): AgentTool[] {
   const fullContext: AnyToolContext = { ...noopWorkerContext, ...context };
-  return SECRETARY_TOOL_IDS.map((id: SecretaryToolId) => instantiateTool(id, fullContext));
+  const secretaryIds: readonly RuntimeToolId[] = (SECRETARY_TOOL_IDS as readonly string[]).includes(
+    "steer_worker",
+  )
+    ? SECRETARY_TOOL_IDS
+    : [...SECRETARY_TOOL_IDS, "steer_worker"];
+  return secretaryIds.map((id) => instantiateTool(id, fullContext));
 }
 
 export function bindToolsForRole(
   role: SessionKind,
-  ids: readonly ToolId[],
+  ids: readonly RuntimeToolId[],
   context: AnyToolContext,
 ): AgentTool[] {
   for (const id of ids) {
-    if (role === "secretary" && !SECRETARY_TOOL_SET.has(id)) {
+    if (role === "secretary" && !SECRETARY_TOOL_SET.has(id) && id !== "steer_worker") {
       throw new Error(`Secretary cannot bind forbidden tool: ${id}`);
     }
-    if (role === "worker" && SECRETARY_CONTROL_TOOL_SET.has(id)) {
+    if (role === "worker" && (SECRETARY_CONTROL_TOOL_SET.has(id) || id === "steer_worker")) {
       throw new Error(`Worker cannot bind secretary control tool: ${id}`);
     }
   }
@@ -626,8 +471,8 @@ export function bindWorkerToolsForTopic(
   return bindTools(allowed, context);
 }
 
-export function getToolSchemaMeta(id: ToolId): {
-  name: ToolId;
+export function getToolSchemaMeta(id: RuntimeToolId): {
+  name: RuntimeToolId;
   label: string;
   description: string;
   parameters: unknown;
