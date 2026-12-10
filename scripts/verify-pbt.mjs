@@ -6,7 +6,9 @@ const pbtDir = new URL("./verify/pbt/", import.meta.url);
 
 try {
   const startedAt = performance.now();
-  const { values } = parseArgs({ options: { case: { type: "string" } } });
+  const rawArgs = process.argv.slice(2);
+  const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+  const { values } = parseArgs({ args, options: { case: { type: "string" } } });
   const entries = await readdir(pbtDir, { withFileTypes: true });
   const suites = entries
     .filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))

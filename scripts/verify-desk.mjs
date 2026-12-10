@@ -5,7 +5,9 @@ import { parseArgs } from "node:util";
 const casesDir = new URL("./verify/cases/", import.meta.url);
 
 try {
-  const { values } = parseArgs({ options: { case: { type: "string" } } });
+  const rawArgs = process.argv.slice(2);
+  const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+  const { values } = parseArgs({ args, options: { case: { type: "string" } } });
   const entries = await readdir(casesDir, { withFileTypes: true });
   const cases = entries
     .filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))

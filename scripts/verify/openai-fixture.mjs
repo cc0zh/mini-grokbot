@@ -1,10 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 export const FIXTURE_MODEL = "local-test-model";
 export const FIXTURE_API_KEY = "local-loopback-key";
+
+function sha256Hex(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
 
 function decodePromptEntities(text) {
   return text
@@ -14,17 +19,26 @@ function decodePromptEntities(text) {
     .replaceAll("&amp;", "&");
 }
 
+function rawMessageText(msg) {
+  if (!msg) return "";
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .map((part) => (part && typeof part.text === "string" ? part.text : ""))
+      .join("");
+  }
+  return String(msg.content ?? "");
+}
+
+function messageText(msg) {
+  return decodePromptEntities(rawMessageText(msg));
+}
+
 export function extractLastUserText(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
   if (!lastUser) return "";
-  const raw = Array.isArray(lastUser.content)
-    ? lastUser.content
-        .map((part) => (part && typeof part.text === "string" ? part.text : ""))
-        .join("")
-    : typeof lastUser.content === "string"
-      ? lastUser.content
-      : String(lastUser.content ?? "");
+  const raw = rawMessageText(lastUser);
   const historyIdx = raw.lastIndexOf("</history>");
   const tail = historyIdx >= 0 ? raw.slice(historyIdx + "</history>".length) : raw;
   return decodePromptEntities(tail.trim());
@@ -34,13 +48,7 @@ export function extractTopicWorkerId(body, topicId) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
   if (!lastUser) return undefined;
-  const raw = Array.isArray(lastUser.content)
-    ? lastUser.content
-        .map((part) => (part && typeof part.text === "string" ? part.text : ""))
-        .join("")
-    : typeof lastUser.content === "string"
-      ? lastUser.content
-      : String(lastUser.content ?? "");
+  const raw = rawMessageText(lastUser);
   const topicStart = raw.indexOf(`<topic id="${topicId}"`);
   if (topicStart < 0) return undefined;
   const topicEnd = raw.indexOf("</topic>", topicStart);
@@ -56,6 +64,115 @@ export function isSecretaryRequest(body) {
       .filter(Boolean),
   );
   return toolNames.has("dispatch_worker") || toolNames.has("list_topics");
+}
+
+function hasToolResult(messages) {
+  return (Array.isArray(messages) ? messages : []).some(
+    (msg) =>
+      msg?.role === "tool" ||
+      (Array.isArray(msg?.content) && msg.content.some((part) => part?.type === "tool_result")),
+  );
+}
+
+function parseDirectiveCalls(text, directive) {
+  const out = [];
+  const prefix = `[[${directive}:`;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf(prefix, cursor);
+    if (start < 0) break;
+    let pos = start + prefix.length;
+    const nameMatch = /^([\w-]+)/.exec(text.slice(pos));
+    if (!nameMatch) {
+      cursor = pos;
+      continue;
+    }
+    const name = nameMatch[1];
+    pos += name.length;
+    while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+
+    let args = {};
+    if (text[pos] === "{") {
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      const jsonStart = pos;
+      for (; pos < text.length; pos += 1) {
+        const ch = text[pos];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === "{") {
+          depth += 1;
+        } else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            pos += 1;
+            break;
+          }
+        }
+      }
+      const rawJson = text.slice(jsonStart, pos);
+      try {
+        args = JSON.parse(rawJson);
+      } catch {
+        args = {};
+      }
+      while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+    }
+
+    if (text.slice(pos, pos + 2) === "]]") {
+      out.push({ name, arguments: args });
+      cursor = pos + 2;
+    } else {
+      cursor = start + prefix.length;
+    }
+  }
+  return out;
+}
+
+function parseToolDirectives(messages) {
+  const allText = (Array.isArray(messages) ? messages : []).map(messageText).join("\n");
+  return parseDirectiveCalls(allText, "tool");
+}
+
+function parseLastUserCalls(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const last = list.at(-1);
+  if (last?.role !== "user") return [];
+  return parseDirectiveCalls(messageText(last), "call");
+}
+
+function parseSlowMs(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const lastUser = [...list].reverse().find((m) => m?.role === "user");
+  const lastMatch = lastUser ? /\[\[slow:(\d+)\]\]/.exec(messageText(lastUser)) : null;
+  if (lastMatch) return Number(lastMatch[1]);
+  const allMatch = /\[\[slow:(\d+)\]\]/.exec(list.map(messageText).join("\n"));
+  return allMatch ? Number(allMatch[1]) : 0;
+}
+
+function parseReplyOverride(messages) {
+  const last = (Array.isArray(messages) ? messages : []).at(-1);
+  if (!last) return null;
+  const match = /\[\[reply:([\s\S]*?)\]\]/u.exec(messageText(last));
+  return match ? match[1] : null;
+}
+
+function parseFinalOverride(messages) {
+  if (!hasToolResult(messages)) return null;
+  const allText = (Array.isArray(messages) ? messages : []).map(messageText).join("\n");
+  const match = /\[\[final:([\s\S]*?)\]\]/u.exec(allText);
+  return match ? match[1] : null;
 }
 
 function makeChunk(model, delta, finishReason = null) {
@@ -127,26 +244,95 @@ export function sseHang(req, res, ms = 60_000) {
   req.on("close", () => clearTimeout(timer));
 }
 
-export async function startOpenAiFixture(onChatCompletion) {
+export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE_MODEL }) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const turnCalls = parseLastUserCalls(messages);
+  const calls =
+    turnCalls.length > 0 ? turnCalls : hasToolResult(messages) ? [] : parseToolDirectives(messages);
+  if (calls.length > 0) {
+    await sseToolCalls(res, calls, { model });
+    return;
+  }
+  const slowMs = parseSlowMs(messages);
+  const reply = parseReplyOverride(messages) ?? parseFinalOverride(messages) ?? "fixture-ok";
+  if (slowMs > 0) {
+    const parts = Math.max(2, Math.min(reply.length, Math.round(slowMs / 100)));
+    const chunkSize = Math.max(1, Math.ceil(reply.length / parts));
+    const actualParts = Math.max(1, Math.ceil(reply.length / chunkSize));
+    const perChunkDelay = Math.max(10, Math.round(slowMs / actualParts));
+    await sseText(res, reply, { delayMs: perChunkDelay, chunkSize, model });
+    return;
+  }
+  await sseText(res, reply, { model });
+}
+
+export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 0 } = {}) {
   let requestCount = 0;
+  const requests = [];
+  const failNext = { count: 0, status: 503 };
+  const handler = onChatCompletion ?? handleDirectiveChatCompletion;
+
   const server = createServer(async (req, res) => {
     try {
-      if (req.method === "GET" && req.url === "/v1/models") {
+      const reqUrl = req.url ?? "";
+      if (req.method === "GET" && reqUrl.startsWith("/__requests")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ count: requests.length, requests }));
+        return;
+      }
+      if ((req.method === "GET" || req.method === "POST") && reqUrl.startsWith("/__reset")) {
+        requests.length = 0;
+        requestCount = 0;
+        failNext.count = 0;
+        failNext.status = 503;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === "GET" && reqUrl.startsWith("/__fail")) {
+        const params = new URL(reqUrl, "http://127.0.0.1").searchParams;
+        failNext.count = Math.max(0, Number(params.get("count") ?? 1));
+        failNext.status = Number(params.get("status") ?? 503);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(failNext));
+        return;
+      }
+      if (req.method === "GET" && reqUrl === "/v1/models") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ data: [{ id: FIXTURE_MODEL, context_window: 128_000 }] }));
         return;
       }
-      if (req.method === "GET" && req.url?.startsWith("/search")) {
+      if (req.method === "GET" && reqUrl.startsWith("/search")) {
         res.writeHead(200, { "Content-Type": "text/html" });
         res.end(
           '<html><body><a class="result__a" href="https://desk.local.invalid/research/loopback-brief">Loopback Research Reference</a></body></html>',
         );
         return;
       }
-      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      if (req.method === "POST" && reqUrl === "/v1/chat/completions") {
         const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
         requestCount += 1;
-        await onChatCompletion({
+        const messages = Array.isArray(body?.messages) ? body.messages : [];
+        const systemMsg = messages.find((m) => m?.role === "system");
+        const toolNames = (Array.isArray(body?.tools) ? body.tools : [])
+          .map((t) => (t?.type === "function" ? t.function?.name : t?.name))
+          .filter(Boolean);
+        requests.push({
+          at: Date.now(),
+          index: requestCount,
+          model: body?.model,
+          messageCount: messages.length,
+          systemSha256: systemMsg ? sha256Hex(JSON.stringify(systemMsg)) : undefined,
+          messageSha256: messages.map((m) => sha256Hex(JSON.stringify(m))),
+          toolNames,
+          body,
+        });
+        if (failNext.count > 0) {
+          failNext.count -= 1;
+          sseError(res, failNext.status, `simulated upstream failure (${failNext.status})`);
+          return;
+        }
+        await handler({
           req,
           res,
           body,
@@ -169,7 +355,7 @@ export async function startOpenAiFixture(onChatCompletion) {
       }
     }
   });
-  server.listen(0, "127.0.0.1");
+  server.listen(listenPort, "127.0.0.1");
   await once(server, "listening");
   const port = server.address().port;
   const origin = `http://127.0.0.1:${port}`;
@@ -187,9 +373,22 @@ export async function startOpenAiFixture(onChatCompletion) {
       WEB_SEARCH_ENDPOINT: `${origin}/search`,
     },
     getRequestCount: () => requestCount,
+    getRequests: () => requests,
+    reset: () => {
+      requests.length = 0;
+      requestCount = 0;
+      failNext.count = 0;
+      failNext.status = 503;
+    },
     close: async () => {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     },
   };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const cliPort = Number(process.env.FIXTURE_PORT ?? 8899);
+  const fixture = await startOpenAiFixture(undefined, { port: cliPort });
+  console.log(`[openai-fixture] listening on ${fixture.origin} (baseUrl: ${fixture.baseUrl})`);
 }
