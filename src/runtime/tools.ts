@@ -38,8 +38,6 @@ import {
   RECEIPT_TOOL_SCHEMAS,
   type ReceiptToolRuntimeContext,
   runAskTool,
-  runExploreFoldTool,
-  runExploreMarkTool,
   runInspectReceiptTool,
   runReplyWorkerAskTool,
   runSessionActivityTool,
@@ -343,28 +341,6 @@ const TOOL_REGISTRY = Object.freeze({
     prepareArguments: RECEIPT_TOOL_PARSERS.inspectReceipt,
     execute: (context: AnyToolContext, args: unknown) => runInspectReceiptTool(context, args),
   } satisfies ToolDefinition),
-  explore_mark: Object.freeze({
-    name: "explore_mark",
-    label: "标记探索起点",
-    risk: "read",
-    executionMode: "sequential",
-    progressPhrase: "正在标记探索起点",
-    description: "在 fold 策略下标记阶段性探索起点，供后续 explore_fold 折叠中间过程。",
-    parameters: RECEIPT_TOOL_SCHEMAS.exploreMark,
-    prepareArguments: RECEIPT_TOOL_PARSERS.exploreMark,
-    execute: (context: AnyToolContext, args: unknown) => runExploreMarkTool(context, args),
-  } satisfies ToolDefinition),
-  explore_fold: Object.freeze({
-    name: "explore_fold",
-    label: "折叠探索过程",
-    risk: "read",
-    executionMode: "sequential",
-    progressPhrase: "正在折叠探索过程",
-    description: "在 fold 策略下折叠最近一次 explore_mark 之后的中间工具输出，仅保留精炼结论。",
-    parameters: RECEIPT_TOOL_SCHEMAS.exploreFold,
-    prepareArguments: RECEIPT_TOOL_PARSERS.exploreFold,
-    execute: (context: AnyToolContext, args: unknown) => runExploreFoldTool(context, args),
-  } satisfies ToolDefinition),
   ask: Object.freeze({
     name: "ask",
     label: "发起提问或求助",
@@ -482,11 +458,10 @@ export function bindWorkerToolsForTopic(
   topicId: string,
   registry: TopicCapabilityRegistry,
   context: ToolContext,
-  contextPolicy?: "drop" | "fold" | "receipt",
 ): AgentTool[] {
-  const allowed = [...registry.resolveAllowedWorkerTools(topicId)]
-    .filter((id) => contextPolicy === "fold" || (id !== "explore_mark" && id !== "explore_fold"))
-    .sort((a, b) => a.localeCompare(b));
+  const allowed = [...registry.resolveAllowedWorkerTools(topicId)].sort((a, b) =>
+    a.localeCompare(b),
+  );
   return bindTools(allowed, context);
 }
 

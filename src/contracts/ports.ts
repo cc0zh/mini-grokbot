@@ -12,7 +12,6 @@ import type {
 import type { DeskBlockedToolAttempt } from "./http-types.js";
 import type { MemoryItem, MemorySummaryItem } from "./memory-schemas.js";
 import type {
-  ContextPolicy,
   InspectReceiptInput,
   ReplyWorkerAskInput,
   StaleReadNotice,
@@ -277,7 +276,6 @@ export type TurnToolBindingSpec =
   | {
       plane: "data";
       topic: Topic;
-      contextPolicy?: ContextPolicy;
       handlers: DataPlaneToolHandlers;
     };
 
@@ -299,7 +297,6 @@ export type TurnPromptContextSpec =
       memoryIndex: readonly MemorySummaryItem[];
       recentCheckpoints: readonly RawCheckpointRelay[];
       staleReads?: readonly StaleReadNotice[];
-      contextPolicy?: ContextPolicy;
       inputText: string;
     };
 
@@ -321,7 +318,6 @@ export interface AgentTurnExecutionRequest {
   runId: string;
   threadId: string;
   trustLevel: "human" | "delegated";
-  contextPolicy?: ContextPolicy;
   history: readonly Message[];
   replayReceipts?: readonly ToolReceiptReplayRow[];
   handoffSummary: string | null;

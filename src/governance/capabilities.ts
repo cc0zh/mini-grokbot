@@ -98,13 +98,7 @@ export function createTopicCapabilityRegistry(
           if (!tools.includes(tool)) tools.push(tool);
         }
       }
-      for (const controlTool of [
-        "inspect_receipt",
-        "explore_mark",
-        "explore_fold",
-        "update_task_progress",
-        "ask",
-      ] as const) {
+      for (const controlTool of ["inspect_receipt", "update_task_progress", "ask"] as const) {
         if (!tools.includes(controlTool)) tools.push(controlTool);
       }
       return tools;

@@ -399,7 +399,6 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         runId: turn.runId,
         threadId: turn.threadId,
         trustLevel: turn.ownerKind === "human" ? "human" : "delegated",
-        contextPolicy: prepared.contextPolicy,
         history: prepared.history,
         replayReceipts: prepared.replayReceipts,
         handoffSummary: prepared.handoffSummary,

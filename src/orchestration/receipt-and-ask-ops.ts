@@ -1,17 +1,15 @@
 import { randomUUID } from "node:crypto";
-import {
-  type ContextPolicy,
-  contextPolicySchema,
-  type EpochFenceToken,
-  type InspectReceiptInput,
-  type ReplyWorkerAskInput,
-  type SessionKind,
-  type SessionReadMessageItem,
-  type SessionReadResult,
-  type ToolExecutionCapture,
-  type Topic,
-  type WorkerAskInput,
-  type WorkerSession,
+import type {
+  EpochFenceToken,
+  InspectReceiptInput,
+  ReplyWorkerAskInput,
+  SessionKind,
+  SessionReadMessageItem,
+  SessionReadResult,
+  ToolExecutionCapture,
+  Topic,
+  WorkerAskInput,
+  WorkerSession,
 } from "../contracts/index.js";
 import {
   type AskRelayState,
@@ -28,18 +26,6 @@ import type { PreparedRoleTurn, TranslatedRoleTurn } from "./role-specs.js";
 
 const SESSION_READ_LIST_CHAR_LIMIT = 600;
 const SESSION_READ_PAGE_CHAR_LIMIT = 2400;
-
-export function resolveEffectiveContextPolicy(
-  ctx: DeskRuntimeContext,
-  threadId: string,
-  defaultPolicy: ContextPolicy,
-): ContextPolicy {
-  const perThread = ctx.store.getThreadContextPolicy(threadId);
-  if (perThread) return perThread;
-  const fromEnv = contextPolicySchema.safeParse(ctx.env.DESK_CONTEXT_POLICY);
-  if (fromEnv.success) return fromEnv.data;
-  return defaultPolicy;
-}
 
 export function inspectReceiptForActor(
   ctx: DeskRuntimeContext,

@@ -184,8 +184,6 @@ export const workerToolIdSchema = z.enum([
   "find_project_files",
   "run_project_script",
   "inspect_receipt",
-  "explore_mark",
-  "explore_fold",
   "update_task_progress",
   "ask",
 ]);

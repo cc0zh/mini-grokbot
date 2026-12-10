@@ -42,8 +42,6 @@
     "create_topic (control)",
     "dispatch_worker (control)",
     "edit_project_file (write)",
-    "explore_fold (read)",
-    "explore_mark (read)",
     "find_project_files (read)",
     "get_worker_receipt (read)",
     "grep_project_files (read)",
@@ -118,11 +116,6 @@
       "manual",
       "rewind_backup",
       "rewind"
-    ],
-    "contextPolicySchema": [
-      "drop",
-      "fold",
-      "receipt"
     ],
     "contextSegmentIdSchema": [
       "messages",
@@ -308,8 +301,6 @@
       "find_project_files",
       "run_project_script",
       "inspect_receipt",
-      "explore_mark",
-      "explore_fold",
       "update_task_progress",
       "ask"
     ]

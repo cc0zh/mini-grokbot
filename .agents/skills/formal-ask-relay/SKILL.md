@@ -23,7 +23,7 @@ description: >
 ## 运行与结果解读
 
 - 日常快速档：`pnpm test:formal`（`ask-relay-fast`，约 1,330 状态，< 50ms）
-- 完整穷举档：`pnpm test:formal -- --full`（或 `FORMAL_FULL=1 node scripts/verify/formal/ask-relay.formal.test.ts`，`ask-relay-full` 4,631 状态 + `ask-relay-stale-storm` 1,556 状态，< 200ms）
+- 完整穷举档：`pnpm test:formal -- --full`（或 `FORMAL_FULL=1 node scripts/verify/formal/ask-relay.formal.ts`，`ask-relay-full` 4,631 状态 + `ask-relay-stale-storm` 1,556 状态，< 200ms）
 - 步骤读法与排错原则：BFS 违规时输出最短复现步骤序列。先对照源码确认模型事件顺序是否真实；模型错修模型，业务错先补确定性单测复现再修业务代码；严禁放宽断言或调小核心配额与状态数下限。
 
 ## 覆盖与源码同步

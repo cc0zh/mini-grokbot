@@ -1,6 +1,5 @@
 import {
   type AgentTurnExecutionResult,
-  type ContextPolicy,
   type ControlPlaneToolHandlers,
   type DataPlaneToolHandlers,
   type DeskQueuedUpdate,
@@ -47,7 +46,6 @@ import {
   handleReplyWorkerAskOp,
   handleWorkerAskOp,
   inspectReceiptForActor,
-  resolveEffectiveContextPolicy,
   sessionActivityOp,
   sessionReadOp,
   sessionStatsOp,
@@ -123,7 +121,6 @@ export interface PreparedRoleTurn {
   readonly topicTitle: string | null;
   readonly workerName: string | null;
   readonly parentThreadId: string | null;
-  readonly contextPolicy: ContextPolicy;
   readonly history: readonly Message[];
   readonly replayReceipts: readonly ToolReceiptReplayRow[];
   readonly handoffSummary: string | null;
@@ -470,7 +467,6 @@ function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): Ro
         topicTitle: loaded.topicTitle,
         workerName: null,
         parentThreadId: null,
-        contextPolicy: capabilities.defaultContextPolicy,
         history: loaded.history,
         replayReceipts: [],
         handoffSummary: loaded.handoffSummary,
@@ -613,26 +609,14 @@ function createDataPlaneRoleSpec(): RoleSpec {
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
         const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
         const recalled = recallMemoryForPrompt(ctx, topic.id);
-        const contextPolicy = resolveEffectiveContextPolicy(
-          ctx,
-          worker.id,
-          capabilities.defaultContextPolicy,
-        );
-        const replayReceipts =
-          contextPolicy === "receipt" || contextPolicy === "fold"
-            ? ctx.store.receipts.listReplayReceipts(worker.id)
-            : [];
-        const staleReads =
-          contextPolicy === "receipt"
-            ? ctx.store.receipts.detectStaleReads(worker.id, topic.workspacePath)
-            : [];
+        const replayReceipts = ctx.store.receipts.listReplayReceipts(worker.id);
+        const staleReads = ctx.store.receipts.detectStaleReads(worker.id, topic.workspacePath);
         ctx.store.tasks.touchHeartbeat(worker.id);
         ctx.store.touchRunHeartbeat(worker.id, turn.runId);
         return {
           worker,
           topic,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
-          contextPolicy,
           history,
           replayReceipts,
           staleReads,
@@ -654,7 +638,6 @@ function createDataPlaneRoleSpec(): RoleSpec {
         topicTitle: loaded.topic.title,
         workerName: loaded.worker.name,
         parentThreadId: loaded.parentThreadId,
-        contextPolicy: loaded.contextPolicy,
         history: loaded.history,
         replayReceipts: loaded.replayReceipts,
         handoffSummary: loaded.handoffSummary,
@@ -667,13 +650,11 @@ function createDataPlaneRoleSpec(): RoleSpec {
           memoryIndex: loaded.memoryIndex,
           recentCheckpoints: loaded.recentCheckpoints,
           staleReads: loaded.staleReads,
-          contextPolicy: loaded.contextPolicy,
           inputText: turn.inputText,
         },
         toolSpec: {
           plane: "data",
           topic: loaded.topic,
-          contextPolicy: loaded.contextPolicy,
           handlers: buildDataPlaneToolHandlers(
             ctx,
             turn,
@@ -689,7 +670,6 @@ function createDataPlaneRoleSpec(): RoleSpec {
           ctx.store.receipts.recordTurnExecutions({
             threadId: loaded.worker.id,
             runId: turn.runId,
-            policy: loaded.contextPolicy,
             workspacePath: loaded.topic.workspacePath,
             executions,
           });

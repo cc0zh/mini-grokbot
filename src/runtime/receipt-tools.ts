@@ -13,14 +13,6 @@ const inspectReceiptArgs = z.strictObject({
   grep: z.string().min(1).max(200).optional(),
 });
 
-const exploreMarkArgs = z.strictObject({
-  goal: z.string().trim().min(1).max(300),
-});
-
-const exploreFoldArgs = z.strictObject({
-  report: z.string().trim().min(1).max(4000),
-});
-
 const askArgs = z.strictObject({
   question: z.string().trim().min(1).max(1200),
   options: z.array(z.string().trim().min(1).max(160)).max(6).optional(),
@@ -54,8 +46,6 @@ const replyWorkerAskArgs = z.strictObject({
 
 export const RECEIPT_TOOL_SCHEMAS = {
   inspectReceipt: z.toJSONSchema(inspectReceiptArgs, { io: "input" }),
-  exploreMark: z.toJSONSchema(exploreMarkArgs, { io: "input" }),
-  exploreFold: z.toJSONSchema(exploreFoldArgs, { io: "input" }),
   ask: z.toJSONSchema(askArgs, { io: "input" }),
   sessionStats: z.toJSONSchema(sessionStatsArgs, { io: "input" }),
   sessionActivity: z.toJSONSchema(sessionActivityArgs, { io: "input" }),
@@ -65,8 +55,6 @@ export const RECEIPT_TOOL_SCHEMAS = {
 
 export const RECEIPT_TOOL_PARSERS = {
   inspectReceipt: (args: unknown) => inspectReceiptArgs.parse(args),
-  exploreMark: (args: unknown) => exploreMarkArgs.parse(args),
-  exploreFold: (args: unknown) => exploreFoldArgs.parse(args),
   ask: (args: unknown) => askArgs.parse(args),
   sessionStats: (args: unknown) => sessionStatsArgs.parse(args),
   sessionActivity: (args: unknown) => sessionActivityArgs.parse(args),
@@ -111,28 +99,6 @@ export async function runInspectReceiptTool(ctx: ReceiptToolRuntimeContext, args
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
     isError: (result as { ok?: boolean }).ok === false,
-  };
-}
-
-export async function runExploreMarkTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
-  await ctx.beforeToolExecution?.("explore_mark");
-  const p = exploreMarkArgs.parse(args);
-  const result = { ok: true, marked: true, goal: p.goal };
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(result) }],
-    details: result,
-    isError: false,
-  };
-}
-
-export async function runExploreFoldTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
-  await ctx.beforeToolExecution?.("explore_fold");
-  const p = exploreFoldArgs.parse(args);
-  const result = { ok: true, folded: true, report: p.report };
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(result) }],
-    details: result,
-    isError: false,
   };
 }
 

@@ -287,12 +287,7 @@ function bindGatedTurnTools(params: {
       return res;
     },
   };
-  const bound = bindWorkerToolsForTopic(
-    toolSpec.topic.id,
-    capabilityRegistry,
-    dataContext,
-    toolSpec.contextPolicy ?? request.contextPolicy,
-  );
+  const bound = bindWorkerToolsForTopic(toolSpec.topic.id, capabilityRegistry, dataContext);
   return { tools: wrapToolsWithGate(bound, gate, toolRisk), gate };
 }
 
@@ -333,7 +328,6 @@ function assembleEnvelopeForSpec(params: {
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const assembled = buildWorkerUserPrompt({
     history: request.history,
-    ...(request.contextPolicy ? { contextPolicy: request.contextPolicy } : {}),
     ...(request.replayReceipts ? { replayReceipts: request.replayReceipts } : {}),
     ...(promptSpec.staleReads && promptSpec.staleReads.length > 0
       ? { staleReads: promptSpec.staleReads }

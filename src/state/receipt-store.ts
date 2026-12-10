@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type {
-  ContextPolicy,
   InspectReceiptInput,
   InspectReceiptResult,
   SessionActivityItem,
@@ -173,32 +172,6 @@ function mapReceiptRow(row: Record<string, unknown>): ToolReceiptReplayRow {
   };
 }
 
-function applyFoldWindowsInTx(db: DatabaseSync, threadId: string): number {
-  const rows = stmt(
-    db,
-    `SELECT receipt_id, tool_name FROM tool_receipts
-     WHERE thread_id = ? AND folded = 0
-     ORDER BY rowid ASC`,
-  ).all(threadId);
-  let markIdx = -1;
-  const toFold: string[] = [];
-  for (let i = 0; i < rows.length; i += 1) {
-    const name = String(rows[i]?.tool_name ?? "");
-    if (name === "explore_mark" && markIdx === -1) {
-      markIdx = i;
-    } else if (name === "explore_fold" && markIdx !== -1) {
-      for (let j = markIdx; j < i; j += 1) {
-        const rid = rows[j]?.receipt_id;
-        if (rid) toFold.push(String(rid));
-      }
-      markIdx = -1;
-    }
-  }
-  const update = stmt(db, "UPDATE tool_receipts SET folded = 1 WHERE receipt_id = ?");
-  for (const rid of toFold) update.run(rid);
-  return toFold.length;
-}
-
 function sliceLines(
   allLines: readonly string[],
   input: InspectReceiptInput,
@@ -309,7 +282,6 @@ export const ReceiptStore = Object.freeze({
     input: {
       threadId: string;
       runId: string;
-      policy: ContextPolicy;
       workspacePath: string | null;
       fallbackBlobDir: string | null;
       executions: readonly ToolExecutionCapture[];
@@ -336,22 +308,17 @@ export const ReceiptStore = Object.freeze({
         inspectable.length === 0 ? 0 : inspectable.replace(/\r\n/g, "\n").split("\n").length;
       const outputBlobId = writeBlobText(blobDir, inspectable);
       const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, input.workspacePath);
-      const replayText =
-        input.policy === "receipt"
-          ? buildReceiptReplayText({
-              receiptId,
-              toolName: exec.toolName,
-              argsSummary,
-              ok: exec.ok,
-              durationMs: exec.durationMs,
-              lineCount,
-              byteLen,
-              outputBlobId,
-              rawOutput: exec.rawOutput,
-            })
-          : input.policy === "fold"
-            ? exec.rawOutput
-            : "";
+      const replayText = buildReceiptReplayText({
+        receiptId,
+        toolName: exec.toolName,
+        argsSummary,
+        ok: exec.ok,
+        durationMs: exec.durationMs,
+        lineCount,
+        byteLen,
+        outputBlobId,
+        rawOutput: exec.rawOutput,
+      });
       const ts = nowIso();
       insert.run(
         receiptId,
@@ -390,9 +357,6 @@ export const ReceiptStore = Object.freeze({
         isReadTool: fileInfo.isReadTool,
         createdAt: ts,
       });
-    }
-    if (input.policy === "fold") {
-      applyFoldWindowsInTx(db, input.threadId);
     }
     return records;
   },

@@ -1,9 +1,3 @@
-import { z } from "zod";
-
-export const contextPolicySchema = z.enum(["drop", "fold", "receipt"]);
-export type ContextPolicy = z.infer<typeof contextPolicySchema>;
-export const DEFAULT_CONTEXT_POLICY: ContextPolicy = "receipt";
-
 export interface ToolReceiptRecord {
   readonly receiptId: string;
   readonly threadId: string;

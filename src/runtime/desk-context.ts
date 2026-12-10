@@ -9,7 +9,6 @@ import type {
   UserMessage,
 } from "@earendil-works/pi-ai";
 import {
-  type ContextPolicy,
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
   DESK_UPDATES_CLOSE_TAG,
@@ -145,10 +144,9 @@ function appendReplayReceiptsForRun(
 }
 
 function indexReplayReceiptsByRun(
-  contextPolicy?: ContextPolicy,
   replayReceipts?: readonly ToolReceiptReplayRow[],
 ): Map<string, ToolReceiptReplayRow[]> | null {
-  if ((contextPolicy !== "receipt" && contextPolicy !== "fold") || !replayReceipts?.length) {
+  if (!replayReceipts?.length) {
     return null;
   }
   const map = new Map<string, ToolReceiptReplayRow[]>();
@@ -164,13 +162,12 @@ function buildNativeHistoryMessages(input: {
   stablePrefix: string;
   retainedMessages: readonly Message[];
   omittedCount: number;
-  contextPolicy?: ContextPolicy;
   replayReceipts?: readonly ToolReceiptReplayRow[];
   model?: HistoryModelMeta;
 }): AgentMessage[] {
   const modelMeta = input.model ?? DEFAULT_HISTORY_MODEL;
   const out: AgentMessage[] = [];
-  const receiptsByRun = indexReplayReceiptsByRun(input.contextPolicy, input.replayReceipts);
+  const receiptsByRun = indexReplayReceiptsByRun(input.replayReceipts);
 
   const pushMessage = (role: "user" | "assistant", text: string, timestamp: number) => {
     const prev = out.at(-1);
@@ -560,7 +557,6 @@ export function buildSecretaryUserPrompt(input: {
 
 export function buildWorkerUserPrompt(input: {
   history: readonly Message[];
-  contextPolicy?: ContextPolicy;
   replayReceipts?: readonly ToolReceiptReplayRow[];
   staleReads?: readonly StaleReadNotice[];
   handoffSummary?: string | null;
@@ -660,7 +656,6 @@ export function buildWorkerUserPrompt(input: {
     stablePrefix,
     retainedMessages: trimmed.retainedMessages,
     omittedCount: trimmed.historyOmitted,
-    ...(input.contextPolicy ? { contextPolicy: input.contextPolicy } : {}),
     ...(input.replayReceipts ? { replayReceipts: input.replayReceipts } : {}),
     ...(input.model ? { model: input.model } : {}),
   });
