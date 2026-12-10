@@ -7,33 +7,21 @@ import {
   type ToolExecutionMode,
 } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, StopReason } from "@earendil-works/pi-ai";
-import type { DeskBlockedToolAttempt } from "../contracts/index.js";
+import {
+  DESK_STEER_CLOSE_TAG,
+  DESK_STEER_OPEN_TAG,
+  type DeskBlockedToolAttempt,
+  type SessionActivityEvent,
+  type SessionActivityType,
+  type SessionProgressCause,
+} from "../contracts/index.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
 import type { DeskToolActivityEvent } from "../orchestration/desk-types.js";
 import { formatToolDetail } from "./desk-formatters.js";
 import { escapePromptData } from "./prompt-data.js";
 import { toolProgressPhrase, toolRisk } from "./tools.js";
 
-export type SessionProgressCause = "model" | "text" | "tool";
-
-export type SessionActivityType =
-  | "turn_start"
-  | "turn_end"
-  | "tool_execution_start"
-  | "tool_execution_update"
-  | "tool_execution_end"
-  | "text_start"
-  | "text_delta"
-  | "toolcall_start"
-  | "toolcall_delta"
-  | "thinking_start"
-  | "thinking_delta";
-
-export interface SessionActivityEvent {
-  type: SessionActivityType;
-  cause: SessionProgressCause;
-  toolName?: string;
-}
+export type { SessionActivityEvent, SessionActivityType, SessionProgressCause };
 
 export type SessionLoopStatus = "completed" | "truncated" | "aborted" | "error";
 
@@ -70,8 +58,6 @@ export interface RunSessionLoopResult {
   llmTurnCount: number;
 }
 
-export type RunSessionLoopPort = (input: RunSessionLoopInput) => Promise<RunSessionLoopResult>;
-
 function extractAssistantText(msg: AssistantMessage | null): string {
   if (!msg) return "";
   return msg.content
@@ -89,20 +75,20 @@ function getAbortReasonText(signal: AbortSignal): string {
 
 function mapMessageUpdateActivity(
   evtType: string,
-): { type: SessionActivityType; cause: SessionProgressCause } | null {
+): { kind: SessionActivityType; cause: SessionProgressCause } | null {
   switch (evtType) {
     case "text_start":
-      return { type: "text_start", cause: "text" };
+      return { kind: "text_start", cause: "text" };
     case "text_delta":
-      return { type: "text_delta", cause: "text" };
+      return { kind: "text_delta", cause: "text" };
     case "toolcall_start":
-      return { type: "toolcall_start", cause: "model" };
+      return { kind: "toolcall_start", cause: "model" };
     case "toolcall_delta":
-      return { type: "toolcall_delta", cause: "model" };
+      return { kind: "toolcall_delta", cause: "model" };
     case "thinking_start":
-      return { type: "thinking_start", cause: "model" };
+      return { kind: "thinking_start", cause: "model" };
     case "thinking_delta":
-      return { type: "thinking_delta", cause: "model" };
+      return { kind: "thinking_delta", cause: "model" };
     default:
       return null;
   }
@@ -185,7 +171,12 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (!steerOpen || input.signal.aborted) return false;
     agent.steer({
       role: "user",
-      content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
+      content: [
+        {
+          type: "text",
+          text: `${DESK_STEER_OPEN_TAG}${escapePromptData(steerText)}${DESK_STEER_CLOSE_TAG}`,
+        },
+      ],
       timestamp: Date.now(),
     });
     return true;
@@ -195,7 +186,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (event.type === "turn_start") {
       llmTurnCount += 1;
       currentTurnText = "";
-      input.onActivity?.({ type: "turn_start", cause: "model" });
+      input.onActivity?.({ kind: "turn_start", cause: "model", at: Date.now() });
     } else if (event.type === "turn_end") {
       const assistantMsg = event.message.role === "assistant" ? event.message : null;
       if (assistantMsg) {
@@ -208,7 +199,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
           finalTurnText = turnText;
         }
       }
-      input.onActivity?.({ type: "turn_end", cause: "model" });
+      input.onActivity?.({ kind: "turn_end", cause: "model", at: Date.now() });
     } else if (event.type === "tool_execution_start") {
       toolCallCount += 1;
       if (!boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
@@ -219,9 +210,10 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
         }
       }
       input.onActivity?.({
-        type: "tool_execution_start",
+        kind: "tool_execution_start",
         cause: "tool",
         toolName: event.toolName,
+        at: Date.now(),
       });
       const detail = formatToolDetail(event.toolName, event.args);
       toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
@@ -233,9 +225,10 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       });
     } else if (event.type === "tool_execution_update") {
       input.onActivity?.({
-        type: "tool_execution_update",
+        kind: "tool_execution_update",
         cause: "tool",
         toolName: event.toolName,
+        at: Date.now(),
       });
     } else if (event.type === "tool_execution_end") {
       if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
@@ -246,9 +239,10 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
         }
       }
       input.onActivity?.({
-        type: "tool_execution_end",
+        kind: "tool_execution_end",
         cause: "model",
         toolName: event.toolName,
+        at: Date.now(),
       });
       const meta = toolCallsMeta.get(event.toolCallId);
       toolCallsMeta.delete(event.toolCallId);
@@ -264,7 +258,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     } else if (event.type === "message_update") {
       const activity = mapMessageUpdateActivity(event.assistantMessageEvent.type);
       if (activity) {
-        input.onActivity?.(activity);
+        input.onActivity?.({ ...activity, at: Date.now() });
       }
       if (event.assistantMessageEvent.type === "text_delta") {
         currentTurnText += event.assistantMessageEvent.delta;
@@ -370,5 +364,3 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     llmTurnCount,
   };
 }
-
-export const runSessionLoopPort: RunSessionLoopPort = runSessionLoop;

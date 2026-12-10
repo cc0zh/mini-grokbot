@@ -1,4 +1,10 @@
-import type { MemoryItem, MemorySummaryItem, Message } from "../contracts/index.js";
+import {
+  DESK_UPDATES_CLOSE_TAG,
+  DESK_UPDATES_OPEN_TAG,
+  type MemoryItem,
+  type MemorySummaryItem,
+  type Message,
+} from "../contracts/index.js";
 import type { DeskSituationSnapshot } from "../orchestration/desk-coordinator.js";
 import { escapePromptData } from "./prompt-data.js";
 
@@ -12,8 +18,8 @@ export function isDeskUpdateMessage(msg: Message): boolean {
   const trimmed = msg.text.trim();
   return (
     msg.author === "user" &&
-    trimmed.startsWith("<desk-updates") &&
-    trimmed.endsWith("</desk-updates>")
+    trimmed.startsWith(DESK_UPDATES_OPEN_TAG) &&
+    trimmed.endsWith(DESK_UPDATES_CLOSE_TAG)
   );
 }
 
@@ -82,7 +88,7 @@ export function buildWorkerSystemPromptText(input: {
   topicId: string;
   workerName: string;
   stages: readonly string[];
-  isHumanTakeover: boolean;
+  isHumanTurn: boolean;
 }): string {
   const stagesHint =
     input.stages.length > 0
@@ -101,8 +107,8 @@ export function buildWorkerSystemPromptText(input: {
     toolsHint,
     workflowHint,
     evidenceHint,
-    input.isHumanTakeover
-      ? "当前由用户直接旁路对话接管中：直接回应用户需求并推进当前主题任务。"
+    input.isHumanTurn
+      ? "当前由用户直接对话中：直接回应用户需求并推进当前主题任务。"
       : [
           "这是秘书派发的后台任务，执行纪律：",
           "1) 全局与本主题硬规矩已在 <hard-rules> 中置顶注入，必须严格遵守；本主题经验摘要索引在 <memory-index> 中，需要细节时按需调用 memory_read(id) 读取，或用 memory_search 检索（仅限 global 与当前主题）。",

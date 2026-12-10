@@ -4,6 +4,15 @@ import { taskMetaSchema } from "./v2-schemas.js";
 export const RUN_TIMEOUT_MS = 240_000;
 export const CHAIN_TIMEOUT_MS = 360_000;
 export const MAX_WORKER_RECEIPT_SUMMARY = 1200;
+export const ALL_TOPICS_ID = "__all__";
+export const DESK_DISPATCH_MARKER = "[[desk-dispatch]]";
+export const DESK_DISPATCH_END_MARKER = "[[/desk-dispatch]]";
+export const DESK_UPDATES_OPEN_TAG = "<desk-updates>";
+export const DESK_UPDATES_CLOSE_TAG = "</desk-updates>";
+export const DESK_STEER_OPEN_TAG = "<steer>";
+export const DESK_STEER_CLOSE_TAG = "</steer>";
+export const runOwnerKindSchema = z.enum(["human", "secretary", "schedule", "system"]);
+export type RunOwnerKind = z.infer<typeof runOwnerKindSchema>;
 export const contractId = z.string().min(1);
 export const contractTimestamp = z.iso.datetime();
 export const contractNonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -55,8 +64,11 @@ export type SessionActivityKind =
   | "thinking_delta"
   | "toolcall_start"
   | "toolcall_delta";
+export type SessionProgressCause = "model" | "text" | "tool";
+export type SessionActivityType = SessionActivityKind;
 export interface SessionActivityEvent {
   kind: SessionActivityKind;
+  cause: SessionProgressCause;
   toolName?: string;
   toolCallId?: string;
   at: number;
@@ -65,7 +77,6 @@ export const workerStateSchema = z.enum([
   "idle",
   "running",
   "waiting_user",
-  "human_taken_over",
   "paused",
   "done",
   "stalled",
@@ -293,17 +304,83 @@ export const secretarySessionSchema = z.strictObject({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
-export const attentionItemSchema = z.strictObject({
+const attentionBaseFields = {
   id,
-  type: attentionItemTypeSchema,
   status: attentionItemStatusSchema,
   topicId: id,
   workerSessionId: id.nullable(),
-  payload: z.record(z.string(), z.unknown()),
   createdAt: timestamp,
   updatedAt: timestamp,
   resolvedAt: timestamp.nullable(),
-});
+};
+export const approvalDispatchPayloadSchema = z
+  .object({
+    task: z.string().optional(),
+    brief: z.string().optional(),
+    prompt: z.string().optional(),
+    stage: z.string().optional(),
+    scheduleId: z.string().optional(),
+    lifecycleMode: z.string().optional(),
+    originSessionId: z.string().optional(),
+    originMessageId: z.string().optional(),
+    originText: z.string().optional(),
+  })
+  .catchall(z.unknown());
+export const needDecisionPayloadSchema = z
+  .object({
+    summary: z.string().optional(),
+    needs_user_input: z.string().optional(),
+    options: z.array(z.string()).optional(),
+    reason: z.string().optional(),
+    targetTopicHint: z.string().optional(),
+    suggestedAction: z.string().optional(),
+    originalTask: z.string().optional(),
+    checkpointId: z.string().nullable().optional(),
+  })
+  .catchall(z.unknown());
+export const readyForReviewPayloadSchema = z
+  .object({
+    summary: z.string().optional(),
+    changedFiles: z.array(z.string()).optional(),
+    verification: z.string().optional(),
+    unverified: z.string().optional(),
+    checkpointId: z.string().nullable().optional(),
+    originalTask: z.string().optional(),
+    stage: z.string().optional(),
+    rewindNotice: z.string().optional(),
+  })
+  .catchall(z.unknown());
+export const stalledOrErrorPayloadSchema = z
+  .object({
+    status: z.string().optional(),
+    summary: z.string().optional(),
+    blocker: z.string().optional(),
+    originalTask: z.string().optional(),
+    checkpointId: z.string().nullable().optional(),
+  })
+  .catchall(z.unknown());
+export const attentionItemSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("APPROVAL_DISPATCH"),
+    payload: approvalDispatchPayloadSchema,
+  }),
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("NEED_DECISION"),
+    payload: needDecisionPayloadSchema,
+  }),
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("READY_FOR_REVIEW"),
+    payload: readyForReviewPayloadSchema,
+  }),
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("STALLED_OR_ERROR"),
+    payload: stalledOrErrorPayloadSchema,
+  }),
+]);
 export const scheduleSchema = z.strictObject({
   id,
   topicId: id,

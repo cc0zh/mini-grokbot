@@ -317,17 +317,12 @@ export interface ApprovalPolicySlot {
 
 export class DefaultApprovalPolicySlot implements ApprovalPolicySlot {
   evaluateDispatch(input: ApprovalPolicyInput): ApprovalPolicyDecision {
-    if (input.targetWorker?.workerState === "human_taken_over") return "deny";
     if (input.targetWorker && input.activeHumanTurnWorkerIds?.has(input.targetWorker.id)) {
       return "deny";
     }
     if (input.requestedBy === "schedule") {
       if (input.focusLeaseActive) return "deny";
-      if (
-        input.topicWorkers.some(
-          (w) => w.workerState === "human_taken_over" || input.activeHumanTurnWorkerIds?.has(w.id),
-        )
-      ) {
+      if (input.topicWorkers.some((w) => Boolean(input.activeHumanTurnWorkerIds?.has(w.id)))) {
         return "deny";
       }
     }

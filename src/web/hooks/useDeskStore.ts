@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AttentionItem,
+  CapabilityPackId,
+  DeskBlockedToolAttempt,
+  DeskCreateMemoryBody,
+  DeskCreateScheduleBody,
+  DeskOpenMemoryMirrorBody,
+  DeskSendMessageBody,
   DeskSessionSnapshot,
   DeskSnapshot,
+  DeskSseEvent,
   DeskTopicView,
+  DeskUpdateMemoryBody,
   MemoryItem,
 } from "../../contracts/index.js";
 import type { LiveThreadStream } from "../desk/meta.js";
@@ -13,14 +21,174 @@ import {
   threadExistsInDesk,
 } from "../desk/parsers.js";
 import { ApiError, createDeskApi, type DeskUpdateTopicPatch } from "../desk-api.js";
-import {
-  buildSendMessageRequest,
-  type CreateTopicPayload,
-  createDeskCrudActions,
-  formatBlockedToolHint,
-  formatSendMessageError,
-} from "./desk-store-actions.js";
-import { reduceLiveStreamEvent } from "./desk-stream-state.js";
+
+type DeskApiClient = ReturnType<typeof createDeskApi>;
+
+export interface CreateTopicPayload {
+  title: string;
+  memoryDoc: string;
+  capabilityPackIds: CapabilityPackId[];
+  autoDispatch?: boolean;
+  workspacePath?: string | null;
+  stages?: string[];
+}
+
+function formatBlockedToolHint(attempts: readonly DeskBlockedToolAttempt[]): string {
+  return `安全闸门已拦截越权工具：${attempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`;
+}
+
+function formatSendMessageError(error: unknown): string {
+  if (error instanceof ApiError) {
+    return error.code === "worker_human_busy"
+      ? "执行助手当前正在处理你的直接指令，请稍候或等待本回合完成。"
+      : `操作被拒绝：${error.code}`;
+  }
+  return "发送失败，请重试。";
+}
+
+function buildSendMessageRequest(params: {
+  targetThreadId: string;
+  text: string;
+  selectedTopicId: string;
+  session: DeskSessionSnapshot | null;
+  liveStream: LiveThreadStream | undefined;
+}): DeskSendMessageBody {
+  const { targetThreadId, text, selectedTopicId, session, liveStream } = params;
+  const isWorkerTarget =
+    session?.session.id === targetThreadId && session.session.sessionKind === "worker";
+  const isWorkerRunning =
+    isWorkerTarget &&
+    (session.session.workerState === "running" || Boolean(liveStream?.isStreaming));
+  return {
+    submissionId: crypto.randomUUID(),
+    text,
+    ...(isWorkerRunning ? { mode: "steer" as const } : {}),
+    ...(!isWorkerTarget && selectedTopicId ? { topicId: selectedTopicId } : {}),
+  };
+}
+
+function reduceLiveStreamEvent(
+  prev: Record<string, LiveThreadStream>,
+  evt: Exclude<DeskSseEvent, { event: "desk.updated" }>,
+): Record<string, LiveThreadStream> {
+  if (evt.event === "desk.run_started") {
+    const { threadId, runId, role, topicId } = evt.data;
+    return {
+      ...prev,
+      [threadId]: { runId, role, topicId, isStreaming: true, text: "", activities: [] },
+    };
+  }
+
+  if (evt.event === "desk.text_delta") {
+    const { threadId, runId, role, delta } = evt.data;
+    const cur = prev[threadId] ?? {
+      runId,
+      role,
+      topicId: null,
+      isStreaming: true,
+      text: "",
+      activities: [],
+    };
+    return {
+      ...prev,
+      [threadId]: { ...cur, runId, isStreaming: true, text: `${cur.text}${delta}` },
+    };
+  }
+
+  if (evt.event === "desk.tool_activity") {
+    const { threadId, runId, role, topicId, phase, toolName, phrase, detail, isError, durationMs } =
+      evt.data;
+    const cur = prev[threadId] ?? {
+      runId,
+      role,
+      topicId,
+      isStreaming: true,
+      text: "",
+      activities: [],
+    };
+    const nextSteps = [...cur.activities];
+    if (phase === "started") {
+      nextSteps.push({
+        id: crypto.randomUUID(),
+        toolName,
+        phrase,
+        detail,
+        phase: "started",
+      });
+    } else {
+      let updated = false;
+      for (let i = nextSteps.length - 1; i >= 0; i -= 1) {
+        const step = nextSteps[i];
+        if (step && step.toolName === toolName && step.phase === "started") {
+          nextSteps[i] = {
+            ...step,
+            phase: "finished",
+            ...(isError !== undefined ? { isError } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+          };
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        nextSteps.push({
+          id: crypto.randomUUID(),
+          toolName,
+          phrase,
+          detail,
+          phase: "finished",
+          ...(isError !== undefined ? { isError } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        });
+      }
+    }
+    return {
+      ...prev,
+      [threadId]: { ...cur, runId, isStreaming: true, activities: nextSteps.slice(-16) },
+    };
+  }
+
+  const { threadId, runId } = evt.data;
+  const cur = prev[threadId];
+  if (!cur || cur.runId !== runId) return prev;
+  const next = { ...prev };
+  delete next[threadId];
+  return next;
+}
+
+function createDeskCrudActions(deps: {
+  api: DeskApiClient;
+  withReload: <T>(fn: () => Promise<T>) => Promise<T>;
+  withMemoryRefresh: <T>(fn: () => Promise<T>) => Promise<T>;
+  onRewound: () => void;
+}) {
+  const { api, withReload, withMemoryRefresh, onRewound } = deps;
+  const updateMemoryItem = (memoryId: string, body: DeskUpdateMemoryBody) =>
+    withMemoryRefresh(() => api.updateMemory(memoryId, body));
+
+  return {
+    rewindCheckpoint: (
+      checkpointId: string,
+      options?: Parameters<typeof api.rewindCheckpoint>[1],
+    ) =>
+      withReload(async () => {
+        const res = await api.rewindCheckpoint(checkpointId, options);
+        onRewound();
+        return res;
+      }),
+    createSchedule: (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
+    updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
+      withReload(() => api.updateSchedule(scheduleId, { action })),
+    deleteSchedule: (scheduleId: string) => withReload(() => api.deleteSchedule(scheduleId)),
+    runScheduleNow: (scheduleId: string) => withReload(() => api.runScheduleNow(scheduleId)),
+    createMemoryItem: (body: DeskCreateMemoryBody) =>
+      withMemoryRefresh(() => api.createMemory(body)),
+    updateMemoryItem,
+    pinMemoryAsRule: (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
+    deleteMemoryItem: (memoryId: string) => withMemoryRefresh(() => api.deleteMemory(memoryId)),
+    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) => api.openMemoryMirror(body),
+  };
+}
 
 export function useDeskStore(request: typeof fetch, credential?: string) {
   const [api] = useState(() => createDeskApi(request, credential));
@@ -279,12 +447,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     void refreshMemory(memorySearchQuery).catch(() => {});
   }, [memorySearchQuery, refreshMemory]);
 
-  // Persist active thread & topic in sessionStorage for F5 reload restoration
   useEffect(() => {
     patchStoredDeskNavState({ activeThreadId, activeTopicId: selectedTopicId });
   }, [activeThreadId, selectedTopicId]);
 
-  // Keep selectedTopicId synchronized with available topics
   useEffect(() => {
     if (!desk) return;
     const topics = desk.topics;
@@ -293,7 +459,6 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     }
   }, [desk, selectedTopicId]);
 
-  // Refresh telemetry when selectedTopicId changes in dispatcher view
   useEffect(() => {
     if (!selectedTopicId) return;
     if (activeThreadRef.current === "secretary" || session?.session.sessionKind === "standalone") {
@@ -424,22 +589,6 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
-  const handBackWorker = useCallback(
-    async (workerId: string) => {
-      setBusyActionId(workerId);
-      setBannerError("");
-      try {
-        await api.handBackWorker(workerId);
-        await loadAll(activeThreadRef.current);
-      } catch (error) {
-        setBannerError(error instanceof ApiError ? `交回失败：${error.code}` : "交回秘书失败。");
-      } finally {
-        setBusyActionId(null);
-      }
-    },
-    [api, loadAll],
-  );
-
   const stopWorker = useCallback(
     async (workerId: string) => {
       setBusyActionId(workerId);
@@ -562,7 +711,6 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     jumpToMessage,
     sendMessage,
     resolveAttention,
-    handBackWorker,
     stopWorker,
     createTopic,
     updateTopic,

@@ -187,23 +187,25 @@ export function cleanCheckpointIntentSummary(text: string, maxChars = 140): stri
     : `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
-export function createCheckpointFromDiff(
-  db: DatabaseSync,
-  input: {
-    topicId: string;
-    workspacePath?: string | null;
-    baselineManifest?: Record<string, WorkspaceManifestEntry>;
-    currentManifest?: Record<string, WorkspaceManifestEntry>;
-    taskId?: string | null;
-    parentSessionId?: string | null;
-    originMessageId?: string | null;
-    stage?: string | null;
-    kind: CheckpointKind;
-    intentSummary: string;
-    decisionNotes?: string;
-    transcript?: unknown;
-  },
-): Checkpoint {
+export interface PreparedCheckpointInput {
+  topicId: string;
+  workspacePath?: string | null;
+  baselineManifest?: Record<string, WorkspaceManifestEntry>;
+  currentManifest?: Record<string, WorkspaceManifestEntry>;
+  taskId?: string | null;
+  parentSessionId?: string | null;
+  originMessageId?: string | null;
+  stage?: string | null;
+  kind: CheckpointKind;
+  intentSummary: string;
+  decisionNotes?: string;
+  transcript?: unknown;
+}
+
+/**
+ * Phase 1 (outside SQLite tx): compute diff, copy CAS blobs, write transcript & manifest JSON.
+ */
+export function prepareCheckpointDiffAssets(input: PreparedCheckpointInput): Checkpoint {
   const id = randomUUID();
   const createdAt = nowIso();
   let files: CheckpointFileChange[] = [];
@@ -238,7 +240,7 @@ export function createCheckpointFromDiff(
     writeFileSync(path.join(cpDir, `${id}.json`), JSON.stringify(manifestPayload, null, 2), "utf8");
   }
 
-  const cp = checkpointSchema.parse({
+  return checkpointSchema.parse({
     id,
     topicId: input.topicId,
     taskId: input.taskId ?? null,
@@ -252,8 +254,21 @@ export function createCheckpointFromDiff(
     transcriptRelPath,
     createdAt,
   });
+}
 
+/**
+ * Phase 2 (inside SQLite tx): insert the prepared checkpoint row synchronously.
+ */
+export function commitPreparedCheckpoint(db: DatabaseSync, cp: Checkpoint): Checkpoint {
   return insertCheckpointRow(db, cp);
+}
+
+export function createCheckpointFromDiff(
+  db: DatabaseSync,
+  input: PreparedCheckpointInput,
+): Checkpoint {
+  const prepared = prepareCheckpointDiffAssets(input);
+  return commitPreparedCheckpoint(db, prepared);
 }
 
 export function getCheckpointById(db: DatabaseSync, checkpointId: string): Checkpoint | null {
@@ -351,6 +366,247 @@ function pruneEmptyParents(dirAbs: string, rootDir: string): void {
     rmSync(cursor, { recursive: true, force: true });
     cursor = path.dirname(cursor);
   }
+}
+
+export interface PreparedRewindPlan {
+  readonly target: Checkpoint;
+  readonly workspacePath: string;
+  readonly blobsDir: string;
+  readonly stageDir: string;
+  readonly currentManifest: Record<string, WorkspaceManifestEntry>;
+  readonly targetTree: Record<string, WorkspaceManifestEntry>;
+  readonly stagedWrites: ReadonlyArray<{
+    relPath: string;
+    stageAbs: string;
+    targetAbs: string;
+    entry: WorkspaceManifestEntry;
+  }>;
+  readonly toDelete: ReadonlyArray<{
+    relPath: string;
+    absPath: string;
+    rootRealPath: string;
+  }>;
+}
+
+export function prepareCheckpointRewind(
+  target: Checkpoint,
+  workspacePath: string | null | undefined,
+  precomputedManifest?: Record<string, WorkspaceManifestEntry>,
+):
+  | { ok: true; plan: PreparedRewindPlan }
+  | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${target.id}.json`);
+  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
+  let parsed: PersistedCheckpointManifest;
+  try {
+    parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
+  } catch {
+    return { ok: false, code: "manifest_missing" };
+  }
+  const targetTree = parsed.treeManifest ?? {};
+  const { blobsDir } = ensureDeskDirs(workspacePath);
+  const currentManifest = precomputedManifest ?? scanWorkspaceManifest(workspacePath);
+
+  const stageDir = path.join(workspacePath, ".desk", `.rewind_stage_${randomUUID()}`);
+  const stagedWrites: Array<{
+    relPath: string;
+    stageAbs: string;
+    targetAbs: string;
+    entry: WorkspaceManifestEntry;
+  }> = [];
+  const toDelete: Array<{ relPath: string; absPath: string; rootRealPath: string }> = [];
+
+  try {
+    for (const relPath of Object.keys(currentManifest)) {
+      if (!(relPath in targetTree)) {
+        const safe = resolveSafeWorkspacePath(workspacePath, relPath);
+        if (safe.ok && existsSync(safe.absPath)) {
+          toDelete.push({ relPath, absPath: safe.absPath, rootRealPath: safe.rootRealPath });
+        }
+      }
+    }
+
+    for (const [relPath, entry] of Object.entries(targetTree)) {
+      const safe = resolveSafeWorkspacePath(workspacePath, relPath);
+      if (!safe.ok) continue;
+      const blobPath = path.join(blobsDir, entry.sha256);
+      const blobStat = statSync(blobPath, { throwIfNoEntry: false });
+      if (!blobStat?.isFile()) {
+        if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+        return { ok: false, code: "manifest_missing" };
+      }
+      const cur = currentManifest[relPath];
+      const needsWrite = !cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath);
+      if (!needsWrite) {
+        const blobHash = hashFileCached(blobPath, blobStat.size, Math.round(blobStat.mtimeMs));
+        if (blobHash !== entry.sha256) {
+          if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+          return { ok: false, code: "manifest_missing" };
+        }
+        continue;
+      }
+      const blobBytes = readFileSync(blobPath);
+      const actualHash = createHash("sha256").update(blobBytes).digest("hex");
+      if (actualHash !== entry.sha256) {
+        if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+        return { ok: false, code: "manifest_missing" };
+      }
+      const stageAbs = path.join(stageDir, ...relPath.split("/"));
+      mkdirSync(path.dirname(stageAbs), { recursive: true });
+      writeFileSync(stageAbs, blobBytes);
+      stagedWrites.push({ relPath, stageAbs, targetAbs: safe.absPath, entry });
+    }
+
+    return {
+      ok: true,
+      plan: {
+        target,
+        workspacePath,
+        blobsDir,
+        stageDir,
+        currentManifest,
+        targetTree,
+        stagedWrites,
+        toDelete,
+      },
+    };
+  } catch (err) {
+    if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+export function applyPreparedRewindFs(plan: PreparedRewindPlan): {
+  restoredFiles: string[];
+  postRewindManifest: Record<string, WorkspaceManifestEntry>;
+} {
+  const restoredFiles: string[] = [];
+  const deletedItems: Array<{ relPath: string; absPath: string }> = [];
+  const writtenItems: Array<{ relPath: string; targetAbs: string }> = [];
+  const postRewindManifest: Record<string, WorkspaceManifestEntry> = { ...plan.targetTree };
+  try {
+    for (const item of plan.toDelete) {
+      if (existsSync(item.absPath)) {
+        rmSync(item.absPath, { force: true });
+        pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
+        deletedItems.push({ relPath: item.relPath, absPath: item.absPath });
+        restoredFiles.push(item.relPath);
+      }
+    }
+    for (const item of plan.stagedWrites) {
+      if (!existsSync(item.stageAbs)) continue;
+      mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+      renameSync(item.stageAbs, item.targetAbs);
+      writtenItems.push({ relPath: item.relPath, targetAbs: item.targetAbs });
+      const st = statSync(item.targetAbs);
+      postRewindManifest[item.relPath] = {
+        sha256: item.entry.sha256,
+        size: st.size,
+        mtimeMs: Math.round(st.mtimeMs),
+      };
+      restoredFiles.push(item.relPath);
+    }
+    return {
+      restoredFiles: [...new Set(restoredFiles)].sort(),
+      postRewindManifest,
+    };
+  } catch (err) {
+    for (const item of writtenItems) {
+      const prev = plan.currentManifest[item.relPath];
+      const prevBlob = prev ? path.join(plan.blobsDir, prev.sha256) : null;
+      if (prevBlob && existsSync(prevBlob)) {
+        mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+        copyFileSync(prevBlob, item.targetAbs);
+      } else if (existsSync(item.targetAbs)) {
+        rmSync(item.targetAbs, { force: true });
+      }
+    }
+    for (const item of deletedItems) {
+      const prev = plan.currentManifest[item.relPath];
+      const prevBlob = prev ? path.join(plan.blobsDir, prev.sha256) : null;
+      if (prevBlob && existsSync(prevBlob)) {
+        mkdirSync(path.dirname(item.absPath), { recursive: true });
+        copyFileSync(prevBlob, item.absPath);
+      }
+    }
+    throw err;
+  } finally {
+    if (existsSync(plan.stageDir)) rmSync(plan.stageDir, { recursive: true, force: true });
+  }
+}
+
+export function cleanupPreparedRewindStage(plan: PreparedRewindPlan): void {
+  if (existsSync(plan.stageDir)) rmSync(plan.stageDir, { recursive: true, force: true });
+}
+
+export function recordRewindJournal(
+  db: DatabaseSync,
+  entry: {
+    id: string;
+    topicId: string;
+    checkpointId: string;
+    stageDir: string;
+    payload: {
+      stagedWrites: ReadonlyArray<{ relPath: string; stageAbs: string; targetAbs: string }>;
+      toDelete: ReadonlyArray<{ relPath: string; absPath: string; rootRealPath: string }>;
+    };
+  },
+): void {
+  stmt(
+    db,
+    `INSERT INTO rewind_journal (id, topic_id, checkpoint_id, stage_dir, payload_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    entry.id,
+    entry.topicId,
+    entry.checkpointId,
+    entry.stageDir,
+    JSON.stringify(entry.payload),
+    nowIso(),
+  );
+}
+
+export function deleteRewindJournal(db: DatabaseSync, id: string): void {
+  stmt(db, "DELETE FROM rewind_journal WHERE id = ?").run(id);
+}
+
+export function rollForwardRewindJournals(db: DatabaseSync): number {
+  const rows = stmt(
+    db,
+    "SELECT id, stage_dir, payload_json FROM rewind_journal ORDER BY created_at ASC, rowid ASC",
+  ).all();
+  let rolled = 0;
+  for (const row of rows) {
+    const id = String(row.id);
+    const stageDir = String(row.stage_dir);
+    try {
+      const payload = JSON.parse(String(row.payload_json ?? "{}")) as {
+        stagedWrites?: Array<{ stageAbs: string; targetAbs: string }>;
+        toDelete?: Array<{ absPath: string; rootRealPath: string }>;
+      };
+      for (const item of payload.toDelete ?? []) {
+        if (existsSync(item.absPath)) {
+          rmSync(item.absPath, { force: true });
+          pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
+        }
+      }
+      for (const item of payload.stagedWrites ?? []) {
+        if (existsSync(item.stageAbs)) {
+          mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+          renameSync(item.stageAbs, item.targetAbs);
+        }
+      }
+      if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+      deleteRewindJournal(db, id);
+      rolled += 1;
+    } catch {
+      // Best-effort roll-forward; leave journal row if filesystem is temporarily unavailable
+    }
+  }
+  return rolled;
 }
 
 export function rewindToCheckpoint(

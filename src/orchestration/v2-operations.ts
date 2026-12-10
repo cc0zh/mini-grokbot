@@ -17,16 +17,26 @@ import {
   type deskRewindCheckpointPreviewSchema,
   V1_CAPABILITY_PACK_IDS,
 } from "../contracts/index.js";
+import { RewindPolicy } from "../governance/content-policies.js";
 import {
+  applyPreparedRewindFs,
+  cleanupPreparedRewindStage,
+  commitPreparedCheckpoint,
+  deleteRewindJournal,
   explainProjectFile,
   getCheckpointById,
   listProjectCheckpoints,
+  prepareCheckpointDiffAssets,
+  prepareCheckpointRewind,
   previewCheckpointRewind,
-  rewindToCheckpoint,
+  recordRewindJournal,
 } from "../state/checkpoints.js";
 import { revertAgentMemoryItem } from "../state/memory.js";
 import { bumpThreadEpoch } from "../state/runtime-state.js";
-import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
+import {
+  clearThreadHandoffBoundary,
+  createStandaloneSessionRow,
+} from "../state/standalone-sessions.js";
 import {
   buildStageLoopView,
   getTaskMeta,
@@ -241,24 +251,12 @@ export function rewindCheckpointOp(
     return { status: 200, data: previewRes.preview };
   }
 
-  const res = ctx.store.transaction(() => {
+  // Phase 1 (outside tx): validate checkpoint, stage files to .desk/.rewind_stage_*, prepare backup assets
+  const preRead = ctx.store.transaction(() => {
     const cp = getCheckpointById(ctx.db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
-    const runningWorkers = ctx.store
-      .listWorkerSessions(cp.topicId)
-      .filter(
-        (w) =>
-          w.workerState === "running" ||
-          ctx.activeWorkers.has(w.id) ||
-          ctx.activeForeground.has(w.id),
-      );
-    if (runningWorkers.length > 0) {
-      return { ok: false as const, code: "worker_running" as const };
-    }
-    const currentManifest = scanWorkspaceManifest(topic.workspacePath);
-    const pre = previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId, currentManifest);
     const taskMetaBefore = cp.taskId ? getTaskMeta(ctx.db, cp.taskId) : null;
     const backupTranscriptMessages = cp.taskId
       ? ctx.store
@@ -266,29 +264,86 @@ export function rewindCheckpointOp(
           .filter((m) => !isMessageExcludedByRewind(m.id, taskMetaBefore?.rewoundMessageGroups))
           .map((m) => ({ id: m.id }))
       : undefined;
-    const rewound = rewindToCheckpoint(ctx.db, topic.workspacePath, checkpointId, note, {
-      currentManifest,
-      ...(backupTranscriptMessages ? { backupTranscriptMessages } : {}),
-    });
-    if (!rewound.ok) return rewound;
+    return {
+      ok: true as const,
+      cp,
+      topic,
+      workspacePath: topic.workspacePath,
+      backupTranscriptMessages,
+    };
+  }, "BEGIN");
+  if (!preRead.ok) return { status: 404, code: preRead.code };
 
-    let excludedMessageCount = 0;
-    const shouldRewindContext = mode === "files_and_context" || mode === "full";
+  const currentManifest = scanWorkspaceManifest(preRead.workspacePath);
+  const preparedFs = prepareCheckpointRewind(preRead.cp, preRead.workspacePath, currentManifest);
+  if (!preparedFs.ok) return { status: 404, code: preparedFs.code };
+
+  const preparedBackup = prepareCheckpointDiffAssets({
+    topicId: preRead.cp.topicId,
+    workspacePath: preRead.workspacePath,
+    baselineManifest: preparedFs.plan.targetTree,
+    currentManifest,
+    taskId: preRead.cp.taskId,
+    parentSessionId: preRead.cp.parentSessionId,
+    stage: preRead.cp.stage,
+    kind: "rewind_backup",
+    intentSummary: `回退前自动备份（目标 Checkpoint ${checkpointId.slice(0, 8)}）`,
+    decisionNotes: note ?? "",
+    ...(preRead.backupTranscriptMessages
+      ? { transcript: { messages: preRead.backupTranscriptMessages } }
+      : {}),
+  });
+  const journalId = randomUUID();
+
+  // Phase 2 (single sync tx): verify no running worker or active_exec_count, write rewind_journal + DB rewind
+  const dbRes = ctx.store.transaction(() => {
+    const cp = getCheckpointById(ctx.db, checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    if (ctx.store.hasRunningWorkerOrExecOnTopic(cp.topicId)) {
+      return { ok: false as const, code: "worker_running" as const };
+    }
+    const pre = previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId, currentManifest);
     const cuts = pre.ok ? pre.perThreadCuts : [];
+    const eligibleMemoryIds = pre.ok ? pre.preview.agentMemoriesToRevert.map((m) => m.id) : [];
+    const eligibleMemorySet = new Set(eligibleMemoryIds);
+    const rewindPlan = RewindPolicy.resolvePlan(mode, {
+      eligibleAgentMemoryIds: eligibleMemoryIds,
+      ...(options?.revertMemoryIds ? { requestedMemoryIds: options.revertMemoryIds } : {}),
+    });
+
+    recordRewindJournal(ctx.db, {
+      id: journalId,
+      topicId: cp.topicId,
+      checkpointId: cp.id,
+      stageDir: preparedFs.plan.stageDir,
+      payload: {
+        stagedWrites: preparedFs.plan.stagedWrites.map((w) => ({
+          relPath: w.relPath,
+          stageAbs: w.stageAbs,
+          targetAbs: w.targetAbs,
+        })),
+        toDelete: preparedFs.plan.toDelete.map((d) => ({
+          relPath: d.relPath,
+          absPath: d.absPath,
+          rootRealPath: d.rootRealPath,
+        })),
+      },
+    });
+
+    const backupCheckpoint = commitPreparedCheckpoint(ctx.db, preparedBackup);
 
     const revertedMemoryIds: string[] = [];
-    const eligibleMemoryIds = new Set(
-      pre.ok ? pre.preview.agentMemoriesToRevert.map((m) => m.id) : [],
-    );
-    const requestedMemoryIds =
-      mode === "full"
-        ? [...eligibleMemoryIds]
-        : (options?.revertMemoryIds ?? []).filter((mid) => eligibleMemoryIds.has(mid));
-    for (const mid of requestedMemoryIds) {
-      const reverted = revertAgentMemoryItem(ctx.db, mid);
+    for (const mid of rewindPlan.memoryIdsToRevert) {
+      const reverted = revertAgentMemoryItem(ctx.db, mid, {
+        doNotRestoreIds: eligibleMemorySet,
+        cutoffCreatedAt: cp.createdAt,
+      });
       if (reverted.ok) revertedMemoryIds.push(mid);
     }
 
+    let excludedMessageCount = 0;
     let dismissedReviews = 0;
     let workerName: string | null = null;
     const affectedWorkerIds: string[] = [];
@@ -307,8 +362,12 @@ export function rewindCheckpointOp(
           .replace(/\0/g, "")
           .slice(0, 60)}）`
       : "";
-    const rawSummary = `已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」，该点之后的修改与待验收内容已撤销${receiptNote}。`;
-    const cleanSummary = [...rawSummary].slice(0, 280).join("");
+    const fullRewindSummary = [
+      ...`已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」，该点之后的修改与待验收内容已撤销${receiptNote}。`,
+    ]
+      .slice(0, 280)
+      .join("");
+    const filesOnlyNotice = `工作区文件已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」${receiptNote}`;
 
     for (const cut of cuts) {
       bumpThreadEpoch(ctx.db, cut.threadId);
@@ -317,20 +376,49 @@ export function rewindCheckpointOp(
       if (!isTargetWorker && !hasCutMessages) continue;
       affectedWorkerIds.push(cut.threadId);
 
-      const addRewoundGroup =
-        shouldRewindContext && hasCutMessages
-          ? {
-              checkpointId: cp.id,
-              anchorMessageId: cut.anchorMessageId,
-              excludedMessageIds: cut.excludedMessageIds,
-            }
-          : undefined;
-      const restoreMessageIds =
-        shouldRewindContext && cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
+      const targetWorker = ctx.store.getWorkerSession(cut.threadId);
+      if (targetWorker && (isTargetWorker || !workerName)) {
+        workerName = targetWorker.name;
+      }
+
+      if (!rewindPlan.cutContext) {
+        // Q1 = C (files_only): preserve worker history, workerState, and open review card;
+        // append non-destructive notice in TaskMeta note & receipt summary only.
+        if (isTargetWorker && getTaskMeta(ctx.db, cut.threadId)) {
+          updateTaskMeta(ctx.db, topic.stages, cut.threadId, {
+            note: filesOnlyNotice,
+          });
+        }
+        if (isTargetWorker && targetWorker?.lastReceipt) {
+          const prevSummary = targetWorker.lastReceipt.summary;
+          const nextSummary = prevSummary.includes(filesOnlyNotice)
+            ? prevSummary
+            : [...`${prevSummary}（${filesOnlyNotice}）`].slice(0, 280).join("");
+          ctx.store.saveWorkerReceipt(
+            cut.threadId,
+            { ...targetWorker.lastReceipt, summary: nextSummary },
+            targetWorker.workerState,
+          );
+        }
+        continue;
+      }
+
+      const addRewoundGroup = hasCutMessages
+        ? {
+            checkpointId: cp.id,
+            anchorMessageId: cut.anchorMessageId,
+            excludedMessageIds: cut.excludedMessageIds,
+          }
+        : undefined;
+      const restoreMessageIds = cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
       const cutExcluded = addRewoundGroup ? addRewoundGroup.excludedMessageIds.length : 0;
       excludedMessageCount += cutExcluded;
 
-      if (getTaskMeta(ctx.db, cut.threadId)) {
+      if (rewindPlan.clearHandoffPastCut) {
+        clearThreadHandoffBoundary(ctx.db, cut.threadId);
+      }
+
+      if (rewindPlan.bounceTaskMeta && getTaskMeta(ctx.db, cut.threadId)) {
         const suffixParts: string[] = [];
         if (cutExcluded > 0) suffixParts.push(`屏蔽 ${cutExcluded} 条后续对话`);
         if (isTargetWorker && revertedMemoryIds.length > 0) {
@@ -346,20 +434,18 @@ export function rewindCheckpointOp(
           ...(restoreMessageIds ? { restoreMessageIds } : {}),
         });
       }
-      dismissedReviews += ctx.store.resolveOpenAttentionForWorker(
-        cut.threadId,
-        "READY_FOR_REVIEW",
-        "dismissed",
-      );
-      const targetWorker = ctx.store.getWorkerSession(cut.threadId);
-      if (targetWorker) {
-        if (isTargetWorker || !workerName) workerName = targetWorker.name;
-        const nextWorkerState =
-          targetWorker.workerState === "human_taken_over" ? "human_taken_over" : "idle";
+      if (rewindPlan.dismissReview) {
+        dismissedReviews += ctx.store.resolveOpenAttentionForWorker(
+          cut.threadId,
+          "READY_FOR_REVIEW",
+          "dismissed",
+        );
+      }
+      if (rewindPlan.resetWorkerState && targetWorker) {
         ctx.store.saveWorkerReceipt(
           cut.threadId,
-          { status: "interrupted", summary: cleanSummary },
-          nextWorkerState,
+          { status: "interrupted", summary: fullRewindSummary },
+          "idle",
         );
       }
     }
@@ -370,7 +456,9 @@ export function rewindCheckpointOp(
     }
 
     return {
-      ...rewound,
+      ok: true as const,
+      rewoundTo: cp,
+      backupCheckpoint,
       mode,
       excludedMessageCount,
       revertedMemoryIds,
@@ -378,13 +466,39 @@ export function rewindCheckpointOp(
       workerName,
       dismissedReviews,
       affectedWorkerIds,
-      unrevertedMemoryCount: Math.max(0, eligibleMemoryIds.size - revertedMemoryIds.length),
+      unrevertedMemoryCount: rewindPlan.unrevertedMemoryCount,
     };
   });
-  if (!res.ok) {
-    if (res.code === "worker_running") return { status: 409, code: "worker_running" as const };
-    return { status: 404, code: res.code };
+  if (!dbRes.ok) {
+    cleanupPreparedRewindStage(preparedFs.plan);
+    if (dbRes.code === "worker_running") return { status: 409, code: "worker_running" as const };
+    return { status: 404, code: dbRes.code };
   }
+
+  // Phase 3 (outside tx): atomic renameSync swap + record rewind checkpoint & clear journal
+  const applied = applyPreparedRewindFs(preparedFs.plan);
+  const preparedRewindCp = prepareCheckpointDiffAssets({
+    topicId: dbRes.rewoundTo.topicId,
+    workspacePath: preRead.workspacePath,
+    baselineManifest: currentManifest,
+    currentManifest: applied.postRewindManifest,
+    taskId: dbRes.rewoundTo.taskId,
+    parentSessionId: dbRes.rewoundTo.parentSessionId,
+    stage: dbRes.rewoundTo.stage,
+    kind: "rewind",
+    intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${dbRes.rewoundTo.intentSummary.slice(0, 60)}）`,
+    decisionNotes: note ?? "",
+  });
+  const rewindCheckpoint = ctx.store.transaction(() => {
+    const cp = commitPreparedCheckpoint(ctx.db, preparedRewindCp);
+    deleteRewindJournal(ctx.db, journalId);
+    return cp;
+  });
+  const res = {
+    ...dbRes,
+    rewindCheckpoint,
+    restoredFiles: applied.restoredFiles,
+  };
   const cpStageLabel = res.rewoundTo.stage
     ? `${res.rewoundTo.stage} · ${res.rewoundTo.intentSummary}`
     : res.rewoundTo.intentSummary;

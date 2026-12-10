@@ -513,7 +513,7 @@ function isFocusLeaseActive(
 }
 
 export type ScheduleDecision =
-  | { action: "skip"; reason: "schedule_not_active" | "worker_human_taken_over" }
+  | { action: "skip"; reason: "schedule_not_active" | "worker_human_busy" }
   | { action: "backoff"; reason: "focus_lease_active"; nextRunAt: string }
   | { action: "noop"; digestHash: string; markCompleted: boolean; nextRunAt: string | null }
   | {
@@ -530,9 +530,7 @@ function isWorkerHumanPreempted(
   worker: { id: string; workerState: WorkerState },
   activeHumanTurnWorkerIds?: ReadonlySet<string>,
 ): boolean {
-  return (
-    worker.workerState === "human_taken_over" || Boolean(activeHumanTurnWorkerIds?.has(worker.id))
-  );
+  return Boolean(activeHumanTurnWorkerIds?.has(worker.id));
 }
 
 function resolveScheduleDispatchMode(
@@ -593,7 +591,7 @@ function evaluateScheduleTick(input: {
     ? input.topicWorkers.filter((w) => w.id === schedule.workerSessionId)
     : input.topicWorkers;
   if (relevantWorkers.some((w) => isWorkerHumanPreempted(w, input.activeHumanTurnWorkerIds))) {
-    return { action: "skip", reason: "worker_human_taken_over" };
+    return { action: "skip", reason: "worker_human_busy" };
   }
 
   const nextRunAt = computeNextRunAt(schedule, nowMs);

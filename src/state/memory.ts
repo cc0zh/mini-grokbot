@@ -185,6 +185,11 @@ export function listMemoryItems(
     conditions.push("m.status = ?");
     params.push(filter.status);
   }
+  if (!filter?.topicId && filter?.scope !== "global") {
+    conditions.push(
+      "(m.topic_id IS NULL OR EXISTS (SELECT 1 FROM topics t WHERE t.id = m.topic_id AND t.archived_at IS NULL))",
+    );
+  }
 
   if (!query) {
     const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -467,17 +472,35 @@ export function deleteOwnerMemoryItem(
 export function revertAgentMemoryItem(
   db: DatabaseSync,
   memoryId: string,
+  options?: { doNotRestoreIds?: ReadonlySet<string>; cutoffCreatedAt?: string },
 ): { ok: true; item: MemoryItem; restoredIds: string[] } | { ok: false; code: "memory_not_found" } {
   const existing = getMemoryItemById(db, memoryId);
   if (!existing) return { ok: false, code: "memory_not_found" };
   const ts = nowIso();
-  const restoredIds = stmt(db, "SELECT id FROM memory_items WHERE superseded_by = ?")
-    .all(memoryId)
-    .map((r) => String(r.id));
-  stmt(
-    db,
-    "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE superseded_by = ?",
-  ).run(ts, memoryId);
+  const prevRows = stmt(db, "SELECT id, created_at FROM memory_items WHERE superseded_by = ?").all(
+    memoryId,
+  );
+  const restoredIds: string[] = [];
+  for (const row of prevRows) {
+    const prevId = String(row.id);
+    const prevCreatedAt = String(row.created_at ?? "");
+    const blockedBySet = Boolean(options?.doNotRestoreIds?.has(prevId));
+    const blockedByCutoff = Boolean(
+      options?.cutoffCreatedAt && prevCreatedAt >= options.cutoffCreatedAt,
+    );
+    if (blockedBySet || blockedByCutoff) {
+      stmt(db, "UPDATE memory_items SET superseded_by = NULL, updated_at = ? WHERE id = ?").run(
+        ts,
+        prevId,
+      );
+      continue;
+    }
+    stmt(
+      db,
+      "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE id = ?",
+    ).run(ts, prevId);
+    restoredIds.push(prevId);
+  }
   stmt(db, "UPDATE memory_items SET status = 'superseded', updated_at = ? WHERE id = ?").run(
     ts,
     memoryId,
@@ -533,7 +556,7 @@ export function listAgentMemoriesAfterCheckpoint(
        AND source = 'agent_inferred'
        AND kind <> 'rule'
        AND status = 'active'
-       AND created_at > ?
+       AND created_at >= ?
        AND (checkpoint_id IS NULL OR checkpoint_id <> ?)
      ORDER BY created_at DESC, rowid DESC`,
   )

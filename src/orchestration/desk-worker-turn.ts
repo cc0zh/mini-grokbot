@@ -1,9 +1,9 @@
 import type { Topic, WorkerSession } from "../contracts/index.js";
 import type { DeskRuntimeContext, DeskToolActivityEvent } from "./desk-types.js";
-import { recordTaskCompletionCheckpoint } from "./session-checkpoint.js";
+import { prepareTaskCompletionCheckpoint } from "./session-checkpoint.js";
 import { createSessionKernel, type WorkerTurnOutcome } from "./session-kernel.js";
 
-export { recordTaskCompletionCheckpoint, type WorkerTurnOutcome };
+export { prepareTaskCompletionCheckpoint, type WorkerTurnOutcome };
 
 export async function executeWorkerTurnOp(
   ctx: DeskRuntimeContext,
@@ -24,7 +24,7 @@ export async function executeWorkerTurnOp(
     runId,
     task,
     signal,
-    isHumanTakeover,
+    isHumanTurn: isHumanTakeover,
     ...(onProgress ? { onProgress } : {}),
     ...(onTextDelta ? { onTextDelta } : {}),
     ...(onToolActivity ? { onToolActivity } : {}),

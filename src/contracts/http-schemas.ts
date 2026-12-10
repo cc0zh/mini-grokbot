@@ -308,7 +308,7 @@ export const deskSendMessageBodySchema = z.strictObject({
   submissionId: id,
   text: nonblankText.refine((text) => !text.includes("\0")),
   topicId: id.optional(),
-  mode: z.enum(["steer", "takeover"]).optional(),
+  mode: z.enum(["steer"]).optional(),
 });
 
 export const deskBlockedToolAttemptSchema = z.strictObject({

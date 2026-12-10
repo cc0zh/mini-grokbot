@@ -65,7 +65,6 @@ export const deskActionBodySchema = z.union([
     decision: deskResolveAttentionDecisionSchema,
     note: z.string().trim().max(500).optional(),
   }),
-  z.strictObject({ action: z.literal("hand_back_worker"), workerId: id }),
   z.strictObject({ action: z.literal("stop_worker"), workerId: id }),
   z.strictObject({
     action: z.literal("handoff_session"),
@@ -218,7 +217,7 @@ export const httpEndpoints = {
       200: deskSendMessageResponseSchema,
       ...mutationErrors,
       404: apiError("thread_not_found"),
-      409: apiError("thread_busy", "worker_human_taken_over", "submission_conflict"),
+      409: apiError("thread_busy", "submission_conflict"),
     },
   },
   deskAction: {
@@ -252,9 +251,8 @@ export const httpEndpoints = {
       ),
       409: apiError(
         "attention_not_open",
-        "worker_human_taken_over",
+        "worker_human_busy",
         "topic_not_found",
-        "not_taken_over",
         "handoff_not_supported",
         "worker_running",
       ),

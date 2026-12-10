@@ -26,19 +26,37 @@ import {
 } from "../state/memory-mirror.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
+const activeMirrorSyncs = new Set<string>();
+const pendingMirrorResyncs = new Set<string>();
+
 export function syncMirrorsForScope(
   ctx: DeskRuntimeContext,
   scope: MemoryScope,
   topicId: string | null | undefined,
 ): void {
-  if (scope === "global") {
-    syncGlobalMemoryMirrors(ctx.db, ctx.globalMemoryDir);
+  const key = scope === "global" ? "global" : topicId ? `topic:${topicId}` : "";
+  if (!key) return;
+  if (activeMirrorSyncs.has(key)) {
+    pendingMirrorResyncs.add(key);
     return;
   }
-  if (!topicId) return;
-  const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
-  if (!topic) return;
-  syncTopicMemoryMirrors(ctx.db, topic.id, topic.title, topic.workspacePath);
+  activeMirrorSyncs.add(key);
+  try {
+    do {
+      pendingMirrorResyncs.delete(key);
+      if (scope === "global") {
+        syncGlobalMemoryMirrors(ctx.db, ctx.globalMemoryDir);
+      } else if (topicId) {
+        const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
+        if (topic) {
+          syncTopicMemoryMirrors(ctx.db, topic.id, topic.title, topic.workspacePath);
+        }
+      }
+    } while (pendingMirrorResyncs.has(key));
+  } finally {
+    activeMirrorSyncs.delete(key);
+    pendingMirrorResyncs.delete(key);
+  }
 }
 
 export function syncAllMirrorsForTopicOp(ctx: DeskRuntimeContext, topicId: string): void {

@@ -19,11 +19,6 @@ export const WORKER_STATE_META: Record<
     dotClass: "bg-success",
     badgeClass: "border-success/40 bg-success/10 text-success",
   },
-  human_taken_over: {
-    label: "旁路接管中",
-    dotClass: "bg-warning",
-    badgeClass: "border-warning/40 bg-warning/15 text-warning",
-  },
   waiting_user: {
     label: "待拍板",
     dotClass: "bg-warning",

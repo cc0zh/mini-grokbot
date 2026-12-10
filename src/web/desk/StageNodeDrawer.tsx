@@ -457,7 +457,13 @@ export function StageNodeDrawer({
                               </div>
                             ) : null}
                           </div>
-                        ) : null}
+                        ) : (
+                          <div>
+                            <span className="font-medium text-foreground">对话与状态：</span>
+                            仅恢复工作区文件并生成备份检查点；保留 Worker
+                            对话历史、当前状态与未处理的审核卡，并在上下文中追加非破坏性回退标注。
+                          </div>
+                        )}
                       </div>
 
                       {rewindPreview.agentMemoriesToRevert.length > 0 ? (

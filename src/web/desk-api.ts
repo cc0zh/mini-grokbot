@@ -181,12 +181,6 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async handBackWorker(workerId: string) {
-      return deskWorkerActionResponseSchema.parse(
-        await postAction({ action: "hand_back_worker", workerId }),
-      );
-    },
-
     async stopWorker(workerId: string) {
       return deskWorkerActionResponseSchema.parse(
         await postAction({ action: "stop_worker", workerId }),

@@ -8,14 +8,20 @@ import type {
   Schedule,
   ScheduleKind,
 } from "../contracts/index.js";
+import { AttentionPolicy, SchedulePolicy } from "../governance/execution-policies.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import { listActiveExperienceIndexForPrompt, listActiveRulesForPrompt } from "../state/memory.js";
+import { getTopicFocusLease } from "../state/runtime-state.js";
 import { dispatchWorker } from "./desk-actions.js";
 
 export type ScheduleEvaluationResult =
   | {
       executed: false;
-      reason: "schedule_not_found" | "schedule_not_active" | "worker_human_taken_over";
+      reason:
+        | "schedule_not_found"
+        | "schedule_not_active"
+        | "worker_human_busy"
+        | "focus_lease_active";
       attentionCreated: false;
     }
   | {
@@ -23,6 +29,13 @@ export type ScheduleEvaluationResult =
       changed: false;
       digestHash: string;
       attentionCreated: false;
+    }
+  | {
+      executed: true;
+      changed: true;
+      digestHash: string;
+      attentionCreated: false;
+      workerSessionId?: string;
     }
   | {
       executed: true;
@@ -266,54 +279,73 @@ export function evaluateSchedule(
     if (!schedule) {
       return { executed: false, reason: "schedule_not_found", attentionCreated: false };
     }
-    if (schedule.status !== "active") {
-      return { executed: false, reason: "schedule_not_active", attentionCreated: false };
+    const topic = store.getTopic(schedule.topicId);
+    const topicWorkers = store.listWorkerSessions(schedule.topicId);
+    const digestHash = sha256Hex(input.digestInput);
+    const nowMs = Date.now();
+    const focusLeaseExpiresAtMs = getTopicFocusLease(db, schedule.topicId);
+    const activeHumanWorkerIds = store.listActiveHumanWorkerIds();
+    const activeRunThreadIds = store.listActiveRunThreadIds();
+
+    const decision = SchedulePolicy.evaluateTick({
+      schedule,
+      topic: topic ? { id: topic.id, autoDispatch: topic.autoDispatch } : null,
+      topicWorkers,
+      digestHash,
+      nowMs,
+      focusLeaseExpiresAtMs,
+      activeHumanTurnWorkerIds: activeHumanWorkerIds,
+      activeRunThreadIds,
+      ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
+    });
+
+    if (decision.action === "skip") {
+      return { executed: false, reason: decision.reason, attentionCreated: false };
     }
-    if (schedule.workerSessionId) {
-      const worker = store.getWorkerSession(schedule.workerSessionId);
-      if (worker?.workerState === "human_taken_over") {
-        return { executed: false, reason: "worker_human_taken_over", attentionCreated: false };
-      }
-    } else {
-      const workers = store.listWorkerSessions(schedule.topicId);
-      if (workers.some((worker) => worker.workerState === "human_taken_over")) {
-        return { executed: false, reason: "worker_human_taken_over", attentionCreated: false };
-      }
+    if (decision.action === "backoff") {
+      store.updateScheduleStatus(schedule.id, "active", decision.nextRunAt);
+      return { executed: false, reason: decision.reason, attentionCreated: false };
     }
 
-    const digestHash = sha256Hex(input.digestInput);
-    const ranAt = new Date().toISOString();
+    const ranAt = new Date(nowMs).toISOString();
     const runRecord = {
       digestHash,
       ranAt,
-      markCompleted: schedule.kind === "once",
-      ...(input.nextRunAt !== undefined ? { nextRunAt: input.nextRunAt } : {}),
+      markCompleted: decision.markCompleted,
+      ...(input.nextRunAt !== undefined
+        ? { nextRunAt: input.nextRunAt }
+        : decision.nextRunAt !== null
+          ? { nextRunAt: decision.nextRunAt }
+          : {}),
     };
-    if (schedule.lastDigestHash === digestHash) {
+    if (decision.action === "noop") {
       store.recordScheduleRun(schedule.id, runRecord);
       return { executed: true, changed: false, digestHash, attentionCreated: false };
     }
 
-    const topic = store.getTopic(schedule.topicId);
-    const itemType: AttentionItemType =
-      input.wakeupType ?? (topic?.autoDispatch ? "READY_FOR_REVIEW" : "APPROVAL_DISPATCH");
     store.recordScheduleRun(schedule.id, runRecord);
     let dispatchedWorkerSessionId: string | undefined;
-    if (topic?.autoDispatch && !input.wakeupType) {
-      const dispatched = dispatchWorker(db, store, {
-        topicId: schedule.topicId,
-        task: schedule.taskPrompt,
-        prompt: schedule.taskPrompt,
-        ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
-        requestedBy: "schedule",
-        approvalConfirmed: true,
-      });
+    if (decision.dispatchMode === "auto_dispatch" && !decision.targetWorkerBusy) {
+      const dispatched = dispatchWorker(
+        db,
+        store,
+        {
+          topicId: schedule.topicId,
+          task: schedule.taskPrompt,
+          prompt: schedule.taskPrompt,
+          ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
+          requestedBy: "schedule",
+          approvalConfirmed: true,
+        },
+        { activeHumanTurnWorkerIds: activeHumanWorkerIds, activeRunThreadIds },
+      );
       if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
     }
-    const item = store.createAttentionItem({
-      type: itemType,
-      topicId: schedule.topicId,
-      workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
+
+    const attnPlan = AttentionPolicy.decideMutations({
+      kind: "schedule_digest_changed",
+      autoDispatch: Boolean(topic?.autoDispatch),
+      ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
       payload: {
         scheduleId: schedule.id,
         digestHash,
@@ -323,6 +355,21 @@ export function evaluateSchedule(
         ...(dispatchedWorkerSessionId ? { pendingCompletion: true } : {}),
         ...input.payload,
       },
+    });
+    if (!attnPlan.create) {
+      return {
+        executed: true,
+        changed: true,
+        digestHash,
+        attentionCreated: false,
+        ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
+      };
+    }
+    const item = store.createAttentionItem({
+      type: attnPlan.create.type,
+      topicId: schedule.topicId,
+      workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
+      payload: attnPlan.create.payload,
     });
     return {
       executed: true,

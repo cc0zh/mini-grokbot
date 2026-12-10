@@ -46,7 +46,7 @@ export class TaskWatchdog {
         "BEGIN",
       );
       for (const item of undelivered) {
-        if (this.ctx.activeWorkers.has(item.taskId)) continue;
+        if (this.ctx.liveHandles.has(item.taskId)) continue;
         if (this.ctx.callbackState.activeBatch.some((u) => u.workerSessionId === item.taskId)) {
           continue;
         }
@@ -83,7 +83,16 @@ export class TaskWatchdog {
         "BEGIN",
       );
       for (const candidate of stalledCandidates) {
-        if (this.ctx.activeWorkers.has(candidate.taskId) || candidate.activeExecCount > 0) {
+        const activeRun = this.ctx.store.transaction(
+          () => this.ctx.store.getActiveRunInfo(candidate.taskId),
+          "BEGIN",
+        );
+        if (
+          this.ctx.liveHandles.has(candidate.taskId) ||
+          candidate.activeExecCount > 0 ||
+          (activeRun?.activeExecCount ?? 0) > 0 ||
+          activeRun?.ownerKind === "human"
+        ) {
           continue;
         }
         const topic = this.ctx.store.transaction(

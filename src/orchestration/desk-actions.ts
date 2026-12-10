@@ -1,7 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   type AttentionItem,
-  type AttentionItemType,
   type CapabilityPackId,
   type DeskResolveAttentionDecision,
   type DeskResolveAttentionResponse,
@@ -11,13 +10,9 @@ import {
   type WorkerState,
   workerReceiptSchema,
 } from "../contracts/index.js";
+import { AttentionPolicy } from "../governance/execution-policies.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
-import {
-  bumpThreadEpoch,
-  clearTakeoverBaseline,
-  getTakeoverBaseline,
-  setAutoRetryCount,
-} from "../state/runtime-state.js";
+import { bumpThreadEpoch, setAutoRetryCount } from "../state/runtime-state.js";
 import { ensureTaskMeta, updateTaskMeta, validateTaskStage } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { type ApprovalPolicySlot, DefaultApprovalPolicySlot } from "./session-slots.js";
@@ -39,7 +34,8 @@ export type DispatchWorkerResult =
         | "topic_not_found"
         | "worker_not_found"
         | "cross_topic_denied"
-        | "worker_human_taken_over";
+        | "worker_human_busy"
+        | "worker_running";
     }
   | { accepted: false; code: "approval_required"; attentionItemId: string };
 
@@ -108,11 +104,20 @@ export function dispatchWorker(
     const parentId = input.originSessionId ?? secretary.id;
     const topicWorkers = store.listWorkerSessions(input.topicId);
     let targetWorker: WorkerSession | null = null;
+    const activeHumanWorkerIds =
+      options?.activeHumanTurnWorkerIds ?? store.listActiveHumanWorkerIds();
+    const activeRunThreadIds = options?.activeRunThreadIds ?? store.listActiveRunThreadIds();
     if (input.workerSessionId) {
       targetWorker = store.getWorkerSession(input.workerSessionId);
       if (!targetWorker) return { accepted: false, code: "worker_not_found" };
       if (targetWorker.topicId !== input.topicId) {
         return { accepted: false, code: "cross_topic_denied" };
+      }
+      if (activeHumanWorkerIds.has(targetWorker.id)) {
+        return { accepted: false, code: "worker_human_busy" };
+      }
+      if (targetWorker.workerState === "running" || activeRunThreadIds.has(targetWorker.id)) {
+        return { accepted: false, code: "worker_running" };
       }
     } else if (input.requestedBy === "secretary") {
       const indexMap = new Map(topicWorkers.map((w, idx) => [w.id, idx]));
@@ -144,12 +149,10 @@ export function dispatchWorker(
       ...(options?.focusLeaseActive !== undefined
         ? { focusLeaseActive: options.focusLeaseActive }
         : {}),
-      ...(options?.activeHumanTurnWorkerIds
-        ? { activeHumanTurnWorkerIds: options.activeHumanTurnWorkerIds }
-        : {}),
+      activeHumanTurnWorkerIds: activeHumanWorkerIds,
     });
     if (policyDecision === "deny") {
-      return { accepted: false, code: "worker_human_taken_over" };
+      return { accepted: false, code: "worker_human_busy" };
     }
     if (policyDecision === "require_approval") {
       const item = store.createAttentionItem({
@@ -234,31 +237,33 @@ export function recordWorkerReceipt(
     const worker = store.saveWorkerReceipt(workerSessionId, receipt, nextState);
     if (!worker) return null;
 
-    if (options.emitAttention === false) {
+    const payload: Record<string, unknown> = {
+      status: receipt.status,
+      summary: receipt.summary,
+      ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
+      ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
+      ...(receipt.changedFiles?.length ? { changedFiles: receipt.changedFiles } : {}),
+      ...(receipt.verification ? { verification: receipt.verification } : {}),
+      ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
+      ...options.extraPayload,
+    };
+    const plan = AttentionPolicy.decideMutations({
+      kind: "worker_receipt",
+      receiptStatus: receipt.status,
+      emitAttention: options.emitAttention,
+      payload,
+    });
+    for (const dismissType of plan.dismissTypes) {
+      store.resolveOpenAttentionForWorker(worker.id, dismissType, "dismissed");
+    }
+    if (!plan.create) {
       return { worker, receipt };
     }
-
-    store.resolveOpenAttentionForWorker(worker.id, "READY_FOR_REVIEW", "dismissed");
-    const attentionType: AttentionItemType =
-      receipt.status === "done"
-        ? "READY_FOR_REVIEW"
-        : receipt.status === "waiting_user"
-          ? "NEED_DECISION"
-          : "STALLED_OR_ERROR";
     const attentionItem = store.createAttentionItem({
-      type: attentionType,
+      type: plan.create.type,
       topicId: worker.topicId,
       workerSessionId: worker.id,
-      payload: {
-        status: receipt.status,
-        summary: receipt.summary,
-        ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
-        ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
-        ...(receipt.changedFiles?.length ? { changedFiles: receipt.changedFiles } : {}),
-        ...(receipt.verification ? { verification: receipt.verification } : {}),
-        ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
-        ...options.extraPayload,
-      },
+      payload: plan.create.payload,
     });
     return { worker, receipt, attentionItem };
   });
@@ -287,9 +292,10 @@ export function getWorkerReceipt(
 
 function mapDispatchFailure(code: Exclude<DispatchWorkerResult, { accepted: true }>["code"]): {
   status: 409;
-  code: "attention_not_open" | "worker_human_taken_over" | "topic_not_found";
+  code: "attention_not_open" | "worker_human_busy" | "worker_running" | "topic_not_found";
 } {
-  if (code === "worker_human_taken_over") return { status: 409, code: "worker_human_taken_over" };
+  if (code === "worker_human_busy") return { status: 409, code: "worker_human_busy" };
+  if (code === "worker_running") return { status: 409, code: "worker_running" };
   if (code === "topic_not_found") return { status: 409, code: "topic_not_found" };
   return { status: 409, code: "attention_not_open" };
 }
@@ -304,7 +310,7 @@ export function resolveAttentionItemOp(
   | { status: 404; code: "attention_not_found" }
   | {
       status: 409;
-      code: "attention_not_open" | "worker_human_taken_over" | "topic_not_found";
+      code: "attention_not_open" | "worker_human_busy" | "worker_running" | "topic_not_found";
     } {
   let launchTarget: { workerSessionId: string; task: string; topicId: string } | undefined;
 
@@ -313,7 +319,7 @@ export function resolveAttentionItemOp(
     | { status: 404; code: "attention_not_found" }
     | {
         status: 409;
-        code: "attention_not_open" | "worker_human_taken_over" | "topic_not_found";
+        code: "attention_not_open" | "worker_human_busy" | "worker_running" | "topic_not_found";
       }
   >(() => {
     const item = ctx.store.getAttentionItem(attentionId);
@@ -499,131 +505,31 @@ export function resolveAttentionItemOp(
   return result;
 }
 
-export function handBackWorkerOp(
-  ctx: DeskRuntimeContext,
-  workerId: string,
-):
-  | { status: 200; workerSession: WorkerSession }
-  | { status: 404; code: "worker_not_found" }
-  | { status: 409; code: "not_taken_over" | "worker_running" } {
-  const handbackContext = ctx.store.transaction(() => {
-    const worker = ctx.store.getWorkerSession(workerId);
-    if (!worker) return null;
-    const topic = ctx.store.getTopic(worker.topicId);
-    const msgs = ctx.store.listMessages(workerId);
-    return { worker, topic, msgs };
-  }, "BEGIN");
-
-  const handback = ctx.store.transaction(() => {
-    const target = ctx.store.getWorkerSession(workerId);
-    if (!target)
-      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
-    if (ctx.activeForeground.has(workerId) || ctx.activeWorkers.has(workerId)) {
-      return { ok: false as const, status: 409 as const, code: "worker_running" as const };
-    }
-    if (target.workerState !== "human_taken_over") {
-      return { ok: false as const, status: 409 as const, code: "not_taken_over" as const };
-    }
-    ctx.store.updateWorkerState(workerId, "idle");
-    const prev = getTakeoverBaseline(ctx.db, workerId);
-    clearTakeoverBaseline(ctx.db, workerId);
-    setAutoRetryCount(ctx.db, workerId, 0);
-    return { ok: true as const, baselineId: prev };
-  });
-  if (!handback.ok) {
-    return handback.status === 404
-      ? { status: 404, code: "worker_not_found" }
-      : { status: 409, code: handback.code };
-  }
-  const baselineId = handback.baselineId;
-
-  const worker = ctx.store.transaction(() => ctx.store.getWorkerSession(workerId), "BEGIN");
-  if (!worker) return { status: 404, code: "worker_not_found" };
-
-  if (handbackContext) {
-    const allMsgs = handbackContext.msgs;
-    const baseIdx = baselineId ? allMsgs.findIndex((m) => m.id === baselineId) : -1;
-    const takeoverMsgs = baseIdx >= 0 ? allMsgs.slice(baseIdx + 1) : allMsgs.slice(-6);
-    const recentUsers = takeoverMsgs
-      .filter((m) => m.author === "user")
-      .slice(-4)
-      .map((m) => m.text.replace(/\s+/g, " ").trim().slice(0, 70))
-      .filter(Boolean);
-    const recentBot = takeoverMsgs
-      .filter((m) => m.author === "bot")
-      .slice(-1)
-      .map((m) =>
-        m.text
-          .replace(/\s+/g, " ")
-          .trim()
-          .replace(/[。！!;；]+$/u, "")
-          .slice(0, 90),
-      );
-    const rawSummary = [
-      recentUsers.length > 0 ? `旁路约束/指令：${recentUsers.join(" | ")}` : "用户已结束旁路接管",
-      recentBot.length > 0 ? `处理结果：${recentBot[0]}` : "",
-    ]
-      .filter(Boolean)
-      .join("；");
-    const summary = [...rawSummary].slice(0, 350).join("");
-    const topicTitle = handbackContext.topic?.title ?? worker.topicId;
-
-    ctx.enqueueDeskUpdate(`worker:${worker.id}`, {
-      kind: "worker_handback",
-      wakeSecretary: true,
-      topicId: worker.topicId,
-      topicTitle,
-      workerSessionId: worker.id,
-      workerName: worker.name,
-      summary,
-      blocker: null,
-      timestamp: new Date().toISOString(),
-    });
-  }
-
-  ctx.emitUpdate("worker_updated", {
-    topicId: worker.topicId,
-    threadId: worker.id,
-    workerSessionId: worker.id,
-  });
-  return { status: 200, workerSession: worker };
-}
-
 export function stopWorkerOp(
   ctx: DeskRuntimeContext,
   workerId: string,
 ):
   | { status: 200; workerSession: WorkerSession }
   | { status: 404; code: "worker_not_found" }
-  | { status: 409; code: "worker_human_taken_over" } {
+  | { status: 409; code: "worker_human_busy" } {
   const stopped = ctx.store.transaction(() => {
     const target = ctx.store.getWorkerSession(workerId);
     if (!target)
       return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
-    if (target.workerState === "human_taken_over" || ctx.activeHumanTurns?.has(workerId)) {
-      return { ok: false as const, status: 409 as const, code: "worker_human_taken_over" as const };
+    if (ctx.store.isHumanRunning(workerId)) {
+      return { ok: false as const, status: 409 as const, code: "worker_human_busy" as const };
     }
     bumpThreadEpoch(ctx.db, workerId);
     ctx.store.updateWorkerState(workerId, "paused");
+    ctx.store.failAllRunningRuns(workerId, "interrupted");
     return { ok: true as const };
   });
   if (!stopped.ok) {
     return stopped.status === 404
       ? { status: 404, code: "worker_not_found" }
-      : { status: 409, code: "worker_human_taken_over" };
+      : { status: 409, code: "worker_human_busy" };
   }
-  const active = ctx.activeWorkers.get(workerId);
-  if (active) {
-    active.watchdog?.dispose();
-    active.controller.abort();
-    ctx.activeWorkers.delete(workerId);
-  }
-  ctx.store.transaction(() => {
-    const activeRunId = ctx.store.getActiveRunId(workerId);
-    if (activeRunId) {
-      ctx.store.failDeskRun(workerId, activeRunId, "interrupted");
-    }
-  });
+  ctx.liveHandles.abort(workerId, new Error("worker_stopped"));
   const worker = ctx.store.transaction(() => ctx.store.getWorkerSession(workerId), "BEGIN");
   if (!worker) return { status: 404, code: "worker_not_found" };
   ctx.emitUpdate("worker_updated", {

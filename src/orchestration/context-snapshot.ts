@@ -60,7 +60,7 @@ export interface RawWorkerContextData {
   memoryIndex: readonly MemorySummaryItem[];
   recentCheckpoints: readonly RawCheckpointRelay[];
   hasActiveRun: boolean;
-  isHumanTakeover: boolean;
+  isHumanTurn: boolean;
 }
 
 export type RawSessionContextData = RawDispatcherContextData | RawWorkerContextData;
@@ -73,11 +73,10 @@ export interface CollectedSessionContextData {
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
   running: 0,
   waiting_user: 1,
-  human_taken_over: 2,
-  stalled: 3,
-  paused: 4,
-  idle: 5,
-  done: 6,
+  stalled: 2,
+  paused: 3,
+  idle: 4,
+  done: 5,
 };
 
 function buildDispatcherData(
@@ -155,7 +154,7 @@ function buildWorkerData(
     memoryIndex,
     recentCheckpoints,
     hasActiveRun: Boolean(store.getActiveRunId(worker.id)),
-    isHumanTakeover: worker.workerState === "human_taken_over",
+    isHumanTurn: store.isHumanRunning(worker.id),
   };
 }
 

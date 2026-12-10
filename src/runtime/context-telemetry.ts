@@ -349,7 +349,7 @@ function computeWorkerMetrics(
     topicId: data.topic.id,
     workerName: data.worker.name,
     stages: data.topic.stages,
-    isHumanTakeover: data.isHumanTakeover,
+    isHumanTurn: data.isHumanTurn,
   });
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
@@ -458,7 +458,7 @@ function computeWorkerMetrics(
       details: [
         {
           id: "worker_prompt",
-          label: data.isHumanTakeover ? "旁路接管执行指令" : "后台 Worker 执行纪律",
+          label: data.isHumanTurn ? "直接对话执行指令" : "后台 Worker 执行纪律",
           tokens: systemPromptTokens,
         },
       ],

@@ -53,7 +53,7 @@ export interface WorkspaceToolHooks {
   ): unknown;
   runProjectScript(
     workspacePath: string | null,
-    input: { command: string; args?: string[]; timeoutMs?: number },
+    input: { command: string; args?: string[]; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<unknown> | unknown;
 }
 
@@ -191,7 +191,10 @@ export async function executeWorkerTurn({
         : { ok: false, code: "workspace_not_bound" },
     runProjectScript: async (args) => {
       const res = workspaceHooks
-        ? await workspaceHooks.runProjectScript(input.topic.workspacePath, args)
+        ? await workspaceHooks.runProjectScript(input.topic.workspacePath, {
+            ...args,
+            signal: input.signal,
+          })
         : { ok: false, code: "workspace_not_bound" };
       recordScriptVerification(args.command, res);
       return res;
@@ -239,7 +242,7 @@ export async function executeWorkerTurn({
     topicId: input.topic.id,
     workerName: input.worker.name,
     stages: input.topic.stages,
-    isHumanTakeover: input.isHumanTakeover,
+    isHumanTurn: input.isHumanTurn,
   });
 
   const workerPrompt = buildWorkerUserPrompt({

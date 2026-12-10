@@ -2,12 +2,10 @@ import {
   ArrowLeft,
   BookMarked,
   FolderOpen,
-  Hand,
   LayoutGrid,
   MessageSquare,
   RefreshCw,
   RotateCcw,
-  Undo2,
 } from "lucide-react";
 import { MotionConfig } from "motion/react";
 import { useCallback, useEffect, useState } from "react";
@@ -340,12 +338,6 @@ export function CommandDeskApp({
                           阶段：{activeWorker.taskMeta.stage}
                         </span>
                       ) : null}
-                      {activeWorker.workerState === "human_taken_over" ? (
-                        <span className="inline-flex items-center gap-1 text-warning">
-                          <Hand size={12} />
-                          <span>已由你直接接管，秘书自动派发已退避</span>
-                        </span>
-                      ) : null}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -361,19 +353,6 @@ export function CommandDeskApp({
                         <RotateCcw size={11} />
                         <span>查看检查点 / 回退</span>
                       </button>
-
-                      {activeWorker.workerState === "human_taken_over" ? (
-                        <button
-                          type="button"
-                          data-testid="hand-back-btn"
-                          disabled={store.busyActionId === activeWorker.id}
-                          onClick={() => void store.handBackWorker(activeWorker.id)}
-                          className="apple-press inline-flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
-                        >
-                          <Undo2 size={12} />
-                          <span>交回秘书管理</span>
-                        </button>
-                      ) : null}
                     </div>
                   </div>
                 ) : null}

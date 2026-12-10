@@ -8,6 +8,14 @@ export type DeskSseDataMap = {
   [Name in DeskSseEventName]: Extract<DeskSseEvent, { event: Name }>["data"];
 };
 
+export class EventCursorResetError extends Error {
+  readonly code = "event_cursor_reset" as const;
+  constructor(message = "Event stream cursor was evicted from buffer") {
+    super(message);
+    this.name = "EventCursorResetError";
+  }
+}
+
 export class DeskEventBus {
   readonly eventEpoch = randomUUID();
   private seq = 0;
@@ -19,8 +27,12 @@ export class DeskEventBus {
     return this.seq;
   }
 
+  floorCursor(): number {
+    return this.floor;
+  }
+
   accepts(epoch: string | undefined, cursor: number): boolean {
-    if (cursor === 0 && (epoch === undefined || epoch === this.eventEpoch)) return true;
+    if (epoch === undefined) return true;
     return epoch === this.eventEpoch && cursor <= this.seq && cursor >= this.floor;
   }
 
@@ -40,12 +52,23 @@ export class DeskEventBus {
     return frame;
   }
 
-  async *follow(cursor: number, signal: AbortSignal) {
-    if (cursor < this.floor) cursor = this.floor;
+  async *follow(
+    cursor: number,
+    signal: AbortSignal,
+    options?: { strictCursor?: boolean },
+  ): AsyncGenerator<DeskSseEvent | null, void, void> {
+    const strict = Boolean(options?.strictCursor);
+    if (strict && cursor < this.floor) {
+      throw new EventCursorResetError();
+    }
+    let current = strict ? cursor : Math.max(cursor, this.floor);
     while (!signal.aborted) {
-      const next = this.buffer.find((item) => item.id > cursor);
+      if (this.floor > current) {
+        throw new EventCursorResetError();
+      }
+      const next = this.buffer.find((item) => item.id > current);
       if (next) {
-        cursor = next.id;
+        current = next.id;
         yield next;
         continue;
       }

@@ -83,6 +83,8 @@ const RAW_TEXT_COLUMNS = new Map([
       "started_at",
       "ended_at",
       "failure_code",
+      "owner_kind",
+      "last_heartbeat_at",
     ]),
   ],
   ["messages", new Set(["thread_id", "id", "created_at", "bot_id", "run_id"])],
@@ -149,6 +151,18 @@ const RAW_TEXT_COLUMNS = new Map([
     ]),
   ],
   ["runtime_queue", new Set(["queue_kind", "scope_key", "item_key", "payload_json", "created_at"])],
+  [
+    "rewind_journal",
+    new Set([
+      "id",
+      "topic_id",
+      "checkpoint_id",
+      "stage_dir",
+      "workspace_path",
+      "status",
+      "created_at",
+    ]),
+  ],
 ]);
 
 const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");
@@ -621,7 +635,7 @@ function checkDbSchemaTextColumns(relPath, sf) {
   if (relPath !== "src/state/db.ts") return [];
   const violations = [];
   const checkCol = (table, col, line) => {
-    if (table.endsWith("_v19")) return;
+    if (/_v\d+$/.test(table)) return;
     const isEncoded = ENCODED_COLUMNS.get(table)?.has(col) ?? false;
     const isRaw = RAW_TEXT_COLUMNS.get(table)?.has(col) ?? false;
     if (!isEncoded && !isRaw) {

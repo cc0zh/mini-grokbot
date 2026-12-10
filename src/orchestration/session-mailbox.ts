@@ -38,7 +38,7 @@ export interface AdmittedHumanTurn {
 export interface DeliverSignalOptions {
   submissionId?: string;
   topicId?: string;
-  mode?: "steer" | "takeover";
+  mode?: "steer";
   onAdmittedHumanTurn?: (admitted: AdmittedHumanTurn) => void;
 }
 
@@ -57,9 +57,69 @@ export type DeliverSignalResult =
         | "thread_not_found"
         | "worker_not_found"
         | "worker_not_running"
-        | "worker_human_taken_over"
+        | "worker_human_busy"
         | "submission_conflict";
     };
+
+function deliverSecretarySteer(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  text: string,
+): DeliverSignalResult {
+  const check = ctx.store.transaction<
+    | { ok: true; worker: WorkerSession }
+    | {
+        ok: false;
+        status: 404 | 409;
+        code: "worker_not_found" | "worker_human_busy" | "worker_not_running";
+      }
+  >(() => {
+    const worker = ctx.store.getWorkerSession(threadId);
+    if (!worker) return { ok: false, status: 404, code: "worker_not_found" };
+    const activeRun = ctx.store.getActiveRunInfo(threadId);
+    if (activeRun?.ownerKind === "human") {
+      return { ok: false, status: 409, code: "worker_human_busy" };
+    }
+    if (!activeRun || worker.workerState !== "running") {
+      return { ok: false, status: 409, code: "worker_not_running" };
+    }
+    if (!ctx.liveHandles.trySteer(threadId, text)) {
+      return { ok: false, status: 409, code: "worker_not_running" };
+    }
+    return { ok: true, worker };
+  });
+  if (!check.ok) return check;
+
+  const userMessage = ctx.store.transaction(() => {
+    const msgId = ctx.store.appendUserMessage(threadId, text);
+    touchTaskHeartbeat(ctx.db, threadId);
+    ctx.store.touchRunHeartbeat(threadId);
+    return {
+      author: "user" as const,
+      id: msgId,
+      text,
+      createdAt: new Date().toISOString(),
+    };
+  });
+  ctx.emitUpdate("message_committed", {
+    threadId,
+    topicId: check.worker.topicId,
+    workerSessionId: check.worker.id,
+  });
+  return {
+    ok: true,
+    delivered: "steered",
+    workerSessionId: check.worker.id,
+    workerState: check.worker.workerState,
+    response: {
+      userMessage,
+      assistantMessage: null,
+      workerSession: check.worker,
+      attentionItem: null,
+      blockedToolAttempts: [],
+    },
+  };
+}
 
 export function deliverSignal(
   ctx: DeskRuntimeContext,
@@ -69,63 +129,7 @@ export function deliverSignal(
   options?: DeliverSignalOptions,
 ): DeliverSignalResult {
   if (source === "secretary") {
-    const check = ctx.store.transaction<
-      | { ok: true; worker: WorkerSession }
-      | {
-          ok: false;
-          status: 404 | 409;
-          code: "worker_not_found" | "worker_human_taken_over" | "worker_not_running";
-        }
-    >(() => {
-      const worker = ctx.store.getWorkerSession(threadId);
-      if (!worker) return { ok: false, status: 404, code: "worker_not_found" };
-      if (ctx.activeHumanTurns?.has(threadId) || worker.workerState === "human_taken_over") {
-        return { ok: false, status: 409, code: "worker_human_taken_over" };
-      }
-      const hasActiveRun =
-        ctx.activeWorkers.has(threadId) ||
-        ctx.activeForeground.has(threadId) ||
-        Boolean(ctx.store.getActiveRunId(threadId));
-      const handler = ctx.activeSteerHandlers.get(threadId);
-      if (!hasActiveRun || !handler || worker.workerState !== "running") {
-        return { ok: false, status: 409, code: "worker_not_running" };
-      }
-      return { ok: true, worker };
-    });
-    if (!check.ok) return check;
-
-    const steered = ctx.activeSteerHandlers.get(threadId)?.(text) ?? false;
-    if (!steered) {
-      return { ok: false, status: 409, code: "worker_not_running" };
-    }
-    const userMessage = ctx.store.transaction(() => {
-      const msgId = ctx.store.appendUserMessage(threadId, text);
-      touchTaskHeartbeat(ctx.db, threadId);
-      return {
-        author: "user" as const,
-        id: msgId,
-        text,
-        createdAt: new Date().toISOString(),
-      };
-    });
-    ctx.emitUpdate("message_committed", {
-      threadId,
-      topicId: check.worker.topicId,
-      workerSessionId: check.worker.id,
-    });
-    return {
-      ok: true,
-      delivered: "steered",
-      workerSessionId: check.worker.id,
-      workerState: check.worker.workerState,
-      response: {
-        userMessage,
-        assistantMessage: null,
-        workerSession: check.worker,
-        attentionItem: null,
-        blockedToolAttempts: [],
-      },
-    };
+    return deliverSecretarySteer(ctx, threadId, text);
   }
 
   if (threadId === "secretary") {
@@ -137,7 +141,11 @@ export function deliverSignal(
     | { kind: "replay"; data: DeskSendMessageResponse }
     | {
         kind: "steered";
-        sessionKind: SessionKind;
+        userMessage: UserMessage;
+        worker: WorkerSession | null;
+      }
+    | {
+        kind: "queued";
         userMessage: UserMessage;
         worker: WorkerSession | null;
       }
@@ -183,41 +191,62 @@ export function deliverSignal(
 
     ctx.ensureSystemBots();
 
-    const activeWorkerWithSteer =
-      kind === "worker" && ctx.activeWorkers.has(threadId) && ctx.activeSteerHandlers.has(threadId);
-    if (ctx.activeForeground.has(threadId) || activeWorkerWithSteer) {
-      const msgId = ctx.store.appendUserMessage(threadId, text);
-      const userMessage: UserMessage = {
+    const activeRun = ctx.store.getActiveRunInfo(threadId);
+    const shouldTrySteer =
+      activeRun !== null &&
+      (activeRun.ownerKind === "human" ||
+        (kind === "worker" && ctx.liveHandles.has(threadId)) ||
+        options?.mode === "steer");
+    if (shouldTrySteer) {
+      const worker = kind === "worker" ? ctx.store.getWorkerSession(threadId) : null;
+      if (ctx.liveHandles.trySteer(threadId, text)) {
+        const msgId = ctx.store.appendUserMessage(threadId, text);
+        const userMessage: UserMessage = {
+          author: "user",
+          id: msgId,
+          text,
+          createdAt: new Date().toISOString(),
+        };
+        if (worker) touchTaskHeartbeat(ctx.db, threadId);
+        ctx.store.touchRunHeartbeat(threadId);
+        const response: DeskSendMessageResponse = {
+          userMessage,
+          assistantMessage: null,
+          workerSession: worker,
+          attentionItem: null,
+          blockedToolAttempts: [],
+        };
+        saveSteeredReceipt(ctx.db, threadId, submissionId, text, response);
+        return { kind: "steered", userMessage, worker };
+      }
+      const queuedMessage: UserMessage = {
         author: "user",
-        id: msgId,
+        id: `queued-${randomUUID()}`,
         text,
         createdAt: new Date().toISOString(),
       };
-      const worker = kind === "worker" ? ctx.store.getWorkerSession(threadId) : null;
-      if (worker) {
-        touchTaskHeartbeat(ctx.db, threadId);
-      }
-      return {
-        kind: "steered",
-        sessionKind: kind,
-        userMessage,
-        worker,
+      enqueuePendingUserMessage(ctx.db, {
+        threadId,
+        submissionId,
+        text,
+        ...(options?.topicId ? { topicId: options.topicId } : {}),
+        message: queuedMessage,
+      });
+      const response: DeskSendMessageResponse = {
+        userMessage: queuedMessage,
+        assistantMessage: null,
+        workerSession: worker,
+        attentionItem: null,
+        blockedToolAttempts: [],
       };
+      saveSteeredReceipt(ctx.db, threadId, submissionId, text, response);
+      return { kind: "queued", userMessage: queuedMessage, worker };
     }
 
     if (kind === "worker") {
-      const runningBg = ctx.activeWorkers.get(threadId);
-      if (runningBg) {
-        runningBg.watchdog?.dispose();
-        runningBg.controller.abort();
-        ctx.activeWorkers.delete(threadId);
-        ctx.activeSteerHandlers.delete(threadId);
-      }
+      ctx.liveHandles.abort(threadId, new Error("preempted_by_human"));
       setAutoRetryCount(ctx.db, threadId, 0);
-      const activeRunId = ctx.store.getActiveRunId(threadId);
-      if (activeRunId) {
-        ctx.store.failDeskRun(threadId, activeRunId, "interrupted");
-      }
+      ctx.store.failAllRunningRuns(threadId, "interrupted");
       const worker = ctx.store.updateWorkerState(threadId, "running");
       if (!worker) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
       const topic = ctx.store.getTopic(worker.topicId);
@@ -229,6 +258,7 @@ export function deliverSignal(
         botId: DESK_WORKER_BOT_ID,
         submissionId,
         userText: text,
+        ownerKind: "human",
       });
       return {
         kind: "admitted",
@@ -249,6 +279,7 @@ export function deliverSignal(
       }
     }
 
+    ctx.liveHandles.abort(threadId, new Error("preempted_by_human"));
     ctx.store.failAllRunningRuns(threadId, "interrupted");
     resetAllAutoRetryCounts(ctx.db);
     const epoch = bumpThreadEpoch(ctx.db, threadId);
@@ -257,6 +288,7 @@ export function deliverSignal(
       botId: DESK_SECRETARY_BOT_ID,
       submissionId,
       userText: text,
+      ownerKind: "human",
     });
     return {
       kind: "admitted",
@@ -273,42 +305,28 @@ export function deliverSignal(
     return { ok: true, delivered: "replay", response: admission.data };
   }
 
-  if (admission.kind === "steered") {
+  if (admission.kind === "steered" || admission.kind === "queued") {
     if (admission.worker) {
       ctx.touchTopicFocusLease(admission.worker.topicId);
     }
-    const response: DeskSendMessageResponse = {
-      userMessage: admission.userMessage,
-      assistantMessage: null,
-      workerSession: admission.worker,
-      attentionItem: null,
-      blockedToolAttempts: [],
-    };
-    ctx.store.transaction(() => {
-      saveSteeredReceipt(ctx.db, threadId, submissionId, text, response);
-    });
-    ctx.emitUpdate("message_committed", {
-      threadId,
-      ...(admission.worker
-        ? { topicId: admission.worker.topicId, workerSessionId: admission.worker.id }
-        : {}),
-    });
-    const delivered = ctx.activeSteerHandlers.get(threadId)?.(text) ?? false;
-    if (!delivered) {
-      ctx.store.transaction(() => {
-        enqueuePendingUserMessage(ctx.db, {
-          threadId,
-          submissionId,
-          text,
-          ...(options?.topicId ? { topicId: options.topicId } : {}),
-          message: admission.userMessage,
-        });
+    if (admission.kind === "steered") {
+      ctx.emitUpdate("message_committed", {
+        threadId,
+        ...(admission.worker
+          ? { topicId: admission.worker.topicId, workerSessionId: admission.worker.id }
+          : {}),
       });
     }
     return {
       ok: true,
-      delivered: delivered ? "steered" : "queued",
-      response,
+      delivered: admission.kind,
+      response: {
+        userMessage: admission.userMessage,
+        assistantMessage: null,
+        workerSession: admission.worker,
+        attentionItem: null,
+        blockedToolAttempts: [],
+      },
       ...(admission.worker
         ? { workerSessionId: admission.worker.id, workerState: admission.worker.workerState }
         : {}),
@@ -353,7 +371,7 @@ export function steerWorkerOp(
       code:
         | "worker_not_found"
         | "worker_not_running"
-        | "worker_human_taken_over"
+        | "worker_human_busy"
         | "thread_not_found"
         | "submission_conflict";
     } {

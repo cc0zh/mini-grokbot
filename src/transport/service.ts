@@ -16,7 +16,8 @@ import {
 } from "../governance/capabilities.js";
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
-import { createDeskAgentRunner, runSessionLoopPort } from "../runtime/command-desk-agent.js";
+import { EventCursorResetError } from "../orchestration/desk-events.js";
+import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
@@ -121,6 +122,7 @@ export function createService({
             command: input.command,
             ...(input.args ? { args: input.args } : {}),
             ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+            ...(input.signal ? { signal: input.signal } : {}),
             env,
           }),
       },
@@ -131,9 +133,7 @@ export function createService({
     const defaultWorkspacesDir =
       env.DESK_WORKSPACES_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
-    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir, defaultWorkspacesDir, {
-      sessionLoop: runSessionLoopPort,
-    });
+    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir, defaultWorkspacesDir);
   } catch (error) {
     db.close();
     throw error;
@@ -186,16 +186,26 @@ export function createService({
       stream.onAbort(() => disconnected.abort());
       const signal = AbortSignal.any([disconnected.signal, shutdown.signal]);
       await stream.write(": connected\n\n");
-      for await (const frame of desk.events.follow(cursor, signal)) {
-        if (frame) {
-          await stream.writeSSE({
-            id: `${desk.events.eventEpoch}:${frame.id}`,
-            event: frame.event,
-            data: JSON.stringify(frame.data),
-          });
-        } else {
-          await stream.write(": keepalive\n\n");
+      try {
+        for await (const frame of desk.events.follow(cursor, signal, {
+          strictCursor: epoch !== undefined,
+        })) {
+          if (frame) {
+            await stream.writeSSE({
+              id: `${desk.events.eventEpoch}:${frame.id}`,
+              event: frame.event,
+              data: JSON.stringify(frame.data),
+            });
+          } else {
+            await stream.write(": keepalive\n\n");
+          }
         }
+      } catch (err) {
+        if (err instanceof EventCursorResetError) {
+          await stream.write(": event_cursor_reset\n\n");
+          return;
+        }
+        throw err;
       }
     });
     response.headers.set("Cache-Control", "no-store");
@@ -411,12 +421,6 @@ export function createService({
       const res = desk.resolveAttentionItem(act.attentionId, act.decision, act.note);
       return res.status === 200
         ? c.json(ep.deskAction.json[200].parse(res.data), 200)
-        : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
-    }
-    if (act.action === "hand_back_worker") {
-      const res = desk.handBackWorker(act.workerId);
-      return res.status === 200
-        ? c.json(ep.deskAction.json[200].parse({ workerSession: res.workerSession }), 200)
         : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
     }
     if (act.action === "stop_worker") {

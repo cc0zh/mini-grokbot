@@ -21,7 +21,7 @@ import type {
   UpdateTopicBody,
   WorkerSession,
 } from "../contracts/index.js";
-import type { RunSessionLoopPort } from "../runtime/session-loop.js";
+
 import { CommandDeskStore } from "../state/command-desk.js";
 import {
   deleteTopicFocusLease,
@@ -37,7 +37,6 @@ import {
 } from "../state/standalone-sessions.js";
 import {
   dispatchWorker,
-  handBackWorkerOp,
   recordWorkerReceipt,
   resolveAttentionItemOp,
   stopWorkerOp,
@@ -53,6 +52,7 @@ import {
   type DeskToolActivityEvent,
   parsePositiveIntEnv,
 } from "./desk-types.js";
+import { LiveHandleRegistry } from "./live-handles.js";
 import {
   createMemoryOp,
   deleteMemoryOp,
@@ -61,7 +61,7 @@ import {
   syncAllMirrorsForTopicOp,
   updateMemoryOp,
 } from "./memory-operations.js";
-import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
+import type { RunWatchdogLimits } from "./run-watchdog.js";
 import {
   createScheduleOp,
   deleteScheduleOp,
@@ -97,13 +97,7 @@ export * from "./desk-types.js";
 export class DeskCoordinator {
   readonly store: CommandDeskStore;
   readonly events = new DeskEventBus();
-  private readonly activeWorkers = new Map<
-    string,
-    { controller: AbortController; watchdog?: RunWatchdog }
-  >();
-  private readonly activeForeground = new Set<string>();
-  private readonly activeHumanTurns = new Set<string>();
-  private readonly activeSteerHandlers = new Map<string, (text: string) => boolean>();
+  private readonly liveHandles = new LiveHandleRegistry();
   private readonly callbackState: DeskCallbackState = {
     activeDrain: null,
     activeController: null,
@@ -122,7 +116,7 @@ export class DeskCoordinator {
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
-    options?: { sessionLoop?: RunSessionLoopPort; slots?: Partial<SessionSlots> },
+    options?: { slots?: Partial<SessionSlots> },
   ) {
     this.store = new CommandDeskStore(db);
     this.ctx = {
@@ -134,11 +128,7 @@ export class DeskCoordinator {
       globalMemoryDir: this.globalMemoryDir,
       defaultWorkspacesDir: this.defaultWorkspacesDir,
       createTopic: (input) => this.createTopic(input),
-      activeWorkers: this.activeWorkers,
-      activeForeground: this.activeForeground,
-      activeHumanTurns: this.activeHumanTurns,
-      activeSteerHandlers: this.activeSteerHandlers,
-      ...(options?.sessionLoop ? { sessionLoop: options.sessionLoop } : {}),
+      liveHandles: this.liveHandles,
       callbackState: this.callbackState,
       isClosed: () => this.closed,
       readWatchdogLimits: () => this.readWatchdogLimits(),
@@ -220,8 +210,14 @@ export class DeskCoordinator {
   dispatchWorker = (input: Parameters<typeof dispatchWorker>[2]) =>
     dispatchWorker(this.db, this.store, input, {
       approvalPolicy: this.kernel.slots.approvalPolicy,
-      activeRunThreadIds: new Set<string>([...this.activeWorkers.keys(), ...this.activeForeground]),
-      activeHumanTurnWorkerIds: this.activeHumanTurns,
+      activeRunThreadIds: this.store.transaction(
+        () => this.store.listActiveRunThreadIds(),
+        "BEGIN",
+      ),
+      activeHumanTurnWorkerIds: this.store.transaction(
+        () => this.store.listActiveHumanWorkerIds(),
+        "BEGIN",
+      ),
       focusLeaseActive: this.isTopicFocusLeaseActive(input.topicId),
     });
   recordWorkerReceipt = (
@@ -303,7 +299,7 @@ export class DeskCoordinator {
       for (const item of batch) {
         const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
         if (!hasPendingUpdate(this.db, key)) {
-          upsertPendingUpdate(this.db, key, { ...item, wakeSecretary: false });
+          upsertPendingUpdate(this.db, key, item);
         }
       }
     });
@@ -463,7 +459,6 @@ export class DeskCoordinator {
     decision: DeskResolveAttentionDecision,
     note?: string,
   ) => resolveAttentionItemOp(this.ctx, attentionId, decision, note);
-  handBackWorker = (workerId: string) => handBackWorkerOp(this.ctx, workerId);
 
   listMemory = (filter?: Parameters<typeof listMemoryOp>[1]) => listMemoryOp(this.ctx, filter);
 
@@ -566,7 +561,7 @@ export class DeskCoordinator {
     runId: string,
     task: string,
     signal: AbortSignal,
-    isHumanTakeover: boolean,
+    isHumanTurn: boolean,
     onProgress?: (cause: "model" | "text" | "tool") => void,
     onTextDelta?: (delta: string) => void,
     onToolActivity?: (evt: DeskToolActivityEvent) => void,
@@ -578,7 +573,7 @@ export class DeskCoordinator {
       runId,
       task,
       signal,
-      isHumanTakeover,
+      isHumanTurn,
       ...(onProgress ? { onProgress } : {}),
       ...(onTextDelta ? { onTextDelta } : {}),
       ...(onToolActivity ? { onToolActivity } : {}),
@@ -599,10 +594,6 @@ export class DeskCoordinator {
     this.taskWatchdog.stop();
     this.callbackState.activeController?.abort(new Error("coordinator_stopped"));
     this.callbackState.activeController = null;
-    for (const active of this.activeWorkers.values()) {
-      active.watchdog?.dispose();
-      active.controller.abort();
-    }
-    this.activeWorkers.clear();
+    this.liveHandles.abortAll(new Error("coordinator_stopped"));
   }
 }

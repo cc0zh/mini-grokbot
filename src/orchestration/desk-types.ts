@@ -9,6 +9,7 @@ import type {
   MemoryItem,
   MemorySummaryItem,
   Message,
+  SessionActivityEvent,
   SessionKind,
   TaskLifecycleMode,
   TaskTodo,
@@ -16,11 +17,11 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../contracts/index.js";
-import type { RunSessionLoopPort, SessionActivityEvent } from "../runtime/session-loop.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "./desk-actions.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
-import type { RunWatchdog, RunWatchdogLimits } from "./run-watchdog.js";
+import type { LiveHandleRegistry } from "./live-handles.js";
+import type { RunWatchdogLimits } from "./run-watchdog.js";
 
 export const MAX_CALLBACK_AUTO_RETRIES = 1;
 export const DESK_SECRETARY_BOT_ID = "desk-secretary";
@@ -76,7 +77,6 @@ export type DeskQueuedUpdateKind =
   | "worker_stalled"
   | "worker_error"
   | "worker_interrupted"
-  | "worker_handback"
   | "dispatch_canceled";
 
 export interface DeskQueuedUpdate {
@@ -160,6 +160,7 @@ export interface SecretaryTurnInput {
   runId: string;
   threadId: string;
   sessionKind?: SessionKind;
+  actorTopicId?: string | null;
   handoffSummary?: string | null;
   hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   inputText: string;
@@ -206,7 +207,7 @@ export interface WorkerTurnInput {
   history: readonly Message[];
   handoffSummary?: string | null;
   signal: AbortSignal;
-  isHumanTakeover: boolean;
+  isHumanTurn: boolean;
   hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   memoryIndex?: readonly MemorySummaryItem[];
   recentCheckpoints?: ReadonlyArray<{
@@ -296,11 +297,7 @@ export interface DeskRuntimeContext {
   readonly globalMemoryDir: string | null;
   readonly defaultWorkspacesDir: string | null;
   createTopic(input: CreateTopicBody): DeskTopicView;
-  readonly activeWorkers: Map<string, { controller: AbortController; watchdog?: RunWatchdog }>;
-  readonly activeForeground: Set<string>;
-  readonly activeHumanTurns?: Set<string>;
-  readonly activeSteerHandlers: Map<string, (text: string) => boolean>;
-  readonly sessionLoop?: RunSessionLoopPort;
+  readonly liveHandles: LiveHandleRegistry;
   readonly callbackState: DeskCallbackState;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;

@@ -11,6 +11,7 @@ import {
   memorySourceSchema,
   memoryStatusSchema,
   runFailureSchema,
+  runOwnerKindSchema,
   runStatusSchema,
   scheduleKindSchema,
   scheduleStatusSchema,
@@ -24,6 +25,7 @@ const sqlEnum = (values: readonly string[]) => values.map((v) => `'${v}'`).join(
 const colors = sqlEnum(botColorSchema.options);
 const runStatuses = sqlEnum(runStatusSchema.options);
 const runFailures = sqlEnum(runFailureSchema.options);
+const runOwnerKinds = sqlEnum(runOwnerKindSchema.options);
 const sessionKinds = sqlEnum(sessionKindSchema.options);
 const workerStates = sqlEnum(workerStateSchema.options);
 const attentionTypes = sqlEnum(attentionItemTypeSchema.options);
@@ -35,7 +37,7 @@ const memoryKinds = sqlEnum(memoryKindSchema.options);
 const memorySources = sqlEnum(memorySourceSchema.options);
 const memoryStatuses = sqlEnum(memoryStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-export const SCHEMA_VERSION = 20;
+export const SCHEMA_VERSION = 21;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const schema = `
@@ -115,6 +117,9 @@ const schema = `
     handoff_note TEXT,
     bot_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(bot_ids_json) = 'array'),
     active_bot_id TEXT REFERENCES bots(id),
+    owner_kind TEXT NOT NULL DEFAULT 'system' CHECK (owner_kind IN (${runOwnerKinds})),
+    active_exec_count INTEGER NOT NULL DEFAULT 0 CHECK (active_exec_count >= 0),
+    last_heartbeat_at TEXT,
     status TEXT NOT NULL CHECK (status IN (${runStatuses})),
     started_at TEXT NOT NULL,
     ended_at TEXT,
@@ -237,6 +242,16 @@ const schema = `
   CREATE INDEX IF NOT EXISTS checkpoints_by_topic_created
     ON checkpoints(topic_id, created_at DESC);
 
+  CREATE TABLE IF NOT EXISTS rewind_journal (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id),
+    stage_dir TEXT NOT NULL,
+    workspace_path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'staged' CHECK (status IN ('staged', 'committed', 'applied')),
+    created_at TEXT NOT NULL
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS memory_items (
     id TEXT PRIMARY KEY NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
@@ -301,7 +316,132 @@ function tableCols(db: DatabaseSync, name: string): string[] {
     .map((r) => String(r.name));
 }
 
-function migrateLegacyToV19(db: DatabaseSync, version: number): void {
+function safeDecodeLegacyText(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) return "";
+  try {
+    return String(decodeText(raw));
+  } catch {
+    return raw;
+  }
+}
+
+function addMissingColumns(
+  db: DatabaseSync,
+  table: string,
+  columnDefs: ReadonlyArray<readonly [string, string]>,
+): void {
+  if (!tableExists(db, table)) return;
+  const cols = new Set(tableCols(db, table));
+  for (const [col, def] of columnDefs) {
+    if (!cols.has(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
+  }
+}
+
+function migrateTopicsAndThreadsTables(db: DatabaseSync): void {
+  addMissingColumns(db, "topics", [
+    ["archived_at", "TEXT"],
+    ["workspace_path", "TEXT"],
+    ["stages_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["focus_expires_at_ms", "INTEGER"],
+  ]);
+  if (tableExists(db, "topics") && tableExists(db, "topic_focus_leases")) {
+    db.exec(`
+      UPDATE topics SET focus_expires_at_ms = (
+        SELECT expires_at_ms FROM topic_focus_leases WHERE topic_focus_leases.topic_id = topics.id
+      );
+      DROP TABLE topic_focus_leases;
+    `);
+  }
+  addMissingColumns(db, "threads", [
+    ["handoff_summary", "TEXT"],
+    ["handoff_boundary_msg_id", "TEXT"],
+    ["archived_at", "TEXT"],
+    ["meta_json", "TEXT NOT NULL DEFAULT '{}'"],
+    ["last_heartbeat_at", "TEXT"],
+    ["undelivered_completion", "INTEGER NOT NULL DEFAULT 0"],
+    ["takeover_baseline_msg_id", "TEXT"],
+    ["auto_retry_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["run_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK (run_epoch >= 0)"],
+  ]);
+  if (tableExists(db, "threads") && tableExists(db, "worker_runtime_meta")) {
+    db.exec(`
+      UPDATE threads SET
+        takeover_baseline_msg_id = (SELECT takeover_baseline_msg_id FROM worker_runtime_meta WHERE worker_session_id = threads.id),
+        auto_retry_count = COALESCE((SELECT auto_retry_count FROM worker_runtime_meta WHERE worker_session_id = threads.id), 0);
+      DROP TABLE worker_runtime_meta;
+    `);
+  }
+  db.exec("DROP TABLE IF EXISTS task_meta;");
+}
+
+function rebuildThreadsDropTakeoverState(db: DatabaseSync): void {
+  if (!tableExists(db, "threads")) return;
+  const ddlRow = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'threads'")
+    .get() as { sql?: string } | undefined;
+  db.exec("UPDATE threads SET worker_state = 'idle' WHERE worker_state = 'human_taken_over';");
+  if (!ddlRow?.sql?.includes("human_taken_over")) return;
+  db.exec(`
+    CREATE TABLE threads_v21 (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      session_kind TEXT NOT NULL DEFAULT 'worker' CHECK (session_kind IN (${sessionKinds})),
+      topic_id TEXT REFERENCES topics(id),
+      parent_thread_id TEXT REFERENCES threads(id),
+      worker_state TEXT CHECK (worker_state IN (${workerStates})),
+      last_receipt_json TEXT CHECK (last_receipt_json IS NULL OR json_type(last_receipt_json) = 'object'),
+      handoff_summary TEXT,
+      handoff_boundary_msg_id TEXT,
+      meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(meta_json) = 'object'),
+      last_heartbeat_at TEXT,
+      undelivered_completion INTEGER NOT NULL DEFAULT 0 CHECK (undelivered_completion IN (0, 1)),
+      takeover_baseline_msg_id TEXT,
+      auto_retry_count INTEGER NOT NULL DEFAULT 0 CHECK (auto_retry_count >= 0),
+      run_epoch INTEGER NOT NULL DEFAULT 0 CHECK (run_epoch >= 0),
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      CHECK (
+        (session_kind = 'secretary' AND topic_id IS NULL AND parent_thread_id IS NULL AND worker_state IS NULL)
+        OR (session_kind = 'standalone' AND worker_state IS NULL)
+        OR (session_kind = 'worker' AND topic_id IS NOT NULL AND worker_state IS NOT NULL)
+      )
+    ) STRICT;
+    INSERT INTO threads_v21 (
+      id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json,
+      handoff_summary, handoff_boundary_msg_id, meta_json, last_heartbeat_at,
+      undelivered_completion, takeover_baseline_msg_id, auto_retry_count, run_epoch,
+      archived_at, created_at, updated_at
+    )
+    SELECT
+      id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json,
+      handoff_summary, handoff_boundary_msg_id, meta_json, last_heartbeat_at,
+      undelivered_completion, takeover_baseline_msg_id, auto_retry_count, run_epoch,
+      archived_at, created_at, updated_at
+    FROM threads;
+    DROP TABLE threads;
+    ALTER TABLE threads_v21 RENAME TO threads;
+  `);
+}
+
+function backfillMemoryFts(db: DatabaseSync): void {
+  if (!tableExists(db, "memory_items") || !tableExists(db, "memory_items_fts")) return;
+  const rows = db
+    .prepare(
+      `SELECT m.id, m.summary, m.detail FROM memory_items m
+       WHERE NOT EXISTS (SELECT 1 FROM memory_items_fts f WHERE f.memory_id = m.id)`,
+    )
+    .all();
+  if (rows.length === 0) return;
+  const ins = db.prepare(
+    "INSERT INTO memory_items_fts (memory_id, summary, detail) VALUES (?, ?, ?)",
+  );
+  for (const row of rows) {
+    ins.run(String(row.id), safeDecodeLegacyText(row.summary), safeDecodeLegacyText(row.detail));
+  }
+}
+
+function migrateLegacyToV21(db: DatabaseSync, version: number): void {
   db.exec(`
     DROP TABLE IF EXISTS thread_bots;
     DROP TABLE IF EXISTS thread_events;
@@ -312,80 +452,19 @@ function migrateLegacyToV19(db: DatabaseSync, version: number): void {
     DROP TABLE IF EXISTS page_block_revisions;
     DROP TABLE IF EXISTS page_blocks;
     DROP TABLE IF EXISTS pages;
+    DROP TABLE IF EXISTS run_bots;
+    DROP TABLE IF EXISTS pending_user_queue;
+    DROP TABLE IF EXISTS steered_receipts;
+    DROP TABLE IF EXISTS pending_updates;
   `);
-
-  if (tableExists(db, "topics")) {
-    const cols = tableCols(db, "topics");
-    if (!cols.includes("archived_at")) db.exec("ALTER TABLE topics ADD COLUMN archived_at TEXT;");
-    if (!cols.includes("workspace_path")) {
-      db.exec("ALTER TABLE topics ADD COLUMN workspace_path TEXT;");
-    }
-    if (!cols.includes("stages_json")) {
-      db.exec("ALTER TABLE topics ADD COLUMN stages_json TEXT NOT NULL DEFAULT '[]';");
-    }
-    if (!cols.includes("focus_expires_at_ms")) {
-      db.exec("ALTER TABLE topics ADD COLUMN focus_expires_at_ms INTEGER;");
-    }
-    if (tableExists(db, "topic_focus_leases")) {
-      db.exec(`
-        UPDATE topics SET focus_expires_at_ms = (
-          SELECT expires_at_ms FROM topic_focus_leases WHERE topic_focus_leases.topic_id = topics.id
-        );
-        DROP TABLE topic_focus_leases;
-      `);
-    }
-  }
-
-  if (tableExists(db, "threads")) {
-    const cols = tableCols(db, "threads");
-    if (!cols.includes("handoff_summary"))
-      db.exec("ALTER TABLE threads ADD COLUMN handoff_summary TEXT;");
-    if (!cols.includes("handoff_boundary_msg_id")) {
-      db.exec("ALTER TABLE threads ADD COLUMN handoff_boundary_msg_id TEXT;");
-    }
-    if (!cols.includes("archived_at")) db.exec("ALTER TABLE threads ADD COLUMN archived_at TEXT;");
-    if (!cols.includes("meta_json")) {
-      db.exec("ALTER TABLE threads ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';");
-    }
-    if (!cols.includes("last_heartbeat_at")) {
-      db.exec("ALTER TABLE threads ADD COLUMN last_heartbeat_at TEXT;");
-    }
-    if (!cols.includes("undelivered_completion")) {
-      db.exec("ALTER TABLE threads ADD COLUMN undelivered_completion INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!cols.includes("takeover_baseline_msg_id")) {
-      db.exec("ALTER TABLE threads ADD COLUMN takeover_baseline_msg_id TEXT;");
-    }
-    if (!cols.includes("auto_retry_count")) {
-      db.exec("ALTER TABLE threads ADD COLUMN auto_retry_count INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!cols.includes("run_epoch")) {
-      db.exec(
-        "ALTER TABLE threads ADD COLUMN run_epoch INTEGER NOT NULL DEFAULT 0 CHECK (run_epoch >= 0);",
-      );
-    }
-    if (tableExists(db, "worker_runtime_meta")) {
-      db.exec(`
-        UPDATE threads SET
-          takeover_baseline_msg_id = (SELECT takeover_baseline_msg_id FROM worker_runtime_meta WHERE worker_session_id = threads.id),
-          auto_retry_count = COALESCE((SELECT auto_retry_count FROM worker_runtime_meta WHERE worker_session_id = threads.id), 0);
-        DROP TABLE worker_runtime_meta;
-      `);
-    }
-    if (tableExists(db, "task_meta")) {
-      db.exec("DROP TABLE task_meta;");
-    }
-  }
-
-  if (tableExists(db, "runs")) {
-    const cols = tableCols(db, "runs");
-    if (!cols.includes("bot_ids_json")) {
-      db.exec("ALTER TABLE runs ADD COLUMN bot_ids_json TEXT NOT NULL DEFAULT '[]';");
-    }
-    if (tableExists(db, "run_bots")) {
-      db.exec("DROP TABLE run_bots;");
-    }
-  }
+  migrateTopicsAndThreadsTables(db);
+  addMissingColumns(db, "runs", [
+    ["bot_ids_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["owner_kind", "TEXT NOT NULL DEFAULT 'system'"],
+    ["active_exec_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["last_heartbeat_at", "TEXT"],
+  ]);
+  rebuildThreadsDropTakeoverState(db);
 
   if (tableExists(db, "attention_items") && tableCols(db, "attention_items").includes("page_id")) {
     db.exec(`
@@ -408,12 +487,6 @@ function migrateLegacyToV19(db: DatabaseSync, version: number): void {
     `);
   }
 
-  db.exec(`
-    DROP TABLE IF EXISTS pending_user_queue;
-    DROP TABLE IF EXISTS steered_receipts;
-    DROP TABLE IF EXISTS pending_updates;
-  `);
-
   db.exec(schema);
 
   if (version <= 17 && tableExists(db, "bots")) {
@@ -423,7 +496,7 @@ function migrateLegacyToV19(db: DatabaseSync, version: number): void {
     );
     const legacyTopics = db.prepare("SELECT id, memory_doc, created_at FROM topics").all();
     for (const row of legacyTopics) {
-      const legacyDoc = String(decodeText(row.memory_doc ?? ""));
+      const legacyDoc = safeDecodeLegacyText(row.memory_doc);
       if (legacyDoc.trim().length > 0) {
         migrateTopicMemoryDocIfNeeded(db, {
           topicId: String(row.id),
@@ -433,6 +506,7 @@ function migrateLegacyToV19(db: DatabaseSync, version: number): void {
       }
     }
   }
+  backfillMemoryFts(db);
 }
 
 export function openDatabase(path: string): DatabaseSync {
@@ -454,7 +528,7 @@ export function openDatabase(path: string): DatabaseSync {
     db.exec("BEGIN IMMEDIATE;");
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
     if (version >= 13 && version < SCHEMA_VERSION) {
-      migrateLegacyToV19(db, version);
+      migrateLegacyToV21(db, version);
     } else {
       db.exec(schema);
     }

@@ -103,6 +103,10 @@ export function setThreadHandoffBoundary(
   ).run(encodeText(handoffSummary), boundaryMsgId, ts, threadId);
 }
 
+export function clearThreadHandoffBoundary(db: DatabaseSync, threadId: string): void {
+  setThreadHandoffBoundary(db, threadId, "", null);
+}
+
 export function archiveStandaloneSessionRow(db: DatabaseSync, threadId: string): void {
   const ts = nowIso();
   db.prepare("UPDATE threads SET archived_at = ?, updated_at = ? WHERE id = ?").run(

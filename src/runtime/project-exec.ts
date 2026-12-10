@@ -6,7 +6,7 @@ const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const MAX_EXEC_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
-const TRAVERSAL_PATTERN = /(?:^|[/\\\s])\.\.(?:[/\\\s]|$)/;
+const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
 const SENSITIVE_ENV_KEY_RE =
   /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
 const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
@@ -108,8 +108,19 @@ export async function runProjectScript(input: {
   args?: readonly string[];
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
 }): Promise<ProjectExecResult> {
   const startedAt = Date.now();
+  if (input.signal?.aborted) {
+    return {
+      ok: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "Script execution aborted before start.",
+      timedOut: false,
+      durationMs: 0,
+    };
+  }
   if (!input.rootDir || !existsSync(input.rootDir) || !statSync(input.rootDir).isDirectory()) {
     return {
       ok: false,
@@ -178,22 +189,37 @@ export async function runProjectScript(input: {
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
+    let aborted = false;
+    let settled = false;
 
     child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    const onAbort = () => {
+      aborted = true;
+      terminateProcessTree(child);
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
       terminateProcessTree(child);
     }, timeoutMs).unref();
 
-    const finish = (exitCode: number | null) => {
+    const cleanup = () => {
       clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       const durationMs = Math.max(0, Date.now() - startedAt);
       const stdout = truncateUtf8(Buffer.concat(stdoutChunks));
       const stderr = truncateUtf8(Buffer.concat(stderrChunks));
       resolve({
-        ok: !timedOut && exitCode === 0,
+        ok: !timedOut && !aborted && exitCode === 0,
         exitCode,
         stdout,
         stderr,
@@ -203,7 +229,9 @@ export async function runProjectScript(input: {
     };
 
     child.once("error", (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({
         ok: false,
         exitCode: 1,

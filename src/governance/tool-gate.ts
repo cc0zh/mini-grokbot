@@ -124,7 +124,14 @@ function evaluateStandaloneToolPolicy(
   if (toolName === "list_topics") {
     return { allowed: true };
   }
-  if (toolName === "create_topic") {
+  if (
+    toolName === "create_topic" ||
+    toolName === "dispatch_worker" ||
+    toolName === "steer_worker" ||
+    toolName === "stop_worker" ||
+    toolName === "get_worker_receipt" ||
+    toolName === "manage_schedule"
+  ) {
     return {
       allowed: false,
       code: "cross_topic_denied",

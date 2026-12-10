@@ -142,14 +142,15 @@ export async function runSecretaryTurnWithSlots(
 
   try {
     const topics = listTopicsSummary(ctx.store);
-    const { history, handoffSummary, hardRules } = ctx.store.transaction(() => {
+    const { history, handoffSummary, hardRules, actorTopicId } = ctx.store.transaction(() => {
       const msgs = listMessagesSinceHandoffBoundary(ctx.db, threadId).filter(
         (msg) => msg.id !== req.inputMessage.id,
       );
       const handoff = getThreadHandoffContext(ctx.db, threadId);
       const standalone =
         threadId === "secretary" ? null : getStandaloneSessionRow(ctx.db, threadId);
-      const scopedTopicId = req.preferredTopicId ?? standalone?.topicId ?? null;
+      const boundTopicId = standalone?.topicId ?? null;
+      const scopedTopicId = req.preferredTopicId ?? boundTopicId;
       const recalled = slots.memory.recall({
         db: ctx.db,
         store: ctx.store,
@@ -159,6 +160,7 @@ export async function runSecretaryTurnWithSlots(
         history: msgs,
         handoffSummary: handoff.handoffSummary,
         hardRules: recalled.hardRules,
+        actorTopicId: boundTopicId,
       };
     }, "BEGIN");
 
@@ -185,6 +187,7 @@ export async function runSecretaryTurnWithSlots(
       runId: req.runId,
       threadId,
       sessionKind,
+      ...(actorTopicId ? { actorTopicId } : {}),
       handoffSummary,
       hardRules,
       inputText: req.inputText,
@@ -198,7 +201,11 @@ export async function runSecretaryTurnWithSlots(
       signal,
       onActivity: (evt) => {
         sawActivityEvent = true;
-        applyLivenessActivity(evt);
+        applyLivenessActivity({
+          type: evt.kind,
+          cause: evt.cause,
+          ...(evt.toolName ? { toolName: evt.toolName } : {}),
+        });
       },
       onTextDelta: (delta) => {
         if (!sawActivityEvent) {
@@ -250,11 +257,14 @@ export async function runSecretaryTurnWithSlots(
             },
             {
               approvalPolicy: slots.approvalPolicy,
-              activeRunThreadIds: new Set<string>([
-                ...ctx.activeWorkers.keys(),
-                ...ctx.activeForeground,
-              ]),
-              ...(ctx.activeHumanTurns ? { activeHumanTurnWorkerIds: ctx.activeHumanTurns } : {}),
+              activeRunThreadIds: ctx.store.transaction(
+                () => ctx.store.listActiveRunThreadIds(),
+                "BEGIN",
+              ),
+              activeHumanTurnWorkerIds: ctx.store.transaction(
+                () => ctx.store.listActiveHumanWorkerIds(),
+                "BEGIN",
+              ),
               focusLeaseActive: isTopicLeaseActive(args.topicId),
             },
           ),
@@ -310,11 +320,17 @@ export async function runSecretaryTurnWithSlots(
           return manageSchedule(ctx.store, { action: args.action, scheduleId: args.scheduleId });
         },
         listTopics: () => listTopicsSummary(ctx.store),
-        memorySearch: (args) => searchAgentMemoryOp(ctx, { ...args, actorRole: sessionKind }),
+        memorySearch: (args) =>
+          searchAgentMemoryOp(ctx, {
+            ...args,
+            actorRole: sessionKind,
+            ...(actorTopicId ? { actorTopicId } : {}),
+          }),
         memoryUpsert: (args) =>
           upsertAgentMemoryOp(ctx, {
             ...args,
             actorRole: sessionKind,
+            ...(actorTopicId ? { actorTopicId } : {}),
             originMessageId: req.inputMessage.id,
           }),
       },
@@ -351,14 +367,42 @@ export async function runSecretaryTurnWithSlots(
       : null;
 
     let committedReplyText = turnOut.replyText;
-    if (
+    const runningDispatches = (turnOut.dispatchedWorkers ?? []).filter(
+      (d) => d.workerSessionId && !d.attentionItemId,
+    );
+    if (runningDispatches.length > 0) {
+      const dispatchBlocks: string[] = [];
+      for (const d of runningDispatches) {
+        const targetId = d.workerSessionId;
+        const ws = targetId
+          ? ctx.store.transaction(() => ctx.store.getWorkerSession(targetId), "BEGIN")
+          : null;
+        if (ws?.workerState !== "running") continue;
+        const targetTopicTitle =
+          ctx.store.transaction(() => ctx.store.getTopic(ws.topicId)?.title, "BEGIN") ??
+          topics.find((t) => t.id === ws.topicId)?.title ??
+          ws.topicId;
+        dispatchBlocks.push(
+          ctx.runner.formatDeskDispatch({
+            topicId: ws.topicId,
+            topicTitle: targetTopicTitle,
+            workerSessionId: ws.id,
+            brief: d.brief ?? d.prompt.slice(0, 30),
+            prompt: d.prompt,
+          }),
+        );
+      }
+      if (dispatchBlocks.length > 0) {
+        committedReplyText = dispatchBlocks.join("\n\n");
+      }
+    } else if (
       workerSession &&
       workerSession.workerState === "running" &&
       !attentionItem &&
       turnOut.dispatchedPrompt
     ) {
       const targetTopicTitle =
-        ctx.store.getTopic(workerSession.topicId)?.title ??
+        ctx.store.transaction(() => ctx.store.getTopic(workerSession.topicId)?.title, "BEGIN") ??
         topics.find((t) => t.id === workerSession.topicId)?.title ??
         workerSession.topicId;
       committedReplyText = ctx.runner.formatDeskDispatch({
@@ -497,7 +541,9 @@ export async function drainCallbackQueueWithSlots(
   const targetThreadId = firstWake.resolvedTarget;
   const targetRole: "secretary" | "standalone" =
     targetThreadId === "secretary" ? "secretary" : "standalone";
-  if (ctx.activeForeground.has(targetThreadId)) return;
+  if (ctx.store.transaction(() => Boolean(ctx.store.getActiveRunId(targetThreadId)), "BEGIN")) {
+    return;
+  }
 
   const batch = resolvedSnapshot
     .filter((item) => item.resolvedTarget === targetThreadId)
@@ -511,7 +557,7 @@ export async function drainCallbackQueueWithSlots(
   );
   const envelope = ctx.runner.formatDeskUpdates(batch);
   const setup = ctx.store.transaction(() => {
-    if (ctx.isClosed() || ctx.activeForeground.has(targetThreadId)) return null;
+    if (ctx.isClosed()) return null;
     if (ctx.store.getActiveRunId(targetThreadId)) return null;
     if (targetThreadId === "secretary") ctx.store.ensureSecretarySession();
     ctx.ensureSystemBots();
@@ -595,6 +641,16 @@ export async function drainCallbackQueueWithSlots(
     ctx.store.fencedTransaction(targetThreadId, setup.epoch, () => {
       bumpThreadEpoch(ctx.db, targetThreadId);
       ctx.store.failDeskRun(targetThreadId, setup.runId, reason);
+      if (!cbController.signal.aborted) {
+        for (const item of batch) {
+          const key = item.workerSessionId
+            ? `worker:${item.workerSessionId}`
+            : `evt:${item.topicId}`;
+          if (!hasPendingUpdate(ctx.db, key)) {
+            upsertPendingUpdate(ctx.db, key, { ...item, wakeSecretary: false });
+          }
+        }
+      }
     });
     ctx.emitStreamEvent("desk.run_finished", {
       threadId: targetThreadId,

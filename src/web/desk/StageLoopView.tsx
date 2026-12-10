@@ -1,12 +1,13 @@
 import { Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type {
-  deskRewindCheckpointPreviewSchema,
-  RewindCheckpointMode,
-  StageLoopItem,
-  StageLoopNode,
-  StageLoopStatusBucket,
-  StageLoopView as StageLoopViewData,
+import {
+  ALL_TOPICS_ID,
+  type deskRewindCheckpointPreviewSchema,
+  type RewindCheckpointMode,
+  type StageLoopItem,
+  type StageLoopNode,
+  type StageLoopStatusBucket,
+  type StageLoopView as StageLoopViewData,
 } from "../../contracts/index.js";
 import { dateTimeFormatter, toLocalDateKey } from "./meta.js";
 import { StageNodeDrawer } from "./StageNodeDrawer.js";
@@ -139,7 +140,7 @@ export function StageLoopView({
   const [focusedStage, setFocusedStage] = useState<string | null>(null);
   const [hoverPreview, setHoverPreview] = useState<HoverPreview | null>(null);
 
-  const effectiveTopicId = scope === "all" ? "__all__" : topicId;
+  const effectiveTopicId = scope === "all" ? ALL_TOPICS_ID : topicId;
 
   const loadView = useCallback(async () => {
     if (!effectiveTopicId) {

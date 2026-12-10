@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import {
   type BotMessage,
   type DeskBlockedToolAttempt,
+  type SessionActivityEvent,
   type Topic,
   type WorkerReceipt,
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import type { SessionActivityEvent } from "../runtime/session-loop.js";
+import { FailurePolicy } from "../governance/execution-policies.js";
 import {
   listRecentCheckpointSummariesForRelay,
   snapshotBaselineBlobs,
@@ -48,10 +49,12 @@ import {
 } from "./memory-operations.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 import {
+  commitPreparedTaskCompletionInTx,
+  emitPostCompletionUpdates,
   enqueueWorkerCompletionUpdate,
   finalizeWorkerFailure,
   formatLivenessAbortSummary,
-  recordTaskCompletionCheckpoint,
+  prepareTaskCompletionCheckpoint,
   sanitizeReceiptField,
 } from "./session-checkpoint.js";
 import {
@@ -72,6 +75,7 @@ export interface WorkerTurnOutcome {
   decisionOptions?: string[];
   escalated?: boolean;
   createdMemoryIds: string[];
+  ranProjectScript?: boolean;
   staleEpoch?: boolean;
 }
 
@@ -81,8 +85,9 @@ export interface WorkerTurnRequest {
   runId: string;
   task: string;
   signal: AbortSignal;
-  isHumanTakeover: boolean;
+  isHumanTurn: boolean;
   expectedEpoch?: number;
+  deferCommit?: boolean;
   onActivity?: (evt: SessionActivityEvent) => void;
   onProgress?: (cause: "model" | "text" | "tool") => void;
   onTextDelta?: (delta: string) => void;
@@ -95,7 +100,7 @@ export async function executeWorkerTurnWithSlots(
   slots: SessionSlots,
   req: WorkerTurnRequest,
 ): Promise<WorkerTurnOutcome> {
-  const { worker, topic, runId, task, signal, isHumanTakeover, expectedEpoch } = req;
+  const { worker, topic, runId, task, signal, isHumanTurn, expectedEpoch } = req;
   const effectiveExpectedEpoch =
     expectedEpoch ?? ctx.store.transaction(() => getThreadEpoch(ctx.db, worker.id), "BEGIN");
   const { workerHistory, handoffSummary, recentCheckpoints, recalled } = ctx.store.transaction(
@@ -139,7 +144,7 @@ export async function executeWorkerTurnWithSlots(
     ...(recalled.memoryIndex.length > 0 ? { memoryIndex: recalled.memoryIndex } : {}),
     ...(recentCheckpoints.length > 0 ? { recentCheckpoints } : {}),
     signal,
-    isHumanTakeover,
+    isHumanTurn,
     ...(req.onActivity ? { onActivity: req.onActivity } : {}),
     ...(req.onProgress ? { onProgress: req.onProgress } : {}),
     ...(req.onTextDelta ? { onTextDelta: req.onTextDelta } : {}),
@@ -166,10 +171,16 @@ export async function executeWorkerTurnWithSlots(
       return updated ? { ok: true, taskMeta: updated } : { ok: false, code: "task_not_found" };
     },
     onExecStart: () => {
-      ctx.store.transaction(() => adjustTaskActiveExecCount(ctx.db, worker.id, 1));
+      ctx.store.transaction(() => {
+        adjustTaskActiveExecCount(ctx.db, worker.id, 1);
+        ctx.store.adjustRunActiveExecCount(worker.id, runId, 1);
+      });
     },
     onExecEnd: () => {
-      ctx.store.transaction(() => adjustTaskActiveExecCount(ctx.db, worker.id, -1));
+      ctx.store.transaction(() => {
+        adjustTaskActiveExecCount(ctx.db, worker.id, -1);
+        ctx.store.adjustRunActiveExecCount(worker.id, runId, -1);
+      });
     },
     memorySearch: (args) =>
       searchAgentMemoryOp(ctx, { ...args, actorRole: "worker", actorTopicId: worker.topicId }),
@@ -241,29 +252,30 @@ export async function executeWorkerTurnWithSlots(
     replyText: turnOut.replyText,
     blockedToolAttempts: turnOut.blockedToolAttempts,
     createdMemoryIds,
+    ranProjectScript: observedScripts.length > 0,
   };
+
+  if (req.deferCommit) {
+    return {
+      ...baseOutcome,
+      assistantMessage: null,
+      updatedWorker: worker,
+      ...(turnOut.decisionOptions ? { decisionOptions: turnOut.decisionOptions } : {}),
+      ...(turnOut.escalated ? { escalated: true } : {}),
+    };
+  }
 
   const commitOp = () => {
     const latestWorker = ctx.store.getWorkerSession(worker.id) ?? worker;
-    if (!isHumanTakeover && latestWorker.workerState === "human_taken_over") {
-      ctx.store.failDeskRun(worker.id, runId, "interrupted");
-      return {
-        ...baseOutcome,
-        staleEpoch: true,
-        assistantMessage: null,
-        updatedWorker: latestWorker,
-        ...(turnOut.escalated ? { escalated: true } : {}),
-      } satisfies WorkerTurnOutcome;
-    }
     const assistantMessage = ctx.store.completeDeskRun({
       threadId: worker.id,
       runId,
       botId: DESK_WORKER_BOT_ID,
       replyText: turnOut.replyText,
     });
-    const nextState = isHumanTakeover ? "human_taken_over" : latestWorker.workerState;
     const savedWorker =
-      ctx.store.saveWorkerReceipt(worker.id, finalReceipt, nextState) ?? latestWorker;
+      ctx.store.saveWorkerReceipt(worker.id, finalReceipt, latestWorker.workerState) ??
+      latestWorker;
     return {
       ...baseOutcome,
       assistantMessage,
@@ -302,10 +314,6 @@ export async function runWorkerLifecycleTurn(
   let timedOutCause: TimeoutCause | null = null;
   let livenessAbortReason: string | null = null;
   let sawActivityEvent = false;
-  const baselineManifest = snapshotBaselineBlobs(topic.workspacePath);
-  ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, workerId));
-  watchdog.setIdle("idle_model");
-
   const applyLivenessActivity = (evt: LivenessPolicyEvent) => {
     const cause = evt.cause ?? "model";
     watchdog.setIdle(
@@ -318,13 +326,20 @@ export async function runWorkerLifecycleTurn(
       controller.abort(new Error(decision.reason));
     }
     if (!ctx.isClosed()) {
-      ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, workerId));
+      ctx.store.transaction(() => {
+        touchTaskHeartbeat(ctx.db, workerId);
+        ctx.store.touchRunHeartbeat(runId);
+      });
     }
   };
 
   const onActivitySignal = (evt: SessionActivityEvent) => {
     sawActivityEvent = true;
-    applyLivenessActivity(evt);
+    applyLivenessActivity({
+      type: evt.kind,
+      cause: evt.cause,
+      ...(evt.toolName ? { toolName: evt.toolName } : {}),
+    });
   };
 
   const onFallbackProgress = (cause: "model" | "text" | "tool") => {
@@ -351,14 +366,22 @@ export async function runWorkerLifecycleTurn(
   };
 
   try {
+    const baselineManifest = snapshotBaselineBlobs(topic.workspacePath);
+    ctx.store.transaction(() => {
+      touchTaskHeartbeat(ctx.db, workerId);
+      ctx.store.touchRunHeartbeat(runId);
+    });
+    watchdog.setIdle("idle_model");
+
     const outcome = await executeWorkerTurnWithSlots(ctx, slots, {
       worker,
       topic,
       runId,
       task,
       signal: controller.signal,
-      isHumanTakeover: false,
+      isHumanTurn,
       expectedEpoch: epoch,
+      deferCommit: true,
       onActivity: onActivitySignal,
       onProgress: onFallbackProgress,
       onTextDelta: (delta) =>
@@ -394,7 +417,8 @@ export async function runWorkerLifecycleTurn(
     }
     watchdog.dispose();
 
-    const cpResult = recordTaskCompletionCheckpoint(ctx, {
+    // Transaction Boundary Rule 1: diff & copy CAS blobs BEFORE sync tx
+    const prepared = prepareTaskCompletionCheckpoint(ctx, {
       worker: outcome.updatedWorker,
       topic,
       baselineManifest,
@@ -404,23 +428,37 @@ export async function runWorkerLifecycleTurn(
       memoryIds: outcome.createdMemoryIds,
       expectedEpoch: epoch,
       markDone: outcome.receipt.status === "done",
-      memorySlot: slots.memory,
+      ...(outcome.ranProjectScript ? { ranProjectScript: true } : {}),
     });
-    if (cpResult.staleEpoch) {
+    if (prepared.staleEpoch) {
       return { finished: false, blockedToolAttempts: outcome.blockedToolAttempts };
     }
-    if (cpResult.guardedRunning) {
+    if (prepared.guardedRunning) {
       ctx.store.fencedTransaction(workerId, epoch, () =>
         ctx.store.updateWorkerState(workerId, "running"),
       );
       return { finished: false, blockedToolAttempts: outcome.blockedToolAttempts };
     }
 
-    const finalReceipt = cpResult.enrichedReceipt;
-    const completedCheckpointId = cpResult.checkpoint?.id ?? null;
+    const finalReceipt = prepared.enrichedReceipt;
     const emitAttn = isHumanTurn ? finalReceipt.status === "waiting_user" : !outcome.escalated;
 
+    // Single atomic sync tx: checkpoint + bind memories + TaskMeta + completeDeskRun + receipt/done + bump run_epoch
     const receiptFenced = ctx.store.fencedTransaction(workerId, epoch, () => {
+      const cpCommitted = commitPreparedTaskCompletionInTx(ctx, {
+        workerId,
+        topic,
+        prepared,
+        memoryIds: outcome.createdMemoryIds,
+        expectedEpoch: epoch,
+        memorySlot: slots.memory,
+      });
+      ctx.store.completeDeskRun({
+        threadId: workerId,
+        runId,
+        botId: DESK_WORKER_BOT_ID,
+        replyText: outcome.replyText,
+      });
       const recorded = recordWorkerReceipt(ctx.store, workerId, finalReceipt, {
         emitAttention: emitAttn,
         extraPayload: {
@@ -434,11 +472,21 @@ export async function runWorkerLifecycleTurn(
           setTaskUndeliveredCompletion(ctx.db, workerId, true);
         }
       }
-      return recorded;
+      const nextEpoch = bumpThreadEpoch(ctx.db, workerId);
+      return { recorded, cpCommitted, nextEpoch };
     });
     if (!receiptFenced.committed) {
       return { finished: false, blockedToolAttempts: outcome.blockedToolAttempts };
     }
+
+    const { recorded, cpCommitted, nextEpoch } = receiptFenced.value;
+    const completedCheckpointId = cpCommitted.checkpoint?.id ?? null;
+    emitPostCompletionUpdates(ctx, {
+      topicId: topic.id,
+      workerId,
+      checkpoint: cpCommitted.checkpoint,
+      needsMirrorSync: cpCommitted.needsMirrorSync,
+    });
 
     if (profile.enqueuesWorkerCallback) {
       enqueueWorkerCompletionUpdate(ctx, {
@@ -451,7 +499,7 @@ export async function runWorkerLifecycleTurn(
       });
     }
 
-    applySessionCompactionRoll(ctx, slots.compactor, workerId, "worker", epoch);
+    applySessionCompactionRoll(ctx, slots.compactor, workerId, "worker", nextEpoch);
 
     const sseStatus =
       finalReceipt.status === "waiting_user"
@@ -473,7 +521,7 @@ export async function runWorkerLifecycleTurn(
       topicId: topic.id,
       threadId: workerId,
       workerSessionId: workerId,
-      attentionItemId: receiptFenced.value?.attentionItem?.id ?? null,
+      attentionItemId: recorded?.attentionItem?.id ?? null,
     });
     return { finished: true, blockedToolAttempts: outcome.blockedToolAttempts };
   } catch (error) {
@@ -496,21 +544,27 @@ export async function runWorkerLifecycleTurn(
       return { finished: false, blockedToolAttempts: [] };
     }
     const rawMessage = error instanceof Error ? error.message.trim() : "background_worker_error";
-    const isTransient =
-      /TRANSIENT_|timeout|429|rate.?limit|econnreset|temporarily|model_error/i.test(rawMessage);
-    const blocker = isTransient ? "TRANSIENT_UPSTREAM_TIMEOUT" : "background_worker_error";
-    const summary = isTransient
-      ? `后台任务遇到临时异常（${rawMessage.slice(0, 120)}），可收窄范围重试。`
-      : "后台执行异常中断，请检查或直接接管。";
     const usedRetries = ctx.store.transaction(() => getAutoRetryCount(ctx.db, workerId), "BEGIN");
-    const retryBudget = usedRetries < MAX_CALLBACK_AUTO_RETRIES ? 1 : 0;
+    const classified = FailurePolicy.classify(
+      rawMessage,
+      null,
+      null,
+      usedRetries,
+      MAX_CALLBACK_AUTO_RETRIES,
+    );
+    const summary =
+      classified.failReason === "context_overflow"
+        ? "任务上下文超出模型长度上限，请压缩或新开会话后重试。"
+        : classified.isRetryable
+          ? `后台任务遇到临时异常（${rawMessage.slice(0, 120)}），可收窄范围重试。`
+          : "后台执行异常中断，请检查或直接发消息继续。";
 
     finalizeWorkerFailure(ctx, {
       ...baseFailure,
-      failReason: "internal_error",
+      failReason: classified.failReason === "timeout" ? "timeout" : "internal_error",
       summary,
-      blocker,
-      retryBudget,
+      blocker: classified.blocker,
+      retryBudget: classified.retryBudget,
       blockedToolAttempts: [],
     });
     return { finished: false, blockedToolAttempts: [] };
@@ -558,11 +612,15 @@ export async function runWorkerInBackgroundWithSlots(
     livenessState.chainStartedAtMs,
     (cause) => {
       if (ctx.isClosed() || controller.signal.aborted) return;
-      const current = ctx.store.transaction(
-        () => ctx.store.getWorkerSession(workerSessionId),
+      const activeInfo = ctx.store.transaction(
+        () => ctx.store.getActiveRunInfo(workerSessionId),
         "BEGIN",
       );
-      if (!current || current.workerState === "human_taken_over") return;
+      if ((activeInfo?.activeExecCount ?? 0) > 0 && cause === "idle_tool") {
+        watchdog.setIdle("idle_tool");
+        return;
+      }
+      if (activeInfo?.ownerKind === "human") return;
       controller.abort(new Error(`watchdog_timeout:${cause}`));
       const causeLabel =
         cause === "run_hard" || cause === "chain_hard" ? "执行总时长" : "无进展停滞";
@@ -570,7 +628,7 @@ export async function runWorkerInBackgroundWithSlots(
       const blocker = `watchdog_${cause}`;
       const fenced = ctx.store.fencedTransaction(workerSessionId, setup.epoch, () => {
         const latest = ctx.store.getWorkerSession(workerSessionId);
-        if (!latest || latest.workerState === "human_taken_over") return null;
+        if (!latest) return null;
         bumpThreadEpoch(ctx.db, workerSessionId);
         ctx.store.failDeskRun(workerSessionId, setup.runId, "timeout");
         return recordWorkerReceipt(
@@ -611,8 +669,13 @@ export async function runWorkerInBackgroundWithSlots(
     },
     ctx.readWatchdogLimits(),
   );
-  const activeEntry = { controller, watchdog };
-  ctx.activeWorkers.set(workerSessionId, activeEntry);
+  ctx.liveHandles.register({
+    threadId: workerSessionId,
+    runId: setup.runId,
+    epoch: setup.epoch,
+    controller,
+    disposeTimer: () => watchdog.dispose(),
+  });
   ctx.emitStreamEvent("desk.run_started", {
     threadId: workerSessionId,
     runId: setup.runId,
@@ -630,17 +693,11 @@ export async function runWorkerInBackgroundWithSlots(
       controller,
       watchdog,
       livenessState,
-      setSteerHandler: (handler) => {
-        if (ctx.activeWorkers.get(workerSessionId) !== activeEntry) return;
-        if (handler) ctx.activeSteerHandlers.set(workerSessionId, handler);
-        else ctx.activeSteerHandlers.delete(workerSessionId);
-      },
+      setSteerHandler: (handler) =>
+        ctx.liveHandles.setSteerHandler(workerSessionId, setup.runId, handler),
     });
   } finally {
     watchdog.dispose();
-    if (ctx.activeWorkers.get(workerSessionId) === activeEntry) {
-      ctx.activeWorkers.delete(workerSessionId);
-      ctx.activeSteerHandlers.delete(workerSessionId);
-    }
+    ctx.liveHandles.release(workerSessionId, setup.runId);
   }
 }

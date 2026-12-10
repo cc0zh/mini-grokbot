@@ -1,4 +1,22 @@
-import type { DeskSnapshot, MemoryItem } from "../../contracts/index.js";
+import {
+  DESK_DISPATCH_END_MARKER,
+  DESK_DISPATCH_MARKER,
+  DESK_UPDATES_CLOSE_TAG,
+  DESK_UPDATES_OPEN_TAG,
+  type DeskSnapshot,
+  type MemoryItem,
+} from "../../contracts/index.js";
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+}
+
+const DESK_DISPATCH_JSON_RE = new RegExp(
+  `^${escapeRegExp(DESK_DISPATCH_MARKER)}\\s*\\n([\\s\\S]*?)\\n${escapeRegExp(DESK_DISPATCH_END_MARKER)}$`,
+);
+const DESK_UPDATES_RE = new RegExp(
+  `^${escapeRegExp(DESK_UPDATES_OPEN_TAG)}\\s+([^>]*)>([\\s\\S]*?)${escapeRegExp(DESK_UPDATES_CLOSE_TAG)}$`,
+);
 
 const DESK_NAV_STORAGE_KEY = "mini-grokbot.desk-nav-state";
 
@@ -107,7 +125,7 @@ export function parseDeskDispatch(text: string): {
   prompt: string;
 } | null {
   const trimmed = text.trim();
-  const jsonMatch = /^\[\[desk-dispatch\]\]\s*\n([\s\S]*?)\n\[\[\/desk-dispatch\]\]$/.exec(trimmed);
+  const jsonMatch = DESK_DISPATCH_JSON_RE.exec(trimmed);
   if (jsonMatch) {
     try {
       const parsed = JSON.parse(jsonMatch[1] ?? "") as unknown;
@@ -149,7 +167,7 @@ export function parseDeskUpdates(text: string): {
   }>;
 } | null {
   const trimmed = text.trim();
-  const match = /^<desk-updates\s+([^>]*)>([\s\S]*?)<\/desk-updates>$/.exec(trimmed);
+  const match = DESK_UPDATES_RE.exec(trimmed);
   if (!match) return null;
   const attrs = match[1] ?? "";
   const body = match[2] ?? "";

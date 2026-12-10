@@ -13,6 +13,7 @@ import {
   messageSchema,
   type Run,
   type RunFailure,
+  type RunOwnerKind,
   runSchema,
   type Schedule,
   type ScheduleStatus,
@@ -393,6 +394,7 @@ export class CommandDeskStore {
     botId: string;
     submissionId: string;
     userText: string;
+    ownerKind?: RunOwnerKind;
     reuseLatestUserMessage?: boolean;
   }): { runId: string; inputMessage: UserMessage } {
     const ts = nowIso();
@@ -426,11 +428,13 @@ export class CommandDeskStore {
       });
     }
     const runId = randomUUID();
+    const ownerKind: RunOwnerKind = input.ownerKind ?? "system";
     stmt(
       this.db,
       `INSERT INTO runs (thread_id, id, submission_id, input_message_id, retry_run_id,
-         handoff_chain_id, hop, handoff_note, bot_ids_json, active_bot_id, status, started_at)
-       VALUES (?, ?, ?, ?, NULL, ?, 0, NULL, ?, ?, 'running', ?)`,
+         handoff_chain_id, hop, handoff_note, bot_ids_json, active_bot_id,
+         owner_kind, active_exec_count, last_heartbeat_at, status, started_at)
+       VALUES (?, ?, ?, ?, NULL, ?, 0, NULL, ?, ?, ?, 0, ?, 'running', ?)`,
     ).run(
       input.threadId,
       runId,
@@ -439,6 +443,8 @@ export class CommandDeskStore {
       runId,
       JSON.stringify([input.botId]),
       input.botId,
+      ownerKind,
+      ts,
       ts,
     );
     return { runId, inputMessage };
@@ -461,7 +467,7 @@ export class CommandDeskStore {
     });
     stmt(
       this.db,
-      "UPDATE runs SET status = 'completed', active_bot_id = NULL, ended_at = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
+      "UPDATE runs SET status = 'completed', active_bot_id = NULL, active_exec_count = 0, ended_at = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
     ).run(ts, input.threadId, input.runId);
     stmt(
       this.db,
@@ -482,20 +488,108 @@ export class CommandDeskStore {
   failDeskRun(threadId: string, runId: string, reason: RunFailure): void {
     stmt(
       this.db,
-      "UPDATE runs SET status = 'failed', active_bot_id = NULL, ended_at = ?, failure_code = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
+      "UPDATE runs SET status = 'failed', active_bot_id = NULL, active_exec_count = 0, ended_at = ?, failure_code = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
     ).run(nowIso(), reason, threadId, runId);
   }
 
   failAllRunningRuns(threadId: string, reason: RunFailure): number {
     const res = stmt(
       this.db,
-      "UPDATE runs SET status = 'failed', active_bot_id = NULL, ended_at = ?, failure_code = ? WHERE thread_id = ? AND status = 'running'",
+      "UPDATE runs SET status = 'failed', active_bot_id = NULL, active_exec_count = 0, ended_at = ?, failure_code = ? WHERE thread_id = ? AND status = 'running'",
     ).run(nowIso(), reason, threadId);
     return Number(res.changes);
   }
 
   failOrphanSecretaryRuns(): number {
-    return this.failAllRunningRuns("secretary", "interrupted");
+    const ts = nowIso();
+    const res = stmt(
+      this.db,
+      `UPDATE runs
+       SET status = 'failed', active_bot_id = NULL, active_exec_count = 0, ended_at = ?, failure_code = 'interrupted'
+       WHERE status = 'running'
+         AND thread_id IN (SELECT id FROM threads WHERE session_kind IN ('secretary', 'standalone'))`,
+    ).run(ts);
+    stmt(this.db, "UPDATE runs SET active_exec_count = 0 WHERE active_exec_count <> 0").run();
+    return Number(res.changes);
+  }
+
+  getActiveRunInfo(threadId: string): {
+    id: string;
+    ownerKind: RunOwnerKind;
+    activeExecCount: number;
+    lastHeartbeatAt: string | null;
+  } | null {
+    const row = stmt(
+      this.db,
+      "SELECT id, owner_kind, active_exec_count, last_heartbeat_at FROM runs WHERE thread_id = ? AND status = 'running' LIMIT 1",
+    ).get(threadId);
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      ownerKind: String(row.owner_kind ?? "system") as RunOwnerKind,
+      activeExecCount: Number(row.active_exec_count ?? 0),
+      lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
+    };
+  }
+
+  isHumanRunning(threadId: string): boolean {
+    return this.getActiveRunInfo(threadId)?.ownerKind === "human";
+  }
+
+  listActiveHumanWorkerIds(): Set<string> {
+    const rows = stmt(
+      this.db,
+      `SELECT r.thread_id FROM runs r
+       JOIN threads t ON t.id = r.thread_id
+       WHERE r.status = 'running' AND r.owner_kind = 'human' AND t.session_kind = 'worker'`,
+    ).all();
+    return new Set(rows.map((r) => String(r.thread_id)));
+  }
+
+  listActiveRunThreadIds(): Set<string> {
+    const rows = stmt(this.db, "SELECT thread_id FROM runs WHERE status = 'running'").all();
+    return new Set(rows.map((r) => String(r.thread_id)));
+  }
+
+  touchRunHeartbeat(threadId: string, runId?: string): void {
+    const ts = nowIso();
+    if (runId) {
+      stmt(
+        this.db,
+        "UPDATE runs SET last_heartbeat_at = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
+      ).run(ts, threadId, runId);
+    } else {
+      stmt(
+        this.db,
+        "UPDATE runs SET last_heartbeat_at = ? WHERE thread_id = ? AND status = 'running'",
+      ).run(ts, threadId);
+    }
+  }
+
+  adjustRunActiveExecCount(threadId: string, runId: string, delta: number): number {
+    const row = stmt(
+      this.db,
+      "SELECT active_exec_count FROM runs WHERE thread_id = ? AND id = ? AND status = 'running'",
+    ).get(threadId, runId);
+    if (!row) return 0;
+    const next = Math.max(0, Number(row.active_exec_count ?? 0) + delta);
+    stmt(
+      this.db,
+      "UPDATE runs SET active_exec_count = ?, last_heartbeat_at = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
+    ).run(next, nowIso(), threadId, runId);
+    return next;
+  }
+
+  hasRunningWorkerOrExecOnTopic(topicId: string): boolean {
+    const row = stmt(
+      this.db,
+      `SELECT 1 AS hit FROM threads t
+       LEFT JOIN runs r ON r.thread_id = t.id AND r.status = 'running'
+       WHERE t.topic_id = ? AND t.session_kind = 'worker'
+         AND (t.worker_state = 'running' OR r.id IS NOT NULL OR COALESCE(r.active_exec_count, 0) > 0)
+       LIMIT 1`,
+    ).get(topicId);
+    return Boolean(row);
   }
 
   listOrphanRunningWorkers() {

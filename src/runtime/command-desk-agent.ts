@@ -20,11 +20,11 @@ import {
 } from "./desk-context.js";
 import { executeWorkerTurn, type WorkspaceToolHooks } from "./desk-worker-turn.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
-import { type RunSessionLoopPort, runSessionLoop, runSessionLoopPort } from "./session-loop.js";
+import { runSessionLoop } from "./session-loop.js";
 import { bindSecretaryTools, toolRisk } from "./tools.js";
 import { createWebCapabilityProvider } from "./web-capabilities.js";
 
-export { type RunSessionLoopPort, runSessionLoop, runSessionLoopPort };
+export { runSessionLoop };
 
 export function createDeskAgentRunner({
   env,
@@ -115,6 +115,7 @@ export function createDeskAgentRunner({
         hop: 0,
         tainted: false,
         sessionKind: input.sessionKind ?? "secretary",
+        ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
       });
 
       const trackedTools = bindSecretaryTools({

@@ -7,7 +7,11 @@ import {
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import { createCheckpointFromDiff, diffManifests } from "../state/checkpoints.js";
+import {
+  commitPreparedCheckpoint,
+  diffManifests,
+  prepareCheckpointDiffAssets,
+} from "../state/checkpoints.js";
 import { bindMemoriesToCheckpoint } from "../state/memory.js";
 import {
   bumpThreadEpoch,
@@ -66,7 +70,19 @@ export function mergeEnrichedReceipt(
   });
 }
 
-export function recordTaskCompletionCheckpoint(
+export interface PreparedTaskCompletion {
+  readonly guardedRunning: boolean;
+  readonly staleEpoch?: boolean;
+  readonly preparedCheckpoint: Checkpoint | null;
+  readonly enrichedReceipt: WorkerReceipt;
+  readonly markDone: boolean;
+}
+
+/**
+ * Transaction Boundary Rule 1 (Phase 1 — outside SQLite tx):
+ * Diff changed workspace files, copy CAS blobs, and write checkpoint manifest/transcript JSON.
+ */
+export function prepareTaskCompletionCheckpoint(
   ctx: DeskRuntimeContext,
   input: {
     worker: WorkerSession;
@@ -79,15 +95,9 @@ export function recordTaskCompletionCheckpoint(
     memoryIds?: readonly string[];
     expectedEpoch?: number;
     markDone?: boolean;
-    memorySlot?: MemoryStrategySlot;
+    ranProjectScript?: boolean;
   },
-): {
-  guardedRunning: boolean;
-  staleEpoch?: boolean;
-  checkpoint: Checkpoint | null;
-  enrichedReceipt: WorkerReceipt;
-  needsMirrorSync?: boolean;
-} {
+): PreparedTaskCompletion {
   if (input.expectedEpoch !== undefined) {
     const epochValid = ctx.store.transaction(
       () => isThreadEpochCurrent(ctx.db, input.worker.id, input.expectedEpoch as number),
@@ -97,15 +107,25 @@ export function recordTaskCompletionCheckpoint(
       return {
         guardedRunning: false,
         staleEpoch: true,
-        checkpoint: null,
+        preparedCheckpoint: null,
         enrichedReceipt: input.receipt,
+        markDone: false,
       };
     }
   }
 
   const meta = ctx.store.transaction(() => getTaskMeta(ctx.db, input.worker.id), "BEGIN");
-  if ((meta?.activeExecCount ?? 0) > 0) {
-    return { guardedRunning: true, checkpoint: null, enrichedReceipt: input.receipt };
+  const activeRun = ctx.store.transaction(
+    () => ctx.store.getActiveRunInfo(input.worker.id),
+    "BEGIN",
+  );
+  if ((meta?.activeExecCount ?? 0) > 0 || (activeRun?.activeExecCount ?? 0) > 0) {
+    return {
+      guardedRunning: true,
+      preparedCheckpoint: null,
+      enrichedReceipt: input.receipt,
+      markDone: false,
+    };
   }
 
   const effectiveKind = input.kind ?? "task_complete";
@@ -119,9 +139,7 @@ export function recordTaskCompletionCheckpoint(
         .filter(
           (w) =>
             w.id !== input.worker.id &&
-            (w.workerState === "running" ||
-              ctx.activeWorkers.has(w.id) ||
-              ctx.activeForeground.has(w.id)),
+            (w.workerState === "running" || Boolean(ctx.store.getActiveRunId(w.id))),
         ).length,
     "BEGIN",
   );
@@ -129,7 +147,8 @@ export function recordTaskCompletionCheckpoint(
   let effectiveCurrentManifest = currentManifest;
   let concurrencyNote = "";
   if (siblingActiveCount > 0) {
-    if (trackedPaths.size > 0) {
+    // If the worker ran run_project_script, keep the full workspace diff so script-generated files are captured.
+    if (trackedPaths.size > 0 && !input.ranProjectScript) {
       const scoped: Record<string, WorkspaceManifestEntry> = { ...input.baselineManifest };
       for (const relPath of trackedPaths) {
         const nextEntry = currentManifest[relPath];
@@ -148,35 +167,17 @@ export function recordTaskCompletionCheckpoint(
   );
   const markDone = input.markDone ?? input.receipt.status === "done";
 
-  if (effectiveKind === "task_complete") {
-    if (changedFiles.length === 0 && (input.memoryIds?.length ?? 0) === 0) {
-      if (markDone) {
-        if (input.expectedEpoch !== undefined) {
-          const fencedDone = ctx.store.fencedTransaction(input.worker.id, input.expectedEpoch, () =>
-            updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
-              markDone: true,
-              note: enrichedReceipt.summary,
-            }),
-          );
-          if (!fencedDone.committed) {
-            return {
-              guardedRunning: false,
-              staleEpoch: true,
-              checkpoint: null,
-              enrichedReceipt,
-            };
-          }
-        } else {
-          ctx.store.transaction(() =>
-            updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
-              markDone: true,
-              note: enrichedReceipt.summary,
-            }),
-          );
-        }
-      }
-      return { guardedRunning: false, checkpoint: null, enrichedReceipt };
-    }
+  if (
+    effectiveKind === "task_complete" &&
+    changedFiles.length === 0 &&
+    (input.memoryIds?.length ?? 0) === 0
+  ) {
+    return {
+      guardedRunning: false,
+      preparedCheckpoint: null,
+      enrichedReceipt,
+      markDone,
+    };
   }
 
   const messages = ctx.store.transaction(
@@ -187,84 +188,108 @@ export function recordTaskCompletionCheckpoint(
     "BEGIN",
   );
 
-  const commitFn = () => {
-    const cp = createCheckpointFromDiff(ctx.db, {
-      topicId: input.topic.id,
-      workspacePath: input.topic.workspacePath,
-      baselineManifest: input.baselineManifest,
-      currentManifest: effectiveCurrentManifest,
-      taskId: input.worker.id,
-      parentSessionId: meta?.originSessionId ?? input.worker.parentThreadId,
-      originMessageId: meta?.originMessageId ?? null,
-      stage: meta?.stage ?? input.topic.stages[0] ?? null,
-      kind: input.kind ?? "task_complete",
-      intentSummary: enrichedReceipt.summary,
-      decisionNotes: `${input.replyText.slice(0, 600)}${concurrencyNote}`,
-      transcript: {
-        task: input.task,
-        replyText: input.replyText,
-        messages,
-      },
-    });
-    let needsMirrorSync = false;
-    if (input.memoryIds && input.memoryIds.length > 0) {
-      if (input.memorySlot && input.expectedEpoch !== undefined) {
-        const consolidated = input.memorySlot.consolidate({
-          db: ctx.db,
-          threadId: input.worker.id,
-          expectedEpoch: input.expectedEpoch,
-          topicId: input.topic.id,
-          checkpointId: cp.id,
-          createdMemoryIds: input.memoryIds,
-        });
-        needsMirrorSync = consolidated.needsMirrorSync;
-      } else {
-        bindMemoriesToCheckpoint(ctx.db, input.memoryIds, cp.id);
-        needsMirrorSync = true;
-      }
-    }
-    updateTaskMeta(ctx.db, input.topic.stages, input.worker.id, {
-      checkpointId: cp.id,
-      ...(markDone ? { markDone: true } : {}),
-      note: enrichedReceipt.summary,
-    });
-    return { cp, needsMirrorSync };
-  };
-
-  let checkpoint: Checkpoint;
-  let needsMirrorSync = false;
-  if (input.expectedEpoch !== undefined) {
-    const fenced = ctx.store.fencedTransaction(input.worker.id, input.expectedEpoch, commitFn);
-    if (!fenced.committed) {
-      return {
-        guardedRunning: false,
-        staleEpoch: true,
-        checkpoint: null,
-        enrichedReceipt,
-      };
-    }
-    checkpoint = fenced.value.cp;
-    needsMirrorSync = fenced.value.needsMirrorSync;
-  } else {
-    const committed = ctx.store.transaction(commitFn);
-    checkpoint = committed.cp;
-    needsMirrorSync = committed.needsMirrorSync;
-  }
-
-  if (needsMirrorSync) {
-    syncMirrorsForScope(ctx, "topic", input.topic.id);
-    ctx.emitUpdate("memory_updated", {
-      topicId: input.topic.id,
-      threadId: input.worker.id,
-      workerSessionId: input.worker.id,
-    });
-  }
-  ctx.emitUpdate("checkpoint_updated", {
+  const preparedCheckpoint = prepareCheckpointDiffAssets({
     topicId: input.topic.id,
-    threadId: input.worker.id,
-    workerSessionId: input.worker.id,
+    workspacePath: input.topic.workspacePath,
+    baselineManifest: input.baselineManifest,
+    currentManifest: effectiveCurrentManifest,
+    taskId: input.worker.id,
+    parentSessionId: meta?.originSessionId ?? input.worker.parentThreadId,
+    originMessageId: meta?.originMessageId ?? null,
+    stage: meta?.stage ?? input.topic.stages[0] ?? null,
+    kind: effectiveKind,
+    intentSummary: enrichedReceipt.summary,
+    decisionNotes: `${input.replyText.slice(0, 600)}${concurrencyNote}`,
+    transcript: {
+      task: input.task,
+      replyText: input.replyText,
+      messages,
+    },
   });
-  return { guardedRunning: false, checkpoint, enrichedReceipt, needsMirrorSync };
+
+  return {
+    guardedRunning: false,
+    preparedCheckpoint,
+    enrichedReceipt,
+    markDone,
+  };
+}
+
+/**
+ * Transaction Boundary Rule 1 (Phase 2 — MUST be called inside the caller's single sync tx).
+ */
+export function commitPreparedTaskCompletionInTx(
+  ctx: DeskRuntimeContext,
+  input: {
+    workerId: string;
+    topic: Topic;
+    prepared: PreparedTaskCompletion;
+    memoryIds?: readonly string[];
+    expectedEpoch?: number;
+    memorySlot?: MemoryStrategySlot;
+  },
+): { checkpoint: Checkpoint | null; needsMirrorSync: boolean } {
+  const { prepared } = input;
+  if (!prepared.preparedCheckpoint) {
+    if (prepared.markDone) {
+      updateTaskMeta(ctx.db, input.topic.stages, input.workerId, {
+        markDone: true,
+        note: prepared.enrichedReceipt.summary,
+      });
+    }
+    return { checkpoint: null, needsMirrorSync: false };
+  }
+
+  const cp = commitPreparedCheckpoint(ctx.db, prepared.preparedCheckpoint);
+  let needsMirrorSync = false;
+  if (input.memoryIds && input.memoryIds.length > 0) {
+    if (input.memorySlot && input.expectedEpoch !== undefined) {
+      const consolidated = input.memorySlot.consolidate({
+        db: ctx.db,
+        threadId: input.workerId,
+        expectedEpoch: input.expectedEpoch,
+        topicId: input.topic.id,
+        checkpointId: cp.id,
+        createdMemoryIds: input.memoryIds,
+      });
+      needsMirrorSync = consolidated.needsMirrorSync;
+    } else {
+      bindMemoriesToCheckpoint(ctx.db, input.memoryIds, cp.id);
+      needsMirrorSync = true;
+    }
+  }
+  updateTaskMeta(ctx.db, input.topic.stages, input.workerId, {
+    checkpointId: cp.id,
+    ...(prepared.markDone ? { markDone: true } : {}),
+    note: prepared.enrichedReceipt.summary,
+  });
+  return { checkpoint: cp, needsMirrorSync };
+}
+
+export function emitPostCompletionUpdates(
+  ctx: DeskRuntimeContext,
+  input: {
+    topicId: string;
+    workerId: string;
+    checkpoint: Checkpoint | null;
+    needsMirrorSync: boolean;
+  },
+): void {
+  if (input.needsMirrorSync) {
+    syncMirrorsForScope(ctx, "topic", input.topicId);
+    ctx.emitUpdate("memory_updated", {
+      topicId: input.topicId,
+      threadId: input.workerId,
+      workerSessionId: input.workerId,
+    });
+  }
+  if (input.checkpoint) {
+    ctx.emitUpdate("checkpoint_updated", {
+      topicId: input.topicId,
+      threadId: input.workerId,
+      workerSessionId: input.workerId,
+    });
+  }
 }
 
 export function enqueueWorkerCompletionUpdate(
@@ -354,7 +379,7 @@ export function finalizeWorkerFailure(
     bumpThreadEpoch(ctx.db, workerId);
     ctx.store.failDeskRun(workerId, runId, params.failReason);
     const latest = ctx.store.getWorkerSession(workerId);
-    if (!latest || latest.workerState === "human_taken_over") return null;
+    if (!latest) return null;
     ctx.store.resolveOpenAttentionForWorker(workerId, "READY_FOR_REVIEW", "dismissed");
     return recordWorkerReceipt(
       ctx.store,
