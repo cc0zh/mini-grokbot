@@ -107,6 +107,23 @@ export function parseDeskDispatch(text: string): {
   prompt: string;
 } | null {
   const trimmed = text.trim();
+  const jsonMatch = /^\[\[desk-dispatch\]\]\s*\n([\s\S]*?)\n\[\[\/desk-dispatch\]\]$/.exec(trimmed);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[1] ?? "") as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const rec = parsed as Record<string, unknown>;
+      return {
+        topicId: typeof rec.topicId === "string" ? rec.topicId : "",
+        topicTitle: typeof rec.topicTitle === "string" ? rec.topicTitle : "",
+        workerSessionId: typeof rec.workerSessionId === "string" ? rec.workerSessionId : "",
+        brief: typeof rec.brief === "string" ? rec.brief : "",
+        prompt: typeof rec.prompt === "string" ? rec.prompt.trim() : "",
+      };
+    } catch {
+      return null;
+    }
+  }
   const match = /^<desk-dispatch\s+([^>]*)>([\s\S]*?)<\/desk-dispatch>$/.exec(trimmed);
   if (!match) return null;
   const attrs = match[1] ?? "";

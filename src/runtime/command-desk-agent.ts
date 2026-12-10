@@ -53,7 +53,7 @@ export function createDeskAgentRunner({
       reasoning: false,
       input: ["text"],
       contextWindow: config.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-      maxTokens: config.explicitMaxTokens ?? Math.max(config.maxTokens, 8_192),
+      maxTokens: config.explicitMaxTokens ?? Math.max(config.maxTokens, 16_384),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
     const models = createModels();

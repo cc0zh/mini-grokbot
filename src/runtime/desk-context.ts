@@ -198,9 +198,15 @@ export function formatDeskDispatchEnvelope(info: {
   prompt: string;
 }): string {
   return [
-    `<desk-dispatch topicId="${escapeXmlAttr(info.topicId)}" topicTitle="${escapeXmlAttr(info.topicTitle)}" workerSessionId="${escapeXmlAttr(info.workerSessionId)}" brief="${escapeXmlAttr(info.brief)}">`,
-    escapePromptData(info.prompt),
-    "</desk-dispatch>",
+    "[[desk-dispatch]]",
+    JSON.stringify({
+      topicId: info.topicId,
+      topicTitle: info.topicTitle,
+      workerSessionId: info.workerSessionId,
+      brief: info.brief,
+      prompt: info.prompt,
+    }),
+    "[[/desk-dispatch]]",
   ].join("\n");
 }
 

@@ -549,8 +549,8 @@ export async function runWorkerInBackgroundWithSlots(
     sessionKind: "worker",
     limits: {
       ...ctx.readWatchdogLimits(),
-      maxLlmTurns: parsePositiveIntEnv(ctx.env.DESK_MAX_LLM_TURNS) ?? 32,
-      maxToolCalls: parsePositiveIntEnv(ctx.env.DESK_MAX_TOOL_CALLS) ?? 64,
+      maxLlmTurns: parsePositiveIntEnv(ctx.env.DESK_MAX_LLM_TURNS) ?? 48,
+      maxToolCalls: parsePositiveIntEnv(ctx.env.DESK_MAX_TOOL_CALLS) ?? 96,
     },
   });
   const watchdog = new RunWatchdog(

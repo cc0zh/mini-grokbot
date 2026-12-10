@@ -56,30 +56,24 @@ export function WorkspaceSidebar({
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState("");
   const fileLoadSeqRef = useRef(0);
+  const selectedPathRef = useRef<string | null>(null);
 
   const topicId = topic?.id ?? "";
   const hasWorkspace = Boolean(topic?.workspacePath);
 
-  const loadTree = useCallback(async () => {
-    if (!topicId || !hasWorkspace) {
-      setEntries([]);
-      return;
-    }
-    setTreeLoading(true);
-    try {
-      const res = await getWorkspaceTree(topicId);
-      setEntries(res.entries);
-    } catch {
-      setEntries([]);
-    } finally {
-      setTreeLoading(false);
-    }
-  }, [getWorkspaceTree, hasWorkspace, topicId]);
+  const clearSelectedFile = useCallback(() => {
+    fileLoadSeqRef.current += 1;
+    selectedPathRef.current = null;
+    setSelectedPath(null);
+    setPreview(null);
+    setFileError("");
+  }, []);
 
   const loadFile = useCallback(
     async (relPath: string) => {
       if (!topicId || !hasWorkspace) return;
       const reqSeq = ++fileLoadSeqRef.current;
+      selectedPathRef.current = relPath;
       setSelectedPath(relPath);
       setFileLoading(true);
       setFileError("");
@@ -102,17 +96,39 @@ export function WorkspaceSidebar({
     [getWorkspaceFile, hasWorkspace, topicId],
   );
 
+  const loadTree = useCallback(async () => {
+    if (!topicId || !hasWorkspace) {
+      setEntries([]);
+      clearSelectedFile();
+      return;
+    }
+    setTreeLoading(true);
+    try {
+      const res = await getWorkspaceTree(topicId);
+      setEntries(res.entries);
+      const currentSelected = selectedPathRef.current;
+      if (currentSelected) {
+        const stillExists = res.entries.some(
+          (entry) => entry.kind === "file" && entry.path === currentSelected,
+        );
+        if (stillExists) {
+          await loadFile(currentSelected);
+        } else {
+          clearSelectedFile();
+        }
+      }
+    } catch {
+      setEntries([]);
+    } finally {
+      setTreeLoading(false);
+    }
+  }, [clearSelectedFile, getWorkspaceTree, hasWorkspace, loadFile, topicId]);
+
   useEffect(() => {
     if (!open) return;
     void v2RefreshTick;
     void loadTree();
   }, [loadTree, open, v2RefreshTick]);
-
-  useEffect(() => {
-    if (!open || !selectedPath || !hasWorkspace) return;
-    void v2RefreshTick;
-    void loadFile(selectedPath);
-  }, [hasWorkspace, loadFile, open, selectedPath, v2RefreshTick]);
 
   useEffect(() => {
     if (open && requestedFilePath && hasWorkspace) {
@@ -143,7 +159,6 @@ export function WorkspaceSidebar({
               aria-label="刷新项目目录"
               onClick={() => {
                 void loadTree();
-                if (selectedPath) void loadFile(selectedPath);
               }}
               className="apple-press grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground"
             >
@@ -239,7 +254,6 @@ export function WorkspaceSidebar({
             onRewindCheckpoint={async (cpId) => {
               await onRewindCheckpoint(cpId);
               await loadTree();
-              if (selectedPath) await loadFile(selectedPath);
             }}
             onJumpToOrigin={onJumpToOrigin}
           />
