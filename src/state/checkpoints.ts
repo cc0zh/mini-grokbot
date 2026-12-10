@@ -217,7 +217,6 @@ export function prepareCheckpointDiffAssets(input: PreparedCheckpointInput): Che
     const baseline = input.baselineManifest ?? {};
     files = diffManifests(baseline, currentManifest);
     for (const [relPath, entry] of Object.entries(currentManifest)) {
-      if (baseline[relPath]?.sha256 === entry.sha256) continue;
       const abs = path.join(input.workspacePath, ...relPath.split("/"));
       if (existsSync(abs)) storeBlob(blobsDir, abs, entry.sha256);
     }

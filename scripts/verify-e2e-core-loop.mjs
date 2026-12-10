@@ -729,6 +729,7 @@ try {
 
     const dbClearLease = new DatabaseSync(dbPath);
     try {
+      dbClearLease.exec("PRAGMA busy_timeout = 5000;");
       dbClearLease
         .prepare("UPDATE topics SET focus_expires_at_ms = NULL WHERE id = 'topic-interview'")
         .run();
@@ -815,6 +816,7 @@ try {
 
     await page.getByTestId("back-to-secretary-btn").click();
     const dispatchesBeforeResume = await page.locator('[data-testid^="dispatch-bar-"]').count();
+    const updatesBeforeResume = await page.locator('[data-testid^="desk-updates-bar-"]').count();
     await page.getByTestId("topic-selector").click();
     await page.getByTestId("topic-option-topic-interview").click();
     await page.getByTestId("desk-input").fill("已交回，结合刚才旁路调整继续整理第二轮追问要点");
@@ -824,6 +826,12 @@ try {
       (expected) => document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
       dispatchesBeforeResume + 1,
       { timeout: 10_000 },
+    );
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelectorAll('[data-testid^="desk-updates-bar-"]').length >= expected,
+      updatesBeforeResume + 1,
+      { timeout: 15_000 },
     );
     await page
       .locator(`[data-testid="worker-capsule-${interviewWorkerId}"][data-state="done"]`)

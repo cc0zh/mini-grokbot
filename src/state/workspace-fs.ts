@@ -23,7 +23,6 @@ const MAX_TREE_DEPTH = 6;
 const MAX_PREVIEW_BYTES = 256 * 1024;
 const MAX_RANGE_BYTES = 64 * 1024;
 const MAX_MANIFEST_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_HASH_CACHE_ENTRIES = 10_000;
 
 type WorkspacePathErrorCode = "invalid_path" | "desk_meta_forbidden" | "workspace_not_bound";
 
@@ -51,18 +50,8 @@ export function resolveBrandedWorkspaceAbsPath(
   return path.resolve(rootRealPath, ...safeRelPath.split("/"));
 }
 
-// Fast-path content hash cache keyed by absolute path -> (mtimeMs, size, sha256).
-const fileHashCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
-
-export function hashFileCached(absPath: string, size: number, mtimeMs: number): string {
-  const cached = fileHashCache.get(absPath);
-  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
-    return cached.sha256;
-  }
-  const sha256 = createHash("sha256").update(readFileSync(absPath)).digest("hex");
-  if (fileHashCache.size >= MAX_HASH_CACHE_ENTRIES) fileHashCache.clear();
-  fileHashCache.set(absPath, { mtimeMs, size, sha256 });
-  return sha256;
+export function hashFileCached(absPath: string, _size?: number, _mtimeMs?: number): string {
+  return createHash("sha256").update(readFileSync(absPath)).digest("hex");
 }
 
 function isInsideRoot(rootReal: string, candidate: string): boolean {
@@ -382,7 +371,6 @@ export function editWorkspaceFile(
     : normalized.replace(normOld, () => normNew);
   const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
   writeFileSync(resolved.absPath, finalContent, "utf8");
-  fileHashCache.delete(resolved.absPath);
   const nextSt = statSync(resolved.absPath);
   const diffLines = [
     ...normOld.split("\n").map((l) => `- ${l}`),
@@ -429,7 +417,6 @@ export function writeWorkspaceFile(
   mkdirSync(path.dirname(resolved.absPath), { recursive: true });
   writeFileSync(resolved.absPath, content, "utf8");
   const st = statSync(resolved.absPath);
-  fileHashCache.delete(resolved.absPath);
   return { ok: true, path: resolved.relPath, size: st.size, mtimeMs: Math.round(st.mtimeMs) };
 }
 
