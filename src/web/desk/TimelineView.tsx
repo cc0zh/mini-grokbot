@@ -19,6 +19,11 @@ import type {
   MemoryItem,
 } from "../../contracts/index.js";
 import { getWorkerStateDisplay, type LiveThreadStream, timeFormatter } from "./meta.js";
+import {
+  collectLearnedMemories,
+  formatOpeningDispatchText,
+  stripInternalTaskJargon,
+} from "./parsers.js";
 import { projectTimelineEntries } from "./projection.js";
 
 export function TimelineView({
@@ -77,16 +82,23 @@ export function TimelineView({
   const activeThreadId = session?.session.id ?? "secretary";
   const activeLiveStream = liveStreams[activeThreadId];
 
-  const workerById = useMemo(() => {
-    const workers = new Map<string, { worker: DeskWorkerSummary; topicTitle: string }>();
+  const { workerById, activeWorkers } = useMemo(() => {
+    const map = new Map<string, { worker: DeskWorkerSummary; topicTitle: string }>();
+    const active: Array<{ worker: DeskWorkerSummary; topic: DeskTopicView }> = [];
     for (const topic of topics) {
-      for (const worker of topic.workers)
-        workers.set(worker.id, { worker, topicTitle: topic.title });
+      for (const worker of topic.workers) {
+        map.set(worker.id, { worker, topicTitle: topic.title });
+        if (isDispatcherView && worker.workerState !== "idle") active.push({ worker, topic });
+      }
     }
-    return workers;
-  }, [topics]);
+    return { workerById: map, activeWorkers: active };
+  }, [topics, isDispatcherView]);
 
   const entries = useMemo(() => projectTimelineEntries(messages), [messages]);
+  const isWorkerSession = !isDispatcherView && session?.session.sessionKind === "worker";
+  const firstUserEntryKey = isWorkerSession
+    ? (entries.find((e) => e.kind === "user_message")?.key ?? null)
+    : null;
   const rewoundMsgIds = useMemo(
     () =>
       new Set(
@@ -97,19 +109,7 @@ export function TimelineView({
     [workerById, activeThreadId],
   );
   const isRewoundMsg = (msgId: string) => rewoundMsgIds.has(msgId);
-
   const approvalItems = openAttentionItems.filter((item) => item.type === "APPROVAL_DISPATCH");
-
-  const activeWorkers: Array<{ worker: DeskWorkerSummary; topic: DeskTopicView }> = [];
-  if (isDispatcherView) {
-    for (const topic of topics) {
-      for (const worker of topic.workers) {
-        if (worker.workerState !== "idle") {
-          activeWorkers.push({ worker, topic });
-        }
-      }
-    }
-  }
 
   const scrollSignal = `${entries.length}:${activeLiveStream?.text.length ?? 0}:${activeLiveStream?.activities.length ?? 0}`;
   useEffect(() => {
@@ -167,12 +167,12 @@ export function TimelineView({
         {entries.length === 0 && !activeLiveStream ? (
           <div className="py-16 text-center">
             <p className="text-body font-medium text-foreground/85">
-              {isSecretaryView ? "随时向秘书交代任务" : "当前 Worker 待命中"}
+              {isSecretaryView ? "随时向秘书交代任务" : "当前执行助手待命中"}
             </p>
             <p className="mt-1.5 text-caption text-faint-foreground">
               {isSecretaryView
                 ? "选择下方主题直接派发，或先聊聊思路再决定是否执行"
-                : "在这里发消息将直接接管该 Worker，秘书自动调度会退避"}
+                : "在这里发消息将直接接管该执行助手，秘书自动调度会退避"}
             </p>
           </div>
         ) : null}
@@ -213,7 +213,8 @@ export function TimelineView({
                               <Sparkles size={13} className="shrink-0 text-primary" />
                             )}
                             <span className="truncate font-medium text-foreground">
-                              已派给「{dispatch.topicTitle || dispatch.topicId}」：{dispatch.brief}
+                              已派给「{dispatch.topicTitle || dispatch.topicId}」：
+                              {stripInternalTaskJargon(dispatch.brief)}
                             </span>
                           </div>
 
@@ -261,7 +262,7 @@ export function TimelineView({
                             data-testid={`dispatch-prompt-panel-${dispatchMsg.id}`}
                             className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg bg-background/80 p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground"
                           >
-                            {dispatch.prompt}
+                            {stripInternalTaskJargon(dispatch.prompt)}
                           </pre>
                         ) : null}
                       </div>
@@ -290,7 +291,9 @@ export function TimelineView({
                             ) : (
                               <ChevronRight size={13} />
                             )}
-                            <span className="truncate">后台回传：{updates.summary}</span>
+                            <span className="truncate">
+                              后台回传：{stripInternalTaskJargon(updates.summary)}
+                            </span>
                           </span>
                           <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">
                             {ts}
@@ -311,24 +314,14 @@ export function TimelineView({
                                   {item.topicTitle || item.topicId}
                                 </span>
                                 <span className="mx-1.5 text-faint-foreground">·</span>
-                                <span>{item.content}</span>
+                                <span>{stripInternalTaskJargon(item.content)}</span>
                               </div>
                             ))}
                           </div>
                         ) : null}
 
                         {(() => {
-                          const checkpointIds = new Set(
-                            updates.items
-                              .map((item) => item.checkpointId)
-                              .filter((id): id is string => Boolean(id)),
-                          );
-                          const learned =
-                            checkpointIds.size > 0
-                              ? memoryItems.filter((mem) =>
-                                  Boolean(mem.checkpointId && checkpointIds.has(mem.checkpointId)),
-                                )
-                              : [];
+                          const learned = collectLearnedMemories(updates.items, memoryItems);
                           if (learned.length === 0) return null;
                           return (
                             <div
@@ -444,30 +437,49 @@ export function TimelineView({
               );
             }
 
-            // 2. User message bubble
+            // 2. User message bubble (or Secretary opening dispatch card in Worker session)
             if (entry.kind === "user_message") {
               const { msg } = entry;
               const timestamp = timeFormatter.format(new Date(msg.createdAt));
               const isHighlighted = highlightedMessageId === msg.id;
               const rewound = isRewoundMsg(msg.id);
+              const isOpeningDispatch =
+                isWorkerSession &&
+                (entry.key === firstUserEntryKey || /^<desk-brief\b/i.test(msg.text.trim()));
+              const displayText = isOpeningDispatch
+                ? formatOpeningDispatchText(msg.text)
+                : stripInternalTaskJargon(msg.text);
               return (
                 <li
                   key={entry.key}
                   data-message-id={msg.id}
                   data-rewound={rewound ? "true" : undefined}
-                  className={`flex list-none flex-col items-end ${rewound ? "opacity-50" : ""}`}
+                  data-testid={isOpeningDispatch ? "worker-opening-dispatch-card" : undefined}
+                  className={`flex list-none flex-col ${isOpeningDispatch ? "items-start" : "items-end"} ${rewound ? "opacity-50" : ""}`}
                 >
                   <div
-                    className={`max-w-[82%] rounded-2xl bg-chat-user px-4 py-2.5 text-body-sm leading-relaxed text-chat-user-foreground wrap-anywhere transition ${
+                    className={`${
+                      isOpeningDispatch
+                        ? "w-full max-w-[92%] border border-primary/20 bg-primary/[0.04] px-4 py-3 text-foreground"
+                        : "max-w-[82%] bg-chat-user px-4 py-2.5 text-chat-user-foreground"
+                    } rounded-2xl text-body-sm leading-relaxed wrap-anywhere transition ${
                       isHighlighted
                         ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                         : ""
                     }`}
                   >
-                    {msg.text}
+                    {isOpeningDispatch ? (
+                      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-primary">
+                        <Sparkles size={12} className="shrink-0" />
+                        <span>秘书派发指令</span>
+                      </div>
+                    ) : null}
+                    <div className={isOpeningDispatch ? "whitespace-pre-wrap" : undefined}>
+                      {displayText}
+                    </div>
                   </div>
                   <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
-                    你 · {timestamp}
+                    {isOpeningDispatch ? "秘书派发指令" : "你"} · {timestamp}
                     {rewound ? " · 已回退（模型不再读取）" : ""}
                   </span>
                 </li>
@@ -480,6 +492,7 @@ export function TimelineView({
             const authorLabel = isDispatcherView ? "助手" : "任务执行";
             const isHighlighted = highlightedMessageId === msg.id;
             const rewound = isRewoundMsg(msg.id);
+            const cleanedReply = stripInternalTaskJargon(msg.text);
 
             return (
               <li
@@ -494,7 +507,7 @@ export function TimelineView({
                   }`}
                 >
                   <div className="chat-prose">
-                    <Markdown remarkPlugins={[remarkBreaks]}>{msg.text}</Markdown>
+                    <Markdown remarkPlugins={[remarkBreaks]}>{cleanedReply}</Markdown>
                   </div>
                 </div>
 

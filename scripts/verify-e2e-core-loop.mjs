@@ -914,6 +914,7 @@ try {
       "direct follow-up must update resume/v1.md to v3",
     );
     await snap(page, "05-long-running-direct-followup.png");
+    await resolveAllOpenReviews(page);
 
     return `worker=${resumeWorkerId} auto checkpoint explained; standalone handoff active; v3 updated with 0 extra secretary turns`;
   });

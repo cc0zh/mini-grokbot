@@ -109,6 +109,7 @@ export const deskActionBodySchema = z.union([
       .string()
       .refine((t) => !t.includes("\0"))
       .optional(),
+    showHidden: z.boolean().optional(),
   }),
   deskOpenMemoryMirrorBodySchema.and(z.object({ action: z.literal("open_memory_mirror") })),
 ]);

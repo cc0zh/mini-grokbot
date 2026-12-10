@@ -518,7 +518,7 @@ const TOOL_REGISTRY = Object.freeze({
     label: "运行项目脚本",
     risk: "write",
     executionMode: "sequential",
-    progressPhrase: "正在运行数据处理脚本",
+    progressPhrase: "正在执行工作区命令",
     description: "在当前项目文件夹内运行数据处理脚本（禁止访问 .desk 或越出项目目录）。",
     parameters: PROJECT_TOOL_SCHEMAS.runProjectScript,
     prepareArguments: (args: unknown) => runProjectScriptArgs.parse(args),

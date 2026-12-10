@@ -177,7 +177,7 @@ export function MemoryDrawer({
             data-testid="memory-search-input"
             value={searchQuery}
             onChange={(e) => onChangeSearchQuery(e.target.value)}
-            placeholder="关键词搜索规则与经验（FTS5）…"
+            placeholder="关键词搜索规则与经验（全文检索）…"
             className="w-full rounded-lg border border-input bg-background py-1.5 pr-2.5 pl-8 text-caption text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none"
           />
         </div>
@@ -240,7 +240,7 @@ export function MemoryDrawer({
             onChange={(e) => setShowSuperseded(e.target.checked)}
             className="rounded border-input"
           />
-          <span>显示已替代历史（superseded）</span>
+          <span>显示已更新替代历史</span>
         </label>
       </div>
 
@@ -353,10 +353,12 @@ export function MemoryDrawer({
                     {item.scope === "global" ? "全局" : topicLabel}
                   </span>
                   <span className="rounded bg-secondary/70 px-1.5 py-0.5 text-faint-foreground">
-                    {item.source === "owner" ? "主人" : "Agent 沉淀"}
+                    {item.source === "owner" ? "主人" : "助手沉淀"}
                   </span>
                   {item.status === "superseded" ? (
-                    <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning">已替代</span>
+                    <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning">
+                      已更新替代
+                    </span>
                   ) : null}
                   {item.checkpointId ? (
                     <span className="font-mono text-faint-foreground">

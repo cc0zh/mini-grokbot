@@ -1,31 +1,35 @@
 import { MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/index.js";
 
 export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {
-  const withoutCode = text.replace(/```[\s\S]*?```/g, " ");
+  const withoutCode = text.replace(/```[\s\S]*?```/g, " ").replace(/```+/g, " ");
   const lines = withoutCode
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !/^\|?[\s:-]+\|[\s|:-]*$/.test(line));
-  const proseLines = lines.filter((line) => !/^\|.*\|$/.test(line));
-  const selected =
-    proseLines.length > 0
-      ? proseLines
-      : lines.map((line) =>
-          line
+  const cleanedLines = lines
+    .map((line) => {
+      const normalized = /^\|.*\|$/.test(line)
+        ? line
             .replace(/^\|+|\|+$/g, "")
             .split("|")
             .map((cell) => cell.trim())
             .filter(Boolean)
-            .join(" / "),
-        );
-  const cleaned = selected
-    .join(" ")
-    .replace(/^#+\s*/gm, "")
-    .replace(/^[-*+>]\s+/gm, "")
-    .replace(/[*_`]/g, "")
-    .replace(/<[a-zA-Z!/][^>]*>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+            .join(" / ")
+        : line
+            .replace(/^#+\s*/, "")
+            .replace(/^>\s*/, "")
+            .replace(/^[-*+]\s+/, "- ");
+      return normalized
+        .replace(/[*`]/g, "")
+        .replace(/__(.*?)__/g, "$1")
+        .replace(/<[a-zA-Z!/][^>]*>/g, "")
+        .replace(/<[a-zA-Z!/][^>]*>/g, "")
+        .replaceAll("\0", "")
+        .replace(/[ \t]+/g, " ")
+        .trim();
+    })
+    .filter((line) => line.length > 0);
+  const cleaned = cleanedLines.join("\n").trim();
   const chars = [...cleaned];
   if (chars.length === 0) return "已完成主题任务。";
   if (chars.length <= maxChars) return cleaned;

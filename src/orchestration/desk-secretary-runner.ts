@@ -37,7 +37,7 @@ import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-hand
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   if (!receipt) return null;
-  const parts = [receipt.summary];
+  const parts = [receipt.summary.replace(/\s+/g, " ").trim()];
   if (receipt.changedFiles && receipt.changedFiles.length > 0) {
     const shown = receipt.changedFiles.slice(0, 8).join(", ");
     const suffix = receipt.changedFiles.length > 8 ? ` 等${receipt.changedFiles.length}个` : "";
@@ -412,7 +412,9 @@ export async function executeSecretaryRunOp(
       turnOut.dispatchedPrompt
     ) {
       const targetTopicTitle =
-        topics.find((t) => t.id === workerSession.topicId)?.title ?? workerSession.topicId;
+        ctx.store.getTopic(workerSession.topicId)?.title ??
+        topics.find((t) => t.id === workerSession.topicId)?.title ??
+        workerSession.topicId;
       committedReplyText = ctx.runner.formatDeskDispatch({
         topicId: workerSession.topicId,
         topicTitle: targetTopicTitle,

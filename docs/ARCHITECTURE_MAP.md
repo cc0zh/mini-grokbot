@@ -6,7 +6,7 @@
 
 1. **项目域隔离与工作区布局**：全局唯一 `secretary` 主会话（及可选绑定项目或全局的 `standalone` 独立调度会话）+ 多个长期项目主题（`topics`）；左侧边栏（`SidebarNav`）负责项目与会话导航，中栏按需切换对话时间线（`TimelineView`）或阶段闭环视图（`StageLoopView`）并内联展示 `AttentionRail` 与 `ComposerBar`（含 `ContextWindowPopover`），右侧按需展开 `WorkspaceSidebar`（`FilePreviewPane` 只读预览本地项目文件）、`MemoryDrawer`（双层记忆抽屉）或 `StageNodeDrawer`（阶段流转与 Checkpoints 抽屉）。每个项目物理隔离双层记忆（`memory_items` + `memory_items_fts`）、独立 `worker` 会话及绑定的本地工作目录（`.desk/` 元信息区自动屏蔽）。
 2. **控制面与执行面解耦（秘书只派不干）**：秘书仅负责创建项目、拆活、派发/叫停 Worker、管理定时调度（`ScheduleRunner`）、检索/沉淀记忆摘要（`memory_search` / `memory_upsert`）以及读取结构化 `WorkerReceipt`；物理禁止秘书执行联网搜索、读网页、读取完整记忆正文（`memory_read`）或操作项目文件/脚本。所有项目文件读写、脚本执行与阶段推进均由归属对应 Topic 的 Worker 在工作目录沙箱内完成，并由系统自动留存 Checkpoint 快照。
-3. **作用域级能力挂载**：能力包按 Topic 声明与解析（`V1_CAPABILITY_PACKS`：`topic_memory`、`web_search_fetch`、`project_fs`、`project_exec`，外加任务控制工具 `update_task_progress`、`request_user_decision`、`escalate_to_secretary`），由 `TopicCapabilityRegistry` 与 `ToolGate` 在运行期强制执行同域与最小权限校验，上层秘书与调度骨架不耦合具体执行工具。
+3. **作用域级能力挂载与执行面隔离**：能力包按 Topic 声明与解析（`V1_CAPABILITY_PACKS`：`topic_memory`、`web_search_fetch`、`project_fs`、`project_exec`，外加任务控制工具 `update_task_progress`、`request_user_decision`、`escalate_to_secretary`），由 `TopicCapabilityRegistry` 与 `ToolGate` 在运行期强制执行同域与最小权限校验；CoWorker 脚本执行前经 `buildSanitizedExecEnv` 剥离宿主敏感环境变量，且运行时自动采集实际改动文件与脚本退出码进入 `WorkerReceipt`。
 4. **注意力降噪与人机闭环**：仅 4 类节点允许写入 `attention_items`（`APPROVAL_DISPATCH` / `NEED_DECISION` / `READY_FOR_REVIEW` / `STALLED_OR_ERROR`），无待办时唤醒区保持物理空白（`data-empty="true"`）；用户旁路插话切入 `human_taken_over` 后秘书自动派发与定时巡检强退避；Checkpoints（`.desk/blobs` 与 `.desk/checkpoints`）支持 `files_and_context` 与 `files_only` 非破坏性 Rewind，不删除历史对话且保留主人手写硬规矩（`rule`）。
 
 ## 2. 7-Plane 分层地图

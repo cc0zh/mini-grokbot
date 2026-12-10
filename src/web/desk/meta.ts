@@ -94,6 +94,19 @@ export const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   hourCycle: "h23",
 });
 
+/** Format an ISO timestamp into local calendar `YYYY-MM-DD`, with safe fallback for invalid dates. */
+export function toLocalDateKey(iso: string): string {
+  const trimmed = iso.trim();
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    return /^\d{4}-\d{2}-\d{2}/.test(trimmed) ? trimmed.slice(0, 10) : "";
+  }
+  const year = String(parsed.getFullYear());
+  const month = String(parsed.getMonth() + 1).padStart(2, "0");
+  const day = String(parsed.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 export interface LiveToolStep {
   id: string;
   toolName: string;

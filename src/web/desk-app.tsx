@@ -6,6 +6,7 @@ import {
   LayoutGrid,
   MessageSquare,
   RefreshCw,
+  RotateCcw,
   Undo2,
 } from "lucide-react";
 import { MotionConfig } from "motion/react";
@@ -16,6 +17,7 @@ import { ComposerBar } from "./desk/ComposerBar.js";
 import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
 import { MemoryDrawer } from "./desk/MemoryDrawer.js";
 import { getWorkerStateDisplay } from "./desk/meta.js";
+import { patchStoredDeskNavState, readStoredDeskNavState } from "./desk/parsers.js";
 import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
 import { StageLoopView } from "./desk/StageLoopView.js";
@@ -42,7 +44,9 @@ export function CommandDeskApp({
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [sidebarCompact, setSidebarCompact] = useState(false);
-  const [viewMode, setViewMode] = useState<"chat" | "stage-loop">("chat");
+  const [viewMode, setViewMode] = useState<"chat" | "stage-loop">(
+    () => readStoredDeskNavState().viewMode ?? "chat",
+  );
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
@@ -54,8 +58,18 @@ export function CommandDeskApp({
   }, []);
 
   useEffect(() => {
+    patchStoredDeskNavState({ viewMode });
+  }, [viewMode]);
+
+  useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        const hasOtherDialog =
+          createTopicOpen ||
+          schedulesOpen ||
+          Boolean(editingTopicId) ||
+          Boolean(document.querySelector('[role="dialog"]:not([data-testid="command-palette"])'));
+        if (hasOtherDialog) return;
         event.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
       } else if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
@@ -65,7 +79,7 @@ export function CommandDeskApp({
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, []);
+  }, [createTopicOpen, schedulesOpen, editingTopicId]);
 
   const topics = store.desk?.topics ?? [];
   const activeTopics = topics.filter((t) => !t.archivedAt);
@@ -334,18 +348,33 @@ export function CommandDeskApp({
                       ) : null}
                     </div>
 
-                    {activeWorker.workerState === "human_taken_over" ? (
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        data-testid="hand-back-btn"
-                        disabled={store.busyActionId === activeWorker.id}
-                        onClick={() => void store.handBackWorker(activeWorker.id)}
-                        className="apple-press inline-flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                        data-testid="worker-open-stage-loop-btn"
+                        onClick={() => {
+                          store.setSelectedTopicId(activeWorker.topicId);
+                          setViewMode("stage-loop");
+                        }}
+                        className="apple-press inline-flex items-center gap-1 rounded-full bg-background/85 px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-background hover:text-foreground"
                       >
-                        <Undo2 size={12} />
-                        <span>交回秘书管理</span>
+                        <RotateCcw size={11} />
+                        <span>查看检查点 / 回退</span>
                       </button>
-                    ) : null}
+
+                      {activeWorker.workerState === "human_taken_over" ? (
+                        <button
+                          type="button"
+                          data-testid="hand-back-btn"
+                          disabled={store.busyActionId === activeWorker.id}
+                          onClick={() => void store.handBackWorker(activeWorker.id)}
+                          className="apple-press inline-flex items-center gap-1 rounded-full bg-primary px-3 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-60"
+                        >
+                          <Undo2 size={12} />
+                          <span>交回秘书管理</span>
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 ) : null}
 
@@ -399,7 +428,7 @@ export function CommandDeskApp({
                   contextTelemetry={store.session?.contextTelemetry ?? null}
                   runtime={store.desk?.runtime ?? null}
                   activeSessionLabel={
-                    isSecretaryView ? "秘书" : activeStandalone ? "独立调度" : "Worker"
+                    isSecretaryView ? "秘书" : activeStandalone ? "独立调度" : "执行助手"
                   }
                   hasCommittedMessages={(store.session?.messages.length ?? 0) > 0}
                   onSelectThread={(threadId) => {
@@ -469,7 +498,9 @@ export function CommandDeskApp({
         <CreateTopicDialog
           open={createTopicOpen}
           onClose={() => setCreateTopicOpen(false)}
-          onBrowseDirectories={(dirPath) => store.api.browseDirectories(dirPath)}
+          onBrowseDirectories={(dirPath, showHidden?: boolean) =>
+            store.api.browseDirectories(dirPath, showHidden)
+          }
           onSubmit={async (payload) => {
             await store.createTopic(payload);
           }}
@@ -478,7 +509,9 @@ export function CommandDeskApp({
         <TopicSettingsDialog
           topic={editingTopic}
           onClose={() => setEditingTopicId(null)}
-          onBrowseDirectories={(dirPath) => store.api.browseDirectories(dirPath)}
+          onBrowseDirectories={(dirPath, showHidden?: boolean) =>
+            store.api.browseDirectories(dirPath, showHidden)
+          }
           onSave={async (topicId, patch) => {
             await store.updateTopic(topicId, patch);
           }}

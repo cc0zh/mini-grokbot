@@ -63,7 +63,7 @@ export function ComposerBar({
   const activeTopicTitle = activeTopic?.title ?? "选择项目";
   const activeWorkerCount = activeTopic?.workers.length ?? 0;
   const roleName =
-    activeSessionLabel ?? (isSecretaryView ? "秘书" : isDispatcherView ? "独立调度" : "Worker");
+    activeSessionLabel ?? (isSecretaryView ? "秘书" : isDispatcherView ? "独立调度" : "执行助手");
   const modelName = contextTelemetry?.modelId ?? runtime?.modelId ?? "Local Desk";
 
   const placeholder = isDispatcherView
@@ -72,7 +72,7 @@ export function ComposerBar({
       ? "任务执行中 · 直接发消息可中场插话（steer）…"
       : isLongRunningTask
         ? "针对此长线任务直接续跑（绕过秘书二次转述）…"
-        : "直接向当前任务发送指令（将进入旁路接管）…";
+        : "直接向当前任务发送指令（将进入直接接管）…";
 
   return (
     <div data-testid="desk-composer" className="shrink-0 px-4 pt-1 pb-3.5 sm:px-6">
@@ -90,7 +90,7 @@ export function ComposerBar({
             <span className="tabular-nums">
               {openAttentionCount > 0
                 ? `${openAttentionCount} 项等待你处理`
-                : "Worker 正在后台执行中…"}
+                : "执行助手正在后台执行中…"}
             </span>
           </div>
         ) : null}
@@ -163,7 +163,7 @@ export function ComposerBar({
                     ? "中场插话模式"
                     : isLongRunningTask
                       ? "长线任务直通续跑"
-                      : "旁路接管模式"}
+                      : "直接接管模式"}
                 </span>
               )}
 

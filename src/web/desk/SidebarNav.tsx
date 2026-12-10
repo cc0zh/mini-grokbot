@@ -22,6 +22,7 @@ import { motion } from "motion/react";
 import { useState } from "react";
 import type { DeskRuntimeInfo, DeskTopicView, StandaloneSession } from "../../contracts/index.js";
 import { getWorkerStateDisplay } from "./meta.js";
+import { isMacPlatform } from "./parsers.js";
 import type { ThemeMode } from "./theme.js";
 
 const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string }> = [
@@ -78,6 +79,9 @@ export function SidebarNav({
   onChangeThemeMode: (mode: ThemeMode) => void;
 }) {
   const [showArchived, setShowArchived] = useState(false);
+  const isMac = isMacPlatform();
+  const searchShortcut = isMac ? "⌘K" : "Ctrl+K";
+  const sidebarShortcut = isMac ? "⌘\\" : "Ctrl+\\";
   const activeTopics = topics.filter((topic) => !topic.archivedAt);
   const archivedTopics = topics.filter((topic) => Boolean(topic.archivedAt));
   const widthClass = compact ? "w-[60px]" : "w-[248px]";
@@ -105,7 +109,7 @@ export function SidebarNav({
             type="button"
             data-testid="sidebar-expand-btn"
             aria-label="展开侧边栏"
-            title="展开侧边栏 (⌘\)"
+            title={`展开侧边栏 (${sidebarShortcut})`}
             onClick={onToggleCompact}
             className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
@@ -118,7 +122,7 @@ export function SidebarNav({
             type="button"
             data-testid="sidebar-collapse-btn"
             aria-label="收起侧边栏"
-            title="收起侧边栏 (⌘\)"
+            title={`收起侧边栏 (${sidebarShortcut})`}
             onClick={onToggleCompact}
             className="apple-press apple-hit-slop grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
@@ -134,7 +138,7 @@ export function SidebarNav({
             type="button"
             data-testid="open-command-palette-btn"
             aria-label="打开命令面板"
-            title="搜索或命令 (⌘K)"
+            title={`搜索或命令 (${searchShortcut})`}
             onClick={onOpenCommandPalette}
             className="apple-press mx-auto grid size-9 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
@@ -152,7 +156,7 @@ export function SidebarNav({
               <span className="truncate">搜索</span>
             </span>
             <kbd className="tabular-nums shrink-0 font-mono text-[10px] text-faint-foreground">
-              ⌘K
+              {searchShortcut}
             </kbd>
           </button>
         )}

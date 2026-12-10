@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { taskMetaSchema } from "./v2-schemas.js";
 
-export const RUN_TIMEOUT_MS = 90_000;
+export const RUN_TIMEOUT_MS = 240_000;
 export const CHAIN_TIMEOUT_MS = 360_000;
-export const MAX_WORKER_RECEIPT_SUMMARY = 300;
+export const MAX_WORKER_RECEIPT_SUMMARY = 1200;
 export const contractId = z.string().min(1);
 export const contractTimestamp = z.iso.datetime();
 export const contractNonblankText = z.string().refine((text) => text.trim().length > 0);

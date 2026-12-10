@@ -300,6 +300,8 @@ export function rewindCheckpointOp(
       if (reverted.ok) revertedMemoryIds.push(mid);
     }
 
+    let dismissedReviews = 0;
+    let workerName: string | null = null;
     if (cp.taskId) {
       const suffixParts: string[] = [];
       if (excludedMessageCount > 0) suffixParts.push(`屏蔽 ${excludedMessageCount} 条后续对话`);
@@ -314,23 +316,110 @@ export function rewindCheckpointOp(
         ...(addRewoundGroup ? { addRewoundGroup } : {}),
         ...(restoreMessageIds ? { restoreMessageIds } : {}),
       });
+      dismissedReviews = ctx.store.resolveOpenAttentionForWorker(
+        cp.taskId,
+        "READY_FOR_REVIEW",
+        "dismissed",
+      );
+      const targetWorker = ctx.store.getWorkerSession(cp.taskId);
+      if (targetWorker) {
+        workerName = targetWorker.name;
+        const cpLabel = [cp.stage ? `${cp.stage} · ` : "", cp.intentSummary]
+          .join("")
+          .replace(/<[a-zA-Z!/][^>]*>/g, "")
+          .replace(/```/g, "")
+          .replace(/\0/g, "")
+          .trim()
+          .slice(0, 140);
+        const receiptNote = note?.trim()
+          ? `（${note
+              .trim()
+              .replace(/<[a-zA-Z!/][^>]*>/g, "")
+              .replace(/```/g, "")
+              .replace(/\0/g, "")
+              .slice(0, 60)}）`
+          : "";
+        const rawSummary = `已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」，该点之后的修改与待验收内容已撤销${receiptNote}。`;
+        const cleanSummary = [...rawSummary].slice(0, 280).join("");
+        const nextWorkerState =
+          targetWorker.workerState === "human_taken_over" ? "human_taken_over" : "idle";
+        ctx.store.saveWorkerReceipt(
+          cp.taskId,
+          {
+            status: "interrupted",
+            summary: cleanSummary,
+          },
+          nextWorkerState,
+        );
+      }
     }
     return {
       ...rewound,
       mode,
       excludedMessageCount,
       revertedMemoryIds,
+      topicTitle: topic.title,
+      workerName,
+      dismissedReviews,
+      unrevertedMemoryCount: Math.max(0, eligibleMemoryIds.size - revertedMemoryIds.length),
     };
   });
   if (!res.ok) {
     if (res.code === "worker_running") return { status: 409, code: "worker_running" as const };
     return { status: 404, code: res.code };
   }
+  const cpStageLabel = res.rewoundTo.stage
+    ? `${res.rewoundTo.stage} · ${res.rewoundTo.intentSummary}`
+    : res.rewoundTo.intentSummary;
+  const syncParts = [
+    `项目「${res.topicTitle}」已回退至检查点「${cpStageLabel}」，该检查点之后的编辑与输出已撤销。`,
+  ];
+  if (res.restoredFiles.length > 0) {
+    const shownFiles = res.restoredFiles.slice(0, 6).join(", ");
+    const fileSuffix = res.restoredFiles.length > 6 ? ` 等 ${res.restoredFiles.length} 个文件` : "";
+    syncParts.push(`已恢复文件：${shownFiles}${fileSuffix}。`);
+  }
+  if (res.excludedMessageCount > 0) {
+    syncParts.push(`已屏蔽后续 ${res.excludedMessageCount} 条对话。`);
+  }
+  if (res.revertedMemoryIds.length > 0) {
+    syncParts.push(`已撤回 ${res.revertedMemoryIds.length} 条 AI 笔记。`);
+  } else if (res.unrevertedMemoryCount > 0) {
+    syncParts.push(
+      `另有 ${res.unrevertedMemoryCount} 条回退点之后自动沉淀的记忆保留未撤回，请勿沿用已撤销文件结论。`,
+    );
+  }
+  syncParts.push("后续汇总或调度请以当前工作区与最新状态为准，勿沿用回退前已撤销的内容。");
+  ctx.enqueueDeskUpdate(`rewind:${res.rewoundTo.topicId}:${res.rewoundTo.taskId ?? "topic"}`, {
+    kind: "dispatch_canceled",
+    wakeSecretary: false,
+    topicId: res.rewoundTo.topicId,
+    topicTitle: res.topicTitle,
+    workerSessionId: res.rewoundTo.taskId,
+    workerName: res.workerName,
+    checkpointId: res.rewoundTo.id,
+    summary: syncParts.join(""),
+    blocker: null,
+    timestamp: new Date().toISOString(),
+  });
   if (res.revertedMemoryIds.length > 0) {
     syncMirrorsForScope(ctx, "topic", res.rewoundTo.topicId);
     ctx.emitUpdate("memory_updated", {
       topicId: res.rewoundTo.topicId,
       ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
+    });
+  }
+  if (res.dismissedReviews > 0) {
+    ctx.emitUpdate("attention_updated", {
+      topicId: res.rewoundTo.topicId,
+      ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
+    });
+  }
+  if (res.rewoundTo.taskId) {
+    ctx.emitUpdate("worker_updated", {
+      topicId: res.rewoundTo.topicId,
+      threadId: res.rewoundTo.taskId,
+      workerSessionId: res.rewoundTo.taskId,
     });
   }
   ctx.emitUpdate("checkpoint_updated", {
