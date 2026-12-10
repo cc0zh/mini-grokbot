@@ -30,10 +30,6 @@ function rawMessageText(msg) {
   return String(msg.content ?? "");
 }
 
-function messageText(msg) {
-  return decodePromptEntities(rawMessageText(msg));
-}
-
 export function extractLastUserText(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
@@ -66,12 +62,36 @@ export function isSecretaryRequest(body) {
   return toolNames.has("dispatch_worker") || toolNames.has("list_topics");
 }
 
-function hasToolResult(messages) {
-  return (Array.isArray(messages) ? messages : []).some(
+function findLastUserIndex(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]?.role === "user") return i;
+  }
+  return -1;
+}
+
+function hasToolResultSinceLastUser(messages, lastUserIdx) {
+  const list = Array.isArray(messages) ? messages : [];
+  const tail = lastUserIdx >= 0 ? list.slice(lastUserIdx + 1) : list;
+  return tail.some(
     (msg) =>
       msg?.role === "tool" ||
       (Array.isArray(msg?.content) && msg.content.some((part) => part?.type === "tool_result")),
   );
+}
+
+function extractTurnDirectiveScope(msg) {
+  if (!msg) return "";
+  const stripped = rawMessageText(msg)
+    .replace(/<history>[\s\S]*?<\/history>/g, "")
+    .replace(/<desk-situation\b[\s\S]*?<\/desk-situation>/g, "")
+    .replace(/<silent-updates\b[\s\S]*?<\/silent-updates>/g, "")
+    .replace(/<recent-checkpoints\b[\s\S]*?<\/recent-checkpoints>/g, "")
+    .replace(/<memory-index\b[\s\S]*?<\/memory-index>/g, "")
+    .replace(/<handoff-summary\b[\s\S]*?<\/handoff-summary>/g, "")
+    .replace(/<hard-rules\b[\s\S]*?<\/hard-rules>/g, "")
+    .replace(/<untrusted-content\b[^>]*>[\s\S]*?<\/untrusted-content>/g, "");
+  return decodePromptEntities(stripped);
 }
 
 function parseDirectiveCalls(text, directive) {
@@ -140,38 +160,18 @@ function parseDirectiveCalls(text, directive) {
   return out;
 }
 
-function parseToolDirectives(messages) {
-  const allText = (Array.isArray(messages) ? messages : []).map(messageText).join("\n");
-  return parseDirectiveCalls(allText, "tool");
+function parseSlowMs(turnScope) {
+  const match = /\[\[slow:(\d+)\]\]/.exec(turnScope);
+  return match ? Number(match[1]) : 0;
 }
 
-function parseLastUserCalls(messages) {
-  const list = Array.isArray(messages) ? messages : [];
-  const last = list.at(-1);
-  if (last?.role !== "user") return [];
-  return parseDirectiveCalls(messageText(last), "call");
-}
-
-function parseSlowMs(messages) {
-  const list = Array.isArray(messages) ? messages : [];
-  const lastUser = [...list].reverse().find((m) => m?.role === "user");
-  const lastMatch = lastUser ? /\[\[slow:(\d+)\]\]/.exec(messageText(lastUser)) : null;
-  if (lastMatch) return Number(lastMatch[1]);
-  const allMatch = /\[\[slow:(\d+)\]\]/.exec(list.map(messageText).join("\n"));
-  return allMatch ? Number(allMatch[1]) : 0;
-}
-
-function parseReplyOverride(messages) {
-  const last = (Array.isArray(messages) ? messages : []).at(-1);
-  if (!last) return null;
-  const match = /\[\[reply:([\s\S]*?)\]\]/u.exec(messageText(last));
+function parseReplyOverride(turnScope) {
+  const match = /\[\[reply:([\s\S]*?)\]\]/u.exec(turnScope);
   return match ? match[1] : null;
 }
 
-function parseFinalOverride(messages) {
-  if (!hasToolResult(messages)) return null;
-  const allText = (Array.isArray(messages) ? messages : []).map(messageText).join("\n");
-  const match = /\[\[final:([\s\S]*?)\]\]/u.exec(allText);
+function parseFinalOverride(turnScope) {
+  const match = /\[\[final:([\s\S]*?)\]\]/u.exec(turnScope);
   return match ? match[1] : null;
 }
 
@@ -246,15 +246,22 @@ export function sseHang(req, res, ms = 60_000) {
 
 export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE_MODEL }) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
-  const turnCalls = parseLastUserCalls(messages);
+  const lastUserIdx = findLastUserIndex(messages);
+  const turnScope = lastUserIdx >= 0 ? extractTurnDirectiveScope(messages[lastUserIdx]) : "";
+  const sawToolResult = hasToolResultSinceLastUser(messages, lastUserIdx);
+  const turnCalls = messages.at(-1)?.role === "user" ? parseDirectiveCalls(turnScope, "call") : [];
   const calls =
-    turnCalls.length > 0 ? turnCalls : hasToolResult(messages) ? [] : parseToolDirectives(messages);
+    turnCalls.length > 0 ? turnCalls : sawToolResult ? [] : parseDirectiveCalls(turnScope, "tool");
   if (calls.length > 0) {
     await sseToolCalls(res, calls, { model });
     return;
   }
-  const slowMs = parseSlowMs(messages);
-  const reply = parseReplyOverride(messages) ?? parseFinalOverride(messages) ?? "fixture-ok";
+  const slowMs = parseSlowMs(turnScope);
+  const replyOverride = parseReplyOverride(turnScope);
+  const finalOverride = parseFinalOverride(turnScope);
+  const reply =
+    (sawToolResult ? (finalOverride ?? replyOverride) : (replyOverride ?? finalOverride)) ??
+    "fixture-ok";
   if (slowMs > 0) {
     const parts = Math.max(2, Math.min(reply.length, Math.round(slowMs / 100)));
     const chunkSize = Math.max(1, Math.ceil(reply.length / parts));
@@ -289,10 +296,13 @@ export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 
         res.end(JSON.stringify({ ok: true }));
         return;
       }
-      if (req.method === "GET" && reqUrl.startsWith("/__fail")) {
+      if ((req.method === "GET" || req.method === "POST") && reqUrl.startsWith("/__fail")) {
         const params = new URL(reqUrl, "http://127.0.0.1").searchParams;
-        failNext.count = Math.max(0, Number(params.get("count") ?? 1));
-        failNext.status = Number(params.get("status") ?? 503);
+        const rawCount = Number(params.get("count") ?? 1);
+        const rawStatus = Number(params.get("status") ?? 503);
+        failNext.count = Number.isFinite(rawCount) ? Math.max(0, Math.trunc(rawCount)) : 1;
+        failNext.status =
+          Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 503;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(failNext));
         return;

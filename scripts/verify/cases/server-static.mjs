@@ -3,10 +3,13 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { httpEndpoints } from "../../../dist/contracts/index.js";
+import { ensureDistBuilt } from "../ensure-build.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "../server-process.mjs";
 
 export default async function verifyServerStatic() {
+  ensureDistBuilt({ rootDir: fileURLToPath(new URL("../../../", import.meta.url)) });
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-static-"));
   const token = randomUUID();
   let running;

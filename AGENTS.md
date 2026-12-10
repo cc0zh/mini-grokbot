@@ -19,7 +19,7 @@
   - 所有 SQL 写入严格收敛在 `src/state/`，单表唯一写者（`[SQL_WRITE_FANIN]`）；`orchestration` 仅经 `DeskStore` 门面访问（`[STATE_ENCAPSULATION]`）。
   - 用户/模型自由文本写入必经 `encodeText(...)`，HTTP 变更路由入参必经 `canRoundTripJson(...)`。
   - 状态转移与策略纯逻辑放 `src/governance/`（零 I/O），仅返回状态补丁与数据化 `KernelEffect[]`；发 SSE、派生子回合、取消句柄等外部 I/O 一律在 SQLite 事务提交后由 `EffectInterpreter` 执行。
-- **静态 System Prompt 零插值红线**：`src/runtime/desk-prompt-parts.ts` 中 `Position 0`（字典序工具定义）与 `Position 1`（静态角色 System Prompt）保持字节不可变、零运行时插值；动态态势、提醒与历史仅追加在尾部，避免破坏 Prefix Cache。
+- **静态 System Prompt 零插值红线**：`src/runtime/tools.ts`（`Position 0` 字典序工具定义）与 `src/runtime/desk-context.ts` / `desk-prompt-parts.ts`（`Position 1` 静态角色 System Prompt 与四段式拼接）保持字节不可变、零运行时插值；动态态势、提醒与历史仅追加在尾部，避免破坏 Prefix Cache。
 - **零 Mock 与分层测试红线**：`src/` 严禁任何 mock/faux 代码或 `"mock"` 模式分支。禁止新增 `*.test.ts` 单元测试；纯内核/策略写零 Mock 属性测试（`scripts/verify/pbt/*.mjs`），端到端走黑盒公开边界（`scripts/verify/cases/*.mjs`，仅导入 `dist/transport/service.js` 或 `dist/contracts/index.js`）。
 
 ## 日常快测与收尾命令
@@ -43,7 +43,7 @@ pnpm run verify:e2e                    # Playwright 本地回环假模型旅程�
 ```
 
 - 本地演示启动：`pnpm run dev:demo`（默认先编译最新 `dist/`；加 `-- --reset` 一键重置本地演示 SQLite 库）。
-- 假模型调试：`scripts/verify/openai-fixture.mjs` 支持 `[[tool:<name> <json>]]`、`[[call:<name> <json>]]`、`[[slow:<ms>]]` 与 `/__requests`、`/__fail`、`/__reset`。
+- 假模型调试：`scripts/verify/openai-fixture.mjs` 支持 `[[tool:<name> <json>]]`、`[[call:<name> <json>]]`、`[[slow:<ms>]]`、`[[reply:<text>]]`、`[[final:<text>]]` 与 `/__requests`、`/__fail`、`/__reset`。
 
 ## 排障链路
 
