@@ -21,7 +21,6 @@ export const botColorSchema = z.enum(["blue", "teal", "green", "orange", "pink",
 export const MAX_BOTS = 10;
 export const MAX_BOT_INSTRUCTIONS = 2000;
 export const MAX_BOT_ROLE_SUMMARY = 120;
-export const MAX_BOT_MEMORY_BYTES = 4096;
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
 /** Heuristic inspired by rakazo's weighted text estimate; not a provider tokenizer. */
@@ -112,9 +111,6 @@ export const V1_CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
 export const botAllowedToolsSchema = z
   .array(botToolIdSchema)
   .refine((ids) => new Set(ids).size === ids.length);
-export const botMemorySchema = z
-  .string()
-  .refine((text) => !text.includes("\0") && utf8ByteLength(text) <= MAX_BOT_MEMORY_BYTES);
 export const botRoleSummarySchema = z
   .string()
   .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_ROLE_SUMMARY);

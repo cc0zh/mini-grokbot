@@ -587,7 +587,7 @@ export function TimelineView({
           </div>
         ) : null}
 
-        {/* Compact Single-Strip Worker & Living Page Dock (Chrome-Reduced) */}
+        {/* Compact Single-Strip Active Worker Dock (Chrome-Reduced) */}
         {isSecretaryView && activeWorkers.length > 0 ? (
           <div className="mt-1 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
             {activeWorkers.map(({ worker, topic }) => {

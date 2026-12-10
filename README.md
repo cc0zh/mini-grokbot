@@ -1,6 +1,6 @@
-# Mini-Grokbot · V2 Personal AI Command Desk
+# Mini-Grokbot · Personal AI Command Desk
 
-A private, local-first AI Command Desk built on a **7-plane architecture**: one global **Secretary** (control plane — delegates, tracks, and escalates, never executes directly), isolated long-lived **Topics** with scoped **Workers** (execution plane),原地 block-level **Living Pages** with persistent checklists and fast-lane annotations, and a quiet **Attention Rail** that stays blank unless a decision, approval, review, or stall needs you.
+A private, local-first AI Command Desk built on a **7-plane architecture**: one global **Secretary** (control plane — creates projects, delegates, tracks receipts, and escalates, never executes directly), isolated long-lived **Topics** with bound local **Workspaces** and scoped **Workers** (execution plane), a **Stage Loop** closure ledger (`阶段闭环`) with synchronized **Checkpoints & Rewind**, **dual-layer FTS5 memory**, live **Context Window** telemetry, and a quiet **Attention Rail** that stays blank unless a dispatch approval, decision, review, or stall needs you.
 
 See [Architecture Map](docs/ARCHITECTURE_MAP.md) for the 7-plane boundaries and [V1 Handoff & Upstream Attribution](docs/handoff.md) for baseline history.
 
@@ -15,30 +15,31 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 
 ## Core Capabilities
 
-- **Secretary & Topic-Isolated Workers**: 1 global Secretary delegates tasks without touching pages or cross-topic data (`ToolGate` 100% isolation), while scoped Workers read `<topic-memory>`, run web research, and mutate only their own topic's Living Pages.
-- **Deep Living Pages (Subpage Tree · Drag Reorder · Page Refs · Rich Text)**: Hub + indented subpage hierarchy (create, rename, promote to Hub, safe subpage deletion), pointer drag-and-drop block reordering with 100% `block_id` checklist & annotation retention, clickable inline `[[pageId|标题]]` same-topic page references, TipTap 6-type rich text (`H2`, bold, inline code, bullet list, task checklist, blockquote), and live `- [x]` / `- [ ]` Markdown export.
-- **Scheduled Background Patrols**: Unref'd `ScheduleRunner` supporting `every:<N>s/m/h`, `daily:<HH>:<MM>`, and legacy daily cron; digest-fingerprint dedupe (`0` duplicate wakes on unchanged pages), active Focus Lease & `human_taken_over` mutual exclusion, and clean `< 2s` shutdown.
-- **Zero-Config Web Search/Fetch Resilience**: DeepSeek search/fetch when on `api.deepseek.com` -> zero-key Exa MCP with automatic 1x retry -> direct URL / DuckDuckGo HTML fetch fallback -> clean `<topic-memory>` fallback hint (`0` empty-handed Worker exits).
+- **Secretary & Topic-Isolated Workers**: 1 global Secretary (plus optional `standalone` dispatcher sessions) delegates tasks without touching project files, web search, or full memory details (`ToolGate` 100% isolation), while scoped Workers operate strictly within their own Topic's bound workspace (`project_fs`, `project_exec`), web lookup (`web_search_fetch`), and memory (`topic_memory`).
+- **Bound Local Workspaces & File Preview**: Bind any Topic to a local folder (`FolderPickerModal`) or auto-provisioned managed workspace, browse and inspect Markdown, CSV, code, HTML, and image files read-only in `FilePreviewPane`, and trace file provenance (`explainFile`) back to the exact origin message and Checkpoint.
+- **Stage Loop Closure Ledger (`阶段闭环`) & Synchronized Rewind**: Track task stages, bounce history, and `READY_FOR_REVIEW` acceptance gates in `StageLoopView` + `StageNodeDrawer`, and preview/execute non-destructive Checkpoint Rewind (`files_and_context` or `files_only`, plus optional Agent-authored memory revert) without erasing conversation history.
+- **Dual-Layer FTS5 Memory & Context Telemetry**: Separate hard `rule` constraints from `experience` records across global and topic scopes with SQLite FTS5 (`memory_items_fts`) and read-only Markdown mirrors (`RULES.md` / `MEMORY.md`), rolling session handoff, and per-segment token + prompt-cache telemetry in `ContextWindowPopover`.
+- **Scheduled Background Patrols & Web Resilience**: Unref'd `ScheduleRunner` supporting `once` (`runAt`) and `recurring` (`every:<N>s/m/h`, `daily:<HH>:<MM>`, daily cron) with digest-fingerprint dedupe (`0` duplicate wakes on unchanged state), active Focus Lease & `human_taken_over` mutual exclusion, and zero-config web lookup (DeepSeek search/fetch -> automatic Exa MCP retry -> direct `fetch` -> memory fallback).
 
 ## Visual Showcase
 
-| Real Live Model (`AI_MODE=live`) Hub Page & Persistent Checklists                    | Live Subpage & Clickable Page Reference                                        |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
-| ![Live Hub Page & Checklists](docs/screenshots/live/01-live-hub-and-checkstates.png) | ![Live Subpage & Page Ref](docs/screenshots/live/02-live-subpage-and-refs.png) |
+| Bound Workspace Tree & Read-Only File Preview                                                              | Stage Loop Closure Ledger (`阶段闭环`) & Node Drawer                                               |
+| ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| ![Workspace Preview Sidebar](docs/screenshots/closure-ledger-review-loop/01-workspace-preview-sidebar.png) | ![Stage Loop and Drawer](docs/screenshots/closure-ledger-review-loop/04-stage-loop-and-drawer.png) |
 
-| Subpage Tree & Hub Promotion (P8)                                             | Pointer Drag Reorder + 100% Retained Checkstates & Annotations (P8)        |
-| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| ![Subpage Tree & Hub Switch](docs/screenshots/p8/01-subpage-tree-and-hub.png) | ![Drag Reorder Retained](docs/screenshots/p8/03-drag-reorder-retained.png) |
+| Synchronized Rewind Impact Preview & Confirmation                                         | Local Workspace Folder Picker Modal                                                     |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| ![Rewind Confirm Panel](docs/screenshots/synchronized-rewind/05-rewind-confirm-panel.png) | ![Folder Picker Modal](docs/screenshots/project-creation-ux/04-folder-picker-modal.png) |
 
-| Scheduled Patrol Panel & Dedupe (P7)                                         | Topic Settings & Runtime Mode Badge (P6)                                       |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| ![Schedules Panel & Run](docs/screenshots/p7/02-schedule-run-and-dedupe.png) | ![Topic Settings & Badge](docs/screenshots/p6/01-topic-settings-and-badge.png) |
+| Context Window & Prompt-Cache Telemetry (Dark)                                                 | Dual-Layer Memory Drawer (Rules & Experiences)                                   |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| ![Context Popover Dark](docs/screenshots/context-window-dashboard/01-context-popover-dark.png) | ![Memory Drawer Rules](docs/screenshots/v2-memory-ui/01-memory-drawer-rules.png) |
 
 ## Model & Web Modes
 
 - Always runs in `AI_MODE=live` (all offline fake/mock model paths are removed and disallowed in `src/`).
 - Set `OPENAI_BASE_URL` (API root such as `https://api.openai.com/v1` or `https://api.deepseek.com`, not `/chat/completions`), `OPENAI_API_KEY`, and `OPENAI_MODEL` (streaming tool-call capable) in `.env`. Context window defaults to `273000` (override with `OPENAI_CONTEXT_WINDOW`), and max output tokens default to `8192` (override with `OPENAI_MAX_TOKENS`; see [src/runtime/model-config.ts](src/runtime/model-config.ts)).
-- Live web lookup works zero-config (DeepSeek search/fetch -> automatic Exa MCP retry -> direct `fetch` -> `<topic-memory>` fallback); read-only runtime mode & model ID are surfaced in the Desk sidebar without exposing credentials.
+- Live web lookup works zero-config (DeepSeek search/fetch -> automatic Exa MCP retry -> direct `fetch` -> memory fallback); read-only runtime mode & model ID are surfaced in the Desk sidebar and composer telemetry without exposing credentials.
 - History sent to the Secretary/Worker prompt is heuristically trimmed via `estimateTextTokens` ([src/runtime/desk-context.ts](src/runtime/desk-context.ts)). A UTF-8 BOM in `.env` is rejected at startup.
 
 ## Persistence & Verification Gates
@@ -52,6 +53,5 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 - Incompatible older databases (outside supported migration paths) are rejected untouched; point `DB_PATH` at a new file to start fresh.
 - Full local CI gate (`check` + `build` + PBT + 17 black-box verify cases + `audit:diff`): `pnpm run verify:ci` (or `pnpm run verify:pbt` for fast property/invariant suites after `pnpm run build:server`, and `pnpm test` for the black-box suite)
 - Consolidated Playwright Command Desk E2E journeys (using local OpenAI SSE HTTP fixtures; reuses `dist/` by default, pass `--build` to rebuild): `pnpm run verify:e2e` (`verify:e2e:core`, `verify:e2e:workspace`, `verify:e2e:resilience`)
-- 10-turn real API & web probe acceptance (requires `.env` creds): `pnpm run verify:live`
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
