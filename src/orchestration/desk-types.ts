@@ -16,6 +16,7 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../contracts/index.js";
+import type { RunSessionLoopPort } from "../runtime/session-loop.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "./desk-actions.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
@@ -127,6 +128,7 @@ export interface SecretaryRunnerTools {
     extraPayload?: Record<string, unknown>;
   }): DispatchWorkerResult;
   stopWorker(input: { workerSessionId: string }): unknown;
+  steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
   manageSchedule(input: {
     action: "create" | "pause" | "resume" | "delete" | "list";
@@ -201,6 +203,7 @@ export interface WorkerTurnInput {
   worker: WorkerSession;
   inputText: string;
   history: readonly Message[];
+  handoffSummary?: string | null;
   signal: AbortSignal;
   isHumanTakeover: boolean;
   hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
@@ -293,7 +296,9 @@ export interface DeskRuntimeContext {
   createTopic(input: CreateTopicBody): DeskTopicView;
   readonly activeWorkers: Map<string, { controller: AbortController; watchdog?: RunWatchdog }>;
   readonly activeForeground: Set<string>;
+  readonly activeHumanTurns?: Set<string>;
   readonly activeSteerHandlers: Map<string, (text: string) => boolean>;
+  readonly sessionLoop?: RunSessionLoopPort;
   readonly callbackState: DeskCallbackState;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;

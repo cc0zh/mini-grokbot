@@ -16,7 +16,7 @@ import {
 } from "../governance/capabilities.js";
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
-import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
+import { createDeskAgentRunner, runSessionLoopPort } from "../runtime/command-desk-agent.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
@@ -131,7 +131,9 @@ export function createService({
     const defaultWorkspacesDir =
       env.DESK_WORKSPACES_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
-    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir, defaultWorkspacesDir);
+    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir, defaultWorkspacesDir, {
+      sessionLoop: runSessionLoopPort,
+    });
   } catch (error) {
     db.close();
     throw error;

@@ -134,9 +134,9 @@ function buildWorkerData(
   topic: Topic,
 ): RawWorkerContextData {
   const taskMeta = getTaskMeta(db, worker.id);
-  const history = store
-    .listMessages(worker.id)
-    .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
+  const history = listMessagesSinceHandoffBoundary(db, worker.id).filter(
+    (m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups),
+  );
   const rules = listActiveRulesForPrompt(db, topic.id);
   const memoryIndex = listActiveExperienceIndexForPrompt(db, topic.id, 12);
   const recentCheckpoints = listRecentCheckpointSummariesForRelay(db, topic.id, 5);

@@ -1,5 +1,5 @@
 import { workerReceiptSchema } from "../contracts/index.js";
-import { hasPendingUpdate } from "../state/runtime-state.js";
+import { bumpThreadEpoch, hasPendingUpdate } from "../state/runtime-state.js";
 import {
   listStalledTaskCandidates,
   listUndeliveredCompletedTasks,
@@ -99,6 +99,7 @@ export class TaskWatchdog {
         });
         let attentionItemId: string | null = null;
         this.ctx.store.transaction(() => {
+          bumpThreadEpoch(this.ctx.db, candidate.taskId);
           const activeRun = this.ctx.store.getActiveRunId(candidate.taskId);
           if (activeRun) this.ctx.store.failDeskRun(candidate.taskId, activeRun, "timeout");
           const recorded = recordWorkerReceipt(this.ctx.store, candidate.taskId, receipt, {

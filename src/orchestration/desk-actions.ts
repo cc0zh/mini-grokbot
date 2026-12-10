@@ -13,12 +13,23 @@ import {
 } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import {
+  bumpThreadEpoch,
   clearTakeoverBaseline,
   getTakeoverBaseline,
   setAutoRetryCount,
 } from "../state/runtime-state.js";
 import { ensureTaskMeta, updateTaskMeta, validateTaskStage } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { type ApprovalPolicySlot, DefaultApprovalPolicySlot } from "./session-slots.js";
+
+const DEFAULT_APPROVAL_POLICY = new DefaultApprovalPolicySlot();
+
+export interface DispatchWorkerPolicyOptions {
+  approvalPolicy?: ApprovalPolicySlot;
+  activeRunThreadIds?: ReadonlySet<string>;
+  activeHumanTurnWorkerIds?: ReadonlySet<string>;
+  focusLeaseActive?: boolean;
+}
 
 export type DispatchWorkerResult =
   | { accepted: true; workerSessionId: string; workerState: "running" }
@@ -83,6 +94,7 @@ export function dispatchWorker(
     approvalConfirmed?: boolean;
     extraPayload?: Record<string, unknown>;
   },
+  options?: DispatchWorkerPolicyOptions,
 ): DispatchWorkerResult {
   return store.transaction(() => {
     const topic = store.getTopic(input.topicId);
@@ -94,6 +106,7 @@ export function dispatchWorker(
 
     const secretary = store.ensureSecretarySession();
     const parentId = input.originSessionId ?? secretary.id;
+    const topicWorkers = store.listWorkerSessions(input.topicId);
     let targetWorker: WorkerSession | null = null;
     if (input.workerSessionId) {
       targetWorker = store.getWorkerSession(input.workerSessionId);
@@ -101,18 +114,44 @@ export function dispatchWorker(
       if (targetWorker.topicId !== input.topicId) {
         return { accepted: false, code: "cross_topic_denied" };
       }
-      if (targetWorker.workerState === "human_taken_over") {
-        return { accepted: false, code: "worker_human_taken_over" };
-      }
-    } else if (input.requestedBy === "schedule") {
-      const existingWorkers = store.listWorkerSessions(input.topicId);
-      if (existingWorkers.some((worker) => worker.workerState === "human_taken_over")) {
-        return { accepted: false, code: "worker_human_taken_over" };
-      }
+    } else if (input.requestedBy === "secretary") {
+      const indexMap = new Map(topicWorkers.map((w, idx) => [w.id, idx]));
+      const candidates = topicWorkers
+        .filter(
+          (w) =>
+            (w.workerState === "idle" || w.workerState === "done") &&
+            !options?.activeRunThreadIds?.has(w.id) &&
+            !options?.activeHumanTurnWorkerIds?.has(w.id) &&
+            !store.getActiveRunId(w.id),
+        )
+        .sort((a, b) => {
+          const cmp = b.updatedAt.localeCompare(a.updatedAt);
+          return cmp !== 0 ? cmp : (indexMap.get(b.id) ?? 0) - (indexMap.get(a.id) ?? 0);
+        });
+      targetWorker = candidates[0] ?? null;
     }
 
-    const shouldRequireApproval = input.requiresApproval ?? !topic.autoDispatch;
-    if (shouldRequireApproval && !input.approvalConfirmed) {
+    const approvalPolicy = options?.approvalPolicy ?? DEFAULT_APPROVAL_POLICY;
+    const policyDecision = approvalPolicy.evaluateDispatch({
+      topic,
+      targetWorker,
+      topicWorkers,
+      requestedBy: input.requestedBy,
+      ...(input.requiresApproval !== undefined ? { requiresApproval: input.requiresApproval } : {}),
+      ...(input.approvalConfirmed !== undefined
+        ? { approvalConfirmed: input.approvalConfirmed }
+        : {}),
+      ...(options?.focusLeaseActive !== undefined
+        ? { focusLeaseActive: options.focusLeaseActive }
+        : {}),
+      ...(options?.activeHumanTurnWorkerIds
+        ? { activeHumanTurnWorkerIds: options.activeHumanTurnWorkerIds }
+        : {}),
+    });
+    if (policyDecision === "deny") {
+      return { accepted: false, code: "worker_human_taken_over" };
+    }
+    if (policyDecision === "require_approval") {
       const item = store.createAttentionItem({
         type: "APPROVAL_DISPATCH",
         topicId: topic.id,
@@ -133,6 +172,7 @@ export function dispatchWorker(
       return { accepted: false, code: "approval_required", attentionItemId: item.id };
     }
 
+    const wasExistingWorker = Boolean(targetWorker);
     if (!targetWorker) {
       targetWorker = store.createWorkerSession({
         topicId: topic.id,
@@ -159,6 +199,14 @@ export function dispatchWorker(
       originMessageId: input.originMessageId ?? null,
       originText: input.originText ?? effectivePrompt,
     });
+    if (
+      wasExistingWorker &&
+      input.stage !== undefined &&
+      stageValidation.ok &&
+      stageValidation.stage
+    ) {
+      updateTaskMeta(db, topic.stages, targetWorker.id, { stage: stageValidation.stage });
+    }
 
     store.appendUserMessage(targetWorker.id, effectivePrompt);
     return {
@@ -237,6 +285,15 @@ export function getWorkerReceipt(
   }, "BEGIN");
 }
 
+function mapDispatchFailure(code: Exclude<DispatchWorkerResult, { accepted: true }>["code"]): {
+  status: 409;
+  code: "attention_not_open" | "worker_human_taken_over" | "topic_not_found";
+} {
+  if (code === "worker_human_taken_over") return { status: 409, code: "worker_human_taken_over" };
+  if (code === "topic_not_found") return { status: 409, code: "topic_not_found" };
+  return { status: 409, code: "attention_not_open" };
+}
+
 export function resolveAttentionItemOp(
   ctx: DeskRuntimeContext,
   attentionId: string,
@@ -249,13 +306,7 @@ export function resolveAttentionItemOp(
       status: 409;
       code: "attention_not_open" | "worker_human_taken_over" | "topic_not_found";
     } {
-  let launchTarget:
-    | {
-        workerSessionId: string;
-        task: string;
-        topicId: string;
-      }
-    | undefined;
+  let launchTarget: { workerSessionId: string; task: string; topicId: string } | undefined;
 
   const result = ctx.store.transaction<
     | { status: 200; data: DeskResolveAttentionResponse }
@@ -269,43 +320,52 @@ export function resolveAttentionItemOp(
     if (!item) return { status: 404, code: "attention_not_found" };
     if (item.status !== "open") return { status: 409, code: "attention_not_open" };
 
+    const tryResumeAndResolve = (
+      resumeTask: string,
+      opts: {
+        workerSessionId?: string;
+        resolveStatus?: "resolved" | "dismissed";
+        resetRetry?: boolean;
+        beforeResolve?: () => void;
+        dispatchExtra?: Partial<Parameters<typeof dispatchWorker>[2]>;
+      },
+    ) => {
+      const dispatch = dispatchWorker(ctx.db, ctx.store, {
+        topicId: item.topicId,
+        task: resumeTask,
+        prompt: resumeTask,
+        ...(opts.workerSessionId ? { workerSessionId: opts.workerSessionId } : {}),
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+        ...opts.dispatchExtra,
+      });
+      if (!dispatch.accepted) return mapDispatchFailure(dispatch.code);
+      opts.beforeResolve?.();
+      const resolved = ctx.store.resolveAttentionItem(
+        attentionId,
+        opts.resolveStatus ?? "resolved",
+      );
+      if (!resolved) return { status: 404 as const, code: "attention_not_found" as const };
+      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
+      if (opts.resetRetry) setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
+      launchTarget = {
+        workerSessionId: dispatch.workerSessionId,
+        task: resumeTask,
+        topicId: item.topicId,
+      };
+      return { status: 200 as const, data: { attentionItem: resolved, workerSession: worker } };
+    };
+
     if (item.type === "NEED_DECISION" && decision === "resolve" && item.workerSessionId) {
       const decisionNote =
         note?.trim() ||
         (Array.isArray(item.payload.options) && typeof item.payload.options[0] === "string"
           ? item.payload.options[0]
           : "请按推荐方案继续推进并完成主题任务。");
-      const resumeTask = `【用户拍板决定】${decisionNote}`;
-      const dispatch = dispatchWorker(ctx.db, ctx.store, {
-        topicId: item.topicId,
-        task: resumeTask,
-        prompt: resumeTask,
+      return tryResumeAndResolve(`【用户拍板决定】${decisionNote}`, {
         workerSessionId: item.workerSessionId,
-        requestedBy: "secretary",
-        approvalConfirmed: true,
+        resetRetry: true,
       });
-      if (!dispatch.accepted) {
-        if (dispatch.code === "worker_human_taken_over") {
-          return { status: 409, code: "worker_human_taken_over" };
-        }
-        if (dispatch.code === "topic_not_found") {
-          return { status: 409, code: "topic_not_found" };
-        }
-        return { status: 409, code: "attention_not_open" };
-      }
-      const resolved = ctx.store.resolveAttentionItem(attentionId, "resolved");
-      if (!resolved) return { status: 404, code: "attention_not_found" };
-      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
-      launchTarget = {
-        workerSessionId: dispatch.workerSessionId,
-        task: resumeTask,
-        topicId: item.topicId,
-      };
-      return {
-        status: 200,
-        data: { attentionItem: resolved, workerSession: worker },
-      };
     }
 
     if (item.type === "STALLED_OR_ERROR" && decision === "approve") {
@@ -313,36 +373,10 @@ export function resolveAttentionItemOp(
         typeof item.payload.originalTask === "string" && item.payload.originalTask.trim()
           ? item.payload.originalTask.trim()
           : "请继续完成此前中断的主题任务。";
-      const dispatch = dispatchWorker(ctx.db, ctx.store, {
-        topicId: item.topicId,
-        task: originalTask,
-        prompt: originalTask,
+      return tryResumeAndResolve(originalTask, {
         ...(item.workerSessionId ? { workerSessionId: item.workerSessionId } : {}),
-        requestedBy: "secretary",
-        approvalConfirmed: true,
+        resetRetry: true,
       });
-      if (!dispatch.accepted) {
-        if (dispatch.code === "worker_human_taken_over") {
-          return { status: 409, code: "worker_human_taken_over" };
-        }
-        if (dispatch.code === "topic_not_found") {
-          return { status: 409, code: "topic_not_found" };
-        }
-        return { status: 409, code: "attention_not_open" };
-      }
-      const resolved = ctx.store.resolveAttentionItem(attentionId, "resolved");
-      if (!resolved) return { status: 404, code: "attention_not_found" };
-      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
-      launchTarget = {
-        workerSessionId: dispatch.workerSessionId,
-        task: originalTask,
-        topicId: item.topicId,
-      };
-      return {
-        status: 200,
-        data: { attentionItem: resolved, workerSession: worker },
-      };
     }
 
     if (item.type === "APPROVAL_DISPATCH" && decision === "approve") {
@@ -358,88 +392,40 @@ export function resolveAttentionItemOp(
       const task = trimmedNote ? `${baseTask}\n\n【审批补充要求】${trimmedNote}` : baseTask;
       const lifecycleMode =
         item.payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral";
-      const dispatch = dispatchWorker(ctx.db, ctx.store, {
-        topicId: item.topicId,
-        task,
-        prompt: task,
-        ...(typeof item.payload.brief === "string" ? { brief: item.payload.brief } : {}),
-        lifecycleMode,
-        ...(typeof item.payload.stage === "string" ? { stage: item.payload.stage } : {}),
-        ...(typeof item.payload.originSessionId === "string"
-          ? { originSessionId: item.payload.originSessionId }
-          : {}),
-        ...(typeof item.payload.originMessageId === "string"
-          ? { originMessageId: item.payload.originMessageId }
-          : {}),
-        ...(typeof item.payload.originText === "string"
-          ? { originText: item.payload.originText }
-          : {}),
+      return tryResumeAndResolve(task, {
         ...(item.workerSessionId ? { workerSessionId: item.workerSessionId } : {}),
-        requestedBy: "secretary",
-        approvalConfirmed: true,
+        dispatchExtra: {
+          ...(typeof item.payload.brief === "string" ? { brief: item.payload.brief } : {}),
+          lifecycleMode,
+          ...(typeof item.payload.stage === "string" ? { stage: item.payload.stage } : {}),
+          ...(typeof item.payload.originSessionId === "string"
+            ? { originSessionId: item.payload.originSessionId }
+            : {}),
+          ...(typeof item.payload.originMessageId === "string"
+            ? { originMessageId: item.payload.originMessageId }
+            : {}),
+          ...(typeof item.payload.originText === "string"
+            ? { originText: item.payload.originText }
+            : {}),
+        },
       });
-      if (!dispatch.accepted) {
-        if (dispatch.code === "worker_human_taken_over") {
-          return { status: 409, code: "worker_human_taken_over" };
-        }
-        if (dispatch.code === "topic_not_found") {
-          return { status: 409, code: "topic_not_found" };
-        }
-        return { status: 409, code: "attention_not_open" };
-      }
-      const resolved = ctx.store.resolveAttentionItem(attentionId, "resolved");
-      if (!resolved) return { status: 404, code: "attention_not_found" };
-      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      launchTarget = {
-        workerSessionId: dispatch.workerSessionId,
-        task,
-        topicId: item.topicId,
-      };
-      return {
-        status: 200,
-        data: { attentionItem: resolved, workerSession: worker },
-      };
     }
 
     if (item.type === "READY_FOR_REVIEW" && decision === "reject" && item.workerSessionId) {
       const rejectNote = note?.trim() || "验收未通过，请结合反馈修正并重新验证。";
       const topic = ctx.store.getTopic(item.topicId);
       if (!topic) return { status: 409, code: "topic_not_found" };
-      const resumeTask = `【用户打回重做】${rejectNote}`;
-      const dispatch = dispatchWorker(ctx.db, ctx.store, {
-        topicId: item.topicId,
-        task: resumeTask,
-        prompt: resumeTask,
-        workerSessionId: item.workerSessionId,
-        requestedBy: "secretary",
-        approvalConfirmed: true,
+      const workerId = item.workerSessionId;
+      return tryResumeAndResolve(`【用户打回重做】${rejectNote}`, {
+        workerSessionId: workerId,
+        resolveStatus: "dismissed",
+        resetRetry: true,
+        beforeResolve: () =>
+          updateTaskMeta(ctx.db, topic.stages, workerId, {
+            bounce: true,
+            note: `打回重做：${rejectNote}`,
+          }),
       });
-      if (!dispatch.accepted) {
-        if (dispatch.code === "worker_human_taken_over") {
-          return { status: 409, code: "worker_human_taken_over" };
-        }
-        if (dispatch.code === "topic_not_found") {
-          return { status: 409, code: "topic_not_found" };
-        }
-        return { status: 409, code: "attention_not_open" };
-      }
-      updateTaskMeta(ctx.db, topic.stages, item.workerSessionId, {
-        bounce: true,
-        note: `打回重做：${rejectNote}`,
-      });
-      const resolved = ctx.store.resolveAttentionItem(attentionId, "dismissed");
-      if (!resolved) return { status: 404, code: "attention_not_found" };
-      const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
-      launchTarget = {
-        workerSessionId: dispatch.workerSessionId,
-        task: resumeTask,
-        topicId: item.topicId,
-      };
-      return {
-        status: 200,
-        data: { attentionItem: resolved, workerSession: worker },
-      };
     }
 
     if (item.type === "READY_FOR_REVIEW" && decision === "resolve" && item.workerSessionId) {
@@ -614,9 +600,10 @@ export function stopWorkerOp(
     const target = ctx.store.getWorkerSession(workerId);
     if (!target)
       return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
-    if (target.workerState === "human_taken_over") {
+    if (target.workerState === "human_taken_over" || ctx.activeHumanTurns?.has(workerId)) {
       return { ok: false as const, status: 409 as const, code: "worker_human_taken_over" as const };
     }
+    bumpThreadEpoch(ctx.db, workerId);
     ctx.store.updateWorkerState(workerId, "paused");
     return { ok: true as const };
   });
@@ -646,3 +633,5 @@ export function stopWorkerOp(
   });
   return { status: 200, workerSession: worker };
 }
+
+export { steerWorkerOp } from "./session-mailbox.js";

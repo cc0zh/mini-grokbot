@@ -10,6 +10,7 @@ import {
   listMessagesSinceHandoffBoundary,
   setThreadHandoffBoundary,
 } from "../state/standalone-sessions.js";
+import { getTaskMeta, isMessageExcludedByRewind } from "../state/task-meta.js";
 
 const DEFAULT_SESSION_ROLL_TOKENS = 32_000;
 
@@ -162,9 +163,110 @@ export function buildCompactHandoffSummary(
   return out.join("\n");
 }
 
+export interface CompactionEvaluation {
+  kind: "secretary" | "standalone" | "worker";
+  shouldRoll: boolean;
+  summary: string;
+  keepFromMessageId: string | null;
+  estimatedTokens: number;
+}
+
 /**
- * Checks whether a parent session (`secretary` or `standalone`) has crossed the token
+ * Evaluates whether any session (`secretary`, `standalone`, or `worker`) has crossed
+ * the token budget and builds a compact, rule-preserving handoff summary.
+ */
+export function evaluateSessionCompaction(
+  db: DatabaseSync,
+  store: CommandDeskStore,
+  threadId: string,
+  options: { thresholdTokens: number; force?: boolean; reason?: string },
+): CompactionEvaluation | null {
+  const kind = store.getThreadKind(threadId);
+  if (!kind) return null;
+
+  const rawActive = listMessagesSinceHandoffBoundary(db, threadId);
+  const taskMeta = kind === "worker" ? getTaskMeta(db, threadId) : null;
+  const activeMessages = taskMeta
+    ? rawActive.filter((m) => !isMessageExcludedByRewind(m.id, taskMeta.rewoundMessageGroups))
+    : rawActive;
+  const estimatedTokens = estimateMessageListTokens(activeMessages);
+  const prev = getThreadHandoffContext(db, threadId);
+
+  if (!options.force && estimatedTokens < options.thresholdTokens) {
+    return {
+      kind,
+      shouldRoll: false,
+      summary: prev.handoffSummary ?? "",
+      keepFromMessageId: prev.boundaryMsgId,
+      estimatedTokens,
+    };
+  }
+
+  const scopedTopicId =
+    kind === "worker"
+      ? (store.getWorkerSession(threadId)?.topicId ?? null)
+      : kind === "standalone"
+        ? (getStandaloneSessionRow(db, threadId)?.topicId ?? null)
+        : null;
+  const openAttentions = store
+    .listAttentionItems({ status: "open", ...(scopedTopicId ? { topicId: scopedTopicId } : {}) })
+    .map((item) => {
+      const summary =
+        typeof item.payload.summary === "string"
+          ? item.payload.summary
+          : typeof item.payload.question === "string"
+            ? item.payload.question
+            : item.type;
+      return `${item.type}: ${summary.replace(/\s+/g, " ").trim().slice(0, 90)}`;
+    });
+  const activeWorkers = store
+    .listWorkerSessions(scopedTopicId ?? undefined)
+    .filter(
+      (w) =>
+        w.workerState === "running" ||
+        w.workerState === "waiting_user" ||
+        w.workerState === "stalled",
+    )
+    .map(
+      (w) =>
+        `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
+    );
+  const rules = listActiveRulesForPrompt(db, scopedTopicId);
+  const activeTopicIds = new Set(
+    store
+      .listTopics()
+      .filter((topic) => !topic.archivedAt)
+      .map((topic) => topic.id),
+  );
+  const topicRules = scopedTopicId
+    ? rules.topicRules
+    : listMemoryItems(db, {
+        scope: "topic",
+        kind: "rule",
+        status: "active",
+        limit: 12,
+      }).filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
+  const hardRules = [...rules.globalRules, ...topicRules]
+    .map((item) => item.summary.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const summary = buildCompactHandoffSummary(activeMessages, prev.handoffSummary, options.reason, {
+    openAttentions,
+    activeWorkers,
+    hardRules,
+  });
+  return {
+    kind,
+    shouldRoll: true,
+    summary,
+    keepFromMessageId: activeMessages.at(-1)?.id ?? prev.boundaryMsgId,
+    estimatedTokens,
+  };
+}
+
+/**
+ * Checks whether any session (`secretary`, `standalone`, or `worker`) has crossed the token
  * budget and executes a zero-clutter rolling handoff when triggered or forced.
+ * Workers and secretary roll in-place; standalone sessions roll into a linked child session.
  */
 export function rollSessionIfNeeded(
   db: DatabaseSync,
@@ -173,82 +275,27 @@ export function rollSessionIfNeeded(
   options: { thresholdTokens: number; force?: boolean; reason?: string },
 ): SessionHandoffResult | null {
   return store.transaction(() => {
-    const kind = store.getThreadKind(threadId);
-    if (!kind || kind === "worker") return null;
+    const evaluated = evaluateSessionCompaction(db, store, threadId, options);
+    if (!evaluated) return null;
 
-    const activeMessages = listMessagesSinceHandoffBoundary(db, threadId);
-    const estimatedTokens = estimateMessageListTokens(activeMessages);
-    const prev = getThreadHandoffContext(db, threadId);
-
-    if (!options.force && estimatedTokens < options.thresholdTokens) {
+    if (!evaluated.shouldRoll) {
       return {
         rolled: false,
         previousSessionId: threadId,
         activeSessionId: threadId,
-        handoffSummary: prev.handoffSummary,
-        estimatedTokens,
+        handoffSummary: evaluated.summary || null,
+        estimatedTokens: evaluated.estimatedTokens,
       };
     }
 
-    const scopedTopicId =
-      kind === "standalone" ? (getStandaloneSessionRow(db, threadId)?.topicId ?? null) : null;
-    const openAttentions = store
-      .listAttentionItems({ status: "open", ...(scopedTopicId ? { topicId: scopedTopicId } : {}) })
-      .map((item) => {
-        const summary =
-          typeof item.payload.summary === "string"
-            ? item.payload.summary
-            : typeof item.payload.question === "string"
-              ? item.payload.question
-              : item.type;
-        return `${item.type}: ${summary.replace(/\s+/g, " ").trim().slice(0, 90)}`;
-      });
-    const activeWorkers = store
-      .listWorkerSessions(scopedTopicId ?? undefined)
-      .filter(
-        (w) =>
-          w.workerState === "running" ||
-          w.workerState === "waiting_user" ||
-          w.workerState === "stalled",
-      )
-      .map(
-        (w) =>
-          `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
-      );
-    const rules = listActiveRulesForPrompt(db, scopedTopicId);
-    const activeTopicIds = new Set(
-      store
-        .listTopics()
-        .filter((topic) => !topic.archivedAt)
-        .map((topic) => topic.id),
-    );
-    const topicRules = scopedTopicId
-      ? rules.topicRules
-      : listMemoryItems(db, {
-          scope: "topic",
-          kind: "rule",
-          status: "active",
-          limit: 12,
-        }).filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
-    const hardRules = [...rules.globalRules, ...topicRules]
-      .map((item) => item.summary.replace(/\s+/g, " ").trim())
-      .filter(Boolean);
-    const handoffSummary = buildCompactHandoffSummary(
-      activeMessages,
-      prev.handoffSummary,
-      options.reason,
-      { openAttentions, activeWorkers, hardRules },
-    );
-    const latestMsgId = activeMessages.at(-1)?.id ?? prev.boundaryMsgId;
-
-    if (kind === "secretary") {
-      setThreadHandoffBoundary(db, threadId, handoffSummary, latestMsgId);
+    if (evaluated.kind === "secretary" || evaluated.kind === "worker") {
+      setThreadHandoffBoundary(db, threadId, evaluated.summary, evaluated.keepFromMessageId);
       return {
         rolled: true,
         previousSessionId: threadId,
         activeSessionId: threadId,
-        handoffSummary,
-        estimatedTokens,
+        handoffSummary: evaluated.summary,
+        estimatedTokens: evaluated.estimatedTokens,
       };
     }
 
@@ -259,14 +306,14 @@ export function rollSessionIfNeeded(
       name: oldSession.name,
       topicId: oldSession.topicId,
       parentThreadId: oldSession.id,
-      handoffSummary,
+      handoffSummary: evaluated.summary,
     });
     return {
       rolled: true,
       previousSessionId: oldSession.id,
       activeSessionId: nextSession.id,
-      handoffSummary,
-      estimatedTokens,
+      handoffSummary: evaluated.summary,
+      estimatedTokens: evaluated.estimatedTokens,
     };
   });
 }

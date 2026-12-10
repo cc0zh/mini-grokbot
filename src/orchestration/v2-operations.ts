@@ -25,6 +25,7 @@ import {
   rewindToCheckpoint,
 } from "../state/checkpoints.js";
 import { revertAgentMemoryItem } from "../state/memory.js";
+import { bumpThreadEpoch } from "../state/runtime-state.js";
 import { createStandaloneSessionRow } from "../state/standalone-sessions.js";
 import {
   buildStageLoopView,
@@ -57,7 +58,7 @@ export function createTopicOp(
       id: topicId,
       title: input.title,
       capabilityPackIds: input.capabilityPackIds ?? [...V1_CAPABILITY_PACK_IDS],
-      autoDispatch: input.autoDispatch ?? false,
+      autoDispatch: input.autoDispatch ?? true,
       memoryDoc: input.memoryDoc ?? "",
       workspacePath: resolvedWorkspace,
       stages: input.stages ?? [],
@@ -98,7 +99,6 @@ export function handoffSessionOp(
   | { status: 409; code: "handoff_not_supported" } {
   const kind = ctx.store.transaction(() => ctx.store.getThreadKind(threadId), "BEGIN");
   if (!kind) return { status: 404, code: "thread_not_found" };
-  if (kind === "worker") return { status: 409, code: "handoff_not_supported" };
   const rolled = rollSessionIfNeeded(ctx.db, ctx.store, threadId, {
     thresholdTokens: resolveSessionRollThreshold(ctx.env),
     force: true,
@@ -106,7 +106,10 @@ export function handoffSessionOp(
   });
   if (!rolled) return { status: 404, code: "thread_not_found" };
   if (rolled.rolled) {
-    ctx.emitUpdate("session_handoff", { threadId: rolled.activeSessionId });
+    ctx.emitUpdate("session_handoff", {
+      threadId: rolled.activeSessionId,
+      ...(kind === "worker" ? { workerSessionId: threadId } : {}),
+    });
   }
   return { status: 200, data: rolled };
 }
@@ -271,21 +274,7 @@ export function rewindCheckpointOp(
 
     let excludedMessageCount = 0;
     const shouldRewindContext = mode === "files_and_context" || mode === "full";
-    const addRewoundGroup =
-      shouldRewindContext && pre.ok && cp.taskId && pre.excludedMessageIds.length > 0
-        ? {
-            checkpointId: cp.id,
-            anchorMessageId: pre.anchorMessageId,
-            excludedMessageIds: pre.excludedMessageIds,
-          }
-        : undefined;
-    const restoreMessageIds =
-      shouldRewindContext && pre.ok && cp.taskId && pre.keptMessageIds.length > 0
-        ? pre.keptMessageIds
-        : undefined;
-    if (addRewoundGroup) {
-      excludedMessageCount = addRewoundGroup.excludedMessageIds.length;
-    }
+    const cuts = pre.ok ? pre.perThreadCuts : [];
 
     const revertedMemoryIds: string[] = [];
     const eligibleMemoryIds = new Set(
@@ -302,57 +291,84 @@ export function rewindCheckpointOp(
 
     let dismissedReviews = 0;
     let workerName: string | null = null;
-    if (cp.taskId) {
-      const suffixParts: string[] = [];
-      if (excludedMessageCount > 0) suffixParts.push(`屏蔽 ${excludedMessageCount} 条后续对话`);
-      if (revertedMemoryIds.length > 0)
-        suffixParts.push(`撤回 ${revertedMemoryIds.length} 条 AI 笔记`);
-      const suffix = suffixParts.length > 0 ? `（${suffixParts.join("，")}）` : "";
-      updateTaskMeta(ctx.db, topic.stages, cp.taskId, {
-        bounce: true,
-        note: note?.trim()
-          ? `Checkpoint 回退：${note.trim()}${suffix}`
-          : `Checkpoint 回退重做${suffix}`,
-        ...(addRewoundGroup ? { addRewoundGroup } : {}),
-        ...(restoreMessageIds ? { restoreMessageIds } : {}),
-      });
-      dismissedReviews = ctx.store.resolveOpenAttentionForWorker(
-        cp.taskId,
-        "READY_FOR_REVIEW",
-        "dismissed",
-      );
-      const targetWorker = ctx.store.getWorkerSession(cp.taskId);
-      if (targetWorker) {
-        workerName = targetWorker.name;
-        const cpLabel = [cp.stage ? `${cp.stage} · ` : "", cp.intentSummary]
-          .join("")
+    const affectedWorkerIds: string[] = [];
+    const cpLabel = [cp.stage ? `${cp.stage} · ` : "", cp.intentSummary]
+      .join("")
+      .replace(/<[a-zA-Z!/][^>]*>/g, "")
+      .replace(/```/g, "")
+      .replace(/\0/g, "")
+      .trim()
+      .slice(0, 140);
+    const receiptNote = note?.trim()
+      ? `（${note
+          .trim()
           .replace(/<[a-zA-Z!/][^>]*>/g, "")
           .replace(/```/g, "")
           .replace(/\0/g, "")
-          .trim()
-          .slice(0, 140);
-        const receiptNote = note?.trim()
-          ? `（${note
-              .trim()
-              .replace(/<[a-zA-Z!/][^>]*>/g, "")
-              .replace(/```/g, "")
-              .replace(/\0/g, "")
-              .slice(0, 60)}）`
-          : "";
-        const rawSummary = `已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」，该点之后的修改与待验收内容已撤销${receiptNote}。`;
-        const cleanSummary = [...rawSummary].slice(0, 280).join("");
+          .slice(0, 60)}）`
+      : "";
+    const rawSummary = `已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」，该点之后的修改与待验收内容已撤销${receiptNote}。`;
+    const cleanSummary = [...rawSummary].slice(0, 280).join("");
+
+    for (const cut of cuts) {
+      bumpThreadEpoch(ctx.db, cut.threadId);
+      const isTargetWorker = cut.threadId === cp.taskId;
+      const hasCutMessages = cut.excludedMessageIds.length > 0;
+      if (!isTargetWorker && !hasCutMessages) continue;
+      affectedWorkerIds.push(cut.threadId);
+
+      const addRewoundGroup =
+        shouldRewindContext && hasCutMessages
+          ? {
+              checkpointId: cp.id,
+              anchorMessageId: cut.anchorMessageId,
+              excludedMessageIds: cut.excludedMessageIds,
+            }
+          : undefined;
+      const restoreMessageIds =
+        shouldRewindContext && cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
+      const cutExcluded = addRewoundGroup ? addRewoundGroup.excludedMessageIds.length : 0;
+      excludedMessageCount += cutExcluded;
+
+      if (getTaskMeta(ctx.db, cut.threadId)) {
+        const suffixParts: string[] = [];
+        if (cutExcluded > 0) suffixParts.push(`屏蔽 ${cutExcluded} 条后续对话`);
+        if (isTargetWorker && revertedMemoryIds.length > 0) {
+          suffixParts.push(`撤回 ${revertedMemoryIds.length} 条 AI 笔记`);
+        }
+        const suffix = suffixParts.length > 0 ? `（${suffixParts.join("，")}）` : "";
+        updateTaskMeta(ctx.db, topic.stages, cut.threadId, {
+          bounce: true,
+          note: note?.trim()
+            ? `Checkpoint 回退：${note.trim()}${suffix}`
+            : `Checkpoint 回退重做${suffix}`,
+          ...(addRewoundGroup ? { addRewoundGroup } : {}),
+          ...(restoreMessageIds ? { restoreMessageIds } : {}),
+        });
+      }
+      dismissedReviews += ctx.store.resolveOpenAttentionForWorker(
+        cut.threadId,
+        "READY_FOR_REVIEW",
+        "dismissed",
+      );
+      const targetWorker = ctx.store.getWorkerSession(cut.threadId);
+      if (targetWorker) {
+        if (isTargetWorker || !workerName) workerName = targetWorker.name;
         const nextWorkerState =
           targetWorker.workerState === "human_taken_over" ? "human_taken_over" : "idle";
         ctx.store.saveWorkerReceipt(
-          cp.taskId,
-          {
-            status: "interrupted",
-            summary: cleanSummary,
-          },
+          cut.threadId,
+          { status: "interrupted", summary: cleanSummary },
           nextWorkerState,
         );
       }
     }
+
+    if (cp.taskId && !cuts.some((cut) => cut.threadId === cp.taskId)) {
+      bumpThreadEpoch(ctx.db, cp.taskId);
+      affectedWorkerIds.push(cp.taskId);
+    }
+
     return {
       ...rewound,
       mode,
@@ -361,6 +377,7 @@ export function rewindCheckpointOp(
       topicTitle: topic.title,
       workerName,
       dismissedReviews,
+      affectedWorkerIds,
       unrevertedMemoryCount: Math.max(0, eligibleMemoryIds.size - revertedMemoryIds.length),
     };
   });
@@ -415,11 +432,11 @@ export function rewindCheckpointOp(
       ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
     });
   }
-  if (res.rewoundTo.taskId) {
+  for (const workerId of res.affectedWorkerIds) {
     ctx.emitUpdate("worker_updated", {
       topicId: res.rewoundTo.topicId,
-      threadId: res.rewoundTo.taskId,
-      workerSessionId: res.rewoundTo.taskId,
+      threadId: workerId,
+      workerSessionId: workerId,
     });
   }
   ctx.emitUpdate("checkpoint_updated", {
