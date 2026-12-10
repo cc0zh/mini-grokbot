@@ -15,6 +15,7 @@ import { deliverSignal, steerWorkerOp } from "../../../dist/orchestration/sessio
 import {
   applySessionCompactionRoll,
   DefaultCompactorSlot,
+  DefaultLivenessPolicySlot,
 } from "../../../dist/orchestration/session-slots.js";
 import { createDeskAgentRunner } from "../../../dist/runtime/command-desk-agent.js";
 import { runSessionLoop } from "../../../dist/runtime/session-loop.js";
@@ -801,6 +802,145 @@ function verifyTopicConsistentCutRewind() {
   );
 }
 
+async function verifyLivenessDeltaBudgetAndAbortCleanup() {
+  const liveness = new DefaultLivenessPolicySlot();
+  runProperty(
+    "liveness-deltas-never-trip-llm-turn-budget",
+    12,
+    (rng, trialIndex) => ({
+      deltaBursts: 45 + Math.floor(rng() * 80),
+      turnStarts: 1 + Math.floor(rng() * 4),
+      toolStarts: 1 + Math.floor(rng() * 6),
+      seed: trialIndex,
+    }),
+    ({ deltaBursts, turnStarts, toolStarts, seed }) => {
+      const state = liveness.createState({
+        threadId: `delta-budget-${seed}`,
+        sessionKind: "worker",
+        nowMs: 1000,
+        limits: { maxLlmTurns: 32, maxToolCalls: 64 },
+      });
+      let nowMs = 1000;
+      for (let t = 0; t < turnStarts; t += 1) {
+        nowMs += 5;
+        assert.notEqual(
+          liveness.onActivity(state, { type: "turn_start", cause: "model", nowMs }).action,
+          "abort",
+        );
+        for (let d = 0; d < deltaBursts; d += 1) {
+          nowMs += 2;
+          for (const evt of [
+            { type: "thinking_delta", cause: "model", nowMs },
+            { type: "toolcall_delta", cause: "model", nowMs },
+            { type: "text_delta", cause: "text", nowMs },
+          ]) {
+            const dec = liveness.onActivity(state, evt);
+            assert.equal(dec, "continue");
+          }
+        }
+        nowMs += 5;
+        assert.equal(
+          liveness.onActivity(state, { type: "turn_end", cause: "model", nowMs }),
+          "continue",
+        );
+      }
+      for (let k = 0; k < toolStarts; k += 1) {
+        nowMs += 5;
+        assert.notEqual(
+          liveness.onActivity(state, { type: "tool_execution_start", cause: "tool", nowMs }).action,
+          "abort",
+        );
+        nowMs += 5;
+        assert.equal(
+          liveness.onActivity(state, { type: "tool_execution_end", cause: "model", nowMs }),
+          "continue",
+        );
+      }
+      assert.equal(state.llmTurnCount, turnStarts);
+      assert.equal(state.toolCallCount, toolStarts);
+    },
+  );
+
+  // Worker deltas (>80 toolcall_delta/thinking_delta) succeed; genuine budget abort cleans up DB cleanly
+  for (let i = 0; i < 8; i += 1) {
+    const db = openDatabase(":memory:");
+    let phase = "deltas_succeed";
+    const coord = new DeskCoordinator(
+      db,
+      {
+        ...makeQuietRunner(),
+        runWorkerTurn: async (input) => {
+          input.onActivity?.({ type: "turn_start", cause: "model" });
+          if (phase === "deltas_succeed") {
+            for (let d = 0; d < 90; d += 1) {
+              input.onActivity?.({ type: "toolcall_delta", cause: "model" });
+              input.onActivity?.({ type: "thinking_delta", cause: "model" });
+              input.onActivity?.({ type: "text_delta", cause: "text" });
+            }
+            assert.equal(input.signal.aborted, false, "stream deltas must never abort worker");
+            return {
+              replyText: `ok-deltas-${i}`,
+              receipt: { status: "done", summary: `ok-deltas-${i}` },
+              blockedToolAttempts: [],
+            };
+          }
+          for (let t = 0; t < 4; t += 1) {
+            input.onActivity?.({ type: "turn_start", cause: "model" });
+          }
+          assert.equal(input.signal.aborted, true, "exceeding maxLlmTurns must abort worker");
+          throw input.signal.reason instanceof Error
+            ? input.signal.reason
+            : new Error("llm_turn_budget_exceeded");
+        },
+      },
+      {
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_MAX_LLM_TURNS: "3",
+      },
+    );
+    try {
+      const topic = coord.createTopic({ title: `LivenessPbt-${i}`, autoDispatch: true });
+      const d1 = coord.dispatchWorker({
+        topicId: topic.id,
+        task: `delta-pass-${i}`,
+        prompt: `delta-pass-${i}`,
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      });
+      assert.equal(d1.accepted, true);
+      await coord.ctx.runWorkerInBackground(d1.workerSessionId, `delta-pass-${i}`);
+      const w1 = coord.store.getWorkerSession(d1.workerSessionId);
+      assert.equal(w1?.workerState, "done");
+      assert.equal(w1?.lastReceipt?.status, "done");
+      assert.equal(coord.store.getActiveRunId(d1.workerSessionId), null);
+
+      phase = "budget_abort";
+      const d2 = coord.dispatchWorker({
+        topicId: topic.id,
+        task: `abort-cleanup-${i}`,
+        prompt: `abort-cleanup-${i}`,
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      });
+      assert.equal(d2.accepted, true);
+      await coord.ctx.runWorkerInBackground(d2.workerSessionId, `abort-cleanup-${i}`);
+      const w2 = coord.store.getWorkerSession(d2.workerSessionId);
+      assert.equal(w2?.workerState, "stalled");
+      assert.equal(w2?.lastReceipt?.status, "error");
+      assert.equal(w2?.lastReceipt?.blocker, "llm_turn_budget_exceeded");
+      assert.equal(coord.store.getActiveRunId(d2.workerSessionId), null);
+      const latestRun = coord.store.getLatestRun(d2.workerSessionId);
+      assert.equal(latestRun?.status, "failed");
+      assert.equal(latestRun?.reason, "timeout");
+      assert.ok(coord.store.findOpenAttentionForWorker(d2.workerSessionId, "STALLED_OR_ERROR"));
+    } finally {
+      coord.stop();
+      db.close();
+    }
+  }
+}
+
 export default async function verifySessionKernelInvariants() {
   verifyMidRunSteerPreservesRunningState();
   await verifyMidRunSteerAsyncSessionKernel();
@@ -808,4 +948,5 @@ export default async function verifySessionKernelInvariants() {
   verifyFencingTokenRejectsStaleEpoch();
   verifyCompactorNeverPhysicallyDeletesMessages();
   verifyTopicConsistentCutRewind();
+  await verifyLivenessDeltaBudgetAndAbortCleanup();
 }

@@ -176,6 +176,7 @@ export function createDeskAgentRunner({
           input.threadId === "secretary" ? "desk:secretary" : `desk:standalone:${input.threadId}`,
         signal: input.signal,
         ...(input.setSteerHandler ? { setSteerHandler: input.setSteerHandler } : {}),
+        ...(input.onActivity ? { onActivity: input.onActivity } : {}),
         ...(input.onTextDelta ? { onTextDelta: input.onTextDelta } : {}),
         ...(input.onToolActivity ? { onToolActivity: input.onToolActivity } : {}),
       });

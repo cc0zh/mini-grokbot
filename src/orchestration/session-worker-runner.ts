@@ -7,6 +7,7 @@ import {
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
+import type { SessionActivityEvent } from "../runtime/session-loop.js";
 import {
   listRecentCheckpointSummariesForRelay,
   snapshotBaselineBlobs,
@@ -48,11 +49,14 @@ import {
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 import {
   enqueueWorkerCompletionUpdate,
+  finalizeWorkerFailure,
+  formatLivenessAbortSummary,
   recordTaskCompletionCheckpoint,
   sanitizeReceiptField,
 } from "./session-checkpoint.js";
 import {
   applySessionCompactionRoll,
+  type LivenessPolicyEvent,
   type LivenessPolicyState,
   type SessionSlots,
 } from "./session-slots.js";
@@ -79,6 +83,7 @@ export interface WorkerTurnRequest {
   signal: AbortSignal;
   isHumanTakeover: boolean;
   expectedEpoch?: number;
+  onActivity?: (evt: SessionActivityEvent) => void;
   onProgress?: (cause: "model" | "text" | "tool") => void;
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (evt: DeskToolActivityEvent) => void;
@@ -135,6 +140,7 @@ export async function executeWorkerTurnWithSlots(
     ...(recentCheckpoints.length > 0 ? { recentCheckpoints } : {}),
     signal,
     isHumanTakeover,
+    ...(req.onActivity ? { onActivity: req.onActivity } : {}),
     ...(req.onProgress ? { onProgress: req.onProgress } : {}),
     ...(req.onTextDelta ? { onTextDelta: req.onTextDelta } : {}),
     onToolActivity: wrappedOnToolActivity,
@@ -294,26 +300,54 @@ export async function runWorkerLifecycleTurn(
   const workerId = worker.id;
   const profile = slots.roleProfile.resolveProfile("worker", { isHumanTurn });
   let timedOutCause: TimeoutCause | null = null;
+  let livenessAbortReason: string | null = null;
+  let sawActivityEvent = false;
   const baselineManifest = snapshotBaselineBlobs(topic.workspacePath);
   ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, workerId));
   watchdog.setIdle("idle_model");
 
-  const onActivitySignal = (cause: "model" | "text" | "tool") => {
+  const applyLivenessActivity = (evt: LivenessPolicyEvent) => {
+    const cause = evt.cause ?? "model";
     watchdog.setIdle(
       cause === "text" ? "idle_text" : cause === "tool" ? "idle_tool" : "idle_model",
     );
-    const decision = slots.liveness.onActivity(livenessState, {
-      type:
-        cause === "text" ? "text_delta" : cause === "tool" ? "tool_execution_start" : "turn_start",
-      cause,
-    });
+    const decision = slots.liveness.onActivity(livenessState, evt);
     if (decision !== "continue" && decision.action === "abort" && !controller.signal.aborted) {
       timedOutCause = "run_hard";
+      livenessAbortReason = decision.reason;
       controller.abort(new Error(decision.reason));
     }
     if (!ctx.isClosed()) {
       ctx.store.transaction(() => touchTaskHeartbeat(ctx.db, workerId));
     }
+  };
+
+  const onActivitySignal = (evt: SessionActivityEvent) => {
+    sawActivityEvent = true;
+    applyLivenessActivity(evt);
+  };
+
+  const onFallbackProgress = (cause: "model" | "text" | "tool") => {
+    if (sawActivityEvent) return;
+    applyLivenessActivity({
+      type:
+        cause === "text"
+          ? "text_delta"
+          : cause === "tool"
+            ? "tool_execution_update"
+            : "thinking_delta",
+      cause,
+    });
+  };
+
+  const baseFailure = {
+    worker,
+    topic,
+    runId,
+    epoch,
+    task,
+    isHumanTurn,
+    enqueuesWorkerCallback: profile.enqueuesWorkerCallback,
   };
 
   try {
@@ -325,7 +359,8 @@ export async function runWorkerLifecycleTurn(
       signal: controller.signal,
       isHumanTakeover: false,
       expectedEpoch: epoch,
-      onProgress: onActivitySignal,
+      onActivity: onActivitySignal,
+      onProgress: onFallbackProgress,
       onTextDelta: (delta) =>
         ctx.emitStreamEvent("desk.text_delta", {
           threadId: workerId,
@@ -343,7 +378,18 @@ export async function runWorkerLifecycleTurn(
         }),
       setSteerHandler: params.setSteerHandler,
     });
-    if (timedOutCause || controller.signal.aborted || outcome.staleEpoch) {
+    if (livenessAbortReason || timedOutCause || controller.signal.aborted || outcome.staleEpoch) {
+      watchdog.dispose();
+      if (livenessAbortReason && !ctx.isClosed()) {
+        finalizeWorkerFailure(ctx, {
+          ...baseFailure,
+          failReason: "timeout",
+          summary: formatLivenessAbortSummary(livenessAbortReason),
+          blocker: livenessAbortReason,
+          retryBudget: 0,
+          blockedToolAttempts: outcome.blockedToolAttempts,
+        });
+      }
       return { finished: false, blockedToolAttempts: outcome.blockedToolAttempts };
     }
     watchdog.dispose();
@@ -432,7 +478,21 @@ export async function runWorkerLifecycleTurn(
     return { finished: true, blockedToolAttempts: outcome.blockedToolAttempts };
   } catch (error) {
     watchdog.dispose();
-    if (ctx.isClosed() || timedOutCause || controller.signal.aborted) {
+    if (ctx.isClosed()) {
+      return { finished: false, blockedToolAttempts: [] };
+    }
+    if (livenessAbortReason) {
+      finalizeWorkerFailure(ctx, {
+        ...baseFailure,
+        failReason: "timeout",
+        summary: formatLivenessAbortSummary(livenessAbortReason),
+        blocker: livenessAbortReason,
+        retryBudget: 0,
+        blockedToolAttempts: [],
+      });
+      return { finished: false, blockedToolAttempts: [] };
+    }
+    if (timedOutCause || controller.signal.aborted) {
       return { finished: false, blockedToolAttempts: [] };
     }
     const rawMessage = error instanceof Error ? error.message.trim() : "background_worker_error";
@@ -445,50 +505,13 @@ export async function runWorkerLifecycleTurn(
     const usedRetries = ctx.store.transaction(() => getAutoRetryCount(ctx.db, workerId), "BEGIN");
     const retryBudget = usedRetries < MAX_CALLBACK_AUTO_RETRIES ? 1 : 0;
 
-    const failedFenced = ctx.store.fencedTransaction(workerId, epoch, () => {
-      bumpThreadEpoch(ctx.db, workerId);
-      ctx.store.failDeskRun(workerId, runId, "internal_error");
-      const latest = ctx.store.getWorkerSession(workerId);
-      if (latest && latest.workerState !== "human_taken_over") {
-        ctx.store.resolveOpenAttentionForWorker(workerId, "READY_FOR_REVIEW", "dismissed");
-        recordWorkerReceipt(
-          ctx.store,
-          workerId,
-          { status: "error", summary, blocker },
-          { emitAttention: !isHumanTurn, extraPayload: { originalTask: task } },
-        );
-      }
-    });
-    if (!failedFenced.committed) {
-      return { finished: false, blockedToolAttempts: [] };
-    }
-    if (profile.enqueuesWorkerCallback) {
-      ctx.enqueueDeskUpdate(`worker:${workerId}`, {
-        kind: "worker_error",
-        wakeSecretary: true,
-        topicId: topic.id,
-        topicTitle: topic.title,
-        workerSessionId: workerId,
-        workerName: worker.name,
-        summary,
-        blocker,
-        retryBudget,
-        originalTask: task,
-        timestamp: new Date().toISOString(),
-      });
-    }
-    ctx.emitStreamEvent("desk.run_finished", {
-      threadId: workerId,
-      runId,
-      role: "worker",
-      topicId: topic.id,
-      status: "error",
+    finalizeWorkerFailure(ctx, {
+      ...baseFailure,
+      failReason: "internal_error",
+      summary,
+      blocker,
+      retryBudget,
       blockedToolAttempts: [],
-    });
-    ctx.emitUpdate(isHumanTurn ? "worker_updated" : "attention_updated", {
-      topicId: topic.id,
-      threadId: workerId,
-      workerSessionId: workerId,
     });
     return { finished: false, blockedToolAttempts: [] };
   }

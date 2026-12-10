@@ -37,7 +37,11 @@ import { searchAgentMemoryOp, upsertAgentMemoryOp } from "./memory-operations.js
 import { RunWatchdog } from "./run-watchdog.js";
 import { manageSchedule } from "./schedule-runner.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
-import { applySessionCompactionRoll, type SessionSlots } from "./session-slots.js";
+import {
+  applySessionCompactionRoll,
+  type LivenessPolicyEvent,
+  type SessionSlots,
+} from "./session-slots.js";
 
 export interface SecretaryRunRequest {
   threadId?: string;
@@ -100,8 +104,12 @@ export async function runSecretaryTurnWithSlots(
   const threadId = req.threadId ?? "secretary";
   const sessionKind = req.sessionKind ?? "secretary";
   const localController = new AbortController();
-  const signal = req.signal ?? localController.signal;
+  const signal = req.signal
+    ? AbortSignal.any([req.signal, localController.signal])
+    : localController.signal;
   const epoch = req.epoch ?? ctx.store.transaction(() => bumpThreadEpoch(ctx.db, threadId));
+  let livenessAbortReason: string | null = null;
+  let sawActivityEvent = false;
   const livenessState = slots.liveness.createState({
     threadId,
     sessionKind,
@@ -113,21 +121,21 @@ export async function runSecretaryTurnWithSlots(
   const watchdog = new RunWatchdog(
     livenessState.startedAtMs,
     livenessState.chainStartedAtMs,
-    () => {
+    (cause) => {
       if (!ctx.isClosed() && !signal.aborted) {
-        localController.abort(new Error("watchdog_timeout"));
+        livenessAbortReason = `watchdog_${cause}`;
+        localController.abort(new Error(livenessAbortReason));
       }
     },
   );
-  const onLivenessProgress = (cause: "model" | "text" | "tool") => {
+  const applyLivenessActivity = (evt: LivenessPolicyEvent) => {
+    const cause = evt.cause ?? "model";
     watchdog.setIdle(
       cause === "text" ? "idle_text" : cause === "tool" ? "idle_tool" : "idle_model",
     );
-    const decision = slots.liveness.onActivity(livenessState, {
-      type: cause === "text" ? "text_delta" : "tool_execution_start",
-      cause,
-    });
+    const decision = slots.liveness.onActivity(livenessState, evt);
     if (decision !== "continue" && decision.action === "abort" && !signal.aborted) {
+      livenessAbortReason = decision.reason;
       localController.abort(new Error(decision.reason));
     }
   };
@@ -188,12 +196,24 @@ export async function runSecretaryTurnWithSlots(
       ...(req.preferredTopicId ? { preferredTopicId: req.preferredTopicId } : {}),
       topics,
       signal,
+      onActivity: (evt) => {
+        sawActivityEvent = true;
+        applyLivenessActivity(evt);
+      },
       onTextDelta: (delta) => {
-        onLivenessProgress("text");
+        if (!sawActivityEvent) {
+          applyLivenessActivity({ type: "text_delta", cause: "text" });
+        }
         req.onTextDelta?.(delta);
       },
       onToolActivity: (evt) => {
-        onLivenessProgress(evt.phase === "started" ? "tool" : "model");
+        if (!sawActivityEvent) {
+          applyLivenessActivity({
+            type: evt.phase === "started" ? "tool_execution_start" : "tool_execution_end",
+            cause: evt.phase === "started" ? "tool" : "model",
+            toolName: evt.toolName,
+          });
+        }
         req.onToolActivity?.(evt);
       },
       ...(req.setSteerHandler ? { setSteerHandler: req.setSteerHandler } : {}),
@@ -305,7 +325,11 @@ export async function runSecretaryTurnWithSlots(
       if (!ctx.isClosed() && signal.aborted) {
         ctx.store.fencedTransaction(threadId, epoch, () => {
           bumpThreadEpoch(ctx.db, threadId);
-          ctx.store.failDeskRun(threadId, req.runId, "interrupted");
+          ctx.store.failDeskRun(
+            threadId,
+            req.runId,
+            livenessAbortReason ? "timeout" : "interrupted",
+          );
         });
       }
       return {
@@ -440,7 +464,7 @@ export async function runSecretaryTurnWithSlots(
         ctx.store.failDeskRun(
           threadId,
           req.runId,
-          signal.aborted ? "interrupted" : "internal_error",
+          livenessAbortReason ? "timeout" : signal.aborted ? "interrupted" : "internal_error",
         );
       });
     }

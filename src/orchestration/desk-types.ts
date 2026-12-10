@@ -16,7 +16,7 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../contracts/index.js";
-import type { RunSessionLoopPort } from "../runtime/session-loop.js";
+import type { RunSessionLoopPort, SessionActivityEvent } from "../runtime/session-loop.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "./desk-actions.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
@@ -171,6 +171,7 @@ export interface SecretaryTurnInput {
   preferredTopicId?: string;
   topics: TopicSummaryView[];
   signal: AbortSignal;
+  onActivity?: (event: SessionActivityEvent) => void;
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
@@ -217,6 +218,7 @@ export interface WorkerTurnInput {
     files: string[];
     createdAt: string;
   }>;
+  onActivity?: (event: SessionActivityEvent) => void;
   onProgress?: (cause: "model" | "text" | "tool") => void;
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;

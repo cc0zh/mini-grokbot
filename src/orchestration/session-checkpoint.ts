@@ -1,6 +1,7 @@
 import {
   type Checkpoint,
   type CheckpointKind,
+  type DeskBlockedToolAttempt,
   type Topic,
   type WorkerReceipt,
   type WorkerSession,
@@ -8,13 +9,18 @@ import {
 } from "../contracts/index.js";
 import { createCheckpointFromDiff, diffManifests } from "../state/checkpoints.js";
 import { bindMemoriesToCheckpoint } from "../state/memory.js";
-import { getAutoRetryCount, isThreadEpochCurrent } from "../state/runtime-state.js";
+import {
+  bumpThreadEpoch,
+  getAutoRetryCount,
+  isThreadEpochCurrent,
+} from "../state/runtime-state.js";
 import { getTaskMeta, isMessageExcludedByRewind, updateTaskMeta } from "../state/task-meta.js";
 import {
   isBoundWorkspaceDir,
   scanWorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../state/workspace-fs.js";
+import { recordWorkerReceipt } from "./desk-actions.js";
 import {
   type DeskQueuedUpdateKind,
   type DeskRuntimeContext,
@@ -312,5 +318,79 @@ export function enqueueWorkerCompletionUpdate(
     ...(completedCheckpointId ? { checkpointId: completedCheckpointId } : {}),
     originalTask: task,
     timestamp: new Date().toISOString(),
+  });
+}
+
+export function formatLivenessAbortSummary(reason: string): string {
+  if (reason === "llm_turn_budget_exceeded") {
+    return "任务超过最大对话轮次上限，已安全中止，可收窄范围重试。";
+  }
+  if (reason === "tool_call_budget_exceeded") {
+    return "任务超过最大工具调用次数上限，已安全中止，可收窄范围重试。";
+  }
+  return `任务因活性保护（${reason}）自动中止，建议重新派发或直接接管。`;
+}
+
+export function finalizeWorkerFailure(
+  ctx: DeskRuntimeContext,
+  params: {
+    worker: WorkerSession;
+    topic: Topic;
+    runId: string;
+    epoch: number;
+    task: string;
+    isHumanTurn: boolean;
+    enqueuesWorkerCallback: boolean;
+    failReason: "timeout" | "internal_error";
+    summary: string;
+    blocker: string;
+    retryBudget: number;
+    blockedToolAttempts: DeskBlockedToolAttempt[];
+  },
+): void {
+  const { worker, topic, runId, epoch, task, isHumanTurn, enqueuesWorkerCallback } = params;
+  const workerId = worker.id;
+  const fenced = ctx.store.fencedTransaction(workerId, epoch, () => {
+    bumpThreadEpoch(ctx.db, workerId);
+    ctx.store.failDeskRun(workerId, runId, params.failReason);
+    const latest = ctx.store.getWorkerSession(workerId);
+    if (!latest || latest.workerState === "human_taken_over") return null;
+    ctx.store.resolveOpenAttentionForWorker(workerId, "READY_FOR_REVIEW", "dismissed");
+    return recordWorkerReceipt(
+      ctx.store,
+      workerId,
+      { status: "error", summary: params.summary, blocker: params.blocker },
+      { emitAttention: !isHumanTurn, extraPayload: { originalTask: task } },
+    );
+  });
+  if (!fenced.committed) return;
+  if (enqueuesWorkerCallback) {
+    ctx.enqueueDeskUpdate(`worker:${workerId}`, {
+      kind: "worker_error",
+      wakeSecretary: true,
+      topicId: topic.id,
+      topicTitle: topic.title,
+      workerSessionId: workerId,
+      workerName: worker.name,
+      summary: params.summary,
+      blocker: params.blocker,
+      retryBudget: params.retryBudget,
+      originalTask: task,
+      timestamp: new Date().toISOString(),
+    });
+  }
+  ctx.emitStreamEvent("desk.run_finished", {
+    threadId: workerId,
+    runId,
+    role: "worker",
+    topicId: topic.id,
+    status: "error",
+    blockedToolAttempts: params.blockedToolAttempts,
+  });
+  ctx.emitUpdate(isHumanTurn ? "worker_updated" : "attention_updated", {
+    topicId: topic.id,
+    threadId: workerId,
+    workerSessionId: workerId,
+    attentionItemId: fenced.value?.attentionItem?.id ?? null,
   });
 }

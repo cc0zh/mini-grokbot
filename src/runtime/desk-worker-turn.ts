@@ -266,7 +266,10 @@ export async function executeWorkerTurn({
     sessionId: `desk:worker:${input.worker.id}`,
     signal: input.signal,
     ...(input.setSteerHandler ? { setSteerHandler: input.setSteerHandler } : {}),
-    onActivity: (evt) => input.onProgress?.(evt.cause),
+    onActivity: (evt) => {
+      input.onActivity?.(evt);
+      input.onProgress?.(evt.cause);
+    },
     ...(input.onTextDelta ? { onTextDelta: input.onTextDelta } : {}),
     ...(input.onToolActivity ? { onToolActivity: input.onToolActivity } : {}),
   });
