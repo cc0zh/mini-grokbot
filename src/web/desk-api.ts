@@ -1,4 +1,5 @@
 import {
+  type CapabilityPackId,
   type CreateTopicBody,
   type DeskCreateMemoryBody,
   type DeskCreateScheduleBody,
@@ -38,6 +39,11 @@ import {
   taskMetaSchema,
   type UpdateTopicBody,
 } from "../contracts/index.js";
+
+export type DeskUpdateTopicPatch = UpdateTopicBody & {
+  autoDispatch?: boolean;
+  capabilityPackIds?: CapabilityPackId[];
+};
 
 export class RequestError extends Error {
   constructor(readonly status: number) {
@@ -115,7 +121,7 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async updateTopic(topicId: string, body: UpdateTopicBody) {
+    async updateTopic(topicId: string, body: DeskUpdateTopicPatch) {
       return ep.updateTopic.json[200].parse(
         await call(
           ep.updateTopic.method,
@@ -172,12 +178,6 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
           decision,
           ...(note?.trim() ? { note: note.trim() } : {}),
         }),
-      );
-    },
-
-    async handBackWorker(workerId: string) {
-      return deskWorkerActionResponseSchema.parse(
-        await postAction({ action: "hand_back_worker", workerId }),
       );
     },
 

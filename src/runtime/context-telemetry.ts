@@ -1,35 +1,33 @@
 import {
   type CapabilityPackId,
+  type CollectedSessionContextData,
   type ContextPeerSession,
   type ContextSegment,
   type ContextSegmentDetail,
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
+  escapePromptData,
+  estimateTextTokens,
   type MemoryItem,
+  type RawDispatcherContextData,
+  type RawSessionContextData,
+  type RawWorkerContextData,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   type ToolId,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import type {
-  CollectedSessionContextData,
-  RawDispatcherContextData,
-  RawSessionContextData,
-  RawWorkerContextData,
-} from "../orchestration/context-snapshot.js";
 import { SECRETARY_SYSTEM_PROMPT, trimThreadHistory } from "./desk-context.js";
 import {
   buildSituationXml,
-  buildWorkerSystemPromptText,
   formatHardRulesXml,
   formatHistoryMessageLine,
   formatMemoryIndexXml,
   formatRecentCheckpointsXml,
   isDeskUpdateMessage,
+  WORKER_SYSTEM_PROMPT,
 } from "./desk-prompt-parts.js";
 import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
-import { escapePromptData } from "./prompt-data.js";
-import { estimateTextTokens } from "./token-estimate.js";
 import { getToolSchemaMeta } from "./tools.js";
 
 const OUTPUT_RESERVE_TOKENS = 4_096;
@@ -183,7 +181,7 @@ function computeDispatcherMetrics(
     toolBreakdown.toolPayloads,
     baseEnvelope,
   );
-  const roleLabels = { user: "user", bot: "secretary" };
+  const roleLabels = { user: "user", assistant: "secretary" };
   const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
 
   let userMsgTokens = 0;
@@ -344,13 +342,7 @@ function computeWorkerMetrics(
   contextWindow: number,
   registry: TopicCapabilityRegistry,
 ) {
-  const systemPrompt = buildWorkerSystemPromptText({
-    topicTitle: data.topic.title,
-    topicId: data.topic.id,
-    workerName: data.worker.name,
-    stages: data.topic.stages,
-    isHumanTakeover: data.isHumanTakeover,
-  });
+  const systemPrompt = WORKER_SYSTEM_PROMPT;
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
 
@@ -372,7 +364,7 @@ function computeWorkerMetrics(
     toolBreakdown.toolPayloads,
     baseEnvelope,
   );
-  const roleLabels = { user: "user", bot: "worker" };
+  const roleLabels = { user: "user", assistant: "worker" };
   const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
 
   let userMsgTokens = 0;
@@ -458,7 +450,7 @@ function computeWorkerMetrics(
       details: [
         {
           id: "worker_prompt",
-          label: data.isHumanTakeover ? "旁路接管执行指令" : "后台 Worker 执行纪律",
+          label: data.isHumanTurn ? "直接对话执行指令" : "后台 Worker 执行纪律",
           tokens: systemPromptTokens,
         },
       ],

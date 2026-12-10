@@ -1,0 +1,621 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ReceiptSynthesisPolicy } from "../../../dist/governance/content-policies.js";
+import {
+  AttentionPolicy,
+  DispatchPolicy,
+  FailurePolicy,
+  LivenessPolicy,
+  SchedulePolicy,
+} from "../../../dist/governance/execution-policies.js";
+import { TurnKernel } from "../../../dist/governance/turn-kernel.js";
+import { isTurnLive } from "../../../dist/orchestration/desk-actions.js";
+import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
+import { LiveHandleRegistry } from "../../../dist/orchestration/live-handles.js";
+import { resolveRoleSpec } from "../../../dist/orchestration/role-specs.js";
+import { openDatabase } from "../../../dist/state/db.js";
+import { DeskStore } from "../../../dist/state/desk-store.js";
+import {
+  bumpThreadEpoch,
+  getThreadEpoch,
+  MailboxStore,
+} from "../../../dist/state/mailbox-store.js";
+import { listMemoryItems } from "../../../dist/state/memory.js";
+import { SessionStore } from "../../../dist/state/session-store.js";
+import { ensureTaskMeta, getTaskMeta } from "../../../dist/state/task-meta.js";
+import { runProperty } from "../pbt-harness.mjs";
+
+function verifyTurnKernelPureReducers() {
+  runProperty(
+    "turn-kernel-human-admission-preemption-steer-and-idempotency",
+    32,
+    (rng, idx) => ({
+      sessionKind: ["secretary", "standalone", "worker"][idx % 3],
+      epoch: 1 + Math.floor(rng() * 50),
+      hasActive: rng() > 0.25,
+      activeOwner: ["human", "system", "secretary", "schedule"][idx % 4],
+      hasLiveHandle: rng() > 0.35,
+      canSteerLive: rng() > 0.4,
+      replayCase: ["none", "same", "mismatch"][idx % 3],
+      text: `command-${idx}-${Math.floor(rng() * 1000)}`,
+    }),
+    (s) => {
+      const existingSubmissionText =
+        s.replayCase === "none" ? null : s.replayCase === "same" ? s.text : `other-${s.text}`;
+      const decision = TurnKernel.decideHumanAdmission(
+        {
+          threadExists: true,
+          threadId: `th-${s.epoch}`,
+          sessionKind: s.sessionKind,
+          topicId: s.sessionKind === "worker" ? "topic-1" : null,
+          currentEpoch: s.epoch,
+          activeRun: s.hasActive ? { runId: "run-active", ownerKind: s.activeOwner } : null,
+          hasLiveHandle: s.hasLiveHandle,
+          canSteerLive: s.hasLiveHandle && s.canSteerLive,
+          existingSubmissionText,
+        },
+        { submissionId: "sub-1", text: s.text },
+      );
+
+      if (s.replayCase === "same") {
+        assert.equal(decision.kind, "replay");
+      } else if (s.replayCase === "mismatch") {
+        assert.equal(decision.kind, "conflict");
+        assert.equal(decision.status, 409);
+      } else if (!s.hasActive) {
+        assert.equal(decision.kind, "admit_turn");
+        assert.equal(decision.preemptActiveRunId, null);
+        assert.equal(decision.nextEpoch, s.epoch + 1);
+      } else if (s.activeOwner === "human" || (s.sessionKind === "worker" && s.hasLiveHandle)) {
+        assert.equal(
+          decision.kind,
+          s.hasLiveHandle && s.canSteerLive ? "steered_live" : "queued_turn",
+        );
+      } else {
+        assert.equal(decision.kind, "admit_turn", "human focus must preempt background run");
+        assert.equal(decision.preemptActiveRunId, "run-active");
+        assert.equal(decision.nextEpoch, s.epoch + 1);
+      }
+    },
+  );
+
+  runProperty(
+    "turn-kernel-fingerprint-interrupt-coalescing-and-completion-effects",
+    24,
+    (rng, idx) => ({
+      kind: ["worker_done", "worker_waiting_user", "worker_error"][idx % 3],
+      topicId: `topic-${idx}`,
+      workerId: `worker-${idx}`,
+      summary: `Completed step #${idx} (${Math.floor(rng() * 500)})`,
+      wake1: rng() > 0.5,
+      wake2: rng() > 0.5,
+      isHuman: rng() > 0.5,
+    }),
+    (s) => {
+      const update = {
+        kind: s.kind,
+        wakeSecretary: s.wake1,
+        topicId: s.topicId,
+        topicTitle: "Topic",
+        workerSessionId: s.workerId,
+        workerName: "Worker",
+        summary: s.summary,
+        blocker: null,
+        timestamp: "2026-12-10T00:00:00.000Z",
+      };
+      const first = TurnKernel.decideNoticeCoalescing("secretary", null, update);
+      assert.equal(first.action, "upsert");
+      assert.equal(first.effects.length, s.wake1 ? 1 : 0);
+
+      const duplicate = TurnKernel.decideNoticeCoalescing(
+        "secretary",
+        { fingerprint: first.fingerprint, wake: first.wake },
+        { ...update, wakeSecretary: s.wake2 },
+      );
+      if (first.wake || !s.wake2) {
+        assert.equal(duplicate.action, "coalesce_noop", "identical fingerprint must coalesce");
+      } else {
+        assert.equal(duplicate.action, "upsert", "wake=false -> wake=true must escalate wake");
+        assert.equal(duplicate.wake, true);
+      }
+
+      const caps = DispatchPolicy.resolveCapabilities("worker");
+      const synthesized = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
+        topicTitle: "Topic",
+        status: "completed",
+        finalTurnText: s.summary,
+        lastAnyTurnText: s.summary,
+        errorMessage: null,
+        evidence: {
+          dispatchedWorkers: [],
+          changedFiles: ["notes/out.md"],
+          verificationNotes: ["node check.js: ok (exit 0)"],
+          decisionRequest: null,
+          escalationRequest: null,
+        },
+      });
+      assert.equal(synthesized.receipt.status, "done");
+      assert.deepEqual(synthesized.receipt.changedFiles, ["notes/out.md"]);
+
+      const reduced = TurnKernel.reduceTurnCompletion(
+        {
+          threadId: s.workerId,
+          sessionKind: "worker",
+          runId: "run-1",
+          currentEpoch: 5,
+          ownerKind: s.isHuman ? "human" : "secretary",
+          capabilities: caps,
+          topicId: s.topicId,
+          topicTitle: "Topic",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "task",
+          receipt: synthesized.receipt,
+          checkpointId: "cp-1",
+          needsMirrorSync: true,
+          escalated: false,
+          blockedToolAttempts: [],
+          childDispatches: [],
+          createdAttentionId: null,
+        },
+        "2026-12-10T00:00:00.000Z",
+      );
+      assert.equal(reduced.nextEpoch, 6);
+      assert.equal(reduced.nextWorkerState, "done");
+      assert.equal(reduced.parentNotice !== null, !s.isHuman);
+      assert(reduced.effects.some((e) => e.type === "emit_sse" && e.event === "desk.run_finished"));
+      assert(reduced.effects.some((e) => e.type === "roll_compaction" && e.epoch === 6));
+    },
+  );
+}
+
+function verifyFailureLivenessAttentionAndSchedulePolicies() {
+  runProperty(
+    "failure-and-liveness-policy-invariants",
+    24,
+    (rng, idx) => ({
+      kind: idx % 4,
+      suffix: Math.floor(rng() * 10_000),
+      role: idx % 2 === 0 ? "worker" : "secretary",
+      startMs: 1_000_000 + Math.floor(rng() * 50_000),
+      idleLimit: 5_000 + Math.floor(rng() * 10_000),
+      maxTurns: 2 + Math.floor(rng() * 4),
+    }),
+    (s) => {
+      const messages = [
+        `maximum context length exceeded (prompt has ${s.suffix} tokens)`,
+        `HTTP 429 rate limit exceeded #${s.suffix}`,
+        `Request was aborted by user #${s.suffix}`,
+        `HTTP 503 service unavailable #${s.suffix}`,
+      ];
+      const classified = FailurePolicy.classify(messages[s.kind]);
+      if (s.kind === 0) {
+        assert.equal(classified.failReason, "context_overflow");
+        assert.equal(classified.retryBudget, 0);
+        assert.equal(classified.shouldTriggerCompaction, true);
+      } else if (s.kind === 2) {
+        assert.equal(classified.failReason, "interrupted");
+        assert.equal(classified.retryBudget, 0);
+      } else {
+        assert.equal(classified.isRetryable, true);
+        assert.equal(classified.retryBudget, 1);
+      }
+
+      const state0 = LivenessPolicy.createState({
+        threadId: `th-${s.startMs}`,
+        sessionKind: s.role,
+        nowMs: s.startMs,
+        limits: {
+          idleWindowMs: { idle_model: s.idleLimit, idle_text: s.idleLimit, idle_tool: s.idleLimit },
+          maxLlmTurns: s.maxTurns,
+        },
+      });
+      assert.equal(
+        LivenessPolicy.reduce(state0, { type: "tick", nowMs: s.startMs + s.idleLimit - 1 })
+          .decision,
+        "continue",
+      );
+      const atDeadline = LivenessPolicy.reduce(state0, {
+        type: "tick",
+        nowMs: s.startMs + s.idleLimit,
+      });
+      assert.equal(atDeadline.decision.action, "abort");
+    },
+  );
+
+  runProperty(
+    "attention-dispatch-and-schedule-policies",
+    24,
+    (rng, idx) => ({
+      workerId: `w-${idx}-${Math.floor(rng() * 100)}`,
+      autoDispatch: rng() > 0.5,
+      humanActive: rng() > 0.5,
+      focusLeaseActive: rng() > 0.5,
+      sameDigest: rng() > 0.5,
+      nowMs: 1_750_000_000_000 + Math.floor(rng() * 100_000),
+    }),
+    (s) => {
+      const donePlan = AttentionPolicy.decideMutations({
+        kind: "worker_receipt",
+        receiptStatus: "done",
+        isHumanTurn: s.humanActive,
+        payload: { summary: s.workerId },
+      });
+      assert(donePlan.dismissTypes.includes("STALLED_OR_ERROR"));
+      assert.equal(donePlan.create?.type ?? null, s.humanActive ? null : "READY_FOR_REVIEW");
+
+      const activeHumans = s.humanActive ? new Set([s.workerId]) : new Set();
+      const decision = DispatchPolicy.evaluateApproval({
+        topic: { autoDispatch: s.autoDispatch },
+        targetWorker: { id: s.workerId },
+        topicWorkers: [{ id: s.workerId }],
+        requestedBy: "secretary",
+        activeHumanTurnWorkerIds: activeHumans,
+      });
+      assert.equal(
+        decision,
+        s.humanActive ? "deny" : s.autoDispatch ? "allow" : "require_approval",
+      );
+
+      const tick = SchedulePolicy.evaluateTick({
+        schedule: {
+          id: `sc-${s.workerId}`,
+          topicId: "t1",
+          workerSessionId: s.workerId,
+          kind: "recurring",
+          cronExpr: "every:15m",
+          status: "active",
+          lastDigestHash: s.sameDigest ? "h-same" : "h-old",
+        },
+        topic: { id: "t1", autoDispatch: s.autoDispatch },
+        topicWorkers: [{ id: s.workerId, workerState: "idle" }],
+        digestHash: "h-same",
+        nowMs: s.nowMs,
+        focusLeaseExpiresAtMs: s.focusLeaseActive ? s.nowMs + 60_000 : null,
+        activeHumanTurnWorkerIds: activeHumans,
+      });
+      if (s.focusLeaseActive) assert.equal(tick.action, "backoff");
+      else if (s.humanActive) assert.equal(tick.action, "skip");
+      else if (s.sameDigest) assert.equal(tick.action, "noop");
+      else assert.equal(tick.action, "fire");
+    },
+  );
+}
+
+function verifySqliteWalFencingAndMailboxStore() {
+  const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-kernel-"));
+  try {
+    const db = openDatabase(join(dir, "kernel.sqlite"));
+    const store = new SessionStore(db);
+    store.ensureSecretarySession();
+    const topic = store.createTopic({ title: "Kernel PBT Topic" });
+    const worker = store.createWorkerSession({ topicId: topic.id, name: "Worker-A" });
+    const handles = new LiveHandleRegistry();
+
+    runProperty(
+      "sqlite-fenced-epochs-reject-zombie-writes-and-mailbox-compare-delete",
+      16,
+      (rng, idx) => ({
+        ownerKind: ["human", "secretary", "schedule", "system"][idx % 4],
+        execOps: 1 + Math.floor(rng() * 3),
+        steerPayload: `steer-${idx}-${Math.floor(rng() * 999)}`,
+        registerSteer: rng() > 0.35,
+        mutateNoticeMidTurn: rng() > 0.5,
+      }),
+      (s) => {
+        const epochBefore = getThreadEpoch(db, worker.id);
+        const activeEpoch = bumpThreadEpoch(db, worker.id);
+        assert.equal(activeEpoch, epochBefore + 1);
+
+        const { runId } = store.startRun({
+          threadId: worker.id,
+          submissionId: `sub-${s.steerPayload}`,
+          userText: s.steerPayload,
+          ownerKind: s.ownerKind,
+        });
+        assert.equal(store.hasRunningWorkerOrExecOnTopic(topic.id), true);
+        assert.equal(store.getActiveRunInfo(worker.id)?.ownerKind, s.ownerKind);
+
+        for (let i = 0; i < s.execOps; i += 1) store.adjustRunActiveExecCount(worker.id, runId, 1);
+        assert.equal(store.getActiveRunInfo(worker.id)?.activeExecCount, s.execOps);
+        for (let i = 0; i < s.execOps; i += 1) store.adjustRunActiveExecCount(worker.id, runId, -1);
+        assert.equal(store.getActiveRunInfo(worker.id)?.activeExecCount, 0);
+
+        // Stale epoch commit must be rejected cleanly with zero mutation
+        const zombieCommit = store.fencedTransaction(worker.id, activeEpoch - 1, () => {
+          store.failRun(worker.id, runId, "internal_error");
+          return "mutated";
+        });
+        assert.equal(zombieCommit.committed, false);
+        assert.equal(store.getActiveRunId(worker.id), runId, "zombie epoch must not mutate run");
+
+        const controller = new AbortController();
+        const delivered = [];
+        handles.register({ threadId: worker.id, runId, epoch: activeEpoch, controller });
+        if (s.registerSteer) {
+          handles.setSteerHandler(worker.id, runId, (text) => {
+            delivered.push(text);
+            return true;
+          });
+        }
+        const steered = handles.trySteer(worker.id, s.steerPayload);
+        assert.equal(steered, s.registerSteer);
+        if (s.registerSteer) assert.deepEqual(delivered, [s.steerPayload]);
+
+        handles.release(worker.id, runId);
+        const validCommit = store.fencedTransaction(worker.id, activeEpoch, () =>
+          store.completeRun({ threadId: worker.id, runId, replyText: "done" }),
+        );
+        assert.equal(validCommit.committed, true);
+        assert.equal(validCommit.value.author, "assistant");
+        assert.equal(store.hasRunningWorkerOrExecOnTopic(topic.id), false);
+
+        // Mailbox Compare-And-Delete by (id, fingerprint) preserves concurrent fingerprint updates
+        const fp1 = `fp1-${s.steerPayload}`;
+        MailboxStore.upsertParentNotice(db, {
+          targetThreadId: "secretary",
+          dedupKey: `worker:${worker.id}`,
+          fingerprint: fp1,
+          wake: true,
+          update: {
+            kind: "worker_done",
+            wakeSecretary: true,
+            topicId: topic.id,
+            topicTitle: topic.title,
+            workerSessionId: worker.id,
+            workerName: worker.name,
+            summary: s.steerPayload,
+            blocker: null,
+            timestamp: "2026-12-10T00:00:00.000Z",
+          },
+        });
+        const row1 = MailboxStore.listParentNotices(db, "secretary")[0];
+        assert(row1);
+        if (s.mutateNoticeMidTurn) {
+          MailboxStore.upsertParentNotice(db, {
+            targetThreadId: "secretary",
+            dedupKey: `worker:${worker.id}`,
+            fingerprint: `fp2-${s.steerPayload}`,
+            wake: true,
+            update: { ...row1.update, summary: "newer concurrent result" },
+          });
+          MailboxStore.deleteParentNoticeIfFingerprint(db, row1.id, fp1);
+          assert.equal(
+            MailboxStore.listParentNotices(db, "secretary").length,
+            1,
+            "concurrent notice with newer fingerprint must survive Compare-And-Delete",
+          );
+          MailboxStore.clearParentNoticesForTarget(db, "secretary");
+        } else {
+          MailboxStore.deleteParentNoticeIfFingerprint(db, row1.id, fp1);
+          assert.equal(MailboxStore.listParentNotices(db, "secretary").length, 0);
+        }
+      },
+    );
+
+    db.close();
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {}
+  }
+}
+
+function verifyMidTurnCompleteMediationFencing() {
+  const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-mediation-"));
+  try {
+    const wsDir = join(dir, "ws");
+    mkdirSync(wsDir, { recursive: true });
+    const db = openDatabase(join(dir, "mediation.sqlite"));
+    const store = new DeskStore(db);
+    store.ensureSecretarySession();
+    const topic = store.createTopic({
+      title: "Mediation Topic",
+      workspacePath: wsDir,
+      stages: ["调研", "成稿"],
+      autoDispatch: true,
+    });
+    const worker = store.createWorkerSession({
+      topicId: topic.id,
+      name: "Worker-Mediated",
+      workerState: "running",
+    });
+    ensureTaskMeta(db, { taskId: worker.id, stage: "调研", originText: "initial" });
+
+    const emittedUpdates = [];
+    const liveHandles = new LiveHandleRegistry();
+    const events = new DeskEventBus();
+    const ctx = {
+      store,
+      driver: {
+        getPaidLlmCallCount: () => 0,
+        formatDeskUpdates: () => "",
+        formatDeskDispatch: () => "",
+        executeTurn: async () => {
+          throw new Error("unused_in_handler_pbt");
+        },
+      },
+      events,
+      env: {},
+      globalMemoryDir: null,
+      defaultWorkspacesDir: dir,
+      liveHandles,
+      createTopic: (input) => ({ ...store.createTopic(input), workers: [] }),
+      isClosed: () => false,
+      readWatchdogLimits: () => ({
+        idleWindowMs: { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 },
+        runTimeoutMs: 240_000,
+        chainTimeoutMs: 360_000,
+        stallThresholdMs: 120_000,
+      }),
+      touchTopicFocusLease: (_tid, nowMs = Date.now()) => nowMs + 60_000,
+      emitUpdate: (reason, refs) => emittedUpdates.push({ reason, refs }),
+      emitStreamEvent: () => {},
+      enqueueParentNotice: () => {},
+      drainMailbox: () => {},
+      runGuarded: (_label, fn) => {
+        fn().catch(() => {});
+      },
+      spawnDelegatedTurn: async () => {},
+    };
+
+    const secSpec = resolveRoleSpec("secretary");
+    const wrkSpec = resolveRoleSpec("worker");
+
+    runProperty(
+      "mid-turn-complete-mediation-rejects-all-stale-epoch-tool-mutations",
+      16,
+      (rng, idx) => ({
+        tag: `t-${idx}-${Math.floor(rng() * 10_000)}`,
+        bumpSteps: 1 + Math.floor(rng() * 3),
+      }),
+      (s) => {
+        // 1. Control-plane handlers must reject every mutation once secretary epoch advances
+        store.failAllRunningRuns("secretary", "interrupted");
+        const secEpoch = bumpThreadEpoch(db, "secretary");
+        const secRun = store.startRun({
+          threadId: "secretary",
+          submissionId: `sec-sub-${s.tag}`,
+          userText: `ctrl-${s.tag}`,
+          ownerKind: "human",
+        });
+        const secTurn = {
+          threadId: "secretary",
+          sessionKind: "secretary",
+          runId: secRun.runId,
+          epoch: secEpoch,
+          ownerKind: "human",
+          inputText: `ctrl-${s.tag}`,
+          inputMessageId: secRun.inputMessage.id,
+        };
+        const secPrepared = secSpec.prepareTurnInput(ctx, secTurn);
+        assert.equal(isTurnLive(ctx, "secretary", secEpoch), true);
+
+        for (let b = 0; b < s.bumpSteps; b += 1) bumpThreadEpoch(db, "secretary");
+        assert.equal(isTurnLive(ctx, "secretary", secEpoch), false);
+
+        const topicsBefore = store.listTopics().length;
+        const workersBefore = store.listWorkerSessions(topic.id).length;
+        const schedulesBefore = store.listSchedules(topic.id).length;
+        const memBefore = listMemoryItems(db, { scope: "all" }).length;
+        emittedUpdates.length = 0;
+
+        const hCtrl = secPrepared.toolSpec.handlers;
+        assert.deepEqual(hCtrl.createTopic({ title: `Zombie-${s.tag}` }), {
+          ok: false,
+          code: "stale_epoch",
+        });
+        assert.deepEqual(
+          hCtrl.dispatchWorker({ topicId: topic.id, task: `zombie-dispatch-${s.tag}` }),
+          { accepted: false, code: "stale_epoch" },
+        );
+        assert.deepEqual(
+          hCtrl.steerWorker?.({ workerSessionId: worker.id, instruction: "zombie-steer" }),
+          { ok: false, accepted: false, code: "stale_epoch" },
+        );
+        assert.deepEqual(hCtrl.stopWorker({ workerSessionId: worker.id }), {
+          accepted: false,
+          code: "stale_epoch",
+        });
+        assert.deepEqual(
+          hCtrl.manageSchedule({
+            action: "create",
+            topicId: topic.id,
+            kind: "recurring",
+            cronExpr: "every:15m",
+            taskPrompt: `zombie-sched-${s.tag}`,
+          }),
+          { ok: false, code: "stale_epoch" },
+        );
+        assert.deepEqual(
+          hCtrl.memoryUpsert?.({
+            scope: "topic",
+            topicId: topic.id,
+            summary: `zombie-mem-${s.tag}`,
+            detail: "must be rejected",
+          }),
+          { ok: false, code: "stale_epoch" },
+        );
+
+        assert.equal(store.listTopics().length, topicsBefore);
+        assert.equal(store.listWorkerSessions(topic.id).length, workersBefore);
+        assert.equal(store.listSchedules(topic.id).length, schedulesBefore);
+        assert.equal(listMemoryItems(db, { scope: "all" }).length, memBefore);
+        assert.equal(store.getWorkerSession(worker.id)?.workerState, "running");
+        assert.equal(emittedUpdates.length, 0);
+        store.failRun("secretary", secRun.runId, "interrupted");
+
+        // 2. Data-plane handlers must reject every mutation once worker epoch advances
+        store.failAllRunningRuns(worker.id, "interrupted");
+        store.updateWorkerState(worker.id, "running");
+        const wrkEpoch = bumpThreadEpoch(db, worker.id);
+        const wrkRun = store.startRun({
+          threadId: worker.id,
+          submissionId: `wrk-sub-${s.tag}`,
+          userText: `work-${s.tag}`,
+          ownerKind: "secretary",
+        });
+        const wrkTurn = {
+          threadId: worker.id,
+          sessionKind: "worker",
+          runId: wrkRun.runId,
+          epoch: wrkEpoch,
+          ownerKind: "secretary",
+          inputText: `work-${s.tag}`,
+          inputMessageId: wrkRun.inputMessage.id,
+        };
+        const wrkPrepared = wrkSpec.prepareTurnInput(ctx, wrkTurn);
+        assert.equal(isTurnLive(ctx, worker.id, wrkEpoch), true);
+
+        for (let b = 0; b < s.bumpSteps; b += 1) bumpThreadEpoch(db, worker.id);
+        assert.equal(isTurnLive(ctx, worker.id, wrkEpoch), false);
+
+        const openAttnBefore = store.listAttentionItems({ status: "open" }).length;
+        const stageBefore = getTaskMeta(db, worker.id)?.stage;
+        emittedUpdates.length = 0;
+
+        const hData = wrkPrepared.toolSpec.handlers;
+        assert.deepEqual(hData.updateTaskProgress?.({ stage: "成稿" }), {
+          ok: false,
+          code: "stale_epoch",
+        });
+        assert.deepEqual(
+          hData.memoryUpsert({
+            summary: `zombie-wmem-${s.tag}`,
+            detail: "must not commit",
+          }),
+          { ok: false, code: "stale_epoch" },
+        );
+        assert.deepEqual(hData.escalateToSecretary?.({ reason: `zombie-escalate-${s.tag}` }), {
+          accepted: false,
+          code: "stale_epoch",
+        });
+        hData.onExecStart?.();
+        assert.equal(store.getActiveRunInfo(worker.id)?.activeExecCount, 0);
+        assert.equal(getTaskMeta(db, worker.id)?.activeExecCount, 0);
+        hData.onExecEnd?.();
+
+        assert.equal(getTaskMeta(db, worker.id)?.stage, stageBefore);
+        assert.equal(listMemoryItems(db, { scope: "all" }).length, memBefore);
+        assert.equal(store.listAttentionItems({ status: "open" }).length, openAttnBefore);
+        assert.equal(emittedUpdates.length, 0);
+        store.failRun(worker.id, wrkRun.runId, "interrupted");
+      },
+    );
+
+    db.close();
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {}
+  }
+}
+
+export default async function verifyKernelLifecycleInvariants() {
+  verifyTurnKernelPureReducers();
+  verifyFailureLivenessAttentionAndSchedulePolicies();
+  verifySqliteWalFencingAndMailboxStore();
+  verifyMidTurnCompleteMediationFencing();
+}

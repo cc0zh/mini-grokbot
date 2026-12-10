@@ -1,31 +1,18 @@
-import type { DatabaseSync } from "node:sqlite";
-import type { Message, SessionHandoffResult } from "../contracts/index.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
-import { listActiveRulesForPrompt, listMemoryItems } from "../state/memory.js";
 import {
-  archiveStandaloneSessionRow,
-  createStandaloneSessionRow,
-  getStandaloneSessionRow,
-  getThreadHandoffContext,
-  listMessagesSinceHandoffBoundary,
-  setThreadHandoffBoundary,
-} from "../state/standalone-sessions.js";
+  type AttentionItem,
+  estimateMessageListTokens,
+  type Message,
+  type SessionHandoffResult,
+  type SessionKind,
+} from "../contracts/index.js";
+import { DispatchPolicy } from "../governance/execution-policies.js";
+import type { DeskStore } from "../state/desk-store.js";
+import { isMessageExcludedByRewind } from "../state/task-meta.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+
+export { estimateMessageListTokens };
 
 const DEFAULT_SESSION_ROLL_TOKENS = 32_000;
-
-export function estimateMessageListTokens(messages: readonly Message[]): number {
-  let total = 0;
-  for (const msg of messages) {
-    let nonAscii = 0;
-    let ascii = 0;
-    for (let i = 0; i < msg.text.length; i += 1) {
-      if (msg.text.charCodeAt(i) > 127) nonAscii += 1;
-      else ascii += 1;
-    }
-    total += 6 + Math.ceil(ascii / 4 + nonAscii * 1.6);
-  }
-  return total;
-}
 
 export function resolveSessionRollThreshold(env: NodeJS.ProcessEnv): number {
   const raw = env.SESSION_ROLL_TOKENS?.trim();
@@ -122,8 +109,8 @@ export function buildCompactHandoffSummary(
     .filter((m) => m.author === "user" && !m.text.trim().startsWith("<desk-updates"))
     .slice(-4)
     .map((m) => `- 用户诉求：${m.text.replace(/\s+/g, " ").trim().slice(0, 140)}`);
-  const recentBots = messages
-    .filter((m) => m.author === "bot")
+  const recentAssistants = messages
+    .filter((m) => m.author === "assistant")
     .slice(-3)
     .map((m) => `- 最新进展：${m.text.replace(/\s+/g, " ").trim().slice(0, 160)}`);
   const unresolvedLines = [
@@ -143,7 +130,7 @@ export function buildCompactHandoffSummary(
   const tailLines = [
     ...(prevMeta.narrative ? [`前序摘要：${prevMeta.narrative.slice(0, 220)}`] : []),
     ...recentUsers,
-    ...recentBots,
+    ...recentAssistants,
   ];
 
   const pinnedText = pinnedLines.join("\n");
@@ -162,111 +149,202 @@ export function buildCompactHandoffSummary(
   return out.join("\n");
 }
 
+function summarizeAttentionForHandoff(item: AttentionItem): string {
+  switch (item.type) {
+    case "APPROVAL_DISPATCH":
+      return item.payload.summary ?? item.payload.task ?? item.payload.prompt ?? item.type;
+    case "NEED_DECISION":
+      return item.payload.summary ?? item.payload.question ?? item.payload.reason ?? item.type;
+    case "READY_FOR_REVIEW":
+      return item.payload.summary ?? item.type;
+    case "STALLED_OR_ERROR":
+      return item.payload.summary ?? item.payload.blocker ?? item.type;
+  }
+}
+
+export interface CompactionEvaluation {
+  kind: SessionKind;
+  shouldRoll: boolean;
+  summary: string;
+  keepFromMessageId: string | null;
+  estimatedTokens: number;
+}
+
 /**
- * Checks whether a parent session (`secretary` or `standalone`) has crossed the token
- * budget and executes a zero-clutter rolling handoff when triggered or forced.
+ * Role-colorblind evaluation of whether a session has crossed its token budget,
+ * producing a rule-preserving handoff summary driven exclusively by `RoleCapabilities`.
  */
-export function rollSessionIfNeeded(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+export function evaluateSessionCompaction(
+  store: DeskStore,
   threadId: string,
   options: { thresholdTokens: number; force?: boolean; reason?: string },
-): SessionHandoffResult | null {
-  return store.transaction(() => {
-    const kind = store.getThreadKind(threadId);
-    if (!kind || kind === "worker") return null;
+): CompactionEvaluation | null {
+  const kind = store.getThreadKind(threadId);
+  if (!kind) return null;
+  const caps = DispatchPolicy.resolveCapabilities(kind);
 
-    const activeMessages = listMessagesSinceHandoffBoundary(db, threadId);
-    const estimatedTokens = estimateMessageListTokens(activeMessages);
-    const prev = getThreadHandoffContext(db, threadId);
+  const rawActive = store.sessions.listMessagesSinceHandoffBoundary(threadId);
+  const taskMeta = caps.recordStructuredReceipt ? store.tasks.get(threadId) : null;
+  const activeMessages = taskMeta
+    ? rawActive.filter((m) => !isMessageExcludedByRewind(m.id, taskMeta.rewoundMessageGroups))
+    : rawActive;
+  const estimatedTokens = estimateMessageListTokens(activeMessages);
+  const prev = store.sessions.getHandoffContext(threadId);
 
-    if (!options.force && estimatedTokens < options.thresholdTokens) {
-      return {
-        rolled: false,
-        previousSessionId: threadId,
-        activeSessionId: threadId,
-        handoffSummary: prev.handoffSummary,
-        estimatedTokens,
-      };
-    }
+  if (!options.force && estimatedTokens < options.thresholdTokens) {
+    return {
+      kind,
+      shouldRoll: false,
+      summary: prev.handoffSummary ?? "",
+      keepFromMessageId: prev.boundaryMsgId,
+      estimatedTokens,
+    };
+  }
 
-    const scopedTopicId =
-      kind === "standalone" ? (getStandaloneSessionRow(db, threadId)?.topicId ?? null) : null;
-    const openAttentions = store
-      .listAttentionItems({ status: "open", ...(scopedTopicId ? { topicId: scopedTopicId } : {}) })
-      .map((item) => {
-        const summary =
-          typeof item.payload.summary === "string"
-            ? item.payload.summary
-            : typeof item.payload.question === "string"
-              ? item.payload.question
-              : item.type;
-        return `${item.type}: ${summary.replace(/\s+/g, " ").trim().slice(0, 90)}`;
-      });
-    const activeWorkers = store
-      .listWorkerSessions(scopedTopicId ?? undefined)
-      .filter(
-        (w) =>
-          w.workerState === "running" ||
-          w.workerState === "waiting_user" ||
-          w.workerState === "stalled",
-      )
-      .map(
-        (w) =>
-          `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
-      );
-    const rules = listActiveRulesForPrompt(db, scopedTopicId);
-    const activeTopicIds = new Set(
-      store
-        .listTopics()
-        .filter((topic) => !topic.archivedAt)
-        .map((topic) => topic.id),
+  const scopedTopicId = store.getThreadTopicId(threadId);
+  const openAttentions = store
+    .listAttentionItems({ status: "open", ...(scopedTopicId ? { topicId: scopedTopicId } : {}) })
+    .map((item) => {
+      const summary = summarizeAttentionForHandoff(item);
+      return `${item.type}: ${summary.replace(/\s+/g, " ").trim().slice(0, 90)}`;
+    });
+  const activeWorkers = store
+    .listWorkerSessions(scopedTopicId ?? undefined)
+    .filter(
+      (w) =>
+        w.workerState === "running" ||
+        w.workerState === "waiting_user" ||
+        w.workerState === "stalled",
+    )
+    .map(
+      (w) =>
+        `${w.name}(${w.workerState})${w.lastReceipt?.summary ? `: ${w.lastReceipt.summary.slice(0, 60)}` : ""}`,
     );
-    const topicRules = scopedTopicId
-      ? rules.topicRules
-      : listMemoryItems(db, {
+  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
+  const activeTopicIds = new Set(
+    store
+      .listTopics()
+      .filter((topic) => !topic.archivedAt)
+      .map((topic) => topic.id),
+  );
+  const topicRules = scopedTopicId
+    ? rules.topicRules
+    : store.memory
+        .list({
           scope: "topic",
           kind: "rule",
           status: "active",
           limit: 12,
-        }).filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
-    const hardRules = [...rules.globalRules, ...topicRules]
-      .map((item) => item.summary.replace(/\s+/g, " ").trim())
-      .filter(Boolean);
-    const handoffSummary = buildCompactHandoffSummary(
-      activeMessages,
-      prev.handoffSummary,
-      options.reason,
-      { openAttentions, activeWorkers, hardRules },
-    );
-    const latestMsgId = activeMessages.at(-1)?.id ?? prev.boundaryMsgId;
+        })
+        .filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
+  const hardRules = [...rules.globalRules, ...topicRules]
+    .map((item) => item.summary.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const summary = buildCompactHandoffSummary(activeMessages, prev.handoffSummary, options.reason, {
+    openAttentions,
+    activeWorkers,
+    hardRules,
+  });
+  return {
+    kind,
+    shouldRoll: true,
+    summary,
+    keepFromMessageId: activeMessages.at(-1)?.id ?? prev.boundaryMsgId,
+    estimatedTokens,
+  };
+}
 
-    if (kind === "secretary") {
-      setThreadHandoffBoundary(db, threadId, handoffSummary, latestMsgId);
+/**
+ * Executes a zero-clutter rolling handoff according to `RoleCapabilities.compactionStrategy`
+ * (`in_place` vs `fork_child`) with zero role-literal branching.
+ */
+export function rollSessionIfNeeded(
+  store: DeskStore,
+  threadId: string,
+  options: { thresholdTokens: number; force?: boolean; reason?: string },
+): SessionHandoffResult | null {
+  return store.transaction(() => {
+    const evaluated = evaluateSessionCompaction(store, threadId, options);
+    if (!evaluated) return null;
+
+    if (!evaluated.shouldRoll) {
+      return {
+        rolled: false,
+        previousSessionId: threadId,
+        activeSessionId: threadId,
+        handoffSummary: evaluated.summary || null,
+        estimatedTokens: evaluated.estimatedTokens,
+      };
+    }
+
+    if (DispatchPolicy.resolveCapabilities(evaluated.kind).compactionStrategy === "in_place") {
+      store.sessions.setHandoffBoundary(threadId, evaluated.summary, evaluated.keepFromMessageId);
       return {
         rolled: true,
         previousSessionId: threadId,
         activeSessionId: threadId,
-        handoffSummary,
-        estimatedTokens,
+        handoffSummary: evaluated.summary,
+        estimatedTokens: evaluated.estimatedTokens,
       };
     }
 
-    const oldSession = getStandaloneSessionRow(db, threadId);
+    const oldSession = store.sessions.getStandalone(threadId);
     if (!oldSession) return null;
-    archiveStandaloneSessionRow(db, threadId);
-    const nextSession = createStandaloneSessionRow(db, {
+    store.sessions.archiveStandalone(threadId);
+    const nextSession = store.sessions.createStandalone({
       name: oldSession.name,
       topicId: oldSession.topicId,
       parentThreadId: oldSession.id,
-      handoffSummary,
+      handoffSummary: evaluated.summary,
     });
     return {
       rolled: true,
       previousSessionId: oldSession.id,
       activeSessionId: nextSession.id,
-      handoffSummary,
-      estimatedTokens,
+      handoffSummary: evaluated.summary,
+      estimatedTokens: evaluated.estimatedTokens,
     };
   });
+}
+
+export function applySessionCompactionRoll(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  expectedEpoch?: number,
+  forceOverflow?: boolean,
+): void {
+  const rolled = ctx.store.transaction(() => {
+    if (
+      expectedEpoch !== undefined &&
+      !ctx.store.mailbox.isThreadEpochCurrent(threadId, expectedEpoch)
+    ) {
+      return null;
+    }
+    const decision = evaluateSessionCompaction(ctx.store, threadId, {
+      thresholdTokens: resolveSessionRollThreshold(ctx.env),
+      ...(forceOverflow ? { force: true, reason: "上下文达到窗口上限自动滚动" } : {}),
+    });
+    if (!decision?.shouldRoll) return null;
+    const caps = DispatchPolicy.resolveCapabilities(decision.kind);
+    if (caps.compactionStrategy === "in_place") {
+      ctx.store.sessions.setHandoffBoundary(threadId, decision.summary, decision.keepFromMessageId);
+      return { activeSessionId: threadId, isDataPlane: caps.recordStructuredReceipt };
+    }
+    const oldSession = ctx.store.sessions.getStandalone(threadId);
+    if (!oldSession) return null;
+    ctx.store.sessions.archiveStandalone(threadId);
+    const nextSession = ctx.store.sessions.createStandalone({
+      name: oldSession.name,
+      topicId: oldSession.topicId,
+      parentThreadId: oldSession.id,
+      handoffSummary: decision.summary,
+    });
+    return { activeSessionId: nextSession.id, isDataPlane: caps.recordStructuredReceipt };
+  });
+  if (rolled) {
+    ctx.emitUpdate("session_handoff", {
+      threadId: rolled.activeSessionId,
+      ...(rolled.isDataPlane ? { workerSessionId: threadId } : {}),
+    });
+  }
 }

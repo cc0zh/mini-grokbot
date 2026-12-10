@@ -1,44 +1,50 @@
-import type {
-  DeskCreateMemoryBody,
-  DeskDeleteMemoryResponse,
-  DeskListMemoryResponse,
-  DeskOpenMemoryMirrorBody,
-  DeskUpdateMemoryBody,
-  MemoryItem,
-  MemoryKind,
-  MemoryScope,
-  MemoryStatus,
+import {
+  type DeskCreateMemoryBody,
+  type DeskDeleteMemoryResponse,
+  type DeskListMemoryResponse,
+  type DeskOpenMemoryMirrorBody,
+  type DeskUpdateMemoryBody,
+  type EpochFenceToken,
+  type MemoryItem,
+  type MemoryKind,
+  type MemoryScope,
+  type MemoryStatus,
+  mintEpochFenceToken,
 } from "../contracts/index.js";
-import {
-  createOwnerMemoryItem,
-  deleteOwnerMemoryItem,
-  getMemoryItemById,
-  listMemoryItems,
-  readMemoryItemForActor,
-  searchMemoryItems,
-  updateOwnerMemoryItem,
-  upsertAgentMemoryItem,
-} from "../state/memory.js";
-import {
-  resolveMemoryMirrorPath,
-  syncGlobalMemoryMirrors,
-  syncTopicMemoryMirrors,
-} from "../state/memory-mirror.js";
+import { resolveMemoryMirrorPath } from "../state/memory-mirror.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+
+const activeMirrorSyncs = new Set<string>();
+const pendingMirrorResyncs = new Set<string>();
 
 export function syncMirrorsForScope(
   ctx: DeskRuntimeContext,
   scope: MemoryScope,
   topicId: string | null | undefined,
 ): void {
-  if (scope === "global") {
-    syncGlobalMemoryMirrors(ctx.db, ctx.globalMemoryDir);
+  const key = scope === "global" ? "global" : topicId ? `topic:${topicId}` : "";
+  if (!key) return;
+  if (activeMirrorSyncs.has(key)) {
+    pendingMirrorResyncs.add(key);
     return;
   }
-  if (!topicId) return;
-  const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
-  if (!topic) return;
-  syncTopicMemoryMirrors(ctx.db, topic.id, topic.title, topic.workspacePath);
+  activeMirrorSyncs.add(key);
+  try {
+    do {
+      pendingMirrorResyncs.delete(key);
+      if (scope === "global") {
+        ctx.store.memory.syncGlobalMirrors(ctx.globalMemoryDir);
+      } else if (topicId) {
+        const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
+        if (topic) {
+          ctx.store.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+        }
+      }
+    } while (pendingMirrorResyncs.has(key));
+  } finally {
+    activeMirrorSyncs.delete(key);
+    pendingMirrorResyncs.delete(key);
+  }
 }
 
 export function syncAllMirrorsForTopicOp(ctx: DeskRuntimeContext, topicId: string): void {
@@ -57,21 +63,21 @@ export function searchAgentMemoryOp(
     limit?: number;
   },
 ) {
-  return ctx.store.transaction(() => searchMemoryItems(ctx.db, input), "BEGIN");
+  return ctx.store.transaction(() => ctx.store.memory.search(input), "BEGIN");
 }
 
 export function readAgentMemoryOp(
   ctx: DeskRuntimeContext,
   input: { id: string; actorTopicId?: string },
 ) {
-  return ctx.store.transaction(() => readMemoryItemForActor(ctx.db, input), "BEGIN");
+  return ctx.store.transaction(() => ctx.store.memory.readForActor(input), "BEGIN");
 }
 
 export function resolveMemoryTargetTopicId(
   ctx: DeskRuntimeContext,
   memoryId: string,
 ): string | undefined {
-  const item = ctx.store.transaction(() => getMemoryItemById(ctx.db, memoryId), "BEGIN");
+  const item = ctx.store.transaction(() => ctx.store.memory.getById(memoryId), "BEGIN");
   if (item?.scope !== "topic") return undefined;
   return item.topicId ?? undefined;
 }
@@ -87,9 +93,23 @@ export function upsertAgentMemoryOp(
     actorTopicId?: string;
     originMessageId?: string | null;
     supersedesId?: string;
+    fence?: EpochFenceToken | { readonly threadId: string; readonly expectedEpoch: number };
   },
 ) {
-  const res = ctx.store.transaction(() => upsertAgentMemoryItem(ctx.db, input));
+  const { fence, ...writeInput } = input;
+  let res:
+    | ReturnType<DeskRuntimeContext["store"]["memory"]["upsertAgent"]>
+    | { readonly ok: false; readonly code: "stale_epoch" };
+  if (fence) {
+    const token =
+      "threadId" in fence ? mintEpochFenceToken(fence.threadId, fence.expectedEpoch) : fence;
+    const fenced = ctx.store.fencedTransaction(token, () =>
+      ctx.store.memory.upsertAgent(writeInput),
+    );
+    res = fenced.committed ? fenced.value : { ok: false, code: "stale_epoch" };
+  } else {
+    res = ctx.store.transaction(() => ctx.store.memory.upsertAgent(writeInput));
+  }
   if (!res.ok) return res;
   syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
   ctx.emitUpdate("memory_updated", {
@@ -109,7 +129,7 @@ export function listMemoryOp(
     limit?: number;
   },
 ): DeskListMemoryResponse {
-  const items = ctx.store.transaction(() => listMemoryItems(ctx.db, filter), "BEGIN");
+  const items = ctx.store.transaction(() => ctx.store.memory.list(filter), "BEGIN");
   return { items };
 }
 
@@ -118,7 +138,7 @@ export function createMemoryOp(
   body: DeskCreateMemoryBody,
 ): { status: 201; data: MemoryItem } | { status: 404; code: "topic_not_found" } {
   const res = ctx.store.transaction(() =>
-    createOwnerMemoryItem(ctx.db, {
+    ctx.store.memory.createOwner({
       scope: body.scope,
       topicId: body.topicId ?? null,
       kind: body.kind,
@@ -140,7 +160,7 @@ export function updateMemoryOp(
   patch: DeskUpdateMemoryBody,
 ): { status: 200; data: MemoryItem } | { status: 404; code: "memory_not_found" } {
   const updated = ctx.store.transaction(() =>
-    updateOwnerMemoryItem(ctx.db, memoryId, {
+    ctx.store.memory.updateOwner(memoryId, {
       ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
       ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
       ...(patch.pinAsRule !== undefined ? { pinAsRule: patch.pinAsRule } : {}),
@@ -157,7 +177,7 @@ export function deleteMemoryOp(
   ctx: DeskRuntimeContext,
   memoryId: string,
 ): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
-  const res = ctx.store.transaction(() => deleteOwnerMemoryItem(ctx.db, memoryId));
+  const res = ctx.store.transaction(() => ctx.store.memory.deleteOwner(memoryId));
   if (!res.ok) return { status: 404, code: res.code };
   syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
   ctx.emitUpdate("memory_updated", { topicId: res.item.topicId });
@@ -185,9 +205,9 @@ export function openMemoryMirrorOp(
       : null;
     if (!topic) return { status: 404, code: "topic_not_found" };
     workspacePath = topic.workspacePath;
-    syncTopicMemoryMirrors(ctx.db, topic.id, topic.title, topic.workspacePath);
+    ctx.store.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
   } else {
-    syncGlobalMemoryMirrors(ctx.db, ctx.globalMemoryDir);
+    ctx.store.memory.syncGlobalMirrors(ctx.globalMemoryDir);
   }
   const resolved = resolveMemoryMirrorPath({
     scope: body.scope,
@@ -197,4 +217,36 @@ export function openMemoryMirrorOp(
   });
   if (!resolved.ok) return { status: 404, code: resolved.code };
   return { status: 200, absPath: resolved.absPath };
+}
+
+export function recallMemoryForPrompt(
+  ctx: Pick<DeskRuntimeContext, "store">,
+  topicId?: string | null,
+) {
+  const scopedTopicId = topicId ?? null;
+  const rules = ctx.store.memory.listActiveRulesForPrompt(scopedTopicId);
+  if (scopedTopicId) {
+    return {
+      hardRules: { global: rules.globalRules, topic: rules.topicRules },
+      memoryIndex: ctx.store.memory.listActiveExperienceIndexForPrompt(scopedTopicId, 12),
+    };
+  }
+  const activeTopicIds = new Set(
+    ctx.store
+      .listTopics()
+      .filter((topic) => !topic.archivedAt)
+      .map((topic) => topic.id),
+  );
+  const topicRules = ctx.store.memory
+    .list({
+      scope: "topic",
+      kind: "rule",
+      status: "active",
+      limit: 20,
+    })
+    .filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
+  return {
+    hardRules: { global: rules.globalRules, topic: topicRules },
+    memoryIndex: [],
+  };
 }

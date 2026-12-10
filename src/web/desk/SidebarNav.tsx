@@ -31,6 +31,89 @@ const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string }> = [
   { mode: "system", label: "系统" },
 ];
 
+function SidebarHeaderSearch({
+  compact,
+  sidebarShortcut,
+  searchShortcut,
+  onToggleCompact,
+  onOpenCommandPalette,
+}: {
+  compact: boolean;
+  sidebarShortcut: string;
+  searchShortcut: string;
+  onToggleCompact: () => void;
+  onOpenCommandPalette: () => void;
+}) {
+  return (
+    <>
+      <div className="flex h-10 shrink-0 items-center justify-between px-3">
+        {compact ? (
+          <button
+            type="button"
+            data-testid="sidebar-expand-btn"
+            aria-label="展开侧边栏"
+            title={`展开侧边栏 (${sidebarShortcut})`}
+            onClick={onToggleCompact}
+            className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <PanelLeftOpen size={15} strokeWidth={1.8} />
+          </button>
+        ) : (
+          <>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="grid size-6 shrink-0 place-items-center rounded-[7px] bg-primary text-primary-foreground shadow-sm">
+                <Command size={13} strokeWidth={2.2} />
+              </span>
+              <span className="truncate text-body-sm font-semibold tracking-[-0.015em]">
+                AI 指挥台
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="sidebar-collapse-btn"
+              aria-label="收起侧边栏"
+              title={`收起侧边栏 (${sidebarShortcut})`}
+              onClick={onToggleCompact}
+              className="apple-press apple-hit-slop grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <PanelLeftClose size={14} strokeWidth={1.8} />
+            </button>
+          </>
+        )}
+      </div>
+      <div className="px-2.5 pb-2">
+        {compact ? (
+          <button
+            type="button"
+            data-testid="open-command-palette-btn"
+            aria-label="打开命令面板"
+            title={`搜索或命令 (${searchShortcut})`}
+            onClick={onOpenCommandPalette}
+            className="apple-press mx-auto grid size-9 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <Search size={15} strokeWidth={1.8} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-testid="open-command-palette-btn"
+            onClick={onOpenCommandPalette}
+            className="apple-press flex w-full items-center justify-between gap-2 rounded-lg bg-secondary/85 px-2.5 py-1.5 text-caption text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <Search size={13} strokeWidth={1.9} className="shrink-0 opacity-75" />
+              <span className="truncate">搜索</span>
+            </span>
+            <kbd className="tabular-nums shrink-0 font-mono text-[10px] text-faint-foreground">
+              {searchShortcut}
+            </kbd>
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
 export function SidebarNav({
   topics,
   standaloneSessions,
@@ -93,74 +176,13 @@ export function SidebarNav({
       aria-label="指挥台导航"
       className={`apple-vibrancy-sidebar apple-spring-width flex shrink-0 flex-col text-sidebar-foreground select-none ${widthClass}`}
     >
-      {/* Top Toolbar (40px aligned with pane titlebars) */}
-      <div className="flex h-10 shrink-0 items-center justify-between px-3">
-        {!compact ? (
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="grid size-6 shrink-0 place-items-center rounded-[7px] bg-primary text-primary-foreground shadow-sm">
-              <Command size={13} strokeWidth={2.2} />
-            </span>
-            <span className="truncate text-body-sm font-semibold tracking-[-0.015em]">
-              AI 指挥台
-            </span>
-          </div>
-        ) : (
-          <button
-            type="button"
-            data-testid="sidebar-expand-btn"
-            aria-label="展开侧边栏"
-            title={`展开侧边栏 (${sidebarShortcut})`}
-            onClick={onToggleCompact}
-            className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          >
-            <PanelLeftOpen size={15} strokeWidth={1.8} />
-          </button>
-        )}
-
-        {!compact ? (
-          <button
-            type="button"
-            data-testid="sidebar-collapse-btn"
-            aria-label="收起侧边栏"
-            title={`收起侧边栏 (${sidebarShortcut})`}
-            onClick={onToggleCompact}
-            className="apple-press apple-hit-slop grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          >
-            <PanelLeftClose size={14} strokeWidth={1.8} />
-          </button>
-        ) : null}
-      </div>
-
-      {/* Spotlight Search Trigger */}
-      <div className="px-2.5 pb-2">
-        {compact ? (
-          <button
-            type="button"
-            data-testid="open-command-palette-btn"
-            aria-label="打开命令面板"
-            title={`搜索或命令 (${searchShortcut})`}
-            onClick={onOpenCommandPalette}
-            className="apple-press mx-auto grid size-9 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          >
-            <Search size={15} strokeWidth={1.8} />
-          </button>
-        ) : (
-          <button
-            type="button"
-            data-testid="open-command-palette-btn"
-            onClick={onOpenCommandPalette}
-            className="apple-press flex w-full items-center justify-between gap-2 rounded-lg bg-secondary/85 px-2.5 py-1.5 text-caption text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          >
-            <span className="flex items-center gap-1.5 truncate">
-              <Search size={13} strokeWidth={1.9} className="shrink-0 opacity-75" />
-              <span className="truncate">搜索</span>
-            </span>
-            <kbd className="tabular-nums shrink-0 font-mono text-[10px] text-faint-foreground">
-              {searchShortcut}
-            </kbd>
-          </button>
-        )}
-      </div>
+      <SidebarHeaderSearch
+        compact={compact}
+        sidebarShortcut={sidebarShortcut}
+        searchShortcut={searchShortcut}
+        onToggleCompact={onToggleCompact}
+        onOpenCommandPalette={onOpenCommandPalette}
+      />
 
       {/* Global Secretary Item */}
       <div className="px-2.5">
@@ -404,142 +426,180 @@ export function SidebarNav({
         })}
 
         {!compact && archivedTopics.length > 0 ? (
-          <div className="pt-2">
-            <button
-              type="button"
-              data-testid="toggle-archived-topics-btn"
-              onClick={() => setShowArchived((prev) => !prev)}
-              className="apple-press flex w-full items-center justify-between rounded-lg px-2 py-1 text-caption text-faint-foreground hover:bg-sidebar-accent/70 hover:text-foreground"
-            >
-              <span className="inline-flex items-center gap-1">
-                {showArchived ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                <span>已归档 ({archivedTopics.length})</span>
-              </span>
-            </button>
-            {showArchived ? (
-              <div className="mt-1 space-y-1 pl-2">
-                {archivedTopics.map((topic) => (
-                  <div
-                    key={topic.id}
-                    data-testid={`archived-topic-item-${topic.id}`}
-                    className="flex items-center gap-1 rounded-lg px-2 py-1 text-caption text-muted-foreground hover:bg-sidebar-accent/60"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onOpenTopicSettings(topic.id)}
-                      className="min-w-0 flex-1 truncate text-start hover:text-foreground"
-                      dir="auto"
-                    >
-                      {topic.title}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`unarchive-topic-${topic.id}`}
-                      aria-label={`恢复主题 ${topic.title}`}
-                      title="取消归档"
-                      onClick={() => onUnarchiveTopic(topic.id)}
-                      className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
-                    >
-                      <ArchiveRestore size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
+          <SidebarArchivedSection
+            archivedTopics={archivedTopics}
+            showArchived={showArchived}
+            onToggleShow={() => setShowArchived((prev) => !prev)}
+            onOpenTopicSettings={onOpenTopicSettings}
+            onUnarchiveTopic={onUnarchiveTopic}
+          />
         ) : null}
       </nav>
 
-      {/* Footer: Runtime Model Badge + Motion Shared-Layout Spring Segmented Theme Control */}
-      <div className="shrink-0 border-t border-sidebar-border p-2.5">
-        {runtime ? (
-          compact ? (
-            <div
-              data-testid="runtime-model-badge"
-              title={`运行模式：live · 模型：${runtime.modelId ?? "未配置"}`}
-              className="mx-auto mb-2 grid size-7 place-items-center rounded-md bg-secondary/75 text-[10px] font-semibold text-muted-foreground"
-            >
-              L
-            </div>
-          ) : (
-            <div
-              data-testid="runtime-model-badge"
-              title={`只读运行态 · 模式：live · 模型：${runtime.modelId ?? "未配置"}`}
-              className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-secondary/75 px-2.5 py-1 text-[11px] text-muted-foreground"
-            >
-              <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
-                <Cpu size={11} className="opacity-80" />
-                <span>LIVE</span>
-              </span>
-              <span className="min-w-0 truncate font-mono text-[10px] text-faint-foreground">
-                {runtime.modelId ?? "未配置"}
-              </span>
-            </div>
-          )
-        ) : null}
-        {compact ? (
-          <button
-            type="button"
-            data-testid="theme-cycle-btn"
-            aria-label="切换主题外观"
-            title={`外观：${THEME_OPTIONS.find((o) => o.mode === themeMode)?.label ?? "系统"}`}
-            onClick={() => {
-              const order: ThemeMode[] = ["light", "dark", "system"];
-              const next = order[(order.indexOf(themeMode) + 1) % order.length] ?? "system";
-              onChangeThemeMode(next);
-            }}
-            className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          >
-            {themeMode === "light" ? (
-              <Sun size={14} />
-            ) : themeMode === "dark" ? (
-              <Moon size={14} />
-            ) : (
-              <Monitor size={14} />
-            )}
-          </button>
-        ) : (
-          <fieldset
-            aria-label="主题外观"
-            data-testid="theme-segmented-control"
-            className="grid grid-cols-3 gap-0.5 rounded-[10px] bg-secondary/95 p-0.5"
-          >
-            {THEME_OPTIONS.map((opt) => {
-              const active = themeMode === opt.mode;
-              return (
-                <button
-                  key={opt.mode}
-                  type="button"
-                  aria-pressed={active}
-                  data-testid={`theme-option-${opt.mode}`}
-                  onClick={() => onChangeThemeMode(opt.mode)}
-                  className={`relative inline-flex items-center justify-center gap-1 rounded-[7.5px] py-1 text-[11px] font-medium transition-colors ${
-                    active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {active ? (
-                    <motion.span
-                      layoutId="theme-segmented-thumb"
-                      transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.7 }}
-                      className="surface-control absolute inset-0 rounded-[7.5px]"
-                    />
-                  ) : null}
-                  <span className="relative z-10 inline-flex items-center gap-1">
-                    {opt.mode === "light" ? (
-                      <Sun size={11} />
-                    ) : opt.mode === "dark" ? (
-                      <Moon size={11} />
-                    ) : (
-                      <Monitor size={11} />
-                    )}
-                    <span>{opt.label}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </fieldset>
-        )}
-      </div>
+      <SidebarFooter
+        runtime={runtime}
+        compact={compact}
+        themeMode={themeMode}
+        onChangeThemeMode={onChangeThemeMode}
+      />
     </aside>
+  );
+}
+
+function SidebarArchivedSection({
+  archivedTopics,
+  showArchived,
+  onToggleShow,
+  onOpenTopicSettings,
+  onUnarchiveTopic,
+}: {
+  archivedTopics: DeskTopicView[];
+  showArchived: boolean;
+  onToggleShow: () => void;
+  onOpenTopicSettings: (topicId: string) => void;
+  onUnarchiveTopic: (topicId: string) => void;
+}) {
+  return (
+    <div className="pt-2">
+      <button
+        type="button"
+        data-testid="toggle-archived-topics-btn"
+        onClick={onToggleShow}
+        className="apple-press flex w-full items-center justify-between rounded-lg px-2 py-1 text-caption text-faint-foreground hover:bg-sidebar-accent/70 hover:text-foreground"
+      >
+        <span className="inline-flex items-center gap-1">
+          {showArchived ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span>已归档 ({archivedTopics.length})</span>
+        </span>
+      </button>
+      {showArchived ? (
+        <div className="mt-1 space-y-1 pl-2">
+          {archivedTopics.map((topic) => (
+            <div
+              key={topic.id}
+              data-testid={`archived-topic-item-${topic.id}`}
+              className="flex items-center gap-1 rounded-lg px-2 py-1 text-caption text-muted-foreground hover:bg-sidebar-accent/60"
+            >
+              <button
+                type="button"
+                onClick={() => onOpenTopicSettings(topic.id)}
+                className="min-w-0 flex-1 truncate text-start hover:text-foreground"
+                dir="auto"
+              >
+                {topic.title}
+              </button>
+              <button
+                type="button"
+                data-testid={`unarchive-topic-${topic.id}`}
+                aria-label={`恢复主题 ${topic.title}`}
+                title="取消归档"
+                onClick={() => onUnarchiveTopic(topic.id)}
+                className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+              >
+                <ArchiveRestore size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ThemeModeIcon({ mode, size }: { mode: ThemeMode; size: number }) {
+  if (mode === "light") return <Sun size={size} />;
+  if (mode === "dark") return <Moon size={size} />;
+  return <Monitor size={size} />;
+}
+
+function SidebarFooter({
+  runtime,
+  compact,
+  themeMode,
+  onChangeThemeMode,
+}: {
+  runtime: DeskRuntimeInfo | null;
+  compact: boolean;
+  themeMode: ThemeMode;
+  onChangeThemeMode: (mode: ThemeMode) => void;
+}) {
+  return (
+    <div className="shrink-0 border-t border-sidebar-border p-2.5">
+      {runtime ? (
+        compact ? (
+          <div
+            data-testid="runtime-model-badge"
+            title={`运行模式：live · 模型：${runtime.modelId ?? "未配置"}`}
+            className="mx-auto mb-2 grid size-7 place-items-center rounded-md bg-secondary/75 text-[10px] font-semibold text-muted-foreground"
+          >
+            L
+          </div>
+        ) : (
+          <div
+            data-testid="runtime-model-badge"
+            title={`只读运行态 · 模式：live · 模型：${runtime.modelId ?? "未配置"}`}
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-secondary/75 px-2.5 py-1 text-[11px] text-muted-foreground"
+          >
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
+              <Cpu size={11} className="opacity-80" />
+              <span>LIVE</span>
+            </span>
+            <span className="min-w-0 truncate font-mono text-[10px] text-faint-foreground">
+              {runtime.modelId ?? "未配置"}
+            </span>
+          </div>
+        )
+      ) : null}
+      {compact ? (
+        <button
+          type="button"
+          data-testid="theme-cycle-btn"
+          aria-label="切换主题外观"
+          title={`外观：${THEME_OPTIONS.find((o) => o.mode === themeMode)?.label ?? "系统"}`}
+          onClick={() => {
+            const order: ThemeMode[] = ["light", "dark", "system"];
+            const next = order[(order.indexOf(themeMode) + 1) % order.length] ?? "system";
+            onChangeThemeMode(next);
+          }}
+          className="apple-press mx-auto grid size-8 place-items-center rounded-lg text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+        >
+          <ThemeModeIcon mode={themeMode} size={14} />
+        </button>
+      ) : (
+        <fieldset
+          aria-label="主题外观"
+          data-testid="theme-segmented-control"
+          className="grid grid-cols-3 gap-0.5 rounded-[10px] bg-secondary/95 p-0.5"
+        >
+          {THEME_OPTIONS.map((opt) => {
+            const active = themeMode === opt.mode;
+            return (
+              <button
+                key={opt.mode}
+                type="button"
+                aria-pressed={active}
+                data-testid={`theme-option-${opt.mode}`}
+                onClick={() => onChangeThemeMode(opt.mode)}
+                className={`relative inline-flex items-center justify-center gap-1 rounded-[7.5px] py-1 text-[11px] font-medium transition-colors ${
+                  active ? "text-foreground" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {active ? (
+                  <motion.span
+                    layoutId="theme-segmented-thumb"
+                    transition={{ type: "spring", stiffness: 520, damping: 36, mass: 0.7 }}
+                    className="surface-control absolute inset-0 rounded-[7.5px]"
+                  />
+                ) : null}
+                <span className="relative z-10 inline-flex items-center gap-1">
+                  <ThemeModeIcon mode={opt.mode} size={11} />
+                  <span>{opt.label}</span>
+                </span>
+              </button>
+            );
+          })}
+        </fieldset>
+      )}
+    </div>
   );
 }

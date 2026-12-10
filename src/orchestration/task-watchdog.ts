@@ -1,10 +1,4 @@
 import { workerReceiptSchema } from "../contracts/index.js";
-import { hasPendingUpdate } from "../state/runtime-state.js";
-import {
-  listStalledTaskCandidates,
-  listUndeliveredCompletedTasks,
-  setTaskUndeliveredCompletion,
-} from "../state/task-meta.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
@@ -42,16 +36,16 @@ export class TaskWatchdog {
       ).toISOString();
 
       const undelivered = this.ctx.store.transaction(
-        () => listUndeliveredCompletedTasks(this.ctx.db),
+        () => this.ctx.store.tasks.listUndeliveredCompleted(),
         "BEGIN",
       );
       for (const item of undelivered) {
-        if (this.ctx.activeWorkers.has(item.taskId)) continue;
-        if (this.ctx.callbackState.activeBatch.some((u) => u.workerSessionId === item.taskId)) {
-          continue;
-        }
+        if (this.ctx.liveHandles.has(item.taskId)) continue;
+        const targetParentId = item.originSessionId ?? "secretary";
         const alreadyQueued = this.ctx.store.transaction(
-          () => hasPendingUpdate(this.ctx.db, `worker:${item.taskId}`),
+          () =>
+            this.ctx.store.mailbox.getParentNoticeMeta(targetParentId, `worker:${item.taskId}`) !==
+            null,
           "BEGIN",
         );
         if (alreadyQueued) continue;
@@ -60,10 +54,10 @@ export class TaskWatchdog {
           "BEGIN",
         );
         if (!topic) continue;
-        this.ctx.enqueueDeskUpdate(`worker:${item.taskId}`, {
+        this.ctx.enqueueParentNotice(`worker:${item.taskId}`, {
           kind: "worker_done",
           wakeSecretary: true,
-          targetSessionId: item.originSessionId ?? "secretary",
+          targetSessionId: targetParentId,
           topicId: topic.id,
           topicTitle: topic.title,
           workerSessionId: item.taskId,
@@ -73,17 +67,25 @@ export class TaskWatchdog {
           timestamp: new Date(nowMs).toISOString(),
         });
         this.ctx.store.transaction(() =>
-          setTaskUndeliveredCompletion(this.ctx.db, item.taskId, false),
+          this.ctx.store.tasks.setUndeliveredCompletion(item.taskId, false),
         );
         recoveredUndelivered += 1;
       }
 
       const stalledCandidates = this.ctx.store.transaction(
-        () => listStalledTaskCandidates(this.ctx.db, staleBeforeIso),
+        () => this.ctx.store.tasks.listStalledCandidates(staleBeforeIso),
         "BEGIN",
       );
       for (const candidate of stalledCandidates) {
-        if (this.ctx.activeWorkers.has(candidate.taskId) || candidate.activeExecCount > 0) {
+        const activeRun = this.ctx.store.transaction(
+          () => this.ctx.store.getActiveRunInfo(candidate.taskId),
+          "BEGIN",
+        );
+        if (
+          this.ctx.liveHandles.has(candidate.taskId) ||
+          (activeRun?.activeExecCount ?? 0) > 0 ||
+          activeRun?.ownerKind === "human"
+        ) {
           continue;
         }
         const topic = this.ctx.store.transaction(
@@ -99,15 +101,16 @@ export class TaskWatchdog {
         });
         let attentionItemId: string | null = null;
         this.ctx.store.transaction(() => {
-          const activeRun = this.ctx.store.getActiveRunId(candidate.taskId);
-          if (activeRun) this.ctx.store.failDeskRun(candidate.taskId, activeRun, "timeout");
+          this.ctx.store.mailbox.bumpThreadEpoch(candidate.taskId);
+          const activeRunId = this.ctx.store.getActiveRunId(candidate.taskId);
+          if (activeRunId) this.ctx.store.failRun(candidate.taskId, activeRunId, "timeout");
           const recorded = recordWorkerReceipt(this.ctx.store, candidate.taskId, receipt, {
             emitAttention: true,
             extraPayload: { blocker: "heartbeat_stalled" },
           });
           attentionItemId = recorded?.attentionItem?.id ?? null;
         });
-        this.ctx.enqueueDeskUpdate(`worker:${candidate.taskId}`, {
+        this.ctx.enqueueParentNotice(`worker:${candidate.taskId}`, {
           kind: "worker_stalled",
           wakeSecretary: true,
           targetSessionId: candidate.originSessionId ?? "secretary",

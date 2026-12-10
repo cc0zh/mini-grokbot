@@ -1,0 +1,638 @@
+import { randomUUID } from "node:crypto";
+import type {
+  Checkpoint,
+  CreateTopicBody,
+  DeskCreateSessionBody,
+  DeskTopicView,
+  DeskUpdateTaskMetaBody,
+  FileExplainEntry,
+  RewindCheckpointMode,
+  SessionHandoffResult,
+  StageLoopView,
+  StandaloneSession,
+  TaskMeta,
+  Topic,
+} from "../contracts/index.js";
+import { CAPABILITY_PACK_IDS, type deskRewindCheckpointPreviewSchema } from "../contracts/index.js";
+import { RewindPolicy } from "../governance/content-policies.js";
+import {
+  applyPreparedRewindFs,
+  cleanupPreparedRewindStage,
+  prepareCheckpointDiffAssets,
+  prepareCheckpointRewind,
+} from "../state/checkpoints.js";
+import { isMessageExcludedByRewind, validateTaskStage } from "../state/task-meta.js";
+import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
+import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
+
+export function createTopicOp(
+  ctx: DeskRuntimeContext,
+  input: CreateTopicBody,
+  buildTopicView: (topic: Topic) => DeskTopicView,
+): DeskTopicView {
+  const topicId = randomUUID();
+  const explicitWorkspace = input.workspacePath?.trim();
+  const resolvedWorkspace = explicitWorkspace
+    ? explicitWorkspace
+    : ctx.defaultWorkspacesDir
+      ? provisionManagedWorkspaceDir(ctx.defaultWorkspacesDir, topicId, input.title)
+      : null;
+
+  const view = ctx.store.transaction(() => {
+    ctx.store.ensureSecretarySession();
+    const topic = ctx.store.createTopic({
+      id: topicId,
+      title: input.title,
+      capabilityPackIds: input.capabilityPackIds ?? [...CAPABILITY_PACK_IDS],
+      autoDispatch: input.autoDispatch ?? true,
+      memoryDoc: input.memoryDoc ?? "",
+      workspacePath: resolvedWorkspace,
+      stages: input.stages ?? [],
+    });
+    return buildTopicView(topic);
+  });
+  if (view.workspacePath) syncAllMirrorsForTopicOp(ctx, view.id);
+  ctx.emitUpdate("topic_created", { topicId: view.id });
+  return view;
+}
+
+export function createStandaloneSessionOp(
+  ctx: DeskRuntimeContext,
+  body: DeskCreateSessionBody,
+): { status: 201; data: StandaloneSession } | { status: 404; code: "topic_not_found" } {
+  const created = ctx.store.transaction(() => {
+    if (body.topicId) {
+      const topic = ctx.store.getTopic(body.topicId);
+      if (!topic) return null;
+    }
+    return ctx.store.sessions.createStandalone({
+      ...(body.name ? { name: body.name } : {}),
+      topicId: body.topicId ?? null,
+    });
+  });
+  if (!created) return { status: 404, code: "topic_not_found" };
+  ctx.emitUpdate("message_committed", { threadId: created.id, topicId: created.topicId });
+  return { status: 201, data: created };
+}
+
+export function handoffSessionOp(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  reason?: string,
+):
+  | { status: 200; data: SessionHandoffResult }
+  | { status: 404; code: "thread_not_found" }
+  | { status: 409; code: "handoff_not_supported" } {
+  const kind = ctx.store.transaction(() => ctx.store.getThreadKind(threadId), "BEGIN");
+  if (!kind) return { status: 404, code: "thread_not_found" };
+  const rolled = rollSessionIfNeeded(ctx.store, threadId, {
+    thresholdTokens: resolveSessionRollThreshold(ctx.env),
+    force: true,
+    ...(reason ? { reason } : {}),
+  });
+  if (!rolled) return { status: 404, code: "thread_not_found" };
+  if (rolled.rolled) {
+    ctx.emitUpdate("session_handoff", {
+      threadId: rolled.activeSessionId,
+      ...(kind === "worker" ? { workerSessionId: threadId } : {}),
+    });
+  }
+  return { status: 200, data: rolled };
+}
+
+export function getStageLoopViewOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" } {
+  const view = ctx.store.transaction(() => ctx.store.tasks.buildStageLoopView(topicId), "BEGIN");
+  if (!view) return { status: 404, code: "topic_not_found" };
+  return { status: 200, data: view };
+}
+
+export function updateTaskMetaOp(
+  ctx: DeskRuntimeContext,
+  taskId: string,
+  body: DeskUpdateTaskMetaBody,
+):
+  | { status: 200; data: TaskMeta }
+  | { status: 400; code: "invalid_request" }
+  | { status: 404; code: "task_not_found" } {
+  const res = ctx.store.transaction<
+    | { status: 200; data: TaskMeta }
+    | { status: 400; code: "invalid_request" }
+    | { status: 404; code: "task_not_found" }
+  >(() => {
+    const worker = ctx.store.getWorkerSession(taskId);
+    if (!worker) return { status: 404, code: "task_not_found" };
+    const topic = ctx.store.getTopic(worker.topicId);
+    if (!topic) return { status: 404, code: "task_not_found" };
+    if (!ctx.store.tasks.get(taskId)) return { status: 404, code: "task_not_found" };
+    if (body.stage !== undefined) {
+      const check = validateTaskStage(topic.stages, body.stage);
+      if (!check.ok) return { status: 400, code: "invalid_request" };
+    }
+    const updated = ctx.store.tasks.update(topic.stages, taskId, {
+      ...(body.stage !== undefined ? { stage: body.stage } : {}),
+      ...(body.bounce !== undefined ? { bounce: body.bounce } : {}),
+      ...(body.note !== undefined ? { note: body.note } : {}),
+      ...(body.todos !== undefined ? { todos: body.todos } : {}),
+      ...(body.lifecycleMode !== undefined ? { lifecycleMode: body.lifecycleMode } : {}),
+    });
+    return updated ? { status: 200, data: updated } : { status: 404, code: "task_not_found" };
+  });
+  if (res.status === 200) {
+    ctx.emitUpdate("worker_updated", { threadId: taskId, workerSessionId: taskId });
+  }
+  return res;
+}
+
+export function listCheckpointsOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+): { status: 200; data: { checkpoints: Checkpoint[] } } | { status: 404; code: "topic_not_found" } {
+  const res = ctx.store.transaction(() => {
+    const topic = ctx.store.getTopic(topicId);
+    if (!topic) return null;
+    return { checkpoints: ctx.store.checkpoints.listForProject(topicId) };
+  }, "BEGIN");
+  if (!res) return { status: 404, code: "topic_not_found" };
+  return { status: 200, data: res };
+}
+
+export function explainFileOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+  relPath: string,
+):
+  | { status: 200; data: { path: string; history: FileExplainEntry[] } }
+  | { status: 400; code: "invalid_path" }
+  | { status: 403; code: "desk_meta_forbidden" }
+  | { status: 404; code: "topic_not_found" } {
+  const res = ctx.store.transaction<
+    | { kind: "topic_not_found" }
+    | { kind: "invalid_path" | "desk_meta_forbidden" }
+    | { kind: "ok"; path: string; history: FileExplainEntry[] }
+  >(() => {
+    const topic = ctx.store.getTopic(topicId);
+    if (!topic) return { kind: "topic_not_found" };
+    const explained = ctx.store.checkpoints.explainFile(topicId, relPath);
+    if (!explained.ok) return { kind: explained.code };
+    return { kind: "ok", path: explained.path, history: explained.history };
+  }, "BEGIN");
+  if (res.kind === "ok") return { status: 200, data: { path: res.path, history: res.history } };
+  if (res.kind === "topic_not_found") return { status: 404, code: "topic_not_found" };
+  if (res.kind === "desk_meta_forbidden") return { status: 403, code: "desk_meta_forbidden" };
+  return { status: 400, code: "invalid_path" };
+}
+
+function applyFilesOnlyWorkerNotice(
+  ctx: DeskRuntimeContext,
+  topicStages: readonly string[],
+  threadId: string,
+  filesOnlyNotice: string,
+): void {
+  if (ctx.store.tasks.get(threadId)) {
+    ctx.store.tasks.update(topicStages, threadId, { note: filesOnlyNotice });
+  }
+  const targetWorker = ctx.store.getWorkerSession(threadId);
+  if (targetWorker?.lastReceipt) {
+    const prevSummary = targetWorker.lastReceipt.summary;
+    const nextSummary = prevSummary.includes(filesOnlyNotice)
+      ? prevSummary
+      : [...`${prevSummary}（${filesOnlyNotice}）`].slice(0, 280).join("");
+    ctx.store.saveWorkerReceipt(
+      threadId,
+      { ...targetWorker.lastReceipt, summary: nextSummary },
+      targetWorker.workerState,
+    );
+  }
+}
+
+function formatRewindBounceNote(
+  note: string | undefined,
+  excludedCount: number,
+  revertedMemCount: number,
+): string {
+  const parts = [
+    excludedCount > 0 ? `屏蔽 ${excludedCount} 条后续对话` : "",
+    revertedMemCount > 0 ? `撤回 ${revertedMemCount} 条 AI 笔记` : "",
+  ].filter(Boolean);
+  const suffix = parts.length > 0 ? `（${parts.join("，")}）` : "";
+  return note?.trim() ? `Checkpoint 回退：${note.trim()}${suffix}` : `Checkpoint 回退重做${suffix}`;
+}
+
+function applySingleWorkerRewindCut(input: {
+  ctx: DeskRuntimeContext;
+  cp: Checkpoint;
+  topicStages: readonly string[];
+  cut: {
+    threadId: string;
+    anchorMessageId: string | null;
+    keptMessageIds: string[];
+    excludedMessageIds: string[];
+  };
+  rewindPlan: ReturnType<typeof RewindPolicy.resolvePlan>;
+  note: string | undefined;
+  filesOnlyNotice: string;
+  fullRewindSummary: string;
+  revertedMemoryCount: number;
+}): {
+  affected: boolean;
+  isTargetWorker: boolean;
+  workerName: string | null;
+  excludedCount: number;
+  dismissedReviews: number;
+} {
+  const { ctx, cp, topicStages, cut, rewindPlan, note, filesOnlyNotice, fullRewindSummary } = input;
+  ctx.store.mailbox.bumpThreadEpoch(cut.threadId);
+  const isTargetWorker = cut.threadId === cp.taskId;
+  const hasCutMessages = cut.excludedMessageIds.length > 0;
+  if (!isTargetWorker && !hasCutMessages) {
+    return {
+      affected: false,
+      isTargetWorker,
+      workerName: null,
+      excludedCount: 0,
+      dismissedReviews: 0,
+    };
+  }
+  const targetWorker = ctx.store.getWorkerSession(cut.threadId);
+  const workerName = targetWorker?.name ?? null;
+  if (!rewindPlan.cutContext) {
+    if (isTargetWorker) applyFilesOnlyWorkerNotice(ctx, topicStages, cut.threadId, filesOnlyNotice);
+    return { affected: true, isTargetWorker, workerName, excludedCount: 0, dismissedReviews: 0 };
+  }
+  const addRewoundGroup = hasCutMessages
+    ? {
+        checkpointId: cp.id,
+        anchorMessageId: cut.anchorMessageId,
+        excludedMessageIds: cut.excludedMessageIds,
+      }
+    : undefined;
+  const restoreMessageIds = cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
+  const excludedCount = addRewoundGroup ? addRewoundGroup.excludedMessageIds.length : 0;
+  if (rewindPlan.clearHandoffPastCut) ctx.store.sessions.clearHandoffBoundary(cut.threadId);
+  if (rewindPlan.bounceTaskMeta && ctx.store.tasks.get(cut.threadId)) {
+    const noteText = formatRewindBounceNote(
+      note,
+      excludedCount,
+      isTargetWorker ? input.revertedMemoryCount : 0,
+    );
+    ctx.store.tasks.update(topicStages, cut.threadId, {
+      bounce: true,
+      note: noteText,
+      ...(addRewoundGroup ? { addRewoundGroup } : {}),
+      ...(restoreMessageIds ? { restoreMessageIds } : {}),
+    });
+  }
+  const dismissedReviews = rewindPlan.dismissReview
+    ? ctx.store.resolveOpenAttentionForWorker(cut.threadId, "READY_FOR_REVIEW", "dismissed")
+    : 0;
+  if (rewindPlan.resetWorkerState && targetWorker) {
+    ctx.store.saveWorkerReceipt(
+      cut.threadId,
+      { status: "interrupted", summary: fullRewindSummary },
+      "idle",
+    );
+  }
+  return { affected: true, isTargetWorker, workerName, excludedCount, dismissedReviews };
+}
+
+function dryRunRewindPreview(
+  ctx: DeskRuntimeContext,
+  checkpointId: string,
+):
+  | { status: 200; data: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse> }
+  | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  const previewRes = ctx.store.transaction(() => {
+    const cp = ctx.store.checkpoints.getById(checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    return ctx.store.checkpoints.previewRewind(topic.workspacePath, checkpointId);
+  }, "BEGIN");
+  return previewRes.ok
+    ? { status: 200, data: previewRes.preview }
+    : { status: 404, code: previewRes.code };
+}
+
+function readPreRewindTarget(ctx: DeskRuntimeContext, checkpointId: string) {
+  return ctx.store.transaction(() => {
+    const cp = ctx.store.checkpoints.getById(checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    const taskMetaBefore = cp.taskId ? ctx.store.tasks.get(cp.taskId) : null;
+    const backupTranscriptMessages = cp.taskId
+      ? ctx.store
+          .listMessages(cp.taskId)
+          .filter((m) => !isMessageExcludedByRewind(m.id, taskMetaBefore?.rewoundMessageGroups))
+          .map((m) => ({ id: m.id }))
+      : undefined;
+    return {
+      ok: true as const,
+      cp,
+      topic,
+      workspacePath: topic.workspacePath,
+      backupTranscriptMessages,
+    };
+  }, "BEGIN");
+}
+
+function sanitizeRewindSnippet(raw: string, maxLen: number): string {
+  return raw
+    .replace(/<[a-zA-Z!/][^>]*>/g, "")
+    .replace(/```/g, "")
+    .replace(/\0/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function buildRewindNoticeTexts(
+  cp: { id: string; stage: string | null; intentSummary: string },
+  note?: string,
+): { fullRewindSummary: string; filesOnlyNotice: string } {
+  const cpLabel = sanitizeRewindSnippet(
+    [cp.stage ? `${cp.stage} · ` : "", cp.intentSummary].join(""),
+    140,
+  );
+  const cleanNote = note ? sanitizeRewindSnippet(note, 60) : "";
+  const receiptNote = cleanNote ? `（${cleanNote}）` : "";
+  const label = cpLabel || cp.id.slice(0, 8);
+  return {
+    fullRewindSummary: [
+      ...`已回退至检查点「${label}」，该点之后的修改与待验收内容已撤销${receiptNote}。`,
+    ]
+      .slice(0, 280)
+      .join(""),
+    filesOnlyNotice: `工作区文件已回退至检查点「${label}」${receiptNote}`,
+  };
+}
+
+function emitPostRewindNotifications(
+  ctx: DeskRuntimeContext,
+  res: {
+    rewoundTo: Checkpoint;
+    topicTitle: string;
+    workerName: string | null;
+    restoredFiles: string[];
+    excludedMessageCount: number;
+    revertedMemoryIds: string[];
+    unrevertedMemoryCount: number;
+    dismissedReviews: number;
+    affectedWorkerIds: string[];
+  },
+): void {
+  const cpStageLabel = res.rewoundTo.stage
+    ? `${res.rewoundTo.stage} · ${res.rewoundTo.intentSummary}`
+    : res.rewoundTo.intentSummary;
+  const syncParts = [
+    `项目「${res.topicTitle}」已回退至检查点「${cpStageLabel}」，该检查点之后的编辑与输出已撤销。`,
+  ];
+  if (res.restoredFiles.length > 0) {
+    const shownFiles = res.restoredFiles.slice(0, 6).join(", ");
+    const fileSuffix = res.restoredFiles.length > 6 ? ` 等 ${res.restoredFiles.length} 个文件` : "";
+    syncParts.push(`已恢复文件：${shownFiles}${fileSuffix}。`);
+  }
+  if (res.excludedMessageCount > 0) {
+    syncParts.push(`已屏蔽后续 ${res.excludedMessageCount} 条对话。`);
+  }
+  if (res.revertedMemoryIds.length > 0) {
+    syncParts.push(`已撤回 ${res.revertedMemoryIds.length} 条 AI 笔记。`);
+  } else if (res.unrevertedMemoryCount > 0) {
+    syncParts.push(
+      `另有 ${res.unrevertedMemoryCount} 条回退点之后自动沉淀的记忆保留未撤回，请勿沿用已撤销文件结论。`,
+    );
+  }
+  syncParts.push("后续汇总或调度请以当前工作区与最新状态为准，勿沿用回退前已撤销的内容。");
+  ctx.enqueueParentNotice(`rewind:${res.rewoundTo.topicId}:${res.rewoundTo.taskId ?? "topic"}`, {
+    kind: "dispatch_canceled",
+    wakeSecretary: false,
+    topicId: res.rewoundTo.topicId,
+    topicTitle: res.topicTitle,
+    workerSessionId: res.rewoundTo.taskId,
+    workerName: res.workerName,
+    checkpointId: res.rewoundTo.id,
+    summary: syncParts.join(""),
+    blocker: null,
+    timestamp: new Date().toISOString(),
+  });
+  const scopeMeta = {
+    topicId: res.rewoundTo.topicId,
+    ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
+  };
+  if (res.revertedMemoryIds.length > 0) {
+    syncMirrorsForScope(ctx, "topic", res.rewoundTo.topicId);
+    ctx.emitUpdate("memory_updated", scopeMeta);
+  }
+  if (res.dismissedReviews > 0) ctx.emitUpdate("attention_updated", scopeMeta);
+  for (const workerId of res.affectedWorkerIds) {
+    ctx.emitUpdate("worker_updated", {
+      topicId: res.rewoundTo.topicId,
+      threadId: workerId,
+      workerSessionId: workerId,
+    });
+  }
+  ctx.emitUpdate("checkpoint_updated", scopeMeta);
+}
+
+export function rewindCheckpointOp(
+  ctx: DeskRuntimeContext,
+  checkpointId: string,
+  options?: {
+    note?: string;
+    mode?: RewindCheckpointMode;
+    dryRun?: boolean;
+    revertMemoryIds?: string[];
+  },
+):
+  | {
+      status: 200;
+      data:
+        | ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>
+        | {
+            rewoundTo: Checkpoint;
+            backupCheckpoint: Checkpoint;
+            rewindCheckpoint: Checkpoint;
+            restoredFiles: string[];
+            mode: RewindCheckpointMode;
+            excludedMessageCount: number;
+            revertedMemoryIds: string[];
+          };
+    }
+  | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" }
+  | { status: 409; code: "worker_running" } {
+  const note = options?.note;
+  const mode: RewindCheckpointMode = options?.mode ?? "files_only";
+
+  if (options?.dryRun === true) {
+    return dryRunRewindPreview(ctx, checkpointId);
+  }
+
+  // Phase 1 (outside tx): validate checkpoint, stage files to .desk/.rewind_stage_*, prepare backup assets
+  const preRead = readPreRewindTarget(ctx, checkpointId);
+  if (!preRead.ok) return { status: 404, code: preRead.code };
+
+  const currentManifest = scanWorkspaceManifest(preRead.workspacePath);
+  const preparedFs = prepareCheckpointRewind(preRead.cp, preRead.workspacePath, currentManifest);
+  if (!preparedFs.ok) return { status: 404, code: preparedFs.code };
+
+  const preparedBackup = prepareCheckpointDiffAssets({
+    topicId: preRead.cp.topicId,
+    workspacePath: preRead.workspacePath,
+    baselineManifest: preparedFs.plan.targetTree,
+    currentManifest,
+    taskId: preRead.cp.taskId,
+    parentSessionId: preRead.cp.parentSessionId,
+    stage: preRead.cp.stage,
+    kind: "rewind_backup",
+    intentSummary: `回退前自动备份（目标 Checkpoint ${checkpointId.slice(0, 8)}）`,
+    decisionNotes: note ?? "",
+    ...(preRead.backupTranscriptMessages
+      ? { transcript: { messages: preRead.backupTranscriptMessages } }
+      : {}),
+  });
+  const journalId = randomUUID();
+
+  // Phase 2 (single sync tx): verify no running worker or active_exec_count, write rewind_journal + DB rewind
+  const dbRes = ctx.store.transaction(() => {
+    const cp = ctx.store.checkpoints.getById(checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    if (ctx.store.hasRunningWorkerOrExecOnTopic(cp.topicId)) {
+      return { ok: false as const, code: "worker_running" as const };
+    }
+    const pre = ctx.store.checkpoints.previewRewind(
+      topic.workspacePath,
+      checkpointId,
+      currentManifest,
+    );
+    const cuts = pre.ok ? pre.perThreadCuts : [];
+    const eligibleMemoryIds = pre.ok ? pre.preview.agentMemoriesToRevert.map((m) => m.id) : [];
+    const eligibleMemorySet = new Set(eligibleMemoryIds);
+    const rewindPlan = RewindPolicy.resolvePlan(mode, {
+      eligibleAgentMemoryIds: eligibleMemoryIds,
+      ...(options?.revertMemoryIds ? { requestedMemoryIds: options.revertMemoryIds } : {}),
+    });
+
+    ctx.store.checkpoints.recordRewindJournal({
+      id: journalId,
+      topicId: cp.topicId,
+      checkpointId: cp.id,
+      stageDir: preparedFs.plan.stageDir,
+      payload: {
+        stagedWrites: preparedFs.plan.stagedWrites.map((w) => ({
+          relPath: w.relPath,
+          stageAbs: w.stageAbs,
+          targetAbs: w.targetAbs,
+        })),
+        toDelete: preparedFs.plan.toDelete.map((d) => ({
+          relPath: d.relPath,
+          absPath: d.absPath,
+          rootRealPath: d.rootRealPath,
+        })),
+      },
+    });
+
+    const backupCheckpoint = ctx.store.checkpoints.commitPrepared(preparedBackup);
+
+    const revertedMemoryIds: string[] = [];
+    for (const mid of rewindPlan.memoryIdsToRevert) {
+      const reverted = ctx.store.memory.revertAgent(mid, {
+        doNotRestoreIds: eligibleMemorySet,
+        cutoffCreatedAt: cp.createdAt,
+      });
+      if (reverted.ok) revertedMemoryIds.push(mid);
+    }
+
+    let excludedMessageCount = 0;
+    let dismissedReviews = 0;
+    let workerName: string | null = null;
+    const affectedWorkerIds: string[] = [];
+    const { fullRewindSummary, filesOnlyNotice } = buildRewindNoticeTexts(cp, note);
+
+    for (const cut of cuts) {
+      const res = applySingleWorkerRewindCut({
+        ctx,
+        cp,
+        topicStages: topic.stages,
+        cut,
+        rewindPlan,
+        note,
+        filesOnlyNotice,
+        fullRewindSummary,
+        revertedMemoryCount: revertedMemoryIds.length,
+      });
+      if (!res.affected) continue;
+      affectedWorkerIds.push(cut.threadId);
+      if (res.workerName && (res.isTargetWorker || !workerName)) workerName = res.workerName;
+      excludedMessageCount += res.excludedCount;
+      dismissedReviews += res.dismissedReviews;
+    }
+
+    if (cp.taskId && !cuts.some((cut) => cut.threadId === cp.taskId)) {
+      ctx.store.mailbox.bumpThreadEpoch(cp.taskId);
+      affectedWorkerIds.push(cp.taskId);
+    }
+
+    return {
+      ok: true as const,
+      rewoundTo: cp,
+      backupCheckpoint,
+      mode,
+      excludedMessageCount,
+      revertedMemoryIds,
+      topicTitle: topic.title,
+      workerName,
+      dismissedReviews,
+      affectedWorkerIds,
+      unrevertedMemoryCount: rewindPlan.unrevertedMemoryCount,
+    };
+  });
+  if (!dbRes.ok) {
+    cleanupPreparedRewindStage(preparedFs.plan);
+    if (dbRes.code === "worker_running") return { status: 409, code: "worker_running" as const };
+    return { status: 404, code: dbRes.code };
+  }
+
+  // Phase 3 (outside tx): atomic renameSync swap + record rewind checkpoint & clear journal
+  const applied = applyPreparedRewindFs(preparedFs.plan);
+  const preparedRewindCp = prepareCheckpointDiffAssets({
+    topicId: dbRes.rewoundTo.topicId,
+    workspacePath: preRead.workspacePath,
+    baselineManifest: currentManifest,
+    currentManifest: applied.postRewindManifest,
+    taskId: dbRes.rewoundTo.taskId,
+    parentSessionId: dbRes.rewoundTo.parentSessionId,
+    stage: dbRes.rewoundTo.stage,
+    kind: "rewind",
+    intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${dbRes.rewoundTo.intentSummary.slice(0, 60)}）`,
+    decisionNotes: note ?? "",
+  });
+  const rewindCheckpoint = ctx.store.transaction(() => {
+    const cp = ctx.store.checkpoints.commitPrepared(preparedRewindCp);
+    ctx.store.checkpoints.deleteRewindJournal(journalId);
+    return cp;
+  });
+  const res = {
+    ...dbRes,
+    rewindCheckpoint,
+    restoredFiles: applied.restoredFiles,
+  };
+  emitPostRewindNotifications(ctx, res);
+  return {
+    status: 200,
+    data: {
+      rewoundTo: res.rewoundTo,
+      backupCheckpoint: res.backupCheckpoint,
+      rewindCheckpoint: res.rewindCheckpoint,
+      restoredFiles: res.restoredFiles,
+      mode: res.mode,
+      excludedMessageCount: res.excludedMessageCount,
+      revertedMemoryIds: res.revertedMemoryIds,
+    },
+  };
+}

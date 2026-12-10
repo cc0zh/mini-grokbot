@@ -64,12 +64,11 @@ export function TimelineView({
   ) => void;
   onSelectThread: (threadId: string) => void;
   onStopWorker: (workerId: string) => void;
-  onPinMemory?: (memoryId: string) => Promise<unknown>;
-  onUpdateMemory?: (
-    memoryId: string,
-    body: { summary?: string; detail?: string },
-  ) => Promise<unknown>;
-  onDeleteMemory?: (memoryId: string) => Promise<unknown>;
+  onPinMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
+  onUpdateMemory?:
+    | ((memoryId: string, body: { summary?: string; detail?: string }) => Promise<unknown>)
+    | undefined;
+  onDeleteMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
 }) {
   const endRef = useRef<HTMLDivElement>(null);
   const [expandedDispatches, setExpandedDispatches] = useState<Record<string, boolean>>({});
@@ -129,6 +128,7 @@ export function TimelineView({
   return (
     <div
       data-testid={isSecretaryView ? "secretary-timeline" : "worker-timeline"}
+      data-session-id={session?.session.id ?? ""}
       className="apple-scroll kettu-scroll-fade flex-1 px-4 py-6 sm:px-6"
     >
       <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-4">
@@ -179,379 +179,67 @@ export function TimelineView({
 
         <ol className="flex flex-col gap-3.5">
           {entries.map((entry) => {
-            // 1. Unified Execution Unit (collapses dispatch + callback into one clean telemetry card)
             if (entry.kind === "execution_unit") {
-              const { dispatchMsg, dispatch, updatesMsg, updates } = entry;
-              const dispatchExpanded = dispatchMsg
-                ? Boolean(expandedDispatches[dispatchMsg.id])
-                : false;
-              const updatesExpanded = updatesMsg ? Boolean(expandedUpdates[updatesMsg.id]) : false;
-              const workerEntry = dispatch ? workerById.get(dispatch.workerSessionId) : undefined;
-              const isRunning = workerEntry?.worker.workerState === "running";
-              const workerStream = dispatch ? liveStreams[dispatch.workerSessionId] : undefined;
-              const latestActivity =
-                workerStream?.activities.findLast((a) => a.phase === "started") ??
-                workerStream?.activities[workerStream.activities.length - 1];
-              const ts = timeFormatter.format(
-                new Date((updatesMsg ?? dispatchMsg)?.createdAt ?? Date.now()),
-              );
-
               return (
-                <li key={entry.key} className="list-none">
-                  <div className="rounded-xl px-1 py-1 text-muted-foreground">
-                    {/* Dispatch Row */}
-                    {dispatchMsg && dispatch ? (
-                      <div
-                        data-testid={`dispatch-bar-${dispatchMsg.id}`}
-                        data-worker-id={dispatch.workerSessionId}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex min-w-0 flex-1 items-center gap-2 text-caption">
-                            {isRunning ? (
-                              <Loader2 size={13} className="shrink-0 animate-spin text-primary" />
-                            ) : (
-                              <Sparkles size={13} className="shrink-0 text-primary" />
-                            )}
-                            <span className="truncate font-medium text-foreground">
-                              已派给「{dispatch.topicTitle || dispatch.topicId}」：
-                              {stripInternalTaskJargon(dispatch.brief)}
-                            </span>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {isRunning ? (
-                              <span
-                                data-testid="live-activity-indicator"
-                                className="max-w-[12rem] truncate rounded-full bg-primary/12 px-2 py-0.5 text-[11px] font-medium text-primary"
-                              >
-                                {latestActivity?.phrase ?? "正在后台执行…"}
-                              </span>
-                            ) : null}
-
-                            <button
-                              type="button"
-                              data-testid={`dispatch-toggle-prompt-${dispatchMsg.id}`}
-                              onClick={() =>
-                                setExpandedDispatches((prev) => ({
-                                  ...prev,
-                                  [dispatchMsg.id]: !prev[dispatchMsg.id],
-                                }))
-                              }
-                              className="apple-press rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground"
-                            >
-                              {dispatchExpanded ? "收起指令" : "展开指令"}
-                            </button>
-
-                            {isRunning && dispatch.workerSessionId ? (
-                              <button
-                                type="button"
-                                data-testid={`dispatch-stop-btn-${dispatchMsg.id}`}
-                                disabled={busyActionId === dispatch.workerSessionId}
-                                onClick={() => onStopWorker(dispatch.workerSessionId)}
-                                className="apple-press inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-destructive hover:bg-destructive/10"
-                              >
-                                <Square size={10} fill="currentColor" />
-                                <span>叫停</span>
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        {dispatchExpanded ? (
-                          <pre
-                            data-testid={`dispatch-prompt-panel-${dispatchMsg.id}`}
-                            className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg bg-background/80 p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground"
-                          >
-                            {stripInternalTaskJargon(dispatch.prompt)}
-                          </pre>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    {/* Paired Callback Update Row (nested cleanly inside same unit!) */}
-                    {updatesMsg && updates ? (
-                      <div
-                        data-testid={`desk-updates-bar-${updatesMsg.id}`}
-                        className={dispatch ? "mt-1.5 border-t border-border/70 pt-1.5" : ""}
-                      >
-                        <button
-                          type="button"
-                          data-testid={`desk-updates-toggle-${updatesMsg.id}`}
-                          onClick={() =>
-                            setExpandedUpdates((prev) => ({
-                              ...prev,
-                              [updatesMsg.id]: !prev[updatesMsg.id],
-                            }))
-                          }
-                          className="apple-press flex w-full items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-caption text-muted-foreground hover:text-foreground"
-                        >
-                          <span className="flex min-w-0 items-center gap-1.5 truncate">
-                            {updatesExpanded ? (
-                              <ChevronDown size={13} />
-                            ) : (
-                              <ChevronRight size={13} />
-                            )}
-                            <span className="truncate">
-                              后台回传：{stripInternalTaskJargon(updates.summary)}
-                            </span>
-                          </span>
-                          <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">
-                            {ts}
-                          </span>
-                        </button>
-
-                        {updatesExpanded ? (
-                          <div
-                            data-testid={`desk-updates-detail-${updatesMsg.id}`}
-                            className="mt-1.5 space-y-1 rounded-lg bg-background/75 px-3 py-2 text-caption text-muted-foreground"
-                          >
-                            {updates.items.map((item) => (
-                              <div
-                                key={`${item.topicId}-${item.workerSessionId}-${item.kind}-${item.content.slice(0, 24)}`}
-                                className="leading-relaxed"
-                              >
-                                <span className="font-medium text-foreground">
-                                  {item.topicTitle || item.topicId}
-                                </span>
-                                <span className="mx-1.5 text-faint-foreground">·</span>
-                                <span>{stripInternalTaskJargon(item.content)}</span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-
-                        {(() => {
-                          const learned = collectLearnedMemories(updates.items, memoryItems);
-                          if (learned.length === 0) return null;
-                          return (
-                            <div
-                              data-testid={`timeline-learned-memories-${updatesMsg.id}`}
-                              className="mt-1.5 space-y-1.5 rounded-lg border border-border/60 bg-background/70 px-2.5 py-2 text-[11px]"
-                            >
-                              <div className="font-medium text-muted-foreground">本轮记下了：</div>
-                              {learned.map((mem) => (
-                                <div
-                                  key={mem.id}
-                                  data-testid={`learned-memory-${mem.id}`}
-                                  className="flex flex-wrap items-center justify-between gap-2"
-                                >
-                                  {editingMemId === mem.id ? (
-                                    <div className="flex w-full flex-col gap-1">
-                                      <input
-                                        type="text"
-                                        maxLength={80}
-                                        data-testid={`learned-edit-summary-${mem.id}`}
-                                        value={editMemSummary}
-                                        onChange={(e) => setEditMemSummary(e.target.value)}
-                                        className="rounded border border-input bg-background px-2 py-1 text-[11px] text-foreground"
-                                      />
-                                      <input
-                                        type="text"
-                                        data-testid={`learned-edit-detail-${mem.id}`}
-                                        value={editMemDetail}
-                                        onChange={(e) => setEditMemDetail(e.target.value)}
-                                        className="rounded border border-input bg-background px-2 py-1 text-[11px] text-muted-foreground"
-                                      />
-                                      <div className="flex justify-end gap-1">
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditingMemId(null)}
-                                          className="rounded px-2 py-0.5 text-muted-foreground hover:bg-secondary"
-                                        >
-                                          取消
-                                        </button>
-                                        <button
-                                          type="button"
-                                          data-testid={`learned-edit-save-${mem.id}`}
-                                          onClick={() => {
-                                            const summary = editMemSummary.trim();
-                                            if (!summary || !onUpdateMemory) return;
-                                            void onUpdateMemory(mem.id, {
-                                              summary,
-                                              detail: editMemDetail.trim() || summary,
-                                            }).then(() => setEditingMemId(null));
-                                          }}
-                                          className="rounded bg-primary px-2 py-0.5 text-primary-foreground"
-                                        >
-                                          保存
-                                        </button>
-                                      </div>
-                                    </div>
-                                  ) : (
-                                    <>
-                                      <span className="min-w-0 flex-1 text-foreground">
-                                        {mem.summary}
-                                        {mem.kind === "rule" ? (
-                                          <span className="ml-1.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">
-                                            已钉选硬规矩
-                                          </span>
-                                        ) : null}
-                                      </span>
-                                      <div className="flex shrink-0 items-center gap-1">
-                                        {mem.kind !== "rule" && onPinMemory ? (
-                                          <button
-                                            type="button"
-                                            data-testid={`pin-memory-btn-${mem.id}`}
-                                            onClick={() => void onPinMemory(mem.id)}
-                                            className="rounded px-1.5 py-0.5 text-primary hover:bg-primary/10"
-                                          >
-                                            钉选为硬规矩
-                                          </button>
-                                        ) : null}
-                                        {onUpdateMemory ? (
-                                          <button
-                                            type="button"
-                                            data-testid={`edit-memory-btn-${mem.id}`}
-                                            onClick={() => {
-                                              setEditingMemId(mem.id);
-                                              setEditMemSummary(mem.summary);
-                                              setEditMemDetail(mem.detail);
-                                            }}
-                                            className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
-                                          >
-                                            修改
-                                          </button>
-                                        ) : null}
-                                        {onDeleteMemory ? (
-                                          <button
-                                            type="button"
-                                            data-testid={`delete-memory-btn-${mem.id}`}
-                                            onClick={() => void onDeleteMemory(mem.id)}
-                                            className="rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
-                                          >
-                                            撤回
-                                          </button>
-                                        ) : null}
-                                      </div>
-                                    </>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    ) : null}
-                  </div>
-                </li>
-              );
-            }
-
-            // 2. User message bubble (or Secretary opening dispatch card in Worker session)
-            if (entry.kind === "user_message") {
-              const { msg } = entry;
-              const timestamp = timeFormatter.format(new Date(msg.createdAt));
-              const isHighlighted = highlightedMessageId === msg.id;
-              const rewound = isRewoundMsg(msg.id);
-              const isOpeningDispatch =
-                isWorkerSession &&
-                (entry.key === firstUserEntryKey || /^<desk-brief\b/i.test(msg.text.trim()));
-              const displayText = isOpeningDispatch
-                ? formatOpeningDispatchText(msg.text)
-                : stripInternalTaskJargon(msg.text);
-              return (
-                <li
+                <TimelineExecutionUnit
                   key={entry.key}
-                  data-message-id={msg.id}
-                  data-rewound={rewound ? "true" : undefined}
-                  data-testid={isOpeningDispatch ? "worker-opening-dispatch-card" : undefined}
-                  className={`flex list-none flex-col ${isOpeningDispatch ? "items-start" : "items-end"} ${rewound ? "opacity-50" : ""}`}
-                >
-                  <div
-                    className={`${
-                      isOpeningDispatch
-                        ? "w-full max-w-[92%] border border-primary/20 bg-primary/[0.04] px-4 py-3 text-foreground"
-                        : "max-w-[82%] bg-chat-user px-4 py-2.5 text-chat-user-foreground"
-                    } rounded-2xl text-body-sm leading-relaxed wrap-anywhere transition ${
-                      isHighlighted
-                        ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                        : ""
-                    }`}
-                  >
-                    {isOpeningDispatch ? (
-                      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-primary">
-                        <Sparkles size={12} className="shrink-0" />
-                        <span>秘书派发指令</span>
-                      </div>
-                    ) : null}
-                    <div className={isOpeningDispatch ? "whitespace-pre-wrap" : undefined}>
-                      {displayText}
-                    </div>
-                  </div>
-                  <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
-                    {isOpeningDispatch ? "秘书派发指令" : "你"} · {timestamp}
-                    {rewound ? " · 已回退（模型不再读取）" : ""}
-                  </span>
-                </li>
+                  entry={entry}
+                  workerById={workerById}
+                  liveStreams={liveStreams}
+                  memoryItems={memoryItems}
+                  busyActionId={busyActionId}
+                  expandedDispatches={expandedDispatches}
+                  expandedUpdates={expandedUpdates}
+                  editingMemId={editingMemId}
+                  editMemSummary={editMemSummary}
+                  editMemDetail={editMemDetail}
+                  onToggleDispatch={(id) =>
+                    setExpandedDispatches((prev) => ({ ...prev, [id]: !prev[id] }))
+                  }
+                  onToggleUpdates={(id) =>
+                    setExpandedUpdates((prev) => ({ ...prev, [id]: !prev[id] }))
+                  }
+                  onStopWorker={onStopWorker}
+                  onStartEditMem={(mem) => {
+                    setEditingMemId(mem.id);
+                    setEditMemSummary(mem.summary);
+                    setEditMemDetail(mem.detail);
+                  }}
+                  onChangeEditSummary={setEditMemSummary}
+                  onChangeEditDetail={setEditMemDetail}
+                  onCancelEditMem={() => setEditingMemId(null)}
+                  onPinMemory={onPinMemory}
+                  onUpdateMemory={onUpdateMemory}
+                  onDeleteMemory={onDeleteMemory}
+                />
               );
             }
-
-            // 3. Assistant reply (borderless editorial prose)
-            const { msg } = entry;
-            const timestamp = timeFormatter.format(new Date(msg.createdAt));
-            const authorLabel = isDispatcherView ? "助手" : "任务执行";
-            const isHighlighted = highlightedMessageId === msg.id;
-            const rewound = isRewoundMsg(msg.id);
-            const cleanedReply = stripInternalTaskJargon(msg.text);
-
+            if (entry.kind === "user_message") {
+              return (
+                <TimelineUserMessage
+                  key={entry.key}
+                  entryKey={entry.key}
+                  msg={entry.msg}
+                  isWorkerSession={isWorkerSession}
+                  firstUserEntryKey={firstUserEntryKey}
+                  isHighlighted={highlightedMessageId === entry.msg.id}
+                  rewound={isRewoundMsg(entry.msg.id)}
+                />
+              );
+            }
             return (
-              <li
+              <TimelineAssistantMessage
                 key={entry.key}
-                data-message-id={msg.id}
-                data-rewound={rewound ? "true" : undefined}
-                className={`group/msg flex list-none flex-col items-start ${rewound ? "opacity-50" : ""}`}
-              >
-                <div
-                  className={`w-full max-w-[92%] rounded-xl py-0.5 text-foreground transition ${
-                    isHighlighted ? "bg-primary/10 px-2.5 ring-1 ring-primary/40" : ""
-                  }`}
-                >
-                  <div className="chat-prose">
-                    <Markdown remarkPlugins={[remarkBreaks]}>{cleanedReply}</Markdown>
-                  </div>
-                </div>
-
-                <div className="mt-1 flex items-center gap-2 px-0.5 text-[11px] text-faint-foreground">
-                  <span className="tabular-nums">
-                    {authorLabel} · {timestamp}
-                    {rewound ? " · 已回退（模型不再读取）" : ""}
-                  </span>
-                </div>
-              </li>
+                msg={entry.msg}
+                authorLabel={isDispatcherView ? "助手" : "任务执行"}
+                isHighlighted={highlightedMessageId === entry.msg.id}
+                rewound={isRewoundMsg(entry.msg.id)}
+              />
             );
           })}
         </ol>
 
-        {/* Live Streaming Response */}
-        {activeLiveStream ? (
-          <div data-testid="live-stream-bubble" className="py-1">
-            {activeLiveStream.activities.length > 0 ? (
-              <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                {activeLiveStream.activities.slice(-3).map((step) => (
-                  <span
-                    key={step.id}
-                    data-testid={step.phase === "started" ? "live-activity-indicator" : undefined}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                      step.phase === "started"
-                        ? "bg-primary/12 text-primary"
-                        : "bg-secondary text-muted-foreground"
-                    }`}
-                  >
-                    {step.phase === "started" ? (
-                      <Loader2 size={11} className="animate-spin" />
-                    ) : null}
-                    <span>{step.phrase}</span>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-            {activeLiveStream.text ? (
-              <div className="chat-prose text-foreground">
-                <Markdown remarkPlugins={[remarkBreaks]}>{activeLiveStream.text}</Markdown>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+        {activeLiveStream ? <TimelineLiveStream stream={activeLiveStream} /> : null}
 
         {/* Inline Approval Cards */}
         {isDispatcherView && approvalItems.length > 0 ? (
@@ -642,6 +330,472 @@ export function TimelineView({
 
         <div ref={endRef} className="h-2" />
       </div>
+    </div>
+  );
+}
+
+type TimelineEntries = ReturnType<typeof projectTimelineEntries>;
+type ExecutionUnitEntry = Extract<TimelineEntries[number], { kind: "execution_unit" }>;
+type MessageEntry = Extract<TimelineEntries[number], { kind: "user_message" }>["msg"];
+
+function TimelineExecutionUnit({
+  entry,
+  workerById,
+  liveStreams,
+  memoryItems,
+  busyActionId,
+  expandedDispatches,
+  expandedUpdates,
+  editingMemId,
+  editMemSummary,
+  editMemDetail,
+  onToggleDispatch,
+  onToggleUpdates,
+  onStopWorker,
+  onStartEditMem,
+  onChangeEditSummary,
+  onChangeEditDetail,
+  onCancelEditMem,
+  onPinMemory,
+  onUpdateMemory,
+  onDeleteMemory,
+}: {
+  entry: ExecutionUnitEntry;
+  workerById: Map<string, { worker: DeskWorkerSummary; topicTitle: string }>;
+  liveStreams: Record<string, LiveThreadStream>;
+  memoryItems: readonly MemoryItem[];
+  busyActionId: string | null;
+  expandedDispatches: Record<string, boolean>;
+  expandedUpdates: Record<string, boolean>;
+  editingMemId: string | null;
+  editMemSummary: string;
+  editMemDetail: string;
+  onToggleDispatch: (id: string) => void;
+  onToggleUpdates: (id: string) => void;
+  onStopWorker: (workerId: string) => void;
+  onStartEditMem: (mem: MemoryItem) => void;
+  onChangeEditSummary: (v: string) => void;
+  onChangeEditDetail: (v: string) => void;
+  onCancelEditMem: () => void;
+  onPinMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
+  onUpdateMemory?:
+    | ((memoryId: string, body: { summary?: string; detail?: string }) => Promise<unknown>)
+    | undefined;
+  onDeleteMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
+}) {
+  const { dispatchMsg, dispatch, updatesMsg, updates } = entry;
+  const dispatchExpanded = dispatchMsg ? Boolean(expandedDispatches[dispatchMsg.id]) : false;
+  const updatesExpanded = updatesMsg ? Boolean(expandedUpdates[updatesMsg.id]) : false;
+  const workerEntry = dispatch ? workerById.get(dispatch.workerSessionId) : undefined;
+  const isRunning = workerEntry?.worker.workerState === "running";
+  const workerStream = dispatch ? liveStreams[dispatch.workerSessionId] : undefined;
+  const latestActivity =
+    workerStream?.activities.findLast((a) => a.phase === "started") ??
+    workerStream?.activities[workerStream.activities.length - 1];
+  const ts = timeFormatter.format(new Date((updatesMsg ?? dispatchMsg)?.createdAt ?? Date.now()));
+
+  return (
+    <li className="list-none">
+      <div className="rounded-xl px-1 py-1 text-muted-foreground">
+        {dispatchMsg && dispatch ? (
+          <TimelineDispatchRow
+            dispatchMsgId={dispatchMsg.id}
+            dispatch={dispatch}
+            isRunning={isRunning}
+            latestActivityPhrase={latestActivity?.phrase ?? "正在后台执行…"}
+            dispatchExpanded={dispatchExpanded}
+            busyActionId={busyActionId}
+            onToggleDispatch={onToggleDispatch}
+            onStopWorker={onStopWorker}
+          />
+        ) : null}
+
+        {updatesMsg && updates ? (
+          <div
+            data-testid={`desk-updates-bar-${updatesMsg.id}`}
+            className={dispatch ? "mt-1.5 border-t border-border/70 pt-1.5" : ""}
+          >
+            <button
+              type="button"
+              data-testid={`desk-updates-toggle-${updatesMsg.id}`}
+              onClick={() => onToggleUpdates(updatesMsg.id)}
+              className="apple-press flex w-full items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-caption text-muted-foreground hover:text-foreground"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                {updatesExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <span className="truncate">
+                  后台回传：{stripInternalTaskJargon(updates.summary)}
+                </span>
+              </span>
+              <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">{ts}</span>
+            </button>
+            {updatesExpanded ? (
+              <div
+                data-testid={`desk-updates-detail-${updatesMsg.id}`}
+                className="mt-1.5 space-y-1 rounded-lg bg-background/75 px-3 py-2 text-caption text-muted-foreground"
+              >
+                {updates.items.map((item) => (
+                  <div
+                    key={`${item.topicId}-${item.workerSessionId}-${item.kind}-${item.content.slice(0, 24)}`}
+                    className="leading-relaxed"
+                  >
+                    <span className="font-medium text-foreground">
+                      {item.topicTitle || item.topicId}
+                    </span>
+                    <span className="mx-1.5 text-faint-foreground">·</span>
+                    <span>{stripInternalTaskJargon(item.content)}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <TimelineLearnedMemories
+              updatesMsgId={updatesMsg.id}
+              learned={collectLearnedMemories(updates.items, memoryItems)}
+              editingMemId={editingMemId}
+              editMemSummary={editMemSummary}
+              editMemDetail={editMemDetail}
+              onStartEditMem={onStartEditMem}
+              onChangeEditSummary={onChangeEditSummary}
+              onChangeEditDetail={onChangeEditDetail}
+              onCancelEditMem={onCancelEditMem}
+              onPinMemory={onPinMemory}
+              onUpdateMemory={onUpdateMemory}
+              onDeleteMemory={onDeleteMemory}
+            />
+          </div>
+        ) : null}
+      </div>
+    </li>
+  );
+}
+
+function TimelineDispatchRow({
+  dispatchMsgId,
+  dispatch,
+  isRunning,
+  latestActivityPhrase,
+  dispatchExpanded,
+  busyActionId,
+  onToggleDispatch,
+  onStopWorker,
+}: {
+  dispatchMsgId: string;
+  dispatch: NonNullable<ExecutionUnitEntry["dispatch"]>;
+  isRunning: boolean;
+  latestActivityPhrase: string;
+  dispatchExpanded: boolean;
+  busyActionId: string | null;
+  onToggleDispatch: (id: string) => void;
+  onStopWorker: (workerId: string) => void;
+}) {
+  return (
+    <div data-testid={`dispatch-bar-${dispatchMsgId}`} data-worker-id={dispatch.workerSessionId}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2 text-caption">
+          {isRunning ? (
+            <Loader2 size={13} className="shrink-0 animate-spin text-primary" />
+          ) : (
+            <Sparkles size={13} className="shrink-0 text-primary" />
+          )}
+          <span className="truncate font-medium text-foreground">
+            已派给「{dispatch.topicTitle || dispatch.topicId}」：
+            {stripInternalTaskJargon(dispatch.brief)}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isRunning ? (
+            <span
+              data-testid="live-activity-indicator"
+              className="max-w-[12rem] truncate rounded-full bg-primary/12 px-2 py-0.5 text-[11px] font-medium text-primary"
+            >
+              {latestActivityPhrase}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            data-testid={`dispatch-toggle-prompt-${dispatchMsgId}`}
+            onClick={() => onToggleDispatch(dispatchMsgId)}
+            className="apple-press rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground"
+          >
+            {dispatchExpanded ? "收起指令" : "展开指令"}
+          </button>
+          {isRunning && dispatch.workerSessionId ? (
+            <button
+              type="button"
+              data-testid={`dispatch-stop-btn-${dispatchMsgId}`}
+              disabled={busyActionId === dispatch.workerSessionId}
+              onClick={() => onStopWorker(dispatch.workerSessionId)}
+              className="apple-press inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-destructive hover:bg-destructive/10"
+            >
+              <Square size={10} fill="currentColor" />
+              <span>叫停</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {dispatchExpanded ? (
+        <pre
+          data-testid={`dispatch-prompt-panel-${dispatchMsgId}`}
+          className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg bg-background/80 p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground"
+        >
+          {stripInternalTaskJargon(dispatch.prompt)}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+function TimelineLearnedMemories({
+  updatesMsgId,
+  learned,
+  editingMemId,
+  editMemSummary,
+  editMemDetail,
+  onStartEditMem,
+  onChangeEditSummary,
+  onChangeEditDetail,
+  onCancelEditMem,
+  onPinMemory,
+  onUpdateMemory,
+  onDeleteMemory,
+}: {
+  updatesMsgId: string;
+  learned: MemoryItem[];
+  editingMemId: string | null;
+  editMemSummary: string;
+  editMemDetail: string;
+  onStartEditMem: (mem: MemoryItem) => void;
+  onChangeEditSummary: (v: string) => void;
+  onChangeEditDetail: (v: string) => void;
+  onCancelEditMem: () => void;
+  onPinMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
+  onUpdateMemory?:
+    | ((memoryId: string, body: { summary?: string; detail?: string }) => Promise<unknown>)
+    | undefined;
+  onDeleteMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
+}) {
+  if (learned.length === 0) return null;
+  return (
+    <div
+      data-testid={`timeline-learned-memories-${updatesMsgId}`}
+      className="mt-1.5 space-y-1.5 rounded-lg border border-border/60 bg-background/70 px-2.5 py-2 text-[11px]"
+    >
+      <div className="font-medium text-muted-foreground">本轮记下了：</div>
+      {learned.map((mem) => (
+        <div
+          key={mem.id}
+          data-testid={`learned-memory-${mem.id}`}
+          className="flex flex-wrap items-center justify-between gap-2"
+        >
+          {editingMemId === mem.id ? (
+            <div className="flex w-full flex-col gap-1">
+              <input
+                type="text"
+                maxLength={80}
+                data-testid={`learned-edit-summary-${mem.id}`}
+                value={editMemSummary}
+                onChange={(e) => onChangeEditSummary(e.target.value)}
+                className="rounded border border-input bg-background px-2 py-1 text-[11px] text-foreground"
+              />
+              <input
+                type="text"
+                data-testid={`learned-edit-detail-${mem.id}`}
+                value={editMemDetail}
+                onChange={(e) => onChangeEditDetail(e.target.value)}
+                className="rounded border border-input bg-background px-2 py-1 text-[11px] text-muted-foreground"
+              />
+              <div className="flex justify-end gap-1">
+                <button
+                  type="button"
+                  onClick={onCancelEditMem}
+                  className="rounded px-2 py-0.5 text-muted-foreground hover:bg-secondary"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid={`learned-edit-save-${mem.id}`}
+                  onClick={() => {
+                    const summary = editMemSummary.trim();
+                    if (!summary || !onUpdateMemory) return;
+                    void onUpdateMemory(mem.id, {
+                      summary,
+                      detail: editMemDetail.trim() || summary,
+                    }).then(onCancelEditMem);
+                  }}
+                  className="rounded bg-primary px-2 py-0.5 text-primary-foreground"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <span className="min-w-0 flex-1 text-foreground">
+                {mem.summary}
+                {mem.kind === "rule" ? (
+                  <span className="ml-1.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">
+                    已钉选硬规矩
+                  </span>
+                ) : null}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                {mem.kind !== "rule" && onPinMemory ? (
+                  <button
+                    type="button"
+                    data-testid={`pin-memory-btn-${mem.id}`}
+                    onClick={() => void onPinMemory(mem.id)}
+                    className="rounded px-1.5 py-0.5 text-primary hover:bg-primary/10"
+                  >
+                    钉选为硬规矩
+                  </button>
+                ) : null}
+                {onUpdateMemory ? (
+                  <button
+                    type="button"
+                    data-testid={`edit-memory-btn-${mem.id}`}
+                    onClick={() => onStartEditMem(mem)}
+                    className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                  >
+                    修改
+                  </button>
+                ) : null}
+                {onDeleteMemory ? (
+                  <button
+                    type="button"
+                    data-testid={`delete-memory-btn-${mem.id}`}
+                    onClick={() => void onDeleteMemory(mem.id)}
+                    className="rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10"
+                  >
+                    撤回
+                  </button>
+                ) : null}
+              </div>
+            </>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function TimelineUserMessage({
+  entryKey,
+  msg,
+  isWorkerSession,
+  firstUserEntryKey,
+  isHighlighted,
+  rewound,
+}: {
+  entryKey: string;
+  msg: MessageEntry;
+  isWorkerSession: boolean;
+  firstUserEntryKey: string | null;
+  isHighlighted: boolean;
+  rewound: boolean;
+}) {
+  const timestamp = timeFormatter.format(new Date(msg.createdAt));
+  const isOpeningDispatch =
+    isWorkerSession && (entryKey === firstUserEntryKey || /^<desk-brief\b/i.test(msg.text.trim()));
+  const displayText = isOpeningDispatch
+    ? formatOpeningDispatchText(msg.text)
+    : stripInternalTaskJargon(msg.text);
+  return (
+    <li
+      data-message-id={msg.id}
+      data-rewound={rewound ? "true" : undefined}
+      data-testid={isOpeningDispatch ? "worker-opening-dispatch-card" : undefined}
+      className={`flex list-none flex-col ${isOpeningDispatch ? "items-start" : "items-end"} ${rewound ? "opacity-50" : ""}`}
+    >
+      <div
+        className={`${
+          isOpeningDispatch
+            ? "w-full max-w-[92%] border border-primary/20 bg-primary/[0.04] px-4 py-3 text-foreground"
+            : "max-w-[82%] bg-chat-user px-4 py-2.5 text-chat-user-foreground"
+        } rounded-2xl text-body-sm leading-relaxed wrap-anywhere transition ${
+          isHighlighted ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
+        }`}
+      >
+        {isOpeningDispatch ? (
+          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-primary">
+            <Sparkles size={12} className="shrink-0" />
+            <span>秘书派发指令</span>
+          </div>
+        ) : null}
+        <div className={isOpeningDispatch ? "whitespace-pre-wrap" : undefined}>{displayText}</div>
+      </div>
+      <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
+        {isOpeningDispatch ? "秘书派发指令" : "你"} · {timestamp}
+        {rewound ? " · 已回退（模型不再读取）" : ""}
+      </span>
+    </li>
+  );
+}
+
+function TimelineAssistantMessage({
+  msg,
+  authorLabel,
+  isHighlighted,
+  rewound,
+}: {
+  msg: MessageEntry;
+  authorLabel: string;
+  isHighlighted: boolean;
+  rewound: boolean;
+}) {
+  const timestamp = timeFormatter.format(new Date(msg.createdAt));
+  const cleanedReply = stripInternalTaskJargon(msg.text);
+  return (
+    <li
+      data-message-id={msg.id}
+      data-rewound={rewound ? "true" : undefined}
+      className={`group/msg flex list-none flex-col items-start ${rewound ? "opacity-50" : ""}`}
+    >
+      <div
+        className={`w-full max-w-[92%] rounded-xl py-0.5 text-foreground transition ${
+          isHighlighted ? "bg-primary/10 px-2.5 ring-1 ring-primary/40" : ""
+        }`}
+      >
+        <div className="chat-prose">
+          <Markdown remarkPlugins={[remarkBreaks]}>{cleanedReply}</Markdown>
+        </div>
+      </div>
+      <div className="mt-1 flex items-center gap-2 px-0.5 text-[11px] text-faint-foreground">
+        <span className="tabular-nums">
+          {authorLabel} · {timestamp}
+          {rewound ? " · 已回退（模型不再读取）" : ""}
+        </span>
+      </div>
+    </li>
+  );
+}
+
+function TimelineLiveStream({ stream }: { stream: LiveThreadStream }) {
+  return (
+    <div data-testid="live-stream-bubble" className="py-1">
+      {stream.activities.length > 0 ? (
+        <div className="mb-2 flex flex-wrap items-center gap-1.5">
+          {stream.activities.slice(-3).map((step) => (
+            <span
+              key={step.id}
+              data-testid={step.phase === "started" ? "live-activity-indicator" : undefined}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                step.phase === "started"
+                  ? "bg-primary/12 text-primary"
+                  : "bg-secondary text-muted-foreground"
+              }`}
+            >
+              {step.phase === "started" ? <Loader2 size={11} className="animate-spin" /> : null}
+              <span>{step.phrase}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {stream.text ? (
+        <div className="chat-prose text-foreground">
+          <Markdown remarkPlugins={[remarkBreaks]}>{stream.text}</Markdown>
+        </div>
+      ) : null}
     </div>
   );
 }

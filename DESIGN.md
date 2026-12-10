@@ -3,7 +3,7 @@
 ## Visual World & Aesthetic Direction
 
 **Benchmark**: Kettu-calibrated physical surface, lighting, and depth system (`src/web/tokens.css`) paired with macOS-style vibrancy, hairline precision, and calm operational hierarchy.
-**Redesign Stance**: Complete replacement of the legacy gray-card-stack UI. Zero nested card clutter, zero gratuitous gradients, zero decorative AI chrome. Every pixel serves clarity, hierarchy, and calm operational control.
+**Design Stance**: Zero nested card clutter, zero gratuitous gradients, zero decorative AI chrome. Every pixel serves clarity, hierarchy, and calm operational control.
 
 ## Surface Hierarchy & Material System
 

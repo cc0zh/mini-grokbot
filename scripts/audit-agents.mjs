@@ -40,8 +40,8 @@ try {
   if (content.shift()?.line !== "# Repository rules") {
     throw new Error('start with "# Repository rules"');
   }
-  // A link to the scope document is context, not a repository rule.
-  if (/^\[[^\]]+\]\(docs\/handoff\.md\)$/.test(content[0]?.line ?? "")) content.shift();
+  // A link to the architecture document is context, not a repository rule.
+  if (/^\[[^\]]+\]\(docs\/ARCHITECTURE_MAP\.md\)$/.test(content[0]?.line ?? "")) content.shift();
   const header = content.shift();
   const separator = content.shift();
   if (
@@ -62,9 +62,9 @@ try {
     const [, rule, docsOnly, path] = row.exec(line) ?? [];
     previous = number;
     if (docsOnly) {
-      if (!docsOnlyRules.has(rule) || path !== "docs/handoff.md") {
+      if (!docsOnlyRules.has(rule) || path !== "docs/ARCHITECTURE_MAP.md") {
         throw new Error(
-          `line ${number}: docs-only is reserved for approved exceptions linked to docs/handoff.md; link this rule to its check`,
+          `line ${number}: docs-only is reserved for approved exceptions linked to docs/ARCHITECTURE_MAP.md; link this rule to its check`,
         );
       }
       docsOnlyCount++;

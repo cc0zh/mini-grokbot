@@ -11,12 +11,12 @@ import {
   memoryItemSchema,
   memorySummaryItemSchema,
 } from "../contracts/index.js";
-import { decodeText, encodeText, stmt } from "./storage-text.js";
+import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
 
-export function deriveMemorySummary(text: string): string {
+function deriveMemorySummary(text: string): string {
   const firstLine =
     text
       .split(/\r?\n/)
@@ -66,7 +66,7 @@ const toSummaryItem = (item: MemoryItem): MemorySummaryItem =>
     updatedAt: item.updatedAt,
   });
 
-export function syncMemoryFtsRow(
+function syncMemoryFtsRow(
   db: DatabaseSync,
   memoryId: string,
   summary: string,
@@ -80,7 +80,7 @@ export function syncMemoryFtsRow(
   );
 }
 
-export function deleteMemoryFtsRow(db: DatabaseSync, memoryId: string): void {
+function deleteMemoryFtsRow(db: DatabaseSync, memoryId: string): void {
   stmt(db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
 }
 
@@ -112,7 +112,7 @@ function insertMemoryRow(db: DatabaseSync, item: MemoryItem): MemoryItem {
 const escapeLike = (term: string) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
 const escapeFtsPhrase = (term: string) => `"${term.replaceAll('"', '""')}"`;
 
-export function migrateTopicMemoryDocIfNeeded(
+export function seedInitialTopicMemory(
   db: DatabaseSync,
   input: { topicId: string; memoryDoc: string; createdAt?: string },
 ): MemoryItem | null {
@@ -184,6 +184,11 @@ export function listMemoryItems(
   if (filter?.status && filter.status !== "all") {
     conditions.push("m.status = ?");
     params.push(filter.status);
+  }
+  if (!filter?.topicId && filter?.scope !== "global") {
+    conditions.push(
+      "(m.topic_id IS NULL OR EXISTS (SELECT 1 FROM topics t WHERE t.id = m.topic_id AND t.archived_at IS NULL))",
+    );
   }
 
   if (!query) {
@@ -279,6 +284,27 @@ export function readMemoryItemForActor(
   return { ok: true, item };
 }
 
+function resolveSupersedesTarget(
+  db: DatabaseSync,
+  supersedesId: string,
+  actorRole: "secretary" | "standalone" | "worker",
+  actorTopicId?: string,
+):
+  | { ok: true; item: MemoryItem }
+  | {
+      ok: false;
+      code: "memory_not_found" | "owner_rule_immutable" | "scope_forbidden" | "already_superseded";
+    } {
+  const target = getMemoryItemById(db, supersedesId);
+  if (!target) return { ok: false, code: "memory_not_found" };
+  if (target.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
+  if (actorRole === "worker" && (target.scope !== "topic" || target.topicId !== actorTopicId)) {
+    return { ok: false, code: "scope_forbidden" };
+  }
+  if (target.status === "superseded") return { ok: false, code: "already_superseded" };
+  return { ok: true, item: target };
+}
+
 export function upsertAgentMemoryItem(
   db: DatabaseSync,
   input: {
@@ -318,16 +344,14 @@ export function upsertAgentMemoryItem(
   }
   let supersededTarget: MemoryItem | null = null;
   if (input.supersedesId) {
-    supersededTarget = getMemoryItemById(db, input.supersedesId);
-    if (!supersededTarget) return { ok: false, code: "memory_not_found" };
-    if (supersededTarget.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
-    if (
-      input.actorRole === "worker" &&
-      (supersededTarget.scope !== "topic" || supersededTarget.topicId !== input.actorTopicId)
-    ) {
-      return { ok: false, code: "scope_forbidden" };
-    }
-    if (supersededTarget.status === "superseded") return { ok: false, code: "already_superseded" };
+    const targetRes = resolveSupersedesTarget(
+      db,
+      input.supersedesId,
+      input.actorRole,
+      input.actorTopicId,
+    );
+    if (!targetRes.ok) return targetRes;
+    supersededTarget = targetRes.item;
   }
   const ts = nowIso();
   const created = insertMemoryRow(
@@ -467,17 +491,37 @@ export function deleteOwnerMemoryItem(
 export function revertAgentMemoryItem(
   db: DatabaseSync,
   memoryId: string,
+  options?: { doNotRestoreIds?: ReadonlySet<string>; cutoffCreatedAt?: string },
 ): { ok: true; item: MemoryItem; restoredIds: string[] } | { ok: false; code: "memory_not_found" } {
   const existing = getMemoryItemById(db, memoryId);
-  if (!existing) return { ok: false, code: "memory_not_found" };
+  if (existing?.source !== "agent_inferred" || existing.kind === "rule") {
+    return { ok: false, code: "memory_not_found" };
+  }
   const ts = nowIso();
-  const restoredIds = stmt(db, "SELECT id FROM memory_items WHERE superseded_by = ?")
-    .all(memoryId)
-    .map((r) => String(r.id));
-  stmt(
-    db,
-    "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE superseded_by = ?",
-  ).run(ts, memoryId);
+  const prevRows = stmt(db, "SELECT id, created_at FROM memory_items WHERE superseded_by = ?").all(
+    memoryId,
+  );
+  const restoredIds: string[] = [];
+  for (const row of prevRows) {
+    const prevId = String(row.id);
+    const prevCreatedAt = String(row.created_at ?? "");
+    const blockedBySet = Boolean(options?.doNotRestoreIds?.has(prevId));
+    const blockedByCutoff = Boolean(
+      options?.cutoffCreatedAt && prevCreatedAt >= options.cutoffCreatedAt,
+    );
+    if (blockedBySet || blockedByCutoff) {
+      stmt(db, "UPDATE memory_items SET superseded_by = NULL, updated_at = ? WHERE id = ?").run(
+        ts,
+        prevId,
+      );
+      continue;
+    }
+    stmt(
+      db,
+      "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE id = ?",
+    ).run(ts, prevId);
+    restoredIds.push(prevId);
+  }
   stmt(db, "UPDATE memory_items SET status = 'superseded', updated_at = ? WHERE id = ?").run(
     ts,
     memoryId,
@@ -531,8 +575,9 @@ export function listAgentMemoriesAfterCheckpoint(
      WHERE scope = 'topic'
        AND topic_id = ?
        AND source = 'agent_inferred'
+       AND kind <> 'rule'
        AND status = 'active'
-       AND created_at > ?
+       AND created_at >= ?
        AND (checkpoint_id IS NULL OR checkpoint_id <> ?)
      ORDER BY created_at DESC, rowid DESC`,
   )

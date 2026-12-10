@@ -1,4 +1,22 @@
-import type { DeskSnapshot, MemoryItem } from "../../contracts/index.js";
+import {
+  DESK_DISPATCH_END_MARKER,
+  DESK_DISPATCH_MARKER,
+  DESK_UPDATES_CLOSE_TAG,
+  DESK_UPDATES_OPEN_TAG,
+  type DeskSnapshot,
+  type MemoryItem,
+} from "../../contracts/index.js";
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+}
+
+const DESK_DISPATCH_JSON_RE = new RegExp(
+  `^${escapeRegExp(DESK_DISPATCH_MARKER)}\\s*\\n([\\s\\S]*?)\\n${escapeRegExp(DESK_DISPATCH_END_MARKER)}$`,
+);
+const DESK_UPDATES_RE = new RegExp(
+  `^${escapeRegExp(DESK_UPDATES_OPEN_TAG)}\\s+([^>]*)>([\\s\\S]*?)${escapeRegExp(DESK_UPDATES_CLOSE_TAG)}$`,
+);
 
 const DESK_NAV_STORAGE_KEY = "mini-grokbot.desk-nav-state";
 
@@ -107,6 +125,23 @@ export function parseDeskDispatch(text: string): {
   prompt: string;
 } | null {
   const trimmed = text.trim();
+  const jsonMatch = DESK_DISPATCH_JSON_RE.exec(trimmed);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[1] ?? "") as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const rec = parsed as Record<string, unknown>;
+      return {
+        topicId: typeof rec.topicId === "string" ? rec.topicId : "",
+        topicTitle: typeof rec.topicTitle === "string" ? rec.topicTitle : "",
+        workerSessionId: typeof rec.workerSessionId === "string" ? rec.workerSessionId : "",
+        brief: typeof rec.brief === "string" ? rec.brief : "",
+        prompt: typeof rec.prompt === "string" ? rec.prompt.trim() : "",
+      };
+    } catch {
+      return null;
+    }
+  }
   const match = /^<desk-dispatch\s+([^>]*)>([\s\S]*?)<\/desk-dispatch>$/.exec(trimmed);
   if (!match) return null;
   const attrs = match[1] ?? "";
@@ -132,7 +167,7 @@ export function parseDeskUpdates(text: string): {
   }>;
 } | null {
   const trimmed = text.trim();
-  const match = /^<desk-updates\s+([^>]*)>([\s\S]*?)<\/desk-updates>$/.exec(trimmed);
+  const match = DESK_UPDATES_RE.exec(trimmed);
   if (!match) return null;
   const attrs = match[1] ?? "";
   const body = match[2] ?? "";

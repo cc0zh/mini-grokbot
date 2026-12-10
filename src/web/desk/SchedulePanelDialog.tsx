@@ -24,35 +24,35 @@ function defaultRunAtLocal(): string {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
+function formatEveryCadence(raw: string): string | null {
+  const everyMatch = /^every:(\d+)(s|m|h)$/i.exec(raw);
+  if (!everyMatch) return null;
+  const count = Number.parseInt(everyMatch[1] ?? "0", 10);
+  const unit = (everyMatch[2] ?? "").toLowerCase();
+  if (unit === "h") return count === 1 ? "每小时" : `每 ${count} 小时`;
+  if (unit === "m") return `每 ${count} 分钟`;
+  return unit === "s" ? `每 ${count} 秒` : null;
+}
+
+function formatDailyCadence(raw: string): string | null {
+  const dailyMatch = /^daily:(\d{1,2}):(\d{2})$/i.exec(raw);
+  const cronMatch = dailyMatch ? null : /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/.exec(raw);
+  const hourStr = dailyMatch ? dailyMatch[1] : cronMatch?.[2];
+  const minStr = dailyMatch ? dailyMatch[2] : cronMatch?.[1];
+  if (!hourStr || !minStr) return null;
+  const hour = Number.parseInt(hourStr, 10);
+  const minute = Number.parseInt(minStr, 10);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return `每天 ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
 function formatCadenceLabel(schedule: Schedule): string {
   if (schedule.kind === "once") {
     return schedule.runAt ? `单次 · ${dateTimeFormatter.format(new Date(schedule.runAt))}` : "单次";
   }
   const raw = (schedule.cronExpr ?? "").trim();
-  const everyMatch = /^every:(\d+)(s|m|h)$/i.exec(raw);
-  if (everyMatch) {
-    const count = Number.parseInt(everyMatch[1] ?? "0", 10);
-    const unit = (everyMatch[2] ?? "").toLowerCase();
-    if (unit === "h") return count === 1 ? "每小时" : `每 ${count} 小时`;
-    if (unit === "m") return `每 ${count} 分钟`;
-    if (unit === "s") return `每 ${count} 秒`;
-  }
-  const dailyMatch = /^daily:(\d{1,2}):(\d{2})$/i.exec(raw);
-  if (dailyMatch) {
-    const hour = Number.parseInt(dailyMatch[1] ?? "-1", 10);
-    const minute = Number.parseInt(dailyMatch[2] ?? "-1", 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return `每天 ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-    }
-  }
-  const cronDailyMatch = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/.exec(raw);
-  if (cronDailyMatch) {
-    const minute = Number.parseInt(cronDailyMatch[1] ?? "-1", 10);
-    const hour = Number.parseInt(cronDailyMatch[2] ?? "-1", 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return `每天 ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-    }
-  }
+  const formatted = formatEveryCadence(raw) ?? formatDailyCadence(raw);
+  if (formatted) return formatted;
   const found = CADENCE_OPTIONS.find((opt) => opt.value === raw);
   if (found) return found.label;
   return raw ? `周期 · ${raw}` : "周期";

@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CAPABILITY_PACK_IDS,
   deskContextTelemetrySchema,
   deskSessionSnapshotSchema,
-  V1_CAPABILITY_PACK_IDS,
 } from "../../../dist/contracts/index.js";
 import { createService } from "../../../dist/transport/service.js";
 import {
@@ -115,13 +115,13 @@ export default async function verifyContextTelemetry() {
 
     const sysTools0 = tel0.segments.find((s) => s.id === "system_tools");
     const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
-    assert.equal(sysTools0?.details.length, 6, "Secretary has 6 control tools");
+    assert.equal(sysTools0?.details.length, 7, "Secretary has 7 control tools");
     assert.equal(capTools0?.details.length, 2, "Secretary has 2 memory tools");
 
     // 2. Topic + scoped rule populates rules segment when ?topicId= is passed
     const createdTopic = await api(service.app, "POST", "/api/v1/desk/topics", {
       title: "上下文遥测项目",
-      capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
       autoDispatch: true,
     });
     assert.equal(createdTopic.status, 201);

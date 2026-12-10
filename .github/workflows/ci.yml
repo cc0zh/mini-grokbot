@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, "v2/**"]
+    branches: [main]
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -23,13 +23,13 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm arch:check
-      - run: pnpm run audit:v2
+      - run: pnpm run audit:invariants
       - run: pnpm lint
       - run: node scripts/audit-agents.mjs
       - run: pnpm typecheck
       - run: pnpm build
       - run: node scripts/verify-pbt.mjs
-      - run: node scripts/verify-bot-team.mjs
+      - run: node scripts/verify-desk.mjs
 
   desk-e2e:
     name: desk-e2e

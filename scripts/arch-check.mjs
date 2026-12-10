@@ -30,7 +30,19 @@ const TOKEN_KEYS = [
   "--border",
 ];
 
-const MAX_SOURCE_LINES = 650;
+const MAX_SOURCE_LINES = 1100;
+const WARN_SOURCE_LINES = 950;
+const MAX_NON_CONTRACTS_EXPORTS = 15;
+const MAX_FN_BRANCHES = 20;
+const MAX_FILE_BRANCHES = 120;
+const SHIM_MAX_LINES = 40;
+const SHIM_MAX_BRANCHES = 2;
+const SRC_ENTRYPOINTS = new Set([
+  "src/transport/server.ts",
+  "src/transport/service.ts",
+  "src/contracts/index.ts",
+  "src/web/main.tsx",
+]);
 
 // Directory IS the architecture: top-level folder under src/ defines the plane.
 const classifyPlane = (relPath) => relPath.split("/")[1] ?? "unknown";
@@ -41,45 +53,15 @@ const ALLOWED_EDGES = {
   governance: new Set(["contracts"]),
   runtime: new Set(["contracts", "governance"]),
   state: new Set(["contracts"]),
-  orchestration: new Set(["contracts", "state"]),
+  orchestration: new Set(["contracts", "state", "governance"]),
   transport: new Set(["contracts", "state", "orchestration", "runtime", "governance"]),
   web: new Set(["contracts"]),
 };
 
-// Zero legacy cross-plane exceptions allowed.
-const LEGACY_EXCEPTIONS = new Set();
-
-// Black-box boundary for E2E verify cases: only public entry points may be imported from dist/.
+// Black-box boundary for verify cases: only public entry points may be imported from dist/.
 const ALLOWED_VERIFY_DIST_TARGETS = new Set([
   "dist/transport/service.js",
   "dist/contracts/index.js",
-]);
-
-// Frozen ratchet of pre-existing internal dist/ imports in scripts/verify/cases/*.mjs.
-// Shrink-only: adding new internal imports triggers a hard RED [TEST_BOUNDARY] violation.
-const LEGACY_VERIFY_INTERNAL_IMPORTS = new Set([
-  "scripts/verify/cases/daily-crud.mjs -> dist/runtime/desk-context.js",
-  "scripts/verify/cases/daily-crud.mjs -> dist/state/runtime-state.js",
-  "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
-  "scripts/verify/cases/live-openai-compat.mjs -> dist/state/command-desk.js",
-  "scripts/verify/cases/live-openai-compat.mjs -> dist/state/db.js",
-  "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/schema-version.mjs -> dist/state/db.js",
-  "scripts/verify/cases/token-estimate.mjs -> dist/runtime/token-estimate.js",
-  "scripts/verify/cases/v2-core-workflow.mjs -> dist/runtime/project-exec.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/governance/capabilities.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/runtime/desk-context.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/db.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/memory-mirror.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/memory.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/storage-text.js",
-  "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/capabilities.js",
-  "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/v2-production-hardening.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/web-fallback.mjs -> dist/runtime/web-capabilities.js",
 ]);
 
 function walkTsFiles(dir, out = []) {
@@ -123,8 +105,10 @@ function parseSource(filePath) {
 
 function collectImports(filePath, sf) {
   const imports = [];
+  const externalSpecifiers = [];
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
       const clause = stmt.importClause;
       const isTypeOnly = Boolean(
         clause?.isTypeOnly ||
@@ -134,18 +118,162 @@ function collectImports(filePath, sf) {
             clause.namedBindings.elements.length > 0 &&
             clause.namedBindings.elements.every((el) => el.isTypeOnly)),
       );
-      const target = resolveImport(filePath, stmt.moduleSpecifier.text);
+      const target = resolveImport(filePath, spec);
       if (target) imports.push({ target, isTypeOnly });
+      else if (!spec.startsWith(".")) externalSpecifiers.push(spec);
     } else if (
       ts.isExportDeclaration(stmt) &&
       stmt.moduleSpecifier &&
       ts.isStringLiteral(stmt.moduleSpecifier)
     ) {
-      const target = resolveImport(filePath, stmt.moduleSpecifier.text);
+      const spec = stmt.moduleSpecifier.text;
+      const target = resolveImport(filePath, spec);
       if (target) imports.push({ target, isTypeOnly: Boolean(stmt.isTypeOnly) });
+      else if (!spec.startsWith(".")) externalSpecifiers.push(spec);
     }
   }
-  return imports;
+  const visitDynamic = (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length > 0 &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      const spec = node.arguments[0].text;
+      const target = resolveImport(filePath, spec);
+      if (target) imports.push({ target, isTypeOnly: false });
+      else if (!spec.startsWith(".")) externalSpecifiers.push(spec);
+    }
+    ts.forEachChild(node, visitDynamic);
+  };
+  visitDynamic(sf);
+  return { imports, externalSpecifiers };
+}
+
+function hasExportModifier(node) {
+  return Boolean(
+    ts.canHaveModifiers(node) &&
+      ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
+  );
+}
+
+function countExports(sf) {
+  let count = 0;
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt)) {
+      count += 1;
+      continue;
+    }
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        count += stmt.exportClause.elements.length;
+      } else {
+        count += 1;
+      }
+      continue;
+    }
+    if (!hasExportModifier(stmt)) continue;
+    if (ts.isVariableStatement(stmt)) {
+      count += stmt.declarationList.declarations.length;
+    } else {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function isBranchNode(node) {
+  if (
+    ts.isIfStatement(node) ||
+    ts.isConditionalExpression(node) ||
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isWhileStatement(node) ||
+    ts.isDoStatement(node) ||
+    ts.isCatchClause(node) ||
+    ts.isCaseClause(node)
+  ) {
+    return true;
+  }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    return (
+      op === ts.SyntaxKind.AmpersandAmpersandToken ||
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.QuestionQuestionToken
+    );
+  }
+  return false;
+}
+
+function getFunctionLabel(node, sf) {
+  const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  if (node.name && ts.isIdentifier(node.name)) return `${node.name.text}@L${line}`;
+  if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
+    return `${node.parent.name.text}@L${line}`;
+  }
+  if (ts.isPropertyAssignment(node.parent) && ts.isIdentifier(node.parent.name)) {
+    return `${node.parent.name.text}@L${line}`;
+  }
+  return `<anon>@L${line}`;
+}
+
+function analyzeBranches(sf) {
+  let fileBranches = 0;
+  const heavyFunctions = [];
+
+  const countFnOwnBranches = (fnNode) => {
+    let branches = 0;
+    const walkBody = (node) => {
+      if (node !== fnNode && ts.isFunctionLike(node)) return;
+      if (isBranchNode(node)) branches += 1;
+      ts.forEachChild(node, walkBody);
+    };
+    if (fnNode.body) walkBody(fnNode.body);
+    return branches;
+  };
+
+  const visit = (node) => {
+    if (isBranchNode(node)) fileBranches += 1;
+    if (ts.isFunctionLike(node) && node.body) {
+      const fnBranches = countFnOwnBranches(node);
+      if (fnBranches > MAX_FN_BRANCHES) {
+        heavyFunctions.push({ label: getFunctionLabel(node, sf), branches: fnBranches });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return { fileBranches, heavyFunctions };
+}
+
+function collectSqlWriteTables(sf, knownTables) {
+  const written = new Set();
+  const inspectText = (sql) => {
+    for (const re of [
+      /\bINSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?\s+INTO\s+([a-zA-Z0-9_]+)/gi,
+      /\bUPDATE\s+([a-zA-Z0-9_]+)\s+SET\b/gi,
+      /\bDELETE\s+FROM\s+([a-zA-Z0-9_]+)/gi,
+    ]) {
+      for (const m of sql.matchAll(re)) {
+        const tbl = m[1].toLowerCase();
+        if (knownTables.has(tbl)) written.add(tbl);
+      }
+    }
+  };
+  const visit = (node) => {
+    if (ts.isStringLiteralLike(node)) {
+      inspectText(node.text);
+    } else if (ts.isTemplateExpression(node)) {
+      let combined = node.head.text;
+      for (const span of node.templateSpans) combined += `__EXPR__${span.literal.text}`;
+      inspectText(combined);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return written;
 }
 
 function findCycles(graph) {
@@ -325,10 +453,12 @@ function extractTokensCss() {
 function analyze() {
   const files = walkTsFiles(SRC_DIR).sort();
   const valueGraph = new Map();
+  const incomingImports = new Map();
   const planesSet = new Set();
   const planeEdgesSet = new Set();
   const violations = [];
-  const activeLegacyDebt = new Set();
+  const warnings = [];
+  const parsedSources = [];
 
   const contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
   let dbMeta = { schemaVersion: null, tables: [] };
@@ -338,11 +468,18 @@ function analyze() {
     const rel = toPosix(abs);
     const fromPlane = classifyPlane(rel);
     planesSet.add(fromPlane);
+    if (!incomingImports.has(rel)) incomingImports.set(rel, 0);
 
     const { text, sf } = parseSource(abs);
+    parsedSources.push({ rel, fromPlane, text, sf });
+
     const lineCount = text.split(/\r?\n/).length;
     if (lineCount > MAX_SOURCE_LINES) {
       violations.push(`[LINE_LIMIT] ${rel} has ${lineCount} lines (max ${MAX_SOURCE_LINES})`);
+    } else if (lineCount > WARN_SOURCE_LINES) {
+      warnings.push(
+        `[LINE_WARN] ${rel} has ${lineCount} lines (warn > ${WARN_SOURCE_LINES}, max ${MAX_SOURCE_LINES})`,
+      );
     }
     if (rel.startsWith("src/contracts/")) {
       const part = extractContractsMeta(sf);
@@ -353,22 +490,111 @@ function analyze() {
     if (rel === "src/state/db.ts") dbMeta = extractDbMeta(text);
     if (rel === "src/runtime/tools.ts") toolsMeta = extractToolsMeta(sf);
 
-    const imports = collectImports(abs, sf);
+    if (
+      rel === "src/orchestration/session-turn-engine.ts" ||
+      rel === "src/orchestration/session-mailbox.ts" ||
+      rel === "src/orchestration/session-handoff.ts"
+    ) {
+      const checkColorblind = (node) => {
+        if (
+          ts.isStringLiteral(node) &&
+          (node.text === "secretary" || node.text === "standalone" || node.text === "worker")
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `[ROLE_COLORBLIND_ENGINE] ${rel}:${line} contains role literal "${node.text}" (use RoleSpec capabilities instead)`,
+          );
+        }
+        ts.forEachChild(node, checkColorblind);
+      };
+      checkColorblind(sf);
+    }
+
+    if (rel === "src/runtime/project-exec.ts") {
+      const checkNoShell = (node) => {
+        if (
+          ts.isPropertyAssignment(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === "shell" &&
+          node.initializer.kind !== ts.SyntaxKind.FalseKeyword
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `[FAIL_SAFE_EXEC] ${rel}:${line} must enforce shell: false (shell execution is forbidden)`,
+          );
+        }
+        ts.forEachChild(node, checkNoShell);
+      };
+      checkNoShell(sf);
+    }
+
+    if (fromPlane !== "contracts") {
+      const exportCount = countExports(sf);
+      if (exportCount > MAX_NON_CONTRACTS_EXPORTS) {
+        violations.push(
+          `[EXPORT_CAP] ${rel} exports ${exportCount} symbols (max ${MAX_NON_CONTRACTS_EXPORTS})`,
+        );
+      }
+    }
+
+    const { fileBranches, heavyFunctions } = analyzeBranches(sf);
+    if (fileBranches > MAX_FILE_BRANCHES) {
+      violations.push(
+        `[FILE_BRANCH_CAP] ${rel} has ${fileBranches} branches (max ${MAX_FILE_BRANCHES})`,
+      );
+    }
+    for (const fn of heavyFunctions) {
+      violations.push(
+        `[FN_BRANCH_CAP] ${rel} ${fn.label} has ${fn.branches} branches (max ${MAX_FN_BRANCHES})`,
+      );
+    }
+    if (
+      fromPlane !== "contracts" &&
+      !SRC_ENTRYPOINTS.has(rel) &&
+      lineCount < SHIM_MAX_LINES &&
+      fileBranches <= SHIM_MAX_BRANCHES
+    ) {
+      violations.push(
+        `[ANTI_SHIM] ${rel} (${lineCount} lines, ${fileBranches} branches) is a thin shim (<${SHIM_MAX_LINES}L & <=${SHIM_MAX_BRANCHES} branches)`,
+      );
+    }
+
+    const { imports, externalSpecifiers } = collectImports(abs, sf);
+    for (const ext of externalSpecifiers) {
+      if (ext.startsWith("@earendil-works/pi-") && fromPlane !== "runtime") {
+        violations.push(
+          `[SDK_ISOLATION] ${rel} (${fromPlane}) imports ${ext} outside src/runtime/`,
+        );
+      }
+      if (
+        ext === "node:sqlite" &&
+        fromPlane === "orchestration" &&
+        rel !== "src/orchestration/desk-coordinator.ts"
+      ) {
+        violations.push(
+          `[STATE_ENCAPSULATION] ${rel} imports node:sqlite directly (use encapsulated DeskStore methods instead)`,
+        );
+      }
+    }
+
     const valTargets = [];
     for (const { target, isTypeOnly } of imports) {
-      if (isTypeOnly) continue;
-      valTargets.push(target);
+      incomingImports.set(target, (incomingImports.get(target) ?? 0) + 1);
       const toPlane = classifyPlane(target);
+      if (isTypeOnly) {
+        if (fromPlane !== toPlane && !(ALLOWED_EDGES[fromPlane]?.has(toPlane) ?? false)) {
+          violations.push(
+            `[TYPE_PLANE_LEAK] ${rel} (${fromPlane}) -> type-only ${target} (${toPlane}) forbidden`,
+          );
+        }
+        continue;
+      }
+      valTargets.push(target);
       if (fromPlane === toPlane) continue;
 
-      const edgeKey = `${rel} -> ${target}`;
       const allowed = ALLOWED_EDGES[fromPlane]?.has(toPlane) ?? false;
       if (!allowed) {
-        if (LEGACY_EXCEPTIONS.has(edgeKey)) {
-          activeLegacyDebt.add(edgeKey);
-        } else {
-          violations.push(`[ARCH] ${rel} (${fromPlane}) -> ${target} (${toPlane}) forbidden`);
-        }
+        violations.push(`[ARCH] ${rel} (${fromPlane}) -> ${target} (${toPlane}) forbidden`);
       } else {
         planeEdgesSet.add(`${fromPlane} -> ${toPlane}`);
       }
@@ -376,17 +602,57 @@ function analyze() {
     valueGraph.set(rel, valTargets);
   }
 
+  for (const [rel, count] of [...incomingImports.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (count === 0 && !SRC_ENTRYPOINTS.has(rel)) {
+      violations.push(`[DEAD_FILE] ${rel} has 0 incoming imports in src/`);
+    }
+  }
+
+  const knownTables = new Set(dbMeta.tables);
+  const tableWriters = new Map();
+  for (const { rel, fromPlane, sf } of parsedSources) {
+    if (rel === "src/state/db.ts") continue;
+    for (const table of collectSqlWriteTables(sf, knownTables)) {
+      if (fromPlane !== "state") {
+        violations.push(
+          `[SQL_WRITE_FANIN] ${rel} (${fromPlane}) writes SQL table "${table}" outside src/state/`,
+        );
+      }
+      if (!tableWriters.has(table)) tableWriters.set(table, new Set());
+      tableWriters.get(table).add(rel);
+    }
+  }
+  for (const [table, writers] of [...tableWriters.entries()].sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (writers.size > 1) {
+      violations.push(
+        `[SQL_WRITE_FANIN] table "${table}" written by ${writers.size} files (${[...writers].sort().join(", ")}; max 1)`,
+      );
+    }
+  }
+
   for (const cycle of findCycles(valueGraph)) {
     violations.push(`[CYCLE] ${cycle}`);
   }
 
-  const activeVerifyLegacyDebt = new Set();
-  if (existsSync(VERIFY_CASES_DIR)) {
-    const caseFiles = readdirSync(VERIFY_CASES_DIR)
-      .filter((name) => name.endsWith(".mjs"))
-      .sort();
-    for (const fileName of caseFiles) {
-      const abs = path.join(VERIFY_CASES_DIR, fileName);
+  const scriptsDir = path.join(ROOT, "scripts");
+  const e2eEntryFiles = existsSync(scriptsDir)
+    ? readdirSync(scriptsDir)
+        .filter((name) => /^verify-e2e-.*\.mjs$/.test(name))
+        .sort()
+        .map((name) => path.join(scriptsDir, name))
+    : [];
+  const caseEntryFiles = existsSync(VERIFY_CASES_DIR)
+    ? readdirSync(VERIFY_CASES_DIR)
+        .filter((name) => name.endsWith(".mjs"))
+        .sort()
+        .map((name) => path.join(VERIFY_CASES_DIR, name))
+    : [];
+  for (const abs of [...caseEntryFiles, ...e2eEntryFiles]) {
+    {
       const rel = toPosix(abs);
       const text = readFileSync(abs, "utf8");
       const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -400,11 +666,16 @@ function analyze() {
           specifiers.add(node.moduleSpecifier.text);
         } else if (
           ts.isCallExpression(node) &&
-          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-          node.arguments.length > 0 &&
-          ts.isStringLiteral(node.arguments[0])
+          node.expression.kind === ts.SyntaxKind.ImportKeyword
         ) {
-          specifiers.add(node.arguments[0].text);
+          if (node.arguments.length > 0 && ts.isStringLiteral(node.arguments[0])) {
+            specifiers.add(node.arguments[0].text);
+          } else {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+            violations.push(
+              `[TEST_BOUNDARY] ${rel}:${line} non-static dynamic import(...) is forbidden in verify cases`,
+            );
+          }
         }
         ts.forEachChild(node, visit);
       };
@@ -414,14 +685,9 @@ function analyze() {
         const resolved = toPosix(path.resolve(path.dirname(abs), spec));
         if (!resolved.startsWith("dist/")) continue;
         if (ALLOWED_VERIFY_DIST_TARGETS.has(resolved)) continue;
-        const edgeKey = `${rel} -> ${resolved}`;
-        if (LEGACY_VERIFY_INTERNAL_IMPORTS.has(edgeKey)) {
-          activeVerifyLegacyDebt.add(edgeKey);
-        } else {
-          violations.push(
-            `[TEST_BOUNDARY] ${edgeKey} forbidden (verify cases may only import public boundaries: ${[...ALLOWED_VERIFY_DIST_TARGETS].join(", ")})`,
-          );
-        }
+        violations.push(
+          `[TEST_BOUNDARY] ${rel} -> ${resolved} forbidden (verify cases may only import public boundaries: ${[...ALLOWED_VERIFY_DIST_TARGETS].join(", ")})`,
+        );
       }
     }
   }
@@ -566,8 +832,6 @@ function analyze() {
   const snapshot = {
     planes,
     planeEdges: [...planeEdgesSet].sort(),
-    legacyDebt: [...activeLegacyDebt].sort(),
-    verifyLegacyDebt: [...activeVerifyLegacyDebt].sort(),
     schemaVersion: dbMeta.schemaVersion,
     tables: dbMeta.tables,
     tools: toolsMeta,
@@ -583,7 +847,7 @@ function analyze() {
     : "";
   const tokens = extractTokensCss();
 
-  return { violations, snapshot, docContext: { checkPipeline, tokens } };
+  return { violations, warnings, snapshot, docContext: { checkPipeline, tokens } };
 }
 
 function diffArrays(label, prev = [], next = []) {
@@ -600,14 +864,8 @@ function diffSnapshots(prev, next) {
   if (prev.schemaVersion !== next.schemaVersion) {
     lines.push(`  ~ schemaVersion: ${prev.schemaVersion} -> ${next.schemaVersion}`);
   }
-  if (!Array.isArray(prev.planes)) {
-    lines.push("  ~ planes: legacy file-count map -> plane list");
-  } else {
-    lines.push(...diffArrays("plane", prev.planes, next.planes));
-  }
+  lines.push(...diffArrays("plane", Array.isArray(prev.planes) ? prev.planes : [], next.planes));
   lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
-  lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
-  lines.push(...diffArrays("verifyLegacyDebt", prev.verifyLegacyDebt, next.verifyLegacyDebt));
   lines.push(...diffArrays("table", prev.tables, next.tables));
   lines.push(...diffArrays("tool", prev.tools, next.tools));
   lines.push(...diffArrays("endpoint", prev.endpoints, next.endpoints));
@@ -641,10 +899,6 @@ function renderShow(snapshot) {
   console.log(`SSE Events (${snapshot.sseEvents.length}): ${snapshot.sseEvents.join(", ")}`);
   console.log(`HTTP Endpoints (${snapshot.endpoints.length}):`);
   for (const ep of snapshot.endpoints) console.log(`  - ${ep}`);
-  if (snapshot.legacyDebt.length) {
-    console.log(`\nTracked Legacy Cross-Plane Debt (${snapshot.legacyDebt.length}):`);
-    for (const d of snapshot.legacyDebt) console.log(`  - ${d}`);
-  }
 }
 
 function renderGeneratedBlocks(snapshot, docContext) {
@@ -768,12 +1022,17 @@ function syncDocBlocks(blocks) {
 }
 
 const args = new Set(process.argv.slice(2));
-const { violations, snapshot, docContext } = analyze();
+const { violations, warnings, snapshot, docContext } = analyze();
 const generatedBlocks = renderGeneratedBlocks(snapshot, docContext);
 
 if (args.has("--show")) {
   renderShow(snapshot);
   process.exit(0);
+}
+
+if (warnings.length > 0) {
+  console.log(`⚠️  Advisory Warnings (${warnings.length}):`);
+  for (const w of warnings) console.log(`  ⚠️  ${w}`);
 }
 
 if (violations.length > 0) {

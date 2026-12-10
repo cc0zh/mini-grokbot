@@ -1,0 +1,675 @@
+import { createHash } from "node:crypto";
+import type {
+  DeskBlockedToolAttempt,
+  DeskQueuedUpdate,
+  DeskQueuedUpdateKind,
+  DeskSseEventName,
+  DeskUpdateReason,
+  RunFailure,
+  RunOwnerKind,
+  SessionKind,
+  WorkerReceipt,
+  WorkerState,
+} from "../contracts/index.js";
+import {
+  type AttentionMutationPlan,
+  AttentionPolicy,
+  FailurePolicy,
+  type ReceiptAttentionPayload,
+  type RoleCapabilities,
+} from "./execution-policies.js";
+
+/* -------------------------------------------------------------------------- */
+/* 1. Algebraic Effects as Data (Interpreted strictly post-transaction)       */
+/* -------------------------------------------------------------------------- */
+
+export type KernelEffect =
+  | {
+      readonly type: "abort_live_handle";
+      readonly threadId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly type: "steer_live_handle";
+      readonly threadId: string;
+      readonly text: string;
+    }
+  | {
+      readonly type: "spawn_turn";
+      readonly threadId: string;
+      readonly runId: string;
+      readonly epoch: number;
+      readonly ownerKind: RunOwnerKind;
+      readonly inputText: string;
+      readonly preferredTopicId?: string;
+    }
+  | {
+      readonly type: "drain_mailbox";
+      readonly threadId: string;
+    }
+  | {
+      readonly type: "emit_sse";
+      readonly event: DeskSseEventName;
+      readonly data: Record<string, unknown>;
+    }
+  | {
+      readonly type: "emit_desk_update";
+      readonly reason: DeskUpdateReason;
+      readonly refs: {
+        readonly topicId?: string | null;
+        readonly threadId?: string | null;
+        readonly workerSessionId?: string | null;
+        readonly attentionItemId?: string | null;
+      };
+    }
+  | {
+      readonly type: "sync_memory_mirror";
+      readonly scope: "global" | "topic";
+      readonly topicId?: string;
+    }
+  | {
+      readonly type: "roll_compaction";
+      readonly threadId: string;
+      readonly epoch: number;
+      readonly forceOverflow?: boolean;
+    };
+
+/* -------------------------------------------------------------------------- */
+/* 2. Mailbox Signal Coalescing & Human Focus Preemption (Pure Reducer)       */
+/* -------------------------------------------------------------------------- */
+
+function computeSignalFingerprint(update: {
+  readonly kind: string;
+  readonly topicId: string;
+  readonly workerSessionId?: string | null;
+  readonly summary: string;
+  readonly blocker?: string | null;
+  readonly needsUserInput?: string | null;
+  readonly checkpointId?: string | null;
+}): string {
+  const canonical = JSON.stringify([
+    update.kind,
+    update.topicId,
+    update.workerSessionId ?? "",
+    update.summary.trim(),
+    update.blocker ?? "",
+    update.needsUserInput ?? "",
+    update.checkpointId ?? "",
+  ]);
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+}
+
+export type NoticeCoalesceDecision =
+  | { readonly action: "coalesce_noop"; readonly fingerprint: string }
+  | {
+      readonly action: "upsert";
+      readonly fingerprint: string;
+      readonly wake: boolean;
+      readonly effects: readonly KernelEffect[];
+    };
+
+function decideNoticeCoalescing(
+  targetThreadId: string,
+  existing: { readonly fingerprint: string; readonly wake: boolean } | null,
+  incoming: DeskQueuedUpdate,
+): NoticeCoalesceDecision {
+  const fingerprint = computeSignalFingerprint(incoming);
+  if (
+    existing &&
+    existing.fingerprint === fingerprint &&
+    (existing.wake || !incoming.wakeSecretary)
+  ) {
+    return { action: "coalesce_noop", fingerprint };
+  }
+  const wake = incoming.wakeSecretary;
+  const effects: KernelEffect[] = wake ? [{ type: "drain_mailbox", threadId: targetThreadId }] : [];
+  return { action: "upsert", fingerprint, wake, effects };
+}
+
+export interface SessionAdmissionSnapshot {
+  readonly threadExists: boolean;
+  readonly threadId: string;
+  readonly sessionKind: SessionKind;
+  readonly topicId: string | null;
+  readonly currentEpoch: number;
+  readonly activeRun: {
+    readonly runId: string;
+    readonly ownerKind: RunOwnerKind;
+  } | null;
+  readonly hasLiveHandle?: boolean;
+  readonly canSteerLive: boolean;
+  readonly existingSubmissionText: string | null;
+}
+
+export interface HumanSubmissionCommand {
+  readonly submissionId: string;
+  readonly text: string;
+  readonly mode?: "steer" | undefined;
+  readonly preferredTopicId?: string | undefined;
+}
+
+export type HumanAdmissionDecision =
+  | { readonly kind: "not_found"; readonly status: 404; readonly code: "thread_not_found" }
+  | { readonly kind: "conflict"; readonly status: 409; readonly code: "submission_conflict" }
+  | { readonly kind: "busy"; readonly status: 409; readonly code: "thread_busy" }
+  | { readonly kind: "replay" }
+  | { readonly kind: "steered_live" }
+  | { readonly kind: "queued_turn" }
+  | {
+      readonly kind: "admit_turn";
+      readonly preemptActiveRunId: string | null;
+      readonly nextEpoch: number;
+    };
+
+function decideHumanAdmission(
+  snapshot: SessionAdmissionSnapshot,
+  command: HumanSubmissionCommand,
+): HumanAdmissionDecision {
+  if (!snapshot.threadExists) {
+    return { kind: "not_found", status: 404, code: "thread_not_found" };
+  }
+  if (snapshot.existingSubmissionText !== null) {
+    return snapshot.existingSubmissionText === command.text
+      ? { kind: "replay" }
+      : { kind: "conflict", status: 409, code: "submission_conflict" };
+  }
+  if (!snapshot.activeRun) {
+    return { kind: "admit_turn", preemptActiveRunId: null, nextEpoch: snapshot.currentEpoch + 1 };
+  }
+  const prefersSteerOrQueue =
+    command.mode === "steer" ||
+    snapshot.activeRun.ownerKind === "human" ||
+    (snapshot.sessionKind === "worker" && Boolean(snapshot.hasLiveHandle));
+  if (prefersSteerOrQueue) {
+    return snapshot.canSteerLive ? { kind: "steered_live" } : { kind: "queued_turn" };
+  }
+  return {
+    kind: "admit_turn",
+    preemptActiveRunId: snapshot.activeRun.runId,
+    nextEpoch: snapshot.currentEpoch + 1,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Turn Outcome & Failure State Machine Reducer (Role-Colorblind)          */
+/* -------------------------------------------------------------------------- */
+
+function mapReceiptToWorkerState(status: WorkerReceipt["status"]): WorkerState {
+  if (status === "done") return "done";
+  if (status === "waiting_user") return "waiting_user";
+  return "stalled";
+}
+
+function mapReceiptToNoticeKind(status: WorkerReceipt["status"]): DeskQueuedUpdateKind {
+  switch (status) {
+    case "done":
+      return "worker_done";
+    case "waiting_user":
+      return "worker_waiting_user";
+    case "stalled":
+      return "worker_stalled";
+    case "interrupted":
+      return "worker_interrupted";
+    case "error":
+      return "worker_error";
+  }
+}
+
+function mapReceiptToSseFinishStatus(
+  status: WorkerReceipt["status"] | undefined,
+  aborted: boolean,
+): "completed" | "waiting_user" | "stalled" | "error" | "interrupted" {
+  if (aborted) return "interrupted";
+  if (!status || status === "done") return "completed";
+  if (status === "waiting_user") return "waiting_user";
+  if (status === "stalled") return "stalled";
+  if (status === "interrupted") return "interrupted";
+  return "error";
+}
+
+export interface TurnCompletionReductionInput {
+  readonly threadId: string;
+  readonly sessionKind: SessionKind;
+  readonly runId: string;
+  readonly currentEpoch: number;
+  readonly ownerKind: RunOwnerKind;
+  readonly capabilities: RoleCapabilities;
+  readonly topicId: string | null;
+  readonly topicTitle: string | null;
+  readonly workerName: string | null;
+  readonly parentThreadId: string | null;
+  readonly originalTask: string;
+  readonly receipt: WorkerReceipt | null;
+  readonly checkpointId: string | null;
+  readonly needsMirrorSync: boolean;
+  readonly escalated: boolean;
+  readonly decisionOptions?: readonly string[] | undefined;
+  readonly blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+  readonly childDispatches: ReadonlyArray<{
+    readonly workerSessionId: string;
+    readonly prompt: string;
+  }>;
+  readonly createdAttentionId: string | null;
+  readonly retryBudget?: number | undefined;
+}
+
+export interface TurnCompletionReduction {
+  readonly nextEpoch: number;
+  readonly nextWorkerState: WorkerState | null;
+  readonly resetAutoRetryCount: boolean;
+  readonly attentionPlan: AttentionMutationPlan | null;
+  readonly parentNotice: {
+    readonly targetThreadId: string;
+    readonly dedupKey: string;
+    readonly update: DeskQueuedUpdate;
+  } | null;
+  readonly effects: readonly KernelEffect[];
+}
+
+function buildReceiptAttentionPayload(
+  receipt: WorkerReceipt,
+  input: Pick<TurnCompletionReductionInput, "checkpointId" | "decisionOptions" | "originalTask">,
+): ReceiptAttentionPayload {
+  return {
+    status: receipt.status,
+    summary: receipt.summary,
+    originalTask: input.originalTask,
+    ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
+    ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
+    ...(receipt.changedFiles?.length ? { changedFiles: [...receipt.changedFiles] } : {}),
+    ...(receipt.verification ? { verification: receipt.verification } : {}),
+    ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
+    ...(input.checkpointId ? { checkpointId: input.checkpointId } : {}),
+    ...(input.decisionOptions?.length ? { options: [...input.decisionOptions] } : {}),
+  };
+}
+
+function buildParentNoticeFromCompletion(
+  input: TurnCompletionReductionInput,
+  receipt: WorkerReceipt,
+  nowIso: string,
+): TurnCompletionReduction["parentNotice"] {
+  if (!input.capabilities.emitParentNoticeOnDelegatedEnd || input.ownerKind === "human") {
+    return null;
+  }
+  const targetThreadId = input.parentThreadId ?? "secretary";
+  return {
+    targetThreadId,
+    dedupKey: `worker:${input.threadId}`,
+    update: {
+      kind: mapReceiptToNoticeKind(receipt.status),
+      wakeSecretary: true,
+      targetSessionId: targetThreadId,
+      topicId: input.topicId ?? "",
+      topicTitle: input.topicTitle ?? "",
+      workerSessionId: input.threadId,
+      workerName: input.workerName,
+      summary: receipt.summary,
+      blocker: receipt.blocker ?? null,
+      ...(receipt.needs_user_input ? { needsUserInput: receipt.needs_user_input } : {}),
+      ...(input.decisionOptions?.length ? { decisionOptions: input.decisionOptions } : {}),
+      ...(receipt.changedFiles?.length ? { changedFiles: receipt.changedFiles } : {}),
+      ...(receipt.verification ? { verification: receipt.verification } : {}),
+      ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
+      ...(input.checkpointId ? { checkpointId: input.checkpointId } : {}),
+      retryBudget: input.retryBudget ?? 0,
+      originalTask: input.originalTask,
+      timestamp: nowIso,
+    },
+  };
+}
+
+function buildCompletionPostEffects(params: {
+  input: TurnCompletionReductionInput;
+  nextEpoch: number;
+  receipt: WorkerReceipt | null;
+  parentNotice: TurnCompletionReduction["parentNotice"];
+}): KernelEffect[] {
+  const { input, nextEpoch, receipt, parentNotice } = params;
+  const effects: KernelEffect[] = [];
+  if (input.needsMirrorSync && input.topicId) {
+    effects.push({ type: "sync_memory_mirror", scope: "topic", topicId: input.topicId });
+    effects.push({
+      type: "emit_desk_update",
+      reason: "memory_updated",
+      refs: { topicId: input.topicId, threadId: input.threadId, workerSessionId: input.threadId },
+    });
+  }
+  if (input.checkpointId && input.topicId) {
+    effects.push({
+      type: "emit_desk_update",
+      reason: "checkpoint_updated",
+      refs: { topicId: input.topicId, threadId: input.threadId, workerSessionId: input.threadId },
+    });
+  }
+  if (parentNotice?.update.wakeSecretary) {
+    effects.push({ type: "drain_mailbox", threadId: parentNotice.targetThreadId });
+  }
+  for (const child of input.childDispatches) {
+    effects.push({
+      type: "spawn_turn",
+      threadId: child.workerSessionId,
+      runId: "",
+      epoch: 0,
+      ownerKind: "secretary",
+      inputText: child.prompt,
+    });
+  }
+  const shouldCheckCompaction =
+    input.capabilities.compactionStrategy === "in_place" || input.ownerKind === "human";
+  if (shouldCheckCompaction) {
+    effects.push({ type: "roll_compaction", threadId: input.threadId, epoch: nextEpoch });
+  }
+  effects.push({
+    type: "emit_sse",
+    event: "desk.run_finished",
+    data: {
+      threadId: input.threadId,
+      runId: input.runId,
+      role: input.sessionKind,
+      topicId: input.topicId,
+      status: mapReceiptToSseFinishStatus(receipt?.status, false),
+      blockedToolAttempts: [...input.blockedToolAttempts],
+    },
+  });
+  const reason: DeskUpdateReason = receipt
+    ? "worker_updated"
+    : input.createdAttentionId
+      ? "attention_updated"
+      : "message_committed";
+  effects.push({
+    type: "emit_desk_update",
+    reason,
+    refs: {
+      topicId: input.topicId,
+      threadId: input.threadId,
+      workerSessionId: receipt ? input.threadId : null,
+      attentionItemId: input.createdAttentionId,
+    },
+  });
+  if (input.capabilities.drainOwnMailboxAfterTurn) {
+    effects.push({ type: "drain_mailbox", threadId: input.threadId });
+  }
+  return effects;
+}
+
+function reduceTurnCompletion(
+  input: TurnCompletionReductionInput,
+  nowIso: string,
+): TurnCompletionReduction {
+  const nextEpoch = input.currentEpoch + 1;
+  const receipt = input.capabilities.recordStructuredReceipt ? input.receipt : null;
+  const nextWorkerState = receipt ? mapReceiptToWorkerState(receipt.status) : null;
+  const resetAutoRetryCount = Boolean(
+    receipt && (receipt.status === "done" || receipt.status === "waiting_user"),
+  );
+  const attentionPlan = receipt
+    ? AttentionPolicy.decideMutations({
+        kind: "worker_receipt",
+        receiptStatus: receipt.status,
+        isHumanTurn: input.ownerKind === "human",
+        escalated: input.escalated,
+        payload: buildReceiptAttentionPayload(receipt, input),
+      })
+    : null;
+  const parentNotice = receipt ? buildParentNoticeFromCompletion(input, receipt, nowIso) : null;
+  const effects = buildCompletionPostEffects({ input, nextEpoch, receipt, parentNotice });
+
+  return {
+    nextEpoch,
+    nextWorkerState,
+    resetAutoRetryCount,
+    attentionPlan,
+    parentNotice,
+    effects,
+  };
+}
+
+export interface TurnFailureReductionInput {
+  readonly threadId: string;
+  readonly sessionKind: SessionKind;
+  readonly runId: string;
+  readonly currentEpoch: number;
+  readonly ownerKind: RunOwnerKind;
+  readonly capabilities: RoleCapabilities;
+  readonly topicId: string | null;
+  readonly topicTitle: string | null;
+  readonly workerName: string | null;
+  readonly parentThreadId: string | null;
+  readonly originalTask: string;
+  readonly rawError: string | null;
+  readonly stopReason: string | null;
+  readonly livenessReason: string | null;
+  readonly aborted: boolean;
+  readonly usedRetries: number;
+  readonly maxRetries: number;
+  readonly summaryOverride?: string;
+  readonly blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+}
+
+export interface TurnFailureReduction {
+  readonly nextEpoch: number;
+  readonly failReason: RunFailure;
+  readonly receipt: WorkerReceipt | null;
+  readonly nextWorkerState: WorkerState | null;
+  readonly retryBudget: number;
+  readonly shouldTriggerCompaction: boolean;
+  readonly attentionPlan: AttentionMutationPlan | null;
+  readonly parentNotice: TurnCompletionReduction["parentNotice"];
+  readonly effects: readonly KernelEffect[];
+}
+
+function defaultFailureSummary(
+  failReason: RunFailure,
+  isRetryable: boolean,
+  rawError: string | null,
+  ownerKind: RunOwnerKind,
+): string {
+  if (failReason === "context_overflow") {
+    return "任务上下文超出模型长度上限，已触发会话压缩，请重试或补充指示。";
+  }
+  if (failReason === "timeout") {
+    return ownerKind === "human"
+      ? "前台交互任务超时已自动中止。"
+      : "后台任务因超时已自动中止，建议重新派发或直接接管。";
+  }
+  if (failReason === "interrupted") {
+    return "任务已被中止。";
+  }
+  if (isRetryable) {
+    const snippet = (rawError ?? "upstream_timeout").replace(/\s+/g, " ").trim().slice(0, 96);
+    return `后台任务遇到临时异常（${snippet}），可收窄范围重试。`;
+  }
+  return "执行异常中断，请检查模型配置或直接发消息继续。";
+}
+
+function synthesizeFailureReceipt(
+  enabled: boolean,
+  failReason: RunFailure,
+  summary: string,
+  blocker: string,
+): { receipt: WorkerReceipt | null; nextWorkerState: WorkerState | null } {
+  if (!enabled) return { receipt: null, nextWorkerState: null };
+  const status: WorkerReceipt["status"] =
+    failReason === "timeout" ? "stalled" : failReason === "interrupted" ? "interrupted" : "error";
+  const nextWorkerState: WorkerState = failReason === "interrupted" ? "paused" : "stalled";
+  return {
+    receipt: { status, summary, blocker },
+    nextWorkerState,
+  };
+}
+
+function buildFailureParentNotice(params: {
+  input: TurnFailureReductionInput;
+  receipt: WorkerReceipt | null;
+  failReason: RunFailure;
+  blocker: string;
+  retryBudget: number;
+  nowIso: string;
+}): TurnCompletionReduction["parentNotice"] {
+  const { input, receipt, failReason, blocker, retryBudget, nowIso } = params;
+  if (
+    !receipt ||
+    !input.capabilities.emitParentNoticeOnDelegatedEnd ||
+    input.ownerKind === "human" ||
+    failReason === "interrupted"
+  ) {
+    return null;
+  }
+  const targetThreadId = input.parentThreadId ?? "secretary";
+  return {
+    targetThreadId,
+    dedupKey: `worker:${input.threadId}`,
+    update: {
+      kind: failReason === "timeout" ? "worker_stalled" : "worker_error",
+      wakeSecretary: true,
+      targetSessionId: targetThreadId,
+      topicId: input.topicId ?? "",
+      topicTitle: input.topicTitle ?? "",
+      workerSessionId: input.threadId,
+      workerName: input.workerName,
+      summary: receipt.summary,
+      blocker,
+      retryBudget,
+      originalTask: input.originalTask,
+      timestamp: nowIso,
+    },
+  };
+}
+
+function buildFailurePostEffects(params: {
+  input: TurnFailureReductionInput;
+  nextEpoch: number;
+  failReason: RunFailure;
+  receipt: WorkerReceipt | null;
+  shouldTriggerCompaction: boolean;
+  hasCreatedAttention: boolean;
+  parentNotice: TurnCompletionReduction["parentNotice"];
+}): KernelEffect[] {
+  const { input, nextEpoch, failReason, receipt } = params;
+  const effects: KernelEffect[] = [];
+  if (params.shouldTriggerCompaction) {
+    effects.push({
+      type: "roll_compaction",
+      threadId: input.threadId,
+      epoch: nextEpoch,
+      forceOverflow: true,
+    });
+  }
+  if (params.parentNotice) {
+    effects.push({ type: "drain_mailbox", threadId: params.parentNotice.targetThreadId });
+  }
+  const sseStatus =
+    failReason === "interrupted"
+      ? "interrupted"
+      : failReason === "timeout" && receipt
+        ? "stalled"
+        : "error";
+  effects.push({
+    type: "emit_sse",
+    event: "desk.run_finished",
+    data: {
+      threadId: input.threadId,
+      runId: input.runId,
+      role: input.sessionKind,
+      topicId: input.topicId,
+      status: sseStatus,
+      blockedToolAttempts: [...input.blockedToolAttempts],
+    },
+  });
+  const reason: DeskUpdateReason = params.hasCreatedAttention
+    ? "attention_updated"
+    : receipt
+      ? "worker_updated"
+      : "message_committed";
+  effects.push({
+    type: "emit_desk_update",
+    reason,
+    refs: {
+      topicId: input.topicId,
+      threadId: input.threadId,
+      workerSessionId: receipt ? input.threadId : null,
+    },
+  });
+  if (input.capabilities.drainOwnMailboxAfterTurn) {
+    effects.push({ type: "drain_mailbox", threadId: input.threadId });
+  }
+  return effects;
+}
+
+function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): TurnFailureReduction {
+  const nextEpoch = input.currentEpoch + 1;
+  const classified = FailurePolicy.classify(
+    input.rawError,
+    input.stopReason,
+    input.livenessReason,
+    input.usedRetries,
+    input.maxRetries,
+  );
+  const failReason: RunFailure =
+    input.aborted && !input.livenessReason ? "interrupted" : classified.failReason;
+  const summary =
+    input.summaryOverride ??
+    defaultFailureSummary(failReason, classified.isRetryable, input.rawError, input.ownerKind);
+  const { receipt, nextWorkerState } = synthesizeFailureReceipt(
+    input.capabilities.recordStructuredReceipt,
+    failReason,
+    summary,
+    classified.blocker,
+  );
+  const isHumanTurn = input.ownerKind === "human";
+  const attentionPlan = receipt
+    ? AttentionPolicy.decideMutations({
+        kind: "worker_receipt",
+        receiptStatus: receipt.status,
+        emitAttention: !isHumanTurn && failReason !== "interrupted",
+        isHumanTurn,
+        payload: {
+          status: receipt.status,
+          summary: receipt.summary,
+          blocker: classified.blocker,
+          originalTask: input.originalTask,
+        },
+      })
+    : null;
+  const parentNotice = buildFailureParentNotice({
+    input,
+    receipt,
+    failReason,
+    blocker: classified.blocker,
+    retryBudget: classified.retryBudget,
+    nowIso,
+  });
+  const effects = buildFailurePostEffects({
+    input,
+    nextEpoch,
+    failReason,
+    receipt,
+    shouldTriggerCompaction: classified.shouldTriggerCompaction,
+    hasCreatedAttention: Boolean(attentionPlan?.create),
+    parentNotice,
+  });
+
+  return {
+    nextEpoch,
+    failReason,
+    receipt,
+    nextWorkerState,
+    retryBudget: classified.retryBudget,
+    shouldTriggerCompaction: classified.shouldTriggerCompaction,
+    attentionPlan,
+    parentNotice,
+    effects,
+  };
+}
+
+export const TurnKernel = Object.freeze({
+  computeSignalFingerprint,
+  decideNoticeCoalescing,
+  decideHumanAdmission,
+  mapReceiptToWorkerState,
+  mapReceiptToNoticeKind,
+  mapReceiptToSseFinishStatus,
+  reduceTurnCompletion,
+  reduceTurnFailure,
+});

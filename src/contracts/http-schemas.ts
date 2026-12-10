@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
+  assistantMessageSchema,
   attentionItemSchema,
-  botMessageSchema,
   capabilityPackIdSchema,
   contractCursor,
   contractId,
@@ -22,6 +22,7 @@ import {
   deskContextTelemetrySchema,
   fileExplainEntrySchema,
   rewindCheckpointModeSchema,
+  rewindThreadCutSchema,
   sessionHandoffResultSchema,
   stageLoopViewSchema,
   taskLifecycleModeSchema,
@@ -29,7 +30,7 @@ import {
   taskTodoSchema,
   workspaceEntrySchema,
   workspacePreviewSchema,
-} from "./v2-schemas.js";
+} from "./workspace-schemas.js";
 
 const id = contractId;
 const timestamp = contractTimestamp;
@@ -63,7 +64,7 @@ export const deskSnapshotSchema = z.strictObject({
 export const deskSessionSnapshotSchema = z.strictObject({
   session: z.union([secretarySessionSchema, standaloneSessionSchema, workerSessionSchema]),
   topic: topicSchema.nullable(),
-  messages: z.array(z.union([userMessageSchema, botMessageSchema])),
+  messages: z.array(z.union([userMessageSchema, assistantMessageSchema])),
   attentionItems: z.array(attentionItemSchema),
   latestRun: runSchema.nullable(),
   contextTelemetry: deskContextTelemetrySchema.optional(),
@@ -96,6 +97,11 @@ export const createTopicBodySchema = z.strictObject({
 export const updateTopicBodySchema = z
   .strictObject({
     title: nonblankText.refine((text) => !text.includes("\0")).optional(),
+    autoDispatch: z.boolean().optional(),
+    capabilityPackIds: z
+      .array(capabilityPackIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length)
+      .optional(),
     memoryDoc: z
       .string()
       .refine((text) => !text.includes("\0"))
@@ -114,6 +120,8 @@ export const updateTopicBodySchema = z
   .refine(
     (value) =>
       value.title !== undefined ||
+      value.autoDispatch !== undefined ||
+      value.capabilityPackIds !== undefined ||
       value.memoryDoc !== undefined ||
       value.workspacePath !== undefined ||
       value.stages !== undefined ||
@@ -208,6 +216,7 @@ export const deskRewindCheckpointPreviewSchema = z.strictObject({
   ),
   excludedMessageCount: z.int().nonnegative(),
   excludedMessageSnippets: z.array(z.string()),
+  perThreadCuts: z.array(rewindThreadCutSchema).optional(),
   agentMemoriesToRevert: z.array(
     z.strictObject({
       id,
@@ -299,7 +308,7 @@ export const deskSendMessageBodySchema = z.strictObject({
   submissionId: id,
   text: nonblankText.refine((text) => !text.includes("\0")),
   topicId: id.optional(),
-  mode: z.enum(["steer", "takeover"]).optional(),
+  mode: z.enum(["steer"]).optional(),
 });
 
 export const deskBlockedToolAttemptSchema = z.strictObject({
@@ -309,7 +318,7 @@ export const deskBlockedToolAttemptSchema = z.strictObject({
 
 export const deskSendMessageResponseSchema = z.strictObject({
   userMessage: userMessageSchema,
-  assistantMessage: botMessageSchema.nullable(),
+  assistantMessage: assistantMessageSchema.nullable(),
   workerSession: workerSessionSchema.nullable(),
   attentionItem: attentionItemSchema.nullable(),
   blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),

@@ -243,68 +243,101 @@ export function FilePreviewPane({
       ) : null}
 
       <div className="apple-scroll min-h-0 flex-1 p-3">
-        {preview.previewKind === "markdown" ? (
-          <div className="workspace-prose overflow-x-auto text-body-sm text-foreground">
-            <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>{preview.content}</Markdown>
-          </div>
-        ) : preview.previewKind === "csv" ? (
-          <div className="overflow-x-auto rounded-lg border border-border">
-            <table className="w-full border-collapse text-left text-[11px]">
-              {keyedCsv[0] ? (
-                <thead className="bg-secondary/70 font-semibold text-foreground">
-                  <tr>
-                    {keyedCsv[0].cells.map((cell) => (
-                      <th key={cell.cellKey} className="border-b border-border px-2.5 py-1.5">
-                        {cell.text}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-              ) : null}
-              <tbody>
-                {keyedCsv.slice(1).map((row) => (
-                  <tr key={row.rowKey} className="border-b border-border/60 last:border-0">
-                    {row.cells.map((cell) => (
-                      <td key={cell.cellKey} className="px-2.5 py-1.5 text-foreground/90">
-                        {cell.text}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : preview.previewKind === "json" || preview.previewKind === "text" ? (
-          <pre className="overflow-x-auto whitespace-pre-wrap rounded-xl bg-secondary/45 p-3 font-mono text-[11px] leading-relaxed text-foreground">
-            {preview.content}
-          </pre>
-        ) : preview.previewKind === "image" ? (
-          rawLoading || !objectUrl ? (
-            <p className="text-caption text-muted-foreground">加载图片中…</p>
-          ) : (
-            <img
-              src={objectUrl}
-              alt={preview.path}
-              className="max-h-[420px] w-full rounded-xl border border-border object-contain bg-secondary/30"
-            />
-          )
-        ) : preview.previewKind === "html" ? (
-          rawLoading ? (
-            <p className="text-caption text-muted-foreground">加载 HTML 图表中…</p>
-          ) : (
-            <iframe
-              sandbox="allow-scripts"
-              srcDoc={htmlText}
-              title={preview.path}
-              className="h-[380px] w-full rounded-xl border border-border bg-white"
-            />
-          )
-        ) : (
-          <p className="text-caption text-muted-foreground">
-            二进制文件（{preview.size} B），请点击上方「原生打开」用系统软件编辑。
-          </p>
-        )}
+        <FilePreviewBody
+          preview={preview}
+          keyedCsv={keyedCsv}
+          rawLoading={rawLoading}
+          objectUrl={objectUrl}
+          htmlText={htmlText}
+        />
       </div>
     </div>
+  );
+}
+
+function FilePreviewBody({
+  preview,
+  keyedCsv,
+  rawLoading,
+  objectUrl,
+  htmlText,
+}: {
+  preview: WorkspacePreview;
+  keyedCsv: ReturnType<typeof toKeyedCsvRows>;
+  rawLoading: boolean;
+  objectUrl: string | null;
+  htmlText: string;
+}) {
+  if (preview.previewKind === "markdown") {
+    return (
+      <div className="workspace-prose overflow-x-auto text-body-sm text-foreground">
+        <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>{preview.content}</Markdown>
+      </div>
+    );
+  }
+  if (preview.previewKind === "csv") {
+    return (
+      <div className="overflow-x-auto rounded-lg border border-border">
+        <table className="w-full border-collapse text-left text-[11px]">
+          {keyedCsv[0] ? (
+            <thead className="bg-secondary/70 font-semibold text-foreground">
+              <tr>
+                {keyedCsv[0].cells.map((cell) => (
+                  <th key={cell.cellKey} className="border-b border-border px-2.5 py-1.5">
+                    {cell.text}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+          ) : null}
+          <tbody>
+            {keyedCsv.slice(1).map((row) => (
+              <tr key={row.rowKey} className="border-b border-border/60 last:border-0">
+                {row.cells.map((cell) => (
+                  <td key={cell.cellKey} className="px-2.5 py-1.5 text-foreground/90">
+                    {cell.text}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  if (preview.previewKind === "json" || preview.previewKind === "text") {
+    return (
+      <pre className="overflow-x-auto whitespace-pre-wrap rounded-xl bg-secondary/45 p-3 font-mono text-[11px] leading-relaxed text-foreground">
+        {preview.content}
+      </pre>
+    );
+  }
+  if (preview.previewKind === "image") {
+    return rawLoading || !objectUrl ? (
+      <p className="text-caption text-muted-foreground">加载图片中…</p>
+    ) : (
+      <img
+        src={objectUrl}
+        alt={preview.path}
+        className="max-h-[420px] w-full rounded-xl border border-border object-contain bg-secondary/30"
+      />
+    );
+  }
+  if (preview.previewKind === "html") {
+    return rawLoading ? (
+      <p className="text-caption text-muted-foreground">加载 HTML 图表中…</p>
+    ) : (
+      <iframe
+        sandbox="allow-scripts"
+        srcDoc={htmlText}
+        title={preview.path}
+        className="h-[380px] w-full rounded-xl border border-border bg-white"
+      />
+    );
+  }
+  return (
+    <p className="text-caption text-muted-foreground">
+      二进制文件（{preview.size} B），请点击上方「原生打开」用系统软件编辑。
+    </p>
   );
 }

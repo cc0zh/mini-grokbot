@@ -1,8 +1,11 @@
-import { Archive, ArchiveRestore, FolderOpen, X } from "lucide-react";
+import { Checkbox } from "@base-ui/react/checkbox";
+import { Archive, ArchiveRestore, Check, FolderOpen, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
-import type { DeskTopicView } from "../../contracts/index.js";
+import type { CapabilityPackId, DeskTopicView } from "../../contracts/index.js";
+import type { DeskUpdateTopicPatch } from "../desk-api.js";
 import { type BrowseDirectoriesResult, FolderPickerModal } from "./FolderPickerModal.js";
+import { ALL_CAPABILITY_PACKS, CAPABILITY_LABELS } from "./meta.js";
 
 function parseStages(raw: string): string[] {
   return [
@@ -25,23 +28,25 @@ function TopicSettingsForm({
   topic: DeskTopicView;
   onClose: () => void;
   onBrowseDirectories?: (dirPath?: string) => Promise<BrowseDirectoriesResult>;
-  onSave: (
-    topicId: string,
-    patch: {
-      title?: string;
-      workspacePath?: string | null;
-      stages?: string[];
-      archived?: boolean;
-    },
-  ) => Promise<void>;
+  onSave: (topicId: string, patch: DeskUpdateTopicPatch) => Promise<void>;
   onOpenMemoryDrawer?: (topicId: string) => void;
 }) {
   const [title, setTitle] = useState(topic.title);
   const [workspacePath, setWorkspacePath] = useState(topic.workspacePath ?? "");
   const [stagesText, setStagesText] = useState(topic.stages.join(", "));
+  const [autoDispatch, setAutoDispatch] = useState(topic.autoDispatch);
+  const [capabilityPackIds, setCapabilityPackIds] = useState<CapabilityPackId[]>(
+    topic.capabilityPackIds,
+  );
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  const togglePack = (pack: CapabilityPackId) => {
+    setCapabilityPackIds((prev) =>
+      prev.includes(pack) ? prev.filter((p) => p !== pack) : [...prev, pack],
+    );
+  };
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -58,6 +63,8 @@ function TopicSettingsForm({
         title: trimmedTitle,
         workspacePath: workspacePath.trim() || null,
         stages: parseStages(stagesText),
+        autoDispatch,
+        capabilityPackIds,
       });
       onClose();
     } catch {
@@ -106,7 +113,7 @@ function TopicSettingsForm({
         exit={{ opacity: 0, scale: 0.97, y: 4 }}
         transition={{ type: "spring", stiffness: 500, damping: 36, mass: 0.7 }}
         onSubmit={(e) => void handleSave(e)}
-        className="apple-vibrancy-sheet w-full max-w-[29rem] rounded-2xl p-6"
+        className="apple-vibrancy-sheet max-h-[90vh] w-full max-w-[29rem] overflow-y-auto rounded-2xl p-6"
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-title font-semibold tracking-[-0.015em] text-foreground">项目设置</h2>
@@ -186,6 +193,72 @@ function TopicSettingsForm({
               placeholder="留空由 AI 自动归纳，或用逗号分隔自定义"
               className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
             />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-secondary/35 px-3 py-2.5">
+            <div className="min-w-0">
+              <label
+                htmlFor="topic-settings-auto-dispatch"
+                className="block text-caption font-medium text-foreground"
+              >
+                允许秘书自动派活
+              </label>
+              <p className="text-[11px] text-muted-foreground">
+                开启后秘书可自动派发执行助手；关闭则先发确认卡。
+              </p>
+            </div>
+            <button
+              id="topic-settings-auto-dispatch"
+              type="button"
+              role="switch"
+              aria-checked={autoDispatch}
+              aria-label="允许秘书自动派活"
+              data-testid="topic-settings-auto-dispatch-toggle"
+              onClick={() => setAutoDispatch((prev) => !prev)}
+              className={`apple-press relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                autoDispatch ? "border-primary bg-primary" : "border-border-strong bg-muted"
+              }`}
+            >
+              <span
+                className={`inline-block size-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                  autoDispatch ? "translate-x-4" : "translate-x-0.5"
+                }`}
+              />
+            </button>
+          </div>
+
+          <div>
+            <span className="block text-caption font-medium text-muted-foreground">
+              能力权限（按项目裁剪 Worker 可用工具）
+            </span>
+            <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+              {ALL_CAPABILITY_PACKS.map((pack) => {
+                const checked = capabilityPackIds.includes(pack);
+                return (
+                  <div
+                    key={pack}
+                    className="flex items-center gap-2 rounded-xl border border-border/60 bg-secondary/40 px-2.5 py-2 text-[11px] text-foreground transition hover:bg-secondary"
+                  >
+                    <Checkbox.Root
+                      checked={checked}
+                      onCheckedChange={() => togglePack(pack)}
+                      aria-label={CAPABILITY_LABELS[pack]}
+                      data-testid={`topic-settings-pack-${pack}`}
+                      className={`apple-press grid size-4 shrink-0 place-items-center rounded-[4.5px] border transition-colors ${
+                        checked
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border-strong bg-background"
+                      }`}
+                    >
+                      <Checkbox.Indicator>
+                        <Check size={11} strokeWidth={2.6} />
+                      </Checkbox.Indicator>
+                    </Checkbox.Root>
+                    <span className="truncate">{CAPABILITY_LABELS[pack]}</span>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           <div className="rounded-xl border border-border bg-secondary/40 px-3 py-2.5 text-caption">
@@ -269,15 +342,7 @@ export function TopicSettingsDialog({
   topic: DeskTopicView | null;
   onClose: () => void;
   onBrowseDirectories?: (dirPath?: string) => Promise<BrowseDirectoriesResult>;
-  onSave: (
-    topicId: string,
-    patch: {
-      title?: string;
-      workspacePath?: string | null;
-      stages?: string[];
-      archived?: boolean;
-    },
-  ) => Promise<void>;
+  onSave: (topicId: string, patch: DeskUpdateTopicPatch) => Promise<void>;
   onOpenMemoryDrawer?: (topicId: string) => void;
 }) {
   return (

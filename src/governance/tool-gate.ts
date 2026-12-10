@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
-  type BotId,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_SET,
   type SessionKind,
@@ -16,7 +14,28 @@ export type ToolGateDenialCode =
   | "worker_control_tool_forbidden"
   | "capability_not_mounted"
   | "cross_topic_denied"
-  | "scope_forbidden";
+  | "scope_forbidden"
+  | "delegated_trust_forbidden"
+  | "duplicate_mutation_blocked"
+  | "mutation_budget_exceeded";
+
+export interface GateableToolResult {
+  content: unknown[];
+  details: unknown;
+  isError?: boolean | undefined;
+}
+
+export interface GateableTool<TArgs = unknown, TPartial = unknown> {
+  name: string;
+  execute(
+    toolCallId: string,
+    args: TArgs,
+    signal?: AbortSignal,
+    onUpdate?: (partialResult: TPartial) => void,
+  ): Promise<GateableToolResult>;
+}
+
+const DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN = 32;
 
 const DENIAL_CODES = new Set<string>([
   "secretary_tool_forbidden",
@@ -24,7 +43,21 @@ const DENIAL_CODES = new Set<string>([
   "capability_not_mounted",
   "cross_topic_denied",
   "scope_forbidden",
+  "delegated_trust_forbidden",
+  "duplicate_mutation_blocked",
+  "mutation_budget_exceeded",
 ]);
+
+const STANDALONE_SWITCH_GUIDANCE = "switch to secretary for cross-topic actions";
+const STANDALONE_FORBIDDEN_TOOLS = new Set<string>([
+  "create_topic",
+  "dispatch_worker",
+  "steer_worker",
+  "stop_worker",
+  "get_worker_receipt",
+  "manage_schedule",
+]);
+const HUMAN_ONLY_CONTROL_TOOLS = new Set<string>(["create_topic", "stop_worker"]);
 
 export function formatToolGateDenialReason(
   code: ToolGateDenialCode,
@@ -42,6 +75,12 @@ export function formatToolGateDenialReason(
       return `Tool "${toolName}" attempted cross-project access outside the bound topic${detail ? ` (${detail})` : ""}.`;
     case "scope_forbidden":
       return `Tool "${toolName}" cannot write outside the current topic scope${detail ? ` (${detail})` : ""}.`;
+    case "delegated_trust_forbidden":
+      return `Tool "${toolName}" requires direct human initiation and is blocked in delegated runs${detail ? ` (${detail})` : ""}.`;
+    case "duplicate_mutation_blocked":
+      return `Duplicate mutating invocation of "${toolName}" with identical arguments in the same run was blocked.`;
+    case "mutation_budget_exceeded":
+      return `Delegated run exceeded maximum mutating tool budget before invoking "${toolName}"${detail ? ` (${detail})` : ""}.`;
   }
 }
 
@@ -57,14 +96,28 @@ export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode |
 export interface ToolGateContext {
   runId: string;
   threadId: string;
-  botId: BotId;
-  hop: number;
-  tainted?: boolean | undefined;
+  trustLevel?: TrustLevel | undefined;
   sessionKind?: SessionKind | undefined;
   topicId?: string | undefined;
+  actorTopicId?: string | null | undefined;
+  capabilityRegistry?: TopicCapabilityRegistry | undefined;
+  resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
+  maxDelegatedMutations?: number | undefined;
+}
+
+export interface RoleToolPolicyInput {
+  sessionKind: SessionKind;
+  toolName: string;
+  args: unknown;
+  trustLevel?: TrustLevel | undefined;
+  actorTopicId?: string | null | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
 }
+
+export type RoleToolPolicyDecision =
+  | { allowed: true }
+  | { allowed: false; code: ToolGateDenialCode; detail?: string };
 
 function extractTopicIdFromArgs(args: unknown): string | undefined {
   if (!args || typeof args !== "object") return undefined;
@@ -74,6 +127,172 @@ function extractTopicIdFromArgs(args: unknown): string | undefined {
   return undefined;
 }
 
+function asArgsRecord(args: unknown): Record<string, unknown> | null {
+  return args && typeof args === "object" ? (args as Record<string, unknown>) : null;
+}
+
+function evaluateDelegatedTrustPolicy(
+  sessionKind: SessionKind,
+  toolName: string,
+  args: unknown,
+  actorTopicId: string | null,
+): RoleToolPolicyDecision {
+  if (HUMAN_ONLY_CONTROL_TOOLS.has(toolName)) {
+    return {
+      allowed: false,
+      code: "delegated_trust_forbidden",
+      detail: `${sessionKind} delegated run`,
+    };
+  }
+  const rec = asArgsRecord(args);
+  if (toolName === "manage_schedule" && rec?.action !== "list") {
+    return {
+      allowed: false,
+      code: "delegated_trust_forbidden",
+      detail: `schedule action=${String(rec?.action ?? "mutate")}`,
+    };
+  }
+  if (toolName === "memory_upsert") {
+    const targetTopic = extractTopicIdFromArgs(args) ?? actorTopicId;
+    if (rec?.scope === "global" || (!rec?.scope && !targetTopic)) {
+      return {
+        allowed: false,
+        code: "delegated_trust_forbidden",
+        detail: "global memory mutation requires human trust",
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+function evaluateStandaloneToolPolicy(
+  toolName: string,
+  args: unknown,
+  actorTopicId: string | null,
+  resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
+): RoleToolPolicyDecision {
+  if (!SECRETARY_TOOL_SET.has(toolName)) {
+    return { allowed: false, code: "secretary_tool_forbidden" };
+  }
+  if (!actorTopicId || toolName === "list_topics") {
+    return { allowed: true };
+  }
+  if (STANDALONE_FORBIDDEN_TOOLS.has(toolName)) {
+    return {
+      allowed: false,
+      code: "cross_topic_denied",
+      detail: `bound to topic=${actorTopicId}; ${STANDALONE_SWITCH_GUIDANCE}`,
+    };
+  }
+  const explicitTarget = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
+  if (toolName === "memory_upsert") {
+    const rec = asArgsRecord(args);
+    if (rec?.scope === "global") {
+      return {
+        allowed: false,
+        code: "scope_forbidden",
+        detail: `global scope forbidden in topic-bound standalone; ${STANDALONE_SWITCH_GUIDANCE}`,
+      };
+    }
+    if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
+      return {
+        allowed: false,
+        code: "scope_forbidden",
+        detail: `target=${explicitTarget}, actor=${actorTopicId}; ${STANDALONE_SWITCH_GUIDANCE}`,
+      };
+    }
+    return { allowed: true };
+  }
+  if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
+    return {
+      allowed: false,
+      code: "cross_topic_denied",
+      detail: `actor=${actorTopicId}, target=${explicitTarget}; ${STANDALONE_SWITCH_GUIDANCE}`,
+    };
+  }
+  return { allowed: true };
+}
+
+function evaluateWorkerToolPolicy(
+  toolName: string,
+  args: unknown,
+  actorTopicId: string | null,
+  capabilityRegistry?: TopicCapabilityRegistry,
+  resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
+): RoleToolPolicyDecision {
+  if (SECRETARY_CONTROL_TOOL_SET.has(toolName)) {
+    return { allowed: false, code: "worker_control_tool_forbidden" };
+  }
+  if (toolName === "memory_upsert") {
+    const rec = asArgsRecord(args);
+    if (rec?.scope === "global") {
+      return { allowed: false, code: "scope_forbidden", detail: "global scope" };
+    }
+    if (typeof rec?.topicId === "string" && rec.topicId !== actorTopicId) {
+      return { allowed: false, code: "scope_forbidden", detail: `target ${rec.topicId}` };
+    }
+  }
+  if (!capabilityRegistry) return { allowed: true };
+  if (!actorTopicId) {
+    return { allowed: false, code: "cross_topic_denied", detail: "missing actor topicId" };
+  }
+  const explicitTarget = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
+  if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
+    return {
+      allowed: false,
+      code: "cross_topic_denied",
+      detail: `actor=${actorTopicId}, target=${explicitTarget}`,
+    };
+  }
+  const requiredPack = capabilityRegistry.requiredPackForTool(toolName);
+  if (requiredPack) {
+    const access = capabilityRegistry.assertAccess({
+      actorTopicId,
+      targetTopicId: explicitTarget ?? actorTopicId,
+      requiredPack,
+    });
+    if (!access.allowed) {
+      return { allowed: false, code: access.code, detail: requiredPack };
+    }
+  }
+  return { allowed: true };
+}
+
+export const RoleToolPolicy = Object.freeze({
+  evaluate(input: RoleToolPolicyInput): RoleToolPolicyDecision {
+    const actorTopicId = input.actorTopicId || null;
+    const baseDecision =
+      input.sessionKind === "secretary"
+        ? SECRETARY_TOOL_SET.has(input.toolName)
+          ? ({ allowed: true } as const)
+          : ({ allowed: false, code: "secretary_tool_forbidden" } as const)
+        : input.sessionKind === "standalone"
+          ? evaluateStandaloneToolPolicy(
+              input.toolName,
+              input.args,
+              actorTopicId,
+              input.resolveTargetTopicId,
+            )
+          : evaluateWorkerToolPolicy(
+              input.toolName,
+              input.args,
+              actorTopicId,
+              input.capabilityRegistry,
+              input.resolveTargetTopicId,
+            );
+    if (!baseDecision.allowed) return baseDecision;
+    if (input.trustLevel === "delegated") {
+      return evaluateDelegatedTrustPolicy(
+        input.sessionKind,
+        input.toolName,
+        input.args,
+        actorTopicId,
+      );
+    }
+    return baseDecision;
+  },
+});
+
 export type ToolGateDecision =
   | { allowed: true; trustLevel: TrustLevel; idempotencyKey: string }
   | {
@@ -81,7 +300,6 @@ export type ToolGateDecision =
       code: ToolGateDenialCode;
       reason: string;
       trustLevel: TrustLevel;
-      hop: number;
       idempotencyKey: string;
     };
 
@@ -89,6 +307,7 @@ export interface ToolGate {
   readonly trustLevel: TrustLevel;
   evaluate(toolName: string, risk: ToolRisk, args: unknown): ToolGateDecision;
   recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void;
+  getRecordedMutationCount(): number;
 }
 
 function stableJson(value: unknown): string {
@@ -101,7 +320,15 @@ function stableJson(value: unknown): string {
 }
 
 export function createToolGate(context: ToolGateContext): ToolGate {
-  const trustLevel: TrustLevel = context.hop === 0 ? "human" : "delegated";
+  const trustLevel: TrustLevel = context.trustLevel ?? "human";
+  const actorTopicId = context.actorTopicId ?? context.topicId ?? null;
+  const sessionKind: SessionKind = context.sessionKind ?? "worker";
+  const maxDelegatedMutations = Math.max(
+    1,
+    context.maxDelegatedMutations ?? DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN,
+  );
+  const succeededControlKeys = new Set<string>();
+  let recordedMutationCount = 0;
 
   const logDecision = (
     toolName: string,
@@ -114,8 +341,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         type: "tool_gate",
         runId: context.runId,
         threadId: context.threadId,
-        botId: context.botId,
-        hop: context.hop,
+        sessionKind,
         trustLevel,
         toolName,
         risk,
@@ -138,7 +364,6 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       code,
       reason: formatToolGateDenialReason(code, toolName, detail),
       trustLevel,
-      hop: context.hop,
       idempotencyKey,
     };
   };
@@ -148,97 +373,83 @@ export function createToolGate(context: ToolGateContext): ToolGate {
     evaluate(toolName: string, risk: ToolRisk, args: unknown): ToolGateDecision {
       const digest = createHash("sha256").update(stableJson(args)).digest("hex").slice(0, 16);
       const idempotencyKey = `${context.runId}:${toolName}:${digest}`;
-      const sessionKind: SessionKind = context.sessionKind ?? "worker";
 
-      if (sessionKind === "secretary" || sessionKind === "standalone") {
-        if (!SECRETARY_TOOL_SET.has(toolName)) {
-          return deny(toolName, risk, "secretary_tool_forbidden", idempotencyKey);
-        }
-      } else {
-        if (SECRETARY_CONTROL_TOOL_SET.has(toolName)) {
-          return deny(toolName, risk, "worker_control_tool_forbidden", idempotencyKey);
-        }
-        if (toolName === "memory_upsert" && args && typeof args === "object") {
-          const rec = args as Record<string, unknown>;
-          if (rec.scope === "global") {
-            return deny(toolName, risk, "scope_forbidden", idempotencyKey, "global scope");
-          }
-          if (typeof rec.topicId === "string" && rec.topicId !== context.topicId) {
-            return deny(toolName, risk, "scope_forbidden", idempotencyKey, `target ${rec.topicId}`);
-          }
-        }
-        if (context.capabilityRegistry) {
-          const requiredPack = context.capabilityRegistry.requiredPackForTool(toolName);
-          const explicitTarget =
-            context.resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
-          if (!context.topicId) {
-            return deny(
-              toolName,
-              risk,
-              "cross_topic_denied",
-              idempotencyKey,
-              "missing actor topicId",
-            );
-          }
-          if (explicitTarget !== undefined && explicitTarget !== context.topicId) {
-            return deny(
-              toolName,
-              risk,
-              "cross_topic_denied",
-              idempotencyKey,
-              `actor=${context.topicId}, target=${explicitTarget}`,
-            );
-          }
-          if (requiredPack) {
-            const access = context.capabilityRegistry.assertAccess({
-              actorTopicId: context.topicId,
-              targetTopicId: explicitTarget ?? context.topicId,
-              requiredPack,
-            });
-            if (!access.allowed) {
-              return deny(toolName, risk, access.code, idempotencyKey, requiredPack);
-            }
-          }
-        }
+      const policyDecision = RoleToolPolicy.evaluate({
+        sessionKind,
+        toolName,
+        args,
+        trustLevel,
+        actorTopicId,
+        capabilityRegistry: context.capabilityRegistry,
+        resolveTargetTopicId: context.resolveTargetTopicId,
+      });
+      if (!policyDecision.allowed) {
+        return deny(toolName, risk, policyDecision.code, idempotencyKey, policyDecision.detail);
+      }
+      if (risk === "control" && succeededControlKeys.has(idempotencyKey)) {
+        return deny(toolName, risk, "duplicate_mutation_blocked", idempotencyKey);
+      }
+      if (
+        trustLevel === "delegated" &&
+        (risk === "control" || risk === "write") &&
+        recordedMutationCount >= maxDelegatedMutations
+      ) {
+        return deny(
+          toolName,
+          risk,
+          "mutation_budget_exceeded",
+          idempotencyKey,
+          `limit=${maxDelegatedMutations}`,
+        );
       }
 
       logDecision(toolName, risk, "allow");
       return { allowed: true, trustLevel, idempotencyKey };
     },
-    recordSuccess(): void {},
+    recordSuccess(_toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+      if (risk === "control") {
+        succeededControlKeys.add(idempotencyKey);
+      }
+      if (risk === "control" || risk === "write") {
+        recordedMutationCount += 1;
+      }
+    },
+    getRecordedMutationCount: () => recordedMutationCount,
   };
 }
 
-export function wrapToolsWithGate(
-  tools: readonly AgentTool[],
+export function wrapToolsWithGate<TArgs, TPartial, T extends GateableTool<TArgs, TPartial>>(
+  tools: readonly T[],
   gate: ToolGate,
   riskOf: (toolName: string) => ToolRisk,
-): AgentTool[] {
-  return tools.map((tool) => ({
-    ...tool,
-    async execute(toolCallId, args, signal, onUpdate) {
-      const risk = riskOf(tool.name);
-      const decision = gate.evaluate(tool.name, risk, args);
-      if (!decision.allowed) {
-        const payload = {
-          accepted: false,
-          code: decision.code,
-          reason: decision.reason,
-          trustLevel: decision.trustLevel,
-          hop: decision.hop,
-        };
-        return {
-          content: [{ type: "text", text: JSON.stringify(payload) }],
-          details: payload,
-          isError: true,
-        };
-      }
-      const result = await tool.execute(toolCallId, args, signal, onUpdate);
-      const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
-      if (!result.isError && accepted !== false) {
-        gate.recordSuccess(tool.name, risk, decision.idempotencyKey);
-      }
-      return result;
-    },
-  }));
+): T[] {
+  return tools.map(
+    (tool) =>
+      ({
+        ...tool,
+        async execute(toolCallId, args, signal, onUpdate) {
+          const risk = riskOf(tool.name);
+          const decision = gate.evaluate(tool.name, risk, args);
+          if (!decision.allowed) {
+            const payload = {
+              accepted: false,
+              code: decision.code,
+              reason: decision.reason,
+              trustLevel: decision.trustLevel,
+            };
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+              details: payload,
+              isError: true,
+            };
+          }
+          const result = await tool.execute(toolCallId, args, signal, onUpdate);
+          const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
+          if (!result.isError && accepted !== false) {
+            gate.recordSuccess(tool.name, risk, decision.idempotencyKey);
+          }
+          return result;
+        },
+      }) as T,
+  );
 }

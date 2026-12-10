@@ -1,88 +1,27 @@
-import type { DatabaseSync } from "node:sqlite";
 import type {
-  MemoryItem,
-  MemorySummaryItem,
-  Message,
+  CollectedSessionContextData,
+  DeskSituationSnapshot,
+  RawDispatcherContextData,
+  RawSessionContextData,
+  RawWorkerContextData,
   Topic,
   WorkerSession,
 } from "../contracts/index.js";
-import { listRecentCheckpointSummariesForRelay } from "../state/checkpoints.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
-import {
-  listActiveExperienceIndexForPrompt,
-  listActiveRulesForPrompt,
-  listMemoryItems,
-} from "../state/memory.js";
-import {
-  getStandaloneSessionRow,
-  getThreadHandoffContext,
-  listMessagesSinceHandoffBoundary,
-  listStandaloneSessionRows,
-} from "../state/standalone-sessions.js";
-import { getTaskMeta, isMessageExcludedByRewind } from "../state/task-meta.js";
-import type { DeskSituationSnapshot } from "./desk-types.js";
+import type { DeskStore } from "../state/desk-store.js";
+import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
-
-export interface RawCheckpointRelay {
-  id: string;
-  stage: string | null;
-  kind: string;
-  intentSummary: string;
-  decisionNotes: string;
-  files: string[];
-  createdAt: string;
-}
-
-export interface RawDispatcherContextData {
-  kind: "dispatcher";
-  threadId: string;
-  name: string;
-  sessionKind: "secretary" | "standalone";
-  topicId: string | null;
-  topicTitle: string | null;
-  history: readonly Message[];
-  handoffSummary: string | null;
-  hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  situation: DeskSituationSnapshot;
-  hasActiveRun: boolean;
-  rollThresholdTokens: number;
-}
-
-export interface RawWorkerContextData {
-  kind: "worker";
-  threadId: string;
-  name: string;
-  sessionKind: "worker";
-  topic: Topic;
-  worker: WorkerSession;
-  history: readonly Message[];
-  hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  memoryIndex: readonly MemorySummaryItem[];
-  recentCheckpoints: readonly RawCheckpointRelay[];
-  hasActiveRun: boolean;
-  isHumanTakeover: boolean;
-}
-
-export type RawSessionContextData = RawDispatcherContextData | RawWorkerContextData;
-
-export interface CollectedSessionContextData {
-  current: RawSessionContextData;
-  peers: RawSessionContextData[];
-}
 
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
   running: 0,
   waiting_user: 1,
-  human_taken_over: 2,
-  stalled: 3,
-  paused: 4,
-  idle: 5,
-  done: 6,
+  stalled: 2,
+  paused: 3,
+  idle: 4,
+  done: 5,
 };
 
 function buildDispatcherData(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   env: NodeJS.ProcessEnv,
   input: {
     threadId: string;
@@ -95,18 +34,20 @@ function buildDispatcherData(
     preferredTopicId?: string;
   },
 ): RawDispatcherContextData {
-  const history = listMessagesSinceHandoffBoundary(db, input.threadId);
-  const handoff = getThreadHandoffContext(db, input.threadId);
+  const history = store.sessions.listMessagesSinceHandoffBoundary(input.threadId);
+  const handoff = store.sessions.getHandoffContext(input.threadId);
   const scopedTopicId = input.preferredTopicId || input.topicId || null;
-  const rules = listActiveRulesForPrompt(db, scopedTopicId);
+  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
   const topicRules = scopedTopicId
     ? rules.topicRules
-    : listMemoryItems(db, {
-        scope: "topic",
-        kind: "rule",
-        status: "active",
-        limit: 20,
-      }).filter((item) => item.topicId !== null && input.activeTopicIds.has(item.topicId));
+    : store.memory
+        .list({
+          scope: "topic",
+          kind: "rule",
+          status: "active",
+          limit: 20,
+        })
+        .filter((item) => item.topicId !== null && input.activeTopicIds.has(item.topicId));
 
   return {
     kind: "dispatcher",
@@ -128,18 +69,17 @@ function buildDispatcherData(
 }
 
 function buildWorkerData(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   worker: WorkerSession,
   topic: Topic,
 ): RawWorkerContextData {
-  const taskMeta = getTaskMeta(db, worker.id);
-  const history = store
-    .listMessages(worker.id)
+  const taskMeta = store.tasks.get(worker.id);
+  const history = store.sessions
+    .listMessagesSinceHandoffBoundary(worker.id)
     .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
-  const rules = listActiveRulesForPrompt(db, topic.id);
-  const memoryIndex = listActiveExperienceIndexForPrompt(db, topic.id, 12);
-  const recentCheckpoints = listRecentCheckpointSummariesForRelay(db, topic.id, 5);
+  const rules = store.memory.listActiveRulesForPrompt(topic.id);
+  const memoryIndex = store.memory.listActiveExperienceIndexForPrompt(topic.id, 12);
+  const recentCheckpoints = store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
   return {
     kind: "worker",
     threadId: worker.id,
@@ -155,17 +95,72 @@ function buildWorkerData(
     memoryIndex,
     recentCheckpoints,
     hasActiveRun: Boolean(store.getActiveRunId(worker.id)),
-    isHumanTakeover: worker.workerState === "human_taken_over",
+    isHumanTurn: store.isHumanRunning(worker.id),
   };
 }
 
-/**
- * Collects raw prompt-assembly state for the active session and its peer sessions
- * inside a single read transaction so runtime can compute exact context telemetry.
- */
+function resolveCurrentSessionContext(params: {
+  store: DeskStore;
+  env: NodeJS.ProcessEnv;
+  threadId: string;
+  secretaryId: string;
+  preferredTopicId: string | undefined;
+  topicMap: Map<string, Topic>;
+  activeTopicIds: Set<string>;
+  situation: DeskSituationSnapshot;
+}): { current: RawSessionContextData; focusTopicId: string | null } | null {
+  const {
+    store,
+    env,
+    threadId,
+    secretaryId,
+    preferredTopicId,
+    topicMap,
+    activeTopicIds,
+    situation,
+  } = params;
+  if (threadId === "secretary") {
+    return {
+      focusTopicId: preferredTopicId || null,
+      current: buildDispatcherData(store, env, {
+        threadId: secretaryId,
+        name: "常驻秘书",
+        sessionKind: "secretary",
+        topicId: null,
+        topicTitle: null,
+        activeTopicIds,
+        situation,
+        ...(preferredTopicId ? { preferredTopicId } : {}),
+      }),
+    };
+  }
+  const standalone = store.sessions.getStandalone(threadId);
+  if (standalone) {
+    const topic = standalone.topicId ? (topicMap.get(standalone.topicId) ?? null) : null;
+    const focusTopicId = preferredTopicId || standalone.topicId || null;
+    return {
+      focusTopicId,
+      current: buildDispatcherData(store, env, {
+        threadId: standalone.id,
+        name: standalone.name,
+        sessionKind: "standalone",
+        topicId: standalone.topicId,
+        topicTitle: topic?.title ?? null,
+        activeTopicIds,
+        situation,
+        ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
+      }),
+    };
+  }
+  const worker = store.getWorkerSession(threadId);
+  if (!worker) return null;
+  const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
+  if (!topic) return null;
+  return { focusTopicId: worker.topicId, current: buildWorkerData(store, worker, topic) };
+}
+
 export function collectSessionContextData(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   env: NodeJS.ProcessEnv,
   threadId: string,
   preferredTopicId?: string,
@@ -202,50 +197,24 @@ export function collectSessionContextData(
     };
 
     const secretarySession = store.ensureSecretarySession();
-    let current: RawSessionContextData | null = null;
-    let focusTopicId: string | null = preferredTopicId || null;
-
-    if (threadId === "secretary") {
-      current = buildDispatcherData(db, store, env, {
-        threadId: secretarySession.id,
-        name: "常驻秘书",
-        sessionKind: "secretary",
-        topicId: null,
-        topicTitle: null,
-        activeTopicIds,
-        situation,
-        ...(preferredTopicId ? { preferredTopicId } : {}),
-      });
-    } else {
-      const standalone = getStandaloneSessionRow(db, threadId);
-      if (standalone) {
-        const topic = standalone.topicId ? (topicMap.get(standalone.topicId) ?? null) : null;
-        focusTopicId = preferredTopicId || standalone.topicId || focusTopicId;
-        current = buildDispatcherData(db, store, env, {
-          threadId: standalone.id,
-          name: standalone.name,
-          sessionKind: "standalone",
-          topicId: standalone.topicId,
-          topicTitle: topic?.title ?? null,
-          activeTopicIds,
-          situation,
-          ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
-        });
-      } else {
-        const worker = store.getWorkerSession(threadId);
-        if (!worker) return null;
-        const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
-        if (!topic) return null;
-        focusTopicId = worker.topicId;
-        current = buildWorkerData(db, store, worker, topic);
-      }
-    }
+    const resolved = resolveCurrentSessionContext({
+      store,
+      env,
+      threadId,
+      secretaryId: secretarySession.id,
+      preferredTopicId,
+      topicMap,
+      activeTopicIds,
+      situation,
+    });
+    if (!resolved) return null;
+    const { current, focusTopicId } = resolved;
 
     if (options?.includePeers === false) {
       return { current, peers: [] };
     }
 
-    const standaloneRows = listStandaloneSessionRows(db);
+    const standaloneRows = store.sessions.listStandalone();
 
     const peers: RawSessionContextData[] = [];
     const seenIds = new Set<string>();
@@ -259,7 +228,7 @@ export function collectSessionContextData(
       addPeer(current);
     } else {
       addPeer(
-        buildDispatcherData(db, store, env, {
+        buildDispatcherData(store, env, {
           threadId: secretarySession.id,
           name: "常驻秘书",
           sessionKind: "secretary",
@@ -285,7 +254,7 @@ export function collectSessionContextData(
       } else {
         const stTopic = st.topicId ? (topicMap.get(st.topicId) ?? null) : null;
         addPeer(
-          buildDispatcherData(db, store, env, {
+          buildDispatcherData(store, env, {
             threadId: st.id,
             name: st.name,
             sessionKind: "standalone",
@@ -322,7 +291,7 @@ export function collectSessionContextData(
       if (worker.id === current.threadId) {
         addPeer(current);
       } else {
-        addPeer(buildWorkerData(db, store, worker, topic));
+        addPeer(buildWorkerData(store, worker, topic));
       }
     }
 

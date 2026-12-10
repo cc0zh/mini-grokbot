@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import type {
   AttentionItemType,
   DeskCreateScheduleBody,
@@ -8,14 +7,23 @@ import type {
   Schedule,
   ScheduleKind,
 } from "../contracts/index.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
-import { listActiveExperienceIndexForPrompt, listActiveRulesForPrompt } from "../state/memory.js";
+import {
+  AttentionPolicy,
+  type ScheduleAttentionPayload,
+  SchedulePolicy,
+} from "../governance/execution-policies.js";
+import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
 import { dispatchWorker } from "./desk-actions.js";
 
 export type ScheduleEvaluationResult =
   | {
       executed: false;
-      reason: "schedule_not_found" | "schedule_not_active" | "worker_human_taken_over";
+      reason:
+        | "schedule_not_found"
+        | "schedule_not_active"
+        | "worker_human_busy"
+        | "focus_lease_active";
       attentionCreated: false;
     }
   | {
@@ -23,6 +31,13 @@ export type ScheduleEvaluationResult =
       changed: false;
       digestHash: string;
       attentionCreated: false;
+    }
+  | {
+      executed: true;
+      changed: true;
+      digestHash: string;
+      attentionCreated: false;
+      workerSessionId?: string;
     }
   | {
       executed: true;
@@ -54,92 +69,20 @@ export interface EvaluateScheduleInput {
   digestInput: string;
   wakeupType?: AttentionItemType;
   nextRunAt?: string | null;
-  payload?: Record<string, unknown>;
+  payload?: Partial<ScheduleAttentionPayload>;
 }
 
 const sha256Hex = (input: string) => createHash("sha256").update(input).digest("hex");
 
-const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
-const DAILY_PATTERN = /^daily:(\d{1,2}):(\d{2})$/i;
-const CRON_DAILY_PATTERN = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/;
+export const parseRecurringCadence = SchedulePolicy.parseCadence;
+export const computeNextRunAt = SchedulePolicy.computeNextRunAt;
 
-export function parseRecurringCadence(
-  cronExpr: string,
-):
-  | { type: "interval"; intervalMs: number }
-  | { type: "daily"; hour: number; minute: number }
-  | null {
-  const trimmed = cronExpr.trim();
-  const everyMatch = EVERY_PATTERN.exec(trimmed);
-  if (everyMatch) {
-    const count = Number.parseInt(everyMatch[1] ?? "0", 10);
-    const unit = (everyMatch[2] ?? "").toLowerCase();
-    if (!Number.isFinite(count) || count < 1) return null;
-    if (unit === "s" && count <= 86_400) return { type: "interval", intervalMs: count * 1_000 };
-    if (unit === "m" && count <= 1_440) return { type: "interval", intervalMs: count * 60_000 };
-    if (unit === "h" && count <= 168) return { type: "interval", intervalMs: count * 3_600_000 };
-    return null;
-  }
-
-  const dailyMatch = DAILY_PATTERN.exec(trimmed);
-  if (dailyMatch) {
-    const hour = Number.parseInt(dailyMatch[1] ?? "-1", 10);
-    const minute = Number.parseInt(dailyMatch[2] ?? "-1", 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return { type: "daily", hour, minute };
-    }
-    return null;
-  }
-
-  const cronMatch = CRON_DAILY_PATTERN.exec(trimmed);
-  if (cronMatch) {
-    const minute = Number.parseInt(cronMatch[1] ?? "-1", 10);
-    const hour = Number.parseInt(cronMatch[2] ?? "-1", 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return { type: "daily", hour, minute };
-    }
-  }
-  return null;
-}
-
-export function computeNextRunAt(
-  input: {
-    kind: ScheduleKind;
-    cronExpr?: string | null | undefined;
-    runAt?: string | null | undefined;
-  },
-  fromMs = Date.now(),
-): string | null {
-  if (input.kind === "once") {
-    if (!input.runAt) return null;
-    const ms = Date.parse(input.runAt);
-    return Number.isNaN(ms) ? null : new Date(ms).toISOString();
-  }
-  if (!input.cronExpr) return null;
-  const parsed = parseRecurringCadence(input.cronExpr);
-  if (!parsed) return null;
-  if (parsed.type === "interval") {
-    return new Date(fromMs + parsed.intervalMs).toISOString();
-  }
-  const candidate = new Date(fromMs);
-  candidate.setSeconds(0, 0);
-  candidate.setHours(parsed.hour, parsed.minute, 0, 0);
-  if (candidate.getTime() <= fromMs) {
-    candidate.setDate(candidate.getDate() + 1);
-  }
-  return candidate.toISOString();
-}
-
-export function buildScheduleDigestInput(
-  db: DatabaseSync,
-  store: CommandDeskStore,
-  schedule: Schedule,
-): string {
+export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): string {
   return store.transaction(() => {
     const topic = store.getTopic(schedule.topicId);
     const workers = store.listWorkerSessions(schedule.topicId);
-    const rules = listActiveRulesForPrompt(db, schedule.topicId);
-    const experiences = listActiveExperienceIndexForPrompt(db, schedule.topicId, 8);
+    const rules = store.memory.listActiveRulesForPrompt(schedule.topicId);
+    const experiences = store.memory.listActiveExperienceIndexForPrompt(schedule.topicId, 8);
     return JSON.stringify({
       topicId: schedule.topicId,
       topicTitle: topic?.title ?? "",
@@ -201,7 +144,7 @@ export type ScheduleEmitFn = (
 ) => void;
 
 export function manageSchedule(
-  store: CommandDeskStore,
+  store: SessionStore,
   command: ManageScheduleCommand,
 ):
   | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
@@ -257,8 +200,7 @@ export function manageSchedule(
 }
 
 export function evaluateSchedule(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   input: EvaluateScheduleInput,
 ): ScheduleEvaluationResult {
   return store.transaction(() => {
@@ -266,54 +208,72 @@ export function evaluateSchedule(
     if (!schedule) {
       return { executed: false, reason: "schedule_not_found", attentionCreated: false };
     }
-    if (schedule.status !== "active") {
-      return { executed: false, reason: "schedule_not_active", attentionCreated: false };
+    const topic = store.getTopic(schedule.topicId);
+    const topicWorkers = store.listWorkerSessions(schedule.topicId);
+    const digestHash = sha256Hex(input.digestInput);
+    const nowMs = Date.now();
+    const focusLeaseExpiresAtMs = store.getTopicFocusLease(schedule.topicId);
+    const activeHumanWorkerIds = store.listActiveHumanWorkerIds();
+    const activeRunThreadIds = store.listActiveRunThreadIds();
+
+    const decision = SchedulePolicy.evaluateTick({
+      schedule,
+      topic: topic ? { id: topic.id, autoDispatch: topic.autoDispatch } : null,
+      topicWorkers,
+      digestHash,
+      nowMs,
+      focusLeaseExpiresAtMs,
+      activeHumanTurnWorkerIds: activeHumanWorkerIds,
+      activeRunThreadIds,
+      ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
+    });
+
+    if (decision.action === "skip") {
+      return { executed: false, reason: decision.reason, attentionCreated: false };
     }
-    if (schedule.workerSessionId) {
-      const worker = store.getWorkerSession(schedule.workerSessionId);
-      if (worker?.workerState === "human_taken_over") {
-        return { executed: false, reason: "worker_human_taken_over", attentionCreated: false };
-      }
-    } else {
-      const workers = store.listWorkerSessions(schedule.topicId);
-      if (workers.some((worker) => worker.workerState === "human_taken_over")) {
-        return { executed: false, reason: "worker_human_taken_over", attentionCreated: false };
-      }
+    if (decision.action === "backoff") {
+      store.updateScheduleStatus(schedule.id, "active", decision.nextRunAt);
+      return { executed: false, reason: decision.reason, attentionCreated: false };
     }
 
-    const digestHash = sha256Hex(input.digestInput);
-    const ranAt = new Date().toISOString();
+    const ranAt = new Date(nowMs).toISOString();
     const runRecord = {
       digestHash,
       ranAt,
-      markCompleted: schedule.kind === "once",
-      ...(input.nextRunAt !== undefined ? { nextRunAt: input.nextRunAt } : {}),
+      markCompleted: decision.markCompleted,
+      ...(input.nextRunAt !== undefined
+        ? { nextRunAt: input.nextRunAt }
+        : decision.nextRunAt !== null
+          ? { nextRunAt: decision.nextRunAt }
+          : {}),
     };
-    if (schedule.lastDigestHash === digestHash) {
+    if (decision.action === "noop") {
       store.recordScheduleRun(schedule.id, runRecord);
       return { executed: true, changed: false, digestHash, attentionCreated: false };
     }
 
-    const topic = store.getTopic(schedule.topicId);
-    const itemType: AttentionItemType =
-      input.wakeupType ?? (topic?.autoDispatch ? "READY_FOR_REVIEW" : "APPROVAL_DISPATCH");
     store.recordScheduleRun(schedule.id, runRecord);
     let dispatchedWorkerSessionId: string | undefined;
-    if (topic?.autoDispatch && !input.wakeupType) {
-      const dispatched = dispatchWorker(db, store, {
-        topicId: schedule.topicId,
-        task: schedule.taskPrompt,
-        prompt: schedule.taskPrompt,
-        ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
-        requestedBy: "schedule",
-        approvalConfirmed: true,
-      });
+    if (decision.dispatchMode === "auto_dispatch" && !decision.targetWorkerBusy) {
+      const dispatched = dispatchWorker(
+        store,
+        {
+          topicId: schedule.topicId,
+          task: schedule.taskPrompt,
+          prompt: schedule.taskPrompt,
+          ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
+          requestedBy: "schedule",
+          approvalConfirmed: true,
+        },
+        { activeHumanTurnWorkerIds: activeHumanWorkerIds, activeRunThreadIds },
+      );
       if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
     }
-    const item = store.createAttentionItem({
-      type: itemType,
-      topicId: schedule.topicId,
-      workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
+
+    const attnPlan = AttentionPolicy.decideMutations({
+      kind: "schedule_digest_changed",
+      autoDispatch: Boolean(topic?.autoDispatch),
+      ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
       payload: {
         scheduleId: schedule.id,
         digestHash,
@@ -323,6 +283,20 @@ export function evaluateSchedule(
         ...(dispatchedWorkerSessionId ? { pendingCompletion: true } : {}),
         ...input.payload,
       },
+    });
+    if (!attnPlan.create) {
+      return {
+        executed: true,
+        changed: true,
+        digestHash,
+        attentionCreated: false,
+        ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
+      };
+    }
+    const item = store.createAttentionItem({
+      ...attnPlan.create,
+      topicId: schedule.topicId,
+      workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
     });
     return {
       executed: true,
@@ -336,7 +310,7 @@ export function evaluateSchedule(
 }
 
 export function createScheduleOp(
-  store: CommandDeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   body: DeskCreateScheduleBody,
 ):
@@ -370,7 +344,7 @@ export function createScheduleOp(
 }
 
 export function updateScheduleOp(
-  store: CommandDeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   scheduleId: string,
   action: "pause" | "resume",
@@ -392,7 +366,7 @@ export function updateScheduleOp(
 }
 
 export function deleteScheduleOp(
-  store: CommandDeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   scheduleId: string,
 ):
@@ -407,8 +381,7 @@ export function deleteScheduleOp(
 }
 
 export function runScheduleNowOp(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   emitUpdate: ScheduleEmitFn,
   evaluateWithLease: (
     input: EvaluateScheduleInput,
@@ -426,7 +399,7 @@ export function runScheduleNowOp(
   const schedule = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
   if (!schedule) return { status: 404, code: "schedule_not_found" };
   const nowMs = options.nowMs ?? Date.now();
-  const digestInput = options.digestInput ?? buildScheduleDigestInput(db, store, schedule);
+  const digestInput = options.digestInput ?? buildScheduleDigestInput(store, schedule);
   const nextRunAt = schedule.kind === "once" ? null : computeNextRunAt(schedule, nowMs);
   const evalRes = evaluateWithLease(
     {
@@ -445,9 +418,9 @@ export function runScheduleNowOp(
         topicId: schedule.topicId,
         attentionItemId: evalRes.attentionItemId,
       });
-      if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
-        options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);
-      }
+    }
+    if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
+      options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);
     }
   }
   return {

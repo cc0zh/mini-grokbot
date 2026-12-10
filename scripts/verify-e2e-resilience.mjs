@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { resolveChromiumExecutable } from "./verify/chromium.mjs";
@@ -50,26 +51,32 @@ async function waitUntil(fn, { timeoutMs = 10_000, intervalMs = 60, label = "con
 // Ensure dist/ is built before launching real servers + Chromium.
 ensureDistBuilt({ rootDir, force: buildRequested });
 
-const { openDatabase } = await import("../dist/state/db.js");
-const { CommandDeskStore } = await import("../dist/state/command-desk.js");
-const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const { createService } = await import("../dist/transport/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 
-function seedDeskDb(pathToDb, interviewDir, researchDir) {
-  const seedDb = openDatabase(pathToDb);
+function seedDeskDb(pathToDb, interviewDir, researchDir, seedToken) {
+  const seedService = createService({
+    dbPath: pathToDb,
+    accessToken: seedToken,
+    env: {
+      ...TEST_LIVE_ENV,
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+    },
+  });
   try {
-    const store = new CommandDeskStore(seedDb);
-    store.transaction(() => {
-      store.ensureSecretarySession();
-      store.createTopic({
+    seedService.desk.store.transaction(() => {
+      seedService.desk.store.ensureSecretarySession();
+      seedService.desk.store.createTopic({
         id: "topic-interview",
         title: "岗位面试准备",
         workspacePath: interviewDir,
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc:
           "目标岗位：后端与 AI Agent 工程师。重点：Redis 限流熔断、线上压测容量与 SQLite 乐观锁。",
       });
-      store.createTopic({
+      seedService.desk.store.createTopic({
         id: "topic-research",
         title: "个人项目调研",
         workspacePath: researchDir,
@@ -79,7 +86,7 @@ function seedDeskDb(pathToDb, interviewDir, researchDir) {
       });
     });
   } finally {
-    seedDb.close();
+    seedService.close();
   }
 }
 
@@ -93,9 +100,9 @@ await mkdir(interviewDir, { recursive: true });
 await mkdir(researchDir, { recursive: true });
 const token = `e2e-resilience-${randomUUID().slice(0, 8)}`;
 
-seedDeskDb(dbPathA, interviewDir, researchDir);
-seedDeskDb(dbPathSteer, interviewDir, researchDir);
-seedDeskDb(dbPathB, interviewDir, researchDir);
+seedDeskDb(dbPathA, interviewDir, researchDir, token);
+seedDeskDb(dbPathSteer, interviewDir, researchDir, token);
+seedDeskDb(dbPathB, interviewDir, researchDir, token);
 
 let runningA;
 let runningSteer;
@@ -453,7 +460,9 @@ try {
         const hasSteerUser = msgs.some(
           (m) => m.author === "user" && m.text.includes("中途插话补充"),
         );
-        const hasSteerBot = msgs.some((m) => m.author === "bot" && m.text.includes("中途插话"));
+        const hasSteerBot = msgs.some(
+          (m) => m.author === "assistant" && m.text.includes("中途插话"),
+        );
         return hasInitial && hasSteerUser && hasSteerBot ? msgs : null;
       },
       { timeoutMs: 10_000, intervalMs: 80, label: "steered conversation intents" },
@@ -510,7 +519,7 @@ try {
           (m) => m.author === "user" && m.text.includes("列出全部主题"),
         );
         const hasPreemptBot = msgs.some(
-          (m) => m.author === "bot" && m.text.includes("当前共有 2 个主题"),
+          (m) => m.author === "assistant" && m.text.includes("当前共有 2 个主题"),
         );
         return hasCallback && hasPreemptUser && hasPreemptBot;
       },
@@ -621,40 +630,29 @@ try {
       await page.getByTestId(`rail-dismiss-${stalledAttentionId}`).click();
       await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
-      // 3c) human_taken_over mutual exclusion: bypass intervention silences watchdog.
-      await page.getByTestId("topic-selector").click();
-      await page.getByTestId("topic-option-topic-research").click();
-      await page.getByTestId("desk-input").fill("模拟卡死：验证接管强互斥不误报超时");
-      await page.getByTestId("desk-send-btn").click();
-
-      await page.waitForSelector(
-        `[data-testid="nav-worker-${researchWorker.id}"][data-worker-status="running"]`,
-        { timeout: 10_000 },
-      );
-
+      // 3c) Direct human foreground message on stalled worker settles cleanly to done and silences watchdog.
       await page.getByTestId(`nav-worker-${researchWorker.id}`).click();
       await page.getByTestId("worker-control-bar").waitFor({ state: "visible", timeout: 10_000 });
       await page.getByTestId("desk-input").fill("旁路接管：先停下自动调研，由我直接接手");
       await page.getByTestId("desk-send-btn").click();
-      await page.waitForSelector(
-        '[data-testid="worker-control-bar"][data-worker-state="human_taken_over"]',
-        { timeout: 10_000 },
-      );
+      await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="done"]', {
+        timeout: 10_000,
+      });
 
       // Sleep beyond DESK_WORKER_HARD_TIMEOUT_MS (2200ms) and assert zero timeout pollution.
       await page.waitForTimeout(2600);
       assert.equal(
         await page.getByTestId("desk-right-rail").getAttribute("data-empty"),
         "true",
-        "human_taken_over must silence watchdog with zero STALLED_OR_ERROR cards",
+        "human foreground turn must settle cleanly with zero STALLED_OR_ERROR cards",
       );
       const afterMutualEx = await apiJson(runningA.origin, token, "/api/v1/desk");
       const afterWorker = afterMutualEx.data.topics
         .find((t) => t.id === "topic-research")
         ?.workers.find((w) => w.id === researchWorker.id);
-      assert.equal(afterWorker?.workerState, "human_taken_over");
+      assert.equal(afterWorker?.workerState, "done");
 
-      return "transient 500 auto-retry (1x) -> watchdog STALLED_OR_ERROR card -> human_taken_over silenced watchdog";
+      return "transient 500 auto-retry (1x) -> watchdog STALLED_OR_ERROR card -> human foreground turn settled to done without watchdog pollution";
     },
   );
 
@@ -705,7 +703,7 @@ try {
 
     // Verify pre-restart DB still contains orphan running state on disk.
     {
-      const preRestartDb = openDatabase(dbPathB);
+      const preRestartDb = new DatabaseSync(dbPathB, { readOnly: true });
       try {
         const orphanRow = preRestartDb
           .prepare("SELECT worker_state FROM threads WHERE id = ?")
@@ -770,7 +768,7 @@ try {
       assert.equal(b2Worker?.lastReceipt?.status, "interrupted");
 
       {
-        const postRestartDb = openDatabase(dbPathB);
+        const postRestartDb = new DatabaseSync(dbPathB, { readOnly: true });
         try {
           const failedRuns = postRestartDb
             .prepare("SELECT status, failure_code FROM runs WHERE thread_id = ?")

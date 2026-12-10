@@ -5,9 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
-import { CommandDeskStore } from "../../../dist/state/command-desk.js";
-import { openDatabase } from "../../../dist/state/db.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
 import { startChild, stopChild } from "../server-process.mjs";
 
 const model = "fixture-chat-model";
@@ -22,6 +20,7 @@ export default async function verifyLiveOpenAiCompat() {
   let discoveries = 0;
   let maxTokensSeen = 0;
   let sawWriteMemoryToolCall = false;
+  let topicId = "";
   let fixtureError;
 
   const upstream = createServer(async (req, res) => {
@@ -77,7 +76,7 @@ export default async function verifyLiveOpenAiCompat() {
         } else {
           const callId = `call_sec_${randomUUID().slice(0, 8)}`;
           const args = JSON.stringify({
-            topicId: "topic-interview",
+            topicId,
             brief: "整理面试要点",
             prompt: "帮我整理面试要点并记录",
             requiresApproval: false,
@@ -137,24 +136,6 @@ export default async function verifyLiveOpenAiCompat() {
 
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-live-api-"));
   const dbPath = join(dir, "live.sqlite");
-  {
-    const seedDb = openDatabase(dbPath);
-    try {
-      const store = new CommandDeskStore(seedDb);
-      store.transaction(() => {
-        store.ensureSecretarySession();
-        store.createTopic({
-          id: "topic-interview",
-          title: "岗位面试准备",
-          capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
-          autoDispatch: false,
-          memoryDoc: "Redis 限流重点。",
-        });
-      });
-    } finally {
-      seedDb.close();
-    }
-  }
 
   const token = randomUUID();
   let running;
@@ -182,11 +163,24 @@ export default async function verifyLiveOpenAiCompat() {
       return { status: res.status, body: await res.json() };
     };
 
+    const createdTopic = await api("/api/v1/desk/topics", {
+      method: "POST",
+      body: JSON.stringify({
+        title: "岗位面试准备",
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+        autoDispatch: false,
+        memoryDoc: "Redis 限流重点。",
+      }),
+    });
+    assert.equal(createdTopic.status, 201);
+    topicId = createdTopic.body.id;
+    assert(topicId, "created topic must have an id");
+
     const send = await api("/api/v1/desk/sessions/secretary/messages", {
       method: "POST",
       body: JSON.stringify({
         submissionId: randomUUID(),
-        topicId: "topic-interview",
+        topicId,
         text: "帮我整理面试要点",
       }),
     });
@@ -198,13 +192,13 @@ export default async function verifyLiveOpenAiCompat() {
       if (fixtureError) throw fixtureError;
       const desk = await api("/api/v1/desk");
       const sec = await api("/api/v1/desk/sessions/secretary");
-      const topic = desk.body.topics.find((t) => t.id === "topic-interview");
+      const topic = desk.body.topics.find((t) => t.id === topicId);
       const worker = topic?.workers?.[0];
       const last = sec.body.messages?.at(-1);
       if (
         worker &&
         worker.workerState !== "running" &&
-        last?.author === "bot" &&
+        last?.author === "assistant" &&
         sec.body.messages.some((m) => m.text.includes("<desk-updates"))
       ) {
         workerId = worker.id;

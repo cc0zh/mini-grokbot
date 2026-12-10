@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  V1_CAPABILITY_PACK_IDS,
+  CAPABILITY_PACK_IDS,
   WORKER_TOOL_IDS,
   workerReceiptSchema,
 } from "../../../dist/contracts/index.js";
@@ -90,6 +90,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
   let approvedWorkerPrompt = "";
   let softSteerAborted = false;
   let softSteerSeenInRun = false;
+  let softSteerEntered = false;
   let siblingDispatchResult = null;
 
   let bgWorkerEnteredResolve = null;
@@ -201,6 +202,35 @@ export default async function verifySecretaryCoworkerEmpirical() {
         return;
       }
 
+      if (allText.includes("SCENARIO_B_SIBLING_TASK")) {
+        await sseText(res, "同主题兄弟任务独立执行完成。");
+        return;
+      }
+
+      if (allText.includes("SCENARIO_B_SOFT_STEER")) {
+        if (!softSteerEntered) {
+          softSteerEntered = true;
+          bgWorkerEnteredResolve();
+          res.on("close", () => {
+            if (!res.writableFinished) {
+              softSteerAborted = true;
+            }
+          });
+          await bgWorkerRelease;
+          if (!res.writableEnded && !res.destroyed) {
+            await sseToolCalls(res, [
+              { name: "find_project_files", arguments: { pattern: "*.md" } },
+            ]);
+          }
+          return;
+        }
+        if (allText.includes("顺带核对P99预算")) {
+          softSteerSeenInRun = true;
+        }
+        await sseText(res, "已完成后台任务并吸收中途软纠偏建议。");
+        return;
+      }
+
       if (allText.includes("SCENARIO_A_SURGICAL_EDIT")) {
         if (toolResults.length === 0) {
           await sseToolCalls(res, [{ name: "find_project_files", arguments: { pattern: "*.md" } }]);
@@ -304,34 +334,6 @@ export default async function verifySecretaryCoworkerEmpirical() {
         return;
       }
 
-      if (allText.includes("SCENARIO_B_SOFT_STEER")) {
-        if (toolResults.length === 0) {
-          bgWorkerEnteredResolve();
-          res.on("close", () => {
-            if (!res.writableFinished) {
-              softSteerAborted = true;
-            }
-          });
-          await bgWorkerRelease;
-          if (!res.writableEnded && !res.destroyed) {
-            await sseToolCalls(res, [
-              { name: "find_project_files", arguments: { pattern: "*.md" } },
-            ]);
-          }
-          return;
-        }
-        if (allText.includes("顺带核对P99预算")) {
-          softSteerSeenInRun = true;
-        }
-        await sseText(res, "已完成后台任务并吸收中途软纠偏建议。");
-        return;
-      }
-
-      if (allText.includes("SCENARIO_B_SIBLING_TASK")) {
-        await sseText(res, "同主题兄弟任务独立执行完成。");
-        return;
-      }
-
       writeToolCalls += msgs.filter(
         (m) => m.role === "assistant" && readMsgContent(m).includes("write_project_file"),
       ).length;
@@ -395,7 +397,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
       service.desk.store.createTopic({
         id: "topic-auto",
         title: "核心交付项目",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws,
@@ -404,7 +406,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
       service.desk.store.createTopic({
         id: "topic-manual",
         title: "审批受控项目",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc: "",
         workspacePath: ws,
@@ -569,7 +571,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
     );
 
     // =========================================================================
-    // Scenario B3: Narrowed takeover scope (taking over Worker A does NOT lock sibling dispatch)
+    // Scenario B3: Non-sticky human foreground turn settles to done + explicit human_taken_over does NOT lock sibling dispatch
     // =========================================================================
     phase = "scenario_b_takeover";
     const takeoverRes = await api("POST", `/api/v1/desk/sessions/${workerA.id}/messages`, {
@@ -577,7 +579,25 @@ export default async function verifySecretaryCoworkerEmpirical() {
       text: "人工接管接手：我来微调这份旧任务",
     });
     assert.equal(takeoverRes.status, 200);
-    assert.equal(takeoverRes.json.workerSession?.workerState, "human_taken_over");
+    assert(
+      await waitUntil(async () => {
+        if (fixtureError) throw fixtureError;
+        const snap = await api("GET", `/api/v1/desk/sessions/${workerA.id}`);
+        return snap.json.session.workerState === "done";
+      }),
+      "direct human foreground turn on workerA must settle cleanly to done (non-sticky)",
+    );
+
+    // Active human-owned run on workerA still allows dispatching a brand-new sibling worker in the same topic
+    const humanBusyRun = service.desk.store.transaction(() => {
+      service.desk.store.updateWorkerState(workerA.id, "running");
+      return service.desk.store.startRun({
+        threadId: workerA.id,
+        submissionId: `human-busy-${randomUUID()}`,
+        userText: "人工正在排查",
+        ownerKind: "human",
+      });
+    });
 
     phase = "scenario_b_sibling";
     const sendSibling = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
@@ -597,6 +617,15 @@ export default async function verifySecretaryCoworkerEmpirical() {
       true,
       "taking over one worker must NOT block dispatching a brand-new sibling worker in the same topic",
     );
+    assert.notEqual(
+      siblingDispatchResult.workerSessionId,
+      workerA.id,
+      "sibling dispatch must create a new worker instead of reusing human-busy workerA",
+    );
+    service.desk.store.transaction(() => {
+      service.desk.store.failRun(workerA.id, humanBusyRun.runId, "interrupted");
+      service.desk.store.updateWorkerState(workerA.id, "done");
+    });
 
     // =========================================================================
     // Scenario C: Rolling handoff preserves owner hard rules across 3 rolls & records rolled count
@@ -657,7 +686,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
       service.desk.store.createTopic({
         id: "topic-sched",
         title: "定时巡检主题",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws,

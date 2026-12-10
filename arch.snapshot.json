@@ -11,6 +11,7 @@
   "planeEdges": [
     "governance -> contracts",
     "orchestration -> contracts",
+    "orchestration -> governance",
     "orchestration -> state",
     "runtime -> contracts",
     "runtime -> governance",
@@ -22,41 +23,16 @@
     "transport -> state",
     "web -> contracts"
   ],
-  "legacyDebt": [],
-  "verifyLegacyDebt": [
-    "scripts/verify/cases/daily-crud.mjs -> dist/runtime/desk-context.js",
-    "scripts/verify/cases/daily-crud.mjs -> dist/state/runtime-state.js",
-    "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
-    "scripts/verify/cases/live-openai-compat.mjs -> dist/state/command-desk.js",
-    "scripts/verify/cases/live-openai-compat.mjs -> dist/state/db.js",
-    "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
-    "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
-    "scripts/verify/cases/schema-version.mjs -> dist/state/db.js",
-    "scripts/verify/cases/token-estimate.mjs -> dist/runtime/token-estimate.js",
-    "scripts/verify/cases/v2-core-workflow.mjs -> dist/runtime/project-exec.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/governance/capabilities.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/governance/tool-gate.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/runtime/desk-context.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/runtime/tools.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/db.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/memory-mirror.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/memory.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/storage-text.js",
-    "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/capabilities.js",
-    "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/tool-gate.js",
-    "scripts/verify/cases/v2-production-hardening.mjs -> dist/runtime/tools.js",
-    "scripts/verify/cases/web-fallback.mjs -> dist/runtime/web-capabilities.js"
-  ],
-  "schemaVersion": 19,
+  "schemaVersion": 1,
   "tables": [
     "attention_items",
-    "bots",
     "checkpoints",
     "memory_items",
     "messages",
+    "rewind_journal",
     "runs",
-    "runtime_queue",
     "schedules",
+    "session_mailbox",
     "threads",
     "topics"
   ],
@@ -77,6 +53,7 @@
     "read_project_file (read)",
     "request_user_decision (control)",
     "run_project_script (write)",
+    "steer_worker (control)",
     "stop_worker (control)",
     "update_task_progress (control)",
     "web_fetch (read)",
@@ -117,17 +94,6 @@
       "NEED_DECISION",
       "READY_FOR_REVIEW",
       "STALLED_OR_ERROR"
-    ],
-    "botColorSchema": [
-      "blue",
-      "teal",
-      "green",
-      "orange",
-      "pink",
-      "purple"
-    ],
-    "botToolIdSchema": [
-      "memory_upsert"
     ],
     "capabilityPackIdSchema": [
       "topic_memory",
@@ -173,6 +139,12 @@
       "session_handoff",
       "memory_updated"
     ],
+    "mailboxSignalKindSchema": [
+      "human_turn",
+      "steered_receipt",
+      "parent_notice",
+      "worker_dispatch"
+    ],
     "memoryKindSchema": [
       "rule",
       "experience"
@@ -207,6 +179,12 @@
       "internal_error",
       "context_overflow"
     ],
+    "runOwnerKindSchema": [
+      "human",
+      "secretary",
+      "schedule",
+      "system"
+    ],
     "runStatusSchema": [
       "running",
       "completed",
@@ -224,6 +202,7 @@
     "secretaryControlToolIdSchema": [
       "create_topic",
       "dispatch_worker",
+      "steer_worker",
       "stop_worker",
       "get_worker_receipt",
       "manage_schedule",
@@ -232,6 +211,7 @@
     "secretaryToolIdSchema": [
       "create_topic",
       "dispatch_worker",
+      "steer_worker",
       "stop_worker",
       "get_worker_receipt",
       "manage_schedule",
@@ -243,6 +223,12 @@
       "secretary",
       "standalone",
       "worker"
+    ],
+    "sessionLoopTerminalStatusSchema": [
+      "completed",
+      "truncated",
+      "aborted",
+      "error"
     ],
     "stageLoopReviewStateSchema": [
       "none",
@@ -282,7 +268,6 @@
       "idle",
       "running",
       "waiting_user",
-      "human_taken_over",
       "paused",
       "done",
       "stalled"

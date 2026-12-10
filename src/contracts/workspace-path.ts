@@ -1,5 +1,15 @@
+declare const SAFE_WORKSPACE_REL_PATH_BRAND: unique symbol;
+
+/**
+ * Compile-time branded workspace-relative POSIX path ("Parse, Don't Validate").
+ * Guaranteed free of parent traversal (`..`), absolute/drive prefixes, NUL bytes, and `.desk/`.
+ */
+export type SafeWorkspaceRelPath = string & {
+  readonly [SAFE_WORKSPACE_REL_PATH_BRAND]: true;
+};
+
 export type NormalizeWorkspacePathResult =
-  | { ok: true; relPath: string }
+  | { ok: true; relPath: SafeWorkspaceRelPath }
   | { ok: false; code: "invalid_path" | "desk_meta_forbidden" };
 
 const DRIVE_PREFIX = /^[a-zA-Z]:/;
@@ -23,5 +33,5 @@ export function normalizeWorkspaceRelPath(input: string): NormalizeWorkspacePath
   if (segments[0]?.toLowerCase() === ".desk") {
     return { ok: false, code: "desk_meta_forbidden" };
   }
-  return { ok: true, relPath: segments.join("/") };
+  return { ok: true, relPath: segments.join("/") as SafeWorkspaceRelPath };
 }

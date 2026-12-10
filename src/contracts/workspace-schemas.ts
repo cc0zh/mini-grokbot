@@ -1,0 +1,331 @@
+import { z } from "zod";
+
+const id = z.string().min(1);
+const timestamp = z.iso.datetime();
+const nonblankText = z.string().refine((text) => text.trim().length > 0 && !text.includes("\0"));
+const safeText = z.string().refine((text) => !text.includes("\0"));
+
+export const taskLifecycleModeSchema = z.enum(["ephemeral", "long_running"]);
+export const taskTodoStatusSchema = z.enum(["pending", "in_progress", "done"]);
+
+export const taskTodoSchema = z.strictObject({
+  id,
+  text: nonblankText,
+  status: taskTodoStatusSchema,
+});
+
+export const taskStageVisitStatusSchema = z.enum(["active", "passed", "bounced", "done"]);
+
+export const taskStageVisitSchema = z.strictObject({
+  stage: nonblankText,
+  enteredAt: timestamp,
+  status: taskStageVisitStatusSchema,
+  checkpointId: id.nullable().default(null),
+  note: safeText.max(300).optional(),
+});
+
+export const taskRewoundMessageGroupSchema = z.strictObject({
+  checkpointId: id,
+  anchorMessageId: id.nullable().default(null),
+  excludedMessageIds: z.array(id),
+});
+
+export const rewindThreadCutSchema = z.strictObject({
+  threadId: id,
+  anchorMessageId: id.nullable(),
+  keptMessageIds: z.array(id),
+  excludedMessageIds: z.array(id),
+  snippets: z.array(z.string()),
+});
+
+export const taskMetaSchema = z.strictObject({
+  taskId: id,
+  lifecycleMode: taskLifecycleModeSchema,
+  stage: nonblankText.nullable(),
+  stageHistory: z.array(taskStageVisitSchema),
+  bounceCount: z.int().nonnegative(),
+  todos: z.array(taskTodoSchema),
+  originSessionId: id.nullable(),
+  originMessageId: id.nullable(),
+  originText: safeText,
+  activeExecCount: z.int().nonnegative(),
+  lastHeartbeatAt: timestamp,
+  undeliveredCompletion: z.boolean(),
+  rewoundMessageGroups: z.array(taskRewoundMessageGroupSchema).default([]),
+  updatedAt: timestamp,
+});
+
+export const rewindCheckpointModeSchema = z.enum(["files_only", "files_and_context", "full"]);
+
+export const checkpointKindSchema = z.enum(["task_complete", "manual", "rewind_backup", "rewind"]);
+
+export const checkpointFileChangeKindSchema = z.enum(["added", "modified", "deleted"]);
+
+export const checkpointFileChangeSchema = z.strictObject({
+  path: nonblankText,
+  change: checkpointFileChangeKindSchema,
+  beforeHash: z.string().nullable(),
+  afterHash: z.string().nullable(),
+  sizeBytes: z.int().nonnegative(),
+});
+
+export const checkpointSchema = z.strictObject({
+  id,
+  topicId: id,
+  taskId: id.nullable(),
+  parentSessionId: id.nullable(),
+  originMessageId: id.nullable(),
+  stage: nonblankText.nullable(),
+  kind: checkpointKindSchema,
+  intentSummary: nonblankText,
+  decisionNotes: safeText,
+  files: z.array(checkpointFileChangeSchema),
+  transcriptRelPath: z.string().nullable(),
+  createdAt: timestamp,
+});
+
+export const fileExplainEntrySchema = z.strictObject({
+  checkpointId: id,
+  createdAt: timestamp,
+  stage: nonblankText.nullable(),
+  kind: checkpointKindSchema,
+  taskId: id.nullable(),
+  parentSessionId: id.nullable(),
+  originMessageId: id.nullable(),
+  originText: safeText,
+  intentSummary: nonblankText,
+  decisionNotes: safeText,
+  change: checkpointFileChangeKindSchema,
+  beforeHash: z.string().nullable(),
+  afterHash: z.string().nullable(),
+});
+
+export const workspaceEntrySchema = z.strictObject({
+  path: nonblankText,
+  name: nonblankText,
+  kind: z.enum(["file", "dir"]),
+  size: z.int().nonnegative(),
+  mtimeMs: z.number().nonnegative(),
+  ext: z.string(),
+});
+
+export const workspacePreviewSchema = z.discriminatedUnion("previewKind", [
+  z.strictObject({
+    previewKind: z.literal("markdown"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+    content: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    previewKind: z.literal("text"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+    content: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    previewKind: z.literal("json"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+    content: z.string(),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    previewKind: z.literal("csv"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+    content: z.string(),
+    rows: z.array(z.array(z.string())),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({
+    previewKind: z.literal("image"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+    rawUrl: nonblankText,
+  }),
+  z.strictObject({
+    previewKind: z.literal("html"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+    rawUrl: nonblankText,
+  }),
+  z.strictObject({
+    previewKind: z.literal("binary"),
+    path: nonblankText,
+    size: z.int().nonnegative(),
+    mtimeMs: z.number().nonnegative(),
+  }),
+]);
+
+export const stageLoopStatusBucketSchema = z.enum([
+  "waiting_user",
+  "in_progress",
+  "bounced",
+  "done",
+]);
+
+export const stageLoopNodeNoteSchema = z.strictObject({
+  at: timestamp,
+  status: taskStageVisitStatusSchema,
+  note: z.string(),
+});
+
+export const stageLoopReviewStateSchema = z.enum([
+  "none",
+  "pending_review",
+  "approved",
+  "rejected",
+]);
+
+export const stageLoopNodeSchema = z.strictObject({
+  stage: nonblankText,
+  status: z.enum(["passed", "active", "bounced", "done"]),
+  visitedCount: z.int().positive(),
+  bounceCount: z.int().nonnegative(),
+  lastEnteredAt: timestamp,
+  checkpointId: id.nullable(),
+  intentSummary: z.string().nullable(),
+  decisionNotes: z.string().nullable(),
+  linkedFiles: z.array(z.string()),
+  notes: z.array(stageLoopNodeNoteSchema).default([]),
+});
+
+export const stageLoopItemSchema = z.strictObject({
+  taskId: id,
+  topicId: id.optional(),
+  topicTitle: z.string().optional(),
+  title: nonblankText,
+  lifecycleMode: taskLifecycleModeSchema,
+  workerState: z.string(),
+  bucket: stageLoopStatusBucketSchema,
+  reviewState: stageLoopReviewStateSchema.default("none"),
+  pendingReviewAttentionId: id.nullable().default(null),
+  staleHours: z.number().nonnegative().default(0),
+  currentStage: nonblankText.nullable(),
+  bounceCount: z.int().nonnegative(),
+  summary: z.string(),
+  originSessionId: id.nullable(),
+  originMessageId: id.nullable(),
+  originText: z.string(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+  nodes: z.array(stageLoopNodeSchema),
+  linkedFiles: z.array(z.string()),
+  checkpoints: z.array(checkpointSchema),
+});
+
+export const stageLoopCountsSchema = z.strictObject({
+  waitingUser: z.int().nonnegative(),
+  pendingReview: z.int().nonnegative().default(0),
+  inProgress: z.int().nonnegative(),
+  bounced: z.int().nonnegative(),
+  done: z.int().nonnegative(),
+  total: z.int().nonnegative(),
+});
+
+export const stageLoopViewSchema = z.strictObject({
+  projectId: id,
+  projectTitle: nonblankText,
+  workspacePath: z.string().nullable(),
+  stages: z.array(nonblankText),
+  counts: stageLoopCountsSchema,
+  stageCounts: z.record(z.string(), z.int().nonnegative()),
+  items: z.array(stageLoopItemSchema),
+});
+
+export const sessionHandoffResultSchema = z.strictObject({
+  rolled: z.boolean(),
+  previousSessionId: id,
+  activeSessionId: id,
+  handoffSummary: z.string().nullable(),
+  estimatedTokens: z.int().nonnegative(),
+});
+
+export const contextSegmentIdSchema = z.enum([
+  "messages",
+  "system_prompt",
+  "system_tools",
+  "capability_tools",
+  "rules",
+  "memory_context",
+  "subagents",
+]);
+
+export const contextSegmentDetailSchema = z.strictObject({
+  id,
+  label: nonblankText,
+  meta: safeText.optional(),
+  tokens: z.int().nonnegative(),
+});
+
+export const contextSegmentSchema = z.strictObject({
+  id: contextSegmentIdSchema,
+  label: nonblankText,
+  tokens: z.int().nonnegative(),
+  details: z.array(contextSegmentDetailSchema).default([]),
+});
+
+export const contextPeerSessionSchema = z.strictObject({
+  threadId: id,
+  name: nonblankText,
+  sessionKind: z.enum(["secretary", "standalone", "worker"]),
+  roleTag: z.enum(["调度", "执行"]),
+  topicId: id.nullable(),
+  topicTitle: safeText.nullable(),
+  workerState: z.string().nullable(),
+  isCurrent: z.boolean(),
+  usedTokens: z.int().nonnegative(),
+  contextWindow: z.int().positive(),
+});
+
+export const deskContextTelemetrySchema = z.strictObject({
+  modelId: z.string().nullable(),
+  roleLabel: nonblankText,
+  contextWindow: z.int().positive(),
+  outputReserveTokens: z.int().nonnegative(),
+  usedTokens: z.int().nonnegative(),
+  remainingTokens: z.int().nonnegative(),
+  cachedPrefixTokens: z.int().nonnegative(),
+  newInputTokens: z.int().nonnegative(),
+  historyIncluded: z.int().nonnegative(),
+  historyOmitted: z.int().nonnegative(),
+  rollThresholdTokens: z.int().positive().nullable(),
+  segments: z.array(contextSegmentSchema),
+  peerSessions: z.array(contextPeerSessionSchema),
+});
+
+export type TaskLifecycleMode = z.infer<typeof taskLifecycleModeSchema>;
+export type TaskTodoStatus = z.infer<typeof taskTodoStatusSchema>;
+export type TaskTodo = z.infer<typeof taskTodoSchema>;
+export type TaskStageVisitStatus = z.infer<typeof taskStageVisitStatusSchema>;
+export type TaskStageVisit = z.infer<typeof taskStageVisitSchema>;
+export type TaskRewoundMessageGroup = z.infer<typeof taskRewoundMessageGroupSchema>;
+export type RewindThreadCut = z.infer<typeof rewindThreadCutSchema>;
+export type RewindCheckpointMode = z.infer<typeof rewindCheckpointModeSchema>;
+export type TaskMeta = z.infer<typeof taskMetaSchema>;
+export type CheckpointKind = z.infer<typeof checkpointKindSchema>;
+export type CheckpointFileChangeKind = z.infer<typeof checkpointFileChangeKindSchema>;
+export type CheckpointFileChange = z.infer<typeof checkpointFileChangeSchema>;
+export type Checkpoint = z.infer<typeof checkpointSchema>;
+export type FileExplainEntry = z.infer<typeof fileExplainEntrySchema>;
+export type WorkspaceEntry = z.infer<typeof workspaceEntrySchema>;
+export type WorkspacePreview = z.infer<typeof workspacePreviewSchema>;
+export type StageLoopStatusBucket = z.infer<typeof stageLoopStatusBucketSchema>;
+export type StageLoopNode = z.infer<typeof stageLoopNodeSchema>;
+export type StageLoopItem = z.infer<typeof stageLoopItemSchema>;
+export type StageLoopCounts = z.infer<typeof stageLoopCountsSchema>;
+export type StageLoopView = z.infer<typeof stageLoopViewSchema>;
+export type SessionHandoffResult = z.infer<typeof sessionHandoffResultSchema>;
+export type ContextSegmentId = z.infer<typeof contextSegmentIdSchema>;
+export type ContextSegmentDetail = z.infer<typeof contextSegmentDetailSchema>;
+export type ContextSegment = z.infer<typeof contextSegmentSchema>;
+export type ContextPeerSession = z.infer<typeof contextPeerSessionSchema>;
+export type DeskContextTelemetry = z.infer<typeof deskContextTelemetrySchema>;

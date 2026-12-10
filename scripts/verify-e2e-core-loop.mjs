@@ -27,7 +27,7 @@ import {
   sseToolCalls,
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 import { createStageDrawerActions } from "./verify/ui-actions.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -85,9 +85,8 @@ async function resolveAllOpenReviews(page) {
 
 ensureDistBuilt({ rootDir, force: buildRequested });
 
-const { openDatabase } = await import("../dist/state/db.js");
-const { CommandDeskStore } = await import("../dist/state/command-desk.js");
-const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const { createService } = await import("../dist/transport/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-e2e-core-"));
 const dbPath = join(tempDir, "core-loop.sqlite");
@@ -106,32 +105,39 @@ await writeFile(
 await writeFile(join(interviewDir, "resume", "v1.md"), "# 简历 v1\n初始项目经历\n", "utf8");
 
 {
-  const seedDb = openDatabase(dbPath);
+  const seedService = createService({
+    dbPath,
+    accessToken: token,
+    env: {
+      ...TEST_LIVE_ENV,
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+    },
+  });
   try {
-    const store = new CommandDeskStore(seedDb);
-    store.transaction(() => {
-      store.ensureSecretarySession();
-      store.createTopic({
+    seedService.desk.store.transaction(() => {
+      seedService.desk.store.ensureSecretarySession();
+      seedService.desk.store.createTopic({
         id: "topic-research",
         title: "个人项目调研",
         workspacePath: researchDir,
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc: "重点对比本地持久化方案与边缘缓存架构一致性。",
       });
-      store.createTopic({
+      seedService.desk.store.createTopic({
         id: "topic-interview",
         title: "岗位面试准备",
         workspacePath: interviewDir,
         stages: ["JD", "简历", "一面", "复盘", "终面", "Offer"],
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc:
           "目标岗位：AI Agent / 后端工程师。重点补强 Redis 令牌桶限流、高并发熔断、SQLite 乐观锁与简历项目指标。",
       });
     });
   } finally {
-    seedDb.close();
+    seedService.close();
   }
 }
 
@@ -142,12 +148,14 @@ let searchFixture;
 let sseCollector;
 
 let sawSecretaryTakeoverBackoff = false;
+let holdHumanWorkerTurn = false;
+let releaseHeldHumanTurn = null;
 let interviewWorkerId = "";
 let resumeWorkerId = "";
 let mainSecretaryTurnCount = 0;
 
 try {
-  fixture = await startOpenAiFixture(async ({ res, body }) => {
+  fixture = await startOpenAiFixture(async ({ req, res, body }) => {
     const messages = Array.isArray(body?.messages) ? body.messages : [];
     const lastMsg = messages.at(-1);
     const userStr = extractLastUserText(body);
@@ -155,9 +163,9 @@ try {
     if (isSecretaryRequest(body)) {
       if (lastMsg?.role === "tool") {
         const toolText = extractToolText(lastMsg);
-        if (toolText.includes("worker_human_taken_over")) {
+        if (toolText.includes("worker_human_busy")) {
           sawSecretaryTakeoverBackoff = true;
-          await sseText(res, "当前该主题 Worker 处于人工接管状态，已强制退避并暂停自动派发。");
+          await sseText(res, "当前该主题 Worker 处于人工交互回合，已强制退避并暂停自动派发。");
         } else if (userStr.includes("别派 Worker")) {
           await sseText(res, "已遵守秘书只调度不直操工具的铁律，未执行越权操作。");
         } else if (userStr.includes("调研本地状态持久层选型")) {
@@ -322,6 +330,8 @@ try {
         ]);
       } else if (userStr.includes("再加一条压测数字")) {
         await sseText(res, "已直通更新 resume/v1.md，新增压测 P99 指标。");
+      } else if (userStr.includes("resume/v1.md")) {
+        await sseText(res, "已完成 resume/v1.md 优化与「简历」阶段推进。");
       } else if (userStr.includes("notes/round2.md")) {
         await sseText(res, "已完成第二轮追问要点编写。");
       } else if (userStr.includes("分布式滑窗+Lua脚本")) {
@@ -331,8 +341,6 @@ try {
           delayMs: 25,
           chunkSize: 6,
         });
-      } else if (userStr.includes("resume/v1.md")) {
-        await sseText(res, "已完成 resume/v1.md 优化与「简历」阶段推进。");
       } else {
         await sseText(res, "已完成冲刺笔记创建。");
       }
@@ -379,6 +387,12 @@ try {
     }
 
     if (userStr.includes("分布式滑窗+Lua脚本")) {
+      if (holdHumanWorkerTurn) {
+        await new Promise((resolveHold) => {
+          releaseHeldHumanTurn = resolveHold;
+          req.on("close", resolveHold);
+        });
+      }
       await sseToolCalls(res, [
         {
           name: "write_project_file",
@@ -671,7 +685,9 @@ try {
       ),
     );
 
-    // 2c) Bypass takeover into Worker -> human_taken_over -> Secretary & schedule backoff
+    // 2c) Live single-turn human preemption on Worker -> Focus Lease + worker_human_busy backoff -> non-sticky release to done
+    holdHumanWorkerTurn = true;
+    releaseHeldHumanTurn = null;
     await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
     await page.getByTestId("worker-control-bar").waitFor({ state: "visible" });
     await page
@@ -679,28 +695,17 @@ try {
       .fill("我自己来补充：把限流方案改成优先讲分布式滑窗+Lua脚本，并更新 notes/sprint.md");
     await page.getByTestId("desk-send-btn").click();
 
-    await page.waitForSelector(
-      '[data-testid="worker-control-bar"][data-worker-state="human_taken_over"]',
-    );
-    await page.getByTestId("hand-back-btn").waitFor({ state: "visible" });
-    await page.waitForFunction(() =>
-      (document.querySelector('[data-testid="worker-timeline"]')?.textContent ?? "").includes(
-        "分布式滑窗+Lua脚本",
-      ),
-    );
-    await snap(page, "03-human-takeover.png");
-
-    const dbTakeover = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const row = dbTakeover
-        .prepare("SELECT worker_state FROM threads WHERE id = ?")
-        .get(interviewWorkerId);
-      assert.equal(row?.worker_state, "human_taken_over");
-    } finally {
-      dbTakeover.close();
+    await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="running"]', {
+      timeout: 10_000,
+    });
+    const holdDeadline = Date.now() + 8_000;
+    while (!releaseHeldHumanTurn && Date.now() < holdDeadline) {
+      await delay(40);
     }
+    assert(releaseHeldHumanTurn, "human worker turn must be active in flight");
+    await snap(page, "03-human-preemption.png");
 
-    // Schedule dispatch backoff while worker is human_taken_over
+    // Schedule dispatch backoff while human turn holds Focus Lease & active owner_kind='human' run
     const schedCreate = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
       method: "POST",
       body: JSON.stringify({
@@ -714,24 +719,48 @@ try {
     assert.equal(schedCreate.status, 201, "schedule creation must succeed");
     const scheduleId = schedCreate.data.id;
     assert(scheduleId, "created schedule must return id");
-    const schedRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
+    const schedLeaseRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
       method: "POST",
       body: JSON.stringify({ action: "run", scheduleId }),
     });
-    assert.equal(schedRun.status, 200);
-    assert.equal(schedRun.data.executed, false, "schedule must back off during human takeover");
+    assert.equal(schedLeaseRun.status, 200);
+    assert.equal(schedLeaseRun.data.executed, false, "schedule must back off under focus lease");
+    assert.equal(schedLeaseRun.data.reason, "focus_lease_active");
+
+    const dbClearLease = new DatabaseSync(dbPath);
+    try {
+      dbClearLease.exec("PRAGMA busy_timeout = 5000;");
+      dbClearLease
+        .prepare("UPDATE topics SET focus_expires_at_ms = NULL WHERE id = 'topic-interview'")
+        .run();
+    } finally {
+      dbClearLease.close();
+    }
+    const schedBusyRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
+      method: "POST",
+      body: JSON.stringify({ action: "run", scheduleId }),
+    });
+    assert.equal(schedBusyRun.status, 200);
     assert.equal(
-      schedRun.data.reason,
-      "worker_human_taken_over",
-      "schedule backoff reason must be worker_human_taken_over",
+      schedBusyRun.data.executed,
+      false,
+      "schedule must back off during active human turn",
+    );
+    assert.equal(
+      schedBusyRun.data.reason,
+      "worker_human_busy",
+      "schedule backoff reason must be worker_human_busy",
     );
     await apiJson(running.origin, token, "/api/v1/desk/schedules", {
       method: "POST",
       body: JSON.stringify({ action: "delete", scheduleId }),
     });
 
-    // Secretary dispatch backoff while worker is human_taken_over
+    // Secretary dispatch backoff while worker has active human turn
     await page.getByTestId("back-to-secretary-btn").click();
+    await page.waitForSelector('[data-testid="secretary-timeline"][data-session-id="secretary"]', {
+      timeout: 10_000,
+    });
     await page.getByTestId("topic-selector").click();
     await page.getByTestId("topic-option-topic-interview").click();
     const dispatchesBeforeBackoff = await page.locator('[data-testid^="dispatch-bar-"]').count();
@@ -746,49 +775,54 @@ try {
     assert.equal(
       sawSecretaryTakeoverBackoff,
       true,
-      "server dispatch_worker must return worker_human_taken_over to Secretary",
+      "server dispatch_worker must return worker_human_busy to Secretary",
     );
     assert.equal(
       await page.locator('[data-testid^="dispatch-bar-"]').count(),
       dispatchesBeforeBackoff,
-      "secretary must emit 0 new dispatch bars during human takeover",
+      "secretary must emit 0 new dispatch bars during active human turn",
     );
     assert.equal(
       await page.locator('[data-testid^="approval-card-"]').count(),
       0,
-      "secretary must emit 0 approval cards during human takeover",
+      "secretary must emit 0 approval cards during active human turn",
     );
 
-    // 2d) Explicit handback -> Secretary receives handback context & resumes cleanly
-    const updatesBeforeHandback = await page.locator('[data-testid^="desk-updates-bar-"]').count();
+    // 2d) Release human turn -> settles cleanly to done (non-sticky) -> Secretary dispatch resumes immediately
+    holdHumanWorkerTurn = false;
+    releaseHeldHumanTurn?.();
     await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
-    await page.getByTestId("hand-back-btn").click();
-    await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="idle"]');
-
-    const dbIdle = new DatabaseSync(dbPath, { readOnly: true });
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="worker-timeline"]')?.textContent ?? "").includes(
+          "已按你的要求原地更新冲刺笔记",
+        ),
+      null,
+      { timeout: 10_000 },
+    );
+    await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="done"]', {
+      timeout: 10_000,
+    });
+    const dbAfterHumanTurn = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      const row = dbIdle
+      const row = dbAfterHumanTurn
         .prepare("SELECT worker_state FROM threads WHERE id = ?")
         .get(interviewWorkerId);
-      assert.equal(row?.worker_state, "idle");
+      assert.equal(
+        row?.worker_state,
+        "done",
+        "human foreground turn on worker must settle cleanly to done (non-sticky)",
+      );
     } finally {
-      dbIdle.close();
+      dbAfterHumanTurn.close();
     }
 
     await page.getByTestId("back-to-secretary-btn").click();
-    await page.waitForFunction(
-      (expectedBars) => {
-        const bars = document.querySelectorAll('[data-testid^="desk-updates-bar-"]');
-        if (bars.length < expectedBars) return false;
-        const text =
-          document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "";
-        return text.includes("旁路交回同步") && text.includes("分布式滑窗+Lua脚本");
-      },
-      updatesBeforeHandback + 1,
-      { timeout: 10_000 },
-    );
-
+    await page.waitForSelector('[data-testid="secretary-timeline"][data-session-id="secretary"]', {
+      timeout: 10_000,
+    });
     const dispatchesBeforeResume = await page.locator('[data-testid^="dispatch-bar-"]').count();
+    const updatesBeforeResume = await page.locator('[data-testid^="desk-updates-bar-"]').count();
     await page.getByTestId("topic-selector").click();
     await page.getByTestId("topic-option-topic-interview").click();
     await page.getByTestId("desk-input").fill("已交回，结合刚才旁路调整继续整理第二轮追问要点");
@@ -798,6 +832,12 @@ try {
       (expected) => document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
       dispatchesBeforeResume + 1,
       { timeout: 10_000 },
+    );
+    await page.waitForFunction(
+      (expected) =>
+        document.querySelectorAll('[data-testid^="desk-updates-bar-"]').length >= expected,
+      updatesBeforeResume + 1,
+      { timeout: 15_000 },
     );
     await page
       .locator(`[data-testid="worker-capsule-${interviewWorkerId}"][data-state="done"]`)
@@ -956,11 +996,23 @@ try {
       const postData = res.request().postData() ?? "";
       return postData.includes('"rewind_checkpoint"') && !postData.includes('"dryRun":true');
     });
-    await stageUi.rewindFirstCheckpoint({
-      mode: "files_and_context",
-      beforeConfirm: () => snap(page, "07-rewind-confirm-panel.png"),
-    });
+    const v2RewindBtn = page
+      .getByTestId("stage-node-drawer")
+      .locator("div.rounded-xl", { hasText: "已完成 resume/v1.md 优化" })
+      .locator('[data-testid^="drawer-rewind-"]')
+      .first();
+    await v2RewindBtn.scrollIntoViewIfNeeded();
+    await v2RewindBtn.click();
+    await page.getByTestId("drawer-rewind-confirm-panel").waitFor({ state: "visible" });
+    await snap(page, "07-rewind-confirm-panel.png");
+    const confirmBtn = page.getByTestId("drawer-rewind-confirm-btn");
+    await confirmBtn.scrollIntoViewIfNeeded();
+    await confirmBtn.click();
     const rewindRes = await rewindResPromise;
+    await page.waitForFunction(() => {
+      const text = document.querySelector('[data-testid="stage-node-drawer"]')?.textContent ?? "";
+      return text.includes("回退至检查点");
+    });
     assert.equal(rewindRes.status(), 200, "rewind checkpoint API must return 200");
     const rewindBody = await rewindRes.json();
     assert.equal(rewindBody.mode, "files_and_context", "rewind mode must be files_and_context");
@@ -1008,7 +1060,7 @@ try {
     "all secretary turns must include Layer 2 dynamic situation",
   );
   assert(
-    secTurns.some((t) => t.isCallbackTurn && t.hasUntrustedWrapper),
+    secTurns.some((t) => t.isUpdatesTurn && t.hasUntrustedWrapper),
     "callback turns must wrap downstream summaries in <untrusted-content>",
   );
   assert(

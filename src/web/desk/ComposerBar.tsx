@@ -8,10 +8,81 @@ import type {
 } from "../../contracts/index.js";
 import { ContextWindowPopover } from "./ContextWindowPopover.js";
 
+function ComposerLeftControl({
+  isDispatcherView,
+  topics,
+  selectedTopicId,
+  activeTopicTitle,
+  workerRunning,
+  onSelectTopic,
+}: {
+  isDispatcherView: boolean;
+  topics: DeskTopicView[];
+  selectedTopicId: string;
+  activeTopicTitle: string;
+  workerRunning: boolean;
+  onSelectTopic: (topicId: string) => void;
+}) {
+  if (isDispatcherView && topics.length > 0) {
+    return (
+      <Select.Root
+        value={selectedTopicId}
+        onValueChange={(val) => {
+          if (typeof val === "string") onSelectTopic(val);
+        }}
+      >
+        <Select.Trigger
+          data-testid="topic-selector"
+          aria-label="选择所属项目"
+          className="apple-press inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+        >
+          <Folder size={13} className="text-[var(--folder-blue)]" />
+          <Select.Value>{activeTopicTitle}</Select.Value>
+          <Select.Icon className="opacity-60">
+            <ChevronDown size={12} />
+          </Select.Icon>
+        </Select.Trigger>
+        <Select.Portal>
+          <Select.Positioner sideOffset={6} align="start" className="z-50">
+            <Select.Popup className="surface-popover min-w-[11rem] overflow-hidden rounded-xl p-1 text-caption text-popover-foreground">
+              {topics.map((topic) => (
+                <Select.Item
+                  key={topic.id}
+                  value={topic.id}
+                  data-testid={`topic-option-${topic.id}`}
+                  className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-foreground outline-none data-[highlighted]:bg-primary data-[highlighted]:text-primary-foreground"
+                >
+                  <Select.ItemText>{topic.title}</Select.ItemText>
+                  <Select.ItemIndicator>
+                    <Check size={12} strokeWidth={2.4} />
+                  </Select.ItemIndicator>
+                </Select.Item>
+              ))}
+            </Select.Popup>
+          </Select.Positioner>
+        </Select.Portal>
+      </Select.Root>
+    );
+  }
+  if (isDispatcherView) {
+    return (
+      <span data-testid="empty-topics-hint" className="text-[11px] text-faint-foreground">
+        暂无项目 · 可直接让秘书新建，或在左侧点「+ 新建」
+      </span>
+    );
+  }
+  return (
+    <span data-testid="worker-composer-hint" className="text-[11px] text-faint-foreground">
+      {workerRunning
+        ? "中场插话（steer，更新目标并继续执行）"
+        : "直接发送（自动留存检查点并回传秘书）"}
+    </span>
+  );
+}
+
 export function ComposerBar({
   isSecretaryView,
   isDispatcherView = isSecretaryView,
-  isLongRunningTask = false,
   topics,
   selectedTopicId,
   onSelectTopic,
@@ -31,7 +102,6 @@ export function ComposerBar({
 }: {
   isSecretaryView: boolean;
   isDispatcherView?: boolean;
-  isLongRunningTask?: boolean;
   topics: DeskTopicView[];
   selectedTopicId: string;
   onSelectTopic: (topicId: string) => void;
@@ -69,10 +139,8 @@ export function ComposerBar({
   const placeholder = isDispatcherView
     ? "下达任务或追问进展（自动关联项目并记录归属会话）…"
     : workerRunning
-      ? "任务执行中 · 直接发消息可中场插话（steer）…"
-      : isLongRunningTask
-        ? "针对此长线任务直接续跑（绕过秘书二次转述）…"
-        : "直接向当前任务发送指令（将进入直接接管）…";
+      ? "任务执行中 · 中场插话（steer，更新目标并继续执行）…"
+      : "直接发送（自动留存检查点并回传秘书）…";
 
   return (
     <div data-testid="desk-composer" className="shrink-0 px-4 pt-1 pb-3.5 sm:px-6">
@@ -115,57 +183,14 @@ export function ComposerBar({
             />
 
             <div className="mt-1.5 flex items-center justify-between gap-2">
-              {isDispatcherView && topics.length > 0 ? (
-                <Select.Root
-                  value={selectedTopicId}
-                  onValueChange={(val) => {
-                    if (typeof val === "string") onSelectTopic(val);
-                  }}
-                >
-                  <Select.Trigger
-                    data-testid="topic-selector"
-                    aria-label="选择所属项目"
-                    className="apple-press inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                  >
-                    <Folder size={13} className="text-[var(--folder-blue)]" />
-                    <Select.Value>{activeTopicTitle}</Select.Value>
-                    <Select.Icon className="opacity-60">
-                      <ChevronDown size={12} />
-                    </Select.Icon>
-                  </Select.Trigger>
-                  <Select.Portal>
-                    <Select.Positioner sideOffset={6} align="start" className="z-50">
-                      <Select.Popup className="surface-popover min-w-[11rem] overflow-hidden rounded-xl p-1 text-caption text-popover-foreground">
-                        {topics.map((topic) => (
-                          <Select.Item
-                            key={topic.id}
-                            value={topic.id}
-                            data-testid={`topic-option-${topic.id}`}
-                            className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-foreground outline-none data-[highlighted]:bg-primary data-[highlighted]:text-primary-foreground"
-                          >
-                            <Select.ItemText>{topic.title}</Select.ItemText>
-                            <Select.ItemIndicator>
-                              <Check size={12} strokeWidth={2.4} />
-                            </Select.ItemIndicator>
-                          </Select.Item>
-                        ))}
-                      </Select.Popup>
-                    </Select.Positioner>
-                  </Select.Portal>
-                </Select.Root>
-              ) : isDispatcherView ? (
-                <span data-testid="empty-topics-hint" className="text-[11px] text-faint-foreground">
-                  暂无项目 · 可直接让秘书新建，或在左侧点「+ 新建」
-                </span>
-              ) : (
-                <span className="text-[11px] text-faint-foreground">
-                  {workerRunning
-                    ? "中场插话模式"
-                    : isLongRunningTask
-                      ? "长线任务直通续跑"
-                      : "直接接管模式"}
-                </span>
-              )}
+              <ComposerLeftControl
+                isDispatcherView={isDispatcherView}
+                topics={topics}
+                selectedTopicId={selectedTopicId}
+                activeTopicTitle={activeTopicTitle}
+                workerRunning={workerRunning}
+                onSelectTopic={onSelectTopic}
+              />
 
               <button
                 type="button"

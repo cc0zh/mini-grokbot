@@ -1,9 +1,52 @@
 import { z } from "zod";
-import { taskMetaSchema } from "./v2-schemas.js";
+import { taskLifecycleModeSchema, taskMetaSchema } from "./workspace-schemas.js";
+
+declare const EPOCH_FENCE_BRAND: unique symbol;
+
+/**
+ * Compile-time branded epoch fencing token ("Make Illegal States Unrepresentable").
+ * Minted only at turn admission or verified read boundaries so mid-turn mutations cannot forge epochs.
+ */
+export interface EpochFenceToken {
+  readonly [EPOCH_FENCE_BRAND]: true;
+  readonly threadId: string;
+  readonly expectedEpoch: number;
+}
+
+export function mintEpochFenceToken(threadId: string, expectedEpoch: number): EpochFenceToken {
+  if (typeof threadId !== "string" || threadId.length === 0) {
+    throw new RangeError("EpochFenceToken requires a non-empty threadId");
+  }
+  if (!Number.isInteger(expectedEpoch) || expectedEpoch < 0) {
+    throw new RangeError(
+      `EpochFenceToken requires non-negative integer epoch (got ${expectedEpoch})`,
+    );
+  }
+  return Object.freeze({ threadId, expectedEpoch }) as EpochFenceToken;
+}
 
 export const RUN_TIMEOUT_MS = 240_000;
 export const CHAIN_TIMEOUT_MS = 360_000;
 export const MAX_WORKER_RECEIPT_SUMMARY = 1200;
+export const ALL_TOPICS_ID = "__all__";
+export const DESK_DISPATCH_MARKER = "[[desk-dispatch]]";
+export const DESK_DISPATCH_END_MARKER = "[[/desk-dispatch]]";
+export const DESK_UPDATES_OPEN_TAG = "<desk-updates";
+export const DESK_UPDATES_CLOSE_TAG = "</desk-updates>";
+export const DESK_STEER_OPEN_TAG = "<steer>";
+export const DESK_STEER_CLOSE_TAG = "</steer>";
+
+export const runOwnerKindSchema = z.enum(["human", "secretary", "schedule", "system"]);
+export type RunOwnerKind = z.infer<typeof runOwnerKindSchema>;
+
+export const mailboxSignalKindSchema = z.enum([
+  "human_turn",
+  "steered_receipt",
+  "parent_notice",
+  "worker_dispatch",
+]);
+export type MailboxSignalKind = z.infer<typeof mailboxSignalKindSchema>;
+
 export const contractId = z.string().min(1);
 export const contractTimestamp = z.iso.datetime();
 export const contractNonblankText = z.string().refine((text) => text.trim().length > 0);
@@ -14,15 +57,9 @@ const id = contractId;
 const timestamp = contractTimestamp;
 const nonblankText = contractNonblankText;
 
-export const botIdSchema = id;
-export const botNameSchema = z.string().regex(/^[\p{L}\p{N}_-]{1,20}$/u);
-export const botNameKey = (name: string) => name.normalize("NFKC").toLowerCase();
-export const botColorSchema = z.enum(["blue", "teal", "green", "orange", "pink", "purple"]);
-export const MAX_BOTS = 10;
-export const MAX_BOT_INSTRUCTIONS = 2000;
-export const MAX_BOT_ROLE_SUMMARY = 120;
 const utf8Encoder = new TextEncoder();
 export const utf8ByteLength = (text: string) => utf8Encoder.encode(text).length;
+
 /** Heuristic inspired by rakazo's weighted text estimate; not a provider tokenizer. */
 export function estimateTextTokens(text: string): number {
   let latin = 0;
@@ -33,18 +70,57 @@ export function estimateTextTokens(text: string): number {
   }
   return Math.min(Math.ceil(latin / 3.3 + other * 1.25), utf8ByteLength(text));
 }
-export const botToolIdSchema = z.enum(["memory_upsert"]);
-export const DEFAULT_BOT_TOOLS = ["memory_upsert"] as const;
+
+/** Single canonical message-list token estimator shared across prompt trimming, telemetry, and compaction. */
+export function estimateMessageListTokens(messages: readonly { readonly text: string }[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    total += 6 + estimateTextTokens(msg.text);
+  }
+  return total;
+}
+
 export const sessionKindSchema = z.enum(["secretary", "standalone", "worker"]);
+export const sessionLoopTerminalStatusSchema = z.enum([
+  "completed",
+  "truncated",
+  "aborted",
+  "error",
+]);
+export type SessionLoopTerminalStatus = z.infer<typeof sessionLoopTerminalStatusSchema>;
+
+export type SessionActivityKind =
+  | "turn_start"
+  | "turn_end"
+  | "tool_execution_start"
+  | "tool_execution_update"
+  | "tool_execution_end"
+  | "text_start"
+  | "text_delta"
+  | "thinking_start"
+  | "thinking_delta"
+  | "toolcall_start"
+  | "toolcall_delta";
+export type SessionProgressCause = "model" | "text" | "tool";
+export type SessionActivityType = SessionActivityKind;
+
+export interface SessionActivityEvent {
+  kind: SessionActivityKind;
+  cause: SessionProgressCause;
+  toolName?: string;
+  toolCallId?: string;
+  at: number;
+}
+
 export const workerStateSchema = z.enum([
   "idle",
   "running",
   "waiting_user",
-  "human_taken_over",
   "paused",
   "done",
   "stalled",
 ]);
+
 export const attentionItemTypeSchema = z.enum([
   "APPROVAL_DISPATCH",
   "NEED_DECISION",
@@ -54,23 +130,28 @@ export const attentionItemTypeSchema = z.enum([
 export const attentionItemStatusSchema = z.enum(["open", "resolved", "dismissed"]);
 export const scheduleKindSchema = z.enum(["once", "recurring"]);
 export const scheduleStatusSchema = z.enum(["active", "paused", "completed"]);
+
 export const capabilityPackIdSchema = z.enum([
   "topic_memory",
   "web_search_fetch",
   "project_fs",
   "project_exec",
 ]);
+
 export const secretaryControlToolIdSchema = z.enum([
   "create_topic",
   "dispatch_worker",
+  "steer_worker",
   "stop_worker",
   "get_worker_receipt",
   "manage_schedule",
   "list_topics",
 ]);
+
 export const secretaryToolIdSchema = z.enum([
   "create_topic",
   "dispatch_worker",
+  "steer_worker",
   "stop_worker",
   "get_worker_receipt",
   "manage_schedule",
@@ -78,6 +159,7 @@ export const secretaryToolIdSchema = z.enum([
   "memory_search",
   "memory_upsert",
 ]);
+
 export const workerToolIdSchema = z.enum([
   "memory_search",
   "memory_read",
@@ -95,6 +177,7 @@ export const workerToolIdSchema = z.enum([
   "request_user_decision",
   "escalate_to_secretary",
 ]);
+
 export const workerReceiptStatusSchema = z.enum([
   "done",
   "waiting_user",
@@ -102,18 +185,14 @@ export const workerReceiptStatusSchema = z.enum([
   "error",
   "interrupted",
 ]);
+
 export const SECRETARY_CONTROL_TOOL_IDS = secretaryControlToolIdSchema.options;
 export const SECRETARY_CONTROL_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_CONTROL_TOOL_IDS);
 export const SECRETARY_TOOL_IDS = secretaryToolIdSchema.options;
 export const SECRETARY_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_IDS);
 export const WORKER_TOOL_IDS = workerToolIdSchema.options;
-export const V1_CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
-export const botAllowedToolsSchema = z
-  .array(botToolIdSchema)
-  .refine((ids) => new Set(ids).size === ids.length);
-export const botRoleSummarySchema = z
-  .string()
-  .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_ROLE_SUMMARY);
+export const CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
+
 const receiptPlainText = nonblankText.refine(
   (text) =>
     !text.includes("\0") &&
@@ -121,6 +200,7 @@ const receiptPlainText = nonblankText.refine(
     !/<[a-zA-Z!/][^>]*>/.test(text) &&
     !text.includes("```"),
 );
+
 export const workerReceiptSchema = z.strictObject({
   status: workerReceiptStatusSchema,
   summary: receiptPlainText,
@@ -139,31 +219,18 @@ export const workerReceiptSchema = z.strictObject({
   verification: receiptPlainText.optional(),
   unverified: receiptPlainText.optional(),
 });
-const botFields = {
-  name: botNameSchema,
-  color: botColorSchema,
-  roleSummary: botRoleSummarySchema,
-  instructions: z
-    .string()
-    .refine((text) => !text.includes("\0") && [...text].length <= MAX_BOT_INSTRUCTIONS),
-  allowedTools: botAllowedToolsSchema,
-};
-export const botSchema = z.strictObject({ id: botIdSchema, ...botFields });
-const memberIdsSchema = z
-  .array(botIdSchema)
-  .max(MAX_BOTS)
-  .refine((ids) => new Set(ids).size === ids.length);
-export const botOrderSchema = memberIdsSchema.min(1);
 
 const messageFields = { id, text: nonblankText, createdAt: timestamp };
 export const userMessageSchema = z.strictObject({ ...messageFields, author: z.literal("user") });
-export const botMessageSchema = z.strictObject({
+export const assistantMessageSchema = z.strictObject({
   ...messageFields,
-  author: z.literal("bot"),
-  botId: botIdSchema,
+  author: z.literal("assistant"),
   runId: id,
 });
-export const messageSchema = z.discriminatedUnion("author", [userMessageSchema, botMessageSchema]);
+export const messageSchema = z.discriminatedUnion("author", [
+  userMessageSchema,
+  assistantMessageSchema,
+]);
 
 export const runFailureSchema = z.enum([
   "timeout",
@@ -175,34 +242,28 @@ export const runFailureSchema = z.enum([
   "context_overflow",
 ]);
 export const runStatusSchema = z.enum(["running", "completed", "failed"]);
+
 const runFields = {
   id,
   inputMessageId: id,
-  botIds: botOrderSchema,
+  ownerKind: runOwnerKindSchema.default("system"),
   startedAt: timestamp,
 };
+
 export const runningRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.running),
-  activeBotId: botIdSchema.nullable(),
-  handoffChainId: id,
-  hop: z.int().nonnegative(),
 });
 export const completedRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.completed),
   endedAt: timestamp,
-  handoffChainId: id,
-  // Historical DBs created when MAX_HANDOFF_HOPS was higher may contain terminal rows above the current cap.
-  hop: z.int().nonnegative(),
 });
 export const failedRunSchema = z.strictObject({
   ...runFields,
   status: z.literal(runStatusSchema.enum.failed),
   endedAt: timestamp,
   reason: runFailureSchema,
-  handoffChainId: id,
-  hop: z.int().nonnegative(),
 });
 export const runSchema = z.discriminatedUnion("status", [
   runningRunSchema,
@@ -217,7 +278,10 @@ export const topicSchema = z.strictObject({
     .array(capabilityPackIdSchema)
     .refine((ids) => new Set(ids).size === ids.length),
   autoDispatch: z.boolean(),
-  memoryDoc: z.string().refine((text) => !text.includes("\0")),
+  memoryDoc: z
+    .string()
+    .refine((text) => !text.includes("\0"))
+    .default(""),
   workspacePath: z
     .string()
     .refine((text) => !text.includes("\0"))
@@ -231,6 +295,7 @@ export const topicSchema = z.strictObject({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
+
 export const workerSessionSchema = z.strictObject({
   id,
   name: nonblankText.refine((text) => !text.includes("\0")),
@@ -243,6 +308,7 @@ export const workerSessionSchema = z.strictObject({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
+
 export const standaloneSessionSchema = z.strictObject({
   id,
   name: nonblankText.refine((text) => !text.includes("\0")),
@@ -255,6 +321,7 @@ export const standaloneSessionSchema = z.strictObject({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
+
 export const secretarySessionSchema = z.strictObject({
   id,
   name: nonblankText.refine((text) => !text.includes("\0")),
@@ -266,17 +333,117 @@ export const secretarySessionSchema = z.strictObject({
   createdAt: timestamp,
   updatedAt: timestamp,
 });
-export const attentionItemSchema = z.strictObject({
+
+const attentionBaseFields = {
   id,
-  type: attentionItemTypeSchema,
   status: attentionItemStatusSchema,
   topicId: id,
   workerSessionId: id.nullable(),
-  payload: z.record(z.string(), z.unknown()),
   createdAt: timestamp,
   updatedAt: timestamp,
   resolvedAt: timestamp.nullable(),
+};
+
+export const approvalDispatchPayloadSchema = z.strictObject({
+  requestedBy: z.enum(["secretary", "schedule"]).optional(),
+  task: z.string().optional(),
+  taskPrompt: z.string().optional(),
+  brief: z.string().optional(),
+  prompt: z.string().optional(),
+  stage: z.string().optional(),
+  scheduleId: z.string().optional(),
+  kind: scheduleKindSchema.optional(),
+  digestHash: z.string().optional(),
+  pendingCompletion: z.boolean().optional(),
+  lifecycleMode: taskLifecycleModeSchema.optional(),
+  originSessionId: z.string().optional(),
+  originMessageId: z.string().optional(),
+  originText: z.string().optional(),
+  summary: z.string().optional(),
 });
+
+export const needDecisionPayloadSchema = z.strictObject({
+  kind: z.enum(["user_decision", "cross_topic_escalation", "once", "recurring"]).optional(),
+  status: workerReceiptStatusSchema.optional(),
+  summary: z.string().optional(),
+  question: z.string().optional(),
+  needs_user_input: z.string().optional(),
+  options: z.array(z.string()).optional(),
+  blocker: z.string().optional(),
+  changedFiles: z.array(z.string()).optional(),
+  verification: z.string().optional(),
+  unverified: z.string().optional(),
+  reason: z.string().optional(),
+  targetTopicHint: z.string().optional(),
+  suggestedAction: z.string().optional(),
+  originalTask: z.string().optional(),
+  checkpointId: z.string().nullable().optional(),
+  scheduleId: z.string().optional(),
+  digestHash: z.string().optional(),
+  taskPrompt: z.string().optional(),
+  prompt: z.string().optional(),
+  task: z.string().optional(),
+  pendingCompletion: z.boolean().optional(),
+});
+
+export const readyForReviewPayloadSchema = z.strictObject({
+  status: workerReceiptStatusSchema.optional(),
+  summary: z.string().optional(),
+  needs_user_input: z.string().optional(),
+  blocker: z.string().optional(),
+  options: z.array(z.string()).optional(),
+  changedFiles: z.array(z.string()).optional(),
+  verification: z.string().optional(),
+  unverified: z.string().optional(),
+  checkpointId: z.string().nullable().optional(),
+  originalTask: z.string().optional(),
+  stage: z.string().optional(),
+  rewindNotice: z.string().optional(),
+});
+
+export const stalledOrErrorPayloadSchema = z.strictObject({
+  status: workerReceiptStatusSchema.optional(),
+  summary: z.string().optional(),
+  needs_user_input: z.string().optional(),
+  blocker: z.string().optional(),
+  options: z.array(z.string()).optional(),
+  changedFiles: z.array(z.string()).optional(),
+  verification: z.string().optional(),
+  unverified: z.string().optional(),
+  originalTask: z.string().optional(),
+  checkpointId: z.string().nullable().optional(),
+  scheduleId: z.string().optional(),
+  kind: scheduleKindSchema.optional(),
+  digestHash: z.string().optional(),
+  taskPrompt: z.string().optional(),
+  prompt: z.string().optional(),
+  task: z.string().optional(),
+  pendingCompletion: z.boolean().optional(),
+});
+
+export const attentionItemSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("APPROVAL_DISPATCH"),
+    payload: approvalDispatchPayloadSchema,
+  }),
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("NEED_DECISION"),
+    payload: needDecisionPayloadSchema,
+  }),
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("READY_FOR_REVIEW"),
+    payload: readyForReviewPayloadSchema,
+  }),
+  z.strictObject({
+    ...attentionBaseFields,
+    type: z.literal("STALLED_OR_ERROR"),
+    payload: stalledOrErrorPayloadSchema,
+  }),
+]);
+
 export const scheduleSchema = z.strictObject({
   id,
   topicId: id,
@@ -293,26 +460,14 @@ export const scheduleSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
-export const memoryWriteResultSchema = z.discriminatedUnion("accepted", [
-  z.strictObject({ accepted: z.literal(true) }),
-  z.strictObject({
-    accepted: z.literal(false),
-    code: z.enum(["inactive_run", "memory_already_staged", "memory_too_large"]),
-  }),
-]);
-
-export type BotId = z.infer<typeof botIdSchema>;
-export type BotToolId = z.infer<typeof botToolIdSchema>;
-export type Bot = z.infer<typeof botSchema>;
 export type UserMessage = z.infer<typeof userMessageSchema>;
-export type BotMessage = z.infer<typeof botMessageSchema>;
+export type AssistantMessage = z.infer<typeof assistantMessageSchema>;
 export type Message = z.infer<typeof messageSchema>;
 export type Run = z.infer<typeof runSchema>;
 export type RunningRun = z.infer<typeof runningRunSchema>;
 export type CompletedRun = z.infer<typeof completedRunSchema>;
 export type FailedRun = z.infer<typeof failedRunSchema>;
 export type RunFailure = z.infer<typeof runFailureSchema>;
-export type MemoryWriteResult = z.infer<typeof memoryWriteResultSchema>;
 export type SessionKind = z.infer<typeof sessionKindSchema>;
 export type WorkerState = z.infer<typeof workerStateSchema>;
 export type AttentionItemType = z.infer<typeof attentionItemTypeSchema>;
@@ -330,5 +485,23 @@ export type Topic = z.infer<typeof topicSchema>;
 export type WorkerSession = z.infer<typeof workerSessionSchema>;
 export type StandaloneSession = z.infer<typeof standaloneSessionSchema>;
 export type SecretarySession = z.infer<typeof secretarySessionSchema>;
+export type ApprovalDispatchPayload = z.infer<typeof approvalDispatchPayloadSchema>;
+export type NeedDecisionPayload = z.infer<typeof needDecisionPayloadSchema>;
+export type ReadyForReviewPayload = z.infer<typeof readyForReviewPayloadSchema>;
+export type StalledOrErrorPayload = z.infer<typeof stalledOrErrorPayloadSchema>;
+export interface AttentionPayloadMap {
+  APPROVAL_DISPATCH: ApprovalDispatchPayload;
+  NEED_DECISION: NeedDecisionPayload;
+  READY_FOR_REVIEW: ReadyForReviewPayload;
+  STALLED_OR_ERROR: StalledOrErrorPayload;
+}
+export type AttentionCreateInput = {
+  [K in AttentionItemType]: {
+    readonly type: K;
+    readonly topicId: string;
+    readonly workerSessionId?: string | null;
+    readonly payload?: AttentionPayloadMap[K];
+  };
+}[AttentionItemType];
 export type AttentionItem = z.infer<typeof attentionItemSchema>;
 export type Schedule = z.infer<typeof scheduleSchema>;

@@ -57,6 +57,26 @@ function verifyParsersXmlRoundtripAndFuzz() {
       assert.equal(parsedDispatch.brief, sample.brief);
       assert.equal(parsedDispatch.prompt, sample.prompt.trim());
 
+      const dispatchJsonFrame = [
+        "[[desk-dispatch]]",
+        JSON.stringify({
+          topicId: sample.topicId,
+          topicTitle: sample.topicTitle,
+          workerSessionId: sample.workerId,
+          brief: sample.brief,
+          prompt: sample.prompt,
+        }),
+        "[[/desk-dispatch]]",
+      ].join("\n");
+      const parsedJsonDispatch = parseDeskDispatch(dispatchJsonFrame);
+      assert(parsedJsonDispatch !== null, "valid [[desk-dispatch]] JSON frame must parse");
+      assert.equal(parsedJsonDispatch.topicId, sample.topicId);
+      assert.equal(parsedJsonDispatch.topicTitle, sample.topicTitle);
+      assert.equal(parsedJsonDispatch.workerSessionId, sample.workerId);
+      assert.equal(parsedJsonDispatch.brief, sample.brief);
+      assert.equal(parsedJsonDispatch.prompt, sample.prompt.trim());
+      assert.equal(parseDeskDispatch("[[desk-dispatch]]\n{not-json\n[[/desk-dispatch]]"), null);
+
       const bodyInner = sample.wrappedUntrusted
         ? `<untrusted-content>${escapeBody(sample.content)}</untrusted-content>`
         : escapeBody(sample.content);
@@ -115,10 +135,20 @@ function verifyProjectionConservationAndCollapse() {
         if (i === 1 && count >= 4) {
           const wId = `w-match-${idx}`;
           const tId = `t-match-${idx}`;
+          const dispatchText =
+            idx % 2 === 0
+              ? `[[desk-dispatch]]\n${JSON.stringify({
+                  topicId: tId,
+                  topicTitle: "T",
+                  workerSessionId: wId,
+                  brief: "b",
+                  prompt: "p",
+                })}\n[[/desk-dispatch]]`
+              : `<desk-dispatch topicId="${tId}" topicTitle="T" workerSessionId="${wId}" brief="b">p</desk-dispatch>`;
           messages.push({
             id: `${id}-d`,
             author: "assistant",
-            text: `<desk-dispatch topicId="${tId}" topicTitle="T" workerSessionId="${wId}" brief="b">p</desk-dispatch>`,
+            text: dispatchText,
             createdAt: "2026-01-01T00:00:00.000Z",
           });
           messages.push({

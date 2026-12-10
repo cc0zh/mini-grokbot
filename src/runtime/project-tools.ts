@@ -1,27 +1,27 @@
 import { z } from "zod";
 import { taskLifecycleModeSchema, taskTodoSchema } from "../contracts/index.js";
 
-export const listProjectFilesArgs = z.strictObject({});
+const listProjectFilesArgs = z.strictObject({});
 
-export const readProjectFileArgs = z.strictObject({
+const readProjectFileArgs = z.strictObject({
   path: z.string().trim().min(1),
   offset: z.number().int().min(1).optional(),
   limit: z.number().int().min(1).max(500).optional(),
 });
 
-export const writeProjectFileArgs = z.strictObject({
+const writeProjectFileArgs = z.strictObject({
   path: z.string().trim().min(1),
   content: z.string(),
 });
 
-export const editProjectFileArgs = z.strictObject({
+const editProjectFileArgs = z.strictObject({
   path: z.string().trim().min(1),
   oldText: z.string().min(1),
   newText: z.string(),
   replaceAll: z.boolean().optional(),
 });
 
-export const grepProjectFilesArgs = z.strictObject({
+const grepProjectFilesArgs = z.strictObject({
   pattern: z.string().min(1).max(200),
   path: z.string().trim().min(1).optional(),
   glob: z.string().trim().min(1).max(120).optional(),
@@ -29,19 +29,19 @@ export const grepProjectFilesArgs = z.strictObject({
   maxResults: z.number().int().min(1).max(100).optional(),
 });
 
-export const findProjectFilesArgs = z.strictObject({
+const findProjectFilesArgs = z.strictObject({
   pattern: z.string().trim().min(1).max(120).optional(),
   path: z.string().trim().min(1).optional(),
   maxResults: z.number().int().min(1).max(200).optional(),
 });
 
-export const runProjectScriptArgs = z.strictObject({
+const runProjectScriptArgs = z.strictObject({
   command: z.string().trim().min(1).max(500),
-  args: z.array(z.string().max(500)).max(24).optional(),
+  args: z.array(z.string().max(4096)).max(24).optional(),
   timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
 });
 
-export const updateTaskProgressArgs = z.strictObject({
+const updateTaskProgressArgs = z.strictObject({
   stage: z.string().trim().min(1).max(60).optional(),
   bounce: z.boolean().optional(),
   note: z.string().trim().min(1).max(300).optional(),
@@ -58,6 +58,17 @@ export const PROJECT_TOOL_SCHEMAS = {
   findProjectFiles: z.toJSONSchema(findProjectFilesArgs, { io: "input" }),
   runProjectScript: z.toJSONSchema(runProjectScriptArgs, { io: "input" }),
   updateTaskProgress: z.toJSONSchema(updateTaskProgressArgs, { io: "input" }),
+};
+
+export const PROJECT_TOOL_PARSERS = {
+  listProjectFiles: (args: unknown) => listProjectFilesArgs.parse(args),
+  readProjectFile: (args: unknown) => readProjectFileArgs.parse(args),
+  writeProjectFile: (args: unknown) => writeProjectFileArgs.parse(args),
+  editProjectFile: (args: unknown) => editProjectFileArgs.parse(args),
+  grepProjectFiles: (args: unknown) => grepProjectFilesArgs.parse(args),
+  findProjectFiles: (args: unknown) => findProjectFilesArgs.parse(args),
+  runProjectScript: (args: unknown) => runProjectScriptArgs.parse(args),
+  updateTaskProgress: (args: unknown) => updateTaskProgressArgs.parse(args),
 };
 
 export interface ProjectToolRuntimeContext {

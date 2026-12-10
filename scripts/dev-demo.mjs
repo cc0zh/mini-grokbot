@@ -31,23 +31,14 @@ if (
 }
 
 const { openDatabase } = await import("../dist/state/db.js");
-const { CommandDeskStore } = await import("../dist/state/command-desk.js");
-const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const { SessionStore } = await import("../dist/state/session-store.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
 
 const db = openDatabase(dbPath);
 try {
-  const store = new CommandDeskStore(db);
+  const store = new SessionStore(db);
   store.transaction(() => {
     store.ensureSecretarySession();
-    store.ensureSystemBot({
-      id: "desk-worker",
-      name: "DeskWorker",
-      color: "teal",
-      roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包完成调研与总结。",
-      instructions:
-        "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并回报结果，绝不跨 Topic 访问。",
-      allowedTools: ["memory_upsert"],
-    });
     const demoTopics = [
       {
         id: "topic-interview",
@@ -67,7 +58,7 @@ try {
         store.createTopic({
           id: demo.id,
           title: demo.title,
-          capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+          capabilityPackIds: [...CAPABILITY_PACK_IDS],
           autoDispatch: false,
           memoryDoc: demo.memoryDoc,
         });
@@ -82,16 +73,14 @@ try {
         parentThreadId: "secretary",
         workerState: "done",
       });
-      const started = store.startDeskRun({
+      const started = store.startRun({
         threadId: worker.id,
-        botId: "desk-worker",
         submissionId: "demo-seed-interview-v1",
         userText: "整理 AI Agent 与后端系统设计面试冲刺要点",
       });
-      store.completeDeskRun({
+      store.completeRun({
         threadId: worker.id,
         runId: started.runId,
-        botId: "desk-worker",
         replyText: "已生成「岗位面试准备」冲刺要点总结。",
       });
       store.saveWorkerReceipt(

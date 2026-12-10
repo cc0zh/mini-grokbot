@@ -1,12 +1,27 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { normalizeWorkspaceRelPath } from "../contracts/index.js";
 
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const MAX_EXEC_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
-const TRAVERSAL_PATTERN = /(?:^|[/\\\s])\.\.(?:[/\\\s]|$)/;
+const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
+const SHELL_META_OUTSIDE_QUOTES_RE = /[|&;<>`\r\n]/;
+const FORBIDDEN_SHELL_BINARIES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+]);
 const SENSITIVE_ENV_KEY_RE =
   /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
 const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
@@ -41,6 +56,7 @@ function terminateProcessTree(child: ChildProcess): void {
     if (pid !== undefined) {
       try {
         spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          shell: false,
           windowsHide: true,
           stdio: "ignore",
         }).unref();
@@ -80,17 +96,152 @@ export interface ProjectExecResult {
   durationMs: number;
 }
 
+function isPathInsideRoot(rootDir: string, candidateAbs: string): boolean {
+  const rootReal = realpathSync(rootDir);
+  const targetReal = existsSync(candidateAbs)
+    ? realpathSync(candidateAbs)
+    : path.resolve(candidateAbs);
+  const rel = path.relative(rootReal, targetReal);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 function validateTokenSafety(token: string, rootDir: string): ProjectExecResult["code"] | null {
   if (!token || token.includes("\0")) return "invalid_command";
   if (BLOCKED_DESK_PATTERN.test(token)) return "desk_meta_forbidden";
   if (TRAVERSAL_PATTERN.test(token)) return "invalid_path";
-  if (path.isAbsolute(token)) {
-    const rel = path.relative(path.resolve(rootDir), path.resolve(token));
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      return "invalid_path";
-    }
+  if (path.isAbsolute(token) && !isPathInsideRoot(rootDir, token)) {
+    return "invalid_path";
   }
   return null;
+}
+
+function consumeQuotedChar(
+  raw: string,
+  idx: number,
+  quote: "'" | '"',
+): { ch: string; nextIdx: number } {
+  const cur = raw[idx] ?? "";
+  if (quote === '"' && cur === "\\" && idx + 1 < raw.length) {
+    const escaped = raw[idx + 1] ?? "";
+    if (escaped === '"' || escaped === "\\") {
+      return { ch: escaped, nextIdx: idx + 1 };
+    }
+  }
+  return { ch: cur, nextIdx: idx };
+}
+
+/**
+ * Parses a command string into `[bin, ...args]` without invoking any OS shell.
+ * Rejects unquoted shell chaining/redirection metacharacters (`|`, `&`, `;`, `<`, `>`, ```)
+ * and unclosed quotes as Fail-Safe Defaults.
+ */
+export function parseShellFreeArgv(
+  raw: string,
+): { ok: true; argv: string[] } | { ok: false; code: "invalid_command" } {
+  const argv: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? "";
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      const step = consumeQuotedChar(raw, i, quote);
+      current += step.ch;
+      i = step.nextIdx;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (SHELL_META_OUTSIDE_QUOTES_RE.test(ch) || (ch === "$" && raw[i + 1] === "(")) {
+      return { ok: false, code: "invalid_command" };
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        argv.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    inToken = true;
+    current += ch;
+  }
+
+  if (quote !== null || argv.length + (inToken ? 1 : 0) === 0) {
+    return { ok: false, code: "invalid_command" };
+  }
+  if (inToken) argv.push(current);
+  return { ok: true, argv };
+}
+
+function resolveSafeInvocation(
+  rawCommand: string,
+  explicitArgs: readonly string[] | undefined,
+  rootDir: string,
+):
+  | { ok: true; execBin: string; execArgs: string[] }
+  | { ok: false; code: NonNullable<ProjectExecResult["code"]>; message: string } {
+  const trimmedCmd = rawCommand.trim();
+  const hasExplicitArgs = explicitArgs !== undefined && explicitArgs.length > 0;
+  let rawBin = trimmedCmd;
+  let argList: string[] = hasExplicitArgs ? [...explicitArgs] : [];
+
+  if (!hasExplicitArgs) {
+    const preCheck = validateTokenSafety(trimmedCmd, rootDir);
+    if (preCheck) {
+      return { ok: false, code: preCheck, message: `Blocked script command: ${preCheck}` };
+    }
+    const parsed = parseShellFreeArgv(trimmedCmd);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        code: parsed.code,
+        message: "Shell metacharacters or malformed quotes are forbidden.",
+      };
+    }
+    rawBin = parsed.argv[0] ?? "";
+    argList = parsed.argv.slice(1);
+  }
+
+  const binViolation = validateTokenSafety(rawBin, rootDir);
+  if (binViolation) {
+    return { ok: false, code: binViolation, message: `Blocked script command: ${binViolation}` };
+  }
+  const baseBinName = path.basename(rawBin).toLowerCase();
+  if (FORBIDDEN_SHELL_BINARIES.has(baseBinName)) {
+    return {
+      ok: false,
+      code: "invalid_command",
+      message: `Direct shell interpreter "${baseBinName}" is forbidden.`,
+    };
+  }
+
+  for (const arg of argList) {
+    const argViolation = validateTokenSafety(arg, rootDir);
+    if (argViolation) {
+      return { ok: false, code: argViolation, message: `Blocked script argument: ${argViolation}` };
+    }
+  }
+
+  if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
+    const norm = normalizeWorkspaceRelPath(rawBin);
+    if (!norm.ok) {
+      return { ok: false, code: norm.code, message: `Blocked script path: ${norm.code}` };
+    }
+    return { ok: true, execBin: process.execPath, execArgs: [norm.relPath, ...argList] };
+  }
+  if (baseBinName === "node" || baseBinName === "node.exe") {
+    return { ok: true, execBin: process.execPath, execArgs: argList };
+  }
+  return { ok: true, execBin: rawBin, execArgs: argList };
 }
 
 function truncateUtf8(buf: Buffer): string {
@@ -98,9 +249,24 @@ function truncateUtf8(buf: Buffer): string {
   return `${buf.subarray(0, MAX_OUTPUT_BYTES).toString("utf8")}\n...[truncated]`;
 }
 
+function makeRejectedExecResult(
+  stderr: string,
+  code?: ProjectExecResult["code"],
+): ProjectExecResult {
+  return {
+    ok: false,
+    ...(code ? { code } : {}),
+    exitCode: null,
+    stdout: "",
+    stderr,
+    timedOut: false,
+    durationMs: 0,
+  };
+}
+
 /**
- * Executes a script inside the project's bound local folder while blocking access
- * to `.desk/` metadata and parent-directory traversal.
+ * Executes a script inside the project's bound local folder with `shell: false` enforced,
+ * blocking shell metacharacters, `.desk/` metadata access, and parent-directory traversal.
  */
 export async function runProjectScript(input: {
   rootDir: string | null | undefined;
@@ -108,102 +274,86 @@ export async function runProjectScript(input: {
   args?: readonly string[];
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
 }): Promise<ProjectExecResult> {
   const startedAt = Date.now();
+  if (input.signal?.aborted) {
+    return makeRejectedExecResult("Script execution aborted before start.");
+  }
   if (!input.rootDir || !existsSync(input.rootDir) || !statSync(input.rootDir).isDirectory()) {
-    return {
-      ok: false,
-      code: "workspace_not_bound",
-      exitCode: null,
-      stdout: "",
-      stderr: "Project workspacePath is missing or not a directory.",
-      timedOut: false,
-      durationMs: 0,
-    };
+    return makeRejectedExecResult(
+      "Project workspacePath is missing or not a directory.",
+      "workspace_not_bound",
+    );
   }
 
-  const trimmedCmd = input.command.trim();
-  const cmdViolation = validateTokenSafety(trimmedCmd, input.rootDir);
-  if (cmdViolation) {
-    return {
-      ok: false,
-      code: cmdViolation,
-      exitCode: null,
-      stdout: "",
-      stderr: `Blocked script command: ${cmdViolation}`,
-      timedOut: false,
-      durationMs: 0,
-    };
-  }
-
-  const argList = [...(input.args ?? [])];
-  for (const arg of argList) {
-    const argViolation = validateTokenSafety(arg, input.rootDir);
-    if (argViolation) {
-      return {
-        ok: false,
-        code: argViolation,
-        exitCode: null,
-        stdout: "",
-        stderr: `Blocked script argument: ${argViolation}`,
-        timedOut: false,
-        durationMs: 0,
-      };
-    }
+  const resolved = resolveSafeInvocation(input.command, input.args, input.rootDir);
+  if (!resolved.ok) {
+    return makeRejectedExecResult(resolved.message, resolved.code);
   }
 
   const timeoutMs = Math.min(
     MAX_EXEC_TIMEOUT_MS,
     Math.max(1_000, input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
   );
-
-  const isBareNodeScript = argList.length === 0 && /\.(?:mjs|cjs|js)$/i.test(trimmedCmd);
-  const useShell = argList.length === 0 && !isBareNodeScript;
-  const execBin = isBareNodeScript ? process.execPath : trimmedCmd;
-  const execArgs = isBareNodeScript ? [trimmedCmd] : argList;
+  const rootDir = input.rootDir;
 
   return new Promise<ProjectExecResult>((resolve) => {
-    const child = spawn(execBin, execArgs, {
-      cwd: input.rootDir ?? undefined,
-      shell: useShell,
+    const child = spawn(resolved.execBin, resolved.execArgs, {
+      cwd: rootDir,
+      shell: false,
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: buildSanitizedExecEnv(
         input.env ? { ...process.env, ...input.env } : process.env,
-        input.rootDir ?? "",
+        rootDir,
       ),
     });
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
+    let aborted = false;
+    let settled = false;
 
     child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    const onAbort = () => {
+      aborted = true;
+      terminateProcessTree(child);
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
       terminateProcessTree(child);
     }, timeoutMs).unref();
 
-    const finish = (exitCode: number | null) => {
+    const cleanup = () => {
       clearTimeout(timer);
-      const durationMs = Math.max(0, Date.now() - startedAt);
-      const stdout = truncateUtf8(Buffer.concat(stdoutChunks));
-      const stderr = truncateUtf8(Buffer.concat(stderrChunks));
+      input.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({
-        ok: !timedOut && exitCode === 0,
+        ok: !timedOut && !aborted && exitCode === 0,
         exitCode,
-        stdout,
-        stderr,
+        stdout: truncateUtf8(Buffer.concat(stdoutChunks)),
+        stderr: truncateUtf8(Buffer.concat(stderrChunks)),
         timedOut,
-        durationMs,
+        durationMs: Math.max(0, Date.now() - startedAt),
       });
     };
 
     child.once("error", (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({
         ok: false,
         exitCode: 1,

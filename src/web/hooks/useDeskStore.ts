@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AttentionItem,
   CapabilityPackId,
+  DeskBlockedToolAttempt,
   DeskCreateMemoryBody,
   DeskCreateScheduleBody,
   DeskOpenMemoryMirrorBody,
+  DeskSendMessageBody,
   DeskSessionSnapshot,
   DeskSnapshot,
+  DeskSseEvent,
   DeskTopicView,
   DeskUpdateMemoryBody,
   MemoryItem,
@@ -17,8 +20,223 @@ import {
   readStoredDeskNavState,
   threadExistsInDesk,
 } from "../desk/parsers.js";
-import { ApiError, createDeskApi } from "../desk-api.js";
-import { reduceLiveStreamEvent } from "./desk-stream-state.js";
+import { ApiError, createDeskApi, type DeskUpdateTopicPatch } from "../desk-api.js";
+
+type DeskApiClient = ReturnType<typeof createDeskApi>;
+
+export interface CreateTopicPayload {
+  title: string;
+  memoryDoc: string;
+  capabilityPackIds: CapabilityPackId[];
+  autoDispatch?: boolean;
+  workspacePath?: string | null;
+  stages?: string[];
+}
+
+function formatBlockedToolHint(attempts: readonly DeskBlockedToolAttempt[]): string {
+  return `安全闸门已拦截越权工具：${attempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`;
+}
+
+function formatSendMessageError(error: unknown): string {
+  if (error instanceof ApiError) {
+    return error.code === "worker_human_busy"
+      ? "执行助手当前正在处理你的直接指令，请稍候或等待本回合完成。"
+      : `操作被拒绝：${error.code}`;
+  }
+  return "发送失败，请重试。";
+}
+
+function buildSendMessageRequest(params: {
+  targetThreadId: string;
+  text: string;
+  selectedTopicId: string;
+  session: DeskSessionSnapshot | null;
+  liveStream: LiveThreadStream | undefined;
+}): DeskSendMessageBody {
+  const { targetThreadId, text, selectedTopicId, session, liveStream } = params;
+  const isWorkerTarget =
+    session?.session.id === targetThreadId && session.session.sessionKind === "worker";
+  const isWorkerRunning =
+    isWorkerTarget &&
+    (session.session.workerState === "running" || Boolean(liveStream?.isStreaming));
+  return {
+    submissionId: crypto.randomUUID(),
+    text,
+    ...(isWorkerRunning ? { mode: "steer" as const } : {}),
+    ...(!isWorkerTarget && selectedTopicId ? { topicId: selectedTopicId } : {}),
+  };
+}
+
+function reduceLiveStreamEvent(
+  prev: Record<string, LiveThreadStream>,
+  evt: Exclude<DeskSseEvent, { event: "desk.updated" }>,
+): Record<string, LiveThreadStream> {
+  if (evt.event === "desk.run_started") {
+    const { threadId, runId, role, topicId } = evt.data;
+    return {
+      ...prev,
+      [threadId]: { runId, role, topicId, isStreaming: true, text: "", activities: [] },
+    };
+  }
+
+  if (evt.event === "desk.text_delta") {
+    const { threadId, runId, role, delta } = evt.data;
+    const cur = prev[threadId] ?? {
+      runId,
+      role,
+      topicId: null,
+      isStreaming: true,
+      text: "",
+      activities: [],
+    };
+    return {
+      ...prev,
+      [threadId]: { ...cur, runId, isStreaming: true, text: `${cur.text}${delta}` },
+    };
+  }
+
+  if (evt.event === "desk.tool_activity") {
+    const { threadId, runId, role, topicId, phase, toolName, phrase, detail, isError, durationMs } =
+      evt.data;
+    const cur = prev[threadId] ?? {
+      runId,
+      role,
+      topicId,
+      isStreaming: true,
+      text: "",
+      activities: [],
+    };
+    const nextSteps = [...cur.activities];
+    if (phase === "started") {
+      nextSteps.push({
+        id: crypto.randomUUID(),
+        toolName,
+        phrase,
+        detail,
+        phase: "started",
+      });
+    } else {
+      let updated = false;
+      for (let i = nextSteps.length - 1; i >= 0; i -= 1) {
+        const step = nextSteps[i];
+        if (step && step.toolName === toolName && step.phase === "started") {
+          nextSteps[i] = {
+            ...step,
+            phase: "finished",
+            ...(isError !== undefined ? { isError } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+          };
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        nextSteps.push({
+          id: crypto.randomUUID(),
+          toolName,
+          phrase,
+          detail,
+          phase: "finished",
+          ...(isError !== undefined ? { isError } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        });
+      }
+    }
+    return {
+      ...prev,
+      [threadId]: { ...cur, runId, isStreaming: true, activities: nextSteps.slice(-16) },
+    };
+  }
+
+  const { threadId, runId } = evt.data;
+  const cur = prev[threadId];
+  if (!cur || cur.runId !== runId) return prev;
+  const next = { ...prev };
+  delete next[threadId];
+  return next;
+}
+
+function createDeskCrudActions(deps: {
+  api: DeskApiClient;
+  withReload: <T>(fn: () => Promise<T>) => Promise<T>;
+  withMemoryRefresh: <T>(fn: () => Promise<T>) => Promise<T>;
+  onRewound: () => void;
+}) {
+  const { api, withReload, withMemoryRefresh, onRewound } = deps;
+  const updateMemoryItem = (memoryId: string, body: DeskUpdateMemoryBody) =>
+    withMemoryRefresh(() => api.updateMemory(memoryId, body));
+
+  return {
+    rewindCheckpoint: (
+      checkpointId: string,
+      options?: Parameters<typeof api.rewindCheckpoint>[1],
+    ) =>
+      withReload(async () => {
+        const res = await api.rewindCheckpoint(checkpointId, options);
+        onRewound();
+        return res;
+      }),
+    createSchedule: (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
+    updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
+      withReload(() => api.updateSchedule(scheduleId, { action })),
+    deleteSchedule: (scheduleId: string) => withReload(() => api.deleteSchedule(scheduleId)),
+    runScheduleNow: (scheduleId: string) => withReload(() => api.runScheduleNow(scheduleId)),
+    createMemoryItem: (body: DeskCreateMemoryBody) =>
+      withMemoryRefresh(() => api.createMemory(body)),
+    updateMemoryItem,
+    pinMemoryAsRule: (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
+    deleteMemoryItem: (memoryId: string) => withMemoryRefresh(() => api.deleteMemory(memoryId)),
+    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) => api.openMemoryMirror(body),
+  };
+}
+
+const V2_TICK_REASONS = new Set([
+  "checkpoint_updated",
+  "worker_updated",
+  "topic_updated",
+  "session_handoff",
+  "memory_updated",
+]);
+const MEMORY_REFRESH_REASONS = new Set([
+  "memory_updated",
+  "checkpoint_updated",
+  "topic_created",
+  "topic_updated",
+]);
+const SESSION_REFRESH_REASONS = new Set([
+  "memory_updated",
+  "topic_created",
+  "topic_updated",
+  "worker_updated",
+  "checkpoint_updated",
+  "session_handoff",
+]);
+
+function handleDeskUpdatedSse(
+  data: { reason: string; threadId?: string | null; workerSessionId?: string | null },
+  hooks: {
+    activeThreadId: string;
+    bumpV2Tick: () => void;
+    refreshMemory: () => void;
+    scheduleDeskRefresh: () => void;
+    scheduleSessionRefresh: (threadId: string) => void;
+  },
+): void {
+  const { reason, threadId, workerSessionId } = data;
+  if (V2_TICK_REASONS.has(reason)) hooks.bumpV2Tick();
+  if (MEMORY_REFRESH_REASONS.has(reason)) hooks.refreshMemory();
+  if (reason === "message_committed") {
+    if (threadId && threadId === hooks.activeThreadId) hooks.scheduleSessionRefresh(threadId);
+    if (workerSessionId) hooks.scheduleDeskRefresh();
+    return;
+  }
+  hooks.scheduleDeskRefresh();
+  const touchesActive =
+    threadId === hooks.activeThreadId ||
+    workerSessionId === hooks.activeThreadId ||
+    SESSION_REFRESH_REASONS.has(reason);
+  if (touchesActive) hooks.scheduleSessionRefresh(hooks.activeThreadId);
+}
 
 export function useDeskStore(request: typeof fetch, credential?: string) {
   const [api] = useState(() => createDeskApi(request, credential));
@@ -32,6 +250,8 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     () => initialNav.activeTopicId ?? "",
   );
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveThreadStream>>({});
+  const liveStreamsRef = useRef<Record<string, LiveThreadStream>>({});
+  liveStreamsRef.current = liveStreams;
 
   const [sending, setSending] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
@@ -183,54 +403,19 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
               cursor = evt.id;
               if (!active) break;
               if (evt.event === "desk.updated") {
-                const { reason, threadId, workerSessionId } = evt.data;
-                if (
-                  reason === "checkpoint_updated" ||
-                  reason === "worker_updated" ||
-                  reason === "topic_updated" ||
-                  reason === "session_handoff" ||
-                  reason === "memory_updated"
-                ) {
-                  setV2RefreshTick((prev) => prev + 1);
-                }
-                if (
-                  reason === "memory_updated" ||
-                  reason === "checkpoint_updated" ||
-                  reason === "topic_created" ||
-                  reason === "topic_updated"
-                ) {
-                  void refreshMemory().catch(() => {});
-                }
-                if (reason === "message_committed") {
-                  if (threadId && threadId === activeThreadRef.current) {
-                    scheduleSessionRefresh(threadId);
-                  }
-                  if (workerSessionId) {
-                    scheduleDeskRefresh();
-                  }
-                } else {
-                  scheduleDeskRefresh();
-                  if (
-                    threadId === activeThreadRef.current ||
-                    workerSessionId === activeThreadRef.current ||
-                    reason === "memory_updated" ||
-                    reason === "topic_created" ||
-                    reason === "topic_updated" ||
-                    reason === "worker_updated" ||
-                    reason === "checkpoint_updated" ||
-                    reason === "session_handoff"
-                  ) {
-                    scheduleSessionRefresh(activeThreadRef.current);
-                  }
-                }
+                handleDeskUpdatedSse(evt.data, {
+                  activeThreadId: activeThreadRef.current,
+                  bumpV2Tick: () => setV2RefreshTick((prev) => prev + 1),
+                  refreshMemory: () => void refreshMemory().catch(() => {}),
+                  scheduleDeskRefresh,
+                  scheduleSessionRefresh,
+                });
                 continue;
               }
               if (evt.event === "desk.run_finished") {
                 const { threadId, blockedToolAttempts } = evt.data;
                 if (blockedToolAttempts.length > 0 && threadId === activeThreadRef.current) {
-                  setBlockedHint(
-                    `安全闸门已拦截越权工具：${blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
-                  );
+                  setBlockedHint(formatBlockedToolHint(blockedToolAttempts));
                 }
                 if (threadId === activeThreadRef.current) {
                   scheduleSessionRefresh(threadId);
@@ -277,12 +462,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     void refreshMemory(memorySearchQuery).catch(() => {});
   }, [memorySearchQuery, refreshMemory]);
 
-  // Persist active thread & topic in sessionStorage for F5 reload restoration
   useEffect(() => {
     patchStoredDeskNavState({ activeThreadId, activeTopicId: selectedTopicId });
   }, [activeThreadId, selectedTopicId]);
 
-  // Keep selectedTopicId synchronized with available topics
   useEffect(() => {
     if (!desk) return;
     const topics = desk.topics;
@@ -291,7 +474,6 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     }
   }, [desk, selectedTopicId]);
 
-  // Refresh telemetry when selectedTopicId changes in dispatcher view
   useEffect(() => {
     if (!selectedTopicId) return;
     if (activeThreadRef.current === "secretary" || session?.session.sessionKind === "standalone") {
@@ -362,17 +544,18 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
       setBannerError("");
       setBlockedHint("");
       try {
-        const isWorkerTarget =
-          session?.session.id === targetThreadId && session.session.sessionKind === "worker";
-        const res = await api.sendMessage(targetThreadId, {
-          submissionId: crypto.randomUUID(),
-          text: trimmed,
-          ...(!isWorkerTarget && selectedTopicId ? { topicId: selectedTopicId } : {}),
-        });
+        const res = await api.sendMessage(
+          targetThreadId,
+          buildSendMessageRequest({
+            targetThreadId,
+            text: trimmed,
+            selectedTopicId,
+            session,
+            liveStream: liveStreamsRef.current[targetThreadId],
+          }),
+        );
         if (res.blockedToolAttempts.length > 0) {
-          setBlockedHint(
-            `安全闸门已拦截越权工具：${res.blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join("，")}`,
-          );
+          setBlockedHint(formatBlockedToolHint(res.blockedToolAttempts));
         }
         setSession((prev) => {
           if (!prev || prev.session.id !== targetThreadId) return prev;
@@ -384,15 +567,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
         });
         return true;
       } catch (error) {
-        if (error instanceof ApiError) {
-          setBannerError(
-            error.code === "worker_human_taken_over"
-              ? "执行助手正处于直接接管中，秘书自动派发已退避。"
-              : `操作被拒绝：${error.code}`,
-          );
-        } else {
-          setBannerError("发送失败，请重试。");
-        }
+        setBannerError(formatSendMessageError(error));
         return false;
       } finally {
         setSending(false);
@@ -429,22 +604,6 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
-  const handBackWorker = useCallback(
-    async (workerId: string) => {
-      setBusyActionId(workerId);
-      setBannerError("");
-      try {
-        await api.handBackWorker(workerId);
-        await loadAll(activeThreadRef.current);
-      } catch (error) {
-        setBannerError(error instanceof ApiError ? `交回失败：${error.code}` : "交回秘书失败。");
-      } finally {
-        setBusyActionId(null);
-      }
-    },
-    [api, loadAll],
-  );
-
   const stopWorker = useCallback(
     async (workerId: string) => {
       setBusyActionId(workerId);
@@ -464,13 +623,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const createTopic = useCallback(
-    async (payload: {
-      title: string;
-      memoryDoc: string;
-      capabilityPackIds: CapabilityPackId[];
-      workspacePath?: string | null;
-      stages?: string[];
-    }) => {
+    async (payload: CreateTopicPayload) => {
       const created = await api.createTopic(payload);
       setSelectedTopicId(created.id);
       await loadAll(activeThreadRef.current);
@@ -480,16 +633,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
   );
 
   const updateTopic = useCallback(
-    async (
-      topicId: string,
-      patch: {
-        title?: string;
-        memoryDoc?: string;
-        workspacePath?: string | null;
-        stages?: string[];
-        archived?: boolean;
-      },
-    ) => {
+    async (topicId: string, patch: DeskUpdateTopicPatch) => {
       const updated = await api.updateTopic(topicId, patch);
       if (patch.archived === true && selectedTopicId === topicId) {
         const nextActive = desk?.topics.find((t) => t.id !== topicId && !t.archivedAt);
@@ -543,61 +687,15 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [refreshMemory],
   );
 
-  const rewindCheckpoint = useCallback(
-    (checkpointId: string, options?: Parameters<typeof api.rewindCheckpoint>[1]) =>
-      withReload(async () => {
-        const res = await api.rewindCheckpoint(checkpointId, options);
-        setV2RefreshTick((prev) => prev + 1);
-        return res;
+  const crudActions = useMemo(
+    () =>
+      createDeskCrudActions({
+        api,
+        withReload,
+        withMemoryRefresh,
+        onRewound: () => setV2RefreshTick((prev) => prev + 1),
       }),
-    [api, withReload],
-  );
-
-  const createSchedule = useCallback(
-    (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
-    [api, withReload],
-  );
-
-  const updateSchedule = useCallback(
-    (scheduleId: string, action: "pause" | "resume") =>
-      withReload(() => api.updateSchedule(scheduleId, { action })),
-    [api, withReload],
-  );
-
-  const deleteSchedule = useCallback(
-    (scheduleId: string) => withReload(() => api.deleteSchedule(scheduleId)),
-    [api, withReload],
-  );
-
-  const runScheduleNow = useCallback(
-    (scheduleId: string) => withReload(() => api.runScheduleNow(scheduleId)),
-    [api, withReload],
-  );
-
-  const createMemoryItem = useCallback(
-    (body: DeskCreateMemoryBody) => withMemoryRefresh(() => api.createMemory(body)),
-    [api, withMemoryRefresh],
-  );
-
-  const updateMemoryItem = useCallback(
-    (memoryId: string, body: DeskUpdateMemoryBody) =>
-      withMemoryRefresh(() => api.updateMemory(memoryId, body)),
-    [api, withMemoryRefresh],
-  );
-
-  const pinMemoryAsRule = useCallback(
-    (memoryId: string) => updateMemoryItem(memoryId, { pinAsRule: true }),
-    [updateMemoryItem],
-  );
-
-  const deleteMemoryItem = useCallback(
-    (memoryId: string) => withMemoryRefresh(() => api.deleteMemory(memoryId)),
-    [api, withMemoryRefresh],
-  );
-
-  const openMemoryMirror = useCallback(
-    (body: DeskOpenMemoryMirrorBody) => api.openMemoryMirror(body),
-    [api],
+    [api, withReload, withMemoryRefresh],
   );
 
   return {
@@ -605,7 +703,7 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     desk,
     topicMap,
     activeThreadId,
-    session,
+    session: session?.session.id === activeThreadId ? session : null,
     selectedTopicId,
     setSelectedTopicId,
     liveStreams,
@@ -628,22 +726,12 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     jumpToMessage,
     sendMessage,
     resolveAttention,
-    handBackWorker,
     stopWorker,
     createTopic,
     updateTopic,
     createStandaloneSession,
     handoffSession,
-    rewindCheckpoint,
-    createSchedule,
-    updateSchedule,
-    deleteSchedule,
-    runScheduleNow,
     refreshMemory,
-    createMemoryItem,
-    updateMemoryItem,
-    pinMemoryAsRule,
-    deleteMemoryItem,
-    openMemoryMirror,
+    ...crudActions,
   };
 }
