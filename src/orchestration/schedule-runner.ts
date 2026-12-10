@@ -11,7 +11,6 @@ import type {
 import { AttentionPolicy, SchedulePolicy } from "../governance/execution-policies.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import { listActiveExperienceIndexForPrompt, listActiveRulesForPrompt } from "../state/memory.js";
-import { getTopicFocusLease } from "../state/runtime-state.js";
 import { dispatchWorker } from "./desk-actions.js";
 
 export type ScheduleEvaluationResult =
@@ -76,6 +75,20 @@ const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
 const DAILY_PATTERN = /^daily:(\d{1,2}):(\d{2})$/i;
 const CRON_DAILY_PATTERN = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/;
 
+const INTERVAL_UNIT_SPEC: Readonly<Record<string, { max: number; multMs: number }>> = {
+  s: { max: 86_400, multMs: 1_000 },
+  m: { max: 1_440, multMs: 60_000 },
+  h: { max: 168, multMs: 3_600_000 },
+};
+
+function parseDailyClock(hourRaw: string | undefined, minRaw: string | undefined) {
+  const hour = Number.parseInt(hourRaw ?? "-1", 10);
+  const minute = Number.parseInt(minRaw ?? "-1", 10);
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+    ? ({ type: "daily", hour, minute } as const)
+    : null;
+}
+
 export function parseRecurringCadence(
   cronExpr: string,
 ):
@@ -86,32 +99,15 @@ export function parseRecurringCadence(
   const everyMatch = EVERY_PATTERN.exec(trimmed);
   if (everyMatch) {
     const count = Number.parseInt(everyMatch[1] ?? "0", 10);
-    const unit = (everyMatch[2] ?? "").toLowerCase();
-    if (!Number.isFinite(count) || count < 1) return null;
-    if (unit === "s" && count <= 86_400) return { type: "interval", intervalMs: count * 1_000 };
-    if (unit === "m" && count <= 1_440) return { type: "interval", intervalMs: count * 60_000 };
-    if (unit === "h" && count <= 168) return { type: "interval", intervalMs: count * 3_600_000 };
-    return null;
+    const spec = INTERVAL_UNIT_SPEC[(everyMatch[2] ?? "").toLowerCase()];
+    return spec && Number.isFinite(count) && count >= 1 && count <= spec.max
+      ? { type: "interval", intervalMs: count * spec.multMs }
+      : null;
   }
-
   const dailyMatch = DAILY_PATTERN.exec(trimmed);
-  if (dailyMatch) {
-    const hour = Number.parseInt(dailyMatch[1] ?? "-1", 10);
-    const minute = Number.parseInt(dailyMatch[2] ?? "-1", 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return { type: "daily", hour, minute };
-    }
-    return null;
-  }
-
+  if (dailyMatch) return parseDailyClock(dailyMatch[1], dailyMatch[2]);
   const cronMatch = CRON_DAILY_PATTERN.exec(trimmed);
-  if (cronMatch) {
-    const minute = Number.parseInt(cronMatch[1] ?? "-1", 10);
-    const hour = Number.parseInt(cronMatch[2] ?? "-1", 10);
-    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      return { type: "daily", hour, minute };
-    }
-  }
+  if (cronMatch) return parseDailyClock(cronMatch[2], cronMatch[1]);
   return null;
 }
 
@@ -283,7 +279,7 @@ export function evaluateSchedule(
     const topicWorkers = store.listWorkerSessions(schedule.topicId);
     const digestHash = sha256Hex(input.digestInput);
     const nowMs = Date.now();
-    const focusLeaseExpiresAtMs = getTopicFocusLease(db, schedule.topicId);
+    const focusLeaseExpiresAtMs = store.getTopicFocusLease(schedule.topicId);
     const activeHumanWorkerIds = store.listActiveHumanWorkerIds();
     const activeRunThreadIds = store.listActiveRunThreadIds();
 

@@ -457,17 +457,16 @@ export function StageLoopView({
                               {stages.map((st, idx) => {
                                 const node = nodeMap.get(st);
                                 const isCurrent = item.currentStage === st;
+                                const visited = firstVisited >= 0;
                                 const showLeftLine =
-                                  firstVisited >= 0 && idx > firstVisited && idx <= lastVisited;
+                                  visited && idx > firstVisited && idx <= lastVisited;
                                 const showRightLine =
-                                  firstVisited >= 0 && idx >= firstVisited && idx < lastVisited;
+                                  visited && idx >= firstVisited && idx < lastVisited;
 
                                 if (!node && !isCurrent) {
-                                  const inSpan =
-                                    firstVisited >= 0 && idx > firstVisited && idx < lastVisited;
                                   return (
                                     <div key={st} className="flex items-center justify-center">
-                                      {inSpan ? (
+                                      {showLeftLine && showRightLine ? (
                                         <span className="h-[1.5px] w-full bg-border" />
                                       ) : null}
                                     </div>

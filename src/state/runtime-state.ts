@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
-import type { DeskQueuedUpdate } from "../orchestration/desk-types.js";
+import type { DeskQueuedUpdate, DeskSendMessageResponse, UserMessage } from "../contracts/index.js";
+import { threadMutations } from "./command-desk.js";
 import { decodeText, encodeText, stmt } from "./storage-text.js";
 
-export interface QueuedUserMessageItem {
+interface QueuedUserMessageItem {
   id: number;
   threadId: string;
   submissionId: string;
@@ -15,7 +15,7 @@ export interface QueuedUserMessageItem {
 
 const nowIso = () => new Date().toISOString();
 
-export function enqueuePendingUserMessage(
+function enqueuePendingUserMessage(
   db: DatabaseSync,
   input: {
     threadId: string;
@@ -42,10 +42,7 @@ export function enqueuePendingUserMessage(
   );
 }
 
-export function shiftPendingUserMessage(
-  db: DatabaseSync,
-  threadId: string,
-): QueuedUserMessageItem | null {
+function shiftPendingUserMessage(db: DatabaseSync, threadId: string): QueuedUserMessageItem | null {
   const row = stmt(
     db,
     `SELECT id, scope_key, text, payload_json
@@ -70,7 +67,7 @@ export function shiftPendingUserMessage(
   };
 }
 
-export function clearPendingUserQueue(db: DatabaseSync, threadId?: string): void {
+function clearPendingUserQueue(db: DatabaseSync, threadId?: string): void {
   if (threadId) {
     stmt(db, "DELETE FROM runtime_queue WHERE queue_kind = 'user_queue' AND scope_key = ?").run(
       threadId,
@@ -80,7 +77,13 @@ export function clearPendingUserQueue(db: DatabaseSync, threadId?: string): void
   }
 }
 
-export function getSteeredReceipt(
+export const pendingUserQueue = {
+  enqueue: enqueuePendingUserMessage,
+  shift: shiftPendingUserMessage,
+  clear: clearPendingUserQueue,
+};
+
+function getSteeredReceipt(
   db: DatabaseSync,
   threadId: string,
   submissionId: string,
@@ -97,7 +100,7 @@ export function getSteeredReceipt(
   };
 }
 
-export function saveSteeredReceipt(
+function saveSteeredReceipt(
   db: DatabaseSync,
   threadId: string,
   submissionId: string,
@@ -112,6 +115,11 @@ export function saveSteeredReceipt(
        text = excluded.text, payload_json = excluded.payload_json, created_at = excluded.created_at`,
   ).run(threadId, submissionId, encodeText(text), JSON.stringify(response), nowIso());
 }
+
+export const steeredReceipts = {
+  get: getSteeredReceipt,
+  save: saveSteeredReceipt,
+};
 
 export function upsertPendingUpdate(
   db: DatabaseSync,
@@ -170,60 +178,13 @@ export function clearPendingUpdates(db: DatabaseSync): void {
   stmt(db, "DELETE FROM runtime_queue WHERE queue_kind = 'pending_update'").run();
 }
 
-export function getTakeoverBaseline(db: DatabaseSync, workerSessionId: string): string | null {
-  const row = stmt(db, "SELECT takeover_baseline_msg_id FROM threads WHERE id = ?").get(
-    workerSessionId,
-  );
-  return row && row.takeover_baseline_msg_id != null ? String(row.takeover_baseline_msg_id) : null;
-}
-
-export function setTakeoverBaseline(
-  db: DatabaseSync,
-  workerSessionId: string,
-  messageId: string | null,
-): void {
-  stmt(db, "UPDATE threads SET takeover_baseline_msg_id = ?, updated_at = ? WHERE id = ?").run(
-    messageId,
-    nowIso(),
-    workerSessionId,
-  );
-}
-
-export function clearTakeoverBaseline(db: DatabaseSync, workerSessionId: string): void {
-  setTakeoverBaseline(db, workerSessionId, null);
-}
-
 export function getAutoRetryCount(db: DatabaseSync, workerSessionId: string): number {
   const row = stmt(db, "SELECT auto_retry_count FROM threads WHERE id = ?").get(workerSessionId);
   return row ? Number(row.auto_retry_count ?? 0) : 0;
 }
 
 export function setAutoRetryCount(db: DatabaseSync, workerSessionId: string, count: number): void {
-  stmt(db, "UPDATE threads SET auto_retry_count = ?, updated_at = ? WHERE id = ?").run(
-    count,
-    nowIso(),
-    workerSessionId,
-  );
-}
-
-export function resetAllAutoRetryCounts(db: DatabaseSync): void {
-  stmt(db, "UPDATE threads SET auto_retry_count = 0, updated_at = ?").run(nowIso());
-}
-
-export function getTopicFocusLease(db: DatabaseSync, topicId: string): number | null {
-  const row = stmt(db, "SELECT focus_expires_at_ms FROM topics WHERE id = ?").get(topicId);
-  return row && row.focus_expires_at_ms != null ? Number(row.focus_expires_at_ms) : null;
-}
-
-export function setTopicFocusLease(db: DatabaseSync, topicId: string, expiresAtMs: number): void {
-  stmt(db, "UPDATE topics SET focus_expires_at_ms = ? WHERE id = ?").run(
-    Math.trunc(expiresAtMs),
-    topicId,
-  );
-}
-
-export function deleteTopicFocusLease(db: DatabaseSync, topicId: string): void {
-  stmt(db, "UPDATE topics SET focus_expires_at_ms = NULL WHERE id = ?").run(topicId);
+  threadMutations.setAutoRetryCount(db, workerSessionId, count, nowIso());
 }
 
 export function listWorkerThreadIdsByTopic(db: DatabaseSync, topicId: string): string[] {
@@ -241,11 +202,7 @@ export function getThreadEpoch(db: DatabaseSync, threadId: string): number {
 }
 
 export function bumpThreadEpoch(db: DatabaseSync, threadId: string): number {
-  const row = stmt(
-    db,
-    "UPDATE threads SET run_epoch = run_epoch + 1, updated_at = ? WHERE id = ? RETURNING run_epoch",
-  ).get(nowIso(), threadId);
-  return row ? Number(row.run_epoch ?? 0) : 0;
+  return threadMutations.bumpThreadEpoch(db, threadId, nowIso());
 }
 
 export function isThreadEpochCurrent(
@@ -256,22 +213,4 @@ export function isThreadEpochCurrent(
   const row = stmt(db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
   if (!row) return false;
   return Number(row.run_epoch ?? 0) === expectedEpoch;
-}
-
-export type FencedCommitResult<T> =
-  | { committed: true; value: T }
-  | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
-
-export function runFencedCommit<T>(
-  db: DatabaseSync,
-  threadId: string,
-  expectedEpoch: number,
-  operation: () => T,
-): FencedCommitResult<T> {
-  const row = stmt(db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
-  const actualEpoch = row ? Number(row.run_epoch ?? 0) : -1;
-  if (actualEpoch !== expectedEpoch) {
-    return { committed: false, code: "stale_epoch", expectedEpoch, actualEpoch };
-  }
-  return { committed: true, value: operation() };
 }

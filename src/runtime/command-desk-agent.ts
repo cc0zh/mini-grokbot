@@ -2,16 +2,16 @@ import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import { SECRETARY_TOOL_SET } from "../contracts/index.js";
+import {
+  type DeskAgentRunner,
+  type DeskQueuedUpdate,
+  SECRETARY_TOOL_SET,
+  type SecretaryTurnInput,
+  type SecretaryTurnOutput,
+  type WorkerTurnInput,
+} from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createToolGate, wrapToolsWithGate } from "../governance/tool-gate.js";
-import type {
-  DeskAgentRunner,
-  DeskQueuedUpdate,
-  SecretaryTurnInput,
-  SecretaryTurnOutput,
-  WorkerTurnInput,
-} from "../orchestration/desk-coordinator.js";
 import {
   buildSecretaryUserPrompt,
   formatDeskDispatchEnvelope,
@@ -25,6 +25,69 @@ import { bindSecretaryTools, toolRisk } from "./tools.js";
 import { createWebCapabilityProvider } from "./web-capabilities.js";
 
 export { runSessionLoop };
+
+type DispatchedWorkerRecord = {
+  topicId: string;
+  workerSessionId?: string;
+  attentionItemId?: string;
+  brief?: string;
+  prompt: string;
+};
+
+function buildSecretaryDispatchFields(
+  replyText: string,
+  blockedToolAttempts: SecretaryTurnOutput["blockedToolAttempts"],
+  dispatchedWorkers: DispatchedWorkerRecord[],
+  lastDispatched: DispatchedWorkerRecord | undefined,
+): SecretaryTurnOutput {
+  return {
+    replyText,
+    blockedToolAttempts,
+    ...(dispatchedWorkers.length > 0 ? { dispatchedWorkers } : {}),
+    ...(lastDispatched?.topicId ? { dispatchedTopicId: lastDispatched.topicId } : {}),
+    ...(lastDispatched?.brief ? { dispatchedBrief: lastDispatched.brief } : {}),
+    ...(lastDispatched?.prompt ? { dispatchedPrompt: lastDispatched.prompt } : {}),
+    ...(lastDispatched?.workerSessionId ? { workerSessionId: lastDispatched.workerSessionId } : {}),
+    ...(lastDispatched?.attentionItemId ? { attentionItemId: lastDispatched.attentionItemId } : {}),
+  };
+}
+
+function finalizeSecretaryTurnResult(
+  loopResult: Awaited<ReturnType<typeof runSessionLoop>>,
+  signal: AbortSignal,
+  dispatchedWorkers: DispatchedWorkerRecord[],
+): SecretaryTurnOutput {
+  if (loopResult.status === "aborted") {
+    if (signal.aborted && signal.reason instanceof Error) throw signal.reason;
+    throw new Error(loopResult.errorMessage || "secretary_aborted");
+  }
+  if (loopResult.status === "truncated") {
+    throw new Error(
+      loopResult.errorMessage
+        ? `model_output_truncated: ${loopResult.errorMessage}`
+        : "model_output_truncated",
+    );
+  }
+  if (loopResult.status === "error") {
+    throw new Error(`model_error: ${loopResult.errorMessage ?? "upstream_model_error"}`);
+  }
+  const rawReply = loopResult.finalTurnText || loopResult.lastAnyTurnText;
+  const lastDispatched = dispatchedWorkers.at(-1);
+  if (!rawReply && dispatchedWorkers.length === 0) {
+    throw new Error("model_error: empty_model_response");
+  }
+  const replyText =
+    rawReply ||
+    (lastDispatched?.attentionItemId && !lastDispatched.workerSessionId
+      ? `已提交派发审批：${lastDispatched.brief ?? lastDispatched.topicId}`
+      : `已派发任务：${lastDispatched?.brief ?? lastDispatched?.topicId ?? ""}`);
+  return buildSecretaryDispatchFields(
+    replyText,
+    loopResult.blockedToolAttempts,
+    dispatchedWorkers,
+    lastDispatched,
+  );
+}
 
 export function createDeskAgentRunner({
   env,
@@ -203,50 +266,7 @@ export function createDeskAgentRunner({
         }),
       );
 
-      if (loopResult.status === "aborted") {
-        if (input.signal.aborted && input.signal.reason instanceof Error) {
-          throw input.signal.reason;
-        }
-        throw new Error(loopResult.errorMessage || "secretary_aborted");
-      }
-
-      if (loopResult.status === "truncated") {
-        throw new Error(
-          loopResult.errorMessage
-            ? `model_output_truncated: ${loopResult.errorMessage}`
-            : "model_output_truncated",
-        );
-      }
-
-      if (loopResult.status === "error") {
-        throw new Error(`model_error: ${loopResult.errorMessage ?? "upstream_model_error"}`);
-      }
-
-      const rawReply = loopResult.finalTurnText || loopResult.lastAnyTurnText;
-      const lastDispatched = dispatchedWorkers.at(-1);
-      if (!rawReply && dispatchedWorkers.length === 0) {
-        throw new Error("model_error: empty_model_response");
-      }
-      const replyText =
-        rawReply ||
-        (lastDispatched?.attentionItemId && !lastDispatched.workerSessionId
-          ? `已提交派发审批：${lastDispatched.brief ?? lastDispatched.topicId}`
-          : `已派发任务：${lastDispatched?.brief ?? lastDispatched?.topicId ?? ""}`);
-
-      return {
-        replyText,
-        blockedToolAttempts: loopResult.blockedToolAttempts,
-        ...(dispatchedWorkers.length > 0 ? { dispatchedWorkers } : {}),
-        ...(lastDispatched?.topicId ? { dispatchedTopicId: lastDispatched.topicId } : {}),
-        ...(lastDispatched?.brief ? { dispatchedBrief: lastDispatched.brief } : {}),
-        ...(lastDispatched?.prompt ? { dispatchedPrompt: lastDispatched.prompt } : {}),
-        ...(lastDispatched?.workerSessionId
-          ? { workerSessionId: lastDispatched.workerSessionId }
-          : {}),
-        ...(lastDispatched?.attentionItemId
-          ? { attentionItemId: lastDispatched.attentionItemId }
-          : {}),
-      };
+      return finalizeSecretaryTurnResult(loopResult, input.signal, dispatchedWorkers);
     },
 
     runWorkerTurn: (input: WorkerTurnInput) =>

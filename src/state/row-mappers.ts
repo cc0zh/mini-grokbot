@@ -6,17 +6,63 @@ import {
   type SecretarySession,
   scheduleSchema,
   secretarySessionSchema,
+  type TaskLifecycleMode,
+  type TaskMeta,
+  type TaskRewoundMessageGroup,
+  type TaskStageVisit,
+  type TaskTodo,
   type Topic,
+  taskMetaSchema,
   topicSchema,
   type WorkerSession,
   workerReceiptSchema,
   workerSessionSchema,
 } from "../contracts/index.js";
 import { decodeText } from "./storage-text.js";
-import { parseTaskMetaFromThreadRow } from "./task-meta.js";
 
 export type Row = Record<string, SQLOutputValue>;
 export const nowIso = () => new Date().toISOString();
+
+interface StoredTaskMetaJson {
+  initialized?: boolean;
+  lifecycleMode?: TaskLifecycleMode;
+  stage?: string | null;
+  stageHistory?: TaskStageVisit[];
+  bounceCount?: number;
+  todos?: TaskTodo[];
+  originSessionId?: string | null;
+  originMessageId?: string | null;
+  originText?: string;
+  activeExecCount?: number;
+  rewoundMessageGroups?: TaskRewoundMessageGroup[];
+}
+
+export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
+  let raw: StoredTaskMetaJson = {};
+  try {
+    raw = JSON.parse(String(row.meta_json ?? "{}")) as StoredTaskMetaJson;
+  } catch {
+    return null;
+  }
+  if (!raw.initialized) return null;
+  const ts = String(row.updated_at ?? nowIso());
+  return taskMetaSchema.parse({
+    taskId: String(row.id),
+    lifecycleMode: raw.lifecycleMode ?? "ephemeral",
+    stage: raw.stage ?? null,
+    stageHistory: Array.isArray(raw.stageHistory) ? raw.stageHistory : [],
+    bounceCount: Number(raw.bounceCount ?? 0),
+    todos: Array.isArray(raw.todos) ? raw.todos : [],
+    originSessionId: raw.originSessionId ?? null,
+    originMessageId: raw.originMessageId ?? null,
+    originText: typeof raw.originText === "string" ? raw.originText : "",
+    activeExecCount: Number(raw.activeExecCount ?? 0),
+    lastHeartbeatAt: String(row.last_heartbeat_at ?? ts),
+    undeliveredCompletion: Number(row.undelivered_completion ?? 0) === 1,
+    rewoundMessageGroups: Array.isArray(raw.rewoundMessageGroups) ? raw.rewoundMessageGroups : [],
+    updatedAt: ts,
+  });
+}
 
 export const topicFromRow = (row: Row): Topic =>
   topicSchema.parse({

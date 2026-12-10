@@ -2,6 +2,7 @@ import {
   type Checkpoint,
   type CheckpointKind,
   type DeskBlockedToolAttempt,
+  type DeskQueuedUpdateKind,
   type Topic,
   type WorkerReceipt,
   type WorkerSession,
@@ -25,13 +26,8 @@ import {
   type WorkspaceManifestEntry,
 } from "../state/workspace-fs.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
-import {
-  type DeskQueuedUpdateKind,
-  type DeskRuntimeContext,
-  MAX_CALLBACK_AUTO_RETRIES,
-} from "./desk-types.js";
+import { type DeskRuntimeContext, MAX_CALLBACK_AUTO_RETRIES } from "./desk-types.js";
 import { syncMirrorsForScope } from "./memory-operations.js";
-import type { MemoryStrategySlot } from "./session-slots.js";
 
 export function sanitizeReceiptField(text: string): string {
   const cleaned = text
@@ -82,6 +78,35 @@ export interface PreparedTaskCompletion {
  * Transaction Boundary Rule 1 (Phase 1 — outside SQLite tx):
  * Diff changed workspace files, copy CAS blobs, and write checkpoint manifest/transcript JSON.
  */
+function scopeManifestForSiblingWorkers(params: {
+  baselineManifest: Record<string, WorkspaceManifestEntry>;
+  currentManifest: Record<string, WorkspaceManifestEntry>;
+  trackedFiles: readonly string[];
+  siblingActiveCount: number;
+  ranProjectScript: boolean;
+}): { effectiveCurrentManifest: Record<string, WorkspaceManifestEntry>; concurrencyNote: string } {
+  if (params.siblingActiveCount <= 0) {
+    return { effectiveCurrentManifest: params.currentManifest, concurrencyNote: "" };
+  }
+  const trackedPaths = new Set(params.trackedFiles);
+  if (trackedPaths.size > 0 && !params.ranProjectScript) {
+    const scoped: Record<string, WorkspaceManifestEntry> = { ...params.baselineManifest };
+    for (const relPath of trackedPaths) {
+      const nextEntry = params.currentManifest[relPath];
+      if (nextEntry) scoped[relPath] = nextEntry;
+      else delete scoped[relPath];
+    }
+    return { effectiveCurrentManifest: scoped, concurrencyNote: "" };
+  }
+  const hasDiff = diffManifests(params.baselineManifest, params.currentManifest).length > 0;
+  return {
+    effectiveCurrentManifest: params.currentManifest,
+    concurrencyNote: hasDiff
+      ? `\n[并发写入提示：同主题有 ${params.siblingActiveCount} 个并行 Worker 正在运行，工作区差异可能包含并发修改]`
+      : "",
+  };
+}
+
 export function prepareTaskCompletionCheckpoint(
   ctx: DeskRuntimeContext,
   input: {
@@ -143,23 +168,13 @@ export function prepareTaskCompletionCheckpoint(
         ).length,
     "BEGIN",
   );
-  const trackedPaths = new Set(input.receipt.changedFiles ?? []);
-  let effectiveCurrentManifest = currentManifest;
-  let concurrencyNote = "";
-  if (siblingActiveCount > 0) {
-    // If the worker ran run_project_script, keep the full workspace diff so script-generated files are captured.
-    if (trackedPaths.size > 0 && !input.ranProjectScript) {
-      const scoped: Record<string, WorkspaceManifestEntry> = { ...input.baselineManifest };
-      for (const relPath of trackedPaths) {
-        const nextEntry = currentManifest[relPath];
-        if (nextEntry) scoped[relPath] = nextEntry;
-        else delete scoped[relPath];
-      }
-      effectiveCurrentManifest = scoped;
-    } else if (diffManifests(input.baselineManifest, currentManifest).length > 0) {
-      concurrencyNote = `\n[并发写入提示：同主题有 ${siblingActiveCount} 个并行 Worker 正在运行，工作区差异可能包含并发修改]`;
-    }
-  }
+  const { effectiveCurrentManifest, concurrencyNote } = scopeManifestForSiblingWorkers({
+    baselineManifest: input.baselineManifest,
+    currentManifest,
+    trackedFiles: input.receipt.changedFiles ?? [],
+    siblingActiveCount,
+    ranProjectScript: Boolean(input.ranProjectScript),
+  });
   const changedFiles = diffManifests(input.baselineManifest, effectiveCurrentManifest);
   const enrichedReceipt = mergeEnrichedReceipt(
     input.receipt,
@@ -226,7 +241,6 @@ export function commitPreparedTaskCompletionInTx(
     prepared: PreparedTaskCompletion;
     memoryIds?: readonly string[];
     expectedEpoch?: number;
-    memorySlot?: MemoryStrategySlot;
   },
 ): { checkpoint: Checkpoint | null; needsMirrorSync: boolean } {
   const { prepared } = input;
@@ -243,17 +257,10 @@ export function commitPreparedTaskCompletionInTx(
   const cp = commitPreparedCheckpoint(ctx.db, prepared.preparedCheckpoint);
   let needsMirrorSync = false;
   if (input.memoryIds && input.memoryIds.length > 0) {
-    if (input.memorySlot && input.expectedEpoch !== undefined) {
-      const consolidated = input.memorySlot.consolidate({
-        db: ctx.db,
-        threadId: input.workerId,
-        expectedEpoch: input.expectedEpoch,
-        topicId: input.topic.id,
-        checkpointId: cp.id,
-        createdMemoryIds: input.memoryIds,
-      });
-      needsMirrorSync = consolidated.needsMirrorSync;
-    } else {
+    if (
+      input.expectedEpoch === undefined ||
+      isThreadEpochCurrent(ctx.db, input.workerId, input.expectedEpoch)
+    ) {
       bindMemoriesToCheckpoint(ctx.db, input.memoryIds, cp.id);
       needsMirrorSync = true;
     }

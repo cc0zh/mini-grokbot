@@ -36,12 +36,25 @@ export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
+const TOOL_DETAIL_FIELD: Readonly<Record<string, string>> = {
+  web_search: "query",
+  create_topic: "title",
+  dispatch_worker: "brief",
+  steer_worker: "instruction",
+  request_user_decision: "question",
+  read_project_file: "path",
+  write_project_file: "path",
+  edit_project_file: "path",
+  run_project_script: "command",
+  update_task_progress: "stage",
+  memory_search: "query",
+  memory_read: "id",
+  memory_upsert: "summary",
+};
+
 export function formatToolDetail(toolName: string, args: unknown): string | null {
   if (!args || typeof args !== "object") return null;
   const rec = args as Record<string, unknown>;
-  if (toolName === "web_search" && typeof rec.query === "string") {
-    return rec.query.trim().slice(0, 42) || null;
-  }
   if (toolName === "web_fetch" && typeof rec.url === "string") {
     try {
       return new URL(rec.url).hostname.slice(0, 42);
@@ -49,46 +62,10 @@ export function formatToolDetail(toolName: string, args: unknown): string | null
       return rec.url.slice(0, 42) || null;
     }
   }
-  if (toolName === "create_topic" && typeof rec.title === "string") {
-    return rec.title.trim().slice(0, 42) || null;
-  }
-  if (toolName === "dispatch_worker" && typeof rec.brief === "string") {
-    return rec.brief.trim().slice(0, 42) || null;
-  }
-  if (toolName === "steer_worker" && typeof rec.instruction === "string") {
-    return rec.instruction.trim().slice(0, 42) || null;
-  }
-  if (toolName === "request_user_decision" && typeof rec.question === "string") {
-    return rec.question.trim().slice(0, 42) || null;
-  }
-  if (
-    (toolName === "read_project_file" ||
-      toolName === "write_project_file" ||
-      toolName === "edit_project_file") &&
-    typeof rec.path === "string"
-  ) {
-    return rec.path.trim().slice(0, 42) || null;
-  }
-  if (toolName === "run_project_script" && typeof rec.command === "string") {
-    return rec.command.trim().slice(0, 42) || null;
-  }
-  if (toolName === "update_task_progress" && typeof rec.stage === "string") {
-    return rec.stage.trim().slice(0, 42) || null;
-  }
-  if (toolName === "memory_search" && typeof rec.query === "string") {
-    return rec.query.trim().slice(0, 42) || null;
-  }
-  if (toolName === "memory_read" && typeof rec.id === "string") {
-    return rec.id.trim().slice(0, 42) || null;
-  }
-  if (toolName === "memory_upsert" && typeof rec.summary === "string") {
-    return rec.summary.trim().slice(0, 42) || null;
-  }
-  if (typeof rec.path === "string") {
-    return rec.path.trim().slice(0, 42) || null;
-  }
-  if (typeof rec.pattern === "string") {
-    return rec.pattern.trim().slice(0, 42) || null;
-  }
-  return null;
+  const preferredKey = TOOL_DETAIL_FIELD[toolName];
+  const raw =
+    (preferredKey && typeof rec[preferredKey] === "string" ? rec[preferredKey] : undefined) ??
+    (typeof rec.path === "string" ? rec.path : undefined) ??
+    (typeof rec.pattern === "string" ? rec.pattern : undefined);
+  return typeof raw === "string" ? raw.trim().slice(0, 42) || null : null;
 }

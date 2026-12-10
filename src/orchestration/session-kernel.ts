@@ -1,21 +1,18 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
+  type DeskQueuedUpdate,
   type DeskSendMessageBody,
   type DeskSendMessageResponse,
   workerReceiptSchema,
 } from "../contracts/index.js";
+import { DispatchPolicy, LivenessPolicy } from "../governance/execution-policies.js";
 import { rollForwardRewindJournals } from "../state/checkpoints.js";
-import {
-  bumpThreadEpoch,
-  clearPendingUserQueue,
-  shiftPendingUserMessage,
-} from "../state/runtime-state.js";
+import { bumpThreadEpoch, pendingUserQueue } from "../state/runtime-state.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import {
   DESK_SECRETARY_BOT_ID,
   DESK_WORKER_BOT_ID,
-  type DeskQueuedUpdate,
   type DeskRuntimeContext,
   parsePositiveIntEnv,
 } from "./desk-types.js";
@@ -32,7 +29,6 @@ import {
   runSecretaryTurnWithSlots,
   type SecretaryRunRequest,
 } from "./session-secretary-ops.js";
-import { createDefaultSessionSlots, type SessionSlots } from "./session-slots.js";
 import {
   executeWorkerTurnWithSlots,
   runWorkerInBackgroundWithSlots,
@@ -43,11 +39,81 @@ import {
 
 export type { SecretaryRunRequest, WorkerTurnOutcome, WorkerTurnRequest };
 
-export function createSessionKernel(
+function createForegroundWorkerWatchdog(params: {
+  ctx: DeskRuntimeContext;
+  threadId: string;
+  runId: string;
+  epoch: number;
+  topicId: string;
+  controller: AbortController;
+  startedAtMs: number;
+  chainStartedAtMs: number;
+}): RunWatchdog {
+  const { ctx, threadId, runId, epoch, topicId, controller } = params;
+  const watchdog = new RunWatchdog(
+    params.startedAtMs,
+    params.chainStartedAtMs,
+    (cause) => {
+      if (ctx.isClosed() || controller.signal.aborted) return;
+      const activeInfo = ctx.store.transaction(() => ctx.store.getActiveRunInfo(threadId), "BEGIN");
+      if ((activeInfo?.activeExecCount ?? 0) > 0 && cause === "idle_tool") {
+        watchdog.setIdle("idle_tool");
+        return;
+      }
+      controller.abort(new Error(`watchdog_timeout:${cause}`));
+      const fenced = ctx.store.fencedTransaction(threadId, epoch, () => {
+        bumpThreadEpoch(ctx.db, threadId);
+        ctx.store.failDeskRun(threadId, runId, "timeout");
+        recordWorkerReceipt(
+          ctx.store,
+          threadId,
+          { status: "stalled", summary: "前台交互任务超时中止。", blocker: `watchdog_${cause}` },
+          { emitAttention: false },
+        );
+      });
+      if (!fenced.committed) return;
+      ctx.emitStreamEvent("desk.run_finished", {
+        threadId,
+        runId,
+        role: "worker",
+        topicId,
+        status: "stalled",
+        blockedToolAttempts: [],
+      });
+    },
+    ctx.readWatchdogLimits(),
+  );
+  return watchdog;
+}
+
+function handleForegroundTurnError(
   ctx: DeskRuntimeContext,
-  options?: { slots?: Partial<SessionSlots> },
-) {
-  const slots = createDefaultSessionSlots(options?.slots);
+  admitted: AdmittedHumanTurn,
+  aborted: boolean,
+  preferredTopicId?: string,
+): void {
+  const { threadId, runId, epoch, sessionKind } = admitted;
+  if (!ctx.isClosed()) {
+    ctx.store.fencedTransaction(threadId, epoch, () => {
+      bumpThreadEpoch(ctx.db, threadId);
+      ctx.store.failDeskRun(threadId, runId, aborted ? "interrupted" : "internal_error");
+    });
+  }
+  ctx.emitStreamEvent("desk.run_finished", {
+    threadId,
+    runId,
+    role: sessionKind,
+    topicId: admitted.topic?.id ?? preferredTopicId ?? null,
+    status: aborted ? "interrupted" : "error",
+    blockedToolAttempts: [],
+  });
+  ctx.emitUpdate("message_committed", {
+    threadId,
+    ...(admitted.topic ? { topicId: admitted.topic.id, workerSessionId: threadId } : {}),
+  });
+}
+
+export function createSessionKernel(ctx: DeskRuntimeContext) {
   const maxLlmTurns = parsePositiveIntEnv(ctx.env.DESK_MAX_LLM_TURNS) ?? 32;
   const maxToolCalls = parsePositiveIntEnv(ctx.env.DESK_MAX_TOOL_CALLS) ?? 64;
 
@@ -61,7 +127,7 @@ export function createSessionKernel(
     ctx.liveHandles.register({ threadId, runId, epoch, controller });
     try {
       if (sessionKind === "secretary" || sessionKind === "standalone") {
-        const out = await runSecretaryTurnWithSlots(ctx, slots, {
+        const out = await runSecretaryTurnWithSlots(ctx, {
           threadId,
           sessionKind,
           runId,
@@ -91,51 +157,22 @@ export function createSessionKernel(
           blockedToolAttempts: out.blockedToolAttempts,
         });
       } else if (admitted.worker && admitted.topic) {
-        const livenessState = slots.liveness.createState({
+        const livenessState = LivenessPolicy.createState({
           threadId,
           sessionKind: "worker",
+          nowMs: performance.now(),
           limits: { ...ctx.readWatchdogLimits(), maxLlmTurns, maxToolCalls },
         });
-        const watchdog = new RunWatchdog(
-          livenessState.startedAtMs,
-          livenessState.chainStartedAtMs,
-          (cause) => {
-            if (ctx.isClosed() || controller.signal.aborted) return;
-            const activeInfo = ctx.store.transaction(
-              () => ctx.store.getActiveRunInfo(threadId),
-              "BEGIN",
-            );
-            if ((activeInfo?.activeExecCount ?? 0) > 0 && cause === "idle_tool") {
-              watchdog.setIdle("idle_tool");
-              return;
-            }
-            controller.abort(new Error(`watchdog_timeout:${cause}`));
-            const fenced = ctx.store.fencedTransaction(threadId, epoch, () => {
-              bumpThreadEpoch(ctx.db, threadId);
-              ctx.store.failDeskRun(threadId, runId, "timeout");
-              recordWorkerReceipt(
-                ctx.store,
-                threadId,
-                {
-                  status: "stalled",
-                  summary: "前台交互任务超时中止。",
-                  blocker: `watchdog_${cause}`,
-                },
-                { emitAttention: false },
-              );
-            });
-            if (!fenced.committed) return;
-            ctx.emitStreamEvent("desk.run_finished", {
-              threadId,
-              runId,
-              role: "worker",
-              topicId: admitted.topic?.id ?? null,
-              status: "stalled",
-              blockedToolAttempts: [],
-            });
-          },
-          ctx.readWatchdogLimits(),
-        );
+        const watchdog = createForegroundWorkerWatchdog({
+          ctx,
+          threadId,
+          runId,
+          epoch,
+          topicId: admitted.topic.id,
+          controller,
+          startedAtMs: livenessState.startedAtMs,
+          chainStartedAtMs: livenessState.chainStartedAtMs,
+        });
         ctx.liveHandles.register({
           threadId,
           runId,
@@ -143,7 +180,7 @@ export function createSessionKernel(
           controller,
           disposeTimer: () => watchdog.dispose(),
         });
-        await runWorkerLifecycleTurn(ctx, slots, {
+        await runWorkerLifecycleTurn(ctx, {
           worker: admitted.worker,
           topic: admitted.topic,
           runId,
@@ -157,34 +194,12 @@ export function createSessionKernel(
         });
       }
     } catch {
-      const status = controller.signal.aborted ? "interrupted" : "error";
-      if (!ctx.isClosed()) {
-        ctx.store.fencedTransaction(threadId, epoch, () => {
-          bumpThreadEpoch(ctx.db, threadId);
-          ctx.store.failDeskRun(
-            threadId,
-            runId,
-            controller.signal.aborted ? "interrupted" : "internal_error",
-          );
-        });
-      }
-      ctx.emitStreamEvent("desk.run_finished", {
-        threadId,
-        runId,
-        role: sessionKind,
-        topicId: admitted.topic?.id ?? preferredTopicId ?? null,
-        status,
-        blockedToolAttempts: [],
-      });
-      ctx.emitUpdate("message_committed", {
-        threadId,
-        ...(admitted.topic ? { topicId: admitted.topic.id, workerSessionId: threadId } : {}),
-      });
+      handleForegroundTurnError(ctx, admitted, controller.signal.aborted, preferredTopicId);
     } finally {
       ctx.liveHandles.release(threadId, runId);
       let chained = false;
       const nextQueued = !ctx.isClosed()
-        ? ctx.store.transaction(() => shiftPendingUserMessage(ctx.db, threadId))
+        ? ctx.store.transaction(() => pendingUserQueue.shift(ctx.db, threadId))
         : null;
       if (nextQueued) {
         const nextAdmission = ctx.store.transaction(() => {
@@ -249,7 +264,7 @@ export function createSessionKernel(
         }
       }
       if (!chained) {
-        const profile = slots.roleProfile.resolveProfile(sessionKind);
+        const profile = DispatchPolicy.resolveRoleProfile(sessionKind);
         if (profile.triggersCallbackDrainAfterTurn) {
           ctx.scheduleCallbackDrain();
         }
@@ -307,7 +322,6 @@ export function createSessionKernel(
   }
 
   return {
-    slots,
     deliverSignal: (
       threadId: string,
       text: string,
@@ -315,11 +329,11 @@ export function createSessionKernel(
       signalOpts?: DeliverSignalOptions,
     ): DeliverSignalResult => mailboxDeliverSignal(ctx, threadId, text, source, signalOpts),
     buildSituationSnapshot: () => buildSituationSnapshotWithContext(ctx),
-    drainCallbackQueue: () => drainCallbackQueueWithSlots(ctx, slots),
-    runSecretaryTurn: (req: SecretaryRunRequest) => runSecretaryTurnWithSlots(ctx, slots, req),
-    executeWorkerTurn: (req: WorkerTurnRequest) => executeWorkerTurnWithSlots(ctx, slots, req),
+    drainCallbackQueue: () => drainCallbackQueueWithSlots(ctx),
+    runSecretaryTurn: (req: SecretaryRunRequest) => runSecretaryTurnWithSlots(ctx, req),
+    executeWorkerTurn: (req: WorkerTurnRequest) => executeWorkerTurnWithSlots(ctx, req),
     runWorkerInBackground: (workerSessionId: string, task: string) =>
-      runWorkerInBackgroundWithSlots(ctx, slots, workerSessionId, task),
+      runWorkerInBackgroundWithSlots(ctx, workerSessionId, task),
     sendMessage,
     runForegroundTurn,
   };
@@ -349,7 +363,7 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
   let workspacePaths: Array<string | null> = [];
   ctx.store.transaction(() => {
     ctx.store.failOrphanSecretaryRuns();
-    clearPendingUserQueue(ctx.db);
+    pendingUserQueue.clear(ctx.db);
     workspacePaths = ctx.store.listTopics().map((t) => t.workspacePath);
     const orphans = ctx.store.listOrphanRunningWorkers();
     if (orphans.length === 0) return;

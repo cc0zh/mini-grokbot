@@ -1,0 +1,201 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import type { z } from "zod";
+import type { httpEndpoints } from "../contracts/index.js";
+import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
+import { runProjectScript } from "../runtime/project-exec.js";
+import { browseLocalDirectories } from "../state/workspace-browse.js";
+import {
+  editWorkspaceFile,
+  isBoundWorkspaceDir,
+  listWorkspaceTree,
+  previewWorkspaceFile,
+  readWorkspaceFileRange,
+  resolveSafeWorkspacePath,
+  writeWorkspaceFile,
+} from "../state/workspace-fs.js";
+import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
+
+const canRoundTripText = (text: string | undefined) =>
+  text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
+
+export const canRoundTripJson = (value: unknown): boolean => {
+  if (typeof value === "string") return canRoundTripText(value);
+  if (Array.isArray(value)) return value.every(canRoundTripJson);
+  if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
+  return true;
+};
+
+function openInOsApp(absPath: string): void {
+  if (process.platform === "win32") {
+    spawn("cmd", ["/c", "start", "", absPath], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    }).unref();
+    return;
+  }
+  const cmd = process.platform === "darwin" ? "open" : "xdg-open";
+  spawn(cmd, [absPath], { detached: true, stdio: "ignore" }).unref();
+}
+
+export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
+  return {
+    listProjectFiles: (_topicId: string, wp: string | null) =>
+      isBoundWorkspaceDir(wp)
+        ? { ok: true, entries: listWorkspaceTree(wp) }
+        : { ok: false, code: "workspace_not_bound" },
+    readProjectFile: (
+      topicId: string,
+      wp: string | null,
+      relPath: string,
+      options?: { offset?: number; limit?: number },
+    ) => {
+      if (!wp) return { ok: false, code: "workspace_not_bound" };
+      if (options?.offset !== undefined || options?.limit !== undefined) {
+        return readWorkspaceFileRange(wp, relPath, options);
+      }
+      const res = previewWorkspaceFile(wp, topicId, relPath);
+      if (res.ok && "content" in res.preview) {
+        const c = res.preview.content;
+        return { ...res, totalLines: c.length === 0 ? 0 : c.split(/\r?\n/).length };
+      }
+      return res;
+    },
+    writeProjectFile: (_topicId: string, wp: string | null, relPath: string, content: string) =>
+      wp ? writeWorkspaceFile(wp, relPath, content) : { ok: false, code: "workspace_not_bound" },
+    editProjectFile: (
+      _topicId: string,
+      wp: string | null,
+      input: { path: string; oldText: string; newText: string; replaceAll?: boolean },
+    ) =>
+      wp ? editWorkspaceFile(wp, input.path, input) : { ok: false, code: "workspace_not_bound" },
+    grepProjectFiles: (
+      _topicId: string,
+      wp: string | null,
+      input: {
+        pattern: string;
+        path?: string;
+        glob?: string;
+        caseSensitive?: boolean;
+        maxResults?: number;
+      },
+    ) => (wp ? grepWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" }),
+    findProjectFiles: (
+      _topicId: string,
+      wp: string | null,
+      input: { pattern?: string; path?: string; maxResults?: number },
+    ) => (wp ? findWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" }),
+    runProjectScript: (
+      wp: string | null,
+      input: { command: string; args?: string[]; timeoutMs?: number; signal?: AbortSignal },
+    ) =>
+      runProjectScript({
+        rootDir: wp,
+        command: input.command,
+        ...(input.args ? { args: input.args } : {}),
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+        env,
+      }),
+  };
+}
+
+type DeskActionBody = z.infer<typeof httpEndpoints.deskAction.request.body>;
+type ActionReply =
+  | { status: 200; body: unknown }
+  | { status: 400 | 403 | 404 | 409; body: { error: { code: string } } };
+
+function handleOpenWorkspaceAction(
+  desk: DeskCoordinator,
+  env: NodeJS.ProcessEnv,
+  act: Extract<DeskActionBody, { action: "open_workspace" }>,
+): ActionReply {
+  const topic = desk.getTopicById(act.topicId);
+  if (!topic) return { status: 404, body: { error: { code: "topic_not_found" } } };
+  const safe = resolveSafeWorkspacePath(topic.workspacePath, act.path);
+  if (!safe.ok) {
+    const status =
+      safe.code === "desk_meta_forbidden" ? 403 : safe.code === "workspace_not_bound" ? 404 : 400;
+    const code = safe.code === "path_outside_root" ? "invalid_request" : safe.code;
+    return { status, body: { error: { code } } };
+  }
+  if (!existsSync(safe.absPath)) {
+    return { status: 404, body: { error: { code: "file_not_found" } } };
+  }
+  if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(safe.absPath);
+  return { status: 200, body: { opened: true, path: safe.relPath } };
+}
+
+function handleDeskTaskAndRewindAction(
+  desk: DeskCoordinator,
+  act: Extract<DeskActionBody, { action: "update_task_meta" | "rewind_checkpoint" }>,
+): ActionReply {
+  if (act.action === "update_task_meta") {
+    const res = desk.updateTaskMeta(act.taskId, {
+      ...(act.stage !== undefined ? { stage: act.stage } : {}),
+      ...(act.bounce !== undefined ? { bounce: act.bounce } : {}),
+      ...(act.todos !== undefined ? { todos: act.todos } : {}),
+      ...(act.lifecycleMode !== undefined ? { lifecycleMode: act.lifecycleMode } : {}),
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  const res = desk.rewindCheckpoint(act.checkpointId, {
+    ...(act.note !== undefined ? { note: act.note } : {}),
+    ...(act.mode !== undefined ? { mode: act.mode } : {}),
+    ...(act.dryRun !== undefined ? { dryRun: act.dryRun } : {}),
+    ...(act.revertMemoryIds !== undefined ? { revertMemoryIds: act.revertMemoryIds } : {}),
+  });
+  return res.status === 200
+    ? { status: 200, body: res.data }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
+export function dispatchDeskAction(
+  desk: DeskCoordinator,
+  env: NodeJS.ProcessEnv,
+  act: DeskActionBody,
+): ActionReply {
+  if (act.action === "resolve_attention") {
+    const res = desk.resolveAttentionItem(act.attentionId, act.decision, act.note);
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "stop_worker") {
+    const res = desk.stopWorker(act.workerId);
+    return res.status === 200
+      ? { status: 200, body: { workerSession: res.workerSession } }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "handoff_session") {
+    const res = desk.handoffSession(act.threadId, act.reason);
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "update_task_meta" || act.action === "rewind_checkpoint") {
+    return handleDeskTaskAndRewindAction(desk, act);
+  }
+  if (act.action === "open_workspace") {
+    return handleOpenWorkspaceAction(desk, env, act);
+  }
+  if (act.action === "browse_directories") {
+    const res = browseLocalDirectories(act.path, env, {
+      ...(act.showHidden !== undefined ? { showHidden: act.showHidden } : {}),
+    });
+    return res.ok
+      ? { status: 200, body: res.data }
+      : { status: 404, body: { error: { code: res.code } } };
+  }
+  const res = desk.openMemoryMirror({
+    scope: act.scope,
+    ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
+    file: act.file,
+  });
+  if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
+  if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
+  return { status: 200, body: { opened: true, path: res.absPath } };
+}

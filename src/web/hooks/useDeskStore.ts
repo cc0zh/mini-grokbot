@@ -190,6 +190,54 @@ function createDeskCrudActions(deps: {
   };
 }
 
+const V2_TICK_REASONS = new Set([
+  "checkpoint_updated",
+  "worker_updated",
+  "topic_updated",
+  "session_handoff",
+  "memory_updated",
+]);
+const MEMORY_REFRESH_REASONS = new Set([
+  "memory_updated",
+  "checkpoint_updated",
+  "topic_created",
+  "topic_updated",
+]);
+const SESSION_REFRESH_REASONS = new Set([
+  "memory_updated",
+  "topic_created",
+  "topic_updated",
+  "worker_updated",
+  "checkpoint_updated",
+  "session_handoff",
+]);
+
+function handleDeskUpdatedSse(
+  data: { reason: string; threadId?: string | null; workerSessionId?: string | null },
+  hooks: {
+    activeThreadId: string;
+    bumpV2Tick: () => void;
+    refreshMemory: () => void;
+    scheduleDeskRefresh: () => void;
+    scheduleSessionRefresh: (threadId: string) => void;
+  },
+): void {
+  const { reason, threadId, workerSessionId } = data;
+  if (V2_TICK_REASONS.has(reason)) hooks.bumpV2Tick();
+  if (MEMORY_REFRESH_REASONS.has(reason)) hooks.refreshMemory();
+  if (reason === "message_committed") {
+    if (threadId && threadId === hooks.activeThreadId) hooks.scheduleSessionRefresh(threadId);
+    if (workerSessionId) hooks.scheduleDeskRefresh();
+    return;
+  }
+  hooks.scheduleDeskRefresh();
+  const touchesActive =
+    threadId === hooks.activeThreadId ||
+    workerSessionId === hooks.activeThreadId ||
+    SESSION_REFRESH_REASONS.has(reason);
+  if (touchesActive) hooks.scheduleSessionRefresh(hooks.activeThreadId);
+}
+
 export function useDeskStore(request: typeof fetch, credential?: string) {
   const [api] = useState(() => createDeskApi(request, credential));
   const [initialNav] = useState(() => readStoredDeskNavState());
@@ -355,46 +403,13 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
               cursor = evt.id;
               if (!active) break;
               if (evt.event === "desk.updated") {
-                const { reason, threadId, workerSessionId } = evt.data;
-                if (
-                  reason === "checkpoint_updated" ||
-                  reason === "worker_updated" ||
-                  reason === "topic_updated" ||
-                  reason === "session_handoff" ||
-                  reason === "memory_updated"
-                ) {
-                  setV2RefreshTick((prev) => prev + 1);
-                }
-                if (
-                  reason === "memory_updated" ||
-                  reason === "checkpoint_updated" ||
-                  reason === "topic_created" ||
-                  reason === "topic_updated"
-                ) {
-                  void refreshMemory().catch(() => {});
-                }
-                if (reason === "message_committed") {
-                  if (threadId && threadId === activeThreadRef.current) {
-                    scheduleSessionRefresh(threadId);
-                  }
-                  if (workerSessionId) {
-                    scheduleDeskRefresh();
-                  }
-                } else {
-                  scheduleDeskRefresh();
-                  if (
-                    threadId === activeThreadRef.current ||
-                    workerSessionId === activeThreadRef.current ||
-                    reason === "memory_updated" ||
-                    reason === "topic_created" ||
-                    reason === "topic_updated" ||
-                    reason === "worker_updated" ||
-                    reason === "checkpoint_updated" ||
-                    reason === "session_handoff"
-                  ) {
-                    scheduleSessionRefresh(activeThreadRef.current);
-                  }
-                }
+                handleDeskUpdatedSse(evt.data, {
+                  activeThreadId: activeThreadRef.current,
+                  bumpV2Tick: () => setV2RefreshTick((prev) => prev + 1),
+                  refreshMemory: () => void refreshMemory().catch(() => {}),
+                  scheduleDeskRefresh,
+                  scheduleSessionRefresh,
+                });
                 continue;
               }
               if (evt.event === "desk.run_finished") {

@@ -6,7 +6,8 @@ import {
   type StandaloneSession,
   standaloneSessionSchema,
 } from "../contracts/index.js";
-import { decodeText, encodeText } from "./storage-text.js";
+import { threadMutations } from "./command-desk.js";
+import { decodeText } from "./storage-text.js";
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
@@ -53,20 +54,7 @@ export function createStandaloneSessionRow(
     createdAt: ts,
     updatedAt: ts,
   });
-  db.prepare(
-    `INSERT INTO threads (
-       id, name, session_kind, topic_id, parent_thread_id, worker_state,
-       last_receipt_json, handoff_summary, handoff_boundary_msg_id, archived_at, created_at, updated_at
-     ) VALUES (?, ?, 'standalone', ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?)`,
-  ).run(
-    session.id,
-    session.name,
-    session.topicId,
-    session.parentThreadId,
-    encodeText(session.handoffSummary ?? ""),
-    ts,
-    ts,
-  );
+  threadMutations.insertStandaloneSession(db, session);
   return session;
 }
 
@@ -95,12 +83,7 @@ export function setThreadHandoffBoundary(
   handoffSummary: string,
   boundaryMsgId: string | null,
 ): void {
-  const ts = nowIso();
-  db.prepare(
-    `UPDATE threads
-     SET handoff_summary = ?, handoff_boundary_msg_id = ?, updated_at = ?
-     WHERE id = ?`,
-  ).run(encodeText(handoffSummary), boundaryMsgId, ts, threadId);
+  threadMutations.setHandoffBoundary(db, threadId, handoffSummary, boundaryMsgId, nowIso());
 }
 
 export function clearThreadHandoffBoundary(db: DatabaseSync, threadId: string): void {
@@ -108,12 +91,7 @@ export function clearThreadHandoffBoundary(db: DatabaseSync, threadId: string): 
 }
 
 export function archiveStandaloneSessionRow(db: DatabaseSync, threadId: string): void {
-  const ts = nowIso();
-  db.prepare("UPDATE threads SET archived_at = ?, updated_at = ? WHERE id = ?").run(
-    ts,
-    ts,
-    threadId,
-  );
+  threadMutations.archiveStandaloneSession(db, threadId, nowIso());
 }
 
 export function getThreadHandoffContext(

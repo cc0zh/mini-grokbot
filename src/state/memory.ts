@@ -16,7 +16,7 @@ import { decodeText, encodeText, stmt } from "./storage-text.js";
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
 
-export function deriveMemorySummary(text: string): string {
+function deriveMemorySummary(text: string): string {
   const firstLine =
     text
       .split(/\r?\n/)
@@ -66,7 +66,7 @@ const toSummaryItem = (item: MemoryItem): MemorySummaryItem =>
     updatedAt: item.updatedAt,
   });
 
-export function syncMemoryFtsRow(
+function syncMemoryFtsRow(
   db: DatabaseSync,
   memoryId: string,
   summary: string,
@@ -80,7 +80,7 @@ export function syncMemoryFtsRow(
   );
 }
 
-export function deleteMemoryFtsRow(db: DatabaseSync, memoryId: string): void {
+function deleteMemoryFtsRow(db: DatabaseSync, memoryId: string): void {
   stmt(db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
 }
 
@@ -284,6 +284,27 @@ export function readMemoryItemForActor(
   return { ok: true, item };
 }
 
+function resolveSupersedesTarget(
+  db: DatabaseSync,
+  supersedesId: string,
+  actorRole: "secretary" | "standalone" | "worker",
+  actorTopicId?: string,
+):
+  | { ok: true; item: MemoryItem }
+  | {
+      ok: false;
+      code: "memory_not_found" | "owner_rule_immutable" | "scope_forbidden" | "already_superseded";
+    } {
+  const target = getMemoryItemById(db, supersedesId);
+  if (!target) return { ok: false, code: "memory_not_found" };
+  if (target.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
+  if (actorRole === "worker" && (target.scope !== "topic" || target.topicId !== actorTopicId)) {
+    return { ok: false, code: "scope_forbidden" };
+  }
+  if (target.status === "superseded") return { ok: false, code: "already_superseded" };
+  return { ok: true, item: target };
+}
+
 export function upsertAgentMemoryItem(
   db: DatabaseSync,
   input: {
@@ -323,16 +344,14 @@ export function upsertAgentMemoryItem(
   }
   let supersededTarget: MemoryItem | null = null;
   if (input.supersedesId) {
-    supersededTarget = getMemoryItemById(db, input.supersedesId);
-    if (!supersededTarget) return { ok: false, code: "memory_not_found" };
-    if (supersededTarget.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
-    if (
-      input.actorRole === "worker" &&
-      (supersededTarget.scope !== "topic" || supersededTarget.topicId !== input.actorTopicId)
-    ) {
-      return { ok: false, code: "scope_forbidden" };
-    }
-    if (supersededTarget.status === "superseded") return { ok: false, code: "already_superseded" };
+    const targetRes = resolveSupersedesTarget(
+      db,
+      input.supersedesId,
+      input.actorRole,
+      input.actorTopicId,
+    );
+    if (!targetRes.ok) return targetRes;
+    supersededTarget = targetRes.item;
   }
   const ts = nowIso();
   const created = insertMemoryRow(

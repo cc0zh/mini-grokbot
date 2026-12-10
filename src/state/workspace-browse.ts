@@ -101,21 +101,10 @@ function normalizeRootCompare(targetPath: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-export function browseLocalDirectories(
-  rawPath?: string,
-  env?: NodeJS.ProcessEnv,
-  options?: { showHidden?: boolean },
-):
-  | {
-      ok: true;
-      data: {
-        currentPath: string;
-        parentPath: string | null;
-        roots: Array<{ label: string; path: string }>;
-        entries: Array<{ name: string; path: string }>;
-      };
-    }
-  | { ok: false; code: "file_not_found" } {
+function collectBrowseRoots(env?: NodeJS.ProcessEnv): {
+  roots: Array<{ label: string; path: string }>;
+  allowedRoots: string[] | null;
+} {
   const configuredRaw = env?.DESK_BROWSE_ROOTS?.trim();
   const configuredRoots = configuredRaw
     ? configuredRaw
@@ -124,7 +113,6 @@ export function browseLocalDirectories(
         .filter(Boolean)
         .map((item) => path.resolve(item))
     : [];
-
   const roots: Array<{ label: string; path: string }> = [];
   const seenRoots = new Set<string>();
   const addRoot = (label: string, dirPath: string) => {
@@ -135,11 +123,8 @@ export function browseLocalDirectories(
     seenRoots.add(resolved);
     roots.push({ label, path: resolved });
   };
-
   if (configuredRoots.length > 0) {
-    for (const rootDir of configuredRoots) {
-      addRoot(path.basename(rootDir) || rootDir, rootDir);
-    }
+    for (const rootDir of configuredRoots) addRoot(path.basename(rootDir) || rootDir, rootDir);
   } else {
     const home = os.homedir();
     addRoot("主目录", home);
@@ -155,8 +140,25 @@ export function browseLocalDirectories(
       addRoot("根目录 /", "/");
     }
   }
+  return { roots, allowedRoots: configuredRoots.length > 0 ? roots.map((r) => r.path) : null };
+}
 
-  const allowedRoots = configuredRoots.length > 0 ? roots.map((r) => r.path) : null;
+export function browseLocalDirectories(
+  rawPath?: string,
+  env?: NodeJS.ProcessEnv,
+  options?: { showHidden?: boolean },
+):
+  | {
+      ok: true;
+      data: {
+        currentPath: string;
+        parentPath: string | null;
+        roots: Array<{ label: string; path: string }>;
+        entries: Array<{ name: string; path: string }>;
+      };
+    }
+  | { ok: false; code: "file_not_found" } {
+  const { roots, allowedRoots } = collectBrowseRoots(env);
   const isAllowedPath = (candidate: string) =>
     !allowedRoots ||
     allowedRoots.some((rootDir) =>

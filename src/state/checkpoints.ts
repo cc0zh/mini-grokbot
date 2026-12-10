@@ -154,7 +154,7 @@ export function diffManifests(
   return changes;
 }
 
-export function cleanCheckpointIntentSummary(text: string, maxChars = 140): string {
+function cleanCheckpointIntentSummary(text: string, maxChars = 140): string {
   const withoutCode = text.replace(/```[\s\S]*?```/g, " ");
   const lines = withoutCode
     .split(/\r?\n/)
@@ -187,7 +187,7 @@ export function cleanCheckpointIntentSummary(text: string, maxChars = 140): stri
     : `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
-export interface PreparedCheckpointInput {
+interface PreparedCheckpointInput {
   topicId: string;
   workspacePath?: string | null;
   baselineManifest?: Record<string, WorkspaceManifestEntry>;
@@ -261,14 +261,6 @@ export function prepareCheckpointDiffAssets(input: PreparedCheckpointInput): Che
  */
 export function commitPreparedCheckpoint(db: DatabaseSync, cp: Checkpoint): Checkpoint {
   return insertCheckpointRow(db, cp);
-}
-
-export function createCheckpointFromDiff(
-  db: DatabaseSync,
-  input: PreparedCheckpointInput,
-): Checkpoint {
-  const prepared = prepareCheckpointDiffAssets(input);
-  return commitPreparedCheckpoint(db, prepared);
 }
 
 export function getCheckpointById(db: DatabaseSync, checkpointId: string): Checkpoint | null {
@@ -368,7 +360,7 @@ function pruneEmptyParents(dirAbs: string, rootDir: string): void {
   }
 }
 
-export interface PreparedRewindPlan {
+interface PreparedRewindPlan {
   readonly target: Checkpoint;
   readonly workspacePath: string;
   readonly blobsDir: string;
@@ -386,6 +378,53 @@ export interface PreparedRewindPlan {
     absPath: string;
     rootRealPath: string;
   }>;
+}
+
+function stageTargetTreeBlobs(input: {
+  workspacePath: string;
+  blobsDir: string;
+  stageDir: string;
+  currentManifest: Record<string, WorkspaceManifestEntry>;
+  targetTree: Record<string, WorkspaceManifestEntry>;
+}):
+  | {
+      ok: true;
+      stagedWrites: Array<{
+        relPath: string;
+        stageAbs: string;
+        targetAbs: string;
+        entry: WorkspaceManifestEntry;
+      }>;
+    }
+  | { ok: false } {
+  const stagedWrites: Array<{
+    relPath: string;
+    stageAbs: string;
+    targetAbs: string;
+    entry: WorkspaceManifestEntry;
+  }> = [];
+  for (const [relPath, entry] of Object.entries(input.targetTree)) {
+    const safe = resolveSafeWorkspacePath(input.workspacePath, relPath);
+    if (!safe.ok) continue;
+    const blobPath = path.join(input.blobsDir, entry.sha256);
+    const blobStat = statSync(blobPath, { throwIfNoEntry: false });
+    if (!blobStat?.isFile()) return { ok: false };
+    const cur = input.currentManifest[relPath];
+    const needsWrite = !cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath);
+    if (!needsWrite) {
+      const blobHash = hashFileCached(blobPath, blobStat.size, Math.round(blobStat.mtimeMs));
+      if (blobHash !== entry.sha256) return { ok: false };
+      continue;
+    }
+    const blobBytes = readFileSync(blobPath);
+    const actualHash = createHash("sha256").update(blobBytes).digest("hex");
+    if (actualHash !== entry.sha256) return { ok: false };
+    const stageAbs = path.join(input.stageDir, ...relPath.split("/"));
+    mkdirSync(path.dirname(stageAbs), { recursive: true });
+    writeFileSync(stageAbs, blobBytes);
+    stagedWrites.push({ relPath, stageAbs, targetAbs: safe.absPath, entry });
+  }
+  return { ok: true, stagedWrites };
 }
 
 export function prepareCheckpointRewind(
@@ -429,36 +468,18 @@ export function prepareCheckpointRewind(
       }
     }
 
-    for (const [relPath, entry] of Object.entries(targetTree)) {
-      const safe = resolveSafeWorkspacePath(workspacePath, relPath);
-      if (!safe.ok) continue;
-      const blobPath = path.join(blobsDir, entry.sha256);
-      const blobStat = statSync(blobPath, { throwIfNoEntry: false });
-      if (!blobStat?.isFile()) {
-        if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
-        return { ok: false, code: "manifest_missing" };
-      }
-      const cur = currentManifest[relPath];
-      const needsWrite = !cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath);
-      if (!needsWrite) {
-        const blobHash = hashFileCached(blobPath, blobStat.size, Math.round(blobStat.mtimeMs));
-        if (blobHash !== entry.sha256) {
-          if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
-          return { ok: false, code: "manifest_missing" };
-        }
-        continue;
-      }
-      const blobBytes = readFileSync(blobPath);
-      const actualHash = createHash("sha256").update(blobBytes).digest("hex");
-      if (actualHash !== entry.sha256) {
-        if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
-        return { ok: false, code: "manifest_missing" };
-      }
-      const stageAbs = path.join(stageDir, ...relPath.split("/"));
-      mkdirSync(path.dirname(stageAbs), { recursive: true });
-      writeFileSync(stageAbs, blobBytes);
-      stagedWrites.push({ relPath, stageAbs, targetAbs: safe.absPath, entry });
+    const staged = stageTargetTreeBlobs({
+      workspacePath,
+      blobsDir,
+      stageDir,
+      currentManifest,
+      targetTree,
+    });
+    if (!staged.ok) {
+      if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+      return { ok: false, code: "manifest_missing" };
     }
+    stagedWrites.push(...staged.stagedWrites);
 
     return {
       ok: true,
@@ -608,179 +629,6 @@ export function rollForwardRewindJournals(db: DatabaseSync): number {
   }
   return rolled;
 }
-
-export function rewindToCheckpoint(
-  db: DatabaseSync,
-  workspacePath: string | null | undefined,
-  checkpointId: string,
-  note?: string,
-  options?: {
-    currentManifest?: Record<string, WorkspaceManifestEntry>;
-    backupTranscriptMessages?: ReadonlyArray<{ id: string }>;
-  },
-):
-  | {
-      ok: true;
-      rewoundTo: Checkpoint;
-      backupCheckpoint: Checkpoint;
-      rewindCheckpoint: Checkpoint;
-      restoredFiles: string[];
-    }
-  | { ok: false; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
-  const target = getCheckpointById(db, checkpointId);
-  if (!target) return { ok: false, code: "checkpoint_not_found" };
-  if (!workspacePath || !existsSync(workspacePath)) {
-    return { ok: false, code: "workspace_not_bound" };
-  }
-  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${checkpointId}.json`);
-  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
-  let parsed: PersistedCheckpointManifest;
-  try {
-    parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
-  } catch {
-    return { ok: false, code: "manifest_missing" };
-  }
-  const targetTree = parsed.treeManifest ?? {};
-  const { blobsDir } = ensureDeskDirs(workspacePath);
-  const currentManifest = options?.currentManifest ?? scanWorkspaceManifest(workspacePath);
-
-  // Phase 1: Validate every target blob & SHA-256 (mtime/size cached for unchanged blobs)
-  // and stage only changed files into .desk/.rewind_stage_* with ZERO live mutations.
-  const stageDir = path.join(workspacePath, ".desk", `.rewind_stage_${randomUUID()}`);
-  const stagedWrites: Array<{
-    relPath: string;
-    stageAbs: string;
-    targetAbs: string;
-    entry: WorkspaceManifestEntry;
-  }> = [];
-  const toDelete: Array<{ relPath: string; absPath: string; rootRealPath: string }> = [];
-
-  try {
-    for (const relPath of Object.keys(currentManifest)) {
-      if (!(relPath in targetTree)) {
-        const safe = resolveSafeWorkspacePath(workspacePath, relPath);
-        if (safe.ok && existsSync(safe.absPath)) {
-          toDelete.push({ relPath, absPath: safe.absPath, rootRealPath: safe.rootRealPath });
-        }
-      }
-    }
-
-    for (const [relPath, entry] of Object.entries(targetTree)) {
-      const safe = resolveSafeWorkspacePath(workspacePath, relPath);
-      if (!safe.ok) continue;
-      const blobPath = path.join(blobsDir, entry.sha256);
-      const blobStat = statSync(blobPath, { throwIfNoEntry: false });
-      if (!blobStat?.isFile()) return { ok: false, code: "manifest_missing" };
-
-      const cur = currentManifest[relPath];
-      const needsWrite = !cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath);
-      if (!needsWrite) {
-        const blobHash = hashFileCached(blobPath, blobStat.size, Math.round(blobStat.mtimeMs));
-        if (blobHash !== entry.sha256) return { ok: false, code: "manifest_missing" };
-        continue;
-      }
-
-      const blobBytes = readFileSync(blobPath);
-      const actualHash = createHash("sha256").update(blobBytes).digest("hex");
-      if (actualHash !== entry.sha256) return { ok: false, code: "manifest_missing" };
-      const stageAbs = path.join(stageDir, ...relPath.split("/"));
-      mkdirSync(path.dirname(stageAbs), { recursive: true });
-      writeFileSync(stageAbs, blobBytes);
-      stagedWrites.push({ relPath, stageAbs, targetAbs: safe.absPath, entry });
-    }
-
-    // Phase 2: All target blobs verified; persist backup checkpoint using already-scanned manifest
-    // and atomically commit staged changes.
-    const backupCheckpoint = createCheckpointFromDiff(db, {
-      topicId: target.topicId,
-      workspacePath,
-      baselineManifest: targetTree,
-      currentManifest,
-      taskId: target.taskId,
-      parentSessionId: target.parentSessionId,
-      stage: target.stage,
-      kind: "rewind_backup",
-      intentSummary: `回退前自动备份（目标 Checkpoint ${checkpointId.slice(0, 8)}）`,
-      decisionNotes: note ?? "",
-      ...(options?.backupTranscriptMessages
-        ? { transcript: { messages: options.backupTranscriptMessages } }
-        : {}),
-    });
-
-    const restoredFiles: string[] = [];
-    const deletedItems: Array<{ relPath: string; absPath: string }> = [];
-    const writtenItems: Array<{ relPath: string; targetAbs: string }> = [];
-    const postRewindManifest: Record<string, WorkspaceManifestEntry> = { ...targetTree };
-    try {
-      for (const item of toDelete) {
-        if (existsSync(item.absPath)) {
-          rmSync(item.absPath, { force: true });
-          pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
-          deletedItems.push({ relPath: item.relPath, absPath: item.absPath });
-          restoredFiles.push(item.relPath);
-        }
-      }
-      for (const item of stagedWrites) {
-        mkdirSync(path.dirname(item.targetAbs), { recursive: true });
-        renameSync(item.stageAbs, item.targetAbs);
-        writtenItems.push({ relPath: item.relPath, targetAbs: item.targetAbs });
-        const st = statSync(item.targetAbs);
-        postRewindManifest[item.relPath] = {
-          sha256: item.entry.sha256,
-          size: st.size,
-          mtimeMs: Math.round(st.mtimeMs),
-        };
-        restoredFiles.push(item.relPath);
-      }
-    } catch (err) {
-      // Best-effort filesystem rollback to pre-rewind manifest if any rename/delete fails mid-commit.
-      for (const item of writtenItems) {
-        const prev = currentManifest[item.relPath];
-        const prevBlob = prev ? path.join(blobsDir, prev.sha256) : null;
-        if (prevBlob && existsSync(prevBlob)) {
-          mkdirSync(path.dirname(item.targetAbs), { recursive: true });
-          copyFileSync(prevBlob, item.targetAbs);
-        } else if (existsSync(item.targetAbs)) {
-          rmSync(item.targetAbs, { force: true });
-        }
-      }
-      for (const item of deletedItems) {
-        const prev = currentManifest[item.relPath];
-        const prevBlob = prev ? path.join(blobsDir, prev.sha256) : null;
-        if (prevBlob && existsSync(prevBlob)) {
-          mkdirSync(path.dirname(item.absPath), { recursive: true });
-          copyFileSync(prevBlob, item.absPath);
-        }
-      }
-      throw err;
-    }
-
-    const rewindCheckpoint = createCheckpointFromDiff(db, {
-      topicId: target.topicId,
-      workspacePath,
-      baselineManifest: currentManifest,
-      currentManifest: postRewindManifest,
-      taskId: target.taskId,
-      parentSessionId: target.parentSessionId,
-      stage: target.stage,
-      kind: "rewind",
-      intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${target.intentSummary.slice(0, 60)}）`,
-      decisionNotes: note ?? "",
-    });
-
-    return {
-      ok: true,
-      rewoundTo: target,
-      backupCheckpoint,
-      rewindCheckpoint,
-      restoredFiles: [...new Set(restoredFiles)].sort(),
-    };
-  } finally {
-    if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
-  }
-}
-
-export { computeTopicConsistentCut, type TopicThreadConsistentCut };
 
 export function previewCheckpointRewind(
   db: DatabaseSync,

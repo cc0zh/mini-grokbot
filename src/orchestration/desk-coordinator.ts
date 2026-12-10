@@ -1,16 +1,20 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   CreateTopicBody,
+  DeskAgentRunner,
   DeskCreateMemoryBody,
   DeskCreateScheduleBody,
   DeskCreateSessionBody,
   DeskOpenMemoryMirrorBody,
+  DeskQueuedUpdate,
   DeskResolveAttentionDecision,
   DeskRuntimeInfo,
   DeskSendMessageBody,
   DeskSessionSnapshot,
+  DeskSituationSnapshot,
   DeskSnapshot,
   DeskSseEventName,
+  DeskToolActivityEvent,
   DeskTopicView,
   DeskUpdateMemoryBody,
   DeskUpdateReason,
@@ -24,32 +28,21 @@ import type {
 
 import { CommandDeskStore } from "../state/command-desk.js";
 import {
-  deleteTopicFocusLease,
-  getTopicFocusLease,
   hasPendingUpdate,
   hasWakePendingUpdates,
-  setTopicFocusLease,
   upsertPendingUpdate,
 } from "../state/runtime-state.js";
 import {
   getStandaloneSessionRow,
   listStandaloneSessionRows,
 } from "../state/standalone-sessions.js";
-import {
-  dispatchWorker,
-  recordWorkerReceipt,
-  resolveAttentionItemOp,
-  stopWorkerOp,
-} from "./desk-actions.js";
+import { resolveAttentionItemOp } from "./attention-resolution.js";
+import { dispatchWorker, recordWorkerReceipt, stopWorkerOp } from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
   DESK_SYSTEM_BOTS,
-  type DeskAgentRunner,
   type DeskCallbackState,
-  type DeskQueuedUpdate,
   type DeskRuntimeContext,
-  type DeskSituationSnapshot,
-  type DeskToolActivityEvent,
   parsePositiveIntEnv,
 } from "./desk-types.js";
 import { LiveHandleRegistry } from "./live-handles.js";
@@ -79,7 +72,6 @@ import {
   reconcileOrphansOnStartupOp,
   type SessionKernel,
 } from "./session-kernel.js";
-import type { SessionSlots } from "./session-slots.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 import {
   createStandaloneSessionOp,
@@ -116,7 +108,6 @@ export class DeskCoordinator {
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
-    options?: { slots?: Partial<SessionSlots> },
   ) {
     this.store = new CommandDeskStore(db);
     this.ctx = {
@@ -143,7 +134,7 @@ export class DeskCoordinator {
       runWorkerInBackground: (workerSessionId, task) =>
         this.kernel.runWorkerInBackground(workerSessionId, task),
     };
-    this.kernel = createSessionKernel(this.ctx, options);
+    this.kernel = createSessionKernel(this.ctx);
     this.scheduleRunner = new ScheduleRunner({
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
       onTick: () => this.runDueSchedules(),
@@ -190,17 +181,17 @@ export class DeskCoordinator {
   touchTopicFocusLease(topicId: string, nowMs = Date.now()): number {
     const expiresAt = nowMs + this.getFocusLeaseMs();
     this.store.transaction(() => {
-      setTopicFocusLease(this.db, topicId, expiresAt);
+      this.store.setTopicFocusLease(topicId, expiresAt);
     });
     return expiresAt;
   }
 
   isTopicFocusLeaseActive(topicId: string, nowMs = Date.now()): boolean {
     return this.store.transaction(() => {
-      const expiresAt = getTopicFocusLease(this.db, topicId);
+      const expiresAt = this.store.getTopicFocusLease(topicId);
       if (expiresAt === null) return false;
       if (nowMs >= expiresAt) {
-        deleteTopicFocusLease(this.db, topicId);
+        this.store.deleteTopicFocusLease(topicId);
         return false;
       }
       return true;
@@ -209,7 +200,6 @@ export class DeskCoordinator {
 
   dispatchWorker = (input: Parameters<typeof dispatchWorker>[2]) =>
     dispatchWorker(this.db, this.store, input, {
-      approvalPolicy: this.kernel.slots.approvalPolicy,
       activeRunThreadIds: this.store.transaction(
         () => this.store.listActiveRunThreadIds(),
         "BEGIN",

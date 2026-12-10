@@ -21,30 +21,19 @@ import {
   runMemoryUpsertTool,
 } from "./memory-tools.js";
 import {
-  editProjectFileArgs,
-  findProjectFilesArgs,
-  grepProjectFilesArgs,
-  listProjectFilesArgs,
+  PROJECT_TOOL_PARSERS,
   PROJECT_TOOL_SCHEMAS,
   type ProjectToolRuntimeContext,
-  readProjectFileArgs,
   runEditProjectFileTool,
   runFindProjectFilesTool,
   runGrepProjectFilesTool,
   runListProjectFilesTool,
-  runProjectScriptArgs,
   runProjectScriptTool,
   runReadProjectFileTool,
   runUpdateTaskProgressTool,
   runWriteProjectFileTool,
-  updateTaskProgressArgs,
-  writeProjectFileArgs,
 } from "./project-tools.js";
 import {
-  createTopicArgs,
-  getWorkerReceiptArgs,
-  manageScheduleArgs,
-  prepareDispatchWorkerArgs,
   runCreateTopicTool,
   runDispatchWorkerTool,
   runGetWorkerReceiptTool,
@@ -52,10 +41,9 @@ import {
   runManageScheduleTool,
   runSteerWorkerTool,
   runStopWorkerTool,
+  SECRETARY_TOOL_PARSERS,
   SECRETARY_TOOL_SCHEMAS,
   type SecretaryToolContext,
-  steerWorkerArgs,
-  stopWorkerArgs,
 } from "./secretary-tools.js";
 import { normalizeRequestUserDecisionArgs } from "./tool-arg-normalizers.js";
 
@@ -113,7 +101,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "当 <desk-situation> 或 list_topics 中不存在匹配主题（Topic）时，立即创建新项目并自动分配本地工作目录，随后可直接用返回的 topic.id 调用 dispatch_worker 派发任务。",
     parameters: SECRETARY_TOOL_SCHEMAS.createTopic,
-    prepareArguments: (args: unknown) => createTopicArgs.parse(args),
+    prepareArguments: SECRETARY_TOOL_PARSERS.createTopic,
     execute: (context: AnyToolContext, args: unknown) => runCreateTopicTool(context, args),
   } satisfies ToolDefinition),
   dispatch_worker: Object.freeze({
@@ -125,7 +113,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（省略时遵循项目 autoDispatch 策略，仅高风险或明确要求确认时传 true）。",
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorker,
-    prepareArguments: (args: unknown) => prepareDispatchWorkerArgs(args),
+    prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorker,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkerTool(context, args),
   } satisfies ToolDefinition),
   steer_worker: Object.freeze({
@@ -137,7 +125,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "向正在运行中的 Topic Worker 注入中场补充要求或目标修订（steer），无需叫停重派即可让其立即采纳并调整后续执行。",
     parameters: SECRETARY_TOOL_SCHEMAS.steerWorker,
-    prepareArguments: (args: unknown) => steerWorkerArgs.parse(args),
+    prepareArguments: SECRETARY_TOOL_PARSERS.steerWorker,
     execute: (context: AnyToolContext, args: unknown) => runSteerWorkerTool(context, args),
   } satisfies ToolDefinition),
   stop_worker: Object.freeze({
@@ -148,7 +136,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在叫停任务",
     description: "暂停指定的 Topic Worker 会话（若用户已接管则退避）。",
     parameters: SECRETARY_TOOL_SCHEMAS.stopWorker,
-    prepareArguments: (args: unknown) => stopWorkerArgs.parse(args),
+    prepareArguments: SECRETARY_TOOL_PARSERS.stopWorker,
     execute: (context: AnyToolContext, args: unknown) => runStopWorkerTool(context, args),
   } satisfies ToolDefinition),
   get_worker_receipt: Object.freeze({
@@ -158,7 +146,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在读取结构化回执",
     description: "仅读取 Worker 结构化回执摘要，不接触原始工具输出。",
     parameters: SECRETARY_TOOL_SCHEMAS.getWorkerReceipt,
-    prepareArguments: (args: unknown) => getWorkerReceiptArgs.parse(args),
+    prepareArguments: SECRETARY_TOOL_PARSERS.getWorkerReceipt,
     execute: (context: AnyToolContext, args: unknown) => runGetWorkerReceiptTool(context, args),
   } satisfies ToolDefinition),
   manage_schedule: Object.freeze({
@@ -169,7 +157,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在更新定时任务",
     description: "创建、暂停、恢复、删除或列出 Topic 轻量定时任务。",
     parameters: SECRETARY_TOOL_SCHEMAS.manageSchedule,
-    prepareArguments: (args: unknown) => manageScheduleArgs.parse(args),
+    prepareArguments: SECRETARY_TOOL_PARSERS.manageSchedule,
     execute: (context: AnyToolContext, args: unknown) => runManageScheduleTool(context, args),
   } satisfies ToolDefinition),
   list_topics: Object.freeze({
@@ -294,7 +282,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在扫描项目文件夹",
     description: "列出当前项目绑定文件夹下的目录与文件清单（自动屏蔽 .desk 元信息区）。",
     parameters: PROJECT_TOOL_SCHEMAS.listProjectFiles,
-    prepareArguments: (args: unknown) => listProjectFilesArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.listProjectFiles,
     execute: (context: AnyToolContext, args: unknown) => runListProjectFilesTool(context, args),
   } satisfies ToolDefinition),
   read_project_file: Object.freeze({
@@ -305,7 +293,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "读取当前项目文件夹内的文本/Markdown/CSV/JSON 文件内容，支持可选 offset（1-based 起始行）与 limit（行数上限）分页读取。",
     parameters: PROJECT_TOOL_SCHEMAS.readProjectFile,
-    prepareArguments: (args: unknown) => readProjectFileArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.readProjectFile,
     execute: (context: AnyToolContext, args: unknown) => runReadProjectFileTool(context, args),
   } satisfies ToolDefinition),
   write_project_file: Object.freeze({
@@ -316,7 +304,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在写入项目文件",
     description: "写入或更新当前项目文件夹内的文件（如 Markdown、CSV、脚本、一次性 HTML 图表）。",
     parameters: PROJECT_TOOL_SCHEMAS.writeProjectFile,
-    prepareArguments: (args: unknown) => writeProjectFileArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.writeProjectFile,
     execute: (context: AnyToolContext, args: unknown) => runWriteProjectFileTool(context, args),
   } satisfies ToolDefinition),
   edit_project_file: Object.freeze({
@@ -328,7 +316,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "对项目文件执行精确局部文本替换（oldText 默认需唯一匹配，或传 replaceAll: true）；修改已有文件时优先使用而非整文件覆盖。",
     parameters: PROJECT_TOOL_SCHEMAS.editProjectFile,
-    prepareArguments: (args: unknown) => editProjectFileArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.editProjectFile,
     execute: (context: AnyToolContext, args: unknown) => runEditProjectFileTool(context, args),
   } satisfies ToolDefinition),
   grep_project_files: Object.freeze({
@@ -340,7 +328,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "在项目文件夹内按文本或正则检索匹配行（自动跳过 .desk、.git、node_modules 与二进制文件）。",
     parameters: PROJECT_TOOL_SCHEMAS.grepProjectFiles,
-    prepareArguments: (args: unknown) => grepProjectFilesArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.grepProjectFiles,
     execute: (context: AnyToolContext, args: unknown) => runGrepProjectFilesTool(context, args),
   } satisfies ToolDefinition),
   find_project_files: Object.freeze({
@@ -352,7 +340,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "按路径子串或 glob 模式在项目文件夹内查找文件路径（自动跳过 .desk、.git、node_modules）。",
     parameters: PROJECT_TOOL_SCHEMAS.findProjectFiles,
-    prepareArguments: (args: unknown) => findProjectFilesArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.findProjectFiles,
     execute: (context: AnyToolContext, args: unknown) => runFindProjectFilesTool(context, args),
   } satisfies ToolDefinition),
   run_project_script: Object.freeze({
@@ -363,7 +351,7 @@ const TOOL_REGISTRY = Object.freeze({
     progressPhrase: "正在执行工作区命令",
     description: "在当前项目文件夹内运行数据处理脚本（禁止访问 .desk 或越出项目目录）。",
     parameters: PROJECT_TOOL_SCHEMAS.runProjectScript,
-    prepareArguments: (args: unknown) => runProjectScriptArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.runProjectScript,
     execute: (context: AnyToolContext, args: unknown) => runProjectScriptTool(context, args),
   } satisfies ToolDefinition),
   update_task_progress: Object.freeze({
@@ -375,7 +363,7 @@ const TOOL_REGISTRY = Object.freeze({
     description:
       "更新当前任务所在阶段（stage 必须严格匹配项目已配置的 stages 之一，严禁写入状态说明或长句）、内部 todo 进度及生命周期模式。",
     parameters: PROJECT_TOOL_SCHEMAS.updateTaskProgress,
-    prepareArguments: (args: unknown) => updateTaskProgressArgs.parse(args),
+    prepareArguments: PROJECT_TOOL_PARSERS.updateTaskProgress,
     execute: (context: AnyToolContext, args: unknown) => runUpdateTaskProgressTool(context, args),
   } satisfies ToolDefinition),
   escalate_to_secretary: Object.freeze({

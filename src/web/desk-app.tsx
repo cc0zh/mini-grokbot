@@ -24,7 +24,26 @@ import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
 import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
 import { WorkspaceSidebar } from "./desk/WorkspaceSidebar.js";
 import { useDeskStore } from "./hooks/useDeskStore.js";
-import { useDraftBuffer } from "./hooks/useDraftBuffer.js";
+
+function useDraftBuffer(activeThreadId: string) {
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draft = drafts[activeThreadId] ?? "";
+  const setDraft = useCallback(
+    (value: string) => {
+      setDrafts((prev) => ({ ...prev, [activeThreadId]: value }));
+    },
+    [activeThreadId],
+  );
+  const clearDraft = useCallback((threadId: string) => {
+    setDrafts((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+  }, []);
+  return { draft, setDraft, clearDraft };
+}
 
 export function CommandDeskApp({
   request,
@@ -79,27 +98,22 @@ export function CommandDeskApp({
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [createTopicOpen, schedulesOpen, editingTopicId]);
 
-  const topics = store.desk?.topics ?? [];
-  const activeTopics = topics.filter((t) => !t.archivedAt);
-  const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
-  const openAttentionItems = store.desk?.attentionItems ?? [];
-  const isSecretaryView = store.activeThreadId === "secretary";
-  const activeStandalone =
-    store.session?.session.sessionKind === "standalone" ? store.session.session : null;
-  const isDispatcherView = isSecretaryView || Boolean(activeStandalone);
-  const activeWorker =
-    store.session?.session.sessionKind === "worker" ? store.session.session : null;
-  const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
-  const currentProjectId =
-    activeWorker?.topicId ??
-    activeStandalone?.topicId ??
-    store.selectedTopicId ??
-    activeTopics[0]?.id ??
-    "";
-  const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
-  const activeHandoffSummary =
-    activeStandalone?.handoffSummary ??
-    (isSecretaryView ? (store.desk?.secretary.handoffSummary ?? null) : null);
+  const {
+    topics,
+    activeTopics,
+    editingTopic,
+    openAttentionItems,
+    isSecretaryView,
+    isDispatcherView,
+    activeWorker,
+    currentProjectId,
+    currentProject,
+    activeHandoffSummary,
+    headerTitle,
+    activeSessionLabel,
+    workerRunning,
+    activeRuleCount,
+  } = deriveDeskViewState(store, editingTopicId, viewMode);
 
   const handleSend = async () => {
     const threadId = store.activeThreadId;
@@ -166,127 +180,35 @@ export function CommandDeskApp({
             data-testid="desk-center"
             className="surface-pane flex min-w-[20rem] flex-1 flex-col overflow-hidden rounded-2xl"
           >
-            <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 sm:px-5">
-              <div className="flex min-w-0 items-center gap-2.5">
-                {!isSecretaryView ? (
-                  <button
-                    type="button"
-                    data-testid="back-to-secretary-btn"
-                    onClick={() => {
-                      setViewMode("chat");
-                      void store.selectThread("secretary");
-                    }}
-                    className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-                  >
-                    <ArrowLeft size={14} />
-                    <span>秘书</span>
-                  </button>
-                ) : null}
-
-                <h1 className="truncate text-body font-semibold tracking-[-0.015em] text-foreground">
-                  {viewMode === "stage-loop"
-                    ? `${currentProject?.title ?? "项目"} · 阶段闭环视图`
-                    : isSecretaryView
-                      ? "常驻秘书会话"
-                      : activeStandalone
-                        ? activeStandalone.name
-                        : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "任务"}`}
-                </h1>
-
-                {isDispatcherView && viewMode === "chat" ? (
-                  <button
-                    type="button"
-                    data-testid="session-handoff-btn"
-                    title="写入交接摘要并滚动开启清爽上下文"
-                    onClick={() => void store.handoffSession(store.activeThreadId, "手动滚动交接")}
-                    className="apple-press hidden items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground sm:inline-flex"
-                  >
-                    <RefreshCw size={10} />
-                    <span>滚动交接</span>
-                  </button>
-                ) : null}
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1.5">
-                <div className="flex items-center rounded-lg bg-secondary p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    data-testid="view-mode-chat"
-                    onClick={() => setViewMode("chat")}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                      viewMode === "chat"
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <MessageSquare size={11} />
-                    <span>对话</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="view-mode-stage-loop"
-                    onClick={() => setViewMode("stage-loop")}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                      viewMode === "stage-loop"
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <LayoutGrid size={11} />
-                    <span>阶段闭环</span>
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="toggle-memory-drawer-btn"
-                  onClick={() => {
-                    setMemoryDrawerOpen((prev) => {
-                      const next = !prev;
-                      if (next) setWorkspaceOpen(false);
-                      return next;
-                    });
-                  }}
-                  className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                    memoryDrawerOpen
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-secondary text-foreground hover:bg-secondary/80"
-                  }`}
-                >
-                  <BookMarked size={12} />
-                  <span>记忆</span>
-                  {store.memoryItems.filter((m) => m.kind === "rule" && m.status === "active")
-                    .length > 0 ? (
-                    <span className="tabular-nums rounded-full bg-background/25 px-1.5 text-[10px]">
-                      {
-                        store.memoryItems.filter((m) => m.kind === "rule" && m.status === "active")
-                          .length
-                      }
-                    </span>
-                  ) : null}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="toggle-workspace-panel-btn"
-                  onClick={() => {
-                    setWorkspaceOpen((prev) => {
-                      const next = !prev;
-                      if (next) setMemoryDrawerOpen(false);
-                      return next;
-                    });
-                  }}
-                  className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-                    workspaceOpen
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-secondary text-foreground hover:bg-secondary/80"
-                  }`}
-                >
-                  <FolderOpen size={12} />
-                  <span>项目文件</span>
-                </button>
-              </div>
-            </header>
+            <DeskHeader
+              isSecretaryView={isSecretaryView}
+              isDispatcherView={isDispatcherView}
+              viewMode={viewMode}
+              headerTitle={headerTitle}
+              memoryDrawerOpen={memoryDrawerOpen}
+              workspaceOpen={workspaceOpen}
+              activeRuleCount={activeRuleCount}
+              onBackToSecretary={() => {
+                setViewMode("chat");
+                void store.selectThread("secretary");
+              }}
+              onHandoff={() => void store.handoffSession(store.activeThreadId, "手动滚动交接")}
+              onChangeViewMode={setViewMode}
+              onToggleMemoryDrawer={() => {
+                setMemoryDrawerOpen((prev) => {
+                  const next = !prev;
+                  if (next) setWorkspaceOpen(false);
+                  return next;
+                });
+              }}
+              onToggleWorkspace={() => {
+                setWorkspaceOpen((prev) => {
+                  const next = !prev;
+                  if (next) setMemoryDrawerOpen(false);
+                  return next;
+                });
+              }}
+            />
 
             {viewMode === "stage-loop" ? (
               <StageLoopView
@@ -401,17 +323,11 @@ export function CommandDeskApp({
                   draft={draft}
                   onChangeDraft={setDraft}
                   sending={store.sending}
-                  workerRunning={Boolean(
-                    activeWorker &&
-                      (activeWorker.workerState === "running" ||
-                        store.liveStreams[activeWorker.id]?.isStreaming),
-                  )}
+                  workerRunning={workerRunning}
                   openAttentionCount={openAttentionItems.length}
                   contextTelemetry={store.session?.contextTelemetry ?? null}
                   runtime={store.desk?.runtime ?? null}
-                  activeSessionLabel={
-                    isSecretaryView ? "秘书" : activeStandalone ? "独立调度" : "执行助手"
-                  }
+                  activeSessionLabel={activeSessionLabel}
                   hasCommittedMessages={(store.session?.messages.length ?? 0) > 0}
                   onSelectThread={(threadId) => {
                     setViewMode("chat");
@@ -516,5 +432,217 @@ export function CommandDeskApp({
         />
       </div>
     </MotionConfig>
+  );
+}
+
+function computeHeaderAndSessionMeta(input: {
+  viewMode: "chat" | "stage-loop";
+  isSecretaryView: boolean;
+  activeStandalone: { name: string } | null;
+  activeWorker: { id: string; name: string; workerState: string } | null;
+  activeWorkerTopic: { title: string } | undefined;
+  currentProject: { title: string } | null;
+  liveStreams: Record<string, { isStreaming?: boolean }>;
+}) {
+  const {
+    viewMode,
+    isSecretaryView,
+    activeStandalone,
+    activeWorker,
+    activeWorkerTopic,
+    currentProject,
+    liveStreams,
+  } = input;
+  const headerTitle =
+    viewMode === "stage-loop"
+      ? `${currentProject?.title ?? "项目"} · 阶段闭环视图`
+      : isSecretaryView
+        ? "常驻秘书会话"
+        : activeStandalone
+          ? activeStandalone.name
+          : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "任务"}`;
+  const activeSessionLabel = isSecretaryView ? "秘书" : activeStandalone ? "独立调度" : "执行助手";
+  const workerRunning = Boolean(
+    activeWorker &&
+      (activeWorker.workerState === "running" || liveStreams[activeWorker.id]?.isStreaming),
+  );
+  return { headerTitle, activeSessionLabel, workerRunning };
+}
+
+function deriveDeskViewState(
+  store: ReturnType<typeof useDeskStore>,
+  editingTopicId: string | null,
+  viewMode: "chat" | "stage-loop",
+) {
+  const topics = store.desk?.topics ?? [];
+  const activeTopics = topics.filter((t) => !t.archivedAt);
+  const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
+  const openAttentionItems = store.desk?.attentionItems ?? [];
+  const isSecretaryView = store.activeThreadId === "secretary";
+  const activeStandalone =
+    store.session?.session.sessionKind === "standalone" ? store.session.session : null;
+  const isDispatcherView = isSecretaryView || Boolean(activeStandalone);
+  const activeWorker =
+    store.session?.session.sessionKind === "worker" ? store.session.session : null;
+  const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
+  const currentProjectId =
+    activeWorker?.topicId ??
+    activeStandalone?.topicId ??
+    store.selectedTopicId ??
+    activeTopics[0]?.id ??
+    "";
+  const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
+  const activeHandoffSummary =
+    activeStandalone?.handoffSummary ??
+    (isSecretaryView ? (store.desk?.secretary.handoffSummary ?? null) : null);
+  const { headerTitle, activeSessionLabel, workerRunning } = computeHeaderAndSessionMeta({
+    viewMode,
+    isSecretaryView,
+    activeStandalone,
+    activeWorker,
+    activeWorkerTopic,
+    currentProject,
+    liveStreams: store.liveStreams,
+  });
+  const activeRuleCount = store.memoryItems.filter(
+    (m) => m.kind === "rule" && m.status === "active",
+  ).length;
+  return {
+    topics,
+    activeTopics,
+    editingTopic,
+    openAttentionItems,
+    isSecretaryView,
+    isDispatcherView,
+    activeWorker,
+    currentProjectId,
+    currentProject,
+    activeHandoffSummary,
+    headerTitle,
+    activeSessionLabel,
+    workerRunning,
+    activeRuleCount,
+  };
+}
+
+function DeskHeader({
+  isSecretaryView,
+  isDispatcherView,
+  viewMode,
+  headerTitle,
+  memoryDrawerOpen,
+  workspaceOpen,
+  activeRuleCount,
+  onBackToSecretary,
+  onHandoff,
+  onChangeViewMode,
+  onToggleMemoryDrawer,
+  onToggleWorkspace,
+}: {
+  isSecretaryView: boolean;
+  isDispatcherView: boolean;
+  viewMode: "chat" | "stage-loop";
+  headerTitle: string;
+  memoryDrawerOpen: boolean;
+  workspaceOpen: boolean;
+  activeRuleCount: number;
+  onBackToSecretary: () => void;
+  onHandoff: () => void;
+  onChangeViewMode: (mode: "chat" | "stage-loop") => void;
+  onToggleMemoryDrawer: () => void;
+  onToggleWorkspace: () => void;
+}) {
+  return (
+    <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 sm:px-5">
+      <div className="flex min-w-0 items-center gap-2.5">
+        {!isSecretaryView ? (
+          <button
+            type="button"
+            data-testid="back-to-secretary-btn"
+            onClick={onBackToSecretary}
+            className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
+          >
+            <ArrowLeft size={14} />
+            <span>秘书</span>
+          </button>
+        ) : null}
+        <h1 className="truncate text-body font-semibold tracking-[-0.015em] text-foreground">
+          {headerTitle}
+        </h1>
+        {isDispatcherView && viewMode === "chat" ? (
+          <button
+            type="button"
+            data-testid="session-handoff-btn"
+            title="写入交接摘要并滚动开启清爽上下文"
+            onClick={onHandoff}
+            className="apple-press hidden items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground sm:inline-flex"
+          >
+            <RefreshCw size={10} />
+            <span>滚动交接</span>
+          </button>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex items-center rounded-lg bg-secondary p-0.5 text-[11px]">
+          <button
+            type="button"
+            data-testid="view-mode-chat"
+            onClick={() => onChangeViewMode("chat")}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+              viewMode === "chat"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <MessageSquare size={11} />
+            <span>对话</span>
+          </button>
+          <button
+            type="button"
+            data-testid="view-mode-stage-loop"
+            onClick={() => onChangeViewMode("stage-loop")}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+              viewMode === "stage-loop"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <LayoutGrid size={11} />
+            <span>阶段闭环</span>
+          </button>
+        </div>
+        <button
+          type="button"
+          data-testid="toggle-memory-drawer-btn"
+          onClick={onToggleMemoryDrawer}
+          className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+            memoryDrawerOpen
+              ? "bg-primary text-primary-foreground"
+              : "bg-secondary text-foreground hover:bg-secondary/80"
+          }`}
+        >
+          <BookMarked size={12} />
+          <span>记忆</span>
+          {activeRuleCount > 0 ? (
+            <span className="tabular-nums rounded-full bg-background/25 px-1.5 text-[10px]">
+              {activeRuleCount}
+            </span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          data-testid="toggle-workspace-panel-btn"
+          onClick={onToggleWorkspace}
+          className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+            workspaceOpen
+              ? "bg-primary text-primary-foreground"
+              : "bg-secondary text-foreground hover:bg-secondary/80"
+          }`}
+        >
+          <FolderOpen size={12} />
+          <span>项目文件</span>
+        </button>
+      </div>
+    </header>
   );
 }

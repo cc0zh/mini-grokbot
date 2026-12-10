@@ -11,14 +11,14 @@ import {
   DESK_STEER_CLOSE_TAG,
   DESK_STEER_OPEN_TAG,
   type DeskBlockedToolAttempt,
+  type DeskToolActivityEvent,
+  escapePromptData,
   type SessionActivityEvent,
   type SessionActivityType,
   type SessionProgressCause,
 } from "../contracts/index.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
-import type { DeskToolActivityEvent } from "../orchestration/desk-types.js";
 import { formatToolDetail } from "./desk-formatters.js";
-import { escapePromptData } from "./prompt-data.js";
 import { toolProgressPhrase, toolRisk } from "./tools.js";
 
 export type { SessionActivityEvent, SessionActivityType, SessionProgressCause };
@@ -92,6 +92,56 @@ function mapMessageUpdateActivity(
     default:
       return null;
   }
+}
+
+function resolveSessionLoopResult(params: {
+  signal: AbortSignal;
+  livenessAborted: boolean;
+  promptErrorMessage: string | null;
+  agentErrorMessage: string | undefined;
+  budgetExceededReason: string | null;
+  finalAssistant: AssistantMessage | null;
+  finalTurnText: string;
+  lastAnyTurnText: string;
+  blockedToolAttempts: DeskBlockedToolAttempt[];
+  toolCallCount: number;
+  llmTurnCount: number;
+}): RunSessionLoopResult {
+  const stopReason = params.finalAssistant?.stopReason ?? null;
+  const rawError =
+    params.finalAssistant?.errorMessage ??
+    params.agentErrorMessage ??
+    params.promptErrorMessage ??
+    null;
+  const base = {
+    finalTurnText: params.finalTurnText,
+    lastAnyTurnText: params.lastAnyTurnText,
+    stopReason,
+    blockedToolAttempts: params.blockedToolAttempts,
+    toolCallCount: params.toolCallCount,
+    llmTurnCount: params.llmTurnCount,
+  };
+  if (params.signal.aborted || params.livenessAborted || stopReason === "aborted") {
+    const fallback = params.livenessAborted
+      ? "liveness_aborted"
+      : getAbortReasonText(params.signal);
+    return { ...base, status: "aborted", errorMessage: rawError ?? fallback };
+  }
+  const hasError = Boolean(rawError) || stopReason === "error";
+  if (hasError) {
+    return { ...base, status: "error", errorMessage: rawError ?? "upstream_model_error" };
+  }
+  if (stopReason === "length" || params.budgetExceededReason !== null) {
+    return {
+      ...base,
+      status: "truncated",
+      errorMessage: params.budgetExceededReason ?? "model_output_truncated",
+    };
+  }
+  const completed = stopReason === "stop" || stopReason === "toolUse" || stopReason === "deferred";
+  return completed
+    ? { ...base, status: "completed", errorMessage: null }
+    : { ...base, status: "error", errorMessage: "empty_model_response" };
 }
 
 export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoopResult> {
@@ -182,6 +232,62 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     return true;
   });
 
+  const onToolStart = (event: { toolName: string; toolCallId: string; args: unknown }) => {
+    if (!boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
+      const decision = input.gate.evaluate(event.toolName, toolRisk(event.toolName), event.args);
+      if (!decision.allowed) {
+        blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
+        recordedBlockedCallIds.add(event.toolCallId);
+      }
+    }
+    input.onActivity?.({
+      kind: "tool_execution_start",
+      cause: "tool",
+      toolName: event.toolName,
+      at: Date.now(),
+    });
+    const detail = formatToolDetail(event.toolName, event.args);
+    toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
+    input.onToolActivity?.({
+      phase: "started",
+      toolName: event.toolName,
+      phrase: toolProgressPhrase(event.toolName),
+      detail,
+    });
+  };
+
+  const onToolEnd = (event: {
+    toolName: string;
+    toolCallId: string;
+    isError: boolean;
+    result: unknown;
+  }) => {
+    if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
+      const denialCode = extractToolGateDenialCode(event.result);
+      if (denialCode) {
+        blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
+        recordedBlockedCallIds.add(event.toolCallId);
+      }
+    }
+    input.onActivity?.({
+      kind: "tool_execution_end",
+      cause: "model",
+      toolName: event.toolName,
+      at: Date.now(),
+    });
+    const meta = toolCallsMeta.get(event.toolCallId);
+    toolCallsMeta.delete(event.toolCallId);
+    input.onToolActivity?.({
+      phase: "finished",
+      toolName: event.toolName,
+      phrase: toolProgressPhrase(event.toolName),
+      detail: meta?.detail ?? null,
+      isError: Boolean(event.isError),
+      durationMs:
+        meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
+    });
+  };
+
   const unsubscribe = agent.subscribe((event) => {
     if (event.type === "turn_start") {
       llmTurnCount += 1;
@@ -202,27 +308,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       input.onActivity?.({ kind: "turn_end", cause: "model", at: Date.now() });
     } else if (event.type === "tool_execution_start") {
       toolCallCount += 1;
-      if (!boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
-        const decision = input.gate.evaluate(event.toolName, toolRisk(event.toolName), event.args);
-        if (!decision.allowed) {
-          blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
-          recordedBlockedCallIds.add(event.toolCallId);
-        }
-      }
-      input.onActivity?.({
-        kind: "tool_execution_start",
-        cause: "tool",
-        toolName: event.toolName,
-        at: Date.now(),
-      });
-      const detail = formatToolDetail(event.toolName, event.args);
-      toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
-      input.onToolActivity?.({
-        phase: "started",
-        toolName: event.toolName,
-        phrase: toolProgressPhrase(event.toolName),
-        detail,
-      });
+      onToolStart(event);
     } else if (event.type === "tool_execution_update") {
       input.onActivity?.({
         kind: "tool_execution_update",
@@ -231,30 +317,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
         at: Date.now(),
       });
     } else if (event.type === "tool_execution_end") {
-      if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
-        const denialCode = extractToolGateDenialCode(event.result);
-        if (denialCode) {
-          blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
-          recordedBlockedCallIds.add(event.toolCallId);
-        }
-      }
-      input.onActivity?.({
-        kind: "tool_execution_end",
-        cause: "model",
-        toolName: event.toolName,
-        at: Date.now(),
-      });
-      const meta = toolCallsMeta.get(event.toolCallId);
-      toolCallsMeta.delete(event.toolCallId);
-      input.onToolActivity?.({
-        phase: "finished",
-        toolName: event.toolName,
-        phrase: toolProgressPhrase(event.toolName),
-        detail: meta?.detail ?? null,
-        isError: Boolean(event.isError),
-        durationMs:
-          meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
-      });
+      onToolEnd(event);
     } else if (event.type === "message_update") {
       const activity = mapMessageUpdateActivity(event.assistantMessageEvent.type);
       if (activity) {
@@ -290,77 +353,17 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     [...agent.state.messages]
       .reverse()
       .find((msg): msg is AssistantMessage => msg.role === "assistant") ?? null;
-  const finalAssistant = lastAssistantMessage ?? stateLastAssistant;
-  const stopReason = finalAssistant?.stopReason ?? null;
-  const rawError =
-    finalAssistant?.errorMessage ?? agent.state.errorMessage ?? promptErrorMessage ?? null;
-
-  if (input.signal.aborted || livenessAborted || stopReason === "aborted") {
-    return {
-      status: "aborted",
-      finalTurnText,
-      lastAnyTurnText,
-      stopReason,
-      errorMessage:
-        rawError ?? (livenessAborted ? "liveness_aborted" : getAbortReasonText(input.signal)),
-      blockedToolAttempts,
-      toolCallCount,
-      llmTurnCount,
-    };
-  }
-
-  if (
-    promptErrorMessage ||
-    stopReason === "error" ||
-    agent.state.errorMessage ||
-    finalAssistant?.errorMessage
-  ) {
-    return {
-      status: "error",
-      finalTurnText,
-      lastAnyTurnText,
-      stopReason,
-      errorMessage: rawError ?? "upstream_model_error",
-      blockedToolAttempts,
-      toolCallCount,
-      llmTurnCount,
-    };
-  }
-
-  if (stopReason === "length" || budgetExceededReason !== null) {
-    return {
-      status: "truncated",
-      finalTurnText,
-      lastAnyTurnText,
-      stopReason,
-      errorMessage: rawError ?? budgetExceededReason ?? "model_output_truncated",
-      blockedToolAttempts,
-      toolCallCount,
-      llmTurnCount,
-    };
-  }
-
-  if (stopReason === "stop" || stopReason === "toolUse" || stopReason === "deferred") {
-    return {
-      status: "completed",
-      finalTurnText,
-      lastAnyTurnText,
-      stopReason,
-      errorMessage: null,
-      blockedToolAttempts,
-      toolCallCount,
-      llmTurnCount,
-    };
-  }
-
-  return {
-    status: "error",
+  return resolveSessionLoopResult({
+    signal: input.signal,
+    livenessAborted,
+    promptErrorMessage,
+    agentErrorMessage: agent.state.errorMessage,
+    budgetExceededReason,
+    finalAssistant: lastAssistantMessage ?? stateLastAssistant,
     finalTurnText,
     lastAnyTurnText,
-    stopReason,
-    errorMessage: rawError ?? "empty_model_response",
     blockedToolAttempts,
     toolCallCount,
     llmTurnCount,
-  };
+  });
 }

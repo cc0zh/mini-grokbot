@@ -13,6 +13,8 @@ import {
   createOwnerMemoryItem,
   deleteOwnerMemoryItem,
   getMemoryItemById,
+  listActiveExperienceIndexForPrompt,
+  listActiveRulesForPrompt,
   listMemoryItems,
   readMemoryItemForActor,
   searchMemoryItems,
@@ -215,4 +217,34 @@ export function openMemoryMirrorOp(
   });
   if (!resolved.ok) return { status: 404, code: resolved.code };
   return { status: 200, absPath: resolved.absPath };
+}
+
+export function recallMemoryForPrompt(
+  ctx: Pick<DeskRuntimeContext, "db" | "store">,
+  topicId?: string | null,
+) {
+  const scopedTopicId = topicId ?? null;
+  const rules = listActiveRulesForPrompt(ctx.db, scopedTopicId);
+  if (scopedTopicId) {
+    return {
+      hardRules: { global: rules.globalRules, topic: rules.topicRules },
+      memoryIndex: listActiveExperienceIndexForPrompt(ctx.db, scopedTopicId, 12),
+    };
+  }
+  const activeTopicIds = new Set(
+    ctx.store
+      .listTopics()
+      .filter((topic) => !topic.archivedAt)
+      .map((topic) => topic.id),
+  );
+  const topicRules = listMemoryItems(ctx.db, {
+    scope: "topic",
+    kind: "rule",
+    status: "active",
+    limit: 20,
+  }).filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
+  return {
+    hardRules: { global: rules.globalRules, topic: topicRules },
+    memoryIndex: [],
+  };
 }

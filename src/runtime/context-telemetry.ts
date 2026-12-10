@@ -1,22 +1,22 @@
 import {
   type CapabilityPackId,
+  type CollectedSessionContextData,
   type ContextPeerSession,
   type ContextSegment,
   type ContextSegmentDetail,
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
+  escapePromptData,
+  estimateTextTokens,
   type MemoryItem,
+  type RawDispatcherContextData,
+  type RawSessionContextData,
+  type RawWorkerContextData,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   type ToolId,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import type {
-  CollectedSessionContextData,
-  RawDispatcherContextData,
-  RawSessionContextData,
-  RawWorkerContextData,
-} from "../orchestration/context-snapshot.js";
 import { SECRETARY_SYSTEM_PROMPT, trimThreadHistory } from "./desk-context.js";
 import {
   buildSituationXml,
@@ -28,8 +28,6 @@ import {
   isDeskUpdateMessage,
 } from "./desk-prompt-parts.js";
 import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
-import { escapePromptData } from "./prompt-data.js";
-import { estimateTextTokens } from "./token-estimate.js";
 import { getToolSchemaMeta } from "./tools.js";
 
 const OUTPUT_RESERVE_TOKENS = 4_096;

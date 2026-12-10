@@ -33,12 +33,12 @@ import {
 } from "../state/checkpoints.js";
 import { revertAgentMemoryItem } from "../state/memory.js";
 import { bumpThreadEpoch } from "../state/runtime-state.js";
+import { buildStageLoopView } from "../state/stage-loop-view.js";
 import {
   clearThreadHandoffBoundary,
   createStandaloneSessionRow,
 } from "../state/standalone-sessions.js";
 import {
-  buildStageLoopView,
   getTaskMeta,
   isMessageExcludedByRewind,
   updateTaskMeta,
@@ -209,6 +209,257 @@ export function explainFileOp(
   return { status: 400, code: "invalid_path" };
 }
 
+function applyFilesOnlyWorkerNotice(
+  ctx: DeskRuntimeContext,
+  topicStages: readonly string[],
+  threadId: string,
+  filesOnlyNotice: string,
+): void {
+  if (getTaskMeta(ctx.db, threadId)) {
+    updateTaskMeta(ctx.db, topicStages, threadId, { note: filesOnlyNotice });
+  }
+  const targetWorker = ctx.store.getWorkerSession(threadId);
+  if (targetWorker?.lastReceipt) {
+    const prevSummary = targetWorker.lastReceipt.summary;
+    const nextSummary = prevSummary.includes(filesOnlyNotice)
+      ? prevSummary
+      : [...`${prevSummary}（${filesOnlyNotice}）`].slice(0, 280).join("");
+    ctx.store.saveWorkerReceipt(
+      threadId,
+      { ...targetWorker.lastReceipt, summary: nextSummary },
+      targetWorker.workerState,
+    );
+  }
+}
+
+function formatRewindBounceNote(
+  note: string | undefined,
+  excludedCount: number,
+  revertedMemCount: number,
+): string {
+  const parts = [
+    excludedCount > 0 ? `屏蔽 ${excludedCount} 条后续对话` : "",
+    revertedMemCount > 0 ? `撤回 ${revertedMemCount} 条 AI 笔记` : "",
+  ].filter(Boolean);
+  const suffix = parts.length > 0 ? `（${parts.join("，")}）` : "";
+  return note?.trim() ? `Checkpoint 回退：${note.trim()}${suffix}` : `Checkpoint 回退重做${suffix}`;
+}
+
+function applySingleWorkerRewindCut(input: {
+  ctx: DeskRuntimeContext;
+  cp: Checkpoint;
+  topicStages: readonly string[];
+  cut: {
+    threadId: string;
+    anchorMessageId: string | null;
+    keptMessageIds: string[];
+    excludedMessageIds: string[];
+  };
+  rewindPlan: ReturnType<typeof RewindPolicy.resolvePlan>;
+  note: string | undefined;
+  filesOnlyNotice: string;
+  fullRewindSummary: string;
+  revertedMemoryCount: number;
+}): {
+  affected: boolean;
+  isTargetWorker: boolean;
+  workerName: string | null;
+  excludedCount: number;
+  dismissedReviews: number;
+} {
+  const { ctx, cp, topicStages, cut, rewindPlan, note, filesOnlyNotice, fullRewindSummary } = input;
+  bumpThreadEpoch(ctx.db, cut.threadId);
+  const isTargetWorker = cut.threadId === cp.taskId;
+  const hasCutMessages = cut.excludedMessageIds.length > 0;
+  if (!isTargetWorker && !hasCutMessages) {
+    return {
+      affected: false,
+      isTargetWorker,
+      workerName: null,
+      excludedCount: 0,
+      dismissedReviews: 0,
+    };
+  }
+  const targetWorker = ctx.store.getWorkerSession(cut.threadId);
+  const workerName = targetWorker?.name ?? null;
+  if (!rewindPlan.cutContext) {
+    if (isTargetWorker) applyFilesOnlyWorkerNotice(ctx, topicStages, cut.threadId, filesOnlyNotice);
+    return { affected: true, isTargetWorker, workerName, excludedCount: 0, dismissedReviews: 0 };
+  }
+  const addRewoundGroup = hasCutMessages
+    ? {
+        checkpointId: cp.id,
+        anchorMessageId: cut.anchorMessageId,
+        excludedMessageIds: cut.excludedMessageIds,
+      }
+    : undefined;
+  const restoreMessageIds = cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
+  const excludedCount = addRewoundGroup ? addRewoundGroup.excludedMessageIds.length : 0;
+  if (rewindPlan.clearHandoffPastCut) clearThreadHandoffBoundary(ctx.db, cut.threadId);
+  if (rewindPlan.bounceTaskMeta && getTaskMeta(ctx.db, cut.threadId)) {
+    const noteText = formatRewindBounceNote(
+      note,
+      excludedCount,
+      isTargetWorker ? input.revertedMemoryCount : 0,
+    );
+    updateTaskMeta(ctx.db, topicStages, cut.threadId, {
+      bounce: true,
+      note: noteText,
+      ...(addRewoundGroup ? { addRewoundGroup } : {}),
+      ...(restoreMessageIds ? { restoreMessageIds } : {}),
+    });
+  }
+  const dismissedReviews = rewindPlan.dismissReview
+    ? ctx.store.resolveOpenAttentionForWorker(cut.threadId, "READY_FOR_REVIEW", "dismissed")
+    : 0;
+  if (rewindPlan.resetWorkerState && targetWorker) {
+    ctx.store.saveWorkerReceipt(
+      cut.threadId,
+      { status: "interrupted", summary: fullRewindSummary },
+      "idle",
+    );
+  }
+  return { affected: true, isTargetWorker, workerName, excludedCount, dismissedReviews };
+}
+
+function dryRunRewindPreview(
+  ctx: DeskRuntimeContext,
+  checkpointId: string,
+):
+  | { status: 200; data: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse> }
+  | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  const previewRes = ctx.store.transaction(() => {
+    const cp = getCheckpointById(ctx.db, checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    return previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId);
+  }, "BEGIN");
+  return previewRes.ok
+    ? { status: 200, data: previewRes.preview }
+    : { status: 404, code: previewRes.code };
+}
+
+function readPreRewindTarget(ctx: DeskRuntimeContext, checkpointId: string) {
+  return ctx.store.transaction(() => {
+    const cp = getCheckpointById(ctx.db, checkpointId);
+    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
+    const topic = ctx.store.getTopic(cp.topicId);
+    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+    const taskMetaBefore = cp.taskId ? getTaskMeta(ctx.db, cp.taskId) : null;
+    const backupTranscriptMessages = cp.taskId
+      ? ctx.store
+          .listMessages(cp.taskId)
+          .filter((m) => !isMessageExcludedByRewind(m.id, taskMetaBefore?.rewoundMessageGroups))
+          .map((m) => ({ id: m.id }))
+      : undefined;
+    return {
+      ok: true as const,
+      cp,
+      topic,
+      workspacePath: topic.workspacePath,
+      backupTranscriptMessages,
+    };
+  }, "BEGIN");
+}
+
+function sanitizeRewindSnippet(raw: string, maxLen: number): string {
+  return raw
+    .replace(/<[a-zA-Z!/][^>]*>/g, "")
+    .replace(/```/g, "")
+    .replace(/\0/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function buildRewindNoticeTexts(
+  cp: { id: string; stage: string | null; intentSummary: string },
+  note?: string,
+): { fullRewindSummary: string; filesOnlyNotice: string } {
+  const cpLabel = sanitizeRewindSnippet(
+    [cp.stage ? `${cp.stage} · ` : "", cp.intentSummary].join(""),
+    140,
+  );
+  const cleanNote = note ? sanitizeRewindSnippet(note, 60) : "";
+  const receiptNote = cleanNote ? `（${cleanNote}）` : "";
+  const label = cpLabel || cp.id.slice(0, 8);
+  return {
+    fullRewindSummary: [
+      ...`已回退至检查点「${label}」，该点之后的修改与待验收内容已撤销${receiptNote}。`,
+    ]
+      .slice(0, 280)
+      .join(""),
+    filesOnlyNotice: `工作区文件已回退至检查点「${label}」${receiptNote}`,
+  };
+}
+
+function emitPostRewindNotifications(
+  ctx: DeskRuntimeContext,
+  res: {
+    rewoundTo: Checkpoint;
+    topicTitle: string;
+    workerName: string | null;
+    restoredFiles: string[];
+    excludedMessageCount: number;
+    revertedMemoryIds: string[];
+    unrevertedMemoryCount: number;
+    dismissedReviews: number;
+    affectedWorkerIds: string[];
+  },
+): void {
+  const cpStageLabel = res.rewoundTo.stage
+    ? `${res.rewoundTo.stage} · ${res.rewoundTo.intentSummary}`
+    : res.rewoundTo.intentSummary;
+  const syncParts = [
+    `项目「${res.topicTitle}」已回退至检查点「${cpStageLabel}」，该检查点之后的编辑与输出已撤销。`,
+  ];
+  if (res.restoredFiles.length > 0) {
+    const shownFiles = res.restoredFiles.slice(0, 6).join(", ");
+    const fileSuffix = res.restoredFiles.length > 6 ? ` 等 ${res.restoredFiles.length} 个文件` : "";
+    syncParts.push(`已恢复文件：${shownFiles}${fileSuffix}。`);
+  }
+  if (res.excludedMessageCount > 0) {
+    syncParts.push(`已屏蔽后续 ${res.excludedMessageCount} 条对话。`);
+  }
+  if (res.revertedMemoryIds.length > 0) {
+    syncParts.push(`已撤回 ${res.revertedMemoryIds.length} 条 AI 笔记。`);
+  } else if (res.unrevertedMemoryCount > 0) {
+    syncParts.push(
+      `另有 ${res.unrevertedMemoryCount} 条回退点之后自动沉淀的记忆保留未撤回，请勿沿用已撤销文件结论。`,
+    );
+  }
+  syncParts.push("后续汇总或调度请以当前工作区与最新状态为准，勿沿用回退前已撤销的内容。");
+  ctx.enqueueDeskUpdate(`rewind:${res.rewoundTo.topicId}:${res.rewoundTo.taskId ?? "topic"}`, {
+    kind: "dispatch_canceled",
+    wakeSecretary: false,
+    topicId: res.rewoundTo.topicId,
+    topicTitle: res.topicTitle,
+    workerSessionId: res.rewoundTo.taskId,
+    workerName: res.workerName,
+    checkpointId: res.rewoundTo.id,
+    summary: syncParts.join(""),
+    blocker: null,
+    timestamp: new Date().toISOString(),
+  });
+  const scopeMeta = {
+    topicId: res.rewoundTo.topicId,
+    ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
+  };
+  if (res.revertedMemoryIds.length > 0) {
+    syncMirrorsForScope(ctx, "topic", res.rewoundTo.topicId);
+    ctx.emitUpdate("memory_updated", scopeMeta);
+  }
+  if (res.dismissedReviews > 0) ctx.emitUpdate("attention_updated", scopeMeta);
+  for (const workerId of res.affectedWorkerIds) {
+    ctx.emitUpdate("worker_updated", {
+      topicId: res.rewoundTo.topicId,
+      threadId: workerId,
+      workerSessionId: workerId,
+    });
+  }
+  ctx.emitUpdate("checkpoint_updated", scopeMeta);
+}
+
 export function rewindCheckpointOp(
   ctx: DeskRuntimeContext,
   checkpointId: string,
@@ -239,39 +490,11 @@ export function rewindCheckpointOp(
   const mode: RewindCheckpointMode = options?.mode ?? "files_only";
 
   if (options?.dryRun === true) {
-    const previewRes = ctx.store.transaction(() => {
-      const cp = getCheckpointById(ctx.db, checkpointId);
-      if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
-      const topic = ctx.store.getTopic(cp.topicId);
-      if (!topic?.workspacePath)
-        return { ok: false as const, code: "workspace_not_bound" as const };
-      return previewCheckpointRewind(ctx.db, topic.workspacePath, checkpointId);
-    }, "BEGIN");
-    if (!previewRes.ok) return { status: 404, code: previewRes.code };
-    return { status: 200, data: previewRes.preview };
+    return dryRunRewindPreview(ctx, checkpointId);
   }
 
   // Phase 1 (outside tx): validate checkpoint, stage files to .desk/.rewind_stage_*, prepare backup assets
-  const preRead = ctx.store.transaction(() => {
-    const cp = getCheckpointById(ctx.db, checkpointId);
-    if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
-    const topic = ctx.store.getTopic(cp.topicId);
-    if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
-    const taskMetaBefore = cp.taskId ? getTaskMeta(ctx.db, cp.taskId) : null;
-    const backupTranscriptMessages = cp.taskId
-      ? ctx.store
-          .listMessages(cp.taskId)
-          .filter((m) => !isMessageExcludedByRewind(m.id, taskMetaBefore?.rewoundMessageGroups))
-          .map((m) => ({ id: m.id }))
-      : undefined;
-    return {
-      ok: true as const,
-      cp,
-      topic,
-      workspacePath: topic.workspacePath,
-      backupTranscriptMessages,
-    };
-  }, "BEGIN");
+  const preRead = readPreRewindTarget(ctx, checkpointId);
   if (!preRead.ok) return { status: 404, code: preRead.code };
 
   const currentManifest = scanWorkspaceManifest(preRead.workspacePath);
@@ -347,107 +570,25 @@ export function rewindCheckpointOp(
     let dismissedReviews = 0;
     let workerName: string | null = null;
     const affectedWorkerIds: string[] = [];
-    const cpLabel = [cp.stage ? `${cp.stage} · ` : "", cp.intentSummary]
-      .join("")
-      .replace(/<[a-zA-Z!/][^>]*>/g, "")
-      .replace(/```/g, "")
-      .replace(/\0/g, "")
-      .trim()
-      .slice(0, 140);
-    const receiptNote = note?.trim()
-      ? `（${note
-          .trim()
-          .replace(/<[a-zA-Z!/][^>]*>/g, "")
-          .replace(/```/g, "")
-          .replace(/\0/g, "")
-          .slice(0, 60)}）`
-      : "";
-    const fullRewindSummary = [
-      ...`已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」，该点之后的修改与待验收内容已撤销${receiptNote}。`,
-    ]
-      .slice(0, 280)
-      .join("");
-    const filesOnlyNotice = `工作区文件已回退至检查点「${cpLabel || cp.id.slice(0, 8)}」${receiptNote}`;
+    const { fullRewindSummary, filesOnlyNotice } = buildRewindNoticeTexts(cp, note);
 
     for (const cut of cuts) {
-      bumpThreadEpoch(ctx.db, cut.threadId);
-      const isTargetWorker = cut.threadId === cp.taskId;
-      const hasCutMessages = cut.excludedMessageIds.length > 0;
-      if (!isTargetWorker && !hasCutMessages) continue;
+      const res = applySingleWorkerRewindCut({
+        ctx,
+        cp,
+        topicStages: topic.stages,
+        cut,
+        rewindPlan,
+        note,
+        filesOnlyNotice,
+        fullRewindSummary,
+        revertedMemoryCount: revertedMemoryIds.length,
+      });
+      if (!res.affected) continue;
       affectedWorkerIds.push(cut.threadId);
-
-      const targetWorker = ctx.store.getWorkerSession(cut.threadId);
-      if (targetWorker && (isTargetWorker || !workerName)) {
-        workerName = targetWorker.name;
-      }
-
-      if (!rewindPlan.cutContext) {
-        // Q1 = C (files_only): preserve worker history, workerState, and open review card;
-        // append non-destructive notice in TaskMeta note & receipt summary only.
-        if (isTargetWorker && getTaskMeta(ctx.db, cut.threadId)) {
-          updateTaskMeta(ctx.db, topic.stages, cut.threadId, {
-            note: filesOnlyNotice,
-          });
-        }
-        if (isTargetWorker && targetWorker?.lastReceipt) {
-          const prevSummary = targetWorker.lastReceipt.summary;
-          const nextSummary = prevSummary.includes(filesOnlyNotice)
-            ? prevSummary
-            : [...`${prevSummary}（${filesOnlyNotice}）`].slice(0, 280).join("");
-          ctx.store.saveWorkerReceipt(
-            cut.threadId,
-            { ...targetWorker.lastReceipt, summary: nextSummary },
-            targetWorker.workerState,
-          );
-        }
-        continue;
-      }
-
-      const addRewoundGroup = hasCutMessages
-        ? {
-            checkpointId: cp.id,
-            anchorMessageId: cut.anchorMessageId,
-            excludedMessageIds: cut.excludedMessageIds,
-          }
-        : undefined;
-      const restoreMessageIds = cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
-      const cutExcluded = addRewoundGroup ? addRewoundGroup.excludedMessageIds.length : 0;
-      excludedMessageCount += cutExcluded;
-
-      if (rewindPlan.clearHandoffPastCut) {
-        clearThreadHandoffBoundary(ctx.db, cut.threadId);
-      }
-
-      if (rewindPlan.bounceTaskMeta && getTaskMeta(ctx.db, cut.threadId)) {
-        const suffixParts: string[] = [];
-        if (cutExcluded > 0) suffixParts.push(`屏蔽 ${cutExcluded} 条后续对话`);
-        if (isTargetWorker && revertedMemoryIds.length > 0) {
-          suffixParts.push(`撤回 ${revertedMemoryIds.length} 条 AI 笔记`);
-        }
-        const suffix = suffixParts.length > 0 ? `（${suffixParts.join("，")}）` : "";
-        updateTaskMeta(ctx.db, topic.stages, cut.threadId, {
-          bounce: true,
-          note: note?.trim()
-            ? `Checkpoint 回退：${note.trim()}${suffix}`
-            : `Checkpoint 回退重做${suffix}`,
-          ...(addRewoundGroup ? { addRewoundGroup } : {}),
-          ...(restoreMessageIds ? { restoreMessageIds } : {}),
-        });
-      }
-      if (rewindPlan.dismissReview) {
-        dismissedReviews += ctx.store.resolveOpenAttentionForWorker(
-          cut.threadId,
-          "READY_FOR_REVIEW",
-          "dismissed",
-        );
-      }
-      if (rewindPlan.resetWorkerState && targetWorker) {
-        ctx.store.saveWorkerReceipt(
-          cut.threadId,
-          { status: "interrupted", summary: fullRewindSummary },
-          "idle",
-        );
-      }
+      if (res.workerName && (res.isTargetWorker || !workerName)) workerName = res.workerName;
+      excludedMessageCount += res.excludedCount;
+      dismissedReviews += res.dismissedReviews;
     }
 
     if (cp.taskId && !cuts.some((cut) => cut.threadId === cp.taskId)) {
@@ -499,64 +640,7 @@ export function rewindCheckpointOp(
     rewindCheckpoint,
     restoredFiles: applied.restoredFiles,
   };
-  const cpStageLabel = res.rewoundTo.stage
-    ? `${res.rewoundTo.stage} · ${res.rewoundTo.intentSummary}`
-    : res.rewoundTo.intentSummary;
-  const syncParts = [
-    `项目「${res.topicTitle}」已回退至检查点「${cpStageLabel}」，该检查点之后的编辑与输出已撤销。`,
-  ];
-  if (res.restoredFiles.length > 0) {
-    const shownFiles = res.restoredFiles.slice(0, 6).join(", ");
-    const fileSuffix = res.restoredFiles.length > 6 ? ` 等 ${res.restoredFiles.length} 个文件` : "";
-    syncParts.push(`已恢复文件：${shownFiles}${fileSuffix}。`);
-  }
-  if (res.excludedMessageCount > 0) {
-    syncParts.push(`已屏蔽后续 ${res.excludedMessageCount} 条对话。`);
-  }
-  if (res.revertedMemoryIds.length > 0) {
-    syncParts.push(`已撤回 ${res.revertedMemoryIds.length} 条 AI 笔记。`);
-  } else if (res.unrevertedMemoryCount > 0) {
-    syncParts.push(
-      `另有 ${res.unrevertedMemoryCount} 条回退点之后自动沉淀的记忆保留未撤回，请勿沿用已撤销文件结论。`,
-    );
-  }
-  syncParts.push("后续汇总或调度请以当前工作区与最新状态为准，勿沿用回退前已撤销的内容。");
-  ctx.enqueueDeskUpdate(`rewind:${res.rewoundTo.topicId}:${res.rewoundTo.taskId ?? "topic"}`, {
-    kind: "dispatch_canceled",
-    wakeSecretary: false,
-    topicId: res.rewoundTo.topicId,
-    topicTitle: res.topicTitle,
-    workerSessionId: res.rewoundTo.taskId,
-    workerName: res.workerName,
-    checkpointId: res.rewoundTo.id,
-    summary: syncParts.join(""),
-    blocker: null,
-    timestamp: new Date().toISOString(),
-  });
-  if (res.revertedMemoryIds.length > 0) {
-    syncMirrorsForScope(ctx, "topic", res.rewoundTo.topicId);
-    ctx.emitUpdate("memory_updated", {
-      topicId: res.rewoundTo.topicId,
-      ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
-    });
-  }
-  if (res.dismissedReviews > 0) {
-    ctx.emitUpdate("attention_updated", {
-      topicId: res.rewoundTo.topicId,
-      ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
-    });
-  }
-  for (const workerId of res.affectedWorkerIds) {
-    ctx.emitUpdate("worker_updated", {
-      topicId: res.rewoundTo.topicId,
-      threadId: workerId,
-      workerSessionId: workerId,
-    });
-  }
-  ctx.emitUpdate("checkpoint_updated", {
-    topicId: res.rewoundTo.topicId,
-    ...(res.rewoundTo.taskId ? { workerSessionId: res.rewoundTo.taskId } : {}),
-  });
+  emitPostRewindNotifications(ctx, res);
   return {
     status: 200,
     data: {

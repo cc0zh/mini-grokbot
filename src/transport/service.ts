@@ -1,6 +1,4 @@
-import { spawn } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -19,47 +17,16 @@ import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { EventCursorResetError } from "../orchestration/desk-events.js";
 import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
-import { runProjectScript } from "../runtime/project-exec.js";
 import { openDatabase } from "../state/db.js";
+import { isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
 import {
-  browseLocalDirectories,
-  editWorkspaceFile,
-  findWorkspaceFiles,
-  grepWorkspaceFiles,
-  isBoundWorkspaceDir,
-  isSafeWorkspaceRootPath,
   listWorkspaceTree,
   previewWorkspaceFile,
-  readWorkspaceFileRange,
   readWorkspaceRawFile,
-  resolveSafeWorkspacePath,
-  writeWorkspaceFile,
 } from "../state/workspace-fs.js";
+import { canRoundTripJson, createWorkspaceHooks, dispatchDeskAction } from "./service-helpers.js";
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
-
-const canRoundTripText = (text: string | undefined) =>
-  text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
-
-const canRoundTripJson = (value: unknown): boolean => {
-  if (typeof value === "string") return canRoundTripText(value);
-  if (Array.isArray(value)) return value.every(canRoundTripJson);
-  if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
-  return true;
-};
-
-function openInOsApp(absPath: string): void {
-  if (process.platform === "win32") {
-    spawn("cmd", ["/c", "start", "", absPath], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    }).unref();
-    return;
-  }
-  const cmd = process.platform === "darwin" ? "open" : "xdg-open";
-  spawn(cmd, [absPath], { detached: true, stdio: "ignore" }).unref();
-}
 
 export function createService({
   dbPath,
@@ -87,45 +54,7 @@ export function createService({
     const deskRunner = createDeskAgentRunner({
       env,
       capabilityRegistry,
-      workspaceHooks: {
-        listProjectFiles: (_topicId, wp) =>
-          isBoundWorkspaceDir(wp)
-            ? { ok: true, entries: listWorkspaceTree(wp) }
-            : { ok: false, code: "workspace_not_bound" },
-        readProjectFile: (topicId, wp, relPath, options) => {
-          if (!wp) return { ok: false, code: "workspace_not_bound" };
-          if (options?.offset !== undefined || options?.limit !== undefined) {
-            return readWorkspaceFileRange(wp, relPath, options);
-          }
-          const res = previewWorkspaceFile(wp, topicId, relPath);
-          if (res.ok && "content" in res.preview) {
-            const c = res.preview.content;
-            return { ...res, totalLines: c.length === 0 ? 0 : c.split(/\r?\n/).length };
-          }
-          return res;
-        },
-        writeProjectFile: (_topicId, wp, relPath, content) =>
-          wp
-            ? writeWorkspaceFile(wp, relPath, content)
-            : { ok: false, code: "workspace_not_bound" },
-        editProjectFile: (_topicId, wp, input) =>
-          wp
-            ? editWorkspaceFile(wp, input.path, input)
-            : { ok: false, code: "workspace_not_bound" },
-        grepProjectFiles: (_topicId, wp, input) =>
-          wp ? grepWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" },
-        findProjectFiles: (_topicId, wp, input) =>
-          wp ? findWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" },
-        runProjectScript: (wp, input) =>
-          runProjectScript({
-            rootDir: wp,
-            command: input.command,
-            ...(input.args ? { args: input.args } : {}),
-            ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-            ...(input.signal ? { signal: input.signal } : {}),
-            env,
-          }),
-      },
+      workspaceHooks: createWorkspaceHooks(env),
     });
     const globalMemoryDir =
       env.DESK_GLOBAL_MEMORY_DIR?.trim() ||
@@ -416,88 +345,8 @@ export function createService({
     if (!body.success || !canRoundTripJson(body.data)) {
       return c.json(ep.deskAction.json[400].parse({ error: { code: "invalid_request" } }), 400);
     }
-    const act = body.data;
-    if (act.action === "resolve_attention") {
-      const res = desk.resolveAttentionItem(act.attentionId, act.decision, act.note);
-      return res.status === 200
-        ? c.json(ep.deskAction.json[200].parse(res.data), 200)
-        : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
-    }
-    if (act.action === "stop_worker") {
-      const res = desk.stopWorker(act.workerId);
-      return res.status === 200
-        ? c.json(ep.deskAction.json[200].parse({ workerSession: res.workerSession }), 200)
-        : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
-    }
-    if (act.action === "handoff_session") {
-      const res = desk.handoffSession(act.threadId, act.reason);
-      return res.status === 200
-        ? c.json(ep.deskAction.json[200].parse(res.data), 200)
-        : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
-    }
-    if (act.action === "update_task_meta") {
-      const res = desk.updateTaskMeta(act.taskId, {
-        ...(act.stage !== undefined ? { stage: act.stage } : {}),
-        ...(act.bounce !== undefined ? { bounce: act.bounce } : {}),
-        ...(act.todos !== undefined ? { todos: act.todos } : {}),
-        ...(act.lifecycleMode !== undefined ? { lifecycleMode: act.lifecycleMode } : {}),
-      });
-      return res.status === 200
-        ? c.json(ep.deskAction.json[200].parse(res.data), 200)
-        : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
-    }
-    if (act.action === "rewind_checkpoint") {
-      const res = desk.rewindCheckpoint(act.checkpointId, {
-        ...(act.note !== undefined ? { note: act.note } : {}),
-        ...(act.mode !== undefined ? { mode: act.mode } : {}),
-        ...(act.dryRun !== undefined ? { dryRun: act.dryRun } : {}),
-        ...(act.revertMemoryIds !== undefined ? { revertMemoryIds: act.revertMemoryIds } : {}),
-      });
-      return res.status === 200
-        ? c.json(ep.deskAction.json[200].parse(res.data), 200)
-        : c.json(ep.deskAction.json[res.status].parse({ error: { code: res.code } }), res.status);
-    }
-    if (act.action === "open_workspace") {
-      const topic = desk.getTopicById(act.topicId);
-      if (!topic) {
-        return c.json(ep.deskAction.json[404].parse({ error: { code: "topic_not_found" } }), 404);
-      }
-      const safe = resolveSafeWorkspacePath(topic.workspacePath, act.path);
-      if (!safe.ok) {
-        const st =
-          safe.code === "desk_meta_forbidden"
-            ? 403
-            : safe.code === "workspace_not_bound"
-              ? 404
-              : 400;
-        const code = safe.code === "path_outside_root" ? "invalid_request" : safe.code;
-        return c.json(ep.deskAction.json[st].parse({ error: { code } }), st);
-      }
-      if (!existsSync(safe.absPath)) {
-        return c.json(ep.deskAction.json[404].parse({ error: { code: "file_not_found" } }), 404);
-      }
-      if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(safe.absPath);
-      return c.json(ep.deskAction.json[200].parse({ opened: true, path: safe.relPath }), 200);
-    }
-    if (act.action === "browse_directories") {
-      const res = browseLocalDirectories(act.path, env, {
-        ...(act.showHidden !== undefined ? { showHidden: act.showHidden } : {}),
-      });
-      if (!res.ok) {
-        return c.json(ep.deskAction.json[404].parse({ error: { code: res.code } }), 404);
-      }
-      return c.json(ep.deskAction.json[200].parse(res.data), 200);
-    }
-    const res = desk.openMemoryMirror({
-      scope: act.scope,
-      ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
-      file: act.file,
-    });
-    if (res.status === 404) {
-      return c.json(ep.deskAction.json[404].parse({ error: { code: res.code } }), 404);
-    }
-    if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
-    return c.json(ep.deskAction.json[200].parse({ opened: true, path: res.absPath }), 200);
+    const reply = dispatchDeskAction(desk, env, body.data);
+    return c.json(ep.deskAction.json[reply.status].parse(reply.body), reply.status);
   });
 
   // 11. GET /api/v1/desk/memory

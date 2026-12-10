@@ -7,13 +7,12 @@ import type {
   WorkerSession,
   WorkerState,
 } from "../contracts/index.js";
+import { threadMutations } from "../state/command-desk.js";
 import {
   bumpThreadEpoch,
-  enqueuePendingUserMessage,
-  getSteeredReceipt,
-  resetAllAutoRetryCounts,
-  saveSteeredReceipt,
+  pendingUserQueue,
   setAutoRetryCount,
+  steeredReceipts,
 } from "../state/runtime-state.js";
 import { getStandaloneSessionRow } from "../state/standalone-sessions.js";
 import { touchTaskHeartbeat } from "../state/task-meta.js";
@@ -121,6 +120,59 @@ function deliverSecretarySteer(
   };
 }
 
+function steerOrQueueHumanMessage(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  kind: "secretary" | "standalone" | "worker",
+  submissionId: string,
+  text: string,
+  topicId?: string,
+):
+  | { kind: "steered"; userMessage: UserMessage; worker: WorkerSession | null }
+  | { kind: "queued"; userMessage: UserMessage; worker: WorkerSession | null } {
+  const worker = kind === "worker" ? ctx.store.getWorkerSession(threadId) : null;
+  if (ctx.liveHandles.trySteer(threadId, text)) {
+    const msgId = ctx.store.appendUserMessage(threadId, text);
+    const userMessage: UserMessage = {
+      author: "user",
+      id: msgId,
+      text,
+      createdAt: new Date().toISOString(),
+    };
+    if (worker) touchTaskHeartbeat(ctx.db, threadId);
+    ctx.store.touchRunHeartbeat(threadId);
+    steeredReceipts.save(ctx.db, threadId, submissionId, text, {
+      userMessage,
+      assistantMessage: null,
+      workerSession: worker,
+      attentionItem: null,
+      blockedToolAttempts: [],
+    });
+    return { kind: "steered", userMessage, worker };
+  }
+  const queuedMessage: UserMessage = {
+    author: "user",
+    id: `queued-${randomUUID()}`,
+    text,
+    createdAt: new Date().toISOString(),
+  };
+  pendingUserQueue.enqueue(ctx.db, {
+    threadId,
+    submissionId,
+    text,
+    ...(topicId ? { topicId } : {}),
+    message: queuedMessage,
+  });
+  steeredReceipts.save(ctx.db, threadId, submissionId, text, {
+    userMessage: queuedMessage,
+    assistantMessage: null,
+    workerSession: worker,
+    attentionItem: null,
+    blockedToolAttempts: [],
+  });
+  return { kind: "queued", userMessage: queuedMessage, worker };
+}
+
 export function deliverSignal(
   ctx: DeskRuntimeContext,
   threadId: string,
@@ -181,7 +233,7 @@ export function deliverSignal(
       };
     }
 
-    const steeredPrev = getSteeredReceipt(ctx.db, threadId, submissionId);
+    const steeredPrev = steeredReceipts.get(ctx.db, threadId, submissionId);
     if (steeredPrev) {
       if (steeredPrev.text !== text) {
         return { kind: "error", ok: false, status: 409, code: "submission_conflict" };
@@ -198,49 +250,7 @@ export function deliverSignal(
         (kind === "worker" && ctx.liveHandles.has(threadId)) ||
         options?.mode === "steer");
     if (shouldTrySteer) {
-      const worker = kind === "worker" ? ctx.store.getWorkerSession(threadId) : null;
-      if (ctx.liveHandles.trySteer(threadId, text)) {
-        const msgId = ctx.store.appendUserMessage(threadId, text);
-        const userMessage: UserMessage = {
-          author: "user",
-          id: msgId,
-          text,
-          createdAt: new Date().toISOString(),
-        };
-        if (worker) touchTaskHeartbeat(ctx.db, threadId);
-        ctx.store.touchRunHeartbeat(threadId);
-        const response: DeskSendMessageResponse = {
-          userMessage,
-          assistantMessage: null,
-          workerSession: worker,
-          attentionItem: null,
-          blockedToolAttempts: [],
-        };
-        saveSteeredReceipt(ctx.db, threadId, submissionId, text, response);
-        return { kind: "steered", userMessage, worker };
-      }
-      const queuedMessage: UserMessage = {
-        author: "user",
-        id: `queued-${randomUUID()}`,
-        text,
-        createdAt: new Date().toISOString(),
-      };
-      enqueuePendingUserMessage(ctx.db, {
-        threadId,
-        submissionId,
-        text,
-        ...(options?.topicId ? { topicId: options.topicId } : {}),
-        message: queuedMessage,
-      });
-      const response: DeskSendMessageResponse = {
-        userMessage: queuedMessage,
-        assistantMessage: null,
-        workerSession: worker,
-        attentionItem: null,
-        blockedToolAttempts: [],
-      };
-      saveSteeredReceipt(ctx.db, threadId, submissionId, text, response);
-      return { kind: "queued", userMessage: queuedMessage, worker };
+      return steerOrQueueHumanMessage(ctx, threadId, kind, submissionId, text, options?.topicId);
     }
 
     if (kind === "worker") {
@@ -281,7 +291,7 @@ export function deliverSignal(
 
     ctx.liveHandles.abort(threadId, new Error("preempted_by_human"));
     ctx.store.failAllRunningRuns(threadId, "interrupted");
-    resetAllAutoRetryCounts(ctx.db);
+    threadMutations.resetAllAutoRetryCounts(ctx.db, new Date().toISOString());
     const epoch = bumpThreadEpoch(ctx.db, threadId);
     const started = ctx.store.startDeskRun({
       threadId,

@@ -5,11 +5,14 @@ import {
   DESK_DISPATCH_MARKER,
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
+  type DeskQueuedUpdate,
+  type DeskSituationSnapshot,
+  escapePromptData,
+  estimateTextTokens,
   type MemoryItem,
   type MemorySummaryItem,
   type Message,
 } from "../contracts/index.js";
-import type { DeskQueuedUpdate, DeskSituationSnapshot } from "../orchestration/desk-coordinator.js";
 import {
   buildSituationXml,
   escapeXmlAttr,
@@ -19,8 +22,6 @@ import {
   formatRecentCheckpointsXml,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
-import { escapePromptData } from "./prompt-data.js";
-import { estimateTextTokens } from "./token-estimate.js";
 
 export {
   buildSituationXml,

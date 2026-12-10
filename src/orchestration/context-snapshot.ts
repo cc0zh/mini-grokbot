@@ -1,8 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
-  MemoryItem,
-  MemorySummaryItem,
-  Message,
+  CollectedSessionContextData,
+  DeskSituationSnapshot,
+  RawDispatcherContextData,
+  RawSessionContextData,
+  RawWorkerContextData,
   Topic,
   WorkerSession,
 } from "../contracts/index.js";
@@ -20,55 +22,7 @@ import {
   listStandaloneSessionRows,
 } from "../state/standalone-sessions.js";
 import { getTaskMeta, isMessageExcludedByRewind } from "../state/task-meta.js";
-import type { DeskSituationSnapshot } from "./desk-types.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
-
-export interface RawCheckpointRelay {
-  id: string;
-  stage: string | null;
-  kind: string;
-  intentSummary: string;
-  decisionNotes: string;
-  files: string[];
-  createdAt: string;
-}
-
-export interface RawDispatcherContextData {
-  kind: "dispatcher";
-  threadId: string;
-  name: string;
-  sessionKind: "secretary" | "standalone";
-  topicId: string | null;
-  topicTitle: string | null;
-  history: readonly Message[];
-  handoffSummary: string | null;
-  hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  situation: DeskSituationSnapshot;
-  hasActiveRun: boolean;
-  rollThresholdTokens: number;
-}
-
-export interface RawWorkerContextData {
-  kind: "worker";
-  threadId: string;
-  name: string;
-  sessionKind: "worker";
-  topic: Topic;
-  worker: WorkerSession;
-  history: readonly Message[];
-  hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  memoryIndex: readonly MemorySummaryItem[];
-  recentCheckpoints: readonly RawCheckpointRelay[];
-  hasActiveRun: boolean;
-  isHumanTurn: boolean;
-}
-
-export type RawSessionContextData = RawDispatcherContextData | RawWorkerContextData;
-
-export interface CollectedSessionContextData {
-  current: RawSessionContextData;
-  peers: RawSessionContextData[];
-}
 
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
   running: 0,
@@ -162,6 +116,68 @@ function buildWorkerData(
  * Collects raw prompt-assembly state for the active session and its peer sessions
  * inside a single read transaction so runtime can compute exact context telemetry.
  */
+function resolveCurrentSessionContext(params: {
+  db: DatabaseSync;
+  store: CommandDeskStore;
+  env: NodeJS.ProcessEnv;
+  threadId: string;
+  secretaryId: string;
+  preferredTopicId: string | undefined;
+  topicMap: Map<string, Topic>;
+  activeTopicIds: Set<string>;
+  situation: DeskSituationSnapshot;
+}): { current: RawSessionContextData; focusTopicId: string | null } | null {
+  const {
+    db,
+    store,
+    env,
+    threadId,
+    secretaryId,
+    preferredTopicId,
+    topicMap,
+    activeTopicIds,
+    situation,
+  } = params;
+  if (threadId === "secretary") {
+    return {
+      focusTopicId: preferredTopicId || null,
+      current: buildDispatcherData(db, store, env, {
+        threadId: secretaryId,
+        name: "常驻秘书",
+        sessionKind: "secretary",
+        topicId: null,
+        topicTitle: null,
+        activeTopicIds,
+        situation,
+        ...(preferredTopicId ? { preferredTopicId } : {}),
+      }),
+    };
+  }
+  const standalone = getStandaloneSessionRow(db, threadId);
+  if (standalone) {
+    const topic = standalone.topicId ? (topicMap.get(standalone.topicId) ?? null) : null;
+    const focusTopicId = preferredTopicId || standalone.topicId || null;
+    return {
+      focusTopicId,
+      current: buildDispatcherData(db, store, env, {
+        threadId: standalone.id,
+        name: standalone.name,
+        sessionKind: "standalone",
+        topicId: standalone.topicId,
+        topicTitle: topic?.title ?? null,
+        activeTopicIds,
+        situation,
+        ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
+      }),
+    };
+  }
+  const worker = store.getWorkerSession(threadId);
+  if (!worker) return null;
+  const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
+  if (!topic) return null;
+  return { focusTopicId: worker.topicId, current: buildWorkerData(db, store, worker, topic) };
+}
+
 export function collectSessionContextData(
   db: DatabaseSync,
   store: CommandDeskStore,
@@ -201,44 +217,19 @@ export function collectSessionContextData(
     };
 
     const secretarySession = store.ensureSecretarySession();
-    let current: RawSessionContextData | null = null;
-    let focusTopicId: string | null = preferredTopicId || null;
-
-    if (threadId === "secretary") {
-      current = buildDispatcherData(db, store, env, {
-        threadId: secretarySession.id,
-        name: "常驻秘书",
-        sessionKind: "secretary",
-        topicId: null,
-        topicTitle: null,
-        activeTopicIds,
-        situation,
-        ...(preferredTopicId ? { preferredTopicId } : {}),
-      });
-    } else {
-      const standalone = getStandaloneSessionRow(db, threadId);
-      if (standalone) {
-        const topic = standalone.topicId ? (topicMap.get(standalone.topicId) ?? null) : null;
-        focusTopicId = preferredTopicId || standalone.topicId || focusTopicId;
-        current = buildDispatcherData(db, store, env, {
-          threadId: standalone.id,
-          name: standalone.name,
-          sessionKind: "standalone",
-          topicId: standalone.topicId,
-          topicTitle: topic?.title ?? null,
-          activeTopicIds,
-          situation,
-          ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
-        });
-      } else {
-        const worker = store.getWorkerSession(threadId);
-        if (!worker) return null;
-        const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
-        if (!topic) return null;
-        focusTopicId = worker.topicId;
-        current = buildWorkerData(db, store, worker, topic);
-      }
-    }
+    const resolved = resolveCurrentSessionContext({
+      db,
+      store,
+      env,
+      threadId,
+      secretaryId: secretarySession.id,
+      preferredTopicId,
+      topicMap,
+      activeTopicIds,
+      situation,
+    });
+    if (!resolved) return null;
+    const { current, focusTopicId } = resolved;
 
     if (options?.includePeers === false) {
       return { current, peers: [] };

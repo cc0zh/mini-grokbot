@@ -41,14 +41,14 @@ export interface SecretaryToolContext
   listTopics(): unknown;
 }
 
-export const createTopicArgs = z.strictObject({
+const createTopicArgs = z.strictObject({
   title: z.string().trim().min(1).max(80),
   stages: z.array(z.string().trim().min(1).max(30)).max(16).optional(),
   workspacePath: z.string().trim().min(1).max(400).optional(),
   autoDispatch: z.boolean().optional(),
 });
 
-export const dispatchWorkerArgs = z.strictObject({
+const dispatchWorkerArgs = z.strictObject({
   topicId: z.string().min(1),
   brief: z.string().trim().min(1).optional(),
   prompt: z.string().trim().min(1).optional(),
@@ -59,15 +59,15 @@ export const dispatchWorkerArgs = z.strictObject({
   stage: z.string().trim().min(1).max(60).optional(),
 });
 
-export const steerWorkerArgs = z.strictObject({
+const steerWorkerArgs = z.strictObject({
   workerSessionId: z.string().trim().min(1),
   instruction: z.string().trim().min(1).max(2000),
 });
 
-export const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
-export const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
+const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
+const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
 
-export const manageScheduleArgs = z.strictObject({
+const manageScheduleArgs = z.strictObject({
   action: z.enum(["create", "pause", "resume", "delete", "list"]),
   topicId: z.string().min(1).optional(),
   scheduleId: z.string().min(1).optional(),
@@ -77,7 +77,7 @@ export const manageScheduleArgs = z.strictObject({
   taskPrompt: z.string().min(1).optional(),
 });
 
-export const listTopicsArgs = z.strictObject({});
+const listTopicsArgs = z.strictObject({});
 
 export const SECRETARY_TOOL_SCHEMAS = {
   createTopic: z.toJSONSchema(createTopicArgs, { io: "input" }),
@@ -89,7 +89,16 @@ export const SECRETARY_TOOL_SCHEMAS = {
   listTopics: z.toJSONSchema(listTopicsArgs, { io: "input" }),
 };
 
-export function prepareDispatchWorkerArgs(args: unknown) {
+export const SECRETARY_TOOL_PARSERS = {
+  createTopic: (args: unknown) => createTopicArgs.parse(args),
+  dispatchWorker: (args: unknown) => prepareDispatchWorkerArgs(args),
+  steerWorker: (args: unknown) => steerWorkerArgs.parse(args),
+  stopWorker: (args: unknown) => stopWorkerArgs.parse(args),
+  getWorkerReceipt: (args: unknown) => getWorkerReceiptArgs.parse(args),
+  manageSchedule: (args: unknown) => manageScheduleArgs.parse(args),
+};
+
+function prepareDispatchWorkerArgs(args: unknown) {
   const parsed = dispatchWorkerArgs.parse(args);
   const effectivePrompt = parsed.prompt ?? parsed.task;
   if (!effectivePrompt) {

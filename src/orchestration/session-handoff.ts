@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Message, SessionHandoffResult } from "../contracts/index.js";
+import type { Message, SessionHandoffResult, SessionKind } from "../contracts/index.js";
 import type { CommandDeskStore } from "../state/command-desk.js";
 import { listActiveRulesForPrompt, listMemoryItems } from "../state/memory.js";
+import { isThreadEpochCurrent } from "../state/runtime-state.js";
 import {
   archiveStandaloneSessionRow,
   createStandaloneSessionRow,
@@ -11,6 +12,7 @@ import {
   setThreadHandoffBoundary,
 } from "../state/standalone-sessions.js";
 import { getTaskMeta, isMessageExcludedByRewind } from "../state/task-meta.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
 
 const DEFAULT_SESSION_ROLL_TOKENS = 32_000;
 
@@ -316,4 +318,41 @@ export function rollSessionIfNeeded(
       estimatedTokens: evaluated.estimatedTokens,
     };
   });
+}
+
+export function applySessionCompactionRoll(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  sessionKind: SessionKind,
+  expectedEpoch?: number,
+): void {
+  const rolled = ctx.store.transaction(() => {
+    if (expectedEpoch !== undefined && !isThreadEpochCurrent(ctx.db, threadId, expectedEpoch)) {
+      return null;
+    }
+    const decision = evaluateSessionCompaction(ctx.db, ctx.store, threadId, {
+      thresholdTokens: resolveSessionRollThreshold(ctx.env),
+    });
+    if (!decision?.shouldRoll) return null;
+    if (sessionKind === "secretary" || sessionKind === "worker") {
+      setThreadHandoffBoundary(ctx.db, threadId, decision.summary, decision.keepFromMessageId);
+      return threadId;
+    }
+    const oldSession = getStandaloneSessionRow(ctx.db, threadId);
+    if (!oldSession) return null;
+    archiveStandaloneSessionRow(ctx.db, threadId);
+    const nextSession = createStandaloneSessionRow(ctx.db, {
+      name: oldSession.name,
+      topicId: oldSession.topicId,
+      parentThreadId: oldSession.id,
+      handoffSummary: decision.summary,
+    });
+    return nextSession.id;
+  });
+  if (rolled) {
+    ctx.emitUpdate("session_handoff", {
+      threadId: rolled,
+      ...(sessionKind === "worker" ? { workerSessionId: threadId } : {}),
+    });
+  }
 }

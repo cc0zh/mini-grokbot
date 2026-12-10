@@ -1,12 +1,12 @@
 import {
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
+  type DeskSituationSnapshot,
+  escapePromptData,
   type MemoryItem,
   type MemorySummaryItem,
   type Message,
 } from "../contracts/index.js";
-import type { DeskSituationSnapshot } from "../orchestration/desk-coordinator.js";
-import { escapePromptData } from "./prompt-data.js";
 
 export const escapeXmlAttr = (value: string): string =>
   escapePromptData(value).replaceAll('"', "&quot;");

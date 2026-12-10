@@ -15,7 +15,7 @@ import {
 /* 1. FailurePolicy                                                           */
 /* -------------------------------------------------------------------------- */
 
-export interface FailureClassification {
+interface FailureClassification {
   failReason: RunFailure;
   isRetryable: boolean;
   retryBudget: number;
@@ -62,7 +62,7 @@ function classifyLivenessAbort(livenessReason: string): FailureClassification {
   };
 }
 
-export function classifyExecutionFailure(
+function classifyExecutionFailure(
   rawError: string | null | undefined,
   stopReason: string | null = null,
   livenessReason: string | null = null,
@@ -396,7 +396,7 @@ function decideWorkerReceiptAttention(
   };
 }
 
-export function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutationPlan {
+function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutationPlan {
   switch (event.kind) {
     case "worker_receipt":
       return decideWorkerReceiptAttention(event);
@@ -626,4 +626,71 @@ export const SchedulePolicy = Object.freeze({
   isFocusLeaseActive,
   resolveDispatchMode: resolveScheduleDispatchMode,
   evaluateTick: evaluateScheduleTick,
+});
+
+interface DispatchApprovalInput {
+  topic: { autoDispatch: boolean };
+  targetWorker: { id: string } | null;
+  topicWorkers: readonly { id: string }[];
+  requestedBy: "secretary" | "schedule";
+  requiresApproval?: boolean;
+  approvalConfirmed?: boolean;
+  focusLeaseActive?: boolean;
+  activeHumanTurnWorkerIds?: ReadonlySet<string>;
+}
+
+type DispatchApprovalDecision = "allow" | "require_approval" | "deny";
+
+function evaluateDispatchApproval(input: DispatchApprovalInput): DispatchApprovalDecision {
+  if (input.targetWorker && input.activeHumanTurnWorkerIds?.has(input.targetWorker.id)) {
+    return "deny";
+  }
+  if (input.requestedBy === "schedule") {
+    if (input.focusLeaseActive) return "deny";
+    if (input.topicWorkers.some((w) => Boolean(input.activeHumanTurnWorkerIds?.has(w.id)))) {
+      return "deny";
+    }
+  }
+  if (input.approvalConfirmed) return "allow";
+  const shouldRequireApproval = input.requiresApproval ?? !input.topic.autoDispatch;
+  return shouldRequireApproval ? "require_approval" : "allow";
+}
+
+interface RoleProfile {
+  kind: SessionKind;
+  supportsCheckpointing: boolean;
+  supportsReceipt: boolean;
+  triggersCallbackDrainAfterTurn: boolean;
+  enqueuesWorkerCallback: boolean;
+  emitsCompletionAttention: boolean;
+}
+
+function resolveRoleProfile(
+  kind: SessionKind,
+  options?: { isHumanTurn?: boolean; isCallbackTurn?: boolean; escalated?: boolean },
+): RoleProfile {
+  if (kind === "worker") {
+    const isHumanTurn = Boolean(options?.isHumanTurn);
+    return {
+      kind: "worker",
+      supportsCheckpointing: true,
+      supportsReceipt: true,
+      triggersCallbackDrainAfterTurn: false,
+      enqueuesWorkerCallback: !isHumanTurn,
+      emitsCompletionAttention: !isHumanTurn && !options?.escalated,
+    };
+  }
+  return {
+    kind,
+    supportsCheckpointing: false,
+    supportsReceipt: false,
+    triggersCallbackDrainAfterTurn: !options?.isCallbackTurn,
+    enqueuesWorkerCallback: false,
+    emitsCompletionAttention: false,
+  };
+}
+
+export const DispatchPolicy = Object.freeze({
+  evaluateApproval: evaluateDispatchApproval,
+  resolveRoleProfile,
 });

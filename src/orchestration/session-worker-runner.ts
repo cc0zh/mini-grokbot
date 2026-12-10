@@ -2,13 +2,20 @@ import { randomUUID } from "node:crypto";
 import {
   type BotMessage,
   type DeskBlockedToolAttempt,
+  type DeskToolActivityEvent,
   type SessionActivityEvent,
   type Topic,
   type WorkerReceipt,
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import { FailurePolicy } from "../governance/execution-policies.js";
+import {
+  DispatchPolicy,
+  FailurePolicy,
+  type LivenessEvent,
+  LivenessPolicy,
+  type LivenessState,
+} from "../governance/execution-policies.js";
 import {
   listRecentCheckpointSummariesForRelay,
   snapshotBaselineBlobs,
@@ -37,12 +44,12 @@ import { recordWorkerReceipt } from "./desk-actions.js";
 import {
   DESK_WORKER_BOT_ID,
   type DeskRuntimeContext,
-  type DeskToolActivityEvent,
   MAX_CALLBACK_AUTO_RETRIES,
   parsePositiveIntEnv,
 } from "./desk-types.js";
 import {
   readAgentMemoryOp,
+  recallMemoryForPrompt,
   resolveMemoryTargetTopicId,
   searchAgentMemoryOp,
   upsertAgentMemoryOp,
@@ -57,12 +64,7 @@ import {
   prepareTaskCompletionCheckpoint,
   sanitizeReceiptField,
 } from "./session-checkpoint.js";
-import {
-  applySessionCompactionRoll,
-  type LivenessPolicyEvent,
-  type LivenessPolicyState,
-  type SessionSlots,
-} from "./session-slots.js";
+import { applySessionCompactionRoll } from "./session-handoff.js";
 
 const MAX_WORKER_UPSERTS_PER_RUN = 2;
 
@@ -97,7 +99,6 @@ export interface WorkerTurnRequest {
 
 export async function executeWorkerTurnWithSlots(
   ctx: DeskRuntimeContext,
-  slots: SessionSlots,
   req: WorkerTurnRequest,
 ): Promise<WorkerTurnOutcome> {
   const { worker, topic, runId, task, signal, isHumanTurn, expectedEpoch } = req;
@@ -117,7 +118,7 @@ export async function executeWorkerTurnWithSlots(
         workerHistory: trimmedHistory,
         handoffSummary: handoff.handoffSummary,
         recentCheckpoints: listRecentCheckpointSummariesForRelay(ctx.db, topic.id, 5),
-        recalled: slots.memory.recall({ db: ctx.db, store: ctx.store, topicId: topic.id }),
+        recalled: recallMemoryForPrompt(ctx, topic.id),
       };
     },
     "BEGIN",
@@ -291,9 +292,126 @@ export async function executeWorkerTurnWithSlots(
     : { ...baseOutcome, staleEpoch: true, assistantMessage: null, updatedWorker: worker };
 }
 
+function createWorkerLivenessTracker(
+  ctx: DeskRuntimeContext,
+  workerId: string,
+  runId: string,
+  controller: AbortController,
+  watchdog: RunWatchdog,
+  initialState: LivenessState,
+) {
+  let livenessState = initialState;
+  let timedOutCause: TimeoutCause | null = null;
+  let livenessAbortReason: string | null = null;
+  let sawActivityEvent = false;
+  const apply = (evt: Omit<LivenessEvent, "nowMs"> & { nowMs?: number }) => {
+    const cause = evt.cause ?? "model";
+    watchdog.setIdle(
+      cause === "text" ? "idle_text" : cause === "tool" ? "idle_tool" : "idle_model",
+    );
+    const reduced = LivenessPolicy.reduce(livenessState, {
+      ...evt,
+      nowMs: evt.nowMs ?? performance.now(),
+    });
+    livenessState = reduced.state;
+    if (
+      reduced.decision !== "continue" &&
+      reduced.decision.action === "abort" &&
+      !controller.signal.aborted
+    ) {
+      timedOutCause = "run_hard";
+      livenessAbortReason = reduced.decision.reason;
+      controller.abort(new Error(reduced.decision.reason));
+    }
+    if (!ctx.isClosed()) {
+      ctx.store.transaction(() => {
+        touchTaskHeartbeat(ctx.db, workerId);
+        ctx.store.touchRunHeartbeat(runId);
+      });
+    }
+  };
+  return {
+    getTimedOutCause: () => timedOutCause,
+    getLivenessAbortReason: () => livenessAbortReason,
+    onActivitySignal: (evt: SessionActivityEvent) => {
+      sawActivityEvent = true;
+      apply({
+        type: evt.kind,
+        cause: evt.cause,
+        ...(evt.toolName ? { toolName: evt.toolName } : {}),
+      });
+    },
+    onFallbackProgress: (cause: "model" | "text" | "tool") => {
+      if (sawActivityEvent) return;
+      const type =
+        cause === "text"
+          ? "text_delta"
+          : cause === "tool"
+            ? "tool_execution_update"
+            : "thinking_delta";
+      apply({ type, cause });
+    },
+  };
+}
+
+function handleWorkerLifecycleCatch(params: {
+  ctx: DeskRuntimeContext;
+  workerId: string;
+  error: unknown;
+  aborted: boolean;
+  livenessAbortReason: string | null;
+  timedOutCause: TimeoutCause | null;
+  baseFailure: {
+    worker: WorkerSession;
+    topic: Topic;
+    runId: string;
+    epoch: number;
+    task: string;
+    isHumanTurn: boolean;
+    enqueuesWorkerCallback: boolean;
+  };
+}): void {
+  const { ctx, workerId, error, aborted, livenessAbortReason, timedOutCause, baseFailure } = params;
+  if (ctx.isClosed()) return;
+  if (livenessAbortReason) {
+    finalizeWorkerFailure(ctx, {
+      ...baseFailure,
+      failReason: "timeout",
+      summary: formatLivenessAbortSummary(livenessAbortReason),
+      blocker: livenessAbortReason,
+      retryBudget: 0,
+      blockedToolAttempts: [],
+    });
+    return;
+  }
+  if (timedOutCause || aborted) return;
+  const rawMessage = error instanceof Error ? error.message.trim() : "background_worker_error";
+  const usedRetries = ctx.store.transaction(() => getAutoRetryCount(ctx.db, workerId), "BEGIN");
+  const classified = FailurePolicy.classify(
+    rawMessage,
+    null,
+    null,
+    usedRetries,
+    MAX_CALLBACK_AUTO_RETRIES,
+  );
+  const summary =
+    classified.failReason === "context_overflow"
+      ? "任务上下文超出模型长度上限，请压缩或新开会话后重试。"
+      : classified.isRetryable
+        ? `后台任务遇到临时异常（${rawMessage.slice(0, 120)}），可收窄范围重试。`
+        : "后台执行异常中断，请检查或直接发消息继续。";
+  finalizeWorkerFailure(ctx, {
+    ...baseFailure,
+    failReason: classified.failReason === "timeout" ? "timeout" : "internal_error",
+    summary,
+    blocker: classified.blocker,
+    retryBudget: classified.retryBudget,
+    blockedToolAttempts: [],
+  });
+}
+
 export async function runWorkerLifecycleTurn(
   ctx: DeskRuntimeContext,
-  slots: SessionSlots,
   params: {
     worker: WorkerSession;
     topic: Topic;
@@ -303,57 +421,23 @@ export async function runWorkerLifecycleTurn(
     isHumanTurn: boolean;
     controller: AbortController;
     watchdog: RunWatchdog;
-    livenessState: LivenessPolicyState;
+    livenessState: LivenessState;
     setSteerHandler: (handler: ((text: string) => boolean) | undefined) => void;
   },
 ): Promise<{ finished: boolean; blockedToolAttempts: DeskBlockedToolAttempt[] }> {
-  const { worker, topic, runId, epoch, task, isHumanTurn, controller, watchdog, livenessState } =
-    params;
+  const { worker, topic, runId, epoch, task, isHumanTurn, controller, watchdog } = params;
   const workerId = worker.id;
-  const profile = slots.roleProfile.resolveProfile("worker", { isHumanTurn });
-  let timedOutCause: TimeoutCause | null = null;
-  let livenessAbortReason: string | null = null;
-  let sawActivityEvent = false;
-  const applyLivenessActivity = (evt: LivenessPolicyEvent) => {
-    const cause = evt.cause ?? "model";
-    watchdog.setIdle(
-      cause === "text" ? "idle_text" : cause === "tool" ? "idle_tool" : "idle_model",
-    );
-    const decision = slots.liveness.onActivity(livenessState, evt);
-    if (decision !== "continue" && decision.action === "abort" && !controller.signal.aborted) {
-      timedOutCause = "run_hard";
-      livenessAbortReason = decision.reason;
-      controller.abort(new Error(decision.reason));
-    }
-    if (!ctx.isClosed()) {
-      ctx.store.transaction(() => {
-        touchTaskHeartbeat(ctx.db, workerId);
-        ctx.store.touchRunHeartbeat(runId);
-      });
-    }
-  };
-
-  const onActivitySignal = (evt: SessionActivityEvent) => {
-    sawActivityEvent = true;
-    applyLivenessActivity({
-      type: evt.kind,
-      cause: evt.cause,
-      ...(evt.toolName ? { toolName: evt.toolName } : {}),
-    });
-  };
-
-  const onFallbackProgress = (cause: "model" | "text" | "tool") => {
-    if (sawActivityEvent) return;
-    applyLivenessActivity({
-      type:
-        cause === "text"
-          ? "text_delta"
-          : cause === "tool"
-            ? "tool_execution_update"
-            : "thinking_delta",
-      cause,
-    });
-  };
+  const profile = DispatchPolicy.resolveRoleProfile("worker", { isHumanTurn });
+  const tracker = createWorkerLivenessTracker(
+    ctx,
+    workerId,
+    runId,
+    controller,
+    watchdog,
+    params.livenessState,
+  );
+  const onActivitySignal = tracker.onActivitySignal;
+  const onFallbackProgress = tracker.onFallbackProgress;
 
   const baseFailure = {
     worker,
@@ -373,7 +457,7 @@ export async function runWorkerLifecycleTurn(
     });
     watchdog.setIdle("idle_model");
 
-    const outcome = await executeWorkerTurnWithSlots(ctx, slots, {
+    const outcome = await executeWorkerTurnWithSlots(ctx, {
       worker,
       topic,
       runId,
@@ -401,7 +485,13 @@ export async function runWorkerLifecycleTurn(
         }),
       setSteerHandler: params.setSteerHandler,
     });
-    if (livenessAbortReason || timedOutCause || controller.signal.aborted || outcome.staleEpoch) {
+    const livenessAbortReason = tracker.getLivenessAbortReason();
+    if (
+      livenessAbortReason ||
+      tracker.getTimedOutCause() ||
+      controller.signal.aborted ||
+      outcome.staleEpoch
+    ) {
       watchdog.dispose();
       if (livenessAbortReason && !ctx.isClosed()) {
         finalizeWorkerFailure(ctx, {
@@ -451,7 +541,6 @@ export async function runWorkerLifecycleTurn(
         prepared,
         memoryIds: outcome.createdMemoryIds,
         expectedEpoch: epoch,
-        memorySlot: slots.memory,
       });
       ctx.store.completeDeskRun({
         threadId: workerId,
@@ -499,7 +588,7 @@ export async function runWorkerLifecycleTurn(
       });
     }
 
-    applySessionCompactionRoll(ctx, slots.compactor, workerId, "worker", nextEpoch);
+    applySessionCompactionRoll(ctx, workerId, "worker", nextEpoch);
 
     const sseStatus =
       finalReceipt.status === "waiting_user"
@@ -526,46 +615,14 @@ export async function runWorkerLifecycleTurn(
     return { finished: true, blockedToolAttempts: outcome.blockedToolAttempts };
   } catch (error) {
     watchdog.dispose();
-    if (ctx.isClosed()) {
-      return { finished: false, blockedToolAttempts: [] };
-    }
-    if (livenessAbortReason) {
-      finalizeWorkerFailure(ctx, {
-        ...baseFailure,
-        failReason: "timeout",
-        summary: formatLivenessAbortSummary(livenessAbortReason),
-        blocker: livenessAbortReason,
-        retryBudget: 0,
-        blockedToolAttempts: [],
-      });
-      return { finished: false, blockedToolAttempts: [] };
-    }
-    if (timedOutCause || controller.signal.aborted) {
-      return { finished: false, blockedToolAttempts: [] };
-    }
-    const rawMessage = error instanceof Error ? error.message.trim() : "background_worker_error";
-    const usedRetries = ctx.store.transaction(() => getAutoRetryCount(ctx.db, workerId), "BEGIN");
-    const classified = FailurePolicy.classify(
-      rawMessage,
-      null,
-      null,
-      usedRetries,
-      MAX_CALLBACK_AUTO_RETRIES,
-    );
-    const summary =
-      classified.failReason === "context_overflow"
-        ? "任务上下文超出模型长度上限，请压缩或新开会话后重试。"
-        : classified.isRetryable
-          ? `后台任务遇到临时异常（${rawMessage.slice(0, 120)}），可收窄范围重试。`
-          : "后台执行异常中断，请检查或直接发消息继续。";
-
-    finalizeWorkerFailure(ctx, {
-      ...baseFailure,
-      failReason: classified.failReason === "timeout" ? "timeout" : "internal_error",
-      summary,
-      blocker: classified.blocker,
-      retryBudget: classified.retryBudget,
-      blockedToolAttempts: [],
+    handleWorkerLifecycleCatch({
+      ctx,
+      workerId,
+      error,
+      aborted: controller.signal.aborted,
+      livenessAbortReason: tracker.getLivenessAbortReason(),
+      timedOutCause: tracker.getTimedOutCause(),
+      baseFailure,
     });
     return { finished: false, blockedToolAttempts: [] };
   }
@@ -573,7 +630,6 @@ export async function runWorkerLifecycleTurn(
 
 export async function runWorkerInBackgroundWithSlots(
   ctx: DeskRuntimeContext,
-  slots: SessionSlots,
   workerSessionId: string,
   task: string,
 ): Promise<void> {
@@ -598,9 +654,10 @@ export async function runWorkerInBackgroundWithSlots(
   if (!setup) return;
 
   const controller = new AbortController();
-  const livenessState = slots.liveness.createState({
+  const livenessState = LivenessPolicy.createState({
     threadId: workerSessionId,
     sessionKind: "worker",
+    nowMs: performance.now(),
     limits: {
       ...ctx.readWatchdogLimits(),
       maxLlmTurns: parsePositiveIntEnv(ctx.env.DESK_MAX_LLM_TURNS) ?? 48,
@@ -683,7 +740,7 @@ export async function runWorkerInBackgroundWithSlots(
     topicId: setup.topic.id,
   });
   try {
-    await runWorkerLifecycleTurn(ctx, slots, {
+    await runWorkerLifecycleTurn(ctx, {
       worker: setup.worker,
       topic: setup.topic,
       runId: setup.runId,

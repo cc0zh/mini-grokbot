@@ -22,143 +22,154 @@ import {
   secretarySessionSchema,
   sessionKindSchema,
   type Topic,
-  topicSchema,
   type UserMessage,
   userMessageSchema,
-  V1_CAPABILITY_PACK_IDS,
   type WorkerReceipt,
   type WorkerSession,
   type WorkerState,
   workerReceiptSchema,
   workerSessionSchema,
 } from "../contracts/index.js";
-import {
-  createAttentionRow,
-  createScheduleRow,
-  listAttentionRows,
-  recordScheduleRunRow,
-  resolveAttentionRow,
-  updateScheduleRow,
-} from "./desk-aux.js";
-import { migrateTopicMemoryDocIfNeeded } from "./memory.js";
-import {
-  attentionFromRow,
-  nowIso,
-  scheduleFromRow,
-  secretaryFromRow,
-  topicFromRow,
-  workerFromRow,
-} from "./row-mappers.js";
-import { type FencedCommitResult, runFencedCommit } from "./runtime-state.js";
+import { nowIso, secretaryFromRow, workerFromRow } from "./row-mappers.js";
+export type FencedCommitResult<T> =
+  | { committed: true; value: T }
+  | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
+
 import { decodeText, encodeText, stmt } from "./storage-text.js";
+import { TopicStore } from "./topic-store.js";
+
+/** Sole SQL write mutations for the threads table (Write Fan-in = 1). */
+export const threadMutations = Object.freeze({
+  saveTaskMeta(
+    db: DatabaseSync,
+    taskId: string,
+    metaJson: string,
+    lastHeartbeatAt: string | null,
+    undeliveredCompletion: boolean,
+    updatedAt: string,
+  ): void {
+    stmt(
+      db,
+      `UPDATE threads
+       SET meta_json = ?, last_heartbeat_at = ?, undelivered_completion = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(metaJson, lastHeartbeatAt, undeliveredCompletion ? 1 : 0, updatedAt, taskId);
+  },
+
+  touchTaskHeartbeat(db: DatabaseSync, taskId: string, ts: string): void {
+    stmt(db, "UPDATE threads SET last_heartbeat_at = ?, updated_at = ? WHERE id = ?").run(
+      ts,
+      ts,
+      taskId,
+    );
+  },
+
+  setTaskUndeliveredCompletion(
+    db: DatabaseSync,
+    taskId: string,
+    undelivered: boolean,
+    ts: string,
+  ): void {
+    stmt(db, "UPDATE threads SET undelivered_completion = ?, updated_at = ? WHERE id = ?").run(
+      undelivered ? 1 : 0,
+      ts,
+      taskId,
+    );
+  },
+
+  insertStandaloneSession(
+    db: DatabaseSync,
+    session: {
+      id: string;
+      name: string;
+      topicId: string | null;
+      parentThreadId: string | null;
+      handoffSummary: string | null;
+      createdAt: string;
+      updatedAt: string;
+    },
+  ): void {
+    stmt(
+      db,
+      `INSERT INTO threads (
+         id, name, session_kind, topic_id, parent_thread_id, worker_state,
+         last_receipt_json, handoff_summary, handoff_boundary_msg_id, archived_at, created_at, updated_at
+       ) VALUES (?, ?, 'standalone', ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?)`,
+    ).run(
+      session.id,
+      session.name,
+      session.topicId,
+      session.parentThreadId,
+      encodeText(session.handoffSummary ?? ""),
+      session.createdAt,
+      session.updatedAt,
+    );
+  },
+
+  setHandoffBoundary(
+    db: DatabaseSync,
+    threadId: string,
+    handoffSummary: string,
+    boundaryMsgId: string | null,
+    ts: string,
+  ): void {
+    stmt(
+      db,
+      `UPDATE threads
+       SET handoff_summary = ?, handoff_boundary_msg_id = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(encodeText(handoffSummary), boundaryMsgId, ts, threadId);
+  },
+
+  archiveStandaloneSession(db: DatabaseSync, threadId: string, ts: string): void {
+    stmt(db, "UPDATE threads SET archived_at = ?, updated_at = ? WHERE id = ?").run(
+      ts,
+      ts,
+      threadId,
+    );
+  },
+
+  setAutoRetryCount(db: DatabaseSync, workerSessionId: string, count: number, ts: string): void {
+    stmt(db, "UPDATE threads SET auto_retry_count = ?, updated_at = ? WHERE id = ?").run(
+      count,
+      ts,
+      workerSessionId,
+    );
+  },
+
+  resetAllAutoRetryCounts(db: DatabaseSync, ts: string): void {
+    stmt(db, "UPDATE threads SET auto_retry_count = 0, updated_at = ?").run(ts);
+  },
+
+  bumpThreadEpoch(db: DatabaseSync, threadId: string, ts: string): number {
+    const row = stmt(
+      db,
+      "UPDATE threads SET run_epoch = run_epoch + 1, updated_at = ? WHERE id = ? RETURNING run_epoch",
+    ).get(ts, threadId);
+    return row ? Number(row.run_epoch ?? 0) : 0;
+  },
+});
 
 export class CommandDeskStore {
   private txDepth = 0;
+  private readonly topics: TopicStore;
 
-  constructor(private readonly db: DatabaseSync) {}
-
-  createTopic(input: {
-    id?: string;
-    title: string;
-    capabilityPackIds?: readonly CapabilityPackId[];
-    autoDispatch?: boolean;
-    memoryDoc?: string;
-    workspacePath?: string | null;
-    stages?: readonly string[];
-  }): Topic {
-    const ts = nowIso();
-    const topic = topicSchema.parse({
-      id: input.id ?? randomUUID(),
-      title: input.title,
-      capabilityPackIds: [...(input.capabilityPackIds ?? V1_CAPABILITY_PACK_IDS)],
-      autoDispatch: input.autoDispatch ?? false,
-      memoryDoc: "",
-      workspacePath: input.workspacePath ?? null,
-      stages: [...(input.stages ?? [])],
-      archivedAt: null,
-      createdAt: ts,
-      updatedAt: ts,
-    });
-    stmt(
-      this.db,
-      `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, workspace_path, stages_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      topic.id,
-      encodeText(topic.title),
-      JSON.stringify(topic.capabilityPackIds),
-      topic.autoDispatch ? 1 : 0,
-      encodeText(topic.memoryDoc),
-      topic.workspacePath,
-      JSON.stringify(topic.stages),
-      topic.createdAt,
-      topic.updatedAt,
-    );
-    if (input.memoryDoc?.trim()) {
-      migrateTopicMemoryDocIfNeeded(this.db, {
-        topicId: topic.id,
-        memoryDoc: input.memoryDoc,
-        createdAt: topic.createdAt,
-      });
-    }
-    return topic;
+  constructor(private readonly db: DatabaseSync) {
+    this.topics = new TopicStore(db);
   }
 
-  getTopic(topicId: string): Topic | null {
-    const row = stmt(this.db, "SELECT * FROM topics WHERE id = ?").get(topicId);
-    return row ? topicFromRow(row) : null;
-  }
-
-  listTopics(): Topic[] {
-    return stmt(this.db, "SELECT * FROM topics ORDER BY rowid").all().map(topicFromRow);
-  }
-
-  updateTopic(
-    topicId: string,
-    patch: {
-      title?: string;
-      autoDispatch?: boolean;
-      capabilityPackIds?: readonly CapabilityPackId[];
-      memoryDoc?: string;
-      workspacePath?: string | null;
-      stages?: string[];
-      archived?: boolean;
-    },
-  ): Topic | null {
-    const existing = this.getTopic(topicId);
-    if (!existing) return null;
-    const ts = nowIso();
-    const nextArchivedAt =
-      patch.archived === true
-        ? (existing.archivedAt ?? ts)
-        : patch.archived === false
-          ? null
-          : existing.archivedAt;
-    const nextAutoDispatch = patch.autoDispatch ?? existing.autoDispatch;
-    const nextCapabilityPackIds = patch.capabilityPackIds
-      ? [...patch.capabilityPackIds]
-      : existing.capabilityPackIds;
-    const row = stmt(
-      this.db,
-      `UPDATE topics
-       SET title = ?, auto_dispatch = ?, capability_pack_ids = ?, memory_doc = ?, workspace_path = ?, stages_json = ?, archived_at = ?, updated_at = ?
-       WHERE id = ? RETURNING *`,
-    ).get(
-      encodeText(patch.title ?? existing.title),
-      nextAutoDispatch ? 1 : 0,
-      JSON.stringify(nextCapabilityPackIds),
-      encodeText(patch.memoryDoc ?? existing.memoryDoc),
-      patch.workspacePath !== undefined ? patch.workspacePath : existing.workspacePath,
-      JSON.stringify(patch.stages ?? existing.stages),
-      nextArchivedAt,
-      ts,
-      topicId,
-    );
-    return row ? topicFromRow(row) : null;
-  }
-
+  createTopic = (input: Parameters<TopicStore["createTopic"]>[0]): Topic =>
+    this.topics.createTopic(input);
+  getTopic = (topicId: string): Topic | null => this.topics.getTopic(topicId);
+  listTopics = (): Topic[] => this.topics.listTopics();
+  updateTopic = (topicId: string, patch: Parameters<TopicStore["updateTopic"]>[1]): Topic | null =>
+    this.topics.updateTopic(topicId, patch);
+  getTopicFocusLease = (topicId: string): number | null => this.topics.getTopicFocusLease(topicId);
+  setTopicFocusLease = (topicId: string, expiresAtMs: number): void =>
+    this.topics.setTopicFocusLease(topicId, expiresAtMs);
+  deleteTopicFocusLease = (topicId: string): void => this.topics.deleteTopicFocusLease(topicId);
   getTopicCapabilityPackIds(topicId: string): readonly CapabilityPackId[] {
-    return this.getTopic(topicId)?.capabilityPackIds ?? [];
+    return this.topics.getTopic(topicId)?.capabilityPackIds ?? [];
   }
 
   ensureSecretarySession(name = "秘书控制台"): SecretarySession {
@@ -622,10 +633,7 @@ export class CommandDeskStore {
     });
   }
 
-  getAttentionItem(id: string): AttentionItem | null {
-    const row = stmt(this.db, "SELECT * FROM attention_items WHERE id = ?").get(id);
-    return row ? attentionFromRow(row) : null;
-  }
+  getAttentionItem = (id: string): AttentionItem | null => this.topics.getAttentionItem(id);
 
   appendUserMessage(threadId: string, text: string): string {
     const id = randomUUID();
@@ -637,76 +645,47 @@ export class CommandDeskStore {
     return id;
   }
 
-  createAttentionItem = (input: Parameters<typeof createAttentionRow>[1]) =>
-    createAttentionRow(this.db, input);
-  listAttentionItems = (filter?: Parameters<typeof listAttentionRows>[1]) =>
-    listAttentionRows(this.db, filter);
+  createAttentionItem = (input: Parameters<TopicStore["createAttentionItem"]>[0]) =>
+    this.topics.createAttentionItem(input);
+  listAttentionItems = (filter?: Parameters<TopicStore["listAttentionItems"]>[0]) =>
+    this.topics.listAttentionItems(filter);
   resolveAttentionItem = (id: string, status: "resolved" | "dismissed") =>
-    resolveAttentionRow(this.db, id, status);
-
-  findOpenAttentionForWorker(
+    this.topics.resolveAttentionItem(id, status);
+  findOpenAttentionForWorker = (
     workerSessionId: string,
     type: AttentionItemType,
     blocker?: string,
-  ): AttentionItem | null {
-    const rows = stmt(
-      this.db,
-      "SELECT * FROM attention_items WHERE worker_session_id = ? AND type = ? AND status = 'open' ORDER BY created_at DESC",
-    )
-      .all(workerSessionId, type)
-      .map(attentionFromRow);
-    if (!blocker) return rows[0] ?? null;
-    return rows.find((item) => item.payload.blocker === blocker) ?? null;
-  }
-
-  resolveOpenAttentionForWorker(
+  ): AttentionItem | null => this.topics.findOpenAttentionForWorker(workerSessionId, type, blocker);
+  resolveOpenAttentionForWorker = (
     workerSessionId: string,
     type: AttentionItemType,
     status: "resolved" | "dismissed",
-  ): number {
-    const ts = nowIso();
-    const res = stmt(
-      this.db,
-      "UPDATE attention_items SET status = ?, resolved_at = ?, updated_at = ? WHERE worker_session_id = ? AND type = ? AND status = 'open'",
-    ).run(status, ts, ts, workerSessionId, type);
-    return Number(res.changes);
-  }
+  ): number => this.topics.resolveOpenAttentionForWorker(workerSessionId, type, status);
 
-  createSchedule = (input: Parameters<typeof createScheduleRow>[1]) =>
-    createScheduleRow(this.db, input);
-  getSchedule(id: string): Schedule | null {
-    const row = stmt(this.db, "SELECT * FROM schedules WHERE id = ?").get(id);
-    return row ? scheduleFromRow(row) : null;
-  }
-  listSchedules(topicId?: string): Schedule[] {
-    const rows = topicId
-      ? stmt(this.db, "SELECT * FROM schedules WHERE topic_id = ? ORDER BY rowid").all(topicId)
-      : stmt(this.db, "SELECT * FROM schedules ORDER BY rowid").all();
-    return rows.map(scheduleFromRow);
-  }
-  listDueSchedules(nowIsoStr: string): Schedule[] {
-    return stmt(
-      this.db,
-      "SELECT * FROM schedules WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at ASC",
-    )
-      .all(nowIsoStr)
-      .map(scheduleFromRow);
-  }
+  createSchedule = (input: Parameters<TopicStore["createSchedule"]>[0]) =>
+    this.topics.createSchedule(input);
+  getSchedule = (id: string): Schedule | null => this.topics.getSchedule(id);
+  listSchedules = (topicId?: string): Schedule[] => this.topics.listSchedules(topicId);
+  listDueSchedules = (nowIsoStr: string): Schedule[] => this.topics.listDueSchedules(nowIsoStr);
   updateScheduleStatus = (id: string, status: ScheduleStatus, nextRunAt?: string | null) =>
-    updateScheduleRow(this.db, id, status, nextRunAt);
-  deleteSchedule(id: string): boolean {
-    return Number(stmt(this.db, "DELETE FROM schedules WHERE id = ?").run(id).changes) > 0;
-  }
-
-  recordScheduleRun = (id: string, input: Parameters<typeof recordScheduleRunRow>[2]) =>
-    recordScheduleRunRow(this.db, id, input);
+    this.topics.updateScheduleStatus(id, status, nextRunAt);
+  deleteSchedule = (id: string): boolean => this.topics.deleteSchedule(id);
+  recordScheduleRun = (id: string, input: Parameters<TopicStore["recordScheduleRun"]>[1]) =>
+    this.topics.recordScheduleRun(id, input);
 
   fencedTransaction<T>(
     threadId: string,
     expectedEpoch: number,
     operation: () => T,
   ): FencedCommitResult<T> {
-    return this.transaction(() => runFencedCommit(this.db, threadId, expectedEpoch, operation));
+    return this.transaction(() => {
+      const row = stmt(this.db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
+      const actualEpoch = row ? Number(row.run_epoch ?? 0) : -1;
+      if (actualEpoch !== expectedEpoch) {
+        return { committed: false, code: "stale_epoch", expectedEpoch, actualEpoch } as const;
+      }
+      return { committed: true, value: operation() } as const;
+    });
   }
 
   transaction<T>(operation: () => T, begin = "BEGIN IMMEDIATE"): T {
