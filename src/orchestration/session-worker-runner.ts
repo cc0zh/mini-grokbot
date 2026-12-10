@@ -14,6 +14,7 @@ import {
 import {
   bumpThreadEpoch,
   getAutoRetryCount,
+  getThreadEpoch,
   isThreadEpochCurrent,
   setAutoRetryCount,
 } from "../state/runtime-state.js";
@@ -90,6 +91,8 @@ export async function executeWorkerTurnWithSlots(
   req: WorkerTurnRequest,
 ): Promise<WorkerTurnOutcome> {
   const { worker, topic, runId, task, signal, isHumanTakeover, expectedEpoch } = req;
+  const effectiveExpectedEpoch =
+    expectedEpoch ?? ctx.store.transaction(() => getThreadEpoch(ctx.db, worker.id), "BEGIN");
   const { workerHistory, handoffSummary, recentCheckpoints, recalled } = ctx.store.transaction(
     () => {
       const taskMeta = getTaskMeta(ctx.db, worker.id);
@@ -142,10 +145,7 @@ export async function executeWorkerTurnWithSlots(
         if (!stageCheck.ok) return stageCheck;
       }
       const updated = ctx.store.transaction(() => {
-        if (
-          expectedEpoch !== undefined &&
-          !isThreadEpochCurrent(ctx.db, worker.id, expectedEpoch)
-        ) {
+        if (!isThreadEpochCurrent(ctx.db, worker.id, effectiveExpectedEpoch)) {
           return null;
         }
         return updateTaskMeta(ctx.db, topic.stages, worker.id, patch);
@@ -172,13 +172,11 @@ export async function executeWorkerTurnWithSlots(
       if (createdMemoryIds.length >= MAX_WORKER_UPSERTS_PER_RUN) {
         return { ok: false, code: "memory_upsert_limit_reached" };
       }
-      if (expectedEpoch !== undefined) {
-        const cur = ctx.store.transaction(
-          () => isThreadEpochCurrent(ctx.db, worker.id, expectedEpoch),
-          "BEGIN",
-        );
-        if (!cur) return { ok: false, code: "stale_epoch" };
-      }
+      const cur = ctx.store.transaction(
+        () => isThreadEpochCurrent(ctx.db, worker.id, effectiveExpectedEpoch),
+        "BEGIN",
+      );
+      if (!cur) return { ok: false, code: "stale_epoch" };
       const res = upsertAgentMemoryOp(ctx, {
         ...args,
         actorRole: "worker",
@@ -269,13 +267,10 @@ export async function executeWorkerTurnWithSlots(
     } satisfies WorkerTurnOutcome;
   };
 
-  if (expectedEpoch !== undefined) {
-    const fenced = ctx.store.fencedTransaction(worker.id, expectedEpoch, commitOp);
-    return fenced.committed
-      ? fenced.value
-      : { ...baseOutcome, staleEpoch: true, assistantMessage: null, updatedWorker: worker };
-  }
-  return ctx.store.transaction(commitOp);
+  const fenced = ctx.store.fencedTransaction(worker.id, effectiveExpectedEpoch, commitOp);
+  return fenced.committed
+    ? fenced.value
+    : { ...baseOutcome, staleEpoch: true, assistantMessage: null, updatedWorker: worker };
 }
 
 export async function runWorkerLifecycleTurn(
@@ -464,7 +459,10 @@ export async function runWorkerLifecycleTurn(
         );
       }
     });
-    if (failedFenced.committed && profile.enqueuesWorkerCallback) {
+    if (!failedFenced.committed) {
+      return { finished: false, blockedToolAttempts: [] };
+    }
+    if (profile.enqueuesWorkerCallback) {
       ctx.enqueueDeskUpdate(`worker:${workerId}`, {
         kind: "worker_error",
         wakeSecretary: true,

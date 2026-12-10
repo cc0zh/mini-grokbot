@@ -322,6 +322,8 @@ try {
         ]);
       } else if (userStr.includes("再加一条压测数字")) {
         await sseText(res, "已直通更新 resume/v1.md，新增压测 P99 指标。");
+      } else if (userStr.includes("resume/v1.md")) {
+        await sseText(res, "已完成 resume/v1.md 优化与「简历」阶段推进。");
       } else if (userStr.includes("notes/round2.md")) {
         await sseText(res, "已完成第二轮追问要点编写。");
       } else if (userStr.includes("分布式滑窗+Lua脚本")) {
@@ -331,8 +333,6 @@ try {
           delayMs: 25,
           chunkSize: 6,
         });
-      } else if (userStr.includes("resume/v1.md")) {
-        await sseText(res, "已完成 resume/v1.md 优化与「简历」阶段推进。");
       } else {
         await sseText(res, "已完成冲刺笔记创建。");
       }
@@ -671,7 +671,7 @@ try {
       ),
     );
 
-    // 2c) Bypass takeover into Worker -> human_taken_over -> Secretary & schedule backoff
+    // 2c) Direct human foreground turn on Worker -> non-sticky done + auto checkpoint; then backward-compat human_taken_over backoff
     await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
     await page.getByTestId("worker-control-bar").waitFor({ state: "visible" });
     await page
@@ -679,26 +679,50 @@ try {
       .fill("我自己来补充：把限流方案改成优先讲分布式滑窗+Lua脚本，并更新 notes/sprint.md");
     await page.getByTestId("desk-send-btn").click();
 
+    await page.waitForFunction(
+      () =>
+        (document.querySelector('[data-testid="worker-timeline"]')?.textContent ?? "").includes(
+          "已按你的要求原地更新冲刺笔记",
+        ),
+      null,
+      { timeout: 10_000 },
+    );
+    await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="done"]', {
+      timeout: 10_000,
+    });
+    const dbAfterHumanTurn = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = dbAfterHumanTurn
+        .prepare("SELECT worker_state FROM threads WHERE id = ?")
+        .get(interviewWorkerId);
+      assert.equal(
+        row?.worker_state,
+        "done",
+        "human foreground turn on worker must settle cleanly to done (non-sticky)",
+      );
+    } finally {
+      dbAfterHumanTurn.close();
+    }
+
+    // Backward-compat: explicit human_taken_over state shows hand-back-btn and enforces Secretary/Schedule backoff
+    const dbSetTakeover = new DatabaseSync(dbPath);
+    try {
+      dbSetTakeover
+        .prepare("UPDATE threads SET worker_state = 'human_taken_over' WHERE id = ?")
+        .run(interviewWorkerId);
+      dbSetTakeover
+        .prepare("UPDATE topics SET focus_expires_at_ms = NULL WHERE id = 'topic-interview'")
+        .run();
+    } finally {
+      dbSetTakeover.close();
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
     await page.waitForSelector(
       '[data-testid="worker-control-bar"][data-worker-state="human_taken_over"]',
     );
     await page.getByTestId("hand-back-btn").waitFor({ state: "visible" });
-    await page.waitForFunction(() =>
-      (document.querySelector('[data-testid="worker-timeline"]')?.textContent ?? "").includes(
-        "分布式滑窗+Lua脚本",
-      ),
-    );
     await snap(page, "03-human-takeover.png");
-
-    const dbTakeover = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const row = dbTakeover
-        .prepare("SELECT worker_state FROM threads WHERE id = ?")
-        .get(interviewWorkerId);
-      assert.equal(row?.worker_state, "human_taken_over");
-    } finally {
-      dbTakeover.close();
-    }
 
     // Schedule dispatch backoff while worker is human_taken_over
     const schedCreate = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
@@ -956,11 +980,23 @@ try {
       const postData = res.request().postData() ?? "";
       return postData.includes('"rewind_checkpoint"') && !postData.includes('"dryRun":true');
     });
-    await stageUi.rewindFirstCheckpoint({
-      mode: "files_and_context",
-      beforeConfirm: () => snap(page, "07-rewind-confirm-panel.png"),
-    });
+    const v2RewindBtn = page
+      .getByTestId("stage-node-drawer")
+      .locator("div.rounded-xl", { hasText: "已完成 resume/v1.md 优化" })
+      .locator('[data-testid^="drawer-rewind-"]')
+      .first();
+    await v2RewindBtn.scrollIntoViewIfNeeded();
+    await v2RewindBtn.click();
+    await page.getByTestId("drawer-rewind-confirm-panel").waitFor({ state: "visible" });
+    await snap(page, "07-rewind-confirm-panel.png");
+    const confirmBtn = page.getByTestId("drawer-rewind-confirm-btn");
+    await confirmBtn.scrollIntoViewIfNeeded();
+    await confirmBtn.click();
     const rewindRes = await rewindResPromise;
+    await page.waitForFunction(() => {
+      const text = document.querySelector('[data-testid="stage-node-drawer"]')?.textContent ?? "";
+      return text.includes("回退至检查点");
+    });
     assert.equal(rewindRes.status(), 200, "rewind checkpoint API must return 200");
     const rewindBody = await rewindRes.json();
     assert.equal(rewindBody.mode, "files_and_context", "rewind mode must be files_and_context");

@@ -47,7 +47,7 @@
     "scripts/verify/cases/v2-production-hardening.mjs -> dist/runtime/tools.js",
     "scripts/verify/cases/web-fallback.mjs -> dist/runtime/web-capabilities.js"
   ],
-  "schemaVersion": 19,
+  "schemaVersion": 20,
   "tables": [
     "attention_items",
     "bots",
@@ -77,6 +77,7 @@
     "read_project_file (read)",
     "request_user_decision (control)",
     "run_project_script (write)",
+    "steer_worker (control)",
     "stop_worker (control)",
     "update_task_progress (control)",
     "web_fetch (read)",
@@ -224,6 +225,7 @@
     "secretaryControlToolIdSchema": [
       "create_topic",
       "dispatch_worker",
+      "steer_worker",
       "stop_worker",
       "get_worker_receipt",
       "manage_schedule",
@@ -232,6 +234,7 @@
     "secretaryToolIdSchema": [
       "create_topic",
       "dispatch_worker",
+      "steer_worker",
       "stop_worker",
       "get_worker_receipt",
       "manage_schedule",
@@ -243,6 +246,12 @@
       "secretary",
       "standalone",
       "worker"
+    ],
+    "sessionLoopTerminalStatusSchema": [
+      "completed",
+      "truncated",
+      "aborted",
+      "error"
     ],
     "stageLoopReviewStateSchema": [
       "none",

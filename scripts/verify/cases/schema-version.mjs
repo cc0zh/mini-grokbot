@@ -72,7 +72,7 @@ async function runChild(dbPath) {
 export default async function verifySchemaVersion() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schema-"));
   try {
-    for (const version of [0, 1, 2, 3, 10, 12, 20]) {
+    for (const version of [0, 1, 2, 3, 10, 12, 21]) {
       const dbPath = join(dir, `legacy-v${version}.sqlite`);
       const fixture = new DatabaseSync(dbPath);
       try {
@@ -95,7 +95,10 @@ export default async function verifySchemaVersion() {
         result.stderr.includes("删除数据库文件"),
         `stderr names the remedy (删除数据库文件); got: ${result.stderr}`,
       );
-      assert.match(result.stderr, new RegExp(`数据库版本 ${version} 不兼容（需要 19）`));
+      assert.match(
+        result.stderr,
+        new RegExp(`数据库版本 ${version} 不兼容（需要 ${SCHEMA_VERSION}）`),
+      );
       assert.equal(after, before, "DB file bytes unchanged");
       const check = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -128,11 +131,20 @@ export default async function verifySchemaVersion() {
       opened.close();
     }
 
-    // Schema v19 invariants: STRICT tables, FTS5, no retired tables, unique secretary index, CHECK constraints, FKs, idempotent reopen
-    const v19Path = join(dir, "v19-invariants.sqlite");
-    const v19Db = openDatabase(v19Path);
+    // Schema v20 invariants: STRICT tables, threads.run_epoch, FTS5, no retired tables, unique secretary index, CHECK constraints, FKs, idempotent reopen
+    const v20Path = join(dir, "v20-invariants.sqlite");
+    const v19Db = openDatabase(v20Path);
     try {
+      assert.equal(SCHEMA_VERSION, 20);
       assert.equal(v19Db.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      const freshThreadCols = v19Db
+        .prepare("PRAGMA table_info(threads)")
+        .all()
+        .map((r) => String(r.name));
+      assert(
+        freshThreadCols.includes("run_epoch"),
+        "fresh v20 DB threads table must include run_epoch column",
+      );
       assert.equal(
         String(v19Db.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
         "wal",
@@ -218,12 +230,77 @@ export default async function verifySchemaVersion() {
       v19Db.close();
     }
 
-    const reopened = openDatabase(v19Path);
+    const reopened = openDatabase(v20Path);
     try {
       assert.equal(reopened.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
       assert.deepEqual(reopened.prepare("PRAGMA foreign_key_check").all(), []);
     } finally {
       reopened.close();
+    }
+
+    // Verify v19 -> v20 migration adds threads.run_epoch cleanly
+    const migratePath = join(dir, "v19-to-v20.sqlite");
+    const legacyV19 = new DatabaseSync(migratePath);
+    try {
+      legacyV19.exec(`
+        CREATE TABLE topics (
+          id TEXT PRIMARY KEY NOT NULL,
+          title TEXT NOT NULL,
+          capability_pack_ids TEXT NOT NULL DEFAULT '[]',
+          auto_dispatch INTEGER NOT NULL DEFAULT 0,
+          memory_doc TEXT NOT NULL DEFAULT '',
+          workspace_path TEXT,
+          stages_json TEXT NOT NULL DEFAULT '[]',
+          focus_expires_at_ms INTEGER,
+          archived_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          session_kind TEXT NOT NULL DEFAULT 'worker',
+          topic_id TEXT REFERENCES topics(id),
+          parent_thread_id TEXT REFERENCES threads(id),
+          worker_state TEXT,
+          last_receipt_json TEXT,
+          handoff_summary TEXT,
+          handoff_boundary_msg_id TEXT,
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          last_heartbeat_at TEXT,
+          undelivered_completion INTEGER NOT NULL DEFAULT 0,
+          takeover_baseline_msg_id TEXT,
+          auto_retry_count INTEGER NOT NULL DEFAULT 0,
+          archived_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO topics (id, title, created_at, updated_at)
+        VALUES ('t-mig', '"迁移测试"', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        INSERT INTO threads (id, name, session_kind, topic_id, worker_state, created_at, updated_at)
+        VALUES ('w-mig', 'Worker', 'worker', 't-mig', 'idle', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        PRAGMA user_version = 19;
+      `);
+    } finally {
+      legacyV19.close();
+    }
+    const migratedDb = openDatabase(migratePath);
+    try {
+      assert.equal(migratedDb.prepare("PRAGMA user_version").get().user_version, SCHEMA_VERSION);
+      const migratedCols = migratedDb
+        .prepare("PRAGMA table_info(threads)")
+        .all()
+        .map((r) => String(r.name));
+      assert(
+        migratedCols.includes("run_epoch"),
+        "v19 -> v20 migration must add threads.run_epoch column",
+      );
+      const migratedRow = migratedDb
+        .prepare("SELECT run_epoch FROM threads WHERE id = 'w-mig'")
+        .get();
+      assert.equal(Number(migratedRow?.run_epoch), 0);
+    } finally {
+      migratedDb.close();
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

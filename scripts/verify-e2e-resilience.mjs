@@ -621,40 +621,29 @@ try {
       await page.getByTestId(`rail-dismiss-${stalledAttentionId}`).click();
       await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
 
-      // 3c) human_taken_over mutual exclusion: bypass intervention silences watchdog.
-      await page.getByTestId("topic-selector").click();
-      await page.getByTestId("topic-option-topic-research").click();
-      await page.getByTestId("desk-input").fill("模拟卡死：验证接管强互斥不误报超时");
-      await page.getByTestId("desk-send-btn").click();
-
-      await page.waitForSelector(
-        `[data-testid="nav-worker-${researchWorker.id}"][data-worker-status="running"]`,
-        { timeout: 10_000 },
-      );
-
+      // 3c) Direct human foreground message on stalled worker settles cleanly to done and silences watchdog.
       await page.getByTestId(`nav-worker-${researchWorker.id}`).click();
       await page.getByTestId("worker-control-bar").waitFor({ state: "visible", timeout: 10_000 });
       await page.getByTestId("desk-input").fill("旁路接管：先停下自动调研，由我直接接手");
       await page.getByTestId("desk-send-btn").click();
-      await page.waitForSelector(
-        '[data-testid="worker-control-bar"][data-worker-state="human_taken_over"]',
-        { timeout: 10_000 },
-      );
+      await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="done"]', {
+        timeout: 10_000,
+      });
 
       // Sleep beyond DESK_WORKER_HARD_TIMEOUT_MS (2200ms) and assert zero timeout pollution.
       await page.waitForTimeout(2600);
       assert.equal(
         await page.getByTestId("desk-right-rail").getAttribute("data-empty"),
         "true",
-        "human_taken_over must silence watchdog with zero STALLED_OR_ERROR cards",
+        "human foreground turn must settle cleanly with zero STALLED_OR_ERROR cards",
       );
       const afterMutualEx = await apiJson(runningA.origin, token, "/api/v1/desk");
       const afterWorker = afterMutualEx.data.topics
         .find((t) => t.id === "topic-research")
         ?.workers.find((w) => w.id === researchWorker.id);
-      assert.equal(afterWorker?.workerState, "human_taken_over");
+      assert.equal(afterWorker?.workerState, "done");
 
-      return "transient 500 auto-retry (1x) -> watchdog STALLED_OR_ERROR card -> human_taken_over silenced watchdog";
+      return "transient 500 auto-retry (1x) -> watchdog STALLED_OR_ERROR card -> human foreground turn settled to done without watchdog pollution";
     },
   );
 

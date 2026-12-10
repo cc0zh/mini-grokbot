@@ -90,6 +90,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
   let approvedWorkerPrompt = "";
   let softSteerAborted = false;
   let softSteerSeenInRun = false;
+  let softSteerEntered = false;
   let siblingDispatchResult = null;
 
   let bgWorkerEnteredResolve = null;
@@ -201,6 +202,35 @@ export default async function verifySecretaryCoworkerEmpirical() {
         return;
       }
 
+      if (allText.includes("SCENARIO_B_SIBLING_TASK")) {
+        await sseText(res, "同主题兄弟任务独立执行完成。");
+        return;
+      }
+
+      if (allText.includes("SCENARIO_B_SOFT_STEER")) {
+        if (!softSteerEntered) {
+          softSteerEntered = true;
+          bgWorkerEnteredResolve();
+          res.on("close", () => {
+            if (!res.writableFinished) {
+              softSteerAborted = true;
+            }
+          });
+          await bgWorkerRelease;
+          if (!res.writableEnded && !res.destroyed) {
+            await sseToolCalls(res, [
+              { name: "find_project_files", arguments: { pattern: "*.md" } },
+            ]);
+          }
+          return;
+        }
+        if (allText.includes("顺带核对P99预算")) {
+          softSteerSeenInRun = true;
+        }
+        await sseText(res, "已完成后台任务并吸收中途软纠偏建议。");
+        return;
+      }
+
       if (allText.includes("SCENARIO_A_SURGICAL_EDIT")) {
         if (toolResults.length === 0) {
           await sseToolCalls(res, [{ name: "find_project_files", arguments: { pattern: "*.md" } }]);
@@ -301,34 +331,6 @@ export default async function verifySecretaryCoworkerEmpirical() {
       if (allText.includes("起草上线发布检查清单")) {
         approvedWorkerPrompt = allText;
         await sseText(res, "已按审批补充要求完成上线检查清单。");
-        return;
-      }
-
-      if (allText.includes("SCENARIO_B_SOFT_STEER")) {
-        if (toolResults.length === 0) {
-          bgWorkerEnteredResolve();
-          res.on("close", () => {
-            if (!res.writableFinished) {
-              softSteerAborted = true;
-            }
-          });
-          await bgWorkerRelease;
-          if (!res.writableEnded && !res.destroyed) {
-            await sseToolCalls(res, [
-              { name: "find_project_files", arguments: { pattern: "*.md" } },
-            ]);
-          }
-          return;
-        }
-        if (allText.includes("顺带核对P99预算")) {
-          softSteerSeenInRun = true;
-        }
-        await sseText(res, "已完成后台任务并吸收中途软纠偏建议。");
-        return;
-      }
-
-      if (allText.includes("SCENARIO_B_SIBLING_TASK")) {
-        await sseText(res, "同主题兄弟任务独立执行完成。");
         return;
       }
 
@@ -569,7 +571,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
     );
 
     // =========================================================================
-    // Scenario B3: Narrowed takeover scope (taking over Worker A does NOT lock sibling dispatch)
+    // Scenario B3: Non-sticky human foreground turn settles to done + explicit human_taken_over does NOT lock sibling dispatch
     // =========================================================================
     phase = "scenario_b_takeover";
     const takeoverRes = await api("POST", `/api/v1/desk/sessions/${workerA.id}/messages`, {
@@ -577,7 +579,19 @@ export default async function verifySecretaryCoworkerEmpirical() {
       text: "人工接管接手：我来微调这份旧任务",
     });
     assert.equal(takeoverRes.status, 200);
-    assert.equal(takeoverRes.json.workerSession?.workerState, "human_taken_over");
+    assert(
+      await waitUntil(async () => {
+        if (fixtureError) throw fixtureError;
+        const snap = await api("GET", `/api/v1/desk/sessions/${workerA.id}`);
+        return snap.json.session.workerState === "done";
+      }),
+      "direct human foreground turn on workerA must settle cleanly to done (non-sticky)",
+    );
+
+    // Explicit human_taken_over backward-compat on workerA still allows sibling dispatch
+    service.desk.store.transaction(() => {
+      service.desk.store.updateWorkerState(workerA.id, "human_taken_over");
+    });
 
     phase = "scenario_b_sibling";
     const sendSibling = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
@@ -596,6 +610,11 @@ export default async function verifySecretaryCoworkerEmpirical() {
       siblingDispatchResult.accepted,
       true,
       "taking over one worker must NOT block dispatching a brand-new sibling worker in the same topic",
+    );
+    assert.notEqual(
+      siblingDispatchResult.workerSessionId,
+      workerA.id,
+      "sibling dispatch must create a new worker instead of reusing taken-over workerA",
     );
 
     // =========================================================================

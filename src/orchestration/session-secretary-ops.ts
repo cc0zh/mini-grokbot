@@ -303,7 +303,7 @@ export async function runSecretaryTurnWithSlots(
 
     if (ctx.isClosed() || signal.aborted) {
       if (!ctx.isClosed() && signal.aborted) {
-        ctx.store.transaction(() => {
+        ctx.store.fencedTransaction(threadId, epoch, () => {
           bumpThreadEpoch(ctx.db, threadId);
           ctx.store.failDeskRun(threadId, req.runId, "interrupted");
         });
@@ -435,7 +435,7 @@ export async function runSecretaryTurnWithSlots(
   } catch (error) {
     watchdog.dispose();
     if (!ctx.isClosed()) {
-      ctx.store.transaction(() => {
+      ctx.store.fencedTransaction(threadId, epoch, () => {
         bumpThreadEpoch(ctx.db, threadId);
         ctx.store.failDeskRun(
           threadId,
@@ -568,7 +568,7 @@ export async function drainCallbackQueueWithSlots(
   } catch {
     if (ctx.isClosed()) return;
     const reason = cbController.signal.aborted ? "interrupted" : "internal_error";
-    ctx.store.transaction(() => {
+    ctx.store.fencedTransaction(targetThreadId, setup.epoch, () => {
       bumpThreadEpoch(ctx.db, targetThreadId);
       ctx.store.failDeskRun(targetThreadId, setup.runId, reason);
     });

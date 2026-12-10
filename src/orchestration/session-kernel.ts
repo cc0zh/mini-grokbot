@@ -99,7 +99,7 @@ export function createSessionKernel(
           (cause) => {
             if (ctx.isClosed() || controller.signal.aborted) return;
             controller.abort(new Error(`watchdog_timeout:${cause}`));
-            ctx.store.fencedTransaction(threadId, epoch, () => {
+            const fenced = ctx.store.fencedTransaction(threadId, epoch, () => {
               bumpThreadEpoch(ctx.db, threadId);
               ctx.store.failDeskRun(threadId, runId, "timeout");
               recordWorkerReceipt(
@@ -113,6 +113,7 @@ export function createSessionKernel(
                 { emitAttention: false },
               );
             });
+            if (!fenced.committed) return;
             ctx.emitStreamEvent("desk.run_finished", {
               threadId,
               runId,
@@ -141,10 +142,12 @@ export function createSessionKernel(
         });
       }
     } catch {
-      ctx.store.transaction(() => {
-        bumpThreadEpoch(ctx.db, threadId);
-        ctx.store.failDeskRun(threadId, runId, "internal_error");
-      });
+      if (!ctx.isClosed()) {
+        ctx.store.fencedTransaction(threadId, epoch, () => {
+          bumpThreadEpoch(ctx.db, threadId);
+          ctx.store.failDeskRun(threadId, runId, "internal_error");
+        });
+      }
       ctx.emitStreamEvent("desk.run_finished", {
         threadId,
         runId,

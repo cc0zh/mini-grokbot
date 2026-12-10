@@ -63,7 +63,13 @@ console.log("normalized");
       );
       const msgs = body.messages ?? [];
       const lastMsg = msgs.at(-1);
-      const lastUserText = [...msgs].reverse().find((m) => m.role === "user")?.content ?? "";
+      const msgText = (m) =>
+        typeof m?.content === "string"
+          ? m.content
+          : Array.isArray(m?.content)
+            ? m.content.map((p) => p?.text ?? "").join("")
+            : "";
+      const lastUserText = msgText([...msgs].reverse().find((m) => m.role === "user"));
 
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const chunk = (delta, finish_reason = null) => {
@@ -117,12 +123,6 @@ console.log("normalized");
         }
       } else if (toolNames.has("write_project_file")) {
         const toolResultsCount = msgs.filter((m) => m.role === "tool").length;
-        const msgText = (m) =>
-          typeof m?.content === "string"
-            ? m.content
-            : Array.isArray(m?.content)
-              ? m.content.map((p) => p?.text ?? "").join("")
-              : "";
         const isSecondRun = msgText([...msgs].reverse().find((m) => m.role === "user")).includes(
           "补齐项目量化指标",
         );

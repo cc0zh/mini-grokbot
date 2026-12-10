@@ -231,6 +231,7 @@ export default async function verifyV2ProductionHardening() {
       [
         "create_topic",
         "dispatch_worker",
+        "steer_worker",
         "stop_worker",
         "get_worker_receipt",
         "manage_schedule",
@@ -242,6 +243,7 @@ export default async function verifyV2ProductionHardening() {
     const boundSecretary = bindSecretaryTools({
       createTopic: () => ({ ok: true }),
       dispatchWorker: () => ({ accepted: true }),
+      steerWorker: () => ({ ok: true, accepted: true, delivered: "steered" }),
       stopWorker: () => ({ accepted: true }),
       getWorkerReceipt: () => ({ receipt: null }),
       manageSchedule: () => ({ ok: true }),

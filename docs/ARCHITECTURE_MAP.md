@@ -47,8 +47,8 @@ flowchart LR
   web --> contracts
 ```
 
-- **Schema v19（10 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`memory_items`、`messages`、`runs`、`runtime_queue`、`schedules`、`threads`、`topics`
-- **工具注册表（21 个）**：`create_topic (control)`、`dispatch_worker (control)`、`edit_project_file (write)`、`escalate_to_secretary (control)`、`find_project_files (read)`、`get_worker_receipt (read)`、`grep_project_files (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
+- **Schema v20（10 张 STRICT 表）**：`attention_items`、`bots`、`checkpoints`、`memory_items`、`messages`、`runs`、`runtime_queue`、`schedules`、`threads`、`topics`
+- **工具注册表（22 个）**：`create_topic (control)`、`dispatch_worker (control)`、`edit_project_file (write)`、`escalate_to_secretary (control)`、`find_project_files (read)`、`get_worker_receipt (read)`、`grep_project_files (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`request_user_decision (control)`、`run_project_script (write)`、`steer_worker (control)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
 - **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
 - **HTTP 契约路由（14 条）**：
   - `GET /api/v1/desk (deskSnapshot)`
