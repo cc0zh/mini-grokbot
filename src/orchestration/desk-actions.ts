@@ -329,6 +329,7 @@ export function stopWorkerOp(
       return { ok: false as const, status: 409 as const, code: "worker_human_busy" as const };
     }
     ctx.store.mailbox.bumpThreadEpoch(workerId);
+    ctx.store.mailbox.cancelPendingWorkerAskRelays(workerId);
     ctx.store.updateWorkerState(workerId, "paused");
     ctx.store.failAllRunningRuns(workerId, "interrupted");
     return { ok: true as const };

@@ -48,8 +48,14 @@ interface MutableEvidenceCollector {
   dispatchedWorkers: DispatchedWorkerRecord[];
   changedFiles: Set<string>;
   verificationNotes: string[];
-  decisionRequest: { question: string; options: string[]; summary?: string } | null;
-  escalationRequest: { reason: string; suggestedAction?: string } | null;
+  askRequest: {
+    question: string;
+    options: string[];
+    receiptIds: string[];
+    mustAskHuman: boolean;
+    askId?: string;
+    route?: "secretary_relay" | "human_attention";
+  } | null;
 }
 
 function recordObservedFileChange(
@@ -255,34 +261,38 @@ function bindGatedTurnTools(params: {
       ? { onExecStart: () => toolSpec.handlers.onExecStart?.() }
       : {}),
     ...(toolSpec.handlers.onExecEnd ? { onExecEnd: () => toolSpec.handlers.onExecEnd?.() } : {}),
-    requestUserDecision: (args) => {
+    ...(toolSpec.handlers.inspectReceipt
+      ? { inspectReceipt: (args) => toolSpec.handlers.inspectReceipt?.(args) }
+      : {}),
+    ask: (args) => {
       if (
         request.signal.aborted ||
         (request.livenessCheck !== undefined && !request.livenessCheck())
       ) {
-        return { accepted: false, recorded: false };
+        return { accepted: false, code: "stale_epoch" };
       }
-      collector.decisionRequest = {
-        question: args.question,
-        options: args.options ?? [],
-        ...(args.summary ? { summary: args.summary } : {}),
-      };
-      return { accepted: true, recorded: true };
-    },
-    escalateToSecretary: (args) => {
-      const res = toolSpec.handlers.escalateToSecretary
-        ? toolSpec.handlers.escalateToSecretary(args)
-        : { accepted: false };
+      const res = toolSpec.handlers.ask
+        ? toolSpec.handlers.ask(args)
+        : { accepted: false, route: "human_attention" as const };
       if (res.accepted) {
-        collector.escalationRequest = {
-          reason: args.reason,
-          ...(args.suggestedAction ? { suggestedAction: args.suggestedAction } : {}),
+        collector.askRequest = {
+          question: args.question,
+          options: [...(args.options ?? [])],
+          receiptIds: [...(args.receiptIds ?? [])],
+          mustAskHuman: Boolean(args.mustAskHuman),
+          ...(res.askId ? { askId: res.askId } : {}),
+          ...(res.route ? { route: res.route } : {}),
         };
       }
       return res;
     },
   };
-  const bound = bindWorkerToolsForTopic(toolSpec.topic.id, capabilityRegistry, dataContext);
+  const bound = bindWorkerToolsForTopic(
+    toolSpec.topic.id,
+    capabilityRegistry,
+    dataContext,
+    toolSpec.contextPolicy ?? request.contextPolicy,
+  );
   return { tools: wrapToolsWithGate(bound, gate, toolRisk), gate };
 }
 
@@ -323,6 +333,11 @@ function assembleEnvelopeForSpec(params: {
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const assembled = buildWorkerUserPrompt({
     history: request.history,
+    ...(request.contextPolicy ? { contextPolicy: request.contextPolicy } : {}),
+    ...(request.replayReceipts ? { replayReceipts: request.replayReceipts } : {}),
+    ...(promptSpec.staleReads && promptSpec.staleReads.length > 0
+      ? { staleReads: promptSpec.staleReads }
+      : {}),
     ...(request.handoffSummary ? { handoffSummary: request.handoffSummary } : {}),
     hardRules: request.hardRules,
     ...(promptSpec.memoryIndex.length > 0 ? { memoryIndex: promptSpec.memoryIndex } : {}),
@@ -416,8 +431,7 @@ export function createAgentTurnDriver({
         dispatchedWorkers: [],
         changedFiles: new Set<string>(),
         verificationNotes: [],
-        decisionRequest: null,
-        escalationRequest: null,
+        askRequest: null,
       };
       const { tools, gate, allowedToolNames } = bindGatedTurnTools({
         request,
@@ -498,8 +512,7 @@ export function createAgentTurnDriver({
         dispatchedWorkers: collector.dispatchedWorkers,
         changedFiles: [...collector.changedFiles].slice(0, 32),
         verificationNotes: collector.verificationNotes,
-        decisionRequest: collector.decisionRequest,
-        escalationRequest: collector.escalationRequest,
+        askRequest: collector.askRequest,
       };
 
       return {
@@ -517,6 +530,7 @@ export function createAgentTurnDriver({
           historyOmitted: assembled.historyOmitted,
         },
         evidence,
+        toolExecutions: loopResult.toolExecutions,
       };
     },
   };

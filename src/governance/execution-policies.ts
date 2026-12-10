@@ -3,6 +3,8 @@ import {
   type AttentionItemType,
   type AttentionPayloadMap,
   CHAIN_TIMEOUT_MS,
+  type ContextPolicy,
+  DEFAULT_CONTEXT_POLICY,
   type NeedDecisionPayload,
   type ReadyForReviewPayload,
   RUN_TIMEOUT_MS,
@@ -687,6 +689,8 @@ export interface RoleCapabilities {
     readonly maxToolCalls: number;
   };
   readonly compactionStrategy: CompactionStrategy;
+  readonly defaultContextPolicy: ContextPolicy;
+  readonly supportsAskRelay: boolean;
   readonly captureWorkspaceCheckpoint: boolean;
   readonly recordStructuredReceipt: boolean;
   readonly emitParentNoticeOnDelegatedEnd: boolean;
@@ -697,6 +701,8 @@ export interface RoleCapabilities {
 const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
   livenessDefaults: Object.freeze({ maxLlmTurns: 32, maxToolCalls: 64 }),
   compactionStrategy: "in_place",
+  defaultContextPolicy: "drop",
+  supportsAskRelay: false,
   captureWorkspaceCheckpoint: false,
   recordStructuredReceipt: false,
   emitParentNoticeOnDelegatedEnd: false,
@@ -712,6 +718,8 @@ const STANDALONE_CAPABILITIES: RoleCapabilities = Object.freeze({
 const DATA_PLANE_CAPABILITIES: RoleCapabilities = Object.freeze({
   livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
   compactionStrategy: "in_place",
+  defaultContextPolicy: DEFAULT_CONTEXT_POLICY,
+  supportsAskRelay: true,
   captureWorkspaceCheckpoint: true,
   recordStructuredReceipt: true,
   emitParentNoticeOnDelegatedEnd: true,

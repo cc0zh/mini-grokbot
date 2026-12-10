@@ -132,8 +132,7 @@ function verifyTurnKernelPureReducers() {
           dispatchedWorkers: [],
           changedFiles: ["notes/out.md"],
           verificationNotes: ["node check.js: ok (exit 0)"],
-          decisionRequest: null,
-          escalationRequest: null,
+          askRequest: null,
         },
       });
       assert.equal(synthesized.receipt.status, "done");
@@ -588,8 +587,9 @@ function verifyMidTurnCompleteMediationFencing() {
           }),
           { ok: false, code: "stale_epoch" },
         );
-        assert.deepEqual(hData.escalateToSecretary?.({ reason: `zombie-escalate-${s.tag}` }), {
+        assert.deepEqual(hData.ask?.({ question: `zombie-ask-${s.tag}`, mustAskHuman: true }), {
           accepted: false,
+          route: "human_attention",
           code: "stale_epoch",
         });
         hData.onExecStart?.();

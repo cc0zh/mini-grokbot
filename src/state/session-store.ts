@@ -6,6 +6,8 @@ import {
   type AttentionItemType,
   assistantMessageSchema,
   type CapabilityPackId,
+  type ContextPolicy,
+  contextPolicySchema,
   type EpochFenceToken,
   type Message,
   messageSchema,
@@ -307,6 +309,39 @@ export class SessionStore {
 
   hasThread(threadId: string): boolean {
     return Boolean(stmt(this.db, "SELECT 1 FROM threads WHERE id = ?").get(threadId));
+  }
+
+  getThreadContextPolicy(threadId: string): ContextPolicy | null {
+    const row = stmt(this.db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId);
+    if (!row) return null;
+    try {
+      const meta = JSON.parse(String(row.meta_json ?? "{}")) as Record<string, unknown>;
+      const parsed = contextPolicySchema.safeParse(meta.contextPolicy);
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  setThreadContextPolicy(threadId: string, policy: ContextPolicy): boolean {
+    const row = stmt(this.db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId);
+    if (!row) return false;
+    let meta: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(String(row.meta_json ?? "{}"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      meta = {};
+    }
+    meta.contextPolicy = policy;
+    stmt(this.db, "UPDATE threads SET meta_json = ?, updated_at = ? WHERE id = ?").run(
+      JSON.stringify(meta),
+      nowIso(),
+      threadId,
+    );
+    return true;
   }
 
   getThreadKind(threadId: string): SessionKind | null {

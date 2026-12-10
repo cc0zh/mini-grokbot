@@ -16,6 +16,7 @@ import {
   type SessionActivityEvent,
   type SessionActivityType,
   type SessionProgressCause,
+  type ToolExecutionCapture,
   type TurnTraceCollector,
 } from "../contracts/index.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
@@ -58,6 +59,7 @@ export interface RunSessionLoopResult {
   blockedToolAttempts: DeskBlockedToolAttempt[];
   toolCallCount: number;
   llmTurnCount: number;
+  toolExecutions: ToolExecutionCapture[];
 }
 
 function extractAssistantText(msg: AssistantMessage | null): string {
@@ -108,6 +110,7 @@ function resolveSessionLoopResult(params: {
   blockedToolAttempts: DeskBlockedToolAttempt[];
   toolCallCount: number;
   llmTurnCount: number;
+  toolExecutions: ToolExecutionCapture[];
 }): RunSessionLoopResult {
   const stopReason = params.finalAssistant?.stopReason ?? null;
   const rawError =
@@ -122,6 +125,7 @@ function resolveSessionLoopResult(params: {
     blockedToolAttempts: params.blockedToolAttempts,
     toolCallCount: params.toolCallCount,
     llmTurnCount: params.llmTurnCount,
+    toolExecutions: params.toolExecutions,
   };
   if (params.signal.aborted || params.livenessAborted || stopReason === "aborted") {
     const fallback = params.livenessAborted
@@ -151,7 +155,12 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
   const boundToolNames = new Set(input.tools.map((tool) => tool.name));
   const knownAllowed = input.allowedToolNames ?? boundToolNames;
   const recordedBlockedCallIds = new Set<string>();
-  const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
+  const toolCallsMeta = new Map<
+    string,
+    { startedAt: number; detail: string | null; args: Record<string, unknown>; seq: number }
+  >();
+  const toolExecutions: ToolExecutionCapture[] = [];
+  let execSeq = 0;
 
   let finalTurnText = "";
   let lastAnyTurnText = "";
@@ -257,7 +266,17 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       at: Date.now(),
     });
     const detail = formatToolDetail(event.toolName, event.args);
-    toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
+    execSeq += 1;
+    const argsObj =
+      event.args && typeof event.args === "object" && !Array.isArray(event.args)
+        ? (event.args as Record<string, unknown>)
+        : {};
+    toolCallsMeta.set(event.toolCallId, {
+      startedAt: performance.now(),
+      detail,
+      args: argsObj,
+      seq: execSeq,
+    });
     input.onToolActivity?.({
       phase: "started",
       toolName: event.toolName,
@@ -287,14 +306,34 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     });
     const meta = toolCallsMeta.get(event.toolCallId);
     toolCallsMeta.delete(event.toolCallId);
+    const durationMs =
+      meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt));
+    const rawOutput = (() => {
+      const res = event.result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+      if (Array.isArray(res?.content)) {
+        return res.content
+          .filter((c) => c?.type === "text" && typeof c.text === "string")
+          .map((c) => c.text ?? "")
+          .join("\n");
+      }
+      return typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
+    })();
+    toolExecutions.push({
+      seq: meta?.seq ?? toolExecutions.length + 1,
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      args: meta?.args ?? {},
+      rawOutput,
+      ok: !event.isError,
+      durationMs,
+    });
     input.onToolActivity?.({
       phase: "finished",
       toolName: event.toolName,
       phrase: toolProgressPhrase(event.toolName),
       detail: meta?.detail ?? null,
       isError: Boolean(event.isError),
-      durationMs:
-        meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
+      durationMs,
     });
   };
 
@@ -385,5 +424,6 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     blockedToolAttempts,
     toolCallCount,
     llmTurnCount,
+    toolExecutions: toolExecutions.sort((a, b) => a.seq - b.seq),
   });
 }

@@ -1,6 +1,15 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, ProviderId, Usage, UserMessage } from "@earendil-works/pi-ai";
+import type {
+  Api,
+  AssistantMessage,
+  ProviderId,
+  ToolCall,
+  ToolResultMessage,
+  Usage,
+  UserMessage,
+} from "@earendil-works/pi-ai";
 import {
+  type ContextPolicy,
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
   DESK_UPDATES_CLOSE_TAG,
@@ -12,6 +21,8 @@ import {
   type MemoryItem,
   type MemorySummaryItem,
   type Message,
+  type StaleReadNotice,
+  type ToolReceiptReplayRow,
 } from "../contracts/index.js";
 import {
   buildSituationXml,
@@ -20,6 +31,7 @@ import {
   formatHistoryMessageLine,
   formatMemoryIndexXml,
   formatRecentCheckpointsXml,
+  formatStaleReadsXml,
   formatWorkerRuntimeContextXml,
   WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
@@ -84,14 +96,81 @@ function makeAssistantMsg(
  * Convert static prefix + chunk-evicted thread history into strictly alternating native
  * User/Assistant messages so provider KV caches remain byte-identical across turns.
  */
+function safeParseToolArgs(argsJson: string): ToolCall["arguments"] {
+  try {
+    const parsed = JSON.parse(argsJson);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as ToolCall["arguments"])
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function appendReplayReceiptsForRun(
+  out: AgentMessage[],
+  receipts: readonly ToolReceiptReplayRow[],
+  modelMeta: HistoryModelMeta,
+): void {
+  for (const r of receipts) {
+    const rts = Number.isFinite(Date.parse(r.createdAt)) ? Date.parse(r.createdAt) : 0;
+    const callId = r.toolCallId || r.receiptId;
+    const callMsg: AssistantMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: callId,
+          name: r.toolName,
+          arguments: safeParseToolArgs(r.argsJson),
+        },
+      ],
+      api: modelMeta.api,
+      provider: modelMeta.provider,
+      model: modelMeta.id,
+      usage: ZERO_USAGE,
+      stopReason: "toolUse",
+      timestamp: rts,
+    };
+    const resultMsg: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: callId,
+      toolName: r.toolName,
+      content: [{ type: "text", text: r.replayText }],
+      isError: !r.ok,
+      timestamp: rts,
+    };
+    out.push(callMsg, resultMsg);
+  }
+}
+
+function indexReplayReceiptsByRun(
+  contextPolicy?: ContextPolicy,
+  replayReceipts?: readonly ToolReceiptReplayRow[],
+): Map<string, ToolReceiptReplayRow[]> | null {
+  if ((contextPolicy !== "receipt" && contextPolicy !== "fold") || !replayReceipts?.length) {
+    return null;
+  }
+  const map = new Map<string, ToolReceiptReplayRow[]>();
+  for (const r of replayReceipts) {
+    const list = map.get(r.runId) ?? [];
+    list.push(r);
+    map.set(r.runId, list);
+  }
+  return map;
+}
+
 function buildNativeHistoryMessages(input: {
   stablePrefix: string;
   retainedMessages: readonly Message[];
   omittedCount: number;
+  contextPolicy?: ContextPolicy;
+  replayReceipts?: readonly ToolReceiptReplayRow[];
   model?: HistoryModelMeta;
 }): AgentMessage[] {
   const modelMeta = input.model ?? DEFAULT_HISTORY_MODEL;
   const out: AgentMessage[] = [];
+  const receiptsByRun = indexReplayReceiptsByRun(input.contextPolicy, input.replayReceipts);
 
   const pushMessage = (role: "user" | "assistant", text: string, timestamp: number) => {
     const prev = out.at(-1);
@@ -102,9 +181,11 @@ function buildNativeHistoryMessages(input: {
             ? prev.content
             : prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
         out[out.length - 1] = makeUserMsg(`${prevText}\n\n${text}`, prev.timestamp);
-      } else if (prev.role === "assistant") {
+      } else if (prev.role === "assistant" && !prev.content.some((p) => p.type === "toolCall")) {
         const prevText = prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
         out[out.length - 1] = makeAssistantMsg(`${prevText}\n\n${text}`, prev.timestamp, modelMeta);
+      } else {
+        out.push(makeAssistantMsg(text, timestamp, modelMeta));
       }
       return;
     }
@@ -131,6 +212,10 @@ function buildNativeHistoryMessages(input: {
           : msg.text;
       pushMessage("user", content, ts);
     } else {
+      const runReceipts = msg.runId ? receiptsByRun?.get(msg.runId) : undefined;
+      if (runReceipts?.length) {
+        appendReplayReceiptsForRun(out, runReceipts, modelMeta);
+      }
       pushMessage("assistant", msg.text, ts);
     }
   }
@@ -146,7 +231,7 @@ function buildNativeHistoryMessages(input: {
 export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一秘书。
 
 ## 1. 只派不干硬边界
-- 你仅能使用以下控制面工具：create_topic、dispatch_worker、steer_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics、memory_search、memory_upsert。
+- 你仅能使用以下控制面工具：create_topic、dispatch_worker、steer_worker、stop_worker、get_worker_receipt、session_stats、session_activity、session_read、inspect_receipt、reply_worker_ask、manage_schedule、list_topics、memory_search、memory_upsert。
 - 若 <desk-situation> 或 list_topics 中尚未建立目标主题（Topic），先调用 create_topic 创建项目并获取返回的 topic.id，再立刻调用 dispatch_worker 派发任务；严禁捏造不存在的 topicId。
 - 绝对禁止亲自执行联网搜索、读取网页、读取记忆正文（memory_read）或操作本地文件/脚本。
 - 你可使用 memory_search 按需检索全局或跨主题的一句话记忆摘要，或使用 memory_upsert 沉淀跨任务经验（严禁修改主人硬规矩）。所有具体资料检索、记忆正文细读与任务执行，一律通过 dispatch_worker 派发给对应主题（Topic）的独立 Worker 完成。
@@ -167,6 +252,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 ## 4. 回传结果分诊口吻
 - 收到 <desk-updates> 后台回传轮次时，用 2–3 句简洁人话给出变更结果、核心依据与证据路径：
   - worker_done：汇报变更文件与验证结果；严禁再次派发（禁止调用 dispatch_worker）。
+  - worker_ask 或巡检异常专员：先用 session_stats / session_activity 查看概况（需要纯文本对话时用 session_read）；若存在报错存根（ok=false 或附带 receiptIds）用 inspect_receipt 读取错误尾部；能直接排障拍板的调用 reply_worker_ask(action: "answer") 解封专员，确需人类决策的调用 reply_worker_ask(action: "escalate_to_human") 升级审批。
   - worker_waiting_user：列出卡点与可选方案，提醒用户拍板或接管；严禁擅自拍板重派。
   - worker_stalled：交代超时或停滞原因，建议重派或直接接管。
   - worker_error：仅当回传带 retryBudget="1" 且为可恢复临时异常时可收窄范围重试 1 次；否则说明失败原因并建议重派或直接接管。
@@ -221,6 +307,8 @@ function summarizeSingleUpdate(u: DeskQueuedUpdate): string {
       return `主题「${u.topicTitle}」已完成`;
     case "worker_waiting_user":
       return `主题「${u.topicTitle}」等待用户拍板`;
+    case "worker_ask":
+      return `主题「${u.topicTitle}」执行助手发起提问待处理`;
     case "worker_stalled":
       return `主题「${u.topicTitle}」执行超时已停滞`;
     case "worker_interrupted":
@@ -254,6 +342,10 @@ export function formatDeskUpdatesEnvelope(
       ...(u.needsUserInput ? [`needsUserInput="${escapeXmlAttr(u.needsUserInput)}"`] : []),
       ...(u.retryBudget !== undefined ? [`retryBudget="${String(u.retryBudget)}"`] : []),
       ...(u.checkpointId ? [`checkpointId="${escapeXmlAttr(u.checkpointId)}"`] : []),
+      ...(u.askId ? [`askId="${escapeXmlAttr(u.askId)}"`] : []),
+      ...(u.receiptIds && u.receiptIds.length > 0
+        ? [`receiptIds="${escapeXmlAttr(u.receiptIds.join(","))}"`]
+        : []),
     ].join(" ");
     const bodyLines = [u.summary];
     if (u.kind === "worker_waiting_user" && u.needsUserInput) {
@@ -468,6 +560,9 @@ export function buildSecretaryUserPrompt(input: {
 
 export function buildWorkerUserPrompt(input: {
   history: readonly Message[];
+  contextPolicy?: ContextPolicy;
+  replayReceipts?: readonly ToolReceiptReplayRow[];
+  staleReads?: readonly StaleReadNotice[];
   handoffSummary?: string | null;
   hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   memoryIndex?: readonly MemorySummaryItem[];
@@ -508,6 +603,7 @@ export function buildWorkerUserPrompt(input: {
   const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
   const memoryIndexXml = formatMemoryIndexXml(input.memoryIndex);
   const checkpointsXml = formatRecentCheckpointsXml(input.recentCheckpoints);
+  const staleReadsXml = formatStaleReadsXml(input.staleReads);
   const workerContextXml = input.topicMeta
     ? formatWorkerRuntimeContextXml({
         currentDate: formatLocalDateYmd(),
@@ -515,7 +611,13 @@ export function buildWorkerUserPrompt(input: {
       })
     : `<runtime-context currentDate="${formatLocalDateYmd()}">请以 currentDate 作为今日真实日期，切勿将项目文档中的未来上线或排期日期误认为今天；面向用户展示的结论与说明请使用平实日常中文，避免内部术语与编号，并聚焦核心交付物直接完成。</runtime-context>`;
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
-  const promptMessage = [memoryIndexXml, checkpointsXml, workerContextXml, taskSection]
+  const promptMessage = [
+    memoryIndexXml,
+    checkpointsXml,
+    staleReadsXml,
+    workerContextXml,
+    taskSection,
+  ]
     .filter(Boolean)
     .join("\n");
   const baseEnvelope = [
@@ -558,6 +660,8 @@ export function buildWorkerUserPrompt(input: {
     stablePrefix,
     retainedMessages: trimmed.retainedMessages,
     omittedCount: trimmed.historyOmitted,
+    ...(input.contextPolicy ? { contextPolicy: input.contextPolicy } : {}),
+    ...(input.replayReceipts ? { replayReceipts: input.replayReceipts } : {}),
     ...(input.model ? { model: input.model } : {}),
   });
 

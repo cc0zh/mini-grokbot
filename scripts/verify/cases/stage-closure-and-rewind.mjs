@@ -94,7 +94,10 @@ export default async function verifyStageClosureAndRewind() {
           });
         }
       } else if (toolNames.has("write_project_file")) {
-        const toolCount = msgs.filter((m) => m.role === "tool").length;
+        const lastUserIdx = msgs.findLastIndex((m) => m.role === "user");
+        const toolCount = (lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs).filter(
+          (m) => m.role === "tool",
+        ).length;
         if (lastUser.includes("整理项目B要点")) {
           chunk({ content: "已完成项目B口头调研结论。" });
           chunk({}, "stop");

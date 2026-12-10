@@ -40,11 +40,7 @@ const PACK_LABELS: Record<CapabilityPackId, string> = {
   project_exec: "脚本执行",
 };
 
-const WORKER_CONTROL_TOOL_IDS = new Set<ToolId>([
-  "update_task_progress",
-  "request_user_decision",
-  "escalate_to_secretary",
-]);
+const WORKER_CONTROL_TOOL_IDS = new Set<ToolId>(["update_task_progress", "ask"]);
 
 function resolveContextWindow(env: NodeJS.ProcessEnv): number {
   const raw = env.OPENAI_CONTEXT_WINDOW?.trim();

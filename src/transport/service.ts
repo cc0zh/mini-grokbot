@@ -293,6 +293,9 @@ export function createService({
       );
     }
     const res = desk.createStandaloneSession(body.data);
+    if (res.status === 201 && body.data.contextPolicy) {
+      desk.store.setThreadContextPolicy(res.data.id, body.data.contextPolicy);
+    }
     return res.status === 201
       ? c.json(ep.deskCreateSession.json[201].parse(res.data), 201)
       : c.json(ep.deskCreateSession.json[404].parse({ error: { code: res.code } }), 404);
@@ -343,6 +346,9 @@ export function createService({
         ep.deskSendMessage.json[400].parse({ error: { code: "invalid_request" } }),
         400,
       );
+    }
+    if (body.data.contextPolicy) {
+      desk.store.setThreadContextPolicy(params.data.threadId, body.data.contextPolicy);
     }
     const res = await desk.sendMessage(params.data.threadId, body.data);
     return res.status === 200

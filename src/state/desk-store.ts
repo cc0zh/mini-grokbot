@@ -35,6 +35,7 @@ import {
   upsertAgentMemoryItem,
 } from "./memory.js";
 import { syncGlobalMemoryMirrors, syncTopicMemoryMirrors } from "./memory-mirror.js";
+import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
 import { buildStageLoopView } from "./stage-loop-view.js";
 import {
@@ -70,6 +71,7 @@ export class DeskStore extends SessionStore {
   readonly sessions;
   readonly memory;
   readonly checkpoints;
+  readonly receipts;
   readonly traces: TraceStore;
   private readonly rawDb: DatabaseSync;
 
@@ -112,6 +114,14 @@ export class DeskStore extends SessionStore {
         MailboxStore.clearParentNoticesForTarget(this.rawDb, targetThreadId),
       claimSilentParentNotices: (targetThreadId: string) =>
         MailboxStore.claimSilentParentNotices(this.rawDb, targetThreadId),
+      upsertWorkerAskRelay: (input: Parameters<typeof MailboxStore.upsertWorkerAskRelay>[1]) =>
+        MailboxStore.upsertWorkerAskRelay(this.rawDb, input),
+      stampWorkerAskRelayEpoch: (workerSessionId: string, askId: string, workerEpoch: number) =>
+        MailboxStore.stampWorkerAskRelayEpoch(this.rawDb, workerSessionId, askId, workerEpoch),
+      cancelPendingWorkerAskRelays: (workerSessionId: string) =>
+        MailboxStore.cancelPendingWorkerAskRelays(this.rawDb, workerSessionId),
+      listWorkerAskRelays: (workerSessionId?: string, onlyOpen?: boolean) =>
+        MailboxStore.listWorkerAskRelays(this.rawDb, workerSessionId, onlyOpen),
       getThreadEpoch: (threadId: string) => getThreadEpoch(this.rawDb, threadId),
       bumpThreadEpoch: (threadId: string) => bumpThreadEpoch(this.rawDb, threadId),
       bumpAndMintFence: (threadId: string): EpochFenceToken =>
@@ -213,6 +223,26 @@ export class DeskStore extends SessionStore {
         checkpointId: string,
         precomputedManifest?: Parameters<typeof previewCheckpointRewind>[3],
       ) => previewCheckpointRewind(this.rawDb, workspacePath, checkpointId, precomputedManifest),
+    });
+
+    const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
+    this.receipts = Object.freeze({
+      recordTurnExecutions: (
+        input: Omit<Parameters<typeof ReceiptStore.recordTurnExecutions>[1], "fallbackBlobDir">,
+      ) => ReceiptStore.recordTurnExecutions(this.rawDb, { ...input, fallbackBlobDir }),
+      listReplayReceipts: (threadId: string) =>
+        ReceiptStore.listReplayReceipts(this.rawDb, threadId),
+      getById: (receiptId: string) => ReceiptStore.getReceiptById(this.rawDb, receiptId),
+      inspect: (
+        input: Parameters<typeof ReceiptStore.inspectReceipt>[1],
+        workspacePath: string | null,
+      ) => ReceiptStore.inspectReceipt(this.rawDb, input, workspacePath, fallbackBlobDir),
+      detectStaleReads: (threadId: string, workspacePath: string | null) =>
+        ReceiptStore.detectStaleReads(this.rawDb, threadId, workspacePath),
+      listActivity: (threadId: string, limit?: number) =>
+        ReceiptStore.listActivity(this.rawDb, threadId, limit),
+      computeSessionStats: (threadId: string, nowMs?: number) =>
+        ReceiptStore.computeSessionStats(this.rawDb, threadId, nowMs),
     });
   }
 

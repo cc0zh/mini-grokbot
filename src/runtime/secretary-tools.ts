@@ -6,9 +6,14 @@ import {
 } from "../contracts/index.js";
 import { extractBrief } from "./desk-context.js";
 import type { MemoryToolRuntimeContext } from "./memory-tools.js";
+import type { ReceiptToolRuntimeContext } from "./receipt-tools.js";
 
 export interface SecretaryToolContext
-  extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert"> {
+  extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert">,
+    Pick<
+      ReceiptToolRuntimeContext,
+      "inspectReceipt" | "sessionStats" | "sessionActivity" | "sessionRead" | "replyWorkerAsk"
+    > {
   beforeToolExecution?: (toolName: string) => Promise<void>;
   createTopic(input: {
     title: string;

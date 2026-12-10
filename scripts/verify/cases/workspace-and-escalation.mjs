@@ -170,9 +170,9 @@ export default async function verifyWorkspaceAndEscalation() {
           const readRes = JSON.parse(readContent(lastMsg));
           assert.equal(readRes.ok, false);
           assert.equal(readRes.code, "workspace_not_bound");
-          sendToolCall("escalate_to_secretary", {
-            reason: "工作目录不存在导致无法读写文件",
-            suggestedAction: "请重新绑定有效目录",
+          sendToolCall("ask", {
+            question: "工作目录不存在导致无法读写文件，请重新绑定有效目录",
+            must_ask_human: true,
           });
         } else {
           const escRes = JSON.parse(readContent(lastMsg));
@@ -231,6 +231,11 @@ export default async function verifyWorkspaceAndEscalation() {
         "steer_worker",
         "stop_worker",
         "get_worker_receipt",
+        "session_stats",
+        "session_activity",
+        "session_read",
+        "inspect_receipt",
+        "reply_worker_ask",
         "manage_schedule",
         "list_topics",
         "memory_search",

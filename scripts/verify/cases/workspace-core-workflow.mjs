@@ -122,7 +122,10 @@ console.log("normalized");
           });
         }
       } else if (toolNames.has("write_project_file")) {
-        const toolResultsCount = msgs.filter((m) => m.role === "tool").length;
+        const lastUserIdx = msgs.findLastIndex((m) => m.role === "user");
+        const toolResultsCount = (lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs).filter(
+          (m) => m.role === "tool",
+        ).length;
         const isSecondRun = msgText([...msgs].reverse().find((m) => m.role === "user")).includes(
           "补齐项目量化指标",
         );

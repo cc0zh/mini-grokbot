@@ -99,9 +99,11 @@ export function createTopicCapabilityRegistry(
         }
       }
       for (const controlTool of [
+        "inspect_receipt",
+        "explore_mark",
+        "explore_fold",
         "update_task_progress",
-        "request_user_decision",
-        "escalate_to_secretary",
+        "ask",
       ] as const) {
         if (!tools.includes(controlTool)) tools.push(controlTool);
       }

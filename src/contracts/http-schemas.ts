@@ -17,6 +17,7 @@ import {
   userMessageSchema,
   workerSessionSchema,
 } from "./domain.js";
+import { contextPolicySchema } from "./receipt-schemas.js";
 import {
   checkpointSchema,
   deskContextTelemetrySchema,
@@ -135,6 +136,7 @@ export const deskCreateSessionBodySchema = z.strictObject({
     .max(80)
     .optional(),
   topicId: id.nullable().optional(),
+  contextPolicy: contextPolicySchema.optional(),
 });
 
 export const deskHandoffSessionBodySchema = z.strictObject({
@@ -309,6 +311,7 @@ export const deskSendMessageBodySchema = z.strictObject({
   text: nonblankText.refine((text) => !text.includes("\0")),
   topicId: id.optional(),
   mode: z.enum(["steer"]).optional(),
+  contextPolicy: contextPolicySchema.optional(),
 });
 
 export const deskBlockedToolAttemptSchema = z.strictObject({

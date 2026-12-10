@@ -662,8 +662,8 @@ function verifySeededStatefulDstLifecycle() {
                   { ok: false, code: "stale_epoch" },
                 );
                 assert.deepEqual(
-                  z.handlers.escalateToSecretary?.({ reason: `ZOMBIE_ESC_${step.nonce}` }),
-                  { accepted: false, code: "stale_epoch" },
+                  z.handlers.ask?.({ question: `ZOMBIE_ASK_${step.nonce}`, mustAskHuman: true }),
+                  { accepted: false, route: "human_attention", code: "stale_epoch" },
                 );
                 const execBefore = store.getActiveRunInfo(z.threadId)?.activeExecCount ?? 0;
                 z.handlers.onExecStart?.();

@@ -55,6 +55,7 @@ const STANDALONE_FORBIDDEN_TOOLS = new Set<string>([
   "steer_worker",
   "stop_worker",
   "get_worker_receipt",
+  "reply_worker_ask",
   "manage_schedule",
 ]);
 const HUMAN_ONLY_CONTROL_TOOLS = new Set<string>(["create_topic", "stop_worker"]);
@@ -68,7 +69,7 @@ export function formatToolGateDenialReason(
     case "secretary_tool_forbidden":
       return `Secretary cannot execute "${toolName}" directly; dispatch a project Worker with dispatch_worker instead.`;
     case "worker_control_tool_forbidden":
-      return `Worker cannot invoke control-plane tool "${toolName}"; use escalate_to_secretary or request_user_decision instead.`;
+      return `Worker cannot invoke control-plane tool "${toolName}"; use ask instead.`;
     case "capability_not_mounted":
       return `Tool "${toolName}" requires a capability pack that is not mounted on this project${detail ? ` (${detail})` : ""}.`;
     case "cross_topic_denied":
