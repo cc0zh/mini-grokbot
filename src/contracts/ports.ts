@@ -1,8 +1,9 @@
 import type {
+  ApprovalDispatchPayload,
   CapabilityPackId,
   Message,
   SessionActivityEvent,
-  SessionKind,
+  SessionLoopTerminalStatus,
   Topic,
   WorkerReceipt,
   WorkerSession,
@@ -10,7 +11,7 @@ import type {
 } from "./domain.js";
 import type { DeskBlockedToolAttempt } from "./http-types.js";
 import type { MemoryItem, MemorySummaryItem } from "./memory-schemas.js";
-import type { TaskLifecycleMode, TaskTodo } from "./v2-schemas.js";
+import type { TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
 
 export function escapePromptData(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -56,6 +57,9 @@ export interface DeskQueuedUpdate {
   retryBudget?: number;
   checkpointId?: string | null;
   originalTask?: string;
+  changedFiles?: readonly string[];
+  verification?: string | null;
+  unverified?: string | null;
   timestamp: string;
 }
 
@@ -77,7 +81,8 @@ export type DispatchWorkerResult =
         | "worker_not_found"
         | "cross_topic_denied"
         | "worker_human_busy"
-        | "worker_running";
+        | "worker_running"
+        | "stale_epoch";
     }
   | { accepted: false; code: "approval_required"; attentionItemId: string };
 
@@ -94,7 +99,15 @@ export interface TopicSummaryView {
   }>;
 }
 
-export interface SecretaryRunnerTools {
+export interface DispatchedWorkerRecord {
+  topicId: string;
+  workerSessionId?: string;
+  attentionItemId?: string;
+  brief?: string;
+  prompt: string;
+}
+
+export interface ControlPlaneToolHandlers {
   createTopic(input: {
     title: string;
     stages?: string[];
@@ -113,7 +126,7 @@ export interface SecretaryRunnerTools {
     originSessionId?: string;
     originMessageId?: string;
     originText?: string;
-    extraPayload?: Record<string, unknown>;
+    extraPayload?: Partial<ApprovalDispatchPayload>;
   }): DispatchWorkerResult;
   stopWorker(input: { workerSessionId: string }): unknown;
   steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
@@ -144,74 +157,7 @@ export interface SecretaryRunnerTools {
   }): unknown;
 }
 
-export interface SecretaryTurnInput {
-  runId: string;
-  threadId: string;
-  sessionKind?: SessionKind;
-  actorTopicId?: string | null;
-  handoffSummary?: string | null;
-  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  inputText: string;
-  history: readonly Message[];
-  situation: DeskSituationSnapshot;
-  isCallbackTurn?: boolean;
-  allowCallbackDispatch?: boolean;
-  silentUpdates?: readonly DeskQueuedUpdate[];
-  preferredTopicId?: string;
-  topics: TopicSummaryView[];
-  signal: AbortSignal;
-  onActivity?: (event: SessionActivityEvent) => void;
-  onTextDelta?: (delta: string) => void;
-  onToolActivity?: (event: DeskToolActivityEvent) => void;
-  setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
-  tools: SecretaryRunnerTools;
-}
-
-export interface DispatchedWorkerRecord {
-  topicId: string;
-  workerSessionId?: string;
-  attentionItemId?: string;
-  brief?: string;
-  prompt: string;
-}
-
-export interface SecretaryTurnOutput {
-  replyText: string;
-  blockedToolAttempts: DeskBlockedToolAttempt[];
-  dispatchedWorkers?: DispatchedWorkerRecord[];
-  dispatchedTopicId?: string;
-  dispatchedBrief?: string;
-  dispatchedPrompt?: string;
-  workerSessionId?: string;
-  attentionItemId?: string;
-}
-
-export interface WorkerTurnInput {
-  runId: string;
-  threadId: string;
-  topic: Topic;
-  worker: WorkerSession;
-  inputText: string;
-  history: readonly Message[];
-  handoffSummary?: string | null;
-  signal: AbortSignal;
-  isHumanTurn: boolean;
-  hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
-  memoryIndex?: readonly MemorySummaryItem[];
-  recentCheckpoints?: ReadonlyArray<{
-    id: string;
-    stage: string | null;
-    kind: string;
-    intentSummary: string;
-    decisionNotes: string;
-    files: string[];
-    createdAt: string;
-  }>;
-  onActivity?: (event: SessionActivityEvent) => void;
-  onProgress?: (cause: "model" | "text" | "tool") => void;
-  onTextDelta?: (delta: string) => void;
-  onToolActivity?: (event: DeskToolActivityEvent) => void;
-  setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
+export interface DataPlaneToolHandlers {
   memorySearch(input: {
     query: string;
     scope?: "all" | "global" | "topic";
@@ -234,6 +180,7 @@ export interface WorkerTurnInput {
   }): {
     accepted: boolean;
     attentionItemId?: string;
+    code?: string;
   };
   updateTaskProgress?(input: {
     stage?: string;
@@ -246,27 +193,45 @@ export interface WorkerTurnInput {
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
 }
 
-export interface WorkerTurnOutput {
-  replyText: string;
-  receipt: WorkerReceipt;
-  blockedToolAttempts: DeskBlockedToolAttempt[];
-  decisionOptions?: string[];
-  escalated?: boolean;
-}
-
-export interface DeskAgentRunner {
-  getPaidLlmCallCount(): number;
-  auditDispatchWorker?(input: { runId: string; threadId: string; args: unknown }): void;
-  formatDeskUpdates(updates: readonly DeskQueuedUpdate[]): string;
-  formatDeskDispatch(info: {
-    topicId: string;
-    topicTitle: string;
-    workerSessionId: string;
-    brief: string;
-    prompt: string;
-  }): string;
-  runSecretaryTurn(input: SecretaryTurnInput): Promise<SecretaryTurnOutput>;
-  runWorkerTurn(input: WorkerTurnInput): Promise<WorkerTurnOutput>;
+export interface WorkspaceToolHooks {
+  listProjectFiles(topicId: string, workspacePath: string | null): unknown;
+  readProjectFile(
+    topicId: string,
+    workspacePath: string | null,
+    relPath: string,
+    options?: { offset?: number; limit?: number },
+  ): unknown;
+  writeProjectFile(
+    topicId: string,
+    workspacePath: string | null,
+    relPath: string,
+    content: string,
+  ): unknown;
+  editProjectFile?(
+    topicId: string,
+    workspacePath: string | null,
+    input: { path: string; oldText: string; newText: string; replaceAll?: boolean },
+  ): unknown;
+  grepProjectFiles?(
+    topicId: string,
+    workspacePath: string | null,
+    input: {
+      pattern: string;
+      path?: string;
+      glob?: string;
+      caseSensitive?: boolean;
+      maxResults?: number;
+    },
+  ): unknown;
+  findProjectFiles?(
+    topicId: string,
+    workspacePath: string | null,
+    input: { pattern?: string; path?: string; maxResults?: number },
+  ): unknown;
+  runProjectScript(
+    workspacePath: string | null,
+    input: { command: string; args?: string[]; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<unknown> | unknown;
 }
 
 export interface RawCheckpointRelay {
@@ -277,6 +242,104 @@ export interface RawCheckpointRelay {
   decisionNotes: string;
   files: string[];
   createdAt: string;
+}
+
+export type TurnToolBindingSpec =
+  | {
+      plane: "control";
+      sessionKind: "secretary" | "standalone";
+      actorTopicId: string | null;
+      allowDispatch: boolean;
+      handlers: ControlPlaneToolHandlers;
+    }
+  | {
+      plane: "data";
+      topic: Topic;
+      handlers: DataPlaneToolHandlers;
+    };
+
+export type TurnPromptContextSpec =
+  | {
+      plane: "control";
+      sessionKind: "secretary" | "standalone";
+      actorTopicId: string | null;
+      situation: DeskSituationSnapshot;
+      silentUpdates: readonly DeskQueuedUpdate[];
+      isUpdatesTurn: boolean;
+      inputText: string;
+    }
+  | {
+      plane: "data";
+      topic: Topic;
+      workerName: string;
+      isHumanTurn: boolean;
+      memoryIndex: readonly MemorySummaryItem[];
+      recentCheckpoints: readonly RawCheckpointRelay[];
+      inputText: string;
+    };
+
+export interface EmpiricalTurnEvidence {
+  readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
+  readonly changedFiles: readonly string[];
+  readonly verificationNotes: readonly string[];
+  readonly decisionRequest: {
+    readonly question: string;
+    readonly options: readonly string[];
+    readonly summary?: string;
+  } | null;
+  readonly escalationRequest: {
+    readonly reason: string;
+    readonly suggestedAction?: string;
+  } | null;
+}
+
+export interface AgentTurnExecutionRequest {
+  runId: string;
+  threadId: string;
+  trustLevel: "human" | "delegated";
+  history: readonly Message[];
+  handoffSummary: string | null;
+  hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
+  promptSpec: TurnPromptContextSpec;
+  toolSpec: TurnToolBindingSpec;
+  signal: AbortSignal;
+  livenessCheck?: () => boolean;
+  maxLlmTurns?: number;
+  maxToolCalls?: number;
+  onActivity?: (event: SessionActivityEvent) => void;
+  onTextDelta?: (delta: string) => void;
+  onToolActivity?: (event: DeskToolActivityEvent) => void;
+  setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
+}
+
+export interface AgentTurnExecutionResult {
+  status: SessionLoopTerminalStatus;
+  finalTurnText: string;
+  lastAnyTurnText: string;
+  stopReason: string | null;
+  errorMessage: string | null;
+  blockedToolAttempts: DeskBlockedToolAttempt[];
+  llmTurnCount: number;
+  toolCallCount: number;
+  historyStats: {
+    historyTotal: number;
+    historyIncluded: number;
+    historyOmitted: number;
+  };
+  evidence: EmpiricalTurnEvidence;
+}
+
+export interface AgentTurnDriver {
+  getPaidLlmCallCount(): number;
+  formatDeskUpdates(updates: readonly DeskQueuedUpdate[]): string;
+  formatDeskDispatch(info: {
+    topicId: string;
+    topicTitle: string;
+    workerSessionId: string;
+    brief: string;
+    prompt: string;
+  }): string;
+  executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult>;
 }
 
 export interface RawDispatcherContextData {

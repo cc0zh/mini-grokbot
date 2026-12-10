@@ -15,27 +15,69 @@ function readPayloadStrings(val: unknown): string[] {
     : [];
 }
 
+function firstNonEmpty(...candidates: Array<string | null | undefined>): string {
+  for (const c of candidates) {
+    if (typeof c === "string" && c.length > 0) return c;
+  }
+  return "";
+}
+
+function isMultilineOrLong(summary: string): boolean {
+  return summary.length > 180 || summary.includes("\n");
+}
+
 function extractAttentionMeta(item: AttentionItem) {
-  const p = item.payload;
-  const summary =
-    typeof p.summary === "string"
-      ? p.summary
-      : typeof p.task === "string"
-        ? p.task
-        : typeof p.blocker === "string"
-          ? p.blocker
-          : "";
-  const isStalledOrError = item.type === "STALLED_OR_ERROR";
-  return {
-    isStalledOrError,
-    isInterrupted: isStalledOrError && p.status === "interrupted",
-    summary,
-    needsUserInput: typeof p.needs_user_input === "string" ? p.needs_user_input : "",
-    decisionOptions: readPayloadStrings(p.options),
-    changedFiles: readPayloadStrings(p.changedFiles),
-    isLongReviewSummary:
-      item.type === "READY_FOR_REVIEW" && (summary.length > 180 || summary.includes("\n")),
-  };
+  switch (item.type) {
+    case "APPROVAL_DISPATCH": {
+      const p = item.payload;
+      return {
+        isStalledOrError: false,
+        isInterrupted: false,
+        summary: firstNonEmpty(p.summary, p.task, p.prompt, p.taskPrompt),
+        needsUserInput: "",
+        decisionOptions: [],
+        changedFiles: [],
+        isLongReviewSummary: false,
+      };
+    }
+    case "NEED_DECISION": {
+      const p = item.payload;
+      return {
+        isStalledOrError: false,
+        isInterrupted: false,
+        summary: firstNonEmpty(p.summary, p.question, p.reason, p.blocker),
+        needsUserInput: firstNonEmpty(p.needs_user_input),
+        decisionOptions: readPayloadStrings(p.options),
+        changedFiles: readPayloadStrings(p.changedFiles),
+        isLongReviewSummary: false,
+      };
+    }
+    case "READY_FOR_REVIEW": {
+      const p = item.payload;
+      const summary = firstNonEmpty(p.summary, p.blocker);
+      return {
+        isStalledOrError: false,
+        isInterrupted: false,
+        summary,
+        needsUserInput: firstNonEmpty(p.needs_user_input),
+        decisionOptions: readPayloadStrings(p.options),
+        changedFiles: readPayloadStrings(p.changedFiles),
+        isLongReviewSummary: isMultilineOrLong(summary),
+      };
+    }
+    case "STALLED_OR_ERROR": {
+      const p = item.payload;
+      return {
+        isStalledOrError: true,
+        isInterrupted: p.status === "interrupted",
+        summary: firstNonEmpty(p.summary, p.blocker, p.taskPrompt),
+        needsUserInput: firstNonEmpty(p.needs_user_input),
+        decisionOptions: readPayloadStrings(p.options),
+        changedFiles: readPayloadStrings(p.changedFiles),
+        isLongReviewSummary: false,
+      };
+    }
+  }
 }
 
 function AttentionCardActions({

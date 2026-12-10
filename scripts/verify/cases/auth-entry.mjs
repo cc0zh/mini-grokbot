@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
-import { httpEndpoints, V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { CAPABILITY_PACK_IDS, httpEndpoints } from "../../../dist/contracts/index.js";
 import { createService } from "../../../dist/transport/service.js";
 
 export default async function verifyAuthEntry() {
@@ -31,7 +31,7 @@ export default async function verifyAuthEntry() {
       headers: authHeaders,
       body: JSON.stringify({
         title: "私有鉴权主题",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
       }),
       signal: AbortSignal.timeout(5_000),

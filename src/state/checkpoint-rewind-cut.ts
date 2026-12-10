@@ -2,17 +2,17 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { Checkpoint, RewindThreadCut } from "../contracts/index.js";
-import { listWorkerThreadIdsByTopic } from "./runtime-state.js";
-import { decodeText, stmt } from "./storage-text.js";
+import { listWorkerThreadIdsByTopic } from "./mailbox-store.js";
+import { decodeText, stmt } from "./sql-primitives.js";
 import { getTaskMeta, isMessageExcludedByRewind } from "./task-meta.js";
 
 export type TopicThreadConsistentCut = RewindThreadCut;
 
 function formatCutSnippet(
-  botId: SQLOutputValue | undefined,
+  role: SQLOutputValue | undefined,
   rawText: SQLOutputValue | undefined,
 ): string | null {
-  const prefix = botId ? "[AI]" : "[你]";
+  const prefix = role === "assistant" ? "[AI]" : "[你]";
   const clean = String(decodeText(rawText)).replace(/\s+/g, " ").trim().slice(0, 80);
   return clean ? `${prefix} ${clean}` : null;
 }
@@ -67,7 +67,7 @@ export function computeTopicConsistentCut(
     const meta = getTaskMeta(db, threadId);
     const rows = stmt(
       db,
-      "SELECT id, text, bot_id, created_at FROM messages WHERE thread_id = ? ORDER BY position ASC",
+      "SELECT id, text, role, created_at FROM messages WHERE thread_id = ? ORDER BY position ASC",
     ).all(threadId);
 
     const excludedMessageIds: string[] = [];
@@ -81,7 +81,7 @@ export function computeTopicConsistentCut(
         if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
         excludedMessageIds.push(msgId);
         if (snippets.length < 6) {
-          const snippet = formatCutSnippet(row.bot_id, row.text);
+          const snippet = formatCutSnippet(row.role, row.text);
           if (snippet) snippets.push(snippet);
         }
       }
@@ -106,7 +106,7 @@ export function computeTopicConsistentCut(
       if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
       excludedMessageIds.push(msgId);
       if (snippets.length < 6) {
-        const snippet = formatCutSnippet(row.bot_id, row.text);
+        const snippet = formatCutSnippet(row.role, row.text);
         if (snippet) snippets.push(snippet);
       }
     }

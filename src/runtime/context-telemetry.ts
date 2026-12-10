@@ -20,12 +20,12 @@ import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
 import { SECRETARY_SYSTEM_PROMPT, trimThreadHistory } from "./desk-context.js";
 import {
   buildSituationXml,
-  buildWorkerSystemPromptText,
   formatHardRulesXml,
   formatHistoryMessageLine,
   formatMemoryIndexXml,
   formatRecentCheckpointsXml,
   isDeskUpdateMessage,
+  WORKER_SYSTEM_PROMPT,
 } from "./desk-prompt-parts.js";
 import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
 import { getToolSchemaMeta } from "./tools.js";
@@ -181,7 +181,7 @@ function computeDispatcherMetrics(
     toolBreakdown.toolPayloads,
     baseEnvelope,
   );
-  const roleLabels = { user: "user", bot: "secretary" };
+  const roleLabels = { user: "user", assistant: "secretary" };
   const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
 
   let userMsgTokens = 0;
@@ -342,13 +342,7 @@ function computeWorkerMetrics(
   contextWindow: number,
   registry: TopicCapabilityRegistry,
 ) {
-  const systemPrompt = buildWorkerSystemPromptText({
-    topicTitle: data.topic.title,
-    topicId: data.topic.id,
-    workerName: data.worker.name,
-    stages: data.topic.stages,
-    isHumanTurn: data.isHumanTurn,
-  });
+  const systemPrompt = WORKER_SYSTEM_PROMPT;
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
 
@@ -370,7 +364,7 @@ function computeWorkerMetrics(
     toolBreakdown.toolPayloads,
     baseEnvelope,
   );
-  const roleLabels = { user: "user", bot: "worker" };
+  const roleLabels = { user: "user", assistant: "worker" };
   const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
 
   let userMsgTokens = 0;

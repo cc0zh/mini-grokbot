@@ -11,6 +11,7 @@
   "planeEdges": [
     "governance -> contracts",
     "orchestration -> contracts",
+    "orchestration -> governance",
     "orchestration -> state",
     "runtime -> contracts",
     "runtime -> governance",
@@ -22,34 +23,16 @@
     "transport -> state",
     "web -> contracts"
   ],
-  "legacyDebt": [],
-  "verifyLegacyDebt": [
-    "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
-    "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
-    "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/governance/capabilities.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/governance/tool-gate.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/runtime/desk-context.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/runtime/tools.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/db.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/memory-mirror.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/memory.js",
-    "scripts/verify/cases/v2-memory.mjs -> dist/state/storage-text.js",
-    "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/capabilities.js",
-    "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/tool-gate.js",
-    "scripts/verify/cases/v2-production-hardening.mjs -> dist/runtime/tools.js",
-    "scripts/verify/cases/web-fallback.mjs -> dist/runtime/web-capabilities.js"
-  ],
-  "schemaVersion": 20,
+  "schemaVersion": 1,
   "tables": [
     "attention_items",
-    "bots",
     "checkpoints",
     "memory_items",
     "messages",
+    "rewind_journal",
     "runs",
-    "runtime_queue",
     "schedules",
+    "session_mailbox",
     "threads",
     "topics"
   ],
@@ -112,17 +95,6 @@
       "READY_FOR_REVIEW",
       "STALLED_OR_ERROR"
     ],
-    "botColorSchema": [
-      "blue",
-      "teal",
-      "green",
-      "orange",
-      "pink",
-      "purple"
-    ],
-    "botToolIdSchema": [
-      "memory_upsert"
-    ],
     "capabilityPackIdSchema": [
       "topic_memory",
       "web_search_fetch",
@@ -167,6 +139,12 @@
       "session_handoff",
       "memory_updated"
     ],
+    "mailboxSignalKindSchema": [
+      "human_turn",
+      "steered_receipt",
+      "parent_notice",
+      "worker_dispatch"
+    ],
     "memoryKindSchema": [
       "rule",
       "experience"
@@ -200,6 +178,12 @@
       "interrupted",
       "internal_error",
       "context_overflow"
+    ],
+    "runOwnerKindSchema": [
+      "human",
+      "secretary",
+      "schedule",
+      "system"
     ],
     "runStatusSchema": [
       "running",
@@ -284,7 +268,6 @@
       "idle",
       "running",
       "waiting_user",
-      "human_taken_over",
       "paused",
       "done",
       "stalled"

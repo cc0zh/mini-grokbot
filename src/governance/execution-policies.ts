@@ -1,12 +1,17 @@
 import {
+  type ApprovalDispatchPayload,
   type AttentionItemType,
+  type AttentionPayloadMap,
   CHAIN_TIMEOUT_MS,
+  type NeedDecisionPayload,
+  type ReadyForReviewPayload,
   RUN_TIMEOUT_MS,
   type RunFailure,
   type ScheduleKind,
   type ScheduleStatus,
   type SessionActivityKind,
   type SessionKind,
+  type StalledOrErrorPayload,
   type WorkerReceiptStatus,
   type WorkerState,
 } from "../contracts/index.js";
@@ -327,6 +332,21 @@ export const LivenessPolicy = Object.freeze({
 /* 3. AttentionPolicy                                                         */
 /* -------------------------------------------------------------------------- */
 
+export type ReceiptAttentionPayload = ReadyForReviewPayload &
+  NeedDecisionPayload &
+  StalledOrErrorPayload;
+
+export type ScheduleAttentionPayload = ApprovalDispatchPayload &
+  NeedDecisionPayload &
+  StalledOrErrorPayload;
+
+type AttentionPlanCreate = {
+  [K in AttentionItemType]: {
+    readonly type: K;
+    readonly payload: AttentionPayloadMap[K];
+  };
+}[AttentionItemType];
+
 export type AttentionMutationEvent =
   | {
       kind: "worker_receipt";
@@ -334,21 +354,21 @@ export type AttentionMutationEvent =
       emitAttention?: boolean | undefined;
       isHumanTurn?: boolean | undefined;
       escalated?: boolean | undefined;
-      payload: Record<string, unknown>;
+      payload: ReceiptAttentionPayload;
     }
   | {
       kind: "schedule_digest_changed";
       autoDispatch: boolean;
       wakeupType?: AttentionItemType | undefined;
-      payload: Record<string, unknown>;
+      payload: ScheduleAttentionPayload;
     }
   | {
       kind: "dispatch_requires_approval";
-      payload: Record<string, unknown>;
+      payload: ApprovalDispatchPayload;
     }
   | {
       kind: "worker_escalation";
-      payload: Record<string, unknown>;
+      payload: NeedDecisionPayload;
     }
   | {
       kind: "rewind";
@@ -357,10 +377,7 @@ export type AttentionMutationEvent =
 
 export interface AttentionMutationPlan {
   readonly dismissTypes: readonly AttentionItemType[];
-  readonly create: {
-    readonly type: AttentionItemType;
-    readonly payload: Record<string, unknown>;
-  } | null;
+  readonly create: AttentionPlanCreate | null;
 }
 
 function decideWorkerReceiptAttention(
@@ -401,8 +418,14 @@ function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutat
     case "worker_receipt":
       return decideWorkerReceiptAttention(event);
     case "schedule_digest_changed": {
-      if (event.wakeupType && event.wakeupType !== "READY_FOR_REVIEW") {
-        return { dismissTypes: [], create: { type: event.wakeupType, payload: event.payload } };
+      if (event.wakeupType === "NEED_DECISION") {
+        return { dismissTypes: [], create: { type: "NEED_DECISION", payload: event.payload } };
+      }
+      if (event.wakeupType === "STALLED_OR_ERROR") {
+        return { dismissTypes: [], create: { type: "STALLED_OR_ERROR", payload: event.payload } };
+      }
+      if (event.wakeupType === "APPROVAL_DISPATCH") {
+        return { dismissTypes: [], create: { type: "APPROVAL_DISPATCH", payload: event.payload } };
       }
       if (event.autoDispatch) {
         return { dismissTypes: [], create: null };
@@ -512,7 +535,7 @@ function isFocusLeaseActive(
   );
 }
 
-export type ScheduleDecision =
+type ScheduleDecision =
   | { action: "skip"; reason: "schedule_not_active" | "worker_human_busy" }
   | { action: "backoff"; reason: "focus_lease_active"; nextRunAt: string }
   | { action: "noop"; digestHash: string; markCompleted: boolean; nextRunAt: string | null }
@@ -656,41 +679,53 @@ function evaluateDispatchApproval(input: DispatchApprovalInput): DispatchApprova
   return shouldRequireApproval ? "require_approval" : "allow";
 }
 
-interface RoleProfile {
-  kind: SessionKind;
-  supportsCheckpointing: boolean;
-  supportsReceipt: boolean;
-  triggersCallbackDrainAfterTurn: boolean;
-  enqueuesWorkerCallback: boolean;
-  emitsCompletionAttention: boolean;
+type CompactionStrategy = "in_place" | "fork_child";
+
+export interface RoleCapabilities {
+  readonly livenessDefaults: {
+    readonly maxLlmTurns: number;
+    readonly maxToolCalls: number;
+  };
+  readonly compactionStrategy: CompactionStrategy;
+  readonly captureWorkspaceCheckpoint: boolean;
+  readonly recordStructuredReceipt: boolean;
+  readonly emitParentNoticeOnDelegatedEnd: boolean;
+  readonly drainOwnMailboxAfterTurn: boolean;
+  readonly maxMemoryUpsertsPerTurn: number;
 }
 
-function resolveRoleProfile(
-  kind: SessionKind,
-  options?: { isHumanTurn?: boolean; isCallbackTurn?: boolean; escalated?: boolean },
-): RoleProfile {
-  if (kind === "worker") {
-    const isHumanTurn = Boolean(options?.isHumanTurn);
-    return {
-      kind: "worker",
-      supportsCheckpointing: true,
-      supportsReceipt: true,
-      triggersCallbackDrainAfterTurn: false,
-      enqueuesWorkerCallback: !isHumanTurn,
-      emitsCompletionAttention: !isHumanTurn && !options?.escalated,
-    };
-  }
-  return {
-    kind,
-    supportsCheckpointing: false,
-    supportsReceipt: false,
-    triggersCallbackDrainAfterTurn: !options?.isCallbackTurn,
-    enqueuesWorkerCallback: false,
-    emitsCompletionAttention: false,
-  };
+const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
+  livenessDefaults: Object.freeze({ maxLlmTurns: 32, maxToolCalls: 64 }),
+  compactionStrategy: "in_place",
+  captureWorkspaceCheckpoint: false,
+  recordStructuredReceipt: false,
+  emitParentNoticeOnDelegatedEnd: false,
+  drainOwnMailboxAfterTurn: true,
+  maxMemoryUpsertsPerTurn: 4,
+});
+
+const STANDALONE_CAPABILITIES: RoleCapabilities = Object.freeze({
+  ...SECRETARY_CAPABILITIES,
+  compactionStrategy: "fork_child",
+});
+
+const DATA_PLANE_CAPABILITIES: RoleCapabilities = Object.freeze({
+  livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
+  compactionStrategy: "in_place",
+  captureWorkspaceCheckpoint: true,
+  recordStructuredReceipt: true,
+  emitParentNoticeOnDelegatedEnd: true,
+  drainOwnMailboxAfterTurn: true,
+  maxMemoryUpsertsPerTurn: 2,
+});
+
+function resolveRoleCapabilities(kind: SessionKind): RoleCapabilities {
+  if (kind === "worker") return DATA_PLANE_CAPABILITIES;
+  if (kind === "standalone") return STANDALONE_CAPABILITIES;
+  return SECRETARY_CAPABILITIES;
 }
 
 export const DispatchPolicy = Object.freeze({
   evaluateApproval: evaluateDispatchApproval,
-  resolveRoleProfile,
+  resolveCapabilities: resolveRoleCapabilities,
 });

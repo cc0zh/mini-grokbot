@@ -8,9 +8,9 @@ import {
   taskMetaSchema,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import { threadMutations } from "./command-desk.js";
 import { parseTaskMetaFromThreadRow } from "./row-mappers.js";
-import { stmt } from "./storage-text.js";
+import { threadMutations } from "./session-store.js";
+import { stmt } from "./sql-primitives.js";
 
 const nowIso = () => new Date().toISOString();
 
@@ -24,7 +24,6 @@ interface StoredTaskMetaJson {
   originSessionId?: string | null;
   originMessageId?: string | null;
   originText?: string;
-  activeExecCount?: number;
   rewoundMessageGroups?: TaskRewoundMessageGroup[];
 }
 
@@ -47,7 +46,6 @@ function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
     originSessionId: meta.originSessionId,
     originMessageId: meta.originMessageId,
     originText: meta.originText,
-    activeExecCount: meta.activeExecCount,
     rewoundMessageGroups: meta.rewoundMessageGroups,
   };
   threadMutations.saveTaskMeta(
@@ -63,7 +61,9 @@ function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
 export function getTaskMeta(db: DatabaseSync, taskId: string): TaskMeta | null {
   const row = stmt(
     db,
-    "SELECT id, meta_json, last_heartbeat_at, undelivered_completion, updated_at FROM threads WHERE id = ?",
+    `SELECT t.id, t.meta_json, t.last_heartbeat_at, t.undelivered_completion, t.updated_at,
+            COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
+     FROM threads t WHERE t.id = ?`,
   ).get(taskId);
   return row ? parseTaskMetaFromThreadRow(row) : null;
 }
@@ -335,15 +335,6 @@ export function touchTaskHeartbeat(db: DatabaseSync, taskId: string): void {
   threadMutations.touchTaskHeartbeat(db, taskId, nowIso());
 }
 
-export function adjustTaskActiveExecCount(db: DatabaseSync, taskId: string, delta: number): number {
-  const existing = getTaskMeta(db, taskId);
-  if (!existing) return 0;
-  const next = Math.max(0, existing.activeExecCount + delta);
-  const ts = nowIso();
-  writeTaskMeta(db, { ...existing, activeExecCount: next, lastHeartbeatAt: ts, updatedAt: ts });
-  return next;
-}
-
 export function setTaskUndeliveredCompletion(
   db: DatabaseSync,
   taskId: string,
@@ -355,9 +346,10 @@ export function setTaskUndeliveredCompletion(
 export function listStalledTaskCandidates(db: DatabaseSync, staleBeforeIso: string) {
   const rows = stmt(
     db,
-    `SELECT id, topic_id, name, meta_json, last_heartbeat_at, undelivered_completion, updated_at
-     FROM threads
-     WHERE session_kind = 'worker' AND worker_state = 'running' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < ?`,
+    `SELECT t.id, t.topic_id, t.name, t.meta_json, t.last_heartbeat_at, t.undelivered_completion, t.updated_at,
+            COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
+     FROM threads t
+     WHERE t.session_kind = 'worker' AND t.worker_state = 'running' AND t.last_heartbeat_at IS NOT NULL AND t.last_heartbeat_at < ?`,
   ).all(staleBeforeIso);
   return rows.map((row) => {
     const meta = parseTaskMetaFromThreadRow(row);

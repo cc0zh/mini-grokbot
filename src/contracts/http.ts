@@ -42,7 +42,7 @@ import {
   rewindCheckpointModeSchema,
   taskLifecycleModeSchema,
   taskTodoSchema,
-} from "./v2-schemas.js";
+} from "./workspace-schemas.js";
 
 const id = contractId;
 const nonblankText = z.string().refine((text) => text.trim().length > 0 && !text.includes("\0"));

@@ -1,4 +1,3 @@
-import type { DatabaseSync } from "node:sqlite";
 import type {
   CollectedSessionContextData,
   DeskSituationSnapshot,
@@ -8,20 +7,8 @@ import type {
   Topic,
   WorkerSession,
 } from "../contracts/index.js";
-import { listRecentCheckpointSummariesForRelay } from "../state/checkpoints.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
-import {
-  listActiveExperienceIndexForPrompt,
-  listActiveRulesForPrompt,
-  listMemoryItems,
-} from "../state/memory.js";
-import {
-  getStandaloneSessionRow,
-  getThreadHandoffContext,
-  listMessagesSinceHandoffBoundary,
-  listStandaloneSessionRows,
-} from "../state/standalone-sessions.js";
-import { getTaskMeta, isMessageExcludedByRewind } from "../state/task-meta.js";
+import type { DeskStore } from "../state/desk-store.js";
+import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
 
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
@@ -34,8 +21,7 @@ const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
 };
 
 function buildDispatcherData(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   env: NodeJS.ProcessEnv,
   input: {
     threadId: string;
@@ -48,18 +34,20 @@ function buildDispatcherData(
     preferredTopicId?: string;
   },
 ): RawDispatcherContextData {
-  const history = listMessagesSinceHandoffBoundary(db, input.threadId);
-  const handoff = getThreadHandoffContext(db, input.threadId);
+  const history = store.sessions.listMessagesSinceHandoffBoundary(input.threadId);
+  const handoff = store.sessions.getHandoffContext(input.threadId);
   const scopedTopicId = input.preferredTopicId || input.topicId || null;
-  const rules = listActiveRulesForPrompt(db, scopedTopicId);
+  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
   const topicRules = scopedTopicId
     ? rules.topicRules
-    : listMemoryItems(db, {
-        scope: "topic",
-        kind: "rule",
-        status: "active",
-        limit: 20,
-      }).filter((item) => item.topicId !== null && input.activeTopicIds.has(item.topicId));
+    : store.memory
+        .list({
+          scope: "topic",
+          kind: "rule",
+          status: "active",
+          limit: 20,
+        })
+        .filter((item) => item.topicId !== null && input.activeTopicIds.has(item.topicId));
 
   return {
     kind: "dispatcher",
@@ -81,18 +69,17 @@ function buildDispatcherData(
 }
 
 function buildWorkerData(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   worker: WorkerSession,
   topic: Topic,
 ): RawWorkerContextData {
-  const taskMeta = getTaskMeta(db, worker.id);
-  const history = listMessagesSinceHandoffBoundary(db, worker.id).filter(
-    (m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups),
-  );
-  const rules = listActiveRulesForPrompt(db, topic.id);
-  const memoryIndex = listActiveExperienceIndexForPrompt(db, topic.id, 12);
-  const recentCheckpoints = listRecentCheckpointSummariesForRelay(db, topic.id, 5);
+  const taskMeta = store.tasks.get(worker.id);
+  const history = store.sessions
+    .listMessagesSinceHandoffBoundary(worker.id)
+    .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
+  const rules = store.memory.listActiveRulesForPrompt(topic.id);
+  const memoryIndex = store.memory.listActiveExperienceIndexForPrompt(topic.id, 12);
+  const recentCheckpoints = store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
   return {
     kind: "worker",
     threadId: worker.id,
@@ -112,13 +99,8 @@ function buildWorkerData(
   };
 }
 
-/**
- * Collects raw prompt-assembly state for the active session and its peer sessions
- * inside a single read transaction so runtime can compute exact context telemetry.
- */
 function resolveCurrentSessionContext(params: {
-  db: DatabaseSync;
-  store: CommandDeskStore;
+  store: DeskStore;
   env: NodeJS.ProcessEnv;
   threadId: string;
   secretaryId: string;
@@ -128,7 +110,6 @@ function resolveCurrentSessionContext(params: {
   situation: DeskSituationSnapshot;
 }): { current: RawSessionContextData; focusTopicId: string | null } | null {
   const {
-    db,
     store,
     env,
     threadId,
@@ -141,7 +122,7 @@ function resolveCurrentSessionContext(params: {
   if (threadId === "secretary") {
     return {
       focusTopicId: preferredTopicId || null,
-      current: buildDispatcherData(db, store, env, {
+      current: buildDispatcherData(store, env, {
         threadId: secretaryId,
         name: "常驻秘书",
         sessionKind: "secretary",
@@ -153,13 +134,13 @@ function resolveCurrentSessionContext(params: {
       }),
     };
   }
-  const standalone = getStandaloneSessionRow(db, threadId);
+  const standalone = store.sessions.getStandalone(threadId);
   if (standalone) {
     const topic = standalone.topicId ? (topicMap.get(standalone.topicId) ?? null) : null;
     const focusTopicId = preferredTopicId || standalone.topicId || null;
     return {
       focusTopicId,
-      current: buildDispatcherData(db, store, env, {
+      current: buildDispatcherData(store, env, {
         threadId: standalone.id,
         name: standalone.name,
         sessionKind: "standalone",
@@ -175,12 +156,11 @@ function resolveCurrentSessionContext(params: {
   if (!worker) return null;
   const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
   if (!topic) return null;
-  return { focusTopicId: worker.topicId, current: buildWorkerData(db, store, worker, topic) };
+  return { focusTopicId: worker.topicId, current: buildWorkerData(store, worker, topic) };
 }
 
 export function collectSessionContextData(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   env: NodeJS.ProcessEnv,
   threadId: string,
   preferredTopicId?: string,
@@ -218,7 +198,6 @@ export function collectSessionContextData(
 
     const secretarySession = store.ensureSecretarySession();
     const resolved = resolveCurrentSessionContext({
-      db,
       store,
       env,
       threadId,
@@ -235,7 +214,7 @@ export function collectSessionContextData(
       return { current, peers: [] };
     }
 
-    const standaloneRows = listStandaloneSessionRows(db);
+    const standaloneRows = store.sessions.listStandalone();
 
     const peers: RawSessionContextData[] = [];
     const seenIds = new Set<string>();
@@ -249,7 +228,7 @@ export function collectSessionContextData(
       addPeer(current);
     } else {
       addPeer(
-        buildDispatcherData(db, store, env, {
+        buildDispatcherData(store, env, {
           threadId: secretarySession.id,
           name: "常驻秘书",
           sessionKind: "secretary",
@@ -275,7 +254,7 @@ export function collectSessionContextData(
       } else {
         const stTopic = st.topicId ? (topicMap.get(st.topicId) ?? null) : null;
         addPeer(
-          buildDispatcherData(db, store, env, {
+          buildDispatcherData(store, env, {
             threadId: st.id,
             name: st.name,
             sessionKind: "standalone",
@@ -312,7 +291,7 @@ export function collectSessionContextData(
       if (worker.id === current.threadId) {
         addPeer(current);
       } else {
-        addPeer(buildWorkerData(db, store, worker, topic));
+        addPeer(buildWorkerData(store, worker, topic));
       }
     }
 

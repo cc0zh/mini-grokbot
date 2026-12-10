@@ -1,34 +1,25 @@
 import { randomUUID } from "node:crypto";
 import type {
   DeskSendMessageResponse,
+  EpochFenceToken,
   SessionKind,
   Topic,
   UserMessage,
   WorkerSession,
   WorkerState,
 } from "../contracts/index.js";
-import { threadMutations } from "../state/command-desk.js";
-import {
-  bumpThreadEpoch,
-  pendingUserQueue,
-  setAutoRetryCount,
-  steeredReceipts,
-} from "../state/runtime-state.js";
-import { getStandaloneSessionRow } from "../state/standalone-sessions.js";
-import { touchTaskHeartbeat } from "../state/task-meta.js";
-import {
-  DESK_SECRETARY_BOT_ID,
-  DESK_WORKER_BOT_ID,
-  type DeskRuntimeContext,
-} from "./desk-types.js";
+import { DispatchPolicy } from "../governance/execution-policies.js";
+import { TurnKernel } from "../governance/turn-kernel.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
 
-export type SignalSource = "human" | "secretary";
+export type SignalSource = "human" | "control_plane";
 
 export interface AdmittedHumanTurn {
   threadId: string;
   sessionKind: SessionKind;
   runId: string;
   epoch: number;
+  fence: EpochFenceToken;
   inputMessage: UserMessage;
   worker?: WorkerSession;
   topic?: Topic;
@@ -57,10 +48,23 @@ export type DeliverSignalResult =
         | "worker_not_found"
         | "worker_not_running"
         | "worker_human_busy"
-        | "submission_conflict";
+        | "submission_conflict"
+        | "thread_busy";
     };
 
-function deliverSecretarySteer(
+type InternalAdmissionOutcome =
+  | { kind: "replay"; data: DeskSendMessageResponse }
+  | { kind: "steered"; userMessage: UserMessage; worker: WorkerSession | null }
+  | { kind: "queued"; userMessage: UserMessage; worker: WorkerSession | null }
+  | ({ kind: "admitted" } & AdmittedHumanTurn)
+  | {
+      kind: "error";
+      ok: false;
+      status: 404 | 409;
+      code: "thread_not_found" | "submission_conflict" | "thread_busy";
+    };
+
+function deliverControlPlaneSteer(
   ctx: DeskRuntimeContext,
   threadId: string,
   text: string,
@@ -79,10 +83,11 @@ function deliverSecretarySteer(
     if (activeRun?.ownerKind === "human") {
       return { ok: false, status: 409, code: "worker_human_busy" };
     }
-    if (!activeRun || worker.workerState !== "running") {
-      return { ok: false, status: 409, code: "worker_not_running" };
-    }
-    if (!ctx.liveHandles.trySteer(threadId, text)) {
+    if (
+      !activeRun ||
+      worker.workerState !== "running" ||
+      !ctx.liveHandles.trySteer(threadId, text)
+    ) {
       return { ok: false, status: 409, code: "worker_not_running" };
     }
     return { ok: true, worker };
@@ -91,7 +96,7 @@ function deliverSecretarySteer(
 
   const userMessage = ctx.store.transaction(() => {
     const msgId = ctx.store.appendUserMessage(threadId, text);
-    touchTaskHeartbeat(ctx.db, threadId);
+    ctx.store.tasks.touchHeartbeat(threadId);
     ctx.store.touchRunHeartbeat(threadId);
     return {
       author: "user" as const,
@@ -120,18 +125,19 @@ function deliverSecretarySteer(
   };
 }
 
-function steerOrQueueHumanMessage(
+function applySteerOrQueueInTx(
   ctx: DeskRuntimeContext,
-  threadId: string,
-  kind: "secretary" | "standalone" | "worker",
-  submissionId: string,
-  text: string,
-  topicId?: string,
-):
-  | { kind: "steered"; userMessage: UserMessage; worker: WorkerSession | null }
-  | { kind: "queued"; userMessage: UserMessage; worker: WorkerSession | null } {
-  const worker = kind === "worker" ? ctx.store.getWorkerSession(threadId) : null;
-  if (ctx.liveHandles.trySteer(threadId, text)) {
+  params: {
+    threadId: string;
+    submissionId: string;
+    text: string;
+    topicId?: string | undefined;
+    trySteerFirst: boolean;
+    workerBefore: WorkerSession | null;
+  },
+): InternalAdmissionOutcome {
+  const { threadId, submissionId, text, topicId, workerBefore } = params;
+  if (params.trySteerFirst && ctx.liveHandles.trySteer(threadId, text)) {
     const msgId = ctx.store.appendUserMessage(threadId, text);
     const userMessage: UserMessage = {
       author: "user",
@@ -139,16 +145,16 @@ function steerOrQueueHumanMessage(
       text,
       createdAt: new Date().toISOString(),
     };
-    if (worker) touchTaskHeartbeat(ctx.db, threadId);
+    if (workerBefore) ctx.store.tasks.touchHeartbeat(threadId);
     ctx.store.touchRunHeartbeat(threadId);
-    steeredReceipts.save(ctx.db, threadId, submissionId, text, {
+    ctx.store.mailbox.saveSteeredReceipt(threadId, submissionId, text, {
       userMessage,
       assistantMessage: null,
-      workerSession: worker,
+      workerSession: workerBefore,
       attentionItem: null,
       blockedToolAttempts: [],
     });
-    return { kind: "steered", userMessage, worker };
+    return { kind: "steered", userMessage, worker: workerBefore };
   }
   const queuedMessage: UserMessage = {
     author: "user",
@@ -156,146 +162,43 @@ function steerOrQueueHumanMessage(
     text,
     createdAt: new Date().toISOString(),
   };
-  pendingUserQueue.enqueue(ctx.db, {
+  ctx.store.mailbox.enqueueHumanTurn({
     threadId,
     submissionId,
     text,
     ...(topicId ? { topicId } : {}),
     message: queuedMessage,
   });
-  steeredReceipts.save(ctx.db, threadId, submissionId, text, {
+  ctx.store.mailbox.saveSteeredReceipt(threadId, submissionId, text, {
     userMessage: queuedMessage,
     assistantMessage: null,
-    workerSession: worker,
+    workerSession: workerBefore,
     attentionItem: null,
     blockedToolAttempts: [],
   });
-  return { kind: "queued", userMessage: queuedMessage, worker };
+  return { kind: "queued", userMessage: queuedMessage, worker: workerBefore };
 }
 
-export function deliverSignal(
+function startAdmittedHumanTurnInTx(
   ctx: DeskRuntimeContext,
   threadId: string,
+  kind: SessionKind,
+  submissionId: string,
   text: string,
-  source: SignalSource,
-  options?: DeliverSignalOptions,
-): DeliverSignalResult {
-  if (source === "secretary") {
-    return deliverSecretarySteer(ctx, threadId, text);
-  }
-
-  if (threadId === "secretary") {
-    ctx.preemptCallbackDrain();
-  }
-  const submissionId = options?.submissionId ?? `sig-${randomUUID()}`;
-
-  const admission = ctx.store.transaction<
-    | { kind: "replay"; data: DeskSendMessageResponse }
-    | {
-        kind: "steered";
-        userMessage: UserMessage;
-        worker: WorkerSession | null;
-      }
-    | {
-        kind: "queued";
-        userMessage: UserMessage;
-        worker: WorkerSession | null;
-      }
-    | ({ kind: "admitted" } & AdmittedHumanTurn)
-    | {
-        kind: "error";
-        ok: false;
-        status: 404 | 409;
-        code: "thread_not_found" | "submission_conflict";
-      }
-  >(() => {
-    if (threadId === "secretary") {
-      ctx.store.ensureSecretarySession();
+): InternalAdmissionOutcome {
+  ctx.store.failAllRunningRuns(threadId, "interrupted");
+  const caps = DispatchPolicy.resolveCapabilities(kind);
+  if (caps.recordStructuredReceipt) {
+    ctx.store.mailbox.setAutoRetryCount(threadId, 0);
+    const worker = ctx.store.updateWorkerState(threadId, "running");
+    const topic = worker ? ctx.store.getTopic(worker.topicId) : null;
+    if (!worker || !topic) {
+      return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
     }
-    const kind = ctx.store.getThreadKind(threadId);
-    if (!kind) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
-
-    const existing = ctx.store.findRunBySubmission(threadId, submissionId);
-    if (existing) {
-      if (existing.inputMessage.text !== text) {
-        return { kind: "error", ok: false, status: 409, code: "submission_conflict" };
-      }
-      const worker = kind === "worker" ? ctx.store.getWorkerSession(threadId) : null;
-      return {
-        kind: "replay",
-        data: {
-          userMessage: existing.inputMessage,
-          assistantMessage: existing.assistantMessage,
-          workerSession: worker,
-          attentionItem: null,
-          blockedToolAttempts: [],
-        },
-      };
-    }
-
-    const steeredPrev = steeredReceipts.get(ctx.db, threadId, submissionId);
-    if (steeredPrev) {
-      if (steeredPrev.text !== text) {
-        return { kind: "error", ok: false, status: 409, code: "submission_conflict" };
-      }
-      return { kind: "replay", data: steeredPrev.response };
-    }
-
-    ctx.ensureSystemBots();
-
-    const activeRun = ctx.store.getActiveRunInfo(threadId);
-    const shouldTrySteer =
-      activeRun !== null &&
-      (activeRun.ownerKind === "human" ||
-        (kind === "worker" && ctx.liveHandles.has(threadId)) ||
-        options?.mode === "steer");
-    if (shouldTrySteer) {
-      return steerOrQueueHumanMessage(ctx, threadId, kind, submissionId, text, options?.topicId);
-    }
-
-    if (kind === "worker") {
-      ctx.liveHandles.abort(threadId, new Error("preempted_by_human"));
-      setAutoRetryCount(ctx.db, threadId, 0);
-      ctx.store.failAllRunningRuns(threadId, "interrupted");
-      const worker = ctx.store.updateWorkerState(threadId, "running");
-      if (!worker) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
-      const topic = ctx.store.getTopic(worker.topicId);
-      if (!topic) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
-      touchTaskHeartbeat(ctx.db, threadId);
-      const epoch = bumpThreadEpoch(ctx.db, threadId);
-      const started = ctx.store.startDeskRun({
-        threadId,
-        botId: DESK_WORKER_BOT_ID,
-        submissionId,
-        userText: text,
-        ownerKind: "human",
-      });
-      return {
-        kind: "admitted",
-        threadId,
-        sessionKind: "worker",
-        runId: started.runId,
-        epoch,
-        inputMessage: started.inputMessage,
-        worker,
-        topic,
-      };
-    }
-
-    if (kind === "standalone") {
-      const standalone = getStandaloneSessionRow(ctx.db, threadId);
-      if (!standalone || standalone.archivedAt) {
-        return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
-      }
-    }
-
-    ctx.liveHandles.abort(threadId, new Error("preempted_by_human"));
-    ctx.store.failAllRunningRuns(threadId, "interrupted");
-    threadMutations.resetAllAutoRetryCounts(ctx.db, new Date().toISOString());
-    const epoch = bumpThreadEpoch(ctx.db, threadId);
-    const started = ctx.store.startDeskRun({
+    ctx.store.tasks.touchHeartbeat(threadId);
+    const fence = ctx.store.mailbox.bumpAndMintFence(threadId);
+    const started = ctx.store.startRun({
       threadId,
-      botId: DESK_SECRETARY_BOT_ID,
       submissionId,
       userText: text,
       ownerKind: "human",
@@ -305,20 +208,131 @@ export function deliverSignal(
       threadId,
       sessionKind: kind,
       runId: started.runId,
-      epoch,
+      epoch: fence.expectedEpoch,
+      fence,
       inputMessage: started.inputMessage,
+      worker,
+      topic,
     };
+  }
+  ctx.store.mailbox.resetAllAutoRetryCounts();
+  const fence = ctx.store.mailbox.bumpAndMintFence(threadId);
+  const started = ctx.store.startRun({
+    threadId,
+    submissionId,
+    userText: text,
+    ownerKind: "human",
   });
+  return {
+    kind: "admitted",
+    threadId,
+    sessionKind: kind,
+    runId: started.runId,
+    epoch: fence.expectedEpoch,
+    fence,
+    inputMessage: started.inputMessage,
+  };
+}
 
+function evaluateHumanAdmissionInTx(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  submissionId: string,
+  text: string,
+  options: DeliverSignalOptions | undefined,
+  onPreempt: (tid: string) => void,
+): InternalAdmissionOutcome {
+  const kind = ctx.store.resolveAdmissibleThreadKind(threadId);
+  if (!kind) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
+  const caps = DispatchPolicy.resolveCapabilities(kind);
+
+  const existingRun = ctx.store.findRunBySubmission(threadId, submissionId);
+  const steeredPrev = ctx.store.mailbox.getSteeredReceipt(threadId, submissionId);
+  const existingText = existingRun?.inputMessage.text ?? steeredPrev?.text ?? null;
+  const activeRun = ctx.store.getActiveRunInfo(threadId);
+  const liveEntry = ctx.liveHandles.get(threadId);
+  const liveActive = Boolean(liveEntry && !liveEntry.controller.signal.aborted);
+  const workerBefore = caps.recordStructuredReceipt ? ctx.store.getWorkerSession(threadId) : null;
+
+  const decision = TurnKernel.decideHumanAdmission(
+    {
+      threadExists: true,
+      threadId,
+      sessionKind: kind,
+      topicId: workerBefore?.topicId ?? options?.topicId ?? null,
+      currentEpoch: ctx.store.mailbox.getThreadEpoch(threadId),
+      activeRun: activeRun ? { runId: activeRun.id, ownerKind: activeRun.ownerKind } : null,
+      hasLiveHandle: liveActive,
+      canSteerLive: Boolean(liveActive && liveEntry?.steerFn),
+      existingSubmissionText: existingText,
+    },
+    {
+      submissionId,
+      text,
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.topicId ? { preferredTopicId: options.topicId } : {}),
+    },
+  );
+
+  if (decision.kind === "not_found" || decision.kind === "conflict" || decision.kind === "busy") {
+    return { kind: "error", ok: false, status: decision.status, code: decision.code };
+  }
+  if (decision.kind === "replay") {
+    if (existingRun) {
+      return {
+        kind: "replay",
+        data: {
+          userMessage: existingRun.inputMessage,
+          assistantMessage: existingRun.assistantMessage,
+          workerSession: workerBefore,
+          attentionItem: null,
+          blockedToolAttempts: [],
+        },
+      };
+    }
+    if (steeredPrev) return { kind: "replay", data: steeredPrev.response };
+    return { kind: "error", ok: false, status: 409, code: "submission_conflict" };
+  }
+  if (decision.kind === "steered_live" || decision.kind === "queued_turn") {
+    return applySteerOrQueueInTx(ctx, {
+      threadId,
+      submissionId,
+      text,
+      topicId: options?.topicId,
+      trySteerFirst: decision.kind === "steered_live",
+      workerBefore,
+    });
+  }
+  if (decision.preemptActiveRunId) onPreempt(threadId);
+  return startAdmittedHumanTurnInTx(ctx, threadId, kind, submissionId, text);
+}
+
+export function deliverSignal(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  text: string,
+  source: SignalSource,
+  options?: DeliverSignalOptions,
+): DeliverSignalResult {
+  if (source === "control_plane") {
+    return deliverControlPlaneSteer(ctx, threadId, text);
+  }
+  const submissionId = options?.submissionId ?? `sig-${randomUUID()}`;
+  let preemptedThreadId: string | null = null;
+  const admission = ctx.store.transaction(() =>
+    evaluateHumanAdmissionInTx(ctx, threadId, submissionId, text, options, (tid) => {
+      preemptedThreadId = tid;
+    }),
+  );
+  if (preemptedThreadId) {
+    ctx.liveHandles.abort(preemptedThreadId, new Error("preempted_by_human"));
+  }
   if (admission.kind === "error") return admission;
   if (admission.kind === "replay") {
     return { ok: true, delivered: "replay", response: admission.data };
   }
-
   if (admission.kind === "steered" || admission.kind === "queued") {
-    if (admission.worker) {
-      ctx.touchTopicFocusLease(admission.worker.topicId);
-    }
+    if (admission.worker) ctx.touchTopicFocusLease(admission.worker.topicId);
     if (admission.kind === "steered") {
       ctx.emitUpdate("message_committed", {
         threadId,
@@ -342,10 +356,7 @@ export function deliverSignal(
         : {}),
     };
   }
-
-  if (admission.topic) {
-    ctx.touchTopicFocusLease(admission.topic.id);
-  }
+  if (admission.topic) ctx.touchTopicFocusLease(admission.topic.id);
   options?.onAdmittedHumanTurn?.(admission);
   return {
     ok: true,
@@ -383,12 +394,11 @@ export function steerWorkerOp(
         | "worker_not_running"
         | "worker_human_busy"
         | "thread_not_found"
-        | "submission_conflict";
+        | "submission_conflict"
+        | "thread_busy";
     } {
-  const res = deliverSignal(ctx, workerSessionId, instruction, "secretary");
-  if (!res.ok) {
-    return { ok: false, accepted: false, code: res.code };
-  }
+  const res = deliverSignal(ctx, workerSessionId, instruction, "control_plane");
+  if (!res.ok) return { ok: false, accepted: false, code: res.code };
   return {
     ok: true,
     accepted: true,

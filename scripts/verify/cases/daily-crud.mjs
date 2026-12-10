@@ -29,7 +29,7 @@ async function api(app, method, path, body) {
 }
 
 export default async function verifyDailyCrud() {
-  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-m2-"));
+  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-daily-crud-"));
   const dbPath = join(dir, "desk.sqlite");
   let service = createService({ dbPath, accessToken: TOKEN, env: TEST_LIVE_ENV });
 
@@ -57,8 +57,15 @@ export default async function verifyDailyCrud() {
     });
     assert.equal(patched.status, 200);
     assert.equal(patched.json.title, "重构后主题 📌");
-    assert.equal(patched.json.memoryDoc, updatedMemory);
     assert.equal(patched.json.archivedAt, null);
+
+    const seededMem = await api(
+      service.app,
+      "GET",
+      `/api/v1/desk/memory?scope=topic&topicId=${encodeURIComponent(topicId)}`,
+    );
+    assert.equal(seededMem.status, 200);
+    assert(seededMem.json.items.some((m) => m.detail.includes("初始记忆")));
 
     const nulRejected = await api(service.app, "PATCH", `/api/v1/desk/topics/${topicId}`, {
       memoryDoc: "bad\u0000text",
@@ -141,7 +148,7 @@ export default async function verifyDailyCrud() {
           if (kvUpstreamError) throw kvUpstreamError;
           const snap = await api(kvService.app, "GET", "/api/v1/desk/sessions/secretary");
           assert.equal(snap.status, 200);
-          const botCount = snap.json.messages.filter((m) => m.author === "bot").length;
+          const botCount = snap.json.messages.filter((m) => m.author === "assistant").length;
           if (botCount >= expectedBotCount) return snap.json;
           await new Promise((r) => setTimeout(r, 50));
         }
@@ -189,14 +196,14 @@ export default async function verifyDailyCrud() {
     try {
       seedDb
         .prepare(
-          `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, takeover_baseline_msg_id, auto_retry_count, created_at, updated_at)
+          `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, auto_retry_count, run_epoch, created_at, updated_at)
            VALUES (?, '持久测试-Worker', 'worker', ?, NULL, 'idle', ?, ?, ?, ?)`,
         )
-        .run(workerId, topicId, "base-msg-1", 1, now, now);
+        .run(workerId, topicId, 1, 3, now, now);
       seedDb
         .prepare(
-          `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
-           VALUES ('pending_update', 'desk', 'worker:test-1', 0, ?, ?, ?)`,
+          `INSERT INTO session_mailbox (target_thread_id, signal_kind, dedup_key, fingerprint, wake, priority, text, payload_json, created_at, updated_at)
+           VALUES ('secretary', 'parent_notice', 'worker:test-1', 'fp-persist-1', 0, 20, ?, ?, ?, ?)`,
         )
         .run(
           JSON.stringify(""),
@@ -212,11 +219,12 @@ export default async function verifyDailyCrud() {
             timestamp: now,
           }),
           now,
+          now,
         );
       seedDb
         .prepare(
-          `INSERT INTO runtime_queue (queue_kind, scope_key, item_key, flag, text, payload_json, created_at)
-           VALUES ('user_queue', ?, ?, 0, ?, ?, ?)`,
+          `INSERT INTO session_mailbox (target_thread_id, signal_kind, dedup_key, fingerprint, wake, priority, text, payload_json, created_at, updated_at)
+           VALUES (?, 'human_turn', ?, '', 1, 100, ?, ?, ?, ?)`,
         )
         .run(
           workerId,
@@ -231,6 +239,7 @@ export default async function verifyDailyCrud() {
               createdAt: now,
             },
           }),
+          now,
           now,
         );
     } finally {
@@ -250,23 +259,23 @@ export default async function verifyDailyCrud() {
     try {
       const pendingRows = reopenedDb
         .prepare(
-          "SELECT item_key, payload_json FROM runtime_queue WHERE queue_kind = 'pending_update' AND scope_key = 'desk'",
+          "SELECT dedup_key, payload_json FROM session_mailbox WHERE signal_kind = 'parent_notice' AND target_thread_id = 'secretary'",
         )
         .all();
       assert.equal(pendingRows.length, 1);
-      assert.equal(pendingRows[0]?.item_key, "worker:test-1");
+      assert.equal(pendingRows[0]?.dedup_key, "worker:test-1");
       assert.equal(JSON.parse(String(pendingRows[0]?.payload_json)).summary, "持久化回调");
       const threadRow = reopenedDb
-        .prepare("SELECT takeover_baseline_msg_id, auto_retry_count FROM threads WHERE id = ?")
+        .prepare("SELECT run_epoch, auto_retry_count FROM threads WHERE id = ?")
         .get(workerId);
-      assert.equal(threadRow?.takeover_baseline_msg_id, "base-msg-1");
+      assert.equal(Number(threadRow?.run_epoch), 3);
       assert.equal(Number(threadRow?.auto_retry_count), 1);
       const queuedRow = reopenedDb
         .prepare(
-          "SELECT text FROM runtime_queue WHERE queue_kind = 'user_queue' AND scope_key = ? ORDER BY id ASC LIMIT 1",
+          "SELECT text FROM session_mailbox WHERE signal_kind = 'human_turn' AND target_thread_id = ? ORDER BY id ASC LIMIT 1",
         )
         .get(workerId);
-      assert.equal(JSON.parse(String(queuedRow?.text)), "排队中的追问 📌");
+      assert.equal(queuedRow, undefined, "startup reconcile clears stale human_turn entries");
     } finally {
       reopenedDb.close();
     }

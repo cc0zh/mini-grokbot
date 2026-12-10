@@ -63,6 +63,7 @@ export interface ToolContext extends ProjectToolRuntimeContext, MemoryToolRuntim
   }): {
     accepted: boolean;
     attentionItemId?: string;
+    code?: string;
   };
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
@@ -210,7 +211,7 @@ const TOOL_REGISTRY = Object.freeze({
     label: "联网搜索",
     risk: "read",
     progressPhrase: "正在联网搜索",
-    description: "V1 主题联网搜索（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
+    description: "主题工作区联网搜索（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
     parameters: z.toJSONSchema(webSearchToolArgs, { io: "input" }),
     prepareArguments: (args: unknown) => webSearchToolArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
@@ -231,7 +232,7 @@ const TOOL_REGISTRY = Object.freeze({
     label: "读取网页",
     risk: "read",
     progressPhrase: "正在读取网页",
-    description: "V1 主题网页读取（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
+    description: "主题工作区网页正文抓取（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
     parameters: z.toJSONSchema(webFetchToolArgs, { io: "input" }),
     prepareArguments: (args: unknown) => webFetchToolArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
@@ -426,12 +427,8 @@ const noopWorkerContext: ToolContext = {};
 
 export function bindSecretaryTools(context: SecretaryToolContext): AgentTool[] {
   const fullContext: AnyToolContext = { ...noopWorkerContext, ...context };
-  const secretaryIds: readonly RuntimeToolId[] = (SECRETARY_TOOL_IDS as readonly string[]).includes(
-    "steer_worker",
-  )
-    ? SECRETARY_TOOL_IDS
-    : [...SECRETARY_TOOL_IDS, "steer_worker"];
-  return secretaryIds.map((id) => instantiateTool(id, fullContext));
+  const sortedIds = [...SECRETARY_TOOL_IDS].sort((a, b) => a.localeCompare(b));
+  return sortedIds.map((id) => instantiateTool(id, fullContext));
 }
 
 export function bindToolsForRole(
@@ -455,7 +452,9 @@ export function bindWorkerToolsForTopic(
   registry: TopicCapabilityRegistry,
   context: ToolContext,
 ): AgentTool[] {
-  const allowed = registry.resolveAllowedWorkerTools(topicId);
+  const allowed = [...registry.resolveAllowedWorkerTools(topicId)].sort((a, b) =>
+    a.localeCompare(b),
+  );
   return bindTools(allowed, context);
 }
 

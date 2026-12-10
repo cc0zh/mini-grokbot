@@ -1,11 +1,10 @@
 import type {
+  ApprovalDispatchPayload,
   AttentionItem,
   DeskResolveAttentionDecision,
   DeskResolveAttentionResponse,
   DispatchWorkerResult,
 } from "../contracts/index.js";
-import { setAutoRetryCount } from "../state/runtime-state.js";
-import { updateTaskMeta } from "../state/task-meta.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
@@ -27,7 +26,7 @@ function mapDispatchFailure(code: Exclude<DispatchWorkerResult, { accepted: true
   return { status: 409, code: "attention_not_open" };
 }
 
-function extractApprovalTaskText(payload: Record<string, unknown>, note?: string): string {
+function extractApprovalTaskText(payload: ApprovalDispatchPayload, note?: string): string {
   const candidates = [payload.prompt, payload.taskPrompt, payload.task];
   const baseTask =
     candidates.find((v): v is string => typeof v === "string" && v.trim().length > 0) ??
@@ -37,19 +36,15 @@ function extractApprovalTaskText(payload: Record<string, unknown>, note?: string
 }
 
 function buildApprovalDispatchExtra(
-  payload: Record<string, unknown>,
-): Partial<Parameters<typeof dispatchWorker>[2]> {
+  payload: ApprovalDispatchPayload,
+): Partial<Parameters<typeof dispatchWorker>[1]> {
   return {
-    ...(typeof payload.brief === "string" ? { brief: payload.brief } : {}),
+    ...(payload.brief ? { brief: payload.brief } : {}),
     lifecycleMode: payload.lifecycleMode === "long_running" ? "long_running" : "ephemeral",
-    ...(typeof payload.stage === "string" ? { stage: payload.stage } : {}),
-    ...(typeof payload.originSessionId === "string"
-      ? { originSessionId: payload.originSessionId }
-      : {}),
-    ...(typeof payload.originMessageId === "string"
-      ? { originMessageId: payload.originMessageId }
-      : {}),
-    ...(typeof payload.originText === "string" ? { originText: payload.originText } : {}),
+    ...(payload.stage ? { stage: payload.stage } : {}),
+    ...(payload.originSessionId ? { originSessionId: payload.originSessionId } : {}),
+    ...(payload.originMessageId ? { originMessageId: payload.originMessageId } : {}),
+    ...(payload.originText ? { originText: payload.originText } : {}),
   };
 }
 
@@ -66,7 +61,7 @@ function resolveResumePlan(
       resolveStatus?: "resolved" | "dismissed";
       resetRetry?: boolean;
       beforeResolve?: () => void;
-      dispatchExtra?: Partial<Parameters<typeof dispatchWorker>[2]>;
+      dispatchExtra?: Partial<Parameters<typeof dispatchWorker>[1]>;
     }
   | { kind: "error"; result: ResolveAttentionResult }
   | { kind: "close" } {
@@ -114,7 +109,7 @@ function resolveResumePlan(
       resolveStatus: "dismissed",
       resetRetry: true,
       beforeResolve: () =>
-        updateTaskMeta(ctx.db, topic.stages, workerId, {
+        ctx.store.tasks.update(topic.stages, workerId, {
           bounce: true,
           note: `打回重做：${rejectNote}`,
         }),
@@ -138,7 +133,7 @@ function enqueueCanceledDispatchNotice(
       : typeof p.task === "string"
         ? p.task.slice(0, 60)
         : "派活请求";
-  ctx.enqueueDeskUpdate(`cancel:${item.id}`, {
+  ctx.enqueueParentNotice(`cancel:${item.id}`, {
     kind: "dispatch_canceled",
     wakeSecretary: false,
     topicId: item.topicId,
@@ -167,7 +162,7 @@ export function resolveAttentionItemOp(
     const plan = resolveResumePlan(ctx, item, decision, note);
     if (plan.kind === "error") return plan.result;
     if (plan.kind === "resume") {
-      const dispatch = dispatchWorker(ctx.db, ctx.store, {
+      const dispatch = dispatchWorker(ctx.store, {
         topicId: item.topicId,
         task: plan.task,
         prompt: plan.task,
@@ -184,7 +179,7 @@ export function resolveAttentionItemOp(
       );
       if (!resolved) return { status: 404, code: "attention_not_found" };
       const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
-      if (plan.resetRetry) setAutoRetryCount(ctx.db, dispatch.workerSessionId, 0);
+      if (plan.resetRetry) ctx.store.mailbox.setAutoRetryCount(dispatch.workerSessionId, 0);
       launchTarget = {
         workerSessionId: dispatch.workerSessionId,
         task: plan.task,
@@ -196,7 +191,7 @@ export function resolveAttentionItemOp(
     if (item.type === "READY_FOR_REVIEW" && decision === "resolve" && item.workerSessionId) {
       const topic = ctx.store.getTopic(item.topicId);
       if (topic) {
-        updateTaskMeta(ctx.db, topic.stages, item.workerSessionId, {
+        ctx.store.tasks.update(topic.stages, item.workerSessionId, {
           markDone: true,
           note: note?.trim() ? `验收通过：${note.trim()}` : "用户已验收通过",
         });
@@ -225,7 +220,7 @@ export function resolveAttentionItemOp(
       const target = launchTarget;
       setImmediate(() =>
         ctx.runGuarded("worker_background_resume", () =>
-          ctx.runWorkerInBackground(target.workerSessionId, target.task),
+          ctx.spawnDelegatedTurn(target.workerSessionId, target.task, "secretary"),
         ),
       );
     }

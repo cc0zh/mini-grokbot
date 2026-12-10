@@ -15,7 +15,7 @@ import {
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { EventCursorResetError } from "../orchestration/desk-events.js";
-import { createDeskAgentRunner } from "../runtime/command-desk-agent.js";
+import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import { openDatabase } from "../state/db.js";
 import { isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
@@ -51,7 +51,7 @@ export function createService({
     capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
       desk.store.getTopicCapabilityPackIds(topicId),
     );
-    const deskRunner = createDeskAgentRunner({
+    const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
       workspaceHooks: createWorkspaceHooks(env),
@@ -62,7 +62,7 @@ export function createService({
     const defaultWorkspacesDir =
       env.DESK_WORKSPACES_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
-    desk = new DeskCoordinator(db, deskRunner, env, globalMemoryDir, defaultWorkspacesDir);
+    desk = new DeskCoordinator(db, turnDriver, env, globalMemoryDir, defaultWorkspacesDir);
   } catch (error) {
     db.close();
     throw error;
@@ -293,7 +293,6 @@ export function createService({
     const preferredTopicId = c.req.query("topicId")?.trim() || undefined;
     const includePeers = c.req.query("peers") !== "0";
     const collected = collectSessionContextData(
-      db,
       desk.store,
       env,
       params.data.threadId,

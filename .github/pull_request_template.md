@@ -10,7 +10,7 @@
 
 ## 机器红绿灯门禁
 
-- [ ] `pnpm run check`（`arch:check` + `audit:v2` + `lint` + `audit:agents` + `typecheck`）
+- [ ] `pnpm run check`（`arch:check` + `audit:invariants` + `lint` + `audit:agents` + `typecheck`）
 - [ ] `pnpm run build`、`pnpm run verify:pbt` & `pnpm test`（或一键 `pnpm run verify:ci`）
 - [ ] `node scripts/audit-agents.mjs` & `node scripts/audit-diff.mjs origin/main`
 - [ ] `pnpm run verify:e2e`（Playwright E2E：无 UI/交互改动填 N/A，有改动勾选并附截图）

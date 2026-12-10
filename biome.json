@@ -2,6 +2,6 @@
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
   "formatter": { "indentStyle": "space", "lineWidth": 100 },
   "files": {
-    "includes": ["**", "!dist", "!pnpm-lock.yaml", "!docs/handoff.md", "!arch.snapshot.json"]
+    "includes": ["**", "!dist", "!pnpm-lock.yaml", "!arch.snapshot.json"]
   }
 }

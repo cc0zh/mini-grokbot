@@ -1,45 +1,19 @@
 import {
   type Checkpoint,
   type CheckpointKind,
-  type DeskBlockedToolAttempt,
-  type DeskQueuedUpdateKind,
   type Topic,
   type WorkerReceipt,
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import {
-  commitPreparedCheckpoint,
-  diffManifests,
-  prepareCheckpointDiffAssets,
-} from "../state/checkpoints.js";
-import { bindMemoriesToCheckpoint } from "../state/memory.js";
-import {
-  bumpThreadEpoch,
-  getAutoRetryCount,
-  isThreadEpochCurrent,
-} from "../state/runtime-state.js";
-import { getTaskMeta, isMessageExcludedByRewind, updateTaskMeta } from "../state/task-meta.js";
+import { diffManifests, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
+import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import {
   isBoundWorkspaceDir,
   scanWorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../state/workspace-fs.js";
-import { recordWorkerReceipt } from "./desk-actions.js";
-import { type DeskRuntimeContext, MAX_CALLBACK_AUTO_RETRIES } from "./desk-types.js";
-import { syncMirrorsForScope } from "./memory-operations.js";
-
-export function sanitizeReceiptField(text: string): string {
-  const cleaned = text
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/<[a-zA-Z!/][^>]*>/g, "")
-    .replaceAll("\0", "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const chars = [...cleaned];
-  if (chars.length <= 300) return cleaned;
-  return `${chars.slice(0, 299).join("")}…`;
-}
+import type { DeskRuntimeContext } from "./desk-types.js";
 
 export function mergeEnrichedReceipt(
   receipt: WorkerReceipt,
@@ -74,10 +48,6 @@ export interface PreparedTaskCompletion {
   readonly markDone: boolean;
 }
 
-/**
- * Transaction Boundary Rule 1 (Phase 1 — outside SQLite tx):
- * Diff changed workspace files, copy CAS blobs, and write checkpoint manifest/transcript JSON.
- */
 function scopeManifestForSiblingWorkers(params: {
   baselineManifest: Record<string, WorkspaceManifestEntry>;
   currentManifest: Record<string, WorkspaceManifestEntry>;
@@ -107,6 +77,10 @@ function scopeManifestForSiblingWorkers(params: {
   };
 }
 
+/**
+ * Phase 1 (outside SQLite transaction):
+ * Diff changed workspace files, stage CAS blobs under .desk/blobs, and build checkpoint manifest.
+ */
 export function prepareTaskCompletionCheckpoint(
   ctx: DeskRuntimeContext,
   input: {
@@ -125,7 +99,7 @@ export function prepareTaskCompletionCheckpoint(
 ): PreparedTaskCompletion {
   if (input.expectedEpoch !== undefined) {
     const epochValid = ctx.store.transaction(
-      () => isThreadEpochCurrent(ctx.db, input.worker.id, input.expectedEpoch as number),
+      () => ctx.store.mailbox.isThreadEpochCurrent(input.worker.id, input.expectedEpoch as number),
       "BEGIN",
     );
     if (!epochValid) {
@@ -139,12 +113,12 @@ export function prepareTaskCompletionCheckpoint(
     }
   }
 
-  const meta = ctx.store.transaction(() => getTaskMeta(ctx.db, input.worker.id), "BEGIN");
+  const meta = ctx.store.transaction(() => ctx.store.tasks.get(input.worker.id), "BEGIN");
   const activeRun = ctx.store.transaction(
     () => ctx.store.getActiveRunInfo(input.worker.id),
     "BEGIN",
   );
-  if ((meta?.activeExecCount ?? 0) > 0 || (activeRun?.activeExecCount ?? 0) > 0) {
+  if ((activeRun?.activeExecCount ?? 0) > 0) {
     return {
       guardedRunning: true,
       preparedCheckpoint: null,
@@ -231,7 +205,8 @@ export function prepareTaskCompletionCheckpoint(
 }
 
 /**
- * Transaction Boundary Rule 1 (Phase 2 — MUST be called inside the caller's single sync tx).
+ * Phase 2 (inside single atomic SQLite transaction):
+ * Commit checkpoint row, bind agent experience memories, and advance task stage metadata.
  */
 export function commitPreparedTaskCompletionInTx(
   ctx: DeskRuntimeContext,
@@ -246,7 +221,7 @@ export function commitPreparedTaskCompletionInTx(
   const { prepared } = input;
   if (!prepared.preparedCheckpoint) {
     if (prepared.markDone) {
-      updateTaskMeta(ctx.db, input.topic.stages, input.workerId, {
+      ctx.store.tasks.update(input.topic.stages, input.workerId, {
         markDone: true,
         note: prepared.enrichedReceipt.summary,
       });
@@ -254,103 +229,23 @@ export function commitPreparedTaskCompletionInTx(
     return { checkpoint: null, needsMirrorSync: false };
   }
 
-  const cp = commitPreparedCheckpoint(ctx.db, prepared.preparedCheckpoint);
+  const cp = ctx.store.checkpoints.commitPrepared(prepared.preparedCheckpoint);
   let needsMirrorSync = false;
   if (input.memoryIds && input.memoryIds.length > 0) {
     if (
       input.expectedEpoch === undefined ||
-      isThreadEpochCurrent(ctx.db, input.workerId, input.expectedEpoch)
+      ctx.store.mailbox.isThreadEpochCurrent(input.workerId, input.expectedEpoch)
     ) {
-      bindMemoriesToCheckpoint(ctx.db, input.memoryIds, cp.id);
+      ctx.store.memory.bindToCheckpoint(input.memoryIds, cp.id);
       needsMirrorSync = true;
     }
   }
-  updateTaskMeta(ctx.db, input.topic.stages, input.workerId, {
+  ctx.store.tasks.update(input.topic.stages, input.workerId, {
     checkpointId: cp.id,
     ...(prepared.markDone ? { markDone: true } : {}),
     note: prepared.enrichedReceipt.summary,
   });
   return { checkpoint: cp, needsMirrorSync };
-}
-
-export function emitPostCompletionUpdates(
-  ctx: DeskRuntimeContext,
-  input: {
-    topicId: string;
-    workerId: string;
-    checkpoint: Checkpoint | null;
-    needsMirrorSync: boolean;
-  },
-): void {
-  if (input.needsMirrorSync) {
-    syncMirrorsForScope(ctx, "topic", input.topicId);
-    ctx.emitUpdate("memory_updated", {
-      topicId: input.topicId,
-      threadId: input.workerId,
-      workerSessionId: input.workerId,
-    });
-  }
-  if (input.checkpoint) {
-    ctx.emitUpdate("checkpoint_updated", {
-      topicId: input.topicId,
-      threadId: input.workerId,
-      workerSessionId: input.workerId,
-    });
-  }
-}
-
-export function enqueueWorkerCompletionUpdate(
-  ctx: DeskRuntimeContext,
-  input: {
-    worker: WorkerSession;
-    topic: Topic;
-    receipt: WorkerReceipt;
-    task: string;
-    completedCheckpointId?: string | null;
-    decisionOptions?: readonly string[];
-  },
-): void {
-  const { worker, topic, receipt, task, completedCheckpointId, decisionOptions } = input;
-  const updateKind: DeskQueuedUpdateKind =
-    receipt.status === "waiting_user"
-      ? "worker_waiting_user"
-      : receipt.status === "stalled"
-        ? "worker_stalled"
-        : receipt.status === "interrupted"
-          ? "worker_interrupted"
-          : receipt.status === "error"
-            ? "worker_error"
-            : "worker_done";
-  const taskMeta = ctx.store.transaction(() => getTaskMeta(ctx.db, worker.id), "BEGIN");
-  const usedRetries = ctx.store.transaction(() => getAutoRetryCount(ctx.db, worker.id), "BEGIN");
-  const isRetryable =
-    receipt.blocker === "model_output_truncated" ||
-    Boolean(receipt.blocker && /TRANSIENT_/i.test(receipt.blocker));
-  const retryBudget =
-    updateKind === "worker_error" && usedRetries < MAX_CALLBACK_AUTO_RETRIES && isRetryable ? 1 : 0;
-  const summaryLines = [receipt.summary];
-  if (receipt.changedFiles?.length) {
-    summaryLines.push(`变更文件：${receipt.changedFiles.join(", ")}`);
-  }
-  if (receipt.verification) summaryLines.push(`验证结果：${receipt.verification}`);
-  if (receipt.unverified) summaryLines.push(`未验证项：${receipt.unverified}`);
-  ctx.enqueueDeskUpdate(`worker:${worker.id}`, {
-    kind: updateKind,
-    wakeSecretary: true,
-    targetSessionId: taskMeta?.originSessionId ?? "secretary",
-    topicId: topic.id,
-    topicTitle: topic.title,
-    workerSessionId: worker.id,
-    workerName: worker.name,
-    summary: summaryLines.join("\n"),
-    blocker: receipt.blocker ?? null,
-    needsUserInput: receipt.needs_user_input ?? null,
-    ...(decisionOptions ? { decisionOptions } : {}),
-    retryBudget,
-    ...(completedCheckpointId ? { checkpointId: completedCheckpointId } : {}),
-    originalTask: task,
-    timestamp: new Date().toISOString(),
-  });
 }
 
 export function formatLivenessAbortSummary(reason: string): string {
@@ -361,68 +256,4 @@ export function formatLivenessAbortSummary(reason: string): string {
     return "任务超过最大工具调用次数上限，已安全中止，可收窄范围重试。";
   }
   return `任务因活性保护（${reason}）自动中止，建议重新派发或直接接管。`;
-}
-
-export function finalizeWorkerFailure(
-  ctx: DeskRuntimeContext,
-  params: {
-    worker: WorkerSession;
-    topic: Topic;
-    runId: string;
-    epoch: number;
-    task: string;
-    isHumanTurn: boolean;
-    enqueuesWorkerCallback: boolean;
-    failReason: "timeout" | "internal_error";
-    summary: string;
-    blocker: string;
-    retryBudget: number;
-    blockedToolAttempts: DeskBlockedToolAttempt[];
-  },
-): void {
-  const { worker, topic, runId, epoch, task, isHumanTurn, enqueuesWorkerCallback } = params;
-  const workerId = worker.id;
-  const fenced = ctx.store.fencedTransaction(workerId, epoch, () => {
-    bumpThreadEpoch(ctx.db, workerId);
-    ctx.store.failDeskRun(workerId, runId, params.failReason);
-    const latest = ctx.store.getWorkerSession(workerId);
-    if (!latest) return null;
-    ctx.store.resolveOpenAttentionForWorker(workerId, "READY_FOR_REVIEW", "dismissed");
-    return recordWorkerReceipt(
-      ctx.store,
-      workerId,
-      { status: "error", summary: params.summary, blocker: params.blocker },
-      { emitAttention: !isHumanTurn, extraPayload: { originalTask: task } },
-    );
-  });
-  if (!fenced.committed) return;
-  if (enqueuesWorkerCallback) {
-    ctx.enqueueDeskUpdate(`worker:${workerId}`, {
-      kind: "worker_error",
-      wakeSecretary: true,
-      topicId: topic.id,
-      topicTitle: topic.title,
-      workerSessionId: workerId,
-      workerName: worker.name,
-      summary: params.summary,
-      blocker: params.blocker,
-      retryBudget: params.retryBudget,
-      originalTask: task,
-      timestamp: new Date().toISOString(),
-    });
-  }
-  ctx.emitStreamEvent("desk.run_finished", {
-    threadId: workerId,
-    runId,
-    role: "worker",
-    topicId: topic.id,
-    status: "error",
-    blockedToolAttempts: params.blockedToolAttempts,
-  });
-  ctx.emitUpdate(isHumanTurn ? "worker_updated" : "attention_updated", {
-    topicId: topic.id,
-    threadId: workerId,
-    workerSessionId: workerId,
-    attentionItemId: fenced.value?.attentionItem?.id ?? null,
-  });
 }

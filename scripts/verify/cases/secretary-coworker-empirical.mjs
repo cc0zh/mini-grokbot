@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  V1_CAPABILITY_PACK_IDS,
+  CAPABILITY_PACK_IDS,
   WORKER_TOOL_IDS,
   workerReceiptSchema,
 } from "../../../dist/contracts/index.js";
@@ -397,7 +397,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
       service.desk.store.createTopic({
         id: "topic-auto",
         title: "核心交付项目",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws,
@@ -406,7 +406,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
       service.desk.store.createTopic({
         id: "topic-manual",
         title: "审批受控项目",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc: "",
         workspacePath: ws,
@@ -588,9 +588,15 @@ export default async function verifySecretaryCoworkerEmpirical() {
       "direct human foreground turn on workerA must settle cleanly to done (non-sticky)",
     );
 
-    // Explicit human_taken_over backward-compat on workerA still allows sibling dispatch
-    service.desk.store.transaction(() => {
-      service.desk.store.updateWorkerState(workerA.id, "human_taken_over");
+    // Active human-owned run on workerA still allows dispatching a brand-new sibling worker in the same topic
+    const humanBusyRun = service.desk.store.transaction(() => {
+      service.desk.store.updateWorkerState(workerA.id, "running");
+      return service.desk.store.startRun({
+        threadId: workerA.id,
+        submissionId: `human-busy-${randomUUID()}`,
+        userText: "人工正在排查",
+        ownerKind: "human",
+      });
     });
 
     phase = "scenario_b_sibling";
@@ -614,8 +620,12 @@ export default async function verifySecretaryCoworkerEmpirical() {
     assert.notEqual(
       siblingDispatchResult.workerSessionId,
       workerA.id,
-      "sibling dispatch must create a new worker instead of reusing taken-over workerA",
+      "sibling dispatch must create a new worker instead of reusing human-busy workerA",
     );
+    service.desk.store.transaction(() => {
+      service.desk.store.failRun(workerA.id, humanBusyRun.runId, "interrupted");
+      service.desk.store.updateWorkerState(workerA.id, "done");
+    });
 
     // =========================================================================
     // Scenario C: Rolling handoff preserves owner hard rules across 3 rolls & records rolled count
@@ -676,7 +686,7 @@ export default async function verifySecretaryCoworkerEmpirical() {
       service.desk.store.createTopic({
         id: "topic-sched",
         title: "定时巡检主题",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws,

@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
 import { startChild, stopChild } from "../server-process.mjs";
 
 const model = "fixture-chat-model";
@@ -167,7 +167,7 @@ export default async function verifyLiveOpenAiCompat() {
       method: "POST",
       body: JSON.stringify({
         title: "岗位面试准备",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc: "Redis 限流重点。",
       }),
@@ -198,7 +198,7 @@ export default async function verifyLiveOpenAiCompat() {
       if (
         worker &&
         worker.workerState !== "running" &&
-        last?.author === "bot" &&
+        last?.author === "assistant" &&
         sec.body.messages.some((m) => m.text.includes("<desk-updates"))
       ) {
         workerId = worker.id;

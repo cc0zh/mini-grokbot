@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type AttentionCreateInput,
   type AttentionItem,
   type AttentionItemStatus,
   type AttentionItemType,
   attentionItemSchema,
+  CAPABILITY_PACK_IDS,
   type CapabilityPackId,
   type Schedule,
   type ScheduleKind,
@@ -12,11 +14,10 @@ import {
   scheduleSchema,
   type Topic,
   topicSchema,
-  V1_CAPABILITY_PACK_IDS,
 } from "../contracts/index.js";
-import { migrateTopicMemoryDocIfNeeded } from "./memory.js";
+import { seedInitialTopicMemory } from "./memory.js";
 import { attentionFromRow, nowIso, scheduleFromRow, topicFromRow } from "./row-mappers.js";
-import { encodeText, stmt } from "./storage-text.js";
+import { encodeText, stmt } from "./sql-primitives.js";
 
 export class TopicStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -34,7 +35,7 @@ export class TopicStore {
     const topic = topicSchema.parse({
       id: input.id ?? randomUUID(),
       title: input.title,
-      capabilityPackIds: [...(input.capabilityPackIds ?? V1_CAPABILITY_PACK_IDS)],
+      capabilityPackIds: [...(input.capabilityPackIds ?? CAPABILITY_PACK_IDS)],
       autoDispatch: input.autoDispatch ?? false,
       memoryDoc: "",
       workspacePath: input.workspacePath ?? null,
@@ -45,21 +46,20 @@ export class TopicStore {
     });
     stmt(
       this.db,
-      `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, memory_doc, workspace_path, stages_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, workspace_path, stages_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       topic.id,
       encodeText(topic.title),
       JSON.stringify(topic.capabilityPackIds),
       topic.autoDispatch ? 1 : 0,
-      encodeText(""),
       topic.workspacePath,
       JSON.stringify(topic.stages),
       topic.createdAt,
       topic.updatedAt,
     );
     if (input.memoryDoc?.trim()) {
-      migrateTopicMemoryDocIfNeeded(this.db, {
+      seedInitialTopicMemory(this.db, {
         topicId: topic.id,
         memoryDoc: input.memoryDoc,
         createdAt: topic.createdAt,
@@ -102,7 +102,13 @@ export class TopicStore {
     const nextCapabilityPackIds = patch.capabilityPackIds
       ? [...patch.capabilityPackIds]
       : existing.capabilityPackIds;
-    // Note: deprecated topics.memory_doc is intentionally no longer written on updateTopic.
+    if (patch.memoryDoc?.trim()) {
+      seedInitialTopicMemory(this.db, {
+        topicId,
+        memoryDoc: patch.memoryDoc,
+        createdAt: ts,
+      });
+    }
     const row = stmt(
       this.db,
       `UPDATE topics
@@ -142,12 +148,7 @@ export class TopicStore {
     return row ? attentionFromRow(row) : null;
   }
 
-  createAttentionItem(input: {
-    type: AttentionItemType;
-    topicId: string;
-    workerSessionId?: string | null;
-    payload?: Record<string, unknown>;
-  }): AttentionItem {
+  createAttentionItem(input: AttentionCreateInput): AttentionItem {
     const ts = nowIso();
     const item = attentionItemSchema.parse({
       id: randomUUID(),
@@ -227,7 +228,10 @@ export class TopicStore {
       .all(workerSessionId, type)
       .map(attentionFromRow);
     if (!blocker) return rows[0] ?? null;
-    return rows.find((item) => item.payload.blocker === blocker) ?? null;
+    return (
+      rows.find((item) => item.type !== "APPROVAL_DISPATCH" && item.payload.blocker === blocker) ??
+      null
+    );
   }
 
   resolveOpenAttentionForWorker(

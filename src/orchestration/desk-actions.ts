@@ -1,7 +1,9 @@
-import type { DatabaseSync } from "node:sqlite";
 import {
+  type ApprovalDispatchPayload,
   type AttentionItem,
   type DispatchWorkerResult,
+  type EpochFenceToken,
+  mintEpochFenceToken,
   type TaskLifecycleMode,
   type TopicSummaryView,
   type WorkerReceipt,
@@ -9,10 +11,14 @@ import {
   type WorkerState,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
-import { bumpThreadEpoch } from "../state/runtime-state.js";
-import { ensureTaskMeta, updateTaskMeta, validateTaskStage } from "../state/task-meta.js";
+import {
+  AttentionPolicy,
+  DispatchPolicy,
+  type ReceiptAttentionPayload,
+} from "../governance/execution-policies.js";
+import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
+import { validateTaskStage } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
 export interface DispatchWorkerPolicyOptions {
@@ -21,7 +27,7 @@ export interface DispatchWorkerPolicyOptions {
   focusLeaseActive?: boolean;
 }
 
-export function listTopicsSummary(store: CommandDeskStore): TopicSummaryView[] {
+export function listTopicsSummary(store: SessionStore): TopicSummaryView[] {
   return store.transaction(() => {
     const topics = store.listTopics();
     return topics.map((topic) => ({
@@ -40,7 +46,7 @@ export function listTopicsSummary(store: CommandDeskStore): TopicSummaryView[] {
 }
 
 function selectTargetWorkerForDispatch(params: {
-  store: CommandDeskStore;
+  store: SessionStore;
   topicId: string;
   requestedBy: "secretary" | "schedule";
   workerSessionId: string | undefined;
@@ -92,8 +98,7 @@ function selectTargetWorkerForDispatch(params: {
 }
 
 function activateDispatchedWorker(params: {
-  db: DatabaseSync;
-  store: CommandDeskStore;
+  store: DeskStore;
   topic: { id: string; title: string; stages: string[] };
   targetWorker: WorkerSession | null;
   parentId: string;
@@ -105,7 +110,7 @@ function activateDispatchedWorker(params: {
   originMessageId: string | undefined;
   originText: string | undefined;
 }): DispatchWorkerResult {
-  const { db, store, topic, parentId, effectivePrompt } = params;
+  const { store, topic, parentId, effectivePrompt } = params;
   const wasExisting = Boolean(params.targetWorker);
   const worker = params.targetWorker
     ? store.updateWorkerState(params.targetWorker.id, "running")
@@ -119,7 +124,7 @@ function activateDispatchedWorker(params: {
   const stageCheck = validateTaskStage(topic.stages, params.stage);
   const initialStage =
     stageCheck.ok && stageCheck.stage !== undefined ? stageCheck.stage : (topic.stages[0] ?? null);
-  ensureTaskMeta(db, {
+  store.tasks.ensure({
     taskId: worker.id,
     ...(params.lifecycleMode ? { lifecycleMode: params.lifecycleMode } : {}),
     stage: initialStage,
@@ -128,7 +133,7 @@ function activateDispatchedWorker(params: {
     originText: params.originText ?? effectivePrompt,
   });
   if (wasExisting && params.stage !== undefined && stageCheck.ok && stageCheck.stage) {
-    updateTaskMeta(db, topic.stages, worker.id, { stage: stageCheck.stage });
+    store.tasks.update(topic.stages, worker.id, { stage: stageCheck.stage });
   }
   store.appendUserMessage(worker.id, effectivePrompt);
   return { accepted: true, workerSessionId: worker.id, workerState: "running" };
@@ -140,8 +145,7 @@ function clampOptionalBrief(raw: string | undefined): string | undefined {
 }
 
 export function dispatchWorker(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   input: {
     topicId: string;
     task?: string;
@@ -157,7 +161,7 @@ export function dispatchWorker(
     originText?: string;
     requestedBy: "secretary" | "schedule";
     approvalConfirmed?: boolean;
-    extraPayload?: Record<string, unknown>;
+    extraPayload?: Partial<ApprovalDispatchPayload>;
   },
   options?: DispatchWorkerPolicyOptions,
 ): DispatchWorkerResult {
@@ -226,7 +230,6 @@ export function dispatchWorker(
     }
 
     return activateDispatchedWorker({
-      db,
       store,
       topic,
       targetWorker,
@@ -243,10 +246,10 @@ export function dispatchWorker(
 }
 
 export function recordWorkerReceipt(
-  store: CommandDeskStore,
+  store: SessionStore,
   workerSessionId: string,
   rawReceipt: unknown,
-  options: { emitAttention?: boolean; extraPayload?: Record<string, unknown> } = {},
+  options: { emitAttention?: boolean; extraPayload?: Partial<ReceiptAttentionPayload> } = {},
 ): { worker: WorkerSession; receipt: WorkerReceipt; attentionItem?: AttentionItem } | null {
   const receipt = workerReceiptSchema.parse(rawReceipt);
   return store.transaction(() => {
@@ -259,7 +262,7 @@ export function recordWorkerReceipt(
     const worker = store.saveWorkerReceipt(workerSessionId, receipt, nextState);
     if (!worker) return null;
 
-    const payload: Record<string, unknown> = {
+    const payload: ReceiptAttentionPayload = {
       status: receipt.status,
       summary: receipt.summary,
       ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
@@ -282,17 +285,16 @@ export function recordWorkerReceipt(
       return { worker, receipt };
     }
     const attentionItem = store.createAttentionItem({
-      type: plan.create.type,
+      ...plan.create,
       topicId: worker.topicId,
       workerSessionId: worker.id,
-      payload: plan.create.payload,
     });
     return { worker, receipt, attentionItem };
   });
 }
 
 export function getWorkerReceipt(
-  store: CommandDeskStore,
+  store: SessionStore,
   workerSessionId: string,
 ): {
   workerSessionId: string;
@@ -326,7 +328,7 @@ export function stopWorkerOp(
     if (ctx.store.isHumanRunning(workerId)) {
       return { ok: false as const, status: 409 as const, code: "worker_human_busy" as const };
     }
-    bumpThreadEpoch(ctx.db, workerId);
+    ctx.store.mailbox.bumpThreadEpoch(workerId);
     ctx.store.updateWorkerState(workerId, "paused");
     ctx.store.failAllRunningRuns(workerId, "interrupted");
     return { ok: true as const };
@@ -345,6 +347,46 @@ export function stopWorkerOp(
     workerSessionId: worker.id,
   });
   return { status: 200, workerSession: worker };
+}
+
+export function isTurnLive(
+  ctx: DeskRuntimeContext,
+  fence: EpochFenceToken,
+  signal?: AbortSignal,
+): boolean;
+export function isTurnLive(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  expectedEpoch: number,
+  signal?: AbortSignal,
+): boolean;
+export function isTurnLive(
+  ctx: DeskRuntimeContext,
+  threadOrFence: string | EpochFenceToken,
+  epochOrSignal?: number | AbortSignal,
+  maybeSignal?: AbortSignal,
+): boolean {
+  const fence =
+    typeof threadOrFence === "string"
+      ? mintEpochFenceToken(threadOrFence, epochOrSignal as number)
+      : threadOrFence;
+  const signal =
+    typeof threadOrFence === "string" ? maybeSignal : (epochOrSignal as AbortSignal | undefined);
+  if (ctx.isClosed() || signal?.aborted) return false;
+  return ctx.store.transaction(() => ctx.store.mailbox.isFenceCurrent(fence), "BEGIN");
+}
+
+export function withFencedTurn<T, R>(
+  ctx: DeskRuntimeContext,
+  fence: EpochFenceToken,
+  onCommit: () => T,
+  onStale: R,
+  afterCommit?: (value: T) => void,
+): T | R {
+  const fenced = ctx.store.fencedTransaction(fence, onCommit);
+  if (!fenced.committed) return onStale;
+  afterCommit?.(fenced.value);
+  return fenced.value;
 }
 
 export { steerWorkerOp } from "./session-mailbox.js";

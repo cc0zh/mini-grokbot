@@ -11,7 +11,7 @@ import {
   memoryItemSchema,
   memorySummaryItemSchema,
 } from "../contracts/index.js";
-import { decodeText, encodeText, stmt } from "./storage-text.js";
+import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
@@ -112,7 +112,7 @@ function insertMemoryRow(db: DatabaseSync, item: MemoryItem): MemoryItem {
 const escapeLike = (term: string) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
 const escapeFtsPhrase = (term: string) => `"${term.replaceAll('"', '""')}"`;
 
-export function migrateTopicMemoryDocIfNeeded(
+export function seedInitialTopicMemory(
   db: DatabaseSync,
   input: { topicId: string; memoryDoc: string; createdAt?: string },
 ): MemoryItem | null {
@@ -494,7 +494,9 @@ export function revertAgentMemoryItem(
   options?: { doNotRestoreIds?: ReadonlySet<string>; cutoffCreatedAt?: string },
 ): { ok: true; item: MemoryItem; restoredIds: string[] } | { ok: false; code: "memory_not_found" } {
   const existing = getMemoryItemById(db, memoryId);
-  if (!existing) return { ok: false, code: "memory_not_found" };
+  if (existing?.source !== "agent_inferred" || existing.kind === "rule") {
+    return { ok: false, code: "memory_not_found" };
+  }
   const ts = nowIso();
   const prevRows = stmt(db, "SELECT id, created_at FROM memory_items WHERE superseded_by = ?").all(
     memoryId,

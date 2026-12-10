@@ -27,7 +27,7 @@ import {
   type TopicThreadConsistentCut,
 } from "./checkpoint-rewind-cut.js";
 import { listAgentMemoriesAfterCheckpoint } from "./memory.js";
-import { decodeText, encodeText, stmt } from "./storage-text.js";
+import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 import {
   hashFileCached,
   resolveSafeWorkspacePath,

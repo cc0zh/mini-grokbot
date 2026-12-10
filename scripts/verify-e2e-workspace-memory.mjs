@@ -15,7 +15,7 @@ import {
   sseToolCalls,
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
-import { startChild, stopChild } from "./verify/server-process.mjs";
+import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
@@ -31,10 +31,10 @@ async function selectTopic(page, topicId) {
 
 ensureDistBuilt({ rootDir, force: buildRequested });
 
-const { openDatabase } = await import("../dist/state/db.js");
-const { CommandDeskStore } = await import("../dist/state/command-desk.js");
-const { READONLY_MIRROR_BANNER } = await import("../dist/state/memory-mirror.js");
-const { V1_CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const { createService } = await import("../dist/transport/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/index.js");
+const READONLY_MIRROR_BANNER =
+  "<!-- 自动生成的只读镜像，请勿直接编辑，修改请使用工作台记忆抽屉 -->";
 
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-e2e-workspace-memory-"));
 const dbPath = join(tempDir, "workspace-memory.sqlite");
@@ -75,30 +75,38 @@ await writeFile(
 );
 
 {
-  const seedDb = openDatabase(dbPath);
+  const seedService = createService({
+    dbPath,
+    accessToken: token,
+    env: {
+      ...TEST_LIVE_ENV,
+      DESK_GLOBAL_MEMORY_DIR: globalMemoryDir,
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+    },
+  });
   try {
-    const store = new CommandDeskStore(seedDb);
-    store.transaction(() => {
-      store.ensureSecretarySession();
-      store.createTopic({
+    seedService.desk.store.transaction(() => {
+      seedService.desk.store.ensureSecretarySession();
+      seedService.desk.store.createTopic({
         id: "topic-interview",
         title: "面试准备",
         workspacePath: interviewDir,
         stages: ["JD", "简历", "一面", "Offer"],
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "",
       });
-      store.createTopic({
+      seedService.desk.store.createTopic({
         id: "topic-daily",
         title: "每日工作区",
-        capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc: "初始长期记忆。",
       });
     });
   } finally {
-    seedDb.close();
+    seedService.close();
   }
 }
 

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
+  assistantMessageSchema,
   attentionItemSchema,
-  botMessageSchema,
   capabilityPackIdSchema,
   contractCursor,
   contractId,
@@ -30,7 +30,7 @@ import {
   taskTodoSchema,
   workspaceEntrySchema,
   workspacePreviewSchema,
-} from "./v2-schemas.js";
+} from "./workspace-schemas.js";
 
 const id = contractId;
 const timestamp = contractTimestamp;
@@ -64,7 +64,7 @@ export const deskSnapshotSchema = z.strictObject({
 export const deskSessionSnapshotSchema = z.strictObject({
   session: z.union([secretarySessionSchema, standaloneSessionSchema, workerSessionSchema]),
   topic: topicSchema.nullable(),
-  messages: z.array(z.union([userMessageSchema, botMessageSchema])),
+  messages: z.array(z.union([userMessageSchema, assistantMessageSchema])),
   attentionItems: z.array(attentionItemSchema),
   latestRun: runSchema.nullable(),
   contextTelemetry: deskContextTelemetrySchema.optional(),
@@ -318,7 +318,7 @@ export const deskBlockedToolAttemptSchema = z.strictObject({
 
 export const deskSendMessageResponseSchema = z.strictObject({
   userMessage: userMessageSchema,
-  assistantMessage: botMessageSchema.nullable(),
+  assistantMessage: assistantMessageSchema.nullable(),
   workerSession: workerSessionSchema.nullable(),
   attentionItem: attentionItemSchema.nullable(),
   blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),

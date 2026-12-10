@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import type {
   AttentionItemType,
   DeskCreateScheduleBody,
@@ -8,9 +7,13 @@ import type {
   Schedule,
   ScheduleKind,
 } from "../contracts/index.js";
-import { AttentionPolicy, SchedulePolicy } from "../governance/execution-policies.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
-import { listActiveExperienceIndexForPrompt, listActiveRulesForPrompt } from "../state/memory.js";
+import {
+  AttentionPolicy,
+  type ScheduleAttentionPayload,
+  SchedulePolicy,
+} from "../governance/execution-policies.js";
+import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
 import { dispatchWorker } from "./desk-actions.js";
 
 export type ScheduleEvaluationResult =
@@ -66,89 +69,20 @@ export interface EvaluateScheduleInput {
   digestInput: string;
   wakeupType?: AttentionItemType;
   nextRunAt?: string | null;
-  payload?: Record<string, unknown>;
+  payload?: Partial<ScheduleAttentionPayload>;
 }
 
 const sha256Hex = (input: string) => createHash("sha256").update(input).digest("hex");
 
-const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
-const DAILY_PATTERN = /^daily:(\d{1,2}):(\d{2})$/i;
-const CRON_DAILY_PATTERN = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/;
+export const parseRecurringCadence = SchedulePolicy.parseCadence;
+export const computeNextRunAt = SchedulePolicy.computeNextRunAt;
 
-const INTERVAL_UNIT_SPEC: Readonly<Record<string, { max: number; multMs: number }>> = {
-  s: { max: 86_400, multMs: 1_000 },
-  m: { max: 1_440, multMs: 60_000 },
-  h: { max: 168, multMs: 3_600_000 },
-};
-
-function parseDailyClock(hourRaw: string | undefined, minRaw: string | undefined) {
-  const hour = Number.parseInt(hourRaw ?? "-1", 10);
-  const minute = Number.parseInt(minRaw ?? "-1", 10);
-  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
-    ? ({ type: "daily", hour, minute } as const)
-    : null;
-}
-
-export function parseRecurringCadence(
-  cronExpr: string,
-):
-  | { type: "interval"; intervalMs: number }
-  | { type: "daily"; hour: number; minute: number }
-  | null {
-  const trimmed = cronExpr.trim();
-  const everyMatch = EVERY_PATTERN.exec(trimmed);
-  if (everyMatch) {
-    const count = Number.parseInt(everyMatch[1] ?? "0", 10);
-    const spec = INTERVAL_UNIT_SPEC[(everyMatch[2] ?? "").toLowerCase()];
-    return spec && Number.isFinite(count) && count >= 1 && count <= spec.max
-      ? { type: "interval", intervalMs: count * spec.multMs }
-      : null;
-  }
-  const dailyMatch = DAILY_PATTERN.exec(trimmed);
-  if (dailyMatch) return parseDailyClock(dailyMatch[1], dailyMatch[2]);
-  const cronMatch = CRON_DAILY_PATTERN.exec(trimmed);
-  if (cronMatch) return parseDailyClock(cronMatch[2], cronMatch[1]);
-  return null;
-}
-
-export function computeNextRunAt(
-  input: {
-    kind: ScheduleKind;
-    cronExpr?: string | null | undefined;
-    runAt?: string | null | undefined;
-  },
-  fromMs = Date.now(),
-): string | null {
-  if (input.kind === "once") {
-    if (!input.runAt) return null;
-    const ms = Date.parse(input.runAt);
-    return Number.isNaN(ms) ? null : new Date(ms).toISOString();
-  }
-  if (!input.cronExpr) return null;
-  const parsed = parseRecurringCadence(input.cronExpr);
-  if (!parsed) return null;
-  if (parsed.type === "interval") {
-    return new Date(fromMs + parsed.intervalMs).toISOString();
-  }
-  const candidate = new Date(fromMs);
-  candidate.setSeconds(0, 0);
-  candidate.setHours(parsed.hour, parsed.minute, 0, 0);
-  if (candidate.getTime() <= fromMs) {
-    candidate.setDate(candidate.getDate() + 1);
-  }
-  return candidate.toISOString();
-}
-
-export function buildScheduleDigestInput(
-  db: DatabaseSync,
-  store: CommandDeskStore,
-  schedule: Schedule,
-): string {
+export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): string {
   return store.transaction(() => {
     const topic = store.getTopic(schedule.topicId);
     const workers = store.listWorkerSessions(schedule.topicId);
-    const rules = listActiveRulesForPrompt(db, schedule.topicId);
-    const experiences = listActiveExperienceIndexForPrompt(db, schedule.topicId, 8);
+    const rules = store.memory.listActiveRulesForPrompt(schedule.topicId);
+    const experiences = store.memory.listActiveExperienceIndexForPrompt(schedule.topicId, 8);
     return JSON.stringify({
       topicId: schedule.topicId,
       topicTitle: topic?.title ?? "",
@@ -210,7 +144,7 @@ export type ScheduleEmitFn = (
 ) => void;
 
 export function manageSchedule(
-  store: CommandDeskStore,
+  store: SessionStore,
   command: ManageScheduleCommand,
 ):
   | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
@@ -266,8 +200,7 @@ export function manageSchedule(
 }
 
 export function evaluateSchedule(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   input: EvaluateScheduleInput,
 ): ScheduleEvaluationResult {
   return store.transaction(() => {
@@ -323,7 +256,6 @@ export function evaluateSchedule(
     let dispatchedWorkerSessionId: string | undefined;
     if (decision.dispatchMode === "auto_dispatch" && !decision.targetWorkerBusy) {
       const dispatched = dispatchWorker(
-        db,
         store,
         {
           topicId: schedule.topicId,
@@ -362,10 +294,9 @@ export function evaluateSchedule(
       };
     }
     const item = store.createAttentionItem({
-      type: attnPlan.create.type,
+      ...attnPlan.create,
       topicId: schedule.topicId,
       workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
-      payload: attnPlan.create.payload,
     });
     return {
       executed: true,
@@ -379,7 +310,7 @@ export function evaluateSchedule(
 }
 
 export function createScheduleOp(
-  store: CommandDeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   body: DeskCreateScheduleBody,
 ):
@@ -413,7 +344,7 @@ export function createScheduleOp(
 }
 
 export function updateScheduleOp(
-  store: CommandDeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   scheduleId: string,
   action: "pause" | "resume",
@@ -435,7 +366,7 @@ export function updateScheduleOp(
 }
 
 export function deleteScheduleOp(
-  store: CommandDeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   scheduleId: string,
 ):
@@ -450,8 +381,7 @@ export function deleteScheduleOp(
 }
 
 export function runScheduleNowOp(
-  db: DatabaseSync,
-  store: CommandDeskStore,
+  store: DeskStore,
   emitUpdate: ScheduleEmitFn,
   evaluateWithLease: (
     input: EvaluateScheduleInput,
@@ -469,7 +399,7 @@ export function runScheduleNowOp(
   const schedule = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
   if (!schedule) return { status: 404, code: "schedule_not_found" };
   const nowMs = options.nowMs ?? Date.now();
-  const digestInput = options.digestInput ?? buildScheduleDigestInput(db, store, schedule);
+  const digestInput = options.digestInput ?? buildScheduleDigestInput(store, schedule);
   const nextRunAt = schedule.kind === "once" ? null : computeNextRunAt(schedule, nowMs);
   const evalRes = evaluateWithLease(
     {
@@ -488,9 +418,9 @@ export function runScheduleNowOp(
         topicId: schedule.topicId,
         attentionItemId: evalRes.attentionItemId,
       });
-      if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
-        options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);
-      }
+    }
+    if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
+      options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);
     }
   }
   return {

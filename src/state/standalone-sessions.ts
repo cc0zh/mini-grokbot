@@ -6,8 +6,8 @@ import {
   type StandaloneSession,
   standaloneSessionSchema,
 } from "../contracts/index.js";
-import { threadMutations } from "./command-desk.js";
-import { decodeText } from "./storage-text.js";
+import { threadMutations } from "./session-store.js";
+import { decodeText, stmt } from "./sql-primitives.js";
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
@@ -144,18 +144,18 @@ export function listMessagesSinceHandoffBoundary(db: DatabaseSync, threadId: str
       minPos = Number(posRow.position ?? 0);
     }
   }
-  return db
-    .prepare(
-      "SELECT id, text, created_at, bot_id, run_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position",
-    )
+  return stmt(
+    db,
+    "SELECT id, role, text, created_at, run_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position",
+  )
     .all(threadId, minPos)
     .map((row) =>
       messageSchema.parse({
         id: row.id,
         text: decodeText(row.text),
         createdAt: row.created_at,
-        ...(row.bot_id
-          ? { author: "bot" as const, botId: row.bot_id, runId: row.run_id }
+        ...(row.role === "assistant"
+          ? { author: "assistant" as const, runId: row.run_id }
           : { author: "user" as const }),
       }),
     );

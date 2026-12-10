@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { V1_CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
+import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
 import { createService } from "../../../dist/transport/service.js";
 
 function readMsgText(msg) {
@@ -140,11 +140,6 @@ export default async function verifyKernelSteerAndHandoff() {
             workerSessionId: targetWorkerId,
             instruction: "should reject human-driven worker",
           });
-        } else if (lastUserText.includes("CASE_STEER_TAKEN_OVER")) {
-          sendTool("steer_worker", {
-            workerSessionId: targetWorkerId,
-            instruction: "should reject human_taken_over worker",
-          });
         } else if (lastUserText.includes("CASE_DISPATCH_OMIT_APPROVAL")) {
           sendTool("dispatch_worker", {
             topicId,
@@ -159,6 +154,13 @@ export default async function verifyKernelSteerAndHandoff() {
             brief: "验证网络能力包热生效",
             prompt: "WORKER_PHASE_WEB_CHECK",
           });
+        } else if (lastUserText.includes("CASE_DISPATCH_ZOMBIE_FENCE")) {
+          sendTool("dispatch_worker", {
+            topicId,
+            workerSessionId: targetWorkerId,
+            brief: "验证中场叫停围栏拒杀",
+            prompt: "WORKER_PHASE_ZOMBIE_FENCE",
+          });
         } else {
           chunk({ content: "收到。" });
           chunk({}, "stop");
@@ -169,7 +171,45 @@ export default async function verifyKernelSteerAndHandoff() {
 
       // Worker turns
       const toolResultCount = msgs.filter((m) => m.role === "tool").length;
-      if (lastUserText.includes("WORKER_PHASE_WEB_CHECK")) {
+      if (lastUserText.includes("WORKER_PHASE_ZOMBIE_FENCE")) {
+        if (toolResultCount === 0) {
+          chunk({
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_${randomUUID().slice(0, 8)}`,
+                type: "function",
+                function: {
+                  name: "run_project_script",
+                  arguments: JSON.stringify({
+                    command: "node",
+                    args: [
+                      "-e",
+                      "require('node:fs').writeFileSync('notes/fence-started.txt','1');setTimeout(()=>{},4000);",
+                    ],
+                  }),
+                },
+              },
+              {
+                index: 1,
+                id: `call_${randomUUID().slice(0, 8)}`,
+                type: "function",
+                function: {
+                  name: "write_project_file",
+                  arguments: JSON.stringify({
+                    path: "notes/zombie-after-stop.md",
+                    content: "ZOMBIE_WRITE_MUST_BE_BLOCKED",
+                  }),
+                },
+              },
+            ],
+          });
+          chunk({}, "tool_calls");
+        } else {
+          chunk({ content: "不应到达第二轮" });
+          chunk({}, "stop");
+        }
+      } else if (lastUserText.includes("WORKER_PHASE_WEB_CHECK")) {
         observedWorkerToolNames.push({ phase: "web_check", tools: toolNames });
         chunk({ content: "已核对网络能力包工具列表。" });
         chunk({}, "stop");
@@ -257,7 +297,7 @@ export default async function verifyKernelSteerAndHandoff() {
     const createdTopic = await api("POST", "/api/v1/desk/topics", {
       title: "Kernel Steer & Handoff",
       workspacePath: ws,
-      capabilityPackIds: [...V1_CAPABILITY_PACK_IDS],
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
     assert.equal(createdTopic.status, 201);
     assert.equal(
@@ -353,7 +393,7 @@ export default async function verifyKernelSteerAndHandoff() {
       "secretary steer_worker during active human turn must execute",
     );
     assert.equal(steerToolResults[2].ok, false);
-    assert.equal(steerToolResults[2].code, "worker_human_taken_over");
+    assert.equal(steerToolResults[2].code, "worker_human_busy");
 
     humanReleaseResolve();
     assert(
@@ -376,31 +416,6 @@ export default async function verifyKernelSteerAndHandoff() {
       cpsAfterHuman[0].files.some((f) => f.path === "notes/human-fg.md"),
       "checkpoint must record notes/human-fg.md",
     );
-
-    // Backward-compat: explicit human_taken_over state also rejects steer_worker, then hand_back_worker clears it
-    service.desk.store.transaction(() => {
-      service.desk.store.updateWorkerState(targetWorkerId, "human_taken_over");
-    });
-    const s4 = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
-      submissionId: randomUUID(),
-      text: "CASE_STEER_TAKEN_OVER",
-    });
-    assert.equal(s4.status, 200);
-    assert(
-      await waitUntil(() => {
-        if (fixtureError) throw fixtureError;
-        return steerToolResults.length >= 4;
-      }),
-    );
-    assert.equal(steerToolResults[3].ok, false);
-    assert.equal(steerToolResults[3].code, "worker_human_taken_over");
-
-    const handBack = await api("POST", "/api/v1/desk/actions", {
-      action: "hand_back_worker",
-      workerId: targetWorkerId,
-    });
-    assert.equal(handBack.status, 200);
-    assert.equal(handBack.json.workerSession.workerState, "idle");
 
     // c) Worker Continue-As-New: handoff_session rolls in-place preserving workerSessionId
     const handoffRes = await api("POST", "/api/v1/desk/actions", {
@@ -487,12 +502,16 @@ export default async function verifyKernelSteerAndHandoff() {
       }),
     );
 
-    // Hot-enable web_search_fetch -> immediately reflected in next worker turn
+    // Hot-enable web_search_fetch + project_exec -> immediately reflected in next worker turn
     const patchWeb = await api("PATCH", `/api/v1/desk/topics/${topicId}`, {
-      capabilityPackIds: ["project_fs", "web_search_fetch"],
+      capabilityPackIds: ["project_fs", "project_exec", "web_search_fetch"],
     });
     assert.equal(patchWeb.status, 200);
-    assert.deepEqual(patchWeb.json.capabilityPackIds, ["project_fs", "web_search_fetch"]);
+    assert.deepEqual(patchWeb.json.capabilityPackIds, [
+      "project_fs",
+      "project_exec",
+      "web_search_fetch",
+    ]);
 
     const dWeb = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
       submissionId: randomUUID(),
@@ -504,7 +523,7 @@ export default async function verifyKernelSteerAndHandoff() {
         if (fixtureError) throw fixtureError;
         return observedWorkerToolNames.some((e) => e.phase === "web_check");
       }),
-      `web_check worker did not run; last dispatchToolResult=${JSON.stringify(dispatchToolResults.at(-1))}; observed=${JSON.stringify(observedWorkerToolNames.map((x) => x.phase))}; activeRun=${service.desk.store.getActiveRunId(targetWorkerId)}; activeWorkers=${[...service.desk.ctx.activeWorkers.keys()]}; activeFg=${[...service.desk.ctx.activeForeground]}`,
+      `web_check worker did not run; last dispatchToolResult=${JSON.stringify(dispatchToolResults.at(-1))}; observed=${JSON.stringify(observedWorkerToolNames.map((x) => x.phase))}; activeRun=${service.desk.store.getActiveRunId(targetWorkerId)}`,
     );
     const webCheckTools = observedWorkerToolNames.find((e) => e.phase === "web_check").tools;
     assert.equal(
@@ -512,6 +531,52 @@ export default async function verifyKernelSteerAndHandoff() {
       true,
       "web_search must be mounted immediately after PATCH capabilityPackIds",
     );
+    assert(
+      await waitUntil(async () => {
+        const snap = await api("GET", `/api/v1/desk/sessions/${targetWorkerId}`);
+        return snap.json.session.workerState === "done";
+      }),
+    );
+
+    // d2) Mid-turn stop_worker bumps epoch and prevents queued in-flight write_project_file from touching disk
+    const dZombie = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      text: "CASE_DISPATCH_ZOMBIE_FENCE",
+    });
+    assert.equal(dZombie.status, 200);
+    assert(
+      await waitUntil(async () => {
+        if (fixtureError) throw fixtureError;
+        const probe = await api(
+          "GET",
+          `/api/v1/desk/projects/${topicId}/file?path=notes/fence-started.txt`,
+        );
+        return probe.status === 200;
+      }),
+      "in-flight script must start before mid-turn stop_worker",
+    );
+    const stopMid = await api("POST", "/api/v1/desk/actions", {
+      action: "stop_worker",
+      workerId: targetWorkerId,
+    });
+    assert.equal(stopMid.status, 200);
+    assert.equal(stopMid.json.workerSession.workerState, "paused");
+    assert(
+      await waitUntil(async () => {
+        const deskAfterStop = await api("GET", "/api/v1/desk");
+        const w = deskAfterStop.json.topics
+          .find((t) => t.id === topicId)
+          ?.workers.find((item) => item.id === targetWorkerId);
+        return w && w.activeRunId === null;
+      }),
+      "stopped worker turn must release activeRunId cleanly",
+    );
+    const zombieProbe = await api(
+      "GET",
+      `/api/v1/desk/projects/${topicId}/file?path=notes/zombie-after-stop.md`,
+    );
+    assert.equal(zombieProbe.status, 404);
+    assert.equal(zombieProbe.json.error.code, "file_not_found");
 
     // e) Inline SVG favicon in src/web/index.html & dist/web-ui/index.html
     for (const rel of ["src/web/index.html", "dist/web-ui/index.html"]) {

@@ -22,7 +22,7 @@ async function api(app, method, path, body) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default async function verifyScheduleRunner() {
-  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-m3-"));
+  const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schedule-"));
   const dbPath = join(dir, "desk.sqlite");
   const service = createService({
     dbPath,
@@ -37,7 +37,7 @@ export default async function verifyScheduleRunner() {
   try {
     const topicRes = await api(service.app, "POST", "/api/v1/desk/topics", {
       title: "定时巡检测试主题",
-      autoDispatch: true,
+      autoDispatch: false,
       memoryDoc: "初始记忆基线 v1",
     });
     assert.equal(topicRes.status, 201);
@@ -174,13 +174,20 @@ export default async function verifyScheduleRunner() {
     assert.equal(afterLease.json.executed, true);
     assert.equal(afterLease.json.attentionCreated, true);
 
-    // 5. human_taken_over protection: blocks schedule execution cleanly
+    // 5. Single-turn human focus preemption: active owner_kind='human' run blocks schedule execution cleanly
     const worker = service.desk.store.createWorkerSession({
       topicId,
-      name: "人工接管测试助手",
-      workerState: "human_taken_over",
+      name: "人工焦点测试助手",
+      workerState: "running",
     });
-    assert.equal(worker.workerState, "human_taken_over");
+    const humanRun = service.desk.store.transaction(() =>
+      service.desk.store.startRun({
+        threadId: worker.id,
+        submissionId: "sched-human-busy-1",
+        userText: "人工正在排查",
+        ownerKind: "human",
+      }),
+    );
     const blockedByTakeover = await api(service.app, "POST", "/api/v1/desk/schedules", {
       action: "run",
       scheduleId: recId,
@@ -188,7 +195,11 @@ export default async function verifyScheduleRunner() {
     });
     assert.equal(blockedByTakeover.status, 200);
     assert.equal(blockedByTakeover.json.executed, false);
-    assert.equal(blockedByTakeover.json.reason, "worker_human_taken_over");
+    assert.equal(blockedByTakeover.json.reason, "worker_human_busy");
+    service.desk.store.transaction(() => {
+      service.desk.store.failRun(worker.id, humanRun.runId, "interrupted");
+      service.desk.store.updateWorkerState(worker.id, "done");
+    });
 
     // 6. Pause, resume, delete REST CRUD
     const paused = await api(service.app, "POST", "/api/v1/desk/schedules", {
@@ -211,6 +222,12 @@ export default async function verifyScheduleRunner() {
     });
     assert.equal(deleted.status, 200);
     assert.equal(deleted.json.deleted, true);
+    const listAfterDelete = await api(service.app, "GET", "/api/v1/desk/schedules");
+    assert.equal(listAfterDelete.status, 200);
+    assert.equal(
+      listAfterDelete.json.schedules.some((s) => s.id === recId),
+      false,
+    );
 
     console.log(
       "schedule-runner: background runner, digest dedupe, lease/takeover gates, and CRUD PASS",

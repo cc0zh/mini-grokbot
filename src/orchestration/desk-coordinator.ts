@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
+  AgentTurnDriver,
   CreateTopicBody,
-  DeskAgentRunner,
   DeskCreateMemoryBody,
   DeskCreateScheduleBody,
   DeskCreateSessionBody,
@@ -14,7 +14,6 @@ import type {
   DeskSituationSnapshot,
   DeskSnapshot,
   DeskSseEventName,
-  DeskToolActivityEvent,
   DeskTopicView,
   DeskUpdateMemoryBody,
   DeskUpdateReason,
@@ -23,27 +22,17 @@ import type {
   SecretarySession,
   Topic,
   UpdateTopicBody,
-  WorkerSession,
 } from "../contracts/index.js";
-
-import { CommandDeskStore } from "../state/command-desk.js";
-import {
-  hasPendingUpdate,
-  hasWakePendingUpdates,
-  upsertPendingUpdate,
-} from "../state/runtime-state.js";
-import {
-  getStandaloneSessionRow,
-  listStandaloneSessionRows,
-} from "../state/standalone-sessions.js";
+import type { ReceiptAttentionPayload } from "../governance/execution-policies.js";
+import { TurnKernel } from "../governance/turn-kernel.js";
+import { DeskStore } from "../state/desk-store.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorker, recordWorkerReceipt, stopWorkerOp } from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
-  DESK_SYSTEM_BOTS,
-  type DeskCallbackState,
   type DeskRuntimeContext,
   parsePositiveIntEnv,
+  resolveWatchdogLimitsFromEnv,
 } from "./desk-types.js";
 import { LiveHandleRegistry } from "./live-handles.js";
 import {
@@ -54,7 +43,17 @@ import {
   syncAllMirrorsForTopicOp,
   updateMemoryOp,
 } from "./memory-operations.js";
-import type { RunWatchdogLimits } from "./run-watchdog.js";
+import {
+  createStandaloneSessionOp,
+  createTopicOp,
+  explainFileOp,
+  getStageLoopViewOp,
+  handoffSessionOp,
+  listCheckpointsOp,
+  rewindCheckpointOp,
+  updateTaskMetaOp,
+} from "./project-operations.js";
+import { buildSituationSnapshotWithContext } from "./role-specs.js";
 import {
   createScheduleOp,
   deleteScheduleOp,
@@ -67,74 +66,51 @@ import {
   ScheduleRunner,
   updateScheduleOp,
 } from "./schedule-runner.js";
-import {
-  createSessionKernel,
-  reconcileOrphansOnStartupOp,
-  type SessionKernel,
-} from "./session-kernel.js";
+import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
+import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { TaskWatchdog } from "./task-watchdog.js";
-import {
-  createStandaloneSessionOp,
-  createTopicOp,
-  explainFileOp,
-  getStageLoopViewOp,
-  handoffSessionOp,
-  listCheckpointsOp,
-  rewindCheckpointOp,
-  updateTaskMetaOp,
-} from "./v2-operations.js";
 
 export * from "./desk-types.js";
 
 export class DeskCoordinator {
-  readonly store: CommandDeskStore;
+  readonly store: DeskStore;
   readonly events = new DeskEventBus();
   private readonly liveHandles = new LiveHandleRegistry();
-  private readonly callbackState: DeskCallbackState = {
-    activeDrain: null,
-    activeController: null,
-    activeBatch: [],
-    scheduled: false,
-  };
   private closed = false;
   private readonly scheduleRunner: ScheduleRunner;
   private readonly taskWatchdog: TaskWatchdog;
   private readonly ctx: DeskRuntimeContext;
-  private readonly kernel: SessionKernel;
+  private readonly engine: SessionTurnEngine;
 
   constructor(
-    private readonly db: DatabaseSync,
-    private readonly runner: DeskAgentRunner,
+    db: DatabaseSync,
+    private readonly driver: AgentTurnDriver,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
   ) {
-    this.store = new CommandDeskStore(db);
+    this.store = new DeskStore(db);
     this.ctx = {
-      db: this.db,
       store: this.store,
-      runner: this.runner,
+      driver: this.driver,
       events: this.events,
       env: this.env,
       globalMemoryDir: this.globalMemoryDir,
       defaultWorkspacesDir: this.defaultWorkspacesDir,
-      createTopic: (input) => this.createTopic(input),
       liveHandles: this.liveHandles,
-      callbackState: this.callbackState,
+      createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,
-      readWatchdogLimits: () => this.readWatchdogLimits(),
+      readWatchdogLimits: () => resolveWatchdogLimitsFromEnv(this.env),
       touchTopicFocusLease: (topicId, nowMs) => this.touchTopicFocusLease(topicId, nowMs),
-      ensureSystemBots: () => this.ensureSystemBots(),
       emitUpdate: (reason, refs) => this.emitUpdate(reason, refs),
       emitStreamEvent: (event, data) => this.emitStreamEvent(event, data),
-      enqueueDeskUpdate: (dedupKey, update) => this.enqueueDeskUpdate(dedupKey, update),
-      scheduleCallbackDrain: () => this.scheduleCallbackDrain(),
-      preemptCallbackDrain: () => this.preemptCallbackDrain(),
+      enqueueParentNotice: (dedupKey, update) => this.enqueueParentNotice(dedupKey, update),
+      drainMailbox: (targetThreadId) => this.engine.drainMailbox(targetThreadId),
       runGuarded: (label, fn) => this.runGuarded(label, fn),
-      runWorkerInBackground: (workerSessionId, task) =>
-        this.kernel.runWorkerInBackground(workerSessionId, task),
+      spawnDelegatedTurn: (workerSessionId, task, ownerKind) =>
+        this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind),
     };
-    this.kernel = createSessionKernel(this.ctx);
+    this.engine = createSessionTurnEngine(this.ctx);
     this.scheduleRunner = new ScheduleRunner({
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
       onTick: () => this.runDueSchedules(),
@@ -143,35 +119,18 @@ export class DeskCoordinator {
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_WATCHDOG_POLL_MS) ?? 15_000,
       stallThresholdMs: parsePositiveIntEnv(this.env.DESK_TASK_STALL_MS) ?? 120_000,
     });
-    this.reconcileOrphansOnStartup();
+    reconcileOrphansOnStartupOp(this.ctx);
     if (this.env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") {
       this.scheduleRunner.start();
     }
     if (this.env.DESK_DISABLE_WATCHDOG !== "1") {
       this.taskWatchdog.start();
     }
-    this.scheduleCallbackDrain();
-  }
-
-  private readWatchdogLimits(): RunWatchdogLimits | undefined {
-    const idleMs = parsePositiveIntEnv(this.env.DESK_WORKER_IDLE_MS);
-    const hardMs = parsePositiveIntEnv(this.env.DESK_WORKER_HARD_TIMEOUT_MS);
-    return {
-      idleWindowMs: {
-        ...(idleMs !== undefined
-          ? { idle_model: idleMs, idle_text: idleMs, idle_tool: idleMs }
-          : { idle_tool: 25_000 }),
-      },
-      ...(hardMs !== undefined ? { runTimeoutMs: hardMs, chainTimeoutMs: hardMs } : {}),
-    };
-  }
-
-  private reconcileOrphansOnStartup(): void {
-    reconcileOrphansOnStartupOp(this.ctx);
+    this.engine.drainMailbox();
   }
 
   getPaidLlmCallCount(): number {
-    return this.runner.getPaidLlmCallCount();
+    return this.driver.getPaidLlmCallCount();
   }
 
   private getFocusLeaseMs(): number {
@@ -198,8 +157,8 @@ export class DeskCoordinator {
     });
   }
 
-  dispatchWorker = (input: Parameters<typeof dispatchWorker>[2]) =>
-    dispatchWorker(this.db, this.store, input, {
+  dispatchWorker = (input: Parameters<typeof dispatchWorker>[1]) =>
+    dispatchWorker(this.store, input, {
       activeRunThreadIds: this.store.transaction(
         () => this.store.listActiveRunThreadIds(),
         "BEGIN",
@@ -210,11 +169,13 @@ export class DeskCoordinator {
       ),
       focusLeaseActive: this.isTopicFocusLeaseActive(input.topicId),
     });
+
   recordWorkerReceipt = (
     workerSessionId: string,
     rawReceipt: unknown,
-    options?: { emitAttention?: boolean; extraPayload?: Record<string, unknown> },
+    options?: { emitAttention?: boolean; extraPayload?: Partial<ReceiptAttentionPayload> },
   ) => recordWorkerReceipt(this.store, workerSessionId, rawReceipt, options);
+
   manageSchedule = (command: ManageScheduleCommand) => manageSchedule(this.store, command);
 
   evaluateScheduleWithLease(
@@ -230,17 +191,11 @@ export class DeskCoordinator {
     if (schedule && this.isTopicFocusLeaseActive(schedule.topicId, nowMs)) {
       return { executed: false, reason: "focus_lease_active", attentionCreated: false };
     }
-    return evaluateSchedule(this.db, this.store, input);
+    return evaluateSchedule(this.store, input);
   }
 
   getSituationSnapshot(): DeskSituationSnapshot {
-    return this.kernel.buildSituationSnapshot();
-  }
-
-  private ensureSystemBots(): void {
-    for (const bot of DESK_SYSTEM_BOTS) {
-      this.store.ensureSystemBot(bot);
-    }
+    return buildSituationSnapshotWithContext(this.ctx);
   }
 
   private emitUpdate(
@@ -269,65 +224,25 @@ export class DeskCoordinator {
     this.events.publish(event, data);
   }
 
-  private enqueueDeskUpdate(dedupKey: string, update: DeskQueuedUpdate): void {
+  private enqueueParentNotice(dedupKey: string, update: DeskQueuedUpdate): void {
     if (this.closed) return;
-    this.store.transaction(() => {
-      upsertPendingUpdate(this.db, dedupKey, update);
+    const shouldWake = this.store.transaction(() => {
+      const targetThreadId = this.store.sessions.resolveLiveTargetSessionId(update.targetSessionId);
+      const existing = this.store.mailbox.getParentNoticeMeta(targetThreadId, dedupKey);
+      const decision = TurnKernel.decideNoticeCoalescing(targetThreadId, existing, update);
+      if (decision.action === "coalesce_noop") return null;
+      this.store.mailbox.upsertParentNotice({
+        targetThreadId,
+        dedupKey,
+        fingerprint: decision.fingerprint,
+        wake: decision.wake,
+        update,
+      });
+      return decision.wake ? targetThreadId : null;
     });
-    if (update.wakeSecretary) {
-      this.scheduleCallbackDrain();
+    if (shouldWake) {
+      this.engine.drainMailbox(shouldWake);
     }
-  }
-
-  private preemptCallbackDrain(): void {
-    if (!this.callbackState.activeController) return;
-    const batch = this.callbackState.activeBatch;
-    this.callbackState.activeBatch = [];
-    this.callbackState.activeController.abort(new Error("preempted_by_user"));
-    this.callbackState.activeController = null;
-    this.store.transaction(() => {
-      for (const item of batch) {
-        const key = item.workerSessionId ? `worker:${item.workerSessionId}` : `evt:${item.topicId}`;
-        if (!hasPendingUpdate(this.db, key)) {
-          upsertPendingUpdate(this.db, key, item);
-        }
-      }
-    });
-  }
-
-  private scheduleCallbackDrain(): void {
-    if (this.closed || this.callbackState.activeDrain) {
-      return;
-    }
-    const hasWake = this.store.transaction(() => hasWakePendingUpdates(this.db), "BEGIN");
-    if (!hasWake || this.callbackState.scheduled) return;
-    this.callbackState.scheduled = true;
-    setImmediate(() => {
-      this.callbackState.scheduled = false;
-      if (this.closed || this.callbackState.activeDrain) {
-        return;
-      }
-      const stillHasWake = this.store.transaction(() => hasWakePendingUpdates(this.db), "BEGIN");
-      if (!stillHasWake) return;
-      const drain = this.kernel
-        .drainCallbackQueue()
-        .catch((error: unknown) => {
-          if (this.closed) return;
-          const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
-          console.error(
-            JSON.stringify({ type: "desk_background_error", label: "callback_drain", message }),
-          );
-        })
-        .finally(() => {
-          if (this.callbackState.activeDrain === drain) {
-            this.callbackState.activeDrain = null;
-          }
-          if (!this.closed) {
-            this.scheduleCallbackDrain();
-          }
-        });
-      this.callbackState.activeDrain = drain;
-    });
   }
 
   private buildTopicView(topic: Topic): DeskTopicView {
@@ -349,7 +264,7 @@ export class DeskCoordinator {
   getDeskSnapshot(): DeskSnapshot {
     return this.store.transaction(() => {
       const secretary: SecretarySession = this.store.ensureSecretarySession();
-      const standaloneSessions = listStandaloneSessionRows(this.db);
+      const standaloneSessions = this.store.sessions.listStandalone();
       const topics = this.store.listTopics().map((topic) => this.buildTopicView(topic));
       const attentionItems = this.store.listAttentionItems({ status: "open" });
       const schedules = this.store.listSchedules();
@@ -408,7 +323,7 @@ export class DeskCoordinator {
           eventEpoch: this.events.eventEpoch,
         };
       }
-      const standalone = getStandaloneSessionRow(this.db, threadId);
+      const standalone = this.store.sessions.getStandalone(threadId);
       if (standalone) {
         const topic = standalone.topicId ? this.store.getTopic(standalone.topicId) : null;
         return {
@@ -443,7 +358,8 @@ export class DeskCoordinator {
   }
 
   sendMessage = (threadId: string, body: DeskSendMessageBody) =>
-    this.kernel.sendMessage(threadId, body);
+    this.engine.sendMessage(threadId, body);
+
   resolveAttentionItem = (
     attentionId: string,
     decision: DeskResolveAttentionDecision,
@@ -451,16 +367,11 @@ export class DeskCoordinator {
   ) => resolveAttentionItemOp(this.ctx, attentionId, decision, note);
 
   listMemory = (filter?: Parameters<typeof listMemoryOp>[1]) => listMemoryOp(this.ctx, filter);
-
   createMemory = (body: DeskCreateMemoryBody) => createMemoryOp(this.ctx, body);
-
   updateMemory = (memoryId: string, patch: DeskUpdateMemoryBody) =>
     updateMemoryOp(this.ctx, memoryId, patch);
-
   deleteMemory = (memoryId: string) => deleteMemoryOp(this.ctx, memoryId);
-
   openMemoryMirror = (body: DeskOpenMemoryMirrorBody) => openMemoryMirrorOp(this.ctx, body);
-
   stopWorker = (workerId: string) => stopWorkerOp(this.ctx, workerId);
 
   getTopicById(topicId: string): Topic | null {
@@ -469,19 +380,13 @@ export class DeskCoordinator {
 
   createStandaloneSession = (body: DeskCreateSessionBody) =>
     createStandaloneSessionOp(this.ctx, body);
-
   handoffSession = (threadId: string, reason?: string) =>
     handoffSessionOp(this.ctx, threadId, reason);
-
   getStageLoopView = (topicId: string) => getStageLoopViewOp(this.ctx, topicId);
-
   updateTaskMeta = (taskId: string, body: DeskUpdateTaskMetaBody) =>
     updateTaskMetaOp(this.ctx, taskId, body);
-
   listCheckpoints = (topicId: string) => listCheckpointsOp(this.ctx, topicId);
-
   explainFile = (topicId: string, relPath: string) => explainFileOp(this.ctx, topicId, relPath);
-
   rewindCheckpoint = (checkpointId: string, options?: Parameters<typeof rewindCheckpointOp>[2]) =>
     rewindCheckpointOp(this.ctx, checkpointId, options);
 
@@ -516,7 +421,6 @@ export class DeskCoordinator {
 
   runScheduleNow(scheduleId: string, options?: { digestInput?: string; nowMs?: number }) {
     return runScheduleNowOp(
-      this.db,
       this.store,
       (reason, refs) => this.emitUpdate(reason, refs),
       (input, nowMs) => this.evaluateScheduleWithLease(input, nowMs),
@@ -526,7 +430,7 @@ export class DeskCoordinator {
         onLaunchWorker: (workerSessionId, taskPrompt) => {
           setImmediate(() =>
             this.runGuarded("schedule_worker_dispatch", () =>
-              this.ctx.runWorkerInBackground(workerSessionId, taskPrompt),
+              this.ctx.spawnDelegatedTurn(workerSessionId, taskPrompt, "schedule"),
             ),
           );
         },
@@ -545,32 +449,6 @@ export class DeskCoordinator {
     }
   }
 
-  executeWorkerTurn(
-    worker: WorkerSession,
-    topic: Topic,
-    runId: string,
-    task: string,
-    signal: AbortSignal,
-    isHumanTurn: boolean,
-    onProgress?: (cause: "model" | "text" | "tool") => void,
-    onTextDelta?: (delta: string) => void,
-    onToolActivity?: (evt: DeskToolActivityEvent) => void,
-    setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void,
-  ) {
-    return this.kernel.executeWorkerTurn({
-      worker,
-      topic,
-      runId,
-      task,
-      signal,
-      isHumanTurn,
-      ...(onProgress ? { onProgress } : {}),
-      ...(onTextDelta ? { onTextDelta } : {}),
-      ...(onToolActivity ? { onToolActivity } : {}),
-      ...(setSteerHandler ? { setSteerHandler } : {}),
-    });
-  }
-
   private runGuarded(label: string, fn: () => Promise<unknown>): void {
     fn().catch((error: unknown) => {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
@@ -582,8 +460,6 @@ export class DeskCoordinator {
     this.closed = true;
     this.scheduleRunner.stop();
     this.taskWatchdog.stop();
-    this.callbackState.activeController?.abort(new Error("coordinator_stopped"));
-    this.callbackState.activeController = null;
     this.liveHandles.abortAll(new Error("coordinator_stopped"));
   }
 }

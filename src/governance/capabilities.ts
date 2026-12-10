@@ -7,7 +7,7 @@ export interface CapabilityPackDefinition {
   readonly topicScoped: true;
 }
 
-export const V1_CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPackDefinition>> =
+export const CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPackDefinition>> =
   Object.freeze({
     topic_memory: Object.freeze({
       id: "topic_memory",
@@ -77,16 +77,12 @@ export interface TopicCapabilityRegistry {
   }): TopicAccessDecision;
 }
 
-/**
- * Creates a topic-scoped capability registry backed by a caller-supplied pack lookup.
- * Enforces topic isolation first, then checks whether the required capability pack is mounted.
- */
 export function createTopicCapabilityRegistry(
   getTopicPackIds: (topicId: string) => readonly CapabilityPackId[],
 ): TopicCapabilityRegistry {
   return {
-    listPacks: () => Object.values(V1_CAPABILITY_PACKS),
-    getPack: (packId) => V1_CAPABILITY_PACKS[packId],
+    listPacks: () => Object.values(CAPABILITY_PACKS),
+    getPack: (packId) => CAPABILITY_PACKS[packId],
     requiredPackForTool: (toolName) =>
       Object.hasOwn(TOOL_CAPABILITY_PACK, toolName)
         ? TOOL_CAPABILITY_PACK[toolName as WorkerToolId]
@@ -96,20 +92,18 @@ export function createTopicCapabilityRegistry(
       const mounted = getTopicPackIds(topicId);
       const tools: WorkerToolId[] = [];
       for (const packId of mounted) {
-        const pack = V1_CAPABILITY_PACKS[packId];
+        const pack = CAPABILITY_PACKS[packId];
         if (!pack) continue;
         for (const tool of pack.tools) {
           if (!tools.includes(tool)) tools.push(tool);
         }
       }
-      if (!tools.includes("update_task_progress")) {
-        tools.push("update_task_progress");
-      }
-      if (!tools.includes("request_user_decision")) {
-        tools.push("request_user_decision");
-      }
-      if (!tools.includes("escalate_to_secretary")) {
-        tools.push("escalate_to_secretary");
+      for (const controlTool of [
+        "update_task_progress",
+        "request_user_decision",
+        "escalate_to_secretary",
+      ] as const) {
+        if (!tools.includes(controlTool)) tools.push(controlTool);
       }
       return tools;
     },

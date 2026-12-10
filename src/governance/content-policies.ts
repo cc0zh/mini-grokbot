@@ -5,7 +5,7 @@ import {
 } from "../contracts/index.js";
 
 /* -------------------------------------------------------------------------- */
-/* 1. RewindPolicy (Q1 = C)                                                   */
+/* 1. RewindPolicy                                                            */
 /* -------------------------------------------------------------------------- */
 
 export interface RewindPlan {
@@ -22,7 +22,7 @@ export interface RewindPlan {
   readonly unrevertedMemoryCount: number;
 }
 
-export function resolveRewindPlan(
+function resolveRewindPlan(
   mode: RewindCheckpointMode,
   options?: {
     eligibleAgentMemoryIds?: readonly string[];
@@ -76,15 +76,13 @@ export const RewindPolicy = Object.freeze({
 /* 2. CompactionPolicy                                                        */
 /* -------------------------------------------------------------------------- */
 
-export const OUTPUT_RESERVE_TOKENS = 4096;
-export const PROMPT_SAFETY_MARGIN_TOKENS = 128;
-export const HISTORY_CHUNK_SIZE = 8;
+const OUTPUT_RESERVE_TOKENS = 4096;
+const PROMPT_SAFETY_MARGIN_TOKENS = 128;
+const HISTORY_CHUNK_SIZE = 8;
 const DEFAULT_SESSION_ROLL_TOKENS = 32_000;
 const MESSAGE_FRAMING_OVERHEAD_TOKENS = 6;
 
-export function estimateMessageTokens(
-  input: string | { text: string } | { content: string },
-): number {
+function estimateMessageTokens(input: string | { text: string } | { content: string }): number {
   if (typeof input === "string") {
     return estimateTextTokens(input);
   }
@@ -142,7 +140,7 @@ function selectChunkAlignedHistoryStart(
   return chunkAligned < totalMessages ? chunkAligned : fitStart;
 }
 
-export function shouldRollHandoff(input: {
+function shouldRollHandoff(input: {
   estimatedTokens: number;
   thresholdTokens?: number;
   force?: boolean;
@@ -242,13 +240,8 @@ export function clampBrief(text: string, maxLen = 30, fallback = "执行主题�
     withoutMarkup
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .find(
-        (line) =>
-          line.length > 0 &&
-          !line.startsWith("【") &&
-          !line.startsWith("[") &&
-          !/^page_id=/i.test(line),
-      ) ?? withoutMarkup;
+      .find((line) => line.length > 0 && !line.startsWith("【") && !line.startsWith("[")) ??
+    withoutMarkup;
   const cleaned = firstMeaningful
     .replace(BRIEF_GREETING_RE, "")
     .replace(BRIEF_POLITE_RE, "")
@@ -263,4 +256,173 @@ export function clampBrief(text: string, maxLen = 30, fallback = "执行主题�
 export const TextSanitizationPolicy = Object.freeze({
   sanitizePlainText,
   clampBrief,
+});
+
+/* -------------------------------------------------------------------------- */
+/* 4. ReceiptSynthesisPolicy (Pure Empirical Data->Control Evidence Reducer)  */
+/* -------------------------------------------------------------------------- */
+
+import {
+  type DispatchedWorkerRecord,
+  type EmpiricalTurnEvidence,
+  type SessionLoopTerminalStatus,
+  type WorkerReceipt,
+  workerReceiptSchema,
+} from "../contracts/index.js";
+
+export interface SynthesizedWorkerTurnOutcome {
+  readonly replyText: string;
+  readonly receipt: WorkerReceipt;
+  readonly decisionOptions?: readonly string[];
+  readonly escalated: boolean;
+}
+
+function buildWaitingUserReceiptOutcome(params: {
+  topicTitle: string;
+  finalReply: string;
+  receiptEvidence: { changedFiles?: string[]; verification?: string };
+  decision: EmpiricalTurnEvidence["decisionRequest"];
+  escalation: EmpiricalTurnEvidence["escalationRequest"];
+}): SynthesizedWorkerTurnOutcome | null {
+  if (params.decision) {
+    const d = params.decision;
+    const optionsSuffix = d.options.length > 0 ? `（可选：${d.options.join(" / ")}）` : "";
+    return {
+      replyText: params.finalReply,
+      decisionOptions: d.options,
+      escalated: false,
+      receipt: workerReceiptSchema.parse({
+        status: "waiting_user",
+        summary: sanitizePlainText(
+          `[${params.topicTitle}] ${d.summary || d.question}`,
+          MAX_WORKER_RECEIPT_SUMMARY,
+          "等待用户拍板",
+        ),
+        needs_user_input: sanitizePlainText(
+          `${d.question}${optionsSuffix}`,
+          MAX_WORKER_RECEIPT_SUMMARY,
+          d.question,
+        ),
+        ...params.receiptEvidence,
+      }),
+    };
+  }
+  if (!params.escalation) return null;
+  const e = params.escalation;
+  return {
+    replyText: params.finalReply,
+    escalated: true,
+    receipt: workerReceiptSchema.parse({
+      status: "waiting_user",
+      summary: sanitizePlainText(
+        `[${params.topicTitle}] ${e.reason}`,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        "任务已上浮协调",
+      ),
+      needs_user_input: sanitizePlainText(
+        e.suggestedAction ?? e.reason,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        e.reason,
+      ),
+      ...params.receiptEvidence,
+    }),
+  };
+}
+
+function synthesizeWorkerReceiptFromEvidence(input: {
+  readonly topicTitle: string;
+  readonly status: SessionLoopTerminalStatus;
+  readonly finalTurnText: string;
+  readonly lastAnyTurnText: string;
+  readonly errorMessage: string | null;
+  readonly evidence: EmpiricalTurnEvidence;
+  readonly extraVerificationNotes?: readonly string[];
+}): SynthesizedWorkerTurnOutcome {
+  const changedFiles = [...input.evidence.changedFiles].slice(0, 32);
+  const allNotes = [...input.evidence.verificationNotes, ...(input.extraVerificationNotes ?? [])];
+  const verification =
+    allNotes.length > 0
+      ? sanitizePlainText(allNotes.slice(-6).join("; "), 300, "已执行脚本验证")
+      : undefined;
+  const receiptEvidence = {
+    ...(changedFiles.length > 0 ? { changedFiles } : {}),
+    ...(verification ? { verification } : {}),
+  };
+
+  const textReply = input.finalTurnText || input.lastAnyTurnText;
+  if (input.status === "truncated") {
+    const summaryText = textReply
+      ? `[${input.topicTitle}] 模型输出达到长度上限被截断：${textReply}`
+      : `[${input.topicTitle}] 模型输出达到长度上限被截断，任务未完成。`;
+    const receipt = workerReceiptSchema.parse({
+      status: "error",
+      blocker: "model_output_truncated",
+      summary: sanitizePlainText(summaryText, MAX_WORKER_RECEIPT_SUMMARY, "输出被截断"),
+      ...receiptEvidence,
+    });
+    return { replyText: textReply || receipt.summary, receipt, escalated: false };
+  }
+
+  const evidenceSummary = [
+    changedFiles.length > 0 ? `已修改文件：${changedFiles.join(", ")}` : "",
+    verification ? `验证结果：${verification}` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
+  const finalReply = textReply || evidenceSummary;
+  const waiting = buildWaitingUserReceiptOutcome({
+    topicTitle: input.topicTitle,
+    finalReply,
+    receiptEvidence,
+    decision: input.evidence.decisionRequest,
+    escalation: input.evidence.escalationRequest,
+  });
+  if (waiting) return waiting;
+  if (!finalReply) {
+    throw new Error("model_error: empty_model_response");
+  }
+  return {
+    replyText: finalReply,
+    escalated: false,
+    receipt: workerReceiptSchema.parse({
+      status: "done",
+      summary: sanitizePlainText(
+        `[${input.topicTitle}] ${finalReply}`,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        "已完成主题任务。",
+      ),
+      ...receiptEvidence,
+    }),
+  };
+}
+
+function finalizeControlPlaneReplyText(input: {
+  readonly status: SessionLoopTerminalStatus;
+  readonly finalTurnText: string;
+  readonly lastAnyTurnText: string;
+  readonly errorMessage: string | null;
+  readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
+}): string {
+  if (input.status === "truncated") {
+    throw new Error(
+      input.errorMessage
+        ? `model_output_truncated: ${input.errorMessage}`
+        : "model_output_truncated",
+    );
+  }
+  const rawReply = input.finalTurnText || input.lastAnyTurnText;
+  const lastDispatched = input.dispatchedWorkers.at(-1);
+  if (!rawReply && input.dispatchedWorkers.length === 0) {
+    throw new Error("model_error: empty_model_response");
+  }
+  if (rawReply) return rawReply;
+  if (lastDispatched?.attentionItemId && !lastDispatched.workerSessionId) {
+    return `已提交派发审批：${lastDispatched.brief ?? lastDispatched.topicId}`;
+  }
+  return `已派发任务：${lastDispatched?.brief ?? lastDispatched?.topicId ?? ""}`;
+}
+
+export const ReceiptSynthesisPolicy = Object.freeze({
+  synthesizeWorkerReceipt: synthesizeWorkerReceiptFromEvidence,
+  finalizeControlReply: finalizeControlPlaneReplyText,
 });

@@ -13,7 +13,7 @@ import {
   workerReceiptSchema,
 } from "../contracts/index.js";
 import { parseTaskMetaFromThreadRow } from "./row-mappers.js";
-import { decodeText, stmt } from "./storage-text.js";
+import { decodeText, stmt } from "./sql-primitives.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -40,7 +40,7 @@ function parseTopicRow(row: Row): Topic {
     title: decodeText(row.title),
     capabilityPackIds: JSON.parse(String(row.capability_pack_ids ?? "[]")),
     autoDispatch: Number(row.auto_dispatch) === 1,
-    memoryDoc: decodeText(row.memory_doc),
+    memoryDoc: "",
     workspacePath: row.workspace_path ?? null,
     stages: JSON.parse(String(row.stages_json ?? "[]")),
     archivedAt: row.archived_at ?? null,
@@ -307,8 +307,8 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     isGlobal ? stmt(db, allSql).all() : stmt(db, scopedSql).all(topicId);
 
   const workerRows = queryRows(
-    "SELECT * FROM threads WHERE session_kind = 'worker' ORDER BY created_at DESC, rowid DESC",
-    "SELECT * FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY created_at DESC, rowid DESC",
+    "SELECT t.*, COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count FROM threads t WHERE t.session_kind = 'worker' ORDER BY t.created_at DESC, t.rowid DESC",
+    "SELECT t.*, COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count FROM threads t WHERE t.session_kind = 'worker' AND t.topic_id = ? ORDER BY t.created_at DESC, t.rowid DESC",
   ).filter((r) => topicById.has(String(r.topic_id)));
 
   const lookups = indexStageLoopLookups(queryRows, topicById);

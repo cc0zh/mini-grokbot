@@ -32,7 +32,6 @@ const TOKEN_KEYS = [
 
 const MAX_SOURCE_LINES = 1100;
 const WARN_SOURCE_LINES = 950;
-const ENFORCE_SLICE4_GATES = false;
 const MAX_NON_CONTRACTS_EXPORTS = 15;
 const MAX_FN_BRANCHES = 20;
 const MAX_FILE_BRANCHES = 120;
@@ -59,34 +58,10 @@ const ALLOWED_EDGES = {
   web: new Set(["contracts"]),
 };
 
-// Zero legacy cross-plane exceptions allowed.
-const LEGACY_EXCEPTIONS = new Set();
-
-// Black-box boundary for E2E verify cases: only public entry points may be imported from dist/.
+// Black-box boundary for verify cases: only public entry points may be imported from dist/.
 const ALLOWED_VERIFY_DIST_TARGETS = new Set([
   "dist/transport/service.js",
   "dist/contracts/index.js",
-]);
-
-// Frozen ratchet of pre-existing internal dist/ imports in scripts/verify/cases/*.mjs.
-// Shrink-only: adding new internal imports triggers a hard RED [TEST_BOUNDARY] violation,
-// and leaving stale pruned entries triggers a hard RED [VERIFY_DEBT_RATCHET] violation.
-const LEGACY_VERIFY_INTERNAL_IMPORTS = new Set([
-  "scripts/verify/cases/event-retention.mjs -> dist/orchestration/desk-events.js",
-  "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/m5-digest-lease-escalation.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/governance/capabilities.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/runtime/desk-context.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/db.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/memory-mirror.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/memory.js",
-  "scripts/verify/cases/v2-memory.mjs -> dist/state/storage-text.js",
-  "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/capabilities.js",
-  "scripts/verify/cases/v2-production-hardening.mjs -> dist/governance/tool-gate.js",
-  "scripts/verify/cases/v2-production-hardening.mjs -> dist/runtime/tools.js",
-  "scripts/verify/cases/web-fallback.mjs -> dist/runtime/web-capabilities.js",
 ]);
 
 function walkTsFiles(dir, out = []) {
@@ -483,13 +458,7 @@ function analyze() {
   const planeEdgesSet = new Set();
   const violations = [];
   const warnings = [];
-  const activeLegacyDebt = new Set();
   const parsedSources = [];
-
-  const pushSlice4Gate = (msg) => {
-    if (ENFORCE_SLICE4_GATES) violations.push(msg);
-    else warnings.push(msg);
-  };
 
   const contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
   let dbMeta = { schemaVersion: null, tables: [] };
@@ -521,10 +490,48 @@ function analyze() {
     if (rel === "src/state/db.ts") dbMeta = extractDbMeta(text);
     if (rel === "src/runtime/tools.ts") toolsMeta = extractToolsMeta(sf);
 
+    if (
+      rel === "src/orchestration/session-turn-engine.ts" ||
+      rel === "src/orchestration/session-mailbox.ts" ||
+      rel === "src/orchestration/session-handoff.ts"
+    ) {
+      const checkColorblind = (node) => {
+        if (
+          ts.isStringLiteral(node) &&
+          (node.text === "secretary" || node.text === "standalone" || node.text === "worker")
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `[ROLE_COLORBLIND_ENGINE] ${rel}:${line} contains role literal "${node.text}" (use RoleSpec capabilities instead)`,
+          );
+        }
+        ts.forEachChild(node, checkColorblind);
+      };
+      checkColorblind(sf);
+    }
+
+    if (rel === "src/runtime/project-exec.ts") {
+      const checkNoShell = (node) => {
+        if (
+          ts.isPropertyAssignment(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === "shell" &&
+          node.initializer.kind !== ts.SyntaxKind.FalseKeyword
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `[FAIL_SAFE_EXEC] ${rel}:${line} must enforce shell: false (shell execution is forbidden)`,
+          );
+        }
+        ts.forEachChild(node, checkNoShell);
+      };
+      checkNoShell(sf);
+    }
+
     if (fromPlane !== "contracts") {
       const exportCount = countExports(sf);
       if (exportCount > MAX_NON_CONTRACTS_EXPORTS) {
-        pushSlice4Gate(
+        violations.push(
           `[EXPORT_CAP] ${rel} exports ${exportCount} symbols (max ${MAX_NON_CONTRACTS_EXPORTS})`,
         );
       }
@@ -532,12 +539,12 @@ function analyze() {
 
     const { fileBranches, heavyFunctions } = analyzeBranches(sf);
     if (fileBranches > MAX_FILE_BRANCHES) {
-      pushSlice4Gate(
+      violations.push(
         `[FILE_BRANCH_CAP] ${rel} has ${fileBranches} branches (max ${MAX_FILE_BRANCHES})`,
       );
     }
     for (const fn of heavyFunctions) {
-      pushSlice4Gate(
+      violations.push(
         `[FN_BRANCH_CAP] ${rel} ${fn.label} has ${fn.branches} branches (max ${MAX_FN_BRANCHES})`,
       );
     }
@@ -547,7 +554,7 @@ function analyze() {
       lineCount < SHIM_MAX_LINES &&
       fileBranches <= SHIM_MAX_BRANCHES
     ) {
-      pushSlice4Gate(
+      violations.push(
         `[ANTI_SHIM] ${rel} (${lineCount} lines, ${fileBranches} branches) is a thin shim (<${SHIM_MAX_LINES}L & <=${SHIM_MAX_BRANCHES} branches)`,
       );
     }
@@ -555,7 +562,18 @@ function analyze() {
     const { imports, externalSpecifiers } = collectImports(abs, sf);
     for (const ext of externalSpecifiers) {
       if (ext.startsWith("@earendil-works/pi-") && fromPlane !== "runtime") {
-        pushSlice4Gate(`[SDK_ISOLATION] ${rel} (${fromPlane}) imports ${ext} outside src/runtime/`);
+        violations.push(
+          `[SDK_ISOLATION] ${rel} (${fromPlane}) imports ${ext} outside src/runtime/`,
+        );
+      }
+      if (
+        ext === "node:sqlite" &&
+        fromPlane === "orchestration" &&
+        rel !== "src/orchestration/desk-coordinator.ts"
+      ) {
+        violations.push(
+          `[STATE_ENCAPSULATION] ${rel} imports node:sqlite directly (use encapsulated DeskStore methods instead)`,
+        );
       }
     }
 
@@ -565,7 +583,7 @@ function analyze() {
       const toPlane = classifyPlane(target);
       if (isTypeOnly) {
         if (fromPlane !== toPlane && !(ALLOWED_EDGES[fromPlane]?.has(toPlane) ?? false)) {
-          pushSlice4Gate(
+          violations.push(
             `[TYPE_PLANE_LEAK] ${rel} (${fromPlane}) -> type-only ${target} (${toPlane}) forbidden`,
           );
         }
@@ -574,14 +592,9 @@ function analyze() {
       valTargets.push(target);
       if (fromPlane === toPlane) continue;
 
-      const edgeKey = `${rel} -> ${target}`;
       const allowed = ALLOWED_EDGES[fromPlane]?.has(toPlane) ?? false;
       if (!allowed) {
-        if (LEGACY_EXCEPTIONS.has(edgeKey)) {
-          activeLegacyDebt.add(edgeKey);
-        } else {
-          violations.push(`[ARCH] ${rel} (${fromPlane}) -> ${target} (${toPlane}) forbidden`);
-        }
+        violations.push(`[ARCH] ${rel} (${fromPlane}) -> ${target} (${toPlane}) forbidden`);
       } else {
         planeEdgesSet.add(`${fromPlane} -> ${toPlane}`);
       }
@@ -593,7 +606,7 @@ function analyze() {
     a.localeCompare(b),
   )) {
     if (count === 0 && !SRC_ENTRYPOINTS.has(rel)) {
-      pushSlice4Gate(`[DEAD_FILE] ${rel} has 0 incoming imports in src/`);
+      violations.push(`[DEAD_FILE] ${rel} has 0 incoming imports in src/`);
     }
   }
 
@@ -603,7 +616,7 @@ function analyze() {
     if (rel === "src/state/db.ts") continue;
     for (const table of collectSqlWriteTables(sf, knownTables)) {
       if (fromPlane !== "state") {
-        pushSlice4Gate(
+        violations.push(
           `[SQL_WRITE_FANIN] ${rel} (${fromPlane}) writes SQL table "${table}" outside src/state/`,
         );
       }
@@ -615,7 +628,7 @@ function analyze() {
     a.localeCompare(b),
   )) {
     if (writers.size > 1) {
-      pushSlice4Gate(
+      violations.push(
         `[SQL_WRITE_FANIN] table "${table}" written by ${writers.size} files (${[...writers].sort().join(", ")}; max 1)`,
       );
     }
@@ -625,13 +638,21 @@ function analyze() {
     violations.push(`[CYCLE] ${cycle}`);
   }
 
-  const activeVerifyLegacyDebt = new Set();
-  if (existsSync(VERIFY_CASES_DIR)) {
-    const caseFiles = readdirSync(VERIFY_CASES_DIR)
-      .filter((name) => name.endsWith(".mjs"))
-      .sort();
-    for (const fileName of caseFiles) {
-      const abs = path.join(VERIFY_CASES_DIR, fileName);
+  const scriptsDir = path.join(ROOT, "scripts");
+  const e2eEntryFiles = existsSync(scriptsDir)
+    ? readdirSync(scriptsDir)
+        .filter((name) => /^verify-e2e-.*\.mjs$/.test(name))
+        .sort()
+        .map((name) => path.join(scriptsDir, name))
+    : [];
+  const caseEntryFiles = existsSync(VERIFY_CASES_DIR)
+    ? readdirSync(VERIFY_CASES_DIR)
+        .filter((name) => name.endsWith(".mjs"))
+        .sort()
+        .map((name) => path.join(VERIFY_CASES_DIR, name))
+    : [];
+  for (const abs of [...caseEntryFiles, ...e2eEntryFiles]) {
+    {
       const rel = toPosix(abs);
       const text = readFileSync(abs, "utf8");
       const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -664,23 +685,10 @@ function analyze() {
         const resolved = toPosix(path.resolve(path.dirname(abs), spec));
         if (!resolved.startsWith("dist/")) continue;
         if (ALLOWED_VERIFY_DIST_TARGETS.has(resolved)) continue;
-        const edgeKey = `${rel} -> ${resolved}`;
-        if (LEGACY_VERIFY_INTERNAL_IMPORTS.has(edgeKey)) {
-          activeVerifyLegacyDebt.add(edgeKey);
-        } else {
-          violations.push(
-            `[TEST_BOUNDARY] ${edgeKey} forbidden (verify cases may only import public boundaries: ${[...ALLOWED_VERIFY_DIST_TARGETS].join(", ")})`,
-          );
-        }
+        violations.push(
+          `[TEST_BOUNDARY] ${rel} -> ${resolved} forbidden (verify cases may only import public boundaries: ${[...ALLOWED_VERIFY_DIST_TARGETS].join(", ")})`,
+        );
       }
-    }
-  }
-
-  for (const entry of [...LEGACY_VERIFY_INTERNAL_IMPORTS].sort()) {
-    if (!activeVerifyLegacyDebt.has(entry)) {
-      violations.push(
-        `[VERIFY_DEBT_RATCHET] stale entry in LEGACY_VERIFY_INTERNAL_IMPORTS (prune it): ${entry}`,
-      );
     }
   }
 
@@ -824,8 +832,6 @@ function analyze() {
   const snapshot = {
     planes,
     planeEdges: [...planeEdgesSet].sort(),
-    legacyDebt: [...activeLegacyDebt].sort(),
-    verifyLegacyDebt: [...activeVerifyLegacyDebt].sort(),
     schemaVersion: dbMeta.schemaVersion,
     tables: dbMeta.tables,
     tools: toolsMeta,
@@ -858,14 +864,8 @@ function diffSnapshots(prev, next) {
   if (prev.schemaVersion !== next.schemaVersion) {
     lines.push(`  ~ schemaVersion: ${prev.schemaVersion} -> ${next.schemaVersion}`);
   }
-  if (!Array.isArray(prev.planes)) {
-    lines.push("  ~ planes: legacy file-count map -> plane list");
-  } else {
-    lines.push(...diffArrays("plane", prev.planes, next.planes));
-  }
+  lines.push(...diffArrays("plane", Array.isArray(prev.planes) ? prev.planes : [], next.planes));
   lines.push(...diffArrays("edge", prev.planeEdges, next.planeEdges));
-  lines.push(...diffArrays("legacyDebt", prev.legacyDebt, next.legacyDebt));
-  lines.push(...diffArrays("verifyLegacyDebt", prev.verifyLegacyDebt, next.verifyLegacyDebt));
   lines.push(...diffArrays("table", prev.tables, next.tables));
   lines.push(...diffArrays("tool", prev.tools, next.tools));
   lines.push(...diffArrays("endpoint", prev.endpoints, next.endpoints));
@@ -899,10 +899,6 @@ function renderShow(snapshot) {
   console.log(`SSE Events (${snapshot.sseEvents.length}): ${snapshot.sseEvents.join(", ")}`);
   console.log(`HTTP Endpoints (${snapshot.endpoints.length}):`);
   for (const ep of snapshot.endpoints) console.log(`  - ${ep}`);
-  if (snapshot.legacyDebt.length) {
-    console.log(`\nTracked Legacy Cross-Plane Debt (${snapshot.legacyDebt.length}):`);
-    for (const d of snapshot.legacyDebt) console.log(`  - ${d}`);
-  }
 }
 
 function renderGeneratedBlocks(snapshot, docContext) {
@@ -1035,7 +1031,7 @@ if (args.has("--show")) {
 }
 
 if (warnings.length > 0) {
-  console.log(`⚠️  Slice 1–3 Advisory Warnings (${warnings.length}):`);
+  console.log(`⚠️  Advisory Warnings (${warnings.length}):`);
   for (const w of warnings) console.log(`  ⚠️  ${w}`);
 }
 

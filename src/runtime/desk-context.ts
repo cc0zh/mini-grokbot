@@ -20,6 +20,8 @@ import {
   formatHistoryMessageLine,
   formatMemoryIndexXml,
   formatRecentCheckpointsXml,
+  formatWorkerRuntimeContextXml,
+  WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
 
@@ -28,6 +30,7 @@ export {
   escapeXmlAttr,
   formatHardRulesXml,
   formatMemoryIndexXml,
+  WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 };
 
@@ -179,13 +182,7 @@ export function extractBrief(prompt: string, maxChars = 30): string {
     prompt
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .find(
-        (line) =>
-          line.length > 0 &&
-          !line.startsWith("【") &&
-          !line.startsWith("[") &&
-          !/^page_id=/i.test(line),
-      ) ?? prompt;
+      .find((line) => line.length > 0 && !line.startsWith("【") && !line.startsWith("[")) ?? prompt;
   const cleaned = firstMeaningful
     .replace(/^(?:好的|行|嗯|ok|OK)\s*[，,：:、]?\s*/u, "")
     .replace(/^(?:请帮我|请|帮我|麻烦|协助|执行[:：]?)\s*/u, "")
@@ -287,7 +284,7 @@ export function formatDeskUpdatesEnvelope(
  */
 export function trimThreadHistory(input: {
   messages: readonly Message[];
-  roleLabels: { user: string; bot: string };
+  roleLabels: { user: string; assistant: string };
   budgetTokens: number;
   chunkSize?: number;
 }): {
@@ -367,7 +364,7 @@ export function buildSecretaryUserPrompt(input: {
   handoffSummary?: string | null;
   hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   currentText: string;
-  isCallbackTurn?: boolean;
+  isUpdatesTurn?: boolean;
   systemPrompt: string;
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
@@ -394,7 +391,7 @@ export function buildSecretaryUserPrompt(input: {
   const hardRulesXml = formatHardRulesXml(input.hardRules, { includeDetail: false });
   const trimmedReq = input.currentText.trim();
   const isUpdatesPayload =
-    Boolean(input.isCallbackTurn) ||
+    Boolean(input.isUpdatesTurn) ||
     (trimmedReq.startsWith(DESK_UPDATES_OPEN_TAG) && trimmedReq.endsWith(DESK_UPDATES_CLOSE_TAG));
   const runtimeDateXml = `<runtime-context currentDate="${formatLocalDateYmd()}" />`;
   const requestSection = isUpdatesPayload
@@ -441,7 +438,7 @@ export function buildSecretaryUserPrompt(input: {
 
   const trimmed = trimThreadHistory({
     messages: input.history,
-    roleLabels: { user: "user", bot: "secretary" },
+    roleLabels: { user: "user", assistant: "secretary" },
     budgetTokens,
   });
 
@@ -484,6 +481,13 @@ export function buildWorkerUserPrompt(input: {
     createdAt: string;
   }>;
   currentTask: string;
+  topicMeta?: {
+    topicId: string;
+    topicTitle: string;
+    workerName: string;
+    stages: readonly string[];
+    isHumanTurn: boolean;
+  };
   systemPrompt: string;
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
@@ -504,7 +508,12 @@ export function buildWorkerUserPrompt(input: {
   const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
   const memoryIndexXml = formatMemoryIndexXml(input.memoryIndex);
   const checkpointsXml = formatRecentCheckpointsXml(input.recentCheckpoints);
-  const workerContextXml = `<runtime-context currentDate="${formatLocalDateYmd()}">请以 currentDate 作为今日真实日期，切勿将项目文档中的未来上线或排期日期误认为今天；面向用户展示的结论与说明请使用平实日常中文，避免 Topic、Worker、看门狗、落盘、topicId 或 UUID 等内部术语与编号，并聚焦核心交付物直接完成。</runtime-context>`;
+  const workerContextXml = input.topicMeta
+    ? formatWorkerRuntimeContextXml({
+        currentDate: formatLocalDateYmd(),
+        ...input.topicMeta,
+      })
+    : `<runtime-context currentDate="${formatLocalDateYmd()}">请以 currentDate 作为今日真实日期，切勿将项目文档中的未来上线或排期日期误认为今天；面向用户展示的结论与说明请使用平实日常中文，避免内部术语与编号，并聚焦核心交付物直接完成。</runtime-context>`;
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
   const promptMessage = [memoryIndexXml, checkpointsXml, workerContextXml, taskSection]
     .filter(Boolean)
@@ -541,7 +550,7 @@ export function buildWorkerUserPrompt(input: {
 
   const trimmed = trimThreadHistory({
     messages: input.history,
-    roleLabels: { user: "user", bot: "worker" },
+    roleLabels: { user: "user", assistant: "worker" },
     budgetTokens,
   });
 

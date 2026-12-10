@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 import {
   normalizeWorkspaceRelPath,
+  type SafeWorkspaceRelPath,
   type WorkspaceEntry,
   type WorkspacePreview,
 } from "../contracts/index.js";
@@ -36,12 +37,19 @@ export interface WorkspaceManifestEntry {
   mtimeMs: number;
 }
 
-type ResolveWorkspacePathResult =
-  | { ok: true; relPath: string; absPath: string; rootRealPath: string }
+export type ResolveWorkspacePathResult =
+  | { ok: true; relPath: SafeWorkspaceRelPath; absPath: string; rootRealPath: string }
   | {
       ok: false;
       code: "workspace_not_bound" | "invalid_path" | "desk_meta_forbidden" | "path_outside_root";
     };
+
+export function resolveBrandedWorkspaceAbsPath(
+  rootRealPath: string,
+  safeRelPath: SafeWorkspaceRelPath,
+): string {
+  return path.resolve(rootRealPath, ...safeRelPath.split("/"));
+}
 
 // Fast-path content hash cache keyed by absolute path -> (mtimeMs, size, sha256).
 const fileHashCache = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
@@ -101,7 +109,7 @@ export function resolveSafeWorkspacePath(
   const normalized = normalizeWorkspaceRelPath(rawRelPath);
   if (!normalized.ok) return normalized;
   const rootRealPath = realpathSync(rootDir);
-  const absPath = path.resolve(rootRealPath, ...normalized.relPath.split("/"));
+  const absPath = resolveBrandedWorkspaceAbsPath(rootRealPath, normalized.relPath);
   if (!isInsideRoot(rootRealPath, absPath)) return { ok: false, code: "path_outside_root" };
   const nearestReal = resolveNearestExistingRealPath(absPath);
   if (!nearestReal || !isInsideRoot(rootRealPath, nearestReal)) {

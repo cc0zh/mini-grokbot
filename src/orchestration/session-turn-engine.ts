@@ -1,0 +1,687 @@
+import { randomUUID } from "node:crypto";
+import type {
+  DeskBlockedToolAttempt,
+  DeskQueuedUpdate,
+  DeskSendMessageBody,
+  DeskSendMessageResponse,
+  DeskToolActivityEvent,
+  RunOwnerKind,
+  SessionActivityEvent,
+} from "../contracts/index.js";
+import type { AttentionMutationPlan } from "../governance/execution-policies.js";
+import { type LivenessEvent, LivenessPolicy } from "../governance/execution-policies.js";
+import { type KernelEffect, TurnKernel } from "../governance/turn-kernel.js";
+import { isTurnLive } from "./desk-actions.js";
+import {
+  type DeskRuntimeContext,
+  MAX_CALLBACK_AUTO_RETRIES,
+  parsePositiveIntEnv,
+} from "./desk-types.js";
+import { interpretKernelEffects } from "./effect-interpreter.js";
+import {
+  type EngineTurnDescriptor,
+  type PreparedRoleTurn,
+  type RoleSpec,
+  resolveRoleSpec,
+  resolveTurnFence,
+  type TranslatedRoleTurn,
+} from "./role-specs.js";
+import { RunWatchdog } from "./run-watchdog.js";
+import { formatLivenessAbortSummary } from "./session-checkpoint.js";
+import {
+  type DeliverSignalOptions,
+  type DeliverSignalResult,
+  deliverSignal as mailboxDeliverSignal,
+} from "./session-mailbox.js";
+
+interface TurnLivenessMonitor {
+  readonly watchdog: RunWatchdog;
+  readonly maxLlmTurns: number;
+  readonly maxToolCalls: number;
+  getLivenessReason(): string | null;
+  onActivity(evt: SessionActivityEvent): void;
+  onFallbackText(): void;
+  onFallbackTool(evt: DeskToolActivityEvent): void;
+}
+
+function persistAttentionPlanInTx(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+  topicId: string | null,
+  plan: AttentionMutationPlan | null,
+): string | null {
+  if (!plan) return null;
+  for (const dismissType of plan.dismissTypes) {
+    ctx.store.resolveOpenAttentionForWorker(threadId, dismissType, "dismissed");
+  }
+  if (!plan.create || !topicId) return null;
+  const created = ctx.store.createAttentionItem({
+    ...plan.create,
+    topicId,
+    workerSessionId: threadId,
+  });
+  return created.id;
+}
+
+function persistCoalescedParentNoticeInTx(
+  ctx: DeskRuntimeContext,
+  parentNotice: {
+    readonly targetThreadId: string;
+    readonly dedupKey: string;
+    readonly update: DeskQueuedUpdate;
+  } | null,
+): void {
+  if (!parentNotice) return;
+  const existing = ctx.store.mailbox.getParentNoticeMeta(
+    parentNotice.targetThreadId,
+    parentNotice.dedupKey,
+  );
+  const coalesced = TurnKernel.decideNoticeCoalescing(
+    parentNotice.targetThreadId,
+    existing,
+    parentNotice.update,
+  );
+  if (coalesced.action === "upsert") {
+    ctx.store.mailbox.upsertParentNotice({
+      targetThreadId: parentNotice.targetThreadId,
+      dedupKey: parentNotice.dedupKey,
+      fingerprint: coalesced.fingerprint,
+      wake: coalesced.wake,
+      update: parentNotice.update,
+    });
+  }
+}
+
+function createUniversalTurnMonitor(
+  ctx: DeskRuntimeContext,
+  turn: EngineTurnDescriptor,
+  roleSpec: RoleSpec,
+  controller: AbortController,
+): TurnLivenessMonitor {
+  const defaults = roleSpec.capabilities.livenessDefaults;
+  const maxLlmTurns = parsePositiveIntEnv(ctx.env.DESK_MAX_LLM_TURNS) ?? defaults.maxLlmTurns;
+  const maxToolCalls = parsePositiveIntEnv(ctx.env.DESK_MAX_TOOL_CALLS) ?? defaults.maxToolCalls;
+
+  let livenessState = LivenessPolicy.createState({
+    threadId: turn.threadId,
+    sessionKind: turn.sessionKind,
+    nowMs: performance.now(),
+    limits: { ...ctx.readWatchdogLimits(), maxLlmTurns, maxToolCalls },
+  });
+  let livenessReason: string | null = null;
+  let sawActivity = false;
+
+  const watchdog = new RunWatchdog(
+    livenessState.startedAtMs,
+    livenessState.chainStartedAtMs,
+    (cause) => {
+      if (ctx.isClosed() || controller.signal.aborted) return;
+      const activeInfo = ctx.store.transaction(
+        () => ctx.store.getActiveRunInfo(turn.threadId),
+        "BEGIN",
+      );
+      if ((activeInfo?.activeExecCount ?? 0) > 0 && cause === "idle_tool") {
+        watchdog.setIdle("idle_tool");
+        return;
+      }
+      livenessReason = `watchdog_${cause}`;
+      controller.abort(new Error(livenessReason));
+    },
+    ctx.readWatchdogLimits(),
+  );
+
+  const applyEvent = (evt: Omit<LivenessEvent, "nowMs">) => {
+    const cause = evt.cause ?? "model";
+    watchdog.setIdle(
+      cause === "text" ? "idle_text" : cause === "tool" ? "idle_tool" : "idle_model",
+    );
+    const reduced = LivenessPolicy.reduce(livenessState, { ...evt, nowMs: performance.now() });
+    livenessState = reduced.state;
+    if (
+      reduced.decision !== "continue" &&
+      reduced.decision.action === "abort" &&
+      !controller.signal.aborted
+    ) {
+      livenessReason = reduced.decision.reason;
+      controller.abort(new Error(livenessReason));
+    }
+    const turnFence = resolveTurnFence(turn);
+    if (!ctx.isClosed()) {
+      ctx.store.fencedTransaction(turnFence, () => {
+        if (roleSpec.capabilities.recordStructuredReceipt) {
+          ctx.store.tasks.touchHeartbeat(turn.threadId);
+        }
+        ctx.store.touchRunHeartbeat(turn.threadId, turn.runId);
+      });
+    }
+  };
+
+  return {
+    watchdog,
+    maxLlmTurns,
+    maxToolCalls,
+    getLivenessReason: () => livenessReason,
+    onActivity: (evt) => {
+      sawActivity = true;
+      applyEvent({
+        type: evt.kind,
+        cause: evt.cause,
+        ...(evt.toolName ? { toolName: evt.toolName } : {}),
+      });
+    },
+    onFallbackText: () => {
+      if (!sawActivity) applyEvent({ type: "text_delta", cause: "text" });
+    },
+    onFallbackTool: (evt) => {
+      if (!sawActivity) {
+        applyEvent({
+          type: evt.phase === "started" ? "tool_execution_start" : "tool_execution_end",
+          cause: evt.phase === "started" ? "tool" : "model",
+          toolName: evt.toolName,
+        });
+      }
+    },
+  };
+}
+
+function commitFencedTurnFailure(params: {
+  ctx: DeskRuntimeContext;
+  turn: EngineTurnDescriptor;
+  roleSpec: RoleSpec;
+  prepared: PreparedRoleTurn | null;
+  rawError: string | null;
+  stopReason: string | null;
+  livenessReason: string | null;
+  aborted: boolean;
+  blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+}): void {
+  const { ctx, turn, roleSpec, prepared } = params;
+  if (ctx.isClosed()) return;
+  const nowStr = new Date().toISOString();
+  const summaryOverride =
+    params.livenessReason && !params.livenessReason.startsWith("watchdog_")
+      ? formatLivenessAbortSummary(params.livenessReason)
+      : undefined;
+
+  const turnFence = resolveTurnFence(turn);
+  const fenced = ctx.store.fencedTransaction(turnFence, () => {
+    const usedRetries = ctx.store.mailbox.getAutoRetryCount(turn.threadId);
+    const reduced = TurnKernel.reduceTurnFailure(
+      {
+        threadId: turn.threadId,
+        sessionKind: turn.sessionKind,
+        runId: turn.runId,
+        currentEpoch: turn.epoch,
+        ownerKind: turn.ownerKind,
+        capabilities: roleSpec.capabilities,
+        topicId: prepared?.topicId ?? turn.preferredTopicId ?? null,
+        topicTitle: prepared?.topicTitle ?? null,
+        workerName: prepared?.workerName ?? null,
+        parentThreadId: prepared?.parentThreadId ?? null,
+        originalTask: turn.inputText,
+        rawError: params.rawError,
+        stopReason: params.stopReason,
+        livenessReason: params.livenessReason,
+        aborted: params.aborted,
+        usedRetries,
+        maxRetries: MAX_CALLBACK_AUTO_RETRIES,
+        ...(summaryOverride ? { summaryOverride } : {}),
+        blockedToolAttempts: params.blockedToolAttempts,
+      },
+      nowStr,
+    );
+
+    ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason);
+    let createdAttentionId: string | null = null;
+    if (reduced.receipt && reduced.nextWorkerState) {
+      ctx.store.saveWorkerReceipt(turn.threadId, reduced.receipt, reduced.nextWorkerState);
+      createdAttentionId = persistAttentionPlanInTx(
+        ctx,
+        turn.threadId,
+        prepared?.topicId ?? null,
+        reduced.attentionPlan,
+      );
+    }
+    persistCoalescedParentNoticeInTx(ctx, reduced.parentNotice);
+    ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
+    return reduced.effects.map((eff) =>
+      eff.type === "emit_desk_update" && createdAttentionId
+        ? { ...eff, refs: { ...eff.refs, attentionItemId: createdAttentionId } }
+        : eff,
+    );
+  });
+
+  if (fenced.committed) interpretKernelEffects(ctx, fenced.value);
+}
+
+function commitFencedTurnCompletion(params: {
+  ctx: DeskRuntimeContext;
+  turn: EngineTurnDescriptor;
+  roleSpec: RoleSpec;
+  prepared: PreparedRoleTurn;
+  translated: TranslatedRoleTurn;
+  blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+}): void {
+  const { ctx, turn, roleSpec, prepared, translated } = params;
+  const nowStr = new Date().toISOString();
+  const turnFence = resolveTurnFence(turn);
+  const fenced = ctx.store.fencedTransaction(turnFence, () => {
+    const artifacts = prepared.commitArtifactsInTx(translated);
+    const reduction = TurnKernel.reduceTurnCompletion(
+      {
+        threadId: turn.threadId,
+        sessionKind: turn.sessionKind,
+        runId: turn.runId,
+        currentEpoch: turn.epoch,
+        ownerKind: turn.ownerKind,
+        capabilities: roleSpec.capabilities,
+        topicId: translated.effectiveTopicId ?? prepared.topicId,
+        topicTitle: prepared.topicTitle,
+        workerName: prepared.workerName,
+        parentThreadId: prepared.parentThreadId,
+        originalTask: turn.inputText,
+        receipt: translated.receipt,
+        checkpointId: artifacts.checkpointId,
+        needsMirrorSync: artifacts.needsMirrorSync,
+        escalated: translated.escalated,
+        ...(translated.decisionOptions ? { decisionOptions: translated.decisionOptions } : {}),
+        blockedToolAttempts: params.blockedToolAttempts,
+        childDispatches: translated.childDispatches,
+        createdAttentionId: translated.createdAttentionId,
+        retryBudget: translated.retryBudget,
+      },
+      nowStr,
+    );
+
+    ctx.store.completeRun({
+      threadId: turn.threadId,
+      runId: turn.runId,
+      replyText: translated.replyText,
+    });
+
+    let attentionItemId: string | null = translated.createdAttentionId;
+    if (translated.receipt && reduction.nextWorkerState) {
+      ctx.store.saveWorkerReceipt(turn.threadId, translated.receipt, reduction.nextWorkerState);
+      const fromReceipt = persistAttentionPlanInTx(
+        ctx,
+        turn.threadId,
+        prepared.topicId,
+        reduction.attentionPlan,
+      );
+      if (fromReceipt) attentionItemId = fromReceipt;
+    }
+
+    if (reduction.resetAutoRetryCount) {
+      ctx.store.mailbox.setAutoRetryCount(turn.threadId, 0);
+      if (
+        roleSpec.capabilities.emitParentNoticeOnDelegatedEnd &&
+        turn.ownerKind !== "human" &&
+        translated.receipt?.status === "done"
+      ) {
+        ctx.store.tasks.setUndeliveredCompletion(turn.threadId, true);
+      }
+    }
+
+    persistCoalescedParentNoticeInTx(ctx, reduction.parentNotice);
+    ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
+
+    return reduction.effects.map((eff): KernelEffect => {
+      if (eff.type !== "emit_desk_update") return eff;
+      const promote = artifacts.clearedSupersededCards && eff.reason === "message_committed";
+      return {
+        ...eff,
+        reason: promote ? "attention_updated" : eff.reason,
+        refs: { ...eff.refs, ...(attentionItemId ? { attentionItemId } : {}) },
+      };
+    });
+  });
+
+  if (fenced.committed) interpretKernelEffects(ctx, fenced.value);
+}
+
+export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
+  let drainScheduled = false;
+
+  async function executeTurn(turn: EngineTurnDescriptor): Promise<void> {
+    if (ctx.isClosed()) return;
+    const roleSpec = resolveRoleSpec(turn.sessionKind);
+    const controller = new AbortController();
+    const monitor = createUniversalTurnMonitor(ctx, turn, roleSpec, controller);
+    ctx.liveHandles.register({
+      threadId: turn.threadId,
+      runId: turn.runId,
+      epoch: turn.epoch,
+      controller,
+      disposeTimer: () => monitor.watchdog.dispose(),
+    });
+
+    let prepared: PreparedRoleTurn | null = null;
+    try {
+      prepared = roleSpec.prepareTurnInput(ctx, turn);
+      monitor.watchdog.setIdle("idle_model");
+
+      const execResult = await ctx.driver.executeTurn({
+        runId: turn.runId,
+        threadId: turn.threadId,
+        trustLevel: turn.ownerKind === "human" ? "human" : "delegated",
+        history: prepared.history,
+        handoffSummary: prepared.handoffSummary,
+        hardRules: prepared.hardRules,
+        promptSpec: prepared.promptSpec,
+        toolSpec: prepared.toolSpec,
+        signal: controller.signal,
+        livenessCheck: () => isTurnLive(ctx, resolveTurnFence(turn), controller.signal),
+        maxLlmTurns: monitor.maxLlmTurns,
+        maxToolCalls: monitor.maxToolCalls,
+        onActivity: monitor.onActivity,
+        onTextDelta: (delta) => {
+          monitor.onFallbackText();
+          ctx.emitStreamEvent("desk.text_delta", {
+            threadId: turn.threadId,
+            runId: turn.runId,
+            role: turn.sessionKind,
+            delta,
+          });
+        },
+        onToolActivity: (evt) => {
+          monitor.onFallbackTool(evt);
+          prepared?.onToolActivityHook?.(evt);
+          ctx.emitStreamEvent("desk.tool_activity", {
+            threadId: turn.threadId,
+            runId: turn.runId,
+            role: turn.sessionKind,
+            topicId: prepared?.topicId ?? turn.preferredTopicId ?? null,
+            ...evt,
+          });
+        },
+        setSteerHandler: (handler) =>
+          ctx.liveHandles.setSteerHandler(turn.threadId, turn.runId, handler),
+      });
+      monitor.watchdog.dispose();
+
+      const livenessReason = monitor.getLivenessReason();
+      const failedOrAborted =
+        ctx.isClosed() ||
+        livenessReason !== null ||
+        controller.signal.aborted ||
+        execResult.status === "aborted" ||
+        execResult.status === "error";
+      if (failedOrAborted) {
+        commitFencedTurnFailure({
+          ctx,
+          turn,
+          roleSpec,
+          prepared,
+          rawError: execResult.errorMessage,
+          stopReason: execResult.stopReason,
+          livenessReason,
+          aborted: controller.signal.aborted || execResult.status === "aborted",
+          blockedToolAttempts: execResult.blockedToolAttempts,
+        });
+        return;
+      }
+
+      const translated = roleSpec.translateTurnResult(ctx, turn, prepared, execResult);
+      if (translated.staleOrGuardedAbort === "stale_epoch") return;
+      if (translated.staleOrGuardedAbort === "guarded_running") {
+        ctx.store.fencedTransaction(resolveTurnFence(turn), () => {
+          if (roleSpec.capabilities.recordStructuredReceipt) {
+            ctx.store.updateWorkerState(turn.threadId, "running");
+          }
+        });
+        return;
+      }
+
+      commitFencedTurnCompletion({
+        ctx,
+        turn,
+        roleSpec,
+        prepared,
+        translated,
+        blockedToolAttempts: execResult.blockedToolAttempts,
+      });
+    } catch (error) {
+      monitor.watchdog.dispose();
+      const rawMessage = error instanceof Error ? error.message.trim() : String(error);
+      commitFencedTurnFailure({
+        ctx,
+        turn,
+        roleSpec,
+        prepared,
+        rawError: rawMessage,
+        stopReason: null,
+        livenessReason: monitor.getLivenessReason(),
+        aborted: controller.signal.aborted,
+        blockedToolAttempts: [],
+      });
+    } finally {
+      monitor.watchdog.dispose();
+      ctx.liveHandles.release(turn.threadId, turn.runId);
+      if (!ctx.isClosed() && roleSpec.capabilities.drainOwnMailboxAfterTurn) {
+        drainMailbox(turn.threadId);
+      }
+    }
+  }
+
+  function tryClaimQueuedHumanTurn(targetThreadId: string): EngineTurnDescriptor | null {
+    return ctx.store.transaction(() => {
+      if (ctx.isClosed() || ctx.store.getActiveRunId(targetThreadId)) return null;
+      const nextHuman = ctx.store.mailbox.shiftHumanTurn(targetThreadId);
+      const sessionKind = nextHuman ? ctx.store.getThreadKind(targetThreadId) : null;
+      if (!nextHuman || !sessionKind) return null;
+      if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+        ctx.store.updateWorkerState(targetThreadId, "running");
+        ctx.store.tasks.touchHeartbeat(targetThreadId);
+      }
+      const fence = ctx.store.mailbox.bumpAndMintFence(targetThreadId);
+      const started = ctx.store.startRun({
+        threadId: targetThreadId,
+        submissionId: nextHuman.submissionId,
+        userText: nextHuman.text,
+        ownerKind: "human",
+      });
+      return {
+        threadId: targetThreadId,
+        sessionKind,
+        runId: started.runId,
+        epoch: fence.expectedEpoch,
+        fence,
+        ownerKind: "human",
+        inputText: nextHuman.text,
+        inputMessageId: started.inputMessage.id,
+        ...(nextHuman.topicId ? { preferredTopicId: nextHuman.topicId } : {}),
+      } satisfies EngineTurnDescriptor;
+    });
+  }
+
+  function tryClaimParentNoticeTurn(preferredTargetId?: string): EngineTurnDescriptor | null {
+    return ctx.store.transaction(() => {
+      if (ctx.isClosed() || !ctx.store.mailbox.hasWakeParentNotices()) return null;
+      const allNotices = ctx.store.mailbox.listParentNotices().map((item) => ({
+        item,
+        resolvedTarget: ctx.store.sessions.resolveLiveTargetSessionId(item.update.targetSessionId),
+      }));
+      const isEligible = (n: (typeof allNotices)[number]) =>
+        n.item.wake && !ctx.store.getActiveRunId(n.resolvedTarget);
+      const wakeCandidate =
+        (preferredTargetId
+          ? allNotices.find((n) => n.resolvedTarget === preferredTargetId && isEligible(n))
+          : undefined) ?? allNotices.find(isEligible);
+      if (!wakeCandidate) return null;
+
+      const claimTarget = wakeCandidate.resolvedTarget;
+      ctx.store.ensureSecretarySession();
+      const sessionKind = ctx.store.getThreadKind(claimTarget);
+      if (!sessionKind || ctx.store.getActiveRunId(claimTarget)) return null;
+
+      const claimed = allNotices.filter((n) => n.resolvedTarget === claimTarget).map((n) => n.item);
+      for (const notice of claimed) {
+        ctx.store.mailbox.markParentNoticeClaimed(notice.id);
+        if (notice.update.workerSessionId) {
+          ctx.store.tasks.setUndeliveredCompletion(notice.update.workerSessionId, false);
+        }
+      }
+      const envelope = ctx.driver.formatDeskUpdates(claimed.map((n) => n.update));
+      const fence = ctx.store.mailbox.bumpAndMintFence(claimTarget);
+      const started = ctx.store.startRun({
+        threadId: claimTarget,
+        submissionId: `notice-${randomUUID()}`,
+        userText: envelope,
+        ownerKind: "system",
+      });
+      return {
+        threadId: claimTarget,
+        sessionKind,
+        runId: started.runId,
+        epoch: fence.expectedEpoch,
+        fence,
+        ownerKind: "system",
+        inputText: envelope,
+        inputMessageId: started.inputMessage.id,
+        ...(claimed[0]?.update.topicId ? { preferredTopicId: claimed[0].update.topicId } : {}),
+        isUpdatesTurn: true,
+        allowNoticeRetryDispatch: claimed.some((n) => (n.update.retryBudget ?? 0) > 0),
+        claimedNotices: claimed,
+      } satisfies EngineTurnDescriptor;
+    });
+  }
+
+  function launchTurnWithEvents(turn: EngineTurnDescriptor): void {
+    ctx.emitUpdate("message_committed", {
+      threadId: turn.threadId,
+      topicId: turn.preferredTopicId ?? null,
+    });
+    ctx.emitStreamEvent("desk.run_started", {
+      threadId: turn.threadId,
+      runId: turn.runId,
+      role: turn.sessionKind,
+      topicId: turn.preferredTopicId ?? null,
+    });
+    setImmediate(() => ctx.runGuarded("engine_turn", () => executeTurn(turn)));
+  }
+
+  function drainMailbox(targetThreadId?: string): void {
+    if (ctx.isClosed()) return;
+    if (targetThreadId) {
+      const humanTurn = tryClaimQueuedHumanTurn(targetThreadId);
+      if (humanTurn) {
+        launchTurnWithEvents(humanTurn);
+        return;
+      }
+    }
+    if (drainScheduled) return;
+    drainScheduled = true;
+    setImmediate(() => {
+      drainScheduled = false;
+      if (ctx.isClosed()) return;
+      const noticeTurn = tryClaimParentNoticeTurn(targetThreadId);
+      if (noticeTurn) launchTurnWithEvents(noticeTurn);
+    });
+  }
+
+  async function spawnDelegatedTurn(
+    threadId: string,
+    task: string,
+    ownerKind: RunOwnerKind = "system",
+  ): Promise<void> {
+    if (ctx.isClosed()) return;
+    const claimed = ctx.store.transaction(() => {
+      const sessionKind = ctx.store.getThreadKind(threadId);
+      if (!sessionKind || ctx.store.getActiveRunId(threadId)) return null;
+      let topicId: string | null = null;
+      if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+        const current = ctx.store.getWorkerSession(threadId);
+        if (current?.workerState !== "running") return null;
+        topicId = current.topicId;
+      }
+      const fence = ctx.store.mailbox.bumpAndMintFence(threadId);
+      const started = ctx.store.startRun({
+        threadId,
+        submissionId: `delegated-${randomUUID()}`,
+        userText: task,
+        ownerKind,
+        reuseLatestUserMessage: true,
+      });
+      return {
+        threadId,
+        sessionKind,
+        runId: started.runId,
+        epoch: fence.expectedEpoch,
+        fence,
+        ownerKind,
+        inputText: task,
+        inputMessageId: started.inputMessage.id,
+        ...(topicId ? { preferredTopicId: topicId } : {}),
+      } satisfies EngineTurnDescriptor;
+    });
+    if (!claimed) return;
+    ctx.emitStreamEvent("desk.run_started", {
+      threadId: claimed.threadId,
+      runId: claimed.runId,
+      role: claimed.sessionKind,
+      topicId: claimed.preferredTopicId ?? null,
+    });
+    await executeTurn(claimed);
+  }
+
+  async function sendMessage(
+    threadId: string,
+    body: DeskSendMessageBody,
+  ): Promise<
+    | { status: 200; data: DeskSendMessageResponse }
+    | { status: 404; code: "thread_not_found" }
+    | { status: 409; code: "thread_busy" | "submission_conflict" }
+  > {
+    const res = mailboxDeliverSignal(ctx, threadId, body.text, "human", {
+      submissionId: body.submissionId,
+      ...(body.topicId ? { topicId: body.topicId } : {}),
+      ...(body.mode ? { mode: body.mode } : {}),
+      onAdmittedHumanTurn: (admitted) => {
+        const topicId = admitted.topic?.id ?? body.topicId ?? null;
+        ctx.emitUpdate("message_committed", {
+          threadId,
+          ...(admitted.topic ? { topicId: admitted.topic.id, workerSessionId: threadId } : {}),
+        });
+        ctx.emitStreamEvent("desk.run_started", {
+          threadId,
+          runId: admitted.runId,
+          role: admitted.sessionKind,
+          topicId,
+        });
+        const descriptor: EngineTurnDescriptor = {
+          threadId,
+          sessionKind: admitted.sessionKind,
+          runId: admitted.runId,
+          epoch: admitted.epoch,
+          fence: admitted.fence,
+          ownerKind: "human",
+          inputText: body.text,
+          inputMessageId: admitted.inputMessage.id,
+          ...(topicId ? { preferredTopicId: topicId } : {}),
+        };
+        setImmediate(() => ctx.runGuarded("foreground_turn", () => executeTurn(descriptor)));
+      },
+    });
+    if (!res.ok) {
+      if (res.status === 404) return { status: 404, code: "thread_not_found" };
+      if (res.code === "submission_conflict") return { status: 409, code: res.code };
+      return { status: 409, code: "thread_busy" };
+    }
+    return { status: 200, data: res.response };
+  }
+
+  return {
+    executeTurn,
+    drainMailbox,
+    spawnDelegatedTurn,
+    sendMessage,
+    deliverSignal: (
+      threadId: string,
+      text: string,
+      source: Parameters<typeof mailboxDeliverSignal>[3],
+      signalOpts?: DeliverSignalOptions,
+    ): DeliverSignalResult => mailboxDeliverSignal(ctx, threadId, text, source, signalOpts),
+  };
+}
+
+export type SessionTurnEngine = ReturnType<typeof createSessionTurnEngine>;

@@ -1,42 +1,18 @@
-import type { DatabaseSync } from "node:sqlite";
 import type {
-  Bot,
+  AgentTurnDriver,
   CreateTopicBody,
-  DeskAgentRunner,
   DeskQueuedUpdate,
   DeskSseEventName,
   DeskTopicView,
   DeskUpdateReason,
+  RunOwnerKind,
 } from "../contracts/index.js";
-import type { CommandDeskStore } from "../state/command-desk.js";
+import type { DeskStore } from "../state/desk-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { LiveHandleRegistry } from "./live-handles.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
 
 export const MAX_CALLBACK_AUTO_RETRIES = 1;
-export const DESK_SECRETARY_BOT_ID = "desk-secretary";
-export const DESK_WORKER_BOT_ID = "desk-worker";
-
-export const DESK_SYSTEM_BOTS: readonly Bot[] = [
-  {
-    id: DESK_SECRETARY_BOT_ID,
-    name: "DeskSecretary",
-    color: "blue",
-    roleSummary: "全局秘书：拆活、派发/叫停 Worker、读取结构化回执，绝不直接干活。",
-    instructions:
-      "你是个人 AI 指挥台的唯一全局秘书。只能使用 create_topic、dispatch_worker、stop_worker、get_worker_receipt、manage_schedule、list_topics、memory_search、memory_upsert。严禁直接搜索、读网页、调用 memory_read 或操作本地文件/脚本。",
-    allowedTools: [],
-  },
-  {
-    id: DESK_WORKER_BOT_ID,
-    name: "DeskWorker",
-    color: "teal",
-    roleSummary: "主题 Worker：在隔离 Topic 内调用挂载的能力包执行任务并回报结构化结论。",
-    instructions:
-      "你是独立主题 Worker。只能在当前 Topic 内读取资料、联网调研并产出结构化结论，绝不跨 Topic 访问。",
-    allowedTools: ["memory_upsert"],
-  },
-];
 
 export function parsePositiveIntEnv(value: string | undefined): number | undefined {
   if (!value) return undefined;
@@ -44,28 +20,33 @@ export function parsePositiveIntEnv(value: string | undefined): number | undefin
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-export interface DeskCallbackState {
-  activeDrain: Promise<void> | null;
-  activeController: AbortController | null;
-  activeBatch: DeskQueuedUpdate[];
-  scheduled: boolean;
+export function resolveWatchdogLimitsFromEnv(
+  env: NodeJS.ProcessEnv,
+): RunWatchdogLimits | undefined {
+  const idleMs = parsePositiveIntEnv(env.DESK_WORKER_IDLE_MS);
+  const hardMs = parsePositiveIntEnv(env.DESK_WORKER_HARD_TIMEOUT_MS);
+  return {
+    idleWindowMs: {
+      ...(idleMs !== undefined
+        ? { idle_model: idleMs, idle_text: idleMs, idle_tool: idleMs }
+        : { idle_tool: 25_000 }),
+    },
+    ...(hardMs !== undefined ? { runTimeoutMs: hardMs, chainTimeoutMs: hardMs } : {}),
+  };
 }
 
 export interface DeskRuntimeContext {
-  readonly db: DatabaseSync;
-  readonly store: CommandDeskStore;
-  readonly runner: DeskAgentRunner;
+  readonly store: DeskStore;
+  readonly driver: AgentTurnDriver;
   readonly events: DeskEventBus;
   readonly env: NodeJS.ProcessEnv;
   readonly globalMemoryDir: string | null;
   readonly defaultWorkspacesDir: string | null;
-  createTopic(input: CreateTopicBody): DeskTopicView;
   readonly liveHandles: LiveHandleRegistry;
-  readonly callbackState: DeskCallbackState;
+  createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;
   touchTopicFocusLease(topicId: string, nowMs?: number): number;
-  ensureSystemBots(): void;
   emitUpdate(
     reason: DeskUpdateReason,
     refs?: {
@@ -76,9 +57,12 @@ export interface DeskRuntimeContext {
     },
   ): void;
   emitStreamEvent<Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]): void;
-  enqueueDeskUpdate(dedupKey: string, update: DeskQueuedUpdate): void;
-  scheduleCallbackDrain(): void;
-  preemptCallbackDrain(): void;
+  enqueueParentNotice(dedupKey: string, update: DeskQueuedUpdate): void;
+  drainMailbox(targetThreadId?: string): void;
   runGuarded(label: string, fn: () => Promise<unknown>): void;
-  runWorkerInBackground(workerSessionId: string, task: string): Promise<void>;
+  spawnDelegatedTurn(
+    workerSessionId: string,
+    task: string,
+    ownerKind?: RunOwnerKind,
+  ): Promise<void>;
 }

@@ -18,10 +18,10 @@ import {
   workerReceiptSchema,
   workerSessionSchema,
 } from "../contracts/index.js";
-import { decodeText } from "./storage-text.js";
+import { decodeText, nowIso } from "./sql-primitives.js";
 
 export type Row = Record<string, SQLOutputValue>;
-export const nowIso = () => new Date().toISOString();
+export { nowIso };
 
 interface StoredTaskMetaJson {
   initialized?: boolean;
@@ -33,7 +33,6 @@ interface StoredTaskMetaJson {
   originSessionId?: string | null;
   originMessageId?: string | null;
   originText?: string;
-  activeExecCount?: number;
   rewoundMessageGroups?: TaskRewoundMessageGroup[];
 }
 
@@ -56,7 +55,7 @@ export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
     originSessionId: raw.originSessionId ?? null,
     originMessageId: raw.originMessageId ?? null,
     originText: typeof raw.originText === "string" ? raw.originText : "",
-    activeExecCount: Number(raw.activeExecCount ?? 0),
+    activeExecCount: Math.max(0, Number(row.active_exec_count ?? 0)),
     lastHeartbeatAt: String(row.last_heartbeat_at ?? ts),
     undeliveredCompletion: Number(row.undelivered_completion ?? 0) === 1,
     rewoundMessageGroups: Array.isArray(raw.rewoundMessageGroups) ? raw.rewoundMessageGroups : [],
@@ -70,7 +69,7 @@ export const topicFromRow = (row: Row): Topic =>
     title: decodeText(row.title),
     capabilityPackIds: JSON.parse(String(row.capability_pack_ids ?? "[]")),
     autoDispatch: Number(row.auto_dispatch) === 1,
-    memoryDoc: decodeText(row.memory_doc),
+    memoryDoc: "",
     workspacePath: row.workspace_path ?? null,
     stages: JSON.parse(String(row.stages_json ?? "[]")),
     archivedAt: row.archived_at ?? null,

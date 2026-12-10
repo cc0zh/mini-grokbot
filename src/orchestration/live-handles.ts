@@ -18,7 +18,7 @@ export class LiveHandleRegistry {
     const prev = this.entries.get(entry.threadId);
     if (prev && prev !== entry) {
       prev.disposeTimer?.();
-      if (!prev.controller.signal.aborted) {
+      if (prev.runId !== entry.runId && !prev.controller.signal.aborted) {
         prev.controller.abort(new Error("superseded_by_newer_run"));
       }
     }
