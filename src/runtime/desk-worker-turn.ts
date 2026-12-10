@@ -1,27 +1,14 @@
-import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import {
-  type DeskBlockedToolAttempt,
-  type WorkerReceipt,
-  workerReceiptSchema,
-} from "../contracts/index.js";
+import { type WorkerReceipt, workerReceiptSchema } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import {
-  createToolGate,
-  extractToolGateDenialCode,
-  wrapToolsWithGate,
-} from "../governance/tool-gate.js";
+import { createToolGate, wrapToolsWithGate } from "../governance/tool-gate.js";
 import type { WorkerTurnInput, WorkerTurnOutput } from "../orchestration/desk-coordinator.js";
 import { buildWorkerUserPrompt } from "./desk-context.js";
-import { formatToolDetail, sanitizePlainSummary } from "./desk-formatters.js";
+import { sanitizePlainSummary } from "./desk-formatters.js";
 import { buildWorkerSystemPromptText } from "./desk-prompt-parts.js";
-import { escapePromptData } from "./prompt-data.js";
-import {
-  bindWorkerToolsForTopic,
-  type ToolContext,
-  toolProgressPhrase,
-  toolRisk,
-} from "./tools.js";
+import { runSessionLoop } from "./session-loop.js";
+import { bindWorkerToolsForTopic, type ToolContext, toolRisk } from "./tools.js";
 import type { WebCapabilityProvider } from "./web-capabilities.js";
 
 export type LiveModelResolution = {
@@ -78,6 +65,10 @@ function logWorkerTurnTelemetry(payload: {
   historyTotal: number;
   historyIncluded: number;
   historyOmitted: number;
+  outcomeStatus: string;
+  stopReason: string | null;
+  llmTurnCount: number;
+  toolCallCount: number;
 }): void {
   console.log(
     JSON.stringify({
@@ -97,7 +88,7 @@ export async function executeWorkerTurn({
   resolveLiveModel,
   getPaidLlmCallCount,
 }: {
-  input: WorkerTurnInput;
+  input: WorkerTurnInput & { handoffSummary?: string | null };
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
@@ -105,7 +96,6 @@ export async function executeWorkerTurn({
   resolveLiveModel: () => Promise<LiveModelResolution>;
   getPaidLlmCallCount: () => number;
 }): Promise<WorkerTurnOutput> {
-  const blockedToolAttempts: DeskBlockedToolAttempt[] = [];
   const workerGate = createToolGate({
     runId: input.runId,
     threadId: input.threadId,
@@ -252,14 +242,9 @@ export async function executeWorkerTurn({
     isHumanTakeover: input.isHumanTakeover,
   });
 
-  let finalTurnText = "";
-  let lastAnyTurnText = "";
-  let currentTurnText = "";
-  let lastTurnStopReason: string | null = null;
-  let lastTurnErrorMessage: string | null = null;
-
   const workerPrompt = buildWorkerUserPrompt({
     history: input.history,
+    ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
     ...(input.hardRules ? { hardRules: input.hardRules } : {}),
     ...(input.memoryIndex ? { memoryIndex: input.memoryIndex } : {}),
     ...(input.recentCheckpoints ? { recentCheckpoints: input.recentCheckpoints } : {}),
@@ -270,124 +255,33 @@ export async function executeWorkerTurn({
     model: { api: model.api, provider: model.provider, id: model.id },
   });
 
-  const agent = new Agent({
-    initialState: {
-      model,
-      systemPrompt,
-      tools: gatedTools,
-      messages: workerPrompt.historyMessages,
-    },
-    sessionId: `desk:worker:${input.worker.id}`,
-    steeringMode: "all",
-    toolExecution: "parallel",
+  const loopResult = await runSessionLoop({
+    model,
     streamFn,
+    systemPrompt,
+    historyMessages: workerPrompt.historyMessages,
+    promptMessage: workerPrompt.promptMessage,
+    tools: gatedTools,
+    gate: workerGate,
+    sessionId: `desk:worker:${input.worker.id}`,
+    signal: input.signal,
+    ...(input.setSteerHandler ? { setSteerHandler: input.setSteerHandler } : {}),
+    onActivity: (evt) => input.onProgress?.(evt.cause),
+    ...(input.onTextDelta ? { onTextDelta: input.onTextDelta } : {}),
+    ...(input.onToolActivity ? { onToolActivity: input.onToolActivity } : {}),
   });
 
-  let steerOpen = true;
-  input.setSteerHandler?.((steerText) => {
-    if (!steerOpen || input.signal.aborted) return false;
-    agent.steer({
-      role: "user",
-      content: [{ type: "text", text: `<steer>${escapePromptData(steerText)}</steer>` }],
-      timestamp: Date.now(),
-    });
-    return true;
-  });
-
-  const boundWorkerToolNames = new Set(gatedTools.map((tool) => tool.name));
-  const recordedBlockedCallIds = new Set<string>();
-  const toolCallsMeta = new Map<string, { startedAt: number; detail: string | null }>();
-  const unsubscribe = agent.subscribe((event) => {
-    if (event.type === "turn_start") {
-      currentTurnText = "";
-      input.onProgress?.("model");
-    } else if (event.type === "turn_end") {
-      const assistantMsg = event.message.role === "assistant" ? event.message : null;
-      lastTurnStopReason = assistantMsg?.stopReason ?? null;
-      lastTurnErrorMessage = assistantMsg?.errorMessage ?? null;
-      const trimmed = currentTurnText.trim();
-      if (trimmed) {
-        lastAnyTurnText = trimmed;
-        if (event.toolResults.length === 0 && assistantMsg?.stopReason === "stop") {
-          finalTurnText = trimmed;
-        }
-      }
-    } else if (event.type === "tool_execution_start") {
-      if (!boundWorkerToolNames.has(event.toolName)) {
-        const decision = workerGate.evaluate(event.toolName, toolRisk(event.toolName), event.args);
-        if (!decision.allowed) {
-          blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
-          recordedBlockedCallIds.add(event.toolCallId);
-        }
-      }
-      input.onProgress?.("tool");
-      const rawDetail = formatToolDetail(event.toolName, event.args);
-      const argsRec =
-        event.args && typeof event.args === "object"
-          ? (event.args as Record<string, unknown>)
-          : null;
-      const detail =
-        rawDetail ??
-        (typeof argsRec?.path === "string"
-          ? argsRec.path.trim().slice(0, 42) || null
-          : typeof argsRec?.pattern === "string"
-            ? argsRec.pattern.trim().slice(0, 42) || null
-            : null);
-      toolCallsMeta.set(event.toolCallId, { startedAt: performance.now(), detail });
-      input.onToolActivity?.({
-        phase: "started",
-        toolName: event.toolName,
-        phrase: toolProgressPhrase(event.toolName),
-        detail,
-      });
-    } else if (event.type === "tool_execution_end") {
-      if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
-        const denialCode = extractToolGateDenialCode(event.result);
-        if (denialCode) {
-          blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
-          recordedBlockedCallIds.add(event.toolCallId);
-        }
-      }
-      input.onProgress?.("model");
-      const meta = toolCallsMeta.get(event.toolCallId);
-      toolCallsMeta.delete(event.toolCallId);
-      input.onToolActivity?.({
-        phase: "finished",
-        toolName: event.toolName,
-        phrase: toolProgressPhrase(event.toolName),
-        detail: meta?.detail ?? null,
-        isError: Boolean(event.isError),
-        durationMs:
-          meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt)),
-      });
-    } else if (
-      event.type === "message_update" &&
-      event.assistantMessageEvent.type === "text_delta"
-    ) {
-      input.onProgress?.("text");
-      currentTurnText += event.assistantMessageEvent.delta;
-      input.onTextDelta?.(event.assistantMessageEvent.delta);
+  if (loopResult.status === "aborted") {
+    if (input.signal.aborted) {
+      throw input.signal.reason instanceof Error
+        ? input.signal.reason
+        : new Error("worker_aborted");
     }
-  });
-
-  const onAbort = () => agent.abort();
-  input.signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    await agent.prompt(workerPrompt.promptMessage);
-  } finally {
-    steerOpen = false;
-    input.setSteerHandler?.(undefined);
-    input.signal.removeEventListener("abort", onAbort);
-    unsubscribe();
+    throw new Error(loopResult.errorMessage || "worker_aborted");
   }
 
-  if (input.signal.aborted) {
-    throw input.signal.reason instanceof Error ? input.signal.reason : new Error("worker_aborted");
-  }
-
-  if (lastTurnStopReason === "error" || agent.state.errorMessage) {
-    const msg = lastTurnErrorMessage || String(agent.state.errorMessage ?? "upstream_model_error");
-    throw new Error(`model_error: ${msg}`);
+  if (loopResult.status === "error") {
+    throw new Error(`model_error: ${loopResult.errorMessage ?? "upstream_model_error"}`);
   }
 
   const pendingDecision = decisionRequest as {
@@ -400,8 +294,6 @@ export async function executeWorkerTurn({
     suggestedAction?: string;
   } | null;
 
-  const factFallbackReply = `已完成「${input.topic.title}」任务。`;
-  const finalReply = finalTurnText || lastAnyTurnText || factFallbackReply;
   const changedFiles = [...observedChangedFiles].slice(0, 32);
   const verification =
     verificationNotes.length > 0 ? sanitizePlainSummary(verificationNotes.join("; ")) : undefined;
@@ -409,6 +301,54 @@ export async function executeWorkerTurn({
     ...(changedFiles.length > 0 ? { changedFiles } : {}),
     ...(verification ? { verification } : {}),
   };
+
+  if (loopResult.status === "truncated") {
+    const partialText = loopResult.finalTurnText || loopResult.lastAnyTurnText;
+    const summaryText = partialText
+      ? `[${input.topic.title}] 模型输出达到长度上限被截断：${partialText}`
+      : `[${input.topic.title}] 模型输出达到长度上限被截断，任务未完成。`;
+    const receipt = workerReceiptSchema.parse({
+      status: "error",
+      blocker: "model_output_truncated",
+      summary: sanitizePlainSummary(summaryText),
+      ...receiptEvidence,
+    });
+    logWorkerTurnTelemetry({
+      mode: "live",
+      paidLlmCalls: getPaidLlmCallCount(),
+      topicId: input.topic.id,
+      receiptStatus: receipt.status,
+      historyTotal: workerPrompt.historyTotal,
+      historyIncluded: workerPrompt.historyIncluded,
+      historyOmitted: workerPrompt.historyOmitted,
+      outcomeStatus: loopResult.status,
+      stopReason: loopResult.stopReason,
+      llmTurnCount: loopResult.llmTurnCount,
+      toolCallCount: loopResult.toolCallCount,
+    });
+    return {
+      replyText: partialText || receipt.summary,
+      receipt,
+      blockedToolAttempts: loopResult.blockedToolAttempts,
+    };
+  }
+
+  const textReply = loopResult.finalTurnText || loopResult.lastAnyTurnText;
+  const evidenceSummary =
+    changedFiles.length > 0 || verification
+      ? [
+          changedFiles.length > 0 ? `已修改文件：${changedFiles.join(", ")}` : "",
+          verification ? `验证结果：${verification}` : "",
+        ]
+          .filter(Boolean)
+          .join("；")
+      : "";
+
+  if (!pendingDecision && !pendingEscalation && !textReply && !evidenceSummary) {
+    throw new Error("model_error: empty_model_response");
+  }
+
+  const finalReply = textReply || evidenceSummary;
   const receipt: WorkerReceipt = pendingDecision
     ? workerReceiptSchema.parse({
         status: "waiting_user",
@@ -445,12 +385,16 @@ export async function executeWorkerTurn({
     historyTotal: workerPrompt.historyTotal,
     historyIncluded: workerPrompt.historyIncluded,
     historyOmitted: workerPrompt.historyOmitted,
+    outcomeStatus: loopResult.status,
+    stopReason: loopResult.stopReason,
+    llmTurnCount: loopResult.llmTurnCount,
+    toolCallCount: loopResult.toolCallCount,
   });
 
   return {
     replyText: finalReply,
     receipt,
-    blockedToolAttempts,
+    blockedToolAttempts: loopResult.blockedToolAttempts,
     ...(pendingDecision ? { decisionOptions: pendingDecision.options } : {}),
     ...(pendingEscalation && !pendingDecision ? { escalated: true } : {}),
   };

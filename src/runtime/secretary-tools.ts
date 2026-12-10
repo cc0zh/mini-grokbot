@@ -1,0 +1,233 @@
+import { z } from "zod";
+import {
+  scheduleKindSchema,
+  type TaskLifecycleMode,
+  taskLifecycleModeSchema,
+} from "../contracts/index.js";
+import { extractBrief } from "./desk-context.js";
+import type { MemoryToolRuntimeContext } from "./memory-tools.js";
+
+export interface SecretaryToolContext
+  extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert"> {
+  beforeToolExecution?: (toolName: string) => Promise<void>;
+  createTopic(input: {
+    title: string;
+    stages?: string[];
+    workspacePath?: string;
+    autoDispatch?: boolean;
+  }): unknown;
+  dispatchWorker(input: {
+    topicId: string;
+    brief: string;
+    prompt: string;
+    task: string;
+    requiresApproval?: boolean;
+    workerSessionId?: string;
+    lifecycleMode?: TaskLifecycleMode;
+    stage?: string;
+  }): unknown;
+  steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
+  stopWorker(input: { workerSessionId: string }): unknown;
+  getWorkerReceipt(input: { workerSessionId: string }): unknown;
+  manageSchedule(input: {
+    action: "create" | "pause" | "resume" | "delete" | "list";
+    topicId?: string;
+    scheduleId?: string;
+    kind?: "once" | "recurring";
+    cronExpr?: string;
+    runAt?: string;
+    taskPrompt?: string;
+  }): unknown;
+  listTopics(): unknown;
+}
+
+export const createTopicArgs = z.strictObject({
+  title: z.string().trim().min(1).max(80),
+  stages: z.array(z.string().trim().min(1).max(30)).max(16).optional(),
+  workspacePath: z.string().trim().min(1).max(400).optional(),
+  autoDispatch: z.boolean().optional(),
+});
+
+export const dispatchWorkerArgs = z.strictObject({
+  topicId: z.string().min(1),
+  brief: z.string().trim().min(1).optional(),
+  prompt: z.string().trim().min(1).optional(),
+  task: z.string().trim().min(1).optional(),
+  requiresApproval: z.boolean().optional(),
+  workerSessionId: z.string().min(1).optional(),
+  lifecycleMode: taskLifecycleModeSchema.optional(),
+  stage: z.string().trim().min(1).max(60).optional(),
+});
+
+export const steerWorkerArgs = z.strictObject({
+  workerSessionId: z.string().trim().min(1),
+  instruction: z.string().trim().min(1).max(2000),
+});
+
+export const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
+export const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
+
+export const manageScheduleArgs = z.strictObject({
+  action: z.enum(["create", "pause", "resume", "delete", "list"]),
+  topicId: z.string().min(1).optional(),
+  scheduleId: z.string().min(1).optional(),
+  kind: scheduleKindSchema.optional(),
+  cronExpr: z.string().min(1).optional(),
+  runAt: z.string().min(1).optional(),
+  taskPrompt: z.string().min(1).optional(),
+});
+
+export const listTopicsArgs = z.strictObject({});
+
+export const SECRETARY_TOOL_SCHEMAS = {
+  createTopic: z.toJSONSchema(createTopicArgs, { io: "input" }),
+  dispatchWorker: z.toJSONSchema(dispatchWorkerArgs, { io: "input" }),
+  steerWorker: z.toJSONSchema(steerWorkerArgs, { io: "input" }),
+  stopWorker: z.toJSONSchema(stopWorkerArgs, { io: "input" }),
+  getWorkerReceipt: z.toJSONSchema(getWorkerReceiptArgs, { io: "input" }),
+  manageSchedule: z.toJSONSchema(manageScheduleArgs, { io: "input" }),
+  listTopics: z.toJSONSchema(listTopicsArgs, { io: "input" }),
+};
+
+export function prepareDispatchWorkerArgs(args: unknown) {
+  const parsed = dispatchWorkerArgs.parse(args);
+  const effectivePrompt = parsed.prompt ?? parsed.task;
+  if (!effectivePrompt) {
+    throw new Error("dispatch_worker requires non-empty prompt or task");
+  }
+  if (parsed.brief && [...parsed.brief].length > 30) {
+    throw new Error("dispatch_worker brief must be at most 30 characters");
+  }
+  return {
+    ...parsed,
+    prompt: effectivePrompt,
+    brief: parsed.brief ?? extractBrief(effectivePrompt, 30),
+    ...(parsed.requiresApproval !== undefined ? { requiresApproval: parsed.requiresApproval } : {}),
+  };
+}
+
+export async function runCreateTopicTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("create_topic");
+  const parsed = createTopicArgs.parse(args);
+  const result = context.createTopic
+    ? context.createTopic({
+        title: parsed.title,
+        ...(parsed.stages ? { stages: parsed.stages } : {}),
+        ...(parsed.workspacePath ? { workspacePath: parsed.workspacePath } : {}),
+        autoDispatch: parsed.autoDispatch ?? true,
+      })
+    : { ok: false, code: "unavailable" };
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: (result as { ok?: boolean }).ok === false,
+  };
+}
+
+export async function runDispatchWorkerTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("dispatch_worker");
+  const parsed = dispatchWorkerArgs.parse(args);
+  const effectivePrompt = parsed.prompt ?? parsed.task;
+  if (!effectivePrompt) {
+    throw new Error("dispatch_worker requires non-empty prompt or task");
+  }
+  const effectiveBrief = parsed.brief
+    ? [...parsed.brief].slice(0, 30).join("")
+    : extractBrief(effectivePrompt, 30);
+  const result = context.dispatchWorker
+    ? context.dispatchWorker({
+        topicId: parsed.topicId,
+        brief: effectiveBrief,
+        prompt: effectivePrompt,
+        task: effectivePrompt,
+        ...(parsed.requiresApproval !== undefined
+          ? { requiresApproval: parsed.requiresApproval }
+          : {}),
+        ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
+        ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
+        ...(parsed.stage ? { stage: parsed.stage } : {}),
+      })
+    : { accepted: false, code: "unavailable" };
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: (result as { accepted?: boolean }).accepted === false,
+  };
+}
+
+export async function runSteerWorkerTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("steer_worker");
+  const parsed = steerWorkerArgs.parse(args);
+  const result = context.steerWorker
+    ? context.steerWorker({
+        workerSessionId: parsed.workerSessionId,
+        instruction: parsed.instruction,
+      })
+    : { accepted: false, code: "unavailable" };
+  const rec = result as { accepted?: boolean; ok?: boolean } | null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: rec?.accepted === false || rec?.ok === false,
+  };
+}
+
+export async function runStopWorkerTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("stop_worker");
+  const parsed = stopWorkerArgs.parse(args);
+  const result = context.stopWorker
+    ? context.stopWorker(parsed)
+    : { accepted: false, code: "unavailable" };
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: (result as { accepted?: boolean }).accepted === false,
+  };
+}
+
+export async function runGetWorkerReceiptTool(
+  context: Partial<SecretaryToolContext>,
+  args: unknown,
+) {
+  await context.beforeToolExecution?.("get_worker_receipt");
+  const parsed = getWorkerReceiptArgs.parse(args);
+  const result = context.getWorkerReceipt ? context.getWorkerReceipt(parsed) : null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: result === null,
+  };
+}
+
+export async function runManageScheduleTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("manage_schedule");
+  const parsed = manageScheduleArgs.parse(args);
+  const payload: Parameters<SecretaryToolContext["manageSchedule"]>[0] = {
+    action: parsed.action,
+    ...(parsed.topicId ? { topicId: parsed.topicId } : {}),
+    ...(parsed.scheduleId ? { scheduleId: parsed.scheduleId } : {}),
+    ...(parsed.kind ? { kind: parsed.kind } : {}),
+    ...(parsed.cronExpr ? { cronExpr: parsed.cronExpr } : {}),
+    ...(parsed.runAt ? { runAt: parsed.runAt } : {}),
+    ...(parsed.taskPrompt ? { taskPrompt: parsed.taskPrompt } : {}),
+  };
+  const result = context.manageSchedule
+    ? context.manageSchedule(payload)
+    : { ok: false, code: "unavailable" };
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: (result as { ok?: boolean }).ok === false,
+  };
+}
+
+export async function runListTopicsTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("list_topics");
+  listTopicsArgs.parse(args);
+  const result = context.listTopics ? context.listTopics() : [];
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: false,
+  };
+}
