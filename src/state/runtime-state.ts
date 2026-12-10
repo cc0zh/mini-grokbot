@@ -225,3 +225,53 @@ export function setTopicFocusLease(db: DatabaseSync, topicId: string, expiresAtM
 export function deleteTopicFocusLease(db: DatabaseSync, topicId: string): void {
   stmt(db, "UPDATE topics SET focus_expires_at_ms = NULL WHERE id = ?").run(topicId);
 }
+
+export function listWorkerThreadIdsByTopic(db: DatabaseSync, topicId: string): string[] {
+  return stmt(
+    db,
+    "SELECT id FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY rowid ASC",
+  )
+    .all(topicId)
+    .map((row) => String(row.id));
+}
+
+export function getThreadEpoch(db: DatabaseSync, threadId: string): number {
+  const row = stmt(db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
+  return row ? Number(row.run_epoch ?? 0) : 0;
+}
+
+export function bumpThreadEpoch(db: DatabaseSync, threadId: string): number {
+  const row = stmt(
+    db,
+    "UPDATE threads SET run_epoch = run_epoch + 1, updated_at = ? WHERE id = ? RETURNING run_epoch",
+  ).get(nowIso(), threadId);
+  return row ? Number(row.run_epoch ?? 0) : 0;
+}
+
+export function isThreadEpochCurrent(
+  db: DatabaseSync,
+  threadId: string,
+  expectedEpoch: number,
+): boolean {
+  const row = stmt(db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
+  if (!row) return false;
+  return Number(row.run_epoch ?? 0) === expectedEpoch;
+}
+
+export type FencedCommitResult<T> =
+  | { committed: true; value: T }
+  | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
+
+export function runFencedCommit<T>(
+  db: DatabaseSync,
+  threadId: string,
+  expectedEpoch: number,
+  operation: () => T,
+): FencedCommitResult<T> {
+  const row = stmt(db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
+  const actualEpoch = row ? Number(row.run_epoch ?? 0) : -1;
+  if (actualEpoch !== expectedEpoch) {
+    return { committed: false, code: "stale_epoch", expectedEpoch, actualEpoch };
+  }
+  return { committed: true, value: operation() };
+}

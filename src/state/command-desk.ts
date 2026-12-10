@@ -48,6 +48,7 @@ import {
   topicFromRow,
   workerFromRow,
 } from "./row-mappers.js";
+import { type FencedCommitResult, runFencedCommit } from "./runtime-state.js";
 import { decodeText, encodeText, stmt } from "./storage-text.js";
 
 export class CommandDeskStore {
@@ -115,6 +116,8 @@ export class CommandDeskStore {
     topicId: string,
     patch: {
       title?: string;
+      autoDispatch?: boolean;
+      capabilityPackIds?: readonly CapabilityPackId[];
       memoryDoc?: string;
       workspacePath?: string | null;
       stages?: string[];
@@ -130,13 +133,19 @@ export class CommandDeskStore {
         : patch.archived === false
           ? null
           : existing.archivedAt;
+    const nextAutoDispatch = patch.autoDispatch ?? existing.autoDispatch;
+    const nextCapabilityPackIds = patch.capabilityPackIds
+      ? [...patch.capabilityPackIds]
+      : existing.capabilityPackIds;
     const row = stmt(
       this.db,
       `UPDATE topics
-       SET title = ?, memory_doc = ?, workspace_path = ?, stages_json = ?, archived_at = ?, updated_at = ?
+       SET title = ?, auto_dispatch = ?, capability_pack_ids = ?, memory_doc = ?, workspace_path = ?, stages_json = ?, archived_at = ?, updated_at = ?
        WHERE id = ? RETURNING *`,
     ).get(
       encodeText(patch.title ?? existing.title),
+      nextAutoDispatch ? 1 : 0,
+      JSON.stringify(nextCapabilityPackIds),
       encodeText(patch.memoryDoc ?? existing.memoryDoc),
       patch.workspacePath !== undefined ? patch.workspacePath : existing.workspacePath,
       JSON.stringify(patch.stages ?? existing.stages),
@@ -597,6 +606,14 @@ export class CommandDeskStore {
 
   recordScheduleRun = (id: string, input: Parameters<typeof recordScheduleRunRow>[2]) =>
     recordScheduleRunRow(this.db, id, input);
+
+  fencedTransaction<T>(
+    threadId: string,
+    expectedEpoch: number,
+    operation: () => T,
+  ): FencedCommitResult<T> {
+    return this.transaction(() => runFencedCommit(this.db, threadId, expectedEpoch, operation));
+  }
 
   transaction<T>(operation: () => T, begin = "BEGIN IMMEDIATE"): T {
     if (this.txDepth > 0) {

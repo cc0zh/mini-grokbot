@@ -531,6 +531,7 @@ export function listAgentMemoriesAfterCheckpoint(
      WHERE scope = 'topic'
        AND topic_id = ?
        AND source = 'agent_inferred'
+       AND kind <> 'rule'
        AND status = 'active'
        AND created_at > ?
        AND (checkpoint_id IS NULL OR checkpoint_id <> ?)

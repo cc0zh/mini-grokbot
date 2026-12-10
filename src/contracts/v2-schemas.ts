@@ -30,6 +30,14 @@ export const taskRewoundMessageGroupSchema = z.strictObject({
   excludedMessageIds: z.array(id),
 });
 
+export const rewindThreadCutSchema = z.strictObject({
+  threadId: id,
+  anchorMessageId: id.nullable(),
+  keptMessageIds: z.array(id),
+  excludedMessageIds: z.array(id),
+  snippets: z.array(z.string()),
+});
+
 export const taskMetaSchema = z.strictObject({
   taskId: id,
   lifecycleMode: taskLifecycleModeSchema,
@@ -300,6 +308,7 @@ export type TaskTodo = z.infer<typeof taskTodoSchema>;
 export type TaskStageVisitStatus = z.infer<typeof taskStageVisitStatusSchema>;
 export type TaskStageVisit = z.infer<typeof taskStageVisitSchema>;
 export type TaskRewoundMessageGroup = z.infer<typeof taskRewoundMessageGroupSchema>;
+export type RewindThreadCut = z.infer<typeof rewindThreadCutSchema>;
 export type RewindCheckpointMode = z.infer<typeof rewindCheckpointModeSchema>;
 export type TaskMeta = z.infer<typeof taskMetaSchema>;
 export type CheckpointKind = z.infer<typeof checkpointKindSchema>;

@@ -22,6 +22,7 @@ import {
   deskContextTelemetrySchema,
   fileExplainEntrySchema,
   rewindCheckpointModeSchema,
+  rewindThreadCutSchema,
   sessionHandoffResultSchema,
   stageLoopViewSchema,
   taskLifecycleModeSchema,
@@ -96,6 +97,11 @@ export const createTopicBodySchema = z.strictObject({
 export const updateTopicBodySchema = z
   .strictObject({
     title: nonblankText.refine((text) => !text.includes("\0")).optional(),
+    autoDispatch: z.boolean().optional(),
+    capabilityPackIds: z
+      .array(capabilityPackIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length)
+      .optional(),
     memoryDoc: z
       .string()
       .refine((text) => !text.includes("\0"))
@@ -114,6 +120,8 @@ export const updateTopicBodySchema = z
   .refine(
     (value) =>
       value.title !== undefined ||
+      value.autoDispatch !== undefined ||
+      value.capabilityPackIds !== undefined ||
       value.memoryDoc !== undefined ||
       value.workspacePath !== undefined ||
       value.stages !== undefined ||
@@ -208,6 +216,7 @@ export const deskRewindCheckpointPreviewSchema = z.strictObject({
   ),
   excludedMessageCount: z.int().nonnegative(),
   excludedMessageSnippets: z.array(z.string()),
+  perThreadCuts: z.array(rewindThreadCutSchema).optional(),
   agentMemoriesToRevert: z.array(
     z.strictObject({
       id,

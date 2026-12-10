@@ -35,7 +35,7 @@ const memoryKinds = sqlEnum(memoryKindSchema.options);
 const memorySources = sqlEnum(memorySourceSchema.options);
 const memoryStatuses = sqlEnum(memoryStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 20;
 const defaultAllowedToolsJson = JSON.stringify(DEFAULT_BOT_TOOLS);
 
 const schema = `
@@ -68,6 +68,7 @@ const schema = `
     undelivered_completion INTEGER NOT NULL DEFAULT 0 CHECK (undelivered_completion IN (0, 1)),
     takeover_baseline_msg_id TEXT,
     auto_retry_count INTEGER NOT NULL DEFAULT 0 CHECK (auto_retry_count >= 0),
+    run_epoch INTEGER NOT NULL DEFAULT 0 CHECK (run_epoch >= 0),
     archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -357,6 +358,11 @@ function migrateLegacyToV19(db: DatabaseSync, version: number): void {
     }
     if (!cols.includes("auto_retry_count")) {
       db.exec("ALTER TABLE threads ADD COLUMN auto_retry_count INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!cols.includes("run_epoch")) {
+      db.exec(
+        "ALTER TABLE threads ADD COLUMN run_epoch INTEGER NOT NULL DEFAULT 0 CHECK (run_epoch >= 0);",
+      );
     }
     if (tableExists(db, "worker_runtime_meta")) {
       db.exec(`

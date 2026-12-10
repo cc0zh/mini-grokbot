@@ -36,6 +36,31 @@ export function estimateTextTokens(text: string): number {
 export const botToolIdSchema = z.enum(["memory_upsert"]);
 export const DEFAULT_BOT_TOOLS = ["memory_upsert"] as const;
 export const sessionKindSchema = z.enum(["secretary", "standalone", "worker"]);
+export const sessionLoopTerminalStatusSchema = z.enum([
+  "completed",
+  "truncated",
+  "aborted",
+  "error",
+]);
+export type SessionLoopTerminalStatus = z.infer<typeof sessionLoopTerminalStatusSchema>;
+export type SessionActivityKind =
+  | "turn_start"
+  | "turn_end"
+  | "tool_execution_start"
+  | "tool_execution_update"
+  | "tool_execution_end"
+  | "text_start"
+  | "text_delta"
+  | "thinking_start"
+  | "thinking_delta"
+  | "toolcall_start"
+  | "toolcall_delta";
+export interface SessionActivityEvent {
+  kind: SessionActivityKind;
+  toolName?: string;
+  toolCallId?: string;
+  at: number;
+}
 export const workerStateSchema = z.enum([
   "idle",
   "running",
@@ -63,6 +88,7 @@ export const capabilityPackIdSchema = z.enum([
 export const secretaryControlToolIdSchema = z.enum([
   "create_topic",
   "dispatch_worker",
+  "steer_worker",
   "stop_worker",
   "get_worker_receipt",
   "manage_schedule",
@@ -71,6 +97,7 @@ export const secretaryControlToolIdSchema = z.enum([
 export const secretaryToolIdSchema = z.enum([
   "create_topic",
   "dispatch_worker",
+  "steer_worker",
   "stop_worker",
   "get_worker_receipt",
   "manage_schedule",
