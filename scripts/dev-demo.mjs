@@ -1,7 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const args = new Set(process.argv.slice(2));
+const resetDb = args.has("--reset");
+const skipBuild = args.has("--no-build");
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const dbPath = resolve(rootDir, process.env.DB_PATH ?? "./mini-grokbot-demo.sqlite");
@@ -17,17 +21,25 @@ if (missingLiveVars.length > 0 && !existsSync(resolve(rootDir, ".env"))) {
   process.exit(1);
 }
 
-if (
+const distMissing =
   !existsSync(resolve(rootDir, "dist/transport/server.js")) ||
-  !existsSync(resolve(rootDir, "dist/web-ui/index.html"))
-) {
-  console.log("[dev:demo] Building dist/ first...");
+  !existsSync(resolve(rootDir, "dist/web-ui/index.html"));
+if (!skipBuild || distMissing) {
+  console.log("[dev:demo] Building latest dist/ (pass --no-build to skip)...");
   const build = spawnSync("pnpm", ["run", "build"], {
     cwd: rootDir,
     shell: true,
     stdio: "inherit",
   });
   if (build.status !== 0) process.exit(build.status ?? 1);
+}
+
+if (resetDb) {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const target = `${dbPath}${suffix}`;
+    if (existsSync(target)) rmSync(target, { force: true });
+  }
+  console.log(`[dev:demo] Reset demo database: ${dbPath}`);
 }
 
 const { openDatabase } = await import("../dist/state/db.js");

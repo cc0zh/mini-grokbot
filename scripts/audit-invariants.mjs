@@ -519,7 +519,7 @@ function auditSqlStatement({ sql, args, relPath, line }) {
             rule: "ENCODED_SQL_TEXT",
             file: relPath,
             line,
-            message: `INSERT into encoded column ${table}.${col} binds argument #${placeholderIdx + 1} without encodeText(...)`,
+            message: `INSERT into encoded column ${table}.${col} binds argument #${placeholderIdx + 1} without encodeText(...). Fix: wrap argument #${placeholderIdx + 1} with encodeText(...) from src/state/sql-primitives.ts.`,
           });
         }
       }
@@ -587,7 +587,7 @@ function auditSqlStatement({ sql, args, relPath, line }) {
             rule: "ENCODED_SQL_TEXT",
             file: relPath,
             line,
-            message: `UPDATE on encoded column ${table}.${col} binds argument #${placeholderIdx + 1} without encodeText(...)`,
+            message: `UPDATE on encoded column ${table}.${col} binds argument #${placeholderIdx + 1} without encodeText(...). Fix: wrap argument #${placeholderIdx + 1} with encodeText(...) from src/state/sql-primitives.ts.`,
           });
         }
       }
@@ -626,7 +626,7 @@ function checkDbSchemaTextColumns(relPath, sf) {
         rule: "ENCODED_SQL_TEXT",
         file: relPath,
         line,
-        message: `DDL TEXT column ${table}.${col} in db.ts is neither in ENCODED_COLUMNS nor RAW_TEXT_COLUMNS (new non-raw TEXT columns must use encodeText)`,
+        message: `DDL TEXT column ${table}.${col} in src/state/db.ts is unregistered. Fix: register "${col}" under table "${table}" in ENCODED_COLUMNS (freeform/user text bound with encodeText()) or RAW_TEXT_COLUMNS (IDs/enums/timestamps/JSON) in scripts/audit-invariants.mjs.`,
       });
     }
   };
@@ -767,7 +767,7 @@ function checkTimersUnref(relPath, sf) {
             rule: "TIMER_UNREF",
             file: relPath,
             line: lineOf(sf, node.getStart(sf)),
-            message: `${callee.text}(...) in server code must call .unref() so shutdown never hangs`,
+            message: `${callee.text}(...) in server code must call .unref() so shutdown never hangs. Fix: chain .unref() on the timer handle.`,
           });
         }
       }

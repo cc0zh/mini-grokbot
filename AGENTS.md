@@ -1,22 +1,56 @@
-# Repository rules
+# Mini-Grokbot 开发约定
 
-[Architecture boundaries, runtime invariants, and upstream attribution](docs/ARCHITECTURE_MAP.md)
+架构全景、7-Plane 边界与机器快照见 [`docs/ARCHITECTURE_MAP.md`](docs/ARCHITECTURE_MAP.md)，产品不变量见 [`PRODUCT.md`](PRODUCT.md)。
 
-| Rule                                                                                                                             | Enforced by                                                                        |
-| -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Give each smoke case file exactly one export: its default case function.                                                         | [Filename discovery and export check in the smoke runner](scripts/verify-desk.mjs) |
-| All smoke cases and E2E suites must run without mock/stub model modes; `src/` must contain zero mock or faux code.               | [CI suite and runtime AST audit](scripts/audit-invariants.mjs)                     |
-| An idle thread's event buffer must not grow with completed Runs.                                                                 | [250-Run retention case in the CI suite](scripts/verify/cases/event-retention.mjs) |
-| Code and Markdown in Biome's configured scope must pass lint.                                                                    | [CI runs pnpm lint](.github/workflows/ci.yml)                                      |
-| Keep AGENTS.md at most 80 lines; enforce checkable rules in code or CI and label only approved exceptions docs-only.             | [Rule table audit in CI](scripts/audit-agents.mjs)                                 |
-| Check JSON round-trip text, `encodeText` SQL binds, unref'd timers, guarded async tasks, and zero mock/faux code in `src/`.      | [Runtime invariant AST audit](scripts/audit-invariants.mjs)                        |
-| Keep architecture snapshot and code-derived doc fact blocks synced with source via `pnpm arch:accept`.                           | [Architecture and doc-fact gate](scripts/arch-check.mjs)                           |
-| Do not add unit tests; put property/invariant tests in `scripts/verify/pbt/` and black-box E2E cases in `scripts/verify/cases/`. | [CI diff audit](scripts/audit-diff.mjs)                                            |
-| Keep verify cases black-box: only import `dist/transport/service.js` or `dist/contracts/index.js` (zero internal `dist/*`).      | [Verify import boundary gate](scripts/arch-check.mjs)                              |
-| Keep `scripts/verify/pbt/*.mjs` single default export, using `runProperty`, with zero mocks/fixtures or `src/*` imports.         | [PBT lane gate](scripts/arch-check.mjs)                                            |
-| Pin both Pi SDK dependencies to exact `1.7.0` and `engines.node` to `>=22.19.0`.                                                 | [Manifest audit in CI](scripts/audit-agents.mjs)                                   |
-| Embed PR screenshots via 40-char commit SHA `raw.githubusercontent.com` URLs (never branch refs or `/blob/`).                    | [PR diff and screenshot audit in CI](scripts/audit-diff.mjs)                       |
-| Use one pnpm package, TypeScript, direct `node:sqlite` SQL (no ORM), Hono REST/SSE, and Zod.                                     | docs-only: [Architecture map](docs/ARCHITECTURE_MAP.md)                            |
-| Use `src/contracts/index.ts` for the shared HTTP/SSE, TypeScript, and Zod contracts; keep SQLite constraints aligned.            | docs-only: [Architecture map](docs/ARCHITECTURE_MAP.md)                            |
-| Consult `elie222/rakazo@903a9e3` for unclear implementation work; retain attribution and Apache-2.0 notices when reusing code.   | docs-only: [Architecture map](docs/ARCHITECTURE_MAP.md)                            |
-| Stay within task scope; do not add speculative interfaces, persistence, configuration, or abstractions.                          | docs-only: [Architecture map](docs/ARCHITECTURE_MAP.md)                            |
+## 动手前 4 问
+
+跨文件、跨 Plane 或改公开契约前，先用 4 句话对齐范围：
+
+1. **行为差距**：当前实际表现 vs 目标预期表现（可观察事实）。
+2. **所属 Plane**：本次改动落在 7-Plane 的哪几层，是否满足单向依赖矩阵。
+3. **必改文件**：列出将要修改的源码、契约、快照与验证文件。
+4. **明确不做**：写出顺手不碰的相邻重构、投机抽象或配置项。
+
+## 7-Plane 常见改动直达路径
+
+- **加字段 / HTTP / SSE 契约**：先改 `src/contracts/`（Zod Schema + 类型 + `httpEndpoints` / `deskSseEvents`），再同步 `src/state/db.ts`（`STRICT` 表约束）与 `scripts/audit-invariants.mjs` 的 `ENCODED_COLUMNS` / `RAW_TEXT_COLUMNS`。
+- **加工具与角色权限**：依次改 `src/contracts/domain.ts`（能力包/白名单）→ `src/governance/capabilities.ts` 与 `tool-gate.ts`（权限门禁）→ `src/runtime/tools.ts`（工具实现与注册表）→ `src/orchestration/role-specs.ts`（角色装配）。`session-turn-engine.ts` / `session-mailbox.ts` / `session-handoff.ts` **严禁出现角色字面量**（`[ROLE_COLORBLIND_ENGINE]`）。
+- **状态落 SQLite 与事务后副作用红线**：
+  - 所有 SQL 写入严格收敛在 `src/state/`，单表唯一写者（`[SQL_WRITE_FANIN]`）；`orchestration` 仅经 `DeskStore` 门面访问（`[STATE_ENCAPSULATION]`）。
+  - 用户/模型自由文本写入必经 `encodeText(...)`，HTTP 变更路由入参必经 `canRoundTripJson(...)`。
+  - 状态转移与策略纯逻辑放 `src/governance/`（零 I/O），仅返回状态补丁与数据化 `KernelEffect[]`；发 SSE、派生子回合、取消句柄等外部 I/O 一律在 SQLite 事务提交后由 `EffectInterpreter` 执行。
+- **静态 System Prompt 零插值红线**：`src/runtime/tools.ts`（`Position 0` 字典序工具定义）与 `src/runtime/desk-context.ts` / `desk-prompt-parts.ts`（`Position 1` 静态角色 System Prompt 与四段式拼接）保持字节不可变、零运行时插值；动态态势、提醒与历史仅追加在尾部，避免破坏 Prefix Cache。
+- **零 Mock 与分层测试红线**：`src/` 严禁任何 mock/faux 代码或 `"mock"` 模式分支。禁止新增 `*.test.ts` 单元测试；纯内核/策略写零 Mock 属性测试（`scripts/verify/pbt/*.mjs`），端到端走黑盒公开边界（`scripts/verify/cases/*.mjs`，仅导入 `dist/transport/service.js` 或 `dist/contracts/index.js`）。
+
+## 日常快测与收尾命令
+
+```bash
+# 日常增量快测（自动 tsc，跳过 vite build，仅跑受影响的 PBT 与黑盒用例）
+pnpm test:changed
+pnpm test:changed -- --dry             # 仅预览本次会跑哪些用例
+
+# 单点秒测（仅编译后端 tsc，不触发前端构建）
+pnpm test:case -- --case <case-name>   # 单跑 scripts/verify/cases/<name>.mjs
+pnpm test:pbt -- --case <pbt-name>     # 单跑 scripts/verify/pbt/<name>.mjs
+
+# 改了表/工具/路由/枚举/Plane 依赖后，同步架构快照与文档生成块
+pnpm run arch:accept
+
+# 提交前完整门禁与浏览器旅程
+pnpm run check                         # arch:check + audit:invariants + lint + audit:agents + typecheck
+pnpm run verify:ci                     # check + build + verify:pbt + verify-desk + audit:diff
+pnpm run verify:e2e                    # Playwright 本地回环假模型旅程（零外部 API 成本）
+```
+
+- 本地演示启动：`pnpm run dev:demo`（默认先编译最新 `dist/`；加 `-- --reset` 一键重置本地演示 SQLite 库）。
+- 假模型调试：`scripts/verify/openai-fixture.mjs` 支持 `[[tool:<name> <json>]]`、`[[call:<name> <json>]]`、`[[slow:<ms>]]`、`[[reply:<text>]]`、`[[final:<text>]]` 与 `/__requests`、`/__fail`、`/__reset`。
+
+## 排障链路
+
+遇到状态不更新、工具被拒、唤醒卡异常或流式中断问题，按自顶向下链路定位，不要只盯前端组件猜测：
+
+```text
+web -> transport (HTTP/SSE) -> orchestration (SessionTurnEngine / EffectInterpreter) -> governance (TurnKernel / ToolGate) / state (SQLite WAL & CAS) / runtime (AgentTurnDriver & Tools)
+```
+
+优先核对三类可观察事实：SQLite 持久化行（`threads` / `session_mailbox` / `attention_items`）、假模型 `GET /__requests` 实际请求体（Prompt 与工具 Schema），以及 `/api/v1/desk/events` 的 SSE 事件序列。

@@ -502,7 +502,7 @@ function analyze() {
         ) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
           violations.push(
-            `[ROLE_COLORBLIND_ENGINE] ${rel}:${line} contains role literal "${node.text}" (use RoleSpec capabilities instead)`,
+            `[ROLE_COLORBLIND_ENGINE] ${rel}:${line} contains role literal "${node.text}". Fix: move role-specific behavior into src/orchestration/role-specs.ts (RoleCapabilities) instead of branching on role literals.`,
           );
         }
         ts.forEachChild(node, checkColorblind);
@@ -572,7 +572,7 @@ function analyze() {
         rel !== "src/orchestration/desk-coordinator.ts"
       ) {
         violations.push(
-          `[STATE_ENCAPSULATION] ${rel} imports node:sqlite directly (use encapsulated DeskStore methods instead)`,
+          `[STATE_ENCAPSULATION] ${rel} imports node:sqlite directly. Fix: add a method on DeskStore (src/state/desk-store.ts) and call it instead.`,
         );
       }
     }
@@ -629,7 +629,7 @@ function analyze() {
   )) {
     if (writers.size > 1) {
       violations.push(
-        `[SQL_WRITE_FANIN] table "${table}" written by ${writers.size} files (${[...writers].sort().join(", ")}; max 1)`,
+        `[SQL_WRITE_FANIN] table "${table}" written by ${writers.size} files (${[...writers].sort().join(", ")}; max 1). Fix: consolidate all writes to "${table}" into a single owner file under src/state/.`,
       );
     }
   }
@@ -1058,7 +1058,7 @@ if (args.has("--accept")) {
 
 if (!existsSync(SNAPSHOT_PATH)) {
   console.log(
-    "🟡 YELLOW — No arch.snapshot.json baseline found. Run `pnpm arch:accept` to lock current code as baseline.",
+    "🟡 YELLOW — No arch.snapshot.json baseline found. Fix: run `pnpm run arch:accept` to lock current code as baseline and sync generated doc blocks.",
   );
   process.exit(2);
 }
@@ -1066,11 +1066,11 @@ if (!existsSync(SNAPSHOT_PATH)) {
 const prev = JSON.parse(readFileSync(SNAPSHOT_PATH, "utf8"));
 const diffs = [...diffSnapshots(prev, snapshot), ...checkDocBlocks(generatedBlocks)];
 if (diffs.length > 0) {
-  console.log(
-    "🟡 YELLOW — Architecture or docs evolved (boundaries clean, snapshot/docs changed):",
-  );
+  console.log("🟡 YELLOW — Architecture snapshot or generated doc blocks drifted from source:");
   for (const line of diffs) console.log(line);
-  console.log("\nRun `pnpm arch:accept` if this evolution is intentional.");
+  console.log(
+    "\nFix: if this schema/tool/route/doc change is intentional, run `pnpm run arch:accept` to update arch.snapshot.json and sync README.md / docs/ARCHITECTURE_MAP.md / DESIGN.md.",
+  );
   process.exit(2);
 }
 
