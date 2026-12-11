@@ -94,6 +94,7 @@ export interface ProjectExecResult {
   stderr: string;
   timedOut: boolean;
   durationMs: number;
+  postExecTreeSha256?: string;
 }
 
 function isPathInsideRoot(rootDir: string, candidateAbs: string): boolean {
@@ -270,6 +271,7 @@ function makeRejectedExecResult(
  */
 export async function runProjectScript(input: {
   rootDir: string | null | undefined;
+  executionRootDir?: string | null | undefined;
   command: string;
   args?: readonly string[];
   timeoutMs?: number;
@@ -280,14 +282,22 @@ export async function runProjectScript(input: {
   if (input.signal?.aborted) {
     return makeRejectedExecResult("Script execution aborted before start.");
   }
-  if (!input.rootDir || !existsSync(input.rootDir) || !statSync(input.rootDir).isDirectory()) {
+  const effectiveRootDir =
+    input.executionRootDir && input.executionRootDir.length > 0
+      ? input.executionRootDir
+      : input.rootDir;
+  if (
+    !effectiveRootDir ||
+    !existsSync(effectiveRootDir) ||
+    !statSync(effectiveRootDir).isDirectory()
+  ) {
     return makeRejectedExecResult(
       "Project workspacePath is missing or not a directory.",
       "workspace_not_bound",
     );
   }
 
-  const resolved = resolveSafeInvocation(input.command, input.args, input.rootDir);
+  const resolved = resolveSafeInvocation(input.command, input.args, effectiveRootDir);
   if (!resolved.ok) {
     return makeRejectedExecResult(resolved.message, resolved.code);
   }
@@ -296,7 +306,7 @@ export async function runProjectScript(input: {
     MAX_EXEC_TIMEOUT_MS,
     Math.max(1_000, input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
   );
-  const rootDir = input.rootDir;
+  const rootDir = effectiveRootDir;
 
   return new Promise<ProjectExecResult>((resolve) => {
     const child = spawn(resolved.execBin, resolved.execArgs, {

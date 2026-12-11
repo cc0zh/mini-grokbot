@@ -11,7 +11,10 @@ import {
   type ToolId,
   type WorkerToolId,
 } from "../contracts/index.js";
-import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
+import type {
+  TopicCapabilityRegistry,
+  WorkerToolResolutionOptions,
+} from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 import {
   MEMORY_TOOL_SCHEMAS,
@@ -341,8 +344,9 @@ export function bindWorkerToolsForTopic(
   topicId: string,
   registry: TopicCapabilityRegistry,
   context: ToolContext,
+  options?: WorkerToolResolutionOptions,
 ): AgentTool[] {
-  const allowed = [...registry.resolveAllowedWorkerTools(topicId)].sort((a, b) =>
+  const allowed = [...registry.resolveAllowedWorkerTools(topicId, options)].sort((a, b) =>
     a.localeCompare(b),
   );
   return bindTools(allowed, context);
