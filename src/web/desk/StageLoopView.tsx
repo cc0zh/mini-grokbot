@@ -8,6 +8,7 @@ import {
   type StageLoopNode,
   type StageLoopStatusBucket,
   type StageLoopView as StageLoopViewData,
+  type StageSubagentSummary,
 } from "../../contracts/index.js";
 import { dateTimeFormatter, toLocalDateKey } from "./meta.js";
 import { StageNodeDrawer } from "./StageNodeDrawer.js";
@@ -111,6 +112,22 @@ function summaryPillClass(item: StageLoopItem): string {
     return "bg-success/[0.08] text-foreground border border-success/20";
   }
   return "bg-secondary/60 text-muted-foreground border border-transparent";
+}
+
+function StageSubagentCountCapsule({
+  subagents,
+}: {
+  subagents?: readonly StageSubagentSummary[] | undefined;
+}) {
+  if (!subagents || subagents.length === 0) return null;
+  return (
+    <span
+      data-testid="stage-subagent-count-badge"
+      className="wf-subagent-capsule ml-1.5 align-middle tabular-nums"
+    >
+      协同 {subagents.length}
+    </span>
+  );
 }
 
 function matchesSearchTokens(item: StageLoopItem, rawQuery: string): boolean {
@@ -504,6 +521,7 @@ export function StageLoopView({
                                   </span>
                                 ) : null}
                                 <span className="font-medium text-foreground">{item.title}</span>
+                                <StageSubagentCountCapsule subagents={item.subagents} />
                               </button>
 
                               {stages.map((st, idx) => {

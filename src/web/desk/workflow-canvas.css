@@ -307,14 +307,122 @@
 .wf-subagent-capsule {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 0.08rem 0.38rem;
   border-radius: 9999px;
   font-size: 0.64rem;
   font-weight: 500;
+  line-height: 1.3;
   font-variant-numeric: tabular-nums;
   border: 0.5px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--foreground);
+}
+
+/* Folded Sub-agent Receipts List inside StageNodeDrawer */
+
+.wf-subagent-details {
+  overflow: hidden;
+  border-radius: 0.75rem;
+  border: 0.5px solid var(--border);
+  background: var(--surface-1);
+}
+
+.wf-subagent-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--foreground);
+  user-select: none;
+  transition: background-color 150ms var(--ease-apple);
+}
+
+.wf-subagent-summary::-webkit-details-marker {
+  display: none;
+}
+
+.wf-subagent-summary:hover {
+  background: var(--surface-hover);
+}
+
+.wf-subagent-chevron {
+  transition: transform 160ms var(--ease-apple);
+}
+
+.wf-subagent-details[open] .wf-subagent-chevron {
+  transform: rotate(90deg);
+}
+
+.wf-subagent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.55rem 0.65rem 0.65rem;
+  border-top: 0.5px solid var(--border);
+  background: var(--surface-0);
+}
+
+.wf-subagent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.55rem;
+  border: 0.5px solid var(--border);
+  background: var(--surface-1);
+}
+
+.wf-subagent-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 0.06rem 0.36rem;
+  border-radius: 9999px;
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1.3;
+  border: 0.5px solid var(--border-strong);
+  background: var(--surface-0);
+  color: var(--muted-foreground);
+}
+
+.wf-subagent-mode-badge[data-mode="subworker"] {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 32%, transparent);
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface-0));
+}
+
+.wf-subagent-blocker {
+  border-radius: 0.45rem;
+  border: 0.5px solid color-mix(in srgb, var(--destructive) 32%, transparent);
+  background: color-mix(in srgb, var(--destructive) 7%, var(--surface-0));
+  color: var(--destructive);
+  padding: 0.32rem 0.48rem;
+  font-size: 0.6875rem;
+  line-height: 1.45;
+}
+
+.wf-receipt-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0.08rem 0.36rem;
+  border-radius: 0.35rem;
+  border: 0.5px solid var(--border);
+  background: var(--surface-0);
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
 }
 
 .wf-status-dot {
@@ -483,7 +591,9 @@
   .wf-run-tab,
   .wf-node-card,
   .wf-file-row,
-  .wf-promote-btn {
+  .wf-promote-btn,
+  .wf-subagent-summary,
+  .wf-subagent-chevron {
     transition-duration: 0.01ms;
   }
 

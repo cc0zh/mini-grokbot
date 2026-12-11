@@ -123,7 +123,8 @@ function WorkflowNodeCard({
         {item.node.kind === "task" && item.subagentCount > 0 ? (
           <span
             className="wf-subagent-capsule tabular-nums"
-            data-testid={`workflow-subagent-badge-${item.nodeId}`}
+            data-testid="workflow-subagent-count-badge"
+            data-node-id={item.nodeId}
           >
             协同 {item.subagentCount}
           </span>
