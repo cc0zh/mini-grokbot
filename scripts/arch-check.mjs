@@ -7,6 +7,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(ROOT, "src");
 const VERIFY_CASES_DIR = path.join(ROOT, "scripts", "verify", "cases");
 const VERIFY_PBT_DIR = path.join(ROOT, "scripts", "verify", "pbt");
+const VERIFY_FORMAL_DIR = path.join(ROOT, "scripts", "verify", "formal");
 const PBT_HARNESS_REL = "scripts/verify/pbt-harness.mjs";
 const BANNED_PBT_MOCK_IDENTIFIER_RE =
   /^(?:fauxProvider|fauxAssistantMessage|DESK_MOCK_.*|mock|faux|(?:mock|faux)[A-Z_].*|.*(?:Mock|Faux)(?:[A-Z0-9_].*)?)$/;
@@ -983,6 +984,91 @@ function analyze() {
       }
       if (!hasRunPropertyCall) {
         violations.push(`[PBT_LANE] ${rel} must contain at least one runProperty(...) call`);
+      }
+    }
+  }
+
+  if (existsSync(VERIFY_FORMAL_DIR)) {
+    const formalFiles = readdirSync(VERIFY_FORMAL_DIR)
+      .filter((name) => name.endsWith(".ts") && !name.endsWith(".d.ts"))
+      .sort();
+    for (const fileName of formalFiles) {
+      const abs = path.join(VERIFY_FORMAL_DIR, fileName);
+      const rel = toPosix(abs);
+      if (/mock|faux/i.test(fileName)) {
+        violations.push(`[FORMAL_LANE] ${rel}: mock/faux filenames are forbidden in formal suites`);
+      }
+      const text = readFileSync(abs, "utf8");
+      const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const specifiers = new Set();
+      let importsDist = false;
+      const visit = (node) => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          specifiers.add(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length > 0 &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          specifiers.add(node.arguments[0].text);
+        }
+        if (ts.isIdentifier(node) && BANNED_PBT_MOCK_IDENTIFIER_RE.test(node.text)) {
+          violations.push(
+            `[FORMAL_LANE] ${rel}: forbidden mock/faux identifier \`${node.text}\` in formal suite`,
+          );
+        } else if (ts.isStringLiteralLike(node) && node.text.trim().toLowerCase() === "mock") {
+          violations.push(
+            `[FORMAL_LANE] ${rel}: forbidden "mock" mode string literal in formal suite`,
+          );
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+
+      for (const spec of specifiers) {
+        if (spec.startsWith("node:")) continue;
+        if (spec === "playwright-core" || spec.includes("playwright-core")) {
+          violations.push(
+            `[FORMAL_LANE] ${rel} -> ${spec} forbidden (playwright-core is not allowed in formal suites)`,
+          );
+          continue;
+        }
+        if (!spec.startsWith(".")) {
+          violations.push(
+            `[FORMAL_LANE] ${rel} -> ${spec} forbidden (formal suites may only import dist/*, node:*, or scripts/verify/formal/*)`,
+          );
+          continue;
+        }
+        const resolved = toPosix(path.resolve(path.dirname(abs), spec));
+        if (resolved.endsWith("/openai-fixture.mjs") || resolved === "openai-fixture.mjs") {
+          violations.push(
+            `[FORMAL_LANE] ${rel} -> ${resolved} forbidden (openai-fixture.mjs is not allowed in formal suites)`,
+          );
+          continue;
+        }
+        if (resolved.startsWith("src/")) {
+          violations.push(
+            `[FORMAL_LANE] ${rel} -> ${resolved} forbidden (formal suites must import compiled dist/*, never src/*)`,
+          );
+          continue;
+        }
+        if (resolved.startsWith("dist/")) {
+          importsDist = true;
+          continue;
+        }
+        if (!resolved.startsWith("scripts/verify/formal/")) {
+          violations.push(
+            `[FORMAL_LANE] ${rel} -> ${resolved} forbidden (formal suites may only import dist/*, node:*, or scripts/verify/formal/*)`,
+          );
+        }
+      }
+      if (!importsDist) {
+        violations.push(`[FORMAL_LANE] ${rel} must import compiled production logic from dist/*`);
       }
     }
   }
