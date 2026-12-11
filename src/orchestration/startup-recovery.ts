@@ -36,8 +36,9 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
     const orphans = ctx.store.listOrphanRunningWorkers();
     if (orphans.length === 0) return;
     for (const orphan of orphans) {
-      ctx.store.mailbox.bumpThreadEpoch(orphan.worker.id);
-      ctx.store.failAllRunningRuns(orphan.worker.id, "interrupted");
+      ctx.store.resetWorkerExecutionInTx(orphan.worker.id, {
+        failRunningReason: "interrupted",
+      });
       const summary = `服务重启导致「${orphan.topicTitle}」后台任务中断，已安全收口，请确认是否重派。`;
       const receipt = workerReceiptSchema.parse({
         status: "interrupted",

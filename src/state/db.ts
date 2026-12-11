@@ -13,6 +13,7 @@ import {
   scheduleKindSchema,
   scheduleStatusSchema,
   sessionKindSchema,
+  workerAskRelayStatusSchema,
   workerStateSchema,
 } from "../contracts/index.js";
 import { sqlEnumList } from "./sql-primitives.js";
@@ -33,6 +34,7 @@ const memoryKinds = sqlEnumList(memoryKindSchema.options);
 const memorySources = sqlEnumList(memorySourceSchema.options);
 const memoryStatuses = sqlEnumList(memoryStatusSchema.options);
 const mailboxKinds = sqlEnumList(mailboxSignalKindSchema.options);
+const askRelayStatuses = sqlEnumList(workerAskRelayStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
 
 const schema = `
@@ -138,6 +140,25 @@ const schema = `
 
   CREATE INDEX IF NOT EXISTS session_mailbox_by_target_wake
     ON session_mailbox(target_thread_id, signal_kind, wake, priority DESC, id ASC);
+
+  CREATE TABLE IF NOT EXISTS worker_ask_relays (
+    ask_id TEXT PRIMARY KEY NOT NULL,
+    target_thread_id TEXT NOT NULL REFERENCES threads(id),
+    worker_session_id TEXT NOT NULL REFERENCES threads(id),
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    worker_epoch INTEGER NOT NULL DEFAULT 0 CHECK (worker_epoch >= 0),
+    status TEXT NOT NULL CHECK (status IN (${askRelayStatuses})),
+    question TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(options_json) = 'array'),
+    receipt_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(receipt_ids_json) = 'array'),
+    answer TEXT NOT NULL DEFAULT '',
+    attention_item_id TEXT REFERENCES attention_items(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS worker_ask_relays_by_worker_status
+    ON worker_ask_relays(worker_session_id, status, created_at ASC);
 
   CREATE TABLE IF NOT EXISTS attention_items (
     id TEXT PRIMARY KEY NOT NULL,

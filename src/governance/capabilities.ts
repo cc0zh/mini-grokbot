@@ -1,4 +1,12 @@
-import type { CapabilityPackId, WorkerToolId } from "../contracts/index.js";
+import {
+  CAPABILITY_PACK_CATALOG,
+  CAPABILITY_PACK_IDS,
+  type CapabilityPackId,
+  TOOL_CATALOG,
+  type ToolCatalogEntry,
+  WORKER_BUILTIN_TOOL_IDS,
+  type WorkerToolId,
+} from "../contracts/index.js";
 
 export interface CapabilityPackDefinition {
   readonly id: CapabilityPackId;
@@ -7,58 +15,39 @@ export interface CapabilityPackDefinition {
   readonly topicScoped: true;
 }
 
+const catalogEntries = Object.values(TOOL_CATALOG) as readonly ToolCatalogEntry[];
+
 export const CAPABILITY_PACKS: Readonly<Record<CapabilityPackId, CapabilityPackDefinition>> =
-  Object.freeze({
-    topic_memory: Object.freeze({
-      id: "topic_memory",
-      description:
-        "Search summaries, read full topic/global experiences, and record active topic experiences.",
-      tools: Object.freeze(["memory_search", "memory_read", "memory_upsert"] as const),
-      topicScoped: true,
-    }),
-    web_search_fetch: Object.freeze({
-      id: "web_search_fetch",
-      description: "Search the web and fetch page contents within the topic's execution sandbox.",
-      tools: Object.freeze(["web_search", "web_fetch"] as const),
-      topicScoped: true,
-    }),
-    project_fs: Object.freeze({
-      id: "project_fs",
-      description:
-        "List, find, search, read, edit, and write files inside the bound project folder (excluding .desk metadata).",
-      tools: Object.freeze([
-        "list_project_files",
-        "read_project_file",
-        "write_project_file",
-        "edit_project_file",
-        "grep_project_files",
-        "find_project_files",
-      ] as const),
-      topicScoped: true,
-    }),
-    project_exec: Object.freeze({
-      id: "project_exec",
-      description: "Run data processing scripts inside the bound project folder.",
-      tools: Object.freeze(["run_project_script"] as const),
-      topicScoped: true,
-    }),
-  });
+  Object.freeze(
+    Object.fromEntries(
+      CAPABILITY_PACK_IDS.map((packId) => {
+        const meta = CAPABILITY_PACK_CATALOG[packId];
+        const tools = Object.freeze(
+          catalogEntries
+            .filter((entry) => entry.capabilityPack === packId)
+            .map((entry) => entry.id as WorkerToolId),
+        );
+        return [
+          packId,
+          Object.freeze({
+            id: meta.id,
+            description: meta.description,
+            tools,
+            topicScoped: true as const,
+          }),
+        ];
+      }),
+    ) as Record<CapabilityPackId, CapabilityPackDefinition>,
+  );
 
 export const TOOL_CAPABILITY_PACK: Readonly<Partial<Record<WorkerToolId, CapabilityPackId>>> =
-  Object.freeze({
-    memory_search: "topic_memory",
-    memory_read: "topic_memory",
-    memory_upsert: "topic_memory",
-    web_search: "web_search_fetch",
-    web_fetch: "web_search_fetch",
-    list_project_files: "project_fs",
-    read_project_file: "project_fs",
-    write_project_file: "project_fs",
-    edit_project_file: "project_fs",
-    grep_project_files: "project_fs",
-    find_project_files: "project_fs",
-    run_project_script: "project_exec",
-  });
+  Object.freeze(
+    Object.fromEntries(
+      catalogEntries
+        .filter((entry) => entry.capabilityPack !== undefined)
+        .map((entry) => [entry.id, entry.capabilityPack]),
+    ) as Partial<Record<WorkerToolId, CapabilityPackId>>,
+  );
 
 export type TopicAccessDecision =
   | { allowed: true }
@@ -98,8 +87,8 @@ export function createTopicCapabilityRegistry(
           if (!tools.includes(tool)) tools.push(tool);
         }
       }
-      for (const controlTool of ["inspect_receipt", "update_task_progress", "ask"] as const) {
-        if (!tools.includes(controlTool)) tools.push(controlTool);
+      for (const builtInTool of WORKER_BUILTIN_TOOL_IDS) {
+        if (!tools.includes(builtInTool)) tools.push(builtInTool);
       }
       return tools;
     },

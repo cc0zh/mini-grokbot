@@ -1,4 +1,21 @@
 import { z } from "zod";
+import {
+  CAPABILITY_PACK_IDS,
+  type CapabilityPackId,
+  capabilityPackIdSchema,
+  SECRETARY_CONTROL_TOOL_IDS,
+  SECRETARY_CONTROL_TOOL_SET,
+  SECRETARY_TOOL_IDS,
+  SECRETARY_TOOL_SET,
+  type SecretaryControlToolId,
+  type SecretaryToolId,
+  secretaryControlToolIdSchema,
+  secretaryToolIdSchema,
+  type ToolId,
+  WORKER_TOOL_IDS,
+  type WorkerToolId,
+  workerToolIdSchema,
+} from "./tool-catalog.js";
 import { taskLifecycleModeSchema, taskMetaSchema } from "./workspace-schemas.js";
 
 declare const EPOCH_FENCE_BRAND: unique symbol;
@@ -44,9 +61,16 @@ export const mailboxSignalKindSchema = z.enum([
   "steered_receipt",
   "parent_notice",
   "worker_dispatch",
-  "worker_ask_relay",
 ]);
 export type MailboxSignalKind = z.infer<typeof mailboxSignalKindSchema>;
+
+export const workerAskRelayStatusSchema = z.enum([
+  "pending_secretary",
+  "escalated_human",
+  "answered",
+  "canceled",
+]);
+export type WorkerAskRelayStatus = z.infer<typeof workerAskRelayStatusSchema>;
 
 export const contractId = z.string().min(1);
 export const contractTimestamp = z.iso.datetime();
@@ -132,61 +156,18 @@ export const attentionItemStatusSchema = z.enum(["open", "resolved", "dismissed"
 export const scheduleKindSchema = z.enum(["once", "recurring"]);
 export const scheduleStatusSchema = z.enum(["active", "paused", "completed"]);
 
-export const capabilityPackIdSchema = z.enum([
-  "topic_memory",
-  "web_search_fetch",
-  "project_fs",
-  "project_exec",
-]);
-
-export const secretaryControlToolIdSchema = z.enum([
-  "create_topic",
-  "dispatch_worker",
-  "steer_worker",
-  "stop_worker",
-  "get_worker_receipt",
-  "session_stats",
-  "session_activity",
-  "session_read",
-  "reply_worker_ask",
-  "manage_schedule",
-  "list_topics",
-]);
-
-export const secretaryToolIdSchema = z.enum([
-  "create_topic",
-  "dispatch_worker",
-  "steer_worker",
-  "stop_worker",
-  "get_worker_receipt",
-  "session_stats",
-  "session_activity",
-  "session_read",
-  "inspect_receipt",
-  "reply_worker_ask",
-  "manage_schedule",
-  "list_topics",
-  "memory_search",
-  "memory_upsert",
-]);
-
-export const workerToolIdSchema = z.enum([
-  "memory_search",
-  "memory_read",
-  "memory_upsert",
-  "web_search",
-  "web_fetch",
-  "list_project_files",
-  "read_project_file",
-  "write_project_file",
-  "edit_project_file",
-  "grep_project_files",
-  "find_project_files",
-  "run_project_script",
-  "inspect_receipt",
-  "update_task_progress",
-  "ask",
-]);
+export {
+  CAPABILITY_PACK_IDS,
+  capabilityPackIdSchema,
+  SECRETARY_CONTROL_TOOL_IDS,
+  SECRETARY_CONTROL_TOOL_SET,
+  SECRETARY_TOOL_IDS,
+  SECRETARY_TOOL_SET,
+  secretaryControlToolIdSchema,
+  secretaryToolIdSchema,
+  WORKER_TOOL_IDS,
+  workerToolIdSchema,
+};
 
 export const workerReceiptStatusSchema = z.enum([
   "done",
@@ -195,13 +176,6 @@ export const workerReceiptStatusSchema = z.enum([
   "error",
   "interrupted",
 ]);
-
-export const SECRETARY_CONTROL_TOOL_IDS = secretaryControlToolIdSchema.options;
-export const SECRETARY_CONTROL_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_CONTROL_TOOL_IDS);
-export const SECRETARY_TOOL_IDS = secretaryToolIdSchema.options;
-export const SECRETARY_TOOL_SET: ReadonlySet<string> = new Set(SECRETARY_TOOL_IDS);
-export const WORKER_TOOL_IDS = workerToolIdSchema.options;
-export const CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
 
 const receiptPlainText = nonblankText.refine(
   (text) =>
@@ -484,11 +458,7 @@ export type AttentionItemType = z.infer<typeof attentionItemTypeSchema>;
 export type AttentionItemStatus = z.infer<typeof attentionItemStatusSchema>;
 export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
 export type ScheduleStatus = z.infer<typeof scheduleStatusSchema>;
-export type CapabilityPackId = z.infer<typeof capabilityPackIdSchema>;
-export type SecretaryControlToolId = z.infer<typeof secretaryControlToolIdSchema>;
-export type SecretaryToolId = z.infer<typeof secretaryToolIdSchema>;
-export type WorkerToolId = z.infer<typeof workerToolIdSchema>;
-export type ToolId = SecretaryToolId | WorkerToolId;
+export type { CapabilityPackId, SecretaryControlToolId, SecretaryToolId, ToolId, WorkerToolId };
 export type WorkerReceiptStatus = z.infer<typeof workerReceiptStatusSchema>;
 export type WorkerReceipt = z.infer<typeof workerReceiptSchema>;
 export type Topic = z.infer<typeof topicSchema>;

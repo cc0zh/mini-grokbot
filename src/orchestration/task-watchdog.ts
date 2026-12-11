@@ -101,9 +101,9 @@ export class TaskWatchdog {
         });
         let attentionItemId: string | null = null;
         this.ctx.store.transaction(() => {
-          this.ctx.store.mailbox.bumpThreadEpoch(candidate.taskId);
-          const activeRunId = this.ctx.store.getActiveRunId(candidate.taskId);
-          if (activeRunId) this.ctx.store.failRun(candidate.taskId, activeRunId, "timeout");
+          this.ctx.store.resetWorkerExecutionInTx(candidate.taskId, {
+            failRunningReason: "timeout",
+          });
           const recorded = recordWorkerReceipt(this.ctx.store, candidate.taskId, receipt, {
             emitAttention: true,
             extraPayload: { blocker: "heartbeat_stalled" },

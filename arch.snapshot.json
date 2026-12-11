@@ -35,7 +35,8 @@
     "session_mailbox",
     "threads",
     "tool_receipts",
-    "topics"
+    "topics",
+    "worker_ask_relays"
   ],
   "tools": [
     "ask (control)",
@@ -148,8 +149,7 @@
       "human_turn",
       "steered_receipt",
       "parent_notice",
-      "worker_dispatch",
-      "worker_ask_relay"
+      "worker_dispatch"
     ],
     "memoryKindSchema": [
       "rule",
@@ -272,6 +272,12 @@
       "in_progress",
       "done"
     ],
+    "workerAskRelayStatusSchema": [
+      "pending_secretary",
+      "escalated_human",
+      "answered",
+      "canceled"
+    ],
     "workerReceiptStatusSchema": [
       "done",
       "waiting_user",
@@ -288,6 +294,7 @@
       "stalled"
     ],
     "workerToolIdSchema": [
+      "inspect_receipt",
       "memory_search",
       "memory_read",
       "memory_upsert",
@@ -300,7 +307,6 @@
       "grep_project_files",
       "find_project_files",
       "run_project_script",
-      "inspect_receipt",
       "update_task_progress",
       "ask"
     ]

@@ -11,10 +11,13 @@ import {
   SchedulePolicy,
 } from "../../../dist/governance/execution-policies.js";
 import { TurnKernel } from "../../../dist/governance/turn-kernel.js";
-import { isTurnLive } from "../../../dist/orchestration/desk-actions.js";
+import { isTurnLive, stopWorkerOp } from "../../../dist/orchestration/desk-actions.js";
 import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { LiveHandleRegistry } from "../../../dist/orchestration/live-handles.js";
 import { resolveRoleSpec } from "../../../dist/orchestration/role-specs.js";
+import { deliverSignal } from "../../../dist/orchestration/session-mailbox.js";
+import { reconcileOrphansOnStartupOp } from "../../../dist/orchestration/startup-recovery.js";
+import { TaskWatchdog } from "../../../dist/orchestration/task-watchdog.js";
 import { openDatabase } from "../../../dist/state/db.js";
 import { DeskStore } from "../../../dist/state/desk-store.js";
 import {
@@ -613,9 +616,137 @@ function verifyMidTurnCompleteMediationFencing() {
   }
 }
 
+function verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths() {
+  const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-reset-"));
+  try {
+    const db = openDatabase(join(dir, "reset.sqlite"));
+    const store = new DeskStore(db);
+    store.ensureSecretarySession();
+    const topic = store.createTopic({ title: "Reset Topic", autoDispatch: true });
+    const liveHandles = new LiveHandleRegistry();
+    const events = new DeskEventBus();
+    const ctx = {
+      store,
+      driver: {
+        getPaidLlmCallCount: () => 0,
+        formatDeskUpdates: () => "",
+        formatDeskDispatch: () => "",
+        executeTurn: async () => {
+          throw new Error("unused");
+        },
+      },
+      events,
+      env: {},
+      globalMemoryDir: null,
+      defaultWorkspacesDir: dir,
+      liveHandles,
+      createTopic: (input) => ({ ...store.createTopic(input), workers: [] }),
+      isClosed: () => false,
+      readWatchdogLimits: () => ({
+        idleWindowMs: { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 },
+        runTimeoutMs: 240_000,
+        chainTimeoutMs: 360_000,
+        stallThresholdMs: 5_000,
+      }),
+      touchTopicFocusLease: (_tid, nowMs = Date.now()) => nowMs + 60_000,
+      emitUpdate: () => {},
+      emitStreamEvent: () => {},
+      enqueueParentNotice: () => {},
+      drainMailbox: () => {},
+      runGuarded: (_label, fn) => {
+        fn().catch(() => {});
+      },
+      spawnDelegatedTurn: async () => {},
+    };
+    const watchdog = new TaskWatchdog(ctx, { stallThresholdMs: 5_000 });
+
+    runProperty(
+      "all-five-worker-interruption-paths-fence-epoch-and-cancel-pending-ask-relays",
+      15,
+      (_rng, idx) => ({
+        pathKind: ["stop", "human_preempt", "rewind_reset", "startup_orphan", "watchdog_stall"][
+          idx % 5
+        ],
+        idx,
+      }),
+      (s) => {
+        const worker = store.createWorkerSession({
+          topicId: topic.id,
+          name: `W-${s.idx}`,
+          workerState: "running",
+        });
+        ensureTaskMeta(db, { taskId: worker.id, stage: null, originText: "work" });
+        const epoch0 = store.mailbox.bumpThreadEpoch(worker.id);
+        store.startRun({
+          threadId: worker.id,
+          submissionId: `sub-init-${s.idx}`,
+          userText: "initial delegated task",
+          ownerKind: "secretary",
+        });
+        const askId = `ask_${s.idx}`;
+        store.mailbox.upsertWorkerAskRelay({
+          targetThreadId: "secretary",
+          askId,
+          workerSessionId: worker.id,
+          topicId: topic.id,
+          question: `Need help #${s.idx}?`,
+          options: ["A", "B"],
+          receiptIds: [],
+          workerEpoch: epoch0,
+          status: "pending_secretary",
+        });
+        assert.equal(store.mailbox.listWorkerAskRelays(worker.id, true).length, 1);
+
+        if (s.pathKind === "stop") {
+          const res = stopWorkerOp(ctx, worker.id);
+          assert.equal(res.status, 200);
+        } else if (s.pathKind === "human_preempt") {
+          const res = deliverSignal(ctx, worker.id, "human takeover", "human", {
+            submissionId: `hum-${s.idx}`,
+          });
+          assert.equal(res.ok, true);
+          store.failAllRunningRuns(worker.id, "interrupted");
+          store.updateWorkerState(worker.id, "paused");
+        } else if (s.pathKind === "rewind_reset") {
+          store.transaction(() => {
+            store.resetWorkerExecutionInTx(worker.id, {
+              failRunningReason: "interrupted",
+              resetAutoRetry: true,
+              nextWorkerState: "idle",
+            });
+          });
+        } else if (s.pathKind === "startup_orphan") {
+          reconcileOrphansOnStartupOp(ctx);
+        } else {
+          watchdog.tick(Date.now() + 60_000);
+        }
+
+        assert(
+          store.mailbox.getThreadEpoch(worker.id) > epoch0,
+          `epoch must advance on ${s.pathKind}`,
+        );
+        assert.equal(
+          store.mailbox.listWorkerAskRelays(worker.id, true).length,
+          0,
+          `pending ask relay must be canceled on ${s.pathKind}`,
+        );
+        const allRelays = store.mailbox.listWorkerAskRelays(worker.id, false);
+        assert.equal(allRelays[0]?.status, "canceled");
+      },
+    );
+
+    db.close();
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {}
+  }
+}
+
 export default async function verifyKernelLifecycleInvariants() {
   verifyTurnKernelPureReducers();
   verifyFailureLivenessAttentionAndSchedulePolicies();
   verifySqliteWalFencingAndMailboxStore();
   verifyMidTurnCompleteMediationFencing();
+  verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths();
 }

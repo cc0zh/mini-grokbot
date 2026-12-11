@@ -21,7 +21,6 @@ import {
   parsePositiveIntEnv,
 } from "./desk-types.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
-import { flushTurnToolReceipts, resolveTurnParentNotice } from "./receipt-and-ask-ops.js";
 import {
   type EngineTurnDescriptor,
   type PreparedRoleTurn,
@@ -237,7 +236,10 @@ function commitFencedTurnFailure(params: {
       nowStr,
     );
 
-    flushTurnToolReceipts(prepared, params.toolExecutions);
+    prepared?.onBeforeSettleInTx({
+      outcome: "failed",
+      toolExecutions: params.toolExecutions,
+    });
     ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason);
     let createdAttentionId: string | null = null;
     if (reduced.receipt && reduced.nextWorkerState) {
@@ -282,7 +284,10 @@ function commitFencedTurnCompletion(params: {
   const nowStr = new Date().toISOString();
   const turnFence = resolveTurnFence(turn);
   const fenced = ctx.store.fencedTransaction(turnFence, () => {
-    flushTurnToolReceipts(prepared, params.toolExecutions);
+    prepared.onBeforeSettleInTx({
+      outcome: "completed",
+      toolExecutions: params.toolExecutions,
+    });
     const artifacts = prepared.commitArtifactsInTx(translated);
     const reduction = TurnKernel.reduceTurnCompletion(
       {
@@ -340,13 +345,10 @@ function commitFencedTurnCompletion(params: {
     }
 
     const settledEpoch = ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
-    const finalParentNotice = resolveTurnParentNotice({
-      ctx,
-      threadId: turn.threadId,
+    const finalParentNotice = prepared.resolveParentNoticeInTx({
       settledEpoch,
-      prepared,
       translated,
-      fallback: reduction.parentNotice,
+      defaultNotice: reduction.parentNotice,
       nowIso: nowStr,
     });
     persistCoalescedParentNoticeInTx(ctx, finalParentNotice);

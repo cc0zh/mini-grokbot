@@ -1,26 +1,25 @@
 import {
-  type CapabilityPackId,
+  CAPABILITY_PACK_CATALOG,
   type CollectedSessionContextData,
   type ContextPeerSession,
   type ContextSegment,
   type ContextSegmentDetail,
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
-  escapePromptData,
   estimateTextTokens,
+  getToolCatalogEntry,
   type MemoryItem,
   type RawDispatcherContextData,
   type RawSessionContextData,
   type RawWorkerContextData,
-  SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   type ToolId,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
-import { SECRETARY_SYSTEM_PROMPT, trimThreadHistory } from "./desk-context.js";
+import { CompactionPolicy } from "../governance/content-policies.js";
+import { assemblePromptEnvelope, SECRETARY_SYSTEM_PROMPT } from "./desk-context.js";
 import {
   buildSituationXml,
-  formatHardRulesXml,
   formatHistoryMessageLine,
   formatMemoryIndexXml,
   formatRecentCheckpointsXml,
@@ -29,18 +28,6 @@ import {
 } from "./desk-prompt-parts.js";
 import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
 import { getToolSchemaMeta } from "./tools.js";
-
-const OUTPUT_RESERVE_TOKENS = 4_096;
-const PROMPT_SAFETY_MARGIN_TOKENS = 128;
-
-const PACK_LABELS: Record<CapabilityPackId, string> = {
-  topic_memory: "记忆能力包",
-  web_search_fetch: "联网检索",
-  project_fs: "项目文件",
-  project_exec: "脚本执行",
-};
-
-const WORKER_CONTROL_TOOL_IDS = new Set<ToolId>(["update_task_progress", "ask"]);
 
 function resolveContextWindow(env: NodeJS.ProcessEnv): number {
   const raw = env.OPENAI_CONTEXT_WINDOW?.trim();
@@ -98,9 +85,10 @@ function buildToolBreakdown(
     };
     toolPayloads.push(payload);
     const tokens = estimateTextTokens(JSON.stringify(payload));
+    const catalogMeta = getToolCatalogEntry(id);
     const isControl = isWorker
-      ? WORKER_CONTROL_TOOL_IDS.has(id)
-      : SECRETARY_CONTROL_TOOL_SET.has(id);
+      ? catalogMeta?.capabilityPack === undefined
+      : catalogMeta?.controlPlaneGroup === "control";
 
     if (isControl) {
       controlTokens += tokens;
@@ -115,7 +103,7 @@ function buildToolBreakdown(
       capabilityDetails.push({
         id,
         label: `${meta.label} (${meta.name})`,
-        meta: packId ? PACK_LABELS[packId] : "记忆能力包",
+        meta: packId ? CAPABILITY_PACK_CATALOG[packId].label : (catalogMeta?.label ?? "共享能力"),
         tokens,
       });
     }
@@ -130,24 +118,6 @@ function buildToolBreakdown(
   };
 }
 
-function computeBudgetTokens(
-  contextWindow: number,
-  systemPrompt: string,
-  toolPayloads: Array<{ name: string; description: string; parameters: unknown }>,
-  baseEnvelope: string,
-): number {
-  const baseOverhead = estimateTextTokens(
-    JSON.stringify([
-      { role: "system", content: systemPrompt, tools: toolPayloads },
-      { role: "user", content: baseEnvelope },
-    ]),
-  );
-  return Math.max(
-    0,
-    contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - PROMPT_SAFETY_MARGIN_TOKENS,
-  );
-}
-
 function computeDispatcherMetrics(
   data: RawDispatcherContextData,
   contextWindow: number,
@@ -155,30 +125,21 @@ function computeDispatcherMetrics(
 ) {
   const systemPrompt = SECRETARY_SYSTEM_PROMPT;
   const toolBreakdown = buildToolBreakdown(SECRETARY_TOOL_IDS, false, registry);
-  const hardRulesXml = formatHardRulesXml(data.hardRules, { includeDetail: false });
-  const handoffXml = data.handoffSummary?.trim()
-    ? `<handoff-summary>\n${escapePromptData(data.handoffSummary.trim())}\n</handoff-summary>`
-    : "";
   const situationRendered = buildSituationXml(data.situation);
   const situationXml = situationRendered.xml;
-
-  const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
-  const baseEnvelope = [
-    stablePrefix,
-    '<history>\n<omitted count="999" />\n</history>',
-    situationXml,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const budgetTokens = computeBudgetTokens(
-    contextWindow,
-    systemPrompt,
-    toolBreakdown.toolPayloads,
-    baseEnvelope,
-  );
   const roleLabels = { user: "user", assistant: "secretary" };
-  const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
+  const envelope = assemblePromptEnvelope({
+    systemPrompt,
+    tools: toolBreakdown.toolPayloads,
+    hardRules: data.hardRules,
+    includeRuleDetails: false,
+    ...(data.handoffSummary ? { handoffSummary: data.handoffSummary } : {}),
+    history: data.history,
+    roleLabels,
+    tailBlocks: [situationXml],
+    contextWindow,
+  });
+  const { hardRulesXml, handoffXml, trimmed } = envelope;
 
   let userMsgTokens = 0;
   let userMsgCount = 0;
@@ -342,26 +303,20 @@ function computeWorkerMetrics(
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
 
-  const hardRulesXml = formatHardRulesXml(data.hardRules, { includeDetail: true });
   const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex);
   const checkpointsXml = formatRecentCheckpointsXml(data.recentCheckpoints);
-  const dynamicContextBlock = [memoryIndexXml, checkpointsXml].filter(Boolean).join("\n");
-  const baseEnvelope = [
-    hardRulesXml,
-    '<history>\n<omitted count="999" />\n</history>',
-    dynamicContextBlock,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const budgetTokens = computeBudgetTokens(
-    contextWindow,
-    systemPrompt,
-    toolBreakdown.toolPayloads,
-    baseEnvelope,
-  );
   const roleLabels = { user: "user", assistant: "worker" };
-  const trimmed = trimThreadHistory({ messages: data.history, roleLabels, budgetTokens });
+  const envelope = assemblePromptEnvelope({
+    systemPrompt,
+    tools: toolBreakdown.toolPayloads,
+    hardRules: data.hardRules,
+    includeRuleDetails: true,
+    history: data.history,
+    roleLabels,
+    tailBlocks: [memoryIndexXml, checkpointsXml],
+    contextWindow,
+  });
+  const { hardRulesXml, trimmed } = envelope;
 
   let userMsgTokens = 0;
   let userMsgCount = 0;
@@ -548,7 +503,7 @@ export function buildContextWindowTelemetry(input: {
     modelId,
     roleLabel: metrics.roleLabel,
     contextWindow,
-    outputReserveTokens: OUTPUT_RESERVE_TOKENS,
+    outputReserveTokens: CompactionPolicy.OUTPUT_RESERVE_TOKENS,
     usedTokens: metrics.usedTokens,
     remainingTokens: Math.max(0, contextWindow - metrics.usedTokens),
     cachedPrefixTokens: metrics.cachedPrefixTokens,

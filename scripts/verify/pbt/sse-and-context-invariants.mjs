@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_IDS } from "../../../dist/contracts/index.js";
+import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { CompactionPolicy } from "../../../dist/governance/content-policies.js";
 import { DeskEventBus, EventCursorResetError } from "../../../dist/orchestration/desk-events.js";
+import { buildContextWindowTelemetry } from "../../../dist/runtime/context-telemetry.js";
 import {
+  assemblePromptEnvelope,
   buildSecretaryUserPrompt,
   buildWorkerUserPrompt,
   extractBrief,
@@ -11,6 +15,8 @@ import {
   SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "../../../dist/runtime/desk-context.js";
+import { buildSituationXml } from "../../../dist/runtime/desk-prompt-parts.js";
+import { getToolSchemaMeta } from "../../../dist/runtime/tools.js";
 import { parseDeskDispatch, parseDeskUpdates } from "../../../dist/web/desk/parsers.js";
 import { runProperty } from "../pbt-harness.mjs";
 
@@ -243,7 +249,78 @@ function verifyPrefixCacheAndProtocolFrameInvariants() {
   );
 }
 
+function verifyUnifiedPromptEnvelopeAndTelemetryParity() {
+  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+  runProperty(
+    "unified-prompt-envelope-matches-telemetry-chunk-eviction-under-tight-budgets",
+    16,
+    (rng, idx) => {
+      const msgCount = 10 + (idx % 14);
+      const history = Array.from({ length: msgCount }, (_, mIdx) => ({
+        id: `msg-${idx}-${mIdx}`,
+        author: mIdx % 2 === 0 ? "user" : "assistant",
+        ...(mIdx % 2 === 1 ? { runId: `run-${idx}-${mIdx}` } : {}),
+        text: `第${mIdx}轮上下文压力测试消息内容：${"数据验证与归档摘要".repeat(8 + Math.floor(rng() * 12))}`,
+        createdAt: new Date(1_760_000_000_000 + mIdx * 1000).toISOString(),
+      }));
+      return {
+        contextWindow: 5_200 + Math.floor(rng() * 6_000),
+        history,
+        handoffSummary: idx % 2 === 0 ? `前序滚动交接摘要 #${idx}` : null,
+      };
+    },
+    (s) => {
+      const situation = { openAttentionCount: 0, topics: [] };
+      const telemetry = buildContextWindowTelemetry({
+        collected: {
+          current: {
+            kind: "dispatcher",
+            threadId: "secretary",
+            name: "常驻秘书",
+            sessionKind: "secretary",
+            topicId: null,
+            topicTitle: null,
+            history: s.history,
+            handoffSummary: s.handoffSummary,
+            hardRules: { global: [], topic: [] },
+            situation,
+            hasActiveRun: false,
+            rollThresholdTokens: 32_000,
+          },
+          peers: [],
+        },
+        env: { OPENAI_CONTEXT_WINDOW: String(s.contextWindow) },
+        capabilityRegistry: registry,
+      });
+      assert.equal(telemetry.historyIncluded + telemetry.historyOmitted, s.history.length);
+      assert.equal(
+        telemetry.historyOmitted % 8 === 0 || telemetry.historyOmitted + 8 >= s.history.length,
+        true,
+      );
+
+      const directEnvelope = assemblePromptEnvelope({
+        systemPrompt: SECRETARY_SYSTEM_PROMPT,
+        tools: SECRETARY_TOOL_IDS.map(getToolSchemaMeta),
+        hardRules: { global: [], topic: [] },
+        includeRuleDetails: false,
+        ...(s.handoffSummary ? { handoffSummary: s.handoffSummary } : {}),
+        history: s.history,
+        roleLabels: { user: "user", assistant: "secretary" },
+        tailBlocks: [buildSituationXml(situation).xml],
+        contextWindow: s.contextWindow,
+      });
+      assert.equal(
+        directEnvelope.trimmed.historyIncluded + directEnvelope.trimmed.historyOmitted,
+        s.history.length,
+      );
+      assert.equal(telemetry.historyIncluded, directEnvelope.trimmed.historyIncluded);
+      assert.equal(telemetry.historyOmitted, directEnvelope.trimmed.historyOmitted);
+    },
+  );
+}
+
 export default async function verifySseAndContextInvariants() {
   await verifyEventStreamBusCursorInvariants();
   verifyPrefixCacheAndProtocolFrameInvariants();
+  verifyUnifiedPromptEnvelopeAndTelemetryParity();
 }

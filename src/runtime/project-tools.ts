@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { taskLifecycleModeSchema, taskTodoSchema } from "../contracts/index.js";
+import {
+  type ToolHandlerMap,
+  taskLifecycleModeSchema,
+  taskTodoSchema,
+} from "../contracts/index.js";
 
 const listProjectFilesArgs = z.strictObject({});
 
@@ -72,6 +76,7 @@ export const PROJECT_TOOL_PARSERS = {
 };
 
 export interface ProjectToolRuntimeContext {
+  toolHandlers?: ToolHandlerMap;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   listProjectFiles?(): unknown;
   readProjectFile?(path: string, options?: { offset?: number; limit?: number }): unknown;
@@ -228,9 +233,8 @@ export async function runProjectScriptTool(context: ProjectToolRuntimeContext, a
 export async function runUpdateTaskProgressTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("update_task_progress");
   const parsed = updateTaskProgressArgs.parse(args);
-  const result = context.updateTaskProgress
-    ? context.updateTaskProgress(parsed)
-    : { ok: false, code: "unavailable" };
+  const fn = context.toolHandlers?.update_task_progress ?? context.updateTaskProgress;
+  const result = fn ? await fn(parsed) : { ok: false, code: "unavailable" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,

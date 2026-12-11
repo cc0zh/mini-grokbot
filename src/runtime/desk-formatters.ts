@@ -1,4 +1,4 @@
-import { MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/index.js";
+import { getToolCatalogEntry, MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/index.js";
 
 export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {
   const withoutCode = text.replace(/```[\s\S]*?```/g, " ").replace(/```+/g, " ");
@@ -20,7 +20,7 @@ export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT
             .replace(/^>\s*/, "")
             .replace(/^[-*+]\s+/, "- ");
       return normalized
-        .replace(/[*`]/g, "")
+        .replace(/[*^`]/g, (m) => (m === "^" ? "^" : ""))
         .replace(/__(.*?)__/g, "$1")
         .replace(/<[a-zA-Z!/][^>]*>/g, "")
         .replace(/<[a-zA-Z!/][^>]*>/g, "")
@@ -36,35 +36,23 @@ export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
-const TOOL_DETAIL_FIELD: Readonly<Record<string, string>> = {
-  web_search: "query",
-  create_topic: "title",
-  dispatch_worker: "brief",
-  steer_worker: "instruction",
-  request_user_decision: "question",
-  read_project_file: "path",
-  write_project_file: "path",
-  edit_project_file: "path",
-  run_project_script: "command",
-  update_task_progress: "stage",
-  memory_search: "query",
-  memory_read: "id",
-  memory_upsert: "summary",
-};
-
 export function formatToolDetail(toolName: string, args: unknown): string | null {
   if (!args || typeof args !== "object") return null;
   const rec = args as Record<string, unknown>;
-  if (toolName === "web_fetch" && typeof rec.url === "string") {
+  const meta = getToolCatalogEntry(toolName);
+  const preferredKey = meta?.detailField;
+  if (meta?.detailFormat === "hostname" && preferredKey && typeof rec[preferredKey] === "string") {
+    const rawUrl = rec[preferredKey] as string;
     try {
-      return new URL(rec.url).hostname.slice(0, 42);
+      return new URL(rawUrl).hostname.slice(0, 42);
     } catch {
-      return rec.url.slice(0, 42) || null;
+      return rawUrl.slice(0, 42) || null;
     }
   }
-  const preferredKey = TOOL_DETAIL_FIELD[toolName];
   const raw =
-    (preferredKey && typeof rec[preferredKey] === "string" ? rec[preferredKey] : undefined) ??
+    (preferredKey && typeof rec[preferredKey] === "string"
+      ? (rec[preferredKey] as string)
+      : undefined) ??
     (typeof rec.path === "string" ? rec.path : undefined) ??
     (typeof rec.pattern === "string" ? rec.pattern : undefined);
   return typeof raw === "string" ? raw.trim().slice(0, 42) || null : null;

@@ -2,6 +2,7 @@ import { z } from "zod";
 import type {
   InspectReceiptInput,
   ReplyWorkerAskInput,
+  ToolHandlerMap,
   WorkerAskInput,
 } from "../contracts/index.js";
 
@@ -63,6 +64,7 @@ export const RECEIPT_TOOL_PARSERS = {
 };
 
 export interface ReceiptToolRuntimeContext {
+  toolHandlers?: ToolHandlerMap;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   inspectReceipt?(input: InspectReceiptInput): unknown;
   ask?(input: WorkerAskInput): {
@@ -86,8 +88,9 @@ export interface ReceiptToolRuntimeContext {
 export async function runInspectReceiptTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("inspect_receipt");
   const p = inspectReceiptArgs.parse(args);
-  const result = ctx.inspectReceipt
-    ? ctx.inspectReceipt({
+  const fn = ctx.toolHandlers?.inspect_receipt ?? ctx.inspectReceipt;
+  const result = fn
+    ? await fn({
         receiptId: p.receipt_id,
         ...(p.offset_line !== undefined ? { offsetLine: p.offset_line } : {}),
         ...(p.limit_lines !== undefined ? { limitLines: p.limit_lines } : {}),
@@ -105,14 +108,17 @@ export async function runInspectReceiptTool(ctx: ReceiptToolRuntimeContext, args
 export async function runAskTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("ask");
   const p = askArgs.parse(args);
-  const result = ctx.ask
-    ? ctx.ask({
-        question: p.question,
-        ...(p.options ? { options: p.options } : {}),
-        ...(p.receipt_ids ? { receiptIds: p.receipt_ids } : {}),
-        ...(p.must_ask_human !== undefined ? { mustAskHuman: p.must_ask_human } : {}),
-      })
-    : { accepted: false, code: "unavailable" };
+  const fn = ctx.toolHandlers?.ask ?? ctx.ask;
+  const result = (
+    fn
+      ? await fn({
+          question: p.question,
+          ...(p.options ? { options: p.options } : {}),
+          ...(p.receipt_ids ? { receiptIds: p.receipt_ids } : {}),
+          ...(p.must_ask_human !== undefined ? { mustAskHuman: p.must_ask_human } : {}),
+        })
+      : { accepted: false, code: "unavailable" }
+  ) as { accepted?: boolean };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -123,9 +129,8 @@ export async function runAskTool(ctx: ReceiptToolRuntimeContext, args: unknown) 
 export async function runSessionStatsTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("session_stats");
   const p = sessionStatsArgs.parse(args);
-  const result = ctx.sessionStats
-    ? ctx.sessionStats({ threadId: p.threadId })
-    : { ok: false, code: "unavailable" };
+  const fn = ctx.toolHandlers?.session_stats ?? ctx.sessionStats;
+  const result = fn ? await fn({ threadId: p.threadId }) : { ok: false, code: "unavailable" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -136,8 +141,9 @@ export async function runSessionStatsTool(ctx: ReceiptToolRuntimeContext, args: 
 export async function runSessionActivityTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("session_activity");
   const p = sessionActivityArgs.parse(args);
-  const result = ctx.sessionActivity
-    ? ctx.sessionActivity({
+  const fn = ctx.toolHandlers?.session_activity ?? ctx.sessionActivity;
+  const result = fn
+    ? await fn({
         threadId: p.threadId,
         ...(p.limit !== undefined ? { limit: p.limit } : {}),
       })
@@ -152,8 +158,9 @@ export async function runSessionActivityTool(ctx: ReceiptToolRuntimeContext, arg
 export async function runSessionReadTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("session_read");
   const p = sessionReadArgs.parse(args);
-  const result = ctx.sessionRead
-    ? ctx.sessionRead({
+  const fn = ctx.toolHandlers?.session_read ?? ctx.sessionRead;
+  const result = fn
+    ? await fn({
         threadId: p.threadId,
         ...(p.limit !== undefined ? { limit: p.limit } : {}),
         ...(p.messageId !== undefined ? { messageId: p.messageId } : {}),
@@ -170,8 +177,9 @@ export async function runSessionReadTool(ctx: ReceiptToolRuntimeContext, args: u
 export async function runReplyWorkerAskTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("reply_worker_ask");
   const p = replyWorkerAskArgs.parse(args);
-  const result = ctx.replyWorkerAsk
-    ? ctx.replyWorkerAsk({
+  const fn = ctx.toolHandlers?.reply_worker_ask ?? ctx.replyWorkerAsk;
+  const result = fn
+    ? await fn({
         workerSessionId: p.workerSessionId,
         ...(p.askId !== undefined ? { askId: p.askId } : {}),
         action: p.action,

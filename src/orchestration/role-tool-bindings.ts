@@ -1,0 +1,400 @@
+import {
+  type ControlPlaneToolHandlers,
+  type DataPlaneToolHandlers,
+  type DispatchedWorkerRecord,
+  type EmpiricalTurnEvidence,
+  type EpochFenceToken,
+  type InspectReceiptInput,
+  mintEpochFenceToken,
+  type ReplyWorkerAskInput,
+  type ToolHandlerMap,
+  type Topic,
+  type WorkerAskInput,
+  type WorkerSession,
+} from "../contracts/index.js";
+import { validateTaskStage } from "../state/task-meta.js";
+import {
+  dispatchWorker,
+  getWorkerReceipt,
+  isTurnLive,
+  listTopicsSummary,
+  stopWorkerOp,
+  withFencedTurn,
+} from "./desk-actions.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+import {
+  readAgentMemoryOp,
+  resolveMemoryTargetTopicId,
+  searchAgentMemoryOp,
+  upsertAgentMemoryOp,
+} from "./memory-operations.js";
+import {
+  handleReplyWorkerAskOp,
+  handleWorkerAskOp,
+  inspectReceiptForActor,
+  sessionActivityOp,
+  sessionReadOp,
+  sessionStatsOp,
+} from "./receipt-and-ask-ops.js";
+import { manageSchedule } from "./schedule-runner.js";
+import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
+
+export interface TurnToolBindingTurnMeta {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly epoch: number;
+  readonly turnFence: EpochFenceToken;
+  readonly inputText: string;
+  readonly inputMessageId: string | null;
+}
+
+export function buildControlPlaneToolBindings(
+  ctx: DeskRuntimeContext,
+  turn: TurnToolBindingTurnMeta,
+  sessionKind: "secretary" | "standalone",
+  actorTopicId: string | null,
+  allowDispatch: boolean,
+  dispatchedWorkers: DispatchedWorkerRecord[],
+): { handlers: ControlPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
+  const { turnFence } = turn;
+  const fence = <T, R>(onCommit: () => T, onStale: R) =>
+    withFencedTurn(ctx, turnFence, onCommit, onStale);
+
+  const handlers: ControlPlaneToolHandlers = {
+    createTopic: (args) => {
+      if (!isTurnLive(ctx, turnFence)) {
+        return { ok: false, code: "stale_epoch" };
+      }
+      return fence(
+        () => ({
+          ok: true,
+          topic: ctx.createTopic({
+            title: args.title,
+            ...(args.stages ? { stages: args.stages } : {}),
+            ...(args.workspacePath ? { workspacePath: args.workspacePath } : {}),
+            autoDispatch: args.autoDispatch ?? true,
+          }),
+        }),
+        { ok: false, code: "stale_epoch" },
+      );
+    },
+    dispatchWorker: (args) =>
+      fence(
+        () => {
+          const leaseExp = ctx.store.getTopicFocusLease(args.topicId);
+          return dispatchWorker(
+            ctx.store,
+            {
+              topicId: args.topicId,
+              ...(args.brief ? { brief: args.brief } : {}),
+              ...(args.prompt ? { prompt: args.prompt } : {}),
+              task: args.task,
+              ...(args.requiresApproval !== undefined
+                ? { requiresApproval: args.requiresApproval }
+                : {}),
+              ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
+              ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
+              ...(args.stage ? { stage: args.stage } : {}),
+              originSessionId: args.originSessionId ?? turn.threadId,
+              ...(args.originMessageId
+                ? { originMessageId: args.originMessageId }
+                : turn.inputMessageId
+                  ? { originMessageId: turn.inputMessageId }
+                  : {}),
+              originText: args.originText ?? turn.inputText,
+              ...(args.extraPayload ? { extraPayload: args.extraPayload } : {}),
+              requestedBy: "secretary",
+            },
+            {
+              activeRunThreadIds: ctx.store.listActiveRunThreadIds(),
+              activeHumanTurnWorkerIds: ctx.store.listActiveHumanWorkerIds(),
+              focusLeaseActive: leaseExp !== null && Date.now() < leaseExp,
+            },
+          );
+        },
+        { accepted: false as const, code: "stale_epoch" as const },
+      ),
+    steerWorker: (args) => {
+      const res = fence(
+        () => mailboxDeliverSignal(ctx, args.workerSessionId, args.instruction, "control_plane"),
+        null,
+      );
+      if (!res) return { ok: false, accepted: false, code: "stale_epoch" };
+      return res.ok
+        ? {
+            ok: true,
+            accepted: true,
+            delivered: res.delivered,
+            workerSessionId: res.workerSessionId ?? args.workerSessionId,
+            workerState: res.workerState ?? "running",
+          }
+        : { ok: false, accepted: false, code: res.code };
+    },
+    stopWorker: (args) => {
+      const stopped = fence(() => stopWorkerOp(ctx, args.workerSessionId), null);
+      if (!stopped) return { accepted: false, code: "stale_epoch" };
+      return stopped.status === 200
+        ? {
+            accepted: true,
+            workerSessionId: stopped.workerSession.id,
+            workerState: "paused" as const,
+          }
+        : { accepted: false, code: stopped.code };
+    },
+    getWorkerReceipt: (args) => getWorkerReceipt(ctx.store, args.workerSessionId),
+    sessionStats: (args) => sessionStatsOp(ctx, args.threadId),
+    sessionActivity: (args) => sessionActivityOp(ctx, args.threadId, args.limit),
+    sessionRead: (args) => sessionReadOp(ctx, args),
+    inspectReceipt: (args) =>
+      inspectReceiptForActor(ctx, {
+        actorRole: sessionKind,
+        actorThreadId: turn.threadId,
+        actorTopicId,
+        input: args,
+      }),
+    replyWorkerAsk: (args) => handleReplyWorkerAskOp(ctx, { fence: turnFence, input: args }),
+    manageSchedule: (args) => {
+      if (args.action === "list") {
+        return manageSchedule(ctx.store, {
+          action: "list",
+          ...(args.topicId ? { topicId: args.topicId } : {}),
+        });
+      }
+      if (args.action === "create") {
+        if (!args.topicId || !args.kind || !args.taskPrompt) {
+          return { ok: false, code: "invalid_request" };
+        }
+        const topicId = args.topicId;
+        const kind = args.kind;
+        const taskPrompt = args.taskPrompt;
+        return fence(
+          () =>
+            manageSchedule(ctx.store, {
+              action: "create",
+              topicId,
+              kind,
+              taskPrompt,
+              ...(args.cronExpr ? { cronExpr: args.cronExpr } : {}),
+              ...(args.runAt ? { runAt: args.runAt } : {}),
+            }),
+          { ok: false, code: "stale_epoch" },
+        );
+      }
+      if (!args.scheduleId) return { ok: false, code: "invalid_request" };
+      const action = args.action;
+      const scheduleId = args.scheduleId;
+      return fence(() => manageSchedule(ctx.store, { action, scheduleId }), {
+        ok: false,
+        code: "stale_epoch",
+      });
+    },
+    listTopics: () => listTopicsSummary(ctx.store),
+    memorySearch: (args) =>
+      searchAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: sessionKind,
+        ...(actorTopicId ? { actorTopicId } : {}),
+      }),
+    memoryUpsert: (args) =>
+      upsertAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: sessionKind,
+        ...(actorTopicId ? { actorTopicId } : {}),
+        originMessageId: turn.inputMessageId,
+        fence: turnFence,
+      }),
+  };
+
+  const toolHandlers: ToolHandlerMap = Object.freeze({
+    create_topic: (raw) =>
+      handlers.createTopic(raw as Parameters<ControlPlaneToolHandlers["createTopic"]>[0]),
+    dispatch_worker: (raw) => {
+      if (!allowDispatch) {
+        return { accepted: false as const, code: "worker_running" as const };
+      }
+      const args = raw as Parameters<ControlPlaneToolHandlers["dispatchWorker"]>[0];
+      const { requiresApproval, ...rest } = args;
+      const res = handlers.dispatchWorker({
+        ...rest,
+        ...(requiresApproval !== undefined ? { requiresApproval } : {}),
+      });
+      if (res.accepted || res.code !== "stale_epoch") {
+        dispatchedWorkers.push({
+          topicId: args.topicId,
+          ...(args.brief ? { brief: args.brief } : {}),
+          prompt: args.prompt || args.task,
+          ...(res.accepted
+            ? { workerSessionId: res.workerSessionId }
+            : res.code === "approval_required"
+              ? { attentionItemId: res.attentionItemId }
+              : {}),
+        });
+      }
+      return res;
+    },
+    steer_worker: (raw) =>
+      handlers.steerWorker?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["steerWorker"]>>[0],
+      ),
+    stop_worker: (raw) =>
+      handlers.stopWorker(raw as Parameters<ControlPlaneToolHandlers["stopWorker"]>[0]),
+    get_worker_receipt: (raw) =>
+      handlers.getWorkerReceipt(raw as Parameters<ControlPlaneToolHandlers["getWorkerReceipt"]>[0]),
+    session_stats: (raw) =>
+      handlers.sessionStats?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["sessionStats"]>>[0],
+      ),
+    session_activity: (raw) =>
+      handlers.sessionActivity?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["sessionActivity"]>>[0],
+      ),
+    session_read: (raw) =>
+      handlers.sessionRead?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["sessionRead"]>>[0],
+      ),
+    inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
+    reply_worker_ask: (raw) => handlers.replyWorkerAsk?.(raw as ReplyWorkerAskInput),
+    manage_schedule: (raw) =>
+      handlers.manageSchedule(raw as Parameters<ControlPlaneToolHandlers["manageSchedule"]>[0]),
+    list_topics: () => handlers.listTopics(),
+    memory_search: (raw) =>
+      handlers.memorySearch?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["memorySearch"]>>[0],
+      ),
+    memory_upsert: (raw) =>
+      handlers.memoryUpsert?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["memoryUpsert"]>>[0],
+      ),
+  });
+
+  return { handlers, toolHandlers };
+}
+
+export function buildDataPlaneToolBindings(
+  ctx: DeskRuntimeContext,
+  turn: Pick<TurnToolBindingTurnMeta, "runId" | "epoch" | "inputMessageId">,
+  worker: WorkerSession,
+  topic: Topic,
+  parentThreadId: string | null,
+  maxMemoryUpsertsPerTurn: number,
+  createdMemoryIds: string[],
+  onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
+): { handlers: DataPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
+  const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
+  let activeFencedExecs = 0;
+
+  const handlers: DataPlaneToolHandlers = {
+    updateTaskProgress: (patch) => {
+      if (patch.stage !== undefined) {
+        const stageCheck = validateTaskStage(topic.stages, patch.stage);
+        if (!stageCheck.ok) return stageCheck;
+      }
+      return withFencedTurn(
+        ctx,
+        workerFence,
+        () => {
+          const updated = ctx.store.tasks.update(topic.stages, worker.id, patch);
+          return updated
+            ? ({ ok: true, taskMeta: updated } as const)
+            : ({ ok: false, code: "task_not_found" } as const);
+        },
+        { ok: false, code: "stale_epoch" } as const,
+        (res) => {
+          if (res.ok) {
+            ctx.emitUpdate("worker_updated", {
+              topicId: topic.id,
+              threadId: worker.id,
+              workerSessionId: worker.id,
+            });
+          }
+        },
+      );
+    },
+    onExecStart: () => {
+      const fenced = ctx.store.fencedTransaction(workerFence, () => {
+        ctx.store.adjustRunActiveExecCount(worker.id, turn.runId, 1);
+      });
+      if (fenced.committed) activeFencedExecs += 1;
+    },
+    onExecEnd: () => {
+      if (activeFencedExecs <= 0) return;
+      activeFencedExecs -= 1;
+      ctx.store.transaction(() => {
+        ctx.store.adjustRunActiveExecCount(worker.id, turn.runId, -1);
+      });
+    },
+    memorySearch: (args) =>
+      searchAgentMemoryOp(ctx, { ...args, actorRole: "worker", actorTopicId: worker.topicId }),
+    memoryRead: (args) => readAgentMemoryOp(ctx, { id: args.id, actorTopicId: worker.topicId }),
+    memoryUpsert: (args) => {
+      if (createdMemoryIds.length >= maxMemoryUpsertsPerTurn) {
+        return { ok: false, code: "memory_upsert_limit_reached" };
+      }
+      const res = upsertAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: "worker",
+        actorTopicId: worker.topicId,
+        originMessageId: turn.inputMessageId,
+        fence: workerFence,
+      });
+      if (res.ok) createdMemoryIds.push(res.item.id);
+      return res;
+    },
+    inspectReceipt: (args) =>
+      inspectReceiptForActor(ctx, {
+        actorRole: "worker",
+        actorThreadId: worker.id,
+        actorTopicId: topic.id,
+        input: args,
+      }),
+    ask: (args) => {
+      const res = handleWorkerAskOp(ctx, {
+        worker,
+        topic,
+        parentThreadId,
+        fence: workerFence,
+        input: args,
+      });
+      if (res.accepted) {
+        onAskAccepted({
+          question: args.question,
+          options: [...(args.options ?? [])],
+          receiptIds: [...(args.receiptIds ?? [])],
+          mustAskHuman: Boolean(args.mustAskHuman),
+          ...(res.askId ? { askId: res.askId } : {}),
+          ...(res.route ? { route: res.route } : {}),
+        });
+      }
+      return res;
+    },
+    resolveTargetTopicId: (toolName, args) => {
+      if (!args || typeof args !== "object") return undefined;
+      const record = args as Record<string, unknown>;
+      if (toolName === "memory_read" && typeof record.id === "string" && record.id.length > 0) {
+        return resolveMemoryTargetTopicId(ctx, record.id);
+      }
+      if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
+      if (typeof record.topic_id === "string" && record.topic_id.length > 0) {
+        return record.topic_id;
+      }
+      return undefined;
+    },
+  };
+
+  const toolHandlers: ToolHandlerMap = Object.freeze({
+    update_task_progress: (raw) =>
+      handlers.updateTaskProgress?.(
+        raw as Parameters<NonNullable<DataPlaneToolHandlers["updateTaskProgress"]>>[0],
+      ),
+    memory_search: (raw) =>
+      handlers.memorySearch(raw as Parameters<DataPlaneToolHandlers["memorySearch"]>[0]),
+    memory_read: (raw) =>
+      handlers.memoryRead(raw as Parameters<DataPlaneToolHandlers["memoryRead"]>[0]),
+    memory_upsert: (raw) =>
+      handlers.memoryUpsert(raw as Parameters<DataPlaneToolHandlers["memoryUpsert"]>[0]),
+    inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
+    ask: (raw) => handlers.ask?.(raw as WorkerAskInput),
+  });
+
+  return { handlers, toolHandlers };
+}

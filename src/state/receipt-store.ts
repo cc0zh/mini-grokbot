@@ -3,17 +3,19 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import type {
-  InspectReceiptInput,
-  InspectReceiptResult,
-  SessionActivityItem,
-  SessionActivityResult,
-  SessionStatsAnomaly,
-  SessionStatsResult,
-  StaleReadNotice,
-  ToolExecutionCapture,
-  ToolReceiptRecord,
-  ToolReceiptReplayRow,
+import {
+  FILE_READ_TOOL_SET,
+  FILE_TARGET_TOOL_SET,
+  type InspectReceiptInput,
+  type InspectReceiptResult,
+  type SessionActivityItem,
+  type SessionActivityResult,
+  type SessionStatsAnomaly,
+  type SessionStatsResult,
+  type StaleReadNotice,
+  type ToolExecutionCapture,
+  type ToolReceiptRecord,
+  type ToolReceiptReplayRow,
 } from "../contracts/index.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
@@ -22,7 +24,6 @@ const INLINE_RECEIPT_CHAR_LIMIT = 800;
 const ERROR_TAIL_LINES = 15;
 const ERROR_TAIL_CHAR_LIMIT = 1200;
 const MAX_ARGS_SUMMARY_CHARS = 120;
-const FILE_TOOL_NAMES = new Set(["read_project_file", "write_project_file", "edit_project_file"]);
 
 function resolveBlobDir(
   workspacePath: string | null | undefined,
@@ -86,19 +87,20 @@ function resolveFileTargetInfo(
   args: Record<string, unknown>,
   workspacePath: string | null | undefined,
 ): { targetPath: string; fileSha256: string; isReadTool: boolean } {
-  if (!FILE_TOOL_NAMES.has(toolName) || typeof args.path !== "string") {
+  if (!FILE_TARGET_TOOL_SET.has(toolName) || typeof args.path !== "string") {
     return { targetPath: "", fileSha256: "", isReadTool: false };
   }
+  const isReadTool = FILE_READ_TOOL_SET.has(toolName);
   const resolved = resolveSafeWorkspacePath(workspacePath, args.path);
   if (!resolved.ok) {
-    return { targetPath: "", fileSha256: "", isReadTool: toolName === "read_project_file" };
+    return { targetPath: "", fileSha256: "", isReadTool };
   }
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
   const fileSha256 = st?.isFile() ? hashFileCached(resolved.absPath, st.size, st.mtimeMs) : "";
   return {
     targetPath: resolved.relPath,
     fileSha256,
-    isReadTool: toolName === "read_project_file",
+    isReadTool,
   };
 }
 

@@ -5,6 +5,7 @@ import {
   type SessionHandoffResult,
   type SessionKind,
 } from "../contracts/index.js";
+import { CompactionPolicy } from "../governance/content-policies.js";
 import { DispatchPolicy } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
@@ -12,13 +13,13 @@ import type { DeskRuntimeContext } from "./desk-types.js";
 
 export { estimateMessageListTokens };
 
-const DEFAULT_SESSION_ROLL_TOKENS = 32_000;
-
 export function resolveSessionRollThreshold(env: NodeJS.ProcessEnv): number {
   const raw = env.SESSION_ROLL_TOKENS?.trim();
-  if (!raw) return DEFAULT_SESSION_ROLL_TOKENS;
+  if (!raw) return CompactionPolicy.DEFAULT_SESSION_ROLL_TOKENS;
   const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SESSION_ROLL_TOKENS;
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : CompactionPolicy.DEFAULT_SESSION_ROLL_TOKENS;
 }
 
 const HARD_RULES_HEADER = "【硬规矩与长期约束（必须持续遵守）】";
@@ -188,10 +189,15 @@ export function evaluateSessionCompaction(
   const activeMessages = taskMeta
     ? rawActive.filter((m) => !isMessageExcludedByRewind(m.id, taskMeta.rewoundMessageGroups))
     : rawActive;
-  const estimatedTokens = estimateMessageListTokens(activeMessages);
+  const estimatedTokens = CompactionPolicy.estimateMessagesTokens(activeMessages);
   const prev = store.sessions.getHandoffContext(threadId);
+  const shouldRoll = CompactionPolicy.shouldRollHandoff({
+    estimatedTokens,
+    thresholdTokens: options.thresholdTokens,
+    ...(options.force !== undefined ? { force: options.force } : {}),
+  });
 
-  if (!options.force && estimatedTokens < options.thresholdTokens) {
+  if (!shouldRoll) {
     return {
       kind,
       shouldRoll: false,

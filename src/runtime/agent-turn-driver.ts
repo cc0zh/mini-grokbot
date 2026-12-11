@@ -7,7 +7,6 @@ import {
   type AgentTurnExecutionRequest,
   type AgentTurnExecutionResult,
   type DeskQueuedUpdate,
-  type DispatchedWorkerRecord,
   type EmpiricalTurnEvidence,
   type ExternalTapeResolver,
   SECRETARY_TOOL_SET,
@@ -44,18 +43,9 @@ import { createWebCapabilityProvider, type WebCapabilityProvider } from "./web-c
 
 export { runSessionLoop };
 
-interface MutableEvidenceCollector {
-  dispatchedWorkers: DispatchedWorkerRecord[];
+interface WorkspaceObservationCollector {
   changedFiles: Set<string>;
   verificationNotes: string[];
-  askRequest: {
-    question: string;
-    options: string[];
-    receiptIds: string[];
-    mustAskHuman: boolean;
-    askId?: string;
-    route?: "secretary_relay" | "human_attention";
-  } | null;
 }
 
 function recordObservedFileChange(
@@ -102,7 +92,7 @@ function buildWorkspaceToolContext(
   signal: AbortSignal,
   livenessCheck: (() => boolean) | undefined,
   workspaceHooks: WorkspaceToolHooks | undefined,
-  collector: MutableEvidenceCollector,
+  collector: WorkspaceObservationCollector,
   externalTape: ExternalTapeResolver | undefined,
   traceCollector: TurnTraceCollector | undefined,
 ): Partial<ToolContext> {
@@ -163,7 +153,7 @@ function bindGatedTurnTools(params: {
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
   workspaceHooks: WorkspaceToolHooks | undefined;
-  collector: MutableEvidenceCollector;
+  collector: WorkspaceObservationCollector;
   externalTape: ExternalTapeResolver | undefined;
 }): { tools: AgentTool[]; gate: ToolGate; allowedToolNames?: ReadonlySet<string> } {
   const {
@@ -184,30 +174,7 @@ function bindGatedTurnTools(params: {
       actorTopicId: toolSpec.actorTopicId,
     });
     const bound = bindSecretaryTools({
-      ...toolSpec.handlers,
-      dispatchWorker: (args) => {
-        if (!toolSpec.allowDispatch) {
-          return { accepted: false, code: "worker_running" };
-        }
-        const { requiresApproval, ...rest } = args;
-        const res = toolSpec.handlers.dispatchWorker({
-          ...rest,
-          ...(requiresApproval !== undefined ? { requiresApproval } : {}),
-        });
-        if (res.accepted || res.code !== "stale_epoch") {
-          collector.dispatchedWorkers.push({
-            topicId: args.topicId,
-            ...(args.brief ? { brief: args.brief } : {}),
-            prompt: args.prompt || args.task,
-            ...(res.accepted
-              ? { workerSessionId: res.workerSessionId }
-              : res.code === "approval_required"
-                ? { attentionItemId: res.attentionItemId }
-                : {}),
-          });
-        }
-        return res;
-      },
+      toolHandlers: toolSpec.toolHandlers,
     });
     return {
       tools: wrapToolsWithGate(bound, gate, toolRisk),
@@ -223,12 +190,10 @@ function bindGatedTurnTools(params: {
     sessionKind: "worker",
     topicId: toolSpec.topic.id,
     capabilityRegistry,
-    resolveTargetTopicId: toolSpec.handlers.resolveTargetTopicId,
+    resolveTargetTopicId: toolSpec.resolveTargetTopicId,
   });
   const dataContext: ToolContext = {
-    memorySearch: (s) => toolSpec.handlers.memorySearch(s),
-    memoryRead: (r) => toolSpec.handlers.memoryRead(r),
-    memoryUpsert: (u) => toolSpec.handlers.memoryUpsert(u),
+    toolHandlers: toolSpec.toolHandlers,
     webSearch: (query) =>
       runTappedWebSearch(
         query,
@@ -248,44 +213,8 @@ function bindGatedTurnTools(params: {
       externalTape,
       request.traceCollector,
     ),
-    updateTaskProgress: (args) =>
-      toolSpec.handlers.updateTaskProgress
-        ? toolSpec.handlers.updateTaskProgress({
-            ...(args.stage !== undefined ? { stage: args.stage } : {}),
-            ...(args.bounce !== undefined ? { bounce: args.bounce } : {}),
-            ...(args.todos !== undefined ? { todos: args.todos } : {}),
-            ...(args.lifecycleMode !== undefined ? { lifecycleMode: args.lifecycleMode } : {}),
-          })
-        : { ok: false, code: "unavailable" },
-    ...(toolSpec.handlers.onExecStart
-      ? { onExecStart: () => toolSpec.handlers.onExecStart?.() }
-      : {}),
-    ...(toolSpec.handlers.onExecEnd ? { onExecEnd: () => toolSpec.handlers.onExecEnd?.() } : {}),
-    ...(toolSpec.handlers.inspectReceipt
-      ? { inspectReceipt: (args) => toolSpec.handlers.inspectReceipt?.(args) }
-      : {}),
-    ask: (args) => {
-      if (
-        request.signal.aborted ||
-        (request.livenessCheck !== undefined && !request.livenessCheck())
-      ) {
-        return { accepted: false, code: "stale_epoch" };
-      }
-      const res = toolSpec.handlers.ask
-        ? toolSpec.handlers.ask(args)
-        : { accepted: false, route: "human_attention" as const };
-      if (res.accepted) {
-        collector.askRequest = {
-          question: args.question,
-          options: [...(args.options ?? [])],
-          receiptIds: [...(args.receiptIds ?? [])],
-          mustAskHuman: Boolean(args.mustAskHuman),
-          ...(res.askId ? { askId: res.askId } : {}),
-          ...(res.route ? { route: res.route } : {}),
-        };
-      }
-      return res;
-    },
+    ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
+    ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
   };
   const bound = bindWorkerToolsForTopic(toolSpec.topic.id, capabilityRegistry, dataContext);
   return { tools: wrapToolsWithGate(bound, gate, toolRisk), gate };
@@ -421,11 +350,9 @@ export function createAgentTurnDriver({
     formatDeskDispatch: (info) => formatDeskDispatchEnvelope(info),
 
     async executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult> {
-      const collector: MutableEvidenceCollector = {
-        dispatchedWorkers: [],
+      const collector: WorkspaceObservationCollector = {
         changedFiles: new Set<string>(),
         verificationNotes: [],
-        askRequest: null,
       };
       const { tools, gate, allowedToolNames } = bindGatedTurnTools({
         request,
@@ -503,10 +430,10 @@ export function createAgentTurnDriver({
       );
 
       const evidence: EmpiricalTurnEvidence = {
-        dispatchedWorkers: collector.dispatchedWorkers,
+        dispatchedWorkers: [],
         changedFiles: [...collector.changedFiles].slice(0, 32),
         verificationNotes: collector.verificationNotes,
-        askRequest: collector.askRequest,
+        askRequest: null,
       };
 
       return {

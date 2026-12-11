@@ -186,17 +186,19 @@ function startAdmittedHumanTurnInTx(
   submissionId: string,
   text: string,
 ): InternalAdmissionOutcome {
-  ctx.store.failAllRunningRuns(threadId, "interrupted");
   const caps = DispatchPolicy.resolveCapabilities(kind);
   if (caps.recordStructuredReceipt) {
-    ctx.store.mailbox.setAutoRetryCount(threadId, 0);
-    const worker = ctx.store.updateWorkerState(threadId, "running");
+    const fence = ctx.store.resetWorkerExecutionInTx(threadId, {
+      failRunningReason: "interrupted",
+      resetAutoRetry: true,
+      nextWorkerState: "running",
+    });
+    const worker = ctx.store.getWorkerSession(threadId);
     const topic = worker ? ctx.store.getTopic(worker.topicId) : null;
     if (!worker || !topic) {
       return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
     }
     ctx.store.tasks.touchHeartbeat(threadId);
-    const fence = ctx.store.mailbox.bumpAndMintFence(threadId);
     const started = ctx.store.startRun({
       threadId,
       submissionId,
@@ -215,6 +217,7 @@ function startAdmittedHumanTurnInTx(
       topic,
     };
   }
+  ctx.store.failAllRunningRuns(threadId, "interrupted");
   ctx.store.mailbox.resetAllAutoRetryCounts();
   const fence = ctx.store.mailbox.bumpAndMintFence(threadId);
   const started = ctx.store.startRun({
