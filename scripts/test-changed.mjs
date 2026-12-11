@@ -24,6 +24,7 @@ const FULL_TEST_TRIGGERS = [
   /^scripts\/verify-desk\.mjs$/,
   /^scripts\/verify-pbt\.mjs$/,
   /^scripts\/verify-formal\.mjs$/,
+  /^scripts\/verify\/parallel-pool\.mjs$/,
   /^scripts\/verify\/pbt-harness\.mjs$/,
   /^scripts\/verify\/ensure-build\.mjs$/,
 ];
@@ -978,12 +979,18 @@ for (const name of selectedFormal) {
   const status = runNode("scripts/verify-formal.mjs", ["--case", name]);
   if (status !== 0) process.exit(status);
 }
-for (const name of selectedPbt) {
-  const status = runNode("scripts/verify-pbt.mjs", ["--case", name]);
+if (selectedPbt.length > 0) {
+  const status = runNode(
+    "scripts/verify-pbt.mjs",
+    selectedPbt.flatMap((name) => ["--case", name]),
+  );
   if (status !== 0) process.exit(status);
 }
-for (const name of selectedCases) {
-  const status = runNode("scripts/verify-desk.mjs", ["--case", name]);
+if (selectedCases.length > 0) {
+  const status = runNode(
+    "scripts/verify-desk.mjs",
+    selectedCases.flatMap((name) => ["--case", name]),
+  );
   if (status !== 0) process.exit(status);
 }
 
