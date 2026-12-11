@@ -2,26 +2,20 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../contracts/index.js";
+import {
+  BLOCKED_DESK_PATTERN,
+  canonicalizeExecArgv,
+  isForbiddenShellBinary,
+  parseShellFreeArgv,
+  TRAVERSAL_PATTERN,
+} from "../governance/exec-argv.js";
+
+export { canonicalizeExecArgv, parseShellFreeArgv };
 
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const MAX_EXEC_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_CONCURRENT_EXECS = 2;
 const MAX_OUTPUT_BYTES = 16 * 1024;
-const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
-const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
-const SHELL_META_OUTSIDE_QUOTES_RE = /[|&;<>`\r\n]/;
-const FORBIDDEN_SHELL_BINARIES = new Set([
-  "sh",
-  "bash",
-  "zsh",
-  "dash",
-  "ksh",
-  "cmd",
-  "cmd.exe",
-  "powershell",
-  "powershell.exe",
-  "pwsh",
-  "pwsh.exe",
-]);
 const SENSITIVE_ENV_KEY_RE =
   /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
 const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
@@ -116,71 +110,81 @@ function validateTokenSafety(token: string, rootDir: string): ProjectExecResult[
   return null;
 }
 
-function consumeQuotedChar(
-  raw: string,
-  idx: number,
-  quote: "'" | '"',
-): { ch: string; nextIdx: number } {
-  const cur = raw[idx] ?? "";
-  if (quote === '"' && cur === "\\" && idx + 1 < raw.length) {
-    const escaped = raw[idx + 1] ?? "";
-    if (escaped === '"' || escaped === "\\") {
-      return { ch: escaped, nextIdx: idx + 1 };
-    }
-  }
-  return { ch: cur, nextIdx: idx };
+interface ExecSemaphoreWaiter {
+  readonly limit: number;
+  readonly grant: () => void;
+  readonly cleanupAbort: () => void;
 }
 
-/**
- * Parses a command string into `[bin, ...args]` without invoking any OS shell.
- * Rejects unquoted shell chaining/redirection metacharacters (`|`, `&`, `;`, `<`, `>`, ```)
- * and unclosed quotes as Fail-Safe Defaults.
- */
-export function parseShellFreeArgv(
-  raw: string,
-): { ok: true; argv: string[] } | { ok: false; code: "invalid_command" } {
-  const argv: string[] = [];
-  let current = "";
-  let inToken = false;
-  let quote: "'" | '"' | null = null;
+let activeExecCount = 0;
+const execWaitQueue: ExecSemaphoreWaiter[] = [];
 
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i] ?? "";
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
-        continue;
-      }
-      const step = consumeQuotedChar(raw, i, quote);
-      current += step.ch;
-      i = step.nextIdx;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inToken = true;
-      continue;
-    }
-    if (SHELL_META_OUTSIDE_QUOTES_RE.test(ch) || (ch === "$" && raw[i + 1] === "(")) {
-      return { ok: false, code: "invalid_command" };
-    }
-    if (/\s/.test(ch)) {
-      if (inToken) {
-        argv.push(current);
-        current = "";
-        inToken = false;
-      }
-      continue;
-    }
-    inToken = true;
-    current += ch;
+function resolveMaxConcurrentExecs(explicitLimit?: number, env?: NodeJS.ProcessEnv): number {
+  if (explicitLimit !== undefined && Number.isFinite(explicitLimit)) {
+    return Math.max(1, Math.floor(explicitLimit));
   }
+  const raw = env?.DESK_MAX_CONCURRENT_EXECS ?? process.env.DESK_MAX_CONCURRENT_EXECS;
+  if (raw !== undefined && raw.trim().length > 0) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return parsed;
+    }
+  }
+  return DEFAULT_MAX_CONCURRENT_EXECS;
+}
 
-  if (quote !== null || argv.length + (inToken ? 1 : 0) === 0) {
-    return { ok: false, code: "invalid_command" };
+function drainExecWaitQueue(): void {
+  for (let i = 0; i < execWaitQueue.length; ) {
+    const waiter = execWaitQueue[i];
+    if (!waiter || activeExecCount >= waiter.limit) {
+      i += 1;
+      continue;
+    }
+    execWaitQueue.splice(i, 1);
+    activeExecCount += 1;
+    waiter.cleanupAbort();
+    waiter.grant();
   }
-  if (inToken) argv.push(current);
-  return { ok: true, argv };
+}
+
+function makeExecPermit(): { acquired: true; release: () => void } {
+  let released = false;
+  return {
+    acquired: true,
+    release: () => {
+      if (released) return;
+      released = true;
+      activeExecCount = Math.max(0, activeExecCount - 1);
+      drainExecWaitQueue();
+    },
+  };
+}
+
+function acquireExecPermit(
+  limit: number,
+  signal?: AbortSignal,
+): Promise<{ acquired: true; release: () => void } | { acquired: false }> {
+  if (signal?.aborted) {
+    return Promise.resolve({ acquired: false });
+  }
+  if (activeExecCount < limit && execWaitQueue.length === 0) {
+    activeExecCount += 1;
+    return Promise.resolve(makeExecPermit());
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      const idx = execWaitQueue.indexOf(waiter);
+      if (idx >= 0) execWaitQueue.splice(idx, 1);
+      resolve({ acquired: false });
+    };
+    const waiter: ExecSemaphoreWaiter = {
+      limit,
+      grant: () => resolve(makeExecPermit()),
+      cleanupAbort: () => signal?.removeEventListener("abort", onAbort),
+    };
+    execWaitQueue.push(waiter);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function resolveSafeInvocation(
@@ -217,7 +221,7 @@ function resolveSafeInvocation(
     return { ok: false, code: binViolation, message: `Blocked script command: ${binViolation}` };
   }
   const baseBinName = path.basename(rawBin).toLowerCase();
-  if (FORBIDDEN_SHELL_BINARIES.has(baseBinName)) {
+  if (isForbiddenShellBinary(rawBin)) {
     return {
       ok: false,
       code: "invalid_command",
@@ -275,10 +279,10 @@ export async function runProjectScript(input: {
   command: string;
   args?: readonly string[];
   timeoutMs?: number;
+  maxConcurrentExecs?: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }): Promise<ProjectExecResult> {
-  const startedAt = Date.now();
   if (input.signal?.aborted) {
     return makeRejectedExecResult("Script execution aborted before start.");
   }
@@ -306,20 +310,38 @@ export async function runProjectScript(input: {
     MAX_EXEC_TIMEOUT_MS,
     Math.max(1_000, input.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS),
   );
+  const maxConcurrent = resolveMaxConcurrentExecs(input.maxConcurrentExecs, input.env);
+  const permit = await acquireExecPermit(maxConcurrent, input.signal);
+  if (!permit.acquired) {
+    return makeRejectedExecResult("Script execution aborted while queued.");
+  }
+  if (input.signal?.aborted) {
+    permit.release();
+    return makeRejectedExecResult("Script execution aborted before start.");
+  }
+
   const rootDir = effectiveRootDir;
+  const startedAt = Date.now();
 
   return new Promise<ProjectExecResult>((resolve) => {
-    const child = spawn(resolved.execBin, resolved.execArgs, {
-      cwd: rootDir,
-      shell: false,
-      detached: process.platform !== "win32",
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: buildSanitizedExecEnv(
-        input.env ? { ...process.env, ...input.env } : process.env,
-        rootDir,
-      ),
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(resolved.execBin, resolved.execArgs, {
+        cwd: rootDir,
+        shell: false,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: buildSanitizedExecEnv(
+          input.env ? { ...process.env, ...input.env } : process.env,
+          rootDir,
+        ),
+      });
+    } catch (err) {
+      permit.release();
+      resolve(makeRejectedExecResult(err instanceof Error ? err.message : String(err)));
+      return;
+    }
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -344,6 +366,7 @@ export async function runProjectScript(input: {
     const cleanup = () => {
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", onAbort);
+      permit.release();
     };
 
     const finish = (exitCode: number | null) => {

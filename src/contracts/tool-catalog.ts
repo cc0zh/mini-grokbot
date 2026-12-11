@@ -106,6 +106,17 @@ export const TOOL_CATALOG = Object.freeze({
     standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "allow",
   }),
+  dispatch_workflow: Object.freeze({
+    id: "dispatch_workflow",
+    label: "启动事务工作流",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在启动事务工作流",
+    detailField: "title",
+    controlPlaneGroup: "control",
+    standaloneBoundPolicy: "forbid_when_bound",
+    delegatedPolicy: "allow",
+  }),
   steer_worker: Object.freeze({
     id: "steer_worker",
     label: "中场纠偏 Worker",
