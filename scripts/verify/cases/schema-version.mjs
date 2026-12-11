@@ -382,13 +382,19 @@ export default async function verifySchemaVersion() {
       );
 
       // workflow_runs STRICT table & CHECK invariants
+      const validBlueprintJson = JSON.stringify({
+        title: "赛马验证",
+        entryNodeId: "n1",
+        nodes: [{ kind: "task", nodeId: "n1", title: "测试节点", promptTemplate: "verify" }],
+        edges: [],
+      });
       invDb
         .prepare(
           `INSERT INTO workflow_runs (
              id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
-           ) VALUES ('wf-1', 't1', 'snap-1', '"赛马验证"', '{}', 'running', ?, ?)`,
+           ) VALUES ('wf-1', 't1', 'snap-1', '"赛马验证"', ?, 'running', ?, ?)`,
         )
-        .run(ts, ts);
+        .run(validBlueprintJson, ts, ts);
       assert.throws(
         () =>
           invDb

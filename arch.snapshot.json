@@ -37,12 +37,14 @@
     "threads",
     "tool_receipts",
     "topics",
-    "worker_ask_relays"
+    "worker_ask_relays",
+    "workflow_runs"
   ],
   "tools": [
     "ask (control)",
     "create_topic (control)",
     "dispatch_worker (control)",
+    "dispatch_workflow (control)",
     "edit_project_file (write)",
     "find_project_files (read)",
     "get_worker_receipt (read)",
@@ -144,7 +146,8 @@
       "schedule_updated",
       "checkpoint_updated",
       "session_handoff",
-      "memory_updated"
+      "memory_updated",
+      "workflow_updated"
     ],
     "mailboxSignalKindSchema": [
       "human_turn",
@@ -215,6 +218,7 @@
     "secretaryControlToolIdSchema": [
       "create_topic",
       "dispatch_worker",
+      "dispatch_workflow",
       "steer_worker",
       "stop_worker",
       "get_worker_receipt",
@@ -228,6 +232,7 @@
     "secretaryToolIdSchema": [
       "create_topic",
       "dispatch_worker",
+      "dispatch_workflow",
       "steer_worker",
       "stop_worker",
       "get_worker_receipt",
@@ -332,6 +337,57 @@
       "run_project_script",
       "update_task_progress",
       "ask"
+    ],
+    "workflowEdgeKindSchema": [
+      "next",
+      "fork",
+      "loop"
+    ],
+    "workflowJoinModeSchema": [
+      "auto_disjoint_merge",
+      "human_compare_pick",
+      "single_review_promote",
+      "silent_drop_if_unverified"
+    ],
+    "workflowLoopConditionSchema": [
+      "gate_failed",
+      "review_rejected"
+    ],
+    "workflowNodeKindSchema": [
+      "task",
+      "verify_gate",
+      "join"
+    ],
+    "workflowNodeStatusSchema": [
+      "pending",
+      "running",
+      "passed",
+      "failed",
+      "waiting_human",
+      "dropped",
+      "skipped"
+    ],
+    "workflowPresetIdSchema": [
+      "arena-compare",
+      "tdd-critic-loop",
+      "parallel-research",
+      "shadow-self-heal"
+    ],
+    "workflowRunStatusSchema": [
+      "running",
+      "waiting_human",
+      "completed",
+      "dropped",
+      "failed",
+      "canceled"
+    ],
+    "workflowVerifyGateOnFailSchema": [
+      "loop",
+      "silent_drop",
+      "escalate"
+    ],
+    "workflowWaitPolicySchema": [
+      "all_settled"
     ]
   }
 }
