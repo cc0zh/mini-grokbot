@@ -26,10 +26,8 @@ import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/wo
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
-import {
-  dropActiveSnapshotsForTopicRewindInTx,
-  teardownSandboxDirsSafe,
-} from "./snapshot-operations.js";
+import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
+import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
 
 export function createTopicOp(
   ctx: DeskRuntimeContext,
@@ -584,7 +582,12 @@ export function rewindCheckpointOp(
       affectedWorkerIds.push(cp.taskId);
     }
 
-    const droppedSnapshots = dropActiveSnapshotsForTopicRewindInTx(ctx.store, cp.topicId);
+    const droppedSnapshots = collectCascadingRewindSubtreeInTx(ctx.store, {
+      topicId: cp.topicId,
+      checkpointCreatedAt: cp.createdAt,
+      rewoundThreadIds: affectedWorkerIds,
+    });
+    affectedWorkerIds.push(...droppedSnapshots.pausedThreadIds);
 
     return {
       ok: true as const,

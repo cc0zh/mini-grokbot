@@ -83,6 +83,7 @@ import {
   refreshSnapshotStateOp,
 } from "./snapshot-operations.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
+import { settleSubagentTurnOp } from "./subagent-operations.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 import {
   cancelWorkflowOp,
@@ -135,7 +136,12 @@ export class DeskCoordinator {
       runGuarded: (label, fn) => this.runGuarded(label, fn),
       spawnDelegatedTurn: (workerSessionId, task, ownerKind) =>
         this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind),
-      onTurnSettled: (threadId, status) => handleWorkerTurnSettledOp(this.ctx, threadId, status),
+      onTurnSettled: async (threadId, status) => {
+        const handledBySubagent = await settleSubagentTurnOp(this.ctx, threadId, status);
+        if (!handledBySubagent) {
+          await handleWorkerTurnSettledOp(this.ctx, threadId, status);
+        }
+      },
     };
     this.engine = createSessionTurnEngine(this.ctx);
     this.scheduleRunner = new ScheduleRunner({

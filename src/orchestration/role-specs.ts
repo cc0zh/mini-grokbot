@@ -456,7 +456,7 @@ function createDataPlaneRoleSpec(): RoleSpec {
       });
 
       const baselineManifest =
-        capabilities.captureWorkspaceCheckpoint && !loaded.activeSnapshot
+        capabilities.captureWorkspaceCheckpoint && !loaded.activeSnapshot && loaded.worker.depth < 2
           ? snapshotBaselineBlobs(loaded.topic.workspacePath)
           : null;
       const createdMemoryIds: string[] = [];
@@ -521,7 +521,7 @@ function createDataPlaneRoleSpec(): RoleSpec {
           });
         },
         resolveParentNoticeInTx: ({ settledEpoch, translated, defaultNotice, nowIso }) => {
-          if (loaded.workflowRunId) return null;
+          if (loaded.worker.depth >= 2 || loaded.workflowRunId) return null;
           return resolveTurnParentNotice({
             ctx,
             threadId: loaded.worker.id,
@@ -585,7 +585,11 @@ function createDataPlaneRoleSpec(): RoleSpec {
 
       let preparedCompletion: PreparedTaskCompletion | null = null;
       let finalReceipt = synthesized.receipt;
-      if (capabilities.captureWorkspaceCheckpoint && prepared.internalState.baselineManifest) {
+      if (
+        capabilities.captureWorkspaceCheckpoint &&
+        prepared.internalState.baselineManifest &&
+        worker.depth < 2
+      ) {
         preparedCompletion = prepareTaskCompletionCheckpoint(ctx, {
           worker,
           topic,
@@ -648,7 +652,10 @@ function createDataPlaneRoleSpec(): RoleSpec {
         preparedCompletion,
         ...(synthesized.decisionOptions ? { decisionOptions: synthesized.decisionOptions } : {}),
         ...(askRelay ? { askRelay } : {}),
-        escalated: Boolean(prepared.internalState.workflowRunId) || synthesized.escalated,
+        escalated:
+          worker.depth >= 2 ||
+          Boolean(prepared.internalState.workflowRunId) ||
+          synthesized.escalated,
         childDispatches: [],
         createdAttentionId: null,
         retryBudget,
