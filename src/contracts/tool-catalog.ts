@@ -362,6 +362,17 @@ export const TOOL_CATALOG = Object.freeze({
     delegatedPolicy: "allow",
     maxCallerDepth: 1,
   }),
+  spawn_subagent: Object.freeze({
+    id: "spawn_subagent",
+    label: "派生子代理",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在派生子代理",
+    detailField: "brief",
+    workerBuiltIn: true,
+    delegatedPolicy: "allow",
+    maxCallerDepth: 1,
+  }),
 } satisfies Record<string, ToolCatalogEntry>);
 
 export type ToolCatalogMap = typeof TOOL_CATALOG;

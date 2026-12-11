@@ -199,6 +199,21 @@ export const stageLoopNodeSchema = z.strictObject({
   notes: z.array(stageLoopNodeNoteSchema).default([]),
 });
 
+export const stageSubagentModeSchema = z.enum(["scout", "subworker"]);
+
+export const stageSubagentSummarySchema = z.strictObject({
+  threadId: id,
+  name: nonblankText,
+  mode: stageSubagentModeSchema,
+  status: z.string(),
+  snapshotId: id.nullable().default(null),
+  summary: z.string().default(""),
+  blocker: z.string().nullable().default(null),
+  receiptIds: z.array(id).default([]),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+
 export const stageLoopItemSchema = z.strictObject({
   taskId: id,
   topicId: id.optional(),
@@ -221,6 +236,7 @@ export const stageLoopItemSchema = z.strictObject({
   nodes: z.array(stageLoopNodeSchema),
   linkedFiles: z.array(z.string()),
   checkpoints: z.array(checkpointSchema),
+  subagents: z.array(stageSubagentSummarySchema).default([]),
 });
 
 export const stageLoopCountsSchema = z.strictObject({
@@ -395,6 +411,8 @@ export type FileExplainEntry = z.infer<typeof fileExplainEntrySchema>;
 export type WorkspaceEntry = z.infer<typeof workspaceEntrySchema>;
 export type WorkspacePreview = z.infer<typeof workspacePreviewSchema>;
 export type StageLoopStatusBucket = z.infer<typeof stageLoopStatusBucketSchema>;
+export type StageSubagentMode = z.infer<typeof stageSubagentModeSchema>;
+export type StageSubagentSummary = z.infer<typeof stageSubagentSummarySchema>;
 export type StageLoopNode = z.infer<typeof stageLoopNodeSchema>;
 export type StageLoopItem = z.infer<typeof stageLoopItemSchema>;
 export type StageLoopCounts = z.infer<typeof stageLoopCountsSchema>;

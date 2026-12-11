@@ -7,6 +7,8 @@ import {
   type StageLoopNode,
   type StageLoopStatusBucket,
   type StageLoopView,
+  type StageSubagentMode,
+  type StageSubagentSummary,
   type TaskMeta,
   type Topic,
   topicSchema,
@@ -220,6 +222,59 @@ function registerObservedStages(
   }
 }
 
+function resolveSubagentMode(
+  db: DatabaseSync,
+  row: Row,
+  snapshotId: string | null,
+): StageSubagentMode {
+  if (snapshotId) {
+    const snap = stmt(db, "SELECT sandbox_mode FROM snapshots WHERE id = ?").get(snapshotId);
+    if (snap?.sandbox_mode === "cow_isolated") return "subworker";
+    if (snap?.sandbox_mode === "readonly_shared") return "scout";
+  }
+  const latestSnap = stmt(
+    db,
+    "SELECT sandbox_mode FROM snapshots WHERE owner_thread_id = ? ORDER BY created_at DESC LIMIT 1",
+  ).get(String(row.id));
+  return latestSnap?.sandbox_mode === "cow_isolated" ? "subworker" : "scout";
+}
+
+function buildSubagentsByParent(
+  db: DatabaseSync,
+  childRows: readonly Row[],
+): Map<string, StageSubagentSummary[]> {
+  const byParent = new Map<string, StageSubagentSummary[]>();
+  for (const row of childRows) {
+    const parentId = row.parent_thread_id ? String(row.parent_thread_id) : "";
+    if (!parentId) continue;
+    const threadId = String(row.id);
+    const snapshotId = row.active_snapshot_id ? String(row.active_snapshot_id) : null;
+    const receipt = row.last_receipt_json
+      ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
+      : null;
+    const receiptRows = stmt(
+      db,
+      "SELECT receipt_id FROM tool_receipts WHERE thread_id = ? ORDER BY created_at DESC, seq DESC LIMIT 12",
+    ).all(threadId);
+    const entry: StageSubagentSummary = {
+      threadId,
+      name: String(row.name),
+      mode: resolveSubagentMode(db, row, snapshotId),
+      status: String(row.worker_state ?? "idle"),
+      snapshotId,
+      summary: receipt?.summary ?? "",
+      blocker: receipt?.blocker ?? null,
+      receiptIds: receiptRows.map((r) => String(r.receipt_id)),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+    const bucket = byParent.get(parentId);
+    if (bucket) bucket.push(entry);
+    else byParent.set(parentId, [entry]);
+  }
+  return byParent;
+}
+
 function buildStageLoopItem(input: {
   w: Row;
   wTopic: Topic;
@@ -228,6 +283,7 @@ function buildStageLoopItem(input: {
   stageCounts: Record<string, number>;
   combinedStages: string[];
   nowMs: number;
+  subagents: StageSubagentSummary[];
 }): StageLoopItem {
   const { w, wTopic, lookups, counts, stageCounts, combinedStages, nowMs } = input;
   const taskId = String(w.id);
@@ -291,6 +347,7 @@ function buildStageLoopItem(input: {
     nodes: [...nodeByStage.values()],
     linkedFiles: [...new Set(taskCheckpoints.flatMap((cp) => cp.files.map((f) => f.path)))],
     checkpoints: taskCheckpoints,
+    subagents: input.subagents,
   };
 }
 
@@ -325,7 +382,15 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
   const items: StageLoopItem[] = [];
   const nowMs = Date.now();
 
+  const topLevelWorkers: Row[] = [];
+  const childWorkers: Row[] = [];
   for (const w of workerRows) {
+    if (Number(w.depth ?? 1) >= 2) childWorkers.push(w);
+    else topLevelWorkers.push(w);
+  }
+  const subagentsByParent = buildSubagentsByParent(db, childWorkers);
+
+  for (const w of topLevelWorkers) {
     const wTopic = topicById.get(String(w.topic_id));
     if (!wTopic) continue;
     items.push(
@@ -337,6 +402,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
         stageCounts,
         combinedStages,
         nowMs,
+        subagents: subagentsByParent.get(String(w.id)) ?? [],
       }),
     );
   }

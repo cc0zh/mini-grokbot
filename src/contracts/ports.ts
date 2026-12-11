@@ -15,6 +15,8 @@ import type { MemoryItem, MemorySummaryItem } from "./memory-schemas.js";
 import type {
   InspectReceiptInput,
   ReplyWorkerAskInput,
+  SpawnSubagentInput,
+  SpawnSubagentResult,
   StaleReadNotice,
   ToolExecutionCapture,
   ToolReceiptReplayRow,
@@ -216,6 +218,7 @@ export interface DataPlaneToolHandlers {
     attentionItemId?: string;
     code?: string;
   };
+  spawnSubagent?(input: SpawnSubagentInput): Promise<SpawnSubagentResult> | SpawnSubagentResult;
   updateTaskProgress?(input: {
     stage?: string;
     bounce?: boolean;
