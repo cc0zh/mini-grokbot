@@ -262,6 +262,12 @@
       "read_write_conflict",
       "live_workspace_drift"
     ],
+    "snapshotDiffChangeKindSchema": [
+      "added",
+      "modified",
+      "deleted",
+      "unchanged"
+    ],
     "snapshotSandboxModeSchema": [
       "readonly_shared",
       "cow_isolated"

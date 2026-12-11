@@ -230,7 +230,7 @@ function readBranchFile(
   const sandboxDir = chain.find((node) => Boolean(node.sandboxRelDir))?.sandboxRelDir ?? null;
   if (sandboxDir && existsSync(sandboxDir)) {
     const safe = resolveSafeWorkspacePath(sandboxDir, relPath);
-    if (safe.ok && existsSync(safe.absPath)) {
+    if (safe.ok) {
       return { file: readBoundedFile(safe.absPath), resolvedSandboxDir: sandboxDir };
     }
   }

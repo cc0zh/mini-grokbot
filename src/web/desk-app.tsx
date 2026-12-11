@@ -8,8 +8,10 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { MotionConfig } from "motion/react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { DeskSnapshotFileDiffResponse } from "../contracts/index.js";
 import { AttentionRail } from "./desk/AttentionRail.js";
+import type { BranchDiffPreviewState } from "./desk/BranchDiffView.js";
 import { CommandPalette } from "./desk/CommandPalette.js";
 import { ComposerBar } from "./desk/ComposerBar.js";
 import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
@@ -18,7 +20,7 @@ import { getWorkerStateDisplay } from "./desk/meta.js";
 import { patchStoredDeskNavState, readStoredDeskNavState } from "./desk/parsers.js";
 import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
-import { StageLoopView } from "./desk/StageLoopView.js";
+import { type BranchFileDiffSelection, StageLoopView } from "./desk/StageLoopView.js";
 import { TimelineView } from "./desk/TimelineView.js";
 import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
 import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
@@ -43,6 +45,115 @@ function useDraftBuffer(activeThreadId: string) {
     });
   }, []);
   return { draft, setDraft, clearDraft };
+}
+
+interface WorkflowFocusState {
+  runId: string;
+  nodeId: string | null;
+}
+
+interface BranchDiffDataState {
+  branchLabel: string;
+  loading: boolean;
+  error: string | null;
+  data: DeskSnapshotFileDiffResponse | null;
+}
+
+function useWorkflowUiState(params: {
+  currentProjectId: string;
+  getSnapshotFileDiff: (
+    topicId: string,
+    snapshotId: string,
+    path: string,
+  ) => Promise<DeskSnapshotFileDiffResponse>;
+  promoteWorkflowBranch: (
+    workflowRunId: string,
+    branchKey: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onSelectTopic: (topicId: string) => void;
+  onEnterStageLoop: () => void;
+  onOpenWorkspaceForDiff: () => void;
+}) {
+  const {
+    currentProjectId,
+    getSnapshotFileDiff,
+    promoteWorkflowBranch,
+    onSelectTopic,
+    onEnterStageLoop,
+    onOpenWorkspaceForDiff,
+  } = params;
+  const [workflowFocus, setWorkflowFocus] = useState<WorkflowFocusState | null>(null);
+  const [diffState, setDiffState] = useState<BranchDiffDataState | null>(null);
+  const diffSeqRef = useRef(0);
+
+  const clearBranchDiff = useCallback(() => {
+    diffSeqRef.current += 1;
+    setDiffState(null);
+  }, []);
+
+  useEffect(() => {
+    void currentProjectId;
+    clearBranchDiff();
+  }, [clearBranchDiff, currentProjectId]);
+
+  const handleInspectWorkflow = useCallback(
+    (topicId: string, workflowRunId: string, joinNodeId: string | null) => {
+      onSelectTopic(topicId);
+      setWorkflowFocus({ runId: workflowRunId, nodeId: joinNodeId });
+      onEnterStageLoop();
+    },
+    [onEnterStageLoop, onSelectTopic],
+  );
+
+  const handleClearWorkflowFocus = useCallback(() => {
+    setWorkflowFocus(null);
+  }, []);
+
+  const handleSelectBranchFileDiff = useCallback(
+    (req: BranchFileDiffSelection) => {
+      const seq = ++diffSeqRef.current;
+      onOpenWorkspaceForDiff();
+      setDiffState({ branchLabel: req.branchLabel, loading: true, error: null, data: null });
+      void getSnapshotFileDiff(req.topicId, req.snapshotId, req.path)
+        .then((data) => {
+          if (diffSeqRef.current !== seq) return;
+          setDiffState({ branchLabel: req.branchLabel, loading: false, error: null, data });
+        })
+        .catch((err: unknown) => {
+          if (diffSeqRef.current !== seq) return;
+          setDiffState({
+            branchLabel: req.branchLabel,
+            loading: false,
+            error: err instanceof Error ? err.message : "无法读取分支文件差异",
+            data: null,
+          });
+        });
+    },
+    [getSnapshotFileDiff, onOpenWorkspaceForDiff],
+  );
+
+  const handlePromoteWorkflowBranch = useCallback(
+    async (workflowRunId: string, branchKey: string) => {
+      const res = await promoteWorkflowBranch(workflowRunId, branchKey);
+      if (res.ok) clearBranchDiff();
+      return res;
+    },
+    [clearBranchDiff, promoteWorkflowBranch],
+  );
+
+  const branchDiff: BranchDiffPreviewState | null = diffState
+    ? { ...diffState, onClose: clearBranchDiff }
+    : null;
+
+  return {
+    workflowFocus,
+    branchDiff,
+    clearBranchDiff,
+    handleInspectWorkflow,
+    handleClearWorkflowFocus,
+    handleSelectBranchFileDiff,
+    handlePromoteWorkflowBranch,
+  };
 }
 
 export function CommandDeskApp({
@@ -129,6 +240,25 @@ export function CommandDeskApp({
     [store],
   );
 
+  const handleEnterStageLoop = useCallback(() => {
+    setRequestedFilePath(null);
+    setViewMode("stage-loop");
+  }, []);
+
+  const handleOpenWorkspaceForDiff = useCallback(() => {
+    setMemoryDrawerOpen(false);
+    setWorkspaceOpen(true);
+  }, []);
+
+  const workflowUi = useWorkflowUiState({
+    currentProjectId,
+    getSnapshotFileDiff: store.api.getSnapshotFileDiff,
+    promoteWorkflowBranch: store.promoteWorkflowBranch,
+    onSelectTopic: store.setSelectedTopicId,
+    onEnterStageLoop: handleEnterStageLoop,
+    onOpenWorkspaceForDiff: handleOpenWorkspaceForDiff,
+  });
+
   return (
     <MotionConfig reducedMotion="user">
       <div className="surface-shell flex h-full w-full overflow-hidden text-foreground">
@@ -193,7 +323,12 @@ export function CommandDeskApp({
                 void store.selectThread("secretary");
               }}
               onHandoff={() => void store.handoffSession(store.activeThreadId, "手动滚动交接")}
-              onChangeViewMode={setViewMode}
+              onChangeViewMode={(mode) => {
+                if (mode === "stage-loop" && currentProjectId) {
+                  store.setSelectedTopicId(currentProjectId);
+                }
+                setViewMode(mode);
+              }}
               onToggleMemoryDrawer={() => {
                 setMemoryDrawerOpen((prev) => {
                   const next = !prev;
@@ -215,8 +350,16 @@ export function CommandDeskApp({
                 topicId={currentProjectId}
                 v2RefreshTick={store.v2RefreshTick}
                 getStageLoopView={store.api.getStageLoopView}
+                focusedWorkflowRunId={workflowUi.workflowFocus?.runId ?? null}
+                focusedWorkflowNodeId={workflowUi.workflowFocus?.nodeId ?? null}
+                onSelectBranchFileDiff={workflowUi.handleSelectBranchFileDiff}
+                onPromoteWorkflowBranch={workflowUi.handlePromoteWorkflowBranch}
+                onCancelWorkflow={store.cancelWorkflow}
+                onClearWorkflowFocus={workflowUi.handleClearWorkflowFocus}
                 onJumpToOrigin={handleJumpToOrigin}
                 onOpenFile={(relPath) => {
+                  workflowUi.clearBranchDiff();
+                  setMemoryDrawerOpen(false);
                   setRequestedFilePath(relPath);
                   setWorkspaceOpen(true);
                 }}
@@ -312,6 +455,7 @@ export function CommandDeskApp({
                     void store.resolveAttention(item, decision, note)
                   }
                   onSelectThread={(threadId) => void store.selectThread(threadId)}
+                  onInspectWorkflow={workflowUi.handleInspectWorkflow}
                 />
 
                 <ComposerBar
@@ -365,6 +509,7 @@ export function CommandDeskApp({
             topic={currentProject}
             v2RefreshTick={store.v2RefreshTick}
             requestedFilePath={requestedFilePath}
+            branchDiff={workflowUi.branchDiff}
             onClose={() => setWorkspaceOpen(false)}
             onOpenProjectSettings={(topicId) => setEditingTopicId(topicId)}
             getWorkspaceTree={store.api.getWorkspaceTree}
@@ -486,10 +631,11 @@ function deriveDeskViewState(
     store.session?.session.sessionKind === "worker" ? store.session.session : null;
   const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
   const currentProjectId =
-    activeWorker?.topicId ??
-    activeStandalone?.topicId ??
-    store.selectedTopicId ??
-    activeTopics[0]?.id ??
+    (viewMode === "stage-loop" ? store.selectedTopicId : "") ||
+    activeWorker?.topicId ||
+    activeStandalone?.topicId ||
+    store.selectedTopicId ||
+    activeTopics[0]?.id ||
     "";
   const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
   const activeHandoffSummary =
