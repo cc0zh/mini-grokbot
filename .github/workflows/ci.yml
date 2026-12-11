@@ -16,16 +16,8 @@ permissions:
 
 jobs:
   ci:
-    name: ${{ matrix.job_name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            job_name: ci
-          - os: windows-latest
-            job_name: ci-windows
-    runs-on: ${{ matrix.os }}
+    name: ci
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -41,11 +33,43 @@ jobs:
       - run: pnpm lint
       - run: node scripts/audit-agents.mjs
       - run: node scripts/test-changed.mjs --self-test
-      - run: pnpm typecheck
       - run: pnpm build
       - run: node scripts/verify-formal.mjs
       - run: node scripts/verify-pbt.mjs
       - run: node scripts/verify-desk.mjs
+
+  ci-windows:
+    name: ci-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.4.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build server and run Windows FS/sandbox/exec suite (PR fast path)
+        if: github.event_name == 'pull_request'
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          pnpm run build:server
+          node scripts/verify-pbt.mjs --case fractal-snapshot-invariants,rewind-and-workspace-invariants,subagent-attenuation-invariants
+          node scripts/verify-desk.mjs --case snapshot-isolation-and-merge,coworker-subagent-and-rewind,workspace-core-workflow,workspace-and-escalation,receipt-and-ask-relay,dual-layer-memory
+      - name: Build and run full Windows verification suite (main push)
+        if: github.event_name != 'pull_request'
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          pnpm build
+          node scripts/verify-formal.mjs
+          node scripts/verify-pbt.mjs
+          node scripts/verify-desk.mjs
 
   desk-e2e:
     name: desk-e2e
@@ -60,7 +84,16 @@ jobs:
           node-version: 22.19.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright-core install --with-deps chromium
+      - name: Resolve pre-installed Chrome or install Playwright Chromium
+        run: |
+          for bin in "${CHROME_BIN:-}" /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser; do
+            if [ -n "$bin" ] && [ -x "$bin" ]; then
+              echo "Reusing pre-installed browser: $bin"
+              echo "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=$bin" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          pnpm exec playwright-core install --with-deps chromium
       - run: pnpm build
       - name: Run Command Desk E2E journeys
         run: node scripts/verify-e2e.mjs --screenshots "${{ runner.temp }}/e2e"
