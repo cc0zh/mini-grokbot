@@ -170,7 +170,9 @@ export default async function verifyKernelSteerAndHandoff() {
       }
 
       // Worker turns
-      const toolResultCount = msgs.filter((m) => m.role === "tool").length;
+      const lastUserIdx = msgs.findLastIndex((m) => m.role === "user");
+      const currentTurnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
+      const toolResultCount = currentTurnMsgs.filter((m) => m.role === "tool").length;
       if (lastUserText.includes("WORKER_PHASE_ZOMBIE_FENCE")) {
         if (toolResultCount === 0) {
           chunk({

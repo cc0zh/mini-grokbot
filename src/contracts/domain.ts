@@ -44,6 +44,7 @@ export const mailboxSignalKindSchema = z.enum([
   "steered_receipt",
   "parent_notice",
   "worker_dispatch",
+  "worker_ask_relay",
 ]);
 export type MailboxSignalKind = z.infer<typeof mailboxSignalKindSchema>;
 
@@ -144,6 +145,10 @@ export const secretaryControlToolIdSchema = z.enum([
   "steer_worker",
   "stop_worker",
   "get_worker_receipt",
+  "session_stats",
+  "session_activity",
+  "session_read",
+  "reply_worker_ask",
   "manage_schedule",
   "list_topics",
 ]);
@@ -154,6 +159,11 @@ export const secretaryToolIdSchema = z.enum([
   "steer_worker",
   "stop_worker",
   "get_worker_receipt",
+  "session_stats",
+  "session_activity",
+  "session_read",
+  "inspect_receipt",
+  "reply_worker_ask",
   "manage_schedule",
   "list_topics",
   "memory_search",
@@ -173,9 +183,9 @@ export const workerToolIdSchema = z.enum([
   "grep_project_files",
   "find_project_files",
   "run_project_script",
+  "inspect_receipt",
   "update_task_progress",
-  "request_user_decision",
-  "escalate_to_secretary",
+  "ask",
 ]);
 
 export const workerReceiptStatusSchema = z.enum([

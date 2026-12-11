@@ -34,6 +34,17 @@ import {
   runWriteProjectFileTool,
 } from "./project-tools.js";
 import {
+  RECEIPT_TOOL_PARSERS,
+  RECEIPT_TOOL_SCHEMAS,
+  type ReceiptToolRuntimeContext,
+  runAskTool,
+  runInspectReceiptTool,
+  runReplyWorkerAskTool,
+  runSessionActivityTool,
+  runSessionReadTool,
+  runSessionStatsTool,
+} from "./receipt-tools.js";
+import {
   runCreateTopicTool,
   runDispatchWorkerTool,
   runGetWorkerReceiptTool,
@@ -45,26 +56,15 @@ import {
   SECRETARY_TOOL_SCHEMAS,
   type SecretaryToolContext,
 } from "./secretary-tools.js";
-import { normalizeRequestUserDecisionArgs } from "./tool-arg-normalizers.js";
 
 export type { SecretaryToolContext };
 
-export interface ToolContext extends ProjectToolRuntimeContext, MemoryToolRuntimeContext {
+export interface ToolContext
+  extends ProjectToolRuntimeContext,
+    MemoryToolRuntimeContext,
+    ReceiptToolRuntimeContext {
   webSearch?(query: string): Promise<unknown> | unknown;
   webFetch?(url: string): Promise<unknown> | unknown;
-  requestUserDecision?(input: { question: string; options?: string[]; summary?: string }): {
-    accepted: boolean;
-    recorded: boolean;
-  };
-  escalateToSecretary?(input: {
-    reason: string;
-    targetTopicHint?: string;
-    suggestedAction?: string;
-  }): {
-    accepted: boolean;
-    attentionItemId?: string;
-    code?: string;
-  };
   beforeToolExecution?: (toolName: string) => Promise<void>;
 }
 
@@ -81,16 +81,6 @@ type ToolDefinition = Omit<AgentTool, "execute"> & {
 
 const webSearchToolArgs = z.strictObject({ query: z.string().min(1) });
 const webFetchToolArgs = z.strictObject({ url: z.string().min(1) });
-const requestUserDecisionArgs = z.strictObject({
-  question: z.string().trim().min(1).max(300),
-  options: z.array(z.string().trim().min(1).max(120)).max(4).optional(),
-  summary: z.string().trim().min(1).max(300).optional(),
-});
-const escalateToSecretaryArgs = z.strictObject({
-  reason: z.string().trim().min(1).max(300),
-  targetTopicHint: z.string().trim().min(1).max(120).optional(),
-  suggestedAction: z.string().trim().min(1).max(240).optional(),
-});
 
 const TOOL_REGISTRY = Object.freeze({
   create_topic: Object.freeze({
@@ -248,34 +238,6 @@ const TOOL_REGISTRY = Object.freeze({
       };
     },
   } satisfies ToolDefinition),
-  request_user_decision: Object.freeze({
-    name: "request_user_decision",
-    label: "请求用户拍板",
-    risk: "control",
-    executionMode: "sequential",
-    progressPhrase: "正在请求用户拍板",
-    description:
-      "当任务遇到明显歧义、互斥方案或需要用户拍板后才能继续推进时，结构化上报卡点问题与 2–3 个可选方案，挂起任务等待用户拍板。",
-    parameters: z.toJSONSchema(requestUserDecisionArgs, { io: "input" }),
-    prepareArguments: (args: unknown) =>
-      requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args)),
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("request_user_decision");
-      const parsed = requestUserDecisionArgs.parse(normalizeRequestUserDecisionArgs(args));
-      const result = context.requestUserDecision
-        ? context.requestUserDecision({
-            question: parsed.question,
-            ...(parsed.options ? { options: parsed.options } : {}),
-            ...(parsed.summary ? { summary: parsed.summary } : {}),
-          })
-        : { accepted: false, recorded: false };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: !result.accepted,
-      };
-    },
-  } satisfies ToolDefinition),
   list_project_files: Object.freeze({
     name: "list_project_files",
     label: "列出项目文件",
@@ -367,32 +329,77 @@ const TOOL_REGISTRY = Object.freeze({
     prepareArguments: PROJECT_TOOL_PARSERS.updateTaskProgress,
     execute: (context: AnyToolContext, args: unknown) => runUpdateTaskProgressTool(context, args),
   } satisfies ToolDefinition),
-  escalate_to_secretary: Object.freeze({
-    name: "escalate_to_secretary",
-    label: "上浮至秘书协同",
+  inspect_receipt: Object.freeze({
+    name: "inspect_receipt",
+    label: "查看存根切片",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在查看工具存根详情",
+    description:
+      "按需无损切片读取历史工具执行存根的完整输出（支持 offset_line/limit_lines、tail_lines 或 grep 过滤）。",
+    parameters: RECEIPT_TOOL_SCHEMAS.inspectReceipt,
+    prepareArguments: RECEIPT_TOOL_PARSERS.inspectReceipt,
+    execute: (context: AnyToolContext, args: unknown) => runInspectReceiptTool(context, args),
+  } satisfies ToolDefinition),
+  ask: Object.freeze({
+    name: "ask",
+    label: "发起提问或求助",
     risk: "control",
     executionMode: "sequential",
-    progressPhrase: "正在上浮至秘书协同",
+    progressPhrase: "正在发起提问",
     description:
-      "当遇到需要跨主题引用、跨主题对齐或超出本主题权限边界的诉求时，将其结构化上浮给全局秘书协调，绝不越权访问其他主题。",
-    parameters: z.toJSONSchema(escalateToSecretaryArgs, { io: "input" }),
-    prepareArguments: (args: unknown) => escalateToSecretaryArgs.parse(args),
-    async execute(context: AnyToolContext, args: unknown) {
-      await context.beforeToolExecution?.("escalate_to_secretary");
-      const parsed = escalateToSecretaryArgs.parse(args);
-      const result = context.escalateToSecretary
-        ? context.escalateToSecretary({
-            reason: parsed.reason,
-            ...(parsed.targetTopicHint ? { targetTopicHint: parsed.targetTopicHint } : {}),
-            ...(parsed.suggestedAction ? { suggestedAction: parsed.suggestedAction } : {}),
-          })
-        : { accepted: false };
-      return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
-        details: result,
-        isError: !result.accepted,
-      };
-    },
+      "遇到卡点、歧义、报错或需拍板时发起结构化提问（可附 options、receipt_ids；由秘书托管时默认先由秘书排障回复，若确需人类拍板可传 must_ask_human: true）。",
+    parameters: RECEIPT_TOOL_SCHEMAS.ask,
+    prepareArguments: RECEIPT_TOOL_PARSERS.ask,
+    execute: (context: AnyToolContext, args: unknown) => runAskTool(context, args),
+  } satisfies ToolDefinition),
+  session_stats: Object.freeze({
+    name: "session_stats",
+    label: "巡检会话健康度",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在检查会话健康度",
+    description:
+      "只读查看目标会话的健康度脉冲、高频工具榜、失败次数、空闲时长及确定性异常信号（如 repeated_failure_streak）。",
+    parameters: RECEIPT_TOOL_SCHEMAS.sessionStats,
+    prepareArguments: RECEIPT_TOOL_PARSERS.sessionStats,
+    execute: (context: AnyToolContext, args: unknown) => runSessionStatsTool(context, args),
+  } satisfies ToolDefinition),
+  session_activity: Object.freeze({
+    name: "session_activity",
+    label: "巡检工具活动流",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在查看工具活动记录",
+    description:
+      "只读查询目标会话最近的 tool_receipts 轻量活动流（不含原始输出正文），用于快速定位失败存根 ID。",
+    parameters: RECEIPT_TOOL_SCHEMAS.sessionActivity,
+    prepareArguments: RECEIPT_TOOL_PARSERS.sessionActivity,
+    execute: (context: AnyToolContext, args: unknown) => runSessionActivityTool(context, args),
+  } satisfies ToolDefinition),
+  session_read: Object.freeze({
+    name: "session_read",
+    label: "只读查看会话对话",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在读取会话对话摘要",
+    description:
+      "只读查看目标会话的状态、待处理提问与最近 user/assistant 纯文本对话（绝不返回 toolCall/toolResult）。",
+    parameters: RECEIPT_TOOL_SCHEMAS.sessionRead,
+    prepareArguments: RECEIPT_TOOL_PARSERS.sessionRead,
+    execute: (context: AnyToolContext, args: unknown) => runSessionReadTool(context, args),
+  } satisfies ToolDefinition),
+  reply_worker_ask: Object.freeze({
+    name: "reply_worker_ask",
+    label: "回复或升级提问",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在处理执行助手提问",
+    description:
+      "针对 Worker 通过 ask 发起的提问：选择 action='answer' 直接回复并解封 Worker 继续执行，或选择 action='escalate_to_human' 升级为人类待办审批。",
+    parameters: RECEIPT_TOOL_SCHEMAS.replyWorkerAsk,
+    prepareArguments: RECEIPT_TOOL_PARSERS.replyWorkerAsk,
+    execute: (context: AnyToolContext, args: unknown) => runReplyWorkerAskTool(context, args),
   } satisfies ToolDefinition),
 });
 

@@ -687,6 +687,7 @@ export interface RoleCapabilities {
     readonly maxToolCalls: number;
   };
   readonly compactionStrategy: CompactionStrategy;
+  readonly supportsAskRelay: boolean;
   readonly captureWorkspaceCheckpoint: boolean;
   readonly recordStructuredReceipt: boolean;
   readonly emitParentNoticeOnDelegatedEnd: boolean;
@@ -697,6 +698,7 @@ export interface RoleCapabilities {
 const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
   livenessDefaults: Object.freeze({ maxLlmTurns: 32, maxToolCalls: 64 }),
   compactionStrategy: "in_place",
+  supportsAskRelay: false,
   captureWorkspaceCheckpoint: false,
   recordStructuredReceipt: false,
   emitParentNoticeOnDelegatedEnd: false,
@@ -712,6 +714,7 @@ const STANDALONE_CAPABILITIES: RoleCapabilities = Object.freeze({
 const DATA_PLANE_CAPABILITIES: RoleCapabilities = Object.freeze({
   livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
   compactionStrategy: "in_place",
+  supportsAskRelay: true,
   captureWorkspaceCheckpoint: true,
   recordStructuredReceipt: true,
   emitParentNoticeOnDelegatedEnd: true,

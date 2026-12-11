@@ -11,6 +11,14 @@ import type {
 } from "./domain.js";
 import type { DeskBlockedToolAttempt } from "./http-types.js";
 import type { MemoryItem, MemorySummaryItem } from "./memory-schemas.js";
+import type {
+  InspectReceiptInput,
+  ReplyWorkerAskInput,
+  StaleReadNotice,
+  ToolExecutionCapture,
+  ToolReceiptReplayRow,
+  WorkerAskInput,
+} from "./receipt-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
 
@@ -38,6 +46,7 @@ export interface DeskSituationSnapshot {
 export type DeskQueuedUpdateKind =
   | "worker_done"
   | "worker_waiting_user"
+  | "worker_ask"
   | "worker_stalled"
   | "worker_error"
   | "worker_interrupted"
@@ -55,6 +64,8 @@ export interface DeskQueuedUpdate {
   blocker: string | null;
   needsUserInput?: string | null;
   decisionOptions?: readonly string[];
+  askId?: string | null;
+  receiptIds?: readonly string[];
   retryBudget?: number;
   checkpointId?: string | null;
   originalTask?: string;
@@ -132,6 +143,16 @@ export interface ControlPlaneToolHandlers {
   stopWorker(input: { workerSessionId: string }): unknown;
   steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
+  sessionStats?(input: { threadId: string }): unknown;
+  sessionActivity?(input: { threadId: string; limit?: number }): unknown;
+  sessionRead?(input: {
+    threadId: string;
+    limit?: number;
+    messageId?: string;
+    offset?: number;
+  }): unknown;
+  inspectReceipt?(input: InspectReceiptInput): unknown;
+  replyWorkerAsk?(input: ReplyWorkerAskInput): unknown;
   manageSchedule(input: {
     action: "create" | "pause" | "resume" | "delete" | "list";
     topicId?: string;
@@ -174,12 +195,11 @@ export interface DataPlaneToolHandlers {
     topicId?: string;
     supersedesId?: string;
   }): unknown;
-  escalateToSecretary?(input: {
-    reason: string;
-    targetTopicHint?: string;
-    suggestedAction?: string;
-  }): {
+  inspectReceipt?(input: InspectReceiptInput): unknown;
+  ask?(input: WorkerAskInput): {
     accepted: boolean;
+    route: "secretary_relay" | "human_attention";
+    askId?: string;
     attentionItemId?: string;
     code?: string;
   };
@@ -276,6 +296,7 @@ export type TurnPromptContextSpec =
       isHumanTurn: boolean;
       memoryIndex: readonly MemorySummaryItem[];
       recentCheckpoints: readonly RawCheckpointRelay[];
+      staleReads?: readonly StaleReadNotice[];
       inputText: string;
     };
 
@@ -283,14 +304,13 @@ export interface EmpiricalTurnEvidence {
   readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
   readonly changedFiles: readonly string[];
   readonly verificationNotes: readonly string[];
-  readonly decisionRequest: {
+  readonly askRequest: {
     readonly question: string;
     readonly options: readonly string[];
-    readonly summary?: string;
-  } | null;
-  readonly escalationRequest: {
-    readonly reason: string;
-    readonly suggestedAction?: string;
+    readonly receiptIds: readonly string[];
+    readonly mustAskHuman: boolean;
+    readonly askId?: string;
+    readonly route?: "secretary_relay" | "human_attention";
   } | null;
 }
 
@@ -299,6 +319,7 @@ export interface AgentTurnExecutionRequest {
   threadId: string;
   trustLevel: "human" | "delegated";
   history: readonly Message[];
+  replayReceipts?: readonly ToolReceiptReplayRow[];
   handoffSummary: string | null;
   hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   promptSpec: TurnPromptContextSpec;
@@ -329,6 +350,7 @@ export interface AgentTurnExecutionResult {
     historyOmitted: number;
   };
   evidence: EmpiricalTurnEvidence;
+  toolExecutions?: readonly ToolExecutionCapture[];
 }
 
 export interface AgentTurnDriver {

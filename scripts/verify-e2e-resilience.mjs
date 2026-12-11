@@ -231,11 +231,11 @@ try {
     if (userStr.includes("需要拍板")) {
       await sseToolCalls(res, [
         {
-          name: "request_user_decision",
+          name: "ask",
           arguments: {
             question: "请选择后端系统设计面试方案的重点方向：",
             options: ["方案 A：高并发限流与熔断深度剖析", "方案 B：分布式一致性与事务实战"],
-            summary: "存在互斥方案，需用户先拍板后再落地项目文档",
+            must_ask_human: true,
           },
         },
       ]);

@@ -11,6 +11,8 @@ import {
   mintEpochFenceToken,
   type RunOwnerKind,
   type SessionKind,
+  type ToolExecutionCapture,
+  type ToolReceiptReplayRow,
   type Topic,
   type TurnPromptContextSpec,
   type TurnToolBindingSpec,
@@ -39,6 +41,15 @@ import {
   searchAgentMemoryOp,
   upsertAgentMemoryOp,
 } from "./memory-operations.js";
+import {
+  extractAskRelayFromEvidence,
+  handleReplyWorkerAskOp,
+  handleWorkerAskOp,
+  inspectReceiptForActor,
+  sessionActivityOp,
+  sessionReadOp,
+  sessionStatsOp,
+} from "./receipt-and-ask-ops.js";
 import { manageSchedule } from "./schedule-runner.js";
 import {
   commitPreparedTaskCompletionInTx,
@@ -111,11 +122,13 @@ export interface PreparedRoleTurn {
   readonly workerName: string | null;
   readonly parentThreadId: string | null;
   readonly history: readonly Message[];
+  readonly replayReceipts: readonly ToolReceiptReplayRow[];
   readonly handoffSummary: string | null;
   readonly hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   readonly promptSpec: TurnPromptContextSpec;
   readonly toolSpec: TurnToolBindingSpec;
   onToolActivityHook?(evt: DeskToolActivityEvent): void;
+  recordToolReceiptsInTx?(executions: readonly ToolExecutionCapture[]): void;
   commitArtifactsInTx(translated: TranslatedRoleTurn): {
     checkpointId: string | null;
     needsMirrorSync: boolean;
@@ -135,6 +148,12 @@ export interface TranslatedRoleTurn {
   readonly receipt: WorkerReceipt | null;
   readonly preparedCompletion: PreparedTaskCompletion | null;
   readonly decisionOptions?: readonly string[] | undefined;
+  readonly askRelay?: {
+    readonly askId: string;
+    readonly question: string;
+    readonly options: readonly string[];
+    readonly receiptIds: readonly string[];
+  } | null;
   readonly escalated: boolean;
   readonly childDispatches: ReadonlyArray<{
     readonly workerSessionId: string;
@@ -248,6 +267,17 @@ function buildControlPlaneToolHandlers(
         : { accepted: false, code: stopped.code };
     },
     getWorkerReceipt: (args) => getWorkerReceipt(ctx.store, args.workerSessionId),
+    sessionStats: (args) => sessionStatsOp(ctx, args.threadId),
+    sessionActivity: (args) => sessionActivityOp(ctx, args.threadId, args.limit),
+    sessionRead: (args) => sessionReadOp(ctx, args),
+    inspectReceipt: (args) =>
+      inspectReceiptForActor(ctx, {
+        actorRole: sessionKind,
+        actorThreadId: turn.threadId,
+        actorTopicId,
+        input: args,
+      }),
+    replyWorkerAsk: (args) => handleReplyWorkerAskOp(ctx, { fence: turnFence, input: args }),
     manageSchedule: (args) => {
       if (args.action === "list") {
         return manageSchedule(ctx.store, {
@@ -306,6 +336,7 @@ function buildDataPlaneToolHandlers(
   turn: EngineTurnDescriptor,
   worker: WorkerSession,
   topic: Topic,
+  parentThreadId: string | null,
   maxMemoryUpsertsPerTurn: number,
   createdMemoryIds: string[],
 ): DataPlaneToolHandlers {
@@ -368,35 +399,21 @@ function buildDataPlaneToolHandlers(
       if (res.ok) createdMemoryIds.push(res.item.id);
       return res;
     },
-    escalateToSecretary: (args) =>
-      withFencedTurn(
-        ctx,
-        workerFence,
-        () => {
-          const created = ctx.store.createAttentionItem({
-            type: "NEED_DECISION",
-            topicId: worker.topicId,
-            workerSessionId: worker.id,
-            payload: {
-              kind: "cross_topic_escalation",
-              reason: args.reason,
-              ...(args.targetTopicHint ? { targetTopicHint: args.targetTopicHint } : {}),
-              ...(args.suggestedAction ? { suggestedAction: args.suggestedAction } : {}),
-              summary: args.reason,
-              needs_user_input: args.suggestedAction ?? args.reason,
-            },
-          });
-          return { accepted: true, attentionItemId: created.id };
-        },
-        { accepted: false, code: "stale_epoch" },
-        (res) => {
-          ctx.emitUpdate("attention_updated", {
-            topicId: worker.topicId,
-            workerSessionId: worker.id,
-            attentionItemId: res.attentionItemId,
-          });
-        },
-      ),
+    inspectReceipt: (args) =>
+      inspectReceiptForActor(ctx, {
+        actorRole: "worker",
+        actorThreadId: worker.id,
+        actorTopicId: topic.id,
+        input: args,
+      }),
+    ask: (args) =>
+      handleWorkerAskOp(ctx, {
+        worker,
+        topic,
+        parentThreadId,
+        fence: workerFence,
+        input: args,
+      }),
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
@@ -451,6 +468,7 @@ function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): Ro
         workerName: null,
         parentThreadId: null,
         history: loaded.history,
+        replayReceipts: [],
         handoffSummary: loaded.handoffSummary,
         hardRules: loaded.hardRules,
         promptSpec: {
@@ -591,6 +609,8 @@ function createDataPlaneRoleSpec(): RoleSpec {
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
         const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
         const recalled = recallMemoryForPrompt(ctx, topic.id);
+        const replayReceipts = ctx.store.receipts.listReplayReceipts(worker.id);
+        const staleReads = ctx.store.receipts.detectStaleReads(worker.id, topic.workspacePath);
         ctx.store.tasks.touchHeartbeat(worker.id);
         ctx.store.touchRunHeartbeat(worker.id, turn.runId);
         return {
@@ -598,6 +618,8 @@ function createDataPlaneRoleSpec(): RoleSpec {
           topic,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
           history,
+          replayReceipts,
+          staleReads,
           handoffSummary: handoff.handoffSummary,
           hardRules: recalled.hardRules,
           memoryIndex: recalled.memoryIndex,
@@ -617,6 +639,7 @@ function createDataPlaneRoleSpec(): RoleSpec {
         workerName: loaded.worker.name,
         parentThreadId: loaded.parentThreadId,
         history: loaded.history,
+        replayReceipts: loaded.replayReceipts,
         handoffSummary: loaded.handoffSummary,
         hardRules: loaded.hardRules,
         promptSpec: {
@@ -626,6 +649,7 @@ function createDataPlaneRoleSpec(): RoleSpec {
           isHumanTurn: turn.ownerKind === "human",
           memoryIndex: loaded.memoryIndex,
           recentCheckpoints: loaded.recentCheckpoints,
+          staleReads: loaded.staleReads,
           inputText: turn.inputText,
         },
         toolSpec: {
@@ -636,9 +660,19 @@ function createDataPlaneRoleSpec(): RoleSpec {
             turn,
             loaded.worker,
             loaded.topic,
+            loaded.parentThreadId,
             capabilities.maxMemoryUpsertsPerTurn,
             createdMemoryIds,
           ),
+        },
+        recordToolReceiptsInTx: (executions) => {
+          if (executions.length === 0) return;
+          ctx.store.receipts.recordTurnExecutions({
+            threadId: loaded.worker.id,
+            runId: turn.runId,
+            workspacePath: loaded.topic.workspacePath,
+            executions,
+          });
         },
         onToolActivityHook: (evt) => {
           if (evt.phase === "finished" && evt.toolName === "run_project_script") {
@@ -745,11 +779,13 @@ function createDataPlaneRoleSpec(): RoleSpec {
           ? 1
           : 0;
 
+      const askRelay = extractAskRelayFromEvidence(execResult.evidence.askRequest);
       return {
         replyText: synthesized.replyText,
         receipt: finalReceipt,
         preparedCompletion,
         ...(synthesized.decisionOptions ? { decisionOptions: synthesized.decisionOptions } : {}),
+        ...(askRelay ? { askRelay } : {}),
         escalated: synthesized.escalated,
         childDispatches: [],
         createdAttentionId: null,

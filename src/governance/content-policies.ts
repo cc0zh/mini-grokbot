@@ -281,48 +281,26 @@ function buildWaitingUserReceiptOutcome(params: {
   topicTitle: string;
   finalReply: string;
   receiptEvidence: { changedFiles?: string[]; verification?: string };
-  decision: EmpiricalTurnEvidence["decisionRequest"];
-  escalation: EmpiricalTurnEvidence["escalationRequest"];
+  ask: EmpiricalTurnEvidence["askRequest"];
 }): SynthesizedWorkerTurnOutcome | null {
-  if (params.decision) {
-    const d = params.decision;
-    const optionsSuffix = d.options.length > 0 ? `（可选：${d.options.join(" / ")}）` : "";
-    return {
-      replyText: params.finalReply,
-      decisionOptions: d.options,
-      escalated: false,
-      receipt: workerReceiptSchema.parse({
-        status: "waiting_user",
-        summary: sanitizePlainText(
-          `[${params.topicTitle}] ${d.summary || d.question}`,
-          MAX_WORKER_RECEIPT_SUMMARY,
-          "等待用户拍板",
-        ),
-        needs_user_input: sanitizePlainText(
-          `${d.question}${optionsSuffix}`,
-          MAX_WORKER_RECEIPT_SUMMARY,
-          d.question,
-        ),
-        ...params.receiptEvidence,
-      }),
-    };
-  }
-  if (!params.escalation) return null;
-  const e = params.escalation;
+  if (!params.ask) return null;
+  const a = params.ask;
+  const optionsSuffix = a.options.length > 0 ? `（可选：${a.options.join(" / ")}）` : "";
   return {
-    replyText: params.finalReply,
+    replyText: params.finalReply || a.question,
+    decisionOptions: a.options,
     escalated: true,
     receipt: workerReceiptSchema.parse({
       status: "waiting_user",
       summary: sanitizePlainText(
-        `[${params.topicTitle}] ${e.reason}`,
+        `[${params.topicTitle}] ${a.question}`,
         MAX_WORKER_RECEIPT_SUMMARY,
-        "任务已上浮协调",
+        "等待协调回复",
       ),
       needs_user_input: sanitizePlainText(
-        e.suggestedAction ?? e.reason,
+        `${a.question}${optionsSuffix}`,
         MAX_WORKER_RECEIPT_SUMMARY,
-        e.reason,
+        a.question,
       ),
       ...params.receiptEvidence,
     }),
@@ -374,8 +352,7 @@ function synthesizeWorkerReceiptFromEvidence(input: {
     topicTitle: input.topicTitle,
     finalReply,
     receiptEvidence,
-    decision: input.evidence.decisionRequest,
-    escalation: input.evidence.escalationRequest,
+    ask: input.evidence.askRequest,
   });
   if (waiting) return waiting;
   if (!finalReply) {

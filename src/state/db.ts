@@ -242,6 +242,34 @@ const schema = `
     detail,
     tokenize='trigram'
   );
+
+  CREATE TABLE IF NOT EXISTS tool_receipts (
+    receipt_id TEXT PRIMARY KEY NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    tool_name TEXT NOT NULL,
+    args_summary TEXT NOT NULL DEFAULT '',
+    ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+    byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
+    line_count INTEGER NOT NULL DEFAULT 0 CHECK (line_count >= 0),
+    output_blob_id TEXT NOT NULL DEFAULT '',
+    target_path TEXT NOT NULL DEFAULT '',
+    file_sha256 TEXT NOT NULL DEFAULT '',
+    is_read_tool INTEGER NOT NULL DEFAULT 0 CHECK (is_read_tool IN (0, 1)),
+    tool_call_id TEXT NOT NULL DEFAULT '',
+    args_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(args_json) = 'object'),
+    replay_text TEXT NOT NULL DEFAULT '',
+    folded INTEGER NOT NULL DEFAULT 0 CHECK (folded IN (0, 1)),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (thread_id, run_id) REFERENCES runs(thread_id, id)
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS tool_receipts_by_thread_created
+    ON tool_receipts(thread_id, created_at ASC, seq ASC);
+  CREATE INDEX IF NOT EXISTS tool_receipts_by_run_seq
+    ON tool_receipts(thread_id, run_id, seq ASC);
 `;
 
 export function openDatabase(path: string): DatabaseSync {

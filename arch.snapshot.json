@@ -34,16 +34,18 @@
     "schedules",
     "session_mailbox",
     "threads",
+    "tool_receipts",
     "topics"
   ],
   "tools": [
+    "ask (control)",
     "create_topic (control)",
     "dispatch_worker (control)",
     "edit_project_file (write)",
-    "escalate_to_secretary (control)",
     "find_project_files (read)",
     "get_worker_receipt (read)",
     "grep_project_files (read)",
+    "inspect_receipt (read)",
     "list_project_files (read)",
     "list_topics (read)",
     "manage_schedule (control)",
@@ -51,8 +53,11 @@
     "memory_search (read)",
     "memory_upsert (write)",
     "read_project_file (read)",
-    "request_user_decision (control)",
+    "reply_worker_ask (control)",
     "run_project_script (write)",
+    "session_activity (read)",
+    "session_read (read)",
+    "session_stats (read)",
     "steer_worker (control)",
     "stop_worker (control)",
     "update_task_progress (control)",
@@ -143,7 +148,8 @@
       "human_turn",
       "steered_receipt",
       "parent_notice",
-      "worker_dispatch"
+      "worker_dispatch",
+      "worker_ask_relay"
     ],
     "memoryKindSchema": [
       "rule",
@@ -205,6 +211,10 @@
       "steer_worker",
       "stop_worker",
       "get_worker_receipt",
+      "session_stats",
+      "session_activity",
+      "session_read",
+      "reply_worker_ask",
       "manage_schedule",
       "list_topics"
     ],
@@ -214,6 +224,11 @@
       "steer_worker",
       "stop_worker",
       "get_worker_receipt",
+      "session_stats",
+      "session_activity",
+      "session_read",
+      "inspect_receipt",
+      "reply_worker_ask",
       "manage_schedule",
       "list_topics",
       "memory_search",
@@ -285,9 +300,9 @@
       "grep_project_files",
       "find_project_files",
       "run_project_script",
+      "inspect_receipt",
       "update_task_progress",
-      "request_user_decision",
-      "escalate_to_secretary"
+      "ask"
     ]
   }
 }

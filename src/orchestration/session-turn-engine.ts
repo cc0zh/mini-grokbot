@@ -8,6 +8,7 @@ import type {
   RunFailure,
   RunOwnerKind,
   SessionActivityEvent,
+  ToolExecutionCapture,
   WorkerReceipt,
 } from "../contracts/index.js";
 import type { AttentionMutationPlan } from "../governance/execution-policies.js";
@@ -20,6 +21,7 @@ import {
   parsePositiveIntEnv,
 } from "./desk-types.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
+import { flushTurnToolReceipts, resolveTurnParentNotice } from "./receipt-and-ask-ops.js";
 import {
   type EngineTurnDescriptor,
   type PreparedRoleTurn,
@@ -197,6 +199,7 @@ function commitFencedTurnFailure(params: {
   livenessReason: string | null;
   aborted: boolean;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+  toolExecutions?: readonly ToolExecutionCapture[] | undefined;
 }): { failureCode: RunFailure | null; receipt: WorkerReceipt | null } {
   const { ctx, turn, roleSpec, prepared } = params;
   if (ctx.isClosed()) return { failureCode: null, receipt: null };
@@ -234,6 +237,7 @@ function commitFencedTurnFailure(params: {
       nowStr,
     );
 
+    flushTurnToolReceipts(prepared, params.toolExecutions);
     ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason);
     let createdAttentionId: string | null = null;
     if (reduced.receipt && reduced.nextWorkerState) {
@@ -272,11 +276,13 @@ function commitFencedTurnCompletion(params: {
   prepared: PreparedRoleTurn;
   translated: TranslatedRoleTurn;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
+  toolExecutions?: readonly ToolExecutionCapture[] | undefined;
 }): { checkpointId: string | null } {
   const { ctx, turn, roleSpec, prepared, translated } = params;
   const nowStr = new Date().toISOString();
   const turnFence = resolveTurnFence(turn);
   const fenced = ctx.store.fencedTransaction(turnFence, () => {
+    flushTurnToolReceipts(prepared, params.toolExecutions);
     const artifacts = prepared.commitArtifactsInTx(translated);
     const reduction = TurnKernel.reduceTurnCompletion(
       {
@@ -333,8 +339,17 @@ function commitFencedTurnCompletion(params: {
       }
     }
 
-    persistCoalescedParentNoticeInTx(ctx, reduction.parentNotice);
-    ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
+    const settledEpoch = ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
+    const finalParentNotice = resolveTurnParentNotice({
+      ctx,
+      threadId: turn.threadId,
+      settledEpoch,
+      prepared,
+      translated,
+      fallback: reduction.parentNotice,
+      nowIso: nowStr,
+    });
+    persistCoalescedParentNoticeInTx(ctx, finalParentNotice);
 
     return {
       checkpointId: artifacts.checkpointId,
@@ -385,6 +400,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         threadId: turn.threadId,
         trustLevel: turn.ownerKind === "human" ? "human" : "delegated",
         history: prepared.history,
+        replayReceipts: prepared.replayReceipts,
         handoffSummary: prepared.handoffSummary,
         hardRules: prepared.hardRules,
         promptSpec: prepared.promptSpec,
@@ -438,6 +454,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           livenessReason,
           aborted: controller.signal.aborted || execResult.status === "aborted",
           blockedToolAttempts: execResult.blockedToolAttempts,
+          toolExecutions: execResult.toolExecutions,
         });
         traceSession.finalizeFailure({
           execResult,
@@ -470,6 +487,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         prepared,
         translated,
         blockedToolAttempts: execResult.blockedToolAttempts,
+        toolExecutions: execResult.toolExecutions,
       });
       traceSession.finalizeSuccess({
         execResult,

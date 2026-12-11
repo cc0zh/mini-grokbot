@@ -1,0 +1,138 @@
+export interface ToolReceiptRecord {
+  readonly receiptId: string;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly seq: number;
+  readonly toolName: string;
+  readonly argsSummary: string;
+  readonly ok: boolean;
+  readonly durationMs: number;
+  readonly byteLen: number;
+  readonly lineCount: number;
+  readonly outputBlobId: string;
+  readonly targetPath: string;
+  readonly fileSha256: string;
+  readonly isReadTool: boolean;
+  readonly createdAt: string;
+}
+
+export interface ToolReceiptReplayRow extends ToolReceiptRecord {
+  readonly toolCallId: string;
+  readonly argsJson: string;
+  readonly replayText: string;
+  readonly folded: boolean;
+}
+
+export interface ToolExecutionCapture {
+  readonly seq: number;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly rawOutput: string;
+  readonly ok: boolean;
+  readonly durationMs: number;
+}
+
+export interface StaleReadNotice {
+  readonly receiptId: string;
+  readonly path: string;
+  readonly reason: "modified" | "deleted";
+}
+
+export interface InspectReceiptInput {
+  readonly receiptId: string;
+  readonly offsetLine?: number;
+  readonly limitLines?: number;
+  readonly tailLines?: number;
+  readonly grep?: string;
+}
+
+export interface InspectReceiptResult {
+  readonly ok: true;
+  readonly receiptId: string;
+  readonly toolName: string;
+  readonly argsSummary: string;
+  readonly totalLines: number;
+  readonly byteLen: number;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly truncated: boolean;
+  readonly content: string;
+}
+
+export type SessionStatsAnomaly =
+  | "repeated_failure_streak"
+  | "same_target_loop"
+  | "high_reread_churn";
+
+export interface SessionStatsResult {
+  readonly ok: true;
+  readonly threadId: string;
+  readonly sessionKind: string;
+  readonly state: string;
+  readonly durationMs: number;
+  readonly totalTurns: number;
+  readonly totalToolCalls: number;
+  readonly failureCount: number;
+  readonly topTools: readonly { readonly toolName: string; readonly count: number }[];
+  readonly lastActiveAt: string | null;
+  readonly idleMs: number;
+  readonly anomalies: readonly SessionStatsAnomaly[];
+}
+
+export interface SessionActivityItem {
+  readonly receipt_id: string;
+  readonly tool_name: string;
+  readonly args_summary: string;
+  readonly ok: boolean;
+  readonly duration_ms: number;
+  readonly byte_len: number;
+  readonly at: string;
+}
+
+export interface SessionActivityResult {
+  readonly ok: true;
+  readonly threadId: string;
+  readonly items: readonly SessionActivityItem[];
+  readonly total: number;
+}
+
+export interface SessionReadMessageItem {
+  readonly id: string;
+  readonly author: "user" | "assistant";
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly totalLength: number;
+  readonly nextOffset: number | null;
+  readonly createdAt: string;
+}
+
+export interface SessionReadResult {
+  readonly ok: true;
+  readonly threadId: string;
+  readonly state: string;
+  readonly pendingAsks: readonly {
+    readonly askId: string;
+    readonly question: string;
+    readonly options: readonly string[];
+    readonly receiptIds: readonly string[];
+    readonly status: string;
+  }[];
+  readonly openAttentionCount: number;
+  readonly messages: readonly SessionReadMessageItem[];
+}
+
+export interface WorkerAskInput {
+  readonly question: string;
+  readonly options?: readonly string[];
+  readonly receiptIds?: readonly string[];
+  readonly mustAskHuman?: boolean;
+}
+
+export interface ReplyWorkerAskInput {
+  readonly workerSessionId: string;
+  readonly askId?: string;
+  readonly action: "answer" | "escalate_to_human";
+  readonly answer?: string;
+  readonly escalationNote?: string;
+}

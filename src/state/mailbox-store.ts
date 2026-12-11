@@ -22,6 +22,22 @@ export interface StoredParentNoticeItem {
   readonly update: DeskQueuedUpdate;
 }
 
+export interface StoredWorkerAskRelayItem {
+  readonly id: number;
+  readonly targetThreadId: string;
+  readonly askId: string;
+  readonly workerSessionId: string;
+  readonly topicId: string;
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly receiptIds: readonly string[];
+  readonly workerEpoch: number;
+  readonly status: "pending_secretary" | "escalated_human" | "answered" | "canceled";
+  readonly answer?: string;
+  readonly attentionItemId?: string;
+  readonly createdAt: string;
+}
+
 /** Sole SQL writer for session_mailbox (Write Fan-in = 1). */
 export const MailboxStore = Object.freeze({
   enqueueHumanTurn(
@@ -52,6 +68,7 @@ export const MailboxStore = Object.freeze({
       ts,
       ts,
     );
+    MailboxStore.cancelPendingWorkerAskRelays(db, input.threadId);
   },
 
   shiftHumanTurn(db: DatabaseSync, threadId: string): QueuedHumanTurnItem | null {
@@ -257,6 +274,147 @@ export const MailboxStore = Object.freeze({
       out.push(JSON.parse(String(row.payload_json)) as DeskQueuedUpdate);
     }
     return out;
+  },
+
+  upsertWorkerAskRelay(
+    db: DatabaseSync,
+    input: {
+      targetThreadId: string;
+      askId: string;
+      workerSessionId: string;
+      topicId: string;
+      question: string;
+      options: readonly string[];
+      receiptIds: readonly string[];
+      workerEpoch: number;
+      status: "pending_secretary" | "escalated_human" | "answered" | "canceled";
+      answer?: string;
+      attentionItemId?: string;
+    },
+  ): void {
+    const ts = nowIso();
+    stmt(
+      db,
+      `INSERT INTO session_mailbox (
+         target_thread_id, signal_kind, dedup_key, fingerprint, wake, priority, text, payload_json, created_at, updated_at
+       ) VALUES (?, 'worker_ask_relay', ?, ?, ?, 50, ?, ?, ?, ?)
+       ON CONFLICT(target_thread_id, signal_kind, dedup_key) DO UPDATE SET
+         fingerprint = excluded.fingerprint,
+         wake = excluded.wake,
+         text = excluded.text,
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+    ).run(
+      input.targetThreadId,
+      input.askId,
+      input.workerSessionId,
+      input.status === "pending_secretary" ? 1 : 0,
+      encodeText(input.question),
+      JSON.stringify({
+        askId: input.askId,
+        workerSessionId: input.workerSessionId,
+        topicId: input.topicId,
+        question: input.question,
+        options: input.options,
+        receiptIds: input.receiptIds,
+        workerEpoch: input.workerEpoch,
+        status: input.status,
+        ...(input.answer !== undefined ? { answer: input.answer } : {}),
+        ...(input.attentionItemId !== undefined ? { attentionItemId: input.attentionItemId } : {}),
+      }),
+      ts,
+      ts,
+    );
+  },
+
+  stampWorkerAskRelayEpoch(
+    db: DatabaseSync,
+    workerSessionId: string,
+    askId: string,
+    workerEpoch: number,
+  ): void {
+    const rows = stmt(
+      db,
+      `SELECT id, payload_json FROM session_mailbox
+       WHERE signal_kind = 'worker_ask_relay' AND fingerprint = ? AND dedup_key = ?`,
+    ).all(workerSessionId, askId);
+    const ts = nowIso();
+    for (const row of rows) {
+      const payload = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+      payload.workerEpoch = workerEpoch;
+      stmt(db, "UPDATE session_mailbox SET payload_json = ?, updated_at = ? WHERE id = ?").run(
+        JSON.stringify(payload),
+        ts,
+        Number(row.id),
+      );
+    }
+  },
+
+  cancelPendingWorkerAskRelays(db: DatabaseSync, workerSessionId: string): number {
+    const rows = stmt(
+      db,
+      `SELECT id, payload_json FROM session_mailbox
+       WHERE signal_kind = 'worker_ask_relay' AND fingerprint = ?`,
+    ).all(workerSessionId);
+    const ts = nowIso();
+    let canceled = 0;
+    for (const row of rows) {
+      const payload = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+      if (payload.status !== "pending_secretary") continue;
+      payload.status = "canceled";
+      stmt(
+        db,
+        "UPDATE session_mailbox SET wake = 0, payload_json = ?, updated_at = ? WHERE id = ?",
+      ).run(JSON.stringify(payload), ts, Number(row.id));
+      canceled += 1;
+    }
+    return canceled;
+  },
+
+  listWorkerAskRelays(
+    db: DatabaseSync,
+    workerSessionId?: string,
+    onlyOpen = true,
+  ): StoredWorkerAskRelayItem[] {
+    const rows = workerSessionId
+      ? stmt(
+          db,
+          `SELECT id, target_thread_id, dedup_key, payload_json, created_at
+           FROM session_mailbox
+           WHERE signal_kind = 'worker_ask_relay' AND fingerprint = ?
+           ORDER BY id ASC`,
+        ).all(workerSessionId)
+      : stmt(
+          db,
+          `SELECT id, target_thread_id, dedup_key, payload_json, created_at
+           FROM session_mailbox
+           WHERE signal_kind = 'worker_ask_relay'
+           ORDER BY id ASC`,
+        ).all();
+    const mapped = rows.map((row) => {
+      const p = JSON.parse(String(row.payload_json)) as Omit<
+        StoredWorkerAskRelayItem,
+        "id" | "targetThreadId" | "createdAt"
+      >;
+      return {
+        id: Number(row.id),
+        targetThreadId: String(row.target_thread_id),
+        askId: p.askId ?? String(row.dedup_key),
+        workerSessionId: p.workerSessionId,
+        topicId: p.topicId,
+        question: p.question,
+        options: p.options ?? [],
+        receiptIds: p.receiptIds ?? [],
+        workerEpoch: Number(p.workerEpoch ?? 0),
+        status: p.status,
+        ...(p.answer !== undefined ? { answer: p.answer } : {}),
+        ...(p.attentionItemId !== undefined ? { attentionItemId: p.attentionItemId } : {}),
+        createdAt: String(row.created_at),
+      };
+    });
+    return onlyOpen
+      ? mapped.filter((m) => m.status === "pending_secretary" || m.status === "escalated_human")
+      : mapped;
   },
 });
 

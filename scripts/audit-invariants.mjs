@@ -18,6 +18,7 @@ const ENCODED_COLUMNS = new Map([
   ["schedules", new Set(["task_prompt"])],
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
   ["memory_items", new Set(["summary", "detail"])],
+  ["tool_receipts", new Set(["args_summary", "replay_text"])],
 ]);
 
 // Explicitly audited raw TEXT columns in src/state/db.ts (IDs, timestamps, enums, JSON, paths).
@@ -129,6 +130,21 @@ const RAW_TEXT_COLUMNS = new Map([
   [
     "rewind_journal",
     new Set(["id", "topic_id", "checkpoint_id", "stage_dir", "payload_json", "created_at"]),
+  ],
+  [
+    "tool_receipts",
+    new Set([
+      "receipt_id",
+      "thread_id",
+      "run_id",
+      "tool_name",
+      "output_blob_id",
+      "target_path",
+      "file_sha256",
+      "tool_call_id",
+      "args_json",
+      "created_at",
+    ]),
   ],
   [
     "memory_items",

@@ -115,8 +115,8 @@ export default async function verifyContextTelemetry() {
 
     const sysTools0 = tel0.segments.find((s) => s.id === "system_tools");
     const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
-    assert.equal(sysTools0?.details.length, 7, "Secretary has 7 control tools");
-    assert.equal(capTools0?.details.length, 2, "Secretary has 2 memory tools");
+    assert.equal(sysTools0?.details.length, 11, "Secretary has 11 control tools");
+    assert.equal(capTools0?.details.length, 3, "Secretary has 3 memory/receipt tools");
 
     // 2. Topic + scoped rule populates rules segment when ?topicId= is passed
     const createdTopic = await api(service.app, "POST", "/api/v1/desk/topics", {
