@@ -20,6 +20,7 @@ import type {
   DeskUpdateTaskMetaBody,
   DeskWorkerSummary,
   SecretarySession,
+  SnapshotStatus,
   Topic,
   UpdateTopicBody,
 } from "../contracts/index.js";
@@ -67,6 +68,19 @@ import {
   updateScheduleOp,
 } from "./schedule-runner.js";
 import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
+import {
+  dropSnapshotSubtreeOp,
+  type ForkSnapshotInput,
+  forkSnapshotOp,
+  listSnapshotsOp,
+  type MergeChildSnapshotInput,
+  type MergeSnapshotsInput,
+  mergeChildSnapshotOp,
+  mergeSnapshotsOp,
+  type PromoteSnapshotInput,
+  promoteSnapshotOp,
+  refreshSnapshotStateOp,
+} from "./snapshot-operations.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 
@@ -390,6 +404,17 @@ export class DeskCoordinator {
   explainFile = (topicId: string, relPath: string) => explainFileOp(this.ctx, topicId, relPath);
   rewindCheckpoint = (checkpointId: string, options?: Parameters<typeof rewindCheckpointOp>[2]) =>
     rewindCheckpointOp(this.ctx, checkpointId, options);
+
+  forkSnapshot = (input: ForkSnapshotInput) => forkSnapshotOp(this.ctx, input);
+  refreshSnapshotState = (snapshotId: string) => refreshSnapshotStateOp(this.ctx, snapshotId);
+  promoteSnapshot = (input: PromoteSnapshotInput) => promoteSnapshotOp(this.ctx, input);
+  mergeSnapshots = (input: MergeSnapshotsInput) => mergeSnapshotsOp(this.ctx, input);
+  mergeChildSnapshot = (input: MergeChildSnapshotInput) => mergeChildSnapshotOp(this.ctx, input);
+  dropSnapshot = (snapshotId: string) => dropSnapshotSubtreeOp(this.ctx, snapshotId);
+  listSnapshots = (
+    topicId: string,
+    filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
+  ) => listSnapshotsOp(this.ctx, topicId, filter);
 
   runWatchdogTick(nowMs?: number) {
     return this.taskWatchdog.tick(nowMs);

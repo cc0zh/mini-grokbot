@@ -281,6 +281,7 @@ export function buildDataPlaneToolBindings(
   onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
 ): { handlers: DataPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
   const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
+  const snapshotId = worker.activeSnapshotId ?? null;
   let activeFencedExecs = 0;
 
   const handlers: DataPlaneToolHandlers = {
@@ -324,8 +325,18 @@ export function buildDataPlaneToolBindings(
       });
     },
     memorySearch: (args) =>
-      searchAgentMemoryOp(ctx, { ...args, actorRole: "worker", actorTopicId: worker.topicId }),
-    memoryRead: (args) => readAgentMemoryOp(ctx, { id: args.id, actorTopicId: worker.topicId }),
+      searchAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: "worker",
+        actorTopicId: worker.topicId,
+        ...(snapshotId ? { snapshotId } : {}),
+      }),
+    memoryRead: (args) =>
+      readAgentMemoryOp(ctx, {
+        id: args.id,
+        actorTopicId: worker.topicId,
+        ...(snapshotId ? { snapshotId } : {}),
+      }),
     memoryUpsert: (args) => {
       if (createdMemoryIds.length >= maxMemoryUpsertsPerTurn) {
         return { ok: false, code: "memory_upsert_limit_reached" };
@@ -335,6 +346,7 @@ export function buildDataPlaneToolBindings(
         actorRole: "worker",
         actorTopicId: worker.topicId,
         originMessageId: turn.inputMessageId,
+        ...(snapshotId ? { snapshotId } : {}),
         fence: workerFence,
       });
       if (res.ok) createdMemoryIds.push(res.item.id);

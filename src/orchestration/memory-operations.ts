@@ -61,16 +61,43 @@ export function searchAgentMemoryOp(
     actorTopicId?: string;
     includeSuperseded?: boolean;
     limit?: number;
+    snapshotId?: string | null;
   },
 ) {
-  return ctx.store.transaction(() => ctx.store.memory.search(input), "BEGIN");
+  const { snapshotId, ...rest } = input;
+  if (snapshotId) {
+    return ctx.store.transaction(
+      () => ctx.store.memory.searchForSnapshot({ ...rest, snapshotId }),
+      "BEGIN",
+    );
+  }
+  return ctx.store.transaction(() => ctx.store.memory.search(rest), "BEGIN");
 }
 
 export function readAgentMemoryOp(
   ctx: DeskRuntimeContext,
-  input: { id: string; actorTopicId?: string },
+  input: { id: string; actorTopicId?: string; snapshotId?: string | null },
 ) {
-  return ctx.store.transaction(() => ctx.store.memory.readForActor(input), "BEGIN");
+  if (input.snapshotId) {
+    const snapshotId = input.snapshotId;
+    return ctx.store.transaction(
+      () =>
+        ctx.store.memory.readForSnapshot({
+          snapshotId,
+          id: input.id,
+          ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
+        }),
+      "BEGIN",
+    );
+  }
+  return ctx.store.transaction(
+    () =>
+      ctx.store.memory.readForActor({
+        id: input.id,
+        ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
+      }),
+    "BEGIN",
+  );
 }
 
 export function resolveMemoryTargetTopicId(
@@ -93,6 +120,7 @@ export function upsertAgentMemoryOp(
     actorTopicId?: string;
     originMessageId?: string | null;
     supersedesId?: string;
+    snapshotId?: string | null;
     fence?: EpochFenceToken | { readonly threadId: string; readonly expectedEpoch: number };
   },
 ) {
@@ -111,10 +139,12 @@ export function upsertAgentMemoryOp(
     res = ctx.store.transaction(() => ctx.store.memory.upsertAgent(writeInput));
   }
   if (!res.ok) return res;
-  syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
-  ctx.emitUpdate("memory_updated", {
-    topicId: res.item.topicId,
-  });
+  if (res.item.status !== "staged") {
+    syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
+    ctx.emitUpdate("memory_updated", {
+      topicId: res.item.topicId,
+    });
+  }
   return res;
 }
 
@@ -222,13 +252,17 @@ export function openMemoryMirrorOp(
 export function recallMemoryForPrompt(
   ctx: Pick<DeskRuntimeContext, "store">,
   topicId?: string | null,
+  snapshotId?: string | null,
 ) {
   const scopedTopicId = topicId ?? null;
   const rules = ctx.store.memory.listActiveRulesForPrompt(scopedTopicId);
   if (scopedTopicId) {
+    const memoryIndex = snapshotId
+      ? ctx.store.memory.listVisibleExperienceIndexForSnapshot(scopedTopicId, snapshotId, 12)
+      : ctx.store.memory.listActiveExperienceIndexForPrompt(scopedTopicId, 12);
     return {
       hardRules: { global: rules.globalRules, topic: rules.topicRules },
-      memoryIndex: ctx.store.memory.listActiveExperienceIndexForPrompt(scopedTopicId, 12),
+      memoryIndex,
     };
   }
   const activeTopicIds = new Set(
