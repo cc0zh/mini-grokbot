@@ -1,0 +1,160 @@
+{
+  "meta": {
+    "traceVersion": 1,
+    "runId": "run_promoted_worker_edit_001",
+    "threadId": "worker_promoted_001",
+    "sessionKind": "worker",
+    "topicId": "topic_promoted_001",
+    "epoch": 1,
+    "ownerKind": "delegated",
+    "recordedAt": "2026-12-10T12:00:00.000Z",
+    "inputText": "Update notes.txt version line to v2 and verify with project script.",
+    "durationMs": 42
+  },
+  "recordedOutcome": {
+    "status": "done",
+    "failureCode": null,
+    "stopReason": "stop",
+    "livenessReason": null,
+    "errorMessage": null,
+    "blockedToolAttempts": [],
+    "receipt": {
+      "status": "done",
+      "summary": "Updated notes.txt to v2 and verified.",
+      "changedFiles": ["notes.txt"],
+      "verification": "echo ok: ok (exit 0)",
+      "unverified": null,
+      "blocker": null,
+      "needsUserInput": null
+    },
+    "checkpointId": null,
+    "replyText": "Updated notes.txt to v2 and verified.",
+    "changedFiles": ["notes.txt"],
+    "llmTurnCount": 3,
+    "toolCallCount": 2
+  },
+  "seedState": {
+    "thread": {
+      "id": "worker_promoted_001",
+      "name": "Worker 1",
+      "sessionKind": "worker",
+      "topicId": "topic_promoted_001",
+      "parentThreadId": "secretary",
+      "workerState": "idle",
+      "lastReceipt": null,
+      "handoffSummary": null,
+      "handoffBoundaryMsgId": null,
+      "metaJson": "{}",
+      "taskMeta": null,
+      "autoRetryCount": 0,
+      "runEpoch": 1,
+      "createdAt": "2026-12-10T11:59:00.000Z",
+      "updatedAt": "2026-12-10T11:59:00.000Z"
+    },
+    "messages": [],
+    "handoffSummary": null,
+    "topic": {
+      "id": "topic_promoted_001",
+      "title": "Promoted Regression Topic",
+      "capabilityPackIds": ["project_fs", "project_exec"],
+      "autoDispatch": true,
+      "workspacePath": null,
+      "stages": [],
+      "createdAt": "2026-12-10T11:59:00.000Z",
+      "updatedAt": "2026-12-10T11:59:00.000Z"
+    },
+    "hardRules": {
+      "global": [],
+      "topic": []
+    },
+    "memoryItems": [],
+    "claimedNotices": [],
+    "silentUpdates": [],
+    "baselineManifest": {
+      "notes.txt": {
+        "sha256": "84980755825093204643f8e1a862597121b9d8b5a2f5c5c7c2c1b0c9d8e7f6a5",
+        "size": 11,
+        "mtimeMs": 1700000000000
+      }
+    },
+    "sourceBlobsDir": null,
+    "inlineBlobs": {
+      "84980755825093204643f8e1a862597121b9d8b5a2f5c5c7c2c1b0c9d8e7f6a5": "version=v1\n"
+    }
+  },
+  "llmFrames": [
+    {
+      "turnIndex": 0,
+      "systemPromptHash": "eaf9b8252028c6bdd884c367854c1f07f28562968e0403c07172e56dfb067528",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "textChunks": [],
+      "toolCalls": [
+        {
+          "id": "call_edit_1",
+          "name": "edit_project_file",
+          "rawArguments": "{\"path\":\"notes.txt\",\"oldText\":\"version=v1\",\"newText\":\"version=v2\"}"
+        }
+      ],
+      "stopReason": "toolUse",
+      "errorMessage": null,
+      "elapsedMs": 12
+    },
+    {
+      "turnIndex": 1,
+      "systemPromptHash": "eaf9b8252028c6bdd884c367854c1f07f28562968e0403c07172e56dfb067528",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "textChunks": [],
+      "toolCalls": [
+        {
+          "id": "call_exec_1",
+          "name": "run_project_script",
+          "rawArguments": "{\"command\":\"echo\",\"args\":[\"ok\"]}"
+        }
+      ],
+      "stopReason": "toolUse",
+      "errorMessage": null,
+      "elapsedMs": 10
+    },
+    {
+      "turnIndex": 2,
+      "systemPromptHash": "eaf9b8252028c6bdd884c367854c1f07f28562968e0403c07172e56dfb067528",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "textChunks": ["Updated notes.txt to v2 and verified."],
+      "toolCalls": [],
+      "stopReason": "stop",
+      "errorMessage": null,
+      "elapsedMs": 8
+    }
+  ],
+  "externalTape": {
+    "webSearches": [],
+    "webFetches": [],
+    "projectScripts": [
+      {
+        "command": "echo",
+        "args": ["ok"],
+        "result": {
+          "ok": true,
+          "exitCode": 0,
+          "stdout": "ok\n",
+          "stderr": "",
+          "timedOut": false
+        },
+        "elapsedMs": 5
+      }
+    ],
+    "signals": []
+  }
+}

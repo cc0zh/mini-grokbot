@@ -11,6 +11,7 @@ import type {
 } from "./domain.js";
 import type { DeskBlockedToolAttempt } from "./http-types.js";
 import type { MemoryItem, MemorySummaryItem } from "./memory-schemas.js";
+import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
 
 export function escapePromptData(value: string): string {
@@ -310,6 +311,7 @@ export interface AgentTurnExecutionRequest {
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
+  traceCollector?: TurnTraceCollector;
 }
 
 export interface AgentTurnExecutionResult {

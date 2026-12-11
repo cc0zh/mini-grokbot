@@ -123,7 +123,7 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
     );
     for (const dirent of dirEntries) {
       if (entries.length >= MAX_TREE_ENTRIES) break;
-      if (IGNORED_DIRS.has(dirent.name)) continue;
+      if (IGNORED_DIRS.has(dirent.name) || dirent.name.toLowerCase().endsWith(".traces")) continue;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
@@ -427,7 +427,7 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
 
   const walk = (dirAbs: string, relPrefix: string) => {
     for (const dirent of readdirSync(dirAbs, { withFileTypes: true })) {
-      if (IGNORED_DIRS.has(dirent.name)) continue;
+      if (IGNORED_DIRS.has(dirent.name) || dirent.name.toLowerCase().endsWith(".traces")) continue;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });

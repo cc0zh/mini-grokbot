@@ -88,8 +88,9 @@ export class DeskCoordinator {
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
+    traceDir: string | null = null,
   ) {
-    this.store = new DeskStore(db);
+    this.store = new DeskStore(db, traceDir, env);
     this.ctx = {
       store: this.store,
       driver: this.driver,

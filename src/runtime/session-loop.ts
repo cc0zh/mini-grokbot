@@ -16,6 +16,7 @@ import {
   type SessionActivityEvent,
   type SessionActivityType,
   type SessionProgressCause,
+  type TurnTraceCollector,
 } from "../contracts/index.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
 import { formatToolDetail } from "./desk-formatters.js";
@@ -45,6 +46,7 @@ export interface RunSessionLoopInput {
   livenessCheck?: () => boolean;
   maxLlmTurns?: number;
   maxToolCalls?: number;
+  traceCollector?: TurnTraceCollector;
 }
 
 export interface RunSessionLoopResult {
@@ -216,9 +218,17 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     },
   });
 
+  const loopStartedAt = performance.now();
   let steerOpen = true;
   input.setSteerHandler?.((steerText) => {
     if (!steerOpen || input.signal.aborted) return false;
+    input.traceCollector?.recordSignal({
+      kind: "steer",
+      text: steerText,
+      afterToolCalls: toolCallCount,
+      afterLlmTurns: llmTurnCount,
+      atOffsetMs: Math.max(0, Math.round(performance.now() - loopStartedAt)),
+    });
     agent.steer({
       role: "user",
       content: [
@@ -330,7 +340,17 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     }
   });
 
-  const onAbort = () => agent.abort();
+  const onAbort = () => {
+    const reason = getAbortReasonText(input.signal);
+    input.traceCollector?.recordSignal({
+      kind: reason.startsWith("watchdog_") ? "watchdog" : "abort",
+      reason,
+      afterToolCalls: toolCallCount,
+      afterLlmTurns: llmTurnCount,
+      atOffsetMs: Math.max(0, Math.round(performance.now() - loopStartedAt)),
+    });
+    agent.abort();
+  };
   input.signal.addEventListener("abort", onAbort, { once: true });
   try {
     if (input.signal.aborted) {

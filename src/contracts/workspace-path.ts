@@ -30,7 +30,10 @@ export function normalizeWorkspaceRelPath(input: string): NormalizeWorkspacePath
   if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
     return { ok: false, code: "invalid_path" };
   }
-  if (segments[0]?.toLowerCase() === ".desk") {
+  if (
+    segments[0]?.toLowerCase() === ".desk" ||
+    segments.some((seg) => seg.toLowerCase().endsWith(".traces"))
+  ) {
     return { ok: false, code: "desk_meta_forbidden" };
   }
   return { ok: true, relPath: segments.join("/") as SafeWorkspaceRelPath };
