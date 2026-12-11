@@ -14,6 +14,7 @@ import {
 } from "../contracts/index.js";
 import { parseTaskMetaFromThreadRow } from "./row-mappers.js";
 import { decodeText, stmt } from "./sql-primitives.js";
+import { WorkflowStore } from "./workflow-store.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -340,6 +341,8 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     );
   }
 
+  const workflowRuns = WorkflowStore.listSummariesByTopic(db, topicId);
+
   return {
     projectId: isGlobal ? "__all__" : (topics[0]?.id ?? topicId),
     projectTitle: isGlobal ? "全部项目" : (topics[0]?.title ?? "项目"),
@@ -348,5 +351,6 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     counts,
     stageCounts,
     items,
+    workflowRuns,
   };
 }

@@ -77,6 +77,7 @@ import {
   updateTaskMeta,
 } from "./task-meta.js";
 import { TraceStore } from "./trace-store.js";
+import { WorkflowStore } from "./workflow-store.js";
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";
 import { applyStagedTreeFs, cleanupStageDir, prepareManifestTreeStage } from "./workspace-stage.js";
 
@@ -215,6 +216,7 @@ export class DeskStore extends SessionStore {
   readonly memory;
   readonly checkpoints;
   readonly snapshots;
+  readonly workflows;
   readonly receipts;
   readonly traces: TraceStore;
   private readonly rawDb: DatabaseSync;
@@ -244,6 +246,7 @@ export class DeskStore extends SessionStore {
     this.memory = bindDbMethods(db, MEMORY_METHODS);
     this.checkpoints = bindDbMethods(db, CHECKPOINT_METHODS);
     this.snapshots = bindDbMethods(db, SnapshotStore);
+    this.workflows = bindDbMethods(db, WorkflowStore);
 
     const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
     const baseReceipts = bindDbMethods(db, {
