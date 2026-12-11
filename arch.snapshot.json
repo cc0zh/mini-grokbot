@@ -62,6 +62,7 @@
     "session_activity (read)",
     "session_read (read)",
     "session_stats (read)",
+    "spawn_subagent (control)",
     "steer_worker (control)",
     "stop_worker (control)",
     "update_task_progress (control)",
@@ -291,6 +292,10 @@
       "bounced",
       "done"
     ],
+    "stageSubagentModeSchema": [
+      "scout",
+      "subworker"
+    ],
     "taskLifecycleModeSchema": [
       "ephemeral",
       "long_running"
@@ -342,7 +347,8 @@
       "find_project_files",
       "run_project_script",
       "update_task_progress",
-      "ask"
+      "ask",
+      "spawn_subagent"
     ],
     "workflowEdgeKindSchema": [
       "next",
