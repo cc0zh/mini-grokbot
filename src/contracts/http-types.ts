@@ -5,10 +5,13 @@ import type {
   deskCreateScheduleBodySchema,
   deskCreateSessionBodySchema,
   deskDeleteScheduleResponseSchema,
+  deskDiscardForkResponseSchema,
   deskExplainFileResponseSchema,
+  deskForkCheckpointResponseSchema,
   deskHandoffSessionBodySchema,
   deskListCheckpointsResponseSchema,
   deskListSchedulesResponseSchema,
+  deskPromoteForkResponseSchema,
   deskResolveAttentionBodySchema,
   deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
@@ -31,6 +34,7 @@ import type {
   deskWorkspaceOpenBodySchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
+  forkPromoteStrategySchema,
   updateTopicBodySchema,
 } from "./http-schemas.js";
 
@@ -65,6 +69,10 @@ export type DeskResolveAttentionDecision = z.infer<typeof deskResolveAttentionDe
 export type DeskResolveAttentionBody = z.infer<typeof deskResolveAttentionBodySchema>;
 export type DeskResolveAttentionResponse = z.infer<typeof deskResolveAttentionResponseSchema>;
 export type DeskWorkerActionResponse = z.infer<typeof deskWorkerActionResponseSchema>;
+export type ForkPromoteStrategy = z.infer<typeof forkPromoteStrategySchema>;
+export type DeskForkCheckpointResponse = z.infer<typeof deskForkCheckpointResponseSchema>;
+export type DeskPromoteForkResponse = z.infer<typeof deskPromoteForkResponseSchema>;
+export type DeskDiscardForkResponse = z.infer<typeof deskDiscardForkResponseSchema>;
 export type DeskUpdateReason = z.infer<typeof deskUpdateReasonSchema>;
 export type DeskSseEventName = keyof typeof deskSseEvents;
 export type DeskSseEvent = {

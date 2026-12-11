@@ -8,7 +8,7 @@ const resetDb = args.has("--reset");
 const skipBuild = args.has("--no-build");
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
-const dbPath = resolve(rootDir, process.env.DB_PATH ?? "./mini-grokbot-demo.sqlite");
+const dbPath = resolve(rootDir, process.env.DB_PATH?.trim() || "./.desk/mini-grokbot-demo.sqlite");
 const port = process.env.PORT ?? "3000";
 const accessToken = process.env.ACCESS_TOKEN ?? "demo-token";
 const missingLiveVars = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"].filter(

@@ -160,6 +160,10 @@
       "memory_updated",
       "workflow_updated"
     ],
+    "forkPromoteStrategySchema": [
+      "adopt_branch_tree",
+      "strict_patch"
+    ],
     "mailboxSignalKindSchema": [
       "human_turn",
       "steered_receipt",

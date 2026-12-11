@@ -20,6 +20,7 @@ import {
 import { workflowPresetIdSchema, workflowRunSummarySchema } from "./workflow-schemas.js";
 import {
   stageLoopViewSchema as baseStageLoopViewSchema,
+  checkpointFileChangeSchema,
   checkpointSchema,
   deskContextTelemetrySchema,
   deskSnapshotFileDiffResponseSchema,
@@ -355,6 +356,32 @@ export const deskResolveAttentionResponseSchema = z.strictObject({
 
 export const deskWorkerActionResponseSchema = z.strictObject({
   workerSession: workerSessionSchema,
+});
+
+export const forkPromoteStrategySchema = z.enum(["adopt_branch_tree", "strict_patch"]);
+
+export const deskForkCheckpointResponseSchema = z.strictObject({
+  forkedFromCheckpointId: id,
+  snapshotId: id,
+  workerSession: workerSessionSchema,
+  clonedMessageCount: z.int().nonnegative(),
+  promptDispatched: z.boolean(),
+});
+
+export const deskPromoteForkResponseSchema = z.strictObject({
+  workerSession: workerSessionSchema,
+  checkpoint: checkpointSchema,
+  backupCheckpoint: checkpointSchema.nullable(),
+  restoredFiles: z.array(z.string()),
+  promotedMemoryIds: z.array(id),
+  writeSet: z.array(checkpointFileChangeSchema),
+});
+
+export const deskDiscardForkResponseSchema = z.strictObject({
+  discarded: z.literal(true),
+  workerSession: workerSessionSchema,
+  droppedSnapshotIds: z.array(id),
+  droppedMemories: z.int().nonnegative(),
 });
 
 export const deskUpdateReasonSchema = z.enum([

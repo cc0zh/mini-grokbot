@@ -414,7 +414,11 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     } else if (/checkpoint|workspace|stage-loop/.test(file)) {
       addSelections(
         pbtMap,
-        ["rewind-and-workspace-invariants", "fractal-snapshot-invariants"],
+        [
+          "rewind-and-workspace-invariants",
+          "fractal-snapshot-invariants",
+          "gitignore-and-fork-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
@@ -425,6 +429,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "workspace-core-workflow",
           "workspace-and-escalation",
           "coworker-subagent-and-rewind",
+          "checkpoint-fork-and-gitignore",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -585,13 +590,21 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     } else if (/checkpoint/.test(file)) {
       addSelections(
         pbtMap,
-        ["rewind-and-workspace-invariants", "subagent-attenuation-invariants"],
+        [
+          "rewind-and-workspace-invariants",
+          "subagent-attenuation-invariants",
+          "gitignore-and-fork-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
       addSelections(
         caseMap,
-        ["stage-closure-and-rewind", "coworker-subagent-and-rewind"],
+        [
+          "stage-closure-and-rewind",
+          "coworker-subagent-and-rewind",
+          "checkpoint-fork-and-gitignore",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );

@@ -257,6 +257,7 @@ export function createService({
         topicId,
         c.req.query("snapshotId"),
         c.req.query("path"),
+        c.req.query("against"),
       );
       return res.status === 200
         ? c.json(ep.deskProjectView.json[200].parse(res.body), 200)

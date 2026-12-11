@@ -822,6 +822,87 @@ export class SessionStore {
     });
   }
 
+  cloneThreadHistorySlice(
+    sourceThreadId: string,
+    targetThreadId: string,
+    keptMessageIds: ReadonlySet<string>,
+  ): { clonedMessageCount: number; runIdMap: Map<string, string> } {
+    const runIdMap = new Map<string, string>();
+    if (keptMessageIds.size === 0) return { clonedMessageCount: 0, runIdMap };
+    const keptRows = stmt(
+      this.db,
+      "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM messages WHERE thread_id = ? ORDER BY position ASC",
+    )
+      .all(sourceThreadId)
+      .filter((r) => keptMessageIds.has(String(r.id)));
+    const msgIdMap = new Map(keptRows.map((r) => [String(r.id), randomUUID()]));
+    const getRun = stmt(this.db, "SELECT * FROM runs WHERE thread_id = ? AND id = ?");
+    const insRun = stmt(
+      this.db,
+      "INSERT INTO runs (thread_id, id, submission_id, input_message_id, owner_kind, active_exec_count, last_heartbeat_at, status, started_at, ended_at, failure_code) VALUES (?, ?, ?, ?, ?, 0, ?, 'completed', ?, ?, NULL)",
+    );
+    for (const row of keptRows) {
+      if (row.role !== "assistant" || row.run_id == null || runIdMap.has(String(row.run_id)))
+        continue;
+      const oldRunId = String(row.run_id);
+      const newRunId = randomUUID();
+      const src = getRun.get(sourceThreadId, oldRunId);
+      const started = String(src?.started_at ?? row.created_at);
+      const ended = String(src?.ended_at ?? row.created_at);
+      const inMsg = src?.input_message_id
+        ? (msgIdMap.get(String(src.input_message_id)) ?? String(src.input_message_id))
+        : newRunId;
+      insRun.run(
+        targetThreadId,
+        newRunId,
+        encodeText(`fork-seed:${newRunId}`),
+        inMsg,
+        String(src?.owner_kind ?? "human"),
+        ended,
+        started,
+        ended,
+      );
+      runIdMap.set(oldRunId, newRunId);
+    }
+    const insUserMsg = stmt(
+      this.db,
+      "INSERT INTO messages (thread_id, id, position, role, sender_kind, text, created_at, run_id) VALUES (?, ?, ?, 'user', ?, ?, ?, NULL)",
+    );
+    const insAsstMsg = stmt(
+      this.db,
+      "INSERT INTO messages (thread_id, id, position, role, sender_kind, text, thinking_text, created_at, run_id) VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?)",
+    );
+    let pos = 1;
+    for (const row of keptRows) {
+      const msgId = msgIdMap.get(String(row.id)) ?? randomUUID();
+      if (row.role === "assistant") {
+        const newRunId = row.run_id != null ? (runIdMap.get(String(row.run_id)) ?? null) : null;
+        if (!newRunId) continue;
+        const rawThinking = row.thinking_text != null ? decodeText(row.thinking_text) : "";
+        insAsstMsg.run(
+          targetThreadId,
+          msgId,
+          pos++,
+          String(row.sender_kind ?? "coworker"),
+          encodeText(decodeText(row.text)),
+          encodeText(rawThinking),
+          String(row.created_at),
+          newRunId,
+        );
+      } else {
+        insUserMsg.run(
+          targetThreadId,
+          msgId,
+          pos++,
+          String(row.sender_kind ?? "user"),
+          encodeText(decodeText(row.text)),
+          String(row.created_at),
+        );
+      }
+    }
+    return { clonedMessageCount: pos - 1, runIdMap };
+  }
+
   appendUserMessage(threadId: string, text: string, senderKind?: MessageSenderKind): string {
     const id = randomUUID();
     const resolvedSender = senderKind ?? inferDefaultUserSenderKind(undefined, text);

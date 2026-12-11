@@ -5,6 +5,32 @@ import type { Checkpoint, RewindThreadCut } from "../contracts/index.js";
 import { listWorkerThreadIdsByTopic } from "./mailbox-store.js";
 import { decodeText, stmt } from "./sql-primitives.js";
 import { getTaskMeta, isMessageExcludedByRewind } from "./task-meta.js";
+import type { WorkspaceManifestEntry } from "./workspace-fs.js";
+import { filterManifestByWorkspaceIgnore } from "./workspace-ignore.js";
+
+export function readCheckpointTreeManifest(
+  target: Checkpoint,
+  workspacePath: string | null | undefined,
+):
+  | { ok: true; treeManifest: Record<string, WorkspaceManifestEntry> }
+  | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${target.id}.json`);
+  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
+  try {
+    const parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+      treeManifest?: Record<string, WorkspaceManifestEntry>;
+    };
+    return {
+      ok: true,
+      treeManifest: filterManifestByWorkspaceIgnore(workspacePath, parsed.treeManifest ?? {}),
+    };
+  } catch {
+    return { ok: false, code: "manifest_missing" };
+  }
+}
 
 export type TopicThreadConsistentCut = RewindThreadCut;
 
@@ -15,6 +41,31 @@ function formatCutSnippet(
   const prefix = role === "assistant" ? "[AI]" : "[你]";
   const clean = String(decodeText(rawText)).replace(/\s+/g, " ").trim().slice(0, 80);
   return clean ? `${prefix} ${clean}` : null;
+}
+
+function expandKeptWithCompletedTurnReplies(
+  db: DatabaseSync,
+  threadId: string,
+  seedIds: readonly string[],
+): { keptIds: Set<string>; anchorMessageId: string | null } {
+  const seedSet = new Set(seedIds);
+  if (seedSet.size === 0) return { keptIds: seedSet, anchorMessageId: null };
+  const findPairedAsst = stmt(
+    db,
+    `SELECT m.id FROM messages m
+     JOIN runs r ON r.thread_id = m.thread_id AND r.id = m.run_id
+     WHERE m.thread_id = ? AND m.role = 'assistant' AND r.input_message_id = ?`,
+  );
+  for (const msgId of seedIds) {
+    for (const row of findPairedAsst.all(threadId, msgId)) {
+      seedSet.add(String(row.id));
+    }
+  }
+  const ordered = stmt(db, "SELECT id FROM messages WHERE thread_id = ? ORDER BY position ASC")
+    .all(threadId)
+    .map((r) => String(r.id))
+    .filter((id) => seedSet.has(id));
+  return { keptIds: new Set(ordered), anchorMessageId: ordered.at(-1) ?? null };
 }
 
 export function resolveCheckpointKeptMessageIds(
@@ -35,7 +86,7 @@ export function resolveCheckpointKeptMessageIds(
             .map((m) => (typeof m?.id === "string" ? m.id : null))
             .filter((id): id is string => Boolean(id));
           if (ids.length > 0) {
-            return { keptIds: new Set(ids), anchorMessageId: ids.at(-1) ?? null };
+            return expandKeptWithCompletedTurnReplies(db, target.taskId, ids);
           }
         }
       } catch {
@@ -48,7 +99,7 @@ export function resolveCheckpointKeptMessageIds(
     "SELECT id FROM messages WHERE thread_id = ? AND created_at <= ? ORDER BY position ASC",
   ).all(target.taskId, target.createdAt);
   const ids = rows.map((r) => String(r.id));
-  return { keptIds: new Set(ids), anchorMessageId: ids.at(-1) ?? null };
+  return expandKeptWithCompletedTurnReplies(db, target.taskId, ids);
 }
 
 /**

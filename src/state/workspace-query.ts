@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
+import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
 
-const IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv"]);
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_DEPTH = 10;
 
@@ -76,6 +76,7 @@ function walkWorkspaceFiles(
       visitFile(target.targetAbs, target.relPrefix, st.size, Math.round(st.mtimeMs));
     return;
   }
+  const ignoreMatcher = createWorkspaceIgnoreMatcher(target.rootReal);
   let stopped = false;
   const walk = (dirAbs: string, relPrefix: string, depth: number) => {
     if (stopped || depth > MAX_SEARCH_DEPTH) return;
@@ -84,7 +85,6 @@ function walkWorkspaceFiles(
     );
     for (const dirent of entries) {
       if (stopped) return;
-      if (IGNORED_DIRS.has(dirent.name)) continue;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
@@ -92,7 +92,9 @@ function walkWorkspaceFiles(
       if (dirent.isSymbolicLink() && !isInsideRoot(target.rootReal, realpathSync(fullAbs))) {
         continue;
       }
-      if (st.isDirectory()) walk(fullAbs, relPath, depth + 1);
+      const isDir = st.isDirectory();
+      if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
+      if (isDir) walk(fullAbs, relPath, depth + 1);
       else if (st.isFile()) {
         if (!visitFile(fullAbs, relPath, st.size, Math.round(st.mtimeMs))) stopped = true;
       }

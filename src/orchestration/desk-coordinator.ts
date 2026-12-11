@@ -30,6 +30,15 @@ import { TurnKernel } from "../governance/turn-kernel.js";
 import { DeskStore } from "../state/desk-store.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import {
+  type DiscardForkInput,
+  discardForkOp,
+  type ForkCheckpointInput,
+  forkCheckpointOp,
+  type PromoteForkInput,
+  promoteForkOp,
+  settleForkedCoworkerTurnOp,
+} from "./checkpoint-fork-operations.js";
+import {
   dismissCoworkerOp,
   dispatchWorker,
   recordWorkerReceipt,
@@ -145,6 +154,7 @@ export class DeskCoordinator {
       onTurnSettled: async (threadId, status) => {
         const handledBySubagent = await settleSubagentTurnOp(this.ctx, threadId, status);
         if (!handledBySubagent) {
+          settleForkedCoworkerTurnOp(this.ctx, threadId);
           await handleWorkerTurnSettledOp(this.ctx, threadId, status);
         }
       },
@@ -452,6 +462,9 @@ export class DeskCoordinator {
   explainFile = (topicId: string, relPath: string) => explainFileOp(this.ctx, topicId, relPath);
   rewindCheckpoint = (checkpointId: string, options?: Parameters<typeof rewindCheckpointOp>[2]) =>
     rewindCheckpointOp(this.ctx, checkpointId, options);
+  forkCheckpoint = (input: ForkCheckpointInput) => forkCheckpointOp(this.ctx, input);
+  promoteFork = (input: PromoteForkInput) => promoteForkOp(this.ctx, input);
+  discardFork = (input: DiscardForkInput) => discardForkOp(this.ctx, input);
 
   forkSnapshot = (input: ForkSnapshotInput) => forkSnapshotOp(this.ctx, input);
   refreshSnapshotState = (snapshotId: string) => refreshSnapshotStateOp(this.ctx, snapshotId);
@@ -464,7 +477,12 @@ export class DeskCoordinator {
     filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
   ) => listSnapshotsOp(this.ctx, topicId, filter);
 
-  getSnapshotFileDiff(input: { topicId: string; snapshotId: string; path: string }) {
+  getSnapshotFileDiff(input: {
+    topicId: string;
+    snapshotId: string;
+    path: string;
+    against?: "base" | "live";
+  }) {
     return this.store.transaction(() => {
       const topic = this.store.getTopic(input.topicId);
       if (!topic) {
@@ -475,6 +493,7 @@ export class DeskCoordinator {
         workspacePath: topic.workspacePath,
         snapshotId: input.snapshotId,
         relPath: input.path,
+        ...(input.against ? { against: input.against } : {}),
       });
     }, "BEGIN");
   }

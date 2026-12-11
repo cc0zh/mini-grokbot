@@ -16,8 +16,8 @@ import {
   type WorkspacePreview,
 } from "../contracts/index.js";
 import { parseDelimitedRows } from "./workspace-browse.js";
+import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
 
-const IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv"]);
 const HASH_CACHE_MAX_ENTRIES = 4096;
 const RACY_MTIME_WINDOW_MS = 1000;
 const fileHashCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
@@ -158,6 +158,7 @@ export function resolveSafeWorkspacePath(
 export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return [];
   const rootReal = realpathSync(rootDir);
+  const ignoreMatcher = createWorkspaceIgnoreMatcher(rootReal);
   const entries: WorkspaceEntry[] = [];
 
   const walk = (dirAbs: string, relPrefix: string, depth: number) => {
@@ -171,13 +172,14 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
     );
     for (const dirent of dirEntries) {
       if (entries.length >= MAX_TREE_ENTRIES) break;
-      if (IGNORED_DIRS.has(dirent.name) || dirent.name.toLowerCase().endsWith(".traces")) continue;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
       if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
-      const kind = st.isDirectory() ? "dir" : "file";
+      const isDir = st.isDirectory();
+      if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
+      const kind = isDir ? "dir" : "file";
       entries.push({
         path: relPath,
         name: dirent.name,
@@ -472,16 +474,18 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
   const manifest: Record<string, WorkspaceManifestEntry> = {};
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return manifest;
   const rootReal = realpathSync(rootDir);
+  const ignoreMatcher = createWorkspaceIgnoreMatcher(rootReal);
 
   const walk = (dirAbs: string, relPrefix: string) => {
     for (const dirent of readdirSync(dirAbs, { withFileTypes: true })) {
-      if (IGNORED_DIRS.has(dirent.name) || dirent.name.toLowerCase().endsWith(".traces")) continue;
       const fullAbs = path.join(dirAbs, dirent.name);
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
       if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
-      if (st.isDirectory()) {
+      const isDir = st.isDirectory();
+      if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
+      if (isDir) {
         walk(fullAbs, relPath);
       } else if (st.isFile() && st.size <= MAX_MANIFEST_FILE_BYTES) {
         const mtimeMs = Math.round(st.mtimeMs);

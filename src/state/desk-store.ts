@@ -10,6 +10,10 @@ import {
   type WorkerState,
 } from "../contracts/index.js";
 import {
+  readCheckpointTreeManifest,
+  resolveCheckpointKeptMessageIds,
+} from "./checkpoint-rewind-cut.js";
+import {
   commitPreparedCheckpoint,
   deleteRewindJournal,
   explainProjectFile,
@@ -152,6 +156,7 @@ const CHECKPOINT_METHODS = Object.freeze({
   deleteRewindJournal,
   rollForwardRewindJournals,
   previewRewind: previewCheckpointRewind,
+  resolveKeptMessageIds: resolveCheckpointKeptMessageIds,
 });
 
 const EPOCH_AND_RETRY_METHODS = Object.freeze({
@@ -242,7 +247,11 @@ export class DeskStore extends SessionStore {
     this.tasks = bindDbMethods(db, TASK_META_METHODS);
     this.sessions = bindDbMethods(db, THREAD_SESSION_METHODS);
     this.memory = bindDbMethods(db, MEMORY_METHODS);
-    this.checkpoints = bindDbMethods(db, CHECKPOINT_METHODS);
+    const baseCheckpoints = bindDbMethods(db, CHECKPOINT_METHODS);
+    this.checkpoints = Object.freeze({
+      ...baseCheckpoints,
+      readTreeManifest: readCheckpointTreeManifest,
+    });
     const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
     this.fallbackBlobDir = fallbackBlobDir;
     const baseSnapshots = bindDbMethods(db, SnapshotStore);
@@ -254,6 +263,7 @@ export class DeskStore extends SessionStore {
     this.workflows = bindDbMethods(db, WorkflowStore);
     const baseReceipts = bindDbMethods(db, {
       listReplayReceipts: ReceiptStore.listReplayReceipts,
+      cloneForRunMap: ReceiptStore.cloneReceiptsForRunMap,
       getById: ReceiptStore.getReceiptById,
       detectStaleReads: ReceiptStore.detectStaleReads,
       listActivity: ReceiptStore.listActivity,
