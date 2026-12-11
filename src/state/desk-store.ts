@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type Checkpoint,
+  type CheckpointKind,
   type EpochFenceToken,
   mintEpochFenceToken,
   type RunFailure,
@@ -13,6 +16,7 @@ import {
   getCheckpointById,
   listProjectCheckpoints,
   listRecentCheckpointSummariesForRelay,
+  prepareCheckpointDiffAssets,
   previewCheckpointRewind,
   recordRewindJournal,
   rollForwardRewindJournals,
@@ -36,13 +40,21 @@ import {
   listMemoryItems,
   readMemoryItemForActor,
   revertAgentMemoryItem,
+  SnapshotMemoryOps,
   searchMemoryItems,
   updateOwnerMemoryItem,
   upsertAgentMemoryItem,
 } from "./memory.js";
 import { syncGlobalMemoryMirrors, syncTopicMemoryMirrors } from "./memory-mirror.js";
+import {
+  listVisibleExperienceIndexForSnapshot,
+  listVisibleMemoryItemsForSnapshot,
+  readMemoryItemForSnapshot,
+  searchMemoryItemsForSnapshot,
+} from "./memory-visibility.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
+import { SnapshotStore } from "./snapshot-store.js";
 import { buildStageLoopView } from "./stage-loop-view.js";
 import {
   archiveStandaloneSessionRow,
@@ -65,6 +77,8 @@ import {
   updateTaskMeta,
 } from "./task-meta.js";
 import { TraceStore } from "./trace-store.js";
+import type { WorkspaceManifestEntry } from "./workspace-fs.js";
+import { applyStagedTreeFs, cleanupStageDir, prepareManifestTreeStage } from "./workspace-stage.js";
 
 export type BoundDbModule<M> = {
   readonly [K in keyof M]: M[K] extends (db: DatabaseSync, ...args: infer A) => infer R
@@ -110,6 +124,13 @@ const MEMORY_METHODS = Object.freeze({
   list: listMemoryItems,
   search: searchMemoryItems,
   readForActor: readMemoryItemForActor,
+  listVisibleForSnapshot: listVisibleMemoryItemsForSnapshot,
+  searchForSnapshot: searchMemoryItemsForSnapshot,
+  readForSnapshot: readMemoryItemForSnapshot,
+  listVisibleExperienceIndexForSnapshot,
+  promoteForSnapshot: SnapshotMemoryOps.promoteForSnapshot,
+  reparentForSnapshot: SnapshotMemoryOps.reparentForSnapshot,
+  dropForSnapshots: SnapshotMemoryOps.dropForSnapshots,
   upsertAgent: upsertAgentMemoryItem,
   bindToCheckpoint: bindMemoriesToCheckpoint,
   createOwner: createOwnerMemoryItem,
@@ -149,6 +170,37 @@ export interface ResetWorkerExecutionOptions {
   readonly nextWorkerState?: WorkerState;
 }
 
+export interface PromoteSnapshotWithWalInput {
+  readonly snapshotIds: readonly string[];
+  readonly topicId: string;
+  readonly workspacePath: string;
+  readonly targetTree: Record<string, WorkspaceManifestEntry>;
+  readonly currentManifest?: Record<string, WorkspaceManifestEntry>;
+  readonly sourceSandboxDir?: string | null;
+  readonly checkpoint: {
+    readonly taskId?: string | null;
+    readonly parentSessionId?: string | null;
+    readonly originMessageId?: string | null;
+    readonly stage?: string | null;
+    readonly kind?: CheckpointKind;
+    readonly intentSummary: string;
+    readonly decisionNotes?: string;
+    readonly transcript?: unknown;
+  };
+}
+
+export type PromoteSnapshotWithWalResult =
+  | {
+      readonly ok: true;
+      readonly checkpoint: Checkpoint;
+      readonly restoredFiles: string[];
+      readonly postApplyManifest: Record<string, WorkspaceManifestEntry>;
+      readonly promotedMemoryIds: string[];
+      readonly supersededMemoryIds: string[];
+      readonly sandboxDirsToCleanup: string[];
+    }
+  | { readonly ok: false; readonly code: "workspace_not_bound" | "manifest_missing" };
+
 /**
  * Encapsulated state gateway ("Information Hiding" & "Poka-Yoke").
  * Keeps the raw `DatabaseSync` handle strictly private inside `src/state/` while auto-binding
@@ -160,6 +212,7 @@ export class DeskStore extends SessionStore {
   readonly sessions;
   readonly memory;
   readonly checkpoints;
+  readonly snapshots;
   readonly receipts;
   readonly traces: TraceStore;
   private readonly rawDb: DatabaseSync;
@@ -188,6 +241,7 @@ export class DeskStore extends SessionStore {
     this.sessions = bindDbMethods(db, STANDALONE_SESSION_METHODS);
     this.memory = bindDbMethods(db, MEMORY_METHODS);
     this.checkpoints = bindDbMethods(db, CHECKPOINT_METHODS);
+    this.snapshots = bindDbMethods(db, SnapshotStore);
 
     const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
     const baseReceipts = bindDbMethods(db, {
@@ -206,6 +260,9 @@ export class DeskStore extends SessionStore {
         input: Parameters<typeof ReceiptStore.inspectReceipt>[1],
         workspacePath: string | null,
       ) => ReceiptStore.inspectReceipt(db, input, workspacePath, fallbackBlobDir),
+      extractReadSetForThreads: (
+        input: Omit<Parameters<typeof ReceiptStore.extractReadSetForThreads>[1], "fallbackBlobDir">,
+      ) => ReceiptStore.extractReadSetForThreads(db, { ...input, fallbackBlobDir }),
     });
   }
 
@@ -231,6 +288,106 @@ export class DeskStore extends SessionStore {
       this.updateWorkerState(workerId, options.nextWorkerState);
     }
     return fence;
+  }
+
+  dropSnapshotSubtreeInTx(rootSnapshotId: string): {
+    droppedIds: string[];
+    sandboxDirs: string[];
+    droppedMemories: number;
+  } {
+    return this.transaction(() => {
+      const { droppedIds, sandboxDirs } = SnapshotStore.markSubtreeDropped(
+        this.rawDb,
+        rootSnapshotId,
+      );
+      const droppedMemories = SnapshotMemoryOps.dropForSnapshots(this.rawDb, droppedIds);
+      this.clearSnapshotBindings(droppedIds);
+      return { droppedIds, sandboxDirs, droppedMemories };
+    });
+  }
+
+  reparentSnapshotMemoryInTx(childSnapshotId: string, parentSnapshotId: string): number {
+    return this.transaction(() =>
+      SnapshotMemoryOps.reparentForSnapshot(this.rawDb, childSnapshotId, parentSnapshotId),
+    );
+  }
+
+  promoteSnapshotWithWal(input: PromoteSnapshotWithWalInput): PromoteSnapshotWithWalResult {
+    const staged = prepareManifestTreeStage({
+      workspacePath: input.workspacePath,
+      targetTree: input.targetTree,
+      ...(input.currentManifest ? { currentManifest: input.currentManifest } : {}),
+      ...(input.sourceSandboxDir ? { sourceSandboxDir: input.sourceSandboxDir } : {}),
+    });
+    if (!staged.ok) return staged;
+    const { plan } = staged;
+    const journalId = randomUUID();
+    const preparedCp = prepareCheckpointDiffAssets({
+      topicId: input.topicId,
+      workspacePath: input.workspacePath,
+      blobSourceDir: input.sourceSandboxDir ?? input.workspacePath,
+      baselineManifest: plan.currentManifest,
+      currentManifest: plan.targetTree,
+      taskId: input.checkpoint.taskId ?? null,
+      parentSessionId: input.checkpoint.parentSessionId ?? null,
+      originMessageId: input.checkpoint.originMessageId ?? null,
+      stage: input.checkpoint.stage ?? null,
+      kind: input.checkpoint.kind ?? "task_complete",
+      intentSummary: input.checkpoint.intentSummary,
+      ...(input.checkpoint.decisionNotes !== undefined
+        ? { decisionNotes: input.checkpoint.decisionNotes }
+        : {}),
+      ...(input.checkpoint.transcript !== undefined
+        ? { transcript: input.checkpoint.transcript }
+        : {}),
+    });
+
+    const sandboxDirsToCleanup: string[] = [];
+    const promotedMemoryIds: string[] = [];
+    const supersededMemoryIds: string[] = [];
+    try {
+      this.transaction(() => {
+        commitPreparedCheckpoint(this.rawDb, preparedCp);
+        recordRewindJournal(this.rawDb, {
+          id: journalId,
+          topicId: input.topicId,
+          checkpointId: preparedCp.id,
+          stageDir: plan.stageDir,
+          payload: {
+            stagedWrites: plan.stagedWrites.map((w) => ({
+              relPath: w.relPath,
+              stageAbs: w.stageAbs,
+              targetAbs: w.targetAbs,
+            })),
+            toDelete: plan.toDelete,
+          },
+        });
+        for (const sid of input.snapshotIds) {
+          const existing = SnapshotStore.getById(this.rawDb, sid);
+          if (existing?.sandboxRelDir) sandboxDirsToCleanup.push(existing.sandboxRelDir);
+          SnapshotStore.markStatus(this.rawDb, sid, "promoted", { clearSandboxRelDir: true });
+          const mem = SnapshotMemoryOps.promoteForSnapshot(this.rawDb, sid);
+          promotedMemoryIds.push(...mem.promotedIds);
+          supersededMemoryIds.push(...mem.supersededIds);
+        }
+        this.clearSnapshotBindings(input.snapshotIds);
+      });
+    } catch (err) {
+      cleanupStageDir(plan.stageDir);
+      throw err;
+    }
+
+    const applied = applyStagedTreeFs(plan);
+    deleteRewindJournal(this.rawDb, journalId);
+    return {
+      ok: true,
+      checkpoint: preparedCp,
+      restoredFiles: applied.restoredFiles,
+      postApplyManifest: applied.postApplyManifest,
+      promotedMemoryIds,
+      supersededMemoryIds,
+      sandboxDirsToCleanup,
+    };
   }
 
   /**

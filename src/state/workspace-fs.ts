@@ -17,7 +17,9 @@ import {
 } from "../contracts/index.js";
 import { parseDelimitedRows } from "./workspace-browse.js";
 
-const IGNORED_DIRS = new Set([".desk", ".git", "node_modules"]);
+const IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv"]);
+const HASH_CACHE_MAX_ENTRIES = 4096;
+const fileHashCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
 const MAX_TREE_ENTRIES = 500;
 const MAX_TREE_DEPTH = 6;
 const MAX_PREVIEW_BYTES = 256 * 1024;
@@ -50,8 +52,41 @@ export function resolveBrandedWorkspaceAbsPath(
   return path.resolve(rootRealPath, ...safeRelPath.split("/"));
 }
 
-export function hashFileCached(absPath: string, _size?: number, _mtimeMs?: number): string {
-  return createHash("sha256").update(readFileSync(absPath)).digest("hex");
+export function hashFileCached(absPath: string, size?: number, mtimeMs?: number): string {
+  let resolvedSize = size;
+  let resolvedMtime = mtimeMs;
+  if (resolvedSize === undefined || resolvedMtime === undefined) {
+    const st = statSync(absPath);
+    resolvedSize = st.size;
+    resolvedMtime = st.mtimeMs;
+  }
+  const cached = fileHashCache.get(absPath);
+  if (cached && cached.size === resolvedSize && cached.mtimeMs === resolvedMtime) {
+    fileHashCache.delete(absPath);
+    fileHashCache.set(absPath, cached);
+    return cached.sha256;
+  }
+  const sha256 = createHash("sha256").update(readFileSync(absPath)).digest("hex");
+  if (fileHashCache.has(absPath)) {
+    fileHashCache.delete(absPath);
+  } else if (fileHashCache.size >= HASH_CACHE_MAX_ENTRIES) {
+    const oldestKey = fileHashCache.keys().next().value;
+    if (oldestKey !== undefined) fileHashCache.delete(oldestKey);
+  }
+  fileHashCache.set(absPath, { size: resolvedSize, mtimeMs: resolvedMtime, sha256 });
+  return sha256;
+}
+
+export function computeManifestTreeSha256(
+  manifest: Readonly<Record<string, WorkspaceManifestEntry>>,
+): string {
+  const hash = createHash("sha256");
+  for (const relPath of Object.keys(manifest).sort()) {
+    const entry = manifest[relPath];
+    if (!entry) continue;
+    hash.update(`${relPath}\0${entry.sha256}\0${entry.size}\n`);
+  }
+  return hash.digest("hex");
 }
 
 function isInsideRoot(rootReal: string, candidate: string): boolean {
