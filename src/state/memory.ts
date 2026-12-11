@@ -616,42 +616,72 @@ export function listAgentMemoriesAfterCheckpoint(
     .map(memoryItemFromRow);
 }
 
+function promoteStagedSnapshotsInternal(
+  db: DatabaseSync,
+  snapshotIds: readonly string[],
+  checkpointId: string | null = null,
+): { promotedIds: string[]; supersededIds: string[] } {
+  if (snapshotIds.length === 0) return { promotedIds: [], supersededIds: [] };
+  const queryStmt = stmt(
+    db,
+    `SELECT id, supersedes_target_id, created_at, rowid FROM memory_items
+     WHERE snapshot_id = ? AND status = 'staged'
+     ORDER BY created_at ASC, rowid ASC`,
+  );
+  const stagedRows = snapshotIds
+    .flatMap((sid) => queryStmt.all(sid))
+    .sort(
+      (a, b) =>
+        String(a.created_at).localeCompare(String(b.created_at)) ||
+        Number(a.rowid) - Number(b.rowid),
+    );
+  if (stagedRows.length === 0) return { promotedIds: [], supersededIds: [] };
+  const ts = nowIso();
+  const activateStmt = stmt(
+    db,
+    `UPDATE memory_items
+     SET status = 'active', snapshot_id = NULL, checkpoint_id = COALESCE(checkpoint_id, ?), updated_at = ?
+     WHERE id = ? AND status = 'staged'`,
+  );
+  const settleStmt = stmt(
+    db,
+    "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active'",
+  );
+  const promotedIds: string[] = [];
+  const pendingSupersedes: Array<{ id: string; targetId: string }> = [];
+  for (const row of stagedRows) {
+    const id = String(row.id);
+    if (Number(activateStmt.run(checkpointId, ts, id).changes) === 0) continue;
+    promotedIds.push(id);
+    if (row.supersedes_target_id) {
+      pendingSupersedes.push({ id, targetId: String(row.supersedes_target_id) });
+    }
+  }
+  const supersededIds: string[] = [];
+  for (const pair of pendingSupersedes) {
+    if (Number(settleStmt.run(pair.id, ts, pair.targetId).changes) > 0) {
+      supersededIds.push(pair.targetId);
+    }
+  }
+  return { promotedIds, supersededIds };
+}
+
 /** Snapshot-scoped memory lifecycle writes (same-file sole SQL writer of memory_items). */
 export const SnapshotMemoryOps = Object.freeze({
   promoteForSnapshot(
     db: DatabaseSync,
     snapshotId: string,
+    checkpointId: string | null = null,
   ): { promotedIds: string[]; supersededIds: string[] } {
-    const stagedRows = stmt(
-      db,
-      `SELECT id, supersedes_target_id FROM memory_items
-       WHERE snapshot_id = ? AND status = 'staged'
-       ORDER BY created_at ASC, rowid ASC`,
-    ).all(snapshotId);
-    if (stagedRows.length === 0) return { promotedIds: [], supersededIds: [] };
-    const ts = nowIso();
-    const activateStmt = stmt(
-      db,
-      "UPDATE memory_items SET status = 'active', snapshot_id = NULL, updated_at = ? WHERE id = ? AND status = 'staged'",
-    );
-    const settleStmt = stmt(
-      db,
-      "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active'",
-    );
-    const promotedIds: string[] = [];
-    const supersededIds: string[] = [];
-    for (const row of stagedRows) {
-      const id = String(row.id);
-      if (Number(activateStmt.run(ts, id).changes) === 0) continue;
-      promotedIds.push(id);
-      if (row.supersedes_target_id) {
-        const targetId = String(row.supersedes_target_id);
-        if (Number(settleStmt.run(id, ts, targetId).changes) > 0) {
-          supersededIds.push(targetId);
-        }
-      }
-    }
-    return { promotedIds, supersededIds };
+    return promoteStagedSnapshotsInternal(db, [snapshotId], checkpointId);
+  },
+
+  promoteForSnapshots(
+    db: DatabaseSync,
+    snapshotIds: readonly string[],
+    checkpointId: string | null = null,
+  ): { promotedIds: string[]; supersededIds: string[] } {
+    return promoteStagedSnapshotsInternal(db, snapshotIds, checkpointId);
   },
 
   reparentForSnapshot(db: DatabaseSync, childSnapshotId: string, parentSnapshotId: string): number {

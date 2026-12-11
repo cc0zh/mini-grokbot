@@ -129,6 +129,7 @@ const MEMORY_METHODS = Object.freeze({
   readForSnapshot: readMemoryItemForSnapshot,
   listVisibleExperienceIndexForSnapshot,
   promoteForSnapshot: SnapshotMemoryOps.promoteForSnapshot,
+  promoteForSnapshots: SnapshotMemoryOps.promoteForSnapshots,
   reparentForSnapshot: SnapshotMemoryOps.reparentForSnapshot,
   dropForSnapshots: SnapshotMemoryOps.dropForSnapshots,
   upsertAgent: upsertAgentMemoryItem,
@@ -177,6 +178,7 @@ export interface PromoteSnapshotWithWalInput {
   readonly targetTree: Record<string, WorkspaceManifestEntry>;
   readonly currentManifest?: Record<string, WorkspaceManifestEntry>;
   readonly sourceSandboxDir?: string | null;
+  readonly sourceSandboxDirs?: readonly string[];
   readonly checkpoint: {
     readonly taskId?: string | null;
     readonly parentSessionId?: string | null;
@@ -312,12 +314,26 @@ export class DeskStore extends SessionStore {
     );
   }
 
+  private collectPromotionSandboxDirs(input: PromoteSnapshotWithWalInput): string[] {
+    const dirs = new Set<string>();
+    if (input.sourceSandboxDir) dirs.add(input.sourceSandboxDir);
+    for (const dir of input.sourceSandboxDirs ?? []) {
+      if (dir) dirs.add(dir);
+    }
+    for (const sid of input.snapshotIds) {
+      const snap = SnapshotStore.getById(this.rawDb, sid);
+      if (snap?.sandboxRelDir) dirs.add(snap.sandboxRelDir);
+    }
+    return [...dirs];
+  }
+
   promoteSnapshotWithWal(input: PromoteSnapshotWithWalInput): PromoteSnapshotWithWalResult {
+    const sourceSandboxDirs = this.collectPromotionSandboxDirs(input);
     const staged = prepareManifestTreeStage({
       workspacePath: input.workspacePath,
       targetTree: input.targetTree,
       ...(input.currentManifest ? { currentManifest: input.currentManifest } : {}),
-      ...(input.sourceSandboxDir ? { sourceSandboxDir: input.sourceSandboxDir } : {}),
+      sourceSandboxDirs,
     });
     if (!staged.ok) return staged;
     const { plan } = staged;
@@ -325,7 +341,7 @@ export class DeskStore extends SessionStore {
     const preparedCp = prepareCheckpointDiffAssets({
       topicId: input.topicId,
       workspacePath: input.workspacePath,
-      blobSourceDir: input.sourceSandboxDir ?? input.workspacePath,
+      blobSourceDir: input.workspacePath,
       baselineManifest: plan.currentManifest,
       currentManifest: plan.targetTree,
       taskId: input.checkpoint.taskId ?? null,
@@ -343,8 +359,8 @@ export class DeskStore extends SessionStore {
     });
 
     const sandboxDirsToCleanup: string[] = [];
-    const promotedMemoryIds: string[] = [];
-    const supersededMemoryIds: string[] = [];
+    let promotedMemoryIds: string[] = [];
+    let supersededMemoryIds: string[] = [];
     try {
       this.transaction(() => {
         commitPreparedCheckpoint(this.rawDb, preparedCp);
@@ -366,10 +382,14 @@ export class DeskStore extends SessionStore {
           const existing = SnapshotStore.getById(this.rawDb, sid);
           if (existing?.sandboxRelDir) sandboxDirsToCleanup.push(existing.sandboxRelDir);
           SnapshotStore.markStatus(this.rawDb, sid, "promoted", { clearSandboxRelDir: true });
-          const mem = SnapshotMemoryOps.promoteForSnapshot(this.rawDb, sid);
-          promotedMemoryIds.push(...mem.promotedIds);
-          supersededMemoryIds.push(...mem.supersededIds);
         }
+        const mem = SnapshotMemoryOps.promoteForSnapshots(
+          this.rawDb,
+          input.snapshotIds,
+          preparedCp.id,
+        );
+        promotedMemoryIds = mem.promotedIds;
+        supersededMemoryIds = mem.supersededIds;
         this.clearSnapshotBindings(input.snapshotIds);
       });
     } catch (err) {

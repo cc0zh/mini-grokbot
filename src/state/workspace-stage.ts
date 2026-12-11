@@ -26,6 +26,7 @@ import {
 } from "./workspace-fs.js";
 
 const LINKED_DEP_DIRS = ["node_modules", ".venv"] as const;
+const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const;
 
 export interface StagedWriteItem {
   readonly relPath: string;
@@ -61,9 +62,16 @@ export function ensureWorkspaceDeskDirs(rootDir: string) {
   return { deskDir, blobsDir, cpDir, transcriptsDir };
 }
 
-export function storeWorkspaceBlob(blobsDir: string, absFilePath: string, sha256: string): void {
+export function storeWorkspaceBlob(blobsDir: string, absFilePath: string, sha256: string): boolean {
   const blobPath = path.join(blobsDir, sha256);
-  if (!existsSync(blobPath)) copyFileSync(absFilePath, blobPath);
+  if (existsSync(blobPath)) return true;
+  const st = statSync(absFilePath, { throwIfNoEntry: false });
+  if (!st?.isFile()) return false;
+  const bytes = readFileSync(absFilePath);
+  const actual = createHash("sha256").update(bytes).digest("hex");
+  if (actual !== sha256) return false;
+  writeFileSync(blobPath, bytes);
+  return true;
 }
 
 export function persistSandboxBlobs(
@@ -76,7 +84,7 @@ export function persistSandboxBlobs(
     const norm = normalizeWorkspaceRelPath(relPath);
     if (!norm.ok) continue;
     const srcAbs = path.join(sourceDir, ...norm.relPath.split("/"));
-    if (existsSync(srcAbs)) storeWorkspaceBlob(blobsDir, srcAbs, entry.sha256);
+    storeWorkspaceBlob(blobsDir, srcAbs, entry.sha256);
   }
 }
 
@@ -142,6 +150,7 @@ export function prepareManifestTreeStage(input: {
   targetTree: Record<string, WorkspaceManifestEntry>;
   currentManifest?: Record<string, WorkspaceManifestEntry>;
   sourceSandboxDir?: string | null;
+  sourceSandboxDirs?: readonly string[];
 }):
   | { ok: true; plan: PreparedTreeStagePlan }
   | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
@@ -149,8 +158,14 @@ export function prepareManifestTreeStage(input: {
     return { ok: false, code: "workspace_not_bound" };
   }
   const { blobsDir } = ensureWorkspaceDeskDirs(input.workspacePath);
-  if (input.sourceSandboxDir && existsSync(input.sourceSandboxDir)) {
-    persistSandboxBlobs(input.workspacePath, input.sourceSandboxDir, input.targetTree);
+  const sourceDirs = [
+    ...(input.sourceSandboxDir ? [input.sourceSandboxDir] : []),
+    ...(input.sourceSandboxDirs ?? []),
+  ];
+  for (const dir of sourceDirs) {
+    if (dir && existsSync(dir)) {
+      persistSandboxBlobs(input.workspacePath, dir, input.targetTree);
+    }
   }
   const currentManifest = input.currentManifest ?? scanWorkspaceManifest(input.workspacePath);
   const stageDir = path.join(input.workspacePath, ".desk", `.rewind_stage_${randomUUID()}`);
@@ -249,7 +264,7 @@ export function applyStagedTreeFs(plan: PreparedTreeStagePlan): {
 }
 
 export function cleanupStageDir(stageDir: string): void {
-  if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
+  if (existsSync(stageDir)) rmSync(stageDir, RM_RETRY_OPTS);
 }
 
 export function resolveSandboxRoot(
@@ -304,7 +319,7 @@ export function teardownSandboxDir(sandboxDir: string | null | undefined): void 
       unlinkSymbolicLinkSafely(path.join(sandboxDir, dirent.name));
     }
   }
-  rmSync(sandboxDir, { recursive: true, force: true });
+  rmSync(sandboxDir, RM_RETRY_OPTS);
 }
 
 export function materializeCowSandbox(input: {
@@ -328,10 +343,9 @@ export function materializeCowSandbox(input: {
     const blobPath = path.join(blobsDir, entry.sha256);
     if (!existsSync(blobPath)) {
       const srcAbs = path.join(wsReal, ...norm.relPath.split("/"));
-      if (!existsSync(srcAbs)) {
-        throw new Error(`Missing baseline blob ${entry.sha256} for ${norm.relPath}`);
+      if (!storeWorkspaceBlob(blobsDir, srcAbs, entry.sha256)) {
+        throw new Error(`Missing or drifted baseline blob ${entry.sha256} for ${norm.relPath}`);
       }
-      storeWorkspaceBlob(blobsDir, srcAbs, entry.sha256);
     }
     const destPath = path.join(sandboxDir, ...norm.relPath.split("/"));
     mkdirSync(path.dirname(destPath), { recursive: true });
