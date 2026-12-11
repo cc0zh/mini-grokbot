@@ -4,6 +4,7 @@ import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import type { FileExplainEntry, WorkspacePreview } from "../../contracts/index.js";
+import { type BranchDiffPreviewState, BranchDiffView } from "./BranchDiffView.js";
 import { dateTimeFormatter } from "./meta.js";
 
 function toKeyedCsvRows(rows: readonly string[][]) {
@@ -18,6 +19,7 @@ export function FilePreviewPane({
   preview,
   loading,
   error,
+  branchDiff,
   fetchWorkspaceRaw,
   onOpenNative,
   onExplainFile,
@@ -28,6 +30,7 @@ export function FilePreviewPane({
   preview: WorkspacePreview | null;
   loading: boolean;
   error: string;
+  branchDiff?: BranchDiffPreviewState | null;
   fetchWorkspaceRaw: (rawUrl: string) => Promise<Response>;
   onOpenNative: (path: string) => Promise<void>;
   onExplainFile: (topicId: string, path: string) => Promise<FileExplainEntry[]>;
@@ -110,6 +113,18 @@ export function FilePreviewPane({
       setExplainLoading(false);
     }
   };
+
+  if (branchDiff) {
+    return (
+      <BranchDiffView
+        branchLabel={branchDiff.branchLabel}
+        loading={branchDiff.loading}
+        error={branchDiff.error}
+        data={branchDiff.data}
+        onClose={branchDiff.onClose}
+      />
+    );
+  }
 
   if (loading) {
     return (

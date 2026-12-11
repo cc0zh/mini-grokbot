@@ -6,6 +6,7 @@ import type {
   WorkspaceEntry,
   WorkspacePreview,
 } from "../../contracts/index.js";
+import type { BranchDiffPreviewState } from "./BranchDiffView.js";
 import { FilePreviewPane } from "./FilePreviewPane.js";
 
 export function WorkspaceSidebar({
@@ -13,6 +14,7 @@ export function WorkspaceSidebar({
   topic,
   v2RefreshTick,
   requestedFilePath,
+  branchDiff,
   onClose,
   onOpenProjectSettings,
   getWorkspaceTree,
@@ -27,6 +29,7 @@ export function WorkspaceSidebar({
   topic: DeskTopicView | null;
   v2RefreshTick: number;
   requestedFilePath: string | null;
+  branchDiff?: BranchDiffPreviewState | null;
   onClose: () => void;
   onOpenProjectSettings: (topicId: string) => void;
   getWorkspaceTree: (topicId: string) => Promise<{
@@ -207,7 +210,7 @@ export function WorkspaceSidebar({
               entries.map((entry) => {
                 const isDir = entry.kind === "dir";
                 const depth = entry.path.split("/").length - 1;
-                const active = selectedPath === entry.path;
+                const active = !branchDiff && selectedPath === entry.path;
                 return isDir ? (
                   <div
                     key={entry.path}
@@ -222,7 +225,10 @@ export function WorkspaceSidebar({
                     key={entry.path}
                     type="button"
                     data-testid={`workspace-file-${entry.path}`}
-                    onClick={() => void loadFile(entry.path)}
+                    onClick={() => {
+                      branchDiff?.onClose();
+                      void loadFile(entry.path);
+                    }}
                     style={{ paddingLeft: `${8 + depth * 12}px` }}
                     className={`apple-press flex w-full items-center gap-1.5 rounded-lg py-1 pr-2 text-start text-[11px] transition ${
                       active
@@ -243,6 +249,7 @@ export function WorkspaceSidebar({
             preview={preview}
             loading={fileLoading}
             error={fileError}
+            branchDiff={branchDiff ?? null}
             fetchWorkspaceRaw={fetchWorkspaceRaw}
             onOpenNative={async (relPath) => {
               await openWorkspaceFile(topic.id, relPath);

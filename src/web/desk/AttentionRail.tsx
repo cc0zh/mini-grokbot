@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, CornerDownLeft, FileText, X } from "lucide-react";
+import { AlertTriangle, Check, CornerDownLeft, FileText, GitCompareArrows, X } from "lucide-react";
 import { useState } from "react";
 import type { AttentionItem, DeskTopicView } from "../../contracts/index.js";
 import { ATTENTION_TITLE } from "./meta.js";
@@ -38,6 +38,10 @@ function extractAttentionMeta(item: AttentionItem) {
         decisionOptions: [],
         changedFiles: [],
         isLongReviewSummary: false,
+        workflowRunId: null as string | null,
+        workflowTitle: "",
+        joinNodeId: null as string | null,
+        candidateBranchCount: 0,
       };
     }
     case "NEED_DECISION": {
@@ -50,6 +54,10 @@ function extractAttentionMeta(item: AttentionItem) {
         decisionOptions: readPayloadStrings(p.options),
         changedFiles: readPayloadStrings(p.changedFiles),
         isLongReviewSummary: false,
+        workflowRunId: p.workflowRunId ?? null,
+        workflowTitle: p.workflowTitle ?? "",
+        joinNodeId: p.joinNodeId ?? null,
+        candidateBranchCount: p.candidateBranchCount ?? 0,
       };
     }
     case "READY_FOR_REVIEW": {
@@ -63,6 +71,10 @@ function extractAttentionMeta(item: AttentionItem) {
         decisionOptions: readPayloadStrings(p.options),
         changedFiles: readPayloadStrings(p.changedFiles),
         isLongReviewSummary: isMultilineOrLong(summary),
+        workflowRunId: p.workflowRunId ?? null,
+        workflowTitle: p.workflowTitle ?? "",
+        joinNodeId: p.joinNodeId ?? null,
+        candidateBranchCount: p.candidateBranchCount ?? 0,
       };
     }
     case "STALLED_OR_ERROR": {
@@ -75,6 +87,10 @@ function extractAttentionMeta(item: AttentionItem) {
         decisionOptions: readPayloadStrings(p.options),
         changedFiles: readPayloadStrings(p.changedFiles),
         isLongReviewSummary: false,
+        workflowRunId: null as string | null,
+        workflowTitle: "",
+        joinNodeId: null as string | null,
+        candidateBranchCount: 0,
       };
     }
   }
@@ -294,6 +310,7 @@ export function AttentionRail({
   onChangeDecisionNote,
   onResolveAttention,
   onSelectThread,
+  onInspectWorkflow,
 }: {
   items: AttentionItem[];
   topicMap: Map<string, DeskTopicView>;
@@ -302,6 +319,7 @@ export function AttentionRail({
   onChangeDecisionNote: (attentionId: string, note: string) => void;
   onResolveAttention: (item: AttentionItem, decision: ResolveDecision, note?: string) => void;
   onSelectThread: (threadId: string) => void;
+  onInspectWorkflow?: (topicId: string, workflowRunId: string, joinNodeId: string | null) => void;
 }) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const hasExpandedCard = items.some((item) => Boolean(expandedIds[item.id]));
@@ -353,6 +371,15 @@ export function AttentionRail({
                       <span>{meta.isInterrupted ? "重启中断" : ATTENTION_TITLE[item.type]}</span>
                     </span>
                     <span className="text-[11px] text-faint-foreground">{topicTitle}</span>
+                    {meta.workflowRunId && meta.candidateBranchCount > 1 ? (
+                      <span
+                        data-testid={`attention-branch-count-${item.id}`}
+                        className="tabular-nums inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary"
+                      >
+                        <GitCompareArrows size={11} />
+                        <span>{meta.candidateBranchCount} 个分支</span>
+                      </span>
+                    ) : null}
                   </div>
                 </div>
 
@@ -401,6 +428,26 @@ export function AttentionRail({
                   <p className="mt-1 text-caption text-muted-foreground wrap-anywhere">
                     {meta.needsUserInput}
                   </p>
+                ) : null}
+
+                {meta.workflowRunId ? (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/20 bg-primary/[0.06] px-2.5 py-2">
+                    <span className="min-w-0 truncate text-[11px] font-medium text-foreground">
+                      {meta.workflowTitle || "多分支工作流实证待裁决"}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="attention-inspect-workflow-btn"
+                      onClick={() =>
+                        meta.workflowRunId &&
+                        onInspectWorkflow?.(item.topicId, meta.workflowRunId, meta.joinNodeId)
+                      }
+                      className="apple-press inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary px-2.5 py-1 text-caption font-medium text-primary-foreground hover:bg-primary-hover"
+                    >
+                      <GitCompareArrows size={12} />
+                      <span>查看分支实证对比</span>
+                    </button>
+                  </div>
                 ) : null}
 
                 <AttentionCardActions

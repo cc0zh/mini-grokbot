@@ -165,6 +165,20 @@ function createDeskCrudActions(deps: {
   const { api, withReload, withMemoryRefresh, onRewound } = deps;
   const updateMemoryItem = (memoryId: string, body: DeskUpdateMemoryBody) =>
     withMemoryRefresh(() => api.updateMemory(memoryId, body));
+  const runWorkflowMutation = async (
+    fn: () => Promise<unknown>,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      await withReload(fn);
+      onRewound();
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof ApiError ? error.code : "workflow_action_failed",
+      };
+    }
+  };
 
   return {
     rewindCheckpoint: (
@@ -176,6 +190,10 @@ function createDeskCrudActions(deps: {
         onRewound();
         return res;
       }),
+    promoteWorkflowBranch: (workflowRunId: string, branchKey: string) =>
+      runWorkflowMutation(() => api.promoteWorkflowBranch(workflowRunId, branchKey)),
+    cancelWorkflow: (workflowRunId: string) =>
+      runWorkflowMutation(() => api.cancelWorkflow(workflowRunId)),
     createSchedule: (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
     updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
       withReload(() => api.updateSchedule(scheduleId, { action })),
@@ -196,12 +214,14 @@ const V2_TICK_REASONS = new Set([
   "topic_updated",
   "session_handoff",
   "memory_updated",
+  "workflow_updated",
 ]);
 const MEMORY_REFRESH_REASONS = new Set([
   "memory_updated",
   "checkpoint_updated",
   "topic_created",
   "topic_updated",
+  "workflow_updated",
 ]);
 const SESSION_REFRESH_REASONS = new Set([
   "memory_updated",
