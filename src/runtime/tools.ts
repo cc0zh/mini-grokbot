@@ -53,6 +53,7 @@ import {
 import {
   runCreateTopicTool,
   runDispatchWorkerTool,
+  runDispatchWorkflowTool,
   runGetWorkerReceiptTool,
   runListTopicsTool,
   runManageScheduleTool,
@@ -101,6 +102,13 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorker,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorker,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkerTool(context, args),
+  }),
+  dispatch_workflow: Object.freeze({
+    description:
+      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图如 arena-compare / tdd-critic-loop / parallel-research / shadow-self-heal，或直接提交符合 schema 的临时 DAG blueprint），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
+    parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorkflow,
+    prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorkflow,
+    execute: (context: AnyToolContext, args: unknown) => runDispatchWorkflowTool(context, args),
   }),
   steer_worker: Object.freeze({
     description:
