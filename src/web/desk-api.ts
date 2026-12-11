@@ -18,13 +18,16 @@ import {
   deskDeleteScheduleResponseSchema,
   deskExplainFileResponseSchema,
   deskListCheckpointsResponseSchema,
+  deskListWorkflowsResponseSchema,
   deskOpenMemoryMirrorResponseSchema,
   deskResolveAttentionResponseSchema,
   deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
   deskRunScheduleResponseSchema,
+  deskSnapshotFileDiffResponseSchema,
   deskSseEvents,
   deskWorkerActionResponseSchema,
+  deskWorkflowActionResponseSchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
   httpEndpoints,
@@ -38,6 +41,8 @@ import {
   stageLoopViewSchema,
   taskMetaSchema,
   type UpdateTopicBody,
+  type WorkflowBlueprint,
+  type WorkflowPresetId,
 } from "../contracts/index.js";
 
 export type DeskUpdateTopicPatch = UpdateTopicBody & {
@@ -384,6 +389,58 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
           undefined,
           ep.deskProjectView.json,
         ),
+      );
+    },
+
+    async listWorkflows(topicId: string) {
+      const base = ep.deskProjectView.path.replace(":topicId", encodeURIComponent(topicId));
+      return deskListWorkflowsResponseSchema.parse(
+        await call(
+          ep.deskProjectView.method,
+          `${base}?view=workflows`,
+          undefined,
+          ep.deskProjectView.json,
+        ),
+      );
+    },
+
+    async getSnapshotFileDiff(topicId: string, snapshotId: string, relPath: string) {
+      const base = ep.deskProjectView.path.replace(":topicId", encodeURIComponent(topicId));
+      const qs = new URLSearchParams({
+        view: "snapshot-diff",
+        snapshotId,
+        path: relPath,
+      }).toString();
+      return deskSnapshotFileDiffResponseSchema.parse(
+        await call(ep.deskProjectView.method, `${base}?${qs}`, undefined, ep.deskProjectView.json),
+      );
+    },
+
+    async dispatchWorkflow(body: {
+      topicId: string;
+      presetId?: WorkflowPresetId;
+      blueprint?: WorkflowBlueprint;
+      title?: string;
+      prompt?: string;
+      verifyCommand?: string;
+      branches?: string[];
+      maxBounces?: number;
+      args?: Record<string, unknown>;
+    }) {
+      return deskWorkflowActionResponseSchema.parse(
+        await postAction({ action: "dispatch_workflow", ...body }),
+      );
+    },
+
+    async promoteWorkflowBranch(workflowRunId: string, branchKey: string) {
+      return deskWorkflowActionResponseSchema.parse(
+        await postAction({ action: "promote_workflow_branch", workflowRunId, branchKey }),
+      );
+    },
+
+    async cancelWorkflow(workflowRunId: string) {
+      return deskWorkflowActionResponseSchema.parse(
+        await postAction({ action: "cancel_workflow", workflowRunId }),
       );
     },
 

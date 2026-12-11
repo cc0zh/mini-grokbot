@@ -22,6 +22,7 @@ import {
   stageLoopViewSchema as baseStageLoopViewSchema,
   checkpointSchema,
   deskContextTelemetrySchema,
+  deskSnapshotFileDiffResponseSchema,
   fileExplainEntrySchema,
   rewindCheckpointModeSchema,
   rewindThreadCutSchema,
@@ -186,6 +187,8 @@ export const deskExplainFileResponseSchema = z.strictObject({
   path: nonblankText,
   history: z.array(fileExplainEntrySchema),
 });
+
+export { deskSnapshotFileDiffResponseSchema };
 
 export const deskRewindCheckpointBodySchema = z.strictObject({
   note: z

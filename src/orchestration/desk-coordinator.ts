@@ -428,6 +428,21 @@ export class DeskCoordinator {
     filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
   ) => listSnapshotsOp(this.ctx, topicId, filter);
 
+  getSnapshotFileDiff(input: { topicId: string; snapshotId: string; path: string }) {
+    return this.store.transaction(() => {
+      const topic = this.store.getTopic(input.topicId);
+      if (!topic) {
+        return { ok: false as const, status: 404 as const, code: "topic_not_found" as const };
+      }
+      return this.store.snapshots.readFileDiff({
+        topicId: topic.id,
+        workspacePath: topic.workspacePath,
+        snapshotId: input.snapshotId,
+        relPath: input.path,
+      });
+    }, "BEGIN");
+  }
+
   dispatchWorkflow = (input: DispatchWorkflowInput) => dispatchWorkflowOp(this.ctx, input);
   promoteWorkflowBranch = (input: { workflowRunId: string; branchKey: string }) =>
     promoteWorkflowBranchOp(this.ctx, input);

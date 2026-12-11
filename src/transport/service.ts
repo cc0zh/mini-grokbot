@@ -30,6 +30,7 @@ import {
   canRoundTripJson,
   createWorkspaceHooks,
   dispatchDeskAction,
+  resolveSnapshotDiffProjectView,
   resolveWorkflowsProjectView,
 } from "./service-helpers.js";
 
@@ -249,6 +250,17 @@ export function createService({
       return res.status === 200
         ? c.json(ep.deskProjectView.json[200].parse(res.body), 200)
         : c.json(ep.deskProjectView.json[404].parse(res.body), 404);
+    }
+    if (view === "snapshot-diff") {
+      const res = resolveSnapshotDiffProjectView(
+        desk,
+        topicId,
+        c.req.query("snapshotId"),
+        c.req.query("path"),
+      );
+      return res.status === 200
+        ? c.json(ep.deskProjectView.json[200].parse(res.body), 200)
+        : c.json(ep.deskProjectView.json[res.status].parse(res.body), res.status);
     }
     return c.json(ep.deskProjectView.json[400].parse({ error: { code: "invalid_request" } }), 400);
   });

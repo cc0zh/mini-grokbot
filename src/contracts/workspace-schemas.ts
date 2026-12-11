@@ -339,6 +339,29 @@ export const snapshotRecordSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
+export const snapshotDiffChangeKindSchema = z.enum(["added", "modified", "deleted", "unchanged"]);
+
+export const snapshotVerifyReceiptExcerptSchema = z.strictObject({
+  receiptId: id,
+  toolName: nonblankText,
+  ok: z.boolean(),
+  content: safeText,
+});
+
+export const deskSnapshotFileDiffResponseSchema = z.strictObject({
+  snapshotId: id,
+  branchKey: nonblankText,
+  path: nonblankText,
+  change: snapshotDiffChangeKindSchema,
+  baseText: safeText.nullable(),
+  branchText: safeText.nullable(),
+  unifiedDiff: safeText,
+  linesAdded: z.int().nonnegative(),
+  linesDeleted: z.int().nonnegative(),
+  isBinary: z.boolean(),
+  verifyReceiptExcerpt: snapshotVerifyReceiptExcerptSchema.nullable(),
+});
+
 export const deskContextTelemetrySchema = z.strictObject({
   modelId: z.string().nullable(),
   roleLabel: nonblankText,
@@ -390,6 +413,9 @@ export type SnapshotReadSet = z.infer<typeof snapshotReadSetSchema>;
 export type SnapshotConflictReason = z.infer<typeof snapshotConflictReasonSchema>;
 export type SnapshotConflictEntry = z.infer<typeof snapshotConflictEntrySchema>;
 export type SnapshotRecord = z.infer<typeof snapshotRecordSchema>;
+export type SnapshotDiffChangeKind = z.infer<typeof snapshotDiffChangeKindSchema>;
+export type SnapshotVerifyReceiptExcerpt = z.infer<typeof snapshotVerifyReceiptExcerptSchema>;
+export type DeskSnapshotFileDiffResponse = z.infer<typeof deskSnapshotFileDiffResponseSchema>;
 
 export interface SnapshotMergeBranchInput {
   readonly snapshotId: string;

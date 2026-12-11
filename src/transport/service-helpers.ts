@@ -179,6 +179,24 @@ export function resolveWorkflowsProjectView(
     : { status: 404, body: { error: { code: res.code } } };
 }
 
+export function resolveSnapshotDiffProjectView(
+  desk: DeskCoordinator,
+  topicId: string,
+  snapshotId: string | undefined,
+  relPath: string | undefined,
+): { status: 200; body: unknown } | { status: 400 | 403 | 404; body: { error: { code: string } } } {
+  const trimmedSnap = (snapshotId ?? "").trim();
+  if (!trimmedSnap) return { status: 400, body: { error: { code: "invalid_request" } } };
+  const res = desk.getSnapshotFileDiff({
+    topicId,
+    snapshotId: trimmedSnap,
+    path: relPath ?? "",
+  });
+  return res.ok
+    ? { status: 200, body: res.diff }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
 function handleWorkflowAction(
   desk: DeskCoordinator,
   act: Extract<

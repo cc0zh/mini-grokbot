@@ -54,6 +54,7 @@ import {
 } from "./memory-visibility.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
+import { readSnapshotFileDiff } from "./snapshot-diff.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import { buildStageLoopView } from "./stage-loop-view.js";
 import {
@@ -245,10 +246,14 @@ export class DeskStore extends SessionStore {
     this.sessions = bindDbMethods(db, STANDALONE_SESSION_METHODS);
     this.memory = bindDbMethods(db, MEMORY_METHODS);
     this.checkpoints = bindDbMethods(db, CHECKPOINT_METHODS);
-    this.snapshots = bindDbMethods(db, SnapshotStore);
-    this.workflows = bindDbMethods(db, WorkflowStore);
-
     const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
+    const baseSnapshots = bindDbMethods(db, SnapshotStore);
+    this.snapshots = Object.freeze({
+      ...baseSnapshots,
+      readFileDiff: (input: Omit<Parameters<typeof readSnapshotFileDiff>[1], "fallbackBlobDir">) =>
+        readSnapshotFileDiff(db, { ...input, fallbackBlobDir }),
+    });
+    this.workflows = bindDbMethods(db, WorkflowStore);
     const baseReceipts = bindDbMethods(db, {
       listReplayReceipts: ReceiptStore.listReplayReceipts,
       getById: ReceiptStore.getReceiptById,
