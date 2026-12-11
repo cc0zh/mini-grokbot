@@ -41,6 +41,9 @@ jobs:
   ci-windows:
     name: ci-windows
     runs-on: windows-latest
+    env:
+      TEMP: ${{ runner.temp }}
+      TMP: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

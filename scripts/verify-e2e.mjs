@@ -54,8 +54,8 @@ try {
   assert(journeys.length > 0, "Add an E2E journey script matching scripts/verify-e2e-<name>.mjs");
 
   const selected = parseCaseSelection(values.case, journeys, "E2E journey");
-  // Leave 1 core of headroom on 4-vCPU runners (concurrency=3 achieves optimal LPT makespan across 4 journeys).
-  const defaultE2eCap = Math.min(4, Math.max(1, Math.floor(availableParallelism() * 0.75) || 1));
+  // Allocate ~2 vCPUs per headless Chromium + Node server pair (concurrency=2 on 4-core CI, 4 on >=8-core workstations).
+  const defaultE2eCap = Math.min(4, Math.max(1, Math.floor(availableParallelism() / 2)));
   const concurrency = resolveConcurrency(values.concurrency, selected.length, defaultE2eCap);
 
   ensureDistBuilt({ rootDir, force: Boolean(values.build) });

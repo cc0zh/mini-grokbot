@@ -76,10 +76,13 @@ async function startDelayedSearchFixture(delayMs = 650) {
 
 async function resolveAllOpenReviews(page) {
   for (let i = 0; i < 6; i += 1) {
-    const btn = page.locator('[data-testid^="rail-resolve-"]').first();
+    const btn = page.locator('[data-testid^="rail-resolve-"]:not([disabled])').first();
     if ((await btn.count()) === 0) break;
+    const testId = await btn.getAttribute("data-testid");
     await btn.click();
-    await page.waitForTimeout(150);
+    if (testId) {
+      await page.getByTestId(testId).waitFor({ state: "detached", timeout: 10_000 });
+    }
   }
 }
 
