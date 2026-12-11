@@ -154,7 +154,7 @@ function verifyFsBlobAndMemoryIsolationSync() {
           detail: `Baseline mainline memory detail ${s.seedToken}`,
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
         });
         assert.equal(mainMemRes.ok, true);
@@ -241,7 +241,7 @@ function verifyFsBlobAndMemoryIsolationSync() {
           detail: "Branch 0 only staged memory",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
           snapshotId: b0.id,
         });
@@ -254,7 +254,7 @@ function verifyFsBlobAndMemoryIsolationSync() {
           detail: "Supersedes mainline in branch 0 only",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
           supersedesId: mainMem.id,
           snapshotId: b0.id,
@@ -276,7 +276,7 @@ function verifyFsBlobAndMemoryIsolationSync() {
           detail: "Grandchild staged detail",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
           snapshotId: child0.id,
         });
@@ -287,7 +287,7 @@ function verifyFsBlobAndMemoryIsolationSync() {
           detail: "Sibling branch 1 staged detail",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
           snapshotId: b1.id,
         });
@@ -860,7 +860,7 @@ function verifyDisjointMergeWalAndCrashRecovery() {
           detail: "Initial experience",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
         });
         assert.equal(baseMem.ok, true);
@@ -913,7 +913,7 @@ function verifyDisjointMergeWalAndCrashRecovery() {
           detail: "A detail",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
           snapshotId: snapA.id,
         });
@@ -922,7 +922,7 @@ function verifyDisjointMergeWalAndCrashRecovery() {
           detail: "B detail",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
           supersedesId: baseMem.item.id,
           snapshotId: snapB.id,
@@ -1118,7 +1118,7 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
       const gate = createToolGate({
         runId: `run-i4-${s.idx}`,
         threadId: `worker-i4-${s.idx}`,
-        sessionKind: "worker",
+        sessionKind: "coworker",
         actorTopicId: topicId,
         capabilityRegistry: registry,
         sandboxMode: s.sandboxMode,
@@ -1140,7 +1140,7 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
         );
 
         const policyRes = RoleToolPolicy.evaluate({
-          sessionKind: "worker",
+          sessionKind: "coworker",
           toolName: toolId,
           args: { topicId },
           actorTopicId: topicId,
@@ -1237,7 +1237,7 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
             detail: `detail-${i}-a`,
             scope: "topic",
             topicId: topic.id,
-            actorRole: "worker",
+            actorRole: "coworker",
             actorTopicId: topic.id,
             snapshotId: snap.id,
           });
@@ -1246,7 +1246,7 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
             detail: `detail-${i}-b`,
             scope: "topic",
             topicId: topic.id,
-            actorRole: "worker",
+            actorRole: "coworker",
             actorTopicId: topic.id,
             snapshotId: snap.id,
           });

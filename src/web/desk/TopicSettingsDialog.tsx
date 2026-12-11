@@ -7,17 +7,6 @@ import type { DeskUpdateTopicPatch } from "../desk-api.js";
 import { type BrowseDirectoriesResult, FolderPickerModal } from "./FolderPickerModal.js";
 import { ALL_CAPABILITY_PACKS, CAPABILITY_LABELS } from "./meta.js";
 
-function parseStages(raw: string): string[] {
-  return [
-    ...new Set(
-      raw
-        .split(/[,，\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  ].slice(0, 16);
-}
-
 function TopicSettingsForm({
   topic,
   onClose,
@@ -33,7 +22,6 @@ function TopicSettingsForm({
 }) {
   const [title, setTitle] = useState(topic.title);
   const [workspacePath, setWorkspacePath] = useState(topic.workspacePath ?? "");
-  const [stagesText, setStagesText] = useState(topic.stages.join(", "));
   const [autoDispatch, setAutoDispatch] = useState(topic.autoDispatch);
   const [capabilityPackIds, setCapabilityPackIds] = useState<CapabilityPackId[]>(
     topic.capabilityPackIds,
@@ -62,7 +50,6 @@ function TopicSettingsForm({
       await onSave(topic.id, {
         title: trimmedTitle,
         workspacePath: workspacePath.trim() || null,
-        stages: parseStages(stagesText),
         autoDispatch,
         capabilityPackIds,
       });
@@ -175,24 +162,6 @@ function TopicSettingsForm({
                 </button>
               ) : null}
             </div>
-          </div>
-
-          <div>
-            <label
-              htmlFor="topic-settings-stages"
-              className="block text-caption font-medium text-muted-foreground"
-            >
-              阶段流程（留空由 AI 自动归纳）
-            </label>
-            <input
-              id="topic-settings-stages"
-              data-testid="topic-settings-stages-input"
-              type="text"
-              value={stagesText}
-              onChange={(e) => setStagesText(e.target.value)}
-              placeholder="留空由 AI 自动归纳，或用逗号分隔自定义"
-              className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-            />
           </div>
 
           <div className="flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-secondary/35 px-3 py-2.5">

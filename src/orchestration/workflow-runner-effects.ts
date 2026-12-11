@@ -1,18 +1,15 @@
-import { randomUUID } from "node:crypto";
-import {
-  type CapabilityPackId,
-  type SnapshotRecord,
-  TREE_HASH_EXEC_TOOL_SET,
-  type WorkflowEffect,
-  type WorkflowEvaluateJoinResult,
-  type WorkflowJoinBranchResult,
-  type WorkflowJoinNode,
-  type WorkflowNodeRuntimeState,
-  type WorkflowRunRecord,
-  type WorkflowTaskNode,
-  type WorkflowVerifyGateNode,
+import type {
+  CapabilityPackId,
+  SnapshotRecord,
+  WorkflowEffect,
+  WorkflowEvaluateJoinResult,
+  WorkflowJoinBranchResult,
+  WorkflowJoinNode,
+  WorkflowNodeRuntimeState,
+  WorkflowRunRecord,
+  WorkflowTaskNode,
+  WorkflowVerifyGateNode,
 } from "../contracts/index.js";
-import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
@@ -22,12 +19,11 @@ import {
   mergeSnapshotsOp,
   promoteSnapshotOp,
   refreshSnapshotStateOp,
-  resolveSnapshotExecutionDir,
   teardownSandboxDirsSafe,
 } from "./snapshot-operations.js";
+import { createKeyedAsyncMutex, evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
 
 const DEFAULT_MAX_CONCURRENT_WORKFLOW_TURNS = 4;
-const EXEC_TOOL_NAME = [...TREE_HASH_EXEC_TOOL_SET][0] ?? "run_project_script";
 
 class BoundedTurnSemaphore {
   private active = 0;
@@ -55,57 +51,74 @@ class BoundedTurnSemaphore {
   }
 }
 
-interface RunnerRuntimeState {
+interface RunnerControlHandles {
   readonly semaphore: BoundedTurnSemaphore;
-  readonly runChains: Map<string, Promise<void>>;
+  readonly runMutex: ReturnType<typeof createKeyedAsyncMutex>;
+  readonly runControllers: Map<string, AbortController>;
 }
 
-const runnerStates = new WeakMap<DeskRuntimeContext, RunnerRuntimeState>();
+const runnerHandles = new WeakMap<DeskRuntimeContext, RunnerControlHandles>();
 
-function getRunnerState(ctx: DeskRuntimeContext): RunnerRuntimeState {
-  let state = runnerStates.get(ctx);
-  if (!state) {
+function getRunnerHandles(ctx: DeskRuntimeContext): RunnerControlHandles {
+  let handles = runnerHandles.get(ctx);
+  if (!handles) {
     const cap =
       parsePositiveIntEnv(ctx.env.DESK_MAX_CONCURRENT_WORKFLOW_TURNS) ??
       DEFAULT_MAX_CONCURRENT_WORKFLOW_TURNS;
-    state = { semaphore: new BoundedTurnSemaphore(cap), runChains: new Map() };
-    runnerStates.set(ctx, state);
+    handles = {
+      semaphore: new BoundedTurnSemaphore(cap),
+      runMutex: createKeyedAsyncMutex(),
+      runControllers: new Map(),
+    };
+    runnerHandles.set(ctx, handles);
   }
-  return state;
+  return handles;
 }
 
-export async function withRunLock<T>(
+export function ensureWorkflowRunSignal(ctx: DeskRuntimeContext, runId: string): AbortSignal {
+  const { runControllers } = getRunnerHandles(ctx);
+  let ac = runControllers.get(runId);
+  if (!ac || ac.signal.aborted) {
+    ac = new AbortController();
+    runControllers.set(runId, ac);
+  }
+  return ac.signal;
+}
+
+export function abortWorkflowRunController(ctx: DeskRuntimeContext, runId: string): void {
+  const { runControllers } = getRunnerHandles(ctx);
+  const ac = runControllers.get(runId);
+  if (ac) {
+    runControllers.delete(runId);
+    if (!ac.signal.aborted) ac.abort(new Error("workflow_cancelled"));
+  }
+}
+
+export function releaseWorkflowRunController(ctx: DeskRuntimeContext, runId: string): void {
+  getRunnerHandles(ctx).runControllers.delete(runId);
+}
+
+export function withRunLock<T>(
   ctx: DeskRuntimeContext,
   runId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const state = getRunnerState(ctx);
-  const prev = state.runChains.get(runId) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const next = prev.then(() => gate);
-  state.runChains.set(runId, next);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (state.runChains.get(runId) === next) state.runChains.delete(runId);
-  }
+  return getRunnerHandles(ctx).runMutex.withLock(runId, fn);
 }
 
 function enqueueWorkflowWorkerTurn(
   ctx: DeskRuntimeContext,
+  runId: string,
   workerId: string,
   prompt: string,
 ): void {
-  const { semaphore } = getRunnerState(ctx);
+  const { semaphore, runControllers } = getRunnerHandles(ctx);
   setImmediate(() =>
     ctx.runGuarded("workflow_worker_turn", async () => {
+      if (runControllers.get(runId)?.signal.aborted) return;
       await semaphore.acquire();
       try {
+        if (runControllers.get(runId)?.signal.aborted) return;
         await ctx.spawnDelegatedTurn(workerId, prompt, "system");
       } finally {
         semaphore.release();
@@ -122,18 +135,18 @@ export function collectRunSnapshotIds(store: DeskStore, run: WorkflowRunRecord):
   })) {
     ids.add(snap.id);
   }
-  for (const ns of Object.values(run.nodeStates)) {
-    if (ns.snapshotId) ids.add(ns.snapshotId);
-  }
+  const stateSnaps = Object.values(run.nodeStates)
+    .map((ns) => ns.snapshotId)
+    .filter((s): s is string => Boolean(s));
+  for (const sid of stateSnaps) ids.add(sid);
   return [...ids];
 }
 
 export function collectRunWorkerIds(run: WorkflowRunRecord): string[] {
-  const ids = new Set<string>(Object.values(run.slotThreads));
-  for (const ns of Object.values(run.nodeStates)) {
-    if (ns.workerSessionId) ids.add(ns.workerSessionId);
-  }
-  return [...ids];
+  const stateWorkers = Object.values(run.nodeStates)
+    .map((ns) => ns.workerSessionId)
+    .filter((w): w is string => Boolean(w));
+  return [...new Set([...Object.values(run.slotThreads), ...stateWorkers])];
 }
 
 export function dropRunSnapshots(
@@ -167,6 +180,67 @@ export function resolveWorkflowAttentionInTx(
     }
   }
   return count;
+}
+
+const BOUNDARY_NOTICE_META = {
+  waiting_human: { kind: "worker_waiting_user", label: "待人工裁决", defaultBlocker: null },
+  completed: { kind: "worker_done", label: "已完成", defaultBlocker: null },
+  failed: { kind: "worker_error", label: "异常熔断", defaultBlocker: "workflow_failed" },
+} as const;
+
+export function deliverWorkflowBoundaryNotice(
+  ctx: DeskRuntimeContext,
+  runId: string,
+  boundary: keyof typeof BOUNDARY_NOTICE_META,
+  summaryText: string,
+  extra?: {
+    readonly checkpointId?: string | null;
+    readonly blocker?: string | null;
+    readonly wakeSecretary?: boolean;
+  },
+): void {
+  const loaded = ctx.store.transaction(() => {
+    const latest = ctx.store.workflows.getById(runId);
+    if (!latest || latest.stoppedByUser) return null;
+    return {
+      run: latest,
+      topicTitle: ctx.store.getTopic(latest.topicId)?.title ?? latest.topicId,
+    };
+  }, "BEGIN");
+  if (!loaded) return;
+  const { run, topicTitle } = loaded;
+  const meta = BOUNDARY_NOTICE_META[boundary];
+  ctx.enqueueParentNotice(`workflow:${run.id}:${boundary}`, {
+    kind: meta.kind,
+    wakeSecretary: extra?.wakeSecretary ?? true,
+    targetSessionId: run.originSessionId ?? "secretary",
+    topicId: run.topicId,
+    topicTitle,
+    workerSessionId: null,
+    workerName: `工作流·${run.title}`,
+    summary: `[工作流「${run.title}」${meta.label}] ${summaryText}`.slice(0, 900),
+    blocker: extra?.blocker ?? meta.defaultBlocker,
+    checkpointId: extra?.checkpointId ?? run.mergedCheckpointId ?? null,
+    retryBudget: 0,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+function summarizeCompletedWorkflowReport(ctx: DeskRuntimeContext, run: WorkflowRunRecord): string {
+  return ctx.store.transaction(() => {
+    const latest = ctx.store.workflows.getById(run.id) ?? run;
+    const passed = Object.values(latest.nodeStates).filter((ns) => ns.status === "passed");
+    const summaries = passed
+      .map((ns) => {
+        const workerSummary = ns.workerSessionId
+          ? ctx.store.getWorkerSession(ns.workerSessionId)?.lastReceipt?.summary
+          : undefined;
+        const text = workerSummary || ns.verifySummary;
+        return text ? `${ns.nodeId}: ${text}` : "";
+      })
+      .filter(Boolean);
+    return summaries.slice(-3).join(" | ") || "全部工序节点已完成。";
+  }, "BEGIN");
 }
 
 function createWorkflowAttention(
@@ -252,25 +326,28 @@ function dispatchTaskNodeEffect(
 
   const key = WorkflowKernel.makeNodeStateKey(node.nodeId, effect.branchKey);
   const prevNodeState = run.nodeStates[key];
-  const reuseThreadId =
-    (node.sessionSlot ? run.slotThreads[node.sessionSlot] : undefined) ??
-    prevNodeState?.workerSessionId ??
-    null;
+  const slotThread = node.sessionSlot ? run.slotThreads[node.sessionSlot] : undefined;
+  const reuseThreadId = slotThread || prevNodeState?.workerSessionId || null;
   const allowedPacks: readonly CapabilityPackId[] | null = node.capabilityPacks ?? null;
   const ts = new Date().toISOString();
 
   const workerId = ctx.store.transaction(() => {
-    const topic = ctx.store.getTopic(run.topicId);
     let targetId = reuseThreadId;
     if (targetId && ctx.store.getWorkerSession(targetId)) {
       ctx.store.updateWorkerState(targetId, "running");
       ctx.store.updateWorkerSnapshotBinding(targetId, {
         activeSnapshotId: snapshotId,
         allowedPacks,
+        agentType: node.agentType,
+        workflowNodeId: node.nodeId,
       });
     } else {
       const worker = ctx.store.createWorkerSession({
         topicId: run.topicId,
+        sessionKind: "subagent",
+        agentType: node.agentType,
+        workflowRunId: run.id,
+        workflowNodeId: node.nodeId,
         name: `${node.title}-${effect.branchKey}`.slice(0, 48),
         parentThreadId: run.originSessionId ?? "secretary",
         workerState: "running",
@@ -280,7 +357,7 @@ function dispatchTaskNodeEffect(
       });
       ctx.store.tasks.ensure({
         taskId: worker.id,
-        stage: topic?.stages[0] ?? null,
+        stage: null,
         originSessionId: run.originSessionId ?? "secretary",
         originMessageId: run.originMessageId ?? null,
         originText: node.title,
@@ -301,9 +378,11 @@ function dispatchTaskNodeEffect(
         workerSessionId: targetId,
         verifyReceiptId: null,
         verifySummary: "",
+        verifyStdout: "",
+        verifyStderr: "",
         errorMessage: null,
-        bounceCount: prevNodeState?.bounceCount ?? 0,
-        subagentCount: prevNodeState?.subagentCount ?? 0,
+        bounceCount: Number(prevNodeState?.bounceCount) || 0,
+        subagentCount: Number(prevNodeState?.subagentCount) || 0,
         startedAt: ts,
         endedAt: null,
         updatedAt: ts,
@@ -327,7 +406,7 @@ function dispatchTaskNodeEffect(
     ? `${basePrompt}\n\n[门禁/复核打回反馈，请修复以下实证问题后重试]\n${effect.promptFeedback.slice(0, 1200)}`
     : basePrompt;
   ctx.emitUpdate("workflow_updated", { topicId: run.topicId, workerSessionId: workerId });
-  enqueueWorkflowWorkerTurn(ctx, workerId, fullPrompt);
+  enqueueWorkflowWorkerTurn(ctx, run.id, workerId, fullPrompt);
 }
 
 function resolveBranchWorkerForVerify(
@@ -338,176 +417,90 @@ function resolveBranchWorkerForVerify(
 ): { threadId: string; runId: string | null; startedAt?: string } {
   const withWorker = Object.values(run.nodeStates)
     .filter((ns) => Boolean(ns.workerSessionId))
-    .sort(
-      (a, b) =>
-        Number(b.branchKey === branchKey) - Number(a.branchKey === branchKey) ||
-        b.updatedAt.localeCompare(a.updatedAt),
-    );
+    .sort((a, b) => {
+      const branchDiff = Number(b.branchKey === branchKey) - Number(a.branchKey === branchKey);
+      return branchDiff !== 0 ? branchDiff : b.updatedAt.localeCompare(a.updatedAt);
+    });
   return ctx.store.transaction(() => {
+    ctx.store.ensureSecretarySession();
     for (const ns of withWorker) {
       const tid = ns.workerSessionId as string;
       const latestRun = ctx.store.getLatestRun(tid);
-      if (!latestRun) continue;
-      const sameBranchStart = ns.branchKey === branchKey ? ns.startedAt : null;
-      return {
-        threadId: tid,
-        runId: latestRun.id,
-        ...(sameBranchStart ? { startedAt: sameBranchStart } : {}),
-      };
+      if (latestRun) {
+        return {
+          threadId: tid,
+          runId: latestRun.id,
+          ...(ns.branchKey === branchKey && ns.startedAt ? { startedAt: ns.startedAt } : {}),
+        };
+      }
     }
-    const fallback = snap.ownerThreadId ?? run.originSessionId ?? "secretary";
-    if (fallback === "secretary") ctx.store.ensureSecretarySession();
+    const fallback = snap.ownerThreadId || run.originSessionId || "secretary";
     return { threadId: fallback, runId: ctx.store.getLatestRun(fallback)?.id ?? null };
   }, "BEGIN");
-}
-
-async function executeHostVerifyScript(params: {
-  ctx: DeskRuntimeContext;
-  workspacePath: string;
-  execRoot: string;
-  threadId: string;
-  runId: string | null;
-  command: string;
-  args: readonly string[];
-  timeoutMs?: number;
-}): Promise<{ receiptId: string | null; failureReason?: string }> {
-  const { ctx, workspacePath, execRoot, threadId, runId, command, args, timeoutMs } = params;
-  if (!ctx.workspaceHooks) {
-    return { receiptId: null, failureReason: "Workspace execution hooks unavailable." };
-  }
-  const rawRes = (await ctx.workspaceHooks.runProjectScript(execRoot, {
-    command,
-    args: [...args],
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-  })) as {
-    ok?: boolean;
-    exitCode?: number | null;
-    stdout?: string;
-    stderr?: string;
-    durationMs?: number;
-    postExecTreeSha256?: string;
-  };
-  const passed = Boolean(rawRes.ok) && rawRes.exitCode === 0;
-  let receiptId: string | null = null;
-  if (runId) {
-    const recorded = ctx.store.transaction(() => {
-      const nextSeq =
-        ctx.store.receipts
-          .listReplayReceipts(threadId)
-          .filter((r) => r.runId === runId)
-          .reduce((max, r) => Math.max(max, r.seq), 0) + 1;
-      return ctx.store.receipts.recordTurnExecutions({
-        threadId,
-        runId,
-        workspacePath,
-        executionRootDir: execRoot,
-        executions: [
-          {
-            seq: nextSeq,
-            toolCallId: `vgate_${randomUUID().slice(0, 8)}`,
-            toolName: EXEC_TOOL_NAME,
-            args: { command, args: [...args] },
-            ok: passed,
-            durationMs: Number(rawRes.durationMs ?? 0),
-            rawOutput: JSON.stringify(rawRes),
-            ...(rawRes.postExecTreeSha256 ? { postExecTreeSha256: rawRes.postExecTreeSha256 } : {}),
-          },
-        ],
-      });
-    });
-    receiptId = recorded[0]?.receiptId ?? null;
-  }
-  if (passed) return { receiptId };
-  const tail = [rawRes.stderr, rawRes.stdout].filter(Boolean).join("\n").trim().slice(-600);
-  return {
-    receiptId,
-    failureReason: `exitCode=${String(rawRes.exitCode ?? "null")}${tail ? `: ${tail}` : ""}`,
-  };
 }
 
 async function runHostVerifyGateEffect(
   ctx: DeskRuntimeContext,
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "run_host_verify" }>,
+  signal: AbortSignal,
 ): Promise<readonly WorkflowEffect[]> {
   const gateNode = run.blueprint.nodes.find(
     (n): n is WorkflowVerifyGateNode => n.kind === "verify_gate" && n.nodeId === effect.nodeId,
   );
-  if (!gateNode) return [];
+  if (!gateNode || signal.aborted) return [];
 
   const snapId = effect.snapshotId ?? run.rootSnapshotId;
-  let refreshed = refreshSnapshotStateOp(ctx, snapId);
+  const refreshed = refreshSnapshotStateOp(ctx, snapId);
   if (!refreshed.ok) return [];
 
   const workerInfo = resolveBranchWorkerForVerify(ctx, run, effect.branchKey, refreshed.snapshot);
-  const readReceipts = () =>
-    ctx.store.transaction(
-      () =>
-        ctx.store.workflows.listExecReceiptsForThread(workerInfo.threadId, workerInfo.startedAt),
-      "BEGIN",
-    );
   const workerReceipt = ctx.store.transaction(
     () => ctx.store.getWorkerSession(workerInfo.threadId)?.lastReceipt ?? null,
     "BEGIN",
   );
 
-  let evalRes = WorkflowKernel.evaluateVerifyGate({
+  const evalRes = await evaluateAndRunVerifyGate({
+    ctx,
     gate: gateNode.gate,
-    currentTreeSha256: SnapshotMergePolicy.computeTreeSha256(refreshed.snapshot.headManifest),
-    receiptsInTurn: readReceipts(),
-    existingFiles: refreshed.snapshot.headManifest,
+    snapshot: refreshed.snapshot,
+    workspacePath: refreshed.workspacePath,
+    threadId: workerInfo.threadId,
+    runId: workerInfo.runId,
+    ...(workerInfo.startedAt ? { turnStartIso: workerInfo.startedAt } : {}),
     workerReceipt,
+    signal,
+    callIdPrefix: "vgate",
   });
+  if (signal.aborted) return [];
 
-  if (evalRes.status === "needs_host_rerun") {
-    const execRoot =
-      resolveSnapshotExecutionDir(ctx.store, refreshed.snapshot, refreshed.workspacePath)
-        .executionRootDir ?? refreshed.workspacePath;
-    const rerun = await executeHostVerifyScript({
-      ctx,
-      workspacePath: refreshed.workspacePath,
-      execRoot,
-      threadId: workerInfo.threadId,
-      runId: workerInfo.runId,
-      command: evalRes.command,
-      args: evalRes.args,
-      ...(evalRes.timeoutMs !== undefined ? { timeoutMs: evalRes.timeoutMs } : {}),
-    });
-    const postRefresh = refreshSnapshotStateOp(ctx, snapId);
-    if (postRefresh.ok) refreshed = postRefresh;
-    evalRes = WorkflowKernel.evaluateVerifyGate({
-      gate: gateNode.gate,
-      currentTreeSha256: SnapshotMergePolicy.computeTreeSha256(refreshed.snapshot.headManifest),
-      receiptsInTurn: readReceipts(),
-      existingFiles: refreshed.snapshot.headManifest,
-      workerReceipt,
-      hostRerunAttempted: true,
-      hostRerunReceiptId: rerun.receiptId,
-      ...(rerun.failureReason ? { hostRerunFailureReason: rerun.failureReason } : {}),
-    });
-  }
+  const latestRun = ctx.store.transaction(() => ctx.store.workflows.getById(run.id), "BEGIN");
+  if (latestRun?.status !== "running") return [];
 
   const nowIso = new Date().toISOString();
-  const failedEval = evalRes.status === "failed" ? evalRes : null;
   const outcome =
     evalRes.status === "passed"
       ? {
           kind: "verify_passed" as const,
           receiptId: evalRes.receiptId,
           summary: evalRes.summary,
-          snapshotId: refreshed.snapshot.id,
+          snapshotId: evalRes.snapshot.id,
+          stdout: evalRes.stdout,
+          stderr: evalRes.stderr,
         }
       : {
           kind: "verify_failed" as const,
-          reason: failedEval?.reason ?? "Host verification did not pass.",
-          receiptId: failedEval?.receiptId ?? null,
-          snapshotId: refreshed.snapshot.id,
+          reason: evalRes.reason,
+          receiptId: evalRes.receiptId,
+          snapshotId: evalRes.snapshot.id,
+          stdout: evalRes.stdout,
+          stderr: evalRes.stderr,
         };
 
   const adv = WorkflowKernel.advanceAfterNode({
-    blueprint: run.blueprint,
-    nodeStates: run.nodeStates,
-    edgeBounces: run.edgeBounces,
+    blueprint: latestRun.blueprint,
+    nodeStates: latestRun.nodeStates,
+    edgeBounces: latestRun.edgeBounces,
     completedNodeId: gateNode.nodeId,
     branchKey: effect.branchKey,
     outcome,
@@ -515,20 +508,20 @@ async function runHostVerifyGateEffect(
   });
   ctx.store.transaction(() => {
     if (outcome.kind === "verify_passed") {
-      ctx.store.snapshots.markStatus(refreshed.snapshot.id, "verified", {
+      ctx.store.snapshots.markStatus(evalRes.snapshot.id, "verified", {
         verifyReceiptId: outcome.receiptId,
         verifySummary: outcome.summary,
       });
     }
     ctx.store.workflows.saveTransition({
-      runId: run.id,
+      runId: latestRun.id,
       nodeStates: adv.nodeStates,
       edgeBounces: adv.edgeBounces,
       status: adv.nextRunStatus,
       updatedAt: nowIso,
     });
   });
-  ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+  ctx.emitUpdate("workflow_updated", { topicId: latestRun.topicId });
   return adv.effects;
 }
 
@@ -562,10 +555,8 @@ function collectJoinBranchResults(
     const activeSnap = ref.ok ? ref.snapshot : snap;
     const bStates = allStates.filter((ns) => ns.branchKey === branchKey);
     const gateStates = bStates.filter((ns) => verifyIds.has(ns.nodeId));
-    const verified =
-      gateStates.length > 0
-        ? gateStates.every((ns) => ns.status === "passed")
-        : bStates.length > 0 && bStates.every((ns) => ns.status === "passed");
+    const targetStates = gateStates.length > 0 ? gateStates : bStates;
+    const verified = targetStates.length > 0 && targetStates.every((ns) => ns.status === "passed");
     branches.push({
       branchKey,
       label: branchKey,
@@ -600,6 +591,8 @@ function makePatchedJoinStates(
       workerSessionId: null,
       verifyReceiptId: null,
       verifySummary: "",
+      verifyStdout: "",
+      verifyStderr: "",
       errorMessage: null,
       bounceCount: 0,
       subagentCount: 0,
@@ -618,6 +611,7 @@ function applyJoinDecision(
 ): readonly WorkflowEffect[] {
   const nowIso = new Date().toISOString();
   if (decision.decision === "silent_drop") {
+    releaseWorkflowRunController(ctx, run.id);
     ctx.store.transaction(() => {
       ctx.store.workflows.saveTransition({
         runId: run.id,
@@ -631,6 +625,7 @@ function applyJoinDecision(
     return [];
   }
   if (decision.decision === "suspend_human_compare") {
+    releaseWorkflowRunController(ctx, run.id);
     ctx.store.transaction(() => {
       ctx.store.workflows.saveTransition({
         runId: run.id,
@@ -646,6 +641,7 @@ function applyJoinDecision(
       candidateBranchKeys: decision.candidateBranchKeys,
     });
     ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+    deliverWorkflowBoundaryNotice(ctx, run.id, "waiting_human", decision.reason);
     return [];
   }
   if (decision.decision === "promote_directly") {
@@ -654,14 +650,15 @@ function applyJoinDecision(
       promoteToWorkspace: true,
       intentSummary: `工作流自动合流：${run.title}`,
     });
-    if (!promo.ok || !promo.promoted) {
+    if (!(promo.ok && promo.promoted)) {
       return applyJoinDecision(ctx, run, joinNode, {
         decision: "suspend_human_compare",
         attentionType: "NEED_DECISION",
         candidateBranchKeys: [],
-        reason: `自动晋升受阻，转人工裁决。`,
+        reason: "自动晋升受阻，转人工裁决。",
       });
     }
+    releaseWorkflowRunController(ctx, run.id);
     ctx.store.transaction(() => {
       ctx.store.workflows.saveTransition({
         runId: run.id,
@@ -673,6 +670,13 @@ function applyJoinDecision(
     });
     dropRunSnapshots(ctx, run, new Set(decision.winningSnapshotIds));
     ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+    deliverWorkflowBoundaryNotice(
+      ctx,
+      run.id,
+      "completed",
+      `已自动合流落盘（Checkpoint ${promo.checkpoint.id.slice(0, 8)}）。`,
+      { checkpointId: promo.checkpoint.id },
+    );
     return [];
   }
   const mat = mergeSnapshotsOp(ctx, {
@@ -770,70 +774,130 @@ function finalizeRunStatusEffect(
   ctx: DeskRuntimeContext,
   run: WorkflowRunRecord,
   status: "dropped" | "failed" | "completed",
-  winningSnapshotId?: string | null,
+  detail?: { winningSnapshotId?: string | null | undefined; reason?: string | undefined },
 ): void {
+  releaseWorkflowRunController(ctx, run.id);
   ctx.store.transaction(() => {
     ctx.store.workflows.saveTransition({ runId: run.id, status });
   });
-  dropRunSnapshots(ctx, run, new Set(winningSnapshotId ? [winningSnapshotId] : []));
+  // Preserve succeeded node snapshots on runtime "failed" so resumeWorkflowOp can continue from them.
+  if (status !== "failed") {
+    dropRunSnapshots(
+      ctx,
+      run,
+      new Set(detail?.winningSnapshotId ? [detail.winningSnapshotId] : []),
+    );
+  }
   ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+  if (status === "completed") {
+    deliverWorkflowBoundaryNotice(
+      ctx,
+      run.id,
+      "completed",
+      summarizeCompletedWorkflowReport(ctx, run),
+    );
+  } else if (status === "failed") {
+    deliverWorkflowBoundaryNotice(
+      ctx,
+      run.id,
+      "failed",
+      detail?.reason ?? "工作流节点失败已熔断。",
+      { blocker: "workflow_failed" },
+    );
+  }
 }
+
+function applyAutoPromoteEffect(
+  ctx: DeskRuntimeContext,
+  run: WorkflowRunRecord,
+  snapshotId: string,
+): boolean {
+  if (!run.blueprint.autoPromoteOnVerify) return true;
+  const snap = ctx.store.transaction(() => ctx.store.snapshots.getById(snapshotId), "BEGIN");
+  if (!snap || snap.sandboxMode === "readonly_shared") return true;
+  const promo = promoteSnapshotOp(ctx, {
+    snapshotId,
+    intentSummary: `工作流验证通过自动落盘：${run.title}`,
+  });
+  if (promo.ok) {
+    ctx.store.transaction(() => {
+      ctx.store.workflows.saveTransition({
+        runId: run.id,
+        mergedCheckpointId: promo.checkpoint.id,
+      });
+    });
+    dropRunSnapshots(ctx, run, new Set([snapshotId]));
+    return true;
+  }
+  const failSummary = `自动晋升落盘冲突（${promo.code}），工作流已熔断保留快照。`;
+  createWorkflowAttention(ctx, run, { type: "STALLED_OR_ERROR", summary: failSummary });
+  finalizeRunStatusEffect(ctx, run, "failed", { reason: failSummary });
+  return false;
+}
+
+type EffectExecTable = {
+  [K in WorkflowEffect["kind"]]: (
+    ctx: DeskRuntimeContext,
+    run: WorkflowRunRecord,
+    effect: Extract<WorkflowEffect, { kind: K }>,
+    signal: AbortSignal,
+    queue: WorkflowEffect[],
+  ) => Promise<void> | void;
+};
+
+const EFFECT_EXEC_TABLE: EffectExecTable = {
+  fork_snapshots: (ctx, run, effect, _s, queue) => {
+    queue.push(...forkSnapshotsEffect(ctx, run, effect));
+  },
+  dispatch_task_node: (ctx, run, effect) => {
+    dispatchTaskNodeEffect(ctx, run, effect);
+  },
+  run_host_verify: async (ctx, run, effect, signal, queue) => {
+    queue.push(...(await runHostVerifyGateEffect(ctx, run, effect, signal)));
+  },
+  evaluate_join: (ctx, run, effect, _s, queue) => {
+    queue.push(...evaluateJoinEffect(ctx, run, effect));
+  },
+  promote_snapshot: (ctx, run, effect, _s, queue) => {
+    if (!applyAutoPromoteEffect(ctx, run, effect.snapshotId)) queue.length = 0;
+  },
+  create_attention: (ctx, run, effect) => {
+    createWorkflowAttention(ctx, run, {
+      type: effect.attentionType,
+      summary: effect.summary,
+      ...(effect.branchKeys ? { candidateBranchKeys: effect.branchKeys } : {}),
+    });
+  },
+  silent_drop_run: (ctx, run) => {
+    finalizeRunStatusEffect(ctx, run, "dropped");
+  },
+  fail_run: (ctx, run, effect) => {
+    finalizeRunStatusEffect(ctx, run, "failed", { reason: effect.reason });
+  },
+  complete_run: (ctx, run, effect) => {
+    finalizeRunStatusEffect(ctx, run, "completed", { winningSnapshotId: effect.winningSnapshotId });
+  },
+};
 
 export async function processWorkflowEffects(
   ctx: DeskRuntimeContext,
   runId: string,
   initialEffects: readonly WorkflowEffect[],
 ): Promise<void> {
+  const signal = ensureWorkflowRunSignal(ctx, runId);
   const queue: WorkflowEffect[] = [...initialEffects];
   while (queue.length > 0 && !ctx.isClosed()) {
+    if (signal.aborted) return;
     const effect = queue.shift() as WorkflowEffect;
     const run = ctx.store.transaction(() => ctx.store.workflows.getById(runId), "BEGIN");
-    if (!run) return;
-    switch (effect.kind) {
-      case "fork_snapshots":
-        queue.push(...forkSnapshotsEffect(ctx, run, effect));
-        break;
-      case "dispatch_task_node":
-        dispatchTaskNodeEffect(ctx, run, effect);
-        break;
-      case "run_host_verify":
-        queue.push(...(await runHostVerifyGateEffect(ctx, run, effect)));
-        break;
-      case "evaluate_join":
-        queue.push(...evaluateJoinEffect(ctx, run, effect));
-        break;
-      case "promote_snapshot": {
-        const promo = promoteSnapshotOp(ctx, {
-          snapshotId: effect.snapshotId,
-          intentSummary: `工作流晋升：${run.title}`,
-        });
-        if (promo.ok) {
-          ctx.store.transaction(() => {
-            ctx.store.workflows.saveTransition({
-              runId: run.id,
-              mergedCheckpointId: promo.checkpoint.id,
-            });
-          });
-          dropRunSnapshots(ctx, run, new Set([effect.snapshotId]));
-        }
-        break;
-      }
-      case "create_attention":
-        createWorkflowAttention(ctx, run, {
-          type: effect.attentionType,
-          summary: effect.summary,
-          ...(effect.branchKeys ? { candidateBranchKeys: effect.branchKeys } : {}),
-        });
-        break;
-      case "silent_drop_run":
-        finalizeRunStatusEffect(ctx, run, "dropped");
-        break;
-      case "fail_run":
-        finalizeRunStatusEffect(ctx, run, "failed");
-        break;
-      case "complete_run":
-        finalizeRunStatusEffect(ctx, run, "completed", effect.winningSnapshotId);
-        break;
-    }
+    if (!run || run.stoppedByUser || run.status === "cancelled") return;
+    const handler = EFFECT_EXEC_TABLE[effect.kind] as (
+      ctx: DeskRuntimeContext,
+      run: WorkflowRunRecord,
+      effect: WorkflowEffect,
+      signal: AbortSignal,
+      queue: WorkflowEffect[],
+    ) => Promise<void> | void;
+    await handler(ctx, run, effect, signal, queue);
   }
 }

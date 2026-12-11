@@ -290,17 +290,15 @@ function verifySeededStatefulDstLifecycle() {
         const topicAuto = store.createTopic({
           title: "DST-Auto",
           workspacePath: wsDir,
-          stages: ["调研", "实现", "验收"],
           autoDispatch: true,
         });
         const topicGated = store.createTopic({
           title: "DST-Gated",
-          stages: ["规划", "执行"],
           autoDispatch: false,
         });
 
         const secSpec = resolveRoleSpec("secretary");
-        const wrkSpec = resolveRoleSpec("worker");
+        const wrkSpec = resolveRoleSpec("coworker");
 
         let virtualNowMs = Date.parse("2026-12-10T00:00:00.000Z");
         const trackedThreads = new Set(["secretary"]);
@@ -328,7 +326,7 @@ function verifySeededStatefulDstLifecycle() {
 
         const registerFiber = (turn, steerable) => {
           trackedThreads.add(turn.threadId);
-          const spec = turn.sessionKind === "worker" ? wrkSpec : secSpec;
+          const spec = turn.sessionKind === "coworker" ? wrkSpec : secSpec;
           const prepared = spec.prepareTurnInput(ctx, turn);
           const controller = new AbortController();
           const steeredTexts = [];
@@ -375,7 +373,7 @@ function verifySeededStatefulDstLifecycle() {
           }
           liveHandles.release(fiber.threadId, fiber.runId);
 
-          if (fiber.sessionKind !== "worker") {
+          if (fiber.sessionKind !== "coworker") {
             const committed = store.fencedTransaction(fiber.fence, () => {
               store.mailbox.bumpThreadEpoch(fiber.threadId);
               return store.completeRun({
@@ -392,7 +390,7 @@ function verifySeededStatefulDstLifecycle() {
 
           const workerRow = store.getWorkerSession(fiber.threadId);
           const topicRow = workerRow ? store.getTopic(workerRow.topicId) : null;
-          const caps = DispatchPolicy.resolveCapabilities("worker");
+          const caps = DispatchPolicy.resolveCapabilities("coworker");
           const receipt = workerReceiptSchema.parse(
             outcomeKind === "waiting_user"
               ? {
@@ -416,7 +414,7 @@ function verifySeededStatefulDstLifecycle() {
           const reduced = TurnKernel.reduceTurnCompletion(
             {
               threadId: fiber.threadId,
-              sessionKind: "worker",
+              sessionKind: "coworker",
               runId: fiber.runId,
               currentEpoch: fiber.epoch,
               ownerKind: fiber.ownerKind,
@@ -513,7 +511,6 @@ function verifySeededStatefulDstLifecycle() {
               const dispatched = dispatchWorker(store, {
                 topicId: targetTopic.id,
                 task: `task-${step.nonce}`,
-                stage: targetTopic.stages[0],
                 requestedBy: "secretary",
               });
               if (!targetTopic.autoDispatch) {
@@ -535,7 +532,7 @@ function verifySeededStatefulDstLifecycle() {
                 registerFiber(
                   {
                     threadId: wid,
-                    sessionKind: "worker",
+                    sessionKind: "coworker",
                     runId: started.run.runId,
                     epoch: started.fence.expectedEpoch,
                     ownerKind: "secretary",
@@ -620,7 +617,7 @@ function verifySeededStatefulDstLifecycle() {
             case "mid_turn_tool": {
               if (inFlightFibers.length === 0) break;
               const fiber = inFlightFibers[step.slot % inFlightFibers.length];
-              if (fiber.sessionKind === "worker") {
+              if (fiber.sessionKind === "coworker") {
                 if (step.alt) {
                   fiber.handlers.onExecStart?.();
                   fiber.execDepth += 1;
@@ -629,14 +626,13 @@ function verifySeededStatefulDstLifecycle() {
                   assert.equal(runExec, fiber.execDepth);
                   assert.equal(metaExec, fiber.execDepth);
                 } else {
-                  const prog = fiber.handlers.updateTaskProgress?.({
-                    stage: "实现",
-                    note: `progress-${step.nonce}`,
+                  const searched = fiber.handlers.memorySearch?.({
+                    query: `progress-${step.nonce}`,
                   });
                   assert.equal(
-                    prog?.ok,
+                    searched?.ok,
                     true,
-                    `updateTaskProgress failed: ${JSON.stringify(prog)}`,
+                    `memorySearch failed: ${JSON.stringify(searched)}`,
                   );
                 }
               } else {
@@ -649,11 +645,18 @@ function verifySeededStatefulDstLifecycle() {
             case "stale_zombie_attack": {
               if (zombieFibers.length === 0) break;
               const z = zombieFibers[step.slot % zombieFibers.length];
-              if (z.sessionKind === "worker") {
-                assert.deepEqual(z.handlers.updateTaskProgress?.({ stage: "验收" }), {
-                  ok: false,
-                  code: "stale_epoch",
-                });
+              if (z.sessionKind === "coworker") {
+                assert.deepEqual(
+                  z.handlers.spawnSubagent?.({
+                    brief: "zombie",
+                    prompt: "must block stale epoch",
+                  }),
+                  {
+                    accepted: false,
+                    code: "unavailable",
+                    reason: "stale_epoch",
+                  },
+                );
                 assert.deepEqual(
                   z.handlers.memoryUpsert?.({
                     summary: `ZOMBIE_MEM_${step.nonce}`,
@@ -693,7 +696,7 @@ function verifySeededStatefulDstLifecycle() {
             }
 
             case "stop_worker": {
-              const workerFibers = inFlightFibers.filter((f) => f.sessionKind === "worker");
+              const workerFibers = inFlightFibers.filter((f) => f.sessionKind === "coworker");
               if (workerFibers.length === 0) break;
               const targetFiber = workerFibers[step.slot % workerFibers.length];
               const stopped = stopWorkerOp(ctx, targetFiber.threadId);
@@ -795,7 +798,7 @@ function verifySeededStatefulDstLifecycle() {
               virtualNowMs += step.clockDeltaMs;
               // Optionally drop a background worker's live handle (with execDepth === 0) to simulate silent stall
               const bgWorkerFibers = inFlightFibers.filter(
-                (f) => f.sessionKind === "worker" && f.ownerKind !== "human" && f.execDepth === 0,
+                (f) => f.sessionKind === "coworker" && f.ownerKind !== "human" && f.execDepth === 0,
               );
               if (step.alt && bgWorkerFibers.length > 0) {
                 const victim = bgWorkerFibers[0];

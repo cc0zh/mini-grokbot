@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createService } from "../../../dist/transport/service.js";
+import { sseText, startOpenAiFixture } from "../openai-fixture.mjs";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 const TOKEN = "schedule-runner-token";
@@ -24,11 +25,35 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export default async function verifyScheduleRunner() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-schedule-"));
   const dbPath = join(dir, "desk.sqlite");
+  const wsSched = join(dir, "ws-sched");
+  await mkdir(join(wsSched, ".grokbot", "workflows"), { recursive: true });
+  await writeFile(
+    join(wsSched, ".grokbot", "workflows", "nightly-audit.yaml"),
+    [
+      "id: nightly-audit",
+      'title: "夜间巡检 {{target}}"',
+      "entryNodeId: inspect",
+      "nodes:",
+      "  - kind: task",
+      "    nodeId: inspect",
+      "    title: 只读巡检",
+      "    agentType: scout",
+      "    sandboxMode: readonly_shared",
+      '    promptTemplate: "只读巡检模块 {{target}}"',
+      "edges: []",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const fixture = await startOpenAiFixture(async ({ res, model }) => {
+    await sseText(res, "定时只读巡检完毕，模块状态正常。", { model });
+  });
   const service = createService({
     dbPath,
     accessToken: TOKEN,
     env: {
       ...TEST_LIVE_ENV,
+      ...fixture.env,
       DESK_SCHEDULE_POLL_MS: "40",
       DESK_FOCUS_LEASE_MS: "220",
     },
@@ -229,14 +254,57 @@ export default async function verifyScheduleRunner() {
       false,
     );
 
+    // 7. Headless scheduled WorkflowRun launch from project YAML blueprint + args substitution
+    const wfTopicRes = await api(service.app, "POST", "/api/v1/desk/topics", {
+      title: "定时工作流巡检主题",
+      workspacePath: wsSched,
+      autoDispatch: true,
+      memoryDoc: "夜间自动巡检",
+    });
+    assert.equal(wfTopicRes.status, 201);
+    const wfTopicId = wfTopicRes.json.id;
+
+    const wfSchedRes = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "create",
+      topicId: wfTopicId,
+      kind: "once",
+      runAt: new Date(Date.now() + 25).toISOString(),
+      workflowPresetId: "nightly-audit",
+      workflowArgs: { target: "auth-gateway" },
+    });
+    assert.equal(wfSchedRes.status, 201);
+    const wfSchedId = wfSchedRes.json.id;
+    assert.equal(wfSchedRes.json.workflowPresetId, "nightly-audit");
+
+    let launchedWf = null;
+    for (let i = 0; i < 100; i++) {
+      const wfList = await api(
+        service.app,
+        "GET",
+        `/api/v1/desk/projects/${encodeURIComponent(wfTopicId)}?view=workflows`,
+      );
+      const run = wfList.json.workflowRuns?.find((r) => r.scheduleId === wfSchedId);
+      if (run?.status === "completed") {
+        launchedWf = run;
+        break;
+      }
+      await sleep(30);
+    }
+    assert(launchedWf, "scheduled headless workflow must launch and complete without HumanGate");
+    assert.equal(launchedWf.triggerSource, "schedule");
+    assert.equal(launchedWf.presetSource, "project");
+    assert.equal(launchedWf.scheduleId, wfSchedId);
+    assert.equal(launchedWf.title, "夜间巡检 auth-gateway");
+
     console.log(
-      "schedule-runner: background runner, digest dedupe, lease/takeover gates, and CRUD PASS",
+      "schedule-runner: background runner, digest dedupe, lease/takeover gates, headless workflow, and CRUD PASS",
     );
   } finally {
     const closeStart = performance.now();
     service.close();
     const closeElapsedMs = performance.now() - closeStart;
     assert(closeElapsedMs < 2_000, `service.close() must finish < 2s, took ${closeElapsedMs}ms`);
+    await fixture.close();
     await rm(dir, { recursive: true, force: true });
   }
 }

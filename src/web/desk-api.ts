@@ -248,7 +248,7 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
       );
     },
 
-    async createStandaloneSession(body: DeskCreateSessionBody = {}) {
+    async createCoworkerSession(body: DeskCreateSessionBody) {
       return ep.deskCreateSession.json[201].parse(
         await call(
           ep.deskCreateSession.method,
@@ -256,6 +256,24 @@ export function createDeskApi(request: typeof fetch, accessToken?: string) {
           ep.deskCreateSession.request.body.parse(body),
           ep.deskCreateSession.json,
         ),
+      );
+    },
+
+    async dismissCoworker(workerId: string) {
+      return deskWorkerActionResponseSchema.parse(
+        await postAction({
+          action: "dismiss_coworker",
+          workerId,
+        }),
+      );
+    },
+
+    async resumeWorkflow(workflowRunId: string) {
+      return deskWorkflowActionResponseSchema.parse(
+        await postAction({
+          action: "resume_workflow",
+          workflowRunId,
+        }),
       );
     },
 

@@ -45,7 +45,10 @@ export function interpretKernelEffects(
         ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
         if (eventName === "desk.run_finished" && ctx.onTurnSettled) {
           const data = effect.data as { threadId?: unknown; role?: unknown; status?: unknown };
-          if (typeof data.threadId === "string" && data.role === "worker") {
+          if (
+            typeof data.threadId === "string" &&
+            (data.role === "coworker" || data.role === "subagent")
+          ) {
             const settledThreadId = data.threadId;
             const settledStatus = typeof data.status === "string" ? data.status : "completed";
             setImmediate(() =>

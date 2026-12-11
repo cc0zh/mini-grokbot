@@ -317,9 +317,12 @@ export function createService({
         400,
       );
     }
-    const res = desk.createStandaloneSession(body.data);
-    return res.status === 201
-      ? c.json(ep.deskCreateSession.json[201].parse(res.data), 201)
+    const res = desk.createCoworkerSession(body.data);
+    if (res.status === 201) {
+      return c.json(ep.deskCreateSession.json[201].parse(res.data), 201);
+    }
+    return res.status === 409
+      ? c.json(ep.deskCreateSession.json[409].parse({ error: { code: res.code } }), 409)
       : c.json(ep.deskCreateSession.json[404].parse({ error: { code: res.code } }), 404);
   });
 

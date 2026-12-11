@@ -81,7 +81,6 @@ export default async function verifyStageClosureAndRewind() {
             topicId: "proj-b",
             brief: "整理项目B要点",
             prompt: "整理项目B要点（无需改文件）",
-            stage: "调研",
             requiresApproval: false,
           });
         } else {
@@ -89,7 +88,6 @@ export default async function verifyStageClosureAndRewind() {
             topicId: "proj-a",
             brief: "起草方案文档",
             prompt: "更新 doc.md 产出第一版方案",
-            stage: "方案",
             requiresApproval: false,
           });
         }
@@ -175,7 +173,6 @@ export default async function verifyStageClosureAndRewind() {
     const t1 = await api("POST", "/api/v1/desk/topics", {
       title: "项目A",
       workspacePath: ws1,
-      stages: ["方案", "验收"],
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
       autoDispatch: true,
     });
@@ -191,7 +188,6 @@ export default async function verifyStageClosureAndRewind() {
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws1,
-        stages: ["方案", "验收"],
       });
       service.desk.store.createTopic({
         id: "proj-b",
@@ -200,7 +196,6 @@ export default async function verifyStageClosureAndRewind() {
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws2,
-        stages: ["调研", "总结"],
       });
     });
     assert(topicAId);
@@ -432,17 +427,20 @@ export default async function verifyStageClosureAndRewind() {
     assert.equal(browseMissing.status, 404);
     assert.equal(browseMissing.json.error.code, "file_not_found");
 
-    const zeroConfigTopic = await api("POST", "/api/v1/desk/topics", {
-      title: "零配置项目",
+    const legacyStagesRejected = await api("POST", "/api/v1/desk/topics", {
+      title: "旧阶段字段拒绝验证",
       stages: [],
     });
+    assert.equal(legacyStagesRejected.status, 400);
+
+    const zeroConfigTopic = await api("POST", "/api/v1/desk/topics", {
+      title: "零配置项目",
+    });
     assert.equal(zeroConfigTopic.status, 201);
-    assert.deepEqual(zeroConfigTopic.json.stages, []);
+    assert.equal("stages" in zeroConfigTopic.json, false);
 
     const projBItem = globalView.items.find((i) => i.topicId === "proj-b");
     assert(projBItem, "proj-b task must exist in global stage-loop view");
-    const clearStages = await api("PATCH", "/api/v1/desk/topics/proj-b", { stages: [] });
-    assert.equal(clearStages.status, 200);
     const dynamicStageRes = await api("POST", "/api/v1/desk/actions", {
       action: "update_task_meta",
       taskId: projBItem.taskId,

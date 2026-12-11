@@ -1,9 +1,5 @@
 import { z } from "zod";
-import {
-  type ToolHandlerMap,
-  taskLifecycleModeSchema,
-  taskTodoSchema,
-} from "../contracts/index.js";
+import type { ToolHandlerMap } from "../contracts/index.js";
 
 const listProjectFilesArgs = z.strictObject({});
 
@@ -45,14 +41,6 @@ const runProjectScriptArgs = z.strictObject({
   timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
 });
 
-const updateTaskProgressArgs = z.strictObject({
-  stage: z.string().trim().min(1).max(60).optional(),
-  bounce: z.boolean().optional(),
-  note: z.string().trim().min(1).max(300).optional(),
-  todos: z.array(taskTodoSchema).max(32).optional(),
-  lifecycleMode: taskLifecycleModeSchema.optional(),
-});
-
 export const PROJECT_TOOL_SCHEMAS = {
   listProjectFiles: z.toJSONSchema(listProjectFilesArgs, { io: "input" }),
   readProjectFile: z.toJSONSchema(readProjectFileArgs, { io: "input" }),
@@ -61,7 +49,6 @@ export const PROJECT_TOOL_SCHEMAS = {
   grepProjectFiles: z.toJSONSchema(grepProjectFilesArgs, { io: "input" }),
   findProjectFiles: z.toJSONSchema(findProjectFilesArgs, { io: "input" }),
   runProjectScript: z.toJSONSchema(runProjectScriptArgs, { io: "input" }),
-  updateTaskProgress: z.toJSONSchema(updateTaskProgressArgs, { io: "input" }),
 };
 
 export const PROJECT_TOOL_PARSERS = {
@@ -72,7 +59,6 @@ export const PROJECT_TOOL_PARSERS = {
   grepProjectFiles: (args: unknown) => grepProjectFilesArgs.parse(args),
   findProjectFiles: (args: unknown) => findProjectFilesArgs.parse(args),
   runProjectScript: (args: unknown) => runProjectScriptArgs.parse(args),
-  updateTaskProgress: (args: unknown) => updateTaskProgressArgs.parse(args),
 };
 
 export interface ProjectToolRuntimeContext {
@@ -102,7 +88,7 @@ export interface ProjectToolRuntimeContext {
     timeoutMs?: number;
     executionRootDir?: string | null;
   }): Promise<unknown> | unknown;
-  updateTaskProgress?(input: z.infer<typeof updateTaskProgressArgs>): unknown;
+
   onExecStart?(): void;
   onExecEnd?(): void;
 }
@@ -231,16 +217,4 @@ export async function runProjectScriptTool(context: ProjectToolRuntimeContext, a
   } finally {
     context.onExecEnd?.();
   }
-}
-
-export async function runUpdateTaskProgressTool(context: ProjectToolRuntimeContext, args: unknown) {
-  await context.beforeToolExecution?.("update_task_progress");
-  const parsed = updateTaskProgressArgs.parse(args);
-  const fn = context.toolHandlers?.update_task_progress ?? context.updateTaskProgress;
-  const result = fn ? await fn(parsed) : { ok: false, code: "unavailable" };
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(result) }],
-    details: result,
-    isError: (result as { ok?: boolean }).ok === false,
-  };
 }

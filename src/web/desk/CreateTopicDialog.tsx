@@ -6,17 +6,6 @@ import type { CapabilityPackId } from "../../contracts/index.js";
 import { type BrowseDirectoriesResult, FolderPickerModal } from "./FolderPickerModal.js";
 import { ALL_CAPABILITY_PACKS, CAPABILITY_LABELS } from "./meta.js";
 
-function parseStageList(raw: string): string[] {
-  return [
-    ...new Set(
-      raw
-        .split(/[,，\n]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  ].slice(0, 16);
-}
-
 export function CreateTopicDialog({
   open,
   onClose,
@@ -32,13 +21,11 @@ export function CreateTopicDialog({
     capabilityPackIds: CapabilityPackId[];
     autoDispatch: boolean;
     workspacePath?: string | null;
-    stages?: string[];
   }) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
   const [memoryDoc, setMemoryDoc] = useState("");
   const [workspacePath, setWorkspacePath] = useState("");
-  const [stagesText, setStagesText] = useState("");
   const [packs, setPacks] = useState<CapabilityPackId[]>([...ALL_CAPABILITY_PACKS]);
   const [autoDispatch, setAutoDispatch] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -63,12 +50,10 @@ export function CreateTopicDialog({
         capabilityPackIds: packs,
         autoDispatch,
         workspacePath: workspacePath.trim() || null,
-        stages: parseStageList(stagesText),
       });
       setTitle("");
       setMemoryDoc("");
       setWorkspacePath("");
-      setStagesText("");
       setPacks([...ALL_CAPABILITY_PACKS]);
       setAutoDispatch(true);
       setAdvancedOpen(false);
@@ -80,12 +65,10 @@ export function CreateTopicDialog({
     }
   };
 
-  const advancedSummary = [
-    stagesText.trim() ? "已自定义阶段" : "阶段自动归纳",
+  const advancedSummary =
     packs.length === ALL_CAPABILITY_PACKS.length
       ? "能力默认全开"
-      : `已启用 ${packs.length}/${ALL_CAPABILITY_PACKS.length} 项能力`,
-  ].join(" · ");
+      : `已启用 ${packs.length}/${ALL_CAPABILITY_PACKS.length} 项能力`;
 
   return (
     <>
@@ -260,49 +243,6 @@ export function CreateTopicDialog({
                           onChange={(e) => setMemoryDoc(e.target.value)}
                           placeholder="可选：长期目标、技术约束或偏好，也可建完后在记忆抽屉补充…"
                           className="mt-1.5 w-full resize-y rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-                        />
-                      </div>
-
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <label
-                            htmlFor="new-topic-stages"
-                            className="block text-caption font-medium text-muted-foreground"
-                          >
-                            阶段流程（默认由 AI 自动归纳）
-                          </label>
-                          <div className="flex items-center gap-1 text-[11px]">
-                            <button
-                              type="button"
-                              onClick={() => setStagesText("调研, 设计, 实现, 验收")}
-                              className="rounded-md bg-secondary px-1.5 py-0.5 text-muted-foreground hover:text-foreground"
-                            >
-                              研发
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setStagesText("JD, 简历, 一面, 复盘, 终面, Offer")}
-                              className="rounded-md bg-secondary px-1.5 py-0.5 text-muted-foreground hover:text-foreground"
-                            >
-                              面试
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setStagesText("选题, 大纲, 成稿, 发布")}
-                              className="rounded-md bg-secondary px-1.5 py-0.5 text-muted-foreground hover:text-foreground"
-                            >
-                              内容
-                            </button>
-                          </div>
-                        </div>
-                        <input
-                          id="new-topic-stages"
-                          data-testid="new-topic-stages-input"
-                          type="text"
-                          value={stagesText}
-                          onChange={(e) => setStagesText(e.target.value)}
-                          placeholder="留空由 AI 自动归纳；也可手填，如：调研, 设计, 实现, 验收"
-                          className="mt-1.5 w-full rounded-xl border border-input bg-background px-3 py-2 text-body-sm text-foreground placeholder:text-faint-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
                         />
                       </div>
 

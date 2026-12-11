@@ -1,27 +1,13 @@
 /**
  * Reusable Page Object / UI action helpers for Playwright E2E scripts.
- * Encapsulates multi-step UI interactions (such as confirmation modals) so
- * test specs assert business intent instead of fragile raw click sequences.
  */
 export function createStageDrawerActions(page) {
   return {
-    async openStageLoop() {
-      await page.getByTestId("view-mode-stage-loop").click();
+    async openCoworkerCheckpointDrawer(workerId) {
+      await page.getByTestId(`nav-worker-${workerId}`).click();
+      await page.getByTestId("worker-open-stage-loop-btn").click();
       await page.getByTestId("stage-loop-view").waitFor({ state: "visible", timeout: 10_000 });
-    },
-
-    async filterBy(bucket) {
-      await page.getByTestId(`stage-filter-${bucket}`).click();
-    },
-
-    async search(keyword) {
-      const searchInput = page.getByPlaceholder("筛选事项、阶段或现状关键词…");
-      await searchInput.fill(keyword);
-    },
-
-    async openNode(workerId, stage) {
-      await page.getByTestId(`stage-dot-${workerId}-${stage}`).click();
-      await page.getByTestId("stage-node-drawer").waitFor({ state: "visible" });
+      await page.getByTestId("stage-node-drawer").waitFor({ state: "visible", timeout: 10_000 });
     },
 
     async jumpToOrigin() {

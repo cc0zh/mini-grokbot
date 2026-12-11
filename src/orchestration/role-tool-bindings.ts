@@ -13,8 +13,8 @@ import {
   type WorkerAskInput,
   type WorkerSession,
 } from "../contracts/index.js";
-import { validateTaskStage } from "../state/task-meta.js";
 import {
+  dismissCoworkerOp,
   dispatchWorker,
   getWorkerReceipt,
   isTurnLive,
@@ -40,7 +40,7 @@ import {
 import { manageSchedule } from "./schedule-runner.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
-import { dispatchWorkflowOp } from "./workflow-runner.js";
+import { cancelWorkflowOp, dispatchWorkflowOp, resumeWorkflowOp } from "./workflow-runner.js";
 
 export interface TurnToolBindingTurnMeta {
   readonly threadId: string;
@@ -54,7 +54,7 @@ export interface TurnToolBindingTurnMeta {
 export function buildControlPlaneToolBindings(
   ctx: DeskRuntimeContext,
   turn: TurnToolBindingTurnMeta,
-  sessionKind: "secretary" | "standalone",
+  sessionKind: "secretary",
   actorTopicId: string | null,
   allowDispatch: boolean,
   dispatchedWorkers: DispatchedWorkerRecord[],
@@ -73,7 +73,6 @@ export function buildControlPlaneToolBindings(
           ok: true,
           topic: ctx.createTopic({
             title: args.title,
-            ...(args.stages ? { stages: args.stages } : {}),
             ...(args.workspacePath ? { workspacePath: args.workspacePath } : {}),
             autoDispatch: args.autoDispatch ?? true,
           }),
@@ -96,6 +95,7 @@ export function buildControlPlaneToolBindings(
                 ? { requiresApproval: args.requiresApproval }
                 : {}),
               ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
+              ...(args.agentType ? { agentType: args.agentType } : {}),
               ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
               ...(args.stage ? { stage: args.stage } : {}),
               originSessionId: args.originSessionId ?? turn.threadId,
@@ -144,6 +144,18 @@ export function buildControlPlaneToolBindings(
           }
         : { accepted: false, code: stopped.code };
     },
+    dismissCoworker: (args) => {
+      const dismissed = fence(() => dismissCoworkerOp(ctx, args.workerSessionId), null);
+      if (!dismissed) return { ok: false, accepted: false, code: "stale_epoch" };
+      return dismissed.status === 200
+        ? {
+            ok: true,
+            accepted: true,
+            workerSessionId: dismissed.workerSession.id,
+            dismissedAt: dismissed.workerSession.dismissedAt,
+          }
+        : { ok: false, accepted: false, code: dismissed.code };
+    },
     getWorkerReceipt: (args) => getWorkerReceipt(ctx.store, args.workerSessionId),
     sessionStats: (args) => sessionStatsOp(ctx, args.threadId),
     sessionActivity: (args) => sessionActivityOp(ctx, args.threadId, args.limit),
@@ -164,12 +176,13 @@ export function buildControlPlaneToolBindings(
         });
       }
       if (args.action === "create") {
-        if (!args.topicId || !args.kind || !args.taskPrompt) {
+        if (!args.topicId || !args.kind || (!args.taskPrompt && !args.workflowPresetId)) {
           return { ok: false, code: "invalid_request" };
         }
         const topicId = args.topicId;
         const kind = args.kind;
-        const taskPrompt = args.taskPrompt;
+        const taskPrompt =
+          args.taskPrompt ?? `定时触发工作流：${args.workflowPresetId ?? "workflow"}`;
         return fence(
           () =>
             manageSchedule(ctx.store, {
@@ -179,6 +192,8 @@ export function buildControlPlaneToolBindings(
               taskPrompt,
               ...(args.cronExpr ? { cronExpr: args.cronExpr } : {}),
               ...(args.runAt ? { runAt: args.runAt } : {}),
+              ...(args.workflowPresetId ? { workflowPresetId: args.workflowPresetId } : {}),
+              ...(args.workflowArgs ? { workflowArgs: args.workflowArgs } : {}),
             }),
           { ok: false, code: "stale_epoch" },
         );
@@ -213,6 +228,7 @@ export function buildControlPlaneToolBindings(
             ...args,
             originSessionId: turn.threadId,
             originMessageId: turn.inputMessageId,
+            triggerSource: "secretary",
           });
           if (res.status === 200) {
             return {
@@ -228,6 +244,38 @@ export function buildControlPlaneToolBindings(
             code: res.code,
             ...("errors" in res && res.errors ? { errors: res.errors } : {}),
           };
+        },
+        { ok: false, accepted: false, code: "stale_epoch" },
+      ),
+    cancelWorkflow: (args) =>
+      fence(
+        () => {
+          const res = cancelWorkflowOp(ctx, { workflowRunId: args.workflowRunId });
+          if (res.status === 200) {
+            return {
+              ok: true,
+              accepted: true,
+              workflowRunId: res.data.workflowRun.id,
+              workflowRun: res.data.workflowRun,
+            };
+          }
+          return { ok: false, accepted: false, code: res.code };
+        },
+        { ok: false, accepted: false, code: "stale_epoch" },
+      ),
+    resumeWorkflow: (args) =>
+      fence(
+        () => {
+          const res = resumeWorkflowOp(ctx, { workflowRunId: args.workflowRunId });
+          if (res.status === 200) {
+            return {
+              ok: true,
+              accepted: true,
+              workflowRunId: res.data.workflowRun.id,
+              workflowRun: res.data.workflowRun,
+            };
+          }
+          return { ok: false, accepted: false, code: res.code };
         },
         { ok: false, accepted: false, code: "stale_epoch" },
       ),
@@ -266,6 +314,10 @@ export function buildControlPlaneToolBindings(
       ),
     stop_worker: (raw) =>
       handlers.stopWorker(raw as Parameters<ControlPlaneToolHandlers["stopWorker"]>[0]),
+    dismiss_coworker: (raw) =>
+      handlers.dismissCoworker?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["dismissCoworker"]>>[0],
+      ),
     get_worker_receipt: (raw) =>
       handlers.getWorkerReceipt(raw as Parameters<ControlPlaneToolHandlers["getWorkerReceipt"]>[0]),
     session_stats: (raw) =>
@@ -297,6 +349,14 @@ export function buildControlPlaneToolBindings(
       handlers.dispatchWorkflow?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["dispatchWorkflow"]>>[0],
       ),
+    cancel_workflow: (raw) =>
+      handlers.cancelWorkflow?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["cancelWorkflow"]>>[0],
+      ),
+    resume_workflow: (raw) =>
+      handlers.resumeWorkflow?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["resumeWorkflow"]>>[0],
+      ),
   });
 
   return { handlers, toolHandlers };
@@ -317,32 +377,6 @@ export function buildDataPlaneToolBindings(
   let activeFencedExecs = 0;
 
   const handlers: DataPlaneToolHandlers = {
-    updateTaskProgress: (patch) => {
-      if (patch.stage !== undefined) {
-        const stageCheck = validateTaskStage(topic.stages, patch.stage);
-        if (!stageCheck.ok) return stageCheck;
-      }
-      return withFencedTurn(
-        ctx,
-        workerFence,
-        () => {
-          const updated = ctx.store.tasks.update(topic.stages, worker.id, patch);
-          return updated
-            ? ({ ok: true, taskMeta: updated } as const)
-            : ({ ok: false, code: "task_not_found" } as const);
-        },
-        { ok: false, code: "stale_epoch" } as const,
-        (res) => {
-          if (res.ok) {
-            ctx.emitUpdate("worker_updated", {
-              topicId: topic.id,
-              threadId: worker.id,
-              workerSessionId: worker.id,
-            });
-          }
-        },
-      );
-    },
     onExecStart: () => {
       const fenced = ctx.store.fencedTransaction(workerFence, () => {
         ctx.store.adjustRunActiveExecCount(worker.id, turn.runId, 1);
@@ -359,7 +393,7 @@ export function buildDataPlaneToolBindings(
     memorySearch: (args) =>
       searchAgentMemoryOp(ctx, {
         ...args,
-        actorRole: "worker",
+        actorRole: worker.sessionKind,
         actorTopicId: worker.topicId,
         ...(snapshotId ? { snapshotId } : {}),
       }),
@@ -375,7 +409,7 @@ export function buildDataPlaneToolBindings(
       }
       const res = upsertAgentMemoryOp(ctx, {
         ...args,
-        actorRole: "worker",
+        actorRole: worker.sessionKind,
         actorTopicId: worker.topicId,
         originMessageId: turn.inputMessageId,
         ...(snapshotId ? { snapshotId } : {}),
@@ -386,7 +420,7 @@ export function buildDataPlaneToolBindings(
     },
     inspectReceipt: (args) =>
       inspectReceiptForActor(ctx, {
-        actorRole: "worker",
+        actorRole: worker.sessionKind,
         actorThreadId: worker.id,
         actorTopicId: topic.id,
         input: args,
@@ -432,10 +466,6 @@ export function buildDataPlaneToolBindings(
   };
 
   const toolHandlers: ToolHandlerMap = Object.freeze({
-    update_task_progress: (raw) =>
-      handlers.updateTaskProgress?.(
-        raw as Parameters<NonNullable<DataPlaneToolHandlers["updateTaskProgress"]>>[0],
-      ),
     memory_search: (raw) =>
       handlers.memorySearch(raw as Parameters<DataPlaneToolHandlers["memorySearch"]>[0]),
     memory_read: (raw) =>

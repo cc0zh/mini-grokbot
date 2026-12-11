@@ -64,7 +64,7 @@ export function inspectReceiptForActor(
     const rec = ctx.store.receipts.getById(params.input.receiptId);
     if (!rec) return { ok: false, code: "receipt_not_found" };
     const ownerWorker = ctx.store.getWorkerSession(rec.threadId);
-    if (params.actorRole === "worker") {
+    if (params.actorRole !== "secretary") {
       const effectiveActorTopicId =
         params.actorTopicId ?? ctx.store.getWorkerSession(params.actorThreadId)?.topicId ?? null;
       if (
@@ -77,14 +77,6 @@ export function inspectReceiptForActor(
       ) {
         return { ok: false, code: "forbidden" };
       }
-    }
-    if (
-      params.actorRole === "standalone" &&
-      params.actorTopicId &&
-      ownerWorker &&
-      ownerWorker.topicId !== params.actorTopicId
-    ) {
-      return { ok: false, code: "forbidden" };
     }
     const topic = ownerWorker ? ctx.store.getTopic(ownerWorker.topicId) : null;
     return ctx.store.receipts.inspect(params.input, topic?.workspacePath ?? null);
@@ -114,7 +106,7 @@ export function sessionReadOp(
   return ctx.store.transaction(() => {
     const kind = ctx.store.getThreadKind(input.threadId);
     if (!kind) return { ok: false, code: "thread_not_found" as const };
-    const worker = kind === "worker" ? ctx.store.getWorkerSession(input.threadId) : null;
+    const worker = kind !== "secretary" ? ctx.store.getWorkerSession(input.threadId) : null;
     const pendingRelays = ctx.store.mailbox.listWorkerAskRelays(input.threadId, true);
     const openAttentionCount = ctx.store
       .listAttentionItems({ status: "open" })

@@ -1,10 +1,6 @@
 import { Check, Clock, GitBranch, GitMerge, ShieldCheck, X } from "lucide-react";
 import { useMemo, useState } from "react";
-import type {
-  WorkflowPresetId,
-  WorkflowRunStatus,
-  WorkflowRunSummary,
-} from "../../contracts/index.js";
+import type { WorkflowRunStatus, WorkflowRunSummary } from "../../contracts/index.js";
 import "./workflow-canvas.css";
 import {
   computeWorkflowLayout,
@@ -20,10 +16,10 @@ const RUN_STATUS_LABEL: Record<WorkflowRunStatus, string> = {
   completed: "已完成",
   dropped: "已静默丢弃",
   failed: "执行失败",
-  canceled: "已取消",
+  cancelled: "已取消",
 };
 
-const PRESET_LABEL: Record<WorkflowPresetId, string> = {
+const PRESET_LABEL: Record<string, string> = {
   "arena-compare": "多方案赛马",
   "tdd-critic-loop": "TDD 闭环",
   "parallel-research": "并行调研",
@@ -49,6 +45,7 @@ export interface WorkflowTopologyCanvasProps {
   focusedNodeId?: string | null | undefined;
   onSelectRun: (runId: string) => void;
   onOpenCompare: (runId: string, nodeId?: string | null) => void;
+  onSelectNode?: ((runId: string, nodeId: string, branchKey: string) => void) | undefined;
   onCancelWorkflow?:
     | ((workflowRunId: string) => Promise<{ ok: boolean; error?: string }>)
     | undefined;
@@ -88,7 +85,7 @@ function WorkflowNodeCard({
   onClick?: () => void;
 }) {
   const isJoin = item.node.kind === "join";
-  const clickable = Boolean(onClick) && (isJoin || canOpenCompare);
+  const clickable = Boolean(onClick) && (isJoin || canOpenCompare || !isJoin);
   const subtitle = isJoin
     ? item.status === "waiting_human"
       ? "点击对比裁决"
@@ -195,7 +192,7 @@ function WorkflowLaneBand({
   lane: WorkflowLaneLayout;
   focusedNodeId: string | null;
   canOpenCompare: boolean;
-  onClickNode: (nodeId: string) => void;
+  onClickNode: (node: WorkflowLayoutNode) => void;
 }) {
   const changedCount = lane.compareItem?.changedFilesCount ?? null;
   return (
@@ -233,7 +230,7 @@ function WorkflowLaneBand({
           offsetY={item.y - lane.y}
           isFocused={focusedNodeId === item.nodeId}
           canOpenCompare={canOpenCompare}
-          onClick={() => onClickNode(item.nodeId)}
+          onClick={() => onClickNode(item)}
         />
       ))}
     </div>
@@ -335,6 +332,7 @@ export function WorkflowTopologyCanvas({
   focusedNodeId = null,
   onSelectRun,
   onOpenCompare,
+  onSelectNode,
   onCancelWorkflow,
   onAfterMutation,
 }: WorkflowTopologyCanvasProps) {
@@ -417,7 +415,11 @@ export function WorkflowTopologyCanvas({
               lane={lane}
               focusedNodeId={focusedNodeId}
               canOpenCompare={canCompare}
-              onClickNode={(nodeId) => onOpenCompare(activeRun.id, nodeId)}
+              onClickNode={(item) =>
+                item.node.kind === "join" || !onSelectNode
+                  ? onOpenCompare(activeRun.id, item.nodeId)
+                  : onSelectNode(activeRun.id, item.nodeId, item.branchKey)
+              }
             />
           ))}
 
@@ -429,7 +431,11 @@ export function WorkflowTopologyCanvas({
               offsetY={item.y}
               isFocused={focusedNodeId === item.nodeId}
               canOpenCompare={canCompare}
-              onClick={() => onOpenCompare(activeRun.id, item.nodeId)}
+              onClick={() =>
+                item.node.kind === "join" || !onSelectNode
+                  ? onOpenCompare(activeRun.id, item.nodeId)
+                  : onSelectNode(activeRun.id, item.nodeId, item.branchKey)
+              }
             />
           ))}
         </div>

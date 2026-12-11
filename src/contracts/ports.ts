@@ -1,4 +1,5 @@
 import type {
+  AgentType,
   ApprovalDispatchPayload,
   CapabilityPackId,
   Message,
@@ -24,22 +25,34 @@ import type {
 } from "./receipt-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "./workflow-schemas.js";
-import type { SnapshotSandboxMode, TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
+import type { SnapshotSandboxMode, TaskLifecycleMode } from "./workspace-schemas.js";
 
 export function escapePromptData(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+export interface TopicWorkflowSummaryItem {
+  workflowRunId: string;
+  title: string;
+  presetId: string | null;
+  status: string;
+  stoppedByUser?: boolean;
 }
 
 export interface DeskSituationTopic {
   topicId: string;
   title: string;
   openAttentionCount: number;
+  activeCoworkerCount?: number;
+  maxActiveCoworkers?: number;
   workers: Array<{
     workerSessionId: string;
     name: string;
+    agentType?: AgentType;
     state: string;
     latestReceiptOneLiner: string | null;
   }>;
+  workflows?: TopicWorkflowSummaryItem[];
 }
 
 export interface DeskSituationSnapshot {
@@ -54,7 +67,10 @@ export type DeskQueuedUpdateKind =
   | "worker_stalled"
   | "worker_error"
   | "worker_interrupted"
-  | "dispatch_canceled";
+  | "dispatch_canceled"
+  | "workflow_waiting_human"
+  | "workflow_completed"
+  | "workflow_failed";
 
 export interface DeskQueuedUpdate {
   kind: DeskQueuedUpdateKind;
@@ -64,6 +80,7 @@ export interface DeskQueuedUpdate {
   topicTitle: string;
   workerSessionId: string | null;
   workerName: string | null;
+  workflowRunId?: string | null;
   summary: string;
   blocker: string | null;
   needsUserInput?: string | null;
@@ -98,7 +115,10 @@ export type DispatchWorkerResult =
         | "cross_topic_denied"
         | "worker_human_busy"
         | "worker_running"
+        | "coworker_cap_exceeded"
+        | "coworker_dismissed"
         | "stale_epoch";
+      reason?: string;
     }
   | { accepted: false; code: "approval_required"; attentionItemId: string };
 
@@ -107,12 +127,16 @@ export interface TopicSummaryView {
   title: string;
   capabilityPackIds: CapabilityPackId[];
   autoDispatch: boolean;
+  activeCoworkerCount?: number;
+  maxActiveCoworkers?: number;
   workers: Array<{
     id: string;
     name: string;
+    agentType?: AgentType;
     workerState: WorkerState;
     lastReceipt: WorkerReceipt | null;
   }>;
+  workflows?: TopicWorkflowSummaryItem[];
 }
 
 export interface DispatchedWorkerRecord {
@@ -124,12 +148,7 @@ export interface DispatchedWorkerRecord {
 }
 
 export interface ControlPlaneToolHandlers {
-  createTopic(input: {
-    title: string;
-    stages?: string[];
-    workspacePath?: string;
-    autoDispatch?: boolean;
-  }): unknown;
+  createTopic(input: { title: string; workspacePath?: string; autoDispatch?: boolean }): unknown;
   dispatchWorker(input: {
     topicId: string;
     brief?: string;
@@ -137,6 +156,7 @@ export interface ControlPlaneToolHandlers {
     task: string;
     requiresApproval?: boolean;
     workerSessionId?: string;
+    agentType?: AgentType;
     lifecycleMode?: TaskLifecycleMode;
     stage?: string;
     originSessionId?: string;
@@ -144,7 +164,8 @@ export interface ControlPlaneToolHandlers {
     originText?: string;
     extraPayload?: Partial<ApprovalDispatchPayload>;
   }): DispatchWorkerResult;
-  stopWorker(input: { workerSessionId: string }): unknown;
+  stopWorker(input: { workerSessionId: string; dismiss?: boolean }): unknown;
+  dismissCoworker?(input: { workerSessionId: string }): unknown;
   steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
   sessionStats?(input: { threadId: string }): unknown;
@@ -165,6 +186,8 @@ export interface ControlPlaneToolHandlers {
     cronExpr?: string;
     runAt?: string;
     taskPrompt?: string;
+    workflowPresetId?: WorkflowPresetId;
+    workflowArgs?: Record<string, unknown>;
   }): unknown;
   listTopics(): TopicSummaryView[];
   memorySearch?(input: {
@@ -192,6 +215,8 @@ export interface ControlPlaneToolHandlers {
     maxBounces?: number;
     args?: Record<string, unknown>;
   }): unknown;
+  cancelWorkflow?(input: { workflowRunId: string }): unknown;
+  resumeWorkflow?(input: { workflowRunId: string }): unknown;
 }
 
 export interface DataPlaneToolHandlers {
@@ -219,12 +244,6 @@ export interface DataPlaneToolHandlers {
     code?: string;
   };
   spawnSubagent?(input: SpawnSubagentInput): Promise<SpawnSubagentResult> | SpawnSubagentResult;
-  updateTaskProgress?(input: {
-    stage?: string;
-    bounce?: boolean;
-    todos?: TaskTodo[];
-    lifecycleMode?: TaskLifecycleMode;
-  }): unknown;
   onExecStart?(): void;
   onExecEnd?(): void;
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
@@ -297,13 +316,18 @@ export type ToolHandlerMap = Readonly<Partial<Record<ToolId, (input: unknown) =>
 export type TurnToolBindingSpec =
   | {
       plane: "control";
-      sessionKind: "secretary" | "standalone";
+      sessionKind: "secretary";
       actorTopicId: string | null;
       toolHandlers: ToolHandlerMap;
       handlers: ControlPlaneToolHandlers;
     }
   | {
       plane: "data";
+      sessionKind?: "coworker" | "subagent";
+      agentType?: AgentType;
+      workflowRunId?: string | null;
+      workflowNodeId?: string | null;
+      writeScope?: readonly string[];
       topic: Topic;
       toolHandlers: ToolHandlerMap;
       executionRootDir?: string | null;
@@ -319,7 +343,7 @@ export type TurnToolBindingSpec =
 export type TurnPromptContextSpec =
   | {
       plane: "control";
-      sessionKind: "secretary" | "standalone";
+      sessionKind: "secretary";
       actorTopicId: string | null;
       situation: DeskSituationSnapshot;
       silentUpdates: readonly DeskQueuedUpdate[];
@@ -328,6 +352,8 @@ export type TurnPromptContextSpec =
     }
   | {
       plane: "data";
+      sessionKind?: "coworker" | "subagent";
+      agentType?: AgentType;
       topic: Topic;
       workerName: string;
       isHumanTurn: boolean;
@@ -366,6 +392,7 @@ export interface AgentTurnExecutionRequest {
   maxLlmTurns?: number;
   maxToolCalls?: number;
   onActivity?: (event: SessionActivityEvent) => void;
+  onThinkingDelta?: (delta: string) => void;
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
@@ -376,6 +403,8 @@ export interface AgentTurnExecutionResult {
   status: SessionLoopTerminalStatus;
   finalTurnText: string;
   lastAnyTurnText: string;
+  thinkingText?: string | null;
+  thinkingDurationMs?: number;
   stopReason: string | null;
   errorMessage: string | null;
   blockedToolAttempts: DeskBlockedToolAttempt[];
@@ -407,7 +436,7 @@ export interface RawDispatcherContextData {
   kind: "dispatcher";
   threadId: string;
   name: string;
-  sessionKind: "secretary" | "standalone";
+  sessionKind: "secretary";
   topicId: string | null;
   topicTitle: string | null;
   history: readonly Message[];
@@ -422,7 +451,8 @@ export interface RawWorkerContextData {
   kind: "worker";
   threadId: string;
   name: string;
-  sessionKind: "worker";
+  sessionKind: "coworker" | "subagent";
+  agentType: AgentType;
   topic: Topic;
   worker: WorkerSession;
   history: readonly Message[];

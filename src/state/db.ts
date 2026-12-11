@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import {
+  agentTypeSchema,
   attentionItemStatusSchema,
   attentionItemTypeSchema,
   mailboxSignalKindSchema,
@@ -7,6 +8,7 @@ import {
   memoryScopeSchema,
   memorySourceSchema,
   memoryStatusSchema,
+  messageSenderKindSchema,
   runFailureSchema,
   runOwnerKindSchema,
   runStatusSchema,
@@ -17,7 +19,9 @@ import {
   snapshotStatusSchema,
   workerAskRelayStatusSchema,
   workerStateSchema,
+  workflowPresetSourceSchema,
   workflowRunStatusSchema,
+  workflowTriggerSourceSchema,
 } from "../contracts/index.js";
 import { sqlEnumList } from "./sql-primitives.js";
 
@@ -27,6 +31,8 @@ const runStatuses = sqlEnumList(runStatusSchema.options);
 const runFailures = sqlEnumList(runFailureSchema.options);
 const runOwnerKinds = sqlEnumList(runOwnerKindSchema.options);
 const sessionKinds = sqlEnumList(sessionKindSchema.options);
+const agentTypes = sqlEnumList(agentTypeSchema.options);
+const messageSenderKinds = sqlEnumList(messageSenderKindSchema.options);
 const workerStates = sqlEnumList(workerStateSchema.options);
 const attentionTypes = sqlEnumList(attentionItemTypeSchema.options);
 const attentionStatuses = sqlEnumList(attentionItemStatusSchema.options);
@@ -41,6 +47,8 @@ const askRelayStatuses = sqlEnumList(workerAskRelayStatusSchema.options);
 const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
 const snapshotStatuses = sqlEnumList(snapshotStatusSchema.options);
 const workflowRunStatuses = sqlEnumList(workflowRunStatusSchema.options);
+const workflowTriggerSources = sqlEnumList(workflowTriggerSourceSchema.options);
+const workflowPresetSources = sqlEnumList(workflowPresetSourceSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
 
 const schema = `
@@ -50,7 +58,6 @@ const schema = `
     capability_pack_ids TEXT NOT NULL DEFAULT '[]' CHECK (json_type(capability_pack_ids) = 'array'),
     auto_dispatch INTEGER NOT NULL DEFAULT 0 CHECK (auto_dispatch IN (0, 1)),
     workspace_path TEXT CHECK (workspace_path IS NULL OR instr(workspace_path, char(0)) = 0),
-    stages_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(stages_json) = 'array'),
     focus_expires_at_ms INTEGER,
     archived_at TEXT,
     created_at TEXT NOT NULL,
@@ -60,9 +67,13 @@ const schema = `
   CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
-    session_kind TEXT NOT NULL DEFAULT 'worker' CHECK (session_kind IN (${sessionKinds})),
+    session_kind TEXT NOT NULL DEFAULT 'coworker' CHECK (session_kind IN (${sessionKinds})),
+    agent_type TEXT NOT NULL DEFAULT 'general' CHECK (agent_type IN (${agentTypes})),
     topic_id TEXT REFERENCES topics(id),
     parent_thread_id TEXT REFERENCES threads(id),
+    workflow_run_id TEXT,
+    workflow_node_id TEXT,
+    dismissed_at INTEGER,
     worker_state TEXT CHECK (worker_state IN (${workerStates})),
     last_receipt_json TEXT CHECK (last_receipt_json IS NULL OR json_type(last_receipt_json) = 'object'),
     handoff_summary TEXT,
@@ -79,9 +90,12 @@ const schema = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (
-      (session_kind = 'secretary' AND topic_id IS NULL AND parent_thread_id IS NULL AND worker_state IS NULL)
-      OR (session_kind = 'standalone' AND worker_state IS NULL)
-      OR (session_kind = 'worker' AND topic_id IS NOT NULL AND worker_state IS NOT NULL)
+      (session_kind = 'secretary' AND topic_id IS NULL AND parent_thread_id IS NULL AND worker_state IS NULL AND workflow_run_id IS NULL AND workflow_node_id IS NULL AND dismissed_at IS NULL)
+      OR (session_kind = 'coworker' AND topic_id IS NOT NULL AND worker_state IS NOT NULL AND workflow_run_id IS NULL AND workflow_node_id IS NULL)
+      OR (session_kind = 'subagent' AND topic_id IS NOT NULL AND worker_state IS NOT NULL AND dismissed_at IS NULL AND (
+        (workflow_run_id IS NOT NULL AND workflow_node_id IS NOT NULL)
+        OR (workflow_run_id IS NULL AND workflow_node_id IS NULL AND parent_thread_id IS NOT NULL)
+      ))
     )
   ) STRICT;
 
@@ -89,6 +103,10 @@ const schema = `
     ON threads(session_kind) WHERE session_kind = 'secretary';
   CREATE INDEX IF NOT EXISTS threads_by_topic_state
     ON threads(topic_id, worker_state, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS threads_by_topic_roster
+    ON threads(topic_id, session_kind, dismissed_at);
+  CREATE INDEX IF NOT EXISTS threads_by_workflow_run
+    ON threads(workflow_run_id, workflow_node_id);
   CREATE INDEX IF NOT EXISTS threads_by_parent ON threads(parent_thread_id);
   CREATE INDEX IF NOT EXISTS threads_by_heartbeat ON threads(last_heartbeat_at);
 
@@ -122,7 +140,9 @@ const schema = `
     id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    sender_kind TEXT NOT NULL DEFAULT 'user' CHECK (sender_kind IN (${messageSenderKinds})),
     text TEXT NOT NULL,
+    thinking_text TEXT,
     created_at TEXT NOT NULL,
     run_id TEXT,
     PRIMARY KEY (thread_id, id),
@@ -198,6 +218,8 @@ const schema = `
     cron_expr TEXT,
     run_at TEXT,
     task_prompt TEXT NOT NULL CHECK (length(trim(task_prompt)) > 0 AND instr(task_prompt, char(0)) = 0),
+    workflow_preset_id TEXT,
+    workflow_args_json TEXT CHECK (workflow_args_json IS NULL OR json_type(workflow_args_json) = 'object'),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${scheduleStatuses})),
     last_digest_hash TEXT,
     last_run_at TEXT,
@@ -273,6 +295,10 @@ const schema = `
     origin_session_id TEXT REFERENCES threads(id),
     origin_message_id TEXT,
     preset_id TEXT,
+    preset_source TEXT NOT NULL DEFAULT 'builtin' CHECK (preset_source IN (${workflowPresetSources})),
+    trigger_source TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_source IN (${workflowTriggerSources})),
+    schedule_id TEXT REFERENCES schedules(id) ON DELETE SET NULL,
+    stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1)),
     title TEXT NOT NULL,
     blueprint_json TEXT NOT NULL CHECK (json_type(blueprint_json) = 'object'),
     node_states_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(node_states_json) = 'object'),
@@ -362,7 +388,13 @@ function hasSchemaTable(db: DatabaseSync, tableName: string): boolean {
 
 function hasSchemaColumns(
   db: DatabaseSync,
-  pragmaSql: "PRAGMA table_info(threads)" | "PRAGMA table_info(memory_items)",
+  pragmaSql:
+    | "PRAGMA table_info(topics)"
+    | "PRAGMA table_info(threads)"
+    | "PRAGMA table_info(messages)"
+    | "PRAGMA table_info(schedules)"
+    | "PRAGMA table_info(workflow_runs)"
+    | "PRAGMA table_info(memory_items)",
   required: readonly string[],
 ): boolean {
   const existing = new Set(
@@ -388,10 +420,26 @@ export function openDatabase(path: string): DatabaseSync {
       hasSchemaTable(db, "session_mailbox") &&
       hasSchemaTable(db, "snapshots") &&
       hasSchemaTable(db, "workflow_runs") &&
+      !hasSchemaColumns(db, "PRAGMA table_info(topics)", ["stages_json"]) &&
       hasSchemaColumns(db, "PRAGMA table_info(threads)", [
+        "agent_type",
+        "workflow_run_id",
+        "workflow_node_id",
+        "dismissed_at",
         "depth",
         "active_snapshot_id",
         "allowed_packs_json",
+      ]) &&
+      hasSchemaColumns(db, "PRAGMA table_info(messages)", ["sender_kind", "thinking_text"]) &&
+      hasSchemaColumns(db, "PRAGMA table_info(schedules)", [
+        "workflow_preset_id",
+        "workflow_args_json",
+      ]) &&
+      hasSchemaColumns(db, "PRAGMA table_info(workflow_runs)", [
+        "preset_source",
+        "trigger_source",
+        "schedule_id",
+        "stopped_by_user",
       ]) &&
       hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
         "snapshot_id",

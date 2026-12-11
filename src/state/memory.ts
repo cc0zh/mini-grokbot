@@ -230,7 +230,7 @@ export function searchMemoryItems(
     query: string;
     scope?: "all" | "global" | "topic";
     topicId?: string;
-    actorRole: "secretary" | "standalone" | "worker";
+    actorRole: "secretary" | "coworker" | "subagent";
     actorTopicId?: string;
     includeSuperseded?: boolean;
     limit?: number;
@@ -240,7 +240,7 @@ export function searchMemoryItems(
   | { ok: false; code: "cross_topic_denied" | "invalid_request" } {
   const scope = input.scope ?? "all";
   let effectiveTopicId = input.topicId;
-  if (input.actorRole === "worker") {
+  if (input.actorRole !== "secretary") {
     if (!input.actorTopicId) return { ok: false, code: "cross_topic_denied" };
     if (input.topicId && input.topicId !== input.actorTopicId) {
       return { ok: false, code: "cross_topic_denied" };
@@ -257,7 +257,7 @@ export function searchMemoryItems(
     limit: Math.min(20, Math.max(1, input.limit ?? 10)),
   });
   const filtered =
-    input.actorRole === "worker"
+    input.actorRole !== "secretary"
       ? items.filter((item) => item.scope === "global" || item.topicId === input.actorTopicId)
       : items;
   return { ok: true, items: filtered.map(toSummaryItem) };
@@ -284,7 +284,7 @@ export function readMemoryItemForActor(
 function resolveSupersedesTarget(
   db: DatabaseSync,
   supersedesId: string,
-  actorRole: "secretary" | "standalone" | "worker",
+  actorRole: "secretary" | "coworker" | "subagent",
   actorTopicId?: string,
   snapshotId?: string | null,
 ):
@@ -305,7 +305,7 @@ function resolveSupersedesTarget(
     }
   }
   if (target.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
-  if (actorRole === "worker" && (target.scope !== "topic" || target.topicId !== actorTopicId)) {
+  if (actorRole !== "secretary" && (target.scope !== "topic" || target.topicId !== actorTopicId)) {
     return { ok: false, code: "scope_forbidden" };
   }
   if (target.status === "superseded") return { ok: false, code: "already_superseded" };
@@ -317,14 +317,14 @@ function resolveAgentMemoryScope(
   input: {
     scope?: MemoryScope;
     topicId?: string;
-    actorRole: "secretary" | "standalone" | "worker";
+    actorRole: "secretary" | "coworker" | "subagent";
     actorTopicId?: string;
   },
 ):
   | { ok: true; scope: MemoryScope; topicId: string | null }
   | { ok: false; code: "scope_forbidden" | "topic_not_found" } {
   const requestedScope = input.scope ?? (input.topicId || input.actorTopicId ? "topic" : "global");
-  if (input.actorRole === "worker") {
+  if (input.actorRole !== "secretary") {
     if (!input.actorTopicId || requestedScope === "global") {
       return { ok: false, code: "scope_forbidden" };
     }
@@ -349,7 +349,7 @@ export function upsertAgentMemoryItem(
     detail: string;
     scope?: MemoryScope;
     topicId?: string;
-    actorRole: "secretary" | "standalone" | "worker";
+    actorRole: "secretary" | "coworker" | "subagent";
     actorTopicId?: string;
     originMessageId?: string | null;
     supersedesId?: string;

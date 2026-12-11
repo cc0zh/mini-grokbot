@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
+  type AgentType,
   type CapabilityPackId,
   type Checkpoint,
   type CheckpointFileChange,
@@ -37,6 +38,7 @@ export interface ForkSnapshotInput {
   readonly ownerThreadId?: string | null;
   readonly createWorker?: {
     readonly name?: string;
+    readonly agentType?: AgentType;
     readonly parentThreadId?: string | null;
     readonly depth?: number;
     readonly allowedPacks?: readonly CapabilityPackId[] | null;
@@ -124,7 +126,10 @@ function mergeReadSetsPreservingFirst(
 
 function collectSnapshotThreadIds(store: DeskStore, snapshot: SnapshotRecord): string[] {
   const ids = new Set<string>(snapshot.ownerThreadId ? [snapshot.ownerThreadId] : []);
-  for (const worker of store.listWorkerSessions(snapshot.topicId)) {
+  for (const worker of store.listWorkerSessions(snapshot.topicId, {
+    includeSubagents: true,
+    includeDismissed: true,
+  })) {
     if (worker.activeSnapshotId === snapshot.id) ids.add(worker.id);
   }
   return [...ids];
@@ -151,7 +156,7 @@ function commitWalPromotionAndNotify(params: {
     currentManifest: params.liveManifest,
     checkpoint: {
       taskId: params.taskId,
-      stage: params.stage === undefined ? (topic.stages[0] ?? null) : params.stage,
+      stage: params.stage ?? null,
       kind: "task_complete",
       intentSummary: params.intentSummary,
       ...(params.decisionNotes !== undefined ? { decisionNotes: params.decisionNotes } : {}),
@@ -294,8 +299,12 @@ export function forkSnapshotOp(ctx: DeskRuntimeContext, input: ForkSnapshotInput
     const committed = ctx.store.transaction(() => {
       let workerThreadId: string | undefined = input.bindWorkerId ?? undefined;
       if (input.createWorker) {
+        const isSubagent = setup.childDepth >= 2 || Boolean(input.workflowRunId);
         const worker = ctx.store.createWorkerSession({
           topicId: topic.id,
+          sessionKind: isSubagent ? "subagent" : "coworker",
+          ...(input.createWorker.agentType ? { agentType: input.createWorker.agentType } : {}),
+          workflowRunId: isSubagent ? (input.workflowRunId ?? null) : null,
           name: input.createWorker.name?.trim() || `${topic.title}-${branchKey}`,
           parentThreadId: setup.parentThreadId,
           workerState: "idle",
@@ -305,7 +314,7 @@ export function forkSnapshotOp(ctx: DeskRuntimeContext, input: ForkSnapshotInput
         });
         ctx.store.tasks.ensure({
           taskId: worker.id,
-          stage: topic.stages[0] ?? null,
+          stage: null,
           originSessionId: setup.parentThreadId,
           originMessageId: null,
           originText: branchKey,
@@ -419,13 +428,19 @@ export function promoteSnapshotOp(
         | "snapshot_not_found"
         | "workspace_not_bound"
         | "manifest_missing"
-        | "invalid_snapshot_status";
+        | "invalid_snapshot_status"
+        | "readonly_sandbox_violation";
     } {
   const refreshed = refreshSnapshotStateOp(ctx, input.snapshotId);
   if (!refreshed.ok) return refreshed;
   const { snapshot, topic, workspacePath } = refreshed;
   if (TERMINAL_STATUSES.has(snapshot.status)) {
     return { ok: false, code: "invalid_snapshot_status" };
+  }
+  if (
+    ctx.store.transaction(() => ctx.store.isSnapshotPromotionReadonlyBlocked(snapshot), "BEGIN")
+  ) {
+    return { ok: false, code: "readonly_sandbox_violation" };
   }
 
   const liveManifest = scanWorkspaceManifest(workspacePath);
@@ -579,6 +594,15 @@ export function mergeSnapshotsOp(ctx: DeskRuntimeContext, input: MergeSnapshotsI
       sandboxDir: mat.sandboxDir,
       mergedWriteSet: mergeEval.mergedWriteSet,
     };
+  }
+
+  if (
+    ctx.store.transaction(
+      () => refreshedList.some((r) => ctx.store.isSnapshotPromotionReadonlyBlocked(r.snapshot)),
+      "BEGIN",
+    )
+  ) {
+    return { ok: false as const, code: "readonly_sandbox_violation" as const };
   }
 
   const branchKeys = refreshedList.map((r) => r.snapshot.branchKey).join(", ");

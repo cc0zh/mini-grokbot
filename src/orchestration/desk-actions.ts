@@ -1,15 +1,20 @@
 import {
+  type AgentType,
   type ApprovalDispatchPayload,
   type AttentionItem,
   type CapabilityPackId,
   type DispatchWorkerResult,
   type EpochFenceToken,
+  MAX_ACTIVE_COWORKERS,
+  type MessageSenderKind,
   mintEpochFenceToken,
   type TaskLifecycleMode,
   type TopicSummaryView,
+  type TopicWorkflowSummaryItem,
   type WorkerReceipt,
   type WorkerSession,
   type WorkerState,
+  type WorkflowRunRecord,
   workerReceiptSchema,
 } from "../contracts/index.js";
 import {
@@ -19,7 +24,6 @@ import {
 } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
-import { validateTaskStage } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
 export interface DispatchWorkerPolicyOptions {
@@ -28,21 +32,53 @@ export interface DispatchWorkerPolicyOptions {
   focusLeaseActive?: boolean;
 }
 
-export function listTopicsSummary(store: SessionStore): TopicSummaryView[] {
+export function selectTopicWorkflowSummaries(
+  runs: readonly WorkflowRunRecord[],
+  maxTerminal = 4,
+): TopicWorkflowSummaryItem[] {
+  const active: WorkflowRunRecord[] = [];
+  const terminal: WorkflowRunRecord[] = [];
+  for (const run of runs) {
+    if (run.status === "running" || run.status === "waiting_human") {
+      active.push(run);
+    } else {
+      terminal.push(run);
+    }
+  }
+  return [...active, ...terminal.slice(0, maxTerminal)].map((r) => ({
+    workflowRunId: r.id,
+    title: r.title,
+    presetId: r.presetId,
+    status: r.status,
+    stoppedByUser: r.stoppedByUser,
+  }));
+}
+
+export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
   return store.transaction(() => {
     const topics = store.listTopics();
-    return topics.map((topic) => ({
-      id: topic.id,
-      title: topic.title,
-      capabilityPackIds: topic.capabilityPackIds,
-      autoDispatch: topic.autoDispatch,
-      workers: store.listWorkerSessions(topic.id).map((worker) => ({
-        id: worker.id,
-        name: worker.name,
-        workerState: worker.workerState,
-        lastReceipt: worker.lastReceipt,
-      })),
-    }));
+    return topics.map((topic) => {
+      const workers = store
+        .listWorkerSessions(topic.id)
+        .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
+      const workflows = selectTopicWorkflowSummaries(store.workflows.listByTopic(topic.id, 30));
+      return {
+        id: topic.id,
+        title: topic.title,
+        capabilityPackIds: topic.capabilityPackIds,
+        autoDispatch: topic.autoDispatch,
+        activeCoworkerCount: workers.length,
+        maxActiveCoworkers: MAX_ACTIVE_COWORKERS,
+        workers: workers.map((worker) => ({
+          id: worker.id,
+          name: worker.name,
+          agentType: worker.agentType,
+          workerState: worker.workerState,
+          lastReceipt: worker.lastReceipt,
+        })),
+        workflows,
+      };
+    });
   }, "BEGIN");
 }
 
@@ -52,6 +88,8 @@ function isAutoDispatchEligibleWorker(
   options: DispatchWorkerPolicyOptions | undefined,
 ): boolean {
   return (
+    worker.sessionKind === "coworker" &&
+    worker.dismissedAt === null &&
     (worker.workerState === "idle" || worker.workerState === "done") &&
     !worker.activeSnapshotId &&
     worker.depth <= 1 &&
@@ -66,6 +104,7 @@ function selectTargetWorkerForDispatch(params: {
   topicId: string;
   requestedBy: "secretary" | "schedule";
   workerSessionId: string | undefined;
+  agentType: AgentType | undefined;
   topicWorkers: WorkerSession[];
   activeHumanWorkerIds: ReadonlySet<string>;
   activeRunThreadIds: ReadonlySet<string>;
@@ -81,6 +120,7 @@ function selectTargetWorkerForDispatch(params: {
     topicId,
     requestedBy,
     workerSessionId,
+    agentType,
     topicWorkers,
     activeHumanWorkerIds,
     activeRunThreadIds,
@@ -88,7 +128,9 @@ function selectTargetWorkerForDispatch(params: {
   } = params;
   if (workerSessionId) {
     const target = store.getWorkerSession(workerSessionId);
-    if (!target) return { ok: false, code: "worker_not_found" };
+    if (target?.sessionKind !== "coworker" || target.dismissedAt !== null) {
+      return { ok: false, code: "worker_not_found" };
+    }
     if (target.topicId !== topicId) return { ok: false, code: "cross_topic_denied" };
     if (activeHumanWorkerIds.has(target.id)) return { ok: false, code: "worker_human_busy" };
     if (target.workerState === "running" || activeRunThreadIds.has(target.id)) {
@@ -99,7 +141,11 @@ function selectTargetWorkerForDispatch(params: {
   if (requestedBy !== "secretary") return { ok: true, worker: null };
   const indexMap = new Map(topicWorkers.map((w, idx) => [w.id, idx]));
   const candidates = topicWorkers
-    .filter((w) => isAutoDispatchEligibleWorker(w, store, options))
+    .filter(
+      (w) =>
+        isAutoDispatchEligibleWorker(w, store, options) &&
+        (!agentType || w.agentType === agentType),
+    )
     .sort((a, b) => {
       const cmp = b.updatedAt.localeCompare(a.updatedAt);
       return cmp !== 0 ? cmp : (indexMap.get(b.id) ?? 0) - (indexMap.get(a.id) ?? 0);
@@ -114,6 +160,7 @@ function resolveActivatedWorker(params: {
   parentId: string;
   effectiveBrief: string | undefined;
   workerName: string | undefined;
+  agentType: AgentType | undefined;
   activeSnapshotId: string | null | undefined;
   depth: number | undefined;
   allowedPacks: readonly CapabilityPackId[] | null | undefined;
@@ -134,6 +181,8 @@ function resolveActivatedWorker(params: {
   }
   return store.createWorkerSession({
     topicId: topic.id,
+    sessionKind: "coworker",
+    ...(params.agentType ? { agentType: params.agentType } : {}),
     name: params.workerName ?? params.effectiveBrief ?? `${topic.title}-Task`,
     parentThreadId: parentId,
     workerState: "running",
@@ -145,22 +194,30 @@ function resolveActivatedWorker(params: {
 
 function activateDispatchedWorker(params: {
   store: DeskStore;
-  topic: { id: string; title: string; stages: string[] };
+  topic: { id: string; title: string };
   targetWorker: WorkerSession | null;
   parentId: string;
   effectivePrompt: string;
   effectiveBrief: string | undefined;
   workerName: string | undefined;
+  agentType: AgentType | undefined;
   lifecycleMode: TaskLifecycleMode | undefined;
   stage: string | undefined;
   originMessageId: string | undefined;
   originText: string | undefined;
+  senderKind: MessageSenderKind;
   activeSnapshotId?: string | null | undefined;
   depth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
 }): DispatchWorkerResult {
   const { store, topic, parentId, effectivePrompt } = params;
-  const wasExisting = Boolean(params.targetWorker);
+  if (!params.targetWorker && store.countActiveCoworkers(topic.id) >= MAX_ACTIVE_COWORKERS) {
+    return {
+      accepted: false,
+      code: "coworker_cap_exceeded",
+      reason: `当前主题在编驻场同事已达上限（${MAX_ACTIVE_COWORKERS}/${MAX_ACTIVE_COWORKERS}），请先复用现有同事或调用 dismiss_coworker 归档解雇不再使用的同事。`,
+    };
+  }
   const worker = resolveActivatedWorker({
     store,
     topic,
@@ -168,32 +225,63 @@ function activateDispatchedWorker(params: {
     parentId,
     effectiveBrief: params.effectiveBrief,
     workerName: params.workerName,
+    agentType: params.agentType,
     activeSnapshotId: params.activeSnapshotId,
     depth: params.depth,
     allowedPacks: params.allowedPacks,
   });
   if (!worker) return { accepted: false, code: "worker_not_found" };
-  const stageCheck = validateTaskStage(topic.stages, params.stage);
-  const initialStage =
-    stageCheck.ok && stageCheck.stage !== undefined ? stageCheck.stage : (topic.stages[0] ?? null);
   store.tasks.ensure({
     taskId: worker.id,
     ...(params.lifecycleMode ? { lifecycleMode: params.lifecycleMode } : {}),
-    stage: initialStage,
+    stage: params.stage ?? null,
     originSessionId: parentId,
     originMessageId: params.originMessageId ?? null,
     originText: params.originText ?? effectivePrompt,
   });
-  if (wasExisting && params.stage !== undefined && stageCheck.ok && stageCheck.stage) {
-    store.tasks.update(topic.stages, worker.id, { stage: stageCheck.stage });
-  }
-  store.appendUserMessage(worker.id, effectivePrompt);
+  store.appendUserMessage(worker.id, effectivePrompt, params.senderKind);
   return { accepted: true, workerSessionId: worker.id, workerState: "running" };
 }
 
 function clampOptionalBrief(raw: string | undefined): string | undefined {
   const trimmed = (raw ?? "").trim();
   return trimmed ? [...trimmed].slice(0, 30).join("") : undefined;
+}
+
+function createApprovalDispatchItem(
+  store: DeskStore,
+  params: {
+    topicId: string;
+    targetWorkerId: string | null;
+    parentId: string;
+    effectivePrompt: string;
+    effectiveBrief: string | undefined;
+    requestedBy: "secretary" | "schedule";
+    lifecycleMode?: TaskLifecycleMode | undefined;
+    stage?: string | undefined;
+    originMessageId?: string | undefined;
+    originText?: string | undefined;
+    extraPayload?: Partial<ApprovalDispatchPayload> | undefined;
+  },
+): DispatchWorkerResult {
+  const item = store.createAttentionItem({
+    type: "APPROVAL_DISPATCH",
+    topicId: params.topicId,
+    workerSessionId: params.targetWorkerId,
+    payload: {
+      requestedBy: params.requestedBy,
+      task: params.effectivePrompt,
+      prompt: params.effectivePrompt,
+      ...(params.effectiveBrief ? { brief: params.effectiveBrief } : {}),
+      ...(params.lifecycleMode ? { lifecycleMode: params.lifecycleMode } : {}),
+      ...(params.stage ? { stage: params.stage } : {}),
+      originSessionId: params.parentId,
+      ...(params.originMessageId ? { originMessageId: params.originMessageId } : {}),
+      ...(params.originText ? { originText: params.originText } : {}),
+      ...params.extraPayload,
+    },
+  });
+  return { accepted: false, code: "approval_required", attentionItemId: item.id };
 }
 
 export function dispatchWorker(
@@ -206,6 +294,7 @@ export function dispatchWorker(
     requiresApproval?: boolean;
     workerSessionId?: string;
     workerName?: string;
+    agentType?: AgentType;
     lifecycleMode?: TaskLifecycleMode;
     stage?: string;
     originSessionId?: string;
@@ -229,7 +318,9 @@ export function dispatchWorker(
 
     const secretary = store.ensureSecretarySession();
     const parentId = input.originSessionId ?? secretary.id;
-    const topicWorkers = store.listWorkerSessions(input.topicId);
+    const topicWorkers = store
+      .listWorkerSessions(input.topicId)
+      .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
     const activeHumanWorkerIds =
       options?.activeHumanTurnWorkerIds ?? store.listActiveHumanWorkerIds();
     const activeRunThreadIds = options?.activeRunThreadIds ?? store.listActiveRunThreadIds();
@@ -238,6 +329,7 @@ export function dispatchWorker(
       topicId: input.topicId,
       requestedBy: input.requestedBy,
       workerSessionId: input.workerSessionId,
+      agentType: input.agentType,
       topicWorkers,
       activeHumanWorkerIds,
       activeRunThreadIds,
@@ -245,6 +337,14 @@ export function dispatchWorker(
     });
     if (!targetSelection.ok) return { accepted: false, code: targetSelection.code };
     const targetWorker = targetSelection.worker;
+
+    if (!targetWorker && store.countActiveCoworkers(topic.id) >= MAX_ACTIVE_COWORKERS) {
+      return {
+        accepted: false,
+        code: "coworker_cap_exceeded",
+        reason: `当前主题在编驻场同事已达上限（${MAX_ACTIVE_COWORKERS}/${MAX_ACTIVE_COWORKERS}），请先复用现有同事或调用 dismiss_coworker 归档解雇不再使用的同事。`,
+      };
+    }
 
     const policyDecision = DispatchPolicy.evaluateApproval({
       topic,
@@ -264,24 +364,19 @@ export function dispatchWorker(
       return { accepted: false, code: "worker_human_busy" };
     }
     if (policyDecision === "require_approval") {
-      const item = store.createAttentionItem({
-        type: "APPROVAL_DISPATCH",
+      return createApprovalDispatchItem(store, {
         topicId: topic.id,
-        workerSessionId: targetWorker?.id ?? null,
-        payload: {
-          requestedBy: input.requestedBy,
-          task: effectivePrompt,
-          prompt: effectivePrompt,
-          ...(effectiveBrief ? { brief: effectiveBrief } : {}),
-          ...(input.lifecycleMode ? { lifecycleMode: input.lifecycleMode } : {}),
-          ...(input.stage ? { stage: input.stage } : {}),
-          originSessionId: parentId,
-          ...(input.originMessageId ? { originMessageId: input.originMessageId } : {}),
-          ...(input.originText ? { originText: input.originText } : {}),
-          ...input.extraPayload,
-        },
+        targetWorkerId: targetWorker?.id ?? null,
+        parentId,
+        effectivePrompt,
+        effectiveBrief,
+        requestedBy: input.requestedBy,
+        lifecycleMode: input.lifecycleMode,
+        stage: input.stage,
+        originMessageId: input.originMessageId,
+        originText: input.originText,
+        extraPayload: input.extraPayload,
       });
-      return { accepted: false, code: "approval_required", attentionItemId: item.id };
     }
 
     return activateDispatchedWorker({
@@ -292,10 +387,12 @@ export function dispatchWorker(
       effectivePrompt,
       effectiveBrief,
       workerName: input.workerName,
+      agentType: input.agentType,
       lifecycleMode: input.lifecycleMode,
       stage: input.stage,
       originMessageId: input.originMessageId,
       originText: input.originText,
+      senderKind: input.requestedBy === "schedule" ? "workflow" : "secretary",
       activeSnapshotId: input.activeSnapshotId,
       depth: input.depth,
       allowedPacks: input.allowedPacks,
@@ -375,6 +472,7 @@ export function getWorkerReceipt(
 export function stopWorkerOp(
   ctx: DeskRuntimeContext,
   workerId: string,
+  options?: { allowPreemptHuman?: boolean },
 ):
   | { status: 200; workerSession: WorkerSession }
   | { status: 404; code: "worker_not_found" }
@@ -383,7 +481,7 @@ export function stopWorkerOp(
     const target = ctx.store.getWorkerSession(workerId);
     if (!target)
       return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
-    if (ctx.store.isHumanRunning(workerId)) {
+    if (!options?.allowPreemptHuman && ctx.store.isHumanRunning(workerId)) {
       return { ok: false as const, status: 409 as const, code: "worker_human_busy" as const };
     }
     ctx.store.resetWorkerExecutionInTx(workerId, {
@@ -406,6 +504,49 @@ export function stopWorkerOp(
     workerSessionId: worker.id,
   });
   return { status: 200, workerSession: worker };
+}
+
+export function dismissCoworkerOp(
+  ctx: DeskRuntimeContext,
+  workerId: string,
+): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" } {
+  const childIdsToAbort: string[] = [];
+  const dismissed = ctx.store.transaction(() => {
+    const target = ctx.store.getWorkerSession(workerId);
+    if (target?.sessionKind !== "coworker") {
+      return null;
+    }
+    ctx.store.resetWorkerExecutionInTx(workerId, {
+      failRunningReason: "interrupted",
+      nextWorkerState: "paused",
+    });
+    for (const child of ctx.store.listSubagentSessionsByParent(workerId)) {
+      childIdsToAbort.push(child.id);
+      ctx.store.resetWorkerExecutionInTx(child.id, {
+        failRunningReason: "interrupted",
+        nextWorkerState: "paused",
+      });
+    }
+    const openItems = ctx.store
+      .listAttentionItems({ status: "open", topicId: target.topicId })
+      .filter((item) => item.workerSessionId === workerId);
+    for (const item of openItems) {
+      ctx.store.resolveAttentionItem(item.id, "dismissed");
+    }
+    return ctx.store.dismissCoworker(workerId);
+  });
+  if (!dismissed) return { status: 404, code: "worker_not_found" };
+  ctx.liveHandles.abort(workerId, new Error("coworker_dismissed"));
+  for (const cid of childIdsToAbort) {
+    ctx.liveHandles.abort(cid, new Error("parent_coworker_dismissed"));
+  }
+  ctx.emitUpdate("attention_updated", { topicId: dismissed.topicId });
+  ctx.emitUpdate("worker_updated", {
+    topicId: dismissed.topicId,
+    threadId: dismissed.id,
+    workerSessionId: dismissed.id,
+  });
+  return { status: 200, workerSession: dismissed };
 }
 
 export function isTurnLive(

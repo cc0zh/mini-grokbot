@@ -36,7 +36,6 @@ import {
   runListProjectFilesTool,
   runProjectScriptTool,
   runReadProjectFileTool,
-  runUpdateTaskProgressTool,
   runWriteProjectFileTool,
 } from "./project-tools.js";
 import {
@@ -49,14 +48,18 @@ import {
   runSessionActivityTool,
   runSessionReadTool,
   runSessionStatsTool,
+  runSpawnSubagentTool,
 } from "./receipt-tools.js";
 import {
+  runCancelWorkflowTool,
   runCreateTopicTool,
+  runDismissCoworkerTool,
   runDispatchWorkerTool,
   runDispatchWorkflowTool,
   runGetWorkerReceiptTool,
   runListTopicsTool,
   runManageScheduleTool,
+  runResumeWorkflowTool,
   runSteerWorkerTool,
   runStopWorkerTool,
   SECRETARY_TOOL_PARSERS,
@@ -64,20 +67,12 @@ import {
   type SecretaryToolContext,
 } from "./secretary-tools.js";
 
-import {
-  runSpawnSubagentTool,
-  SUBAGENT_TOOL_PARSERS,
-  SUBAGENT_TOOL_SCHEMAS,
-  type SubagentToolRuntimeContext,
-} from "./subagent-tools.js";
-
 export type { SecretaryToolContext };
 
 export interface ToolContext
   extends ProjectToolRuntimeContext,
     MemoryToolRuntimeContext,
-    ReceiptToolRuntimeContext,
-    SubagentToolRuntimeContext {
+    ReceiptToolRuntimeContext {
   toolHandlers?: ToolHandlerMap;
   webSearch?(query: string): Promise<unknown> | unknown;
   webFetch?(url: string): Promise<unknown> | unknown;
@@ -106,71 +101,92 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   dispatch_worker: Object.freeze({
     description:
-      "在指定 Topic 下派发或唤醒独立 Worker 执行任务。需同时提供 brief（<=30 字一句话人话意图，用于前端单行展示）、prompt（自包含完整执行指令，兼容旧 task）以及可选 requiresApproval（省略时遵循项目 autoDispatch 策略，仅高风险或明确要求确认时传 true）。",
+      "在指定 Topic 下派发或唤醒驻场同事（Coworker，每个主题在编上限 5 名）。需提供 brief（<=30 字一句话人话意图）、prompt（自包含完整执行指令）及可选 agentType（general/scout/worker/reviewer/tester）与 requiresApproval。",
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorker,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorker,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkerTool(context, args),
   }),
   dispatch_workflow: Object.freeze({
     description:
-      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图如 arena-compare / tdd-critic-loop / parallel-research / shadow-self-heal，或直接提交符合 schema 的临时 DAG blueprint），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
+      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图或自定义 YAML/DAG blueprint），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorkflow,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorkflow,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkflowTool(context, args),
   }),
+  cancel_workflow: Object.freeze({
+    description:
+      "一键级联终止指定运行中或挂起的工作流作业（workflowRunId），立即中止所有在跑工序节点并清理未晋升的临时沙箱。",
+    parameters: SECRETARY_TOOL_SCHEMAS.cancelWorkflow,
+    prepareArguments: SECRETARY_TOOL_PARSERS.cancelWorkflow,
+    execute: (context: AnyToolContext, args: unknown) => runCancelWorkflowTool(context, args),
+  }),
+  resume_workflow: Object.freeze({
+    description: "从失败态（failed）工作流的已通过节点快照处断点续跑未完成的失败工序。",
+    parameters: SECRETARY_TOOL_SCHEMAS.resumeWorkflow,
+    prepareArguments: SECRETARY_TOOL_PARSERS.resumeWorkflow,
+    execute: (context: AnyToolContext, args: unknown) => runResumeWorkflowTool(context, args),
+  }),
   steer_worker: Object.freeze({
     description:
-      "向正在运行中的 Topic Worker 注入中场补充要求或目标修订（steer），无需叫停重派即可让其立即采纳并调整后续执行。",
+      "向正在运行中的 Topic 驻场同事注入中场补充要求或目标修订（steer），无需叫停重派即可让其立即采纳并调整后续执行。",
     parameters: SECRETARY_TOOL_SCHEMAS.steerWorker,
     prepareArguments: SECRETARY_TOOL_PARSERS.steerWorker,
     execute: (context: AnyToolContext, args: unknown) => runSteerWorkerTool(context, args),
   }),
   stop_worker: Object.freeze({
-    description: "暂停指定的 Topic Worker 会话（若用户已接管则退避）。",
+    description: "叫停指定运行中或停滞（stalled）的 Topic 驻场同事会话。",
     parameters: SECRETARY_TOOL_SCHEMAS.stopWorker,
     prepareArguments: SECRETARY_TOOL_PARSERS.stopWorker,
     execute: (context: AnyToolContext, args: unknown) => runStopWorkerTool(context, args),
   }),
+  dismiss_coworker: Object.freeze({
+    description:
+      "解雇并归档指定的 Topic 驻场同事（如运行中先安全叫停），释放该主题的驻场在编名额（5 个上限）。",
+    parameters: SECRETARY_TOOL_SCHEMAS.dismissCoworker,
+    prepareArguments: SECRETARY_TOOL_PARSERS.dismissCoworker,
+    execute: (context: AnyToolContext, args: unknown) => runDismissCoworkerTool(context, args),
+  }),
   get_worker_receipt: Object.freeze({
-    description: "仅读取 Worker 结构化回执摘要，不接触原始工具输出。",
+    description: "仅读取驻场同事结构化回执摘要，不接触原始工具输出。",
     parameters: SECRETARY_TOOL_SCHEMAS.getWorkerReceipt,
     prepareArguments: SECRETARY_TOOL_PARSERS.getWorkerReceipt,
     execute: (context: AnyToolContext, args: unknown) => runGetWorkerReceiptTool(context, args),
   }),
   manage_schedule: Object.freeze({
-    description: "创建、暂停、恢复、删除或列出 Topic 轻量定时任务。",
+    description:
+      "创建、暂停、恢复、删除或列出 Topic 定时任务（支持到期唤醒秘书或按 workflowPresetId 直接无头拉起工作流）。",
     parameters: SECRETARY_TOOL_SCHEMAS.manageSchedule,
     prepareArguments: SECRETARY_TOOL_PARSERS.manageSchedule,
     execute: (context: AnyToolContext, args: unknown) => runManageScheduleTool(context, args),
   }),
   list_topics: Object.freeze({
-    description: "列出全部长期主题及各自 Worker 状态概览。",
+    description: "列出全部长期主题及各自驻场同事状态概览。",
     parameters: SECRETARY_TOOL_SCHEMAS.listTopics,
     execute: (context: AnyToolContext, args: unknown) => runListTopicsTool(context, args),
   }),
   memory_search: Object.freeze({
     description:
-      "按关键词检索记忆摘要索引（只返回 <=80 字一句话摘要与元信息，不吐出长正文；Worker 仅可查 global 与当前 Topic，秘书可跨 Topic 查）。",
+      "按关键词检索记忆摘要索引（只返回 <=80 字一句话摘要与元信息，不吐出长正文；同事仅可查 global 与当前 Topic，秘书可跨 Topic 查）。",
     parameters: MEMORY_TOOL_SCHEMAS.memorySearch,
     prepareArguments: (args: unknown) => memorySearchArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runMemorySearchTool(context, args),
   }),
   memory_read: Object.freeze({
     description:
-      "按记忆 ID 读取完整正文与来源锚点（仅限已挂载 topic_memory 能力包的 Worker 在 global 与当前 Topic 内使用；秘书禁止调用）。",
+      "按记忆 ID 读取完整正文与来源锚点（仅限已挂载 topic_memory 能力包的同事在 global 与当前 Topic 内使用；秘书禁止调用）。",
     parameters: MEMORY_TOOL_SCHEMAS.memoryRead,
     prepareArguments: (args: unknown) => memoryReadArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runMemoryReadTool(context, args),
   }),
   memory_upsert: Object.freeze({
     description:
-      "新增或推翻可跨任务复用的经验条目（固定写入 kind='experience'、source='agent_inferred'；Worker 强制锁死仅可写当前 Topic；严禁修改、覆盖或 supersedes 主人硬规矩）。",
+      "新增或推翻可跨任务复用的经验条目（固定写入 kind='experience'、source='agent_inferred'；同事强制锁死仅可写当前 Topic；严禁修改、覆盖或 supersedes 主人硬规矩）。",
     parameters: MEMORY_TOOL_SCHEMAS.memoryUpsert,
     prepareArguments: (args: unknown) => memoryUpsertArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runMemoryUpsertTool(context, args),
   }),
   web_search: Object.freeze({
-    description: "主题工作区联网搜索（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
+    description: "主题工作区联网搜索（仅限已挂载 web_search_fetch 能力包的执行会话使用）。",
     parameters: z.toJSONSchema(webSearchToolArgs, { io: "input" }),
     prepareArguments: (args: unknown) => webSearchToolArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
@@ -190,7 +206,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     },
   }),
   web_fetch: Object.freeze({
-    description: "主题工作区网页正文抓取（仅限已挂载 web_search_fetch 能力包的 Worker 使用）。",
+    description: "主题工作区网页正文抓取（仅限已挂载 web_search_fetch 能力包的执行会话使用）。",
     parameters: z.toJSONSchema(webFetchToolArgs, { io: "input" }),
     prepareArguments: (args: unknown) => webFetchToolArgs.parse(args),
     async execute(context: AnyToolContext, args: unknown) {
@@ -223,7 +239,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     execute: (context: AnyToolContext, args: unknown) => runReadProjectFileTool(context, args),
   }),
   write_project_file: Object.freeze({
-    description: "写入或更新当前项目文件夹内的文件（如 Markdown、CSV、脚本、一次性 HTML 图表）。",
+    description: "写入或更新当前项目文件夹内的文件（受角色与 writeScope 物理门禁约束）。",
     parameters: PROJECT_TOOL_SCHEMAS.writeProjectFile,
     prepareArguments: PROJECT_TOOL_PARSERS.writeProjectFile,
     execute: (context: AnyToolContext, args: unknown) => runWriteProjectFileTool(context, args),
@@ -250,17 +266,11 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     execute: (context: AnyToolContext, args: unknown) => runFindProjectFilesTool(context, args),
   }),
   run_project_script: Object.freeze({
-    description: "在当前项目文件夹内运行数据处理脚本（禁止访问 .desk 或越出项目目录）。",
+    description:
+      "在当前项目文件夹内运行脚本命令（禁止访问 .desk 或越出项目目录，只读角色禁止执行）。",
     parameters: PROJECT_TOOL_SCHEMAS.runProjectScript,
     prepareArguments: PROJECT_TOOL_PARSERS.runProjectScript,
     execute: (context: AnyToolContext, args: unknown) => runProjectScriptTool(context, args),
-  }),
-  update_task_progress: Object.freeze({
-    description:
-      "更新当前任务所在阶段（stage 必须严格匹配项目已配置的 stages 之一，严禁写入状态说明或长句）、内部 todo 进度及生命周期模式。",
-    parameters: PROJECT_TOOL_SCHEMAS.updateTaskProgress,
-    prepareArguments: PROJECT_TOOL_PARSERS.updateTaskProgress,
-    execute: (context: AnyToolContext, args: unknown) => runUpdateTaskProgressTool(context, args),
   }),
   inspect_receipt: Object.freeze({
     description:
@@ -278,9 +288,9 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   spawn_subagent: Object.freeze({
     description:
-      "由执行助手（depth=1）派生受控子代理协助并行调研或局部隔离修改：mode='scout'（默认，零拷贝共享只读视图，物理禁止写操作）或 mode='subworker'（隔离 CoW 子沙箱，支持可选无 Shell 校验命令 verifyCommand，通过后按读写集无冲突合入父快照）。子代理权限严格为父级子集且不可再派生或发起 ask。",
-    parameters: SUBAGENT_TOOL_SCHEMAS.spawnSubagent,
-    prepareArguments: SUBAGENT_TOOL_PARSERS.spawnSubagent,
+      "由驻场同事（depth=1，非工作流节点）按需派生一次性受控短工 Subagent：支持 agentType='scout'|'reviewer'（只读共享视图）、'tester'（限定测试目录写白名单）或 'worker'（隔离 CoW 沙箱，支持可选无 Shell 校验命令 verifyCommand，通过后按读写集无冲突合入父空间）。短工不占驻场名额，单轮结束返回压缩回执后自动关闭。",
+    parameters: RECEIPT_TOOL_SCHEMAS.spawnSubagent,
+    prepareArguments: RECEIPT_TOOL_PARSERS.spawnSubagent,
     execute: (context: AnyToolContext, args: unknown) => runSpawnSubagentTool(context, args),
   }),
   session_stats: Object.freeze({
@@ -306,7 +316,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   reply_worker_ask: Object.freeze({
     description:
-      "针对 Worker 通过 ask 发起的提问：选择 action='answer' 直接回复并解封 Worker 继续执行，或选择 action='escalate_to_human' 升级为人类待办审批。",
+      "针对同事通过 ask 发起的提问：选择 action='answer' 直接回复并解封继续执行，或选择 action='escalate_to_human' 升级为人类待办审批。",
     parameters: RECEIPT_TOOL_SCHEMAS.replyWorkerAsk,
     prepareArguments: RECEIPT_TOOL_PARSERS.replyWorkerAsk,
     execute: (context: AnyToolContext, args: unknown) => runReplyWorkerAskTool(context, args),
@@ -356,8 +366,8 @@ export function bindToolsForRole(
     if (role === "secretary" && !SECRETARY_TOOL_SET.has(id)) {
       throw new Error(`Secretary cannot bind forbidden tool: ${id}`);
     }
-    if (role === "worker" && SECRETARY_CONTROL_TOOL_SET.has(id)) {
-      throw new Error(`Worker cannot bind secretary control tool: ${id}`);
+    if (role !== "secretary" && SECRETARY_CONTROL_TOOL_SET.has(id)) {
+      throw new Error(`Data-plane role (${role}) cannot bind secretary control tool: ${id}`);
     }
   }
   return ids.map((id) => instantiateTool(id, context));
@@ -392,5 +402,5 @@ export function getToolSchemaMeta(id: ToolId): {
 }
 
 export function bindTools(ids: readonly WorkerToolId[], context: ToolContext): AgentTool[] {
-  return bindToolsForRole("worker", ids, context);
+  return bindToolsForRole("coworker", ids, context);
 }

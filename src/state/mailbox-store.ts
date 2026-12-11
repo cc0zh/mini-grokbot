@@ -446,7 +446,7 @@ export function resetAllAutoRetryCounts(db: DatabaseSync): void {
 export function listWorkerThreadIdsByTopic(db: DatabaseSync, topicId: string): string[] {
   return stmt(
     db,
-    "SELECT id FROM threads WHERE session_kind = 'worker' AND topic_id = ? ORDER BY rowid ASC",
+    "SELECT id FROM threads WHERE session_kind IN ('coworker', 'subagent') AND topic_id = ? ORDER BY rowid ASC",
   )
     .all(topicId)
     .map((r) => String(r.id));

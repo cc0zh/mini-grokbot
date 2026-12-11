@@ -367,6 +367,40 @@ function validateChildCapabilities(input: {
   return { ok: true, allowedPacks: allowed };
 }
 
+function normalizeScopeCandidatePath(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.includes("\0")) return null;
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  if (!trimmed || trimmed.startsWith("/") || /^[a-zA-Z]:/.test(trimmed)) return null;
+  const parts = trimmed.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (parts.length === 0 || parts.includes("..")) return null;
+  return parts.join("/");
+}
+
+const GLOB_TOKEN_RE = /\*\*\/|\/\*\*|\*\*|\*|\?|[.+^${}()|[\]\\]/g;
+
+function compileGlobPattern(rawPattern: string): RegExp | null {
+  const cleaned = rawPattern
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.+\//, "");
+  if (!cleaned) return null;
+  const body = cleaned.replace(GLOB_TOKEN_RE, (tok) => {
+    if (tok === "**/") return "(?:.+/)?";
+    if (tok === "/**") return "/.+";
+    if (tok === "**") return ".*";
+    if (tok === "*") return "[^/]*";
+    if (tok === "?") return "[^/]";
+    return `\\${tok}`;
+  });
+  return new RegExp(`^${body}$`);
+}
+
+function matchesWriteScope(rawPath: unknown, patterns: readonly string[]): boolean {
+  const candidate = normalizeScopeCandidatePath(rawPath);
+  if (!candidate || patterns.length === 0) return false;
+  return patterns.some((pat) => compileGlobPattern(pat)?.test(candidate) === true);
+}
+
 export const SnapshotMergePolicy = Object.freeze({
   computeTreeSha256,
   diffManifests,
@@ -374,4 +408,5 @@ export const SnapshotMergePolicy = Object.freeze({
   evaluateDisjointMerge,
   computeCascadingDropIds,
   validateChildCapabilities,
+  matchesWriteScope,
 });

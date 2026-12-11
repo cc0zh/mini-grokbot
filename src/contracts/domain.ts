@@ -1,8 +1,12 @@
 import { z } from "zod";
 import {
+  AGENT_TYPE_IDS,
+  type AgentType,
+  agentTypeSchema,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
   capabilityPackIdSchema,
+  MAX_ACTIVE_COWORKERS,
   SECRETARY_CONTROL_TOOL_IDS,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
@@ -11,6 +15,7 @@ import {
   type SecretaryToolId,
   secretaryControlToolIdSchema,
   secretaryToolIdSchema,
+  TESTER_DEFAULT_WRITE_SCOPE,
   type ToolId,
   WORKER_TOOL_IDS,
   type WorkerToolId,
@@ -96,7 +101,10 @@ export function estimateTextTokens(text: string): number {
   return Math.min(Math.ceil(latin / 3.3 + other * 1.25), utf8ByteLength(text));
 }
 
-/** Single canonical message-list token estimator shared across prompt trimming, telemetry, and compaction. */
+/**
+ * Single canonical message-list token estimator shared across prompt trimming, telemetry, and compaction.
+ * Never counts `thinkingText` (thinking traces are strictly excluded from subsequent LLM prompt history).
+ */
 export function estimateMessageListTokens(messages: readonly { readonly text: string }[]): number {
   let total = 0;
   for (const msg of messages) {
@@ -105,7 +113,16 @@ export function estimateMessageListTokens(messages: readonly { readonly text: st
   return total;
 }
 
-export const sessionKindSchema = z.enum(["secretary", "standalone", "worker"]);
+export const sessionKindSchema = z.enum(["secretary", "coworker", "subagent"]);
+export const messageSenderKindSchema = z.enum([
+  "user",
+  "secretary",
+  "coworker",
+  "workflow",
+  "subagent",
+]);
+export type MessageSenderKind = z.infer<typeof messageSenderKindSchema>;
+
 export const sessionLoopTerminalStatusSchema = z.enum([
   "completed",
   "truncated",
@@ -157,14 +174,18 @@ export const scheduleKindSchema = z.enum(["once", "recurring"]);
 export const scheduleStatusSchema = z.enum(["active", "paused", "completed"]);
 
 export {
+  AGENT_TYPE_IDS,
+  agentTypeSchema,
   CAPABILITY_PACK_IDS,
   capabilityPackIdSchema,
+  MAX_ACTIVE_COWORKERS,
   SECRETARY_CONTROL_TOOL_IDS,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   SECRETARY_TOOL_SET,
   secretaryControlToolIdSchema,
   secretaryToolIdSchema,
+  TESTER_DEFAULT_WRITE_SCOPE,
   WORKER_TOOL_IDS,
   workerToolIdSchema,
 };
@@ -205,11 +226,17 @@ export const workerReceiptSchema = z.strictObject({
 });
 
 const messageFields = { id, text: nonblankText, createdAt: timestamp };
-export const userMessageSchema = z.strictObject({ ...messageFields, author: z.literal("user") });
+export const userMessageSchema = z.strictObject({
+  ...messageFields,
+  author: z.literal("user"),
+  senderKind: messageSenderKindSchema.default("user"),
+});
 export const assistantMessageSchema = z.strictObject({
   ...messageFields,
   author: z.literal("assistant"),
   runId: id,
+  senderKind: messageSenderKindSchema.default("coworker"),
+  thinkingText: z.string().nullable().default(null),
 });
 export const messageSchema = z.discriminatedUnion("author", [
   userMessageSchema,
@@ -271,21 +298,21 @@ export const topicSchema = z.strictObject({
     .refine((text) => !text.includes("\0"))
     .nullable()
     .default(null),
-  stages: z
-    .array(nonblankText.refine((text) => !text.includes("\0")))
-    .max(16)
-    .default([]),
   archivedAt: timestamp.nullable().default(null),
   createdAt: timestamp,
   updatedAt: timestamp,
 });
 
-export const workerSessionSchema = z.strictObject({
+const topicExecutorFields = {
   id,
   name: nonblankText.refine((text) => !text.includes("\0")),
-  sessionKind: z.literal("worker"),
+  agentType: agentTypeSchema.default("general"),
   topicId: id,
   parentThreadId: id.nullable(),
+  workflowRunId: id.nullable().default(null),
+  workflowNodeId: id.nullable().default(null),
+  dismissedAt: z.int().nonnegative().nullable().default(null),
+  handoffSummary: z.string().nullable().default(null),
   workerState: workerStateSchema,
   lastReceipt: workerReceiptSchema.nullable(),
   taskMeta: taskMetaSchema.nullable().default(null),
@@ -294,25 +321,28 @@ export const workerSessionSchema = z.strictObject({
   allowedPacks: z.array(capabilityPackIdSchema).nullable().default(null),
   createdAt: timestamp,
   updatedAt: timestamp,
+};
+
+export const coworkerSessionSchema = z.strictObject({
+  ...topicExecutorFields,
+  sessionKind: z.literal("coworker"),
 });
 
-export const standaloneSessionSchema = z.strictObject({
-  id,
-  name: nonblankText.refine((text) => !text.includes("\0")),
-  sessionKind: z.literal("standalone"),
-  topicId: id.nullable(),
-  parentThreadId: id.nullable(),
-  workerState: z.null(),
-  handoffSummary: z.string().nullable().default(null),
-  archivedAt: timestamp.nullable().default(null),
-  createdAt: timestamp,
-  updatedAt: timestamp,
+export const subagentSessionSchema = z.strictObject({
+  ...topicExecutorFields,
+  sessionKind: z.literal("subagent"),
+});
+
+export const workerSessionSchema = z.strictObject({
+  ...topicExecutorFields,
+  sessionKind: z.enum(["coworker", "subagent"]),
 });
 
 export const secretarySessionSchema = z.strictObject({
   id,
   name: nonblankText.refine((text) => !text.includes("\0")),
   sessionKind: z.literal("secretary"),
+  agentType: z.literal("general").default("general"),
   topicId: z.null(),
   parentThreadId: z.null(),
   workerState: z.null(),
@@ -338,6 +368,7 @@ export const approvalDispatchPayloadSchema = z.strictObject({
   brief: z.string().optional(),
   prompt: z.string().optional(),
   stage: z.string().optional(),
+  agentType: agentTypeSchema.optional(),
   scheduleId: z.string().optional(),
   kind: scheduleKindSchema.optional(),
   digestHash: z.string().optional(),
@@ -414,6 +445,8 @@ export const stalledOrErrorPayloadSchema = z.strictObject({
   prompt: z.string().optional(),
   task: z.string().optional(),
   pendingCompletion: z.boolean().optional(),
+  workflowRunId: z.string().optional(),
+  workflowTitle: z.string().optional(),
 });
 
 export const attentionItemSchema = z.discriminatedUnion("type", [
@@ -447,6 +480,8 @@ export const scheduleSchema = z.strictObject({
   cronExpr: z.string().nullable(),
   runAt: timestamp.nullable(),
   taskPrompt: nonblankText.refine((text) => !text.includes("\0")),
+  workflowPresetId: z.string().min(1).nullable().default(null),
+  workflowArgs: z.record(z.string(), z.unknown()).nullable().default(null),
   status: scheduleStatusSchema,
   lastDigestHash: z.string().nullable(),
   lastRunAt: timestamp.nullable(),
@@ -469,12 +504,20 @@ export type AttentionItemType = z.infer<typeof attentionItemTypeSchema>;
 export type AttentionItemStatus = z.infer<typeof attentionItemStatusSchema>;
 export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
 export type ScheduleStatus = z.infer<typeof scheduleStatusSchema>;
-export type { CapabilityPackId, SecretaryControlToolId, SecretaryToolId, ToolId, WorkerToolId };
+export type {
+  AgentType,
+  CapabilityPackId,
+  SecretaryControlToolId,
+  SecretaryToolId,
+  ToolId,
+  WorkerToolId,
+};
 export type WorkerReceiptStatus = z.infer<typeof workerReceiptStatusSchema>;
 export type WorkerReceipt = z.infer<typeof workerReceiptSchema>;
 export type Topic = z.infer<typeof topicSchema>;
+export type CoworkerSession = z.infer<typeof coworkerSessionSchema>;
+export type SubagentSession = z.infer<typeof subagentSessionSchema>;
 export type WorkerSession = z.infer<typeof workerSessionSchema>;
-export type StandaloneSession = z.infer<typeof standaloneSessionSchema>;
 export type SecretarySession = z.infer<typeof secretarySessionSchema>;
 export type ApprovalDispatchPayload = z.infer<typeof approvalDispatchPayloadSchema>;
 export type NeedDecisionPayload = z.infer<typeof needDecisionPayloadSchema>;

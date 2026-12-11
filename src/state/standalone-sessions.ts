@@ -1,80 +1,76 @@
-import { randomUUID } from "node:crypto";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import type { Message } from "../contracts/index.js";
 import {
-  type Message,
-  messageSchema,
-  type StandaloneSession,
-  standaloneSessionSchema,
-} from "../contracts/index.js";
+  messageFromRow,
+  parseRawThreadMeta,
+  type Row,
+  type StoredThreadMetaJson,
+} from "./row-mappers.js";
 import { threadMutations } from "./session-store.js";
 import { decodeText, stmt } from "./sql-primitives.js";
 
-type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
 
-export function standaloneFromRow(row: Row): StandaloneSession {
-  const decodedSummary =
-    row.handoff_summary !== null && row.handoff_summary !== undefined
-      ? String(decodeText(row.handoff_summary))
-      : "";
-  return standaloneSessionSchema.parse({
-    id: row.id,
-    name: row.name,
-    sessionKind: "standalone",
-    topicId: row.topic_id ?? null,
-    parentThreadId: row.parent_thread_id ?? null,
-    workerState: null,
-    handoffSummary: decodedSummary.length > 0 ? decodedSummary : null,
-    archivedAt: row.archived_at ?? null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  });
+export interface ThreadExecutionConfig {
+  readonly verifyCommand: string | null;
+  readonly writeScope: readonly string[] | null;
+  readonly subagentMode: "scout" | "subworker" | null;
 }
 
-export function createStandaloneSessionRow(
-  db: DatabaseSync,
-  input: {
-    id?: string;
-    name?: string;
-    topicId?: string | null;
-    parentThreadId?: string | null;
-    handoffSummary?: string | null;
-  },
-): StandaloneSession {
-  const ts = nowIso();
-  const session = standaloneSessionSchema.parse({
-    id: input.id ?? randomUUID(),
-    name: input.name?.trim() || "独立会话",
-    sessionKind: "standalone",
-    topicId: input.topicId ?? null,
-    parentThreadId: input.parentThreadId ?? null,
-    workerState: null,
-    handoffSummary: input.handoffSummary ?? null,
-    archivedAt: null,
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  threadMutations.insertStandaloneSession(db, session);
-  return session;
-}
-
-export function getStandaloneSessionRow(
+export function getThreadExecutionConfig(
   db: DatabaseSync,
   threadId: string,
-): StandaloneSession | null {
-  const row = db
-    .prepare("SELECT * FROM threads WHERE id = ? AND session_kind = 'standalone'")
-    .get(threadId);
-  return row ? standaloneFromRow(row) : null;
+): ThreadExecutionConfig {
+  const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
+    | Row
+    | undefined;
+  if (!row) {
+    return { verifyCommand: null, writeScope: null, subagentMode: null };
+  }
+  const parsed = parseRawThreadMeta(row);
+  const verifyCommand =
+    typeof parsed.verifyCommand === "string" && parsed.verifyCommand.trim().length > 0
+      ? parsed.verifyCommand.trim()
+      : null;
+  const writeScope = Array.isArray(parsed.writeScope)
+    ? parsed.writeScope.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    : null;
+  const subagentMode =
+    parsed.subagentMode === "scout" || parsed.subagentMode === "subworker"
+      ? parsed.subagentMode
+      : null;
+  return {
+    verifyCommand,
+    writeScope: writeScope && writeScope.length > 0 ? writeScope : null,
+    subagentMode,
+  };
 }
 
-export function listStandaloneSessionRows(db: DatabaseSync): StandaloneSession[] {
-  return db
-    .prepare(
-      "SELECT * FROM threads WHERE session_kind = 'standalone' AND archived_at IS NULL ORDER BY updated_at DESC, rowid DESC",
-    )
-    .all()
-    .map(standaloneFromRow);
+export function setThreadExecutionConfig(
+  db: DatabaseSync,
+  threadId: string,
+  patch: {
+    verifyCommand?: string | null;
+    writeScope?: readonly string[] | null;
+    subagentMode?: "scout" | "subworker" | null;
+  },
+): void {
+  const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
+    | Row
+    | undefined;
+  if (!row) return;
+  const current: StoredThreadMetaJson = parseRawThreadMeta(row);
+  if (patch.verifyCommand !== undefined) {
+    current.verifyCommand = patch.verifyCommand?.trim() || null;
+  }
+  if (patch.writeScope !== undefined) {
+    current.writeScope = patch.writeScope ? [...patch.writeScope] : [];
+  }
+  if (patch.subagentMode !== undefined) {
+    if (patch.subagentMode) current.subagentMode = patch.subagentMode;
+    else delete current.subagentMode;
+  }
+  threadMutations.updateMetaJsonOnly(db, threadId, JSON.stringify(current), nowIso());
 }
 
 export function setThreadHandoffBoundary(
@@ -90,10 +86,6 @@ export function clearThreadHandoffBoundary(db: DatabaseSync, threadId: string): 
   setThreadHandoffBoundary(db, threadId, "", null);
 }
 
-export function archiveStandaloneSessionRow(db: DatabaseSync, threadId: string): void {
-  threadMutations.archiveStandaloneSession(db, threadId, nowIso());
-}
-
 export function getThreadHandoffContext(
   db: DatabaseSync,
   threadId: string,
@@ -102,11 +94,12 @@ export function getThreadHandoffContext(
     .prepare("SELECT handoff_summary, handoff_boundary_msg_id FROM threads WHERE id = ?")
     .get(threadId);
   if (!row) return { handoffSummary: null, boundaryMsgId: null };
+  const raw =
+    row.handoff_summary !== null && row.handoff_summary !== undefined
+      ? String(decodeText(row.handoff_summary))
+      : "";
   return {
-    handoffSummary:
-      row.handoff_summary !== null && row.handoff_summary !== undefined
-        ? String(decodeText(row.handoff_summary))
-        : null,
+    handoffSummary: raw.length > 0 ? raw : null,
     boundaryMsgId: row.handoff_boundary_msg_id ? String(row.handoff_boundary_msg_id) : null,
   };
 }
@@ -116,19 +109,12 @@ export function resolveLiveTargetSessionId(
   targetSessionId: string | null | undefined,
 ): string {
   if (!targetSessionId || targetSessionId === "secretary") return "secretary";
-  let cursor: string | null = targetSessionId;
-  for (let hop = 0; hop < 8 && cursor; hop += 1) {
-    const row = db
-      .prepare("SELECT id, session_kind, archived_at FROM threads WHERE id = ?")
-      .get(cursor);
-    if (row?.session_kind !== "standalone") return "secretary";
-    if (!row.archived_at) return String(row.id);
-    const child: Row | undefined = db
-      .prepare(
-        "SELECT id FROM threads WHERE session_kind = 'standalone' AND parent_thread_id = ? ORDER BY rowid DESC LIMIT 1",
-      )
-      .get(cursor);
-    cursor = child ? String(child.id) : null;
+  const row = db
+    .prepare("SELECT id, session_kind, dismissed_at FROM threads WHERE id = ?")
+    .get(targetSessionId);
+  if (!row) return "secretary";
+  if (row.session_kind === "coworker" && row.dismissed_at === null) {
+    return String(row.id);
   }
   return "secretary";
 }
@@ -146,17 +132,8 @@ export function listMessagesSinceHandoffBoundary(db: DatabaseSync, threadId: str
   }
   return stmt(
     db,
-    "SELECT id, role, text, created_at, run_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position",
+    "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM messages WHERE thread_id = ? AND position > ? ORDER BY position",
   )
     .all(threadId, minPos)
-    .map((row) =>
-      messageSchema.parse({
-        id: row.id,
-        text: decodeText(row.text),
-        createdAt: row.created_at,
-        ...(row.role === "assistant"
-          ? { author: "assistant" as const, runId: row.run_id }
-          : { author: "user" as const }),
-      }),
-    );
+    .map(messageFromRow);
 }

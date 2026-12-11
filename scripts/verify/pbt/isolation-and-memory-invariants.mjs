@@ -59,26 +59,65 @@ function verifyBoundStandaloneAndRoleIsolation() {
       dataTool: forbiddenForSecretary[idx % forbiddenForSecretary.length],
     }),
     (s) => {
-      const listRes = RoleToolPolicy.evaluate({
-        sessionKind: "standalone",
-        toolName: "list_topics",
-        args: {},
+      // Scout & Reviewer are strictly read-only at ToolGate (forbid file write, exec, spawn_subagent)
+      for (const roAgent of ["scout", "reviewer"]) {
+        const roWrite = RoleToolPolicy.evaluate({
+          sessionKind: "subagent",
+          agentType: roAgent,
+          toolName: "write_project_file",
+          args: { path: "src/index.ts", content: "x" },
+          actorTopicId: s.actorTopicId,
+        });
+        assert.equal(roWrite.allowed, false, `${roAgent} must deny write_project_file`);
+        assert.equal(roWrite.code, "agent_type_tool_forbidden");
+
+        const roSpawn = RoleToolPolicy.evaluate({
+          sessionKind: "coworker",
+          agentType: roAgent,
+          toolName: "spawn_subagent",
+          args: { brief: "b", prompt: "p" },
+          actorTopicId: s.actorTopicId,
+        });
+        assert.equal(roSpawn.allowed, false, `${roAgent} must deny spawn_subagent`);
+        assert.equal(roSpawn.code, "agent_type_tool_forbidden");
+      }
+
+      // Tester enforces writeScope allowlist (**/*.test.*, **/*.spec.*, test/**, tests/**)
+      const testerAllowed = RoleToolPolicy.evaluate({
+        sessionKind: "subagent",
+        agentType: "tester",
+        toolName: "write_project_file",
+        args: { path: "tests/unit/feature.test.ts", content: "ok" },
         actorTopicId: s.actorTopicId,
       });
-      assert.equal(listRes.allowed, true, "bound standalone allows read-only list_topics");
+      assert.equal(testerAllowed.allowed, true, "tester allows test file write");
 
-      const ctrlRes = RoleToolPolicy.evaluate({
-        sessionKind: "standalone",
-        toolName: s.ctrlTool,
-        args: { topicId: s.actorTopicId },
+      const testerBlocked = RoleToolPolicy.evaluate({
+        sessionKind: "subagent",
+        agentType: "tester",
+        toolName: "edit_project_file",
+        args: { path: "src/service.ts", oldText: "a", newText: "b" },
         actorTopicId: s.actorTopicId,
       });
-      assert.equal(ctrlRes.allowed, false, `bound standalone must block ${s.ctrlTool}`);
-      assert.equal(ctrlRes.code, "cross_topic_denied");
-      assert(ctrlRes.detail?.includes("switch to secretary"));
+      assert.equal(testerBlocked.allowed, false, "tester blocks business source edit");
+      assert.equal(testerBlocked.code, "write_scope_forbidden");
 
+      // Workflow node session (workflowRunId != null) hard-blocks spawn_subagent
+      const wfSpawnBlocked = RoleToolPolicy.evaluate({
+        sessionKind: "subagent",
+        agentType: "worker",
+        workflowRunId: `wf-${s.actorTopicId}`,
+        toolName: "spawn_subagent",
+        args: { brief: "b", prompt: "p" },
+        actorTopicId: s.actorTopicId,
+      });
+      assert.equal(wfSpawnBlocked.allowed, false);
+      assert.equal(wfSpawnBlocked.code, "workflow_nested_spawn_forbidden");
+
+      // Coworker topic-scoped memory isolation
       const globalWrite = RoleToolPolicy.evaluate({
-        sessionKind: "standalone",
+        sessionKind: "coworker",
+        agentType: "worker",
         toolName: "memory_upsert",
         args: { scope: "global", summary: "x" },
         actorTopicId: s.actorTopicId,
@@ -87,7 +126,8 @@ function verifyBoundStandaloneAndRoleIsolation() {
       assert.equal(globalWrite.code, "scope_forbidden");
 
       const crossWrite = RoleToolPolicy.evaluate({
-        sessionKind: "standalone",
+        sessionKind: "coworker",
+        agentType: "worker",
         toolName: "memory_upsert",
         args: { scope: "topic", topicId: s.otherTopicId, summary: "x" },
         actorTopicId: s.actorTopicId,
@@ -96,7 +136,8 @@ function verifyBoundStandaloneAndRoleIsolation() {
       assert.equal(crossWrite.code, "scope_forbidden");
 
       const ownWrite = RoleToolPolicy.evaluate({
-        sessionKind: "standalone",
+        sessionKind: "coworker",
+        agentType: "worker",
         toolName: "memory_upsert",
         args: { scope: "topic", topicId: s.actorTopicId, summary: "ok" },
         actorTopicId: s.actorTopicId,
@@ -104,7 +145,7 @@ function verifyBoundStandaloneAndRoleIsolation() {
       assert.equal(ownWrite.allowed, true);
 
       const workerCtrl = RoleToolPolicy.evaluate({
-        sessionKind: "worker",
+        sessionKind: "coworker",
         toolName: s.ctrlTool,
         args: { topicId: s.actorTopicId },
         actorTopicId: s.actorTopicId,
@@ -122,7 +163,8 @@ function verifyBoundStandaloneAndRoleIsolation() {
       assert.equal(secDataAttempt.allowed, false);
       assert.equal(secDataAttempt.code, "secretary_tool_forbidden");
       assert.throws(() => bindToolsForRole("secretary", [s.dataTool], {}));
-      assert.throws(() => bindToolsForRole("worker", [s.ctrlTool], {}));
+      assert.throws(() => bindToolsForRole("coworker", [s.ctrlTool], {}));
+      assert.throws(() => bindToolsForRole("subagent", [s.ctrlTool], {}));
     },
   );
 
@@ -175,9 +217,10 @@ function verifyBoundStandaloneAndRoleIsolation() {
       assert.equal(secDecision.allowed, entry.controlPlaneGroup !== undefined);
 
       const wrkDecision = RoleToolPolicy.evaluate({
-        sessionKind: "worker",
+        sessionKind: "coworker",
+        agentType: "general",
         toolName: s.toolId,
-        args: { topicId: s.topicId },
+        args: { topicId: s.topicId, path: "tests/sample.test.ts" },
         actorTopicId: s.topicId,
         capabilityRegistry: partialReg,
         trustLevel: "human",
@@ -213,7 +256,7 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
       upsertAgentMemoryItem(db, {
         scope: "topic",
         topicId: topicB.id,
-        actorRole: "worker",
+        actorRole: "coworker",
         actorTopicId: topicB.id,
         summary: `SharedKeyword beta noise ${i}`,
         detail: `SharedKeyword detail beta ${i}`,
@@ -242,7 +285,7 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
         const upserted = upsertAgentMemoryItem(db, {
           scope: "topic",
           topicId: topicA.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topicA.id,
           summary: `SharedKeyword ${s.tag}`,
           detail: `detail ${s.tag}`,
@@ -263,7 +306,7 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
         const overwriteRule = upsertAgentMemoryItem(db, {
           scope: "topic",
           topicId: topicA.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topicA.id,
           summary: "attempt overwrite",
           detail: "denied",
@@ -272,7 +315,7 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
         assert.deepEqual(overwriteRule, { ok: false, code: "owner_rule_immutable" });
 
         const hits = searchMemoryItems(db, {
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topicA.id,
           query: `SharedKeyword ${s.tag}`,
         });
@@ -281,7 +324,7 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
         assert.equal("detail" in hits.items[0], false, "memory_search returns summary-only index");
 
         const crossSearch = searchMemoryItems(db, {
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topicA.id,
           topicId: topicB.id,
           query: "SharedKeyword",

@@ -155,7 +155,6 @@ export default async function verifyCoworkerSubagentAndRewind() {
                 topicId: captured.topicId,
                 brief: "基线检查点任务",
                 prompt: "TAG_BASELINE_WORKER_RUN",
-                stage: "实现",
                 requiresApproval: false,
               },
             },
@@ -505,7 +504,6 @@ export default async function verifyCoworkerSubagentAndRewind() {
         workspacePath: ws,
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
-        stages: ["实现", "验证"],
       },
     });
     assert.equal(topicRes.status, 201);
@@ -525,7 +523,7 @@ export default async function verifyCoworkerSubagentAndRewind() {
     await pollUntil("no running workers after baseline setup", () => {
       const active = db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM threads WHERE topic_id = ? AND session_kind = 'worker' AND worker_state = 'running'",
+          "SELECT COUNT(*) AS cnt FROM threads WHERE topic_id = ? AND session_kind IN ('coworker', 'subagent') AND worker_state = 'running'",
         )
         .get(topic.id);
       return Number(active?.cnt ?? 0) === 0;
@@ -800,6 +798,22 @@ export default async function verifyCoworkerSubagentAndRewind() {
       4,
       "expected 4 depth=2 subagents (1 scout + 3 subworkers)",
     );
+    for (const subRow of subagentThreadRows) {
+      const subId = String(subRow.id);
+      const firstUserRow = db
+        .prepare(
+          "SELECT sender_kind FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY position ASC LIMIT 1",
+        )
+        .get(subId);
+      assert.equal(
+        firstUserRow?.sender_kind,
+        "coworker",
+        `coworker-spawned subagent ${subId} first user message must have sender_kind='coworker', got ${firstUserRow?.sender_kind}`,
+      );
+      const subSnap = service.desk.getSessionSnapshot(subId);
+      const firstSnapMsg = subSnap?.messages.find((m) => m.author === "user");
+      assert.equal(firstSnapMsg?.senderKind, "coworker");
+    }
     const subagentIds = new Set(subagentThreadRows.map((r) => String(r.id)));
 
     for (const item of loopItems) {
@@ -838,7 +852,7 @@ export default async function verifyCoworkerSubagentAndRewind() {
     await pollUntil("topic idle before rewind_checkpoint", () => {
       const running = db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM threads WHERE topic_id = ? AND session_kind = 'worker' AND worker_state = 'running'",
+          "SELECT COUNT(*) AS cnt FROM threads WHERE topic_id = ? AND session_kind IN ('coworker', 'subagent') AND worker_state = 'running'",
         )
         .get(topic.id);
       return Number(running?.cnt ?? 0) === 0;
@@ -929,6 +943,78 @@ export default async function verifyCoworkerSubagentAndRewind() {
     assert.equal(await readFile(join(ws, "src", "baseline.txt"), "utf8"), "baseline-v1\n");
     assert.equal(await readFile(join(ws, "src", "a.txt"), "utf8"), initialA);
     assert.equal(await readFile(join(ws, "src", "shared.txt"), "utf8"), initialShared);
+
+    // -------------------------------------------------------------------------
+    // Phase 4: DB-persisted subagent execution config + readonly_shared anti-escape + dismiss_coworker
+    // -------------------------------------------------------------------------
+    const sub2ThreadRow = db
+      .prepare(
+        "SELECT id, meta_json FROM threads WHERE parent_thread_id = ? AND name = '隔离实现帮手' LIMIT 1",
+      )
+      .get(parentThreadId);
+    assert(sub2ThreadRow, "subworker 2 thread row must exist");
+    const settledCfg = service.desk.store.sessions.getExecutionConfig(String(sub2ThreadRow.id));
+    assert.equal(
+      settledCfg.subagentMode,
+      null,
+      "settled subworker one-shot subagentMode token must be atomically consumed in SQLite",
+    );
+    assert.equal(settledCfg.verifyCommand, null);
+    service.desk.store.sessions.setExecutionConfig(String(sub2ThreadRow.id), {
+      verifyCommand: "node scripts/check.mjs",
+      writeScope: ["tests/**"],
+      subagentMode: "subworker",
+    });
+    const roundTripCfg = service.desk.store.sessions.getExecutionConfig(String(sub2ThreadRow.id));
+    assert.equal(roundTripCfg.subagentMode, "subworker");
+    assert.equal(roundTripCfg.verifyCommand, "node scripts/check.mjs");
+    assert.deepEqual(roundTripCfg.writeScope, ["tests/**"]);
+
+    const roBranch = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "ro-scout-parent",
+      sandboxMode: "readonly_shared",
+      createWorker: { name: "只读探子驻场同事", agentType: "scout", depth: 1 },
+    });
+    assert.equal(roBranch.ok, true);
+    const directRoPromo = service.desk.promoteSnapshot({ snapshotId: roBranch.snapshot.id });
+    assert.equal(directRoPromo.ok, false);
+    assert.equal(directRoPromo.code, "readonly_sandbox_violation");
+
+    const escapedChild = service.desk.forkSnapshot({
+      topicId: topic.id,
+      parentSnapshotId: roBranch.snapshot.id,
+      branchKey: "ro-escaped-child",
+      sandboxMode: "cow_isolated",
+    });
+    assert.equal(escapedChild.ok, true);
+    const childPromoUnderRoParent = service.desk.promoteSnapshot({
+      snapshotId: escapedChild.snapshot.id,
+    });
+    assert.equal(childPromoUnderRoParent.ok, false);
+    assert.equal(
+      childPromoUnderRoParent.code,
+      "readonly_sandbox_violation",
+      "child snapshot under readonly_shared parent must be hard-blocked from promoting to mainline",
+    );
+    service.desk.dropSnapshot(escapedChild.snapshot.id);
+
+    const dismissRes = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: { action: "dismiss_coworker", workerId: roBranch.workerThreadId },
+    });
+    assert.equal(dismissRes.status, 200);
+    assert(
+      dismissRes.body.workerSession.dismissedAt !== null,
+      "dismissed coworker must record dismissedAt",
+    );
+    const deskAfterDismiss = await api("/api/v1/desk");
+    const topicViewAfterDismiss = deskAfterDismiss.body.topics.find((t) => t.id === topic.id);
+    assert.equal(
+      topicViewAfterDismiss.workers.some((w) => w.id === roBranch.workerThreadId),
+      false,
+      "dismissed coworker must be excluded from active topic roster",
+    );
   } finally {
     db?.close();
     await service?.close();

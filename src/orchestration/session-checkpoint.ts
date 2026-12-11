@@ -193,7 +193,7 @@ export function prepareTaskCompletionCheckpoint(
     taskId: input.worker.id,
     parentSessionId: meta?.originSessionId ?? input.worker.parentThreadId,
     originMessageId: meta?.originMessageId ?? null,
-    stage: meta?.stage ?? input.topic.stages[0] ?? null,
+    stage: meta?.stage ?? null,
     kind: effectiveKind,
     intentSummary: enrichedReceipt.summary,
     decisionNotes: `${input.replyText.slice(0, 600)}${concurrencyNote}`,
@@ -233,7 +233,7 @@ export function commitPreparedTaskCompletionInTx(
   }
   if (!prepared.preparedCheckpoint) {
     if (prepared.markDone) {
-      ctx.store.tasks.update(input.topic.stages, input.workerId, {
+      ctx.store.tasks.update([], input.workerId, {
         markDone: true,
         note: prepared.enrichedReceipt.summary,
       });
@@ -252,7 +252,7 @@ export function commitPreparedTaskCompletionInTx(
       needsMirrorSync = true;
     }
   }
-  ctx.store.tasks.update(input.topic.stages, input.workerId, {
+  ctx.store.tasks.update([], input.workerId, {
     checkpointId: cp.id,
     ...(prepared.markDone ? { markDone: true } : {}),
     note: prepared.enrichedReceipt.summary,

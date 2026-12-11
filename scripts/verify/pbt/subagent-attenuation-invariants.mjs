@@ -91,7 +91,7 @@ function verifyDepth2ToolStrippingAndDirectDenial() {
       const gate = createToolGate({
         runId: `run-d2-${s.idx}`,
         threadId: `subagent-d2-${s.idx}`,
-        sessionKind: "worker",
+        sessionKind: "coworker",
         trustLevel: s.trustLevel,
         actorTopicId: topicId,
         capabilityRegistry: registry,
@@ -113,7 +113,7 @@ function verifyDepth2ToolStrippingAndDirectDenial() {
         );
 
         const policyRes = RoleToolPolicy.evaluate({
-          sessionKind: "worker",
+          sessionKind: "coworker",
           toolName: toolId,
           args: { topicId },
           trustLevel: s.trustLevel,
@@ -189,7 +189,7 @@ function verifyPackAttenuationAndScoutReadonlyWriteBlocking() {
       const scoutGate = createToolGate({
         runId: `run-scout-${s.idx}`,
         threadId: `scout-${s.idx}`,
-        sessionKind: "worker",
+        sessionKind: "coworker",
         trustLevel: "delegated",
         actorTopicId: topicId,
         capabilityRegistry: fullRegistry,
@@ -217,7 +217,7 @@ function verifyPackAttenuationAndScoutReadonlyWriteBlocking() {
         const pack = TOOL_CATALOG[toolId].capabilityPack;
         const packMounted = pack === undefined || effectiveSet.has(pack);
         const policyRes = RoleToolPolicy.evaluate({
-          sessionKind: "worker",
+          sessionKind: "coworker",
           toolName: toolId,
           args: { topicId },
           trustLevel: "delegated",
@@ -245,7 +245,7 @@ function verifyPackAttenuationAndScoutReadonlyWriteBlocking() {
       const allPackScoutGate = createToolGate({
         runId: `run-scout-all-${s.idx}`,
         threadId: `scout-all-${s.idx}`,
-        sessionKind: "worker",
+        sessionKind: "coworker",
         trustLevel: "delegated",
         actorTopicId: topicId,
         capabilityRegistry: fullRegistry,
@@ -255,7 +255,7 @@ function verifyPackAttenuationAndScoutReadonlyWriteBlocking() {
       });
       for (const toolId of WRITE_TOOL_IDS) {
         const policyRes = RoleToolPolicy.evaluate({
-          sessionKind: "worker",
+          sessionKind: "coworker",
           toolName: toolId,
           args: { topicId },
           trustLevel: "delegated",
@@ -278,7 +278,7 @@ function verifyPackAttenuationAndScoutReadonlyWriteBlocking() {
         const pack = TOOL_CATALOG[toolId].capabilityPack;
         if (!pack || effectiveSet.has(pack)) continue;
         const policyRes = RoleToolPolicy.evaluate({
-          sessionKind: "worker",
+          sessionKind: "coworker",
           toolName: toolId,
           args: { topicId },
           trustLevel: "delegated",
@@ -458,7 +458,7 @@ function verifyInspectReceiptLineageIsolation() {
             const res = inspectReceiptForActor(
               { store },
               {
-                actorRole: "worker",
+                actorRole: "coworker",
                 actorThreadId: actor.id,
                 actorTopicId: s.useNullActorTopic ? null : actor.topicId,
                 input: { receiptId: owner.receiptId },
@@ -547,7 +547,7 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
           detail: "Belongs to mainline, not staged in a branch snapshot.",
           scope: "topic",
           topicId: topic.id,
-          actorRole: "worker",
+          actorRole: "coworker",
           actorTopicId: topic.id,
         });
         assert.equal(mainlineMem.ok, true);
@@ -594,7 +594,7 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
               detail: `staged-parent-${s.idx}-${p}-${m}`,
               scope: "topic",
               topicId: topic.id,
-              actorRole: "worker",
+              actorRole: "coworker",
               actorTopicId: topic.id,
               snapshotId: parentSnap.id,
             });
@@ -644,7 +644,7 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
                 detail: `staged-sub-${s.idx}-${p}-${c}-${m}`,
                 scope: "topic",
                 topicId: topic.id,
-                actorRole: "worker",
+                actorRole: "coworker",
                 actorTopicId: topic.id,
                 snapshotId: childSnap.id,
               });

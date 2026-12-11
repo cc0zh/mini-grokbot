@@ -29,7 +29,12 @@ import type { ReceiptAttentionPayload } from "../governance/execution-policies.j
 import { TurnKernel } from "../governance/turn-kernel.js";
 import { DeskStore } from "../state/desk-store.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
-import { dispatchWorker, recordWorkerReceipt, stopWorkerOp } from "./desk-actions.js";
+import {
+  dismissCoworkerOp,
+  dispatchWorker,
+  recordWorkerReceipt,
+  stopWorkerOp,
+} from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
   type DeskRuntimeContext,
@@ -46,7 +51,7 @@ import {
   updateMemoryOp,
 } from "./memory-operations.js";
 import {
-  createStandaloneSessionOp,
+  createCoworkerSessionOp,
   createTopicOp,
   explainFileOp,
   getStageLoopViewOp,
@@ -92,6 +97,7 @@ import {
   handleWorkerTurnSettledOp,
   listWorkflowsOp,
   promoteWorkflowBranchOp,
+  resumeWorkflowOp,
 } from "./workflow-runner.js";
 
 export * from "./desk-types.js";
@@ -279,14 +285,18 @@ export class DeskCoordinator {
   }
 
   private buildTopicView(topic: Topic): DeskTopicView {
-    const workers = this.store.listWorkerSessions(topic.id);
+    const workers = this.store
+      .listWorkerSessions(topic.id)
+      .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
     const workerSummaries: DeskWorkerSummary[] = workers.map((worker) => ({
       ...worker,
       activeRunId: this.store.getActiveRunId(worker.id),
     }));
+    const workflowRuns = this.store.workflows.listSummariesByTopic(topic.id);
     return {
       ...topic,
       workers: workerSummaries,
+      workflowRuns,
     };
   }
 
@@ -297,13 +307,11 @@ export class DeskCoordinator {
   getDeskSnapshot(): DeskSnapshot {
     return this.store.transaction(() => {
       const secretary: SecretarySession = this.store.ensureSecretarySession();
-      const standaloneSessions = this.store.sessions.listStandalone();
       const topics = this.store.listTopics().map((topic) => this.buildTopicView(topic));
       const attentionItems = this.store.listAttentionItems({ status: "open" });
       const schedules = this.store.listSchedules();
       return {
         secretary,
-        standaloneSessions,
         topics,
         attentionItems,
         schedules,
@@ -331,7 +339,6 @@ export class DeskCoordinator {
           : {}),
         ...(body.memoryDoc !== undefined ? { memoryDoc: body.memoryDoc } : {}),
         ...(body.workspacePath !== undefined ? { workspacePath: body.workspacePath } : {}),
-        ...(body.stages !== undefined ? { stages: body.stages } : {}),
         ...(body.archived !== undefined ? { archived: body.archived } : {}),
       });
       return updated ? this.buildTopicView(updated) : null;
@@ -350,24 +357,14 @@ export class DeskCoordinator {
           session: secretary,
           topic: null,
           messages: this.store.listMessages(secretary.id),
+          runs: this.store.listRuns(secretary.id),
+          toolReceipts: this.store.receipts.listTurnReceipts({
+            threadId: secretary.id,
+            workspacePath: null,
+          }),
+          subagents: [],
           attentionItems: this.store.listAttentionItems({ status: "open" }),
           latestRun: this.store.getLatestRun(secretary.id),
-          eventCursor: this.events.cursor(),
-          eventEpoch: this.events.eventEpoch,
-        };
-      }
-      const standalone = this.store.sessions.getStandalone(threadId);
-      if (standalone) {
-        const topic = standalone.topicId ? this.store.getTopic(standalone.topicId) : null;
-        return {
-          session: standalone,
-          topic,
-          messages: this.store.listMessages(standalone.id),
-          attentionItems: this.store.listAttentionItems({
-            status: "open",
-            ...(standalone.topicId ? { topicId: standalone.topicId } : {}),
-          }),
-          latestRun: this.store.getLatestRun(standalone.id),
           eventCursor: this.events.cursor(),
           eventEpoch: this.events.eventEpoch,
         };
@@ -378,10 +375,42 @@ export class DeskCoordinator {
       const attentionItems = this.store
         .listAttentionItems({ status: "open", topicId: worker.topicId })
         .filter((item) => item.workerSessionId === worker.id || item.workerSessionId === null);
+      const childSubagents = this.store.listSubagentSessionsByParent(worker.id).map((sub) => {
+        const subMsgs = this.store.listMessages(sub.id);
+        const lastAssistant = [...subMsgs].reverse().find((m) => m.author === "assistant");
+        const subReceipts = this.store.receipts.listTurnReceipts({
+          threadId: sub.id,
+          workspacePath: topic?.workspacePath ?? null,
+        });
+        return {
+          threadId: sub.id,
+          name: sub.name,
+          agentType: sub.agentType,
+          mode:
+            sub.agentType === "scout" || sub.agentType === "reviewer"
+              ? ("scout" as const)
+              : ("subworker" as const),
+          status: sub.workerState,
+          snapshotId: sub.activeSnapshotId,
+          summary: sub.lastReceipt?.summary ?? lastAssistant?.text.slice(0, 200) ?? "",
+          blocker: sub.lastReceipt?.blocker ?? null,
+          thinkingText: lastAssistant?.thinkingText ?? null,
+          receiptIds: subReceipts.map((r) => r.receiptId),
+          toolReceipts: subReceipts,
+          createdAt: sub.createdAt,
+          updatedAt: sub.updatedAt,
+        };
+      });
       return {
         session: worker,
         topic,
         messages: this.store.listMessages(worker.id),
+        runs: this.store.listRuns(worker.id),
+        toolReceipts: this.store.receipts.listTurnReceipts({
+          threadId: worker.id,
+          workspacePath: topic?.workspacePath ?? null,
+        }),
+        subagents: childSubagents,
         attentionItems,
         latestRun: this.store.getLatestRun(worker.id),
         eventCursor: this.events.cursor(),
@@ -405,14 +434,15 @@ export class DeskCoordinator {
     updateMemoryOp(this.ctx, memoryId, patch);
   deleteMemory = (memoryId: string) => deleteMemoryOp(this.ctx, memoryId);
   openMemoryMirror = (body: DeskOpenMemoryMirrorBody) => openMemoryMirrorOp(this.ctx, body);
-  stopWorker = (workerId: string) => stopWorkerOp(this.ctx, workerId);
+  stopWorker = (workerId: string, options?: { allowPreemptHuman?: boolean }) =>
+    stopWorkerOp(this.ctx, workerId, options);
+  dismissCoworker = (workerId: string) => dismissCoworkerOp(this.ctx, workerId);
 
   getTopicById(topicId: string): Topic | null {
     return this.store.transaction(() => this.store.getTopic(topicId), "BEGIN");
   }
 
-  createStandaloneSession = (body: DeskCreateSessionBody) =>
-    createStandaloneSessionOp(this.ctx, body);
+  createCoworkerSession = (body: DeskCreateSessionBody) => createCoworkerSessionOp(this.ctx, body);
   handoffSession = (threadId: string, reason?: string) =>
     handoffSessionOp(this.ctx, threadId, reason);
   getStageLoopView = (topicId: string) => getStageLoopViewOp(this.ctx, topicId);
@@ -453,6 +483,7 @@ export class DeskCoordinator {
   promoteWorkflowBranch = (input: { workflowRunId: string; branchKey: string }) =>
     promoteWorkflowBranchOp(this.ctx, input);
   cancelWorkflow = (input: { workflowRunId: string }) => cancelWorkflowOp(this.ctx, input);
+  resumeWorkflow = (input: { workflowRunId: string }) => resumeWorkflowOp(this.ctx, input);
   listWorkflows = (topicId: string) => listWorkflowsOp(this.ctx, topicId);
 
   runWatchdogTick(nowMs?: number) {
@@ -498,6 +529,16 @@ export class DeskCoordinator {
               this.ctx.spawnDelegatedTurn(workerSessionId, taskPrompt, "schedule"),
             ),
           );
+        },
+        onLaunchWorkflow: (launch) => {
+          this.dispatchWorkflow({
+            topicId: launch.topicId,
+            presetId: launch.presetId,
+            prompt: launch.prompt,
+            ...(launch.args ? { args: launch.args } : {}),
+            triggerSource: "schedule",
+            scheduleId: launch.scheduleId,
+          });
         },
       },
     );

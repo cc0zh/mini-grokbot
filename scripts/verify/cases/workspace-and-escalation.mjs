@@ -111,7 +111,6 @@ export default async function verifyWorkspaceAndEscalation() {
         } else if (scenario === "bootstrap_create_topic") {
           sendToolCall("create_topic", {
             title: "小红书调研",
-            stages: ["选题", "成稿", "发布"],
             autoDispatch: true,
           });
         } else {
@@ -124,20 +123,18 @@ export default async function verifyWorkspaceAndEscalation() {
         }
       } else if (scenario === "bootstrap_create_topic") {
         assert.equal(toolNames.has("create_topic"), false);
+        assert.equal(toolNames.has("update_task_progress"), false);
         const toolCount = msgs.filter((m) => m.role === "tool").length;
         if (toolCount === 0) {
-          sendToolCall("update_task_progress", {
-            stage: "自检完成-阻塞（用户已拍板续推，重试仍 workspace_not_bound，已上浮待重新绑定）",
-          });
-        } else if (toolCount === 1) {
-          const errOut = JSON.parse(readContent(lastMsg));
-          assert.equal(errOut.ok, false);
-          assert.equal(errOut.code, "invalid_stage");
-          assert.deepEqual(errOut.allowedStages, ["选题", "成稿", "发布"]);
           sendToolCall("update_task_progress", { stage: "成稿" });
-        } else if (toolCount === 2) {
-          const okOut = JSON.parse(readContent(lastMsg));
-          assert.equal(okOut.ok, true);
+        } else if (toolCount === 1) {
+          const errText = readContent(lastMsg);
+          assert(errText.includes("update_task_progress"), "retired tool call must be rejected");
+          assert(
+            errText.includes("not found") || errText.includes("blocked"),
+            "retired tool rejection must state not found / blocked",
+          );
+          assert.equal(errText.includes('"ok":true'), false);
           sendToolCall("write_project_file", {
             path: "notes/xhs.md",
             content: "# 小红书分析\n首行钩子对比。\n",
@@ -229,8 +226,11 @@ export default async function verifyWorkspaceAndEscalation() {
         "create_topic",
         "dispatch_worker",
         "dispatch_workflow",
+        "cancel_workflow",
+        "resume_workflow",
         "steer_worker",
         "stop_worker",
+        "dismiss_coworker",
         "get_worker_receipt",
         "session_stats",
         "session_activity",
@@ -332,7 +332,7 @@ export default async function verifyWorkspaceAndEscalation() {
       body: {
         action: "update_task_meta",
         taskId: createdWorkerId,
-        stage: "不存在的长句子阶段名称",
+        stage: "不存在的超长句子阶段名称：超出十六字限制",
       },
     });
     assert.equal(badPatch.status, 400);
@@ -360,14 +360,13 @@ export default async function verifyWorkspaceAndEscalation() {
         body: {
           title: "目录失效项目",
           workspacePath: brokenDir,
-          stages: ["调研", "产出"],
           capabilityPackIds: [...CAPABILITY_PACK_IDS],
           autoDispatch: true,
         },
       })
     ).body;
     assert.equal(brokenTopic.autoDispatch, true);
-    assert.deepEqual(brokenTopic.stages, ["调研", "产出"]);
+    assert.equal("stages" in brokenTopic, false);
     createdTopicId = brokenTopic.id;
     const msg3 = await api("/api/v1/desk/sessions/secretary/messages", {
       method: "POST",

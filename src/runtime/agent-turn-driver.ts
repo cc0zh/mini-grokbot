@@ -229,12 +229,15 @@ function bindGatedTurnTools(params: {
     ...(toolSpec.sandboxMode !== undefined ? { sandboxMode: toolSpec.sandboxMode } : {}),
     ...(toolSpec.callerDepth !== undefined ? { callerDepth: toolSpec.callerDepth } : {}),
     ...(toolSpec.allowedPacks !== undefined ? { allowedPacks: toolSpec.allowedPacks } : {}),
+    agentType: toolSpec.agentType,
+    ...(toolSpec.workflowRunId !== undefined ? { workflowRunId: toolSpec.workflowRunId } : {}),
   };
   const gate = createToolGate({
     runId: request.runId,
     threadId: request.threadId,
     trustLevel: request.trustLevel,
-    sessionKind: "worker",
+    sessionKind: toolSpec.sessionKind,
+    ...(toolSpec.writeScope !== undefined ? { writeScope: toolSpec.writeScope } : {}),
     topicId: toolSpec.topic.id,
     capabilityRegistry,
     resolveTargetTopicId: toolSpec.resolveTargetTopicId,
@@ -298,10 +301,7 @@ function assembleEnvelopeForSpec(params: {
     });
     return {
       roleTag: promptSpec.sessionKind,
-      sessionId:
-        promptSpec.sessionKind === "secretary"
-          ? "desk:secretary"
-          : `desk:standalone:${request.threadId}`,
+      sessionId: "desk:secretary",
       systemPrompt,
       ...assembled,
     };
@@ -325,7 +325,6 @@ function assembleEnvelopeForSpec(params: {
       topicId: promptSpec.topic.id,
       topicTitle: promptSpec.topic.title,
       workerName: promptSpec.workerName,
-      stages: promptSpec.topic.stages,
       isHumanTurn: promptSpec.isHumanTurn,
     },
     systemPrompt,
@@ -334,8 +333,8 @@ function assembleEnvelopeForSpec(params: {
     model: modelMeta,
   });
   return {
-    roleTag: "worker" as const,
-    sessionId: `desk:worker:${request.threadId}`,
+    roleTag: promptSpec.sessionKind,
+    sessionId: `desk:${promptSpec.sessionKind}:${request.threadId}`,
     systemPrompt,
     ...assembled,
   };
@@ -451,6 +450,7 @@ export function createAgentTurnDriver({
         ...(request.setSteerHandler ? { setSteerHandler: request.setSteerHandler } : {}),
         ...(request.onActivity ? { onActivity: request.onActivity } : {}),
         ...(request.onTextDelta ? { onTextDelta: request.onTextDelta } : {}),
+        ...(request.onThinkingDelta ? { onThinkingDelta: request.onThinkingDelta } : {}),
         ...(request.onToolActivity ? { onToolActivity: request.onToolActivity } : {}),
         ...(request.traceCollector ? { traceCollector: request.traceCollector } : {}),
       });
@@ -493,6 +493,8 @@ export function createAgentTurnDriver({
         status: loopResult.status,
         finalTurnText: loopResult.finalTurnText,
         lastAnyTurnText: loopResult.lastAnyTurnText,
+        thinkingText: loopResult.thinkingText,
+        thinkingDurationMs: loopResult.thinkingDurationMs,
         stopReason: loopResult.stopReason,
         errorMessage: loopResult.errorMessage,
         blockedToolAttempts: loopResult.blockedToolAttempts,

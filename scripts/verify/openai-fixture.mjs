@@ -175,6 +175,11 @@ function parseFinalOverride(turnScope) {
   return match ? match[1] : null;
 }
 
+function parseReasoningOverride(turnScope) {
+  const match = /\[\[reasoning:([\s\S]*?)\]\]/u.exec(turnScope);
+  return match ? match[1] : null;
+}
+
 function makeChunk(model, delta, finishReason = null) {
   return `data: ${JSON.stringify({
     id: `chatcmpl-${randomUUID().slice(0, 8)}`,
@@ -188,10 +193,17 @@ function makeChunk(model, delta, finishReason = null) {
 export async function sseText(
   res,
   text,
-  { delayMs = 0, chunkSize = 12, model = FIXTURE_MODEL } = {},
+  { delayMs = 0, chunkSize = 12, reasoning = null, model = FIXTURE_MODEL } = {},
 ) {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   res.write(makeChunk(model, { role: "assistant" }));
+  if (typeof reasoning === "string" && reasoning.length > 0) {
+    for (let i = 0; i < reasoning.length; i += chunkSize) {
+      if (res.writableEnded || res.destroyed) return;
+      if (delayMs > 0) await delay(delayMs);
+      res.write(makeChunk(model, { reasoning_content: reasoning.slice(i, i + chunkSize) }));
+    }
+  }
   for (let i = 0; i < text.length; i += chunkSize) {
     if (res.writableEnded || res.destroyed) return;
     if (delayMs > 0) await delay(delayMs);
@@ -257,6 +269,7 @@ export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE
     return;
   }
   const slowMs = parseSlowMs(turnScope);
+  const reasoning = parseReasoningOverride(turnScope);
   const replyOverride = parseReplyOverride(turnScope);
   const finalOverride = parseFinalOverride(turnScope);
   const reply =
@@ -267,10 +280,10 @@ export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE
     const chunkSize = Math.max(1, Math.ceil(reply.length / parts));
     const actualParts = Math.max(1, Math.ceil(reply.length / chunkSize));
     const perChunkDelay = Math.max(10, Math.round(slowMs / actualParts));
-    await sseText(res, reply, { delayMs: perChunkDelay, chunkSize, model });
+    await sseText(res, reply, { delayMs: perChunkDelay, chunkSize, reasoning, model });
     return;
   }
-  await sseText(res, reply, { model });
+  await sseText(res, reply, { reasoning, model });
 }
 
 export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 0 } = {}) {

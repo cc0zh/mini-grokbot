@@ -25,7 +25,7 @@ const RUN_STATUS_META: Record<WorkflowRunStatus, { label: string; toneClass: str
   completed: { label: "已完成", toneClass: "bg-success/12 text-success" },
   dropped: { label: "已静默丢弃", toneClass: "bg-secondary text-muted-foreground" },
   failed: { label: "执行失败", toneClass: "bg-destructive/12 text-destructive" },
-  canceled: { label: "已取消", toneClass: "bg-secondary text-muted-foreground" },
+  cancelled: { label: "已取消", toneClass: "bg-secondary text-muted-foreground" },
 };
 
 const FILE_CHANGE_TAG: Record<CheckpointFileChange["change"], { short: string; cls: string }> = {

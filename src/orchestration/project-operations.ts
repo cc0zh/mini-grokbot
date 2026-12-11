@@ -9,11 +9,15 @@ import type {
   RewindCheckpointMode,
   SessionHandoffResult,
   StageLoopView,
-  StandaloneSession,
   TaskMeta,
   Topic,
+  WorkerSession,
 } from "../contracts/index.js";
-import { CAPABILITY_PACK_IDS, type deskRewindCheckpointPreviewSchema } from "../contracts/index.js";
+import {
+  CAPABILITY_PACK_IDS,
+  type deskRewindCheckpointPreviewSchema,
+  MAX_ACTIVE_COWORKERS,
+} from "../contracts/index.js";
 import { RewindPolicy } from "../governance/content-policies.js";
 import {
   applyPreparedRewindFs,
@@ -51,7 +55,6 @@ export function createTopicOp(
       autoDispatch: input.autoDispatch ?? true,
       memoryDoc: input.memoryDoc ?? "",
       workspacePath: resolvedWorkspace,
-      stages: input.stages ?? [],
     });
     return buildTopicView(topic);
   });
@@ -60,23 +63,50 @@ export function createTopicOp(
   return view;
 }
 
-export function createStandaloneSessionOp(
+export function createCoworkerSessionOp(
   ctx: DeskRuntimeContext,
   body: DeskCreateSessionBody,
-): { status: 201; data: StandaloneSession } | { status: 404; code: "topic_not_found" } {
-  const created = ctx.store.transaction(() => {
-    if (body.topicId) {
-      const topic = ctx.store.getTopic(body.topicId);
-      if (!topic) return null;
+):
+  | { status: 201; data: WorkerSession }
+  | { status: 404; code: "topic_not_found" }
+  | { status: 409; code: "coworker_cap_exceeded" } {
+  const created = ctx.store.transaction<
+    | { status: 201; data: WorkerSession }
+    | { status: 404; code: "topic_not_found" }
+    | { status: 409; code: "coworker_cap_exceeded" }
+  >(() => {
+    const topic = ctx.store.getTopic(body.topicId);
+    if (!topic) return { status: 404, code: "topic_not_found" };
+    if (ctx.store.countActiveCoworkers(topic.id) >= MAX_ACTIVE_COWORKERS) {
+      return { status: 409, code: "coworker_cap_exceeded" };
     }
-    return ctx.store.sessions.createStandalone({
-      ...(body.name ? { name: body.name } : {}),
-      topicId: body.topicId ?? null,
+    const secretary = ctx.store.ensureSecretarySession();
+    const activeCount = ctx.store.countActiveCoworkers(topic.id);
+    const worker = ctx.store.createWorkerSession({
+      topicId: topic.id,
+      sessionKind: "coworker",
+      ...(body.agentType ? { agentType: body.agentType } : {}),
+      name: body.name?.trim() || `${topic.title}-同事#${activeCount + 1}`,
+      parentThreadId: secretary.id,
+      workerState: "idle",
     });
+    ctx.store.tasks.ensure({
+      taskId: worker.id,
+      stage: null,
+      originSessionId: secretary.id,
+      originMessageId: null,
+      originText: worker.name,
+    });
+    return { status: 201, data: worker };
   });
-  if (!created) return { status: 404, code: "topic_not_found" };
-  ctx.emitUpdate("message_committed", { threadId: created.id, topicId: created.topicId });
-  return { status: 201, data: created };
+  if (created.status === 201) {
+    ctx.emitUpdate("worker_updated", {
+      topicId: created.data.topicId,
+      threadId: created.data.id,
+      workerSessionId: created.data.id,
+    });
+  }
+  return created;
 }
 
 export function handoffSessionOp(
@@ -98,7 +128,7 @@ export function handoffSessionOp(
   if (rolled.rolled) {
     ctx.emitUpdate("session_handoff", {
       threadId: rolled.activeSessionId,
-      ...(kind === "worker" ? { workerSessionId: threadId } : {}),
+      ...(kind !== "secretary" ? { workerSessionId: threadId } : {}),
     });
   }
   return { status: 200, data: rolled };
@@ -132,10 +162,10 @@ export function updateTaskMetaOp(
     if (!topic) return { status: 404, code: "task_not_found" };
     if (!ctx.store.tasks.get(taskId)) return { status: 404, code: "task_not_found" };
     if (body.stage !== undefined) {
-      const check = validateTaskStage(topic.stages, body.stage);
+      const check = validateTaskStage([], body.stage);
       if (!check.ok) return { status: 400, code: "invalid_request" };
     }
-    const updated = ctx.store.tasks.update(topic.stages, taskId, {
+    const updated = ctx.store.tasks.update([], taskId, {
       ...(body.stage !== undefined ? { stage: body.stage } : {}),
       ...(body.bounce !== undefined ? { bounce: body.bounce } : {}),
       ...(body.note !== undefined ? { note: body.note } : {}),
@@ -562,7 +592,7 @@ export function rewindCheckpointOp(
       const res = applySingleWorkerRewindCut({
         ctx,
         cp,
-        topicStages: topic.stages,
+        topicStages: [],
         cut,
         rewindPlan,
         note,

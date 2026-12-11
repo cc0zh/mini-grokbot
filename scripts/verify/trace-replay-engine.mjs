@@ -227,15 +227,14 @@ function seedTempDatabase(dbPath, bundle, workspaceDir) {
       const t = seed.topic;
       db.prepare(
         `INSERT OR REPLACE INTO topics
-         (id, title, capability_pack_ids, auto_dispatch, workspace_path, stages_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, title, capability_pack_ids, auto_dispatch, workspace_path, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         t.id,
         encodeSqlText(t.title),
         JSON.stringify(t.capabilityPackIds ?? []),
         t.autoDispatch ? 1 : 0,
         workspaceDir,
-        JSON.stringify(t.stages ?? []),
         t.createdAt ?? now,
         t.updatedAt ?? now,
       );
@@ -243,19 +242,26 @@ function seedTempDatabase(dbPath, bundle, workspaceDir) {
 
     if (seed.thread) {
       const th = seed.thread;
-      const safeWorkerState = th.sessionKind === "worker" ? "idle" : null;
+      const normKind =
+        th.sessionKind === "secretary"
+          ? "secretary"
+          : th.sessionKind === "subagent"
+            ? "subagent"
+            : "coworker";
+      const safeWorkerState = normKind === "secretary" ? null : "idle";
       db.prepare(
         `INSERT OR REPLACE INTO threads
-         (id, name, session_kind, topic_id, parent_thread_id, worker_state,
+         (id, name, session_kind, agent_type, topic_id, parent_thread_id, worker_state,
           last_receipt_json, handoff_summary, handoff_boundary_msg_id, meta_json,
           auto_retry_count, run_epoch, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         th.id,
         th.name,
-        th.sessionKind,
+        normKind,
+        th.agentType ?? "general",
         th.topicId ?? null,
-        th.parentThreadId ?? null,
+        th.parentThreadId ?? (normKind === "subagent" ? "secretary" : null),
         safeWorkerState,
         th.lastReceipt ? JSON.stringify(th.lastReceipt) : null,
         th.handoffSummary ? encodeSqlText(th.handoffSummary) : null,
@@ -282,13 +288,14 @@ function seedTempDatabase(dbPath, bundle, workspaceDir) {
       }
       db.prepare(
         `INSERT OR REPLACE INTO messages
-         (thread_id, id, position, role, text, created_at, run_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (thread_id, id, position, role, sender_kind, text, created_at, run_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         threadId,
         m.id,
         m.position ?? i + 1,
         msgRole,
+        m.senderKind ?? (msgRole === "assistant" ? "coworker" : "user"),
         encodeSqlText(m.text),
         m.createdAt ?? now,
         msgRole === "assistant" ? (m.runId ?? null) : null,

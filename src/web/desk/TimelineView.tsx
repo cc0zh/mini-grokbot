@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  GitBranch,
   Loader2,
   ShieldAlert,
   Sparkles,
@@ -12,19 +13,85 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import type {
+  AssistantMessage,
   AttentionItem,
   DeskSessionSnapshot,
   DeskTopicView,
+  DeskTurnToolReceipt,
   DeskWorkerSummary,
   MemoryItem,
+  Run,
+  StageSubagentSummary,
+  UserMessage,
+  WorkflowRunSummary,
 } from "../../contracts/index.js";
-import { getWorkerStateDisplay, type LiveThreadStream, timeFormatter } from "./meta.js";
+import {
+  CollapsedThinkingBlock,
+  InlineSubagentStepCard,
+  LiveStreamGlassBubble,
+  TurnToolReceiptsBar,
+} from "./GlassBoxProcess.js";
+import {
+  formatTimeHMS,
+  getWorkerStateDisplay,
+  type LiveThreadStream,
+  SENDER_KIND_LABEL,
+  WORKFLOW_RUN_STATUS_LABEL,
+} from "./meta.js";
 import {
   collectLearnedMemories,
   formatOpeningDispatchText,
   stripInternalTaskJargon,
 } from "./parsers.js";
 import { projectTimelineEntries } from "./projection.js";
+
+function computeTurnDurationMs(run: Run | undefined, msgCreatedAt: string): number | null {
+  if (!run) return null;
+  const start = Date.parse(run.startedAt);
+  const end = "endedAt" in run ? Date.parse(run.endedAt) : Date.parse(msgCreatedAt);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return null;
+  return end - start;
+}
+
+type TimelineEntries = ReturnType<typeof projectTimelineEntries>;
+type ExecutionUnitEntry = Extract<TimelineEntries[number], { kind: "execution_unit" }>;
+type RenderTimelineItem =
+  | { readonly itemKind: "entry"; readonly sortMs: number; readonly entry: TimelineEntries[number] }
+  | {
+      readonly itemKind: "subagent";
+      readonly sortMs: number;
+      readonly subagent: StageSubagentSummary;
+    };
+
+function buildInterleavedTimelineItems(
+  entries: TimelineEntries,
+  subagents: readonly StageSubagentSummary[],
+  showSubagents: boolean,
+): RenderTimelineItem[] {
+  const items: RenderTimelineItem[] = entries.map((entry, idx) => {
+    const rawTs =
+      entry.kind === "execution_unit"
+        ? (entry.updatesMsg ?? entry.dispatchMsg)?.createdAt
+        : entry.msg.createdAt;
+    const parsed = rawTs ? Date.parse(rawTs) : Number.NaN;
+    return {
+      itemKind: "entry",
+      sortMs: Number.isNaN(parsed) ? idx : parsed,
+      entry,
+    };
+  });
+  if (!showSubagents || subagents.length === 0) return items;
+  for (const sub of subagents) {
+    const parsed = Date.parse(sub.createdAt);
+    items.push({
+      itemKind: "subagent",
+      sortMs: Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed,
+      subagent: sub,
+    });
+  }
+  items.sort((a, b) => a.sortMs - b.sortMs);
+  return items;
+}
 
 export function TimelineView({
   isSecretaryView,
@@ -41,6 +108,7 @@ export function TimelineView({
   blockedHint,
   onResolveAttention,
   onSelectThread,
+  onInspectWorkflow,
   onStopWorker,
   onPinMemory,
   onUpdateMemory,
@@ -63,6 +131,7 @@ export function TimelineView({
     decision: "approve" | "cancel" | "resolve" | "dismiss",
   ) => void;
   onSelectThread: (threadId: string) => void;
+  onInspectWorkflow?: ((topicId: string, workflowRunId: string) => void) | undefined;
   onStopWorker: (workerId: string) => void;
   onPinMemory?: ((memoryId: string) => Promise<unknown>) | undefined;
   onUpdateMemory?:
@@ -81,23 +150,67 @@ export function TimelineView({
   const activeThreadId = session?.session.id ?? "secretary";
   const activeLiveStream = liveStreams[activeThreadId];
 
-  const { workerById, activeWorkers } = useMemo(() => {
+  const { workerById, activeCoworkers, activeWorkflows } = useMemo(() => {
     const map = new Map<string, { worker: DeskWorkerSummary; topicTitle: string }>();
-    const active: Array<{ worker: DeskWorkerSummary; topic: DeskTopicView }> = [];
+    const coworkers: Array<{ worker: DeskWorkerSummary; topic: DeskTopicView }> = [];
+    const workflows: Array<{ run: WorkflowRunSummary; topic: DeskTopicView }> = [];
+    const seenWorkerIds = new Set<string>();
+    const seenWorkflowIds = new Set<string>();
+
     for (const topic of topics) {
+      if (topic.archivedAt) continue;
       for (const worker of topic.workers) {
         map.set(worker.id, { worker, topicTitle: topic.title });
-        if (isDispatcherView && worker.workerState !== "idle") active.push({ worker, topic });
+        const isActiveInRosterCoworker =
+          worker.sessionKind === "coworker" &&
+          worker.dismissedAt === null &&
+          worker.workflowRunId === null &&
+          worker.workerState !== "idle";
+        if (isDispatcherView && isActiveInRosterCoworker && !seenWorkerIds.has(worker.id)) {
+          seenWorkerIds.add(worker.id);
+          coworkers.push({ worker, topic });
+        }
+      }
+      if (isDispatcherView) {
+        for (const run of topic.workflowRuns ?? []) {
+          if (
+            (run.status === "running" || run.status === "waiting_human") &&
+            !seenWorkflowIds.has(run.id)
+          ) {
+            seenWorkflowIds.add(run.id);
+            workflows.push({ run, topic });
+          }
+        }
       }
     }
-    return { workerById: map, activeWorkers: active };
+    return { workerById: map, activeCoworkers: coworkers, activeWorkflows: workflows };
   }, [topics, isDispatcherView]);
 
+  const receiptsByRunId = useMemo(() => {
+    const map = new Map<string, DeskTurnToolReceipt[]>();
+    for (const rec of session?.toolReceipts ?? []) {
+      const list = map.get(rec.runId) ?? [];
+      list.push(rec);
+      map.set(rec.runId, list);
+    }
+    return map;
+  }, [session?.toolReceipts]);
+
+  const runById = useMemo(() => {
+    const map = new Map<string, Run>();
+    for (const run of session?.runs ?? []) {
+      map.set(run.id, run);
+    }
+    return map;
+  }, [session?.runs]);
+
   const entries = useMemo(() => projectTimelineEntries(messages), [messages]);
-  const isWorkerSession = !isDispatcherView && session?.session.sessionKind === "worker";
-  const firstUserEntryKey = isWorkerSession
-    ? (entries.find((e) => e.kind === "user_message")?.key ?? null)
-    : null;
+  const isWorkerSession = !isDispatcherView && Boolean(session);
+  const timelineItems = useMemo(
+    () => buildInterleavedTimelineItems(entries, session?.subagents ?? [], isWorkerSession),
+    [entries, session?.subagents, isWorkerSession],
+  );
+
   const rewoundMsgIds = useMemo(
     () =>
       new Set(
@@ -110,7 +223,7 @@ export function TimelineView({
   const isRewoundMsg = (msgId: string) => rewoundMsgIds.has(msgId);
   const approvalItems = openAttentionItems.filter((item) => item.type === "APPROVAL_DISPATCH");
 
-  const scrollSignal = `${entries.length}:${activeLiveStream?.text.length ?? 0}:${activeLiveStream?.activities.length ?? 0}`;
+  const scrollSignal = `${timelineItems.length}:${activeLiveStream?.text.length ?? 0}:${activeLiveStream?.thinkingText?.length ?? 0}:${activeLiveStream?.activities.length ?? 0}`;
   useEffect(() => {
     void scrollSignal;
     if (highlightedMessageId) {
@@ -164,21 +277,30 @@ export function TimelineView({
           ) : null}
         </AnimatePresence>
 
-        {entries.length === 0 && !activeLiveStream ? (
+        {timelineItems.length === 0 && !activeLiveStream ? (
           <div className="py-16 text-center">
             <p className="text-body font-medium text-foreground/85">
-              {isSecretaryView ? "随时向秘书交代任务" : "当前执行助手待命中"}
+              {isSecretaryView ? "随时向秘书交代任务" : "当前驻场同事待命中"}
             </p>
             <p className="mt-1.5 text-caption text-faint-foreground">
               {isSecretaryView
                 ? "选择下方主题直接派发，或先聊聊思路再决定是否执行"
-                : "在这里发消息将直接接管该执行助手，秘书自动调度会退避"}
+                : "在这里发消息将直接与该驻场同事对话，秘书自动调度会退避"}
             </p>
           </div>
         ) : null}
 
         <ol className="flex flex-col gap-3.5">
-          {entries.map((entry) => {
+          {timelineItems.map((item) => {
+            if (item.itemKind === "subagent") {
+              return (
+                <InlineSubagentStepCard
+                  key={`sub-${item.subagent.threadId}`}
+                  subagent={item.subagent}
+                />
+              );
+            }
+            const { entry } = item;
             if (entry.kind === "execution_unit") {
               return (
                 <TimelineExecutionUnit
@@ -214,34 +336,35 @@ export function TimelineView({
                 />
               );
             }
-            if (entry.kind === "user_message") {
+            if (entry.msg.author === "user") {
               return (
                 <TimelineUserMessage
                   key={entry.key}
-                  entryKey={entry.key}
                   msg={entry.msg}
-                  isWorkerSession={isWorkerSession}
-                  firstUserEntryKey={firstUserEntryKey}
                   isHighlighted={highlightedMessageId === entry.msg.id}
                   rewound={isRewoundMsg(entry.msg.id)}
                 />
               );
             }
+            const assistantMsg = entry.msg;
             return (
               <TimelineAssistantMessage
                 key={entry.key}
-                msg={entry.msg}
-                authorLabel={isDispatcherView ? "助手" : "任务执行"}
-                isHighlighted={highlightedMessageId === entry.msg.id}
-                rewound={isRewoundMsg(entry.msg.id)}
+                msg={assistantMsg}
+                turnDurationMs={computeTurnDurationMs(
+                  runById.get(assistantMsg.runId),
+                  assistantMsg.createdAt,
+                )}
+                turnReceipts={receiptsByRunId.get(assistantMsg.runId) ?? []}
+                isHighlighted={highlightedMessageId === assistantMsg.id}
+                rewound={isRewoundMsg(assistantMsg.id)}
               />
             );
           })}
         </ol>
 
-        {activeLiveStream ? <TimelineLiveStream stream={activeLiveStream} /> : null}
+        {activeLiveStream ? <LiveStreamGlassBubble stream={activeLiveStream} /> : null}
 
-        {/* Inline Approval Cards */}
         {isDispatcherView && approvalItems.length > 0 ? (
           <div className="space-y-2.5 pt-1">
             {approvalItems.map((item) => {
@@ -288,10 +411,13 @@ export function TimelineView({
           </div>
         ) : null}
 
-        {/* Compact Single-Strip Active Worker Dock (Chrome-Reduced) */}
-        {isSecretaryView && activeWorkers.length > 0 ? (
-          <div className="mt-1 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3">
-            {activeWorkers.map(({ worker, topic }) => {
+        {/* Denoised Secretary Bottom Status Dock: Active In-Roster Coworkers + Max 1 Pill Per Active WorkflowRun */}
+        {isSecretaryView && (activeCoworkers.length > 0 || activeWorkflows.length > 0) ? (
+          <div
+            data-testid="secretary-status-dock"
+            className="mt-1 flex flex-wrap items-center gap-2 border-t border-border/60 pt-3"
+          >
+            {activeCoworkers.map(({ worker, topic }) => {
               const meta = getWorkerStateDisplay(worker);
               const workerStream = liveStreams[worker.id];
               const liveStep = workerStream?.activities.findLast((a) => a.phase === "started");
@@ -308,7 +434,9 @@ export function TimelineView({
                     className="inline-flex items-center gap-1.5 text-caption font-medium text-foreground/90 hover:text-primary"
                   >
                     <span className={`size-[7px] shrink-0 rounded-full ${meta.dotClass}`} />
-                    <span>{topic.title}</span>
+                    <span>
+                      {topic.title} · {worker.name}
+                    </span>
                     {liveStep ? (
                       <span
                         data-testid="live-activity-indicator"
@@ -325,6 +453,29 @@ export function TimelineView({
                 </div>
               );
             })}
+
+            {activeWorkflows.map(({ run, topic }) => (
+              <div
+                key={run.id}
+                data-testid={`workflow-capsule-${run.id}`}
+                data-status={run.status}
+                className="flex flex-wrap items-center gap-1.5 rounded-xl border border-primary/20 bg-primary/[0.06] px-2.5 py-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => onInspectWorkflow?.(topic.id, run.id)}
+                  className="inline-flex items-center gap-1.5 text-caption font-medium text-foreground/90 hover:text-primary"
+                >
+                  <GitBranch size={11} className="shrink-0 text-primary" />
+                  <span>
+                    {topic.title} · {run.title}
+                  </span>
+                  <span className="text-[11px] font-normal text-primary">
+                    {WORKFLOW_RUN_STATUS_LABEL[run.status]}
+                  </span>
+                </button>
+              </div>
+            ))}
           </div>
         ) : null}
 
@@ -333,10 +484,6 @@ export function TimelineView({
     </div>
   );
 }
-
-type TimelineEntries = ReturnType<typeof projectTimelineEntries>;
-type ExecutionUnitEntry = Extract<TimelineEntries[number], { kind: "execution_unit" }>;
-type MessageEntry = Extract<TimelineEntries[number], { kind: "user_message" }>["msg"];
 
 function TimelineExecutionUnit({
   entry,
@@ -392,7 +539,7 @@ function TimelineExecutionUnit({
   const latestActivity =
     workerStream?.activities.findLast((a) => a.phase === "started") ??
     workerStream?.activities[workerStream.activities.length - 1];
-  const ts = timeFormatter.format(new Date((updatesMsg ?? dispatchMsg)?.createdAt ?? Date.now()));
+  const ts = formatTimeHMS((updatesMsg ?? dispatchMsg)?.createdAt ?? Date.now());
 
   return (
     <li className="list-none">
@@ -424,7 +571,8 @@ function TimelineExecutionUnit({
               <span className="flex min-w-0 items-center gap-1.5 truncate">
                 {updatesExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <span className="truncate">
-                  后台回传：{stripInternalTaskJargon(updates.summary)}
+                  {SENDER_KIND_LABEL[updatesMsg.senderKind]}回传：
+                  {stripInternalTaskJargon(updates.summary)}
                 </span>
               </span>
               <span className="tabular-nums shrink-0 text-[11px] text-faint-foreground">{ts}</span>
@@ -680,52 +828,49 @@ function TimelineLearnedMemories({
 }
 
 function TimelineUserMessage({
-  entryKey,
   msg,
-  isWorkerSession,
-  firstUserEntryKey,
   isHighlighted,
   rewound,
 }: {
-  entryKey: string;
-  msg: MessageEntry;
-  isWorkerSession: boolean;
-  firstUserEntryKey: string | null;
+  msg: UserMessage;
   isHighlighted: boolean;
   rewound: boolean;
 }) {
-  const timestamp = timeFormatter.format(new Date(msg.createdAt));
-  const isOpeningDispatch =
-    isWorkerSession && (entryKey === firstUserEntryKey || /^<desk-brief\b/i.test(msg.text.trim()));
-  const displayText = isOpeningDispatch
+  const timestamp = formatTimeHMS(msg.createdAt);
+  const senderLabel = SENDER_KIND_LABEL[msg.senderKind];
+  const hasDeskBriefEnvelope = /^<desk-brief\b/i.test(msg.text.trim());
+  const isSystemDispatch = msg.senderKind !== "user" || hasDeskBriefEnvelope;
+  const displayText = hasDeskBriefEnvelope
     ? formatOpeningDispatchText(msg.text)
     : stripInternalTaskJargon(msg.text);
+
   return (
     <li
       data-message-id={msg.id}
+      data-sender-kind={msg.senderKind}
       data-rewound={rewound ? "true" : undefined}
-      data-testid={isOpeningDispatch ? "worker-opening-dispatch-card" : undefined}
-      className={`flex list-none flex-col ${isOpeningDispatch ? "items-start" : "items-end"} ${rewound ? "opacity-50" : ""}`}
+      data-testid={isSystemDispatch ? "worker-opening-dispatch-card" : undefined}
+      className={`flex list-none flex-col ${isSystemDispatch ? "items-start" : "items-end"} ${rewound ? "opacity-50" : ""}`}
     >
       <div
         className={`${
-          isOpeningDispatch
+          isSystemDispatch
             ? "w-full max-w-[92%] border border-primary/20 bg-primary/[0.04] px-4 py-3 text-foreground"
             : "max-w-[82%] bg-chat-user px-4 py-2.5 text-chat-user-foreground"
         } rounded-2xl text-body-sm leading-relaxed wrap-anywhere transition ${
           isHighlighted ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
         }`}
       >
-        {isOpeningDispatch ? (
+        {isSystemDispatch ? (
           <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-primary">
             <Sparkles size={12} className="shrink-0" />
-            <span>秘书派发指令</span>
+            <span>{senderLabel}</span>
           </div>
         ) : null}
-        <div className={isOpeningDispatch ? "whitespace-pre-wrap" : undefined}>{displayText}</div>
+        <div className={isSystemDispatch ? "whitespace-pre-wrap" : undefined}>{displayText}</div>
       </div>
       <span className="tabular-nums mt-1 px-1 text-[11px] text-faint-foreground">
-        {isOpeningDispatch ? "秘书派发指令" : "你"} · {timestamp}
+        {senderLabel} · {timestamp}
         {rewound ? " · 已回退（模型不再读取）" : ""}
       </span>
     </li>
@@ -734,23 +879,37 @@ function TimelineUserMessage({
 
 function TimelineAssistantMessage({
   msg,
-  authorLabel,
+  turnDurationMs,
+  turnReceipts,
   isHighlighted,
   rewound,
 }: {
-  msg: MessageEntry;
-  authorLabel: string;
+  msg: AssistantMessage;
+  turnDurationMs: number | null;
+  turnReceipts: readonly DeskTurnToolReceipt[];
   isHighlighted: boolean;
   rewound: boolean;
 }) {
-  const timestamp = timeFormatter.format(new Date(msg.createdAt));
+  const timestamp = formatTimeHMS(msg.createdAt);
+  const senderLabel = SENDER_KIND_LABEL[msg.senderKind];
   const cleanedReply = stripInternalTaskJargon(msg.text);
+
   return (
     <li
       data-message-id={msg.id}
+      data-sender-kind={msg.senderKind}
+      data-run-id={msg.runId}
       data-rewound={rewound ? "true" : undefined}
       className={`group/msg flex list-none flex-col items-start ${rewound ? "opacity-50" : ""}`}
     >
+      <div className="w-full max-w-[92%]">
+        <CollapsedThinkingBlock
+          blockId={msg.id}
+          thinkingText={msg.thinkingText}
+          durationMs={turnDurationMs}
+        />
+      </div>
+
       <div
         className={`w-full max-w-[92%] rounded-xl py-0.5 text-foreground transition ${
           isHighlighted ? "bg-primary/10 px-2.5 ring-1 ring-primary/40" : ""
@@ -760,42 +919,15 @@ function TimelineAssistantMessage({
           <Markdown remarkPlugins={[remarkBreaks]}>{cleanedReply}</Markdown>
         </div>
       </div>
+
+      <TurnToolReceiptsBar runId={msg.runId} receipts={turnReceipts} />
+
       <div className="mt-1 flex items-center gap-2 px-0.5 text-[11px] text-faint-foreground">
         <span className="tabular-nums">
-          {authorLabel} · {timestamp}
+          {senderLabel} · {timestamp}
           {rewound ? " · 已回退（模型不再读取）" : ""}
         </span>
       </div>
     </li>
-  );
-}
-
-function TimelineLiveStream({ stream }: { stream: LiveThreadStream }) {
-  return (
-    <div data-testid="live-stream-bubble" className="py-1">
-      {stream.activities.length > 0 ? (
-        <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          {stream.activities.slice(-3).map((step) => (
-            <span
-              key={step.id}
-              data-testid={step.phase === "started" ? "live-activity-indicator" : undefined}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                step.phase === "started"
-                  ? "bg-primary/12 text-primary"
-                  : "bg-secondary text-muted-foreground"
-              }`}
-            >
-              {step.phase === "started" ? <Loader2 size={11} className="animate-spin" /> : null}
-              <span>{step.phrase}</span>
-            </span>
-          ))}
-        </div>
-      ) : null}
-      {stream.text ? (
-        <div className="chat-prose text-foreground">
-          <Markdown remarkPlugins={[remarkBreaks]}>{stream.text}</Markdown>
-        </div>
-      ) : null}
-    </div>
   );
 }

@@ -12,6 +12,7 @@ import {
 import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { canonicalizeExecArgv } from "../../../dist/governance/exec-argv.js";
 import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js";
+import { RoleToolPolicy } from "../../../dist/governance/tool-gate.js";
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
 import { WORKFLOW_PRESETS } from "../../../dist/governance/workflow-presets.js";
 import {
@@ -1106,7 +1107,6 @@ function verifyPrefixCacheByteImmutability() {
           topicId: "topic-i5",
           topicTitle: s.topicTitle,
           workerName: `Worker-${s.branchKey}`,
-          stages: ["实现", "验核"],
           isHumanTurn: false,
         },
         systemPrompt: WORKER_SYSTEM_PROMPT,
@@ -1124,10 +1124,157 @@ function verifyPrefixCacheByteImmutability() {
   );
 }
 
+function verifyYamlPresetsAndAgentTypeToolGateInvariants() {
+  // 1. arena-compare prepare node must be locked to scout + readonly_shared
+  const arenaBp = WORKFLOW_PRESETS.build("arena-compare", {
+    title: "赛马契约校验",
+    verifyCommand: "node verify.mjs",
+  });
+  const prepareNode = arenaBp.nodes.find((n) => n.nodeId === "prepare");
+  assert.equal(prepareNode?.kind, "task");
+  assert.equal(prepareNode?.agentType, "scout");
+  assert.equal(prepareNode?.sandboxMode, "readonly_shared");
+
+  // 2. Project -> Global -> Builtin YAML blueprint loader + static validation
+  const root = mkdtempSync(join(tmpdir(), "mgb-yaml-preset-"));
+  try {
+    const wsDir = join(root, "ws");
+    const globalDir = join(root, "global-wf");
+    mkdirSync(join(wsDir, ".grokbot", "workflows"), { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+
+    const globalYaml = [
+      'title: "全局巡检: {{target|默认模块}}"',
+      "entryNodeId: inspect",
+      "autoPromoteOnVerify: false",
+      "nodes:",
+      "  - kind: task",
+      "    nodeId: inspect",
+      "    title: 只读巡检",
+      "    agentType: scout",
+      "    sandboxMode: readonly_shared",
+      "    promptTemplate: |",
+      "      只读巡检目标: {{target|默认模块}}",
+      `      附加参数: ${"$"}{extra|none}`,
+      "edges: []",
+    ].join("\n");
+    writeFileSync(join(globalDir, "nightly-audit.yaml"), globalYaml, "utf8");
+
+    const fromGlobal = WORKFLOW_PRESETS.resolve({
+      presetId: "nightly-audit",
+      workspacePath: wsDir,
+      globalWorkflowsDir: globalDir,
+      args: { target: "auth-gateway", extra: "strict" },
+    });
+    assert.equal(fromGlobal.ok, true);
+    assert.equal(fromGlobal.presetSource, "global");
+    assert.equal(fromGlobal.blueprint.title, "全局巡检: auth-gateway");
+    assert(fromGlobal.blueprint.nodes[0].promptTemplate.includes("auth-gateway"));
+    assert(fromGlobal.blueprint.nodes[0].promptTemplate.includes("strict"));
+
+    // Project override shadows global preset of same slug
+    const projectYaml = globalYaml.replace("全局巡检:", "项目级覆盖:");
+    writeFileSync(join(wsDir, ".grokbot", "workflows", "nightly-audit.yaml"), projectYaml, "utf8");
+    const fromProject = WORKFLOW_PRESETS.resolve({
+      presetId: "nightly-audit",
+      workspacePath: wsDir,
+      globalWorkflowsDir: globalDir,
+      args: { target: "billing-core" },
+    });
+    assert.equal(fromProject.ok, true);
+    assert.equal(fromProject.presetSource, "project");
+    assert.equal(fromProject.blueprint.title, "项目级覆盖: billing-core");
+
+    // Static rejection of scout + cow_isolated sandbox in external YAML
+    const illegalYaml = [
+      "title: 非法探子写沙箱",
+      "entryNodeId: bad_scout",
+      "nodes:",
+      "  - kind: task",
+      "    nodeId: bad_scout",
+      "    title: 越权探子",
+      "    agentType: scout",
+      "    sandboxMode: cow_isolated",
+      "    promptTemplate: 尝试写沙箱",
+      "edges: []",
+    ].join("\n");
+    writeFileSync(join(wsDir, ".grokbot", "workflows", "bad-scout.yaml"), illegalYaml, "utf8");
+    const badRes = WORKFLOW_PRESETS.resolve({
+      presetId: "bad-scout",
+      workspacePath: wsDir,
+      globalWorkflowsDir: globalDir,
+    });
+    assert.equal(badRes.ok, false);
+    assert(badRes.errors.some((e) => e.code === "incompatible_agent_sandbox"));
+  } finally {
+    rmSync(root, RM_OPTS);
+  }
+
+  // 3. Deterministic RoleToolPolicy gates for scout/reviewer, tester writeScope, and workflowRunId depth cap
+  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+  for (const roAgent of ["scout", "reviewer"]) {
+    for (const deniedTool of [
+      "write_project_file",
+      "edit_project_file",
+      "run_project_script",
+      "memory_upsert",
+      "spawn_subagent",
+    ]) {
+      const dec = RoleToolPolicy.evaluate({
+        sessionKind: "subagent",
+        agentType: roAgent,
+        trustLevel: "delegated",
+        toolName: deniedTool,
+        args: { path: "tests/a.test.ts" },
+        actorTopicId: "t1",
+        capabilityRegistry: registry,
+      });
+      assert.equal(dec.allowed, false, `${roAgent} must hard-deny ${deniedTool}`);
+    }
+  }
+
+  const testerAllow = RoleToolPolicy.evaluate({
+    sessionKind: "coworker",
+    agentType: "tester",
+    trustLevel: "human",
+    toolName: "write_project_file",
+    args: { path: "tests/auth/login.spec.ts", content: "ok" },
+    actorTopicId: "t1",
+    capabilityRegistry: registry,
+  });
+  assert.equal(testerAllow.allowed, true);
+
+  const testerDeny = RoleToolPolicy.evaluate({
+    sessionKind: "coworker",
+    agentType: "tester",
+    trustLevel: "human",
+    toolName: "edit_project_file",
+    args: { path: "src/governance/tool-gate.ts", oldText: "a", newText: "b" },
+    actorTopicId: "t1",
+    capabilityRegistry: registry,
+  });
+  assert.equal(testerDeny.allowed, false);
+  assert.equal(testerDeny.code, "write_scope_forbidden");
+
+  const wfNestedDeny = RoleToolPolicy.evaluate({
+    sessionKind: "subagent",
+    agentType: "worker",
+    workflowRunId: "wf-run-1",
+    trustLevel: "delegated",
+    toolName: "spawn_subagent",
+    args: { mode: "scout", brief: "套娃", prompt: "套娃" },
+    actorTopicId: "t1",
+    capabilityRegistry: registry,
+  });
+  assert.equal(wfNestedDeny.allowed, false);
+  assert.equal(wfNestedDeny.code, "workflow_nested_spawn_forbidden");
+}
+
 export default async function verifyWorkflowDagInvariants() {
   verifyStaticDagAndTerminationInvariants();
   verifyGateAndBoundedLoopInvariants();
   verifyQuietRailInvariants();
   await verifyBoundedExecSemaphoreAndTimeout();
   verifyPrefixCacheByteImmutability();
+  verifyYamlPresetsAndAgentTypeToolGateInvariants();
 }

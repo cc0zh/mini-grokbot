@@ -81,18 +81,24 @@ try {
       const worker = store.createWorkerSession({
         id: "worker-interview-demo",
         topicId: "topic-interview",
-        name: "岗位面试准备-Worker",
+        name: "岗位面试准备-驻场同事",
+        sessionKind: "coworker",
+        agentType: "general",
         parentThreadId: "secretary",
         workerState: "done",
       });
       const started = store.startRun({
         threadId: worker.id,
         submissionId: "demo-seed-interview-v1",
+        ownerKind: "secretary",
+        senderKind: "secretary",
         userText: "整理 AI Agent 与后端系统设计面试冲刺要点",
       });
       store.completeRun({
         threadId: worker.id,
         runId: started.runId,
+        senderKind: "coworker",
+        thinkingText: "梳理高并发限流、幂等提交状态机与 ToolGate 物理拦截要点。",
         replyText: "已生成「岗位面试准备」冲刺要点总结。",
       });
       store.saveWorkerReceipt(

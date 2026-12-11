@@ -134,7 +134,7 @@ export function searchMemoryItemsForSnapshot(
     query: string;
     scope?: "all" | "global" | "topic";
     topicId?: string;
-    actorRole: "secretary" | "standalone" | "worker";
+    actorRole: "secretary" | "coworker" | "subagent";
     actorTopicId?: string;
     includeSuperseded?: boolean;
     limit?: number;
@@ -144,7 +144,7 @@ export function searchMemoryItemsForSnapshot(
   | { ok: false; code: "cross_topic_denied" | "invalid_request" } {
   const scope = input.scope ?? "all";
   let effectiveTopicId = input.topicId;
-  if (input.actorRole === "worker") {
+  if (input.actorRole !== "secretary") {
     if (!input.actorTopicId) return { ok: false, code: "cross_topic_denied" };
     if (input.topicId && input.topicId !== input.actorTopicId) {
       return { ok: false, code: "cross_topic_denied" };
@@ -160,7 +160,7 @@ export function searchMemoryItemsForSnapshot(
     limit: Math.min(20, Math.max(1, input.limit ?? 10)),
   });
   const filtered =
-    input.actorRole === "worker"
+    input.actorRole !== "secretary"
       ? items.filter((item) => item.scope === "global" || item.topicId === input.actorTopicId)
       : items;
   return { ok: true, items: filtered.map(toSummaryItem) };

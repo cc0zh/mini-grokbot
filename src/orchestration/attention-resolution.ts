@@ -109,7 +109,7 @@ function resolveResumePlan(
       resolveStatus: "dismissed",
       resetRetry: true,
       beforeResolve: () =>
-        ctx.store.tasks.update(topic.stages, workerId, {
+        ctx.store.tasks.update([], workerId, {
           bounce: true,
           note: `打回重做：${rejectNote}`,
         }),
@@ -191,7 +191,7 @@ export function resolveAttentionItemOp(
     if (item.type === "READY_FOR_REVIEW" && decision === "resolve" && item.workerSessionId) {
       const topic = ctx.store.getTopic(item.topicId);
       if (topic) {
-        ctx.store.tasks.update(topic.stages, item.workerSessionId, {
+        ctx.store.tasks.update([], item.workerSessionId, {
           markDone: true,
           note: note?.trim() ? `验收通过：${note.trim()}` : "用户已验收通过",
         });

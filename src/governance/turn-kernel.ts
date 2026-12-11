@@ -179,7 +179,7 @@ function decideHumanAdmission(
   const prefersSteerOrQueue =
     command.mode === "steer" ||
     snapshot.activeRun.ownerKind === "human" ||
-    (snapshot.sessionKind === "worker" && Boolean(snapshot.hasLiveHandle));
+    (snapshot.sessionKind !== "secretary" && Boolean(snapshot.hasLiveHandle));
   if (prefersSteerOrQueue) {
     return snapshot.canSteerLive ? { kind: "steered_live" } : { kind: "queued_turn" };
   }

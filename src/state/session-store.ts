@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type AgentType,
   type AssistantMessage,
   type AttentionItem,
   type AttentionItemType,
@@ -8,7 +9,7 @@ import {
   type CapabilityPackId,
   type EpochFenceToken,
   type Message,
-  messageSchema,
+  type MessageSenderKind,
   type Run,
   type RunFailure,
   type RunOwnerKind,
@@ -28,13 +29,43 @@ import {
   workerReceiptSchema,
   workerSessionSchema,
 } from "../contracts/index.js";
-import { nowIso, secretaryFromRow, workerFromRow } from "./row-mappers.js";
+import {
+  messageFromRow,
+  nowIso,
+  type Row,
+  secretaryFromRow,
+  workerFromRow,
+} from "./row-mappers.js";
 import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 import { TopicStore } from "./topic-store.js";
 
 export type FencedCommitResult<T> =
   | { committed: true; value: T }
   | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
+
+function inferDefaultUserSenderKind(
+  ownerKind: RunOwnerKind | undefined,
+  userText: string,
+): MessageSenderKind {
+  const trimmed = userText.trim();
+  if (trimmed.startsWith("<desk-updates")) {
+    if (/kind="workflow_/.test(trimmed)) return "workflow";
+    return "coworker";
+  }
+  if (ownerKind === "human") return "user";
+  if (ownerKind === "secretary") return "secretary";
+  if (ownerKind === "schedule") return "secretary";
+  return "user";
+}
+
+function inferDefaultAssistantSenderKind(row: Row | undefined): MessageSenderKind {
+  if (!row) return "coworker";
+  if (row.session_kind === "secretary") return "secretary";
+  if (row.session_kind === "subagent") {
+    return row.workflow_run_id ? "workflow" : "subagent";
+  }
+  return "coworker";
+}
 
 /** Sole SQL write mutations for the threads table (Write Fan-in = 1). */
 export const threadMutations = Object.freeze({
@@ -52,6 +83,14 @@ export const threadMutations = Object.freeze({
        SET meta_json = ?, last_heartbeat_at = ?, undelivered_completion = ?, updated_at = ?
        WHERE id = ?`,
     ).run(metaJson, lastHeartbeatAt, undeliveredCompletion ? 1 : 0, updatedAt, taskId);
+  },
+
+  updateMetaJsonOnly(db: DatabaseSync, threadId: string, metaJson: string, ts: string): void {
+    stmt(db, "UPDATE threads SET meta_json = ?, updated_at = ? WHERE id = ?").run(
+      metaJson,
+      ts,
+      threadId,
+    );
   },
 
   touchTaskHeartbeat(db: DatabaseSync, taskId: string, ts: string): void {
@@ -75,35 +114,6 @@ export const threadMutations = Object.freeze({
     );
   },
 
-  insertStandaloneSession(
-    db: DatabaseSync,
-    session: {
-      id: string;
-      name: string;
-      topicId: string | null;
-      parentThreadId: string | null;
-      handoffSummary: string | null;
-      createdAt: string;
-      updatedAt: string;
-    },
-  ): void {
-    stmt(
-      db,
-      `INSERT INTO threads (
-         id, name, session_kind, topic_id, parent_thread_id, worker_state,
-         last_receipt_json, handoff_summary, handoff_boundary_msg_id, depth, archived_at, created_at, updated_at
-       ) VALUES (?, ?, 'standalone', ?, ?, NULL, NULL, ?, NULL, 0, NULL, ?, ?)`,
-    ).run(
-      session.id,
-      session.name,
-      session.topicId,
-      session.parentThreadId,
-      encodeText(session.handoffSummary ?? ""),
-      session.createdAt,
-      session.updatedAt,
-    );
-  },
-
   setHandoffBoundary(
     db: DatabaseSync,
     threadId: string,
@@ -117,14 +127,6 @@ export const threadMutations = Object.freeze({
        SET handoff_summary = ?, handoff_boundary_msg_id = ?, updated_at = ?
        WHERE id = ?`,
     ).run(encodeText(handoffSummary), boundaryMsgId, ts, threadId);
-  },
-
-  archiveStandaloneSession(db: DatabaseSync, threadId: string, ts: string): void {
-    stmt(db, "UPDATE threads SET archived_at = ?, updated_at = ? WHERE id = ?").run(
-      ts,
-      ts,
-      threadId,
-    );
   },
 
   setAutoRetryCount(db: DatabaseSync, workerSessionId: string, count: number, ts: string): void {
@@ -179,6 +181,7 @@ export class SessionStore {
       id: "secretary",
       name,
       sessionKind: "secretary",
+      agentType: "general",
       topicId: null,
       parentThreadId: null,
       workerState: null,
@@ -187,8 +190,10 @@ export class SessionStore {
     });
     stmt(
       this.db,
-      `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, depth, created_at, updated_at)
-       VALUES (?, ?, 'secretary', NULL, NULL, NULL, NULL, 0, ?, ?)`,
+      `INSERT INTO threads (
+         id, name, session_kind, agent_type, topic_id, parent_thread_id,
+         workflow_run_id, workflow_node_id, dismissed_at, worker_state, last_receipt_json, depth, created_at, updated_at
+       ) VALUES (?, ?, 'secretary', 'general', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, ?, ?)`,
     ).run(session.id, session.name, ts, ts);
     return session;
   }
@@ -201,26 +206,49 @@ export class SessionStore {
     return row ? secretaryFromRow(row) : null;
   }
 
+  countActiveCoworkers(topicId: string): number {
+    const row = stmt(
+      this.db,
+      "SELECT COUNT(*) AS cnt FROM threads WHERE topic_id = ? AND session_kind = 'coworker' AND dismissed_at IS NULL",
+    ).get(topicId);
+    return Number(row?.cnt ?? 0);
+  }
+
   createWorkerSession(input: {
     id?: string;
     topicId: string;
     name: string;
+    sessionKind?: "coworker" | "subagent";
+    agentType?: AgentType;
     parentThreadId?: string | null;
+    workflowRunId?: string | null;
+    workflowNodeId?: string | null;
     workerState?: WorkerState;
     depth?: number;
     activeSnapshotId?: string | null;
     allowedPacks?: readonly CapabilityPackId[] | null;
   }): WorkerSession {
     const ts = nowIso();
+    const isManagedWorkflowNode = Boolean(input.workflowRunId && input.workflowNodeId);
+    const resolvedDepth = input.depth ?? (isManagedWorkflowNode ? 1 : 1);
+    const resolvedSessionKind: "coworker" | "subagent" =
+      input.sessionKind ?? (isManagedWorkflowNode || resolvedDepth >= 2 ? "subagent" : "coworker");
+    const resolvedAgentType: AgentType =
+      input.agentType ?? (resolvedSessionKind === "subagent" ? "worker" : "general");
     const worker = workerSessionSchema.parse({
       id: input.id ?? randomUUID(),
       name: input.name,
-      sessionKind: "worker",
+      sessionKind: resolvedSessionKind,
+      agentType: resolvedAgentType,
       topicId: input.topicId,
       parentThreadId: input.parentThreadId ?? null,
+      workflowRunId: isManagedWorkflowNode ? (input.workflowRunId ?? null) : null,
+      workflowNodeId: isManagedWorkflowNode ? (input.workflowNodeId ?? null) : null,
+      dismissedAt: null,
+      handoffSummary: null,
       workerState: input.workerState ?? "idle",
       lastReceipt: null,
-      depth: input.depth ?? 1,
+      depth: resolvedDepth,
       activeSnapshotId: input.activeSnapshotId ?? null,
       allowedPacks: input.allowedPacks ? [...input.allowedPacks] : null,
       createdAt: ts,
@@ -229,14 +257,19 @@ export class SessionStore {
     stmt(
       this.db,
       `INSERT INTO threads (
-         id, name, session_kind, topic_id, parent_thread_id, worker_state,
+         id, name, session_kind, agent_type, topic_id, parent_thread_id,
+         workflow_run_id, workflow_node_id, dismissed_at, worker_state,
          last_receipt_json, depth, active_snapshot_id, allowed_packs_json, created_at, updated_at
-       ) VALUES (?, ?, 'worker', ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?)`,
     ).run(
       worker.id,
       worker.name,
+      worker.sessionKind,
+      worker.agentType,
       worker.topicId,
       worker.parentThreadId,
+      worker.workflowRunId,
+      worker.workflowNodeId,
       worker.workerState,
       worker.depth,
       worker.activeSnapshotId,
@@ -247,11 +280,28 @@ export class SessionStore {
     return worker;
   }
 
+  dismissCoworker(workerSessionId: string, dismissedAtMs = Date.now()): WorkerSession | null {
+    const ts = nowIso();
+    const row = stmt(
+      this.db,
+      `UPDATE threads
+       SET dismissed_at = COALESCE(dismissed_at, ?),
+           worker_state = CASE WHEN worker_state = 'running' THEN 'paused' ELSE worker_state END,
+           archived_at = COALESCE(archived_at, ?),
+           updated_at = ?
+       WHERE id = ? AND session_kind = 'coworker'
+       RETURNING *`,
+    ).get(Math.max(0, Math.trunc(dismissedAtMs)), ts, ts, workerSessionId);
+    return row ? workerFromRow(row) : null;
+  }
+
   updateWorkerSnapshotBinding(
     workerSessionId: string,
     patch: {
       activeSnapshotId?: string | null;
       allowedPacks?: readonly CapabilityPackId[] | null;
+      agentType?: AgentType;
+      workflowNodeId?: string | null;
     },
   ): WorkerSession | null {
     const existing = this.getWorkerSession(workerSessionId);
@@ -264,14 +314,19 @@ export class SessionStore {
           ? [...patch.allowedPacks]
           : null
         : existing.allowedPacks;
+    const nextAgentType = patch.agentType ?? existing.agentType;
+    const nextNodeId =
+      patch.workflowNodeId !== undefined ? patch.workflowNodeId : existing.workflowNodeId;
     const row = stmt(
       this.db,
       `UPDATE threads
-       SET active_snapshot_id = ?, allowed_packs_json = ?, updated_at = ?
-       WHERE id = ? AND session_kind = 'worker' RETURNING *`,
+       SET active_snapshot_id = ?, allowed_packs_json = ?, agent_type = ?, workflow_node_id = ?, updated_at = ?
+       WHERE id = ? AND session_kind IN ('coworker', 'subagent') RETURNING *`,
     ).get(
       nextSnapshotId,
       nextAllowedPacks ? JSON.stringify(nextAllowedPacks) : null,
+      nextAgentType,
+      nextNodeId,
       nowIso(),
       workerSessionId,
     );
@@ -297,32 +352,71 @@ export class SessionStore {
       this.db,
       `SELECT t.*,
               COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
-       FROM threads t WHERE t.id = ? AND t.session_kind = 'worker'`,
+       FROM threads t WHERE t.id = ? AND t.session_kind IN ('coworker', 'subagent')`,
     ).get(workerSessionId);
     return row ? workerFromRow(row) : null;
   }
 
-  listWorkerSessions(topicId?: string): WorkerSession[] {
+  listWorkerSessions(
+    topicId?: string,
+    options?: { includeSubagents?: boolean; includeDismissed?: boolean },
+  ): WorkerSession[] {
+    const includeSubagents = Boolean(options?.includeSubagents);
+    const includeDismissed = Boolean(options?.includeDismissed);
+    const kindClause = includeSubagents
+      ? "t.session_kind IN ('coworker', 'subagent')"
+      : "t.session_kind = 'coworker'";
+    const dismissedClause = includeDismissed ? "" : " AND t.dismissed_at IS NULL";
     const rows = topicId
       ? stmt(
           this.db,
           `SELECT t.*,
                   COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
-           FROM threads t WHERE t.session_kind = 'worker' AND t.topic_id = ? ORDER BY t.rowid`,
+           FROM threads t
+           WHERE ${kindClause}${dismissedClause} AND t.topic_id = ?
+           ORDER BY t.rowid`,
         ).all(topicId)
       : stmt(
           this.db,
           `SELECT t.*,
                   COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
-           FROM threads t WHERE t.session_kind = 'worker' ORDER BY t.rowid`,
+           FROM threads t
+           WHERE ${kindClause}${dismissedClause}
+           ORDER BY t.rowid`,
         ).all();
     return rows.map(workerFromRow);
+  }
+
+  listSubagentSessionsByParent(parentThreadId: string): WorkerSession[] {
+    return stmt(
+      this.db,
+      `SELECT t.*,
+              COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
+       FROM threads t
+       WHERE t.session_kind = 'subagent' AND t.workflow_run_id IS NULL AND t.parent_thread_id = ?
+       ORDER BY t.rowid ASC`,
+    )
+      .all(parentThreadId)
+      .map(workerFromRow);
+  }
+
+  listWorkflowNodeSessions(workflowRunId: string): WorkerSession[] {
+    return stmt(
+      this.db,
+      `SELECT t.*,
+              COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
+       FROM threads t
+       WHERE t.session_kind = 'subagent' AND t.workflow_run_id = ?
+       ORDER BY t.rowid ASC`,
+    )
+      .all(workflowRunId)
+      .map(workerFromRow);
   }
 
   updateWorkerState(workerSessionId: string, state: WorkerState): WorkerSession | null {
     const row = stmt(
       this.db,
-      "UPDATE threads SET worker_state = ?, updated_at = ? WHERE id = ? AND session_kind = 'worker' RETURNING *",
+      "UPDATE threads SET worker_state = ?, updated_at = ? WHERE id = ? AND session_kind IN ('coworker', 'subagent') RETURNING *",
     ).get(state, nowIso(), workerSessionId);
     return row ? workerFromRow(row) : null;
   }
@@ -335,7 +429,7 @@ export class SessionStore {
     const validated = workerReceiptSchema.parse(receipt);
     const row = stmt(
       this.db,
-      "UPDATE threads SET worker_state = ?, last_receipt_json = ?, updated_at = ? WHERE id = ? AND session_kind = 'worker' RETURNING *",
+      "UPDATE threads SET worker_state = ?, last_receipt_json = ?, updated_at = ? WHERE id = ? AND session_kind IN ('coworker', 'subagent') RETURNING *",
     ).get(nextState, JSON.stringify(validated), nowIso(), workerSessionId);
     return row ? workerFromRow(row) : null;
   }
@@ -343,22 +437,19 @@ export class SessionStore {
   listMessages(threadId: string): Message[] {
     return stmt(
       this.db,
-      "SELECT id, role, text, created_at, run_id FROM messages WHERE thread_id = ? ORDER BY position",
+      "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM messages WHERE thread_id = ? ORDER BY position",
     )
       .all(threadId)
-      .map((row) =>
-        messageSchema.parse(
-          row.role === "user"
-            ? { author: "user", id: row.id, text: decodeText(row.text), createdAt: row.created_at }
-            : {
-                author: "assistant",
-                id: row.id,
-                runId: row.run_id,
-                text: decodeText(row.text),
-                createdAt: row.created_at,
-              },
-        ),
-      );
+      .map(messageFromRow);
+  }
+
+  listRuns(threadId: string, limit = 100): Run[] {
+    return stmt(
+      this.db,
+      "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at ASC, rowid ASC LIMIT ?",
+    )
+      .all(threadId, Math.min(500, Math.max(1, limit)))
+      .map((row) => this.mapRunRow(row));
   }
 
   hasThread(threadId: string): boolean {
@@ -383,12 +474,7 @@ export class SessionStore {
     return row ? String(row.id) : null;
   }
 
-  getLatestRun(threadId: string): Run | null {
-    const row = stmt(
-      this.db,
-      "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at DESC, id DESC LIMIT 1",
-    ).get(threadId);
-    if (!row) return null;
+  private mapRunRow(row: Row): Run {
     const base = {
       id: row.id,
       inputMessageId: row.input_message_id,
@@ -409,6 +495,14 @@ export class SessionStore {
     });
   }
 
+  getLatestRun(threadId: string): Run | null {
+    const row = stmt(
+      this.db,
+      "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at DESC, id DESC LIMIT 1",
+    ).get(threadId);
+    return row ? this.mapRunRow(row) : null;
+  }
+
   findRunBySubmission(threadId: string, submissionId: string) {
     const row = stmt(
       this.db,
@@ -417,29 +511,56 @@ export class SessionStore {
     if (!row) return null;
     const inputRow = stmt(
       this.db,
-      "SELECT id, text, created_at FROM messages WHERE thread_id = ? AND id = ?",
+      "SELECT id, sender_kind, text, created_at FROM messages WHERE thread_id = ? AND id = ?",
     ).get(threadId, String(row.input_message_id));
     if (!inputRow) return null;
     const inputMessage = userMessageSchema.parse({
       author: "user",
       id: inputRow.id,
+      senderKind: inputRow.sender_kind ?? "user",
       text: decodeText(inputRow.text),
       createdAt: inputRow.created_at,
     });
     const assistantRow = stmt(
       this.db,
-      "SELECT id, text, created_at, run_id FROM messages WHERE thread_id = ? AND run_id = ? AND role = 'assistant' ORDER BY position DESC LIMIT 1",
+      "SELECT id, role, sender_kind, text, thinking_text, created_at, run_id FROM messages WHERE thread_id = ? AND run_id = ? AND role = 'assistant' ORDER BY position DESC LIMIT 1",
     ).get(threadId, String(row.id));
     const assistantMessage = assistantRow
-      ? assistantMessageSchema.parse({
-          author: "assistant",
-          id: assistantRow.id,
-          runId: assistantRow.run_id,
-          text: decodeText(assistantRow.text),
-          createdAt: assistantRow.created_at,
-        })
+      ? assistantMessageSchema.parse(messageFromRow(assistantRow))
       : null;
     return { runId: String(row.id), status: String(row.status), inputMessage, assistantMessage };
+  }
+
+  private resolveDefaultUserSenderKind(
+    threadId: string,
+    ownerKind: RunOwnerKind,
+    userText: string,
+  ): MessageSenderKind {
+    const trimmed = userText.trim();
+    if (trimmed.startsWith("<desk-updates")) {
+      return inferDefaultUserSenderKind(ownerKind, userText);
+    }
+    if (ownerKind === "human") return "user";
+    if (ownerKind === "secretary" || ownerKind === "schedule") return "secretary";
+    const threadRow = stmt(
+      this.db,
+      "SELECT session_kind, workflow_run_id, parent_thread_id FROM threads WHERE id = ?",
+    ).get(threadId);
+    if (threadRow?.workflow_run_id != null) {
+      return "workflow";
+    }
+    if (threadRow?.session_kind === "subagent") {
+      if (threadRow.parent_thread_id != null) {
+        const parentRow = stmt(this.db, "SELECT session_kind FROM threads WHERE id = ?").get(
+          String(threadRow.parent_thread_id),
+        );
+        if (parentRow?.session_kind === "secretary") {
+          return "secretary";
+        }
+      }
+      return "coworker";
+    }
+    return "user";
   }
 
   startRun(input: {
@@ -447,19 +568,25 @@ export class SessionStore {
     submissionId: string;
     userText: string;
     ownerKind?: RunOwnerKind;
+    senderKind?: MessageSenderKind;
     reuseLatestUserMessage?: boolean;
   }): { runId: string; inputMessage: UserMessage } {
     const ts = nowIso();
+    const ownerKind: RunOwnerKind = input.ownerKind ?? "system";
+    const resolvedSenderKind =
+      input.senderKind ??
+      this.resolveDefaultUserSenderKind(input.threadId, ownerKind, input.userText);
     let inputMessage: UserMessage | undefined;
     if (input.reuseLatestUserMessage) {
       const latestMsg = stmt(
         this.db,
-        "SELECT id, role, text, created_at FROM messages WHERE thread_id = ? ORDER BY position DESC LIMIT 1",
+        "SELECT id, role, sender_kind, text, created_at FROM messages WHERE thread_id = ? ORDER BY position DESC LIMIT 1",
       ).get(input.threadId);
       if (latestMsg && latestMsg.role === "user" && decodeText(latestMsg.text) === input.userText) {
         inputMessage = userMessageSchema.parse({
           author: "user",
           id: latestMsg.id,
+          senderKind: latestMsg.sender_kind ?? resolvedSenderKind,
           text: input.userText,
           createdAt: latestMsg.created_at,
         });
@@ -469,18 +596,25 @@ export class SessionStore {
       const msgId = randomUUID();
       stmt(
         this.db,
-        `INSERT INTO messages (thread_id, id, position, role, text, created_at, run_id)
-         VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), 'user', ?, ?, NULL)`,
-      ).run(input.threadId, msgId, input.threadId, encodeText(input.userText), ts);
+        `INSERT INTO messages (thread_id, id, position, role, sender_kind, text, created_at, run_id)
+         VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), 'user', ?, ?, ?, NULL)`,
+      ).run(
+        input.threadId,
+        msgId,
+        input.threadId,
+        resolvedSenderKind,
+        encodeText(input.userText),
+        ts,
+      );
       inputMessage = userMessageSchema.parse({
         author: "user",
         id: msgId,
+        senderKind: resolvedSenderKind,
         text: input.userText,
         createdAt: ts,
       });
     }
     const runId = randomUUID();
-    const ownerKind: RunOwnerKind = input.ownerKind ?? "system";
     stmt(
       this.db,
       `INSERT INTO runs (
@@ -499,13 +633,27 @@ export class SessionStore {
     return { runId, inputMessage };
   }
 
-  completeRun(input: { threadId: string; runId: string; replyText: string }): AssistantMessage {
+  completeRun(input: {
+    threadId: string;
+    runId: string;
+    replyText: string;
+    senderKind?: MessageSenderKind;
+    thinkingText?: string | null;
+  }): AssistantMessage {
     const ts = nowIso();
+    const threadRow = stmt(
+      this.db,
+      "SELECT session_kind, workflow_run_id FROM threads WHERE id = ?",
+    ).get(input.threadId);
+    const senderKind = input.senderKind ?? inferDefaultAssistantSenderKind(threadRow);
+    const cleanedThinking = input.thinkingText?.trim() ? input.thinkingText.trim() : null;
     const message = assistantMessageSchema.parse({
       author: "assistant",
       id: randomUUID(),
       runId: input.runId,
+      senderKind,
       text: input.replyText,
+      thinkingText: cleanedThinking,
       createdAt: ts,
     });
     stmt(
@@ -514,9 +662,18 @@ export class SessionStore {
     ).run(ts, input.threadId, input.runId);
     stmt(
       this.db,
-      `INSERT INTO messages (thread_id, id, position, role, text, created_at, run_id)
-       VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), 'assistant', ?, ?, ?)`,
-    ).run(input.threadId, message.id, input.threadId, encodeText(message.text), ts, message.runId);
+      `INSERT INTO messages (thread_id, id, position, role, sender_kind, text, thinking_text, created_at, run_id)
+       VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), 'assistant', ?, ?, ?, ?, ?)`,
+    ).run(
+      input.threadId,
+      message.id,
+      input.threadId,
+      message.senderKind,
+      encodeText(message.text),
+      encodeText(cleanedThinking ?? ""),
+      ts,
+      message.runId,
+    );
     return message;
   }
 
@@ -541,7 +698,7 @@ export class SessionStore {
       this.db,
       `SELECT DISTINCT thread_id FROM runs
        WHERE status = 'running'
-         AND thread_id IN (SELECT id FROM threads WHERE session_kind IN ('secretary', 'standalone'))`,
+         AND thread_id IN (SELECT id FROM threads WHERE session_kind = 'secretary')`,
     ).all();
     const affectedThreadIds = affectedRows.map((r) => String(r.thread_id));
     stmt(
@@ -549,7 +706,7 @@ export class SessionStore {
       `UPDATE runs
        SET status = 'failed', active_exec_count = 0, ended_at = ?, failure_code = 'interrupted'
        WHERE status = 'running'
-         AND thread_id IN (SELECT id FROM threads WHERE session_kind IN ('secretary', 'standalone'))`,
+         AND thread_id IN (SELECT id FROM threads WHERE session_kind = 'secretary')`,
     ).run(ts);
     stmt(this.db, "UPDATE runs SET active_exec_count = 0 WHERE active_exec_count <> 0").run();
     return affectedThreadIds;
@@ -583,7 +740,7 @@ export class SessionStore {
       this.db,
       `SELECT r.thread_id FROM runs r
        JOIN threads t ON t.id = r.thread_id
-       WHERE r.status = 'running' AND r.owner_kind = 'human' AND t.session_kind = 'worker'`,
+       WHERE r.status = 'running' AND r.owner_kind = 'human' AND t.session_kind IN ('coworker', 'subagent')`,
     ).all();
     return new Set(rows.map((r) => String(r.thread_id)));
   }
@@ -627,7 +784,7 @@ export class SessionStore {
       this.db,
       `SELECT 1 AS hit FROM threads t
        LEFT JOIN runs r ON r.thread_id = t.id AND r.status = 'running'
-       WHERE t.topic_id = ? AND t.session_kind = 'worker'
+       WHERE t.topic_id = ? AND t.session_kind IN ('coworker', 'subagent')
          AND (t.worker_state = 'running' OR r.id IS NOT NULL OR COALESCE(r.active_exec_count, 0) > 0)
        LIMIT 1`,
     ).get(topicId);
@@ -641,7 +798,7 @@ export class SessionStore {
               COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
        FROM threads t
        JOIN topics tp ON tp.id = t.topic_id
-       WHERE t.session_kind = 'worker'
+       WHERE t.session_kind IN ('coworker', 'subagent')
          AND (t.worker_state = 'running' OR EXISTS (
            SELECT 1 FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'
          ))`,
@@ -665,13 +822,14 @@ export class SessionStore {
     });
   }
 
-  appendUserMessage(threadId: string, text: string): string {
+  appendUserMessage(threadId: string, text: string, senderKind?: MessageSenderKind): string {
     const id = randomUUID();
+    const resolvedSender = senderKind ?? inferDefaultUserSenderKind(undefined, text);
     stmt(
       this.db,
-      `INSERT INTO messages (thread_id, id, position, role, text, created_at, run_id)
-       VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), 'user', ?, ?, NULL)`,
-    ).run(threadId, id, threadId, encodeText(text), nowIso());
+      `INSERT INTO messages (thread_id, id, position, role, sender_kind, text, created_at, run_id)
+       VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM messages WHERE thread_id = ?), 'user', ?, ?, ?, NULL)`,
+    ).run(threadId, id, threadId, resolvedSender, encodeText(text), nowIso());
     return id;
   }
 

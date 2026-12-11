@@ -50,8 +50,8 @@ flowchart LR
 ```
 
 - **Schema v1（14 张 STRICT 表）**：`attention_items`、`checkpoints`、`memory_items`、`messages`、`rewind_journal`、`runs`、`schedules`、`session_mailbox`、`snapshots`、`threads`、`tool_receipts`、`topics`、`worker_ask_relays`、`workflow_runs`
-- **工具注册表（28 个）**：`ask (control)`、`create_topic (control)`、`dispatch_worker (control)`、`dispatch_workflow (control)`、`edit_project_file (write)`、`find_project_files (read)`、`get_worker_receipt (read)`、`grep_project_files (read)`、`inspect_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`reply_worker_ask (control)`、`run_project_script (write)`、`session_activity (read)`、`session_read (read)`、`session_stats (read)`、`spawn_subagent (control)`、`steer_worker (control)`、`stop_worker (control)`、`update_task_progress (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
-- **Desk SSE 事件（5 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.tool_activity`、`desk.updated`
+- **工具注册表（30 个）**：`ask (control)`、`cancel_workflow (control)`、`create_topic (control)`、`dismiss_coworker (control)`、`dispatch_worker (control)`、`dispatch_workflow (control)`、`edit_project_file (write)`、`find_project_files (read)`、`get_worker_receipt (read)`、`grep_project_files (read)`、`inspect_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`memory_upsert (write)`、`read_project_file (read)`、`reply_worker_ask (control)`、`resume_workflow (control)`、`run_project_script (write)`、`session_activity (read)`、`session_read (read)`、`session_stats (read)`、`spawn_subagent (control)`、`steer_worker (control)`、`stop_worker (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
+- **Desk SSE 事件（6 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.thinking_delta`、`desk.tool_activity`、`desk.updated`
 - **HTTP 契约路由（14 条）**：
   - `GET /api/v1/desk (deskSnapshot)`
   - `GET /api/v1/desk/events (deskEvents)`

@@ -95,11 +95,13 @@ function deliverControlPlaneSteer(
   if (!check.ok) return check;
 
   const userMessage = ctx.store.transaction(() => {
-    const msgId = ctx.store.appendUserMessage(threadId, text);
+    const dispatcherKind = ctx.store.ensureSecretarySession().sessionKind;
+    const msgId = ctx.store.appendUserMessage(threadId, text, dispatcherKind);
     ctx.store.tasks.touchHeartbeat(threadId);
     ctx.store.touchRunHeartbeat(threadId);
     return {
       author: "user" as const,
+      senderKind: dispatcherKind,
       id: msgId,
       text,
       createdAt: new Date().toISOString(),
@@ -138,9 +140,10 @@ function applySteerOrQueueInTx(
 ): InternalAdmissionOutcome {
   const { threadId, submissionId, text, topicId, workerBefore } = params;
   if (params.trySteerFirst && ctx.liveHandles.trySteer(threadId, text)) {
-    const msgId = ctx.store.appendUserMessage(threadId, text);
+    const msgId = ctx.store.appendUserMessage(threadId, text, "user");
     const userMessage: UserMessage = {
       author: "user",
+      senderKind: "user",
       id: msgId,
       text,
       createdAt: new Date().toISOString(),
@@ -158,6 +161,7 @@ function applySteerOrQueueInTx(
   }
   const queuedMessage: UserMessage = {
     author: "user",
+    senderKind: "user",
     id: `queued-${randomUUID()}`,
     text,
     createdAt: new Date().toISOString(),

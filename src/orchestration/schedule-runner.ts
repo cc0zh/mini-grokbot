@@ -6,6 +6,7 @@ import type {
   DeskUpdateReason,
   Schedule,
   ScheduleKind,
+  WorkflowPresetId,
 } from "../contracts/index.js";
 import {
   AttentionPolicy,
@@ -38,6 +39,13 @@ export type ScheduleEvaluationResult =
       digestHash: string;
       attentionCreated: false;
       workerSessionId?: string;
+      workflowLaunch?: {
+        topicId: string;
+        presetId: WorkflowPresetId;
+        prompt: string;
+        args?: Record<string, unknown>;
+        scheduleId: string;
+      };
     }
   | {
       executed: true;
@@ -57,6 +65,8 @@ export type ManageScheduleCommand =
       cronExpr?: string | null;
       runAt?: string | null;
       taskPrompt: string;
+      workflowPresetId?: WorkflowPresetId | null;
+      workflowArgs?: Record<string, unknown> | null;
       nextRunAt?: string | null;
     }
   | { action: "pause"; scheduleId: string }
@@ -89,6 +99,13 @@ export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): 
       memoryRuleSummaries: [...rules.globalRules, ...rules.topicRules].map((r) => r.summary),
       memoryExperienceSummaries: experiences.map((item) => item.summary),
       taskPrompt: schedule.taskPrompt,
+      ...(schedule.workflowPresetId
+        ? {
+            workflowPresetId: schedule.workflowPresetId,
+            workflowArgs: schedule.workflowArgs,
+            scheduledSlot: schedule.nextRunAt ?? schedule.updatedAt,
+          }
+        : {}),
       workerReceipts: workers
         .filter((w) => w.lastReceipt !== null)
         .map((w) => ({ id: w.id, state: w.workerState, receipt: w.lastReceipt?.summary ?? null })),
@@ -253,60 +270,103 @@ export function evaluateSchedule(
     }
 
     store.recordScheduleRun(schedule.id, runRecord);
-    let dispatchedWorkerSessionId: string | undefined;
-    if (decision.dispatchMode === "auto_dispatch" && !decision.targetWorkerBusy) {
-      const dispatched = dispatchWorker(
-        store,
-        {
-          topicId: schedule.topicId,
-          task: schedule.taskPrompt,
-          prompt: schedule.taskPrompt,
-          ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
-          requestedBy: "schedule",
-          approvalConfirmed: true,
-        },
-        { activeHumanTurnWorkerIds: activeHumanWorkerIds, activeRunThreadIds },
-      );
-      if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
-    }
-
-    const attnPlan = AttentionPolicy.decideMutations({
-      kind: "schedule_digest_changed",
+    return executeScheduleFireInTx({
+      store,
+      schedule,
       autoDispatch: Boolean(topic?.autoDispatch),
-      ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
-      payload: {
-        scheduleId: schedule.id,
-        digestHash,
-        taskPrompt: schedule.taskPrompt,
-        prompt: schedule.taskPrompt,
-        task: schedule.taskPrompt,
-        ...(dispatchedWorkerSessionId ? { pendingCompletion: true } : {}),
-        ...input.payload,
-      },
+      input,
+      dispatchMode: decision.dispatchMode,
+      targetWorkerBusy: decision.targetWorkerBusy,
+      digestHash,
+      activeHumanWorkerIds,
+      activeRunThreadIds,
     });
-    if (!attnPlan.create) {
-      return {
-        executed: true,
-        changed: true,
-        digestHash,
-        attentionCreated: false,
-        ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
-      };
-    }
-    const item = store.createAttentionItem({
-      ...attnPlan.create,
-      topicId: schedule.topicId,
-      workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
-    });
+  });
+}
+
+function executeScheduleFireInTx(params: {
+  store: DeskStore;
+  schedule: Schedule;
+  autoDispatch: boolean;
+  input: EvaluateScheduleInput;
+  dispatchMode: "auto_dispatch" | "require_approval" | "attention_only";
+  targetWorkerBusy: boolean;
+  digestHash: string;
+  activeHumanWorkerIds: ReadonlySet<string>;
+  activeRunThreadIds: ReadonlySet<string>;
+}): ScheduleEvaluationResult {
+  const { store, schedule, input, digestHash } = params;
+  if (schedule.workflowPresetId && params.dispatchMode === "auto_dispatch") {
     return {
       executed: true,
       changed: true,
       digestHash,
-      attentionCreated: true,
-      attentionItemId: item.id,
+      attentionCreated: false,
+      workflowLaunch: {
+        topicId: schedule.topicId,
+        presetId: schedule.workflowPresetId,
+        prompt: schedule.taskPrompt,
+        ...(schedule.workflowArgs ? { args: schedule.workflowArgs } : {}),
+        scheduleId: schedule.id,
+      },
+    };
+  }
+  let dispatchedWorkerSessionId: string | undefined;
+  if (params.dispatchMode === "auto_dispatch" && !params.targetWorkerBusy) {
+    const dispatched = dispatchWorker(
+      store,
+      {
+        topicId: schedule.topicId,
+        task: schedule.taskPrompt,
+        prompt: schedule.taskPrompt,
+        ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
+        requestedBy: "schedule",
+        approvalConfirmed: true,
+      },
+      {
+        activeHumanTurnWorkerIds: params.activeHumanWorkerIds,
+        activeRunThreadIds: params.activeRunThreadIds,
+      },
+    );
+    if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
+  }
+
+  const attnPlan = AttentionPolicy.decideMutations({
+    kind: "schedule_digest_changed",
+    autoDispatch: params.autoDispatch,
+    ...(input.wakeupType ? { wakeupType: input.wakeupType } : {}),
+    payload: {
+      scheduleId: schedule.id,
+      digestHash,
+      taskPrompt: schedule.taskPrompt,
+      prompt: schedule.taskPrompt,
+      task: schedule.taskPrompt,
+      ...(dispatchedWorkerSessionId ? { pendingCompletion: true } : {}),
+      ...input.payload,
+    },
+  });
+  if (!attnPlan.create) {
+    return {
+      executed: true,
+      changed: true,
+      digestHash,
+      attentionCreated: false,
       ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
     };
+  }
+  const item = store.createAttentionItem({
+    ...attnPlan.create,
+    topicId: schedule.topicId,
+    workerSessionId: dispatchedWorkerSessionId ?? schedule.workerSessionId,
   });
+  return {
+    executed: true,
+    changed: true,
+    digestHash,
+    attentionCreated: true,
+    attentionItemId: item.id,
+    ...(dispatchedWorkerSessionId ? { workerSessionId: dispatchedWorkerSessionId } : {}),
+  };
 }
 
 export function createScheduleOp(
@@ -321,6 +381,9 @@ export function createScheduleOp(
   if (!nextRunAt) {
     return { status: 409, code: "invalid_schedule_cadence" };
   }
+  const fallbackTaskPrompt =
+    body.taskPrompt ??
+    (body.workflowPresetId ? `定时触发工作流：${body.workflowPresetId}` : "执行定时任务");
   const res = manageSchedule(store, {
     action: "create",
     topicId: body.topicId,
@@ -328,7 +391,9 @@ export function createScheduleOp(
     kind: body.kind,
     cronExpr: body.cronExpr ?? null,
     runAt: body.runAt ?? null,
-    taskPrompt: body.taskPrompt,
+    taskPrompt: fallbackTaskPrompt,
+    workflowPresetId: body.workflowPresetId ?? null,
+    workflowArgs: body.workflowArgs ?? null,
     nextRunAt,
   });
   if (!res.ok) {
@@ -394,6 +459,13 @@ export function runScheduleNowOp(
     digestInput?: string;
     nowMs?: number;
     onLaunchWorker?: (workerSessionId: string, taskPrompt: string) => void;
+    onLaunchWorkflow?: (launch: {
+      topicId: string;
+      presetId: WorkflowPresetId;
+      prompt: string;
+      args?: Record<string, unknown>;
+      scheduleId: string;
+    }) => void;
   } = {},
 ): { status: 200; data: DeskRunScheduleResponse } | { status: 404; code: "schedule_not_found" } {
   const schedule = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
@@ -418,6 +490,9 @@ export function runScheduleNowOp(
         topicId: schedule.topicId,
         attentionItemId: evalRes.attentionItemId,
       });
+    }
+    if ("workflowLaunch" in evalRes && evalRes.workflowLaunch) {
+      options.onLaunchWorkflow?.(evalRes.workflowLaunch);
     }
     if ("workerSessionId" in evalRes && evalRes.workerSessionId) {
       options.onLaunchWorker?.(evalRes.workerSessionId, schedule.taskPrompt);

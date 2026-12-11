@@ -34,6 +34,7 @@ import {
   formatRecentCheckpointsXml,
   formatStaleReadsXml,
   formatWorkerRuntimeContextXml,
+  stripLeadingThinkBlocks,
   WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
@@ -202,7 +203,7 @@ function buildNativeHistoryMessages(input: {
       if (runReceipts?.length) {
         appendReplayReceiptsForRun(out, runReceipts, modelMeta);
       }
-      pushMessage("assistant", msg.text, ts);
+      pushMessage("assistant", stripLeadingThinkBlocks(msg.text), ts);
     }
   }
   if (out.at(-1)?.role === "user") {
@@ -236,6 +237,8 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 - 对首轮文档、方案或清单类需求，派发指令应聚焦 1 份核心交付文件直接完成，避免要求一次拆成多文件长流程。
 - 遇到跨步骤复合任务时，可拆解为清晰的自包含任务派发给对应执行助手；涉及多个独立项目时可单轮并行调用多次 dispatch_worker。
 - 调用 dispatch_worker 时，提供 brief（≤30 字的一句话人话意图）和 prompt（自包含完整执行指令）。省略 requiresApproval 以遵循主题的 autoDispatch 策略；高风险或不可逆变更显式设 requiresApproval: true。
+- 多方案并行对比（arena-compare）、TDD / 门禁自愈闭环或隔离沙箱流水线任务，优先选用 dispatch_workflow 交由编排引擎执行；如需取消或恢复工作流，可从 <desk-situation> 中的 <workflow id="..." status="..." stoppedByUser="..." /> 读取 workflow id 调用 cancel_workflow / resume_workflow；若 stoppedByUser="true"，严禁擅自重跑或恢复。
+- 派活前先查看目标 <topic ... coworkers="N/5"> 在编名额：若同主题驻场同事已达上限（5/5），优先复用已有 idle/done 同事，或经用户确认后调用 dismiss_coworker 释放名额再新开。
 
 ## 4. 回传结果分诊口吻
 - 收到 <desk-updates> 后台回传轮次时，用 2–3 句简洁人话给出变更结果、核心依据与证据路径：
@@ -606,7 +609,6 @@ export function buildWorkerUserPrompt(input: {
     topicId: string;
     topicTitle: string;
     workerName: string;
-    stages: readonly string[];
     isHumanTurn: boolean;
   };
   systemPrompt: string;

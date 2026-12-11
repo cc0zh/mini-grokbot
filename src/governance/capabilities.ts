@@ -1,4 +1,5 @@
 import {
+  type AgentType,
   CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
@@ -59,6 +60,8 @@ export interface WorkerToolResolutionOptions {
   readonly sandboxMode?: SnapshotSandboxMode | undefined;
   readonly callerDepth?: number | undefined;
   readonly allowedPacks?: readonly CapabilityPackId[] | null | undefined;
+  readonly agentType?: AgentType | undefined;
+  readonly workflowRunId?: string | null | undefined;
 }
 
 export interface TopicCapabilityRegistry {
@@ -82,10 +85,21 @@ function isToolPermittedByOptions(
   toolName: WorkerToolId,
   options?: WorkerToolResolutionOptions,
 ): boolean {
+  const entry: ToolCatalogEntry = TOOL_CATALOG[toolName];
   if (options?.callerDepth !== undefined && !isToolAllowedAtDepth(toolName, options.callerDepth)) {
     return false;
   }
-  if (options?.sandboxMode === "readonly_shared" && TOOL_CATALOG[toolName].risk === "write") {
+  if (options?.sandboxMode === "readonly_shared" && entry.risk === "write") {
+    return false;
+  }
+  if (options?.workflowRunId && entry.forbidInWorkflowNode === true) {
+    return false;
+  }
+  if (
+    options?.agentType !== undefined &&
+    entry.allowedAgentTypes !== undefined &&
+    !entry.allowedAgentTypes.includes(options.agentType)
+  ) {
     return false;
   }
   return true;

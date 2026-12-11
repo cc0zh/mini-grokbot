@@ -153,9 +153,9 @@ const DEFAULT_LIVENESS_TABLE = Object.freeze({
   chainTimeoutMs: CHAIN_TIMEOUT_MS,
   stallThresholdMs: 120_000,
   roleBudgets: Object.freeze({
-    worker: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
+    coworker: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
+    subagent: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
     secretary: Object.freeze({ maxLlmTurns: 32, maxToolCalls: 64 }),
-    standalone: Object.freeze({ maxLlmTurns: 32, maxToolCalls: 64 }),
   }),
 });
 
@@ -706,11 +706,6 @@ const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
   maxMemoryUpsertsPerTurn: 4,
 });
 
-const STANDALONE_CAPABILITIES: RoleCapabilities = Object.freeze({
-  ...SECRETARY_CAPABILITIES,
-  compactionStrategy: "fork_child",
-});
-
 const DATA_PLANE_CAPABILITIES: RoleCapabilities = Object.freeze({
   livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
   compactionStrategy: "in_place",
@@ -723,8 +718,7 @@ const DATA_PLANE_CAPABILITIES: RoleCapabilities = Object.freeze({
 });
 
 function resolveRoleCapabilities(kind: SessionKind): RoleCapabilities {
-  if (kind === "worker") return DATA_PLANE_CAPABILITIES;
-  if (kind === "standalone") return STANDALONE_CAPABILITIES;
+  if (kind === "coworker" || kind === "subagent") return DATA_PLANE_CAPABILITIES;
   return SECRETARY_CAPABILITIES;
 }
 

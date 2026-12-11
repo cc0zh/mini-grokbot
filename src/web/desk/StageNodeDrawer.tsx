@@ -1,25 +1,41 @@
-import {
-  ArrowLeft,
-  ArrowRight,
-  ArrowUpRight,
-  Check,
-  ChevronRight,
-  FileText,
-  RotateCcw,
-  X,
-} from "lucide-react";
+import { ArrowUpRight, Check, FileText, RotateCcw, Terminal, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import remarkBreaks from "remark-breaks";
 import type {
+  AssistantMessage,
+  DeskSessionSnapshot,
   deskRewindCheckpointPreviewSchema,
   RewindCheckpointMode,
   StageLoopItem,
-  StageSubagentMode,
-  StageSubagentSummary,
+  UserMessage,
+  WorkflowNode,
+  WorkflowNodeRuntimeState,
+  WorkflowRunSummary,
 } from "../../contracts/index.js";
-import { dateTimeFormatter } from "./meta.js";
+import {
+  CollapsedThinkingBlock,
+  InlineSubagentStepCard,
+  TurnToolReceiptsBar,
+} from "./GlassBoxProcess.js";
+import {
+  AGENT_TYPE_LABEL,
+  dateTimeFormatter,
+  formatTimeHMS,
+  WORKFLOW_NODE_STATUS_LABEL,
+} from "./meta.js";
+import { formatOpeningDispatchText, stripInternalTaskJargon } from "./parsers.js";
 import "./workflow-canvas.css";
+import { formatDurationMs } from "./workflow-layout.js";
 
 type RewindPreview = ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
+
+export interface WorkflowNodeInspection {
+  readonly run: WorkflowRunSummary;
+  readonly node: WorkflowNode;
+  readonly branchKey: string;
+  readonly state: WorkflowNodeRuntimeState | null;
+}
 
 const FILE_CHANGE_LABEL: Record<"added" | "modified" | "deleted", string> = {
   added: "恢复",
@@ -34,79 +50,312 @@ const BUCKET_LABEL: Record<StageLoopItem["bucket"], string> = {
   done: "已交付",
 };
 
-const VISIT_STATUS_LABEL: Record<string, string> = {
-  active: "进行中",
-  passed: "走过",
-  bounced: "被打回",
-  done: "完成",
-};
-
-const SUBAGENT_MODE_LABEL: Record<StageSubagentMode, string> = {
-  scout: "只读探子",
-  subworker: "隔离帮手",
-};
-
-const SUBAGENT_STATUS_META: Record<string, { label: string; cls: string }> = {
-  running: {
-    label: "执行中",
-    cls: "bg-primary/12 text-primary border-primary/25",
-  },
-  done: {
-    label: "已完成",
-    cls: "bg-success/12 text-success border-success/25",
-  },
-  waiting_user: {
-    label: "待拍板",
-    cls: "bg-warning/12 text-warning border-warning/25",
-  },
-  stalled: {
-    label: "异常",
-    cls: "bg-destructive/12 text-destructive border-destructive/25",
-  },
-  conflicted: {
-    label: "冲突",
-    cls: "bg-destructive/12 text-destructive border-destructive/25",
-  },
-  paused: {
-    label: "已暂停",
-    cls: "bg-secondary text-muted-foreground border-border",
-  },
-  idle: {
-    label: "待命",
-    cls: "bg-secondary text-muted-foreground border-border",
-  },
-};
-
-function formatReceiptChip(receiptId: string): string {
-  return receiptId.startsWith("#") ? receiptId : `#${receiptId}`;
+function computeNodeElapsedMs(state: WorkflowNodeRuntimeState | null): number | null {
+  if (!state?.startedAt) return null;
+  const start = Date.parse(state.startedAt);
+  const end = state.endedAt ? Date.parse(state.endedAt) : Date.parse(state.updatedAt);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return null;
+  return end - start;
 }
 
-function resolveDrawerStageContext(
-  item: StageLoopItem,
-  stages: readonly string[],
-  focusedStage: string | null,
-) {
-  const activeStage = focusedStage ?? item.currentStage ?? item.nodes.at(-1)?.stage ?? null;
-  const matchingNode = activeStage
-    ? (item.nodes.find((n) => n.stage === activeStage) ?? null)
-    : (item.nodes.at(-1) ?? null);
-  const stageIdx = activeStage ? stages.indexOf(activeStage) : -1;
-  const prevStage = stageIdx > 0 ? (stages[stageIdx - 1] ?? null) : null;
-  const nextStage =
-    stageIdx >= 0 && stageIdx < stages.length - 1 ? (stages[stageIdx + 1] ?? null) : null;
-  const statusBadge = item.pendingReviewAttentionId
-    ? { label: "待你验收", cls: "bg-[var(--attention-dot)]/15 text-[var(--attention-dot)]" }
-    : item.reviewState === "approved"
-      ? { label: "已验收闭环", cls: "bg-success/15 text-success" }
-      : { label: BUCKET_LABEL[item.bucket], cls: "bg-secondary text-foreground" };
-  return { activeStage, matchingNode, prevStage, nextStage, statusBadge };
+interface WorkflowNodeTurn {
+  readonly key: string;
+  readonly runId: string | null;
+  readonly runStatus: "running" | "completed" | "failed" | null;
+  readonly inputMessage: UserMessage | null;
+  readonly assistantMessage: AssistantMessage | null;
+  readonly createdAt: string;
+}
+
+function buildWorkflowNodeTurns(snapshot: DeskSessionSnapshot | null): WorkflowNodeTurn[] {
+  if (!snapshot) return [];
+  const messages = snapshot.messages;
+  const userById = new Map<string, UserMessage>();
+  const assistantByRunId = new Map<string, AssistantMessage>();
+  for (const msg of messages) {
+    if (msg.author === "user") {
+      userById.set(msg.id, msg);
+    } else {
+      assistantByRunId.set(msg.runId, msg);
+    }
+  }
+
+  const usedUserIds = new Set<string>();
+  const usedAssistantIds = new Set<string>();
+  const turns: WorkflowNodeTurn[] = [];
+
+  for (const run of snapshot.runs) {
+    const inputMessage = userById.get(run.inputMessageId) ?? null;
+    const assistantMessage = assistantByRunId.get(run.id) ?? null;
+    if (!inputMessage && !assistantMessage) continue;
+    if (inputMessage) usedUserIds.add(inputMessage.id);
+    if (assistantMessage) usedAssistantIds.add(assistantMessage.id);
+    turns.push({
+      key: run.id,
+      runId: run.id,
+      runStatus: run.status,
+      inputMessage,
+      assistantMessage,
+      createdAt: assistantMessage?.createdAt ?? inputMessage?.createdAt ?? run.startedAt,
+    });
+  }
+
+  let pendingUser: UserMessage | null = null;
+  for (const msg of messages) {
+    if (msg.author === "user") {
+      if (usedUserIds.has(msg.id)) continue;
+      if (pendingUser) {
+        turns.push({
+          key: `u-${pendingUser.id}`,
+          runId: null,
+          runStatus: null,
+          inputMessage: pendingUser,
+          assistantMessage: null,
+          createdAt: pendingUser.createdAt,
+        });
+      }
+      pendingUser = msg;
+      continue;
+    }
+    if (usedAssistantIds.has(msg.id)) continue;
+    const pairedInput = pendingUser;
+    pendingUser = null;
+    turns.push({
+      key: msg.id,
+      runId: msg.runId,
+      runStatus: null,
+      inputMessage: pairedInput,
+      assistantMessage: msg,
+      createdAt: msg.createdAt,
+    });
+  }
+  if (pendingUser) {
+    turns.push({
+      key: `u-${pendingUser.id}`,
+      runId: null,
+      runStatus: null,
+      inputMessage: pendingUser,
+      assistantMessage: null,
+      createdAt: pendingUser.createdAt,
+    });
+  }
+
+  return turns;
+}
+
+function WorkflowNodeDrawerBody({
+  inspection,
+  getSessionSnapshot,
+}: {
+  inspection: WorkflowNodeInspection;
+  getSessionSnapshot?: ((threadId: string) => Promise<DeskSessionSnapshot>) | undefined;
+}) {
+  const { node, branchKey, state } = inspection;
+  const [nodeSession, setNodeSession] = useState<DeskSessionSnapshot | null>(null);
+  const workerSessionId = state?.workerSessionId ?? null;
+  const refreshKey = state?.updatedAt ?? "";
+
+  useEffect(() => {
+    void refreshKey;
+    let active = true;
+    if (!workerSessionId || !getSessionSnapshot) {
+      setNodeSession(null);
+      return;
+    }
+    void getSessionSnapshot(workerSessionId)
+      .then((snap) => {
+        if (active) setNodeSession(snap);
+      })
+      .catch(() => {
+        if (active) setNodeSession(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [workerSessionId, getSessionSnapshot, refreshKey]);
+
+  const elapsedMs = computeNodeElapsedMs(state);
+  const nodeTurns = buildWorkflowNodeTurns(nodeSession);
+  const hasVerifyLogs = Boolean(
+    state?.verifySummary.trim() || state?.verifyStdout.trim() || state?.verifyStderr.trim(),
+  );
+
+  return (
+    <div className="apple-scroll flex-1 space-y-4 p-4 text-caption">
+      <div className="rounded-xl border border-border bg-secondary/35 p-3">
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <div>
+            <span className="text-faint-foreground">分支泳道：</span>
+            <span className="font-mono font-medium text-foreground">{branchKey}</span>
+          </div>
+          <div>
+            <span className="text-faint-foreground">节点角色：</span>
+            <span className="font-medium text-foreground">
+              {node.kind === "task"
+                ? AGENT_TYPE_LABEL[node.agentType]
+                : node.kind === "verify_gate"
+                  ? "VerifyGate 门禁"
+                  : "汇流节点"}
+            </span>
+          </div>
+          <div>
+            <span className="text-faint-foreground">开始时间：</span>
+            <span className="tabular-nums font-mono text-foreground">
+              {formatTimeHMS(state?.startedAt)}
+            </span>
+          </div>
+          <div>
+            <span className="text-faint-foreground">结束时间：</span>
+            <span className="tabular-nums font-mono text-foreground">
+              {formatTimeHMS(state?.endedAt)}
+            </span>
+          </div>
+          {elapsedMs !== null ? (
+            <div>
+              <span className="text-faint-foreground">节点耗时：</span>
+              <span className="tabular-nums font-medium text-foreground">
+                {formatDurationMs(elapsedMs)}
+              </span>
+            </div>
+          ) : null}
+          {(state?.bounceCount ?? 0) > 0 ? (
+            <div>
+              <span className="text-faint-foreground">打回次数：</span>
+              <span className="tabular-nums font-medium text-destructive">
+                {state?.bounceCount} 次
+              </span>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {state?.errorMessage ? (
+        <div
+          data-testid="node-error-banner"
+          className="rounded-xl border border-destructive/30 bg-destructive/[0.06] p-3 text-[11px] text-destructive"
+        >
+          异常原因：{state.errorMessage}
+        </div>
+      ) : null}
+
+      {hasVerifyLogs || node.kind === "verify_gate" ? (
+        <div className="space-y-2 rounded-xl border border-border bg-background/85 p-3">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+            <Terminal size={12} className="text-primary" />
+            <span>VerifyGate 实证输出与错误日志</span>
+          </div>
+          {state?.verifySummary.trim() ? (
+            <p className="text-[11px] text-muted-foreground">{state.verifySummary}</p>
+          ) : (
+            <p className="text-[11px] text-faint-foreground">尚无门禁执行回执。</p>
+          )}
+          {state?.verifyStdout.trim() ? (
+            <div>
+              <div className="mb-1 text-[10px] font-semibold text-muted-foreground">
+                标准输出 (stdout)
+              </div>
+              <pre
+                data-testid="node-verify-stdout"
+                className="max-h-44 overflow-auto whitespace-pre-wrap rounded-lg bg-secondary/50 p-2 font-mono text-[10px] leading-relaxed text-foreground"
+              >
+                {state.verifyStdout}
+              </pre>
+            </div>
+          ) : null}
+          {state?.verifyStderr.trim() ? (
+            <div>
+              <div className="mb-1 text-[10px] font-semibold text-destructive">
+                错误输出 (stderr)
+              </div>
+              <pre
+                data-testid="node-verify-stderr"
+                className="max-h-44 overflow-auto whitespace-pre-wrap rounded-lg border border-destructive/25 bg-destructive/[0.05] p-2 font-mono text-[10px] leading-relaxed text-destructive"
+              >
+                {state.verifyStderr}
+              </pre>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {nodeTurns.length > 0 ? (
+        <div className="space-y-3">
+          <div className="text-[11px] font-semibold text-muted-foreground">
+            工序玻璃盒轨迹（思考流 · 工具回执 · 输出）
+          </div>
+          {nodeTurns.map((turn, idx) => {
+            const turnReceipts = turn.runId
+              ? (nodeSession?.toolReceipts ?? []).filter((r) => r.runId === turn.runId)
+              : [];
+            const dispatchText = turn.inputMessage
+              ? formatOpeningDispatchText(turn.inputMessage.text).trim()
+              : "";
+            const turnTitle = nodeTurns.length > 1 ? `第 ${idx + 1} 轮工序` : "工序输出";
+            return (
+              <div
+                key={turn.key}
+                className="space-y-2 rounded-xl border border-border/75 bg-background/80 p-3"
+              >
+                <div className="flex items-center justify-between text-[10px] text-faint-foreground">
+                  <span>
+                    {turnTitle}
+                    {turn.runStatus === "running" && !turn.assistantMessage ? " · 执行中" : ""}
+                  </span>
+                  <span className="tabular-nums font-mono">{formatTimeHMS(turn.createdAt)}</span>
+                </div>
+                {dispatchText ? (
+                  <details
+                    data-testid="node-dispatch-instruction"
+                    className="rounded-xl border border-border/65 bg-secondary/35 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+                  >
+                    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none hover:text-foreground">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <FileText size={12} className="shrink-0 text-primary/85" />
+                        <span>本步派发指令 / 打回反馈</span>
+                      </span>
+                      <span className="text-[10px] text-faint-foreground">展开指令</span>
+                    </summary>
+                    <pre
+                      data-testid="node-dispatch-instruction-content"
+                      className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap border-t border-border/60 pt-2 font-mono text-[11px] leading-relaxed text-muted-foreground"
+                    >
+                      {dispatchText}
+                    </pre>
+                  </details>
+                ) : null}
+                {turn.assistantMessage ? (
+                  <>
+                    <CollapsedThinkingBlock
+                      blockId={`wf-${turn.assistantMessage.id}`}
+                      thinkingText={turn.assistantMessage.thinkingText}
+                    />
+                    <div className="chat-prose text-[12px] text-foreground">
+                      <Markdown remarkPlugins={[remarkBreaks]}>
+                        {stripInternalTaskJargon(turn.assistantMessage.text)}
+                      </Markdown>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-[11px] text-faint-foreground">该轮工序尚未产出最终回复。</p>
+                )}
+                {turnReceipts.length > 0 ? (
+                  <TurnToolReceiptsBar runId={turn.runId ?? turn.key} receipts={turnReceipts} />
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : nodeSession?.toolReceipts.length ? (
+        <TurnToolReceiptsBar runId={state?.nodeId ?? "node"} receipts={nodeSession.toolReceipts} />
+      ) : null}
+    </div>
+  );
 }
 
 export function StageNodeDrawer({
   item,
-  stages,
-  focusedStage,
-  onSelectStage,
+  workflowNode = null,
+  getSessionSnapshot,
   onClose,
   onJumpToOrigin,
   onOpenFile,
@@ -116,9 +365,8 @@ export function StageNodeDrawer({
   onResolveReview,
 }: {
   item: StageLoopItem | null;
-  stages: readonly string[];
-  focusedStage: string | null;
-  onSelectStage: (stage: string) => void;
+  workflowNode?: WorkflowNodeInspection | null | undefined;
+  getSessionSnapshot?: ((threadId: string) => Promise<DeskSessionSnapshot>) | undefined;
   onClose: () => void;
   onJumpToOrigin: (sessionId: string, messageId: string | null) => void;
   onOpenFile: (relPath: string) => void;
@@ -149,23 +397,63 @@ export function StageNodeDrawer({
     rewindConfirmRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [rewindTargetId]);
 
+  if (workflowNode) {
+    const nodeStatus = workflowNode.state?.status ?? "pending";
+    return (
+      <aside
+        data-testid="stage-node-drawer"
+        data-node-id={workflowNode.node.nodeId}
+        aria-label="工作流节点详情"
+        className="surface-pane flex max-h-[55%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-t border-border lg:my-2.5 lg:mr-2.5 lg:max-h-none lg:w-[360px] lg:rounded-2xl lg:border xl:w-[410px]"
+      >
+        <div className="flex items-start justify-between gap-2 border-b border-border px-4 py-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-body-sm font-semibold text-foreground">
+                {workflowNode.node.title}
+              </span>
+              <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-foreground">
+                {WORKFLOW_NODE_STATUS_LABEL[nodeStatus]}
+              </span>
+            </div>
+            <p className="mt-0.5 truncate text-caption text-muted-foreground">
+              {workflowNode.run.title} · {workflowNode.node.nodeId}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="close-stage-drawer-btn"
+            aria-label="关闭详情抽屉"
+            onClick={onClose}
+            className="apple-press grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        <WorkflowNodeDrawerBody inspection={workflowNode} getSessionSnapshot={getSessionSnapshot} />
+      </aside>
+    );
+  }
+
   if (!item) return null;
 
-  const { activeStage, matchingNode, prevStage, nextStage, statusBadge } =
-    resolveDrawerStageContext(item, stages, focusedStage);
+  const statusBadge = item.pendingReviewAttentionId
+    ? { label: "待你验收", cls: "bg-[var(--attention-dot)]/15 text-[var(--attention-dot)]" }
+    : item.reviewState === "approved"
+      ? { label: "已验收闭环", cls: "bg-success/15 text-success" }
+      : { label: BUCKET_LABEL[item.bucket], cls: "bg-secondary text-foreground" };
 
   return (
     <aside
       data-testid="stage-node-drawer"
-      aria-label="阶段节点详情"
-      className="surface-pane flex max-h-[55%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-t border-border lg:my-2.5 lg:mr-2.5 lg:max-h-none lg:w-[340px] lg:rounded-2xl lg:border xl:w-[380px]"
+      aria-label="检查点与回退详情"
+      className="surface-pane flex max-h-[55%] min-h-0 w-full shrink-0 flex-col overflow-hidden border-t border-border lg:my-2.5 lg:mr-2.5 lg:max-h-none lg:w-[360px] lg:rounded-2xl lg:border xl:w-[400px]"
     >
       <div className="flex items-start justify-between gap-2 border-b border-border px-4 py-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-body-sm font-semibold text-foreground">
-              {activeStage ?? "任务详情"}
-            </span>
+            <span className="text-body-sm font-semibold text-foreground">检查点与回退</span>
             <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${statusBadge.cls}`}>
               {statusBadge.label}
             </span>
@@ -191,20 +479,10 @@ export function StageNodeDrawer({
           <p className="whitespace-pre-wrap text-body-sm font-medium leading-relaxed text-foreground wrap-anywhere">
             {item.summary}
           </p>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-faint-foreground">
-            <span>{item.lifecycleMode === "long_running" ? "长线任务" : "一次性任务"}</span>
-            {item.bounceCount > 0 ? (
-              <span className="text-destructive">· 被打回 {item.bounceCount} 次</span>
-            ) : null}
-            {item.staleHours >= 24 ? (
-              <span className="text-warning">· 已滞留 {item.staleHours}h</span>
-            ) : null}
-          </div>
         </div>
 
         {item.pendingReviewAttentionId && onResolveReview ? (
           <DrawerReviewGate
-            attentionId={item.pendingReviewAttentionId}
             reviewNote={reviewNote}
             reviewBusy={reviewBusy}
             onChangeNote={setReviewNote}
@@ -220,7 +498,6 @@ export function StageNodeDrawer({
           />
         ) : null}
 
-        {/* Origin message jump card */}
         <div className="rounded-xl border border-border bg-secondary/45 p-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-muted-foreground">这件事从哪来</span>
@@ -236,7 +513,7 @@ export function StageNodeDrawer({
               <ArrowUpRight size={11} />
             </button>
           </div>
-          <p className="mt-1.5 text-foreground/90 leading-relaxed wrap-anywhere">
+          <p className="mt-1.5 leading-relaxed text-foreground/90 wrap-anywhere">
             {item.originText || "（来自直接任务派发）"}
           </p>
         </div>
@@ -247,50 +524,16 @@ export function StageNodeDrawer({
           onClick={() => onOpenTaskThread(item.taskId)}
           className="apple-press flex w-full items-center justify-between rounded-xl border border-border px-3 py-2 text-caption font-medium text-foreground hover:bg-secondary"
         >
-          <span>打开该任务上下文对话</span>
+          <span>打开该驻场同事对话</span>
           <ArrowUpRight size={13} />
         </button>
 
-        <DrawerSubagentReceiptsList subagents={item.subagents} />
-
-        {/* Per-stage chronological notes/bounce log */}
-        {matchingNode && matchingNode.notes.length > 0 ? (
-          <div>
-            <p className="mb-1.5 text-[11px] font-semibold text-muted-foreground">
-              「{matchingNode.stage}」阶段流转记录（{matchingNode.notes.length}）
-            </p>
-            <div className="space-y-1.5">
-              {matchingNode.notes.map((entry) => (
-                <div
-                  key={`${entry.at}-${entry.status}-${entry.note}`}
-                  className={`rounded-xl border p-2.5 text-[11px] ${
-                    entry.status === "bounced"
-                      ? "border-destructive/30 bg-destructive/[0.04]"
-                      : "border-border bg-background/80"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`font-medium ${
-                        entry.status === "bounced" ? "text-destructive" : "text-foreground"
-                      }`}
-                    >
-                      {VISIT_STATUS_LABEL[entry.status] ?? entry.status}
-                    </span>
-                    <span className="tabular-nums text-faint-foreground">
-                      {dateTimeFormatter.format(new Date(entry.at))}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-foreground/90 leading-relaxed">{entry.note}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : matchingNode?.intentSummary ? (
-          <div className="rounded-xl border border-border bg-background/80 p-3">
-            <p className="text-[11px] font-semibold text-muted-foreground">当前节点意图摘要</p>
-            <p className="mt-1 text-foreground">{matchingNode.intentSummary}</p>
-          </div>
+        {item.subagents && item.subagents.length > 0 ? (
+          <ul className="space-y-1.5">
+            {item.subagents.map((sub) => (
+              <InlineSubagentStepCard key={sub.threadId} subagent={sub} />
+            ))}
+          </ul>
         ) : null}
 
         {item.linkedFiles.length > 0 ? (
@@ -315,23 +558,19 @@ export function StageNodeDrawer({
 
         <div>
           <p className="mb-1.5 text-[11px] font-semibold text-muted-foreground">
-            推进记录与 Checkpoints（{item.checkpoints.length}）
+            Checkpoints（{item.checkpoints.length}）
           </p>
           {item.checkpoints.length === 0 ? (
-            <p className="text-[11px] text-faint-foreground">任务尚未产生文件变更 Checkpoint。</p>
+            <p className="text-[11px] text-faint-foreground">尚未产生文件变更 Checkpoint。</p>
           ) : (
             <div className="space-y-2">
               {item.checkpoints.map((cp) => (
                 <div
                   key={cp.id}
-                  className={`rounded-xl border p-2.5 text-[11px] ${
-                    activeStage && cp.stage === activeStage
-                      ? "border-primary/40 bg-primary/[0.04]"
-                      : "border-border bg-background/80"
-                  }`}
+                  className="rounded-xl border border-border bg-background/80 p-2.5 text-[11px]"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-foreground">{cp.stage ?? cp.kind}</span>
+                    <span className="font-semibold text-foreground">{cp.kind}</span>
                     <span className="tabular-nums text-faint-foreground">
                       {dateTimeFormatter.format(new Date(cp.createdAt))}
                     </span>
@@ -419,114 +658,21 @@ export function StageNodeDrawer({
           )}
         </div>
       </div>
-
-      <DrawerStageFooter
-        prevStage={prevStage}
-        nextStage={nextStage}
-        onSelectStage={onSelectStage}
-      />
     </aside>
   );
 }
 
-function DrawerSubagentRow({ subagent }: { subagent: StageSubagentSummary }) {
-  const statusMeta = SUBAGENT_STATUS_META[subagent.status] ?? {
-    label: subagent.status,
-    cls: "bg-secondary text-muted-foreground border-border",
-  };
-  const summaryText = subagent.summary.trim();
-  const blockerText = subagent.blocker?.trim() ?? "";
-
-  return (
-    <div data-testid={`drawer-subagent-row-${subagent.threadId}`} className="wf-subagent-row">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="wf-subagent-mode-badge" data-mode={subagent.mode}>
-            {SUBAGENT_MODE_LABEL[subagent.mode]}
-          </span>
-          <span className="truncate text-[11px] font-medium text-foreground" title={subagent.name}>
-            {subagent.name}
-          </span>
-        </div>
-        <span
-          className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${statusMeta.cls}`}
-        >
-          {statusMeta.label}
-        </span>
-      </div>
-
-      {summaryText ? (
-        <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-foreground/90 wrap-anywhere">
-          {summaryText}
-        </p>
-      ) : !blockerText ? (
-        <p className="text-[11px] text-faint-foreground">暂无回执摘要。</p>
-      ) : null}
-
-      {blockerText ? (
-        <p
-          data-testid="drawer-subagent-blocker"
-          className="wf-subagent-blocker whitespace-pre-wrap wrap-anywhere"
-        >
-          阻塞：{blockerText}
-        </p>
-      ) : null}
-
-      {subagent.receiptIds.length > 0 ? (
-        <div className="flex flex-wrap gap-1 pt-0.5">
-          {subagent.receiptIds.map((rid) => (
-            <span key={rid} className="wf-receipt-chip tabular-nums">
-              {formatReceiptChip(rid)}
-            </span>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function DrawerSubagentReceiptsList({
-  subagents,
-}: {
-  subagents?: readonly StageSubagentSummary[] | undefined;
-}) {
-  if (!subagents || subagents.length === 0) return null;
-  return (
-    <details data-testid="drawer-subagent-list" className="wf-subagent-details">
-      <summary className="wf-subagent-summary">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <ChevronRight
-            size={12}
-            aria-hidden="true"
-            className="wf-subagent-chevron shrink-0 text-muted-foreground"
-          />
-          <span className="tabular-nums">协同子代理回执 ({subagents.length})</span>
-        </span>
-        <span className="wf-subagent-capsule tabular-nums">协同 {subagents.length}</span>
-      </summary>
-      <div className="wf-subagent-body">
-        {subagents.map((sub) => (
-          <DrawerSubagentRow key={sub.threadId} subagent={sub} />
-        ))}
-      </div>
-    </details>
-  );
-}
-
 function DrawerReviewGate({
-  attentionId,
   reviewNote,
   reviewBusy,
   onChangeNote,
   onResolve,
 }: {
-  attentionId: string;
   reviewNote: string;
   reviewBusy: boolean;
   onChangeNote: (val: string) => void;
   onResolve: (decision: "resolve" | "reject") => void;
 }) {
-  void attentionId;
   return (
     <div
       data-testid="drawer-review-gate"
@@ -653,26 +799,18 @@ function DrawerRewindConfirmPanel({
                 data-testid="drawer-rewind-excluded-snippets"
                 className="max-h-24 space-y-0.5 overflow-y-auto rounded bg-background/80 p-1.5 text-[10px] text-muted-foreground"
               >
-                {(() => {
-                  const counts = new Map<string, number>();
-                  return rewindPreview.excludedMessageSnippets.map((snippet) => {
-                    const seq = (counts.get(snippet) ?? 0) + 1;
-                    counts.set(snippet, seq);
-                    return (
-                      <div key={`${snippet}-${seq}`} className="truncate">
-                        · {snippet}
-                      </div>
-                    );
-                  });
-                })()}
+                {rewindPreview.excludedMessageSnippets.map((snippet, idx) => (
+                  <div key={`${snippet.slice(0, 20)}-${String(idx)}`} className="truncate">
+                    · {snippet}
+                  </div>
+                ))}
               </div>
             ) : null}
           </div>
         ) : (
           <div>
             <span className="font-medium text-foreground">对话与状态：</span>
-            仅恢复工作区文件并生成备份检查点；保留 Worker
-            对话历史、当前状态与未处理的审核卡，并在上下文中追加非破坏性回退标注。
+            仅恢复工作区文件并生成备份检查点；保留驻场同事对话历史与状态。
           </div>
         )}
       </div>
@@ -717,48 +855,6 @@ function DrawerRewindConfirmPanel({
           {rewinding ? "回退中…" : "确认回退"}
         </button>
       </div>
-    </div>
-  );
-}
-
-function DrawerStageFooter({
-  prevStage,
-  nextStage,
-  onSelectStage,
-}: {
-  prevStage: string | null;
-  nextStage: string | null;
-  onSelectStage: (stage: string) => void;
-}) {
-  if (!prevStage && !nextStage) return null;
-  return (
-    <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-[11px]">
-      {prevStage ? (
-        <button
-          type="button"
-          data-testid="drawer-prev-stage-btn"
-          onClick={() => onSelectStage(prevStage)}
-          className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-muted-foreground hover:bg-secondary hover:text-foreground"
-        >
-          <ArrowLeft size={11} />
-          <span>{prevStage}</span>
-        </button>
-      ) : (
-        <span />
-      )}
-      {nextStage ? (
-        <button
-          type="button"
-          data-testid="drawer-next-stage-btn"
-          onClick={() => onSelectStage(nextStage)}
-          className="apple-press inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1 text-muted-foreground hover:bg-secondary hover:text-foreground"
-        >
-          <span>{nextStage}</span>
-          <ArrowRight size={11} />
-        </button>
-      ) : (
-        <span />
-      )}
     </div>
   );
 }
