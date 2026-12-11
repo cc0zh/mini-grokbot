@@ -25,6 +25,31 @@ import type { PreparedRoleTurn, TranslatedRoleTurn } from "./role-specs.js";
 
 const SESSION_READ_LIST_CHAR_LIMIT = 600;
 const SESSION_READ_PAGE_CHAR_LIMIT = 2400;
+const MAX_RECEIPT_LINEAGE_HOPS = 4;
+
+function isWorkerReceiptLineageAllowed(
+  ctx: DeskRuntimeContext,
+  ownerWorker: WorkerSession | null,
+  actorThreadId: string,
+  actorTopicId: string | null,
+): boolean {
+  if (!ownerWorker || !actorTopicId) return false;
+  let cur: WorkerSession | null = ownerWorker;
+  const visited = new Set<string>();
+  for (let hop = 0; hop <= MAX_RECEIPT_LINEAGE_HOPS && cur; hop += 1) {
+    if (visited.has(cur.id)) return false;
+    visited.add(cur.id);
+    if (cur.topicId !== actorTopicId) return false;
+    if (cur.id === actorThreadId) return true;
+    if (cur.parentThreadId === actorThreadId) {
+      const parent = ctx.store.getWorkerSession(actorThreadId);
+      return Boolean(parent && parent.topicId === actorTopicId);
+    }
+    if (!cur.parentThreadId) return false;
+    cur = ctx.store.getWorkerSession(cur.parentThreadId);
+  }
+  return false;
+}
 
 export function inspectReceiptForActor(
   ctx: DeskRuntimeContext,
@@ -38,10 +63,21 @@ export function inspectReceiptForActor(
   return ctx.store.transaction(() => {
     const rec = ctx.store.receipts.getById(params.input.receiptId);
     if (!rec) return { ok: false, code: "receipt_not_found" };
-    if (params.actorRole === "worker" && rec.threadId !== params.actorThreadId) {
-      return { ok: false, code: "forbidden" };
-    }
     const ownerWorker = ctx.store.getWorkerSession(rec.threadId);
+    if (params.actorRole === "worker") {
+      const effectiveActorTopicId =
+        params.actorTopicId ?? ctx.store.getWorkerSession(params.actorThreadId)?.topicId ?? null;
+      if (
+        !isWorkerReceiptLineageAllowed(
+          ctx,
+          ownerWorker,
+          params.actorThreadId,
+          effectiveActorTopicId,
+        )
+      ) {
+        return { ok: false, code: "forbidden" };
+      }
+    }
     if (
       params.actorRole === "standalone" &&
       params.actorTopicId &&

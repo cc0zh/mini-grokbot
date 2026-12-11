@@ -7,6 +7,7 @@ import {
   type InspectReceiptInput,
   mintEpochFenceToken,
   type ReplyWorkerAskInput,
+  type SpawnSubagentInput,
   type ToolHandlerMap,
   type Topic,
   type WorkerAskInput,
@@ -38,6 +39,7 @@ import {
 } from "./receipt-and-ask-ops.js";
 import { manageSchedule } from "./schedule-runner.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
+import { spawnSubagentOp } from "./subagent-operations.js";
 import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 export interface TurnToolBindingTurnMeta {
@@ -409,6 +411,12 @@ export function buildDataPlaneToolBindings(
       }
       return res;
     },
+    spawnSubagent: (args) =>
+      spawnSubagentOp(ctx, {
+        parentThreadId: worker.id,
+        input: args,
+        fence: workerFence,
+      }),
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
@@ -436,6 +444,7 @@ export function buildDataPlaneToolBindings(
       handlers.memoryUpsert(raw as Parameters<DataPlaneToolHandlers["memoryUpsert"]>[0]),
     inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
     ask: (raw) => handlers.ask?.(raw as WorkerAskInput),
+    spawn_subagent: (raw) => handlers.spawnSubagent?.(raw as SpawnSubagentInput),
   });
 
   return { handlers, toolHandlers };

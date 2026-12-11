@@ -97,6 +97,14 @@ export function prepareTaskCompletionCheckpoint(
     ranProjectScript?: boolean;
   },
 ): PreparedTaskCompletion {
+  if (input.worker.depth >= 2) {
+    return {
+      guardedRunning: false,
+      preparedCheckpoint: null,
+      enrichedReceipt: input.receipt,
+      markDone: false,
+    };
+  }
   if (input.expectedEpoch !== undefined) {
     const epochValid = ctx.store.transaction(
       () => ctx.store.mailbox.isThreadEpochCurrent(input.worker.id, input.expectedEpoch as number),
@@ -219,6 +227,10 @@ export function commitPreparedTaskCompletionInTx(
   },
 ): { checkpoint: Checkpoint | null; needsMirrorSync: boolean } {
   const { prepared } = input;
+  const worker = ctx.store.getWorkerSession(input.workerId);
+  if (worker && worker.depth >= 2) {
+    return { checkpoint: null, needsMirrorSync: false };
+  }
   if (!prepared.preparedCheckpoint) {
     if (prepared.markDone) {
       ctx.store.tasks.update(input.topic.stages, input.workerId, {
