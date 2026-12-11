@@ -20,8 +20,10 @@ import type {
   DeskUpdateTaskMetaBody,
   DeskWorkerSummary,
   SecretarySession,
+  SnapshotStatus,
   Topic,
   UpdateTopicBody,
+  WorkspaceToolHooks,
 } from "../contracts/index.js";
 import type { ReceiptAttentionPayload } from "../governance/execution-policies.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
@@ -67,8 +69,30 @@ import {
   updateScheduleOp,
 } from "./schedule-runner.js";
 import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
+import {
+  dropSnapshotSubtreeOp,
+  type ForkSnapshotInput,
+  forkSnapshotOp,
+  listSnapshotsOp,
+  type MergeChildSnapshotInput,
+  type MergeSnapshotsInput,
+  mergeChildSnapshotOp,
+  mergeSnapshotsOp,
+  type PromoteSnapshotInput,
+  promoteSnapshotOp,
+  refreshSnapshotStateOp,
+} from "./snapshot-operations.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
+import { settleSubagentTurnOp } from "./subagent-operations.js";
 import { TaskWatchdog } from "./task-watchdog.js";
+import {
+  cancelWorkflowOp,
+  type DispatchWorkflowInput,
+  dispatchWorkflowOp,
+  handleWorkerTurnSettledOp,
+  listWorkflowsOp,
+  promoteWorkflowBranchOp,
+} from "./workflow-runner.js";
 
 export * from "./desk-types.js";
 
@@ -89,6 +113,7 @@ export class DeskCoordinator {
     private readonly globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
     traceDir: string | null = null,
+    workspaceHooks?: WorkspaceToolHooks,
   ) {
     this.store = new DeskStore(db, traceDir, env);
     this.ctx = {
@@ -99,6 +124,7 @@ export class DeskCoordinator {
       globalMemoryDir: this.globalMemoryDir,
       defaultWorkspacesDir: this.defaultWorkspacesDir,
       liveHandles: this.liveHandles,
+      ...(workspaceHooks ? { workspaceHooks } : {}),
       createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,
       readWatchdogLimits: () => resolveWatchdogLimitsFromEnv(this.env),
@@ -110,6 +136,12 @@ export class DeskCoordinator {
       runGuarded: (label, fn) => this.runGuarded(label, fn),
       spawnDelegatedTurn: (workerSessionId, task, ownerKind) =>
         this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind),
+      onTurnSettled: async (threadId, status) => {
+        const handledBySubagent = await settleSubagentTurnOp(this.ctx, threadId, status);
+        if (!handledBySubagent) {
+          await handleWorkerTurnSettledOp(this.ctx, threadId, status);
+        }
+      },
     };
     this.engine = createSessionTurnEngine(this.ctx);
     this.scheduleRunner = new ScheduleRunner({
@@ -390,6 +422,38 @@ export class DeskCoordinator {
   explainFile = (topicId: string, relPath: string) => explainFileOp(this.ctx, topicId, relPath);
   rewindCheckpoint = (checkpointId: string, options?: Parameters<typeof rewindCheckpointOp>[2]) =>
     rewindCheckpointOp(this.ctx, checkpointId, options);
+
+  forkSnapshot = (input: ForkSnapshotInput) => forkSnapshotOp(this.ctx, input);
+  refreshSnapshotState = (snapshotId: string) => refreshSnapshotStateOp(this.ctx, snapshotId);
+  promoteSnapshot = (input: PromoteSnapshotInput) => promoteSnapshotOp(this.ctx, input);
+  mergeSnapshots = (input: MergeSnapshotsInput) => mergeSnapshotsOp(this.ctx, input);
+  mergeChildSnapshot = (input: MergeChildSnapshotInput) => mergeChildSnapshotOp(this.ctx, input);
+  dropSnapshot = (snapshotId: string) => dropSnapshotSubtreeOp(this.ctx, snapshotId);
+  listSnapshots = (
+    topicId: string,
+    filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
+  ) => listSnapshotsOp(this.ctx, topicId, filter);
+
+  getSnapshotFileDiff(input: { topicId: string; snapshotId: string; path: string }) {
+    return this.store.transaction(() => {
+      const topic = this.store.getTopic(input.topicId);
+      if (!topic) {
+        return { ok: false as const, status: 404 as const, code: "topic_not_found" as const };
+      }
+      return this.store.snapshots.readFileDiff({
+        topicId: topic.id,
+        workspacePath: topic.workspacePath,
+        snapshotId: input.snapshotId,
+        relPath: input.path,
+      });
+    }, "BEGIN");
+  }
+
+  dispatchWorkflow = (input: DispatchWorkflowInput) => dispatchWorkflowOp(this.ctx, input);
+  promoteWorkflowBranch = (input: { workflowRunId: string; branchKey: string }) =>
+    promoteWorkflowBranchOp(this.ctx, input);
+  cancelWorkflow = (input: { workflowRunId: string }) => cancelWorkflowOp(this.ctx, input);
+  listWorkflows = (topicId: string) => listWorkflowsOp(this.ctx, topicId);
 
   runWatchdogTick(nowMs?: number) {
     return this.taskWatchdog.tick(nowMs);

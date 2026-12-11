@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { getToolCatalogEntry, type SessionKind, type ToolRiskKind } from "../contracts/index.js";
+import {
+  type CapabilityPackId,
+  getToolCatalogEntry,
+  isToolAllowedAtDepth,
+  type SessionKind,
+  type SnapshotSandboxMode,
+  type ToolRiskKind,
+} from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
 
 export type ToolRisk = ToolRiskKind;
@@ -13,7 +20,9 @@ export type ToolGateDenialCode =
   | "scope_forbidden"
   | "delegated_trust_forbidden"
   | "duplicate_mutation_blocked"
-  | "mutation_budget_exceeded";
+  | "mutation_budget_exceeded"
+  | "readonly_sandbox_write_forbidden"
+  | "caller_depth_forbidden";
 
 export interface GateableToolResult {
   content: unknown[];
@@ -42,6 +51,8 @@ const DENIAL_CODES = new Set<string>([
   "delegated_trust_forbidden",
   "duplicate_mutation_blocked",
   "mutation_budget_exceeded",
+  "readonly_sandbox_write_forbidden",
+  "caller_depth_forbidden",
 ]);
 
 const STANDALONE_SWITCH_GUIDANCE = "switch to secretary for cross-topic actions";
@@ -51,23 +62,28 @@ export function formatToolGateDenialReason(
   toolName: string,
   detail?: string,
 ): string {
+  const suffix = detail ? ` (${detail})` : "";
   switch (code) {
     case "secretary_tool_forbidden":
       return `Secretary cannot execute "${toolName}" directly; dispatch a project Worker with dispatch_worker instead.`;
     case "worker_control_tool_forbidden":
       return `Worker cannot invoke control-plane tool "${toolName}"; use ask instead.`;
     case "capability_not_mounted":
-      return `Tool "${toolName}" requires a capability pack that is not mounted on this project${detail ? ` (${detail})` : ""}.`;
+      return `Tool "${toolName}" requires a capability pack that is not mounted on this project${suffix}.`;
     case "cross_topic_denied":
-      return `Tool "${toolName}" attempted cross-project access outside the bound topic${detail ? ` (${detail})` : ""}.`;
+      return `Tool "${toolName}" attempted cross-project access outside the bound topic${suffix}.`;
     case "scope_forbidden":
-      return `Tool "${toolName}" cannot write outside the current topic scope${detail ? ` (${detail})` : ""}.`;
+      return `Tool "${toolName}" cannot write outside the current topic scope${suffix}.`;
     case "delegated_trust_forbidden":
-      return `Tool "${toolName}" requires direct human initiation and is blocked in delegated runs${detail ? ` (${detail})` : ""}.`;
+      return `Tool "${toolName}" requires direct human initiation and is blocked in delegated runs${suffix}.`;
     case "duplicate_mutation_blocked":
       return `Duplicate mutating invocation of "${toolName}" with identical arguments in the same run was blocked.`;
     case "mutation_budget_exceeded":
-      return `Delegated run exceeded maximum mutating tool budget before invoking "${toolName}"${detail ? ` (${detail})` : ""}.`;
+      return `Delegated run exceeded maximum mutating tool budget before invoking "${toolName}"${suffix}.`;
+    case "readonly_sandbox_write_forbidden":
+      return `Tool "${toolName}" performs writes and is blocked in readonly_shared sandbox mode${suffix}.`;
+    case "caller_depth_forbidden":
+      return `Tool "${toolName}" is forbidden at caller depth${suffix}.`;
   }
 }
 
@@ -90,6 +106,9 @@ export interface ToolGateContext {
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
   maxDelegatedMutations?: number | undefined;
+  sandboxMode?: SnapshotSandboxMode | undefined;
+  callerDepth?: number | undefined;
+  allowedPacks?: readonly CapabilityPackId[] | null | undefined;
 }
 
 export interface RoleToolPolicyInput {
@@ -100,6 +119,9 @@ export interface RoleToolPolicyInput {
   actorTopicId?: string | null | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
+  sandboxMode?: SnapshotSandboxMode | undefined;
+  callerDepth?: number | undefined;
+  allowedPacks?: readonly CapabilityPackId[] | null | undefined;
 }
 
 export type RoleToolPolicyDecision =
@@ -209,6 +231,7 @@ function evaluateWorkerToolPolicy(
   actorTopicId: string | null,
   capabilityRegistry?: TopicCapabilityRegistry,
   resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
+  allowedPacks?: readonly CapabilityPackId[] | null,
 ): RoleToolPolicyDecision {
   const meta = getToolCatalogEntry(toolName);
   if (meta?.controlPlaneGroup === "control") {
@@ -223,7 +246,16 @@ function evaluateWorkerToolPolicy(
       return { allowed: false, code: "scope_forbidden", detail: `target ${rec.topicId}` };
     }
   }
-  if (!capabilityRegistry) return { allowed: true };
+  if (!capabilityRegistry) {
+    if (
+      allowedPacks != null &&
+      meta?.capabilityPack &&
+      !allowedPacks.includes(meta.capabilityPack)
+    ) {
+      return { allowed: false, code: "capability_not_mounted", detail: meta.capabilityPack };
+    }
+    return { allowed: true };
+  }
   if (!actorTopicId) {
     return { allowed: false, code: "cross_topic_denied", detail: "missing actor topicId" };
   }
@@ -241,10 +273,33 @@ function evaluateWorkerToolPolicy(
       actorTopicId,
       targetTopicId: explicitTarget ?? actorTopicId,
       requiredPack,
+      allowedPacks,
     });
     if (!access.allowed) {
       return { allowed: false, code: access.code, detail: requiredPack };
     }
+  }
+  return { allowed: true };
+}
+
+function evaluateSandboxAndDepthPolicy(
+  toolName: string,
+  sandboxMode: SnapshotSandboxMode | undefined,
+  callerDepth: number | undefined,
+): RoleToolPolicyDecision {
+  if (callerDepth !== undefined && !isToolAllowedAtDepth(toolName, callerDepth)) {
+    return {
+      allowed: false,
+      code: "caller_depth_forbidden",
+      detail: `depth=${callerDepth}`,
+    };
+  }
+  if (sandboxMode === "readonly_shared" && getToolCatalogEntry(toolName)?.risk === "write") {
+    return {
+      allowed: false,
+      code: "readonly_sandbox_write_forbidden",
+      detail: "readonly_shared",
+    };
   }
   return { allowed: true };
 }
@@ -271,8 +326,15 @@ export const RoleToolPolicy = Object.freeze({
               actorTopicId,
               input.capabilityRegistry,
               input.resolveTargetTopicId,
+              input.allowedPacks,
             );
     if (!baseDecision.allowed) return baseDecision;
+    const constraintDecision = evaluateSandboxAndDepthPolicy(
+      input.toolName,
+      input.sandboxMode,
+      input.callerDepth,
+    );
+    if (!constraintDecision.allowed) return constraintDecision;
     if (input.trustLevel === "delegated") {
       return evaluateDelegatedTrustPolicy(
         input.sessionKind,
@@ -374,9 +436,21 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         actorTopicId,
         capabilityRegistry: context.capabilityRegistry,
         resolveTargetTopicId: context.resolveTargetTopicId,
+        sandboxMode: context.sandboxMode,
+        callerDepth: context.callerDepth,
+        allowedPacks: context.allowedPacks,
       });
       if (!policyDecision.allowed) {
         return deny(toolName, risk, policyDecision.code, idempotencyKey, policyDecision.detail);
+      }
+      if (context.sandboxMode === "readonly_shared" && risk === "write") {
+        return deny(
+          toolName,
+          risk,
+          "readonly_sandbox_write_forbidden",
+          idempotencyKey,
+          "readonly_shared",
+        );
       }
       if (risk === "control" && succeededControlKeys.has(idempotencyKey)) {
         return deny(toolName, risk, "duplicate_mutation_blocked", idempotencyKey);

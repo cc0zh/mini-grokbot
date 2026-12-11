@@ -7,6 +7,7 @@ import {
   type InspectReceiptInput,
   mintEpochFenceToken,
   type ReplyWorkerAskInput,
+  type SpawnSubagentInput,
   type ToolHandlerMap,
   type Topic,
   type WorkerAskInput,
@@ -38,6 +39,8 @@ import {
 } from "./receipt-and-ask-ops.js";
 import { manageSchedule } from "./schedule-runner.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
+import { spawnSubagentOp } from "./subagent-operations.js";
+import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 export interface TurnToolBindingTurnMeta {
   readonly threadId: string;
@@ -203,6 +206,31 @@ export function buildControlPlaneToolBindings(
         originMessageId: turn.inputMessageId,
         fence: turnFence,
       }),
+    dispatchWorkflow: (args) =>
+      fence(
+        () => {
+          const res = dispatchWorkflowOp(ctx, {
+            ...args,
+            originSessionId: turn.threadId,
+            originMessageId: turn.inputMessageId,
+          });
+          if (res.status === 200) {
+            return {
+              ok: true,
+              accepted: true,
+              workflowRunId: res.data.workflowRun.id,
+              workflowRun: res.data.workflowRun,
+            };
+          }
+          return {
+            ok: false,
+            accepted: false,
+            code: res.code,
+            ...("errors" in res && res.errors ? { errors: res.errors } : {}),
+          };
+        },
+        { ok: false, accepted: false, code: "stale_epoch" },
+      ),
   };
 
   const toolHandlers: ToolHandlerMap = Object.freeze({
@@ -265,6 +293,10 @@ export function buildControlPlaneToolBindings(
       handlers.memoryUpsert?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["memoryUpsert"]>>[0],
       ),
+    dispatch_workflow: (raw) =>
+      handlers.dispatchWorkflow?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["dispatchWorkflow"]>>[0],
+      ),
   });
 
   return { handlers, toolHandlers };
@@ -281,6 +313,7 @@ export function buildDataPlaneToolBindings(
   onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
 ): { handlers: DataPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
   const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
+  const snapshotId = worker.activeSnapshotId ?? null;
   let activeFencedExecs = 0;
 
   const handlers: DataPlaneToolHandlers = {
@@ -324,8 +357,18 @@ export function buildDataPlaneToolBindings(
       });
     },
     memorySearch: (args) =>
-      searchAgentMemoryOp(ctx, { ...args, actorRole: "worker", actorTopicId: worker.topicId }),
-    memoryRead: (args) => readAgentMemoryOp(ctx, { id: args.id, actorTopicId: worker.topicId }),
+      searchAgentMemoryOp(ctx, {
+        ...args,
+        actorRole: "worker",
+        actorTopicId: worker.topicId,
+        ...(snapshotId ? { snapshotId } : {}),
+      }),
+    memoryRead: (args) =>
+      readAgentMemoryOp(ctx, {
+        id: args.id,
+        actorTopicId: worker.topicId,
+        ...(snapshotId ? { snapshotId } : {}),
+      }),
     memoryUpsert: (args) => {
       if (createdMemoryIds.length >= maxMemoryUpsertsPerTurn) {
         return { ok: false, code: "memory_upsert_limit_reached" };
@@ -335,6 +378,7 @@ export function buildDataPlaneToolBindings(
         actorRole: "worker",
         actorTopicId: worker.topicId,
         originMessageId: turn.inputMessageId,
+        ...(snapshotId ? { snapshotId } : {}),
         fence: workerFence,
       });
       if (res.ok) createdMemoryIds.push(res.item.id);
@@ -367,6 +411,12 @@ export function buildDataPlaneToolBindings(
       }
       return res;
     },
+    spawnSubagent: (args) =>
+      spawnSubagentOp(ctx, {
+        parentThreadId: worker.id,
+        input: args,
+        fence: workerFence,
+      }),
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
@@ -394,6 +444,7 @@ export function buildDataPlaneToolBindings(
       handlers.memoryUpsert(raw as Parameters<DataPlaneToolHandlers["memoryUpsert"]>[0]),
     inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
     ask: (raw) => handlers.ask?.(raw as WorkerAskInput),
+    spawn_subagent: (raw) => handlers.spawnSubagent?.(raw as SpawnSubagentInput),
   });
 
   return { handlers, toolHandlers };

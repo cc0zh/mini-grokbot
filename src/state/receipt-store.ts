@@ -8,14 +8,18 @@ import {
   FILE_TARGET_TOOL_SET,
   type InspectReceiptInput,
   type InspectReceiptResult,
+  MULTI_FILE_READ_TOOL_SET,
   type SessionActivityItem,
   type SessionActivityResult,
   type SessionStatsAnomaly,
   type SessionStatsResult,
+  type SnapshotReadSet,
   type StaleReadNotice,
   type ToolExecutionCapture,
   type ToolReceiptRecord,
   type ToolReceiptReplayRow,
+  TREE_HASH_EXEC_TOOL_SET,
+  type WorkspaceManifest,
 } from "../contracts/index.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
@@ -96,7 +100,9 @@ function resolveFileTargetInfo(
     return { targetPath: "", fileSha256: "", isReadTool };
   }
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-  const fileSha256 = st?.isFile() ? hashFileCached(resolved.absPath, st.size, st.mtimeMs) : "";
+  const fileSha256 = st?.isFile()
+    ? hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true })
+    : "";
   return {
     targetPath: resolved.relPath,
     fileSha256,
@@ -277,6 +283,19 @@ function detectAnomalies(rows: readonly ToolReceiptReplayRow[]): SessionStatsAno
   return anomalies;
 }
 
+function extractMultiFileReadPaths(blobText: string | null): string[] {
+  if (!blobText) return [];
+  try {
+    const parsed = JSON.parse(blobText) as { matches?: Array<{ path?: unknown }> };
+    if (!Array.isArray(parsed.matches)) return [];
+    return parsed.matches
+      .map((entry) => entry?.path)
+      .filter((p): p is string => typeof p === "string" && p.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 /** Sole SQL writer for tool_receipts (Write Fan-in = 1). */
 export const ReceiptStore = Object.freeze({
   recordTurnExecutions(
@@ -285,12 +304,14 @@ export const ReceiptStore = Object.freeze({
       threadId: string;
       runId: string;
       workspacePath: string | null;
+      executionRootDir?: string | null;
       fallbackBlobDir: string | null;
       executions: readonly ToolExecutionCapture[];
     },
   ): ToolReceiptRecord[] {
     if (input.executions.length === 0) return [];
     const blobDir = resolveBlobDir(input.workspacePath, input.fallbackBlobDir);
+    const execRoot = input.executionRootDir ?? input.workspacePath;
     const runShort = input.runId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) || "run";
     const insert = stmt(
       db,
@@ -309,7 +330,11 @@ export const ReceiptStore = Object.freeze({
       const lineCount =
         inspectable.length === 0 ? 0 : inspectable.replace(/\r\n/g, "\n").split("\n").length;
       const outputBlobId = writeBlobText(blobDir, inspectable);
-      const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, input.workspacePath);
+      const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, execRoot);
+      const fileSha256 =
+        TREE_HASH_EXEC_TOOL_SET.has(exec.toolName) && exec.postExecTreeSha256
+          ? exec.postExecTreeSha256
+          : fileInfo.fileSha256;
       const replayText = buildReceiptReplayText({
         receiptId,
         toolName: exec.toolName,
@@ -335,7 +360,7 @@ export const ReceiptStore = Object.freeze({
         lineCount,
         outputBlobId,
         fileInfo.targetPath,
-        fileInfo.fileSha256,
+        fileSha256,
         fileInfo.isReadTool ? 1 : 0,
         exec.toolCallId,
         JSON.stringify(exec.args),
@@ -355,7 +380,7 @@ export const ReceiptStore = Object.freeze({
         lineCount,
         outputBlobId,
         targetPath: fileInfo.targetPath,
-        fileSha256: fileInfo.fileSha256,
+        fileSha256,
         isReadTool: fileInfo.isReadTool,
         createdAt: ts,
       });
@@ -411,8 +436,10 @@ export const ReceiptStore = Object.freeze({
     db: DatabaseSync,
     threadId: string,
     workspacePath: string | null,
+    executionRootDir?: string | null,
   ): StaleReadNotice[] {
-    if (!isBoundWorkspaceDir(workspacePath)) return [];
+    const effectiveRoot = executionRootDir ?? workspacePath;
+    if (!isBoundWorkspaceDir(effectiveRoot)) return [];
     const rows = stmt(
       db,
       `SELECT receipt_id, target_path, file_sha256 FROM tool_receipts
@@ -428,19 +455,61 @@ export const ReceiptStore = Object.freeze({
     }
     const notices: StaleReadNotice[] = [];
     for (const [relPath, info] of latestByPath.entries()) {
-      const resolved = resolveSafeWorkspacePath(workspacePath, relPath);
+      const resolved = resolveSafeWorkspacePath(effectiveRoot, relPath);
       if (!resolved.ok) continue;
       const st = statSync(resolved.absPath, { throwIfNoEntry: false });
       if (!st?.isFile()) {
         notices.push({ receiptId: info.receiptId, path: relPath, reason: "deleted" });
         continue;
       }
-      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs);
+      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true });
       if (currentSha !== info.fileSha256) {
         notices.push({ receiptId: info.receiptId, path: relPath, reason: "modified" });
       }
     }
     return notices;
+  },
+
+  extractReadSetForThreads(
+    db: DatabaseSync,
+    input: {
+      workspacePath: string | null;
+      fallbackBlobDir: string | null;
+      threadIds: readonly string[];
+      baseManifest: Readonly<WorkspaceManifest>;
+    },
+  ): SnapshotReadSet {
+    if (input.threadIds.length === 0) return {};
+    const blobDir = resolveBlobDir(input.workspacePath, input.fallbackBlobDir);
+    const query = stmt(
+      db,
+      `SELECT rowid, tool_name, is_read_tool, target_path, file_sha256, output_blob_id
+       FROM tool_receipts
+       WHERE thread_id = ? AND ok = 1
+       ORDER BY rowid ASC`,
+    );
+    const rows = input.threadIds
+      .flatMap((threadId) => query.all(threadId))
+      .sort((a, b) => Number(a.rowid) - Number(b.rowid));
+    const readSet: Record<string, string> = {};
+    for (const row of rows) {
+      const targetPath = String(row.target_path);
+      if (Number(row.is_read_tool) === 1 && targetPath) {
+        if (!(targetPath in readSet)) {
+          readSet[targetPath] =
+            String(row.file_sha256) || (input.baseManifest[targetPath]?.sha256 ?? "");
+        }
+        continue;
+      }
+      if (!MULTI_FILE_READ_TOOL_SET.has(String(row.tool_name))) continue;
+      const blobText = readBlobText(blobDir, String(row.output_blob_id));
+      for (const relPath of extractMultiFileReadPaths(blobText)) {
+        if (!(relPath in readSet)) {
+          readSet[relPath] = input.baseManifest[relPath]?.sha256 ?? "";
+        }
+      }
+    }
+    return readSet;
   },
 
   listActivity(db: DatabaseSync, threadId: string, limit = 20): SessionActivityResult {

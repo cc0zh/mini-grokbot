@@ -1,0 +1,187 @@
+import { normalizeWorkspaceRelPath } from "../contracts/index.js";
+
+export const BLOCKED_DESK_PATTERN = /(?:^|[/\\\s"'`])\.desk(?:[/\\\s"'`]|$)/i;
+export const TRAVERSAL_PATTERN = /(?:^|[/\\\s"'`=,;:(])\.\.(?:[/\\\s"'`=,;:)]|$)/;
+const SHELL_META_OUTSIDE_QUOTES_RE = /[|&;<>`\r\n]/;
+
+export const FORBIDDEN_SHELL_BINARIES: ReadonlySet<string> = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+]);
+
+export type ExecArgvErrorCode = "invalid_command" | "desk_meta_forbidden" | "invalid_path";
+
+function extractBaseBinaryName(rawBin: string): string {
+  const normalized = rawBin.replaceAll("\\", "/");
+  const idx = normalized.lastIndexOf("/");
+  const base = idx >= 0 ? normalized.slice(idx + 1) : normalized;
+  return base.toLowerCase();
+}
+
+export function isForbiddenShellBinary(rawBin: string): boolean {
+  return FORBIDDEN_SHELL_BINARIES.has(extractBaseBinaryName(rawBin));
+}
+
+function validateBasicExecToken(token: string): ExecArgvErrorCode | null {
+  if (!token || token.includes("\0")) return "invalid_command";
+  if (BLOCKED_DESK_PATTERN.test(token)) return "desk_meta_forbidden";
+  if (TRAVERSAL_PATTERN.test(token)) return "invalid_path";
+  return null;
+}
+
+function consumeQuotedChar(
+  raw: string,
+  idx: number,
+  quote: "'" | '"',
+): { ch: string; nextIdx: number } {
+  const cur = raw[idx] ?? "";
+  if (quote === '"' && cur === "\\" && idx + 1 < raw.length) {
+    const escaped = raw[idx + 1] ?? "";
+    if (escaped === '"' || escaped === "\\") {
+      return { ch: escaped, nextIdx: idx + 1 };
+    }
+  }
+  return { ch: cur, nextIdx: idx };
+}
+
+/**
+ * Parses a command string into `[bin, ...args]` without invoking any OS shell.
+ * Rejects unquoted shell chaining/redirection metacharacters (`|`, `&`, `;`, `<`, `>`, ```)
+ * and unclosed quotes as Fail-Safe Defaults.
+ */
+export function parseShellFreeArgv(
+  raw: string,
+): { ok: true; argv: string[] } | { ok: false; code: "invalid_command" } {
+  const argv: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? "";
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      const step = consumeQuotedChar(raw, i, quote);
+      current += step.ch;
+      i = step.nextIdx;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (SHELL_META_OUTSIDE_QUOTES_RE.test(ch) || (ch === "$" && raw[i + 1] === "(")) {
+      return { ok: false, code: "invalid_command" };
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        argv.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    inToken = true;
+    current += ch;
+  }
+
+  if (quote !== null || argv.length + (inToken ? 1 : 0) === 0) {
+    return { ok: false, code: "invalid_command" };
+  }
+  if (inToken) argv.push(current);
+  return { ok: true, argv };
+}
+
+function normalizeNodeScriptArg(arg: string): string {
+  if (!arg.startsWith("-") && /\.(?:mjs|cjs|js)$/i.test(arg)) {
+    const norm = normalizeWorkspaceRelPath(arg);
+    if (norm.ok) return norm.relPath;
+  }
+  return arg;
+}
+
+/**
+ * Validates and canonicalizes `(command, args?)` into a deterministic shell-free `argv`
+ * used by both static blueprint verification and `VerifyGate` receipt cache-hit matching.
+ */
+export function canonicalizeExecArgv(
+  rawCommand: string,
+  explicitArgs?: readonly string[],
+): { ok: true; argv: string[] } | { ok: false; code: ExecArgvErrorCode; message: string } {
+  const trimmedCmd = rawCommand.trim();
+  const hasExplicitArgs = explicitArgs !== undefined && explicitArgs.length > 0;
+  let rawBin = trimmedCmd;
+  let argList: string[] = hasExplicitArgs ? [...explicitArgs] : [];
+
+  if (!hasExplicitArgs) {
+    const preCheck = validateBasicExecToken(trimmedCmd);
+    if (preCheck) {
+      return { ok: false, code: preCheck, message: `Blocked script command: ${preCheck}` };
+    }
+    const parsed = parseShellFreeArgv(trimmedCmd);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        code: parsed.code,
+        message: "Shell metacharacters or malformed quotes are forbidden.",
+      };
+    }
+    rawBin = parsed.argv[0] ?? "";
+    argList = parsed.argv.slice(1);
+  }
+
+  const binViolation = validateBasicExecToken(rawBin);
+  if (binViolation) {
+    return { ok: false, code: binViolation, message: `Blocked script command: ${binViolation}` };
+  }
+  if (isForbiddenShellBinary(rawBin)) {
+    const baseBinName = extractBaseBinaryName(rawBin);
+    return {
+      ok: false,
+      code: "invalid_command",
+      message: `Direct shell interpreter "${baseBinName}" is forbidden.`,
+    };
+  }
+
+  for (const arg of argList) {
+    const argViolation = validateBasicExecToken(arg);
+    if (argViolation) {
+      return {
+        ok: false,
+        code: argViolation,
+        message: `Blocked script argument: ${argViolation}`,
+      };
+    }
+  }
+
+  if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
+    const norm = normalizeWorkspaceRelPath(rawBin);
+    if (!norm.ok) {
+      return { ok: false, code: norm.code, message: `Blocked script path: ${norm.code}` };
+    }
+    return { ok: true, argv: ["node", norm.relPath, ...argList] };
+  }
+
+  const baseBinName = extractBaseBinaryName(rawBin);
+  if (baseBinName === "node" || baseBinName === "node.exe") {
+    const normalizedArgs = argList.map((arg, idx) =>
+      idx === 0 ? normalizeNodeScriptArg(arg) : arg,
+    );
+    return { ok: true, argv: ["node", ...normalizedArgs] };
+  }
+
+  return { ok: true, argv: [rawBin, ...argList] };
+}

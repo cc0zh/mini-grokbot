@@ -7,7 +7,8 @@ const nonblankText = z.string().refine((text) => text.trim().length > 0);
 export const memoryScopeSchema = z.enum(["global", "topic"]);
 export const memoryKindSchema = z.enum(["rule", "experience"]);
 export const memorySourceSchema = z.enum(["owner", "agent_inferred"]);
-export const memoryStatusSchema = z.enum(["active", "superseded"]);
+export const memoryStatusSchema = z.enum(["active", "staged", "superseded", "dropped"]);
+export const mainlineMemoryStatusSchema = z.enum(["active", "superseded"]);
 export const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
 
 export const MAX_MEMORY_SUMMARY_CHARS = 80;
@@ -40,6 +41,8 @@ export const memoryItemSchema = z
     originMessageId: id.nullable(),
     status: memoryStatusSchema,
     supersededBy: id.nullable(),
+    snapshotId: id.nullable().default(null),
+    supersedesTargetId: id.nullable().default(null),
     createdAt: timestamp,
     updatedAt: timestamp,
   })
@@ -48,7 +51,13 @@ export const memoryItemSchema = z
       (item.scope === "global" && item.topicId === null) ||
       (item.scope === "topic" && item.topicId !== null),
     { message: "global memory must have null topicId; topic memory requires topicId" },
-  );
+  )
+  .refine((item) => (item.status === "staged") === (item.snapshotId !== null), {
+    message: "staged memory requires snapshotId; non-staged memory must have null snapshotId",
+  })
+  .refine((item) => item.supersedesTargetId === null || item.supersedesTargetId !== item.id, {
+    message: "supersedesTargetId cannot reference the memory item itself",
+  });
 
 export const memorySummaryItemSchema = z.strictObject({
   id,
@@ -88,7 +97,7 @@ export const deskUpdateMemoryBodySchema = z
     summary: memorySummaryTextSchema.optional(),
     detail: memoryDetailTextSchema.optional(),
     pinAsRule: z.boolean().optional(),
-    status: memoryStatusSchema.optional(),
+    status: mainlineMemoryStatusSchema.optional(),
   })
   .refine(
     (value) =>

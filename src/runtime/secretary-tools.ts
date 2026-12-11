@@ -1,9 +1,15 @@
 import { z } from "zod";
 import {
+  MAX_FORK_BRANCHES,
+  MAX_LOOP_BOUNCES,
   scheduleKindSchema,
   type TaskLifecycleMode,
   type ToolHandlerMap,
   taskLifecycleModeSchema,
+  type WorkflowBlueprint,
+  type WorkflowPresetId,
+  workflowBlueprintSchema,
+  workflowPresetIdSchema,
 } from "../contracts/index.js";
 import { extractBrief } from "./desk-context.js";
 import type { MemoryToolRuntimeContext } from "./memory-tools.js";
@@ -46,6 +52,17 @@ export interface SecretaryToolContext
     taskPrompt?: string;
   }): unknown;
   listTopics(): unknown;
+  dispatchWorkflow?(input: {
+    topicId?: string;
+    presetId?: WorkflowPresetId;
+    blueprint?: WorkflowBlueprint;
+    title?: string;
+    prompt?: string;
+    verifyCommand?: string;
+    branches?: string[];
+    maxBounces?: number;
+    args?: Record<string, unknown>;
+  }): unknown;
 }
 
 const createTopicArgs = z.strictObject({
@@ -86,9 +103,22 @@ const manageScheduleArgs = z.strictObject({
 
 const listTopicsArgs = z.strictObject({});
 
+const dispatchWorkflowArgs = z.strictObject({
+  topicId: z.string().trim().min(1).optional(),
+  presetId: workflowPresetIdSchema.optional(),
+  blueprint: workflowBlueprintSchema.optional(),
+  title: z.string().trim().min(1).max(80).optional(),
+  prompt: z.string().trim().min(1).optional(),
+  verifyCommand: z.string().trim().min(1).max(500).optional(),
+  branches: z.array(z.string().trim().min(1).max(80)).min(2).max(MAX_FORK_BRANCHES).optional(),
+  maxBounces: z.number().int().min(1).max(MAX_LOOP_BOUNCES).optional(),
+  args: z.record(z.string(), z.unknown()).optional(),
+});
+
 export const SECRETARY_TOOL_SCHEMAS = {
   createTopic: z.toJSONSchema(createTopicArgs, { io: "input" }),
   dispatchWorker: z.toJSONSchema(dispatchWorkerArgs, { io: "input" }),
+  dispatchWorkflow: z.toJSONSchema(dispatchWorkflowArgs, { io: "input" }),
   steerWorker: z.toJSONSchema(steerWorkerArgs, { io: "input" }),
   stopWorker: z.toJSONSchema(stopWorkerArgs, { io: "input" }),
   getWorkerReceipt: z.toJSONSchema(getWorkerReceiptArgs, { io: "input" }),
@@ -99,11 +129,20 @@ export const SECRETARY_TOOL_SCHEMAS = {
 export const SECRETARY_TOOL_PARSERS = {
   createTopic: (args: unknown) => createTopicArgs.parse(args),
   dispatchWorker: (args: unknown) => prepareDispatchWorkerArgs(args),
+  dispatchWorkflow: (args: unknown) => prepareDispatchWorkflowArgs(args),
   steerWorker: (args: unknown) => steerWorkerArgs.parse(args),
   stopWorker: (args: unknown) => stopWorkerArgs.parse(args),
   getWorkerReceipt: (args: unknown) => getWorkerReceiptArgs.parse(args),
   manageSchedule: (args: unknown) => manageScheduleArgs.parse(args),
 };
+
+function prepareDispatchWorkflowArgs(args: unknown) {
+  const parsed = dispatchWorkflowArgs.parse(args);
+  if (!parsed.presetId && !parsed.blueprint) {
+    throw new Error("dispatch_workflow requires presetId or blueprint");
+  }
+  return parsed;
+}
 
 function prepareDispatchWorkerArgs(args: unknown) {
   const parsed = dispatchWorkerArgs.parse(args);
@@ -250,5 +289,32 @@ export async function runListTopicsTool(context: Partial<SecretaryToolContext>, 
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
     isError: false,
+  };
+}
+
+export async function runDispatchWorkflowTool(
+  context: Partial<SecretaryToolContext>,
+  args: unknown,
+) {
+  await context.beforeToolExecution?.("dispatch_workflow");
+  const parsed = prepareDispatchWorkflowArgs(args);
+  const payload = {
+    ...(parsed.topicId !== undefined ? { topicId: parsed.topicId } : {}),
+    ...(parsed.presetId !== undefined ? { presetId: parsed.presetId } : {}),
+    ...(parsed.blueprint !== undefined ? { blueprint: parsed.blueprint } : {}),
+    ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+    ...(parsed.prompt !== undefined ? { prompt: parsed.prompt } : {}),
+    ...(parsed.verifyCommand !== undefined ? { verifyCommand: parsed.verifyCommand } : {}),
+    ...(parsed.branches !== undefined ? { branches: parsed.branches } : {}),
+    ...(parsed.maxBounces !== undefined ? { maxBounces: parsed.maxBounces } : {}),
+    ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+  };
+  const fn = context.toolHandlers?.dispatch_workflow ?? context.dispatchWorkflow;
+  const result = fn ? await fn(payload) : { ok: false, accepted: false, code: "unavailable" };
+  const rec = result as { ok?: boolean; accepted?: boolean } | null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: rec?.ok === false || rec?.accepted === false,
   };
 }

@@ -289,6 +289,9 @@ export const workerSessionSchema = z.strictObject({
   workerState: workerStateSchema,
   lastReceipt: workerReceiptSchema.nullable(),
   taskMeta: taskMetaSchema.nullable().default(null),
+  depth: z.int().min(0).max(2).default(1),
+  activeSnapshotId: id.nullable().default(null),
+  allowedPacks: z.array(capabilityPackIdSchema).nullable().default(null),
   createdAt: timestamp,
   updatedAt: timestamp,
 });
@@ -368,6 +371,10 @@ export const needDecisionPayloadSchema = z.strictObject({
   prompt: z.string().optional(),
   task: z.string().optional(),
   pendingCompletion: z.boolean().optional(),
+  workflowRunId: z.string().optional(),
+  workflowTitle: z.string().optional(),
+  joinNodeId: z.string().optional(),
+  candidateBranchCount: z.int().nonnegative().optional(),
 });
 
 export const readyForReviewPayloadSchema = z.strictObject({
@@ -383,6 +390,10 @@ export const readyForReviewPayloadSchema = z.strictObject({
   originalTask: z.string().optional(),
   stage: z.string().optional(),
   rewindNotice: z.string().optional(),
+  workflowRunId: z.string().optional(),
+  workflowTitle: z.string().optional(),
+  joinNodeId: z.string().optional(),
+  candidateBranchCount: z.int().nonnegative().optional(),
 });
 
 export const stalledOrErrorPayloadSchema = z.strictObject({

@@ -1,11 +1,13 @@
 export * from "./domain.js";
 export * from "./http.js";
 export * from "./http-schemas.js";
+export { type StageLoopView, stageLoopViewSchema } from "./http-schemas.js";
 export * from "./http-types.js";
 export * from "./memory-schemas.js";
 export * from "./ports.js";
 export * from "./receipt-schemas.js";
 export * from "./tool-catalog.js";
 export * from "./trace-schemas.js";
+export * from "./workflow-schemas.js";
 export * from "./workspace-path.js";
 export * from "./workspace-schemas.js";

@@ -228,6 +228,7 @@ export default async function verifyWorkspaceAndEscalation() {
       [
         "create_topic",
         "dispatch_worker",
+        "dispatch_workflow",
         "steer_worker",
         "stop_worker",
         "get_worker_receipt",

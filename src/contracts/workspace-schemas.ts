@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { CapabilityPackId } from "./tool-catalog.js";
 
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
@@ -198,6 +199,21 @@ export const stageLoopNodeSchema = z.strictObject({
   notes: z.array(stageLoopNodeNoteSchema).default([]),
 });
 
+export const stageSubagentModeSchema = z.enum(["scout", "subworker"]);
+
+export const stageSubagentSummarySchema = z.strictObject({
+  threadId: id,
+  name: nonblankText,
+  mode: stageSubagentModeSchema,
+  status: z.string(),
+  snapshotId: id.nullable().default(null),
+  summary: z.string().default(""),
+  blocker: z.string().nullable().default(null),
+  receiptIds: z.array(id).default([]),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+
 export const stageLoopItemSchema = z.strictObject({
   taskId: id,
   topicId: id.optional(),
@@ -220,6 +236,7 @@ export const stageLoopItemSchema = z.strictObject({
   nodes: z.array(stageLoopNodeSchema),
   linkedFiles: z.array(z.string()),
   checkpoints: z.array(checkpointSchema),
+  subagents: z.array(stageSubagentSummarySchema).default([]),
 });
 
 export const stageLoopCountsSchema = z.strictObject({
@@ -286,6 +303,81 @@ export const contextPeerSessionSchema = z.strictObject({
   contextWindow: z.int().positive(),
 });
 
+export const snapshotSandboxModeSchema = z.enum(["readonly_shared", "cow_isolated"]);
+
+export const snapshotStatusSchema = z.enum([
+  "active",
+  "verified",
+  "promoted",
+  "dropped",
+  "conflicted",
+]);
+
+export const workspaceManifestEntrySchema = z.strictObject({
+  sha256: z.string().min(1),
+  size: z.int().nonnegative(),
+  mtimeMs: z.number().nonnegative(),
+});
+
+export const workspaceManifestSchema = z.record(z.string().min(1), workspaceManifestEntrySchema);
+
+export const snapshotReadSetSchema = z.record(z.string().min(1), z.string());
+
+export const snapshotConflictReasonSchema = z.enum([
+  "write_write_conflict",
+  "read_write_conflict",
+  "live_workspace_drift",
+]);
+
+export const snapshotConflictEntrySchema = z.strictObject({
+  path: nonblankText,
+  reason: snapshotConflictReasonSchema,
+  snapshotIds: z.array(id).default([]),
+});
+
+export const snapshotRecordSchema = z.strictObject({
+  id,
+  topicId: id,
+  parentSnapshotId: id.nullable().default(null),
+  ownerThreadId: id.nullable().default(null),
+  workflowRunId: id.nullable().default(null),
+  branchKey: nonblankText.default("main"),
+  sandboxMode: snapshotSandboxModeSchema,
+  status: snapshotStatusSchema,
+  sandboxRelDir: safeText.nullable().default(null),
+  baseManifest: workspaceManifestSchema.default({}),
+  headManifest: workspaceManifestSchema.default({}),
+  readSet: snapshotReadSetSchema.default({}),
+  writeSet: z.array(checkpointFileChangeSchema).default([]),
+  verifyReceiptId: id.nullable().default(null),
+  verifySummary: safeText.default(""),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+
+export const snapshotDiffChangeKindSchema = z.enum(["added", "modified", "deleted", "unchanged"]);
+
+export const snapshotVerifyReceiptExcerptSchema = z.strictObject({
+  receiptId: id,
+  toolName: nonblankText,
+  ok: z.boolean(),
+  content: safeText,
+});
+
+export const deskSnapshotFileDiffResponseSchema = z.strictObject({
+  snapshotId: id,
+  branchKey: nonblankText,
+  path: nonblankText,
+  change: snapshotDiffChangeKindSchema,
+  baseText: safeText.nullable(),
+  branchText: safeText.nullable(),
+  unifiedDiff: safeText,
+  linesAdded: z.int().nonnegative(),
+  linesDeleted: z.int().nonnegative(),
+  isBinary: z.boolean(),
+  verifyReceiptExcerpt: snapshotVerifyReceiptExcerptSchema.nullable(),
+});
+
 export const deskContextTelemetrySchema = z.strictObject({
   modelId: z.string().nullable(),
   roleLabel: nonblankText,
@@ -319,6 +411,8 @@ export type FileExplainEntry = z.infer<typeof fileExplainEntrySchema>;
 export type WorkspaceEntry = z.infer<typeof workspaceEntrySchema>;
 export type WorkspacePreview = z.infer<typeof workspacePreviewSchema>;
 export type StageLoopStatusBucket = z.infer<typeof stageLoopStatusBucketSchema>;
+export type StageSubagentMode = z.infer<typeof stageSubagentModeSchema>;
+export type StageSubagentSummary = z.infer<typeof stageSubagentSummarySchema>;
 export type StageLoopNode = z.infer<typeof stageLoopNodeSchema>;
 export type StageLoopItem = z.infer<typeof stageLoopItemSchema>;
 export type StageLoopCounts = z.infer<typeof stageLoopCountsSchema>;
@@ -329,3 +423,61 @@ export type ContextSegmentDetail = z.infer<typeof contextSegmentDetailSchema>;
 export type ContextSegment = z.infer<typeof contextSegmentSchema>;
 export type ContextPeerSession = z.infer<typeof contextPeerSessionSchema>;
 export type DeskContextTelemetry = z.infer<typeof deskContextTelemetrySchema>;
+export type SnapshotSandboxMode = z.infer<typeof snapshotSandboxModeSchema>;
+export type SnapshotStatus = z.infer<typeof snapshotStatusSchema>;
+export type WorkspaceManifestEntry = z.infer<typeof workspaceManifestEntrySchema>;
+export type WorkspaceManifest = z.infer<typeof workspaceManifestSchema>;
+export type SnapshotReadSet = z.infer<typeof snapshotReadSetSchema>;
+export type SnapshotConflictReason = z.infer<typeof snapshotConflictReasonSchema>;
+export type SnapshotConflictEntry = z.infer<typeof snapshotConflictEntrySchema>;
+export type SnapshotRecord = z.infer<typeof snapshotRecordSchema>;
+export type SnapshotDiffChangeKind = z.infer<typeof snapshotDiffChangeKindSchema>;
+export type SnapshotVerifyReceiptExcerpt = z.infer<typeof snapshotVerifyReceiptExcerptSchema>;
+export type DeskSnapshotFileDiffResponse = z.infer<typeof deskSnapshotFileDiffResponseSchema>;
+
+export interface SnapshotMergeBranchInput {
+  readonly snapshotId: string;
+  readonly headManifest: Readonly<WorkspaceManifest>;
+  readonly readSet: Readonly<SnapshotReadSet>;
+  readonly writeSet?: readonly CheckpointFileChange[];
+}
+
+export type SnapshotPromotionCheckResult =
+  | {
+      readonly conflictFree: true;
+      readonly targetManifest: WorkspaceManifest;
+      readonly writeSet: readonly CheckpointFileChange[];
+      readonly conflicts: readonly [];
+    }
+  | {
+      readonly conflictFree: false;
+      readonly reason: SnapshotConflictReason;
+      readonly conflictingPaths: readonly string[];
+      readonly conflicts: readonly SnapshotConflictEntry[];
+    };
+
+export type SnapshotDisjointMergeResult =
+  | {
+      readonly conflictFree: true;
+      readonly mergedManifest: WorkspaceManifest;
+      readonly mergedWriteSet: readonly CheckpointFileChange[];
+      readonly mergedReadSet: SnapshotReadSet;
+      readonly conflicts: readonly [];
+    }
+  | {
+      readonly conflictFree: false;
+      readonly reason: SnapshotConflictReason;
+      readonly conflictingPaths: readonly string[];
+      readonly conflicts: readonly SnapshotConflictEntry[];
+    };
+
+export type ChildCapabilityValidationResult =
+  | {
+      readonly ok: true;
+      readonly allowedPacks: readonly CapabilityPackId[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: "depth_limit_exceeded" | "capability_pack_escalation";
+      readonly reason: string;
+    };

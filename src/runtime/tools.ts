@@ -11,7 +11,10 @@ import {
   type ToolId,
   type WorkerToolId,
 } from "../contracts/index.js";
-import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
+import type {
+  TopicCapabilityRegistry,
+  WorkerToolResolutionOptions,
+} from "../governance/capabilities.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 import {
   MEMORY_TOOL_SCHEMAS,
@@ -50,6 +53,7 @@ import {
 import {
   runCreateTopicTool,
   runDispatchWorkerTool,
+  runDispatchWorkflowTool,
   runGetWorkerReceiptTool,
   runListTopicsTool,
   runManageScheduleTool,
@@ -60,12 +64,20 @@ import {
   type SecretaryToolContext,
 } from "./secretary-tools.js";
 
+import {
+  runSpawnSubagentTool,
+  SUBAGENT_TOOL_PARSERS,
+  SUBAGENT_TOOL_SCHEMAS,
+  type SubagentToolRuntimeContext,
+} from "./subagent-tools.js";
+
 export type { SecretaryToolContext };
 
 export interface ToolContext
   extends ProjectToolRuntimeContext,
     MemoryToolRuntimeContext,
-    ReceiptToolRuntimeContext {
+    ReceiptToolRuntimeContext,
+    SubagentToolRuntimeContext {
   toolHandlers?: ToolHandlerMap;
   webSearch?(query: string): Promise<unknown> | unknown;
   webFetch?(url: string): Promise<unknown> | unknown;
@@ -98,6 +110,13 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorker,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorker,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkerTool(context, args),
+  }),
+  dispatch_workflow: Object.freeze({
+    description:
+      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图如 arena-compare / tdd-critic-loop / parallel-research / shadow-self-heal，或直接提交符合 schema 的临时 DAG blueprint），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
+    parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorkflow,
+    prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorkflow,
+    execute: (context: AnyToolContext, args: unknown) => runDispatchWorkflowTool(context, args),
   }),
   steer_worker: Object.freeze({
     description:
@@ -257,6 +276,13 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     prepareArguments: RECEIPT_TOOL_PARSERS.ask,
     execute: (context: AnyToolContext, args: unknown) => runAskTool(context, args),
   }),
+  spawn_subagent: Object.freeze({
+    description:
+      "由执行助手（depth=1）派生受控子代理协助并行调研或局部隔离修改：mode='scout'（默认，零拷贝共享只读视图，物理禁止写操作）或 mode='subworker'（隔离 CoW 子沙箱，支持可选无 Shell 校验命令 verifyCommand，通过后按读写集无冲突合入父快照）。子代理权限严格为父级子集且不可再派生或发起 ask。",
+    parameters: SUBAGENT_TOOL_SCHEMAS.spawnSubagent,
+    prepareArguments: SUBAGENT_TOOL_PARSERS.spawnSubagent,
+    execute: (context: AnyToolContext, args: unknown) => runSpawnSubagentTool(context, args),
+  }),
   session_stats: Object.freeze({
     description:
       "只读查看目标会话的健康度脉冲、高频工具榜、失败次数、空闲时长及确定性异常信号（如 repeated_failure_streak）。",
@@ -341,8 +367,9 @@ export function bindWorkerToolsForTopic(
   topicId: string,
   registry: TopicCapabilityRegistry,
   context: ToolContext,
+  options?: WorkerToolResolutionOptions,
 ): AgentTool[] {
-  const allowed = [...registry.resolveAllowedWorkerTools(topicId)].sort((a, b) =>
+  const allowed = [...registry.resolveAllowedWorkerTools(topicId, options)].sort((a, b) =>
     a.localeCompare(b),
   );
   return bindTools(allowed, context);

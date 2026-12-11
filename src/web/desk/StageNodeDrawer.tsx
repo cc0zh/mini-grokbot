@@ -1,11 +1,23 @@
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, FileText, RotateCcw, X } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  FileText,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type {
   deskRewindCheckpointPreviewSchema,
   RewindCheckpointMode,
   StageLoopItem,
+  StageSubagentMode,
+  StageSubagentSummary,
 } from "../../contracts/index.js";
 import { dateTimeFormatter } from "./meta.js";
+import "./workflow-canvas.css";
 
 type RewindPreview = ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>;
 
@@ -28,6 +40,46 @@ const VISIT_STATUS_LABEL: Record<string, string> = {
   bounced: "被打回",
   done: "完成",
 };
+
+const SUBAGENT_MODE_LABEL: Record<StageSubagentMode, string> = {
+  scout: "只读探子",
+  subworker: "隔离帮手",
+};
+
+const SUBAGENT_STATUS_META: Record<string, { label: string; cls: string }> = {
+  running: {
+    label: "执行中",
+    cls: "bg-primary/12 text-primary border-primary/25",
+  },
+  done: {
+    label: "已完成",
+    cls: "bg-success/12 text-success border-success/25",
+  },
+  waiting_user: {
+    label: "待拍板",
+    cls: "bg-warning/12 text-warning border-warning/25",
+  },
+  stalled: {
+    label: "异常",
+    cls: "bg-destructive/12 text-destructive border-destructive/25",
+  },
+  conflicted: {
+    label: "冲突",
+    cls: "bg-destructive/12 text-destructive border-destructive/25",
+  },
+  paused: {
+    label: "已暂停",
+    cls: "bg-secondary text-muted-foreground border-border",
+  },
+  idle: {
+    label: "待命",
+    cls: "bg-secondary text-muted-foreground border-border",
+  },
+};
+
+function formatReceiptChip(receiptId: string): string {
+  return receiptId.startsWith("#") ? receiptId : `#${receiptId}`;
+}
 
 function resolveDrawerStageContext(
   item: StageLoopItem,
@@ -198,6 +250,8 @@ export function StageNodeDrawer({
           <span>打开该任务上下文对话</span>
           <ArrowUpRight size={13} />
         </button>
+
+        <DrawerSubagentReceiptsList subagents={item.subagents} />
 
         {/* Per-stage chronological notes/bounce log */}
         {matchingNode && matchingNode.notes.length > 0 ? (
@@ -372,6 +426,90 @@ export function StageNodeDrawer({
         onSelectStage={onSelectStage}
       />
     </aside>
+  );
+}
+
+function DrawerSubagentRow({ subagent }: { subagent: StageSubagentSummary }) {
+  const statusMeta = SUBAGENT_STATUS_META[subagent.status] ?? {
+    label: subagent.status,
+    cls: "bg-secondary text-muted-foreground border-border",
+  };
+  const summaryText = subagent.summary.trim();
+  const blockerText = subagent.blocker?.trim() ?? "";
+
+  return (
+    <div data-testid={`drawer-subagent-row-${subagent.threadId}`} className="wf-subagent-row">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="wf-subagent-mode-badge" data-mode={subagent.mode}>
+            {SUBAGENT_MODE_LABEL[subagent.mode]}
+          </span>
+          <span className="truncate text-[11px] font-medium text-foreground" title={subagent.name}>
+            {subagent.name}
+          </span>
+        </div>
+        <span
+          className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${statusMeta.cls}`}
+        >
+          {statusMeta.label}
+        </span>
+      </div>
+
+      {summaryText ? (
+        <p className="whitespace-pre-wrap text-[11px] leading-relaxed text-foreground/90 wrap-anywhere">
+          {summaryText}
+        </p>
+      ) : !blockerText ? (
+        <p className="text-[11px] text-faint-foreground">暂无回执摘要。</p>
+      ) : null}
+
+      {blockerText ? (
+        <p
+          data-testid="drawer-subagent-blocker"
+          className="wf-subagent-blocker whitespace-pre-wrap wrap-anywhere"
+        >
+          阻塞：{blockerText}
+        </p>
+      ) : null}
+
+      {subagent.receiptIds.length > 0 ? (
+        <div className="flex flex-wrap gap-1 pt-0.5">
+          {subagent.receiptIds.map((rid) => (
+            <span key={rid} className="wf-receipt-chip tabular-nums">
+              {formatReceiptChip(rid)}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function DrawerSubagentReceiptsList({
+  subagents,
+}: {
+  subagents?: readonly StageSubagentSummary[] | undefined;
+}) {
+  if (!subagents || subagents.length === 0) return null;
+  return (
+    <details data-testid="drawer-subagent-list" className="wf-subagent-details">
+      <summary className="wf-subagent-summary">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ChevronRight
+            size={12}
+            aria-hidden="true"
+            className="wf-subagent-chevron shrink-0 text-muted-foreground"
+          />
+          <span className="tabular-nums">协同子代理回执 ({subagents.length})</span>
+        </span>
+        <span className="wf-subagent-capsule tabular-nums">协同 {subagents.length}</span>
+      </summary>
+      <div className="wf-subagent-body">
+        {subagents.map((sub) => (
+          <DrawerSubagentRow key={sub.threadId} subagent={sub} />
+        ))}
+      </div>
+    </details>
   );
 }
 

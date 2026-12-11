@@ -1,3 +1,5 @@
+import type { CapabilityPackId } from "./tool-catalog.js";
+
 export interface ToolReceiptRecord {
   readonly receiptId: string;
   readonly threadId: string;
@@ -31,6 +33,7 @@ export interface ToolExecutionCapture {
   readonly rawOutput: string;
   readonly ok: boolean;
   readonly durationMs: number;
+  readonly postExecTreeSha256?: string;
 }
 
 export interface StaleReadNotice {
@@ -136,3 +139,36 @@ export interface ReplyWorkerAskInput {
   readonly answer?: string;
   readonly escalationNote?: string;
 }
+
+export type SubagentMode = "scout" | "subworker";
+
+export interface SpawnSubagentInput {
+  readonly mode: SubagentMode;
+  readonly brief: string;
+  readonly prompt: string;
+  readonly packs?: readonly CapabilityPackId[];
+  readonly verifyCommand?: string;
+}
+
+export type SpawnSubagentResult =
+  | {
+      readonly accepted: true;
+      readonly mode: SubagentMode;
+      readonly subagentSessionId: string;
+      readonly snapshotId: string | null;
+      readonly allowedPacks: readonly CapabilityPackId[];
+    }
+  | {
+      readonly accepted: false;
+      readonly code:
+        | "unavailable"
+        | "depth_limit_exceeded"
+        | "capability_pack_escalation"
+        | "invalid_command"
+        | "desk_meta_forbidden"
+        | "invalid_path"
+        | "fanout_limit_reached"
+        | "parent_not_found"
+        | "snapshot_fork_failed";
+      readonly reason?: string;
+    };

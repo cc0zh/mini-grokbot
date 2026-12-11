@@ -122,7 +122,33 @@ export default async function verifySchemaVersion() {
       }
     }
 
-    // Schema v1 invariants: 10 STRICT tables, session_mailbox, threads.run_epoch, FTS5, CHECK constraints, FKs, idempotent reopen
+    // Stale v1 DB missing snapshots / workflow_runs / new columns also fails fast without mutating DB bytes
+    {
+      const staleV1Path = join(dir, "stale-v1-missing-snapshots.sqlite");
+      const fixture = new DatabaseSync(staleV1Path);
+      try {
+        fixture.exec(`
+          CREATE TABLE session_mailbox (id INTEGER PRIMARY KEY) STRICT;
+          CREATE TABLE snapshots (id TEXT PRIMARY KEY) STRICT;
+          PRAGMA user_version = 1;
+        `);
+      } finally {
+        fixture.close();
+      }
+      const before = await sha256(staleV1Path);
+      const result = await runIncompatibleExitChild(staleV1Path);
+      const after = await sha256(staleV1Path);
+      assert.equal(result.signal, null, `stale v1 exits by itself: ${result.stderr}`);
+      assert.notEqual(result.code, 0, "stale v1 DB missing workflow_runs must exit nonzero");
+      assert.equal(result.stdout, "", "service must not report listening on stale v1 DB");
+      assert(
+        result.stderr.includes("删除数据库文件"),
+        `stderr names the remedy for stale v1 DB; got: ${result.stderr}`,
+      );
+      assert.equal(after, before, "stale v1 DB file bytes unchanged");
+    }
+
+    // Schema v1 invariants: STRICT tables (including snapshots), session_mailbox, threads.run_epoch/depth, FTS5, CHECK constraints, FKs, idempotent reopen
     const invPath = join(dir, "schema-v1-invariants.sqlite");
     createService({ dbPath: invPath, accessToken: TOKEN, env: TEST_LIVE_ENV }).close();
     const invDb = new DatabaseSync(invPath);
@@ -136,7 +162,18 @@ export default async function verifySchemaVersion() {
         threadCols.includes("run_epoch"),
         "threads table must include run_epoch fencing column",
       );
+      for (const col of ["depth", "active_snapshot_id", "allowed_packs_json"]) {
+        assert(threadCols.includes(col), `threads table must include ${col} column`);
+      }
       assert.equal(threadCols.includes("takeover_baseline_msg_id"), false);
+
+      const memoryCols = invDb
+        .prepare("PRAGMA table_info(memory_items)")
+        .all()
+        .map((r) => String(r.name));
+      for (const col of ["snapshot_id", "supersedes_target_id"]) {
+        assert(memoryCols.includes(col), `memory_items table must include ${col} column`);
+      }
       assert.equal(
         String(invDb.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase(),
         "wal",
@@ -148,11 +185,15 @@ export default async function verifySchemaVersion() {
         "runs",
         "messages",
         "session_mailbox",
+        "worker_ask_relays",
         "attention_items",
         "schedules",
         "checkpoints",
         "rewind_journal",
+        "snapshots",
+        "workflow_runs",
         "memory_items",
+        "tool_receipts",
       ];
       const runCols = invDb
         .prepare("PRAGMA table_info(runs)")
@@ -245,6 +286,198 @@ export default async function verifySchemaVersion() {
         () => invDb.prepare("UPDATE threads SET run_epoch = -1 WHERE id = 'sec-1'").run(),
         /CHECK constraint failed/,
         "threads.run_epoch must reject negative epoch values",
+      );
+      // threads.depth & allowed_packs_json CHECK invariants
+      assert.equal(
+        Number(invDb.prepare("SELECT depth FROM threads WHERE id = 'sec-1'").get().depth),
+        1,
+        "threads.depth defaults to 1 when omitted in raw SQL insert",
+      );
+      invDb.prepare("UPDATE threads SET depth = 0 WHERE id = 'sec-1'").run();
+      invDb.prepare("UPDATE threads SET depth = 2 WHERE id = 'sec-1'").run();
+      invDb.prepare("UPDATE threads SET depth = 0 WHERE id = 'sec-1'").run();
+      assert.throws(
+        () => invDb.prepare("UPDATE threads SET depth = -1 WHERE id = 'sec-1'").run(),
+        /CHECK constraint failed/,
+        "threads.depth must reject negative depth",
+      );
+      assert.throws(
+        () => invDb.prepare("UPDATE threads SET depth = 3 WHERE id = 'sec-1'").run(),
+        /CHECK constraint failed/,
+        "threads.depth must reject depth > 2",
+      );
+      invDb
+        .prepare(`UPDATE threads SET allowed_packs_json = '["project_fs"]' WHERE id = 'sec-1'`)
+        .run();
+      assert.throws(
+        () =>
+          invDb.prepare(`UPDATE threads SET allowed_packs_json = '{}' WHERE id = 'sec-1'`).run(),
+        /CHECK constraint failed/,
+        "threads.allowed_packs_json must reject non-array JSON",
+      );
+      invDb.prepare("UPDATE threads SET allowed_packs_json = NULL WHERE id = 'sec-1'").run();
+
+      // snapshots table indexes & CHECK invariants
+      for (const idx of [
+        "snapshots_by_topic_status",
+        "snapshots_by_parent",
+        "snapshots_by_workflow_run",
+        "workflow_runs_by_topic_created",
+        "memory_items_by_snapshot",
+      ]) {
+        assert(
+          invDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(idx),
+          `missing index ${idx}`,
+        );
+      }
+      invDb
+        .prepare(
+          `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
+           VALUES ('snap-1', 't1', 'cow_isolated', 'active', ?, ?)`,
+        )
+        .run(ts, ts);
+      assert.throws(
+        () =>
+          invDb
+            .prepare(
+              `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
+               VALUES ('snap-bad-mode', 't1', 'invalid_mode', 'active', ?, ?)`,
+            )
+            .run(ts, ts),
+        /CHECK constraint failed/,
+        "snapshots must reject invalid sandbox_mode",
+      );
+      assert.throws(
+        () =>
+          invDb
+            .prepare(
+              `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
+               VALUES ('snap-bad-status', 't1', 'readonly_shared', 'invalid_status', ?, ?)`,
+            )
+            .run(ts, ts),
+        /CHECK constraint failed/,
+        "snapshots must reject invalid status",
+      );
+      assert.throws(
+        () =>
+          invDb
+            .prepare(
+              `INSERT INTO snapshots (id, topic_id, parent_snapshot_id, sandbox_mode, status, created_at, updated_at)
+               VALUES ('snap-self', 't1', 'snap-self', 'cow_isolated', 'active', ?, ?)`,
+            )
+            .run(ts, ts),
+        /CHECK constraint failed/,
+        "snapshots must reject self-parent cycle",
+      );
+      assert.throws(
+        () =>
+          invDb.prepare("UPDATE snapshots SET base_manifest_json = '[]' WHERE id = 'snap-1'").run(),
+        /CHECK constraint failed/,
+        "snapshots.base_manifest_json must be a JSON object",
+      );
+      assert.throws(
+        () => invDb.prepare("UPDATE snapshots SET write_set_json = '{}' WHERE id = 'snap-1'").run(),
+        /CHECK constraint failed/,
+        "snapshots.write_set_json must be a JSON array",
+      );
+
+      // workflow_runs STRICT table & CHECK invariants
+      const validBlueprintJson = JSON.stringify({
+        title: "赛马验证",
+        entryNodeId: "n1",
+        nodes: [{ kind: "task", nodeId: "n1", title: "测试节点", promptTemplate: "verify" }],
+        edges: [],
+      });
+      invDb
+        .prepare(
+          `INSERT INTO workflow_runs (
+             id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
+           ) VALUES ('wf-1', 't1', 'snap-1', '"赛马验证"', ?, 'running', ?, ?)`,
+        )
+        .run(validBlueprintJson, ts, ts);
+      assert.throws(
+        () =>
+          invDb
+            .prepare(
+              `INSERT INTO workflow_runs (
+                 id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
+               ) VALUES ('wf-bad-status', 't1', 'snap-1', '"非法态"', '{}', 'invalid_status', ?, ?)`,
+            )
+            .run(ts, ts),
+        /CHECK constraint failed/,
+        "workflow_runs must reject invalid status",
+      );
+      assert.throws(
+        () =>
+          invDb.prepare("UPDATE workflow_runs SET blueprint_json = '[]' WHERE id = 'wf-1'").run(),
+        /CHECK constraint failed/,
+        "workflow_runs.blueprint_json must be a JSON object",
+      );
+      assert.throws(
+        () =>
+          invDb.prepare("UPDATE workflow_runs SET node_states_json = '[]' WHERE id = 'wf-1'").run(),
+        /CHECK constraint failed/,
+        "workflow_runs.node_states_json must be a JSON object",
+      );
+      assert.throws(
+        () =>
+          invDb
+            .prepare("UPDATE workflow_runs SET slot_threads_json = '[]' WHERE id = 'wf-1'")
+            .run(),
+        /CHECK constraint failed/,
+        "workflow_runs.slot_threads_json must be a JSON object",
+      );
+      assert.throws(
+        () =>
+          invDb
+            .prepare("UPDATE workflow_runs SET edge_bounces_json = '[]' WHERE id = 'wf-1'")
+            .run(),
+        /CHECK constraint failed/,
+        "workflow_runs.edge_bounces_json must be a JSON object",
+      );
+
+      // memory_items 4-state CHECK invariants (active / staged / superseded / dropped)
+      const insertMem = invDb.prepare(
+        `INSERT INTO memory_items (
+           id, scope, topic_id, kind, summary, detail, source,
+           status, superseded_by, snapshot_id, supersedes_target_id, created_at, updated_at
+         ) VALUES (?, 'topic', 't1', 'experience', '"摘要"', '"详情"', 'agent_inferred', ?, ?, ?, ?, ?, ?)`,
+      );
+      insertMem.run("m-active", "active", null, null, null, ts, ts);
+      insertMem.run("m-staged", "staged", null, "snap-1", "m-active", ts, ts);
+      insertMem.run("m-superseded-null", "superseded", null, null, null, ts, ts);
+      insertMem.run("m-superseded-by", "superseded", "m-active", null, null, ts, ts);
+      insertMem.run("m-dropped", "dropped", null, null, null, ts, ts);
+      assert.throws(
+        () => insertMem.run("m-bad-staged-null", "staged", null, null, null, ts, ts),
+        /CHECK constraint failed/,
+        "staged memory_items must require non-null snapshot_id",
+      );
+      assert.throws(
+        () => insertMem.run("m-bad-active-snap", "active", null, "snap-1", null, ts, ts),
+        /CHECK constraint failed/,
+        "active memory_items must forbid non-null snapshot_id",
+      );
+      assert.throws(
+        () => insertMem.run("m-bad-dropped-snap", "dropped", null, "snap-1", null, ts, ts),
+        /CHECK constraint failed/,
+        "dropped memory_items must forbid non-null snapshot_id",
+      );
+      assert.throws(
+        () => insertMem.run("m-bad-sup-snap", "superseded", null, "snap-1", null, ts, ts),
+        /CHECK constraint failed/,
+        "superseded memory_items must forbid non-null snapshot_id",
+      );
+      assert.throws(
+        () => insertMem.run("m-bad-active-sup", "active", "m-active", null, null, ts, ts),
+        /CHECK constraint failed/,
+        "active memory_items must forbid non-null superseded_by",
+      );
+      assert.throws(
+        () =>
+          insertMem.run("m-bad-self-target", "staged", null, "snap-1", "m-bad-self-target", ts, ts),
+        /CHECK constraint failed/,
+        "memory_items must reject self-referencing supersedes_target_id",
       );
       assert(
         invDb

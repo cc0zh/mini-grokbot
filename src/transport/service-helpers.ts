@@ -6,12 +6,14 @@ import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { browseLocalDirectories } from "../state/workspace-browse.js";
 import {
+  computeManifestTreeSha256,
   editWorkspaceFile,
   isBoundWorkspaceDir,
   listWorkspaceTree,
   previewWorkspaceFile,
   readWorkspaceFileRange,
   resolveSafeWorkspacePath,
+  scanWorkspaceManifest,
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
@@ -86,18 +88,32 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
       wp: string | null,
       input: { pattern?: string; path?: string; maxResults?: number },
     ) => (wp ? findWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" }),
-    runProjectScript: (
+    runProjectScript: async (
       wp: string | null,
-      input: { command: string; args?: string[]; timeoutMs?: number; signal?: AbortSignal },
-    ) =>
-      runProjectScript({
-        rootDir: wp,
+      input: {
+        command: string;
+        args?: string[];
+        timeoutMs?: number;
+        signal?: AbortSignal;
+        executionRootDir?: string | null;
+      },
+    ) => {
+      const execRoot =
+        input.executionRootDir && input.executionRootDir.length > 0 ? input.executionRootDir : wp;
+      const result = await runProjectScript({
+        rootDir: execRoot,
         command: input.command,
         ...(input.args ? { args: input.args } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         env,
-      }),
+      });
+      if (execRoot && isBoundWorkspaceDir(execRoot) && result.code !== "workspace_not_bound") {
+        const postExecTreeSha256 = computeManifestTreeSha256(scanWorkspaceManifest(execRoot));
+        return { ...result, postExecTreeSha256 };
+      }
+      return result;
+    },
   };
 }
 
@@ -153,6 +169,72 @@ function handleDeskTaskAndRewindAction(
     : { status: res.status, body: { error: { code: res.code } } };
 }
 
+export function resolveWorkflowsProjectView(
+  desk: DeskCoordinator,
+  topicId: string,
+): { status: 200; body: unknown } | { status: 404; body: { error: { code: "topic_not_found" } } } {
+  const res = desk.listWorkflows(topicId);
+  return res.status === 200
+    ? { status: 200, body: res.data }
+    : { status: 404, body: { error: { code: res.code } } };
+}
+
+export function resolveSnapshotDiffProjectView(
+  desk: DeskCoordinator,
+  topicId: string,
+  snapshotId: string | undefined,
+  relPath: string | undefined,
+): { status: 200; body: unknown } | { status: 400 | 403 | 404; body: { error: { code: string } } } {
+  const trimmedSnap = (snapshotId ?? "").trim();
+  if (!trimmedSnap) return { status: 400, body: { error: { code: "invalid_request" } } };
+  const res = desk.getSnapshotFileDiff({
+    topicId,
+    snapshotId: trimmedSnap,
+    path: relPath ?? "",
+  });
+  return res.ok
+    ? { status: 200, body: res.diff }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
+function handleWorkflowAction(
+  desk: DeskCoordinator,
+  act: Extract<
+    DeskActionBody,
+    { action: "dispatch_workflow" | "promote_workflow_branch" | "cancel_workflow" }
+  >,
+): ActionReply {
+  if (act.action === "dispatch_workflow") {
+    const res = desk.dispatchWorkflow({
+      topicId: act.topicId,
+      ...(act.presetId !== undefined ? { presetId: act.presetId } : {}),
+      ...(act.blueprint !== undefined ? { blueprint: act.blueprint } : {}),
+      ...(act.title !== undefined ? { title: act.title } : {}),
+      ...(act.prompt !== undefined ? { prompt: act.prompt } : {}),
+      ...(act.verifyCommand !== undefined ? { verifyCommand: act.verifyCommand } : {}),
+      ...(act.branches !== undefined ? { branches: act.branches } : {}),
+      ...(act.maxBounces !== undefined ? { maxBounces: act.maxBounces } : {}),
+      ...(act.args !== undefined ? { args: act.args } : {}),
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "promote_workflow_branch") {
+    const res = desk.promoteWorkflowBranch({
+      workflowRunId: act.workflowRunId,
+      branchKey: act.branchKey,
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  const res = desk.cancelWorkflow({ workflowRunId: act.workflowRunId });
+  return res.status === 200
+    ? { status: 200, body: res.data }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
 export function dispatchDeskAction(
   desk: DeskCoordinator,
   env: NodeJS.ProcessEnv,
@@ -190,12 +272,15 @@ export function dispatchDeskAction(
       ? { status: 200, body: res.data }
       : { status: 404, body: { error: { code: res.code } } };
   }
-  const res = desk.openMemoryMirror({
-    scope: act.scope,
-    ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
-    file: act.file,
-  });
-  if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
-  if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
-  return { status: 200, body: { opened: true, path: res.absPath } };
+  if (act.action === "open_memory_mirror") {
+    const res = desk.openMemoryMirror({
+      scope: act.scope,
+      ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
+      file: act.file,
+    });
+    if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
+    if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
+    return { status: 200, body: { opened: true, path: res.absPath } };
+  }
+  return handleWorkflowAction(desk, act);
 }

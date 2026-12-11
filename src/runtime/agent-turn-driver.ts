@@ -10,12 +10,17 @@ import {
   type EmpiricalTurnEvidence,
   type ExternalTapeResolver,
   SECRETARY_TOOL_SET,
+  type ToolExecutionCapture,
+  TREE_HASH_EXEC_TOOL_SET,
   type TurnPromptContextSpec,
   type TurnToolBindingSpec,
   type TurnTraceCollector,
   type WorkspaceToolHooks,
 } from "../contracts/index.js";
-import type { TopicCapabilityRegistry } from "../governance/capabilities.js";
+import type {
+  TopicCapabilityRegistry,
+  WorkerToolResolutionOptions,
+} from "../governance/capabilities.js";
 import { createToolGate, type ToolGate, wrapToolsWithGate } from "../governance/tool-gate.js";
 import {
   buildSecretaryUserPrompt,
@@ -86,9 +91,32 @@ function recordObservedScriptRun(notes: string[], command: string, result: unkno
   notes.push(`${label}: failed (exit ${codeText})`);
 }
 
+function extractPostExecTreeSha256(rawOutput: string): string | undefined {
+  const trimmed = rawOutput.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as { postExecTreeSha256?: unknown };
+    return typeof parsed.postExecTreeSha256 === "string" && parsed.postExecTreeSha256.length > 0
+      ? parsed.postExecTreeSha256
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function enrichToolExecutions(executions: readonly ToolExecutionCapture[]): ToolExecutionCapture[] {
+  return executions.map((exec) => {
+    if (exec.postExecTreeSha256 || !TREE_HASH_EXEC_TOOL_SET.has(exec.toolName)) {
+      return exec;
+    }
+    const postExecTreeSha256 = extractPostExecTreeSha256(exec.rawOutput);
+    return postExecTreeSha256 ? { ...exec, postExecTreeSha256 } : exec;
+  });
+}
+
 function buildWorkspaceToolContext(
   topicId: string,
-  workspacePath: string | null,
+  executionRootDir: string | null,
   signal: AbortSignal,
   livenessCheck: (() => boolean) | undefined,
   workspaceHooks: WorkspaceToolHooks | undefined,
@@ -100,16 +128,17 @@ function buildWorkspaceToolContext(
   const stale = { ok: false, code: "stale_epoch" };
   const isTurnStale = () => signal.aborted || (livenessCheck !== undefined && !livenessCheck());
   return {
+    executionRootDir,
     listProjectFiles: () =>
-      workspaceHooks ? workspaceHooks.listProjectFiles(topicId, workspacePath) : unbound,
+      workspaceHooks ? workspaceHooks.listProjectFiles(topicId, executionRootDir) : unbound,
     readProjectFile: (relPath, options) =>
       workspaceHooks
-        ? workspaceHooks.readProjectFile(topicId, workspacePath, relPath, options)
+        ? workspaceHooks.readProjectFile(topicId, executionRootDir, relPath, options)
         : unbound,
     writeProjectFile: (relPath, content) => {
       if (isTurnStale()) return stale;
       const res = workspaceHooks
-        ? workspaceHooks.writeProjectFile(topicId, workspacePath, relPath, content)
+        ? workspaceHooks.writeProjectFile(topicId, executionRootDir, relPath, content)
         : unbound;
       recordObservedFileChange(collector.changedFiles, relPath, res);
       return res;
@@ -117,26 +146,35 @@ function buildWorkspaceToolContext(
     editProjectFile: (editInput) => {
       if (isTurnStale()) return stale;
       const res = workspaceHooks?.editProjectFile
-        ? workspaceHooks.editProjectFile(topicId, workspacePath, editInput)
+        ? workspaceHooks.editProjectFile(topicId, executionRootDir, editInput)
         : unbound;
       recordObservedFileChange(collector.changedFiles, editInput.path, res);
       return res;
     },
     grepProjectFiles: (grepInput) =>
       workspaceHooks?.grepProjectFiles
-        ? workspaceHooks.grepProjectFiles(topicId, workspacePath, grepInput)
+        ? workspaceHooks.grepProjectFiles(topicId, executionRootDir, grepInput)
         : unbound,
     findProjectFiles: (findInput) =>
       workspaceHooks?.findProjectFiles
-        ? workspaceHooks.findProjectFiles(topicId, workspacePath, findInput)
+        ? workspaceHooks.findProjectFiles(topicId, executionRootDir, findInput)
         : unbound,
     runProjectScript: async (args) => {
       if (isTurnStale()) return stale;
+      const scriptRoot =
+        args.executionRootDir && args.executionRootDir.length > 0
+          ? args.executionRootDir
+          : executionRootDir;
+      const scriptInput = {
+        command: args.command,
+        ...(args.args ? { args: args.args } : {}),
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+      };
       const res = await runTappedProjectScript(
-        args,
+        scriptInput,
         async () =>
           workspaceHooks
-            ? workspaceHooks.runProjectScript(workspacePath, { ...args, signal })
+            ? workspaceHooks.runProjectScript(scriptRoot, { ...scriptInput, signal })
             : unbound,
         externalTape,
         traceCollector,
@@ -183,6 +221,15 @@ function bindGatedTurnTools(params: {
     };
   }
 
+  const executionRootDir =
+    toolSpec.executionRootDir && toolSpec.executionRootDir.length > 0
+      ? toolSpec.executionRootDir
+      : toolSpec.topic.workspacePath;
+  const toolOptions: WorkerToolResolutionOptions = {
+    ...(toolSpec.sandboxMode !== undefined ? { sandboxMode: toolSpec.sandboxMode } : {}),
+    ...(toolSpec.callerDepth !== undefined ? { callerDepth: toolSpec.callerDepth } : {}),
+    ...(toolSpec.allowedPacks !== undefined ? { allowedPacks: toolSpec.allowedPacks } : {}),
+  };
   const gate = createToolGate({
     runId: request.runId,
     threadId: request.threadId,
@@ -191,6 +238,7 @@ function bindGatedTurnTools(params: {
     topicId: toolSpec.topic.id,
     capabilityRegistry,
     resolveTargetTopicId: toolSpec.resolveTargetTopicId,
+    ...toolOptions,
   });
   const dataContext: ToolContext = {
     toolHandlers: toolSpec.toolHandlers,
@@ -205,7 +253,7 @@ function bindGatedTurnTools(params: {
       runTappedWebFetch(url, (u) => webProvider.webFetch(u), externalTape, request.traceCollector),
     ...buildWorkspaceToolContext(
       toolSpec.topic.id,
-      toolSpec.topic.workspacePath,
+      executionRootDir,
       request.signal,
       request.livenessCheck,
       workspaceHooks,
@@ -216,7 +264,12 @@ function bindGatedTurnTools(params: {
     ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
     ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
   };
-  const bound = bindWorkerToolsForTopic(toolSpec.topic.id, capabilityRegistry, dataContext);
+  const bound = bindWorkerToolsForTopic(
+    toolSpec.topic.id,
+    capabilityRegistry,
+    dataContext,
+    toolOptions,
+  );
   return { tools: wrapToolsWithGate(bound, gate, toolRisk), gate };
 }
 
@@ -451,7 +504,7 @@ export function createAgentTurnDriver({
           historyOmitted: assembled.historyOmitted,
         },
         evidence,
-        toolExecutions: loopResult.toolExecutions,
+        toolExecutions: enrichToolExecutions(loopResult.toolExecutions),
       };
     },
   };

@@ -8,9 +8,46 @@ import {
   type StageLoopNode,
   type StageLoopStatusBucket,
   type StageLoopView as StageLoopViewData,
+  type StageSubagentSummary,
 } from "../../contracts/index.js";
 import { dateTimeFormatter, toLocalDateKey } from "./meta.js";
 import { StageNodeDrawer } from "./StageNodeDrawer.js";
+import { WorkflowCompareDrawer } from "./WorkflowCompareDrawer.js";
+import { WorkflowTopologyCanvas } from "./WorkflowTopologyCanvas.js";
+import type { BranchFileDiffSelection } from "./workflow-layout.js";
+
+export type { BranchFileDiffSelection };
+
+export interface StageLoopViewProps {
+  topicId: string;
+  v2RefreshTick: number;
+  getStageLoopView: (topicId: string) => Promise<StageLoopViewData>;
+  onJumpToOrigin: (sessionId: string, messageId: string | null) => void;
+  onOpenFile: (relPath: string) => void;
+  onOpenTaskThread: (taskId: string) => void;
+  onPreviewRewindCheckpoint: (
+    checkpointId: string,
+  ) => Promise<ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>>;
+  onRewindCheckpoint: (
+    checkpointId: string,
+    options?: { note?: string; mode?: RewindCheckpointMode; revertMemoryIds?: string[] },
+  ) => Promise<unknown>;
+  onResolveReview?: (
+    attentionId: string,
+    decision: "resolve" | "reject",
+    note?: string,
+  ) => Promise<void>;
+  focusedWorkflowRunId?: string | null | undefined;
+  focusedWorkflowNodeId?: string | null | undefined;
+  onSelectBranchFileDiff?: ((req: BranchFileDiffSelection) => void) | undefined;
+  onPromoteWorkflowBranch?:
+    | ((workflowRunId: string, branchKey: string) => Promise<{ ok: boolean; error?: string }>)
+    | undefined;
+  onCancelWorkflow?:
+    | ((workflowRunId: string) => Promise<{ ok: boolean; error?: string }>)
+    | undefined;
+  onClearWorkflowFocus?: (() => void) | undefined;
+}
 
 type BucketFilter = "all" | "pending_review" | StageLoopStatusBucket;
 type ScopeMode = "current" | "all";
@@ -77,6 +114,22 @@ function summaryPillClass(item: StageLoopItem): string {
   return "bg-secondary/60 text-muted-foreground border border-transparent";
 }
 
+function StageSubagentCountCapsule({
+  subagents,
+}: {
+  subagents?: readonly StageSubagentSummary[] | undefined;
+}) {
+  if (!subagents || subagents.length === 0) return null;
+  return (
+    <span
+      data-testid="stage-subagent-count-badge"
+      className="wf-subagent-capsule ml-1.5 align-middle tabular-nums"
+    >
+      协同 {subagents.length}
+    </span>
+  );
+}
+
 function matchesSearchTokens(item: StageLoopItem, rawQuery: string): boolean {
   const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return true;
@@ -110,26 +163,13 @@ export function StageLoopView({
   onPreviewRewindCheckpoint,
   onRewindCheckpoint,
   onResolveReview,
-}: {
-  topicId: string;
-  v2RefreshTick: number;
-  getStageLoopView: (topicId: string) => Promise<StageLoopViewData>;
-  onJumpToOrigin: (sessionId: string, messageId: string | null) => void;
-  onOpenFile: (relPath: string) => void;
-  onOpenTaskThread: (taskId: string) => void;
-  onPreviewRewindCheckpoint: (
-    checkpointId: string,
-  ) => Promise<ReturnType<typeof deskRewindCheckpointPreviewSchema.parse>>;
-  onRewindCheckpoint: (
-    checkpointId: string,
-    options?: { note?: string; mode?: RewindCheckpointMode; revertMemoryIds?: string[] },
-  ) => Promise<unknown>;
-  onResolveReview?: (
-    attentionId: string,
-    decision: "resolve" | "reject",
-    note?: string,
-  ) => Promise<void>;
-}) {
+  focusedWorkflowRunId,
+  focusedWorkflowNodeId,
+  onSelectBranchFileDiff,
+  onPromoteWorkflowBranch,
+  onCancelWorkflow,
+  onClearWorkflowFocus,
+}: StageLoopViewProps) {
   const [scope, setScope] = useState<ScopeMode>("current");
   const [view, setView] = useState<StageLoopViewData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -139,6 +179,21 @@ export function StageLoopView({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [focusedStage, setFocusedStage] = useState<string | null>(null);
   const [hoverPreview, setHoverPreview] = useState<HoverPreview | null>(null);
+  const [selectedWorkflowRunId, setSelectedWorkflowRunId] = useState<string | null>(null);
+  const [compareWorkflowRunId, setCompareWorkflowRunId] = useState<string | null>(null);
+  const [compareWorkflowNodeId, setCompareWorkflowNodeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!focusedWorkflowRunId) return;
+    setSelectedWorkflowRunId(focusedWorkflowRunId);
+    setCompareWorkflowRunId(focusedWorkflowRunId);
+    setCompareWorkflowNodeId(focusedWorkflowNodeId ?? null);
+    setSelectedTaskId(null);
+  }, [focusedWorkflowRunId, focusedWorkflowNodeId]);
+
+  useEffect(() => {
+    if (selectedTaskId) setCompareWorkflowRunId(null);
+  }, [selectedTaskId]);
 
   const effectiveTopicId = scope === "all" ? ALL_TOPICS_ID : topicId;
 
@@ -341,6 +396,20 @@ export function StageLoopView({
 
         {/* Stage Matrix */}
         <div className="apple-scroll min-h-0 flex-1 overflow-x-auto pt-3">
+          <WorkflowTopologyCanvas
+            workflowRuns={view.workflowRuns}
+            selectedRunId={selectedWorkflowRunId}
+            focusedNodeId={compareWorkflowNodeId}
+            onSelectRun={setSelectedWorkflowRunId}
+            onOpenCompare={(runId, nodeId) => {
+              setSelectedTaskId(null);
+              setSelectedWorkflowRunId(runId);
+              setCompareWorkflowRunId(runId);
+              setCompareWorkflowNodeId(nodeId ?? null);
+            }}
+            onCancelWorkflow={onCancelWorkflow}
+            onAfterMutation={loadView}
+          />
           <div className="min-w-[580px]">
             {/* Matrix Column Header */}
             <div
@@ -452,6 +521,7 @@ export function StageLoopView({
                                   </span>
                                 ) : null}
                                 <span className="font-medium text-foreground">{item.title}</span>
+                                <StageSubagentCountCapsule subagents={item.subagents} />
                               </button>
 
                               {stages.map((st, idx) => {
@@ -600,6 +670,21 @@ export function StageLoopView({
               }
             : undefined
         }
+      />
+
+      <WorkflowCompareDrawer
+        workflowRuns={view.workflowRuns}
+        runId={compareWorkflowRunId}
+        focusedNodeId={compareWorkflowNodeId}
+        onClose={() => {
+          setCompareWorkflowRunId(null);
+          setCompareWorkflowNodeId(null);
+          onClearWorkflowFocus?.();
+        }}
+        onSelectBranchFileDiff={onSelectBranchFileDiff}
+        onPromoteWorkflowBranch={onPromoteWorkflowBranch}
+        onCancelWorkflow={onCancelWorkflow}
+        onAfterMutation={loadView}
       />
     </div>
   );

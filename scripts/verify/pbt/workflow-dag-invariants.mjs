@@ -1,0 +1,1133 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CAPABILITY_PACK_IDS,
+  MAX_LOOP_BOUNCES,
+  SECRETARY_TOOL_IDS,
+  workflowBlueprintSchema,
+} from "../../../dist/contracts/index.js";
+import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
+import { canonicalizeExecArgv } from "../../../dist/governance/exec-argv.js";
+import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js";
+import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
+import { WORKFLOW_PRESETS } from "../../../dist/governance/workflow-presets.js";
+import {
+  buildSecretaryUserPrompt,
+  buildWorkerUserPrompt,
+  SECRETARY_SYSTEM_PROMPT,
+  WORKER_SYSTEM_PROMPT,
+} from "../../../dist/runtime/desk-context.js";
+import { runProjectScript } from "../../../dist/runtime/project-exec.js";
+import {
+  bindSecretaryTools,
+  bindWorkerToolsForTopic,
+  getToolSchemaMeta,
+} from "../../../dist/runtime/tools.js";
+import {
+  computeManifestTreeSha256,
+  scanWorkspaceManifest,
+} from "../../../dist/state/workspace-fs.js";
+import { runProperty } from "../pbt-harness.mjs";
+
+const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
+const NOW_ISO = "2026-12-11T12:00:00.000Z";
+
+function sha256(text) {
+  return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+}
+
+function makeTaskNode(nodeId, title, extra = {}) {
+  return {
+    kind: "task",
+    nodeId,
+    title,
+    promptTemplate: `Execute task ${nodeId}`,
+    sandboxMode: "cow_isolated",
+    ...extra,
+  };
+}
+
+function makeVerifyNode(nodeId, title, gate, onFail = "escalate") {
+  return {
+    kind: "verify_gate",
+    nodeId,
+    title,
+    gate,
+    onFail,
+  };
+}
+
+function makeJoinNode(nodeId, title, joinMode) {
+  return {
+    kind: "join",
+    nodeId,
+    title,
+    joinMode,
+    waitPolicy: "all_settled",
+  };
+}
+
+function pickOne(rng, items) {
+  return items[Math.floor(rng() * items.length)];
+}
+
+function verifyStaticDagAndTerminationInvariants() {
+  runProperty(
+    "workflow-static-dag-non-loop-cycles-rejected",
+    24,
+    (rng, idx) => {
+      const nodeCount = 3 + Math.floor(rng() * 5); // 3..7
+      const fromIdx = 1 + Math.floor(rng() * (nodeCount - 1));
+      const toIdx = Math.floor(rng() * (fromIdx + 1)); // <= fromIdx -> guaranteed cycle
+      return { idx, nodeCount, fromIdx, toIdx };
+    },
+    (s) => {
+      const nodes = Array.from({ length: s.nodeCount }, (_, i) =>
+        makeTaskNode(`n_${i}`, `步骤${i + 1}`),
+      );
+      const acyclicEdges = Array.from({ length: s.nodeCount - 1 }, (_, i) => ({
+        kind: "next",
+        edgeId: `e_${i}`,
+        fromNodeId: `n_${i}`,
+        toNodeId: `n_${i + 1}`,
+      }));
+
+      const acyclicBp = {
+        id: `acyclic-${s.idx}`,
+        title: `Acyclic DAG ${s.idx}`,
+        entryNodeId: "n_0",
+        nodes,
+        edges: acyclicEdges,
+      };
+      assert.equal(WorkflowKernel.validateBlueprint(acyclicBp).ok, true);
+
+      const cyclicBp = {
+        ...acyclicBp,
+        id: `cyclic-${s.idx}`,
+        edges: [
+          ...acyclicEdges,
+          {
+            kind: "next",
+            edgeId: "e_cycle_back",
+            fromNodeId: `n_${s.fromIdx}`,
+            toNodeId: `n_${s.toIdx}`,
+          },
+        ],
+      };
+      const res = WorkflowKernel.validateBlueprint(cyclicBp);
+      assert.equal(res.ok, false, "non-loop cycle must be rejected");
+      assert(
+        res.errors.some((err) => err.code === "unbounded_cycle"),
+        `expected unbounded_cycle error, got ${JSON.stringify(res.errors)}`,
+      );
+    },
+  );
+
+  runProperty(
+    "workflow-loop-crossing-fork-join-rejected-and-post-join-loop-accepted",
+    24,
+    (rng, idx) => {
+      const branchCount = 2 + Math.floor(rng() * 3); // 2..4
+      const targetBranch = Math.floor(rng() * branchCount);
+      const targetKind = pickOne(rng, ["entry", "branch_task", "branch_verify"]);
+      const sourceKind = pickOne(rng, ["join", "post_verify"]);
+      const maxBounces = 1 + Math.floor(rng() * MAX_LOOP_BOUNCES);
+      return { idx, branchCount, targetBranch, targetKind, sourceKind, maxBounces };
+    },
+    (s) => {
+      const nodes = [makeTaskNode("entry", "入口节点", { sandboxMode: "readonly_shared" })];
+      const edges = [];
+      const branches = [];
+
+      for (let b = 0; b < s.branchCount; b += 1) {
+        const branchKey = `b_${b + 1}`;
+        const taskId = `task_${branchKey}`;
+        const verifyId = `verify_${branchKey}`;
+        branches.push({
+          branchKey,
+          label: `分支${b + 1}`,
+          targetNodeId: taskId,
+        });
+        nodes.push(
+          makeTaskNode(taskId, `实现${b + 1}`),
+          makeVerifyNode(verifyId, `验核${b + 1}`, { kind: "receipt_status" }),
+        );
+        edges.push(
+          {
+            kind: "next",
+            edgeId: `e_${taskId}_${verifyId}`,
+            fromNodeId: taskId,
+            toNodeId: verifyId,
+          },
+          {
+            kind: "next",
+            edgeId: `e_${verifyId}_join`,
+            fromNodeId: verifyId,
+            toNodeId: "join_main",
+          },
+        );
+      }
+
+      edges.unshift({
+        kind: "fork",
+        edgeId: "e_fork",
+        fromNodeId: "entry",
+        branches,
+      });
+
+      nodes.push(
+        makeJoinNode("join_main", "汇流节点", "auto_disjoint_merge"),
+        makeTaskNode("post_fix", "汇流修复"),
+        makeVerifyNode(
+          "post_verify",
+          "汇流验核",
+          { kind: "script_exit_zero", command: "node check.mjs" },
+          "loop",
+        ),
+      );
+
+      const crossingFrom = s.sourceKind === "join" ? "join_main" : "post_verify";
+      const crossingTo =
+        s.targetKind === "entry"
+          ? "entry"
+          : s.targetKind === "branch_task"
+            ? `task_b_${s.targetBranch + 1}`
+            : `verify_b_${s.targetBranch + 1}`;
+
+      const crossingBp = {
+        id: `cross-${s.idx}`,
+        title: `Crossing loop ${s.idx}`,
+        entryNodeId: "entry",
+        nodes,
+        edges: [
+          ...edges,
+          {
+            kind: "next",
+            edgeId: "e_join_to_pv",
+            fromNodeId: "join_main",
+            toNodeId: "post_verify",
+          },
+          { kind: "next", edgeId: "e_pf_to_pv", fromNodeId: "post_fix", toNodeId: "post_verify" },
+          {
+            kind: "loop",
+            edgeId: "e_bad_loop",
+            fromNodeId: crossingFrom,
+            toNodeId: crossingTo,
+            maxBounces: s.maxBounces,
+            onCondition: "gate_failed",
+          },
+        ],
+      };
+      const badRes = WorkflowKernel.validateBlueprint(crossingBp);
+      assert.equal(badRes.ok, false, "loop crossing Join -> Fork must be rejected");
+      assert(
+        badRes.errors.some((err) => err.code === "loop_crosses_fork_join"),
+        `expected loop_crosses_fork_join, got ${JSON.stringify(badRes.errors)}`,
+      );
+
+      // Post-join single-path loop: Join -> VerifyGate -> Loop -> FixTask -> VerifyGate
+      const validPostJoinBp = {
+        id: `post-join-${s.idx}`,
+        title: `Post-join fix loop ${s.idx}`,
+        entryNodeId: "entry",
+        nodes,
+        edges: [
+          ...edges,
+          {
+            kind: "next",
+            edgeId: "e_join_to_pv",
+            fromNodeId: "join_main",
+            toNodeId: "post_verify",
+          },
+          { kind: "next", edgeId: "e_pf_to_pv", fromNodeId: "post_fix", toNodeId: "post_verify" },
+          {
+            kind: "loop",
+            edgeId: "e_post_fix_loop",
+            fromNodeId: "post_verify",
+            toNodeId: "post_fix",
+            maxBounces: s.maxBounces,
+            onCondition: "gate_failed",
+          },
+        ],
+      };
+      const okRes = WorkflowKernel.validateBlueprint(validPostJoinBp);
+      assert.equal(
+        okRes.ok,
+        true,
+        `post-join single-path fix loop must be accepted, got ${JSON.stringify(okRes)}`,
+      );
+    },
+  );
+
+  runProperty(
+    "workflow-concurrent-session-slot-rejected-and-sequential-accepted",
+    24,
+    (rng, idx) => {
+      const branchCount = 2 + Math.floor(rng() * 4); // 2..5
+      const firstBranch = Math.floor(rng() * branchCount);
+      let secondBranch = Math.floor(rng() * branchCount);
+      if (secondBranch === firstBranch) secondBranch = (firstBranch + 1) % branchCount;
+      const deepInSecond = rng() > 0.5;
+      const slotName = `slot_${idx % 7}`;
+      return { idx, branchCount, firstBranch, secondBranch, deepInSecond, slotName };
+    },
+    (s) => {
+      const nodes = [makeTaskNode("entry", "入口节点", { sandboxMode: "readonly_shared" })];
+      const edges = [];
+      const branches = [];
+
+      for (let b = 0; b < s.branchCount; b += 1) {
+        const branchKey = `br_${b + 1}`;
+        const t1 = `t1_${branchKey}`;
+        const t2 = `t2_${branchKey}`;
+        const t1Slot =
+          b === s.firstBranch || (b === s.secondBranch && !s.deepInSecond)
+            ? { sessionSlot: s.slotName }
+            : {};
+        const t2Slot = b === s.secondBranch && s.deepInSecond ? { sessionSlot: s.slotName } : {};
+
+        branches.push({ branchKey, label: `并发分支${b + 1}`, targetNodeId: t1 });
+        nodes.push(
+          makeTaskNode(t1, `初段${b + 1}`, t1Slot),
+          makeTaskNode(t2, `次段${b + 1}`, t2Slot),
+        );
+        edges.push(
+          { kind: "next", edgeId: `e_${t1}_${t2}`, fromNodeId: t1, toNodeId: t2 },
+          { kind: "next", edgeId: `e_${t2}_join`, fromNodeId: t2, toNodeId: "join_slots" },
+        );
+      }
+
+      nodes.push(makeJoinNode("join_slots", "汇流", "human_compare_pick"));
+      edges.unshift({ kind: "fork", edgeId: "e_fork_slots", fromNodeId: "entry", branches });
+
+      const conflictRes = WorkflowKernel.validateBlueprint({
+        id: `slot-conflict-${s.idx}`,
+        title: `Concurrent slot conflict ${s.idx}`,
+        entryNodeId: "entry",
+        nodes,
+        edges,
+      });
+      assert.equal(conflictRes.ok, false, "sibling branches sharing sessionSlot must be rejected");
+      assert(
+        conflictRes.errors.some((err) => err.code === "concurrent_session_slot_conflict"),
+        `expected concurrent_session_slot_conflict, got ${JSON.stringify(conflictRes.errors)}`,
+      );
+
+      // Sequential sessionSlot reuse (like tdd-critic-loop) must be accepted.
+      const sequentialBp = {
+        id: `slot-seq-${s.idx}`,
+        title: `Sequential slot reuse ${s.idx}`,
+        entryNodeId: "step_a",
+        nodes: [
+          makeTaskNode("step_a", "先写测试", { sessionSlot: s.slotName }),
+          makeTaskNode("step_b", "功能实现"),
+          makeTaskNode("step_c", "同人复核", {
+            sandboxMode: "readonly_shared",
+            sessionSlot: s.slotName,
+          }),
+          makeJoinNode("join_seq", "验收汇流", "single_review_promote"),
+        ],
+        edges: [
+          { kind: "next", edgeId: "e_ab", fromNodeId: "step_a", toNodeId: "step_b" },
+          { kind: "next", edgeId: "e_bc", fromNodeId: "step_b", toNodeId: "step_c" },
+          { kind: "next", edgeId: "e_cj", fromNodeId: "step_c", toNodeId: "join_seq" },
+        ],
+      };
+      assert.equal(WorkflowKernel.validateBlueprint(sequentialBp).ok, true);
+    },
+  );
+
+  const illegalCommands = [
+    "node test.mjs && echo pwned",
+    "node test.mjs || echo fallback",
+    "node test.mjs | cat",
+    "node test.mjs; echo after",
+    "node test.mjs > out.txt",
+    "node test.mjs < in.txt",
+    "node $(echo test.mjs)",
+    "node `echo test.mjs`",
+    "sh -c echo",
+    "/bin/sh script.sh",
+    "bash script.sh",
+    "cmd /c dir",
+    "cmd.exe /c echo hi",
+    "powershell -Command ls",
+    "pwsh -c ls",
+    "node .desk/secret.mjs",
+    "node ../escape.mjs",
+  ];
+  const illegalPaths = [
+    "../outside.txt",
+    ".desk/desk.sqlite",
+    "src/../../etc/passwd",
+    "/abs/file.txt",
+  ];
+
+  runProperty(
+    "workflow-verify-gate-illegal-shell-commands-and-paths-rejected",
+    24,
+    (rng, idx) => ({
+      idx,
+      badCommand: illegalCommands[idx % illegalCommands.length],
+      extraBadCommand: pickOne(rng, illegalCommands),
+      badPath: pickOne(rng, illegalPaths),
+      goodScript: `scripts/verify_${idx % 5}.mjs`,
+    }),
+    (s) => {
+      for (const cmd of [s.badCommand, s.extraBadCommand]) {
+        assert.equal(
+          canonicalizeExecArgv(cmd).ok,
+          false,
+          `canonicalizeExecArgv must reject ${cmd}`,
+        );
+        const badBp = {
+          id: `bad-cmd-${s.idx}`,
+          title: `Bad cmd ${s.idx}`,
+          entryNodeId: "t1",
+          nodes: [
+            makeTaskNode("t1", "实现任务"),
+            makeVerifyNode("v1", "脚本验核", { kind: "script_exit_zero", command: cmd }),
+          ],
+          edges: [{ kind: "next", edgeId: "e1", fromNodeId: "t1", toNodeId: "v1" }],
+        };
+        const res = WorkflowKernel.validateBlueprint(badBp);
+        assert.equal(res.ok, false, `VerifyGate must reject illegal command: ${cmd}`);
+        assert(
+          res.errors.some((err) => err.code === "invalid_verify_command"),
+          `expected invalid_verify_command for "${cmd}", got ${JSON.stringify(res.errors)}`,
+        );
+      }
+
+      const badPathBp = {
+        id: `bad-path-${s.idx}`,
+        title: `Bad path ${s.idx}`,
+        entryNodeId: "t1",
+        nodes: [
+          makeTaskNode("t1", "实现任务"),
+          makeVerifyNode("v1", "文件验核", { kind: "files_exist", paths: [s.badPath] }),
+        ],
+        edges: [{ kind: "next", edgeId: "e1", fromNodeId: "t1", toNodeId: "v1" }],
+      };
+      const pathRes = WorkflowKernel.validateBlueprint(badPathBp);
+      assert.equal(pathRes.ok, false);
+      assert(pathRes.errors.some((err) => err.code === "invalid_verify_path"));
+
+      const goodBp = {
+        id: `good-cmd-${s.idx}`,
+        title: `Good cmd ${s.idx}`,
+        entryNodeId: "t1",
+        nodes: [
+          makeTaskNode("t1", "实现任务"),
+          makeVerifyNode("v1", "脚本验核", {
+            kind: "script_exit_zero",
+            command: `node ${s.goodScript} --strict`,
+          }),
+        ],
+        edges: [{ kind: "next", edgeId: "e1", fromNodeId: "t1", toNodeId: "v1" }],
+      };
+      assert.equal(WorkflowKernel.validateBlueprint(goodBp).ok, true);
+    },
+  );
+
+  runProperty(
+    "workflow-presets-valid-and-unauthorized-capability-packs-rejected",
+    24,
+    (rng, idx) => {
+      const presetId = WORKFLOW_PRESETS.ids[idx % WORKFLOW_PRESETS.ids.length];
+      const useScriptGate = rng() > 0.35;
+      const maxBounces = 1 + Math.floor(rng() * MAX_LOOP_BOUNCES);
+      const branchCount = 2 + Math.floor(rng() * 3); // 2..4
+      const deniedIdx = Math.floor(rng() * CAPABILITY_PACK_IDS.length);
+      return { idx, presetId, useScriptGate, maxBounces, branchCount, deniedIdx };
+    },
+    (s) => {
+      const allPacks = [...CAPABILITY_PACK_IDS];
+      const branches = Array.from({ length: s.branchCount }, (_, i) => `方案${i + 1}`);
+      const presetBp = WORKFLOW_PRESETS.build(s.presetId, {
+        title: `预设验证-${s.presetId}-${s.idx}`,
+        prompt: `验证预设 ${s.presetId} 第 ${s.idx} 次`,
+        branches,
+        maxBounces: s.maxBounces,
+        ...(s.useScriptGate ? { verifyCommand: `node scripts/test_${s.idx % 4}.mjs` } : {}),
+        capabilityPacks: allPacks,
+      });
+      const parsed = workflowBlueprintSchema.safeParse(presetBp);
+      assert.equal(
+        parsed.success,
+        true,
+        `preset ${s.presetId} must satisfy workflowBlueprintSchema: ${parsed.success ? "" : parsed.error.message}`,
+      );
+      const valid = WorkflowKernel.validateBlueprint(presetBp, allPacks);
+      assert.equal(
+        valid.ok,
+        true,
+        `preset ${s.presetId} must pass WorkflowKernel.validateBlueprint: ${JSON.stringify(valid)}`,
+      );
+
+      // Remove one capability pack from topic allowlist and require it in a task node -> rejected.
+      const deniedPack = allPacks[s.deniedIdx];
+      const allowedSubset = allPacks.filter((p) => p !== deniedPack);
+      const unauthBp = {
+        id: `unauth-pack-${s.idx}`,
+        title: `Unauthorized pack ${s.idx}`,
+        entryNodeId: "t_unauth",
+        nodes: [makeTaskNode("t_unauth", "越权任务", { capabilityPacks: [deniedPack] })],
+        edges: [],
+      };
+      const unauthRes = WorkflowKernel.validateBlueprint(unauthBp, allowedSubset);
+      assert.equal(unauthRes.ok, false, `disallowed pack "${deniedPack}" must be rejected`);
+      assert(
+        unauthRes.errors.some((err) => err.code === "capability_pack_not_allowed"),
+        `expected capability_pack_not_allowed, got ${JSON.stringify(unauthRes.errors)}`,
+      );
+    },
+  );
+}
+
+function verifyGateAndBoundedLoopInvariants() {
+  runProperty(
+    "i2-verify-gate-tree-hash-drift-and-canonical-cache-hit",
+    16,
+    (rng, idx) => ({
+      idx,
+      mutationKind: pickOne(rng, ["modify", "create", "delete"]),
+      token: `tok-${idx}-${Math.floor(rng() * 100_000)}`,
+      flag: `--suite=${idx % 4}`,
+    }),
+    (s) => {
+      const root = mkdtempSync(join(tmpdir(), `mgb-wf-i2-${s.idx}-`));
+      try {
+        mkdirSync(join(root, "src"), { recursive: true });
+        writeFileSync(join(root, "src", "main.mjs"), `export const v = "${s.token}";\n`, "utf8");
+        writeFileSync(join(root, "src", "extra.txt"), `extra-${s.token}\n`, "utf8");
+        writeFileSync(join(root, "check.mjs"), "process.exit(0);\n", "utf8");
+
+        const preManifest = scanWorkspaceManifest(root);
+        const postExecTreeSha256 = computeManifestTreeSha256(preManifest);
+        assert.equal(SnapshotMergePolicy.computeTreeSha256(preManifest), postExecTreeSha256);
+
+        const gate = {
+          kind: "script_exit_zero",
+          command: `node ./check.mjs ${s.flag}`,
+        };
+        const matchingReceipt = {
+          id: `r-row-${s.idx}`,
+          receiptId: `r_match_${s.idx}`,
+          toolName: "run_project_script",
+          ok: true,
+          commandSummary: `node check.mjs ${s.flag}`,
+          argsJson: JSON.stringify(
+            s.idx % 2 === 0
+              ? { command: "check.mjs", args: [s.flag] }
+              : { command: "node", args: ["./check.mjs", s.flag] },
+          ),
+          fileSha256: postExecTreeSha256,
+          outputBlobId: null,
+          createdAt: NOW_ISO,
+        };
+
+        // 1. Matching canonical argv + matching tree hash -> cache hit ("passed") without host rerun.
+        const hit = WorkflowKernel.evaluateVerifyGate({
+          gate,
+          receiptsInTurn: [matchingReceipt],
+          currentTreeSha256: postExecTreeSha256,
+        });
+        assert.equal(hit.status, "passed");
+        assert.equal(hit.receiptId, matchingReceipt.receiptId);
+
+        // 2. Different argv or failed receipt -> never skips, forces needs_host_rerun.
+        const wrongArgReceipt = {
+          ...matchingReceipt,
+          receiptId: `r_wrong_arg_${s.idx}`,
+          argsJson: JSON.stringify({ command: "check.mjs", args: ["--other"] }),
+        };
+        const failedReceipt = {
+          ...matchingReceipt,
+          receiptId: `r_fail_${s.idx}`,
+          ok: false,
+        };
+        assert.equal(
+          WorkflowKernel.evaluateVerifyGate({
+            gate,
+            receiptsInTurn: [wrongArgReceipt, failedReceipt],
+            currentTreeSha256: postExecTreeSha256,
+          }).status,
+          "needs_host_rerun",
+        );
+
+        // 3. Mutate sandbox files after the green receipt -> tree hash drifts -> forces needs_host_rerun!
+        if (s.mutationKind === "modify") {
+          writeFileSync(
+            join(root, "src", "main.mjs"),
+            `export const v = "${s.token}-mutated";\n`,
+            "utf8",
+          );
+        } else if (s.mutationKind === "create") {
+          writeFileSync(join(root, "src", "new_file.txt"), `created-${s.token}\n`, "utf8");
+        } else {
+          unlinkSync(join(root, "src", "extra.txt"));
+        }
+
+        const driftedManifest = scanWorkspaceManifest(root);
+        const currentTreeSha256 = computeManifestTreeSha256(driftedManifest);
+        assert.notEqual(
+          currentTreeSha256,
+          postExecTreeSha256,
+          "real sandbox mutation must change tree SHA-256",
+        );
+
+        const driftedEval = WorkflowKernel.evaluateVerifyGate({
+          gate,
+          receiptsInTurn: [matchingReceipt],
+          currentTreeSha256,
+        });
+        assert.equal(
+          driftedEval.status,
+          "needs_host_rerun",
+          "stale receipt after tree-hash drift must force needs_host_rerun",
+        );
+
+        // 4. After host rerun attempt still fails -> status becomes "failed".
+        const rerunFailed = WorkflowKernel.evaluateVerifyGate({
+          gate,
+          receiptsInTurn: [matchingReceipt],
+          currentTreeSha256,
+          hostRerunAttempted: true,
+          hostRerunFailureReason: "exit code 1",
+        });
+        assert.equal(rerunFailed.status, "failed");
+      } finally {
+        rmSync(root, RM_OPTS);
+      }
+    },
+  );
+
+  runProperty(
+    "i2-failed-verify-gate-never-completes-and-loop-halts-at-max-bounces",
+    24,
+    (rng, idx) => ({
+      idx,
+      maxBounces: 1 + Math.floor(rng() * MAX_LOOP_BOUNCES), // 1..5
+      branchKey: rng() > 0.5 ? "main" : `branch_${(idx % 3) + 1}`,
+      reason: `test failure #${idx}-${Math.floor(rng() * 1000)}`,
+    }),
+    (s) => {
+      const bp = WORKFLOW_PRESETS.build("tdd-critic-loop", {
+        title: `TDD Loop ${s.idx}`,
+        verifyCommand: "node verify.mjs",
+        maxBounces: s.maxBounces,
+      });
+
+      let nodeStates = {};
+      let edgeBounces = {};
+      const bounceKey = WorkflowKernel.makeBounceKey("edge_verify_bounce", s.branchKey);
+
+      for (let attempt = 1; attempt <= s.maxBounces; attempt += 1) {
+        const step = WorkflowKernel.advanceAfterNode({
+          blueprint: bp,
+          nodeStates,
+          edgeBounces,
+          completedNodeId: "verify_tests",
+          branchKey: s.branchKey,
+          outcome: {
+            kind: "verify_failed",
+            snapshotId: `snap-${s.idx}`,
+            reason: `${s.reason} (attempt ${attempt})`,
+            receiptId: `r_${attempt}`,
+          },
+          nowIso: NOW_ISO,
+        });
+        nodeStates = step.nodeStates;
+        edgeBounces = step.edgeBounces;
+
+        assert.equal(step.nextRunStatus, "running");
+        assert.equal(edgeBounces[bounceKey], attempt);
+        assert.equal(step.effects.length, 1);
+        assert.equal(step.effects[0].kind, "dispatch_task_node");
+        assert.equal(step.effects[0].nodeId, "implement");
+        assert(step.effects[0].promptFeedback?.includes(s.reason));
+        assert.equal(
+          step.effects.some(
+            (e) =>
+              e.kind === "evaluate_join" ||
+              e.kind === "complete_run" ||
+              e.kind === "promote_snapshot",
+          ),
+          false,
+          "failed VerifyGate must never advance to Join/completed",
+        );
+      }
+
+      // Next failure strictly exceeds maxBounces -> must halt immediately at bounce_count === maxBounces.
+      const halted = WorkflowKernel.advanceAfterNode({
+        blueprint: bp,
+        nodeStates,
+        edgeBounces,
+        completedNodeId: "verify_tests",
+        branchKey: s.branchKey,
+        outcome: {
+          kind: "verify_failed",
+          snapshotId: `snap-${s.idx}`,
+          reason: `${s.reason} (overflow)`,
+          receiptId: "r_overflow",
+        },
+        nowIso: NOW_ISO,
+      });
+      assert.equal(halted.nextRunStatus, "failed");
+      assert.equal(halted.edgeBounces[bounceKey], s.maxBounces);
+      assert(halted.effects.some((e) => e.kind === "fail_run"));
+      assert.equal(
+        halted.effects.some(
+          (e) =>
+            e.kind === "dispatch_task_node" ||
+            e.kind === "evaluate_join" ||
+            e.kind === "complete_run" ||
+            e.kind === "promote_snapshot",
+        ),
+        false,
+        "halted LoopEdge must never bounce again or advance to Join/completed",
+      );
+
+      // Standalone verify_gate without loop or join: failure must never transition to completed.
+      const linearBp = {
+        id: `linear-verify-${s.idx}`,
+        title: `Linear Verify ${s.idx}`,
+        entryNodeId: "t1",
+        nodes: [
+          makeTaskNode("t1", "实现任务"),
+          makeVerifyNode(
+            "v1",
+            "验核门禁",
+            { kind: "script_exit_zero", command: "node verify.mjs" },
+            "escalate",
+          ),
+        ],
+        edges: [{ kind: "next", edgeId: "e1", fromNodeId: "t1", toNodeId: "v1" }],
+      };
+      const linearFail = WorkflowKernel.advanceAfterNode({
+        blueprint: linearBp,
+        nodeStates: {},
+        edgeBounces: {},
+        completedNodeId: "v1",
+        branchKey: "main",
+        outcome: {
+          kind: "verify_failed",
+          snapshotId: `snap-${s.idx}`,
+          reason: s.reason,
+          receiptId: null,
+        },
+        nowIso: NOW_ISO,
+      });
+      assert.equal(linearFail.nextRunStatus, "failed");
+      assert(linearFail.effects.some((e) => e.kind === "fail_run"));
+      assert.equal(
+        linearFail.effects.some((e) => e.kind === "complete_run" || e.kind === "promote_snapshot"),
+        false,
+      );
+
+      // evaluateJoin with unverified branches must never promote directly or materialize merged snapshot.
+      const emptyManifest = {};
+      const joinRes = WorkflowKernel.evaluateJoin({
+        joinNode: makeJoinNode("j_auto", "自动合并", "auto_disjoint_merge"),
+        branchResults: [
+          {
+            branchKey: "branch_1",
+            snapshotId: `snap-${s.idx}`,
+            verified: false,
+            headManifest: emptyManifest,
+            readSet: { files: [], treeSha256: "" },
+          },
+        ],
+        baseManifest: emptyManifest,
+        liveManifest: emptyManifest,
+        hasDownstreamEdge: false,
+      });
+      assert.equal(joinRes.decision, "suspend_human_compare");
+      assert.equal(joinRes.attentionType, "NEED_DECISION");
+    },
+  );
+}
+
+function verifyQuietRailInvariants() {
+  runProperty(
+    "quiet-rail-silent-drop-if-unverified-produces-zero-attention",
+    20,
+    (rng, idx) => ({
+      idx,
+      useExplicitSilentGate: rng() > 0.4,
+      reason: `shadow verification failed #${idx}-${Math.floor(rng() * 1000)}`,
+      snapshotId: `snap-shadow-${idx}`,
+    }),
+    (s) => {
+      const bp = s.useExplicitSilentGate
+        ? WORKFLOW_PRESETS.build("shadow-self-heal", {
+            title: `Shadow Heal ${s.idx}`,
+            verifyCommand: "node check.mjs",
+          })
+        : {
+            id: `shadow-join-drop-${s.idx}`,
+            title: `Shadow Join Drop ${s.idx}`,
+            entryNodeId: "shadow_fix",
+            nodes: [
+              makeTaskNode("shadow_fix", "影子试修"),
+              makeVerifyNode(
+                "verify_heal",
+                "验核门禁",
+                { kind: "script_exit_zero", command: "node check.mjs" },
+                "escalate",
+              ),
+              makeJoinNode("join_heal", "静默汇流", "silent_drop_if_unverified"),
+            ],
+            edges: [
+              { kind: "next", edgeId: "e1", fromNodeId: "shadow_fix", toNodeId: "verify_heal" },
+              { kind: "next", edgeId: "e2", fromNodeId: "verify_heal", toNodeId: "join_heal" },
+            ],
+          };
+
+      const failAdv = WorkflowKernel.advanceAfterNode({
+        blueprint: bp,
+        nodeStates: {},
+        edgeBounces: {},
+        completedNodeId: "verify_heal",
+        branchKey: "main",
+        outcome: {
+          kind: "verify_failed",
+          snapshotId: s.snapshotId,
+          reason: s.reason,
+          receiptId: null,
+        },
+        nowIso: NOW_ISO,
+      });
+      assert.equal(failAdv.nextRunStatus, "dropped");
+      assert.deepEqual(
+        failAdv.effects.filter((e) => e.kind === "create_attention"),
+        [],
+        "silent_drop_if_unverified failure must emit 0 attention effects",
+      );
+      assert.equal(failAdv.effects.length, 1);
+      assert.equal(failAdv.effects[0].kind, "silent_drop_run");
+
+      // Direct join evaluation with unverified branch also silently drops (0 attention).
+      const joinDrop = WorkflowKernel.evaluateJoin({
+        joinNode: makeJoinNode("join_heal", "静默汇流", "silent_drop_if_unverified"),
+        branchResults: [
+          {
+            branchKey: "main",
+            snapshotId: s.snapshotId,
+            verified: false,
+            headManifest: {},
+            readSet: { files: [], treeSha256: "" },
+          },
+        ],
+        baseManifest: {},
+        liveManifest: {},
+        hasDownstreamEdge: false,
+      });
+      assert.equal(joinDrop.decision, "silent_drop");
+
+      // Contrast: verified shadow branch creates READY_FOR_REVIEW.
+      const joinGreen = WorkflowKernel.evaluateJoin({
+        joinNode: makeJoinNode("join_heal", "静默汇流", "silent_drop_if_unverified"),
+        branchResults: [
+          {
+            branchKey: "main",
+            snapshotId: s.snapshotId,
+            verified: true,
+            headManifest: {},
+            readSet: { files: [], treeSha256: "" },
+          },
+        ],
+        baseManifest: {},
+        liveManifest: {},
+        hasDownstreamEdge: false,
+      });
+      assert.equal(joinGreen.decision, "suspend_human_compare");
+      assert.equal(joinGreen.attentionType, "READY_FOR_REVIEW");
+    },
+  );
+}
+
+async function verifyBoundedExecSemaphoreAndTimeout() {
+  const root = mkdtempSync(join(tmpdir(), "mgb-wf-sem-"));
+  try {
+    // Real `node -e` script that tracks concurrent active executions via lock files in cwd.
+    const makeSleepCode = (id, sleepMs) =>
+      [
+        'const fs = require("node:fs");',
+        `const lockFile = "active_${id}.lock";`,
+        "fs.writeFileSync(lockFile, String(process.pid));",
+        'const countActive = () => fs.readdirSync(".").filter((n) => n.startsWith("active_") && n.endsWith(".lock")).length;',
+        "let peak = countActive();",
+        `const mid = setTimeout(() => { peak = Math.max(peak, countActive()); }, ${Math.floor(sleepMs / 2)});`,
+        "setTimeout(() => {",
+        "  clearTimeout(mid);",
+        "  peak = Math.max(peak, countActive());",
+        "  try { fs.unlinkSync(lockFile); } catch {}",
+        `  console.log("PEAK=" + peak + " ID=${id}");`,
+        `}, ${sleepMs});`,
+      ].join(" ");
+    const abortedCode =
+      'require("node:fs").writeFileSync("aborted_spawned.flag", "spawned"); console.log("SPAWNED");';
+
+    const abortController = new AbortController();
+    const startedAt = Date.now();
+
+    // Launch 4 concurrent 650ms `node -e` scripts + 1 queued script aborted while waiting for a permit.
+    const p1 = runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["-e", makeSleepCode("w1", 650)],
+      maxConcurrentExecs: 2,
+      timeoutMs: 1_000,
+    });
+    const p2 = runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["-e", makeSleepCode("w2", 650)],
+      maxConcurrentExecs: 2,
+      timeoutMs: 1_000,
+    });
+    const p3 = runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["-e", makeSleepCode("w3", 650)],
+      maxConcurrentExecs: 2,
+      timeoutMs: 1_000,
+    });
+    const p4 = runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["-e", makeSleepCode("w4", 650)],
+      maxConcurrentExecs: 2,
+      timeoutMs: 1_000,
+    });
+    const pAborted = runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["-e", abortedCode],
+      maxConcurrentExecs: 2,
+      timeoutMs: 1_000,
+      signal: abortController.signal,
+    });
+
+    // Abort the 5th waiter while w1 & w2 hold both semaphore permits.
+    const abortTimer = setTimeout(() => abortController.abort(), 120);
+    abortTimer.unref();
+
+    const [r1, r2, r3, r4, rAborted] = await Promise.all([p1, p2, p3, p4, pAborted]);
+    const totalWallMs = Date.now() - startedAt;
+
+    const results = [r1, r2, r3, r4];
+    let observedPeak = 0;
+    for (const [idx, res] of results.entries()) {
+      assert.equal(
+        res.ok,
+        true,
+        `worker ${idx + 1} must succeed (exitCode=${res.exitCode}, timedOut=${res.timedOut}, stderr=${res.stderr})`,
+      );
+      assert.equal(res.exitCode, 0, `worker ${idx + 1} exitCode must be 0`);
+      assert.equal(res.timedOut, false, `worker ${idx + 1} must not time out while queued`);
+      const match = res.stdout.match(/PEAK=(\d+)/);
+      assert(
+        match,
+        `worker ${idx + 1} must print PEAK=<n>, got stdout=${JSON.stringify(res.stdout)}`,
+      );
+      const peak = Number(match[1]);
+      observedPeak = Math.max(observedPeak, peak);
+      assert(peak <= 2, `peak concurrency must stay <= 2, observed ${peak}`);
+    }
+
+    assert(
+      totalWallMs > 1_000,
+      `4 x 650ms scripts at maxConcurrentExecs=2 must exceed 1000ms total wall time (got ${totalWallMs}ms)`,
+    );
+    assert(observedPeak >= 1 && observedPeak <= 2, `invalid observedPeak=${observedPeak}`);
+
+    assert.equal(rAborted.ok, false, "aborted queued script must not succeed");
+    assert.equal(rAborted.exitCode, null, "aborted queued script must have null exitCode");
+    assert.equal(rAborted.timedOut, false, "aborted queued script must not be marked timedOut");
+    assert.equal(
+      existsSync(join(root, "aborted_spawned.flag")),
+      false,
+      "aborted queued waiter must never spawn a child process",
+    );
+
+    // Verify no semaphore permit leak by running 2 follow-up quick scripts concurrently.
+    const [after1, after2] = await Promise.all([
+      runProjectScript({
+        rootDir: root,
+        command: "node",
+        args: ["-e", makeSleepCode("after1", 30)],
+        maxConcurrentExecs: 2,
+        timeoutMs: 1_000,
+      }),
+      runProjectScript({
+        rootDir: root,
+        command: "node",
+        args: ["-e", makeSleepCode("after2", 30)],
+        maxConcurrentExecs: 2,
+        timeoutMs: 1_000,
+      }),
+    ]);
+    assert.equal(after1.ok, true);
+    assert.equal(after2.ok, true);
+
+    // Verify hard timeoutMs still kills a process that runs past timeoutMs once permit is acquired.
+    const timedOutRes = await runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["-e", makeSleepCode("slow", 1600)],
+      maxConcurrentExecs: 2,
+      timeoutMs: 1_000,
+    });
+    assert.equal(timedOutRes.ok, false);
+    assert.equal(timedOutRes.timedOut, true);
+  } finally {
+    rmSync(root, RM_OPTS);
+  }
+}
+
+function serializePositionZeroTools(tools) {
+  return JSON.stringify(
+    tools.map((t) => ({
+      name: t.name,
+      label: t.label,
+      description: t.description,
+      parameters: t.parameters,
+    })),
+  );
+}
+
+function verifyPrefixCacheByteImmutability() {
+  assert.equal(
+    SECRETARY_TOOL_IDS.includes("dispatch_workflow"),
+    true,
+    "SECRETARY_TOOL_IDS must include dispatch_workflow",
+  );
+  assert.equal(
+    SECRETARY_SYSTEM_PROMPT.includes("dispatch_workflow"),
+    true,
+    "SECRETARY_SYSTEM_PROMPT must include dispatch_workflow derived from SECRETARY_TOOL_IDS",
+  );
+  for (const toolId of SECRETARY_TOOL_IDS) {
+    assert.equal(
+      SECRETARY_SYSTEM_PROMPT.includes(toolId),
+      true,
+      `SECRETARY_SYSTEM_PROMPT must include every SECRETARY_TOOL_IDS entry (missing ${toolId})`,
+    );
+  }
+
+  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+  const baseSecPromptHash = sha256(SECRETARY_SYSTEM_PROMPT);
+  const baseWorkerPromptHash = sha256(WORKER_SYSTEM_PROMPT);
+
+  const initialSecTools = bindSecretaryTools({});
+  const secToolNames = initialSecTools.map((t) => t.name);
+  const sortedSecToolNames = [...secToolNames].sort((a, b) => a.localeCompare(b));
+  assert.deepEqual(secToolNames, sortedSecToolNames, "Secretary Position-0 tools must be sorted");
+  assert(secToolNames.includes("dispatch_workflow"));
+
+  const initialWorkerTools = bindWorkerToolsForTopic("topic-i5", registry, {});
+  const workerToolNames = initialWorkerTools.map((t) => t.name);
+  const sortedWorkerToolNames = [...workerToolNames].sort((a, b) => a.localeCompare(b));
+  assert.deepEqual(
+    workerToolNames,
+    sortedWorkerToolNames,
+    "Worker Position-0 tools must be sorted",
+  );
+
+  const baseSecToolsHash = sha256(serializePositionZeroTools(initialSecTools));
+  const baseWorkerToolsHash = sha256(serializePositionZeroTools(initialWorkerTools));
+  const baseSecMetaHash = sha256(
+    JSON.stringify(sortedSecToolNames.map((id) => getToolSchemaMeta(id))),
+  );
+
+  const sharedHistory = [
+    {
+      id: "m-1",
+      author: "user",
+      text: "启动工作流对比验证",
+      createdAt: "2026-12-11T00:00:01.000Z",
+    },
+    {
+      id: "m-2",
+      author: "assistant",
+      runId: "r-1",
+      text: "已启动工作流并在隔离快照中执行。",
+      createdAt: "2026-12-11T00:00:02.000Z",
+    },
+  ];
+  let baselineSecHistoryJson = null;
+  let baselineWorkerHistoryJson = null;
+
+  runProperty(
+    "i5-prefix-cache-byte-immutability-across-workflow-turns",
+    24,
+    (rng, idx) => ({
+      idx,
+      presetId: WORKFLOW_PRESETS.ids[idx % WORKFLOW_PRESETS.ids.length],
+      branchKey: `branch_${1 + (idx % 4)}`,
+      topicTitle: `动态主题-${idx}-${Math.floor(rng() * 999)}`,
+      taskText: `执行工作流节点 #${idx} (${Math.floor(rng() * 10_000)})`,
+      openAttentionCount: Math.floor(rng() * 5),
+      contextWindow: 32_000 + Math.floor(rng() * 32_000),
+    }),
+    (s) => {
+      assert.equal(sha256(SECRETARY_SYSTEM_PROMPT), baseSecPromptHash);
+      assert.equal(sha256(WORKER_SYSTEM_PROMPT), baseWorkerPromptHash);
+
+      const secTools = bindSecretaryTools({});
+      const workerTools = bindWorkerToolsForTopic("topic-i5", registry, {});
+      assert.equal(sha256(serializePositionZeroTools(secTools)), baseSecToolsHash);
+      assert.equal(sha256(serializePositionZeroTools(workerTools)), baseWorkerToolsHash);
+      assert.equal(
+        sha256(JSON.stringify(sortedSecToolNames.map((id) => getToolSchemaMeta(id)))),
+        baseSecMetaHash,
+      );
+
+      const secPrompt = buildSecretaryUserPrompt({
+        history: sharedHistory,
+        situation: { openAttentionCount: s.openAttentionCount, topics: [] },
+        hardRules: { global: [], topic: [] },
+        currentText: `${s.presetId}:${s.taskText}`,
+        isUpdatesTurn: s.idx % 2 === 1,
+        systemPrompt: SECRETARY_SYSTEM_PROMPT,
+        tools: sortedSecToolNames.map((id) => getToolSchemaMeta(id)),
+        contextWindow: s.contextWindow,
+      });
+      const workerPrompt = buildWorkerUserPrompt({
+        history: sharedHistory,
+        hardRules: { global: [], topic: [] },
+        currentTask: `[${s.branchKey}] ${s.taskText}`,
+        topicMeta: {
+          topicId: "topic-i5",
+          topicTitle: s.topicTitle,
+          workerName: `Worker-${s.branchKey}`,
+          stages: ["实现", "验核"],
+          isHumanTurn: false,
+        },
+        systemPrompt: WORKER_SYSTEM_PROMPT,
+        tools: workerToolNames.map((id) => getToolSchemaMeta(id)),
+        contextWindow: s.contextWindow,
+      });
+
+      const secHistJson = JSON.stringify(secPrompt.historyMessages);
+      const workerHistJson = JSON.stringify(workerPrompt.historyMessages);
+      if (baselineSecHistoryJson === null) baselineSecHistoryJson = secHistJson;
+      if (baselineWorkerHistoryJson === null) baselineWorkerHistoryJson = workerHistJson;
+      assert.equal(secHistJson, baselineSecHistoryJson);
+      assert.equal(workerHistJson, baselineWorkerHistoryJson);
+    },
+  );
+}
+
+export default async function verifyWorkflowDagInvariants() {
+  verifyStaticDagAndTerminationInvariants();
+  verifyGateAndBoundedLoopInvariants();
+  verifyQuietRailInvariants();
+  await verifyBoundedExecSemaphoreAndTimeout();
+  verifyPrefixCacheByteImmutability();
+}

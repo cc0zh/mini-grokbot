@@ -26,6 +26,8 @@ import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/wo
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
+import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
+import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
 
 export function createTopicOp(
   ctx: DeskRuntimeContext,
@@ -580,6 +582,13 @@ export function rewindCheckpointOp(
       affectedWorkerIds.push(cp.taskId);
     }
 
+    const droppedSnapshots = collectCascadingRewindSubtreeInTx(ctx.store, {
+      topicId: cp.topicId,
+      checkpointCreatedAt: cp.createdAt,
+      rewoundThreadIds: affectedWorkerIds,
+    });
+    affectedWorkerIds.push(...droppedSnapshots.pausedThreadIds);
+
     return {
       ok: true as const,
       rewoundTo: cp,
@@ -592,6 +601,7 @@ export function rewindCheckpointOp(
       dismissedReviews,
       affectedWorkerIds,
       unrevertedMemoryCount: rewindPlan.unrevertedMemoryCount,
+      droppedSandboxDirs: droppedSnapshots.sandboxDirs,
     };
   });
   if (!dbRes.ok) {
@@ -619,6 +629,7 @@ export function rewindCheckpointOp(
     ctx.store.checkpoints.deleteRewindJournal(journalId);
     return cp;
   });
+  teardownSandboxDirsSafe(dbRes.droppedSandboxDirs);
   const res = {
     ...dbRes,
     rewindCheckpoint,

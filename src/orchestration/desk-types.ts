@@ -6,6 +6,7 @@ import type {
   DeskTopicView,
   DeskUpdateReason,
   RunOwnerKind,
+  WorkspaceToolHooks,
 } from "../contracts/index.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
@@ -43,6 +44,7 @@ export interface DeskRuntimeContext {
   readonly globalMemoryDir: string | null;
   readonly defaultWorkspacesDir: string | null;
   readonly liveHandles: LiveHandleRegistry;
+  readonly workspaceHooks?: WorkspaceToolHooks | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;
@@ -65,4 +67,5 @@ export interface DeskRuntimeContext {
     task: string,
     ownerKind?: RunOwnerKind,
   ): Promise<void>;
+  onTurnSettled?(threadId: string, status: string): Promise<void> | void;
 }

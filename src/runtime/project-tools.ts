@@ -77,6 +77,7 @@ export const PROJECT_TOOL_PARSERS = {
 
 export interface ProjectToolRuntimeContext {
   toolHandlers?: ToolHandlerMap;
+  executionRootDir?: string | null;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   listProjectFiles?(): unknown;
   readProjectFile?(path: string, options?: { offset?: number; limit?: number }): unknown;
@@ -99,6 +100,7 @@ export interface ProjectToolRuntimeContext {
     command: string;
     args?: string[];
     timeoutMs?: number;
+    executionRootDir?: string | null;
   }): Promise<unknown> | unknown;
   updateTaskProgress?(input: z.infer<typeof updateTaskProgressArgs>): unknown;
   onExecStart?(): void;
@@ -219,6 +221,7 @@ export async function runProjectScriptTool(context: ProjectToolRuntimeContext, a
       command: parsed.command,
       ...(parsed.args ? { args: parsed.args } : {}),
       ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+      ...(context.executionRootDir ? { executionRootDir: context.executionRootDir } : {}),
     });
     return {
       content: [{ type: "text" as const, text: JSON.stringify(result) }],
