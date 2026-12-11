@@ -33,6 +33,7 @@
     "runs",
     "schedules",
     "session_mailbox",
+    "snapshots",
     "threads",
     "tool_receipts",
     "topics",
@@ -151,6 +152,10 @@
       "parent_notice",
       "worker_dispatch"
     ],
+    "mainlineMemoryStatusSchema": [
+      "active",
+      "superseded"
+    ],
     "memoryKindSchema": [
       "rule",
       "experience"
@@ -169,7 +174,9 @@
     ],
     "memoryStatusSchema": [
       "active",
-      "superseded"
+      "staged",
+      "superseded",
+      "dropped"
     ],
     "rewindCheckpointModeSchema": [
       "files_only",
@@ -244,6 +251,22 @@
       "truncated",
       "aborted",
       "error"
+    ],
+    "snapshotConflictReasonSchema": [
+      "write_write_conflict",
+      "read_write_conflict",
+      "live_workspace_drift"
+    ],
+    "snapshotSandboxModeSchema": [
+      "readonly_shared",
+      "cow_isolated"
+    ],
+    "snapshotStatusSchema": [
+      "active",
+      "verified",
+      "promoted",
+      "dropped",
+      "conflicted"
     ],
     "stageLoopReviewStateSchema": [
       "none",
