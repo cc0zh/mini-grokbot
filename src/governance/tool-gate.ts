@@ -1,12 +1,8 @@
 import { createHash } from "node:crypto";
-import {
-  SECRETARY_CONTROL_TOOL_SET,
-  SECRETARY_TOOL_SET,
-  type SessionKind,
-} from "../contracts/index.js";
+import { getToolCatalogEntry, type SessionKind, type ToolRiskKind } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
 
-export type ToolRisk = "read" | "control" | "write";
+export type ToolRisk = ToolRiskKind;
 export type TrustLevel = "human" | "delegated";
 
 export type ToolGateDenialCode =
@@ -49,16 +45,6 @@ const DENIAL_CODES = new Set<string>([
 ]);
 
 const STANDALONE_SWITCH_GUIDANCE = "switch to secretary for cross-topic actions";
-const STANDALONE_FORBIDDEN_TOOLS = new Set<string>([
-  "create_topic",
-  "dispatch_worker",
-  "steer_worker",
-  "stop_worker",
-  "get_worker_receipt",
-  "reply_worker_ask",
-  "manage_schedule",
-]);
-const HUMAN_ONLY_CONTROL_TOOLS = new Set<string>(["create_topic", "stop_worker"]);
 
 export function formatToolGateDenialReason(
   code: ToolGateDenialCode,
@@ -138,7 +124,9 @@ function evaluateDelegatedTrustPolicy(
   args: unknown,
   actorTopicId: string | null,
 ): RoleToolPolicyDecision {
-  if (HUMAN_ONLY_CONTROL_TOOLS.has(toolName)) {
+  const meta = getToolCatalogEntry(toolName);
+  const policy = meta?.delegatedPolicy ?? "allow";
+  if (policy === "forbid") {
     return {
       allowed: false,
       code: "delegated_trust_forbidden",
@@ -146,14 +134,14 @@ function evaluateDelegatedTrustPolicy(
     };
   }
   const rec = asArgsRecord(args);
-  if (toolName === "manage_schedule" && rec?.action !== "list") {
+  if (policy === "list_action_only" && rec?.action !== "list") {
     return {
       allowed: false,
       code: "delegated_trust_forbidden",
       detail: `schedule action=${String(rec?.action ?? "mutate")}`,
     };
   }
-  if (toolName === "memory_upsert") {
+  if (policy === "topic_scope_only") {
     const targetTopic = extractTopicIdFromArgs(args) ?? actorTopicId;
     if (rec?.scope === "global" || (!rec?.scope && !targetTopic)) {
       return {
@@ -172,13 +160,14 @@ function evaluateStandaloneToolPolicy(
   actorTopicId: string | null,
   resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
 ): RoleToolPolicyDecision {
-  if (!SECRETARY_TOOL_SET.has(toolName)) {
+  const meta = getToolCatalogEntry(toolName);
+  if (!meta?.controlPlaneGroup) {
     return { allowed: false, code: "secretary_tool_forbidden" };
   }
-  if (!actorTopicId || toolName === "list_topics") {
+  if (!actorTopicId || meta.standaloneBoundPolicy === "allow_global_read") {
     return { allowed: true };
   }
-  if (STANDALONE_FORBIDDEN_TOOLS.has(toolName)) {
+  if (meta.standaloneBoundPolicy === "forbid_when_bound") {
     return {
       allowed: false,
       code: "cross_topic_denied",
@@ -186,7 +175,7 @@ function evaluateStandaloneToolPolicy(
     };
   }
   const explicitTarget = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
-  if (toolName === "memory_upsert") {
+  if (meta.standaloneBoundPolicy === "topic_scoped_write") {
     const rec = asArgsRecord(args);
     if (rec?.scope === "global") {
       return {
@@ -221,10 +210,11 @@ function evaluateWorkerToolPolicy(
   capabilityRegistry?: TopicCapabilityRegistry,
   resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
 ): RoleToolPolicyDecision {
-  if (SECRETARY_CONTROL_TOOL_SET.has(toolName)) {
+  const meta = getToolCatalogEntry(toolName);
+  if (meta?.controlPlaneGroup === "control") {
     return { allowed: false, code: "worker_control_tool_forbidden" };
   }
-  if (toolName === "memory_upsert") {
+  if (meta?.workerScopePolicy === "topic_only_write") {
     const rec = asArgsRecord(args);
     if (rec?.scope === "global") {
       return { allowed: false, code: "scope_forbidden", detail: "global scope" };
@@ -262,9 +252,10 @@ function evaluateWorkerToolPolicy(
 export const RoleToolPolicy = Object.freeze({
   evaluate(input: RoleToolPolicyInput): RoleToolPolicyDecision {
     const actorTopicId = input.actorTopicId || null;
+    const meta = getToolCatalogEntry(input.toolName);
     const baseDecision =
       input.sessionKind === "secretary"
-        ? SECRETARY_TOOL_SET.has(input.toolName)
+        ? meta?.controlPlaneGroup !== undefined
           ? ({ allowed: true } as const)
           : ({ allowed: false, code: "secretary_tool_forbidden" } as const)
         : input.sessionKind === "standalone"

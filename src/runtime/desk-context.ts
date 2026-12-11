@@ -23,6 +23,7 @@ import {
   type StaleReadNotice,
   type ToolReceiptReplayRow,
 } from "../contracts/index.js";
+import { CompactionPolicy } from "../governance/content-policies.js";
 import {
   buildSituationXml,
   escapeXmlAttr,
@@ -36,18 +37,9 @@ import {
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
 
-export {
-  buildSituationXml,
-  escapeXmlAttr,
-  formatHardRulesXml,
-  formatMemoryIndexXml,
-  WORKER_SYSTEM_PROMPT,
-  wrapUntrustedContent,
-};
+export { WORKER_SYSTEM_PROMPT };
 
-const OUTPUT_RESERVE_TOKENS = 4_096;
-const PROMPT_SAFETY_MARGIN_TOKENS = 128;
-export const HISTORY_CHUNK_SIZE = 8;
+export const HISTORY_CHUNK_SIZE = CompactionPolicy.HISTORY_CHUNK_SIZE;
 
 const ZERO_USAGE: Usage = {
   input: 0,
@@ -91,10 +83,6 @@ function makeAssistantMsg(
   };
 }
 
-/**
- * Convert static prefix + chunk-evicted thread history into strictly alternating native
- * User/Assistant messages so provider KV caches remain byte-identical across turns.
- */
 function safeParseToolArgs(argsJson: string): ToolCall["arguments"] {
   try {
     const parsed = JSON.parse(argsJson);
@@ -368,8 +356,7 @@ export function formatDeskUpdatesEnvelope(
 
 /**
  * Fixed-chunk boundary eviction for real Turn-1 KV cache stability.
- * Messages are dropped only in whole multiples of HISTORY_CHUNK_SIZE so the prefix
- * remains byte-for-byte identical for 7 out of 8 turns even under tight token budgets.
+ * Delegates boundary arithmetic directly to CompactionPolicy (single source of truth).
  */
 export function trimThreadHistory(input: {
   messages: readonly Message[];
@@ -384,31 +371,14 @@ export function trimThreadHistory(input: {
   historyOmitted: number;
   hasUntrustedWrapper: boolean;
 } {
-  const chunkSize = Math.max(1, input.chunkSize ?? HISTORY_CHUNK_SIZE);
   const totalMessages = input.messages.length;
   const formatted = input.messages.map((msg) => formatHistoryMessageLine(msg, input.roleLabels));
   const tokenCosts = formatted.map((line) => estimateTextTokens(`${line}\n`));
-
-  let startIdx = 0;
-  if (input.budgetTokens <= 0) {
-    startIdx = totalMessages;
-  } else {
-    let totalTokens = 0;
-    for (const cost of tokenCosts) totalTokens += cost;
-    if (totalTokens > input.budgetTokens) {
-      // Find earliest suffix start that fits within budget, then round UP to a fixed chunk boundary.
-      let suffixTokens = 0;
-      let fitStart = totalMessages;
-      for (let i = totalMessages - 1; i >= 0; i -= 1) {
-        const cost = tokenCosts[i] ?? 0;
-        if (suffixTokens + cost > input.budgetTokens) break;
-        suffixTokens += cost;
-        fitStart = i;
-      }
-      const chunkAligned = Math.ceil(fitStart / chunkSize) * chunkSize;
-      startIdx = chunkAligned < totalMessages ? chunkAligned : fitStart;
-    }
-  }
+  const startIdx = CompactionPolicy.selectChunkAlignedHistoryStart(
+    tokenCosts,
+    input.budgetTokens,
+    input.chunkSize ?? HISTORY_CHUNK_SIZE,
+  );
 
   const included = formatted.slice(startIdx);
   const retainedMessages = input.messages.slice(startIdx);
@@ -424,6 +394,104 @@ export function trimThreadHistory(input: {
     historyIncluded: totalMessages - omitted,
     historyOmitted: omitted,
     hasUntrustedWrapper: joined.includes("<untrusted-content"),
+  };
+}
+
+export interface PromptEnvelopeSpec {
+  readonly systemPrompt: string;
+  readonly tools: readonly { name: string; description: string; parameters: unknown }[];
+  readonly hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
+  readonly includeRuleDetails: boolean;
+  readonly handoffSummary?: string | null;
+  readonly history: readonly Message[];
+  readonly roleLabels: { user: string; assistant: string };
+  readonly tailBlocks: readonly string[];
+  readonly replayReceipts?: readonly ToolReceiptReplayRow[];
+  readonly contextWindow: number;
+  readonly historyTokenBudgetOverride?: number;
+  readonly model?: HistoryModelMeta;
+}
+
+export interface AssembledPromptEnvelope {
+  readonly hardRulesXml: string;
+  readonly handoffXml: string;
+  readonly stablePrefix: string;
+  readonly promptMessage: string;
+  readonly userPrompt: string;
+  readonly historyMessages: AgentMessage[];
+  readonly budgetTokens: number;
+  readonly trimmed: ReturnType<typeof trimThreadHistory>;
+}
+
+/**
+ * Single canonical prompt & token budget assembler shared by live AgentTurnDriver execution
+ * and read-only ContextWindowTelemetry so token budgets and prefix boundaries never drift.
+ */
+export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromptEnvelope {
+  const hardRulesXml = formatHardRulesXml(spec.hardRules, {
+    includeDetail: spec.includeRuleDetails,
+  });
+  const handoffXml = spec.handoffSummary?.trim()
+    ? `<handoff-summary>\n${escapePromptData(spec.handoffSummary.trim())}\n</handoff-summary>`
+    : "";
+  const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
+  const promptMessage = spec.tailBlocks.filter(Boolean).join("\n");
+  const baseEnvelope = [
+    stablePrefix,
+    '<history>\n<omitted count="999" />\n</history>',
+    promptMessage,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const baseOverheadTokens = estimateTextTokens(
+    JSON.stringify([
+      {
+        role: "system",
+        content: spec.systemPrompt,
+        tools: spec.tools.map(({ name, description, parameters }) => ({
+          name,
+          description,
+          parameters,
+        })),
+      },
+      { role: "user", content: baseEnvelope },
+    ]),
+  );
+
+  const budgetTokens = CompactionPolicy.computeHistoryBudgetTokens({
+    contextWindow: spec.contextWindow,
+    baseOverheadTokens,
+    ...(spec.historyTokenBudgetOverride !== undefined
+      ? { overrideTokens: spec.historyTokenBudgetOverride }
+      : {}),
+  });
+
+  const trimmed = trimThreadHistory({
+    messages: spec.history,
+    roleLabels: spec.roleLabels,
+    budgetTokens,
+  });
+
+  const historyMessages = buildNativeHistoryMessages({
+    stablePrefix,
+    retainedMessages: trimmed.retainedMessages,
+    omittedCount: trimmed.historyOmitted,
+    ...(spec.replayReceipts ? { replayReceipts: spec.replayReceipts } : {}),
+    ...(spec.model ? { model: spec.model } : {}),
+  });
+
+  const userPrompt = [stablePrefix, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n");
+
+  return {
+    hardRulesXml,
+    handoffXml,
+    stablePrefix,
+    promptMessage,
+    userPrompt,
+    historyMessages,
+    budgetTokens,
+    trimmed,
   };
 }
 
@@ -474,10 +542,6 @@ export function buildSecretaryUserPrompt(input: {
   const { xml: silentXml, hasUntrusted: silentHasUntrusted } = buildSilentUpdatesXml(
     input.silentUpdates,
   );
-  const handoffXml = input.handoffSummary?.trim()
-    ? `<handoff-summary>\n${escapePromptData(input.handoffSummary.trim())}\n</handoff-summary>`
-    : "";
-  const hardRulesXml = formatHardRulesXml(input.hardRules, { includeDetail: false });
   const trimmedReq = input.currentText.trim();
   const isUpdatesPayload =
     Boolean(input.isUpdatesTurn) ||
@@ -487,68 +551,31 @@ export function buildSecretaryUserPrompt(input: {
     ? trimmedReq
     : `<request>${escapePromptData(input.currentText)}</request>`;
 
-  // Physical KV cache order:
-  // 1. Stable prefix: hardRules + handoffSummary (byte 0..P invariant across turns)
-  // 2. Native multi-turn messages[] history (append-only, evicts in fixed multiples of 8)
-  // 3. Dynamic suffix in the final user message: situation + silentUpdates + runtimeDate + request
-  const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
-  const promptMessage = [situationXml, silentXml, runtimeDateXml, requestSection]
-    .filter(Boolean)
-    .join("\n");
-  const baseEnvelope = [
-    stablePrefix,
-    '<history>\n<omitted count="999" />\n</history>',
-    promptMessage,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const baseOverhead = estimateTextTokens(
-    JSON.stringify([
-      {
-        role: "system",
-        content: input.systemPrompt,
-        tools: input.tools.map(({ name, description, parameters }) => ({
-          name,
-          description,
-          parameters,
-        })),
-      },
-      { role: "user", content: baseEnvelope },
-    ]),
-  );
-
-  const budgetTokens =
-    input.historyTokenBudgetOverride ??
-    Math.max(
-      0,
-      input.contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - PROMPT_SAFETY_MARGIN_TOKENS,
-    );
-
-  const trimmed = trimThreadHistory({
-    messages: input.history,
+  const envelope = assemblePromptEnvelope({
+    systemPrompt: input.systemPrompt,
+    tools: input.tools,
+    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+    includeRuleDetails: false,
+    ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
+    history: input.history,
     roleLabels: { user: "user", assistant: "secretary" },
-    budgetTokens,
-  });
-
-  const historyMessages = buildNativeHistoryMessages({
-    stablePrefix,
-    retainedMessages: trimmed.retainedMessages,
-    omittedCount: trimmed.historyOmitted,
+    tailBlocks: [situationXml, silentXml, runtimeDateXml, requestSection],
+    contextWindow: input.contextWindow,
+    ...(input.historyTokenBudgetOverride !== undefined
+      ? { historyTokenBudgetOverride: input.historyTokenBudgetOverride }
+      : {}),
     ...(input.model ? { model: input.model } : {}),
   });
 
-  const userPrompt = [stablePrefix, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n");
-
   return {
-    userPrompt,
-    historyMessages,
-    promptMessage,
-    historyTotal: trimmed.historyTotal,
-    historyIncluded: trimmed.historyIncluded,
-    historyOmitted: trimmed.historyOmitted,
+    userPrompt: envelope.userPrompt,
+    historyMessages: envelope.historyMessages,
+    promptMessage: envelope.promptMessage,
+    historyTotal: envelope.trimmed.historyTotal,
+    historyIncluded: envelope.trimmed.historyIncluded,
+    historyOmitted: envelope.trimmed.historyOmitted,
     hasUntrustedWrapper:
-      trimmed.hasUntrustedWrapper ||
+      envelope.trimmed.hasUntrustedWrapper ||
       situationHasUntrusted ||
       silentHasUntrusted ||
       requestSection.includes("<untrusted-content"),
@@ -592,11 +619,6 @@ export function buildWorkerUserPrompt(input: {
   historyIncluded: number;
   historyOmitted: number;
 } {
-  const hardRulesXml = formatHardRulesXml(input.hardRules, { includeDetail: true });
-  const handoffXml = input.handoffSummary?.trim()
-    ? `<handoff-summary>\n${escapePromptData(input.handoffSummary.trim())}\n</handoff-summary>`
-    : "";
-  const stablePrefix = [hardRulesXml, handoffXml].filter(Boolean).join("\n");
   const memoryIndexXml = formatMemoryIndexXml(input.memoryIndex);
   const checkpointsXml = formatRecentCheckpointsXml(input.recentCheckpoints);
   const staleReadsXml = formatStaleReadsXml(input.staleReads);
@@ -607,65 +629,30 @@ export function buildWorkerUserPrompt(input: {
       })
     : `<runtime-context currentDate="${formatLocalDateYmd()}">请以 currentDate 作为今日真实日期，切勿将项目文档中的未来上线或排期日期误认为今天；面向用户展示的结论与说明请使用平实日常中文，避免内部术语与编号，并聚焦核心交付物直接完成。</runtime-context>`;
   const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
-  const promptMessage = [
-    memoryIndexXml,
-    checkpointsXml,
-    staleReadsXml,
-    workerContextXml,
-    taskSection,
-  ]
-    .filter(Boolean)
-    .join("\n");
-  const baseEnvelope = [
-    stablePrefix,
-    '<history>\n<omitted count="999" />\n</history>',
-    promptMessage,
-  ]
-    .filter(Boolean)
-    .join("\n");
 
-  const baseOverhead = estimateTextTokens(
-    JSON.stringify([
-      {
-        role: "system",
-        content: input.systemPrompt,
-        tools: input.tools.map(({ name, description, parameters }) => ({
-          name,
-          description,
-          parameters,
-        })),
-      },
-      { role: "user", content: baseEnvelope },
-    ]),
-  );
-
-  const budgetTokens =
-    input.historyTokenBudgetOverride ??
-    Math.max(
-      0,
-      input.contextWindow - OUTPUT_RESERVE_TOKENS - baseOverhead - PROMPT_SAFETY_MARGIN_TOKENS,
-    );
-
-  const trimmed = trimThreadHistory({
-    messages: input.history,
+  const envelope = assemblePromptEnvelope({
+    systemPrompt: input.systemPrompt,
+    tools: input.tools,
+    ...(input.hardRules ? { hardRules: input.hardRules } : {}),
+    includeRuleDetails: true,
+    ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
+    history: input.history,
     roleLabels: { user: "user", assistant: "worker" },
-    budgetTokens,
-  });
-
-  const historyMessages = buildNativeHistoryMessages({
-    stablePrefix,
-    retainedMessages: trimmed.retainedMessages,
-    omittedCount: trimmed.historyOmitted,
+    tailBlocks: [memoryIndexXml, checkpointsXml, staleReadsXml, workerContextXml, taskSection],
     ...(input.replayReceipts ? { replayReceipts: input.replayReceipts } : {}),
+    contextWindow: input.contextWindow,
+    ...(input.historyTokenBudgetOverride !== undefined
+      ? { historyTokenBudgetOverride: input.historyTokenBudgetOverride }
+      : {}),
     ...(input.model ? { model: input.model } : {}),
   });
 
   return {
-    userPrompt: [stablePrefix, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n"),
-    historyMessages,
-    promptMessage,
-    historyTotal: trimmed.historyTotal,
-    historyIncluded: trimmed.historyIncluded,
-    historyOmitted: trimmed.historyOmitted,
+    userPrompt: envelope.userPrompt,
+    historyMessages: envelope.historyMessages,
+    promptMessage: envelope.promptMessage,
+    historyTotal: envelope.trimmed.historyTotal,
+    historyIncluded: envelope.trimmed.historyIncluded,
+    historyOmitted: envelope.trimmed.historyOmitted,
   };
 }

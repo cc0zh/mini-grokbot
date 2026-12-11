@@ -4,6 +4,7 @@ import type {
   Message,
   SessionActivityEvent,
   SessionLoopTerminalStatus,
+  ToolId,
   Topic,
   WorkerReceipt,
   WorkerSession,
@@ -265,17 +266,27 @@ export interface RawCheckpointRelay {
   createdAt: string;
 }
 
+export type ToolInvokeHandler<TInput = never, TResult = unknown> = (
+  input: TInput,
+) => Promise<TResult> | TResult;
+
+export type ToolHandlerMap = Readonly<Partial<Record<ToolId, (input: unknown) => unknown>>>;
+
 export type TurnToolBindingSpec =
   | {
       plane: "control";
       sessionKind: "secretary" | "standalone";
       actorTopicId: string | null;
-      allowDispatch: boolean;
+      toolHandlers: ToolHandlerMap;
       handlers: ControlPlaneToolHandlers;
     }
   | {
       plane: "data";
       topic: Topic;
+      toolHandlers: ToolHandlerMap;
+      onExecStart?(): void;
+      onExecEnd?(): void;
+      resolveTargetTopicId?(toolName: string, args: unknown): string | undefined;
       handlers: DataPlaneToolHandlers;
     };
 

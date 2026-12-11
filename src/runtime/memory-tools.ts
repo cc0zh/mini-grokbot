@@ -3,6 +3,7 @@ import {
   memoryDetailTextSchema,
   memoryScopeSchema,
   memorySummaryTextSchema,
+  type ToolHandlerMap,
 } from "../contracts/index.js";
 
 export const memorySearchArgs = z.strictObject({
@@ -32,6 +33,7 @@ export const MEMORY_TOOL_SCHEMAS = {
 };
 
 export interface MemoryToolRuntimeContext {
+  toolHandlers?: ToolHandlerMap;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   memorySearch?(input: {
     query: string;
@@ -53,8 +55,9 @@ export interface MemoryToolRuntimeContext {
 export async function runMemorySearchTool(context: MemoryToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("memory_search");
   const parsed = memorySearchArgs.parse(args);
-  const result = context.memorySearch
-    ? context.memorySearch({
+  const fn = context.toolHandlers?.memory_search ?? context.memorySearch;
+  const result = fn
+    ? await fn({
         query: parsed.query ?? "",
         ...(parsed.scope ? { scope: parsed.scope } : {}),
         ...(parsed.topicId ? { topicId: parsed.topicId } : {}),
@@ -74,9 +77,8 @@ export async function runMemorySearchTool(context: MemoryToolRuntimeContext, arg
 export async function runMemoryReadTool(context: MemoryToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("memory_read");
   const { id } = memoryReadArgs.parse(args);
-  const result = context.memoryRead
-    ? context.memoryRead({ id })
-    : { ok: false, code: "unavailable" };
+  const fn = context.toolHandlers?.memory_read ?? context.memoryRead;
+  const result = fn ? await fn({ id }) : { ok: false, code: "unavailable" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -87,8 +89,9 @@ export async function runMemoryReadTool(context: MemoryToolRuntimeContext, args:
 export async function runMemoryUpsertTool(context: MemoryToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("memory_upsert");
   const parsed = memoryUpsertArgs.parse(args);
-  const result = context.memoryUpsert
-    ? context.memoryUpsert({
+  const fn = context.toolHandlers?.memory_upsert ?? context.memoryUpsert;
+  const result = fn
+    ? await fn({
         summary: parsed.summary,
         detail: parsed.detail,
         ...(parsed.scope ? { scope: parsed.scope } : {}),

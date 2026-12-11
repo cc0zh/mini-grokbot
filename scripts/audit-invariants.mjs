@@ -19,6 +19,7 @@ const ENCODED_COLUMNS = new Map([
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
   ["memory_items", new Set(["summary", "detail"])],
   ["tool_receipts", new Set(["args_summary", "replay_text"])],
+  ["worker_ask_relays", new Set(["question", "answer"])],
 ]);
 
 // Explicitly audited raw TEXT columns in src/state/db.ts (IDs, timestamps, enums, JSON, paths).
@@ -158,6 +159,21 @@ const RAW_TEXT_COLUMNS = new Map([
       "origin_message_id",
       "status",
       "superseded_by",
+      "created_at",
+      "updated_at",
+    ]),
+  ],
+  [
+    "worker_ask_relays",
+    new Set([
+      "ask_id",
+      "target_thread_id",
+      "worker_session_id",
+      "topic_id",
+      "status",
+      "options_json",
+      "receipt_ids_json",
+      "attention_item_id",
       "created_at",
       "updated_at",
     ]),
@@ -1015,6 +1031,96 @@ function createVirtualProgram(relPath, sourceText) {
   return { sf: program.getSourceFile(absTarget) ?? targetSf, checker: program.getTypeChecker() };
 }
 
+function isJsonParseExpr(expr) {
+  const clean = unwrapExpr(expr);
+  return Boolean(
+    clean &&
+      ts.isCallExpression(clean) &&
+      ts.isPropertyAccessExpression(clean.expression) &&
+      ts.isIdentifier(clean.expression.expression) &&
+      clean.expression.expression.text === "JSON" &&
+      clean.expression.name.text === "parse",
+  );
+}
+
+function checkNoJsonStateMutation(relPath, sf) {
+  if (!relPath.startsWith("src/state/")) return [];
+  const violations = [];
+
+  const inspectFnBody = (body) => {
+    const parsedVars = new Set();
+    const mutatedVars = new Map();
+    let updatesJsonColumn = false;
+
+    const walk = (node) => {
+      if (node !== body && ts.isFunctionLike(node)) return;
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        if (isJsonParseExpr(node.initializer)) {
+          parsedVars.add(node.name.text);
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        const lhs = unwrapExpr(node.left);
+        if (lhs && (ts.isPropertyAccessExpression(lhs) || ts.isElementAccessExpression(lhs))) {
+          const targetObj = unwrapExpr(lhs.expression);
+          if (targetObj && ts.isIdentifier(targetObj) && parsedVars.has(targetObj.text)) {
+            if (!mutatedVars.has(targetObj.text)) {
+              mutatedVars.set(targetObj.text, lineOf(sf, node.getStart(sf)));
+            }
+          }
+        }
+      } else if (ts.isDeleteExpression(node)) {
+        const operand = unwrapExpr(node.expression);
+        if (
+          operand &&
+          (ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand))
+        ) {
+          const targetObj = unwrapExpr(operand.expression);
+          if (targetObj && ts.isIdentifier(targetObj) && parsedVars.has(targetObj.text)) {
+            if (!mutatedVars.has(targetObj.text)) {
+              mutatedVars.set(targetObj.text, lineOf(sf, node.getStart(sf)));
+            }
+          }
+        }
+      } else if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) {
+        const sql = sqlTemplateToString(node);
+        if (
+          sql &&
+          /\bUPDATE\s+[a-zA-Z0-9_]+\s+SET\b[\s\S]*?\b[a-zA-Z0-9_]*_json\s*=/i.test(sql) &&
+          !/\bON\s+CONFLICT\b[\s\S]*?\bDO\s+UPDATE\b/i.test(sql)
+        ) {
+          updatesJsonColumn = true;
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(body);
+
+    if (updatesJsonColumn && mutatedVars.size > 0) {
+      for (const [varName, line] of mutatedVars.entries()) {
+        violations.push({
+          rule: "NO_JSON_STATE_MUTATION",
+          file: relPath,
+          line,
+          message: `In-place mutation of JSON.parse() variable "${varName}" followed by SQL UPDATE on a *_json column is forbidden. Fix: promote mutable lifecycle/state fields (status, epoch, counters) to typed STRICT SQL columns.`,
+        });
+      }
+    }
+  };
+
+  const visit = (node) => {
+    if (ts.isFunctionLike(node) && node.body) {
+      inspectFnBody(node.body);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
 function auditSourceFile(relPath, sf, checker) {
   return [
     ...checkTransportRoundTrip(relPath, sf),
@@ -1022,6 +1128,7 @@ function auditSourceFile(relPath, sf, checker) {
     ...checkTimersUnref(relPath, sf),
     ...checkFloatingAsyncCalls(relPath, sf, checker),
     ...checkNoMockInSrc(relPath, sf),
+    ...checkNoJsonStateMutation(relPath, sf),
   ];
 }
 
@@ -1175,6 +1282,21 @@ function runSelfTests() {
         const provider = fauxProvider();
       `,
     },
+    {
+      name: "NO_JSON_STATE_MUTATION catches JSON.parse field mutation + UPDATE *_json loop",
+      file: "src/state/mailbox-store.ts",
+      expectedRule: "NO_JSON_STATE_MUTATION",
+      code: `
+        function cancelRelays(db, wid) {
+          const rows = stmt(db, "SELECT id, payload_json FROM session_mailbox WHERE fingerprint = ?").all(wid);
+          for (const row of rows) {
+            const payload = JSON.parse(String(row.payload_json));
+            payload.status = "canceled";
+            stmt(db, "UPDATE session_mailbox SET payload_json = ? WHERE id = ?").run(JSON.stringify(payload), row.id);
+          }
+        }
+      `,
+    },
   ];
 
   for (const tc of negativeCases) {
@@ -1256,6 +1378,15 @@ function runSelfTests() {
       `,
     },
     {
+      name: "NO_JSON_STATE_MUTATION allows typed STRICT column UPDATE and schema-validated JSON replacement",
+      file: "src/state/mailbox-store.ts",
+      code: `
+        function cancelRelays(db, wid, ts) {
+          stmt(db, "UPDATE worker_ask_relays SET status = 'canceled', updated_at = ? WHERE worker_session_id = ?").run(ts, wid);
+        }
+      `,
+    },
+    {
       name: "FLOATING_ASYNC allows runGuarded wrapper, awaited calls, and .catch()",
       file: "src/orchestration/desk-coordinator.ts",
       code: `
@@ -1320,6 +1451,6 @@ if (allViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC)`,
+    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC, NO_JSON_STATE_MUTATION)`,
   );
 }

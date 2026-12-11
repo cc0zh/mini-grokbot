@@ -246,7 +246,9 @@ function applySingleWorkerRewindCut(input: {
   dismissedReviews: number;
 } {
   const { ctx, cp, topicStages, cut, rewindPlan, note, filesOnlyNotice, fullRewindSummary } = input;
-  ctx.store.mailbox.bumpThreadEpoch(cut.threadId);
+  ctx.store.resetWorkerExecutionInTx(cut.threadId, {
+    ...(rewindPlan.resetWorkerState ? { resetAutoRetry: true } : {}),
+  });
   const isTargetWorker = cut.threadId === cp.taskId;
   const hasCutMessages = cut.excludedMessageIds.length > 0;
   if (!isTargetWorker && !hasCutMessages) {

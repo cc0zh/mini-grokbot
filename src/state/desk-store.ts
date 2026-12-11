@@ -1,5 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type EpochFenceToken, mintEpochFenceToken, type SessionKind } from "../contracts/index.js";
+import {
+  type EpochFenceToken,
+  mintEpochFenceToken,
+  type RunFailure,
+  type SessionKind,
+  type WorkerState,
+} from "../contracts/index.js";
 import {
   commitPreparedCheckpoint,
   deleteRewindJournal,
@@ -60,10 +66,93 @@ import {
 } from "./task-meta.js";
 import { TraceStore } from "./trace-store.js";
 
+export type BoundDbModule<M> = {
+  readonly [K in keyof M]: M[K] extends (db: DatabaseSync, ...args: infer A) => infer R
+    ? (...args: A) => R
+    : never;
+};
+
+function bindDbMethods<M extends object>(db: DatabaseSync, methods: M): Readonly<BoundDbModule<M>> {
+  const bound: Record<string, (...args: unknown[]) => unknown> = {};
+  for (const [key, fn] of Object.entries(methods)) {
+    if (typeof fn !== "function") continue;
+    const target = fn as (dbArg: DatabaseSync, ...rest: unknown[]) => unknown;
+    bound[key] = (...args: unknown[]) => target(db, ...args);
+  }
+  return Object.freeze(bound) as unknown as Readonly<BoundDbModule<M>>;
+}
+
+const TASK_META_METHODS = Object.freeze({
+  get: getTaskMeta,
+  ensure: ensureTaskMeta,
+  update: updateTaskMeta,
+  touchHeartbeat: touchTaskHeartbeat,
+  setUndeliveredCompletion: setTaskUndeliveredCompletion,
+  listStalledCandidates: listStalledTaskCandidates,
+  listUndeliveredCompleted: listUndeliveredCompletedTasks,
+  buildStageLoopView,
+});
+
+const STANDALONE_SESSION_METHODS = Object.freeze({
+  createStandalone: createStandaloneSessionRow,
+  getStandalone: getStandaloneSessionRow,
+  listStandalone: listStandaloneSessionRows,
+  setHandoffBoundary: setThreadHandoffBoundary,
+  clearHandoffBoundary: clearThreadHandoffBoundary,
+  archiveStandalone: archiveStandaloneSessionRow,
+  getHandoffContext: getThreadHandoffContext,
+  resolveLiveTargetSessionId,
+  listMessagesSinceHandoffBoundary,
+});
+
+const MEMORY_METHODS = Object.freeze({
+  getById: getMemoryItemById,
+  list: listMemoryItems,
+  search: searchMemoryItems,
+  readForActor: readMemoryItemForActor,
+  upsertAgent: upsertAgentMemoryItem,
+  bindToCheckpoint: bindMemoriesToCheckpoint,
+  createOwner: createOwnerMemoryItem,
+  updateOwner: updateOwnerMemoryItem,
+  deleteOwner: deleteOwnerMemoryItem,
+  revertAgent: revertAgentMemoryItem,
+  listActiveRulesForPrompt,
+  listActiveExperienceIndexForPrompt,
+  syncGlobalMirrors: syncGlobalMemoryMirrors,
+  syncTopicMirrors: syncTopicMemoryMirrors,
+});
+
+const CHECKPOINT_METHODS = Object.freeze({
+  commitPrepared: commitPreparedCheckpoint,
+  getById: getCheckpointById,
+  listForProject: listProjectCheckpoints,
+  listRecentSummariesForRelay: listRecentCheckpointSummariesForRelay,
+  explainFile: explainProjectFile,
+  recordRewindJournal,
+  deleteRewindJournal,
+  rollForwardRewindJournals,
+  previewRewind: previewCheckpointRewind,
+});
+
+const EPOCH_AND_RETRY_METHODS = Object.freeze({
+  getThreadEpoch,
+  bumpThreadEpoch,
+  isThreadEpochCurrent,
+  getAutoRetryCount,
+  setAutoRetryCount,
+  resetAllAutoRetryCounts,
+});
+
+export interface ResetWorkerExecutionOptions {
+  readonly failRunningReason?: RunFailure;
+  readonly resetAutoRetry?: boolean;
+  readonly nextWorkerState?: WorkerState;
+}
+
 /**
  * Encapsulated state gateway ("Information Hiding" & "Poka-Yoke").
- * Keeps the raw `DatabaseSync` handle strictly private inside `src/state/` so orchestration
- * modules can never bypass `SessionStore` transactions, epoch fences, or single-writer invariants.
+ * Keeps the raw `DatabaseSync` handle strictly private inside `src/state/` while auto-binding
+ * sub-store modules without manual per-method forwarding boilerplate.
  */
 export class DeskStore extends SessionStore {
   readonly mailbox;
@@ -84,166 +173,64 @@ export class DeskStore extends SessionStore {
     this.rawDb = db;
     this.traces = new TraceStore(db, traceDir, env);
 
+    const boundMailbox = bindDbMethods(db, MailboxStore);
+    const boundEpochs = bindDbMethods(db, EPOCH_AND_RETRY_METHODS);
     this.mailbox = Object.freeze({
-      enqueueHumanTurn: (input: Parameters<typeof MailboxStore.enqueueHumanTurn>[1]) =>
-        MailboxStore.enqueueHumanTurn(this.rawDb, input),
-      shiftHumanTurn: (threadId: string) => MailboxStore.shiftHumanTurn(this.rawDb, threadId),
-      clearHumanTurns: (threadId?: string) => MailboxStore.clearHumanTurns(this.rawDb, threadId),
-      getSteeredReceipt: (threadId: string, submissionId: string) =>
-        MailboxStore.getSteeredReceipt(this.rawDb, threadId, submissionId),
-      saveSteeredReceipt: (
-        threadId: string,
-        submissionId: string,
-        text: string,
-        response: Parameters<typeof MailboxStore.saveSteeredReceipt>[4],
-      ) => MailboxStore.saveSteeredReceipt(this.rawDb, threadId, submissionId, text, response),
-      getParentNoticeMeta: (targetThreadId: string, dedupKey: string) =>
-        MailboxStore.getParentNoticeMeta(this.rawDb, targetThreadId, dedupKey),
-      upsertParentNotice: (input: Parameters<typeof MailboxStore.upsertParentNotice>[1]) =>
-        MailboxStore.upsertParentNotice(this.rawDb, input),
-      hasWakeParentNotices: (targetThreadId?: string) =>
-        MailboxStore.hasWakeParentNotices(this.rawDb, targetThreadId),
-      listParentNotices: (targetThreadId?: string) =>
-        MailboxStore.listParentNotices(this.rawDb, targetThreadId),
-      deleteParentNotice: (targetThreadId: string, dedupKey: string) =>
-        MailboxStore.deleteParentNotice(this.rawDb, targetThreadId, dedupKey),
-      markParentNoticeClaimed: (id: number) => MailboxStore.markParentNoticeClaimed(this.rawDb, id),
-      deleteParentNoticeIfFingerprint: (id: number, fingerprint: string) =>
-        MailboxStore.deleteParentNoticeIfFingerprint(this.rawDb, id, fingerprint),
-      clearParentNoticesForTarget: (targetThreadId: string) =>
-        MailboxStore.clearParentNoticesForTarget(this.rawDb, targetThreadId),
-      claimSilentParentNotices: (targetThreadId: string) =>
-        MailboxStore.claimSilentParentNotices(this.rawDb, targetThreadId),
-      upsertWorkerAskRelay: (input: Parameters<typeof MailboxStore.upsertWorkerAskRelay>[1]) =>
-        MailboxStore.upsertWorkerAskRelay(this.rawDb, input),
-      stampWorkerAskRelayEpoch: (workerSessionId: string, askId: string, workerEpoch: number) =>
-        MailboxStore.stampWorkerAskRelayEpoch(this.rawDb, workerSessionId, askId, workerEpoch),
-      cancelPendingWorkerAskRelays: (workerSessionId: string) =>
-        MailboxStore.cancelPendingWorkerAskRelays(this.rawDb, workerSessionId),
-      listWorkerAskRelays: (workerSessionId?: string, onlyOpen?: boolean) =>
-        MailboxStore.listWorkerAskRelays(this.rawDb, workerSessionId, onlyOpen),
-      getThreadEpoch: (threadId: string) => getThreadEpoch(this.rawDb, threadId),
-      bumpThreadEpoch: (threadId: string) => bumpThreadEpoch(this.rawDb, threadId),
+      ...boundMailbox,
+      ...boundEpochs,
       bumpAndMintFence: (threadId: string): EpochFenceToken =>
-        mintEpochFenceToken(threadId, bumpThreadEpoch(this.rawDb, threadId)),
-      isThreadEpochCurrent: (threadId: string, expectedEpoch: number) =>
-        isThreadEpochCurrent(this.rawDb, threadId, expectedEpoch),
-      isFenceCurrent: (fence: EpochFenceToken) =>
-        isThreadEpochCurrent(this.rawDb, fence.threadId, fence.expectedEpoch),
-      getAutoRetryCount: (workerSessionId: string) =>
-        getAutoRetryCount(this.rawDb, workerSessionId),
-      setAutoRetryCount: (workerSessionId: string, count: number) =>
-        setAutoRetryCount(this.rawDb, workerSessionId, count),
-      resetAllAutoRetryCounts: () => resetAllAutoRetryCounts(this.rawDb),
+        mintEpochFenceToken(threadId, bumpThreadEpoch(db, threadId)),
+      isFenceCurrent: (fence: EpochFenceToken): boolean =>
+        isThreadEpochCurrent(db, fence.threadId, fence.expectedEpoch),
     });
 
-    this.tasks = Object.freeze({
-      get: (taskId: string) => getTaskMeta(this.rawDb, taskId),
-      ensure: (input: Parameters<typeof ensureTaskMeta>[1]) => ensureTaskMeta(this.rawDb, input),
-      update: (
-        topicStages: readonly string[],
-        taskId: string,
-        patch: Parameters<typeof updateTaskMeta>[3],
-      ) => updateTaskMeta(this.rawDb, topicStages, taskId, patch),
-      touchHeartbeat: (taskId: string) => touchTaskHeartbeat(this.rawDb, taskId),
-      setUndeliveredCompletion: (taskId: string, undelivered: boolean) =>
-        setTaskUndeliveredCompletion(this.rawDb, taskId, undelivered),
-      listStalledCandidates: (staleBeforeIso: string) =>
-        listStalledTaskCandidates(this.rawDb, staleBeforeIso),
-      listUndeliveredCompleted: () => listUndeliveredCompletedTasks(this.rawDb),
-      buildStageLoopView: (topicId: string) => buildStageLoopView(this.rawDb, topicId),
-    });
-
-    this.sessions = Object.freeze({
-      createStandalone: (input: Parameters<typeof createStandaloneSessionRow>[1]) =>
-        createStandaloneSessionRow(this.rawDb, input),
-      getStandalone: (threadId: string) => getStandaloneSessionRow(this.rawDb, threadId),
-      listStandalone: () => listStandaloneSessionRows(this.rawDb),
-      setHandoffBoundary: (
-        threadId: string,
-        handoffSummary: string,
-        boundaryMsgId: string | null,
-      ) => setThreadHandoffBoundary(this.rawDb, threadId, handoffSummary, boundaryMsgId),
-      clearHandoffBoundary: (threadId: string) => clearThreadHandoffBoundary(this.rawDb, threadId),
-      archiveStandalone: (threadId: string) => archiveStandaloneSessionRow(this.rawDb, threadId),
-      getHandoffContext: (threadId: string) => getThreadHandoffContext(this.rawDb, threadId),
-      resolveLiveTargetSessionId: (targetSessionId: string | null | undefined) =>
-        resolveLiveTargetSessionId(this.rawDb, targetSessionId),
-      listMessagesSinceHandoffBoundary: (threadId: string) =>
-        listMessagesSinceHandoffBoundary(this.rawDb, threadId),
-    });
-
-    this.memory = Object.freeze({
-      getById: (id: string) => getMemoryItemById(this.rawDb, id),
-      list: (filter?: Parameters<typeof listMemoryItems>[1]) => listMemoryItems(this.rawDb, filter),
-      search: (input: Parameters<typeof searchMemoryItems>[1]) =>
-        searchMemoryItems(this.rawDb, input),
-      readForActor: (input: Parameters<typeof readMemoryItemForActor>[1]) =>
-        readMemoryItemForActor(this.rawDb, input),
-      upsertAgent: (input: Parameters<typeof upsertAgentMemoryItem>[1]) =>
-        upsertAgentMemoryItem(this.rawDb, input),
-      bindToCheckpoint: (memoryIds: readonly string[], checkpointId: string) =>
-        bindMemoriesToCheckpoint(this.rawDb, memoryIds, checkpointId),
-      createOwner: (input: Parameters<typeof createOwnerMemoryItem>[1]) =>
-        createOwnerMemoryItem(this.rawDb, input),
-      updateOwner: (memoryId: string, patch: Parameters<typeof updateOwnerMemoryItem>[2]) =>
-        updateOwnerMemoryItem(this.rawDb, memoryId, patch),
-      deleteOwner: (memoryId: string) => deleteOwnerMemoryItem(this.rawDb, memoryId),
-      revertAgent: (memoryId: string, options?: Parameters<typeof revertAgentMemoryItem>[2]) =>
-        revertAgentMemoryItem(this.rawDb, memoryId, options),
-      listActiveRulesForPrompt: (topicId?: string | null) =>
-        listActiveRulesForPrompt(this.rawDb, topicId),
-      listActiveExperienceIndexForPrompt: (topicId: string, limit?: number) =>
-        listActiveExperienceIndexForPrompt(this.rawDb, topicId, limit),
-      syncGlobalMirrors: (globalMemoryDir: string | null) =>
-        syncGlobalMemoryMirrors(this.rawDb, globalMemoryDir),
-      syncTopicMirrors: (
-        topicId: string,
-        topicTitle: string,
-        workspacePath: string | null | undefined,
-      ) => syncTopicMemoryMirrors(this.rawDb, topicId, topicTitle, workspacePath),
-    });
-
-    this.checkpoints = Object.freeze({
-      commitPrepared: (cp: Parameters<typeof commitPreparedCheckpoint>[1]) =>
-        commitPreparedCheckpoint(this.rawDb, cp),
-      getById: (checkpointId: string) => getCheckpointById(this.rawDb, checkpointId),
-      listForProject: (topicId: string, limit?: number) =>
-        listProjectCheckpoints(this.rawDb, topicId, limit),
-      listRecentSummariesForRelay: (topicId: string, limit?: number) =>
-        listRecentCheckpointSummariesForRelay(this.rawDb, topicId, limit),
-      explainFile: (topicId: string, rawRelPath: string) =>
-        explainProjectFile(this.rawDb, topicId, rawRelPath),
-      recordRewindJournal: (entry: Parameters<typeof recordRewindJournal>[1]) =>
-        recordRewindJournal(this.rawDb, entry),
-      deleteRewindJournal: (id: string) => deleteRewindJournal(this.rawDb, id),
-      rollForwardRewindJournals: () => rollForwardRewindJournals(this.rawDb),
-      previewRewind: (
-        workspacePath: string | null | undefined,
-        checkpointId: string,
-        precomputedManifest?: Parameters<typeof previewCheckpointRewind>[3],
-      ) => previewCheckpointRewind(this.rawDb, workspacePath, checkpointId, precomputedManifest),
-    });
+    this.tasks = bindDbMethods(db, TASK_META_METHODS);
+    this.sessions = bindDbMethods(db, STANDALONE_SESSION_METHODS);
+    this.memory = bindDbMethods(db, MEMORY_METHODS);
+    this.checkpoints = bindDbMethods(db, CHECKPOINT_METHODS);
 
     const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
+    const baseReceipts = bindDbMethods(db, {
+      listReplayReceipts: ReceiptStore.listReplayReceipts,
+      getById: ReceiptStore.getReceiptById,
+      detectStaleReads: ReceiptStore.detectStaleReads,
+      listActivity: ReceiptStore.listActivity,
+      computeSessionStats: ReceiptStore.computeSessionStats,
+    });
     this.receipts = Object.freeze({
+      ...baseReceipts,
       recordTurnExecutions: (
         input: Omit<Parameters<typeof ReceiptStore.recordTurnExecutions>[1], "fallbackBlobDir">,
-      ) => ReceiptStore.recordTurnExecutions(this.rawDb, { ...input, fallbackBlobDir }),
-      listReplayReceipts: (threadId: string) =>
-        ReceiptStore.listReplayReceipts(this.rawDb, threadId),
-      getById: (receiptId: string) => ReceiptStore.getReceiptById(this.rawDb, receiptId),
+      ) => ReceiptStore.recordTurnExecutions(db, { ...input, fallbackBlobDir }),
       inspect: (
         input: Parameters<typeof ReceiptStore.inspectReceipt>[1],
         workspacePath: string | null,
-      ) => ReceiptStore.inspectReceipt(this.rawDb, input, workspacePath, fallbackBlobDir),
-      detectStaleReads: (threadId: string, workspacePath: string | null) =>
-        ReceiptStore.detectStaleReads(this.rawDb, threadId, workspacePath),
-      listActivity: (threadId: string, limit?: number) =>
-        ReceiptStore.listActivity(this.rawDb, threadId, limit),
-      computeSessionStats: (threadId: string, nowMs?: number) =>
-        ReceiptStore.computeSessionStats(this.rawDb, threadId, nowMs),
+      ) => ReceiptStore.inspectReceipt(db, input, workspacePath, fallbackBlobDir),
     });
+  }
+
+  /**
+   * Single canonical transactional reset for any Worker interruption, human takeover,
+   * checkpoint rewind, startup crash recovery, or watchdog stall.
+   * Ensures epoch fencing, pending ask-relay cancellation, active run settlement, and
+   * retry counter cleanup never diverge across orchestration call sites.
+   */
+  resetWorkerExecutionInTx(
+    workerId: string,
+    options: ResetWorkerExecutionOptions = {},
+  ): EpochFenceToken {
+    const fence = this.mailbox.bumpAndMintFence(workerId);
+    this.mailbox.cancelPendingWorkerAskRelays(workerId);
+    if (options.failRunningReason) {
+      this.failAllRunningRuns(workerId, options.failRunningReason);
+    }
+    if (options.resetAutoRetry) {
+      this.mailbox.setAutoRetryCount(workerId, 0);
+    }
+    if (options.nextWorkerState) {
+      this.updateWorkerState(workerId, options.nextWorkerState);
+    }
+    return fence;
   }
 
   /**

@@ -14,7 +14,7 @@
 ## 7-Plane 常见改动直达路径
 
 - **加字段 / HTTP / SSE 契约**：先改 `src/contracts/`（Zod Schema + 类型 + `httpEndpoints` / `deskSseEvents`），再同步 `src/state/db.ts`（`STRICT` 表约束）与 `scripts/audit-invariants.mjs` 的 `ENCODED_COLUMNS` / `RAW_TEXT_COLUMNS`。
-- **加工具与角色权限**：依次改 `src/contracts/domain.ts`（能力包/白名单）→ `src/governance/capabilities.ts` 与 `tool-gate.ts`（权限门禁）→ `src/runtime/tools.ts`（工具实现与注册表）→ `src/orchestration/role-specs.ts`（角色装配）。`session-turn-engine.ts` / `session-mailbox.ts` / `session-handoff.ts` **严禁出现角色字面量**（`[ROLE_COLORBLIND_ENGINE]`）。
+- **加工具与角色权限**：在单一事实源 `src/contracts/tool-catalog.ts`（`TOOL_CATALOG` 自动派生枚举、能力包、`ToolGate` 策略与遥测分组）登记元数据 → `src/runtime/tools.ts`（`TOOL_REGISTRY` 1:1 绑定实现）→ `src/orchestration/role-tool-bindings.ts`（按需挂接编排动作）。`session-turn-engine.ts` / `agent-turn-driver.ts` 已锁死内核导入白名单（`[FROZEN_KERNEL_IMPORTS]`）且禁写具体工具名（`[TOOL_CATALOG_SSOT]`）；引擎模块严禁角色字面量（`[ROLE_COLORBLIND_ENGINE]`）。
 - **状态落 SQLite 与事务后副作用红线**：
   - 所有 SQL 写入严格收敛在 `src/state/`，单表唯一写者（`[SQL_WRITE_FANIN]`）；`orchestration` 仅经 `DeskStore` 门面访问（`[STATE_ENCAPSULATION]`）。
   - 用户/模型自由文本写入必经 `encodeText(...)`，HTTP 变更路由入参必经 `canRoundTripJson(...)`。

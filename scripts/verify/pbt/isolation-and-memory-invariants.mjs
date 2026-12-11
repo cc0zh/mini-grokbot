@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_IDS } from "../../../dist/contracts/index.js";
+import {
+  ALL_TOOL_IDS,
+  CAPABILITY_PACK_IDS,
+  SECRETARY_TOOL_IDS,
+  TOOL_CATALOG,
+} from "../../../dist/contracts/index.js";
 import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { createToolGate, RoleToolPolicy } from "../../../dist/governance/tool-gate.js";
 import {
@@ -146,6 +151,54 @@ function verifyBoundStandaloneAndRoleIsolation() {
     "data-plane Position-0 tools must be sorted",
   );
   assert.equal(toolRisk("dispatch_worker"), "control");
+
+  runProperty(
+    "tool-catalog-single-source-of-truth-drives-gate-packs-and-risk",
+    32,
+    (rng, idx) => ({
+      toolId: ALL_TOOL_IDS[idx % ALL_TOOL_IDS.length],
+      mountedPackIdx: Math.floor(rng() * CAPABILITY_PACK_IDS.length),
+      topicId: `topic-cat-${idx}`,
+    }),
+    (s) => {
+      const entry = TOOL_CATALOG[s.toolId];
+      assert.equal(toolRisk(s.toolId), entry.risk);
+      const mountedPack = CAPABILITY_PACK_IDS[s.mountedPackIdx];
+      const partialReg = createTopicCapabilityRegistry(() => [mountedPack]);
+
+      const secDecision = RoleToolPolicy.evaluate({
+        sessionKind: "secretary",
+        toolName: s.toolId,
+        args: { action: "list" },
+        trustLevel: "human",
+      });
+      assert.equal(secDecision.allowed, entry.controlPlaneGroup !== undefined);
+
+      const wrkDecision = RoleToolPolicy.evaluate({
+        sessionKind: "worker",
+        toolName: s.toolId,
+        args: { topicId: s.topicId },
+        actorTopicId: s.topicId,
+        capabilityRegistry: partialReg,
+        trustLevel: "human",
+      });
+      const expectedWorkerAllowed =
+        entry.controlPlaneGroup !== "control" &&
+        (entry.capabilityPack === undefined || entry.capabilityPack === mountedPack);
+      assert.equal(wrkDecision.allowed, expectedWorkerAllowed);
+
+      if (entry.delegatedPolicy === "forbid" && entry.controlPlaneGroup !== undefined) {
+        const delegated = RoleToolPolicy.evaluate({
+          sessionKind: "secretary",
+          toolName: s.toolId,
+          args: {},
+          trustLevel: "delegated",
+        });
+        assert.equal(delegated.allowed, false);
+        assert.equal(delegated.code, "delegated_trust_forbidden");
+      }
+    },
+  );
 }
 
 function verifyMemoryFtsRecallAndRevertInvariants() {

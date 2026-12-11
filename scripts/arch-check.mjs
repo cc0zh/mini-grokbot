@@ -385,51 +385,167 @@ function extractDbMeta(text) {
   return { schemaVersion, tables };
 }
 
-function extractToolsMeta(sf) {
+const TOOL_LITERAL_FORBIDDEN_FILES = new Set([
+  "src/contracts/domain.ts",
+  "src/governance/capabilities.ts",
+  "src/governance/tool-gate.ts",
+  "src/runtime/context-telemetry.ts",
+  "src/runtime/desk-formatters.ts",
+  "src/runtime/agent-turn-driver.ts",
+  "src/state/receipt-store.ts",
+  "src/orchestration/session-turn-engine.ts",
+]);
+
+// Frozen kernel modules: open for extension via RoleSpec / ToolHandlerMap / PromptEnvelope hooks,
+// closed to direct feature-module imports so new features cannot re-couple into the core engine.
+const FROZEN_KERNEL_ALLOWED_IMPORTS = new Map([
+  [
+    "src/orchestration/session-turn-engine.ts",
+    new Set([
+      "src/contracts/index.ts",
+      "src/governance/execution-policies.ts",
+      "src/governance/turn-kernel.ts",
+      "src/orchestration/desk-actions.ts",
+      "src/orchestration/desk-types.ts",
+      "src/orchestration/effect-interpreter.ts",
+      "src/orchestration/role-specs.ts",
+      "src/orchestration/run-watchdog.ts",
+      "src/orchestration/session-checkpoint.ts",
+      "src/orchestration/session-mailbox.ts",
+      "src/orchestration/turn-trace-recorder.ts",
+    ]),
+  ],
+  [
+    "src/runtime/agent-turn-driver.ts",
+    new Set([
+      "src/contracts/index.ts",
+      "src/governance/capabilities.ts",
+      "src/governance/tool-gate.ts",
+      "src/runtime/desk-context.ts",
+      "src/runtime/model-config.ts",
+      "src/runtime/session-loop.ts",
+      "src/runtime/tools.ts",
+      "src/runtime/trace-tap.ts",
+      "src/runtime/web-capabilities.ts",
+    ]),
+  ],
+]);
+
+function unwrapObjectLiteral(expr) {
+  let cur = expr;
+  while (cur) {
+    if (
+      ts.isSatisfiesExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isParenthesizedExpression(cur)
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isCallExpression(cur) && cur.arguments.length === 1) {
+      cur = cur.arguments[0];
+      continue;
+    }
+    break;
+  }
+  return cur && ts.isObjectLiteralExpression(cur) ? cur : null;
+}
+
+function extractToolCatalogMeta(sf) {
   const tools = [];
+  const toolIds = [];
+  const secretaryControl = [];
+  const secretaryAll = [];
+  const workerAll = [];
+
   const visit = (node) => {
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
-      node.name.text === "TOOL_REGISTRY" &&
-      node.initializer &&
-      ts.isCallExpression(node.initializer)
+      node.name.text === "TOOL_CATALOG" &&
+      node.initializer
     ) {
-      const arg = node.initializer.arguments[0];
-      if (arg && ts.isObjectLiteralExpression(arg)) {
-        for (const prop of arg.properties) {
+      const obj = unwrapObjectLiteral(node.initializer);
+      if (obj) {
+        for (const prop of obj.properties) {
           if (!ts.isPropertyAssignment(prop)) continue;
           const toolKey = ts.isIdentifier(prop.name)
             ? prop.name.text
             : ts.isStringLiteral(prop.name)
               ? prop.name.text
               : null;
-          let entry = prop.initializer;
-          if (ts.isCallExpression(entry) && entry.arguments[0]) entry = entry.arguments[0];
-          while (ts.isSatisfiesExpression(entry) || ts.isAsExpression(entry)) {
-            entry = entry.expression;
-          }
+          if (!toolKey) continue;
+          toolIds.push(toolKey);
+          const entry = unwrapObjectLiteral(prop.initializer);
           let risk = "unknown";
-          if (ts.isObjectLiteralExpression(entry)) {
+          let controlPlaneGroup = null;
+          let hasCapabilityPack = false;
+          let workerBuiltIn = false;
+          if (entry) {
             for (const f of entry.properties) {
-              if (
-                ts.isPropertyAssignment(f) &&
-                ts.isIdentifier(f.name) &&
-                f.name.text === "risk" &&
-                ts.isStringLiteral(f.initializer)
-              ) {
+              if (!ts.isPropertyAssignment(f) || !ts.isIdentifier(f.name)) continue;
+              const fname = f.name.text;
+              if (fname === "risk" && ts.isStringLiteral(f.initializer)) {
                 risk = f.initializer.text;
+              } else if (fname === "controlPlaneGroup" && ts.isStringLiteral(f.initializer)) {
+                controlPlaneGroup = f.initializer.text;
+              } else if (fname === "capabilityPack" && ts.isStringLiteral(f.initializer)) {
+                hasCapabilityPack = true;
+              } else if (
+                fname === "workerBuiltIn" &&
+                f.initializer.kind === ts.SyntaxKind.TrueKeyword
+              ) {
+                workerBuiltIn = true;
               }
             }
           }
-          if (toolKey) tools.push(`${toolKey} (${risk})`);
+          tools.push(`${toolKey} (${risk})`);
+          if (controlPlaneGroup === "control") secretaryControl.push(toolKey);
+          if (controlPlaneGroup !== null) secretaryAll.push(toolKey);
+          if (hasCapabilityPack || workerBuiltIn) workerAll.push(toolKey);
         }
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return tools.sort();
+  return {
+    tools: tools.sort(),
+    toolIds,
+    derivedEnums: {
+      secretaryControlToolIdSchema: secretaryControl,
+      secretaryToolIdSchema: secretaryAll,
+      workerToolIdSchema: workerAll,
+    },
+  };
+}
+
+function extractRegistryToolKeys(sf) {
+  const keys = [];
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === "TOOL_REGISTRY" &&
+      node.initializer
+    ) {
+      const obj = unwrapObjectLiteral(node.initializer);
+      if (obj) {
+        for (const prop of obj.properties) {
+          if (!ts.isPropertyAssignment(prop)) continue;
+          const toolKey = ts.isIdentifier(prop.name)
+            ? prop.name.text
+            : ts.isStringLiteral(prop.name)
+              ? prop.name.text
+              : null;
+          if (toolKey) keys.push(toolKey);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return keys;
 }
 
 function extractTokensCss() {
@@ -463,6 +579,8 @@ function analyze() {
   const contractsMeta = { enums: {}, endpoints: [], sseEvents: [] };
   let dbMeta = { schemaVersion: null, tables: [] };
   let toolsMeta = [];
+  let catalogToolIds = [];
+  let registryToolIds = [];
 
   for (const abs of files) {
     const rel = toPosix(abs);
@@ -487,8 +605,14 @@ function analyze() {
       contractsMeta.endpoints.push(...part.endpoints);
       contractsMeta.sseEvents.push(...part.sseEvents);
     }
+    if (rel === "src/contracts/tool-catalog.ts") {
+      const cat = extractToolCatalogMeta(sf);
+      toolsMeta = cat.tools;
+      catalogToolIds = cat.toolIds;
+      Object.assign(contractsMeta.enums, cat.derivedEnums);
+    }
     if (rel === "src/state/db.ts") dbMeta = extractDbMeta(text);
-    if (rel === "src/runtime/tools.ts") toolsMeta = extractToolsMeta(sf);
+    if (rel === "src/runtime/tools.ts") registryToolIds = extractRegistryToolKeys(sf);
 
     if (
       rel === "src/orchestration/session-turn-engine.ts" ||
@@ -577,8 +701,14 @@ function analyze() {
       }
     }
 
+    const frozenAllowed = FROZEN_KERNEL_ALLOWED_IMPORTS.get(rel);
     const valTargets = [];
     for (const { target, isTypeOnly } of imports) {
+      if (frozenAllowed && !frozenAllowed.has(target)) {
+        violations.push(
+          `[FROZEN_KERNEL_IMPORTS] ${rel} imports feature module ${target}. Fix: wire feature logic through RoleSpec lifecycle hooks or ToolHandlerMap instead of modifying the frozen turn engine/driver.`,
+        );
+      }
       incomingImports.set(target, (incomingImports.get(target) ?? 0) + 1);
       const toPlane = classifyPlane(target);
       if (isTypeOnly) {
@@ -631,6 +761,38 @@ function analyze() {
       violations.push(
         `[SQL_WRITE_FANIN] table "${table}" written by ${writers.size} files (${[...writers].sort().join(", ")}; max 1). Fix: consolidate all writes to "${table}" into a single owner file under src/state/.`,
       );
+    }
+  }
+
+  if (catalogToolIds.length > 0 || registryToolIds.length > 0) {
+    const catSet = new Set(catalogToolIds);
+    const regSet = new Set(registryToolIds);
+    for (const id of catalogToolIds) {
+      if (!regSet.has(id)) {
+        violations.push(
+          `[TOOL_CATALOG_BIJECTION] tool "${id}" is declared in src/contracts/tool-catalog.ts (TOOL_CATALOG) but missing in src/runtime/tools.ts (TOOL_REGISTRY)`,
+        );
+      }
+    }
+    for (const id of registryToolIds) {
+      if (!catSet.has(id)) {
+        violations.push(
+          `[TOOL_CATALOG_BIJECTION] tool "${id}" is bound in src/runtime/tools.ts (TOOL_REGISTRY) but missing in src/contracts/tool-catalog.ts (TOOL_CATALOG)`,
+        );
+      }
+    }
+    for (const { rel, sf } of parsedSources) {
+      if (!TOOL_LITERAL_FORBIDDEN_FILES.has(rel)) continue;
+      const checkToolLiterals = (node) => {
+        if (ts.isStringLiteral(node) && catSet.has(node.text)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `[TOOL_CATALOG_SSOT] ${rel}:${line} hardcodes concrete tool literal "${node.text}". Fix: derive tool metadata/policies from TOOL_CATALOG in src/contracts/tool-catalog.ts instead of scattering tool names across kernel/policy modules.`,
+          );
+        }
+        ts.forEachChild(node, checkToolLiterals);
+      };
+      checkToolLiterals(sf);
     }
   }
 

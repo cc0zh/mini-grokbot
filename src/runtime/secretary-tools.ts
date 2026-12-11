@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   scheduleKindSchema,
   type TaskLifecycleMode,
+  type ToolHandlerMap,
   taskLifecycleModeSchema,
 } from "../contracts/index.js";
 import { extractBrief } from "./desk-context.js";
@@ -14,6 +15,7 @@ export interface SecretaryToolContext
       ReceiptToolRuntimeContext,
       "inspectReceipt" | "sessionStats" | "sessionActivity" | "sessionRead" | "replyWorkerAsk"
     > {
+  toolHandlers?: ToolHandlerMap;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   createTopic(input: {
     title: string;
@@ -123,8 +125,9 @@ function prepareDispatchWorkerArgs(args: unknown) {
 export async function runCreateTopicTool(context: Partial<SecretaryToolContext>, args: unknown) {
   await context.beforeToolExecution?.("create_topic");
   const parsed = createTopicArgs.parse(args);
-  const result = context.createTopic
-    ? context.createTopic({
+  const fn = context.toolHandlers?.create_topic ?? context.createTopic;
+  const result = fn
+    ? await fn({
         title: parsed.title,
         ...(parsed.stages ? { stages: parsed.stages } : {}),
         ...(parsed.workspacePath ? { workspacePath: parsed.workspacePath } : {}),
@@ -148,8 +151,9 @@ export async function runDispatchWorkerTool(context: Partial<SecretaryToolContex
   const effectiveBrief = parsed.brief
     ? [...parsed.brief].slice(0, 30).join("")
     : extractBrief(effectivePrompt, 30);
-  const result = context.dispatchWorker
-    ? context.dispatchWorker({
+  const fn = context.toolHandlers?.dispatch_worker ?? context.dispatchWorker;
+  const result = fn
+    ? await fn({
         topicId: parsed.topicId,
         brief: effectiveBrief,
         prompt: effectivePrompt,
@@ -172,8 +176,9 @@ export async function runDispatchWorkerTool(context: Partial<SecretaryToolContex
 export async function runSteerWorkerTool(context: Partial<SecretaryToolContext>, args: unknown) {
   await context.beforeToolExecution?.("steer_worker");
   const parsed = steerWorkerArgs.parse(args);
-  const result = context.steerWorker
-    ? context.steerWorker({
+  const fn = context.toolHandlers?.steer_worker ?? context.steerWorker;
+  const result = fn
+    ? await fn({
         workerSessionId: parsed.workerSessionId,
         instruction: parsed.instruction,
       })
@@ -189,9 +194,8 @@ export async function runSteerWorkerTool(context: Partial<SecretaryToolContext>,
 export async function runStopWorkerTool(context: Partial<SecretaryToolContext>, args: unknown) {
   await context.beforeToolExecution?.("stop_worker");
   const parsed = stopWorkerArgs.parse(args);
-  const result = context.stopWorker
-    ? context.stopWorker(parsed)
-    : { accepted: false, code: "unavailable" };
+  const fn = context.toolHandlers?.stop_worker ?? context.stopWorker;
+  const result = fn ? await fn(parsed) : { accepted: false, code: "unavailable" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -205,7 +209,8 @@ export async function runGetWorkerReceiptTool(
 ) {
   await context.beforeToolExecution?.("get_worker_receipt");
   const parsed = getWorkerReceiptArgs.parse(args);
-  const result = context.getWorkerReceipt ? context.getWorkerReceipt(parsed) : null;
+  const fn = context.toolHandlers?.get_worker_receipt ?? context.getWorkerReceipt;
+  const result = fn ? await fn(parsed) : null;
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -225,9 +230,8 @@ export async function runManageScheduleTool(context: Partial<SecretaryToolContex
     ...(parsed.runAt ? { runAt: parsed.runAt } : {}),
     ...(parsed.taskPrompt ? { taskPrompt: parsed.taskPrompt } : {}),
   };
-  const result = context.manageSchedule
-    ? context.manageSchedule(payload)
-    : { ok: false, code: "unavailable" };
+  const fn = context.toolHandlers?.manage_schedule ?? context.manageSchedule;
+  const result = fn ? await fn(payload) : { ok: false, code: "unavailable" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -238,7 +242,10 @@ export async function runManageScheduleTool(context: Partial<SecretaryToolContex
 export async function runListTopicsTool(context: Partial<SecretaryToolContext>, args: unknown) {
   await context.beforeToolExecution?.("list_topics");
   listTopicsArgs.parse(args);
-  const result = context.listTopics ? context.listTopics() : [];
+  const fn =
+    context.toolHandlers?.list_topics ??
+    (context.listTopics ? () => context.listTopics?.() : undefined);
+  const result = fn ? await fn({}) : [];
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,

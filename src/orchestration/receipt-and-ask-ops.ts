@@ -6,7 +6,6 @@ import type {
   SessionKind,
   SessionReadMessageItem,
   SessionReadResult,
-  ToolExecutionCapture,
   Topic,
   WorkerAskInput,
   WorkerSession,
@@ -391,14 +390,6 @@ export function handleReplyWorkerAskOp(
     });
   }
   return res;
-}
-
-export function flushTurnToolReceipts(
-  prepared: PreparedRoleTurn | null,
-  toolExecutions: readonly ToolExecutionCapture[] | undefined,
-): void {
-  if (!prepared?.recordToolReceiptsInTx || !toolExecutions || toolExecutions.length === 0) return;
-  prepared.recordToolReceiptsInTx(toolExecutions);
 }
 
 export function resolveTurnParentNotice(params: {
