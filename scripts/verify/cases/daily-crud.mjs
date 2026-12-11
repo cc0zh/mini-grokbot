@@ -197,7 +197,7 @@ export default async function verifyDailyCrud() {
       seedDb
         .prepare(
           `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, auto_retry_count, run_epoch, created_at, updated_at)
-           VALUES (?, '持久测试-Worker', 'worker', ?, NULL, 'idle', ?, ?, ?, ?)`,
+           VALUES (?, '持久测试-Worker', 'coworker', ?, NULL, 'idle', ?, ?, ?, ?)`,
         )
         .run(workerId, topicId, 1, 3, now, now);
       seedDb

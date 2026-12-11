@@ -283,30 +283,11 @@ export function rollSessionIfNeeded(
       };
     }
 
-    if (DispatchPolicy.resolveCapabilities(evaluated.kind).compactionStrategy === "in_place") {
-      store.sessions.setHandoffBoundary(threadId, evaluated.summary, evaluated.keepFromMessageId);
-      return {
-        rolled: true,
-        previousSessionId: threadId,
-        activeSessionId: threadId,
-        handoffSummary: evaluated.summary,
-        estimatedTokens: evaluated.estimatedTokens,
-      };
-    }
-
-    const oldSession = store.sessions.getStandalone(threadId);
-    if (!oldSession) return null;
-    store.sessions.archiveStandalone(threadId);
-    const nextSession = store.sessions.createStandalone({
-      name: oldSession.name,
-      topicId: oldSession.topicId,
-      parentThreadId: oldSession.id,
-      handoffSummary: evaluated.summary,
-    });
+    store.sessions.setHandoffBoundary(threadId, evaluated.summary, evaluated.keepFromMessageId);
     return {
       rolled: true,
-      previousSessionId: oldSession.id,
-      activeSessionId: nextSession.id,
+      previousSessionId: threadId,
+      activeSessionId: threadId,
       handoffSummary: evaluated.summary,
       estimatedTokens: evaluated.estimatedTokens,
     };
@@ -332,20 +313,8 @@ export function applySessionCompactionRoll(
     });
     if (!decision?.shouldRoll) return null;
     const caps = DispatchPolicy.resolveCapabilities(decision.kind);
-    if (caps.compactionStrategy === "in_place") {
-      ctx.store.sessions.setHandoffBoundary(threadId, decision.summary, decision.keepFromMessageId);
-      return { activeSessionId: threadId, isDataPlane: caps.recordStructuredReceipt };
-    }
-    const oldSession = ctx.store.sessions.getStandalone(threadId);
-    if (!oldSession) return null;
-    ctx.store.sessions.archiveStandalone(threadId);
-    const nextSession = ctx.store.sessions.createStandalone({
-      name: oldSession.name,
-      topicId: oldSession.topicId,
-      parentThreadId: oldSession.id,
-      handoffSummary: decision.summary,
-    });
-    return { activeSessionId: nextSession.id, isDataPlane: caps.recordStructuredReceipt };
+    ctx.store.sessions.setHandoffBoundary(threadId, decision.summary, decision.keepFromMessageId);
+    return { activeSessionId: threadId, isDataPlane: caps.recordStructuredReceipt };
   });
   if (rolled) {
     ctx.emitUpdate("session_handoff", {

@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  type AgentType,
+  agentTypeSchema,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   scheduleKindSchema,
@@ -23,12 +25,7 @@ export interface SecretaryToolContext
     > {
   toolHandlers?: ToolHandlerMap;
   beforeToolExecution?: (toolName: string) => Promise<void>;
-  createTopic(input: {
-    title: string;
-    stages?: string[];
-    workspacePath?: string;
-    autoDispatch?: boolean;
-  }): unknown;
+  createTopic(input: { title: string; workspacePath?: string; autoDispatch?: boolean }): unknown;
   dispatchWorker(input: {
     topicId: string;
     brief: string;
@@ -36,11 +33,12 @@ export interface SecretaryToolContext
     task: string;
     requiresApproval?: boolean;
     workerSessionId?: string;
+    agentType?: AgentType;
     lifecycleMode?: TaskLifecycleMode;
-    stage?: string;
   }): unknown;
   steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
   stopWorker(input: { workerSessionId: string }): unknown;
+  dismissCoworker?(input: { workerSessionId: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
   manageSchedule(input: {
     action: "create" | "pause" | "resume" | "delete" | "list";
@@ -50,6 +48,8 @@ export interface SecretaryToolContext
     cronExpr?: string;
     runAt?: string;
     taskPrompt?: string;
+    workflowPresetId?: WorkflowPresetId;
+    workflowArgs?: Record<string, unknown>;
   }): unknown;
   listTopics(): unknown;
   dispatchWorkflow?(input: {
@@ -63,11 +63,12 @@ export interface SecretaryToolContext
     maxBounces?: number;
     args?: Record<string, unknown>;
   }): unknown;
+  cancelWorkflow?(input: { workflowRunId: string }): unknown;
+  resumeWorkflow?(input: { workflowRunId: string }): unknown;
 }
 
 const createTopicArgs = z.strictObject({
   title: z.string().trim().min(1).max(80),
-  stages: z.array(z.string().trim().min(1).max(30)).max(16).optional(),
   workspacePath: z.string().trim().min(1).max(400).optional(),
   autoDispatch: z.boolean().optional(),
 });
@@ -79,8 +80,8 @@ const dispatchWorkerArgs = z.strictObject({
   task: z.string().trim().min(1).optional(),
   requiresApproval: z.boolean().optional(),
   workerSessionId: z.string().min(1).optional(),
+  agentType: agentTypeSchema.optional(),
   lifecycleMode: taskLifecycleModeSchema.optional(),
-  stage: z.string().trim().min(1).max(60).optional(),
 });
 
 const steerWorkerArgs = z.strictObject({
@@ -89,6 +90,7 @@ const steerWorkerArgs = z.strictObject({
 });
 
 const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
+const dismissCoworkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
 const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
 
 const manageScheduleArgs = z.strictObject({
@@ -99,6 +101,8 @@ const manageScheduleArgs = z.strictObject({
   cronExpr: z.string().min(1).optional(),
   runAt: z.string().min(1).optional(),
   taskPrompt: z.string().min(1).optional(),
+  workflowPresetId: workflowPresetIdSchema.optional(),
+  workflowArgs: z.record(z.string(), z.unknown()).optional(),
 });
 
 const listTopicsArgs = z.strictObject({});
@@ -115,12 +119,19 @@ const dispatchWorkflowArgs = z.strictObject({
   args: z.record(z.string(), z.unknown()).optional(),
 });
 
+const workflowRunIdArgs = z.strictObject({
+  workflowRunId: z.string().trim().min(1).max(128),
+});
+
 export const SECRETARY_TOOL_SCHEMAS = {
   createTopic: z.toJSONSchema(createTopicArgs, { io: "input" }),
   dispatchWorker: z.toJSONSchema(dispatchWorkerArgs, { io: "input" }),
   dispatchWorkflow: z.toJSONSchema(dispatchWorkflowArgs, { io: "input" }),
+  cancelWorkflow: z.toJSONSchema(workflowRunIdArgs, { io: "input" }),
+  resumeWorkflow: z.toJSONSchema(workflowRunIdArgs, { io: "input" }),
   steerWorker: z.toJSONSchema(steerWorkerArgs, { io: "input" }),
   stopWorker: z.toJSONSchema(stopWorkerArgs, { io: "input" }),
+  dismissCoworker: z.toJSONSchema(dismissCoworkerArgs, { io: "input" }),
   getWorkerReceipt: z.toJSONSchema(getWorkerReceiptArgs, { io: "input" }),
   manageSchedule: z.toJSONSchema(manageScheduleArgs, { io: "input" }),
   listTopics: z.toJSONSchema(listTopicsArgs, { io: "input" }),
@@ -130,8 +141,11 @@ export const SECRETARY_TOOL_PARSERS = {
   createTopic: (args: unknown) => createTopicArgs.parse(args),
   dispatchWorker: (args: unknown) => prepareDispatchWorkerArgs(args),
   dispatchWorkflow: (args: unknown) => prepareDispatchWorkflowArgs(args),
+  cancelWorkflow: (args: unknown) => workflowRunIdArgs.parse(args),
+  resumeWorkflow: (args: unknown) => workflowRunIdArgs.parse(args),
   steerWorker: (args: unknown) => steerWorkerArgs.parse(args),
   stopWorker: (args: unknown) => stopWorkerArgs.parse(args),
+  dismissCoworker: (args: unknown) => dismissCoworkerArgs.parse(args),
   getWorkerReceipt: (args: unknown) => getWorkerReceiptArgs.parse(args),
   manageSchedule: (args: unknown) => manageScheduleArgs.parse(args),
 };
@@ -168,7 +182,6 @@ export async function runCreateTopicTool(context: Partial<SecretaryToolContext>,
   const result = fn
     ? await fn({
         title: parsed.title,
-        ...(parsed.stages ? { stages: parsed.stages } : {}),
         ...(parsed.workspacePath ? { workspacePath: parsed.workspacePath } : {}),
         autoDispatch: parsed.autoDispatch ?? true,
       })
@@ -201,8 +214,8 @@ export async function runDispatchWorkerTool(context: Partial<SecretaryToolContex
           ? { requiresApproval: parsed.requiresApproval }
           : {}),
         ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
+        ...(parsed.agentType ? { agentType: parsed.agentType } : {}),
         ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
-        ...(parsed.stage ? { stage: parsed.stage } : {}),
       })
     : { accepted: false, code: "unavailable" };
   return {
@@ -242,6 +255,22 @@ export async function runStopWorkerTool(context: Partial<SecretaryToolContext>, 
   };
 }
 
+export async function runDismissCoworkerTool(
+  context: Partial<SecretaryToolContext>,
+  args: unknown,
+) {
+  await context.beforeToolExecution?.("dismiss_coworker");
+  const parsed = dismissCoworkerArgs.parse(args);
+  const fn = context.toolHandlers?.dismiss_coworker ?? context.dismissCoworker;
+  const result = fn ? await fn(parsed) : { ok: false, accepted: false, code: "unavailable" };
+  const rec = result as { ok?: boolean; accepted?: boolean } | null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: rec?.ok === false || rec?.accepted === false,
+  };
+}
+
 export async function runGetWorkerReceiptTool(
   context: Partial<SecretaryToolContext>,
   args: unknown,
@@ -268,6 +297,8 @@ export async function runManageScheduleTool(context: Partial<SecretaryToolContex
     ...(parsed.cronExpr ? { cronExpr: parsed.cronExpr } : {}),
     ...(parsed.runAt ? { runAt: parsed.runAt } : {}),
     ...(parsed.taskPrompt ? { taskPrompt: parsed.taskPrompt } : {}),
+    ...(parsed.workflowPresetId ? { workflowPresetId: parsed.workflowPresetId } : {}),
+    ...(parsed.workflowArgs ? { workflowArgs: parsed.workflowArgs } : {}),
   };
   const fn = context.toolHandlers?.manage_schedule ?? context.manageSchedule;
   const result = fn ? await fn(payload) : { ok: false, code: "unavailable" };
@@ -311,6 +342,32 @@ export async function runDispatchWorkflowTool(
   };
   const fn = context.toolHandlers?.dispatch_workflow ?? context.dispatchWorkflow;
   const result = fn ? await fn(payload) : { ok: false, accepted: false, code: "unavailable" };
+  const rec = result as { ok?: boolean; accepted?: boolean } | null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: rec?.ok === false || rec?.accepted === false,
+  };
+}
+
+export async function runCancelWorkflowTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("cancel_workflow");
+  const parsed = workflowRunIdArgs.parse(args);
+  const fn = context.toolHandlers?.cancel_workflow ?? context.cancelWorkflow;
+  const result = fn ? await fn(parsed) : { ok: false, accepted: false, code: "unavailable" };
+  const rec = result as { ok?: boolean; accepted?: boolean } | null;
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: rec?.ok === false || rec?.accepted === false,
+  };
+}
+
+export async function runResumeWorkflowTool(context: Partial<SecretaryToolContext>, args: unknown) {
+  await context.beforeToolExecution?.("resume_workflow");
+  const parsed = workflowRunIdArgs.parse(args);
+  const fn = context.toolHandlers?.resume_workflow ?? context.resumeWorkflow;
+  const result = fn ? await fn(parsed) : { ok: false, accepted: false, code: "unavailable" };
   const rec = result as { ok?: boolean; accepted?: boolean } | null;
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],

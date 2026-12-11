@@ -1,4 +1,4 @@
-import type { CapabilityPackId } from "./tool-catalog.js";
+import type { AgentType, CapabilityPackId } from "./tool-catalog.js";
 
 export interface ToolReceiptRecord {
   readonly receiptId: string;
@@ -103,6 +103,7 @@ export interface SessionActivityResult {
 export interface SessionReadMessageItem {
   readonly id: string;
   readonly author: "user" | "assistant";
+  readonly senderKind?: string;
   readonly text: string;
   readonly truncated: boolean;
   readonly totalLength: number;
@@ -143,17 +144,20 @@ export interface ReplyWorkerAskInput {
 export type SubagentMode = "scout" | "subworker";
 
 export interface SpawnSubagentInput {
-  readonly mode: SubagentMode;
+  readonly mode?: SubagentMode;
+  readonly agentType?: Exclude<AgentType, "general">;
   readonly brief: string;
   readonly prompt: string;
   readonly packs?: readonly CapabilityPackId[];
   readonly verifyCommand?: string;
+  readonly writeScope?: readonly string[];
 }
 
 export type SpawnSubagentResult =
   | {
       readonly accepted: true;
       readonly mode: SubagentMode;
+      readonly agentType: Exclude<AgentType, "general">;
       readonly subagentSessionId: string;
       readonly snapshotId: string | null;
       readonly allowedPacks: readonly CapabilityPackId[];
@@ -169,6 +173,9 @@ export type SpawnSubagentResult =
         | "invalid_path"
         | "fanout_limit_reached"
         | "parent_not_found"
-        | "snapshot_fork_failed";
+        | "snapshot_fork_failed"
+        | "workflow_subagent_forbidden"
+        | "agent_type_forbidden"
+        | "readonly_sandbox_violation";
       readonly reason?: string;
     };

@@ -27,7 +27,7 @@ export default async function verifyEventRetention() {
         bus.publish("desk.text_delta", {
           threadId: "worker-retention",
           runId,
-          role: "worker",
+          role: "coworker",
           delta: `chunk-${i}-${d}`,
         });
       }

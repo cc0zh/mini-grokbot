@@ -117,7 +117,6 @@ console.log("normalized");
             brief: "精修简历并清洗跟踪表",
             prompt: "更新 resume/main.md 并运行 normalize.mjs",
             lifecycleMode: "long_running",
-            stage: "简历",
             requiresApproval: false,
           });
         }
@@ -145,11 +144,6 @@ console.log("normalized");
             assert.equal(blockedRes.code, "desk_meta_forbidden");
             sawBlockedDeskExec = true;
             sendToolCall("run_project_script", { command: "normalize.mjs" });
-          } else if (toolResultsCount === 3) {
-            sendToolCall("update_task_progress", {
-              stage: "一面",
-              todos: [{ id: "td-1", text: "完成简历 v1 与脚本统计", status: "done" }],
-            });
           } else {
             chunk({ content: "已完成 v1 简历精修并更新跟踪表。" });
             chunk({}, "stop");
@@ -160,12 +154,6 @@ console.log("normalized");
             sendToolCall("write_project_file", {
               path: "resume/main.md",
               content: "# 精修简历 v2\n新增 QPS 压测 3.2x 量化指标（复盘被打回修改）",
-            });
-          } else if (toolResultsCount === 1) {
-            sendToolCall("update_task_progress", {
-              stage: "简历",
-              bounce: true,
-              todos: [{ id: "td-2", text: "被打回回到简历补齐压测数据", status: "done" }],
             });
           } else {
             chunk({ content: "已按一面复盘意见补齐 v2 量化指标。" });
@@ -221,7 +209,7 @@ console.log("normalized");
       };
     };
 
-    // 1. Seed interview project with local workspacePath & custom stages
+    // 1. Seed interview project with local workspacePath
     service.desk.store.transaction(() => {
       service.desk.store.ensureSecretarySession();
       service.desk.store.createTopic({
@@ -231,7 +219,6 @@ console.log("normalized");
         autoDispatch: true,
         memoryDoc: "聚焦限流、状态机与非代码工作台。",
         workspacePath: interviewDir,
-        stages: ["JD", "简历", "一面", "复盘", "终面", "Offer"],
       });
     });
 
@@ -279,14 +266,8 @@ console.log("normalized");
     assert.equal(opened.status, 200);
     assert.equal(opened.json.opened, true);
 
-    // 3. Create unbound standalone session -> dispatch long_running task -> wait for Checkpoint #1 & callback
-    const createdSession = await api("POST", "/api/v1/desk/sessions", {
-      name: "面试主线会话",
-    });
-    assert.equal(createdSession.status, 201);
-    const standaloneId = createdSession.json.id;
-
-    const send1 = await api("POST", `/api/v1/desk/sessions/${standaloneId}/messages`, {
+    // 3. Dispatch long_running task via Secretary -> wait for Checkpoint #1 & callback
+    const send1 = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
       submissionId: randomUUID(),
       topicId: "proj-interview",
       text: "请先精修简历并清洗 tracker.csv",
@@ -300,7 +281,7 @@ console.log("normalized");
       const deskSnap = await api("GET", "/api/v1/desk");
       const proj = deskSnap.json.topics.find((t) => t.id === "proj-interview");
       const worker = proj?.workers?.[0];
-      const sessSnap = await api("GET", `/api/v1/desk/sessions/${standaloneId}`);
+      const sessSnap = await api("GET", "/api/v1/desk/sessions/secretary");
       if (
         worker &&
         worker.workerState === "done" &&
@@ -312,10 +293,7 @@ console.log("normalized");
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    assert(
-      taskId,
-      "long-running task must finish and callback into originating standalone session",
-    );
+    assert(taskId, "long-running task must finish and callback into Secretary session");
     assert.equal(workerTurn, 1);
     assert.equal(sawBlockedDeskExec, true, "worker run_project_script must reject .desk access");
     assert(
@@ -367,6 +345,7 @@ console.log("normalized");
     const rewindRes = await api("POST", "/api/v1/desk/actions", {
       action: "rewind_checkpoint",
       checkpointId: cp1Id,
+      mode: "files_and_context",
       note: "回退对比 v1",
     });
     assert.equal(rewindRes.status, 200);
@@ -376,32 +355,39 @@ console.log("normalized");
 
     const loopView = await api("GET", "/api/v1/desk/projects/proj-interview?view=stage-loop");
     assert.equal(loopView.status, 200);
-    assert.deepEqual(loopView.json.stages, ["JD", "简历", "一面", "复盘", "终面", "Offer"]);
+    assert(Array.isArray(loopView.json.stages), "StageLoopView exposes dynamic stages array");
     assert.equal(loopView.json.counts.total, 1);
     assert(loopView.json.items[0].bounceCount >= 1, "Stage bounce tracked in Stage Loop View");
     assert(loopView.json.items[0].linkedFiles.includes("resume/main.md"));
 
-    // 7. Token-threshold rolling handoff on standalone session
+    // 7. Token-threshold in-place rolling handoff on topic-scoped coworker session
+    const createdCoworker = await api("POST", "/api/v1/desk/sessions", {
+      topicId: "proj-interview",
+      name: "面试主线同事",
+    });
+    assert.equal(createdCoworker.status, 201);
+    assert.equal(createdCoworker.json.sessionKind, "coworker");
+    const coworkerId = createdCoworker.json.id;
+
     const longPrompt = `触发交接 ${"请总结所有历史要点并准备下一轮模拟面试。".repeat(16)}`;
-    const sendRoll = await api("POST", `/api/v1/desk/sessions/${standaloneId}/messages`, {
+    const sendRoll = await api("POST", `/api/v1/desk/sessions/${coworkerId}/messages`, {
       submissionId: randomUUID(),
       text: longPrompt,
     });
     assert.equal(sendRoll.status, 200);
 
     const deadline3 = Date.now() + 10_000;
-    let rolledChildId = "";
+    let rolledSummary = "";
     while (Date.now() < deadline3) {
-      const snap = await api("GET", "/api/v1/desk");
-      const child = snap.json.standaloneSessions.find((s) => s.parentThreadId === standaloneId);
-      if (child) {
-        rolledChildId = child.id;
-        assert(child.handoffSummary && child.handoffSummary.length > 0);
+      const snap = await api("GET", `/api/v1/desk/sessions/${coworkerId}`);
+      if (snap.json.latestRun?.status !== "running" && snap.json.session?.handoffSummary) {
+        rolledSummary = snap.json.session.handoffSummary;
+        assert(rolledSummary.length > 0);
         break;
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    assert(rolledChildId, "rolling session handoff must create child standalone session");
+    assert(rolledSummary, "in-place rolling session handoff must populate coworker handoffSummary");
 
     // 8. Watchdog catches stale running task without live active worker
     const db = new DatabaseSync(dbPath);

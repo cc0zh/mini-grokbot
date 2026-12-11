@@ -1,13 +1,17 @@
 import { createHash } from "node:crypto";
 import {
+  type AgentType,
   type CapabilityPackId,
   getToolCatalogEntry,
   isToolAllowedAtDepth,
   type SessionKind,
   type SnapshotSandboxMode,
+  TESTER_DEFAULT_WRITE_SCOPE,
+  type ToolCatalogEntry,
   type ToolRiskKind,
 } from "../contracts/index.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
+import { SnapshotMergePolicy } from "./snapshot-policy.js";
 
 export type ToolRisk = ToolRiskKind;
 export type TrustLevel = "human" | "delegated";
@@ -22,7 +26,10 @@ export type ToolGateDenialCode =
   | "duplicate_mutation_blocked"
   | "mutation_budget_exceeded"
   | "readonly_sandbox_write_forbidden"
-  | "caller_depth_forbidden";
+  | "caller_depth_forbidden"
+  | "agent_type_tool_forbidden"
+  | "write_scope_forbidden"
+  | "workflow_nested_spawn_forbidden";
 
 export interface GateableToolResult {
   content: unknown[];
@@ -53,38 +60,44 @@ const DENIAL_CODES = new Set<string>([
   "mutation_budget_exceeded",
   "readonly_sandbox_write_forbidden",
   "caller_depth_forbidden",
+  "agent_type_tool_forbidden",
+  "write_scope_forbidden",
+  "workflow_nested_spawn_forbidden",
 ]);
 
-const STANDALONE_SWITCH_GUIDANCE = "switch to secretary for cross-topic actions";
+const DENIAL_FORMATTERS: Readonly<
+  Record<ToolGateDenialCode, (toolName: string, suffix: string) => string>
+> = Object.freeze({
+  secretary_tool_forbidden: (t) =>
+    `Secretary cannot execute "${t}" directly; dispatch a project Coworker with dispatch_worker instead.`,
+  worker_control_tool_forbidden: (t) =>
+    `Coworker/Subagent cannot invoke control-plane tool "${t}"; use ask instead.`,
+  capability_not_mounted: (t, s) =>
+    `Tool "${t}" requires a capability pack that is not mounted on this project${s}.`,
+  cross_topic_denied: (t, s) =>
+    `Tool "${t}" attempted cross-project access outside the bound topic${s}.`,
+  scope_forbidden: (t, s) => `Tool "${t}" cannot write outside the current topic scope${s}.`,
+  delegated_trust_forbidden: (t, s) =>
+    `Tool "${t}" requires direct human initiation and is blocked in delegated runs${s}.`,
+  duplicate_mutation_blocked: (t) =>
+    `Duplicate mutating invocation of "${t}" with identical arguments in the same run was blocked.`,
+  mutation_budget_exceeded: (t, s) =>
+    `Delegated run exceeded maximum mutating tool budget before invoking "${t}"${s}.`,
+  readonly_sandbox_write_forbidden: (t, s) =>
+    `Tool "${t}" performs writes and is blocked in readonly_shared sandbox mode${s}.`,
+  caller_depth_forbidden: (t, s) => `Tool "${t}" is forbidden at caller depth${s}.`,
+  agent_type_tool_forbidden: (t, s) => `Tool "${t}" is forbidden for agent_type${s}.`,
+  write_scope_forbidden: (t, s) => `Tool "${t}" target path falls outside allowed writeScope${s}.`,
+  workflow_nested_spawn_forbidden: (t, s) =>
+    `Tool "${t}" is forbidden inside managed workflow node runs${s}.`,
+});
 
 export function formatToolGateDenialReason(
   code: ToolGateDenialCode,
   toolName: string,
   detail?: string,
 ): string {
-  const suffix = detail ? ` (${detail})` : "";
-  switch (code) {
-    case "secretary_tool_forbidden":
-      return `Secretary cannot execute "${toolName}" directly; dispatch a project Worker with dispatch_worker instead.`;
-    case "worker_control_tool_forbidden":
-      return `Worker cannot invoke control-plane tool "${toolName}"; use ask instead.`;
-    case "capability_not_mounted":
-      return `Tool "${toolName}" requires a capability pack that is not mounted on this project${suffix}.`;
-    case "cross_topic_denied":
-      return `Tool "${toolName}" attempted cross-project access outside the bound topic${suffix}.`;
-    case "scope_forbidden":
-      return `Tool "${toolName}" cannot write outside the current topic scope${suffix}.`;
-    case "delegated_trust_forbidden":
-      return `Tool "${toolName}" requires direct human initiation and is blocked in delegated runs${suffix}.`;
-    case "duplicate_mutation_blocked":
-      return `Duplicate mutating invocation of "${toolName}" with identical arguments in the same run was blocked.`;
-    case "mutation_budget_exceeded":
-      return `Delegated run exceeded maximum mutating tool budget before invoking "${toolName}"${suffix}.`;
-    case "readonly_sandbox_write_forbidden":
-      return `Tool "${toolName}" performs writes and is blocked in readonly_shared sandbox mode${suffix}.`;
-    case "caller_depth_forbidden":
-      return `Tool "${toolName}" is forbidden at caller depth${suffix}.`;
-  }
+  return DENIAL_FORMATTERS[code](toolName, detail ? ` (${detail})` : "");
 }
 
 export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode | null {
@@ -101,6 +114,9 @@ export interface ToolGateContext {
   threadId: string;
   trustLevel?: TrustLevel | undefined;
   sessionKind?: SessionKind | undefined;
+  agentType?: AgentType | undefined;
+  workflowRunId?: string | null | undefined;
+  writeScope?: readonly string[] | null | undefined;
   topicId?: string | undefined;
   actorTopicId?: string | null | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
@@ -115,6 +131,9 @@ export interface RoleToolPolicyInput {
   sessionKind: SessionKind;
   toolName: string;
   args: unknown;
+  agentType?: AgentType | undefined;
+  workflowRunId?: string | null | undefined;
+  writeScope?: readonly string[] | null | undefined;
   trustLevel?: TrustLevel | undefined;
   actorTopicId?: string | null | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
@@ -138,6 +157,54 @@ function extractTopicIdFromArgs(args: unknown): string | undefined {
 
 function asArgsRecord(args: unknown): Record<string, unknown> | null {
   return args && typeof args === "object" ? (args as Record<string, unknown>) : null;
+}
+
+function evaluateAgentTypeAndWorkflowPolicy(
+  meta: ToolCatalogEntry | undefined,
+  args: unknown,
+  agentType: AgentType | undefined,
+  workflowRunId: string | null | undefined,
+  writeScope: readonly string[] | null | undefined,
+): RoleToolPolicyDecision {
+  if (workflowRunId && meta?.forbidInWorkflowNode === true) {
+    return {
+      allowed: false,
+      code: "workflow_nested_spawn_forbidden",
+      detail: `workflowRunId=${workflowRunId}`,
+    };
+  }
+  const effectiveAgentType: AgentType = agentType ?? "general";
+  if (meta?.allowedAgentTypes && !meta.allowedAgentTypes.includes(effectiveAgentType)) {
+    return {
+      allowed: false,
+      code: "agent_type_tool_forbidden",
+      detail: `agentType=${effectiveAgentType}`,
+    };
+  }
+  if (meta?.fileAccess === "write") {
+    const requiresDefaultTesterScope = Boolean(
+      meta.writeScopeGatedForAgentTypes?.includes(effectiveAgentType),
+    );
+    const effectiveScope =
+      writeScope && writeScope.length > 0
+        ? writeScope
+        : requiresDefaultTesterScope
+          ? TESTER_DEFAULT_WRITE_SCOPE
+          : null;
+    if (effectiveScope !== null) {
+      const rec = asArgsRecord(args);
+      const pathField = meta.detailField ?? "path";
+      const rawTarget = rec?.[pathField];
+      if (!SnapshotMergePolicy.matchesWriteScope(rawTarget, effectiveScope)) {
+        return {
+          allowed: false,
+          code: "write_scope_forbidden",
+          detail: `path=${String(rawTarget ?? "")}, scope=[${effectiveScope.join(", ")}]`,
+        };
+      }
+    }
+  }
+  return { allowed: true };
 }
 
 function evaluateDelegatedTrustPolicy(
@@ -172,55 +239,6 @@ function evaluateDelegatedTrustPolicy(
         detail: "global memory mutation requires human trust",
       };
     }
-  }
-  return { allowed: true };
-}
-
-function evaluateStandaloneToolPolicy(
-  toolName: string,
-  args: unknown,
-  actorTopicId: string | null,
-  resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
-): RoleToolPolicyDecision {
-  const meta = getToolCatalogEntry(toolName);
-  if (!meta?.controlPlaneGroup) {
-    return { allowed: false, code: "secretary_tool_forbidden" };
-  }
-  if (!actorTopicId || meta.standaloneBoundPolicy === "allow_global_read") {
-    return { allowed: true };
-  }
-  if (meta.standaloneBoundPolicy === "forbid_when_bound") {
-    return {
-      allowed: false,
-      code: "cross_topic_denied",
-      detail: `bound to topic=${actorTopicId}; ${STANDALONE_SWITCH_GUIDANCE}`,
-    };
-  }
-  const explicitTarget = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
-  if (meta.standaloneBoundPolicy === "topic_scoped_write") {
-    const rec = asArgsRecord(args);
-    if (rec?.scope === "global") {
-      return {
-        allowed: false,
-        code: "scope_forbidden",
-        detail: `global scope forbidden in topic-bound standalone; ${STANDALONE_SWITCH_GUIDANCE}`,
-      };
-    }
-    if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
-      return {
-        allowed: false,
-        code: "scope_forbidden",
-        detail: `target=${explicitTarget}, actor=${actorTopicId}; ${STANDALONE_SWITCH_GUIDANCE}`,
-      };
-    }
-    return { allowed: true };
-  }
-  if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
-    return {
-      allowed: false,
-      code: "cross_topic_denied",
-      detail: `actor=${actorTopicId}, target=${explicitTarget}; ${STANDALONE_SWITCH_GUIDANCE}`,
-    };
   }
   return { allowed: true };
 }
@@ -313,22 +331,25 @@ export const RoleToolPolicy = Object.freeze({
         ? meta?.controlPlaneGroup !== undefined
           ? ({ allowed: true } as const)
           : ({ allowed: false, code: "secretary_tool_forbidden" } as const)
-        : input.sessionKind === "standalone"
-          ? evaluateStandaloneToolPolicy(
-              input.toolName,
-              input.args,
-              actorTopicId,
-              input.resolveTargetTopicId,
-            )
-          : evaluateWorkerToolPolicy(
-              input.toolName,
-              input.args,
-              actorTopicId,
-              input.capabilityRegistry,
-              input.resolveTargetTopicId,
-              input.allowedPacks,
-            );
+        : evaluateWorkerToolPolicy(
+            input.toolName,
+            input.args,
+            actorTopicId,
+            input.capabilityRegistry,
+            input.resolveTargetTopicId,
+            input.allowedPacks,
+          );
     if (!baseDecision.allowed) return baseDecision;
+    if (input.sessionKind !== "secretary") {
+      const roleDecision = evaluateAgentTypeAndWorkflowPolicy(
+        meta,
+        input.args,
+        input.agentType,
+        input.workflowRunId,
+        input.writeScope,
+      );
+      if (!roleDecision.allowed) return roleDecision;
+    }
     const constraintDecision = evaluateSandboxAndDepthPolicy(
       input.toolName,
       input.sandboxMode,
@@ -376,7 +397,7 @@ function stableJson(value: unknown): string {
 export function createToolGate(context: ToolGateContext): ToolGate {
   const trustLevel: TrustLevel = context.trustLevel ?? "human";
   const actorTopicId = context.actorTopicId ?? context.topicId ?? null;
-  const sessionKind: SessionKind = context.sessionKind ?? "worker";
+  const sessionKind: SessionKind = context.sessionKind ?? "coworker";
   const maxDelegatedMutations = Math.max(
     1,
     context.maxDelegatedMutations ?? DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN,
@@ -396,6 +417,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         runId: context.runId,
         threadId: context.threadId,
         sessionKind,
+        agentType: context.agentType ?? "general",
         trustLevel,
         toolName,
         risk,
@@ -432,6 +454,9 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         sessionKind,
         toolName,
         args,
+        agentType: context.agentType,
+        workflowRunId: context.workflowRunId,
+        writeScope: context.writeScope,
         trustLevel,
         actorTopicId,
         capabilityRegistry: context.capabilityRegistry,

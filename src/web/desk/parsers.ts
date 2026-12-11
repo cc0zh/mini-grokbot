@@ -64,7 +64,6 @@ export function patchStoredDeskNavState(patch: StoredDeskNavState): void {
 
 export function threadExistsInDesk(snap: DeskSnapshot, id: string): boolean {
   if (id === "secretary") return true;
-  if (snap.standaloneSessions.some((s) => s.id === id)) return true;
   return snap.topics.some((t) => t.workers.some((w) => w.id === id));
 }
 

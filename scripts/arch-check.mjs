@@ -623,7 +623,11 @@ function analyze() {
       const checkColorblind = (node) => {
         if (
           ts.isStringLiteral(node) &&
-          (node.text === "secretary" || node.text === "standalone" || node.text === "worker")
+          (node.text === "secretary" ||
+            node.text === "standalone" ||
+            node.text === "worker" ||
+            node.text === "coworker" ||
+            node.text === "subagent")
         ) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
           violations.push(

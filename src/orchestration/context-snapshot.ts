@@ -26,7 +26,7 @@ function buildDispatcherData(
   input: {
     threadId: string;
     name: string;
-    sessionKind: "secretary" | "standalone";
+    sessionKind: "secretary";
     topicId: string | null;
     topicTitle: string | null;
     activeTopicIds: ReadonlySet<string>;
@@ -84,7 +84,8 @@ function buildWorkerData(
     kind: "worker",
     threadId: worker.id,
     name: worker.name,
-    sessionKind: "worker",
+    sessionKind: worker.sessionKind,
+    agentType: worker.agentType,
     topic,
     worker,
     history,
@@ -134,24 +135,6 @@ function resolveCurrentSessionContext(params: {
       }),
     };
   }
-  const standalone = store.sessions.getStandalone(threadId);
-  if (standalone) {
-    const topic = standalone.topicId ? (topicMap.get(standalone.topicId) ?? null) : null;
-    const focusTopicId = preferredTopicId || standalone.topicId || null;
-    return {
-      focusTopicId,
-      current: buildDispatcherData(store, env, {
-        threadId: standalone.id,
-        name: standalone.name,
-        sessionKind: "standalone",
-        topicId: standalone.topicId,
-        topicTitle: topic?.title ?? null,
-        activeTopicIds,
-        situation,
-        ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
-      }),
-    };
-  }
   const worker = store.getWorkerSession(threadId);
   if (!worker) return null;
   const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
@@ -175,7 +158,12 @@ export function collectSessionContextData(
 
     const workersByTopic = new Map<string, WorkerSession[]>();
     for (const topic of activeTopics) {
-      workersByTopic.set(topic.id, store.listWorkerSessions(topic.id));
+      workersByTopic.set(
+        topic.id,
+        store
+          .listWorkerSessions(topic.id)
+          .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null),
+      );
     }
 
     const situation: DeskSituationSnapshot = {
@@ -214,8 +202,6 @@ export function collectSessionContextData(
       return { current, peers: [] };
     }
 
-    const standaloneRows = store.sessions.listStandalone();
-
     const peers: RawSessionContextData[] = [];
     const seenIds = new Set<string>();
     const addPeer = (item: RawSessionContextData) => {
@@ -239,33 +225,6 @@ export function collectSessionContextData(
           ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
         }),
       );
-    }
-
-    const standaloneCandidates = [
-      ...(current.sessionKind === "standalone"
-        ? standaloneRows.filter((s) => s.id === current.threadId)
-        : []),
-      ...standaloneRows.filter((s) => s.id !== current.threadId),
-    ].slice(0, 2);
-
-    for (const st of standaloneCandidates) {
-      if (st.id === current.threadId) {
-        addPeer(current);
-      } else {
-        const stTopic = st.topicId ? (topicMap.get(st.topicId) ?? null) : null;
-        addPeer(
-          buildDispatcherData(store, env, {
-            threadId: st.id,
-            name: st.name,
-            sessionKind: "standalone",
-            topicId: st.topicId,
-            topicTitle: stTopic?.title ?? null,
-            activeTopicIds,
-            situation,
-            ...(st.topicId ? { preferredTopicId: st.topicId } : {}),
-          }),
-        );
-      }
     }
 
     const allActiveWorkers: Array<{ worker: WorkerSession; topic: Topic }> = [];
@@ -295,7 +254,7 @@ export function collectSessionContextData(
       }
     }
 
-    if (current.sessionKind === "worker" && !seenIds.has(current.threadId)) {
+    if (current.sessionKind !== "secretary" && !seenIds.has(current.threadId)) {
       addPeer(current);
     }
 

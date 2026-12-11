@@ -11,9 +11,11 @@ import {
   type WorkflowBranchCompareItem,
   type WorkflowNodeRuntimeState,
   type WorkflowPresetId,
+  type WorkflowPresetSource,
   type WorkflowRunRecord,
   type WorkflowRunStatus,
   type WorkflowRunSummary,
+  type WorkflowTriggerSource,
   workflowRunRecordSchema,
   workflowRunSummarySchema,
 } from "../contracts/index.js";
@@ -32,11 +34,15 @@ function workflowRunFromRow(row: Row): WorkflowRunRecord {
     originSessionId: row.origin_session_id ?? null,
     originMessageId: row.origin_message_id ?? null,
     presetId: row.preset_id ?? null,
+    presetSource: row.preset_source ?? "builtin",
+    triggerSource: row.trigger_source ?? "manual",
+    scheduleId: row.schedule_id ?? null,
+    stoppedByUser: Number(row.stopped_by_user ?? 0) === 1,
     title: decodeText(row.title),
-    blueprint: JSON.parse(String(row.blueprint_json ?? "{}")),
-    nodeStates: JSON.parse(String(row.node_states_json ?? "{}")),
-    slotThreads: JSON.parse(String(row.slot_threads_json ?? "{}")),
-    edgeBounces: JSON.parse(String(row.edge_bounces_json ?? "{}")),
+    blueprint: JSON.parse(String(row.blueprint_json)),
+    nodeStates: JSON.parse(String(row.node_states_json)),
+    slotThreads: JSON.parse(String(row.slot_threads_json)),
+    edgeBounces: JSON.parse(String(row.edge_bounces_json)),
     status: row.status,
     mergedCheckpointId: row.merged_checkpoint_id ?? null,
     createdAt: row.created_at,
@@ -49,9 +55,10 @@ function insertWorkflowRunRow(db: DatabaseSync, record: WorkflowRunRecord): Work
     db,
     `INSERT INTO workflow_runs (
        id, topic_id, root_snapshot_id, origin_session_id, origin_message_id,
-       preset_id, title, blueprint_json, node_states_json, slot_threads_json,
+       preset_id, preset_source, trigger_source, schedule_id, stopped_by_user,
+       title, blueprint_json, node_states_json, slot_threads_json,
        edge_bounces_json, status, merged_checkpoint_id, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     record.id,
     record.topicId,
@@ -59,6 +66,10 @@ function insertWorkflowRunRow(db: DatabaseSync, record: WorkflowRunRecord): Work
     record.originSessionId,
     record.originMessageId,
     record.presetId,
+    record.presetSource,
+    record.triggerSource,
+    record.scheduleId,
+    record.stoppedByUser ? 1 : 0,
     encodeText(record.title),
     JSON.stringify(record.blueprint),
     JSON.stringify(record.nodeStates),
@@ -298,6 +309,10 @@ function buildWorkflowRunSummary(
     topicId: run.topicId,
     rootSnapshotId: run.rootSnapshotId,
     presetId: run.presetId,
+    presetSource: run.presetSource,
+    triggerSource: run.triggerSource,
+    scheduleId: run.scheduleId,
+    stoppedByUser: run.stoppedByUser,
     title: run.title,
     status: run.status,
     blueprint: run.blueprint,
@@ -331,6 +346,10 @@ export const WorkflowStore = Object.freeze({
       originSessionId?: string | null;
       originMessageId?: string | null;
       presetId?: WorkflowPresetId | null;
+      presetSource?: WorkflowPresetSource;
+      triggerSource?: WorkflowTriggerSource;
+      scheduleId?: string | null;
+      stoppedByUser?: boolean;
       title: string;
       blueprint: WorkflowBlueprint;
       nodeStates?: Readonly<Record<string, WorkflowNodeRuntimeState>>;
@@ -348,6 +367,10 @@ export const WorkflowStore = Object.freeze({
       originSessionId: input.originSessionId ?? null,
       originMessageId: input.originMessageId ?? null,
       presetId: input.presetId ?? null,
+      presetSource: input.presetSource ?? "builtin",
+      triggerSource: input.triggerSource ?? "manual",
+      scheduleId: input.scheduleId ?? null,
+      stoppedByUser: input.stoppedByUser ?? false,
       title: input.title,
       blueprint: input.blueprint,
       nodeStates: input.nodeStates ?? {},
@@ -397,6 +420,13 @@ export const WorkflowStore = Object.freeze({
   },
 
   findByWorkerThreadId(db: DatabaseSync, threadId: string): WorkflowRunRecord | null {
+    const threadRow = stmt(db, "SELECT workflow_run_id FROM threads WHERE id = ?").get(threadId);
+    if (threadRow?.workflow_run_id) {
+      const direct = WorkflowStore.getById(db, String(threadRow.workflow_run_id));
+      if (direct && (direct.status === "running" || direct.status === "waiting_human")) {
+        return direct;
+      }
+    }
     const needle = JSON.stringify(threadId);
     const rows = stmt(
       db,
@@ -420,6 +450,7 @@ export const WorkflowStore = Object.freeze({
       slotThreads?: Readonly<Record<string, string>>;
       edgeBounces?: Readonly<Record<string, number>>;
       status?: WorkflowRunStatus;
+      stoppedByUser?: boolean;
       mergedCheckpointId?: string | null;
       updatedAt?: string;
     },
@@ -432,6 +463,7 @@ export const WorkflowStore = Object.freeze({
       slotThreads: input.slotThreads ?? existing.slotThreads,
       edgeBounces: input.edgeBounces ?? existing.edgeBounces,
       status: input.status ?? existing.status,
+      stoppedByUser: input.stoppedByUser ?? existing.stoppedByUser,
       mergedCheckpointId:
         input.mergedCheckpointId !== undefined
           ? input.mergedCheckpointId
@@ -445,6 +477,7 @@ export const WorkflowStore = Object.freeze({
            slot_threads_json = ?,
            edge_bounces_json = ?,
            status = ?,
+           stopped_by_user = ?,
            merged_checkpoint_id = ?,
            updated_at = ?
        WHERE id = ? RETURNING *`,
@@ -453,6 +486,7 @@ export const WorkflowStore = Object.freeze({
       JSON.stringify(nextRecord.slotThreads),
       JSON.stringify(nextRecord.edgeBounces),
       nextRecord.status,
+      nextRecord.stoppedByUser ? 1 : 0,
       nextRecord.mergedCheckpointId,
       nextRecord.updatedAt,
       input.runId,

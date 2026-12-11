@@ -201,7 +201,13 @@ function handleWorkflowAction(
   desk: DeskCoordinator,
   act: Extract<
     DeskActionBody,
-    { action: "dispatch_workflow" | "promote_workflow_branch" | "cancel_workflow" }
+    {
+      action:
+        | "dispatch_workflow"
+        | "promote_workflow_branch"
+        | "cancel_workflow"
+        | "resume_workflow";
+    }
   >,
 ): ActionReply {
   if (act.action === "dispatch_workflow") {
@@ -229,6 +235,12 @@ function handleWorkflowAction(
       ? { status: 200, body: res.data }
       : { status: res.status, body: { error: { code: res.code } } };
   }
+  if (act.action === "resume_workflow") {
+    const res = desk.resumeWorkflow({ workflowRunId: act.workflowRunId });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
   const res = desk.cancelWorkflow({ workflowRunId: act.workflowRunId });
   return res.status === 200
     ? { status: 200, body: res.data }
@@ -247,7 +259,13 @@ export function dispatchDeskAction(
       : { status: res.status, body: { error: { code: res.code } } };
   }
   if (act.action === "stop_worker") {
-    const res = desk.stopWorker(act.workerId);
+    const res = desk.stopWorker(act.workerId, { allowPreemptHuman: true });
+    return res.status === 200
+      ? { status: 200, body: { workerSession: res.workerSession } }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "dismiss_coworker") {
+    const res = desk.dismissCoworker(act.workerId);
     return res.status === 200
       ? { status: 200, body: { workerSession: res.workerSession } }
       : { status: res.status, body: { error: { code: res.code } } };

@@ -58,6 +58,10 @@ export interface TraceSeedThread {
   id: string;
   name: string;
   sessionKind: SessionKind;
+  agentType?: import("./domain.js").AgentType;
+  workflowRunId?: string | null;
+  workflowNodeId?: string | null;
+  dismissedAt?: number | null;
   topicId: string | null;
   parentThreadId: string | null;
   workerState: WorkerState | null;

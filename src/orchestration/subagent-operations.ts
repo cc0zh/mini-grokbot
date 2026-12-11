@@ -1,19 +1,19 @@
 import { randomUUID } from "node:crypto";
 import {
+  type AgentType,
   type CapabilityPackId,
   type DeskQueuedUpdate,
   type EpochFenceToken,
   type SnapshotRecord,
   type SpawnSubagentInput,
   type SpawnSubagentResult,
+  TESTER_DEFAULT_WRITE_SCOPE,
   type Topic,
-  TREE_HASH_EXEC_TOOL_SET,
   type WorkerSession,
   type WorkflowVerifyGatePredicate,
 } from "../contracts/index.js";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-argv.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
-import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -23,58 +23,13 @@ import {
   mergeChildSnapshotOp,
   promoteSnapshotOp,
   refreshSnapshotStateOp,
-  resolveSnapshotExecutionDir,
 } from "./snapshot-operations.js";
+import { createKeyedAsyncMutex, evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
 
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
 const AUTH_FORK_ERROR_CODES = new Set(["depth_limit_exceeded", "capability_pack_escalation"]);
-
-interface SubagentRuntimeState {
-  readonly verifyCommands: Map<string, string>;
-  readonly pendingParentNotices: Map<string, DeskQueuedUpdate[]>;
-  readonly wakingParents: Set<string>;
-  readonly parentLocks: Map<string, Promise<void>>;
-  readonly settledRunIds: Set<string>;
-}
-
-const runtimeStates = new WeakMap<DeskRuntimeContext, SubagentRuntimeState>();
-
-function getSubagentState(ctx: DeskRuntimeContext): SubagentRuntimeState {
-  let state = runtimeStates.get(ctx);
-  if (!state) {
-    state = {
-      verifyCommands: new Map(),
-      pendingParentNotices: new Map(),
-      wakingParents: new Set(),
-      parentLocks: new Map(),
-      settledRunIds: new Set(),
-    };
-    runtimeStates.set(ctx, state);
-  }
-  return state;
-}
-
-async function withParentLock<T>(
-  ctx: DeskRuntimeContext,
-  lockKey: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const state = getSubagentState(ctx);
-  const prev = state.parentLocks.get(lockKey) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const next = prev.then(() => gate);
-  state.parentLocks.set(lockKey, next);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (state.parentLocks.get(lockKey) === next) state.parentLocks.delete(lockKey);
-  }
-}
+const READONLY_AGENT_SET = new Set<AgentType>(["scout", "reviewer"]);
+const parentSettlementMutex = createKeyedAsyncMutex();
 
 export interface SpawnSubagentOpInput {
   readonly parentThreadId: string;
@@ -89,8 +44,17 @@ function failSpawn(
   return { accepted: false, code, reason };
 }
 
+function resolveSubagentRole(input: SpawnSubagentInput): {
+  agentType: Exclude<WorkerSession["agentType"], "general">;
+  mode: "scout" | "subworker";
+} {
+  const agentType = input.agentType ?? (input.mode === "subworker" ? "worker" : "scout");
+  const mode = input.mode ?? (READONLY_AGENT_SET.has(agentType) ? "scout" : "subworker");
+  return { agentType, mode };
+}
+
 function validateVerifyCommandInput(
-  mode: SpawnSubagentInput["mode"],
+  mode: "scout" | "subworker",
   verifyCommand: string | undefined,
 ): SpawnSubagentResult | null {
   if (verifyCommand === undefined) return null;
@@ -107,7 +71,10 @@ function validateVerifyCommandInput(
 
 function countActiveChildrenInTx(store: DeskStore, topicId: string, parentId: string): number {
   let count = 0;
-  for (const w of store.listWorkerSessions(topicId)) {
+  for (const w of store.listWorkerSessions(topicId, {
+    includeSubagents: true,
+    includeDismissed: true,
+  })) {
     if (w.parentThreadId !== parentId || w.depth < 2) continue;
     if (w.workerState === "running" || store.getActiveRunId(w.id)) count += 1;
   }
@@ -119,15 +86,44 @@ function validateSpawnPreconditions(
   parentThreadId: string,
   input: SpawnSubagentInput,
 ):
-  | { ok: true; parent: WorkerSession; topic: Topic; allowedPacks: readonly CapabilityPackId[] }
+  | {
+      ok: true;
+      parent: WorkerSession;
+      parentSnap: SnapshotRecord | null;
+      topic: Topic;
+      allowedPacks: readonly CapabilityPackId[];
+      agentType: Exclude<WorkerSession["agentType"], "general">;
+      mode: "scout" | "subworker";
+    }
   | { ok: false; result: SpawnSubagentResult } {
+  const { agentType, mode } = resolveSubagentRole(input);
+  if (READONLY_AGENT_SET.has(agentType) && mode === "subworker") {
+    return {
+      ok: false,
+      result: failSpawn(
+        "agent_type_forbidden",
+        `Read-only agentType "${agentType}" cannot run in writable subworker mode.`,
+      ),
+    };
+  }
+
   const loaded = ctx.store.transaction(() => {
     const parent = ctx.store.getWorkerSession(parentThreadId);
     if (!parent) return null;
     const topic = ctx.store.getTopic(parent.topicId);
     if (!topic) return null;
+    const parentSnap = parent.activeSnapshotId
+      ? ctx.store.snapshots.getById(parent.activeSnapshotId)
+      : null;
+    const parentWorkflow =
+      parent.workflowRunId ??
+      parentSnap?.workflowRunId ??
+      ctx.store.workflows.findByWorkerThreadId(parent.id)?.id ??
+      null;
     return {
       parent,
+      parentSnap,
+      parentWorkflow,
       topic,
       activeCount: countActiveChildrenInTx(ctx.store, topic.id, parent.id),
     };
@@ -136,7 +132,37 @@ function validateSpawnPreconditions(
   if (!loaded) {
     return { ok: false, result: failSpawn("parent_not_found", "Parent Co-Worker not found.") };
   }
-  const { parent, topic, activeCount } = loaded;
+  const { parent, parentSnap, parentWorkflow, topic, activeCount } = loaded;
+  if (parentWorkflow !== null) {
+    return {
+      ok: false,
+      result: failSpawn(
+        "workflow_subagent_forbidden",
+        "Workflow task nodes cannot dynamically spawn sub-agents.",
+      ),
+    };
+  }
+  if (READONLY_AGENT_SET.has(parent.agentType)) {
+    return {
+      ok: false,
+      result: failSpawn(
+        "agent_type_forbidden",
+        `Read-only parent agentType "${parent.agentType}" cannot spawn sub-agents.`,
+      ),
+    };
+  }
+  if (
+    parentSnap?.sandboxMode === "readonly_shared" &&
+    (mode === "subworker" || !READONLY_AGENT_SET.has(agentType))
+  ) {
+    return {
+      ok: false,
+      result: failSpawn(
+        "readonly_sandbox_violation",
+        "Parent session in readonly_shared sandbox cannot spawn writable sub-agents.",
+      ),
+    };
+  }
   if (parent.depth >= 2) {
     return {
       ok: false,
@@ -161,26 +187,25 @@ function validateSpawnPreconditions(
   if (!capCheck.ok) {
     return { ok: false, result: failSpawn(capCheck.code, capCheck.reason) };
   }
-  const cmdErr = validateVerifyCommandInput(input.mode, input.verifyCommand);
+  const cmdErr = validateVerifyCommandInput(mode, input.verifyCommand);
   if (cmdErr) return { ok: false, result: cmdErr };
-  return { ok: true, parent, topic, allowedPacks: capCheck.allowedPacks };
+  return {
+    ok: true,
+    parent,
+    parentSnap,
+    topic,
+    allowedPacks: capCheck.allowedPacks,
+    agentType,
+    mode,
+  };
 }
 
-function incrementParentWorkflowSubagentCountInTx(store: DeskStore, parentThreadId: string): void {
-  const run = store.workflows.findByWorkerThreadId(parentThreadId);
-  if (run?.status !== "running") return;
-  const match = Object.entries(run.nodeStates).find(
-    ([, ns]) => ns.workerSessionId === parentThreadId && ns.status === "running",
-  );
-  if (!match) return;
-  const [key, ns] = match;
-  store.workflows.saveTransition({
-    runId: run.id,
-    nodeStates: {
-      ...run.nodeStates,
-      [key]: { ...ns, subagentCount: ns.subagentCount + 1 },
-    },
-  });
+function resolveChildWriteScope(
+  agentType: Exclude<WorkerSession["agentType"], "general">,
+  explicitScope: readonly string[] | undefined,
+): readonly string[] | null {
+  if (explicitScope && explicitScope.length > 0) return explicitScope;
+  return agentType === "tester" ? TESTER_DEFAULT_WRITE_SCOPE : null;
 }
 
 function provisionSubagentSession(params: {
@@ -189,14 +214,18 @@ function provisionSubagentSession(params: {
   topic: Topic;
   input: SpawnSubagentInput;
   allowedPacks: readonly CapabilityPackId[];
+  agentType: Exclude<WorkerSession["agentType"], "general">;
+  mode: "scout" | "subworker";
 }):
   | { ok: true; childThreadId: string; snapshotId: string | null }
   | { ok: false; result: SpawnSubagentResult } {
-  const { ctx, parent, topic, input, allowedPacks } = params;
+  const { ctx, parent, topic, input, allowedPacks, agentType, mode } = params;
   const childName = input.brief.trim().slice(0, 48);
+  const writeScope = resolveChildWriteScope(agentType, input.writeScope);
+  const verifyCommand = mode === "subworker" ? input.verifyCommand?.trim() || null : null;
 
   if (!topic.workspacePath) {
-    if (input.mode === "subworker") {
+    if (mode === "subworker") {
       return {
         ok: false,
         result: failSpawn("snapshot_fork_failed", "Workspace not bound for isolated subworker."),
@@ -205,6 +234,8 @@ function provisionSubagentSession(params: {
     const childThreadId = ctx.store.transaction(() => {
       const worker = ctx.store.createWorkerSession({
         topicId: topic.id,
+        sessionKind: "subagent",
+        agentType,
         name: childName,
         parentThreadId: parent.id,
         workerState: "running",
@@ -214,12 +245,16 @@ function provisionSubagentSession(params: {
       });
       ctx.store.tasks.ensure({
         taskId: worker.id,
-        stage: topic.stages[0] ?? null,
+        stage: null,
         originSessionId: parent.id,
         originMessageId: null,
         originText: childName,
       });
-      incrementParentWorkflowSubagentCountInTx(ctx.store, parent.id);
+      ctx.store.sessions.setExecutionConfig(worker.id, {
+        verifyCommand: null,
+        writeScope,
+        subagentMode: mode,
+      });
       return worker.id;
     });
     return { ok: true, childThreadId, snapshotId: null };
@@ -228,11 +263,12 @@ function provisionSubagentSession(params: {
   const forked = forkSnapshotOp(ctx, {
     topicId: topic.id,
     parentSnapshotId: parent.activeSnapshotId,
-    branchKey: `${input.mode}-${randomUUID().slice(0, 6)}`,
-    sandboxMode: input.mode === "subworker" ? "cow_isolated" : "readonly_shared",
+    branchKey: `${mode}-${randomUUID().slice(0, 6)}`,
+    sandboxMode: mode === "subworker" ? "cow_isolated" : "readonly_shared",
     workflowRunId: null,
     createWorker: {
       name: childName,
+      agentType,
       parentThreadId: parent.id,
       depth: parent.depth + 1,
       allowedPacks,
@@ -248,7 +284,11 @@ function provisionSubagentSession(params: {
   ctx.store.transaction(() => {
     ctx.store.updateWorkerState(childThreadId, "running");
     ctx.store.tasks.touchHeartbeat(childThreadId);
-    incrementParentWorkflowSubagentCountInTx(ctx.store, parent.id);
+    ctx.store.sessions.setExecutionConfig(childThreadId, {
+      verifyCommand,
+      writeScope,
+      subagentMode: mode,
+    });
   });
   return { ok: true, childThreadId, snapshotId: forked.snapshot.id };
 }
@@ -269,13 +309,11 @@ export function spawnSubagentOp(
     topic: checked.topic,
     input: params.input,
     allowedPacks: checked.allowedPacks,
+    agentType: checked.agentType,
+    mode: checked.mode,
   });
   if (!provisioned.ok) return provisioned.result;
 
-  const state = getSubagentState(ctx);
-  if (params.input.mode === "subworker" && params.input.verifyCommand) {
-    state.verifyCommands.set(provisioned.childThreadId, params.input.verifyCommand);
-  }
   ctx.emitUpdate("worker_updated", {
     topicId: checked.topic.id,
     threadId: provisioned.childThreadId,
@@ -289,138 +327,24 @@ export function spawnSubagentOp(
   );
   return {
     accepted: true,
-    mode: params.input.mode,
+    mode: checked.mode,
+    agentType: checked.agentType,
     subagentSessionId: provisioned.childThreadId,
     snapshotId: provisioned.snapshotId,
     allowedPacks: checked.allowedPacks,
   };
 }
 
-function canWakeParentInTx(store: DeskStore, parentThreadId: string): WorkerSession | null {
-  const parent = store.getWorkerSession(parentThreadId);
-  const blocked =
-    !parent ||
-    parent.workerState === "paused" ||
-    Boolean(store.getActiveRunId(parentThreadId)) ||
-    store.mailbox.listWorkerAskRelays(parentThreadId, true).length > 0;
-  return blocked ? null : parent;
-}
-
-function scheduleParentWake(ctx: DeskRuntimeContext, parentThreadId: string): void {
-  const state = getSubagentState(ctx);
-  if (ctx.isClosed() || state.wakingParents.has(parentThreadId)) return;
-  if (!state.pendingParentNotices.get(parentThreadId)?.length) return;
-
-  state.wakingParents.add(parentThreadId);
-  setImmediate(() =>
-    ctx.runGuarded("subagent_parent_wake", async () => {
-      const batch = state.pendingParentNotices.get(parentThreadId);
-      state.pendingParentNotices.delete(parentThreadId);
-      if (!batch?.length) {
-        state.wakingParents.delete(parentThreadId);
-        return;
-      }
-      const activated = ctx.store.transaction(() => {
-        const parent = canWakeParentInTx(ctx.store, parentThreadId);
-        if (!parent) return null;
-        ctx.store.updateWorkerState(parentThreadId, "running");
-        ctx.store.tasks.touchHeartbeat(parentThreadId);
-        return parent;
-      });
-      if (!activated) {
-        state.pendingParentNotices.set(parentThreadId, [
-          ...batch,
-          ...(state.pendingParentNotices.get(parentThreadId) ?? []),
-        ]);
-        state.wakingParents.delete(parentThreadId);
-        return;
-      }
-      ctx.emitUpdate("worker_updated", {
-        topicId: activated.topicId,
-        threadId: parentThreadId,
-        workerSessionId: parentThreadId,
-      });
-      const turnPromise = ctx.spawnDelegatedTurn(
-        parentThreadId,
-        ctx.driver.formatDeskUpdates(batch),
-        "system",
-      );
-      state.wakingParents.delete(parentThreadId);
-      await turnPromise;
-    }),
-  );
-}
-
 function deliverNoticeToParent(
   ctx: DeskRuntimeContext,
   parentThreadId: string,
+  dedupKey: string,
   update: DeskQueuedUpdate,
 ): void {
-  const state = getSubagentState(ctx);
-  const list = state.pendingParentNotices.get(parentThreadId);
-  if (list) list.push(update);
-  else state.pendingParentNotices.set(parentThreadId, [update]);
-  scheduleParentWake(ctx, parentThreadId);
-}
-
-async function executeSubworkerVerifyScript(params: {
-  ctx: DeskRuntimeContext;
-  workspacePath: string;
-  execRoot: string;
-  threadId: string;
-  runId: string | null;
-  command: string;
-  args: readonly string[];
-}): Promise<{ receiptId: string | null; failureReason?: string }> {
-  const { ctx, workspacePath, execRoot, threadId, runId, command, args } = params;
-  const execToolName = [...TREE_HASH_EXEC_TOOL_SET][0];
-  if (!ctx.workspaceHooks || !execToolName) {
-    return { receiptId: null, failureReason: "Workspace execution hooks unavailable." };
-  }
-  const rawRes = (await ctx.workspaceHooks.runProjectScript(execRoot, {
-    command,
-    args: [...args],
-  })) as {
-    ok?: boolean;
-    exitCode?: number | null;
-    stdout?: string;
-    stderr?: string;
-    durationMs?: number;
-    postExecTreeSha256?: string;
-  };
-  const passed = Boolean(rawRes.ok) && rawRes.exitCode === 0;
-  let receiptId: string | null = null;
-  if (runId) {
-    const recorded = ctx.store.transaction(() => {
-      const nextSeq =
-        ctx.store.receipts
-          .listReplayReceipts(threadId)
-          .filter((r) => r.runId === runId)
-          .reduce((max, r) => Math.max(max, r.seq), 0) + 1;
-      return ctx.store.receipts.recordTurnExecutions({
-        threadId,
-        runId,
-        workspacePath,
-        executionRootDir: execRoot,
-        executions: [
-          {
-            seq: nextSeq,
-            toolCallId: `subv_${randomUUID().slice(0, 8)}`,
-            toolName: execToolName,
-            args: { command, args: [...args] },
-            ok: passed,
-            durationMs: Number(rawRes.durationMs ?? 0),
-            rawOutput: JSON.stringify(rawRes),
-            ...(rawRes.postExecTreeSha256 ? { postExecTreeSha256: rawRes.postExecTreeSha256 } : {}),
-          },
-        ],
-      });
-    });
-    receiptId = recorded[0]?.receiptId ?? null;
-  }
-  if (passed) return { receiptId };
-  const tail = [rawRes.stderr, rawRes.stdout].filter(Boolean).join("\n").trim().slice(-600);
-  return { receiptId, failureReason: `exitCode=${String(rawRes.exitCode)}: ${tail}` };
+  ctx.enqueueParentNotice(dedupKey, {
+    ...update,
+    targetSessionId: parentThreadId,
+  });
 }
 
 async function runSubworkerVerifyGate(params: {
@@ -443,56 +367,28 @@ async function runSubworkerVerifyGate(params: {
     command: command as string,
     args,
   };
-  let snap = params.childSnap;
-  const readReceipts = () =>
-    ctx.store.transaction(() => ctx.store.workflows.listExecReceiptsForThread(child.id), "BEGIN");
-
-  let evalRes = WorkflowKernel.evaluateVerifyGate({
+  const evalRes = await evaluateAndRunVerifyGate({
+    ctx,
     gate,
-    currentTreeSha256: SnapshotMergePolicy.computeTreeSha256(snap.headManifest),
-    receiptsInTurn: readReceipts(),
-    existingFiles: snap.headManifest,
+    snapshot: params.childSnap,
+    workspacePath,
+    threadId: child.id,
+    runId: latestRunId,
     workerReceipt: child.lastReceipt,
+    callIdPrefix: "subv",
   });
-  if (evalRes.status === "needs_host_rerun") {
-    const execRoot =
-      resolveSnapshotExecutionDir(ctx.store, snap, workspacePath).executionRootDir ?? workspacePath;
-    const rerun = await executeSubworkerVerifyScript({
-      ctx,
-      workspacePath,
-      execRoot,
-      threadId: child.id,
-      runId: latestRunId,
-      command: evalRes.command,
-      args: evalRes.args,
-    });
-    if (rerun.receiptId) receiptIds.push(rerun.receiptId);
-    const post = refreshSnapshotStateOp(ctx, snap.id);
-    if (post.ok) snap = post.snapshot;
-    evalRes = WorkflowKernel.evaluateVerifyGate({
-      gate,
-      currentTreeSha256: SnapshotMergePolicy.computeTreeSha256(snap.headManifest),
-      receiptsInTurn: readReceipts(),
-      existingFiles: snap.headManifest,
-      workerReceipt: child.lastReceipt,
-      hostRerunAttempted: true,
-      hostRerunReceiptId: rerun.receiptId,
-      ...(rerun.failureReason ? { hostRerunFailureReason: rerun.failureReason } : {}),
-    });
-  }
-
+  if (evalRes.spawnedReceiptId) receiptIds.push(evalRes.spawnedReceiptId);
   if (evalRes.status !== "passed") {
-    const reason = evalRes.status === "failed" ? evalRes.reason : "Subworker verifyCommand failed.";
-    return { ok: false, reason };
+    return { ok: false, reason: evalRes.reason };
   }
   if (evalRes.receiptId) receiptIds.push(evalRes.receiptId);
   ctx.store.transaction(() => {
-    ctx.store.snapshots.markStatus(snap.id, "verified", {
+    ctx.store.snapshots.markStatus(evalRes.snapshot.id, "verified", {
       verifyReceiptId: evalRes.receiptId,
       verifySummary: evalRes.summary,
     });
   });
-  return { ok: true, summary: evalRes.summary, snapshot: snap };
+  return { ok: true, summary: evalRes.summary, snapshot: evalRes.snapshot };
 }
 
 function buildSubagentNotice(params: {
@@ -526,17 +422,68 @@ function buildSubagentNotice(params: {
   };
 }
 
+function buildSubworkerMergeFailureNotice(params: {
+  ctx: DeskRuntimeContext;
+  child: WorkerSession;
+  childSnap: SnapshotRecord;
+  topicTitle: string;
+  parentThreadId: string;
+  receiptIds: readonly string[];
+  failure: { readonly code: string; readonly conflictPaths?: readonly string[] };
+}): DeskQueuedUpdate {
+  const { ctx, child, childSnap, topicTitle, parentThreadId, receiptIds, failure } = params;
+  if (failure.code === "snapshot_conflict" && failure.conflictPaths) {
+    return buildSubagentNotice({
+      child,
+      topicTitle,
+      parentThreadId,
+      kind: "worker_error",
+      summary: `[subworker 子代理「${child.name}」合流冲突 snapshot_conflict] 冲突文件：${failure.conflictPaths.join(", ")}。父工作区与主目录未受影响，请协调解决。`,
+      blocker: "snapshot_conflict",
+      receiptIds,
+    });
+  }
+  dropSnapshotSubtreeOp(ctx, childSnap.id);
+  return buildSubagentNotice({
+    child,
+    topicTitle,
+    parentThreadId,
+    kind: "worker_error",
+    summary: `[subworker 子代理「${child.name}」合流失败] ${failure.code}`,
+    blocker: failure.code,
+    receiptIds,
+  });
+}
+
 function mergeOrPromoteSubworker(params: {
   ctx: DeskRuntimeContext;
   child: WorkerSession;
   childSnap: SnapshotRecord;
+  parent: WorkerSession | null;
   parentSnap: SnapshotRecord | null;
   topicTitle: string;
   parentThreadId: string;
   receiptIds: readonly string[];
   verifySummary: string | null;
 }): DeskQueuedUpdate {
-  const { ctx, child, childSnap, parentSnap, topicTitle, parentThreadId, receiptIds } = params;
+  const { ctx, child, childSnap, parent, parentSnap, topicTitle, parentThreadId, receiptIds } =
+    params;
+  if (
+    parentSnap?.sandboxMode === "readonly_shared" ||
+    (parent && READONLY_AGENT_SET.has(parent.agentType))
+  ) {
+    dropSnapshotSubtreeOp(ctx, childSnap.id);
+    return buildSubagentNotice({
+      child,
+      topicTitle,
+      parentThreadId,
+      kind: "worker_error",
+      summary: `[subworker 子代理「${child.name}」阻断越权落盘] 父会话处于只读沙箱，严禁向主工作区晋升写入。`,
+      blocker: "readonly_sandbox_violation",
+      receiptIds,
+    });
+  }
+
   const parentIsolated = Boolean(
     parentSnap?.sandboxMode === "cow_isolated" && parentSnap.sandboxRelDir,
   );
@@ -597,52 +544,29 @@ function mergeOrPromoteSubworker(params: {
   });
 }
 
-function buildSubworkerMergeFailureNotice(params: {
-  ctx: DeskRuntimeContext;
-  child: WorkerSession;
-  childSnap: SnapshotRecord;
-  topicTitle: string;
-  parentThreadId: string;
-  receiptIds: readonly string[];
-  failure: { readonly code: string; readonly conflictPaths?: readonly string[] };
-}): DeskQueuedUpdate {
-  const { ctx, child, childSnap, topicTitle, parentThreadId, receiptIds, failure } = params;
-  if (failure.code === "snapshot_conflict" && failure.conflictPaths) {
-    return buildSubagentNotice({
-      child,
-      topicTitle,
-      parentThreadId,
-      kind: "worker_error",
-      summary: `[subworker 子代理「${child.name}」合流冲突 snapshot_conflict] 冲突文件：${failure.conflictPaths.join(", ")}。父工作区与主目录未受影响，请协调解决。`,
-      blocker: "snapshot_conflict",
-      receiptIds,
-    });
-  }
-  dropSnapshotSubtreeOp(ctx, childSnap.id);
-  return buildSubagentNotice({
-    child,
-    topicTitle,
-    parentThreadId,
-    kind: "worker_error",
-    summary: `[subworker 子代理「${child.name}」合流失败] ${failure.code}`,
-    blocker: failure.code,
-    receiptIds,
-  });
-}
-
 function loadSubagentSettlementContext(ctx: DeskRuntimeContext, childThreadId: string) {
   return ctx.store.transaction(() => {
+    const child = ctx.store.getWorkerSession(childThreadId);
+    if (!child) return null;
+    const execCfg = ctx.store.sessions.getExecutionConfig(child.id);
+    if (execCfg.subagentMode === null) return null;
+
+    ctx.store.sessions.setExecutionConfig(child.id, {
+      verifyCommand: null,
+      subagentMode: null,
+    });
     ctx.store.resolveOpenAttentionForWorker(childThreadId, "STALLED_OR_ERROR", "dismissed");
     ctx.store.resolveOpenAttentionForWorker(childThreadId, "READY_FOR_REVIEW", "dismissed");
     ctx.store.resolveOpenAttentionForWorker(childThreadId, "NEED_DECISION", "dismissed");
     ctx.store.tasks.setUndeliveredCompletion(childThreadId, false);
-    const child = ctx.store.getWorkerSession(childThreadId);
-    if (!child) return null;
     ctx.store.mailbox.deleteParentNotice("secretary", `worker:${child.id}`);
+
+    let parent: WorkerSession | null = null;
     let parentSnap: SnapshotRecord | null = null;
     if (child.parentThreadId) {
       ctx.store.mailbox.deleteParentNotice(child.parentThreadId, `worker:${child.id}`);
-      const parentSnapId = ctx.store.getWorkerSession(child.parentThreadId)?.activeSnapshotId;
+      parent = ctx.store.getWorkerSession(child.parentThreadId);
+      const parentSnapId = parent?.activeSnapshotId;
       if (parentSnapId) parentSnap = ctx.store.snapshots.getById(parentSnapId);
     }
     const topicTitle = ctx.store.getTopic(child.topicId)?.title ?? child.topicId;
@@ -653,7 +577,16 @@ function loadSubagentSettlementContext(ctx: DeskRuntimeContext, childThreadId: s
           .find((s) => s.ownerThreadId === child.id) ?? null);
     const latestRunId = ctx.store.getLatestRun(child.id)?.id ?? null;
     const receiptIds = ctx.store.receipts.listReplayReceipts(child.id).map((r) => r.receiptId);
-    return { child, topicTitle, childSnap, parentSnap, latestRunId, receiptIds };
+    return {
+      child,
+      parent,
+      topicTitle,
+      childSnap,
+      parentSnap,
+      latestRunId,
+      receiptIds,
+      verifyCommand: execCfg.verifyCommand ?? undefined,
+    };
   });
 }
 
@@ -661,6 +594,7 @@ async function settleSubworkerBranch(params: {
   ctx: DeskRuntimeContext;
   child: WorkerSession;
   childSnap: SnapshotRecord;
+  parent: WorkerSession | null;
   parentSnap: SnapshotRecord | null;
   topicTitle: string;
   parentThreadId: string;
@@ -668,7 +602,8 @@ async function settleSubworkerBranch(params: {
   verifyCommand: string | undefined;
   receiptIds: string[];
 }): Promise<DeskQueuedUpdate> {
-  const { ctx, child, childSnap, parentSnap, topicTitle, parentThreadId, receiptIds } = params;
+  const { ctx, child, childSnap, parent, parentSnap, topicTitle, parentThreadId, receiptIds } =
+    params;
   const refreshed = refreshSnapshotStateOp(ctx, childSnap.id);
   if (!refreshed.ok) {
     dropSnapshotSubtreeOp(ctx, childSnap.id);
@@ -713,6 +648,7 @@ async function settleSubworkerBranch(params: {
     ctx,
     child,
     childSnap: refreshed.snapshot,
+    parent,
     parentSnap,
     topicTitle,
     parentThreadId,
@@ -733,12 +669,8 @@ export async function settleSubagentTurnOp(
   const worker = ctx.store.transaction(() => ctx.store.getWorkerSession(threadId), "BEGIN");
   if (!worker) return false;
 
-  const state = getSubagentState(ctx);
   if (worker.depth < 2) {
-    if (state.pendingParentNotices.has(worker.id)) {
-      scheduleParentWake(ctx, worker.id);
-      return true;
-    }
+    ctx.drainMailbox(worker.id);
     return ctx.store.transaction(
       () => countActiveChildrenInTx(ctx.store, worker.topicId, worker.id) > 0,
       "BEGIN",
@@ -747,14 +679,16 @@ export async function settleSubagentTurnOp(
 
   const loaded = loadSubagentSettlementContext(ctx, threadId);
   if (!loaded) return true;
-  const { child, topicTitle, childSnap, parentSnap, latestRunId, receiptIds } = loaded;
-  if (latestRunId) {
-    if (state.settledRunIds.has(latestRunId)) return true;
-    state.settledRunIds.add(latestRunId);
-  }
-
-  const verifyCommand = state.verifyCommands.get(child.id);
-  state.verifyCommands.delete(child.id);
+  const {
+    child,
+    parent,
+    topicTitle,
+    childSnap,
+    parentSnap,
+    latestRunId,
+    receiptIds,
+    verifyCommand,
+  } = loaded;
 
   const parentThreadId = child.parentThreadId;
   if (!parentThreadId) {
@@ -764,13 +698,15 @@ export async function settleSubagentTurnOp(
   const isSubworker = childSnap?.sandboxMode === "cow_isolated";
   const receipt = child.lastReceipt;
   const turnFailed = settledStatus !== "completed" || receipt?.status !== "done";
+  const dedupKey = `subagent:${child.id}:${latestRunId ?? "settled"}`;
 
-  await withParentLock(ctx, parentThreadId, async () => {
+  await parentSettlementMutex.withLock(parentThreadId, async () => {
     if (!isSubworker || !childSnap || turnFailed) {
       if (childSnap) dropSnapshotSubtreeOp(ctx, childSnap.id);
       deliverNoticeToParent(
         ctx,
         parentThreadId,
+        dedupKey,
         buildSubagentNotice({
           child,
           topicTitle,
@@ -788,6 +724,7 @@ export async function settleSubagentTurnOp(
       ctx,
       child,
       childSnap,
+      parent,
       parentSnap,
       topicTitle,
       parentThreadId,
@@ -795,7 +732,7 @@ export async function settleSubagentTurnOp(
       verifyCommand,
       receiptIds,
     });
-    deliverNoticeToParent(ctx, parentThreadId, notice);
+    deliverNoticeToParent(ctx, parentThreadId, dedupKey, notice);
   });
   return true;
 }
@@ -846,7 +783,10 @@ export function collectCascadingRewindSubtreeInTx(
   droppedMemories: number;
   pausedThreadIds: string[];
 } {
-  const allWorkers = store.listWorkerSessions(input.topicId);
+  const allWorkers = store.listWorkerSessions(input.topicId, {
+    includeSubagents: true,
+    includeDismissed: true,
+  });
   const seedSet = new Set(input.rewoundThreadIds);
   const pausedThreadIds = collectDescendantThreadIds(
     allWorkers,

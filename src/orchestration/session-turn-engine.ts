@@ -135,10 +135,8 @@ function createUniversalTurnMonitor(
   );
 
   const applyEvent = (evt: Omit<LivenessEvent, "nowMs">) => {
-    const cause = evt.cause ?? "model";
-    watchdog.setIdle(
-      cause === "text" ? "idle_text" : cause === "tool" ? "idle_tool" : "idle_model",
-    );
+    const idleMap = { text: "idle_text", tool: "idle_tool", model: "idle_model" } as const;
+    watchdog.setIdle(idleMap[evt.cause ?? "model"]);
     const reduced = LivenessPolicy.reduce(livenessState, { ...evt, nowMs: performance.now() });
     livenessState = reduced.state;
     if (
@@ -277,6 +275,7 @@ function commitFencedTurnCompletion(params: {
   roleSpec: RoleSpec;
   prepared: PreparedRoleTurn;
   translated: TranslatedRoleTurn;
+  thinkingText: string | null;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
   toolExecutions?: readonly ToolExecutionCapture[] | undefined;
 }): { checkpointId: string | null } {
@@ -319,6 +318,7 @@ function commitFencedTurnCompletion(params: {
       threadId: turn.threadId,
       runId: turn.runId,
       replyText: translated.replyText,
+      thinkingText: params.thinkingText,
     });
 
     let attentionItemId: string | null = translated.createdAttentionId;
@@ -421,6 +421,14 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
             delta,
           });
         },
+        onThinkingDelta: (delta) => {
+          ctx.emitStreamEvent("desk.thinking_delta", {
+            threadId: turn.threadId,
+            runId: turn.runId,
+            role: turn.sessionKind,
+            delta,
+          });
+        },
         onToolActivity: (evt) => {
           monitor.onFallbackTool(evt);
           prepared?.onToolActivityHook?.(evt);
@@ -488,6 +496,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         roleSpec,
         prepared,
         translated,
+        thinkingText: execResult.thinkingText ?? null,
         blockedToolAttempts: execResult.blockedToolAttempts,
         toolExecutions: execResult.toolExecutions,
       });
@@ -568,7 +577,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         resolvedTarget: ctx.store.sessions.resolveLiveTargetSessionId(item.update.targetSessionId),
       }));
       const isEligible = (n: (typeof allNotices)[number]) =>
-        n.item.wake && !ctx.store.getActiveRunId(n.resolvedTarget);
+        n.item.wake && ctx.store.isNoticeTargetClaimable(n.resolvedTarget);
       const wakeCandidate =
         (preferredTargetId
           ? allNotices.find((n) => n.resolvedTarget === preferredTargetId && isEligible(n))
@@ -576,9 +585,12 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
       if (!wakeCandidate) return null;
 
       const claimTarget = wakeCandidate.resolvedTarget;
-      ctx.store.ensureSecretarySession();
       const sessionKind = ctx.store.getThreadKind(claimTarget);
-      if (!sessionKind || ctx.store.getActiveRunId(claimTarget)) return null;
+      if (!sessionKind) return null;
+      if (resolveRoleSpec(sessionKind).capabilities.recordStructuredReceipt) {
+        ctx.store.updateWorkerState(claimTarget, "running");
+        ctx.store.tasks.touchHeartbeat(claimTarget);
+      }
 
       const claimed = allNotices.filter((n) => n.resolvedTarget === claimTarget).map((n) => n.item);
       for (const notice of claimed) {

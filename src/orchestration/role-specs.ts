@@ -6,6 +6,7 @@ import {
   type DispatchedWorkerRecord,
   type EmpiricalTurnEvidence,
   type EpochFenceToken,
+  MAX_ACTIVE_COWORKERS,
   type MemoryItem,
   type Message,
   mintEpochFenceToken,
@@ -26,6 +27,7 @@ import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
+import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import { type DeskRuntimeContext, MAX_CALLBACK_AUTO_RETRIES } from "./desk-types.js";
 import { recallMemoryForPrompt } from "./memory-operations.js";
 import { extractAskRelayFromEvidence, resolveTurnParentNotice } from "./receipt-and-ask-ops.js";
@@ -58,16 +60,23 @@ export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): Desk
       openAttentionCount: openItems.length,
       topics: topics.map((topic) => {
         const workers = ctx.store.listWorkerSessions(topic.id);
+        const workflows = selectTopicWorkflowSummaries(
+          ctx.store.workflows.listByTopic(topic.id, 30),
+        );
         return {
           topicId: topic.id,
           title: topic.title,
           openAttentionCount: openItems.filter((item) => item.topicId === topic.id).length,
+          activeCoworkerCount: workers.length,
+          maxActiveCoworkers: MAX_ACTIVE_COWORKERS,
           workers: workers.map((w) => ({
             workerSessionId: w.id,
             name: w.name,
+            agentType: w.agentType,
             state: w.workerState,
             latestReceiptOneLiner: formatReceiptOneLiner(w.lastReceipt),
           })),
+          workflows,
         };
       }),
     };
@@ -173,7 +182,8 @@ export interface RoleSpec {
   ): TranslatedRoleTurn;
 }
 
-function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): RoleSpec {
+function createControlPlaneRoleSpec(): RoleSpec {
+  const sessionKind = "secretary" as const;
   const capabilities = DispatchPolicy.resolveCapabilities(sessionKind);
   return {
     capabilities,
@@ -184,25 +194,20 @@ function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): Ro
           .listMessagesSinceHandoffBoundary(turn.threadId)
           .filter((msg) => msg.id !== turn.inputMessageId);
         const handoff = ctx.store.sessions.getHandoffContext(turn.threadId);
-        const standalone =
-          sessionKind === "standalone" ? ctx.store.sessions.getStandalone(turn.threadId) : null;
-        const boundTopicId = standalone?.topicId ?? null;
-        const focusTopicId = turn.preferredTopicId ?? boundTopicId;
+        const focusTopicId = turn.preferredTopicId ?? null;
         const recalled = recallMemoryForPrompt(ctx, focusTopicId);
-        const boundTopic = boundTopicId ? ctx.store.getTopic(boundTopicId) : null;
         return {
           history: msgs,
           handoffSummary: handoff.handoffSummary,
           hardRules: recalled.hardRules,
-          actorTopicId: boundTopicId,
-          topicTitle: boundTopic?.title ?? null,
+          actorTopicId: null as string | null,
+          topicTitle: null as string | null,
         };
       }, "BEGIN");
 
-      const silentUpdates: DeskQueuedUpdate[] =
-        !isUpdatesTurn && sessionKind === "secretary"
-          ? ctx.store.transaction(() => ctx.store.mailbox.claimSilentParentNotices(turn.threadId))
-          : [];
+      const silentUpdates: DeskQueuedUpdate[] = !isUpdatesTurn
+        ? ctx.store.transaction(() => ctx.store.mailbox.claimSilentParentNotices(turn.threadId))
+        : [];
       const situation = buildSituationSnapshotWithContext(ctx);
       const allowDispatch = !isUpdatesTurn || Boolean(turn.allowNoticeRetryDispatch);
       const dispatchedWorkers: DispatchedWorkerRecord[] = [];
@@ -216,7 +221,7 @@ function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): Ro
       );
 
       return {
-        topicId: loaded.actorTopicId ?? turn.preferredTopicId ?? null,
+        topicId: turn.preferredTopicId ?? null,
         topicTitle: loaded.topicTitle,
         workerName: null,
         parentThreadId: null,
@@ -353,10 +358,18 @@ function buildDataTurnToolSpec(
   worker: WorkerSession,
   executionRootDir: string | null,
   sandboxMode: SnapshotSandboxMode | undefined,
+  workflowRunId: string | null,
+  workflowNodeId: string | null,
+  writeScope: readonly string[] | null,
   dataTools: ReturnType<typeof buildDataPlaneToolBindings>,
 ): TurnToolBindingSpec {
   return {
     plane: "data",
+    sessionKind: worker.sessionKind,
+    agentType: worker.agentType,
+    workflowRunId,
+    workflowNodeId,
+    ...(writeScope ? { writeScope } : {}),
     topic,
     toolHandlers: dataTools.toolHandlers,
     executionRootDir,
@@ -375,11 +388,23 @@ function resolveWorkflowNodeSandboxMode(
   workerId: string,
   workflowRunId: string | null,
   fallbackMode: SnapshotSandboxMode | undefined,
-): { workflowRunId: string | null; sandboxMode: SnapshotSandboxMode | undefined } {
+): {
+  workflowRunId: string | null;
+  workflowNodeId: string | null;
+  sandboxMode: SnapshotSandboxMode | undefined;
+  writeScope: readonly string[] | null;
+} {
   const run = workflowRunId
     ? ctx.store.workflows.getById(workflowRunId)
     : ctx.store.workflows.findByWorkerThreadId(workerId);
-  if (!run) return { workflowRunId, sandboxMode: fallbackMode };
+  if (!run) {
+    return {
+      workflowRunId,
+      workflowNodeId: null,
+      sandboxMode: fallbackMode,
+      writeScope: null,
+    };
+  }
   const runningNs = Object.values(run.nodeStates).find(
     (ns) => ns.workerSessionId === workerId && ns.status === "running",
   );
@@ -390,11 +415,20 @@ function resolveWorkflowNodeSandboxMode(
     wfNode?.kind === "task" && wfNode.sandboxMode === "readonly_shared"
       ? "readonly_shared"
       : fallbackMode;
-  return { workflowRunId: run.id, sandboxMode };
+  const writeScope =
+    wfNode?.kind === "task" && wfNode.writeScope && wfNode.writeScope.length > 0
+      ? wfNode.writeScope
+      : null;
+  return {
+    workflowRunId: run.id,
+    workflowNodeId: runningNs?.nodeId ?? null,
+    sandboxMode,
+    writeScope,
+  };
 }
 
-function createDataPlaneRoleSpec(): RoleSpec {
-  const capabilities = DispatchPolicy.resolveCapabilities("worker");
+function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec {
+  const capabilities = DispatchPolicy.resolveCapabilities(sessionKind);
   return {
     capabilities,
     prepareTurnInput(ctx, turn) {
@@ -414,9 +448,10 @@ function createDataPlaneRoleSpec(): RoleSpec {
         const workflowContext = resolveWorkflowNodeSandboxMode(
           ctx,
           worker.id,
-          activeSnapshot?.workflowRunId ?? null,
+          worker.workflowRunId ?? activeSnapshot?.workflowRunId ?? null,
           snapshotExec.sandboxMode,
         );
+        const execCfg = ctx.store.sessions.getExecutionConfig(worker.id);
         const taskMeta = ctx.store.tasks.get(worker.id);
         const rawMsgs = ctx.store.sessions
           .listMessagesSinceHandoffBoundary(worker.id)
@@ -442,6 +477,8 @@ function createDataPlaneRoleSpec(): RoleSpec {
           topic,
           activeSnapshot,
           workflowRunId: workflowContext.workflowRunId,
+          workflowNodeId: worker.workflowNodeId ?? workflowContext.workflowNodeId,
+          writeScope: workflowContext.writeScope ?? execCfg.writeScope ?? null,
           executionRootDir: snapshotExec.executionRootDir,
           sandboxMode: workflowContext.sandboxMode,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
@@ -495,6 +532,8 @@ function createDataPlaneRoleSpec(): RoleSpec {
         hardRules: loaded.hardRules,
         promptSpec: {
           plane: "data",
+          sessionKind: loaded.worker.sessionKind,
+          agentType: loaded.worker.agentType,
           topic: loaded.topic,
           workerName: loaded.worker.name,
           isHumanTurn: turn.ownerKind === "human",
@@ -508,6 +547,9 @@ function createDataPlaneRoleSpec(): RoleSpec {
           loaded.worker,
           loaded.executionRootDir,
           loaded.sandboxMode,
+          loaded.workflowRunId,
+          loaded.workflowNodeId,
+          loaded.writeScope,
           dataTools,
         ),
         onBeforeSettleInTx: ({ toolExecutions }) => {
@@ -543,6 +585,14 @@ function createDataPlaneRoleSpec(): RoleSpec {
           }
         },
         commitArtifactsInTx: (translated) => {
+          if (turn.claimedNotices && turn.claimedNotices.length > 0) {
+            for (const item of turn.claimedNotices) {
+              ctx.store.mailbox.deleteParentNoticeIfFingerprint(item.id, item.fingerprint);
+              if (item.update.workerSessionId) {
+                ctx.store.tasks.setUndeliveredCompletion(item.update.workerSessionId, false);
+              }
+            }
+          }
           if (!translated.preparedCompletion) {
             return { checkpointId: null, needsMirrorSync: false, clearedSupersededCards: false };
           }
@@ -666,9 +716,9 @@ function createDataPlaneRoleSpec(): RoleSpec {
 }
 
 const ROLE_SPECS: Readonly<Record<SessionKind, RoleSpec>> = Object.freeze({
-  secretary: createControlPlaneRoleSpec("secretary"),
-  standalone: createControlPlaneRoleSpec("standalone"),
-  worker: createDataPlaneRoleSpec(),
+  secretary: createControlPlaneRoleSpec(),
+  coworker: createDataPlaneRoleSpec("coworker"),
+  subagent: createDataPlaneRoleSpec("subagent"),
 });
 
 export function resolveRoleSpec(kind: SessionKind): RoleSpec {

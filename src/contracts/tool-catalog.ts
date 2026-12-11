@@ -9,14 +9,21 @@ export const capabilityPackIdSchema = z.enum([
 export type CapabilityPackId = z.infer<typeof capabilityPackIdSchema>;
 export const CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
 
+export const agentTypeSchema = z.enum(["general", "scout", "worker", "reviewer", "tester"]);
+export type AgentType = z.infer<typeof agentTypeSchema>;
+export const AGENT_TYPE_IDS = agentTypeSchema.options;
+
+export const MAX_ACTIVE_COWORKERS = 5;
+export const TESTER_DEFAULT_WRITE_SCOPE = Object.freeze([
+  "**/*.test.*",
+  "**/*.spec.*",
+  "test/**",
+  "tests/**",
+] as const);
+
 export type ToolRiskKind = "read" | "control" | "write";
 export type ToolExecutionConcurrency = "sequential" | "parallel";
 export type ControlPlaneToolGroup = "control" | "shared";
-export type StandaloneBoundToolPolicy =
-  | "allow_global_read"
-  | "forbid_when_bound"
-  | "topic_scoped_read"
-  | "topic_scoped_write";
 export type WorkerScopeToolPolicy = "default" | "topic_only_write";
 export type DelegatedTrustToolPolicy = "allow" | "forbid" | "list_action_only" | "topic_scope_only";
 
@@ -69,13 +76,15 @@ export interface ToolCatalogEntry {
   readonly controlPlaneGroup?: ControlPlaneToolGroup;
   readonly capabilityPack?: CapabilityPackId;
   readonly workerBuiltIn?: boolean;
-  readonly standaloneBoundPolicy?: StandaloneBoundToolPolicy;
   readonly workerScopePolicy?: WorkerScopeToolPolicy;
   readonly delegatedPolicy?: DelegatedTrustToolPolicy;
   readonly fileAccess?: "read" | "write";
   readonly maxCallerDepth?: number;
   readonly capturesTreeHash?: boolean;
   readonly multiFileRead?: boolean;
+  readonly allowedAgentTypes?: readonly AgentType[];
+  readonly writeScopeGatedForAgentTypes?: readonly AgentType[];
+  readonly forbidInWorkflowNode?: boolean;
 }
 
 /**
@@ -92,19 +101,19 @@ export const TOOL_CATALOG = Object.freeze({
     progressPhrase: "正在创建新项目",
     detailField: "title",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "forbid",
+    forbidInWorkflowNode: true,
   }),
   dispatch_worker: Object.freeze({
     id: "dispatch_worker",
-    label: "派发 Worker",
+    label: "派发驻场同事",
     risk: "control",
     executionMode: "sequential",
     progressPhrase: "正在派发任务",
     detailField: "brief",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "allow",
+    forbidInWorkflowNode: true,
   }),
   dispatch_workflow: Object.freeze({
     id: "dispatch_workflow",
@@ -114,37 +123,70 @@ export const TOOL_CATALOG = Object.freeze({
     progressPhrase: "正在启动事务工作流",
     detailField: "title",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "allow",
+    allowedAgentTypes: ["general"] as const,
+    forbidInWorkflowNode: true,
+  }),
+  cancel_workflow: Object.freeze({
+    id: "cancel_workflow",
+    label: "终止事务工作流",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在终止事务工作流",
+    detailField: "workflowRunId",
+    controlPlaneGroup: "control",
+    delegatedPolicy: "forbid",
+    forbidInWorkflowNode: true,
+  }),
+  resume_workflow: Object.freeze({
+    id: "resume_workflow",
+    label: "续跑失败工作流",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在从失败节点续跑工作流",
+    detailField: "workflowRunId",
+    controlPlaneGroup: "control",
+    delegatedPolicy: "forbid",
+    forbidInWorkflowNode: true,
   }),
   steer_worker: Object.freeze({
     id: "steer_worker",
-    label: "中场纠偏 Worker",
+    label: "中场纠偏同事",
     risk: "control",
     executionMode: "sequential",
     progressPhrase: "正在向运行中任务注入新指令",
     detailField: "instruction",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "allow",
+    forbidInWorkflowNode: true,
   }),
   stop_worker: Object.freeze({
     id: "stop_worker",
-    label: "叫停 Worker",
+    label: "叫停同事",
     risk: "control",
     executionMode: "sequential",
     progressPhrase: "正在叫停任务",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "forbid",
+    forbidInWorkflowNode: true,
+  }),
+  dismiss_coworker: Object.freeze({
+    id: "dismiss_coworker",
+    label: "解雇归档同事",
+    risk: "control",
+    executionMode: "sequential",
+    progressPhrase: "正在解雇归档驻场同事",
+    detailField: "workerSessionId",
+    controlPlaneGroup: "control",
+    delegatedPolicy: "forbid",
+    forbidInWorkflowNode: true,
   }),
   get_worker_receipt: Object.freeze({
     id: "get_worker_receipt",
-    label: "读取 Worker 回执",
+    label: "读取同事回执",
     risk: "read",
     progressPhrase: "正在读取结构化回执",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "allow",
   }),
   session_stats: Object.freeze({
@@ -154,7 +196,6 @@ export const TOOL_CATALOG = Object.freeze({
     executionMode: "parallel",
     progressPhrase: "正在检查会话健康度",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "topic_scoped_read",
     delegatedPolicy: "allow",
   }),
   session_activity: Object.freeze({
@@ -164,7 +205,6 @@ export const TOOL_CATALOG = Object.freeze({
     executionMode: "parallel",
     progressPhrase: "正在查看工具活动记录",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "topic_scoped_read",
     delegatedPolicy: "allow",
   }),
   session_read: Object.freeze({
@@ -174,7 +214,6 @@ export const TOOL_CATALOG = Object.freeze({
     executionMode: "parallel",
     progressPhrase: "正在读取会话对话摘要",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "topic_scoped_read",
     delegatedPolicy: "allow",
   }),
   inspect_receipt: Object.freeze({
@@ -185,7 +224,6 @@ export const TOOL_CATALOG = Object.freeze({
     progressPhrase: "正在查看工具存根详情",
     controlPlaneGroup: "shared",
     workerBuiltIn: true,
-    standaloneBoundPolicy: "topic_scoped_read",
     delegatedPolicy: "allow",
   }),
   reply_worker_ask: Object.freeze({
@@ -195,8 +233,8 @@ export const TOOL_CATALOG = Object.freeze({
     executionMode: "sequential",
     progressPhrase: "正在处理执行助手提问",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "allow",
+    forbidInWorkflowNode: true,
   }),
   manage_schedule: Object.freeze({
     id: "manage_schedule",
@@ -205,8 +243,8 @@ export const TOOL_CATALOG = Object.freeze({
     executionMode: "sequential",
     progressPhrase: "正在更新定时任务",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "forbid_when_bound",
     delegatedPolicy: "list_action_only",
+    forbidInWorkflowNode: true,
   }),
   list_topics: Object.freeze({
     id: "list_topics",
@@ -214,7 +252,6 @@ export const TOOL_CATALOG = Object.freeze({
     risk: "read",
     progressPhrase: "正在查询主题列表",
     controlPlaneGroup: "control",
-    standaloneBoundPolicy: "allow_global_read",
     delegatedPolicy: "allow",
   }),
   memory_search: Object.freeze({
@@ -226,7 +263,6 @@ export const TOOL_CATALOG = Object.freeze({
     detailField: "query",
     controlPlaneGroup: "shared",
     capabilityPack: "topic_memory",
-    standaloneBoundPolicy: "topic_scoped_read",
     delegatedPolicy: "allow",
   }),
   memory_read: Object.freeze({
@@ -248,9 +284,9 @@ export const TOOL_CATALOG = Object.freeze({
     detailField: "summary",
     controlPlaneGroup: "shared",
     capabilityPack: "topic_memory",
-    standaloneBoundPolicy: "topic_scoped_write",
     workerScopePolicy: "topic_only_write",
     delegatedPolicy: "topic_scope_only",
+    allowedAgentTypes: ["general", "worker"] as const,
   }),
   web_search: Object.freeze({
     id: "web_search",
@@ -299,6 +335,8 @@ export const TOOL_CATALOG = Object.freeze({
     fileAccess: "write",
     capabilityPack: "project_fs",
     delegatedPolicy: "allow",
+    allowedAgentTypes: ["general", "worker", "tester"] as const,
+    writeScopeGatedForAgentTypes: ["tester"] as const,
   }),
   edit_project_file: Object.freeze({
     id: "edit_project_file",
@@ -310,6 +348,8 @@ export const TOOL_CATALOG = Object.freeze({
     fileAccess: "write",
     capabilityPack: "project_fs",
     delegatedPolicy: "allow",
+    allowedAgentTypes: ["general", "worker", "tester"] as const,
+    writeScopeGatedForAgentTypes: ["tester"] as const,
   }),
   grep_project_files: Object.freeze({
     id: "grep_project_files",
@@ -340,16 +380,7 @@ export const TOOL_CATALOG = Object.freeze({
     capabilityPack: "project_exec",
     delegatedPolicy: "allow",
     capturesTreeHash: true,
-  }),
-  update_task_progress: Object.freeze({
-    id: "update_task_progress",
-    label: "更新任务进度",
-    risk: "control",
-    executionMode: "sequential",
-    progressPhrase: "正在更新任务阶段与清单",
-    detailField: "stage",
-    workerBuiltIn: true,
-    delegatedPolicy: "allow",
+    allowedAgentTypes: ["general", "worker", "tester"] as const,
   }),
   ask: Object.freeze({
     id: "ask",
@@ -372,6 +403,8 @@ export const TOOL_CATALOG = Object.freeze({
     workerBuiltIn: true,
     delegatedPolicy: "allow",
     maxCallerDepth: 1,
+    allowedAgentTypes: ["general", "worker"] as const,
+    forbidInWorkflowNode: true,
   }),
 } satisfies Record<string, ToolCatalogEntry>);
 
@@ -445,6 +478,12 @@ export const FILE_TARGET_TOOL_SET: ReadonlySet<string> = new Set(
 export const FILE_READ_TOOL_SET: ReadonlySet<string> = new Set(
   (Object.values(TOOL_CATALOG) as ToolCatalogEntry[])
     .filter((entry) => entry.fileAccess === "read")
+    .map((entry) => entry.id),
+);
+
+export const FILE_WRITE_TOOL_SET: ReadonlySet<string> = new Set(
+  (Object.values(TOOL_CATALOG) as ToolCatalogEntry[])
+    .filter((entry) => entry.fileAccess === "write")
     .map((entry) => entry.id),
 );
 

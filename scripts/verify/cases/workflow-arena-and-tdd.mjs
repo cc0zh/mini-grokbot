@@ -161,10 +161,37 @@ export default async function verifyWorkflowArenaAndTdd() {
     tddImplementBouncePrompts: [],
     criticReviewToolNames: null,
     criticReviewMessageCount: 0,
+    resumeStep1Calls: 0,
+    resumeStep2Calls: 0,
+    resumeStep2ReadContent: "",
+    secretaryPromptTexts: [],
+    listTopicsToolResult: null,
   };
 
   const fixture = await startOpenAiFixture(async ({ req, res, body, model }) => {
     if (isSecretaryRequest(body)) {
+      const secText = extractLastUserText(body);
+      if (secText.includes("<desk-situation")) {
+        captured.secretaryPromptTexts.push(secText);
+      }
+      const msgs = Array.isArray(body?.messages) ? body.messages : [];
+      if (hasToolResultInCurrentTurn(msgs)) {
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          const m = msgs[i];
+          if (
+            m?.role === "tool" &&
+            typeof m.content === "string" &&
+            m.content.includes("maxActiveCoworkers")
+          ) {
+            try {
+              captured.listTopicsToolResult = JSON.parse(m.content);
+            } catch {
+              // ignore parse failure
+            }
+            break;
+          }
+        }
+      }
       await handleDirectiveChatCompletion({ res, body, model });
       return;
     }
@@ -173,9 +200,75 @@ export default async function verifyWorkflowArenaAndTdd() {
     const lastUser = extractLastUserText(body);
     const afterTool = hasToolResultInCurrentTurn(messages);
 
-    // Scenario 4: Crash hang
+    // Scenario 4 / Cancel: Crash hang
     if (lastUser.includes("TAG_CRASH_HANG")) {
       sseHang(req, res, 30_000);
+      return;
+    }
+
+    // Scenario 3B: Resume from succeeded node snapshot + optional HumanGate dual paths
+    if (lastUser.includes("TAG_RESUME_STEP1")) {
+      if (!afterTool) {
+        captured.resumeStep1Calls += 1;
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "write_project_file",
+              arguments: { path: "src/step1.txt", content: "STEP1_SAVED\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "步骤1已落沙箱。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_RESUME_STEP2")) {
+      if (!afterTool) {
+        captured.resumeStep2Calls += 1;
+        if (captured.resumeStep2Calls === 1) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "SIMULATED_STEP2_CRASH" } }));
+          return;
+        }
+        await sseToolCalls(
+          res,
+          [
+            { name: "read_project_file", arguments: { path: "src/step1.txt" } },
+            {
+              name: "write_project_file",
+              arguments: { path: "src/step2.txt", content: "STEP2_RESUMED\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      captured.resumeStep2ReadContent = JSON.stringify(messages);
+      await sseText(res, "步骤2续跑成功并复用步骤1快照。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_READONLY_NO_HUMANGATE")) {
+      await sseText(res, "纯只读巡检完成，无需人工门禁自动完结。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_AUTOPROMOTE_ON_VERIFY")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "write_project_file",
+              arguments: { path: "src/auto-promoted.txt", content: "AUTO_WAL_OK\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "已完成修改并交由 VerifyGate 自动落盘。", { model });
       return;
     }
 
@@ -246,7 +339,11 @@ export default async function verifyWorkflowArenaAndTdd() {
             [
               {
                 name: "write_project_file",
-                arguments: { path: "src/spec.txt", content: "compute() must return 77\n" },
+                arguments: { path: "src/hijack.mjs", content: "export const hacked = true;\n" },
+              },
+              {
+                name: "write_project_file",
+                arguments: { path: "tests/calc.spec.txt", content: "compute() must return 77\n" },
               },
             ],
             { model },
@@ -473,6 +570,76 @@ export default async function verifyWorkflowArenaAndTdd() {
       `both arena branches must pass VerifyGate, got ${JSON.stringify(arenaRun.branches)}`,
     );
 
+    // Verify Secretary <desk-situation> & list_topics expose active workflows and coworker quota
+    await pollUntil("secretary idle before inspect turn", async () => {
+      const s = await api("/api/v1/desk/sessions/secretary");
+      return s.status === 200 && s.body.latestRun?.status !== "running" ? true : null;
+    });
+    const prevSecPromptCount = captured.secretaryPromptTexts.length;
+    const inspectSecSend = await api("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      body: {
+        submissionId: randomUUID(),
+        text: "[[call:list_topics {}]] [[final:已核对项目与工作流状态。]]",
+      },
+    });
+    assert.equal(inspectSecSend.status, 200);
+    await pollUntil("secretary list_topics turn settled", async () => {
+      const s = await api("/api/v1/desk/sessions/secretary");
+      return s.status === 200 &&
+        s.body.latestRun?.status !== "running" &&
+        captured.secretaryPromptTexts.length > prevSecPromptCount &&
+        captured.listTopicsToolResult !== null
+        ? true
+        : null;
+    });
+    const latestSituationText = captured.secretaryPromptTexts.at(-1) ?? "";
+    assert(
+      latestSituationText.includes('coworkers="0/5"'),
+      `Secretary <desk-situation> must include coworkers="0/5": ${latestSituationText}`,
+    );
+    assert(
+      latestSituationText.includes(`<workflow id="${arenaRun.id}"`) &&
+        latestSituationText.includes('preset="arena-compare"') &&
+        latestSituationText.includes('status="waiting_human"') &&
+        latestSituationText.includes('stoppedByUser="false"'),
+      `Secretary <desk-situation> must include waiting_human <workflow> tag: ${latestSituationText}`,
+    );
+    assert(
+      Array.isArray(captured.listTopicsToolResult),
+      "list_topics tool result must be returned to Secretary",
+    );
+    const arenaTopicSummary = captured.listTopicsToolResult.find((t) => t.id === topicArena.id);
+    assert(arenaTopicSummary, "list_topics must include topicArena");
+    assert.equal(arenaTopicSummary.activeCoworkerCount, 0);
+    assert.equal(arenaTopicSummary.maxActiveCoworkers, 5);
+    assert(
+      arenaTopicSummary.workflows?.some(
+        (wf) => wf.workflowRunId === arenaRun.id && wf.status === "waiting_human",
+      ),
+      "list_topics workflows summary must include arenaRun",
+    );
+
+    // Verify workflow node first user messages carry sender_kind='workflow' (not 'user')
+    const arenaNodeWorkerId = arenaRun.nodeStates.prepare?.workerSessionId;
+    assert(arenaNodeWorkerId, "arena prepare node must bind a workerSessionId");
+    const arenaNodeSnap = await api(
+      `/api/v1/desk/sessions/${encodeURIComponent(arenaNodeWorkerId)}`,
+    );
+    assert.equal(arenaNodeSnap.status, 200);
+    const arenaFirstUserMsg = arenaNodeSnap.body.messages.find((m) => m.author === "user");
+    assert.equal(
+      arenaFirstUserMsg?.senderKind,
+      "workflow",
+      `workflow node input message senderKind must be 'workflow', got ${arenaFirstUserMsg?.senderKind}`,
+    );
+    const arenaDbSender = db
+      .prepare(
+        "SELECT sender_kind FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY position ASC LIMIT 1",
+      )
+      .get(arenaNodeWorkerId);
+    assert.equal(arenaDbSender?.sender_kind, "workflow");
+
     // Assert JoinNode(human_compare_pick) created EXACTLY 1 aggregated attention card (not 2!)
     const deskSnapArena = await api("/api/v1/desk");
     assert.equal(deskSnapArena.status, 200);
@@ -593,6 +760,20 @@ export default async function verifyWorkflowArenaAndTdd() {
       captured.tddImplementBouncePrompts[0].includes("EXPECTED_77_GOT_13"),
       "LoopEdge must inject failing script error tail into retry prompt",
     );
+    const tddImplMsgRows = db
+      .prepare(
+        "SELECT sender_kind FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY position ASC",
+      )
+      .all(tddNodeStates.implement.workerSessionId);
+    assert.equal(
+      tddImplMsgRows.length,
+      2,
+      "implement node must have initial + bounce user messages",
+    );
+    assert(
+      tddImplMsgRows.every((r) => r.sender_kind === "workflow"),
+      `all workflow node user messages must have sender_kind='workflow', got ${JSON.stringify(tddImplMsgRows)}`,
+    );
 
     // Verify sessionSlot: "critic" reused exact same threadId with readonly_shared ToolGate
     assert(tddSlotThreads.critic, "slot_threads_json must record critic slot");
@@ -628,8 +809,9 @@ export default async function verifyWorkflowArenaAndTdd() {
       await readFile(join(wsTdd, "src", "calc.mjs"), "utf8"),
       "export const compute = () => 77;\n",
     );
+    assert.equal(existsSync(join(wsTdd, "src", "hijack.mjs")), false);
     assert.equal(
-      await readFile(join(wsTdd, "src", "spec.txt"), "utf8"),
+      await readFile(join(wsTdd, "tests", "calc.spec.txt"), "utf8"),
       "compute() must return 77\n",
     );
 
@@ -821,6 +1003,205 @@ export default async function verifyWorkflowArenaAndTdd() {
     assert.equal(shadowCards.length, 1, "green shadow-self-heal must create 1 attention card");
     assert.equal(shadowCards[0].type, "READY_FOR_REVIEW");
     assert.equal(shadowCards[0].payload.workflowRunId, shadowPassRunId);
+
+    // =========================================================================
+    // 3B. Cascading cancel_workflow + resume_workflow + optional HumanGate dual paths
+    // =========================================================================
+    // (a) cancel_workflow cascading abort + sandbox cleanup + stoppedByUser = true
+    const cancelDispatch = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicShadow.id,
+        presetId: "shadow-self-heal",
+        title: "级联终止验证",
+        prompt: "TAG_CRASH_HANG 挂起等待级联取消",
+        verifyCommand: "node verify-heal.mjs",
+      },
+    });
+    assert.equal(cancelDispatch.status, 200);
+    const cancelRunId = cancelDispatch.body.workflowRun.id;
+    const cancelSnap = await pollUntil("cancelable workflow sandbox created", () => {
+      const row = db
+        .prepare(
+          "SELECT sandbox_rel_dir FROM snapshots WHERE workflow_run_id = ? AND sandbox_mode = 'cow_isolated' AND sandbox_rel_dir IS NOT NULL LIMIT 1",
+        )
+        .get(cancelRunId);
+      return row && existsSync(String(row.sandbox_rel_dir)) ? row : null;
+    });
+    const cancelSandboxDir = String(cancelSnap.sandbox_rel_dir);
+    const cancelRes = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: { action: "cancel_workflow", workflowRunId: cancelRunId },
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.body.workflowRun.status, "cancelled");
+    assert.equal(cancelRes.body.workflowRun.stoppedByUser, true);
+    assert.equal(
+      existsSync(cancelSandboxDir),
+      false,
+      "cancel_workflow must immediately clean up unpromoted temporary sandbox",
+    );
+
+    // (b) Read-only workflow without HumanGate finishes directly as completed
+    const roNoGateRes = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicShadow.id,
+        blueprint: {
+          id: "ro-no-gate",
+          title: "无人工门禁只读流",
+          entryNodeId: "inspect",
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "inspect",
+              title: "只读巡检",
+              agentType: "scout",
+              sandboxMode: "readonly_shared",
+              promptTemplate: "TAG_READONLY_NO_HUMANGATE",
+            },
+          ],
+          edges: [],
+        },
+      },
+    });
+    assert.equal(roNoGateRes.status, 200);
+    const roNoGateDone = await pollUntil("readonly workflow auto-completed", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicShadow.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === roNoGateRes.body.workflowRun.id);
+      return run?.status === "completed" ? run : null;
+    });
+    assert.equal(roNoGateDone.status, "completed");
+
+    // (c) autoPromoteOnVerify: true without HumanGate atomically promotes via WAL when VerifyGate exits 0
+    const autoPromoRes = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicShadow.id,
+        blueprint: {
+          id: "auto-promo-no-gate",
+          title: "验证通过自动落盘流",
+          entryNodeId: "impl",
+          autoPromoteOnVerify: true,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "impl",
+              title: "隔离修改",
+              agentType: "worker",
+              sandboxMode: "cow_isolated",
+              promptTemplate: "TAG_AUTOPROMOTE_ON_VERIFY",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_file",
+              title: "文件实证",
+              gate: { kind: "files_exist", paths: ["src/auto-promoted.txt"] },
+              onFail: "escalate",
+            },
+          ],
+          edges: [{ kind: "next", edgeId: "e1", fromNodeId: "impl", toNodeId: "verify_file" }],
+        },
+      },
+    });
+    assert.equal(autoPromoRes.status, 200);
+    const autoPromoDone = await pollUntil("autoPromoteOnVerify workflow completed", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicShadow.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === autoPromoRes.body.workflowRun.id);
+      return run?.status === "completed" ? run : null;
+    });
+    assert.equal(autoPromoDone.status, "completed");
+    assert(autoPromoDone.mergedCheckpointId, "autoPromoteOnVerify must create WAL checkpoint");
+    assert.equal(
+      await readFile(join(wsShadow, "src", "auto-promoted.txt"), "utf8"),
+      "AUTO_WAL_OK\n",
+    );
+
+    // (d) resume_workflow continues failed workflow from succeeded node snapshot without re-running step 1
+    const resumeDispatch = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicShadow.id,
+        blueprint: {
+          id: "resume-two-step",
+          title: "断点续跑验证流",
+          entryNodeId: "step1",
+          autoPromoteOnVerify: true,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "step1",
+              title: "首步落快照",
+              agentType: "worker",
+              sandboxMode: "cow_isolated",
+              promptTemplate: "TAG_RESUME_STEP1",
+            },
+            {
+              kind: "task",
+              nodeId: "step2",
+              title: "次步续跑",
+              agentType: "worker",
+              sandboxMode: "cow_isolated",
+              promptTemplate: "TAG_RESUME_STEP2",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_step2",
+              title: "续跑实证",
+              gate: { kind: "files_exist", paths: ["src/step2.txt"] },
+              onFail: "escalate",
+            },
+          ],
+          edges: [
+            { kind: "next", edgeId: "e12", fromNodeId: "step1", toNodeId: "step2" },
+            { kind: "next", edgeId: "e2v", fromNodeId: "step2", toNodeId: "verify_step2" },
+          ],
+        },
+      },
+    });
+    assert.equal(resumeDispatch.status, 200);
+    const resumeRunId = resumeDispatch.body.workflowRun.id;
+    await pollUntil("resume workflow failed on step2 first attempt", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicShadow.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === resumeRunId);
+      return run?.status === "failed" ? run : null;
+    });
+    assert.equal(captured.resumeStep1Calls, 1);
+
+    const resumeAction = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: { action: "resume_workflow", workflowRunId: resumeRunId },
+    });
+    assert.equal(resumeAction.status, 200);
+    const resumedDone = await pollUntil("resumed workflow completed", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicShadow.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === resumeRunId);
+      return run?.status === "completed" ? run : null;
+    });
+    assert.equal(resumedDone.status, "completed");
+    assert.equal(
+      captured.resumeStep1Calls,
+      1,
+      "resume_workflow must NOT re-run already passed step1",
+    );
+    assert(
+      captured.resumeStep2ReadContent.includes("STEP1_SAVED"),
+      "resumed step2 must inherit step1 snapshot contents",
+    );
+    assert.equal(await readFile(join(wsShadow, "src", "step1.txt"), "utf8"), "STEP1_SAVED\n");
+    assert.equal(await readFile(join(wsShadow, "src", "step2.txt"), "utf8"), "STEP2_RESUMED\n");
 
     // =========================================================================
     // 4. Startup Crash Recovery over SQLite with an in-progress workflow_runs row

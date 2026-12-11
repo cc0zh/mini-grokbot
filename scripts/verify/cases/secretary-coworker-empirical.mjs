@@ -401,7 +401,6 @@ export default async function verifySecretaryCoworkerEmpirical() {
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws,
-        stages: ["设计", "开发", "验收"],
       });
       service.desk.store.createTopic({
         id: "topic-manual",
@@ -410,7 +409,6 @@ export default async function verifySecretaryCoworkerEmpirical() {
         autoDispatch: false,
         memoryDoc: "",
         workspacePath: ws,
-        stages: ["方案", "上线"],
       });
     });
 
@@ -636,24 +634,27 @@ export default async function verifySecretaryCoworkerEmpirical() {
       topicId: "topic-manual",
     });
     assert.equal(createdSession.status, 201);
-    let currentSessionId = createdSession.json.id;
+    assert.equal(createdSession.json.sessionKind, "coworker");
+    const currentSessionId = createdSession.json.id;
+    let prevHandoffSummary = createdSession.json.handoffSummary ?? null;
 
     const sendAndWaitRoll = async (text) => {
-      const parentId = currentSessionId;
-      const send = await api("POST", `/api/v1/desk/sessions/${parentId}/messages`, {
+      const send = await api("POST", `/api/v1/desk/sessions/${currentSessionId}/messages`, {
         submissionId: randomUUID(),
         topicId: "topic-manual",
         text,
       });
       assert.equal(send.status, 200);
-      const child = await waitUntil(async () => {
+      const rolled = await waitUntil(async () => {
         if (fixtureError) throw fixtureError;
-        const snap = await api("GET", "/api/v1/desk");
-        return snap.json.standaloneSessions.find((s) => s.parentThreadId === parentId);
+        const snap = await api("GET", `/api/v1/desk/sessions/${currentSessionId}`);
+        if (snap.json.latestRun?.status === "running") return null;
+        const nextSummary = snap.json.session?.handoffSummary ?? null;
+        return nextSummary && nextSummary !== prevHandoffSummary ? snap.json.session : null;
       }, 8_000);
-      assert(child, `session ${parentId} must roll into child session`);
-      currentSessionId = child.id;
-      return child;
+      assert(rolled, `session ${currentSessionId} must complete in-place rolling handoff`);
+      prevHandoffSummary = rolled.handoffSummary;
+      return rolled;
     };
 
     const roll1 = await sendAndWaitRoll(
@@ -690,7 +691,6 @@ export default async function verifySecretaryCoworkerEmpirical() {
         autoDispatch: true,
         memoryDoc: "",
         workspacePath: ws,
-        stages: ["巡检"],
       });
     });
     const schedCreate = await api("POST", "/api/v1/desk/schedules", {

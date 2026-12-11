@@ -27,6 +27,7 @@ import {
 } from "../contracts/index.js";
 import { canonicalizeExecArgv } from "./exec-argv.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
+import { validateBlueprintAgentAndSandboxConstraints } from "./workflow-yaml.js";
 
 const SETTLED_STATUSES = new Set<string>(["passed", "failed", "dropped", "skipped"]);
 
@@ -36,6 +37,8 @@ const BASE_NODE_STATE: Omit<WorkflowNodeRuntimeState, "nodeId" | "branchKey" | "
   workerSessionId: null,
   verifyReceiptId: null,
   verifySummary: "",
+  verifyStdout: "",
+  verifyStderr: "",
   errorMessage: null,
   bounceCount: 0,
   subagentCount: 0,
@@ -84,6 +87,7 @@ function collectReachable(
 }
 
 interface IndexedBlueprint {
+  readonly autoPromoteOnVerify: boolean;
   readonly nodeById: Map<string, WorkflowNode>;
   readonly fwdAdj: Map<string, string[]>;
   readonly revAdj: Map<string, string[]>;
@@ -118,7 +122,15 @@ function indexBlueprint(blueprint: WorkflowBlueprint): IndexedBlueprint {
       loopEdges.push(edge);
     }
   });
-  return { nodeById, fwdAdj, revAdj, nextEdges, forkEdges, loopEdges };
+  return {
+    autoPromoteOnVerify: Boolean(blueprint.autoPromoteOnVerify),
+    nodeById,
+    fwdAdj,
+    revAdj,
+    nextEdges,
+    forkEdges,
+    loopEdges,
+  };
 }
 
 function validateVerifyGateNode(
@@ -372,6 +384,7 @@ function validateBlueprint(
   const errors: WorkflowValidationError[] = [];
   const topicPacks = topicCapabilityPacks ? new Set(topicCapabilityPacks) : null;
   const nodeById = validateStructure(blueprint, topicPacks, errors);
+  validateBlueprintAgentAndSandboxConstraints(blueprint, errors);
   validateEdges(blueprint, nodeById, errors);
   const idx = indexBlueprint(blueprint);
   if (hasForwardCycle(idx)) {
@@ -679,12 +692,13 @@ function advanceForwardEdges(
   }
   const outNext = idx.nextEdges.filter((e) => e.fromNodeId === completedNodeId);
   if (outNext.length === 0) {
-    const effects: WorkflowEffect[] = snapshotId
-      ? [
-          { kind: "promote_snapshot", snapshotId, branchKey },
-          { kind: "complete_run", winningSnapshotId: snapshotId },
-        ]
-      : [{ kind: "complete_run", winningSnapshotId: null }];
+    const effects: WorkflowEffect[] =
+      snapshotId && idx.autoPromoteOnVerify
+        ? [
+            { kind: "promote_snapshot", snapshotId, branchKey },
+            { kind: "complete_run", winningSnapshotId: snapshotId },
+          ]
+        : [{ kind: "complete_run", winningSnapshotId: null }];
     return { nextRunStatus: "completed", effects };
   }
   const effects: WorkflowEffect[] = [];
@@ -882,6 +896,8 @@ function advanceAfterNode(input: WorkflowAdvanceInput): WorkflowAdvanceResult {
         status: silentDrop ? "dropped" : "failed",
         snapshotId: outcome.snapshotId,
         verifyReceiptId: outcome.receiptId ?? null,
+        verifyStdout: outcome.stdout ?? "",
+        verifyStderr: outcome.stderr ?? "",
         errorMessage: outcome.reason,
         endedAt: nowIso,
       },
@@ -908,6 +924,8 @@ function advanceAfterNode(input: WorkflowAdvanceInput): WorkflowAdvanceResult {
         snapshotId: outcome.snapshotId,
         verifyReceiptId: outcome.receiptId,
         verifySummary: outcome.summary,
+        verifyStdout: outcome.stdout ?? "",
+        verifyStderr: outcome.stderr ?? "",
         errorMessage: null,
         endedAt: nowIso,
       },

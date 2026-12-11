@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+  CapabilityPackId,
   WorkflowBlueprint,
   WorkflowEffect,
   WorkflowNode,
@@ -7,7 +8,10 @@ import type {
   WorkflowNodeRuntimeState,
   WorkflowPresetBuildArgs,
   WorkflowPresetId,
+  WorkflowPresetSource,
   WorkflowRunSummary,
+  WorkflowTriggerSource,
+  WorkflowValidationError,
 } from "../contracts/index.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import { WORKFLOW_PRESETS } from "../governance/workflow-presets.js";
@@ -16,9 +20,12 @@ import type { DeskStore } from "../state/desk-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { promoteSnapshotOp, refreshSnapshotStateOp } from "./snapshot-operations.js";
 import {
+  abortWorkflowRunController,
   collectRunSnapshotIds,
   collectRunWorkerIds,
+  deliverWorkflowBoundaryNotice,
   dropRunSnapshots,
+  ensureWorkflowRunSignal,
   processWorkflowEffects,
   resolveWorkflowAttentionInTx,
   withRunLock,
@@ -27,7 +34,7 @@ import {
 const REVIEW_REJECT_RE = /(?:\bREJECTED\b|\bCHANGES_REQUESTED\b|不通过|打回|驳回)/i;
 
 export interface DispatchWorkflowInput {
-  readonly topicId: string;
+  readonly topicId?: string;
   readonly presetId?: WorkflowPresetId;
   readonly blueprint?: WorkflowBlueprint;
   readonly title?: string;
@@ -38,22 +45,16 @@ export interface DispatchWorkflowInput {
   readonly args?: Record<string, unknown>;
   readonly originSessionId?: string | null;
   readonly originMessageId?: string | null;
+  readonly triggerSource?: WorkflowTriggerSource;
+  readonly scheduleId?: string | null;
 }
 
-function resolveBlueprintFromInput(
+function buildPresetArgsFromInput(
   input: DispatchWorkflowInput,
-): { ok: true; blueprint: WorkflowBlueprint; presetId: WorkflowPresetId | null } | { ok: false } {
-  if (input.blueprint) {
-    const title = input.title?.trim() || input.blueprint.title;
-    return {
-      ok: true,
-      blueprint: { ...input.blueprint, title },
-      presetId: input.presetId ?? null,
-    };
-  }
-  if (!input.presetId) return { ok: false };
+  topicCapabilityPacks: readonly CapabilityPackId[],
+): WorkflowPresetBuildArgs {
   const rawArgs = (input.args ?? {}) as Record<string, unknown>;
-  const presetArgs: WorkflowPresetBuildArgs = {
+  return {
     ...(typeof rawArgs.title === "string" ? { title: rawArgs.title } : {}),
     ...(typeof rawArgs.prompt === "string" ? { prompt: rawArgs.prompt } : {}),
     ...(typeof rawArgs.verifyCommand === "string" ? { verifyCommand: rawArgs.verifyCommand } : {}),
@@ -64,11 +65,45 @@ function resolveBlueprintFromInput(
     ...(input.verifyCommand ? { verifyCommand: input.verifyCommand } : {}),
     ...(input.branches ? { branches: input.branches } : {}),
     ...(input.maxBounces !== undefined ? { maxBounces: input.maxBounces } : {}),
+    capabilityPacks: topicCapabilityPacks,
   };
+}
+
+function resolveBlueprintFromInput(
+  input: DispatchWorkflowInput,
+  workspacePath: string,
+  topicCapabilityPacks: readonly CapabilityPackId[],
+):
+  | {
+      ok: true;
+      blueprint: WorkflowBlueprint;
+      presetId: WorkflowPresetId | null;
+      presetSource: WorkflowPresetSource;
+    }
+  | { ok: false; errors?: readonly WorkflowValidationError[] } {
+  if (input.blueprint) {
+    const title = input.title?.trim() || input.blueprint.title;
+    return {
+      ok: true,
+      blueprint: { ...input.blueprint, title },
+      presetId: input.presetId ?? null,
+      presetSource: "builtin",
+    };
+  }
+  if (!input.presetId) return { ok: false };
+  const resolved = WORKFLOW_PRESETS.resolve({
+    presetId: input.presetId,
+    workspacePath,
+    ...(input.args ? { args: input.args } : {}),
+    presetArgs: buildPresetArgsFromInput(input, topicCapabilityPacks),
+    topicCapabilityPacks,
+  });
+  if (!resolved.ok) return { ok: false, errors: resolved.errors };
   return {
     ok: true,
-    blueprint: WORKFLOW_PRESETS.build(input.presetId, presetArgs),
-    presetId: input.presetId,
+    blueprint: resolved.blueprint,
+    presetId: resolved.presetId,
+    presetSource: resolved.presetSource,
   };
 }
 
@@ -79,12 +114,20 @@ export function dispatchWorkflowOp(
   | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
   | { status: 400; code: "invalid_request"; errors?: readonly unknown[] }
   | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
-  const topic = ctx.store.transaction(() => ctx.store.getTopic(input.topicId), "BEGIN");
+  const targetTopicId = input.topicId?.trim();
+  if (!targetTopicId) return { status: 404, code: "topic_not_found" };
+  const topic = ctx.store.transaction(() => ctx.store.getTopic(targetTopicId), "BEGIN");
   if (!topic) return { status: 404, code: "topic_not_found" };
   if (!topic.workspacePath) return { status: 404, code: "workspace_not_bound" };
 
-  const resolved = resolveBlueprintFromInput(input);
-  if (!resolved.ok) return { status: 400, code: "invalid_request" };
+  const resolved = resolveBlueprintFromInput(input, topic.workspacePath, topic.capabilityPackIds);
+  if (!resolved.ok) {
+    return {
+      status: 400,
+      code: "invalid_request",
+      ...(resolved.errors ? { errors: resolved.errors } : {}),
+    };
+  }
 
   const validation = WorkflowKernel.validateBlueprint(resolved.blueprint, topic.capabilityPackIds);
   if (!validation.ok) return { status: 400, code: "invalid_request", errors: validation.errors };
@@ -109,6 +152,9 @@ export function dispatchWorkflowOp(
       originSessionId: input.originSessionId ?? null,
       originMessageId: input.originMessageId ?? null,
       presetId: resolved.presetId,
+      presetSource: resolved.presetSource,
+      triggerSource: input.triggerSource ?? "manual",
+      scheduleId: input.scheduleId ?? null,
       title: resolved.blueprint.title,
       blueprint: resolved.blueprint,
       status: "running",
@@ -143,6 +189,7 @@ export function dispatchWorkflowOp(
           ]
         : [];
 
+  ensureWorkflowRunSignal(ctx, runId);
   ctx.emitUpdate("workflow_updated", { topicId: topic.id });
   ctx.runGuarded("workflow_start", () =>
     withRunLock(ctx, runId, () => processWorkflowEffects(ctx, runId, initialEffects)),
@@ -262,7 +309,11 @@ export function promoteWorkflowBranchOp(
     intentSummary: `采纳工作流分支「${input.branchKey}」：${run.title}`,
   });
   if (!promo.ok) {
-    if (promo.code === "snapshot_conflict" || promo.code === "invalid_snapshot_status") {
+    if (
+      promo.code === "snapshot_conflict" ||
+      promo.code === "invalid_snapshot_status" ||
+      promo.code === "readonly_sandbox_violation"
+    ) {
       return { status: 409, code: "workflow_conflict" };
     }
     return {
@@ -285,6 +336,13 @@ export function promoteWorkflowBranchOp(
   });
   ctx.emitUpdate("attention_updated", { topicId: run.topicId });
   ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+  deliverWorkflowBoundaryNotice(
+    ctx,
+    run.id,
+    "completed",
+    `人工裁决已采纳分支「${input.branchKey}」（Checkpoint ${promo.checkpoint.id.slice(0, 8)}）。`,
+    { checkpointId: promo.checkpoint.id, wakeSecretary: false },
+  );
   return { status: 200, data: { workflowRun: summary, checkpointId: promo.checkpoint.id } };
 }
 
@@ -300,10 +358,26 @@ export function cancelWorkflowOp(
   );
   if (!run) return { status: 404, code: "workflow_not_found" };
 
+  abortWorkflowRunController(ctx, run.id);
   const workerIds = collectRunWorkerIds(run);
   for (const wid of workerIds) {
-    ctx.liveHandles.abort(wid, new Error("workflow_canceled"));
+    ctx.liveHandles.abort(wid, new Error("workflow_cancelled"));
   }
+  const nowIso = new Date().toISOString();
+  const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {};
+  for (const [k, ns] of Object.entries(run.nodeStates)) {
+    nextNodeStates[k] =
+      ns.status === "running" || ns.status === "pending" || ns.status === "waiting_human"
+        ? {
+            ...ns,
+            status: "cancelled",
+            errorMessage: "stopped_by_user",
+            endedAt: nowIso,
+            updatedAt: nowIso,
+          }
+        : ns;
+  }
+
   const summary = ctx.store.transaction(() => {
     for (const wid of workerIds) {
       if (ctx.store.getWorkerSession(wid)) {
@@ -313,13 +387,100 @@ export function cancelWorkflowOp(
         });
       }
     }
+    const targetThread = run.originSessionId ?? "secretary";
+    for (const b of ["waiting_human", "completed", "failed"]) {
+      ctx.store.mailbox.deleteParentNotice(targetThread, `workflow:${run.id}:${b}`);
+      ctx.store.mailbox.deleteParentNotice("secretary", `workflow:${run.id}:${b}`);
+    }
     resolveWorkflowAttentionInTx(ctx.store, run.topicId, run.id, "dismissed");
-    ctx.store.workflows.saveTransition({ runId: run.id, status: "canceled" });
+    ctx.store.workflows.saveTransition({
+      runId: run.id,
+      nodeStates: nextNodeStates,
+      status: "cancelled",
+      stoppedByUser: true,
+      updatedAt: nowIso,
+    });
     return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
   });
   dropRunSnapshots(ctx, run);
   ctx.emitUpdate("attention_updated", { topicId: run.topicId });
   ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+  return { status: 200, data: { workflowRun: summary, checkpointId: null } };
+}
+
+export function resumeWorkflowOp(
+  ctx: DeskRuntimeContext,
+  input: { workflowRunId: string },
+):
+  | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
+  | { status: 404; code: "workflow_not_found" | "topic_not_found" | "workspace_not_bound" }
+  | { status: 409; code: "workflow_not_failed" | "no_resumable_nodes" } {
+  const run = ctx.store.transaction(
+    () => ctx.store.workflows.getById(input.workflowRunId),
+    "BEGIN",
+  );
+  if (!run) return { status: 404, code: "workflow_not_found" };
+  if (run.status !== "failed") return { status: 409, code: "workflow_not_failed" };
+  const topic = ctx.store.transaction(() => ctx.store.getTopic(run.topicId), "BEGIN");
+  if (!topic) return { status: 404, code: "topic_not_found" };
+  if (!topic.workspacePath) return { status: 404, code: "workspace_not_bound" };
+
+  const effectsToRun: WorkflowEffect[] = [];
+  const nextStates: Record<string, WorkflowNodeRuntimeState> = { ...run.nodeStates };
+  const ts = new Date().toISOString();
+
+  for (const [key, ns] of Object.entries(run.nodeStates)) {
+    if (ns.status !== "failed") continue;
+    const node = run.blueprint.nodes.find((n) => n.nodeId === ns.nodeId);
+    if (!node || (node.kind !== "task" && node.kind !== "verify_gate")) continue;
+    const snap = ns.snapshotId ? ctx.store.snapshots.getById(ns.snapshotId) : null;
+    const effectiveSnapshotId = snap && snap.status !== "dropped" ? snap.id : run.rootSnapshotId;
+    nextStates[key] = {
+      ...ns,
+      status: "pending",
+      errorMessage: null,
+      endedAt: null,
+      updatedAt: ts,
+    };
+    effectsToRun.push(
+      node.kind === "task"
+        ? {
+            kind: "dispatch_task_node",
+            nodeId: node.nodeId,
+            branchKey: ns.branchKey,
+            snapshotId: effectiveSnapshotId,
+          }
+        : {
+            kind: "run_host_verify",
+            nodeId: node.nodeId,
+            branchKey: ns.branchKey,
+            snapshotId: effectiveSnapshotId,
+          },
+    );
+  }
+
+  if (effectsToRun.length === 0) {
+    return { status: 409, code: "no_resumable_nodes" };
+  }
+
+  const summary = ctx.store.transaction(() => {
+    ctx.store.workflows.saveTransition({
+      runId: run.id,
+      status: "running",
+      stoppedByUser: false,
+      nodeStates: nextStates,
+      updatedAt: ts,
+    });
+    return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
+  });
+
+  ensureWorkflowRunSignal(ctx, run.id);
+  ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+  setImmediate(() =>
+    ctx.runGuarded("workflow_resume", () =>
+      withRunLock(ctx, run.id, () => processWorkflowEffects(ctx, run.id, effectsToRun)),
+    ),
+  );
   return { status: 200, data: { workflowRun: summary, checkpointId: null } };
 }
 

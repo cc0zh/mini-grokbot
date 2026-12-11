@@ -1,10 +1,18 @@
 import { z } from "zod";
-import type {
-  InspectReceiptInput,
-  ReplyWorkerAskInput,
-  ToolHandlerMap,
-  WorkerAskInput,
+import {
+  capabilityPackIdSchema,
+  type InspectReceiptInput,
+  type ReplyWorkerAskInput,
+  type SpawnSubagentInput,
+  type SpawnSubagentResult,
+  type ToolHandlerMap,
+  type WorkerAskInput,
 } from "../contracts/index.js";
+import {
+  canonicalizeExecArgv,
+  type ExecArgvErrorCode,
+  parseShellFreeArgv,
+} from "../governance/exec-argv.js";
 
 const inspectReceiptArgs = z.strictObject({
   receipt_id: z.string().trim().min(1).max(64),
@@ -45,6 +53,38 @@ const replyWorkerAskArgs = z.strictObject({
   escalationNote: z.string().trim().min(1).max(1200).optional(),
 });
 
+const subagentTypeEnum = z.enum(["scout", "worker", "reviewer", "tester"]);
+
+const spawnSubagentArgs = z.strictObject({
+  mode: z.enum(["scout", "subworker"]).optional(),
+  agentType: subagentTypeEnum.optional(),
+  brief: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine((text) => !text.includes("\0"), "brief cannot contain NUL"),
+  prompt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(4000)
+    .refine((text) => !text.includes("\0"), "prompt cannot contain NUL"),
+  packs: z
+    .array(capabilityPackIdSchema)
+    .max(4)
+    .refine((ids) => new Set(ids).size === ids.length, "packs must not contain duplicates")
+    .optional(),
+  verifyCommand: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .refine((text) => !text.includes("\0"), "verifyCommand cannot contain NUL")
+    .optional(),
+  writeScope: z.array(z.string().trim().min(1).max(200)).max(32).optional(),
+});
+
 export const RECEIPT_TOOL_SCHEMAS = {
   inspectReceipt: z.toJSONSchema(inspectReceiptArgs, { io: "input" }),
   ask: z.toJSONSchema(askArgs, { io: "input" }),
@@ -52,6 +92,7 @@ export const RECEIPT_TOOL_SCHEMAS = {
   sessionActivity: z.toJSONSchema(sessionActivityArgs, { io: "input" }),
   sessionRead: z.toJSONSchema(sessionReadArgs, { io: "input" }),
   replyWorkerAsk: z.toJSONSchema(replyWorkerAskArgs, { io: "input" }),
+  spawnSubagent: z.toJSONSchema(spawnSubagentArgs, { io: "input" }),
 };
 
 export const RECEIPT_TOOL_PARSERS = {
@@ -61,6 +102,7 @@ export const RECEIPT_TOOL_PARSERS = {
   sessionActivity: (args: unknown) => sessionActivityArgs.parse(args),
   sessionRead: (args: unknown) => sessionReadArgs.parse(args),
   replyWorkerAsk: (args: unknown) => replyWorkerAskArgs.parse(args),
+  spawnSubagent: (args: unknown) => spawnSubagentArgs.parse(args),
 };
 
 export interface ReceiptToolRuntimeContext {
@@ -83,6 +125,7 @@ export interface ReceiptToolRuntimeContext {
     offset?: number;
   }): unknown;
   replyWorkerAsk?(input: ReplyWorkerAskInput): unknown;
+  spawnSubagent?(input: SpawnSubagentInput): Promise<SpawnSubagentResult> | SpawnSubagentResult;
 }
 
 export async function runInspectReceiptTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
@@ -194,4 +237,77 @@ export async function runReplyWorkerAskTool(ctx: ReceiptToolRuntimeContext, args
       (result as { ok?: boolean; accepted?: boolean }).ok === false ||
       (result as { accepted?: boolean }).accepted === false,
   };
+}
+
+function validateVerifyCommand(
+  rawCommand: string,
+): { ok: true } | { ok: false; code: ExecArgvErrorCode; reason: string } {
+  const parsed = parseShellFreeArgv(rawCommand);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      code: parsed.code,
+      reason: "verifyCommand rejects shell metacharacters or malformed quotes.",
+    };
+  }
+  const canonical = canonicalizeExecArgv(rawCommand);
+  if (!canonical.ok) {
+    return {
+      ok: false,
+      code: canonical.code,
+      reason: canonical.message,
+    };
+  }
+  return { ok: true };
+}
+
+function formatSpawnResult(result: SpawnSubagentResult) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+    details: result,
+    isError: !result.accepted,
+  };
+}
+
+export async function runSpawnSubagentTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
+  await ctx.beforeToolExecution?.("spawn_subagent");
+  const parsed = spawnSubagentArgs.parse(args);
+  const resolvedAgentType = parsed.agentType ?? (parsed.mode === "subworker" ? "worker" : "scout");
+  const isReadOnlyRole = resolvedAgentType === "scout" || resolvedAgentType === "reviewer";
+  const resolvedMode = parsed.mode ?? (isReadOnlyRole ? "scout" : "subworker");
+
+  if (parsed.verifyCommand !== undefined) {
+    if (resolvedMode === "scout" || isReadOnlyRole) {
+      return formatSpawnResult({
+        accepted: false,
+        code: "invalid_command",
+        reason: "scout/reviewer mode is read-only and does not support verifyCommand.",
+      });
+    }
+    const checked = validateVerifyCommand(parsed.verifyCommand);
+    if (!checked.ok) {
+      return formatSpawnResult({
+        accepted: false,
+        code: checked.code,
+        reason: checked.reason,
+      });
+    }
+  }
+
+  const input: SpawnSubagentInput = {
+    mode: resolvedMode,
+    agentType: resolvedAgentType,
+    brief: parsed.brief,
+    prompt: parsed.prompt,
+    ...(parsed.packs !== undefined ? { packs: parsed.packs } : {}),
+    ...(parsed.verifyCommand !== undefined ? { verifyCommand: parsed.verifyCommand } : {}),
+    ...(parsed.writeScope !== undefined ? { writeScope: parsed.writeScope } : {}),
+  };
+
+  const fn = ctx.toolHandlers?.spawn_subagent ?? ctx.spawnSubagent;
+  if (!fn) {
+    return formatSpawnResult({ accepted: false, code: "unavailable" });
+  }
+  const rawResult = (await fn(input)) as SpawnSubagentResult;
+  return formatSpawnResult(rawResult);
 }

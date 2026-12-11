@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { contractId, scheduleSchema, standaloneSessionSchema } from "./domain.js";
+import { contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
 import {
   createTopicBodySchema,
   deskBrowseDirectoriesResponseSchema,
@@ -92,6 +92,16 @@ export const deskCancelWorkflowActionSchema = z.strictObject({
   workflowRunId: id,
 });
 
+export const deskResumeWorkflowActionSchema = z.strictObject({
+  action: z.literal("resume_workflow"),
+  workflowRunId: id,
+});
+
+export const deskDismissCoworkerActionSchema = z.strictObject({
+  action: z.literal("dismiss_coworker"),
+  workerId: id,
+});
+
 export const deskActionBodySchema = z.union([
   z.strictObject({
     action: z.literal("resolve_attention"),
@@ -99,7 +109,12 @@ export const deskActionBodySchema = z.union([
     decision: deskResolveAttentionDecisionSchema,
     note: z.string().trim().max(500).optional(),
   }),
-  z.strictObject({ action: z.literal("stop_worker"), workerId: id }),
+  z.strictObject({
+    action: z.literal("stop_worker"),
+    workerId: id,
+    dismiss: z.boolean().optional(),
+  }),
+  deskDismissCoworkerActionSchema,
   z.strictObject({
     action: z.literal("handoff_session"),
     threadId: id,
@@ -148,6 +163,7 @@ export const deskActionBodySchema = z.union([
   deskDispatchWorkflowActionSchema,
   deskPromoteWorkflowBranchActionSchema,
   deskCancelWorkflowActionSchema,
+  deskResumeWorkflowActionSchema,
 ]);
 
 export const deskMutateMemoryBodySchema = z.union([
@@ -240,7 +256,12 @@ export const httpEndpoints = {
     method: "POST",
     path: "/api/v1/desk/sessions",
     request: { headers: privateHeaders, params: null, body: deskCreateSessionBodySchema },
-    json: { 201: standaloneSessionSchema, ...mutationErrors, 404: apiError("topic_not_found") },
+    json: {
+      201: workerSessionSchema,
+      ...mutationErrors,
+      404: apiError("topic_not_found"),
+      409: apiError("coworker_cap_exceeded"),
+    },
   },
   deskSession: {
     method: "GET",
@@ -256,7 +277,7 @@ export const httpEndpoints = {
       200: deskSendMessageResponseSchema,
       ...mutationErrors,
       404: apiError("thread_not_found"),
-      409: apiError("thread_busy", "submission_conflict"),
+      409: apiError("thread_busy", "submission_conflict", "coworker_dismissed"),
     },
   },
   deskAction: {
@@ -277,7 +298,7 @@ export const httpEndpoints = {
         deskWorkflowActionResponseSchema,
       ]),
       ...mutationErrors,
-      403: apiError("desk_meta_forbidden"),
+      403: apiError("desk_meta_forbidden", "readonly_sandbox_violation"),
       404: apiError(
         "attention_not_found",
         "worker_not_found",
@@ -297,6 +318,7 @@ export const httpEndpoints = {
         "topic_not_found",
         "handoff_not_supported",
         "worker_running",
+        "coworker_cap_exceeded",
         "workflow_conflict",
         "workflow_invalid_state",
         "live_workspace_drift",

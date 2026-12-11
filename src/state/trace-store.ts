@@ -26,8 +26,12 @@ interface RawThreadRow {
   id: string;
   name: string;
   session_kind: SessionKind;
+  agent_type: import("../contracts/index.js").AgentType;
   topic_id: string | null;
   parent_thread_id: string | null;
+  workflow_run_id: string | null;
+  workflow_node_id: string | null;
+  dismissed_at: number | null;
   worker_state: WorkerState | null;
   last_receipt_json: string | null;
   handoff_summary: string | null;
@@ -143,7 +147,8 @@ export class TraceStore {
   }): TraceSeedState {
     const row = this.db
       .prepare(
-        `SELECT id, name, session_kind, topic_id, parent_thread_id, worker_state,
+        `SELECT id, name, session_kind, agent_type, topic_id, parent_thread_id,
+                workflow_run_id, workflow_node_id, dismissed_at, worker_state,
                 last_receipt_json, handoff_summary, handoff_boundary_msg_id, meta_json,
                 auto_retry_count, run_epoch, created_at, updated_at
          FROM threads WHERE id = ?`,
@@ -164,8 +169,12 @@ export class TraceStore {
         id: row.id,
         name: row.name,
         sessionKind: row.session_kind,
+        agentType: row.agent_type,
         topicId: row.topic_id,
         parentThreadId: row.parent_thread_id,
+        workflowRunId: row.workflow_run_id,
+        workflowNodeId: row.workflow_node_id,
+        dismissedAt: row.dismissed_at,
         workerState: row.worker_state,
         lastReceipt,
         handoffSummary: row.handoff_summary ? decodeText(row.handoff_summary) : null,

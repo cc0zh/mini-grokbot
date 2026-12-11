@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { CapabilityPackId, WorkerReceipt } from "./domain.js";
-import { capabilityPackIdSchema } from "./tool-catalog.js";
+import { type AgentType, agentTypeSchema, capabilityPackIdSchema } from "./tool-catalog.js";
 import {
   type CheckpointFileChange,
   checkpointFileChangeSchema,
@@ -20,13 +20,21 @@ export const MAX_FORK_BRANCHES = 6;
 export const MAX_LOOP_BOUNCES = 5;
 export const SESSION_SLOT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const BRANCH_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
+export const WORKFLOW_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-export const workflowPresetIdSchema = z.enum([
+export const workflowBuiltinPresetIdSchema = z.enum([
   "arena-compare",
   "tdd-critic-loop",
   "parallel-research",
   "shadow-self-heal",
 ]);
+
+export const workflowPresetIdSchema = z
+  .string()
+  .regex(WORKFLOW_PRESET_ID_RE, "presetId must match /^[a-z0-9][a-z0-9_-]{0,63}$/");
+
+export const workflowTriggerSourceSchema = z.enum(["manual", "secretary", "schedule"]);
+export const workflowPresetSourceSchema = z.enum(["builtin", "project", "global"]);
 
 export const workflowRunStatusSchema = z.enum([
   "running",
@@ -34,7 +42,7 @@ export const workflowRunStatusSchema = z.enum([
   "completed",
   "dropped",
   "failed",
-  "canceled",
+  "cancelled",
 ]);
 
 export const workflowNodeKindSchema = z.enum(["task", "verify_gate", "join"]);
@@ -56,6 +64,7 @@ export const workflowNodeStatusSchema = z.enum([
   "waiting_human",
   "dropped",
   "skipped",
+  "cancelled",
 ]);
 
 export const workflowSessionSlotSchema = z
@@ -93,10 +102,12 @@ export const workflowTaskNodeSchema = z.strictObject({
   kind: z.literal("task"),
   nodeId: id,
   title: workflowNodeTitleSchema,
+  agentType: agentTypeSchema.default("worker"),
   promptTemplate: nonblankText,
   capabilityPacks: z.array(capabilityPackIdSchema).optional(),
   sandboxMode: snapshotSandboxModeSchema.optional(),
   sessionSlot: workflowSessionSlotSchema.optional(),
+  writeScope: z.array(nonblankText).max(32).optional(),
 });
 
 export const workflowVerifyGateNodeSchema = z.strictObject({
@@ -163,6 +174,7 @@ export const workflowBlueprintSchema = z.strictObject({
     message: "workflow blueprint title must be at most 80 characters",
   }),
   entryNodeId: id,
+  autoPromoteOnVerify: z.boolean().default(false),
   nodes: z.array(workflowNodeSchema).min(1).max(MAX_WORKFLOW_NODES),
   edges: z.array(workflowEdgeSchema),
 });
@@ -175,6 +187,8 @@ export const workflowNodeRuntimeStateSchema = z.strictObject({
   workerSessionId: id.nullable().default(null),
   verifyReceiptId: id.nullable().default(null),
   verifySummary: safeText.default(""),
+  verifyStdout: safeText.default(""),
+  verifyStderr: safeText.default(""),
   errorMessage: safeText.nullable().default(null),
   bounceCount: z.int().nonnegative().default(0),
   subagentCount: z.int().nonnegative().default(0),
@@ -190,6 +204,10 @@ export const workflowRunRecordSchema = z.strictObject({
   originSessionId: id.nullable().default(null),
   originMessageId: id.nullable().default(null),
   presetId: workflowPresetIdSchema.nullable().default(null),
+  presetSource: workflowPresetSourceSchema.default("builtin"),
+  triggerSource: workflowTriggerSourceSchema.default("manual"),
+  scheduleId: id.nullable().default(null),
+  stoppedByUser: z.boolean().default(false),
   title: nonblankText,
   blueprint: workflowBlueprintSchema,
   nodeStates: z.record(z.string().min(1), workflowNodeRuntimeStateSchema).default({}),
@@ -221,6 +239,10 @@ export const workflowRunSummarySchema = z.strictObject({
   topicId: id,
   rootSnapshotId: id,
   presetId: workflowPresetIdSchema.nullable().default(null),
+  presetSource: workflowPresetSourceSchema.default("builtin"),
+  triggerSource: workflowTriggerSourceSchema.default("manual"),
+  scheduleId: id.nullable().default(null),
+  stoppedByUser: z.boolean().default(false),
   title: nonblankText,
   status: workflowRunStatusSchema,
   blueprint: workflowBlueprintSchema,
@@ -241,7 +263,10 @@ export const deskWorkflowActionResponseSchema = z.strictObject({
   checkpointId: id.nullable().optional(),
 });
 
+export type WorkflowBuiltinPresetId = z.infer<typeof workflowBuiltinPresetIdSchema>;
 export type WorkflowPresetId = z.infer<typeof workflowPresetIdSchema>;
+export type WorkflowTriggerSource = z.infer<typeof workflowTriggerSourceSchema>;
+export type WorkflowPresetSource = z.infer<typeof workflowPresetSourceSchema>;
 export type WorkflowRunStatus = z.infer<typeof workflowRunStatusSchema>;
 export type WorkflowNodeKind = z.infer<typeof workflowNodeKindSchema>;
 export type WorkflowEdgeKind = z.infer<typeof workflowEdgeKindSchema>;
@@ -282,7 +307,10 @@ export type WorkflowValidationErrorCode =
   | "concurrent_session_slot_conflict"
   | "capability_pack_not_allowed"
   | "invalid_verify_command"
-  | "invalid_verify_path";
+  | "invalid_verify_path"
+  | "invalid_agent_type"
+  | "incompatible_agent_sandbox"
+  | "invalid_blueprint_syntax";
 
 export interface WorkflowValidationError {
   readonly code: WorkflowValidationErrorCode;
@@ -349,12 +377,16 @@ export type WorkflowNodeOutcome =
       readonly receiptId: string | null;
       readonly summary: string;
       readonly snapshotId: string | null;
+      readonly stdout?: string;
+      readonly stderr?: string;
     }
   | {
       readonly kind: "verify_failed";
       readonly reason: string;
       readonly receiptId?: string | null;
       readonly snapshotId: string | null;
+      readonly stdout?: string;
+      readonly stderr?: string;
     }
   | {
       readonly kind: "join_settled";
@@ -484,4 +516,6 @@ export interface WorkflowPresetBuildArgs {
   readonly branches?: readonly string[];
   readonly maxBounces?: number;
   readonly capabilityPacks?: readonly CapabilityPackId[];
+  readonly args?: Readonly<Record<string, unknown>>;
+  readonly agentType?: AgentType;
 }

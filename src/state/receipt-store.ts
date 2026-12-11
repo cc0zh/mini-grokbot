@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
+  type DeskTurnToolReceipt,
   FILE_READ_TOOL_SET,
   FILE_TARGET_TOOL_SET,
   type InspectReceiptInput,
@@ -510,6 +511,49 @@ export const ReceiptStore = Object.freeze({
       }
     }
     return readSet;
+  },
+
+  listTurnReceipts(
+    db: DatabaseSync,
+    input: {
+      threadId: string;
+      workspacePath: string | null;
+      fallbackBlobDir: string | null;
+      limit?: number;
+    },
+  ): DeskTurnToolReceipt[] {
+    const capped = Math.min(200, Math.max(1, Math.trunc(input.limit ?? 120)));
+    const blobDir = resolveBlobDir(input.workspacePath, input.fallbackBlobDir);
+    const rows = stmt(
+      db,
+      `SELECT * FROM tool_receipts
+       WHERE thread_id = ?
+       ORDER BY rowid DESC LIMIT ?`,
+    ).all(input.threadId, capped);
+    return rows.reverse().map((rawRow) => {
+      const rec = mapReceiptRow(rawRow as Record<string, unknown>);
+      const blobText = readBlobText(blobDir, rec.outputBlobId) ?? rec.replayText;
+      const preview =
+        blobText.length <= 1600
+          ? blobText
+          : `${blobText.slice(0, 1100)}\n… (${rec.lineCount} lines, ${rec.byteLen}B)\n${blobText.slice(-400)}`;
+      return {
+        receiptId: rec.receiptId,
+        runId: rec.runId,
+        seq: rec.seq,
+        toolName: rec.toolName,
+        argsSummary: rec.argsSummary,
+        argsJson: rec.argsJson,
+        ok: rec.ok,
+        durationMs: rec.durationMs,
+        byteLen: rec.byteLen,
+        lineCount: rec.lineCount,
+        targetPath: rec.targetPath,
+        isReadTool: rec.isReadTool,
+        outputPreview: preview,
+        createdAt: rec.createdAt,
+      };
+    });
   },
 
   listActivity(db: DatabaseSync, threadId: string, limit = 20): SessionActivityResult {

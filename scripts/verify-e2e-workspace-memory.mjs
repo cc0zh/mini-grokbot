@@ -92,7 +92,6 @@ await writeFile(
         id: "topic-interview",
         title: "面试准备",
         workspacePath: interviewDir,
-        stages: ["JD", "简历", "一面", "Offer"],
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "",
@@ -208,7 +207,7 @@ try {
         );
       });
       assert.equal(
-        await page.getByTestId("new-topic-stages-input").count(),
+        await page.getByTestId("new-topic-memory-input").count(),
         0,
         "advanced settings must stay collapsed by default",
       );
@@ -232,11 +231,11 @@ try {
       assert(pickedPath.trim().length > 0, "folder picker must populate workspace path");
 
       await page.getByTestId("new-topic-advanced-toggle").click();
-      await page.getByTestId("new-topic-stages-input").waitFor({ state: "visible" });
+      await page.getByTestId("new-topic-memory-input").waitFor({ state: "visible" });
       assert.equal(
-        await page.getByTestId("new-topic-stages-input").inputValue(),
+        await page.getByTestId("new-topic-memory-input").inputValue(),
         "",
-        "stages input must default to empty for AI inference",
+        "memory input must default to empty",
       );
       await page.getByTestId("new-topic-memory-input").fill("新建项目初始约束文档");
 
@@ -253,7 +252,6 @@ try {
       await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
       await page.getByTestId("topic-settings-title-input").fill("重构后日常主题");
       await page.getByTestId("topic-settings-workspace-input").fill(dailyWorkDir);
-      await page.getByTestId("topic-settings-stages-input").fill("调研, 初稿, 复核, 归档");
       await page.getByTestId("topic-settings-open-memory-btn").waitFor({ state: "visible" });
       await page.getByTestId("topic-settings-save-btn").click();
       await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
@@ -274,8 +272,8 @@ try {
         dailyWorkDir,
       );
       assert.equal(
-        await page.getByTestId("topic-settings-stages-input").inputValue(),
-        "调研, 初稿, 复核, 归档",
+        await page.getByTestId("topic-settings-auto-dispatch-toggle").getAttribute("aria-checked"),
+        "false",
       );
       await page.getByTestId("topic-settings-open-memory-btn").waitFor({ state: "visible" });
       await snap(page, "02-topic-settings-and-badge.png");

@@ -1,16 +1,27 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   type CapabilityPackId,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
+  TESTER_DEFAULT_WRITE_SCOPE,
   type WorkflowBlueprint,
+  type WorkflowBuiltinPresetId,
   type WorkflowEdge,
   type WorkflowForkBranch,
   type WorkflowNode,
   type WorkflowPresetBuildArgs,
   type WorkflowPresetId,
+  type WorkflowPresetSource,
+  type WorkflowValidationError,
   type WorkflowVerifyGatePredicate,
+  workflowBlueprintSchema,
+  workflowBuiltinPresetIdSchema,
   workflowPresetIdSchema,
 } from "../contracts/index.js";
+import { WorkflowKernel } from "./workflow-kernel.js";
+import { parseDeclarativeWorkflowDocument, substituteBlueprintArgs } from "./workflow-yaml.js";
 
 function clampNodeTitle(raw: string | undefined, fallback: string): string {
   const cleaned = (raw ?? "").replaceAll("\0", "").trim();
@@ -67,7 +78,11 @@ function buildArenaCompareBlueprint(args: WorkflowPresetBuildArgs = {}): Workflo
       kind: "task",
       nodeId: "prepare",
       title: "方案拆解",
-      promptTemplate: `只读审阅当前工作区并明确各赛马分支的共同约束与验收标准：\n${goal}`,
+      agentType: "scout",
+      promptTemplate:
+        "只读审阅当前工作区根目录并输出统一的根目录文件路径与测试接口契约。" +
+        "严禁编写任何实现代码，严禁诱导下游分支创建 branchA/、branchB/ 等隔离子目录（所有分支均已在各自独立沙箱根目录运行）：\n" +
+        goal,
       sandboxMode: "readonly_shared",
       ...packs,
     },
@@ -86,14 +101,19 @@ function buildArenaCompareBlueprint(args: WorkflowPresetBuildArgs = {}): Workflo
       branchKey,
       label,
       targetNodeId: implId,
-      promptOverride: `你正在执行并行赛马分支「${label}」。请在独立沙箱中完成实现并运行实证验证：\n${goal}`,
+      promptOverride:
+        `你正在执行并行赛马分支「${label}」（位于独立拷贝沙箱根目录）。请严格按上游统一契约直接在沙箱根目录实现并运行实证验证（禁止创建分支子目录）：\n` +
+        goal,
     });
     nodes.push(
       {
         kind: "task",
         nodeId: implId,
         title: clampNodeTitle(label, `方案${num}`),
-        promptTemplate: `在隔离沙箱内完成「${label}」方案实现并验证结果：\n${goal}`,
+        agentType: "worker",
+        promptTemplate:
+          `直接在当前隔离沙箱根目录内完成「${label}」方案实现并验证结果（禁止新建分支子目录）：\n` +
+          goal,
         sandboxMode: "cow_isolated",
         ...packs,
       },
@@ -139,6 +159,7 @@ function buildArenaCompareBlueprint(args: WorkflowPresetBuildArgs = {}): Workflo
     id: "arena-compare",
     title,
     entryNodeId: "prepare",
+    autoPromoteOnVerify: false,
     nodes,
     edges,
   };
@@ -155,12 +176,15 @@ function buildTddCriticLoopBlueprint(args: WorkflowPresetBuildArgs = {}): Workfl
     id: "tdd-critic-loop",
     title,
     entryNodeId: "write_tests",
+    autoPromoteOnVerify: false,
     nodes: [
       {
         kind: "task",
         nodeId: "write_tests",
         title: "先写测试与约束",
-        promptTemplate: `以严格评审与测试作者视角，先编写覆盖目标需求与边界条件的测试或验收用例：\n${goal}`,
+        agentType: "tester",
+        writeScope: [...TESTER_DEFAULT_WRITE_SCOPE],
+        promptTemplate: `以严格评审与测试作者视角，仅在测试目录/测试文件内先编写覆盖目标需求与边界条件的测试或验收用例：\n${goal}`,
         sandboxMode: "cow_isolated",
         sessionSlot: "critic",
         ...packs,
@@ -169,6 +193,7 @@ function buildTddCriticLoopBlueprint(args: WorkflowPresetBuildArgs = {}): Workfl
         kind: "task",
         nodeId: "implement",
         title: "编写功能实现",
+        agentType: "worker",
         promptTemplate: `根据已建立的测试与验收要求完成最小清晰实现，并确保全部测试通过：\n${goal}`,
         sandboxMode: "cow_isolated",
         ...packs,
@@ -184,6 +209,7 @@ function buildTddCriticLoopBlueprint(args: WorkflowPresetBuildArgs = {}): Workfl
         kind: "task",
         nodeId: "critic_review",
         title: "同人只读复核",
+        agentType: "reviewer",
         promptTemplate: `以同一审查上下文只读复核实现改动、测试真实性与潜在回归问题：\n${goal}`,
         sandboxMode: "readonly_shared",
         sessionSlot: "critic",
@@ -257,6 +283,7 @@ function buildParallelResearchBlueprint(args: WorkflowPresetBuildArgs = {}): Wor
       kind: "task",
       nodeId: "scope_research",
       title: "拆解调研子题",
+      agentType: "scout",
       promptTemplate: `明确各并行子议题的检索范围与引用要求：\n${goal}`,
       sandboxMode: "readonly_shared",
       ...packs,
@@ -281,6 +308,7 @@ function buildParallelResearchBlueprint(args: WorkflowPresetBuildArgs = {}): Wor
       kind: "task",
       nodeId,
       title: clampNodeTitle(label, `调研${num}`),
+      agentType: "scout",
       promptTemplate: `只读检索子议题「${label}」并输出带来源的要点摘要：\n${goal}`,
       sandboxMode: "readonly_shared",
       capabilityPacks: researchPacks,
@@ -305,6 +333,7 @@ function buildParallelResearchBlueprint(args: WorkflowPresetBuildArgs = {}): Wor
       kind: "task",
       nodeId: "synthesize",
       title: "汇总成文",
+      agentType: "worker",
       promptTemplate: `综合各并行调研分支的实证材料与出处，撰写完整结构化报告：\n${goal}`,
       sandboxMode: "cow_isolated",
       ...packs,
@@ -327,6 +356,7 @@ function buildParallelResearchBlueprint(args: WorkflowPresetBuildArgs = {}): Wor
     id: "parallel-research",
     title,
     entryNodeId: "scope_research",
+    autoPromoteOnVerify: false,
     nodes,
     edges,
   };
@@ -342,11 +372,13 @@ function buildShadowSelfHealBlueprint(args: WorkflowPresetBuildArgs = {}): Workf
     id: "shadow-self-heal",
     title,
     entryNodeId: "shadow_fix",
+    autoPromoteOnVerify: false,
     nodes: [
       {
         kind: "task",
         nodeId: "shadow_fix",
         title: "影子复现试修",
+        agentType: "worker",
         promptTemplate: `在隔离沙箱内定位根因并做最小化修复，严禁改动无关文件：\n${goal}`,
         sandboxMode: "cow_isolated",
         ...packs,
@@ -384,7 +416,7 @@ function buildShadowSelfHealBlueprint(args: WorkflowPresetBuildArgs = {}): Workf
 }
 
 const PRESET_BUILDERS: Readonly<
-  Record<WorkflowPresetId, (args?: WorkflowPresetBuildArgs) => WorkflowBlueprint>
+  Record<WorkflowBuiltinPresetId, (args?: WorkflowPresetBuildArgs) => WorkflowBlueprint>
 > = Object.freeze({
   "arena-compare": buildArenaCompareBlueprint,
   "tdd-critic-loop": buildTddCriticLoopBlueprint,
@@ -393,10 +425,212 @@ const PRESET_BUILDERS: Readonly<
 });
 
 function buildPresetBlueprint(
-  presetId: WorkflowPresetId,
+  presetId: WorkflowBuiltinPresetId,
   args?: WorkflowPresetBuildArgs,
 ): WorkflowBlueprint {
   return PRESET_BUILDERS[presetId](args);
+}
+
+const WORKFLOW_FILE_EXTS = [".yaml", ".yml", ".json"] as const;
+
+function resolveGlobalWorkflowsDir(overrideDir?: string | null, env = process.env): string {
+  const custom = overrideDir?.trim() || env.DESK_GLOBAL_WORKFLOWS_DIR?.trim();
+  return custom || path.join(os.homedir(), ".grokbot", "workflows");
+}
+
+function findPresetFileInDir(dir: string | null, presetId: string): string | null {
+  if (!dir || !existsSync(dir)) return null;
+  for (const ext of WORKFLOW_FILE_EXTS) {
+    const candidate = path.join(dir, `${presetId}${ext}`);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export type ResolvedWorkflowPresetResult =
+  | {
+      readonly ok: true;
+      readonly presetId: WorkflowPresetId;
+      readonly presetSource: WorkflowPresetSource;
+      readonly blueprint: WorkflowBlueprint;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "preset_not_found" | "invalid_blueprint";
+      readonly errors: readonly WorkflowValidationError[];
+    };
+
+function loadAndValidateExternalFile(params: {
+  filePath: string;
+  presetId: WorkflowPresetId;
+  presetSource: "project" | "global";
+  mergedArgs: Readonly<Record<string, unknown>>;
+  titleOverride?: string | undefined;
+  topicCapabilityPacks?: readonly CapabilityPackId[] | undefined;
+}): ResolvedWorkflowPresetResult {
+  let parsedDoc: unknown;
+  try {
+    const rawText = readFileSync(params.filePath, "utf8");
+    parsedDoc = parseDeclarativeWorkflowDocument(rawText);
+  } catch (error) {
+    return {
+      ok: false,
+      code: "invalid_blueprint",
+      errors: [
+        {
+          code: "invalid_blueprint_syntax",
+          message: error instanceof Error ? error.message : String(error),
+        },
+      ],
+    };
+  }
+
+  const substituted = substituteBlueprintArgs(parsedDoc, params.mergedArgs);
+  const candidateObj =
+    substituted && typeof substituted === "object" && !Array.isArray(substituted)
+      ? {
+          id: params.presetId,
+          ...(substituted as Record<string, unknown>),
+          ...(params.titleOverride ? { title: params.titleOverride } : {}),
+        }
+      : substituted;
+
+  const schemaRes = workflowBlueprintSchema.safeParse(candidateObj);
+  if (!schemaRes.success) {
+    return {
+      ok: false,
+      code: "invalid_blueprint",
+      errors: schemaRes.error.issues.map((iss) => ({
+        code: "invalid_blueprint_syntax" as const,
+        message: `${iss.path.join(".") || "blueprint"}: ${iss.message}`,
+      })),
+    };
+  }
+
+  const dagCheck = WorkflowKernel.validateBlueprint(schemaRes.data, params.topicCapabilityPacks);
+  if (!dagCheck.ok) {
+    return { ok: false, code: "invalid_blueprint", errors: dagCheck.errors };
+  }
+  return {
+    ok: true,
+    presetId: params.presetId,
+    presetSource: params.presetSource,
+    blueprint: schemaRes.data,
+  };
+}
+
+export function resolveWorkflowPreset(input: {
+  readonly presetId: string;
+  readonly workspacePath?: string | null;
+  readonly globalWorkflowsDir?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly args?: Readonly<Record<string, unknown>>;
+  readonly presetArgs?: WorkflowPresetBuildArgs;
+  readonly topicCapabilityPacks?: readonly CapabilityPackId[];
+}): ResolvedWorkflowPresetResult {
+  const idCheck = workflowPresetIdSchema.safeParse(input.presetId);
+  if (!idCheck.success) {
+    return {
+      ok: false,
+      code: "preset_not_found",
+      errors: [
+        { code: "invalid_blueprint_syntax", message: `Invalid presetId "${input.presetId}".` },
+      ],
+    };
+  }
+  const presetId = idCheck.data;
+  const mergedArgs: Record<string, unknown> = {
+    ...(input.args ?? {}),
+    ...(input.presetArgs?.title ? { title: input.presetArgs.title } : {}),
+    ...(input.presetArgs?.prompt ? { prompt: input.presetArgs.prompt } : {}),
+    ...(input.presetArgs?.verifyCommand ? { verifyCommand: input.presetArgs.verifyCommand } : {}),
+    ...(input.presetArgs?.maxBounces !== undefined
+      ? { maxBounces: input.presetArgs.maxBounces }
+      : {}),
+  };
+
+  const projectDir = input.workspacePath
+    ? path.join(input.workspacePath, ".grokbot", "workflows")
+    : null;
+  const projectFile = findPresetFileInDir(projectDir, presetId);
+  if (projectFile) {
+    return loadAndValidateExternalFile({
+      filePath: projectFile,
+      presetId,
+      presetSource: "project",
+      mergedArgs,
+      titleOverride: input.presetArgs?.title,
+      topicCapabilityPacks: input.topicCapabilityPacks,
+    });
+  }
+
+  const globalDir = resolveGlobalWorkflowsDir(input.globalWorkflowsDir, input.env);
+  const globalFile = findPresetFileInDir(globalDir, presetId);
+  if (globalFile) {
+    return loadAndValidateExternalFile({
+      filePath: globalFile,
+      presetId,
+      presetSource: "global",
+      mergedArgs,
+      titleOverride: input.presetArgs?.title,
+      topicCapabilityPacks: input.topicCapabilityPacks,
+    });
+  }
+
+  const builtinCheck = workflowBuiltinPresetIdSchema.safeParse(presetId);
+  if (builtinCheck.success) {
+    const blueprint = buildPresetBlueprint(builtinCheck.data, input.presetArgs);
+    const dagCheck = WorkflowKernel.validateBlueprint(blueprint, input.topicCapabilityPacks);
+    if (!dagCheck.ok) {
+      return { ok: false, code: "invalid_blueprint", errors: dagCheck.errors };
+    }
+    return {
+      ok: true,
+      presetId,
+      presetSource: "builtin",
+      blueprint,
+    };
+  }
+
+  return {
+    ok: false,
+    code: "preset_not_found",
+    errors: [
+      {
+        code: "invalid_blueprint_syntax",
+        message: `Workflow preset "${presetId}" not found in project (.grokbot/workflows), global (~/.grokbot/workflows), or builtin presets.`,
+      },
+    ],
+  };
+}
+
+export function listAvailableWorkflowPresetIds(options?: {
+  readonly workspacePath?: string | null;
+  readonly globalWorkflowsDir?: string | null;
+  readonly env?: NodeJS.ProcessEnv;
+}): Array<{ presetId: WorkflowPresetId; presetSource: WorkflowPresetSource }> {
+  const seen = new Map<WorkflowPresetId, WorkflowPresetSource>();
+  const scanDir = (dir: string | null, source: "project" | "global") => {
+    if (!dir || !existsSync(dir)) return;
+    for (const entry of readdirSync(dir).sort()) {
+      const ext = WORKFLOW_FILE_EXTS.find((e) => entry.endsWith(e));
+      if (!ext) continue;
+      const slug = entry.slice(0, -ext.length);
+      const parsed = workflowPresetIdSchema.safeParse(slug);
+      if (parsed.success && !seen.has(parsed.data)) {
+        seen.set(parsed.data, source);
+      }
+    }
+  };
+  scanDir(
+    options?.workspacePath ? path.join(options.workspacePath, ".grokbot", "workflows") : null,
+    "project",
+  );
+  scanDir(resolveGlobalWorkflowsDir(options?.globalWorkflowsDir, options?.env), "global");
+  for (const id of workflowBuiltinPresetIdSchema.options) {
+    if (!seen.has(id)) seen.set(id, "builtin");
+  }
+  return [...seen.entries()].map(([presetId, presetSource]) => ({ presetId, presetSource }));
 }
 
 export const WORKFLOW_PRESETS = Object.freeze({
@@ -405,5 +639,7 @@ export const WORKFLOW_PRESETS = Object.freeze({
   "parallel-research": buildParallelResearchBlueprint,
   "shadow-self-heal": buildShadowSelfHealBlueprint,
   build: buildPresetBlueprint,
-  ids: workflowPresetIdSchema.options,
+  resolve: resolveWorkflowPreset,
+  listAvailable: listAvailableWorkflowPresetIds,
+  ids: workflowBuiltinPresetIdSchema.options,
 });

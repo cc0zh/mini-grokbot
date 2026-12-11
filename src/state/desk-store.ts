@@ -56,16 +56,14 @@ import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
 import { readSnapshotFileDiff } from "./snapshot-diff.js";
 import { SnapshotStore } from "./snapshot-store.js";
-import { buildStageLoopView } from "./stage-loop-view.js";
+import { buildStageLoopView, buildSubagentSummariesForParent } from "./stage-loop-view.js";
 import {
-  archiveStandaloneSessionRow,
   clearThreadHandoffBoundary,
-  createStandaloneSessionRow,
-  getStandaloneSessionRow,
+  getThreadExecutionConfig,
   getThreadHandoffContext,
   listMessagesSinceHandoffBoundary,
-  listStandaloneSessionRows,
   resolveLiveTargetSessionId,
+  setThreadExecutionConfig,
   setThreadHandoffBoundary,
 } from "./standalone-sessions.js";
 import {
@@ -109,14 +107,12 @@ const TASK_META_METHODS = Object.freeze({
   buildStageLoopView,
 });
 
-const STANDALONE_SESSION_METHODS = Object.freeze({
-  createStandalone: createStandaloneSessionRow,
-  getStandalone: getStandaloneSessionRow,
-  listStandalone: listStandaloneSessionRows,
+const THREAD_SESSION_METHODS = Object.freeze({
   setHandoffBoundary: setThreadHandoffBoundary,
   clearHandoffBoundary: clearThreadHandoffBoundary,
-  archiveStandalone: archiveStandaloneSessionRow,
   getHandoffContext: getThreadHandoffContext,
+  getExecutionConfig: getThreadExecutionConfig,
+  setExecutionConfig: setThreadExecutionConfig,
   resolveLiveTargetSessionId,
   listMessagesSinceHandoffBoundary,
 });
@@ -221,6 +217,7 @@ export class DeskStore extends SessionStore {
   readonly receipts;
   readonly traces: TraceStore;
   private readonly rawDb: DatabaseSync;
+  private readonly fallbackBlobDir: string | null;
 
   constructor(
     db: DatabaseSync,
@@ -243,10 +240,11 @@ export class DeskStore extends SessionStore {
     });
 
     this.tasks = bindDbMethods(db, TASK_META_METHODS);
-    this.sessions = bindDbMethods(db, STANDALONE_SESSION_METHODS);
+    this.sessions = bindDbMethods(db, THREAD_SESSION_METHODS);
     this.memory = bindDbMethods(db, MEMORY_METHODS);
     this.checkpoints = bindDbMethods(db, CHECKPOINT_METHODS);
     const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
+    this.fallbackBlobDir = fallbackBlobDir;
     const baseSnapshots = bindDbMethods(db, SnapshotStore);
     this.snapshots = Object.freeze({
       ...baseSnapshots,
@@ -263,6 +261,11 @@ export class DeskStore extends SessionStore {
     });
     this.receipts = Object.freeze({
       ...baseReceipts,
+      listTurnReceipts: (input: {
+        threadId: string;
+        workspacePath: string | null;
+        limit?: number;
+      }) => ReceiptStore.listTurnReceipts(db, { ...input, fallbackBlobDir }),
       recordTurnExecutions: (
         input: Omit<Parameters<typeof ReceiptStore.recordTurnExecutions>[1], "fallbackBlobDir">,
       ) => ReceiptStore.recordTurnExecutions(db, { ...input, fallbackBlobDir }),
@@ -276,11 +279,18 @@ export class DeskStore extends SessionStore {
     });
   }
 
+  listSubagentSummariesForParent(parentThreadId: string, workspacePath: string | null = null) {
+    return buildSubagentSummariesForParent(
+      this.rawDb,
+      parentThreadId,
+      workspacePath,
+      this.fallbackBlobDir,
+    );
+  }
+
   /**
    * Single canonical transactional reset for any Worker interruption, human takeover,
    * checkpoint rewind, startup crash recovery, or watchdog stall.
-   * Ensures epoch fencing, pending ask-relay cancellation, active run settlement, and
-   * retry counter cleanup never diverge across orchestration call sites.
    */
   resetWorkerExecutionInTx(
     workerId: string,
@@ -428,10 +438,60 @@ export class DeskStore extends SessionStore {
     }
     const kind = this.getThreadKind(threadId);
     if (!kind) return null;
-    if (kind === "standalone") {
-      const standalone = getStandaloneSessionRow(this.rawDb, threadId);
-      if (!standalone || standalone.archivedAt) return null;
+    if (kind === "coworker") {
+      const worker = this.getWorkerSession(threadId);
+      if (!worker || worker.dismissedAt !== null) return null;
     }
     return kind;
+  }
+
+  isNoticeTargetClaimable(threadId: string): boolean {
+    if (this.getActiveRunId(threadId)) return false;
+    if (threadId === "secretary") {
+      this.ensureSecretarySession();
+      return true;
+    }
+    const kind = this.getThreadKind(threadId);
+    if (!kind) return false;
+    if (kind === "secretary") return true;
+    const worker = this.getWorkerSession(threadId);
+    if (!worker || worker.workerState === "paused" || worker.dismissedAt !== null) return false;
+    return this.mailbox.listWorkerAskRelays(threadId, true).length === 0;
+  }
+
+  isSnapshotPromotionReadonlyBlocked(snapshot: {
+    readonly id: string;
+    readonly sandboxMode: string;
+    readonly ownerThreadId: string | null;
+  }): boolean {
+    if (snapshot.sandboxMode === "readonly_shared") return true;
+    for (const anc of this.snapshots.listAncestorChain(snapshot.id)) {
+      if (anc.id === snapshot.id || anc.parentSnapshotId === null || anc.workflowRunId !== null) {
+        continue;
+      }
+      if (anc.sandboxMode === "readonly_shared") return true;
+    }
+    const visited = new Set<string>();
+    let curId = snapshot.ownerThreadId;
+    let step = 0;
+    while (curId && !visited.has(curId)) {
+      visited.add(curId);
+      const worker = this.getWorkerSession(curId);
+      if (!worker) break;
+      const isReusedWorkflowSlotOwner = step === 0 && worker.workflowRunId !== null;
+      if (
+        !isReusedWorkflowSlotOwner &&
+        (worker.agentType === "scout" || worker.agentType === "reviewer")
+      ) {
+        return true;
+      }
+      if (step > 0 && worker.activeSnapshotId) {
+        const parentSnap = this.snapshots.getById(worker.activeSnapshotId);
+        if (parentSnap?.sandboxMode === "readonly_shared") return true;
+      }
+      curId = worker.parentThreadId;
+      step += 1;
+    }
+    return false;
   }
 }

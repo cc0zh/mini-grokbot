@@ -132,7 +132,6 @@ await writeFile(join(interviewDir, "resume", "v1.md"), "# 简历 v1\n初始项�
         id: "topic-interview",
         title: "岗位面试准备",
         workspacePath: interviewDir,
-        stages: ["JD", "简历", "一面", "复盘", "终面", "Offer"],
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: false,
         memoryDoc:
@@ -289,10 +288,9 @@ try {
             arguments: {
               topicId: "topic-interview",
               brief: "优化简历 v1 为 v2",
-              prompt: "请优化 resume/v1.md 为 v2 版本，并更新阶段进度到「简历」",
+              prompt: "请优化 resume/v1.md 为 v2 版本",
               requiresApproval: false,
               lifecycleMode: "long_running",
-              stage: "简历",
             },
           },
         ]);
@@ -366,10 +364,10 @@ try {
     if (userStr.includes("resume/v1.md")) {
       await sseToolCalls(res, [
         {
-          name: "update_task_progress",
+          name: "write_project_file",
           arguments: {
-            stage: "简历",
-            todos: [{ id: "todo-resume-1", text: "重写多 Agent 项目指标", status: "done" }],
+            path: "resume/v1.md",
+            content: "# 简历 v2\n已补充量化的多 Agent 调度性能指标。\n",
           },
         },
       ]);
@@ -908,15 +906,7 @@ try {
       (t) => t.role === "secretary",
     ).length;
 
-    // Standalone Session + Rolling Handoff
-    await page.getByTestId("create-standalone-session-btn").click();
-    await page.locator('[data-testid^="nav-session-"]').first().waitFor({ state: "visible" });
-    await page.getByTestId("desk-input").fill("独立会话先记下我今天想准备的问题");
-    await page.getByTestId("desk-send-btn").click();
-    await page.waitForFunction(() =>
-      (document.body.textContent ?? "").includes("已记录独立会话背景"),
-    );
-
+    // Secretary Rolling Handoff + Coworker Roster Creation
     await page.getByTestId("session-handoff-btn").click();
     await page.getByTestId("session-handoff-banner").waitFor({
       state: "visible",
@@ -965,17 +955,24 @@ try {
   // Check 4: Stage Loop closure ledger, "你的原话 ↗" jump-back & synchronized Rewind.
   await runCheck(4, "阶段闭环台账、「你的原话 ↗」跳回与同步 Rewind（文件+上下文）", async () => {
     assert(resumeWorkerId, "resumeWorkerId required for Stage Loop verification");
+    // Verify glass-box turn receipts step bar + true sender_kind badges on Coworker timeline
+    await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
+    await page.locator('[data-testid^="turn-receipts-"]').first().waitFor({ state: "visible" });
+    assert(
+      (await page.locator('[data-sender-kind="secretary"]').count()) >= 1,
+      "Secretary dispatch message must render sender_kind=secretary",
+    );
+    assert(
+      (await page.locator('[data-sender-kind="user"]').count()) >= 1,
+      "Direct human follow-up message must render sender_kind=user",
+    );
+    assert(
+      (await page.locator('[data-sender-kind="coworker"]').count()) >= 1,
+      "Coworker reply must render sender_kind=coworker",
+    );
+
     const stageUi = createStageDrawerActions(page);
-    await stageUi.openStageLoop();
-    await stageUi.filterBy("done");
-
-    const stageRow = page.getByTestId(`stage-row-${resumeWorkerId}`);
-    await stageRow.waitFor({ state: "visible", timeout: 10_000 });
-
-    await stageUi.search("简历");
-    await stageRow.waitFor({ state: "visible" });
-
-    await stageUi.openNode(resumeWorkerId, "简历");
+    await stageUi.openCoworkerCheckpointDrawer(resumeWorkerId);
     await snap(page, "06-stage-loop-and-drawer.png");
 
     // Jump back to original user utterance
@@ -988,9 +985,8 @@ try {
       );
     });
 
-    // Re-open stage drawer & trigger synchronized files_and_context Rewind (v3 -> v2)
-    await stageUi.openStageLoop();
-    await stageUi.openNode(resumeWorkerId, "简历");
+    // Re-open checkpoint drawer & trigger synchronized files_and_context Rewind (v3 -> v2)
+    await stageUi.openCoworkerCheckpointDrawer(resumeWorkerId);
 
     const rewindResPromise = page.waitForResponse((res) => {
       if (!res.url().includes("/api/v1/desk/actions") || res.request().method() !== "POST") {

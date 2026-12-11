@@ -10,6 +10,7 @@ import {
   type MemoryScope,
   type MemoryStatus,
   mintEpochFenceToken,
+  type SessionKind,
 } from "../contracts/index.js";
 import { resolveMemoryMirrorPath } from "../state/memory-mirror.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -57,7 +58,7 @@ export function searchAgentMemoryOp(
     query: string;
     scope?: "all" | "global" | "topic";
     topicId?: string;
-    actorRole: "secretary" | "standalone" | "worker";
+    actorRole: SessionKind;
     actorTopicId?: string;
     includeSuperseded?: boolean;
     limit?: number;
@@ -116,7 +117,7 @@ export function upsertAgentMemoryOp(
     detail: string;
     scope?: MemoryScope;
     topicId?: string;
-    actorRole: "secretary" | "standalone" | "worker";
+    actorRole: SessionKind;
     actorTopicId?: string;
     originMessageId?: string | null;
     supersedesId?: string;

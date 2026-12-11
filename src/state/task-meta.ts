@@ -8,24 +8,16 @@ import {
   taskMetaSchema,
   workerReceiptSchema,
 } from "../contracts/index.js";
-import { parseTaskMetaFromThreadRow } from "./row-mappers.js";
+import {
+  parseRawThreadMeta,
+  parseTaskMetaFromThreadRow,
+  type Row,
+  type StoredThreadMetaJson,
+} from "./row-mappers.js";
 import { threadMutations } from "./session-store.js";
 import { stmt } from "./sql-primitives.js";
 
 const nowIso = () => new Date().toISOString();
-
-interface StoredTaskMetaJson {
-  initialized?: boolean;
-  lifecycleMode?: TaskLifecycleMode;
-  stage?: string | null;
-  stageHistory?: TaskStageVisit[];
-  bounceCount?: number;
-  todos?: TaskTodo[];
-  originSessionId?: string | null;
-  originMessageId?: string | null;
-  originText?: string;
-  rewoundMessageGroups?: TaskRewoundMessageGroup[];
-}
 
 export function isMessageExcludedByRewind(
   messageId: string,
@@ -36,7 +28,12 @@ export function isMessageExcludedByRewind(
 }
 
 function writeTaskMeta(db: DatabaseSync, meta: TaskMeta): void {
-  const payload: StoredTaskMetaJson = {
+  const existingRow = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(meta.taskId) as
+    | Row
+    | undefined;
+  const preserved = existingRow ? parseRawThreadMeta(existingRow) : {};
+  const payload: StoredThreadMetaJson = {
+    ...preserved,
     initialized: true,
     lifecycleMode: meta.lifecycleMode,
     stage: meta.stage,
@@ -214,7 +211,7 @@ function applySameStageUpdate(input: {
   checkpointId?: string | null | undefined;
 }): { nextStage: string | null; bounceDelta: number } {
   const { nextStage, topicStages, nextHistory, ts, cleanNote } = input;
-  const targetStage = nextStage ?? topicStages[0] ?? null;
+  const targetStage = nextStage ?? topicStages[0] ?? "执行";
   if (input.bounce === true) {
     if (targetStage) {
       nextHistory.push({
@@ -349,7 +346,7 @@ export function listStalledTaskCandidates(db: DatabaseSync, staleBeforeIso: stri
     `SELECT t.id, t.topic_id, t.name, t.meta_json, t.last_heartbeat_at, t.undelivered_completion, t.updated_at,
             COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
      FROM threads t
-     WHERE t.session_kind = 'worker' AND t.worker_state = 'running' AND t.last_heartbeat_at IS NOT NULL AND t.last_heartbeat_at < ?`,
+     WHERE t.session_kind = 'coworker' AND t.dismissed_at IS NULL AND t.worker_state = 'running' AND t.last_heartbeat_at IS NOT NULL AND t.last_heartbeat_at < ?`,
   ).all(staleBeforeIso);
   return rows.map((row) => {
     const meta = parseTaskMetaFromThreadRow(row);
@@ -369,7 +366,7 @@ export function listUndeliveredCompletedTasks(db: DatabaseSync) {
     db,
     `SELECT id, topic_id, name, last_receipt_json, meta_json, last_heartbeat_at, undelivered_completion, updated_at
      FROM threads
-     WHERE session_kind = 'worker' AND worker_state = 'done' AND undelivered_completion = 1`,
+     WHERE session_kind = 'coworker' AND dismissed_at IS NULL AND worker_state = 'done' AND undelivered_completion = 1`,
   ).all();
   return rows.map((row) => {
     const meta = parseTaskMetaFromThreadRow(row);

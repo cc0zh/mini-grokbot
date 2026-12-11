@@ -408,7 +408,7 @@ export function ContextWindowPopover({
                             <span className="truncate text-[12px] font-medium text-foreground">
                               {peer.name}
                             </span>
-                            {peer.topicTitle && peer.sessionKind === "worker" ? (
+                            {peer.topicTitle && peer.sessionKind !== "secretary" ? (
                               <span className="truncate text-[10px] text-faint-foreground">
                                 · {peer.topicTitle}
                               </span>

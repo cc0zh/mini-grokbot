@@ -1,4 +1,5 @@
 import {
+  Archive,
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
@@ -6,9 +7,9 @@ import {
   Command,
   Cpu,
   Folder,
+  GitBranch,
   Inbox,
   LayoutGrid,
-  MessageSquare,
   Monitor,
   Moon,
   PanelLeftClose,
@@ -16,12 +17,20 @@ import {
   Plus,
   Search,
   Settings2,
+  Square,
   Sun,
+  X,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { useState } from "react";
-import type { DeskRuntimeInfo, DeskTopicView, StandaloneSession } from "../../contracts/index.js";
-import { getWorkerStateDisplay } from "./meta.js";
+import {
+  type DeskRuntimeInfo,
+  type DeskTopicView,
+  type DeskWorkerSummary,
+  MAX_ACTIVE_COWORKERS,
+  type WorkflowRunSummary,
+} from "../../contracts/index.js";
+import { AGENT_TYPE_LABEL, getWorkerStateDisplay, WORKFLOW_RUN_STATUS_LABEL } from "./meta.js";
 import { isMacPlatform } from "./parsers.js";
 import type { ThemeMode } from "./theme.js";
 
@@ -30,6 +39,16 @@ const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string }> = [
   { mode: "dark", label: "深色" },
   { mode: "system", label: "系统" },
 ];
+
+function isActiveWorkflowRun(run: WorkflowRunSummary): boolean {
+  return run.status === "running" || run.status === "waiting_human";
+}
+
+function filterActiveCoworkers(workers: readonly DeskWorkerSummary[]): DeskWorkerSummary[] {
+  return workers.filter(
+    (w) => w.sessionKind === "coworker" && w.dismissedAt === null && w.workflowRunId === null,
+  );
+}
 
 function SidebarHeaderSearch({
   compact,
@@ -114,9 +133,188 @@ function SidebarHeaderSearch({
   );
 }
 
+function SidebarTopicCoworkerRow({
+  worker,
+  active,
+  busy,
+  onSelect,
+  onStop,
+  onDismiss,
+}: {
+  worker: DeskWorkerSummary;
+  active: boolean;
+  busy: boolean;
+  onSelect: () => void;
+  onStop?: (() => void) | undefined;
+  onDismiss?: (() => void) | undefined;
+}) {
+  const meta = getWorkerStateDisplay(worker);
+  const canStop =
+    Boolean(onStop) && (worker.workerState === "running" || worker.workerState === "stalled");
+
+  return (
+    <div className="group/worker relative flex items-center gap-0.5">
+      <button
+        type="button"
+        data-testid={`nav-worker-${worker.id}`}
+        data-worker-status={meta.statusKey}
+        aria-current={active ? "page" : undefined}
+        onClick={onSelect}
+        className={`apple-press flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
+          active
+            ? "surface-control font-medium text-foreground"
+            : "text-foreground/80 hover:bg-sidebar-accent hover:text-foreground"
+        }`}
+      >
+        <span className={`size-[7px] shrink-0 rounded-full ${meta.dotClass}`} />
+        <span className="flex-1 truncate" dir="auto">
+          {worker.name}
+        </span>
+        {worker.agentType !== "general" ? (
+          <span className="shrink-0 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">
+            {AGENT_TYPE_LABEL[worker.agentType]}
+          </span>
+        ) : null}
+        <span className="shrink-0 text-[11px] text-faint-foreground group-hover/worker:hidden">
+          {meta.label}
+        </span>
+      </button>
+
+      <div className="hidden shrink-0 items-center gap-0.5 pr-1 group-hover/worker:flex">
+        {canStop ? (
+          <button
+            type="button"
+            data-testid={`sidebar-stop-worker-${worker.id}`}
+            title="停止同事当前执行"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStop?.();
+            }}
+            className="apple-press rounded px-1.5 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/12 disabled:opacity-50"
+          >
+            <Square size={10} className="inline" /> 停止
+          </button>
+        ) : null}
+        {onDismiss ? (
+          <button
+            type="button"
+            data-testid={`sidebar-dismiss-worker-${worker.id}`}
+            title="归档解雇（释放主题在编名额）"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDismiss();
+            }}
+            className="apple-press rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-50"
+          >
+            <Archive size={10} className="inline" /> 归档解雇
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function SidebarTopicWorkflowsSection({
+  topicId,
+  workflowRuns,
+  showHistory,
+  onToggleHistory,
+  onInspectWorkflow,
+  onCancelWorkflow,
+}: {
+  topicId: string;
+  workflowRuns: readonly WorkflowRunSummary[];
+  showHistory: boolean;
+  onToggleHistory: () => void;
+  onInspectWorkflow: (topicId: string, runId: string) => void;
+  onCancelWorkflow?: ((runId: string) => void) | undefined;
+}) {
+  const activeRuns = workflowRuns.filter(isActiveWorkflowRun);
+  const historyRuns = workflowRuns.filter((r) => !isActiveWorkflowRun(r));
+  if (activeRuns.length === 0 && historyRuns.length === 0) return null;
+
+  return (
+    <div data-testid={`sidebar-workflows-section-${topicId}`} className="mt-1.5 space-y-0.5">
+      <div className="flex items-center justify-between px-2 py-0.5 text-[10px] font-semibold text-faint-foreground">
+        <span>工作流作业</span>
+        {activeRuns.length > 0 ? (
+          <span className="tabular-nums text-primary">{activeRuns.length} 活跃</span>
+        ) : null}
+      </div>
+
+      {activeRuns.map((run) => (
+        <div
+          key={run.id}
+          data-testid={`sidebar-workflow-${run.id}`}
+          className="group/wf flex items-center gap-1 rounded-lg bg-secondary/45 px-2 py-1 text-caption"
+        >
+          <button
+            type="button"
+            onClick={() => onInspectWorkflow(topicId, run.id)}
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-start text-foreground/90 hover:text-primary"
+          >
+            <GitBranch size={11} className="shrink-0 text-primary" />
+            <span className="truncate font-medium">{run.title}</span>
+            <span className="shrink-0 text-[10px] text-muted-foreground">
+              {WORKFLOW_RUN_STATUS_LABEL[run.status]}
+            </span>
+          </button>
+          {onCancelWorkflow ? (
+            <button
+              type="button"
+              data-testid={`sidebar-cancel-workflow-${run.id}`}
+              title="终止该工作流"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCancelWorkflow(run.id);
+              }}
+              className="apple-press shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-destructive hover:bg-destructive/12"
+            >
+              <X size={10} className="inline" /> 终止
+            </button>
+          ) : null}
+        </div>
+      ))}
+
+      {historyRuns.length > 0 ? (
+        <div className="pt-0.5">
+          <button
+            type="button"
+            data-testid={`sidebar-history-workflows-toggle-${topicId}`}
+            onClick={onToggleHistory}
+            className="flex w-full items-center gap-1 rounded-md px-2 py-0.5 text-[10px] text-faint-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
+          >
+            {showHistory ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            <span className="tabular-nums">历史作业 ({historyRuns.length})</span>
+          </button>
+          {showHistory ? (
+            <div className="mt-0.5 space-y-0.5 pl-2">
+              {historyRuns.slice(0, 8).map((run) => (
+                <button
+                  key={run.id}
+                  type="button"
+                  data-testid={`sidebar-history-workflow-${run.id}`}
+                  onClick={() => onInspectWorkflow(topicId, run.id)}
+                  className="flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-0.5 text-start text-[11px] text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
+                >
+                  <span className="truncate">{run.title}</span>
+                  <span className="shrink-0 text-[10px] text-faint-foreground">
+                    {WORKFLOW_RUN_STATUS_LABEL[run.status]}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function SidebarNav({
   topics,
-  standaloneSessions,
   runtime,
   activeThreadId,
   isSecretaryView,
@@ -125,21 +323,25 @@ export function SidebarNav({
   openAttentionCount,
   activeScheduleCount,
   collapsedTopics,
+  busyActionId = null,
   onSelectThread,
   onSelectTopic,
   onToggleTopicCollapse,
   onOpenCreateTopic,
-  onCreateStandaloneSession,
   onOpenStageLoop,
+  onInspectWorkflow,
   onOpenTopicSettings,
   onUnarchiveTopic,
+  onCreateCoworker,
+  onStopWorker,
+  onDismissCoworker,
+  onCancelWorkflow,
   onOpenSchedules,
   onOpenCommandPalette,
   onToggleCompact,
   onChangeThemeMode,
 }: {
   topics: DeskTopicView[];
-  standaloneSessions: StandaloneSession[];
   runtime: DeskRuntimeInfo | null;
   activeThreadId: string;
   isSecretaryView: boolean;
@@ -148,20 +350,26 @@ export function SidebarNav({
   openAttentionCount: number;
   activeScheduleCount: number;
   collapsedTopics: Record<string, boolean>;
+  busyActionId?: string | null | undefined;
   onSelectThread: (threadId: string) => void;
   onSelectTopic: (topicId: string) => void;
   onToggleTopicCollapse: (topicId: string) => void;
   onOpenCreateTopic: () => void;
-  onCreateStandaloneSession: () => void;
   onOpenStageLoop: (topicId: string) => void;
+  onInspectWorkflow?: ((topicId: string, workflowRunId: string) => void) | undefined;
   onOpenTopicSettings: (topicId: string) => void;
   onUnarchiveTopic: (topicId: string) => void;
+  onCreateCoworker?: ((topicId: string) => void) | undefined;
+  onStopWorker?: ((workerId: string) => void) | undefined;
+  onDismissCoworker?: ((workerId: string) => void) | undefined;
+  onCancelWorkflow?: ((workflowRunId: string) => void) | undefined;
   onOpenSchedules: () => void;
   onOpenCommandPalette: () => void;
   onToggleCompact: () => void;
   onChangeThemeMode: (mode: ThemeMode) => void;
 }) {
   const [showArchived, setShowArchived] = useState(false);
+  const [expandedHistoryByTopic, setExpandedHistoryByTopic] = useState<Record<string, boolean>>({});
   const isMac = isMacPlatform();
   const searchShortcut = isMac ? "⌘K" : "Ctrl+K";
   const sidebarShortcut = isMac ? "⌘\\" : "Ctrl+\\";
@@ -184,7 +392,6 @@ export function SidebarNav({
         onOpenCommandPalette={onOpenCommandPalette}
       />
 
-      {/* Global Secretary Item */}
       <div className="px-2.5">
         <button
           type="button"
@@ -239,53 +446,6 @@ export function SidebarNav({
         </button>
       </div>
 
-      {/* Standalone Sessions + Projects Header */}
-      {!compact ? (
-        <div className="mt-3 px-2.5">
-          <div className="mb-1 flex items-center justify-between px-1.5">
-            <span className="text-[11px] font-semibold tracking-[0.03em] text-faint-foreground uppercase">
-              独立会话
-            </span>
-            <button
-              type="button"
-              data-testid="create-standalone-session-btn"
-              onClick={onCreateStandaloneSession}
-              className="apple-press inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-caption font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-            >
-              <Plus size={12} strokeWidth={2} />
-              <span>会话</span>
-            </button>
-          </div>
-          {standaloneSessions.length > 0 ? (
-            <div className="space-y-0.5">
-              {standaloneSessions.map((sess) => {
-                const active = activeThreadId === sess.id;
-                return (
-                  <button
-                    key={sess.id}
-                    type="button"
-                    data-testid={`nav-session-${sess.id}`}
-                    aria-current={active ? "page" : undefined}
-                    onClick={() => onSelectThread(sess.id)}
-                    className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
-                      active
-                        ? "surface-control font-medium text-foreground"
-                        : "text-foreground/85 hover:bg-sidebar-accent hover:text-foreground"
-                    }`}
-                  >
-                    <MessageSquare size={13} className="shrink-0 text-muted-foreground" />
-                    <span className="flex-1 truncate" dir="auto">
-                      {sess.name}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* Projects Section Header */}
       {!compact ? (
         <div className="mt-4 mb-1 flex items-center justify-between px-4">
           <span className="text-[11px] font-semibold tracking-[0.03em] text-faint-foreground uppercase">
@@ -316,10 +476,10 @@ export function SidebarNav({
         </div>
       )}
 
-      {/* Flat macOS Source List */}
       <nav aria-label="长期主题列表" className="apple-scroll flex-1 space-y-0.5 px-2.5 pb-3">
         {activeTopics.map((topic) => {
           const collapsed = Boolean(collapsedTopics[topic.id]);
+          const coworkers = filterActiveCoworkers(topic.workers);
           if (compact) {
             return (
               <button
@@ -366,8 +526,8 @@ export function SidebarNav({
                 <button
                   type="button"
                   data-testid={`topic-stage-loop-${topic.id}`}
-                  aria-label={`查看项目 ${topic.title} 阶段闭环视图`}
-                  title="阶段闭环视图"
+                  aria-label={`查看项目 ${topic.title} 工作流视图`}
+                  title="2D 工作流视图"
                   onClick={() => onOpenStageLoop(topic.id)}
                   className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-faint-foreground opacity-80 transition hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100"
                 >
@@ -377,7 +537,7 @@ export function SidebarNav({
                   type="button"
                   data-testid={`topic-settings-${topic.id}`}
                   aria-label={`项目设置 ${topic.title}`}
-                  title="项目设置 / 本地目录与阶段"
+                  title="项目设置 / 本地目录"
                   onClick={() => onOpenTopicSettings(topic.id)}
                   className="apple-press grid size-6 shrink-0 place-items-center rounded-md text-faint-foreground opacity-80 transition hover:bg-sidebar-accent hover:text-foreground group-hover:opacity-100"
                 >
@@ -386,39 +546,60 @@ export function SidebarNav({
               </div>
 
               {!collapsed ? (
-                <div className="mt-0.5 space-y-0.5 pl-4">
-                  {topic.workers.map((worker) => {
-                    const meta = getWorkerStateDisplay(worker);
-                    const active = activeThreadId === worker.id;
-                    return (
+                <div className="mt-0.5 space-y-1 pl-4">
+                  <div
+                    data-testid={`sidebar-coworkers-header-${topic.id}`}
+                    className="flex items-center justify-between px-2 py-0.5 text-[10px] font-semibold text-faint-foreground"
+                  >
+                    <span className="tabular-nums">
+                      驻场同事（{coworkers.length}/{MAX_ACTIVE_COWORKERS}）
+                    </span>
+                    {onCreateCoworker ? (
                       <button
-                        key={worker.id}
                         type="button"
-                        data-testid={`nav-worker-${worker.id}`}
-                        data-worker-status={meta.statusKey}
-                        aria-current={active ? "page" : undefined}
-                        onClick={() => onSelectThread(worker.id)}
-                        className={`apple-press flex w-full items-center gap-2 rounded-lg px-2 py-1 text-start text-label transition ${
-                          active
-                            ? "surface-control font-medium text-foreground"
-                            : "text-foreground/80 hover:bg-sidebar-accent hover:text-foreground"
-                        }`}
+                        data-testid={`create-coworker-btn-${topic.id}`}
+                        disabled={coworkers.length >= MAX_ACTIVE_COWORKERS}
+                        title={
+                          coworkers.length >= MAX_ACTIVE_COWORKERS
+                            ? "已达 5 名驻场同事上限，请先归档解雇闲置同事"
+                            : "招募新驻场同事"
+                        }
+                        onClick={() => onCreateCoworker(topic.id)}
+                        className="apple-press inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground disabled:opacity-40"
                       >
-                        <span className={`size-[7px] shrink-0 rounded-full ${meta.dotClass}`} />
-                        <span className="flex-1 truncate" dir="auto">
-                          {worker.name}
-                        </span>
-                        {worker.taskMeta?.stage ? (
-                          <span className="shrink-0 rounded bg-secondary px-1 py-0.5 text-[10px] text-muted-foreground">
-                            {worker.taskMeta.stage}
-                          </span>
-                        ) : null}
-                        <span className="shrink-0 text-[11px] text-faint-foreground">
-                          {meta.label}
-                        </span>
+                        <Plus size={10} />
+                        <span>新建</span>
                       </button>
-                    );
-                  })}
+                    ) : null}
+                  </div>
+
+                  {coworkers.map((worker) => (
+                    <SidebarTopicCoworkerRow
+                      key={worker.id}
+                      worker={worker}
+                      active={activeThreadId === worker.id}
+                      busy={busyActionId === worker.id}
+                      onSelect={() => onSelectThread(worker.id)}
+                      onStop={onStopWorker ? () => onStopWorker(worker.id) : undefined}
+                      onDismiss={onDismissCoworker ? () => onDismissCoworker(worker.id) : undefined}
+                    />
+                  ))}
+
+                  <SidebarTopicWorkflowsSection
+                    topicId={topic.id}
+                    workflowRuns={topic.workflowRuns ?? []}
+                    showHistory={Boolean(expandedHistoryByTopic[topic.id])}
+                    onToggleHistory={() =>
+                      setExpandedHistoryByTopic((prev) => ({
+                        ...prev,
+                        [topic.id]: !prev[topic.id],
+                      }))
+                    }
+                    onInspectWorkflow={(tid, runId) =>
+                      onInspectWorkflow ? onInspectWorkflow(tid, runId) : onOpenStageLoop(tid)
+                    }
+                    onCancelWorkflow={onCancelWorkflow}
+                  />
                 </div>
               ) : null}
             </div>

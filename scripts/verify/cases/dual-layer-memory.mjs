@@ -206,7 +206,6 @@ export default async function verifyDualLayerMemory() {
           body: {
             title: "面试准备",
             workspacePath: workspaceDir,
-            stages: ["JD", "简历", "一面", "Offer"],
             capabilityPackIds: [...CAPABILITY_PACK_IDS],
             autoDispatch: true,
           },

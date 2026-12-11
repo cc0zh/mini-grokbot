@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { CapabilityPackId } from "./tool-catalog.js";
+import { agentTypeSchema, type CapabilityPackId } from "./tool-catalog.js";
 
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
@@ -201,15 +201,35 @@ export const stageLoopNodeSchema = z.strictObject({
 
 export const stageSubagentModeSchema = z.enum(["scout", "subworker"]);
 
+export const deskTurnToolReceiptSchema = z.strictObject({
+  receiptId: id,
+  runId: id,
+  seq: z.int().positive(),
+  toolName: nonblankText,
+  argsSummary: safeText,
+  argsJson: safeText,
+  ok: z.boolean(),
+  durationMs: z.int().nonnegative(),
+  byteLen: z.int().nonnegative(),
+  lineCount: z.int().nonnegative(),
+  targetPath: safeText,
+  isReadTool: z.boolean(),
+  outputPreview: safeText,
+  createdAt: timestamp,
+});
+
 export const stageSubagentSummarySchema = z.strictObject({
   threadId: id,
   name: nonblankText,
+  agentType: agentTypeSchema.default("worker"),
   mode: stageSubagentModeSchema,
   status: z.string(),
   snapshotId: id.nullable().default(null),
   summary: z.string().default(""),
   blocker: z.string().nullable().default(null),
+  thinkingText: safeText.nullable().default(null),
   receiptIds: z.array(id).default([]),
+  toolReceipts: z.array(deskTurnToolReceiptSchema).default([]),
   createdAt: timestamp,
   updatedAt: timestamp,
 });
@@ -293,7 +313,7 @@ export const contextSegmentSchema = z.strictObject({
 export const contextPeerSessionSchema = z.strictObject({
   threadId: id,
   name: nonblankText,
-  sessionKind: z.enum(["secretary", "standalone", "worker"]),
+  sessionKind: z.enum(["secretary", "coworker", "subagent"]),
   roleTag: z.enum(["调度", "执行"]),
   topicId: id.nullable(),
   topicTitle: safeText.nullable(),
@@ -412,6 +432,7 @@ export type WorkspaceEntry = z.infer<typeof workspaceEntrySchema>;
 export type WorkspacePreview = z.infer<typeof workspacePreviewSchema>;
 export type StageLoopStatusBucket = z.infer<typeof stageLoopStatusBucketSchema>;
 export type StageSubagentMode = z.infer<typeof stageSubagentModeSchema>;
+export type DeskTurnToolReceipt = z.infer<typeof deskTurnToolReceiptSchema>;
 export type StageSubagentSummary = z.infer<typeof stageSubagentSummarySchema>;
 export type StageLoopNode = z.infer<typeof stageLoopNodeSchema>;
 export type StageLoopItem = z.infer<typeof stageLoopItemSchema>;

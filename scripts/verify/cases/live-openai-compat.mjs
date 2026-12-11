@@ -131,6 +131,7 @@ export default async function verifyLiveOpenAiCompat() {
   let discoveries = 0;
   let maxTokensSeen = 0;
   let sawWriteMemoryToolCall = false;
+  let followUpUpstreamMessagesJson = "";
   let topicId = "";
   let fixtureError;
 
@@ -161,7 +162,12 @@ export default async function verifyLiveOpenAiCompat() {
       const lastUserText = [...(body.messages ?? [])]
         .reverse()
         .find((m) => m.role === "user")?.content;
-      const lastUserStr = typeof lastUserText === "string" ? lastUserText : "";
+      const lastUserStr =
+        typeof lastUserText === "string"
+          ? lastUserText
+          : Array.isArray(lastUserText)
+            ? lastUserText.map((p) => p?.text ?? "").join("")
+            : "";
 
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const chunk = (delta, finish_reason = null) => {
@@ -205,12 +211,19 @@ export default async function verifyLiveOpenAiCompat() {
           chunk({}, "tool_calls");
         }
       } else if (toolNames.has("memory_upsert")) {
-        if (lastMsg?.role === "tool") {
+        if (lastUserStr.includes("第二轮追问验证思考零泄漏")) {
+          followUpUpstreamMessagesJson = JSON.stringify(body.messages ?? []);
+          chunk({ content: "第二轮回复：历史上下文干净。" });
+          chunk({}, "stop");
+        } else if (lastMsg?.role === "tool") {
           const raw = Array.isArray(lastMsg.content)
             ? lastMsg.content.map((p) => p.text ?? "").join("")
             : lastMsg.content;
           assert.equal(JSON.parse(raw).ok, true, "memory_upsert tool result must succeed");
-          chunk({ content: "整理完成：已写入私有记忆 🚀。" });
+          chunk({ reasoning_content: "THINK_CANARY_REASONING_7712: 先核对写入回执" });
+          chunk({ content: "<thi" });
+          chunk({ content: "nk>THINK_CANARY_TAG_8823: 再组织最终结论</th" });
+          chunk({ content: "ink>\n整理完成：已写入私有记忆 🚀。" });
           chunk({}, "stop");
         } else {
           sawWriteMemoryToolCall = true;
@@ -320,9 +333,47 @@ export default async function verifyLiveOpenAiCompat() {
     assert(workerId, "live OpenAI-compatible round trip must complete a Worker turn");
     const workerSession = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
     assert.equal(workerSession.status, 200);
+    const firstBotReply = workerSession.body.messages.find(
+      (m) => m.author === "assistant" && m.text.includes("整理完成：已写入私有记忆 🚀。"),
+    );
     assert(
-      workerSession.body.messages.some((m) => m.text.includes("整理完成：已写入私有记忆 🚀。")),
+      firstBotReply,
       "worker session must persist final bot reply after split UTF-8 memory_upsert call",
+    );
+    assert.equal(
+      firstBotReply.text.includes("<think>"),
+      false,
+      "persisted text must strip <think>",
+    );
+    assert(
+      firstBotReply.thinkingText?.includes("THINK_CANARY_REASONING_7712") &&
+        firstBotReply.thinkingText?.includes("THINK_CANARY_TAG_8823"),
+      `persisted thinkingText must capture reasoning_content + <think>, got ${firstBotReply.thinkingText}`,
+    );
+
+    const followSend = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "第二轮追问验证思考零泄漏",
+      }),
+    });
+    assert.equal(followSend.status, 200);
+    const followDeadline = Date.now() + 10_000;
+    while (Date.now() < followDeadline && !followUpUpstreamMessagesJson) {
+      if (fixtureError) throw fixtureError;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert(followUpUpstreamMessagesJson.length > 0, "Turn-2 upstream request must be captured");
+    assert.equal(
+      followUpUpstreamMessagesJson.includes("THINK_CANARY_REASONING_7712"),
+      false,
+      "reasoning_content thinkingText must NEVER be sent in Turn-2 LLM history",
+    );
+    assert.equal(
+      followUpUpstreamMessagesJson.includes("THINK_CANARY_TAG_8823"),
+      false,
+      "<think> thinkingText must NEVER be sent in Turn-2 LLM history",
     );
     assert.equal(sawWriteMemoryToolCall, true);
     assert.equal(

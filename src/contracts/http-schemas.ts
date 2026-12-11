@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  agentTypeSchema,
   assistantMessageSchema,
   attentionItemSchema,
   capabilityPackIdSchema,
@@ -12,21 +13,22 @@ import {
   scheduleSchema,
   secretarySessionSchema,
   sessionKindSchema,
-  standaloneSessionSchema,
   topicSchema,
   userMessageSchema,
   workerSessionSchema,
 } from "./domain.js";
-import { workflowRunSummarySchema } from "./workflow-schemas.js";
+import { workflowPresetIdSchema, workflowRunSummarySchema } from "./workflow-schemas.js";
 import {
   stageLoopViewSchema as baseStageLoopViewSchema,
   checkpointSchema,
   deskContextTelemetrySchema,
   deskSnapshotFileDiffResponseSchema,
+  deskTurnToolReceiptSchema,
   fileExplainEntrySchema,
   rewindCheckpointModeSchema,
   rewindThreadCutSchema,
   sessionHandoffResultSchema,
+  stageSubagentSummarySchema,
   taskLifecycleModeSchema,
   taskMetaSchema,
   taskTodoSchema,
@@ -45,6 +47,7 @@ export const deskWorkerSummarySchema = workerSessionSchema.extend({
 
 export const deskTopicViewSchema = topicSchema.extend({
   workers: z.array(deskWorkerSummarySchema),
+  workflowRuns: z.array(workflowRunSummarySchema).default([]),
 });
 
 export const deskRuntimeInfoSchema = z.strictObject({
@@ -54,7 +57,6 @@ export const deskRuntimeInfoSchema = z.strictObject({
 
 export const deskSnapshotSchema = z.strictObject({
   secretary: secretarySessionSchema,
-  standaloneSessions: z.array(standaloneSessionSchema).default([]),
   topics: z.array(deskTopicViewSchema),
   attentionItems: z.array(attentionItemSchema),
   schedules: z.array(scheduleSchema).default([]),
@@ -64,9 +66,12 @@ export const deskSnapshotSchema = z.strictObject({
 });
 
 export const deskSessionSnapshotSchema = z.strictObject({
-  session: z.union([secretarySessionSchema, standaloneSessionSchema, workerSessionSchema]),
+  session: z.union([secretarySessionSchema, workerSessionSchema]),
   topic: topicSchema.nullable(),
   messages: z.array(z.union([userMessageSchema, assistantMessageSchema])),
+  runs: z.array(runSchema).default([]),
+  toolReceipts: z.array(deskTurnToolReceiptSchema).default([]),
+  subagents: z.array(stageSubagentSummarySchema).default([]),
   attentionItems: z.array(attentionItemSchema),
   latestRun: runSchema.nullable(),
   contextTelemetry: deskContextTelemetrySchema.optional(),
@@ -90,10 +95,6 @@ export const createTopicBodySchema = z.strictObject({
     .refine((text) => !text.includes("\0"))
     .nullable()
     .optional(),
-  stages: z
-    .array(nonblankText.refine((text) => !text.includes("\0")))
-    .max(16)
-    .optional(),
 });
 
 export const updateTopicBodySchema = z
@@ -113,10 +114,6 @@ export const updateTopicBodySchema = z
       .refine((text) => !text.includes("\0"))
       .nullable()
       .optional(),
-    stages: z
-      .array(nonblankText.refine((text) => !text.includes("\0")))
-      .max(16)
-      .optional(),
     archived: z.boolean().optional(),
   })
   .refine(
@@ -126,17 +123,17 @@ export const updateTopicBodySchema = z
       value.capabilityPackIds !== undefined ||
       value.memoryDoc !== undefined ||
       value.workspacePath !== undefined ||
-      value.stages !== undefined ||
       value.archived !== undefined,
     { message: "at least one field is required" },
   );
 
 export const deskCreateSessionBodySchema = z.strictObject({
+  topicId: id,
   name: nonblankText
     .refine((text) => !text.includes("\0"))
     .max(80)
     .optional(),
-  topicId: id.nullable().optional(),
+  agentType: agentTypeSchema.optional(),
 });
 
 export const deskHandoffSessionBodySchema = z.strictObject({
@@ -274,13 +271,22 @@ export const deskCreateScheduleBodySchema = z
     kind: scheduleKindSchema,
     cronExpr: z.string().trim().min(1).max(64).nullable().optional(),
     runAt: timestamp.nullable().optional(),
-    taskPrompt: nonblankText.refine((text) => !text.includes("\0")),
+    taskPrompt: z
+      .string()
+      .refine((text) => !text.includes("\0"))
+      .optional(),
+    workflowPresetId: workflowPresetIdSchema.nullable().optional(),
+    workflowArgs: z.record(z.string(), z.unknown()).nullable().optional(),
   })
   .refine(
     (value) =>
-      (value.kind === "once" && Boolean(value.runAt) && !value.cronExpr) ||
-      (value.kind === "recurring" && Boolean(value.cronExpr) && !value.runAt),
-    { message: "once requires runAt; recurring requires cronExpr" },
+      ((value.kind === "once" && Boolean(value.runAt) && !value.cronExpr) ||
+        (value.kind === "recurring" && Boolean(value.cronExpr) && !value.runAt)) &&
+      (Boolean(value.taskPrompt?.trim()) || Boolean(value.workflowPresetId)),
+    {
+      message:
+        "once requires runAt; recurring requires cronExpr; taskPrompt or workflowPresetId is required",
+    },
   );
 
 export const deskUpdateScheduleBodySchema = z.strictObject({
@@ -306,6 +312,7 @@ export const deskRunScheduleResponseSchema = z.strictObject({
   attentionCreated: z.boolean(),
   reason: z.string().optional(),
   attentionItemId: id.optional(),
+  workflowRunId: id.optional(),
 });
 
 export const deskSendMessageBodySchema = z.strictObject({
@@ -376,6 +383,12 @@ export const deskSseEvents = {
     runId: id,
     role: sessionKindSchema,
     topicId: id.nullable(),
+  }),
+  "desk.thinking_delta": z.strictObject({
+    threadId: id,
+    runId: id,
+    role: sessionKindSchema,
+    delta: z.string().min(1),
   }),
   "desk.text_delta": z.strictObject({
     threadId: id,

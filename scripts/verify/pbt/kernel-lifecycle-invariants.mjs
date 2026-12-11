@@ -35,7 +35,7 @@ function verifyTurnKernelPureReducers() {
     "turn-kernel-human-admission-preemption-steer-and-idempotency",
     32,
     (rng, idx) => ({
-      sessionKind: ["secretary", "standalone", "worker"][idx % 3],
+      sessionKind: ["secretary", "coworker", "subagent"][idx % 3],
       epoch: 1 + Math.floor(rng() * 50),
       hasActive: rng() > 0.25,
       activeOwner: ["human", "system", "secretary", "schedule"][idx % 4],
@@ -52,7 +52,7 @@ function verifyTurnKernelPureReducers() {
           threadExists: true,
           threadId: `th-${s.epoch}`,
           sessionKind: s.sessionKind,
-          topicId: s.sessionKind === "worker" ? "topic-1" : null,
+          topicId: s.sessionKind !== "secretary" ? "topic-1" : null,
           currentEpoch: s.epoch,
           activeRun: s.hasActive ? { runId: "run-active", ownerKind: s.activeOwner } : null,
           hasLiveHandle: s.hasLiveHandle,
@@ -71,7 +71,7 @@ function verifyTurnKernelPureReducers() {
         assert.equal(decision.kind, "admit_turn");
         assert.equal(decision.preemptActiveRunId, null);
         assert.equal(decision.nextEpoch, s.epoch + 1);
-      } else if (s.activeOwner === "human" || (s.sessionKind === "worker" && s.hasLiveHandle)) {
+      } else if (s.activeOwner === "human" || (s.sessionKind !== "secretary" && s.hasLiveHandle)) {
         assert.equal(
           decision.kind,
           s.hasLiveHandle && s.canSteerLive ? "steered_live" : "queued_turn",
@@ -124,7 +124,7 @@ function verifyTurnKernelPureReducers() {
         assert.equal(duplicate.wake, true);
       }
 
-      const caps = DispatchPolicy.resolveCapabilities("worker");
+      const caps = DispatchPolicy.resolveCapabilities("coworker");
       const synthesized = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
         topicTitle: "Topic",
         status: "completed",
@@ -144,7 +144,7 @@ function verifyTurnKernelPureReducers() {
       const reduced = TurnKernel.reduceTurnCompletion(
         {
           threadId: s.workerId,
-          sessionKind: "worker",
+          sessionKind: "coworker",
           runId: "run-1",
           currentEpoch: 5,
           ownerKind: s.isHuman ? "human" : "secretary",
@@ -180,7 +180,7 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
     (rng, idx) => ({
       kind: idx % 4,
       suffix: Math.floor(rng() * 10_000),
-      role: idx % 2 === 0 ? "worker" : "secretary",
+      role: idx % 2 === 0 ? "coworker" : "secretary",
       startMs: 1_000_000 + Math.floor(rng() * 50_000),
       idleLimit: 5_000 + Math.floor(rng() * 10_000),
       maxTurns: 2 + Math.floor(rng() * 4),
@@ -416,7 +416,6 @@ function verifyMidTurnCompleteMediationFencing() {
     const topic = store.createTopic({
       title: "Mediation Topic",
       workspacePath: wsDir,
-      stages: ["调研", "成稿"],
       autoDispatch: true,
     });
     const worker = store.createWorkerSession({
@@ -464,7 +463,7 @@ function verifyMidTurnCompleteMediationFencing() {
     };
 
     const secSpec = resolveRoleSpec("secretary");
-    const wrkSpec = resolveRoleSpec("worker");
+    const wrkSpec = resolveRoleSpec("coworker");
 
     runProperty(
       "mid-turn-complete-mediation-rejects-all-stale-epoch-tool-mutations",
@@ -561,7 +560,7 @@ function verifyMidTurnCompleteMediationFencing() {
         });
         const wrkTurn = {
           threadId: worker.id,
-          sessionKind: "worker",
+          sessionKind: "coworker",
           runId: wrkRun.runId,
           epoch: wrkEpoch,
           ownerKind: "secretary",
@@ -578,10 +577,16 @@ function verifyMidTurnCompleteMediationFencing() {
         const stageBefore = getTaskMeta(db, worker.id)?.stage;
         emittedUpdates.length = 0;
 
-        const hData = wrkPrepared.toolSpec.handlers;
-        assert.deepEqual(hData.updateTaskProgress?.({ stage: "成稿" }), {
+        assert.deepEqual(hCtrl.dismissCoworker?.({ workerSessionId: worker.id }), {
           ok: false,
+          accepted: false,
           code: "stale_epoch",
+        });
+        const hData = wrkPrepared.toolSpec.handlers;
+        assert.deepEqual(hData.spawnSubagent?.({ brief: "zombie-sub", prompt: "must not spawn" }), {
+          accepted: false,
+          code: "unavailable",
+          reason: "stale_epoch",
         });
         assert.deepEqual(
           hData.memoryUpsert({

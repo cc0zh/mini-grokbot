@@ -16,6 +16,7 @@ import {
   WORKER_SYSTEM_PROMPT,
 } from "../../../dist/runtime/desk-context.js";
 import { buildSituationXml } from "../../../dist/runtime/desk-prompt-parts.js";
+import { createTurnThinkSplitter } from "../../../dist/runtime/session-loop.js";
 import { getToolSchemaMeta } from "../../../dist/runtime/tools.js";
 import { parseDeskDispatch, parseDeskUpdates } from "../../../dist/web/desk/parsers.js";
 import { runProperty } from "../pbt-harness.mjs";
@@ -26,7 +27,7 @@ async function verifyEventStreamBusCursorInvariants() {
     bus.publish("desk.text_delta", {
       threadId: "t-sse",
       runId: "r-sse",
-      role: "worker",
+      role: "coworker",
       delta: `c-${i}`,
     });
   }
@@ -172,14 +173,16 @@ function verifyPrefixCacheAndProtocolFrameInvariants() {
         {
           id: "m-2",
           author: "assistant",
+          senderKind: "coworker",
           runId: "r-1",
           text: "第一轮交付",
+          thinkingText: "这是仅用于前端回看的深度推理过程，绝不可拼入下一轮历史上下文消耗 Token",
           createdAt: "2026-01-01T00:00:02.000Z",
         },
       ];
 
       // Position-1 systemPrompt AND Position-2 native historyMessages must remain byte-identical
-      // even when topicTitle, stages, isHumanTurn, and currentTask change!
+      // even when topicTitle, isHumanTurn, and currentTask change, AND thinkingText must be 100% excluded!
       const wDelegated = buildWorkerUserPrompt({
         history: sharedHistory,
         ...(s.handoff ? { handoffSummary: s.handoff } : {}),
@@ -189,7 +192,6 @@ function verifyPrefixCacheAndProtocolFrameInvariants() {
           topicId: "topic-fixed",
           topicTitle: s.title1,
           workerName: "W1",
-          stages: s.stages1,
           isHumanTurn: false,
         },
         systemPrompt: WORKER_SYSTEM_PROMPT,
@@ -205,13 +207,14 @@ function verifyPrefixCacheAndProtocolFrameInvariants() {
           topicId: "topic-fixed",
           topicTitle: s.title2,
           workerName: "W1-Renamed",
-          stages: s.stages2,
           isHumanTurn: true,
         },
         systemPrompt: WORKER_SYSTEM_PROMPT,
         tools: [],
         contextWindow: s.contextWindow,
       });
+      assert.equal(wDelegated.userPrompt.includes("深度推理过程"), false);
+      assert.equal(JSON.stringify(wDelegated.historyMessages).includes("深度推理过程"), false);
       assert.equal(
         JSON.stringify(wDelegated.historyMessages),
         JSON.stringify(wHuman.historyMessages),
@@ -319,8 +322,206 @@ function verifyUnifiedPromptEnvelopeAndTelemetryParity() {
   );
 }
 
+function verifyThinkSplitterAndZeroTokenExclusion() {
+  runProperty(
+    "think-splitter-separates-reasoning-and-inline-think-across-arbitrary-chunk-cuts",
+    24,
+    (rng, idx) => {
+      const thinkBody = `推理链#${idx}: 先检查边界 A->B，再验证不变量 ${Math.floor(rng() * 10_000)}`;
+      const nativeThink = idx % 2 === 0 ? `原生推理#${idx}: step-1` : "";
+      const answerBody = `最终答复#${idx}: 验证通过 🚀`;
+      const rawStream = `<think>\n${thinkBody}\n</think>\n${answerBody}`;
+      const cuts = [];
+      let pos = 0;
+      while (pos < rawStream.length) {
+        const step = 1 + Math.floor(rng() * 5);
+        cuts.push(rawStream.slice(pos, pos + step));
+        pos += step;
+      }
+      return { thinkBody, nativeThink, answerBody, cuts, idx };
+    },
+    (s) => {
+      let streamedText = "";
+      let streamedThink = "";
+      const splitter = createTurnThinkSplitter({
+        onTextDelta: (d) => {
+          streamedText += d;
+        },
+        onThinkingDelta: (d) => {
+          streamedThink += d;
+        },
+      });
+      splitter.resetTurn();
+      if (s.nativeThink) splitter.pushNativeThinking(s.nativeThink);
+      for (const chunk of s.cuts) {
+        splitter.pushTextDelta(chunk);
+      }
+      const turnOut = splitter.flushTurn(null);
+      const finalOut = splitter.finalize();
+      assert.equal(streamedText, s.answerBody);
+      assert.equal(turnOut.turnBody, s.answerBody);
+      assert.equal(streamedText.includes("<think>"), false);
+      assert.equal(streamedText.includes("</think>"), false);
+      assert(streamedThink.includes(s.thinkBody));
+      assert(finalOut.thinkingText?.includes(s.thinkBody));
+      if (s.nativeThink) assert(finalOut.thinkingText?.includes(s.nativeThink));
+
+      // Context Assembly Iron Law: thinkingText & leading <think> NEVER enter next-turn history
+      const canary = `SECRET_THINK_CANARY_${s.idx}_9981`;
+      const history = [
+        {
+          id: `u-${s.idx}`,
+          author: "user",
+          senderKind: "user",
+          text: "请分析模块边界",
+          createdAt: "2026-12-11T00:00:01.000Z",
+        },
+        {
+          id: `a-${s.idx}`,
+          author: "assistant",
+          runId: `r-${s.idx}`,
+          senderKind: "coworker",
+          thinkingText: `${canary} 详细思维链内容`,
+          text: `<think>${canary}</think>\n${s.answerBody}`,
+          createdAt: "2026-12-11T00:00:02.000Z",
+        },
+      ];
+      const secToolsMeta = SECRETARY_TOOL_IDS.map(getToolSchemaMeta);
+      const secBuilt = buildSecretaryUserPrompt({
+        history,
+        situation: { openAttentionCount: 0, topics: [] },
+        hardRules: { global: [], topic: [] },
+        currentText: "继续下一轮",
+        isUpdatesTurn: false,
+        systemPrompt: SECRETARY_SYSTEM_PROMPT,
+        tools: secToolsMeta,
+        contextWindow: 32_000,
+      });
+      const workerBuilt = buildWorkerUserPrompt({
+        history,
+        hardRules: { global: [], topic: [] },
+        currentTask: "继续下一轮实现",
+        topicMeta: {
+          topicId: "topic-think",
+          topicTitle: "思考零泄漏测试",
+          workerName: "同事#1",
+          isHumanTurn: true,
+        },
+        systemPrompt: WORKER_SYSTEM_PROMPT,
+        tools: secToolsMeta,
+        contextWindow: 32_000,
+      });
+      const serialized = JSON.stringify([secBuilt, workerBuilt]);
+      assert.equal(
+        serialized.includes(canary),
+        false,
+        "thinkingText must consume 0 tokens in history",
+      );
+      assert.equal(serialized.includes("<think>"), false);
+    },
+  );
+}
+
+function verifySituationXmlAndWorkflowPromptInvariants() {
+  const escapedRunTitle = '赛马 & "对比" <v1>';
+  const situationWithWorkflow = {
+    openAttentionCount: 1,
+    topics: [
+      {
+        topicId: "topic-wf-1",
+        title: "工作流主题",
+        openAttentionCount: 1,
+        activeCoworkerCount: 2,
+        maxActiveCoworkers: 5,
+        workers: [
+          {
+            workerSessionId: "w-1",
+            name: "研发专员",
+            agentType: "worker",
+            state: "idle",
+            latestReceiptOneLiner: null,
+          },
+        ],
+        workflows: [
+          {
+            workflowRunId: "wf-run-1",
+            title: escapedRunTitle,
+            presetId: "arena-compare",
+            status: "waiting_human",
+            stoppedByUser: false,
+          },
+          {
+            workflowRunId: "wf-run-2",
+            title: "用户终止流水线",
+            presetId: null,
+            status: "cancelled",
+            stoppedByUser: true,
+          },
+        ],
+      },
+    ],
+  };
+  const built = buildSituationXml(situationWithWorkflow);
+  assert(built.xml.includes('coworkers="2/5"'), "topic XML must expose coworkers quota");
+  assert(built.xml.includes('agentType="worker"'), "worker XML must expose agentType");
+  assert(
+    built.xml.includes(
+      '<workflow id="wf-run-1" title="赛马 &amp; &quot;对比&quot; &lt;v1&gt;" preset="arena-compare" status="waiting_human" stoppedByUser="false" />',
+    ),
+    `workflow XML must escape attributes and include metadata: ${built.xml}`,
+  );
+  assert(
+    built.xml.includes(
+      '<workflow id="wf-run-2" title="用户终止流水线" preset="" status="cancelled" stoppedByUser="true" />',
+    ),
+    "cancelled workflow must serialize stoppedByUser=true",
+  );
+
+  // When > 16 topics exist, topics with active (running / waiting_human) workflows remain detailed
+  const manyTopics = Array.from({ length: 18 }, (_, i) => ({
+    topicId: `t-${i}`,
+    title: `主题-${i}`,
+    openAttentionCount: 0,
+    activeCoworkerCount: 0,
+    maxActiveCoworkers: 5,
+    workers: [],
+    workflows:
+      i === 17
+        ? [
+            {
+              workflowRunId: "wf-active-17",
+              title: "活跃工作流",
+              presetId: "tdd-critic-loop",
+              status: "running",
+              stoppedByUser: false,
+            },
+          ]
+        : [],
+  }));
+  const crowded = buildSituationXml({ openAttentionCount: 0, topics: manyTopics });
+  assert(
+    crowded.xml.includes('<topic id="t-17"') && crowded.xml.includes('id="wf-active-17"'),
+    "topic with running workflow must remain in detailed <topic> block when > 16 topics",
+  );
+
+  for (const token of [
+    "dispatch_workflow",
+    "cancel_workflow",
+    "resume_workflow",
+    'stoppedByUser="true"',
+    "dismiss_coworker",
+  ]) {
+    assert(
+      SECRETARY_SYSTEM_PROMPT.includes(token),
+      `SECRETARY_SYSTEM_PROMPT must include guidance for ${token}`,
+    );
+  }
+}
+
 export default async function verifySseAndContextInvariants() {
   await verifyEventStreamBusCursorInvariants();
   verifyPrefixCacheAndProtocolFrameInvariants();
   verifyUnifiedPromptEnvelopeAndTelemetryParity();
+  verifyThinkSplitterAndZeroTokenExclusion();
+  verifySituationXmlAndWorkflowPromptInvariants();
 }

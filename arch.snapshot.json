@@ -42,7 +42,9 @@
   ],
   "tools": [
     "ask (control)",
+    "cancel_workflow (control)",
     "create_topic (control)",
+    "dismiss_coworker (control)",
     "dispatch_worker (control)",
     "dispatch_workflow (control)",
     "edit_project_file (write)",
@@ -58,6 +60,7 @@
     "memory_upsert (write)",
     "read_project_file (read)",
     "reply_worker_ask (control)",
+    "resume_workflow (control)",
     "run_project_script (write)",
     "session_activity (read)",
     "session_read (read)",
@@ -65,7 +68,6 @@
     "spawn_subagent (control)",
     "steer_worker (control)",
     "stop_worker (control)",
-    "update_task_progress (control)",
     "web_fetch (read)",
     "web_search (read)",
     "write_project_file (write)"
@@ -90,10 +92,18 @@
     "desk.run_finished",
     "desk.run_started",
     "desk.text_delta",
+    "desk.thinking_delta",
     "desk.tool_activity",
     "desk.updated"
   ],
   "enums": {
+    "agentTypeSchema": [
+      "general",
+      "scout",
+      "worker",
+      "reviewer",
+      "tester"
+    ],
     "attentionItemStatusSchema": [
       "open",
       "resolved",
@@ -182,6 +192,13 @@
       "superseded",
       "dropped"
     ],
+    "messageSenderKindSchema": [
+      "user",
+      "secretary",
+      "coworker",
+      "workflow",
+      "subagent"
+    ],
     "rewindCheckpointModeSchema": [
       "files_only",
       "files_and_context",
@@ -220,8 +237,11 @@
       "create_topic",
       "dispatch_worker",
       "dispatch_workflow",
+      "cancel_workflow",
+      "resume_workflow",
       "steer_worker",
       "stop_worker",
+      "dismiss_coworker",
       "get_worker_receipt",
       "session_stats",
       "session_activity",
@@ -234,8 +254,11 @@
       "create_topic",
       "dispatch_worker",
       "dispatch_workflow",
+      "cancel_workflow",
+      "resume_workflow",
       "steer_worker",
       "stop_worker",
+      "dismiss_coworker",
       "get_worker_receipt",
       "session_stats",
       "session_activity",
@@ -249,8 +272,8 @@
     ],
     "sessionKindSchema": [
       "secretary",
-      "standalone",
-      "worker"
+      "coworker",
+      "subagent"
     ],
     "sessionLoopTerminalStatusSchema": [
       "completed",
@@ -346,9 +369,14 @@
       "grep_project_files",
       "find_project_files",
       "run_project_script",
-      "update_task_progress",
       "ask",
       "spawn_subagent"
+    ],
+    "workflowBuiltinPresetIdSchema": [
+      "arena-compare",
+      "tdd-critic-loop",
+      "parallel-research",
+      "shadow-self-heal"
     ],
     "workflowEdgeKindSchema": [
       "next",
@@ -377,13 +405,13 @@
       "failed",
       "waiting_human",
       "dropped",
-      "skipped"
+      "skipped",
+      "cancelled"
     ],
-    "workflowPresetIdSchema": [
-      "arena-compare",
-      "tdd-critic-loop",
-      "parallel-research",
-      "shadow-self-heal"
+    "workflowPresetSourceSchema": [
+      "builtin",
+      "project",
+      "global"
     ],
     "workflowRunStatusSchema": [
       "running",
@@ -391,7 +419,12 @@
       "completed",
       "dropped",
       "failed",
-      "canceled"
+      "cancelled"
+    ],
+    "workflowTriggerSourceSchema": [
+      "manual",
+      "secretary",
+      "schedule"
     ],
     "workflowVerifyGateOnFailSchema": [
       "loop",

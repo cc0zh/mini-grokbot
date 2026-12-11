@@ -9,12 +9,11 @@ import type {
   DeskSendMessageBody,
   DeskSessionSnapshot,
   DeskSnapshot,
-  DeskSseEvent,
   DeskTopicView,
   DeskUpdateMemoryBody,
   MemoryItem,
 } from "../../contracts/index.js";
-import type { LiveThreadStream } from "../desk/meta.js";
+import { type LiveThreadStream, reduceLiveStreamEvent } from "../desk/meta.js";
 import {
   patchStoredDeskNavState,
   readStoredDeskNavState,
@@ -30,7 +29,6 @@ export interface CreateTopicPayload {
   capabilityPackIds: CapabilityPackId[];
   autoDispatch?: boolean;
   workspacePath?: string | null;
-  stages?: string[];
 }
 
 function formatBlockedToolHint(attempts: readonly DeskBlockedToolAttempt[]): string {
@@ -55,7 +53,7 @@ function buildSendMessageRequest(params: {
 }): DeskSendMessageBody {
   const { targetThreadId, text, selectedTopicId, session, liveStream } = params;
   const isWorkerTarget =
-    session?.session.id === targetThreadId && session.session.sessionKind === "worker";
+    session?.session.id === targetThreadId && session.session.sessionKind !== "secretary";
   const isWorkerRunning =
     isWorkerTarget &&
     (session.session.workerState === "running" || Boolean(liveStream?.isStreaming));
@@ -65,95 +63,6 @@ function buildSendMessageRequest(params: {
     ...(isWorkerRunning ? { mode: "steer" as const } : {}),
     ...(!isWorkerTarget && selectedTopicId ? { topicId: selectedTopicId } : {}),
   };
-}
-
-function reduceLiveStreamEvent(
-  prev: Record<string, LiveThreadStream>,
-  evt: Exclude<DeskSseEvent, { event: "desk.updated" }>,
-): Record<string, LiveThreadStream> {
-  if (evt.event === "desk.run_started") {
-    const { threadId, runId, role, topicId } = evt.data;
-    return {
-      ...prev,
-      [threadId]: { runId, role, topicId, isStreaming: true, text: "", activities: [] },
-    };
-  }
-
-  if (evt.event === "desk.text_delta") {
-    const { threadId, runId, role, delta } = evt.data;
-    const cur = prev[threadId] ?? {
-      runId,
-      role,
-      topicId: null,
-      isStreaming: true,
-      text: "",
-      activities: [],
-    };
-    return {
-      ...prev,
-      [threadId]: { ...cur, runId, isStreaming: true, text: `${cur.text}${delta}` },
-    };
-  }
-
-  if (evt.event === "desk.tool_activity") {
-    const { threadId, runId, role, topicId, phase, toolName, phrase, detail, isError, durationMs } =
-      evt.data;
-    const cur = prev[threadId] ?? {
-      runId,
-      role,
-      topicId,
-      isStreaming: true,
-      text: "",
-      activities: [],
-    };
-    const nextSteps = [...cur.activities];
-    if (phase === "started") {
-      nextSteps.push({
-        id: crypto.randomUUID(),
-        toolName,
-        phrase,
-        detail,
-        phase: "started",
-      });
-    } else {
-      let updated = false;
-      for (let i = nextSteps.length - 1; i >= 0; i -= 1) {
-        const step = nextSteps[i];
-        if (step && step.toolName === toolName && step.phase === "started") {
-          nextSteps[i] = {
-            ...step,
-            phase: "finished",
-            ...(isError !== undefined ? { isError } : {}),
-            ...(durationMs !== undefined ? { durationMs } : {}),
-          };
-          updated = true;
-          break;
-        }
-      }
-      if (!updated) {
-        nextSteps.push({
-          id: crypto.randomUUID(),
-          toolName,
-          phrase,
-          detail,
-          phase: "finished",
-          ...(isError !== undefined ? { isError } : {}),
-          ...(durationMs !== undefined ? { durationMs } : {}),
-        });
-      }
-    }
-    return {
-      ...prev,
-      [threadId]: { ...cur, runId, isStreaming: true, activities: nextSteps.slice(-16) },
-    };
-  }
-
-  const { threadId, runId } = evt.data;
-  const cur = prev[threadId];
-  if (!cur || cur.runId !== runId) return prev;
-  const next = { ...prev };
-  delete next[threadId];
-  return next;
 }
 
 function createDeskCrudActions(deps: {
@@ -194,6 +103,8 @@ function createDeskCrudActions(deps: {
       runWorkflowMutation(() => api.promoteWorkflowBranch(workflowRunId, branchKey)),
     cancelWorkflow: (workflowRunId: string) =>
       runWorkflowMutation(() => api.cancelWorkflow(workflowRunId)),
+    resumeWorkflow: (workflowRunId: string) =>
+      runWorkflowMutation(() => api.resumeWorkflow(workflowRunId)),
     createSchedule: (body: DeskCreateScheduleBody) => withReload(() => api.createSchedule(body)),
     updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
       withReload(() => api.updateSchedule(scheduleId, { action })),
@@ -496,10 +407,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
 
   useEffect(() => {
     if (!selectedTopicId) return;
-    if (activeThreadRef.current === "secretary" || session?.session.sessionKind === "standalone") {
+    if (activeThreadRef.current === "secretary") {
       scheduleSessionRefresh(activeThreadRef.current);
     }
-  }, [selectedTopicId, session?.session.sessionKind, scheduleSessionRefresh]);
+  }, [selectedTopicId, scheduleSessionRefresh]);
 
   const selectThread = useCallback(
     async (threadId: string) => {
@@ -642,6 +553,30 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, loadAll],
   );
 
+  const dismissCoworker = useCallback(
+    async (workerId: string) => {
+      setBusyActionId(workerId);
+      setBannerError("");
+      try {
+        await api.dismissCoworker(workerId);
+        const fallbackThread =
+          activeThreadRef.current === workerId ? "secretary" : activeThreadRef.current;
+        if (fallbackThread !== activeThreadRef.current) {
+          activeThreadRef.current = fallbackThread;
+          setActiveThreadId(fallbackThread);
+        }
+        await loadAll(fallbackThread);
+      } catch (error) {
+        setBannerError(
+          error instanceof ApiError ? `归档解雇失败：${error.code}` : "归档解雇驻场同事失败。",
+        );
+      } finally {
+        setBusyActionId(null);
+      }
+    },
+    [api, loadAll],
+  );
+
   const createTopic = useCallback(
     async (payload: CreateTopicPayload) => {
       const created = await api.createTopic(payload);
@@ -667,9 +602,13 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     [api, desk?.topics, loadAll, selectedTopicId],
   );
 
-  const createStandaloneSession = useCallback(
-    async (payload?: { name?: string; topicId?: string | null }) => {
-      const created = await api.createStandaloneSession(payload);
+  const createCoworkerSession = useCallback(
+    async (payload: {
+      topicId: string;
+      name?: string;
+      agentType?: "general" | "scout" | "worker" | "reviewer" | "tester";
+    }) => {
+      const created = await api.createCoworkerSession(payload);
       await selectThread(created.id);
       await loadAll(created.id);
       return created;
@@ -747,9 +686,10 @@ export function useDeskStore(request: typeof fetch, credential?: string) {
     sendMessage,
     resolveAttention,
     stopWorker,
+    dismissCoworker,
     createTopic,
     updateTopic,
-    createStandaloneSession,
+    createCoworkerSession,
     handoffSession,
     refreshMemory,
     ...crudActions,

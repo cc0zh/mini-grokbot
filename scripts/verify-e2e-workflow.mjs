@@ -13,6 +13,7 @@ import {
   extractLastUserText,
   handleDirectiveChatCompletion,
   isSecretaryRequest,
+  sseHang,
   sseText,
   sseToolCalls,
   startOpenAiFixture,
@@ -22,7 +23,7 @@ import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mj
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
   rootDir,
-  totalChecks: 4,
+  totalChecks: 5,
   title: "E2E Journey 4: Workflow Topology, Compare & Branch Diff",
 });
 
@@ -264,7 +265,6 @@ assert.equal(existsSync(join(wsArena, ".git")), false, "workspace must be non-Gi
         id: "topic-arena",
         title: "并发策略赛马",
         workspacePath: wsArena,
-        stages: ["规划", "实现", "验核", "交付"],
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
         memoryDoc: "通过隔离快照实测对比两套性能优化策略，择优原子落盘。",
@@ -282,7 +282,7 @@ const consoleErrors = [];
 const pageErrors = [];
 
 try {
-  fixture = await startOpenAiFixture(async ({ res, body, model }) => {
+  fixture = await startOpenAiFixture(async ({ req, res, body, model }) => {
     if (isSecretaryRequest(body)) {
       await handleDirectiveChatCompletion({ res, body, model });
       return;
@@ -291,6 +291,11 @@ try {
     const messages = Array.isArray(body?.messages) ? body.messages : [];
     const lastUser = extractLastUserText(body);
     const afterTool = hasToolResultInCurrentTurn(messages);
+
+    if (lastUser.includes("TAG_E2E_RUNNING_HOLD")) {
+      sseHang(req, res, 15_000);
+      return;
+    }
 
     if (lastUser.includes("TAG_E2E_ARENA")) {
       if (lastUser.includes("只读审阅当前工作区")) {
@@ -448,8 +453,26 @@ try {
       arenaRunId = settledRun.id;
       assert.equal(settledRun.branches.length, 2, "expected 2 candidate branches");
 
-      // Open StageLoopView and assert parallel topology canvas + lanes + passed VerifyGate stamps
+      // Sidebar denoising: 0 workflow internal subagent threads in nav-worker-*, 1 active workflow row
+      assert.equal(
+        await page.locator('[data-testid^="nav-worker-"]').count(),
+        0,
+        "workflow internal subagent threads must never appear in left sidebar",
+      );
+      await page.getByTestId(`sidebar-workflow-${arenaRunId}`).waitFor({ state: "visible" });
+
+      // Open Single-Track 2D StageLoopView: top action bar with HH:mm:ss, 0 legacy 1D dot matrix
       await page.getByTestId("view-mode-stage-loop").click();
+      const topBar = page.getByTestId("workflow-top-action-bar");
+      await topBar.waitFor({ state: "visible", timeout: 10_000 });
+      const topBarText = (await topBar.textContent()) ?? "";
+      assert(/\d{2}:\d{2}:\d{2}/.test(topBarText), `expected HH:mm:ss in top bar: ${topBarText}`);
+      assert.equal(
+        await page.locator('[data-testid^="stage-row-"]').count(),
+        0,
+        "legacy 1D dot-matrix stage rows must be completely removed",
+      );
+
       const canvas = page.getByTestId("workflow-topology-canvas");
       await canvas.waitFor({ state: "visible", timeout: 10_000 });
       await page.getByTestId("workflow-lane-branch_1").waitFor({ state: "visible" });
@@ -457,6 +480,37 @@ try {
 
       const passedStamps = await canvas.locator('[data-verify-status="passed"]').count();
       assert(passedStamps >= 2, `expected >= 2 passed VerifyGate stamps, got ${passedStamps}`);
+
+      // Click a VerifyGate node on the 2D canvas -> StageNodeDrawer displays VerifyGate stdout logs
+      await canvas.locator('[data-node-kind="verify_gate"]').first().click();
+      const nodeDrawer = page.getByTestId("stage-node-drawer");
+      await nodeDrawer.waitFor({ state: "visible", timeout: 5_000 });
+      const stdoutEl = nodeDrawer.getByTestId("node-verify-stdout");
+      await stdoutEl.waitFor({ state: "visible", timeout: 5_000 });
+      assert(
+        ((await stdoutEl.textContent()) ?? "").includes("ARENA_VERIFY_OK"),
+        "node drawer must render VerifyGate stdout logs",
+      );
+      await nodeDrawer.getByTestId("close-stage-drawer-btn").click();
+
+      // Click a task node on the 2D canvas -> StageNodeDrawer shows collapsed dispatch instruction block
+      await canvas.locator('[data-node-kind="task"]').first().click();
+      await nodeDrawer.waitFor({ state: "visible", timeout: 5_000 });
+      const dispatchDetails = nodeDrawer.getByTestId("node-dispatch-instruction");
+      await dispatchDetails.waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await dispatchDetails.getAttribute("open"),
+        null,
+        "node dispatch instruction block must be collapsed by default",
+      );
+      await dispatchDetails.locator("summary").click();
+      const dispatchContent = nodeDrawer.getByTestId("node-dispatch-instruction-content");
+      await dispatchContent.waitFor({ state: "visible", timeout: 5_000 });
+      assert(
+        ((await dispatchContent.textContent()) ?? "").includes("TAG_E2E_ARENA"),
+        "node dispatch instruction block must render sanitized prompt text",
+      );
+      await nodeDrawer.getByTestId("close-stage-drawer-btn").click();
 
       // I1: Real workspace on disk MUST remain completely untouched before promotion
       assert.equal(await readFile(join(wsArena, "src", "app.mjs"), "utf8"), INITIAL_APP);
@@ -646,8 +700,16 @@ try {
         "branch-diff-view must auto-clear after promotion succeeds",
       );
 
-      // Return to chat view -> AttentionRail must return to Quiet Rail (data-empty="true", 0 children)
+      // Return to chat view -> completed workflow collapses into "历史作业" in sidebar & Quiet Rail empties
       await page.getByTestId("view-mode-chat").click();
+      await page
+        .getByTestId("sidebar-history-workflows-toggle-topic-arena")
+        .waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await page.getByTestId(`sidebar-workflow-${arenaRunId}`).count(),
+        0,
+        "completed workflow must move out of active sidebar rows into collapsible history",
+      );
       const rail = page.getByTestId("desk-right-rail");
       await waitUntil(async () => (await rail.getAttribute("data-empty")) === "true", {
         timeoutMs: 10_000,
@@ -676,6 +738,86 @@ try {
       );
 
       return "workflow completed, Quiet Rail empty (0 children), disk matches branch_2 byte-for-byte, 0 console/page errors";
+    },
+  );
+
+  // Check 5: Clicking completed or running workflow in sidebar keeps 2D canvas unobstructed (no auto CompareDrawer)
+  await runCheck(
+    5,
+    "Clicking completed or running workflow in sidebar opens 2D canvas without CompareDrawer",
+    async () => {
+      await page.getByTestId("sidebar-history-workflows-toggle-topic-arena").click();
+      const historyItem = page.getByTestId(`sidebar-history-workflow-${arenaRunId}`);
+      await historyItem.waitFor({ state: "visible", timeout: 5_000 });
+      await historyItem.click();
+
+      await page
+        .getByTestId("workflow-topology-canvas")
+        .waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(
+        await page.getByTestId("workflow-compare-drawer").count(),
+        0,
+        "clicking a completed workflow from sidebar must not auto-open CompareDrawer",
+      );
+
+      // Dispatch a running workflow and click it from active sidebar list
+      const runDispatch = await apiJson(running.origin, token, "/api/v1/desk/actions", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "dispatch_workflow",
+          topicId: "topic-arena",
+          blueprint: {
+            id: "e2e-running-hold",
+            title: "运行中拓扑巡检流",
+            entryNodeId: "hold_step",
+            nodes: [
+              {
+                kind: "task",
+                nodeId: "hold_step",
+                title: "执行阻塞巡检",
+                agentType: "scout",
+                sandboxMode: "readonly_shared",
+                promptTemplate: "TAG_E2E_RUNNING_HOLD",
+              },
+            ],
+            edges: [],
+          },
+        }),
+      });
+      assert.equal(
+        runDispatch.status,
+        200,
+        `dispatch running workflow failed: ${JSON.stringify(runDispatch.data)}`,
+      );
+      const runningRunId = runDispatch.data.workflowRun.id;
+
+      await page.getByTestId("view-mode-chat").click();
+      const activeSidebarWf = page.getByTestId(`sidebar-workflow-${runningRunId}`);
+      await activeSidebarWf.waitFor({ state: "visible", timeout: 10_000 });
+      await activeSidebarWf.locator("button").first().click();
+
+      await page
+        .getByTestId("workflow-topology-canvas")
+        .waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(
+        await page.getByTestId("workflow-compare-drawer").count(),
+        0,
+        "clicking a running workflow from sidebar must not auto-open CompareDrawer",
+      );
+
+      const cancelRes = await apiJson(running.origin, token, "/api/v1/desk/actions", {
+        method: "POST",
+        body: JSON.stringify({ action: "cancel_workflow", workflowRunId: runningRunId }),
+      });
+      assert.equal(cancelRes.status, 200);
+      assert.equal(
+        consoleErrors.length,
+        0,
+        `unexpected console errors: ${consoleErrors.join(" | ")}`,
+      );
+      assert.equal(pageErrors.length, 0, `unexpected page errors: ${pageErrors.join(" | ")}`);
+
+      return `completed=${arenaRunId} & running=${runningRunId} opened clean 2D canvas without auto CompareDrawer`;
     },
   );
 } finally {

@@ -178,6 +178,7 @@ export function CommandDeskApp({
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
   const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
+  const [focusedCheckpointTaskId, setFocusedCheckpointTaskId] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
 
   const handleChangeThemeMode = useCallback((mode: ThemeMode) => {
@@ -264,7 +265,6 @@ export function CommandDeskApp({
       <div className="surface-shell flex h-full w-full overflow-hidden text-foreground">
         <SidebarNav
           topics={topics}
-          standaloneSessions={store.desk?.standaloneSessions ?? []}
           runtime={store.desk?.runtime ?? null}
           activeThreadId={store.activeThreadId}
           isSecretaryView={isSecretaryView}
@@ -275,6 +275,7 @@ export function CommandDeskApp({
             (store.desk?.schedules ?? []).filter((s) => s.status === "active").length
           }
           collapsedTopics={collapsedTopics}
+          busyActionId={store.busyActionId}
           onSelectThread={(threadId) => {
             setViewMode("chat");
             void store.selectThread(threadId);
@@ -287,18 +288,23 @@ export function CommandDeskApp({
             setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
           }
           onOpenCreateTopic={() => setCreateTopicOpen(true)}
-          onCreateStandaloneSession={() => {
-            setViewMode("chat");
-            void store.createStandaloneSession({
-              topicId: currentProjectId || null,
-            });
-          }}
           onOpenStageLoop={(topicId) => {
             store.setSelectedTopicId(topicId);
+            setFocusedCheckpointTaskId(null);
             setViewMode("stage-loop");
           }}
+          onInspectWorkflow={(topicId, runId) =>
+            workflowUi.handleInspectWorkflow(topicId, runId, null)
+          }
           onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
           onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
+          onCreateCoworker={(topicId) => {
+            setViewMode("chat");
+            void store.createCoworkerSession({ topicId });
+          }}
+          onStopWorker={(workerId) => void store.stopWorker(workerId)}
+          onDismissCoworker={(workerId) => void store.dismissCoworker(workerId)}
+          onCancelWorkflow={(runId) => void store.cancelWorkflow(runId)}
           onOpenSchedules={() => setSchedulesOpen(true)}
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onToggleCompact={() => setSidebarCompact((prev) => !prev)}
@@ -350,11 +356,14 @@ export function CommandDeskApp({
                 topicId={currentProjectId}
                 v2RefreshTick={store.v2RefreshTick}
                 getStageLoopView={store.api.getStageLoopView}
+                getSessionSnapshot={(tid) => store.api.getSessionSnapshot(tid)}
+                focusedTaskId={focusedCheckpointTaskId}
                 focusedWorkflowRunId={workflowUi.workflowFocus?.runId ?? null}
                 focusedWorkflowNodeId={workflowUi.workflowFocus?.nodeId ?? null}
                 onSelectBranchFileDiff={workflowUi.handleSelectBranchFileDiff}
                 onPromoteWorkflowBranch={workflowUi.handlePromoteWorkflowBranch}
                 onCancelWorkflow={store.cancelWorkflow}
+                onResumeWorkflow={store.resumeWorkflow}
                 onClearWorkflowFocus={workflowUi.handleClearWorkflowFocus}
                 onJumpToOrigin={handleJumpToOrigin}
                 onOpenFile={(relPath) => {
@@ -411,6 +420,7 @@ export function CommandDeskApp({
                         data-testid="worker-open-stage-loop-btn"
                         onClick={() => {
                           store.setSelectedTopicId(activeWorker.topicId);
+                          setFocusedCheckpointTaskId(activeWorker.id);
                           setViewMode("stage-loop");
                         }}
                         className="apple-press inline-flex items-center gap-1 rounded-full bg-background/85 px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-background hover:text-foreground"
@@ -439,6 +449,9 @@ export function CommandDeskApp({
                     void store.resolveAttention(item, decision)
                   }
                   onSelectThread={(threadId) => void store.selectThread(threadId)}
+                  onInspectWorkflow={(topicId, runId) =>
+                    workflowUi.handleInspectWorkflow(topicId, runId, null)
+                  }
                   onStopWorker={(workerId) => void store.stopWorker(workerId)}
                   onPinMemory={(memoryId) => store.pinMemoryAsRule(memoryId)}
                   onUpdateMemory={(memoryId, patch) => store.updateMemoryItem(memoryId, patch)}
@@ -583,7 +596,6 @@ export function CommandDeskApp({
 function computeHeaderAndSessionMeta(input: {
   viewMode: "chat" | "stage-loop";
   isSecretaryView: boolean;
-  activeStandalone: { name: string } | null;
   activeWorker: { id: string; name: string; workerState: string } | null;
   activeWorkerTopic: { title: string } | undefined;
   currentProject: { title: string } | null;
@@ -592,7 +604,6 @@ function computeHeaderAndSessionMeta(input: {
   const {
     viewMode,
     isSecretaryView,
-    activeStandalone,
     activeWorker,
     activeWorkerTopic,
     currentProject,
@@ -600,13 +611,11 @@ function computeHeaderAndSessionMeta(input: {
   } = input;
   const headerTitle =
     viewMode === "stage-loop"
-      ? `${currentProject?.title ?? "项目"} · 阶段闭环视图`
+      ? `${currentProject?.title ?? "项目"} · 工作流作业台`
       : isSecretaryView
         ? "常驻秘书会话"
-        : activeStandalone
-          ? activeStandalone.name
-          : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "任务"}`;
-  const activeSessionLabel = isSecretaryView ? "秘书" : activeStandalone ? "独立调度" : "执行助手";
+        : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "驻场同事"}`;
+  const activeSessionLabel = isSecretaryView ? "秘书" : "驻场同事";
   const workerRunning = Boolean(
     activeWorker &&
       (activeWorker.workerState === "running" || liveStreams[activeWorker.id]?.isStreaming),
@@ -624,27 +633,25 @@ function deriveDeskViewState(
   const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
   const openAttentionItems = store.desk?.attentionItems ?? [];
   const isSecretaryView = store.activeThreadId === "secretary";
-  const activeStandalone =
-    store.session?.session.sessionKind === "standalone" ? store.session.session : null;
-  const isDispatcherView = isSecretaryView || Boolean(activeStandalone);
+  const isDispatcherView = isSecretaryView;
   const activeWorker =
-    store.session?.session.sessionKind === "worker" ? store.session.session : null;
+    store.session && store.session.session.sessionKind !== "secretary"
+      ? store.session.session
+      : null;
   const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
   const currentProjectId =
     (viewMode === "stage-loop" ? store.selectedTopicId : "") ||
     activeWorker?.topicId ||
-    activeStandalone?.topicId ||
     store.selectedTopicId ||
     activeTopics[0]?.id ||
     "";
   const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
-  const activeHandoffSummary =
-    activeStandalone?.handoffSummary ??
-    (isSecretaryView ? (store.desk?.secretary.handoffSummary ?? null) : null);
+  const activeHandoffSummary = isSecretaryView
+    ? (store.desk?.secretary.handoffSummary ?? null)
+    : (activeWorker?.handoffSummary ?? null);
   const { headerTitle, activeSessionLabel, workerRunning } = computeHeaderAndSessionMeta({
     viewMode,
     isSecretaryView,
-    activeStandalone,
     activeWorker,
     activeWorkerTopic,
     currentProject,

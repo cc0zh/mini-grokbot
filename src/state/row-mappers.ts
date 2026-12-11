@@ -3,7 +3,9 @@ import {
   type AttentionItem,
   attentionItemSchema,
   type MemoryItem,
+  type Message,
   memoryItemSchema,
+  messageSchema,
   type Schedule,
   type SecretarySession,
   type SnapshotRecord,
@@ -27,7 +29,7 @@ import { decodeText, nowIso } from "./sql-primitives.js";
 export type Row = Record<string, SQLOutputValue>;
 export { nowIso };
 
-interface StoredTaskMetaJson {
+export interface StoredThreadMetaJson {
   initialized?: boolean;
   lifecycleMode?: TaskLifecycleMode;
   stage?: string | null;
@@ -38,15 +40,21 @@ interface StoredTaskMetaJson {
   originMessageId?: string | null;
   originText?: string;
   rewoundMessageGroups?: TaskRewoundMessageGroup[];
+  verifyCommand?: string | null;
+  writeScope?: string[];
+  subagentMode?: "scout" | "subworker";
+}
+
+export function parseRawThreadMeta(row: Row): StoredThreadMetaJson {
+  try {
+    return JSON.parse(String(row.meta_json ?? "{}")) as StoredThreadMetaJson;
+  } catch {
+    return {};
+  }
 }
 
 export function parseTaskMetaFromThreadRow(row: Row): TaskMeta | null {
-  let raw: StoredTaskMetaJson = {};
-  try {
-    raw = JSON.parse(String(row.meta_json ?? "{}")) as StoredTaskMetaJson;
-  } catch {
-    return null;
-  }
+  const raw = parseRawThreadMeta(row);
   if (!raw.initialized) return null;
   const ts = String(row.updated_at ?? nowIso());
   return taskMetaSchema.parse({
@@ -75,19 +83,28 @@ export const topicFromRow = (row: Row): Topic =>
     autoDispatch: Number(row.auto_dispatch) === 1,
     memoryDoc: "",
     workspacePath: row.workspace_path ?? null,
-    stages: JSON.parse(String(row.stages_json ?? "[]")),
     archivedAt: row.archived_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
 
-export const workerFromRow = (row: Row): WorkerSession =>
-  workerSessionSchema.parse({
+export const workerFromRow = (row: Row): WorkerSession => {
+  const decodedSummary =
+    row.handoff_summary !== null && row.handoff_summary !== undefined
+      ? String(decodeText(row.handoff_summary))
+      : "";
+  return workerSessionSchema.parse({
     id: row.id,
     name: row.name,
-    sessionKind: "worker",
+    sessionKind: row.session_kind === "subagent" ? "subagent" : "coworker",
+    agentType: row.agent_type ?? "general",
     topicId: row.topic_id,
     parentThreadId: row.parent_thread_id ?? null,
+    workflowRunId: row.workflow_run_id ?? null,
+    workflowNodeId: row.workflow_node_id ?? null,
+    dismissedAt:
+      row.dismissed_at !== null && row.dismissed_at !== undefined ? Number(row.dismissed_at) : null,
+    handoffSummary: decodedSummary.length > 0 ? decodedSummary : null,
     workerState: row.worker_state,
     lastReceipt: row.last_receipt_json
       ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
@@ -99,22 +116,52 @@ export const workerFromRow = (row: Row): WorkerSession =>
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+};
 
-export const secretaryFromRow = (row: Row): SecretarySession =>
-  secretarySessionSchema.parse({
+export const secretaryFromRow = (row: Row): SecretarySession => {
+  const decodedSummary =
+    row.handoff_summary !== null && row.handoff_summary !== undefined
+      ? String(decodeText(row.handoff_summary))
+      : "";
+  return secretarySessionSchema.parse({
     id: row.id,
     name: row.name,
     sessionKind: "secretary",
+    agentType: "general",
     topicId: null,
     parentThreadId: null,
     workerState: null,
-    handoffSummary:
-      row.handoff_summary !== null && row.handoff_summary !== undefined
-        ? String(decodeText(row.handoff_summary))
-        : null,
+    handoffSummary: decodedSummary.length > 0 ? decodedSummary : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+};
+
+export const messageFromRow = (row: Row): Message => {
+  const rawThinking =
+    row.thinking_text !== null && row.thinking_text !== undefined
+      ? decodeText(row.thinking_text)
+      : "";
+  const thinkingText = rawThinking.length > 0 ? rawThinking : null;
+  if (row.role === "user") {
+    return messageSchema.parse({
+      author: "user",
+      id: row.id,
+      senderKind: row.sender_kind ?? "user",
+      text: decodeText(row.text),
+      createdAt: row.created_at,
+    });
+  }
+  return messageSchema.parse({
+    author: "assistant",
+    id: row.id,
+    runId: row.run_id,
+    senderKind: row.sender_kind ?? "coworker",
+    text: decodeText(row.text),
+    thinkingText,
+    createdAt: row.created_at,
+  });
+};
 
 export const attentionFromRow = (row: Row): AttentionItem =>
   attentionItemSchema.parse({
@@ -138,6 +185,8 @@ export const scheduleFromRow = (row: Row): Schedule =>
     cronExpr: row.cron_expr ?? null,
     runAt: row.run_at ?? null,
     taskPrompt: decodeText(row.task_prompt),
+    workflowPresetId: row.workflow_preset_id ?? null,
+    workflowArgs: row.workflow_args_json ? JSON.parse(String(row.workflow_args_json)) : null,
     status: row.status,
     lastDigestHash: row.last_digest_hash ?? null,
     lastRunAt: row.last_run_at ?? null,

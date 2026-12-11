@@ -29,7 +29,6 @@ export class TopicStore {
     autoDispatch?: boolean;
     memoryDoc?: string;
     workspacePath?: string | null;
-    stages?: readonly string[];
   }): Topic {
     const ts = nowIso();
     const topic = topicSchema.parse({
@@ -39,22 +38,20 @@ export class TopicStore {
       autoDispatch: input.autoDispatch ?? false,
       memoryDoc: "",
       workspacePath: input.workspacePath ?? null,
-      stages: [...(input.stages ?? [])],
       archivedAt: null,
       createdAt: ts,
       updatedAt: ts,
     });
     stmt(
       this.db,
-      `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, workspace_path, stages_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO topics (id, title, capability_pack_ids, auto_dispatch, workspace_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       topic.id,
       encodeText(topic.title),
       JSON.stringify(topic.capabilityPackIds),
       topic.autoDispatch ? 1 : 0,
       topic.workspacePath,
-      JSON.stringify(topic.stages),
       topic.createdAt,
       topic.updatedAt,
     );
@@ -85,7 +82,6 @@ export class TopicStore {
       capabilityPackIds?: readonly CapabilityPackId[];
       memoryDoc?: string;
       workspacePath?: string | null;
-      stages?: string[];
       archived?: boolean;
     },
   ): Topic | null {
@@ -112,14 +108,13 @@ export class TopicStore {
     const row = stmt(
       this.db,
       `UPDATE topics
-       SET title = ?, auto_dispatch = ?, capability_pack_ids = ?, workspace_path = ?, stages_json = ?, archived_at = ?, updated_at = ?
+       SET title = ?, auto_dispatch = ?, capability_pack_ids = ?, workspace_path = ?, archived_at = ?, updated_at = ?
        WHERE id = ? RETURNING *`,
     ).get(
       encodeText(patch.title ?? existing.title),
       nextAutoDispatch ? 1 : 0,
       JSON.stringify(nextCapabilityPackIds),
       patch.workspacePath !== undefined ? patch.workspacePath : existing.workspacePath,
-      JSON.stringify(patch.stages ?? existing.stages),
       nextArchivedAt,
       ts,
       topicId,
@@ -253,10 +248,15 @@ export class TopicStore {
     kind: ScheduleKind;
     cronExpr?: string | null;
     runAt?: string | null;
-    taskPrompt: string;
+    taskPrompt?: string;
+    workflowPresetId?: string | null;
+    workflowArgs?: Record<string, unknown> | null;
     nextRunAt?: string | null;
   }): Schedule {
     const ts = nowIso();
+    const effectivePrompt =
+      input.taskPrompt?.trim() ||
+      (input.workflowPresetId ? `定时工作流：${input.workflowPresetId}` : "");
     const schedule = scheduleSchema.parse({
       id: randomUUID(),
       topicId: input.topicId,
@@ -264,7 +264,9 @@ export class TopicStore {
       kind: input.kind,
       cronExpr: input.cronExpr ?? null,
       runAt: input.runAt ?? null,
-      taskPrompt: input.taskPrompt,
+      taskPrompt: effectivePrompt,
+      workflowPresetId: input.workflowPresetId ?? null,
+      workflowArgs: input.workflowArgs ?? null,
       status: "active",
       lastDigestHash: null,
       lastRunAt: null,
@@ -274,8 +276,10 @@ export class TopicStore {
     });
     stmt(
       this.db,
-      `INSERT INTO schedules (id, topic_id, worker_session_id, kind, cron_expr, run_at, task_prompt, status, last_digest_hash, last_run_at, next_run_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?, ?)`,
+      `INSERT INTO schedules (
+         id, topic_id, worker_session_id, kind, cron_expr, run_at, task_prompt,
+         workflow_preset_id, workflow_args_json, status, last_digest_hash, last_run_at, next_run_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?, ?)`,
     ).run(
       schedule.id,
       schedule.topicId,
@@ -284,6 +288,8 @@ export class TopicStore {
       schedule.cronExpr,
       schedule.runAt,
       encodeText(schedule.taskPrompt),
+      schedule.workflowPresetId,
+      schedule.workflowArgs ? JSON.stringify(schedule.workflowArgs) : null,
       schedule.nextRunAt,
       ts,
       ts,
