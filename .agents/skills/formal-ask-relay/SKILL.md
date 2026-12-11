@@ -1,10 +1,9 @@
 ---
-
 name: formal-ask-relay
 description: >
-有界穷举验证 Worker ask -> Secretary Relay -> Answer / Escalate to Human -> Resume / Cancel 纯状态机内核：
-确保 mustAskHuman 绝不误投秘书、过期 epoch / 取消后迟到回复绝不被接受、邮箱与人工审批态互斥、终态零泄漏且无死锁。
-改动 src/governance/ask-relay-kernel.ts 或 src/orchestration/receipt-and-ask-ops.ts，或排查“Worker ask 审批卡死”“取消后仍被秘书回复唤醒”时使用。
+  有界穷举验证 Worker ask -> Secretary Relay -> Answer / Escalate to Human -> Resume / Cancel 纯状态机内核：
+  确保 mustAskHuman 绝不误投秘书、过期 epoch / 取消后迟到回复绝不被接受、邮箱与人工审批态互斥、终态零泄漏且无死锁。
+  改动 src/governance/ask-relay-kernel.ts 或 src/orchestration/receipt-and-ask-ops.ts，或排查“Worker ask 审批卡死”“取消后仍被秘书回复唤醒”时使用。
 ---
 
 # Ask Relay 状态机的形式化验证
