@@ -1463,6 +1463,7 @@ function runSelfTests() {
 const args = new Set(process.argv.slice(2));
 if (args.has("--self-test")) {
   runSelfTests();
+  process.exit(0);
 }
 
 const files = walkTsFiles(SRC_DIR).sort();

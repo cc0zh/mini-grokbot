@@ -66,7 +66,8 @@ function auditPatch(patch, addedPaths = []) {
   const assertions = (line) =>
     /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|expectTypeOf|should|snapshot)\s*\(/.test(line);
   const isUnitTestFile = (file) => /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file);
-  const isVerifyFile = (file) => /^scripts\/verify\/(?:cases|pbt)\/[^/]+\.mjs$/.test(file);
+  const isVerifyFile = (file) =>
+    /^scripts\/verify\/(?:(?:cases|pbt)\/[^/]+\.mjs|formal\/[^/]+\.ts)$/.test(file);
 
   let totalVerifyDelta = 0;
   for (const [file, lines] of changed) {
@@ -228,6 +229,21 @@ if (process.argv.includes("--self-test")) {
     "net assertion decrease",
   );
   assertFlagged(
+    "reduced verify formal assertions",
+    "+++ b/scripts/verify/formal/example.formal.ts\n-assert.equal(a, b);",
+    "net assertion decrease",
+  );
+  assertFlagged(
+    "deleted verify formal without replacement coverage increase",
+    "--- a/scripts/verify/formal/old.formal.ts\n+++ /dev/null\n-assert.equal(a, b);",
+    "deleted verify file",
+  );
+  assertClean(
+    "new formal suite",
+    "+++ b/scripts/verify/formal/example.formal.ts\n+assert.equal(1, 1);",
+    ["scripts/verify/formal/example.formal.ts"],
+  );
+  assertFlagged(
     "deleted verify case without replacement coverage increase",
     "--- a/scripts/verify/cases/old-whitebox.mjs\n+++ /dev/null\n-assert.equal(a, b);\n+++ b/scripts/verify/pbt/replacement.mjs\n+assert.equal(x, y);",
     "deleted verify file",
@@ -326,7 +342,7 @@ if (process.argv.includes("--self-test")) {
     ).some((v) => v.includes("invalid URL encoding")),
     "PR body malformed percent encoding flagged cleanly",
   );
-  console.log("Diff audit self-test: 30 positive/negative policy cases passed");
+  console.log("Diff audit self-test: 33 positive/negative policy cases passed");
 } else {
   const args = process.argv.slice(2);
   let base = "origin/main";
