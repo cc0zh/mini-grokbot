@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
-const IGNORED_DIRS = new Set([".desk", ".git", "node_modules"]);
+const IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv"]);
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_DEPTH = 10;
 

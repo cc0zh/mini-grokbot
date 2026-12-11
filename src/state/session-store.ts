@@ -91,8 +91,8 @@ export const threadMutations = Object.freeze({
       db,
       `INSERT INTO threads (
          id, name, session_kind, topic_id, parent_thread_id, worker_state,
-         last_receipt_json, handoff_summary, handoff_boundary_msg_id, archived_at, created_at, updated_at
-       ) VALUES (?, ?, 'standalone', ?, ?, NULL, NULL, ?, NULL, NULL, ?, ?)`,
+         last_receipt_json, handoff_summary, handoff_boundary_msg_id, depth, archived_at, created_at, updated_at
+       ) VALUES (?, ?, 'standalone', ?, ?, NULL, NULL, ?, NULL, 0, NULL, ?, ?)`,
     ).run(
       session.id,
       session.name,
@@ -187,8 +187,8 @@ export class SessionStore {
     });
     stmt(
       this.db,
-      `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
-       VALUES (?, ?, 'secretary', NULL, NULL, NULL, NULL, ?, ?)`,
+      `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, depth, created_at, updated_at)
+       VALUES (?, ?, 'secretary', NULL, NULL, NULL, NULL, 0, ?, ?)`,
     ).run(session.id, session.name, ts, ts);
     return session;
   }
@@ -207,6 +207,9 @@ export class SessionStore {
     name: string;
     parentThreadId?: string | null;
     workerState?: WorkerState;
+    depth?: number;
+    activeSnapshotId?: string | null;
+    allowedPacks?: readonly CapabilityPackId[] | null;
   }): WorkerSession {
     const ts = nowIso();
     const worker = workerSessionSchema.parse({
@@ -217,23 +220,76 @@ export class SessionStore {
       parentThreadId: input.parentThreadId ?? null,
       workerState: input.workerState ?? "idle",
       lastReceipt: null,
+      depth: input.depth ?? 1,
+      activeSnapshotId: input.activeSnapshotId ?? null,
+      allowedPacks: input.allowedPacks ? [...input.allowedPacks] : null,
       createdAt: ts,
       updatedAt: ts,
     });
     stmt(
       this.db,
-      `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
-       VALUES (?, ?, 'worker', ?, ?, ?, NULL, ?, ?)`,
+      `INSERT INTO threads (
+         id, name, session_kind, topic_id, parent_thread_id, worker_state,
+         last_receipt_json, depth, active_snapshot_id, allowed_packs_json, created_at, updated_at
+       ) VALUES (?, ?, 'worker', ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
     ).run(
       worker.id,
       worker.name,
       worker.topicId,
       worker.parentThreadId,
       worker.workerState,
+      worker.depth,
+      worker.activeSnapshotId,
+      worker.allowedPacks ? JSON.stringify(worker.allowedPacks) : null,
       ts,
       ts,
     );
     return worker;
+  }
+
+  updateWorkerSnapshotBinding(
+    workerSessionId: string,
+    patch: {
+      activeSnapshotId?: string | null;
+      allowedPacks?: readonly CapabilityPackId[] | null;
+    },
+  ): WorkerSession | null {
+    const existing = this.getWorkerSession(workerSessionId);
+    if (!existing) return null;
+    const nextSnapshotId =
+      patch.activeSnapshotId !== undefined ? patch.activeSnapshotId : existing.activeSnapshotId;
+    const nextAllowedPacks =
+      patch.allowedPacks !== undefined
+        ? patch.allowedPacks
+          ? [...patch.allowedPacks]
+          : null
+        : existing.allowedPacks;
+    const row = stmt(
+      this.db,
+      `UPDATE threads
+       SET active_snapshot_id = ?, allowed_packs_json = ?, updated_at = ?
+       WHERE id = ? AND session_kind = 'worker' RETURNING *`,
+    ).get(
+      nextSnapshotId,
+      nextAllowedPacks ? JSON.stringify(nextAllowedPacks) : null,
+      nowIso(),
+      workerSessionId,
+    );
+    return row ? workerFromRow(row) : null;
+  }
+
+  clearSnapshotBindings(snapshotIds: readonly string[]): number {
+    if (snapshotIds.length === 0) return 0;
+    const ts = nowIso();
+    const clearStmt = stmt(
+      this.db,
+      "UPDATE threads SET active_snapshot_id = NULL, updated_at = ? WHERE active_snapshot_id = ?",
+    );
+    let cleared = 0;
+    for (const snapshotId of snapshotIds) {
+      cleared += Number(clearStmt.run(ts, snapshotId).changes);
+    }
+    return cleared;
   }
 
   getWorkerSession(workerSessionId: string): WorkerSession | null {
