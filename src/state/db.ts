@@ -13,6 +13,8 @@ import {
   scheduleKindSchema,
   scheduleStatusSchema,
   sessionKindSchema,
+  snapshotSandboxModeSchema,
+  snapshotStatusSchema,
   workerAskRelayStatusSchema,
   workerStateSchema,
 } from "../contracts/index.js";
@@ -35,6 +37,8 @@ const memorySources = sqlEnumList(memorySourceSchema.options);
 const memoryStatuses = sqlEnumList(memoryStatusSchema.options);
 const mailboxKinds = sqlEnumList(mailboxSignalKindSchema.options);
 const askRelayStatuses = sqlEnumList(workerAskRelayStatusSchema.options);
+const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
+const snapshotStatuses = sqlEnumList(snapshotStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
 
 const schema = `
@@ -66,6 +70,9 @@ const schema = `
     undelivered_completion INTEGER NOT NULL DEFAULT 0 CHECK (undelivered_completion IN (0, 1)),
     auto_retry_count INTEGER NOT NULL DEFAULT 0 CHECK (auto_retry_count >= 0),
     run_epoch INTEGER NOT NULL DEFAULT 0 CHECK (run_epoch >= 0),
+    depth INTEGER NOT NULL DEFAULT 1 CHECK (depth BETWEEN 0 AND 2),
+    active_snapshot_id TEXT REFERENCES snapshots(id),
+    allowed_packs_json TEXT CHECK (allowed_packs_json IS NULL OR json_type(allowed_packs_json) = 'array'),
     archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -231,6 +238,32 @@ const schema = `
     created_at TEXT NOT NULL
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS snapshots (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    parent_snapshot_id TEXT REFERENCES snapshots(id),
+    owner_thread_id TEXT REFERENCES threads(id),
+    workflow_run_id TEXT,
+    branch_key TEXT NOT NULL DEFAULT 'main',
+    sandbox_mode TEXT NOT NULL CHECK (sandbox_mode IN (${snapshotSandboxModes})),
+    status TEXT NOT NULL CHECK (status IN (${snapshotStatuses})),
+    sandbox_rel_dir TEXT,
+    base_manifest_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(base_manifest_json) = 'object'),
+    head_manifest_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(head_manifest_json) = 'object'),
+    read_set_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(read_set_json) = 'object'),
+    write_set_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(write_set_json) = 'array'),
+    verify_receipt_id TEXT,
+    verify_summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (parent_snapshot_id IS NULL OR parent_snapshot_id <> id)
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS snapshots_by_topic_status
+    ON snapshots(topic_id, status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS snapshots_by_parent ON snapshots(parent_snapshot_id);
+  CREATE INDEX IF NOT EXISTS snapshots_by_workflow_run ON snapshots(workflow_run_id, branch_key);
+
   CREATE TABLE IF NOT EXISTS memory_items (
     id TEXT PRIMARY KEY NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
@@ -243,6 +276,8 @@ const schema = `
     origin_message_id TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN (${memoryStatuses})),
     superseded_by TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
+    snapshot_id TEXT REFERENCES snapshots(id) ON DELETE SET NULL,
+    supersedes_target_id TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (
@@ -250,12 +285,15 @@ const schema = `
       OR (scope = 'topic' AND topic_id IS NOT NULL)
     ),
     CHECK (superseded_by IS NULL OR superseded_by <> id),
-    CHECK ((status = 'active' AND superseded_by IS NULL) OR status = 'superseded')
+    CHECK (supersedes_target_id IS NULL OR supersedes_target_id <> id),
+    CHECK ((status = 'staged') = (snapshot_id IS NOT NULL)),
+    CHECK (superseded_by IS NULL OR status = 'superseded')
   ) STRICT;
 
   CREATE INDEX IF NOT EXISTS memory_items_by_scope_topic_status
     ON memory_items(scope, topic_id, status, kind, updated_at DESC);
   CREATE INDEX IF NOT EXISTS memory_items_by_checkpoint ON memory_items(checkpoint_id);
+  CREATE INDEX IF NOT EXISTS memory_items_by_snapshot ON memory_items(snapshot_id);
 
   CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
     memory_id UNINDEXED,
@@ -293,6 +331,26 @@ const schema = `
     ON tool_receipts(thread_id, run_id, seq ASC);
 `;
 
+function hasSchemaTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName),
+  );
+}
+
+function hasSchemaColumns(
+  db: DatabaseSync,
+  pragmaSql: "PRAGMA table_info(threads)" | "PRAGMA table_info(memory_items)",
+  required: readonly string[],
+): boolean {
+  const existing = new Set(
+    db
+      .prepare(pragmaSql)
+      .all()
+      .map((row) => String(row.name)),
+  );
+  return required.every((col) => existing.has(col));
+}
+
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
@@ -304,11 +362,17 @@ export function openDatabase(path: string): DatabaseSync {
     const isFresh = initialVersion === 0 && !hasExistingTables;
     const isCurrentSchema =
       initialVersion === SCHEMA_VERSION &&
-      Boolean(
-        db
-          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_mailbox'")
-          .get(),
-      );
+      hasSchemaTable(db, "session_mailbox") &&
+      hasSchemaTable(db, "snapshots") &&
+      hasSchemaColumns(db, "PRAGMA table_info(threads)", [
+        "depth",
+        "active_snapshot_id",
+        "allowed_packs_json",
+      ]) &&
+      hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
+        "snapshot_id",
+        "supersedes_target_id",
+      ]);
 
     if (!isFresh && !isCurrentSchema) {
       throw new Error(

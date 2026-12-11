@@ -31,6 +31,7 @@ export interface ToolExecutionCapture {
   readonly rawOutput: string;
   readonly ok: boolean;
   readonly durationMs: number;
+  readonly postExecTreeSha256?: string;
 }
 
 export interface StaleReadNotice {

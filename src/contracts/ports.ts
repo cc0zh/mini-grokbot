@@ -21,7 +21,7 @@ import type {
   WorkerAskInput,
 } from "./receipt-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
-import type { TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
+import type { SnapshotSandboxMode, TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
 
 export function escapePromptData(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -284,6 +284,10 @@ export type TurnToolBindingSpec =
       plane: "data";
       topic: Topic;
       toolHandlers: ToolHandlerMap;
+      executionRootDir?: string | null;
+      sandboxMode?: SnapshotSandboxMode;
+      callerDepth?: number;
+      allowedPacks?: readonly CapabilityPackId[] | null;
       onExecStart?(): void;
       onExecEnd?(): void;
       resolveTargetTopicId?(toolName: string, args: unknown): string | undefined;

@@ -73,6 +73,9 @@ export interface ToolCatalogEntry {
   readonly workerScopePolicy?: WorkerScopeToolPolicy;
   readonly delegatedPolicy?: DelegatedTrustToolPolicy;
   readonly fileAccess?: "read" | "write";
+  readonly maxCallerDepth?: number;
+  readonly capturesTreeHash?: boolean;
+  readonly multiFileRead?: boolean;
 }
 
 /**
@@ -305,6 +308,7 @@ export const TOOL_CATALOG = Object.freeze({
     progressPhrase: "正在搜索项目文件内容",
     capabilityPack: "project_fs",
     delegatedPolicy: "allow",
+    multiFileRead: true,
   }),
   find_project_files: Object.freeze({
     id: "find_project_files",
@@ -324,6 +328,7 @@ export const TOOL_CATALOG = Object.freeze({
     detailField: "command",
     capabilityPack: "project_exec",
     delegatedPolicy: "allow",
+    capturesTreeHash: true,
   }),
   update_task_progress: Object.freeze({
     id: "update_task_progress",
@@ -344,6 +349,7 @@ export const TOOL_CATALOG = Object.freeze({
     detailField: "question",
     workerBuiltIn: true,
     delegatedPolicy: "allow",
+    maxCallerDepth: 1,
   }),
 } satisfies Record<string, ToolCatalogEntry>);
 
@@ -420,6 +426,27 @@ export const FILE_READ_TOOL_SET: ReadonlySet<string> = new Set(
     .map((entry) => entry.id),
 );
 
+export const TREE_HASH_EXEC_TOOL_SET: ReadonlySet<string> = new Set(
+  (Object.values(TOOL_CATALOG) as ToolCatalogEntry[])
+    .filter((entry) => entry.capturesTreeHash === true)
+    .map((entry) => entry.id),
+);
+
+export const MULTI_FILE_READ_TOOL_SET: ReadonlySet<string> = new Set(
+  (Object.values(TOOL_CATALOG) as ToolCatalogEntry[])
+    .filter((entry) => entry.multiFileRead === true)
+    .map((entry) => entry.id),
+);
+
+export const MAX_CALLER_DEPTH = 2;
+
 export function getToolCatalogEntry(toolName: string): ToolCatalogEntry | undefined {
   return Object.hasOwn(TOOL_CATALOG, toolName) ? TOOL_CATALOG[toolName as ToolId] : undefined;
+}
+
+export function isToolAllowedAtDepth(toolName: string, depth: number): boolean {
+  if (!Number.isInteger(depth) || depth < 0 || depth > MAX_CALLER_DEPTH) return false;
+  const entry = getToolCatalogEntry(toolName);
+  if (!entry) return false;
+  return entry.maxCallerDepth === undefined || depth <= entry.maxCallerDepth;
 }

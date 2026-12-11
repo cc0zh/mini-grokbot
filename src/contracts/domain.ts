@@ -289,6 +289,9 @@ export const workerSessionSchema = z.strictObject({
   workerState: workerStateSchema,
   lastReceipt: workerReceiptSchema.nullable(),
   taskMeta: taskMetaSchema.nullable().default(null),
+  depth: z.int().min(0).max(2).default(1),
+  activeSnapshotId: id.nullable().default(null),
+  allowedPacks: z.array(capabilityPackIdSchema).nullable().default(null),
   createdAt: timestamp,
   updatedAt: timestamp,
 });
