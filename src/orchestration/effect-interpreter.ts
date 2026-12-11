@@ -43,6 +43,18 @@ export function interpretKernelEffects(
       case "emit_sse": {
         const eventName = effect.event as DeskSseEventName;
         ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
+        if (eventName === "desk.run_finished" && ctx.onTurnSettled) {
+          const data = effect.data as { threadId?: unknown; role?: unknown; status?: unknown };
+          if (typeof data.threadId === "string" && data.role === "worker") {
+            const settledThreadId = data.threadId;
+            const settledStatus = typeof data.status === "string" ? data.status : "completed";
+            setImmediate(() =>
+              ctx.runGuarded("workflow_turn_settled", () =>
+                Promise.resolve(ctx.onTurnSettled?.(settledThreadId, settledStatus)),
+              ),
+            );
+          }
+        }
         break;
       }
       case "emit_desk_update": {

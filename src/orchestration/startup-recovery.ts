@@ -2,6 +2,8 @@ import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { type DeskQueuedUpdate, workerReceiptSchema } from "../contracts/index.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
+import { reconcileRunningWorkflowsOnStartupInTx } from "./workflow-runner.js";
 
 function cleanupOrphanRewindStages(workspaces: readonly (string | null)[]): void {
   for (const ws of workspaces) {
@@ -27,13 +29,18 @@ function cleanupOrphanRewindStages(workspaces: readonly (string | null)[]): void
 export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
   const orphanUpdates: DeskQueuedUpdate[] = [];
   let workspacePaths: Array<string | null> = [];
+  let workflowSandboxDirs: string[] = [];
   ctx.store.transaction(() => {
     for (const controlThreadId of ctx.store.failOrphanControlRuns()) {
       ctx.store.mailbox.bumpThreadEpoch(controlThreadId);
     }
     ctx.store.mailbox.clearHumanTurns();
+    const wfReconciled = reconcileRunningWorkflowsOnStartupInTx(ctx.store);
+    workflowSandboxDirs = wfReconciled.sandboxDirs;
     workspacePaths = ctx.store.listTopics().map((t) => t.workspacePath);
-    const orphans = ctx.store.listOrphanRunningWorkers();
+    const orphans = ctx.store
+      .listOrphanRunningWorkers()
+      .filter((o) => !wfReconciled.handledWorkerIds.has(o.worker.id));
     if (orphans.length === 0) return;
     for (const orphan of orphans) {
       ctx.store.resetWorkerExecutionInTx(orphan.worker.id, {
@@ -82,6 +89,7 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
   });
   ctx.store.checkpoints.rollForwardRewindJournals();
   cleanupOrphanRewindStages(workspacePaths);
+  teardownSandboxDirsSafe(workflowSandboxDirs);
   for (const update of orphanUpdates) {
     if (update.workerSessionId) {
       ctx.enqueueParentNotice(`worker:${update.workerSessionId}`, update);

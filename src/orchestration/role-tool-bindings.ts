@@ -38,6 +38,7 @@ import {
 } from "./receipt-and-ask-ops.js";
 import { manageSchedule } from "./schedule-runner.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
+import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 export interface TurnToolBindingTurnMeta {
   readonly threadId: string;
@@ -203,6 +204,31 @@ export function buildControlPlaneToolBindings(
         originMessageId: turn.inputMessageId,
         fence: turnFence,
       }),
+    dispatchWorkflow: (args) =>
+      fence(
+        () => {
+          const res = dispatchWorkflowOp(ctx, {
+            ...args,
+            originSessionId: turn.threadId,
+            originMessageId: turn.inputMessageId,
+          });
+          if (res.status === 200) {
+            return {
+              ok: true,
+              accepted: true,
+              workflowRunId: res.data.workflowRun.id,
+              workflowRun: res.data.workflowRun,
+            };
+          }
+          return {
+            ok: false,
+            accepted: false,
+            code: res.code,
+            ...("errors" in res && res.errors ? { errors: res.errors } : {}),
+          };
+        },
+        { ok: false, accepted: false, code: "stale_epoch" },
+      ),
   };
 
   const toolHandlers: ToolHandlerMap = Object.freeze({
@@ -264,6 +290,10 @@ export function buildControlPlaneToolBindings(
     memory_upsert: (raw) =>
       handlers.memoryUpsert?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["memoryUpsert"]>>[0],
+      ),
+    dispatch_workflow: (raw) =>
+      handlers.dispatchWorkflow?.(
+        raw as Parameters<NonNullable<ControlPlaneToolHandlers["dispatchWorkflow"]>>[0],
       ),
   });
 

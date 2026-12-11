@@ -135,6 +135,7 @@ export interface PreparedRoleTurn {
     readonly createdMemoryIds: string[];
     readonly observedScripts: string[];
     readonly dispatchedWorkers: DispatchedWorkerRecord[];
+    readonly workflowRunId: string | null;
     askRequest: EmpiricalTurnEvidence["askRequest"];
   };
 }
@@ -278,6 +279,7 @@ function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): Ro
           createdMemoryIds: [],
           observedScripts: [],
           dispatchedWorkers,
+          workflowRunId: null,
           askRequest: null,
         },
       };
@@ -368,6 +370,29 @@ function buildDataTurnToolSpec(
   };
 }
 
+function resolveWorkflowNodeSandboxMode(
+  ctx: DeskRuntimeContext,
+  workerId: string,
+  workflowRunId: string | null,
+  fallbackMode: SnapshotSandboxMode | undefined,
+): { workflowRunId: string | null; sandboxMode: SnapshotSandboxMode | undefined } {
+  const run = workflowRunId
+    ? ctx.store.workflows.getById(workflowRunId)
+    : ctx.store.workflows.findByWorkerThreadId(workerId);
+  if (!run) return { workflowRunId, sandboxMode: fallbackMode };
+  const runningNs = Object.values(run.nodeStates).find(
+    (ns) => ns.workerSessionId === workerId && ns.status === "running",
+  );
+  const wfNode = runningNs
+    ? run.blueprint.nodes.find((n) => n.nodeId === runningNs.nodeId)
+    : undefined;
+  const sandboxMode =
+    wfNode?.kind === "task" && wfNode.sandboxMode === "readonly_shared"
+      ? "readonly_shared"
+      : fallbackMode;
+  return { workflowRunId: run.id, sandboxMode };
+}
+
 function createDataPlaneRoleSpec(): RoleSpec {
   const capabilities = DispatchPolicy.resolveCapabilities("worker");
   return {
@@ -385,6 +410,12 @@ function createDataPlaneRoleSpec(): RoleSpec {
           ctx.store,
           activeSnapshot,
           topic.workspacePath,
+        );
+        const workflowContext = resolveWorkflowNodeSandboxMode(
+          ctx,
+          worker.id,
+          activeSnapshot?.workflowRunId ?? null,
+          snapshotExec.sandboxMode,
         );
         const taskMeta = ctx.store.tasks.get(worker.id);
         const rawMsgs = ctx.store.sessions
@@ -410,8 +441,9 @@ function createDataPlaneRoleSpec(): RoleSpec {
           worker,
           topic,
           activeSnapshot,
+          workflowRunId: workflowContext.workflowRunId,
           executionRootDir: snapshotExec.executionRootDir,
-          sandboxMode: snapshotExec.sandboxMode,
+          sandboxMode: workflowContext.sandboxMode,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
           history,
           replayReceipts,
@@ -436,6 +468,7 @@ function createDataPlaneRoleSpec(): RoleSpec {
         createdMemoryIds,
         observedScripts,
         dispatchedWorkers: [],
+        workflowRunId: loaded.workflowRunId,
         askRequest: null,
       };
       const dataTools = buildDataPlaneToolBindings(
@@ -487,8 +520,9 @@ function createDataPlaneRoleSpec(): RoleSpec {
             executions: toolExecutions,
           });
         },
-        resolveParentNoticeInTx: ({ settledEpoch, translated, defaultNotice, nowIso }) =>
-          resolveTurnParentNotice({
+        resolveParentNoticeInTx: ({ settledEpoch, translated, defaultNotice, nowIso }) => {
+          if (loaded.workflowRunId) return null;
+          return resolveTurnParentNotice({
             ctx,
             threadId: loaded.worker.id,
             settledEpoch,
@@ -501,7 +535,8 @@ function createDataPlaneRoleSpec(): RoleSpec {
             translated,
             fallback: defaultNotice,
             nowIso,
-          }),
+          });
+        },
         onToolActivityHook: (evt) => {
           if (evt.phase === "finished" && evt.toolName === "run_project_script") {
             observedScripts.push(`${evt.detail || "script"}: ${evt.isError ? "failed" : "ok"}`);
@@ -613,7 +648,7 @@ function createDataPlaneRoleSpec(): RoleSpec {
         preparedCompletion,
         ...(synthesized.decisionOptions ? { decisionOptions: synthesized.decisionOptions } : {}),
         ...(askRelay ? { askRelay } : {}),
-        escalated: synthesized.escalated,
+        escalated: Boolean(prepared.internalState.workflowRunId) || synthesized.escalated,
         childDispatches: [],
         createdAttentionId: null,
         retryBudget,

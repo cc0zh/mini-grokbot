@@ -26,7 +26,12 @@ import {
   previewWorkspaceFile,
   readWorkspaceRawFile,
 } from "../state/workspace-fs.js";
-import { canRoundTripJson, createWorkspaceHooks, dispatchDeskAction } from "./service-helpers.js";
+import {
+  canRoundTripJson,
+  createWorkspaceHooks,
+  dispatchDeskAction,
+  resolveWorkflowsProjectView,
+} from "./service-helpers.js";
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
 
@@ -57,10 +62,11 @@ export function createService({
     capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
       desk.store.getTopicCapabilityPackIds(topicId),
     );
+    const workspaceHooks = createWorkspaceHooks(env);
     const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
-      workspaceHooks: createWorkspaceHooks(env),
+      workspaceHooks,
       ...(externalTape ? { externalTape } : {}),
     });
     const globalMemoryDir =
@@ -77,6 +83,7 @@ export function createService({
       globalMemoryDir,
       defaultWorkspacesDir,
       effectiveTraceDir,
+      workspaceHooks,
     );
   } catch (error) {
     db.close();
@@ -236,6 +243,12 @@ export function createService({
             ep.deskProjectView.json[res.status].parse({ error: { code: res.code } }),
             res.status,
           );
+    }
+    if (view === "workflows") {
+      const res = resolveWorkflowsProjectView(desk, topicId);
+      return res.status === 200
+        ? c.json(ep.deskProjectView.json[200].parse(res.body), 200)
+        : c.json(ep.deskProjectView.json[404].parse(res.body), 404);
     }
     return c.json(ep.deskProjectView.json[400].parse({ error: { code: "invalid_request" } }), 400);
   });

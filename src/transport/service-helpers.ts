@@ -169,6 +169,54 @@ function handleDeskTaskAndRewindAction(
     : { status: res.status, body: { error: { code: res.code } } };
 }
 
+export function resolveWorkflowsProjectView(
+  desk: DeskCoordinator,
+  topicId: string,
+): { status: 200; body: unknown } | { status: 404; body: { error: { code: "topic_not_found" } } } {
+  const res = desk.listWorkflows(topicId);
+  return res.status === 200
+    ? { status: 200, body: res.data }
+    : { status: 404, body: { error: { code: res.code } } };
+}
+
+function handleWorkflowAction(
+  desk: DeskCoordinator,
+  act: Extract<
+    DeskActionBody,
+    { action: "dispatch_workflow" | "promote_workflow_branch" | "cancel_workflow" }
+  >,
+): ActionReply {
+  if (act.action === "dispatch_workflow") {
+    const res = desk.dispatchWorkflow({
+      topicId: act.topicId,
+      ...(act.presetId !== undefined ? { presetId: act.presetId } : {}),
+      ...(act.blueprint !== undefined ? { blueprint: act.blueprint } : {}),
+      ...(act.title !== undefined ? { title: act.title } : {}),
+      ...(act.prompt !== undefined ? { prompt: act.prompt } : {}),
+      ...(act.verifyCommand !== undefined ? { verifyCommand: act.verifyCommand } : {}),
+      ...(act.branches !== undefined ? { branches: act.branches } : {}),
+      ...(act.maxBounces !== undefined ? { maxBounces: act.maxBounces } : {}),
+      ...(act.args !== undefined ? { args: act.args } : {}),
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "promote_workflow_branch") {
+    const res = desk.promoteWorkflowBranch({
+      workflowRunId: act.workflowRunId,
+      branchKey: act.branchKey,
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  const res = desk.cancelWorkflow({ workflowRunId: act.workflowRunId });
+  return res.status === 200
+    ? { status: 200, body: res.data }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
 export function dispatchDeskAction(
   desk: DeskCoordinator,
   env: NodeJS.ProcessEnv,
@@ -216,5 +264,5 @@ export function dispatchDeskAction(
     if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
     return { status: 200, body: { opened: true, path: res.absPath } };
   }
-  return { status: 400, body: { error: { code: "invalid_request" } } };
+  return handleWorkflowAction(desk, act);
 }
