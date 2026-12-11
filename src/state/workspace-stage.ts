@@ -130,7 +130,9 @@ export function stageTargetTreeBlobs(input: {
     const cur = input.currentManifest[relPath];
     const needsWrite = !cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath);
     if (!needsWrite) {
-      const blobHash = hashFileCached(blobPath, blobStat.size, Math.round(blobStat.mtimeMs));
+      const blobHash = hashFileCached(blobPath, blobStat.size, blobStat.mtimeMs, {
+        racySafe: true,
+      });
       if (blobHash !== entry.sha256) return { ok: false };
       continue;
     }

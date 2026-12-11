@@ -485,6 +485,11 @@ function verifyCacheVenvJunctionAndCasAntiPoisoning() {
           expected1,
           "unchanged (absPath, size, mtimeMs) must hit cache",
         );
+        assert.equal(
+          hashFileCached(filePath, st1.size, st1.mtimeMs, { racySafe: true }),
+          sha256Text(sameLenText),
+          "racySafe lookup must bypass cache within coarse-mtime window",
+        );
 
         // Advance mtimeMs via utimesSync -> immediate invalidation even with identical byte size
         const nextMtime = new Date(st1.mtimeMs + 5_000);

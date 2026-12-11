@@ -100,7 +100,9 @@ function resolveFileTargetInfo(
     return { targetPath: "", fileSha256: "", isReadTool };
   }
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-  const fileSha256 = st?.isFile() ? hashFileCached(resolved.absPath, st.size, st.mtimeMs) : "";
+  const fileSha256 = st?.isFile()
+    ? hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true })
+    : "";
   return {
     targetPath: resolved.relPath,
     fileSha256,
@@ -460,7 +462,7 @@ export const ReceiptStore = Object.freeze({
         notices.push({ receiptId: info.receiptId, path: relPath, reason: "deleted" });
         continue;
       }
-      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs);
+      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true });
       if (currentSha !== info.fileSha256) {
         notices.push({ receiptId: info.receiptId, path: relPath, reason: "modified" });
       }

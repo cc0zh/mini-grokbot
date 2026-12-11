@@ -19,6 +19,7 @@ import { parseDelimitedRows } from "./workspace-browse.js";
 
 const IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv"]);
 const HASH_CACHE_MAX_ENTRIES = 4096;
+const RACY_MTIME_WINDOW_MS = 1000;
 const fileHashCache = new Map<string, { size: number; mtimeMs: number; sha256: string }>();
 const MAX_TREE_ENTRIES = 500;
 const MAX_TREE_DEPTH = 6;
@@ -52,13 +53,25 @@ export function resolveBrandedWorkspaceAbsPath(
   return path.resolve(rootRealPath, ...safeRelPath.split("/"));
 }
 
-export function hashFileCached(absPath: string, size?: number, mtimeMs?: number): string {
+export function hashFileCached(
+  absPath: string,
+  size?: number,
+  mtimeMs?: number,
+  options?: { racySafe?: boolean },
+): string {
   let resolvedSize = size;
   let resolvedMtime = mtimeMs;
   if (resolvedSize === undefined || resolvedMtime === undefined) {
     const st = statSync(absPath);
     resolvedSize = st.size;
     resolvedMtime = st.mtimeMs;
+  }
+  if (options?.racySafe) {
+    const nowMs = Date.now();
+    if (nowMs - resolvedMtime < RACY_MTIME_WINDOW_MS || resolvedMtime > nowMs) {
+      fileHashCache.delete(absPath);
+      return createHash("sha256").update(readFileSync(absPath)).digest("hex");
+    }
   }
   const cached = fileHashCache.get(absPath);
   if (cached && cached.size === resolvedSize && cached.mtimeMs === resolvedMtime) {
@@ -472,7 +485,7 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
         walk(fullAbs, relPath);
       } else if (st.isFile() && st.size <= MAX_MANIFEST_FILE_BYTES) {
         const mtimeMs = Math.round(st.mtimeMs);
-        const sha256 = hashFileCached(fullAbs, st.size, mtimeMs);
+        const sha256 = hashFileCached(fullAbs, st.size, st.mtimeMs, { racySafe: true });
         manifest[relPath] = { sha256, size: st.size, mtimeMs };
       }
     }
