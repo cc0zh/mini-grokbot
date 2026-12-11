@@ -1,6 +1,7 @@
 import {
   type ApprovalDispatchPayload,
   type AttentionItem,
+  type CapabilityPackId,
   type DispatchWorkerResult,
   type EpochFenceToken,
   mintEpochFenceToken,
@@ -45,6 +46,21 @@ export function listTopicsSummary(store: SessionStore): TopicSummaryView[] {
   }, "BEGIN");
 }
 
+function isAutoDispatchEligibleWorker(
+  worker: WorkerSession,
+  store: SessionStore,
+  options: DispatchWorkerPolicyOptions | undefined,
+): boolean {
+  return (
+    (worker.workerState === "idle" || worker.workerState === "done") &&
+    !worker.activeSnapshotId &&
+    worker.depth <= 1 &&
+    !options?.activeRunThreadIds?.has(worker.id) &&
+    !options?.activeHumanTurnWorkerIds?.has(worker.id) &&
+    !store.getActiveRunId(worker.id)
+  );
+}
+
 function selectTargetWorkerForDispatch(params: {
   store: SessionStore;
   topicId: string;
@@ -83,18 +99,48 @@ function selectTargetWorkerForDispatch(params: {
   if (requestedBy !== "secretary") return { ok: true, worker: null };
   const indexMap = new Map(topicWorkers.map((w, idx) => [w.id, idx]));
   const candidates = topicWorkers
-    .filter(
-      (w) =>
-        (w.workerState === "idle" || w.workerState === "done") &&
-        !options?.activeRunThreadIds?.has(w.id) &&
-        !options?.activeHumanTurnWorkerIds?.has(w.id) &&
-        !store.getActiveRunId(w.id),
-    )
+    .filter((w) => isAutoDispatchEligibleWorker(w, store, options))
     .sort((a, b) => {
       const cmp = b.updatedAt.localeCompare(a.updatedAt);
       return cmp !== 0 ? cmp : (indexMap.get(b.id) ?? 0) - (indexMap.get(a.id) ?? 0);
     });
   return { ok: true, worker: candidates[0] ?? null };
+}
+
+function resolveActivatedWorker(params: {
+  store: DeskStore;
+  topic: { id: string; title: string };
+  targetWorker: WorkerSession | null;
+  parentId: string;
+  effectiveBrief: string | undefined;
+  workerName: string | undefined;
+  activeSnapshotId: string | null | undefined;
+  depth: number | undefined;
+  allowedPacks: readonly CapabilityPackId[] | null | undefined;
+}): WorkerSession | null {
+  const { store, topic, parentId } = params;
+  if (params.targetWorker) {
+    const updated = store.updateWorkerState(params.targetWorker.id, "running");
+    if (!updated) return null;
+    if (params.activeSnapshotId !== undefined || params.allowedPacks !== undefined) {
+      return store.updateWorkerSnapshotBinding(updated.id, {
+        ...(params.activeSnapshotId !== undefined
+          ? { activeSnapshotId: params.activeSnapshotId }
+          : {}),
+        ...(params.allowedPacks !== undefined ? { allowedPacks: params.allowedPacks } : {}),
+      });
+    }
+    return updated;
+  }
+  return store.createWorkerSession({
+    topicId: topic.id,
+    name: params.workerName ?? params.effectiveBrief ?? `${topic.title}-Task`,
+    parentThreadId: parentId,
+    workerState: "running",
+    ...(params.depth !== undefined ? { depth: params.depth } : {}),
+    ...(params.activeSnapshotId !== undefined ? { activeSnapshotId: params.activeSnapshotId } : {}),
+    ...(params.allowedPacks !== undefined ? { allowedPacks: params.allowedPacks } : {}),
+  });
 }
 
 function activateDispatchedWorker(params: {
@@ -109,17 +155,23 @@ function activateDispatchedWorker(params: {
   stage: string | undefined;
   originMessageId: string | undefined;
   originText: string | undefined;
+  activeSnapshotId?: string | null | undefined;
+  depth?: number | undefined;
+  allowedPacks?: readonly CapabilityPackId[] | null | undefined;
 }): DispatchWorkerResult {
   const { store, topic, parentId, effectivePrompt } = params;
   const wasExisting = Boolean(params.targetWorker);
-  const worker = params.targetWorker
-    ? store.updateWorkerState(params.targetWorker.id, "running")
-    : store.createWorkerSession({
-        topicId: topic.id,
-        name: params.workerName ?? params.effectiveBrief ?? `${topic.title}-Task`,
-        parentThreadId: parentId,
-        workerState: "running",
-      });
+  const worker = resolveActivatedWorker({
+    store,
+    topic,
+    targetWorker: params.targetWorker,
+    parentId,
+    effectiveBrief: params.effectiveBrief,
+    workerName: params.workerName,
+    activeSnapshotId: params.activeSnapshotId,
+    depth: params.depth,
+    allowedPacks: params.allowedPacks,
+  });
   if (!worker) return { accepted: false, code: "worker_not_found" };
   const stageCheck = validateTaskStage(topic.stages, params.stage);
   const initialStage =
@@ -162,6 +214,9 @@ export function dispatchWorker(
     requestedBy: "secretary" | "schedule";
     approvalConfirmed?: boolean;
     extraPayload?: Partial<ApprovalDispatchPayload>;
+    activeSnapshotId?: string | null;
+    depth?: number;
+    allowedPacks?: readonly CapabilityPackId[] | null;
   },
   options?: DispatchWorkerPolicyOptions,
 ): DispatchWorkerResult {
@@ -241,6 +296,9 @@ export function dispatchWorker(
       stage: input.stage,
       originMessageId: input.originMessageId,
       originText: input.originText,
+      activeSnapshotId: input.activeSnapshotId,
+      depth: input.depth,
+      allowedPacks: input.allowedPacks,
     });
   });
 }

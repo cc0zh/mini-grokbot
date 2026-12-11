@@ -6,12 +6,14 @@ import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { browseLocalDirectories } from "../state/workspace-browse.js";
 import {
+  computeManifestTreeSha256,
   editWorkspaceFile,
   isBoundWorkspaceDir,
   listWorkspaceTree,
   previewWorkspaceFile,
   readWorkspaceFileRange,
   resolveSafeWorkspacePath,
+  scanWorkspaceManifest,
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
@@ -86,18 +88,32 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
       wp: string | null,
       input: { pattern?: string; path?: string; maxResults?: number },
     ) => (wp ? findWorkspaceFiles(wp, input) : { ok: false, code: "workspace_not_bound" }),
-    runProjectScript: (
+    runProjectScript: async (
       wp: string | null,
-      input: { command: string; args?: string[]; timeoutMs?: number; signal?: AbortSignal },
-    ) =>
-      runProjectScript({
-        rootDir: wp,
+      input: {
+        command: string;
+        args?: string[];
+        timeoutMs?: number;
+        signal?: AbortSignal;
+        executionRootDir?: string | null;
+      },
+    ) => {
+      const execRoot =
+        input.executionRootDir && input.executionRootDir.length > 0 ? input.executionRootDir : wp;
+      const result = await runProjectScript({
+        rootDir: execRoot,
         command: input.command,
         ...(input.args ? { args: input.args } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         env,
-      }),
+      });
+      if (execRoot && isBoundWorkspaceDir(execRoot) && result.code !== "workspace_not_bound") {
+        const postExecTreeSha256 = computeManifestTreeSha256(scanWorkspaceManifest(execRoot));
+        return { ...result, postExecTreeSha256 };
+      }
+      return result;
+    },
   };
 }
 

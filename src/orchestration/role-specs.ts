@@ -11,6 +11,7 @@ import {
   mintEpochFenceToken,
   type RunOwnerKind,
   type SessionKind,
+  type SnapshotSandboxMode,
   type ToolExecutionCapture,
   type ToolReceiptReplayRow,
   type Topic,
@@ -34,6 +35,7 @@ import {
   type PreparedTaskCompletion,
   prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
+import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   if (!receipt) return null;
@@ -344,6 +346,28 @@ function createControlPlaneRoleSpec(sessionKind: "secretary" | "standalone"): Ro
   };
 }
 
+function buildDataTurnToolSpec(
+  topic: Topic,
+  worker: WorkerSession,
+  executionRootDir: string | null,
+  sandboxMode: SnapshotSandboxMode | undefined,
+  dataTools: ReturnType<typeof buildDataPlaneToolBindings>,
+): TurnToolBindingSpec {
+  return {
+    plane: "data",
+    topic,
+    toolHandlers: dataTools.toolHandlers,
+    executionRootDir,
+    ...(sandboxMode !== undefined ? { sandboxMode } : {}),
+    callerDepth: worker.depth,
+    ...(worker.allowedPacks !== null ? { allowedPacks: worker.allowedPacks } : {}),
+    ...(dataTools.handlers.onExecStart ? { onExecStart: dataTools.handlers.onExecStart } : {}),
+    ...(dataTools.handlers.onExecEnd ? { onExecEnd: dataTools.handlers.onExecEnd } : {}),
+    resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
+    handlers: dataTools.handlers,
+  };
+}
+
 function createDataPlaneRoleSpec(): RoleSpec {
   const capabilities = DispatchPolicy.resolveCapabilities("worker");
   return {
@@ -354,6 +378,14 @@ function createDataPlaneRoleSpec(): RoleSpec {
         if (!worker) throw new Error("worker_not_found");
         const topic = ctx.store.getTopic(worker.topicId);
         if (!topic) throw new Error("topic_not_found");
+        const activeSnapshot = worker.activeSnapshotId
+          ? ctx.store.snapshots.getById(worker.activeSnapshotId)
+          : null;
+        const snapshotExec = resolveSnapshotExecutionDir(
+          ctx.store,
+          activeSnapshot,
+          topic.workspacePath,
+        );
         const taskMeta = ctx.store.tasks.get(worker.id);
         const rawMsgs = ctx.store.sessions
           .listMessagesSinceHandoffBoundary(worker.id)
@@ -365,14 +397,21 @@ function createDataPlaneRoleSpec(): RoleSpec {
             : rawMsgs;
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
         const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
-        const recalled = recallMemoryForPrompt(ctx, topic.id);
+        const recalled = recallMemoryForPrompt(ctx, topic.id, activeSnapshot?.id ?? null);
         const replayReceipts = ctx.store.receipts.listReplayReceipts(worker.id);
-        const staleReads = ctx.store.receipts.detectStaleReads(worker.id, topic.workspacePath);
+        const staleReads = ctx.store.receipts.detectStaleReads(
+          worker.id,
+          topic.workspacePath,
+          snapshotExec.executionRootDir,
+        );
         ctx.store.tasks.touchHeartbeat(worker.id);
         ctx.store.touchRunHeartbeat(worker.id, turn.runId);
         return {
           worker,
           topic,
+          activeSnapshot,
+          executionRootDir: snapshotExec.executionRootDir,
+          sandboxMode: snapshotExec.sandboxMode,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
           history,
           replayReceipts,
@@ -384,9 +423,10 @@ function createDataPlaneRoleSpec(): RoleSpec {
         };
       });
 
-      const baselineManifest = capabilities.captureWorkspaceCheckpoint
-        ? snapshotBaselineBlobs(loaded.topic.workspacePath)
-        : null;
+      const baselineManifest =
+        capabilities.captureWorkspaceCheckpoint && !loaded.activeSnapshot
+          ? snapshotBaselineBlobs(loaded.topic.workspacePath)
+          : null;
       const createdMemoryIds: string[] = [];
       const observedScripts: string[] = [];
       const internalState: PreparedRoleTurn["internalState"] = {
@@ -430,23 +470,20 @@ function createDataPlaneRoleSpec(): RoleSpec {
           staleReads: loaded.staleReads,
           inputText: turn.inputText,
         },
-        toolSpec: {
-          plane: "data",
-          topic: loaded.topic,
-          toolHandlers: dataTools.toolHandlers,
-          ...(dataTools.handlers.onExecStart
-            ? { onExecStart: dataTools.handlers.onExecStart }
-            : {}),
-          ...(dataTools.handlers.onExecEnd ? { onExecEnd: dataTools.handlers.onExecEnd } : {}),
-          resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
-          handlers: dataTools.handlers,
-        },
+        toolSpec: buildDataTurnToolSpec(
+          loaded.topic,
+          loaded.worker,
+          loaded.executionRootDir,
+          loaded.sandboxMode,
+          dataTools,
+        ),
         onBeforeSettleInTx: ({ toolExecutions }) => {
           if (!toolExecutions || toolExecutions.length === 0) return;
           ctx.store.receipts.recordTurnExecutions({
             threadId: loaded.worker.id,
             runId: turn.runId,
             workspacePath: loaded.topic.workspacePath,
+            executionRootDir: loaded.executionRootDir,
             executions: toolExecutions,
           });
         },
