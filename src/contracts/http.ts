@@ -39,6 +39,15 @@ import {
   memoryItemSchema,
 } from "./memory-schemas.js";
 import {
+  deskListWorkflowsResponseSchema,
+  deskWorkflowActionResponseSchema,
+  MAX_FORK_BRANCHES,
+  MAX_LOOP_BOUNCES,
+  workflowBlueprintSchema,
+  workflowBranchKeySchema,
+  workflowPresetIdSchema,
+} from "./workflow-schemas.js";
+import {
   rewindCheckpointModeSchema,
   taskLifecycleModeSchema,
   taskTodoSchema,
@@ -57,6 +66,30 @@ const mutationErrors = { 400: apiError("invalid_request"), ...commonErrors };
 const privateHeaders = z.object({ authorization: z.string().regex(/^Bearer \S+$/i) });
 const threadParams = z.strictObject({ threadId: id });
 const topicParams = z.strictObject({ topicId: id });
+
+export const deskDispatchWorkflowActionSchema = z.strictObject({
+  action: z.literal("dispatch_workflow"),
+  topicId: id,
+  presetId: workflowPresetIdSchema.optional(),
+  blueprint: workflowBlueprintSchema.optional(),
+  title: nonblankText.optional(),
+  prompt: nonblankText.optional(),
+  verifyCommand: nonblankText.optional(),
+  branches: z.array(nonblankText).min(2).max(MAX_FORK_BRANCHES).optional(),
+  maxBounces: z.int().min(1).max(MAX_LOOP_BOUNCES).optional(),
+  args: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const deskPromoteWorkflowBranchActionSchema = z.strictObject({
+  action: z.literal("promote_workflow_branch"),
+  workflowRunId: id,
+  branchKey: workflowBranchKeySchema,
+});
+
+export const deskCancelWorkflowActionSchema = z.strictObject({
+  action: z.literal("cancel_workflow"),
+  workflowRunId: id,
+});
 
 export const deskActionBodySchema = z.union([
   z.strictObject({
@@ -111,6 +144,9 @@ export const deskActionBodySchema = z.union([
     showHidden: z.boolean().optional(),
   }),
   deskOpenMemoryMirrorBodySchema.and(z.object({ action: z.literal("open_memory_mirror") })),
+  deskDispatchWorkflowActionSchema,
+  deskPromoteWorkflowBranchActionSchema,
+  deskCancelWorkflowActionSchema,
 ]);
 
 export const deskMutateMemoryBodySchema = z.union([
@@ -178,6 +214,7 @@ export const httpEndpoints = {
         deskListCheckpointsResponseSchema,
         deskExplainFileResponseSchema,
         stageLoopViewSchema,
+        deskListWorkflowsResponseSchema,
       ]),
       400: apiError("invalid_path", "invalid_request"),
       403: apiError("desk_meta_forbidden"),
@@ -235,6 +272,7 @@ export const httpEndpoints = {
         deskWorkspaceOpenResponseSchema,
         deskBrowseDirectoriesResponseSchema,
         deskOpenMemoryMirrorResponseSchema,
+        deskWorkflowActionResponseSchema,
       ]),
       ...mutationErrors,
       403: apiError("desk_meta_forbidden"),
@@ -248,6 +286,8 @@ export const httpEndpoints = {
         "workspace_not_bound",
         "manifest_missing",
         "file_not_found",
+        "workflow_not_found",
+        "branch_not_found",
       ),
       409: apiError(
         "attention_not_open",
@@ -255,6 +295,8 @@ export const httpEndpoints = {
         "topic_not_found",
         "handoff_not_supported",
         "worker_running",
+        "workflow_conflict",
+        "workflow_invalid_state",
       ),
     },
   },

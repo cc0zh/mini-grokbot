@@ -122,13 +122,14 @@ export default async function verifySchemaVersion() {
       }
     }
 
-    // Stale v1 DB missing snapshots / new columns also fails fast without mutating DB bytes
+    // Stale v1 DB missing snapshots / workflow_runs / new columns also fails fast without mutating DB bytes
     {
       const staleV1Path = join(dir, "stale-v1-missing-snapshots.sqlite");
       const fixture = new DatabaseSync(staleV1Path);
       try {
         fixture.exec(`
           CREATE TABLE session_mailbox (id INTEGER PRIMARY KEY) STRICT;
+          CREATE TABLE snapshots (id TEXT PRIMARY KEY) STRICT;
           PRAGMA user_version = 1;
         `);
       } finally {
@@ -138,7 +139,7 @@ export default async function verifySchemaVersion() {
       const result = await runIncompatibleExitChild(staleV1Path);
       const after = await sha256(staleV1Path);
       assert.equal(result.signal, null, `stale v1 exits by itself: ${result.stderr}`);
-      assert.notEqual(result.code, 0, "stale v1 DB missing snapshots must exit nonzero");
+      assert.notEqual(result.code, 0, "stale v1 DB missing workflow_runs must exit nonzero");
       assert.equal(result.stdout, "", "service must not report listening on stale v1 DB");
       assert(
         result.stderr.includes("删除数据库文件"),
@@ -190,6 +191,7 @@ export default async function verifySchemaVersion() {
         "checkpoints",
         "rewind_journal",
         "snapshots",
+        "workflow_runs",
         "memory_items",
         "tool_receipts",
       ];
@@ -320,6 +322,7 @@ export default async function verifySchemaVersion() {
         "snapshots_by_topic_status",
         "snapshots_by_parent",
         "snapshots_by_workflow_run",
+        "workflow_runs_by_topic_created",
         "memory_items_by_snapshot",
       ]) {
         assert(
@@ -376,6 +379,55 @@ export default async function verifySchemaVersion() {
         () => invDb.prepare("UPDATE snapshots SET write_set_json = '{}' WHERE id = 'snap-1'").run(),
         /CHECK constraint failed/,
         "snapshots.write_set_json must be a JSON array",
+      );
+
+      // workflow_runs STRICT table & CHECK invariants
+      invDb
+        .prepare(
+          `INSERT INTO workflow_runs (
+             id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
+           ) VALUES ('wf-1', 't1', 'snap-1', '"赛马验证"', '{}', 'running', ?, ?)`,
+        )
+        .run(ts, ts);
+      assert.throws(
+        () =>
+          invDb
+            .prepare(
+              `INSERT INTO workflow_runs (
+                 id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
+               ) VALUES ('wf-bad-status', 't1', 'snap-1', '"非法态"', '{}', 'invalid_status', ?, ?)`,
+            )
+            .run(ts, ts),
+        /CHECK constraint failed/,
+        "workflow_runs must reject invalid status",
+      );
+      assert.throws(
+        () =>
+          invDb.prepare("UPDATE workflow_runs SET blueprint_json = '[]' WHERE id = 'wf-1'").run(),
+        /CHECK constraint failed/,
+        "workflow_runs.blueprint_json must be a JSON object",
+      );
+      assert.throws(
+        () =>
+          invDb.prepare("UPDATE workflow_runs SET node_states_json = '[]' WHERE id = 'wf-1'").run(),
+        /CHECK constraint failed/,
+        "workflow_runs.node_states_json must be a JSON object",
+      );
+      assert.throws(
+        () =>
+          invDb
+            .prepare("UPDATE workflow_runs SET slot_threads_json = '[]' WHERE id = 'wf-1'")
+            .run(),
+        /CHECK constraint failed/,
+        "workflow_runs.slot_threads_json must be a JSON object",
+      );
+      assert.throws(
+        () =>
+          invDb
+            .prepare("UPDATE workflow_runs SET edge_bounces_json = '[]' WHERE id = 'wf-1'")
+            .run(),
+        /CHECK constraint failed/,
+        "workflow_runs.edge_bounces_json must be a JSON object",
       );
 
       // memory_items 4-state CHECK invariants (active / staged / superseded / dropped)

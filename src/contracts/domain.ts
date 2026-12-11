@@ -371,6 +371,10 @@ export const needDecisionPayloadSchema = z.strictObject({
   prompt: z.string().optional(),
   task: z.string().optional(),
   pendingCompletion: z.boolean().optional(),
+  workflowRunId: z.string().optional(),
+  workflowTitle: z.string().optional(),
+  joinNodeId: z.string().optional(),
+  candidateBranchCount: z.int().nonnegative().optional(),
 });
 
 export const readyForReviewPayloadSchema = z.strictObject({
@@ -386,6 +390,10 @@ export const readyForReviewPayloadSchema = z.strictObject({
   originalTask: z.string().optional(),
   stage: z.string().optional(),
   rewindNotice: z.string().optional(),
+  workflowRunId: z.string().optional(),
+  workflowTitle: z.string().optional(),
+  joinNodeId: z.string().optional(),
+  candidateBranchCount: z.int().nonnegative().optional(),
 });
 
 export const stalledOrErrorPayloadSchema = z.strictObject({

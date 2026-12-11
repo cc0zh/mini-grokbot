@@ -17,14 +17,15 @@ import {
   userMessageSchema,
   workerSessionSchema,
 } from "./domain.js";
+import { workflowRunSummarySchema } from "./workflow-schemas.js";
 import {
+  stageLoopViewSchema as baseStageLoopViewSchema,
   checkpointSchema,
   deskContextTelemetrySchema,
   fileExplainEntrySchema,
   rewindCheckpointModeSchema,
   rewindThreadCutSchema,
   sessionHandoffResultSchema,
-  stageLoopViewSchema,
   taskLifecycleModeSchema,
   taskMetaSchema,
   taskTodoSchema,
@@ -252,12 +253,12 @@ export const deskUpdateTaskMetaBodySchema = z
     { message: "at least one field is required" },
   );
 
-export {
-  deskContextTelemetrySchema,
-  sessionHandoffResultSchema,
-  stageLoopViewSchema,
-  taskMetaSchema,
-};
+export const stageLoopViewSchema = baseStageLoopViewSchema.extend({
+  workflowRuns: z.array(workflowRunSummarySchema).optional(),
+});
+export type StageLoopView = z.infer<typeof stageLoopViewSchema>;
+
+export { deskContextTelemetrySchema, sessionHandoffResultSchema, taskMetaSchema };
 
 export const deskListSchedulesResponseSchema = z.strictObject({
   schedules: z.array(scheduleSchema),
@@ -356,6 +357,7 @@ export const deskUpdateReasonSchema = z.enum([
   "checkpoint_updated",
   "session_handoff",
   "memory_updated",
+  "workflow_updated",
 ]);
 
 export const deskSseEvents = {

@@ -17,6 +17,7 @@ import {
   snapshotStatusSchema,
   workerAskRelayStatusSchema,
   workerStateSchema,
+  workflowRunStatusSchema,
 } from "../contracts/index.js";
 import { sqlEnumList } from "./sql-primitives.js";
 
@@ -39,6 +40,7 @@ const mailboxKinds = sqlEnumList(mailboxSignalKindSchema.options);
 const askRelayStatuses = sqlEnumList(workerAskRelayStatusSchema.options);
 const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
 const snapshotStatuses = sqlEnumList(snapshotStatusSchema.options);
+const workflowRunStatuses = sqlEnumList(workflowRunStatusSchema.options);
 const { running, completed, failed } = runStatusSchema.enum;
 
 const schema = `
@@ -264,6 +266,27 @@ const schema = `
   CREATE INDEX IF NOT EXISTS snapshots_by_parent ON snapshots(parent_snapshot_id);
   CREATE INDEX IF NOT EXISTS snapshots_by_workflow_run ON snapshots(workflow_run_id, branch_key);
 
+  CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    root_snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    origin_session_id TEXT REFERENCES threads(id),
+    origin_message_id TEXT,
+    preset_id TEXT,
+    title TEXT NOT NULL,
+    blueprint_json TEXT NOT NULL CHECK (json_type(blueprint_json) = 'object'),
+    node_states_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(node_states_json) = 'object'),
+    slot_threads_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(slot_threads_json) = 'object'),
+    edge_bounces_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(edge_bounces_json) = 'object'),
+    status TEXT NOT NULL CHECK (status IN (${workflowRunStatuses})),
+    merged_checkpoint_id TEXT REFERENCES checkpoints(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created
+    ON workflow_runs(topic_id, created_at DESC);
+
   CREATE TABLE IF NOT EXISTS memory_items (
     id TEXT PRIMARY KEY NOT NULL,
     scope TEXT NOT NULL CHECK (scope IN (${memoryScopes})),
@@ -364,6 +387,7 @@ export function openDatabase(path: string): DatabaseSync {
       initialVersion === SCHEMA_VERSION &&
       hasSchemaTable(db, "session_mailbox") &&
       hasSchemaTable(db, "snapshots") &&
+      hasSchemaTable(db, "workflow_runs") &&
       hasSchemaColumns(db, "PRAGMA table_info(threads)", [
         "depth",
         "active_snapshot_id",

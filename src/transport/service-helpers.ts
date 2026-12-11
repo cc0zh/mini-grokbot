@@ -206,12 +206,15 @@ export function dispatchDeskAction(
       ? { status: 200, body: res.data }
       : { status: 404, body: { error: { code: res.code } } };
   }
-  const res = desk.openMemoryMirror({
-    scope: act.scope,
-    ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
-    file: act.file,
-  });
-  if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
-  if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
-  return { status: 200, body: { opened: true, path: res.absPath } };
+  if (act.action === "open_memory_mirror") {
+    const res = desk.openMemoryMirror({
+      scope: act.scope,
+      ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
+      file: act.file,
+    });
+    if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
+    if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
+    return { status: 200, body: { opened: true, path: res.absPath } };
+  }
+  return { status: 400, body: { error: { code: "invalid_request" } } };
 }

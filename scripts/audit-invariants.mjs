@@ -21,6 +21,7 @@ const ENCODED_COLUMNS = new Map([
   ["tool_receipts", new Set(["args_summary", "replay_text"])],
   ["worker_ask_relays", new Set(["question", "answer"])],
   ["snapshots", new Set(["verify_summary"])],
+  ["workflow_runs", new Set(["title"])],
 ]);
 
 // Explicitly audited raw TEXT columns in src/state/db.ts (IDs, timestamps, enums, JSON, paths).
@@ -185,6 +186,25 @@ const RAW_TEXT_COLUMNS = new Map([
       "read_set_json",
       "write_set_json",
       "verify_receipt_id",
+      "created_at",
+      "updated_at",
+    ]),
+  ],
+  [
+    "workflow_runs",
+    new Set([
+      "id",
+      "topic_id",
+      "root_snapshot_id",
+      "origin_session_id",
+      "origin_message_id",
+      "preset_id",
+      "blueprint_json",
+      "node_states_json",
+      "slot_threads_json",
+      "edge_bounces_json",
+      "status",
+      "merged_checkpoint_id",
       "created_at",
       "updated_at",
     ]),

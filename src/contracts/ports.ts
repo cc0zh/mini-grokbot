@@ -21,6 +21,7 @@ import type {
   WorkerAskInput,
 } from "./receipt-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
+import type { WorkflowBlueprint, WorkflowPresetId } from "./workflow-schemas.js";
 import type { SnapshotSandboxMode, TaskLifecycleMode, TaskTodo } from "./workspace-schemas.js";
 
 export function escapePromptData(value: string): string {
@@ -178,6 +179,17 @@ export interface ControlPlaneToolHandlers {
     topicId?: string;
     supersedesId?: string;
   }): unknown;
+  dispatchWorkflow?(input: {
+    topicId: string;
+    presetId?: WorkflowPresetId;
+    blueprint?: WorkflowBlueprint;
+    title?: string;
+    prompt?: string;
+    verifyCommand?: string;
+    branches?: string[];
+    maxBounces?: number;
+    args?: Record<string, unknown>;
+  }): unknown;
 }
 
 export interface DataPlaneToolHandlers {
@@ -252,7 +264,14 @@ export interface WorkspaceToolHooks {
   ): unknown;
   runProjectScript(
     workspacePath: string | null,
-    input: { command: string; args?: string[]; timeoutMs?: number; signal?: AbortSignal },
+    input: {
+      command: string;
+      args?: string[];
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      executionRootDir?: string | null;
+      maxConcurrentExecs?: number;
+    },
   ): Promise<unknown> | unknown;
 }
 
