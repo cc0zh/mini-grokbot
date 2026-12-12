@@ -11,21 +11,21 @@
 - **Dark Mode (Deep Graphite & Specular Depth)**: `#0e0e10` shell, `#141316` / `#1b1a1d` / `#232226` tonal elevation ladder, subtle `inset 0 1px 0 rgba(255, 255, 255, 0.065)` top specular rim, and negative-spread shadows.
 
 <!-- GENERATED:DESIGN_TOKENS:BEGIN -->
-| Token                | Light Mode               | Dark Mode                    |
-| -------------------- | ------------------------ | ---------------------------- |
-| `--shell`            | `#f8f8f8`                | `#0e0e10`                    |
-| `--surface-0`        | `#ffffff`                | `#141316`                    |
-| `--surface-1`        | `#f6f8fc`                | `#1b1a1d`                    |
-| `--surface-2`        | `#f1f2f4`                | `#232226`                    |
-| `--foreground`       | `#383838`                | `#ececef`                    |
-| `--muted-foreground` | `#5c5c5c`                | `#9d9ca2`                    |
-| `--faint-foreground` | `#8e8e8e`                | `#717076`                    |
-| `--primary`          | `#0a59cc`                | `#4b8df8`                    |
-| `--attention-dot`    | `#f2581b`                | `#f2581b`                    |
-| `--success`          | `#1f9d63`                | `#2cc27a`                    |
-| `--warning`          | `#c98a14`                | `#e0a526`                    |
-| `--destructive`      | `#d8423b`                | `#e85850`                    |
-| `--border`           | `rgba(20, 26, 51, 0.08)` | `rgba(255, 255, 255, 0.075)` |
+| Token                | Light Mode | Dark Mode |
+| -------------------- | ---------- | --------- |
+| `--shell`            | `#fcfcfc`  | `#111113` |
+| `--surface-0`        | `#ffffff`  | `#0c0c0d` |
+| `--surface-1`        | `#f7f7f8`  | `#161618` |
+| `--surface-2`        | `#f1f1f3`  | `#1e1e21` |
+| `--foreground`       | `#141416`  | `#ececef` |
+| `--muted-foreground` | `#6b6b72`  | `#96969f` |
+| `--faint-foreground` | `#9b9ba3`  | `#63636c` |
+| `--primary`          | `#18181b`  | `#ececef` |
+| `--attention-dot`    | `#0060e2`  | `#4fb0fe` |
+| `--success`          | `#1e8a4f`  | `#5fc88a` |
+| `--warning`          | `#b25e00`  | `#f2a15c` |
+| `--destructive`      | `#c4320a`  | `#ff8a7a` |
+| `--border`           | `#ebebee`  | `#222226` |
 <!-- GENERATED:DESIGN_TOKENS:END -->
 
 ## Typography & Optical Craft

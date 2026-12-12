@@ -24,7 +24,7 @@ const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
   rootDir,
   totalChecks: 5,
-  title: "E2E Journey 4: Workflow Topology, Compare & Branch Diff",
+  title: "E2E Journey 4: Inline 2D Workflow Micro-Topology, Docked Todo & Branch Diff",
 });
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
@@ -64,20 +64,41 @@ async function waitUntil(fn, { timeoutMs = 20_000, intervalMs = 60, label = "con
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms${suffix}`);
 }
 
-async function auditDesignInvariants(page, expectedTheme, expectedShellRgb) {
+async function ensureThemeMode(page, targetTheme) {
+  for (let i = 0; i < 4; i += 1) {
+    const cur = await page.evaluate(() => document.documentElement.dataset.theme ?? "");
+    const btnText = (await page.getByTestId("theme-cycle-btn").textContent()) ?? "";
+    const explicitMatch =
+      (targetTheme === "light" && btnText.includes("亮色")) ||
+      (targetTheme === "dark" && btnText.includes("暗色"));
+    if (cur === targetTheme && explicitMatch) return;
+    await page.getByTestId("theme-cycle-btn").click();
+    await page.waitForTimeout(60);
+  }
+  const finalTheme = await page.evaluate(() => document.documentElement.dataset.theme ?? "");
+  assert.equal(finalTheme, targetTheme, `failed to switch theme to ${targetTheme}`);
+}
+
+async function auditCleanDesignInvariants(
+  page,
+  expectedTheme,
+  expectedCanvasRgb,
+  expectedSidebarRgb,
+) {
   const report = await page.evaluate(
-    ({ theme, shellRgb }) => {
+    ({ theme, canvasRgb, sidebarRgb }) => {
       const rootTheme = document.documentElement.dataset.theme ?? "";
-      const shellEl = document.querySelector(".surface-shell") ?? document.body;
-      const shellBg = getComputedStyle(shellEl).backgroundColor;
+      const canvasBg = getComputedStyle(document.body).backgroundColor;
+      const inspectorEl = document.querySelector('[data-testid="context-inspector"]');
+      const sidebarBg = inspectorEl ? getComputedStyle(inspectorEl).backgroundColor : "";
       const scrollWidth = document.documentElement.scrollWidth;
       const clientWidth = document.documentElement.clientWidth;
 
       const gradientViolations = [];
       const scopes = [
-        '[data-testid="workflow-topology-canvas"]',
-        '[data-testid="workflow-compare-drawer"]',
+        ".ui-alpc",
         '[data-testid="branch-diff-view"]',
+        '[data-testid="decision-inbox"]',
       ];
       for (const selector of scopes) {
         const container = document.querySelector(selector);
@@ -90,14 +111,27 @@ async function auditDesignInvariants(page, expectedTheme, expectedShellRgb) {
         }
       }
 
-      const metricEls = Array.from(document.querySelectorAll(".wf-metric-value"));
+      const branchStatsEls = Array.from(document.querySelectorAll(".ui-alpc__branch-stats"));
       const diffStatsEl = document.querySelector('[data-testid="branch-diff-stats"]');
-      const metricTabularOk =
-        metricEls.length > 0 &&
-        metricEls.every((el) => getComputedStyle(el).fontVariantNumeric.includes("tabular-nums"));
+      const branchTabularOk =
+        branchStatsEls.length >= 2 &&
+        branchStatsEls.every((el) =>
+          getComputedStyle(el).fontVariantNumeric.includes("tabular-nums"),
+        );
       const diffStatsTabularOk = Boolean(
         diffStatsEl && getComputedStyle(diffStatsEl).fontVariantNumeric.includes("tabular-nums"),
       );
+
+      const proseEl = document.querySelector(".desk-prose");
+      const proseLetterSpacing = proseEl ? getComputedStyle(proseEl).letterSpacing : "0px";
+      const cjkZeroSpacingOk =
+        proseLetterSpacing === "normal" ||
+        proseLetterSpacing === "0px" ||
+        Number.parseFloat(proseLetterSpacing) === 0;
+
+      const rightInspectorCount = document.querySelectorAll(
+        '[data-testid="desk-right-inspector-pane"]',
+      ).length;
 
       const getRect = (sel) => {
         const r = document.querySelector(sel)?.getBoundingClientRect();
@@ -111,26 +145,32 @@ async function auditDesignInvariants(page, expectedTheme, expectedShellRgb) {
           : null;
       };
       const rects = {
-        canvas: getRect('[data-testid="workflow-topology-canvas"]'),
-        drawer: getRect('[data-testid="workflow-compare-drawer"]'),
-        diff: getRect('[data-testid="branch-diff-view"]'),
+        left: getRect('[data-testid="desk-left-sidebar"]'),
+        center: getRect('[data-testid="desk-center"]'),
+        right: getRect('[data-testid="desk-right-inspector-pane"]'),
+        workflow: getRect(".ui-alpc"),
       };
 
       return {
         expectedTheme: theme,
         rootTheme,
-        expectedShellRgb: shellRgb,
-        shellBg,
+        expectedCanvasRgb: canvasRgb,
+        canvasBg,
+        expectedSidebarRgb: sidebarRgb,
+        sidebarBg,
         scrollWidth,
         clientWidth,
         gradientViolations,
-        metricCount: metricEls.length,
-        metricTabularOk,
+        branchStatsCount: branchStatsEls.length,
+        branchTabularOk,
         diffStatsTabularOk,
+        cjkZeroSpacingOk,
+        proseLetterSpacing,
+        rightInspectorCount,
         rects,
       };
     },
-    { theme: expectedTheme, shellRgb: expectedShellRgb },
+    { theme: expectedTheme, canvasRgb: expectedCanvasRgb, sidebarRgb: expectedSidebarRgb },
   );
 
   assert.equal(
@@ -139,41 +179,50 @@ async function auditDesignInvariants(page, expectedTheme, expectedShellRgb) {
     `expected data-theme=${expectedTheme}, got ${report.rootTheme}`,
   );
   assert.equal(
-    report.shellBg,
-    expectedShellRgb,
-    `expected shell bg ${expectedShellRgb} in ${expectedTheme} theme, got ${report.shellBg}`,
+    report.canvasBg,
+    expectedCanvasRgb,
+    `expected canvas bg ${expectedCanvasRgb} in ${expectedTheme} theme, got ${report.canvasBg}`,
+  );
+  assert.equal(
+    report.sidebarBg,
+    expectedSidebarRgb,
+    `expected sidebar bg ${expectedSidebarRgb} in ${expectedTheme} theme, got ${report.sidebarBg}`,
   );
   assert.equal(
     report.gradientViolations.length,
     0,
-    `decorative gradients forbidden by DESIGN.md: ${report.gradientViolations.join(", ")}`,
+    `decorative gradients forbidden by affectUI Clean: ${report.gradientViolations.join(", ")}`,
   );
   assert(
-    report.metricCount >= 8 && report.metricTabularOk,
-    `expected tabular-nums on all workflow scoreboard metrics (count=${report.metricCount})`,
+    report.branchTabularOk && report.diffStatsTabularOk,
+    `expected tabular-nums on branch stats (${report.branchStatsCount}) & branch-diff-stats`,
   );
-  assert(report.diffStatsTabularOk, "expected tabular-nums on branch-diff-stats");
+  assert(
+    report.cjkZeroSpacingOk,
+    `expected CJK letter-spacing: 0 on .desk-prose, got ${report.proseLetterSpacing}`,
+  );
+  assert.equal(
+    report.rightInspectorCount,
+    1,
+    `expected exactly 1 right ContextInspector pane when open, got ${report.rightInspectorCount}`,
+  );
   assert(
     report.scrollWidth <= report.clientWidth,
-    `horizontal viewport overflow in ${expectedTheme} theme: scrollWidth=${report.scrollWidth} > clientWidth=${report.clientWidth}`,
+    `horizontal viewport overflow in ${expectedTheme}: scrollWidth=${report.scrollWidth} > clientWidth=${report.clientWidth}`,
   );
   assert(
-    report.rects.canvas && report.rects.canvas.width >= 300 && report.rects.canvas.height >= 180,
-    `workflow canvas clipped: ${JSON.stringify(report.rects.canvas)}`,
+    report.rects.left &&
+      report.rects.center &&
+      report.rects.right &&
+      report.rects.workflow &&
+      report.rects.workflow.width <= 660,
+    `3-column or 660px stream geometry violated: ${JSON.stringify(report.rects)}`,
   );
   assert(
-    report.rects.drawer && report.rects.drawer.width >= 360 && report.rects.drawer.height >= 360,
-    `compare drawer clipped: ${JSON.stringify(report.rects.drawer)}`,
-  );
-  assert(
-    report.rects.diff && report.rects.diff.width >= 320 && report.rects.diff.height >= 300,
-    `branch diff view clipped: ${JSON.stringify(report.rects.diff)}`,
-  );
-  assert(
-    report.rects.canvas.right <= report.rects.drawer.left + 1 &&
-      report.rects.drawer.right <= report.rects.diff.left + 1 &&
-      report.rects.diff.right <= report.clientWidth + 1,
-    `panes overlap or exceed viewport: ${JSON.stringify(report.rects)} (clientWidth=${report.clientWidth})`,
+    report.rects.left.right <= report.rects.center.left + 1 &&
+      report.rects.center.right <= report.rects.right.left + 2 &&
+      report.rects.right.right <= report.clientWidth + 1,
+    `3-column panes overlap or exceed viewport: ${JSON.stringify(report.rects)} (clientWidth=${report.clientWidth})`,
   );
   return report;
 }
@@ -269,6 +318,14 @@ assert.equal(existsSync(join(wsArena, ".git")), false, "workspace must be non-Gi
         autoDispatch: true,
         memoryDoc: "通过隔离快照实测对比两套性能优化策略，择优原子落盘。",
       });
+      seedService.desk.store.createTopic({
+        id: "topic-aux",
+        title: "辅助巡检项目",
+        workspacePath: null,
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+        autoDispatch: true,
+        memoryDoc: "用于验证秘书流跨项目聚合不随底部派单选择器闪烁。",
+      });
     });
   } finally {
     seedService.close();
@@ -302,9 +359,7 @@ try {
         await sseText(
           res,
           "已完成共同约束梳理：两套方案须各自在隔离快照内通过 verify-arena 实测。",
-          {
-            model,
-          },
+          { model },
         );
         return;
       }
@@ -390,27 +445,29 @@ try {
   });
 
   await loginDeskPage(page, `${running.origin}/`, token, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
-  await page.getByTestId("theme-option-light").click();
+  await page.getByTestId("desk-left-sidebar").waitFor({ state: "visible", timeout: 10_000 });
+  await ensureThemeMode(page, "light");
 
   let arenaRunId = "";
 
-  // Check 1: Quiet Rail baseline -> dispatch arena-compare -> parallel canvas + green VerifyGate + I1 disk untouched
+  // Check 1: Single-stream red lines -> dispatch arena-compare -> inline .ui-alpc micro-topology + read-only docked Todo + untouched disk (I1)
   await runCheck(
     1,
-    "Quiet Rail baseline, arena-compare fork canvas, VerifyGate stamps & untouched disk (I1)",
+    "Single-stream inline 2D micro-topology (.ui-alpc), node detail tray, read-only docked Todo & untouched disk (I1)",
     async () => {
       const rail = page.getByTestId("desk-right-rail");
       await rail.waitFor({ state: "attached", timeout: 10_000 });
+      assert.equal(await rail.getAttribute("data-empty"), "true");
+      assert.equal(await rail.evaluate((el) => el.childElementCount), 0);
       assert.equal(
-        await rail.getAttribute("data-empty"),
-        "true",
-        "rail must start data-empty=true",
+        await page.getByTestId("view-mode-stage-loop").count(),
+        0,
+        "legacy StageLoopView tab switcher must not exist",
       );
       assert.equal(
-        await rail.evaluate((el) => el.childElementCount),
+        await page.getByTestId("docked-todo-tracker").count(),
         0,
-        "empty rail must contain 0 DOM children",
+        "docked Todo tracker must remain invisible when idle",
       );
 
       // Dispatch arena-compare workflow through public Secretary message endpoint
@@ -436,7 +493,6 @@ try {
       );
       assert.equal(sendRes.status, 200, `dispatch failed: ${JSON.stringify(sendRes.data)}`);
 
-      // Wait for workflow to settle into waiting_human with 2 verified branches
       const settledRun = await waitUntil(
         async () => {
           const res = await apiJson(
@@ -453,130 +509,138 @@ try {
       arenaRunId = settledRun.id;
       assert.equal(settledRun.branches.length, 2, "expected 2 candidate branches");
 
-      // Sidebar denoising: 0 workflow internal subagent threads in nav-worker-*, 1 active workflow row
+      // Left sidebar red line: 0 workflow internal subagent threads AND 0 workflow run rows in sidebar!
       assert.equal(
         await page.locator('[data-testid^="nav-worker-"]').count(),
         0,
-        "workflow internal subagent threads must never appear in left sidebar",
+        "workflow internal subagents must never appear in left sidebar",
       );
-      await page.getByTestId(`sidebar-workflow-${arenaRunId}`).waitFor({ state: "visible" });
-
-      // Open Single-Track 2D StageLoopView: top action bar with HH:mm:ss, 0 legacy 1D dot matrix
-      await page.getByTestId("view-mode-stage-loop").click();
-      const topBar = page.getByTestId("workflow-top-action-bar");
-      await topBar.waitFor({ state: "visible", timeout: 10_000 });
-      const topBarText = (await topBar.textContent()) ?? "";
-      assert(/\d{2}:\d{2}:\d{2}/.test(topBarText), `expected HH:mm:ss in top bar: ${topBarText}`);
       assert.equal(
-        await page.locator('[data-testid^="stage-row-"]').count(),
+        await page.locator('[data-testid^="sidebar-workflow-"]').count(),
         0,
-        "legacy 1D dot-matrix stage rows must be completely removed",
+        "one-off WorkflowRun instances must never be hung in left sidebar",
       );
 
-      const canvas = page.getByTestId("workflow-topology-canvas");
-      await canvas.waitFor({ state: "visible", timeout: 10_000 });
-      await page.getByTestId("workflow-lane-branch_1").waitFor({ state: "visible" });
-      await page.getByTestId("workflow-lane-branch_2").waitFor({ state: "visible" });
+      // Inline 2D micro-topology card (.ui-alpc) inside single stream
+      const wfBlock = page.getByTestId(`inline-workflow-${arenaRunId}`);
+      await wfBlock.waitFor({ state: "visible", timeout: 10_000 });
+      await waitUntil(
+        async () => (await wfBlock.getAttribute("data-workflow-status")) === "waiting_human",
+        { timeoutMs: 10_000, label: "inline workflow waiting_human DOM update" },
+      );
 
-      const passedStamps = await canvas.locator('[data-verify-status="passed"]').count();
-      assert(passedStamps >= 2, `expected >= 2 passed VerifyGate stamps, got ${passedStamps}`);
-
-      // Click a VerifyGate node on the 2D canvas -> StageNodeDrawer displays VerifyGate stdout logs
-      await canvas.locator('[data-node-kind="verify_gate"]').first().click();
-      const nodeDrawer = page.getByTestId("stage-node-drawer");
-      await nodeDrawer.waitFor({ state: "visible", timeout: 5_000 });
-      const stdoutEl = nodeDrawer.getByTestId("node-verify-stdout");
-      await stdoutEl.waitFor({ state: "visible", timeout: 5_000 });
+      const passedNodes = await wfBlock.locator('[data-node-status="passed"]').count();
       assert(
-        ((await stdoutEl.textContent()) ?? "").includes("ARENA_VERIFY_OK"),
-        "node drawer must render VerifyGate stdout logs",
+        passedNodes >= 2,
+        `expected >= 2 passed nodes in inline 2D topology, got ${passedNodes}`,
       );
-      await nodeDrawer.getByTestId("close-stage-drawer-btn").click();
 
-      // Click a task node on the 2D canvas -> StageNodeDrawer shows collapsed dispatch instruction block
-      await canvas.locator('[data-node-kind="task"]').first().click();
-      await nodeDrawer.waitFor({ state: "visible", timeout: 5_000 });
-      const dispatchDetails = nodeDrawer.getByTestId("node-dispatch-instruction");
-      await dispatchDetails.waitFor({ state: "visible", timeout: 5_000 });
+      // Read-only docked Todo tracker above composer emerges for active multi-step workflow
+      const dockedTodo = page.getByTestId("docked-todo-tracker");
+      await dockedTodo.waitFor({ state: "visible", timeout: 8_000 });
       assert.equal(
-        await dispatchDetails.getAttribute("open"),
-        null,
-        "node dispatch instruction block must be collapsed by default",
+        await dockedTodo.locator('input[type="checkbox"]').count(),
+        0,
+        "docked Todo tracker must be strictly read-only with zero interactive checkboxes",
       );
-      await dispatchDetails.locator("summary").click();
-      const dispatchContent = nodeDrawer.getByTestId("node-dispatch-instruction-content");
-      await dispatchContent.waitFor({ state: "visible", timeout: 5_000 });
+
+      // Click a verify_gate node -> inline tray displays ARENA_VERIFY_OK stdout
+      const verifyNode = settledRun.blueprint.nodes.find((n) => n.kind === "verify_gate");
+      assert(verifyNode, "arena-compare blueprint must contain verify_gate node");
+      await wfBlock.getByTestId(`workflow-node-${verifyNode.nodeId}`).click();
+      const verifyTray = wfBlock.getByTestId(`workflow-node-detail-${verifyNode.nodeId}`);
+      await verifyTray.waitFor({ state: "visible", timeout: 5_000 });
       assert(
-        ((await dispatchContent.textContent()) ?? "").includes("TAG_E2E_ARENA"),
-        "node dispatch instruction block must render sanitized prompt text",
+        ((await verifyTray.textContent()) ?? "").includes("ARENA_VERIFY_OK"),
+        "inline node tray must render VerifyGate stdout logs",
       );
-      await nodeDrawer.getByTestId("close-stage-drawer-btn").click();
+      await wfBlock.getByTestId(`workflow-node-${verifyNode.nodeId}`).click();
+
+      // Click a task node -> inline tray shows sanitized prompt
+      const taskNode = settledRun.blueprint.nodes.find((n) => n.kind === "task");
+      assert(taskNode, "arena-compare blueprint must contain task node");
+      await wfBlock.getByTestId(`workflow-node-${taskNode.nodeId}`).click();
+      const taskTray = wfBlock.getByTestId(`workflow-node-detail-${taskNode.nodeId}`);
+      await taskTray.waitFor({ state: "visible", timeout: 5_000 });
+      assert(
+        ((await taskTray.textContent()) ?? "").includes("TAG_E2E_ARENA"),
+        "inline node tray must render sanitized prompt text",
+      );
+      await wfBlock.getByTestId(`workflow-node-${taskNode.nodeId}`).click();
 
       // I1: Real workspace on disk MUST remain completely untouched before promotion
       assert.equal(await readFile(join(wsArena, "src", "app.mjs"), "utf8"), INITIAL_APP);
       assert.equal(existsSync(join(wsArena, "src", "alpha-notes.md")), false);
       assert.equal(existsSync(join(wsArena, "src", "beta-report.md")), false);
 
-      return `runId=${arenaRunId}, 2 parallel lanes + ${passedStamps} passed VerifyGate stamps, disk untouched (I1)`;
+      return `runId=${arenaRunId}, inline .ui-alpc (${passedNodes} passed nodes) + read-only docked Todo + untouched disk (I1)`;
     },
   );
 
-  // Check 2: Exactly 1 aggregated AttentionRail card -> click inspect -> WorkflowCompareDrawer scoreboard
+  // Check 2: Single aggregated DecisionInbox triage entry jumps to inline empirical branch compare
   await runCheck(
     2,
-    "Single aggregated AttentionRail card jumps to WorkflowCompareDrawer scoreboard",
+    "Single aggregated DecisionInbox triage entry jumps to inline empirical branch comparison",
     async () => {
-      await page.getByTestId("view-mode-chat").click();
-      const rail = page.getByTestId("desk-right-rail");
-      await waitUntil(async () => (await rail.getAttribute("data-empty")) === "false", {
-        timeoutMs: 10_000,
-        label: "attention rail populated",
-      });
+      const inbox = page.getByTestId("decision-inbox");
+      await inbox.waitFor({ state: "visible", timeout: 10_000 });
 
-      const cards = rail.locator('[data-testid^="attention-item-"]');
+      const inboxItems = inbox.locator('[data-testid^="decision-inbox-item-"]');
       assert.equal(
-        await cards.count(),
+        await inboxItems.count(),
         1,
-        "multi-branch arena join must render exactly 1 aggregated Attention card (not 2)",
+        "multi-branch arena join must aggregate into 1 DecisionInbox triage entry (not 2)",
       );
 
-      const inspectBtn = rail.getByTestId("attention-inspect-workflow-btn");
-      await inspectBtn.waitFor({ state: "visible", timeout: 5_000 });
-      await inspectBtn.click();
+      // Choice rail stays empty because workflow comparison is rendered directly inline on .ui-alpc
+      assert.equal(await page.getByTestId("desk-right-rail").getAttribute("data-empty"), "true");
 
-      // Jumps straight to StageLoopView with WorkflowCompareDrawer open for this run
-      const drawer = page.getByTestId("workflow-compare-drawer");
-      await drawer.waitFor({ state: "visible", timeout: 10_000 });
-      assert.equal(await drawer.getAttribute("data-workflow-run-id"), arenaRunId);
+      await inbox.locator('[data-testid^="decision-inbox-jump-"]').first().click();
 
-      const card1 = drawer.getByTestId("workflow-branch-card-branch_1");
-      const card2 = drawer.getByTestId("workflow-branch-card-branch_2");
+      const compareDeck = page.getByTestId(`workflow-compare-${arenaRunId}`);
+      await compareDeck.waitFor({ state: "visible", timeout: 10_000 });
+
+      // Secretary stream aggregation guard: switching bottom composer dispatch target must NOT hide historical workflow blocks
+      await page.getByTestId("composer-topic-select").click();
+      await page.getByTestId("composer-topic-opt-topic-aux").click();
+      assert.equal(
+        await page.getByTestId("composer-topic-select").getAttribute("data-topic-id"),
+        "topic-aux",
+      );
+      assert.equal(
+        await compareDeck.isVisible(),
+        true,
+        "Secretary stream must retain all non-archived workflows when composer target topic changes",
+      );
+      await page.getByTestId("composer-topic-select").click();
+      await page.getByTestId("composer-topic-opt-topic-arena").click();
+
+      const card1 = compareDeck.getByTestId("workflow-branch-card-branch_1");
+      const card2 = compareDeck.getByTestId("workflow-branch-card-branch_2");
       await card1.waitFor({ state: "visible" });
       await card2.waitFor({ state: "visible" });
 
       const text1 = (await card1.textContent()) ?? "";
       const text2 = (await card2.textContent()) ?? "";
-      assert(text1.includes("2 个"), `branch_1 card should show 2 changed files: ${text1}`);
-      assert(text2.includes("2 个"), `branch_2 card should show 2 changed files: ${text2}`);
+      assert(text1.includes("变更 2 文件"), `branch_1 card should show 2 changed files: ${text1}`);
+      assert(text2.includes("变更 2 文件"), `branch_2 card should show 2 changed files: ${text2}`);
       assert(/\+\d+/.test(text1) && /-\d+/.test(text1), `branch_1 missing +/- stats: ${text1}`);
       assert(/\+\d+/.test(text2) && /-\d+/.test(text2), `branch_2 missing +/- stats: ${text2}`);
 
-      return "1 aggregated card -> drawer opened with both branches tabular scoreboard stats";
+      return "1 aggregated DecisionInbox card -> jumped to inline empirical compare with tabular +/- stats";
     },
   );
 
-  // Check 3: Live branch diff switching + Light/Dark screenshots + DESIGN.md programmatic audit
+  // Check 3: Live right-pane branch diff switching + Light/Dark screenshots + affectUI Clean visual & CJK letter-spacing=0 audit
   await runCheck(
     3,
-    "Live branch diff switching, Light/Dark screenshots & DESIGN.md visual invariants",
+    "Live right-pane branch diff switching, Light/Dark screenshots & affectUI Clean visual invariants",
     async () => {
-      const drawer = page.getByTestId("workflow-compare-drawer");
+      const compareDeck = page.getByTestId(`workflow-compare-${arenaRunId}`);
       const diffView = page.getByTestId("branch-diff-view");
 
-      // Click Branch 1's src/app.mjs -> verify Branch 1 diff lines & VerifyGate receipt excerpt
-      await drawer
-        .locator('[data-testid="workflow-branch-file-branch_1"][data-file-path="src/app.mjs"]')
-        .click();
+      // Click Branch 1's src/app.mjs -> verify Branch 1 diff lines & VerifyGate receipt excerpt in single right ContextInspector
+      await compareDeck.getByTestId("branch-diff-trigger-branch_1-src/app.mjs").click();
       await diffView.waitFor({ state: "visible", timeout: 10_000 });
       await waitUntil(async () => (await diffView.getAttribute("data-branch-key")) === "branch_1", {
         timeoutMs: 10_000,
@@ -592,9 +656,7 @@ try {
       );
 
       // Click Branch 2's src/app.mjs -> verify live switch to Branch 2 diff lines & receipt excerpt
-      await drawer
-        .locator('[data-testid="workflow-branch-file-branch_2"][data-file-path="src/app.mjs"]')
-        .click();
+      await compareDeck.getByTestId("branch-diff-trigger-branch_2-src/app.mjs").click();
       await waitUntil(async () => (await diffView.getAttribute("data-branch-key")) === "branch_2", {
         timeoutMs: 10_000,
         label: "branch_2 diff loaded",
@@ -614,27 +676,29 @@ try {
         `branch_2 receipt excerpt mismatch: ${receipt2}`,
       );
 
-      // Audit Light theme (#f8f8f8) + capture full-window screenshot
-      await page.getByTestId("theme-option-light").click();
-      await waitUntil(
-        () => page.evaluate(() => document.documentElement.dataset.theme === "light"),
-        { timeoutMs: 5_000, label: "light theme active" },
+      // Audit Light theme (#ffffff canvas / #fcfcfc sidebar) + capture full-window screenshot
+      await ensureThemeMode(page, "light");
+      await page.waitForTimeout(120);
+      const lightAudit = await auditCleanDesignInvariants(
+        page,
+        "light",
+        "rgb(255, 255, 255)",
+        "rgb(252, 252, 252)",
       );
-      await page.waitForTimeout(150);
-      const lightAudit = await auditDesignInvariants(page, "light", "rgb(248, 248, 248)");
       await snap(page, "workflow-parallel-diff-light.png");
 
-      // Audit Dark theme (#0e0e10) + capture full-window screenshot (identical viewport)
-      await page.getByTestId("theme-option-dark").click();
-      await waitUntil(
-        () => page.evaluate(() => document.documentElement.dataset.theme === "dark"),
-        { timeoutMs: 5_000, label: "dark theme active" },
+      // Audit Dark theme (#0c0c0d canvas / #111113 sidebar) + capture full-window screenshot
+      await ensureThemeMode(page, "dark");
+      await page.waitForTimeout(120);
+      const darkAudit = await auditCleanDesignInvariants(
+        page,
+        "dark",
+        "rgb(12, 12, 13)",
+        "rgb(17, 17, 19)",
       );
-      await page.waitForTimeout(150);
-      const darkAudit = await auditDesignInvariants(page, "dark", "rgb(14, 14, 16)");
       await snap(page, "workflow-parallel-diff-dark.png");
 
-      // Also verify zero horizontal viewport overflow at standard 1440x900 desktop viewport
+      // Verify zero horizontal viewport overflow at standard 1440x900 desktop viewport
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.waitForTimeout(100);
       const narrowOverflow = await page.evaluate(() => ({
@@ -650,7 +714,7 @@ try {
       // Verify prefers-reduced-motion: reduce honored cleanly
       await page.emulateMedia({ reducedMotion: "reduce" });
       const reducedMs = await page.evaluate(() => {
-        const btn = document.querySelector(".wf-promote-btn");
+        const btn = document.querySelector('[data-testid="promote-branch-branch_2"]');
         if (!btn) return -1;
         const raw = getComputedStyle(btn).transitionDuration.split(",")[0]?.trim() ?? "1s";
         return raw.endsWith("ms") ? Number.parseFloat(raw) : Number.parseFloat(raw) * 1000;
@@ -660,66 +724,52 @@ try {
         `prefers-reduced-motion must clamp transition duration <= 1ms, got ${reducedMs}ms`,
       );
       await page.emulateMedia({ reducedMotion: "no-preference" });
-      await page.getByTestId("theme-option-light").click();
+      await ensureThemeMode(page, "light");
 
-      return `branch_1->branch_2 live diff OK; light=${lightAudit.shellBg} dark=${darkAudit.shellBg} overflow=0 gradients=0 reducedMotion=${reducedMs}ms`;
+      return `branch_1->branch_2 live diff OK; light=${lightAudit.canvasBg} dark=${darkAudit.canvasBg} CJK-spacing=0 gradients=0 reducedMotion=${reducedMs}ms`;
     },
   );
 
-  // Check 4: Promote Branch 2 -> completed status, Quiet Rail empty, disk matches Branch 2 byte-for-byte
+  // Check 4: Promote Branch 2 -> completed status, diff auto-cleared, docked Todo auto-hidden, DecisionInbox & rail empty, disk matches Branch 2
   await runCheck(
     4,
-    "Promote branch_2 atomically updates disk, completes workflow & empties Quiet Rail",
+    "Promote branch_2 atomically updates disk, clears diff, hides docked Todo & empties DecisionInbox",
     async () => {
-      const promoteBtn = page.locator(
-        '[data-testid="promote-workflow-branch-btn"][data-branch-key="branch_2"]',
-      );
-      await promoteBtn.waitFor({ state: "visible", timeout: 5_000 });
+      const promoteBtn = page.getByTestId("promote-branch-branch_2");
+      await promoteBtn.scrollIntoViewIfNeeded();
       await promoteBtn.click();
 
-      // Workflow run moves to completed and branch_2 card shows promoted state
-      const card2 = page.getByTestId("workflow-branch-card-branch_2");
-      await waitUntil(async () => (await card2.getAttribute("data-promoted")) === "true", {
-        timeoutMs: 15_000,
-        label: "branch_2 promoted in UI",
-      });
-
-      const wfAfter = await apiJson(
-        running.origin,
-        token,
-        "/api/v1/desk/projects/topic-arena?view=workflows",
+      const wfBlock = page.getByTestId(`inline-workflow-${arenaRunId}`);
+      await waitUntil(
+        async () => (await wfBlock.getAttribute("data-workflow-status")) === "completed",
+        { timeoutMs: 15_000, label: "inline workflow completed" },
       );
-      assert.equal(wfAfter.status, 200);
-      const completedRun = wfAfter.data.workflowRuns.find((r) => r.id === arenaRunId);
-      assert.equal(completedRun?.status, "completed", "workflow run must move to completed");
 
-      // Branch diff preview auto-cleared after successful promotion
+      // Branch diff preview, DecisionInbox, and docked Todo tracker all auto-clear on completion
       assert.equal(
         await page.getByTestId("branch-diff-view").count(),
         0,
         "branch-diff-view must auto-clear after promotion succeeds",
       );
-
-      // Return to chat view -> completed workflow collapses into "历史作业" in sidebar & Quiet Rail empties
-      await page.getByTestId("view-mode-chat").click();
-      await page
-        .getByTestId("sidebar-history-workflows-toggle-topic-arena")
-        .waitFor({ state: "visible", timeout: 5_000 });
       assert.equal(
-        await page.getByTestId(`sidebar-workflow-${arenaRunId}`).count(),
+        await page.getByTestId("docked-todo-tracker").count(),
         0,
-        "completed workflow must move out of active sidebar rows into collapsible history",
+        "docked Todo tracker must auto-hide once all workflow steps complete",
+      );
+      assert.equal(
+        await page.getByTestId("decision-inbox").count(),
+        0,
+        "DecisionInbox must render nothing once all blockers clear",
       );
       const rail = page.getByTestId("desk-right-rail");
-      await waitUntil(async () => (await rail.getAttribute("data-empty")) === "true", {
-        timeoutMs: 10_000,
-        label: "attention rail returns to empty",
-      });
-      assert.equal(
-        await rail.evaluate((el) => el.childElementCount),
-        0,
-        "rail must have 0 children after workflow promotion",
-      );
+      assert.equal(await rail.getAttribute("data-empty"), "true");
+      assert.equal(await rail.evaluate((el) => el.childElementCount), 0);
+
+      // Merged workflow block now displays inline Checkpoint anchor!
+      await wfBlock
+        .locator('[data-testid^="checkpoint-anchor-"]')
+        .first()
+        .waitFor({ state: "visible", timeout: 8_000 });
 
       // Real workspace files on disk match Branch 2 byte-for-byte (and Branch 1 file absent)
       assert.equal(await readFile(join(wsArena, "src", "app.mjs"), "utf8"), BRANCH_2_APP);
@@ -737,30 +787,29 @@ try {
         `unexpected browser page errors: ${pageErrors.join(" | ")}`,
       );
 
-      return "workflow completed, Quiet Rail empty (0 children), disk matches branch_2 byte-for-byte, 0 console/page errors";
+      return "workflow completed, inline checkpoint anchored, docked Todo & DecisionInbox auto-hidden, disk matches branch_2 byte-for-byte";
     },
   );
 
-  // Check 5: Clicking completed or running workflow in sidebar keeps 2D canvas unobstructed (no auto CompareDrawer)
+  // Check 5: Completed & active running workflows coexist inline in stream + composer preset capsule + cancel running workflow
   await runCheck(
     5,
-    "Clicking completed or running workflow in sidebar opens 2D canvas without CompareDrawer",
+    "Completed & running workflows coexist inline with docked Todo re-emerging & clean cancel",
     async () => {
-      await page.getByTestId("sidebar-history-workflows-toggle-topic-arena").click();
-      const historyItem = page.getByTestId(`sidebar-history-workflow-${arenaRunId}`);
-      await historyItem.waitFor({ state: "visible", timeout: 5_000 });
-      await historyItem.click();
+      // Composer preset capsule offers all 4 workflow presets
+      await page.getByTestId("workflow-preset-trigger").click();
+      await page.getByTestId("workflow-preset-opt-arena-compare").waitFor({ state: "visible" });
+      await page.getByTestId("workflow-preset-opt-tdd-critic-loop").waitFor({ state: "visible" });
+      await page.getByTestId("workflow-preset-opt-parallel-research").waitFor({ state: "visible" });
+      await page.getByTestId("workflow-preset-opt-normal").click();
 
-      await page
-        .getByTestId("workflow-topology-canvas")
-        .waitFor({ state: "visible", timeout: 10_000 });
       assert.equal(
-        await page.getByTestId("workflow-compare-drawer").count(),
+        await page.getByTestId(`workflow-compare-${arenaRunId}`).count(),
         0,
-        "clicking a completed workflow from sidebar must not auto-open CompareDrawer",
+        "completed workflow must not display active branch chooser cards",
       );
 
-      // Dispatch a running workflow and click it from active sidebar list
+      // Dispatch a 2-node running workflow -> renders inline, left sidebar stays clean, docked Todo re-emerges
       const runDispatch = await apiJson(running.origin, token, "/api/v1/desk/actions", {
         method: "POST",
         body: JSON.stringify({
@@ -779,8 +828,23 @@ try {
                 sandboxMode: "readonly_shared",
                 promptTemplate: "TAG_E2E_RUNNING_HOLD",
               },
+              {
+                kind: "task",
+                nodeId: "summarize_step",
+                title: "汇总巡检结论",
+                agentType: "scout",
+                sandboxMode: "readonly_shared",
+                promptTemplate: "汇总结论",
+              },
             ],
-            edges: [],
+            edges: [
+              {
+                kind: "next",
+                edgeId: "e_hold_sum",
+                fromNodeId: "hold_step",
+                toNodeId: "summarize_step",
+              },
+            ],
           },
         }),
       });
@@ -791,25 +855,24 @@ try {
       );
       const runningRunId = runDispatch.data.workflowRun.id;
 
-      await page.getByTestId("view-mode-chat").click();
-      const activeSidebarWf = page.getByTestId(`sidebar-workflow-${runningRunId}`);
-      await activeSidebarWf.waitFor({ state: "visible", timeout: 10_000 });
-      await activeSidebarWf.locator("button").first().click();
-
-      await page
-        .getByTestId("workflow-topology-canvas")
-        .waitFor({ state: "visible", timeout: 10_000 });
+      const runningBlock = page.getByTestId(`inline-workflow-${runningRunId}`);
+      await runningBlock.waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await runningBlock.getAttribute("data-workflow-status"), "running");
       assert.equal(
-        await page.getByTestId("workflow-compare-drawer").count(),
+        await page.locator('[data-testid^="nav-worker-"]').count(),
         0,
-        "clicking a running workflow from sidebar must not auto-open CompareDrawer",
+        "running workflow subagents must never appear in left sidebar",
       );
+      await page.getByTestId("docked-todo-tracker").waitFor({ state: "visible", timeout: 8_000 });
 
-      const cancelRes = await apiJson(running.origin, token, "/api/v1/desk/actions", {
-        method: "POST",
-        body: JSON.stringify({ action: "cancel_workflow", workflowRunId: runningRunId }),
-      });
-      assert.equal(cancelRes.status, 200);
+      // Cancel directly via inline button -> transitions away from running & hides docked Todo
+      await runningBlock.getByTestId(`cancel-workflow-${runningRunId}`).click();
+      await waitUntil(
+        async () => (await runningBlock.getAttribute("data-workflow-status")) === "cancelled",
+        { timeoutMs: 10_000, label: "inline workflow cancelled" },
+      );
+      await page.getByTestId("docked-todo-tracker").waitFor({ state: "detached", timeout: 8_000 });
+
       assert.equal(
         consoleErrors.length,
         0,
@@ -817,7 +880,7 @@ try {
       );
       assert.equal(pageErrors.length, 0, `unexpected page errors: ${pageErrors.join(" | ")}`);
 
-      return `completed=${arenaRunId} & running=${runningRunId} opened clean 2D canvas without auto CompareDrawer`;
+      return `completed=${arenaRunId} & running=${runningRunId} rendered inline (0 sidebar clutter), docked Todo tracked & auto-hid on cancel`;
     },
   );
 } finally {

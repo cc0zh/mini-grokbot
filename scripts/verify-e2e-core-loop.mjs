@@ -28,7 +28,7 @@ import {
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
-import { createStageDrawerActions } from "./verify/ui-actions.mjs";
+import { createDeskStreamActions } from "./verify/ui-actions.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
@@ -74,18 +74,6 @@ async function startDelayedSearchFixture(delayMs = 650) {
   };
 }
 
-async function resolveAllOpenReviews(page) {
-  for (let i = 0; i < 6; i += 1) {
-    const btn = page.locator('[data-testid^="rail-resolve-"]:not([disabled])').first();
-    if ((await btn.count()) === 0) break;
-    const testId = await btn.getAttribute("data-testid");
-    await btn.click();
-    if (testId) {
-      await page.getByTestId(testId).waitFor({ state: "detached", timeout: 10_000 });
-    }
-  }
-}
-
 ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { createService } = await import("../dist/transport/service.js");
@@ -95,9 +83,11 @@ const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-e2e-core-"));
 const dbPath = join(tempDir, "core-loop.sqlite");
 const researchDir = join(tempDir, "research");
 const interviewDir = join(tempDir, "interview");
+const sandboxRoot = join(tempDir, "sandboxes");
 const token = `core-token-${randomUUID().slice(0, 8)}`;
 
 await mkdir(researchDir, { recursive: true });
+await mkdir(sandboxRoot, { recursive: true });
 await mkdir(join(interviewDir, "jd"), { recursive: true });
 await mkdir(join(interviewDir, "resume"), { recursive: true });
 await writeFile(
@@ -113,6 +103,7 @@ await writeFile(join(interviewDir, "resume", "v1.md"), "# 简历 v1\n初始项�
     accessToken: token,
     env: {
       ...TEST_LIVE_ENV,
+      DESK_SANDBOX_ROOT: sandboxRoot,
       DESK_DISABLE_SCHEDULE_RUNNER: "1",
       DESK_DISABLE_WATCHDOG: "1",
     },
@@ -192,12 +183,12 @@ try {
         if (userStr.includes('kind="worker_handback"')) {
           await sseText(res, "已接收旁路交回同步：分布式滑窗+Lua脚本。后续会延续这些调整推进。");
         } else if (userStr.includes("notes/storage.md") || userStr.includes("个人项目调研")) {
-          await sseText(res, "后台任务已完成，notes/storage.md 已更新并可供验收。", {
+          await sseText(res, "后台任务已完成，notes/storage.md 已更新并可供查阅。", {
             delayMs: 15,
             chunkSize: 6,
           });
         } else if (userStr.includes("resume/v1.md") || userStr.includes("优化简历 v1")) {
-          await sseText(res, "简历优化已完成，已生成阶段进度与 Checkpoint。");
+          await sseText(res, "简历优化已完成，已生成存档点 Checkpoint。");
         } else {
           await sseText(res, "后台任务已完成，产物已更新。");
         }
@@ -319,20 +310,10 @@ try {
             },
           },
         ]);
-      } else if (toolText.includes('"stage":"简历"') && !userStr.includes("再加一条压测数字")) {
-        await sseToolCalls(res, [
-          {
-            name: "write_project_file",
-            arguments: {
-              path: "resume/v1.md",
-              content: "# 简历 v2\n已补充量化的多 Agent 调度性能指标。\n",
-            },
-          },
-        ]);
       } else if (userStr.includes("再加一条压测数字")) {
         await sseText(res, "已直通更新 resume/v1.md，新增压测 P99 指标。");
       } else if (userStr.includes("resume/v1.md")) {
-        await sseText(res, "已完成 resume/v1.md 优化与「简历」阶段推进。");
+        await sseText(res, "已完成 resume/v1.md 优化与 v2 版本落地。");
       } else if (userStr.includes("notes/round2.md")) {
         await sseText(res, "已完成第二轮追问要点编写。");
       } else if (userStr.includes("分布式滑窗+Lua脚本")) {
@@ -363,6 +344,10 @@ try {
 
     if (userStr.includes("resume/v1.md")) {
       await sseToolCalls(res, [
+        {
+          name: "read_project_file",
+          arguments: { path: "jd/backend-jd.md" },
+        },
         {
           name: "write_project_file",
           arguments: {
@@ -434,9 +419,10 @@ try {
     ]);
   });
 
-  searchFixture = await startDelayedSearchFixture(650);
+  searchFixture = await startDelayedSearchFixture(1050);
   running = await startChild(dbPath, token, {
     ...fixture.env,
+    DESK_SANDBOX_ROOT: sandboxRoot,
     WEB_SEARCH_ENDPOINT: searchFixture.endpoint,
     DESK_OPEN_DRY_RUN: "1",
   });
@@ -448,585 +434,701 @@ try {
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
+  const deskUi = createDeskStreamActions(page);
 
-  // Check 1: Quiet rail, <500ms async send, live SSE streaming & approval dispatch golden loop.
-  await runCheck(1, "安静右栏、<500ms 异步受理、实时 SSE 流式直播与派发审批闭环", async () => {
-    await loginDeskPage(page, running.origin, token);
+  // Check 1: Quiet single-stream rail, <500ms async send, live SSE streaming & De-OA unread auto-clear.
+  await runCheck(
+    1,
+    "安静单流选择栏、<500ms 异步受理、实时 SSE 流式直播与完活未读自动消点（De-OA）",
+    async () => {
+      await loginDeskPage(page, running.origin, token);
 
-    await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId("desk-center").waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId("desk-right-rail").waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId("topic-item-topic-research").waitFor({ state: "visible" });
-    await page.getByTestId("topic-item-topic-interview").waitFor({ state: "visible" });
+      await page.getByTestId("desk-left-sidebar").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("desk-center").waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("desk-right-rail").waitFor({ state: "attached", timeout: 10_000 });
+      await page.getByTestId("sidebar-topic-topic-research").waitFor({ state: "visible" });
+      await page.getByTestId("sidebar-topic-topic-interview").waitFor({ state: "visible" });
 
-    const emptyRail = await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="desk-right-rail"]');
-      return {
-        dataEmpty: el?.getAttribute("data-empty"),
-        children: el?.children.length ?? -1,
-        text: el?.textContent?.trim() ?? "ERR",
-      };
-    });
-    assert.equal(emptyRail.dataEmpty, "true");
-    assert.equal(emptyRail.children, 0, "right rail must render 0 child nodes when idle");
-    assert.equal(emptyRail.text, "", "right rail must render empty text when idle");
-    await snap(page, "01-quiet-empty-rail.png");
-
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-research").click();
-    await page
-      .getByTestId("desk-input")
-      .fill("请先发确认卡再派发：调研本地状态持久层选型并写入 notes/storage.md");
-
-    const postPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/v1/desk/sessions/secretary/messages") &&
-        res.request().method() === "POST",
-    );
-    const t0 = Date.now();
-    await page.getByTestId("desk-send-btn").click();
-    const postRes = await postPromise;
-    const postMs = Date.now() - t0;
-    assert.equal(postRes.status(), 200, "POST sendMessage must return 200");
-    assert(postMs < 500, `POST sendMessage should return in <500ms, got ${postMs}ms`);
-
-    const approvalCard = page.locator('[data-testid^="approval-card-"]').first();
-    await approvalCard.waitFor({ state: "visible", timeout: 10_000 });
-    const approvalCardAttr = await approvalCard.getAttribute("data-testid");
-    assert(approvalCardAttr, "approval card testid must be present");
-    const dispatchCardId = approvalCardAttr.replace("approval-card-", "");
-
-    const railItem = page.getByTestId(`attention-item-${dispatchCardId}`);
-    await railItem.waitFor({ state: "visible" });
-    assert.equal(await railItem.getAttribute("data-attention-type"), "APPROVAL_DISPATCH");
-
-    // Approve via right rail button [data-testid^="rail-approve-"]
-    await page.getByTestId(`rail-approve-${dispatchCardId}`).click();
-    await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
-
-    // Live Worker progress indicator while tools are running
-    const liveIndicator = page.getByTestId("live-activity-indicator").first();
-    await liveIndicator.waitFor({ state: "visible", timeout: 8_000 });
-    await page.waitForFunction(
-      () =>
-        [...document.querySelectorAll('[data-testid="live-activity-indicator"]')].some(
-          (el) => (el.textContent?.trim().length ?? 0) > 0,
-        ),
-      null,
-      { timeout: 8_000 },
-    );
-    await snap(page, "02-live-progress-and-stream.png");
-
-    // Wait for Worker completion, collapsed <desk-updates> bar, and Secretary summary
-    const doneCapsule = page.locator('[data-testid^="worker-capsule-"][data-state="done"]').first();
-    await doneCapsule.waitFor({ state: "visible", timeout: 15_000 });
-
-    const updatesBar = page.locator('[data-testid^="desk-updates-bar-"]').first();
-    await updatesBar.waitFor({ state: "visible", timeout: 15_000 });
-    const updatesAttr = await updatesBar.getAttribute("data-testid");
-    const updatesMsgId = updatesAttr?.replace("desk-updates-bar-", "") ?? "";
-    assert.equal(
-      await page.locator(`[data-testid="desk-updates-detail-${updatesMsgId}"]`).count(),
-      0,
-      "desk-updates detail must stay collapsed by default",
-    );
-
-    await page.waitForFunction(
-      () =>
-        (document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "").includes(
-          "notes/storage.md 已更新并可供验收",
-        ),
-      null,
-      { timeout: 10_000 },
-    );
-
-    const storagePath = join(researchDir, "notes", "storage.md");
-    assert(existsSync(storagePath), "notes/storage.md must be written to workspace");
-    const storageContent = await readFile(storagePath, "utf8");
-    assert(storageContent.includes("SQLite WAL"), "notes/storage.md must contain worker output");
-
-    // Verify SSE lifecycle + tool activity + text delta events
-    const eventTypes = new Set(sseCollector.events.map((e) => e.event));
-    assert(eventTypes.has("desk.run_started"), "SSE must emit desk.run_started");
-    assert(eventTypes.has("desk.tool_activity"), "SSE must emit desk.tool_activity");
-    assert(eventTypes.has("desk.text_delta"), "SSE must emit desk.text_delta");
-    assert(eventTypes.has("desk.run_finished"), "SSE must emit desk.run_finished");
-    const startedTools = sseCollector.events.filter(
-      (e) => e.event === "desk.tool_activity" && e.data.phase === "started",
-    ).length;
-    const finishedTools = sseCollector.events.filter(
-      (e) => e.event === "desk.tool_activity" && e.data.phase === "finished",
-    ).length;
-    assert(
-      startedTools >= 2 && finishedTools >= 2,
-      `expected >=2 started & finished tool events, got ${startedTools}/${finishedTools}`,
-    );
-
-    // Resolve READY_FOR_REVIEW card -> rail returns empty
-    const readyReview = page.locator('[data-attention-type="READY_FOR_REVIEW"]').first();
-    await readyReview.waitFor({ state: "visible", timeout: 10_000 });
-    const reviewId = (await readyReview.getAttribute("data-testid"))?.replace(
-      "attention-item-",
-      "",
-    );
-    assert(reviewId, "READY_FOR_REVIEW attention item id must exist");
-    await page.getByTestId(`rail-resolve-${reviewId}`).click();
-    await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
-
-    sseCollector.stop();
-    return `send=${postMs}ms, SSE tool_activity=${startedTools}/${finishedTools}, wrote notes/storage.md, rail restored empty`;
-  });
-
-  // Check 2: Two-layer dispatch prompt, silent cancel, bypass takeover & handback.
-  await runCheck(2, "两层直派指令、静默取消确认卡、旁路接管退避与交回续接", async () => {
-    // 2a) Multi-turn setup + direct dispatch bar carrying both turns' constraints
-    const dispatchCountBefore = await page.locator('[data-testid^="dispatch-bar-"]').count();
-    const updatesCountBefore = await page.locator('[data-testid^="desk-updates-bar-"]').count();
-
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-interview").click();
-    await page
-      .getByTestId("desk-input")
-      .fill("下周二后端面试重点考 Redis 令牌桶限流和高并发熔断，先同步背景");
-    await page.getByTestId("desk-send-btn").click();
-    await page.waitForFunction(() =>
-      (document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "").includes(
-        "已记下这部分背景",
-      ),
-    );
-    assert.equal(await page.locator('[data-testid^="dispatch-bar-"]').count(), dispatchCountBefore);
-
-    await page.getByTestId("desk-input").fill("行，加上 SQLite 乐观锁对比，帮我产出冲刺笔记");
-    await page.getByTestId("desk-send-btn").click();
-
-    await page.waitForFunction(
-      (expected) => document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
-      dispatchCountBefore + 1,
-      { timeout: 10_000 },
-    );
-    const dispatchBar = page.locator('[data-testid^="dispatch-bar-"]').last();
-    const dispatchAttr = await dispatchBar.getAttribute("data-testid");
-    assert(dispatchAttr, "dispatch bar must render");
-    const dispatchBarMsgId = dispatchAttr.replace("dispatch-bar-", "");
-    interviewWorkerId = (await dispatchBar.getAttribute("data-worker-id")) ?? "";
-    assert(interviewWorkerId, "dispatch bar must carry workerSessionId");
-
-    // Prompt panel collapsed by default -> expand and verify multi-turn constraints
-    assert.equal(
-      await page.locator(`[data-testid="dispatch-prompt-panel-${dispatchBarMsgId}"]`).count(),
-      0,
-      "dispatch prompt panel must start collapsed",
-    );
-    await page.getByTestId(`dispatch-toggle-prompt-${dispatchBarMsgId}`).click();
-    const promptPanel = page.getByTestId(`dispatch-prompt-panel-${dispatchBarMsgId}`);
-    await promptPanel.waitFor({ state: "visible" });
-    const promptText = (await promptPanel.textContent()) ?? "";
-    assert(
-      promptText.includes("Redis 令牌桶限流") &&
-        promptText.includes("高并发熔断") &&
-        promptText.includes("SQLite 乐观锁对比") &&
-        promptText.includes("notes/sprint.md"),
-      `expanded prompt must synthesize multi-turn constraints, got: ${promptText}`,
-    );
-
-    await page
-      .locator(`[data-testid="worker-capsule-${interviewWorkerId}"][data-state="done"]`)
-      .waitFor({ state: "visible", timeout: 12_000 });
-    await page.waitForFunction(
-      (expected) =>
-        document.querySelectorAll('[data-testid^="desk-updates-bar-"]').length >= expected,
-      updatesCountBefore + 1,
-      { timeout: 10_000 },
-    );
-    await resolveAllOpenReviews(page);
-    await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
-
-    // 2b) Silent cancel of APPROVAL_DISPATCH without timeline spam
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-research").click();
-    await page.getByTestId("desk-input").fill("请先发确认卡再派发：调研边缘缓存架构");
-    await page.getByTestId("desk-send-btn").click();
-
-    const cancelCard = page.locator('[data-testid^="approval-card-"]').first();
-    await cancelCard.waitFor({ state: "visible", timeout: 10_000 });
-    const cancelCardId = (await cancelCard.getAttribute("data-testid"))?.replace(
-      "approval-card-",
-      "",
-    );
-    assert(cancelCardId, "approval card for cancel flow must exist");
-    const countBeforeCancel = await page
-      .locator('[data-testid="secretary-timeline"] ol > li')
-      .count();
-
-    await page.getByTestId(`rail-cancel-${cancelCardId}`).click();
-    await cancelCard.waitFor({ state: "detached", timeout: 8_000 });
-    await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
-    await page.waitForTimeout(350);
-    assert.equal(
-      await page.locator('[data-testid="secretary-timeline"] ol > li').count(),
-      countBeforeCancel,
-      "canceled approval card must stay silent with zero extra timeline bubbles",
-    );
-
-    // 2b-ii) Secretary iron-rule UI banner: forbidden direct tool attempt surfaces tool-gate-blocked-banner
-    await page
-      .getByTestId("desk-input")
-      .fill("别派 Worker，请你亲自用 web_search 搜索并直接 write_project_file 写结果");
-    await page.getByTestId("desk-send-btn").click();
-    const blockedBanner = page.getByTestId("tool-gate-blocked-banner");
-    await blockedBanner.waitFor({ state: "visible", timeout: 10_000 });
-    const blockedText = (await blockedBanner.textContent()) ?? "";
-    assert(
-      blockedText.includes("secretary_tool_forbidden"),
-      `expected secretary_tool_forbidden in tool-gate-blocked-banner, got: ${blockedText}`,
-    );
-    await page.waitForFunction(() =>
-      (document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "").includes(
-        "已遵守秘书只调度不直操工具的铁律",
-      ),
-    );
-
-    // 2c) Live single-turn human preemption on Worker -> Focus Lease + worker_human_busy backoff -> non-sticky release to done
-    holdHumanWorkerTurn = true;
-    releaseHeldHumanTurn = null;
-    await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
-    await page.getByTestId("worker-control-bar").waitFor({ state: "visible" });
-    await page
-      .getByTestId("desk-input")
-      .fill("我自己来补充：把限流方案改成优先讲分布式滑窗+Lua脚本，并更新 notes/sprint.md");
-    await page.getByTestId("desk-send-btn").click();
-
-    await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="running"]', {
-      timeout: 10_000,
-    });
-    const holdDeadline = Date.now() + 8_000;
-    while (!releaseHeldHumanTurn && Date.now() < holdDeadline) {
-      await delay(40);
-    }
-    assert(releaseHeldHumanTurn, "human worker turn must be active in flight");
-    await snap(page, "03-human-preemption.png");
-
-    // Schedule dispatch backoff while human turn holds Focus Lease & active owner_kind='human' run
-    const schedCreate = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "create",
-        topicId: "topic-interview",
-        kind: "recurring",
-        cronExpr: "0 9 * * *",
-        taskPrompt: "定时巡检面试冲刺进度",
-      }),
-    });
-    assert.equal(schedCreate.status, 201, "schedule creation must succeed");
-    const scheduleId = schedCreate.data.id;
-    assert(scheduleId, "created schedule must return id");
-    const schedLeaseRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
-      method: "POST",
-      body: JSON.stringify({ action: "run", scheduleId }),
-    });
-    assert.equal(schedLeaseRun.status, 200);
-    assert.equal(schedLeaseRun.data.executed, false, "schedule must back off under focus lease");
-    assert.equal(schedLeaseRun.data.reason, "focus_lease_active");
-
-    const dbClearLease = new DatabaseSync(dbPath);
-    try {
-      dbClearLease.exec("PRAGMA busy_timeout = 5000;");
-      dbClearLease
-        .prepare("UPDATE topics SET focus_expires_at_ms = NULL WHERE id = 'topic-interview'")
-        .run();
-    } finally {
-      dbClearLease.close();
-    }
-    const schedBusyRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
-      method: "POST",
-      body: JSON.stringify({ action: "run", scheduleId }),
-    });
-    assert.equal(schedBusyRun.status, 200);
-    assert.equal(
-      schedBusyRun.data.executed,
-      false,
-      "schedule must back off during active human turn",
-    );
-    assert.equal(
-      schedBusyRun.data.reason,
-      "worker_human_busy",
-      "schedule backoff reason must be worker_human_busy",
-    );
-    await apiJson(running.origin, token, "/api/v1/desk/schedules", {
-      method: "POST",
-      body: JSON.stringify({ action: "delete", scheduleId }),
-    });
-
-    // Secretary dispatch backoff while worker has active human turn
-    await page.getByTestId("back-to-secretary-btn").click();
-    await page.waitForSelector('[data-testid="secretary-timeline"][data-session-id="secretary"]', {
-      timeout: 10_000,
-    });
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-interview").click();
-    const dispatchesBeforeBackoff = await page.locator('[data-testid^="dispatch-bar-"]').count();
-    await page.getByTestId("desk-input").fill("继续帮我追加一版系统设计题库");
-    await page.getByTestId("desk-send-btn").click();
-
-    await page.waitForFunction(() =>
-      (document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "").includes(
-        "已强制退避",
-      ),
-    );
-    assert.equal(
-      sawSecretaryTakeoverBackoff,
-      true,
-      "server dispatch_worker must return worker_human_busy to Secretary",
-    );
-    assert.equal(
-      await page.locator('[data-testid^="dispatch-bar-"]').count(),
-      dispatchesBeforeBackoff,
-      "secretary must emit 0 new dispatch bars during active human turn",
-    );
-    assert.equal(
-      await page.locator('[data-testid^="approval-card-"]').count(),
-      0,
-      "secretary must emit 0 approval cards during active human turn",
-    );
-
-    // 2d) Release human turn -> settles cleanly to done (non-sticky) -> Secretary dispatch resumes immediately
-    holdHumanWorkerTurn = false;
-    releaseHeldHumanTurn?.();
-    await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
-    await page.waitForFunction(
-      () =>
-        (document.querySelector('[data-testid="worker-timeline"]')?.textContent ?? "").includes(
-          "已按你的要求原地更新冲刺笔记",
-        ),
-      null,
-      { timeout: 10_000 },
-    );
-    await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="done"]', {
-      timeout: 10_000,
-    });
-    const dbAfterHumanTurn = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const row = dbAfterHumanTurn
-        .prepare("SELECT worker_state FROM threads WHERE id = ?")
-        .get(interviewWorkerId);
       assert.equal(
-        row?.worker_state,
-        "done",
-        "human foreground turn on worker must settle cleanly to done (non-sticky)",
+        await page.getByTestId("view-mode-stage-loop").count(),
+        0,
+        "legacy topbar view switcher (对话 | 阶段闭环) must be completely removed",
       );
-    } finally {
-      dbAfterHumanTurn.close();
-    }
 
-    await page.getByTestId("back-to-secretary-btn").click();
-    await page.waitForSelector('[data-testid="secretary-timeline"][data-session-id="secretary"]', {
-      timeout: 10_000,
-    });
-    const dispatchesBeforeResume = await page.locator('[data-testid^="dispatch-bar-"]').count();
-    const updatesBeforeResume = await page.locator('[data-testid^="desk-updates-bar-"]').count();
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-interview").click();
-    await page.getByTestId("desk-input").fill("已交回，结合刚才旁路调整继续整理第二轮追问要点");
-    await page.getByTestId("desk-send-btn").click();
+      const emptyRail = await page.evaluate(() => {
+        const el = document.querySelector('[data-testid="desk-right-rail"]');
+        return {
+          dataEmpty: el?.getAttribute("data-empty"),
+          children: el?.children.length ?? -1,
+          text: el?.textContent?.trim() ?? "ERR",
+        };
+      });
+      assert.equal(emptyRail.dataEmpty, "true");
+      assert.equal(emptyRail.children, 0, "choice rail must render 0 child nodes when idle");
+      assert.equal(emptyRail.text, "", "choice rail must render empty text when idle");
+      await snap(page, "01-quiet-empty-rail.png");
 
-    await page.waitForFunction(
-      (expected) => document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
-      dispatchesBeforeResume + 1,
-      { timeout: 10_000 },
-    );
-    await page.waitForFunction(
-      (expected) =>
-        document.querySelectorAll('[data-testid^="desk-updates-bar-"]').length >= expected,
-      updatesBeforeResume + 1,
-      { timeout: 15_000 },
-    );
-    await page
-      .locator(`[data-testid="worker-capsule-${interviewWorkerId}"][data-state="done"]`)
-      .waitFor({ state: "visible", timeout: 12_000 });
-    assert(
-      existsSync(join(interviewDir, "notes", "round2.md")),
-      "resumed worker after handback must write notes/round2.md",
-    );
-    await resolveAllOpenReviews(page);
+      // Left sidebar collapse via Ctrl+\ and expand via topbar button
+      await page.keyboard.press("Control+Backslash");
+      await page.getByTestId("desk-left-sidebar").waitFor({ state: "detached", timeout: 5_000 });
+      await page.getByTestId("expand-sidebar-btn").waitFor({ state: "visible", timeout: 5_000 });
+      await page.getByTestId("expand-sidebar-btn").click();
+      await page.getByTestId("desk-left-sidebar").waitFor({ state: "visible", timeout: 5_000 });
 
-    return "expanded multi-turn prompt -> silent cancel -> tool-gate blocked banner -> takeover backoff (secretary+schedule) -> handback resumed notes/round2.md";
-  });
+      await deskUi.selectTopic("topic-research");
+      await page
+        .getByTestId("chat-composer-input")
+        .fill("请先发确认卡再派发：调研本地状态持久层选型并写入 notes/storage.md");
 
-  // Check 3: Auto Checkpoint Explain provenance & Standalone Session rolling handoff.
-  await runCheck(3, "自动 Checkpoint Explain 溯源、独立会话滚动交接与长线直通续跑", async () => {
-    const dispatchCountBefore = await page.locator('[data-testid^="dispatch-bar-"]').count();
-    const updatesCountBefore = await page.locator('[data-testid^="desk-updates-bar-"]').count();
+      const postPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes("/api/v1/desk/sessions/secretary/messages") &&
+          res.request().method() === "POST",
+      );
+      const t0 = Date.now();
+      await page.getByTestId("chat-send-btn").click();
+      const postRes = await postPromise;
+      const postMs = Date.now() - t0;
+      assert.equal(postRes.status(), 200, "POST sendMessage must return 200");
+      assert(postMs < 500, `POST sendMessage should return in <500ms, got ${postMs}ms`);
 
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-interview").click();
-    await page.getByTestId("desk-input").fill("优化简历 v1，对照 JD 重写并进入简历阶段");
-    await page.getByTestId("desk-send-btn").click();
+      const approvalCard = page.locator('[data-testid^="approval-card-"]').first();
+      await approvalCard.waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(await approvalCard.getAttribute("data-attention-type"), "APPROVAL_DISPATCH");
+      const approvalCardAttr = await approvalCard.getAttribute("data-testid");
+      assert(approvalCardAttr, "approval card testid must be present");
+      const dispatchCardId = approvalCardAttr.replace("approval-card-", "");
 
-    await page.waitForFunction(
-      (expected) => document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
-      dispatchCountBefore + 1,
-      { timeout: 10_000 },
-    );
-    const bar = page.locator('[data-testid^="dispatch-bar-"]').last();
-    resumeWorkerId = (await bar.getAttribute("data-worker-id")) ?? "";
-    assert(resumeWorkerId, "long-running dispatch bar must expose workerSessionId");
+      await page.getByTestId(`approve-dispatch-${dispatchCardId}`).click();
+      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]', {
+        state: "attached",
+      });
 
-    await page
-      .locator(`[data-testid="worker-capsule-${resumeWorkerId}"][data-state="done"]`)
-      .waitFor({ state: "visible", timeout: 12_000 });
-    await page.waitForFunction(
-      (expected) =>
-        document.querySelectorAll('[data-testid^="desk-updates-bar-"]').length >= expected,
-      updatesCountBefore + 1,
-      { timeout: 10_000 },
-    );
+      // Strict per-thread liveStream isolation: running worker must NOT cross-talk into Secretary's live-stream-tail
+      const runningWorkerNav = page
+        .locator('[data-testid^="nav-worker-"][data-worker-state="running"]')
+        .first();
+      await runningWorkerNav.waitFor({ state: "visible", timeout: 8_000 });
+      assert.equal(
+        await page.getByTestId("live-stream-tail").count(),
+        0,
+        "Secretary stream must not borrow background worker liveStreams",
+      );
 
-    // Open workspace sidebar -> preview resume/v1.md v2 -> verify Checkpoint Explain provenance
-    await page.getByTestId("toggle-workspace-panel-btn").click();
-    await page.getByTestId("workspace-sidebar").waitFor({ state: "visible", timeout: 10_000 });
-    await page.getByTestId("workspace-refresh-btn").click();
-    await page.getByTestId("workspace-file-resume/v1.md").click();
-    await page.waitForFunction(() =>
-      (
-        document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
-      ).includes("简历 v2"),
-    );
+      // Entering the running coworker renders live-stream-tail on its own thread; return to Secretary before completion to observe De-OA unread dot
+      await runningWorkerNav.click();
+      const liveTail = page.getByTestId("live-stream-tail");
+      await liveTail.waitFor({ state: "visible", timeout: 8_000 });
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="live-stream-tail"]')?.textContent?.trim().length ??
+            0) > 0,
+        null,
+        { timeout: 8_000 },
+      );
+      await snap(page, "02-live-progress-and-stream.png");
+      await page.getByTestId("nav-secretary").click();
+      await page.waitForSelector('[data-testid="desk-topbar"][data-active-thread="secretary"]');
 
-    await page.getByTestId("file-explain-btn").click();
-    await page.getByTestId("file-explain-panel").waitFor({ state: "visible", timeout: 10_000 });
-    await page.waitForFunction(() => {
-      const txt = document.querySelector('[data-testid="file-explain-panel"]')?.textContent ?? "";
-      return txt.includes("resume/v1.md") || txt.includes("优化简历 v1") || txt.includes("简历");
-    });
-    await snap(page, "04-checkpoint-explain.png");
-    await page.getByTestId("close-workspace-sidebar-btn").click();
+      // Wait for Worker completion, collapsed execution unit bar, and Secretary summary
+      const doneWorkerNav = page
+        .locator('[data-testid^="nav-worker-"][data-worker-state="done"]')
+        .first();
+      await doneWorkerNav.waitFor({ state: "visible", timeout: 15_000 });
+      const researchWorkerTestId = await doneWorkerNav.getAttribute("data-testid");
+      assert(researchWorkerTestId, "research worker nav row must render");
 
-    // Snapshot main secretary turn count before switching into a fresh standalone session.
-    mainSecretaryTurnCount = collectTurns(running.stdout()).filter(
-      (t) => t.role === "secretary",
-    ).length;
+      const execBar = page.locator('[data-has-updates="true"]').first();
+      await execBar.waitFor({ state: "visible", timeout: 15_000 });
+      assert.equal(
+        await page.locator('[data-testid^="exec-detail-"]').count(),
+        0,
+        "execution unit detail must stay collapsed by default",
+      );
 
-    // Secretary Rolling Handoff + Coworker Roster Creation
-    await page.getByTestId("session-handoff-btn").click();
-    await page.getByTestId("session-handoff-banner").waitFor({
-      state: "visible",
-      timeout: 10_000,
-    });
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+            "notes/storage.md 已更新并可供查阅",
+          ),
+        null,
+        { timeout: 10_000 },
+      );
 
-    // Long-running task direct follow-up bypasses Secretary LLM completely
-    const secTurnsBefore = collectTurns(running.stdout()).filter(
-      (t) => t.role === "secretary",
-    ).length;
+      const storagePath = join(researchDir, "notes", "storage.md");
+      assert(existsSync(storagePath), "notes/storage.md must be written to workspace");
+      const storageContent = await readFile(storagePath, "utf8");
+      assert(storageContent.includes("SQLite WAL"), "notes/storage.md must contain worker output");
 
-    await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
-    await page.getByTestId("worker-control-bar").waitFor({ state: "visible" });
-    await page.getByTestId("desk-input").fill("再加一条压测数字到 resume/v1.md");
-    await page.getByTestId("desk-send-btn").click();
+      // Verify SSE lifecycle + tool activity + text delta events
+      const eventTypes = new Set(sseCollector.events.map((e) => e.event));
+      assert(eventTypes.has("desk.run_started"), "SSE must emit desk.run_started");
+      assert(eventTypes.has("desk.tool_activity"), "SSE must emit desk.tool_activity");
+      assert(eventTypes.has("desk.text_delta"), "SSE must emit desk.text_delta");
+      assert(eventTypes.has("desk.run_finished"), "SSE must emit desk.run_finished");
+      const startedTools = sseCollector.events.filter(
+        (e) => e.event === "desk.tool_activity" && e.data.phase === "started",
+      ).length;
+      const finishedTools = sseCollector.events.filter(
+        (e) => e.event === "desk.tool_activity" && e.data.phase === "finished",
+      ).length;
+      assert(
+        startedTools >= 2 && finishedTools >= 2,
+        `expected >=2 started & finished tool events, got ${startedTools}/${finishedTools}`,
+      );
 
-    await page.waitForFunction(
-      () =>
-        (document.querySelector('[data-testid="worker-timeline"]')?.textContent ?? "").includes(
-          "已直通更新 resume/v1.md",
+      // De-OA Verification: READY_FOR_REVIEW NEVER renders an approval sign-off card;
+      // it only shows a quiet unread dot on left sidebar, and clicking into the coworker silently auto-clears it!
+      assert.equal(
+        await page.locator('[data-attention-type="READY_FOR_REVIEW"]').count(),
+        0,
+        "De-OA red line: READY_FOR_REVIEW must never render a mandatory review sign-off card",
+      );
+      assert.equal(
+        await page.getByTestId("desk-right-rail").getAttribute("data-empty"),
+        "true",
+        "choice rail must remain physically empty when worker completes",
+      );
+      await page.waitForSelector(`[data-testid="${researchWorkerTestId}"][data-unread="true"]`, {
+        timeout: 8_000,
+      });
+      await page.getByTestId("topic-unread-dot-topic-research").waitFor({ state: "visible" });
+
+      await page.getByTestId(researchWorkerTestId).click();
+      await page.waitForSelector(`[data-testid="${researchWorkerTestId}"][data-unread="false"]`, {
+        timeout: 10_000,
+      });
+      await page
+        .getByTestId("topic-unread-dot-topic-research")
+        .waitFor({ state: "detached", timeout: 10_000 });
+
+      await page.getByTestId("nav-secretary").click();
+      await page.waitForSelector('[data-testid="desk-topbar"][data-active-thread="secretary"]');
+
+      sseCollector.stop();
+      return `send=${postMs}ms, SSE tool_activity=${startedTools}/${finishedTools}, wrote notes/storage.md, De-OA unread dot auto-cleared`;
+    },
+  );
+
+  // Check 2: Two-layer dispatch prompt, silent cancel, tool-gate banner, takeover backoff & handback.
+  await runCheck(
+    2,
+    "两层直派指令折叠披露、静默跳过确认卡、越权拦截横幅、旁路接管退避与交回续接",
+    async () => {
+      const dispatchCountBefore = await page.locator('[data-testid^="dispatch-bar-"]').count();
+
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.sendChatMessage("下周二后端面试重点考 Redis 令牌桶限流和高并发熔断，先同步背景");
+      await page.waitForFunction(() =>
+        (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+          "已记下这部分背景",
         ),
-      null,
-      { timeout: 10_000 },
-    );
-
-    const secTurnsAfter = collectTurns(running.stdout()).filter(
-      (t) => t.role === "secretary",
-    ).length;
-    assert.equal(
-      secTurnsAfter,
-      secTurnsBefore,
-      "long_running direct follow-up must bypass Secretary LLM completely",
-    );
-
-    const v3Content = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
-    assert(
-      v3Content.includes("# 简历 v3") && v3Content.includes("压测 P99 < 15ms"),
-      "direct follow-up must update resume/v1.md to v3",
-    );
-    await snap(page, "05-long-running-direct-followup.png");
-    await resolveAllOpenReviews(page);
-
-    return `worker=${resumeWorkerId} auto checkpoint explained; standalone handoff active; v3 updated with 0 extra secretary turns`;
-  });
-
-  // Check 4: Stage Loop closure ledger, "你的原话 ↗" jump-back & synchronized Rewind.
-  await runCheck(4, "阶段闭环台账、「你的原话 ↗」跳回与同步 Rewind（文件+上下文）", async () => {
-    assert(resumeWorkerId, "resumeWorkerId required for Stage Loop verification");
-    // Verify glass-box turn receipts step bar + true sender_kind badges on Coworker timeline
-    await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
-    await page.locator('[data-testid^="turn-receipts-"]').first().waitFor({ state: "visible" });
-    assert(
-      (await page.locator('[data-sender-kind="secretary"]').count()) >= 1,
-      "Secretary dispatch message must render sender_kind=secretary",
-    );
-    assert(
-      (await page.locator('[data-sender-kind="user"]').count()) >= 1,
-      "Direct human follow-up message must render sender_kind=user",
-    );
-    assert(
-      (await page.locator('[data-sender-kind="coworker"]').count()) >= 1,
-      "Coworker reply must render sender_kind=coworker",
-    );
-
-    const stageUi = createStageDrawerActions(page);
-    await stageUi.openCoworkerCheckpointDrawer(resumeWorkerId);
-    await snap(page, "06-stage-loop-and-drawer.png");
-
-    // Jump back to original user utterance
-    await stageUi.jumpToOrigin();
-    await page.waitForFunction(() => {
-      const msgs = [...document.querySelectorAll("[data-message-id]")];
-      return msgs.some(
-        (el) =>
-          (el.textContent ?? "").includes("优化简历 v1") && Boolean(el.querySelector(".ring-2")),
       );
-    });
+      assert.equal(
+        await page.locator('[data-testid^="dispatch-bar-"]').count(),
+        dispatchCountBefore,
+      );
 
-    // Re-open checkpoint drawer & trigger synchronized files_and_context Rewind (v3 -> v2)
-    await stageUi.openCoworkerCheckpointDrawer(resumeWorkerId);
+      await deskUi.sendChatMessage("行，加上 SQLite 乐观锁对比，帮我产出冲刺笔记");
 
-    const rewindResPromise = page.waitForResponse((res) => {
-      if (!res.url().includes("/api/v1/desk/actions") || res.request().method() !== "POST") {
-        return false;
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
+        dispatchCountBefore + 1,
+        { timeout: 10_000 },
+      );
+      const dispatchBar = page.locator('[data-testid^="dispatch-bar-"]').last();
+      const msgId = (await dispatchBar.getAttribute("data-message-id")) ?? "";
+      assert(msgId, "dispatch bar must expose data-message-id");
+      interviewWorkerId = (await dispatchBar.getAttribute("data-worker-id")) ?? "";
+      assert(interviewWorkerId, "dispatch bar must carry workerSessionId");
+
+      // Prompt detail collapsed by default -> expand and verify synthesized multi-turn constraints
+      assert.equal(
+        await page.locator(`[data-testid="exec-detail-${msgId}"]`).count(),
+        0,
+        "execution detail panel must start collapsed",
+      );
+      await dispatchBar.locator('[data-testid^="exec-toggle-"]').click();
+      const promptPanel = dispatchBar.locator('[data-testid^="exec-detail-"]');
+      await promptPanel.waitFor({ state: "visible" });
+      const promptText = (await promptPanel.textContent()) ?? "";
+      assert(
+        promptText.includes("Redis 令牌桶限流") &&
+          promptText.includes("高并发熔断") &&
+          promptText.includes("SQLite 乐观锁对比") &&
+          promptText.includes("notes/sprint.md"),
+        `expanded prompt must synthesize multi-turn constraints, got: ${promptText}`,
+      );
+
+      await page
+        .locator(`[data-testid="nav-worker-${interviewWorkerId}"][data-worker-state="done"]`)
+        .waitFor({ state: "visible", timeout: 12_000 });
+
+      // 2b) Silent skip of APPROVAL_DISPATCH creates zero persisted DB timeline turns
+      await deskUi.selectTopic("topic-research");
+      await deskUi.sendChatMessage("请先发确认卡再派发：调研边缘缓存架构");
+
+      const cancelCard = page.locator('[data-testid^="approval-card-"]').first();
+      await cancelCard.waitFor({ state: "visible", timeout: 10_000 });
+      const cancelCardId = (await cancelCard.getAttribute("data-testid"))?.replace(
+        "approval-card-",
+        "",
+      );
+      assert(cancelCardId, "approval card for cancel flow must exist");
+      const persistedBeforeCancel = await page
+        .locator('[data-testid="stream-timeline"] [data-message-id]')
+        .count();
+
+      await page.getByTestId(`cancel-dispatch-${cancelCardId}`).click();
+      await cancelCard.waitFor({ state: "detached", timeout: 8_000 });
+      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]', {
+        state: "attached",
+      });
+      await page.waitForTimeout(300);
+      assert.equal(
+        await page.locator('[data-testid="stream-timeline"] [data-message-id]').count(),
+        persistedBeforeCancel,
+        "skipping approval card must emit zero extra persisted LLM timeline turns",
+      );
+
+      // 2b-ii) Secretary iron-rule UI banner: forbidden direct tool attempt surfaces tool-gate-blocked-banner
+      await deskUi.sendChatMessage(
+        "别派 Worker，请你亲自用 web_search 搜索并直接 write_project_file 写结果",
+      );
+      const blockedBanner = page.getByTestId("tool-gate-blocked-banner");
+      await blockedBanner.waitFor({ state: "visible", timeout: 10_000 });
+      const blockedText = (await blockedBanner.textContent()) ?? "";
+      assert(
+        blockedText.includes("secretary_tool_forbidden"),
+        `expected secretary_tool_forbidden in tool-gate-blocked-banner, got: ${blockedText}`,
+      );
+      await page.waitForFunction(() =>
+        (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+          "已遵守秘书只调度不直操工具的铁律",
+        ),
+      );
+
+      // 2c) Live single-turn human preemption on Worker -> Focus Lease + worker_human_busy backoff
+      holdHumanWorkerTurn = true;
+      releaseHeldHumanTurn = null;
+      await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
+      await page.waitForSelector(
+        `[data-testid="desk-topbar"][data-active-thread="${interviewWorkerId}"]`,
+      );
+      await deskUi.sendChatMessage(
+        "我自己来补充：把限流方案改成优先讲分布式滑窗+Lua脚本，并更新 notes/sprint.md",
+      );
+
+      await page.waitForSelector('[data-testid="desk-topbar"][data-worker-state="running"]', {
+        timeout: 10_000,
+      });
+      assert.equal(
+        ((await page.getByTestId("topbar-stop-worker-btn").textContent()) ?? "").trim(),
+        "停止运行",
+        "topbar stopWorker button label must read 停止运行",
+      );
+      const holdDeadline = Date.now() + 8_000;
+      while (!releaseHeldHumanTurn && Date.now() < holdDeadline) {
+        await delay(40);
       }
-      const postData = res.request().postData() ?? "";
-      return postData.includes('"rewind_checkpoint"') && !postData.includes('"dryRun":true');
-    });
-    const v2RewindBtn = page
-      .getByTestId("stage-node-drawer")
-      .locator("div.rounded-xl", { hasText: "已完成 resume/v1.md 优化" })
-      .locator('[data-testid^="drawer-rewind-"]')
-      .first();
-    await v2RewindBtn.scrollIntoViewIfNeeded();
-    await v2RewindBtn.click();
-    await page.getByTestId("drawer-rewind-confirm-panel").waitFor({ state: "visible" });
-    await snap(page, "07-rewind-confirm-panel.png");
-    const confirmBtn = page.getByTestId("drawer-rewind-confirm-btn");
-    await confirmBtn.scrollIntoViewIfNeeded();
-    await confirmBtn.click();
-    const rewindRes = await rewindResPromise;
-    await page.waitForFunction(() => {
-      const text = document.querySelector('[data-testid="stage-node-drawer"]')?.textContent ?? "";
-      return text.includes("回退至检查点");
-    });
-    assert.equal(rewindRes.status(), 200, "rewind checkpoint API must return 200");
-    const rewindBody = await rewindRes.json();
-    assert.equal(rewindBody.mode, "files_and_context", "rewind mode must be files_and_context");
-    assert(
-      (rewindBody.excludedMessageCount ?? 0) >= 1,
-      `synchronized rewind must exclude post-checkpoint context messages, got ${rewindBody.excludedMessageCount}`,
-    );
+      assert(releaseHeldHumanTurn, "human worker turn must be active in flight");
+      await snap(page, "03-human-preemption.png");
 
-    const restored = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
-    assert(
-      restored.includes("# 简历 v2") && !restored.includes("压测 P99 < 15ms"),
-      `expected resume/v1.md restored to v2, got: ${restored}`,
-    );
-    return `stage drawer -> origin jump-back highlighted -> synchronized rewind (${rewindBody.excludedMessageCount} context msgs excluded, resume/v1.md v3->v2)`;
-  });
+      // Schedule dispatch backoff while human turn holds Focus Lease & active owner_kind='human' run
+      const schedCreate = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "create",
+          topicId: "topic-interview",
+          kind: "recurring",
+          cronExpr: "0 9 * * *",
+          taskPrompt: "定时巡检面试冲刺进度",
+        }),
+      });
+      assert.equal(schedCreate.status, 201, "schedule creation must succeed");
+      const scheduleId = schedCreate.data.id;
+      assert(scheduleId, "created schedule must return id");
+      const schedLeaseRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
+        method: "POST",
+        body: JSON.stringify({ action: "run", scheduleId }),
+      });
+      assert.equal(schedLeaseRun.status, 200);
+      assert.equal(schedLeaseRun.data.executed, false, "schedule must back off under focus lease");
+      assert.equal(schedLeaseRun.data.reason, "focus_lease_active");
+
+      const dbClearLease = new DatabaseSync(dbPath);
+      try {
+        dbClearLease.exec("PRAGMA busy_timeout = 5000;");
+        dbClearLease
+          .prepare("UPDATE topics SET focus_expires_at_ms = NULL WHERE id = 'topic-interview'")
+          .run();
+      } finally {
+        dbClearLease.close();
+      }
+      const schedBusyRun = await apiJson(running.origin, token, "/api/v1/desk/schedules", {
+        method: "POST",
+        body: JSON.stringify({ action: "run", scheduleId }),
+      });
+      assert.equal(schedBusyRun.status, 200);
+      assert.equal(
+        schedBusyRun.data.executed,
+        false,
+        "schedule must back off during active human turn",
+      );
+      assert.equal(schedBusyRun.data.reason, "worker_human_busy");
+      await apiJson(running.origin, token, "/api/v1/desk/schedules", {
+        method: "POST",
+        body: JSON.stringify({ action: "delete", scheduleId }),
+      });
+
+      // Secretary dispatch backoff while worker has active human turn
+      await page.getByTestId("nav-secretary").click();
+      await page.waitForSelector('[data-testid="stream-timeline"][data-session-id="secretary"]', {
+        timeout: 10_000,
+      });
+      await deskUi.selectTopic("topic-interview");
+      const dispatchesBeforeBackoff = await page.locator('[data-testid^="dispatch-bar-"]').count();
+      await deskUi.sendChatMessage("继续帮我追加一版系统设计题库");
+
+      await page.waitForFunction(() =>
+        (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+          "已强制退避",
+        ),
+      );
+      assert.equal(
+        sawSecretaryTakeoverBackoff,
+        true,
+        "server dispatch_worker must return worker_human_busy to Secretary",
+      );
+      assert.equal(
+        await page.locator('[data-testid^="dispatch-bar-"]').count(),
+        dispatchesBeforeBackoff,
+        "secretary must emit 0 new dispatch bars during active human turn",
+      );
+      assert.equal(
+        await page.locator('[data-testid^="approval-card-"]').count(),
+        0,
+        "secretary must emit 0 approval cards during active human turn",
+      );
+
+      // 2d) Release human turn -> settles cleanly to done -> Secretary dispatch resumes immediately
+      holdHumanWorkerTurn = false;
+      releaseHeldHumanTurn?.();
+      await page.getByTestId(`nav-worker-${interviewWorkerId}`).click();
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+            "已按你的要求原地更新冲刺笔记",
+          ),
+        null,
+        { timeout: 10_000 },
+      );
+      await page.waitForSelector('[data-testid="desk-topbar"][data-worker-state="done"]', {
+        timeout: 10_000,
+      });
+
+      const dbAfterHumanTurn = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const row = dbAfterHumanTurn
+          .prepare("SELECT worker_state FROM threads WHERE id = ?")
+          .get(interviewWorkerId);
+        assert.equal(
+          row?.worker_state,
+          "done",
+          "human foreground turn on worker must settle cleanly to done (non-sticky)",
+        );
+      } finally {
+        dbAfterHumanTurn.close();
+      }
+
+      await page.getByTestId("nav-secretary").click();
+      await page.waitForSelector('[data-testid="stream-timeline"][data-session-id="secretary"]', {
+        timeout: 10_000,
+      });
+      const dispatchesBeforeResume = await page.locator('[data-testid^="dispatch-bar-"]').count();
+      const updatesBeforeResume = await page.locator('[data-has-updates="true"]').count();
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.sendChatMessage("已交回，结合刚才旁路调整继续整理第二轮追问要点");
+
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
+        dispatchesBeforeResume + 1,
+        { timeout: 10_000 },
+      );
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-has-updates="true"]').length >= expected,
+        updatesBeforeResume + 1,
+        { timeout: 15_000 },
+      );
+      await page
+        .locator(`[data-testid="nav-worker-${interviewWorkerId}"][data-worker-state="done"]`)
+        .waitFor({ state: "visible", timeout: 15_000 });
+      assert(
+        existsSync(join(interviewDir, "notes", "round2.md")),
+        "resumed worker after handback must write notes/round2.md",
+      );
+
+      return "expanded multi-turn prompt -> silent skip -> tool-gate blocked banner -> takeover backoff (secretary+schedule) -> handback resumed notes/round2.md";
+    },
+  );
+
+  // Check 3: Single right ContextInspector file provenance reverse-jump & expand, rolling handoff & direct follow-up.
+  await runCheck(
+    3,
+    "右侧唯一检视器因果溯源反向高亮展开工具组、上下文窗口滚动交接与长线直通续跑",
+    async () => {
+      const dispatchCountBefore = await page.locator('[data-testid^="dispatch-bar-"]').count();
+      const updatesCountBefore = await page.locator('[data-has-updates="true"]').count();
+
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.sendChatMessage("优化简历 v1，对照 JD 重写并进入简历阶段");
+
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelectorAll('[data-testid^="dispatch-bar-"]').length >= expected,
+        dispatchCountBefore + 1,
+        { timeout: 10_000 },
+      );
+      const bar = page.locator('[data-testid^="dispatch-bar-"]').last();
+      resumeWorkerId = (await bar.getAttribute("data-worker-id")) ?? "";
+      assert(resumeWorkerId, "long-running dispatch bar must expose workerSessionId");
+
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-has-updates="true"]').length >= expected,
+        updatesCountBefore + 1,
+        { timeout: 15_000 },
+      );
+      await page
+        .locator(`[data-testid="nav-worker-${resumeWorkerId}"][data-worker-state="done"]`)
+        .waitFor({ state: "visible", timeout: 15_000 });
+
+      // Open right ContextInspector -> preview resume/v1.md v2 -> causal provenance reverse-jump
+      await deskUi.openFilesInspector();
+      await page.getByTestId("workspace-refresh-btn").click();
+      await page.getByTestId("workspace-file-resume/v1.md").click();
+      await page.waitForFunction(() =>
+        (
+          document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
+        ).includes("简历 v2"),
+      );
+
+      await deskUi.jumpFromFileProvenance("resume/v1.md");
+      // Provenance jump switches to coworker stream, highlights block, and only highlights/expands the matching ToolCallCard
+      await page.waitForSelector(
+        `[data-testid="desk-topbar"][data-active-thread="${resumeWorkerId}"]`,
+        { timeout: 10_000 },
+      );
+      await page
+        .locator('[data-testid^="tool-receipt-"]')
+        .first()
+        .waitFor({ state: "visible", timeout: 8_000 });
+      assert.equal(
+        await page.locator('[data-testid^="tool-receipt-"]').count(),
+        2,
+        "expected 2 tool receipts in the turn (read_project_file + write_project_file)",
+      );
+      assert.equal(
+        await page.locator('[data-testid^="tool-receipt-"][data-highlighted]').count(),
+        1,
+        "only the tool receipt touching resume/v1.md may be highlighted blue",
+      );
+      assert.equal(
+        await page.locator('[data-testid^="tool-receipt-"][data-open]').count(),
+        1,
+        "only the tool receipt touching resume/v1.md should auto-expand",
+      );
+
+      // Right-pane provenance "回退到此版" must open left CheckpointAnchorBar rewind preview instead of blindly rewinding disk
+      await page
+        .getByTestId("file-explain-panel")
+        .locator('[data-testid^="explain-rewind-"]')
+        .first()
+        .click();
+      const rewindPanel = page.locator('[data-testid^="checkpoint-rewind-panel-"]').first();
+      await rewindPanel.waitFor({ state: "visible", timeout: 8_000 });
+      const diskStillV2 = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
+      assert(
+        diskStillV2.includes("# 简历 v2"),
+        "clicking 回退到此版 in provenance must open rewind preview panel without blindly mutating disk",
+      );
+      await snap(page, "04-checkpoint-explain-reverse-jump.png");
+      await rewindPanel.getByRole("button", { name: "取消" }).click();
+      await rewindPanel.waitFor({ state: "detached", timeout: 5_000 });
+      await deskUi.closeInspector();
+
+      // Switch back to Secretary and test ContextWindowWidget Prefix Cache popover + Rolling Handoff
+      await page.getByTestId("nav-secretary").click();
+      await page.waitForSelector('[data-testid="stream-timeline"][data-session-id="secretary"]', {
+        timeout: 10_000,
+      });
+
+      mainSecretaryTurnCount = collectTurns(running.stdout()).filter(
+        (t) => t.role === "secretary",
+      ).length;
+
+      await page.getByTestId("context-gauge-trigger").click();
+      await page.getByTestId("context-window-popover").waitFor({ state: "visible" });
+      await page.getByTestId("context-cached-prefix-row").waitFor({ state: "visible" });
+
+      const handoffResPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes("/api/v1/desk/actions") &&
+          res.request().method() === "POST" &&
+          (res.request().postData() ?? "").includes('"handoff_session"'),
+      );
+      await page.getByTestId("context-handoff-btn").click();
+      const handoffRes = await handoffResPromise;
+      assert.equal(handoffRes.status(), 200, "handoff_session action must return 200");
+
+      // Long-running coworker direct follow-up bypasses Secretary LLM completely
+      const secTurnsBefore = collectTurns(running.stdout()).filter(
+        (t) => t.role === "secretary",
+      ).length;
+
+      await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
+      await page.waitForSelector(
+        `[data-testid="stream-timeline"][data-session-id="${resumeWorkerId}"]`,
+        { timeout: 10_000 },
+      );
+      await deskUi.sendChatMessage("再加一条压测数字到 resume/v1.md");
+
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+            "已直通更新 resume/v1.md",
+          ),
+        null,
+        { timeout: 10_000 },
+      );
+
+      const secTurnsAfter = collectTurns(running.stdout()).filter(
+        (t) => t.role === "secretary",
+      ).length;
+      assert.equal(
+        secTurnsAfter,
+        secTurnsBefore,
+        "long_running direct follow-up must bypass Secretary LLM completely",
+      );
+
+      const v3Content = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
+      assert(
+        v3Content.includes("# 简历 v3") && v3Content.includes("压测 P99 < 15ms"),
+        "direct follow-up must update resume/v1.md to v3",
+      );
+      await snap(page, "05-long-running-direct-followup.png");
+
+      return `worker=${resumeWorkerId} provenance reverse-jumped & auto-expanded ToolCallCard; rolling handoff 200; v3 updated with 0 extra secretary turns`;
+    },
+  );
+
+  // Check 4: Single-stream inline Checkpoint Rewind (files_and_context + rewound branch fold) & Checkpoint Fork (COW isolation + promote).
+  await runCheck(
+    4,
+    "单流内联存档点非破坏性回退（折叠历史旁支）与 Checkpoint Fork 隔离分叉合入主线",
+    async () => {
+      assert(resumeWorkerId, "resumeWorkerId required for inline checkpoint verification");
+      await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
+      await page.locator('[data-testid^="tool-group-"]').first().waitFor({ state: "visible" });
+      assert(
+        (await page.locator('[data-sender-kind="secretary"]').count()) >= 1,
+        "Secretary dispatch message must render sender_kind=secretary",
+      );
+      assert(
+        (await page.locator('[data-sender-kind="user"]').count()) >= 1,
+        "Direct human follow-up message must render sender_kind=user",
+      );
+      assert(
+        (await page.locator('[data-sender-kind="coworker"]').count()) >= 1,
+        "Coworker reply must render sender_kind=coworker",
+      );
+
+      // Locate the v2 Checkpoint anchor directly inline on the v2 assistant turn block
+      const v2TurnBlock = page
+        .locator(".desk-smb--assistant", { hasText: "已完成 resume/v1.md 优化" })
+        .first();
+      const v2Anchor = v2TurnBlock.locator('[data-testid^="checkpoint-anchor-"]').first();
+      await v2Anchor.waitFor({ state: "visible", timeout: 10_000 });
+      const anchorAttr = await v2Anchor.getAttribute("data-testid");
+      assert(anchorAttr, "inline v2 checkpoint anchor must exist");
+      const v2CpId = anchorAttr.replace("checkpoint-anchor-", "");
+
+      const rewindResPromise = page.waitForResponse((res) => {
+        if (!res.url().includes("/api/v1/desk/actions") || res.request().method() !== "POST") {
+          return false;
+        }
+        const postData = res.request().postData() ?? "";
+        return postData.includes('"rewind_checkpoint"') && !postData.includes('"dryRun":true');
+      });
+
+      await deskUi.rewindInlineCheckpoint(v2CpId, {
+        mode: "files_and_context",
+        beforeConfirm: async () => {
+          await snap(page, "06-inline-rewind-panel.png");
+        },
+      });
+
+      const rewindRes = await rewindResPromise;
+      assert.equal(rewindRes.status(), 200, "rewind checkpoint API must return 200");
+      const rewindBody = await rewindRes.json();
+      assert.equal(rewindBody.mode, "files_and_context", "rewind mode must be files_and_context");
+      assert(
+        (rewindBody.excludedMessageCount ?? 0) >= 1,
+        `synchronized rewind must exclude post-checkpoint context messages, got ${rewindBody.excludedMessageCount}`,
+      );
+
+      // Cut v3 turns fold non-destructively into expandable rewound-history-branch in stream
+      const rewoundFold = page.getByTestId("rewound-history-branch");
+      await rewoundFold.waitFor({ state: "visible", timeout: 8_000 });
+      await page.getByTestId("toggle-rewound-branch-btn").click();
+      assert(
+        (await rewoundFold.locator('[data-rewound="true"]').count()) >= 1,
+        "expanded rewound history branch must reveal cut messages non-destructively",
+      );
+
+      const restored = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
+      assert(
+        restored.includes("# 简历 v2") && !restored.includes("压测 P99 < 15ms"),
+        `expected resume/v1.md restored to v2, got: ${restored}`,
+      );
+
+      // Inline Checkpoint Fork (dbd184c): clone COW sandbox from Checkpoint #1 -> edit in fork without touching main disk -> promote to main!
+      await deskUi.forkInlineCheckpoint(v2CpId, { name: "简历分叉实验" });
+      await snap(page, "07-inline-checkpoint-fork-active.png");
+
+      await deskUi.sendChatMessage("再加一条压测数字到 resume/v1.md");
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
+            "已直通更新 resume/v1.md",
+          ),
+        null,
+        { timeout: 10_000 },
+      );
+      await page.waitForSelector('[data-testid="desk-topbar"][data-worker-state="done"]', {
+        timeout: 10_000,
+      });
+
+      // I1: Main workspace file on disk is still v2 before fork promotion
+      const mainBeforePromote = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
+      assert(
+        mainBeforePromote.includes("# 简历 v2") && !mainBeforePromote.includes("压测 P99 < 15ms"),
+        "fork edits must remain isolated in COW sandbox until promoted",
+      );
+
+      await page.getByTestId("promote-fork-btn").click();
+      await page.getByTestId("active-fork-banner").waitFor({ state: "detached", timeout: 10_000 });
+
+      const mainAfterPromote = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
+      assert(
+        mainAfterPromote.includes("# 简历 v3") && mainAfterPromote.includes("压测 P99 < 15ms"),
+        "promoting checkpoint fork must atomically write v3 to main workspace",
+      );
+
+      return `inline rewind (${rewindBody.excludedMessageCount} msgs folded, v3->v2) + inline checkpoint fork COW isolated & promoted back to v3`;
+    },
+  );
 
   // Runtime live-mode + 3-layer static-prompt telemetry invariants across the full journey.
   const allTurns = collectTurns(running.stdout());
@@ -1048,7 +1150,7 @@ try {
     mainSecretaryTurnCount > 0 ? secTurns.slice(0, mainSecretaryTurnCount) : secTurns;
   assert(
     mainSecTurns.length >= 6,
-    `expected >= 6 main secretary turns before standalone session, got ${mainSecTurns.length}`,
+    `expected >= 6 main secretary turns before rolling handoff, got ${mainSecTurns.length}`,
   );
   assert(
     mainSecTurns.slice(1).every((t) => t.historyIncluded >= 1 && t.hasDynamicSituation === true),

@@ -562,8 +562,8 @@ function extractTokensCss() {
     return out;
   };
   return {
-    dark: parseBlock(/\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/),
-    light: parseBlock(/\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/),
+    dark: parseBlock(/\[data-theme="dark"\][)\s]*\{([\s\S]*?)\n\}/),
+    light: parseBlock(/\[data-theme="light"\][)\s]*\{([\s\S]*?)\n\}/),
   };
 }
 

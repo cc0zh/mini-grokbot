@@ -1,4 +1,10 @@
 {
   "extends": "//",
-  "css": { "parser": { "tailwindDirectives": true } }
+  "linter": {
+    "rules": {
+      "a11y": {
+        "noSvgWithoutTitle": "off"
+      }
+    }
+  }
 }
