@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../contracts/index.js";
 import {
@@ -187,13 +187,140 @@ function acquireExecPermit(
   });
 }
 
+const BUNDLED_NODE_CLI_REL_PATHS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  npm: ["node_modules", "npm", "bin", "npm-cli.js"],
+  npx: ["node_modules", "npm", "bin", "npx-cli.js"],
+  corepack: ["node_modules", "corepack", "dist", "corepack.js"],
+});
+
+const CMD_SKIPPED_TARGETS = new Set(["node", "node.exe", "npm-prefix.js"]);
+
+function expandCmdDirTokens(rawValue: string, cmdDir: string): string {
+  const prefix = `${cmdDir}${path.sep}`;
+  return rawValue
+    .replace(/%~dp0[\\/]?/gi, prefix)
+    .replace(/%dp0%[\\/]?/gi, prefix)
+    .replaceAll("\\", path.sep);
+}
+
+function extractCmdShimNodePath(content: string, cmdDir: string): string | undefined {
+  const match = /@?SET\s+"NODE_PATH=([^"\r\n]+)"/i.exec(content);
+  if (!match?.[1]) return undefined;
+  const cleaned = expandCmdDirTokens(match[1], cmdDir)
+    .replace(/;?%NODE_PATH%;?/gi, "")
+    .trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function extractCmdShimScriptTarget(content: string, cmdDir: string): string | null {
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^@?(?:SET|SETLOCAL|REM)\b/i.test(line)) continue;
+    for (const match of line.matchAll(/"([^"\r\n]+)"/g)) {
+      const token = match[1]?.trim() ?? "";
+      if (!/%~dp0|%dp0%/i.test(token) || token.includes(";") || token.includes("=")) continue;
+      const resolvedPath = path.resolve(expandCmdDirTokens(token, cmdDir));
+      const base = path.basename(resolvedPath).toLowerCase();
+      if (CMD_SKIPPED_TARGETS.has(base) || /\.(?:exe|cmd|bat)$/i.test(base)) continue;
+      if (existsSync(resolvedPath) && statSync(resolvedPath).isFile()) {
+        return resolvedPath;
+      }
+    }
+  }
+  return null;
+}
+
+function findWindowsCmdCandidate(
+  rawBin: string,
+  rootDir: string,
+  pathEnv: string | undefined,
+): string | null {
+  if (rawBin.includes("/") || rawBin.includes("\\")) {
+    if (!/\.cmd$/i.test(rawBin)) return null;
+    const normalizedBin = rawBin.replaceAll("\\", path.sep);
+    const candidateAbs = path.isAbsolute(normalizedBin)
+      ? normalizedBin
+      : path.resolve(rootDir, normalizedBin);
+    return isPathInsideRoot(rootDir, candidateAbs) && existsSync(candidateAbs)
+      ? candidateAbs
+      : null;
+  }
+  const lower = rawBin.toLowerCase();
+  const explicitCmd = lower.endsWith(".cmd");
+  const stem = explicitCmd ? rawBin.slice(0, -4) : rawBin;
+  const localBinCmd = path.join(rootDir, "node_modules", ".bin", `${stem}.cmd`);
+  if (existsSync(localBinCmd)) return localBinCmd;
+
+  for (const rawDir of (pathEnv ?? "").split(path.delimiter)) {
+    const dir = rawDir.trim();
+    if (!dir) continue;
+    if (!explicitCmd && existsSync(path.join(dir, `${stem}.exe`))) return null;
+    const pathCmd = path.join(dir, `${stem}.cmd`);
+    if (existsSync(pathCmd)) return pathCmd;
+  }
+  return null;
+}
+
+export function resolveWindowsNodeCliShim(input: {
+  rawBin: string;
+  argList: readonly string[];
+  rootDir: string;
+  platform?: NodeJS.Platform;
+  nodeExecPath?: string;
+  pathEnv?: string | undefined;
+}): { execBin: string; execArgs: string[]; extraNodePath?: string } | null {
+  const platform = input.platform ?? process.platform;
+  if (platform !== "win32") return null;
+  const nodeExecPath = input.nodeExecPath ?? process.execPath;
+  const { rawBin, argList, rootDir } = input;
+
+  if (!rawBin.includes("/") && !rawBin.includes("\\")) {
+    const stem = path
+      .basename(rawBin)
+      .toLowerCase()
+      .replace(/\.cmd$/i, "");
+    const relParts = BUNDLED_NODE_CLI_REL_PATHS[stem];
+    if (relParts) {
+      const bundledJs = path.join(path.dirname(nodeExecPath), ...relParts);
+      if (existsSync(bundledJs)) {
+        return { execBin: nodeExecPath, execArgs: [bundledJs, ...argList] };
+      }
+    }
+  }
+
+  const cmdPath = findWindowsCmdCandidate(
+    rawBin,
+    rootDir,
+    "pathEnv" in input ? input.pathEnv : process.env.PATH,
+  );
+  if (!cmdPath) return null;
+  try {
+    const content = readFileSync(cmdPath, "utf8");
+    const cmdDir = path.dirname(cmdPath);
+    const scriptTarget = extractCmdShimScriptTarget(content, cmdDir);
+    if (!scriptTarget) return null;
+    const extraNodePath = extractCmdShimNodePath(content, cmdDir);
+    return {
+      execBin: nodeExecPath,
+      execArgs: [scriptTarget, ...argList],
+      ...(extraNodePath ? { extraNodePath } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function resolveSafeInvocation(
   rawCommand: string,
   explicitArgs: readonly string[] | undefined,
   rootDir: string,
 ):
-  | { ok: true; execBin: string; execArgs: string[] }
-  | { ok: false; code: NonNullable<ProjectExecResult["code"]>; message: string } {
+  | { ok: true; execBin: string; execArgs: string[]; extraNodePath?: string }
+  | {
+      ok: false;
+      code: NonNullable<ProjectExecResult["code"]>;
+      message: string;
+    } {
   const trimmedCmd = rawCommand.trim();
   const hasExplicitArgs = explicitArgs !== undefined && explicitArgs.length > 0;
   let rawBin = trimmedCmd;
@@ -202,7 +329,11 @@ function resolveSafeInvocation(
   if (!hasExplicitArgs) {
     const preCheck = validateTokenSafety(trimmedCmd, rootDir);
     if (preCheck) {
-      return { ok: false, code: preCheck, message: `Blocked script command: ${preCheck}` };
+      return {
+        ok: false,
+        code: preCheck,
+        message: `Blocked script command: ${preCheck}`,
+      };
     }
     const parsed = parseShellFreeArgv(trimmedCmd);
     if (!parsed.ok) {
@@ -218,7 +349,11 @@ function resolveSafeInvocation(
 
   const binViolation = validateTokenSafety(rawBin, rootDir);
   if (binViolation) {
-    return { ok: false, code: binViolation, message: `Blocked script command: ${binViolation}` };
+    return {
+      ok: false,
+      code: binViolation,
+      message: `Blocked script command: ${binViolation}`,
+    };
   }
   const baseBinName = path.basename(rawBin).toLowerCase();
   if (isForbiddenShellBinary(rawBin)) {
@@ -232,19 +367,35 @@ function resolveSafeInvocation(
   for (const arg of argList) {
     const argViolation = validateTokenSafety(arg, rootDir);
     if (argViolation) {
-      return { ok: false, code: argViolation, message: `Blocked script argument: ${argViolation}` };
+      return {
+        ok: false,
+        code: argViolation,
+        message: `Blocked script argument: ${argViolation}`,
+      };
     }
   }
 
   if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
     const norm = normalizeWorkspaceRelPath(rawBin);
     if (!norm.ok) {
-      return { ok: false, code: norm.code, message: `Blocked script path: ${norm.code}` };
+      return {
+        ok: false,
+        code: norm.code,
+        message: `Blocked script path: ${norm.code}`,
+      };
     }
-    return { ok: true, execBin: process.execPath, execArgs: [norm.relPath, ...argList] };
+    return {
+      ok: true,
+      execBin: process.execPath,
+      execArgs: [norm.relPath, ...argList],
+    };
   }
   if (baseBinName === "node" || baseBinName === "node.exe") {
     return { ok: true, execBin: process.execPath, execArgs: argList };
+  }
+  const winShim = resolveWindowsNodeCliShim({ rawBin, argList, rootDir });
+  if (winShim) {
+    return { ok: true, ...winShim };
   }
   return { ok: true, execBin: rawBin, execArgs: argList };
 }
@@ -326,16 +477,22 @@ export async function runProjectScript(input: {
   return new Promise<ProjectExecResult>((resolve) => {
     let child: ChildProcess;
     try {
+      const childEnv = buildSanitizedExecEnv(
+        input.env ? { ...process.env, ...input.env } : process.env,
+        rootDir,
+      );
+      if (resolved.extraNodePath) {
+        childEnv.NODE_PATH = childEnv.NODE_PATH
+          ? `${resolved.extraNodePath}${path.delimiter}${childEnv.NODE_PATH}`
+          : resolved.extraNodePath;
+      }
       child = spawn(resolved.execBin, resolved.execArgs, {
         cwd: rootDir,
         shell: false,
         detached: process.platform !== "win32",
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: buildSanitizedExecEnv(
-          input.env ? { ...process.env, ...input.env } : process.env,
-          rootDir,
-        ),
+        env: childEnv,
       });
     } catch (err) {
       permit.release();

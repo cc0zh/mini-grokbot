@@ -41,7 +41,10 @@ export type KernelEffect =
       readonly epoch: number;
       readonly ownerKind: RunOwnerKind;
       readonly inputText: string;
-      readonly preferredTopicId?: string;
+      readonly preferredTopicId?: string | undefined;
+      readonly empiricalFollowUpAttempt?: number | undefined;
+      readonly carriedChangedFiles?: readonly string[] | undefined;
+      readonly carriedCheckpointId?: string | null | undefined;
     }
   | {
       readonly type: "drain_mailbox";
@@ -149,9 +152,21 @@ export interface HumanSubmissionCommand {
 }
 
 export type HumanAdmissionDecision =
-  | { readonly kind: "not_found"; readonly status: 404; readonly code: "thread_not_found" }
-  | { readonly kind: "conflict"; readonly status: 409; readonly code: "submission_conflict" }
-  | { readonly kind: "busy"; readonly status: 409; readonly code: "thread_busy" }
+  | {
+      readonly kind: "not_found";
+      readonly status: 404;
+      readonly code: "thread_not_found";
+    }
+  | {
+      readonly kind: "conflict";
+      readonly status: 409;
+      readonly code: "submission_conflict";
+    }
+  | {
+      readonly kind: "busy";
+      readonly status: 409;
+      readonly code: "thread_busy";
+    }
   | { readonly kind: "replay" }
   | { readonly kind: "steered_live" }
   | { readonly kind: "queued_turn" }
@@ -174,7 +189,11 @@ function decideHumanAdmission(
       : { kind: "conflict", status: 409, code: "submission_conflict" };
   }
   if (!snapshot.activeRun) {
-    return { kind: "admit_turn", preemptActiveRunId: null, nextEpoch: snapshot.currentEpoch + 1 };
+    return {
+      kind: "admit_turn",
+      preemptActiveRunId: null,
+      nextEpoch: snapshot.currentEpoch + 1,
+    };
   }
   const prefersSteerOrQueue =
     command.mode === "steer" ||
@@ -194,25 +213,43 @@ function decideHumanAdmission(
 /* 3. Turn Outcome & Failure State Machine Reducer (Role-Colorblind)          */
 /* -------------------------------------------------------------------------- */
 
+const WORKER_STATE_BY_RECEIPT: Readonly<Record<WorkerReceipt["status"], WorkerState>> =
+  Object.freeze({
+    done: "done",
+    waiting_user: "waiting_user",
+    stalled: "stalled",
+    error: "stalled",
+    interrupted: "stalled",
+  });
+
+const NOTICE_KIND_BY_RECEIPT: Readonly<Record<WorkerReceipt["status"], DeskQueuedUpdateKind>> =
+  Object.freeze({
+    done: "worker_done",
+    waiting_user: "worker_waiting_user",
+    stalled: "worker_stalled",
+    interrupted: "worker_interrupted",
+    error: "worker_error",
+  });
+
+const SSE_FINISH_BY_RECEIPT: Readonly<
+  Record<
+    WorkerReceipt["status"],
+    "completed" | "waiting_user" | "stalled" | "error" | "interrupted"
+  >
+> = Object.freeze({
+  done: "completed",
+  waiting_user: "waiting_user",
+  stalled: "stalled",
+  interrupted: "interrupted",
+  error: "error",
+});
+
 function mapReceiptToWorkerState(status: WorkerReceipt["status"]): WorkerState {
-  if (status === "done") return "done";
-  if (status === "waiting_user") return "waiting_user";
-  return "stalled";
+  return WORKER_STATE_BY_RECEIPT[status];
 }
 
 function mapReceiptToNoticeKind(status: WorkerReceipt["status"]): DeskQueuedUpdateKind {
-  switch (status) {
-    case "done":
-      return "worker_done";
-    case "waiting_user":
-      return "worker_waiting_user";
-    case "stalled":
-      return "worker_stalled";
-    case "interrupted":
-      return "worker_interrupted";
-    case "error":
-      return "worker_error";
-  }
+  return NOTICE_KIND_BY_RECEIPT[status];
 }
 
 function mapReceiptToSseFinishStatus(
@@ -220,11 +257,7 @@ function mapReceiptToSseFinishStatus(
   aborted: boolean,
 ): "completed" | "waiting_user" | "stalled" | "error" | "interrupted" {
   if (aborted) return "interrupted";
-  if (!status || status === "done") return "completed";
-  if (status === "waiting_user") return "waiting_user";
-  if (status === "stalled") return "stalled";
-  if (status === "interrupted") return "interrupted";
-  return "error";
+  return status ? SSE_FINISH_BY_RECEIPT[status] : "completed";
 }
 
 export interface TurnCompletionReductionInput {
@@ -251,6 +284,14 @@ export interface TurnCompletionReductionInput {
   }>;
   readonly createdAttentionId: string | null;
   readonly retryBudget?: number | undefined;
+  readonly inSessionFollowUp?:
+    | {
+        readonly prompt: string;
+        readonly nextAttempt: number;
+        readonly carriedChangedFiles: readonly string[];
+      }
+    | null
+    | undefined;
 }
 
 export interface TurnCompletionReduction {
@@ -266,22 +307,32 @@ export interface TurnCompletionReduction {
   readonly effects: readonly KernelEffect[];
 }
 
+function omitEmptyFields<T extends Record<string, unknown>>(raw: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== undefined && !(Array.isArray(v) && v.length === 0)) {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
 function buildReceiptAttentionPayload(
   receipt: WorkerReceipt,
   input: Pick<TurnCompletionReductionInput, "checkpointId" | "decisionOptions" | "originalTask">,
 ): ReceiptAttentionPayload {
-  return {
+  return omitEmptyFields({
     status: receipt.status,
     summary: receipt.summary,
     originalTask: input.originalTask,
-    ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
-    ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
-    ...(receipt.changedFiles?.length ? { changedFiles: [...receipt.changedFiles] } : {}),
-    ...(receipt.verification ? { verification: receipt.verification } : {}),
-    ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
-    ...(input.checkpointId ? { checkpointId: input.checkpointId } : {}),
-    ...(input.decisionOptions?.length ? { options: [...input.decisionOptions] } : {}),
-  };
+    needs_user_input: receipt.needs_user_input,
+    blocker: receipt.blocker,
+    changedFiles: receipt.changedFiles ? [...receipt.changedFiles] : undefined,
+    verification: receipt.verification,
+    unverified: receipt.unverified,
+    checkpointId: input.checkpointId ?? undefined,
+    options: input.decisionOptions ? [...input.decisionOptions] : undefined,
+  }) as ReceiptAttentionPayload;
 }
 
 function buildParentNoticeFromCompletion(
@@ -296,7 +347,7 @@ function buildParentNoticeFromCompletion(
   return {
     targetThreadId,
     dedupKey: `worker:${input.threadId}`,
-    update: {
+    update: omitEmptyFields({
       kind: mapReceiptToNoticeKind(receipt.status),
       wakeSecretary: true,
       targetSessionId: targetThreadId,
@@ -306,16 +357,16 @@ function buildParentNoticeFromCompletion(
       workerName: input.workerName,
       summary: receipt.summary,
       blocker: receipt.blocker ?? null,
-      ...(receipt.needs_user_input ? { needsUserInput: receipt.needs_user_input } : {}),
-      ...(input.decisionOptions?.length ? { decisionOptions: input.decisionOptions } : {}),
-      ...(receipt.changedFiles?.length ? { changedFiles: receipt.changedFiles } : {}),
-      ...(receipt.verification ? { verification: receipt.verification } : {}),
-      ...(receipt.unverified ? { unverified: receipt.unverified } : {}),
-      ...(input.checkpointId ? { checkpointId: input.checkpointId } : {}),
+      needsUserInput: receipt.needs_user_input,
+      decisionOptions: input.decisionOptions,
+      changedFiles: receipt.changedFiles,
+      verification: receipt.verification,
+      unverified: receipt.unverified,
+      checkpointId: input.checkpointId ?? undefined,
       retryBudget: input.retryBudget ?? 0,
       originalTask: input.originalTask,
       timestamp: nowIso,
-    },
+    }) as DeskQueuedUpdate,
   };
 }
 
@@ -328,22 +379,60 @@ function buildCompletionPostEffects(params: {
   const { input, nextEpoch, receipt, parentNotice } = params;
   const effects: KernelEffect[] = [];
   if (input.needsMirrorSync && input.topicId) {
-    effects.push({ type: "sync_memory_mirror", scope: "topic", topicId: input.topicId });
+    effects.push({
+      type: "sync_memory_mirror",
+      scope: "topic",
+      topicId: input.topicId,
+    });
     effects.push({
       type: "emit_desk_update",
       reason: "memory_updated",
-      refs: { topicId: input.topicId, threadId: input.threadId, workerSessionId: input.threadId },
+      refs: {
+        topicId: input.topicId,
+        threadId: input.threadId,
+        workerSessionId: input.threadId,
+      },
     });
   }
   if (input.checkpointId && input.topicId) {
     effects.push({
       type: "emit_desk_update",
       reason: "checkpoint_updated",
-      refs: { topicId: input.topicId, threadId: input.threadId, workerSessionId: input.threadId },
+      refs: {
+        topicId: input.topicId,
+        threadId: input.threadId,
+        workerSessionId: input.threadId,
+      },
+    });
+  }
+  const shouldCheckCompaction =
+    input.capabilities.compactionStrategy === "in_place" || input.ownerKind === "human";
+  if (shouldCheckCompaction) {
+    effects.push({
+      type: "roll_compaction",
+      threadId: input.threadId,
+      epoch: nextEpoch,
     });
   }
   if (parentNotice?.update.wakeSecretary) {
-    effects.push({ type: "drain_mailbox", threadId: parentNotice.targetThreadId });
+    effects.push({
+      type: "drain_mailbox",
+      threadId: parentNotice.targetThreadId,
+    });
+  }
+  if (input.inSessionFollowUp) {
+    effects.push({
+      type: "spawn_turn",
+      threadId: input.threadId,
+      runId: "",
+      epoch: 0,
+      ownerKind: input.ownerKind,
+      inputText: input.inSessionFollowUp.prompt,
+      preferredTopicId: input.topicId ?? undefined,
+      empiricalFollowUpAttempt: input.inSessionFollowUp.nextAttempt,
+      carriedChangedFiles: [...input.inSessionFollowUp.carriedChangedFiles],
+      carriedCheckpointId: input.checkpointId,
+    });
   }
   for (const child of input.childDispatches) {
     effects.push({
@@ -354,11 +443,6 @@ function buildCompletionPostEffects(params: {
       ownerKind: "secretary",
       inputText: child.prompt,
     });
-  }
-  const shouldCheckCompaction =
-    input.capabilities.compactionStrategy === "in_place" || input.ownerKind === "human";
-  if (shouldCheckCompaction) {
-    effects.push({ type: "roll_compaction", threadId: input.threadId, epoch: nextEpoch });
   }
   effects.push({
     type: "emit_sse",
@@ -387,7 +471,7 @@ function buildCompletionPostEffects(params: {
       attentionItemId: input.createdAttentionId,
     },
   });
-  if (input.capabilities.drainOwnMailboxAfterTurn) {
+  if (input.capabilities.drainOwnMailboxAfterTurn && !input.inSessionFollowUp) {
     effects.push({ type: "drain_mailbox", threadId: input.threadId });
   }
   return effects;
@@ -399,21 +483,34 @@ function reduceTurnCompletion(
 ): TurnCompletionReduction {
   const nextEpoch = input.currentEpoch + 1;
   const receipt = input.capabilities.recordStructuredReceipt ? input.receipt : null;
-  const nextWorkerState = receipt ? mapReceiptToWorkerState(receipt.status) : null;
-  const resetAutoRetryCount = Boolean(
-    receipt && (receipt.status === "done" || receipt.status === "waiting_user"),
-  );
-  const attentionPlan = receipt
-    ? AttentionPolicy.decideMutations({
-        kind: "worker_receipt",
-        receiptStatus: receipt.status,
-        isHumanTurn: input.ownerKind === "human",
-        escalated: input.escalated,
-        payload: buildReceiptAttentionPayload(receipt, input),
-      })
+  const followUpActive = Boolean(input.inSessionFollowUp);
+  const nextWorkerState = receipt
+    ? followUpActive
+      ? "running"
+      : mapReceiptToWorkerState(receipt.status)
     : null;
-  const parentNotice = receipt ? buildParentNoticeFromCompletion(input, receipt, nowIso) : null;
-  const effects = buildCompletionPostEffects({ input, nextEpoch, receipt, parentNotice });
+  const resetAutoRetryCount =
+    !followUpActive &&
+    (input.retryBudget ?? 0) === 0 &&
+    Boolean(receipt && (receipt.status === "done" || receipt.status === "waiting_user"));
+  const attentionPlan =
+    !followUpActive && receipt && input.capabilities.emitDirectAttention
+      ? AttentionPolicy.decideMutations({
+          kind: "worker_receipt",
+          receiptStatus: receipt.status,
+          isHumanTurn: input.ownerKind === "human",
+          escalated: input.escalated,
+          payload: buildReceiptAttentionPayload(receipt, input),
+        })
+      : null;
+  const parentNotice =
+    !followUpActive && receipt ? buildParentNoticeFromCompletion(input, receipt, nowIso) : null;
+  const effects = buildCompletionPostEffects({
+    input,
+    nextEpoch,
+    receipt,
+    parentNotice,
+  });
 
   return {
     nextEpoch,
@@ -423,6 +520,12 @@ function reduceTurnCompletion(
     parentNotice,
     effects,
   };
+}
+
+export interface TurnFailureEvidenceSnapshot {
+  readonly changedFiles?: readonly string[] | undefined;
+  readonly verification?: string | undefined;
+  readonly verificationNotes?: readonly string[] | undefined;
 }
 
 export interface TurnFailureReductionInput {
@@ -443,7 +546,9 @@ export interface TurnFailureReductionInput {
   readonly aborted: boolean;
   readonly usedRetries: number;
   readonly maxRetries: number;
+  readonly hasBudgetProgress?: boolean | undefined;
   readonly summaryOverride?: string;
+  readonly evidence?: TurnFailureEvidenceSnapshot | undefined;
   readonly blockedToolAttempts: readonly DeskBlockedToolAttempt[];
 }
 
@@ -466,7 +571,9 @@ function defaultFailureSummary(
   ownerKind: RunOwnerKind,
 ): string {
   if (failReason === "context_overflow") {
-    return "任务上下文超出模型长度上限，已触发会话压缩，请重试或补充指示。";
+    return isRetryable
+      ? "任务上下文达到窗口上限，已自动压缩会话并保留进度锚点，可继续执行剩余步骤。"
+      : "任务上下文超出模型长度上限，已触发会话压缩，请重试或补充指示。";
   }
   if (failReason === "timeout") {
     return ownerKind === "human"
@@ -488,13 +595,26 @@ function synthesizeFailureReceipt(
   failReason: RunFailure,
   summary: string,
   blocker: string,
+  evidence?: TurnFailureEvidenceSnapshot,
 ): { receipt: WorkerReceipt | null; nextWorkerState: WorkerState | null } {
   if (!enabled) return { receipt: null, nextWorkerState: null };
   const status: WorkerReceipt["status"] =
     failReason === "timeout" ? "stalled" : failReason === "interrupted" ? "interrupted" : "error";
   const nextWorkerState: WorkerState = failReason === "interrupted" ? "paused" : "stalled";
+  const changedFiles = evidence?.changedFiles?.slice(0, 32);
+  const verification =
+    evidence?.verification ??
+    (evidence?.verificationNotes && evidence.verificationNotes.length > 0
+      ? evidence.verificationNotes.slice(-4).join("; ").slice(0, 260)
+      : undefined);
   return {
-    receipt: { status, summary, blocker },
+    receipt: omitEmptyFields({
+      status,
+      summary,
+      blocker,
+      changedFiles,
+      verification,
+    }) as WorkerReceipt,
     nextWorkerState,
   };
 }
@@ -520,7 +640,7 @@ function buildFailureParentNotice(params: {
   return {
     targetThreadId,
     dedupKey: `worker:${input.threadId}`,
-    update: {
+    update: omitEmptyFields({
       kind: failReason === "timeout" ? "worker_stalled" : "worker_error",
       wakeSecretary: true,
       targetSessionId: targetThreadId,
@@ -530,10 +650,12 @@ function buildFailureParentNotice(params: {
       workerName: input.workerName,
       summary: receipt.summary,
       blocker,
+      changedFiles: receipt.changedFiles,
+      verification: receipt.verification,
       retryBudget,
       originalTask: input.originalTask,
       timestamp: nowIso,
-    },
+    }) as DeskQueuedUpdate,
   };
 }
 
@@ -557,7 +679,10 @@ function buildFailurePostEffects(params: {
     });
   }
   if (params.parentNotice) {
-    effects.push({ type: "drain_mailbox", threadId: params.parentNotice.targetThreadId });
+    effects.push({
+      type: "drain_mailbox",
+      threadId: params.parentNotice.targetThreadId,
+    });
   }
   const sseStatus =
     failReason === "interrupted"
@@ -616,28 +741,44 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
     failReason,
     summary,
     classified.blocker,
+    input.evidence,
   );
+  const progressTimeoutRetry =
+    failReason === "timeout" &&
+    input.livenessReason &&
+    input.hasBudgetProgress === true &&
+    input.usedRetries < input.maxRetries
+      ? 1
+      : 0;
+  const effectiveRetryBudget =
+    !input.capabilities.emitParentNoticeOnDelegatedEnd ||
+    (failReason === "model_output_truncated" && input.hasBudgetProgress === false)
+      ? 0
+      : Math.max(classified.retryBudget, progressTimeoutRetry);
   const isHumanTurn = input.ownerKind === "human";
-  const attentionPlan = receipt
-    ? AttentionPolicy.decideMutations({
-        kind: "worker_receipt",
-        receiptStatus: receipt.status,
-        emitAttention: !isHumanTurn && failReason !== "interrupted",
-        isHumanTurn,
-        payload: {
-          status: receipt.status,
-          summary: receipt.summary,
-          blocker: classified.blocker,
-          originalTask: input.originalTask,
-        },
-      })
-    : null;
+  const attentionPlan =
+    receipt && input.capabilities.emitDirectAttention
+      ? AttentionPolicy.decideMutations({
+          kind: "worker_receipt",
+          receiptStatus: receipt.status,
+          emitAttention: !isHumanTurn && failReason !== "interrupted",
+          isHumanTurn,
+          payload: {
+            status: receipt.status,
+            summary: receipt.summary,
+            blocker: classified.blocker,
+            originalTask: input.originalTask,
+            ...(receipt.changedFiles?.length ? { changedFiles: [...receipt.changedFiles] } : {}),
+            ...(receipt.verification ? { verification: receipt.verification } : {}),
+          },
+        })
+      : null;
   const parentNotice = buildFailureParentNotice({
     input,
     receipt,
     failReason,
     blocker: classified.blocker,
-    retryBudget: classified.retryBudget,
+    retryBudget: effectiveRetryBudget,
     nowIso,
   });
   const effects = buildFailurePostEffects({
@@ -655,7 +796,7 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
     failReason,
     receipt,
     nextWorkerState,
-    retryBudget: classified.retryBudget,
+    retryBudget: effectiveRetryBudget,
     shouldTriggerCompaction: classified.shouldTriggerCompaction,
     attentionPlan,
     parentNotice,

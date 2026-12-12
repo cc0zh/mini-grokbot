@@ -419,6 +419,11 @@ export default async function verifyWorkspaceAndEscalation() {
   } finally {
     service.close();
     await closeHttpServer(upstream);
-    await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 6,
+      retryDelay: 100,
+    });
   }
 }

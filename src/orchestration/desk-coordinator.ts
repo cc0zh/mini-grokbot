@@ -149,8 +149,8 @@ export class DeskCoordinator {
       enqueueParentNotice: (dedupKey, update) => this.enqueueParentNotice(dedupKey, update),
       drainMailbox: (targetThreadId) => this.engine.drainMailbox(targetThreadId),
       runGuarded: (label, fn) => this.runGuarded(label, fn),
-      spawnDelegatedTurn: (workerSessionId, task, ownerKind) =>
-        this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind),
+      spawnDelegatedTurn: (workerSessionId, task, ownerKind, options) =>
+        this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind, options),
       onTurnSettled: async (threadId, status) => {
         const handledBySubagent = await settleSubagentTurnOp(this.ctx, threadId, status);
         if (!handledBySubagent) {
@@ -222,7 +222,10 @@ export class DeskCoordinator {
   recordWorkerReceipt = (
     workerSessionId: string,
     rawReceipt: unknown,
-    options?: { emitAttention?: boolean; extraPayload?: Partial<ReceiptAttentionPayload> },
+    options?: {
+      emitAttention?: boolean;
+      extraPayload?: Partial<ReceiptAttentionPayload>;
+    },
   ) => recordWorkerReceipt(this.store, workerSessionId, rawReceipt, options);
 
   manageSchedule = (command: ManageScheduleCommand) => manageSchedule(this.store, command);
@@ -232,13 +235,21 @@ export class DeskCoordinator {
     nowMs = Date.now(),
   ):
     | ScheduleEvaluationResult
-    | { executed: false; reason: "focus_lease_active"; attentionCreated: false } {
+    | {
+        executed: false;
+        reason: "focus_lease_active";
+        attentionCreated: false;
+      } {
     const schedule = this.store.transaction(
       () => this.store.getSchedule(input.scheduleId),
       "BEGIN",
     );
     if (schedule && this.isTopicFocusLeaseActive(schedule.topicId, nowMs)) {
-      return { executed: false, reason: "focus_lease_active", attentionCreated: false };
+      return {
+        executed: false,
+        reason: "focus_lease_active",
+        attentionCreated: false,
+      };
     }
     return evaluateSchedule(this.store, input);
   }
@@ -474,7 +485,11 @@ export class DeskCoordinator {
   dropSnapshot = (snapshotId: string) => dropSnapshotSubtreeOp(this.ctx, snapshotId);
   listSnapshots = (
     topicId: string,
-    filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
+    filter?: {
+      status?: SnapshotStatus;
+      workflowRunId?: string;
+      limit?: number;
+    },
   ) => listSnapshotsOp(this.ctx, topicId, filter);
 
   getSnapshotFileDiff(input: {
@@ -486,7 +501,11 @@ export class DeskCoordinator {
     return this.store.transaction(() => {
       const topic = this.store.getTopic(input.topicId);
       if (!topic) {
-        return { ok: false as const, status: 404 as const, code: "topic_not_found" as const };
+        return {
+          ok: false as const,
+          status: 404 as const,
+          code: "topic_not_found" as const,
+        };
       }
       return this.store.snapshots.readFileDiff({
         topicId: topic.id,

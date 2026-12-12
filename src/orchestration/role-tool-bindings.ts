@@ -58,7 +58,11 @@ export function buildControlPlaneToolBindings(
   actorTopicId: string | null,
   allowDispatch: boolean,
   dispatchedWorkers: DispatchedWorkerRecord[],
-): { handlers: ControlPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
+  allowedCallbackWorkerIds: ReadonlySet<string> | null = null,
+): {
+  handlers: ControlPlaneToolHandlers;
+  toolHandlers: ToolHandlerMap;
+} {
   const { turnFence } = turn;
   const fence = <T, R>(onCommit: () => T, onStale: R) =>
     withFencedTurn(ctx, turnFence, onCommit, onStale);
@@ -112,6 +116,7 @@ export function buildControlPlaneToolBindings(
               activeRunThreadIds: ctx.store.listActiveRunThreadIds(),
               activeHumanTurnWorkerIds: ctx.store.listActiveHumanWorkerIds(),
               focusLeaseActive: leaseExp !== null && Date.now() < leaseExp,
+              ...(allowedCallbackWorkerIds !== null ? { allowedCallbackWorkerIds } : {}),
             },
           );
         },
@@ -250,7 +255,9 @@ export function buildControlPlaneToolBindings(
     cancelWorkflow: (args) =>
       fence(
         () => {
-          const res = cancelWorkflowOp(ctx, { workflowRunId: args.workflowRunId });
+          const res = cancelWorkflowOp(ctx, {
+            workflowRunId: args.workflowRunId,
+          });
           if (res.status === 200) {
             return {
               ok: true,
@@ -266,7 +273,9 @@ export function buildControlPlaneToolBindings(
     resumeWorkflow: (args) =>
       fence(
         () => {
-          const res = resumeWorkflowOp(ctx, { workflowRunId: args.workflowRunId });
+          const res = resumeWorkflowOp(ctx, {
+            workflowRunId: args.workflowRunId,
+          });
           if (res.status === 200) {
             return {
               ok: true,
@@ -289,12 +298,23 @@ export function buildControlPlaneToolBindings(
         return { accepted: false as const, code: "worker_running" as const };
       }
       const args = raw as Parameters<ControlPlaneToolHandlers["dispatchWorker"]>[0];
+      if (
+        allowedCallbackWorkerIds !== null &&
+        (!args.workerSessionId || !allowedCallbackWorkerIds.has(args.workerSessionId))
+      ) {
+        return {
+          accepted: false as const,
+          code: "callback_target_locked" as const,
+          reason:
+            "回调轮次仅允许向本次携带 retryBudget 的原 workerSessionId 追发指令，禁止新建驻场同事或改派其他会话。",
+        };
+      }
       const { requiresApproval, ...rest } = args;
       const res = handlers.dispatchWorker({
         ...rest,
         ...(requiresApproval !== undefined ? { requiresApproval } : {}),
       });
-      if (res.accepted || res.code !== "stale_epoch") {
+      if (res.accepted || (res.code !== "stale_epoch" && res.code !== "callback_target_locked")) {
         dispatchedWorkers.push({
           topicId: args.topicId,
           ...(args.brief ? { brief: args.brief } : {}),
@@ -345,10 +365,23 @@ export function buildControlPlaneToolBindings(
       handlers.memoryUpsert?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["memoryUpsert"]>>[0],
       ),
-    dispatch_workflow: (raw) =>
-      handlers.dispatchWorkflow?.(
+    dispatch_workflow: (raw) => {
+      if (!allowDispatch) {
+        return { ok: false as const, accepted: false as const, code: "worker_running" as const };
+      }
+      if (allowedCallbackWorkerIds !== null) {
+        return {
+          ok: false as const,
+          accepted: false as const,
+          code: "callback_target_locked" as const,
+          reason:
+            "回调轮次禁止启动额外工作流，仅允许向本次携带 retryBudget 的原 workerSessionId 追发收尾指令。",
+        };
+      }
+      return handlers.dispatchWorkflow?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["dispatchWorkflow"]>>[0],
-      ),
+      );
+    },
     cancel_workflow: (raw) =>
       handlers.cancelWorkflow?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["cancelWorkflow"]>>[0],

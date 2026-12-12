@@ -83,7 +83,9 @@ export default async function verifyDualLayerMemory() {
             chunk({ content: "已派发面试总结任务，正在后台执行。" });
             chunk({}, "stop");
           } else if (lastUserText.includes("<desk-updates")) {
-            chunk({ content: "面试复盘任务已完成，两条经验已绑定 Checkpoint。" });
+            chunk({
+              content: "面试复盘任务已完成，两条经验已绑定 Checkpoint。",
+            });
             chunk({}, "stop");
           } else if (lastUserText.includes("复盘今天一面")) {
             const topicMatch = /<topic id="([^"]+)"[^>]*title="面试准备"/.exec(lastUserText);
@@ -139,7 +141,9 @@ export default async function verifyDualLayerMemory() {
             } else {
               assert.equal(parsedTool.ok, false);
               assert.equal(parsedTool.code, "memory_upsert_limit_reached");
-              chunk({ content: "已沉淀两条关键面试经验，第三条按每轮配额上限拦截。" });
+              chunk({
+                content: "已沉淀两条关键面试经验，第三条按每轮配额上限拦截。",
+              });
               chunk({}, "stop");
             }
           }
@@ -273,7 +277,11 @@ export default async function verifyDualLayerMemory() {
 
       const openGlobalRes = await api("/api/v1/desk/actions", {
         method: "POST",
-        body: { action: "open_memory_mirror", scope: "global", file: "RULES.md" },
+        body: {
+          action: "open_memory_mirror",
+          scope: "global",
+          file: "RULES.md",
+        },
       });
       assert.equal(openGlobalRes.status, 200);
       assert.equal(openGlobalRes.body.opened, true);
@@ -319,7 +327,11 @@ export default async function verifyDualLayerMemory() {
       assert.equal(patchedExp.body.summary, "算法按目标公司高频真题冲刺");
       const archivedOwnerExp = await api("/api/v1/desk/memory", {
         method: "POST",
-        body: { action: "update", memoryId: expCreate.body.id, status: "superseded" },
+        body: {
+          action: "update",
+          memoryId: expCreate.body.id,
+          status: "superseded",
+        },
       });
       assert.equal(archivedOwnerExp.status, 200);
       assert.equal(archivedOwnerExp.body.status, "superseded");
@@ -352,7 +364,11 @@ export default async function verifyDualLayerMemory() {
       });
       const handoffRes = await api("/api/v1/desk/actions", {
         method: "POST",
-        body: { action: "handoff_session", threadId: "secretary", reason: "阈值触发交接" },
+        body: {
+          action: "handoff_session",
+          threadId: "secretary",
+          reason: "阈值触发交接",
+        },
       });
       assert.equal(handoffRes.status, 200);
       assert.equal(handoffRes.body.rolled, true);
@@ -360,7 +376,9 @@ export default async function verifyDualLayerMemory() {
       assert(handoffRes.body.handoffSummary?.includes("终面时间是否选周四上午"));
 
       service.desk.store.transaction(() => {
-        for (const item of service.desk.store.listAttentionItems({ status: "open" })) {
+        for (const item of service.desk.store.listAttentionItems({
+          status: "open",
+        })) {
           service.desk.store.resolveAttentionItem(item.id, "dismissed");
         }
       });
@@ -440,6 +458,11 @@ export default async function verifyDualLayerMemory() {
       await closeHttpServer(upstream);
     }
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 6,
+      retryDelay: 100,
+    });
   }
 }

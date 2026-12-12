@@ -90,8 +90,12 @@ const steerWorkerArgs = z.strictObject({
 });
 
 const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
-const dismissCoworkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
-const getWorkerReceiptArgs = z.strictObject({ workerSessionId: z.string().min(1) });
+const dismissCoworkerArgs = z.strictObject({
+  workerSessionId: z.string().min(1),
+});
+const getWorkerReceiptArgs = z.strictObject({
+  workerSessionId: z.string().min(1),
+});
 
 const manageScheduleArgs = z.strictObject({
   action: z.enum(["create", "pause", "resume", "delete", "list"]),

@@ -5,6 +5,7 @@ import type {
   DeskSendMessageBody,
   DeskSendMessageResponse,
   DeskToolActivityEvent,
+  EmpiricalTurnEvidence,
   RunFailure,
   RunOwnerKind,
   SessionActivityEvent,
@@ -17,8 +18,8 @@ import { type KernelEffect, TurnKernel } from "../governance/turn-kernel.js";
 import { isTurnLive } from "./desk-actions.js";
 import {
   type DeskRuntimeContext,
-  MAX_CALLBACK_AUTO_RETRIES,
   parsePositiveIntEnv,
+  resolveMaxCallbackAutoRetries,
 } from "./desk-types.js";
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import {
@@ -135,10 +136,22 @@ function createUniversalTurnMonitor(
   );
 
   const applyEvent = (evt: Omit<LivenessEvent, "nowMs">) => {
-    const idleMap = { text: "idle_text", tool: "idle_tool", model: "idle_model" } as const;
+    const idleMap = {
+      text: "idle_text",
+      tool: "idle_tool",
+      model: "idle_model",
+    } as const;
     watchdog.setIdle(idleMap[evt.cause ?? "model"]);
-    const reduced = LivenessPolicy.reduce(livenessState, { ...evt, nowMs: performance.now() });
+    const nowMs = performance.now();
+    const prevLeaseDeadline = livenessState.runLeaseDeadlineMs;
+    const reduced = LivenessPolicy.reduce(livenessState, {
+      ...evt,
+      nowMs,
+    });
     livenessState = reduced.state;
+    if (livenessState.runLeaseDeadlineMs > prevLeaseDeadline) {
+      watchdog.extendLease(nowMs);
+    }
     if (
       reduced.decision !== "continue" &&
       reduced.decision.action === "abort" &&
@@ -168,20 +181,24 @@ function createUniversalTurnMonitor(
       applyEvent({
         type: evt.kind,
         cause: evt.cause,
-        ...(evt.toolName ? { toolName: evt.toolName } : {}),
+        toolName: evt.toolName,
+        toolOk: !evt.isError,
+        targetKey: evt.targetKey,
       });
     },
     onFallbackText: () => {
       if (!sawActivity) applyEvent({ type: "text_delta", cause: "text" });
     },
     onFallbackTool: (evt) => {
-      if (!sawActivity) {
-        applyEvent({
-          type: evt.phase === "started" ? "tool_execution_start" : "tool_execution_end",
-          cause: evt.phase === "started" ? "tool" : "model",
-          toolName: evt.toolName,
-        });
-      }
+      if (sawActivity) return;
+      const isStart = evt.phase === "started";
+      applyEvent({
+        type: isStart ? "tool_execution_start" : "tool_execution_end",
+        cause: isStart ? "tool" : "model",
+        toolName: evt.toolName,
+        toolOk: !evt.isError,
+        targetKey: `${evt.toolName}:${evt.detail ?? ""}`,
+      });
     },
   };
 }
@@ -197,6 +214,7 @@ function commitFencedTurnFailure(params: {
   aborted: boolean;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
   toolExecutions?: readonly ToolExecutionCapture[] | undefined;
+  evidence?: EmpiricalTurnEvidence | undefined;
 }): { failureCode: RunFailure | null; receipt: WorkerReceipt | null } {
   const { ctx, turn, roleSpec, prepared } = params;
   if (ctx.isClosed()) return { failureCode: null, receipt: null };
@@ -208,6 +226,11 @@ function commitFencedTurnFailure(params: {
 
   const turnFence = resolveTurnFence(turn);
   const fenced = ctx.store.fencedTransaction(turnFence, () => {
+    const hasBudgetProgress = prepared?.onBeforeSettleInTx({
+      outcome: "failed",
+      toolExecutions: params.toolExecutions,
+      evidence: params.evidence,
+    });
     const usedRetries = ctx.store.mailbox.getAutoRetryCount(turn.threadId);
     const reduced = TurnKernel.reduceTurnFailure(
       {
@@ -227,17 +250,14 @@ function commitFencedTurnFailure(params: {
         livenessReason: params.livenessReason,
         aborted: params.aborted,
         usedRetries,
-        maxRetries: MAX_CALLBACK_AUTO_RETRIES,
+        maxRetries: resolveMaxCallbackAutoRetries(ctx.env),
+        hasBudgetProgress,
         ...(summaryOverride ? { summaryOverride } : {}),
+        evidence: params.evidence,
         blockedToolAttempts: params.blockedToolAttempts,
       },
       nowStr,
     );
-
-    prepared?.onBeforeSettleInTx({
-      outcome: "failed",
-      toolExecutions: params.toolExecutions,
-    });
     ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason);
     let createdAttentionId: string | null = null;
     if (reduced.receipt && reduced.nextWorkerState) {
@@ -256,7 +276,10 @@ function commitFencedTurnFailure(params: {
       receipt: reduced.receipt,
       effects: reduced.effects.map((eff) =>
         eff.type === "emit_desk_update" && createdAttentionId
-          ? { ...eff, refs: { ...eff.refs, attentionItemId: createdAttentionId } }
+          ? {
+              ...eff,
+              refs: { ...eff.refs, attentionItemId: createdAttentionId },
+            }
           : eff,
       ),
     };
@@ -264,7 +287,10 @@ function commitFencedTurnFailure(params: {
 
   if (fenced.committed) {
     interpretKernelEffects(ctx, fenced.value.effects);
-    return { failureCode: fenced.value.failureCode, receipt: fenced.value.receipt };
+    return {
+      failureCode: fenced.value.failureCode,
+      receipt: fenced.value.receipt,
+    };
   }
   return { failureCode: null, receipt: null };
 }
@@ -305,11 +331,12 @@ function commitFencedTurnCompletion(params: {
         checkpointId: artifacts.checkpointId,
         needsMirrorSync: artifacts.needsMirrorSync,
         escalated: translated.escalated,
-        ...(translated.decisionOptions ? { decisionOptions: translated.decisionOptions } : {}),
+        decisionOptions: translated.decisionOptions,
         blockedToolAttempts: params.blockedToolAttempts,
         childDispatches: translated.childDispatches,
         createdAttentionId: translated.createdAttentionId,
         retryBudget: translated.retryBudget,
+        inSessionFollowUp: translated.inSessionFollowUp,
       },
       nowStr,
     );
@@ -361,7 +388,10 @@ function commitFencedTurnCompletion(params: {
         return {
           ...eff,
           reason: promote ? "attention_updated" : eff.reason,
-          refs: { ...eff.refs, ...(attentionItemId ? { attentionItemId } : {}) },
+          refs: {
+            ...eff.refs,
+            ...(attentionItemId ? { attentionItemId } : {}),
+          },
         };
       }),
     };
@@ -392,6 +422,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
 
     let prepared: PreparedRoleTurn | null = null;
     let traceSession: TurnTraceSession | null = null;
+    let inSessionFollowUpScheduled = false;
     try {
       prepared = roleSpec.prepareTurnInput(ctx, turn);
       traceSession = createTurnTraceSession(ctx, turn, prepared);
@@ -440,9 +471,10 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
             ...evt,
           });
         },
+        onToolExecution: prepared.onToolExecutionHook,
         setSteerHandler: (handler) =>
           ctx.liveHandles.setSteerHandler(turn.threadId, turn.runId, handler),
-        ...(traceSession.collector ? { traceCollector: traceSession.collector } : {}),
+        traceCollector: traceSession.collector,
       });
       monitor.watchdog.dispose();
 
@@ -465,6 +497,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           aborted: controller.signal.aborted || execResult.status === "aborted",
           blockedToolAttempts: execResult.blockedToolAttempts,
           toolExecutions: execResult.toolExecutions,
+          evidence: execResult.evidence,
         });
         traceSession.finalizeFailure({
           execResult,
@@ -490,6 +523,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         return;
       }
 
+      inSessionFollowUpScheduled = Boolean(translated.inSessionFollowUp);
       const committed = commitFencedTurnCompletion({
         ctx,
         turn,
@@ -532,7 +566,11 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     } finally {
       monitor.watchdog.dispose();
       ctx.liveHandles.release(turn.threadId, turn.runId);
-      if (!ctx.isClosed() && roleSpec.capabilities.drainOwnMailboxAfterTurn) {
+      if (
+        !ctx.isClosed() &&
+        roleSpec.capabilities.drainOwnMailboxAfterTurn &&
+        !inSessionFollowUpScheduled
+      ) {
         drainMailbox(turn.threadId);
       }
     }
@@ -661,6 +699,11 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     threadId: string,
     task: string,
     ownerKind: RunOwnerKind = "system",
+    options?: {
+      readonly empiricalFollowUpAttempt?: number | undefined;
+      readonly carriedChangedFiles?: readonly string[] | undefined;
+      readonly carriedCheckpointId?: string | null | undefined;
+    },
   ): Promise<void> {
     if (ctx.isClosed()) return;
     const claimed = ctx.store.transaction(() => {
@@ -689,7 +732,10 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         ownerKind,
         inputText: task,
         inputMessageId: started.inputMessage.id,
-        ...(topicId ? { preferredTopicId: topicId } : {}),
+        preferredTopicId: topicId ?? undefined,
+        empiricalFollowUpAttempt: options?.empiricalFollowUpAttempt,
+        carriedChangedFiles: options?.carriedChangedFiles,
+        carriedCheckpointId: options?.carriedCheckpointId,
       } satisfies EngineTurnDescriptor;
     });
     if (!claimed) return;

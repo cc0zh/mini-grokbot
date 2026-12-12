@@ -129,7 +129,11 @@ export function canonicalizeExecArgv(
   if (!hasExplicitArgs) {
     const preCheck = validateBasicExecToken(trimmedCmd);
     if (preCheck) {
-      return { ok: false, code: preCheck, message: `Blocked script command: ${preCheck}` };
+      return {
+        ok: false,
+        code: preCheck,
+        message: `Blocked script command: ${preCheck}`,
+      };
     }
     const parsed = parseShellFreeArgv(trimmedCmd);
     if (!parsed.ok) {
@@ -145,7 +149,11 @@ export function canonicalizeExecArgv(
 
   const binViolation = validateBasicExecToken(rawBin);
   if (binViolation) {
-    return { ok: false, code: binViolation, message: `Blocked script command: ${binViolation}` };
+    return {
+      ok: false,
+      code: binViolation,
+      message: `Blocked script command: ${binViolation}`,
+    };
   }
   if (isForbiddenShellBinary(rawBin)) {
     const baseBinName = extractBaseBinaryName(rawBin);
@@ -170,7 +178,11 @@ export function canonicalizeExecArgv(
   if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
     const norm = normalizeWorkspaceRelPath(rawBin);
     if (!norm.ok) {
-      return { ok: false, code: norm.code, message: `Blocked script path: ${norm.code}` };
+      return {
+        ok: false,
+        code: norm.code,
+        message: `Blocked script path: ${norm.code}`,
+      };
     }
     return { ok: true, argv: ["node", norm.relPath, ...argList] };
   }
@@ -183,5 +195,9 @@ export function canonicalizeExecArgv(
     return { ok: true, argv: ["node", ...normalizedArgs] };
   }
 
-  return { ok: true, argv: [rawBin, ...argList] };
+  const normalizedBin =
+    !rawBin.includes("/") && !rawBin.includes("\\") && /\.cmd$/i.test(rawBin)
+      ? rawBin.slice(0, -4).toLowerCase()
+      : rawBin;
+  return { ok: true, argv: [normalizedBin, ...argList] };
 }

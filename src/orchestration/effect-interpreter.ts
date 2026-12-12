@@ -5,6 +5,45 @@ import type { DeskRuntimeContext } from "./desk-types.js";
 import { syncMirrorsForScope } from "./memory-operations.js";
 import { applySessionCompactionRoll } from "./session-handoff.js";
 
+function dispatchSpawnTurnEffect(
+  ctx: DeskRuntimeContext,
+  effect: Extract<KernelEffect, { type: "spawn_turn" }>,
+): void {
+  const followUpOpts = {
+    empiricalFollowUpAttempt: effect.empiricalFollowUpAttempt,
+    carriedChangedFiles: effect.carriedChangedFiles,
+    carriedCheckpointId: effect.carriedCheckpointId,
+  };
+  setImmediate(() =>
+    ctx.runGuarded("spawn_delegated_turn", () =>
+      ctx.spawnDelegatedTurn(effect.threadId, effect.inputText, effect.ownerKind, followUpOpts),
+    ),
+  );
+}
+
+function dispatchEmitSseEffect(
+  ctx: DeskRuntimeContext,
+  effect: Extract<KernelEffect, { type: "emit_sse" }>,
+): void {
+  const eventName = effect.event as DeskSseEventName;
+  ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
+  if (eventName !== "desk.run_finished" || !ctx.onTurnSettled) return;
+  const data = effect.data as {
+    threadId?: unknown;
+    role?: unknown;
+    status?: unknown;
+  };
+  if (typeof data.threadId === "string" && (data.role === "coworker" || data.role === "subagent")) {
+    const settledThreadId = data.threadId;
+    const settledStatus = typeof data.status === "string" ? data.status : "completed";
+    setImmediate(() =>
+      ctx.runGuarded("workflow_turn_settled", () =>
+        Promise.resolve(ctx.onTurnSettled?.(settledThreadId, settledStatus)),
+      ),
+    );
+  }
+}
+
 /**
  * Imperative Shell interpreter for pure KernelEffect algebraic values.
  * Must ONLY be invoked after the originating SQLite WAL transaction has committed.
@@ -26,14 +65,7 @@ export function interpretKernelEffects(
         break;
       }
       case "spawn_turn": {
-        const targetId = effect.threadId;
-        const prompt = effect.inputText;
-        const owner = effect.ownerKind;
-        setImmediate(() =>
-          ctx.runGuarded("spawn_delegated_turn", () =>
-            ctx.spawnDelegatedTurn(targetId, prompt, owner),
-          ),
-        );
+        dispatchSpawnTurnEffect(ctx, effect);
         break;
       }
       case "drain_mailbox": {
@@ -41,23 +73,7 @@ export function interpretKernelEffects(
         break;
       }
       case "emit_sse": {
-        const eventName = effect.event as DeskSseEventName;
-        ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
-        if (eventName === "desk.run_finished" && ctx.onTurnSettled) {
-          const data = effect.data as { threadId?: unknown; role?: unknown; status?: unknown };
-          if (
-            typeof data.threadId === "string" &&
-            (data.role === "coworker" || data.role === "subagent")
-          ) {
-            const settledThreadId = data.threadId;
-            const settledStatus = typeof data.status === "string" ? data.status : "completed";
-            setImmediate(() =>
-              ctx.runGuarded("workflow_turn_settled", () =>
-                Promise.resolve(ctx.onTurnSettled?.(settledThreadId, settledStatus)),
-              ),
-            );
-          }
-        }
+        dispatchEmitSseEffect(ctx, effect);
         break;
       }
       case "emit_desk_update": {

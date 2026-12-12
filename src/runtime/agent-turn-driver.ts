@@ -66,7 +66,12 @@ function recordObservedFileChange(
   }
 }
 
-function recordObservedScriptRun(notes: string[], command: string, result: unknown): void {
+function recordObservedScriptRun(
+  notes: string[],
+  command: string,
+  scriptArgs: readonly string[] | undefined,
+  result: unknown,
+): void {
   if (!result || typeof result !== "object") return;
   const rec = result as {
     ok?: unknown;
@@ -74,7 +79,9 @@ function recordObservedScriptRun(notes: string[], command: string, result: unkno
     timedOut?: unknown;
     code?: unknown;
   };
-  const label = command.trim().slice(0, 60) || "script";
+  const fullCmd =
+    scriptArgs && scriptArgs.length > 0 ? `${command.trim()} ${scriptArgs.join(" ")}` : command;
+  const label = fullCmd.replace(/\s+/g, " ").trim().slice(0, 60) || "script";
   if (rec.ok === true) {
     notes.push(`${label}: ok (exit 0)`);
     return;
@@ -104,14 +111,16 @@ function extractPostExecTreeSha256(rawOutput: string): string | undefined {
   }
 }
 
+function enrichSingleToolExecution(exec: ToolExecutionCapture): ToolExecutionCapture {
+  if (exec.postExecTreeSha256 || !TREE_HASH_EXEC_TOOL_SET.has(exec.toolName)) {
+    return exec;
+  }
+  const postExecTreeSha256 = extractPostExecTreeSha256(exec.rawOutput);
+  return postExecTreeSha256 ? { ...exec, postExecTreeSha256 } : exec;
+}
+
 function enrichToolExecutions(executions: readonly ToolExecutionCapture[]): ToolExecutionCapture[] {
-  return executions.map((exec) => {
-    if (exec.postExecTreeSha256 || !TREE_HASH_EXEC_TOOL_SET.has(exec.toolName)) {
-      return exec;
-    }
-    const postExecTreeSha256 = extractPostExecTreeSha256(exec.rawOutput);
-    return postExecTreeSha256 ? { ...exec, postExecTreeSha256 } : exec;
-  });
+  return executions.map(enrichSingleToolExecution);
 }
 
 function buildWorkspaceToolContext(
@@ -174,12 +183,15 @@ function buildWorkspaceToolContext(
         scriptInput,
         async () =>
           workspaceHooks
-            ? workspaceHooks.runProjectScript(scriptRoot, { ...scriptInput, signal })
+            ? workspaceHooks.runProjectScript(scriptRoot, {
+                ...scriptInput,
+                signal,
+              })
             : unbound,
         externalTape,
         traceCollector,
       );
-      recordObservedScriptRun(collector.verificationNotes, args.command, res);
+      recordObservedScriptRun(collector.verificationNotes, args.command, args.args, res);
       return res;
     },
   };
@@ -193,7 +205,11 @@ function bindGatedTurnTools(params: {
   workspaceHooks: WorkspaceToolHooks | undefined;
   collector: WorkspaceObservationCollector;
   externalTape: ExternalTapeResolver | undefined;
-}): { tools: AgentTool[]; gate: ToolGate; allowedToolNames?: ReadonlySet<string> } {
+}): {
+  tools: AgentTool[];
+  gate: ToolGate;
+  allowedToolNames?: ReadonlySet<string>;
+} {
   const {
     request,
     toolSpec,
@@ -452,6 +468,12 @@ export function createAgentTurnDriver({
         ...(request.onTextDelta ? { onTextDelta: request.onTextDelta } : {}),
         ...(request.onThinkingDelta ? { onThinkingDelta: request.onThinkingDelta } : {}),
         ...(request.onToolActivity ? { onToolActivity: request.onToolActivity } : {}),
+        ...(request.onToolExecution
+          ? {
+              onToolExecution: (cap: ToolExecutionCapture) =>
+                request.onToolExecution?.(enrichSingleToolExecution(cap)),
+            }
+          : {}),
         ...(request.traceCollector ? { traceCollector: request.traceCollector } : {}),
       });
 

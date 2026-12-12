@@ -31,6 +31,14 @@ export function escapePromptData(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
+export function escapeXmlAttr(value: string): string {
+  return escapePromptData(value).replaceAll('"', "&quot;");
+}
+
+export function wrapUntrustedContent(source: string, content: string): string {
+  return `<untrusted-content source="${escapeXmlAttr(source)}">${escapePromptData(content)}</untrusted-content>`;
+}
+
 export interface TopicWorkflowSummaryItem {
   workflowRunId: string;
   title: string;
@@ -117,6 +125,7 @@ export type DispatchWorkerResult =
         | "worker_running"
         | "coworker_cap_exceeded"
         | "coworker_dismissed"
+        | "callback_target_locked"
         | "stale_epoch";
       reason?: string;
     }
@@ -266,7 +275,12 @@ export interface WorkspaceToolHooks {
   editProjectFile?(
     topicId: string,
     workspacePath: string | null,
-    input: { path: string; oldText: string; newText: string; replaceAll?: boolean },
+    input: {
+      path: string;
+      oldText: string;
+      newText: string;
+      replaceAll?: boolean;
+    },
   ): unknown;
   grepProjectFiles?(
     topicId: string,
@@ -395,8 +409,9 @@ export interface AgentTurnExecutionRequest {
   onThinkingDelta?: (delta: string) => void;
   onTextDelta?: (delta: string) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
+  onToolExecution?: ((capture: ToolExecutionCapture) => void) | undefined;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
-  traceCollector?: TurnTraceCollector;
+  traceCollector?: TurnTraceCollector | undefined;
 }
 
 export interface AgentTurnExecutionResult {

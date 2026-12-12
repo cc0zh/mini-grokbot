@@ -692,13 +692,16 @@ function advanceForwardEdges(
   }
   const outNext = idx.nextEdges.filter((e) => e.fromNodeId === completedNodeId);
   if (outNext.length === 0) {
+    const shouldAutoPromote =
+      idx.autoPromoteOnVerify ||
+      (idx.forkEdges.length === 0 && idx.nodeById.get(completedNodeId)?.kind === "verify_gate");
     const effects: WorkflowEffect[] =
-      snapshotId && idx.autoPromoteOnVerify
+      snapshotId && shouldAutoPromote
         ? [
             { kind: "promote_snapshot", snapshotId, branchKey },
             { kind: "complete_run", winningSnapshotId: snapshotId },
           ]
-        : [{ kind: "complete_run", winningSnapshotId: null }];
+        : [{ kind: "complete_run", winningSnapshotId: snapshotId }];
     return { nextRunStatus: "completed", effects };
   }
   const effects: WorkflowEffect[] = [];

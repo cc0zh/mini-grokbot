@@ -307,6 +307,45 @@ function buildWaitingUserReceiptOutcome(params: {
   };
 }
 
+function formatVerificationDigest(allNotes: readonly string[]): string | undefined {
+  if (allNotes.length === 0) return undefined;
+  if (allNotes.length === 1) {
+    return sanitizePlainText(allNotes[0] ?? "", 300, "已执行脚本验证");
+  }
+  const latest = allNotes.at(-1) ?? "";
+  const lead = latest.includes(": ok") ? `最终验证通过 (${latest})` : `最近验证未通过 (${latest})`;
+  const history = allNotes.slice(-5, -1).join("; ");
+  return sanitizePlainText(`${lead}；前序记录: ${history}`, 300, "已执行脚本验证");
+}
+
+function resolveTruncatedReceiptMeta(
+  topicTitle: string,
+  errorMessage: string | null,
+  textReply: string,
+): { blocker: string; summaryText: string } {
+  const err = (errorMessage ?? "").trim();
+  if (err === "llm_turn_budget_exceeded") {
+    const tail = textReply ? `：${textReply}` : "。";
+    return {
+      blocker: "llm_turn_budget_exceeded",
+      summaryText: `[${topicTitle}] 单次运行达到对话轮次上限，已保留当前改动与验证存根，可继续派发完成剩余步骤${tail}`,
+    };
+  }
+  if (err === "tool_call_budget_exceeded") {
+    const tail = textReply ? `：${textReply}` : "。";
+    return {
+      blocker: "tool_call_budget_exceeded",
+      summaryText: `[${topicTitle}] 单次运行达到工具调用上限，已保留当前改动与验证存根，可继续派发完成剩余步骤${tail}`,
+    };
+  }
+  return {
+    blocker: "model_output_truncated",
+    summaryText: textReply
+      ? `[${topicTitle}] 模型输出达到长度上限被截断：${textReply}`
+      : `[${topicTitle}] 模型输出达到长度上限被截断，任务未完成。`,
+  };
+}
+
 function synthesizeWorkerReceiptFromEvidence(input: {
   readonly topicTitle: string;
   readonly status: SessionLoopTerminalStatus;
@@ -318,10 +357,7 @@ function synthesizeWorkerReceiptFromEvidence(input: {
 }): SynthesizedWorkerTurnOutcome {
   const changedFiles = [...input.evidence.changedFiles].slice(0, 32);
   const allNotes = [...input.evidence.verificationNotes, ...(input.extraVerificationNotes ?? [])];
-  const verification =
-    allNotes.length > 0
-      ? sanitizePlainText(allNotes.slice(-6).join("; "), 300, "已执行脚本验证")
-      : undefined;
+  const verification = formatVerificationDigest(allNotes);
   const receiptEvidence = {
     ...(changedFiles.length > 0 ? { changedFiles } : {}),
     ...(verification ? { verification } : {}),
@@ -329,16 +365,26 @@ function synthesizeWorkerReceiptFromEvidence(input: {
 
   const textReply = input.finalTurnText || input.lastAnyTurnText;
   if (input.status === "truncated") {
-    const summaryText = textReply
-      ? `[${input.topicTitle}] 模型输出达到长度上限被截断：${textReply}`
-      : `[${input.topicTitle}] 模型输出达到长度上限被截断，任务未完成。`;
+    const truncatedMeta = resolveTruncatedReceiptMeta(
+      input.topicTitle,
+      input.errorMessage,
+      textReply,
+    );
     const receipt = workerReceiptSchema.parse({
       status: "error",
-      blocker: "model_output_truncated",
-      summary: sanitizePlainText(summaryText, MAX_WORKER_RECEIPT_SUMMARY, "输出被截断"),
+      blocker: truncatedMeta.blocker,
+      summary: sanitizePlainText(
+        truncatedMeta.summaryText,
+        MAX_WORKER_RECEIPT_SUMMARY,
+        "输出被截断",
+      ),
       ...receiptEvidence,
     });
-    return { replyText: textReply || receipt.summary, receipt, escalated: false };
+    return {
+      replyText: textReply || receipt.summary,
+      receipt,
+      escalated: false,
+    };
   }
 
   const evidenceSummary = [
