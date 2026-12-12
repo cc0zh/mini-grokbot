@@ -229,6 +229,9 @@ try {
     // Topic CRUD: rename, edit workspacePath, verify autoDispatch state, archive & restore + reload
     await page.getByTestId("topic-settings-btn-topic-daily").click();
     await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
+    await page.waitForFunction(
+      () => (document.querySelector('[data-testid="edit-topic-title-input"]')?.value ?? "") !== "",
+    );
     await page.getByTestId("edit-topic-title-input").fill("重构后日常主题");
     await page.getByTestId("edit-topic-workspace-input").fill(dailyWorkDir);
     await page.getByTestId("topic-settings-save-btn").click();
@@ -244,6 +247,9 @@ try {
       .waitFor({ state: "visible", timeout: 10_000 });
     await page.getByTestId("topic-settings-btn-topic-daily").click();
     await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
+    await page.waitForFunction(
+      () => (document.querySelector('[data-testid="edit-topic-title-input"]')?.value ?? "") !== "",
+    );
     assert.equal(await page.getByTestId("edit-topic-title-input").inputValue(), "重构后日常主题");
     assert.equal(await page.getByTestId("edit-topic-workspace-input").inputValue(), dailyWorkDir);
     assert.equal(
