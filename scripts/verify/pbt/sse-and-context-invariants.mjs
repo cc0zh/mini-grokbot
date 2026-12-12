@@ -18,7 +18,10 @@ import {
 import { buildSituationXml } from "../../../dist/runtime/desk-prompt-parts.js";
 import { createTurnThinkSplitter } from "../../../dist/runtime/session-loop.js";
 import { getToolSchemaMeta } from "../../../dist/runtime/tools.js";
-import { parseDeskDispatch, parseDeskUpdates } from "../../../dist/web/desk/parsers.js";
+import {
+  parseDeskDispatchMessage as parseDeskDispatch,
+  parseDeskUpdatesMessage as parseDeskUpdates,
+} from "../../../dist/web/state/parsers.js";
 import { runProperty } from "../pbt-harness.mjs";
 
 async function verifyEventStreamBusCursorInvariants() {

@@ -665,6 +665,14 @@ try {
         .locator(`[data-testid="nav-worker-${interviewWorkerId}"][data-worker-state="done"]`)
         .waitFor({ state: "visible", timeout: 12_000 });
 
+      // Wait for any background <desk-updates> callback turn on secretary to settle first
+      const preCancelDeadline = Date.now() + 8_000;
+      while (Date.now() < preCancelDeadline) {
+        const secSnap = await apiJson(running.origin, token, "/api/v1/desk/sessions/secretary");
+        if (secSnap.data?.latestRun?.status !== "running") break;
+        await delay(40);
+      }
+
       // 2b) Silent skip of APPROVAL_DISPATCH creates zero persisted DB timeline turns
       await deskUi.selectTopic("topic-research");
       await deskUi.sendChatMessage("请先发确认卡再派发：调研边缘缓存架构");
@@ -676,6 +684,19 @@ try {
         "",
       );
       assert(cancelCardId, "approval card for cancel flow must exist");
+
+      const settleDeadline = Date.now() + 8_000;
+      while (Date.now() < settleDeadline) {
+        const secSnap = await apiJson(running.origin, token, "/api/v1/desk/sessions/secretary");
+        if (secSnap.data?.latestRun?.status !== "running") break;
+        await delay(40);
+      }
+      await page.waitForFunction(
+        () => !document.querySelector('[data-testid="live-stream-tail"]'),
+        null,
+        { timeout: 8_000 },
+      );
+      await page.waitForTimeout(80);
       const persistedBeforeCancel = await page
         .locator('[data-testid="stream-timeline"] [data-message-id]')
         .count();
