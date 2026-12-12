@@ -10,7 +10,7 @@ const MAX_INLINE_BLOB_BYTES = 128 * 1024;
 function resolveDefaultTraceDir(cliDir) {
   if (cliDir) return path.resolve(cliDir);
   if (process.env.DESK_TRACE_DIR?.trim()) return path.resolve(process.env.DESK_TRACE_DIR.trim());
-  const dbPath = process.env.DB_PATH?.trim() || path.join(ROOT_DIR, "desk.sqlite");
+  const dbPath = process.env.DB_PATH?.trim() || path.join(ROOT_DIR, ".desk", "mini-grokbot.sqlite");
   return `${path.resolve(dbPath)}.traces`;
 }
 

@@ -65,24 +65,17 @@ function compactText(value: string, maxLen: number): string {
   return oneLine.length <= maxLen ? oneLine : `${oneLine.slice(0, maxLen - 1)}…`;
 }
 
+const SUMMARY_ARG_KEYS = ["path", "pattern", "query", "receipt_id", "receiptId", "goal"] as const;
+
 export function summarizeToolArgs(args: Record<string, unknown>): string {
-  const primary =
-    typeof args.path === "string"
-      ? args.path
-      : typeof args.command === "string"
-        ? [args.command, ...(Array.isArray(args.args) ? args.args.map(String) : [])].join(" ")
-        : typeof args.pattern === "string"
-          ? args.pattern
-          : typeof args.query === "string"
-            ? args.query
-            : typeof args.receipt_id === "string"
-              ? args.receipt_id
-              : typeof args.receiptId === "string"
-                ? args.receiptId
-                : typeof args.goal === "string"
-                  ? args.goal
-                  : "";
-  if (primary) return compactText(primary, MAX_ARGS_SUMMARY_CHARS);
+  if (typeof args.command === "string") {
+    const argv = Array.isArray(args.args) ? args.args.map(String) : [];
+    return compactText([args.command, ...argv].join(" "), MAX_ARGS_SUMMARY_CHARS);
+  }
+  for (const key of SUMMARY_ARG_KEYS) {
+    const val = args[key];
+    if (typeof val === "string" && val.length > 0) return compactText(val, MAX_ARGS_SUMMARY_CHARS);
+  }
   const raw = JSON.stringify(args);
   return raw === "{}" ? "" : compactText(raw, MAX_ARGS_SUMMARY_CHARS);
 }
@@ -389,6 +382,63 @@ export const ReceiptStore = Object.freeze({
     return records;
   },
 
+  cloneReceiptsForRunMap(
+    db: DatabaseSync,
+    input: {
+      sourceThreadId: string;
+      targetThreadId: string;
+      runIdMap: ReadonlyMap<string, string>;
+    },
+  ): number {
+    if (input.runIdMap.size === 0) return 0;
+    const selectByRun = stmt(
+      db,
+      "SELECT * FROM tool_receipts WHERE thread_id = ? AND run_id = ? ORDER BY seq ASC",
+    );
+    const insert = stmt(
+      db,
+      `INSERT INTO tool_receipts (
+         receipt_id, thread_id, run_id, seq, tool_name, args_summary, ok,
+         duration_ms, byte_len, line_count, output_blob_id, target_path, file_sha256,
+         is_read_tool, tool_call_id, args_json, replay_text, folded, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let cloned = 0;
+    for (const [oldRunId, newRunId] of input.runIdMap.entries()) {
+      const runShort = newRunId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6);
+      for (const rawRow of selectByRun.all(input.sourceThreadId, oldRunId)) {
+        const rec = mapReceiptRow(rawRow as Record<string, unknown>);
+        const newReceiptId = `r_${runShort}_${rec.seq}`;
+        const nextReplay = rec.replayText
+          .replaceAll(`#${rec.receiptId}`, `#${newReceiptId}`)
+          .replaceAll(`"${rec.receiptId}"`, `"${newReceiptId}"`);
+        insert.run(
+          newReceiptId,
+          input.targetThreadId,
+          newRunId,
+          rec.seq,
+          rec.toolName,
+          encodeText(rec.argsSummary),
+          rec.ok ? 1 : 0,
+          rec.durationMs,
+          rec.byteLen,
+          rec.lineCount,
+          rec.outputBlobId,
+          rec.targetPath,
+          rec.fileSha256,
+          rec.isReadTool ? 1 : 0,
+          rec.toolCallId,
+          rec.argsJson,
+          encodeText(nextReplay),
+          rec.folded ? 1 : 0,
+          rec.createdAt,
+        );
+        cloned += 1;
+      }
+    }
+    return cloned;
+  },
+
   listReplayReceipts(db: DatabaseSync, threadId: string): ToolReceiptReplayRow[] {
     const rows = stmt(
       db,
@@ -484,10 +534,12 @@ export const ReceiptStore = Object.freeze({
     const blobDir = resolveBlobDir(input.workspacePath, input.fallbackBlobDir);
     const query = stmt(
       db,
-      `SELECT rowid, tool_name, is_read_tool, target_path, file_sha256, output_blob_id
-       FROM tool_receipts
-       WHERE thread_id = ? AND ok = 1
-       ORDER BY rowid ASC`,
+      `SELECT tr.rowid, tr.tool_name, tr.is_read_tool, tr.target_path, tr.file_sha256, tr.output_blob_id
+       FROM tool_receipts tr
+       LEFT JOIN runs r ON r.thread_id = tr.thread_id AND r.id = tr.run_id
+       WHERE tr.thread_id = ? AND tr.ok = 1
+         AND (r.submission_id IS NULL OR r.submission_id NOT LIKE '"fork-seed:%')
+       ORDER BY tr.rowid ASC`,
     );
     const rows = input.threadIds
       .flatMap((threadId) => query.all(threadId))

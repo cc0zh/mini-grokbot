@@ -14,7 +14,7 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || process.env.PORT?.tri
 
 const modelConfig = await resolveModelConfig(process.env);
 const service = createService({
-  dbPath: process.env.DB_PATH ?? "./mini-grokbot.sqlite",
+  dbPath: process.env.DB_PATH?.trim() || "./.desk/mini-grokbot.sqlite",
   accessToken: process.env.ACCESS_TOKEN ?? "",
 });
 const root = fileURLToPath(new URL("../web-ui/", import.meta.url));

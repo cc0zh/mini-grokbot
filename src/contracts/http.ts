@@ -1,14 +1,17 @@
 import { z } from "zod";
-import { contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
+import { agentTypeSchema, contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
 import {
   createTopicBodySchema,
   deskBrowseDirectoriesResponseSchema,
   deskCreateScheduleBodySchema,
   deskCreateSessionBodySchema,
   deskDeleteScheduleResponseSchema,
+  deskDiscardForkResponseSchema,
   deskExplainFileResponseSchema,
+  deskForkCheckpointResponseSchema,
   deskListCheckpointsResponseSchema,
   deskListSchedulesResponseSchema,
+  deskPromoteForkResponseSchema,
   deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
   deskRewindCheckpointPreviewSchema,
@@ -25,6 +28,7 @@ import {
   deskWorkspaceFileResponseSchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
+  forkPromoteStrategySchema,
   sessionHandoffResultSchema,
   stageLoopViewSchema,
   taskMetaSchema,
@@ -102,6 +106,31 @@ export const deskDismissCoworkerActionSchema = z.strictObject({
   workerId: id,
 });
 
+export const deskForkCheckpointActionSchema = z.strictObject({
+  action: z.literal("fork_checkpoint"),
+  checkpointId: id,
+  name: nonblankText.max(80).optional(),
+  prompt: nonblankText.optional(),
+  agentType: agentTypeSchema.optional(),
+});
+
+export const deskPromoteForkActionSchema = z.strictObject({
+  action: z.literal("promote_fork"),
+  workerId: id,
+  note: z
+    .string()
+    .trim()
+    .max(300)
+    .refine((t) => !t.includes("\0"))
+    .optional(),
+  strategy: forkPromoteStrategySchema.optional(),
+});
+
+export const deskDiscardForkActionSchema = z.strictObject({
+  action: z.literal("discard_fork"),
+  workerId: id,
+});
+
 export const deskActionBodySchema = z.union([
   z.strictObject({
     action: z.literal("resolve_attention"),
@@ -164,6 +193,9 @@ export const deskActionBodySchema = z.union([
   deskPromoteWorkflowBranchActionSchema,
   deskCancelWorkflowActionSchema,
   deskResumeWorkflowActionSchema,
+  deskForkCheckpointActionSchema,
+  deskPromoteForkActionSchema,
+  deskDiscardForkActionSchema,
 ]);
 
 export const deskMutateMemoryBodySchema = z.union([
@@ -296,6 +328,9 @@ export const httpEndpoints = {
         deskBrowseDirectoriesResponseSchema,
         deskOpenMemoryMirrorResponseSchema,
         deskWorkflowActionResponseSchema,
+        deskForkCheckpointResponseSchema,
+        deskPromoteForkResponseSchema,
+        deskDiscardForkResponseSchema,
       ]),
       ...mutationErrors,
       403: apiError("desk_meta_forbidden", "readonly_sandbox_violation"),
@@ -311,6 +346,7 @@ export const httpEndpoints = {
         "file_not_found",
         "workflow_not_found",
         "branch_not_found",
+        "snapshot_not_found",
       ),
       409: apiError(
         "attention_not_open",
@@ -322,6 +358,7 @@ export const httpEndpoints = {
         "workflow_conflict",
         "workflow_invalid_state",
         "live_workspace_drift",
+        "fork_not_active",
       ),
     },
   },

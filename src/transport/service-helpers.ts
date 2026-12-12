@@ -184,16 +184,52 @@ export function resolveSnapshotDiffProjectView(
   topicId: string,
   snapshotId: string | undefined,
   relPath: string | undefined,
+  against?: string | undefined,
 ): { status: 200; body: unknown } | { status: 400 | 403 | 404; body: { error: { code: string } } } {
   const trimmedSnap = (snapshotId ?? "").trim();
   if (!trimmedSnap) return { status: 400, body: { error: { code: "invalid_request" } } };
+  if (against !== undefined && against !== "base" && against !== "live") {
+    return { status: 400, body: { error: { code: "invalid_request" } } };
+  }
   const res = desk.getSnapshotFileDiff({
     topicId,
     snapshotId: trimmedSnap,
     path: relPath ?? "",
+    ...(against === "base" || against === "live" ? { against } : {}),
   });
   return res.ok
     ? { status: 200, body: res.diff }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
+function handleCheckpointForkAction(
+  desk: DeskCoordinator,
+  act: Extract<DeskActionBody, { action: "fork_checkpoint" | "promote_fork" | "discard_fork" }>,
+): ActionReply {
+  if (act.action === "fork_checkpoint") {
+    const res = desk.forkCheckpoint({
+      checkpointId: act.checkpointId,
+      ...(act.name !== undefined ? { name: act.name } : {}),
+      ...(act.prompt !== undefined ? { prompt: act.prompt } : {}),
+      ...(act.agentType !== undefined ? { agentType: act.agentType } : {}),
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (act.action === "promote_fork") {
+    const res = desk.promoteFork({
+      workerId: act.workerId,
+      ...(act.note !== undefined ? { note: act.note } : {}),
+      ...(act.strategy !== undefined ? { strategy: act.strategy } : {}),
+    });
+    return res.status === 200
+      ? { status: 200, body: res.data }
+      : { status: res.status, body: { error: { code: res.code } } };
+  }
+  const res = desk.discardFork({ workerId: act.workerId });
+  return res.status === 200
+    ? { status: 200, body: res.data }
     : { status: res.status, body: { error: { code: res.code } } };
 }
 
@@ -247,17 +283,10 @@ function handleWorkflowAction(
     : { status: res.status, body: { error: { code: res.code } } };
 }
 
-export function dispatchDeskAction(
+function handleWorkerSessionAction(
   desk: DeskCoordinator,
-  env: NodeJS.ProcessEnv,
-  act: DeskActionBody,
+  act: Extract<DeskActionBody, { action: "stop_worker" | "dismiss_coworker" | "handoff_session" }>,
 ): ActionReply {
-  if (act.action === "resolve_attention") {
-    const res = desk.resolveAttentionItem(act.attentionId, act.decision, act.note);
-    return res.status === 200
-      ? { status: 200, body: res.data }
-      : { status: res.status, body: { error: { code: res.code } } };
-  }
   if (act.action === "stop_worker") {
     const res = desk.stopWorker(act.workerId, { allowPreemptHuman: true });
     return res.status === 200
@@ -270,11 +299,48 @@ export function dispatchDeskAction(
       ? { status: 200, body: { workerSession: res.workerSession } }
       : { status: res.status, body: { error: { code: res.code } } };
   }
-  if (act.action === "handoff_session") {
-    const res = desk.handoffSession(act.threadId, act.reason);
+  const res = desk.handoffSession(act.threadId, act.reason);
+  return res.status === 200
+    ? { status: 200, body: res.data }
+    : { status: res.status, body: { error: { code: res.code } } };
+}
+
+function isWorkerSessionAction(
+  act: DeskActionBody,
+): act is Extract<
+  DeskActionBody,
+  { action: "stop_worker" | "dismiss_coworker" | "handoff_session" }
+> {
+  return (
+    act.action === "stop_worker" ||
+    act.action === "dismiss_coworker" ||
+    act.action === "handoff_session"
+  );
+}
+
+function isCheckpointForkAction(
+  act: DeskActionBody,
+): act is Extract<DeskActionBody, { action: "fork_checkpoint" | "promote_fork" | "discard_fork" }> {
+  return (
+    act.action === "fork_checkpoint" ||
+    act.action === "promote_fork" ||
+    act.action === "discard_fork"
+  );
+}
+
+export function dispatchDeskAction(
+  desk: DeskCoordinator,
+  env: NodeJS.ProcessEnv,
+  act: DeskActionBody,
+): ActionReply {
+  if (act.action === "resolve_attention") {
+    const res = desk.resolveAttentionItem(act.attentionId, act.decision, act.note);
     return res.status === 200
       ? { status: 200, body: res.data }
       : { status: res.status, body: { error: { code: res.code } } };
+  }
+  if (isWorkerSessionAction(act)) {
+    return handleWorkerSessionAction(desk, act);
   }
   if (act.action === "update_task_meta" || act.action === "rewind_checkpoint") {
     return handleDeskTaskAndRewindAction(desk, act);
@@ -299,6 +365,9 @@ export function dispatchDeskAction(
     if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
     if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
     return { status: 200, body: { opened: true, path: res.absPath } };
+  }
+  if (isCheckpointForkAction(act)) {
+    return handleCheckpointForkAction(desk, act);
   }
   return handleWorkflowAction(desk, act);
 }

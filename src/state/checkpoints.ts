@@ -14,6 +14,7 @@ import {
 } from "../contracts/index.js";
 import {
   computeTopicConsistentCut,
+  readCheckpointTreeManifest,
   type TopicThreadConsistentCut,
 } from "./checkpoint-rewind-cut.js";
 import { listAgentMemoriesAfterCheckpoint } from "./memory.js";
@@ -341,20 +342,11 @@ export function prepareCheckpointRewind(
 ):
   | { ok: true; plan: PreparedRewindPlan }
   | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
-  if (!workspacePath || !existsSync(workspacePath)) {
-    return { ok: false, code: "workspace_not_bound" };
-  }
-  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${target.id}.json`);
-  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
-  let parsed: PersistedCheckpointManifest;
-  try {
-    parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as PersistedCheckpointManifest;
-  } catch {
-    return { ok: false, code: "manifest_missing" };
-  }
+  const loaded = readCheckpointTreeManifest(target, workspacePath);
+  if (!loaded.ok) return loaded;
   const staged = prepareManifestTreeStage({
     workspacePath,
-    targetTree: parsed.treeManifest ?? {},
+    targetTree: loaded.treeManifest,
     ...(precomputedManifest ? { currentManifest: precomputedManifest } : {}),
   });
   if (!staged.ok) return staged;

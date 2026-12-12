@@ -12,7 +12,7 @@ import {
 } from "../contracts/index.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SnapshotStore } from "./snapshot-store.js";
-import { resolveSafeWorkspacePath } from "./workspace-fs.js";
+import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
 const MAX_DIFF_TEXT_BYTES = 256 * 1024;
 const MAX_RECEIPT_EXCERPT_BYTES = 8 * 1024;
@@ -24,6 +24,7 @@ export interface ReadSnapshotFileDiffInput {
   readonly workspacePath: string | null;
   readonly snapshotId: string;
   readonly relPath: string;
+  readonly against?: "base" | "live";
   readonly fallbackBlobDir?: string | null;
 }
 
@@ -315,17 +316,28 @@ export function readSnapshotFileDiff(
 
   const relPath = norm.relPath;
   const blobsDir = path.join(input.workspacePath, ".desk", "blobs");
-  const baseEntry = snap.baseManifest[relPath];
-  const baseFile: BoundedFileRead = baseEntry
-    ? readBoundedFile(path.join(blobsDir, baseEntry.sha256))
-    : { exists: false, isBinary: false, text: null };
+  let baseFile: BoundedFileRead;
+  let baseSha: string | undefined;
+  if (input.against === "live") {
+    const safeLive = resolveSafeWorkspacePath(input.workspacePath, relPath);
+    baseFile = safeLive.ok
+      ? readBoundedFile(safeLive.absPath)
+      : { exists: false, isBinary: false, text: null };
+    baseSha = safeLive.ok && baseFile.exists ? hashFileCached(safeLive.absPath) : undefined;
+  } else {
+    const baseEntry = snap.baseManifest[relPath];
+    baseFile = baseEntry
+      ? readBoundedFile(path.join(blobsDir, baseEntry.sha256))
+      : { exists: false, isBinary: false, text: null };
+    baseSha = baseEntry?.sha256;
+  }
   const { file: branchFile, resolvedSandboxDir } = readBranchFile(db, snap, blobsDir, relPath);
 
   const isBinary = baseFile.isBinary || branchFile.isBinary;
   const change = resolveChangeKind(
     baseFile,
     branchFile,
-    baseEntry?.sha256,
+    baseSha,
     snap.headManifest[relPath]?.sha256,
   );
   const diffStats = isBinary
