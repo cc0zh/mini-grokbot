@@ -967,6 +967,17 @@ function verifyWindowsCmdShimProgressHandoffAndAnomalyPrecision() {
     assert.deepEqual(localShimResolved?.execArgs, [pkgBinFile, "--check"]);
     assert(localShimResolved?.extraNodePath?.includes(".pnpm"));
 
+    const explicitRelShimResolved = resolveWindowsNodeCliShim({
+      rawBin: "node_modules\\.bin\\demo-runner.cmd",
+      argList: ["--version"],
+      rootDir: wsDir,
+      platform: "win32",
+      nodeExecPath: fakeNodeExe,
+      pathEnv: nativePathDir,
+    });
+    assert.equal(explicitRelShimResolved?.execBin, fakeNodeExe);
+    assert.deepEqual(explicitRelShimResolved?.execArgs, [pkgBinFile, "--version"]);
+
     // Subagent (workflow internal node & depth-2 subagent) failure never leaks direct parentNotice, attentionPlan, or retryBudget
     const subagentCaps = DispatchPolicy.resolveCapabilities("subagent");
     assert.equal(subagentCaps.emitParentNoticeOnDelegatedEnd, false);

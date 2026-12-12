@@ -197,7 +197,10 @@ const CMD_SKIPPED_TARGETS = new Set(["node", "node.exe", "npm-prefix.js"]);
 
 function expandCmdDirTokens(rawValue: string, cmdDir: string): string {
   const prefix = `${cmdDir}${path.sep}`;
-  return rawValue.replace(/%~dp0[\\/]?/gi, prefix).replace(/%dp0%[\\/]?/gi, prefix);
+  return rawValue
+    .replace(/%~dp0[\\/]?/gi, prefix)
+    .replace(/%dp0%[\\/]?/gi, prefix)
+    .replaceAll("\\", path.sep);
 }
 
 function extractCmdShimNodePath(content: string, cmdDir: string): string | undefined {
@@ -234,7 +237,10 @@ function findWindowsCmdCandidate(
 ): string | null {
   if (rawBin.includes("/") || rawBin.includes("\\")) {
     if (!/\.cmd$/i.test(rawBin)) return null;
-    const candidateAbs = path.isAbsolute(rawBin) ? rawBin : path.resolve(rootDir, rawBin);
+    const normalizedBin = rawBin.replaceAll("\\", path.sep);
+    const candidateAbs = path.isAbsolute(normalizedBin)
+      ? normalizedBin
+      : path.resolve(rootDir, normalizedBin);
     return isPathInsideRoot(rootDir, candidateAbs) && existsSync(candidateAbs)
       ? candidateAbs
       : null;
