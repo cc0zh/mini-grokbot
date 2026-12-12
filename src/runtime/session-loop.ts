@@ -45,6 +45,7 @@ export interface RunSessionLoopInput {
   onTextDelta?: (delta: string) => void;
   onThinkingDelta?: (delta: string) => void;
   onToolActivity?: (evt: DeskToolActivityEvent) => void;
+  onToolExecution?: (capture: ToolExecutionCapture) => void;
   livenessCheck?: () => boolean;
   maxLlmTurns?: number;
   maxToolCalls?: number;
@@ -68,13 +69,19 @@ export interface RunSessionLoopResult {
 const THINK_OPEN = "<think>";
 const THINK_CLOSE = "</think>";
 
-function splitStaticThinkBlock(raw: string): { thinking: string; body: string } {
+function splitStaticThinkBlock(raw: string): {
+  thinking: string;
+  body: string;
+} {
   const match = /^\s*<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/i.exec(raw);
   if (!match) return { thinking: "", body: raw.trim() };
   return { thinking: (match[1] ?? "").trim(), body: (match[2] ?? "").trim() };
 }
 
-function extractAssistantParts(msg: AssistantMessage | null): { thinking: string; text: string } {
+function extractAssistantParts(msg: AssistantMessage | null): {
+  thinking: string;
+  text: string;
+} {
   if (!msg) return { thinking: "", text: "" };
   const nativeThinking = msg.content
     .filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
@@ -103,7 +110,10 @@ interface TurnThinkSplitter {
   resetTurn(): void;
   pushNativeThinking(delta: string): void;
   pushTextDelta(delta: string): void;
-  flushTurn(fallbackMsg: AssistantMessage | null): { turnBody: string; turnThinking: string };
+  flushTurn(fallbackMsg: AssistantMessage | null): {
+    turnBody: string;
+    turnThinking: string;
+  };
   finalize(): { thinkingText: string | null; thinkingDurationMs: number };
 }
 
@@ -286,7 +296,11 @@ function resolveSessionLoopResult(params: {
     return { ...base, status: "aborted", errorMessage: rawError ?? fallback };
   }
   if (rawError || stopReason === "error") {
-    return { ...base, status: "error", errorMessage: rawError ?? "upstream_model_error" };
+    return {
+      ...base,
+      status: "error",
+      errorMessage: rawError ?? "upstream_model_error",
+    };
   }
   if (stopReason === "length" || params.budgetExceededReason !== null) {
     return {
@@ -308,7 +322,12 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
   const recordedBlockedCallIds = new Set<string>();
   const toolCallsMeta = new Map<
     string,
-    { startedAt: number; detail: string | null; args: Record<string, unknown>; seq: number }
+    {
+      startedAt: number;
+      detail: string | null;
+      args: Record<string, unknown>;
+      seq: number;
+    }
   >();
   const toolExecutions: ToolExecutionCapture[] = [];
   const splitter = createTurnThinkSplitter({
@@ -409,7 +428,10 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (!boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
       const decision = input.gate.evaluate(event.toolName, toolRisk(event.toolName), event.args);
       if (!decision.allowed) {
-        blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
+        blockedToolAttempts.push({
+          toolName: event.toolName,
+          code: decision.code,
+        });
         recordedBlockedCallIds.add(event.toolCallId);
       }
     }
@@ -448,18 +470,28 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
       const denialCode = extractToolGateDenialCode(event.result);
       if (denialCode) {
-        blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
+        blockedToolAttempts.push({
+          toolName: event.toolName,
+          code: denialCode,
+        });
         recordedBlockedCallIds.add(event.toolCallId);
       }
     }
+    const meta = toolCallsMeta.get(event.toolCallId);
+    toolCallsMeta.delete(event.toolCallId);
+    const targetKey =
+      typeof meta?.args.path === "string" && meta.args.path.length > 0
+        ? meta.args.path
+        : `${event.toolName}:${meta?.detail ?? ""}`;
     input.onActivity?.({
       kind: "tool_execution_end",
       cause: "model",
       toolName: event.toolName,
+      toolCallId: event.toolCallId,
+      isError: Boolean(event.isError),
+      targetKey,
       at: Date.now(),
     });
-    const meta = toolCallsMeta.get(event.toolCallId);
-    toolCallsMeta.delete(event.toolCallId);
     const durationMs =
       meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt));
     const rawOutput = (() => {
@@ -472,7 +504,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       }
       return typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
     })();
-    toolExecutions.push({
+    const capture: ToolExecutionCapture = {
       seq: meta?.seq ?? toolExecutions.length + 1,
       toolCallId: event.toolCallId,
       toolName: event.toolName,
@@ -480,7 +512,9 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       rawOutput,
       ok: !event.isError,
       durationMs,
-    });
+    };
+    toolExecutions.push(capture);
+    input.onToolExecution?.(capture);
     input.onToolActivity?.({
       phase: "finished",
       toolName: event.toolName,
@@ -495,7 +529,11 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (event.type === "turn_start") {
       llmTurnCount += 1;
       splitter.resetTurn();
-      input.onActivity?.({ kind: "turn_start", cause: "model", at: Date.now() });
+      input.onActivity?.({
+        kind: "turn_start",
+        cause: "model",
+        at: Date.now(),
+      });
     } else if (event.type === "turn_end") {
       const assistantMsg = event.message.role === "assistant" ? event.message : null;
       if (assistantMsg) {

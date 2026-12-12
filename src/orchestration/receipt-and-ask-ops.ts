@@ -15,6 +15,7 @@ import {
   decideAskRoute,
   transitionAskRelay,
 } from "../governance/ask-relay-kernel.js";
+import { AttentionPolicy } from "../governance/execution-policies.js";
 import type { TurnKernel } from "../governance/turn-kernel.js";
 
 type ParentNoticePayload = ReturnType<typeof TurnKernel.reduceTurnCompletion>["parentNotice"];
@@ -101,7 +102,12 @@ export function sessionActivityOp(ctx: DeskRuntimeContext, threadId: string, lim
 
 export function sessionReadOp(
   ctx: DeskRuntimeContext,
-  input: { threadId: string; limit?: number; messageId?: string; offset?: number },
+  input: {
+    threadId: string;
+    limit?: number;
+    messageId?: string;
+    offset?: number;
+  },
 ): SessionReadResult | { ok: false; code: "thread_not_found" | "message_not_found" } {
   return ctx.store.transaction(() => {
     const kind = ctx.store.getThreadKind(input.threadId);
@@ -110,7 +116,9 @@ export function sessionReadOp(
     const pendingRelays = ctx.store.mailbox.listWorkerAskRelays(input.threadId, true);
     const openAttentionCount = ctx.store
       .listAttentionItems({ status: "open" })
-      .filter((item) => item.workerSessionId === input.threadId).length;
+      .filter(
+        (item) => item.workerSessionId === input.threadId && AttentionPolicy.isBlocking(item),
+      ).length;
     const allMsgs = ctx.store.listMessages(input.threadId);
 
     let items: SessionReadMessageItem[];
@@ -212,7 +220,11 @@ export function handleWorkerAskOp(
           attentionItemId: created.id,
         };
       },
-      { accepted: false, route: "human_attention" as const, code: "stale_epoch" },
+      {
+        accepted: false,
+        route: "human_attention" as const,
+        code: "stale_epoch",
+      },
       (res) => {
         if (res.attentionItemId) {
           ctx.emitUpdate("attention_updated", {
@@ -310,7 +322,12 @@ export function handleReplyWorkerAskOp(
     params.fence,
     () => {
       const worker = ctx.store.getWorkerSession(params.input.workerSessionId);
-      if (!worker) return { ok: false, accepted: false, code: "worker_not_found" as const };
+      if (!worker)
+        return {
+          ok: false,
+          accepted: false,
+          code: "worker_not_found" as const,
+        };
       const openRelays = ctx.store.mailbox.listWorkerAskRelays(worker.id, true);
       const target = params.input.askId
         ? openRelays.find((r) => r.askId === params.input.askId)
@@ -323,7 +340,12 @@ export function handleReplyWorkerAskOp(
 
       if (params.input.action === "answer") {
         const answer = params.input.answer?.trim();
-        if (!answer) return { ok: false, accepted: false, code: "missing_answer" as const };
+        if (!answer)
+          return {
+            ok: false,
+            accepted: false,
+            code: "missing_answer" as const,
+          };
         const step = transitionAskRelay(kernelState, {
           type: "secretary_answer",
           askId: 1,

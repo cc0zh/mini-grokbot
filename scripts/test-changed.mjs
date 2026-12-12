@@ -235,10 +235,14 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       addSelections(
         caseMap,
         [
+          "budget-overflow-continuation",
           "coworker-subagent-and-rewind",
+          "dual-layer-memory",
+          "empirical-settlement-and-seeding",
           "receipt-and-ask-relay",
           "snapshot-isolation-and-merge",
           "workflow-arena-and-tdd",
+          "workspace-and-escalation",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -267,6 +271,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         pbtMap,
         [
           "fractal-snapshot-invariants",
+          "settlement-lease-and-seeding-invariants",
           "subagent-attenuation-invariants",
           "isolation-and-memory-invariants",
         ],
@@ -275,20 +280,46 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["snapshot-isolation-and-merge", "coworker-subagent-and-rewind", "workflow-arena-and-tdd"],
+        [
+          "snapshot-isolation-and-merge",
+          "coworker-subagent-and-rewind",
+          "empirical-settlement-and-seeding",
+          "workflow-arena-and-tdd",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
     } else if (/workflow/.test(file)) {
       addSelections(
         pbtMap,
-        ["workflow-dag-invariants", "fractal-snapshot-invariants"],
+        [
+          "workflow-dag-invariants",
+          "fractal-snapshot-invariants",
+          "settlement-lease-and-seeding-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
       addSelections(
         caseMap,
-        ["workflow-arena-and-tdd", "snapshot-isolation-and-merge"],
+        [
+          "workflow-arena-and-tdd",
+          "snapshot-isolation-and-merge",
+          "empirical-settlement-and-seeding",
+        ],
+        `改动 ${file}`,
+        allCaseSet,
+      );
+    } else if (/settlement-policy/.test(file)) {
+      addSelections(
+        pbtMap,
+        ["settlement-lease-and-seeding-invariants", "kernel-lifecycle-invariants"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
+      addSelections(
+        caseMap,
+        ["empirical-settlement-and-seeding", "secretary-coworker-empirical"],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -297,6 +328,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         pbtMap,
         [
           "isolation-and-memory-invariants",
+          "settlement-lease-and-seeding-invariants",
           "subagent-attenuation-invariants",
           "fractal-snapshot-invariants",
         ],
@@ -310,6 +342,8 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "coworker-subagent-and-rewind",
           "snapshot-isolation-and-merge",
           "workspace-and-escalation",
+          "budget-overflow-continuation",
+          "empirical-settlement-and-seeding",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -323,7 +357,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["context-telemetry", "token-estimate", "receipt-and-ask-relay"],
+        [
+          "context-telemetry",
+          "token-estimate",
+          "receipt-and-ask-relay",
+          "budget-overflow-continuation",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -334,6 +373,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         [
           "kernel-lifecycle-invariants",
           "isolation-and-memory-invariants",
+          "settlement-lease-and-seeding-invariants",
           "stateful-dst-simulation",
           "subagent-attenuation-invariants",
         ],
@@ -348,6 +388,8 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "digest-lease-preemption",
           "receipt-and-ask-relay",
           "coworker-subagent-and-rewind",
+          "budget-overflow-continuation",
+          "empirical-settlement-and-seeding",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -399,13 +441,22 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
       addSelections(
         pbtMap,
-        ["kernel-lifecycle-invariants", "subagent-attenuation-invariants"],
+        [
+          "kernel-lifecycle-invariants",
+          "settlement-lease-and-seeding-invariants",
+          "subagent-attenuation-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
       addSelections(
         caseMap,
-        ["receipt-and-ask-relay", "coworker-subagent-and-rewind", "kernel-steer-and-handoff"],
+        [
+          "receipt-and-ask-relay",
+          "coworker-subagent-and-rewind",
+          "kernel-steer-and-handoff",
+          "empirical-settlement-and-seeding",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -474,7 +525,13 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       addSelections(pbtMap, ["sse-and-context-invariants"], `改动 ${file}`, allPbtSet);
       addSelections(
         caseMap,
-        ["context-telemetry", "token-estimate", "receipt-and-ask-relay"],
+        [
+          "context-telemetry",
+          "token-estimate",
+          "receipt-and-ask-relay",
+          "dual-layer-memory",
+          "empirical-settlement-and-seeding",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -533,6 +590,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "workspace-and-escalation",
           "snapshot-isolation-and-merge",
           "receipt-and-ask-relay",
+          "budget-overflow-continuation",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -547,7 +605,14 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["secretary-coworker-empirical", "receipt-and-ask-relay", "workflow-arena-and-tdd"],
+        [
+          "secretary-coworker-empirical",
+          "receipt-and-ask-relay",
+          "workflow-arena-and-tdd",
+          "dual-layer-memory",
+          "workspace-and-escalation",
+          "empirical-settlement-and-seeding",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -561,6 +626,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         pbtMap,
         [
           "isolation-and-memory-invariants",
+          "settlement-lease-and-seeding-invariants",
           "sse-and-context-invariants",
           "subagent-attenuation-invariants",
         ],
@@ -572,6 +638,8 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         [
           "secretary-coworker-empirical",
           "workspace-and-escalation",
+          "dual-layer-memory",
+          "empirical-settlement-and-seeding",
           "live-openai-compat",
           "receipt-and-ask-relay",
           "coworker-subagent-and-rewind",
@@ -651,29 +719,45 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/workflow-runner/.test(file)) {
+    } else if (/workflow-runner|workflow-settlement/.test(file)) {
       addSelections(
         pbtMap,
-        ["workflow-dag-invariants", "fractal-snapshot-invariants"],
+        [
+          "workflow-dag-invariants",
+          "fractal-snapshot-invariants",
+          "settlement-lease-and-seeding-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
       addSelections(
         caseMap,
-        ["workflow-arena-and-tdd", "snapshot-isolation-and-merge"],
+        [
+          "workflow-arena-and-tdd",
+          "snapshot-isolation-and-merge",
+          "empirical-settlement-and-seeding",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
     } else if (/subagent-operations/.test(file)) {
       addSelections(
         pbtMap,
-        ["subagent-attenuation-invariants", "fractal-snapshot-invariants"],
+        [
+          "settlement-lease-and-seeding-invariants",
+          "subagent-attenuation-invariants",
+          "fractal-snapshot-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
       addSelections(
         caseMap,
-        ["coworker-subagent-and-rewind", "snapshot-isolation-and-merge"],
+        [
+          "coworker-subagent-and-rewind",
+          "empirical-settlement-and-seeding",
+          "snapshot-isolation-and-merge",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -701,7 +785,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       addSelections(
         pbtMap,
         [
+          "isolation-and-memory-invariants",
           "kernel-lifecycle-invariants",
+          "settlement-lease-and-seeding-invariants",
           "stateful-dst-simulation",
           "subagent-attenuation-invariants",
           "workflow-dag-invariants",
@@ -714,10 +800,14 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         [
           "kernel-steer-and-handoff",
           "digest-lease-preemption",
+          "dual-layer-memory",
+          "empirical-settlement-and-seeding",
           "secretary-coworker-empirical",
           "receipt-and-ask-relay",
           "coworker-subagent-and-rewind",
           "workflow-arena-and-tdd",
+          "workspace-and-escalation",
+          "budget-overflow-continuation",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -756,7 +846,11 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
 function runCmd(cmd, args) {
   const res =
     process.platform === "win32"
-      ? spawnSync(`${cmd} ${args.join(" ")}`, { cwd: ROOT, stdio: "inherit", shell: true })
+      ? spawnSync(`${cmd} ${args.join(" ")}`, {
+          cwd: ROOT,
+          stdio: "inherit",
+          shell: true,
+        })
       : spawnSync(cmd, args, { cwd: ROOT, stdio: "inherit" });
   return res.status ?? 1;
 }
@@ -875,6 +969,22 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
   });
   expectRoute("src/orchestration/turn-trace-recorder.ts", {
     cases: ["trace-replay"],
+  });
+  expectRoute("src/governance/settlement-policy.ts", {
+    pbt: ["settlement-lease-and-seeding-invariants"],
+    cases: ["empirical-settlement-and-seeding"],
+  });
+  expectRoute("src/state/receipt-read-seeding.ts", {
+    pbt: ["settlement-lease-and-seeding-invariants"],
+    cases: ["empirical-settlement-and-seeding"],
+  });
+  expectRoute("src/orchestration/empirical-settlement-ops.ts", {
+    pbt: ["settlement-lease-and-seeding-invariants"],
+    cases: ["empirical-settlement-and-seeding"],
+  });
+  expectRoute("src/orchestration/run-watchdog.ts", {
+    pbt: ["settlement-lease-and-seeding-invariants"],
+    cases: ["empirical-settlement-and-seeding"],
   });
 
   console.log(

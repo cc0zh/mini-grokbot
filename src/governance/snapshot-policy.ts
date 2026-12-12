@@ -383,8 +383,11 @@ function compileGlobPattern(rawPattern: string): RegExp | null {
     .trim()
     .replaceAll("\\", "/")
     .replace(/^\.+\//, "");
-  if (!cleaned) return null;
-  const body = cleaned.replace(GLOB_TOKEN_RE, (tok) => {
+  const isTrailingDir = cleaned.endsWith("/");
+  const stripped = isTrailingDir ? cleaned.replace(/\/+$/, "") : cleaned;
+  if (!stripped) return null;
+  const hasGlobMeta = /[*?]/.test(stripped);
+  const body = stripped.replace(GLOB_TOKEN_RE, (tok) => {
     if (tok === "**/") return "(?:.+/)?";
     if (tok === "/**") return "/.+";
     if (tok === "**") return ".*";
@@ -392,7 +395,8 @@ function compileGlobPattern(rawPattern: string): RegExp | null {
     if (tok === "?") return "[^/]";
     return `\\${tok}`;
   });
-  return new RegExp(`^${body}$`);
+  const suffix = isTrailingDir ? "/.+" : hasGlobMeta ? "" : "(?:/.+)?";
+  return new RegExp(`^${body}${suffix}$`);
 }
 
 function matchesWriteScope(rawPath: unknown, patterns: readonly string[]): boolean {

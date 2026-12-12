@@ -47,8 +47,10 @@ export function mintEpochFenceToken(threadId: string, expectedEpoch: number): Ep
   return Object.freeze({ threadId, expectedEpoch }) as EpochFenceToken;
 }
 
-export const RUN_TIMEOUT_MS = 240_000;
-export const CHAIN_TIMEOUT_MS = 360_000;
+export const RUN_LEASE_MS = 240_000;
+export const RUN_TIMEOUT_MS = RUN_LEASE_MS;
+export const RUN_MAX_TIMEOUT_MS = 900_000;
+export const CHAIN_TIMEOUT_MS = 1_200_000;
 export const MAX_WORKER_RECEIPT_SUMMARY = 1200;
 export const ALL_TOPICS_ID = "__all__";
 export const DESK_DISPATCH_MARKER = "[[desk-dispatch]]";
@@ -151,6 +153,8 @@ export interface SessionActivityEvent {
   cause: SessionProgressCause;
   toolName?: string;
   toolCallId?: string;
+  isError?: boolean;
+  targetKey?: string;
   at: number;
 }
 

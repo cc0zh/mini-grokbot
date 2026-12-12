@@ -4,6 +4,7 @@ import {
   type CapabilityPackId,
   type DeskQueuedUpdate,
   type EpochFenceToken,
+  escapeXmlAttr,
   type SnapshotRecord,
   type SpawnSubagentInput,
   type SpawnSubagentResult,
@@ -15,6 +16,8 @@ import {
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-argv.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import type { DeskStore } from "../state/desk-store.js";
+import type { InheritedReadSlice } from "../state/receipt-read-seeding.js";
+import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
@@ -23,10 +26,79 @@ import {
   mergeChildSnapshotOp,
   promoteSnapshotOp,
   refreshSnapshotStateOp,
+  resolveSnapshotExecutionDir,
 } from "./snapshot-operations.js";
 import { createKeyedAsyncMutex, evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
 
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
+export const INHERITED_READS_MAX_CHARS = 20_000;
+
+const INHERITED_READS_OPEN =
+  '<inherited-file-reads note="以上文件切片已在父会话读取且当前哈希未变，可直接参考，编辑前或怀疑变更时再重读">';
+const INHERITED_READS_CLOSE = "</inherited-file-reads>";
+
+export function formatInheritedFileReadsBlock(
+  slices: ReadonlyArray<
+    Pick<InheritedReadSlice, "path" | "sha256" | "startLine" | "endLine" | "content">
+  >,
+  maxChars = INHERITED_READS_MAX_CHARS,
+): string {
+  if (slices.length === 0 || maxChars <= 0) return "";
+  const entries: string[] = [];
+  let totalLen = INHERITED_READS_OPEN.length + INHERITED_READS_CLOSE.length + 2;
+  for (const s of slices) {
+    const safeBody = s.content
+      .replaceAll("</file>", "<\\/file>")
+      .replaceAll("</inherited-file-reads>", "<\\/inherited-file-reads>");
+    const entry = `<file path="${escapeXmlAttr(s.path)}" sha256="${escapeXmlAttr(s.sha256.slice(0, 16))}" lines="${s.startLine}-${s.endLine}">\n${safeBody}\n</file>`;
+    if (totalLen + entry.length + 1 > maxChars) continue;
+    entries.push(entry);
+    totalLen += entry.length + 1;
+  }
+  if (entries.length === 0) return "";
+  return [INHERITED_READS_OPEN, ...entries, INHERITED_READS_CLOSE].join("\n");
+}
+
+function buildSeededSubagentPrompt(params: {
+  ctx: DeskRuntimeContext;
+  parent: WorkerSession;
+  topic: Topic;
+  childSnapshotId: string | null;
+  allowedPacks: readonly CapabilityPackId[];
+  basePrompt: string;
+}): string {
+  const { ctx, parent, topic, childSnapshotId, allowedPacks, basePrompt } = params;
+  if (!topic.workspacePath || !allowedPacks.includes("project_fs")) {
+    return basePrompt;
+  }
+  const slices = ctx.store.transaction(() => {
+    const childSnap = childSnapshotId ? ctx.store.snapshots.getById(childSnapshotId) : null;
+    const childExec = resolveSnapshotExecutionDir(ctx.store, childSnap, topic.workspacePath);
+    const taskMeta = ctx.store.tasks.get(parent.id);
+    const activeMsgs = ctx.store.sessions
+      .listMessagesSinceHandoffBoundary(parent.id)
+      .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
+    const activeMsgIds = new Set(activeMsgs.map((m) => m.id));
+    const validRunIds = new Set(
+      ctx.store
+        .listRuns(parent.id, 200)
+        .filter((r) => activeMsgIds.has(r.inputMessageId))
+        .map((r) => r.id),
+    );
+    const liveRunId = ctx.store.getActiveRunId(parent.id);
+    if (liveRunId) validRunIds.add(liveRunId);
+    return ctx.store.receipts.collectInheritedReadSlices({
+      threadId: parent.id,
+      validRunIds,
+      workspacePath: topic.workspacePath,
+      childExecutionRootDir: childExec.executionRootDir,
+      childHeadManifest: childSnap?.headManifest ?? null,
+      maxTotalChars: INHERITED_READS_MAX_CHARS,
+    });
+  }, "BEGIN");
+  const inheritedBlock = formatInheritedFileReadsBlock(slices, INHERITED_READS_MAX_CHARS);
+  return inheritedBlock ? `${inheritedBlock}\n\n${basePrompt}` : basePrompt;
+}
 const AUTH_FORK_ERROR_CODES = new Set(["depth_limit_exceeded", "capability_pack_escalation"]);
 const READONLY_AGENT_SET = new Set<AgentType>(["scout", "reviewer"]);
 const parentSettlementMutex = createKeyedAsyncMutex();
@@ -130,7 +202,10 @@ function validateSpawnPreconditions(
   }, "BEGIN");
 
   if (!loaded) {
-    return { ok: false, result: failSpawn("parent_not_found", "Parent Co-Worker not found.") };
+    return {
+      ok: false,
+      result: failSpawn("parent_not_found", "Parent Co-Worker not found."),
+    };
   }
   const { parent, parentSnap, parentWorkflow, topic, activeCount } = loaded;
   if (parentWorkflow !== null) {
@@ -319,7 +394,14 @@ export function spawnSubagentOp(
     threadId: provisioned.childThreadId,
     workerSessionId: provisioned.childThreadId,
   });
-  const promptText = params.input.prompt;
+  const promptText = buildSeededSubagentPrompt({
+    ctx,
+    parent: checked.parent,
+    topic: checked.topic,
+    childSnapshotId: provisioned.snapshotId,
+    allowedPacks: checked.allowedPacks,
+    basePrompt: params.input.prompt,
+  });
   setImmediate(() =>
     ctx.runGuarded("subagent_turn", () =>
       ctx.spawnDelegatedTurn(provisioned.childThreadId, promptText, "system"),
@@ -429,7 +511,10 @@ function buildSubworkerMergeFailureNotice(params: {
   topicTitle: string;
   parentThreadId: string;
   receiptIds: readonly string[];
-  failure: { readonly code: string; readonly conflictPaths?: readonly string[] };
+  failure: {
+    readonly code: string;
+    readonly conflictPaths?: readonly string[];
+  };
 }): DeskQueuedUpdate {
   const { ctx, child, childSnap, topicTitle, parentThreadId, receiptIds, failure } = params;
   if (failure.code === "snapshot_conflict" && failure.conflictPaths) {
@@ -808,7 +893,9 @@ export function collectCascadingRewindSubtreeInTx(
     store.tasks.setUndeliveredCompletion(tid, false);
   }
 
-  const allSnapshots = store.snapshots.listByTopic(input.topicId, { limit: 200 });
+  const allSnapshots = store.snapshots.listByTopic(input.topicId, {
+    limit: 200,
+  });
   const targetSnapshots = allSnapshots.filter((snap) => {
     if (snap.status === "dropped") return false;
     const inTree =

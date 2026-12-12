@@ -39,6 +39,16 @@ function checkpointFromRow(row: Row): Checkpoint {
   });
 }
 
+function hasWorkflowRunIdInPayloadJson(rawJson: SQLOutputValue | undefined): boolean {
+  if (!rawJson) return false;
+  try {
+    const parsed = JSON.parse(String(rawJson)) as { workflowRunId?: unknown };
+    return typeof parsed.workflowRunId === "string" && parsed.workflowRunId.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function indexStageLoopLookups(
   queryRows: (allSql: string, scopedSql: string) => Row[],
   topicById: Map<string, Topic>,
@@ -46,13 +56,14 @@ function indexStageLoopLookups(
   const openBlockingTaskIds = new Set<string>();
   const openReviewByTaskId = new Map<string, string>();
   const openRows = queryRows(
-    "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
-    "SELECT id, type, worker_session_id, topic_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
+    "SELECT id, type, payload_json, worker_session_id, topic_id FROM attention_items WHERE status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
+    "SELECT id, type, payload_json, worker_session_id, topic_id FROM attention_items WHERE topic_id = ? AND status = 'open' AND worker_session_id IS NOT NULL ORDER BY created_at DESC",
   );
   for (const r of openRows) {
     const wid = String(r.worker_session_id);
     if (String(r.type) === "READY_FOR_REVIEW") {
       if (!openReviewByTaskId.has(wid)) openReviewByTaskId.set(wid, String(r.id));
+      if (hasWorkflowRunIdInPayloadJson(r.payload_json)) openBlockingTaskIds.add(wid);
     } else {
       openBlockingTaskIds.add(wid);
     }
@@ -81,7 +92,12 @@ function indexStageLoopLookups(
     else checkpointsByTaskId.set(cp.taskId, [cp]);
   }
 
-  return { openBlockingTaskIds, openReviewByTaskId, lastClosedReviewByTaskId, checkpointsByTaskId };
+  return {
+    openBlockingTaskIds,
+    openReviewByTaskId,
+    lastClosedReviewByTaskId,
+    checkpointsByTaskId,
+  };
 }
 
 function classifyWorkerStatus(input: {
@@ -91,7 +107,10 @@ function classifyWorkerStatus(input: {
   hasOpenBlocking: boolean;
   lastClosedReview: string | undefined;
   counts: StageLoopCounts;
-}): { reviewState: StageLoopItem["reviewState"]; bucket: StageLoopStatusBucket } {
+}): {
+  reviewState: StageLoopItem["reviewState"];
+  bucket: StageLoopStatusBucket;
+} {
   const {
     workerState,
     bounceCount,
@@ -111,7 +130,7 @@ function classifyWorkerStatus(input: {
   }
 
   let bucket: StageLoopStatusBucket = "in_progress";
-  if (workerState === "waiting_user" || hasOpenBlocking || pendingReviewAttentionId !== null) {
+  if (workerState === "waiting_user" || hasOpenBlocking) {
     bucket = "waiting_user";
     counts.waitingUser += 1;
   } else if (bounceCount > 0 && workerState !== "done") {
@@ -138,7 +157,11 @@ function mergeVisitIntoStageNode(
   const prev = nodeByStage.get(visit.stage);
   const nextNotes = [...(prev?.notes ?? [])];
   if (visit.note?.trim()) {
-    nextNotes.push({ at: visit.enteredAt, status: visit.status, note: visit.note.trim() });
+    nextNotes.push({
+      at: visit.enteredAt,
+      status: visit.status,
+      note: visit.note.trim(),
+    });
   }
   nodeByStage.set(visit.stage, {
     stage: visit.stage,

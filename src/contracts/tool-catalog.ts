@@ -412,17 +412,25 @@ export type ToolCatalogMap = typeof TOOL_CATALOG;
 export type ToolId = keyof ToolCatalogMap;
 
 export type SecretaryControlToolId = {
-  [K in ToolId]: ToolCatalogMap[K] extends { readonly controlPlaneGroup: "control" } ? K : never;
+  [K in ToolId]: ToolCatalogMap[K] extends {
+    readonly controlPlaneGroup: "control";
+  }
+    ? K
+    : never;
 }[ToolId];
 
 export type SecretaryToolId = {
-  [K in ToolId]: ToolCatalogMap[K] extends { readonly controlPlaneGroup: ControlPlaneToolGroup }
+  [K in ToolId]: ToolCatalogMap[K] extends {
+    readonly controlPlaneGroup: ControlPlaneToolGroup;
+  }
     ? K
     : never;
 }[ToolId];
 
 export type WorkerToolId = {
-  [K in ToolId]: ToolCatalogMap[K] extends { readonly capabilityPack: CapabilityPackId }
+  [K in ToolId]: ToolCatalogMap[K] extends {
+    readonly capabilityPack: CapabilityPackId;
+  }
     ? K
     : ToolCatalogMap[K] extends { readonly workerBuiltIn: true }
       ? K

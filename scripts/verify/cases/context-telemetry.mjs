@@ -117,6 +117,10 @@ export default async function verifyContextTelemetry() {
     const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
     assert.equal(sysTools0?.details.length, 15, "Secretary has 15 control tools");
     assert.equal(capTools0?.details.length, 3, "Secretary has 3 memory/receipt tools");
+    assert(
+      !capTools0?.details.some((d) => d.label.includes("memory_read")),
+      "Secretary shared capability tools must not include memory_read",
+    );
 
     // 2. Topic + scoped rule populates rules segment when ?topicId= is passed
     const createdTopic = await api(service.app, "POST", "/api/v1/desk/topics", {

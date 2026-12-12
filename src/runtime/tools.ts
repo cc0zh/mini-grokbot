@@ -101,14 +101,14 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   dispatch_worker: Object.freeze({
     description:
-      "在指定 Topic 下派发或唤醒驻场同事（Coworker，每个主题在编上限 5 名）。需提供 brief（<=30 字一句话人话意图）、prompt（自包含完整执行指令）及可选 agentType（general/scout/worker/reviewer/tester）与 requiresApproval。",
+      "在指定 Topic 下派发或唤醒驻场同事（Coworker，每个主题在编上限 5 名；凡需修改代码/修复漏洞/迁移默认一步派 general，仅纯只读问答派 scout）。需提供 brief（<=30 字一句话人话意图）与 prompt（忠实转达任务目标、消解后的上下文与硬约束；未通过回执看见仓库实证前，不替数据面预写代码级微观实现），及可选 agentType 与 requiresApproval。回调轮次受 retryBudget 硬门控。",
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorker,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorker,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkerTool(context, args),
   }),
   dispatch_workflow: Object.freeze({
     description:
-      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图或自定义 YAML/DAG blueprint），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
+      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图或自定义 YAML/DAG blueprint；节点 writeScope 支持目录名、尾斜杠目录或 glob 模式，单路终态验证通过自动晋升快照），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorkflow,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorkflow,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkflowTool(context, args),

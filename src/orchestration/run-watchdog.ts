@@ -1,6 +1,10 @@
-import { CHAIN_TIMEOUT_MS, RUN_TIMEOUT_MS } from "../contracts/index.js";
+import { CHAIN_TIMEOUT_MS, RUN_MAX_TIMEOUT_MS, RUN_TIMEOUT_MS } from "../contracts/index.js";
 
-const idleWindowMs = { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 } as const;
+const idleWindowMs = {
+  idle_model: 45_000,
+  idle_text: 30_000,
+  idle_tool: 25_000,
+} as const;
 
 export type IdleCause = keyof typeof idleWindowMs;
 export type TimeoutCause = IdleCause | "run_hard" | "chain_hard";
@@ -8,6 +12,7 @@ export type TimeoutCause = IdleCause | "run_hard" | "chain_hard";
 export interface RunWatchdogLimits {
   idleWindowMs?: Partial<Record<IdleCause, number>>;
   runTimeoutMs?: number;
+  maxRunTimeoutMs?: number;
   chainTimeoutMs?: number;
 }
 
@@ -16,8 +21,10 @@ export class RunWatchdog {
   private timer: NodeJS.Timeout | undefined;
   private disposed = false;
   private readonly idleMs: Record<IdleCause, number>;
-  private readonly runTimeoutMs: number;
+  private readonly runLeaseMs: number;
+  private readonly maxRunTimeoutMs: number;
   private readonly chainTimeoutMs: number;
+  private runLeaseDeadline: number;
 
   constructor(
     private readonly elapsedFrom: number,
@@ -26,17 +33,41 @@ export class RunWatchdog {
     limits?: RunWatchdogLimits,
   ) {
     this.idleMs = { ...idleWindowMs, ...limits?.idleWindowMs };
-    this.runTimeoutMs = limits?.runTimeoutMs ?? RUN_TIMEOUT_MS;
+    this.runLeaseMs = limits?.runTimeoutMs ?? RUN_TIMEOUT_MS;
+    this.maxRunTimeoutMs = limits?.maxRunTimeoutMs ?? Math.max(this.runLeaseMs, RUN_MAX_TIMEOUT_MS);
     this.chainTimeoutMs = limits?.chainTimeoutMs ?? CHAIN_TIMEOUT_MS;
+    this.runLeaseDeadline = this.elapsedFrom + Math.min(this.runLeaseMs, this.maxRunTimeoutMs);
   }
 
   currentIdleCause(): IdleCause | undefined {
     return this.idle?.cause;
   }
 
+  currentRunDeadline(): number {
+    return this.runLeaseDeadline;
+  }
+
+  hardRunCeilingDeadline(): number {
+    return this.elapsedFrom + this.maxRunTimeoutMs;
+  }
+
+  extendLease(nowMs = performance.now()): number {
+    if (this.disposed) return this.runLeaseDeadline;
+    const ceiling = this.hardRunCeilingDeadline();
+    const next = Math.min(ceiling, Math.max(this.runLeaseDeadline, nowMs + this.runLeaseMs));
+    if (next > this.runLeaseDeadline) {
+      this.runLeaseDeadline = next;
+      this.arm();
+    }
+    return this.runLeaseDeadline;
+  }
+
   setIdle(cause?: IdleCause): void {
     if (this.disposed) return;
-    this.idle = cause && { cause, deadline: performance.now() + this.idleMs[cause] };
+    this.idle = cause && {
+      cause,
+      deadline: performance.now() + this.idleMs[cause],
+    };
     this.arm();
   }
 
@@ -61,7 +92,7 @@ export class RunWatchdog {
     const expired: TimeoutCause =
       time >= this.chainStartedAt + this.chainTimeoutMs
         ? "chain_hard"
-        : time >= this.elapsedFrom + this.runTimeoutMs
+        : time >= this.runLeaseDeadline
           ? "run_hard"
           : cause;
     this.dispose();
@@ -76,7 +107,7 @@ export class RunWatchdog {
   }
 
   private nextTimeout(): { deadline: number; cause: TimeoutCause } {
-    const runDeadline = this.elapsedFrom + this.runTimeoutMs;
+    const runDeadline = this.runLeaseDeadline;
     const chainDeadline = this.chainStartedAt + this.chainTimeoutMs;
     const hard =
       chainDeadline <= runDeadline

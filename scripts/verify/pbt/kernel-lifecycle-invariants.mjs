@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import path, { join } from "node:path";
 import { ReceiptSynthesisPolicy } from "../../../dist/governance/content-policies.js";
 import {
   AttentionPolicy,
@@ -15,9 +15,11 @@ import { isTurnLive, stopWorkerOp } from "../../../dist/orchestration/desk-actio
 import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { LiveHandleRegistry } from "../../../dist/orchestration/live-handles.js";
 import { resolveRoleSpec } from "../../../dist/orchestration/role-specs.js";
+import { buildCompactHandoffSummary } from "../../../dist/orchestration/session-handoff.js";
 import { deliverSignal } from "../../../dist/orchestration/session-mailbox.js";
 import { reconcileOrphansOnStartupOp } from "../../../dist/orchestration/startup-recovery.js";
 import { TaskWatchdog } from "../../../dist/orchestration/task-watchdog.js";
+import { resolveWindowsNodeCliShim } from "../../../dist/runtime/project-exec.js";
 import { openDatabase } from "../../../dist/state/db.js";
 import { DeskStore } from "../../../dist/state/desk-store.js";
 import {
@@ -26,6 +28,7 @@ import {
   MailboxStore,
 } from "../../../dist/state/mailbox-store.js";
 import { listMemoryItems } from "../../../dist/state/memory.js";
+import { ReceiptStore } from "../../../dist/state/receipt-store.js";
 import { SessionStore } from "../../../dist/state/session-store.js";
 import { ensureTaskMeta, getTaskMeta } from "../../../dist/state/task-meta.js";
 import { runProperty } from "../pbt-harness.mjs";
@@ -186,37 +189,102 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
       maxTurns: 2 + Math.floor(rng() * 4),
     }),
     (s) => {
+      const transientGatewaySamples = [
+        `HTTP 429 rate limit exceeded #${s.suffix}`,
+        `HTTP 503 service unavailable #${s.suffix}`,
+        `500 status code (no body)`,
+        `HTTP 500 Internal Server Error #${s.suffix}`,
+        `status: 500 upstream error #${s.suffix}`,
+        `${520 + (s.suffix % 10)} status code (no body)`,
+        `TypeError: fetch failed #${s.suffix}`,
+      ];
       const messages = [
         `maximum context length exceeded (prompt has ${s.suffix} tokens)`,
-        `HTTP 429 rate limit exceeded #${s.suffix}`,
+        transientGatewaySamples[s.suffix % transientGatewaySamples.length],
         `Request was aborted by user #${s.suffix}`,
-        `HTTP 503 service unavailable #${s.suffix}`,
+        `522 status code (no body)`,
       ];
-      const classified = FailurePolicy.classify(messages[s.kind]);
+      const classified = FailurePolicy.classify(messages[s.kind], "error");
       if (s.kind === 0) {
         assert.equal(classified.failReason, "context_overflow");
-        assert.equal(classified.retryBudget, 0);
+        assert.equal(classified.isRetryable, true);
+        assert.equal(classified.retryBudget, 1);
         assert.equal(classified.shouldTriggerCompaction, true);
+        assert.equal(FailurePolicy.classify(messages[0], null, null, 1, 1).retryBudget, 0);
       } else if (s.kind === 2) {
         assert.equal(classified.failReason, "interrupted");
         assert.equal(classified.retryBudget, 0);
       } else {
         assert.equal(classified.isRetryable, true);
         assert.equal(classified.retryBudget, 1);
+        assert.equal(classified.blocker, "TRANSIENT_UPSTREAM_TIMEOUT");
+        assert.equal(
+          FailurePolicy.classify(messages[s.kind], "error", null, 1, 1).retryBudget,
+          0,
+          "exhausted retry slot must clamp transient retryBudget to 0",
+        );
       }
+
+      const bareInternal500 = FailurePolicy.classify("Unexpected payload count 500 in reducer");
+      assert.equal(bareInternal500.failReason, "internal_error");
+      assert.equal(bareInternal500.isRetryable, false);
+      assert.equal(bareInternal500.retryBudget, 0);
+      assert.equal(bareInternal500.blocker, "background_worker_error");
+
+      const reduced522 = TurnKernel.reduceTurnFailure(
+        {
+          threadId: `wrk-${s.suffix}`,
+          sessionKind: "coworker",
+          runId: `run-${s.suffix}`,
+          currentEpoch: 3,
+          ownerKind: "secretary",
+          capabilities: DispatchPolicy.resolveCapabilities("coworker"),
+          topicId: "topic-522",
+          topicTitle: "Lease Lock Audit",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "audit lease lock",
+          rawError: "522 status code (no body)",
+          stopReason: "error",
+          livenessReason: null,
+          aborted: false,
+          usedRetries: 0,
+          maxRetries: 1,
+          blockedToolAttempts: [],
+        },
+        "2026-12-12T12:03:45.638Z",
+      );
+      assert.equal(reduced522.failReason, "model_error");
+      assert.equal(reduced522.retryBudget, 1);
+      assert.equal(reduced522.parentNotice?.update.blocker, "TRANSIENT_UPSTREAM_TIMEOUT");
+      assert.equal(reduced522.parentNotice?.update.retryBudget, 1);
+
+      const budgetAbortFirst = FailurePolicy.classify(null, null, "llm_turn_budget_exceeded", 0, 1);
+      assert.equal(budgetAbortFirst.failReason, "model_output_truncated");
+      assert.equal(budgetAbortFirst.retryBudget, 1);
+      assert.equal(
+        FailurePolicy.classify(null, null, "tool_call_budget_exceeded", 1, 1).retryBudget,
+        0,
+      );
 
       const state0 = LivenessPolicy.createState({
         threadId: `th-${s.startMs}`,
         sessionKind: s.role,
         nowMs: s.startMs,
         limits: {
-          idleWindowMs: { idle_model: s.idleLimit, idle_text: s.idleLimit, idle_tool: s.idleLimit },
+          idleWindowMs: {
+            idle_model: s.idleLimit,
+            idle_text: s.idleLimit,
+            idle_tool: s.idleLimit,
+          },
           maxLlmTurns: s.maxTurns,
         },
       });
       assert.equal(
-        LivenessPolicy.reduce(state0, { type: "tick", nowMs: s.startMs + s.idleLimit - 1 })
-          .decision,
+        LivenessPolicy.reduce(state0, {
+          type: "tick",
+          nowMs: s.startMs + s.idleLimit - 1,
+        }).decision,
         "continue",
       );
       const atDeadline = LivenessPolicy.reduce(state0, {
@@ -247,6 +315,30 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
       });
       assert(donePlan.dismissTypes.includes("STALLED_OR_ERROR"));
       assert.equal(donePlan.create?.type ?? null, s.humanActive ? null : "READY_FOR_REVIEW");
+      assert.equal(
+        AttentionPolicy.isBlocking({
+          status: "open",
+          type: "READY_FOR_REVIEW",
+          payload: { summary: s.workerId },
+        }),
+        false,
+      );
+      assert.equal(
+        AttentionPolicy.isBlocking({
+          status: "open",
+          type: "READY_FOR_REVIEW",
+          payload: { summary: s.workerId, workflowRunId: "wf-1" },
+        }),
+        true,
+      );
+      assert.equal(
+        AttentionPolicy.isBlocking({
+          status: "open",
+          type: "NEED_DECISION",
+          payload: { summary: s.workerId },
+        }),
+        true,
+      );
 
       const activeHumans = s.humanActive ? new Set([s.workerId]) : new Set();
       const decision = DispatchPolicy.evaluateApproval({
@@ -293,7 +385,10 @@ function verifySqliteWalFencingAndMailboxStore() {
     const store = new SessionStore(db);
     store.ensureSecretarySession();
     const topic = store.createTopic({ title: "Kernel PBT Topic" });
-    const worker = store.createWorkerSession({ topicId: topic.id, name: "Worker-A" });
+    const worker = store.createWorkerSession({
+      topicId: topic.id,
+      name: "Worker-A",
+    });
     const handles = new LiveHandleRegistry();
 
     runProperty(
@@ -335,7 +430,12 @@ function verifySqliteWalFencingAndMailboxStore() {
 
         const controller = new AbortController();
         const delivered = [];
-        handles.register({ threadId: worker.id, runId, epoch: activeEpoch, controller });
+        handles.register({
+          threadId: worker.id,
+          runId,
+          epoch: activeEpoch,
+          controller,
+        });
         if (s.registerSteer) {
           handles.setSteerHandler(worker.id, runId, (text) => {
             delivered.push(text);
@@ -348,7 +448,11 @@ function verifySqliteWalFencingAndMailboxStore() {
 
         handles.release(worker.id, runId);
         const validCommit = store.fencedTransaction(worker.id, activeEpoch, () =>
-          store.completeRun({ threadId: worker.id, runId, replyText: "done" }),
+          store.completeRun({
+            threadId: worker.id,
+            runId,
+            replyText: "done",
+          }),
         );
         assert.equal(validCommit.committed, true);
         assert.equal(validCommit.value.author, "assistant");
@@ -400,7 +504,12 @@ function verifySqliteWalFencingAndMailboxStore() {
     db.close();
   } finally {
     try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
     } catch {}
   }
 }
@@ -423,7 +532,11 @@ function verifyMidTurnCompleteMediationFencing() {
       name: "Worker-Mediated",
       workerState: "running",
     });
-    ensureTaskMeta(db, { taskId: worker.id, stage: "调研", originText: "initial" });
+    ensureTaskMeta(db, {
+      taskId: worker.id,
+      stage: "调研",
+      originText: "initial",
+    });
 
     const emittedUpdates = [];
     const liveHandles = new LiveHandleRegistry();
@@ -446,7 +559,11 @@ function verifyMidTurnCompleteMediationFencing() {
       createTopic: (input) => ({ ...store.createTopic(input), workers: [] }),
       isClosed: () => false,
       readWatchdogLimits: () => ({
-        idleWindowMs: { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 },
+        idleWindowMs: {
+          idle_model: 45_000,
+          idle_text: 30_000,
+          idle_tool: 25_000,
+        },
         runTimeoutMs: 240_000,
         chainTimeoutMs: 360_000,
         stallThresholdMs: 120_000,
@@ -509,11 +626,17 @@ function verifyMidTurnCompleteMediationFencing() {
           code: "stale_epoch",
         });
         assert.deepEqual(
-          hCtrl.dispatchWorker({ topicId: topic.id, task: `zombie-dispatch-${s.tag}` }),
+          hCtrl.dispatchWorker({
+            topicId: topic.id,
+            task: `zombie-dispatch-${s.tag}`,
+          }),
           { accepted: false, code: "stale_epoch" },
         );
         assert.deepEqual(
-          hCtrl.steerWorker?.({ workerSessionId: worker.id, instruction: "zombie-steer" }),
+          hCtrl.steerWorker?.({
+            workerSessionId: worker.id,
+            instruction: "zombie-steer",
+          }),
           { ok: false, accepted: false, code: "stale_epoch" },
         );
         assert.deepEqual(hCtrl.stopWorker({ workerSessionId: worker.id }), {
@@ -573,7 +696,9 @@ function verifyMidTurnCompleteMediationFencing() {
         for (let b = 0; b < s.bumpSteps; b += 1) bumpThreadEpoch(db, worker.id);
         assert.equal(isTurnLive(ctx, worker.id, wrkEpoch), false);
 
-        const openAttnBefore = store.listAttentionItems({ status: "open" }).length;
+        const openAttnBefore = store.listAttentionItems({
+          status: "open",
+        }).length;
         const stageBefore = getTaskMeta(db, worker.id)?.stage;
         emittedUpdates.length = 0;
 
@@ -583,11 +708,17 @@ function verifyMidTurnCompleteMediationFencing() {
           code: "stale_epoch",
         });
         const hData = wrkPrepared.toolSpec.handlers;
-        assert.deepEqual(hData.spawnSubagent?.({ brief: "zombie-sub", prompt: "must not spawn" }), {
-          accepted: false,
-          code: "unavailable",
-          reason: "stale_epoch",
-        });
+        assert.deepEqual(
+          hData.spawnSubagent?.({
+            brief: "zombie-sub",
+            prompt: "must not spawn",
+          }),
+          {
+            accepted: false,
+            code: "unavailable",
+            reason: "stale_epoch",
+          },
+        );
         assert.deepEqual(
           hData.memoryUpsert({
             summary: `zombie-wmem-${s.tag}`,
@@ -616,7 +747,12 @@ function verifyMidTurnCompleteMediationFencing() {
     db.close();
   } finally {
     try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
     } catch {}
   }
 }
@@ -627,7 +763,10 @@ function verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths() {
     const db = openDatabase(join(dir, "reset.sqlite"));
     const store = new DeskStore(db);
     store.ensureSecretarySession();
-    const topic = store.createTopic({ title: "Reset Topic", autoDispatch: true });
+    const topic = store.createTopic({
+      title: "Reset Topic",
+      autoDispatch: true,
+    });
     const liveHandles = new LiveHandleRegistry();
     const events = new DeskEventBus();
     const ctx = {
@@ -648,7 +787,11 @@ function verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths() {
       createTopic: (input) => ({ ...store.createTopic(input), workers: [] }),
       isClosed: () => false,
       readWatchdogLimits: () => ({
-        idleWindowMs: { idle_model: 45_000, idle_text: 30_000, idle_tool: 25_000 },
+        idleWindowMs: {
+          idle_model: 45_000,
+          idle_text: 30_000,
+          idle_tool: 25_000,
+        },
         runTimeoutMs: 240_000,
         chainTimeoutMs: 360_000,
         stallThresholdMs: 5_000,
@@ -680,7 +823,11 @@ function verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths() {
           name: `W-${s.idx}`,
           workerState: "running",
         });
-        ensureTaskMeta(db, { taskId: worker.id, stage: null, originText: "work" });
+        ensureTaskMeta(db, {
+          taskId: worker.id,
+          stage: null,
+          originText: "work",
+        });
         const epoch0 = store.mailbox.bumpThreadEpoch(worker.id);
         store.startRun({
           threadId: worker.id,
@@ -743,7 +890,295 @@ function verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths() {
     db.close();
   } finally {
     try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    } catch {}
+  }
+}
+
+function verifyWindowsCmdShimProgressHandoffAndAnomalyPrecision() {
+  const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-win-handoff-"));
+  try {
+    const fakeNodeDir = join(dir, "node-install");
+    const bundledNpmCli = join(fakeNodeDir, "node_modules", "npm", "bin", "npm-cli.js");
+    mkdirSync(path.dirname(bundledNpmCli), { recursive: true });
+    writeFileSync(bundledNpmCli, "// npm cli entrypoint\n");
+    const fakeNodeExe = join(fakeNodeDir, "node.exe");
+    writeFileSync(fakeNodeExe, "");
+
+    const wsDir = join(dir, "ws");
+    const localBinDir = join(wsDir, "node_modules", ".bin");
+    const pkgBinFile = join(wsDir, "node_modules", "@demo", "runner", "bin", "cli.js");
+    mkdirSync(localBinDir, { recursive: true });
+    mkdirSync(path.dirname(pkgBinFile), { recursive: true });
+    writeFileSync(pkgBinFile, "// runner cli\n");
+    writeFileSync(
+      join(localBinDir, "demo-runner.cmd"),
+      [
+        "@SETLOCAL",
+        `@SET "NODE_PATH=${join(wsDir, "node_modules", ".pnpm", "node_modules")};%NODE_PATH%"`,
+        '"%~dp0\\node.exe"  "%~dp0\\..\\@demo\\runner\\bin\\cli.js" %*',
+      ].join("\r\n"),
+    );
+
+    const nativePathDir = join(dir, "native-bin");
+    mkdirSync(nativePathDir, { recursive: true });
+    writeFileSync(join(nativePathDir, "git.exe"), "");
+    writeFileSync(join(nativePathDir, "git.cmd"), '"%~dp0\\git-cli.js" %*');
+
+    const npmResolved = resolveWindowsNodeCliShim({
+      rawBin: "npm",
+      argList: ["test"],
+      rootDir: wsDir,
+      platform: "win32",
+      nodeExecPath: fakeNodeExe,
+      pathEnv: nativePathDir,
+    });
+    assert.deepEqual(npmResolved, {
+      execBin: fakeNodeExe,
+      execArgs: [bundledNpmCli, "test"],
+    });
+
+    const fakeCfgJson = join(localBinDir, "runner-cfg.json");
+    writeFileSync(fakeCfgJson, "{}\n");
+    writeFileSync(
+      join(localBinDir, "demo-runner.cmd"),
+      [
+        "@SETLOCAL",
+        `@SET "RUNNER_CFG=%~dp0\\runner-cfg.json"`,
+        `@SET "NODE_PATH=${join(wsDir, "node_modules", ".pnpm", "node_modules")};%NODE_PATH%"`,
+        '"%~dp0\\node.exe"  "%~dp0\\..\\@demo\\runner\\bin\\cli.js" %*',
+      ].join("\r\n"),
+    );
+
+    const localShimResolved = resolveWindowsNodeCliShim({
+      rawBin: "demo-runner",
+      argList: ["--check"],
+      rootDir: wsDir,
+      platform: "win32",
+      nodeExecPath: fakeNodeExe,
+      pathEnv: nativePathDir,
+    });
+    assert.equal(localShimResolved?.execBin, fakeNodeExe);
+    assert.deepEqual(localShimResolved?.execArgs, [pkgBinFile, "--check"]);
+    assert(localShimResolved?.extraNodePath?.includes(".pnpm"));
+
+    // Subagent (workflow internal node & depth-2 subagent) failure never leaks direct parentNotice, attentionPlan, or retryBudget
+    const subagentCaps = DispatchPolicy.resolveCapabilities("subagent");
+    assert.equal(subagentCaps.emitParentNoticeOnDelegatedEnd, false);
+    assert.equal(subagentCaps.emitDirectAttention, false);
+    const subagentOverflowFailure = TurnKernel.reduceTurnFailure(
+      {
+        threadId: "sub-wf-node-1",
+        sessionKind: "subagent",
+        runId: "run-sub-1",
+        currentEpoch: 1,
+        ownerKind: "system",
+        capabilities: subagentCaps,
+        topicId: "topic-1",
+        topicTitle: "Topic",
+        workerName: "WF-Node",
+        parentThreadId: "secretary",
+        originalTask: "run node",
+        rawError: "maximum context length exceeded",
+        stopReason: "error",
+        livenessReason: null,
+        aborted: false,
+        usedRetries: 0,
+        maxRetries: 1,
+        blockedToolAttempts: [],
+      },
+      "2026-12-12T00:00:00.000Z",
+    );
+    assert.equal(subagentOverflowFailure.parentNotice, null);
+    assert.equal(subagentOverflowFailure.attentionPlan, null);
+    assert.equal(subagentOverflowFailure.retryBudget, 0);
+
+    // Budget continuation progress guard blocks 0-edit spinning loops
+    assert.equal(
+      FailurePolicy.hasProgressForBudgetRetry({
+        changedFilesCount: 0,
+        okToolCount: 12,
+        anomalies: ["high_reread_churn"],
+      }),
+      false,
+    );
+    assert.equal(
+      FailurePolicy.hasProgressForBudgetRetry({
+        changedFilesCount: 1,
+        okToolCount: 4,
+        anomalies: ["high_reread_churn"],
+      }),
+      true,
+    );
+
+    const nativeGitResolved = resolveWindowsNodeCliShim({
+      rawBin: "git",
+      argList: ["status"],
+      rootDir: wsDir,
+      platform: "win32",
+      nodeExecPath: fakeNodeExe,
+      pathEnv: nativePathDir,
+    });
+    assert.equal(nativeGitResolved, null, "native .exe on PATH must not be hijacked by .cmd");
+
+    // Multi-roll handoff summary preserves modifiedFiles, receipt anchors, and hard rules
+    const roll1 = buildCompactHandoffSummary(
+      [
+        {
+          id: "m1",
+          author: "user",
+          text: "必须保持零外部依赖",
+          createdAt: "2026-12-10T00:00:00Z",
+        },
+      ],
+      null,
+      "上下文达到窗口上限自动滚动",
+      {
+        modifiedFiles: ["src/a.mjs"],
+        recentReceiptAnchors: ["#r_run1_1 write_project_file(src/a.mjs) [ok]"],
+      },
+    );
+    const roll2 = buildCompactHandoffSummary(
+      [
+        {
+          id: "m2",
+          author: "user",
+          text: "继续修复第二个模块",
+          createdAt: "2026-12-10T00:01:00Z",
+        },
+      ],
+      roll1,
+      "上下文达到窗口上限自动滚动",
+      {
+        modifiedFiles: ["src/b.mjs"],
+        recentReceiptAnchors: ["#r_run2_2 run_project_script(npm test) [failed]"],
+      },
+    );
+    assert(roll2.includes("src/a.mjs") && roll2.includes("src/b.mjs"));
+    assert(roll2.includes("#r_run2_2"));
+    assert(roll2.includes("必须保持零外部依赖"));
+
+    // Multi-run verification digest leads with final pass status
+    const multiNoteReceipt = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
+      topicTitle: "Topic",
+      status: "completed",
+      finalTurnText: "修复完成",
+      lastAnyTurnText: "修复完成",
+      errorMessage: null,
+      evidence: {
+        dispatchedWorkers: [],
+        changedFiles: ["src/a.mjs"],
+        verificationNotes: ["npm test: failed (exit 1)", "npm test: ok (exit 0)"],
+        askRequest: null,
+      },
+    });
+    assert(
+      multiNoteReceipt.receipt.verification?.startsWith("最终验证通过 (npm test: ok (exit 0))"),
+    );
+
+    // Distinct pre-edit script probes do not false-positive repeated_failure_streak
+    const db = openDatabase(join(dir, "anomaly.sqlite"));
+    const store = new SessionStore(db);
+    store.ensureSecretarySession();
+    const topic = store.createTopic({
+      title: "Anomaly Topic",
+      workspacePath: wsDir,
+    });
+    const w1 = store.createWorkerSession({
+      topicId: topic.id,
+      name: "W-Baseline",
+    });
+    const run1 = store.startRun({
+      threadId: w1.id,
+      submissionId: "sub-base-1",
+      userText: "probe",
+      ownerKind: "secretary",
+    });
+    ReceiptStore.recordTurnExecutions(db, {
+      threadId: w1.id,
+      runId: run1.runId,
+      workspacePath: wsDir,
+      fallbackBlobDir: dir,
+      executions: [
+        {
+          seq: 1,
+          toolCallId: "c1",
+          toolName: "run_project_script",
+          args: { command: "node --test a.test.mjs" },
+          ok: false,
+          durationMs: 10,
+          rawOutput: '{"ok":false,"exitCode":1}',
+        },
+        {
+          seq: 2,
+          toolCallId: "c2",
+          toolName: "run_project_script",
+          args: { command: "node --test b.test.mjs" },
+          ok: false,
+          durationMs: 10,
+          rawOutput: '{"ok":false,"exitCode":1}',
+        },
+        {
+          seq: 3,
+          toolCallId: "c3",
+          toolName: "run_project_script",
+          args: { command: "node --test c.test.mjs" },
+          ok: false,
+          durationMs: 10,
+          rawOutput: '{"ok":false,"exitCode":1}',
+        },
+      ],
+    });
+    const statsBaseline = ReceiptStore.computeSessionStats(db, w1.id);
+    assert(
+      !statsBaseline?.anomalies.includes("repeated_failure_streak"),
+      "3 distinct pre-edit TDD baseline script probes must not trigger repeated_failure_streak",
+    );
+
+    const w2 = store.createWorkerSession({
+      topicId: topic.id,
+      name: "W-SameFail",
+    });
+    const run2 = store.startRun({
+      threadId: w2.id,
+      submissionId: "sub-same-1",
+      userText: "repeat",
+      ownerKind: "secretary",
+    });
+    ReceiptStore.recordTurnExecutions(db, {
+      threadId: w2.id,
+      runId: run2.runId,
+      workspacePath: wsDir,
+      fallbackBlobDir: dir,
+      executions: [1, 2, 3].map((seq) => ({
+        seq,
+        toolCallId: `s${seq}`,
+        toolName: "run_project_script",
+        args: { command: "node --test broken.test.mjs" },
+        ok: false,
+        durationMs: 10,
+        rawOutput: '{"ok":false,"exitCode":1}',
+      })),
+    });
+    const statsSame = ReceiptStore.computeSessionStats(db, w2.id);
+    assert(
+      statsSame?.anomalies.includes("repeated_failure_streak"),
+      "3 consecutive identical command failures must trigger repeated_failure_streak",
+    );
+    db.close();
+  } finally {
+    try {
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
     } catch {}
   }
 }
@@ -754,4 +1189,5 @@ export default async function verifyKernelLifecycleInvariants() {
   verifySqliteWalFencingAndMailboxStore();
   verifyMidTurnCompleteMediationFencing();
   verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths();
+  verifyWindowsCmdShimProgressHandoffAndAnomalyPrecision();
 }

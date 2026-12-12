@@ -22,13 +22,23 @@ import {
   type WorkerSession,
 } from "../contracts/index.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
-import { DispatchPolicy, type RoleCapabilities } from "../governance/execution-policies.js";
+import {
+  AttentionPolicy,
+  DispatchPolicy,
+  FailurePolicy,
+  type RoleCapabilities,
+} from "../governance/execution-policies.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
-import { type DeskRuntimeContext, MAX_CALLBACK_AUTO_RETRIES } from "./desk-types.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+import {
+  computeCompletionRetryBudgetForTurn,
+  evaluateDataTurnEmpiricalFollowUp,
+  resolveCallbackDispatchAllowancesInTx,
+} from "./empirical-settlement-ops.js";
 import { recallMemoryForPrompt } from "./memory-operations.js";
 import { extractAskRelayFromEvidence, resolveTurnParentNotice } from "./receipt-and-ask-ops.js";
 import { buildControlPlaneToolBindings, buildDataPlaneToolBindings } from "./role-tool-bindings.js";
@@ -52,10 +62,22 @@ function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   return parts.join(" | ");
 }
 
+function countOkToolExecutions(
+  toolExecutions: readonly ToolExecutionCapture[] | undefined,
+): number {
+  let count = 0;
+  for (const item of toolExecutions ?? []) {
+    if (item.ok) count += 1;
+  }
+  return count;
+}
+
 export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): DeskSituationSnapshot {
   return ctx.store.transaction(() => {
     const topics = ctx.store.listTopics().filter((t) => !t.archivedAt);
-    const openItems = ctx.store.listAttentionItems({ status: "open" });
+    const openItems = ctx.store
+      .listAttentionItems({ status: "open" })
+      .filter((item) => AttentionPolicy.isBlocking(item));
     return {
       openAttentionCount: openItems.length,
       topics: topics.map((topic) => {
@@ -96,6 +118,9 @@ export interface EngineTurnDescriptor {
   readonly isUpdatesTurn?: boolean | undefined;
   readonly allowNoticeRetryDispatch?: boolean | undefined;
   readonly claimedNotices?: readonly StoredParentNoticeItem[] | undefined;
+  readonly empiricalFollowUpAttempt?: number | undefined;
+  readonly carriedChangedFiles?: readonly string[] | undefined;
+  readonly carriedCheckpointId?: string | null | undefined;
 }
 
 export function resolveTurnFence(
@@ -118,14 +143,19 @@ export interface PreparedRoleTurn {
   readonly history: readonly Message[];
   readonly replayReceipts: readonly ToolReceiptReplayRow[];
   readonly handoffSummary: string | null;
-  readonly hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
+  readonly hardRules: {
+    global: readonly MemoryItem[];
+    topic: readonly MemoryItem[];
+  };
   readonly promptSpec: TurnPromptContextSpec;
   readonly toolSpec: TurnToolBindingSpec;
   onToolActivityHook?(evt: DeskToolActivityEvent): void;
+  onToolExecutionHook?(capture: ToolExecutionCapture): void;
   onBeforeSettleInTx(input: {
     readonly outcome: "completed" | "failed";
     readonly toolExecutions: readonly ToolExecutionCapture[] | undefined;
-  }): void;
+    readonly evidence?: EmpiricalTurnEvidence | undefined;
+  }): boolean;
   resolveParentNoticeInTx(input: {
     readonly settledEpoch: number;
     readonly translated: TranslatedRoleTurn;
@@ -169,6 +199,14 @@ export interface TranslatedRoleTurn {
   readonly retryBudget: number;
   readonly effectiveTopicId: string | null;
   readonly staleOrGuardedAbort?: "stale_epoch" | "guarded_running" | undefined;
+  readonly inSessionFollowUp?:
+    | {
+        readonly prompt: string;
+        readonly nextAttempt: number;
+        readonly carriedChangedFiles: readonly string[];
+      }
+    | null
+    | undefined;
 }
 
 export interface RoleSpec {
@@ -196,12 +234,17 @@ function createControlPlaneRoleSpec(): RoleSpec {
         const handoff = ctx.store.sessions.getHandoffContext(turn.threadId);
         const focusTopicId = turn.preferredTopicId ?? null;
         const recalled = recallMemoryForPrompt(ctx, focusTopicId);
+        const callbackAllowances = resolveCallbackDispatchAllowancesInTx(
+          isUpdatesTurn,
+          turn.claimedNotices,
+        );
         return {
           history: msgs,
           handoffSummary: handoff.handoffSummary,
           hardRules: recalled.hardRules,
           actorTopicId: null as string | null,
           topicTitle: null as string | null,
+          callbackAllowances,
         };
       }, "BEGIN");
 
@@ -218,6 +261,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
         loaded.actorTopicId,
         allowDispatch,
         dispatchedWorkers,
+        loaded.callbackAllowances.allowedWorkerIds,
       );
 
       return {
@@ -245,7 +289,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           toolHandlers: controlTools.toolHandlers,
           handlers: controlTools.handlers,
         },
-        onBeforeSettleInTx: () => {},
+        onBeforeSettleInTx: () => false,
         resolveParentNoticeInTx: ({ defaultNotice }) => defaultNotice,
         commitArtifactsInTx: (translated) => {
           let clearedSupersededCards = false;
@@ -257,6 +301,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
               }
             }
           }
+
           if (
             isUpdatesTurn &&
             turn.allowNoticeRetryDispatch &&
@@ -272,10 +317,19 @@ function createControlPlaneRoleSpec(): RoleSpec {
                 "STALLED_OR_ERROR",
                 "resolved",
               );
-              if (cleared > 0) clearedSupersededCards = true;
+              const clearedReview = ctx.store.resolveOpenAttentionForWorker(
+                child.workerSessionId,
+                "READY_FOR_REVIEW",
+                "dismissed",
+              );
+              if (cleared > 0 || clearedReview > 0) clearedSupersededCards = true;
             }
           }
-          return { checkpointId: null, needsMirrorSync: false, clearedSupersededCards };
+          return {
+            checkpointId: null,
+            needsMirrorSync: false,
+            clearedSupersededCards,
+          };
         },
         internalState: {
           topic: null,
@@ -304,7 +358,10 @@ function createControlPlaneRoleSpec(): RoleSpec {
       });
 
       const dispatchBlocks: string[] = [];
-      const childDispatches: Array<{ workerSessionId: string; prompt: string }> = [];
+      const childDispatches: Array<{
+        workerSessionId: string;
+        prompt: string;
+      }> = [];
       const seenWorkers = new Set<string>();
       let createdAttentionId: string | null = null;
       let effectiveTopicId: string | null = prepared.topicId;
@@ -552,18 +609,28 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           loaded.writeScope,
           dataTools,
         ),
-        onBeforeSettleInTx: ({ toolExecutions }) => {
-          if (!toolExecutions || toolExecutions.length === 0) return;
-          ctx.store.receipts.recordTurnExecutions({
-            threadId: loaded.worker.id,
-            runId: turn.runId,
-            workspacePath: loaded.topic.workspacePath,
-            executionRootDir: loaded.executionRootDir,
-            executions: toolExecutions,
+        onBeforeSettleInTx: ({ outcome, toolExecutions, evidence }) => {
+          if (toolExecutions && toolExecutions.length > 0) {
+            ctx.store.receipts.recordTurnExecutions({
+              threadId: loaded.worker.id,
+              runId: turn.runId,
+              workspacePath: loaded.topic.workspacePath,
+              executionRootDir: loaded.executionRootDir,
+              executions: toolExecutions,
+            });
+          }
+          if (outcome !== "failed") return true;
+          const stats = ctx.store.receipts.computeSessionStats(loaded.worker.id);
+          return FailurePolicy.hasProgressForBudgetRetry({
+            changedFilesCount: evidence?.changedFiles.length ?? 0,
+            okToolCount: countOkToolExecutions(toolExecutions),
+            anomalies: stats?.anomalies ?? [],
           });
         },
         resolveParentNoticeInTx: ({ settledEpoch, translated, defaultNotice, nowIso }) => {
-          if (loaded.worker.depth >= 2 || loaded.workflowRunId) return null;
+          if (translated.inSessionFollowUp || loaded.worker.depth >= 2 || loaded.workflowRunId) {
+            return null;
+          }
           return resolveTurnParentNotice({
             ctx,
             threadId: loaded.worker.id,
@@ -584,6 +651,18 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             observedScripts.push(`${evt.detail || "script"}: ${evt.isError ? "failed" : "ok"}`);
           }
         },
+        onToolExecutionHook: (capture) => {
+          const turnFence = resolveTurnFence(turn);
+          ctx.store.fencedTransaction(turnFence, () => {
+            ctx.store.receipts.recordTurnExecutions({
+              threadId: loaded.worker.id,
+              runId: turn.runId,
+              workspacePath: loaded.topic.workspacePath,
+              executionRootDir: loaded.executionRootDir,
+              executions: [capture],
+            });
+          });
+        },
         commitArtifactsInTx: (translated) => {
           if (turn.claimedNotices && turn.claimedNotices.length > 0) {
             for (const item of turn.claimedNotices) {
@@ -593,8 +672,13 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
               }
             }
           }
+          const carriedCpId = turn.carriedCheckpointId ?? null;
           if (!translated.preparedCompletion) {
-            return { checkpointId: null, needsMirrorSync: false, clearedSupersededCards: false };
+            return {
+              checkpointId: carriedCpId,
+              needsMirrorSync: false,
+              clearedSupersededCards: false,
+            };
           }
           const committed = commitPreparedTaskCompletionInTx(ctx, {
             workerId: loaded.worker.id,
@@ -604,7 +688,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             expectedEpoch: turn.epoch,
           });
           return {
-            checkpointId: committed.checkpoint?.id ?? null,
+            checkpointId: committed.checkpoint?.id ?? carriedCpId,
             needsMirrorSync: committed.needsMirrorSync,
             clearedSupersededCards: false,
           };
@@ -618,11 +702,17 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
       const worker = prepared.internalState.worker;
       if (!topic || !worker) throw new Error("worker_context_missing");
       const effectiveAsk = prepared.internalState.askRequest ?? execResult.evidence.askRequest;
+      const combinedEvidenceFiles = [
+        ...new Set([...(turn.carriedChangedFiles ?? []), ...execResult.evidence.changedFiles]),
+      ].slice(0, 32);
       const mergedEvidence: EmpiricalTurnEvidence = {
         ...execResult.evidence,
+        changedFiles: combinedEvidenceFiles,
         askRequest: effectiveAsk,
       };
 
+      const extraVerificationNotes =
+        mergedEvidence.verificationNotes.length === 0 ? prepared.internalState.observedScripts : [];
       const synthesized = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
         topicTitle: topic.title,
         status: execResult.status,
@@ -630,7 +720,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         lastAnyTurnText: execResult.lastAnyTurnText,
         errorMessage: execResult.errorMessage,
         evidence: mergedEvidence,
-        extraVerificationNotes: prepared.internalState.observedScripts,
+        extraVerificationNotes,
       });
 
       let preparedCompletion: PreparedTaskCompletion | null = null;
@@ -684,16 +774,31 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         finalReceipt = preparedCompletion.enrichedReceipt;
       }
 
-      const usedRetries = ctx.store.transaction(
-        () => ctx.store.mailbox.getAutoRetryCount(worker.id),
-        "BEGIN",
-      );
-      const retryBudget =
-        finalReceipt.status === "error" &&
-        finalReceipt.blocker === "model_output_truncated" &&
-        usedRetries < MAX_CALLBACK_AUTO_RETRIES
-          ? 1
-          : 0;
+      const followUp = evaluateDataTurnEmpiricalFollowUp({
+        ctx,
+        turn,
+        prepared,
+        capabilities,
+        topic,
+        worker,
+        receipt: finalReceipt,
+        hasAskRequest: Boolean(effectiveAsk),
+      });
+      if (followUp.shouldFollowUp && preparedCompletion) {
+        preparedCompletion = { ...preparedCompletion, markDone: false };
+      }
+
+      const retryBudget = followUp.shouldFollowUp
+        ? 0
+        : computeCompletionRetryBudgetForTurn({
+            ctx,
+            worker,
+            turn,
+            workflowRunId: prepared.internalState.workflowRunId,
+            capabilities,
+            receipt: finalReceipt,
+            toolExecutions: execResult.toolExecutions,
+          });
 
       const askRelay = extractAskRelayFromEvidence(effectiveAsk);
       return {
@@ -710,6 +815,15 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         createdAttentionId: null,
         retryBudget,
         effectiveTopicId: topic.id,
+        ...(followUp.shouldFollowUp
+          ? {
+              inSessionFollowUp: {
+                prompt: followUp.followUpPrompt,
+                nextAttempt: followUp.nextAttempt,
+                carriedChangedFiles: followUp.carryChangedFiles,
+              },
+            }
+          : {}),
       };
     },
   };

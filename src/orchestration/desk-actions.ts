@@ -30,6 +30,7 @@ export interface DispatchWorkerPolicyOptions {
   activeRunThreadIds?: ReadonlySet<string>;
   activeHumanTurnWorkerIds?: ReadonlySet<string>;
   focusLeaseActive?: boolean;
+  allowedCallbackWorkerIds?: ReadonlySet<string>;
 }
 
 export function selectTopicWorkflowSummaries(
@@ -113,7 +114,12 @@ function selectTargetWorkerForDispatch(params: {
   | { ok: true; worker: WorkerSession | null }
   | {
       ok: false;
-      code: "worker_not_found" | "cross_topic_denied" | "worker_human_busy" | "worker_running";
+      code:
+        | "worker_not_found"
+        | "cross_topic_denied"
+        | "worker_human_busy"
+        | "worker_running"
+        | "callback_target_locked";
     } {
   const {
     store,
@@ -126,6 +132,12 @@ function selectTargetWorkerForDispatch(params: {
     activeRunThreadIds,
     options,
   } = params;
+  const desiredType: AgentType = agentType ?? "general";
+  if (options?.allowedCallbackWorkerIds !== undefined) {
+    if (!workerSessionId || !options.allowedCallbackWorkerIds.has(workerSessionId)) {
+      return { ok: false, code: "callback_target_locked" };
+    }
+  }
   if (workerSessionId) {
     const target = store.getWorkerSession(workerSessionId);
     if (target?.sessionKind !== "coworker" || target.dismissedAt !== null) {
@@ -141,11 +153,7 @@ function selectTargetWorkerForDispatch(params: {
   if (requestedBy !== "secretary") return { ok: true, worker: null };
   const indexMap = new Map(topicWorkers.map((w, idx) => [w.id, idx]));
   const candidates = topicWorkers
-    .filter(
-      (w) =>
-        isAutoDispatchEligibleWorker(w, store, options) &&
-        (!agentType || w.agentType === agentType),
-    )
+    .filter((w) => isAutoDispatchEligibleWorker(w, store, options) && w.agentType === desiredType)
     .sort((a, b) => {
       const cmp = b.updatedAt.localeCompare(a.updatedAt);
       return cmp !== 0 ? cmp : (indexMap.get(b.id) ?? 0) - (indexMap.get(a.id) ?? 0);
@@ -209,8 +217,16 @@ function activateDispatchedWorker(params: {
   activeSnapshotId?: string | null | undefined;
   depth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
+  callbackLocked?: boolean | undefined;
 }): DispatchWorkerResult {
   const { store, topic, parentId, effectivePrompt } = params;
+  if (params.callbackLocked && !params.targetWorker) {
+    return {
+      accepted: false,
+      code: "callback_target_locked",
+      reason: "回调轮次仅允许向原 workerSessionId 追发收尾指令，禁止新建驻场同事。",
+    };
+  }
   if (!params.targetWorker && store.countActiveCoworkers(topic.id) >= MAX_ACTIVE_COWORKERS) {
     return {
       accepted: false,
@@ -281,7 +297,11 @@ function createApprovalDispatchItem(
       ...params.extraPayload,
     },
   });
-  return { accepted: false, code: "approval_required", attentionItemId: item.id };
+  return {
+    accepted: false,
+    code: "approval_required",
+    attentionItemId: item.id,
+  };
 }
 
 export function dispatchWorker(
@@ -396,6 +416,7 @@ export function dispatchWorker(
       activeSnapshotId: input.activeSnapshotId,
       depth: input.depth,
       allowedPacks: input.allowedPacks,
+      callbackLocked: options?.allowedCallbackWorkerIds !== undefined,
     });
   });
 }
@@ -404,8 +425,15 @@ export function recordWorkerReceipt(
   store: SessionStore,
   workerSessionId: string,
   rawReceipt: unknown,
-  options: { emitAttention?: boolean; extraPayload?: Partial<ReceiptAttentionPayload> } = {},
-): { worker: WorkerSession; receipt: WorkerReceipt; attentionItem?: AttentionItem } | null {
+  options: {
+    emitAttention?: boolean;
+    extraPayload?: Partial<ReceiptAttentionPayload>;
+  } = {},
+): {
+  worker: WorkerSession;
+  receipt: WorkerReceipt;
+  attentionItem?: AttentionItem;
+} | null {
   const receipt = workerReceiptSchema.parse(rawReceipt);
   return store.transaction(() => {
     const nextState: WorkerState =
@@ -480,9 +508,17 @@ export function stopWorkerOp(
   const stopped = ctx.store.transaction(() => {
     const target = ctx.store.getWorkerSession(workerId);
     if (!target)
-      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
+      return {
+        ok: false as const,
+        status: 404 as const,
+        code: "worker_not_found" as const,
+      };
     if (!options?.allowPreemptHuman && ctx.store.isHumanRunning(workerId)) {
-      return { ok: false as const, status: 409 as const, code: "worker_human_busy" as const };
+      return {
+        ok: false as const,
+        status: 409 as const,
+        code: "worker_human_busy" as const,
+      };
     }
     ctx.store.resetWorkerExecutionInTx(workerId, {
       failRunningReason: "interrupted",

@@ -312,7 +312,10 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
           detail: "denied",
           supersedesId: rule.id,
         });
-        assert.deepEqual(overwriteRule, { ok: false, code: "owner_rule_immutable" });
+        assert.deepEqual(overwriteRule, {
+          ok: false,
+          code: "owner_rule_immutable",
+        });
 
         const hits = searchMemoryItems(db, {
           actorRole: "coworker",
@@ -329,11 +332,20 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
           topicId: topicB.id,
           query: "SharedKeyword",
         });
-        assert.deepEqual(crossSearch, { ok: false, code: "cross_topic_denied" });
+        assert.deepEqual(crossSearch, {
+          ok: false,
+          code: "cross_topic_denied",
+        });
 
-        const ownRead = readMemoryItemForActor(db, { id: exp.id, actorTopicId: topicA.id });
+        const ownRead = readMemoryItemForActor(db, {
+          id: exp.id,
+          actorTopicId: topicA.id,
+        });
         assert.equal(ownRead.ok, true);
-        const crossRead = readMemoryItemForActor(db, { id: exp.id, actorTopicId: topicB.id });
+        const crossRead = readMemoryItemForActor(db, {
+          id: exp.id,
+          actorTopicId: topicB.id,
+        });
         assert.deepEqual(crossRead, { ok: false, code: "cross_topic_denied" });
 
         const rules = listActiveRulesForPrompt(db, topicA.id);
@@ -355,7 +367,12 @@ function verifyMemoryFtsRecallAndRevertInvariants() {
     db.close();
   } finally {
     try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
     } catch {}
   }
 }

@@ -15,6 +15,10 @@ import type { RunWatchdogLimits } from "./run-watchdog.js";
 
 export const MAX_CALLBACK_AUTO_RETRIES = 1;
 
+export function resolveMaxCallbackAutoRetries(env: NodeJS.ProcessEnv): number {
+  return parsePositiveIntEnv(env.DESK_MAX_AUTO_RETRIES) ?? MAX_CALLBACK_AUTO_RETRIES;
+}
+
 export function parsePositiveIntEnv(value: string | undefined): number | undefined {
   if (!value) return undefined;
   const parsed = Number.parseInt(value.trim(), 10);
@@ -32,7 +36,13 @@ export function resolveWatchdogLimitsFromEnv(
         ? { idle_model: idleMs, idle_text: idleMs, idle_tool: idleMs }
         : { idle_tool: 25_000 }),
     },
-    ...(hardMs !== undefined ? { runTimeoutMs: hardMs, chainTimeoutMs: hardMs } : {}),
+    ...(hardMs !== undefined
+      ? {
+          runTimeoutMs: hardMs,
+          maxRunTimeoutMs: hardMs,
+          chainTimeoutMs: hardMs,
+        }
+      : {}),
   };
 }
 
@@ -66,6 +76,11 @@ export interface DeskRuntimeContext {
     workerSessionId: string,
     task: string,
     ownerKind?: RunOwnerKind,
+    options?: {
+      readonly empiricalFollowUpAttempt?: number | undefined;
+      readonly carriedChangedFiles?: readonly string[] | undefined;
+      readonly carriedCheckpointId?: string | null | undefined;
+    },
   ): Promise<void>;
   onTurnSettled?(threadId: string, status: string): Promise<void> | void;
 }

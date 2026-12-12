@@ -123,9 +123,7 @@ function extractInspectableText(rawOutput: string): string {
 function buildErrorTail(rawOutput: string): string {
   const inspectable = extractInspectableText(rawOutput);
   const lines = inspectable.replace(/\r\n/g, "\n").split("\n");
-  const tail = lines.slice(-ERROR_TAIL_LINES).join("\n");
-  if (tail.length <= ERROR_TAIL_CHAR_LIMIT) return tail;
-  return tail.slice(-ERROR_TAIL_CHAR_LIMIT);
+  return lines.slice(-ERROR_TAIL_LINES).join("\n").slice(-ERROR_TAIL_CHAR_LIMIT);
 }
 
 export function buildReceiptReplayText(input: {
@@ -237,19 +235,33 @@ function grepLines(
   };
 }
 
-function detectAnomalies(rows: readonly ToolReceiptReplayRow[]): SessionStatsAnomaly[] {
-  const anomalies: SessionStatsAnomaly[] = [];
+function computeMaxFailureStreak(rows: readonly ToolReceiptReplayRow[]): number {
   let streak = 0;
   let maxStreak = 0;
+  let hasMutatedWorkspace = false;
+  let prevFailSig = "";
   for (const r of rows) {
-    if (!r.ok) {
-      streak += 1;
-      if (streak > maxStreak) maxStreak = streak;
-    } else {
+    if (r.ok) {
       streak = 0;
+      prevFailSig = "";
+      hasMutatedWorkspace = FILE_TARGET_TOOL_SET.has(r.toolName)
+        ? !r.isReadTool || hasMutatedWorkspace
+        : hasMutatedWorkspace;
+      continue;
     }
+    const sig = `${r.toolName}:${r.argsSummary}`;
+    const isDistinctBaselineProbe =
+      !hasMutatedWorkspace && TREE_HASH_EXEC_TOOL_SET.has(r.toolName) && sig !== prevFailSig;
+    streak = isDistinctBaselineProbe ? Math.max(1, streak) : streak + 1;
+    prevFailSig = sig;
+    maxStreak = Math.max(maxStreak, streak);
   }
-  if (maxStreak >= 3) anomalies.push("repeated_failure_streak");
+  return maxStreak;
+}
+
+function detectAnomalies(rows: readonly ToolReceiptReplayRow[]): SessionStatsAnomaly[] {
+  const anomalies: SessionStatsAnomaly[] = [];
+  if (computeMaxFailureStreak(rows) >= 3) anomalies.push("repeated_failure_streak");
 
   const recent = rows.slice(-8);
   const targetCounts = new Map<string, number>();
@@ -262,25 +274,23 @@ function detectAnomalies(rows: readonly ToolReceiptReplayRow[]): SessionStatsAno
   }
 
   const readStreakByPath = new Map<string, number>();
-  let rereadChurn = false;
+  let maxReadStreak = 0;
   for (const r of rows) {
     if (!r.targetPath) continue;
-    if (r.isReadTool) {
-      const next = (readStreakByPath.get(r.targetPath) ?? 0) + 1;
-      readStreakByPath.set(r.targetPath, next);
-      if (next >= 3) rereadChurn = true;
-    } else {
-      readStreakByPath.set(r.targetPath, 0);
-    }
+    const next = r.isReadTool ? (readStreakByPath.get(r.targetPath) ?? 0) + 1 : 0;
+    readStreakByPath.set(r.targetPath, next);
+    maxReadStreak = Math.max(maxReadStreak, next);
   }
-  if (rereadChurn) anomalies.push("high_reread_churn");
+  if (maxReadStreak >= 3) anomalies.push("high_reread_churn");
   return anomalies;
 }
 
 function extractMultiFileReadPaths(blobText: string | null): string[] {
   if (!blobText) return [];
   try {
-    const parsed = JSON.parse(blobText) as { matches?: Array<{ path?: unknown }> };
+    const parsed = JSON.parse(blobText) as {
+      matches?: Array<{ path?: unknown }>;
+    };
     if (!Array.isArray(parsed.matches)) return [];
     return parsed.matches
       .map((entry) => entry?.path)
@@ -309,7 +319,7 @@ export const ReceiptStore = Object.freeze({
     const runShort = input.runId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) || "run";
     const insert = stmt(
       db,
-      `INSERT INTO tool_receipts (
+      `INSERT OR IGNORE INTO tool_receipts (
          receipt_id, thread_id, run_id, seq, tool_name, args_summary, ok,
          duration_ms, byte_len, line_count, output_blob_id, target_path, file_sha256,
          is_read_tool, tool_call_id, args_json, replay_text, folded, created_at
@@ -510,12 +520,22 @@ export const ReceiptStore = Object.freeze({
       if (!resolved.ok) continue;
       const st = statSync(resolved.absPath, { throwIfNoEntry: false });
       if (!st?.isFile()) {
-        notices.push({ receiptId: info.receiptId, path: relPath, reason: "deleted" });
+        notices.push({
+          receiptId: info.receiptId,
+          path: relPath,
+          reason: "deleted",
+        });
         continue;
       }
-      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true });
+      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, {
+        racySafe: true,
+      });
       if (currentSha !== info.fileSha256) {
-        notices.push({ receiptId: info.receiptId, path: relPath, reason: "modified" });
+        notices.push({
+          receiptId: info.receiptId,
+          path: relPath,
+          reason: "modified",
+        });
       }
     }
     return notices;

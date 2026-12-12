@@ -56,6 +56,7 @@ import {
   readMemoryItemForSnapshot,
   searchMemoryItemsForSnapshot,
 } from "./memory-visibility.js";
+import { collectInheritedReadSlices } from "./receipt-read-seeding.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
 import { readSnapshotFileDiff } from "./snapshot-diff.js";
@@ -204,7 +205,10 @@ export type PromoteSnapshotWithWalResult =
       readonly supersededMemoryIds: string[];
       readonly sandboxDirsToCleanup: string[];
     }
-  | { readonly ok: false; readonly code: "workspace_not_bound" | "manifest_missing" };
+  | {
+      readonly ok: false;
+      readonly code: "workspace_not_bound" | "manifest_missing";
+    };
 
 /**
  * Encapsulated state gateway ("Information Hiding" & "Poka-Yoke").
@@ -285,7 +289,14 @@ export class DeskStore extends SessionStore {
       ) => ReceiptStore.inspectReceipt(db, input, workspacePath, fallbackBlobDir),
       extractReadSetForThreads: (
         input: Omit<Parameters<typeof ReceiptStore.extractReadSetForThreads>[1], "fallbackBlobDir">,
-      ) => ReceiptStore.extractReadSetForThreads(db, { ...input, fallbackBlobDir }),
+      ) =>
+        ReceiptStore.extractReadSetForThreads(db, {
+          ...input,
+          fallbackBlobDir,
+        }),
+      collectInheritedReadSlices: (
+        input: Omit<Parameters<typeof collectInheritedReadSlices>[1], "fallbackBlobDir">,
+      ) => collectInheritedReadSlices(db, { ...input, fallbackBlobDir }),
     });
   }
 
@@ -409,7 +420,9 @@ export class DeskStore extends SessionStore {
         for (const sid of input.snapshotIds) {
           const existing = SnapshotStore.getById(this.rawDb, sid);
           if (existing?.sandboxRelDir) sandboxDirsToCleanup.push(existing.sandboxRelDir);
-          SnapshotStore.markStatus(this.rawDb, sid, "promoted", { clearSandboxRelDir: true });
+          SnapshotStore.markStatus(this.rawDb, sid, "promoted", {
+            clearSandboxRelDir: true,
+          });
         }
         const mem = SnapshotMemoryOps.promoteForSnapshots(
           this.rawDb,

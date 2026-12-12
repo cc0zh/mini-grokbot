@@ -5,6 +5,7 @@ import {
   CHAIN_TIMEOUT_MS,
   type NeedDecisionPayload,
   type ReadyForReviewPayload,
+  RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
   type RunFailure,
   type ScheduleKind,
@@ -40,7 +41,7 @@ const MODEL_CONFIG_RE =
 const INTERRUPTED_RE = /\b(?:aborted|interrupted|worker_aborted|cancelled|canceled)\b/i;
 
 const TRANSIENT_ERROR_RE =
-  /(?:TRANSIENT_|\b429\b|\b502\b|\b503\b|\b504\b|rate[_\s-]*limit|too many requests|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|timeout|timed out|temporarily unavailable|overloaded|service unavailable|bad gateway|gateway timeout)/i;
+  /(?:TRANSIENT_|\b(?:408|429|502|503|504|52[0-9])\b|\b(?:http[\s/]*500|status(?:\s*code)?\s*[:=]?\s*500|500\s+(?:status\s+code|internal\s+server\s+error))\b|internal server error|origin is unreachable|web server is down|connection timed out|rate[_\s-]*limit|too many requests|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error|timeout|timed out|temporarily unavailable|overloaded|service unavailable|bad gateway|gateway timeout)/i;
 
 const TIMEOUT_REASON_RE = /\b(?:timeout|timed out|etimedout|504)\b/i;
 
@@ -54,8 +55,23 @@ function stripModelErrorPrefix(rawError: string | null | undefined): {
   return { hasModelPrefix, body };
 }
 
-function classifyLivenessAbort(livenessReason: string): FailureClassification {
+const BUDGET_EXCEEDED_LIVENESS_RE = /^(?:llm_turn_budget_exceeded|tool_call_budget_exceeded)$/i;
+
+function classifyLivenessAbort(
+  livenessReason: string,
+  usedRetries: number,
+  maxRetries: number,
+): FailureClassification {
   const cleanLiveness = livenessReason.trim();
+  if (BUDGET_EXCEEDED_LIVENESS_RE.test(cleanLiveness)) {
+    return {
+      failReason: "model_output_truncated",
+      isRetryable: true,
+      retryBudget: usedRetries < maxRetries ? 1 : 0,
+      blocker: cleanLiveness,
+      shouldTriggerCompaction: false,
+    };
+  }
   const isInterrupt =
     INTERRUPTED_RE.test(cleanLiveness) && !/liveness_aborted/i.test(cleanLiveness);
   return {
@@ -75,57 +91,66 @@ function classifyExecutionFailure(
   maxRetries = 1,
 ): FailureClassification {
   if (livenessReason?.trim()) {
-    return classifyLivenessAbort(livenessReason);
+    return classifyLivenessAbort(livenessReason, usedRetries, maxRetries);
   }
 
   const { hasModelPrefix, body } = stripModelErrorPrefix(rawError);
 
-  if (CONTEXT_OVERFLOW_RE.test(body)) {
-    return {
+  const retrySlot = Number(usedRetries < maxRetries);
+  const rules: ReadonlyArray<{
+    readonly match: boolean;
+    readonly failReason: RunFailure;
+    readonly isRetryable: boolean;
+    readonly retryBudget: number;
+    readonly blocker: string;
+    readonly shouldTriggerCompaction: boolean;
+  }> = [
+    {
+      match: CONTEXT_OVERFLOW_RE.test(body),
       failReason: "context_overflow",
-      isRetryable: false,
-      retryBudget: 0,
+      isRetryable: true,
+      retryBudget: retrySlot,
       blocker: "context_overflow",
       shouldTriggerCompaction: true,
-    };
-  }
-  if (stopReason === "length" || MODEL_TRUNCATED_RE.test(body)) {
-    return {
+    },
+    {
+      match: stopReason === "length" || MODEL_TRUNCATED_RE.test(body),
       failReason: "model_output_truncated",
       isRetryable: false,
       retryBudget: 0,
       blocker: "model_output_truncated",
       shouldTriggerCompaction: false,
-    };
-  }
-  if (stopReason === "aborted" || INTERRUPTED_RE.test(body)) {
-    return {
+    },
+    {
+      match: stopReason === "aborted" || INTERRUPTED_RE.test(body),
       failReason: "interrupted",
       isRetryable: false,
       retryBudget: 0,
       blocker: "interrupted",
       shouldTriggerCompaction: false,
-    };
-  }
-  if (MODEL_CONFIG_RE.test(body)) {
-    return {
+    },
+    {
+      match: MODEL_CONFIG_RE.test(body),
       failReason: "model_config",
       isRetryable: false,
       retryBudget: 0,
       blocker: "model_config",
       shouldTriggerCompaction: false,
-    };
-  }
-  if (TRANSIENT_ERROR_RE.test(body)) {
-    return {
+    },
+    {
+      match: TRANSIENT_ERROR_RE.test(body),
       failReason: TIMEOUT_REASON_RE.test(body) ? "timeout" : "model_error",
       isRetryable: true,
-      retryBudget: usedRetries < maxRetries ? 1 : 0,
+      retryBudget: retrySlot,
       blocker: "TRANSIENT_UPSTREAM_TIMEOUT",
       shouldTriggerCompaction: false,
-    };
+    },
+  ];
+  const matched = rules.find((r) => r.match);
+  if (matched) {
+    const { match: _m, ...classification } = matched;
+    return classification;
   }
-
   return {
     failReason: hasModelPrefix || stopReason === "error" ? "model_error" : "internal_error",
     isRetryable: false,
@@ -135,8 +160,20 @@ function classifyExecutionFailure(
   };
 }
 
+function hasProgressForBudgetRetry(input: {
+  readonly changedFilesCount: number;
+  readonly okToolCount: number;
+  readonly anomalies?: readonly string[] | undefined;
+}): boolean {
+  if (input.changedFilesCount > 0) return true;
+  if (input.okToolCount <= 0) return false;
+  const anomalies = input.anomalies ?? [];
+  return !anomalies.includes("repeated_failure_streak") && !anomalies.includes("high_reread_churn");
+}
+
 export const FailurePolicy = Object.freeze({
   classify: classifyExecutionFailure,
+  hasProgressForBudgetRetry,
 });
 
 /* -------------------------------------------------------------------------- */
@@ -150,6 +187,7 @@ const DEFAULT_LIVENESS_TABLE = Object.freeze({
     idle_tool: 25_000,
   }),
   runTimeoutMs: RUN_TIMEOUT_MS,
+  maxRunTimeoutMs: RUN_MAX_TIMEOUT_MS,
   chainTimeoutMs: CHAIN_TIMEOUT_MS,
   stallThresholdMs: 120_000,
   roleBudgets: Object.freeze({
@@ -159,20 +197,21 @@ const DEFAULT_LIVENESS_TABLE = Object.freeze({
   }),
 });
 
-export interface LivenessLimits {
+interface LivenessLimits {
   readonly idleWindowMs: {
     readonly idle_model: number;
     readonly idle_text: number;
     readonly idle_tool: number;
   };
   readonly runTimeoutMs: number;
+  readonly maxRunTimeoutMs: number;
   readonly chainTimeoutMs: number;
   readonly stallThresholdMs: number;
   readonly maxLlmTurns?: number;
   readonly maxToolCalls?: number;
 }
 
-export interface LivenessState {
+interface LivenessState {
   readonly threadId: string;
   readonly sessionKind: SessionKind;
   readonly startedAtMs: number;
@@ -180,6 +219,12 @@ export interface LivenessState {
   readonly lastActivityAtMs: number;
   readonly idleCause: keyof LivenessLimits["idleWindowMs"];
   readonly idleDeadlineMs: number;
+  readonly runLeaseDeadlineMs: number;
+  readonly hardRunDeadlineMs: number;
+  readonly leaseRenewalCount: number;
+  readonly failureStreak: number;
+  readonly maxFailureStreak: number;
+  readonly recentTargets: readonly string[];
   readonly llmTurnCount: number;
   readonly toolCallCount: number;
   readonly warnedBudget: boolean;
@@ -188,12 +233,15 @@ export interface LivenessState {
 
 export interface LivenessEvent {
   type: SessionActivityKind | "tick";
-  cause?: "model" | "text" | "tool";
-  toolName?: string;
+  cause?: "model" | "text" | "tool" | undefined;
+  toolName?: string | undefined;
+  toolOk?: boolean | undefined;
+  targetKey?: string | undefined;
+  anomalyBlocked?: boolean | undefined;
   nowMs: number;
 }
 
-export type LivenessDecision =
+type LivenessDecision =
   | "continue"
   | { action: "warn"; reason: string }
   | { action: "abort"; reason: string };
@@ -203,6 +251,7 @@ function resolveLivenessLimits(
   overrides?: Partial<{
     idleWindowMs: Partial<Record<keyof LivenessLimits["idleWindowMs"], number>>;
     runTimeoutMs: number;
+    maxRunTimeoutMs: number;
     chainTimeoutMs: number;
     stallThresholdMs: number;
     maxLlmTurns: number;
@@ -210,12 +259,16 @@ function resolveLivenessLimits(
   }>,
 ): LivenessLimits {
   const roleDefaults = DEFAULT_LIVENESS_TABLE.roleBudgets[sessionKind];
+  const runTimeoutMs = overrides?.runTimeoutMs ?? DEFAULT_LIVENESS_TABLE.runTimeoutMs;
+  const maxRunTimeoutMs =
+    overrides?.maxRunTimeoutMs ?? Math.max(runTimeoutMs, DEFAULT_LIVENESS_TABLE.maxRunTimeoutMs);
   return {
     idleWindowMs: {
       ...DEFAULT_LIVENESS_TABLE.idleWindowMs,
       ...overrides?.idleWindowMs,
     },
-    runTimeoutMs: overrides?.runTimeoutMs ?? DEFAULT_LIVENESS_TABLE.runTimeoutMs,
+    runTimeoutMs,
+    maxRunTimeoutMs,
     chainTimeoutMs: overrides?.chainTimeoutMs ?? DEFAULT_LIVENESS_TABLE.chainTimeoutMs,
     stallThresholdMs: overrides?.stallThresholdMs ?? DEFAULT_LIVENESS_TABLE.stallThresholdMs,
     maxLlmTurns: overrides?.maxLlmTurns ?? roleDefaults.maxLlmTurns,
@@ -230,6 +283,7 @@ function createLivenessState(input: {
   limits?: Parameters<typeof resolveLivenessLimits>[1];
 }): LivenessState {
   const limits = resolveLivenessLimits(input.sessionKind, input.limits);
+  const initialLeaseMs = Math.min(limits.runTimeoutMs, limits.maxRunTimeoutMs);
   return {
     threadId: input.threadId,
     sessionKind: input.sessionKind,
@@ -238,10 +292,71 @@ function createLivenessState(input: {
     lastActivityAtMs: input.nowMs,
     idleCause: "idle_model",
     idleDeadlineMs: input.nowMs + limits.idleWindowMs.idle_model,
+    runLeaseDeadlineMs: input.nowMs + initialLeaseMs,
+    hardRunDeadlineMs: input.nowMs + limits.maxRunTimeoutMs,
+    leaseRenewalCount: 0,
+    failureStreak: 0,
+    maxFailureStreak: 0,
+    recentTargets: [],
     llmTurnCount: 0,
     toolCallCount: 0,
     warnedBudget: false,
     limits,
+  };
+}
+
+function hasSameTargetLoopInWindow(targets: readonly string[]): boolean {
+  const counts = new Map<string, number>();
+  for (const key of targets) {
+    const next = (counts.get(key) ?? 0) + 1;
+    if (next >= 4) return true;
+    counts.set(key, next);
+  }
+  return false;
+}
+
+function updateProgressLeaseOnToolEnd(
+  state: LivenessState,
+  event: LivenessEvent,
+): Pick<
+  LivenessState,
+  | "runLeaseDeadlineMs"
+  | "leaseRenewalCount"
+  | "failureStreak"
+  | "maxFailureStreak"
+  | "recentTargets"
+> {
+  if (event.type !== "tool_execution_end") {
+    return {
+      runLeaseDeadlineMs: state.runLeaseDeadlineMs,
+      leaseRenewalCount: state.leaseRenewalCount,
+      failureStreak: state.failureStreak,
+      maxFailureStreak: state.maxFailureStreak,
+      recentTargets: state.recentTargets,
+    };
+  }
+  const targetKey = event.targetKey ?? event.toolName ?? "tool";
+  const recentTargets = [...state.recentTargets.slice(-7), targetKey];
+  const toolOk = event.toolOk !== false;
+  const failureStreak = Number(!toolOk) * (state.failureStreak + 1);
+  const maxFailureStreak = Math.max(state.maxFailureStreak, failureStreak);
+  const canExtend =
+    toolOk &&
+    !event.anomalyBlocked &&
+    maxFailureStreak < 3 &&
+    !hasSameTargetLoopInWindow(recentTargets);
+  const extended = canExtend
+    ? Math.min(
+        state.hardRunDeadlineMs,
+        Math.max(state.runLeaseDeadlineMs, event.nowMs + state.limits.runTimeoutMs),
+      )
+    : state.runLeaseDeadlineMs;
+  return {
+    runLeaseDeadlineMs: extended,
+    leaseRenewalCount: state.leaseRenewalCount + Number(extended > state.runLeaseDeadlineMs),
+    failureStreak,
+    maxFailureStreak,
+    recentTargets,
   };
 }
 
@@ -266,10 +381,14 @@ function checkLivenessBudgetAbort(state: LivenessState): LivenessDecision | null
   return null;
 }
 
+const IDLE_CAUSE_BY_PROGRESS = Object.freeze({
+  text: "idle_text",
+  tool: "idle_tool",
+  model: "idle_model",
+} as const);
+
 function resolveIdleCause(cause?: "model" | "text" | "tool"): keyof LivenessLimits["idleWindowMs"] {
-  if (cause === "text") return "idle_text";
-  if (cause === "tool") return "idle_tool";
-  return "idle_model";
+  return IDLE_CAUSE_BY_PROGRESS[cause ?? "model"];
 }
 
 function reduceLiveness(
@@ -278,25 +397,36 @@ function reduceLiveness(
 ): { state: LivenessState; decision: LivenessDecision } {
   const { nowMs } = event;
   if (nowMs >= state.chainStartedAtMs + state.limits.chainTimeoutMs) {
-    return { state, decision: { action: "abort", reason: "watchdog_chain_hard" } };
+    return {
+      state,
+      decision: { action: "abort", reason: "watchdog_chain_hard" },
+    };
   }
-  if (nowMs >= state.startedAtMs + state.limits.runTimeoutMs) {
-    return { state, decision: { action: "abort", reason: "watchdog_run_hard" } };
+  if (nowMs >= Math.min(state.runLeaseDeadlineMs, state.hardRunDeadlineMs)) {
+    return {
+      state,
+      decision: { action: "abort", reason: "watchdog_run_hard" },
+    };
   }
   if (event.type === "tick") {
     return nowMs >= state.idleDeadlineMs
-      ? { state, decision: { action: "abort", reason: `watchdog_${state.idleCause}` } }
+      ? {
+          state,
+          decision: { action: "abort", reason: `watchdog_${state.idleCause}` },
+        }
       : { state, decision: "continue" };
   }
 
   const nextIdleCause = resolveIdleCause(event.cause);
+  const leasePatch = updateProgressLeaseOnToolEnd(state, event);
   const nextState: LivenessState = {
     ...state,
+    ...leasePatch,
     lastActivityAtMs: nowMs,
     idleCause: nextIdleCause,
     idleDeadlineMs: nowMs + state.limits.idleWindowMs[nextIdleCause],
-    llmTurnCount: state.llmTurnCount + (event.type === "turn_start" ? 1 : 0),
-    toolCallCount: state.toolCallCount + (event.type === "tool_execution_start" ? 1 : 0),
+    llmTurnCount: state.llmTurnCount + Number(event.type === "turn_start"),
+    toolCallCount: state.toolCallCount + Number(event.type === "tool_execution_start"),
   };
 
   const budgetAbort = checkLivenessBudgetAbort(nextState);
@@ -380,36 +510,32 @@ export interface AttentionMutationPlan {
   readonly create: AttentionPlanCreate | null;
 }
 
+const RECEIPT_ATTENTION_TYPE_BY_STATUS = Object.freeze({
+  done: "READY_FOR_REVIEW",
+  waiting_user: "NEED_DECISION",
+  stalled: "STALLED_OR_ERROR",
+  error: "STALLED_OR_ERROR",
+  interrupted: "STALLED_OR_ERROR",
+} as const);
+
 function decideWorkerReceiptAttention(
   event: Extract<AttentionMutationEvent, { kind: "worker_receipt" }>,
 ): AttentionMutationPlan {
-  if (event.emitAttention === false) {
-    return { dismissTypes: [], create: null };
-  }
-  if (event.escalated) {
+  if (event.emitAttention === false || event.escalated) {
     return { dismissTypes: [], create: null };
   }
   const shouldEmit =
-    event.emitAttention ?? (event.isHumanTurn ? event.receiptStatus === "waiting_user" : true);
-
-  if (event.receiptStatus === "done") {
-    return {
-      dismissTypes: ["READY_FOR_REVIEW", "STALLED_OR_ERROR", "NEED_DECISION"],
-      create: shouldEmit ? { type: "READY_FOR_REVIEW", payload: event.payload } : null,
-    };
-  }
-  if (!shouldEmit) {
+    event.emitAttention ?? (!event.isHumanTurn || event.receiptStatus === "waiting_user");
+  const isDone = event.receiptStatus === "done";
+  if (!isDone && !shouldEmit) {
     return { dismissTypes: [], create: null };
   }
-  if (event.receiptStatus === "waiting_user") {
-    return {
-      dismissTypes: ["READY_FOR_REVIEW"],
-      create: { type: "NEED_DECISION", payload: event.payload },
-    };
-  }
+  const targetType = RECEIPT_ATTENTION_TYPE_BY_STATUS[event.receiptStatus];
   return {
-    dismissTypes: ["READY_FOR_REVIEW"],
-    create: { type: "STALLED_OR_ERROR", payload: event.payload },
+    dismissTypes: isDone
+      ? ["READY_FOR_REVIEW", "STALLED_OR_ERROR", "NEED_DECISION"]
+      : ["READY_FOR_REVIEW"],
+    create: shouldEmit ? { type: targetType, payload: event.payload } : null,
   };
 }
 
@@ -418,24 +544,24 @@ function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutat
     case "worker_receipt":
       return decideWorkerReceiptAttention(event);
     case "schedule_digest_changed": {
-      if (event.wakeupType === "NEED_DECISION") {
-        return { dismissTypes: [], create: { type: "NEED_DECISION", payload: event.payload } };
-      }
-      if (event.wakeupType === "STALLED_OR_ERROR") {
-        return { dismissTypes: [], create: { type: "STALLED_OR_ERROR", payload: event.payload } };
-      }
-      if (event.wakeupType === "APPROVAL_DISPATCH") {
-        return { dismissTypes: [], create: { type: "APPROVAL_DISPATCH", payload: event.payload } };
-      }
-      if (event.autoDispatch) {
-        return { dismissTypes: [], create: null };
-      }
-      return { dismissTypes: [], create: { type: "APPROVAL_DISPATCH", payload: event.payload } };
+      const explicitType =
+        event.wakeupType && event.wakeupType !== "READY_FOR_REVIEW" ? event.wakeupType : null;
+      const targetType = explicitType ?? (event.autoDispatch ? null : "APPROVAL_DISPATCH");
+      return {
+        dismissTypes: [],
+        create: targetType ? { type: targetType, payload: event.payload } : null,
+      };
     }
     case "dispatch_requires_approval":
-      return { dismissTypes: [], create: { type: "APPROVAL_DISPATCH", payload: event.payload } };
+      return {
+        dismissTypes: [],
+        create: { type: "APPROVAL_DISPATCH", payload: event.payload },
+      };
     case "worker_escalation":
-      return { dismissTypes: [], create: { type: "NEED_DECISION", payload: event.payload } };
+      return {
+        dismissTypes: [],
+        create: { type: "NEED_DECISION", payload: event.payload },
+      };
     case "rewind":
       return {
         dismissTypes: event.dismissReview ? ["READY_FOR_REVIEW"] : [],
@@ -444,8 +570,25 @@ function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutat
   }
 }
 
+function hasWorkflowRunPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const wfId = (payload as { workflowRunId?: unknown }).workflowRunId;
+  return typeof wfId === "string" && wfId.trim().length > 0;
+}
+
+function isBlockingAttentionItem(item: {
+  readonly status: string;
+  readonly type: AttentionItemType;
+  readonly payload: unknown;
+}): boolean {
+  if (item.status !== "open") return false;
+  if (item.type !== "READY_FOR_REVIEW") return true;
+  return hasWorkflowRunPayload(item.payload);
+}
+
 export const AttentionPolicy = Object.freeze({
   decideMutations: decideAttentionMutations,
+  isBlocking: isBlockingAttentionItem,
 });
 
 /* -------------------------------------------------------------------------- */
@@ -538,7 +681,12 @@ function isFocusLeaseActive(
 type ScheduleDecision =
   | { action: "skip"; reason: "schedule_not_active" | "worker_human_busy" }
   | { action: "backoff"; reason: "focus_lease_active"; nextRunAt: string }
-  | { action: "noop"; digestHash: string; markCompleted: boolean; nextRunAt: string | null }
+  | {
+      action: "noop";
+      digestHash: string;
+      markCompleted: boolean;
+      nextRunAt: string | null;
+    }
   | {
       action: "fire";
       digestHash: string;
@@ -569,7 +717,10 @@ function resolveScheduleDispatchMode(
   if (autoDispatch) {
     return { dispatchMode: "auto_dispatch", attentionType: null };
   }
-  return { dispatchMode: "require_approval", attentionType: "APPROVAL_DISPATCH" };
+  return {
+    dispatchMode: "require_approval",
+    attentionType: "APPROVAL_DISPATCH",
+  };
 }
 
 function evaluateScheduleTick(input: {
@@ -620,7 +771,12 @@ function evaluateScheduleTick(input: {
   const nextRunAt = computeNextRunAt(schedule, nowMs);
   const markCompleted = schedule.kind === "once";
   if (schedule.lastDigestHash === input.digestHash) {
-    return { action: "noop", digestHash: input.digestHash, markCompleted, nextRunAt };
+    return {
+      action: "noop",
+      digestHash: input.digestHash,
+      markCompleted,
+      nextRunAt,
+    };
   }
 
   const { dispatchMode, attentionType } = resolveScheduleDispatchMode(
@@ -690,6 +846,8 @@ export interface RoleCapabilities {
   readonly supportsAskRelay: boolean;
   readonly captureWorkspaceCheckpoint: boolean;
   readonly recordStructuredReceipt: boolean;
+  readonly enforceEmpiricalVerification: boolean;
+  readonly emitDirectAttention: boolean;
   readonly emitParentNoticeOnDelegatedEnd: boolean;
   readonly drainOwnMailboxAfterTurn: boolean;
   readonly maxMemoryUpsertsPerTurn: number;
@@ -701,25 +859,47 @@ const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
   supportsAskRelay: false,
   captureWorkspaceCheckpoint: false,
   recordStructuredReceipt: false,
+  enforceEmpiricalVerification: false,
+  emitDirectAttention: false,
   emitParentNoticeOnDelegatedEnd: false,
   drainOwnMailboxAfterTurn: true,
   maxMemoryUpsertsPerTurn: 4,
 });
 
-const DATA_PLANE_CAPABILITIES: RoleCapabilities = Object.freeze({
+const COWORKER_CAPABILITIES: RoleCapabilities = Object.freeze({
   livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
   compactionStrategy: "in_place",
   supportsAskRelay: true,
   captureWorkspaceCheckpoint: true,
   recordStructuredReceipt: true,
+  enforceEmpiricalVerification: true,
+  emitDirectAttention: true,
   emitParentNoticeOnDelegatedEnd: true,
   drainOwnMailboxAfterTurn: true,
   maxMemoryUpsertsPerTurn: 2,
 });
 
+const SUBAGENT_CAPABILITIES: RoleCapabilities = Object.freeze({
+  livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
+  compactionStrategy: "in_place",
+  supportsAskRelay: false,
+  captureWorkspaceCheckpoint: false,
+  recordStructuredReceipt: true,
+  enforceEmpiricalVerification: false,
+  emitDirectAttention: false,
+  emitParentNoticeOnDelegatedEnd: false,
+  drainOwnMailboxAfterTurn: true,
+  maxMemoryUpsertsPerTurn: 2,
+});
+
+const ROLE_CAPABILITIES_BY_KIND: Readonly<Record<SessionKind, RoleCapabilities>> = Object.freeze({
+  secretary: SECRETARY_CAPABILITIES,
+  coworker: COWORKER_CAPABILITIES,
+  subagent: SUBAGENT_CAPABILITIES,
+});
+
 function resolveRoleCapabilities(kind: SessionKind): RoleCapabilities {
-  if (kind === "coworker" || kind === "subagent") return DATA_PLANE_CAPABILITIES;
-  return SECRETARY_CAPABILITIES;
+  return ROLE_CAPABILITIES_BY_KIND[kind];
 }
 
 export const DispatchPolicy = Object.freeze({
