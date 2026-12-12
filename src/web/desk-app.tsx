@@ -1,801 +1,388 @@
-import {
-  ArrowLeft,
-  BookMarked,
-  FolderOpen,
-  LayoutGrid,
-  MessageSquare,
-  RefreshCw,
-  RotateCcw,
-} from "lucide-react";
-import { MotionConfig } from "motion/react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { DeskSnapshotFileDiffResponse } from "../contracts/index.js";
-import { AttentionRail } from "./desk/AttentionRail.js";
-import type { BranchDiffPreviewState } from "./desk/BranchDiffView.js";
-import { CommandPalette } from "./desk/CommandPalette.js";
-import { ComposerBar } from "./desk/ComposerBar.js";
-import { CreateTopicDialog } from "./desk/CreateTopicDialog.js";
-import { MemoryDrawer } from "./desk/MemoryDrawer.js";
-import { getWorkerStateDisplay } from "./desk/meta.js";
-import { patchStoredDeskNavState, readStoredDeskNavState } from "./desk/parsers.js";
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AttentionItem } from "../contracts/index.js";
+import { CommandPaletteDialog } from "./desk/CommandPaletteDialog.js";
+import { ContextInspector } from "./desk/ContextInspector.js";
+import { DeskComposer } from "./desk/DeskComposer.js";
+import { DeskTopbar } from "./desk/DeskTopbar.js";
+import { CreateTopicDialog, TopicSettingsDialog } from "./desk/ProjectDialogs.js";
 import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
-import { type BranchFileDiffSelection, StageLoopView } from "./desk/StageLoopView.js";
-import { TimelineView } from "./desk/TimelineView.js";
-import { TopicSettingsDialog } from "./desk/TopicSettingsDialog.js";
-import { applyThemeMode, readStoredThemeMode, type ThemeMode } from "./desk/theme.js";
-import { WorkspaceSidebar } from "./desk/WorkspaceSidebar.js";
-import { useDeskStore } from "./hooks/useDeskStore.js";
+import { StreamTimeline } from "./desk/StreamTimeline.js";
+import { deskStorage, type ThemeMode } from "./state/parsers.js";
+import { useDeskStore } from "./state/use-desk-store.js";
+import { useDraftBuffer } from "./state/use-draft-buffer.js";
+import { ResizableThreeColumnShell } from "./ui/resizable.js";
 
-function useDraftBuffer(activeThreadId: string) {
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const draft = drafts[activeThreadId] ?? "";
-  const setDraft = useCallback(
-    (value: string) => {
-      setDrafts((prev) => ({ ...prev, [activeThreadId]: value }));
-    },
-    [activeThreadId],
-  );
-  const clearDraft = useCallback((threadId: string) => {
-    setDrafts((prev) => {
-      if (!(threadId in prev)) return prev;
-      const next = { ...prev };
-      delete next[threadId];
-      return next;
-    });
-  }, []);
-  return { draft, setDraft, clearDraft };
-}
-
-interface WorkflowFocusState {
-  runId: string;
-  nodeId: string | null;
-}
-
-interface BranchDiffDataState {
-  branchLabel: string;
-  loading: boolean;
-  error: string | null;
-  data: DeskSnapshotFileDiffResponse | null;
-}
-
-function useWorkflowUiState(params: {
-  currentProjectId: string;
-  getSnapshotFileDiff: (
-    topicId: string,
-    snapshotId: string,
-    path: string,
-  ) => Promise<DeskSnapshotFileDiffResponse>;
-  promoteWorkflowBranch: (
-    workflowRunId: string,
-    branchKey: string,
-  ) => Promise<{ ok: boolean; error?: string }>;
-  onSelectTopic: (topicId: string) => void;
-  onEnterStageLoop: () => void;
-  onOpenWorkspaceForDiff: () => void;
-}) {
-  const {
-    currentProjectId,
-    getSnapshotFileDiff,
-    promoteWorkflowBranch,
-    onSelectTopic,
-    onEnterStageLoop,
-    onOpenWorkspaceForDiff,
-  } = params;
-  const [workflowFocus, setWorkflowFocus] = useState<WorkflowFocusState | null>(null);
-  const [diffState, setDiffState] = useState<BranchDiffDataState | null>(null);
-  const diffSeqRef = useRef(0);
-
-  const clearBranchDiff = useCallback(() => {
-    diffSeqRef.current += 1;
-    setDiffState(null);
-  }, []);
-
-  useEffect(() => {
-    void currentProjectId;
-    clearBranchDiff();
-  }, [clearBranchDiff, currentProjectId]);
-
-  const handleInspectWorkflow = useCallback(
-    (topicId: string, workflowRunId: string, joinNodeId: string | null) => {
-      onSelectTopic(topicId);
-      setWorkflowFocus({ runId: workflowRunId, nodeId: joinNodeId });
-      onEnterStageLoop();
-    },
-    [onEnterStageLoop, onSelectTopic],
-  );
-
-  const handleClearWorkflowFocus = useCallback(() => {
-    setWorkflowFocus(null);
-  }, []);
-
-  const handleSelectBranchFileDiff = useCallback(
-    (req: BranchFileDiffSelection) => {
-      const seq = ++diffSeqRef.current;
-      onOpenWorkspaceForDiff();
-      setDiffState({ branchLabel: req.branchLabel, loading: true, error: null, data: null });
-      void getSnapshotFileDiff(req.topicId, req.snapshotId, req.path)
-        .then((data) => {
-          if (diffSeqRef.current !== seq) return;
-          setDiffState({ branchLabel: req.branchLabel, loading: false, error: null, data });
-        })
-        .catch((err: unknown) => {
-          if (diffSeqRef.current !== seq) return;
-          setDiffState({
-            branchLabel: req.branchLabel,
-            loading: false,
-            error: err instanceof Error ? err.message : "无法读取分支文件差异",
-            data: null,
-          });
-        });
-    },
-    [getSnapshotFileDiff, onOpenWorkspaceForDiff],
-  );
-
-  const handlePromoteWorkflowBranch = useCallback(
-    async (workflowRunId: string, branchKey: string) => {
-      const res = await promoteWorkflowBranch(workflowRunId, branchKey);
-      if (res.ok) clearBranchDiff();
-      return res;
-    },
-    [clearBranchDiff, promoteWorkflowBranch],
-  );
-
-  const branchDiff: BranchDiffPreviewState | null = diffState
-    ? { ...diffState, onClose: clearBranchDiff }
-    : null;
-
-  return {
-    workflowFocus,
-    branchDiff,
-    clearBranchDiff,
-    handleInspectWorkflow,
-    handleClearWorkflowFocus,
-    handleSelectBranchFileDiff,
-    handlePromoteWorkflowBranch,
-  };
-}
+const NEXT_THEME: Readonly<Record<ThemeMode, ThemeMode>> = {
+  light: "dark",
+  dark: "system",
+  system: "light",
+};
 
 export function CommandDeskApp({
   request,
   credential,
 }: {
-  request: typeof fetch;
-  credential?: string;
+  readonly request: typeof fetch;
+  readonly credential: string;
 }) {
   const store = useDeskStore(request, credential);
-  const { draft, setDraft, clearDraft } = useDraftBuffer(store.activeThreadId);
+  const draftCtl = useDraftBuffer(store.activeThreadId);
 
-  const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => deskStorage.readThemeMode());
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
-  const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [sidebarCompact, setSidebarCompact] = useState(false);
-  const [viewMode, setViewMode] = useState<"chat" | "stage-loop">(
-    () => readStoredDeskNavState().viewMode ?? "chat",
-  );
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState(false);
-  const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
-  const [focusedCheckpointTaskId, setFocusedCheckpointTaskId] = useState<string | null>(null);
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
+  const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const otherDialogOpen = createTopicOpen || editingTopicId !== null || schedulesOpen;
 
-  const handleChangeThemeMode = useCallback((mode: ThemeMode) => {
-    setThemeMode(mode);
-    applyThemeMode(mode);
+  const toggleSidebar = useCallback(() => {
+    setSidebarOpen((open) => !open);
   }, []);
 
   useEffect(() => {
-    patchStoredDeskNavState({ viewMode });
-  }, [viewMode]);
+    deskStorage.applyThemeMode(themeMode);
+  }, [themeMode]);
 
   useEffect(() => {
-    const onGlobalKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        const hasOtherDialog =
-          createTopicOpen ||
-          schedulesOpen ||
-          Boolean(editingTopicId) ||
-          Boolean(document.querySelector('[role="dialog"]:not([data-testid="command-palette"])'));
-        if (hasOtherDialog) return;
-        event.preventDefault();
-        setCommandPaletteOpen((prev) => !prev);
-      } else if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
-        event.preventDefault();
-        setSidebarCompact((prev) => !prev);
+    if (otherDialogOpen) setCmdOpen(false);
+  }, [otherDialogOpen]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      if (!e.shiftKey && (e.key === "\\" || e.code === "Backslash")) {
+        e.preventDefault();
+        setSidebarOpen((open) => !open);
+        return;
+      }
+      if (e.key.toLowerCase() === "k") {
+        if (
+          otherDialogOpen ||
+          document.querySelector('[role="dialog"]:not([data-testid="command-palette-dialog"])')
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setCmdOpen((open) => !open);
       }
     };
-    window.addEventListener("keydown", onGlobalKeyDown);
-    return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [createTopicOpen, schedulesOpen, editingTopicId]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [otherDialogOpen]);
 
-  const {
-    topics,
-    activeTopics,
-    editingTopic,
-    openAttentionItems,
-    isSecretaryView,
-    isDispatcherView,
-    activeWorker,
-    currentProjectId,
-    currentProject,
-    activeHandoffSummary,
-    headerTitle,
-    activeSessionLabel,
-    workerRunning,
-    activeRuleCount,
-  } = deriveDeskViewState(store, editingTopicId, viewMode);
+  const cycleTheme = useCallback(() => {
+    setThemeMode((cur) => NEXT_THEME[cur]);
+  }, []);
 
-  const handleSend = async () => {
-    const threadId = store.activeThreadId;
-    const ok = await store.sendMessage(draft);
-    if (ok) clearDraft(threadId);
-  };
+  const editingTopic = useMemo(
+    () => store.desk?.topics.find((t) => t.id === editingTopicId) ?? null,
+    [store.desk?.topics, editingTopicId],
+  );
 
-  const handleJumpToOrigin = useCallback(
-    (sessionId: string, messageId: string | null) => {
-      setViewMode("chat");
-      void store.jumpToMessage(sessionId, messageId);
+  const activeScheduleCount = useMemo(
+    () => (store.desk?.schedules ?? []).filter((s) => s.status === "active").length,
+    [store.desk?.schedules],
+  );
+
+  const jumpToAttentionContext = useCallback(
+    (item: AttentionItem) => {
+      const wfId = (item.payload as { workflowRunId?: string }).workflowRunId;
+      if (wfId) {
+        store.selectTopic(item.topicId);
+        document.getElementById(`workflow-${wfId}`)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+        return;
+      }
+      if (item.workerSessionId) store.selectThread(item.workerSessionId, item.topicId);
+      else store.selectThread("secretary", item.topicId);
     },
     [store],
   );
 
-  const handleEnterStageLoop = useCallback(() => {
-    setRequestedFilePath(null);
-    setViewMode("stage-loop");
-  }, []);
+  const handleTodoStepClick = useCallback(
+    (stepId: string) => {
+      const step = store.todoProjection.steps.find((s) => s.id === stepId);
+      if (step?.targetBlockKey) {
+        document.getElementById(step.targetBlockKey)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+      }
+    },
+    [store.todoProjection.steps],
+  );
 
-  const handleOpenWorkspaceForDiff = useCallback(() => {
-    setMemoryDrawerOpen(false);
-    setWorkspaceOpen(true);
-  }, []);
+  const messageCallbacks = useMemo(
+    () => ({
+      busyActionId: store.busyActionId,
+      onStopWorker: (workerId: string) => {
+        void store.api
+          .stopWorker(workerId)
+          .then(() => store.refreshDeskAndSession(store.activeThreadId));
+      },
+      onUpdateMemory: async (memoryId: string, summary: string) => {
+        await store.api.updateMemory(memoryId, { summary });
+        await store.refreshMemory();
+      },
+      onPinMemory: async (memoryId: string) => {
+        await store.api.updateMemory(memoryId, { pinAsRule: true });
+        await store.refreshMemory();
+      },
+      onDeleteMemory: async (memoryId: string) => {
+        await store.api.deleteMemory(memoryId);
+        await store.refreshMemory();
+      },
+      onInspectFile: store.openInspectorFile,
+      onPreviewRewind: (
+        checkpointId: string,
+        opts?: { mode?: "files_only" | "files_and_context" | "full" },
+      ) => store.api.previewRewindCheckpoint(checkpointId, opts),
+      onConfirmRewind: store.rewindToCheckpoint,
+      onForkCheckpoint: store.forkFromCheckpoint,
+    }),
+    [store],
+  );
 
-  const workflowUi = useWorkflowUiState({
-    currentProjectId,
-    getSnapshotFileDiff: store.api.getSnapshotFileDiff,
-    promoteWorkflowBranch: store.promoteWorkflowBranch,
-    onSelectTopic: store.setSelectedTopicId,
-    onEnterStageLoop: handleEnterStageLoop,
-    onOpenWorkspaceForDiff: handleOpenWorkspaceForDiff,
-  });
+  const workflowCallbacks = useMemo(
+    () => ({
+      busyActionId: store.busyActionId,
+      onPromoteBranch: (wfId: string, branchKey: string) => {
+        void store.promoteWorkflowBranchAction(wfId, branchKey);
+      },
+      onCancelWorkflow: (wfId: string) => {
+        void store.api.cancelWorkflow(wfId).then(async () => {
+          if (store.effectiveTopicId) await store.loadTopicAuxData(store.effectiveTopicId);
+          await store.refreshDeskAndSession(store.activeThreadId);
+        });
+      },
+      onResumeWorkflow: (wfId: string) => {
+        void store.api.resumeWorkflow(wfId).then(async () => {
+          if (store.effectiveTopicId) await store.loadTopicAuxData(store.effectiveTopicId);
+          await store.refreshDeskAndSession(store.activeThreadId);
+        });
+      },
+      onInspectSnapshotDiff: (params: {
+        topicId: string;
+        snapshotId: string;
+        path: string;
+        branchLabel: string;
+      }) => {
+        void store.inspectSnapshotDiff(params);
+      },
+      onInspectFile: store.openInspectorFile,
+      onPreviewRewind: messageCallbacks.onPreviewRewind,
+      onConfirmRewind: store.rewindToCheckpoint,
+      onForkCheckpoint: store.forkFromCheckpoint,
+    }),
+    [store, messageCallbacks.onPreviewRewind],
+  );
+
+  const liveStream = store.liveStreams[store.activeThreadId];
+  const isThreadRunning = Boolean(liveStream || store.session?.latestRun?.status === "running");
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="surface-shell flex h-full w-full overflow-hidden text-foreground">
-        <SidebarNav
-          topics={topics}
-          runtime={store.desk?.runtime ?? null}
-          activeThreadId={store.activeThreadId}
-          isSecretaryView={isSecretaryView}
-          compact={sidebarCompact}
-          themeMode={themeMode}
-          openAttentionCount={openAttentionItems.length}
-          activeScheduleCount={
-            (store.desk?.schedules ?? []).filter((s) => s.status === "active").length
-          }
-          collapsedTopics={collapsedTopics}
-          busyActionId={store.busyActionId}
-          onSelectThread={(threadId) => {
-            setViewMode("chat");
-            void store.selectThread(threadId);
-          }}
-          onSelectTopic={(topicId) => {
-            store.setSelectedTopicId(topicId);
-            setRequestedFilePath(null);
-          }}
-          onToggleTopicCollapse={(topicId) =>
-            setCollapsedTopics((prev) => ({ ...prev, [topicId]: !prev[topicId] }))
-          }
-          onOpenCreateTopic={() => setCreateTopicOpen(true)}
-          onOpenStageLoop={(topicId) => {
-            store.setSelectedTopicId(topicId);
-            setFocusedCheckpointTaskId(null);
-            setViewMode("stage-loop");
-          }}
-          onInspectWorkflow={(topicId, runId) =>
-            workflowUi.handleInspectWorkflow(topicId, runId, null)
-          }
-          onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
-          onUnarchiveTopic={(topicId) => void store.updateTopic(topicId, { archived: false })}
-          onCreateCoworker={(topicId) => {
-            setViewMode("chat");
-            void store.createCoworkerSession({ topicId });
-          }}
-          onStopWorker={(workerId) => void store.stopWorker(workerId)}
-          onDismissCoworker={(workerId) => void store.dismissCoworker(workerId)}
-          onCancelWorkflow={(runId) => void store.cancelWorkflow(runId)}
-          onOpenSchedules={() => setSchedulesOpen(true)}
-          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-          onToggleCompact={() => setSidebarCompact((prev) => !prev)}
-          onChangeThemeMode={handleChangeThemeMode}
-        />
-
-        <div className="flex min-w-0 flex-1 overflow-hidden py-2 pr-2 pl-0.5">
-          <main
-            data-testid="desk-center"
-            className="surface-pane flex min-w-[20rem] flex-1 flex-col overflow-hidden rounded-2xl"
-          >
-            <DeskHeader
-              isSecretaryView={isSecretaryView}
-              isDispatcherView={isDispatcherView}
-              viewMode={viewMode}
-              headerTitle={headerTitle}
-              memoryDrawerOpen={memoryDrawerOpen}
-              workspaceOpen={workspaceOpen}
-              activeRuleCount={activeRuleCount}
-              onBackToSecretary={() => {
-                setViewMode("chat");
-                void store.selectThread("secretary");
-              }}
-              onHandoff={() => void store.handoffSession(store.activeThreadId, "手动滚动交接")}
-              onChangeViewMode={(mode) => {
-                if (mode === "stage-loop" && currentProjectId) {
-                  store.setSelectedTopicId(currentProjectId);
+    <>
+      <ResizableThreeColumnShell
+        data-testid="command-desk-shell"
+        leftOpen={sidebarOpen}
+        leftWidthPx={236}
+        centerTestId="desk-center"
+        rightOpen={store.inspectorOpen}
+        rightTestId="desk-right-inspector-pane"
+        defaultRightWidthPx={364}
+        minRightWidthPx={290}
+        maxRightWidthPx={580}
+        left={
+          <SidebarNav
+            activeThreadId={store.activeThreadId}
+            selectedTopicId={store.effectiveTopicId}
+            triageCount={store.attention.triageInboxItems.length}
+            activeScheduleCount={activeScheduleCount}
+            activeTopics={store.sidebar.activeTopics}
+            archivedTopics={store.sidebar.archivedTopics}
+            unreadByWorkerId={store.attention.unreadByWorkerId}
+            runtime={store.desk?.runtime ?? null}
+            themeMode={themeMode}
+            onSelectSecretary={() => store.selectThread("secretary")}
+            onOpenSchedules={() => setSchedulesOpen(true)}
+            onSelectTopic={(topicId) => store.selectThread("secretary", topicId)}
+            onSelectCoworker={(workerId, topicId) => store.selectThread(workerId, topicId)}
+            onDismissCoworker={(workerId) => {
+              void store.api.dismissCoworker(workerId).then(() => store.refreshDeskAndSession());
+            }}
+            onOpenCreateTopic={() => setCreateTopicOpen(true)}
+            onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
+            onOpenCommandPalette={() => setCmdOpen(true)}
+            onCycleTheme={cycleTheme}
+            onToggleSidebar={toggleSidebar}
+          />
+        }
+        center={
+          <>
+            <DeskTopbar
+              activeThreadId={store.activeThreadId}
+              effectiveTopic={store.effectiveTopic}
+              activeWorker={store.activeWorkerSummary}
+              sidebarOpen={sidebarOpen}
+              inspectorOpen={store.inspectorOpen}
+              inspectorTab={store.inspectorTab}
+              busyActionId={store.busyActionId}
+              onToggleSidebar={toggleSidebar}
+              onToggleFilesInspector={() => {
+                if (store.inspectorOpen && store.inspectorTab === "files") {
+                  store.setInspectorOpen(false);
+                } else {
+                  store.openInspectorFile();
                 }
-                setViewMode(mode);
               }}
-              onToggleMemoryDrawer={() => {
-                setMemoryDrawerOpen((prev) => {
-                  const next = !prev;
-                  if (next) setWorkspaceOpen(false);
-                  return next;
-                });
+              onToggleMemoryInspector={() => {
+                if (store.inspectorOpen && store.inspectorTab === "memory") {
+                  store.setInspectorOpen(false);
+                } else {
+                  store.openInspectorMemory();
+                }
               }}
-              onToggleWorkspace={() => {
-                setWorkspaceOpen((prev) => {
-                  const next = !prev;
-                  if (next) setMemoryDrawerOpen(false);
-                  return next;
-                });
-              }}
+              onStopWorker={messageCallbacks.onStopWorker}
+              onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
             />
 
-            {viewMode === "stage-loop" ? (
-              <StageLoopView
-                topicId={currentProjectId}
-                v2RefreshTick={store.v2RefreshTick}
-                getStageLoopView={store.api.getStageLoopView}
-                getSessionSnapshot={(tid) => store.api.getSessionSnapshot(tid)}
-                focusedTaskId={focusedCheckpointTaskId}
-                focusedWorkflowRunId={workflowUi.workflowFocus?.runId ?? null}
-                focusedWorkflowNodeId={workflowUi.workflowFocus?.nodeId ?? null}
-                onSelectBranchFileDiff={workflowUi.handleSelectBranchFileDiff}
-                onPromoteWorkflowBranch={workflowUi.handlePromoteWorkflowBranch}
-                onCancelWorkflow={store.cancelWorkflow}
-                onResumeWorkflow={store.resumeWorkflow}
-                onClearWorkflowFocus={workflowUi.handleClearWorkflowFocus}
-                onJumpToOrigin={handleJumpToOrigin}
-                onOpenFile={(relPath) => {
-                  workflowUi.clearBranchDiff();
-                  setMemoryDrawerOpen(false);
-                  setRequestedFilePath(relPath);
-                  setWorkspaceOpen(true);
-                }}
-                onOpenTaskThread={(taskId) => {
-                  setViewMode("chat");
-                  void store.selectThread(taskId);
-                }}
-                onPreviewRewindCheckpoint={(cpId) => store.api.previewRewindCheckpoint(cpId)}
-                onRewindCheckpoint={(cpId, opts) => store.rewindCheckpoint(cpId, opts)}
-                onResolveReview={async (attentionId, decision, note) => {
-                  await store.api.resolveAttention(attentionId, decision, note);
-                }}
-              />
-            ) : (
-              <>
-                {activeHandoffSummary ? (
-                  <div
-                    data-testid="session-handoff-banner"
-                    className="shrink-0 border-b border-border bg-secondary/45 px-4 py-2 text-[11px] text-muted-foreground sm:px-6"
-                  >
-                    <span className="font-semibold text-foreground">前序交接摘要：</span>
-                    <span className="whitespace-pre-wrap">{activeHandoffSummary}</span>
-                  </div>
-                ) : null}
+            <StreamTimeline
+              activeThreadId={store.activeThreadId}
+              loadedSessionId={store.session?.session.id ?? ""}
+              topics={store.desk?.topics ?? []}
+              activeWorker={store.activeWorkerSummary}
+              streamBlocks={store.streamBlocks}
+              liveStream={liveStream}
+              triageInboxItems={store.attention.triageInboxItems}
+              inlineChoiceItems={store.attention.inlineChoiceItems}
+              bannerError={store.bannerError}
+              blockedHint={store.blockedHint}
+              busyActionId={store.busyActionId}
+              provenanceHighlight={store.provenanceHighlight}
+              messageCallbacks={messageCallbacks}
+              workflowCallbacks={workflowCallbacks}
+              onResolveAttention={(item, decision, note) => {
+                void store.resolveAttentionAction(item, decision, note);
+              }}
+              onJumpToAttentionContext={jumpToAttentionContext}
+              onPromoteFork={(workerId) => void store.promoteActiveFork(workerId)}
+              onDiscardFork={(workerId) => void store.discardActiveFork(workerId)}
+            />
 
-                {activeWorker ? (
-                  <div
-                    data-testid="worker-control-bar"
-                    data-worker-state={activeWorker.workerState}
-                    className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/45 px-4 py-2 text-caption sm:px-6"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`size-2 rounded-full ${getWorkerStateDisplay(activeWorker).dotClass}`}
-                      />
-                      <span className="font-medium text-foreground">
-                        {getWorkerStateDisplay(activeWorker).label}
-                      </span>
-                      {activeWorker.taskMeta?.stage ? (
-                        <span className="rounded bg-background px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                          阶段：{activeWorker.taskMeta.stage}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        data-testid="worker-open-stage-loop-btn"
-                        onClick={() => {
-                          store.setSelectedTopicId(activeWorker.topicId);
-                          setFocusedCheckpointTaskId(activeWorker.id);
-                          setViewMode("stage-loop");
-                        }}
-                        className="apple-press inline-flex items-center gap-1 rounded-full bg-background/85 px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-background hover:text-foreground"
-                      >
-                        <RotateCcw size={11} />
-                        <span>查看检查点 / 回退</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
-
-                <TimelineView
-                  isSecretaryView={isSecretaryView}
-                  isDispatcherView={isDispatcherView}
-                  highlightedMessageId={store.highlightedMessageId}
-                  session={store.session}
-                  topics={topics}
-                  topicMap={store.topicMap}
-                  openAttentionItems={openAttentionItems}
-                  liveStreams={store.liveStreams}
-                  memoryItems={store.memoryItems}
-                  busyActionId={store.busyActionId}
-                  bannerError={store.bannerError}
-                  blockedHint={store.blockedHint}
-                  onResolveAttention={(item, decision) =>
-                    void store.resolveAttention(item, decision)
-                  }
-                  onSelectThread={(threadId) => void store.selectThread(threadId)}
-                  onInspectWorkflow={(topicId, runId) =>
-                    workflowUi.handleInspectWorkflow(topicId, runId, null)
-                  }
-                  onStopWorker={(workerId) => void store.stopWorker(workerId)}
-                  onPinMemory={(memoryId) => store.pinMemoryAsRule(memoryId)}
-                  onUpdateMemory={(memoryId, patch) => store.updateMemoryItem(memoryId, patch)}
-                  onDeleteMemory={(memoryId) => store.deleteMemoryItem(memoryId)}
-                />
-
-                <AttentionRail
-                  items={openAttentionItems}
-                  topicMap={store.topicMap}
-                  busyActionId={store.busyActionId}
-                  decisionNotes={store.decisionNotes}
-                  onChangeDecisionNote={store.setDecisionNote}
-                  onResolveAttention={(item, decision, note) =>
-                    void store.resolveAttention(item, decision, note)
-                  }
-                  onSelectThread={(threadId) => void store.selectThread(threadId)}
-                  onInspectWorkflow={workflowUi.handleInspectWorkflow}
-                />
-
-                <ComposerBar
-                  isSecretaryView={isSecretaryView}
-                  isDispatcherView={isDispatcherView}
-                  topics={activeTopics}
-                  selectedTopicId={store.selectedTopicId}
-                  onSelectTopic={store.setSelectedTopicId}
-                  draft={draft}
-                  onChangeDraft={setDraft}
-                  sending={store.sending}
-                  workerRunning={workerRunning}
-                  openAttentionCount={openAttentionItems.length}
-                  contextTelemetry={store.session?.contextTelemetry ?? null}
-                  runtime={store.desk?.runtime ?? null}
-                  activeSessionLabel={activeSessionLabel}
-                  hasCommittedMessages={(store.session?.messages.length ?? 0) > 0}
-                  onSelectThread={(threadId) => {
-                    setViewMode("chat");
-                    void store.selectThread(threadId);
-                  }}
-                  onHandoffSession={() => {
-                    void store.handoffSession(store.activeThreadId, "手动滚动交接");
-                  }}
-                  onTelemetryOpenChange={store.setTelemetryPopoverOpen}
-                  onSend={() => void handleSend()}
-                />
-              </>
-            )}
-          </main>
-
-          <MemoryDrawer
-            open={memoryDrawerOpen}
-            topics={topics}
-            currentTopicId={currentProjectId}
-            currentTopic={currentProject}
-            items={store.memoryItems}
-            searchQuery={store.memorySearchQuery}
-            onChangeSearchQuery={store.setMemorySearchQuery}
-            onCreate={store.createMemoryItem}
-            onUpdate={store.updateMemoryItem}
-            onPinAsRule={store.pinMemoryAsRule}
-            onDelete={store.deleteMemoryItem}
-            onOpenMirror={store.openMemoryMirror}
-            onClose={() => setMemoryDrawerOpen(false)}
+            <DeskComposer
+              activeThreadId={store.activeThreadId}
+              topics={store.desk?.topics ?? []}
+              effectiveTopic={store.effectiveTopic}
+              activeWorker={store.activeWorkerSummary}
+              draft={draftCtl.draft}
+              sending={store.sending}
+              isThreadRunning={isThreadRunning}
+              workflowPreset={store.workflowPreset}
+              todoProjection={store.todoProjection}
+              composerTargetDecision={store.attention.composerTargetDecision}
+              contextTelemetry={store.contextTelemetry}
+              hasCommittedMessages={(store.session?.messages.length ?? 0) > 0}
+              isComposingRef={draftCtl.isComposingRef}
+              onCompositionStart={draftCtl.onCompositionStart}
+              onCompositionEnd={draftCtl.onCompositionEnd}
+              onChangeDraft={draftCtl.setDraft}
+              onSelectTopic={store.selectTopic}
+              onChangeWorkflowPreset={store.setWorkflowPreset}
+              onDismissDecisionTarget={store.setDismissedDecisionReplyId}
+              onSubmit={store.submitComposer}
+              onStopWorker={messageCallbacks.onStopWorker}
+              onSelectThread={(threadId) => store.selectThread(threadId)}
+              onHandoffSession={() => {
+                void store.api
+                  .handoffSession(store.activeThreadId)
+                  .then(() => store.refreshDeskAndSession(store.activeThreadId));
+              }}
+              onTodoStepClick={handleTodoStepClick}
+            />
+          </>
+        }
+        right={
+          <ContextInspector
+            api={store.api}
+            tab={store.inspectorTab}
+            topics={store.desk?.topics ?? []}
+            currentTopic={store.effectiveTopic}
+            refreshTick={store.workspaceRefreshTick}
+            requestedFilePath={store.requestedFilePath}
+            branchDiff={store.branchDiff}
+            memoryItems={store.memoryItems}
+            memorySearchQuery={store.memorySearchQuery}
+            onChangeTab={store.setInspectorTab}
+            onClose={() => store.setInspectorOpen(false)}
+            onClearBranchDiff={() => store.setBranchDiff(null)}
+            onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
+            onJumpToProvenance={store.jumpToProvenanceOrigin}
+            onChangeMemorySearch={store.setMemorySearchQuery}
+            onCreateMemory={async (body) => {
+              const item = await store.api.createMemory(body);
+              await store.refreshMemory();
+              return item;
+            }}
+            onUpdateMemory={async (id, body) => {
+              const item = await store.api.updateMemory(id, body);
+              await store.refreshMemory();
+              return item;
+            }}
+            onPinMemoryAsRule={messageCallbacks.onPinMemory}
+            onDeleteMemory={messageCallbacks.onDeleteMemory}
+            onOpenMemoryMirror={(body) => store.api.openMemoryMirror(body)}
           />
+        }
+      />
 
-          <WorkspaceSidebar
-            key={currentProjectId || "no-project"}
-            open={workspaceOpen}
-            topic={currentProject}
-            v2RefreshTick={store.v2RefreshTick}
-            requestedFilePath={requestedFilePath}
-            branchDiff={workflowUi.branchDiff}
-            onClose={() => setWorkspaceOpen(false)}
-            onOpenProjectSettings={(topicId) => setEditingTopicId(topicId)}
-            getWorkspaceTree={store.api.getWorkspaceTree}
-            getWorkspaceFile={store.api.getWorkspaceFile}
-            fetchWorkspaceRaw={store.api.fetchWorkspaceRaw}
-            openWorkspaceFile={store.api.openWorkspaceFile}
-            explainFile={store.api.explainFile}
-            onRewindCheckpoint={(cpId) => store.rewindCheckpoint(cpId)}
-            onJumpToOrigin={handleJumpToOrigin}
-          />
-        </div>
+      <CreateTopicDialog
+        open={createTopicOpen}
+        api={store.api}
+        onClose={() => setCreateTopicOpen(false)}
+        onCreated={(topic) => {
+          store.selectTopic(topic.id);
+          void store.refreshDeskAndSession();
+        }}
+      />
 
-        <CommandPalette
-          open={commandPaletteOpen}
-          topics={activeTopics}
-          attentionItems={openAttentionItems}
-          themeMode={themeMode}
-          sidebarCompact={sidebarCompact}
-          onClose={() => setCommandPaletteOpen(false)}
-          onSelectThread={(threadId) => {
-            setViewMode("chat");
-            void store.selectThread(threadId);
-          }}
-          onOpenCreateTopic={() => setCreateTopicOpen(true)}
-          onChangeThemeMode={handleChangeThemeMode}
-          onToggleSidebarCompact={() => setSidebarCompact((prev) => !prev)}
-        />
+      <TopicSettingsDialog
+        topic={editingTopic}
+        api={store.api}
+        onClose={() => setEditingTopicId(null)}
+        onUpdated={() => void store.refreshDeskAndSession()}
+      />
 
-        <CreateTopicDialog
-          open={createTopicOpen}
-          onClose={() => setCreateTopicOpen(false)}
-          onBrowseDirectories={(dirPath, showHidden?: boolean) =>
-            store.api.browseDirectories(dirPath, showHidden)
-          }
-          onSubmit={async (payload) => {
-            await store.createTopic(payload);
-          }}
-        />
+      <SchedulePanelDialog
+        open={schedulesOpen}
+        api={store.api}
+        topics={store.desk?.topics ?? []}
+        defaultTopicId={store.effectiveTopicId}
+        schedules={store.desk?.schedules ?? []}
+        onClose={() => setSchedulesOpen(false)}
+        onMutated={async () => {
+          await store.refreshDeskAndSession();
+        }}
+      />
 
-        <TopicSettingsDialog
-          topic={editingTopic}
-          onClose={() => setEditingTopicId(null)}
-          onBrowseDirectories={(dirPath, showHidden?: boolean) =>
-            store.api.browseDirectories(dirPath, showHidden)
-          }
-          onSave={async (topicId, patch) => {
-            await store.updateTopic(topicId, patch);
-          }}
-          onOpenMemoryDrawer={(topicId) => {
-            store.setSelectedTopicId(topicId);
-            setWorkspaceOpen(false);
-            setMemoryDrawerOpen(true);
-          }}
-        />
-
-        <SchedulePanelDialog
-          open={schedulesOpen}
-          topics={activeTopics}
-          schedules={store.desk?.schedules ?? []}
-          onClose={() => setSchedulesOpen(false)}
-          onCreateSchedule={store.createSchedule}
-          onToggleSchedule={store.updateSchedule}
-          onDeleteSchedule={store.deleteSchedule}
-          onRunScheduleNow={store.runScheduleNow}
-        />
-      </div>
-    </MotionConfig>
-  );
-}
-
-function computeHeaderAndSessionMeta(input: {
-  viewMode: "chat" | "stage-loop";
-  isSecretaryView: boolean;
-  activeWorker: { id: string; name: string; workerState: string } | null;
-  activeWorkerTopic: { title: string } | undefined;
-  currentProject: { title: string } | null;
-  liveStreams: Record<string, { isStreaming?: boolean }>;
-}) {
-  const {
-    viewMode,
-    isSecretaryView,
-    activeWorker,
-    activeWorkerTopic,
-    currentProject,
-    liveStreams,
-  } = input;
-  const headerTitle =
-    viewMode === "stage-loop"
-      ? `${currentProject?.title ?? "项目"} · 工作流作业台`
-      : isSecretaryView
-        ? "常驻秘书会话"
-        : `${activeWorkerTopic?.title ?? "项目"} · ${activeWorker?.name ?? "驻场同事"}`;
-  const activeSessionLabel = isSecretaryView ? "秘书" : "驻场同事";
-  const workerRunning = Boolean(
-    activeWorker &&
-      (activeWorker.workerState === "running" || liveStreams[activeWorker.id]?.isStreaming),
-  );
-  return { headerTitle, activeSessionLabel, workerRunning };
-}
-
-function deriveDeskViewState(
-  store: ReturnType<typeof useDeskStore>,
-  editingTopicId: string | null,
-  viewMode: "chat" | "stage-loop",
-) {
-  const topics = store.desk?.topics ?? [];
-  const activeTopics = topics.filter((t) => !t.archivedAt);
-  const editingTopic = editingTopicId ? (store.topicMap.get(editingTopicId) ?? null) : null;
-  const openAttentionItems = store.desk?.attentionItems ?? [];
-  const isSecretaryView = store.activeThreadId === "secretary";
-  const isDispatcherView = isSecretaryView;
-  const activeWorker =
-    store.session && store.session.session.sessionKind !== "secretary"
-      ? store.session.session
-      : null;
-  const activeWorkerTopic = activeWorker ? store.topicMap.get(activeWorker.topicId) : undefined;
-  const currentProjectId =
-    (viewMode === "stage-loop" ? store.selectedTopicId : "") ||
-    activeWorker?.topicId ||
-    store.selectedTopicId ||
-    activeTopics[0]?.id ||
-    "";
-  const currentProject = currentProjectId ? (store.topicMap.get(currentProjectId) ?? null) : null;
-  const activeHandoffSummary = isSecretaryView
-    ? (store.desk?.secretary.handoffSummary ?? null)
-    : (activeWorker?.handoffSummary ?? null);
-  const { headerTitle, activeSessionLabel, workerRunning } = computeHeaderAndSessionMeta({
-    viewMode,
-    isSecretaryView,
-    activeWorker,
-    activeWorkerTopic,
-    currentProject,
-    liveStreams: store.liveStreams,
-  });
-  const activeRuleCount = store.memoryItems.filter(
-    (m) => m.kind === "rule" && m.status === "active",
-  ).length;
-  return {
-    topics,
-    activeTopics,
-    editingTopic,
-    openAttentionItems,
-    isSecretaryView,
-    isDispatcherView,
-    activeWorker,
-    currentProjectId,
-    currentProject,
-    activeHandoffSummary,
-    headerTitle,
-    activeSessionLabel,
-    workerRunning,
-    activeRuleCount,
-  };
-}
-
-function DeskHeader({
-  isSecretaryView,
-  isDispatcherView,
-  viewMode,
-  headerTitle,
-  memoryDrawerOpen,
-  workspaceOpen,
-  activeRuleCount,
-  onBackToSecretary,
-  onHandoff,
-  onChangeViewMode,
-  onToggleMemoryDrawer,
-  onToggleWorkspace,
-}: {
-  isSecretaryView: boolean;
-  isDispatcherView: boolean;
-  viewMode: "chat" | "stage-loop";
-  headerTitle: string;
-  memoryDrawerOpen: boolean;
-  workspaceOpen: boolean;
-  activeRuleCount: number;
-  onBackToSecretary: () => void;
-  onHandoff: () => void;
-  onChangeViewMode: (mode: "chat" | "stage-loop") => void;
-  onToggleMemoryDrawer: () => void;
-  onToggleWorkspace: () => void;
-}) {
-  return (
-    <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4 sm:px-5">
-      <div className="flex min-w-0 items-center gap-2.5">
-        {!isSecretaryView ? (
-          <button
-            type="button"
-            data-testid="back-to-secretary-btn"
-            onClick={onBackToSecretary}
-            className="apple-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-          >
-            <ArrowLeft size={14} />
-            <span>秘书</span>
-          </button>
-        ) : null}
-        <h1 className="truncate text-body font-semibold tracking-[-0.015em] text-foreground">
-          {headerTitle}
-        </h1>
-        {isDispatcherView && viewMode === "chat" ? (
-          <button
-            type="button"
-            data-testid="session-handoff-btn"
-            title="写入交接摘要并滚动开启清爽上下文"
-            onClick={onHandoff}
-            className="apple-press hidden items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground sm:inline-flex"
-          >
-            <RefreshCw size={10} />
-            <span>滚动交接</span>
-          </button>
-        ) : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-1.5">
-        <div className="flex items-center rounded-lg bg-secondary p-0.5 text-[11px]">
-          <button
-            type="button"
-            data-testid="view-mode-chat"
-            onClick={() => onChangeViewMode("chat")}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-              viewMode === "chat"
-                ? "bg-background text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <MessageSquare size={11} />
-            <span>对话</span>
-          </button>
-          <button
-            type="button"
-            data-testid="view-mode-stage-loop"
-            onClick={() => onChangeViewMode("stage-loop")}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-              viewMode === "stage-loop"
-                ? "bg-background text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <LayoutGrid size={11} />
-            <span>阶段闭环</span>
-          </button>
-        </div>
-        <button
-          type="button"
-          data-testid="toggle-memory-drawer-btn"
-          onClick={onToggleMemoryDrawer}
-          className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-            memoryDrawerOpen
-              ? "bg-primary text-primary-foreground"
-              : "bg-secondary text-foreground hover:bg-secondary/80"
-          }`}
-        >
-          <BookMarked size={12} />
-          <span>记忆</span>
-          {activeRuleCount > 0 ? (
-            <span className="tabular-nums rounded-full bg-background/25 px-1.5 text-[10px]">
-              {activeRuleCount}
-            </span>
-          ) : null}
-        </button>
-        <button
-          type="button"
-          data-testid="toggle-workspace-panel-btn"
-          onClick={onToggleWorkspace}
-          className={`apple-press inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
-            workspaceOpen
-              ? "bg-primary text-primary-foreground"
-              : "bg-secondary text-foreground hover:bg-secondary/80"
-          }`}
-        >
-          <FolderOpen size={12} />
-          <span>项目文件</span>
-        </button>
-      </div>
-    </header>
+      <CommandPaletteDialog
+        open={cmdOpen}
+        activeTopics={store.sidebar.activeTopics}
+        onClose={() => setCmdOpen(false)}
+        onSelectSecretary={() => store.selectThread("secretary")}
+        onSelectTopic={(id) => store.selectThread("secretary", id)}
+        onSelectCoworker={(workerId, topicId) => store.selectThread(workerId, topicId)}
+        onOpenCreateTopic={() => setCreateTopicOpen(true)}
+        onOpenSchedules={() => setSchedulesOpen(true)}
+        onOpenFilesInspector={() => store.openInspectorFile()}
+        onOpenMemoryInspector={() => store.openInspectorMemory()}
+        onCycleTheme={cycleTheme}
+      />
+    </>
   );
 }

@@ -1,20 +1,14 @@
-// The chat shell adapts elie222/rakazo@903a9e3 apps/web/src/pages/shell/chat/
-// {chat-column,chat-header}.tsx (Apache-2.0): keep the floating center pill,
-// scroll-under transcript and bottom composer, now bound to the selected group.
-// T4.5 adapts shell/chat/transcript.tsx and components/ai/CollaborationMarker.tsx:
-// use a native jump button with the existing tail threshold and a breathing glyph
-// instead of the upstream overlay transition and text shimmer (Apache-2.0).
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { httpEndpoints } from "../contracts/index.js";
 import { AccessEntry } from "./access-entry.js";
-import { initThemeSystem } from "./desk/theme.js";
 import { CommandDeskApp } from "./desk-app.js";
-import "./workbench.css";
+import { deskStorage } from "./state/parsers.js";
+import "./tokens.css";
 
 const tokenKey = "mini-grokbot.access-token";
 
-function storedCredential() {
+function storedCredential(): string {
   try {
     return localStorage.getItem(tokenKey) ?? "";
   } catch {
@@ -22,19 +16,20 @@ function storedCredential() {
   }
 }
 
-function rememberCredential(token: string) {
+function rememberCredential(token: string): void {
   try {
     if (token) localStorage.setItem(tokenKey, token);
     else localStorage.removeItem(tokenKey);
   } catch {
-    // Browser storage can be unavailable; this session can still use the credential.
+    // Session credential remains in memory when storage is unavailable.
   }
 }
 
-function canSendCredential(token: string) {
+function canSendCredential(token: string): boolean {
   const authorization = `Bearer ${token}`;
-  if (!httpEndpoints.deskSnapshot.request.headers.safeParse({ authorization }).success)
+  if (!httpEndpoints.deskSnapshot.request.headers.safeParse({ authorization }).success) {
     return false;
+  }
   try {
     new Headers({ authorization });
     return true;
@@ -57,6 +52,16 @@ function extractHashToken(): string {
   }
 }
 
+function initTheme(): void {
+  deskStorage.applyThemeMode(deskStorage.readThemeMode());
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", () => {
+      if (deskStorage.readThemeMode() === "system") deskStorage.applyThemeMode("system");
+    });
+  }
+}
+
 function Access() {
   const [{ credential, denied }, setAccess] = useState(() => {
     const fromHash = extractHashToken();
@@ -69,6 +74,7 @@ function Access() {
     rememberCredential("");
     return { credential: "", denied: true };
   });
+
   if (!credential) {
     return (
       <AccessEntry
@@ -84,6 +90,7 @@ function Access() {
       />
     );
   }
+
   const request: typeof fetch = async (input, init) => {
     const response = await fetch(input, init);
     if (response.status === 401) {
@@ -94,12 +101,12 @@ function Access() {
     }
     return response;
   };
+
   return <CommandDeskApp request={request} credential={credential} />;
 }
 
 const root = document.getElementById("root");
 if (root) {
-  initThemeSystem();
-  const app = createRoot(root);
-  app.render(<Access />);
+  initTheme();
+  createRoot(root).render(<Access />);
 }

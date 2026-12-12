@@ -16,6 +16,7 @@ import {
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
+import { createDeskStreamActions } from "./verify/ui-actions.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
@@ -23,11 +24,6 @@ const { buildRequested, runCheck, snap, printSummary } = await createE2eContext(
   totalChecks: 4,
   title: "E2E Journey 2: Workspace, Memory & Schedules Summary",
 });
-
-async function selectTopic(page, topicId) {
-  await page.getByTestId("topic-selector").click();
-  await page.getByTestId(`topic-option-${topicId}`).click();
-}
 
 ensureDistBuilt({ rootDir, force: buildRequested });
 
@@ -168,215 +164,206 @@ try {
     acceptDownloads: true,
   });
   const page = await context.newPage();
+  const deskUi = createDeskStreamActions(page);
 
   await loginDeskPage(page, `${running.origin}/`, token, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("desk-sidebar").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByTestId("desk-left-sidebar").waitFor({ state: "visible", timeout: 10_000 });
 
-  // Check 1: Runtime badge, progressive Topic creation, local folder picker & Topic CRUD
+  // Check 1: Runtime badge, Topic creation, local folder picker & Topic CRUD (archive/restore)
+  await runCheck(1, "Runtime badge, Topic creation, local folder picker & Topic CRUD", async () => {
+    const badge = page.getByTestId("runtime-model-badge");
+    await badge.waitFor({ state: "visible", timeout: 10_000 });
+    const badgeText = (await badge.textContent()) ?? "";
+    const badgeTitle = (await badge.getAttribute("title")) ?? "";
+    assert(
+      /live/i.test(badgeText) && badgeText.includes(fixture.model),
+      `expected LIVE & modelId in runtime badge, got: ${badgeText}`,
+    );
+    assert(
+      !badgeText.includes(fixture.apiKey) &&
+        !badgeTitle.includes(fixture.apiKey) &&
+        !badgeText.includes(token) &&
+        !badgeTitle.includes(token),
+      "runtime badge must never leak API keys or access tokens",
+    );
+
+    // Topic creation + FolderPickerModal + Cmd/Ctrl+K double-modal shield
+    await page.getByTestId("new-topic-btn").click();
+    await page.getByTestId("create-topic-dialog").waitFor({ state: "visible" });
+    await page.getByTestId("create-topic-title-input").waitFor({ state: "visible" });
+    await page.keyboard.press("Control+k");
+    assert.equal(
+      await page.getByTestId("command-palette-dialog").count(),
+      0,
+      "Ctrl/Cmd+K must be suppressed while another Dialog is open",
+    );
+
+    await page.getByTestId("open-folder-picker-btn").click();
+    await page.getByTestId("folder-picker-modal").waitFor({ state: "visible" });
+    await page.keyboard.press("Control+k");
+    assert.equal(
+      await page.getByTestId("command-palette-dialog").count(),
+      0,
+      "Ctrl/Cmd+K must be suppressed while nested FolderPickerModal is open",
+    );
+    await page.waitForFunction(() => {
+      const confirmBtn = document.querySelector('[data-testid="folder-picker-confirm-btn"]');
+      return Boolean(confirmBtn && !confirmBtn.hasAttribute("disabled"));
+    });
+    await snap(page, "01-folder-picker-modal.png");
+
+    await page.getByTestId("folder-picker-confirm-btn").click();
+    await page.getByTestId("folder-picker-modal").waitFor({ state: "hidden" });
+    const pickedPath = await page.getByTestId("create-topic-workspace-input").inputValue();
+    assert(pickedPath.trim().length > 0, "folder picker must populate workspace path");
+
+    await page.getByTestId("create-topic-memory-doc").fill("新建项目初始约束文档");
+    await page.getByTestId("create-topic-title-input").fill("极简新建测试项目");
+    await page.getByTestId("create-topic-submit-btn").click();
+    await page.getByTestId("create-topic-dialog").waitFor({ state: "hidden" });
+    await page
+      .locator('[data-testid^="sidebar-topic-"]', { hasText: "极简新建测试项目" })
+      .first()
+      .waitFor({ state: "visible" });
+
+    // Topic CRUD: rename, edit workspacePath, verify autoDispatch state, archive & restore + reload
+    await page.getByTestId("topic-settings-btn-topic-daily").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
+    await page.getByTestId("edit-topic-title-input").fill("重构后日常主题");
+    await page.getByTestId("edit-topic-workspace-input").fill(dailyWorkDir);
+    await page.getByTestId("topic-settings-save-btn").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
+    await page
+      .getByTestId("sidebar-topic-topic-daily")
+      .getByText("重构后日常主题")
+      .waitFor({ state: "visible" });
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page
+      .getByTestId("topic-settings-btn-topic-daily")
+      .waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("topic-settings-btn-topic-daily").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
+    assert.equal(await page.getByTestId("edit-topic-title-input").inputValue(), "重构后日常主题");
+    assert.equal(await page.getByTestId("edit-topic-workspace-input").inputValue(), dailyWorkDir);
+    assert.equal(
+      await page.getByTestId("edit-topic-auto-dispatch").getAttribute("aria-checked"),
+      "false",
+    );
+    await snap(page, "02-topic-settings-and-badge.png");
+
+    await page.getByTestId("topic-toggle-archive-btn").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
+    await page.getByTestId("sidebar-topic-topic-daily").waitFor({ state: "detached" });
+
+    await page.getByTestId("toggle-archived-topics-btn").click();
+    await page.getByTestId("sidebar-topic-topic-daily").waitFor({ state: "visible" });
+    await page.getByTestId("topic-settings-btn-topic-daily").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
+    await page.getByTestId("topic-toggle-archive-btn").click();
+    await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
+    await page.getByTestId("sidebar-topic-topic-daily").waitFor({ state: "visible" });
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page
+      .getByTestId("sidebar-topic-topic-daily")
+      .waitFor({ state: "visible", timeout: 10_000 });
+    await page
+      .locator('[data-testid^="sidebar-topic-"]', { hasText: "极简新建测试项目" })
+      .first()
+      .waitFor({ state: "visible" });
+
+    return `runtime badge "${badgeText.replace(/\s+/g, " ").trim()}" secret-safe; create, folder picker, CRUD, archive/restore persisted across reload`;
+  });
+
+  // Check 2: Single Right Context Inspector file preview (MD/CSV/PNG/HTML/open)
   await runCheck(
-    1,
-    "Runtime badge, progressive Topic creation, local folder picker & Topic CRUD",
+    2,
+    "Single Right Context Inspector file preview (MD/CSV/PNG/HTML/open)",
     async () => {
-      const badge = page.getByTestId("runtime-model-badge");
-      await badge.waitFor({ state: "visible", timeout: 10_000 });
-      const badgeText = (await badge.textContent()) ?? "";
-      const badgeTitle = (await badge.getAttribute("title")) ?? "";
-      assert(
-        /live/i.test(badgeText) && badgeText.includes(fixture.model),
-        `expected LIVE & modelId in runtime badge, got: ${badgeText}`,
-      );
-      assert(
-        !badgeText.includes(fixture.apiKey) &&
-          !badgeTitle.includes(fixture.apiKey) &&
-          !badgeText.includes(token) &&
-          !badgeTitle.includes(token),
-        "runtime badge must never leak API keys or access tokens",
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.openFilesInspector();
+      assert.equal(
+        await page.getByTestId("desk-right-inspector-pane").count(),
+        1,
+        "at most one right ContextInspector pane may exist globally",
       );
 
-      // Progressive Topic creation + FolderPickerModal + zero-config default stages
-      await page.getByTestId("create-topic-btn").click();
-      await page.getByTestId("new-topic-title-input").waitFor({ state: "visible" });
+      // Markdown preview
+      await page.getByTestId("workspace-file-jd/backend-jd.md").click();
+      await page.waitForFunction(() =>
+        (
+          document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
+        ).includes("高级 AI Agent 后端工程师"),
+      );
+
+      // CSV table preview
+      await page.getByTestId("workspace-file-tracker.csv").click();
       await page.waitForFunction(() => {
-        const input = document.querySelector('[data-testid="new-topic-title-input"]');
-        const form = input?.closest("form");
-        const dialog = input?.closest('[role="dialog"]');
+        const preview = document.querySelector('[data-testid="workspace-file-preview"]');
         return (
-          Boolean(dialog && form) &&
-          getComputedStyle(dialog).opacity === "1" &&
-          getComputedStyle(form).opacity === "1"
+          Boolean(preview?.querySelector("table")) && (preview?.textContent ?? "").includes("Acme")
         );
       });
-      assert.equal(
-        await page.getByTestId("new-topic-memory-input").count(),
-        0,
-        "advanced settings must stay collapsed by default",
-      );
 
-      await page.getByTestId("new-topic-browse-btn").click();
-      await page.getByTestId("folder-picker-modal").waitFor({ state: "visible" });
+      // Cache-busted PNG preview
+      const pngRawResPromise = page.waitForResponse(
+        (res) =>
+          res.url().includes("/api/v1/desk/projects/topic-interview/file") &&
+          res.url().includes("diagram.png") &&
+          res.url().includes("raw=1"),
+      );
+      await page.getByTestId("workspace-file-diagram.png").click();
+      const pngRawRes = await pngRawResPromise;
+      assert.equal(pngRawRes.status(), 200, "raw PNG fetch must return 200");
+      assert(
+        /[?&]v=\d+/.test(pngRawRes.url()),
+        `expected cache-busting v=<mtimeMs> query on PNG rawUrl, got: ${pngRawRes.url()}`,
+      );
       await page.waitForFunction(() => {
-        const modal = document.querySelector('[data-testid="folder-picker-modal"]');
-        const confirmBtn = document.querySelector('[data-testid="folder-picker-confirm-btn"]');
+        const img = document.querySelector('[data-testid="workspace-file-preview"] img');
+        return Boolean(img?.src.startsWith("blob:") && img.complete && img.naturalWidth > 0);
+      });
+
+      // Sandboxed HTML iframe preview
+      await page.getByTestId("workspace-file-chart.html").click();
+      await page.waitForFunction(() => {
+        const iframe = document.querySelector(
+          '[data-testid="workspace-file-preview"] iframe[sandbox][srcdoc]',
+        );
         return (
-          Boolean(modal && confirmBtn) &&
-          getComputedStyle(modal).opacity === "1" &&
-          !confirmBtn.hasAttribute("disabled")
+          iframe?.getAttribute("sandbox") === "allow-scripts" &&
+          (iframe.getAttribute("srcdoc") ?? "").includes("面试漏斗图")
         );
       });
-      await snap(page, "01-folder-picker-modal.png");
 
-      await page.getByTestId("folder-picker-confirm-btn").click();
-      await page.getByTestId("folder-picker-modal").waitFor({ state: "hidden" });
-      const pickedPath = await page.getByTestId("new-topic-workspace-input").inputValue();
-      assert(pickedPath.trim().length > 0, "folder picker must populate workspace path");
-
-      await page.getByTestId("new-topic-advanced-toggle").click();
-      await page.getByTestId("new-topic-memory-input").waitFor({ state: "visible" });
-      assert.equal(
-        await page.getByTestId("new-topic-memory-input").inputValue(),
-        "",
-        "memory input must default to empty",
+      // Native open action affordance
+      const openResPromise = page.waitForResponse(
+        (res) => res.url().includes("/api/v1/desk/actions") && res.request().method() === "POST",
       );
-      await page.getByTestId("new-topic-memory-input").fill("新建项目初始约束文档");
+      await page.getByTestId("file-open-native-btn").click();
+      const openRes = await openResPromise;
+      assert.equal(openRes.status(), 200, "native open dry-run must return 200");
 
-      await page.getByTestId("new-topic-title-input").fill("极简新建测试项目");
-      await page.getByTestId("confirm-create-topic-btn").click();
-      await page.getByTestId("new-topic-title-input").waitFor({ state: "hidden" });
-      await page
-        .locator('[data-testid^="topic-item-"]', { hasText: "极简新建测试项目" })
-        .first()
-        .waitFor({ state: "visible" });
+      await snap(page, "03-workspace-preview-inspector.png");
+      await deskUi.closeInspector();
 
-      // Topic CRUD: rename, edit workspacePath/stages, verify memory entry point, archive & restore + reload
-      await page.getByTestId("topic-settings-topic-daily").click();
-      await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
-      await page.getByTestId("topic-settings-title-input").fill("重构后日常主题");
-      await page.getByTestId("topic-settings-workspace-input").fill(dailyWorkDir);
-      await page.getByTestId("topic-settings-open-memory-btn").waitFor({ state: "visible" });
-      await page.getByTestId("topic-settings-save-btn").click();
-      await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
-      await page.getByTestId("topic-item-topic-daily").getByText("重构后日常主题").waitFor();
-
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await page
-        .getByTestId("topic-settings-topic-daily")
-        .waitFor({ state: "visible", timeout: 10_000 });
-      await page.getByTestId("topic-settings-topic-daily").click();
-      await page.getByTestId("topic-settings-dialog").waitFor({ state: "visible" });
-      assert.equal(
-        await page.getByTestId("topic-settings-title-input").inputValue(),
-        "重构后日常主题",
-      );
-      assert.equal(
-        await page.getByTestId("topic-settings-workspace-input").inputValue(),
-        dailyWorkDir,
-      );
-      assert.equal(
-        await page.getByTestId("topic-settings-auto-dispatch-toggle").getAttribute("aria-checked"),
-        "false",
-      );
-      await page.getByTestId("topic-settings-open-memory-btn").waitFor({ state: "visible" });
-      await snap(page, "02-topic-settings-and-badge.png");
-
-      await page.getByTestId("topic-settings-archive-btn").click();
-      await page.getByTestId("topic-settings-dialog").waitFor({ state: "hidden" });
-      await page.getByTestId("topic-item-topic-daily").waitFor({ state: "detached" });
-
-      await page.getByTestId("toggle-archived-topics-btn").click();
-      await page.getByTestId("archived-topic-item-topic-daily").waitFor({ state: "visible" });
-      await page.getByTestId("unarchive-topic-topic-daily").click();
-      await page.getByTestId("topic-item-topic-daily").waitFor({ state: "visible" });
-
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await page
-        .getByTestId("topic-item-topic-daily")
-        .waitFor({ state: "visible", timeout: 10_000 });
-      await page
-        .locator('[data-testid^="topic-item-"]', { hasText: "极简新建测试项目" })
-        .first()
-        .waitFor({ state: "visible" });
-
-      return `runtime badge "${badgeText.replace(/\s+/g, " ").trim()}" secret-safe; progressive create, folder picker, CRUD, archive/restore persisted across reload`;
+      return "previewed MD, CSV table, cache-busted Blob PNG, sandboxed HTML iframe & native open dry-run 200 in single ContextInspector";
     },
   );
 
-  // Check 2: Workspace read-only file preview sidebar
-  await runCheck(2, "Workspace read-only file preview sidebar (MD/CSV/PNG/HTML/open)", async () => {
-    await selectTopic(page, "topic-interview");
-    await page.getByTestId("toggle-workspace-panel-btn").click();
-    await page.getByTestId("workspace-sidebar").waitFor({ state: "visible", timeout: 10_000 });
-
-    // Markdown preview
-    await page.getByTestId("workspace-file-jd/backend-jd.md").click();
-    await page.waitForFunction(() =>
-      (
-        document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
-      ).includes("高级 AI Agent 后端工程师"),
-    );
-
-    // CSV table preview
-    await page.getByTestId("workspace-file-tracker.csv").click();
-    await page.waitForFunction(() => {
-      const preview = document.querySelector('[data-testid="workspace-file-preview"]');
-      return (
-        Boolean(preview?.querySelector("table")) && (preview?.textContent ?? "").includes("Acme")
-      );
-    });
-
-    // Cache-busted PNG preview
-    const pngRawResPromise = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/v1/desk/projects/topic-interview/file") &&
-        res.url().includes("diagram.png") &&
-        res.url().includes("raw=1"),
-    );
-    await page.getByTestId("workspace-file-diagram.png").click();
-    const pngRawRes = await pngRawResPromise;
-    assert.equal(pngRawRes.status(), 200, "raw PNG fetch must return 200");
-    assert(
-      /[?&]v=\d+/.test(pngRawRes.url()),
-      `expected cache-busting v=<mtimeMs> query on PNG rawUrl, got: ${pngRawRes.url()}`,
-    );
-    await page.waitForFunction(() => {
-      const img = document.querySelector('[data-testid="workspace-file-preview"] img');
-      return Boolean(img?.src.startsWith("blob:") && img.complete && img.naturalWidth > 0);
-    });
-
-    // Sandboxed HTML iframe preview
-    await page.getByTestId("workspace-file-chart.html").click();
-    await page.waitForFunction(() => {
-      const iframe = document.querySelector(
-        '[data-testid="workspace-file-preview"] iframe[sandbox][srcdoc]',
-      );
-      return (
-        iframe?.getAttribute("sandbox") === "allow-scripts" &&
-        (iframe.getAttribute("srcdoc") ?? "").includes("面试漏斗图")
-      );
-    });
-
-    // Native open action affordance
-    const openResPromise = page.waitForResponse(
-      (res) => res.url().includes("/api/v1/desk/actions") && res.request().method() === "POST",
-    );
-    await page.getByTestId("file-open-native-btn").click();
-    const openRes = await openResPromise;
-    assert.equal(openRes.status(), 200, "native open dry-run must return 200");
-
-    await snap(page, "03-workspace-preview-sidebar.png");
-    await page.getByTestId("close-workspace-sidebar-btn").click();
-    await page.getByTestId("workspace-sidebar").waitFor({ state: "detached" });
-
-    return "previewed MD, CSV table, cache-busted Blob PNG, sandboxed HTML iframe & native open dry-run 200";
-  });
-
-  // Check 3: Dual-layer Memory Drawer, FTS5 CJK search, completion card pin/edit & delete
+  // Check 3: ContextInspector Memory & Rules tab, FTS5 CJK search, inline learned strip edit/pin & delete/undo
   await runCheck(
     3,
-    "Dual-layer Memory Drawer, FTS5 CJK search, completion card pin/edit & delete",
+    "ContextInspector Memory & Rules tab, FTS5 CJK search, learned strip pin/edit & delete",
     async () => {
-      await selectTopic(page, "topic-interview");
-      await page.getByTestId("toggle-memory-drawer-btn").click();
-      await page.getByTestId("memory-drawer").waitFor({ state: "visible" });
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.openMemoryInspector();
+      assert.equal(
+        await page.getByTestId("desk-right-inspector-pane").count(),
+        1,
+        "opening memory inspector must reuse the single right ContextInspector pane",
+      );
 
       // Add global hard rule
       await page.getByTestId("memory-open-create-btn").click();
@@ -418,7 +405,7 @@ try {
       assert(topicRulesMd.startsWith(READONLY_MIRROR_BANNER));
       assert(topicRulesMd.includes("简历项目必须量化 QPS"));
       assert(topicMemoryMd.startsWith(READONLY_MIRROR_BANNER));
-      await snap(page, "04-memory-drawer-rules.png");
+      await snap(page, "04-memory-inspector-rules.png");
 
       // FTS5 2-char CJK search filtering
       await page.getByTestId("memory-search-input").fill("简历");
@@ -431,9 +418,8 @@ try {
         () => document.querySelectorAll('[data-testid^="memory-item-"]').length >= 2,
       );
 
-      // Trigger Worker run that infers memory -> verify completion card + inline edit + pin-as-rule
-      await page.getByTestId("desk-input").fill("请精修高并发项目经验");
-      await page.getByTestId("desk-send-btn").click();
+      // Trigger Worker run that infers memory -> verify inline learned strip + inline edit + pin-as-rule
+      await deskUi.sendChatMessage("请精修高并发项目经验");
 
       const learnedStrip = page.locator('[data-testid^="timeline-learned-memories-"]').first();
       await learnedStrip.waitFor({ state: "visible", timeout: 20_000 });
@@ -448,7 +434,7 @@ try {
       assert(inferredMemoryMd.startsWith(READONLY_MIRROR_BANNER));
       assert(inferredMemoryMd.includes("STAR 法则重构高并发项目经历"));
 
-      // Inline edit on completion card
+      // Inline edit on stream learned strip
       await learnedStrip.locator('[data-testid^="edit-memory-btn-"]').first().click();
       await learnedStrip
         .locator('[data-testid^="learned-edit-summary-"]')
@@ -461,7 +447,7 @@ try {
         .getByText("STAR 法则量化 QPS 与 P99")
         .waitFor({ state: "visible" });
 
-      // Pin as hard rule on completion card
+      // Pin as hard rule on stream learned strip
       const pinBtn = learnedStrip.locator('[data-testid^="pin-memory-btn-"]').first();
       await pinBtn.click();
       await pinBtn.waitFor({ state: "detached" });
@@ -474,7 +460,7 @@ try {
       assert(pinnedTopicRulesMd.includes("STAR 法则量化 QPS 与 P99"));
       await snap(page, "05-learned-strip-pinned.png");
 
-      // Delete memory item in MemoryDrawer & verify mirror file updates on disk
+      // Delete memory item in MemoryRulesPane & verify mirror file updates on disk + undo bar appears
       const beforeCount = await page.locator('[data-testid^="memory-item-"]').count();
       const targetRow = page
         .locator('[data-testid^="memory-item-"]', { hasText: "简历项目必须量化 QPS" })
@@ -491,6 +477,7 @@ try {
           document.querySelectorAll('[data-testid^="memory-item-"]').length === expected,
         beforeCount - 1,
       );
+      await page.getByTestId("undo-delete-memory-btn").waitFor({ state: "visible" });
 
       const postDeleteTopicRulesMd = await readFile(
         join(interviewDir, ".desk", "memory", "RULES.md"),
@@ -503,8 +490,7 @@ try {
       );
       assert(postDeleteTopicRulesMd.includes("STAR 法则量化 QPS 与 P99"));
 
-      await page.getByTestId("memory-drawer-close").click();
-      await page.getByTestId("memory-drawer").waitFor({ state: "detached" });
+      await deskUi.closeInspector();
 
       return `rules/mirrors synced, 2-char CJK FTS5 filtered, learned memory edited & pinned, delete synced RULES.md (${beforeCount} -> ${beforeCount - 1})`;
     },
@@ -512,15 +498,17 @@ try {
 
   // Check 4: Schedule panel CRUD, dry-run/digest dedupe & reload persistence
   await runCheck(4, "Schedule panel CRUD, dry-run/digest dedupe & reload persistence", async () => {
-    const baselineAttentionCount = await page.locator('[data-testid^="attention-item-"]').count();
+    const badgeLoc = page.getByTestId("nav-secretary-triage-count");
+    const baselineTriageCount =
+      (await badgeLoc.count()) > 0 ? Number((await badgeLoc.textContent())?.trim() ?? "0") : 0;
 
     await page.getByTestId("open-schedules-btn").click();
-    await page.getByTestId("schedule-panel-dialog").waitFor({ state: "visible" });
+    await page.getByTestId("schedules-dialog").waitFor({ state: "visible" });
     await page.getByTestId("schedule-topic-select").selectOption("topic-daily");
-    await page.getByTestId("schedule-kind-recurring").click();
-    await page.getByTestId("schedule-cadence-select").selectOption("every:1h");
-    await page.getByTestId("schedule-task-input").fill("巡检核心结论变化");
-    await page.getByTestId("schedule-create-submit-btn").click();
+    await page.getByTestId("schedule-kind-select").selectOption("recurring");
+    await page.getByTestId("schedule-cron-input").fill("0 9 * * *");
+    await page.getByTestId("schedule-prompt-input").fill("巡检核心结论变化");
+    await page.getByTestId("schedule-create-btn").click();
 
     const row = page.locator('[data-testid^="schedule-item-"]').first();
     await row.waitFor({ state: "visible" });
@@ -529,7 +517,7 @@ try {
     const createdScheduleId = attr.replace("schedule-item-", "");
     await snap(page, "06-schedules-panel-create.png");
 
-    // 1st run: creates 1 new attention item
+    // 1st run: creates 1 new APPROVAL_DISPATCH triage attention item (since topic-daily has autoDispatch=false)
     const firstRunResPromise = page.waitForResponse(
       (res) => res.url().includes("/api/v1/desk/schedules") && res.request().method() === "POST",
     );
@@ -545,20 +533,18 @@ try {
     const feedback = page.getByTestId(`schedule-feedback-${createdScheduleId}`);
     await feedback.waitFor({ state: "visible" });
     const firstFeedbackText = (await feedback.textContent()) ?? "";
-    const expectedAfterFirst = baselineAttentionCount + 1;
+    const expectedAfterFirst = baselineTriageCount + 1;
     await page.waitForFunction(
       (expected) =>
-        document.querySelectorAll('[data-testid^="attention-item-"]').length === expected,
+        document
+          .querySelector('[data-testid="nav-secretary-triage-count"]')
+          ?.textContent?.trim() === String(expected),
       expectedAfterFirst,
     );
     assert.equal(
-      await page.getByTestId(`attention-item-${firstRunBody.attentionItemId}`).count(),
+      await page.getByTestId(`decision-inbox-item-${firstRunBody.attentionItemId}`).count(),
       1,
-      "1st run attention item must appear in AttentionRail",
-    );
-    assert.equal(
-      (await page.getByTestId("secretary-attention-badge").textContent())?.trim(),
-      String(expectedAfterFirst),
+      "1st run manual schedule dispatch item must appear in Secretary DecisionInbox",
     );
 
     // 2nd run with same digest: 0 duplicate attention items
@@ -576,11 +562,7 @@ try {
       false,
       "repeat unchanged digest must create 0 duplicate attention items",
     );
-    assert.equal(
-      secondRunBody.attentionItemId,
-      undefined,
-      "repeat unchanged digest must not return a new attentionItemId",
-    );
+    assert.equal(secondRunBody.attentionItemId, undefined);
 
     await page.waitForFunction(
       ({ sid, prevText }) => {
@@ -592,9 +574,9 @@ try {
       { timeout: 5_000 },
     );
     assert.equal(
-      await page.locator('[data-testid^="attention-item-"]').count(),
-      expectedAfterFirst,
-      "repeat run must add 0 duplicate attention items",
+      (await page.getByTestId("nav-secretary-triage-count").textContent())?.trim(),
+      String(expectedAfterFirst),
+      "repeat run must add 0 duplicate triage attention items",
     );
     await snap(page, "07-schedule-run-dedupe.png");
 
@@ -627,10 +609,10 @@ try {
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.getByTestId("open-schedules-btn").waitFor({ state: "visible", timeout: 10_000 });
     await page.getByTestId("open-schedules-btn").click();
-    await page.getByTestId("schedule-panel-dialog").waitFor({ state: "visible" });
+    await page.getByTestId("schedules-dialog").waitFor({ state: "visible" });
     assert.equal(await page.getByTestId(`schedule-item-${createdScheduleId}`).count(), 0);
 
-    return `created ${createdScheduleId}, 1st run created 1 attention & 2nd deduped 0 duplicates, paused/resumed, deleted & persisted across reload`;
+    return `created ${createdScheduleId}, 1st run created 1 triage item & 2nd deduped 0 duplicates, paused/resumed, deleted & persisted across reload`;
   });
 } finally {
   if (browser) await browser.close();

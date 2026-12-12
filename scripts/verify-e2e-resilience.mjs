@@ -22,6 +22,7 @@ import {
   startOpenAiFixture,
 } from "./verify/openai-fixture.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "./verify/server-process.mjs";
+import { createDeskStreamActions } from "./verify/ui-actions.mjs";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
@@ -48,7 +49,6 @@ async function waitUntil(fn, { timeoutMs = 10_000, intervalMs = 60, label = "con
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms${suffix}`);
 }
 
-// Ensure dist/ is built before launching real servers + Chromium.
 ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { createService } = await import("../dist/transport/service.js");
@@ -345,72 +345,90 @@ try {
   browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
+  const deskUi = createDeskStreamActions(page);
 
-  // Check 1: Worker waiting_user decision closure loop & background resume (absorbs p4 Check 1).
-  await runCheck(1, "Worker waiting_user decision closure loop & background resume", async () => {
-    await loginDeskPage(page, runningA.origin, token);
-    await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
+  // Check 1: NEED_DECISION option card + direct bottom composer reply auto-answering & collapsing card.
+  await runCheck(
+    1,
+    "NEED_DECISION inline card + direct bottom composer reply auto-collapses card & resumes worker",
+    async () => {
+      await loginDeskPage(page, runningA.origin, token);
+      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]', {
+        state: "attached",
+      });
 
-    await page.getByTestId("topic-selector").click();
-    await page.getByTestId("topic-option-topic-interview").click();
-    await page
-      .getByTestId("desk-input")
-      .fill("需要拍板：整理后端系统设计面试活页，方案A或方案B请先让我二选一确认");
-    await page.getByTestId("desk-send-btn").click();
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.sendChatMessage(
+        "需要拍板：整理后端系统设计面试活页，方案A或方案B请先让我二选一确认",
+      );
 
-    const decisionCard = page.locator('[data-attention-type="NEED_DECISION"]').first();
-    await decisionCard.waitFor({ state: "visible", timeout: 10_000 });
+      const decisionCard = page.locator('[data-attention-type="NEED_DECISION"]').first();
+      await decisionCard.waitFor({ state: "visible", timeout: 10_000 });
+      await page.getByTestId("decision-option-0").waitFor({ state: "visible", timeout: 5_000 });
+      await page.getByTestId("decision-option-1").waitFor({ state: "visible", timeout: 5_000 });
+      await page
+        .getByTestId("composer-decision-reply-bar")
+        .waitFor({ state: "visible", timeout: 5_000 });
 
-    const cardAttr = await decisionCard.getAttribute("data-testid");
-    const attentionId = cardAttr?.replace("attention-item-", "");
-    assert(attentionId, "NEED_DECISION attention id required");
+      await page.waitForFunction(() => {
+        const text = document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "";
+        return text.includes("需要你拍板决定") && text.includes("方案 A");
+      });
 
-    await page
-      .getByTestId(`rail-decision-option-${attentionId}-0`)
-      .waitFor({ state: "visible", timeout: 5_000 });
-    await page
-      .getByTestId(`rail-decision-option-${attentionId}-1`)
-      .waitFor({ state: "visible", timeout: 5_000 });
-    await page.waitForFunction(() => {
-      const text = document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "";
-      return text.includes("需要你拍板决定") && text.includes("方案 A");
-    });
+      const deskSnap = await apiJson(runningA.origin, token, "/api/v1/desk");
+      assert.equal(deskSnap.status, 200);
+      const interviewTopic = deskSnap.data.topics.find((t) => t.id === "topic-interview");
+      const waitingWorker = interviewTopic?.workers[0];
+      assert.equal(waitingWorker?.workerState, "waiting_user", "worker must enter waiting_user");
+      assert.equal(waitingWorker?.lastReceipt?.status, "waiting_user");
+      assert(waitingWorker?.lastReceipt?.needs_user_input, "needs_user_input must be recorded");
 
-    const deskSnap = await apiJson(runningA.origin, token, "/api/v1/desk");
-    assert.equal(deskSnap.status, 200);
-    const interviewTopic = deskSnap.data.topics.find((t) => t.id === "topic-interview");
-    const waitingWorker = interviewTopic?.workers[0];
-    assert.equal(waitingWorker?.workerState, "waiting_user", "worker must enter waiting_user");
-    assert.equal(waitingWorker?.lastReceipt?.status, "waiting_user");
-    assert(waitingWorker?.lastReceipt?.needs_user_input, "needs_user_input must be recorded");
+      await snap(page, "01-waiting-user-decision.png");
 
-    await snap(page, "01-waiting-user-decision.png");
+      // Direct typing in bottom composer automatically answers and collapses NEED_DECISION card!
+      await deskUi.sendChatMessage("方案 A：高并发限流与熔断深度剖析");
+      await decisionCard.waitFor({ state: "detached", timeout: 10_000 });
+      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]', {
+        state: "attached",
+      });
 
-    await page.getByTestId(`rail-decision-option-${attentionId}-0`).click();
-    await page.getByTestId(`rail-decision-submit-${attentionId}`).click();
-    await decisionCard.waitFor({ state: "detached", timeout: 10_000 });
+      // Wait for worker completion & quiet sidebar unread dot (no mandatory review sign-off card!)
+      await page
+        .locator(`[data-testid="nav-worker-${waitingWorker.id}"][data-worker-state="done"]`)
+        .waitFor({ state: "visible", timeout: 15_000 });
+      await page
+        .locator(`[data-testid="nav-worker-${waitingWorker.id}"][data-unread="true"]`)
+        .waitFor({ state: "visible", timeout: 10_000 });
+      assert.equal(
+        await page.locator('[data-attention-type="READY_FOR_REVIEW"]').count(),
+        0,
+        "finished worker must never render an OA review sign-off card",
+      );
 
-    const reviewCard = page.locator('[data-attention-type="READY_FOR_REVIEW"]').first();
-    await reviewCard.waitFor({ state: "visible", timeout: 10_000 });
+      const planPath = join(interviewDir, "notes", "plan.md");
+      assert(existsSync(planPath), "notes/plan.md must be written after decision resume");
+      const planText = await readFile(planPath, "utf8");
+      assert(planText.includes("方案 A"), "resumed worker must apply chosen option A");
 
-    const planPath = join(interviewDir, "notes", "plan.md");
-    assert(existsSync(planPath), "notes/plan.md must be written after decision resume");
-    const planText = await readFile(planPath, "utf8");
-    assert(planText.includes("方案 A"), "resumed worker must apply chosen option A");
+      const afterDecision = await apiJson(runningA.origin, token, "/api/v1/desk");
+      const resumedWorker = afterDecision.data.topics
+        .find((t) => t.id === "topic-interview")
+        ?.workers.find((w) => w.id === waitingWorker.id);
+      assert.equal(resumedWorker?.workerState, "done", "worker must complete cleanly after reply");
 
-    const afterDecision = await apiJson(runningA.origin, token, "/api/v1/desk");
-    const resumedWorker = afterDecision.data.topics
-      .find((t) => t.id === "topic-interview")
-      ?.workers.find((w) => w.id === waitingWorker.id);
-    assert.equal(resumedWorker?.workerState, "done", "worker must complete cleanly after decision");
+      // Entering coworker auto-clears unread dot
+      await page.getByTestId(`nav-worker-${waitingWorker.id}`).click();
+      await page.waitForSelector(
+        `[data-testid="nav-worker-${waitingWorker.id}"][data-unread="false"]`,
+        { timeout: 10_000 },
+      );
+      await page.getByTestId("nav-secretary").click();
 
-    await page.locator('[data-testid^="rail-resolve-"]').first().click();
-    await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
+      return "NEED_DECISION -> answered directly via bottom composer -> card auto-collapsed -> resumed to done + notes/plan.md written";
+    },
+  );
 
-    return "NEED_DECISION -> option 0 submitted -> resumed to done + notes/plan.md written + rail cleared";
-  });
-
-  // Check 2: Mid-flight steer & callback preemption (zero 409 blocking, <500ms) (absorbs p5 Check 2).
+  // Check 2: Mid-flight steer & callback preemption (zero 409 blocking, <500ms).
   await runCheck(2, "Mid-flight steer & callback preemption (0 409, <500ms)", async () => {
     runningSteer = await startChild(dbPathSteer, token, fixtureSteer.env);
 
@@ -526,17 +544,15 @@ try {
       { timeoutMs: 10_000, intervalMs: 80, label: "preempted reply and preserved callback" },
     );
 
-    // Verify rendered timeline in Chromium preserves both steer + callback preemption without error banner.
+    // Verify rendered single stream in Chromium preserves both steer + callback preemption without error banner.
     const pageSteer = await context.newPage();
     try {
       await loginDeskPage(pageSteer, runningSteer.origin, token);
+      await pageSteer.getByTestId("stream-timeline").waitFor({ state: "visible", timeout: 10_000 });
       await pageSteer
-        .getByTestId("secretary-timeline")
+        .locator('[data-has-updates="true"]')
+        .first()
         .waitFor({ state: "visible", timeout: 10_000 });
-      await pageSteer.locator('[data-testid^="desk-updates-bar-"]').first().waitFor({
-        state: "visible",
-        timeout: 10_000,
-      });
       assert.equal(
         await pageSteer.getByTestId("desk-error-banner").count(),
         0,
@@ -561,17 +577,15 @@ try {
     return `first=${first.ms}ms, mid-flight steer=${steered.ms}ms (0 409), callback preempt=${preempt.ms}ms, both intents preserved`;
   });
 
-  // Check 3: Transient failure auto-retry (cap 1) + Watchdog stall red card + takeover mutual exclusion (absorbs p4 Check 2).
+  // Check 3: Transient failure auto-retry (cap 1) + Watchdog stall anomaly bar + takeover mutual exclusion.
   await runCheck(
     3,
-    "Transient auto-retry (cap 1) + Watchdog stall red card + takeover mutual exclusion",
+    "Transient auto-retry (cap 1) + Watchdog STALLED_OR_ERROR bar + takeover mutual exclusion",
     async () => {
       // 3a) Transient upstream 500 -> Secretary self-judges and auto-retries ONCE cleanly.
       const barsBefore = await page.locator('[data-testid^="dispatch-bar-"]').count();
-      await page.getByTestId("topic-selector").click();
-      await page.getByTestId("topic-option-topic-interview").click();
-      await page.getByTestId("desk-input").fill("模拟可恢复异常：补充一份高并发限流与缓存压测清单");
-      await page.getByTestId("desk-send-btn").click();
+      await deskUi.selectTopic("topic-interview");
+      await deskUi.sendChatMessage("模拟可恢复异常：补充一份高并发限流与缓存压测清单");
 
       await page.waitForFunction(
         (beforeCount) => {
@@ -579,42 +593,44 @@ try {
           const hasAutoRetryBar =
             bars.length >= beforeCount + 2 &&
             bars.some((b) => (b.textContent ?? "").includes("自动重试："));
-          const hasReview = Boolean(
-            document.querySelector('[data-attention-type="READY_FOR_REVIEW"]'),
+          const workerDone = Boolean(
+            document.querySelector('[data-testid^="nav-worker-"][data-worker-state="done"]'),
           );
-          return hasAutoRetryBar && hasReview;
+          return hasAutoRetryBar && workerDone;
         },
         barsBefore,
-        { timeout: 10_000 },
+        { timeout: 12_000 },
       );
 
       assert.equal(transientFailCount, 1, "transient upstream 500 must fail exactly once");
       assert.equal(autoRetryDispatchCount, 1, "auto-retry dispatch must be capped at 1");
+      assert.equal(
+        await page.getByTestId("desk-right-rail").getAttribute("data-empty"),
+        "true",
+        "recovered worker completion stays quiet in De-OA rail",
+      );
 
-      await page.locator('[data-testid^="rail-resolve-"]').first().click();
-      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
-
-      // 3b) Hanging Worker -> Watchdog idle/hard timeout -> STALLED_OR_ERROR red card.
-      await page.getByTestId("topic-selector").click();
-      await page.getByTestId("topic-option-topic-research").click();
-      await page.getByTestId("desk-input").fill("模拟卡死：执行长时间阻塞调研任务");
-      await page.getByTestId("desk-send-btn").click();
+      // 3b) Hanging Worker -> Watchdog idle/hard timeout -> STALLED_OR_ERROR anomaly bar + DecisionInbox entry.
+      await deskUi.selectTopic("topic-research");
+      await deskUi.sendChatMessage("模拟卡死：执行长时间阻塞调研任务");
 
       const stalledCard = page.locator('[data-attention-type="STALLED_OR_ERROR"]').first();
       await stalledCard.waitFor({ state: "visible", timeout: 10_000 });
       const stalledCardAttr = await stalledCard.getAttribute("data-testid");
-      const stalledAttentionId = stalledCardAttr?.replace("attention-item-", "");
+      const stalledAttentionId = stalledCardAttr?.replace("attention-card-", "");
       assert(stalledAttentionId, "STALLED_OR_ERROR attention id required");
 
       await page
-        .getByTestId(`rail-dismiss-${stalledAttentionId}`)
+        .getByTestId(`dismiss-attention-${stalledAttentionId}`)
         .waitFor({ state: "visible", timeout: 5_000 });
       await page
-        .getByTestId(`rail-retry-${stalledAttentionId}`)
+        .getByTestId(`retry-attention-${stalledAttentionId}`)
+        .waitFor({ state: "visible", timeout: 5_000 });
+      await page
+        .getByTestId(`decision-inbox-item-${stalledAttentionId}`)
         .waitFor({ state: "visible", timeout: 5_000 });
       await page.waitForFunction(() => {
-        const text =
-          document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "";
+        const text = document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "";
         return text.includes("超时已自动中止") && text.includes("重新派发");
       });
 
@@ -627,15 +643,19 @@ try {
 
       await snap(page, "03-watchdog-stalled.png");
 
-      await page.getByTestId(`rail-dismiss-${stalledAttentionId}`).click();
-      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]');
+      await page.getByTestId(`dismiss-attention-${stalledAttentionId}`).click();
+      await page.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]', {
+        state: "attached",
+      });
 
       // 3c) Direct human foreground message on stalled worker settles cleanly to done and silences watchdog.
       await page.getByTestId(`nav-worker-${researchWorker.id}`).click();
-      await page.getByTestId("worker-control-bar").waitFor({ state: "visible", timeout: 10_000 });
-      await page.getByTestId("desk-input").fill("旁路接管：先停下自动调研，由我直接接手");
-      await page.getByTestId("desk-send-btn").click();
-      await page.waitForSelector('[data-testid="worker-control-bar"][data-worker-state="done"]', {
+      await page.waitForSelector(
+        `[data-testid="desk-topbar"][data-active-thread="${researchWorker.id}"]`,
+        { timeout: 10_000 },
+      );
+      await deskUi.sendChatMessage("旁路接管：先停下自动调研，由我直接接手");
+      await page.waitForSelector('[data-testid="desk-topbar"][data-worker-state="done"]', {
         timeout: 10_000,
       });
 
@@ -652,11 +672,11 @@ try {
         ?.workers.find((w) => w.id === researchWorker.id);
       assert.equal(afterWorker?.workerState, "done");
 
-      return "transient 500 auto-retry (1x) -> watchdog STALLED_OR_ERROR card -> human foreground turn settled to done without watchdog pollution";
+      return "transient 500 auto-retry (1x) -> watchdog STALLED_OR_ERROR bar -> human foreground turn settled to done without watchdog pollution";
     },
   );
 
-  // Check 4: Real SIGKILL server crash & restart orphan reconciliation (absorbs p4 Check 3).
+  // Check 4: Real SIGKILL server crash & restart orphan reconciliation.
   await runCheck(4, "Real SIGKILL server crash & restart orphan reconciliation", async () => {
     runningB1 = await startChild(dbPathB, token, {
       ...fixture.env,
@@ -691,7 +711,6 @@ try {
       },
       { timeoutMs: 8_000, intervalMs: 50, label: "worker entering running state before SIGKILL" },
     );
-    // Allow background run setup transaction to commit before hard kill.
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 180));
 
     // Hard-kill server without graceful stop() hook.
@@ -744,7 +763,7 @@ try {
       await pageB.waitForFunction(
         () => {
           const timeline =
-            document.querySelector('[data-testid="secretary-timeline"]')?.textContent ?? "";
+            document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "";
           return timeline.includes("因服务重启已中断");
         },
         null,
@@ -752,7 +771,7 @@ try {
       );
 
       assert.equal(
-        await pageB.locator('[data-worker-status="running"]').count(),
+        await pageB.locator('[data-worker-state="running"]').count(),
         0,
         "zero zombie running indicators allowed in UI after restart",
       );

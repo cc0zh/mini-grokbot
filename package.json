@@ -23,6 +23,7 @@
     "build": "tsc && vite build",
     "start": "node --env-file-if-exists=.env dist/transport/server.js",
     "dev": "vite",
+    "dev:ui": "node scripts/dev-ui.mjs",
     "preview": "vite preview",
     "pretest": "pnpm run build",
     "test": "node scripts/verify-desk.mjs",
@@ -41,14 +42,10 @@
     "trace": "node scripts/replay-trace.mjs"
   },
   "dependencies": {
-    "@base-ui/react": "^1.9.0",
     "@earendil-works/pi-agent-core": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
     "@hono/node-server": "^2.1.11",
-    "cmdk": "^1.1.1",
     "hono": "^4.13.23",
-    "lucide-react": "^1.86.0",
-    "motion": "^15.0.1",
     "react": "^19",
     "react-dom": "^19",
     "react-markdown": "10",
@@ -58,13 +55,11 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",
-    "@tailwindcss/vite": "^4",
     "@types/node": "^22.19.0",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6",
     "playwright-core": "^1.65.2",
-    "tailwindcss": "^4",
     "typescript": "5.9.3",
     "vite": "^8"
   }

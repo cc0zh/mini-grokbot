@@ -1,49 +1,48 @@
-import { ArrowRight, Lock } from "lucide-react";
+"use client";
+
 import { useEffect, useRef, useState } from "react";
+import { Button } from "./ui/button.js";
+import { Icon } from "./ui/icons.js";
 
 export function AccessEntry({
   denied,
   onSubmit,
 }: {
-  denied: boolean;
-  onSubmit: (credential: string) => void;
+  readonly denied: boolean;
+  readonly onSubmit: (credential: string) => void;
 }) {
   const [credential, setCredential] = useState("");
-  const input = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (denied) input.current?.focus();
+    if (denied) inputRef.current?.focus();
   }, [denied]);
 
   return (
-    <main className="grid min-h-full place-items-center bg-background p-6">
+    <main className="desk-auth">
+      <style href="ui-desk-access-entry" precedence="default">
+        {css}
+      </style>
       <form
-        className="apple-vibrancy-sheet apple-fade-in w-full max-w-[22rem] rounded-2xl border border-border p-7"
+        className="desk-auth__card"
         onSubmit={(event) => {
           event.preventDefault();
           if (credential.trim()) onSubmit(credential.trim());
         }}
       >
-        <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3.5 grid size-11 place-items-center rounded-2xl bg-secondary text-foreground">
-            <Lock size={18} strokeWidth={1.8} />
+        <div className="desk-auth__head">
+          <div className="desk-auth__icon">
+            <Icon name="lock" size={17} />
           </div>
-          <h1 className="text-title font-semibold tracking-[-0.02em] text-foreground">
-            打开 AI 指挥台
-          </h1>
-          <p className="mt-1 text-caption text-muted-foreground">
-            本地私有会话 · 输入访问凭证以解锁
-          </p>
+          <h1 className="desk-auth__title">打开 AI 指挥台</h1>
+          <p className="desk-auth__sub">本地私有会话 · 输入访问凭证以解锁</p>
         </div>
 
-        <label
-          htmlFor="access-token"
-          className="block text-caption font-medium text-muted-foreground"
-        >
+        <label htmlFor="access-token" className="desk-auth__label">
           访问凭证
         </label>
         <input
-          ref={input}
+          ref={inputRef}
           id="access-token"
           type="password"
           autoComplete="off"
@@ -53,28 +52,40 @@ export function AccessEntry({
           aria-invalid={denied || undefined}
           aria-describedby={denied ? "access-error" : undefined}
           onChange={(event) => setCredential(event.currentTarget.value)}
-          className="mt-1.5 block w-full rounded-xl border border-input bg-background/80 px-3.5 py-2.5 text-body-sm text-foreground placeholder:text-faint-foreground transition focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
+          className="desk-auth__input"
         />
 
         {denied ? (
-          <p
-            id="access-error"
-            className="mt-2 text-caption font-medium text-destructive"
-            role="alert"
-          >
+          <p id="access-error" role="alert" className="desk-auth__error">
             访问凭证不对，请重新输入。
           </p>
         ) : null}
 
-        <button
+        <Button
           type="submit"
+          variant="primary"
+          size="md"
           disabled={!credential.trim()}
-          className="apple-press mt-5 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-primary px-4 py-2.5 text-body-sm font-medium text-primary-foreground hover:bg-primary-hover disabled:bg-primary-disabled disabled:text-muted-foreground"
+          className="desk-auth__submit"
         >
           <span>进入工作台</span>
-          <ArrowRight size={15} />
-        </button>
+          <Icon name="arrow-right" size={14} />
+        </Button>
       </form>
     </main>
   );
 }
+
+const css = /* css */ `
+.desk-auth { display: grid; min-height: 100%; place-items: center; padding: 24px; background: var(--aui-canvas); color: var(--aui-ink); }
+.desk-auth__card { width: 100%; max-width: 348px; padding: 26px 24px 22px; border-radius: 14px; background: var(--aui-surface); box-shadow: var(--aui-shadow-popover); display: flex; flex-direction: column; }
+.desk-auth__head { display: flex; flex-direction: column; align-items: center; text-align: center; margin-bottom: 20px; }
+.desk-auth__icon { display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 12px; border-radius: 11px; background: var(--surface-2); color: var(--aui-ink-strong); }
+.desk-auth__title { margin: 0; font-size: 17px; font-weight: 600; color: var(--aui-ink-strong); }
+.desk-auth__sub { margin: 5px 0 0; font-size: 12.5px; color: var(--aui-muted); }
+.desk-auth__label { font-size: 12px; font-weight: 500; color: var(--aui-muted); margin-bottom: 6px; }
+.desk-auth__input { width: 100%; height: 36px; padding: 0 11px; border: 0; border-radius: 8px; background: var(--surface-1); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); color: var(--aui-ink); font: inherit; font-size: 13px; outline: none; }
+.desk-auth__input:focus { box-shadow: inset 0 0 0 1px var(--aui-ink); }
+.desk-auth__error { margin: 8px 0 0; font-size: 12px; font-weight: 500; color: var(--aui-danger); }
+.desk-auth__submit { margin-top: 18px; width: 100%; }
+`;
