@@ -156,6 +156,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         "secretary-coworker-empirical",
         "snapshot-isolation-and-merge",
         "workflow-arena-and-tdd",
+        "workflow-predecessor-seeding",
       ],
       `改动 ${file}`,
       allCaseSet,
@@ -215,7 +216,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     if (/workflow/.test(file)) {
       addSelections(
         caseMap,
-        ["workflow-arena-and-tdd", "snapshot-isolation-and-merge"],
+        ["workflow-arena-and-tdd", "workflow-predecessor-seeding", "snapshot-isolation-and-merge"],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -242,6 +243,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "receipt-and-ask-relay",
           "snapshot-isolation-and-merge",
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
           "workspace-and-escalation",
         ],
         `改动 ${file}`,
@@ -262,7 +264,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["receipt-and-ask-relay", "coworker-subagent-and-rewind", "kernel-steer-and-handoff"],
+        [
+          "receipt-and-ask-relay",
+          "coworker-subagent-and-rewind",
+          "kernel-steer-and-handoff",
+          "workflow-predecessor-seeding",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -285,6 +292,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "coworker-subagent-and-rewind",
           "empirical-settlement-and-seeding",
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -304,6 +312,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         caseMap,
         [
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
           "snapshot-isolation-and-merge",
           "empirical-settlement-and-seeding",
         ],
@@ -425,7 +434,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["snapshot-isolation-and-merge", "workflow-arena-and-tdd", "coworker-subagent-and-rewind"],
+        [
+          "snapshot-isolation-and-merge",
+          "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
+          "coworker-subagent-and-rewind",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -436,7 +450,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allPbtSet,
       );
-      addSelections(caseMap, ["workflow-arena-and-tdd"], `改动 ${file}`, allCaseSet);
+      addSelections(
+        caseMap,
+        ["workflow-arena-and-tdd", "workflow-predecessor-seeding"],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     } else if (/receipt|mailbox/.test(file)) {
       addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
       addSelections(
@@ -507,6 +526,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "kernel-steer-and-handoff",
           "snapshot-isolation-and-merge",
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
           "receipt-and-ask-relay",
           "trace-replay",
         ],
@@ -609,6 +629,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "secretary-coworker-empirical",
           "receipt-and-ask-relay",
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
           "dual-layer-memory",
           "workspace-and-escalation",
           "empirical-settlement-and-seeding",
@@ -734,6 +755,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         caseMap,
         [
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
           "snapshot-isolation-and-merge",
           "empirical-settlement-and-seeding",
         ],
@@ -771,7 +793,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["receipt-and-ask-relay", "coworker-subagent-and-rewind", "kernel-steer-and-handoff"],
+        [
+          "receipt-and-ask-relay",
+          "coworker-subagent-and-rewind",
+          "kernel-steer-and-handoff",
+          "workflow-predecessor-seeding",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -806,6 +833,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "receipt-and-ask-relay",
           "coworker-subagent-and-rewind",
           "workflow-arena-and-tdd",
+          "workflow-predecessor-seeding",
           "workspace-and-escalation",
           "budget-overflow-continuation",
         ],
@@ -830,6 +858,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         "server-static",
         "snapshot-isolation-and-merge",
         "workflow-arena-and-tdd",
+        "workflow-predecessor-seeding",
       ],
       `改动 ${file}`,
       allCaseSet,
@@ -952,7 +981,11 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
 
   expectRoute("src/governance/workflow-kernel.ts", {
     pbt: ["workflow-dag-invariants", "fractal-snapshot-invariants"],
-    cases: ["workflow-arena-and-tdd", "snapshot-isolation-and-merge"],
+    cases: [
+      "workflow-arena-and-tdd",
+      "workflow-predecessor-seeding",
+      "snapshot-isolation-and-merge",
+    ],
   });
   expectRoute("src/state/snapshot-store.ts", {
     pbt: ["fractal-snapshot-invariants", "subagent-attenuation-invariants"],

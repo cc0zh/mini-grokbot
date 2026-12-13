@@ -17,6 +17,7 @@ import {
 } from "../governance/ask-relay-kernel.js";
 import { AttentionPolicy } from "../governance/execution-policies.js";
 import type { TurnKernel } from "../governance/turn-kernel.js";
+import { WorkflowKernel } from "../governance/workflow-kernel.js";
 
 type ParentNoticePayload = ReturnType<typeof TurnKernel.reduceTurnCompletion>["parentNotice"];
 
@@ -28,17 +29,39 @@ const SESSION_READ_LIST_CHAR_LIMIT = 600;
 const SESSION_READ_PAGE_CHAR_LIMIT = 2400;
 const MAX_RECEIPT_LINEAGE_HOPS = 4;
 
+function isSameWorkflowUpstreamAllowed(
+  ctx: DeskRuntimeContext,
+  ownerWorker: WorkerSession,
+  actorThreadId: string,
+  actorTopicId: string,
+): boolean {
+  if (ownerWorker.topicId !== actorTopicId) return false;
+  const actorWorker = ctx.store.getWorkerSession(actorThreadId);
+  if (!actorWorker || actorWorker.topicId !== actorTopicId) return false;
+  const runId = actorWorker.workflowRunId;
+  if (!runId || ownerWorker.workflowRunId !== runId) return false;
+  const wfRun = ctx.store.workflows.getById(runId);
+  if (!wfRun || wfRun.topicId !== actorTopicId) return false;
+  return WorkflowKernel.isUpstreamWorkflowThread({
+    blueprint: wfRun.blueprint,
+    nodeStates: wfRun.nodeStates,
+    actorThreadId,
+    ownerThreadId: ownerWorker.id,
+    actorNodeId: actorWorker.workflowNodeId,
+  });
+}
+
 function isWorkerReceiptLineageAllowed(
   ctx: DeskRuntimeContext,
   ownerWorker: WorkerSession | null,
   actorThreadId: string,
   actorTopicId: string | null,
 ): boolean {
-  if (!ownerWorker || !actorTopicId) return false;
+  if (!ownerWorker || !actorTopicId || ownerWorker.topicId !== actorTopicId) return false;
   let cur: WorkerSession | null = ownerWorker;
   const visited = new Set<string>();
   for (let hop = 0; hop <= MAX_RECEIPT_LINEAGE_HOPS && cur; hop += 1) {
-    if (visited.has(cur.id)) return false;
+    if (visited.has(cur.id)) break;
     visited.add(cur.id);
     if (cur.topicId !== actorTopicId) return false;
     if (cur.id === actorThreadId) return true;
@@ -46,10 +69,10 @@ function isWorkerReceiptLineageAllowed(
       const parent = ctx.store.getWorkerSession(actorThreadId);
       return Boolean(parent && parent.topicId === actorTopicId);
     }
-    if (!cur.parentThreadId) return false;
+    if (!cur.parentThreadId) break;
     cur = ctx.store.getWorkerSession(cur.parentThreadId);
   }
-  return false;
+  return isSameWorkflowUpstreamAllowed(ctx, ownerWorker, actorThreadId, actorTopicId);
 }
 
 export function inspectReceiptForActor(
@@ -61,8 +84,13 @@ export function inspectReceiptForActor(
     input: InspectReceiptInput;
   },
 ): unknown {
+  const normalizedReceiptId = params.input.receiptId.trim().replace(/^#+/, "");
+  const normalizedInput: InspectReceiptInput = {
+    ...params.input,
+    receiptId: normalizedReceiptId,
+  };
   return ctx.store.transaction(() => {
-    const rec = ctx.store.receipts.getById(params.input.receiptId);
+    const rec = ctx.store.receipts.getById(normalizedReceiptId);
     if (!rec) return { ok: false, code: "receipt_not_found" };
     const ownerWorker = ctx.store.getWorkerSession(rec.threadId);
     if (params.actorRole !== "secretary") {
@@ -80,7 +108,7 @@ export function inspectReceiptForActor(
       }
     }
     const topic = ownerWorker ? ctx.store.getTopic(ownerWorker.topicId) : null;
-    return ctx.store.receipts.inspect(params.input, topic?.workspacePath ?? null);
+    return ctx.store.receipts.inspect(normalizedInput, topic?.workspacePath ?? null);
   }, "BEGIN");
 }
 

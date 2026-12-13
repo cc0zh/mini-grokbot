@@ -22,6 +22,7 @@ import {
   TREE_HASH_EXEC_TOOL_SET,
   type WorkspaceManifest,
 } from "../contracts/index.js";
+import { resolveRecordedExecutionFileSha } from "./receipt-read-seeding.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
@@ -327,7 +328,8 @@ export const ReceiptStore = Object.freeze({
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     );
     const records: ToolReceiptRecord[] = [];
-    for (const exec of input.executions) {
+    for (let execIdx = 0; execIdx < input.executions.length; execIdx += 1) {
+      const exec = input.executions[execIdx] as ToolExecutionCapture;
       const receiptId = `r_${runShort}_${exec.seq}`;
       const argsSummary = summarizeToolArgs(exec.args);
       const inspectable = extractInspectableText(exec.rawOutput);
@@ -336,10 +338,14 @@ export const ReceiptStore = Object.freeze({
         inspectable.length === 0 ? 0 : inspectable.replace(/\r\n/g, "\n").split("\n").length;
       const outputBlobId = writeBlobText(blobDir, inspectable);
       const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, execRoot);
-      const fileSha256 =
-        TREE_HASH_EXEC_TOOL_SET.has(exec.toolName) && exec.postExecTreeSha256
-          ? exec.postExecTreeSha256
-          : fileInfo.fileSha256;
+      const fileSha256 = resolveRecordedExecutionFileSha({
+        exec,
+        execIdx,
+        executions: input.executions,
+        inspectable,
+        execRoot,
+        fallbackFileSha256: fileInfo.fileSha256,
+      });
       const replayText = buildReceiptReplayText({
         receiptId,
         toolName: exec.toolName,
