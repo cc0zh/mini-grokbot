@@ -443,18 +443,22 @@ try {
         .locator('[data-testid^="memory-item-"]', { hasText: "STAR 法则重构高并发项目经历" })
         .first();
       await expCard.waitFor({ state: "visible" });
-      await expCard.locator('[data-testid^="drawer-edit-memory-"]').click();
-      await expCard
-        .locator('[data-testid^="memory-edit-summary-"]')
-        .fill("STAR 法则量化 QPS 与 P99");
-      await expCard.locator('[data-testid^="memory-edit-save-"]').click();
+      const expTestId = await expCard.getAttribute("data-testid");
+      assert(expTestId, "expected experience memory card data-testid");
+      const expMemoryId = expTestId.replace("memory-item-", "");
+      await page.getByTestId(`drawer-edit-memory-${expMemoryId}`).click();
+      const editSummaryInput = page.getByTestId(`memory-edit-summary-${expMemoryId}`);
+      await editSummaryInput.waitFor({ state: "visible" });
+      await editSummaryInput.fill("STAR 法则量化 QPS 与 P99");
+      await page.getByTestId(`memory-edit-save-${expMemoryId}`).click();
+      await editSummaryInput.waitFor({ state: "detached" });
 
       const updatedCard = page
         .locator('[data-testid^="memory-item-"]', { hasText: "STAR 法则量化 QPS 与 P99" })
         .first();
       await updatedCard.waitFor({ state: "visible" });
 
-      const pinBtn = updatedCard.locator('[data-testid^="drawer-pin-memory-"]');
+      const pinBtn = page.getByTestId(`drawer-pin-memory-${expMemoryId}`);
       await pinBtn.click();
       await pinBtn.waitFor({ state: "detached" });
 
