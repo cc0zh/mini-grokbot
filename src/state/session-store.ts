@@ -580,9 +580,16 @@ export class SessionStore {
     if (input.reuseLatestUserMessage) {
       const latestMsg = stmt(
         this.db,
-        "SELECT id, role, sender_kind, text, created_at FROM messages WHERE thread_id = ? ORDER BY position DESC LIMIT 1",
+        `SELECT m.id, m.role, m.sender_kind, m.text, m.created_at,
+                EXISTS (SELECT 1 FROM runs r WHERE r.thread_id = m.thread_id AND r.input_message_id = m.id) AS claimed
+         FROM messages m WHERE m.thread_id = ? ORDER BY m.position DESC LIMIT 1`,
       ).get(input.threadId);
-      if (latestMsg && latestMsg.role === "user" && decodeText(latestMsg.text) === input.userText) {
+      if (
+        latestMsg &&
+        latestMsg.role === "user" &&
+        Number(latestMsg.claimed) === 0 &&
+        decodeText(latestMsg.text) === input.userText
+      ) {
         inputMessage = userMessageSchema.parse({
           author: "user",
           id: latestMsg.id,

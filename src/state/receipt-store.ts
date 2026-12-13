@@ -153,6 +153,7 @@ function mapReceiptRow(row: Record<string, unknown>): ToolReceiptReplayRow {
     receiptId: String(row.receipt_id),
     threadId: String(row.thread_id),
     runId: String(row.run_id),
+    inputMessageId: row.input_message_id as string | null | undefined,
     seq: Number(row.seq),
     toolName: String(row.tool_name),
     argsSummary: decodeText(row.args_summary as SQLOutputValue | undefined),
@@ -452,9 +453,11 @@ export const ReceiptStore = Object.freeze({
   listReplayReceipts(db: DatabaseSync, threadId: string): ToolReceiptReplayRow[] {
     const rows = stmt(
       db,
-      `SELECT * FROM tool_receipts
-       WHERE thread_id = ? AND folded = 0
-       ORDER BY rowid ASC`,
+      `SELECT tr.*, r.input_message_id
+       FROM tool_receipts tr
+       LEFT JOIN runs r ON r.thread_id = tr.thread_id AND r.id = tr.run_id
+       WHERE tr.thread_id = ? AND tr.folded = 0
+       ORDER BY tr.rowid ASC`,
     ).all(threadId);
     return rows.map((row) => mapReceiptRow(row as Record<string, unknown>));
   },

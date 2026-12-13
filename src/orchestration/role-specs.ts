@@ -62,6 +62,19 @@ function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   return parts.join(" | ");
 }
 
+function excludeCurrentTurnInputMessage(
+  rawMsgs: readonly Message[],
+  turn: Pick<EngineTurnDescriptor, "inputMessageId" | "inputText">,
+): readonly Message[] {
+  if (turn.inputMessageId) {
+    return rawMsgs.filter((m) => m.id !== turn.inputMessageId);
+  }
+  const last = rawMsgs.at(-1);
+  return last && last.author === "user" && last.text === turn.inputText
+    ? rawMsgs.slice(0, -1)
+    : rawMsgs;
+}
+
 function countOkToolExecutions(
   toolExecutions: readonly ToolExecutionCapture[] | undefined,
 ): number {
@@ -513,11 +526,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         const rawMsgs = ctx.store.sessions
           .listMessagesSinceHandoffBoundary(worker.id)
           .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
-        const last = rawMsgs.at(-1);
-        const history =
-          last && last.author === "user" && last.text === turn.inputText
-            ? rawMsgs.slice(0, -1)
-            : rawMsgs;
+        const history = excludeCurrentTurnInputMessage(rawMsgs, turn);
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
         const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
         const recalled = recallMemoryForPrompt(ctx, topic.id, activeSnapshot?.id ?? null);

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_IDS } from "../../../dist/contracts/index.js";
 import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { CompactionPolicy } from "../../../dist/governance/content-policies.js";
 import { DeskEventBus, EventCursorResetError } from "../../../dist/orchestration/desk-events.js";
+import { evaluateSessionCompaction } from "../../../dist/orchestration/session-handoff.js";
 import { buildContextWindowTelemetry } from "../../../dist/runtime/context-telemetry.js";
 import {
   assemblePromptEnvelope,
@@ -18,6 +22,8 @@ import {
 import { buildSituationXml } from "../../../dist/runtime/desk-prompt-parts.js";
 import { createTurnThinkSplitter } from "../../../dist/runtime/session-loop.js";
 import { getToolSchemaMeta } from "../../../dist/runtime/tools.js";
+import { openDatabase } from "../../../dist/state/db.js";
+import { DeskStore } from "../../../dist/state/desk-store.js";
 import {
   parseDeskDispatchMessage as parseDeskDispatch,
   parseDeskUpdatesMessage as parseDeskUpdates,
@@ -521,10 +527,399 @@ function verifySituationXmlAndWorkflowPromptInvariants() {
   }
 }
 
+function assertValidAgentMessageAlternation(messages) {
+  let prevRole = null;
+  let pendingToolCallId = null;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (pendingToolCallId !== null) {
+      assert.equal(m.role, "toolResult", `toolCall at ${i - 1} must be followed by toolResult`);
+      assert.equal(m.toolCallId, pendingToolCallId, "toolResult must match preceding toolCallId");
+      pendingToolCallId = null;
+      prevRole = "toolResult";
+      continue;
+    }
+    if (m.role === "user") {
+      assert(
+        prevRole === null || prevRole === "assistant",
+        `user at ${i} cannot follow ${prevRole}`,
+      );
+      prevRole = "user";
+    } else if (m.role === "assistant") {
+      const hasToolCall = Array.isArray(m.content) && m.content.some((c) => c.type === "toolCall");
+      assert(
+        prevRole === "user" || prevRole === "toolResult",
+        `assistant at ${i} must follow user or toolResult, got ${prevRole}`,
+      );
+      if (hasToolCall) {
+        const tc = m.content.find((c) => c.type === "toolCall");
+        assert(tc?.id, "toolCall block must carry non-empty id");
+        pendingToolCallId = tc.id;
+      }
+      prevRole = "assistant";
+    } else {
+      assert.fail(`unexpected standalone role ${m.role} at ${i}`);
+    }
+  }
+  assert.equal(pendingToolCallId, null, "historyMessages cannot end with an unpaired toolCall");
+  if (messages.length > 0) {
+    assert.equal(
+      messages.at(-1)?.role,
+      "assistant",
+      "non-empty historyMessages must end on assistant",
+    );
+  }
+}
+
+function verifyOrphanFailedRunReceiptsCompactionAndRewindInvariants() {
+  const dir = mkdtempSync(join(tmpdir(), "mgb-w4-orphan-pbt-"));
+  const expectedWorkerPromptHash = createHash("sha256").update(WORKER_SYSTEM_PROMPT).digest("hex");
+  const failReasons = [
+    "model_error",
+    "timeout",
+    "interrupted",
+    "context_overflow",
+    "model_output_truncated",
+  ];
+
+  try {
+    runProperty(
+      "orphan-failed-run-receipts-replay-compaction-and-rewind-invariants",
+      24,
+      (rng, idx) => ({
+        idx,
+        sameTextRetry: idx % 2 === 0,
+        failCodeA: failReasons[idx % failReasons.length],
+        failCodeB: failReasons[(idx + 1) % failReasons.length],
+        extraToolsA: 1 + (idx % 2),
+        tokenNoise: Math.floor(rng() * 9000) + 1000,
+      }),
+      (s) => {
+        const wsDir = join(dir, `ws-${s.idx}`);
+        mkdirSync(wsDir, { recursive: true });
+        const db = openDatabase(join(dir, `db-${s.idx}.sqlite`));
+        const store = new DeskStore(db, dir);
+        try {
+          store.ensureSecretarySession();
+          const topic = store.createTopic({
+            title: `W4-Topic-${s.idx}`,
+            workspacePath: wsDir,
+            capabilityPackIds: [...CAPABILITY_PACK_IDS],
+            autoDispatch: true,
+          });
+          const worker = store.createWorkerSession({
+            topicId: topic.id,
+            name: `Worker-${s.idx}`,
+            workerState: "running",
+          });
+          store.tasks.ensure({
+            taskId: worker.id,
+            originSessionId: "secretary",
+            originText: "Initial W4 Task",
+          });
+
+          // Run 1: executes read + write + long script (>800B -> CAS #r_ stub), then FAILS (no assistant row)
+          const fileA = `mod_a_${s.idx}.mjs`;
+          writeFileSync(join(wsDir, fileA), `export const v = ${s.tokenNoise};\n`, "utf8");
+          const prompt1 = `执行阶段一任务 #${s.idx}`;
+          const preMsgId1 = store.appendUserMessage(worker.id, prompt1, "secretary");
+          const run1 = store.startRun({
+            threadId: worker.id,
+            submissionId: `sub-1-${s.idx}`,
+            userText: prompt1,
+            ownerKind: "secretary",
+            reuseLatestUserMessage: true,
+          });
+          assert.equal(run1.inputMessage.id, preMsgId1);
+
+          const longLogA = Array.from(
+            { length: 30 },
+            (_, line) => `LOG_A_${s.idx}_L${line + 1}_TOKEN_${s.tokenNoise}_PADDING_XXXX`,
+          ).join("\n");
+          const execs1 = [
+            {
+              seq: 1,
+              toolCallId: `call_a1_${s.idx}`,
+              toolName: "write_project_file",
+              args: { path: fileA, content: "ok" },
+              rawOutput: JSON.stringify({ ok: true, path: fileA }),
+              ok: true,
+              durationMs: 8,
+            },
+            {
+              seq: 2,
+              toolCallId: `call_a2_${s.idx}`,
+              toolName: "run_project_script",
+              args: { command: "node", args: ["check-a.mjs"] },
+              rawOutput: JSON.stringify({ ok: true, exitCode: 0, stdout: longLogA }),
+              ok: true,
+              durationMs: 19,
+            },
+            ...(s.extraToolsA > 1
+              ? [
+                  {
+                    seq: 3,
+                    toolCallId: `call_a3_${s.idx}`,
+                    toolName: "read_project_file",
+                    args: { path: fileA },
+                    rawOutput: JSON.stringify({ ok: true, content: "export const v = 1;" }),
+                    ok: true,
+                    durationMs: 4,
+                  },
+                ]
+              : []),
+          ];
+          // Simulate real-time onToolExecutionHook followed by onBeforeSettleInTx batch write (idempotent!)
+          for (const cap of execs1) {
+            store.receipts.recordTurnExecutions({
+              threadId: worker.id,
+              runId: run1.runId,
+              workspacePath: wsDir,
+              executions: [cap],
+            });
+          }
+          store.receipts.recordTurnExecutions({
+            threadId: worker.id,
+            runId: run1.runId,
+            workspacePath: wsDir,
+            executions: execs1,
+          });
+          store.failRun(worker.id, run1.runId, s.failCodeA);
+
+          assert.equal(
+            store.listMessages(worker.id).length,
+            1,
+            "failed Run must not pollute SQLite messages table with fake assistant rows",
+          );
+          const receiptsAfter1 = store.receipts.listReplayReceipts(worker.id);
+          assert.equal(
+            receiptsAfter1.length,
+            execs1.length,
+            "hook + settle writes must be idempotent",
+          );
+          assert(receiptsAfter1.every((r) => r.inputMessageId === run1.inputMessage.id));
+          const longReceipt1 = receiptsAfter1[1];
+          assert(longReceipt1.replayText.includes(`[receipt #${longReceipt1.receiptId}`));
+
+          // Run 2: continuation (either same-text retry without pre-append or new prompt)
+          const prompt2 = s.sameTextRetry ? prompt1 : `继续完成阶段二 #${s.idx}`;
+          if (!s.sameTextRetry) {
+            store.appendUserMessage(worker.id, prompt2, "secretary");
+          }
+          const run2 = store.startRun({
+            threadId: worker.id,
+            submissionId: `sub-2-${s.idx}`,
+            userText: prompt2,
+            ownerKind: "secretary",
+            reuseLatestUserMessage: true,
+          });
+          assert.notEqual(
+            run2.inputMessage.id,
+            run1.inputMessage.id,
+            "continuation Run must never steal failed Run input_message_id even on same-text retry",
+          );
+          assert.equal(store.listMessages(worker.id).length, 2);
+
+          // Verify role-specs slicing keeps Run 1 input_message_id and drops only Run 2 input_message_id
+          const rawActiveForRun2 = store.sessions
+            .listMessagesSinceHandoffBoundary(worker.id)
+            .filter((m) => m.id !== run2.inputMessage.id);
+          assert.deepEqual(
+            rawActiveForRun2.map((m) => m.id),
+            [run1.inputMessage.id],
+          );
+
+          const builtRun2 = buildWorkerUserPrompt({
+            history: rawActiveForRun2,
+            replayReceipts: receiptsAfter1,
+            hardRules: { global: [], topic: [] },
+            currentTask: prompt2,
+            systemPrompt: WORKER_SYSTEM_PROMPT,
+            tools: [],
+            contextWindow: 64_000,
+          });
+          assert.equal(
+            createHash("sha256").update(WORKER_SYSTEM_PROMPT).digest("hex"),
+            expectedWorkerPromptHash,
+          );
+          assertValidAgentMessageAlternation(builtRun2.historyMessages);
+          const serializedRun2 = JSON.stringify(builtRun2.historyMessages);
+          for (const rec of receiptsAfter1) {
+            assert(
+              serializedRun2.includes(rec.toolCallId),
+              `continuation historyMessages must replay toolCallId ${rec.toolCallId}`,
+            );
+          }
+          assert(serializedRun2.includes(`[receipt #${longReceipt1.receiptId}`));
+          assert(serializedRun2.includes("[本轮执行中断，以上为已落盘工具回执。]"));
+
+          // Complete Run 2 normally, then execute Run 3 which modifies rewound file & FAILS
+          store.completeRun({
+            threadId: worker.id,
+            runId: run2.runId,
+            replyText: "阶段二收尾完成。",
+          });
+
+          const rewoundFile = `rewound_bad_${s.idx}.mjs`;
+          writeFileSync(join(wsDir, rewoundFile), "export const bad = true;\n", "utf8");
+          const run3 = store.startRun({
+            threadId: worker.id,
+            submissionId: `sub-3-${s.idx}`,
+            userText: `误入歧途分支 #${s.idx}`,
+            ownerKind: "secretary",
+          });
+          const [rewoundReceipt] = store.receipts.recordTurnExecutions({
+            threadId: worker.id,
+            runId: run3.runId,
+            workspacePath: wsDir,
+            executions: [
+              {
+                seq: 1,
+                toolCallId: `call_bad_${s.idx}`,
+                toolName: "write_project_file",
+                args: { path: rewoundFile, content: "bad" },
+                rawOutput: JSON.stringify({ ok: true, path: rewoundFile }),
+                ok: true,
+                durationMs: 5,
+              },
+            ],
+          });
+          store.failRun(worker.id, run3.runId, s.failCodeB);
+
+          // Scenario 3: Checkpoint Rewind excludes Run 3's input_message_id
+          store.tasks.update([], worker.id, {
+            addRewoundGroup: {
+              checkpointId: `cp-${s.idx}`,
+              anchorMessageId: run2.inputMessage.id,
+              excludedMessageIds: [run3.inputMessage.id],
+            },
+          });
+
+          const taskMetaAfterRewind = store.tasks.get(worker.id);
+          const activeAfterRewind = store.sessions
+            .listMessagesSinceHandoffBoundary(worker.id)
+            .filter(
+              (m) =>
+                !taskMetaAfterRewind?.rewoundMessageGroups.some((g) =>
+                  g.excludedMessageIds.includes(m.id),
+                ),
+            );
+          const allReceipts = store.receipts.listReplayReceipts(worker.id);
+          const builtAfterRewind = buildWorkerUserPrompt({
+            history: activeAfterRewind,
+            replayReceipts: allReceipts,
+            hardRules: { global: [], topic: [] },
+            currentTask: "回滚后新分支继续",
+            systemPrompt: WORKER_SYSTEM_PROMPT,
+            tools: [],
+            contextWindow: 64_000,
+          });
+          assertValidAgentMessageAlternation(builtAfterRewind.historyMessages);
+          const serializedAfterRewind = JSON.stringify(builtAfterRewind.historyMessages);
+          assert(
+            serializedAfterRewind.includes(longReceipt1.receiptId),
+            "pre-checkpoint failed Run receipts must remain replayed after rewind",
+          );
+          assert.equal(
+            serializedAfterRewind.includes(rewoundFile),
+            false,
+            "rewound failed Run file must be excluded from historyMessages",
+          );
+          assert.equal(
+            serializedAfterRewind.includes(`call_bad_${s.idx}`),
+            false,
+            "rewound failed Run toolCallId must be excluded from historyMessages",
+          );
+
+          // Scenario 2: Session Compaction preserves Run 1 failed anchors, excludes rewound Run 3,
+          // keeps CAS inspect_receipt intact, and stops replaying pre-boundary receipts after roll!
+          const compacted = evaluateSessionCompaction(store, worker.id, {
+            thresholdTokens: 100,
+            force: true,
+            reason: "W4 滚动压缩验证",
+          });
+          assert(compacted?.shouldRoll);
+          assert(
+            compacted.summary.includes(fileA),
+            `compaction summary must retain failed Run modified file ${fileA}: ${compacted.summary}`,
+          );
+          assert(
+            compacted.summary.includes(`#${longReceipt1.receiptId}`),
+            `compaction summary must retain failed Run receipt anchor #${longReceipt1.receiptId}: ${compacted.summary}`,
+          );
+          assert.equal(
+            compacted.summary.includes(rewoundFile),
+            false,
+            "compaction summary must exclude rewound failed Run modified file",
+          );
+          assert.equal(
+            compacted.summary.includes(`#${rewoundReceipt.receiptId}`),
+            false,
+            "compaction summary must exclude rewound failed Run receipt anchor",
+          );
+
+          store.sessions.setHandoffBoundary(
+            worker.id,
+            compacted.summary,
+            compacted.keepFromMessageId,
+          );
+
+          // CAS Blob remains 100% inspectable after rolling compaction
+          const inspected = store.receipts.inspect(
+            { receiptId: longReceipt1.receiptId, grep: `TOKEN_${s.tokenNoise}` },
+            wsDir,
+          );
+          assert.equal(inspected.ok, true);
+          assert(inspected.content.includes(`LOG_A_${s.idx}_L15_TOKEN_${s.tokenNoise}`));
+
+          // Post-boundary turn must NOT replay pre-boundary tool receipts in historyMessages
+          const postBoundaryHistory = store.sessions
+            .listMessagesSinceHandoffBoundary(worker.id)
+            .filter(
+              (m) =>
+                !taskMetaAfterRewind?.rewoundMessageGroups.some((g) =>
+                  g.excludedMessageIds.includes(m.id),
+                ),
+            );
+          assert.equal(postBoundaryHistory.length, 0);
+          const builtPostBoundary = buildWorkerUserPrompt({
+            history: postBoundaryHistory,
+            replayReceipts: store.receipts.listReplayReceipts(worker.id),
+            handoffSummary: compacted.summary,
+            hardRules: { global: [], topic: [] },
+            currentTask: "压缩边界后继续执行",
+            systemPrompt: WORKER_SYSTEM_PROMPT,
+            tools: [],
+            contextWindow: 64_000,
+          });
+          assertValidAgentMessageAlternation(builtPostBoundary.historyMessages);
+          const hasAnyReplayedToolResult = builtPostBoundary.historyMessages.some(
+            (m) => m.role === "toolResult",
+          );
+          assert.equal(
+            hasAnyReplayedToolResult,
+            false,
+            "post-boundary historyMessages must not replay pre-boundary tool receipts",
+          );
+          assert(
+            JSON.stringify(builtPostBoundary.historyMessages).includes(longReceipt1.receiptId),
+            "post-boundary stablePrefix <handoff-summary> must still expose #r_ anchor",
+          );
+        } finally {
+          db.close();
+        }
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
 export default async function verifySseAndContextInvariants() {
   await verifyEventStreamBusCursorInvariants();
   verifyPrefixCacheAndProtocolFrameInvariants();
   verifyUnifiedPromptEnvelopeAndTelemetryParity();
   verifyThinkSplitterAndZeroTokenExclusion();
   verifySituationXmlAndWorkflowPromptInvariants();
+  verifyOrphanFailedRunReceiptsCompactionAndRewindInvariants();
 }

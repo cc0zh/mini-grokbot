@@ -114,6 +114,23 @@ function extractPrevHandoffMeta(prevSummary: string | null): {
   };
 }
 
+function selectCompactionWindowReceipts(
+  activeMessages: readonly Message[],
+  receipts: readonly ToolReceiptReplayRow[],
+): ToolReceiptReplayRow[] {
+  const activeMsgIds = new Set<string>();
+  const activeRunIds = new Set<string>();
+  for (const msg of activeMessages) {
+    activeMsgIds.add(msg.id);
+    if (msg.author === "assistant" && msg.runId) activeRunIds.add(msg.runId);
+  }
+  return receipts.filter(
+    (rec) =>
+      activeRunIds.has(rec.runId) ||
+      (typeof rec.inputMessageId === "string" && activeMsgIds.has(rec.inputMessageId)),
+  );
+}
+
 function extractWorkspaceReceiptAnchors(receipts: readonly ToolReceiptReplayRow[]): {
   modifiedFiles: string[];
   recentReceiptAnchors: string[];
@@ -324,7 +341,9 @@ export function evaluateSessionCompaction(
     .map((item) => item.summary.replace(/\s+/g, " ").trim())
     .filter(Boolean);
   const workspaceAnchors = caps.recordStructuredReceipt
-    ? extractWorkspaceReceiptAnchors(store.receipts.listReplayReceipts(threadId))
+    ? extractWorkspaceReceiptAnchors(
+        selectCompactionWindowReceipts(activeMessages, store.receipts.listReplayReceipts(threadId)),
+      )
     : null;
   const summary = buildCompactHandoffSummary(activeMessages, prev.handoffSummary, options.reason, {
     openAttentions,

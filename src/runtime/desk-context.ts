@@ -133,19 +133,52 @@ function appendReplayReceiptsForRun(
   }
 }
 
-function indexReplayReceiptsByRun(
+const INTERRUPTED_RUN_REPLAY_NOTE = "[本轮执行中断，以上为已落盘工具回执。]";
+
+function indexReplayReceipts(
+  retainedMessages: readonly Message[],
   replayReceipts?: readonly ToolReceiptReplayRow[],
-): Map<string, ToolReceiptReplayRow[]> | null {
+): {
+  byAssistantRun: Map<string, ToolReceiptReplayRow[]>;
+  orphanByInputMsg: Map<string, ToolReceiptReplayRow[]>;
+} | null {
   if (!replayReceipts?.length) {
     return null;
   }
-  const map = new Map<string, ToolReceiptReplayRow[]>();
-  for (const r of replayReceipts) {
-    const list = map.get(r.runId) ?? [];
-    list.push(r);
-    map.set(r.runId, list);
+  const claimedRunIds = new Set<string>();
+  for (const msg of retainedMessages) {
+    if (msg.author === "assistant" && msg.runId) {
+      claimedRunIds.add(msg.runId);
+    }
   }
-  return map;
+  const byAssistantRun = new Map<string, ToolReceiptReplayRow[]>();
+  const orphanByInputMsg = new Map<string, ToolReceiptReplayRow[]>();
+  for (const r of replayReceipts) {
+    if (claimedRunIds.has(r.runId)) {
+      const list = byAssistantRun.get(r.runId) ?? [];
+      list.push(r);
+      byAssistantRun.set(r.runId, list);
+    } else if (r.inputMessageId) {
+      const list = orphanByInputMsg.get(r.inputMessageId) ?? [];
+      list.push(r);
+      orphanByInputMsg.set(r.inputMessageId, list);
+    }
+  }
+  return { byAssistantRun, orphanByInputMsg };
+}
+
+function appendOrphanReplayForUserMessage(
+  out: AgentMessage[],
+  orphanReceipts: readonly ToolReceiptReplayRow[] | undefined,
+  fallbackTs: number,
+  modelMeta: HistoryModelMeta,
+): void {
+  if (!orphanReceipts?.length) return;
+  appendReplayReceiptsForRun(out, orphanReceipts, modelMeta);
+  const lastIso = orphanReceipts.at(-1)?.createdAt;
+  const parsedTs = lastIso ? Date.parse(lastIso) : Number.NaN;
+  const endTs = Number.isFinite(parsedTs) ? parsedTs : fallbackTs;
+  out.push(makeAssistantMsg(INTERRUPTED_RUN_REPLAY_NOTE, endTs, modelMeta));
 }
 
 function buildNativeHistoryMessages(input: {
@@ -157,7 +190,7 @@ function buildNativeHistoryMessages(input: {
 }): AgentMessage[] {
   const modelMeta = input.model ?? DEFAULT_HISTORY_MODEL;
   const out: AgentMessage[] = [];
-  const receiptsByRun = indexReplayReceiptsByRun(input.replayReceipts);
+  const indexedReceipts = indexReplayReceipts(input.retainedMessages, input.replayReceipts);
 
   const pushMessage = (role: "user" | "assistant", text: string, timestamp: number) => {
     const prev = out.at(-1);
@@ -198,8 +231,14 @@ function buildNativeHistoryMessages(input: {
           ? trimmed
           : msg.text;
       pushMessage("user", content, ts);
+      appendOrphanReplayForUserMessage(
+        out,
+        indexedReceipts?.orphanByInputMsg.get(msg.id),
+        ts,
+        modelMeta,
+      );
     } else {
-      const runReceipts = msg.runId ? receiptsByRun?.get(msg.runId) : undefined;
+      const runReceipts = msg.runId ? indexedReceipts?.byAssistantRun.get(msg.runId) : undefined;
       if (runReceipts?.length) {
         appendReplayReceiptsForRun(out, runReceipts, modelMeta);
       }
