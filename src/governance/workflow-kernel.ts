@@ -27,6 +27,12 @@ import {
 } from "../contracts/index.js";
 import { canonicalizeExecArgv } from "./exec-argv.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
+import {
+  formatUpstreamWorkflowHandoffBlock,
+  isUpstreamWorkflowThread,
+  resolveCompletedTaskPredecessors,
+  UPSTREAM_HANDOFF_MAX_CHARS,
+} from "./workflow-predecessors.js";
 import { validateBlueprintAgentAndSandboxConstraints } from "./workflow-yaml.js";
 
 const SETTLED_STATUSES = new Set<string>(["passed", "failed", "dropped", "skipped"]);
@@ -964,4 +970,8 @@ export const WorkflowKernel = Object.freeze({
   evaluateVerifyGate,
   evaluateJoin,
   advanceAfterNode,
+  resolveCompletedTaskPredecessors,
+  isUpstreamWorkflowThread,
+  formatUpstreamWorkflowHandoffBlock,
+  UPSTREAM_HANDOFF_MAX_CHARS,
 });

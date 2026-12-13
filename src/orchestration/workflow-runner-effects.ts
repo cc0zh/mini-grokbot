@@ -1,18 +1,31 @@
-import type {
-  CapabilityPackId,
-  SnapshotRecord,
-  WorkflowEffect,
-  WorkflowJoinBranchResult,
-  WorkflowJoinNode,
-  WorkflowNodeRuntimeState,
-  WorkflowRunRecord,
-  WorkflowTaskNode,
-  WorkflowVerifyGateNode,
+import {
+  type CapabilityPackId,
+  escapeXmlAttr,
+  type SnapshotRecord,
+  type WorkflowEffect,
+  type WorkflowJoinBranchResult,
+  type WorkflowJoinNode,
+  type WorkflowNodeRuntimeState,
+  type WorkflowRunRecord,
+  type WorkflowTaskNode,
+  type WorkflowVerifyGateNode,
+  type WorkspaceManifest,
 } from "../contracts/index.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
+import type {
+  ResolvedWorkflowTaskPredecessor,
+  WorkflowPredecessorHandoffItem,
+} from "../governance/workflow-predecessors.js";
+import type { DeskStore } from "../state/desk-store.js";
+import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
-import { forkSnapshotOp, refreshSnapshotStateOp } from "./snapshot-operations.js";
+import {
+  forkSnapshotOp,
+  refreshSnapshotStateOp,
+  resolveSnapshotExecutionDir,
+} from "./snapshot-operations.js";
+import { formatInheritedFileReadsBlock, INHERITED_READS_MAX_CHARS } from "./subagent-operations.js";
 import { createKeyedAsyncMutex, evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
 import {
   applyAutoPromoteEffect,
@@ -250,11 +263,175 @@ function dispatchTaskNodeEffect(
   });
 
   const basePrompt = effect.promptOverride ?? node.promptTemplate;
-  const fullPrompt = effect.promptFeedback
+  const promptWithFeedback = effect.promptFeedback
     ? `${basePrompt}\n\n[门禁/复核打回反馈，请修复以下实证问题后重试]\n${effect.promptFeedback.slice(0, 1200)}`
     : basePrompt;
+  const fullPrompt = buildSeededWorkflowTaskPrompt({
+    ctx,
+    run,
+    node,
+    branchKey: effect.branchKey,
+    snapshotId,
+    workerId,
+    basePrompt: promptWithFeedback,
+  });
   ctx.emitUpdate("workflow_updated", { topicId: run.topicId, workerSessionId: workerId });
   enqueueWorkflowWorkerTurn(ctx, run.id, workerId, fullPrompt);
+}
+
+function collectActiveRunIdsForThread(store: DeskStore, threadId: string): string[] {
+  const taskMeta = store.tasks.get(threadId);
+  const activeMsgIds = new Set(
+    store.sessions
+      .listMessagesSinceHandoffBoundary(threadId)
+      .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups))
+      .map((m) => m.id),
+  );
+  const ids = store
+    .listRuns(threadId, 200)
+    .filter((r) => activeMsgIds.has(r.inputMessageId))
+    .map((r) => r.id);
+  const liveRunId = store.getActiveRunId(threadId);
+  if (liveRunId) ids.push(liveRunId);
+  return ids;
+}
+
+function isPredecessorAlreadyDelivered(
+  existingUserMsgs: ReadonlyArray<{ readonly text: string; readonly createdAt: string }>,
+  pred: ResolvedWorkflowTaskPredecessor,
+): boolean {
+  if (existingUserMsgs.length === 0) return false;
+  const marker = `<upstream-node id="${escapeXmlAttr(pred.nodeId)}" branch="${escapeXmlAttr(pred.branchKey)}"`;
+  return existingUserMsgs.some(
+    (m) => m.text.includes(marker) && (!pred.endedAt || m.createdAt >= pred.endedAt),
+  );
+}
+
+function resolvePredecessorFallbackSummary(
+  store: DeskStore,
+  run: WorkflowRunRecord,
+  pred: ResolvedWorkflowTaskPredecessor,
+): string {
+  if (pred.workerSessionId) {
+    const lastReply = store
+      .listMessages(pred.workerSessionId)
+      .filter((m) => m.author === "assistant")
+      .at(-1)?.text;
+    if (lastReply?.trim()) return lastReply.trim();
+  }
+  const verifySummary = run.nodeStates[pred.stateKey]?.verifySummary;
+  return verifySummary?.trim() || "已完成上游工序。";
+}
+
+function buildPredecessorHandoffItem(
+  store: DeskStore,
+  run: WorkflowRunRecord,
+  pred: ResolvedWorkflowTaskPredecessor,
+  predSnap: SnapshotRecord | null,
+): WorkflowPredecessorHandoffItem {
+  const worker = pred.workerSessionId ? store.getWorkerSession(pred.workerSessionId) : null;
+  const receipt = worker?.lastReceipt ?? null;
+  const replayReceipts = pred.workerSessionId
+    ? store.receipts.listReplayReceipts(pred.workerSessionId)
+    : [];
+  const receiptFiles = receipt?.changedFiles ?? [];
+  const changedFiles =
+    receiptFiles.length > 0 ? receiptFiles : (predSnap?.writeSet.map((w) => w.path) ?? []);
+  return {
+    nodeId: pred.nodeId,
+    branchKey: pred.branchKey,
+    title: pred.title,
+    agentType: pred.agentType,
+    summary: receipt?.summary || resolvePredecessorFallbackSummary(store, run, pred),
+    changedFiles,
+    verification: receipt?.verification ?? null,
+    receiptAnchors: replayReceipts.slice(-8).map((r) => ({
+      receiptId: r.receiptId,
+      toolName: r.toolName,
+      ...(r.argsSummary ? { argsSummary: r.argsSummary } : {}),
+    })),
+  };
+}
+
+function buildSeededWorkflowTaskPrompt(params: {
+  ctx: DeskRuntimeContext;
+  run: WorkflowRunRecord;
+  node: WorkflowTaskNode;
+  branchKey: string;
+  snapshotId: string;
+  workerId: string;
+  basePrompt: string;
+}): string {
+  const { ctx, run, node, branchKey, snapshotId, workerId, basePrompt } = params;
+  const resolved = WorkflowKernel.resolveCompletedTaskPredecessors({
+    blueprint: run.blueprint,
+    nodeStates: run.nodeStates,
+    slotThreads: run.slotThreads,
+    targetNodeId: node.nodeId,
+    targetBranchKey: branchKey,
+    targetThreadId: workerId,
+  });
+  if (resolved.length === 0) return basePrompt;
+
+  const { handoffBlock, inheritedBlock } = ctx.store.transaction(() => {
+    const existingUserMsgs = ctx.store.listMessages(workerId).filter((m) => m.author === "user");
+    const activePreds = resolved.filter((p) => !isPredecessorAlreadyDelivered(existingUserMsgs, p));
+    if (activePreds.length === 0) return { handoffBlock: "", inheritedBlock: "" };
+
+    const snapById = new Map<string, SnapshotRecord | null>();
+    const getSnap = (sid: string | null) => {
+      if (!sid) return null;
+      if (!snapById.has(sid)) snapById.set(sid, ctx.store.snapshots.getById(sid));
+      return snapById.get(sid) ?? null;
+    };
+
+    const handoffItems = activePreds.map((pred) =>
+      buildPredecessorHandoffItem(ctx.store, run, pred, getSnap(pred.snapshotId)),
+    );
+    const formattedHandoff = WorkflowKernel.formatUpstreamWorkflowHandoffBlock(handoffItems);
+
+    const topic = ctx.store.getTopic(run.topicId);
+    const effectivePacks = node.capabilityPacks ?? topic?.capabilityPackIds ?? [];
+    if (!topic?.workspacePath || !effectivePacks.includes("project_fs")) {
+      return { handoffBlock: formattedHandoff, inheritedBlock: "" };
+    }
+
+    const targetSnap = getSnap(snapshotId);
+    const targetExec = resolveSnapshotExecutionDir(ctx.store, targetSnap, topic.workspacePath);
+    const validRunIds = new Set<string>();
+    const sourceManifestByThread = new Map<string, Readonly<WorkspaceManifest>>();
+    const closestFirst = [...activePreds].sort((a, b) => a.distance - b.distance);
+    const prioritizedThreadIds: string[] = [];
+
+    for (const pred of closestFirst) {
+      if (!pred.workerSessionId) continue;
+      prioritizedThreadIds.push(pred.workerSessionId);
+      for (const rid of collectActiveRunIdsForThread(ctx.store, pred.workerSessionId)) {
+        validRunIds.add(rid);
+      }
+      const pSnap = getSnap(pred.snapshotId);
+      if (pSnap && !sourceManifestByThread.has(pred.workerSessionId)) {
+        sourceManifestByThread.set(pred.workerSessionId, pSnap.headManifest);
+      }
+    }
+
+    const slices = ctx.store.receipts.collectInheritedReadSlices({
+      threadIds: prioritizedThreadIds,
+      validRunIds,
+      workspacePath: topic.workspacePath,
+      childExecutionRootDir: targetExec.executionRootDir,
+      childHeadManifest: targetSnap?.headManifest ?? null,
+      sourceManifestByThread,
+      includeWrittenFiles: true,
+      maxTotalChars: INHERITED_READS_MAX_CHARS,
+    });
+    return {
+      handoffBlock: formattedHandoff,
+      inheritedBlock: formatInheritedFileReadsBlock(slices, INHERITED_READS_MAX_CHARS),
+    };
+  }, "BEGIN");
+
+  return [basePrompt, handoffBlock, inheritedBlock].filter(Boolean).join("\n\n");
 }
 
 function resolveBranchWorkerForVerify(
