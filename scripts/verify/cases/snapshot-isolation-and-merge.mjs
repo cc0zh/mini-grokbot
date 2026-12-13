@@ -151,19 +151,14 @@ export default async function verifySnapshotIsolationAndMerge() {
     assert.equal(branchB.ok, true, `fork branch B failed: ${JSON.stringify(branchB)}`);
     assert(branchB.sandboxDir && branchB.workerThreadId);
 
-    // 3. Branch A executes write_project_file + run_project_script + memory_upsert (superseding baseMem)
+    // 3. Branch A executes write_project_file + run_project_script (V0 removes online memory_upsert)
     const branchAAppContent = "v1-branch-a-app\nTOKEN_SHARED_A\n";
     const branchAScriptPayload = "branch-a-script-artifact-ok";
-    const branchAMemSummary = "Branch A promoted finding v1";
+    const branchAMemSummary = "Mainline V0 finding v1";
     const branchAPrompt = [
       `[[call:write_project_file ${JSON.stringify({ path: "src/app.txt", content: branchAAppContent })}]]`,
       `[[call:run_project_script ${JSON.stringify({
         command: `node -e "require('fs').writeFileSync('src/a-script-out.txt','${branchAScriptPayload}')"`,
-      })}]]`,
-      `[[call:memory_upsert ${JSON.stringify({
-        summary: branchAMemSummary,
-        detail: "Verified in Branch A sandbox before promotion.",
-        supersedesId: baseMem.id,
       })}]]`,
       "[[final:Branch A isolated work complete.]]",
     ].join(" ");
@@ -246,13 +241,11 @@ export default async function verifySnapshotIsolationAndMerge() {
     assert.equal(childToolNames.has("ask"), false);
     assert.equal(childToolNames.has("web_search"), false);
 
-    // 5. Branch B Turn 1: explicit read_project_file on src/app.txt (read-set) + disjoint write on src/config.txt + staged memory
-    const branchBMemSummary = "Branch B ephemeral finding";
+    // 5. Branch B Turn 1: explicit read_project_file on src/app.txt (read-set) + disjoint write on src/config.txt
     const branchBTurn1Prompt = [
       `[[call:grep_project_files ${JSON.stringify({ pattern: "TOKEN_SHARED_A" })}]]`,
       `[[call:read_project_file ${JSON.stringify({ path: "src/app.txt" })}]]`,
       `[[call:write_project_file ${JSON.stringify({ path: "src/config.txt", content: "v1-branch-b-config\n" })}]]`,
-      `[[call:memory_upsert ${JSON.stringify({ summary: branchBMemSummary, detail: "Will be dropped." })}]]`,
       "[[final:Branch B turn 1 done.]]",
     ].join(" ");
     await sendWorkerTurnAndWait(service, branchB.workerThreadId, branchBTurn1Prompt);
@@ -323,14 +316,26 @@ export default async function verifySnapshotIsolationAndMerge() {
       "promotion must create a durable Checkpoint",
     );
 
+    assert.deepEqual(promo.promotedMemoryIds, []);
+    const committedAfterPromo = service.desk.store.transaction(() =>
+      service.desk.store.memory.recordExperience({
+        topicId: topic.id,
+        summary: branchAMemSummary,
+        detail: "Committed to mainline V0 LSM store decoupled from snapshot promotion.",
+        supersedesId: baseMem.id,
+      }),
+    );
+    assert.equal(committedAfterPromo.ok, true);
+    service.desk.store.memory.syncTopicMirrors(topic.id, topic.title, workspaceDir);
+
     const memAfterPromo = (
       await api(`/api/v1/desk/memory?topicId=${encodeURIComponent(topic.id)}&status=all`)
     ).body.items;
     const promotedMem = memAfterPromo.find((m) => m.summary === branchAMemSummary);
-    assert(promotedMem, "promoted staged memory must now be visible via GET /api/v1/desk/memory");
+    assert(promotedMem, "committed V0 memory must be visible via GET /api/v1/desk/memory");
     assert.equal(promotedMem.status, "active");
     assert.equal(promotedMem.snapshotId, null);
-    assert.equal(promotedMem.checkpointId, promo.checkpoint.id);
+    assert.equal(promotedMem.checkpointId, null);
 
     const oldMainMem = memAfterPromo.find((m) => m.id === baseMem.id);
     assert.equal(oldMainMem?.status, "superseded");
@@ -339,7 +344,7 @@ export default async function verifySnapshotIsolationAndMerge() {
     const refreshedMirrorText = await readFile(memoryMirrorPath, "utf8");
     assert(
       refreshedMirrorText.includes(branchAMemSummary),
-      "MEMORY.md must be refreshed with promoted Branch A memory",
+      "MEMORY.md must be refreshed with committed V0 memory",
     );
     assert.equal(existsSync(branchA.sandboxDir), false, "Branch A sandbox must be cleaned up");
     assert.equal(
@@ -353,24 +358,24 @@ export default async function verifySnapshotIsolationAndMerge() {
       "node_modules sentinel must survive Branch A sandbox teardown",
     );
 
-    // 9. Drop Branch B -> staged memory becomes 'dropped', sandbox deleted, sentinels intact
-    const stagedBRowBefore = db
-      .prepare("SELECT id, status, snapshot_id FROM memory_items WHERE snapshot_id = ?")
-      .get(branchB.snapshot.id);
-    assert(stagedBRowBefore, "Branch B must have a staged memory row before drop");
-    assert.equal(stagedBRowBefore.status, "staged");
+    // 9. Drop Branch B -> 0 staged/dropped memories coupled to snapshot, sandbox deleted, sentinels intact
+    const nonNullSnapRows = db
+      .prepare("SELECT count(*) AS cnt FROM memory_items WHERE snapshot_id IS NOT NULL")
+      .get();
+    assert.equal(Number(nonNullSnapRows.cnt), 0);
 
     const dropB = service.desk.dropSnapshot(branchB.snapshot.id);
     assert.equal(dropB.ok, true);
     assert(dropB.droppedIds.includes(branchB.snapshot.id));
-    assert(dropB.droppedMemories >= 1);
+    assert.equal(dropB.droppedMemories, 0);
     assert.equal(existsSync(branchB.sandboxDir), false, "Branch B sandbox must be removed on drop");
 
-    const droppedBRowAfter = db
-      .prepare("SELECT id, status, snapshot_id FROM memory_items WHERE id = ?")
-      .get(stagedBRowBefore.id);
-    assert.equal(droppedBRowAfter?.status, "dropped");
-    assert.equal(droppedBRowAfter?.snapshot_id, null);
+    const activeV0RowAfter = db
+      .prepare("SELECT id, status, snapshot_id, checkpoint_id FROM memory_items WHERE id = ?")
+      .get(promotedMem.id);
+    assert.equal(activeV0RowAfter?.status, "active");
+    assert.equal(activeV0RowAfter?.snapshot_id, null);
+    assert.equal(activeV0RowAfter?.checkpoint_id, null);
 
     // Verify sentinels still intact after dropping Branch B too
     assert.equal(

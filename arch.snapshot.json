@@ -27,7 +27,9 @@
   "tables": [
     "attention_items",
     "checkpoints",
+    "memory_funnel_stats",
     "memory_items",
+    "memory_tombstones",
     "messages",
     "rewind_journal",
     "runs",
@@ -57,7 +59,6 @@
     "manage_schedule (control)",
     "memory_read (read)",
     "memory_search (read)",
-    "memory_upsert (write)",
     "read_project_file (read)",
     "reply_worker_ask (control)",
     "resume_workflow (control)",
@@ -174,6 +175,10 @@
       "active",
       "superseded"
     ],
+    "memoryDirtyReasonSchema": [
+      "file_missing",
+      "file_modified"
+    ],
     "memoryKindSchema": [
       "rule",
       "experience"
@@ -271,8 +276,7 @@
       "reply_worker_ask",
       "manage_schedule",
       "list_topics",
-      "memory_search",
-      "memory_upsert"
+      "memory_search"
     ],
     "sessionKindSchema": [
       "secretary",
@@ -363,7 +367,6 @@
       "inspect_receipt",
       "memory_search",
       "memory_read",
-      "memory_upsert",
       "web_search",
       "web_fetch",
       "list_project_files",

@@ -657,13 +657,7 @@ function verifySeededStatefulDstLifecycle() {
                     reason: "stale_epoch",
                   },
                 );
-                assert.deepEqual(
-                  z.handlers.memoryUpsert?.({
-                    summary: `ZOMBIE_MEM_${step.nonce}`,
-                    detail: "must be blocked",
-                  }),
-                  { ok: false, code: "stale_epoch" },
-                );
+                assert.equal("memoryUpsert" in z.handlers, false);
                 assert.deepEqual(
                   z.handlers.ask?.({ question: `ZOMBIE_ASK_${step.nonce}`, mustAskHuman: true }),
                   { accepted: false, route: "human_attention", code: "stale_epoch" },
@@ -955,9 +949,10 @@ async function verifyFailSafeToolGateAndStrictSchemas() {
       for (const [toolName, args] of [
         ["create_topic", { title: "New" }],
         ["stop_worker", { workerSessionId: "w-1" }],
+        ["dismiss_coworker", { workerSessionId: "w-1" }],
+        ["cancel_workflow", { workflowRunId: "wf-1" }],
         ["manage_schedule", { action: "create", topicId: s.topicId }],
         ["manage_schedule", { action: "delete", scheduleId: "sc-1" }],
-        ["memory_upsert", { scope: "global", summary: "g", detail: "d" }],
       ]) {
         const dec = delegatedGate.evaluate(toolName, "control", args);
         assert.equal(dec.allowed, false, `${toolName} must be blocked under delegated trust`);
@@ -991,22 +986,23 @@ async function verifyFailSafeToolGateAndStrictSchemas() {
       assert.equal(dupDispatch.code, "duplicate_mutation_blocked");
 
       // Exhaust remaining delegated mutation budget
+      assert.equal(
+        delegatedGate.evaluate("memory_search", "read", { query: "readonly", topicId: s.topicId })
+          .allowed,
+        true,
+      );
       while (delegatedGate.getRecordedMutationCount() < s.budget) {
         const n = delegatedGate.getRecordedMutationCount();
-        const stepDec = delegatedGate.evaluate("memory_upsert", "write", {
-          scope: "topic",
-          topicId: s.topicId,
-          summary: `s-${n}`,
-          detail: s.valB,
+        const stepDec = delegatedGate.evaluate("steer_worker", "control", {
+          workerSessionId: `w-${n}`,
+          instruction: s.valB,
         });
         assert.equal(stepDec.allowed, true);
-        delegatedGate.recordSuccess("memory_upsert", "write", stepDec.idempotencyKey);
+        delegatedGate.recordSuccess("steer_worker", "control", stepDec.idempotencyKey);
       }
-      const overBudget = delegatedGate.evaluate("memory_upsert", "write", {
-        scope: "topic",
-        topicId: s.topicId,
-        summary: "overflow",
-        detail: s.valB,
+      const overBudget = delegatedGate.evaluate("steer_worker", "control", {
+        workerSessionId: "w-overflow",
+        instruction: s.valB,
       });
       assert.equal(overBudget.allowed, false);
       assert.equal(overBudget.code, "mutation_budget_exceeded");

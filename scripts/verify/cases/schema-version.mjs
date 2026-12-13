@@ -323,7 +323,7 @@ export default async function verifySchemaVersion() {
         "snapshots_by_parent",
         "snapshots_by_workflow_run",
         "workflow_runs_by_topic_created",
-        "memory_items_by_snapshot",
+        "memory_items_by_scope_topic_status",
       ]) {
         assert(
           invDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(idx),
@@ -436,48 +436,150 @@ export default async function verifySchemaVersion() {
         "workflow_runs.edge_bounces_json must be a JSON object",
       );
 
-      // memory_items 4-state CHECK invariants (active / staged / superseded / dropped)
+      // memory_items V0 CHECK invariants (active / superseded only; snapshot/checkpoint physically NULL)
       const insertMem = invDb.prepare(
         `INSERT INTO memory_items (
-           id, scope, topic_id, kind, summary, detail, source,
+           id, scope, topic_id, kind, summary, detail, keywords, dirty_reason,
+           appearances, hit_count, source, checkpoint_id,
            status, superseded_by, snapshot_id, supersedes_target_id, created_at, updated_at
-         ) VALUES (?, 'topic', 't1', 'experience', '"摘要"', '"详情"', 'agent_inferred', ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, 'topic', 't1', 'experience', '"摘要"', '"详情"', '""', ?, ?, ?, 'agent_inferred', ?, ?, ?, ?, ?, ?, ?)`,
       );
-      insertMem.run("m-active", "active", null, null, null, ts, ts);
-      insertMem.run("m-staged", "staged", null, "snap-1", "m-active", ts, ts);
-      insertMem.run("m-superseded-null", "superseded", null, null, null, ts, ts);
-      insertMem.run("m-superseded-by", "superseded", "m-active", null, null, ts, ts);
-      insertMem.run("m-dropped", "dropped", null, null, null, ts, ts);
+      insertMem.run("m-active", null, 0, 0, null, "active", null, null, null, ts, ts);
+      insertMem.run(
+        "m-soft-dirty",
+        "file_modified",
+        2,
+        1,
+        null,
+        "active",
+        null,
+        null,
+        null,
+        ts,
+        ts,
+      );
+      insertMem.run(
+        "m-superseded-null",
+        "file_missing",
+        1,
+        0,
+        null,
+        "superseded",
+        null,
+        null,
+        null,
+        ts,
+        ts,
+      );
+      insertMem.run(
+        "m-superseded-by",
+        null,
+        0,
+        0,
+        null,
+        "superseded",
+        "m-active",
+        null,
+        null,
+        ts,
+        ts,
+      );
       assert.throws(
-        () => insertMem.run("m-bad-staged-null", "staged", null, null, null, ts, ts),
+        () => insertMem.run("m-bad-staged", null, 0, 0, null, "staged", null, null, null, ts, ts),
         /CHECK constraint failed/,
-        "staged memory_items must require non-null snapshot_id",
+        "V0 memory_items must forbid legacy staged status",
       );
       assert.throws(
-        () => insertMem.run("m-bad-active-snap", "active", null, "snap-1", null, ts, ts),
+        () => insertMem.run("m-bad-dropped", null, 0, 0, null, "dropped", null, null, null, ts, ts),
         /CHECK constraint failed/,
-        "active memory_items must forbid non-null snapshot_id",
+        "V0 memory_items must forbid legacy dropped status",
       );
       assert.throws(
-        () => insertMem.run("m-bad-dropped-snap", "dropped", null, "snap-1", null, ts, ts),
+        () =>
+          insertMem.run(
+            "m-bad-active-snap",
+            null,
+            0,
+            0,
+            null,
+            "active",
+            null,
+            "snap-1",
+            null,
+            ts,
+            ts,
+          ),
         /CHECK constraint failed/,
-        "dropped memory_items must forbid non-null snapshot_id",
+        "V0 memory_items must forbid non-null snapshot_id",
       );
       assert.throws(
-        () => insertMem.run("m-bad-sup-snap", "superseded", null, "snap-1", null, ts, ts),
+        () =>
+          insertMem.run("m-bad-active-cp", null, 0, 0, "cp-1", "active", null, null, null, ts, ts),
         /CHECK constraint failed/,
-        "superseded memory_items must forbid non-null snapshot_id",
+        "V0 memory_items must forbid non-null checkpoint_id",
       );
       assert.throws(
-        () => insertMem.run("m-bad-active-sup", "active", "m-active", null, null, ts, ts),
+        () =>
+          insertMem.run(
+            "m-bad-active-sup",
+            null,
+            0,
+            0,
+            null,
+            "active",
+            "m-active",
+            null,
+            null,
+            ts,
+            ts,
+          ),
         /CHECK constraint failed/,
         "active memory_items must forbid non-null superseded_by",
       );
       assert.throws(
         () =>
-          insertMem.run("m-bad-self-target", "staged", null, "snap-1", "m-bad-self-target", ts, ts),
+          insertMem.run("m-bad-target", null, 0, 0, null, "active", null, null, "m-active", ts, ts),
         /CHECK constraint failed/,
-        "memory_items must reject self-referencing supersedes_target_id",
+        "V0 memory_items must forbid non-null supersedes_target_id",
+      );
+      assert.throws(
+        () =>
+          insertMem.run(
+            "m-bad-dirty",
+            "bogus_reason",
+            0,
+            0,
+            null,
+            "active",
+            null,
+            null,
+            null,
+            ts,
+            ts,
+          ),
+        /CHECK constraint failed/,
+        "memory_items must enforce dirty_reason enum CHECK",
+      );
+      assert.throws(
+        () => insertMem.run("m-bad-neg", null, -1, 0, null, "active", null, null, null, ts, ts),
+        /CHECK constraint failed/,
+        "memory_items must forbid negative appearances/hit_count",
+      );
+      assert(
+        invDb
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_tombstones'",
+          )
+          .get(),
+        "missing memory_tombstones STRICT table",
+      );
+      assert(
+        invDb
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_funnel_stats'",
+          )
+          .get(),
+        "missing memory_funnel_stats STRICT table",
       );
       assert(
         invDb

@@ -117,9 +117,9 @@ try {
 
     if (isSecretaryRequest(body)) {
       if (lastMsg?.role === "tool") {
-        await sseText(res, "已派发面试总结与经验沉淀任务。");
+        await sseText(res, "已派发面试总结与经验核对任务。");
       } else if (userStr.includes("<desk-updates")) {
-        await sseText(res, "任务已完成，沉淀的经验已绑定到本轮回传。");
+        await sseText(res, "任务已完成，已按硬规矩量化高并发项目指标。");
       } else {
         await sseToolCalls(res, [
           {
@@ -127,7 +127,7 @@ try {
             arguments: {
               topicId: "topic-interview",
               brief: "精修高并发项目表述",
-              prompt: "梳理高并发限流项目，并调用 memory_upsert 沉淀一条经验。",
+              prompt: "检索项目记忆与硬规矩，梳理高并发限流项目量化指标。",
               requiresApproval: false,
             },
           },
@@ -139,15 +139,14 @@ try {
     if (lastMsg?.role !== "tool") {
       await sseToolCalls(res, [
         {
-          name: "memory_upsert",
+          name: "memory_search",
           arguments: {
-            summary: "STAR 法则重构高并发项目经历",
-            detail: "先交待业务瓶颈，再给出 QPS/P99 量化结果。",
+            query: "QPS STAR",
           },
         },
       ]);
     } else {
-      await sseText(res, "已完成高并发项目复盘并沉淀经验。");
+      await sseText(res, "已按硬规矩完成高并发项目 QPS/P99 量化复盘。");
     }
   });
 
@@ -358,10 +357,10 @@ try {
     },
   );
 
-  // Check 3: ContextInspector Memory & Rules tab, FTS5 CJK search, inline learned strip edit/pin & delete/undo
+  // Check 3: ContextInspector Memory & Rules tab, Intl.Segmenter FTS5 CJK search, drawer edit/pin & delete/undo
   await runCheck(
     3,
-    "ContextInspector Memory & Rules tab, FTS5 CJK search, learned strip pin/edit & delete",
+    "ContextInspector Memory & Rules tab, FTS5 CJK search, drawer edit/pin & delete/undo",
     async () => {
       await deskUi.selectTopic("topic-interview");
       await deskUi.openMemoryInspector();
@@ -394,6 +393,20 @@ try {
         .getByText("简历项目必须量化 QPS")
         .waitFor({ state: "visible" });
 
+      // Add topic experience in drawer -> verify MEMORY.md mirror sync
+      await page.getByTestId("memory-open-create-btn").click();
+      await page.getByTestId("memory-create-kind").selectOption("experience");
+      await page.getByTestId("memory-create-scope").selectOption("topic");
+      await page.getByTestId("memory-create-summary").fill("STAR 法则重构高并发项目经历");
+      await page
+        .getByTestId("memory-create-detail")
+        .fill("先交待业务瓶颈，再给出 QPS/P99 量化结果。");
+      await page.getByTestId("memory-create-submit").click();
+      await page
+        .getByTestId("memory-items-list")
+        .getByText("STAR 法则重构高并发项目经历")
+        .waitFor({ state: "visible" });
+
       // Assert readonly mirror files sync on disk (RULES.md & MEMORY.md)
       const globalRulesMd = await readFile(join(globalMemoryDir, "RULES.md"), "utf8");
       const globalMemoryMd = await readFile(join(globalMemoryDir, "MEMORY.md"), "utf8");
@@ -411,9 +424,10 @@ try {
       assert(topicRulesMd.startsWith(READONLY_MIRROR_BANNER));
       assert(topicRulesMd.includes("简历项目必须量化 QPS"));
       assert(topicMemoryMd.startsWith(READONLY_MIRROR_BANNER));
+      assert(topicMemoryMd.includes("STAR 法则重构高并发项目经历"));
       await snap(page, "04-memory-inspector-rules.png");
 
-      // FTS5 2-char CJK search filtering
+      // FTS5 2-char CJK search filtering via Intl.Segmenter pre-tokenized index
       await page.getByTestId("memory-search-input").fill("简历");
       await page.waitForFunction(() => {
         const items = document.querySelectorAll('[data-testid^="memory-item-"]');
@@ -421,40 +435,26 @@ try {
       });
       await page.getByTestId("memory-search-input").fill("");
       await page.waitForFunction(
-        () => document.querySelectorAll('[data-testid^="memory-item-"]').length >= 2,
+        () => document.querySelectorAll('[data-testid^="memory-item-"]').length >= 3,
       );
 
-      // Trigger Worker run that infers memory -> verify inline learned strip + inline edit + pin-as-rule
-      await deskUi.sendChatMessage("请精修高并发项目经验");
-
-      const learnedStrip = page.locator('[data-testid^="timeline-learned-memories-"]').first();
-      await learnedStrip.waitFor({ state: "visible", timeout: 20_000 });
-      const stripText = (await learnedStrip.textContent()) ?? "";
-      assert(stripText.includes("本轮记下了"), `expected 本轮记下了 in: ${stripText}`);
-      assert(stripText.includes("STAR 法则重构高并发项目经历"));
-
-      const inferredMemoryMd = await readFile(
-        join(interviewDir, ".desk", "memory", "MEMORY.md"),
-        "utf8",
-      );
-      assert(inferredMemoryMd.startsWith(READONLY_MIRROR_BANNER));
-      assert(inferredMemoryMd.includes("STAR 法则重构高并发项目经历"));
-
-      // Inline edit on stream learned strip
-      await learnedStrip.locator('[data-testid^="edit-memory-btn-"]').first().click();
-      await learnedStrip
-        .locator('[data-testid^="learned-edit-summary-"]')
-        .first()
+      // Edit experience card directly in MemoryRulesPane & pin as hard rule
+      const expCard = page
+        .locator('[data-testid^="memory-item-"]', { hasText: "STAR 法则重构高并发项目经历" })
+        .first();
+      await expCard.waitFor({ state: "visible" });
+      await expCard.locator('[data-testid^="drawer-edit-memory-"]').click();
+      await expCard
+        .locator('[data-testid^="memory-edit-summary-"]')
         .fill("STAR 法则量化 QPS 与 P99");
-      await learnedStrip.locator('[data-testid^="learned-edit-save-"]').first().click();
-      await learnedStrip
-        .locator('[data-testid^="learned-memory-"]')
-        .first()
-        .getByText("STAR 法则量化 QPS 与 P99")
-        .waitFor({ state: "visible" });
+      await expCard.locator('[data-testid^="memory-edit-save-"]').click();
 
-      // Pin as hard rule on stream learned strip
-      const pinBtn = learnedStrip.locator('[data-testid^="pin-memory-btn-"]').first();
+      const updatedCard = page
+        .locator('[data-testid^="memory-item-"]', { hasText: "STAR 法则量化 QPS 与 P99" })
+        .first();
+      await updatedCard.waitFor({ state: "visible" });
+
+      const pinBtn = updatedCard.locator('[data-testid^="drawer-pin-memory-"]');
       await pinBtn.click();
       await pinBtn.waitFor({ state: "detached" });
 
@@ -464,9 +464,16 @@ try {
       );
       assert(pinnedTopicRulesMd.startsWith(READONLY_MIRROR_BANNER));
       assert(pinnedTopicRulesMd.includes("STAR 法则量化 QPS 与 P99"));
-      await snap(page, "05-learned-strip-pinned.png");
+      await snap(page, "05-memory-drawer-pinned.png");
 
-      // Delete memory item in MemoryRulesPane & verify mirror file updates on disk + undo bar appears
+      // Dispatch Worker turn that uses read-only memory_search (zero online memory_upsert)
+      await deskUi.sendChatMessage("请精修高并发项目经验");
+      await page
+        .getByText("已按硬规矩量化高并发项目指标")
+        .first()
+        .waitFor({ state: "visible", timeout: 20_000 });
+
+      // Delete memory item in MemoryRulesPane, verify RULES.md updates, then click undo-delete-memory-btn
       const beforeCount = await page.locator('[data-testid^="memory-item-"]').count();
       const targetRow = page
         .locator('[data-testid^="memory-item-"]', { hasText: "简历项目必须量化 QPS" })
@@ -483,7 +490,8 @@ try {
           document.querySelectorAll('[data-testid^="memory-item-"]').length === expected,
         beforeCount - 1,
       );
-      await page.getByTestId("undo-delete-memory-btn").waitFor({ state: "visible" });
+      const undoBtn = page.getByTestId("undo-delete-memory-btn");
+      await undoBtn.waitFor({ state: "visible" });
 
       const postDeleteTopicRulesMd = await readFile(
         join(interviewDir, ".desk", "memory", "RULES.md"),
@@ -496,9 +504,22 @@ try {
       );
       assert(postDeleteTopicRulesMd.includes("STAR 法则量化 QPS 与 P99"));
 
+      // Undo delete restores the item and clears tombstone
+      await undoBtn.click();
+      await page.waitForFunction(
+        (expected) =>
+          document.querySelectorAll('[data-testid^="memory-item-"]').length === expected,
+        beforeCount,
+      );
+      const restoredTopicRulesMd = await readFile(
+        join(interviewDir, ".desk", "memory", "RULES.md"),
+        "utf8",
+      );
+      assert(restoredTopicRulesMd.includes("简历项目必须量化 QPS"));
+
       await deskUi.closeInspector();
 
-      return `rules/mirrors synced, 2-char CJK FTS5 filtered, learned memory edited & pinned, delete synced RULES.md (${beforeCount} -> ${beforeCount - 1})`;
+      return `rules/mirrors synced, 2-char CJK FTS5 filtered, drawer experience edited & pinned, delete + undo synced RULES.md (${beforeCount} -> ${beforeCount - 1} -> ${beforeCount})`;
     },
   );
 

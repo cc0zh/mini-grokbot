@@ -2,6 +2,8 @@ import type { SQLOutputValue } from "node:sqlite";
 import {
   type AttentionItem,
   attentionItemSchema,
+  type FrozenSessionL1Memory,
+  type MemoryDirtyReason,
   type MemoryItem,
   type Message,
   memoryItemSchema,
@@ -9,6 +11,7 @@ import {
   type Schedule,
   type SecretarySession,
   type SnapshotRecord,
+  type StoredMemoryRecord,
   scheduleSchema,
   secretarySessionSchema,
   snapshotRecordSchema,
@@ -43,6 +46,7 @@ export interface StoredThreadMetaJson {
   verifyCommand?: string | null;
   writeScope?: string[];
   subagentMode?: "scout" | "subworker";
+  frozenL1Memory?: FrozenSessionL1Memory;
 }
 
 export function parseRawThreadMeta(row: Row): StoredThreadMetaJson {
@@ -204,15 +208,28 @@ export const memoryItemFromRow = (row: Row): MemoryItem =>
     summary: decodeText(row.summary),
     detail: decodeText(row.detail),
     source: row.source,
-    checkpointId: row.checkpoint_id ?? null,
+    checkpointId: null,
     originMessageId: row.origin_message_id ?? null,
     status: row.status,
     supersededBy: row.superseded_by ?? null,
-    snapshotId: row.snapshot_id ?? null,
-    supersedesTargetId: row.supersedes_target_id ?? null,
+    snapshotId: null,
+    supersedesTargetId: null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+
+export const storedMemoryRecordFromRow = (row: Row): StoredMemoryRecord => ({
+  item: memoryItemFromRow(row),
+  keywords: row.keywords ? decodeText(row.keywords) : "",
+  relPath: row.rel_path ? String(row.rel_path) : null,
+  fileSha256: row.file_sha256 ? String(row.file_sha256) : null,
+  dirtyReason:
+    row.dirty_reason === "file_missing" || row.dirty_reason === "file_modified"
+      ? (row.dirty_reason as MemoryDirtyReason)
+      : null,
+  appearances: Math.max(0, Number(row.appearances ?? 0)),
+  hitCount: Math.max(0, Number(row.hit_count ?? 0)),
+});
 
 export const snapshotFromRow = (row: Row): SnapshotRecord =>
   snapshotRecordSchema.parse({

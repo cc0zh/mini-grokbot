@@ -26,13 +26,10 @@ function formatExperienceLines(items: readonly MemoryItem[], heading: string): s
   }
   for (const item of items) {
     const sourceLabel = item.source === "owner" ? "主人" : "Agent 提炼";
-    const cpRef = item.checkpointId ? ` · CP:${item.checkpointId.slice(0, 8)}` : "";
     const supRef = item.supersededBy ? ` · 已被 ${item.supersededBy.slice(0, 8)} 替代` : "";
     const detailText = item.detail.trim();
     const body = detailText && detailText !== item.summary ? `\n  > ${detailText}` : "";
-    lines.push(
-      `- **[${item.id.slice(0, 8)}]** ${item.summary} （${sourceLabel}${cpRef}${supRef}）${body}`,
-    );
+    lines.push(`- **[${item.id.slice(0, 8)}]** ${item.summary} （${sourceLabel}${supRef}）${body}`);
   }
   return lines.join("\n");
 }

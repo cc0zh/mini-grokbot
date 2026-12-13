@@ -210,7 +210,8 @@ export default async function verifyLiveOpenAiCompat() {
           });
           chunk({}, "tool_calls");
         }
-      } else if (toolNames.has("memory_upsert")) {
+      } else if (toolNames.has("memory_search")) {
+        assert.equal(toolNames.has("memory_upsert"), false, "retired memory_upsert must be absent");
         if (lastUserStr.includes("第二轮追问验证思考零泄漏")) {
           followUpUpstreamMessagesJson = JSON.stringify(body.messages ?? []);
           chunk({ content: "第二轮回复：历史上下文干净。" });
@@ -219,8 +220,8 @@ export default async function verifyLiveOpenAiCompat() {
           const raw = Array.isArray(lastMsg.content)
             ? lastMsg.content.map((p) => p.text ?? "").join("")
             : lastMsg.content;
-          assert.equal(JSON.parse(raw).ok, true, "memory_upsert tool result must succeed");
-          chunk({ reasoning_content: "THINK_CANARY_REASONING_7712: 先核对写入回执" });
+          assert.equal(JSON.parse(raw).ok, true, "memory_search tool result must succeed");
+          chunk({ reasoning_content: "THINK_CANARY_REASONING_7712: 先核对检索回执" });
           chunk({ content: "<thi" });
           chunk({ content: "nk>THINK_CANARY_TAG_8823: 再组织最终结论</th" });
           chunk({ content: "ink>\n整理完成：已写入私有记忆 🚀。" });
@@ -229,8 +230,7 @@ export default async function verifyLiveOpenAiCompat() {
           sawWriteMemoryToolCall = true;
           const callId = `call_wrk_${randomUUID().slice(0, 8)}`;
           const args = JSON.stringify({
-            summary: "UTF-8 记忆 🚀",
-            detail: memoryNote,
+            query: `限流 ${memoryNote.split("\n")[0]}`,
           });
           const split = args.indexOf("🚀");
           chunk({
@@ -239,7 +239,7 @@ export default async function verifyLiveOpenAiCompat() {
                 index: 0,
                 id: callId,
                 type: "function",
-                function: { name: "memory_upsert", arguments: args.slice(0, split) },
+                function: { name: "memory_search", arguments: args.slice(0, split) },
               },
             ],
           });
@@ -338,7 +338,7 @@ export default async function verifyLiveOpenAiCompat() {
     );
     assert(
       firstBotReply,
-      "worker session must persist final bot reply after split UTF-8 memory_upsert call",
+      "worker session must persist final bot reply after split UTF-8 memory_search call",
     );
     assert.equal(
       firstBotReply.text.includes("<think>"),
@@ -384,7 +384,7 @@ export default async function verifyLiveOpenAiCompat() {
     assert(maxTokensSeen >= 8_192, `live max_tokens should be >= 8192, got ${maxTokensSeen}`);
 
     console.log(
-      "live-openai-compat: split UTF-8 memory_upsert SSE tool call -> callback persisted update with max_tokens>=8192",
+      "live-openai-compat: split UTF-8 memory_search SSE tool call -> callback persisted update with max_tokens>=8192",
     );
   } finally {
     try {

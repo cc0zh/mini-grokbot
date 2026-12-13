@@ -35,15 +35,12 @@ import {
 import { openDatabase } from "../../../dist/state/db.js";
 import { DeskStore } from "../../../dist/state/desk-store.js";
 import {
+  createOwnerMemoryItem,
   getMemoryItemById,
   listMemoryItems,
   readMemoryItemForActor,
-  upsertAgentMemoryItem,
+  recordCommittedExperienceItem,
 } from "../../../dist/state/memory.js";
-import {
-  listVisibleMemoryItemsForSnapshot,
-  readMemoryItemForSnapshot,
-} from "../../../dist/state/memory-visibility.js";
 import { SnapshotStore } from "../../../dist/state/snapshot-store.js";
 import {
   computeManifestTreeSha256,
@@ -149,13 +146,11 @@ function verifyFsBlobAndMemoryIsolationSync() {
           baseManifest: baseline,
         });
 
-        const mainMemRes = upsertAgentMemoryItem(db, {
+        const mainMemRes = recordCommittedExperienceItem(db, {
+          topicId: topic.id,
           summary: `Mainline rule ${s.seedToken}`,
           detail: `Baseline mainline memory detail ${s.seedToken}`,
-          scope: "topic",
-          topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
+          keywords: `baseline ${s.seedToken}`,
         });
         assert.equal(mainMemRes.ok, true);
         const mainMem = mainMemRes.item;
@@ -233,37 +228,9 @@ function verifyFsBlobAndMemoryIsolationSync() {
         assert.equal(existsSync(join(ws, s.extraSubdir)), false);
         assertBlobsIntactAndWritable(join(ws, ".desk", "blobs"));
 
-        // Staged memory isolation & ancestor supersedes_target_id masking
+        // V0 memory decoupling from branch snapshot overlays & SQLite physical invariants
         const b0 = branches[0].snap;
         const b1 = branches[1].snap;
-        const b0New = upsertAgentMemoryItem(db, {
-          summary: `B0 staged note ${s.seedToken}`,
-          detail: "Branch 0 only staged memory",
-          scope: "topic",
-          topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
-          snapshotId: b0.id,
-        });
-        assert.equal(b0New.ok, true);
-        assert.equal(b0New.item.status, "staged");
-        assert.equal(b0New.item.snapshotId, b0.id);
-
-        const b0Sub = upsertAgentMemoryItem(db, {
-          summary: `B0 replaces mainline ${s.seedToken}`,
-          detail: "Supersedes mainline in branch 0 only",
-          scope: "topic",
-          topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
-          supersedesId: mainMem.id,
-          snapshotId: b0.id,
-        });
-        assert.equal(b0Sub.ok, true);
-        assert.equal(b0Sub.item.status, "staged");
-        assert.equal(b0Sub.item.supersedesTargetId, mainMem.id);
-        assert.equal(b0Sub.supersededItem, null, "staged supersede must not mutate mainline row");
-
         const child0 = SnapshotStore.forkSnapshot(db, {
           topicId: topic.id,
           parentSnapshotId: b0.id,
@@ -271,113 +238,124 @@ function verifyFsBlobAndMemoryIsolationSync() {
           sandboxMode: "readonly_shared",
           baseManifest: baseline,
         });
-        const c0Mem = upsertAgentMemoryItem(db, {
-          summary: `Child0 staged ${s.seedToken}`,
-          detail: "Grandchild staged detail",
+        assert.equal(child0.parentSnapshotId, b0.id);
+        assert.equal(child0.sandboxMode, "readonly_shared");
+        assert.notEqual(b0.id, b1.id);
+        assert.equal(WORKER_TOOL_IDS.includes("memory_upsert"), false);
+
+        const ownerRule = createOwnerMemoryItem(db, {
           scope: "topic",
           topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
-          snapshotId: child0.id,
+          kind: "rule",
+          summary: `ROM rule ${s.seedToken}`,
+          detail: "Owner ROM rule stays active across all isolated sandboxes",
         });
-        assert.equal(c0Mem.ok, true);
+        assert.equal(ownerRule.ok, true);
+        assert.equal(ownerRule.item.status, "active");
+        assert.equal(ownerRule.item.kind, "rule");
+        assert.equal(ownerRule.item.source, "owner");
+        assert.equal(ownerRule.item.snapshotId, null);
+        assert.equal(ownerRule.item.checkpointId, null);
+        assert.equal(ownerRule.item.supersedesTargetId, null);
 
-        const b1Mem = upsertAgentMemoryItem(db, {
-          summary: `B1 sibling staged ${s.seedToken}`,
-          detail: "Sibling branch 1 staged detail",
-          scope: "topic",
-          topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
-          snapshotId: b1.id,
-        });
-        assert.equal(b1Mem.ok, true);
-
-        // Mainline row must remain active & un-superseded
         const mainReloaded = getMemoryItemById(db, mainMem.id);
         assert.equal(mainReloaded?.status, "active");
         assert.equal(mainReloaded?.supersededBy, null);
+        assert.equal(mainReloaded?.snapshotId, null);
+        assert.equal(mainReloaded?.checkpointId, null);
+        assert.equal(mainReloaded?.supersedesTargetId, null);
 
-        // listMemoryItems & readMemoryItemForActor must never expose staged memories
+        // Verify SQLite CHECK physically rejects legacy staged/dropped status or snapshot/checkpoint coupling
+        const badInsert = db.prepare(
+          `INSERT INTO memory_items (
+             id, scope, topic_id, kind, summary, detail, keywords, source,
+             checkpoint_id, status, snapshot_id, supersedes_target_id, created_at, updated_at
+           ) VALUES (?, 'topic', ?, 'experience', '"s"', '"d"', '""', 'agent_inferred', ?, ?, ?, ?, ?, ?)`,
+        );
+        const nowTs = new Date().toISOString();
+        assert.throws(() =>
+          badInsert.run(`bad-staged-${s.idx}`, topic.id, null, "staged", null, null, nowTs, nowTs),
+        );
+        assert.throws(() =>
+          badInsert.run(
+            `bad-dropped-${s.idx}`,
+            topic.id,
+            null,
+            "dropped",
+            null,
+            null,
+            nowTs,
+            nowTs,
+          ),
+        );
+        assert.throws(() =>
+          badInsert.run(`bad-snap-${s.idx}`, topic.id, null, "active", b0.id, null, nowTs, nowTs),
+        );
+        assert.throws(() =>
+          badInsert.run(`bad-cp-${s.idx}`, topic.id, "cp-1", "active", null, null, nowTs, nowTs),
+        );
+        assert.throws(() =>
+          badInsert.run(
+            `bad-target-${s.idx}`,
+            topic.id,
+            null,
+            "active",
+            null,
+            mainMem.id,
+            nowTs,
+            nowTs,
+          ),
+        );
+
+        // Superseding committed LSM experience updates supersededBy cleanly while ROM rule is immutable
+        const ruleOverwrite = recordCommittedExperienceItem(db, {
+          topicId: topic.id,
+          summary: "attempt rule overwrite",
+          detail: "blocked",
+          supersedesId: ownerRule.item.id,
+        });
+        assert.equal(ruleOverwrite.ok, false);
+        assert.equal(ruleOverwrite.code, "owner_rule_immutable");
+
+        const v2Mem = recordCommittedExperienceItem(db, {
+          topicId: topic.id,
+          summary: `Updated mainline finding ${s.seedToken}`,
+          detail: "V2 detail replacing baseline finding",
+          supersedesId: mainMem.id,
+        });
+        assert.equal(v2Mem.ok, true);
+        assert.equal(v2Mem.item.status, "active");
+        assert.equal(v2Mem.item.snapshotId, null);
+        assert.equal(v2Mem.item.checkpointId, null);
+        assert.equal(v2Mem.item.supersedesTargetId, null);
+        assert.equal(v2Mem.supersededItem?.status, "superseded");
+        assert.equal(getMemoryItemById(db, mainMem.id)?.status, "superseded");
+        assert.equal(getMemoryItemById(db, mainMem.id)?.supersededBy, v2Mem.item.id);
+
+        const activeMainline = listMemoryItems(db, { topicId: topic.id, status: "active" });
+        const activeIds = new Set(activeMainline.map((m) => m.id));
+        assert.equal(activeIds.has(ownerRule.item.id), true);
+        assert.equal(activeIds.has(v2Mem.item.id), true);
+        assert.equal(activeIds.has(mainMem.id), false);
+
         const allMainline = listMemoryItems(db, { topicId: topic.id, status: "all" });
-        const allMainIds = new Set(allMainline.map((m) => m.id));
-        assert.equal(allMainIds.has(mainMem.id), true);
-        assert.equal(allMainIds.has(b0New.item.id), false);
-        assert.equal(allMainIds.has(b0Sub.item.id), false);
-        assert.equal(allMainIds.has(c0Mem.item.id), false);
-        assert.equal(allMainIds.has(b1Mem.item.id), false);
         assert.equal(
-          readMemoryItemForActor(db, { id: b0New.item.id, actorTopicId: topic.id }).ok,
-          false,
-        );
-
-        // Branch 0 view: sees b0New + b0Sub, masks mainMem, hides b1Mem & c0Mem
-        const b0View = new Set(
-          listVisibleMemoryItemsForSnapshot(db, { snapshotId: b0.id, topicId: topic.id }).map(
-            (m) => m.id,
-          ),
-        );
-        assert.equal(b0View.has(b0New.item.id), true);
-        assert.equal(b0View.has(b0Sub.item.id), true);
-        assert.equal(b0View.has(mainMem.id), false, "supersedes_target_id must mask mainline row");
-        assert.equal(b0View.has(b1Mem.item.id), false, "sibling staged memory must be invisible");
-        assert.equal(b0View.has(c0Mem.item.id), false, "child staged memory must not leak upward");
-
-        // Child 0 view: inherits ancestor b0New + b0Sub, still masks mainMem, hides sibling b1Mem
-        const c0View = new Set(
-          listVisibleMemoryItemsForSnapshot(db, { snapshotId: child0.id, topicId: topic.id }).map(
-            (m) => m.id,
-          ),
-        );
-        assert.equal(c0View.has(c0Mem.item.id), true);
-        assert.equal(c0View.has(b0New.item.id), true);
-        assert.equal(c0View.has(b0Sub.item.id), true);
-        assert.equal(
-          c0View.has(mainMem.id),
-          false,
-          "ancestor supersedes_target_id must mask child",
-        );
-        assert.equal(c0View.has(b1Mem.item.id), false);
-        assert.equal(
-          readMemoryItemForSnapshot(db, {
-            snapshotId: child0.id,
-            id: mainMem.id,
-            actorTopicId: topic.id,
-          }).ok,
-          false,
+          allMainline.some((m) => m.id === mainMem.id),
+          true,
         );
         assert.equal(
-          readMemoryItemForSnapshot(db, {
-            snapshotId: child0.id,
-            id: b1Mem.item.id,
-            actorTopicId: topic.id,
-          }).ok,
+          readMemoryItemForActor(db, { id: v2Mem.item.id, actorTopicId: topic.id }).ok,
+          true,
+        );
+        assert.equal(
+          readMemoryItemForActor(db, { id: ownerRule.item.id, actorTopicId: topic.id }).ok,
+          true,
+        );
+        assert.equal(
+          readMemoryItemForActor(db, { id: v2Mem.item.id, actorTopicId: "other-topic" }).ok,
           false,
         );
-
-        // Sibling Branch 1 view: sees mainMem + b1Mem, zero leakage from Branch 0
-        const b1View = new Set(
-          listVisibleMemoryItemsForSnapshot(db, { snapshotId: b1.id, topicId: topic.id }).map(
-            (m) => m.id,
-          ),
-        );
-        assert.equal(b1View.has(mainMem.id), true);
-        assert.equal(b1View.has(b1Mem.item.id), true);
-        assert.equal(b1View.has(b0New.item.id), false);
-        assert.equal(b1View.has(b0Sub.item.id), false);
-
-        // Reparenting child0 staged memory into parent b0 keeps it staged & visible in b0 only
-        const reparented = store.reparentSnapshotMemoryInTx(child0.id, b0.id);
-        assert.equal(reparented, 1);
-        const c0After = getMemoryItemById(db, c0Mem.item.id);
-        assert.equal(c0After?.status, "staged");
-        assert.equal(c0After?.snapshotId, b0.id);
-        const b0ViewAfter = new Set(
-          listVisibleMemoryItemsForSnapshot(db, { snapshotId: b0.id, topicId: topic.id }).map(
-            (m) => m.id,
-          ),
-        );
-        assert.equal(b0ViewAfter.has(c0Mem.item.id), true);
+        assert.equal("reparentSnapshotMemoryInTx" in store, false);
 
         // Default resolveSandboxRoot (sibling .mgb-sandboxes) also never has .desk segment
         const defaultSandboxRoot = resolveSandboxRoot(ws, {});
@@ -1001,13 +979,10 @@ function verifyDisjointMergeWalAndCrashRecovery() {
           baseManifest,
         });
 
-        const baseMem = upsertAgentMemoryItem(db, {
+        const baseMem = recordCommittedExperienceItem(db, {
+          topicId: topic.id,
           summary: `Base exp ${s.tok}`,
           detail: "Initial experience",
-          scope: "topic",
-          topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
         });
         assert.equal(baseMem.ok, true);
 
@@ -1054,24 +1029,16 @@ function verifyDisjointMergeWalAndCrashRecovery() {
         writeFileSync(join(matB.sandboxDir, "src", "b.txt"), `promoted-b-${s.tok}`, "utf8");
         if (s.deleteOld) rmSync(join(matB.sandboxDir, "src", "obsolete.txt"), { force: true });
 
-        const memA = upsertAgentMemoryItem(db, {
-          summary: `Branch A finding ${s.tok}`,
+        const memA = recordCommittedExperienceItem(db, {
+          topicId: topic.id,
+          summary: `Committed finding A ${s.tok}`,
           detail: "A detail",
-          scope: "topic",
-          topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
-          snapshotId: snapA.id,
         });
-        const memB = upsertAgentMemoryItem(db, {
-          summary: `Branch B supersedes ${s.tok}`,
-          detail: "B detail",
-          scope: "topic",
+        const memB = recordCommittedExperienceItem(db, {
           topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
+          summary: `Committed supersedes B ${s.tok}`,
+          detail: "B detail",
           supersedesId: baseMem.item.id,
-          snapshotId: snapB.id,
         });
         assert.equal(memA.ok, true);
         assert.equal(memB.ok, true);
@@ -1112,9 +1079,10 @@ function verifyDisjointMergeWalAndCrashRecovery() {
 
         assert.equal(SnapshotStore.getById(db, snapA.id)?.status, "promoted");
         assert.equal(SnapshotStore.getById(db, snapB.id)?.status, "promoted");
+        assert.deepEqual(promo.promotedMemoryIds, []);
         assert.equal(getMemoryItemById(db, memA.item.id)?.status, "active");
         assert.equal(getMemoryItemById(db, memA.item.id)?.snapshotId, null);
-        assert.equal(getMemoryItemById(db, memA.item.id)?.checkpointId, promo.checkpoint.id);
+        assert.equal(getMemoryItemById(db, memA.item.id)?.checkpointId, null);
         assert.equal(getMemoryItemById(db, memB.item.id)?.status, "active");
         assert.equal(getMemoryItemById(db, baseMem.item.id)?.status, "superseded");
         assert.equal(getMemoryItemById(db, baseMem.item.id)?.supersededBy, memB.item.id);
@@ -1378,23 +1346,15 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
             sandboxRelDir: sandboxDir,
             baseManifest,
           });
-          const mem1 = upsertAgentMemoryItem(db, {
+          const mem1 = recordCommittedExperienceItem(db, {
+            topicId: topic.id,
             summary: `Node ${i} mem A`,
             detail: `detail-${i}-a`,
-            scope: "topic",
-            topicId: topic.id,
-            actorRole: "coworker",
-            actorTopicId: topic.id,
-            snapshotId: snap.id,
           });
-          const mem2 = upsertAgentMemoryItem(db, {
+          const mem2 = recordCommittedExperienceItem(db, {
+            topicId: topic.id,
             summary: `Node ${i} mem B`,
             detail: `detail-${i}-b`,
-            scope: "topic",
-            topicId: topic.id,
-            actorRole: "coworker",
-            actorTopicId: topic.id,
-            snapshotId: snap.id,
           });
           assert.equal(mem1.ok, true);
           assert.equal(mem2.ok, true);
@@ -1414,7 +1374,7 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
 
         const res = store.dropSnapshotSubtreeInTx(targetId);
         assert.deepEqual([...res.droppedIds].sort(), [...expectedDropIds].sort());
-        assert.equal(res.droppedMemories, expectedDropIds.length * 2);
+        assert.equal(res.droppedMemories, 0);
 
         for (const dir of res.sandboxDirs) {
           teardownSandboxDir(dir);
@@ -1430,7 +1390,7 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
             assert.equal(workerNow?.activeSnapshotId, null);
             for (const mId of node.memIds) {
               const m = getMemoryItemById(db, mId);
-              assert.equal(m?.status, "dropped");
+              assert.equal(m?.status, "active");
               assert.equal(m?.snapshotId, null);
             }
           } else {
@@ -1438,8 +1398,8 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
             assert.equal(workerNow?.activeSnapshotId, node.snap.id);
             for (const mId of node.memIds) {
               const m = getMemoryItemById(db, mId);
-              assert.equal(m?.status, "staged");
-              assert.equal(m?.snapshotId, node.snap.id);
+              assert.equal(m?.status, "active");
+              assert.equal(m?.snapshotId, null);
             }
           }
         }

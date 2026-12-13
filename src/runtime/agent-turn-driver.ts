@@ -333,6 +333,7 @@ function assembleEnvelopeForSpec(params: {
     ...(request.handoffSummary ? { handoffSummary: request.handoffSummary } : {}),
     hardRules: request.hardRules,
     ...(promptSpec.memoryIndex.length > 0 ? { memoryIndex: promptSpec.memoryIndex } : {}),
+    ...(promptSpec.l2RemainingCount ? { l2RemainingCount: promptSpec.l2RemainingCount } : {}),
     ...(promptSpec.recentCheckpoints.length > 0
       ? { recentCheckpoints: promptSpec.recentCheckpoints }
       : {}),

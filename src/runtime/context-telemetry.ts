@@ -303,7 +303,7 @@ function computeWorkerMetrics(
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
 
-  const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex);
+  const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex, data.l2RemainingCount ?? 0);
   const checkpointsXml = formatRecentCheckpointsXml(data.recentCheckpoints);
   const roleLabels = { user: "user", assistant: "worker" };
   const envelope = assemblePromptEnvelope({
@@ -311,9 +311,10 @@ function computeWorkerMetrics(
     tools: toolBreakdown.toolPayloads,
     hardRules: data.hardRules,
     includeRuleDetails: true,
+    ...(memoryIndexXml ? { memoryIndexXml } : {}),
     history: data.history,
     roleLabels,
-    tailBlocks: [memoryIndexXml, checkpointsXml],
+    tailBlocks: [checkpointsXml],
     contextWindow,
   });
   const { hardRulesXml, trimmed } = envelope;
@@ -437,7 +438,7 @@ function computeWorkerMetrics(
   const trailingUserTokens =
     data.hasActiveRun && trimmed.retainedMessages.at(-1)?.author === "user" ? lastLineTokens : 0;
   const newInputTokens =
-    botMsgCount === 0 ? usedTokens : Math.min(usedTokens, memoryContextTokens + trailingUserTokens);
+    botMsgCount === 0 ? usedTokens : Math.min(usedTokens, checkpointsTokens + trailingUserTokens);
   const cachedPrefixTokens = usedTokens - newInputTokens;
 
   return {

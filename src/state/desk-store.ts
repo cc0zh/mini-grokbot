@@ -35,27 +35,26 @@ import {
   setAutoRetryCount,
 } from "./mailbox-store.js";
 import {
-  bindMemoriesToCheckpoint,
   createOwnerMemoryItem,
   deleteOwnerMemoryItem,
   getMemoryItemById,
-  listActiveExperienceIndexForPrompt,
   listActiveRulesForPrompt,
   listMemoryItems,
+  MemoryRecordOps,
   readMemoryItemForActor,
-  revertAgentMemoryItem,
-  SnapshotMemoryOps,
+  recordCommittedExperienceItem,
   searchMemoryItems,
   updateOwnerMemoryItem,
-  upsertAgentMemoryItem,
 } from "./memory.js";
-import { syncGlobalMemoryMirrors, syncTopicMemoryMirrors } from "./memory-mirror.js";
 import {
-  listVisibleExperienceIndexForSnapshot,
-  listVisibleMemoryItemsForSnapshot,
-  readMemoryItemForSnapshot,
-  searchMemoryItemsForSnapshot,
-} from "./memory-visibility.js";
+  clearMemoryTombstone,
+  getMemoryFunnelStats,
+  incrementMemoryFunnelStats,
+  isMemoryTombstoned,
+  listMemoryTombstones,
+  recordMemoryTombstone,
+} from "./memory-ledger.js";
+import { syncGlobalMemoryMirrors, syncTopicMemoryMirrors } from "./memory-mirror.js";
 import { collectInheritedReadSlices } from "./receipt-read-seeding.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
@@ -65,10 +64,12 @@ import { buildStageLoopView, buildSubagentSummariesForParent } from "./stage-loo
 import {
   clearThreadHandoffBoundary,
   getThreadExecutionConfig,
+  getThreadFrozenL1Memory,
   getThreadHandoffContext,
   listMessagesSinceHandoffBoundary,
   resolveLiveTargetSessionId,
   setThreadExecutionConfig,
+  setThreadFrozenL1Memory,
   setThreadHandoffBoundary,
 } from "./standalone-sessions.js";
 import {
@@ -118,31 +119,34 @@ const THREAD_SESSION_METHODS = Object.freeze({
   getHandoffContext: getThreadHandoffContext,
   getExecutionConfig: getThreadExecutionConfig,
   setExecutionConfig: setThreadExecutionConfig,
+  getFrozenL1Memory: getThreadFrozenL1Memory,
+  setFrozenL1Memory: setThreadFrozenL1Memory,
   resolveLiveTargetSessionId,
   listMessagesSinceHandoffBoundary,
 });
 
 const MEMORY_METHODS = Object.freeze({
   getById: getMemoryItemById,
+  getRecordById: MemoryRecordOps.getRecordById,
   list: listMemoryItems,
+  queryFtsCandidates: MemoryRecordOps.queryFtsCandidates,
   search: searchMemoryItems,
   readForActor: readMemoryItemForActor,
-  listVisibleForSnapshot: listVisibleMemoryItemsForSnapshot,
-  searchForSnapshot: searchMemoryItemsForSnapshot,
-  readForSnapshot: readMemoryItemForSnapshot,
-  listVisibleExperienceIndexForSnapshot,
-  promoteForSnapshot: SnapshotMemoryOps.promoteForSnapshot,
-  promoteForSnapshots: SnapshotMemoryOps.promoteForSnapshots,
-  reparentForSnapshot: SnapshotMemoryOps.reparentForSnapshot,
-  dropForSnapshots: SnapshotMemoryOps.dropForSnapshots,
-  upsertAgent: upsertAgentMemoryItem,
-  bindToCheckpoint: bindMemoriesToCheckpoint,
   createOwner: createOwnerMemoryItem,
+  recordExperience: recordCommittedExperienceItem,
   updateOwner: updateOwnerMemoryItem,
   deleteOwner: deleteOwnerMemoryItem,
-  revertAgent: revertAgentMemoryItem,
+  setDirtyReason: MemoryRecordOps.setDirtyReason,
+  incrementAppearances: MemoryRecordOps.incrementAppearances,
+  incrementHitCount: MemoryRecordOps.incrementHitCount,
   listActiveRulesForPrompt,
-  listActiveExperienceIndexForPrompt,
+  listActiveTopicExperiences: MemoryRecordOps.listActiveTopicExperiences,
+  recordTombstone: recordMemoryTombstone,
+  clearTombstone: clearMemoryTombstone,
+  isTombstoned: isMemoryTombstoned,
+  listTombstones: listMemoryTombstones,
+  incrementFunnel: incrementMemoryFunnelStats,
+  getFunnelStats: getMemoryFunnelStats,
   syncGlobalMirrors: syncGlobalMemoryMirrors,
   syncTopicMirrors: syncTopicMemoryMirrors,
 });
@@ -341,16 +345,9 @@ export class DeskStore extends SessionStore {
         this.rawDb,
         rootSnapshotId,
       );
-      const droppedMemories = SnapshotMemoryOps.dropForSnapshots(this.rawDb, droppedIds);
       this.clearSnapshotBindings(droppedIds);
-      return { droppedIds, sandboxDirs, droppedMemories };
+      return { droppedIds, sandboxDirs, droppedMemories: 0 };
     });
-  }
-
-  reparentSnapshotMemoryInTx(childSnapshotId: string, parentSnapshotId: string): number {
-    return this.transaction(() =>
-      SnapshotMemoryOps.reparentForSnapshot(this.rawDb, childSnapshotId, parentSnapshotId),
-    );
   }
 
   private collectPromotionSandboxDirs(input: PromoteSnapshotWithWalInput): string[] {
@@ -424,13 +421,8 @@ export class DeskStore extends SessionStore {
             clearSandboxRelDir: true,
           });
         }
-        const mem = SnapshotMemoryOps.promoteForSnapshots(
-          this.rawDb,
-          input.snapshotIds,
-          preparedCp.id,
-        );
-        promotedMemoryIds = mem.promotedIds;
-        supersededMemoryIds = mem.supersededIds;
+        promotedMemoryIds = [];
+        supersededMemoryIds = [];
         this.clearSnapshotBindings(input.snapshotIds);
       });
     } catch (err) {

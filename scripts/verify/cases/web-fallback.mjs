@@ -209,7 +209,8 @@ export default async function verifyWebFallback() {
     assert.equal(resC.ok, false);
     assert.equal(resC.code, "web_search_failed");
     assert.equal(resC.fallbackHint?.includes("<memory-index>"), true);
-    assert.equal(resC.fallbackHint?.includes("memory_upsert"), true);
+    assert.equal(resC.fallbackHint?.includes("memory_search"), true);
+    assert.equal(resC.fallbackHint?.includes("memory_upsert"), false);
 
     // Case D: webFetch retries once on transient failure, and returns fallbackHint when exhausted
     let fetchCallsD = 0;

@@ -336,13 +336,6 @@ export default async function verifyCoworkerSubagentAndRewind() {
               arguments: { path: "src/a.txt", content: "A_VERIFIED_OK\n" },
             },
             {
-              name: "memory_upsert",
-              arguments: {
-                summary: "Subworker2 staged finding",
-                detail: "Verified inside isolated subworker sandbox before merge into S_parent.",
-              },
-            },
-            {
               name: "run_project_script",
               arguments: { command: "node verify-a.mjs" },
             },
@@ -715,26 +708,34 @@ export default async function verifyCoworkerSubagentAndRewind() {
     );
     assert.equal(sub2Snap?.sandbox_rel_dir, null, "subworker 2 sandbox must be torn down");
 
-    // Verify staged memory re-parented to S_parent and invisible to mainline GET /api/v1/desk/memory
-    const stagedMemRow = db
-      .prepare(
-        "SELECT id, status, snapshot_id FROM memory_items WHERE topic_id = ? AND status = 'staged'",
-      )
-      .get(topic.id);
-    assert(stagedMemRow, "subworker 2 staged memory must exist in DB");
-    assert.equal(
-      stagedMemRow.snapshot_id,
-      parentSnapId,
-      "subworker 2 staged memory must be re-parented to S_parent",
+    // Verify V0 memory physical decoupling from S_parent/S_child sandboxes
+    const mainlineCommitted = service.desk.store.transaction(() =>
+      service.desk.store.memory.recordExperience({
+        topicId: topic.id,
+        summary: "Mainline V0 experience decoupled from subagent snapshots",
+        detail: "Remains active across subagent merges and cascading checkpoint rewinds.",
+      }),
     );
+    assert.equal(mainlineCommitted.ok, true);
+    const coupledSnapCount = Number(
+      db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM memory_items WHERE topic_id = ? AND snapshot_id IS NOT NULL",
+        )
+        .get(topic.id).cnt,
+    );
+    assert.equal(coupledSnapCount, 0, "V0 forbids snapshot-bound staged memories");
     const mainlineMemRes = await api(
       `/api/v1/desk/memory?topicId=${encodeURIComponent(topic.id)}&status=all`,
     );
     assert.equal(mainlineMemRes.status, 200);
     assert.equal(
-      mainlineMemRes.body.items.some((m) => m.id === stagedMemRow.id),
-      false,
-      "staged memory re-parented to S_parent must remain invisible to mainline GET /api/v1/desk/memory",
+      mainlineMemRes.body.items.some(
+        (m) =>
+          m.id === mainlineCommitted.item.id && m.snapshotId === null && m.checkpointId === null,
+      ),
+      true,
+      "mainline V0 memory must expose null snapshotId and checkpointId",
     );
 
     // -------------------------------------------------------------------------
@@ -916,16 +917,18 @@ export default async function verifyCoworkerSubagentAndRewind() {
       );
     }
 
-    // Assert subworker staged memory dropped atomically
-    const stagedMemAfter = db
-      .prepare("SELECT status, snapshot_id FROM memory_items WHERE id = ?")
-      .get(stagedMemRow.id);
-    assert.equal(stagedMemAfter?.status, "dropped", "subagent staged memory must drop atomically");
+    // Assert cascading rewind leaves V0 mainline memory active and reverts 0 memories
+    assert.deepEqual(rewindRes.body.revertedMemoryIds, []);
+    const committedMemAfter = db
+      .prepare("SELECT status, snapshot_id, checkpoint_id FROM memory_items WHERE id = ?")
+      .get(mainlineCommitted.item.id);
     assert.equal(
-      stagedMemAfter?.snapshot_id,
-      null,
-      "dropped staged memory snapshot_id must be NULL",
+      committedMemAfter?.status,
+      "active",
+      "V0 mainline memory survives cascading rewind",
     );
+    assert.equal(committedMemAfter?.snapshot_id, null);
+    assert.equal(committedMemAfter?.checkpoint_id, null);
 
     // Assert ZERO leaked sandbox directories on disk
     assert.equal(

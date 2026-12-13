@@ -545,12 +545,7 @@ export function rewindCheckpointOp(
       currentManifest,
     );
     const cuts = pre.ok ? pre.perThreadCuts : [];
-    const eligibleMemoryIds = pre.ok ? pre.preview.agentMemoriesToRevert.map((m) => m.id) : [];
-    const eligibleMemorySet = new Set(eligibleMemoryIds);
-    const rewindPlan = RewindPolicy.resolvePlan(mode, {
-      eligibleAgentMemoryIds: eligibleMemoryIds,
-      ...(options?.revertMemoryIds ? { requestedMemoryIds: options.revertMemoryIds } : {}),
-    });
+    const rewindPlan = RewindPolicy.resolvePlan(mode);
 
     ctx.store.checkpoints.recordRewindJournal({
       id: journalId,
@@ -574,13 +569,6 @@ export function rewindCheckpointOp(
     const backupCheckpoint = ctx.store.checkpoints.commitPrepared(preparedBackup);
 
     const revertedMemoryIds: string[] = [];
-    for (const mid of rewindPlan.memoryIdsToRevert) {
-      const reverted = ctx.store.memory.revertAgent(mid, {
-        doNotRestoreIds: eligibleMemorySet,
-        cutoffCreatedAt: cp.createdAt,
-      });
-      if (reverted.ok) revertedMemoryIds.push(mid);
-    }
 
     let excludedMessageCount = 0;
     let dismissedReviews = 0;
@@ -630,7 +618,7 @@ export function rewindCheckpointOp(
       workerName,
       dismissedReviews,
       affectedWorkerIds,
-      unrevertedMemoryCount: rewindPlan.unrevertedMemoryCount,
+      unrevertedMemoryCount: 0,
       droppedSandboxDirs: droppedSnapshots.sandboxDirs,
     };
   });

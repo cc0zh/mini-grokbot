@@ -10,9 +10,15 @@ export const memorySourceSchema = z.enum(["owner", "agent_inferred"]);
 export const memoryStatusSchema = z.enum(["active", "staged", "superseded", "dropped"]);
 export const mainlineMemoryStatusSchema = z.enum(["active", "superseded"]);
 export const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
+export const memoryDirtyReasonSchema = z.enum(["file_missing", "file_modified"]);
 
 export const MAX_MEMORY_SUMMARY_CHARS = 80;
 export const MAX_MEMORY_DETAIL_CHARS = 8_000;
+export const MAX_LSM_EXPERIENCE_DETAIL_CHARS = 1_500;
+export const DEFAULT_L1_MEMORY_BUDGET_BYTES = 7_168;
+export const MIN_L1_MEMORY_BUDGET_BYTES = 6_144;
+export const MAX_L1_MEMORY_BUDGET_BYTES = 8_192;
+export const MEMORY_FILE_SOFT_DIRTY_NOTICE = "[关联文件近期有改动，请以现行文件为准]";
 
 export const memorySummaryTextSchema = z
   .string()
@@ -69,6 +75,8 @@ export const memorySummaryItemSchema = z.strictObject({
   status: memoryStatusSchema,
   checkpointId: id.nullable(),
   updatedAt: timestamp,
+  relPath: z.string().nullable().optional(),
+  livenessNotice: z.string().nullable().optional(),
 });
 
 export const deskListMemoryResponseSchema = z.strictObject({
@@ -137,6 +145,7 @@ export type MemoryKind = z.infer<typeof memoryKindSchema>;
 export type MemorySource = z.infer<typeof memorySourceSchema>;
 export type MemoryStatus = z.infer<typeof memoryStatusSchema>;
 export type MemoryMirrorFile = z.infer<typeof memoryMirrorFileSchema>;
+export type MemoryDirtyReason = z.infer<typeof memoryDirtyReasonSchema>;
 export type MemoryItem = z.infer<typeof memoryItemSchema>;
 export type MemorySummaryItem = z.infer<typeof memorySummaryItemSchema>;
 export type DeskListMemoryResponse = z.infer<typeof deskListMemoryResponseSchema>;
@@ -145,3 +154,79 @@ export type DeskUpdateMemoryBody = z.infer<typeof deskUpdateMemoryBodySchema>;
 export type DeskDeleteMemoryResponse = z.infer<typeof deskDeleteMemoryResponseSchema>;
 export type DeskOpenMemoryMirrorBody = z.infer<typeof deskOpenMemoryMirrorBodySchema>;
 export type DeskOpenMemoryMirrorResponse = z.infer<typeof deskOpenMemoryMirrorResponseSchema>;
+
+export interface StoredMemoryRecord {
+  readonly item: MemoryItem;
+  readonly keywords: string;
+  readonly relPath: string | null;
+  readonly fileSha256: string | null;
+  readonly dirtyReason: MemoryDirtyReason | null;
+  readonly appearances: number;
+  readonly hitCount: number;
+}
+
+export interface FrozenSessionL1Memory {
+  readonly items: readonly MemorySummaryItem[];
+  readonly l2RemainingCount: number;
+  readonly byteLength: number;
+  readonly frozenAt: string;
+}
+
+export interface MemoryFunnelStats {
+  readonly scopeKey: string;
+  readonly topicId: string | null;
+  readonly compactionWrites: number;
+  readonly compactionNoops: number;
+  readonly fileHardSkips: number;
+  readonly fileSoftMarks: number;
+  readonly l1Exposures: number;
+  readonly searchExposures: number;
+  readonly readHits: number;
+  readonly tombstoneBlocks: number;
+  readonly updatedAt: string;
+}
+
+export type MemoryFileState =
+  | { readonly state: "unbound" }
+  | { readonly state: "unsafe" }
+  | { readonly state: "missing" }
+  | { readonly state: "present"; readonly sha256: string };
+
+export type MemoryFileLivenessDecision =
+  | {
+      readonly action: "clean";
+      readonly dirtyReason: null;
+      readonly funnelCounter: null;
+      readonly notice: null;
+    }
+  | {
+      readonly action: "soft_dirty";
+      readonly dirtyReason: "file_modified";
+      readonly funnelCounter: "file_soft_marks";
+      readonly notice: string;
+    }
+  | {
+      readonly action: "hard_skip";
+      readonly dirtyReason: "file_missing";
+      readonly funnelCounter: "file_hard_skips";
+      readonly notice: null;
+    };
+
+export interface MemorySearchCandidate<T> {
+  readonly entry: T;
+  readonly status: MemoryStatus;
+  readonly rawBm25: number;
+  readonly keywordsText: string;
+  readonly summaryText: string;
+  readonly detailText: string;
+  readonly relPath: string | null;
+  readonly hitCount: number;
+  readonly updatedAt: string;
+}
+
+export interface MemoryL1Candidate {
+  readonly summaryItem: MemorySummaryItem;
+  readonly keywordsText: string;
+  readonly detailText: string;
+  readonly hitCount: number;
+}

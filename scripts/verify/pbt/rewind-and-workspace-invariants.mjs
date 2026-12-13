@@ -23,18 +23,14 @@ function verifyRewindPolicySemantics() {
   runProperty(
     "rewind-policy-files-only-vs-files-and-context-vs-full",
     24,
-    (rng, idx) => ({
+    (_rng, idx) => ({
       mode: ["files_only", "files_and_context", "full"][idx % 3],
-      eligibleCount: Math.floor(rng() * 5),
-      requestFirst: rng() > 0.5,
     }),
     (s) => {
-      const eligible = Array.from({ length: s.eligibleCount }, (_, i) => `mem-${i}`);
-      const requested = s.requestFirst && eligible.length > 0 ? [eligible[0], "non-eligible"] : [];
-      const plan = RewindPolicy.resolvePlan(s.mode, {
-        eligibleAgentMemoryIds: eligible,
-        ...(requested.length > 0 ? { requestedMemoryIds: requested } : {}),
-      });
+      const plan = RewindPolicy.resolvePlan(s.mode);
+      assert.equal(plan.restoreFiles, true);
+      assert.equal("memoryIdsToRevert" in plan, false);
+      assert.equal(Object.isFrozen(plan), true);
       if (s.mode === "files_only") {
         assert.equal(plan.cutContext, false);
         assert.equal(plan.dismissReview, false);
@@ -48,10 +44,6 @@ function verifyRewindPolicySemantics() {
         assert.equal(plan.bounceTaskMeta, true);
         assert.equal(plan.clearHandoffPastCut, true);
       }
-      if (s.mode === "full") {
-        assert.deepEqual(plan.memoryIdsToRevert, eligible);
-      }
-      assert(plan.memoryIdsToRevert.every((id) => eligible.includes(id)));
     },
   );
 }

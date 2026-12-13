@@ -95,14 +95,6 @@ export default async function verifyCheckpointForkAndGitignore() {
               "export function calc(n) {\n  let s = 0;\n  for (let i = 0; i <= n; i++) s += i;\n  return s; // v2 loop\n}\n",
           },
         },
-        {
-          name: "memory_upsert",
-          args: {
-            scope: "topic",
-            summary: "主线采用 for 循环累加方案 v2",
-            detail: "第二轮在主线直接实现了循环版本。",
-          },
-        },
       ]);
     } else if (lastUser.includes("分叉实验：改用高斯公式 O(1) 方案 v3")) {
       capturedHistories.push(msgs.map(readMsgText).join("\n---\n"));
@@ -112,14 +104,6 @@ export default async function verifyCheckpointForkAndGitignore() {
           args: {
             path: "src/calc.js",
             content: "export const calc = (n) => (n * (n + 1)) / 2; // v3 gauss formula\n",
-          },
-        },
-        {
-          name: "memory_upsert",
-          args: {
-            scope: "topic",
-            summary: "分叉分支采用高斯公式 O(1) 方案 v3",
-            detail: "在隔离分叉沙箱内验证了 O(1) 公式写法。",
           },
         },
       ]);
@@ -339,10 +323,23 @@ export default async function verifyCheckpointForkAndGitignore() {
         note: "采纳 O(1) 高斯公式实现",
       }),
     });
+    const seededOwnerMem = await api("/api/v1/desk/memory", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "create",
+        scope: "topic",
+        topicId,
+        kind: "experience",
+        summary: "分叉实验保持记忆与文件回滚物理正交",
+        detail: "V0 记忆不再随沙箱分叉或存档点回退。",
+      }),
+    });
+    assert.equal(seededOwnerMem.status, 201);
+
     assert.equal(promoted.status, 200);
     assert.equal(promoted.json.workerSession.activeSnapshotId, null);
     assert.notEqual(promoted.json.backupCheckpoint, null);
-    assert.equal(promoted.json.promotedMemoryIds.length, 1);
+    assert.deepEqual(promoted.json.promotedMemoryIds, []);
 
     const liveCalcAfterPromote = await readFile(join(ws, "src", "calc.js"), "utf8");
     assert.equal(liveCalcAfterPromote.includes("v3 gauss formula"), true);
@@ -357,7 +354,9 @@ export default async function verifyCheckpointForkAndGitignore() {
 
     const mainMemAfterPromote = await api(`/api/v1/desk/memory?topicId=${topicId}`);
     assert.equal(
-      mainMemAfterPromote.json.items.some((m) => m.summary.includes("高斯公式")),
+      mainMemAfterPromote.json.items.some(
+        (m) => m.id === seededOwnerMem.json.id && m.snapshotId === null,
+      ),
       true,
     );
 

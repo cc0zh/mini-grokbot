@@ -15,7 +15,6 @@ import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { materializeCowSandbox, persistSandboxBlobs } from "../state/workspace-stage.js";
 import { stopWorkerOp } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { syncMirrorsForScope } from "./memory-operations.js";
 import {
   dropSnapshotSubtreeOp,
   refreshSnapshotStateOp,
@@ -341,10 +340,6 @@ export function promoteForkOp(
   if (!walRes.ok) return { status: 404, code: walRes.code };
 
   teardownSandboxDirsSafe(walRes.sandboxDirsToCleanup);
-  if (walRes.promotedMemoryIds.length + walRes.supersededMemoryIds.length > 0) {
-    syncMirrorsForScope(ctx, "topic", topic.id);
-    ctx.emitUpdate("memory_updated", { topicId: topic.id });
-  }
   const updatedWorker =
     ctx.store.transaction(() => ctx.store.getWorkerSession(checked.worker.id), "BEGIN") ??
     checked.worker;

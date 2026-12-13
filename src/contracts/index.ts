@@ -4,6 +4,7 @@ export * from "./http-schemas.js";
 export { type StageLoopView, stageLoopViewSchema } from "./http-schemas.js";
 export * from "./http-types.js";
 export * from "./memory-schemas.js";
+export * from "./memory-tokenizer.js";
 export * from "./ports.js";
 export * from "./receipt-schemas.js";
 export * from "./tool-catalog.js";

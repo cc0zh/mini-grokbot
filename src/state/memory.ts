@@ -1,18 +1,30 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
+  buildFtsMatchQuery,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
   MAX_MEMORY_DETAIL_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
+  type MemoryDirtyReason,
   type MemoryItem,
   type MemoryKind,
   type MemoryScope,
+  type MemorySearchCandidate,
   type MemoryStatus,
   type MemorySummaryItem,
   memoryItemSchema,
   memorySummaryItemSchema,
+  type StoredMemoryRecord,
+  tokenizeMemoryText,
+  tokenizeToFtsColumn,
 } from "../contracts/index.js";
-import { memoryItemFromRow } from "./row-mappers.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import {
+  clearMemoryTombstone,
+  incrementMemoryFunnelStats,
+  isMemoryTombstoned,
+  recordMemoryTombstone,
+} from "./memory-ledger.js";
+import { memoryItemFromRow, storedMemoryRecordFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";
 
 const nowIso = () => new Date().toISOString();
@@ -30,37 +42,48 @@ function deriveMemorySummary(text: string): string {
     : `${chars.slice(0, MAX_MEMORY_SUMMARY_CHARS - 1).join("")}…`;
 }
 
-const clampDetail = (text: string): string => {
+const clampDetail = (text: string, maxChars = MAX_MEMORY_DETAIL_CHARS): string => {
   const chars = [...text];
-  return chars.length <= MAX_MEMORY_DETAIL_CHARS
-    ? text
-    : chars.slice(0, MAX_MEMORY_DETAIL_CHARS).join("");
+  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join("");
 };
 
-const toSummaryItem = (item: MemoryItem): MemorySummaryItem =>
-  memorySummaryItemSchema.parse({
-    id: item.id,
-    scope: item.scope,
-    topicId: item.topicId,
-    kind: item.kind,
-    summary: item.summary,
-    source: item.source,
-    status: item.status,
-    checkpointId: item.checkpointId,
-    updatedAt: item.updatedAt,
+export function toMemorySummaryItem(
+  record: StoredMemoryRecord,
+  livenessNotice?: string | null,
+): MemorySummaryItem {
+  return memorySummaryItemSchema.parse({
+    id: record.item.id,
+    scope: record.item.scope,
+    topicId: record.item.topicId,
+    kind: record.item.kind,
+    summary: record.item.summary,
+    source: record.item.source,
+    status: record.item.status,
+    checkpointId: null,
+    updatedAt: record.item.updatedAt,
+    ...(record.relPath ? { relPath: record.relPath } : {}),
+    ...(livenessNotice ? { livenessNotice } : {}),
   });
+}
 
 function syncMemoryFtsRow(
   db: DatabaseSync,
   memoryId: string,
+  keywords: string,
   summary: string,
   detail: string,
+  relPath: string | null,
 ): void {
+  const kwJoined = [keywords, relPath ?? ""].filter(Boolean).join(" ");
   stmt(db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
-  stmt(db, "INSERT INTO memory_items_fts (memory_id, summary, detail) VALUES (?, ?, ?)").run(
+  stmt(
+    db,
+    "INSERT INTO memory_items_fts (memory_id, keywords_tokens, summary_tokens, detail_tokens) VALUES (?, ?, ?, ?)",
+  ).run(
     memoryId,
-    summary,
-    detail,
+    tokenizeToFtsColumn(kwJoined),
+    tokenizeToFtsColumn(summary),
+    tokenizeToFtsColumn(detail),
   );
 }
 
@@ -68,14 +91,26 @@ function deleteMemoryFtsRow(db: DatabaseSync, memoryId: string): void {
   stmt(db, "DELETE FROM memory_items_fts WHERE memory_id = ?").run(memoryId);
 }
 
-function insertMemoryRow(db: DatabaseSync, item: MemoryItem): MemoryItem {
+function insertMemoryRow(
+  db: DatabaseSync,
+  item: MemoryItem,
+  extra?: {
+    readonly keywords?: string;
+    readonly relPath?: string | null;
+    readonly fileSha256?: string | null;
+  },
+): MemoryItem {
+  const keywords = (extra?.keywords ?? "").replace(/\s+/g, " ").trim();
+  const relPath = extra?.relPath?.trim() || null;
+  const fileSha256 = extra?.fileSha256?.trim().toLowerCase() || null;
   stmt(
     db,
     `INSERT INTO memory_items (
-       id, scope, topic_id, kind, summary, detail, source,
+       id, scope, topic_id, kind, summary, detail, keywords, rel_path, file_sha256,
+       dirty_reason, appearances, hit_count, source,
        checkpoint_id, origin_message_id, status, superseded_by,
        snapshot_id, supersedes_target_id, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, NULL, ?, ?, NULL, NULL, NULL, ?, ?)`,
   ).run(
     item.id,
     item.scope,
@@ -83,21 +118,18 @@ function insertMemoryRow(db: DatabaseSync, item: MemoryItem): MemoryItem {
     item.kind,
     encodeText(item.summary),
     encodeText(item.detail),
+    encodeText(keywords),
+    relPath,
+    fileSha256,
     item.source,
-    item.checkpointId,
     item.originMessageId,
     item.status,
-    item.snapshotId,
-    item.supersedesTargetId,
     item.createdAt,
     item.updatedAt,
   );
-  syncMemoryFtsRow(db, item.id, item.summary, item.detail);
+  syncMemoryFtsRow(db, item.id, keywords, item.summary, item.detail, relPath);
   return item;
 }
-
-const escapeLike = (term: string) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-const escapeFtsPhrase = (term: string) => `"${term.replaceAll('"', '""')}"`;
 
 export function seedInitialTopicMemory(
   db: DatabaseSync,
@@ -136,7 +168,12 @@ export function getMemoryItemById(db: DatabaseSync, id: string): MemoryItem | nu
   return row ? memoryItemFromRow(row) : null;
 }
 
-interface ListMemoryFilter {
+function getStoredMemoryRecordById(db: DatabaseSync, id: string): StoredMemoryRecord | null {
+  const row = stmt(db, "SELECT * FROM memory_items WHERE id = ?").get(id);
+  return row ? storedMemoryRecordFromRow(row) : null;
+}
+
+export interface ListMemoryFilter {
   scope?: MemoryScope | "all";
   topicId?: string;
   kind?: MemoryKind | "all";
@@ -181,6 +218,53 @@ function buildListMemoryWhere(filter?: ListMemoryFilter): {
   return { conditions, params };
 }
 
+function queryFtsMemoryCandidates(
+  db: DatabaseSync,
+  filter: ListMemoryFilter & { readonly q: string },
+): {
+  readonly candidates: MemorySearchCandidate<StoredMemoryRecord>[];
+  readonly corpusSize: number;
+} {
+  const tokens = tokenizeMemoryText(filter.q);
+  const ftsQuery = buildFtsMatchQuery(tokens);
+  if (!ftsQuery) return { candidates: [], corpusSize: 0 };
+
+  const { conditions, params } = buildListMemoryWhere(filter);
+  const countWhere = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const corpusSize = Number(
+    stmt(db, `SELECT count(*) AS cnt FROM memory_items m ${countWhere}`).get(...params)?.cnt ?? 0,
+  );
+  if (corpusSize === 0) return { candidates: [], corpusSize: 0 };
+
+  const cap = Math.min(200, Math.max(30, (filter.limit ?? 20) * 4));
+  const whereSql = ["memory_items_fts MATCH ?", ...conditions].join(" AND ");
+  const rows = stmt(
+    db,
+    `SELECT m.*, bm25(memory_items_fts, 3.0, 2.0, 1.0) AS raw_bm25
+     FROM memory_items_fts f
+     JOIN memory_items m ON m.id = f.memory_id
+     WHERE ${whereSql}
+     ORDER BY raw_bm25 ASC, m.hit_count DESC, m.updated_at DESC
+     LIMIT ?`,
+  ).all(ftsQuery, ...params, cap);
+
+  const candidates = rows.map((row) => {
+    const rec = storedMemoryRecordFromRow(row);
+    return {
+      entry: rec,
+      status: rec.item.status,
+      rawBm25: Number(row.raw_bm25 ?? 0),
+      keywordsText: rec.keywords,
+      summaryText: rec.item.summary,
+      detailText: rec.item.detail,
+      relPath: rec.relPath,
+      hitCount: rec.hitCount,
+      updatedAt: rec.item.updatedAt,
+    };
+  });
+  return { candidates, corpusSize };
+}
+
 export function listMemoryItems(db: DatabaseSync, filter?: ListMemoryFilter): MemoryItem[] {
   const limit = Math.min(200, Math.max(1, filter?.limit ?? 100));
   const query = filter?.q?.trim() ?? "";
@@ -196,32 +280,8 @@ export function listMemoryItems(db: DatabaseSync, filter?: ListMemoryFilter): Me
       .map(memoryItemFromRow);
   }
 
-  const tokens = query.split(/\s+/).filter(Boolean);
-  if (tokens.length > 0 && tokens.every((tok) => [...tok].length >= 3)) {
-    const ftsQuery = tokens.map(escapeFtsPhrase).join(" AND ");
-    const whereSql = ["memory_items_fts MATCH ?", ...conditions].join(" AND ");
-    return stmt(
-      db,
-      `SELECT m.* FROM memory_items_fts f JOIN memory_items m ON m.id = f.memory_id
-       WHERE ${whereSql} ORDER BY bm25(memory_items_fts), m.updated_at DESC LIMIT ?`,
-    )
-      .all(ftsQuery, ...params, limit)
-      .map(memoryItemFromRow);
-  }
-
-  for (const tok of tokens) {
-    const pat = escapeLike(tok);
-    conditions.push("(f.summary LIKE ? ESCAPE '\\' OR f.detail LIKE ? ESCAPE '\\')");
-    params.push(pat, pat);
-  }
-  const whereSql = `WHERE ${conditions.join(" AND ")}`;
-  return stmt(
-    db,
-    `SELECT m.* FROM memory_items_fts f JOIN memory_items m ON m.id = f.memory_id
-     ${whereSql} ORDER BY m.updated_at DESC, m.rowid DESC LIMIT ?`,
-  )
-    .all(...params, limit)
-    .map(memoryItemFromRow);
+  const { candidates } = queryFtsMemoryCandidates(db, { ...filter, q: query, limit });
+  return candidates.slice(0, limit).map((c) => c.entry.item);
 }
 
 export function searchMemoryItems(
@@ -249,28 +309,67 @@ export function searchMemoryItems(
   } else if (scope === "topic" && input.topicId) {
     effectiveTopicId = input.topicId;
   }
-  const items = listMemoryItems(db, {
+
+  const q = input.query.trim();
+  if (!q) {
+    const items = listMemoryItems(db, {
+      scope,
+      ...(effectiveTopicId && scope !== "global" ? { topicId: effectiveTopicId } : {}),
+      status: input.includeSuperseded ? "all" : "active",
+      limit: Math.min(20, Math.max(1, input.limit ?? 10)),
+    });
+    const filtered =
+      input.actorRole !== "secretary"
+        ? items.filter((item) => item.scope === "global" || item.topicId === input.actorTopicId)
+        : items;
+    return {
+      ok: true,
+      items: filtered.map((it) =>
+        memorySummaryItemSchema.parse({
+          id: it.id,
+          scope: it.scope,
+          topicId: it.topicId,
+          kind: it.kind,
+          summary: it.summary,
+          source: it.source,
+          status: it.status,
+          checkpointId: null,
+          updatedAt: it.updatedAt,
+        }),
+      ),
+    };
+  }
+
+  const { candidates } = queryFtsMemoryCandidates(db, {
     scope,
     ...(effectiveTopicId && scope !== "global" ? { topicId: effectiveTopicId } : {}),
     status: input.includeSuperseded ? "all" : "active",
-    q: input.query,
+    q,
     limit: Math.min(20, Math.max(1, input.limit ?? 10)),
   });
   const filtered =
     input.actorRole !== "secretary"
-      ? items.filter((item) => item.scope === "global" || item.topicId === input.actorTopicId)
-      : items;
-  return { ok: true, items: filtered.map(toSummaryItem) };
+      ? candidates.filter(
+          (c) => c.entry.item.scope === "global" || c.entry.item.topicId === input.actorTopicId,
+        )
+      : candidates;
+  return {
+    ok: true,
+    items: filtered
+      .slice(0, Math.min(20, Math.max(1, input.limit ?? 10)))
+      .map((c) => toMemorySummaryItem(c.entry)),
+  };
 }
 
 export function readMemoryItemForActor(
   db: DatabaseSync,
   input: { id: string; actorTopicId?: string },
-): { ok: true; item: MemoryItem } | { ok: false; code: "memory_not_found" | "cross_topic_denied" } {
-  const item = getMemoryItemById(db, input.id);
-  if (!item || item.status === "staged" || item.status === "dropped") {
-    return { ok: false, code: "memory_not_found" };
-  }
+):
+  | { ok: true; item: MemoryItem; record: StoredMemoryRecord }
+  | { ok: false; code: "memory_not_found" | "cross_topic_denied" } {
+  const record = getStoredMemoryRecordById(db, input.id);
+  if (!record) return { ok: false, code: "memory_not_found" };
+  const { item } = record;
   if (
     item.scope === "topic" &&
     input.actorTopicId !== undefined &&
@@ -278,153 +377,7 @@ export function readMemoryItemForActor(
   ) {
     return { ok: false, code: "cross_topic_denied" };
   }
-  return { ok: true, item };
-}
-
-function resolveSupersedesTarget(
-  db: DatabaseSync,
-  supersedesId: string,
-  actorRole: "secretary" | "coworker" | "subagent",
-  actorTopicId?: string,
-  snapshotId?: string | null,
-):
-  | { ok: true; item: MemoryItem }
-  | {
-      ok: false;
-      code: "memory_not_found" | "owner_rule_immutable" | "scope_forbidden" | "already_superseded";
-    } {
-  const target = getMemoryItemById(db, supersedesId);
-  if (!target || target.status === "dropped") return { ok: false, code: "memory_not_found" };
-  if (target.status === "staged") {
-    if (!snapshotId) return { ok: false, code: "memory_not_found" };
-    const visibleSnapshots = new Set(
-      SnapshotStore.listAncestorChain(db, snapshotId).map((s) => s.id),
-    );
-    if (!target.snapshotId || !visibleSnapshots.has(target.snapshotId)) {
-      return { ok: false, code: "memory_not_found" };
-    }
-  }
-  if (target.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
-  if (actorRole !== "secretary" && (target.scope !== "topic" || target.topicId !== actorTopicId)) {
-    return { ok: false, code: "scope_forbidden" };
-  }
-  if (target.status === "superseded") return { ok: false, code: "already_superseded" };
-  return { ok: true, item: target };
-}
-
-function resolveAgentMemoryScope(
-  db: DatabaseSync,
-  input: {
-    scope?: MemoryScope;
-    topicId?: string;
-    actorRole: "secretary" | "coworker" | "subagent";
-    actorTopicId?: string;
-  },
-):
-  | { ok: true; scope: MemoryScope; topicId: string | null }
-  | { ok: false; code: "scope_forbidden" | "topic_not_found" } {
-  const requestedScope = input.scope ?? (input.topicId || input.actorTopicId ? "topic" : "global");
-  if (input.actorRole !== "secretary") {
-    if (!input.actorTopicId || requestedScope === "global") {
-      return { ok: false, code: "scope_forbidden" };
-    }
-    if (input.topicId && input.topicId !== input.actorTopicId) {
-      return { ok: false, code: "scope_forbidden" };
-    }
-  }
-  const targetTopicId =
-    requestedScope === "global" ? null : (input.topicId ?? input.actorTopicId ?? null);
-  if (requestedScope === "topic") {
-    if (!targetTopicId || !stmt(db, "SELECT id FROM topics WHERE id = ?").get(targetTopicId)) {
-      return { ok: false, code: "topic_not_found" };
-    }
-  }
-  return { ok: true, scope: requestedScope, topicId: targetTopicId };
-}
-
-export function upsertAgentMemoryItem(
-  db: DatabaseSync,
-  input: {
-    summary: string;
-    detail: string;
-    scope?: MemoryScope;
-    topicId?: string;
-    actorRole: "secretary" | "coworker" | "subagent";
-    actorTopicId?: string;
-    originMessageId?: string | null;
-    supersedesId?: string;
-    snapshotId?: string | null;
-  },
-):
-  | { ok: true; item: MemoryItem; supersededItem: MemoryItem | null }
-  | {
-      ok: false;
-      code:
-        | "scope_forbidden"
-        | "topic_not_found"
-        | "memory_not_found"
-        | "owner_rule_immutable"
-        | "already_superseded";
-    } {
-  const scopeRes = resolveAgentMemoryScope(db, input);
-  if (!scopeRes.ok) return scopeRes;
-  const snapshotId = input.snapshotId?.trim() || null;
-  let supersededTarget: MemoryItem | null = null;
-  if (input.supersedesId) {
-    const targetRes = resolveSupersedesTarget(
-      db,
-      input.supersedesId,
-      input.actorRole,
-      input.actorTopicId,
-      snapshotId,
-    );
-    if (!targetRes.ok) return targetRes;
-    supersededTarget = targetRes.item;
-  }
-  const ts = nowIso();
-  const isStaged = snapshotId !== null;
-  const created = insertMemoryRow(
-    db,
-    memoryItemSchema.parse({
-      id: randomUUID(),
-      scope: scopeRes.scope,
-      topicId: scopeRes.topicId,
-      kind: "experience",
-      summary: deriveMemorySummary(input.summary),
-      detail: clampDetail(input.detail),
-      source: "agent_inferred",
-      checkpointId: null,
-      originMessageId: input.originMessageId ?? null,
-      status: isStaged ? "staged" : "active",
-      supersededBy: null,
-      snapshotId,
-      supersedesTargetId: isStaged ? (supersededTarget?.id ?? null) : null,
-      createdAt: ts,
-      updatedAt: ts,
-    }),
-  );
-  if (supersededTarget && !isStaged) {
-    stmt(
-      db,
-      "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
-    ).run(created.id, ts, supersededTarget.id);
-    supersededTarget = getMemoryItemById(db, supersededTarget.id);
-  }
-  return { ok: true, item: created, supersededItem: isStaged ? null : supersededTarget };
-}
-
-export function bindMemoriesToCheckpoint(
-  db: DatabaseSync,
-  memoryIds: readonly string[],
-  checkpointId: string,
-): number {
-  let bound = 0;
-  const ts = nowIso();
-  const s = stmt(db, "UPDATE memory_items SET checkpoint_id = ?, updated_at = ? WHERE id = ?");
-  for (const memoryId of memoryIds) {
-    if (Number(s.run(checkpointId, ts, memoryId).changes) > 0) bound += 1;
-  }
-  return bound;
+  return { ok: true, item, record };
 }
 
 export function createOwnerMemoryItem(
@@ -435,6 +388,9 @@ export function createOwnerMemoryItem(
     kind: MemoryKind;
     summary: string;
     detail: string;
+    keywords?: string;
+    relPath?: string | null;
+    fileSha256?: string | null;
     checkpointId?: string | null;
     originMessageId?: string | null;
   },
@@ -443,6 +399,14 @@ export function createOwnerMemoryItem(
   if (topicId && !stmt(db, "SELECT id FROM topics WHERE id = ?").get(topicId)) {
     return { ok: false, code: "topic_not_found" };
   }
+  const summary = deriveMemorySummary(input.summary);
+  const detail = clampDetail(input.detail);
+  clearMemoryTombstone(db, {
+    scope: input.scope,
+    topicId,
+    summary,
+    detail,
+  });
   const ts = nowIso();
   const created = insertMemoryRow(
     db,
@@ -451,18 +415,115 @@ export function createOwnerMemoryItem(
       scope: input.scope,
       topicId,
       kind: input.kind,
-      summary: deriveMemorySummary(input.summary),
-      detail: clampDetail(input.detail),
+      summary,
+      detail,
       source: "owner",
-      checkpointId: input.checkpointId ?? null,
+      checkpointId: null,
       originMessageId: input.originMessageId ?? null,
       status: "active",
       supersededBy: null,
       createdAt: ts,
       updatedAt: ts,
     }),
+    {
+      ...(input.keywords !== undefined ? { keywords: input.keywords } : {}),
+      ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
+      ...(input.fileSha256 !== undefined ? { fileSha256: input.fileSha256 } : {}),
+    },
   );
   return { ok: true, item: created };
+}
+
+export function recordCommittedExperienceItem(
+  db: DatabaseSync,
+  input: {
+    topicId: string;
+    summary: string;
+    detail: string;
+    keywords?: string;
+    relPath?: string | null;
+    fileSha256?: string | null;
+    supersedesId?: string | null;
+    originMessageId?: string | null;
+  },
+):
+  | { ok: true; item: MemoryItem; supersededItem: MemoryItem | null }
+  | {
+      ok: false;
+      code:
+        | "topic_not_found"
+        | "tombstone_blocked"
+        | "detail_too_long"
+        | "memory_not_found"
+        | "owner_rule_immutable"
+        | "already_superseded";
+    } {
+  if (!stmt(db, "SELECT id FROM topics WHERE id = ?").get(input.topicId)) {
+    return { ok: false, code: "topic_not_found" };
+  }
+  if ([...input.detail].length > MAX_LSM_EXPERIENCE_DETAIL_CHARS) {
+    return { ok: false, code: "detail_too_long" };
+  }
+  const summary = deriveMemorySummary(input.summary);
+  if (
+    isMemoryTombstoned(db, {
+      scope: "topic",
+      topicId: input.topicId,
+      summary,
+      detail: input.detail,
+    })
+  ) {
+    incrementMemoryFunnelStats(db, {
+      scope: "topic",
+      topicId: input.topicId,
+      tombstoneBlocks: 1,
+    });
+    return { ok: false, code: "tombstone_blocked" };
+  }
+
+  let supersededTarget: MemoryItem | null = null;
+  if (input.supersedesId) {
+    const target = getMemoryItemById(db, input.supersedesId);
+    if (!target || target.topicId !== input.topicId) {
+      return { ok: false, code: "memory_not_found" };
+    }
+    if (target.kind === "rule") return { ok: false, code: "owner_rule_immutable" };
+    if (target.status === "superseded") return { ok: false, code: "already_superseded" };
+    supersededTarget = target;
+  }
+
+  const ts = nowIso();
+  const created = insertMemoryRow(
+    db,
+    memoryItemSchema.parse({
+      id: randomUUID(),
+      scope: "topic",
+      topicId: input.topicId,
+      kind: "experience",
+      summary,
+      detail: input.detail,
+      source: "agent_inferred",
+      checkpointId: null,
+      originMessageId: input.originMessageId ?? null,
+      status: "active",
+      supersededBy: null,
+      createdAt: ts,
+      updatedAt: ts,
+    }),
+    {
+      ...(input.keywords !== undefined ? { keywords: input.keywords } : {}),
+      ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
+      ...(input.fileSha256 !== undefined ? { fileSha256: input.fileSha256 } : {}),
+    },
+  );
+  if (supersededTarget) {
+    stmt(
+      db,
+      "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
+    ).run(created.id, ts, supersededTarget.id);
+    supersededTarget = getMemoryItemById(db, supersededTarget.id);
+  }
+  return { ok: true, item: created, supersededItem: supersededTarget };
 }
 
 export function updateOwnerMemoryItem(
@@ -470,16 +531,19 @@ export function updateOwnerMemoryItem(
   memoryId: string,
   patch: { summary?: string; detail?: string; pinAsRule?: boolean; status?: MemoryStatus },
 ): MemoryItem | null {
-  const existing = getMemoryItemById(db, memoryId);
+  const existing = getStoredMemoryRecordById(db, memoryId);
   if (!existing) return null;
   const ts = nowIso();
   const nextSummary =
-    patch.summary !== undefined ? deriveMemorySummary(patch.summary) : existing.summary;
-  const nextDetail = patch.detail !== undefined ? clampDetail(patch.detail) : existing.detail;
-  const nextKind: MemoryKind = patch.pinAsRule === true ? "rule" : existing.kind;
-  const nextSource = patch.pinAsRule === true ? "owner" : existing.source;
-  const nextStatus: MemoryStatus = patch.status ?? existing.status;
-  const nextSupersededBy = nextStatus === "active" ? null : existing.supersededBy;
+    patch.summary !== undefined ? deriveMemorySummary(patch.summary) : existing.item.summary;
+  const nextDetail = patch.detail !== undefined ? clampDetail(patch.detail) : existing.item.detail;
+  const nextKind: MemoryKind = patch.pinAsRule === true ? "rule" : existing.item.kind;
+  const nextSource = patch.pinAsRule === true ? "owner" : existing.item.source;
+  const nextStatus: MemoryStatus =
+    patch.status === "active" || patch.status === "superseded"
+      ? patch.status
+      : existing.item.status;
+  const nextSupersededBy = nextStatus === "active" ? null : existing.item.supersededBy;
   const row = stmt(
     db,
     `UPDATE memory_items
@@ -495,18 +559,33 @@ export function updateOwnerMemoryItem(
     ts,
     memoryId,
   );
-  const updated = row ? memoryItemFromRow(row) : existing;
-  syncMemoryFtsRow(db, updated.id, updated.summary, updated.detail);
+  const updated = row ? memoryItemFromRow(row) : existing.item;
+  syncMemoryFtsRow(
+    db,
+    updated.id,
+    existing.keywords,
+    updated.summary,
+    updated.detail,
+    existing.relPath,
+  );
   return updated;
 }
 
 export function deleteOwnerMemoryItem(
   db: DatabaseSync,
   memoryId: string,
-): { ok: true; item: MemoryItem; restoredIds: string[] } | { ok: false; code: "memory_not_found" } {
+):
+  | { ok: true; item: MemoryItem; restoredIds: string[]; tombstoneFingerprint: string }
+  | { ok: false; code: "memory_not_found" } {
   const existing = getMemoryItemById(db, memoryId);
   if (!existing) return { ok: false, code: "memory_not_found" };
   const ts = nowIso();
+  const tombstoneFingerprint = recordMemoryTombstone(db, {
+    scope: existing.scope,
+    topicId: existing.topicId,
+    summary: existing.summary,
+    detail: existing.detail,
+  });
   const restoredIds = stmt(db, "SELECT id FROM memory_items WHERE superseded_by = ?")
     .all(memoryId)
     .map((r) => String(r.id));
@@ -516,63 +595,40 @@ export function deleteOwnerMemoryItem(
   ).run(ts, memoryId);
   stmt(db, "DELETE FROM memory_items WHERE id = ?").run(memoryId);
   deleteMemoryFtsRow(db, memoryId);
-  return { ok: true, item: existing, restoredIds };
+  return { ok: true, item: existing, restoredIds, tombstoneFingerprint };
 }
 
-export function revertAgentMemoryItem(
+function setMemoryDirtyReason(
   db: DatabaseSync,
   memoryId: string,
-  options?: { doNotRestoreIds?: ReadonlySet<string>; cutoffCreatedAt?: string },
-): { ok: true; item: MemoryItem; restoredIds: string[] } | { ok: false; code: "memory_not_found" } {
-  const existing = getMemoryItemById(db, memoryId);
-  if (existing?.source !== "agent_inferred" || existing.kind === "rule") {
-    return { ok: false, code: "memory_not_found" };
+  dirtyReason: MemoryDirtyReason | null,
+): void {
+  stmt(db, "UPDATE memory_items SET dirty_reason = ? WHERE id = ?").run(dirtyReason, memoryId);
+}
+
+function incrementMemoryAppearances(db: DatabaseSync, memoryIds: readonly string[]): void {
+  if (memoryIds.length === 0) return;
+  const s = stmt(db, "UPDATE memory_items SET appearances = appearances + 1 WHERE id = ?");
+  for (const id of new Set(memoryIds)) {
+    s.run(id);
   }
-  const ts = nowIso();
-  const prevRows = stmt(db, "SELECT id, created_at FROM memory_items WHERE superseded_by = ?").all(
-    memoryId,
-  );
-  const restoredIds: string[] = [];
-  for (const row of prevRows) {
-    const prevId = String(row.id);
-    const prevCreatedAt = String(row.created_at ?? "");
-    const blockedBySet = Boolean(options?.doNotRestoreIds?.has(prevId));
-    const blockedByCutoff = Boolean(
-      options?.cutoffCreatedAt && prevCreatedAt >= options.cutoffCreatedAt,
-    );
-    if (blockedBySet || blockedByCutoff) {
-      stmt(db, "UPDATE memory_items SET superseded_by = NULL, updated_at = ? WHERE id = ?").run(
-        ts,
-        prevId,
-      );
-      continue;
-    }
-    stmt(
-      db,
-      "UPDATE memory_items SET status = 'active', superseded_by = NULL, updated_at = ? WHERE id = ?",
-    ).run(ts, prevId);
-    restoredIds.push(prevId);
-  }
-  stmt(db, "UPDATE memory_items SET status = 'superseded', updated_at = ? WHERE id = ?").run(
-    ts,
-    memoryId,
-  );
-  const updated = getMemoryItemById(db, memoryId) ?? existing;
-  syncMemoryFtsRow(db, updated.id, updated.summary, updated.detail);
-  return { ok: true, item: updated, restoredIds };
+}
+
+function incrementMemoryHitCount(db: DatabaseSync, memoryId: string): void {
+  stmt(db, "UPDATE memory_items SET hit_count = hit_count + 1 WHERE id = ?").run(memoryId);
 }
 
 export function listActiveRulesForPrompt(db: DatabaseSync, topicId?: string | null) {
   const globalRules = stmt(
     db,
-    "SELECT * FROM memory_items WHERE scope = 'global' AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 20",
+    "SELECT * FROM memory_items WHERE scope = 'global' AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 30",
   )
     .all()
     .map(memoryItemFromRow);
   const topicRules = topicId
     ? stmt(
         db,
-        "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 20",
+        "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'rule' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 30",
       )
         .all(topicId)
         .map(memoryItemFromRow)
@@ -580,129 +636,24 @@ export function listActiveRulesForPrompt(db: DatabaseSync, topicId?: string | nu
   return { globalRules, topicRules };
 }
 
-export function listActiveExperienceIndexForPrompt(
+function listActiveTopicExperienceRecords(
   db: DatabaseSync,
   topicId: string,
-  limit = 12,
-): MemorySummaryItem[] {
+  limit = 120,
+): StoredMemoryRecord[] {
   return stmt(
     db,
-    "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'experience' AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+    "SELECT * FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'experience' AND status = 'active' ORDER BY hit_count DESC, updated_at DESC, rowid DESC LIMIT ?",
   )
     .all(topicId, limit)
-    .map(memoryItemFromRow)
-    .map(toSummaryItem);
+    .map(storedMemoryRecordFromRow);
 }
 
-export function listAgentMemoriesAfterCheckpoint(
-  db: DatabaseSync,
-  topicId: string,
-  afterCreatedAt: string,
-  excludeCheckpointId: string,
-): MemoryItem[] {
-  return stmt(
-    db,
-    `SELECT * FROM memory_items
-     WHERE scope = 'topic'
-       AND topic_id = ?
-       AND source = 'agent_inferred'
-       AND kind <> 'rule'
-       AND status = 'active'
-       AND created_at >= ?
-       AND (checkpoint_id IS NULL OR checkpoint_id <> ?)
-     ORDER BY created_at DESC, rowid DESC`,
-  )
-    .all(topicId, afterCreatedAt, excludeCheckpointId)
-    .map(memoryItemFromRow);
-}
-
-function promoteStagedSnapshotsInternal(
-  db: DatabaseSync,
-  snapshotIds: readonly string[],
-  checkpointId: string | null = null,
-): { promotedIds: string[]; supersededIds: string[] } {
-  if (snapshotIds.length === 0) return { promotedIds: [], supersededIds: [] };
-  const queryStmt = stmt(
-    db,
-    `SELECT id, supersedes_target_id, created_at, rowid FROM memory_items
-     WHERE snapshot_id = ? AND status = 'staged'
-     ORDER BY created_at ASC, rowid ASC`,
-  );
-  const stagedRows = snapshotIds
-    .flatMap((sid) => queryStmt.all(sid))
-    .sort(
-      (a, b) =>
-        String(a.created_at).localeCompare(String(b.created_at)) ||
-        Number(a.rowid) - Number(b.rowid),
-    );
-  if (stagedRows.length === 0) return { promotedIds: [], supersededIds: [] };
-  const ts = nowIso();
-  const activateStmt = stmt(
-    db,
-    `UPDATE memory_items
-     SET status = 'active', snapshot_id = NULL, checkpoint_id = COALESCE(checkpoint_id, ?), updated_at = ?
-     WHERE id = ? AND status = 'staged'`,
-  );
-  const settleStmt = stmt(
-    db,
-    "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active'",
-  );
-  const promotedIds: string[] = [];
-  const pendingSupersedes: Array<{ id: string; targetId: string }> = [];
-  for (const row of stagedRows) {
-    const id = String(row.id);
-    if (Number(activateStmt.run(checkpointId, ts, id).changes) === 0) continue;
-    promotedIds.push(id);
-    if (row.supersedes_target_id) {
-      pendingSupersedes.push({ id, targetId: String(row.supersedes_target_id) });
-    }
-  }
-  const supersededIds: string[] = [];
-  for (const pair of pendingSupersedes) {
-    if (Number(settleStmt.run(pair.id, ts, pair.targetId).changes) > 0) {
-      supersededIds.push(pair.targetId);
-    }
-  }
-  return { promotedIds, supersededIds };
-}
-
-/** Snapshot-scoped memory lifecycle writes (same-file sole SQL writer of memory_items). */
-export const SnapshotMemoryOps = Object.freeze({
-  promoteForSnapshot(
-    db: DatabaseSync,
-    snapshotId: string,
-    checkpointId: string | null = null,
-  ): { promotedIds: string[]; supersededIds: string[] } {
-    return promoteStagedSnapshotsInternal(db, [snapshotId], checkpointId);
-  },
-
-  promoteForSnapshots(
-    db: DatabaseSync,
-    snapshotIds: readonly string[],
-    checkpointId: string | null = null,
-  ): { promotedIds: string[]; supersededIds: string[] } {
-    return promoteStagedSnapshotsInternal(db, snapshotIds, checkpointId);
-  },
-
-  reparentForSnapshot(db: DatabaseSync, childSnapshotId: string, parentSnapshotId: string): number {
-    const res = stmt(
-      db,
-      "UPDATE memory_items SET snapshot_id = ?, updated_at = ? WHERE snapshot_id = ? AND status = 'staged'",
-    ).run(parentSnapshotId, nowIso(), childSnapshotId);
-    return Number(res.changes);
-  },
-
-  dropForSnapshots(db: DatabaseSync, snapshotIds: readonly string[]): number {
-    if (snapshotIds.length === 0) return 0;
-    const ts = nowIso();
-    const dropStmt = stmt(
-      db,
-      "UPDATE memory_items SET status = 'dropped', snapshot_id = NULL, updated_at = ? WHERE snapshot_id = ? AND status = 'staged'",
-    );
-    let dropped = 0;
-    for (const snapshotId of snapshotIds) {
-      dropped += Number(dropStmt.run(ts, snapshotId).changes);
-    }
-    return dropped;
-  },
+export const MemoryRecordOps = Object.freeze({
+  getRecordById: getStoredMemoryRecordById,
+  queryFtsCandidates: queryFtsMemoryCandidates,
+  setDirtyReason: setMemoryDirtyReason,
+  incrementAppearances: incrementMemoryAppearances,
+  incrementHitCount: incrementMemoryHitCount,
+  listActiveTopicExperiences: listActiveTopicExperienceRecords,
 });

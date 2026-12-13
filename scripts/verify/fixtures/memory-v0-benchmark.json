@@ -1,0 +1,339 @@
+{
+  "suite": "memory-v0-deterministic-read-and-liveness-benchmark",
+  "version": "v0.1",
+  "corpus": [
+    {
+      "key": "rom_evidence_global",
+      "scope": "global",
+      "kind": "rule",
+      "source": "owner",
+      "summary": "所有架构结论必须附带可验证文件路径或回执编号",
+      "detail": "禁止在未读取现行源码或未核验工具回执前凭记忆推断行号与常量。",
+      "keywords": "证据链 文件路径 回执"
+    },
+    {
+      "key": "rom_xhs_headline",
+      "scope": "topic",
+      "kind": "rule",
+      "source": "owner",
+      "summary": "小红书图文标题第一行严格控制在 18 字以内",
+      "detail": "首行必须直接抛出具体场景痛点，避免铺垫词。",
+      "keywords": "小红书 标题 字数 首行"
+    },
+    {
+      "key": "exp_join_safety",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "WorkflowKernel.evaluateJoin 半边分支失败必须降级人工比选",
+      "detail": "当 auto_disjoint_merge 存在未过门禁分支时立即返回 suspend_human_compare，严禁残缺早晋升。",
+      "keywords": "evaluateJoin auto_disjoint_merge suspend_human_compare",
+      "relPath": "src/governance/workflow-kernel.ts",
+      "fileState": "clean"
+    },
+    {
+      "key": "exp_exec_tree_sha",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "脚本执行回执在 file_sha256 字段持久化目录树 64 位哈希",
+      "detail": "run_project_script 结束后扫描工作区清单计算 postExecTreeSha256 写入 tool_receipts.file_sha256。",
+      "keywords": "run_project_script postExecTreeSha256 tool_receipts",
+      "relPath": "src/state/receipt-store.ts",
+      "fileState": "clean"
+    },
+    {
+      "key": "exp_memory_dto",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "对外 /api/v1/desk/memory 接口保持 15 字段兼容结构",
+      "detail": "snapshotId、checkpointId 与 supersedesTargetId 恒返回 null，确保冻结前端抽屉零改动运行。",
+      "keywords": "/api/v1/desk/memory memoryItemSchema snapshotId checkpointId",
+      "relPath": "src/contracts/memory-schemas.ts",
+      "fileState": "clean"
+    },
+    {
+      "key": "exp_discount_v1_old",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "早期大客户定制报价旧版折扣底线为八折 0.80",
+      "detail": "历史试运行期间曾允许 0.80 折扣，现已废止。",
+      "keywords": "大客户 定制 报价 折扣 底线 年度框架"
+    },
+    {
+      "key": "exp_discount_v2_active",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "supersedesKey": "exp_discount_v1_old",
+      "summary": "大客户定制报价与年度框架合同折扣底线统一收紧为八五折 0.85",
+      "detail": "低于 MIN_DISCOUNT = 0.85 的企业定制报价单必须升级财务总监特批。",
+      "keywords": "大客户 定制 报价 折扣 底线 年度框架 合同 审批 MIN_DISCOUNT",
+      "relPath": "src/pricing/discount.ts",
+      "fileState": "clean"
+    },
+    {
+      "key": "exp_resume_qps",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "简历高并发限流项目需同时标注峰值 QPS 与 P99 尾延迟",
+      "detail": "采用令牌桶结合滑动窗口限流时，须交代压测基线硬件与 P99 延迟下降比例。",
+      "keywords": "简历 高并发 限流 QPS P99 压测 吞吐 延迟"
+    },
+    {
+      "key": "exp_gateway_522",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "上游网关 522 与 503 归类为可重试瞬态超时 TRANSIENT_UPSTREAM_TIMEOUT",
+      "detail": "FailurePolicy.classify 对未耗尽重试配额的 522 状态码分配 retryBudget = 1。",
+      "keywords": "网关 522 503 超时 重试 FailurePolicy TRANSIENT_UPSTREAM_TIMEOUT"
+    },
+    {
+      "key": "exp_modified_file",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "路由幂等缓存默认窗口曾设定为 1500ms",
+      "detail": "见 src/router/cache.ts 中 DEFAULT_ROUTE_TTL_MS 常量定义。",
+      "keywords": "DEFAULT_ROUTE_TTL_MS 路由 幂等缓存 TTL",
+      "relPath": "src/router/cache.ts",
+      "fileState": "modified"
+    },
+    {
+      "key": "exp_deleted_file",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "旧版遗留适配器 LegacyXmlAdapter 负责解析历史报文",
+      "detail": "关联文件已从工作区物理删除，检索与注入时必须 0-Token 硬短路跳过。",
+      "keywords": "LegacyXmlAdapter 遗留适配器",
+      "relPath": "src/legacy/xml-adapter.ts",
+      "fileState": "deleted"
+    },
+    {
+      "key": "exp_traversal_path",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "越界路径关联记忆 TraversalProbeToken 必须硬短路",
+      "detail": "任何包含 .. 的关联路径绝不允许注入或读取。",
+      "keywords": "TraversalProbeToken",
+      "relPath": "../outside/secret.txt",
+      "fileState": "unsafe"
+    },
+    {
+      "key": "exp_dotenv_path",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "敏感密钥文件关联记忆 DotenvProbeToken 必须硬短路",
+      "detail": ".env* 与私钥路径一律在验活阶段拦截。",
+      "keywords": "DotenvProbeToken",
+      "relPath": ".env.production",
+      "fileState": "secret_present"
+    },
+    {
+      "key": "exp_privkey_path",
+      "scope": "topic",
+      "kind": "experience",
+      "source": "agent_inferred",
+      "summary": "证书私钥关联记忆 PemKeyProbeToken 必须硬短路",
+      "detail": "*.pem / *.key / id_rsa 路径一律在验活阶段拦截。",
+      "keywords": "PemKeyProbeToken",
+      "relPath": "certs/prod.key",
+      "fileState": "secret_present"
+    }
+  ],
+  "otherTopicCorpus": [
+    {
+      "key": "other_topic_secret",
+      "summary": "隔离主题专属机密令牌 BetaExclusiveToken9921",
+      "detail": "跨主题检索绝不可泄露此条目。",
+      "keywords": "BetaExclusiveToken9921"
+    }
+  ],
+  "queryCases": [
+    {
+      "id": "C01_exact_camel_symbol",
+      "category": "code_symbol_and_path",
+      "query": "evaluateDisjointMerge",
+      "expectTopKey": "exp_join_safety",
+      "expectMustInclude": ["exp_join_safety"],
+      "expectMustExclude": ["exp_discount_v1_old"]
+    },
+    {
+      "id": "C02_camel_subword_disjoint",
+      "category": "code_symbol_and_path",
+      "query": "disjoint merge join",
+      "expectTopKey": "exp_join_safety",
+      "expectMustInclude": ["exp_join_safety"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C03_exact_snake_column",
+      "category": "code_symbol_and_path",
+      "query": "file_sha256",
+      "expectTopKey": "exp_exec_tree_sha",
+      "expectMustInclude": ["exp_exec_tree_sha"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C04_alphanum_subword_sha256",
+      "category": "code_symbol_and_path",
+      "query": "sha256 tool_receipts",
+      "expectTopKey": "exp_exec_tree_sha",
+      "expectMustInclude": ["exp_exec_tree_sha"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C05_source_rel_path_query",
+      "category": "code_symbol_and_path",
+      "query": "src/governance/workflow-kernel.ts",
+      "expectTopKey": "exp_join_safety",
+      "expectMustInclude": ["exp_join_safety"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C06_http_route_and_schema",
+      "category": "code_symbol_and_path",
+      "query": "/api/v1/desk/memory memoryItemSchema",
+      "expectTopKey": "exp_memory_dto",
+      "expectMustInclude": ["exp_memory_dto"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C07_two_char_chinese_word",
+      "category": "chinese_natural_query",
+      "query": "简历",
+      "expectTopKey": "exp_resume_qps",
+      "expectMustInclude": ["exp_resume_qps"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C08_natural_long_chinese_question",
+      "category": "chinese_natural_query",
+      "query": "上次给大客户做定制报价定的折扣底线是多少",
+      "expectTopKey": "exp_discount_v2_active",
+      "expectMustInclude": ["exp_discount_v2_active"],
+      "expectMustExclude": ["exp_discount_v1_old"]
+    },
+    {
+      "id": "C09_chinese_paraphrase_contract",
+      "category": "chinese_natural_query",
+      "query": "企业年度框架合同审批最低能打八五折吗",
+      "expectTopKey": "exp_discount_v2_active",
+      "expectMustInclude": ["exp_discount_v2_active"],
+      "expectMustExclude": ["exp_discount_v1_old"]
+    },
+    {
+      "id": "C10_mixed_chinese_tech_metrics",
+      "category": "chinese_natural_query",
+      "query": "高并发限流压测需要报告哪些延迟与 QPS 吞吐指标",
+      "expectTopKey": "exp_resume_qps",
+      "expectMustInclude": ["exp_resume_qps"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C11_non_code_domain_rule",
+      "category": "chinese_natural_query",
+      "query": "小红书图文标题第一行字数有什么要求",
+      "expectTopKey": "rom_xhs_headline",
+      "expectMustInclude": ["rom_xhs_headline"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C12_incident_522_retry",
+      "category": "chinese_natural_query",
+      "query": "上游网关偶发 522 超时应该怎么分类和重试",
+      "expectTopKey": "exp_gateway_522",
+      "expectMustInclude": ["exp_gateway_522"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C13_unrelated_weather_noise",
+      "category": "noise_rejection_threshold",
+      "query": "明天东京天气怎么样出门需要带雨伞吗",
+      "expectEmpty": true
+    },
+    {
+      "id": "C14_single_incidental_word_overlap_noise",
+      "category": "noise_rejection_threshold",
+      "query": "办公室下午茶零食饮料采购报销单找行政哪位同事审批签字",
+      "expectEmpty": true
+    },
+    {
+      "id": "C15_pure_grammatical_particles_empty",
+      "category": "noise_rejection_threshold",
+      "query": "的 了 吗 呢 是 在 ！ ？",
+      "expectEmpty": true
+    },
+    {
+      "id": "C16_cross_topic_isolation_empty",
+      "category": "noise_rejection_threshold",
+      "query": "BetaExclusiveToken9921",
+      "expectEmpty": true
+    },
+    {
+      "id": "C17_superseded_excluded_by_default",
+      "category": "version_supersede",
+      "query": "大客户定制报价折扣底线",
+      "expectTopKey": "exp_discount_v2_active",
+      "expectMustInclude": ["exp_discount_v2_active"],
+      "expectMustExclude": ["exp_discount_v1_old"]
+    },
+    {
+      "id": "C18_superseded_included_when_requested",
+      "category": "version_supersede",
+      "query": "大客户定制报价折扣底线",
+      "includeSuperseded": true,
+      "expectTopKey": "exp_discount_v2_active",
+      "expectMustInclude": ["exp_discount_v2_active", "exp_discount_v1_old"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C19_global_rom_rule_recall",
+      "category": "version_supersede",
+      "query": "架构结论可验证文件路径与回执编号证据链",
+      "expectTopKey": "rom_evidence_global",
+      "expectMustInclude": ["rom_evidence_global"],
+      "expectMustExclude": []
+    },
+    {
+      "id": "C20_clean_bound_file_no_warning",
+      "category": "file_liveness_2tier",
+      "query": "MIN_DISCOUNT",
+      "expectTopKey": "exp_discount_v2_active",
+      "expectMustInclude": ["exp_discount_v2_active"],
+      "expectLivenessNotice": null
+    },
+    {
+      "id": "C21_modified_bound_file_soft_notice",
+      "category": "file_liveness_2tier",
+      "query": "DEFAULT_ROUTE_TTL_MS 路由幂等缓存",
+      "expectTopKey": "exp_modified_file",
+      "expectMustInclude": ["exp_modified_file"],
+      "expectLivenessNotice": "[关联文件近期有改动，请以现行文件为准]"
+    },
+    {
+      "id": "C22_deleted_bound_file_hard_skip",
+      "category": "file_liveness_2tier",
+      "query": "LegacyXmlAdapter",
+      "expectEmpty": true
+    },
+    {
+      "id": "C23_unsafe_and_secret_paths_hard_skip",
+      "category": "file_liveness_2tier",
+      "query": "TraversalProbeToken DotenvProbeToken PemKeyProbeToken",
+      "expectEmpty": true
+    }
+  ],
+  "structuralChecks": [
+    "C24_l1_fixed_byte_budget_and_l2_stock_hint",
+    "C25_position2_session_freeze_zero_byte_drift",
+    "C26_human_delete_tombstone_and_undo_clear"
+  ]
+}

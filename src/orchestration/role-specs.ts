@@ -39,7 +39,7 @@ import {
   evaluateDataTurnEmpiricalFollowUp,
   resolveCallbackDispatchAllowancesInTx,
 } from "./empirical-settlement-ops.js";
-import { recallMemoryForPrompt } from "./memory-operations.js";
+import { recallControlRulesForPromptInTx, resolveWorkerL1MemoryInTx } from "./memory-operations.js";
 import { extractAskRelayFromEvidence, resolveTurnParentNotice } from "./receipt-and-ask-ops.js";
 import { buildControlPlaneToolBindings, buildDataPlaneToolBindings } from "./role-tool-bindings.js";
 import {
@@ -184,7 +184,6 @@ export interface PreparedRoleTurn {
     readonly topic: Topic | null;
     readonly worker: WorkerSession | null;
     readonly baselineManifest: Record<string, WorkspaceManifestEntry> | null;
-    readonly createdMemoryIds: string[];
     readonly observedScripts: string[];
     readonly dispatchedWorkers: DispatchedWorkerRecord[];
     readonly workflowRunId: string | null;
@@ -246,7 +245,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           .filter((msg) => msg.id !== turn.inputMessageId);
         const handoff = ctx.store.sessions.getHandoffContext(turn.threadId);
         const focusTopicId = turn.preferredTopicId ?? null;
-        const recalled = recallMemoryForPrompt(ctx, focusTopicId);
+        const recalled = recallControlRulesForPromptInTx(ctx.store, focusTopicId);
         const callbackAllowances = resolveCallbackDispatchAllowancesInTx(
           isUpdatesTurn,
           turn.claimedNotices,
@@ -348,7 +347,6 @@ function createControlPlaneRoleSpec(): RoleSpec {
           topic: null,
           worker: null,
           baselineManifest: null,
-          createdMemoryIds: [],
           observedScripts: [],
           dispatchedWorkers,
           workflowRunId: null,
@@ -529,7 +527,13 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         const history = excludeCurrentTurnInputMessage(rawMsgs, turn);
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
         const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
-        const recalled = recallMemoryForPrompt(ctx, topic.id, activeSnapshot?.id ?? null);
+        const recalled = resolveWorkerL1MemoryInTx(ctx.store, {
+          threadId: worker.id,
+          topicId: topic.id,
+          workspacePath: snapshotExec.executionRootDir ?? topic.workspacePath,
+          taskText: turn.inputText,
+          freeze: true,
+        });
         const replayReceipts = ctx.store.receipts.listReplayReceipts(worker.id);
         const staleReads = ctx.store.receipts.detectStaleReads(
           worker.id,
@@ -554,6 +558,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           handoffSummary: handoff.handoffSummary,
           hardRules: recalled.hardRules,
           memoryIndex: recalled.memoryIndex,
+          l2RemainingCount: recalled.l2RemainingCount,
           recentCheckpoints,
         };
       });
@@ -562,13 +567,11 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         capabilities.captureWorkspaceCheckpoint && !loaded.activeSnapshot && loaded.worker.depth < 2
           ? snapshotBaselineBlobs(loaded.topic.workspacePath)
           : null;
-      const createdMemoryIds: string[] = [];
       const observedScripts: string[] = [];
       const internalState: PreparedRoleTurn["internalState"] = {
         topic: loaded.topic,
         worker: loaded.worker,
         baselineManifest,
-        createdMemoryIds,
         observedScripts,
         dispatchedWorkers: [],
         workflowRunId: loaded.workflowRunId,
@@ -580,8 +583,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         loaded.worker,
         loaded.topic,
         loaded.parentThreadId,
-        capabilities.maxMemoryUpsertsPerTurn,
-        createdMemoryIds,
+        loaded.executionRootDir,
         (ask) => {
           internalState.askRequest = ask;
         },
@@ -604,6 +606,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           workerName: loaded.worker.name,
           isHumanTurn: turn.ownerKind === "human",
           memoryIndex: loaded.memoryIndex,
+          l2RemainingCount: loaded.l2RemainingCount,
           recentCheckpoints: loaded.recentCheckpoints,
           staleReads: loaded.staleReads,
           inputText: turn.inputText,
@@ -693,8 +696,6 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             workerId: loaded.worker.id,
             topic: loaded.topic,
             prepared: translated.preparedCompletion,
-            memoryIds: createdMemoryIds,
-            expectedEpoch: turn.epoch,
           });
           return {
             checkpointId: committed.checkpoint?.id ?? carriedCpId,
@@ -746,7 +747,6 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           receipt: synthesized.receipt,
           task: turn.inputText,
           replyText: synthesized.replyText,
-          memoryIds: prepared.internalState.createdMemoryIds,
           expectedEpoch: turn.epoch,
           markDone: synthesized.receipt.status === "done",
           ...(execResult.evidence.verificationNotes.length > 0 ||
