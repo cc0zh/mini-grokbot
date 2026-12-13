@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CAPABILITY_PACK_IDS,
+  MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   SECRETARY_TOOL_IDS,
   workflowBlueprintSchema,
@@ -1770,10 +1771,196 @@ function verifyPredecessorContextSeedingInvariants() {
   );
 }
 
+function makePbtEntry(tag) {
+  return { sha256: sha256(tag), size: tag.length, mtimeMs: 1_700_000_000_000 };
+}
+
+function verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants() {
+  const joinNode = makeJoinNode("join_auto_pbt", "自动合流", "auto_disjoint_merge");
+
+  // 1. Any partial branch failure (1 <= verified.length < branchResults.length) MUST block promotion
+  //    and suspend for human comparison, regardless of hasDownstreamEdge or disjoint writes.
+  runProperty(
+    "workflow-auto-disjoint-merge-partial-failure-blocks-promotion",
+    48,
+    (rng, idx) => {
+      const branchCount = 2 + Math.floor(rng() * (MAX_FORK_BRANCHES - 1)); // 2..6
+      const verifiedCount = 1 + Math.floor(rng() * (branchCount - 1)); // 1..(branchCount - 1)
+      const order = Array.from({ length: branchCount }, (_, i) => i);
+      for (let i = order.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+      }
+      const verifiedSet = new Set(order.slice(0, verifiedCount));
+      return { idx, branchCount, verifiedCount, verifiedSet };
+    },
+    (s) => {
+      const baseManifest = {};
+      for (let i = 0; i < s.branchCount; i += 1) {
+        baseManifest[`src/b_${i}.mjs`] = makePbtEntry(`base-${s.idx}-${i}`);
+      }
+      const liveManifest = { ...baseManifest };
+      const branchResults = Array.from({ length: s.branchCount }, (_, i) => ({
+        branchKey: `branch_${i + 1}`,
+        label: `分支${i + 1}`,
+        snapshotId: `snap-${s.idx}-${i + 1}`,
+        verified: s.verifiedSet.has(i),
+        headManifest: {
+          ...baseManifest,
+          [`src/b_${i}.mjs`]: makePbtEntry(`next-${s.idx}-${i}`),
+        },
+        readSet: {},
+      }));
+      const expectedKeys = branchResults.map((b) => b.branchKey);
+
+      for (const hasDownstreamEdge of [false, true]) {
+        const res = WorkflowKernel.evaluateJoin({
+          joinNode,
+          branchResults,
+          baseManifest,
+          liveManifest,
+          hasDownstreamEdge,
+        });
+        assert.equal(res.decision, "suspend_human_compare");
+        assert.equal(res.attentionType, "NEED_DECISION");
+        assert.deepEqual(res.candidateBranchKeys, expectedKeys);
+        assert(
+          res.reason.includes(`${s.verifiedCount}/${s.branchCount} branch(es) verified`),
+          `unexpected partial failure reason: ${res.reason}`,
+        );
+      }
+    },
+  );
+
+  // 2. Disjoint writes with cross-branch read-write overlap:
+  //    - hasDownstreamEdge=false -> blocked with read_write_conflict
+  //    - hasDownstreamEdge=true  -> materialize_merged_snapshot
+  //    While write_write_conflict and live_workspace_drift ALWAYS block for any hasDownstreamEdge.
+  runProperty(
+    "workflow-auto-disjoint-merge-downstream-rw-vs-ww-and-drift",
+    48,
+    (rng, idx) => {
+      const branchCount = 2 + Math.floor(rng() * 3); // 2..4
+      const readerIdx = Math.floor(rng() * branchCount);
+      const writerIdx = (readerIdx + 1 + Math.floor(rng() * (branchCount - 1))) % branchCount;
+      const driftOnReadOnly = rng() > 0.5;
+      return { idx, branchCount, readerIdx, writerIdx, driftOnReadOnly };
+    },
+    (s) => {
+      const baseManifest = {
+        "src/shared.mjs": makePbtEntry(`shared-base-${s.idx}`),
+      };
+      for (let i = 0; i < s.branchCount; i += 1) {
+        baseManifest[`src/mod_${i}.mjs`] = makePbtEntry(`mod-base-${s.idx}-${i}`);
+      }
+      const cleanLive = { ...baseManifest };
+
+      // Case A: W_i ∩ W_j = ∅, R_reader ∩ W_writer = { src/mod_<writer>.mjs } ≠ ∅, zero live drift
+      const overlapPath = `src/mod_${s.writerIdx}.mjs`;
+      const rwBranches = Array.from({ length: s.branchCount }, (_, i) => ({
+        branchKey: `branch_${i + 1}`,
+        label: `分支${i + 1}`,
+        snapshotId: `snap-rw-${s.idx}-${i + 1}`,
+        verified: true,
+        headManifest: {
+          ...baseManifest,
+          [`src/mod_${i}.mjs`]: makePbtEntry(`mod-new-${s.idx}-${i}`),
+        },
+        readSet:
+          i === s.readerIdx
+            ? {
+                [overlapPath]: baseManifest[overlapPath].sha256,
+                "src/shared.mjs": baseManifest["src/shared.mjs"].sha256,
+              }
+            : {},
+      }));
+
+      const directRes = WorkflowKernel.evaluateJoin({
+        joinNode,
+        branchResults: rwBranches,
+        baseManifest,
+        liveManifest: cleanLive,
+        hasDownstreamEdge: false,
+      });
+      assert.equal(directRes.decision, "suspend_human_compare");
+      assert.equal(directRes.attentionType, "NEED_DECISION");
+      assert(directRes.reason.includes("read_write_conflict"));
+      assert(directRes.conflictingPaths?.includes(overlapPath));
+
+      const downstreamRes = WorkflowKernel.evaluateJoin({
+        joinNode,
+        branchResults: rwBranches,
+        baseManifest,
+        liveManifest: cleanLive,
+        hasDownstreamEdge: true,
+      });
+      assert.equal(downstreamRes.decision, "materialize_merged_snapshot");
+      assert.deepEqual(
+        downstreamRes.sourceSnapshotIds,
+        rwBranches.map((b) => b.snapshotId),
+      );
+      for (let i = 0; i < s.branchCount; i += 1) {
+        assert.equal(
+          downstreamRes.mergedManifest[`src/mod_${i}.mjs`]?.sha256,
+          makePbtEntry(`mod-new-${s.idx}-${i}`).sha256,
+        );
+      }
+
+      // Case B: W_i ∩ W_j ≠ ∅ must ALWAYS block regardless of hasDownstreamEdge
+      const wwBranches = rwBranches.map((b, i) =>
+        i === s.readerIdx
+          ? {
+              ...b,
+              headManifest: {
+                ...b.headManifest,
+                [overlapPath]: makePbtEntry(`ww-collide-${s.idx}`),
+              },
+            }
+          : b,
+      );
+      for (const hasDownstreamEdge of [false, true]) {
+        const wwRes = WorkflowKernel.evaluateJoin({
+          joinNode,
+          branchResults: wwBranches,
+          baseManifest,
+          liveManifest: cleanLive,
+          hasDownstreamEdge,
+        });
+        assert.equal(wwRes.decision, "suspend_human_compare");
+        assert.equal(wwRes.attentionType, "NEED_DECISION");
+        assert(wwRes.reason.includes("write_write_conflict"));
+        assert(wwRes.conflictingPaths?.includes(overlapPath));
+      }
+
+      // Case C: live_workspace_drift must ALWAYS block regardless of hasDownstreamEdge
+      const driftedPath = s.driftOnReadOnly ? "src/shared.mjs" : overlapPath;
+      const driftedLive = {
+        ...baseManifest,
+        [driftedPath]: makePbtEntry(`external-drift-${s.idx}`),
+      };
+      for (const hasDownstreamEdge of [false, true]) {
+        const driftRes = WorkflowKernel.evaluateJoin({
+          joinNode,
+          branchResults: rwBranches,
+          baseManifest,
+          liveManifest: driftedLive,
+          hasDownstreamEdge,
+        });
+        assert.equal(driftRes.decision, "suspend_human_compare");
+        assert.equal(driftRes.attentionType, "NEED_DECISION");
+        assert(driftRes.conflictingPaths?.includes(driftedPath));
+      }
+    },
+  );
+}
+
 export default async function verifyWorkflowDagInvariants() {
   verifyStaticDagAndTerminationInvariants();
   verifyGateAndBoundedLoopInvariants();
   verifyQuietRailInvariants();
+  verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants();
   await verifyBoundedExecSemaphoreAndTimeout();
   verifyPrefixCacheByteImmutability();
   verifyYamlPresetsAndAgentTypeToolGateInvariants();

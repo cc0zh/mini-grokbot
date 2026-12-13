@@ -791,6 +791,37 @@ function verifyDisjointMergeWalAndCrashRecovery() {
 
       assert.equal(res.conflictFree, expectedClean, "evaluateDisjointMerge iff violation");
 
+      const expectedAllowRwClean = ww.size === 0 && drift.size === 0;
+      const resAllowRw = SnapshotMergePolicy.evaluateDisjointMerge({
+        baseManifest: s.baseManifest,
+        liveManifest: s.liveManifest,
+        branches: s.branches,
+        allowReadWriteOverlap: true,
+      });
+      assert.equal(
+        resAllowRw.conflictFree,
+        expectedAllowRwClean,
+        "evaluateDisjointMerge(allowReadWriteOverlap=true) iff violation",
+      );
+      if (!expectedAllowRwClean) {
+        const expectedStrictPaths = [...new Set([...ww, ...drift])].sort();
+        assert.deepEqual(resAllowRw.conflictingPaths, expectedStrictPaths);
+        assert.equal(
+          resAllowRw.reason,
+          ww.size > 0 ? "write_write_conflict" : "live_workspace_drift",
+        );
+      } else {
+        for (const br of s.branches) {
+          for (const ch of SnapshotMergePolicy.diffManifests(s.baseManifest, br.headManifest)) {
+            if (ch.change === "deleted") {
+              assert.equal(Object.hasOwn(resAllowRw.mergedManifest, ch.path), false);
+            } else {
+              assert.equal(resAllowRw.mergedManifest[ch.path]?.sha256, ch.afterHash);
+            }
+          }
+        }
+      }
+
       if (!expectedClean) {
         const expectedPaths = [...new Set([...ww, ...rw, ...drift])].sort();
         assert.deepEqual(res.conflictingPaths, expectedPaths);
@@ -822,6 +853,121 @@ function verifyDisjointMergeWalAndCrashRecovery() {
             }
           }
         }
+      }
+    },
+  );
+
+  // 1b. extractReadSetForThreads excludes grep_project_files / find / list discovery hits
+  runProperty(
+    "i3-extract-read-set-excludes-discovery-tools",
+    20,
+    (rng, idx) => {
+      const fileCount = 4 + Math.floor(rng() * 4); // 4..7 files
+      const readMask = Array.from({ length: fileCount }, () => rng() < 0.45);
+      return { idx, fileCount, readMask };
+    },
+    (s) => {
+      const root = mkdtempSync(join(tmpdir(), `mgb-pbt-rset-${s.idx}-`));
+      const ws = join(root, "ws");
+      mkdirSync(join(ws, "src"), { recursive: true });
+      const db = openDatabase(join(root, "desk.sqlite"));
+      const store = new DeskStore(db, root);
+      try {
+        const relPaths = [];
+        for (let i = 0; i < s.fileCount; i += 1) {
+          const rel = `src/f_${i}.txt`;
+          relPaths.push(rel);
+          writeFileSync(join(ws, "src", `f_${i}.txt`), `ANCHOR_${s.idx}_${i}\n`, "utf8");
+        }
+        const baseManifest = scanWorkspaceManifest(ws);
+        const topic = store.createTopic({ title: `ReadSet-${s.idx}`, workspacePath: ws });
+        const worker = store.createWorkerSession({ topicId: topic.id, name: `W-${s.idx}` });
+        const started = store.startRun({
+          threadId: worker.id,
+          submissionId: `sub-rset-${s.idx}`,
+          userText: "discover and read subset",
+          ownerKind: "system",
+        });
+
+        const executions = [
+          {
+            seq: 1,
+            toolCallId: "tc_grep",
+            toolName: "grep_project_files",
+            args: { pattern: `ANCHOR_${s.idx}` },
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify({
+              ok: true,
+              matches: relPaths.map((p) => ({ path: p, line: 1, text: "hit" })),
+              truncated: false,
+            }),
+          },
+          {
+            seq: 2,
+            toolCallId: "tc_find",
+            toolName: "find_project_files",
+            args: { pattern: "f_" },
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify({ ok: true, files: relPaths }),
+          },
+          {
+            seq: 3,
+            toolCallId: "tc_list",
+            toolName: "list_project_files",
+            args: {},
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify({ ok: true, entries: relPaths }),
+          },
+        ];
+
+        const expectedReadSet = {};
+        let seq = 4;
+        for (let i = 0; i < relPaths.length; i += 1) {
+          const rel = relPaths[i];
+          if (!s.readMask[i]) continue;
+          expectedReadSet[rel] = baseManifest[rel].sha256;
+          executions.push({
+            seq,
+            toolCallId: `tc_read_${i}`,
+            toolName: "read_project_file",
+            args: { path: rel },
+            ok: true,
+            durationMs: 1,
+            rawOutput: JSON.stringify({ ok: true, path: rel, content: "ok" }),
+          });
+          seq += 1;
+        }
+        // Failed read must never enter SnapshotReadSet
+        executions.push({
+          seq,
+          toolCallId: "tc_failed_read",
+          toolName: "read_project_file",
+          args: { path: relPaths[0] },
+          ok: false,
+          durationMs: 1,
+          rawOutput: JSON.stringify({ ok: false, error: "denied" }),
+        });
+
+        store.receipts.recordTurnExecutions({
+          threadId: worker.id,
+          runId: started.runId,
+          workspacePath: ws,
+          executionRootDir: ws,
+          executions,
+        });
+
+        const actualReadSet = store.receipts.extractReadSetForThreads({
+          workspacePath: ws,
+          threadIds: [worker.id],
+          baseManifest,
+        });
+        assert.deepEqual(actualReadSet, expectedReadSet);
+      } finally {
+        db.close();
+        rmSync(root, RM_OPTS);
       }
     },
   );

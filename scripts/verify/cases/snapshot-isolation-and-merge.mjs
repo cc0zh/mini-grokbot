@@ -246,10 +246,11 @@ export default async function verifySnapshotIsolationAndMerge() {
     assert.equal(childToolNames.has("ask"), false);
     assert.equal(childToolNames.has("web_search"), false);
 
-    // 5. Branch B Turn 1: grep hits src/app.txt (read-set) + disjoint write on src/config.txt + staged memory
+    // 5. Branch B Turn 1: explicit read_project_file on src/app.txt (read-set) + disjoint write on src/config.txt + staged memory
     const branchBMemSummary = "Branch B ephemeral finding";
     const branchBTurn1Prompt = [
       `[[call:grep_project_files ${JSON.stringify({ pattern: "TOKEN_SHARED_A" })}]]`,
+      `[[call:read_project_file ${JSON.stringify({ path: "src/app.txt" })}]]`,
       `[[call:write_project_file ${JSON.stringify({ path: "src/config.txt", content: "v1-branch-b-config\n" })}]]`,
       `[[call:memory_upsert ${JSON.stringify({ summary: branchBMemSummary, detail: "Will be dropped." })}]]`,
       "[[final:Branch B turn 1 done.]]",
@@ -379,6 +380,55 @@ export default async function verifySnapshotIsolationAndMerge() {
     assert.equal(
       await readFile(join(workspaceDir, "node_modules", "pkg", "sentinel.txt"), "utf8"),
       nmSentinelText,
+    );
+
+    // 10. Pure discovery tools (grep/find/list) hitting peer-modified src/app.txt must NOT trigger false read_write_conflict
+    const branchC = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-c",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-branch-c", depth: 1 },
+    });
+    const branchD = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-d",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-branch-d", depth: 1 },
+    });
+    assert.equal(branchC.ok, true);
+    assert.equal(branchD.ok, true);
+
+    const branchCAppContent = "v2-branch-c-app\nTOKEN_SHARED_A\n";
+    const branchDConfigContent = "v2-branch-d-config\n";
+    await sendWorkerTurnAndWait(
+      service,
+      branchC.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/app.txt", content: branchCAppContent })}]] [[final:Branch C write done.]]`,
+    );
+    await sendWorkerTurnAndWait(
+      service,
+      branchD.workerThreadId,
+      [
+        `[[call:grep_project_files ${JSON.stringify({ pattern: "TOKEN_SHARED_A" })}]]`,
+        `[[call:find_project_files ${JSON.stringify({ pattern: "app" })}]]`,
+        `[[call:list_project_files {}]]`,
+        `[[call:write_project_file ${JSON.stringify({ path: "src/config.txt", content: branchDConfigContent })}]]`,
+        "[[final:Branch D grep + disjoint write done.]]",
+      ].join(" "),
+    );
+
+    const cleanDisjointMerge = service.desk.mergeSnapshots({
+      snapshotIds: [branchC.snapshot.id, branchD.snapshot.id],
+    });
+    assert.equal(
+      cleanDisjointMerge.ok,
+      true,
+      `grep discovery hit must not cause false read_write_conflict: ${JSON.stringify(cleanDisjointMerge)}`,
+    );
+    assert.equal(await readFile(join(workspaceDir, "src", "app.txt"), "utf8"), branchCAppContent);
+    assert.equal(
+      await readFile(join(workspaceDir, "src", "config.txt"), "utf8"),
+      branchDConfigContent,
     );
   } finally {
     db?.close();

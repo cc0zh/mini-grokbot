@@ -9,7 +9,6 @@ import {
   FILE_TARGET_TOOL_SET,
   type InspectReceiptInput,
   type InspectReceiptResult,
-  MULTI_FILE_READ_TOOL_SET,
   type SessionActivityItem,
   type SessionActivityResult,
   type SessionStatsAnomaly,
@@ -287,21 +286,6 @@ function detectAnomalies(rows: readonly ToolReceiptReplayRow[]): SessionStatsAno
   return anomalies;
 }
 
-function extractMultiFileReadPaths(blobText: string | null): string[] {
-  if (!blobText) return [];
-  try {
-    const parsed = JSON.parse(blobText) as {
-      matches?: Array<{ path?: unknown }>;
-    };
-    if (!Array.isArray(parsed.matches)) return [];
-    return parsed.matches
-      .map((entry) => entry?.path)
-      .filter((p): p is string => typeof p === "string" && p.length > 0);
-  } catch {
-    return [];
-  }
-}
-
 /** Sole SQL writer for tool_receipts (Write Fan-in = 1). */
 export const ReceiptStore = Object.freeze({
   recordTurnExecutions(
@@ -560,13 +544,12 @@ export const ReceiptStore = Object.freeze({
     },
   ): SnapshotReadSet {
     if (input.threadIds.length === 0) return {};
-    const blobDir = resolveBlobDir(input.workspacePath, input.fallbackBlobDir);
     const query = stmt(
       db,
-      `SELECT tr.rowid, tr.tool_name, tr.is_read_tool, tr.target_path, tr.file_sha256, tr.output_blob_id
+      `SELECT tr.rowid, tr.target_path, tr.file_sha256
        FROM tool_receipts tr
        LEFT JOIN runs r ON r.thread_id = tr.thread_id AND r.id = tr.run_id
-       WHERE tr.thread_id = ? AND tr.ok = 1
+       WHERE tr.thread_id = ? AND tr.ok = 1 AND tr.is_read_tool = 1 AND tr.target_path <> ''
          AND (r.submission_id IS NULL OR r.submission_id NOT LIKE '"fork-seed:%')
        ORDER BY tr.rowid ASC`,
     );
@@ -576,19 +559,9 @@ export const ReceiptStore = Object.freeze({
     const readSet: Record<string, string> = {};
     for (const row of rows) {
       const targetPath = String(row.target_path);
-      if (Number(row.is_read_tool) === 1 && targetPath) {
-        if (!(targetPath in readSet)) {
-          readSet[targetPath] =
-            String(row.file_sha256) || (input.baseManifest[targetPath]?.sha256 ?? "");
-        }
-        continue;
-      }
-      if (!MULTI_FILE_READ_TOOL_SET.has(String(row.tool_name))) continue;
-      const blobText = readBlobText(blobDir, String(row.output_blob_id));
-      for (const relPath of extractMultiFileReadPaths(blobText)) {
-        if (!(relPath in readSet)) {
-          readSet[relPath] = input.baseManifest[relPath]?.sha256 ?? "";
-        }
+      if (!(targetPath in readSet)) {
+        readSet[targetPath] =
+          String(row.file_sha256) || (input.baseManifest[targetPath]?.sha256 ?? "");
       }
     }
     return readSet;

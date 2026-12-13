@@ -566,6 +566,7 @@ export function mergeSnapshotsOp(ctx: DeskRuntimeContext, input: MergeSnapshotsI
   const mergeEval = SnapshotMergePolicy.evaluateDisjointMerge({
     baseManifest,
     liveManifest,
+    allowReadWriteOverlap: input.promoteToWorkspace === false,
     branches: refreshedList.map(({ snapshot }) => ({
       snapshotId: snapshot.id,
       headManifest: snapshot.headManifest,
