@@ -19,6 +19,7 @@ export interface ToolReceiptRecord {
 }
 
 export interface ToolReceiptReplayRow extends ToolReceiptRecord {
+  readonly inputMessageId?: string | null | undefined;
   readonly toolCallId: string;
   readonly argsJson: string;
   readonly replayText: string;
