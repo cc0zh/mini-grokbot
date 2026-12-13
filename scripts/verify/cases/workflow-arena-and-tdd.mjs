@@ -80,6 +80,7 @@ export default async function verifyWorkflowArenaAndTdd() {
   const wsArena = join(root, "ws-arena");
   const wsTdd = join(root, "ws-tdd");
   const wsMerged = join(root, "ws-merged");
+  const wsJoinSafety = join(root, "ws-join-safety");
   const wsShadow = join(root, "ws-shadow");
   const wsCrash = join(root, "ws-crash");
 
@@ -87,6 +88,7 @@ export default async function verifyWorkflowArenaAndTdd() {
     mkdir(join(wsArena, "src"), { recursive: true }),
     mkdir(join(wsTdd, "src"), { recursive: true }),
     mkdir(join(wsMerged, "src"), { recursive: true }),
+    mkdir(join(wsJoinSafety, "src"), { recursive: true }),
     mkdir(join(wsShadow, "src"), { recursive: true }),
     mkdir(join(wsCrash, "src"), { recursive: true }),
     mkdir(globalMemoryDir, { recursive: true }),
@@ -140,6 +142,24 @@ export default async function verifyWorkflowArenaAndTdd() {
       'import { A } from "./src/a.mjs";',
       'import { B } from "./src/b.mjs";',
       'if (A + B !== 3) { console.error("INTEGRATION_CONFLICT_SUM_" + (A + B)); process.exit(1); }',
+    ].join("\n"),
+    "utf8",
+  );
+
+  // Seed Scenario 2C (join safety & grep read-set isolation) workspace
+  await writeFile(
+    join(wsJoinSafety, "src", "mod-a.mjs"),
+    "export const A = 1; // SHARED_GREP_ANCHOR\n",
+    "utf8",
+  );
+  await writeFile(join(wsJoinSafety, "src", "mod-b.mjs"), "export const B = 1;\n", "utf8");
+  await writeFile(
+    join(wsJoinSafety, "verify-rw-merged.mjs"),
+    [
+      'import { A } from "./src/mod-a.mjs";',
+      'import { B } from "./src/mod-b.mjs";',
+      'if (A + B !== 70) { console.error("RW_MERGED_SUM_" + (A + B)); process.exit(1); }',
+      'console.log("RW_MERGED_OK_70");',
     ].join("\n"),
     "utf8",
   );
@@ -453,6 +473,126 @@ export default async function verifyWorkflowArenaAndTdd() {
       return;
     }
 
+    // Scenario 2C: grep isolation, downstream RW merge, and half-branch failure guard
+    if (lastUser.includes("TAG_JOIN_SAFETY_ENTRY")) {
+      await sseText(res, "拆解并行汇流分支。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_GREP_DIRECT_A")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "write_project_file",
+              arguments: {
+                path: "src/mod-a.mjs",
+                content: "export const A = 10; // SHARED_GREP_ANCHOR\n",
+              },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "分支A已完成修改。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_GREP_DIRECT_B")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "grep_project_files",
+              arguments: { pattern: "SHARED_GREP_ANCHOR" },
+            },
+            {
+              name: "write_project_file",
+              arguments: { path: "src/mod-b.mjs", content: "export const B = 20;\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "分支B已检索并完成独立修改。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_RW_DOWNSTREAM_A")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            { name: "read_project_file", arguments: { path: "src/mod-b.mjs" } },
+            {
+              name: "write_project_file",
+              arguments: {
+                path: "src/mod-a.mjs",
+                content: "export const A = 30; // SHARED_GREP_ANCHOR\n",
+              },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "分支A已读取对侧契约并更新A=30。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_RW_DOWNSTREAM_B")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            { name: "read_project_file", arguments: { path: "src/mod-a.mjs" } },
+            {
+              name: "write_project_file",
+              arguments: { path: "src/mod-b.mjs", content: "export const B = 40;\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "分支B已读取对侧契约并更新B=40。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_HALF_FAIL_A")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "write_project_file",
+              arguments: { path: "src/half-a.mjs", content: "export const HA = 1;\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "分支A已生成 half-a.mjs。", { model });
+      return;
+    }
+    if (lastUser.includes("TAG_HALF_FAIL_B")) {
+      if (!afterTool) {
+        await sseToolCalls(
+          res,
+          [
+            {
+              name: "write_project_file",
+              arguments: { path: "src/half-b-broken.mjs", content: "export const HB = 0;\n" },
+            },
+          ],
+          { model },
+        );
+        return;
+      }
+      await sseText(res, "分支B未产出目标门禁文件。", { model });
+      return;
+    }
+
     // Scenario 3: shadow-self-heal
     if (lastUser.includes("TAG_SHADOW_FAIL")) {
       if (!afterTool) {
@@ -532,6 +672,7 @@ export default async function verifyWorkflowArenaAndTdd() {
     const topicArena = await createTopic("Arena Compare Topic", wsArena);
     const topicTdd = await createTopic("TDD Critic Loop Topic", wsTdd);
     const topicMerged = await createTopic("Post-Merge Verify Topic", wsMerged);
+    const topicJoinSafety = await createTopic("Join Safety & Grep ReadSet Topic", wsJoinSafety);
     const topicShadow = await createTopic("Shadow Self-Heal Topic", wsShadow);
     const topicCrash = await createTopic("Crash Recovery Topic", wsCrash);
 
@@ -930,6 +1071,327 @@ export default async function verifyWorkflowArenaAndTdd() {
     // Real workspace must NEVER be touched when post-merge verification fails
     assert.equal(await readFile(join(wsMerged, "src", "a.mjs"), "utf8"), initialMergedA);
     assert.equal(await readFile(join(wsMerged, "src", "b.mjs"), "utf8"), initialMergedB);
+
+    // =========================================================================
+    // 2C. Grep discovery isolation, downstream RW merge, and half-branch failure guard
+    // =========================================================================
+    // (1) Direct auto_disjoint_merge (no downstream edge): grep hitting peer write path must NOT conflict
+    const grepDirectDispatch = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicJoinSafety.id,
+        blueprint: {
+          id: "grep-direct-disjoint-merge",
+          title: "检索不污染可串行化读集直接合流",
+          entryNodeId: "entry",
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "entry",
+              title: "拆解任务",
+              promptTemplate: "TAG_JOIN_SAFETY_ENTRY",
+              sandboxMode: "readonly_shared",
+            },
+            {
+              kind: "task",
+              nodeId: "impl_a",
+              title: "修改A",
+              promptTemplate: "TAG_GREP_DIRECT_A",
+              sandboxMode: "cow_isolated",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_a",
+              title: "验核A",
+              gate: { kind: "files_exist", paths: ["src/mod-a.mjs"] },
+              onFail: "escalate",
+            },
+            {
+              kind: "task",
+              nodeId: "impl_b",
+              title: "检索并改B",
+              promptTemplate: "TAG_GREP_DIRECT_B",
+              sandboxMode: "cow_isolated",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_b",
+              title: "验核B",
+              gate: { kind: "files_exist", paths: ["src/mod-b.mjs"] },
+              onFail: "escalate",
+            },
+            {
+              kind: "join",
+              nodeId: "join_direct",
+              title: "直接合流",
+              joinMode: "auto_disjoint_merge",
+              waitPolicy: "all_settled",
+            },
+          ],
+          edges: [
+            {
+              kind: "fork",
+              edgeId: "e_fork",
+              fromNodeId: "entry",
+              branches: [
+                { branchKey: "branch_a", label: "分支A", targetNodeId: "impl_a" },
+                { branchKey: "branch_b", label: "分支B", targetNodeId: "impl_b" },
+              ],
+            },
+            { kind: "next", edgeId: "e_a_v", fromNodeId: "impl_a", toNodeId: "verify_a" },
+            { kind: "next", edgeId: "e_v_ja", fromNodeId: "verify_a", toNodeId: "join_direct" },
+            { kind: "next", edgeId: "e_b_v", fromNodeId: "impl_b", toNodeId: "verify_b" },
+            { kind: "next", edgeId: "e_v_jb", fromNodeId: "verify_b", toNodeId: "join_direct" },
+          ],
+        },
+      },
+    });
+    assert.equal(grepDirectDispatch.status, 200);
+    const grepDirectRunId = grepDirectDispatch.body.workflowRun.id;
+    const grepDirectRun = await pollUntil("grep direct auto_disjoint_merge settled", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicJoinSafety.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === grepDirectRunId);
+      return run && run.status !== "running" ? run : null;
+    });
+    assert.equal(
+      grepDirectRun.status,
+      "completed",
+      `grep hit on peer path must not trigger false read_write_conflict, got ${grepDirectRun.status}`,
+    );
+    assert(grepDirectRun.mergedCheckpointId, "direct disjoint merge must emit WAL checkpoint");
+    assert.equal(
+      await readFile(join(wsJoinSafety, "src", "mod-a.mjs"), "utf8"),
+      "export const A = 10; // SHARED_GREP_ANCHOR\n",
+    );
+    assert.equal(
+      await readFile(join(wsJoinSafety, "src", "mod-b.mjs"), "utf8"),
+      "export const B = 20;\n",
+    );
+
+    // (2) JoinNode -> VerifyGate (hasDownstreamEdge=true): genuine cross-branch read_project_file
+    //     with disjoint writes merges into S_merged, passes downstream VerifyGate, and promotes
+    const rwDownstreamDispatch = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicJoinSafety.id,
+        blueprint: {
+          id: "rw-downstream-verified-merge",
+          title: "下游门禁放行跨分支只读参考合流",
+          entryNodeId: "entry",
+          autoPromoteOnVerify: true,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "entry",
+              title: "拆解任务",
+              promptTemplate: "TAG_JOIN_SAFETY_ENTRY",
+              sandboxMode: "readonly_shared",
+            },
+            {
+              kind: "task",
+              nodeId: "impl_a",
+              title: "读B改A",
+              promptTemplate: "TAG_RW_DOWNSTREAM_A",
+              sandboxMode: "cow_isolated",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_a",
+              title: "验核A",
+              gate: { kind: "files_exist", paths: ["src/mod-a.mjs"] },
+              onFail: "escalate",
+            },
+            {
+              kind: "task",
+              nodeId: "impl_b",
+              title: "读A改B",
+              promptTemplate: "TAG_RW_DOWNSTREAM_B",
+              sandboxMode: "cow_isolated",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_b",
+              title: "验核B",
+              gate: { kind: "files_exist", paths: ["src/mod-b.mjs"] },
+              onFail: "escalate",
+            },
+            {
+              kind: "join",
+              nodeId: "join_rw",
+              title: "沙箱合流",
+              joinMode: "auto_disjoint_merge",
+              waitPolicy: "all_settled",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_merged_rw",
+              title: "集成验核",
+              gate: { kind: "script_exit_zero", command: "node verify-rw-merged.mjs" },
+              onFail: "escalate",
+            },
+          ],
+          edges: [
+            {
+              kind: "fork",
+              edgeId: "e_fork",
+              fromNodeId: "entry",
+              branches: [
+                { branchKey: "branch_a", label: "分支A", targetNodeId: "impl_a" },
+                { branchKey: "branch_b", label: "分支B", targetNodeId: "impl_b" },
+              ],
+            },
+            { kind: "next", edgeId: "e_a_v", fromNodeId: "impl_a", toNodeId: "verify_a" },
+            { kind: "next", edgeId: "e_v_ja", fromNodeId: "verify_a", toNodeId: "join_rw" },
+            { kind: "next", edgeId: "e_b_v", fromNodeId: "impl_b", toNodeId: "verify_b" },
+            { kind: "next", edgeId: "e_v_jb", fromNodeId: "verify_b", toNodeId: "join_rw" },
+            {
+              kind: "next",
+              edgeId: "e_j_vm",
+              fromNodeId: "join_rw",
+              toNodeId: "verify_merged_rw",
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(rwDownstreamDispatch.status, 200);
+    const rwDownstreamRunId = rwDownstreamDispatch.body.workflowRun.id;
+    const rwDownstreamRun = await pollUntil("rw downstream verified merge settled", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicJoinSafety.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === rwDownstreamRunId);
+      return run && run.status !== "running" ? run : null;
+    });
+    assert.equal(
+      rwDownstreamRun.status,
+      "completed",
+      `downstream VerifyGate must allow disjoint writes with cross-branch reads, got ${rwDownstreamRun.status}`,
+    );
+    assert.equal(
+      await readFile(join(wsJoinSafety, "src", "mod-a.mjs"), "utf8"),
+      "export const A = 30; // SHARED_GREP_ANCHOR\n",
+    );
+    assert.equal(
+      await readFile(join(wsJoinSafety, "src", "mod-b.mjs"), "utf8"),
+      "export const B = 40;\n",
+    );
+
+    // (3) Half-branch failure (1/2 verified) under auto_disjoint_merge MUST suspend in waiting_human
+    //     with NEED_DECISION and NEVER silently promote the single verified branch
+    const halfFailDispatch = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: {
+        action: "dispatch_workflow",
+        topicId: topicJoinSafety.id,
+        blueprint: {
+          id: "half-branch-fail-guard",
+          title: "半边分支失败阻断残缺早晋升",
+          entryNodeId: "entry",
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "entry",
+              title: "拆解任务",
+              promptTemplate: "TAG_JOIN_SAFETY_ENTRY",
+              sandboxMode: "readonly_shared",
+            },
+            {
+              kind: "task",
+              nodeId: "impl_a",
+              title: "成功分支A",
+              promptTemplate: "TAG_HALF_FAIL_A",
+              sandboxMode: "cow_isolated",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_a",
+              title: "验核A通过",
+              gate: { kind: "files_exist", paths: ["src/half-a.mjs"] },
+              onFail: "escalate",
+            },
+            {
+              kind: "task",
+              nodeId: "impl_b",
+              title: "失败分支B",
+              promptTemplate: "TAG_HALF_FAIL_B",
+              sandboxMode: "cow_isolated",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify_b",
+              title: "验核B失败",
+              gate: { kind: "files_exist", paths: ["src/half-b.mjs"] },
+              onFail: "escalate",
+            },
+            {
+              kind: "join",
+              nodeId: "join_half",
+              title: "拦截残缺合流",
+              joinMode: "auto_disjoint_merge",
+              waitPolicy: "all_settled",
+            },
+          ],
+          edges: [
+            {
+              kind: "fork",
+              edgeId: "e_fork",
+              fromNodeId: "entry",
+              branches: [
+                { branchKey: "branch_a", label: "分支A", targetNodeId: "impl_a" },
+                { branchKey: "branch_b", label: "分支B", targetNodeId: "impl_b" },
+              ],
+            },
+            { kind: "next", edgeId: "e_a_v", fromNodeId: "impl_a", toNodeId: "verify_a" },
+            { kind: "next", edgeId: "e_v_ja", fromNodeId: "verify_a", toNodeId: "join_half" },
+            { kind: "next", edgeId: "e_b_v", fromNodeId: "impl_b", toNodeId: "verify_b" },
+            { kind: "next", edgeId: "e_v_jb", fromNodeId: "verify_b", toNodeId: "join_half" },
+          ],
+        },
+      },
+    });
+    assert.equal(halfFailDispatch.status, 200);
+    const halfFailRunId = halfFailDispatch.body.workflowRun.id;
+    const halfFailRun = await pollUntil("half-branch failure waiting_human", async () => {
+      const res = await api(
+        `/api/v1/desk/projects/${encodeURIComponent(topicJoinSafety.id)}?view=workflows`,
+      );
+      const run = res.body.workflowRuns.find((r) => r.id === halfFailRunId);
+      return run && run.status !== "running" ? run : null;
+    });
+    assert.equal(
+      halfFailRun.status,
+      "waiting_human",
+      `1/2 verified branches must suspend in waiting_human instead of silent partial promotion, got ${halfFailRun.status}`,
+    );
+    assert.equal(halfFailRun.mergedCheckpointId, null);
+    assert.equal(
+      existsSync(join(wsJoinSafety, "src", "half-a.mjs")),
+      false,
+      "verified half-branch must NEVER be promoted to live workspace when sibling branch failed",
+    );
+    assert.equal(existsSync(join(wsJoinSafety, "src", "half-b-broken.mjs")), false);
+
+    const deskAfterHalfFail = await api("/api/v1/desk");
+    const halfFailCards = deskAfterHalfFail.body.attentionItems.filter(
+      (item) => item.topicId === topicJoinSafety.id && item.status === "open",
+    );
+    assert.equal(halfFailCards.length, 1);
+    assert.equal(halfFailCards[0].type, "NEED_DECISION");
+    assert.equal(halfFailCards[0].payload.workflowRunId, halfFailRunId);
+    assert.equal(halfFailCards[0].payload.candidateBranchCount, 2);
+    assert.deepEqual([...(halfFailCards[0].payload.options ?? [])].sort(), [
+      "branch_a",
+      "branch_b",
+    ]);
+    assert(
+      String(halfFailCards[0].payload.summary ?? "").includes("1/2 branch(es) verified"),
+      `expected 1/2 branch(es) verified summary, got ${JSON.stringify(halfFailCards[0].payload)}`,
+    );
 
     // =========================================================================
     // 3. `shadow-self-heal` quiet drop vs green review

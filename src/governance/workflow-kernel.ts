@@ -534,16 +534,21 @@ function evaluateSingleBranchJoin(
     liveManifest: input.liveManifest,
     snapshotId: first.snapshotId,
   });
-  const attentionType = shadow || promo.conflictFree ? "READY_FOR_REVIEW" : "NEED_DECISION";
-  const reason = promo.conflictFree
-    ? "Verified branch ready for human review and promotion."
-    : "Live workspace drift detected; human review required before promotion.";
+  const candidateBranchKeys = verified.map((b) => b.branchKey);
+  if (promo.conflictFree) {
+    return {
+      decision: "suspend_human_compare",
+      attentionType: "READY_FOR_REVIEW",
+      candidateBranchKeys,
+      reason: "Verified branch ready for human review and promotion.",
+    };
+  }
   return {
     decision: "suspend_human_compare",
-    attentionType,
-    candidateBranchKeys: verified.map((b) => b.branchKey),
-    reason,
-    ...(!promo.conflictFree ? { conflictingPaths: promo.conflictingPaths } : {}),
+    attentionType: shadow ? "READY_FOR_REVIEW" : "NEED_DECISION",
+    candidateBranchKeys,
+    reason: "Live workspace drift detected; human review required before promotion.",
+    conflictingPaths: promo.conflictingPaths,
   };
 }
 
@@ -576,15 +581,19 @@ function evaluateJoin(input: WorkflowEvaluateJoinInput): WorkflowEvaluateJoinRes
   if (joinNode.joinMode === "single_review_promote") {
     return evaluateSingleBranchJoin(input, verified, false);
   }
+  if (verified.length < branchResults.length) {
+    return {
+      decision: "suspend_human_compare",
+      attentionType: "NEED_DECISION",
+      candidateBranchKeys: allKeys,
+      reason: `Auto disjoint merge blocked (${verified.length}/${branchResults.length} branch(es) verified); downgraded to human compare.`,
+    };
+  }
   const merge = SnapshotMergePolicy.evaluateDisjointMerge({
     baseManifest,
     liveManifest,
-    branches: verified.map((b) => ({
-      snapshotId: b.snapshotId,
-      headManifest: b.headManifest,
-      readSet: b.readSet,
-      ...(b.writeSet ? { writeSet: b.writeSet } : {}),
-    })),
+    allowReadWriteOverlap: hasDownstreamEdge,
+    branches: verified,
   });
   if (!merge.conflictFree) {
     return {

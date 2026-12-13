@@ -189,6 +189,7 @@ function collectDisjointMergeConflicts(
   liveManifest: Readonly<WorkspaceManifest>,
   writersByPath: ReadonlyMap<string, readonly BranchPathRef[]>,
   readersByPath: ReadonlyMap<string, readonly BranchPathRef[]>,
+  allowReadWriteOverlap: boolean,
 ): SnapshotConflictEntry[] {
   const conflicts: SnapshotConflictEntry[] = [];
   const allPaths = sortedUnique([...writersByPath.keys(), ...readersByPath.keys()]);
@@ -205,6 +206,7 @@ function collectDisjointMergeConflicts(
       });
     }
     const hasCrossBranchReadWrite =
+      !allowReadWriteOverlap &&
       writers.length > 0 &&
       readers.some((reader) => writers.some((writer) => writer.idx !== reader.idx));
     if (hasCrossBranchReadWrite) {
@@ -241,6 +243,7 @@ function evaluateDisjointMerge(input: {
   baseManifest: Readonly<WorkspaceManifest>;
   liveManifest: Readonly<WorkspaceManifest>;
   branches: readonly SnapshotMergeBranchInput[];
+  allowReadWriteOverlap?: boolean;
 }): SnapshotDisjointMergeResult {
   const { indexed, writersByPath, readersByPath } = indexMergeBranches(
     input.baseManifest,
@@ -251,6 +254,7 @@ function evaluateDisjointMerge(input: {
     input.liveManifest,
     writersByPath,
     readersByPath,
+    Boolean(input.allowReadWriteOverlap),
   );
   if (conflicts.length > 0) {
     return {
