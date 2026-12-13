@@ -17,23 +17,11 @@ export interface RewindPlan {
   readonly bounceTaskMeta: boolean;
   readonly appendRewindNotice: boolean;
   readonly clearHandoffPastCut: boolean;
-  readonly revertAgentMemory: boolean;
-  readonly memoryIdsToRevert: readonly string[];
-  readonly unrevertedMemoryCount: number;
 }
 
-function resolveRewindPlan(
-  mode: RewindCheckpointMode,
-  options?: {
-    eligibleAgentMemoryIds?: readonly string[];
-    requestedMemoryIds?: readonly string[];
-  },
-): RewindPlan {
-  const eligible = [...new Set(options?.eligibleAgentMemoryIds ?? [])];
-  const eligibleSet = new Set(eligible);
-
+function resolveRewindPlan(mode: RewindCheckpointMode): RewindPlan {
   if (mode === "files_only") {
-    return {
+    return Object.freeze({
       mode,
       restoreFiles: true,
       cutContext: false,
@@ -42,18 +30,9 @@ function resolveRewindPlan(
       bounceTaskMeta: false,
       appendRewindNotice: true,
       clearHandoffPastCut: false,
-      revertAgentMemory: false,
-      memoryIdsToRevert: [],
-      unrevertedMemoryCount: eligible.length,
-    };
+    });
   }
-
-  const memoryIdsToRevert =
-    mode === "full"
-      ? eligible
-      : [...new Set(options?.requestedMemoryIds ?? [])].filter((id) => eligibleSet.has(id));
-
-  return {
+  return Object.freeze({
     mode,
     restoreFiles: true,
     cutContext: true,
@@ -62,10 +41,7 @@ function resolveRewindPlan(
     bounceTaskMeta: true,
     appendRewindNotice: true,
     clearHandoffPastCut: true,
-    revertAgentMemory: mode === "full" || memoryIdsToRevert.length > 0,
-    memoryIdsToRevert,
-    unrevertedMemoryCount: Math.max(0, eligible.length - memoryIdsToRevert.length),
-  };
+  });
 }
 
 export const RewindPolicy = Object.freeze({

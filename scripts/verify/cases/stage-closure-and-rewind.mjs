@@ -106,11 +106,6 @@ export default async function verifyStageClosureAndRewind() {
               path: "doc.md",
               content: "# Draft v2\n已补齐压测指标 P99 < 15ms\n",
             });
-          } else if (toolCount === 1) {
-            sendToolCall("memory_upsert", {
-              summary: "压测指标必须标注 P99 基线",
-              detail: "打回重做后补充的 P99 < 15ms 压测经验",
-            });
           } else {
             chunk({ content: "已按打回意见补齐压测指标并产出 v2。" });
             chunk({}, "stop");
@@ -293,6 +288,15 @@ export default async function verifyStageClosureAndRewind() {
     });
     assert.equal(ownerRule.status, 201);
 
+    const seededExp = service.desk.store.transaction(() =>
+      service.desk.store.memory.recordExperience({
+        topicId: "proj-a",
+        summary: "压测指标必须标注 P99 基线",
+        detail: "打回重做后补充的 P99 < 15ms 压测经验",
+      }),
+    );
+    assert.equal(seededExp.ok, true);
+
     const preview = await api("POST", "/api/v1/desk/actions", {
       action: "rewind_checkpoint",
       checkpointId: earlierCp.id,
@@ -308,23 +312,17 @@ export default async function verifyStageClosureAndRewind() {
       preview.json.excludedMessageCount > 0,
       `dryRun preview must count post-checkpoint messages to exclude, got ${preview.json.excludedMessageCount}`,
     );
-    assert(
-      !preview.json.agentMemoriesToRevert.some((m) => m.id === ownerRule.json.id),
-      "owner-written rule must never appear in agentMemoriesToRevert",
-    );
-    const agentMemToRevert = preview.json.agentMemoriesToRevert.find((m) =>
-      m.summary.includes("P99"),
-    );
-    assert(
-      agentMemToRevert,
-      "agent-inferred memory created after earlierCp must appear in preview",
+    assert.deepEqual(
+      preview.json.agentMemoriesToRevert,
+      [],
+      "V0 decouples checkpoint rewind from memory rollback (agentMemoriesToRevert always [])",
     );
 
     const rw = await api("POST", "/api/v1/desk/actions", {
       action: "rewind_checkpoint",
       checkpointId: earlierCp.id,
       mode: "files_and_context",
-      revertMemoryIds: [agentMemToRevert.id],
+      revertMemoryIds: [seededExp.item.id],
       note: "回退对照初版",
     });
     assert.equal(rw.status, 200);
@@ -333,7 +331,7 @@ export default async function verifyStageClosureAndRewind() {
       rw.json.excludedMessageCount > 0,
       "files_and_context rewind must exclude post-checkpoint detour messages",
     );
-    assert.deepEqual(rw.json.revertedMemoryIds, [agentMemToRevert.id]);
+    assert.deepEqual(rw.json.revertedMemoryIds, []);
     const loop4 = await api("GET", "/api/v1/desk/projects/proj-a?view=stage-loop");
     assert.equal(
       loop4.json.items[0].bounceCount,
@@ -345,10 +343,10 @@ export default async function verifyStageClosureAndRewind() {
       memAfter.json.items.some((m) => m.id === ownerRule.json.id && m.status === "active"),
       "owner-written rule must survive rewind intact",
     );
-    const revertedMemRow = memAfter.json.items.find((m) => m.id === agentMemToRevert.id);
+    const keptExpRow = memAfter.json.items.find((m) => m.id === seededExp.item.id);
     assert(
-      revertedMemRow && revertedMemRow.status === "superseded",
-      "reverted agent memory must be soft-marked superseded instead of hard-deleted",
+      keptExpRow && keptExpRow.status === "active" && keptExpRow.checkpointId === null,
+      "V0 LSM experience must stay active and decoupled across file/context checkpoint rewind",
     );
 
     // Undo rewind via backupCheckpoint must restore both files and excluded context messages

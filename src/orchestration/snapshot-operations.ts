@@ -27,7 +27,6 @@ import {
   teardownSandboxDir,
 } from "../state/workspace-stage.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { syncMirrorsForScope } from "./memory-operations.js";
 
 export interface ForkSnapshotInput {
   readonly topicId: string;
@@ -164,10 +163,6 @@ function commitWalPromotionAndNotify(params: {
   });
   if (!walRes.ok) return walRes;
   teardownSandboxDirsSafe(walRes.sandboxDirsToCleanup);
-  if (walRes.promotedMemoryIds.length + walRes.supersededMemoryIds.length > 0) {
-    syncMirrorsForScope(ctx, "topic", topic.id);
-    ctx.emitUpdate("memory_updated", { topicId: topic.id });
-  }
   ctx.emitUpdate("checkpoint_updated", {
     topicId: topic.id,
     ...(params.taskId ? { workerSessionId: params.taskId } : {}),
@@ -524,7 +519,6 @@ function materializeMergedSnapshot(params: {
         }) ?? created;
       for (const branch of branches) {
         if (branch.sandboxRelDir) oldSandboxDirs.push(branch.sandboxRelDir);
-        ctx.store.memory.reparentForSnapshot(branch.id, created.id);
         ctx.store.snapshots.markStatus(branch.id, "dropped", { clearSandboxRelDir: true });
       }
       ctx.store.clearSnapshotBindings(branches.map((b) => b.id));
@@ -691,7 +685,6 @@ export function mergeChildSnapshotOp(ctx: DeskRuntimeContext, input: MergeChildS
   const mergedParentReadSet = mergeReadSetsPreservingFirst(parent.readSet, child.readSet);
 
   const committed = ctx.store.transaction(() => {
-    const reparentedMemories = ctx.store.reparentSnapshotMemoryInTx(child.id, parent.id);
     const updatedParent = ctx.store.snapshots.updateHeadAndSets(parent.id, {
       headManifest: newParentHead,
       readSet: mergedParentReadSet,
@@ -699,7 +692,7 @@ export function mergeChildSnapshotOp(ctx: DeskRuntimeContext, input: MergeChildS
     });
     ctx.store.snapshots.markStatus(child.id, "promoted", { clearSandboxRelDir: true });
     ctx.store.clearSnapshotBindings([child.id]);
-    return { updatedParent: updatedParent ?? parent, reparentedMemories };
+    return { updatedParent: updatedParent ?? parent, reparentedMemories: 0 };
   });
 
   teardownSandboxDirsSafe([child.sandboxRelDir]);

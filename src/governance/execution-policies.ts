@@ -850,7 +850,6 @@ export interface RoleCapabilities {
   readonly emitDirectAttention: boolean;
   readonly emitParentNoticeOnDelegatedEnd: boolean;
   readonly drainOwnMailboxAfterTurn: boolean;
-  readonly maxMemoryUpsertsPerTurn: number;
 }
 
 const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
@@ -863,7 +862,6 @@ const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
   emitDirectAttention: false,
   emitParentNoticeOnDelegatedEnd: false,
   drainOwnMailboxAfterTurn: true,
-  maxMemoryUpsertsPerTurn: 4,
 });
 
 const COWORKER_CAPABILITIES: RoleCapabilities = Object.freeze({
@@ -876,7 +874,6 @@ const COWORKER_CAPABILITIES: RoleCapabilities = Object.freeze({
   emitDirectAttention: true,
   emitParentNoticeOnDelegatedEnd: true,
   drainOwnMailboxAfterTurn: true,
-  maxMemoryUpsertsPerTurn: 2,
 });
 
 const SUBAGENT_CAPABILITIES: RoleCapabilities = Object.freeze({
@@ -889,7 +886,6 @@ const SUBAGENT_CAPABILITIES: RoleCapabilities = Object.freeze({
   emitDirectAttention: false,
   emitParentNoticeOnDelegatedEnd: false,
   drainOwnMailboxAfterTurn: true,
-  maxMemoryUpsertsPerTurn: 2,
 });
 
 const ROLE_CAPABILITIES_BY_KIND: Readonly<Record<SessionKind, RoleCapabilities>> = Object.freeze({

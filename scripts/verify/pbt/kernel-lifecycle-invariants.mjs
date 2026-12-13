@@ -653,14 +653,13 @@ function verifyMidTurnCompleteMediationFencing() {
           }),
           { ok: false, code: "stale_epoch" },
         );
+        assert.equal("memoryUpsert" in hCtrl, false);
         assert.deepEqual(
-          hCtrl.memoryUpsert?.({
-            scope: "topic",
-            topicId: topic.id,
-            summary: `zombie-mem-${s.tag}`,
-            detail: "must be rejected",
+          hCtrl.replyWorkerAsk?.({
+            askId: `zombie-ask-id-${s.tag}`,
+            answer: "must be rejected",
           }),
-          { ok: false, code: "stale_epoch" },
+          { ok: false, accepted: false, code: "stale_epoch" },
         );
 
         assert.equal(store.listTopics().length, topicsBefore);
@@ -719,13 +718,7 @@ function verifyMidTurnCompleteMediationFencing() {
             reason: "stale_epoch",
           },
         );
-        assert.deepEqual(
-          hData.memoryUpsert({
-            summary: `zombie-wmem-${s.tag}`,
-            detail: "must not commit",
-          }),
-          { ok: false, code: "stale_epoch" },
-        );
+        assert.equal("memoryUpsert" in hData, false);
         assert.deepEqual(hData.ask?.({ question: `zombie-ask-${s.tag}`, mustAskHuman: true }), {
           accepted: false,
           route: "human_attention",

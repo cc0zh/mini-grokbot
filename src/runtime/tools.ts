@@ -21,10 +21,8 @@ import {
   type MemoryToolRuntimeContext,
   memoryReadArgs,
   memorySearchArgs,
-  memoryUpsertArgs,
   runMemoryReadTool,
   runMemorySearchTool,
-  runMemoryUpsertTool,
 } from "./memory-tools.js";
 import {
   PROJECT_TOOL_PARSERS,
@@ -177,13 +175,6 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     parameters: MEMORY_TOOL_SCHEMAS.memoryRead,
     prepareArguments: (args: unknown) => memoryReadArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runMemoryReadTool(context, args),
-  }),
-  memory_upsert: Object.freeze({
-    description:
-      "新增或推翻可跨任务复用的经验条目（固定写入 kind='experience'、source='agent_inferred'；同事强制锁死仅可写当前 Topic；严禁修改、覆盖或 supersedes 主人硬规矩）。",
-    parameters: MEMORY_TOOL_SCHEMAS.memoryUpsert,
-    prepareArguments: (args: unknown) => memoryUpsertArgs.parse(args),
-    execute: (context: AnyToolContext, args: unknown) => runMemoryUpsertTool(context, args),
   }),
   web_search: Object.freeze({
     description: "主题工作区联网搜索（仅限已挂载 web_search_fetch 能力包的执行会话使用）。",

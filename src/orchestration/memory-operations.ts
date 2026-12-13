@@ -4,14 +4,21 @@ import {
   type DeskListMemoryResponse,
   type DeskOpenMemoryMirrorBody,
   type DeskUpdateMemoryBody,
-  type EpochFenceToken,
+  type MemoryFileLivenessDecision,
   type MemoryItem,
   type MemoryKind,
+  type MemoryL1Candidate,
   type MemoryScope,
   type MemoryStatus,
-  mintEpochFenceToken,
+  type MemorySummaryItem,
+  memorySummaryItemSchema,
   type SessionKind,
+  type StoredMemoryRecord,
 } from "../contracts/index.js";
+import { MemoryPolicy } from "../governance/memory-policy.js";
+import type { DeskStore } from "../state/desk-store.js";
+import { toMemorySummaryItem } from "../state/memory.js";
+import { inspectWorkspaceMemoryFileState } from "../state/memory-ledger.js";
 import { resolveMemoryMirrorPath } from "../state/memory-mirror.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
@@ -52,6 +59,126 @@ export function syncAllMirrorsForTopicOp(ctx: DeskRuntimeContext, topicId: strin
   syncMirrorsForScope(ctx, "topic", topicId);
 }
 
+function resolveRecordWorkspacePathInTx(
+  store: DeskStore,
+  record: StoredMemoryRecord,
+  overrideWorkspacePath?: string | null,
+): string | null {
+  if (overrideWorkspacePath !== undefined) return overrideWorkspacePath;
+  if (record.item.scope === "topic" && record.item.topicId) {
+    return store.getTopic(record.item.topicId)?.workspacePath ?? null;
+  }
+  return null;
+}
+
+function evaluateRecordLivenessInTx(
+  store: DeskStore,
+  record: StoredMemoryRecord,
+  options?: {
+    readonly overrideWorkspacePath?: string | null;
+    readonly mutateDb?: boolean;
+  },
+): MemoryFileLivenessDecision {
+  const relPath = record.relPath?.trim() ?? "";
+  if (!relPath) {
+    return { action: "clean", dirtyReason: null, funnelCounter: null, notice: null };
+  }
+  const wsPath = resolveRecordWorkspacePathInTx(store, record, options?.overrideWorkspacePath);
+  const fileState = inspectWorkspaceMemoryFileState(wsPath, relPath);
+  const decision = MemoryPolicy.evaluateFileLiveness({
+    relPath,
+    recordedSha256: record.fileSha256,
+    fileState,
+  });
+
+  if (options?.mutateDb !== false) {
+    if (record.dirtyReason !== decision.dirtyReason) {
+      store.memory.setDirtyReason(record.item.id, decision.dirtyReason);
+    }
+    if (decision.funnelCounter === "file_hard_skips") {
+      store.memory.incrementFunnel({
+        scope: record.item.scope,
+        topicId: record.item.topicId,
+        fileHardSkips: 1,
+      });
+    } else if (decision.funnelCounter === "file_soft_marks") {
+      store.memory.incrementFunnel({
+        scope: record.item.scope,
+        topicId: record.item.topicId,
+        fileSoftMarks: 1,
+      });
+    }
+  }
+  return decision;
+}
+
+function loadRankedSearchRecordsInTx(
+  store: DeskStore,
+  params: {
+    readonly scope: "all" | "global" | "topic";
+    readonly effectiveTopicId: string | undefined;
+    readonly includeSuperseded: boolean;
+    readonly query: string;
+    readonly limit: number;
+  },
+): StoredMemoryRecord[] {
+  const topicFilter =
+    params.effectiveTopicId && params.scope !== "global"
+      ? { topicId: params.effectiveTopicId }
+      : {};
+  const status = params.includeSuperseded ? ("all" as const) : ("active" as const);
+  if (!params.query) {
+    return store.memory
+      .list({ scope: params.scope, ...topicFilter, status, limit: params.limit * 2 })
+      .map((it) => store.memory.getRecordById(it.id))
+      .filter((r): r is StoredMemoryRecord => r !== null);
+  }
+  const { candidates, corpusSize } = store.memory.queryFtsCandidates({
+    scope: params.scope,
+    ...topicFilter,
+    status,
+    q: params.query,
+    limit: params.limit * 3,
+  });
+  return MemoryPolicy.filterAndRankSearchHits({
+    query: params.query,
+    candidates,
+    corpusSize,
+    includeSuperseded: params.includeSuperseded,
+    limit: params.limit * 2,
+  });
+}
+
+function collectLiveVisibleSearchItemsInTx(
+  store: DeskStore,
+  rankedRecords: readonly StoredMemoryRecord[],
+  params: {
+    readonly actorRole: SessionKind;
+    readonly actorTopicId?: string;
+    readonly executionRootDir?: string | null;
+    readonly limit: number;
+  },
+): MemorySummaryItem[] {
+  const visible: MemorySummaryItem[] = [];
+  for (const rec of rankedRecords) {
+    const allowedForActor =
+      params.actorRole === "secretary" ||
+      rec.item.scope === "global" ||
+      rec.item.topicId === params.actorTopicId;
+    if (!allowedForActor) continue;
+    const useOverride =
+      params.executionRootDir !== undefined && rec.item.topicId === params.actorTopicId;
+    const decision = evaluateRecordLivenessInTx(store, rec, {
+      ...(useOverride ? { overrideWorkspacePath: params.executionRootDir } : {}),
+      mutateDb: true,
+    });
+    if (decision.action === "hard_skip") continue;
+    visible.push(toMemorySummaryItem(rec, decision.notice));
+    if (visible.length >= params.limit) break;
+  }
+  return visible;
+}
+
 export function searchAgentMemoryOp(
   ctx: DeskRuntimeContext,
   input: {
@@ -60,45 +187,101 @@ export function searchAgentMemoryOp(
     topicId?: string;
     actorRole: SessionKind;
     actorTopicId?: string;
+    executionRootDir?: string | null;
     includeSuperseded?: boolean;
     limit?: number;
-    snapshotId?: string | null;
   },
-) {
-  const { snapshotId, ...rest } = input;
-  if (snapshotId) {
-    return ctx.store.transaction(
-      () => ctx.store.memory.searchForSnapshot({ ...rest, snapshotId }),
-      "BEGIN",
-    );
+):
+  | { ok: true; items: MemorySummaryItem[] }
+  | { ok: false; code: "cross_topic_denied" | "invalid_request" } {
+  const scope = input.scope ?? "all";
+  let effectiveTopicId = input.topicId;
+  if (input.actorRole !== "secretary") {
+    if (!input.actorTopicId) return { ok: false, code: "cross_topic_denied" };
+    if (input.topicId && input.topicId !== input.actorTopicId) {
+      return { ok: false, code: "cross_topic_denied" };
+    }
+    if (scope !== "global") effectiveTopicId = input.actorTopicId;
+  } else if (scope === "topic" && input.topicId) {
+    effectiveTopicId = input.topicId;
   }
-  return ctx.store.transaction(() => ctx.store.memory.search(rest), "BEGIN");
+
+  const limit = Math.min(20, Math.max(1, input.limit ?? 10));
+  const query = input.query.trim();
+
+  return ctx.store.transaction(() => {
+    const rankedRecords = loadRankedSearchRecordsInTx(ctx.store, {
+      scope,
+      effectiveTopicId,
+      includeSuperseded: Boolean(input.includeSuperseded),
+      query,
+      limit,
+    });
+    const visible = collectLiveVisibleSearchItemsInTx(ctx.store, rankedRecords, {
+      actorRole: input.actorRole,
+      ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
+      ...(input.executionRootDir !== undefined ? { executionRootDir: input.executionRootDir } : {}),
+      limit,
+    });
+    if (visible.length > 0) {
+      ctx.store.memory.incrementAppearances(visible.map((v) => v.id));
+      const funnelScope: MemoryScope = effectiveTopicId && scope !== "global" ? "topic" : "global";
+      ctx.store.memory.incrementFunnel({
+        scope: funnelScope,
+        topicId: funnelScope === "topic" ? (effectiveTopicId ?? null) : null,
+        searchExposures: visible.length,
+      });
+    }
+    return { ok: true as const, items: visible };
+  });
 }
 
 export function readAgentMemoryOp(
   ctx: DeskRuntimeContext,
-  input: { id: string; actorTopicId?: string; snapshotId?: string | null },
+  input: { id: string; actorTopicId?: string; executionRootDir?: string | null },
 ) {
-  if (input.snapshotId) {
-    const snapshotId = input.snapshotId;
-    return ctx.store.transaction(
-      () =>
-        ctx.store.memory.readForSnapshot({
-          snapshotId,
-          id: input.id,
-          ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
-        }),
-      "BEGIN",
-    );
-  }
-  return ctx.store.transaction(
-    () =>
-      ctx.store.memory.readForActor({
-        id: input.id,
-        ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
-      }),
-    "BEGIN",
-  );
+  return ctx.store.transaction(() => {
+    const res = ctx.store.memory.readForActor({
+      id: input.id,
+      ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
+    });
+    if (!res.ok) return res;
+
+    const overrideWs =
+      input.executionRootDir !== undefined && res.record.item.topicId === input.actorTopicId
+        ? input.executionRootDir
+        : undefined;
+    const decision = evaluateRecordLivenessInTx(ctx.store, res.record, {
+      ...(overrideWs !== undefined ? { overrideWorkspacePath: overrideWs } : {}),
+      mutateDb: true,
+    });
+    if (decision.action === "hard_skip") {
+      return {
+        ok: false as const,
+        code: "memory_not_found" as const,
+        reason: "bound_file_missing" as const,
+      };
+    }
+
+    ctx.store.memory.incrementHitCount(res.record.item.id);
+    ctx.store.memory.incrementFunnel({
+      scope: res.record.item.scope,
+      topicId: res.record.item.topicId,
+      readHits: 1,
+    });
+
+    if (decision.action === "soft_dirty") {
+      return {
+        ok: true as const,
+        item: {
+          ...res.item,
+          detail: `${decision.notice}\n${res.item.detail}`,
+        },
+        livenessNotice: decision.notice,
+      };
+    }
+    return { ok: true as const, item: res.item };
+  });
 }
 
 export function resolveMemoryTargetTopicId(
@@ -108,45 +291,6 @@ export function resolveMemoryTargetTopicId(
   const item = ctx.store.transaction(() => ctx.store.memory.getById(memoryId), "BEGIN");
   if (item?.scope !== "topic") return undefined;
   return item.topicId ?? undefined;
-}
-
-export function upsertAgentMemoryOp(
-  ctx: DeskRuntimeContext,
-  input: {
-    summary: string;
-    detail: string;
-    scope?: MemoryScope;
-    topicId?: string;
-    actorRole: SessionKind;
-    actorTopicId?: string;
-    originMessageId?: string | null;
-    supersedesId?: string;
-    snapshotId?: string | null;
-    fence?: EpochFenceToken | { readonly threadId: string; readonly expectedEpoch: number };
-  },
-) {
-  const { fence, ...writeInput } = input;
-  let res:
-    | ReturnType<DeskRuntimeContext["store"]["memory"]["upsertAgent"]>
-    | { readonly ok: false; readonly code: "stale_epoch" };
-  if (fence) {
-    const token =
-      "threadId" in fence ? mintEpochFenceToken(fence.threadId, fence.expectedEpoch) : fence;
-    const fenced = ctx.store.fencedTransaction(token, () =>
-      ctx.store.memory.upsertAgent(writeInput),
-    );
-    res = fenced.committed ? fenced.value : { ok: false, code: "stale_epoch" };
-  } else {
-    res = ctx.store.transaction(() => ctx.store.memory.upsertAgent(writeInput));
-  }
-  if (!res.ok) return res;
-  if (res.item.status !== "staged") {
-    syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
-    ctx.emitUpdate("memory_updated", {
-      topicId: res.item.topicId,
-    });
-  }
-  return res;
 }
 
 export function listMemoryOp(
@@ -160,7 +304,28 @@ export function listMemoryOp(
     limit?: number;
   },
 ): DeskListMemoryResponse {
-  const items = ctx.store.transaction(() => ctx.store.memory.list(filter), "BEGIN");
+  const query = filter?.q?.trim() ?? "";
+  if (!query) {
+    const items = ctx.store.transaction(() => ctx.store.memory.list(filter), "BEGIN");
+    return { items };
+  }
+  const limit = Math.min(200, Math.max(1, filter?.limit ?? 100));
+  const items = ctx.store.transaction(() => {
+    const { candidates, corpusSize } = ctx.store.memory.queryFtsCandidates({
+      ...filter,
+      q: query,
+      limit,
+    });
+    const includeSuperseded = filter?.status !== "active";
+    const ranked = MemoryPolicy.filterAndRankSearchHits({
+      query,
+      candidates,
+      corpusSize,
+      includeSuperseded,
+      limit,
+    });
+    return ranked.map((r) => r.item);
+  }, "BEGIN");
   return { items };
 }
 
@@ -175,7 +340,6 @@ export function createMemoryOp(
       kind: body.kind,
       summary: body.summary,
       detail: body.detail,
-      checkpointId: body.checkpointId ?? null,
       originMessageId: body.originMessageId ?? null,
     }),
   );
@@ -250,38 +414,97 @@ export function openMemoryMirrorOp(
   return { status: 200, absPath: resolved.absPath };
 }
 
-export function recallMemoryForPrompt(
-  ctx: Pick<DeskRuntimeContext, "store">,
-  topicId?: string | null,
-  snapshotId?: string | null,
-) {
-  const scopedTopicId = topicId ?? null;
-  const rules = ctx.store.memory.listActiveRulesForPrompt(scopedTopicId);
-  if (scopedTopicId) {
-    const memoryIndex = snapshotId
-      ? ctx.store.memory.listVisibleExperienceIndexForSnapshot(scopedTopicId, snapshotId, 12)
-      : ctx.store.memory.listActiveExperienceIndexForPrompt(scopedTopicId, 12);
+export function resolveWorkerL1MemoryInTx(
+  store: DeskStore,
+  input: {
+    readonly threadId: string;
+    readonly topicId: string;
+    readonly workspacePath: string | null;
+    readonly taskText?: string;
+    readonly freeze: boolean;
+  },
+): {
+  readonly hardRules: { global: MemoryItem[]; topic: MemoryItem[] };
+  readonly memoryIndex: readonly MemorySummaryItem[];
+  readonly l2RemainingCount: number;
+} {
+  const rules = store.memory.listActiveRulesForPrompt(input.topicId);
+  const existingFrozen = store.sessions.getFrozenL1Memory(input.threadId);
+  if (existingFrozen) {
     return {
       hardRules: { global: rules.globalRules, topic: rules.topicRules },
-      memoryIndex,
+      memoryIndex: existingFrozen.items.map((it) => memorySummaryItemSchema.parse(it)),
+      l2RemainingCount: existingFrozen.l2RemainingCount,
     };
   }
+
+  const records = store.memory.listActiveTopicExperiences(input.topicId, 120);
+  const l1Candidates: MemoryL1Candidate[] = [];
+  for (const rec of records) {
+    const decision = evaluateRecordLivenessInTx(store, rec, {
+      overrideWorkspacePath: input.workspacePath,
+      mutateDb: input.freeze,
+    });
+    if (decision.action === "hard_skip") continue;
+    l1Candidates.push({
+      summaryItem: toMemorySummaryItem(rec, decision.notice),
+      keywordsText: rec.keywords,
+      detailText: rec.item.detail,
+      hitCount: rec.hitCount,
+    });
+  }
+
+  const packed = MemoryPolicy.packL1Directory({
+    candidates: l1Candidates,
+    ...(input.taskText ? { taskText: input.taskText } : {}),
+  });
+
+  if (input.freeze) {
+    store.sessions.setFrozenL1Memory(input.threadId, {
+      items: packed.items,
+      l2RemainingCount: packed.l2RemainingCount,
+      byteLength: packed.byteLength,
+      frozenAt: new Date().toISOString(),
+    });
+    if (packed.items.length > 0) {
+      store.memory.incrementAppearances(packed.items.map((it) => it.id));
+      store.memory.incrementFunnel({
+        scope: "topic",
+        topicId: input.topicId,
+        l1Exposures: packed.items.length,
+      });
+    }
+  }
+
+  return {
+    hardRules: { global: rules.globalRules, topic: rules.topicRules },
+    memoryIndex: packed.items,
+    l2RemainingCount: packed.l2RemainingCount,
+  };
+}
+
+export function recallControlRulesForPromptInTx(
+  store: DeskStore,
+  topicId?: string | null,
+): { hardRules: { global: MemoryItem[]; topic: MemoryItem[] } } {
+  const scopedTopicId = topicId ?? null;
+  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
+  if (scopedTopicId) {
+    return { hardRules: { global: rules.globalRules, topic: rules.topicRules } };
+  }
   const activeTopicIds = new Set(
-    ctx.store
+    store
       .listTopics()
       .filter((topic) => !topic.archivedAt)
       .map((topic) => topic.id),
   );
-  const topicRules = ctx.store.memory
+  const topicRules = store.memory
     .list({
       scope: "topic",
       kind: "rule",
       status: "active",
-      limit: 20,
+      limit: 30,
     })
     .filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
-  return {
-    hardRules: { global: rules.globalRules, topic: topicRules },
-    memoryIndex: [],
-  };
+  return { hardRules: { global: rules.globalRules, topic: topicRules } };
 }

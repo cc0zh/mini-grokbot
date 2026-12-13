@@ -9,6 +9,7 @@ import type {
 } from "../contracts/index.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
+import { resolveWorkerL1MemoryInTx } from "./memory-operations.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
 
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
@@ -77,8 +78,12 @@ function buildWorkerData(
   const history = store.sessions
     .listMessagesSinceHandoffBoundary(worker.id)
     .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
-  const rules = store.memory.listActiveRulesForPrompt(topic.id);
-  const memoryIndex = store.memory.listActiveExperienceIndexForPrompt(topic.id, 12);
+  const l1 = resolveWorkerL1MemoryInTx(store, {
+    threadId: worker.id,
+    topicId: topic.id,
+    workspacePath: topic.workspacePath,
+    freeze: false,
+  });
   const recentCheckpoints = store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
   return {
     kind: "worker",
@@ -89,11 +94,9 @@ function buildWorkerData(
     topic,
     worker,
     history,
-    hardRules: {
-      global: rules.globalRules,
-      topic: rules.topicRules,
-    },
-    memoryIndex,
+    hardRules: l1.hardRules,
+    memoryIndex: l1.memoryIndex,
+    l2RemainingCount: l1.l2RemainingCount,
     recentCheckpoints,
     hasActiveRun: Boolean(store.getActiveRunId(worker.id)),
     isHumanTurn: store.isHumanRunning(worker.id),

@@ -396,7 +396,7 @@ export function createWebCapabilityProvider(
         ok: false,
         code: "web_search_failed",
         fallbackHint:
-          "联网搜索暂时不可用（Exa MCP 重试及直连抓取均失败）。请立即基于 <hard-rules>、<memory-index> 与已有知识直接整理结论（必要时调用 memory_upsert 沉淀经验），并在文末简注“待联网复核”，切勿空手退出。",
+          "联网搜索暂时不可用（Exa MCP 重试及直连抓取均失败）。请立即基于 <hard-rules>、<memory-index> 与已有知识直接整理结论（必要时调用 memory_search / memory_read 查阅既有经验），并在文末简注“待联网复核”，切勿空手退出。",
       };
     },
 
@@ -429,14 +429,14 @@ export function createWebCapabilityProvider(
           ok: false,
           code: retryAttempt.code,
           fallbackHint:
-            "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_upsert 沉淀经验），切勿空手退出。",
+            "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_search / memory_read 查阅既有经验），切勿空手退出。",
         };
       }
       return {
         ok: false,
         code: firstAttempt.code,
         fallbackHint:
-          "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_upsert 沉淀经验），切勿空手退出。",
+          "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_search / memory_read 查阅既有经验），切勿空手退出。",
       };
     },
   };

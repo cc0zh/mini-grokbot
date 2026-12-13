@@ -135,13 +135,6 @@ const fixture = await startOpenAiFixture(async ({ req, res, body, model }) => {
               name: "write_project_file",
               arguments: { path: "src/app.mjs", content: BRANCH_A_APP },
             },
-            {
-              name: "memory_upsert",
-              arguments: {
-                summary: "双队列 LRU 在突发扫描流量下扫描污染低",
-                detail: "冷热队列分离避免单次全表扫描冲刷核心热点键。",
-              },
-            },
           ],
           { model },
         );
@@ -187,13 +180,6 @@ const fixture = await startOpenAiFixture(async ({ req, res, body, model }) => {
               path: "src/router.mjs",
               content:
                 'export function routeRequest(path) {\n  const cacheable = path.startsWith("/api/v1/desk");\n  return { path, cache: cacheable, ttlMs: cacheable ? 1500 : 0 };\n}\n',
-            },
-          },
-          {
-            name: "memory_upsert",
-            arguments: {
-              summary: "只读快照查询路由开启 1.5s 短窗口幂等缓存",
-              detail: "写操作到达时通过事件游标递增立即失效。",
             },
           },
         ],

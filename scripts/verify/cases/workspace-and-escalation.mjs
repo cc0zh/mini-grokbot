@@ -240,9 +240,9 @@ export default async function verifyWorkspaceAndEscalation() {
         "manage_schedule",
         "list_topics",
         "memory_search",
-        "memory_upsert",
       ],
     );
+    assert.equal(SECRETARY_TOOL_IDS.includes("memory_upsert"), false);
     assert.throws(
       () =>
         workerReceiptSchema.parse({

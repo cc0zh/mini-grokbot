@@ -92,12 +92,12 @@ export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): 
     const topic = store.getTopic(schedule.topicId);
     const workers = store.listWorkerSessions(schedule.topicId);
     const rules = store.memory.listActiveRulesForPrompt(schedule.topicId);
-    const experiences = store.memory.listActiveExperienceIndexForPrompt(schedule.topicId, 8);
+    const experiences = store.memory.listActiveTopicExperiences(schedule.topicId, 8);
     return JSON.stringify({
       topicId: schedule.topicId,
       topicTitle: topic?.title ?? "",
       memoryRuleSummaries: [...rules.globalRules, ...rules.topicRules].map((r) => r.summary),
-      memoryExperienceSummaries: experiences.map((item) => item.summary),
+      memoryExperienceSummaries: experiences.map((rec) => rec.item.summary),
       taskPrompt: schedule.taskPrompt,
       ...(schedule.workflowPresetId
         ? {

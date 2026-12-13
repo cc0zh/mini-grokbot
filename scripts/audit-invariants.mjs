@@ -17,7 +17,8 @@ const ENCODED_COLUMNS = new Map([
   ["session_mailbox", new Set(["text"])],
   ["schedules", new Set(["task_prompt"])],
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
-  ["memory_items", new Set(["summary", "detail"])],
+  ["memory_items", new Set(["summary", "detail", "keywords"])],
+  ["memory_tombstones", new Set(["summary_excerpt"])],
   ["tool_receipts", new Set(["args_summary", "replay_text"])],
   ["worker_ask_relays", new Set(["question", "answer"])],
   ["snapshots", new Set(["verify_summary"])],
@@ -162,6 +163,9 @@ const RAW_TEXT_COLUMNS = new Map([
       "scope",
       "topic_id",
       "kind",
+      "rel_path",
+      "file_sha256",
+      "dirty_reason",
       "source",
       "checkpoint_id",
       "origin_message_id",
@@ -173,6 +177,8 @@ const RAW_TEXT_COLUMNS = new Map([
       "updated_at",
     ]),
   ],
+  ["memory_tombstones", new Set(["fingerprint", "scope", "topic_id", "created_at"])],
+  ["memory_funnel_stats", new Set(["scope_key", "topic_id", "updated_at"])],
   [
     "snapshots",
     new Set([

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Message } from "../contracts/index.js";
+import type { FrozenSessionL1Memory, Message } from "../contracts/index.js";
 import {
   messageFromRow,
   parseRawThreadMeta,
@@ -136,4 +136,31 @@ export function listMessagesSinceHandoffBoundary(db: DatabaseSync, threadId: str
   )
     .all(threadId, minPos)
     .map(messageFromRow);
+}
+
+export function getThreadFrozenL1Memory(
+  db: DatabaseSync,
+  threadId: string,
+): FrozenSessionL1Memory | null {
+  const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
+    | Row
+    | undefined;
+  if (!row) return null;
+  const parsed = parseRawThreadMeta(row);
+  if (!parsed.frozenL1Memory || !Array.isArray(parsed.frozenL1Memory.items)) return null;
+  return parsed.frozenL1Memory;
+}
+
+export function setThreadFrozenL1Memory(
+  db: DatabaseSync,
+  threadId: string,
+  frozen: FrozenSessionL1Memory | null,
+): void {
+  const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
+    | Row
+    | undefined;
+  if (!row) return;
+  const { frozenL1Memory: _prev, ...rest } = parseRawThreadMeta(row);
+  const next: StoredThreadMetaJson = frozen ? { ...rest, frozenL1Memory: frozen } : rest;
+  threadMutations.updateMetaJsonOnly(db, threadId, JSON.stringify(next), nowIso());
 }

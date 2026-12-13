@@ -18,19 +18,14 @@ import { collectCascadingRewindSubtreeInTx } from "../../../dist/orchestration/s
 import { bindWorkerToolsForTopic, toolRisk } from "../../../dist/runtime/tools.js";
 import { openDatabase } from "../../../dist/state/db.js";
 import { DeskStore } from "../../../dist/state/desk-store.js";
-import { getMemoryItemById, upsertAgentMemoryItem } from "../../../dist/state/memory.js";
+import { getMemoryItemById, recordCommittedExperienceItem } from "../../../dist/state/memory.js";
 import { SnapshotStore } from "../../../dist/state/snapshot-store.js";
 import { scanWorkspaceManifest } from "../../../dist/state/workspace-fs.js";
 import { materializeCowSandbox, teardownSandboxDir } from "../../../dist/state/workspace-stage.js";
 import { runProperty } from "../pbt-harness.mjs";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
-const WRITE_TOOL_IDS = [
-  "write_project_file",
-  "edit_project_file",
-  "run_project_script",
-  "memory_upsert",
-];
+const WRITE_TOOL_IDS = ["write_project_file", "edit_project_file", "run_project_script"];
 const DEPTH_LIMITED_TOOL_IDS = ["spawn_subagent", "ask"];
 
 function pickSubset(rng, items) {
@@ -541,22 +536,20 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
           baseManifest,
         });
 
-        // Mainline active memory must survive cascading snapshot rewind
-        const mainlineMem = upsertAgentMemoryItem(db, {
-          summary: `Mainline active memory ${s.idx}`,
-          detail: "Belongs to mainline, not staged in a branch snapshot.",
-          scope: "topic",
+        // Mainline V0 active memories are physically decoupled from branch snapshots
+        const mainlineMem = recordCommittedExperienceItem(db, {
           topicId: topic.id,
-          actorRole: "coworker",
-          actorTopicId: topic.id,
+          summary: `Mainline active memory ${s.idx}`,
+          detail: "Belongs to mainline V0 LSM store, decoupled from branch snapshots.",
         });
         assert.equal(mainlineMem.ok, true);
+        assert.equal(WORKER_TOOL_IDS.includes("memory_upsert"), false);
 
         const checkpointCreatedAt = new Date(Date.now() - 60_000).toISOString();
         const parentWorkers = [];
         const allSubagentIds = [];
         const allBranchSnapIds = [];
-        const allStagedMemIds = [];
+        const allCommittedMemIds = [];
 
         for (let p = 0; p < s.parentCount; p += 1) {
           const parentSnapId = randomUUID();
@@ -589,17 +582,13 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
           allBranchSnapIds.push(parentSnap.id);
 
           for (let m = 0; m < s.memsPerSnap; m += 1) {
-            const mem = upsertAgentMemoryItem(db, {
-              summary: `Parent ${p} staged ${m}`,
-              detail: `staged-parent-${s.idx}-${p}-${m}`,
-              scope: "topic",
+            const mem = recordCommittedExperienceItem(db, {
               topicId: topic.id,
-              actorRole: "coworker",
-              actorTopicId: topic.id,
-              snapshotId: parentSnap.id,
+              summary: `Parent ${p} committed ${m}`,
+              detail: `committed-parent-${s.idx}-${p}-${m}`,
             });
             assert.equal(mem.ok, true);
-            allStagedMemIds.push(mem.item.id);
+            allCommittedMemIds.push(mem.item.id);
           }
 
           const childCount = s.childrenPerParent[p] ?? 1;
@@ -639,17 +628,13 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
             allBranchSnapIds.push(childSnap.id);
 
             for (let m = 0; m < s.memsPerSnap; m += 1) {
-              const mem = upsertAgentMemoryItem(db, {
-                summary: `Sub ${p}-${c} staged ${m}`,
-                detail: `staged-sub-${s.idx}-${p}-${c}-${m}`,
-                scope: "topic",
+              const mem = recordCommittedExperienceItem(db, {
                 topicId: topic.id,
-                actorRole: "coworker",
-                actorTopicId: topic.id,
-                snapshotId: childSnap.id,
+                summary: `Sub ${p}-${c} committed ${m}`,
+                detail: `committed-sub-${s.idx}-${p}-${c}-${m}`,
               });
               assert.equal(mem.ok, true);
-              allStagedMemIds.push(mem.item.id);
+              allCommittedMemIds.push(mem.item.id);
             }
           }
         }
@@ -687,12 +672,13 @@ function verifyCascadingRewindSubtreeAndZeroLeakedSandboxes() {
           assert.equal(snap?.status, "dropped", `snapshot ${snapId} must be dropped`);
           assert.equal(snap?.sandboxRelDir, null, `snapshot ${snapId} sandboxRelDir must be null`);
         }
-        // Assert every staged memory is dropped while mainline memory stays active
-        assert.equal(result.droppedMemories, allStagedMemIds.length);
-        for (const memId of allStagedMemIds) {
+        // Assert cascading snapshot rewind drops 0 V0 memories and leaves all committed memories active
+        assert.equal(result.droppedMemories, 0);
+        for (const memId of allCommittedMemIds) {
           const mem = getMemoryItemById(db, memId);
-          assert.equal(mem?.status, "dropped", `staged memory ${memId} must be dropped`);
-          assert.equal(mem?.snapshotId, null, `staged memory ${memId} snapshotId must be null`);
+          assert.equal(mem?.status, "active", `V0 memory ${memId} must stay active`);
+          assert.equal(mem?.snapshotId, null, `V0 memory ${memId} snapshotId must be null`);
+          assert.equal(mem?.checkpointId, null, `V0 memory ${memId} checkpointId must be null`);
         }
         const mainNow = getMemoryItemById(db, mainlineMem.item.id);
         assert.equal(mainNow?.status, "active", "mainline active memory must survive rewind");

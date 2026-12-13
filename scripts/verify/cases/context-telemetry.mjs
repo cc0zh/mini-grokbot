@@ -116,10 +116,14 @@ export default async function verifyContextTelemetry() {
     const sysTools0 = tel0.segments.find((s) => s.id === "system_tools");
     const capTools0 = tel0.segments.find((s) => s.id === "capability_tools");
     assert.equal(sysTools0?.details.length, 15, "Secretary has 15 control tools");
-    assert.equal(capTools0?.details.length, 3, "Secretary has 3 memory/receipt tools");
+    assert.equal(capTools0?.details.length, 2, "Secretary has 2 memory/receipt tools");
     assert(
       !capTools0?.details.some((d) => d.label.includes("memory_read")),
       "Secretary shared capability tools must not include memory_read",
+    );
+    assert(
+      !capTools0?.details.some((d) => d.label.includes("memory_upsert")),
+      "Secretary shared capability tools must not include retired memory_upsert",
     );
 
     // 2. Topic + scoped rule populates rules segment when ?topicId= is passed

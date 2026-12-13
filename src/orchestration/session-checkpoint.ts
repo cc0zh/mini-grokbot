@@ -164,11 +164,7 @@ export function prepareTaskCompletionCheckpoint(
   );
   const markDone = input.markDone ?? input.receipt.status === "done";
 
-  if (
-    effectiveKind === "task_complete" &&
-    changedFiles.length === 0 &&
-    (input.memoryIds?.length ?? 0) === 0
-  ) {
+  if (effectiveKind === "task_complete" && changedFiles.length === 0) {
     return {
       guardedRunning: false,
       preparedCheckpoint: null,
@@ -223,7 +219,6 @@ export function commitPreparedTaskCompletionInTx(
     topic: Topic;
     prepared: PreparedTaskCompletion;
     memoryIds?: readonly string[];
-    expectedEpoch?: number;
   },
 ): { checkpoint: Checkpoint | null; needsMirrorSync: boolean } {
   const { prepared } = input;
@@ -242,22 +237,12 @@ export function commitPreparedTaskCompletionInTx(
   }
 
   const cp = ctx.store.checkpoints.commitPrepared(prepared.preparedCheckpoint);
-  let needsMirrorSync = false;
-  if (input.memoryIds && input.memoryIds.length > 0) {
-    if (
-      input.expectedEpoch === undefined ||
-      ctx.store.mailbox.isThreadEpochCurrent(input.workerId, input.expectedEpoch)
-    ) {
-      ctx.store.memory.bindToCheckpoint(input.memoryIds, cp.id);
-      needsMirrorSync = true;
-    }
-  }
   ctx.store.tasks.update([], input.workerId, {
     checkpointId: cp.id,
     ...(prepared.markDone ? { markDone: true } : {}),
     note: prepared.enrichedReceipt.summary,
   });
-  return { checkpoint: cp, needsMirrorSync };
+  return { checkpoint: cp, needsMirrorSync: false };
 }
 
 export function formatLivenessAbortSummary(reason: string): string {

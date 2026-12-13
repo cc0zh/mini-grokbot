@@ -1224,7 +1224,6 @@ function verifyYamlPresetsAndAgentTypeToolGateInvariants() {
       "write_project_file",
       "edit_project_file",
       "run_project_script",
-      "memory_upsert",
       "spawn_subagent",
     ]) {
       const dec = RoleToolPolicy.evaluate({
@@ -1238,6 +1237,16 @@ function verifyYamlPresetsAndAgentTypeToolGateInvariants() {
       });
       assert.equal(dec.allowed, false, `${roAgent} must hard-deny ${deniedTool}`);
     }
+    const roReadMem = RoleToolPolicy.evaluate({
+      sessionKind: "subagent",
+      agentType: roAgent,
+      trustLevel: "delegated",
+      toolName: "memory_search",
+      args: { query: "baseline" },
+      actorTopicId: "t1",
+      capabilityRegistry: registry,
+    });
+    assert.equal(roReadMem.allowed, true, `${roAgent} retains read-only memory_search`);
   }
 
   const testerAllow = RoleToolPolicy.evaluate({

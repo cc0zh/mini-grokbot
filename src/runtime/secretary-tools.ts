@@ -18,7 +18,7 @@ import type { MemoryToolRuntimeContext } from "./memory-tools.js";
 import type { ReceiptToolRuntimeContext } from "./receipt-tools.js";
 
 export interface SecretaryToolContext
-  extends Pick<MemoryToolRuntimeContext, "memorySearch" | "memoryUpsert">,
+  extends Pick<MemoryToolRuntimeContext, "memorySearch">,
     Pick<
       ReceiptToolRuntimeContext,
       "inspectReceipt" | "sessionStats" | "sessionActivity" | "sessionRead" | "replyWorkerAsk"

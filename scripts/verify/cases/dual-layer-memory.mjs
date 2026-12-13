@@ -29,6 +29,7 @@ export default async function verifyDualLayerMemory() {
     const token = `mem-${randomUUID()}`;
     let fixtureError = null;
     let workerTurnCount = 0;
+    const capturedWorkerPosition2Blocks = [];
 
     const upstream = createServer(async (req, res) => {
       try {
@@ -77,22 +78,22 @@ export default async function verifyDualLayerMemory() {
         chunk({ role: "assistant" });
         if (toolNames.has("dispatch_worker") || toolNames.has("list_topics")) {
           assert(!toolNames.has("memory_read"), "secretary must never receive memory_read");
+          assert(!toolNames.has("memory_upsert"), "V0 removes online memory_upsert from secretary");
           assert(toolNames.has("memory_search"), "secretary must have memory_search");
-          assert(toolNames.has("memory_upsert"), "secretary must have memory_upsert");
           if (lastMsg?.role === "tool") {
             chunk({ content: "已派发面试总结任务，正在后台执行。" });
             chunk({}, "stop");
           } else if (lastUserText.includes("<desk-updates")) {
             chunk({
-              content: "面试复盘任务已完成，两条经验已绑定 Checkpoint。",
+              content: "面试复盘任务已完成，已按需调页核对结构化经验。",
             });
             chunk({}, "stop");
           } else if (lastUserText.includes("复盘今天一面")) {
             const topicMatch = /<topic id="([^"]+)"[^>]*title="面试准备"/.exec(lastUserText);
             sendToolCall("dispatch_worker", {
               topicId: topicMatch?.[1] ?? "topic-interview",
-              brief: "整理一面复盘并沉淀经验",
-              prompt: "分析用户的一面问题并沉淀最多两条结构化经验。",
+              brief: "整理一面复盘并核对历史经验",
+              prompt: "检索并精读历史压测经验后给出复盘结论。",
               requiresApproval: false,
             });
           } else {
@@ -100,49 +101,58 @@ export default async function verifyDualLayerMemory() {
             chunk({}, "stop");
           }
         } else {
+          assert(!toolNames.has("memory_upsert"), "V0 removes online memory_upsert from worker");
+          assert(toolNames.has("memory_search"), "worker must retain read-only memory_search");
+          assert(toolNames.has("memory_read"), "worker must retain read-only memory_read");
+
+          const userMsgs = msgs.filter((m) => m.role === "user").map((m) => readContent(m));
+          const leadingPos2 = userMsgs[0] ?? "";
+          assert(
+            leadingPos2.includes('<hard-rules priority="must-follow">'),
+            "worker Position 2 leading prefix must contain <hard-rules>",
+          );
+          assert(
+            leadingPos2.includes("<memory-index"),
+            "worker Position 2 leading prefix must mount session-frozen <memory-index>",
+          );
+          assert(
+            lastUserText.includes("<task>"),
+            "worker Position 4 final user message must contain current <task>",
+          );
+          assert(
+            userMsgs.length >= 2 &&
+              !lastUserText.includes("<hard-rules") &&
+              !lastUserText.includes("<memory-index"),
+            "Position 2 <hard-rules> and <memory-index> must stay separate from dynamic Position 4 turn",
+          );
+
           if (lastMsg?.role !== "tool") {
             workerTurnCount += 1;
-            const userMsgs = msgs.filter((m) => m.role === "user").map((m) => readContent(m));
-            const hardRulesIdx = userMsgs.findIndex((t) =>
-              t.includes('<hard-rules priority="must-follow">'),
-            );
-            assert.equal(
-              hardRulesIdx,
-              0,
-              "worker leading user message must contain high-priority hard rules in stable prefix",
-            );
-            assert(
-              lastUserText.includes("<task>"),
-              "worker final user message must contain current <task>",
-            );
-            assert(
-              userMsgs.length >= 2 && !lastUserText.includes("<hard-rules"),
-              "<hard-rules> must sit in stable leading prefix separate from final dynamic turn",
-            );
-            sendToolCall("memory_upsert", {
-              summary: "高并发题目需量化 QPS 与 P99",
-              detail: "回答 Kubernetes 与限流方案时必须附上压测 QPS 与 P99 延迟数据。",
-            });
-          } else {
-            const countTools = msgs.filter((m) => m.role === "tool").length;
-            const parsedTool = JSON.parse(readContent(lastMsg));
-            if (countTools === 1) {
-              assert.equal(parsedTool.ok, true);
-              sendToolCall("memory_upsert", {
-                summary: "简历描述禁用空洞形容词",
-                detail: "所有简历项目统一采用 STAR 结构，严禁出现“精通/熟练”等空话。",
-              });
-            } else if (countTools === 2) {
-              assert.equal(parsedTool.ok, true);
-              sendToolCall("memory_upsert", {
-                summary: "第三条超出配额经验",
-                detail: "验证每轮最多 2 条限制。",
-              });
+            capturedWorkerPosition2Blocks.push(leadingPos2);
+            if (lastUserText.includes("次轮追问前缀零漂移验证")) {
+              chunk({ content: "次轮复盘确认：Position 2 前缀字节零漂移。" });
+              chunk({}, "stop");
             } else {
-              assert.equal(parsedTool.ok, false);
-              assert.equal(parsedTool.code, "memory_upsert_limit_reached");
+              sendToolCall("memory_search", { query: "QPS P99" });
+            }
+          } else {
+            const lastUserIdx = msgs.findLastIndex((m) => m.role === "user");
+            const turnTools = (lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs).filter(
+              (m) => m.role === "tool",
+            );
+            const parsedTool = JSON.parse(readContent(lastMsg));
+            if (turnTools.length === 1) {
+              assert.equal(parsedTool.ok, true);
+              assert(parsedTool.items.length >= 1, "memory_search must hit seeded experience");
+              sendToolCall("memory_read", { id: parsedTool.items[0].id });
+            } else {
+              assert.equal(parsedTool.ok, true);
+              assert(
+                parsedTool.item?.detail?.includes("P99"),
+                "memory_read must return full L2 detail",
+              );
               chunk({
-                content: "已沉淀两条关键面试经验，第三条按每轮配额上限拦截。",
+                content: "已检索并精读两条关键面试经验，完成一面复盘。",
               });
               chunk({}, "stop");
             }
@@ -315,6 +325,10 @@ export default async function verifyDualLayerMemory() {
         },
       });
       assert.equal(expCreate.status, 201);
+      assert.equal(expCreate.body.snapshotId, null);
+      assert.equal(expCreate.body.checkpointId, null);
+      assert.equal(expCreate.body.supersedesTargetId, null);
+
       const patchedExp = await api("/api/v1/desk/memory", {
         method: "POST",
         body: {
@@ -341,11 +355,42 @@ export default async function verifyDualLayerMemory() {
       });
       assert.equal(ownerDeleted.status, 200);
       assert.equal(ownerDeleted.body.deleted, true);
+
+      // Tombstone blocks agent re-insertion until owner recreates (undo delete)
+      const blockedByTombstone = service.desk.store.transaction(() =>
+        service.desk.store.memory.recordExperience({
+          topicId: topicA.id,
+          summary: "算法按目标公司高频真题冲刺",
+          detail: "先刷滑动窗口与二叉树高频题目_TEMP_DEL。",
+        }),
+      );
+      assert.equal(blockedByTombstone.ok, false);
+      assert.equal(blockedByTombstone.code, "tombstone_blocked");
+
       const ownerDeleteAgain = await api("/api/v1/desk/memory", {
         method: "POST",
         body: { action: "delete", memoryId: expCreate.body.id },
       });
       assert.equal(ownerDeleteAgain.status, 404);
+
+      // Seed V0 LSM committed experiences prior to Worker session start so Position 2 freezes them on Turn 1
+      service.desk.store.transaction(() => {
+        const r1 = service.desk.store.memory.recordExperience({
+          topicId: topicA.id,
+          summary: "高并发题目需量化 QPS 与 P99",
+          detail: "回答 Kubernetes 与限流方案时必须附上压测 QPS 与 P99 延迟数据。",
+          keywords: "高并发 QPS P99 限流",
+        });
+        const r2 = service.desk.store.memory.recordExperience({
+          topicId: topicA.id,
+          summary: "简历描述禁用空洞形容词",
+          detail: "所有简历项目统一采用 STAR 结构，严禁出现精通或熟练等空话。",
+          keywords: "简历 STAR",
+        });
+        assert.equal(r1.ok, true);
+        assert.equal(r2.ok, true);
+      });
+      service.desk.store.memory.syncTopicMirrors(topicA.id, topicA.title, workspaceDir);
 
       const secThreadMsg = await api("/api/v1/desk/sessions/secretary/messages", {
         method: "POST",
@@ -402,22 +447,65 @@ export default async function verifyDualLayerMemory() {
           (m) => m.text.includes("<desk-updates") && m.text.includes('kind="worker_done"'),
         );
         const last = sec.body.messages.at(-1);
-        if (updateMsg && last?.author === "assistant") {
+        if (updateMsg && last?.author === "assistant" && sec.body.latestRun?.status !== "running") {
           completedUpdateMsg = updateMsg;
           break;
         }
         await new Promise((r) => setTimeout(r, 120));
       }
       assert(completedUpdateMsg, "secretary must receive worker_done callback");
-      assert.match(completedUpdateMsg.text, /checkpointId="[^"]+"/);
       assert(workerTurnCount >= 1);
+
+      // Insert a new LSM experience mid-session and run Turn 2 on the same Worker -> verify Position 2 0-byte drift
+      const workerThread = service.desk.store.listWorkerSessions(topicA.id)[0];
+      assert(workerThread, "worker session must exist");
+      service.desk.store.transaction(() => {
+        const r3 = service.desk.store.memory.recordExperience({
+          topicId: topicA.id,
+          summary: "中途新增经验不应污染当前已冻结会话前缀",
+          detail: "仅新会话挂载更新后的 L1 目录。",
+        });
+        assert.equal(r3.ok, true);
+      });
+      const turn2Res = await api(
+        `/api/v1/desk/sessions/${encodeURIComponent(workerThread.id)}/messages`,
+        {
+          method: "POST",
+          body: { submissionId: randomUUID(), text: "次轮追问前缀零漂移验证" },
+        },
+      );
+      assert.equal(turn2Res.status, 200);
+      while (
+        (await api(`/api/v1/desk/sessions/${encodeURIComponent(workerThread.id)}`)).body.latestRun
+          ?.status === "running"
+      ) {
+        if (fixtureError) throw fixtureError;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert(capturedWorkerPosition2Blocks.length >= 2);
+      assert.equal(
+        capturedWorkerPosition2Blocks[1],
+        capturedWorkerPosition2Blocks[0],
+        "Position 2 leading prefix must remain byte-for-byte frozen across turns",
+      );
+
+      const funnelStats = service.desk.store.memory.getFunnelStats({
+        scope: "topic",
+        topicId: topicA.id,
+      });
+      assert.equal(
+        funnelStats.l1Exposures,
+        2,
+        "L1 exposures counted once at session Turn-1 freeze",
+      );
+      assert(funnelStats.searchExposures >= 1, "memory_search must increment searchExposures");
+      assert(funnelStats.readHits >= 1, "memory_read must increment readHits");
+      assert(funnelStats.tombstoneBlocks >= 1, "tombstone block must increment tombstoneBlocks");
 
       const memList = await api(`/api/v1/desk/memory?topicId=${encodeURIComponent(topicA.id)}`);
       const inferred = memList.body.items.filter((item) => item.source === "agent_inferred");
-      assert.equal(inferred.length, 2, "worker run caps memory_upsert at 2 and binds checkpointId");
-      assert(inferred.every((item) => Boolean(item.checkpointId)));
-      const boundMemoryId = inferred[0].id;
-      const boundCpId = inferred[0].checkpointId;
+      assert.equal(inferred.length, 3);
+      assert(inferred.every((item) => item.checkpointId === null && item.snapshotId === null));
 
       const topicMemoryMd = await readFile(
         join(workspaceDir, ".desk", "memory", "MEMORY.md"),
@@ -425,7 +513,6 @@ export default async function verifyDualLayerMemory() {
       );
       assert(topicMemoryMd.includes("自动生成的只读镜像"));
       assert(topicMemoryMd.includes("高并发题目需量化 QPS 与 P99"));
-      assert(topicMemoryMd.includes("CP:"));
 
       const delInferred = await api("/api/v1/desk/memory", {
         method: "POST",
@@ -437,21 +524,18 @@ export default async function verifyDualLayerMemory() {
       assert.equal(fixtureError, null);
       service.close();
 
-      const postDb = new DatabaseSync(dbPath);
+      const postDb = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        postDb.exec("PRAGMA foreign_keys = ON;");
-        postDb.prepare("DELETE FROM checkpoints WHERE id = ?").run(boundCpId);
-        const row = postDb
-          .prepare("SELECT checkpoint_id FROM memory_items WHERE id = ?")
-          .get(boundMemoryId);
-        assert(row, "memory row must survive checkpoint deletion");
-        assert.equal(row.checkpoint_id, null);
+        const tombstoneCnt = Number(
+          postDb.prepare("SELECT count(*) AS cnt FROM memory_tombstones").get()?.cnt ?? 0,
+        );
+        assert(tombstoneCnt >= 2, "human deletes must persist tombstone fingerprints");
       } finally {
         postDb.close();
       }
 
       console.log(
-        "dual-layer-memory: FTS5/2char + role/scope isolation + mirrors + prefix ordering + checkpoint bind verified",
+        "dual-layer-memory: V0 ROM/LSM Position-2 freeze + 4-stage funnel + tombstones + mirrors verified",
       );
     } finally {
       service.close();

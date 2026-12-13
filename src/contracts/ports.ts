@@ -206,13 +206,6 @@ export interface ControlPlaneToolHandlers {
     includeSuperseded?: boolean;
     limit?: number;
   }): unknown;
-  memoryUpsert?(input: {
-    summary: string;
-    detail: string;
-    scope?: "global" | "topic";
-    topicId?: string;
-    supersedesId?: string;
-  }): unknown;
   dispatchWorkflow?(input: {
     topicId: string;
     presetId?: WorkflowPresetId;
@@ -237,13 +230,6 @@ export interface DataPlaneToolHandlers {
     limit?: number;
   }): unknown;
   memoryRead(input: { id: string }): unknown;
-  memoryUpsert(input: {
-    summary: string;
-    detail: string;
-    scope?: "global" | "topic";
-    topicId?: string;
-    supersedesId?: string;
-  }): unknown;
   inspectReceipt?(input: InspectReceiptInput): unknown;
   ask?(input: WorkerAskInput): {
     accepted: boolean;
@@ -372,6 +358,7 @@ export type TurnPromptContextSpec =
       workerName: string;
       isHumanTurn: boolean;
       memoryIndex: readonly MemorySummaryItem[];
+      l2RemainingCount?: number;
       recentCheckpoints: readonly RawCheckpointRelay[];
       staleReads?: readonly StaleReadNotice[];
       inputText: string;
@@ -473,6 +460,7 @@ export interface RawWorkerContextData {
   history: readonly Message[];
   hardRules: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   memoryIndex: readonly MemorySummaryItem[];
+  l2RemainingCount?: number;
   recentCheckpoints: readonly RawCheckpointRelay[];
   hasActiveRun: boolean;
   isHumanTurn: boolean;

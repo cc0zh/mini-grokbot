@@ -17,7 +17,6 @@ import {
   readCheckpointTreeManifest,
   type TopicThreadConsistentCut,
 } from "./checkpoint-rewind-cut.js";
-import { listAgentMemoriesAfterCheckpoint } from "./memory.js";
 import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";
 import {
@@ -490,16 +489,7 @@ export function previewCheckpointRewind(
     if (excludedSnippets.length >= 6) break;
   }
 
-  const agentMemories = listAgentMemoriesAfterCheckpoint(
-    db,
-    target.topicId,
-    target.createdAt,
-    target.id,
-  ).map((m) => ({
-    id: m.id,
-    summary: m.summary,
-    createdAt: m.createdAt,
-  }));
+  const agentMemories: Array<{ id: string; summary: string; createdAt: string }> = [];
 
   return {
     ok: true,

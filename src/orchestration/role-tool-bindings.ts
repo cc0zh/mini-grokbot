@@ -27,7 +27,6 @@ import {
   readAgentMemoryOp,
   resolveMemoryTargetTopicId,
   searchAgentMemoryOp,
-  upsertAgentMemoryOp,
 } from "./memory-operations.js";
 import {
   handleReplyWorkerAskOp,
@@ -218,14 +217,6 @@ export function buildControlPlaneToolBindings(
         actorRole: sessionKind,
         ...(actorTopicId ? { actorTopicId } : {}),
       }),
-    memoryUpsert: (args) =>
-      upsertAgentMemoryOp(ctx, {
-        ...args,
-        actorRole: sessionKind,
-        ...(actorTopicId ? { actorTopicId } : {}),
-        originMessageId: turn.inputMessageId,
-        fence: turnFence,
-      }),
     dispatchWorkflow: (args) =>
       fence(
         () => {
@@ -361,10 +352,6 @@ export function buildControlPlaneToolBindings(
       handlers.memorySearch?.(
         raw as Parameters<NonNullable<ControlPlaneToolHandlers["memorySearch"]>>[0],
       ),
-    memory_upsert: (raw) =>
-      handlers.memoryUpsert?.(
-        raw as Parameters<NonNullable<ControlPlaneToolHandlers["memoryUpsert"]>>[0],
-      ),
     dispatch_workflow: (raw) => {
       if (!allowDispatch) {
         return { ok: false as const, accepted: false as const, code: "worker_running" as const };
@@ -401,12 +388,11 @@ export function buildDataPlaneToolBindings(
   worker: WorkerSession,
   topic: Topic,
   parentThreadId: string | null,
-  maxMemoryUpsertsPerTurn: number,
-  createdMemoryIds: string[],
+  executionRootDir: string | null,
   onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
 ): { handlers: DataPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
   const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
-  const snapshotId = worker.activeSnapshotId ?? null;
+  const effectiveRootDir = executionRootDir ?? topic.workspacePath;
   let activeFencedExecs = 0;
 
   const handlers: DataPlaneToolHandlers = {
@@ -428,29 +414,14 @@ export function buildDataPlaneToolBindings(
         ...args,
         actorRole: worker.sessionKind,
         actorTopicId: worker.topicId,
-        ...(snapshotId ? { snapshotId } : {}),
+        executionRootDir: effectiveRootDir,
       }),
     memoryRead: (args) =>
       readAgentMemoryOp(ctx, {
         id: args.id,
         actorTopicId: worker.topicId,
-        ...(snapshotId ? { snapshotId } : {}),
+        executionRootDir: effectiveRootDir,
       }),
-    memoryUpsert: (args) => {
-      if (createdMemoryIds.length >= maxMemoryUpsertsPerTurn) {
-        return { ok: false, code: "memory_upsert_limit_reached" };
-      }
-      const res = upsertAgentMemoryOp(ctx, {
-        ...args,
-        actorRole: worker.sessionKind,
-        actorTopicId: worker.topicId,
-        originMessageId: turn.inputMessageId,
-        ...(snapshotId ? { snapshotId } : {}),
-        fence: workerFence,
-      });
-      if (res.ok) createdMemoryIds.push(res.item.id);
-      return res;
-    },
     inspectReceipt: (args) =>
       inspectReceiptForActor(ctx, {
         actorRole: worker.sessionKind,
@@ -503,8 +474,6 @@ export function buildDataPlaneToolBindings(
       handlers.memorySearch(raw as Parameters<DataPlaneToolHandlers["memorySearch"]>[0]),
     memory_read: (raw) =>
       handlers.memoryRead(raw as Parameters<DataPlaneToolHandlers["memoryRead"]>[0]),
-    memory_upsert: (raw) =>
-      handlers.memoryUpsert(raw as Parameters<DataPlaneToolHandlers["memoryUpsert"]>[0]),
     inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
     ask: (raw) => handlers.ask?.(raw as WorkerAskInput),
     spawn_subagent: (raw) => handlers.spawnSubagent?.(raw as SpawnSubagentInput),
