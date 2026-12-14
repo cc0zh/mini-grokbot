@@ -21,6 +21,7 @@ const HEAVY_CASES_FIRST = [
   "workspace-and-escalation",
   "workspace-core-workflow",
   "snapshot-isolation-and-merge",
+  "skill-v0-benchmark",
   "live-openai-compat",
 ];
 

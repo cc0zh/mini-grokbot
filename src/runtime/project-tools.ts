@@ -87,6 +87,7 @@ export interface ProjectToolRuntimeContext {
     args?: string[];
     timeoutMs?: number;
     executionRootDir?: string | null;
+    activatedGlobalSkillDirs?: readonly string[];
   }): Promise<unknown> | unknown;
 
   onExecStart?(): void;

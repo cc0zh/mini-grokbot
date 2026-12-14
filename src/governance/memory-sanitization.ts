@@ -16,10 +16,14 @@ const ECHO_BLOCK_PATTERNS: readonly RegExp[] = [
   /<inherited-file-reads\b[^>]*>[\s\S]*?<\/inherited-file-reads>/gi,
   /<runtime-context\b[^>]*>[\s\S]*?<\/runtime-context>/gi,
   /<desk-updates\b[^>]*>[\s\S]*?<\/desk-updates>/gi,
+  /<available_skills\b[^>]*>[\s\S]*?<\/available_skills>/gi,
+  /<skill\b[^>]*>[\s\S]*?<\/skill>/gi,
   /<omitted\b[^>]*\/>/gi,
   /&lt;hard-rules\b[\s\S]*?&lt;\/hard-rules&gt;/gi,
   /&lt;memory-index\b[\s\S]*?&lt;\/memory-index&gt;/gi,
   /&lt;l2-stock\b[\s\S]*?(?:\/&gt;|&lt;\/l2-stock&gt;)/gi,
+  /&lt;available_skills\b[\s\S]*?&lt;\/available_skills&gt;/gi,
+  /&lt;skill\b[\s\S]*?&lt;\/skill&gt;/gi,
 ];
 
 const PEM_PRIVATE_KEY_RE =

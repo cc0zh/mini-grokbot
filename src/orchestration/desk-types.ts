@@ -6,12 +6,14 @@ import type {
   DeskTopicView,
   DeskUpdateReason,
   RunOwnerKind,
+  SkillRuntimePort,
   WorkspaceToolHooks,
 } from "../contracts/index.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { LiveHandleRegistry } from "./live-handles.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
+import type { SkillSessionManager } from "./skill-sessions.js";
 
 export const MAX_CALLBACK_AUTO_RETRIES = 1;
 
@@ -55,6 +57,8 @@ export interface DeskRuntimeContext {
   readonly defaultWorkspacesDir: string | null;
   readonly liveHandles: LiveHandleRegistry;
   readonly workspaceHooks?: WorkspaceToolHooks | undefined;
+  readonly skillRuntime?: SkillRuntimePort | undefined;
+  readonly skillSessions?: SkillSessionManager | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;

@@ -246,6 +246,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     if (/trace/.test(file)) {
       addSelections(caseMap, ["trace-replay"], `改动 ${file}`, allCaseSet);
     }
+    if (/skill/.test(file)) {
+      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
+    }
     if (/tool-catalog|domain|ports|http|index/.test(file)) {
       addSelections(
         caseMap,
@@ -255,6 +258,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "dual-layer-memory",
           "empirical-settlement-and-seeding",
           "receipt-and-ask-relay",
+          "skill-v0-benchmark",
           "snapshot-isolation-and-merge",
           "workflow-arena-and-tdd",
           "workflow-predecessor-seeding",
@@ -336,16 +340,24 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     } else if (/memory-policy|memory-compaction-policy|memory-sanitization/.test(file)) {
       addSelections(
         pbtMap,
-        ["isolation-and-memory-invariants", "fractal-snapshot-invariants"],
+        ["isolation-and-memory-invariants", "fractal-snapshot-invariants", "skill-v0-invariants"],
         `改动 ${file}`,
         allPbtSet,
       );
       addSelections(
         caseMap,
-        ["dual-layer-memory", "memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
+        [
+          "dual-layer-memory",
+          "memory-v0-read-benchmark",
+          "memory-v0-compaction-benchmark",
+          "skill-v0-benchmark",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/skill/.test(file)) {
+      addSelections(pbtMap, ["skill-v0-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
     } else if (/settlement-policy/.test(file)) {
       addSelections(
         pbtMap,
@@ -583,10 +595,14 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "receipt-and-ask-relay",
           "dual-layer-memory",
           "empirical-settlement-and-seeding",
+          "skill-v0-benchmark",
         ],
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/skill/.test(file)) {
+      addSelections(pbtMap, ["skill-v0-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
     } else if (/receipt-tools/.test(file)) {
       addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
       addSelections(pbtMap, ["subagent-attenuation-invariants"], `改动 ${file}`, allPbtSet);
@@ -636,6 +652,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "isolation-and-memory-invariants",
           "rewind-and-workspace-invariants",
           "fractal-snapshot-invariants",
+          "skill-v0-invariants",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -648,6 +665,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "snapshot-isolation-and-merge",
           "receipt-and-ask-relay",
           "budget-overflow-continuation",
+          "skill-v0-benchmark",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -670,6 +688,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "dual-layer-memory",
           "workspace-and-escalation",
           "empirical-settlement-and-seeding",
+          "skill-v0-benchmark",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -687,6 +706,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "settlement-lease-and-seeding-invariants",
           "sse-and-context-invariants",
           "subagent-attenuation-invariants",
+          "skill-v0-invariants",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -701,6 +721,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "live-openai-compat",
           "receipt-and-ask-relay",
           "coworker-subagent-and-rewind",
+          "skill-v0-benchmark",
           "trace-replay",
         ],
         `改动 ${file}`,
@@ -782,6 +803,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/skill/.test(file)) {
+      addSelections(pbtMap, ["skill-v0-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
     } else if (/workflow-runner|workflow-settlement/.test(file)) {
       addSelections(
         pbtMap,
@@ -800,6 +824,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "workflow-predecessor-seeding",
           "snapshot-isolation-and-merge",
           "empirical-settlement-and-seeding",
+          "skill-v0-benchmark",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -857,6 +882,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "isolation-and-memory-invariants",
           "kernel-lifecycle-invariants",
           "settlement-lease-and-seeding-invariants",
+          "skill-v0-invariants",
           "stateful-dst-simulation",
           "subagent-attenuation-invariants",
           "workflow-dag-invariants",
@@ -874,6 +900,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "secretary-coworker-empirical",
           "receipt-and-ask-relay",
           "coworker-subagent-and-rewind",
+          "skill-v0-benchmark",
           "workflow-arena-and-tdd",
           "workflow-predecessor-seeding",
           "workspace-and-escalation",
@@ -1076,6 +1103,22 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
   expectRoute("src/orchestration/memory-compaction-runner.ts", {
     pbt: ["isolation-and-memory-invariants"],
     cases: ["dual-layer-memory", "memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
+  });
+  expectRoute("src/governance/skill-policy.ts", {
+    pbt: ["skill-v0-invariants"],
+    cases: ["skill-v0-benchmark"],
+  });
+  expectRoute("src/runtime/skill-loader.ts", {
+    pbt: ["skill-v0-invariants"],
+    cases: ["skill-v0-benchmark"],
+  });
+  expectRoute("src/runtime/skill-tools.ts", {
+    pbt: ["skill-v0-invariants"],
+    cases: ["skill-v0-benchmark"],
+  });
+  expectRoute("src/orchestration/skill-sessions.ts", {
+    pbt: ["skill-v0-invariants"],
+    cases: ["skill-v0-benchmark"],
   });
 
   console.log(

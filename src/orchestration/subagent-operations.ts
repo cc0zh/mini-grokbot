@@ -14,6 +14,7 @@ import {
   type WorkflowVerifyGatePredicate,
 } from "../contracts/index.js";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-argv.js";
+import { SkillPolicy } from "../governance/skill-policy.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { InheritedReadSlice } from "../state/receipt-read-seeding.js";
@@ -388,6 +389,13 @@ export function spawnSubagentOp(
     mode: checked.mode,
   });
   if (!provisioned.ok) return provisioned.result;
+
+  const inheritedSubagentSkills = SkillPolicy.mergeSkillNames(
+    ctx.skillSessions?.getAssignedSkills(checked.parent.id),
+  );
+  if (inheritedSubagentSkills.length > 0) {
+    ctx.skillSessions?.assignSkills(provisioned.childThreadId, inheritedSubagentSkills);
+  }
 
   ctx.emitUpdate("worker_updated", {
     topicId: checked.topic.id,

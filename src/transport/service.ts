@@ -18,6 +18,7 @@ import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { EventCursorResetError } from "../orchestration/desk-events.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
+import { createSkillRuntime } from "../runtime/skill-loader.js";
 import { openDatabase } from "../state/db.js";
 import { resolveTraceDir } from "../state/trace-store.js";
 import { isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
@@ -42,12 +43,14 @@ export function createService({
   env = process.env,
   externalTape,
   traceDir,
+  globalSkillsDir,
 }: {
   dbPath: string;
   accessToken: string;
   env?: NodeJS.ProcessEnv;
   externalTape?: ExternalTapeResolver;
   traceDir?: string | null;
+  globalSkillsDir?: string | null;
 }) {
   const ep = httpEndpoints;
   if (
@@ -64,6 +67,10 @@ export function createService({
       desk.store.getTopicCapabilityPackIds(topicId),
     );
     const workspaceHooks = createWorkspaceHooks(env);
+    const skillRuntime = createSkillRuntime({
+      env,
+      ...(globalSkillsDir !== undefined ? { globalSkillsDir } : {}),
+    });
     const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
@@ -85,6 +92,7 @@ export function createService({
       defaultWorkspacesDir,
       effectiveTraceDir,
       workspaceHooks,
+      skillRuntime,
     );
   } catch (error) {
     db.close();

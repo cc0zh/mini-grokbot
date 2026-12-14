@@ -322,6 +322,7 @@ export function dispatchWorker(
     originText?: string;
     requestedBy: "secretary" | "schedule";
     approvalConfirmed?: boolean;
+    skills?: readonly string[];
     extraPayload?: Partial<ApprovalDispatchPayload>;
     activeSnapshotId?: string | null;
     depth?: number;
@@ -384,6 +385,10 @@ export function dispatchWorker(
       return { accepted: false, code: "worker_human_busy" };
     }
     if (policyDecision === "require_approval") {
+      const mergedExtraPayload =
+        input.skills && input.skills.length > 0
+          ? { skills: [...input.skills], ...input.extraPayload }
+          : input.extraPayload;
       return createApprovalDispatchItem(store, {
         topicId: topic.id,
         targetWorkerId: targetWorker?.id ?? null,
@@ -395,7 +400,7 @@ export function dispatchWorker(
         stage: input.stage,
         originMessageId: input.originMessageId,
         originText: input.originText,
-        extraPayload: input.extraPayload,
+        extraPayload: mergedExtraPayload,
       });
     }
 

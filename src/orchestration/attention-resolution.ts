@@ -45,6 +45,7 @@ function buildApprovalDispatchExtra(
     ...(payload.originSessionId ? { originSessionId: payload.originSessionId } : {}),
     ...(payload.originMessageId ? { originMessageId: payload.originMessageId } : {}),
     ...(payload.originText ? { originText: payload.originText } : {}),
+    ...(payload.skills && payload.skills.length > 0 ? { skills: payload.skills } : {}),
   };
 }
 
@@ -146,6 +147,16 @@ function enqueueCanceledDispatchNotice(
   });
 }
 
+function assignApprovedDispatchSkills(
+  ctx: DeskRuntimeContext,
+  item: AttentionItem,
+  workerSessionId: string,
+): void {
+  if (item.type === "APPROVAL_DISPATCH" && item.payload.skills && item.payload.skills.length > 0) {
+    ctx.skillSessions?.assignSkills(workerSessionId, item.payload.skills);
+  }
+}
+
 export function resolveAttentionItemOp(
   ctx: DeskRuntimeContext,
   attentionId: string,
@@ -180,6 +191,7 @@ export function resolveAttentionItemOp(
       if (!resolved) return { status: 404, code: "attention_not_found" };
       const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
       if (plan.resetRetry) ctx.store.mailbox.setAutoRetryCount(dispatch.workerSessionId, 0);
+      assignApprovedDispatchSkills(ctx, item, dispatch.workerSessionId);
       launchTarget = {
         workerSessionId: dispatch.workerSessionId,
         task: plan.task,

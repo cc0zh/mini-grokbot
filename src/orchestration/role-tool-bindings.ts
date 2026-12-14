@@ -1,9 +1,11 @@
 import {
+  type ActivateSkillInput,
   type ControlPlaneToolHandlers,
   type DataPlaneToolHandlers,
   type DispatchedWorkerRecord,
   type EmpiricalTurnEvidence,
   type EpochFenceToken,
+  type FrozenSkillCatalog,
   type InspectReceiptInput,
   mintEpochFenceToken,
   type ReplyWorkerAskInput,
@@ -13,6 +15,7 @@ import {
   type WorkerAskInput,
   type WorkerSession,
 } from "../contracts/index.js";
+import { SkillPolicy } from "../governance/skill-policy.js";
 import {
   dismissCoworkerOp,
   dispatchWorker,
@@ -38,6 +41,7 @@ import {
 } from "./receipt-and-ask-ops.js";
 import { manageSchedule } from "./schedule-runner.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
+import { EMPTY_SKILL_CATALOG } from "./skill-sessions.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
 import { cancelWorkflowOp, dispatchWorkflowOp, resumeWorkflowOp } from "./workflow-runner.js";
 
@@ -63,6 +67,7 @@ export function buildControlPlaneToolBindings(
   toolHandlers: ToolHandlerMap;
 } {
   const { turnFence } = turn;
+  const turnExplicitSkills = SkillPolicy.parseLeadingSkillInvocations(turn.inputText).skillNames;
   const fence = <T, R>(onCommit: () => T, onStale: R) =>
     withFencedTurn(ctx, turnFence, onCommit, onStale);
 
@@ -87,7 +92,12 @@ export function buildControlPlaneToolBindings(
       fence(
         () => {
           const leaseExp = ctx.store.getTopicFocusLease(args.topicId);
-          return dispatchWorker(
+          const mergedSkills = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
+          const extraPayload =
+            mergedSkills.length > 0
+              ? { ...args.extraPayload, skills: [...mergedSkills] }
+              : args.extraPayload;
+          const res = dispatchWorker(
             ctx.store,
             {
               topicId: args.topicId,
@@ -108,7 +118,7 @@ export function buildControlPlaneToolBindings(
                   ? { originMessageId: turn.inputMessageId }
                   : {}),
               originText: args.originText ?? turn.inputText,
-              ...(args.extraPayload ? { extraPayload: args.extraPayload } : {}),
+              ...(extraPayload ? { extraPayload } : {}),
               requestedBy: "secretary",
             },
             {
@@ -118,6 +128,10 @@ export function buildControlPlaneToolBindings(
               ...(allowedCallbackWorkerIds !== null ? { allowedCallbackWorkerIds } : {}),
             },
           );
+          if (res.accepted && mergedSkills.length > 0) {
+            ctx.skillSessions?.assignSkills(res.workerSessionId, mergedSkills);
+          }
+          return res;
         },
         { accepted: false as const, code: "stale_epoch" as const },
       ),
@@ -220,8 +234,10 @@ export function buildControlPlaneToolBindings(
     dispatchWorkflow: (args) =>
       fence(
         () => {
+          const workflowLevelSkills = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
           const res = dispatchWorkflowOp(ctx, {
             ...args,
+            ...(workflowLevelSkills.length > 0 ? { inheritedSkills: workflowLevelSkills } : {}),
             originSessionId: turn.threadId,
             originMessageId: turn.inputMessageId,
             triggerSource: "secretary",
@@ -390,6 +406,8 @@ export function buildDataPlaneToolBindings(
   parentThreadId: string | null,
   executionRootDir: string | null,
   onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
+  skillCatalog?: FrozenSkillCatalog,
+  activatedGlobalSkillDirs?: Set<string>,
 ): { handlers: DataPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
   const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
   const effectiveRootDir = executionRootDir ?? topic.workspacePath;
@@ -429,6 +447,21 @@ export function buildDataPlaneToolBindings(
         actorTopicId: topic.id,
         input: args,
       }),
+    activateSkill: (args) => {
+      if (!ctx.skillRuntime) {
+        return {
+          ok: false,
+          code: "skill_not_found",
+          message: "Skill runtime unavailable.",
+        };
+      }
+      return ctx.skillRuntime.activateSkill({
+        catalog: skillCatalog ?? EMPTY_SKILL_CATALOG,
+        name: args.name,
+        ...(args.resourcePath !== undefined ? { resourcePath: args.resourcePath } : {}),
+        activatedGlobalSkillDirs: activatedGlobalSkillDirs ?? new Set<string>(),
+      });
+    },
     ask: (args) => {
       const res = handleWorkerAskOp(ctx, {
         worker,
@@ -475,6 +508,7 @@ export function buildDataPlaneToolBindings(
     memory_read: (raw) =>
       handlers.memoryRead(raw as Parameters<DataPlaneToolHandlers["memoryRead"]>[0]),
     inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
+    activate_skill: (raw) => handlers.activateSkill?.(raw as ActivateSkillInput),
     ask: (raw) => handlers.ask?.(raw as WorkerAskInput),
     spawn_subagent: (raw) => handlers.spawnSubagent?.(raw as SpawnSubagentInput),
   });

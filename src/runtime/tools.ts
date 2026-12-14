@@ -64,13 +64,20 @@ import {
   SECRETARY_TOOL_SCHEMAS,
   type SecretaryToolContext,
 } from "./secretary-tools.js";
+import {
+  runActivateSkillTool,
+  SKILL_TOOL_PARSERS,
+  SKILL_TOOL_SCHEMAS,
+  type SkillToolRuntimeContext,
+} from "./skill-tools.js";
 
 export type { SecretaryToolContext };
 
 export interface ToolContext
   extends ProjectToolRuntimeContext,
     MemoryToolRuntimeContext,
-    ReceiptToolRuntimeContext {
+    ReceiptToolRuntimeContext,
+    SkillToolRuntimeContext {
   toolHandlers?: ToolHandlerMap;
   webSearch?(query: string): Promise<unknown> | unknown;
   webFetch?(url: string): Promise<unknown> | unknown;
@@ -311,6 +318,13 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     parameters: RECEIPT_TOOL_SCHEMAS.replyWorkerAsk,
     prepareArguments: RECEIPT_TOOL_PARSERS.replyWorkerAsk,
     execute: (context: AnyToolContext, args: unknown) => runReplyWorkerAskTool(context, args),
+  }),
+  activate_skill: Object.freeze({
+    description:
+      "按名称按需加载 <available_skills> 中声明的技能完整说明（SKILL.md 正文及可用 references/、scripts/ 清单）；若提供 resourcePath，则读取该技能目录下的指定参考文件。",
+    parameters: SKILL_TOOL_SCHEMAS.activateSkill,
+    prepareArguments: SKILL_TOOL_PARSERS.activateSkill,
+    execute: (context: AnyToolContext, args: unknown) => runActivateSkillTool(context, args),
   }),
 });
 
