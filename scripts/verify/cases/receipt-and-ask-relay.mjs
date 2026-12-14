@@ -83,10 +83,15 @@ export default async function verifyReceiptAndAskRelay() {
     askWorkerId: "",
     stoppedWorkerId: "",
     stoppedAskId: "",
+    a1WorkerId: "",
+    a1ReplyResult: null,
+    a4WorkerId: "",
+    a4AskToolReturnedAt: 0,
+    a4StopSentAt: 0,
     fixtureError: null,
   };
 
-  function handleWorkerTurn(msgs, lastMsg, lastUserText, { sendToolCall, sendText }) {
+  async function handleWorkerTurn(msgs, lastMsg, lastUserText, { chunk, sendToolCall, sendText }) {
     if (lastUserText.includes("采集长日志")) {
       if (lastMsg?.role === "tool") {
         sendText("已完成长日志采集。");
@@ -155,10 +160,115 @@ export default async function verifyReceiptAndAskRelay() {
       return;
     }
 
+    if (lastUserText.includes("A1 生成初稿")) {
+      sendText("A1 初稿已完成交付。");
+      return;
+    }
+
+    if (lastUserText.includes("A1 触发技术提问")) {
+      if (lastMsg?.role === "tool") {
+        sendText("已发起 A1 技术求助。");
+        return;
+      }
+      sendToolCall("ask", { question: "A1 技术参数选哪个端口？", must_ask_human: false });
+      return;
+    }
+
+    if (lastUserText.includes("A1 使用端口 7070")) {
+      sendText("A1 已按端口 7070 完成第二轮交付。");
+      return;
+    }
+
+    if (lastUserText.includes("A4 需要人工拍板")) {
+      if (lastMsg?.role === "tool") {
+        state.a4AskToolReturnedAt = Date.now();
+        for (let i = 0; i < 4; i += 1) {
+          await new Promise((r) => setTimeout(r, 50));
+          chunk({ content: i === 0 ? "正在汇总请示问题" : "." });
+        }
+        state.a4StopSentAt = Date.now();
+        chunk({}, "stop");
+        return;
+      }
+      sendToolCall("ask", {
+        question: "A4 商务方案请拍板",
+        options: ["方案 A", "方案 B"],
+        must_ask_human: true,
+      });
+      return;
+    }
+
+    if (lastUserText.includes("采纳方案 A")) {
+      sendText("A4 已按方案 A 落盘。");
+      return;
+    }
+
     sendText("默认完成。");
   }
 
   function handleSecretaryTurn(lastMsg, lastUserText, { sendToolCall, sendText }) {
+    if (lastUserText.includes("A1 启动任务")) {
+      if (lastMsg?.role === "tool") {
+        const out = JSON.parse(readMessageContent(lastMsg));
+        state.a1WorkerId = out.workerSessionId;
+        sendText("已派发 A1 首次交付。");
+        return;
+      }
+      sendToolCall("dispatch_worker", {
+        topicId: state.a1TopicId,
+        brief: "A1 首次交付",
+        prompt: "A1 生成初稿",
+      });
+      return;
+    }
+
+    if (lastUserText.includes("A1 第二轮求助")) {
+      if (lastMsg?.role === "tool") {
+        sendText("已派发 A1 第二轮。");
+        return;
+      }
+      sendToolCall("dispatch_worker", {
+        topicId: state.a1TopicId,
+        workerSessionId: state.a1WorkerId,
+        brief: "A1 二轮确认",
+        prompt: "A1 触发技术提问",
+      });
+      return;
+    }
+
+    if (lastUserText.includes("A4 触发人工拍板")) {
+      if (lastMsg?.role === "tool") {
+        const out = JSON.parse(readMessageContent(lastMsg));
+        state.a4WorkerId = out.workerSessionId;
+        sendText("已派发 A4 商务拍板。");
+        return;
+      }
+      sendToolCall("dispatch_worker", {
+        topicId: state.a4TopicId,
+        brief: "A4 商务拍板",
+        prompt: "A4 需要人工拍板",
+      });
+      return;
+    }
+
+    if (
+      lastUserText.includes("<desk-updates") &&
+      lastUserText.includes("worker_ask") &&
+      state.a1WorkerId &&
+      lastUserText.includes(state.a1WorkerId)
+    ) {
+      if (lastMsg?.role === "tool") {
+        state.a1ReplyResult = JSON.parse(readMessageContent(lastMsg));
+        sendText("已直接代答 A1 技术提问。");
+        return;
+      }
+      sendToolCall("reply_worker_ask", {
+        workerSessionId: state.a1WorkerId,
+        action: "answer",
+        answer: "A1 使用端口 7070",
+      });
+      return;
+    }
     if (lastUserText.includes("执行迟到回复测试")) {
       if (lastMsg?.role === "tool") {
         state.lateReplyResult = JSON.parse(readMessageContent(lastMsg));
@@ -221,14 +331,17 @@ export default async function verifyReceiptAndAskRelay() {
       );
       const msgs = body.messages ?? [];
       const lastMsg = msgs.at(-1);
-      const lastUserText = readMessageContent([...msgs].reverse().find((m) => m.role === "user"));
+      const rawUser = readMessageContent([...msgs].reverse().find((m) => m.role === "user"));
+      const histEnd = rawUser.lastIndexOf("</history>");
+      const lastUserText =
+        histEnd >= 0 ? rawUser.slice(histEnd + "</history>".length).trim() : rawUser;
       const responder = makeSseResponder(res);
       responder.chunk({ role: "assistant" });
 
       if (toolNames.has("reply_worker_ask")) {
         handleSecretaryTurn(lastMsg, lastUserText, responder);
       } else {
-        handleWorkerTurn(msgs, lastMsg, lastUserText, responder);
+        await handleWorkerTurn(msgs, lastMsg, lastUserText, responder);
       }
       res.write("data: [DONE]\n\n");
       res.end();
@@ -257,6 +370,7 @@ export default async function verifyReceiptAndAskRelay() {
         OPENAI_MODEL: MODEL,
         DESK_DISABLE_SCHEDULE_RUNNER: "1",
         DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
         DESK_WORKSPACES_DIR: join(dir, "managed"),
         DESK_GLOBAL_MEMORY_DIR: join(dir, "global-memory"),
       },
@@ -284,6 +398,31 @@ export default async function verifyReceiptAndAskRelay() {
     });
     assert.equal(topicRes.status, 201);
     const topic = await topicRes.json();
+    state.topicId = topic.id;
+    const topicA1 = await (
+      await authed("/api/v1/desk/topics", {
+        method: "POST",
+        body: JSON.stringify({
+          title: "A1 死锁回归",
+          capabilityPackIds: [...CAPABILITY_PACK_IDS],
+          autoDispatch: true,
+          workspacePath: workspaceDir,
+        }),
+      })
+    ).json();
+    state.a1TopicId = topicA1.id;
+    const topicA4 = await (
+      await authed("/api/v1/desk/topics", {
+        method: "POST",
+        body: JSON.stringify({
+          title: "A4 竞态回归",
+          capabilityPackIds: [...CAPABILITY_PACK_IDS],
+          autoDispatch: true,
+          workspacePath: workspaceDir,
+        }),
+      })
+    ).json();
+    state.a4TopicId = topicA4.id;
 
     await writeFile(
       join(workspaceDir, "emit-log.mjs"),
@@ -404,6 +543,179 @@ export default async function verifyReceiptAndAskRelay() {
       msgCountAfterStop,
       "stopped worker must not receive messages on late reply_worker_ask",
     );
+
+    // 5. Regression A1: residual non-blocking READY_FOR_REVIEW must not deadlock reply_worker_ask
+    const a1StartRes = await authed("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      body: JSON.stringify({ submissionId: randomUUID(), text: "A1 启动任务" }),
+    });
+    assert.equal(a1StartRes.status, 200);
+    await waitFor(async () => {
+      if (!state.a1WorkerId) return false;
+      const snap = await (await authed("/api/v1/desk")).json();
+      const hasReview = snap.attentionItems.some(
+        (it) =>
+          it.status === "open" &&
+          it.type === "READY_FOR_REVIEW" &&
+          it.workerSessionId === state.a1WorkerId,
+      );
+      const w = snap.topics.flatMap((t) => t.workers).find((wk) => wk.id === state.a1WorkerId);
+      const sec = await (await authed("/api/v1/desk/sessions/secretary")).json();
+      return hasReview && w?.workerState === "done" && sec.latestRun?.status !== "running";
+    });
+
+    const a1Turn2Res = await authed("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      body: JSON.stringify({ submissionId: randomUUID(), text: "A1 第二轮求助" }),
+    });
+    assert.equal(a1Turn2Res.status, 200);
+    await waitFor(async () => {
+      const snap = await (await authed("/api/v1/desk")).json();
+      const w = snap.topics.flatMap((t) => t.workers).find((wk) => wk.id === state.a1WorkerId);
+      const msgs = (await (await authed(`/api/v1/desk/sessions/${state.a1WorkerId}`)).json())
+        .messages;
+      return (
+        state.a1ReplyResult !== null &&
+        w?.workerState === "done" &&
+        msgs.some((m) => m.author === "assistant" && m.text.includes("7070"))
+      );
+    });
+    assert.equal(state.a1ReplyResult.ok, true, "A1 reply_worker_ask must succeed first try");
+    assert.equal(state.a1ReplyResult.accepted, true);
+    const snapAfterA1 = await (await authed("/api/v1/desk")).json();
+    assert.equal(
+      snapAfterA1.attentionItems.some(
+        (it) => it.type === "NEED_DECISION" && it.workerSessionId === state.a1WorkerId,
+      ),
+      false,
+      "A1 answered relay must not create NEED_DECISION",
+    );
+
+    // 6. Regression A4: NEED_DECISION must not emit before run settles; zero-delay resolve returns 200
+    const sseAbort = new AbortController();
+    const sseEvents = [];
+    let sseResolvePromise = null;
+    const sseRes = await app.request("http://desk.local/api/v1/desk/events", {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const sseReader = sseRes.body.getReader();
+    const ssePump = (async () => {
+      const decoder = new TextDecoder();
+      let buf = "";
+      let curEvent = "";
+      let curData = "";
+      try {
+        while (true) {
+          const { done, value } = await sseReader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line === "") {
+              if (curEvent && curData) {
+                const parsed = JSON.parse(curData);
+                const rec = { event: curEvent, data: parsed, at: Date.now() };
+                sseEvents.push(rec);
+                if (
+                  curEvent === "desk.updated" &&
+                  parsed.reason === "attention_updated" &&
+                  state.a4WorkerId &&
+                  parsed.workerSessionId === state.a4WorkerId &&
+                  parsed.attentionItemId &&
+                  !sseResolvePromise
+                ) {
+                  sseResolvePromise = (async () => {
+                    const resolveRes = await authed("/api/v1/desk/actions", {
+                      method: "POST",
+                      body: JSON.stringify({
+                        action: "resolve_attention",
+                        attentionId: parsed.attentionItemId,
+                        decision: "resolve",
+                        note: "采纳方案 A",
+                      }),
+                    });
+                    const resolveBody = await resolveRes.json();
+                    return { status: resolveRes.status, body: resolveBody, sseAt: rec.at };
+                  })();
+                }
+              }
+              curEvent = "";
+              curData = "";
+            } else if (line.startsWith("event:")) {
+              curEvent = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              curData += line.slice(5).trim();
+            }
+          }
+        }
+      } catch (err) {
+        if (err?.name !== "AbortError") throw err;
+      }
+    })();
+
+    try {
+      const a4Res = await authed("/api/v1/desk/sessions/secretary/messages", {
+        method: "POST",
+        body: JSON.stringify({ submissionId: randomUUID(), text: "A4 触发人工拍板" }),
+      });
+      assert.equal(a4Res.status, 200);
+
+      await waitFor(() => state.a4AskToolReturnedAt > 0);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(state.a4StopSentAt, 0, "A4 fixture must still be streaming before stop");
+      const midSnap = await (await authed("/api/v1/desk")).json();
+      assert.equal(
+        midSnap.attentionItems.some(
+          (it) =>
+            it.status === "open" &&
+            it.type === "NEED_DECISION" &&
+            it.workerSessionId === state.a4WorkerId,
+        ),
+        false,
+        "NEED_DECISION must not exist before worker run finishes",
+      );
+      assert.equal(
+        sseEvents.some(
+          (ev) =>
+            ev.event === "desk.updated" &&
+            ev.data?.reason === "attention_updated" &&
+            ev.data?.workerSessionId === state.a4WorkerId,
+        ),
+        false,
+        "attention_updated SSE must not emit before worker run finishes",
+      );
+
+      const resolvedOutcome = await waitFor(() => sseResolvePromise);
+      const resolution = await resolvedOutcome;
+      assert(
+        state.a4StopSentAt > 0 && resolution.sseAt >= state.a4StopSentAt,
+        "attention_updated must emit only after worker run finishes",
+      );
+      assert.equal(
+        resolution.status,
+        200,
+        `zero-delay resolve_attention must return 200 (got ${resolution.status}: ${JSON.stringify(resolution.body)})`,
+      );
+      assert.equal(resolution.body.attentionItem.status, "resolved");
+
+      await waitFor(async () => {
+        const snap = await (await authed("/api/v1/desk")).json();
+        const w = snap.topics.flatMap((t) => t.workers).find((wk) => wk.id === state.a4WorkerId);
+        const msgs = (await (await authed(`/api/v1/desk/sessions/${state.a4WorkerId}`)).json())
+          .messages;
+        return (
+          w?.workerState === "done" &&
+          msgs.some((m) => m.author === "assistant" && m.text.includes("方案 A"))
+        );
+      });
+    } finally {
+      sseAbort.abort();
+      await sseReader.cancel().catch(() => {});
+      await ssePump.catch(() => {});
+    }
     assert.equal(state.fixtureError, null);
   } finally {
     service?.close();

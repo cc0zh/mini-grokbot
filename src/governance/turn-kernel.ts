@@ -283,6 +283,14 @@ export interface TurnCompletionReductionInput {
     readonly prompt: string;
   }>;
   readonly createdAttentionId: string | null;
+  readonly humanAskEscalation?:
+    | {
+        readonly askId: string;
+        readonly question: string;
+        readonly options: readonly string[];
+      }
+    | null
+    | undefined;
   readonly retryBudget?: number | undefined;
   readonly inSessionFollowUp?:
     | {
@@ -374,6 +382,7 @@ function buildCompletionPostEffects(params: {
   input: TurnCompletionReductionInput;
   nextEpoch: number;
   receipt: WorkerReceipt | null;
+  hasCreatedAttention: boolean;
   parentNotice: TurnCompletionReduction["parentNotice"];
 }): KernelEffect[] {
   const { input, nextEpoch, receipt, parentNotice } = params;
@@ -471,6 +480,18 @@ function buildCompletionPostEffects(params: {
       attentionItemId: input.createdAttentionId,
     },
   });
+  if (receipt && params.hasCreatedAttention) {
+    effects.push({
+      type: "emit_desk_update",
+      reason: "attention_updated",
+      refs: {
+        topicId: input.topicId,
+        threadId: input.threadId,
+        workerSessionId: input.threadId,
+        attentionItemId: input.createdAttentionId,
+      },
+    });
+  }
   if (input.capabilities.drainOwnMailboxAfterTurn && !input.inSessionFollowUp) {
     effects.push({ type: "drain_mailbox", threadId: input.threadId });
   }
@@ -495,13 +516,26 @@ function reduceTurnCompletion(
     Boolean(receipt && (receipt.status === "done" || receipt.status === "waiting_user"));
   const attentionPlan =
     !followUpActive && receipt && input.capabilities.emitDirectAttention
-      ? AttentionPolicy.decideMutations({
-          kind: "worker_receipt",
-          receiptStatus: receipt.status,
-          isHumanTurn: input.ownerKind === "human",
-          escalated: input.escalated,
-          payload: buildReceiptAttentionPayload(receipt, input),
-        })
+      ? input.humanAskEscalation
+        ? AttentionPolicy.decideMutations({
+            kind: "worker_escalation",
+            payload: omitEmptyFields({
+              kind: "user_decision",
+              summary: `[${input.humanAskEscalation.askId}] ${input.humanAskEscalation.question}`,
+              needs_user_input: input.humanAskEscalation.question,
+              options:
+                input.humanAskEscalation.options.length > 0
+                  ? [...input.humanAskEscalation.options]
+                  : undefined,
+            }),
+          })
+        : AttentionPolicy.decideMutations({
+            kind: "worker_receipt",
+            receiptStatus: receipt.status,
+            isHumanTurn: input.ownerKind === "human",
+            escalated: input.escalated,
+            payload: buildReceiptAttentionPayload(receipt, input),
+          })
       : null;
   const parentNotice =
     !followUpActive && receipt ? buildParentNoticeFromCompletion(input, receipt, nowIso) : null;
@@ -509,6 +543,7 @@ function reduceTurnCompletion(
     input,
     nextEpoch,
     receipt,
+    hasCreatedAttention: Boolean(attentionPlan?.create),
     parentNotice,
   });
 

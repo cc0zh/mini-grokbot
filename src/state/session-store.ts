@@ -949,6 +949,8 @@ export class SessionStore {
   deleteSchedule = (id: string): boolean => this.topics.deleteSchedule(id);
   recordScheduleRun = (id: string, input: Parameters<TopicStore["recordScheduleRun"]>[1]) =>
     this.topics.recordScheduleRun(id, input);
+  bindScheduleWorkerSession = (id: string, workerSessionId: string): Schedule | null =>
+    this.topics.bindScheduleWorkerSession(id, workerSessionId);
 
   fencedTransaction<T>(fence: EpochFenceToken, operation: () => T): FencedCommitResult<T>;
   fencedTransaction<T>(

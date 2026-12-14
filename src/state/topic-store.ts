@@ -359,4 +359,13 @@ export class TopicStore {
     ).get(input.digestHash, ts, nextRun, nextStatus, ts, id);
     return row ? scheduleFromRow(row) : null;
   }
+
+  bindScheduleWorkerSession(id: string, workerSessionId: string): Schedule | null {
+    const ts = nowIso();
+    const row = stmt(
+      this.db,
+      "UPDATE schedules SET worker_session_id = ?, updated_at = ? WHERE id = ? RETURNING *",
+    ).get(workerSessionId, ts, id);
+    return row ? scheduleFromRow(row) : null;
+  }
 }

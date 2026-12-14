@@ -15,6 +15,12 @@ import {
 } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
+import {
+  computeManifestTreeSha256,
+  isBoundWorkspaceDir,
+  scanWorkspaceManifest,
+  type WorkspaceManifestEntry,
+} from "../state/workspace-fs.js";
 import { dispatchWorker } from "./desk-actions.js";
 
 export type ScheduleEvaluationResult =
@@ -87,30 +93,42 @@ const sha256Hex = (input: string) => createHash("sha256").update(input).digest("
 export const parseRecurringCadence = SchedulePolicy.parseCadence;
 export const computeNextRunAt = SchedulePolicy.computeNextRunAt;
 
+function computeScheduleWorkspaceDigest(workspacePath: string | null | undefined): string | null {
+  if (!isBoundWorkspaceDir(workspacePath)) return null;
+  const scanned = scanWorkspaceManifest(workspacePath);
+  const filtered: Record<string, WorkspaceManifestEntry> = {};
+  for (const [relPath, entry] of Object.entries(scanned)) {
+    if (relPath === "RULES.md" || relPath === "MEMORY.md" || relPath.startsWith(".desk/")) {
+      continue;
+    }
+    filtered[relPath] = entry;
+  }
+  return computeManifestTreeSha256(filtered);
+}
+
 export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): string {
-  return store.transaction(() => {
-    const topic = store.getTopic(schedule.topicId);
-    const workers = store.listWorkerSessions(schedule.topicId);
-    const rules = store.memory.listActiveRulesForPrompt(schedule.topicId);
-    const experiences = store.memory.listActiveTopicExperiences(schedule.topicId, 8);
-    return JSON.stringify({
+  const { topic, workers, rules, experiences } = store.transaction(() => {
+    const t = store.getTopic(schedule.topicId);
+    const w = store.listWorkerSessions(schedule.topicId);
+    const r = store.memory.listActiveRulesForPrompt(schedule.topicId);
+    const exp = store.memory.list({
+      scope: "topic",
       topicId: schedule.topicId,
-      topicTitle: topic?.title ?? "",
-      memoryRuleSummaries: [...rules.globalRules, ...rules.topicRules].map((r) => r.summary),
-      memoryExperienceSummaries: experiences.map((rec) => rec.item.summary),
-      taskPrompt: schedule.taskPrompt,
-      ...(schedule.workflowPresetId
-        ? {
-            workflowPresetId: schedule.workflowPresetId,
-            workflowArgs: schedule.workflowArgs,
-            scheduledSlot: schedule.nextRunAt ?? schedule.updatedAt,
-          }
-        : {}),
-      workerReceipts: workers
-        .filter((w) => w.lastReceipt !== null)
-        .map((w) => ({ id: w.id, state: w.workerState, receipt: w.lastReceipt?.summary ?? null })),
+      kind: "experience",
+      status: "active",
+      limit: 200,
     });
+    return { topic: t, workers: w, rules: r, experiences: exp };
   }, "BEGIN");
+  const workspaceDigest = computeScheduleWorkspaceDigest(topic?.workspacePath);
+  return SchedulePolicy.serializeDigestInput({
+    schedule,
+    topicTitle: topic?.title ?? "",
+    rules: [...rules.globalRules, ...rules.topicRules],
+    experiences,
+    workers,
+    workspaceDigest,
+  });
 }
 
 export class ScheduleRunner {
@@ -313,13 +331,23 @@ function executeScheduleFireInTx(params: {
   }
   let dispatchedWorkerSessionId: string | undefined;
   if (params.dispatchMode === "auto_dispatch" && !params.targetWorkerBusy) {
+    const existingBound = schedule.workerSessionId
+      ? store.getWorkerSession(schedule.workerSessionId)
+      : null;
+    const reusableBoundWorkerId =
+      existingBound &&
+      existingBound.sessionKind === "coworker" &&
+      existingBound.topicId === schedule.topicId &&
+      existingBound.dismissedAt === null
+        ? existingBound.id
+        : undefined;
     const dispatched = dispatchWorker(
       store,
       {
         topicId: schedule.topicId,
         task: schedule.taskPrompt,
         prompt: schedule.taskPrompt,
-        ...(schedule.workerSessionId ? { workerSessionId: schedule.workerSessionId } : {}),
+        ...(reusableBoundWorkerId ? { workerSessionId: reusableBoundWorkerId } : {}),
         requestedBy: "schedule",
         approvalConfirmed: true,
       },
@@ -328,7 +356,12 @@ function executeScheduleFireInTx(params: {
         activeRunThreadIds: params.activeRunThreadIds,
       },
     );
-    if (dispatched.accepted) dispatchedWorkerSessionId = dispatched.workerSessionId;
+    if (dispatched.accepted) {
+      dispatchedWorkerSessionId = dispatched.workerSessionId;
+      if (!reusableBoundWorkerId) {
+        store.bindScheduleWorkerSession(schedule.id, dispatchedWorkerSessionId);
+      }
+    }
   }
 
   const attnPlan = AttentionPolicy.decideMutations({

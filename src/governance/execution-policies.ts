@@ -799,12 +799,15 @@ function evaluateScheduleTick(input: {
   };
 }
 
+import { serializeScheduleDigestInput } from "./schedule-digest-policy.js";
+
 export const SchedulePolicy = Object.freeze({
   parseCadence,
   computeNextRunAt,
   isFocusLeaseActive,
   resolveDispatchMode: resolveScheduleDispatchMode,
   evaluateTick: evaluateScheduleTick,
+  serializeDigestInput: serializeScheduleDigestInput,
 });
 
 interface DispatchApprovalInput {

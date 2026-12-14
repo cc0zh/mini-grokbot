@@ -45,7 +45,10 @@ export default async function verifyScheduleRunner() {
     ].join("\n"),
     "utf8",
   );
-  const fixture = await startOpenAiFixture(async ({ res, model }) => {
+  let patrolCalls = 0;
+  const fixture = await startOpenAiFixture(async ({ res, body, model }) => {
+    const raw = JSON.stringify(body?.messages ?? []);
+    if (raw.includes("巡检 status.log 是否有异常")) patrolCalls += 1;
     await sseText(res, "定时只读巡检完毕，模块状态正常。", { model });
   });
   const service = createService({
@@ -296,8 +299,121 @@ export default async function verifyScheduleRunner() {
     assert.equal(launchedWf.scheduleId, wfSchedId);
     assert.equal(launchedWf.title, "夜间巡检 auth-gateway");
 
+    // 8. A2 regression: autoDispatch + bound workspace + omitted workerSessionId
+    const wsPatrolDir = join(dir, "ws-patrol");
+    await mkdir(wsPatrolDir, { recursive: true });
+    await writeFile(join(wsPatrolDir, ".gitignore"), "ignored.tmp\n", "utf8");
+    await writeFile(join(wsPatrolDir, "ignored.tmp"), "noise-0\n", "utf8");
+    await writeFile(join(wsPatrolDir, "status.log"), "2026-12-14 ok errors=0\n", "utf8");
+
+    const patrolTopicRes = await api(service.app, "POST", "/api/v1/desk/topics", {
+      title: "A2 自动巡检闭环主题",
+      workspacePath: wsPatrolDir,
+      autoDispatch: true,
+    });
+    assert.equal(patrolTopicRes.status, 201);
+    const patrolTopicId = patrolTopicRes.json.id;
+
+    const patrolSchedRes = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "create",
+      topicId: patrolTopicId,
+      kind: "recurring",
+      cronExpr: "every:1h",
+      taskPrompt: "巡检 status.log 是否有异常",
+    });
+    assert.equal(patrolSchedRes.status, 201);
+    assert.equal(patrolSchedRes.json.workerSessionId, null);
+    const patrolSchedId = patrolSchedRes.json.id;
+
+    const waitPatrolWorkerDone = async (expectedMinCalls) => {
+      for (let i = 0; i < 100; i++) {
+        const snap = await api(service.app, "GET", "/api/v1/desk");
+        const topic = snap.json.topics.find((t) => t.id === patrolTopicId);
+        const workers = topic?.workers ?? [];
+        const allDone =
+          workers.length > 0 &&
+          workers.every((w) => w.workerState === "done" && w.lastReceipt !== null);
+        if (allDone && patrolCalls >= expectedMinCalls) {
+          return workers;
+        }
+        await sleep(30);
+      }
+      throw new Error(
+        `Timed out waiting for patrol worker completion (patrolCalls=${patrolCalls})`,
+      );
+    };
+
+    // Run 1: auto-creates & binds 1 patrol worker
+    const patrolRun1 = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: patrolSchedId,
+    });
+    assert.equal(patrolRun1.status, 200);
+    assert.equal(patrolRun1.json.executed, true);
+    assert.equal(patrolRun1.json.changed, true);
+    const boundWorkerId = patrolRun1.json.schedule.workerSessionId;
+    assert(boundWorkerId, "1st autoDispatch patrol must bind schedules.worker_session_id");
+    const workersAfterRun1 = await waitPatrolWorkerDone(1);
+    assert.equal(workersAfterRun1.length, 1);
+    assert.equal(workersAfterRun1[0].id, boundWorkerId);
+    const callsAfterRun1 = patrolCalls;
+
+    // Simulate background idle compaction writing an agent_inferred experience
+    service.desk.store.transaction(() =>
+      service.desk.store.memory.recordExperience({
+        topicId: patrolTopicId,
+        summary: "上轮巡检自动压缩经验",
+        detail: "自动提炼经验详情",
+        keywords: "巡检",
+      }),
+    );
+
+    // Run 2 (0 business file changes, 0 owner memory changes): changed=false, +0 LLM calls, still 1 worker
+    const patrolRun2 = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: patrolSchedId,
+    });
+    assert.equal(patrolRun2.status, 200);
+    assert.equal(patrolRun2.json.executed, true);
+    assert.equal(
+      patrolRun2.json.changed,
+      false,
+      "unchanged workspace + agent_inferred memory must dedup with changed=false",
+    );
+    await sleep(120);
+    assert.equal(patrolCalls, callsAfterRun1, "unchanged Run 2 must add 0 upstream LLM calls");
+
+    // Touch gitignored file and read-only mirror file -> still changed=false, +0 LLM calls
+    await writeFile(join(wsPatrolDir, "ignored.tmp"), "noise-1\n", "utf8");
+    await writeFile(join(wsPatrolDir, "RULES.md"), "mirror-noise\n", "utf8");
+    const patrolRunNoise = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: patrolSchedId,
+    });
+    assert.equal(patrolRunNoise.status, 200);
+    assert.equal(
+      patrolRunNoise.json.changed,
+      false,
+      "ignored/mirror files must not trigger patrol",
+    );
+    assert.equal(patrolCalls, callsAfterRun1);
+
+    // Run 3: modify real business file -> changed=true, reuses the exact same boundWorkerId
+    await writeFile(join(wsPatrolDir, "status.log"), "2026-12-14 alert errors=3\n", "utf8");
+    const patrolRun3 = await api(service.app, "POST", "/api/v1/desk/schedules", {
+      action: "run",
+      scheduleId: patrolSchedId,
+    });
+    assert.equal(patrolRun3.status, 200);
+    assert.equal(patrolRun3.json.executed, true);
+    assert.equal(patrolRun3.json.changed, true, "business file change must trigger patrol");
+    assert.equal(patrolRun3.json.schedule.workerSessionId, boundWorkerId);
+    const workersAfterRun3 = await waitPatrolWorkerDone(callsAfterRun1 + 1);
+    assert.equal(workersAfterRun3.length, 1, "Run 3 must reuse bound worker without slot leak");
+    assert.equal(workersAfterRun3[0].id, boundWorkerId);
+
     console.log(
-      "schedule-runner: background runner, digest dedupe, lease/takeover gates, headless workflow, and CRUD PASS",
+      "schedule-runner: background runner, digest dedupe, lease/takeover gates, headless workflow, CRUD, and A2 patrol binding PASS",
     );
   } finally {
     const closeStart = performance.now();

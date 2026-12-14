@@ -13,6 +13,7 @@ import type {
 import {
   type AskRelayState,
   decideAskRoute,
+  projectLiveAskRelayState,
   transitionAskRelay,
 } from "../governance/ask-relay-kernel.js";
 import { AttentionPolicy } from "../governance/execution-policies.js";
@@ -227,40 +228,15 @@ export function handleWorkerAskOp(
     return withFencedTurn(
       ctx,
       params.fence,
-      () => {
-        const created = ctx.store.createAttentionItem({
-          type: "NEED_DECISION",
-          topicId: params.topic.id,
-          workerSessionId: params.worker.id,
-          payload: {
-            kind: "user_decision",
-            summary: `[${askId}] ${params.input.question}`,
-            needs_user_input: params.input.question,
-            ...(params.input.options && params.input.options.length > 0
-              ? { options: [...params.input.options] }
-              : {}),
-          },
-        });
-        return {
-          accepted: true,
-          route: "human_attention" as const,
-          askId,
-          attentionItemId: created.id,
-        };
-      },
+      () => ({
+        accepted: true,
+        route: "human_attention" as const,
+        askId,
+      }),
       {
         accepted: false,
         route: "human_attention" as const,
         code: "stale_epoch",
-      },
-      (res) => {
-        if (res.attentionItemId) {
-          ctx.emitUpdate("attention_updated", {
-            topicId: params.topic.id,
-            workerSessionId: params.worker.id,
-            attentionItemId: res.attentionItemId,
-          });
-        }
       },
     );
   }
@@ -297,45 +273,17 @@ function buildLiveAskRelayState(
   },
 ): AskRelayState {
   const currentEpoch = ctx.store.mailbox.getThreadEpoch(worker.id);
-  const hasOpenAttention = ctx.store
-    .listAttentionItems({ status: "open", topicId: worker.topicId })
-    .some((item) => item.workerSessionId === worker.id);
-
-  let workerPhase: AskRelayState["workerPhase"] = "canceled";
-  if (worker.workerState === "paused") {
-    workerPhase = "canceled";
-  } else if (worker.workerState === "done") {
-    workerPhase = "done";
-  } else if (hasOpenAttention) {
-    workerPhase = "waiting_human";
-  } else if (
-    (worker.workerState === "waiting_user" || worker.workerState === "idle") &&
-    target.status === "pending_secretary"
-  ) {
-    workerPhase = "waiting_secretary";
-  } else if (worker.workerState === "running") {
-    workerPhase = "running";
-  }
-
-  const activeAsk =
-    target.status === "pending_secretary" || target.status === "escalated_human"
-      ? {
-          askId: 1,
-          epoch: target.workerEpoch,
-          mustAskHuman: false,
-          status: target.status,
-        }
-      : null;
-
-  return {
-    workerPhase,
-    activeAsk,
-    epoch: currentEpoch,
-    mailboxPending: target.status === "pending_secretary",
-    openAttention: hasOpenAttention,
-    resumeCount: 0,
-    lastResolution: "none",
-  };
+  const openAttentionItems = ctx.store.listAttentionItems({
+    status: "open",
+    topicId: worker.topicId,
+  });
+  return projectLiveAskRelayState({
+    workerId: worker.id,
+    workerState: worker.workerState,
+    currentEpoch,
+    openAttentionItems,
+    targetRelay: target,
+  });
 }
 
 export function handleReplyWorkerAskOp(
@@ -528,5 +476,24 @@ export function extractAskRelayFromEvidence(
     question: askReq.question,
     options: askReq.options,
     receiptIds: askReq.receiptIds,
+  };
+}
+
+export function extractHumanAskEscalationFromEvidence(
+  askReq:
+    | {
+        route?: string;
+        askId?: string;
+        question: string;
+        options: readonly string[];
+      }
+    | null
+    | undefined,
+): TranslatedRoleTurn["humanAskEscalation"] {
+  if (askReq?.route !== "human_attention" || !askReq.askId) return undefined;
+  return {
+    askId: askReq.askId,
+    question: askReq.question,
+    options: askReq.options,
   };
 }
