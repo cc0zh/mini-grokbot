@@ -182,7 +182,10 @@ async function verifyBudgetAndPosition2Stability(root, fixture) {
     // Use Secretary turn so both repo & global skills enter the 1,500-token catalog competition
     const turn1 = await api("/api/v1/desk/sessions/secretary/messages", {
       method: "POST",
-      body: { submissionId: randomUUID(), text: "BUDGET_TURN_1 核对技能索引预算与顺序" },
+      body: {
+        submissionId: randomUUID(),
+        text: "BUDGET_TURN_1 核对技能索引预算与顺序",
+      },
     });
     assert.equal(turn1.status, 200);
     await pollUntil("budget secretary turn 1", async () => {
@@ -216,7 +219,10 @@ async function verifyBudgetAndPosition2Stability(root, fixture) {
 
     const turn2 = await api("/api/v1/desk/sessions/secretary/messages", {
       method: "POST",
-      body: { submissionId: randomUUID(), text: "BUDGET_TURN_2 验证跨轮 Position 2 零漂移" },
+      body: {
+        submissionId: randomUUID(),
+        text: "BUDGET_TURN_2 验证跨轮 Position 2 零漂移",
+      },
     });
     assert.equal(turn2.status, 200);
     await pollUntil("budget secretary turn 2", async () => {
@@ -476,10 +482,18 @@ export default async function verifySkillV0Benchmark() {
       "Use scripts/run.mjs after activation.",
     ].join("\n"),
   );
-  await mkdir(join(globalRunnerDir, "references", ".hidden"), { recursive: true });
-  await mkdir(join(globalRunnerDir, "references", "node_modules", "pkg"), { recursive: true });
-  await mkdir(join(globalRunnerDir, "scripts", ".hidden-dir"), { recursive: true });
-  await mkdir(join(globalRunnerDir, "scripts", "node_modules"), { recursive: true });
+  await mkdir(join(globalRunnerDir, "references", ".hidden"), {
+    recursive: true,
+  });
+  await mkdir(join(globalRunnerDir, "references", "node_modules", "pkg"), {
+    recursive: true,
+  });
+  await mkdir(join(globalRunnerDir, "scripts", ".hidden-dir"), {
+    recursive: true,
+  });
+  await mkdir(join(globalRunnerDir, "scripts", "node_modules"), {
+    recursive: true,
+  });
   await writeFile(join(globalRunnerDir, "references", "guide.md"), "GUIDE_CONTENT_ALPHA\n", "utf8");
   await writeFile(
     join(globalRunnerDir, "references", "helper.mjs"),
@@ -554,6 +568,7 @@ export default async function verifySkillV0Benchmark() {
     compactionInputs: [],
     pendingSecAction: null,
     pendingWorkerOps: [],
+    pendingOpsByTag: new Map(),
     currentWorkerTag: null,
   };
 
@@ -566,7 +581,9 @@ export default async function verifySkillV0Benchmark() {
 
     if (allText.includes("<memory-compaction-input")) {
       captured.compactionInputs.push(allText);
-      await sseText(res, JSON.stringify({ noop: true, candidates: [] }), { model });
+      await sseText(res, JSON.stringify({ noop: true, candidates: [] }), {
+        model,
+      });
       return;
     }
 
@@ -588,14 +605,36 @@ export default async function verifySkillV0Benchmark() {
       return;
     }
 
+    const TRACKED_WORKER_TAGS = [
+      "TAG_DISPATCHED_WORKER",
+      "TAG_DAG_NODE_A",
+      "TAG_DAG_NODE_B",
+      "TAG_RUNNER_INIT",
+      "TAG_RUNNER_OP",
+      "TAG_REUSE_T1",
+      "TAG_REUSE_T2",
+      "TAG_REUSE_DIRECT",
+      "TAG_REUSE_SPAWN",
+      "TAG_SUBAGENT_INHERIT",
+      "请完成核查",
+    ];
+    const matchedTag = TRACKED_WORKER_TAGS.find((tag) => lastUser.includes(tag)) ?? null;
+
     if (lastMsg?.role === "tool") {
-      if (captured.currentWorkerTag) {
-        const list = captured.toolOutputsByTag.get(captured.currentWorkerTag) ?? [];
+      const effectiveTag = matchedTag ?? captured.currentWorkerTag;
+      if (effectiveTag) {
+        const list = captured.toolOutputsByTag.get(effectiveTag) ?? [];
         for (let i = msgs.length - 1; i >= 0; i -= 1) {
           if (msgs[i]?.role !== "tool") break;
           list.push(JSON.parse(readMsgText(msgs[i])));
         }
-        captured.toolOutputsByTag.set(captured.currentWorkerTag, list);
+        captured.toolOutputsByTag.set(effectiveTag, list);
+      }
+      const tagQueue = effectiveTag ? captured.pendingOpsByTag.get(effectiveTag) : null;
+      if (tagQueue && tagQueue.length > 0) {
+        const nextOp = tagQueue.shift();
+        await sseToolCalls(res, [nextOp], { model });
+        return;
       }
       if (captured.pendingWorkerOps.length > 0) {
         const nextOp = captured.pendingWorkerOps.shift();
@@ -613,19 +652,16 @@ export default async function verifySkillV0Benchmark() {
       lastUser,
       rawLastUser: readMsgText(rawLastUser),
     };
-    for (const tag of [
-      "TAG_DISPATCHED_WORKER",
-      "TAG_DAG_NODE_A",
-      "TAG_DAG_NODE_B",
-      "TAG_RUNNER_INIT",
-      "TAG_RUNNER_OP",
-      "请完成核查",
-    ]) {
-      if (lastUser.includes(tag)) {
-        captured.workerRequestsByTag.set(tag, entry);
-        captured.currentWorkerTag = tag;
-        break;
-      }
+    if (matchedTag) {
+      captured.workerRequestsByTag.set(matchedTag, entry);
+      captured.currentWorkerTag = matchedTag;
+    }
+
+    const initialTagQueue = matchedTag ? captured.pendingOpsByTag.get(matchedTag) : null;
+    if (initialTagQueue && initialTagQueue.length > 0) {
+      const op = initialTagQueue.shift();
+      await sseToolCalls(res, [op], { model });
+      return;
     }
 
     if (captured.pendingWorkerOps.length > 0) {
@@ -846,7 +882,14 @@ export default async function verifySkillV0Benchmark() {
               promptTemplate: "TAG_DAG_NODE_B 执行节点B核查",
             },
           ],
-          edges: [{ kind: "next", edgeId: "e-ab", fromNodeId: "node-a", toNodeId: "node-b" }],
+          edges: [
+            {
+              kind: "next",
+              edgeId: "e-ab",
+              fromNodeId: "node-a",
+              toNodeId: "node-b",
+            },
+          ],
         },
       },
     };
@@ -898,7 +941,9 @@ export default async function verifySkillV0Benchmark() {
     const wLead = wLeadRes.body;
 
     const rawLeadingText = "/skill:a /skill:b 请完成核查";
-    const leadTurnRes = await service.desk.sendMessage(wLead.id, { text: rawLeadingText });
+    const leadTurnRes = await service.desk.sendMessage(wLead.id, {
+      text: rawLeadingText,
+    });
     assert.equal(leadTurnRes.status, 200);
     await waitWorkerSettled(wLead.id, null);
 
@@ -1002,11 +1047,17 @@ export default async function verifySkillV0Benchmark() {
       { name: "activate_skill", arguments: { name: "global-runner" } },
       {
         name: "activate_skill",
-        arguments: { name: "global-runner", resourcePath: "references/guide.md" },
+        arguments: {
+          name: "global-runner",
+          resourcePath: "references/guide.md",
+        },
       },
       {
         name: "activate_skill",
-        arguments: { name: "global-runner", resourcePath: "../outside/secret.txt" },
+        arguments: {
+          name: "global-runner",
+          resourcePath: "../outside/secret.txt",
+        },
       },
       {
         name: "activate_skill",
@@ -1014,7 +1065,10 @@ export default async function verifySkillV0Benchmark() {
       },
       {
         name: "activate_skill",
-        arguments: { name: "global-runner", resourcePath: escapingRefResourcePath },
+        arguments: {
+          name: "global-runner",
+          resourcePath: escapingRefResourcePath,
+        },
       },
     ]);
 
@@ -1118,7 +1172,155 @@ export default async function verifySkillV0Benchmark() {
     assert.equal(lastCompactInput.includes('name="echo-body"'), false);
     assert(lastCompactInput.includes("审批阈值规范"));
 
-    console.log("skill-v0-benchmark: all 8 skill v0 scenarios PASS");
+    // =========================================================================
+    // Scenario 9: Reused Coworker Incremental Skills (0% Pos-2 Drift),
+    // Direct Human /skill:<global>, and spawn_subagent Skill Inheritance
+    // =========================================================================
+    const reuseTopicRes = await api("/api/v1/desk/topics", {
+      method: "POST",
+      body: {
+        title: "Skill Reuse & Subagent Topic",
+        workspacePath: wsMain,
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+        autoDispatch: true,
+      },
+    });
+    assert.equal(reuseTopicRes.status, 201);
+    const topicReuse = reuseTopicRes.body;
+
+    // 9A: Turn 1 dispatches Coworker with NO global skills
+    captured.pendingSecAction = {
+      name: "dispatch_worker",
+      arguments: {
+        topicId: topicReuse.id,
+        brief: "多轮复用技能测试",
+        prompt: "TAG_REUSE_T1 首轮不挂载全局技能",
+      },
+    };
+    const secReuse1 = await api("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      body: { submissionId: randomUUID(), text: "首轮常规派单" },
+    });
+    assert.equal(secReuse1.status, 200);
+    const reusedWorkerSnap = await pollUntil("reuse worker turn 1 settled", async () => {
+      const deskSnap = service.desk.getDeskSnapshot();
+      const topicView = deskSnap.topics.find((t) => t.id === topicReuse.id);
+      const workers = topicView?.workers ?? [];
+      if (workers.length === 0) return null;
+      const snap = service.desk.getSessionSnapshot(workers[0].id);
+      return snap?.latestRun?.status === "completed" ? snap : null;
+    });
+    const reusedWorkerId = reusedWorkerSnap.session.id;
+    const reuseReq1 = captured.workerRequestsByTag.get("TAG_REUSE_T1");
+    assert(reuseReq1, "expected TAG_REUSE_T1 worker request");
+    const reusePos2Hash1 = sha256Text(reuseReq1.pos2);
+    assert.equal(reuseReq1.pos2.includes("global-dag-a"), false);
+
+    await pollUntil("secretary idle after reuse turn 1", async () => {
+      const s = await api("/api/v1/desk/sessions/secretary");
+      return s.status === 200 && s.body.latestRun?.status === "completed" ? s.body : null;
+    });
+
+    // 9B: Turn 2 reuses SAME workerSessionId with newly assigned global skill ["global-dag-a"]
+    captured.pendingOpsByTag.set("TAG_REUSE_T2", [
+      { name: "activate_skill", arguments: { name: "global-dag-a" } },
+    ]);
+    const prevReuseRun1 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
+    captured.pendingSecAction = {
+      name: "dispatch_worker",
+      arguments: {
+        topicId: topicReuse.id,
+        workerSessionId: reusedWorkerId,
+        brief: "复用同事追加全局技能",
+        prompt: "TAG_REUSE_T2 第二轮复用并激活新指派全局技能",
+        skills: ["global-dag-a"],
+      },
+    };
+    const secReuse2 = await api("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      body: {
+        submissionId: randomUUID(),
+        text: "复用刚才同事并追加 global-dag-a",
+      },
+    });
+    assert.equal(secReuse2.status, 200);
+    await waitWorkerSettled(reusedWorkerId, prevReuseRun1);
+
+    const reuseReq2 = captured.workerRequestsByTag.get("TAG_REUSE_T2");
+    assert(reuseReq2, "expected TAG_REUSE_T2 worker request");
+    assert.equal(
+      sha256Text(reuseReq2.pos2),
+      reusePos2Hash1,
+      "Reused worker Position-2 prefix hash must stay 0.00% drift across incremental skill assignment",
+    );
+    assert(
+      reuseReq2.rawLastUser.includes('name="global-dag-a"'),
+      "Newly assigned global skill must be surfaced in turn tail block",
+    );
+    const reuseT2Outputs = captured.toolOutputsByTag.get("TAG_REUSE_T2") ?? [];
+    assert.equal(reuseT2Outputs.length, 1);
+    assert.equal(reuseT2Outputs[0].ok, true);
+    assert.equal(reuseT2Outputs[0].name, "global-dag-a");
+
+    // 9C: Turn 3 human directly chats /skill:global-extra on reused Coworker
+    const prevReuseRun2 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
+    const rawDirectGlobal = "/skill:global-extra TAG_REUSE_DIRECT 人类直聊追加全局技能";
+    const directRes = await service.desk.sendMessage(reusedWorkerId, {
+      text: rawDirectGlobal,
+    });
+    assert.equal(directRes.status, 200);
+    await waitWorkerSettled(reusedWorkerId, prevReuseRun2);
+
+    const reuseReq3 = captured.workerRequestsByTag.get("TAG_REUSE_DIRECT");
+    assert(reuseReq3, "expected TAG_REUSE_DIRECT worker request");
+    assert.equal(
+      sha256Text(reuseReq3.pos2),
+      reusePos2Hash1,
+      "Direct human /skill:<global> must preserve 0.00% Position-2 hash drift",
+    );
+    assert(reuseReq3.rawLastUser.includes('<skill name="global-extra" origin="global">'));
+    const directSavedMsg = service.desk.store
+      .listMessages(reusedWorkerId)
+      .find((m) => m.author === "user" && m.text.includes("TAG_REUSE_DIRECT"));
+    assert.equal(directSavedMsg?.text, rawDirectGlobal);
+
+    // 9D: Turn 4 parent Coworker spawns scout subagent -> inherits parent's assigned skills, blocks global-noise
+    captured.pendingOpsByTag.set("TAG_REUSE_SPAWN", [
+      {
+        name: "spawn_subagent",
+        arguments: {
+          mode: "scout",
+          brief: "子代理技能继承核查",
+          prompt: "TAG_SUBAGENT_INHERIT 核查父会话继承技能",
+        },
+      },
+    ]);
+    captured.pendingOpsByTag.set("TAG_SUBAGENT_INHERIT", [
+      { name: "activate_skill", arguments: { name: "global-dag-a" } },
+      { name: "activate_skill", arguments: { name: "global-noise" } },
+    ]);
+    const prevReuseRun3 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
+    const spawnTurnRes = await service.desk.sendMessage(reusedWorkerId, {
+      text: "TAG_REUSE_SPAWN 派生子代理验证技能继承",
+    });
+    assert.equal(spawnTurnRes.status, 200);
+    await waitWorkerSettled(reusedWorkerId, prevReuseRun3);
+
+    const spawnOutputs = captured.toolOutputsByTag.get("TAG_REUSE_SPAWN") ?? [];
+    assert.equal(spawnOutputs.length, 1);
+    assert.equal(spawnOutputs[0].accepted, true);
+    const childSubagentId = spawnOutputs[0].subagentSessionId;
+    assert(childSubagentId);
+    await waitWorkerSettled(childSubagentId, null);
+
+    const subagentOutputs = captured.toolOutputsByTag.get("TAG_SUBAGENT_INHERIT") ?? [];
+    assert.equal(subagentOutputs.length, 2);
+    const subOk = subagentOutputs.find((o) => o.ok === true);
+    const subBlocked = subagentOutputs.find((o) => o.ok === false);
+    assert.equal(subOk?.name, "global-dag-a");
+    assert.equal(subBlocked?.code, "skill_not_found");
+
+    console.log("skill-v0-benchmark: all 9 skill v0 scenarios PASS");
   } finally {
     await service.close();
     await fixture.close();

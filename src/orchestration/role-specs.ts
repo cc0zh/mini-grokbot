@@ -28,6 +28,7 @@ import {
   FailurePolicy,
   type RoleCapabilities,
 } from "../governance/execution-policies.js";
+import { SkillPolicy } from "../governance/skill-policy.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
@@ -598,6 +599,10 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         workflowRunId: loaded.workflowRunId,
         askRequest: null,
       };
+      const turnLeadingSkills = SkillPolicy.parseLeadingSkillInvocations(turn.inputText).skillNames;
+      if (turnLeadingSkills.length > 0) {
+        ctx.skillSessions?.assignSkills(loaded.worker.id, turnLeadingSkills);
+      }
       const dataSkills = prepareDataTurnSkills(ctx.skillSessions, {
         threadId: loaded.worker.id,
         executionRootDir: loaded.executionRootDir,

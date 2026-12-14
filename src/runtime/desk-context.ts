@@ -28,6 +28,7 @@ import {
 } from "../contracts/index.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
+import { SkillPolicy } from "../governance/skill-policy.js";
 import {
   buildSituationXml,
   escapeXmlAttr,
@@ -714,6 +715,12 @@ export function buildWorkerUserPrompt(input: {
       ? { activatedGlobalSkillDirs: input.activatedGlobalSkillDirs }
       : {}),
   });
+  const frozenXml = input.availableSkillsXml ?? "";
+  const deltaSkills = (input.loadedSkills ?? []).filter(
+    (s) => !frozenXml.includes(`name="${escapeXmlAttr(s.name)}"`),
+  );
+  const deltaSkillsXml =
+    deltaSkills.length > 0 ? SkillPolicy.formatSkillCatalogXml(deltaSkills) : "";
   const taskSection = `<task>${escapePromptData(expanded.displayText)}</task>`;
 
   const envelope = assemblePromptEnvelope({
@@ -730,6 +737,7 @@ export function buildWorkerUserPrompt(input: {
       checkpointsXml,
       staleReadsXml,
       workerContextXml,
+      deltaSkillsXml,
       ...expanded.skillBlocks,
       taskSection,
     ],

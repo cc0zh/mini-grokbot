@@ -21,6 +21,10 @@ export const EMPTY_SKILL_CATALOG: FrozenSkillCatalog = Object.freeze({
 export class SkillSessionManager {
   private readonly assignedSkillsByThread = new Map<string, readonly string[]>();
   private readonly frozenCatalogByThread = new Map<string, FrozenSkillCatalog>();
+  private readonly activeDataCatalogByThread = new Map<
+    string,
+    { readonly key: string; readonly catalog: FrozenSkillCatalog }
+  >();
   private readonly activatedGlobalDirsByThread = new Map<string, Set<string>>();
 
   assignSkills(threadId: string, skills: readonly string[] | undefined): readonly string[] {
@@ -53,26 +57,55 @@ export class SkillSessionManager {
     return catalog;
   }
 
+  resolveDataCatalogs(
+    threadId: string,
+    workspaceRoot: string | null,
+    explicitSkills: readonly string[] | undefined,
+    skillRuntime: SkillRuntimePort | undefined,
+  ): {
+    readonly frozenAvailableSkillsXml: string;
+    readonly activeCatalog: FrozenSkillCatalog;
+  } {
+    const assignedSkills = SkillPolicy.mergeSkillNames(
+      explicitSkills,
+      this.assignedSkillsByThread.get(threadId),
+    );
+    const cacheKey = `${workspaceRoot ?? ""}\0${assignedSkills.join(",")}`;
+    const cachedActive = this.activeDataCatalogByThread.get(threadId);
+    const activeCatalog =
+      cachedActive && cachedActive.key === cacheKey
+        ? cachedActive.catalog
+        : skillRuntime
+          ? skillRuntime.resolveDataPlaneCatalog({
+              workspaceRoot,
+              ...(assignedSkills.length > 0 ? { assignedSkills } : {}),
+            })
+          : EMPTY_SKILL_CATALOG;
+    if (!cachedActive || cachedActive.key !== cacheKey) {
+      this.activeDataCatalogByThread.set(threadId, {
+        key: cacheKey,
+        catalog: activeCatalog,
+      });
+    }
+    let frozen = this.frozenCatalogByThread.get(threadId);
+    if (!frozen) {
+      frozen = activeCatalog;
+      this.frozenCatalogByThread.set(threadId, frozen);
+    }
+    return {
+      frozenAvailableSkillsXml: frozen.availableSkillsXml,
+      activeCatalog,
+    };
+  }
+
   getOrFreezeDataCatalog(
     threadId: string,
     workspaceRoot: string | null,
     explicitSkills: readonly string[] | undefined,
     skillRuntime: SkillRuntimePort | undefined,
   ): FrozenSkillCatalog {
-    const existing = this.frozenCatalogByThread.get(threadId);
-    if (existing) return existing;
-    const assignedSkills = SkillPolicy.mergeSkillNames(
-      explicitSkills,
-      this.assignedSkillsByThread.get(threadId),
-    );
-    const catalog = skillRuntime
-      ? skillRuntime.resolveDataPlaneCatalog({
-          workspaceRoot,
-          ...(assignedSkills.length > 0 ? { assignedSkills } : {}),
-        })
-      : EMPTY_SKILL_CATALOG;
-    this.frozenCatalogByThread.set(threadId, catalog);
-    return catalog;
+    return this.resolveDataCatalogs(threadId, workspaceRoot, explicitSkills, skillRuntime)
+      .activeCatalog;
   }
 
   getActivatedGlobalSkillDirs(threadId: string): Set<string> {
@@ -156,7 +189,7 @@ export function prepareDataTurnSkills(
     };
   }
   const effectiveWsRoot = input.executionRootDir ?? input.topicWorkspacePath;
-  const skillCatalog = skillSessions.getOrFreezeDataCatalog(
+  const { frozenAvailableSkillsXml, activeCatalog } = skillSessions.resolveDataCatalogs(
     input.threadId,
     effectiveWsRoot,
     input.explicitSkills ?? undefined,
@@ -164,11 +197,11 @@ export function prepareDataTurnSkills(
   );
   const activatedGlobalSkillDirs = skillSessions.getActivatedGlobalSkillDirs(input.threadId);
   return {
-    skillCatalog,
+    skillCatalog: activeCatalog,
     activatedGlobalSkillDirs,
     promptFields: {
-      availableSkillsXml: skillCatalog.availableSkillsXml,
-      loadedSkills: skillCatalog.skills,
+      availableSkillsXml: frozenAvailableSkillsXml,
+      loadedSkills: activeCatalog.skills,
       activatedGlobalSkillDirs,
     },
   };
