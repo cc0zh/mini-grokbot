@@ -25,7 +25,9 @@ import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { LiveHandleRegistry } from "../../../dist/orchestration/live-handles.js";
 import { resolveRoleSpec } from "../../../dist/orchestration/role-specs.js";
 import {
+  buildScheduleDigestInput,
   computeNextRunAt,
+  evaluateSchedule,
   parseRecurringCadence,
 } from "../../../dist/orchestration/schedule-runner.js";
 import { deliverSignal, steerWorkerOp } from "../../../dist/orchestration/session-mailbox.js";
@@ -1124,7 +1126,121 @@ async function verifyFailSafeToolGateAndStrictSchemas() {
   );
 }
 
+function verifyScheduleDigestIsolationAndWorkerBinding() {
+  runProperty(
+    "schedule-digest-isolation-and-worker-binding",
+    16,
+    (rng, idx) => ({
+      suffix: `${idx}-${Math.floor(rng() * 10_000)}`,
+      fileBody: `metric=${Math.floor(rng() * 100_000)}\n`,
+    }),
+    (s) => {
+      const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-sched-a2-"));
+      try {
+        const wsDir = join(dir, "ws");
+        mkdirSync(join(wsDir, ".desk", "memory"), { recursive: true });
+        writeFileSync(join(wsDir, ".gitignore"), "ignored.log\n", "utf8");
+        writeFileSync(join(wsDir, "ignored.log"), "init\n", "utf8");
+        writeFileSync(join(wsDir, "app.txt"), "baseline\n", "utf8");
+
+        const db = openDatabase(join(dir, "sched.sqlite"));
+        const store = new DeskStore(db);
+        store.ensureSecretarySession();
+        const topic = store.createTopic({
+          title: `Patrol-${s.suffix}`,
+          workspacePath: wsDir,
+          autoDispatch: true,
+        });
+        const otherWorker = store.createWorkerSession({
+          topicId: topic.id,
+          name: "OtherWorker",
+        });
+        const sched = store.createSchedule({
+          topicId: topic.id,
+          workerSessionId: null,
+          kind: "recurring",
+          cronExpr: "every:1h",
+          taskPrompt: `巡检-${s.suffix}`,
+        });
+
+        // 1st evaluation binds a patrol worker
+        const d1 = buildScheduleDigestInput(store, sched);
+        const eval1 = evaluateSchedule(store, { scheduleId: sched.id, digestInput: d1 });
+        assert.equal(eval1.executed, true);
+        assert.equal(eval1.changed, true);
+        assert(eval1.workerSessionId);
+        const boundId = eval1.workerSessionId;
+        const boundSched = store.getSchedule(sched.id);
+        assert.equal(boundSched?.workerSessionId, boundId);
+
+        // Bound patrol worker's own receipt + agent_inferred memory + ignored/mirror files must NOT change digest
+        store.saveWorkerReceipt(
+          boundId,
+          { status: "done", summary: `patrol done ${s.suffix}` },
+          "done",
+        );
+        store.memory.recordExperience({
+          topicId: topic.id,
+          summary: `Auto exp ${s.suffix}`,
+          detail: "compacted from patrol",
+          keywords: "patrol",
+        });
+        writeFileSync(join(wsDir, "ignored.log"), `changed-${s.suffix}\n`, "utf8");
+        writeFileSync(join(wsDir, "RULES.md"), `mirror-${s.suffix}\n`, "utf8");
+        writeFileSync(join(wsDir, "MEMORY.md"), `mirror-${s.suffix}\n`, "utf8");
+        writeFileSync(join(wsDir, ".desk", "memory", "RULES.md"), `desk-${s.suffix}\n`, "utf8");
+
+        const dAfterSelf = buildScheduleDigestInput(store, boundSched);
+        assert.equal(
+          dAfterSelf,
+          d1,
+          "own patrol receipt, agent_inferred memory, ignored and mirror files must not pollute digest",
+        );
+
+        // Owner memory, other worker receipt, and real business file MUST change digest
+        store.memory.createOwner({
+          scope: "topic",
+          topicId: topic.id,
+          kind: "rule",
+          summary: `Owner rule ${s.suffix}`,
+          detail: "must trigger",
+        });
+        const dAfterOwner = buildScheduleDigestInput(store, boundSched);
+        assert.notEqual(dAfterOwner, d1);
+
+        store.saveWorkerReceipt(
+          otherWorker.id,
+          { status: "done", summary: `other done ${s.suffix}` },
+          "done",
+        );
+        const dAfterOther = buildScheduleDigestInput(store, boundSched);
+        assert.notEqual(dAfterOther, dAfterOwner);
+
+        writeFileSync(join(wsDir, "app.txt"), s.fileBody, "utf8");
+        const dAfterFile = buildScheduleDigestInput(store, boundSched);
+        assert.notEqual(dAfterFile, dAfterOther);
+
+        // Dismissing the bound worker triggers clean rebind on next fire instead of worker_not_found
+        store.dismissCoworker(boundId);
+        const evalRebind = evaluateSchedule(store, {
+          scheduleId: sched.id,
+          digestInput: dAfterFile,
+        });
+        assert.equal(evalRebind.executed, true);
+        assert.equal(evalRebind.changed, true);
+        assert(evalRebind.workerSessionId && evalRebind.workerSessionId !== boundId);
+        assert.equal(store.getSchedule(sched.id)?.workerSessionId, evalRebind.workerSessionId);
+
+        db.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    },
+  );
+}
+
 export default async function verifyStatefulDstSimulation() {
   verifySeededStatefulDstLifecycle();
   await verifyFailSafeToolGateAndStrictSchemas();
+  verifyScheduleDigestIsolationAndWorkerBinding();
 }
