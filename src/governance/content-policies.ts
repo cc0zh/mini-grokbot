@@ -340,6 +340,20 @@ function synthesizeWorkerReceiptFromEvidence(input: {
   };
 
   const textReply = input.finalTurnText || input.lastAnyTurnText;
+  const evidenceSummary = [
+    changedFiles.length > 0 ? `已修改文件：${changedFiles.join(", ")}` : "",
+    verification ? `验证结果：${verification}` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
+  const waiting = buildWaitingUserReceiptOutcome({
+    topicTitle: input.topicTitle,
+    finalReply: textReply || evidenceSummary,
+    receiptEvidence,
+    ask: input.evidence.askRequest,
+  });
+  if (waiting) return waiting;
+
   if (input.status === "truncated") {
     const truncatedMeta = resolveTruncatedReceiptMeta(
       input.topicTitle,
@@ -363,20 +377,7 @@ function synthesizeWorkerReceiptFromEvidence(input: {
     };
   }
 
-  const evidenceSummary = [
-    changedFiles.length > 0 ? `已修改文件：${changedFiles.join(", ")}` : "",
-    verification ? `验证结果：${verification}` : "",
-  ]
-    .filter(Boolean)
-    .join("；");
   const finalReply = textReply || evidenceSummary;
-  const waiting = buildWaitingUserReceiptOutcome({
-    topicTitle: input.topicTitle,
-    finalReply,
-    receiptEvidence,
-    ask: input.evidence.askRequest,
-  });
-  if (waiting) return waiting;
   if (!finalReply) {
     throw new Error("model_error: empty_model_response");
   }

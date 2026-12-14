@@ -3,6 +3,7 @@ import {
   type AskRelayState,
   createInitialAskRelayState,
   decideAskRoute,
+  projectLiveAskRelayState,
   transitionAskRelay,
 } from "../../../dist/governance/ask-relay-kernel.js";
 
@@ -24,9 +25,12 @@ interface World {
   cancelsLeft: number;
   inFlightSecretary: InFlightSecretaryAction[];
   inFlightHuman: InFlightHumanDecision[];
+  hasStaleReviewCard: boolean;
   staleAccepted: boolean;
   mustAskHumanViolated: boolean;
   finishedWhileBlocked: boolean;
+  validSecretaryRejected: boolean;
+  earlyHumanResolveAccepted: boolean;
 }
 
 interface ExploreConfig {
@@ -63,9 +67,12 @@ function keyOf(w: World): string {
     w.cancelsLeft,
     sec,
     hum,
+    w.hasStaleReviewCard ? 1 : 0,
     w.staleAccepted ? 1 : 0,
     w.mustAskHumanViolated ? 1 : 0,
     w.finishedWhileBlocked ? 1 : 0,
+    w.validSecretaryRejected ? 1 : 0,
+    w.earlyHumanResolveAccepted ? 1 : 0,
   ].join("|");
 }
 
@@ -77,6 +84,13 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
   const out: [string, World][] = [];
   const k = w.kernel;
   const terminal = k.workerPhase === "done" || k.workerPhase === "canceled";
+
+  // 0. Optional residual non-blocking READY_FOR_REVIEW card from a prior completed turn
+  if (!terminal && !w.hasStaleReviewCard && k.workerPhase === "running" && k.activeAsk === null) {
+    const next = cloneWorld(w);
+    next.hasStaleReviewCard = true;
+    out.push(["residual_ready_for_review", next]);
+  }
 
   // 1. Worker ask actions (normal relay, mustAskHuman, and optional non-secretary owner)
   if (!terminal && w.asksIssued < cfg.maxAsks) {
@@ -128,6 +142,28 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
     }
   }
 
+  // 1b. Settle deferred human_attention ask atomically at turn completion; probe premature human resolve
+  if (k.workerPhase === "running" && k.activeAsk?.status === "pending_human_settle") {
+    const settleNext = cloneWorld(w);
+    const settleRes = transitionAskRelay(settleNext.kernel, { type: "worker_settle_ask" });
+    if (settleRes.accepted) {
+      settleNext.kernel = settleRes.next;
+      out.push(["worker_settle_ask", settleNext]);
+    }
+    for (const decision of ["approve", "cancel"] as const) {
+      const probe = transitionAskRelay(k, {
+        type: "human_resolve",
+        askId: k.activeAsk.askId,
+        decision,
+      });
+      if (probe.accepted) {
+        const bad = cloneWorld(w);
+        bad.earlyHumanResolveAccepted = true;
+        out.push([`probe_early_human_${decision}(#${k.activeAsk.askId})`, bad]);
+      }
+    }
+  }
+
   // 2. Secretary observes pending relay and queues async answer / escalate
   const activeForSecretary = k.activeAsk;
   if (
@@ -173,6 +209,51 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
       askId: act.askId,
       expectedEpoch: act.expectedEpoch,
     });
+    if (!shouldBeStale && next.kernel.activeAsk !== null) {
+      const liveOpenItems = [
+        ...(next.hasStaleReviewCard
+          ? [
+              {
+                status: "open",
+                type: "READY_FOR_REVIEW" as const,
+                workerSessionId: "worker-1",
+                payload: { summary: "previous turn review" },
+              },
+            ]
+          : []),
+        ...(next.kernel.openAttention
+          ? [
+              {
+                status: "open",
+                type: "NEED_DECISION" as const,
+                workerSessionId: "worker-1",
+                payload: { summary: "escalated" },
+              },
+            ]
+          : []),
+      ];
+      const projected = projectLiveAskRelayState({
+        workerId: "worker-1",
+        workerState: "waiting_user",
+        currentEpoch: next.kernel.epoch,
+        openAttentionItems: liveOpenItems,
+        targetRelay: {
+          workerEpoch: next.kernel.activeAsk.epoch,
+          status:
+            next.kernel.activeAsk.status === "pending_secretary"
+              ? "pending_secretary"
+              : "escalated_human",
+        },
+      });
+      const liveRes = transitionAskRelay(projected, {
+        type: act.kind,
+        askId: 1,
+        expectedEpoch: act.expectedEpoch,
+      });
+      if (!liveRes.accepted) {
+        next.validSecretaryRejected = true;
+      }
+    }
     next.kernel = res.next;
     if (shouldBeStale && res.accepted) {
       next.staleAccepted = true;
@@ -252,6 +333,12 @@ function violation(w: World, outgoingCount: number): string | null {
   if (w.mustAskHumanViolated) return "SAFETY: mustAskHuman=true routed to waiting_secretary";
   if (w.staleAccepted) return "SAFETY: stale/wrong-epoch secretary or human action was accepted";
   if (w.finishedWhileBlocked) return "SAFETY: worker_finish accepted while blocked on ask";
+  if (w.validSecretaryRejected) {
+    return "SAFETY: valid secretary action rejected despite only non-blocking READY_FOR_REVIEW";
+  }
+  if (w.earlyHumanResolveAccepted) {
+    return "SAFETY: human_resolve accepted before worker_settle_ask";
+  }
   if (k.mailboxPending && k.openAttention) {
     return "SAFETY: mailboxPending and openAttention are both true";
   }
@@ -265,11 +352,11 @@ function violation(w: World, outgoingCount: number): string | null {
       return "SAFETY: waiting_human state inconsistent with activeAsk/attention/mailbox";
     }
   }
-  if (
-    k.workerPhase === "running" &&
-    (k.activeAsk !== null || k.mailboxPending || k.openAttention)
-  ) {
-    return "SAFETY: running worker still holds activeAsk/mailboxPending/openAttention";
+  if (k.workerPhase === "running") {
+    const validAsk = k.activeAsk === null || k.activeAsk.status === "pending_human_settle";
+    if (!validAsk || k.mailboxPending || k.openAttention) {
+      return "SAFETY: running worker exposed openAttention/mailboxPending or invalid activeAsk";
+    }
   }
   if (k.workerPhase === "done" || k.workerPhase === "canceled") {
     if (k.activeAsk !== null || k.mailboxPending || k.openAttention) {
@@ -292,9 +379,12 @@ function explore(cfg: ExploreConfig): { states: number; counterexample?: string 
     cancelsLeft: cfg.maxCancels,
     inFlightSecretary: [],
     inFlightHuman: [],
+    hasStaleReviewCard: false,
     staleAccepted: false,
     mustAskHumanViolated: false,
     finishedWhileBlocked: false,
+    validSecretaryRejected: false,
+    earlyHumanResolveAccepted: false,
   };
   const parent = new Map<string, [prevKey: string, label: string] | null>([[keyOf(init), null]]);
   let frontier: World[] = [init];

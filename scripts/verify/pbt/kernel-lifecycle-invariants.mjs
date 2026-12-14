@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
+import {
+  projectLiveAskRelayState,
+  transitionAskRelay,
+} from "../../../dist/governance/ask-relay-kernel.js";
 import { ReceiptSynthesisPolicy } from "../../../dist/governance/content-policies.js";
 import {
   AttentionPolicy,
@@ -352,6 +356,137 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
         decision,
         s.humanActive ? "deny" : s.autoDispatch ? "allow" : "require_approval",
       );
+
+      // A1: non-blocking READY_FOR_REVIEW must not force waiting_human on pending_secretary ask
+      const nonBlockingProjected = projectLiveAskRelayState({
+        workerId: s.workerId,
+        workerState: "waiting_user",
+        currentEpoch: 3,
+        openAttentionItems: [
+          {
+            status: "open",
+            type: "READY_FOR_REVIEW",
+            workerSessionId: s.workerId,
+            payload: { summary: "prior turn" },
+          },
+        ],
+        targetRelay: { workerEpoch: 3, status: "pending_secretary" },
+      });
+      assert.equal(nonBlockingProjected.workerPhase, "waiting_secretary");
+      assert.equal(nonBlockingProjected.openAttention, false);
+      assert.equal(
+        transitionAskRelay(nonBlockingProjected, {
+          type: "secretary_answer",
+          askId: 1,
+          expectedEpoch: 3,
+        }).accepted,
+        true,
+      );
+
+      const blockingProjected = projectLiveAskRelayState({
+        workerId: s.workerId,
+        workerState: "waiting_user",
+        currentEpoch: 3,
+        openAttentionItems: [
+          {
+            status: "open",
+            type: "NEED_DECISION",
+            workerSessionId: s.workerId,
+            payload: { summary: "blocking" },
+          },
+        ],
+        targetRelay: { workerEpoch: 3, status: "pending_secretary" },
+      });
+      assert.equal(blockingProjected.workerPhase, "waiting_human");
+      assert.equal(blockingProjected.openAttention, true);
+
+      // A4: deferred human_attention NEED_DECISION settles atomically with attention_updated
+      const caps = resolveRoleSpec("coworker").capabilities;
+      const deferredReduction = TurnKernel.reduceTurnCompletion(
+        {
+          threadId: s.workerId,
+          sessionKind: "coworker",
+          runId: "run-ask",
+          currentEpoch: 4,
+          ownerKind: "secretary",
+          capabilities: caps,
+          topicId: "topic-1",
+          topicTitle: "Topic",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "task",
+          receipt: {
+            status: "waiting_user",
+            summary: "[Topic] Q",
+            needs_user_input: "Q",
+          },
+          checkpointId: null,
+          needsMirrorSync: false,
+          escalated: true,
+          decisionOptions: ["A", "B"],
+          blockedToolAttempts: [],
+          childDispatches: [],
+          createdAttentionId: null,
+          humanAskEscalation: { askId: "ask_1234", question: "Q", options: ["A", "B"] },
+        },
+        "2026-12-14T00:00:00.000Z",
+      );
+      assert.equal(deferredReduction.attentionPlan?.create?.type, "NEED_DECISION");
+      assert.equal(deferredReduction.attentionPlan?.create?.payload.summary, "[ask_1234] Q");
+      assert(
+        deferredReduction.effects.some(
+          (e) => e.type === "emit_desk_update" && e.reason === "attention_updated",
+        ),
+      );
+      const relayOnlyReduction = TurnKernel.reduceTurnCompletion(
+        {
+          threadId: s.workerId,
+          sessionKind: "coworker",
+          runId: "run-ask-relay",
+          currentEpoch: 4,
+          ownerKind: "secretary",
+          capabilities: caps,
+          topicId: "topic-1",
+          topicTitle: "Topic",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "task",
+          receipt: {
+            status: "waiting_user",
+            summary: "[Topic] Q",
+            needs_user_input: "Q",
+          },
+          checkpointId: null,
+          needsMirrorSync: false,
+          escalated: true,
+          blockedToolAttempts: [],
+          childDispatches: [],
+          createdAttentionId: null,
+        },
+        "2026-12-14T00:00:00.000Z",
+      );
+      assert.equal(relayOnlyReduction.attentionPlan?.create ?? null, null);
+      const truncatedAskOutcome = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
+        topicTitle: "Topic",
+        status: "truncated",
+        finalTurnText: "",
+        lastAnyTurnText: "",
+        errorMessage: "llm_turn_budget_exceeded",
+        evidence: {
+          dispatchedWorkers: [],
+          changedFiles: [],
+          verificationNotes: [],
+          askRequest: {
+            askId: "ask_trunc",
+            route: "human_attention",
+            question: "Q",
+            options: ["A"],
+            receiptIds: [],
+            mustAskHuman: true,
+          },
+        },
+      });
+      assert.equal(truncatedAskOutcome.receipt.status, "waiting_user");
 
       const tick = SchedulePolicy.evaluateTick({
         schedule: {

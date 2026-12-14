@@ -41,7 +41,11 @@ import {
   resolveCallbackDispatchAllowancesInTx,
 } from "./empirical-settlement-ops.js";
 import { recallControlRulesForPromptInTx, resolveWorkerL1MemoryInTx } from "./memory-operations.js";
-import { extractAskRelayFromEvidence, resolveTurnParentNotice } from "./receipt-and-ask-ops.js";
+import {
+  extractAskRelayFromEvidence,
+  extractHumanAskEscalationFromEvidence,
+  resolveTurnParentNotice,
+} from "./receipt-and-ask-ops.js";
 import { buildControlPlaneToolBindings, buildDataPlaneToolBindings } from "./role-tool-bindings.js";
 import {
   commitPreparedTaskCompletionInTx,
@@ -207,6 +211,11 @@ export interface TranslatedRoleTurn {
     readonly question: string;
     readonly options: readonly string[];
     readonly receiptIds: readonly string[];
+  } | null;
+  readonly humanAskEscalation?: {
+    readonly askId: string;
+    readonly question: string;
+    readonly options: readonly string[];
   } | null;
   readonly escalated: boolean;
   readonly childDispatches: ReadonlyArray<{
@@ -514,6 +523,16 @@ function resolveWorkflowNodeSandboxMode(
     writeScope,
     skills,
   };
+}
+
+function resolveTopLevelHumanAskFields(
+  worker: WorkerSession,
+  workflowRunId: string | null,
+  effectiveAsk: EmpiricalTurnEvidence["askRequest"],
+): Pick<TranslatedRoleTurn, "humanAskEscalation"> {
+  if (worker.depth >= 2 || workflowRunId) return {};
+  const humanAskEscalation = extractHumanAskEscalationFromEvidence(effectiveAsk);
+  return humanAskEscalation ? { humanAskEscalation } : {};
 }
 
 function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec {
@@ -857,6 +876,11 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         preparedCompletion,
         ...(synthesized.decisionOptions ? { decisionOptions: synthesized.decisionOptions } : {}),
         ...(askRelay ? { askRelay } : {}),
+        ...resolveTopLevelHumanAskFields(
+          worker,
+          prepared.internalState.workflowRunId,
+          effectiveAsk,
+        ),
         escalated:
           worker.depth >= 2 ||
           Boolean(prepared.internalState.workflowRunId) ||

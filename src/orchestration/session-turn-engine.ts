@@ -335,6 +335,7 @@ function commitFencedTurnCompletion(params: {
         blockedToolAttempts: params.blockedToolAttempts,
         childDispatches: translated.childDispatches,
         createdAttentionId: translated.createdAttentionId,
+        humanAskEscalation: translated.humanAskEscalation,
         retryBudget: translated.retryBudget,
         inSessionFollowUp: translated.inSessionFollowUp,
       },
