@@ -220,7 +220,7 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
           className="desk-sb__fixed-item"
         >
           <Icon name="clock" size={14.5} />
-          <span className="desk-sb__fixed-label">定时巡检</span>
+          <span className="desk-sb__fixed-label">定时任务</span>
           {props.activeScheduleCount > 0 ? (
             <span className="desk-sb__pill tabular-nums">{props.activeScheduleCount}</span>
           ) : null}

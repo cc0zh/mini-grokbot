@@ -91,7 +91,7 @@ export function DiffPreviewBody({ diff }: { readonly diff: BranchDiffPreview }) 
           className="desk-wfp__verify"
         >
           <div className="desk-wfp__verify-head">
-            <span>门禁实证 · {verify.toolName}</span>
+            <span>验证输出 · {verify.toolName}</span>
             <Badge tone={verify.ok ? "green" : "red"}>{verify.ok ? "通过" : "未通过"}</Badge>
           </div>
           <pre className="desk-wfp__verify-pre desk-scroll">{verify.content || "(无输出)"}</pre>

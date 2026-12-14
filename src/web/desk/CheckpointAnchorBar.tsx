@@ -25,7 +25,7 @@ export interface CheckpointAnchorBarProps {
 
 function formatRewindPreviewHint(preview: DeskRewindPreview | null, loading: boolean): string {
   if (loading) return "正在计算回退差异预览…";
-  if (!preview) return "将非破坏性回退至此存档点快照，后续回合折叠为历史旁支（保留人类硬规矩）。";
+  if (!preview) return "将工作区与对话回退至此节点，后续记录自动折叠保留（不影响已设规则）。";
   const fileNames = preview.fileChanges
     .slice(0, 5)
     .map((f) => f.path.split("/").pop() ?? f.path)
@@ -34,7 +34,7 @@ function formatRewindPreviewHint(preview: DeskRewindPreview | null, loading: boo
     preview.fileChanges.length > 0
       ? `（${fileNames}${preview.fileChanges.length > 5 ? ` 等 ${preview.fileChanges.length} 个` : ""}）`
       : "";
-  return `预计变更恢复 ${preview.fileChanges.length} 个文件${fileSuffix}、折叠 ${preview.excludedMessageCount} 条后续消息（不物理删除，保留人类硬规矩）。`;
+  return `预计恢复 ${preview.fileChanges.length} 个文件${fileSuffix}、折叠 ${preview.excludedMessageCount} 条后续消息（不删除历史，不影响已设规则）。`;
 }
 
 export function CheckpointAnchorBar({

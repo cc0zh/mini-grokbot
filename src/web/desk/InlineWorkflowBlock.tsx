@@ -67,7 +67,7 @@ function CandidateBranchesDeck({
   return (
     <div data-testid={`workflow-compare-${run.id}`} className="ui-alpc__compare">
       <div className="ui-alpc__compare-head">
-        <span>候选分支实证对比（点文件名可在右侧查看行级 Diff）</span>
+        <span>方案对比（点击文件名可在右侧查看 Diff）</span>
       </div>
       <div className="ui-alpc__branches">
         {run.branches.map((branch, idx) => {
@@ -166,7 +166,7 @@ function SelectedNodeTray({
             <div className="ui-alpc__tray-meta tabular-nums">
               <span>分支 {st.branchKey}</span>
               <span>· {WORKFLOW_NODE_STATUS_LABEL[st.status]}</span>
-              {st.bounceCount > 0 ? <span>· 打回 {st.bounceCount} 次</span> : null}
+              {st.bounceCount > 0 ? <span>· 重试 {st.bounceCount} 次</span> : null}
             </div>
             {st.verifySummary ? <p className="ui-alpc__tray-line">{st.verifySummary}</p> : null}
             {st.errorMessage ? <p className="ui-alpc__tray-err">{st.errorMessage}</p> : null}

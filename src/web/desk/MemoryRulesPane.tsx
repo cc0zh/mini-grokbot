@@ -34,8 +34,8 @@ type ScopeFilter = "all" | "global" | "topic";
 
 const KIND_TABS: readonly (readonly [KindFilter, string])[] = [
   ["all", "全部"],
-  ["rule", "硬规矩"],
-  ["experience", "经验库"],
+  ["rule", "规则"],
+  ["experience", "经验"],
 ];
 
 const SCOPE_TABS: readonly (readonly [ScopeFilter, string])[] = [
@@ -105,7 +105,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
       setCreateDetail("");
       setCreateOpen(false);
     } catch {
-      setError("写入记忆失败，请检查项目选择与内容长度。");
+      setError("保存失败，请检查项目选择与内容长度。");
     }
   };
 
@@ -173,7 +173,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
             inputTestId="memory-search-input"
             value={props.searchQuery}
             onChange={(e) => props.onChangeSearchQuery(e.target.value)}
-            placeholder="全文检索规则与阶段经验…"
+            placeholder="搜索规则与经验…"
             className="desk-mrp__search"
           />
           <Button
@@ -221,14 +221,14 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
             checked={showSuperseded}
             onCheckedChange={setShowSuperseded}
             data-testid="memory-show-superseded-toggle"
-            label="显示历史替代"
+            label="包含已替换"
           />
         </div>
       </div>
 
       {deletedBackup ? (
         <div className="desk-mrp__undo">
-          <span>已撤回「{deletedBackup.summary.slice(0, 18)}」</span>
+          <span>已删除「{deletedBackup.summary.slice(0, 18)}」</span>
           <button
             type="button"
             data-testid="undo-delete-memory-btn"
@@ -253,8 +253,8 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
               onChange={(e) => setCreateKind(e.target.value as MemoryKind)}
               className="desk-mrp__select"
             >
-              <option value="rule">硬规矩（置顶必遵）</option>
-              <option value="experience">阶段经验</option>
+              <option value="rule">规则（始终生效）</option>
+              <option value="experience">经验</option>
             </select>
             <select
               data-testid="memory-create-scope"
@@ -291,7 +291,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
               取消
             </Button>
             <Button type="submit" variant="primary" size="xs" data-testid="memory-create-submit">
-              写入记忆
+              保存
             </Button>
           </div>
         </form>

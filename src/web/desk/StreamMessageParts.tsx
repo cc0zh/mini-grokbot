@@ -64,7 +64,7 @@ export function SubagentStepsDisclosure({
               onClick={() => setOpenId((cur) => (cur === sub.threadId ? null : sub.threadId))}
               className="desk-smb__sub-head"
             >
-              <Badge tone="outline">{sub.mode === "scout" ? "只读探子" : "子短工"}</Badge>
+              <Badge tone="outline">{sub.mode === "scout" ? "调研" : "执行"}</Badge>
               <span className="desk-smb__sub-name">{sub.name}</span>
               <span className="desk-smb__sub-sum">{sub.summary || sub.status}</span>
               <span>{open ? "▾" : "▸"}</span>
@@ -144,7 +144,7 @@ export function RewoundBranchFold({ messages }: { readonly messages: readonly Me
         className="desk-smb__rewound-head"
       >
         <span>{expanded ? "▾" : "▸"}</span>
-        <span>已回退历史旁支（{messages.length} 条记录，不再进入模型上下文）</span>
+        <span>已回退的历史记录（{messages.length} 条，不计入上下文）</span>
       </button>
       {expanded ? (
         <div className="desk-smb__rewound-list">

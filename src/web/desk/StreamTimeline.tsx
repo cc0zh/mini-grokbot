@@ -209,7 +209,7 @@ function toInboxEntry(
   return {
     id: item.id,
     tone: "choice",
-    tag: "分歧待选",
+    tag: "待选择",
     projectTitle,
     summary,
     ...(firstOpt
@@ -381,8 +381,8 @@ export function StreamTimeline(props: StreamTimelineProps) {
               </p>
               <p className="desk-st__empty-sub">
                 {props.activeThreadId === "secretary"
-                  ? "单轮询问直接回复；多步开发或双方案赛马将在同一条流内安静展开"
-                  : "直接发送消息即可与该执行代理对话或中途接管"}
+                  ? "单轮问题直接回复；多步任务与多方案对比会在当前对话流内展开"
+                  : "直接发送消息即可继续对话，或在执行中追加指令"}
               </p>
             </div>
           ) : null}

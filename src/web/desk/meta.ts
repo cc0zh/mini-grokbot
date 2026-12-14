@@ -1,6 +1,5 @@
 import {
   type AgentType,
-  CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
   type MessageSenderKind,
@@ -10,11 +9,11 @@ import {
 } from "../../contracts/index.js";
 import type { BadgeTone } from "../ui/badge.js";
 
-export { CAPABILITY_PACK_CATALOG, CAPABILITY_PACK_IDS };
+export { CAPABILITY_PACK_IDS };
 
 export const CAPABILITY_LABELS: Readonly<Record<CapabilityPackId, string>> = {
-  topic_memory: "记忆与阶段经验读写",
-  web_search_fetch: "外部联网检索抓取",
+  topic_memory: "项目记忆读写",
+  web_search_fetch: "联网搜索与抓取",
   project_fs: "工作区文件读写",
   project_exec: "工作区脚本执行",
 };
@@ -30,9 +29,9 @@ export const SENDER_KIND_LABEL: Readonly<Record<MessageSenderKind, string>> = {
 export const AGENT_TYPE_LABEL: Readonly<Record<AgentType, string>> = {
   general: "通用代理",
   worker: "研发代理",
-  scout: "只读探子",
-  reviewer: "复核挑刺",
-  tester: "测试门禁",
+  scout: "只读调研",
+  reviewer: "代码审阅",
+  tester: "测试验证",
 };
 
 export const WORKER_STATE_META: Readonly<
@@ -40,8 +39,8 @@ export const WORKER_STATE_META: Readonly<
 > = {
   idle: { label: "待命", tone: "neutral" },
   running: { label: "执行中", tone: "blue" },
-  waiting_user: { label: "待拍板", tone: "amber" },
-  paused: { label: "已接管暂停", tone: "outline" },
+  waiting_user: { label: "待确认", tone: "amber" },
+  paused: { label: "已暂停", tone: "outline" },
   done: { label: "已完成", tone: "green" },
   stalled: { label: "异常停滞", tone: "red" },
 };
@@ -60,7 +59,7 @@ export const WORKFLOW_STATUS_META: Readonly<
 export const WORKFLOW_NODE_STATUS_LABEL: Readonly<Record<WorkflowNodeStatus, string>> = {
   pending: "待执行",
   running: "执行中",
-  waiting_human: "待挑分支",
+  waiting_human: "待选分支",
   passed: "通过",
   failed: "未通过",
   skipped: "已跳过",

@@ -65,7 +65,7 @@ function resolveComposerPlaceholder(params: {
     return "直接输入决定按 Enter 发送，或按数字键 1–9 快捷选择上方分歧选项…";
   }
   if (params.effectiveSteer) {
-    return "输入中途纠偏指令（Steer 注入，不打断当前上下文）…";
+    return "输入补充指令，将在当前步骤间自动插入…";
   }
   if (params.isSecretary) {
     return "交代任务或直接提问（Shift+Enter 换行）…";
@@ -179,7 +179,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
             <div data-testid="composer-running-status" className="desk-cmp__running">
               <span className="desk-cmp__running-dot" aria-hidden="true" />
               <span className="desk-cmp__running-text">
-                后台任务执行中 · 发送将作为中途纠偏（Steer）注入
+                任务执行中 · 发送消息将直接插入当前任务
               </span>
               {activeWorkerId ? (
                 <button

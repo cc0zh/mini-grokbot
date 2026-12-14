@@ -41,13 +41,13 @@ export function MemoryItemCard({
     >
       <div className="desk-mrp__badges">
         <Badge tone={item.kind === "rule" ? "blue" : "neutral"}>
-          {item.kind === "rule" ? "硬规矩" : "阶段经验"}
+          {item.kind === "rule" ? "规则" : "经验"}
         </Badge>
         <Badge tone="outline">{scopeText}</Badge>
         <Badge tone={item.source === "owner" ? "green" : "outline"}>
-          {item.source === "owner" ? "人工录入" : "AI 沉淀"}
+          {item.source === "owner" ? "手动添加" : "自动沉淀"}
         </Badge>
-        {item.status === "superseded" ? <Badge tone="outline">已替代</Badge> : null}
+        {item.status === "superseded" ? <Badge tone="outline">已替换</Badge> : null}
       </div>
 
       {isEditing ? (
@@ -116,7 +116,7 @@ export function MemoryItemCard({
                 onClick={() => void onPinAsRule(item.id)}
                 className="desk-mrp__act desk-mrp__act--blue"
               >
-                钉选为硬规矩
+                设为规则
               </button>
             ) : null}
             <button
@@ -137,7 +137,7 @@ export function MemoryItemCard({
               onClick={() => void onDelete(item)}
               className="desk-mrp__act desk-mrp__act--red"
             >
-              撤回
+              删除
             </button>
           </div>
         </>

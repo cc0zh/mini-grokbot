@@ -54,7 +54,7 @@ export function projectDockedTodoTracker(params: {
       id: sub.threadId,
       label: sub.name,
       status: SUBAGENT_TO_TODO_STATUS[sub.status] ?? "pending",
-      meta: sub.mode === "scout" ? "探子" : "短工",
+      meta: sub.mode === "scout" ? "调研" : "执行",
     }));
     return { visible: true, title: "子代理协同步骤", steps };
   }
