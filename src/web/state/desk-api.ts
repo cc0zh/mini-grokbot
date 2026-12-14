@@ -1,20 +1,15 @@
 import type { z } from "zod";
 import {
-  type AgentType,
   type CapabilityPackId,
   type DeskCreateMemoryBody,
   type DeskCreateScheduleBody,
   type DeskDeleteMemoryResponse,
   type DeskDeleteScheduleResponse,
-  type DeskDiscardForkResponse,
-  type DeskExplainFileResponse,
-  type DeskForkCheckpointResponse,
   type DeskListCheckpointsResponse,
   type DeskListMemoryResponse,
   type DeskListWorkflowsResponse,
   type DeskOpenMemoryMirrorBody,
   type DeskOpenMemoryMirrorResponse,
-  type DeskPromoteForkResponse,
   type DeskResolveAttentionDecision,
   type DeskResolveAttentionResponse,
   type DeskRewindCheckpointResponse,
@@ -33,14 +28,10 @@ import {
   deskBrowseDirectoriesResponseSchema,
   deskDeleteMemoryResponseSchema,
   deskDeleteScheduleResponseSchema,
-  deskDiscardForkResponseSchema,
-  deskExplainFileResponseSchema,
-  deskForkCheckpointResponseSchema,
   deskListCheckpointsResponseSchema,
   deskListMemoryResponseSchema,
   deskListWorkflowsResponseSchema,
   deskOpenMemoryMirrorResponseSchema,
-  deskPromoteForkResponseSchema,
   deskResolveAttentionResponseSchema,
   deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
@@ -56,7 +47,6 @@ import {
   deskWorkspaceFileResponseSchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
-  type ForkPromoteStrategy,
   type MemoryItem,
   type MemoryKind,
   type MemoryScope,
@@ -67,8 +57,6 @@ import {
   type SessionHandoffResult,
   scheduleSchema,
   sessionHandoffResultSchema,
-  type WorkflowBlueprint,
-  type WorkflowPresetId,
 } from "../../contracts/index.js";
 
 export type DeskRewindPreview = z.infer<typeof deskRewindCheckpointPreviewSchema>;
@@ -338,12 +326,6 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         deskListCheckpointsResponseSchema,
       );
     },
-    explainFile(topicId: string, relPath: string): Promise<DeskExplainFileResponse> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}${buildQuery({ view: "explain", path: relPath })}`,
-        deskExplainFileResponseSchema,
-      );
-    },
     previewRewindCheckpoint(
       checkpointId: string,
       options?: { mode?: RewindCheckpointMode },
@@ -373,37 +355,6 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         },
         deskRewindCheckpointResponseSchema,
       );
-    },
-    forkCheckpoint(body: {
-      checkpointId: string;
-      name?: string;
-      prompt?: string;
-      agentType?: AgentType;
-    }): Promise<DeskForkCheckpointResponse> {
-      return postAction("fork_checkpoint", body, deskForkCheckpointResponseSchema);
-    },
-    promoteFork(body: {
-      workerId: string;
-      note?: string;
-      strategy?: ForkPromoteStrategy;
-    }): Promise<DeskPromoteForkResponse> {
-      return postAction("promote_fork", body, deskPromoteForkResponseSchema);
-    },
-    discardFork(workerId: string): Promise<DeskDiscardForkResponse> {
-      return postAction("discard_fork", { workerId }, deskDiscardForkResponseSchema);
-    },
-    dispatchWorkflow(body: {
-      topicId: string;
-      presetId?: WorkflowPresetId;
-      blueprint?: WorkflowBlueprint;
-      title?: string;
-      prompt?: string;
-      verifyCommand?: string;
-      branches?: string[];
-      maxBounces?: number;
-      args?: Record<string, unknown>;
-    }): Promise<DeskWorkflowActionResponse> {
-      return postAction("dispatch_workflow", body, deskWorkflowActionResponseSchema);
     },
     promoteWorkflowBranch(
       workflowRunId: string,

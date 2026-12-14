@@ -96,6 +96,42 @@ export function SubagentStepsDisclosure({
   );
 }
 
+export function HandoffDivider({ summary }: { readonly summary: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div data-testid="handoff-divider" className="desk-hod">
+      <style href="ui-desk-handoff-divider" precedence="default">
+        {handoffCss}
+      </style>
+      <div className="desk-hod__line">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid="handoff-divider-toggle"
+          onClick={() => setExpanded((cur) => !cur)}
+          className="desk-hod__btn"
+        >
+          <span>上下文已交接压缩 · 查看保留摘要 {expanded ? "▴" : "▾"}</span>
+        </button>
+      </div>
+      {expanded ? (
+        <pre data-testid="handoff-summary-content" className="desk-hod__summary desk-scroll">
+          {stripProtocolIds(stripInternalTaskJargon(summary))}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+const handoffCss = /* css */ `
+.desk-hod { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; }
+.desk-hod__line { display: flex; align-items: center; gap: 10px; }
+.desk-hod__line::before, .desk-hod__line::after { content: ""; flex: 1; height: 0.5px; background: var(--aui-border-strong); }
+.desk-hod__btn { flex: none; padding: 1px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.desk-hod__btn:hover { color: var(--aui-ink); }
+.desk-hod__summary { margin: 0 auto; width: 100%; max-height: 180px; padding: 8px 11px; border-radius: 8px; background: var(--aui-subtle); font-family: var(--aui-font); font-size: 12px; line-height: 1.5; color: var(--aui-muted); white-space: pre-wrap; overflow: auto; }
+`;
+
 export function RewoundBranchFold({ messages }: { readonly messages: readonly Message[] }) {
   const [expanded, setExpanded] = useState(false);
   return (

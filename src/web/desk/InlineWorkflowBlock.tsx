@@ -30,7 +30,6 @@ export interface InlineWorkflowBlockProps {
   readonly run: WorkflowRunSummary;
   readonly checkpointAnchor: CheckpointAnchorView | null;
   readonly highlighted: boolean;
-  readonly autoOpenRewindNonce?: number | undefined;
   readonly busyActionId: string | null;
   readonly onPromoteBranch: (workflowRunId: string, branchKey: string) => void;
   readonly onCancelWorkflow: (workflowRunId: string) => void;
@@ -50,11 +49,6 @@ export interface InlineWorkflowBlockProps {
     checkpointId: string,
     options?: { mode?: RewindCheckpointMode; revertMemoryIds?: readonly string[] },
   ) => Promise<void>;
-  readonly onForkCheckpoint: (input: {
-    checkpointId: string;
-    name?: string;
-    prompt?: string;
-  }) => Promise<unknown>;
 }
 
 function CandidateBranchesDeck({
@@ -319,11 +313,9 @@ export function InlineWorkflowBlock(props: InlineWorkflowBlockProps) {
           <CheckpointAnchorBar
             anchor={props.checkpointAnchor}
             busyActionId={props.busyActionId}
-            autoOpenRewindNonce={props.autoOpenRewindNonce}
             onInspectFile={props.onInspectFile}
             onPreviewRewind={props.onPreviewRewind}
             onConfirmRewind={props.onConfirmRewind}
-            onForkCheckpoint={props.onForkCheckpoint}
           />
         </div>
       ) : null}

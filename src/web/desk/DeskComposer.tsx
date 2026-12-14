@@ -1,13 +1,13 @@
 "use client";
 
-import { type FormEvent, memo, useState } from "react";
+import { type FormEvent, memo } from "react";
 import type {
   AttentionItem,
   DeskContextTelemetry,
   DeskTopicView,
   DeskWorkerSummary,
-  WorkflowPresetId,
 } from "../../contracts/index.js";
+import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
 import type { DockedTodoProjection } from "../state/desk-view-model.js";
 import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
 import { shouldSubmitComposerOnKeyDown } from "../state/use-draft-buffer.js";
@@ -15,7 +15,6 @@ import { DropdownMenu } from "../ui/dropdown-menu.js";
 import { Icon } from "../ui/icons.js";
 import { ProgressTracker } from "../ui/progress-tracker.js";
 import { ContextWindowWidget } from "./ContextWindowWidget.js";
-import { WORKFLOW_PRESET_OPTIONS } from "./meta.js";
 
 export interface DeskComposerProps {
   readonly activeThreadId: string;
@@ -23,9 +22,9 @@ export interface DeskComposerProps {
   readonly effectiveTopic: DeskTopicView | null;
   readonly activeWorker: DeskWorkerSummary | null;
   readonly draft: string;
+  readonly quotes: readonly ComposerQuoteItem[];
   readonly sending: boolean;
   readonly isThreadRunning: boolean;
-  readonly workflowPreset: WorkflowPresetId | "normal";
   readonly todoProjection: DockedTodoProjection;
   readonly composerTargetDecision: AttentionItem | null;
   readonly contextTelemetry: DeskContextTelemetry | null;
@@ -34,8 +33,9 @@ export interface DeskComposerProps {
   readonly onCompositionStart: () => void;
   readonly onCompositionEnd: () => void;
   readonly onChangeDraft: (text: string) => void;
+  readonly onRemoveQuote: (quoteId: string) => void;
+  readonly onClearQuotes: () => void;
   readonly onSelectTopic: (topicId: string) => void;
-  readonly onChangeWorkflowPreset: (preset: WorkflowPresetId | "normal") => void;
   readonly onSubmit: (text: string, options?: { mode?: "steer" }) => Promise<boolean>;
   readonly onStopWorker: (workerId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
@@ -58,8 +58,6 @@ function getDefaultDecisionOption(decision: AttentionItem | null): string | null
 function resolveComposerPlaceholder(params: {
   readonly hasDecision: boolean;
   readonly effectiveSteer: boolean;
-  readonly workflowPreset: WorkflowPresetId | "normal";
-  readonly presetLabel: string;
   readonly isSecretary: boolean;
   readonly workerName: string;
 }): string {
@@ -67,10 +65,7 @@ function resolveComposerPlaceholder(params: {
     return "直接输入决定按 Enter 发送，或按数字键 1–9 快捷选择上方分歧选项…";
   }
   if (params.effectiveSteer) {
-    return "输入中途引导指令（不打断当前执行上下文）…";
-  }
-  if (params.workflowPreset !== "normal") {
-    return `输入「${params.presetLabel}」任务目标…`;
+    return "输入中途纠偏指令（Steer 注入，不打断当前上下文）…";
   }
   if (params.isSecretary) {
     return "交代任务或直接提问（Shift+Enter 换行）…";
@@ -82,24 +77,12 @@ function ComposerToolbarLeft({
   isSecretary,
   topics,
   effectiveTopicId,
-  workflowPreset,
-  presetShortLabel,
-  workerRunning,
-  effectiveSteer,
   onSelectTopic,
-  onChangeWorkflowPreset,
-  onToggleSteer,
 }: {
   readonly isSecretary: boolean;
   readonly topics: readonly DeskTopicView[];
   readonly effectiveTopicId: string;
-  readonly workflowPreset: WorkflowPresetId | "normal";
-  readonly presetShortLabel: string;
-  readonly workerRunning: boolean;
-  readonly effectiveSteer: boolean;
   readonly onSelectTopic: (topicId: string) => void;
-  readonly onChangeWorkflowPreset: (preset: WorkflowPresetId | "normal") => void;
-  readonly onToggleSteer: () => void;
 }) {
   const activeTopics = topics.filter((t) => !t.archivedAt);
   const currentTopicTitle =
@@ -137,75 +120,29 @@ function ComposerToolbarLeft({
           }))}
         />
       ) : null}
-
-      <DropdownMenu
-        side="top"
-        align="start"
-        width={260}
-        testId="workflow-preset-menu"
-        trigger={({ toggle }) => (
-          <button
-            type="button"
-            data-testid="workflow-preset-trigger"
-            data-preset={workflowPreset}
-            onClick={toggle}
-            className="desk-cmp__capsule"
-          >
-            <Icon name="branch" size={12} />
-            <span>{presetShortLabel}</span>
-            <span>▾</span>
-          </button>
-        )}
-        items={WORKFLOW_PRESET_OPTIONS.map((opt) => ({
-          id: opt.id,
-          label: opt.shortLabel,
-          description: opt.description,
-          active: workflowPreset === opt.id,
-          testId: `workflow-preset-opt-${opt.id}`,
-          onSelect: () => onChangeWorkflowPreset(opt.id),
-        }))}
-      />
-
-      {workerRunning ? (
-        <button
-          type="button"
-          data-testid="steer-mode-toggle"
-          aria-pressed={effectiveSteer}
-          onClick={onToggleSteer}
-          className="desk-cmp__capsule"
-        >
-          <span>{effectiveSteer ? "中途引导已开启" : "中途引导"}</span>
-        </button>
-      ) : null}
     </div>
   );
 }
 
 export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps) {
-  const [steerMode, setSteerMode] = useState(false);
   const isSecretary = props.activeThreadId === "secretary";
   const workerRunning = props.activeWorker?.workerState === "running";
-  const effectiveSteer = !isSecretary && workerRunning && steerMode;
-
-  const currentPresetMeta =
-    WORKFLOW_PRESET_OPTIONS.find((p) => p.id === props.workflowPreset) ??
-    WORKFLOW_PRESET_OPTIONS[0];
-  const presetLabel = currentPresetMeta?.shortLabel ?? "常规执行";
+  const effectiveSteer = !isSecretary && workerRunning;
   const placeholder = resolveComposerPlaceholder({
     hasDecision: props.composerTargetDecision !== null,
     effectiveSteer,
-    workflowPreset: props.workflowPreset,
-    presetLabel,
     isSecretary,
     workerName: props.activeWorker?.name ?? "执行代理",
   });
 
   const triggerSubmit = async () => {
-    const submitted = props.draft;
-    if (!submitted.trim() || props.sending) return;
+    const composed = composeMessageWithQuotes(props.quotes, props.draft);
+    if (!composed || props.sending) return;
+    const savedDraft = props.draft;
     props.onChangeDraft("");
-    const ok = await props.onSubmit(submitted, effectiveSteer ? { mode: "steer" } : undefined);
-    if (!ok) props.onChangeDraft(submitted);
+    const ok = await props.onSubmit(composed, effectiveSteer ? { mode: "steer" } : undefined);
+    if (ok) props.onClearQuotes();
+    else props.onChangeDraft(savedDraft);
   };
 
   const handleFormSubmit = (event: FormEvent) => {
@@ -214,7 +151,8 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   };
 
   const activeWorkerId = props.activeWorker?.id ?? "";
-  const showStopButton = workerRunning && !props.draft.trim() && Boolean(activeWorkerId);
+  const canSend = Boolean(props.draft.trim() || props.quotes.length > 0);
+  const showStopButton = workerRunning && !canSend && Boolean(activeWorkerId);
   const defaultDecisionOpt = getDefaultDecisionOption(props.composerTargetDecision);
 
   return (
@@ -237,6 +175,45 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
           data-has-dock={props.todoProjection.visible ? "" : undefined}
           className="desk-cmp__box"
         >
+          {effectiveSteer ? (
+            <div data-testid="composer-running-status" className="desk-cmp__running">
+              <span className="desk-cmp__running-dot" aria-hidden="true" />
+              <span className="desk-cmp__running-text">
+                后台任务执行中 · 发送将作为中途纠偏（Steer）注入
+              </span>
+              {activeWorkerId ? (
+                <button
+                  type="button"
+                  data-testid="composer-running-stop-btn"
+                  onClick={() => props.onStopWorker(activeWorkerId)}
+                  className="desk-cmp__running-stop"
+                >
+                  停止
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {props.quotes.length > 0 ? (
+            <div data-testid="composer-quote-tray" className="desk-cmp__quotes">
+              {props.quotes.map((q, idx) => (
+                <div key={q.id} data-testid="composer-quote-item" className="desk-cmp__quote">
+                  <span className="desk-cmp__quote-label">{q.label}</span>
+                  <span className="desk-cmp__quote-excerpt">{q.excerpt}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除引用 ${q.label}`}
+                    data-testid={`composer-quote-remove-${idx}`}
+                    onClick={() => props.onRemoveQuote(q.id)}
+                    className="desk-cmp__quote-x"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
           <textarea
             rows={2}
             data-testid="chat-composer-input"
@@ -248,7 +225,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
             onKeyDown={(event) => {
               if (shouldSubmitComposerOnKeyDown(event, props.isComposingRef.current)) {
                 event.preventDefault();
-                if (!props.draft.trim() && defaultDecisionOpt && !props.sending) {
+                if (!canSend && defaultDecisionOpt && !props.sending) {
                   void props.onSubmit(defaultDecisionOpt);
                   return;
                 }
@@ -263,13 +240,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
               isSecretary={isSecretary}
               topics={props.topics}
               effectiveTopicId={props.effectiveTopic?.id ?? ""}
-              workflowPreset={props.workflowPreset}
-              presetShortLabel={presetLabel}
-              workerRunning={workerRunning}
-              effectiveSteer={effectiveSteer}
               onSelectTopic={props.onSelectTopic}
-              onChangeWorkflowPreset={props.onChangeWorkflowPreset}
-              onToggleSteer={() => setSteerMode((s) => !s)}
             />
 
             <div className="desk-cmp__right">
@@ -297,7 +268,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
                   type="submit"
                   data-testid="chat-send-btn"
                   aria-label="发送"
-                  disabled={props.sending || !props.draft.trim()}
+                  disabled={props.sending || !canSend}
                   className="desk-cmp__send"
                 >
                   <Icon name="send" size={14} />
@@ -317,6 +288,16 @@ const css = /* css */ `
 .desk-cmp__box { display: flex; flex-direction: column; border-radius: var(--aui-radius-xl, 12px); background: var(--aui-surface); box-shadow: 0 0 0 0.5px var(--aui-border-strong), 0 2px 6px rgba(0, 0, 0, 0.04); transition: box-shadow 150ms ease; }
 .desk-cmp__box[data-has-dock] { border-top-left-radius: 0; border-top-right-radius: 0; }
 .desk-cmp__box:focus-within { box-shadow: 0 0 0 1px var(--aui-ink), 0 3px 10px rgba(0, 0, 0, 0.06); }
+.desk-cmp__running { display: flex; align-items: center; gap: 7px; padding: 6px 12px; border-bottom: 0.5px solid var(--aui-border); font-size: 11.5px; color: var(--aui-muted); }
+.desk-cmp__running-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--aui-blue); flex: none; }
+.desk-cmp__running-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desk-cmp__running-stop { flex: none; padding: 1px 7px; border: 0; border-radius: 4px; background: var(--aui-danger-soft); color: var(--aui-danger); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
+.desk-cmp__quotes { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px 3px; border-bottom: 0.5px solid var(--aui-border); }
+.desk-cmp__quote { display: flex; align-items: center; gap: 6px; padding: 3px 7px; border-radius: 6px; background: var(--surface-1); box-shadow: inset 0 0 0 0.5px var(--aui-border); font-size: 11.5px; }
+.desk-cmp__quote-label { flex: none; font-family: var(--aui-font-mono); font-size: 10.5px; color: var(--aui-blue); }
+.desk-cmp__quote-excerpt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--aui-muted); }
+.desk-cmp__quote-x { flex: none; border: 0; background: transparent; color: var(--aui-muted); font-size: 13px; line-height: 1; cursor: pointer; }
+.desk-cmp__quote-x:hover { color: var(--aui-ink); }
 .desk-cmp__textarea { width: 100%; min-height: 52px; max-height: 180px; padding: 10px 13px 6px; margin: 0; border: 0; outline: none; resize: none; background: transparent; color: var(--aui-ink); font: inherit; font-size: 13.5px; line-height: 1.55; }
 .desk-cmp__textarea::placeholder { color: var(--aui-placeholder); }
 .desk-cmp__toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 9px 8px; }

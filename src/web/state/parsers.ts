@@ -227,16 +227,42 @@ export function parseDeskUpdatesMessage(text: string): ParsedDeskUpdates | null 
   };
 }
 
+function expandLeadingTabs(text: string): string {
+  return text.replace(/^[ \t]+/, (lead) => lead.replace(/\t/g, "  "));
+}
+
+function flushDiffHunk(chunk: ParsedDiffLine[], out: ParsedDiffLine[]): void {
+  const indents = chunk
+    .filter((l) => l.text.trim().length > 0)
+    .map((l) => {
+      const expanded = expandLeadingTabs(l.text);
+      return expanded.length - expanded.trimStart().length;
+    });
+  const strip = indents.length > 0 ? Math.min(...indents) : 0;
+  if (strip === 0) {
+    out.push(...chunk);
+  } else {
+    for (const line of chunk) {
+      out.push(
+        line.text.trim() ? { ...line, text: expandLeadingTabs(line.text).slice(strip) } : line,
+      );
+    }
+  }
+  chunk.length = 0;
+}
+
 export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
   if (!unifiedDiff.trim()) return [];
   const parsed: ParsedDiffLine[] = [];
+  const hunkBuf: ParsedDiffLine[] = [];
   let oldCursor = 0;
   let newCursor = 0;
   let seq = 0;
 
   for (const raw of unifiedDiff.split("\n")) {
     seq += 1;
-    if (raw.startsWith("--- ") || raw.startsWith("+++ ")) {
+    if (/^(?:---|\+\+\+) /.test(raw)) {
+      flushDiffHunk(hunkBuf, parsed);
       parsed.push({
         key: `meta:${seq}`,
         kind: "meta",
@@ -246,6 +272,7 @@ export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
         text: raw,
       });
     } else if (raw.startsWith("@@ ")) {
+      flushDiffHunk(hunkBuf, parsed);
       const match = HUNK_HEADER_RE.exec(raw);
       if (match) {
         oldCursor = Number(match[1]);
@@ -261,7 +288,7 @@ export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
       });
     } else if (raw.startsWith("+")) {
       const n = newCursor > 0 ? String(newCursor++) : "";
-      parsed.push({
+      hunkBuf.push({
         key: `add:${seq}`,
         kind: "add",
         oldNum: "",
@@ -271,7 +298,7 @@ export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
       });
     } else if (raw.startsWith("-")) {
       const o = oldCursor > 0 ? String(oldCursor++) : "";
-      parsed.push({
+      hunkBuf.push({
         key: `del:${seq}`,
         kind: "del",
         oldNum: o,
@@ -283,9 +310,10 @@ export function parseUnifiedDiffLines(unifiedDiff: string): ParsedDiffLine[] {
       const o = oldCursor > 0 ? String(oldCursor++) : "";
       const n = newCursor > 0 ? String(newCursor++) : "";
       const text = raw.startsWith(" ") ? raw.slice(1) : raw;
-      parsed.push({ key: `ctx:${seq}`, kind: "ctx", oldNum: o, newNum: n, sigil: " ", text });
+      hunkBuf.push({ key: `ctx:${seq}`, kind: "ctx", oldNum: o, newNum: n, sigil: " ", text });
     }
   }
+  flushDiffHunk(hunkBuf, parsed);
   return parsed;
 }
 

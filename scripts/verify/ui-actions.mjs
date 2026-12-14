@@ -43,16 +43,13 @@ export function createDeskStreamActions(page) {
       }
     },
 
-    async jumpFromFileProvenance(relPath) {
+    async locateFileTurn(relPath) {
       await this.openFilesInspector();
       await page.getByTestId("workspace-refresh-btn").click();
       await page.getByTestId(`workspace-file-${relPath}`).click();
-      await page.getByTestId("file-explain-btn").click();
-      const explainPanel = page.getByTestId("file-explain-panel");
-      await explainPanel.waitFor({ state: "visible", timeout: 10_000 });
-      const jumpBtn = explainPanel.locator('[data-testid^="explain-jump-"]').first();
-      await jumpBtn.waitFor({ state: "visible", timeout: 5_000 });
-      await jumpBtn.click();
+      const locateBtn = page.getByTestId("file-locate-turn-btn");
+      await locateBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await locateBtn.click();
       await page
         .locator('[data-testid="stream-timeline"] [data-highlighted]')
         .first()
@@ -77,22 +74,6 @@ export function createDeskStreamActions(page) {
       await confirmBtn.scrollIntoViewIfNeeded();
       await confirmBtn.click();
       await panel.waitFor({ state: "detached", timeout: 10_000 });
-    },
-
-    async forkInlineCheckpoint(checkpointId, { name = "", prompt = "" } = {}) {
-      const forkBtn = page.getByTestId(`checkpoint-fork-btn-${checkpointId}`);
-      await forkBtn.scrollIntoViewIfNeeded();
-      await forkBtn.click();
-      const panel = page.getByTestId(`checkpoint-fork-panel-${checkpointId}`);
-      await panel.waitFor({ state: "visible", timeout: 8_000 });
-      if (name) {
-        await page.getByTestId(`fork-name-input-${checkpointId}`).fill(name);
-      }
-      if (prompt) {
-        await page.getByTestId(`fork-prompt-input-${checkpointId}`).fill(prompt);
-      }
-      await page.getByTestId(`confirm-fork-btn-${checkpointId}`).click();
-      await page.getByTestId("active-fork-banner").waitFor({ state: "visible", timeout: 10_000 });
     },
   };
 }

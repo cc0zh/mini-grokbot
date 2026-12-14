@@ -1,18 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type {
-  DeskTopicView,
-  Schedule,
-  ScheduleKind,
-  WorkflowPresetId,
-} from "../../contracts/index.js";
+import type { DeskTopicView, Schedule, ScheduleKind } from "../../contracts/index.js";
 import type { DeskApi } from "../state/desk-api.js";
 import { formatDateTimeShort } from "../state/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { Dialog } from "../ui/dialog.js";
-import { WORKFLOW_PRESET_OPTIONS } from "./meta.js";
 
 export interface SchedulePanelDialogProps {
   readonly open: boolean;
@@ -131,7 +125,6 @@ export function SchedulePanelDialog({
   const [topicId, setTopicId] = useState(defaultTopicId || firstActiveTopicId);
   const [kind, setKind] = useState<ScheduleKind>("recurring");
   const [cronExpr, setCronExpr] = useState("0 9 * * *");
-  const [preset, setPreset] = useState<WorkflowPresetId | "normal">("normal");
   const [taskPrompt, setTaskPrompt] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedbackById, setFeedbackById] = useState<Record<string, string>>({});
@@ -160,7 +153,6 @@ export function SchedulePanelDialog({
         kind,
         ...(kind === "recurring" ? { cronExpr: cronExpr.trim() } : { runAt: runAtIso }),
         taskPrompt: taskPrompt.trim(),
-        ...(preset !== "normal" ? { workflowPresetId: preset } : {}),
       });
       setTaskPrompt("");
       await onMutated();
@@ -224,18 +216,6 @@ export function SchedulePanelDialog({
               >
                 <option value="recurring">周期巡检 (Cron)</option>
                 <option value="once">单次延时 (1h 后)</option>
-              </select>
-              <select
-                data-testid="schedule-preset-select"
-                value={preset}
-                onChange={(e) => setPreset(e.target.value as WorkflowPresetId | "normal")}
-                className="desk-spd__select"
-              >
-                {WORKFLOW_PRESET_OPTIONS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.shortLabel}
-                  </option>
-                ))}
               </select>
             </div>
 

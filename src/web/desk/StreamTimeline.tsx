@@ -8,18 +8,18 @@ import type {
   AttentionItem,
   DeskResolveAttentionDecision,
   DeskTopicView,
-  DeskWorkerSummary,
   WorkflowRunSummary,
 } from "../../contracts/index.js";
 import type { LiveThreadStream, StreamBlock } from "../state/desk-view-model.js";
 import { stripProtocolIds } from "../state/message-formatters.js";
 import { stripInternalTaskJargon } from "../state/parsers.js";
-import type { ProvenanceHighlight } from "../state/use-desk-store.js";
+import type { LocatedTurnFlash } from "../state/use-desk-store.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
-import { ActiveChoiceRail, ForkSandboxBanner, SettledChoiceRow } from "./InlineChoiceCards.js";
+import { ActiveChoiceRail, SettledChoiceRow } from "./InlineChoiceCards.js";
 import { InlineWorkflowBlock, type InlineWorkflowBlockProps } from "./InlineWorkflowBlock.js";
 import { StreamMessageBlock, type StreamMessageBlockCallbacks } from "./StreamMessageBlock.js";
+import { HandoffDivider } from "./StreamMessageParts.js";
 
 const STICKY_BOTTOM_THRESHOLD_PX = 88;
 
@@ -27,9 +27,9 @@ export interface StreamTimelineProps {
   readonly activeThreadId: string;
   readonly loadedSessionId: string;
   readonly topics: readonly DeskTopicView[];
-  readonly activeWorker: DeskWorkerSummary | null;
   readonly streamBlocks: readonly StreamBlock[];
   readonly liveStream: LiveThreadStream | undefined;
+  readonly handoffSummary: string | null;
   readonly decisionInboxItems: readonly AttentionItem[];
   readonly inlineChoiceItems: readonly AttentionItem[];
   readonly workflows: readonly WorkflowRunSummary[];
@@ -38,11 +38,11 @@ export interface StreamTimelineProps {
   readonly blockedHint: string;
   readonly blockedCodes: readonly string[];
   readonly busyActionId: string | null;
-  readonly provenanceHighlight: ProvenanceHighlight | null;
+  readonly locatedTurn: LocatedTurnFlash | null;
   readonly messageCallbacks: StreamMessageBlockCallbacks;
   readonly workflowCallbacks: Omit<
     InlineWorkflowBlockProps,
-    "run" | "checkpointAnchor" | "highlighted" | "autoOpenRewindNonce"
+    "run" | "checkpointAnchor" | "highlighted"
   >;
   readonly onResolveAttention: (
     item: AttentionItem,
@@ -50,8 +50,6 @@ export interface StreamTimelineProps {
     note?: string,
   ) => void;
   readonly onJumpToAttentionContext: (item: AttentionItem) => void;
-  readonly onPromoteFork: (workerId: string) => void;
-  readonly onDiscardFork: (workerId: string) => void;
 }
 
 function LiveStreamTail({ stream }: { readonly stream: LiveThreadStream }) {
@@ -227,24 +225,25 @@ function toInboxEntry(
 
 function isBlockHighlighted(
   block: Exclude<StreamBlock, { kind: "workflow_run" } | { kind: "settled_choice" }>,
-  hlMsgId: string | null,
-  hlCpId: string | null,
+  loc: LocatedTurnFlash | null,
 ): boolean {
-  let msgId: string | null = null;
-  let cpId: string | null = null;
-  if (block.kind === "user_turn") {
-    msgId = block.message.id;
-  } else if (block.kind === "assistant_turn") {
-    msgId = block.message.id;
-    cpId = block.checkpointAnchor?.checkpoint.id ?? null;
-  } else if (block.kind === "execution_unit") {
-    if (hlMsgId && (block.dispatchMsg?.id === hlMsgId || block.updatesMsg?.id === hlMsgId)) {
-      return true;
-    }
-    msgId = (block.updatesMsg ?? block.dispatchMsg)?.id ?? null;
-    cpId = block.checkpointAnchor?.checkpoint.id ?? null;
+  if (!loc) return false;
+  if (loc.blockKey && block.key === loc.blockKey) return true;
+  if (
+    loc.checkpointId &&
+    (block.kind === "assistant_turn" || block.kind === "execution_unit") &&
+    block.checkpointAnchor?.checkpoint.id === loc.checkpointId
+  ) {
+    return true;
   }
-  return Boolean((hlMsgId && msgId === hlMsgId) || (hlCpId && cpId === hlCpId));
+  if (!loc.messageId) return false;
+  if (block.kind === "user_turn" || block.kind === "assistant_turn") {
+    return block.message.id === loc.messageId;
+  }
+  if (block.kind === "execution_unit") {
+    return block.dispatchMsg?.id === loc.messageId || block.updatesMsg?.id === loc.messageId;
+  }
+  return false;
 }
 
 export function StreamTimeline(props: StreamTimelineProps) {
@@ -279,24 +278,24 @@ export function StreamTimeline(props: StreamTimelineProps) {
   }, [props.streamBlocks.length, props.liveStream?.text, scrollToBottom]);
 
   useEffect(() => {
-    const hl = props.provenanceHighlight;
+    const loc = props.locatedTurn;
     const el = scrollerRef.current;
-    if (!hl || !el || scrolledNonceRef.current === hl.nonce) return;
+    if (!loc || !el || scrolledNonceRef.current === loc.nonce) return;
     void props.streamBlocks;
-    const anchorSel = hl.checkpointId ? `[data-testid="checkpoint-anchor-${hl.checkpointId}"]` : "";
     const target =
-      (hl.openRewind && anchorSel ? el.querySelector<HTMLElement>(anchorSel) : null) ??
-      el.querySelector<HTMLElement>("[data-highlighted]") ??
-      (hl.messageId
-        ? el.querySelector<HTMLElement>(`[data-message-id="${hl.messageId}"]`)
+      (loc.blockKey ? el.querySelector<HTMLElement>(`[data-block-key="${loc.blockKey}"]`) : null) ??
+      (loc.checkpointId
+        ? el.querySelector<HTMLElement>(`[data-checkpoint-id="${loc.checkpointId}"]`)
         : null) ??
-      (anchorSel ? el.querySelector<HTMLElement>(anchorSel) : null);
+      (loc.messageId
+        ? el.querySelector<HTMLElement>(`[data-message-id="${loc.messageId}"]`)
+        : null);
     if (target) {
-      scrolledNonceRef.current = hl.nonce;
+      scrolledNonceRef.current = loc.nonce;
       pinnedBottomRef.current = false;
       target.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-  }, [props.provenanceHighlight, props.streamBlocks]);
+  }, [props.locatedTurn, props.streamBlocks]);
 
   const inboxEntries = useMemo(() => {
     if (props.activeThreadId !== "secretary") return [];
@@ -322,13 +321,14 @@ export function StreamTimeline(props: StreamTimelineProps) {
     props.onJumpToAttentionContext,
   ]);
 
-  const hlMsgId = props.provenanceHighlight?.messageId ?? null;
-  const hlCpId = props.provenanceHighlight?.checkpointId ?? null;
+  const locBlockKey = props.locatedTurn?.blockKey ?? null;
+  const trimmedHandoff = props.handoffSummary?.trim() ?? "";
   const hasItems =
     props.streamBlocks.length > 0 ||
     Boolean(props.liveStream) ||
     props.inlineChoiceItems.length > 0 ||
-    inboxEntries.length > 0;
+    inboxEntries.length > 0 ||
+    Boolean(trimmedHandoff);
 
   return (
     <div className="desk-st__outer">
@@ -345,7 +345,7 @@ export function StreamTimeline(props: StreamTimelineProps) {
         className="desk-st__scroller desk-scroll"
       >
         <div className="desk-st__lane">
-          {props.bannerError || props.blockedHint || props.activeWorker?.activeSnapshotId ? (
+          {props.bannerError || props.blockedHint ? (
             <div className="desk-st__sticky-top">
               {props.bannerError ? (
                 <div
@@ -367,19 +367,12 @@ export function StreamTimeline(props: StreamTimelineProps) {
                   {props.blockedHint}
                 </div>
               ) : null}
-
-              {props.activeWorker?.activeSnapshotId ? (
-                <ForkSandboxBanner
-                  worker={props.activeWorker}
-                  busy={props.busyActionId === props.activeWorker.id}
-                  onPromoteFork={props.onPromoteFork}
-                  onDiscardFork={props.onDiscardFork}
-                />
-              ) : null}
             </div>
           ) : null}
 
           {inboxEntries.length > 0 ? <DecisionInbox items={inboxEntries} /> : null}
+
+          {trimmedHandoff ? <HandoffDivider summary={trimmedHandoff} /> : null}
 
           {!hasItems ? (
             <div data-testid="stream-empty-state" className="desk-st__empty">
@@ -396,19 +389,12 @@ export function StreamTimeline(props: StreamTimelineProps) {
 
           {props.streamBlocks.map((block) => {
             if (block.kind === "workflow_run") {
-              const wfCpId = block.checkpointAnchor?.checkpoint.id;
-              const wfHl = Boolean(hlCpId && wfCpId === hlCpId);
-              const wfRewindNonce =
-                wfHl && props.provenanceHighlight?.openRewind
-                  ? props.provenanceHighlight.nonce
-                  : undefined;
               return (
                 <InlineWorkflowBlock
                   key={block.key}
                   run={block.run}
                   checkpointAnchor={block.checkpointAnchor}
-                  highlighted={wfHl}
-                  autoOpenRewindNonce={wfRewindNonce}
+                  highlighted={Boolean(locBlockKey && block.key === locBlockKey)}
                   {...props.workflowCallbacks}
                 />
               );
@@ -416,25 +402,11 @@ export function StreamTimeline(props: StreamTimelineProps) {
             if (block.kind === "settled_choice") {
               return <SettledChoiceRow key={block.key} record={block.record} />;
             }
-            const matched = isBlockHighlighted(block, hlMsgId, hlCpId);
-            const blockCpId =
-              block.kind === "assistant_turn" || block.kind === "execution_unit"
-                ? block.checkpointAnchor?.checkpoint.id
-                : undefined;
-            const blockRewindNonce =
-              blockCpId && hlCpId === blockCpId && props.provenanceHighlight?.openRewind
-                ? props.provenanceHighlight.nonce
-                : undefined;
             return (
               <StreamMessageBlock
                 key={block.key}
                 block={block}
-                highlighted={matched}
-                forceExpandTools={matched}
-                highlightTargetPath={
-                  matched ? (props.provenanceHighlight?.targetPath ?? null) : null
-                }
-                autoOpenRewindNonce={blockRewindNonce}
+                highlighted={isBlockHighlighted(block, props.locatedTurn)}
                 callbacks={props.messageCallbacks}
               />
             );

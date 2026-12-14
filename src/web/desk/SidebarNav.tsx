@@ -44,7 +44,6 @@ function CoworkerRow({
   readonly onDismiss: (workerId: string) => void;
 }) {
   const isRunning = worker.workerState === "running";
-  const isFork = worker.activeSnapshotId !== null;
   return (
     <div className="desk-sb__worker-wrap" data-active={active ? "" : undefined}>
       <button
@@ -65,7 +64,6 @@ function CoworkerRow({
         <span className="desk-sb__worker-name" title={worker.name}>
           {worker.name}
         </span>
-        {isFork ? <span className="desk-sb__fork-tag">分叉</span> : null}
       </button>
       <button
         type="button"
@@ -346,7 +344,6 @@ const css = /* css */ `
 .desk-sb__dot[data-unread] { background: var(--aui-blue); }
 .desk-sb__dot[data-running] { background: var(--aui-blue); box-shadow: 0 0 0 2.5px var(--aui-blue-soft); }
 .desk-sb__worker-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.desk-sb__fork-tag { flex: none; padding: 0 4px; border-radius: 3.5px; background: var(--aui-subtle-strong); font-size: 10px; color: var(--aui-muted); }
 .desk-sb__worker-close { width: 20px; height: 20px; padding: 0; margin-right: 2px; border: 0; border-radius: 4px; background: transparent; color: var(--aui-muted); font-size: 13px; opacity: 0; cursor: pointer; }
 .desk-sb__worker-wrap:hover .desk-sb__worker-close { opacity: 1; }
 .desk-sb__pill { display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--aui-subtle-strong); color: var(--aui-muted); font-size: 10.5px; font-weight: 600; }

@@ -1,5 +1,4 @@
 import type { StageSubagentSummary, TaskMeta, WorkflowRunSummary } from "../../contracts/index.js";
-import { aggregateNodeDisplayStatus, extractNodeStatesForNode } from "./workflow-layout.js";
 
 export interface DockedTodoStepView {
   readonly id: string;
@@ -15,13 +14,6 @@ export interface DockedTodoProjection {
   readonly steps: readonly DockedTodoStepView[];
 }
 
-const NODE_TO_TODO_STATUS: Readonly<Record<string, DockedTodoStepView["status"]>> = {
-  passed: "done",
-  running: "active",
-  waiting_human: "active",
-  failed: "failed",
-};
-
 const SUBAGENT_TO_TODO_STATUS: Readonly<Record<string, DockedTodoStepView["status"]>> = {
   done: "done",
   running: "active",
@@ -34,23 +26,12 @@ export function projectDockedTodoTracker(params: {
   readonly workerState?: string | null | undefined;
   readonly subagents: readonly StageSubagentSummary[];
 }): DockedTodoProjection {
-  const activeWf = params.workflows.find(
+  // Active InlineWorkflowBlock already renders node progress inline; avoid duplicate docked tracker.
+  const hasActiveWorkflow = params.workflows.some(
     (wf) => wf.status === "running" || wf.status === "waiting_human",
   );
-  if (activeWf && activeWf.blueprint.nodes.length >= 2) {
-    const steps: DockedTodoStepView[] = activeWf.blueprint.nodes.map((node) => {
-      const agg = aggregateNodeDisplayStatus(extractNodeStatesForNode(activeWf, node.nodeId));
-      return {
-        id: node.nodeId,
-        label: node.title,
-        status: NODE_TO_TODO_STATUS[agg] ?? "pending",
-        meta: agg === "waiting_human" ? "待挑分支" : undefined,
-        targetBlockKey: `workflow-${activeWf.id}`,
-      };
-    });
-    if (steps.some((s) => s.status !== "done")) {
-      return { visible: true, title: `工作流进度 · ${activeWf.title}`, steps };
-    }
+  if (hasActiveWorkflow) {
+    return { visible: false, title: "", steps: [] };
   }
 
   const todos = params.taskMeta?.todos ?? [];

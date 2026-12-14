@@ -6,7 +6,6 @@ import {
   type MessageSenderKind,
   type WorkerState,
   type WorkflowNodeStatus,
-  type WorkflowPresetId,
   type WorkflowRunStatus,
 } from "../../contracts/index.js";
 import type { BadgeTone } from "../ui/badge.js";
@@ -68,40 +67,6 @@ export const WORKFLOW_NODE_STATUS_LABEL: Readonly<Record<WorkflowNodeStatus, str
   cancelled: "已取消",
   dropped: "已丢弃",
 };
-
-export interface WorkflowPresetOption {
-  readonly id: WorkflowPresetId | "normal";
-  readonly shortLabel: string;
-  readonly title: string;
-  readonly description: string;
-}
-
-export const WORKFLOW_PRESET_OPTIONS: readonly WorkflowPresetOption[] = [
-  {
-    id: "normal",
-    shortLabel: "常规执行",
-    title: "常规对话 / 自动派活",
-    description: "单轮答复或由秘书按需派给执行代理执行",
-  },
-  {
-    id: "arena-compare",
-    shortLabel: "双方案赛马",
-    title: "双沙箱并行赛马对比",
-    description: "两套隔离 COW 分支同时实作并经门禁校验，产出实证对比卡供你二选一合入",
-  },
-  {
-    id: "tdd-critic-loop",
-    shortLabel: "TDD 挑刺闭环",
-    title: "实作 → 门禁 → 挑刺打回闭环",
-    description: "测试脚本与独立 Reviewer 双重把关，未过自动附实证打回重修",
-  },
-  {
-    id: "parallel-research",
-    shortLabel: "并行调研",
-    title: "多路只读并行调研汇总",
-    description: "多探子并行检索分析后自动归并结构化结论",
-  },
-];
 
 export function formatBranchOptionLabel(
   branchKey: string,
