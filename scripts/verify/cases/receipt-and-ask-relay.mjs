@@ -88,6 +88,17 @@ export default async function verifyReceiptAndAskRelay() {
     a4WorkerId: "",
     a4AskToolReturnedAt: 0,
     a4StopSentAt: 0,
+    rec7InheritWorkerId: "",
+    rec7OverrideWorkerId: "",
+    rec7ClearWorkerId: "",
+    rec7WorkerUpdateSeen: false,
+    rec7SessionReadBeforeEscalate: null,
+    rec7InheritEscalateResult: null,
+    rec7WorkerStep: 0,
+    rec7InvalidWorkerResults: [],
+    rec7InvalidEscalateResult: null,
+    rec7OverrideEscalateResult: null,
+    rec7ClearEscalateResult: null,
     fixtureError: null,
   };
 
@@ -198,6 +209,85 @@ export default async function verifyReceiptAndAskRelay() {
       return;
     }
 
+    if (lastUserText.includes("REC7_DIRECT_HUMAN")) {
+      if (lastMsg?.role === "tool") {
+        sendText("已完成直连人类推荐请示。");
+        return;
+      }
+      sendToolCall("ask", {
+        question: "选哪种迁移策略？",
+        options: ["激进切换", "灰度双写"],
+        recommended_index: 1,
+        must_ask_human: true,
+      });
+      return;
+    }
+
+    if (lastUserText.includes("REC7_WORKER_INHERIT")) {
+      if (lastMsg?.role === "tool") {
+        sendText("已通过秘书中继提交继承推荐提问。");
+        return;
+      }
+      sendToolCall("ask", {
+        question: "依赖升级方案选哪个？",
+        options: ["保守方案", "激进方案"],
+        recommended_index: 0,
+        must_ask_human: false,
+      });
+      return;
+    }
+
+    if (lastUserText.includes("REC7_WORKER_OVERRIDE")) {
+      if (lastMsg?.role === "tool") {
+        const parsed = JSON.parse(readMessageContent(lastMsg));
+        if (state.rec7WorkerStep === 1) {
+          state.rec7InvalidWorkerResults.push(parsed);
+          state.rec7WorkerStep = 2;
+          sendToolCall("ask", {
+            question: "两选项越界测试",
+            options: ["选项 0", "选项 1"],
+            recommended_index: 2,
+            must_ask_human: false,
+          });
+          return;
+        }
+        if (state.rec7WorkerStep === 2) {
+          state.rec7InvalidWorkerResults.push(parsed);
+          state.rec7WorkerStep = 3;
+          sendToolCall("ask", {
+            question: "正式二选一请审批",
+            options: ["选项 0", "选项 1"],
+            recommended_index: 0,
+            must_ask_human: false,
+          });
+          return;
+        }
+        sendText("已发送有效覆写测试提问。");
+        return;
+      }
+      state.rec7WorkerStep = 1;
+      sendToolCall("ask", {
+        question: "无选项越界测试",
+        recommended_index: 0,
+        must_ask_human: false,
+      });
+      return;
+    }
+
+    if (lastUserText.includes("REC7_WORKER_CLEAR")) {
+      if (lastMsg?.role === "tool") {
+        sendText("已发起主观取舍请示。");
+        return;
+      }
+      sendToolCall("ask", {
+        question: "主观风格怎么选？",
+        options: ["旧方案", "新方案"],
+        recommended_index: 0,
+        must_ask_human: false,
+      });
+      return;
+    }
+
     if (lastUserText.includes("采纳方案 A")) {
       sendText("A4 已按方案 A 落盘。");
       return;
@@ -207,6 +297,8 @@ export default async function verifyReceiptAndAskRelay() {
   }
 
   function handleSecretaryTurn(lastMsg, lastUserText, { sendToolCall, sendText }) {
+    const updatesStart = lastUserText.indexOf("<desk-updates");
+    const updatesBlock = updatesStart >= 0 ? lastUserText.slice(updatesStart) : "";
     if (lastUserText.includes("A1 启动任务")) {
       if (lastMsg?.role === "tool") {
         const out = JSON.parse(readMessageContent(lastMsg));
@@ -232,6 +324,123 @@ export default async function verifyReceiptAndAskRelay() {
         workerSessionId: state.a1WorkerId,
         brief: "A1 二轮确认",
         prompt: "A1 触发技术提问",
+      });
+      return;
+    }
+
+    if (lastUserText.includes("REC7_DISPATCH_INHERIT")) {
+      if (lastMsg?.role === "tool") {
+        state.rec7InheritWorkerId = JSON.parse(readMessageContent(lastMsg)).workerSessionId;
+        sendText("已派发 REC7_INHERIT。");
+        return;
+      }
+      sendToolCall("dispatch_worker", {
+        topicId: state.topicId,
+        brief: "推荐继承测试",
+        prompt: "REC7_WORKER_INHERIT",
+      });
+      return;
+    }
+
+    if (lastUserText.includes("REC7_DISPATCH_OVERRIDE")) {
+      if (lastMsg?.role === "tool") {
+        state.rec7OverrideWorkerId = JSON.parse(readMessageContent(lastMsg)).workerSessionId;
+        sendText("已派发 REC7_OVERRIDE。");
+        return;
+      }
+      sendToolCall("dispatch_worker", {
+        topicId: state.topicId,
+        brief: "推荐覆写测试",
+        prompt: "REC7_WORKER_OVERRIDE",
+      });
+      return;
+    }
+
+    if (lastUserText.includes("REC7_DISPATCH_CLEAR")) {
+      if (lastMsg?.role === "tool") {
+        state.rec7ClearWorkerId = JSON.parse(readMessageContent(lastMsg)).workerSessionId;
+        sendText("已派发 REC7_CLEAR。");
+        return;
+      }
+      sendToolCall("dispatch_worker", {
+        topicId: state.topicId,
+        brief: "推荐清空测试",
+        prompt: "REC7_WORKER_CLEAR",
+      });
+      return;
+    }
+
+    if (
+      updatesBlock.includes("worker_ask") &&
+      state.rec7InheritWorkerId &&
+      updatesBlock.includes(state.rec7InheritWorkerId)
+    ) {
+      if (
+        updatesBlock.includes('recommendedIndex="0"') &&
+        updatesBlock.includes("[0] 保守方案（推荐）")
+      ) {
+        state.rec7WorkerUpdateSeen = true;
+      }
+      if (lastMsg?.role === "tool") {
+        const parsed = JSON.parse(readMessageContent(lastMsg));
+        if (!state.rec7SessionReadBeforeEscalate) {
+          state.rec7SessionReadBeforeEscalate = parsed;
+          sendToolCall("reply_worker_ask", {
+            workerSessionId: state.rec7InheritWorkerId,
+            action: "escalate_to_human",
+          });
+          return;
+        }
+        state.rec7InheritEscalateResult = parsed;
+        sendText("已继承同事推荐并升级人类审批。");
+        return;
+      }
+      sendToolCall("session_read", { threadId: state.rec7InheritWorkerId });
+      return;
+    }
+
+    if (
+      updatesBlock.includes("worker_ask") &&
+      state.rec7OverrideWorkerId &&
+      updatesBlock.includes(state.rec7OverrideWorkerId)
+    ) {
+      if (lastMsg?.role === "tool") {
+        const parsed = JSON.parse(readMessageContent(lastMsg));
+        if (!state.rec7InvalidEscalateResult) {
+          state.rec7InvalidEscalateResult = parsed;
+          sendToolCall("reply_worker_ask", {
+            workerSessionId: state.rec7OverrideWorkerId,
+            action: "escalate_to_human",
+            recommended_index: 1,
+          });
+          return;
+        }
+        state.rec7OverrideEscalateResult = parsed;
+        sendText("已拒绝越界下标并覆写推荐项。");
+        return;
+      }
+      sendToolCall("reply_worker_ask", {
+        workerSessionId: state.rec7OverrideWorkerId,
+        action: "escalate_to_human",
+        recommended_index: 2,
+      });
+      return;
+    }
+
+    if (
+      updatesBlock.includes("worker_ask") &&
+      state.rec7ClearWorkerId &&
+      updatesBlock.includes(state.rec7ClearWorkerId)
+    ) {
+      if (lastMsg?.role === "tool") {
+        state.rec7ClearEscalateResult = JSON.parse(readMessageContent(lastMsg));
+        sendText("已清空主观取舍推荐项并升级。");
+        return;
+      }
+      sendToolCall("reply_worker_ask", {
+        workerSessionId: state.rec7ClearWorkerId,
+        action: "escalate_to_human",
+        recommended_index: -1,
       });
       return;
     }
@@ -700,6 +909,11 @@ export default async function verifyReceiptAndAskRelay() {
         `zero-delay resolve_attention must return 200 (got ${resolution.status}: ${JSON.stringify(resolution.body)})`,
       );
       assert.equal(resolution.body.attentionItem.status, "resolved");
+      assert.equal(
+        "suggestedAction" in (resolution.body.attentionItem.payload ?? {}),
+        false,
+        "A4 ask without recommended_index must omit suggestedAction",
+      );
 
       await waitFor(async () => {
         const snap = await (await authed("/api/v1/desk")).json();
@@ -716,6 +930,108 @@ export default async function verifyReceiptAndAskRelay() {
       await sseReader.cancel().catch(() => {});
       await ssePump.catch(() => {});
     }
+
+    // 7. recommended_index plumbing: direct human, inherit, bounds rejection, override, and -1 clear
+    const w7Direct = desk.store.createWorkerSession({ topicId: topic.id, name: "直连推荐专员" });
+    await sendWorkerAndWait(w7Direct.id, "REC7_DIRECT_HUMAN", 1);
+    const directCard = await waitFor(async () => {
+      const snap = await (await authed("/api/v1/desk")).json();
+      return snap.attentionItems.find(
+        (it) =>
+          it.status === "open" && it.type === "NEED_DECISION" && it.workerSessionId === w7Direct.id,
+      );
+    });
+    assert.equal(directCard.payload.suggestedAction, "灰度双写");
+    assert.deepEqual(directCard.payload.options, ["激进切换", "灰度双写"]);
+
+    assert.equal(
+      (
+        await authed("/api/v1/desk/sessions/secretary/messages", {
+          method: "POST",
+          body: JSON.stringify({ submissionId: randomUUID(), text: "REC7_DISPATCH_INHERIT" }),
+        })
+      ).status,
+      200,
+    );
+    const inheritCard = await waitFor(async () => {
+      if (!state.rec7InheritWorkerId || !state.rec7InheritEscalateResult) return null;
+      const sec = await (await authed("/api/v1/desk/sessions/secretary")).json();
+      if (sec.latestRun?.status === "running") return null;
+      const snap = await (await authed("/api/v1/desk")).json();
+      return snap.attentionItems.find(
+        (it) =>
+          it.status === "open" &&
+          it.type === "NEED_DECISION" &&
+          it.workerSessionId === state.rec7InheritWorkerId,
+      );
+    });
+    assert.equal(state.rec7WorkerUpdateSeen, true, "<desk-updates> must carry recommendedIndex");
+    assert.equal(
+      state.rec7SessionReadBeforeEscalate?.pendingAsks?.[0]?.recommendedIndex,
+      0,
+      "session_read pendingAsks must expose recommendedIndex",
+    );
+    assert.equal(state.rec7InheritEscalateResult?.accepted, true);
+    assert.equal(inheritCard.payload.suggestedAction, "保守方案");
+
+    assert.equal(
+      (
+        await authed("/api/v1/desk/sessions/secretary/messages", {
+          method: "POST",
+          body: JSON.stringify({ submissionId: randomUUID(), text: "REC7_DISPATCH_OVERRIDE" }),
+        })
+      ).status,
+      200,
+    );
+    const overrideCard = await waitFor(async () => {
+      if (!state.rec7OverrideWorkerId || !state.rec7OverrideEscalateResult) return null;
+      const sec = await (await authed("/api/v1/desk/sessions/secretary")).json();
+      if (sec.latestRun?.status === "running") return null;
+      const snap = await (await authed("/api/v1/desk")).json();
+      return snap.attentionItems.find(
+        (it) =>
+          it.status === "open" &&
+          it.type === "NEED_DECISION" &&
+          it.workerSessionId === state.rec7OverrideWorkerId,
+      );
+    });
+    assert.equal(state.rec7InvalidWorkerResults.length, 2);
+    for (const bad of state.rec7InvalidWorkerResults) {
+      assert.equal(bad.accepted, false);
+      assert.equal(bad.code, "invalid_recommended_index");
+    }
+    assert.equal(state.rec7InvalidEscalateResult?.accepted, false);
+    assert.equal(state.rec7InvalidEscalateResult?.code, "invalid_recommended_index");
+    assert.equal(state.rec7OverrideEscalateResult?.accepted, true);
+    assert.equal(overrideCard.payload.suggestedAction, "选项 1");
+
+    assert.equal(
+      (
+        await authed("/api/v1/desk/sessions/secretary/messages", {
+          method: "POST",
+          body: JSON.stringify({ submissionId: randomUUID(), text: "REC7_DISPATCH_CLEAR" }),
+        })
+      ).status,
+      200,
+    );
+    const clearCard = await waitFor(async () => {
+      if (!state.rec7ClearWorkerId || !state.rec7ClearEscalateResult) return null;
+      const snap = await (await authed("/api/v1/desk")).json();
+      return snap.attentionItems.find(
+        (it) =>
+          it.status === "open" &&
+          it.type === "NEED_DECISION" &&
+          it.workerSessionId === state.rec7ClearWorkerId,
+      );
+    });
+    assert.equal(state.rec7ClearEscalateResult?.accepted, true);
+    assert.deepEqual(clearCard.payload.options, ["旧方案", "新方案"]);
+    assert.equal(
+      "suggestedAction" in (clearCard.payload ?? {}),
+      false,
+      "escalate_to_human with recommended_index: -1 must clear suggestedAction",
+    );
+
     assert.equal(state.fixtureError, null);
   } finally {
     service?.close();

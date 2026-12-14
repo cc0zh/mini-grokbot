@@ -103,6 +103,7 @@ export interface DeskQueuedUpdate {
   blocker: string | null;
   needsUserInput?: string | null;
   decisionOptions?: readonly string[];
+  recommendedIndex?: number | null;
   askId?: string | null;
   receiptIds?: readonly string[];
   retryBudget?: number;
@@ -411,6 +412,7 @@ export interface EmpiricalTurnEvidence {
     readonly options: readonly string[];
     readonly receiptIds: readonly string[];
     readonly mustAskHuman: boolean;
+    readonly recommendedIndex?: number | null;
     readonly askId?: string;
     readonly route?: "secretary_relay" | "human_attention";
   } | null;

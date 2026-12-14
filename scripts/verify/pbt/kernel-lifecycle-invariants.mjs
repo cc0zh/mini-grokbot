@@ -433,6 +433,85 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
       );
       assert.equal(deferredReduction.attentionPlan?.create?.type, "NEED_DECISION");
       assert.equal(deferredReduction.attentionPlan?.create?.payload.summary, "[ask_1234] Q");
+      assert.equal(
+        "suggestedAction" in (deferredReduction.attentionPlan?.create?.payload ?? {}),
+        false,
+      );
+      const validRecReduction = TurnKernel.reduceTurnCompletion(
+        {
+          threadId: s.workerId,
+          sessionKind: "coworker",
+          runId: "run-ask-rec-valid",
+          currentEpoch: 4,
+          ownerKind: "secretary",
+          capabilities: caps,
+          topicId: "topic-1",
+          topicTitle: "Topic",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "task",
+          receipt: {
+            status: "waiting_user",
+            summary: "[Topic] Q",
+            needs_user_input: "Q",
+          },
+          checkpointId: null,
+          needsMirrorSync: false,
+          escalated: true,
+          decisionOptions: ["A", "B"],
+          blockedToolAttempts: [],
+          childDispatches: [],
+          createdAttentionId: null,
+          humanAskEscalation: {
+            askId: "ask_rec1",
+            question: "Q",
+            options: ["A", "B"],
+            recommendedIndex: 1,
+          },
+        },
+        "2026-12-14T00:00:00.000Z",
+      );
+      assert.equal(validRecReduction.attentionPlan?.create?.payload.suggestedAction, "B");
+      for (const badIdx of [-1, 5]) {
+        const oobRecReduction = TurnKernel.reduceTurnCompletion(
+          {
+            threadId: s.workerId,
+            sessionKind: "coworker",
+            runId: `run-ask-rec-oob-${badIdx}`,
+            currentEpoch: 4,
+            ownerKind: "secretary",
+            capabilities: caps,
+            topicId: "topic-1",
+            topicTitle: "Topic",
+            workerName: "Worker",
+            parentThreadId: "secretary",
+            originalTask: "task",
+            receipt: {
+              status: "waiting_user",
+              summary: "[Topic] Q",
+              needs_user_input: "Q",
+            },
+            checkpointId: null,
+            needsMirrorSync: false,
+            escalated: true,
+            decisionOptions: ["A", "B"],
+            blockedToolAttempts: [],
+            childDispatches: [],
+            createdAttentionId: null,
+            humanAskEscalation: {
+              askId: "ask_oob",
+              question: "Q",
+              options: ["A", "B"],
+              recommendedIndex: badIdx,
+            },
+          },
+          "2026-12-14T00:00:00.000Z",
+        );
+        assert.equal(
+          "suggestedAction" in (oobRecReduction.attentionPlan?.create?.payload ?? {}),
+          false,
+        );
+      }
       assert(
         deferredReduction.effects.some(
           (e) => e.type === "emit_desk_update" && e.reason === "attention_updated",

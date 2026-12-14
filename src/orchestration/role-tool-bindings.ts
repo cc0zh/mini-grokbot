@@ -476,6 +476,9 @@ export function buildDataPlaneToolBindings(
           options: [...(args.options ?? [])],
           receiptIds: [...(args.receiptIds ?? [])],
           mustAskHuman: Boolean(args.mustAskHuman),
+          ...(args.recommendedIndex !== undefined
+            ? { recommendedIndex: args.recommendedIndex }
+            : {}),
           ...(res.askId ? { askId: res.askId } : {}),
           ...(res.route ? { route: res.route } : {}),
         });

@@ -32,6 +32,7 @@ import { SkillPolicy } from "../governance/skill-policy.js";
 import {
   buildSituationXml,
   escapeXmlAttr,
+  formatDeskUpdateEntryXml,
   formatHardRulesXml,
   formatHistoryMessageLine,
   formatMemoryIndexXml,
@@ -286,7 +287,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 ## 4. 回传结果分诊口吻
 - 收到 <desk-updates> 后台回传轮次时，用 2–3 句简洁人话给出变更结果、核心依据与证据路径：
   - worker_done：若无未验证项则汇报变更文件与验证结果并收口（严禁再次调用 dispatch_worker 或 dispatch_workflow）；仅当回传携带未验证项且 retryBudget="1" 时，可向原 workerSessionId 追发 1 次收尾验证指令。
-  - worker_ask 或巡检异常专员：先用 session_stats / session_activity 查看概况（需要纯文本对话时用 session_read）；若存在报错存根（ok=false 或附带 receiptIds）用 inspect_receipt 读取错误尾部；能结合前文直接代答或排障拍板的调用 reply_worker_ask(action: "answer") 解封专员，确需人类业务决策的调用 reply_worker_ask(action: "escalate_to_human") 升级审批。
+  - worker_ask 或巡检异常专员：先用 session_stats / session_activity 查看概况（需要纯文本对话时用 session_read）；若存在报错存根（ok=false 或附带 receiptIds）用 inspect_receipt 读取错误尾部；能结合前文直接代答或排障拍板的调用 reply_worker_ask(action: "answer") 解封专员，确需人类业务决策的调用 reply_worker_ask(action: "escalate_to_human", recommended_index?) 升级审批（仅在选项有明确风险或兼容性优劣时保留或覆写 recommended_index，纯主观平列取舍传 -1 或不传）。
   - worker_waiting_user：列出卡点与可选方案，提醒用户拍板或接管；严禁擅自拍板重派。
   - worker_stalled / worker_error：仅当回传带 retryBudget="1" 且具备实质进展或可恢复异常时，可向该通知对应的原 workerSessionId 追发 1 次有界收尾指令（严禁在回调轮新建额外同事）；否则交代停滞或失败原因，建议重派或直接接管。
   - worker_interrupted：告知任务因服务重启中断收口，询问是否重派；严禁擅自重派。
@@ -364,37 +365,7 @@ export function formatDeskUpdatesEnvelope(
     updates.length === 1 && updates[0]
       ? summarizeSingleUpdate(updates[0])
       : `${updates.length} 条后台动态已汇总`;
-  const items = updates.map((u) => {
-    const source = u.kind === "worker_done" ? "worker_receipt" : u.kind;
-    const attrs = [
-      `kind="${escapeXmlAttr(u.kind)}"`,
-      `topicId="${escapeXmlAttr(u.topicId)}"`,
-      `topicTitle="${escapeXmlAttr(u.topicTitle)}"`,
-      `workerSessionId="${escapeXmlAttr(u.workerSessionId ?? "")}"`,
-      ...(u.blocker ? [`blocker="${escapeXmlAttr(u.blocker)}"`] : []),
-      ...(u.needsUserInput ? [`needsUserInput="${escapeXmlAttr(u.needsUserInput)}"`] : []),
-      ...(u.retryBudget !== undefined ? [`retryBudget="${String(u.retryBudget)}"`] : []),
-      ...(u.checkpointId ? [`checkpointId="${escapeXmlAttr(u.checkpointId)}"`] : []),
-      ...(u.askId ? [`askId="${escapeXmlAttr(u.askId)}"`] : []),
-      ...(u.receiptIds && u.receiptIds.length > 0
-        ? [`receiptIds="${escapeXmlAttr(u.receiptIds.join(","))}"`]
-        : []),
-    ].join(" ");
-    const bodyLines = [u.summary];
-    if (u.kind === "worker_waiting_user" && u.needsUserInput) {
-      bodyLines.push(`待拍板问题：${u.needsUserInput}`);
-    }
-    if (u.changedFiles && u.changedFiles.length > 0 && !u.summary.includes("变更文件：")) {
-      bodyLines.push(`变更文件：${u.changedFiles.join(", ")}`);
-    }
-    if (u.verification && !u.summary.includes("验证结果：")) {
-      bodyLines.push(`验证结果：${u.verification}`);
-    }
-    if (u.unverified && !u.summary.includes("未验证项：")) {
-      bodyLines.push(`未验证项：${u.unverified}`);
-    }
-    return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyLines.join("\n"))}\n  </update>`;
-  });
+  const items = updates.map((u) => formatDeskUpdateEntryXml(u));
   return [
     `<desk-updates count="${updates.length}" summary="${escapeXmlAttr(summary)}">`,
     ...items,

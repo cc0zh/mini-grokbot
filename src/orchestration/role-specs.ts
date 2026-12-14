@@ -211,11 +211,13 @@ export interface TranslatedRoleTurn {
     readonly question: string;
     readonly options: readonly string[];
     readonly receiptIds: readonly string[];
+    readonly recommendedIndex?: number | null;
   } | null;
   readonly humanAskEscalation?: {
     readonly askId: string;
     readonly question: string;
     readonly options: readonly string[];
+    readonly recommendedIndex?: number | null;
   } | null;
   readonly escalated: boolean;
   readonly childDispatches: ReadonlyArray<{

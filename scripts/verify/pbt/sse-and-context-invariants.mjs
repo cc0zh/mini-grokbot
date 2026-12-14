@@ -119,6 +119,27 @@ function verifyPrefixCacheAndProtocolFrameInvariants() {
       assert(parsedUpdates !== null);
       assert.equal(parsedUpdates.items.length, 1);
       assert.equal(parsedUpdates.items[0].topicId, s.topicId);
+      assert.equal(updatesText.includes("recommendedIndex="), false);
+
+      const askUpdateWithRec = formatDeskUpdatesEnvelope([
+        {
+          kind: "worker_ask",
+          wakeSecretary: true,
+          topicId: s.topicId,
+          topicTitle: s.topicTitle,
+          workerSessionId: s.workerId,
+          workerName: "Worker",
+          summary: "Q",
+          blocker: null,
+          needsUserInput: "Q",
+          decisionOptions: ["方案 A", "方案 B"],
+          recommendedIndex: 1,
+          askId: "ask_rec",
+          timestamp: "2026-12-10T00:00:00.000Z",
+        },
+      ]);
+      assert(askUpdateWithRec.includes('recommendedIndex="1"'));
+      assert(askUpdateWithRec.includes("[1] 方案 B（推荐）"));
     },
   );
 

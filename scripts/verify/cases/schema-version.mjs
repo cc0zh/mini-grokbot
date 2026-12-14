@@ -212,6 +212,15 @@ export default async function verifySchemaVersion() {
       assert(msgCols.includes("role"), "messages table must include role column");
       assert.equal(msgCols.includes("bot_id"), false);
 
+      const relayCols = invDb
+        .prepare("PRAGMA table_info(worker_ask_relays)")
+        .all()
+        .map((r) => String(r.name));
+      assert(
+        relayCols.includes("recommended_index"),
+        "worker_ask_relays table must include recommended_index column",
+      );
+
       for (const table of expectedStrictTables) {
         const info = invDb
           .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")

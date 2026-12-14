@@ -288,6 +288,7 @@ export interface TurnCompletionReductionInput {
         readonly askId: string;
         readonly question: string;
         readonly options: readonly string[];
+        readonly recommendedIndex?: number | null | undefined;
       }
     | null
     | undefined;
@@ -323,6 +324,37 @@ function omitEmptyFields<T extends Record<string, unknown>>(raw: T): T {
     }
   }
   return out as T;
+}
+
+function resolveSuggestedActionFromIndex(
+  options: readonly string[],
+  recommendedIndex?: number | null,
+): string | undefined {
+  if (
+    typeof recommendedIndex !== "number" ||
+    !Number.isInteger(recommendedIndex) ||
+    recommendedIndex < 0 ||
+    recommendedIndex >= options.length
+  ) {
+    return undefined;
+  }
+  return options[recommendedIndex];
+}
+
+function buildHumanEscalationPayload(
+  escalation: NonNullable<TurnCompletionReductionInput["humanAskEscalation"]>,
+) {
+  const suggestedAction = resolveSuggestedActionFromIndex(
+    escalation.options,
+    escalation.recommendedIndex,
+  );
+  return omitEmptyFields({
+    kind: "user_decision" as const,
+    summary: `[${escalation.askId}] ${escalation.question}`,
+    needs_user_input: escalation.question,
+    options: escalation.options.length > 0 ? [...escalation.options] : undefined,
+    ...(suggestedAction !== undefined ? { suggestedAction } : {}),
+  });
 }
 
 function buildReceiptAttentionPayload(
@@ -519,15 +551,7 @@ function reduceTurnCompletion(
       ? input.humanAskEscalation
         ? AttentionPolicy.decideMutations({
             kind: "worker_escalation",
-            payload: omitEmptyFields({
-              kind: "user_decision",
-              summary: `[${input.humanAskEscalation.askId}] ${input.humanAskEscalation.question}`,
-              needs_user_input: input.humanAskEscalation.question,
-              options:
-                input.humanAskEscalation.options.length > 0
-                  ? [...input.humanAskEscalation.options]
-                  : undefined,
-            }),
+            payload: buildHumanEscalationPayload(input.humanAskEscalation),
           })
         : AttentionPolicy.decideMutations({
             kind: "worker_receipt",

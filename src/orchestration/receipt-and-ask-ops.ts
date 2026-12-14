@@ -193,6 +193,7 @@ export function sessionReadOp(
         question: r.question,
         options: r.options,
         receiptIds: r.receiptIds,
+        recommendedIndex: r.recommendedIndex,
         status: r.status,
       })),
       openAttentionCount,
@@ -222,6 +223,14 @@ export function handleWorkerAskOp(
     mustAskHuman: Boolean(params.input.mustAskHuman),
     hasSecretaryOwner,
   });
+  const options = params.input.options ?? [];
+  const recIdx = params.input.recommendedIndex;
+  if (
+    recIdx !== undefined &&
+    (!Number.isInteger(recIdx) || recIdx < 0 || recIdx >= options.length)
+  ) {
+    return { accepted: false, route, code: "invalid_recommended_index" };
+  }
   const askId = `ask_${randomUUID().slice(0, 8)}`;
 
   if (route === "human_attention") {
@@ -253,8 +262,9 @@ export function handleWorkerAskOp(
         workerSessionId: params.worker.id,
         topicId: params.topic.id,
         question: params.input.question,
-        options: params.input.options ?? [],
+        options,
         receiptIds: params.input.receiptIds ?? [],
+        recommendedIndex: recIdx ?? null,
         workerEpoch,
         status: "pending_secretary",
       });
@@ -284,6 +294,23 @@ function buildLiveAskRelayState(
     openAttentionItems,
     targetRelay: target,
   });
+}
+
+function resolveEscalatedRecommendedIndex(
+  options: readonly string[],
+  inherited: number | null,
+  override: number | undefined,
+): { ok: true; index: number | null; suggestedAction?: string } | { ok: false } {
+  if (override === -1) return { ok: true, index: null };
+  const candidate = override === undefined ? inherited : override;
+  if (candidate === null) return { ok: true, index: null };
+  if (!Number.isInteger(candidate) || candidate < 0 || candidate >= options.length) {
+    return override === undefined ? { ok: true, index: null } : { ok: false };
+  }
+  const suggestedAction = options[candidate];
+  return suggestedAction
+    ? { ok: true, index: candidate, suggestedAction }
+    : { ok: true, index: null };
 }
 
 export function handleReplyWorkerAskOp(
@@ -338,6 +365,7 @@ export function handleReplyWorkerAskOp(
           question: target.question,
           options: target.options,
           receiptIds: target.receiptIds,
+          recommendedIndex: target.recommendedIndex,
           workerEpoch: target.workerEpoch,
           status: "answered",
           answer,
@@ -362,6 +390,14 @@ export function handleReplyWorkerAskOp(
       if (!step.accepted) {
         return { ok: false, accepted: false, code: step.reason };
       }
+      const resolvedRec = resolveEscalatedRecommendedIndex(
+        target.options,
+        target.recommendedIndex,
+        params.input.recommendedIndex,
+      );
+      if (!resolvedRec.ok) {
+        return { ok: false, accepted: false, code: "invalid_recommended_index" as const };
+      }
       const created = ctx.store.createAttentionItem({
         type: "NEED_DECISION",
         topicId: worker.topicId,
@@ -371,6 +407,7 @@ export function handleReplyWorkerAskOp(
           summary: `[${target.askId}] ${params.input.escalationNote ?? target.question}`,
           needs_user_input: target.question,
           ...(target.options.length > 0 ? { options: [...target.options] } : {}),
+          ...(resolvedRec.suggestedAction ? { suggestedAction: resolvedRec.suggestedAction } : {}),
         },
       });
       ctx.store.mailbox.upsertWorkerAskRelay({
@@ -381,6 +418,7 @@ export function handleReplyWorkerAskOp(
         question: target.question,
         options: target.options,
         receiptIds: target.receiptIds,
+        recommendedIndex: resolvedRec.index,
         workerEpoch: target.workerEpoch,
         status: "escalated_human",
         attentionItemId: created.id,
@@ -451,6 +489,10 @@ export function resolveTurnParentNotice(params: {
       blocker: null,
       needsUserInput: translated.askRelay.question,
       decisionOptions: translated.askRelay.options,
+      ...(translated.askRelay.recommendedIndex !== undefined &&
+      translated.askRelay.recommendedIndex !== null
+        ? { recommendedIndex: translated.askRelay.recommendedIndex }
+        : {}),
       askId: translated.askRelay.askId,
       receiptIds: translated.askRelay.receiptIds,
       timestamp: params.nowIso,
@@ -466,6 +508,7 @@ export function extractAskRelayFromEvidence(
         question: string;
         options: readonly string[];
         receiptIds: readonly string[];
+        recommendedIndex?: number | null;
       }
     | null
     | undefined,
@@ -476,6 +519,7 @@ export function extractAskRelayFromEvidence(
     question: askReq.question,
     options: askReq.options,
     receiptIds: askReq.receiptIds,
+    ...(askReq.recommendedIndex !== undefined ? { recommendedIndex: askReq.recommendedIndex } : {}),
   };
 }
 
@@ -486,6 +530,7 @@ export function extractHumanAskEscalationFromEvidence(
         askId?: string;
         question: string;
         options: readonly string[];
+        recommendedIndex?: number | null;
       }
     | null
     | undefined,
@@ -495,5 +540,6 @@ export function extractHumanAskEscalationFromEvidence(
     askId: askReq.askId,
     question: askReq.question,
     options: askReq.options,
+    ...(askReq.recommendedIndex !== undefined ? { recommendedIndex: askReq.recommendedIndex } : {}),
   };
 }

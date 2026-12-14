@@ -36,6 +36,7 @@ export interface StoredWorkerAskRelayItem {
   readonly question: string;
   readonly options: readonly string[];
   readonly receiptIds: readonly string[];
+  readonly recommendedIndex: number | null;
   readonly workerEpoch: number;
   readonly status: WorkerAskRelayStatus;
   readonly answer?: string;
@@ -291,6 +292,7 @@ export const MailboxStore = Object.freeze({
       question: string;
       options: readonly string[];
       receiptIds: readonly string[];
+      recommendedIndex?: number | null;
       workerEpoch: number;
       status: WorkerAskRelayStatus;
       answer?: string;
@@ -302,8 +304,8 @@ export const MailboxStore = Object.freeze({
       db,
       `INSERT INTO worker_ask_relays (
          ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch, status,
-         question, options_json, receipt_ids_json, answer, attention_item_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(ask_id) DO UPDATE SET
          target_thread_id = excluded.target_thread_id,
          worker_epoch = excluded.worker_epoch,
@@ -311,6 +313,7 @@ export const MailboxStore = Object.freeze({
          question = excluded.question,
          options_json = excluded.options_json,
          receipt_ids_json = excluded.receipt_ids_json,
+         recommended_index = excluded.recommended_index,
          answer = excluded.answer,
          attention_item_id = excluded.attention_item_id,
          updated_at = excluded.updated_at`,
@@ -324,6 +327,7 @@ export const MailboxStore = Object.freeze({
       encodeText(input.question),
       JSON.stringify(input.options),
       JSON.stringify(input.receiptIds),
+      input.recommendedIndex ?? null,
       encodeText(input.answer ?? ""),
       input.attentionItemId ?? null,
       ts,
@@ -361,7 +365,7 @@ export const MailboxStore = Object.freeze({
         ? stmt(
             db,
             `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, answer, attention_item_id, created_at
+                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
              FROM worker_ask_relays
              WHERE worker_session_id = ? AND status IN ('pending_secretary', 'escalated_human')
              ORDER BY rowid ASC`,
@@ -369,7 +373,7 @@ export const MailboxStore = Object.freeze({
         : stmt(
             db,
             `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, answer, attention_item_id, created_at
+                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
              FROM worker_ask_relays
              WHERE worker_session_id = ?
              ORDER BY rowid ASC`,
@@ -378,7 +382,7 @@ export const MailboxStore = Object.freeze({
         ? stmt(
             db,
             `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, answer, attention_item_id, created_at
+                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
              FROM worker_ask_relays
              WHERE status IN ('pending_secretary', 'escalated_human')
              ORDER BY rowid ASC`,
@@ -386,12 +390,13 @@ export const MailboxStore = Object.freeze({
         : stmt(
             db,
             `SELECT rowid AS id, ask_id, target_thread_id, worker_session_id, topic_id, worker_epoch,
-                    status, question, options_json, receipt_ids_json, answer, attention_item_id, created_at
+                    status, question, options_json, receipt_ids_json, recommended_index, answer, attention_item_id, created_at
              FROM worker_ask_relays
              ORDER BY rowid ASC`,
           ).all();
     return rows.map((row) => {
       const decodedAnswer = decodeText(row.answer);
+      const rawRecommendedIndex = row.recommended_index;
       return {
         id: Number(row.id),
         targetThreadId: String(row.target_thread_id),
@@ -401,6 +406,10 @@ export const MailboxStore = Object.freeze({
         question: decodeText(row.question),
         options: JSON.parse(String(row.options_json ?? "[]")) as readonly string[],
         receiptIds: JSON.parse(String(row.receipt_ids_json ?? "[]")) as readonly string[],
+        recommendedIndex:
+          rawRecommendedIndex === null || rawRecommendedIndex === undefined
+            ? null
+            : Number(rawRecommendedIndex),
         workerEpoch: Number(row.worker_epoch ?? 0),
         status: String(row.status) as WorkerAskRelayStatus,
         ...(decodedAnswer ? { answer: decodedAnswer } : {}),

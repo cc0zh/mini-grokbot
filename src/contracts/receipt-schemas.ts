@@ -121,6 +121,7 @@ export interface SessionReadResult {
     readonly question: string;
     readonly options: readonly string[];
     readonly receiptIds: readonly string[];
+    readonly recommendedIndex: number | null;
     readonly status: string;
   }[];
   readonly openAttentionCount: number;
@@ -130,6 +131,7 @@ export interface SessionReadResult {
 export interface WorkerAskInput {
   readonly question: string;
   readonly options?: readonly string[];
+  readonly recommendedIndex?: number;
   readonly receiptIds?: readonly string[];
   readonly mustAskHuman?: boolean;
 }
@@ -140,6 +142,7 @@ export interface ReplyWorkerAskInput {
   readonly action: "answer" | "escalate_to_human";
   readonly answer?: string;
   readonly escalationNote?: string;
+  readonly recommendedIndex?: number;
 }
 
 export type SubagentMode = "scout" | "subworker";

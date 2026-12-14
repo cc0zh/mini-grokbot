@@ -279,7 +279,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   ask: Object.freeze({
     description:
-      "遇到卡点、歧义、报错或需拍板时发起结构化提问（可附 options、receipt_ids；由秘书托管时默认先由秘书排障回复，若确需人类拍板可传 must_ask_human: true）。",
+      "遇到卡点、歧义、报错或需拍板时发起结构化提问（可附 options、recommended_index、receipt_ids；由秘书托管时默认先由秘书排障回复，若确需人类拍板可传 must_ask_human: true）。仅在选项有明确风险或兼容性优劣时传 0 起算的 recommended_index，纯主观平列取舍不传。",
     parameters: RECEIPT_TOOL_SCHEMAS.ask,
     prepareArguments: RECEIPT_TOOL_PARSERS.ask,
     execute: (context: AnyToolContext, args: unknown) => runAskTool(context, args),
@@ -314,7 +314,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   reply_worker_ask: Object.freeze({
     description:
-      "针对同事通过 ask 发起的提问：选择 action='answer' 直接回复并解封继续执行，或选择 action='escalate_to_human' 升级为人类待办审批。",
+      "针对同事通过 ask 发起的提问：选择 action='answer' 直接回复并解封继续执行，或选择 action='escalate_to_human' 升级为人类待办审批（升级时可传 recommended_index：0..N-1 覆写推荐项、-1 显式清空为无推荐、省略则继承同事推荐；仅在选项有明确风险或兼容性优劣时推荐，纯主观平列取舍不传或传 -1）。",
     parameters: RECEIPT_TOOL_SCHEMAS.replyWorkerAsk,
     prepareArguments: RECEIPT_TOOL_PARSERS.replyWorkerAsk,
     execute: (context: AnyToolContext, args: unknown) => runReplyWorkerAskTool(context, args),
