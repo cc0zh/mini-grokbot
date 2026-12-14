@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   buildFtsMatchQuery,
+  type DirtyMemoryReauditDecision,
   MAX_LSM_EXPERIENCE_DETAIL_CHARS,
   MAX_MEMORY_DETAIL_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
+  type MemoryCompactionPriorRecord,
   type MemoryDirtyReason,
   type MemoryItem,
   type MemoryKind,
@@ -14,6 +16,7 @@ import {
   type MemorySummaryItem,
   memoryItemSchema,
   memorySummaryItemSchema,
+  type SanitizedCompactionCandidate,
   type StoredMemoryRecord,
   tokenizeMemoryText,
   tokenizeToFtsColumn,
@@ -519,7 +522,7 @@ export function recordCommittedExperienceItem(
   if (supersededTarget) {
     stmt(
       db,
-      "UPDATE memory_items SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
+      "UPDATE memory_items SET status = 'superseded', superseded_by = ?, dirty_reason = NULL, updated_at = ? WHERE id = ?",
     ).run(created.id, ts, supersededTarget.id);
     supersededTarget = getMemoryItemById(db, supersededTarget.id);
   }
@@ -649,6 +652,170 @@ function listActiveTopicExperienceRecords(
     .map(storedMemoryRecordFromRow);
 }
 
+function listAllActiveRecordsForCompaction(
+  db: DatabaseSync,
+  topicId: string,
+): StoredMemoryRecord[] {
+  return stmt(
+    db,
+    "SELECT * FROM memory_items WHERE (scope = 'global' OR topic_id = ?) AND status = 'active' ORDER BY kind ASC, updated_at DESC, rowid DESC LIMIT 300",
+  )
+    .all(topicId)
+    .map(storedMemoryRecordFromRow);
+}
+
+function countDirtyTopicExperiences(db: DatabaseSync, topicId: string): number {
+  const row = stmt(
+    db,
+    "SELECT count(*) AS cnt FROM memory_items WHERE scope = 'topic' AND topic_id = ? AND kind = 'experience' AND status = 'active' AND dirty_reason IS NOT NULL",
+  ).get(topicId);
+  return Number(row?.cnt ?? 0);
+}
+
+function capturePriorRecordSnapshot(
+  db: DatabaseSync,
+  id: string,
+  map: Map<string, MemoryCompactionPriorRecord>,
+): void {
+  if (map.has(id)) return;
+  const rec = getStoredMemoryRecordById(db, id);
+  if (rec?.item.kind !== "experience") return;
+  if (rec.item.status !== "active" && rec.item.status !== "superseded") return;
+  map.set(id, {
+    id: rec.item.id,
+    status: rec.item.status,
+    supersededBy: rec.item.supersededBy,
+    fileSha256: rec.fileSha256,
+    dirtyReason: rec.dirtyReason,
+    updatedAt: rec.item.updatedAt,
+  });
+}
+
+function applyCompactionBatchMutations(
+  db: DatabaseSync,
+  input: {
+    readonly topicId: string;
+    readonly accepted: readonly SanitizedCompactionCandidate[];
+    readonly dirtyActions: readonly DirtyMemoryReauditDecision[];
+  },
+): {
+  readonly createdItems: MemoryItem[];
+  readonly priorRecords: MemoryCompactionPriorRecord[];
+} {
+  const ts = nowIso();
+  const priorMap = new Map<string, MemoryCompactionPriorRecord>();
+  const createdItems: MemoryItem[] = [];
+
+  for (const cand of input.accepted) {
+    for (const sid of cand.supersedesIds) {
+      capturePriorRecordSnapshot(db, sid, priorMap);
+    }
+    const created = insertMemoryRow(
+      db,
+      memoryItemSchema.parse({
+        id: randomUUID(),
+        scope: "topic",
+        topicId: input.topicId,
+        kind: "experience",
+        summary: cand.summary,
+        detail: cand.detail,
+        source: "agent_inferred",
+        checkpointId: null,
+        originMessageId: cand.originMessageId,
+        status: "active",
+        supersededBy: null,
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      {
+        keywords: cand.keywords,
+        relPath: cand.relPath,
+        fileSha256: cand.fileSha256,
+      },
+    );
+    createdItems.push(created);
+
+    for (const sid of cand.supersedesIds) {
+      if (!priorMap.has(sid)) continue;
+      stmt(
+        db,
+        "UPDATE memory_items SET status = 'superseded', superseded_by = ?, dirty_reason = NULL, updated_at = ? WHERE id = ? AND kind = 'experience'",
+      ).run(created.id, ts, sid);
+    }
+  }
+
+  for (const act of input.dirtyActions) {
+    if (act.action === "superseded_by_candidate") continue;
+    capturePriorRecordSnapshot(db, act.id, priorMap);
+    if (!priorMap.has(act.id)) continue;
+    if (act.action === "archive_missing") {
+      stmt(
+        db,
+        "UPDATE memory_items SET status = 'superseded', superseded_by = NULL, dirty_reason = NULL, updated_at = ? WHERE id = ? AND kind = 'experience'",
+      ).run(ts, act.id);
+    } else if (act.action === "refresh_sha256") {
+      stmt(
+        db,
+        "UPDATE memory_items SET file_sha256 = ?, dirty_reason = NULL, updated_at = ? WHERE id = ? AND kind = 'experience'",
+      ).run(act.nextSha256, ts, act.id);
+    }
+  }
+
+  return { createdItems, priorRecords: [...priorMap.values()] };
+}
+
+function rollbackCompactionBatchMutations(
+  db: DatabaseSync,
+  input: {
+    readonly createdIds: readonly string[];
+    readonly priorRecords: readonly MemoryCompactionPriorRecord[];
+  },
+): { readonly deletedCount: number; readonly restoredIds: string[] } {
+  const restoredIds: string[] = [];
+  for (const prior of input.priorRecords) {
+    const res = stmt(
+      db,
+      `UPDATE memory_items
+       SET status = ?, superseded_by = ?, file_sha256 = ?, dirty_reason = ?, updated_at = ?
+       WHERE id = ? AND kind = 'experience'`,
+    ).run(
+      prior.status,
+      prior.supersededBy,
+      prior.fileSha256,
+      prior.dirtyReason,
+      prior.updatedAt,
+      prior.id,
+    );
+    if (Number(res.changes) > 0) {
+      restoredIds.push(prior.id);
+      const restored = getStoredMemoryRecordById(db, prior.id);
+      if (restored) {
+        syncMemoryFtsRow(
+          db,
+          restored.item.id,
+          restored.keywords,
+          restored.item.summary,
+          restored.item.detail,
+          restored.relPath,
+        );
+      }
+    }
+  }
+
+  let deletedCount = 0;
+  for (const createdId of input.createdIds) {
+    stmt(
+      db,
+      "UPDATE memory_items SET status = 'active', superseded_by = NULL WHERE superseded_by = ?",
+    ).run(createdId);
+    const del = stmt(db, "DELETE FROM memory_items WHERE id = ?").run(createdId);
+    deleteMemoryFtsRow(db, createdId);
+    deletedCount += Number(del.changes);
+  }
+
+  return { deletedCount, restoredIds };
+}
+
 export const MemoryRecordOps = Object.freeze({
   getRecordById: getStoredMemoryRecordById,
   queryFtsCandidates: queryFtsMemoryCandidates,
@@ -656,4 +823,8 @@ export const MemoryRecordOps = Object.freeze({
   incrementAppearances: incrementMemoryAppearances,
   incrementHitCount: incrementMemoryHitCount,
   listActiveTopicExperiences: listActiveTopicExperienceRecords,
+  listAllActiveForCompaction: listAllActiveRecordsForCompaction,
+  countDirtyTopicExperiences,
+  applyCompactionBatchMutations,
+  rollbackCompactionBatchMutations,
 });

@@ -12,7 +12,11 @@ import type {
   WorkerState,
 } from "./domain.js";
 import type { DeskBlockedToolAttempt } from "./http-types.js";
-import type { MemoryItem, MemorySummaryItem } from "./memory-schemas.js";
+import type {
+  MemoryCompactionCandidateInput,
+  MemoryItem,
+  MemorySummaryItem,
+} from "./memory-schemas.js";
 import type {
   InspectReceiptInput,
   ReplyWorkerAskInput,
@@ -421,6 +425,48 @@ export interface AgentTurnExecutionResult {
   toolExecutions?: readonly ToolExecutionCapture[];
 }
 
+export interface MemoryCompactionTurnDigest {
+  readonly turnIndex: number;
+  readonly threadId: string;
+  readonly userText: string;
+  readonly assistantText: string;
+  readonly touchedFiles: readonly string[];
+  readonly originMessageId: string | null;
+}
+
+export interface MemoryCompactionDistillRequest {
+  readonly topicId: string;
+  readonly topicTitle: string;
+  readonly turns: readonly MemoryCompactionTurnDigest[];
+  readonly existingExperiences: ReadonlyArray<{
+    readonly id: string;
+    readonly summary: string;
+    readonly detail: string;
+    readonly keywords: string;
+    readonly relPath: string | null;
+    readonly dirtyReason: string | null;
+  }>;
+  readonly dirtyFiles: ReadonlyArray<{
+    readonly memoryId: string;
+    readonly relPath: string;
+    readonly exists: boolean;
+    readonly excerpt: string | null;
+  }>;
+  readonly signal: AbortSignal;
+}
+
+export type MemoryCompactionDistillResult =
+  | {
+      readonly ok: true;
+      readonly rawText: string;
+      readonly noop: boolean;
+      readonly candidates: readonly MemoryCompactionCandidateInput[];
+    }
+  | {
+      readonly ok: false;
+      readonly errorMessage: string;
+    };
+
 export interface AgentTurnDriver {
   getPaidLlmCallCount(): number;
   formatDeskUpdates(updates: readonly DeskQueuedUpdate[]): string;
@@ -432,6 +478,9 @@ export interface AgentTurnDriver {
     prompt: string;
   }): string;
   executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult>;
+  distillTopicMemory?(
+    request: MemoryCompactionDistillRequest,
+  ): Promise<MemoryCompactionDistillResult>;
 }
 
 export interface RawDispatcherContextData {

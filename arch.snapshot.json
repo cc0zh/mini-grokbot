@@ -27,6 +27,8 @@
   "tables": [
     "attention_items",
     "checkpoints",
+    "memory_compaction_batches",
+    "memory_compaction_watermarks",
     "memory_funnel_stats",
     "memory_items",
     "memory_tombstones",
@@ -174,6 +176,10 @@
     "mainlineMemoryStatusSchema": [
       "active",
       "superseded"
+    ],
+    "memoryCompactionBatchStatusSchema": [
+      "committed",
+      "rolled_back"
     ],
     "memoryDirtyReasonSchema": [
       "file_missing",

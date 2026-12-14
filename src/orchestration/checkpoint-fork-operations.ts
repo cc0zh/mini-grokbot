@@ -15,6 +15,7 @@ import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { materializeCowSandbox, persistSandboxBlobs } from "../state/workspace-stage.js";
 import { stopWorkerOp } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { reconcileTopicMemoryWatermarkOp } from "./memory-compaction-runner.js";
 import {
   dropSnapshotSubtreeOp,
   refreshSnapshotStateOp,
@@ -340,6 +341,7 @@ export function promoteForkOp(
   if (!walRes.ok) return { status: 404, code: walRes.code };
 
   teardownSandboxDirsSafe(walRes.sandboxDirsToCleanup);
+  reconcileTopicMemoryWatermarkOp(ctx, topic.id);
   const updatedWorker =
     ctx.store.transaction(() => ctx.store.getWorkerSession(checked.worker.id), "BEGIN") ??
     checked.worker;

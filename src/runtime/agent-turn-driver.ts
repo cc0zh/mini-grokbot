@@ -9,6 +9,8 @@ import {
   type DeskQueuedUpdate,
   type EmpiricalTurnEvidence,
   type ExternalTapeResolver,
+  type MemoryCompactionDistillRequest,
+  type MemoryCompactionDistillResult,
   SECRETARY_TOOL_SET,
   type ToolExecutionCapture,
   TREE_HASH_EXEC_TOOL_SET,
@@ -27,6 +29,7 @@ import {
   buildWorkerUserPrompt,
   formatDeskDispatchEnvelope,
   formatDeskUpdatesEnvelope,
+  MemoryCompactionPrompt,
   SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./desk-context.js";
@@ -417,6 +420,53 @@ export function createAgentTurnDriver({
     getPaidLlmCallCount: () => paidLlmCalls,
     formatDeskUpdates: (updates: readonly DeskQueuedUpdate[]) => formatDeskUpdatesEnvelope(updates),
     formatDeskDispatch: (info) => formatDeskDispatchEnvelope(info),
+
+    async distillTopicMemory(
+      request: MemoryCompactionDistillRequest,
+    ): Promise<MemoryCompactionDistillResult> {
+      try {
+        const { liveModel: model, liveStreamFn } = await resolveLiveModel();
+        const gate = createToolGate({
+          runId: `mem-compact-${request.topicId}`,
+          threadId: `desk:compaction:${request.topicId}`,
+          trustLevel: "delegated",
+          sessionKind: "coworker",
+        });
+        const loopResult = await runSessionLoop({
+          model,
+          streamFn: liveStreamFn,
+          systemPrompt: MemoryCompactionPrompt.SYSTEM_PROMPT,
+          historyMessages: [],
+          promptMessage: MemoryCompactionPrompt.buildUserPrompt(request),
+          tools: [],
+          gate,
+          allowedToolNames: new Set(),
+          sessionId: `desk:compaction:${request.topicId}`,
+          signal: request.signal,
+          maxLlmTurns: 1,
+          maxToolCalls: 0,
+        });
+        if (loopResult.status === "aborted" || loopResult.status === "error") {
+          return {
+            ok: false,
+            errorMessage: loopResult.errorMessage ?? loopResult.status,
+          };
+        }
+        const rawText = loopResult.finalTurnText || loopResult.lastAnyTurnText;
+        const parsed = MemoryCompactionPrompt.parseReply(rawText);
+        return {
+          ok: true,
+          rawText,
+          noop: parsed.noop,
+          candidates: parsed.candidates,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
 
     async executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult> {
       const collector: WorkspaceObservationCollector = {

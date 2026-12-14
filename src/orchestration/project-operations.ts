@@ -28,6 +28,7 @@ import {
 import { isMessageExcludedByRewind, validateTaskStage } from "../state/task-meta.js";
 import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { reconcileTopicMemoryWatermarkInTx } from "./memory-compaction-runner.js";
 import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
@@ -606,6 +607,7 @@ export function rewindCheckpointOp(
       rewoundThreadIds: affectedWorkerIds,
     });
     affectedWorkerIds.push(...droppedSnapshots.pausedThreadIds);
+    reconcileTopicMemoryWatermarkInTx(ctx.store, cp.topicId);
 
     return {
       ok: true as const,

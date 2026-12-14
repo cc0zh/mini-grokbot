@@ -7,6 +7,7 @@ import {
   attentionItemTypeSchema,
   mailboxSignalKindSchema,
   mainlineMemoryStatusSchema,
+  memoryCompactionBatchStatusSchema,
   memoryDirtyReasonSchema,
   memoryKindSchema,
   memoryScopeSchema,
@@ -46,6 +47,7 @@ const memoryKinds = sqlEnumList(memoryKindSchema.options);
 const memorySources = sqlEnumList(memorySourceSchema.options);
 const memoryStatuses = sqlEnumList(mainlineMemoryStatusSchema.options);
 const memoryDirtyReasons = sqlEnumList(memoryDirtyReasonSchema.options);
+const memoryCompactionBatchStatuses = sqlEnumList(memoryCompactionBatchStatusSchema.options);
 const mailboxKinds = sqlEnumList(mailboxSignalKindSchema.options);
 const askRelayStatuses = sqlEnumList(workerAskRelayStatusSchema.options);
 const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
@@ -382,6 +384,39 @@ const schema = `
     updated_at TEXT NOT NULL
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS memory_compaction_watermarks (
+    topic_id TEXT PRIMARY KEY NOT NULL REFERENCES topics(id),
+    settled_seq INTEGER NOT NULL DEFAULT 0 CHECK (settled_seq >= 0),
+    compacted_seq INTEGER NOT NULL DEFAULT 0 CHECK (compacted_seq >= 0),
+    unmerged_turns INTEGER NOT NULL DEFAULT 0 CHECK (unmerged_turns >= 0),
+    last_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (last_message_rowid >= 0),
+    compacted_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (compacted_message_rowid >= 0),
+    updated_at TEXT NOT NULL,
+    CHECK (compacted_seq <= settled_seq),
+    CHECK (compacted_message_rowid <= last_message_rowid)
+  ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS memory_compaction_batches (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    watermark_from_seq INTEGER NOT NULL CHECK (watermark_from_seq >= 0),
+    watermark_to_seq INTEGER NOT NULL CHECK (watermark_to_seq >= watermark_from_seq),
+    from_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (from_message_rowid >= 0),
+    to_message_rowid INTEGER NOT NULL DEFAULT 0 CHECK (to_message_rowid >= from_message_rowid),
+    created_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(created_ids_json) = 'array'),
+    prior_records_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(prior_records_json) = 'array'),
+    status TEXT NOT NULL DEFAULT 'committed' CHECK (status IN (${memoryCompactionBatchStatuses})),
+    created_at TEXT NOT NULL,
+    rolled_back_at TEXT,
+    CHECK (
+      (status = 'committed' AND rolled_back_at IS NULL)
+      OR (status = 'rolled_back' AND rolled_back_at IS NOT NULL)
+    )
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS memory_compaction_batches_by_topic
+    ON memory_compaction_batches(topic_id, created_at DESC);
+
   CREATE TABLE IF NOT EXISTS tool_receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -477,6 +512,8 @@ export function openDatabase(path: string): DatabaseSync {
       ]) &&
       hasSchemaTable(db, "memory_tombstones") &&
       hasSchemaTable(db, "memory_funnel_stats") &&
+      hasSchemaTable(db, "memory_compaction_watermarks") &&
+      hasSchemaTable(db, "memory_compaction_batches") &&
       hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
         "keywords",
         "rel_path",

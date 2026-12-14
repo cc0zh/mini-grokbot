@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
 import {
   buildFtsMatchQuery,
-  canonicalTombstoneSeed,
+  DEFAULT_COMPACTION_WATERMARK_TURNS,
   DEFAULT_L1_MEMORY_BUDGET_BYTES,
   escapePromptData,
   escapeXmlAttr,
+  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
   MAX_L1_MEMORY_BUDGET_BYTES,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
   MEMORY_FILE_SOFT_DIRTY_NOTICE,
   type MemoryFileLivenessDecision,
   type MemoryFileState,
@@ -17,8 +18,22 @@ import {
   tokenizeMemoryText,
   tokenizeToFtsColumn,
 } from "../contracts/index.js";
+import {
+  computeTombstoneFingerprint,
+  evaluateCompactionBatch,
+  isNoopMemoryUpdate,
+  normalizeCompactionKeywords,
+} from "./memory-compaction-policy.js";
+import {
+  containsMemoryPromptInjection,
+  isEphemeralProgressLog,
+  isSubstantiveTurnForWatermark,
+  parseCompactionModelOutput,
+  redactMemorySecrets,
+  stripMemoryEchoBlocks,
+} from "./memory-sanitization.js";
 
-export { buildFtsMatchQuery, tokenizeMemoryText, tokenizeToFtsColumn };
+export { buildFtsMatchQuery, computeTombstoneFingerprint, tokenizeMemoryText, tokenizeToFtsColumn };
 
 const SENSITIVE_MEMORY_BASENAMES = new Set([
   ".env",
@@ -323,17 +338,13 @@ export function packL1Directory(input: {
   };
 }
 
-export function computeTombstoneFingerprint(summary: string, detail = ""): string {
-  return createHash("sha256")
-    .update(canonicalTombstoneSeed(summary, detail), "utf8")
-    .digest("hex")
-    .slice(0, 32);
-}
-
 export const MemoryPolicy = Object.freeze({
   DEFAULT_L1_MEMORY_BUDGET_BYTES,
   MIN_L1_MEMORY_BUDGET_BYTES,
   MAX_L1_MEMORY_BUDGET_BYTES,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
+  DEFAULT_COMPACTION_WATERMARK_TURNS,
   MEMORY_FILE_SOFT_DIRTY_NOTICE,
   tokenize: tokenizeMemoryText,
   tokenizeToFtsColumn,
@@ -344,4 +355,13 @@ export const MemoryPolicy = Object.freeze({
   formatL1MemoryLineXml,
   packL1Directory,
   computeTombstoneFingerprint,
+  stripEchoBlocks: stripMemoryEchoBlocks,
+  redactSecrets: redactMemorySecrets,
+  containsPromptInjection: containsMemoryPromptInjection,
+  isSubstantiveTurnForWatermark,
+  isEphemeralProgressLog,
+  isNoopMemoryUpdate,
+  normalizeCompactionKeywords,
+  evaluateCompactionBatch,
+  parseCompactionModelOutput,
 });

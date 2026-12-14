@@ -19,6 +19,7 @@ import type {
   DeskUpdateReason,
   DeskUpdateTaskMetaBody,
   DeskWorkerSummary,
+  MemoryScope,
   SecretarySession,
   SnapshotStatus,
   Topic,
@@ -51,6 +52,11 @@ import {
   resolveWatchdogLimitsFromEnv,
 } from "./desk-types.js";
 import { LiveHandleRegistry } from "./live-handles.js";
+import {
+  MemoryCompactionRunner,
+  reconcileTopicMemoryWatermarkOp,
+  rollbackMemoryCompactionBatchOp,
+} from "./memory-compaction-runner.js";
 import {
   createMemoryOp,
   deleteMemoryOp,
@@ -118,6 +124,7 @@ export class DeskCoordinator {
   private closed = false;
   private readonly scheduleRunner: ScheduleRunner;
   private readonly taskWatchdog: TaskWatchdog;
+  private readonly memoryCompactor: MemoryCompactionRunner;
   private readonly ctx: DeskRuntimeContext;
   private readonly engine: SessionTurnEngine;
 
@@ -151,6 +158,11 @@ export class DeskCoordinator {
       runGuarded: (label, fn) => this.runGuarded(label, fn),
       spawnDelegatedTurn: (workerSessionId, task, ownerKind, options) =>
         this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind, options),
+      onTurnFinishedSync: (threadId, status) => {
+        if (status === "completed") {
+          this.memoryCompactor.onMainlineTurnFinishedSync(threadId);
+        }
+      },
       onTurnSettled: async (threadId, status) => {
         const handledBySubagent = await settleSubagentTurnOp(this.ctx, threadId, status);
         if (!handledBySubagent) {
@@ -168,12 +180,19 @@ export class DeskCoordinator {
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_WATCHDOG_POLL_MS) ?? 15_000,
       stallThresholdMs: parsePositiveIntEnv(this.env.DESK_TASK_STALL_MS) ?? 120_000,
     });
+    this.memoryCompactor = new MemoryCompactionRunner(this.ctx, {
+      idleDebounceMs: parsePositiveIntEnv(this.env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
+      pollIntervalMs: parsePositiveIntEnv(this.env.DESK_MEMORY_COMPACTION_POLL_MS) ?? 30_000,
+    });
     reconcileOrphansOnStartupOp(this.ctx);
     if (this.env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") {
       this.scheduleRunner.start();
     }
     if (this.env.DESK_DISABLE_WATCHDOG !== "1") {
       this.taskWatchdog.start();
+    }
+    if (this.env.DESK_DISABLE_MEMORY_COMPACTION !== "1") {
+      this.memoryCompactor.start();
     }
     this.engine.drainMailbox();
   }
@@ -455,6 +474,26 @@ export class DeskCoordinator {
     updateMemoryOp(this.ctx, memoryId, patch);
   deleteMemory = (memoryId: string) => deleteMemoryOp(this.ctx, memoryId);
   openMemoryMirror = (body: DeskOpenMemoryMirrorBody) => openMemoryMirrorOp(this.ctx, body);
+  compactTopicMemory = (
+    topicId: string,
+    options?: Parameters<MemoryCompactionRunner["compactTopic"]>[1],
+  ) => this.memoryCompactor.compactTopic(topicId, options);
+  runMemoryCompactionSweep = () => this.memoryCompactor.sweepEligibleTopics();
+  drainMemoryCompactions = () => this.memoryCompactor.drainInFlight();
+  isTopicMemoryCompacting = (topicId: string) => this.memoryCompactor.isTopicCompacting(topicId);
+  rollbackMemoryCompactionBatch = (batchId: string) =>
+    rollbackMemoryCompactionBatchOp(this.ctx, batchId);
+  reconcileTopicMemoryWatermark = (topicId: string) =>
+    reconcileTopicMemoryWatermarkOp(this.ctx, topicId);
+  getTopicMemoryWatermark = (topicId: string) =>
+    this.store.transaction(() => this.store.memory.getWatermark(topicId), "BEGIN");
+  listMemoryCompactionBatches = (topicId: string, limit?: number) =>
+    this.store.transaction(() => this.store.memory.listCompactionBatches(topicId, limit), "BEGIN");
+  getMemoryFunnelReport = (input: {
+    readonly scope: MemoryScope;
+    readonly topicId?: string | null;
+  }) => this.store.transaction(() => this.store.memory.getFunnelReport(input), "BEGIN");
+
   stopWorker = (workerId: string, options?: { allowPreemptHuman?: boolean }) =>
     stopWorkerOp(this.ctx, workerId, options);
   dismissCoworker = (workerId: string) => dismissCoworkerOp(this.ctx, workerId);
@@ -604,6 +643,7 @@ export class DeskCoordinator {
     this.closed = true;
     this.scheduleRunner.stop();
     this.taskWatchdog.stop();
+    this.memoryCompactor.stop();
     this.liveHandles.abortAll(new Error("coordinator_stopped"));
   }
 }

@@ -1,0 +1,610 @@
+import {
+  DEFAULT_COMPACTION_WATERMARK_TURNS,
+  type DirtyMemoryReauditDecision,
+  type MemoryCompactionBatchRecord,
+  type MemoryCompactionCandidateInput,
+  type MemoryCompactionDistillRequest,
+  type MemoryCompactionTurnDigest,
+  type MemoryCompactionWatermark,
+  type MemoryItem,
+  type RejectedCompactionCandidate,
+  type SettledMainlineTurnSlice,
+} from "../contracts/index.js";
+import { MemoryPolicy } from "../governance/memory-policy.js";
+import type { DeskStore } from "../state/desk-store.js";
+import { inspectWorkspaceMemoryFileState } from "../state/memory-ledger.js";
+import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
+import { syncMirrorsForScope } from "./memory-operations.js";
+
+export type TopicCompactionOutcome =
+  | {
+      readonly executed: false;
+      readonly reason:
+        | "coordinator_closed"
+        | "topic_not_found"
+        | "topic_archived"
+        | "topic_busy"
+        | "topic_compaction_locked"
+        | "below_watermark"
+        | "driver_unavailable"
+        | "distill_failed"
+        | "watermark_shifted";
+      readonly errorMessage?: string;
+    }
+  | {
+      readonly executed: true;
+      readonly noop: boolean;
+      readonly batch: MemoryCompactionBatchRecord | null;
+      readonly createdItems: readonly MemoryItem[];
+      readonly rejected: readonly RejectedCompactionCandidate[];
+      readonly dirtyActions: readonly DirtyMemoryReauditDecision[];
+      readonly watermark: MemoryCompactionWatermark;
+    };
+
+export type RollbackCompactionBatchResult =
+  | {
+      readonly ok: true;
+      readonly batch: MemoryCompactionBatchRecord;
+      readonly deletedCount: number;
+      readonly restoredIds: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: "batch_not_found" | "batch_already_rolled_back";
+    };
+
+export function resolveCompactionTurnThreshold(env: NodeJS.ProcessEnv): number {
+  return (
+    parsePositiveIntEnv(env.DESK_MEMORY_COMPACTION_TURNS) ?? DEFAULT_COMPACTION_WATERMARK_TURNS
+  );
+}
+
+export function isTopicIdleInTx(store: DeskStore, topicId: string): boolean {
+  if (store.hasRunningWorkerOrExecOnTopic(topicId)) return false;
+  return !store.workflows.listSummariesByTopic(topicId).some((wf) => wf.status === "running");
+}
+
+function selectSubstantiveMainlineTurns(
+  rawTurns: readonly SettledMainlineTurnSlice[],
+): SettledMainlineTurnSlice[] {
+  return rawTurns.filter((turn) =>
+    MemoryPolicy.isSubstantiveTurnForWatermark({
+      userText: turn.userText,
+      assistantText: turn.assistantText,
+      toolCount: turn.toolCount,
+    }),
+  );
+}
+
+export function reconcileTopicMemoryWatermarkInTx(
+  store: DeskStore,
+  topicId: string,
+): {
+  readonly watermark: MemoryCompactionWatermark;
+  readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
+} {
+  const prev = store.memory.getWatermark(topicId);
+  const substantive = selectSubstantiveMainlineTurns(
+    store.memory.collectSettledMainlineTurns(topicId),
+  );
+  const settledSeq = substantive.length;
+  const lastRowid = substantive.at(-1)?.assistantMessageRowid ?? 0;
+  const compactedRowid = Math.min(prev.compactedMessageRowid, lastRowid);
+  const unmergedSlices = substantive.filter((t) => t.assistantMessageRowid > compactedRowid);
+  const compactedSeq = Math.max(0, settledSeq - unmergedSlices.length);
+
+  const watermark = store.memory.saveWatermark({
+    topicId,
+    settledSeq,
+    compactedSeq,
+    unmergedTurns: unmergedSlices.length,
+    lastMessageRowid: lastRowid,
+    compactedMessageRowid: compactedRowid,
+  });
+  return { watermark, unmergedSlices };
+}
+
+export function reconcileTopicMemoryWatermarkOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+): MemoryCompactionWatermark | null {
+  if (ctx.isClosed()) return null;
+  return ctx.store.transaction(() => {
+    const topic = ctx.store.getTopic(topicId);
+    if (!topic) return null;
+    return reconcileTopicMemoryWatermarkInTx(ctx.store, topicId).watermark;
+  });
+}
+
+function sanitizeTurnForCompactionPrompt(
+  slice: SettledMainlineTurnSlice,
+  index: number,
+): MemoryCompactionTurnDigest {
+  const userClean = MemoryPolicy.redactSecrets(MemoryPolicy.stripEchoBlocks(slice.userText)).text;
+  const assistantClean = MemoryPolicy.redactSecrets(
+    MemoryPolicy.stripEchoBlocks(slice.assistantText),
+  ).text;
+  return {
+    turnIndex: index + 1,
+    threadId: slice.threadId,
+    userText: [...userClean].slice(0, 2_400).join(""),
+    assistantText: [...assistantClean].slice(0, 3_200).join(""),
+    touchedFiles: slice.touchedFiles,
+    originMessageId: slice.assistantMessageId,
+  };
+}
+
+function readDirtyFileExcerpts(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+  workspacePath: string | null,
+  dirtyRecords: ReadonlyArray<{ readonly id: string; readonly relPath: string }>,
+): MemoryCompactionDistillRequest["dirtyFiles"] {
+  const out: Array<{
+    readonly memoryId: string;
+    readonly relPath: string;
+    readonly exists: boolean;
+    readonly excerpt: string | null;
+  }> = [];
+
+  for (const rec of dirtyRecords) {
+    const safe = MemoryPolicy.validateSafeRelPath(rec.relPath);
+    if (!safe.ok) {
+      out.push({ memoryId: rec.id, relPath: rec.relPath, exists: false, excerpt: null });
+      continue;
+    }
+    const fState = inspectWorkspaceMemoryFileState(workspacePath, safe.relPath);
+    if (fState.state !== "present") {
+      out.push({ memoryId: rec.id, relPath: safe.relPath, exists: false, excerpt: null });
+      continue;
+    }
+    let excerpt: string | null = null;
+    const rawRead = ctx.workspaceHooks?.readProjectFile(topicId, workspacePath, safe.relPath, {
+      offset: 1,
+      limit: 80,
+    });
+    if (rawRead && typeof rawRead === "object" && "content" in rawRead) {
+      const text = String((rawRead as { content?: unknown }).content ?? "");
+      excerpt = [...MemoryPolicy.redactSecrets(text).text].slice(0, 2_000).join("");
+    }
+    out.push({ memoryId: rec.id, relPath: safe.relPath, exists: true, excerpt });
+  }
+  return out;
+}
+
+export function rollbackMemoryCompactionBatchOp(
+  ctx: DeskRuntimeContext,
+  batchId: string,
+): RollbackCompactionBatchResult {
+  const txRes = ctx.store.transaction<RollbackCompactionBatchResult>(() => {
+    const existing = ctx.store.memory.getCompactionBatchById(batchId);
+    if (!existing) return { ok: false, code: "batch_not_found" };
+    if (existing.status === "rolled_back") {
+      return { ok: false, code: "batch_already_rolled_back" };
+    }
+    const reverted = ctx.store.memory.rollbackCompactionBatchMutations({
+      createdIds: existing.createdIds,
+      priorRecords: existing.priorRecords,
+    });
+    const marked = ctx.store.memory.markCompactionBatchRolledBack(batchId);
+    return {
+      ok: true,
+      batch: marked ?? {
+        ...existing,
+        status: "rolled_back",
+        rolledBackAt: new Date().toISOString(),
+      },
+      deletedCount: reverted.deletedCount,
+      restoredIds: reverted.restoredIds,
+    };
+  });
+
+  if (txRes.ok) {
+    syncMirrorsForScope(ctx, "topic", txRes.batch.topicId);
+    ctx.emitUpdate("memory_updated", { topicId: txRes.batch.topicId });
+  }
+  return txRes;
+}
+
+interface PreparedTopicCompaction {
+  readonly topicId: string;
+  readonly topicTitle: string;
+  readonly workspacePath: string | null;
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly fromRowid: number;
+  readonly toRowid: number;
+  readonly turns: readonly MemoryCompactionTurnDigest[];
+  readonly existingExperiences: MemoryCompactionDistillRequest["existingExperiences"];
+  readonly dirtyFiles: MemoryCompactionDistillRequest["dirtyFiles"];
+}
+
+export class MemoryCompactionRunner {
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly activeTopicLocks = new Map<
+    string,
+    { readonly controller: AbortController; readonly promise: Promise<TopicCompactionOutcome> }
+  >();
+  private closed = false;
+
+  constructor(
+    private readonly ctx: DeskRuntimeContext,
+    private readonly options: {
+      readonly idleDebounceMs: number;
+      readonly pollIntervalMs: number;
+    },
+  ) {}
+
+  start(): void {
+    if (this.closed || this.pollTimer) return;
+    this.pollTimer = setInterval(
+      () => this.sweepEligibleTopics(),
+      this.options.pollIntervalMs,
+    ).unref();
+  }
+
+  onMainlineTurnFinishedSync(threadId: string): void {
+    if (this.closed || this.ctx.isClosed()) return;
+    const topicInfo = this.ctx.store.transaction(() => {
+      const worker = this.ctx.store.getWorkerSession(threadId);
+      if (worker?.sessionKind !== "coworker" || worker.activeSnapshotId !== null) {
+        return null;
+      }
+      const topic = this.ctx.store.getTopic(worker.topicId);
+      if (!topic || topic.archivedAt) return null;
+      const { watermark } = reconcileTopicMemoryWatermarkInTx(this.ctx.store, topic.id);
+      const dirtyCount = this.ctx.store.memory.countDirtyTopicExperiences(topic.id);
+      return { topicId: topic.id, watermark, dirtyCount };
+    });
+    if (!topicInfo) return;
+    if (this.ctx.env.DESK_DISABLE_MEMORY_COMPACTION === "1") return;
+
+    const threshold = resolveCompactionTurnThreshold(this.ctx.env);
+    if (topicInfo.watermark.unmergedTurns >= threshold || topicInfo.dirtyCount > 0) {
+      this.scheduleTopicIdleCheck(topicInfo.topicId);
+    }
+  }
+
+  scheduleTopicIdleCheck(topicId: string, delayMs = this.options.idleDebounceMs): void {
+    if (this.closed || this.ctx.isClosed()) return;
+    const prev = this.idleTimers.get(topicId);
+    if (prev) clearTimeout(prev);
+    const handle = setTimeout(
+      () => {
+        this.idleTimers.delete(topicId);
+        if (this.closed || this.ctx.isClosed()) return;
+        this.ctx.runGuarded("memory_compaction_idle", () => this.compactTopic(topicId));
+      },
+      Math.max(10, delayMs),
+    );
+    handle.unref();
+    this.idleTimers.set(topicId, handle);
+  }
+
+  sweepEligibleTopics(): void {
+    if (this.closed || this.ctx.isClosed()) return;
+    const threshold = resolveCompactionTurnThreshold(this.ctx.env);
+    const eligibleIds = this.ctx.store.transaction(() => {
+      const ids: string[] = [];
+      for (const topic of this.ctx.store.listTopics()) {
+        if (topic.archivedAt || this.activeTopicLocks.has(topic.id)) continue;
+        if (!isTopicIdleInTx(this.ctx.store, topic.id)) continue;
+        const { watermark } = reconcileTopicMemoryWatermarkInTx(this.ctx.store, topic.id);
+        const dirtyCount = this.ctx.store.memory.countDirtyTopicExperiences(topic.id);
+        if (watermark.unmergedTurns >= threshold || dirtyCount > 0) {
+          ids.push(topic.id);
+        }
+      }
+      return ids;
+    });
+
+    for (const topicId of eligibleIds) {
+      if (this.closed || this.ctx.isClosed()) return;
+      this.ctx.runGuarded("memory_compaction_sweep", () => this.compactTopic(topicId));
+    }
+  }
+
+  isTopicCompacting(topicId: string): boolean {
+    return this.activeTopicLocks.has(topicId);
+  }
+
+  async drainInFlight(): Promise<void> {
+    const pending = [...this.activeTopicLocks.values()].map((entry) => entry.promise);
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+  }
+
+  stop(): void {
+    this.closed = true;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    for (const timer of this.idleTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.idleTimers.clear();
+    for (const { controller } of this.activeTopicLocks.values()) {
+      controller.abort(new Error("memory_compactor_stopped"));
+    }
+    this.activeTopicLocks.clear();
+  }
+
+  compactTopic(
+    topicId: string,
+    options?: {
+      readonly force?: boolean;
+      readonly candidates?: readonly MemoryCompactionCandidateInput[];
+    },
+  ): Promise<TopicCompactionOutcome> {
+    if (this.closed || this.ctx.isClosed()) {
+      return Promise.resolve({ executed: false, reason: "coordinator_closed" });
+    }
+    if (this.activeTopicLocks.has(topicId)) {
+      return Promise.resolve({ executed: false, reason: "topic_compaction_locked" });
+    }
+
+    const controller = new AbortController();
+    const promise = this.executeLockedCompaction(topicId, controller.signal, options).finally(
+      () => {
+        const cur = this.activeTopicLocks.get(topicId);
+        if (cur?.controller === controller) {
+          this.activeTopicLocks.delete(topicId);
+        }
+      },
+    );
+    this.activeTopicLocks.set(topicId, { controller, promise });
+    return promise;
+  }
+
+  private prepareCompactionInput(
+    topicId: string,
+    force: boolean,
+  ):
+    | { readonly ok: true; readonly prepared: PreparedTopicCompaction }
+    | { readonly ok: false; readonly outcome: TopicCompactionOutcome } {
+    const threshold = resolveCompactionTurnThreshold(this.ctx.env);
+    const snap = this.ctx.store.transaction(() => {
+      const topic = this.ctx.store.getTopic(topicId);
+      if (!topic) return { kind: "not_found" as const };
+      if (topic.archivedAt) return { kind: "archived" as const };
+      if (!isTopicIdleInTx(this.ctx.store, topicId)) return { kind: "busy" as const };
+
+      const { watermark, unmergedSlices } = reconcileTopicMemoryWatermarkInTx(
+        this.ctx.store,
+        topicId,
+      );
+      const activeExps = this.ctx.store.memory.listActiveTopicExperiences(topicId, 120);
+      const dirtyRecords = activeExps
+        .filter((r) => r.dirtyReason !== null && Boolean(r.relPath))
+        .map((r) => ({ id: r.item.id, relPath: r.relPath ?? "" }));
+
+      const eligible =
+        dirtyRecords.length > 0 ||
+        watermark.unmergedTurns >= threshold ||
+        (force && watermark.unmergedTurns > 0);
+      if (!eligible) return { kind: "below" as const };
+
+      return {
+        kind: "ready" as const,
+        topic,
+        watermark,
+        unmergedSlices,
+        activeExps,
+        dirtyRecords,
+      };
+    });
+
+    if (snap.kind === "not_found") {
+      return { ok: false, outcome: { executed: false, reason: "topic_not_found" } };
+    }
+    if (snap.kind === "archived") {
+      return { ok: false, outcome: { executed: false, reason: "topic_archived" } };
+    }
+    if (snap.kind === "busy") {
+      return { ok: false, outcome: { executed: false, reason: "topic_busy" } };
+    }
+    if (snap.kind === "below") {
+      return { ok: false, outcome: { executed: false, reason: "below_watermark" } };
+    }
+
+    const dirtyFiles = readDirtyFileExcerpts(
+      this.ctx,
+      topicId,
+      snap.topic.workspacePath,
+      snap.dirtyRecords,
+    );
+    const turns = snap.unmergedSlices.map((s, idx) => sanitizeTurnForCompactionPrompt(s, idx));
+
+    return {
+      ok: true,
+      prepared: {
+        topicId,
+        topicTitle: snap.topic.title,
+        workspacePath: snap.topic.workspacePath,
+        fromSeq: snap.watermark.compactedSeq,
+        toSeq: snap.watermark.settledSeq,
+        fromRowid: snap.watermark.compactedMessageRowid,
+        toRowid: snap.watermark.lastMessageRowid,
+        turns,
+        existingExperiences: snap.activeExps.map((r) => ({
+          id: r.item.id,
+          summary: r.item.summary,
+          detail: r.item.detail,
+          keywords: r.keywords,
+          relPath: r.relPath,
+          dirtyReason: r.dirtyReason,
+        })),
+        dirtyFiles,
+      },
+    };
+  }
+
+  private async resolveRawCandidates(
+    prepared: PreparedTopicCompaction,
+    signal: AbortSignal,
+    overrideCandidates?: readonly MemoryCompactionCandidateInput[],
+  ): Promise<
+    | { readonly ok: true; readonly candidates: readonly MemoryCompactionCandidateInput[] }
+    | { readonly ok: false; readonly outcome: TopicCompactionOutcome }
+  > {
+    if (overrideCandidates !== undefined) {
+      return { ok: true, candidates: overrideCandidates };
+    }
+    if (prepared.turns.length === 0 && prepared.dirtyFiles.every((df) => !df.exists)) {
+      return { ok: true, candidates: [] };
+    }
+    if (!this.ctx.driver.distillTopicMemory) {
+      return { ok: false, outcome: { executed: false, reason: "driver_unavailable" } };
+    }
+    const res = await this.ctx.driver.distillTopicMemory({
+      topicId: prepared.topicId,
+      topicTitle: prepared.topicTitle,
+      turns: prepared.turns,
+      existingExperiences: prepared.existingExperiences,
+      dirtyFiles: prepared.dirtyFiles,
+      signal,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        outcome: { executed: false, reason: "distill_failed", errorMessage: res.errorMessage },
+      };
+    }
+    return { ok: true, candidates: res.noop ? [] : res.candidates };
+  }
+
+  private async executeLockedCompaction(
+    topicId: string,
+    signal: AbortSignal,
+    options?: {
+      readonly force?: boolean;
+      readonly candidates?: readonly MemoryCompactionCandidateInput[];
+    },
+  ): Promise<TopicCompactionOutcome> {
+    const prep = this.prepareCompactionInput(topicId, Boolean(options?.force));
+    if (!prep.ok) return prep.outcome;
+    if (this.closed || this.ctx.isClosed() || signal.aborted) {
+      return { executed: false, reason: "coordinator_closed" };
+    }
+
+    const distilled = await this.resolveRawCandidates(prep.prepared, signal, options?.candidates);
+    if (!distilled.ok) return distilled.outcome;
+    if (this.closed || this.ctx.isClosed() || signal.aborted) {
+      return { executed: false, reason: "coordinator_closed" };
+    }
+
+    const committed = this.commitEvaluatedBatchInTx(prep.prepared, distilled.candidates);
+    if (committed.executed && !committed.noop) {
+      syncMirrorsForScope(this.ctx, "topic", topicId);
+      this.ctx.emitUpdate("memory_updated", { topicId });
+    }
+    return committed;
+  }
+
+  private commitEvaluatedBatchInTx(
+    prepared: PreparedTopicCompaction,
+    rawCandidates: readonly MemoryCompactionCandidateInput[],
+  ): TopicCompactionOutcome {
+    return this.ctx.store.transaction<TopicCompactionOutcome>(() => {
+      if (this.closed || this.ctx.isClosed()) {
+        return { executed: false, reason: "coordinator_closed" };
+      }
+      const topic = this.ctx.store.getTopic(prepared.topicId);
+      if (!topic) return { executed: false, reason: "topic_not_found" };
+      if (!isTopicIdleInTx(this.ctx.store, prepared.topicId)) {
+        return { executed: false, reason: "topic_busy" };
+      }
+
+      const reconciled = reconcileTopicMemoryWatermarkInTx(this.ctx.store, prepared.topicId);
+      if (reconciled.watermark.lastMessageRowid < prepared.toRowid) {
+        return { executed: false, reason: "watermark_shifted" };
+      }
+
+      const existingRecords = this.ctx.store.memory.listAllActiveForCompaction(prepared.topicId);
+      const topicTombstones = this.ctx.store.memory.listTombstones({
+        scope: "topic",
+        topicId: prepared.topicId,
+      });
+      const globalTombstones = this.ctx.store.memory.listTombstones({ scope: "global" });
+      const evaluated = MemoryPolicy.evaluateCompactionBatch({
+        candidates: rawCandidates,
+        existingRecords,
+        tombstones: [...topicTombstones, ...globalTombstones],
+        validateRelPath: MemoryPolicy.validateSafeRelPath,
+        inspectFileState: (rel) => inspectWorkspaceMemoryFileState(topic.workspacePath, rel),
+      });
+
+      const remainingAfterRowid = selectSubstantiveMainlineTurns(
+        this.ctx.store.memory.collectSettledMainlineTurns(prepared.topicId),
+      ).filter((t) => t.assistantMessageRowid > prepared.toRowid);
+      const nextCompactedSeq = Math.max(
+        0,
+        reconciled.watermark.settledSeq - remainingAfterRowid.length,
+      );
+      const nextWatermark = this.ctx.store.memory.saveWatermark({
+        topicId: prepared.topicId,
+        settledSeq: reconciled.watermark.settledSeq,
+        compactedSeq: nextCompactedSeq,
+        unmergedTurns: remainingAfterRowid.length,
+        lastMessageRowid: reconciled.watermark.lastMessageRowid,
+        compactedMessageRowid: prepared.toRowid,
+      });
+
+      if (evaluated.isNoop) {
+        this.ctx.store.memory.incrementFunnel({
+          scope: "topic",
+          topicId: prepared.topicId,
+          compactionNoops: 1,
+          ...(evaluated.tombstoneBlockedCount > 0
+            ? { tombstoneBlocks: evaluated.tombstoneBlockedCount }
+            : {}),
+        });
+        return {
+          executed: true,
+          noop: true,
+          batch: null,
+          createdItems: [],
+          rejected: evaluated.rejected,
+          dirtyActions: evaluated.dirtyActions,
+          watermark: nextWatermark,
+        };
+      }
+
+      const applied = this.ctx.store.memory.applyCompactionBatchMutations({
+        topicId: prepared.topicId,
+        accepted: evaluated.accepted,
+        dirtyActions: evaluated.dirtyActions,
+      });
+      const batch = this.ctx.store.memory.recordCompactionBatch({
+        topicId: prepared.topicId,
+        watermarkFromSeq: prepared.fromSeq,
+        watermarkToSeq: prepared.toSeq,
+        fromMessageRowid: prepared.fromRowid,
+        toMessageRowid: prepared.toRowid,
+        createdIds: applied.createdItems.map((it) => it.id),
+        priorRecords: applied.priorRecords,
+      });
+      this.ctx.store.memory.incrementFunnel({
+        scope: "topic",
+        topicId: prepared.topicId,
+        compactionWrites: Math.max(1, applied.createdItems.length),
+        ...(evaluated.tombstoneBlockedCount > 0
+          ? { tombstoneBlocks: evaluated.tombstoneBlockedCount }
+          : {}),
+      });
+
+      return {
+        executed: true,
+        noop: false,
+        batch,
+        createdItems: applied.createdItems,
+        rejected: evaluated.rejected,
+        dirtyActions: evaluated.dirtyActions,
+        watermark: nextWatermark,
+      };
+    });
+  }
+}
