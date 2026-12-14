@@ -21,6 +21,7 @@ export type ResizableSplitProps = Omit<ComponentPropsWithRef<"div">, "children">
   readonly defaultRightWidthPx?: number | undefined;
   readonly minRightWidthPx?: number | undefined;
   readonly maxRightWidthPx?: number | undefined;
+  readonly onRightWidthChange?: ((widthPx: number) => void) | undefined;
 };
 
 function clampWidth(val: number, lo: number, hi: number): number {
@@ -39,12 +40,15 @@ export function ResizableThreeColumnShell({
   defaultRightWidthPx = 368,
   minRightWidthPx = 290,
   maxRightWidthPx = 600,
+  onRightWidthChange,
   className,
   ...rest
 }: ResizableSplitProps) {
   const [rightWidth, setRightWidth] = useState(defaultRightWidthPx);
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef<{ startX: number; startW: number } | null>(null);
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
 
   const onPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
@@ -58,23 +62,30 @@ export function ResizableThreeColumnShell({
     const start = dragStartRef.current;
     if (!start) return;
     const delta = start.startX - event.clientX;
-    setRightWidth(clampWidth(start.startW + delta, minRightWidthPx, maxRightWidthPx));
+    const next = clampWidth(start.startW + delta, minRightWidthPx, maxRightWidthPx);
+    rightWidthRef.current = next;
+    setRightWidth(next);
   };
 
   const onPointerUp = () => {
     if (!dragStartRef.current) return;
     dragStartRef.current = null;
     setDragging(false);
+    onRightWidthChange?.(rightWidthRef.current);
   };
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     const step = event.shiftKey ? 36 : 18;
     if (event.key === "ArrowLeft") {
       event.preventDefault();
-      setRightWidth((w) => clampWidth(w + step, minRightWidthPx, maxRightWidthPx));
+      const next = clampWidth(rightWidthRef.current + step, minRightWidthPx, maxRightWidthPx);
+      setRightWidth(next);
+      onRightWidthChange?.(next);
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      setRightWidth((w) => clampWidth(w - step, minRightWidthPx, maxRightWidthPx));
+      const next = clampWidth(rightWidthRef.current - step, minRightWidthPx, maxRightWidthPx);
+      setRightWidth(next);
+      onRightWidthChange?.(next);
     }
   };
 
@@ -110,7 +121,10 @@ export function ResizableThreeColumnShell({
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
             onLostPointerCapture={onPointerUp}
-            onDoubleClick={() => setRightWidth(defaultRightWidthPx)}
+            onDoubleClick={() => {
+              setRightWidth(defaultRightWidthPx);
+              onRightWidthChange?.(defaultRightWidthPx);
+            }}
             onKeyDown={onKeyDown}
             className="ui-rszc-shell__handle"
           >

@@ -1,7 +1,7 @@
 "use client";
 
-import { memo, useEffect, useMemo, useState } from "react";
-import Markdown from "react-markdown";
+import { type ComponentPropsWithoutRef, memo, useEffect, useMemo, useState } from "react";
+import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import type {
@@ -12,27 +12,34 @@ import type {
 import type { DeskRewindPreview } from "../state/desk-api.js";
 import type { StreamBlock } from "../state/desk-view-model.js";
 import {
-  formatOpeningDispatchText,
-  formatTimeHMS,
-  stripInternalTaskJargon,
-} from "../state/parsers.js";
+  classifyUserMessage,
+  extractInternalEnvelopes,
+  formatToolReceiptDisplay,
+  parseWorkspaceFileRef,
+  stripProtocolIds,
+} from "../state/message-formatters.js";
+import { formatTimeHMS, stripInternalTaskJargon } from "../state/parsers.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ToolCallCard, ToolCallGroup } from "../ui/tool-call-card.js";
 import { CheckpointAnchorBar } from "./CheckpointAnchorBar.js";
 import { SENDER_KIND_LABEL } from "./meta.js";
 import {
-  LearnedMemoriesStrip,
+  FoldedEnvelopesDisclosure,
   RewoundBranchFold,
   SubagentStepsDisclosure,
 } from "./StreamMessageParts.js";
 
 export interface StreamMessageBlockCallbacks {
+  readonly topicId: string;
   readonly busyActionId: string | null;
   readonly onStopWorker: (workerId: string) => void;
-  readonly onUpdateMemory: (memoryId: string, summary: string) => Promise<unknown>;
-  readonly onPinMemory: (memoryId: string) => Promise<unknown>;
-  readonly onDeleteMemory: (memoryId: string) => Promise<unknown>;
-  readonly onInspectFile: (relPath: string, topicId: string) => void;
+  readonly onInspectFile: (
+    relPath: string,
+    topicId: string,
+    line?: number,
+    endLine?: number,
+  ) => void;
+  readonly onJumpToCoworker?: ((workerId: string, topicId: string) => void) | undefined;
   readonly onPreviewRewind: (
     checkpointId: string,
     options?: { mode?: RewindCheckpointMode },
@@ -48,6 +55,66 @@ export interface StreamMessageBlockCallbacks {
   }) => Promise<unknown>;
 }
 
+function createMarkdownComponents(
+  topicId: string,
+  onInspectFile: StreamMessageBlockCallbacks["onInspectFile"],
+): Components {
+  return {
+    code({ className, children, ...rest }: ComponentPropsWithoutRef<"code">) {
+      const raw = typeof children === "string" ? children : null;
+      const isInline = !className && raw !== null && !raw.includes("\n");
+      if (isInline && topicId) {
+        const ref = parseWorkspaceFileRef(raw);
+        if (ref) {
+          return (
+            <button
+              type="button"
+              data-testid="workspace-path-link"
+              data-file-path={ref.path}
+              data-line={ref.startLine}
+              onClick={() => onInspectFile(ref.path, topicId, ref.startLine, ref.endLine)}
+              className="desk-prose__file-ref"
+            >
+              {raw}
+            </button>
+          );
+        }
+      }
+      return (
+        <code className={className} {...rest}>
+          {children}
+        </code>
+      );
+    },
+    a({ href, children, ...rest }: ComponentPropsWithoutRef<"a">) {
+      const ref = href && topicId ? parseWorkspaceFileRef(href) : null;
+      if (ref) {
+        return (
+          <button
+            type="button"
+            data-testid="workspace-path-link"
+            data-file-path={ref.path}
+            data-line={ref.startLine}
+            onClick={() => onInspectFile(ref.path, topicId, ref.startLine, ref.endLine)}
+            className="desk-prose__file-ref"
+          >
+            {children}
+          </button>
+        );
+      }
+      return (
+        <a href={href} target="_blank" rel="noreferrer" {...rest}>
+          {children}
+        </a>
+      );
+    },
+  };
+}
+
+function isLongUserText(text: string): boolean {
+  return text.length > 480 || text.split("\n").length > 8;
+}
+
 function UserTurnView({
   msg,
   highlighted,
@@ -55,27 +122,72 @@ function UserTurnView({
   readonly msg: UserMessage;
   readonly highlighted: boolean;
 }) {
-  const hasBrief = /^<desk-brief\b/i.test(msg.text.trim());
-  const isDispatch = msg.senderKind !== "user" || hasBrief;
-  const text = hasBrief ? formatOpeningDispatchText(msg.text) : stripInternalTaskJargon(msg.text);
+  const [expanded, setExpanded] = useState(false);
+  const classified = classifyUserMessage(msg);
+
+  if (classified.kind === "system_notice") {
+    return (
+      <div
+        id={`msg-${msg.id}`}
+        data-message-id={msg.id}
+        data-sender-kind={msg.senderKind}
+        data-still="true"
+        data-highlighted={highlighted ? "" : undefined}
+        data-testid={`system-notice-${msg.id}`}
+        className="desk-smb desk-smb--notice"
+      >
+        <span>{classified.text}</span>
+        <span className="desk-smb__meta tabular-nums">{formatTimeHMS(msg.createdAt)}</span>
+      </div>
+    );
+  }
+
+  const isDispatch = classified.kind === "dispatch";
+  const isUserBubble = classified.kind === "user" || classified.kind === "user_decision";
+  const showFold = isUserBubble && isLongUserText(classified.text);
+  const senderLabel = isUserBubble ? "我" : SENDER_KIND_LABEL[msg.senderKind];
+  const senderKindAttr = classified.kind === "user_decision" ? "user" : msg.senderKind;
+
   return (
     <div
       id={`msg-${msg.id}`}
       data-message-id={msg.id}
-      data-sender-kind={msg.senderKind}
+      data-sender-kind={senderKindAttr}
       data-still="true"
       data-highlighted={highlighted ? "" : undefined}
       data-testid={isDispatch ? "worker-opening-dispatch-card" : undefined}
-      className={isDispatch ? "desk-smb desk-smb--dispatch" : "desk-smb desk-smb--user"}
+      className={isUserBubble ? "desk-smb desk-smb--user" : "desk-smb desk-smb--dispatch"}
     >
       <div className="desk-smb__bubble">
         {isDispatch ? (
           <div className="desk-smb__dispatch-tag">{SENDER_KIND_LABEL[msg.senderKind]}派发任务</div>
+        ) : classified.kind === "user_decision" ? (
+          <div className="desk-smb__dispatch-tag">{classified.badge}</div>
+        ) : classified.kind === "secretary_reply" ? (
+          <div className="desk-smb__dispatch-tag">常驻秘书答复</div>
         ) : null}
-        <div className="desk-smb__user-text">{text}</div>
+        <FoldedEnvelopesDisclosure envelopes={classified.envelopes} />
+        {classified.text ? (
+          <div
+            data-collapsed={showFold && !expanded ? "" : undefined}
+            className="desk-smb__user-text"
+          >
+            {classified.text}
+          </div>
+        ) : null}
+        {showFold ? (
+          <button
+            type="button"
+            data-testid={`user-msg-fold-toggle-${msg.id}`}
+            onClick={() => setExpanded((e) => !e)}
+            className="desk-smb__fold-btn"
+          >
+            {expanded ? "收起" : "展开全文"}
+          </button>
+        ) : null}
       </div>
       <span className="desk-smb__meta tabular-nums">
-        {SENDER_KIND_LABEL[msg.senderKind]} · {formatTimeHMS(msg.createdAt)}
+        {senderLabel} · {formatTimeHMS(msg.createdAt)}
       </span>
     </div>
   );
@@ -132,9 +244,15 @@ function ExecutionUnitView({
 }) {
   const [execOpen, setExecOpen] = useState(false);
   const msgId = (block.updatesMsg ?? block.dispatchMsg)?.id ?? block.key;
+  const workerId =
+    block.dispatch?.workerSessionId || block.updates?.items[0]?.workerSessionId || "";
+  const topicId = block.dispatch?.topicId || block.updates?.items[0]?.topicId || callbacks.topicId;
   const title = block.dispatch
-    ? `已派给「${block.dispatch.topicTitle || block.dispatch.topicId}」：${stripInternalTaskJargon(block.dispatch.brief)}`
-    : `后台进展：${stripInternalTaskJargon(block.updates?.summary ?? "")}`;
+    ? `已派给「${block.dispatch.topicTitle || block.dispatch.topicId}」：${stripProtocolIds(stripInternalTaskJargon(block.dispatch.brief))}`
+    : `后台进展：${stripProtocolIds(stripInternalTaskJargon(block.updates?.summary ?? ""))}`;
+  const promptExtracted = block.dispatch
+    ? extractInternalEnvelopes(stripInternalTaskJargon(block.dispatch.prompt))
+    : null;
   return (
     <div
       id={`msg-${msgId}`}
@@ -148,40 +266,57 @@ function ExecutionUnitView({
       }
       className="desk-smb desk-smb--exec"
     >
-      <button
-        type="button"
-        data-testid={`exec-toggle-${msgId}`}
-        onClick={() => setExecOpen((o) => !o)}
-        className="desk-smb__exec-row"
-      >
-        <span>{execOpen ? "▾" : "▸"}</span>
-        <span className="desk-smb__exec-title">{title}</span>
-        <span className="desk-smb__meta tabular-nums">{formatTimeHMS(block.createdAt)}</span>
-      </button>
+      <div className="desk-smb__exec-bar">
+        <button
+          type="button"
+          data-testid={`exec-toggle-${msgId}`}
+          onClick={() => setExecOpen((o) => !o)}
+          className="desk-smb__exec-row"
+        >
+          <span>{execOpen ? "▾" : "▸"}</span>
+          <span className="desk-smb__exec-title">{title}</span>
+          <span className="desk-smb__meta tabular-nums">{formatTimeHMS(block.createdAt)}</span>
+        </button>
+        {workerId && callbacks.onJumpToCoworker ? (
+          <button
+            type="button"
+            data-testid={`exec-jump-worker-${workerId}`}
+            onClick={() => callbacks.onJumpToCoworker?.(workerId, topicId)}
+            className="desk-smb__exec-jump"
+          >
+            进入会话 →
+          </button>
+        ) : null}
+      </div>
       {execOpen ? (
         <div data-testid={`exec-detail-${msgId}`} className="desk-smb__exec-detail">
-          {block.dispatch ? (
-            <pre className="desk-smb__exec-pre">
-              {stripInternalTaskJargon(block.dispatch.prompt)}
-            </pre>
+          {promptExtracted ? (
+            <>
+              <FoldedEnvelopesDisclosure envelopes={promptExtracted.envelopes} />
+              {promptExtracted.mainText ? (
+                <pre className="desk-smb__exec-pre">
+                  {stripProtocolIds(promptExtracted.mainText)}
+                </pre>
+              ) : null}
+            </>
           ) : null}
-          {block.updates?.items.map((u) => (
-            <p
-              key={`${u.workerSessionId}:${u.content.slice(0, 20)}`}
-              className="desk-smb__exec-line"
-            >
-              <strong>{u.topicTitle || u.topicId}</strong> · {stripInternalTaskJargon(u.content)}
-            </p>
-          ))}
+          {block.updates?.items.map((u) => {
+            const itemEnv = extractInternalEnvelopes(stripInternalTaskJargon(u.content));
+            return (
+              <div
+                key={`${u.workerSessionId}:${u.content.slice(0, 20)}`}
+                className="desk-smb__exec-line"
+              >
+                <p style={{ margin: 0 }}>
+                  <strong>{u.topicTitle || u.topicId}</strong> ·{" "}
+                  {stripProtocolIds(itemEnv.mainText)}
+                </p>
+                <FoldedEnvelopesDisclosure envelopes={itemEnv.envelopes} />
+              </div>
+            );
+          })}
         </div>
       ) : null}
-      <LearnedMemoriesStrip
-        blockId={msgId}
-        memories={block.learnedMemories}
-        onUpdateMemory={callbacks.onUpdateMemory}
-        onPinMemory={callbacks.onPinMemory}
-        onDeleteMemory={callbacks.onDeleteMemory}
-      />
       {block.checkpointAnchor ? (
         <CheckpointAnchorBar
           anchor={block.checkpointAnchor}
@@ -232,6 +367,11 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
     [block, forceExpandTools, highlightTargetPath],
   );
 
+  const mdComponents = useMemo(
+    () => createMarkdownComponents(callbacks.topicId, callbacks.onInspectFile),
+    [callbacks.topicId, callbacks.onInspectFile],
+  );
+
   const styleTag = (
     <style href="ui-desk-stream-message" precedence="default">
       {css}
@@ -268,17 +408,11 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
     );
   }
 
-  const {
-    message: msg,
-    durationMs,
-    toolReceipts,
-    subagents,
-    learnedMemories,
-    checkpointAnchor,
-  } = block;
+  const { message: msg, durationMs, toolReceipts, subagents, checkpointAnchor } = block;
   const doneLabel = durationMs
     ? `思考已完成 · ${Math.max(1, Math.round(durationMs / 1000))}s`
     : "思考已完成";
+  const assistantExtracted = extractInternalEnvelopes(stripInternalTaskJargon(msg.text));
 
   return (
     <div
@@ -319,12 +453,15 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
         >
           {toolReceipts.map((r) => {
             const isMatched = matchedReceiptIds.has(r.receiptId);
+            const display = formatToolReceiptDisplay(r);
             return (
               <ToolCallCard
                 key={r.receiptId}
                 testId={`tool-receipt-${r.receiptId}`}
-                name={r.toolName}
-                summary={r.argsSummary || r.targetPath}
+                name={display.label}
+                technicalName={r.toolName}
+                receiptId={r.receiptId}
+                summary={display.summary}
                 status={r.ok ? "success" : "error"}
                 args={r.argsJson}
                 result={r.outputPreview}
@@ -339,19 +476,13 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
 
       <SubagentStepsDisclosure subagents={subagents} />
 
+      <FoldedEnvelopesDisclosure envelopes={assistantExtracted.envelopes} />
+
       <div className="desk-prose">
-        <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>
-          {stripInternalTaskJargon(msg.text)}
+        <Markdown components={mdComponents} remarkPlugins={[remarkGfm, remarkBreaks]}>
+          {stripProtocolIds(assistantExtracted.mainText)}
         </Markdown>
       </div>
-
-      <LearnedMemoriesStrip
-        blockId={msg.id}
-        memories={learnedMemories}
-        onUpdateMemory={callbacks.onUpdateMemory}
-        onPinMemory={callbacks.onPinMemory}
-        onDeleteMemory={callbacks.onDeleteMemory}
-      />
 
       {checkpointAnchor ? (
         <CheckpointAnchorBar
@@ -378,6 +509,14 @@ const css = /* css */ `
 .desk-smb--user { align-items: flex-end; }
 .desk-smb--user .desk-smb__bubble { max-width: 84%; padding: 9px 13px; border-radius: 12px; background: var(--surface-2); color: var(--aui-ink-strong); font-size: 13.5px; line-height: 1.56; white-space: pre-wrap; overflow-wrap: anywhere; }
 .desk-smb--dispatch .desk-smb__bubble { width: 100%; padding: 10px 13px; border-radius: 10px; background: var(--surface-1); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); font-size: 13px; white-space: pre-wrap; }
+.desk-smb--notice { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 8px; background: var(--aui-subtle); font-size: 12px; color: var(--aui-muted); }
+.desk-smb__user-text[data-collapsed] { max-height: 176px; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 66%, transparent 100%); mask-image: linear-gradient(to bottom, #000 66%, transparent 100%); }
+.desk-smb__fold-btn { margin-top: 4px; padding: 0; border: 0; background: transparent; color: var(--aui-blue); font: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; }
+.desk-smb__envelopes { display: flex; flex-direction: column; gap: 4px; margin-bottom: 4px; }
+.desk-smb__env { border-radius: 6px; background: var(--aui-subtle); padding: 3px 8px; }
+.desk-smb__env-btn { display: flex; align-items: center; gap: 5px; width: 100%; padding: 1px 0; border: 0; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; }
+.desk-smb__env-btn:hover { color: var(--aui-ink); }
+.desk-smb__env-body { margin: 4px 0 2px; max-height: 220px; overflow: auto; font-family: var(--aui-font-mono); font-size: 11px; line-height: 1.45; color: var(--aui-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .desk-smb__dispatch-tag { margin-bottom: 4px; font-size: 11px; font-weight: 600; color: var(--aui-muted); }
 .desk-smb__meta { font-size: 11px; color: var(--aui-placeholder); }
 .desk-smb__think { display: flex; flex-direction: column; gap: 4px; }
@@ -385,8 +524,11 @@ const css = /* css */ `
 .desk-smb__think-btn:hover { background: var(--aui-subtle); }
 .desk-smb__think-chev { font-size: 10px; }
 .desk-smb__think-body { margin: 0; padding: 8px 11px; border-left: 2px solid var(--aui-border-strong); font-family: var(--aui-font); font-size: 12.5px; line-height: 1.55; color: var(--aui-muted); white-space: pre-wrap; }
-.desk-smb__exec-row { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 6px; margin-left: -6px; border: 0; border-radius: 6px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.desk-smb__exec-bar { display: flex; align-items: center; gap: 6px; width: 100%; }
+.desk-smb__exec-row { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 4px 6px; margin-left: -6px; border: 0; border-radius: 6px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .desk-smb__exec-row:hover { background: var(--aui-subtle); color: var(--aui-ink); }
+.desk-smb__exec-jump { flex: none; padding: 2px 7px; border: 0; border-radius: 5px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.desk-smb__exec-jump:hover { background: var(--aui-subtle); color: var(--aui-blue); }
 .desk-smb__exec-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .desk-smb__exec-detail { padding: 8px 10px; border-radius: 8px; background: var(--surface-1); font-size: 12px; color: var(--aui-muted); }
 .desk-smb__exec-pre { margin: 0; font-family: var(--aui-font-mono); font-size: 11.5px; white-space: pre-wrap; }

@@ -94,7 +94,7 @@ export function CreateTopicDialog({ open, api, onClose, onCreated }: CreateTopic
         open={open}
         onClose={onClose}
         title="新建项目"
-        description="每个项目拥有独立的驻场同事池、工作区目录边界与记忆规则空间"
+        description="每个项目拥有独立的执行代理池、工作区目录边界与记忆规则空间"
         width={480}
         testId="create-topic-dialog"
         footer={
@@ -165,7 +165,7 @@ export function CreateTopicDialog({ open, api, onClose, onCreated }: CreateTopic
           <div className="desk-pjd__switch-row">
             <div>
               <div className="desk-pjd__switch-title">高自主度直接派发</div>
-              <div className="desk-pjd__switch-sub">秘书可直接派发驻场同事，无需每次手工点确认</div>
+              <div className="desk-pjd__switch-sub">秘书可直接派发执行代理，无需每次手工点确认</div>
             </div>
             <Switch
               checked={autoDispatch}

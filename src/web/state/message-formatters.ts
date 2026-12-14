@@ -1,0 +1,397 @@
+import {
+  type DeskTurnToolReceipt,
+  getToolCatalogEntry,
+  normalizeWorkspaceRelPath,
+  type UserMessage,
+} from "../../contracts/index.js";
+import { formatOpeningDispatchText, stripInternalTaskJargon } from "./parsers.js";
+
+export interface FoldedEnvelope {
+  readonly id: string;
+  readonly tag: "inherited-file-reads" | "upstream-workflow-handoff" | "desk-situation";
+  readonly label: string;
+  readonly content: string;
+}
+
+export type ClassifiedUserMessage =
+  | {
+      readonly kind: "system_notice";
+      readonly text: string;
+      readonly envelopes: readonly FoldedEnvelope[];
+    }
+  | {
+      readonly kind: "user_decision";
+      readonly badge: string;
+      readonly text: string;
+      readonly envelopes: readonly FoldedEnvelope[];
+    }
+  | {
+      readonly kind: "secretary_reply";
+      readonly text: string;
+      readonly envelopes: readonly FoldedEnvelope[];
+    }
+  | {
+      readonly kind: "dispatch";
+      readonly text: string;
+      readonly envelopes: readonly FoldedEnvelope[];
+    }
+  | {
+      readonly kind: "user";
+      readonly text: string;
+      readonly envelopes: readonly FoldedEnvelope[];
+    };
+
+export interface WorkspaceFileRef {
+  readonly path: string;
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+}
+
+const TOOL_GATE_CODE_LABELS: Readonly<Record<string, string>> = {
+  secretary_tool_forbidden: "常驻秘书不可直接执行项目工具",
+  worker_control_tool_forbidden: "执行代理不可调用调度工具",
+  capability_not_mounted: "项目未挂载该能力包",
+  cross_topic_denied: "禁止跨项目访问",
+  scope_forbidden: "超出允许作用域",
+  write_scope_forbidden: "超出允许写入范围",
+  readonly_sandbox_write_forbidden: "只读沙箱禁止写入",
+  delegated_trust_forbidden: "受托模式下禁止该操作",
+  caller_depth_forbidden: "超出子代理深度限制",
+  agent_type_tool_forbidden: "当前角色无权调用",
+  workflow_nested_spawn_forbidden: "工作流内禁止嵌套派发",
+};
+
+const ENVELOPE_DEFS: readonly {
+  readonly tag: FoldedEnvelope["tag"];
+  readonly re: RegExp;
+  readonly makeLabel: (body: string) => string;
+}[] = [
+  {
+    tag: "inherited-file-reads",
+    re: /<inherited-file-reads\b[^>]*>([\s\S]*?)<\/inherited-file-reads>/gi,
+    makeLabel: (body) => {
+      const count = (body.match(/<file\b/gi) ?? []).length;
+      return count > 0 ? `已继承父会话文件切片（${count} 个文件）` : "已继承父会话文件切片";
+    },
+  },
+  {
+    tag: "upstream-workflow-handoff",
+    re: /<upstream-workflow-handoff\b[^>]*>([\s\S]*?)<\/upstream-workflow-handoff>/gi,
+    makeLabel: () => "上游工作流交接实证",
+  },
+  {
+    tag: "desk-situation",
+    re: /<desk-situation\b[^>]*>([\s\S]*?)<\/desk-situation>/gi,
+    makeLabel: () => "工作台态势快照",
+  },
+];
+
+const PROTOCOL_ID_PATTERNS: readonly RegExp[] = [
+  /\[(?:ask_[a-zA-Z0-9_-]+)\]\s*/g,
+  /#ask_[a-zA-Z0-9_-]+/g,
+  /\[receipt\s+#r_[a-zA-Z0-9_-]+\]/gi,
+  /\(\s*#r_[a-zA-Z0-9_-]+\s*\)/g,
+  /#r_[a-zA-Z0-9_-]+/g,
+];
+
+export function stripProtocolIds(text: string): string {
+  let out = text;
+  for (const re of PROTOCOL_ID_PATTERNS) {
+    out = out.replace(re, "");
+  }
+  return out
+    .replace(/\n\n【审批补充要求】/g, "\n\n补充要求：")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+export function extractInternalEnvelopes(raw: string): {
+  readonly mainText: string;
+  readonly envelopes: readonly FoldedEnvelope[];
+} {
+  let mainText = raw;
+  const envelopes: FoldedEnvelope[] = [];
+  let seq = 0;
+  for (const def of ENVELOPE_DEFS) {
+    def.re.lastIndex = 0;
+    mainText = mainText.replace(def.re, (_full, inner: string) => {
+      seq += 1;
+      const body = stripProtocolIds(inner.trim());
+      if (body) {
+        envelopes.push({
+          id: `${def.tag}-${seq}`,
+          tag: def.tag,
+          label: def.makeLabel(inner),
+          content: body,
+        });
+      }
+      return "";
+    });
+  }
+  return { mainText: mainText.replace(/\n{3,}/g, "\n\n").trim(), envelopes };
+}
+
+function formatSettlementNotice(body: string): string {
+  const filesMatch = /（([^）]+)）/.exec(body);
+  const filesPart = filesMatch?.[1]?.trim();
+  return filesPart
+    ? `系统提示：检测到源码或配置变更（${filesPart}），已提醒完成项目验证后再收口。`
+    : "系统提示：已提醒执行项目验证后再汇报收口。";
+}
+
+const USER_DECISION_PREFIXES: readonly (readonly [RegExp, string])[] = [
+  [/^【用户拍板决定】\s*/, "拍板决定"],
+  [/^【审批补充要求】\s*/, "审批补充"],
+  [/^【用户打回重做】\s*/, "打回重做"],
+];
+
+export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
+  const { mainText, envelopes } = extractInternalEnvelopes(msg.text);
+  const cleaned = stripProtocolIds(stripInternalTaskJargon(mainText));
+
+  if (/^\[系统实证收口提示\]/.test(cleaned)) {
+    return { kind: "system_notice", text: formatSettlementNotice(cleaned), envelopes };
+  }
+
+  for (const [re, badge] of USER_DECISION_PREFIXES) {
+    if (re.test(cleaned)) {
+      return {
+        kind: "user_decision",
+        badge,
+        text: cleaned.replace(re, "").trim(),
+        envelopes,
+      };
+    }
+  }
+
+  const secReplyMatch = /^\[秘书回复(?:\s+#ask_[a-zA-Z0-9_-]+)?\]\s*([\s\S]*)$/.exec(
+    stripInternalTaskJargon(mainText),
+  );
+  if (secReplyMatch) {
+    return {
+      kind: "secretary_reply",
+      text: stripProtocolIds(secReplyMatch[1] ?? ""),
+      envelopes,
+    };
+  }
+
+  const hasBrief = /^<desk-brief\b/i.test(mainText.trim());
+  if (msg.senderKind !== "user" || hasBrief) {
+    return {
+      kind: "dispatch",
+      text: stripProtocolIds(hasBrief ? formatOpeningDispatchText(mainText) : cleaned),
+      envelopes,
+    };
+  }
+
+  return { kind: "user", text: cleaned, envelopes };
+}
+
+export function formatBlockedToolAttempts(
+  attempts: readonly { readonly toolName: string; readonly code: string }[],
+): { readonly text: string; readonly codes: readonly string[] } {
+  if (attempts.length === 0) return { text: "", codes: [] };
+  const codes = [...new Set(attempts.map((a) => a.code))];
+  const parts = attempts.map((a) => {
+    const toolLabel = getToolCatalogEntry(a.toolName)?.label ?? a.toolName;
+    const reason = TOOL_GATE_CODE_LABELS[a.code] ?? "权限策略拦截";
+    return `${toolLabel}（${reason}）`;
+  });
+  return { text: `已拦截越权操作：${parts.join("、")}`, codes };
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  if (!raw.trim().startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function clipOneLine(val: string, maxLen = 72): string {
+  const oneLine = val.replace(/\s+/g, " ").trim();
+  return oneLine.length <= maxLen ? oneLine : `${oneLine.slice(0, maxLen - 1)}…`;
+}
+
+function readTrimmedStr(obj: Record<string, unknown>, key: string): string {
+  const val = obj[key];
+  return typeof val === "string" ? val.trim() : "";
+}
+
+const SPECIAL_TOOL_FORMATTERS: Readonly<Record<string, (obj: Record<string, unknown>) => string>> =
+  {
+    activate_skill: (obj) => {
+      const name = readTrimmedStr(obj, "name");
+      const resPath = readTrimmedStr(obj, "resourcePath");
+      return resPath ? `${name} · ${resPath}` : name;
+    },
+    ask: (obj) => {
+      const q = readTrimmedStr(obj, "question");
+      return q ? clipOneLine(stripProtocolIds(q)) : "";
+    },
+    memory_read: (obj) => {
+      const id = readTrimmedStr(obj, "id");
+      if (id) return `记忆条目 ${id}`;
+      return Array.isArray(obj.ids) && obj.ids.length > 0 ? `记忆条目 (${obj.ids.length})` : "";
+    },
+    web_fetch: (obj) => {
+      const rawUrl = readTrimmedStr(obj, "url");
+      if (!rawUrl) return "";
+      try {
+        const u = new URL(rawUrl);
+        return clipOneLine(`${u.hostname}${u.pathname === "/" ? "" : u.pathname}`);
+      } catch {
+        return clipOneLine(rawUrl);
+      }
+    },
+    spawn_subagent: (obj) => {
+      const label = readTrimmedStr(obj, "name");
+      const body = readTrimmedStr(obj, "brief") || readTrimmedStr(obj, "task");
+      return [label, body ? clipOneLine(body, 56) : ""].filter(Boolean).join(" · ");
+    },
+  };
+
+const FALLBACK_ARG_KEYS = [
+  "path",
+  "query",
+  "pattern",
+  "command",
+  "title",
+  "brief",
+  "question",
+  "url",
+  "name",
+  "id",
+  "workerSessionId",
+  "workflowRunId",
+] as const;
+
+export function formatToolReceiptDisplay(
+  receipt: Pick<DeskTurnToolReceipt, "toolName" | "argsSummary" | "argsJson" | "targetPath">,
+): { readonly label: string; readonly summary: string } {
+  const entry = getToolCatalogEntry(receipt.toolName);
+  const label = entry?.label ?? receipt.toolName;
+  const obj = parseJsonObject(receipt.argsJson);
+  const specialFn = SPECIAL_TOOL_FORMATTERS[receipt.toolName];
+  if (obj && specialFn) {
+    const special = specialFn(obj);
+    if (special) return { label, summary: special };
+  }
+  const rawSummary = receipt.argsSummary.trim();
+  if (rawSummary && !rawSummary.startsWith("{")) {
+    return { label, summary: clipOneLine(stripProtocolIds(rawSummary)) };
+  }
+  if (receipt.targetPath) return { label, summary: receipt.targetPath };
+  if (obj) {
+    const keys = entry?.detailField
+      ? [entry.detailField, ...FALLBACK_ARG_KEYS]
+      : [...FALLBACK_ARG_KEYS];
+    for (const key of keys) {
+      const val = readTrimmedStr(obj, key);
+      if (val) return { label, summary: clipOneLine(stripProtocolIds(val)) };
+    }
+  }
+  return { label, summary: "" };
+}
+
+const KNOWN_EXTLESS_FILE_RE = /^(?:Dockerfile|Makefile|LICENSE|README)$/i;
+const FILE_EXT_RE = /\.[a-zA-Z0-9]{1,12}$/;
+const LINE_SUFFIX_RE = /^(.*?)(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?:-(\d+))?)$/;
+
+function splitLineRangeSuffix(trimmed: string): {
+  readonly pathPart: string;
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+} {
+  const suffix = LINE_SUFFIX_RE.exec(trimmed);
+  if (!suffix?.[1]) return { pathPart: trimmed };
+  const s = Number(suffix[2] ?? suffix[4]);
+  const rawEnd = suffix[3] || suffix[5];
+  const e = rawEnd ? Number(rawEnd) : undefined;
+  const startLine = Number.isInteger(s) && s > 0 ? s : undefined;
+  const endLine = e !== undefined && Number.isInteger(e) && e >= (startLine ?? 1) ? e : undefined;
+  return { pathPart: suffix[1], startLine, endLine };
+}
+
+function collapseRelativeSegments(pathPart: string): string | null {
+  const stack: string[] = [];
+  for (const seg of pathPart.replaceAll("\\", "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) return null;
+  const base = stack[stack.length - 1] ?? "";
+  if (!FILE_EXT_RE.test(base) && !KNOWN_EXTLESS_FILE_RE.test(base)) return null;
+  return stack.join("/");
+}
+
+export function parseWorkspaceFileRef(raw: string): WorkspaceFileRef | null {
+  const trimmed = raw.trim().replace(/^['"`]|['"`]$/g, "");
+  if (!trimmed || /\s/.test(trimmed) || /[，。；：！？（）【】「」]/.test(trimmed)) return null;
+  if (/^(?:[a-zA-Z]+:\/\/|mailto:|data:|\/|[a-zA-Z]:)/i.test(trimmed)) return null;
+
+  const { pathPart, startLine, endLine } = splitLineRangeSuffix(trimmed);
+  const collapsed = collapseRelativeSegments(pathPart);
+  if (!collapsed) return null;
+  const norm = normalizeWorkspaceRelPath(collapsed);
+  if (!norm.ok) return null;
+  return {
+    path: norm.relPath,
+    ...(startLine !== undefined ? { startLine } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+  };
+}
+
+export function extractWorkspaceFilePaths(text: string): readonly string[] {
+  if (!text) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const tokens =
+    text.match(/`[^`\n]+`|[a-zA-Z0-9._\-\u4e00-\u9fff/\\]+(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?/g) ??
+    [];
+  for (const tok of tokens) {
+    const parsed = parseWorkspaceFileRef(tok);
+    if (!parsed || seen.has(parsed.path)) continue;
+    seen.add(parsed.path);
+    found.push(parsed.path);
+    if (found.length >= 6) break;
+  }
+  return found;
+}
+
+const REC_MARKER_RE = /^(?:推荐[:：]\s*)|[（([]\s*(?:推荐|Recommended)\s*[）)\]]/gi;
+
+export function resolveRecommendedDecisionIndex(
+  options: readonly string[],
+  suggestedAction?: unknown,
+): number {
+  if (options.length === 0) return -1;
+  if (typeof suggestedAction === "string" && suggestedAction.trim()) {
+    const hint = suggestedAction.trim().toLowerCase();
+    const exactMatched = options.findIndex((opt) => opt.trim().toLowerCase() === hint);
+    if (exactMatched >= 0) return exactMatched;
+    const fuzzyMatched = options.findIndex((opt) => {
+      const low = opt.trim().toLowerCase();
+      return low.includes(hint) || hint.includes(low);
+    });
+    if (fuzzyMatched >= 0) return fuzzyMatched;
+  }
+  const tagged = options.findIndex((opt) =>
+    /(?:^推荐[:：]|[（([]\s*(?:推荐|Recommended)\s*[）)\]])/i.test(opt.trim()),
+  );
+  return tagged;
+}
+
+export function stripRedundantRecommendedTag(text: string): string {
+  const cleaned = text.replace(REC_MARKER_RE, "").trim();
+  return cleaned || text.trim();
+}

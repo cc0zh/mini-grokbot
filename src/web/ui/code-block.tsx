@@ -1,12 +1,15 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 export type CodeBlockProps = {
   readonly code: string;
   readonly filename?: string | undefined;
   readonly showLineNumbers?: boolean | undefined;
   readonly maxHeight?: number | undefined;
+  readonly highlightLine?: number | undefined;
+  readonly highlightEndLine?: number | undefined;
+  readonly highlightNonce?: number | undefined;
   readonly testId?: string | undefined;
   readonly className?: string | undefined;
 };
@@ -16,14 +19,24 @@ export function CodeBlock({
   filename,
   showLineNumbers = true,
   maxHeight,
+  highlightLine,
+  highlightEndLine,
+  highlightNonce,
   testId,
   className,
 }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const lines = useMemo(() => {
     const raw = code.split("\n");
     return raw.map((text, idx) => ({ num: idx + 1, text }));
   }, [code]);
+
+  useEffect(() => {
+    if (!highlightLine || !bodyRef.current) return;
+    const el = bodyRef.current.querySelector<HTMLElement>(`[data-line-number="${highlightLine}"]`);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [highlightLine, highlightNonce, code]);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(code).then(() => {
@@ -44,15 +57,29 @@ export function CodeBlock({
         </button>
       </div>
       <div
+        ref={bodyRef}
         className="ui-cbkc__body desk-scroll"
         style={maxHeight != null ? { maxHeight: `${maxHeight}px` } : undefined}
       >
-        {lines.map((line) => (
-          <div key={line.num} className="ui-cbkc__line">
-            {showLineNumbers ? <span className="ui-cbkc__num tabular-nums">{line.num}</span> : null}
-            <span className="ui-cbkc__text">{line.text || " "}</span>
-          </div>
-        ))}
+        {lines.map((line) => {
+          const rangeEnd = highlightEndLine ?? highlightLine;
+          const isHl = Boolean(
+            highlightLine && line.num >= highlightLine && line.num <= (rangeEnd ?? highlightLine),
+          );
+          return (
+            <div
+              key={line.num}
+              data-line-number={line.num}
+              data-highlighted-line={isHl ? "" : undefined}
+              className="ui-cbkc__line"
+            >
+              {showLineNumbers ? (
+                <span className="ui-cbkc__num tabular-nums">{line.num}</span>
+              ) : null}
+              <span className="ui-cbkc__text">{line.text || " "}</span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -107,6 +134,10 @@ const css = /* css */ `
 .ui-cbkc__line {
   display: flex;
   padding: 0 10px;
+}
+.ui-cbkc__line[data-highlighted-line] {
+  background: var(--aui-blue-soft);
+  box-shadow: inset 2px 0 0 var(--aui-blue);
 }
 .ui-cbkc__num {
   flex: none;

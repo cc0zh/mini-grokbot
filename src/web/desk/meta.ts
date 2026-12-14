@@ -23,14 +23,14 @@ export const CAPABILITY_LABELS: Readonly<Record<CapabilityPackId, string>> = {
 export const SENDER_KIND_LABEL: Readonly<Record<MessageSenderKind, string>> = {
   user: "我",
   secretary: "常驻秘书",
-  coworker: "驻场同事",
+  coworker: "执行代理",
   subagent: "子代理",
   workflow: "工作流引擎",
 };
 
 export const AGENT_TYPE_LABEL: Readonly<Record<AgentType, string>> = {
-  general: "通用同事",
-  worker: "研发同事",
+  general: "通用代理",
+  worker: "研发代理",
   scout: "只读探子",
   reviewer: "复核挑刺",
   tester: "测试门禁",
@@ -81,7 +81,7 @@ export const WORKFLOW_PRESET_OPTIONS: readonly WorkflowPresetOption[] = [
     id: "normal",
     shortLabel: "常规执行",
     title: "常规对话 / 自动派活",
-    description: "单轮答复或由秘书按需派给驻场同事执行",
+    description: "单轮答复或由秘书按需派给执行代理执行",
   },
   {
     id: "arena-compare",

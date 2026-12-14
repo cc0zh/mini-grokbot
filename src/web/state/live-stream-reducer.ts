@@ -10,6 +10,7 @@ export interface LiveToolStep {
   readonly toolName: string;
   readonly phase: "started" | "finished";
   readonly phrase: string;
+  readonly detail?: string | null | undefined;
   readonly isError?: boolean | undefined;
 }
 
@@ -62,6 +63,7 @@ export function reduceLiveStreams(
     toolName: evt.toolName,
     phase: evt.phase,
     phrase: evt.phrase,
+    detail: evt.detail,
     isError: evt.isError,
   };
   const idx = base.activities.findIndex((a) => a.key === key && a.phase === "started");

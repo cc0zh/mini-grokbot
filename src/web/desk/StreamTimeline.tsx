@@ -9,8 +9,10 @@ import type {
   DeskResolveAttentionDecision,
   DeskTopicView,
   DeskWorkerSummary,
+  WorkflowRunSummary,
 } from "../../contracts/index.js";
 import type { LiveThreadStream, StreamBlock } from "../state/desk-view-model.js";
+import { stripProtocolIds } from "../state/message-formatters.js";
 import { stripInternalTaskJargon } from "../state/parsers.js";
 import type { ProvenanceHighlight } from "../state/use-desk-store.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
@@ -28,10 +30,13 @@ export interface StreamTimelineProps {
   readonly activeWorker: DeskWorkerSummary | null;
   readonly streamBlocks: readonly StreamBlock[];
   readonly liveStream: LiveThreadStream | undefined;
-  readonly triageInboxItems: readonly AttentionItem[];
+  readonly decisionInboxItems: readonly AttentionItem[];
   readonly inlineChoiceItems: readonly AttentionItem[];
+  readonly workflows: readonly WorkflowRunSummary[];
+  readonly composerDraftEmpty: boolean;
   readonly bannerError: string;
   readonly blockedHint: string;
+  readonly blockedCodes: readonly string[];
   readonly busyActionId: string | null;
   readonly provenanceHighlight: ProvenanceHighlight | null;
   readonly messageCallbacks: StreamMessageBlockCallbacks;
@@ -50,15 +55,40 @@ export interface StreamTimelineProps {
 }
 
 function LiveStreamTail({ stream }: { readonly stream: LiveThreadStream }) {
-  const latestTool = stream.activities[stream.activities.length - 1];
-  const phases = latestTool ? [latestTool.phrase] : ["正在生成答复…"];
+  const [thinkingOpen, setThinkingOpen] = useState(false);
+  const runningTool = [...stream.activities].reverse().find((a) => a.phase === "started");
+  const activePhase = runningTool
+    ? runningTool.detail
+      ? `${runningTool.phrase} · ${runningTool.detail}`
+      : runningTool.phrase
+    : stream.thinking && !stream.text
+      ? "正在深度思考…"
+      : "正在生成答复…";
   return (
     <div data-testid="live-stream-tail" className="desk-st__live">
-      <ThinkingLoader variant="plain" size="sm" phases={phases} />
+      <ThinkingLoader variant="plain" size="sm" phases={[activePhase]} />
+      {stream.thinking ? (
+        <div className="desk-st__think">
+          <button
+            type="button"
+            data-testid="live-thinking-toggle"
+            onClick={() => setThinkingOpen((o) => !o)}
+            className="desk-st__think-btn"
+          >
+            <span>{thinkingOpen ? "▾" : "▸"}</span>
+            <span>模型思考过程</span>
+          </button>
+          {thinkingOpen ? (
+            <pre data-testid="live-thinking-content" className="desk-st__think-body">
+              {stream.thinking}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
       {stream.text ? (
         <div className="desk-prose">
           <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>
-            {stripInternalTaskJargon(stream.text)}
+            {stripProtocolIds(stripInternalTaskJargon(stream.text))}
           </Markdown>
         </div>
       ) : null}
@@ -79,11 +109,63 @@ function summarizeInboxItemText(item: AttentionItem): string {
     p.summary?.trim() ||
     p.task?.trim() ||
     "需要人工确认";
-  return stripInternalTaskJargon(raw);
+  return stripProtocolIds(stripInternalTaskJargon(raw));
+}
+
+function toWorkflowInboxEntry(
+  item: AttentionItem,
+  wfRun: WorkflowRunSummary | undefined,
+  projectTitle: string,
+  summary: string,
+  busy: boolean,
+  onJump: (item: AttentionItem) => void,
+): DecisionInboxEntry {
+  if (item.type === "STALLED_OR_ERROR") {
+    return {
+      id: item.id,
+      tone: "error",
+      tag: "工作流异常",
+      projectTitle,
+      summary,
+      jumpLabel: "查看工作流 →",
+      onJump: () => onJump(item),
+      busy,
+    };
+  }
+  if (item.type === "APPROVAL_DISPATCH") {
+    return {
+      id: item.id,
+      tone: "dispatch",
+      tag: "工作流待确认",
+      projectTitle,
+      summary,
+      jumpLabel: "查看工作流 →",
+      onJump: () => onJump(item),
+      busy,
+    };
+  }
+  const branchCount = wfRun?.branches.length ?? 0;
+  const tag =
+    branchCount === 2
+      ? "分支二选一"
+      : branchCount > 2
+        ? `多分支择优 (${branchCount})`
+        : "工作流待确认";
+  return {
+    id: item.id,
+    tone: "choice",
+    tag,
+    projectTitle,
+    summary,
+    jumpLabel: branchCount >= 2 ? "查看分支对比 →" : "查看工作流 →",
+    onJump: () => onJump(item),
+    busy,
+  };
 }
 
 function toInboxEntry(
   item: AttentionItem,
+  workflowsById: ReadonlyMap<string, WorkflowRunSummary>,
   projectTitle: string,
   busy: boolean,
   onResolveAttention: StreamTimelineProps["onResolveAttention"],
@@ -92,16 +174,7 @@ function toInboxEntry(
   const wfId = (item.payload as { workflowRunId?: string }).workflowRunId;
   const summary = summarizeInboxItemText(item);
   if (wfId) {
-    return {
-      id: item.id,
-      tone: "choice",
-      tag: "分支二选一",
-      projectTitle,
-      summary,
-      jumpLabel: "查看分支对比 →",
-      onJump: () => onJump(item),
-      busy,
-    };
+    return toWorkflowInboxEntry(item, workflowsById.get(wfId), projectTitle, summary, busy, onJump);
   }
   if (item.type === "STALLED_OR_ERROR") {
     return {
@@ -228,9 +301,11 @@ export function StreamTimeline(props: StreamTimelineProps) {
   const inboxEntries = useMemo(() => {
     if (props.activeThreadId !== "secretary") return [];
     const titleMap = new Map(props.topics.map((t) => [t.id, t.title]));
-    return props.triageInboxItems.map((item) =>
+    const workflowsById = new Map(props.workflows.map((w) => [w.id, w]));
+    return props.decisionInboxItems.map((item) =>
       toInboxEntry(
         item,
+        workflowsById,
         titleMap.get(item.topicId) ?? item.topicId,
         props.busyActionId === item.id,
         props.onResolveAttention,
@@ -239,7 +314,8 @@ export function StreamTimeline(props: StreamTimelineProps) {
     );
   }, [
     props.activeThreadId,
-    props.triageInboxItems,
+    props.decisionInboxItems,
+    props.workflows,
     props.topics,
     props.busyActionId,
     props.onResolveAttention,
@@ -285,6 +361,7 @@ export function StreamTimeline(props: StreamTimelineProps) {
                 <div
                   role="status"
                   data-testid="tool-gate-blocked-banner"
+                  data-blocked-codes={props.blockedCodes.join(",")}
                   className="desk-st__banner desk-st__banner--warn"
                 >
                   {props.blockedHint}
@@ -307,12 +384,12 @@ export function StreamTimeline(props: StreamTimelineProps) {
           {!hasItems ? (
             <div data-testid="stream-empty-state" className="desk-st__empty">
               <p className="desk-st__empty-title">
-                {props.activeThreadId === "secretary" ? "向常驻秘书交代任务" : "驻场同事待命中"}
+                {props.activeThreadId === "secretary" ? "向常驻秘书交代任务" : "执行代理待命中"}
               </p>
               <p className="desk-st__empty-sub">
                 {props.activeThreadId === "secretary"
                   ? "单轮询问直接回复；多步开发或双方案赛马将在同一条流内安静展开"
-                  : "直接发送消息即可与该驻场同事对话或中途接管"}
+                  : "直接发送消息即可与该执行代理对话或中途接管"}
               </p>
             </div>
           ) : null}
@@ -369,6 +446,7 @@ export function StreamTimeline(props: StreamTimelineProps) {
             items={props.inlineChoiceItems}
             topics={props.topics}
             busyActionId={props.busyActionId}
+            composerDraftEmpty={props.composerDraftEmpty}
             onResolveAttention={props.onResolveAttention}
           />
         </div>
@@ -400,5 +478,9 @@ const css = /* css */ `
 .desk-st__empty-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--aui-ink-strong); }
 .desk-st__empty-sub { margin: 6px 0 0; font-size: 12.5px; color: var(--aui-muted); }
 .desk-st__live { display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+.desk-st__think { display: flex; flex-direction: column; gap: 4px; }
+.desk-st__think-btn { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; padding: 2px 6px; margin-left: -6px; border: 0; border-radius: 6px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 12px; cursor: pointer; }
+.desk-st__think-btn:hover { background: var(--aui-subtle); color: var(--aui-ink); }
+.desk-st__think-body { margin: 0; padding: 8px 11px; border-left: 2px solid var(--aui-border-strong); font-family: var(--aui-font); font-size: 12.5px; line-height: 1.55; color: var(--aui-muted); white-space: pre-wrap; }
 .desk-st__jump { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); height: 26px; padding: 0 11px; border: 0; border-radius: 999px; background: var(--aui-surface); box-shadow: var(--aui-shadow-popover); color: var(--aui-ink); font: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; }
 `;

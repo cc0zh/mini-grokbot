@@ -720,9 +720,12 @@ try {
       const blockedBanner = page.getByTestId("tool-gate-blocked-banner");
       await blockedBanner.waitFor({ state: "visible", timeout: 10_000 });
       const blockedText = (await blockedBanner.textContent()) ?? "";
+      const blockedCodes = (await blockedBanner.getAttribute("data-blocked-codes")) ?? "";
       assert(
-        blockedText.includes("secretary_tool_forbidden"),
-        `expected secretary_tool_forbidden in tool-gate-blocked-banner, got: ${blockedText}`,
+        blockedText.includes("常驻秘书不可直接执行项目工具") &&
+          !blockedText.includes("secretary_tool_forbidden") &&
+          blockedCodes.includes("secretary_tool_forbidden"),
+        `expected Chinese tool-gate banner with data-blocked-codes, got text="${blockedText}" codes="${blockedCodes}"`,
       );
       await page.waitForFunction(() =>
         (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(

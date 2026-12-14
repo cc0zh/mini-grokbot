@@ -16,6 +16,8 @@ export interface DeskTopbarProps {
   readonly inspectorOpen: boolean;
   readonly inspectorTab: InspectorTab;
   readonly busyActionId: string | null;
+  readonly showReturnToSecretary: boolean;
+  readonly onReturnToSecretary: () => void;
   readonly onToggleSidebar: () => void;
   readonly onToggleFilesInspector: () => void;
   readonly onToggleMemoryInspector: () => void;
@@ -31,6 +33,8 @@ export function DeskTopbar({
   inspectorOpen,
   inspectorTab,
   busyActionId,
+  showReturnToSecretary,
+  onReturnToSecretary,
   onToggleSidebar,
   onToggleFilesInspector,
   onToggleMemoryInspector,
@@ -62,6 +66,18 @@ export function DeskTopbar({
             onClick={onToggleSidebar}
           />
         ) : null}
+        {!isSecretary && showReturnToSecretary ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="return-to-secretary-btn"
+            icon={<Icon name="arrow-left" size={13} />}
+            onClick={onReturnToSecretary}
+            className="desk-tb__back"
+          >
+            返回秘书
+          </Button>
+        ) : null}
         {isSecretary ? (
           <>
             <h1 className="desk-tb__title">常驻秘书</h1>
@@ -80,7 +96,7 @@ export function DeskTopbar({
             {effectiveTopic ? (
               <span className="desk-tb__project">{effectiveTopic.title} /</span>
             ) : null}
-            <h1 className="desk-tb__title">{activeWorker?.name ?? "驻场同事"}</h1>
+            <h1 className="desk-tb__title">{activeWorker?.name ?? "执行代理"}</h1>
             {activeWorker ? (
               <Badge tone="outline">{AGENT_TYPE_LABEL[activeWorker.agentType]}</Badge>
             ) : null}
@@ -186,6 +202,10 @@ const css = /* css */ `
 .desk-tb__crumb:hover {
   background: var(--aui-subtle-strong);
   color: var(--aui-ink);
+}
+.desk-tb__back {
+  flex: none;
+  color: var(--aui-muted);
 }
 .desk-tb__right {
   display: flex;

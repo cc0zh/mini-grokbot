@@ -186,24 +186,22 @@ try {
       "runtime badge must never leak API keys or access tokens",
     );
 
-    // Topic creation + FolderPickerModal + Cmd/Ctrl+K double-modal shield
+    // Topic creation + FolderPickerModal (CommandPalette removed from sidebar)
+    assert.equal(
+      await page.getByTestId("open-command-palette-btn").count(),
+      0,
+      "command palette trigger must be removed from sidebar",
+    );
     await page.getByTestId("new-topic-btn").click();
     await page.getByTestId("create-topic-dialog").waitFor({ state: "visible" });
     await page.getByTestId("create-topic-title-input").waitFor({ state: "visible" });
-    await page.keyboard.press("Control+k");
-    assert.equal(
-      await page.getByTestId("command-palette-dialog").count(),
-      0,
-      "Ctrl/Cmd+K must be suppressed while another Dialog is open",
-    );
 
     await page.getByTestId("open-folder-picker-btn").click();
     await page.getByTestId("folder-picker-modal").waitFor({ state: "visible" });
-    await page.keyboard.press("Control+k");
     assert.equal(
-      await page.getByTestId("command-palette-dialog").count(),
-      0,
-      "Ctrl/Cmd+K must be suppressed while nested FolderPickerModal is open",
+      await page.locator('[role="dialog"]').count(),
+      2,
+      "nested FolderPickerModal must stack cleanly over CreateTopicDialog",
     );
     await page.waitForFunction(() => {
       const confirmBtn = document.querySelector('[data-testid="folder-picker-confirm-btn"]');

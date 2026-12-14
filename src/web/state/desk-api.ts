@@ -4,7 +4,6 @@ import {
   type CapabilityPackId,
   type DeskCreateMemoryBody,
   type DeskCreateScheduleBody,
-  type DeskCreateSessionBody,
   type DeskDeleteMemoryResponse,
   type DeskDeleteScheduleResponse,
   type DeskDiscardForkResponse,
@@ -26,7 +25,6 @@ import {
   type DeskSnapshotFileDiffResponse,
   type DeskTopicView,
   type DeskUpdateMemoryBody,
-  type DeskUpdateTaskMetaBody,
   type DeskWorkerActionResponse,
   type DeskWorkflowActionResponse,
   type DeskWorkspaceFileResponse,
@@ -40,7 +38,6 @@ import {
   deskForkCheckpointResponseSchema,
   deskListCheckpointsResponseSchema,
   deskListMemoryResponseSchema,
-  deskListSchedulesResponseSchema,
   deskListWorkflowsResponseSchema,
   deskOpenMemoryMirrorResponseSchema,
   deskPromoteForkResponseSchema,
@@ -68,16 +65,10 @@ import {
   type RewindCheckpointMode,
   type Schedule,
   type SessionHandoffResult,
-  type StageLoopView,
   scheduleSchema,
   sessionHandoffResultSchema,
-  stageLoopViewSchema,
-  type TaskMeta,
-  taskMetaSchema,
-  type WorkerSession,
   type WorkflowBlueprint,
   type WorkflowPresetId,
-  workerSessionSchema,
 } from "../../contracts/index.js";
 
 export type DeskRewindPreview = z.infer<typeof deskRewindCheckpointPreviewSchema>;
@@ -267,12 +258,6 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         deskSessionSnapshotSchema,
       );
     },
-    createCoworkerSession(body: DeskCreateSessionBody): Promise<WorkerSession> {
-      return requestJson("/api/v1/desk/sessions", workerSessionSchema, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
-    },
     handoffSession(threadId: string, reason?: string): Promise<SessionHandoffResult> {
       return postAction(
         "handoff_session",
@@ -346,15 +331,6 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         { topicId, path: relPath },
         deskWorkspaceOpenResponseSchema,
       );
-    },
-    getStageLoop(topicId: string): Promise<StageLoopView> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}?view=stage-loop`,
-        stageLoopViewSchema,
-      );
-    },
-    updateTaskMeta(taskId: string, body: DeskUpdateTaskMetaBody): Promise<TaskMeta> {
-      return postAction("update_task_meta", { taskId, ...body }, taskMetaSchema);
     },
     listCheckpoints(topicId: string): Promise<DeskListCheckpointsResponse> {
       return requestJson(
@@ -521,12 +497,6 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         body as unknown as Record<string, unknown>,
         deskOpenMemoryMirrorResponseSchema,
       );
-    },
-    listSchedules(topicId?: string): Promise<Schedule[]> {
-      return requestJson(
-        `/api/v1/desk/schedules${buildQuery({ topicId })}`,
-        deskListSchedulesResponseSchema,
-      ).then((r) => r.schedules);
     },
     createSchedule(body: DeskCreateScheduleBody): Promise<Schedule> {
       return requestJson("/api/v1/desk/schedules", scheduleSchema, {

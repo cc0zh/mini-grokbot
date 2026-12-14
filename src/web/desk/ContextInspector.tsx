@@ -9,7 +9,7 @@ import type {
 } from "../../contracts/index.js";
 import type { DeskApi } from "../state/desk-api.js";
 import type { InspectorTab } from "../state/parsers.js";
-import type { BranchDiffPreview } from "../state/use-desk-store.js";
+import type { BranchDiffPreview, RequestedFileTarget } from "../state/use-desk-store.js";
 import { IconButton } from "../ui/icon-button.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";
@@ -23,7 +23,7 @@ export interface ContextInspectorProps {
   readonly topics: readonly DeskTopicView[];
   readonly currentTopic: DeskTopicView | null;
   readonly refreshTick: number;
-  readonly requestedFilePath: string | null;
+  readonly requestedFileTarget: RequestedFileTarget | null;
   readonly branchDiff: BranchDiffPreview | null;
   readonly memoryItems: readonly MemoryItem[];
   readonly memorySearchQuery: string;
@@ -31,6 +31,7 @@ export interface ContextInspectorProps {
   readonly onClose: () => void;
   readonly onClearBranchDiff: () => void;
   readonly onOpenTopicSettings: (topicId: string) => void;
+  readonly onInspectFile: (relPath: string, topicId?: string) => void;
   readonly onJumpToProvenance: ProvenanceJumpHandler;
   readonly onChangeMemorySearch: (q: string) => void;
   readonly onCreateMemory: (body: DeskCreateMemoryBody) => Promise<unknown>;
@@ -71,7 +72,7 @@ export function ContextInspector(props: ContextInspectorProps) {
           api={props.api}
           topic={props.currentTopic}
           refreshTick={props.refreshTick}
-          requestedFilePath={props.requestedFilePath}
+          requestedFileTarget={props.requestedFileTarget}
           branchDiff={props.branchDiff}
           onClearBranchDiff={props.onClearBranchDiff}
           onOpenTopicSettings={props.onOpenTopicSettings}
@@ -89,6 +90,7 @@ export function ContextInspector(props: ContextInspectorProps) {
           onPinAsRule={props.onPinMemoryAsRule}
           onDelete={props.onDeleteMemory}
           onOpenMirror={props.onOpenMemoryMirror}
+          onInspectFile={props.onInspectFile}
         />
       )}
     </section>

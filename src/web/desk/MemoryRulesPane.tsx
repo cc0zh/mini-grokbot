@@ -26,16 +26,16 @@ export interface MemoryRulesPaneProps {
   readonly onPinAsRule: (memoryId: string) => Promise<unknown>;
   readonly onDelete: (memoryId: string) => Promise<unknown>;
   readonly onOpenMirror: (body: DeskOpenMemoryMirrorBody) => Promise<unknown>;
+  readonly onInspectFile?: ((relPath: string, topicId?: string) => void) | undefined;
 }
 
-type KindFilter = "all" | "rule" | "experience" | "staged";
+type KindFilter = "all" | "rule" | "experience";
 type ScopeFilter = "all" | "global" | "topic";
 
 const KIND_TABS: readonly (readonly [KindFilter, string])[] = [
   ["all", "全部"],
   ["rule", "硬规矩"],
   ["experience", "经验库"],
-  ["staged", "沙箱暂存"],
 ];
 
 const SCOPE_TABS: readonly (readonly [ScopeFilter, string])[] = [
@@ -53,7 +53,6 @@ function matchesMemoryFilter(
 ): boolean {
   if (item.status === "dropped") return false;
   if (!showSuperseded && item.status === "superseded") return false;
-  if (kindFilter === "staged") return item.status === "staged";
   if (kindFilter === "rule" && item.kind !== "rule") return false;
   if (kindFilter === "experience" && item.kind !== "experience") return false;
   if (scopeFilter === "global") return item.scope === "global";
@@ -114,7 +113,7 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
     setError("");
     try {
       await props.onDelete(item.id);
-      setDeletedBackup(item);
+      setDeletedBackup(item.source === "owner" ? item : null);
     } catch {
       setError("删除记忆失败。");
     }
@@ -314,6 +313,11 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
               onUpdate={props.onUpdate}
               onPinAsRule={props.onPinAsRule}
               onDelete={handleDelete}
+              onInspectFile={
+                props.onInspectFile
+                  ? (relPath) => props.onInspectFile?.(relPath, item.topicId ?? currentTopicId)
+                  : undefined
+              }
             />
           ))
         )}
@@ -357,6 +361,9 @@ const css = /* css */ `
 .desk-mrp__badges { display: flex; flex-wrap: wrap; gap: 5px; }
 .desk-mrp__sum { margin: 2px 0 0; font-size: 12.5px; font-weight: 500; color: var(--aui-ink-strong); }
 .desk-mrp__det { margin: 0; font-size: 11.5px; color: var(--aui-muted); white-space: pre-wrap; }
+.desk-mrp__paths { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.desk-mrp__path-chip { padding: 1px 6px; border: 0; border-radius: 4px; background: var(--aui-subtle); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); font-family: var(--aui-font-mono); font-size: 10.5px; color: var(--aui-blue); cursor: pointer; }
+.desk-mrp__path-chip:hover { background: var(--aui-blue-soft); }
 .desk-mrp__edit { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
 .desk-mrp__card-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; border-top: 0.5px solid var(--aui-border); }
 .desk-mrp__act { padding: 1px 4px; border: 0; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }

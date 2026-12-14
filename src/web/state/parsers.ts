@@ -91,11 +91,19 @@ function readStr(val: unknown, fallback = ""): string {
   return typeof val === "string" ? val : fallback;
 }
 
+const INSPECTOR_WIDTH_STORAGE_KEY = "desk.inspector.width.v1";
+
 export function stripInternalTaskJargon(text: string): string {
   return stripUntrustedEnvelope(text)
     .replace(/（后台标识[^）]*）/g, "")
     .replace(/\s*\[TaskID:\s*[^\]]+\]/gi, "")
     .replace(/\s*TaskID:\s*[a-zA-Z0-9_-]+/gi, "")
+    .replace(/\[(?:ask_[a-zA-Z0-9_-]+)\]\s*/g, "")
+    .replace(/#ask_[a-zA-Z0-9_-]+/g, "")
+    .replace(/\[receipt\s+#r_[a-zA-Z0-9_-]+\]/gi, "")
+    .replace(/\(\s*#r_[a-zA-Z0-9_-]+\s*\)/g, "")
+    .replace(/#r_[a-zA-Z0-9_-]+/g, "")
+    .replace(/\n\n【审批补充要求】/g, "\n\n补充要求：")
     .trim();
 }
 
@@ -430,11 +438,34 @@ function writeStoredNavState(state: StoredNavState): void {
   }
 }
 
+function readInspectorWidth(fallback: number, min: number, max: number): number {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = window.localStorage.getItem(INSPECTOR_WIDTH_STORAGE_KEY);
+    const num = raw ? Number(raw) : Number.NaN;
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(num)));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeInspectorWidth(widthPx: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(widthPx)));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export const deskStorage = {
   readThemeMode: readStoredThemeMode,
   applyThemeMode,
   readNavState: readStoredNavState,
   writeNavState: writeStoredNavState,
+  readInspectorWidth,
+  writeInspectorWidth,
 } as const;
 
 export function formatTimeHMS(isoOrMs: string | number): string {

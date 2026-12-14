@@ -32,10 +32,27 @@ export function ThinkingLoader({
   useEffect(() => {
     if (done || safePhases.length < 2) return;
     const ms = interval >= 250 ? interval : 2200;
-    const timer = window.setInterval(() => {
-      setStep((s) => (s + 1 < safePhases.length ? s + 1 : s));
-    }, ms);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const syncTimer = () => {
+      if (document.hidden) {
+        if (timer !== undefined) {
+          window.clearInterval(timer);
+          timer = undefined;
+        }
+        return;
+      }
+      if (timer === undefined) {
+        timer = window.setInterval(() => {
+          setStep((s) => (s + 1 < safePhases.length ? s + 1 : s));
+        }, ms);
+      }
+    };
+    syncTimer();
+    document.addEventListener("visibilitychange", syncTimer);
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", syncTimer);
+    };
   }, [done, safePhases.length, interval]);
 
   const activeText = done ? doneLabel : (safePhases[Math.min(step, safePhases.length - 1)] ?? "");
@@ -166,6 +183,7 @@ const css = /* css */ `
 }
 .ui-tlc__shine::after {
   content: attr(data-text);
+  content: attr(data-text) / "";
   position: absolute;
   inset: 0;
   white-space: nowrap;

@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { DeskUpdateMemoryBody, MemoryItem } from "../../contracts/index.js";
+import { extractWorkspaceFilePaths } from "../state/message-formatters.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 
@@ -11,24 +12,31 @@ export function MemoryItemCard({
   onUpdate,
   onPinAsRule,
   onDelete,
+  onInspectFile,
 }: {
   readonly item: MemoryItem;
   readonly scopeText: string;
   readonly onUpdate: (memoryId: string, body: DeskUpdateMemoryBody) => Promise<unknown>;
   readonly onPinAsRule: (memoryId: string) => Promise<unknown>;
   readonly onDelete: (item: MemoryItem) => Promise<void>;
+  readonly onInspectFile?: ((relPath: string) => void) | undefined;
 }) {
   const [isEditing, setIsEditing] = useState(false);
   const [editSummary, setEditSummary] = useState(item.summary);
   const [editDetail, setEditDetail] = useState(item.detail);
 
   const canPin = item.kind === "experience" && item.status === "active";
+  const relatedPaths = useMemo(
+    () => extractWorkspaceFilePaths(`${item.summary}\n${item.detail}`),
+    [item.summary, item.detail],
+  );
 
   return (
     <div
       data-testid={`memory-item-${item.id}`}
       data-memory-kind={item.kind}
       data-memory-status={item.status}
+      data-memory-source={item.source}
       className="desk-mrp__card"
     >
       <div className="desk-mrp__badges">
@@ -36,7 +44,9 @@ export function MemoryItemCard({
           {item.kind === "rule" ? "硬规矩" : "阶段经验"}
         </Badge>
         <Badge tone="outline">{scopeText}</Badge>
-        {item.status === "staged" ? <Badge tone="amber">沙箱分支暂存</Badge> : null}
+        <Badge tone={item.source === "owner" ? "green" : "outline"}>
+          {item.source === "owner" ? "人工录入" : "AI 沉淀"}
+        </Badge>
         {item.status === "superseded" ? <Badge tone="outline">已替代</Badge> : null}
       </div>
 
@@ -82,6 +92,21 @@ export function MemoryItemCard({
           <p className="desk-mrp__sum">{item.summary}</p>
           {item.detail && item.detail !== item.summary ? (
             <p className="desk-mrp__det">{item.detail}</p>
+          ) : null}
+          {relatedPaths.length > 0 ? (
+            <div className="desk-mrp__paths">
+              {relatedPaths.map((relPath) => (
+                <button
+                  key={relPath}
+                  type="button"
+                  data-testid={`memory-path-${item.id}`}
+                  onClick={() => onInspectFile?.(relPath)}
+                  className="desk-mrp__path-chip"
+                >
+                  {relPath}
+                </button>
+              ))}
+            </div>
           ) : null}
           <div className="desk-mrp__card-actions">
             {canPin ? (

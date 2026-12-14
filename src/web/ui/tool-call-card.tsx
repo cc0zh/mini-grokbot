@@ -14,6 +14,8 @@ export type ToolCallStatus = "running" | "success" | "error";
 
 export type ToolCallCardProps = {
   readonly name: string;
+  readonly technicalName?: string | undefined;
+  readonly receiptId?: string | undefined;
   readonly summary?: ReactNode | undefined;
   readonly status: ToolCallStatus;
   readonly args?: unknown;
@@ -105,8 +107,29 @@ function PayloadBlock({ label, value }: { readonly label: string; readonly value
   );
 }
 
+function ReceiptMetaRow({
+  name,
+  technicalName,
+  receiptId,
+}: {
+  readonly name: string;
+  readonly technicalName?: string | undefined;
+  readonly receiptId?: string | undefined;
+}) {
+  const showTech = Boolean(technicalName && technicalName !== name);
+  if (!receiptId && !showTech) return null;
+  return (
+    <div className="ui-tclc__receipt-meta tabular-nums">
+      {showTech ? <code className="ui-tclc__tech">{technicalName}</code> : null}
+      {receiptId ? <code className="ui-tclc__rid">#{receiptId}</code> : null}
+    </div>
+  );
+}
+
 export function ToolCallCard({
   name,
+  technicalName,
+  receiptId,
   summary,
   status,
   args,
@@ -165,6 +188,7 @@ export function ToolCallCard({
       </button>
       {open ? (
         <div id={`${uid}-body`} className="ui-tclc__body">
+          <ReceiptMetaRow name={name} technicalName={technicalName} receiptId={receiptId} />
           {status === "error" && error ? <p className="ui-tclc__err">{error}</p> : null}
           {args !== undefined ? <PayloadBlock label="入参" value={args} /> : null}
           {result !== undefined ? <PayloadBlock label="回执" value={result} /> : null}
@@ -292,10 +316,24 @@ const css = /* css */ `
 }
 .ui-tclc__name {
   flex: none;
-  font-family: var(--aui-font-mono);
-  font-size: 11.5px;
+  font-family: var(--aui-font);
+  font-size: 12px;
   font-weight: 500;
+  letter-spacing: 0;
   color: var(--aui-ink-strong);
+}
+.ui-tclc__receipt-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--aui-muted);
+}
+.ui-tclc__tech,
+.ui-tclc__rid {
+  font-family: var(--aui-font-mono);
+  font-size: 10.5px;
+  color: var(--aui-muted);
 }
 .ui-tclc__summary {
   flex: 1;
