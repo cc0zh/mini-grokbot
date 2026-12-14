@@ -82,5 +82,6 @@ export interface DeskRuntimeContext {
       readonly carriedCheckpointId?: string | null | undefined;
     },
   ): Promise<void>;
+  onTurnFinishedSync?(threadId: string, status: string): void;
   onTurnSettled?(threadId: string, status: string): Promise<void> | void;
 }

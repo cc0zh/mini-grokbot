@@ -1,13 +1,20 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   canonicalTombstoneSeed,
+  type MemoryCompactionBatchRecord,
+  type MemoryCompactionPriorRecord,
+  type MemoryCompactionWatermark,
   type MemoryFileState,
+  type MemoryFunnelReport,
   type MemoryFunnelStats,
   type MemoryScope,
+  memoryCompactionPriorRecordSchema,
+  type SettledMainlineTurnSlice,
 } from "../contracts/index.js";
+import { parseTaskMetaFromThreadRow, type Row } from "./row-mappers.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
@@ -228,3 +235,345 @@ export function inspectWorkspaceMemoryFileState(
     return { state: "missing" };
   }
 }
+
+function watermarkFromRow(row: Row): MemoryCompactionWatermark {
+  return {
+    topicId: String(row.topic_id),
+    settledSeq: Number(row.settled_seq ?? 0),
+    compactedSeq: Number(row.compacted_seq ?? 0),
+    unmergedTurns: Number(row.unmerged_turns ?? 0),
+    lastMessageRowid: Number(row.last_message_rowid ?? 0),
+    compactedMessageRowid: Number(row.compacted_message_rowid ?? 0),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function getTopicWatermark(db: DatabaseSync, topicId: string): MemoryCompactionWatermark {
+  const row = stmt(db, "SELECT * FROM memory_compaction_watermarks WHERE topic_id = ?").get(
+    topicId,
+  ) as Row | undefined;
+  if (row) return watermarkFromRow(row);
+  return {
+    topicId,
+    settledSeq: 0,
+    compactedSeq: 0,
+    unmergedTurns: 0,
+    lastMessageRowid: 0,
+    compactedMessageRowid: 0,
+    updatedAt: new Date(0).toISOString(),
+  };
+}
+
+function saveTopicWatermark(
+  db: DatabaseSync,
+  wm: Omit<MemoryCompactionWatermark, "updatedAt">,
+): MemoryCompactionWatermark {
+  const ts = nowIso();
+  const settledSeq = Math.max(0, Math.trunc(wm.settledSeq));
+  const compactedSeq = Math.min(settledSeq, Math.max(0, Math.trunc(wm.compactedSeq)));
+  const unmergedTurns = Math.max(0, Math.trunc(wm.unmergedTurns));
+  const lastRowid = Math.max(0, Math.trunc(wm.lastMessageRowid));
+  const compactedRowid = Math.min(lastRowid, Math.max(0, Math.trunc(wm.compactedMessageRowid)));
+  stmt(
+    db,
+    `INSERT INTO memory_compaction_watermarks (
+       topic_id, settled_seq, compacted_seq, unmerged_turns,
+       last_message_rowid, compacted_message_rowid, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(topic_id) DO UPDATE SET
+       settled_seq = excluded.settled_seq,
+       compacted_seq = excluded.compacted_seq,
+       unmerged_turns = excluded.unmerged_turns,
+       last_message_rowid = excluded.last_message_rowid,
+       compacted_message_rowid = excluded.compacted_message_rowid,
+       updated_at = excluded.updated_at`,
+  ).run(wm.topicId, settledSeq, compactedSeq, unmergedTurns, lastRowid, compactedRowid, ts);
+  return {
+    topicId: wm.topicId,
+    settledSeq,
+    compactedSeq,
+    unmergedTurns,
+    lastMessageRowid: lastRowid,
+    compactedMessageRowid: compactedRowid,
+    updatedAt: ts,
+  };
+}
+
+function collectSettledMainlineTurns(
+  db: DatabaseSync,
+  topicId: string,
+): SettledMainlineTurnSlice[] {
+  const threadRows = stmt(
+    db,
+    `SELECT id, meta_json, last_heartbeat_at, undelivered_completion, updated_at, 0 AS active_exec_count
+     FROM threads
+     WHERE topic_id = ? AND session_kind = 'coworker' AND active_snapshot_id IS NULL`,
+  ).all(topicId) as Row[];
+  if (threadRows.length === 0) return [];
+
+  const excludedByThread = new Map<string, ReadonlySet<string>>();
+  for (const tr of threadRows) {
+    const meta = parseTaskMetaFromThreadRow(tr);
+    const ids = new Set<string>();
+    for (const grp of meta?.rewoundMessageGroups ?? []) {
+      for (const mid of grp.excludedMessageIds) ids.add(mid);
+    }
+    excludedByThread.set(String(tr.id), ids);
+  }
+
+  const runRows = stmt(
+    db,
+    `SELECT r.thread_id, r.id AS run_id, r.input_message_id, r.ended_at,
+            m_in.text AS user_text,
+            m_out.id AS assistant_message_id,
+            m_out.rowid AS assistant_rowid,
+            m_out.text AS assistant_text
+     FROM runs r
+     JOIN threads t ON t.id = r.thread_id
+     JOIN messages m_in ON m_in.thread_id = r.thread_id AND m_in.id = r.input_message_id
+     JOIN messages m_out ON m_out.thread_id = r.thread_id AND m_out.run_id = r.id
+     WHERE t.topic_id = ? AND t.session_kind = 'coworker' AND t.active_snapshot_id IS NULL
+       AND r.status = 'completed'
+     ORDER BY m_out.rowid ASC`,
+  ).all(topicId) as Row[];
+
+  const receiptStmt = stmt(
+    db,
+    "SELECT target_path FROM tool_receipts WHERE thread_id = ? AND run_id = ? AND ok = 1 ORDER BY seq ASC",
+  );
+  const slices: SettledMainlineTurnSlice[] = [];
+  for (const r of runRows) {
+    const threadId = String(r.thread_id);
+    const inputId = String(r.input_message_id);
+    const outId = String(r.assistant_message_id);
+    const excludedIds = excludedByThread.get(threadId);
+    if (excludedIds?.has(inputId) || excludedIds?.has(outId)) {
+      continue;
+    }
+    const receiptRows = receiptStmt.all(threadId, String(r.run_id)) as Row[];
+    const touchedSet = new Set<string>();
+    for (const rec of receiptRows) {
+      const p = String(rec.target_path ?? "").trim();
+      if (p) touchedSet.add(p);
+    }
+    slices.push({
+      runId: String(r.run_id),
+      threadId,
+      inputMessageId: inputId,
+      assistantMessageId: outId,
+      assistantMessageRowid: Number(r.assistant_rowid ?? 0),
+      userText: decodeText(r.user_text),
+      assistantText: decodeText(r.assistant_text),
+      toolCount: receiptRows.length,
+      touchedFiles: [...touchedSet],
+      completedAt: String(r.ended_at ?? ""),
+    });
+  }
+  return slices;
+}
+
+function batchFromRow(row: Row): MemoryCompactionBatchRecord {
+  const rawCreated = JSON.parse(String(row.created_ids_json ?? "[]")) as unknown[];
+  const rawPrior = JSON.parse(String(row.prior_records_json ?? "[]")) as unknown[];
+  return {
+    id: String(row.id),
+    topicId: String(row.topic_id),
+    watermarkFromSeq: Number(row.watermark_from_seq ?? 0),
+    watermarkToSeq: Number(row.watermark_to_seq ?? 0),
+    fromMessageRowid: Number(row.from_message_rowid ?? 0),
+    toMessageRowid: Number(row.to_message_rowid ?? 0),
+    createdIds: rawCreated.map((x) => String(x)),
+    priorRecords: rawPrior.map((x) => memoryCompactionPriorRecordSchema.parse(x)),
+    status: row.status === "rolled_back" ? "rolled_back" : "committed",
+    createdAt: String(row.created_at),
+    rolledBackAt: row.rolled_back_at ? String(row.rolled_back_at) : null,
+  };
+}
+
+function recordCompactionBatch(
+  db: DatabaseSync,
+  input: {
+    readonly id?: string;
+    readonly topicId: string;
+    readonly watermarkFromSeq: number;
+    readonly watermarkToSeq: number;
+    readonly fromMessageRowid: number;
+    readonly toMessageRowid: number;
+    readonly createdIds: readonly string[];
+    readonly priorRecords: readonly MemoryCompactionPriorRecord[];
+  },
+): MemoryCompactionBatchRecord {
+  const id = input.id ?? randomUUID();
+  const ts = nowIso();
+  const fromSeq = Math.max(0, Math.trunc(input.watermarkFromSeq));
+  const toSeq = Math.max(fromSeq, Math.trunc(input.watermarkToSeq));
+  const fromRowid = Math.max(0, Math.trunc(input.fromMessageRowid));
+  const toRowid = Math.max(fromRowid, Math.trunc(input.toMessageRowid));
+  const validPrior = input.priorRecords.map((p) => memoryCompactionPriorRecordSchema.parse(p));
+  stmt(
+    db,
+    `INSERT INTO memory_compaction_batches (
+       id, topic_id, watermark_from_seq, watermark_to_seq,
+       from_message_rowid, to_message_rowid,
+       created_ids_json, prior_records_json, status, created_at, rolled_back_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, NULL)`,
+  ).run(
+    id,
+    input.topicId,
+    fromSeq,
+    toSeq,
+    fromRowid,
+    toRowid,
+    JSON.stringify([...input.createdIds]),
+    JSON.stringify(validPrior),
+    ts,
+  );
+  return {
+    id,
+    topicId: input.topicId,
+    watermarkFromSeq: fromSeq,
+    watermarkToSeq: toSeq,
+    fromMessageRowid: fromRowid,
+    toMessageRowid: toRowid,
+    createdIds: [...input.createdIds],
+    priorRecords: validPrior,
+    status: "committed",
+    createdAt: ts,
+    rolledBackAt: null,
+  };
+}
+
+function getCompactionBatchById(
+  db: DatabaseSync,
+  batchId: string,
+): MemoryCompactionBatchRecord | null {
+  const row = stmt(db, "SELECT * FROM memory_compaction_batches WHERE id = ?").get(batchId) as
+    | Row
+    | undefined;
+  return row ? batchFromRow(row) : null;
+}
+
+function listCompactionBatches(
+  db: DatabaseSync,
+  topicId: string,
+  limit = 50,
+): MemoryCompactionBatchRecord[] {
+  const rows = stmt(
+    db,
+    "SELECT * FROM memory_compaction_batches WHERE topic_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+  ).all(topicId, Math.min(200, Math.max(1, limit))) as Row[];
+  return rows.map(batchFromRow);
+}
+
+function markCompactionBatchRolledBack(
+  db: DatabaseSync,
+  batchId: string,
+): MemoryCompactionBatchRecord | null {
+  const ts = nowIso();
+  const row = stmt(
+    db,
+    `UPDATE memory_compaction_batches
+     SET status = 'rolled_back', rolled_back_at = ?
+     WHERE id = ? AND status = 'committed'
+     RETURNING *`,
+  ).get(ts, batchId) as Row | undefined;
+  return row ? batchFromRow(row) : null;
+}
+
+function buildFunnelReport(
+  db: DatabaseSync,
+  input: { readonly scope: MemoryScope; readonly topicId?: string | null },
+): MemoryFunnelReport {
+  const stats = getMemoryFunnelStats(db, input);
+  const cleanTopic = input.scope === "topic" && input.topicId ? input.topicId.trim() : null;
+  const itemRow = (
+    cleanTopic
+      ? stmt(
+          db,
+          `SELECT
+             SUM(CASE WHEN kind = 'rule' AND status = 'active' THEN 1 ELSE 0 END) AS active_rules,
+             SUM(CASE WHEN kind = 'experience' AND status = 'active' THEN 1 ELSE 0 END) AS active_exp,
+             SUM(CASE WHEN kind = 'experience' AND status = 'superseded' THEN 1 ELSE 0 END) AS sup_exp,
+             SUM(CASE WHEN status = 'active' AND dirty_reason IS NOT NULL THEN 1 ELSE 0 END) AS dirty_cnt,
+             SUM(appearances) AS total_app,
+             SUM(CASE WHEN appearances > 0 THEN 1 ELSE 0 END) AS exposed_cnt,
+             SUM(hit_count) AS total_hits,
+             SUM(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS adopted_cnt
+           FROM memory_items WHERE scope = 'topic' AND topic_id = ?`,
+        ).get(cleanTopic)
+      : stmt(
+          db,
+          `SELECT
+             SUM(CASE WHEN kind = 'rule' AND status = 'active' THEN 1 ELSE 0 END) AS active_rules,
+             SUM(CASE WHEN kind = 'experience' AND status = 'active' THEN 1 ELSE 0 END) AS active_exp,
+             SUM(CASE WHEN kind = 'experience' AND status = 'superseded' THEN 1 ELSE 0 END) AS sup_exp,
+             SUM(CASE WHEN status = 'active' AND dirty_reason IS NOT NULL THEN 1 ELSE 0 END) AS dirty_cnt,
+             SUM(appearances) AS total_app,
+             SUM(CASE WHEN appearances > 0 THEN 1 ELSE 0 END) AS exposed_cnt,
+             SUM(hit_count) AS total_hits,
+             SUM(CASE WHEN hit_count > 0 THEN 1 ELSE 0 END) AS adopted_cnt
+           FROM memory_items WHERE scope = 'global'`,
+        ).get()
+  ) as Row | undefined;
+
+  const batchRow = cleanTopic
+    ? (stmt(
+        db,
+        `SELECT
+           SUM(CASE WHEN status = 'committed' THEN 1 ELSE 0 END) AS committed_cnt,
+           SUM(CASE WHEN status = 'rolled_back' THEN 1 ELSE 0 END) AS rolled_back_cnt
+         FROM memory_compaction_batches WHERE topic_id = ?`,
+      ).get(cleanTopic) as Row | undefined)
+    : undefined;
+
+  const totalExposures = stats.l1Exposures + stats.searchExposures;
+  const readThroughRate =
+    totalExposures > 0 ? Number((stats.readHits / totalExposures).toFixed(4)) : 0;
+
+  return {
+    scopeKey: stats.scopeKey,
+    topicId: cleanTopic,
+    updatedAt: stats.updatedAt,
+    stats,
+    watermark: cleanTopic ? getTopicWatermark(db, cleanTopic) : null,
+    stage1Write: {
+      compactionWrites: stats.compactionWrites,
+      compactionNoops: stats.compactionNoops,
+      tombstoneBlocks: stats.tombstoneBlocks,
+      committedBatches: Number(batchRow?.committed_cnt ?? 0),
+      rolledBackBatches: Number(batchRow?.rolled_back_cnt ?? 0),
+      activeRules: Number(itemRow?.active_rules ?? 0),
+      activeExperiences: Number(itemRow?.active_exp ?? 0),
+      supersededExperiences: Number(itemRow?.sup_exp ?? 0),
+    },
+    stage2Liveness: {
+      fileHardSkips: stats.fileHardSkips,
+      fileSoftMarks: stats.fileSoftMarks,
+      currentDirtyItems: Number(itemRow?.dirty_cnt ?? 0),
+    },
+    stage3Exposure: {
+      l1Exposures: stats.l1Exposures,
+      searchExposures: stats.searchExposures,
+      totalExposures,
+      totalItemAppearances: Number(itemRow?.total_app ?? 0),
+      exposedItemsCount: Number(itemRow?.exposed_cnt ?? 0),
+    },
+    stage4Adoption: {
+      readHits: stats.readHits,
+      totalItemHitCount: Number(itemRow?.total_hits ?? 0),
+      adoptedItemsCount: Number(itemRow?.adopted_cnt ?? 0),
+      readThroughRate,
+    },
+  };
+}
+
+export const MemoryCompactionLedger = Object.freeze({
+  getWatermark: getTopicWatermark,
+  saveWatermark: saveTopicWatermark,
+  collectSettledMainlineTurns,
+  recordBatch: recordCompactionBatch,
+  getBatchById: getCompactionBatchById,
+  listBatches: listCompactionBatches,
+  markBatchRolledBack: markCompactionBatchRolledBack,
+  getFunnelReport: buildFunnelReport,
+});

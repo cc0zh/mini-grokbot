@@ -26,22 +26,31 @@ function dispatchEmitSseEffect(
   effect: Extract<KernelEffect, { type: "emit_sse" }>,
 ): void {
   const eventName = effect.event as DeskSseEventName;
-  ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
-  if (eventName !== "desk.run_finished" || !ctx.onTurnSettled) return;
-  const data = effect.data as {
-    threadId?: unknown;
-    role?: unknown;
-    status?: unknown;
-  };
-  if (typeof data.threadId === "string" && (data.role === "coworker" || data.role === "subagent")) {
-    const settledThreadId = data.threadId;
-    const settledStatus = typeof data.status === "string" ? data.status : "completed";
-    setImmediate(() =>
-      ctx.runGuarded("workflow_turn_settled", () =>
-        Promise.resolve(ctx.onTurnSettled?.(settledThreadId, settledStatus)),
-      ),
-    );
+  if (eventName === "desk.run_finished") {
+    const data = effect.data as {
+      threadId?: unknown;
+      role?: unknown;
+      status?: unknown;
+    };
+    if (
+      typeof data.threadId === "string" &&
+      (data.role === "coworker" || data.role === "subagent")
+    ) {
+      const settledThreadId = data.threadId;
+      const settledStatus = typeof data.status === "string" ? data.status : "completed";
+      ctx.onTurnFinishedSync?.(settledThreadId, settledStatus);
+      ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
+      if (ctx.onTurnSettled) {
+        setImmediate(() =>
+          ctx.runGuarded("workflow_turn_settled", () =>
+            Promise.resolve(ctx.onTurnSettled?.(settledThreadId, settledStatus)),
+          ),
+        );
+      }
+      return;
+    }
   }
+  ctx.emitStreamEvent(eventName, effect.data as unknown as DeskSseDataMap[typeof eventName]);
 }
 
 /**

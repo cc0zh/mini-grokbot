@@ -179,6 +179,19 @@ const RAW_TEXT_COLUMNS = new Map([
   ],
   ["memory_tombstones", new Set(["fingerprint", "scope", "topic_id", "created_at"])],
   ["memory_funnel_stats", new Set(["scope_key", "topic_id", "updated_at"])],
+  ["memory_compaction_watermarks", new Set(["topic_id", "updated_at"])],
+  [
+    "memory_compaction_batches",
+    new Set([
+      "id",
+      "topic_id",
+      "created_ids_json",
+      "prior_records_json",
+      "status",
+      "created_at",
+      "rolled_back_at",
+    ]),
+  ],
   [
     "snapshots",
     new Set([

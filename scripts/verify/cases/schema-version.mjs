@@ -584,6 +584,22 @@ export default async function verifySchemaVersion() {
       assert(
         invDb
           .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_compaction_watermarks'",
+          )
+          .get(),
+        "missing memory_compaction_watermarks STRICT table",
+      );
+      assert(
+        invDb
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_compaction_batches'",
+          )
+          .get(),
+        "missing memory_compaction_batches STRICT table",
+      );
+      assert(
+        invDb
+          .prepare(
             "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'one_secretary_session'",
           )
           .get(),

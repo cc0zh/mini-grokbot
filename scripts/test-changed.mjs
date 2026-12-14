@@ -146,7 +146,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     return;
   }
   if (file === "scripts/verify/fixtures/memory-v0-benchmark.json") {
-    addSelections(caseMap, ["memory-v0-read-benchmark"], `改动 ${file}`, allCaseSet);
+    addSelections(
+      caseMap,
+      ["memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
+      `改动 ${file}`,
+      allCaseSet,
+    );
     return;
   }
   if (file === "scripts/verify/openai-fixture.mjs") {
@@ -204,7 +209,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     if (/memory/.test(file)) {
       addSelections(
         caseMap,
-        ["dual-layer-memory", "memory-v0-read-benchmark", "snapshot-isolation-and-merge"],
+        [
+          "dual-layer-memory",
+          "memory-v0-read-benchmark",
+          "memory-v0-compaction-benchmark",
+          "snapshot-isolation-and-merge",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -323,7 +333,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/memory-policy/.test(file)) {
+    } else if (/memory-policy|memory-compaction-policy|memory-sanitization/.test(file)) {
       addSelections(
         pbtMap,
         ["isolation-and-memory-invariants", "fractal-snapshot-invariants"],
@@ -332,7 +342,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["dual-layer-memory", "memory-v0-read-benchmark"],
+        ["dual-layer-memory", "memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -434,7 +444,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["dual-layer-memory", "memory-v0-read-benchmark", "snapshot-isolation-and-merge"],
+        [
+          "dual-layer-memory",
+          "memory-v0-read-benchmark",
+          "memory-v0-compaction-benchmark",
+          "snapshot-isolation-and-merge",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -719,7 +734,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/memory-operations/.test(file)) {
+    } else if (/memory-operations|memory-compaction-runner/.test(file)) {
       addSelections(
         pbtMap,
         ["isolation-and-memory-invariants", "fractal-snapshot-invariants"],
@@ -728,7 +743,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       );
       addSelections(
         caseMap,
-        ["dual-layer-memory", "memory-v0-read-benchmark", "snapshot-isolation-and-merge"],
+        [
+          "dual-layer-memory",
+          "memory-v0-read-benchmark",
+          "memory-v0-compaction-benchmark",
+          "snapshot-isolation-and-merge",
+        ],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -1047,7 +1067,15 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
   });
   expectRoute("src/state/memory-ledger.ts", {
     pbt: ["isolation-and-memory-invariants"],
-    cases: ["dual-layer-memory", "memory-v0-read-benchmark"],
+    cases: ["dual-layer-memory", "memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
+  });
+  expectRoute("src/governance/memory-compaction-policy.ts", {
+    pbt: ["isolation-and-memory-invariants"],
+    cases: ["dual-layer-memory", "memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
+  });
+  expectRoute("src/orchestration/memory-compaction-runner.ts", {
+    pbt: ["isolation-and-memory-invariants"],
+    cases: ["dual-layer-memory", "memory-v0-read-benchmark", "memory-v0-compaction-benchmark"],
   });
 
   console.log(
