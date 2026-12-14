@@ -246,6 +246,31 @@ body,
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.desk-prose__file-ref {
+  display: inline;
+  padding: 1px 5px;
+  margin: 0 1px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--aui-subtle-strong);
+  color: var(--aui-blue);
+  font-family: var(--aui-font-mono);
+  font-size: 12.5px;
+  line-height: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--aui-blue) 45%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.desk-prose__file-ref:hover {
+  background: var(--aui-blue-soft);
+}
+
+html[data-page-hidden="true"][data-theme] body *,
+html[data-page-hidden="true"][data-theme] body *::before,
+html[data-page-hidden="true"][data-theme] body *::after {
+  animation-play-state: paused;
+}
 
 @media (prefers-reduced-motion: reduce) {
   html[data-theme] body *,

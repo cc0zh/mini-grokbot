@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { planDeskUpdatedRefresh } from "../../../dist/web/state/desk-update-router.js";
 import {
   classifyAttentionItems,
   isPlainWorkerUnreadAttention,
@@ -6,6 +7,14 @@ import {
   projectSidebarTopics,
   projectStreamBlocks,
 } from "../../../dist/web/state/desk-view-model.js";
+import {
+  classifyUserMessage,
+  extractInternalEnvelopes,
+  formatBlockedToolAttempts,
+  formatToolReceiptDisplay,
+  parseWorkspaceFileRef,
+  resolveRecommendedDecisionIndex,
+} from "../../../dist/web/state/message-formatters.js";
 import {
   buildWorkspaceHierarchy,
   formatDateTimeShort,
@@ -261,7 +270,6 @@ function verifyStreamProjectionConservationAndRewind() {
         checkpoints: [],
         workflows: [],
         openAttentionItems: [],
-        memoryItems: [],
         settledChoices: [],
       });
 
@@ -392,6 +400,15 @@ function verifyDeOaAttentionAndSidebarInvariants() {
       assert(classified.unreadByWorkerId.has(workerA));
       assert(!classified.triageInboxItems.some((i) => i.id === `att-ready-${idx}`));
       assert(!classified.inlineChoiceItems.some((i) => i.id === `att-ready-${idx}`));
+      const inlineIds = new Set(classified.inlineChoiceItems.map((i) => i.id));
+      assert(
+        classified.decisionInboxItems.every((i) => !inlineIds.has(i.id)),
+        "decisionInboxItems and inlineChoiceItems must be strictly disjoint",
+      );
+      assert(
+        classified.decisionInboxItems.some((i) => i.id === `att-wf-${idx}`),
+        "workflow attention item must stay in decisionInboxItems",
+      );
 
       if (activeThreadId === workerA) {
         assert.deepEqual(classified.autoClearUnreadIds, [`att-ready-${idx}`]);
@@ -430,12 +447,13 @@ function verifyWorkflowLayoutDiffAndIme() {
     "workflow-layout-diff-tree-and-ime-guards",
     16,
     (rng, idx) => ({
+      idx,
       branchCount: 2 + (idx % 2),
       composing: rng() > 0.5,
       shiftKey: rng() > 0.5,
       iso: new Date(Date.UTC(2026, idx % 12, 1 + (idx % 27), idx % 24, 15, 0)).toISOString(),
     }),
-    ({ branchCount, composing, shiftKey, iso }) => {
+    ({ idx, branchCount, composing, shiftKey, iso }) => {
       const branches = Array.from({ length: branchCount }, (_, b) => ({
         branchKey: `b${b}`,
         label: `方案 ${b}`,
@@ -503,6 +521,95 @@ function verifyWorkflowLayoutDiffAndIme() {
       assert.equal(shouldSubmitComposerOnKeyDown(evt, composing), !composing && !shiftKey);
       assert.match(formatTimeHMS(iso), /^\d{2}:\d{2}$/);
       assert.match(formatDateTimeShort(iso), /^\d{2}-\d{2} \d{2}:\d{2}$/);
+
+      // Protocol & envelope cleaning, tool catalog mapping, path safety, and targeted update router
+      const envParsed = extractInternalEnvelopes(
+        `<inherited-file-reads><file path="src/a.ts">body</file></inherited-file-reads>正文`,
+      );
+      assert.equal(envParsed.mainText, "正文");
+      assert.equal(envParsed.envelopes.length, 1);
+      assert(envParsed.envelopes[0].label.includes("1 个文件"));
+
+      const userDecision = classifyUserMessage({
+        id: `ud-${idx}`,
+        author: "user",
+        senderKind: "secretary",
+        text: "【用户拍板决定】采用方案 A",
+        createdAt: iso,
+      });
+      assert.equal(userDecision.kind, "user_decision");
+      assert.equal(userDecision.text, "采用方案 A");
+
+      const sysNotice = classifyUserMessage({
+        id: `sn-${idx}`,
+        author: "user",
+        senderKind: "secretary",
+        text: "[系统实证收口提示] 你已修改可执行源码（src/app.ts），请运行 run_project_script。",
+        createdAt: iso,
+      });
+      assert.equal(sysNotice.kind, "system_notice");
+      assert(!sysNotice.text.includes("run_project_script"));
+
+      const blocked = formatBlockedToolAttempts([
+        { toolName: "web_search", code: "secretary_tool_forbidden" },
+      ]);
+      assert(!blocked.text.includes("secretary_tool_forbidden"));
+      assert(blocked.text.includes("常驻秘书不可直接执行项目工具"));
+      assert.deepEqual(blocked.codes, ["secretary_tool_forbidden"]);
+
+      const skillDisp = formatToolReceiptDisplay({
+        toolName: "activate_skill",
+        argsSummary: '{"name":"formal-ask-relay"}',
+        argsJson: '{"name":"formal-ask-relay","resourcePath":"SKILL.md"}',
+        targetPath: "",
+      });
+      assert.equal(skillDisp.label, "加载技能指令");
+      assert(!skillDisp.summary.startsWith("{"));
+      assert(skillDisp.summary.includes("formal-ask-relay"));
+
+      const fetchDisp = formatToolReceiptDisplay({
+        toolName: "web_fetch",
+        argsSummary: "",
+        argsJson: '{"url":"https://example.com/docs/api"}',
+        targetPath: "",
+      });
+      assert.equal(fetchDisp.label, "读取网页");
+      assert.equal(fetchDisp.summary, "example.com/docs/api");
+
+      assert.equal(parseWorkspaceFileRef("../secret.ts"), null);
+      assert.equal(parseWorkspaceFileRef("src/../../secret.ts"), null);
+      assert.equal(parseWorkspaceFileRef("/etc/passwd"), null);
+      assert.equal(parseWorkspaceFileRef("https://example.com/a.ts"), null);
+      assert.equal(parseWorkspaceFileRef(".desk/memory/RULES.md"), null);
+      assert.deepEqual(parseWorkspaceFileRef("./src/../notes/plan.md#L10-20"), {
+        path: "notes/plan.md",
+        startLine: 10,
+        endLine: 20,
+      });
+
+      const memPlan = planDeskUpdatedRefresh(
+        {
+          reason: "memory_updated",
+          topicId: "t-other",
+          threadId: null,
+          workerSessionId: null,
+          attentionItemId: null,
+        },
+        "w-1",
+        "t-1",
+      );
+      assert.equal(memPlan.refreshMemory, true);
+      assert.equal(memPlan.refreshDesk, false);
+      assert.equal(memPlan.refreshSession, false);
+      assert.equal(memPlan.bumpWorkspaceTree, false);
+
+      assert.equal(resolveRecommendedDecisionIndex(["方案 A", "方案 B"]), -1);
+      assert.equal(resolveRecommendedDecisionIndex(["方案 A", "方案 B（推荐）"]), 1);
+      assert.equal(resolveRecommendedDecisionIndex(["方案 A", "方案 B"], "方案 B"), 1);
+      assert.equal(
+        resolveRecommendedDecisionIndex(["方案 A", "方案 A（增量迁移）"], "方案 A（增量迁移）"),
+        1,
+      );
     },
   );
 }

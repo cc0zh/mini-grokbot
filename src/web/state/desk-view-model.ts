@@ -7,7 +7,6 @@ import type {
   DeskTopicView,
   DeskTurnToolReceipt,
   DeskWorkerSummary,
-  MemoryItem,
   Message,
   Run,
   StageSubagentSummary,
@@ -59,7 +58,6 @@ export type StreamBlock =
       readonly durationMs: number | null;
       readonly toolReceipts: readonly DeskTurnToolReceipt[];
       readonly subagents: readonly StageSubagentSummary[];
-      readonly learnedMemories: readonly MemoryItem[];
       readonly checkpointAnchor: CheckpointAnchorView | null;
     }
   | {
@@ -70,7 +68,6 @@ export type StreamBlock =
       readonly dispatch: ParsedDeskDispatch | null;
       readonly updatesMsg: UserMessage | null;
       readonly updates: ParsedDeskUpdates | null;
-      readonly learnedMemories: readonly MemoryItem[];
       readonly checkpointAnchor: CheckpointAnchorView | null;
     }
   | {
@@ -105,6 +102,7 @@ export interface AttentionClassification {
   readonly unreadByWorkerId: ReadonlyMap<string, AttentionItem>;
   readonly autoClearUnreadIds: readonly string[];
   readonly triageInboxItems: readonly AttentionItem[];
+  readonly decisionInboxItems: readonly AttentionItem[];
   readonly inlineChoiceItems: readonly AttentionItem[];
   readonly composerTargetDecision: AttentionItem | null;
 }
@@ -145,6 +143,7 @@ export function classifyAttentionItems(params: {
   const unreadByWorkerId = new Map<string, AttentionItem>();
   const autoClearUnreadIds: string[] = [];
   const triageInboxItems: AttentionItem[] = [];
+  const decisionInboxItems: AttentionItem[] = [];
   const inlineChoiceItems: AttentionItem[] = [];
   const isSecretary = params.activeThreadId === "secretary";
 
@@ -159,18 +158,22 @@ export function classifyAttentionItems(params: {
     }
 
     triageInboxItems.push(item);
-    if (getWorkflowRunIdFromAttention(item) !== null) continue;
-
+    const hasWorkflow = getWorkflowRunIdFromAttention(item) !== null;
     const inScope = isSecretary
       ? !params.effectiveTopicId || item.topicId === params.effectiveTopicId
       : item.workerSessionId === params.activeThreadId;
-    if (inScope) inlineChoiceItems.push(item);
+    if (!hasWorkflow && inScope) {
+      inlineChoiceItems.push(item);
+    } else {
+      decisionInboxItems.push(item);
+    }
   }
 
   return {
     unreadByWorkerId,
     autoClearUnreadIds,
     triageInboxItems,
+    decisionInboxItems,
     inlineChoiceItems,
     composerTargetDecision: resolveComposerDecision(
       inlineChoiceItems,
@@ -327,14 +330,13 @@ function pairNextUpdates(
   return matchesWorker ? { updatesMsg: nextMsg, updates } : null;
 }
 
-function resolveUpdatesAnchorAndMemories(
+function resolveUpdatesAnchor(
   updates: ParsedDeskUpdates | null,
   fallbackWorkerId: string,
   checkpoints: readonly Checkpoint[],
   anchorMap: ReadonlyMap<string, CheckpointAnchorView>,
   claimedCheckpoints: Set<string>,
-  memoriesByCp: ReadonlyMap<string, MemoryItem[]>,
-): { readonly anchor: CheckpointAnchorView | null; readonly memories: readonly MemoryItem[] } {
+): CheckpointAnchorView | null {
   const explicitCpId = updates?.items.find((u) => Boolean(u.checkpointId))?.checkpointId ?? "";
   let anchor: CheckpointAnchorView | null = null;
   if (explicitCpId && !claimedCheckpoints.has(explicitCpId)) {
@@ -347,8 +349,7 @@ function resolveUpdatesAnchorAndMemories(
       anchor = claimWorkerCheckpointAnchor(workerId, checkpoints, anchorMap, claimedCheckpoints);
     }
   }
-  const cpId = anchor?.checkpoint.id || explicitCpId;
-  return { anchor, memories: cpId ? (memoriesByCp.get(cpId) ?? []) : [] };
+  return anchor;
 }
 
 function tryConsumeDispatchOrUpdate(params: {
@@ -358,20 +359,18 @@ function tryConsumeDispatchOrUpdate(params: {
   readonly checkpoints: readonly Checkpoint[];
   readonly anchorMap: ReadonlyMap<string, CheckpointAnchorView>;
   readonly claimedCheckpoints: Set<string>;
-  readonly memoriesByCp: ReadonlyMap<string, MemoryItem[]>;
 }): { readonly block: StreamBlock; readonly step: number } | null {
   const { msg } = params;
   const dispatch = parseDeskDispatchMessage(msg.text);
   const paired = dispatch ? pairNextUpdates(dispatch, params.nextMsg, params.rewoundIds) : null;
 
   if (dispatch && paired) {
-    const bound = resolveUpdatesAnchorAndMemories(
+    const anchor = resolveUpdatesAnchor(
       paired.updates,
       dispatch.workerSessionId,
       params.checkpoints,
       params.anchorMap,
       params.claimedCheckpoints,
-      params.memoriesByCp,
     );
     return {
       step: 2,
@@ -383,24 +382,22 @@ function tryConsumeDispatchOrUpdate(params: {
         dispatch,
         updatesMsg: paired.updatesMsg,
         updates: paired.updates,
-        learnedMemories: bound.memories,
-        checkpointAnchor: bound.anchor,
+        checkpointAnchor: anchor,
       },
     };
   }
 
   const soloUpdates = !dispatch && msg.author === "user" ? parseDeskUpdatesMessage(msg.text) : null;
   if (!dispatch && !soloUpdates) return null;
-  const soloBound = soloUpdates
-    ? resolveUpdatesAnchorAndMemories(
+  const soloAnchor = soloUpdates
+    ? resolveUpdatesAnchor(
         soloUpdates,
         "",
         params.checkpoints,
         params.anchorMap,
         params.claimedCheckpoints,
-        params.memoriesByCp,
       )
-    : { anchor: null, memories: [] };
+    : null;
   return {
     step: 1,
     block: {
@@ -411,8 +408,7 @@ function tryConsumeDispatchOrUpdate(params: {
       dispatch,
       updatesMsg: soloUpdates && msg.author === "user" ? msg : null,
       updates: soloUpdates,
-      learnedMemories: soloBound.memories,
-      checkpointAnchor: soloBound.anchor,
+      checkpointAnchor: soloAnchor,
     },
   };
 }
@@ -424,7 +420,6 @@ export function projectStreamBlocks(params: {
   readonly checkpoints: readonly Checkpoint[];
   readonly workflows: readonly WorkflowRunSummary[];
   readonly openAttentionItems: readonly AttentionItem[];
-  readonly memoryItems: readonly MemoryItem[];
   readonly settledChoices: readonly SettledChoiceRecord[];
 }): readonly StreamBlock[] {
   const { session } = params;
@@ -436,15 +431,6 @@ export function projectStreamBlocks(params: {
     (params.taskMeta?.rewoundMessageGroups ?? []).flatMap((g) => g.excludedMessageIds),
   );
   const runById = new Map(session.runs.map((r) => [r.id, r]));
-
-  const memoriesByCp = new Map<string, MemoryItem[]>();
-  for (const mem of params.memoryItems) {
-    if ((mem.status === "active" || mem.status === "staged") && mem.checkpointId) {
-      const list = memoriesByCp.get(mem.checkpointId) ?? [];
-      list.push(mem);
-      memoriesByCp.set(mem.checkpointId, list);
-    }
-  }
 
   const workflowBlocks: StreamBlock[] = params.workflows.map((wf) => {
     const mergedAnchor = wf.mergedCheckpointId
@@ -510,7 +496,6 @@ export function projectStreamBlocks(params: {
         checkpoints: params.checkpoints,
         anchorMap,
         claimedCheckpoints,
-        memoriesByCp,
       });
       if (envelope) {
         messageBlocks.push(envelope.block);
@@ -545,7 +530,6 @@ export function projectStreamBlocks(params: {
         durationMs: computeRunDurationMs(run, msg.createdAt),
         toolReceipts: session.toolReceipts.filter((r) => r.runId === msg.runId),
         subagents: turnSubagents,
-        learnedMemories: anchor ? (memoriesByCp.get(anchor.checkpoint.id) ?? []) : [],
         checkpointAnchor: anchor,
       });
       idx += 1;

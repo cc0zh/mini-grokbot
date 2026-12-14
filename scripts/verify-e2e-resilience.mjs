@@ -366,9 +366,21 @@ try {
       await decisionCard.waitFor({ state: "visible", timeout: 10_000 });
       await page.getByTestId("decision-option-0").waitFor({ state: "visible", timeout: 5_000 });
       await page.getByTestId("decision-option-1").waitFor({ state: "visible", timeout: 5_000 });
-      await page
-        .getByTestId("composer-decision-reply-bar")
-        .waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await page.getByTestId("decision-option-recommended").count(),
+        0,
+        "neutral A/B options without recommendation must not show 推荐 badge",
+      );
+      assert.equal(
+        await page.getByTestId("decision-option-0").getAttribute("data-active"),
+        "",
+        "option 0 must stay pre-selected for quick Enter confirmation",
+      );
+      assert.equal(
+        await page.getByTestId("composer-decision-reply-bar").count(),
+        0,
+        "composer must not duplicate NEED_DECISION with a separate reply bar",
+      );
 
       await page.waitForFunction(() => {
         const text = document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "";
@@ -626,9 +638,11 @@ try {
       await page
         .getByTestId(`retry-attention-${stalledAttentionId}`)
         .waitFor({ state: "visible", timeout: 5_000 });
-      await page
-        .getByTestId(`decision-inbox-item-${stalledAttentionId}`)
-        .waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await page.getByTestId(`decision-inbox-item-${stalledAttentionId}`).count(),
+        0,
+        "active topic STALLED_OR_ERROR must render only in bottom rail, not duplicated in DecisionInbox",
+      );
       await page.waitForFunction(() => {
         const text = document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "";
         return text.includes("超时已自动中止") && text.includes("重新派发");

@@ -25,6 +25,7 @@ const inspectReceiptArgs = z.strictObject({
 const askArgs = z.strictObject({
   question: z.string().trim().min(1).max(1200),
   options: z.array(z.string().trim().min(1).max(160)).max(6).optional(),
+  recommended_index: z.number().int().min(0).optional(),
   receipt_ids: z.array(z.string().trim().min(1).max(64)).max(12).optional(),
   must_ask_human: z.boolean().optional(),
 });
@@ -51,6 +52,7 @@ const replyWorkerAskArgs = z.strictObject({
   action: z.enum(["answer", "escalate_to_human"]),
   answer: z.string().trim().min(1).max(2000).optional(),
   escalationNote: z.string().trim().min(1).max(1200).optional(),
+  recommended_index: z.number().int().min(-1).optional(),
 });
 
 const subagentTypeEnum = z.enum(["scout", "worker", "reviewer", "tester"]);
@@ -151,12 +153,28 @@ export async function runInspectReceiptTool(ctx: ReceiptToolRuntimeContext, args
 export async function runAskTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("ask");
   const p = askArgs.parse(args);
+  if (p.recommended_index !== undefined) {
+    const optionsCount = p.options?.length ?? 0;
+    if (p.recommended_index < 0 || p.recommended_index >= optionsCount) {
+      const invalid = {
+        accepted: false,
+        code: "invalid_recommended_index",
+        reason: `recommended_index (${p.recommended_index}) is out of bounds for options (${optionsCount})`,
+      };
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(invalid) }],
+        details: invalid,
+        isError: true,
+      };
+    }
+  }
   const fn = ctx.toolHandlers?.ask ?? ctx.ask;
   const result = (
     fn
       ? await fn({
           question: p.question,
           ...(p.options ? { options: p.options } : {}),
+          ...(p.recommended_index !== undefined ? { recommendedIndex: p.recommended_index } : {}),
           ...(p.receipt_ids ? { receiptIds: p.receipt_ids } : {}),
           ...(p.must_ask_human !== undefined ? { mustAskHuman: p.must_ask_human } : {}),
         })
@@ -228,6 +246,7 @@ export async function runReplyWorkerAskTool(ctx: ReceiptToolRuntimeContext, args
         action: p.action,
         ...(p.answer !== undefined ? { answer: p.answer } : {}),
         ...(p.escalationNote !== undefined ? { escalationNote: p.escalationNote } : {}),
+        ...(p.recommended_index !== undefined ? { recommendedIndex: p.recommended_index } : {}),
       })
     : { ok: false, accepted: false, code: "unavailable" };
   return {

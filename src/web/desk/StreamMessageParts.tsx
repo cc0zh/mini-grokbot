@@ -1,103 +1,40 @@
 "use client";
 
 import { useState } from "react";
-import type { MemoryItem, Message, StageSubagentSummary } from "../../contracts/index.js";
+import type { Message, StageSubagentSummary } from "../../contracts/index.js";
+import {
+  type FoldedEnvelope,
+  formatToolReceiptDisplay,
+  stripProtocolIds,
+} from "../state/message-formatters.js";
 import { formatTimeHMS, stripInternalTaskJargon } from "../state/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { ToolCallCard } from "../ui/tool-call-card.js";
 import { SENDER_KIND_LABEL } from "./meta.js";
 
-export function LearnedMemoriesStrip({
-  blockId,
-  memories,
-  onUpdateMemory,
-  onPinMemory,
-  onDeleteMemory,
+export function FoldedEnvelopesDisclosure({
+  envelopes,
 }: {
-  readonly blockId: string;
-  readonly memories: readonly MemoryItem[];
-  readonly onUpdateMemory: (memoryId: string, summary: string) => Promise<unknown>;
-  readonly onPinMemory: (memoryId: string) => Promise<unknown>;
-  readonly onDeleteMemory: (memoryId: string) => Promise<unknown>;
+  readonly envelopes: readonly FoldedEnvelope[];
 }) {
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editText, setEditText] = useState("");
-  if (memories.length === 0) return null;
-
+  const [openId, setOpenId] = useState<string | null>(null);
+  if (envelopes.length === 0) return null;
   return (
-    <div data-testid={`timeline-learned-memories-${blockId}`} className="desk-smb__mem">
-      <span className="desk-smb__mem-cap">本轮记下了 {memories.length} 条经验</span>
-      {memories.map((mem) => {
-        const isEditing = editingId === mem.id;
+    <div className="desk-smb__envelopes">
+      {envelopes.map((env) => {
+        const open = openId === env.id;
         return (
-          <div key={mem.id} data-testid={`learned-memory-${mem.id}`} className="desk-smb__mem-row">
-            <Badge tone={mem.kind === "rule" ? "blue" : "neutral"}>
-              {mem.kind === "rule" ? "硬规矩" : "阶段经验"}
-            </Badge>
-            {isEditing ? (
-              <>
-                <input
-                  type="text"
-                  maxLength={80}
-                  data-testid={`learned-edit-summary-${mem.id}`}
-                  value={editText}
-                  onChange={(e) => setEditText(e.target.value)}
-                  className="desk-smb__mem-input"
-                />
-                <button
-                  type="button"
-                  data-testid={`learned-edit-save-${mem.id}`}
-                  onClick={() => {
-                    const next = editText.trim();
-                    if (!next) return;
-                    void onUpdateMemory(mem.id, next).then(() => setEditingId(null));
-                  }}
-                  className="desk-smb__mem-btn"
-                >
-                  保存
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingId(null)}
-                  className="desk-smb__mem-btn"
-                >
-                  取消
-                </button>
-              </>
-            ) : (
-              <>
-                <span className="desk-smb__mem-text">{mem.summary}</span>
-                <button
-                  type="button"
-                  data-testid={`edit-memory-btn-${mem.id}`}
-                  onClick={() => {
-                    setEditingId(mem.id);
-                    setEditText(mem.summary);
-                  }}
-                  className="desk-smb__mem-btn"
-                >
-                  修改
-                </button>
-                {mem.kind !== "rule" ? (
-                  <button
-                    type="button"
-                    data-testid={`pin-memory-btn-${mem.id}`}
-                    onClick={() => void onPinMemory(mem.id)}
-                    className="desk-smb__mem-btn"
-                  >
-                    固化为硬规矩
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  data-testid={`delete-memory-btn-${mem.id}`}
-                  onClick={() => void onDeleteMemory(mem.id)}
-                  className="desk-smb__mem-btn desk-smb__mem-btn--danger"
-                >
-                  撤回
-                </button>
-              </>
-            )}
+          <div key={env.id} data-testid={`folded-envelope-${env.tag}`} className="desk-smb__env">
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => setOpenId((cur) => (cur === env.id ? null : env.id))}
+              className="desk-smb__env-btn"
+            >
+              <span>{open ? "▾" : "▸"}</span>
+              <span>{env.label}</span>
+            </button>
+            {open ? <pre className="desk-smb__env-body desk-scroll">{env.content}</pre> : null}
           </div>
         );
       })}
@@ -134,17 +71,22 @@ export function SubagentStepsDisclosure({
             </button>
             {open && sub.toolReceipts.length > 0 ? (
               <div className="desk-smb__sub-tools">
-                {sub.toolReceipts.map((r) => (
-                  <ToolCallCard
-                    key={r.receiptId}
-                    name={r.toolName}
-                    summary={r.argsSummary || r.targetPath}
-                    status={r.ok ? "success" : "error"}
-                    args={r.argsJson}
-                    result={r.outputPreview}
-                    durationMs={r.durationMs}
-                  />
-                ))}
+                {sub.toolReceipts.map((r) => {
+                  const display = formatToolReceiptDisplay(r);
+                  return (
+                    <ToolCallCard
+                      key={r.receiptId}
+                      name={display.label}
+                      technicalName={r.toolName}
+                      receiptId={r.receiptId}
+                      summary={display.summary}
+                      status={r.ok ? "success" : "error"}
+                      args={r.argsJson}
+                      result={r.outputPreview}
+                      durationMs={r.durationMs}
+                    />
+                  );
+                })}
               </div>
             ) : null}
           </div>
@@ -180,7 +122,9 @@ export function RewoundBranchFold({ messages }: { readonly messages: readonly Me
               <span className="desk-smb__meta">
                 {SENDER_KIND_LABEL[m.senderKind]} · {formatTimeHMS(m.createdAt)}
               </span>
-              <p className="desk-smb__rewound-text">{stripInternalTaskJargon(m.text)}</p>
+              <p className="desk-smb__rewound-text">
+                {stripProtocolIds(stripInternalTaskJargon(m.text))}
+              </p>
             </div>
           ))}
         </div>

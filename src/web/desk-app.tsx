@@ -1,8 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { AttentionItem } from "../contracts/index.js";
-import { CommandPaletteDialog } from "./desk/CommandPaletteDialog.js";
+import type { AttentionItem, DeskTopicView } from "../contracts/index.js";
 import { ContextInspector } from "./desk/ContextInspector.js";
 import { DeskComposer } from "./desk/DeskComposer.js";
 import { DeskTopbar } from "./desk/DeskTopbar.js";
@@ -21,6 +20,8 @@ const NEXT_THEME: Readonly<Record<ThemeMode, ThemeMode>> = {
   system: "light",
 };
 
+const EMPTY_TOPICS: readonly DeskTopicView[] = [];
+
 export function CommandDeskApp({
   request,
   credential,
@@ -36,8 +37,7 @@ export function CommandDeskApp({
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
-  const [cmdOpen, setCmdOpen] = useState(false);
-  const otherDialogOpen = createTopicOpen || editingTopicId !== null || schedulesOpen;
+  const initialRightWidth = useMemo(() => deskStorage.readInspectorWidth(364, 290, 580), []);
 
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((open) => !open);
@@ -48,8 +48,13 @@ export function CommandDeskApp({
   }, [themeMode]);
 
   useEffect(() => {
-    if (otherDialogOpen) setCmdOpen(false);
-  }, [otherDialogOpen]);
+    const syncVisibility = () => {
+      document.documentElement.dataset.pageHidden = document.hidden ? "true" : "false";
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -57,22 +62,11 @@ export function CommandDeskApp({
       if (!e.shiftKey && (e.key === "\\" || e.code === "Backslash")) {
         e.preventDefault();
         setSidebarOpen((open) => !open);
-        return;
-      }
-      if (e.key.toLowerCase() === "k") {
-        if (
-          otherDialogOpen ||
-          document.querySelector('[role="dialog"]:not([data-testid="command-palette-dialog"])')
-        ) {
-          return;
-        }
-        e.preventDefault();
-        setCmdOpen((open) => !open);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [otherDialogOpen]);
+  }, []);
 
   const cycleTheme = useCallback(() => {
     setThemeMode((cur) => NEXT_THEME[cur]);
@@ -88,21 +82,44 @@ export function CommandDeskApp({
     [store.desk?.schedules],
   );
 
+  const {
+    api,
+    activeThreadId,
+    effectiveTopicId,
+    selectThread,
+    enterCoworkerFromSecretary,
+    selectTopic,
+    openInspectorFile,
+    openInspectorMemory,
+    inspectSnapshotDiff,
+    refreshDeskAndSession,
+    loadTopicAuxData,
+    rewindToCheckpoint,
+    forkFromCheckpoint,
+  } = store;
+
   const jumpToAttentionContext = useCallback(
     (item: AttentionItem) => {
       const wfId = (item.payload as { workflowRunId?: string }).workflowRunId;
       if (wfId) {
-        store.selectTopic(item.topicId);
+        selectTopic(item.topicId);
         document.getElementById(`workflow-${wfId}`)?.scrollIntoView({
           behavior: "smooth",
           block: "center",
         });
         return;
       }
-      if (item.workerSessionId) store.selectThread(item.workerSessionId, item.topicId);
-      else store.selectThread("secretary", item.topicId);
+      if (item.workerSessionId) {
+        if (activeThreadId === "secretary") {
+          enterCoworkerFromSecretary(item.workerSessionId, item.topicId);
+        } else {
+          selectThread(item.workerSessionId, item.topicId);
+        }
+      } else {
+        selectThread("secretary", item.topicId);
+      }
     },
-    [store],
+    [activeThreadId, enterCoworkerFromSecretary, selectThread, selectTopic],
   );
 
   const handleTodoStepClick = useCallback(
@@ -118,35 +135,48 @@ export function CommandDeskApp({
     [store.todoProjection.steps],
   );
 
+  const handleStopWorker = useCallback(
+    (workerId: string) => {
+      void api.stopWorker(workerId).then(() => refreshDeskAndSession(activeThreadId));
+    },
+    [api, refreshDeskAndSession, activeThreadId],
+  );
+
+  const handleJumpToCoworker = useCallback(
+    (workerId: string, topicId: string) => {
+      if (activeThreadId === "secretary") {
+        enterCoworkerFromSecretary(workerId, topicId);
+      } else {
+        selectThread(workerId, topicId);
+      }
+    },
+    [activeThreadId, enterCoworkerFromSecretary, selectThread],
+  );
+
   const messageCallbacks = useMemo(
     () => ({
+      topicId: effectiveTopicId,
       busyActionId: store.busyActionId,
-      onStopWorker: (workerId: string) => {
-        void store.api
-          .stopWorker(workerId)
-          .then(() => store.refreshDeskAndSession(store.activeThreadId));
-      },
-      onUpdateMemory: async (memoryId: string, summary: string) => {
-        await store.api.updateMemory(memoryId, { summary });
-        await store.refreshMemory();
-      },
-      onPinMemory: async (memoryId: string) => {
-        await store.api.updateMemory(memoryId, { pinAsRule: true });
-        await store.refreshMemory();
-      },
-      onDeleteMemory: async (memoryId: string) => {
-        await store.api.deleteMemory(memoryId);
-        await store.refreshMemory();
-      },
-      onInspectFile: store.openInspectorFile,
+      onStopWorker: handleStopWorker,
+      onInspectFile: openInspectorFile,
+      onJumpToCoworker: handleJumpToCoworker,
       onPreviewRewind: (
         checkpointId: string,
         opts?: { mode?: "files_only" | "files_and_context" | "full" },
-      ) => store.api.previewRewindCheckpoint(checkpointId, opts),
-      onConfirmRewind: store.rewindToCheckpoint,
-      onForkCheckpoint: store.forkFromCheckpoint,
+      ) => api.previewRewindCheckpoint(checkpointId, opts),
+      onConfirmRewind: rewindToCheckpoint,
+      onForkCheckpoint: forkFromCheckpoint,
     }),
-    [store],
+    [
+      effectiveTopicId,
+      store.busyActionId,
+      handleStopWorker,
+      openInspectorFile,
+      handleJumpToCoworker,
+      api,
+      rewindToCheckpoint,
+      forkFromCheckpoint,
+    ],
   );
 
   const workflowCallbacks = useMemo(
@@ -156,15 +186,15 @@ export function CommandDeskApp({
         void store.promoteWorkflowBranchAction(wfId, branchKey);
       },
       onCancelWorkflow: (wfId: string) => {
-        void store.api.cancelWorkflow(wfId).then(async () => {
-          if (store.effectiveTopicId) await store.loadTopicAuxData(store.effectiveTopicId);
-          await store.refreshDeskAndSession(store.activeThreadId);
+        void api.cancelWorkflow(wfId).then(async () => {
+          if (effectiveTopicId) await loadTopicAuxData(effectiveTopicId);
+          await refreshDeskAndSession(activeThreadId);
         });
       },
       onResumeWorkflow: (wfId: string) => {
-        void store.api.resumeWorkflow(wfId).then(async () => {
-          if (store.effectiveTopicId) await store.loadTopicAuxData(store.effectiveTopicId);
-          await store.refreshDeskAndSession(store.activeThreadId);
+        void api.resumeWorkflow(wfId).then(async () => {
+          if (effectiveTopicId) await loadTopicAuxData(effectiveTopicId);
+          await refreshDeskAndSession(activeThreadId);
         });
       },
       onInspectSnapshotDiff: (params: {
@@ -173,18 +203,54 @@ export function CommandDeskApp({
         path: string;
         branchLabel: string;
       }) => {
-        void store.inspectSnapshotDiff(params);
+        void inspectSnapshotDiff(params);
       },
-      onInspectFile: store.openInspectorFile,
+      onInspectFile: openInspectorFile,
       onPreviewRewind: messageCallbacks.onPreviewRewind,
-      onConfirmRewind: store.rewindToCheckpoint,
-      onForkCheckpoint: store.forkFromCheckpoint,
+      onConfirmRewind: rewindToCheckpoint,
+      onForkCheckpoint: forkFromCheckpoint,
     }),
-    [store, messageCallbacks.onPreviewRewind],
+    [
+      store.busyActionId,
+      store.promoteWorkflowBranchAction,
+      api,
+      effectiveTopicId,
+      loadTopicAuxData,
+      refreshDeskAndSession,
+      activeThreadId,
+      inspectSnapshotDiff,
+      openInspectorFile,
+      messageCallbacks.onPreviewRewind,
+      rewindToCheckpoint,
+      forkFromCheckpoint,
+    ],
   );
+
+  const handleSelectSecretary = useCallback(() => selectThread("secretary"), [selectThread]);
+  const handleOpenSchedules = useCallback(() => setSchedulesOpen(true), []);
+  const handleSelectTopic = useCallback(
+    (topicId: string) => selectThread("secretary", topicId),
+    [selectThread],
+  );
+  const handleSelectCoworker = useCallback(
+    (workerId: string, topicId: string) => selectThread(workerId, topicId),
+    [selectThread],
+  );
+  const handleDismissCoworker = useCallback(
+    (workerId: string) => {
+      void api.dismissCoworker(workerId).then(() => refreshDeskAndSession());
+    },
+    [api, refreshDeskAndSession],
+  );
+  const handleOpenCreateTopic = useCallback(() => setCreateTopicOpen(true), []);
+  const handleOpenTopicSettings = useCallback((topicId: string) => setEditingTopicId(topicId), []);
+  const handleHandoffSession = useCallback(() => {
+    void api.handoffSession(activeThreadId).then(() => refreshDeskAndSession(activeThreadId));
+  }, [api, activeThreadId, refreshDeskAndSession]);
 
   const liveStream = store.liveStreams[store.activeThreadId];
   const isThreadRunning = Boolean(liveStream || store.session?.latestRun?.status === "running");
+  const topics = store.desk?.topics ?? EMPTY_TOPICS;
 
   return (
     <>
@@ -195,9 +261,10 @@ export function CommandDeskApp({
         centerTestId="desk-center"
         rightOpen={store.inspectorOpen}
         rightTestId="desk-right-inspector-pane"
-        defaultRightWidthPx={364}
+        defaultRightWidthPx={initialRightWidth}
         minRightWidthPx={290}
         maxRightWidthPx={580}
+        onRightWidthChange={deskStorage.writeInspectorWidth}
         left={
           <SidebarNav
             activeThreadId={store.activeThreadId}
@@ -209,16 +276,13 @@ export function CommandDeskApp({
             unreadByWorkerId={store.attention.unreadByWorkerId}
             runtime={store.desk?.runtime ?? null}
             themeMode={themeMode}
-            onSelectSecretary={() => store.selectThread("secretary")}
-            onOpenSchedules={() => setSchedulesOpen(true)}
-            onSelectTopic={(topicId) => store.selectThread("secretary", topicId)}
-            onSelectCoworker={(workerId, topicId) => store.selectThread(workerId, topicId)}
-            onDismissCoworker={(workerId) => {
-              void store.api.dismissCoworker(workerId).then(() => store.refreshDeskAndSession());
-            }}
-            onOpenCreateTopic={() => setCreateTopicOpen(true)}
-            onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
-            onOpenCommandPalette={() => setCmdOpen(true)}
+            onSelectSecretary={handleSelectSecretary}
+            onOpenSchedules={handleOpenSchedules}
+            onSelectTopic={handleSelectTopic}
+            onSelectCoworker={handleSelectCoworker}
+            onDismissCoworker={handleDismissCoworker}
+            onOpenCreateTopic={handleOpenCreateTopic}
+            onOpenTopicSettings={handleOpenTopicSettings}
             onCycleTheme={cycleTheme}
             onToggleSidebar={toggleSidebar}
           />
@@ -233,36 +297,41 @@ export function CommandDeskApp({
               inspectorOpen={store.inspectorOpen}
               inspectorTab={store.inspectorTab}
               busyActionId={store.busyActionId}
+              showReturnToSecretary={store.returnToSecretary}
+              onReturnToSecretary={handleSelectSecretary}
               onToggleSidebar={toggleSidebar}
               onToggleFilesInspector={() => {
                 if (store.inspectorOpen && store.inspectorTab === "files") {
                   store.setInspectorOpen(false);
                 } else {
-                  store.openInspectorFile();
+                  openInspectorFile();
                 }
               }}
               onToggleMemoryInspector={() => {
                 if (store.inspectorOpen && store.inspectorTab === "memory") {
                   store.setInspectorOpen(false);
                 } else {
-                  store.openInspectorMemory();
+                  openInspectorMemory();
                 }
               }}
-              onStopWorker={messageCallbacks.onStopWorker}
-              onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
+              onStopWorker={handleStopWorker}
+              onOpenTopicSettings={handleOpenTopicSettings}
             />
 
             <StreamTimeline
               activeThreadId={store.activeThreadId}
               loadedSessionId={store.session?.session.id ?? ""}
-              topics={store.desk?.topics ?? []}
+              topics={topics}
               activeWorker={store.activeWorkerSummary}
               streamBlocks={store.streamBlocks}
               liveStream={liveStream}
-              triageInboxItems={store.attention.triageInboxItems}
+              decisionInboxItems={store.attention.decisionInboxItems}
               inlineChoiceItems={store.attention.inlineChoiceItems}
+              workflows={store.visibleWorkflows}
+              composerDraftEmpty={!draftCtl.draft.trim()}
               bannerError={store.bannerError}
               blockedHint={store.blockedHint}
+              blockedCodes={store.blockedCodes}
               busyActionId={store.busyActionId}
               provenanceHighlight={store.provenanceHighlight}
               messageCallbacks={messageCallbacks}
@@ -277,7 +346,7 @@ export function CommandDeskApp({
 
             <DeskComposer
               activeThreadId={store.activeThreadId}
-              topics={store.desk?.topics ?? []}
+              topics={topics}
               effectiveTopic={store.effectiveTopic}
               activeWorker={store.activeWorkerSummary}
               draft={draftCtl.draft}
@@ -292,17 +361,12 @@ export function CommandDeskApp({
               onCompositionStart={draftCtl.onCompositionStart}
               onCompositionEnd={draftCtl.onCompositionEnd}
               onChangeDraft={draftCtl.setDraft}
-              onSelectTopic={store.selectTopic}
+              onSelectTopic={selectTopic}
               onChangeWorkflowPreset={store.setWorkflowPreset}
-              onDismissDecisionTarget={store.setDismissedDecisionReplyId}
               onSubmit={store.submitComposer}
-              onStopWorker={messageCallbacks.onStopWorker}
-              onSelectThread={(threadId) => store.selectThread(threadId)}
-              onHandoffSession={() => {
-                void store.api
-                  .handoffSession(store.activeThreadId)
-                  .then(() => store.refreshDeskAndSession(store.activeThreadId));
-              }}
+              onStopWorker={handleStopWorker}
+              onSelectThread={selectThread}
+              onHandoffSession={handleHandoffSession}
               onTodoStepClick={handleTodoStepClick}
             />
           </>
@@ -311,17 +375,18 @@ export function CommandDeskApp({
           <ContextInspector
             api={store.api}
             tab={store.inspectorTab}
-            topics={store.desk?.topics ?? []}
+            topics={topics}
             currentTopic={store.effectiveTopic}
             refreshTick={store.workspaceRefreshTick}
-            requestedFilePath={store.requestedFilePath}
+            requestedFileTarget={store.requestedFileTarget}
             branchDiff={store.branchDiff}
             memoryItems={store.memoryItems}
             memorySearchQuery={store.memorySearchQuery}
             onChangeTab={store.setInspectorTab}
             onClose={() => store.setInspectorOpen(false)}
             onClearBranchDiff={() => store.setBranchDiff(null)}
-            onOpenTopicSettings={(topicId) => setEditingTopicId(topicId)}
+            onOpenTopicSettings={handleOpenTopicSettings}
+            onInspectFile={openInspectorFile}
             onJumpToProvenance={store.jumpToProvenanceOrigin}
             onChangeMemorySearch={store.setMemorySearchQuery}
             onCreateMemory={async (body) => {
@@ -334,8 +399,14 @@ export function CommandDeskApp({
               await store.refreshMemory();
               return item;
             }}
-            onPinMemoryAsRule={messageCallbacks.onPinMemory}
-            onDeleteMemory={messageCallbacks.onDeleteMemory}
+            onPinMemoryAsRule={async (memoryId) => {
+              await store.api.updateMemory(memoryId, { pinAsRule: true });
+              await store.refreshMemory();
+            }}
+            onDeleteMemory={async (memoryId) => {
+              await store.api.deleteMemory(memoryId);
+              await store.refreshMemory();
+            }}
             onOpenMemoryMirror={(body) => store.api.openMemoryMirror(body)}
           />
         }
@@ -361,27 +432,14 @@ export function CommandDeskApp({
       <SchedulePanelDialog
         open={schedulesOpen}
         api={store.api}
-        topics={store.desk?.topics ?? []}
+        topics={topics}
         defaultTopicId={store.effectiveTopicId}
         schedules={store.desk?.schedules ?? []}
         onClose={() => setSchedulesOpen(false)}
         onMutated={async () => {
           await store.refreshDeskAndSession();
         }}
-      />
-
-      <CommandPaletteDialog
-        open={cmdOpen}
-        activeTopics={store.sidebar.activeTopics}
-        onClose={() => setCmdOpen(false)}
-        onSelectSecretary={() => store.selectThread("secretary")}
-        onSelectTopic={(id) => store.selectThread("secretary", id)}
-        onSelectCoworker={(workerId, topicId) => store.selectThread(workerId, topicId)}
-        onOpenCreateTopic={() => setCreateTopicOpen(true)}
-        onOpenSchedules={() => setSchedulesOpen(true)}
-        onOpenFilesInspector={() => store.openInspectorFile()}
-        onOpenMemoryInspector={() => store.openInspectorMemory()}
-        onCycleTheme={cycleTheme}
+        onJumpToWorker={handleJumpToCoworker}
       />
     </>
   );

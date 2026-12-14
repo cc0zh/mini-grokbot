@@ -103,11 +103,17 @@ export function SourcePreviewBody({
   objectUrl,
   htmlText,
   rawLoading,
+  highlightLine,
+  highlightEndLine,
+  highlightNonce,
 }: {
   readonly preview: WorkspacePreview;
   readonly objectUrl: string | null;
   readonly htmlText: string;
   readonly rawLoading: boolean;
+  readonly highlightLine?: number | undefined;
+  readonly highlightEndLine?: number | undefined;
+  readonly highlightNonce?: number | undefined;
 }) {
   if (preview.previewKind === "markdown") {
     return (
@@ -137,7 +143,15 @@ export function SourcePreviewBody({
     );
   }
   if (preview.previewKind === "json" || preview.previewKind === "text") {
-    return <CodeBlock code={preview.content} filename={preview.path} />;
+    return (
+      <CodeBlock
+        code={preview.content}
+        filename={preview.path}
+        highlightLine={highlightLine}
+        highlightEndLine={highlightEndLine}
+        highlightNonce={highlightNonce}
+      />
+    );
   }
   return <p className="desk-wfp__muted">二进制文件 ({preview.size} B)，请使用上方「原生打开」。</p>;
 }

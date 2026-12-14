@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   AttentionItem,
   DeskResolveAttentionDecision,
@@ -8,6 +8,11 @@ import type {
   DeskWorkerSummary,
 } from "../../contracts/index.js";
 import type { SettledChoiceRecord } from "../state/desk-view-model.js";
+import {
+  resolveRecommendedDecisionIndex,
+  stripProtocolIds,
+  stripRedundantRecommendedTag,
+} from "../state/message-formatters.js";
 import { stripInternalTaskJargon } from "../state/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
@@ -27,29 +32,77 @@ function extractDecisionText(item: AttentionItem): string {
   );
 }
 
+function shouldIgnoreQuickShortcut(target: EventTarget | null): boolean {
+  if (document.querySelector('[role="dialog"]')) return true;
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target.tagName === "INPUT" || target.tagName === "SELECT") return true;
+  if (target.tagName === "TEXTAREA") {
+    return (target as HTMLTextAreaElement).value.trim().length > 0;
+  }
+  return false;
+}
+
 function NeedDecisionCard({
   item,
   topicTitle,
   busy,
+  composerDraftEmpty,
   onResolve,
 }: {
   readonly item: AttentionItem;
   readonly topicTitle: string;
   readonly busy: boolean;
+  readonly composerDraftEmpty: boolean;
   readonly onResolve: (
     item: AttentionItem,
     decision: DeskResolveAttentionDecision,
     note?: string,
   ) => void;
 }) {
-  const rawOpts = (item.payload as { options?: unknown }).options;
-  const rawOptions: string[] = Array.isArray(rawOpts)
-    ? rawOpts.filter((o: unknown): o is string => typeof o === "string" && o.trim().length > 0)
+  const payload = item.payload as { options?: unknown; suggestedAction?: unknown };
+  const rawOptions: string[] = Array.isArray(payload.options)
+    ? payload.options.filter(
+        (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
+      )
     : [];
-  const [selectedOpt, setSelectedOpt] = useState<string>(rawOptions[0] ?? "");
+  const recommendedIdx = resolveRecommendedDecisionIndex(rawOptions, payload.suggestedAction);
+  const defaultIdx = Math.max(recommendedIdx, 0);
+  const [selectedOpt, setSelectedOpt] = useState<string>(rawOptions[defaultIdx] ?? "");
   const [customNote, setCustomNote] = useState("");
   const summary = extractDecisionText(item);
   const effectiveNote = customNote.trim() || selectedOpt;
+
+  useEffect(() => {
+    if (!composerDraftEmpty || busy || customNote.trim()) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+      if (shouldIgnoreQuickShortcut(event.target)) return;
+      if (event.key >= "1" && event.key <= "9") {
+        const picked = rawOptions[Number(event.key) - 1];
+        if (!picked) return;
+        event.preventDefault();
+        onResolve(item, "resolve", picked);
+        return;
+      }
+      if (event.key === "Enter" && effectiveNote) {
+        const tag = (event.target as HTMLElement | null)?.tagName;
+        if (tag === "BUTTON" || tag === "A" || tag === "TEXTAREA") return;
+        event.preventDefault();
+        onResolve(item, "resolve", effectiveNote);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [composerDraftEmpty, busy, customNote, effectiveNote, item, onResolve, rawOptions]);
 
   return (
     <div
@@ -61,17 +114,22 @@ function NeedDecisionCard({
         <Badge tone="blue">需要选择</Badge>
         <span className="desk-icc__topic">{topicTitle}</span>
       </div>
-      <p className="desk-icc__summary">{stripInternalTaskJargon(summary)}</p>
+      <p className="desk-icc__summary">{stripProtocolIds(stripInternalTaskJargon(summary))}</p>
       {rawOptions.length > 0 ? (
         <div className="desk-icc__opts">
           {rawOptions.map((opt, idx) => {
             const active = selectedOpt === opt && !customNote.trim();
+            const isRecommended = idx === recommendedIdx;
+            const displayOpt = isRecommended
+              ? stripRedundantRecommendedTag(stripProtocolIds(opt))
+              : stripProtocolIds(opt);
             return (
               <button
                 key={opt}
                 type="button"
                 data-testid={`decision-option-${idx}`}
                 data-active={active ? "" : undefined}
+                data-recommended={isRecommended ? "true" : undefined}
                 onClick={() => {
                   setSelectedOpt(opt);
                   setCustomNote("");
@@ -81,7 +139,13 @@ function NeedDecisionCard({
                 <span className="desk-icc__radio" aria-hidden="true">
                   {active ? "●" : "○"}
                 </span>
-                <span>{opt}</span>
+                <span className="desk-icc__opt-text">{displayOpt}</span>
+                {isRecommended ? (
+                  <span data-testid="decision-option-recommended" className="desk-icc__rec">
+                    推荐
+                  </span>
+                ) : null}
+                {idx < 9 ? <span className="desk-icc__keyhint tabular-nums">{idx + 1}</span> : null}
               </button>
             );
           })}
@@ -93,6 +157,12 @@ function NeedDecisionCard({
           data-testid={`decision-custom-input-${item.id}`}
           value={customNote}
           onChange={(e) => setCustomNote(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing && effectiveNote) {
+              e.preventDefault();
+              onResolve(item, "resolve", effectiveNote);
+            }
+          }}
           placeholder="补充说明或直接填写自定义决定（也可直接在下方主输入框发送）…"
           className="desk-icc__input"
         />
@@ -138,7 +208,7 @@ function StalledAnomalyBar({
         <Icon name="alert" size={14} className="desk-icc__err-icon" />
         <div className="desk-icc__bar-text">
           <span className="desk-icc__topic">{topicTitle} · </span>
-          <span>{stripInternalTaskJargon(summary)}</span>
+          <span>{stripProtocolIds(stripInternalTaskJargon(summary))}</span>
         </div>
         <div className="desk-icc__actions">
           <Button
@@ -193,7 +263,7 @@ function ApprovalDispatchBar({
         <Badge tone="amber">待确认执行</Badge>
         <span className="desk-icc__topic">{topicTitle}</span>
       </div>
-      <p className="desk-icc__summary">{stripInternalTaskJargon(taskText)}</p>
+      <p className="desk-icc__summary">{stripProtocolIds(stripInternalTaskJargon(taskText))}</p>
       <div className="desk-icc__actions">
         <Button
           variant="primary"
@@ -266,11 +336,13 @@ export function ForkSandboxBanner({
 }
 
 export function SettledChoiceRow({ record }: { readonly record: SettledChoiceRecord }) {
+  const cleanLabel = stripProtocolIds(stripInternalTaskJargon(record.label));
+  const cleanDetail = record.detail ? stripProtocolIds(stripInternalTaskJargon(record.detail)) : "";
   return (
     <div data-testid={`settled-choice-${record.id}`} className="desk-icc-settled">
       <Icon name="check-circle" size={13} />
-      <span className="desk-icc-settled__label">{record.label}</span>
-      {record.detail ? <span className="desk-icc-settled__detail">· {record.detail}</span> : null}
+      <span className="desk-icc-settled__label">{cleanLabel}</span>
+      {cleanDetail ? <span className="desk-icc-settled__detail">· {cleanDetail}</span> : null}
     </div>
   );
 }
@@ -279,11 +351,13 @@ export function ActiveChoiceRail({
   items,
   topics,
   busyActionId,
+  composerDraftEmpty = false,
   onResolveAttention,
 }: {
   readonly items: readonly AttentionItem[];
   readonly topics: readonly DeskTopicView[];
   readonly busyActionId: string | null;
+  readonly composerDraftEmpty?: boolean | undefined;
   readonly onResolveAttention: (
     item: AttentionItem,
     decision: DeskResolveAttentionDecision,
@@ -313,6 +387,7 @@ export function ActiveChoiceRail({
                 item={item}
                 topicTitle={title}
                 busy={busy}
+                composerDraftEmpty={composerDraftEmpty}
                 onResolve={onResolveAttention}
               />
             );
@@ -354,6 +429,9 @@ const css = /* css */ `
 .desk-icc__opts { display: flex; flex-direction: column; gap: 5px; }
 .desk-icc__opt { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 7px 10px; border: 0; border-radius: 7px; background: var(--surface-1); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); color: var(--aui-ink); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
 .desk-icc__opt[data-active] { background: var(--aui-blue-soft); box-shadow: inset 0 0 0 1px var(--aui-blue); color: var(--aui-ink-strong); }
+.desk-icc__opt-text { flex: 1; min-width: 0; }
+.desk-icc__rec { flex: none; padding: 0 6px; border-radius: 4px; background: var(--aui-blue-soft); color: var(--aui-blue); font-size: 10.5px; font-weight: 600; line-height: 17px; }
+.desk-icc__keyhint { flex: none; padding: 0 5px; border-radius: 4px; background: var(--aui-subtle-strong); color: var(--aui-muted); font-size: 10.5px; line-height: 17px; }
 .desk-icc__radio { font-size: 11px; color: var(--aui-blue); margin-top: 1px; }
 .desk-icc__reply-row { display: flex; align-items: center; gap: 6px; }
 .desk-icc__input { flex: 1; min-width: 0; height: 28px; padding: 0 9px; border: 0; border-radius: 6px; background: var(--surface-1); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); font: inherit; font-size: 12px; color: var(--aui-ink); outline: none; }

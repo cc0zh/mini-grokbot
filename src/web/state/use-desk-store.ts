@@ -15,6 +15,13 @@ import type {
 } from "../../contracts/index.js";
 import { createDeskApi, type DeskApi, DeskHttpError } from "./desk-api.js";
 import {
+  buildSettledChoiceRecord,
+  collectVisibleCheckpoints,
+  collectVisibleWorkflows,
+  findWorkerById,
+  planDeskUpdatedRefresh,
+} from "./desk-update-router.js";
+import {
   classifyAttentionItems,
   type LiveThreadStream,
   projectDockedTodoTracker,
@@ -23,6 +30,7 @@ import {
   reduceLiveStreams,
   type SettledChoiceRecord,
 } from "./desk-view-model.js";
+import { formatBlockedToolAttempts } from "./message-formatters.js";
 import { deskStorage, type InspectorTab } from "./parsers.js";
 
 export interface BranchDiffPreview {
@@ -33,6 +41,13 @@ export interface BranchDiffPreview {
   readonly loading: boolean;
   readonly error: string | null;
   readonly data: DeskSnapshotFileDiffResponse | null;
+}
+
+export interface RequestedFileTarget {
+  readonly path: string;
+  readonly line?: number | undefined;
+  readonly endLine?: number | undefined;
+  readonly nonce: number;
 }
 
 export interface ProvenanceHighlight {
@@ -60,7 +75,8 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   const [selectedTopicId, setSelectedTopicIdState] = useState<string>(initialNav.selectedTopicId);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(initialNav.inspectorOpen);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>(initialNav.inspectorTab);
-  const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
+  const [requestedFileTarget, setRequestedFileTarget] = useState<RequestedFileTarget | null>(null);
+  const [returnToSecretary, setReturnToSecretary] = useState<boolean>(false);
 
   const [liveStreams, setLiveStreams] = useState<Record<string, LiveThreadStream>>({});
   const [checkpointsByTopic, setCheckpointsByTopic] = useState<Record<string, Checkpoint[]>>({});
@@ -71,7 +87,6 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   const [memorySearchQuery, setMemorySearchQuery] = useState("");
 
   const [workflowPreset, setWorkflowPreset] = useState<WorkflowPresetId | "normal">("normal");
-  const [dismissedDecisionReplyId, setDismissedDecisionReplyId] = useState<string | null>(null);
   const [settledChoices, setSettledChoices] = useState<SettledChoiceRecord[]>([]);
   const [branchDiff, setBranchDiff] = useState<BranchDiffPreview | null>(null);
   const [provenanceHighlight, setProvenanceHighlight] = useState<ProvenanceHighlight | null>(null);
@@ -80,10 +95,13 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   const [sending, setSending] = useState(false);
   const [bannerError, setBannerError] = useState("");
   const [blockedHint, setBlockedHint] = useState("");
+  const [blockedCodes, setBlockedCodes] = useState<readonly string[]>([]);
   const [workspaceRefreshTick, setWorkspaceRefreshTick] = useState(0);
 
   const activeThreadRef = useRef(activeThreadId);
   activeThreadRef.current = activeThreadId;
+  const selectedTopicRef = useRef(selectedTopicId);
+  selectedTopicRef.current = selectedTopicId;
   const cursorRef = useRef<{ eventCursor: number; eventEpoch: string } | null>(null);
   const autoResolvedSetRef = useRef(new Set<string>());
 
@@ -106,23 +124,42 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   }, [desk, activeThreadId, selectedTopicId]);
 
   const effectiveTopicId = effectiveTopic?.id ?? "";
+  const effectiveTopicIdRef = useRef(effectiveTopicId);
+  effectiveTopicIdRef.current = effectiveTopicId;
   const contextTelemetry: DeskContextTelemetry | null = session?.contextTelemetry ?? null;
+
+  const loadTopicCheckpoints = useCallback(
+    async (topicId: string) => {
+      if (!topicId) return;
+      try {
+        const cpRes = await api.listCheckpoints(topicId);
+        setCheckpointsByTopic((prev) => ({ ...prev, [topicId]: cpRes.checkpoints }));
+      } catch {
+        // Keep last valid checkpoints.
+      }
+    },
+    [api],
+  );
+
+  const loadTopicWorkflows = useCallback(
+    async (topicId: string) => {
+      if (!topicId) return;
+      try {
+        const wfRes = await api.listWorkflows(topicId);
+        setWorkflowsByTopic((prev) => ({ ...prev, [topicId]: wfRes.workflowRuns }));
+      } catch {
+        // Keep last valid workflows.
+      }
+    },
+    [api],
+  );
 
   const loadTopicAuxData = useCallback(
     async (topicId: string) => {
       if (!topicId) return;
-      try {
-        const [cpRes, wfRes] = await Promise.all([
-          api.listCheckpoints(topicId),
-          api.listWorkflows(topicId),
-        ]);
-        setCheckpointsByTopic((prev) => ({ ...prev, [topicId]: cpRes.checkpoints }));
-        setWorkflowsByTopic((prev) => ({ ...prev, [topicId]: wfRes.workflowRuns }));
-      } catch {
-        // Keep last valid topic auxiliary state.
-      }
+      await Promise.all([loadTopicCheckpoints(topicId), loadTopicWorkflows(topicId)]);
     },
-    [api],
+    [loadTopicCheckpoints, loadTopicWorkflows],
   );
 
   const refreshMemory = useCallback(
@@ -138,6 +175,41 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       }
     },
     [api, memorySearchQuery],
+  );
+
+  const refreshDeskOnly = useCallback(async () => {
+    try {
+      const nextDesk = await api.getDesk();
+      cursorRef.current = { eventCursor: nextDesk.eventCursor, eventEpoch: nextDesk.eventEpoch };
+      setDesk(nextDesk);
+      return nextDesk;
+    } catch {
+      return null;
+    }
+  }, [api]);
+
+  const refreshSessionOnly = useCallback(
+    async (targetThreadId = activeThreadRef.current, preferredTopic = selectedTopicRef.current) => {
+      try {
+        const nextSession = await api.getSession(
+          targetThreadId,
+          targetThreadId === "secretary" ? preferredTopic || undefined : undefined,
+        );
+        setSession(nextSession);
+        setLiveStreams((prev) =>
+          nextSession.latestRun?.status !== "running"
+            ? reduceLiveStreams(prev, { type: "clear_settled", threadId: targetThreadId })
+            : prev,
+        );
+        return nextSession;
+      } catch (err) {
+        if (err instanceof DeskHttpError && err.status === 404 && targetThreadId !== "secretary") {
+          setActiveThreadIdState("secretary");
+        }
+        return null;
+      }
+    },
+    [api],
   );
 
   const refreshDeskAndSession = useCallback(
@@ -197,17 +269,24 @@ export function useDeskStore(request: typeof fetch, credential: string) {
 
   useEffect(() => {
     if (effectiveTopicId) void loadTopicAuxData(effectiveTopicId);
+  }, [effectiveTopicId, loadTopicAuxData]);
+
+  useEffect(() => {
     void refreshMemory(memorySearchQuery);
-  }, [effectiveTopicId, memorySearchQuery, loadTopicAuxData, refreshMemory]);
+  }, [memorySearchQuery, refreshMemory]);
 
   useEffect(() => {
     const unsubscribe = api.subscribeEvents(
       {
         onUpdated: (evt) => {
-          void refreshDeskAndSession(activeThreadRef.current);
-          if (evt.topicId) void loadTopicAuxData(evt.topicId);
-          setWorkspaceRefreshTick((n) => n + 1);
-          void refreshMemory();
+          const curThread = activeThreadRef.current;
+          const plan = planDeskUpdatedRefresh(evt, curThread, effectiveTopicIdRef.current);
+          if (plan.refreshMemory) void refreshMemory();
+          if (plan.refreshDesk) void refreshDeskOnly();
+          if (plan.refreshSession) void refreshSessionOnly(curThread);
+          if (plan.loadCheckpointsTopicId) void loadTopicCheckpoints(plan.loadCheckpointsTopicId);
+          if (plan.loadWorkflowsTopicId) void loadTopicWorkflows(plan.loadWorkflowsTopicId);
+          if (plan.bumpWorkspaceTree) setWorkspaceRefreshTick((n) => n + 1);
         },
         onResyncRequired: () => {
           void refreshDeskAndSession(activeThreadRef.current);
@@ -234,13 +313,9 @@ export function useDeskStore(request: typeof fetch, credential: string) {
             }),
           );
           if (evt.blockedToolAttempts.length > 0) {
-            const names = evt.blockedToolAttempts
-              .map(
-                (b: { readonly toolName: string; readonly code: string }) =>
-                  `${b.toolName} (${b.code})`,
-              )
-              .join(", ");
-            setBlockedHint(`已拦截越权工具调用：${names}`);
+            const formatted = formatBlockedToolAttempts(evt.blockedToolAttempts);
+            setBlockedHint(formatted.text);
+            setBlockedCodes(formatted.codes);
           }
           void refreshDeskAndSession(activeThreadRef.current);
         },
@@ -248,7 +323,15 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       cursorRef.current ?? undefined,
     );
     return unsubscribe;
-  }, [api, loadTopicAuxData, refreshDeskAndSession, refreshMemory]);
+  }, [
+    api,
+    loadTopicCheckpoints,
+    loadTopicWorkflows,
+    refreshDeskAndSession,
+    refreshDeskOnly,
+    refreshMemory,
+    refreshSessionOnly,
+  ]);
 
   const attention = useMemo(
     () =>
@@ -256,9 +339,8 @@ export function useDeskStore(request: typeof fetch, credential: string) {
         attentionItems: desk?.attentionItems ?? [],
         activeThreadId,
         effectiveTopicId,
-        dismissedDecisionReplyId,
       }),
-    [desk?.attentionItems, activeThreadId, effectiveTopicId, dismissedDecisionReplyId],
+    [desk?.attentionItems, activeThreadId, effectiveTopicId],
   );
 
   // De-OA invariant: entering a finished coworker silently clears its unread READY_FOR_REVIEW item.
@@ -286,14 +368,10 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     [desk, attention.unreadByWorkerId, attention.triageInboxItems],
   );
 
-  const activeWorkerSummary = useMemo(() => {
-    if (!desk || activeThreadId === "secretary") return null;
-    for (const t of desk.topics) {
-      const found = t.workers.find((w) => w.id === activeThreadId);
-      if (found) return found;
-    }
-    return null;
-  }, [desk, activeThreadId]);
+  const activeWorkerSummary = useMemo(
+    () => findWorkerById(desk, activeThreadId),
+    [desk, activeThreadId],
+  );
 
   const activeTaskMeta = useMemo(() => {
     if (session && session.session.sessionKind !== "secretary") {
@@ -302,36 +380,22 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     return activeWorkerSummary?.taskMeta ?? null;
   }, [session, activeWorkerSummary]);
 
-  const visibleWorkflows = useMemo(() => {
-    const byId = new Map<string, WorkflowRunSummary>();
-    const addRuns = (runs: readonly WorkflowRunSummary[]) => {
-      for (const r of runs) byId.set(r.id, r);
-    };
-    if (activeThreadId === "secretary") {
-      for (const t of desk?.topics ?? []) {
-        if (t.archivedAt) continue;
-        addRuns(t.workflowRuns);
-        addRuns(workflowsByTopic[t.id] ?? []);
-      }
-    } else if (effectiveTopic) {
-      addRuns(effectiveTopic.workflowRuns);
-      addRuns(workflowsByTopic[effectiveTopic.id] ?? []);
-    }
-    return [...byId.values()];
-  }, [activeThreadId, desk?.topics, effectiveTopic, workflowsByTopic]);
+  const visibleWorkflows = useMemo(
+    () =>
+      collectVisibleWorkflows(activeThreadId, desk?.topics ?? [], effectiveTopic, workflowsByTopic),
+    [activeThreadId, desk?.topics, effectiveTopic, workflowsByTopic],
+  );
 
-  const visibleCheckpoints = useMemo(() => {
-    if (activeThreadId === "secretary") {
-      const all: Checkpoint[] = [];
-      for (const t of desk?.topics ?? []) {
-        if (t.archivedAt) continue;
-        const list = checkpointsByTopic[t.id];
-        if (list) all.push(...list);
-      }
-      return all;
-    }
-    return effectiveTopicId ? (checkpointsByTopic[effectiveTopicId] ?? []) : [];
-  }, [activeThreadId, checkpointsByTopic, desk?.topics, effectiveTopicId]);
+  const visibleCheckpoints = useMemo(
+    () =>
+      collectVisibleCheckpoints(
+        activeThreadId,
+        desk?.topics ?? [],
+        effectiveTopicId,
+        checkpointsByTopic,
+      ),
+    [activeThreadId, checkpointsByTopic, desk?.topics, effectiveTopicId],
+  );
 
   const streamBlocks = useMemo(
     () =>
@@ -342,7 +406,6 @@ export function useDeskStore(request: typeof fetch, credential: string) {
         checkpoints: visibleCheckpoints,
         workflows: visibleWorkflows,
         openAttentionItems: desk?.attentionItems ?? [],
-        memoryItems,
         settledChoices,
       }),
     [
@@ -352,7 +415,6 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       visibleCheckpoints,
       visibleWorkflows,
       desk?.attentionItems,
-      memoryItems,
       settledChoices,
     ],
   );
@@ -371,8 +433,20 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   const selectThread = useCallback((threadId: string, topicHintId?: string) => {
     setBannerError("");
     setBlockedHint("");
+    setBlockedCodes([]);
     setProvenanceHighlight(null);
+    setReturnToSecretary(false);
     setActiveThreadIdState(threadId);
+    if (topicHintId) setSelectedTopicIdState(topicHintId);
+  }, []);
+
+  const enterCoworkerFromSecretary = useCallback((workerId: string, topicHintId?: string) => {
+    setBannerError("");
+    setBlockedHint("");
+    setBlockedCodes([]);
+    setProvenanceHighlight(null);
+    setReturnToSecretary(workerId !== "secretary");
+    setActiveThreadIdState(workerId);
     if (topicHintId) setSelectedTopicIdState(topicHintId);
   }, []);
 
@@ -380,13 +454,18 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     setSelectedTopicIdState(topicId);
   }, []);
 
-  const openInspectorFile = useCallback((relPath?: string, topicId?: string) => {
-    if (topicId) setSelectedTopicIdState(topicId);
-    setBranchDiff(null);
-    if (relPath) setRequestedFilePath(relPath);
-    setInspectorTab("files");
-    setInspectorOpen(true);
-  }, []);
+  const openInspectorFile = useCallback(
+    (relPath?: string, topicId?: string, line?: number, endLine?: number) => {
+      if (topicId) setSelectedTopicIdState(topicId);
+      setBranchDiff(null);
+      if (relPath) {
+        setRequestedFileTarget({ path: relPath, line, endLine, nonce: Date.now() });
+      }
+      setInspectorTab("files");
+      setInspectorOpen(true);
+    },
+    [],
+  );
 
   const openInspectorMemory = useCallback((topicId?: string) => {
     if (topicId) setSelectedTopicIdState(topicId);
@@ -444,27 +523,7 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       setBannerError("");
       try {
         await api.resolveAttention(item.id, decision, note);
-        const label =
-          item.type === "NEED_DECISION"
-            ? `已答复分歧：${note?.trim() || "采用默认方案"}`
-            : item.type === "STALLED_OR_ERROR"
-              ? decision === "approve"
-                ? "已触发异常重试"
-                : "已忽略本次异常"
-              : decision === "approve"
-                ? "已确认执行本次派发"
-                : "已跳过本次派发";
-        setSettledChoices((prev) => [
-          ...prev,
-          {
-            id: `${item.id}-${Date.now()}`,
-            threadId: item.workerSessionId ?? "secretary",
-            topicId: item.topicId,
-            label,
-            detail: typeof item.payload.summary === "string" ? item.payload.summary : "",
-            createdAt: new Date().toISOString(),
-          },
-        ]);
+        setSettledChoices((prev) => [...prev, buildSettledChoiceRecord(item, decision, note)]);
         await refreshDeskAndSession(activeThreadRef.current);
       } catch {
         setBannerError("处理待办项失败，请稍后重试。");
@@ -482,11 +541,11 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       setSending(true);
       setBannerError("");
       setBlockedHint("");
+      setBlockedCodes([]);
       try {
         const targetDecision = options?.mode === "steer" ? null : attention.composerTargetDecision;
         if (targetDecision) {
           await resolveAttentionAction(targetDecision, "resolve", text);
-          setDismissedDecisionReplyId(null);
           return true;
         }
 
@@ -515,8 +574,9 @@ export function useDeskStore(request: typeof fetch, credential: string) {
           ...(options?.mode ? { mode: options.mode } : {}),
         });
         if (res.blockedToolAttempts.length > 0) {
-          const names = res.blockedToolAttempts.map((b) => `${b.toolName} (${b.code})`).join(", ");
-          setBlockedHint(`已拦截越权工具调用：${names}`);
+          const formatted = formatBlockedToolAttempts(res.blockedToolAttempts);
+          setBlockedHint(formatted.text);
+          setBlockedCodes(formatted.codes);
         }
         await refreshDeskAndSession(activeThreadId);
         return true;
@@ -579,7 +639,7 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       } catch (err) {
         setBannerError(
           err instanceof DeskHttpError && err.code === "coworker_cap_exceeded"
-            ? "当前项目驻场同事数量已达上限，请先归档空闲同事后再分叉。"
+            ? "当前项目执行代理数量已达上限，请先归档空闲代理后再分叉。"
             : "从存档点创建分叉失败。",
         );
         return null;
@@ -713,18 +773,21 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     activeTaskMeta,
     inspectorOpen,
     inspectorTab,
-    requestedFilePath,
+    requestedFileTarget,
+    returnToSecretary,
     liveStreams,
     memoryItems,
     memorySearchQuery,
     contextTelemetry,
     workflowPreset,
+    visibleWorkflows,
     branchDiff,
     provenanceHighlight,
     busyActionId,
     sending,
     bannerError,
     blockedHint,
+    blockedCodes,
     workspaceRefreshTick,
     attention,
     sidebar,
@@ -734,9 +797,9 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     setInspectorTab,
     setMemorySearchQuery,
     setWorkflowPreset,
-    setDismissedDecisionReplyId,
     setBranchDiff,
     selectThread,
+    enterCoworkerFromSecretary,
     selectTopic,
     openInspectorFile,
     openInspectorMemory,

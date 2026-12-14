@@ -9,7 +9,7 @@ import type {
 } from "../../contracts/index.js";
 import type { DeskApi } from "../state/desk-api.js";
 import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../state/parsers.js";
-import type { BranchDiffPreview } from "../state/use-desk-store.js";
+import type { BranchDiffPreview, RequestedFileTarget } from "../state/use-desk-store.js";
 import { Button } from "../ui/button.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";
@@ -27,7 +27,7 @@ export interface WorkspaceFilesPaneProps {
   readonly api: DeskApi;
   readonly topic: DeskTopicView | null;
   readonly refreshTick: number;
-  readonly requestedFilePath: string | null;
+  readonly requestedFileTarget: RequestedFileTarget | null;
   readonly branchDiff: BranchDiffPreview | null;
   readonly onClearBranchDiff: () => void;
   readonly onOpenTopicSettings: (topicId: string) => void;
@@ -99,11 +99,11 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
   }, [loadTree, props.refreshTick]);
 
   useEffect(() => {
-    if (props.requestedFilePath && workspacePath) {
+    if (props.requestedFileTarget && workspacePath) {
       setSubTab("source");
-      void loadFile(props.requestedFilePath);
+      void loadFile(props.requestedFileTarget.path);
     }
-  }, [props.requestedFilePath, workspacePath, loadFile]);
+  }, [props.requestedFileTarget, workspacePath, loadFile]);
 
   useEffect(() => {
     if (props.branchDiff) setSubTab("diff");
@@ -194,12 +194,16 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
     if (!preview) {
       return <p className="desk-wfp__muted">点击上方文件树中的文件查看只读预览与因果溯源。</p>;
     }
+    const hlMatched = props.requestedFileTarget?.path === preview.path;
     return (
       <SourcePreviewBody
         preview={preview}
         objectUrl={objectUrl}
         htmlText={htmlText}
         rawLoading={rawLoading}
+        highlightLine={hlMatched ? props.requestedFileTarget?.line : undefined}
+        highlightEndLine={hlMatched ? props.requestedFileTarget?.endLine : undefined}
+        highlightNonce={hlMatched ? props.requestedFileTarget?.nonce : undefined}
       />
     );
   };

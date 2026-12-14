@@ -194,8 +194,11 @@ export function ContextWindowWidget({
                   <div data-testid={`context-segment-details-${seg.id}`} className="desk-cww__sub">
                     {seg.details.map((d) => (
                       <div key={d.id} className="desk-cww__sub-row tabular-nums">
-                        <span>{d.label}</span>
-                        <span>{formatCompactTokens(d.tokens)}</span>
+                        <span className="desk-cww__sub-left">
+                          <span className="desk-cww__sub-label">{d.label}</span>
+                          {d.meta ? <span className="desk-cww__sub-meta">{d.meta}</span> : null}
+                        </span>
+                        <span className="desk-cww__sub-tok">{formatCompactTokens(d.tokens)}</span>
                       </div>
                     ))}
                   </div>
@@ -205,22 +208,43 @@ export function ContextWindowWidget({
           })}
         </div>
 
-        <div className="desk-cww__cache tabular-nums">
-          <div data-testid="context-cached-prefix-row" className="desk-cww__cache-row">
-            <span>前缀缓存复用</span>
-            <span>
-              {formatCompactTokens(live.cachedPrefixTokens)} (
-              {formatRatioPct(live.cachedPrefixTokens, live.usedTokens)})
-            </span>
+        {live.cachedPrefixTokens > 0 ||
+        live.newInputTokens > 0 ||
+        live.outputReserveTokens > 0 ||
+        live.historyOmitted > 0 ? (
+          <div className="desk-cww__cache tabular-nums">
+            {live.cachedPrefixTokens > 0 ? (
+              <div data-testid="context-cached-prefix-row" className="desk-cww__cache-row">
+                <span>前缀缓存复用</span>
+                <span>
+                  {formatCompactTokens(live.cachedPrefixTokens)} (
+                  {formatRatioPct(live.cachedPrefixTokens, live.usedTokens)})
+                </span>
+              </div>
+            ) : null}
+            {live.newInputTokens > 0 ? (
+              <div data-testid="context-new-input-row" className="desk-cww__cache-row">
+                <span>本步新增输入</span>
+                <span>
+                  {formatCompactTokens(live.newInputTokens)} (
+                  {formatRatioPct(live.newInputTokens, live.usedTokens)})
+                </span>
+              </div>
+            ) : null}
+            {live.outputReserveTokens > 0 ? (
+              <div data-testid="context-output-reserve-row" className="desk-cww__cache-row">
+                <span>输出预留空间</span>
+                <span>{formatCompactTokens(live.outputReserveTokens)}</span>
+              </div>
+            ) : null}
+            {live.historyOmitted > 0 ? (
+              <div data-testid="context-history-omitted-row" className="desk-cww__cache-row">
+                <span>已省略历史轮次</span>
+                <span>{live.historyOmitted} 轮</span>
+              </div>
+            ) : null}
           </div>
-          <div data-testid="context-new-input-row" className="desk-cww__cache-row">
-            <span>本步新增输入</span>
-            <span>
-              {formatCompactTokens(live.newInputTokens)} (
-              {formatRatioPct(live.newInputTokens, live.usedTokens)})
-            </span>
-          </div>
-        </div>
+        ) : null}
 
         {live.peerSessions.length > 0 ? (
           <div className="desk-cww__peers">
@@ -314,7 +338,11 @@ const css = /* css */ `
 .desk-cww__seg-tok { color: var(--aui-muted); }
 .desk-cww__seg-pct { width: 42px; text-align: right; font-weight: 600; }
 .desk-cww__sub { padding: 2px 4px 4px 16px; display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--aui-muted); }
-.desk-cww__sub-row { display: flex; justify-content: space-between; }
+.desk-cww__sub-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.desk-cww__sub-left { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.desk-cww__sub-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desk-cww__sub-meta { flex: none; font-size: 10px; color: var(--aui-placeholder); }
+.desk-cww__sub-tok { flex: none; }
 .desk-cww__cache { margin-top: 8px; padding-top: 8px; border-top: 0.5px solid var(--aui-border); display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
 .desk-cww__cache-row { display: flex; justify-content: space-between; color: var(--aui-muted); }
 .desk-cww__peers { margin-top: 8px; padding-top: 8px; border-top: 0.5px solid var(--aui-border); display: flex; flex-direction: column; gap: 3px; }

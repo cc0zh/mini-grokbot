@@ -6,7 +6,6 @@ import type { DeskRewindPreview } from "../state/desk-api.js";
 import type { CheckpointAnchorView } from "../state/desk-view-model.js";
 import { formatTimeHMS } from "../state/parsers.js";
 import { Button } from "../ui/button.js";
-import { Checkbox } from "../ui/checkbox.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";
 
@@ -21,7 +20,7 @@ export interface CheckpointAnchorBarProps {
   ) => Promise<DeskRewindPreview>;
   readonly onConfirmRewind: (
     checkpointId: string,
-    options?: { mode?: RewindCheckpointMode; revertMemoryIds?: readonly string[] },
+    options?: { mode?: RewindCheckpointMode },
   ) => Promise<void>;
   readonly onForkCheckpoint: (input: {
     checkpointId: string;
@@ -33,7 +32,7 @@ export interface CheckpointAnchorBarProps {
 function formatRewindPreviewHint(preview: DeskRewindPreview | null, loading: boolean): string {
   if (loading) return "正在计算回退差异预览…";
   if (!preview) return "将非破坏性回退至此存档点快照，后续回合折叠为历史旁支（保留人类硬规矩）。";
-  return `预计变更恢复 ${preview.fileChanges.length} 个文件、折叠 ${preview.excludedMessageCount} 条后续消息（不物理删除），可撤销阶段经验 ${preview.agentMemoriesToRevert.length} 条（保留人类硬规矩）。`;
+  return `预计变更恢复 ${preview.fileChanges.length} 个文件、折叠 ${preview.excludedMessageCount} 条后续消息（不物理删除，保留人类硬规矩）。`;
 }
 
 export function CheckpointAnchorBar({
@@ -48,7 +47,6 @@ export function CheckpointAnchorBar({
   const { checkpoint: cp, ordinal, changedFileCount } = anchor;
   const [drawer, setDrawer] = useState<"none" | "rewind" | "fork">("none");
   const [rewindMode, setRewindMode] = useState<RewindCheckpointMode>("files_and_context");
-  const [revertMemories, setRevertMemories] = useState(true);
   const [preview, setPreview] = useState<DeskRewindPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const handledRewindNonceRef = useRef(0);
@@ -89,16 +87,7 @@ export function CheckpointAnchorBar({
   };
 
   const confirmRewind = () => {
-    const revertIds = !revertMemories
-      ? []
-      : preview
-        ? preview.agentMemoriesToRevert.map((m: { readonly id: string }) => m.id)
-        : undefined;
-    const opts =
-      revertIds !== undefined
-        ? { mode: rewindMode, revertMemoryIds: revertIds }
-        : { mode: rewindMode };
-    void onConfirmRewind(cp.id, opts).then(() => setDrawer("none"));
+    void onConfirmRewind(cp.id, { mode: rewindMode }).then(() => setDrawer("none"));
   };
 
   const submitFork = (event: React.FormEvent) => {
@@ -191,13 +180,6 @@ export function CheckpointAnchorBar({
               ]}
             />
           </div>
-
-          <Checkbox
-            checked={revertMemories}
-            onCheckedChange={setRevertMemories}
-            data-testid={`rewind-revert-memories-${cp.id}`}
-            label="同时撤销此后沉淀的阶段经验记忆（保留人类硬规矩）"
-          />
 
           <p className="desk-cpa__hint tabular-nums">
             {formatRewindPreviewHint(preview, previewLoading)}

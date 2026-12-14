@@ -22,24 +22,29 @@ export interface SchedulePanelDialogProps {
   readonly schedules: readonly Schedule[];
   readonly onClose: () => void;
   readonly onMutated: () => Promise<void>;
+  readonly onJumpToWorker: (workerId: string, topicId: string) => void;
 }
 
 function ScheduleItemRow({
   schedule,
   topicTitle,
+  boundWorkerName,
   feedback,
   busy,
   onRunNow,
   onTogglePause,
   onDelete,
+  onJumpToWorker,
 }: {
   readonly schedule: Schedule;
   readonly topicTitle: string;
+  readonly boundWorkerName: string | null;
   readonly feedback: string | undefined;
   readonly busy: boolean;
   readonly onRunNow: (id: string) => void;
   readonly onTogglePause: (s: Schedule) => void;
   readonly onDelete: (id: string) => void;
+  readonly onJumpToWorker: () => void;
 }) {
   const active = schedule.status === "active";
   const cadence =
@@ -58,6 +63,16 @@ function ScheduleItemRow({
           {active ? "生效中" : schedule.status === "paused" ? "已暂停" : "已完成"}
         </Badge>
         <span className="desk-spd__topic">{topicTitle}</span>
+        {schedule.workerSessionId ? (
+          <button
+            type="button"
+            data-testid={`schedule-worker-jump-${schedule.id}`}
+            onClick={onJumpToWorker}
+            className="desk-spd__worker-link"
+          >
+            绑定代理：{boundWorkerName ?? "专属代理"} →
+          </button>
+        ) : null}
         <code className="desk-spd__cadence tabular-nums">{cadence}</code>
       </div>
       <p className="desk-spd__prompt">{schedule.taskPrompt}</p>
@@ -109,6 +124,7 @@ export function SchedulePanelDialog({
   schedules,
   onClose,
   onMutated,
+  onJumpToWorker,
 }: SchedulePanelDialogProps) {
   const activeTopics = topics.filter((t) => !t.archivedAt);
   const firstActiveTopicId = activeTopics[0]?.id ?? "";
@@ -128,6 +144,9 @@ export function SchedulePanelDialog({
   }, [open, defaultTopicId, firstActiveTopicId]);
 
   const topicMap = new Map(topics.map((t) => [t.id, t.title]));
+  const workerNameMap = new Map(
+    topics.flatMap((t) => t.workers.map((w) => [w.id, w.name] as const)),
+  );
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -267,16 +286,28 @@ export function SchedulePanelDialog({
                 key={s.id}
                 schedule={s}
                 topicTitle={topicMap.get(s.topicId) ?? s.topicId}
+                boundWorkerName={
+                  s.workerSessionId ? (workerNameMap.get(s.workerSessionId) ?? null) : null
+                }
                 feedback={feedbackById[s.id]}
                 busy={busyId === s.id}
+                onJumpToWorker={() => {
+                  if (!s.workerSessionId) return;
+                  onClose();
+                  onJumpToWorker(s.workerSessionId, s.topicId);
+                }}
                 onRunNow={(id) =>
                   void runAction(id, async () => {
                     const res = await api.runScheduleNow(id);
                     const msg = !res.executed
                       ? `已退避跳过（${res.reason ?? "busy"}）`
-                      : res.changed
-                        ? "检测到巡检摘要变化，已生成待办提醒"
-                        : "摘要指纹无变化，已静默去重跳过";
+                      : !res.changed
+                        ? "摘要指纹无变化，已静默去重跳过"
+                        : res.attentionCreated
+                          ? "检测到巡检摘要变化，已生成待办提醒"
+                          : res.workflowRunId
+                            ? "检测到巡检摘要变化，已自动启动工作流"
+                            : "检测到巡检摘要变化，已静默直进绑定代理";
                     setFeedbackById((prev) => ({ ...prev, [id]: msg }));
                   })
                 }
@@ -304,8 +335,10 @@ const css = /* css */ `
 .desk-spd__muted { margin: 16px 0; text-align: center; font-size: 12px; color: var(--aui-muted); }
 .desk-spd__list { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .desk-spd__card { padding: 10px 12px; border-radius: 8px; background: var(--surface-1); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); display: flex; flex-direction: column; gap: 6px; }
-.desk-spd__card-top { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+.desk-spd__card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 11.5px; }
 .desk-spd__topic { font-weight: 500; color: var(--aui-ink); }
+.desk-spd__worker-link { padding: 1px 6px; border: 0; border-radius: 4px; background: var(--aui-blue-soft); color: var(--aui-blue); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
+.desk-spd__worker-link:hover { opacity: 0.86; }
 .desk-spd__cadence { margin-left: auto; font-family: var(--aui-font-mono); font-size: 11px; color: var(--aui-muted); }
 .desk-spd__prompt { margin: 0; font-size: 12.5px; color: var(--aui-ink-strong); }
 .desk-spd__feedback { margin: 0; font-size: 11.5px; color: var(--aui-blue); }

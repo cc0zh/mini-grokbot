@@ -186,6 +186,7 @@ const schema = `
     question TEXT NOT NULL,
     options_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(options_json) = 'array'),
     receipt_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(receipt_ids_json) = 'array'),
+    recommended_index INTEGER CHECK (recommended_index IS NULL OR recommended_index >= 0),
     answer TEXT NOT NULL DEFAULT '',
     attention_item_id TEXT REFERENCES attention_items(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
@@ -458,6 +459,7 @@ function hasSchemaColumns(
     | "PRAGMA table_info(topics)"
     | "PRAGMA table_info(threads)"
     | "PRAGMA table_info(messages)"
+    | "PRAGMA table_info(worker_ask_relays)"
     | "PRAGMA table_info(schedules)"
     | "PRAGMA table_info(workflow_runs)"
     | "PRAGMA table_info(memory_items)",
@@ -472,6 +474,49 @@ function hasSchemaColumns(
   return required.every((col) => existing.has(col));
 }
 
+function isCurrentSchemaVersion(db: DatabaseSync, initialVersion: number): boolean {
+  return (
+    initialVersion === SCHEMA_VERSION &&
+    hasSchemaTable(db, "session_mailbox") &&
+    hasSchemaTable(db, "snapshots") &&
+    hasSchemaTable(db, "workflow_runs") &&
+    !hasSchemaColumns(db, "PRAGMA table_info(topics)", ["stages_json"]) &&
+    hasSchemaColumns(db, "PRAGMA table_info(threads)", [
+      "agent_type",
+      "workflow_run_id",
+      "workflow_node_id",
+      "dismissed_at",
+      "depth",
+      "active_snapshot_id",
+      "allowed_packs_json",
+    ]) &&
+    hasSchemaColumns(db, "PRAGMA table_info(messages)", ["sender_kind", "thinking_text"]) &&
+    hasSchemaColumns(db, "PRAGMA table_info(worker_ask_relays)", ["recommended_index"]) &&
+    hasSchemaColumns(db, "PRAGMA table_info(schedules)", [
+      "workflow_preset_id",
+      "workflow_args_json",
+    ]) &&
+    hasSchemaColumns(db, "PRAGMA table_info(workflow_runs)", [
+      "preset_source",
+      "trigger_source",
+      "schedule_id",
+      "stopped_by_user",
+    ]) &&
+    hasSchemaTable(db, "memory_tombstones") &&
+    hasSchemaTable(db, "memory_funnel_stats") &&
+    hasSchemaTable(db, "memory_compaction_watermarks") &&
+    hasSchemaTable(db, "memory_compaction_batches") &&
+    hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
+      "keywords",
+      "rel_path",
+      "file_sha256",
+      "dirty_reason",
+      "appearances",
+      "hit_count",
+    ])
+  );
+}
+
 export function openDatabase(path: string): DatabaseSync {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true });
@@ -484,44 +529,7 @@ export function openDatabase(path: string): DatabaseSync {
       db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get(),
     );
     const isFresh = initialVersion === 0 && !hasExistingTables;
-    const isCurrentSchema =
-      initialVersion === SCHEMA_VERSION &&
-      hasSchemaTable(db, "session_mailbox") &&
-      hasSchemaTable(db, "snapshots") &&
-      hasSchemaTable(db, "workflow_runs") &&
-      !hasSchemaColumns(db, "PRAGMA table_info(topics)", ["stages_json"]) &&
-      hasSchemaColumns(db, "PRAGMA table_info(threads)", [
-        "agent_type",
-        "workflow_run_id",
-        "workflow_node_id",
-        "dismissed_at",
-        "depth",
-        "active_snapshot_id",
-        "allowed_packs_json",
-      ]) &&
-      hasSchemaColumns(db, "PRAGMA table_info(messages)", ["sender_kind", "thinking_text"]) &&
-      hasSchemaColumns(db, "PRAGMA table_info(schedules)", [
-        "workflow_preset_id",
-        "workflow_args_json",
-      ]) &&
-      hasSchemaColumns(db, "PRAGMA table_info(workflow_runs)", [
-        "preset_source",
-        "trigger_source",
-        "schedule_id",
-        "stopped_by_user",
-      ]) &&
-      hasSchemaTable(db, "memory_tombstones") &&
-      hasSchemaTable(db, "memory_funnel_stats") &&
-      hasSchemaTable(db, "memory_compaction_watermarks") &&
-      hasSchemaTable(db, "memory_compaction_batches") &&
-      hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
-        "keywords",
-        "rel_path",
-        "file_sha256",
-        "dirty_reason",
-        "appearances",
-        "hit_count",
-      ]);
+    const isCurrentSchema = isCurrentSchemaVersion(db, initialVersion);
 
     if (!isFresh && !isCurrentSchema) {
       throw new Error(

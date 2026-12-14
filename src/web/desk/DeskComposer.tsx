@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useState } from "react";
+import { type FormEvent, memo, useState } from "react";
 import type {
   AttentionItem,
   DeskContextTelemetry,
@@ -9,7 +9,7 @@ import type {
   WorkflowPresetId,
 } from "../../contracts/index.js";
 import type { DockedTodoProjection } from "../state/desk-view-model.js";
-import { stripInternalTaskJargon } from "../state/parsers.js";
+import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
 import { shouldSubmitComposerOnKeyDown } from "../state/use-draft-buffer.js";
 import { DropdownMenu } from "../ui/dropdown-menu.js";
 import { Icon } from "../ui/icons.js";
@@ -36,7 +36,6 @@ export interface DeskComposerProps {
   readonly onChangeDraft: (text: string) => void;
   readonly onSelectTopic: (topicId: string) => void;
   readonly onChangeWorkflowPreset: (preset: WorkflowPresetId | "normal") => void;
-  readonly onDismissDecisionTarget: (attentionId: string) => void;
   readonly onSubmit: (text: string, options?: { mode?: "steer" }) => Promise<boolean>;
   readonly onStopWorker: (workerId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
@@ -44,14 +43,16 @@ export interface DeskComposerProps {
   readonly onTodoStepClick: (stepId: string) => void;
 }
 
-function getDecisionPromptText(decision: AttentionItem | null): string {
-  if (!decision) return "";
-  const p = decision.payload as {
-    needs_user_input?: string;
-    question?: string;
-    summary?: string;
-  };
-  return p.needs_user_input || p.question || p.summary || "";
+function getDefaultDecisionOption(decision: AttentionItem | null): string | null {
+  if (!decision) return null;
+  const payload = decision.payload as { options?: unknown; suggestedAction?: unknown };
+  if (!Array.isArray(payload.options)) return null;
+  const clean = payload.options.filter(
+    (o): o is string => typeof o === "string" && o.trim().length > 0,
+  );
+  const idx = resolveRecommendedDecisionIndex(clean, payload.suggestedAction);
+  const fallbackIdx = Math.max(idx, 0);
+  return clean[fallbackIdx]?.trim() ?? null;
 }
 
 function resolveComposerPlaceholder(params: {
@@ -63,7 +64,7 @@ function resolveComposerPlaceholder(params: {
   readonly workerName: string;
 }): string {
   if (params.hasDecision) {
-    return "直接输入决定按 Enter 发送，自动答复并收起上方分歧提问卡…";
+    return "直接输入决定按 Enter 发送，或按数字键 1–9 快捷选择上方分歧选项…";
   }
   if (params.effectiveSteer) {
     return "输入中途引导指令（不打断当前执行上下文）…";
@@ -180,7 +181,7 @@ function ComposerToolbarLeft({
   );
 }
 
-export function DeskComposer(props: DeskComposerProps) {
+export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps) {
   const [steerMode, setSteerMode] = useState(false);
   const isSecretary = props.activeThreadId === "secretary";
   const workerRunning = props.activeWorker?.workerState === "running";
@@ -190,14 +191,13 @@ export function DeskComposer(props: DeskComposerProps) {
     WORKFLOW_PRESET_OPTIONS.find((p) => p.id === props.workflowPreset) ??
     WORKFLOW_PRESET_OPTIONS[0];
   const presetLabel = currentPresetMeta?.shortLabel ?? "常规执行";
-  const decisionQuestion = getDecisionPromptText(props.composerTargetDecision);
   const placeholder = resolveComposerPlaceholder({
     hasDecision: props.composerTargetDecision !== null,
     effectiveSteer,
     workflowPreset: props.workflowPreset,
     presetLabel,
     isSecretary,
-    workerName: props.activeWorker?.name ?? "驻场同事",
+    workerName: props.activeWorker?.name ?? "执行代理",
   });
 
   const triggerSubmit = async () => {
@@ -215,6 +215,7 @@ export function DeskComposer(props: DeskComposerProps) {
 
   const activeWorkerId = props.activeWorker?.id ?? "";
   const showStopButton = workerRunning && !props.draft.trim() && Boolean(activeWorkerId);
+  const defaultDecisionOpt = getDefaultDecisionOption(props.composerTargetDecision);
 
   return (
     <div className="desk-cmp__wrap">
@@ -236,26 +237,6 @@ export function DeskComposer(props: DeskComposerProps) {
           data-has-dock={props.todoProjection.visible ? "" : undefined}
           className="desk-cmp__box"
         >
-          {props.composerTargetDecision ? (
-            <div data-testid="composer-decision-reply-bar" className="desk-cmp__reply-pill">
-              <span className="desk-cmp__reply-text">
-                正在答复提问：{stripInternalTaskJargon(decisionQuestion)}
-              </span>
-              <button
-                type="button"
-                aria-label="切换为普通消息"
-                data-testid="dismiss-decision-reply-btn"
-                onClick={() =>
-                  props.composerTargetDecision &&
-                  props.onDismissDecisionTarget(props.composerTargetDecision.id)
-                }
-                className="desk-cmp__reply-close"
-              >
-                ×
-              </button>
-            </div>
-          ) : null}
-
           <textarea
             rows={2}
             data-testid="chat-composer-input"
@@ -267,6 +248,10 @@ export function DeskComposer(props: DeskComposerProps) {
             onKeyDown={(event) => {
               if (shouldSubmitComposerOnKeyDown(event, props.isComposingRef.current)) {
                 event.preventDefault();
+                if (!props.draft.trim() && defaultDecisionOpt && !props.sending) {
+                  void props.onSubmit(defaultDecisionOpt);
+                  return;
+                }
                 void triggerSubmit();
               }
             }}
@@ -324,7 +309,7 @@ export function DeskComposer(props: DeskComposerProps) {
       </div>
     </div>
   );
-}
+});
 
 const css = /* css */ `
 .desk-cmp__wrap { flex: none; padding: 0 20px 14px; background: var(--aui-canvas); }
@@ -332,9 +317,6 @@ const css = /* css */ `
 .desk-cmp__box { display: flex; flex-direction: column; border-radius: var(--aui-radius-xl, 12px); background: var(--aui-surface); box-shadow: 0 0 0 0.5px var(--aui-border-strong), 0 2px 6px rgba(0, 0, 0, 0.04); transition: box-shadow 150ms ease; }
 .desk-cmp__box[data-has-dock] { border-top-left-radius: 0; border-top-right-radius: 0; }
 .desk-cmp__box:focus-within { box-shadow: 0 0 0 1px var(--aui-ink), 0 3px 10px rgba(0, 0, 0, 0.06); }
-.desk-cmp__reply-pill { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 10px 0; padding: 4px 9px; border-radius: 6px; background: var(--aui-blue-soft); color: var(--aui-blue); font-size: 11.5px; font-weight: 500; }
-.desk-cmp__reply-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.desk-cmp__reply-close { border: 0; background: transparent; color: inherit; font-size: 14px; cursor: pointer; }
 .desk-cmp__textarea { width: 100%; min-height: 52px; max-height: 180px; padding: 10px 13px 6px; margin: 0; border: 0; outline: none; resize: none; background: transparent; color: var(--aui-ink); font: inherit; font-size: 13.5px; line-height: 1.55; }
 .desk-cmp__textarea::placeholder { color: var(--aui-placeholder); }
 .desk-cmp__toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 9px 8px; }

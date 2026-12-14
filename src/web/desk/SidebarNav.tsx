@@ -1,12 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { DeskRuntimeInfo, DeskWorkerSummary } from "../../contracts/index.js";
 import type { SidebarTopicEntry } from "../state/desk-view-model.js";
 import type { ThemeMode } from "../state/parsers.js";
 import { IconButton } from "../ui/icon-button.js";
 import { Icon } from "../ui/icons.js";
-import { Kbd } from "../ui/kbd.js";
 
 export interface SidebarNavProps {
   readonly activeThreadId: string;
@@ -25,7 +24,6 @@ export interface SidebarNavProps {
   readonly onDismissCoworker: (workerId: string) => void;
   readonly onOpenCreateTopic: () => void;
   readonly onOpenTopicSettings: (topicId: string) => void;
-  readonly onOpenCommandPalette: () => void;
   readonly onToggleSidebar: () => void;
   readonly onCycleTheme: () => void;
 }
@@ -71,7 +69,7 @@ function CoworkerRow({
       </button>
       <button
         type="button"
-        aria-label={`归档同事 ${worker.name}`}
+        aria-label={`归档代理 ${worker.name}`}
         data-testid={`dismiss-worker-${worker.id}`}
         onClick={() => onDismiss(worker.id)}
         className="desk-sb__worker-close"
@@ -172,7 +170,7 @@ const THEME_LABELS: Readonly<Record<ThemeMode, string>> = {
   system: "跟随系统",
 };
 
-export function SidebarNav(props: SidebarNavProps) {
+export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const themeLabel = THEME_LABELS[props.themeMode];
   const modelText = props.runtime
@@ -188,15 +186,7 @@ export function SidebarNav(props: SidebarNavProps) {
         <div className="desk-sb__brand">
           <span className="desk-sb__brand-mark" aria-hidden="true" />
           <span className="desk-sb__brand-name">Mini-Grokbot</span>
-          <button
-            type="button"
-            data-testid="open-command-palette-btn"
-            aria-label="打开命令面板"
-            onClick={props.onOpenCommandPalette}
-            className="desk-sb__cmd"
-          >
-            <Kbd keys={["mod", "K"]} />
-          </button>
+          <span className="desk-sb__brand-spacer" />
           <IconButton
             icon={<Icon name="panel-left" size={13.5} />}
             label="收起左侧导航栏 (⌘\)"
@@ -240,7 +230,7 @@ export function SidebarNav(props: SidebarNavProps) {
       </div>
 
       <div className="desk-sb__section-head">
-        <span className="desk-sb__section-title">项目与驻场同事</span>
+        <span className="desk-sb__section-title">项目</span>
         <IconButton
           icon={<Icon name="plus" size={13.5} />}
           label="新建项目"
@@ -320,7 +310,7 @@ export function SidebarNav(props: SidebarNavProps) {
       </div>
     </nav>
   );
-}
+});
 
 const css = /* css */ `
 .desk-sb { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 10px 8px 8px; color: var(--aui-ink); user-select: none; }
@@ -328,7 +318,7 @@ const css = /* css */ `
 .desk-sb__brand { display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 6px 4px; }
 .desk-sb__brand-mark { width: 8px; height: 8px; border-radius: 50%; background: var(--aui-ink-strong); }
 .desk-sb__brand-name { font-size: 13px; font-weight: 600; color: var(--aui-ink-strong); }
-.desk-sb__cmd { margin-left: auto; padding: 2px; border: 0; background: transparent; color: var(--aui-muted); cursor: pointer; }
+.desk-sb__brand-spacer { margin-left: auto; }
 .desk-sb__fixed-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; transition: background-color 110ms ease, color 110ms ease; }
 .desk-sb__fixed-item:hover { background: var(--aui-subtle); color: var(--aui-ink); }
 .desk-sb__fixed-item[data-active] { background: var(--aui-subtle-strong); color: var(--aui-ink-strong); }
