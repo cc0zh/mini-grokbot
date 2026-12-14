@@ -9,7 +9,7 @@ import { Dialog } from "../ui/dialog.js";
 import { Switch } from "../ui/switch.js";
 import { TextField } from "../ui/text-field.js";
 import { FolderPickerModal } from "./FolderPickerModal.js";
-import { CAPABILITY_LABELS, CAPABILITY_PACK_CATALOG, CAPABILITY_PACK_IDS } from "./meta.js";
+import { CAPABILITY_LABELS, CAPABILITY_PACK_IDS } from "./meta.js";
 
 function CapabilityPacksEditor({
   selected,
@@ -20,10 +20,9 @@ function CapabilityPacksEditor({
 }) {
   return (
     <div className="desk-pjd__packs">
-      <span className="desk-pjd__label">能力包授权（ToolGate 运行时物理边界）</span>
+      <span className="desk-pjd__label">工具权限</span>
       <div className="desk-pjd__pack-grid">
         {CAPABILITY_PACK_IDS.map((packId) => {
-          const entry = CAPABILITY_PACK_CATALOG[packId];
           const checked = selected.includes(packId);
           return (
             <div key={packId} className="desk-pjd__pack-card">
@@ -31,7 +30,7 @@ function CapabilityPacksEditor({
                 checked={checked}
                 onCheckedChange={(next) => onToggle(packId, next)}
                 data-testid={`topic-pack-${packId}`}
-                label={`${entry.label} · ${CAPABILITY_LABELS[packId]}`}
+                label={CAPABILITY_LABELS[packId]}
               />
             </div>
           );
@@ -94,7 +93,7 @@ export function CreateTopicDialog({ open, api, onClose, onCreated }: CreateTopic
         open={open}
         onClose={onClose}
         title="新建项目"
-        description="每个项目拥有独立的执行代理池、工作区目录边界与记忆规则空间"
+        description="每个项目拥有独立的工作目录、执行会话与规则记忆"
         width={480}
         testId="create-topic-dialog"
         footer={
@@ -164,8 +163,8 @@ export function CreateTopicDialog({ open, api, onClose, onCreated }: CreateTopic
 
           <div className="desk-pjd__switch-row">
             <div>
-              <div className="desk-pjd__switch-title">高自主度直接派发</div>
-              <div className="desk-pjd__switch-sub">秘书可直接派发执行代理，无需每次手工点确认</div>
+              <div className="desk-pjd__switch-title">自动派发任务</div>
+              <div className="desk-pjd__switch-sub">无需每次手动确认，允许秘书直接指派执行</div>
             </div>
             <Switch
               checked={autoDispatch}
@@ -328,8 +327,8 @@ export function TopicSettingsDialog({ topic, api, onClose, onUpdated }: TopicSet
 
           <div className="desk-pjd__switch-row">
             <div>
-              <div className="desk-pjd__switch-title">高自主度直接派发</div>
-              <div className="desk-pjd__switch-sub">关闭后每次秘书或定时巡检派活需人工确认</div>
+              <div className="desk-pjd__switch-title">自动派发任务</div>
+              <div className="desk-pjd__switch-sub">关闭后，秘书或定时任务派发前需先经你确认</div>
             </div>
             <Switch
               checked={autoDispatch}

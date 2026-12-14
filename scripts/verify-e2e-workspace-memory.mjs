@@ -292,12 +292,17 @@ try {
         "at most one right ContextInspector pane may exist globally",
       );
 
-      // Markdown preview
+      // Markdown preview (Provenance subtab removed, rich preview preserved)
       await page.getByTestId("workspace-file-jd/backend-jd.md").click();
       await page.waitForFunction(() =>
         (
           document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
         ).includes("高级 AI Agent 后端工程师"),
+      );
+      assert.equal(
+        await page.getByTestId("file-explain-btn").count(),
+        0,
+        "legacy Provenance subtab button must be removed while rich previews stay intact",
       );
 
       // CSV table preview

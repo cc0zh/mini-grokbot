@@ -18,6 +18,16 @@ const SEGMENT_COLORS: Readonly<Record<ContextSegmentId, string>> = {
   subagents: "#4f46e5",
 };
 
+const SEGMENT_LABELS: Readonly<Record<ContextSegmentId, string>> = {
+  messages: "对话消息",
+  system_prompt: "系统指令",
+  system_tools: "内置工具",
+  capability_tools: "扩展工具",
+  rules: "规则约束",
+  memory_context: "记忆与快照",
+  subagents: "协同上下文",
+};
+
 function formatCompactTokens(tokens: number): string {
   if (tokens < 1_000) return String(tokens);
   if (tokens < 1_000_000) return `${(tokens / 1_000).toFixed(1)}k`;
@@ -102,7 +112,7 @@ export function ContextWindowWidget({
       <button
         type="button"
         data-testid="context-gauge-trigger"
-        aria-label="查看上下文窗口与缓存分布"
+        aria-label="查看上下文用量"
         onClick={() => setOpen((o) => !o)}
         className="desk-cww__trigger tabular-nums"
       >
@@ -130,7 +140,7 @@ export function ContextWindowWidget({
         testId="context-window-popover"
       >
         <div className="desk-cww__head">
-          <span className="desk-cww__title">上下文窗口与 Prefix Cache</span>
+          <span className="desk-cww__title">上下文用量</span>
           {isSecretaryView && hasCommittedMessages ? (
             <button
               type="button"
@@ -141,7 +151,7 @@ export function ContextWindowWidget({
               }}
               className="desk-cww__handoff"
             >
-              滚动交接
+              压缩会话
             </button>
           ) : null}
         </div>
@@ -184,7 +194,7 @@ export function ContextWindowWidget({
                     className="desk-cww__swatch"
                     style={{ background: SEGMENT_COLORS[seg.id] }}
                   />
-                  <span className="desk-cww__seg-label">{seg.label}</span>
+                  <span className="desk-cww__seg-label">{SEGMENT_LABELS[seg.id] ?? seg.label}</span>
                   <span className="desk-cww__seg-tok">{formatCompactTokens(seg.tokens)}</span>
                   <span className="desk-cww__seg-pct">
                     {formatRatioPct(seg.tokens, live.contextWindow)}
@@ -215,7 +225,7 @@ export function ContextWindowWidget({
           <div className="desk-cww__cache tabular-nums">
             {live.cachedPrefixTokens > 0 ? (
               <div data-testid="context-cached-prefix-row" className="desk-cww__cache-row">
-                <span>前缀缓存复用</span>
+                <span>缓存命中</span>
                 <span>
                   {formatCompactTokens(live.cachedPrefixTokens)} (
                   {formatRatioPct(live.cachedPrefixTokens, live.usedTokens)})
@@ -224,7 +234,7 @@ export function ContextWindowWidget({
             ) : null}
             {live.newInputTokens > 0 ? (
               <div data-testid="context-new-input-row" className="desk-cww__cache-row">
-                <span>本步新增输入</span>
+                <span>本次新增</span>
                 <span>
                   {formatCompactTokens(live.newInputTokens)} (
                   {formatRatioPct(live.newInputTokens, live.usedTokens)})
@@ -233,13 +243,13 @@ export function ContextWindowWidget({
             ) : null}
             {live.outputReserveTokens > 0 ? (
               <div data-testid="context-output-reserve-row" className="desk-cww__cache-row">
-                <span>输出预留空间</span>
+                <span>输出预留</span>
                 <span>{formatCompactTokens(live.outputReserveTokens)}</span>
               </div>
             ) : null}
             {live.historyOmitted > 0 ? (
               <div data-testid="context-history-omitted-row" className="desk-cww__cache-row">
-                <span>已省略历史轮次</span>
+                <span>已省略历史</span>
                 <span>{live.historyOmitted} 轮</span>
               </div>
             ) : null}
@@ -253,15 +263,14 @@ export function ContextWindowWidget({
                 key={peer.threadId}
                 type="button"
                 data-testid={`context-peer-${peer.threadId}`}
+                data-current={peer.isCurrent ? "" : undefined}
                 onClick={() => {
                   if (!peer.isCurrent) onSelectThread(peer.threadId);
                   setOpen(false);
                 }}
                 className="desk-cww__peer tabular-nums"
               >
-                <span className="desk-cww__peer-name">
-                  {peer.roleTag} · {peer.name}
-                </span>
+                <span className="desk-cww__peer-name">{peer.name}</span>
                 <span>{formatRatioPct(peer.usedTokens, peer.contextWindow)}</span>
               </button>
             ))}
@@ -350,13 +359,19 @@ const css = /* css */ `
   display: flex;
   justify-content: space-between;
   padding: 4px 6px;
-  border: 0;
+  border: 0.5px solid transparent;
   border-radius: 5px;
   background: var(--aui-subtle);
   color: var(--aui-ink);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
+}
+.desk-cww__peer:hover { background: var(--aui-subtle-strong); }
+.desk-cww__peer[data-current] {
+  border-color: var(--aui-border-strong);
+  background: var(--aui-subtle-strong);
+  font-weight: 500;
 }
 .desk-cww__peer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `;

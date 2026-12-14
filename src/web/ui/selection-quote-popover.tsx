@@ -1,0 +1,213 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { Icon } from "./icons.js";
+
+export interface SelectionQuoteDraft {
+  readonly source: "stream" | "file" | "diff";
+  readonly label: string;
+  readonly excerpt: string;
+  readonly filePath?: string | undefined;
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+}
+
+interface FloatingQuoteState {
+  readonly top: number;
+  readonly left: number;
+  readonly draft: SelectionQuoteDraft;
+}
+
+function readNodeElement(node: Node | null): Element | null {
+  if (!node) return null;
+  return node instanceof Element ? node : node.parentElement;
+}
+
+function isEditableSelection(el: Element | null): boolean {
+  if (!el) return false;
+  return Boolean(el.closest("input, textarea, [contenteditable='true']"));
+}
+
+function findLineNumber(node: Node | null): number | undefined {
+  const host = readNodeElement(node)?.closest("[data-line-number]");
+  const raw = host?.getAttribute("data-line-number");
+  if (!raw) return undefined;
+  const num = Number.parseInt(raw, 10);
+  return Number.isFinite(num) && num > 0 ? num : undefined;
+}
+
+function resolveLineSpan(range: Range): {
+  readonly startLine?: number | undefined;
+  readonly endLine?: number | undefined;
+} {
+  const a = findLineNumber(range.startContainer);
+  const b = findLineNumber(range.endContainer);
+  if (a === undefined && b === undefined) return {};
+  const lo = a !== undefined && b !== undefined ? Math.min(a, b) : (a ?? b);
+  const hi = a !== undefined && b !== undefined ? Math.max(a, b) : (b ?? a);
+  return {
+    ...(lo !== undefined ? { startLine: lo } : {}),
+    ...(hi !== undefined ? { endLine: hi } : {}),
+  };
+}
+
+function formatQuoteLabel(
+  source: "stream" | "file" | "diff",
+  filePath: string | undefined,
+  startLine?: number,
+  endLine?: number,
+): string {
+  if (source === "stream" || !filePath) {
+    return source === "stream" ? "对话引用" : "代码引用";
+  }
+  if (!startLine) return filePath;
+  return endLine && endLine !== startLine
+    ? `${filePath}:${startLine}-${endLine}`
+    : `${filePath}:${startLine}`;
+}
+
+function resolveQuoteZoneSource(zoneEl: HTMLElement): "stream" | "file" | "diff" {
+  const raw = zoneEl.getAttribute("data-quote-zone");
+  if (raw === "file") return "file";
+  if (raw === "diff") return "diff";
+  return "stream";
+}
+
+function measureVisibleRangeRect(range: Range, zoneEl: HTMLElement): DOMRect | null {
+  let rect = range.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    const first = range.getClientRects()[0];
+    if (!first) return null;
+    rect = first;
+  }
+  const scroller = zoneEl.closest<HTMLElement>(".desk-scroll");
+  if (scroller) {
+    const sRect = scroller.getBoundingClientRect();
+    if (rect.bottom <= sRect.top + 4 || rect.top >= sRect.bottom - 4) return null;
+  }
+  if (rect.bottom <= 48 || rect.top >= window.innerHeight - 92) return null;
+  return rect;
+}
+
+function readActiveQuoteTarget(): FloatingQuoteState | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const rawText = sel.toString().replace(/\r\n/g, "\n").trim();
+  if (rawText.length < 2) return null;
+
+  const range = sel.getRangeAt(0);
+  const startEl = readNodeElement(range.startContainer);
+  if (!startEl || isEditableSelection(startEl)) return null;
+
+  const zoneEl = startEl.closest<HTMLElement>("[data-quote-zone]");
+  if (!zoneEl) return null;
+  const rect = measureVisibleRangeRect(range, zoneEl);
+  if (!rect) return null;
+
+  const source = resolveQuoteZoneSource(zoneEl);
+  const filePath = zoneEl.getAttribute("data-quote-path") ?? undefined;
+  const span = source === "stream" ? {} : resolveLineSpan(range);
+  const excerpt = rawText.length > 360 ? `${rawText.slice(0, 359)}…` : rawText;
+  const top = rect.top >= 88 ? rect.top - 34 : Math.min(window.innerHeight - 122, rect.bottom + 8);
+  const left = Math.min(Math.max(rect.left + rect.width / 2, 72), window.innerWidth - 72);
+
+  return {
+    top,
+    left,
+    draft: {
+      source,
+      label: formatQuoteLabel(source, filePath, span.startLine, span.endLine),
+      excerpt,
+      ...(filePath ? { filePath } : {}),
+      ...(span.startLine !== undefined ? { startLine: span.startLine } : {}),
+      ...(span.endLine !== undefined ? { endLine: span.endLine } : {}),
+    },
+  };
+}
+
+export function SelectionQuotePopover({
+  onQuote,
+}: {
+  readonly onQuote: (draft: SelectionQuoteDraft) => void;
+}) {
+  const [floating, setFloating] = useState<FloatingQuoteState | null>(null);
+
+  const syncSelection = useCallback(() => {
+    setFloating(readActiveQuoteTarget());
+  }, []);
+
+  useEffect(() => {
+    const hide = () => setFloating(null);
+    document.addEventListener("mouseup", syncSelection);
+    document.addEventListener("keyup", syncSelection);
+    document.addEventListener("selectionchange", syncSelection);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => {
+      document.removeEventListener("mouseup", syncSelection);
+      document.removeEventListener("keyup", syncSelection);
+      document.removeEventListener("selectionchange", syncSelection);
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide);
+    };
+  }, [syncSelection]);
+
+  if (!floating) return null;
+
+  return (
+    <>
+      <style href="ui-selection-quote" precedence="default">
+        {css}
+      </style>
+      <button
+        type="button"
+        data-testid="quote-selection-btn"
+        style={{ top: `${floating.top}px`, left: `${floating.left}px` }}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => {
+          onQuote(floating.draft);
+          window.getSelection()?.removeAllRanges();
+          setFloating(null);
+          document
+            .querySelector<HTMLTextAreaElement>('[data-testid="chat-composer-input"]')
+            ?.focus();
+        }}
+        className="ui-sqp"
+      >
+        <Icon name="edit" size={11.5} />
+        <span>引用追问</span>
+      </button>
+    </>
+  );
+}
+
+const css = /* css */ `
+.ui-sqp {
+  position: fixed;
+  z-index: 45;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--aui-overlay);
+  color: var(--aui-ink-strong);
+  box-shadow: var(--aui-shadow-popover);
+  font-family: var(--aui-font);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+.ui-sqp:hover {
+  background: var(--aui-surface);
+  color: var(--aui-blue);
+}
+.ui-sqp:active {
+  transform: translateX(-50%) scale(0.97);
+}
+`;

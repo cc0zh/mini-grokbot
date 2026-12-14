@@ -928,7 +928,7 @@ try {
         .locator(`[data-testid="nav-worker-${resumeWorkerId}"][data-worker-state="done"]`)
         .waitFor({ state: "visible", timeout: 15_000 });
 
-      // Open right ContextInspector -> preview resume/v1.md v2 -> causal provenance reverse-jump
+      // Open right ContextInspector -> verify Provenance removed, touch count badge=1, locate turn highlights block
       await deskUi.openFilesInspector();
       await page.getByTestId("workspace-refresh-btn").click();
       await page.getByTestId("workspace-file-resume/v1.md").click();
@@ -937,50 +937,25 @@ try {
           document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
         ).includes("简历 v2"),
       );
+      assert.equal(
+        await page.getByTestId("file-explain-btn").count(),
+        0,
+        "legacy Provenance subtab button must be removed",
+      );
+      const touchBadge = page.getByTestId("file-touch-count-resume/v1.md");
+      await touchBadge.waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(await touchBadge.getAttribute("data-touch-count"), "1");
 
-      await deskUi.jumpFromFileProvenance("resume/v1.md");
-      // Provenance jump switches to coworker stream, highlights block, and only highlights/expands the matching ToolCallCard
+      await deskUi.locateFileTurn("resume/v1.md");
       await page.waitForSelector(
         `[data-testid="desk-topbar"][data-active-thread="${resumeWorkerId}"]`,
         { timeout: 10_000 },
       );
       await page
-        .locator('[data-testid^="tool-receipt-"]')
+        .locator('[data-testid="stream-timeline"] [data-highlighted]')
         .first()
-        .waitFor({ state: "visible", timeout: 8_000 });
-      assert.equal(
-        await page.locator('[data-testid^="tool-receipt-"]').count(),
-        2,
-        "expected 2 tool receipts in the turn (read_project_file + write_project_file)",
-      );
-      assert.equal(
-        await page.locator('[data-testid^="tool-receipt-"][data-highlighted]').count(),
-        1,
-        "only the tool receipt touching resume/v1.md may be highlighted blue",
-      );
-      assert.equal(
-        await page.locator('[data-testid^="tool-receipt-"][data-open]').count(),
-        1,
-        "only the tool receipt touching resume/v1.md should auto-expand",
-      );
-
-      // Right-pane provenance "回退到此版" must open left CheckpointAnchorBar rewind preview instead of blindly rewinding disk
-      await page
-        .getByTestId("file-explain-panel")
-        .locator('[data-testid^="explain-rewind-"]')
-        .first()
-        .click();
-      const rewindPanel = page.locator('[data-testid^="checkpoint-rewind-panel-"]').first();
-      await rewindPanel.waitFor({ state: "visible", timeout: 8_000 });
-      const diskStillV2 = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
-      assert(
-        diskStillV2.includes("# 简历 v2"),
-        "clicking 回退到此版 in provenance must open rewind preview panel without blindly mutating disk",
-      );
+        .waitFor({ state: "visible", timeout: 5_000 });
       await snap(page, "04-checkpoint-explain-reverse-jump.png");
-      await rewindPanel.getByRole("button", { name: "取消" }).click();
-      await rewindPanel.waitFor({ state: "detached", timeout: 5_000 });
-      await deskUi.closeInspector();
 
       // Switch back to Secretary and test ContextWindowWidget Prefix Cache popover + Rolling Handoff
       await page.getByTestId("nav-secretary").click();
@@ -1006,7 +981,15 @@ try {
       const handoffRes = await handoffResPromise;
       assert.equal(handoffRes.status(), 200, "handoff_session action must return 200");
 
-      // Long-running coworker direct follow-up bypasses Secretary LLM completely
+      // Single-stream HandoffDivider collapses summary by default and expands on click
+      const handoffToggle = page.getByTestId("handoff-divider-toggle");
+      await handoffToggle.waitFor({ state: "visible", timeout: 8_000 });
+      await handoffToggle.click();
+      await page
+        .getByTestId("handoff-summary-content")
+        .waitFor({ state: "visible", timeout: 5_000 });
+
+      // Long-running coworker direct follow-up bypasses Secretary LLM completely + Quote-to-Steer selection flow
       const secTurnsBefore = collectTurns(running.stdout()).filter(
         (t) => t.role === "secretary",
       ).length;
@@ -1016,6 +999,35 @@ try {
         `[data-testid="stream-timeline"][data-session-id="${resumeWorkerId}"]`,
         { timeout: 10_000 },
       );
+      await deskUi.openFilesInspector();
+      await page.getByTestId("workspace-file-resume/v1.md").click();
+      await page.waitForFunction(() =>
+        (
+          document.querySelector('[data-testid="workspace-file-preview"]')?.textContent ?? ""
+        ).includes("简历 v2"),
+      );
+      await page.evaluate(() => {
+        const zone = document.querySelector(
+          '[data-testid="workspace-file-preview"] [data-quote-zone="file"]',
+        );
+        if (!zone) return;
+        const walker = document.createTreeWalker(zone, NodeFilter.SHOW_TEXT);
+        const firstText = walker.nextNode();
+        if (!firstText) return;
+        const range = document.createRange();
+        range.setStart(firstText, 0);
+        range.setEnd(firstText, Math.min(firstText.textContent?.length ?? 0, 12));
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        zone.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+      await page.getByTestId("quote-selection-btn").waitFor({ state: "visible", timeout: 5_000 });
+      await page.getByTestId("quote-selection-btn").click();
+      const quoteTray = page.getByTestId("composer-quote-tray");
+      await quoteTray.waitFor({ state: "visible", timeout: 5_000 });
+      assert((await quoteTray.textContent())?.includes("resume/v1.md"));
+
       await deskUi.sendChatMessage("再加一条压测数字到 resume/v1.md");
 
       await page.waitForFunction(
@@ -1026,6 +1038,11 @@ try {
         null,
         { timeout: 10_000 },
       );
+
+      await page
+        .locator('[data-testid="file-touch-count-resume/v1.md"][data-touch-count="2"]')
+        .waitFor({ state: "visible", timeout: 10_000 });
+      await deskUi.closeInspector();
 
       const secTurnsAfter = collectTurns(running.stdout()).filter(
         (t) => t.role === "secretary",
@@ -1043,116 +1060,90 @@ try {
       );
       await snap(page, "05-long-running-direct-followup.png");
 
-      return `worker=${resumeWorkerId} provenance reverse-jumped & auto-expanded ToolCallCard; rolling handoff 200; v3 updated with 0 extra secretary turns`;
+      return `worker=${resumeWorkerId} touch-count=2 + locate-turn + quote-to-steer + handoff-divider verified with 0 extra secretary turns`;
     },
   );
 
-  // Check 4: Single-stream inline Checkpoint Rewind (files_and_context + rewound branch fold) & Checkpoint Fork (COW isolation + promote).
-  await runCheck(
-    4,
-    "单流内联存档点非破坏性回退（折叠历史旁支）与 Checkpoint Fork 隔离分叉合入主线",
-    async () => {
-      assert(resumeWorkerId, "resumeWorkerId required for inline checkpoint verification");
-      await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
-      await page.locator('[data-testid^="tool-group-"]').first().waitFor({ state: "visible" });
-      assert(
-        (await page.locator('[data-sender-kind="secretary"]').count()) >= 1,
-        "Secretary dispatch message must render sender_kind=secretary",
-      );
-      assert(
-        (await page.locator('[data-sender-kind="user"]').count()) >= 1,
-        "Direct human follow-up message must render sender_kind=user",
-      );
-      assert(
-        (await page.locator('[data-sender-kind="coworker"]').count()) >= 1,
-        "Coworker reply must render sender_kind=coworker",
-      );
+  // Check 4: Single-stream inline Checkpoint Rewind (files_and_context + rewound branch fold) with manual Fork UI removed.
+  await runCheck(4, "单流内联存档点非破坏性回退（折叠历史旁支，手工分叉入口已砍除）", async () => {
+    assert(resumeWorkerId, "resumeWorkerId required for inline checkpoint verification");
+    await page.getByTestId(`nav-worker-${resumeWorkerId}`).click();
+    await page.locator('[data-testid^="tool-group-"]').first().waitFor({ state: "visible" });
+    assert(
+      (await page.locator('[data-sender-kind="secretary"]').count()) >= 1,
+      "Secretary dispatch message must render sender_kind=secretary",
+    );
+    assert(
+      (await page.locator('[data-sender-kind="user"]').count()) >= 1,
+      "Direct human follow-up message must render sender_kind=user",
+    );
+    assert(
+      (await page.locator('[data-sender-kind="coworker"]').count()) >= 1,
+      "Coworker reply must render sender_kind=coworker",
+    );
 
-      // Locate the v2 Checkpoint anchor directly inline on the v2 assistant turn block
-      const v2TurnBlock = page
-        .locator(".desk-smb--assistant", { hasText: "已完成 resume/v1.md 优化" })
-        .first();
-      const v2Anchor = v2TurnBlock.locator('[data-testid^="checkpoint-anchor-"]').first();
-      await v2Anchor.waitFor({ state: "visible", timeout: 10_000 });
-      const anchorAttr = await v2Anchor.getAttribute("data-testid");
-      assert(anchorAttr, "inline v2 checkpoint anchor must exist");
-      const v2CpId = anchorAttr.replace("checkpoint-anchor-", "");
+    // Locate the v2 Checkpoint anchor directly inline on the v2 assistant turn block
+    const v2TurnBlock = page
+      .locator(".desk-smb--assistant", { hasText: "已完成 resume/v1.md 优化" })
+      .first();
+    const v2Anchor = v2TurnBlock.locator('[data-testid^="checkpoint-anchor-"]').first();
+    await v2Anchor.waitFor({ state: "visible", timeout: 10_000 });
+    const anchorAttr = await v2Anchor.getAttribute("data-testid");
+    assert(anchorAttr, "inline v2 checkpoint anchor must exist");
+    const v2CpId = anchorAttr.replace("checkpoint-anchor-", "");
 
-      const rewindResPromise = page.waitForResponse((res) => {
-        if (!res.url().includes("/api/v1/desk/actions") || res.request().method() !== "POST") {
-          return false;
-        }
-        const postData = res.request().postData() ?? "";
-        return postData.includes('"rewind_checkpoint"') && !postData.includes('"dryRun":true');
-      });
+    const rewindResPromise = page.waitForResponse((res) => {
+      if (!res.url().includes("/api/v1/desk/actions") || res.request().method() !== "POST") {
+        return false;
+      }
+      const postData = res.request().postData() ?? "";
+      return postData.includes('"rewind_checkpoint"') && !postData.includes('"dryRun":true');
+    });
 
-      await deskUi.rewindInlineCheckpoint(v2CpId, {
-        mode: "files_and_context",
-        beforeConfirm: async () => {
-          await snap(page, "06-inline-rewind-panel.png");
-        },
-      });
+    await deskUi.rewindInlineCheckpoint(v2CpId, {
+      mode: "files_and_context",
+      beforeConfirm: async () => {
+        await snap(page, "06-inline-rewind-panel.png");
+      },
+    });
 
-      const rewindRes = await rewindResPromise;
-      assert.equal(rewindRes.status(), 200, "rewind checkpoint API must return 200");
-      const rewindBody = await rewindRes.json();
-      assert.equal(rewindBody.mode, "files_and_context", "rewind mode must be files_and_context");
-      assert(
-        (rewindBody.excludedMessageCount ?? 0) >= 1,
-        `synchronized rewind must exclude post-checkpoint context messages, got ${rewindBody.excludedMessageCount}`,
-      );
+    const rewindRes = await rewindResPromise;
+    assert.equal(rewindRes.status(), 200, "rewind checkpoint API must return 200");
+    const rewindBody = await rewindRes.json();
+    assert.equal(rewindBody.mode, "files_and_context", "rewind mode must be files_and_context");
+    assert(
+      (rewindBody.excludedMessageCount ?? 0) >= 1,
+      `synchronized rewind must exclude post-checkpoint context messages, got ${rewindBody.excludedMessageCount}`,
+    );
 
-      // Cut v3 turns fold non-destructively into expandable rewound-history-branch in stream
-      const rewoundFold = page.getByTestId("rewound-history-branch");
-      await rewoundFold.waitFor({ state: "visible", timeout: 8_000 });
-      await page.getByTestId("toggle-rewound-branch-btn").click();
-      assert(
-        (await rewoundFold.locator('[data-rewound="true"]').count()) >= 1,
-        "expanded rewound history branch must reveal cut messages non-destructively",
-      );
+    // Cut v3 turns fold non-destructively into expandable rewound-history-branch in stream
+    const rewoundFold = page.getByTestId("rewound-history-branch");
+    await rewoundFold.waitFor({ state: "visible", timeout: 8_000 });
+    await page.getByTestId("toggle-rewound-branch-btn").click();
+    assert(
+      (await rewoundFold.locator('[data-rewound="true"]').count()) >= 1,
+      "expanded rewound history branch must reveal cut messages non-destructively",
+    );
 
-      const restored = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
-      assert(
-        restored.includes("# 简历 v2") && !restored.includes("压测 P99 < 15ms"),
-        `expected resume/v1.md restored to v2, got: ${restored}`,
-      );
+    const restored = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
+    assert(
+      restored.includes("# 简历 v2") && !restored.includes("压测 P99 < 15ms"),
+      `expected resume/v1.md restored to v2, got: ${restored}`,
+    );
 
-      // Inline Checkpoint Fork (dbd184c): clone COW sandbox from Checkpoint #1 -> edit in fork without touching main disk -> promote to main!
-      await deskUi.forkInlineCheckpoint(v2CpId, { name: "简历分叉实验" });
-      await snap(page, "07-inline-checkpoint-fork-active.png");
+    assert.equal(
+      await page.getByTestId(`checkpoint-fork-btn-${v2CpId}`).count(),
+      0,
+      "manual inline checkpoint fork button must be removed",
+    );
+    assert.equal(
+      await page.getByTestId("active-fork-banner").count(),
+      0,
+      "legacy ForkSandboxBanner must not exist",
+    );
 
-      await deskUi.sendChatMessage("再加一条压测数字到 resume/v1.md");
-      await page.waitForFunction(
-        () =>
-          (document.querySelector('[data-testid="stream-timeline"]')?.textContent ?? "").includes(
-            "已直通更新 resume/v1.md",
-          ),
-        null,
-        { timeout: 10_000 },
-      );
-      await page.waitForSelector('[data-testid="desk-topbar"][data-worker-state="done"]', {
-        timeout: 10_000,
-      });
-
-      // I1: Main workspace file on disk is still v2 before fork promotion
-      const mainBeforePromote = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
-      assert(
-        mainBeforePromote.includes("# 简历 v2") && !mainBeforePromote.includes("压测 P99 < 15ms"),
-        "fork edits must remain isolated in COW sandbox until promoted",
-      );
-
-      await page.getByTestId("promote-fork-btn").click();
-      await page.getByTestId("active-fork-banner").waitFor({ state: "detached", timeout: 10_000 });
-
-      const mainAfterPromote = await readFile(join(interviewDir, "resume", "v1.md"), "utf8");
-      assert(
-        mainAfterPromote.includes("# 简历 v3") && mainAfterPromote.includes("压测 P99 < 15ms"),
-        "promoting checkpoint fork must atomically write v3 to main workspace",
-      );
-
-      return `inline rewind (${rewindBody.excludedMessageCount} msgs folded, v3->v2) + inline checkpoint fork COW isolated & promoted back to v3`;
-    },
-  );
+    return `inline rewind (${rewindBody.excludedMessageCount} msgs folded, v3->v2) + fork UI cleanly removed`;
+  });
 
   // Runtime live-mode + 3-layer static-prompt telemetry invariants across the full journey.
   const allTurns = collectTurns(running.stdout());

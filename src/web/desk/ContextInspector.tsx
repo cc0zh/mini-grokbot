@@ -8,6 +8,7 @@ import type {
   MemoryItem,
 } from "../../contracts/index.js";
 import type { DeskApi } from "../state/desk-api.js";
+import type { FileTouchEntry } from "../state/desk-update-router.js";
 import type { InspectorTab } from "../state/parsers.js";
 import type { BranchDiffPreview, RequestedFileTarget } from "../state/use-desk-store.js";
 import { IconButton } from "../ui/icon-button.js";
@@ -15,7 +16,6 @@ import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";
 import { MemoryRulesPane } from "./MemoryRulesPane.js";
 import { WorkspaceFilesPane } from "./WorkspaceFilesPane.js";
-import type { ProvenanceJumpHandler } from "./WorkspacePreviewViews.js";
 
 export interface ContextInspectorProps {
   readonly api: DeskApi;
@@ -25,6 +25,7 @@ export interface ContextInspectorProps {
   readonly refreshTick: number;
   readonly requestedFileTarget: RequestedFileTarget | null;
   readonly branchDiff: BranchDiffPreview | null;
+  readonly fileTouches: ReadonlyMap<string, FileTouchEntry>;
   readonly memoryItems: readonly MemoryItem[];
   readonly memorySearchQuery: string;
   readonly onChangeTab: (tab: InspectorTab) => void;
@@ -32,7 +33,7 @@ export interface ContextInspectorProps {
   readonly onClearBranchDiff: () => void;
   readonly onOpenTopicSettings: (topicId: string) => void;
   readonly onInspectFile: (relPath: string, topicId?: string) => void;
-  readonly onJumpToProvenance: ProvenanceJumpHandler;
+  readonly onLocateTurn: (touch: FileTouchEntry) => void;
   readonly onChangeMemorySearch: (q: string) => void;
   readonly onCreateMemory: (body: DeskCreateMemoryBody) => Promise<unknown>;
   readonly onUpdateMemory: (id: string, body: DeskUpdateMemoryBody) => Promise<unknown>;
@@ -74,9 +75,10 @@ export function ContextInspector(props: ContextInspectorProps) {
           refreshTick={props.refreshTick}
           requestedFileTarget={props.requestedFileTarget}
           branchDiff={props.branchDiff}
+          fileTouches={props.fileTouches}
           onClearBranchDiff={props.onClearBranchDiff}
           onOpenTopicSettings={props.onOpenTopicSettings}
-          onJumpToProvenance={props.onJumpToProvenance}
+          onLocateTurn={props.onLocateTurn}
         />
       ) : (
         <MemoryRulesPane

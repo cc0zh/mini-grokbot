@@ -1,18 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type {
-  DeskTopicView,
-  Schedule,
-  ScheduleKind,
-  WorkflowPresetId,
-} from "../../contracts/index.js";
+import type { DeskTopicView, Schedule, ScheduleKind } from "../../contracts/index.js";
 import type { DeskApi } from "../state/desk-api.js";
 import { formatDateTimeShort } from "../state/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { Dialog } from "../ui/dialog.js";
-import { WORKFLOW_PRESET_OPTIONS } from "./meta.js";
 
 export interface SchedulePanelDialogProps {
   readonly open: boolean;
@@ -131,7 +125,6 @@ export function SchedulePanelDialog({
   const [topicId, setTopicId] = useState(defaultTopicId || firstActiveTopicId);
   const [kind, setKind] = useState<ScheduleKind>("recurring");
   const [cronExpr, setCronExpr] = useState("0 9 * * *");
-  const [preset, setPreset] = useState<WorkflowPresetId | "normal">("normal");
   const [taskPrompt, setTaskPrompt] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedbackById, setFeedbackById] = useState<Record<string, string>>({});
@@ -160,12 +153,11 @@ export function SchedulePanelDialog({
         kind,
         ...(kind === "recurring" ? { cronExpr: cronExpr.trim() } : { runAt: runAtIso }),
         taskPrompt: taskPrompt.trim(),
-        ...(preset !== "normal" ? { workflowPresetId: preset } : {}),
       });
       setTaskPrompt("");
       await onMutated();
     } catch {
-      setError("创建定时巡检失败，请检查 Cron 表达式格式。");
+      setError("创建定时任务失败，请检查 Cron 表达式格式。");
     } finally {
       setBusyId(null);
     }
@@ -178,7 +170,7 @@ export function SchedulePanelDialog({
       await fn();
       await onMutated();
     } catch {
-      setError("执行定时巡检操作失败。");
+      setError("执行定时任务操作失败。");
     } finally {
       setBusyId(null);
     }
@@ -188,7 +180,7 @@ export function SchedulePanelDialog({
     <Dialog
       open={open}
       onClose={onClose}
-      title="定时巡检与无人值守任务"
+      title="定时任务"
       description="按摘要指纹去重唤醒，无实质变化静默跳过，发现异常再汇入当前项目流"
       width={540}
       testId="schedules-dialog"
@@ -225,18 +217,6 @@ export function SchedulePanelDialog({
                 <option value="recurring">周期巡检 (Cron)</option>
                 <option value="once">单次延时 (1h 后)</option>
               </select>
-              <select
-                data-testid="schedule-preset-select"
-                value={preset}
-                onChange={(e) => setPreset(e.target.value as WorkflowPresetId | "normal")}
-                className="desk-spd__select"
-              >
-                {WORKFLOW_PRESET_OPTIONS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.shortLabel}
-                  </option>
-                ))}
-              </select>
             </div>
 
             {kind === "recurring" ? (
@@ -257,7 +237,7 @@ export function SchedulePanelDialog({
                 data-testid="schedule-prompt-input"
                 value={taskPrompt}
                 onChange={(e) => setTaskPrompt(e.target.value)}
-                placeholder="输入定时巡检指令（如：检查构建状态与新增报警）…"
+                placeholder="输入定时执行的任务指令（如：检查构建状态与最新变更）…"
                 className="desk-spd__input"
               />
               <Button
@@ -267,19 +247,19 @@ export function SchedulePanelDialog({
                 loading={busyId === "create"}
                 data-testid="schedule-create-btn"
               >
-                新建巡检
+                新建任务
               </Button>
             </div>
           </form>
         ) : (
-          <p className="desk-spd__muted">请先新建一个项目后再配置定时巡检。</p>
+          <p className="desk-spd__muted">请先新建一个项目后再配置定时任务。</p>
         )}
 
         {error ? <p className="desk-spd__err">{error}</p> : null}
 
         <div data-testid="schedules-list" className="desk-spd__list desk-scroll">
           {schedules.length === 0 ? (
-            <p className="desk-spd__muted">当前暂无定时巡检任务</p>
+            <p className="desk-spd__muted">当前暂无定时任务</p>
           ) : (
             schedules.map((s) => (
               <ScheduleItemRow
@@ -304,10 +284,10 @@ export function SchedulePanelDialog({
                       : !res.changed
                         ? "摘要指纹无变化，已静默去重跳过"
                         : res.attentionCreated
-                          ? "检测到巡检摘要变化，已生成待办提醒"
+                          ? "检测到结果变化，已生成待办提醒"
                           : res.workflowRunId
-                            ? "检测到巡检摘要变化，已自动启动工作流"
-                            : "检测到巡检摘要变化，已静默直进绑定代理";
+                            ? "检测到结果变化，已自动启动工作流"
+                            : "检测到结果变化，已静默直进绑定代理";
                     setFeedbackById((prev) => ({ ...prev, [id]: msg }));
                   })
                 }

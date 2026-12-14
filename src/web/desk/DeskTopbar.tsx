@@ -105,11 +105,6 @@ export function DeskTopbar({
                 {workerMeta.label}
               </Badge>
             ) : null}
-            {activeWorker?.activeSnapshotId ? (
-              <Badge tone="blue" icon={<Icon name="branch" size={11} />}>
-                COW 分叉沙箱
-              </Badge>
-            ) : null}
           </>
         )}
       </div>

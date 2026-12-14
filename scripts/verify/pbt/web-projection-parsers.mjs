@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { planDeskUpdatedRefresh } from "../../../dist/web/state/desk-update-router.js";
+import {
+  collectSessionFileTouches,
+  composeMessageWithQuotes,
+  planDeskUpdatedRefresh,
+} from "../../../dist/web/state/desk-update-router.js";
 import {
   classifyAttentionItems,
   isPlainWorkerUnreadAttention,
@@ -438,6 +442,42 @@ function verifyDeOaAttentionAndSidebarInvariants() {
         subagents: [],
       });
       assert.equal(idleTodo.visible, false);
+
+      // Active workflow hides duplicate docked Todo bar (progress lives inside InlineWorkflowBlock).
+      const wfTodo = projectDockedTodoTracker({
+        workflows: [
+          {
+            id: "wf-1",
+            status: "running",
+            topicId: "t-1",
+            blueprintId: "bp-1",
+            title: "wf",
+          },
+        ],
+        taskMeta: {
+          todos: [
+            { id: "1", text: "step 1", status: "in_progress" },
+            { id: "2", text: "step 2", status: "pending" },
+          ],
+        },
+        workerState: "running",
+        subagents: [],
+      });
+      assert.equal(wfTodo.visible, false);
+
+      // Non-workflow coworker todos still surface in docked Todo bar while running.
+      const directTodo = projectDockedTodoTracker({
+        workflows: [],
+        taskMeta: {
+          todos: [
+            { id: "1", text: "direct step 1", status: "in_progress" },
+            { id: "2", text: "direct step 2", status: "pending" },
+          ],
+        },
+        workerState: "running",
+        subagents: [],
+      });
+      assert.equal(directTodo.visible, true);
     },
   );
 }
@@ -496,10 +536,78 @@ function verifyWorkflowLayoutDiffAndIme() {
       assert.equal(layout.loopArcs.length, 1);
 
       const diffLines = parseUnifiedDiffLines(
-        "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n+const c = 4;",
+        "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -10,3 +10,4 @@\n         const a = 1;\n-        const b = 2;\n+            const b = 3;\n+        const c = 4;",
       );
       assert.equal(diffLines.filter((l) => l.kind === "add").length, 2);
       assert.equal(diffLines.filter((l) => l.kind === "del").length, 1);
+      // Common 8-space indent is stripped per hunk while preserving relative 4-space nesting.
+      assert.equal(diffLines[3].text, "const a = 1;");
+      assert.equal(diffLines[5].text, "    const b = 3;");
+
+      const touches = collectSessionFileTouches({
+        activeThreadId: "w-1",
+        streamBlocks: [
+          {
+            key: "b-1",
+            kind: "assistant_turn",
+            senderKind: "coworker",
+            createdAt: "2026-01-01T00:00:00Z",
+            message: { id: "m-1" },
+            checkpointAnchor: {
+              checkpoint: { id: "cp-1", files: [{ path: "src/a.ts" }] },
+            },
+            toolReceipts: [
+              { id: "r1", toolName: "write_project_file", targetPath: "src/a.ts", summary: "ok" },
+            ],
+            touchedFiles: ["src/a.ts"],
+          },
+          {
+            key: "b-2",
+            kind: "assistant_turn",
+            senderKind: "coworker",
+            createdAt: "2026-01-01T00:01:00Z",
+            message: { id: "m-2" },
+            toolReceipts: [
+              { id: "r2", toolName: "edit_project_file", targetPath: "src/a.ts", summary: "ok" },
+            ],
+            touchedFiles: ["src/a.ts"],
+          },
+        ],
+        checkpoints: [
+          {
+            id: "cp-1",
+            kind: "turn_auto",
+            originMessageId: "m-1",
+            taskId: "w-1",
+            files: [{ path: "src/a.ts" }],
+          },
+          {
+            id: "cp-2",
+            kind: "turn_auto",
+            originMessageId: "m-0",
+            taskId: "w-1",
+            files: [{ path: "src/b.ts" }],
+          },
+        ],
+      });
+      assert.equal(touches.get("src/a.ts")?.count, 2);
+      assert.equal(touches.get("src/a.ts")?.latestBlockKey, "b-2");
+      assert.equal(touches.get("src/b.ts")?.count, 1);
+
+      const quoted = composeMessageWithQuotes(
+        [
+          {
+            id: "q1",
+            source: "file",
+            label: "src/a.ts:10-12",
+            excerpt: "const b = 3;\nconst c = 4;",
+          },
+        ],
+        "请简化这里",
+      );
+      assert(quoted.includes("> [src/a.ts:10-12]"));
+      assert(quoted.includes("> const b = 3;"));
+      assert(quoted.endsWith("\n\n请简化这里"));
 
       const tree = buildWorkspaceHierarchy([
         { path: "src", name: "src", kind: "dir", size: 0, mtimeMs: 1, ext: "" },

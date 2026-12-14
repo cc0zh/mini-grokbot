@@ -50,7 +50,7 @@ export interface WorkspaceFileRef {
 const TOOL_GATE_CODE_LABELS: Readonly<Record<string, string>> = {
   secretary_tool_forbidden: "常驻秘书不可直接执行项目工具",
   worker_control_tool_forbidden: "执行代理不可调用调度工具",
-  capability_not_mounted: "项目未挂载该能力包",
+  capability_not_mounted: "项目未开启该权限",
   cross_topic_denied: "禁止跨项目访问",
   scope_forbidden: "超出允许作用域",
   write_scope_forbidden: "超出允许写入范围",
@@ -71,18 +71,18 @@ const ENVELOPE_DEFS: readonly {
     re: /<inherited-file-reads\b[^>]*>([\s\S]*?)<\/inherited-file-reads>/gi,
     makeLabel: (body) => {
       const count = (body.match(/<file\b/gi) ?? []).length;
-      return count > 0 ? `已继承父会话文件切片（${count} 个文件）` : "已继承父会话文件切片";
+      return count > 0 ? `已继承上游文件内容（${count} 个文件）` : "已继承上游文件内容";
     },
   },
   {
     tag: "upstream-workflow-handoff",
     re: /<upstream-workflow-handoff\b[^>]*>([\s\S]*?)<\/upstream-workflow-handoff>/gi,
-    makeLabel: () => "上游工作流交接实证",
+    makeLabel: () => "上游交接摘要",
   },
   {
     tag: "desk-situation",
     re: /<desk-situation\b[^>]*>([\s\S]*?)<\/desk-situation>/gi,
-    makeLabel: () => "工作台态势快照",
+    makeLabel: () => "当前上下文快照",
   },
 ];
 
@@ -140,9 +140,9 @@ function formatSettlementNotice(body: string): string {
 }
 
 const USER_DECISION_PREFIXES: readonly (readonly [RegExp, string])[] = [
-  [/^【用户拍板决定】\s*/, "拍板决定"],
+  [/^【用户拍板决定】\s*/, "已确认选择"],
   [/^【审批补充要求】\s*/, "审批补充"],
-  [/^【用户打回重做】\s*/, "打回重做"],
+  [/^【用户打回重做】\s*/, "要求修改"],
 ];
 
 export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {

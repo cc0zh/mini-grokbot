@@ -9,10 +9,12 @@ import { CreateTopicDialog, TopicSettingsDialog } from "./desk/ProjectDialogs.js
 import { SchedulePanelDialog } from "./desk/SchedulePanelDialog.js";
 import { SidebarNav } from "./desk/SidebarNav.js";
 import { StreamTimeline } from "./desk/StreamTimeline.js";
+import type { ComposerQuoteItem } from "./state/desk-update-router.js";
 import { deskStorage, type ThemeMode } from "./state/parsers.js";
 import { useDeskStore } from "./state/use-desk-store.js";
 import { useDraftBuffer } from "./state/use-draft-buffer.js";
 import { ResizableThreeColumnShell } from "./ui/resizable.js";
+import { type SelectionQuoteDraft, SelectionQuotePopover } from "./ui/selection-quote-popover.js";
 
 const NEXT_THEME: Readonly<Record<ThemeMode, ThemeMode>> = {
   light: "dark",
@@ -37,6 +39,7 @@ export function CommandDeskApp({
   const [createTopicOpen, setCreateTopicOpen] = useState(false);
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [quotes, setQuotes] = useState<readonly ComposerQuoteItem[]>([]);
   const initialRightWidth = useMemo(() => deskStorage.readInspectorWidth(364, 290, 580), []);
 
   const toggleSidebar = useCallback(() => {
@@ -95,8 +98,31 @@ export function CommandDeskApp({
     refreshDeskAndSession,
     loadTopicAuxData,
     rewindToCheckpoint,
-    forkFromCheckpoint,
   } = store;
+
+  useEffect(() => {
+    void activeThreadId;
+    setQuotes([]);
+  }, [activeThreadId]);
+
+  const handleAddQuote = useCallback((draft: SelectionQuoteDraft) => {
+    setQuotes((prev) => {
+      if (prev.some((q) => q.label === draft.label && q.excerpt === draft.excerpt)) return prev;
+      const item: ComposerQuoteItem = {
+        ...draft,
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      };
+      return [...prev, item].slice(-8);
+    });
+  }, []);
+
+  const handleRemoveQuote = useCallback((quoteId: string) => {
+    setQuotes((prev) => prev.filter((q) => q.id !== quoteId));
+  }, []);
+
+  const handleClearQuotes = useCallback(() => {
+    setQuotes([]);
+  }, []);
 
   const jumpToAttentionContext = useCallback(
     (item: AttentionItem) => {
@@ -165,7 +191,6 @@ export function CommandDeskApp({
         opts?: { mode?: "files_only" | "files_and_context" | "full" },
       ) => api.previewRewindCheckpoint(checkpointId, opts),
       onConfirmRewind: rewindToCheckpoint,
-      onForkCheckpoint: forkFromCheckpoint,
     }),
     [
       effectiveTopicId,
@@ -175,7 +200,6 @@ export function CommandDeskApp({
       handleJumpToCoworker,
       api,
       rewindToCheckpoint,
-      forkFromCheckpoint,
     ],
   );
 
@@ -208,7 +232,6 @@ export function CommandDeskApp({
       onInspectFile: openInspectorFile,
       onPreviewRewind: messageCallbacks.onPreviewRewind,
       onConfirmRewind: rewindToCheckpoint,
-      onForkCheckpoint: forkFromCheckpoint,
     }),
     [
       store.busyActionId,
@@ -222,7 +245,6 @@ export function CommandDeskApp({
       openInspectorFile,
       messageCallbacks.onPreviewRewind,
       rewindToCheckpoint,
-      forkFromCheckpoint,
     ],
   );
 
@@ -322,26 +344,24 @@ export function CommandDeskApp({
               activeThreadId={store.activeThreadId}
               loadedSessionId={store.session?.session.id ?? ""}
               topics={topics}
-              activeWorker={store.activeWorkerSummary}
               streamBlocks={store.streamBlocks}
               liveStream={liveStream}
+              handoffSummary={store.session?.session.handoffSummary ?? null}
               decisionInboxItems={store.attention.decisionInboxItems}
               inlineChoiceItems={store.attention.inlineChoiceItems}
               workflows={store.visibleWorkflows}
-              composerDraftEmpty={!draftCtl.draft.trim()}
+              composerDraftEmpty={!draftCtl.draft.trim() && quotes.length === 0}
               bannerError={store.bannerError}
               blockedHint={store.blockedHint}
               blockedCodes={store.blockedCodes}
               busyActionId={store.busyActionId}
-              provenanceHighlight={store.provenanceHighlight}
+              locatedTurn={store.locatedTurn}
               messageCallbacks={messageCallbacks}
               workflowCallbacks={workflowCallbacks}
               onResolveAttention={(item, decision, note) => {
                 void store.resolveAttentionAction(item, decision, note);
               }}
               onJumpToAttentionContext={jumpToAttentionContext}
-              onPromoteFork={(workerId) => void store.promoteActiveFork(workerId)}
-              onDiscardFork={(workerId) => void store.discardActiveFork(workerId)}
             />
 
             <DeskComposer
@@ -350,9 +370,9 @@ export function CommandDeskApp({
               effectiveTopic={store.effectiveTopic}
               activeWorker={store.activeWorkerSummary}
               draft={draftCtl.draft}
+              quotes={quotes}
               sending={store.sending}
               isThreadRunning={isThreadRunning}
-              workflowPreset={store.workflowPreset}
               todoProjection={store.todoProjection}
               composerTargetDecision={store.attention.composerTargetDecision}
               contextTelemetry={store.contextTelemetry}
@@ -361,8 +381,9 @@ export function CommandDeskApp({
               onCompositionStart={draftCtl.onCompositionStart}
               onCompositionEnd={draftCtl.onCompositionEnd}
               onChangeDraft={draftCtl.setDraft}
+              onRemoveQuote={handleRemoveQuote}
+              onClearQuotes={handleClearQuotes}
               onSelectTopic={selectTopic}
-              onChangeWorkflowPreset={store.setWorkflowPreset}
               onSubmit={store.submitComposer}
               onStopWorker={handleStopWorker}
               onSelectThread={selectThread}
@@ -380,6 +401,7 @@ export function CommandDeskApp({
             refreshTick={store.workspaceRefreshTick}
             requestedFileTarget={store.requestedFileTarget}
             branchDiff={store.branchDiff}
+            fileTouches={store.sessionFileTouches}
             memoryItems={store.memoryItems}
             memorySearchQuery={store.memorySearchQuery}
             onChangeTab={store.setInspectorTab}
@@ -387,7 +409,7 @@ export function CommandDeskApp({
             onClearBranchDiff={() => store.setBranchDiff(null)}
             onOpenTopicSettings={handleOpenTopicSettings}
             onInspectFile={openInspectorFile}
-            onJumpToProvenance={store.jumpToProvenanceOrigin}
+            onLocateTurn={store.locateTurn}
             onChangeMemorySearch={store.setMemorySearchQuery}
             onCreateMemory={async (body) => {
               const item = await store.api.createMemory(body);
@@ -441,6 +463,8 @@ export function CommandDeskApp({
         }}
         onJumpToWorker={handleJumpToCoworker}
       />
+
+      <SelectionQuotePopover onQuote={handleAddQuote} />
     </>
   );
 }

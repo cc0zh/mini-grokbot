@@ -1,27 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  DeskTopicView,
-  FileExplainEntry,
-  WorkspaceEntry,
-  WorkspacePreview,
-} from "../../contracts/index.js";
+import type { DeskTopicView, WorkspaceEntry, WorkspacePreview } from "../../contracts/index.js";
 import type { DeskApi } from "../state/desk-api.js";
+import type { FileTouchEntry } from "../state/desk-update-router.js";
 import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../state/parsers.js";
 import type { BranchDiffPreview, RequestedFileTarget } from "../state/use-desk-store.js";
 import { Button } from "../ui/button.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";
 import { type TreeNode, TreeView } from "../ui/tree-view.js";
-import {
-  DiffPreviewBody,
-  ProvenanceBody,
-  type ProvenanceJumpHandler,
-  SourcePreviewBody,
-} from "./WorkspacePreviewViews.js";
+import { DiffPreviewBody, SourcePreviewBody } from "./WorkspacePreviewViews.js";
 
-type FileSubTab = "source" | "diff" | "provenance";
+type FileSubTab = "source" | "diff";
 
 export interface WorkspaceFilesPaneProps {
   readonly api: DeskApi;
@@ -29,19 +20,41 @@ export interface WorkspaceFilesPaneProps {
   readonly refreshTick: number;
   readonly requestedFileTarget: RequestedFileTarget | null;
   readonly branchDiff: BranchDiffPreview | null;
+  readonly fileTouches: ReadonlyMap<string, FileTouchEntry>;
   readonly onClearBranchDiff: () => void;
   readonly onOpenTopicSettings: (topicId: string) => void;
-  readonly onJumpToProvenance: ProvenanceJumpHandler;
+  readonly onLocateTurn: (touch: FileTouchEntry) => void;
 }
 
-function mapHierarchyToTreeNodes(nodes: readonly WorkspaceHierarchyNode[]): TreeNode[] {
-  return nodes.map((n) => ({
-    id: n.id,
-    label: n.name,
-    icon: <Icon name={n.kind === "dir" ? "folder" : "file"} size={12.5} />,
-    ...(n.kind === "file" ? { testId: `workspace-file-${n.path}` } : {}),
-    ...(n.children ? { children: mapHierarchyToTreeNodes(n.children) } : {}),
-  }));
+function mapHierarchyToTreeNodes(
+  nodes: readonly WorkspaceHierarchyNode[],
+  fileTouches: ReadonlyMap<string, FileTouchEntry>,
+): TreeNode[] {
+  return nodes.map((n) => {
+    const touch = n.kind === "file" ? fileTouches.get(n.path) : undefined;
+    return {
+      id: n.id,
+      label: n.name,
+      icon: <Icon name={n.kind === "dir" ? "folder" : "file"} size={12.5} />,
+      ...(n.kind === "file" ? { testId: `workspace-file-${n.path}` } : {}),
+      ...(touch
+        ? {
+            meta: (
+              <span
+                data-testid={`file-touch-count-${n.path}`}
+                data-touch-count={touch.count}
+                className={
+                  touch.count >= 2 ? "desk-wfp__touch desk-wfp__touch--hot" : "desk-wfp__touch"
+                }
+              >
+                · {touch.count} 次
+              </span>
+            ),
+          }
+        : {}),
+      ...(n.children ? { children: mapHierarchyToTreeNodes(n.children, fileTouches) } : {}),
+    };
+  });
 }
 
 export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
@@ -50,8 +63,6 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
   const [preview, setPreview] = useState<WorkspacePreview | null>(null);
   const [fileError, setFileError] = useState("");
   const [subTab, setSubTab] = useState<FileSubTab>("source");
-  const [explainList, setExplainList] = useState<FileExplainEntry[]>([]);
-  const [explainLoading, setExplainLoading] = useState(false);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [htmlText, setHtmlText] = useState("");
   const [rawLoading, setRawLoading] = useState(false);
@@ -140,24 +151,12 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
     };
   }, [props.api, preview]);
 
-  const loadExplain = useCallback(
-    async (pathToExplain: string) => {
-      if (!topicId) return;
-      setExplainLoading(true);
-      try {
-        const res = await props.api.explainFile(topicId, pathToExplain);
-        setExplainList(res.history);
-      } catch {
-        setExplainList([]);
-      } finally {
-        setExplainLoading(false);
-      }
-    },
-    [props.api, topicId],
-  );
-
   const hierarchy = useMemo(() => buildWorkspaceHierarchy(entries), [entries]);
-  const treeNodes = useMemo(() => mapHierarchyToTreeNodes(hierarchy.nodes), [hierarchy.nodes]);
+  const treeNodes = useMemo(
+    () => mapHierarchyToTreeNodes(hierarchy.nodes, props.fileTouches),
+    [hierarchy.nodes, props.fileTouches],
+  );
+  const selectedTouch = selectedPath ? props.fileTouches.get(selectedPath) : undefined;
 
   if (!props.topic) return <div className="desk-wfp__pad">请先新建或选择一个项目。</div>;
   if (!workspacePath) {
@@ -180,19 +179,9 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
         <p className="desk-wfp__muted">在流内工作流分支对比中点击任意文件名查看行级 Diff。</p>
       );
     }
-    if (subTab === "provenance") {
-      return (
-        <ProvenanceBody
-          selectedPath={selectedPath}
-          loading={explainLoading}
-          history={explainList}
-          onJump={props.onJumpToProvenance}
-        />
-      );
-    }
     if (fileError) return <p className="desk-wfp__err">{fileError}</p>;
     if (!preview) {
-      return <p className="desk-wfp__muted">点击上方文件树中的文件查看只读预览与因果溯源。</p>;
+      return <p className="desk-wfp__muted">点击上方文件树中的文件查看只读预览。</p>;
     }
     const hlMatched = props.requestedFileTarget?.path === preview.path;
     return (
@@ -254,27 +243,35 @@ export function WorkspaceFilesPane(props: WorkspaceFilesPaneProps) {
           size="sm"
           variant="underline"
           value={subTab}
-          onChange={(next) => {
-            setSubTab(next);
-            if (next === "provenance" && selectedPath) void loadExplain(selectedPath);
-          }}
+          onChange={setSubTab}
           options={[
             { value: "source", label: "源码预览", testId: "file-subtab-source" },
             { value: "diff", label: "变更 Diff", testId: "file-subtab-diff" },
-            { value: "provenance", label: "因果溯源", testId: "file-explain-btn" },
           ]}
         />
-        {selectedPath ? (
-          <button
-            type="button"
-            data-testid="file-open-native-btn"
-            onClick={() => void props.api.openWorkspaceFile(topicId, selectedPath)}
-            className="desk-wfp__native"
-          >
-            <span>原生打开</span>
-            <Icon name="external" size={11} />
-          </button>
-        ) : null}
+        <div className="desk-wfp__subbar-actions">
+          {selectedTouch ? (
+            <button
+              type="button"
+              data-testid="file-locate-turn-btn"
+              onClick={() => props.onLocateTurn(selectedTouch)}
+              className="desk-wfp__native"
+            >
+              <span>定位回合 ↗</span>
+            </button>
+          ) : null}
+          {selectedPath ? (
+            <button
+              type="button"
+              data-testid="file-open-native-btn"
+              onClick={() => void props.api.openWorkspaceFile(topicId, selectedPath)}
+              className="desk-wfp__native"
+            >
+              <span>原生打开</span>
+              <Icon name="external" size={11} />
+            </button>
+          ) : null}
+        </div>
       </div>
 
       <div data-testid="workspace-file-preview" className="desk-wfp__body desk-scroll">
@@ -292,7 +289,12 @@ const css = /* css */ `
 .desk-wfp__iconbtn { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: var(--aui-muted); cursor: pointer; }
 .desk-wfp__iconbtn:hover { background: var(--aui-subtle-strong); color: var(--aui-ink); }
 .desk-wfp__tree { max-height: 196px; padding: 6px 8px; overflow-y: auto; border-bottom: 1px solid var(--border); flex: none; }
-.desk-wfp__subbar { display: flex; align-items: center; justify-content: space-between; padding: 2px 12px 0; border-bottom: 0.5px solid var(--aui-border); flex: none; }
+.desk-wfp__subbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 12px 0; border-bottom: 0.5px solid var(--aui-border); flex: none; }
+.desk-wfp__subbar-actions { display: inline-flex; align-items: center; gap: 4px; }
+.desk-wfp__touch { color: var(--aui-placeholder); font-size: 10.5px; }
+.desk-wfp__touch--hot { color: var(--aui-ink); font-weight: 500; }
+.desk-wfp__diff-more { align-self: flex-start; padding: 3px 9px; border: 0; border-radius: 5px; background: var(--aui-subtle); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); color: var(--aui-ink); font: inherit; font-size: 11px; cursor: pointer; }
+.desk-wfp__diff-more:hover { background: var(--aui-subtle-strong); color: var(--aui-blue); }
 .desk-wfp__native { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .desk-wfp__native:hover { color: var(--aui-ink); background: var(--aui-subtle); }
 .desk-wfp__body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
@@ -321,9 +323,4 @@ const css = /* css */ `
 .desk-wfp__csv th { background: var(--aui-subtle); font-weight: 600; }
 .desk-wfp__img { max-width: 100%; max-height: 380px; border-radius: 8px; object-fit: contain; }
 .desk-wfp__iframe { width: 100%; height: 360px; border: 0.5px solid var(--aui-border-strong); border-radius: 8px; background: #ffffff; }
-.desk-wfp__explain { display: flex; flex-direction: column; gap: 8px; }
-.desk-wfp__exp-card { padding: 9px 11px; border-radius: 8px; background: var(--aui-surface); box-shadow: var(--aui-shadow-card); display: flex; flex-direction: column; gap: 6px; }
-.desk-wfp__exp-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--aui-muted); }
-.desk-wfp__exp-sum { margin: 0; font-size: 12px; color: var(--aui-ink); }
-.desk-wfp__exp-actions { display: flex; gap: 6px; }
 `;

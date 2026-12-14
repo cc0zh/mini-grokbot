@@ -57,7 +57,7 @@ export function FolderPickerModal({
       open={open}
       onClose={onClose}
       title="选择本地工作区目录"
-      description="绑定后执行代理与隔离沙箱仅可在此目录边界内读写与执行脚本"
+      description="绑定后，读写文件与运行命令仅限此目录内"
       width={520}
       testId="folder-picker-modal"
       footer={

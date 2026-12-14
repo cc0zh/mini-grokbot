@@ -1,6 +1,6 @@
 "use client";
 
-import { type ReactNode, useMemo, useState } from "react";
+import { type CSSProperties, type ReactNode, useMemo, useState } from "react";
 
 export type TreeNode = {
   readonly id: string;
@@ -82,7 +82,10 @@ export function TreeView({
             {node.meta != null ? <span className="ui-tvc__meta">{node.meta}</span> : null}
           </button>
           {isBranch && open ? (
-            <ul className="ui-tvc__group">
+            <ul
+              className="ui-tvc__group"
+              style={{ "--tree-guide-x": `${11 + depth * 13}px` } as CSSProperties}
+            >
               {node.children && node.children.length > 0 ? (
                 renderNodes(node.children, depth + 1)
               ) : (
@@ -111,6 +114,8 @@ export function TreeView({
 
 const css = /* css */ `
 .ui-tvc, .ui-tvc__group { margin: 0; padding: 0; list-style: none; }
+.ui-tvc__group { position: relative; }
+.ui-tvc__group::before { content: ""; position: absolute; top: 2px; bottom: 4px; left: var(--tree-guide-x, 11px); width: 0.5px; background: var(--aui-border-strong); pointer-events: none; }
 .ui-tvc__item { display: block; }
 .ui-tvc__row { display: flex; align-items: center; gap: 5px; width: 100%; height: 26px; padding-inline-end: 8px; margin: 0; border: 0; border-radius: 5.5px; background: transparent; color: var(--aui-ink); font: inherit; font-size: 12px; text-align: left; cursor: pointer; transition: background-color 100ms ease; }
 .ui-tvc__row:hover { background: var(--aui-subtle); }

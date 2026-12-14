@@ -5,7 +5,6 @@ import type {
   AttentionItem,
   DeskResolveAttentionDecision,
   DeskTopicView,
-  DeskWorkerSummary,
 } from "../../contracts/index.js";
 import type { SettledChoiceRecord } from "../state/desk-view-model.js";
 import {
@@ -283,53 +282,6 @@ function ApprovalDispatchBar({
         >
           跳过
         </Button>
-      </div>
-    </div>
-  );
-}
-
-export function ForkSandboxBanner({
-  worker,
-  busy,
-  onPromoteFork,
-  onDiscardFork,
-}: {
-  readonly worker: DeskWorkerSummary;
-  readonly busy: boolean;
-  readonly onPromoteFork: (workerId: string) => void;
-  readonly onDiscardFork: (workerId: string) => void;
-}) {
-  if (!worker.activeSnapshotId) return null;
-  const isRunning = worker.workerState === "running";
-  return (
-    <div data-testid="active-fork-banner" className="desk-icc">
-      <div className="desk-icc__bar-row">
-        <Icon name="branch" size={14} />
-        <div className="desk-icc__bar-text">
-          <strong>隔离分叉沙箱</strong>
-          <span> · 当前文件修改与主工作区隔离，验证满意后可一键合入主线。</span>
-        </div>
-        <div className="desk-icc__actions">
-          <Button
-            variant="primary"
-            size="xs"
-            loading={busy}
-            disabled={isRunning}
-            data-testid="promote-fork-btn"
-            onClick={() => onPromoteFork(worker.id)}
-          >
-            合入主线
-          </Button>
-          <Button
-            variant="danger"
-            size="xs"
-            disabled={busy}
-            data-testid="discard-fork-btn"
-            onClick={() => onDiscardFork(worker.id)}
-          >
-            丢弃分叉
-          </Button>
-        </div>
       </div>
     </div>
   );

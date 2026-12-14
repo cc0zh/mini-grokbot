@@ -535,13 +535,11 @@ try {
         `expected >= 2 passed nodes in inline 2D topology, got ${passedNodes}`,
       );
 
-      // Read-only docked Todo tracker above composer emerges for active multi-step workflow
-      const dockedTodo = page.getByTestId("docked-todo-tracker");
-      await dockedTodo.waitFor({ state: "visible", timeout: 8_000 });
+      // Workflow progress lives exclusively inside InlineWorkflowBlock (no duplicate docked-todo-tracker)
       assert.equal(
-        await dockedTodo.locator('input[type="checkbox"]').count(),
+        await page.getByTestId("docked-todo-tracker").count(),
         0,
-        "docked Todo tracker must be strictly read-only with zero interactive checkboxes",
+        "active workflow must not render duplicate docked-todo-tracker above composer",
       );
 
       // Click a verify_gate node -> inline tray displays ARENA_VERIFY_OK stdout
@@ -670,6 +668,11 @@ try {
         diff2Text.includes("throughputRps"),
         `branch_2 diff missing throughputRps: ${diff2Text}`,
       );
+      const diff2Body = (await diffView.getByTestId("branch-diff-lines").textContent()) ?? "";
+      assert(
+        diff2Body.includes("stream-batch"),
+        `branch_2 diff lines missing stream-batch: ${diff2Body}`,
+      );
       const receipt2 = await diffView.getByTestId("branch-diff-verify-receipt").textContent();
       assert(
         receipt2?.includes("ARENA_VERIFY_OK strategy=stream-batch answer=202"),
@@ -791,17 +794,16 @@ try {
     },
   );
 
-  // Check 5: Completed & active running workflows coexist inline in stream + composer preset capsule + cancel running workflow
+  // Check 5: Completed & active running workflows coexist inline in stream (no preset dropdown / duplicate docked bar) + cancel running workflow
   await runCheck(
     5,
-    "Completed & running workflows coexist inline with docked Todo re-emerging & clean cancel",
+    "Completed & running workflows coexist inline without duplicate tracker & clean cancel",
     async () => {
-      // Composer preset capsule offers all 4 workflow presets
-      await page.getByTestId("workflow-preset-trigger").click();
-      await page.getByTestId("workflow-preset-opt-arena-compare").waitFor({ state: "visible" });
-      await page.getByTestId("workflow-preset-opt-tdd-critic-loop").waitFor({ state: "visible" });
-      await page.getByTestId("workflow-preset-opt-parallel-research").waitFor({ state: "visible" });
-      await page.getByTestId("workflow-preset-opt-normal").click();
+      assert.equal(
+        await page.getByTestId("workflow-preset-trigger").count(),
+        0,
+        "permanent workflow preset selector must be removed from composer",
+      );
 
       assert.equal(
         await page.getByTestId(`workflow-compare-${arenaRunId}`).count(),
@@ -863,15 +865,18 @@ try {
         0,
         "running workflow subagents must never appear in left sidebar",
       );
-      await page.getByTestId("docked-todo-tracker").waitFor({ state: "visible", timeout: 8_000 });
+      assert.equal(
+        await page.getByTestId("docked-todo-tracker").count(),
+        0,
+        "running workflow must not duplicate steps in docked-todo-tracker",
+      );
 
-      // Cancel directly via inline button -> transitions away from running & hides docked Todo
+      // Cancel directly via inline button -> transitions away from running
       await runningBlock.getByTestId(`cancel-workflow-${runningRunId}`).click();
       await waitUntil(
         async () => (await runningBlock.getAttribute("data-workflow-status")) === "cancelled",
         { timeoutMs: 10_000, label: "inline workflow cancelled" },
       );
-      await page.getByTestId("docked-todo-tracker").waitFor({ state: "detached", timeout: 8_000 });
 
       assert.equal(
         consoleErrors.length,
@@ -880,7 +885,7 @@ try {
       );
       assert.equal(pageErrors.length, 0, `unexpected page errors: ${pageErrors.join(" | ")}`);
 
-      return `completed=${arenaRunId} & running=${runningRunId} rendered inline (0 sidebar clutter), docked Todo tracked & auto-hid on cancel`;
+      return `completed=${arenaRunId} & running=${runningRunId} rendered inline (0 sidebar clutter, 0 preset/docked duplication)`;
     },
   );
 } finally {

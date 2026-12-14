@@ -1,14 +1,10 @@
 "use client";
 
-import { type ComponentPropsWithoutRef, memo, useEffect, useMemo, useState } from "react";
+import { type ComponentPropsWithoutRef, memo, useMemo, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type {
-  DeskTurnToolReceipt,
-  RewindCheckpointMode,
-  UserMessage,
-} from "../../contracts/index.js";
+import type { RewindCheckpointMode, UserMessage } from "../../contracts/index.js";
 import type { DeskRewindPreview } from "../state/desk-api.js";
 import type { StreamBlock } from "../state/desk-view-model.js";
 import {
@@ -48,11 +44,6 @@ export interface StreamMessageBlockCallbacks {
     checkpointId: string,
     options?: { mode?: RewindCheckpointMode; revertMemoryIds?: readonly string[] },
   ) => Promise<void>;
-  readonly onForkCheckpoint: (input: {
-    checkpointId: string;
-    name?: string;
-    prompt?: string;
-  }) => Promise<unknown>;
 }
 
 function createMarkdownComponents(
@@ -116,9 +107,11 @@ function isLongUserText(text: string): boolean {
 }
 
 function UserTurnView({
+  blockKey,
   msg,
   highlighted,
 }: {
+  readonly blockKey: string;
   readonly msg: UserMessage;
   readonly highlighted: boolean;
 }) {
@@ -129,6 +122,7 @@ function UserTurnView({
     return (
       <div
         id={`msg-${msg.id}`}
+        data-block-key={blockKey}
         data-message-id={msg.id}
         data-sender-kind={msg.senderKind}
         data-still="true"
@@ -151,6 +145,7 @@ function UserTurnView({
   return (
     <div
       id={`msg-${msg.id}`}
+      data-block-key={blockKey}
       data-message-id={msg.id}
       data-sender-kind={senderKindAttr}
       data-still="true"
@@ -169,6 +164,7 @@ function UserTurnView({
         <FoldedEnvelopesDisclosure envelopes={classified.envelopes} />
         {classified.text ? (
           <div
+            data-quote-zone="stream"
             data-collapsed={showFold && !expanded ? "" : undefined}
             className="desk-smb__user-text"
           >
@@ -193,53 +189,13 @@ function UserTurnView({
   );
 }
 
-function normRelPath(raw: string): string {
-  return raw
-    .replace(/\\/g, "/")
-    .replace(/^\.?\//, "")
-    .trim();
-}
-
-function receiptTouchesPath(r: DeskTurnToolReceipt, target: string): boolean {
-  if (!target) return false;
-  if (r.targetPath && normRelPath(r.targetPath) === target) return true;
-  if (r.argsSummary && normRelPath(r.argsSummary).includes(target)) return true;
-  if (r.argsJson && normRelPath(r.argsJson).includes(target)) return true;
-  return false;
-}
-
-function resolveHighlightedReceiptIds(
-  receipts: readonly DeskTurnToolReceipt[],
-  forceExpand: boolean,
-  targetPath: string | null,
-  checkpointFiles: readonly { readonly path: string }[],
-): ReadonlySet<string> {
-  const matched = new Set<string>();
-  if (!forceExpand || receipts.length === 0) return matched;
-  const normTarget = targetPath ? normRelPath(targetPath) : "";
-  if (normTarget) {
-    for (const r of receipts) {
-      if (receiptTouchesPath(r, normTarget)) matched.add(r.receiptId);
-    }
-  }
-  if (matched.size === 0 && checkpointFiles.length > 0) {
-    const cpPaths = checkpointFiles.map((f) => normRelPath(f.path)).filter(Boolean);
-    for (const r of receipts) {
-      if (cpPaths.some((p) => receiptTouchesPath(r, p))) matched.add(r.receiptId);
-    }
-  }
-  return matched;
-}
-
 function ExecutionUnitView({
   block,
   highlighted,
-  autoOpenRewindNonce,
   callbacks,
 }: {
   readonly block: Extract<StreamBlock, { kind: "execution_unit" }>;
   readonly highlighted: boolean;
-  readonly autoOpenRewindNonce?: number | undefined;
   readonly callbacks: StreamMessageBlockCallbacks;
 }) {
   const [execOpen, setExecOpen] = useState(false);
@@ -256,7 +212,9 @@ function ExecutionUnitView({
   return (
     <div
       id={`msg-${msgId}`}
+      data-block-key={block.key}
       data-message-id={msgId}
+      data-checkpoint-id={block.checkpointAnchor?.checkpoint.id}
       data-worker-id={block.dispatch?.workerSessionId}
       data-has-updates={block.updates ? "true" : "false"}
       data-still="true"
@@ -321,11 +279,9 @@ function ExecutionUnitView({
         <CheckpointAnchorBar
           anchor={block.checkpointAnchor}
           busyActionId={callbacks.busyActionId}
-          autoOpenRewindNonce={autoOpenRewindNonce}
           onInspectFile={callbacks.onInspectFile}
           onPreviewRewind={callbacks.onPreviewRewind}
           onConfirmRewind={callbacks.onConfirmRewind}
-          onForkCheckpoint={callbacks.onForkCheckpoint}
         />
       ) : null}
     </div>
@@ -335,37 +291,13 @@ function ExecutionUnitView({
 export const StreamMessageBlock = memo(function StreamMessageBlock({
   block,
   highlighted,
-  forceExpandTools,
-  highlightTargetPath,
-  autoOpenRewindNonce,
   callbacks,
 }: {
   readonly block: Exclude<StreamBlock, { kind: "workflow_run" } | { kind: "settled_choice" }>;
   readonly highlighted: boolean;
-  readonly forceExpandTools: boolean;
-  readonly highlightTargetPath: string | null;
-  readonly autoOpenRewindNonce?: number | undefined;
   readonly callbacks: StreamMessageBlockCallbacks;
 }) {
   const [thinkingOpen, setThinkingOpen] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(forceExpandTools);
-
-  useEffect(() => {
-    if (forceExpandTools) setToolsOpen(true);
-  }, [forceExpandTools]);
-
-  const matchedReceiptIds = useMemo(
-    () =>
-      block.kind === "assistant_turn"
-        ? resolveHighlightedReceiptIds(
-            block.toolReceipts,
-            forceExpandTools,
-            highlightTargetPath,
-            block.checkpointAnchor?.checkpoint.files ?? [],
-          )
-        : new Set<string>(),
-    [block, forceExpandTools, highlightTargetPath],
-  );
 
   const mdComponents = useMemo(
     () => createMarkdownComponents(callbacks.topicId, callbacks.onInspectFile),
@@ -390,12 +322,7 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
     return (
       <>
         {styleTag}
-        <ExecutionUnitView
-          block={block}
-          highlighted={highlighted}
-          autoOpenRewindNonce={autoOpenRewindNonce}
-          callbacks={callbacks}
-        />
+        <ExecutionUnitView block={block} highlighted={highlighted} callbacks={callbacks} />
       </>
     );
   }
@@ -403,7 +330,7 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
     return (
       <>
         {styleTag}
-        <UserTurnView msg={block.message} highlighted={highlighted} />
+        <UserTurnView blockKey={block.key} msg={block.message} highlighted={highlighted} />
       </>
     );
   }
@@ -417,7 +344,9 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
   return (
     <div
       id={`msg-${msg.id}`}
+      data-block-key={block.key}
       data-message-id={msg.id}
+      data-checkpoint-id={checkpointAnchor?.checkpoint.id}
       data-sender-kind={msg.senderKind}
       data-run-id={msg.runId}
       data-still="true"
@@ -445,14 +374,8 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
       ) : null}
 
       {toolReceipts.length > 0 ? (
-        <ToolCallGroup
-          open={toolsOpen}
-          onOpenChange={setToolsOpen}
-          durationMs={durationMs}
-          testId={`tool-group-${msg.runId}`}
-        >
+        <ToolCallGroup durationMs={durationMs} testId={`tool-group-${msg.runId}`}>
           {toolReceipts.map((r) => {
-            const isMatched = matchedReceiptIds.has(r.receiptId);
             const display = formatToolReceiptDisplay(r);
             return (
               <ToolCallCard
@@ -466,8 +389,6 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
                 args={r.argsJson}
                 result={r.outputPreview}
                 durationMs={r.durationMs}
-                defaultOpen={isMatched}
-                highlighted={isMatched}
               />
             );
           })}
@@ -478,7 +399,7 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
 
       <FoldedEnvelopesDisclosure envelopes={assistantExtracted.envelopes} />
 
-      <div className="desk-prose">
+      <div data-quote-zone="stream" className="desk-prose">
         <Markdown components={mdComponents} remarkPlugins={[remarkGfm, remarkBreaks]}>
           {stripProtocolIds(assistantExtracted.mainText)}
         </Markdown>
@@ -488,11 +409,9 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
         <CheckpointAnchorBar
           anchor={checkpointAnchor}
           busyActionId={callbacks.busyActionId}
-          autoOpenRewindNonce={autoOpenRewindNonce}
           onInspectFile={callbacks.onInspectFile}
           onPreviewRewind={callbacks.onPreviewRewind}
           onConfirmRewind={callbacks.onConfirmRewind}
-          onForkCheckpoint={callbacks.onForkCheckpoint}
         />
       ) : null}
 

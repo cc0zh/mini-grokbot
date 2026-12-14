@@ -58,6 +58,8 @@ export function CodeBlock({
       </div>
       <div
         ref={bodyRef}
+        data-quote-zone="file"
+        data-quote-path={filename}
         className="ui-cbkc__body desk-scroll"
         style={maxHeight != null ? { maxHeight: `${maxHeight}px` } : undefined}
       >

@@ -64,7 +64,7 @@ export function SubagentStepsDisclosure({
               onClick={() => setOpenId((cur) => (cur === sub.threadId ? null : sub.threadId))}
               className="desk-smb__sub-head"
             >
-              <Badge tone="outline">{sub.mode === "scout" ? "只读探子" : "子短工"}</Badge>
+              <Badge tone="outline">{sub.mode === "scout" ? "调研" : "执行"}</Badge>
               <span className="desk-smb__sub-name">{sub.name}</span>
               <span className="desk-smb__sub-sum">{sub.summary || sub.status}</span>
               <span>{open ? "▾" : "▸"}</span>
@@ -96,6 +96,42 @@ export function SubagentStepsDisclosure({
   );
 }
 
+export function HandoffDivider({ summary }: { readonly summary: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div data-testid="handoff-divider" className="desk-hod">
+      <style href="ui-desk-handoff-divider" precedence="default">
+        {handoffCss}
+      </style>
+      <div className="desk-hod__line">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid="handoff-divider-toggle"
+          onClick={() => setExpanded((cur) => !cur)}
+          className="desk-hod__btn"
+        >
+          <span>上下文已交接压缩 · 查看保留摘要 {expanded ? "▴" : "▾"}</span>
+        </button>
+      </div>
+      {expanded ? (
+        <pre data-testid="handoff-summary-content" className="desk-hod__summary desk-scroll">
+          {stripProtocolIds(stripInternalTaskJargon(summary))}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+const handoffCss = /* css */ `
+.desk-hod { display: flex; flex-direction: column; gap: 6px; padding: 2px 0; }
+.desk-hod__line { display: flex; align-items: center; gap: 10px; }
+.desk-hod__line::before, .desk-hod__line::after { content: ""; flex: 1; height: 0.5px; background: var(--aui-border-strong); }
+.desk-hod__btn { flex: none; padding: 1px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.desk-hod__btn:hover { color: var(--aui-ink); }
+.desk-hod__summary { margin: 0 auto; width: 100%; max-height: 180px; padding: 8px 11px; border-radius: 8px; background: var(--aui-subtle); font-family: var(--aui-font); font-size: 12px; line-height: 1.5; color: var(--aui-muted); white-space: pre-wrap; overflow: auto; }
+`;
+
 export function RewoundBranchFold({ messages }: { readonly messages: readonly Message[] }) {
   const [expanded, setExpanded] = useState(false);
   return (
@@ -108,7 +144,7 @@ export function RewoundBranchFold({ messages }: { readonly messages: readonly Me
         className="desk-smb__rewound-head"
       >
         <span>{expanded ? "▾" : "▸"}</span>
-        <span>已回退历史旁支（{messages.length} 条记录，不再进入模型上下文）</span>
+        <span>已回退的历史记录（{messages.length} 条，不计入上下文）</span>
       </button>
       {expanded ? (
         <div className="desk-smb__rewound-list">
