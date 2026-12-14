@@ -599,9 +599,13 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         workflowRunId: loaded.workflowRunId,
         askRequest: null,
       };
-      const turnLeadingSkills = SkillPolicy.parseLeadingSkillInvocations(turn.inputText).skillNames;
-      if (turnLeadingSkills.length > 0) {
-        ctx.skillSessions?.assignSkills(loaded.worker.id, turnLeadingSkills);
+      if (turn.ownerKind === "human") {
+        const turnLeadingSkills = SkillPolicy.parseLeadingSkillInvocations(
+          turn.inputText,
+        ).skillNames;
+        if (turnLeadingSkills.length > 0) {
+          ctx.skillSessions?.assignSkills(loaded.worker.id, turnLeadingSkills);
+        }
       }
       const dataSkills = prepareDataTurnSkills(ctx.skillSessions, {
         threadId: loaded.worker.id,

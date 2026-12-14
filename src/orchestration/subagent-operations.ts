@@ -392,7 +392,6 @@ export function spawnSubagentOp(
 
   const inheritedSubagentSkills = SkillPolicy.mergeSkillNames(
     ctx.skillSessions?.getAssignedSkills(checked.parent.id),
-    SkillPolicy.parseLeadingSkillInvocations(params.input.prompt).skillNames,
   );
   if (inheritedSubagentSkills.length > 0) {
     ctx.skillSessions?.assignSkills(provisioned.childThreadId, inheritedSubagentSkills);
