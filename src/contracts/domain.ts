@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { skillNameListSchema } from "./skill-schemas.js";
 import {
   AGENT_TYPE_IDS,
   type AgentType,
@@ -382,6 +383,7 @@ export const approvalDispatchPayloadSchema = z.strictObject({
   originMessageId: z.string().optional(),
   originText: z.string().optional(),
   summary: z.string().optional(),
+  skills: skillNameListSchema.optional(),
 });
 
 export const needDecisionPayloadSchema = z.strictObject({

@@ -262,6 +262,10 @@ function dispatchTaskNodeEffect(
     return targetId;
   });
 
+  if (node.skills && node.skills.length > 0) {
+    ctx.skillSessions?.assignSkills(workerId, node.skills);
+  }
+
   const basePrompt = effect.promptOverride ?? node.promptTemplate;
   const promptWithFeedback = effect.promptFeedback
     ? `${basePrompt}\n\n[门禁/复核打回反馈，请修复以下实证问题后重试]\n${effect.promptFeedback.slice(0, 1200)}`

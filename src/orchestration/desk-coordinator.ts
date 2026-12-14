@@ -21,6 +21,7 @@ import type {
   DeskWorkerSummary,
   MemoryScope,
   SecretarySession,
+  SkillRuntimePort,
   SnapshotStatus,
   Topic,
   UpdateTopicBody,
@@ -89,6 +90,7 @@ import {
   updateScheduleOp,
 } from "./schedule-runner.js";
 import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
+import { SkillSessionManager } from "./skill-sessions.js";
 import {
   dropSnapshotSubtreeOp,
   type ForkSnapshotInput,
@@ -125,6 +127,7 @@ export class DeskCoordinator {
   private readonly scheduleRunner: ScheduleRunner;
   private readonly taskWatchdog: TaskWatchdog;
   private readonly memoryCompactor: MemoryCompactionRunner;
+  private readonly skillSessions = new SkillSessionManager();
   private readonly ctx: DeskRuntimeContext;
   private readonly engine: SessionTurnEngine;
 
@@ -136,6 +139,7 @@ export class DeskCoordinator {
     private readonly defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
     traceDir: string | null = null,
     workspaceHooks?: WorkspaceToolHooks,
+    skillRuntime?: SkillRuntimePort,
   ) {
     this.store = new DeskStore(db, traceDir, env);
     this.ctx = {
@@ -147,6 +151,8 @@ export class DeskCoordinator {
       defaultWorkspacesDir: this.defaultWorkspacesDir,
       liveHandles: this.liveHandles,
       ...(workspaceHooks ? { workspaceHooks } : {}),
+      ...(skillRuntime ? { skillRuntime } : {}),
+      skillSessions: this.skillSessions,
       createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,
       readWatchdogLimits: () => resolveWatchdogLimitsFromEnv(this.env),
@@ -225,8 +231,8 @@ export class DeskCoordinator {
     });
   }
 
-  dispatchWorker = (input: Parameters<typeof dispatchWorker>[1]) =>
-    dispatchWorker(this.store, input, {
+  dispatchWorker = (input: Parameters<typeof dispatchWorker>[1]) => {
+    const res = dispatchWorker(this.store, input, {
       activeRunThreadIds: this.store.transaction(
         () => this.store.listActiveRunThreadIds(),
         "BEGIN",
@@ -237,6 +243,11 @@ export class DeskCoordinator {
       ),
       focusLeaseActive: this.isTopicFocusLeaseActive(input.topicId),
     });
+    if (res.accepted && input.skills && input.skills.length > 0) {
+      this.skillSessions.assignSkills(res.workerSessionId, input.skills);
+    }
+    return res;
+  };
 
   recordWorkerReceipt = (
     workerSessionId: string,

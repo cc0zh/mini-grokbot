@@ -135,6 +135,7 @@ function buildWorkspaceToolContext(
   collector: WorkspaceObservationCollector,
   externalTape: ExternalTapeResolver | undefined,
   traceCollector: TurnTraceCollector | undefined,
+  activatedGlobalSkillDirs?: Set<string>,
 ): Partial<ToolContext> {
   const unbound = { ok: false, code: "workspace_not_bound" };
   const stale = { ok: false, code: "stale_epoch" };
@@ -184,13 +185,18 @@ function buildWorkspaceToolContext(
       };
       const res = await runTappedProjectScript(
         scriptInput,
-        async () =>
-          workspaceHooks
-            ? workspaceHooks.runProjectScript(scriptRoot, {
-                ...scriptInput,
-                signal,
-              })
-            : unbound,
+        async () => {
+          if (!workspaceHooks) return unbound;
+          const skillDirs =
+            activatedGlobalSkillDirs && activatedGlobalSkillDirs.size > 0
+              ? [...activatedGlobalSkillDirs]
+              : undefined;
+          return workspaceHooks.runProjectScript(scriptRoot, {
+            ...scriptInput,
+            signal,
+            ...(skillDirs ? { activatedGlobalSkillDirs: skillDirs } : {}),
+          });
+        },
         externalTape,
         traceCollector,
       );
@@ -282,6 +288,7 @@ function bindGatedTurnTools(params: {
       collector,
       externalTape,
       request.traceCollector,
+      toolSpec.activatedGlobalSkillDirs,
     ),
     ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
     ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
@@ -313,6 +320,10 @@ function assembleEnvelopeForSpec(params: {
       ...(promptSpec.silentUpdates.length > 0 ? { silentUpdates: promptSpec.silentUpdates } : {}),
       currentText: promptSpec.inputText,
       isUpdatesTurn: promptSpec.isUpdatesTurn,
+      ...(promptSpec.availableSkillsXml
+        ? { availableSkillsXml: promptSpec.availableSkillsXml }
+        : {}),
+      ...(promptSpec.loadedSkills ? { loadedSkills: promptSpec.loadedSkills } : {}),
       systemPrompt,
       tools,
       contextWindow: model.contextWindow,
@@ -341,6 +352,11 @@ function assembleEnvelopeForSpec(params: {
       ? { recentCheckpoints: promptSpec.recentCheckpoints }
       : {}),
     currentTask: promptSpec.inputText,
+    ...(promptSpec.availableSkillsXml ? { availableSkillsXml: promptSpec.availableSkillsXml } : {}),
+    ...(promptSpec.loadedSkills ? { loadedSkills: promptSpec.loadedSkills } : {}),
+    ...(promptSpec.activatedGlobalSkillDirs
+      ? { activatedGlobalSkillDirs: promptSpec.activatedGlobalSkillDirs }
+      : {}),
     topicMeta: {
       topicId: promptSpec.topic.id,
       topicTitle: promptSpec.topic.title,

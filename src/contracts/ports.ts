@@ -27,6 +27,12 @@ import type {
   ToolReceiptReplayRow,
   WorkerAskInput,
 } from "./receipt-schemas.js";
+import type {
+  ActivateSkillInput,
+  ActivateSkillResult,
+  DiscoveredSkillMeta,
+  FrozenSkillCatalog,
+} from "./skill-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "./workflow-schemas.js";
 import type { SnapshotSandboxMode, TaskLifecycleMode } from "./workspace-schemas.js";
@@ -160,6 +166,24 @@ export interface DispatchedWorkerRecord {
   prompt: string;
 }
 
+export interface SkillRuntimePort {
+  resolveControlPlaneCatalog(input: {
+    workspaceRoots: readonly string[];
+    budgetTokens?: number;
+  }): FrozenSkillCatalog;
+  resolveDataPlaneCatalog(input: {
+    workspaceRoot: string | null;
+    assignedSkills?: readonly string[];
+    budgetTokens?: number;
+  }): FrozenSkillCatalog;
+  activateSkill(input: {
+    catalog: FrozenSkillCatalog;
+    name: string;
+    resourcePath?: string;
+    activatedGlobalSkillDirs: Set<string>;
+  }): ActivateSkillResult;
+}
+
 export interface ControlPlaneToolHandlers {
   createTopic(input: { title: string; workspacePath?: string; autoDispatch?: boolean }): unknown;
   dispatchWorker(input: {
@@ -175,6 +199,7 @@ export interface ControlPlaneToolHandlers {
     originSessionId?: string;
     originMessageId?: string;
     originText?: string;
+    skills?: readonly string[];
     extraPayload?: Partial<ApprovalDispatchPayload>;
   }): DispatchWorkerResult;
   stopWorker(input: { workerSessionId: string; dismiss?: boolean }): unknown;
@@ -220,6 +245,7 @@ export interface ControlPlaneToolHandlers {
     branches?: string[];
     maxBounces?: number;
     args?: Record<string, unknown>;
+    skills?: readonly string[];
   }): unknown;
   cancelWorkflow?(input: { workflowRunId: string }): unknown;
   resumeWorkflow?(input: { workflowRunId: string }): unknown;
@@ -235,6 +261,7 @@ export interface DataPlaneToolHandlers {
   }): unknown;
   memoryRead(input: { id: string }): unknown;
   inspectReceipt?(input: InspectReceiptInput): unknown;
+  activateSkill?(input: ActivateSkillInput): ActivateSkillResult;
   ask?(input: WorkerAskInput): {
     accepted: boolean;
     route: "secretary_relay" | "human_attention";
@@ -297,6 +324,7 @@ export interface WorkspaceToolHooks {
       signal?: AbortSignal;
       executionRootDir?: string | null;
       maxConcurrentExecs?: number;
+      activatedGlobalSkillDirs?: readonly string[];
     },
   ): Promise<unknown> | unknown;
 }
@@ -338,6 +366,7 @@ export type TurnToolBindingSpec =
       sandboxMode?: SnapshotSandboxMode;
       callerDepth?: number;
       allowedPacks?: readonly CapabilityPackId[] | null;
+      activatedGlobalSkillDirs?: Set<string>;
       onExecStart?(): void;
       onExecEnd?(): void;
       resolveTargetTopicId?(toolName: string, args: unknown): string | undefined;
@@ -353,6 +382,8 @@ export type TurnPromptContextSpec =
       silentUpdates: readonly DeskQueuedUpdate[];
       isUpdatesTurn: boolean;
       inputText: string;
+      availableSkillsXml?: string;
+      loadedSkills?: readonly DiscoveredSkillMeta[];
     }
   | {
       plane: "data";
@@ -366,6 +397,9 @@ export type TurnPromptContextSpec =
       recentCheckpoints: readonly RawCheckpointRelay[];
       staleReads?: readonly StaleReadNotice[];
       inputText: string;
+      availableSkillsXml?: string;
+      loadedSkills?: readonly DiscoveredSkillMeta[];
+      activatedGlobalSkillDirs?: Set<string>;
     };
 
 export interface EmpiricalTurnEvidence {

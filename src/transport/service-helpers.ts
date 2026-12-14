@@ -96,6 +96,7 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
         timeoutMs?: number;
         signal?: AbortSignal;
         executionRootDir?: string | null;
+        activatedGlobalSkillDirs?: readonly string[];
       },
     ) => {
       const execRoot =
@@ -106,6 +107,9 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
         ...(input.args ? { args: input.args } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.activatedGlobalSkillDirs
+          ? { activatedGlobalSkillDirs: input.activatedGlobalSkillDirs }
+          : {}),
         env,
       });
       if (execRoot && isBoundWorkspaceDir(execRoot) && result.code !== "workspace_not_bound") {

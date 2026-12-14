@@ -15,6 +15,7 @@ import {
   DESK_UPDATES_OPEN_TAG,
   type DeskQueuedUpdate,
   type DeskSituationSnapshot,
+  type DiscoveredSkillMeta,
   escapePromptData,
   estimateTextTokens,
   type MemoryCompactionDistillRequest,
@@ -40,6 +41,7 @@ import {
   WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
+import { expandLeadingSkillsForPrompt } from "./skill-loader.js";
 
 export { WORKER_SYSTEM_PROMPT };
 
@@ -276,6 +278,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 - 复用同主题已有 Worker：派发前先检查 <desk-situation> 中目标 Topic 是否已有同角色的 idle 或 done Worker；若为同主题后续追问、修订或增量交付，优先在 dispatch_worker 中传入该 workerSessionId 复用其既有上下文与进度，避免每次新建空会话（只读 scout 会话不可复用执行写任务）。
 - 运行中改向优先用 steer_worker：若目标 Worker 当前处于 running 状态需要补充要求、纠偏或中场改向，优先调用 steer_worker(workerSessionId, instruction) 将新指令直接注入运行中会话，严禁动辄 stop_worker 后重派新 Worker。
 - 调用 dispatch_worker 时，提供 brief（≤30 字的一句话人话意图）和 prompt（忠实转达任务目标、消解后的上下文与硬约束；未通过回执看见仓库实证前，不替数据面预写代码级微观实现）。省略 requiresApproval 以遵循主题的 autoDispatch 策略；高风险或不可逆变更显式设 requiresApproval: true。
+- 若 <available_skills> 列出了匹配任务的可复用技能，可在 dispatch_worker / dispatch_workflow 中通过 skills 参数显式指派技能名列表。
 - 如需取消或恢复工作流，可从 <desk-situation> 中的 <workflow id="..." status="..." stoppedByUser="..." /> 读取 workflow id 调用 cancel_workflow / resume_workflow；若 stoppedByUser="true"，严禁擅自重跑或恢复。
 - 派活前先查看目标 <topic ... coworkers="N/5"> 在编名额：若同主题驻场同事已达上限（5/5），优先复用已有 idle/done 同事，或经用户确认后调用 dismiss_coworker 释放名额再新开。
 
@@ -454,6 +457,7 @@ export interface PromptEnvelopeSpec {
   };
   readonly includeRuleDetails: boolean;
   readonly memoryIndexXml?: string;
+  readonly availableSkillsXml?: string;
   readonly handoffSummary?: string | null;
   readonly history: readonly Message[];
   readonly roleLabels: { user: string; assistant: string };
@@ -467,6 +471,7 @@ export interface PromptEnvelopeSpec {
 export interface AssembledPromptEnvelope {
   readonly hardRulesXml: string;
   readonly memoryIndexXml: string;
+  readonly availableSkillsXml: string;
   readonly handoffXml: string;
   readonly stablePrefix: string;
   readonly promptMessage: string;
@@ -485,10 +490,13 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
     includeDetail: spec.includeRuleDetails,
   });
   const memoryIndexXml = spec.memoryIndexXml?.trim() ?? "";
+  const availableSkillsXml = spec.availableSkillsXml?.trim() ?? "";
   const handoffXml = spec.handoffSummary?.trim()
     ? `<handoff-summary>\n${escapePromptData(spec.handoffSummary.trim())}\n</handoff-summary>`
     : "";
-  const stablePrefix = [hardRulesXml, memoryIndexXml, handoffXml].filter(Boolean).join("\n");
+  const stablePrefix = [hardRulesXml, memoryIndexXml, availableSkillsXml, handoffXml]
+    .filter(Boolean)
+    .join("\n");
   const promptMessage = spec.tailBlocks.filter(Boolean).join("\n");
   const baseEnvelope = [
     stablePrefix,
@@ -540,6 +548,7 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
   return {
     hardRulesXml,
     memoryIndexXml,
+    availableSkillsXml,
     handoffXml,
     stablePrefix,
     promptMessage,
@@ -580,6 +589,8 @@ export function buildSecretaryUserPrompt(input: {
   hardRules?: { global: readonly MemoryItem[]; topic: readonly MemoryItem[] };
   currentText: string;
   isUpdatesTurn?: boolean;
+  availableSkillsXml?: string;
+  loadedSkills?: readonly DiscoveredSkillMeta[];
   systemPrompt: string;
   tools: readonly { name: string; description: string; parameters: unknown }[];
   contextWindow: number;
@@ -605,19 +616,26 @@ export function buildSecretaryUserPrompt(input: {
     Boolean(input.isUpdatesTurn) ||
     (trimmedReq.startsWith(DESK_UPDATES_OPEN_TAG) && trimmedReq.endsWith(DESK_UPDATES_CLOSE_TAG));
   const runtimeDateXml = `<runtime-context currentDate="${formatLocalDateYmd()}" />`;
+  const expanded = isUpdatesPayload
+    ? { skillBlocks: [] as readonly string[], displayText: input.currentText }
+    : expandLeadingSkillsForPrompt({
+        text: input.currentText,
+        ...(input.loadedSkills ? { loadedSkills: input.loadedSkills } : {}),
+      });
   const requestSection = isUpdatesPayload
     ? trimmedReq
-    : `<request>${escapePromptData(input.currentText)}</request>`;
+    : `<request>${escapePromptData(expanded.displayText)}</request>`;
 
   const envelope = assemblePromptEnvelope({
     systemPrompt: input.systemPrompt,
     tools: input.tools,
     ...(input.hardRules ? { hardRules: input.hardRules } : {}),
     includeRuleDetails: false,
+    ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
     ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
     history: input.history,
     roleLabels: { user: "user", assistant: "secretary" },
-    tailBlocks: [situationXml, silentXml, runtimeDateXml, requestSection],
+    tailBlocks: [situationXml, silentXml, runtimeDateXml, ...expanded.skillBlocks, requestSection],
     contextWindow: input.contextWindow,
     ...(input.historyTokenBudgetOverride !== undefined
       ? { historyTokenBudgetOverride: input.historyTokenBudgetOverride }
@@ -658,6 +676,9 @@ export function buildWorkerUserPrompt(input: {
     createdAt: string;
   }>;
   currentTask: string;
+  availableSkillsXml?: string;
+  loadedSkills?: readonly DiscoveredSkillMeta[];
+  activatedGlobalSkillDirs?: Set<string>;
   topicMeta?: {
     topicId: string;
     topicTitle: string;
@@ -686,7 +707,14 @@ export function buildWorkerUserPrompt(input: {
         ...input.topicMeta,
       })
     : `<runtime-context currentDate="${formatLocalDateYmd()}">面向用户展示的结论与说明请使用平实日常中文，避免内部术语与编号，并聚焦核心交付物直接完成。</runtime-context>`;
-  const taskSection = `<task>${escapePromptData(input.currentTask)}</task>`;
+  const expanded = expandLeadingSkillsForPrompt({
+    text: input.currentTask,
+    ...(input.loadedSkills ? { loadedSkills: input.loadedSkills } : {}),
+    ...(input.activatedGlobalSkillDirs
+      ? { activatedGlobalSkillDirs: input.activatedGlobalSkillDirs }
+      : {}),
+  });
+  const taskSection = `<task>${escapePromptData(expanded.displayText)}</task>`;
 
   const envelope = assemblePromptEnvelope({
     systemPrompt: input.systemPrompt,
@@ -694,10 +722,17 @@ export function buildWorkerUserPrompt(input: {
     ...(input.hardRules ? { hardRules: input.hardRules } : {}),
     includeRuleDetails: true,
     ...(memoryIndexXml ? { memoryIndexXml } : {}),
+    ...(input.availableSkillsXml ? { availableSkillsXml: input.availableSkillsXml } : {}),
     ...(input.handoffSummary ? { handoffSummary: input.handoffSummary } : {}),
     history: input.history,
     roleLabels: { user: "user", assistant: "worker" },
-    tailBlocks: [checkpointsXml, staleReadsXml, workerContextXml, taskSection],
+    tailBlocks: [
+      checkpointsXml,
+      staleReadsXml,
+      workerContextXml,
+      ...expanded.skillBlocks,
+      taskSection,
+    ],
     ...(input.replayReceipts ? { replayReceipts: input.replayReceipts } : {}),
     contextWindow: input.contextWindow,
     ...(input.historyTokenBudgetOverride !== undefined

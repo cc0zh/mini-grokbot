@@ -13,6 +13,7 @@ import type {
   WorkflowTriggerSource,
   WorkflowValidationError,
 } from "../contracts/index.js";
+import { SkillPolicy } from "../governance/skill-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import { WORKFLOW_PRESETS } from "../governance/workflow-presets.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
@@ -47,6 +48,8 @@ export interface DispatchWorkflowInput {
   readonly originMessageId?: string | null;
   readonly triggerSource?: WorkflowTriggerSource;
   readonly scheduleId?: string | null;
+  readonly skills?: readonly string[];
+  readonly inheritedSkills?: readonly string[];
 }
 
 function buildPresetArgsFromInput(
@@ -129,7 +132,23 @@ export function dispatchWorkflowOp(
     };
   }
 
-  const validation = WorkflowKernel.validateBlueprint(resolved.blueprint, topic.capabilityPackIds);
+  const inheritedSkills = SkillPolicy.mergeSkillNames(input.inheritedSkills, input.skills);
+  const blueprint: WorkflowBlueprint =
+    inheritedSkills.length > 0
+      ? {
+          ...resolved.blueprint,
+          nodes: resolved.blueprint.nodes.map((node) =>
+            node.kind === "task"
+              ? {
+                  ...node,
+                  skills: SkillPolicy.mergeSkillNames(inheritedSkills, node.skills),
+                }
+              : node,
+          ),
+        }
+      : resolved.blueprint;
+
+  const validation = WorkflowKernel.validateBlueprint(blueprint, topic.capabilityPackIds);
   if (!validation.ok) return { status: 400, code: "invalid_request", errors: validation.errors };
 
   const baseManifest = snapshotBaselineBlobs(topic.workspacePath);
@@ -155,8 +174,8 @@ export function dispatchWorkflowOp(
       presetSource: resolved.presetSource,
       triggerSource: input.triggerSource ?? "manual",
       scheduleId: input.scheduleId ?? null,
-      title: resolved.blueprint.title,
-      blueprint: resolved.blueprint,
+      title: blueprint.title,
+      blueprint,
       status: "running",
     });
     return {
@@ -165,8 +184,8 @@ export function dispatchWorkflowOp(
     };
   });
 
-  const entryNode = resolved.blueprint.nodes.find(
-    (n): n is WorkflowNode => n.nodeId === resolved.blueprint.entryNodeId,
+  const entryNode = blueprint.nodes.find(
+    (n): n is WorkflowNode => n.nodeId === blueprint.entryNodeId,
   );
   const initialEffects: WorkflowEffect[] =
     entryNode?.kind === "task"

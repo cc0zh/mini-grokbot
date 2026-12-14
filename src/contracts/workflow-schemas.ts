@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { CapabilityPackId, WorkerReceipt } from "./domain.js";
+import { skillNameListSchema } from "./skill-schemas.js";
 import { type AgentType, agentTypeSchema, capabilityPackIdSchema } from "./tool-catalog.js";
 import {
   type CheckpointFileChange,
@@ -108,6 +109,7 @@ export const workflowTaskNodeSchema = z.strictObject({
   sandboxMode: snapshotSandboxModeSchema.optional(),
   sessionSlot: workflowSessionSlotSchema.optional(),
   writeScope: z.array(nonblankText).max(32).optional(),
+  skills: skillNameListSchema.optional(),
 });
 
 export const workflowVerifyGateNodeSchema = z.strictObject({
@@ -518,4 +520,5 @@ export interface WorkflowPresetBuildArgs {
   readonly capabilityPacks?: readonly CapabilityPackId[];
   readonly args?: Readonly<Record<string, unknown>>;
   readonly agentType?: AgentType;
+  readonly skills?: readonly string[];
 }

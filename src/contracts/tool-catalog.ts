@@ -393,6 +393,16 @@ export const TOOL_CATALOG = Object.freeze({
     allowedAgentTypes: ["general", "worker"] as const,
     forbidInWorkflowNode: true,
   }),
+  activate_skill: Object.freeze({
+    id: "activate_skill",
+    label: "加载技能指令",
+    risk: "read",
+    executionMode: "parallel",
+    progressPhrase: "正在加载技能说明",
+    detailField: "name",
+    workerBuiltIn: true,
+    delegatedPolicy: "allow",
+  }),
 } satisfies Record<string, ToolCatalogEntry>);
 
 export type ToolCatalogMap = typeof TOOL_CATALOG;

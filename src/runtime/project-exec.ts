@@ -9,6 +9,7 @@ import {
   parseShellFreeArgv,
   TRAVERSAL_PATTERN,
 } from "../governance/exec-argv.js";
+import { isPathInsideActivatedSkillScripts } from "./skill-tools.js";
 
 export { canonicalizeExecArgv, parseShellFreeArgv };
 
@@ -100,14 +101,36 @@ function isPathInsideRoot(rootDir: string, candidateAbs: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-function validateTokenSafety(token: string, rootDir: string): ProjectExecResult["code"] | null {
-  if (!token || token.includes("\0")) return "invalid_command";
-  if (BLOCKED_DESK_PATTERN.test(token)) return "desk_meta_forbidden";
-  if (TRAVERSAL_PATTERN.test(token)) return "invalid_path";
-  if (path.isAbsolute(token) && !isPathInsideRoot(rootDir, token)) {
-    return "invalid_path";
+function isTokenRelativeSafe(token: string, rootDir: string): boolean {
+  let cur = path.resolve(rootDir, token);
+  while (!existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return true;
+    cur = parent;
   }
-  return null;
+  return isPathInsideRoot(rootDir, cur);
+}
+
+function validateCommandPreCheck(rawCmd: string): ProjectExecResult["code"] | null {
+  if (!rawCmd || rawCmd.includes("\0")) return "invalid_command";
+  if (BLOCKED_DESK_PATTERN.test(rawCmd)) return "desk_meta_forbidden";
+  return TRAVERSAL_PATTERN.test(rawCmd) ? "invalid_path" : null;
+}
+
+function validateTokenSafety(
+  token: string,
+  rootDir: string,
+  activatedGlobalSkillDirs?: readonly string[],
+): ProjectExecResult["code"] | null {
+  const pre = validateCommandPreCheck(token);
+  if (pre) return pre;
+  if (path.isAbsolute(token)) {
+    return isPathInsideRoot(rootDir, token) ||
+      isPathInsideActivatedSkillScripts(token, activatedGlobalSkillDirs)
+      ? null
+      : "invalid_path";
+  }
+  return /^[a-zA-Z]:/.test(token) || !isTokenRelativeSafe(token, rootDir) ? "invalid_path" : null;
 }
 
 interface ExecSemaphoreWaiter {
@@ -310,10 +333,51 @@ export function resolveWindowsNodeCliShim(input: {
   }
 }
 
+function resolveJsScriptInvocation(
+  rawBin: string,
+  argList: readonly string[],
+  activatedGlobalSkillDirs?: readonly string[],
+):
+  | { ok: true; execBin: string; execArgs: string[] }
+  | {
+      ok: false;
+      code: NonNullable<ProjectExecResult["code"]>;
+      message: string;
+    } {
+  if (path.isAbsolute(rawBin)) {
+    if (isPathInsideActivatedSkillScripts(rawBin, activatedGlobalSkillDirs)) {
+      return {
+        ok: true,
+        execBin: process.execPath,
+        execArgs: [realpathSync(rawBin), ...argList],
+      };
+    }
+    return {
+      ok: false,
+      code: "invalid_path",
+      message: "Blocked script path: invalid_path",
+    };
+  }
+  const norm = normalizeWorkspaceRelPath(rawBin);
+  if (!norm.ok) {
+    return {
+      ok: false,
+      code: norm.code,
+      message: `Blocked script path: ${norm.code}`,
+    };
+  }
+  return {
+    ok: true,
+    execBin: process.execPath,
+    execArgs: [norm.relPath, ...argList],
+  };
+}
+
 function resolveSafeInvocation(
   rawCommand: string,
   explicitArgs: readonly string[] | undefined,
   rootDir: string,
+  activatedGlobalSkillDirs?: readonly string[],
 ):
   | { ok: true; execBin: string; execArgs: string[]; extraNodePath?: string }
   | {
@@ -327,7 +391,7 @@ function resolveSafeInvocation(
   let argList: string[] = hasExplicitArgs ? [...explicitArgs] : [];
 
   if (!hasExplicitArgs) {
-    const preCheck = validateTokenSafety(trimmedCmd, rootDir);
+    const preCheck = validateCommandPreCheck(trimmedCmd);
     if (preCheck) {
       return {
         ok: false,
@@ -347,7 +411,7 @@ function resolveSafeInvocation(
     argList = parsed.argv.slice(1);
   }
 
-  const binViolation = validateTokenSafety(rawBin, rootDir);
+  const binViolation = validateTokenSafety(rawBin, rootDir, activatedGlobalSkillDirs);
   if (binViolation) {
     return {
       ok: false,
@@ -365,7 +429,7 @@ function resolveSafeInvocation(
   }
 
   for (const arg of argList) {
-    const argViolation = validateTokenSafety(arg, rootDir);
+    const argViolation = validateTokenSafety(arg, rootDir, activatedGlobalSkillDirs);
     if (argViolation) {
       return {
         ok: false,
@@ -376,19 +440,7 @@ function resolveSafeInvocation(
   }
 
   if (/\.(?:mjs|cjs|js)$/i.test(rawBin)) {
-    const norm = normalizeWorkspaceRelPath(rawBin);
-    if (!norm.ok) {
-      return {
-        ok: false,
-        code: norm.code,
-        message: `Blocked script path: ${norm.code}`,
-      };
-    }
-    return {
-      ok: true,
-      execBin: process.execPath,
-      execArgs: [norm.relPath, ...argList],
-    };
+    return resolveJsScriptInvocation(rawBin, argList, activatedGlobalSkillDirs);
   }
   if (baseBinName === "node" || baseBinName === "node.exe") {
     return { ok: true, execBin: process.execPath, execArgs: argList };
@@ -433,6 +485,7 @@ export async function runProjectScript(input: {
   maxConcurrentExecs?: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  activatedGlobalSkillDirs?: readonly string[];
 }): Promise<ProjectExecResult> {
   if (input.signal?.aborted) {
     return makeRejectedExecResult("Script execution aborted before start.");
@@ -452,7 +505,12 @@ export async function runProjectScript(input: {
     );
   }
 
-  const resolved = resolveSafeInvocation(input.command, input.args, effectiveRootDir);
+  const resolved = resolveSafeInvocation(
+    input.command,
+    input.args,
+    effectiveRootDir,
+    input.activatedGlobalSkillDirs,
+  );
   if (!resolved.ok) {
     return makeRejectedExecResult(resolved.message, resolved.code);
   }

@@ -47,6 +47,11 @@ import {
   type PreparedTaskCompletion,
   prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
+import {
+  collectControlWorkspaceRoots,
+  prepareControlTurnSkills,
+  prepareDataTurnSkills,
+} from "./skill-sessions.js";
 import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
@@ -250,6 +255,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           isUpdatesTurn,
           turn.claimedNotices,
         );
+        const workspaceRoots = collectControlWorkspaceRoots(ctx.store.listTopics(), focusTopicId);
         return {
           history: msgs,
           handoffSummary: handoff.handoffSummary,
@@ -257,6 +263,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           actorTopicId: null as string | null,
           topicTitle: null as string | null,
           callbackAllowances,
+          workspaceRoots,
         };
       }, "BEGIN");
 
@@ -264,6 +271,11 @@ function createControlPlaneRoleSpec(): RoleSpec {
         ? ctx.store.transaction(() => ctx.store.mailbox.claimSilentParentNotices(turn.threadId))
         : [];
       const situation = buildSituationSnapshotWithContext(ctx);
+      const controlSkillFields = prepareControlTurnSkills(ctx.skillSessions, {
+        threadId: turn.threadId,
+        workspaceRoots: loaded.workspaceRoots,
+        skillRuntime: ctx.skillRuntime,
+      });
       const allowDispatch = !isUpdatesTurn || Boolean(turn.allowNoticeRetryDispatch);
       const dispatchedWorkers: DispatchedWorkerRecord[] = [];
       const controlTools = buildControlPlaneToolBindings(
@@ -293,6 +305,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           silentUpdates,
           isUpdatesTurn,
           inputText: turn.inputText,
+          ...controlSkillFields,
         },
         toolSpec: {
           plane: "control",
@@ -430,6 +443,7 @@ function buildDataTurnToolSpec(
   workflowNodeId: string | null,
   writeScope: readonly string[] | null,
   dataTools: ReturnType<typeof buildDataPlaneToolBindings>,
+  activatedGlobalSkillDirs?: Set<string>,
 ): TurnToolBindingSpec {
   return {
     plane: "data",
@@ -444,6 +458,7 @@ function buildDataTurnToolSpec(
     ...(sandboxMode !== undefined ? { sandboxMode } : {}),
     callerDepth: worker.depth,
     ...(worker.allowedPacks !== null ? { allowedPacks: worker.allowedPacks } : {}),
+    ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
     ...(dataTools.handlers.onExecStart ? { onExecStart: dataTools.handlers.onExecStart } : {}),
     ...(dataTools.handlers.onExecEnd ? { onExecEnd: dataTools.handlers.onExecEnd } : {}),
     resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
@@ -461,6 +476,7 @@ function resolveWorkflowNodeSandboxMode(
   workflowNodeId: string | null;
   sandboxMode: SnapshotSandboxMode | undefined;
   writeScope: readonly string[] | null;
+  skills: readonly string[] | null;
 } {
   const run = workflowRunId
     ? ctx.store.workflows.getById(workflowRunId)
@@ -471,6 +487,7 @@ function resolveWorkflowNodeSandboxMode(
       workflowNodeId: null,
       sandboxMode: fallbackMode,
       writeScope: null,
+      skills: null,
     };
   }
   const runningNs = Object.values(run.nodeStates).find(
@@ -487,11 +504,14 @@ function resolveWorkflowNodeSandboxMode(
     wfNode?.kind === "task" && wfNode.writeScope && wfNode.writeScope.length > 0
       ? wfNode.writeScope
       : null;
+  const skills =
+    wfNode?.kind === "task" && wfNode.skills && wfNode.skills.length > 0 ? wfNode.skills : null;
   return {
     workflowRunId: run.id,
     workflowNodeId: runningNs?.nodeId ?? null,
     sandboxMode,
     writeScope,
+    skills,
   };
 }
 
@@ -549,6 +569,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           workflowRunId: workflowContext.workflowRunId,
           workflowNodeId: worker.workflowNodeId ?? workflowContext.workflowNodeId,
           writeScope: workflowContext.writeScope ?? execCfg.writeScope ?? null,
+          workflowSkills: workflowContext.skills,
           executionRootDir: snapshotExec.executionRootDir,
           sandboxMode: workflowContext.sandboxMode,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
@@ -577,6 +598,13 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         workflowRunId: loaded.workflowRunId,
         askRequest: null,
       };
+      const dataSkills = prepareDataTurnSkills(ctx.skillSessions, {
+        threadId: loaded.worker.id,
+        executionRootDir: loaded.executionRootDir,
+        topicWorkspacePath: loaded.topic.workspacePath,
+        explicitSkills: loaded.workflowSkills,
+        skillRuntime: ctx.skillRuntime,
+      });
       const dataTools = buildDataPlaneToolBindings(
         ctx,
         turn,
@@ -587,6 +615,8 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         (ask) => {
           internalState.askRequest = ask;
         },
+        dataSkills.skillCatalog,
+        dataSkills.activatedGlobalSkillDirs,
       );
 
       return {
@@ -610,6 +640,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           recentCheckpoints: loaded.recentCheckpoints,
           staleReads: loaded.staleReads,
           inputText: turn.inputText,
+          ...dataSkills.promptFields,
         },
         toolSpec: buildDataTurnToolSpec(
           loaded.topic,
@@ -620,6 +651,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           loaded.workflowNodeId,
           loaded.writeScope,
           dataTools,
+          dataSkills.activatedGlobalSkillDirs,
         ),
         onBeforeSettleInTx: ({ outcome, toolExecutions, evidence }) => {
           if (toolExecutions && toolExecutions.length > 0) {

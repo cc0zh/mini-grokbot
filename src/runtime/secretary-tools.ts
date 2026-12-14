@@ -5,6 +5,7 @@ import {
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   scheduleKindSchema,
+  skillNameListSchema,
   type TaskLifecycleMode,
   type ToolHandlerMap,
   taskLifecycleModeSchema,
@@ -35,6 +36,7 @@ export interface SecretaryToolContext
     workerSessionId?: string;
     agentType?: AgentType;
     lifecycleMode?: TaskLifecycleMode;
+    skills?: readonly string[];
   }): unknown;
   steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
   stopWorker(input: { workerSessionId: string }): unknown;
@@ -62,6 +64,7 @@ export interface SecretaryToolContext
     branches?: string[];
     maxBounces?: number;
     args?: Record<string, unknown>;
+    skills?: readonly string[];
   }): unknown;
   cancelWorkflow?(input: { workflowRunId: string }): unknown;
   resumeWorkflow?(input: { workflowRunId: string }): unknown;
@@ -82,6 +85,7 @@ const dispatchWorkerArgs = z.strictObject({
   workerSessionId: z.string().min(1).optional(),
   agentType: agentTypeSchema.optional(),
   lifecycleMode: taskLifecycleModeSchema.optional(),
+  skills: skillNameListSchema.optional(),
 });
 
 const steerWorkerArgs = z.strictObject({
@@ -121,6 +125,7 @@ const dispatchWorkflowArgs = z.strictObject({
   branches: z.array(z.string().trim().min(1).max(80)).min(2).max(MAX_FORK_BRANCHES).optional(),
   maxBounces: z.number().int().min(1).max(MAX_LOOP_BOUNCES).optional(),
   args: z.record(z.string(), z.unknown()).optional(),
+  skills: skillNameListSchema.optional(),
 });
 
 const workflowRunIdArgs = z.strictObject({
@@ -220,6 +225,7 @@ export async function runDispatchWorkerTool(context: Partial<SecretaryToolContex
         ...(parsed.workerSessionId ? { workerSessionId: parsed.workerSessionId } : {}),
         ...(parsed.agentType ? { agentType: parsed.agentType } : {}),
         ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
+        ...(parsed.skills !== undefined ? { skills: parsed.skills } : {}),
       })
     : { accepted: false, code: "unavailable" };
   return {
@@ -343,6 +349,7 @@ export async function runDispatchWorkflowTool(
     ...(parsed.branches !== undefined ? { branches: parsed.branches } : {}),
     ...(parsed.maxBounces !== undefined ? { maxBounces: parsed.maxBounces } : {}),
     ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+    ...(parsed.skills !== undefined ? { skills: parsed.skills } : {}),
   };
   const fn = context.toolHandlers?.dispatch_workflow ?? context.dispatchWorkflow;
   const result = fn ? await fn(payload) : { ok: false, accepted: false, code: "unavailable" };
