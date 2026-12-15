@@ -1329,7 +1329,9 @@ const needsVite =
   changed.some(
     (file) => file.startsWith("src/web/") || FULL_BUILD_TRIGGERS.some((re) => re.test(file)),
   ) ||
-  (selectedCases.includes("server-static") && !webUiBuilt);
+  ((selectedCases.includes("server-static") ||
+    selectedCases.includes("kernel-steer-and-handoff")) &&
+    !webUiBuilt);
 
 if (selectedFormal.length === 0 && selectedPbt.length === 0 && selectedCases.length === 0) {
   console.log("[test:changed] 未命中受影响的形式化、PBT 或黑盒用例，跳过编译与执行。");
