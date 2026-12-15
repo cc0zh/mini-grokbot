@@ -528,6 +528,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         pbtMap,
         [
           "kernel-lifecycle-invariants",
+          "worker-lifecycle-invariants",
           "settlement-lease-and-seeding-invariants",
           "subagent-attenuation-invariants",
         ],
@@ -785,6 +786,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "rewind-and-workspace-invariants",
           "subagent-attenuation-invariants",
           "gitignore-and-fork-invariants",
+          "worker-lifecycle-invariants",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -907,11 +909,40 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/worker-lifecycle|desk-actions|startup-recovery|task-watchdog/.test(file)) {
+      addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
+      addSelections(
+        pbtMap,
+        [
+          "worker-lifecycle-invariants",
+          "kernel-lifecycle-invariants",
+          "subagent-attenuation-invariants",
+          "fractal-snapshot-invariants",
+        ],
+        `改动 ${file}`,
+        allPbtSet,
+      );
+      addSelections(
+        caseMap,
+        [
+          "receipt-and-ask-relay",
+          "coworker-subagent-and-rewind",
+          "checkpoint-fork-and-gitignore",
+          "stage-closure-and-rewind",
+          "secretary-coworker-empirical",
+        ],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     } else if (/receipt-and-ask-ops|attention-resolution|session-mailbox/.test(file)) {
       addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
       addSelections(
         pbtMap,
-        ["kernel-lifecycle-invariants", "subagent-attenuation-invariants"],
+        [
+          "kernel-lifecycle-invariants",
+          "worker-lifecycle-invariants",
+          "subagent-attenuation-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
@@ -1192,6 +1223,11 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
   expectRoute("src/orchestration/skill-sessions.ts", {
     pbt: ["skill-v0-invariants"],
     cases: ["skill-v0-benchmark"],
+  });
+  expectRoute("src/orchestration/worker-lifecycle.ts", {
+    formal: ["ask-relay"],
+    pbt: ["worker-lifecycle-invariants", "kernel-lifecycle-invariants"],
+    cases: ["receipt-and-ask-relay", "coworker-subagent-and-rewind"],
   });
 
   console.log(

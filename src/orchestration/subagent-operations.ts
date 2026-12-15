@@ -30,6 +30,12 @@ import {
   resolveSnapshotExecutionDir,
 } from "./snapshot-operations.js";
 import { createKeyedAsyncMutex, evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
+import {
+  applyWorkerLifecycleInTx,
+  flushWorkerLifecyclePostCommit,
+  resolveActiveParentForSubagentSettle,
+  settleEphemeralSubagentInTx,
+} from "./worker-lifecycle.js";
 
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
 export const INHERITED_READS_MAX_CHARS = 20_000;
@@ -561,9 +567,22 @@ function mergeOrPromoteSubworker(params: {
 }): DeskQueuedUpdate {
   const { ctx, child, childSnap, parent, parentSnap, topicTitle, parentThreadId, receiptIds } =
     params;
+  const liveParent = resolveActiveParentForSubagentSettle(ctx.store, child.parentThreadId, parent);
+  if (!liveParent) {
+    dropSnapshotSubtreeOp(ctx, childSnap.id);
+    return buildSubagentNotice({
+      child,
+      topicTitle,
+      parentThreadId,
+      kind: "worker_error",
+      summary: `[subworker 子代理「${child.name}」已丢弃隔离改动] 父会话已暂停或归档，跳过落盘晋升。`,
+      blocker: "parent_inactive",
+      receiptIds,
+    });
+  }
   if (
     parentSnap?.sandboxMode === "readonly_shared" ||
-    (parent && READONLY_AGENT_SET.has(parent.agentType))
+    READONLY_AGENT_SET.has(liveParent.agentType)
   ) {
     dropSnapshotSubtreeOp(ctx, childSnap.id);
     return buildSubagentNotice({
@@ -648,9 +667,7 @@ function loadSubagentSettlementContext(ctx: DeskRuntimeContext, childThreadId: s
       verifyCommand: null,
       subagentMode: null,
     });
-    ctx.store.resolveOpenAttentionForWorker(childThreadId, "STALLED_OR_ERROR", "dismissed");
-    ctx.store.resolveOpenAttentionForWorker(childThreadId, "READY_FOR_REVIEW", "dismissed");
-    ctx.store.resolveOpenAttentionForWorker(childThreadId, "NEED_DECISION", "dismissed");
+    settleEphemeralSubagentInTx(ctx.store, childThreadId);
     ctx.store.tasks.setUndeliveredCompletion(childThreadId, false);
     ctx.store.mailbox.deleteParentNotice("secretary", `worker:${child.id}`);
 
@@ -772,6 +789,11 @@ export async function settleSubagentTurnOp(
 
   const loaded = loadSubagentSettlementContext(ctx, threadId);
   if (!loaded) return true;
+  flushWorkerLifecyclePostCommit(ctx, {
+    abortTargets: [],
+    sandboxDirsToCleanup: [],
+    skillThreadsToRelease: [loaded.child.id],
+  });
   const {
     child,
     parent,
@@ -889,15 +911,8 @@ export function collectCascadingRewindSubtreeInTx(
   const descendantSet = new Set(pausedThreadIds);
 
   for (const tid of pausedThreadIds) {
-    store.resetWorkerExecutionInTx(tid, {
-      failRunningReason: "interrupted",
-      resetAutoRetry: true,
-      nextWorkerState: "paused",
-    });
+    applyWorkerLifecycleInTx(store, tid, "rewind_cascade_child");
     store.updateWorkerSnapshotBinding(tid, { activeSnapshotId: null });
-    store.resolveOpenAttentionForWorker(tid, "STALLED_OR_ERROR", "dismissed");
-    store.resolveOpenAttentionForWorker(tid, "READY_FOR_REVIEW", "dismissed");
-    store.resolveOpenAttentionForWorker(tid, "NEED_DECISION", "dismissed");
     store.tasks.setUndeliveredCompletion(tid, false);
   }
 

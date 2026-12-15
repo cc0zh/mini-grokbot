@@ -190,6 +190,7 @@ export interface ResetWorkerExecutionOptions {
   readonly failRunningReason?: RunFailure;
   readonly resetAutoRetry?: boolean;
   readonly nextWorkerState?: WorkerState;
+  readonly clearQueuedHumanTurns?: boolean;
 }
 
 export interface PromoteSnapshotWithWalInput {
@@ -336,6 +337,9 @@ export class DeskStore extends SessionStore {
   ): EpochFenceToken {
     const fence = this.mailbox.bumpAndMintFence(workerId);
     this.mailbox.cancelPendingWorkerAskRelays(workerId);
+    if (options.clearQueuedHumanTurns) {
+      this.mailbox.clearHumanTurns(workerId);
+    }
     if (options.failRunningReason) {
       this.failAllRunningRuns(workerId, options.failRunningReason);
     }

@@ -21,6 +21,11 @@ import type { DeskStore } from "../state/desk-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { promoteSnapshotOp, refreshSnapshotStateOp } from "./snapshot-operations.js";
 import {
+  applyWorkerLifecycleInTx,
+  dismissWorkerAttentionTypesInTx,
+  flushWorkerLifecyclePostCommit,
+} from "./worker-lifecycle.js";
+import {
   abortWorkflowRunController,
   collectRunSnapshotIds,
   collectRunWorkerIds,
@@ -237,8 +242,12 @@ export async function handleWorkerTurnSettledOp(
     if (!runningState) return;
 
     const worker = ctx.store.transaction(() => {
-      ctx.store.resolveOpenAttentionForWorker(threadId, "STALLED_OR_ERROR", "dismissed");
-      ctx.store.resolveOpenAttentionForWorker(threadId, "READY_FOR_REVIEW", "dismissed");
+      dismissWorkerAttentionTypesInTx(
+        ctx.store,
+        threadId,
+        ["STALLED_OR_ERROR", "READY_FOR_REVIEW"],
+        "dismissed",
+      );
       return ctx.store.getWorkerSession(threadId);
     });
     if (runningState.snapshotId) refreshSnapshotStateOp(ctx, runningState.snapshotId);
@@ -379,9 +388,6 @@ export function cancelWorkflowOp(
 
   abortWorkflowRunController(ctx, run.id);
   const workerIds = collectRunWorkerIds(run);
-  for (const wid of workerIds) {
-    ctx.liveHandles.abort(wid, new Error("workflow_cancelled"));
-  }
   const nowIso = new Date().toISOString();
   const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {};
   for (const [k, ns] of Object.entries(run.nodeStates)) {
@@ -397,13 +403,16 @@ export function cancelWorkflowOp(
         : ns;
   }
 
+  const postCommitAborts: Array<{ readonly threadId: string; readonly reason: string }> = [];
+  const postCommitSkillReleases: string[] = [];
   const summary = ctx.store.transaction(() => {
     for (const wid of workerIds) {
       if (ctx.store.getWorkerSession(wid)) {
-        ctx.store.resetWorkerExecutionInTx(wid, {
-          failRunningReason: "interrupted",
-          nextWorkerState: "paused",
-        });
+        const effects = applyWorkerLifecycleInTx(ctx.store, wid, "workflow_cancel");
+        postCommitAborts.push(...effects.abortTargets);
+        postCommitSkillReleases.push(...effects.skillThreadsToRelease);
+      } else {
+        postCommitAborts.push({ threadId: wid, reason: "workflow_cancelled" });
       }
     }
     const targetThread = run.originSessionId ?? "secretary";
@@ -420,6 +429,11 @@ export function cancelWorkflowOp(
       updatedAt: nowIso,
     });
     return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
+  });
+  flushWorkerLifecyclePostCommit(ctx, {
+    abortTargets: postCommitAborts,
+    sandboxDirsToCleanup: [],
+    skillThreadsToRelease: postCommitSkillReleases,
   });
   dropRunSnapshots(ctx, run);
   ctx.emitUpdate("attention_updated", { topicId: run.topicId });
@@ -530,10 +544,7 @@ export function reconcileRunningWorkflowsOnStartupInTx(store: DeskStore): {
     for (const wid of collectRunWorkerIds(run)) {
       handledWorkerIds.add(wid);
       if (store.getWorkerSession(wid)) {
-        store.resetWorkerExecutionInTx(wid, {
-          failRunningReason: "interrupted",
-          nextWorkerState: "paused",
-        });
+        applyWorkerLifecycleInTx(store, wid, "workflow_startup_abort");
       }
     }
     for (const sid of collectRunSnapshotIds(store, run)) {

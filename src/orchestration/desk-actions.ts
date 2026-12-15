@@ -25,6 +25,11 @@ import {
 import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import {
+  dismissWorkerAttentionTypesInTx,
+  stopWorkerLifecycleOp,
+  teardownCoworkerLifecycleOp,
+} from "./worker-lifecycle.js";
 
 export interface DispatchWorkerPolicyOptions {
   activeRunThreadIds?: ReadonlySet<string>;
@@ -466,9 +471,7 @@ export function recordWorkerReceipt(
       emitAttention: options.emitAttention,
       payload,
     });
-    for (const dismissType of plan.dismissTypes) {
-      store.resolveOpenAttentionForWorker(worker.id, dismissType, "dismissed");
-    }
+    dismissWorkerAttentionTypesInTx(store, worker.id, plan.dismissTypes, "dismissed");
     if (!plan.create) {
       return { worker, receipt };
     }
@@ -510,84 +513,19 @@ export function stopWorkerOp(
   | { status: 200; workerSession: WorkerSession }
   | { status: 404; code: "worker_not_found" }
   | { status: 409; code: "worker_human_busy" } {
-  const stopped = ctx.store.transaction(() => {
-    const target = ctx.store.getWorkerSession(workerId);
-    if (!target)
-      return {
-        ok: false as const,
-        status: 404 as const,
-        code: "worker_not_found" as const,
-      };
-    if (!options?.allowPreemptHuman && ctx.store.isHumanRunning(workerId)) {
-      return {
-        ok: false as const,
-        status: 409 as const,
-        code: "worker_human_busy" as const,
-      };
-    }
-    ctx.store.resetWorkerExecutionInTx(workerId, {
-      failRunningReason: "interrupted",
-      nextWorkerState: "paused",
-    });
-    return { ok: true as const };
-  });
-  if (!stopped.ok) {
-    return stopped.status === 404
-      ? { status: 404, code: "worker_not_found" }
-      : { status: 409, code: "worker_human_busy" };
-  }
-  ctx.liveHandles.abort(workerId, new Error("worker_stopped"));
-  const worker = ctx.store.transaction(() => ctx.store.getWorkerSession(workerId), "BEGIN");
-  if (!worker) return { status: 404, code: "worker_not_found" };
-  ctx.emitUpdate("worker_updated", {
-    topicId: worker.topicId,
-    threadId: worker.id,
-    workerSessionId: worker.id,
-  });
-  return { status: 200, workerSession: worker };
+  return stopWorkerLifecycleOp(ctx, workerId, options);
 }
 
 export function dismissCoworkerOp(
   ctx: DeskRuntimeContext,
   workerId: string,
 ): { status: 200; workerSession: WorkerSession } | { status: 404; code: "worker_not_found" } {
-  const childIdsToAbort: string[] = [];
-  const dismissed = ctx.store.transaction(() => {
-    const target = ctx.store.getWorkerSession(workerId);
-    if (target?.sessionKind !== "coworker") {
-      return null;
-    }
-    ctx.store.resetWorkerExecutionInTx(workerId, {
-      failRunningReason: "interrupted",
-      nextWorkerState: "paused",
-    });
-    for (const child of ctx.store.listSubagentSessionsByParent(workerId)) {
-      childIdsToAbort.push(child.id);
-      ctx.store.resetWorkerExecutionInTx(child.id, {
-        failRunningReason: "interrupted",
-        nextWorkerState: "paused",
-      });
-    }
-    const openItems = ctx.store
-      .listAttentionItems({ status: "open", topicId: target.topicId })
-      .filter((item) => item.workerSessionId === workerId);
-    for (const item of openItems) {
-      ctx.store.resolveAttentionItem(item.id, "dismissed");
-    }
-    return ctx.store.dismissCoworker(workerId);
+  const res = teardownCoworkerLifecycleOp(ctx, {
+    workerId,
+    reason: "dismiss_coworker",
   });
-  if (!dismissed) return { status: 404, code: "worker_not_found" };
-  ctx.liveHandles.abort(workerId, new Error("coworker_dismissed"));
-  for (const cid of childIdsToAbort) {
-    ctx.liveHandles.abort(cid, new Error("parent_coworker_dismissed"));
-  }
-  ctx.emitUpdate("attention_updated", { topicId: dismissed.topicId });
-  ctx.emitUpdate("worker_updated", {
-    topicId: dismissed.topicId,
-    threadId: dismissed.id,
-    workerSessionId: dismissed.id,
-  });
-  return { status: 200, workerSession: dismissed };
+  if (res.status !== 200) return { status: 404, code: "worker_not_found" };
+  return { status: 200, workerSession: res.workerSession };
 }
 
 export function isTurnLive(

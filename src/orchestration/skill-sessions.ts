@@ -117,6 +117,22 @@ export class SkillSessionManager {
     }
     return dirs;
   }
+
+  clearThread(threadId: string): void {
+    this.assignedSkillsByThread.delete(threadId);
+    this.frozenCatalogByThread.delete(threadId);
+    this.activeDataCatalogByThread.delete(threadId);
+    this.activatedGlobalDirsByThread.delete(threadId);
+  }
+
+  hasThreadState(threadId: string): boolean {
+    return (
+      this.assignedSkillsByThread.has(threadId) ||
+      this.frozenCatalogByThread.has(threadId) ||
+      this.activeDataCatalogByThread.has(threadId) ||
+      this.activatedGlobalDirsByThread.has(threadId)
+    );
+  }
 }
 
 export function collectControlWorkspaceRoots(

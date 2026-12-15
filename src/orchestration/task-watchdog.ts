@@ -1,6 +1,7 @@
 import { workerReceiptSchema } from "../contracts/index.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { applyWorkerLifecycleInTx } from "./worker-lifecycle.js";
 
 const DEFAULT_POLL_MS = 15_000;
 const DEFAULT_STALL_MS = 120_000;
@@ -101,9 +102,7 @@ export class TaskWatchdog {
         });
         let attentionItemId: string | null = null;
         this.ctx.store.transaction(() => {
-          this.ctx.store.resetWorkerExecutionInTx(candidate.taskId, {
-            failRunningReason: "timeout",
-          });
+          applyWorkerLifecycleInTx(this.ctx.store, candidate.taskId, "watchdog_stall");
           const recorded = recordWorkerReceipt(this.ctx.store, candidate.taskId, receipt, {
             emitAttention: true,
             extraPayload: { blocker: "heartbeat_stalled" },

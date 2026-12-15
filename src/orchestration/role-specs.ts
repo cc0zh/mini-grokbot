@@ -59,6 +59,7 @@ import {
   prepareDataTurnSkills,
 } from "./skill-sessions.js";
 import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
+import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   if (!receipt) return null;
@@ -350,14 +351,16 @@ function createControlPlaneRoleSpec(): RoleSpec {
                 child.workerSessionId,
                 ctx.store.mailbox.getAutoRetryCount(child.workerSessionId) + 1,
               );
-              const cleared = ctx.store.resolveOpenAttentionForWorker(
+              const cleared = dismissWorkerAttentionTypesInTx(
+                ctx.store,
                 child.workerSessionId,
-                "STALLED_OR_ERROR",
+                ["STALLED_OR_ERROR"],
                 "resolved",
               );
-              const clearedReview = ctx.store.resolveOpenAttentionForWorker(
+              const clearedReview = dismissWorkerAttentionTypesInTx(
+                ctx.store,
                 child.workerSessionId,
-                "READY_FOR_REVIEW",
+                ["READY_FOR_REVIEW"],
                 "dismissed",
               );
               if (cleared > 0 || clearedReview > 0) clearedSupersededCards = true;
