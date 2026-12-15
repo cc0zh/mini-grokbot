@@ -63,7 +63,7 @@ export class RunStore {
   getLatestRun(threadId: string): Run | null {
     const row = stmt(
       this.db,
-      "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at DESC, id DESC LIMIT 1",
+      "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
     ).get(threadId);
     return row ? runFromRow(row) : null;
   }
