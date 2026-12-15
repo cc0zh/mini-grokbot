@@ -1028,6 +1028,34 @@ try {
       await quoteTray.waitFor({ state: "visible", timeout: 5_000 });
       assert((await quoteTray.textContent())?.includes("resume/v1.md"));
 
+      // Simulate transient 409 on sendMessage -> error banner surfaces while BOTH draft and Quote-to-Steer quote remain preserved
+      let failOnceSend = true;
+      await page.route("**/api/v1/desk/sessions/*/messages", async (route) => {
+        if (failOnceSend && route.request().method() === "POST") {
+          failOnceSend = false;
+          await route.fulfill({
+            status: 409,
+            contentType: "application/json",
+            body: JSON.stringify({ error: { code: "thread_busy" } }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await deskUi.sendChatMessage("再加一条压测数字到 resume/v1.md");
+      await page.getByTestId("desk-error-banner").waitFor({ state: "visible", timeout: 5_000 });
+      assert.equal(
+        await page.getByTestId("chat-composer-input").inputValue(),
+        "再加一条压测数字到 resume/v1.md",
+        "draft must be preserved on send failure",
+      );
+      assert.equal(
+        await page.getByTestId("composer-quote-item").count(),
+        1,
+        "quote must be preserved on send failure",
+      );
+      await page.unroute("**/api/v1/desk/sessions/*/messages");
+
       await deskUi.sendChatMessage("再加一条压测数字到 resume/v1.md");
 
       await page.waitForFunction(

@@ -123,11 +123,8 @@ export function isPlainWorkerUnreadAttention(item: AttentionItem): boolean {
 function resolveComposerDecision(
   inlineItems: readonly AttentionItem[],
   activeThreadId: string,
-  dismissedId: string | null | undefined,
 ): AttentionItem | null {
-  const candidates = inlineItems.filter(
-    (item) => item.type === "NEED_DECISION" && item.id !== dismissedId,
-  );
+  const candidates = inlineItems.filter((item) => item.type === "NEED_DECISION");
   if (activeThreadId !== "secretary") {
     return candidates.find((d) => d.workerSessionId === activeThreadId) ?? null;
   }
@@ -138,7 +135,6 @@ export function classifyAttentionItems(params: {
   readonly attentionItems: readonly AttentionItem[];
   readonly activeThreadId: string;
   readonly effectiveTopicId: string;
-  readonly dismissedDecisionReplyId?: string | null | undefined;
 }): AttentionClassification {
   const unreadByWorkerId = new Map<string, AttentionItem>();
   const autoClearUnreadIds: string[] = [];
@@ -175,11 +171,7 @@ export function classifyAttentionItems(params: {
     triageInboxItems,
     decisionInboxItems,
     inlineChoiceItems,
-    composerTargetDecision: resolveComposerDecision(
-      inlineChoiceItems,
-      params.activeThreadId,
-      params.dismissedDecisionReplyId,
-    ),
+    composerTargetDecision: resolveComposerDecision(inlineChoiceItems, params.activeThreadId),
   };
 }
 

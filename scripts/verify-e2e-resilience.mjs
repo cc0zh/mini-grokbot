@@ -27,7 +27,7 @@ import { createDeskStreamActions } from "./verify/ui-actions.mjs";
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary } = await createE2eContext({
   rootDir,
-  totalChecks: 4,
+  totalChecks: 5,
   title: "E2E Journey 3: Resilience & Crash Recovery",
 });
 
@@ -849,6 +849,216 @@ try {
 
     return `orphan ${orphanWorkerId} reconciled -> interrupted badge + 0 zombie indicators + idempotent red card + callback notice`;
   });
+
+  // Check 5: Multi-card single-keystroke isolation, 409 draft/quote preservation, out-of-order session fence, & SSE 409 resync.
+  await runCheck(
+    5,
+    "Multi-card shortcut isolation, 409 draft/quote preservation, out-of-order session fence & SSE 409 resync",
+    async () => {
+      // Create 2 coworkers on topic-research and trigger concurrent NEED_DECISION cards.
+      const createW1 = await apiJson(runningA.origin, token, "/api/v1/desk/sessions", {
+        method: "POST",
+        body: JSON.stringify({ topicId: "topic-research", name: "分歧校验甲" }),
+      });
+      const createW2 = await apiJson(runningA.origin, token, "/api/v1/desk/sessions", {
+        method: "POST",
+        body: JSON.stringify({ topicId: "topic-research", name: "分歧校验乙" }),
+      });
+      assert.equal(createW1.status, 201);
+      assert.equal(createW2.status, 201);
+      const w1Id = createW1.data.id;
+      const w2Id = createW2.data.id;
+
+      await apiJson(runningA.origin, token, `/api/v1/desk/sessions/${w1Id}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ submissionId: randomUUID(), text: "需要拍板：方案甲二选一" }),
+      });
+      await apiJson(runningA.origin, token, `/api/v1/desk/sessions/${w2Id}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ submissionId: randomUUID(), text: "需要拍板：方案乙二选一" }),
+      });
+
+      await waitUntil(
+        async () => {
+          const snapRes = await apiJson(runningA.origin, token, "/api/v1/desk");
+          const openNeedDecisions = snapRes.data.attentionItems.filter(
+            (item) =>
+              item.status === "open" &&
+              item.type === "NEED_DECISION" &&
+              item.topicId === "topic-research",
+          );
+          return openNeedDecisions.length >= 2 ? openNeedDecisions : null;
+        },
+        { timeoutMs: 10_000, intervalMs: 60, label: "2 concurrent NEED_DECISION items" },
+      );
+
+      const context5 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page5 = await context5.newPage();
+      const deskUi5 = createDeskStreamActions(page5);
+      try {
+        await loginDeskPage(page5, runningA.origin, token);
+        await deskUi5.selectTopic("topic-research");
+        await page5.waitForFunction(
+          () => document.querySelectorAll('[data-attention-type="NEED_DECISION"]').length >= 2,
+          null,
+          { timeout: 10_000 },
+        );
+
+        // 5a (P1-1): Single keystroke "1" with 2 open NEED_DECISION cards must resolve AT MOST ONE card.
+        const resolveActions = [];
+        const onReq = (req) => {
+          if (req.url().includes("/api/v1/desk/actions") && req.method() === "POST") {
+            const body = req.postData() ?? "";
+            if (body.includes('"resolve_attention"')) resolveActions.push(body);
+          }
+        };
+        page5.on("request", onReq);
+        await page5
+          .locator('[data-testid="stream-timeline"]')
+          .click({ position: { x: 12, y: 12 } });
+        await page5.keyboard.press("1");
+        await page5.waitForFunction(
+          () => document.querySelectorAll('[data-attention-type="NEED_DECISION"]').length === 1,
+          null,
+          { timeout: 10_000 },
+        );
+        await page5.waitForTimeout(300);
+        page5.off("request", onReq);
+        assert.equal(
+          resolveActions.length,
+          1,
+          `single keystroke must trigger exactly 1 resolve_attention, got ${resolveActions.length}`,
+        );
+
+        // 5b (P1-2): When composer resolves the remaining NEED_DECISION card and receives 409, draft & quote MUST be preserved.
+        await page5.evaluate(() => {
+          const prose = document.querySelector(
+            '[data-testid="stream-timeline"] [data-quote-zone="stream"]',
+          );
+          if (!prose) return;
+          const walker = document.createTreeWalker(prose, NodeFilter.SHOW_TEXT);
+          const firstText = walker.nextNode();
+          if (!firstText) return;
+          const range = document.createRange();
+          range.setStart(firstText, 0);
+          range.setEnd(firstText, Math.min(firstText.textContent?.length ?? 0, 10));
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          prose.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+        });
+        await page5
+          .getByTestId("quote-selection-btn")
+          .waitFor({ state: "visible", timeout: 5_000 });
+        await page5.getByTestId("quote-selection-btn").click();
+        await page5
+          .getByTestId("composer-quote-tray")
+          .waitFor({ state: "visible", timeout: 5_000 });
+
+        let failResolveOnce = true;
+        await page5.route("**/api/v1/desk/actions", async (route) => {
+          if (
+            failResolveOnce &&
+            route.request().method() === "POST" &&
+            (route.request().postData() ?? "").includes('"resolve_attention"')
+          ) {
+            failResolveOnce = false;
+            await route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: JSON.stringify({ error: { code: "attention_not_open" } }),
+            });
+            return;
+          }
+          await route.continue();
+        });
+        await deskUi5.sendChatMessage("保留我的草稿和引用");
+        await page5.getByTestId("desk-error-banner").waitFor({ state: "visible", timeout: 5_000 });
+        assert.equal(
+          await page5.getByTestId("chat-composer-input").inputValue(),
+          "保留我的草稿和引用",
+          "composer draft must be preserved when resolve_attention fails with 409",
+        );
+        assert.equal(
+          await page5.getByTestId("composer-quote-item").count(),
+          1,
+          "Quote-to-Steer item must be preserved when resolve_attention fails with 409",
+        );
+        await page5.unroute("**/api/v1/desk/actions");
+
+        // Retry submit cleanly -> settles remaining card and clears draft/quotes
+        await page5.getByTestId("chat-send-btn").click();
+        await page5.waitForSelector('[data-testid="desk-right-rail"][data-empty="true"]', {
+          state: "attached",
+          timeout: 10_000,
+        });
+
+        // 5c (P1-4): Delayed getSession(w1) arriving AFTER switch to w2 must NOT overwrite w2.
+        await page5.route(`**/api/v1/desk/sessions/${w1Id}*`, async (route) => {
+          await new Promise((r) => setTimeout(r, 450));
+          await route.continue();
+        });
+        await page5.getByTestId(`nav-worker-${w1Id}`).click();
+        await page5.waitForTimeout(30);
+        await page5.getByTestId(`nav-worker-${w2Id}`).click();
+        await page5.waitForSelector(`[data-testid="stream-timeline"][data-session-id="${w2Id}"]`, {
+          timeout: 10_000,
+        });
+        await page5.waitForTimeout(600);
+        assert.equal(
+          await page5.getByTestId("stream-timeline").getAttribute("data-session-id"),
+          w2Id,
+          "delayed w1 session response must NOT overwrite active w2 timeline",
+        );
+        await page5.unroute(`**/api/v1/desk/sessions/${w1Id}*`);
+
+        // 5d (P1-5): SSE offline -> missed memory creation -> 409 event_cursor_reset resync must refresh Memory pane.
+        let forceSse409Once = true;
+        await page5.route("**/api/v1/desk/events", async (route) => {
+          if (forceSse409Once) {
+            forceSse409Once = false;
+            await route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: JSON.stringify({ error: { code: "event_cursor_reset" } }),
+            });
+            return;
+          }
+          await route.continue();
+        });
+        await context5.setOffline(true);
+        const memRes = await apiJson(runningA.origin, token, "/api/v1/desk/memory", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "create",
+            scope: "topic",
+            topicId: "topic-research",
+            kind: "rule",
+            summary: "断线重连后必须同步的规则",
+            detail: "用于验证 SSE 409 重同步后刷新 Memory 子视图。",
+          }),
+        });
+        assert.equal(memRes.status, 201);
+        await context5.setOffline(false);
+
+        await deskUi5.openMemoryInspector();
+        await page5.waitForFunction(
+          () =>
+            (document.querySelector('[data-testid="memory-drawer"]')?.textContent ?? "").includes(
+              "断线重连后必须同步的规则",
+            ),
+          null,
+          { timeout: 10_000 },
+        );
+        await page5.unroute("**/api/v1/desk/events");
+      } finally {
+        await page5.close();
+        await context5.close();
+      }
+
+      return "P1-1 single-card shortcut + P1-2 409 draft/quote preserved + P1-4 stale session fenced + P1-5 SSE 409 memory resynced";
+    },
+  );
 
   // Final live loopback assertion across Phase A + Phase B.
   for (const stdoutText of [runningA.stdout(), runningB3?.stdout() ?? ""]) {

@@ -43,6 +43,9 @@ export function reduceLiveStreams(
 
   const { threadId, runId } = action.evt;
   const prev = state[threadId];
+  if (action.type !== "run_started" && prev && prev.runId !== runId) {
+    return { ...state };
+  }
   const base: LiveThreadStream =
     prev?.runId === runId ? prev : { threadId, runId, text: "", thinking: "", activities: [] };
 

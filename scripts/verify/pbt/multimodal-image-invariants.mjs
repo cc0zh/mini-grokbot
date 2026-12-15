@@ -13,6 +13,10 @@ import {
   WORKER_SYSTEM_PROMPT,
 } from "../../../dist/runtime/desk-context.js";
 import { createAttachmentCasStore } from "../../../dist/state/attachment-cas.js";
+import {
+  dedupeAttachmentShas,
+  reconcileAttachmentSlotUpdate,
+} from "../../../dist/web/state/image-normalizer.js";
 import { classifyUserMessage } from "../../../dist/web/state/message-formatters.js";
 import { parseMessageAttachments } from "../../../dist/web/state/parsers.js";
 import { runProperty } from "../pbt-harness.mjs";
@@ -491,9 +495,72 @@ function verifyHydrationPrefixConstancyAndVisionGating() {
   );
 }
 
+function verifyWebAttachmentMergeDedupOrderAndCap() {
+  runProperty(
+    "web-attachment-merge-dedup-order-and-cap",
+    24,
+    (rng, idx) => {
+      const hex = (n) => n.toString(16).padStart(64, "0");
+      const shaA = hex(100 + idx);
+      const shaB = hex(200 + idx);
+      const shaC = hex(300 + idx);
+      const shaD = hex(400 + idx);
+      const shaE = hex(500 + idx);
+      return {
+        idx,
+        dupFirstFinishesLast: rng() > 0.5,
+        shas: [shaA, shaA.toUpperCase(), shaB, shaC, shaD, shaE],
+        shaA,
+        shaB,
+        shaC,
+        shaD,
+      };
+    },
+    (s) => {
+      // 1. dedupeAttachmentShas keeps first-seen order, normalizes case, and caps at 4
+      const deduped = dedupeAttachmentShas(s.shas);
+      assert.deepEqual(deduped, [s.shaA, s.shaB, s.shaC, s.shaD]);
+
+      // 2. reconcileAttachmentSlotUpdate preserves earliest slot position regardless of completion order
+      const initial = [
+        { localId: "slot-0", previewUrl: "blob:0", status: "uploading", sha256: null },
+        { localId: "slot-1", previewUrl: "blob:1", status: "uploading", sha256: null },
+        { localId: "slot-2", previewUrl: "blob:2", status: "ready", sha256: s.shaB },
+      ];
+      const firstId = s.dupFirstFinishesLast ? "slot-1" : "slot-0";
+      const secondId = s.dupFirstFinishesLast ? "slot-0" : "slot-1";
+
+      const step1 = reconcileAttachmentSlotUpdate(initial, firstId, {
+        localId: firstId,
+        previewUrl: `blob:${firstId}`,
+        status: "ready",
+        sha256: s.shaA,
+      });
+      assert.equal(step1.nextSlots.length, 3);
+      assert.deepEqual(step1.removedPreviewUrls, []);
+
+      const step2 = reconcileAttachmentSlotUpdate(step1.nextSlots, secondId, {
+        localId: secondId,
+        previewUrl: `blob:${secondId}`,
+        status: "ready",
+        sha256: s.shaA,
+      });
+      assert.equal(step2.nextSlots.length, 2, "duplicate CAS slot must collapse");
+      assert.equal(
+        step2.nextSlots[0].localId,
+        "slot-0",
+        "earliest slot index must be retained regardless of completion order",
+      );
+      assert.equal(step2.nextSlots[1].localId, "slot-2");
+      assert.equal(step2.removedPreviewUrls.length, 1);
+    },
+  );
+}
+
 export default function verifyMultimodalImageInvariantsPbt() {
   verifyValidRasterHeaderParsing();
   verifyLimitsAndOversizedRejections();
   verifyForgedPayloadsAndSvgTextRouting();
   verifyHydrationPrefixConstancyAndVisionGating();
+  verifyWebAttachmentMergeDedupOrderAndCap();
 }

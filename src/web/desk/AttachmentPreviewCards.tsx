@@ -14,9 +14,11 @@ import {
   type RasterImageMimeType,
 } from "../../contracts/index.js";
 import {
+  computeBufferSha256Hex,
   isRasterCandidateFile,
   isSvgCandidateFile,
   normalizeBrowserImageFile,
+  reconcileAttachmentSlotUpdate,
   VISION_DISABLED_TOOLTIP,
 } from "../state/image-normalizer.js";
 
@@ -80,10 +82,28 @@ export function useComposerAttachments({
   const [errorText, setErrorText] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const itemsRef = useRef<readonly PendingComposerAttachment[]>([]);
+  const overflowQueueRef = useRef<File[]>([]);
+  const epochRef = useRef(0);
   itemsRef.current = items;
 
+  const commitItems = useCallback(
+    (
+      updater: (prev: readonly PendingComposerAttachment[]) => readonly PendingComposerAttachment[],
+    ) => {
+      const next = updater(itemsRef.current);
+      itemsRef.current = next;
+      setItems(next);
+      return next;
+    },
+    [],
+  );
+
   const clearAll = useCallback(() => {
-    for (const item of itemsRef.current) URL.revokeObjectURL(item.previewUrl);
+    epochRef.current += 1;
+    overflowQueueRef.current = [];
+    for (const item of itemsRef.current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
     itemsRef.current = [];
     setItems([]);
     setErrorText("");
@@ -96,29 +116,86 @@ export function useComposerAttachments({
 
   useEffect(
     () => () => {
-      for (const item of itemsRef.current) URL.revokeObjectURL(item.previewUrl);
+      epochRef.current += 1;
+      for (const item of itemsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
     },
     [],
   );
 
-  const removeItem = useCallback((localId: string) => {
-    setItems((prev) => {
-      const target = prev.find((i) => i.localId === localId);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((i) => i.localId !== localId);
-    });
-    setErrorText("");
-  }, []);
+  const removeItem = useCallback(
+    (localId: string) => {
+      commitItems((prev) => {
+        const target = prev.find((i) => i.localId === localId);
+        if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+        return prev.filter((i) => i.localId !== localId);
+      });
+      setErrorText("");
+    },
+    [commitItems],
+  );
 
-  const uploadSingleRaster = useCallback(
-    async (file: File) => {
+  const processSlot = useCallback(
+    async (file: File, localId: string, myEpoch: number) => {
       if (!onUploadAttachment) return;
       let previewUrl = "";
-      const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const pumpOverflow = () => {
+        while (
+          epochRef.current === myEpoch &&
+          overflowQueueRef.current.length > 0 &&
+          itemsRef.current.length < MAX_MESSAGE_ATTACHMENTS
+        ) {
+          const nextFile = overflowQueueRef.current.shift();
+          if (!nextFile) break;
+          const nextId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          commitItems((prev) => [
+            ...prev,
+            {
+              localId: nextId,
+              fileName: nextFile.name || "image",
+              previewUrl: "",
+              width: 0,
+              height: 0,
+              bytes: nextFile.size,
+              status: "uploading",
+              sha256: null,
+            },
+          ]);
+          void processSlot(nextFile, nextId, myEpoch);
+        }
+        if (
+          epochRef.current === myEpoch &&
+          overflowQueueRef.current.length > 0 &&
+          itemsRef.current.length >= MAX_MESSAGE_ATTACHMENTS &&
+          !itemsRef.current.some((it) => it.status === "uploading")
+        ) {
+          overflowQueueRef.current = [];
+          setErrorText(
+            `单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片，已截取前 ${MAX_MESSAGE_ATTACHMENTS} 张。`,
+          );
+        }
+      };
+
+      const removeAndPump = () => {
+        if (previewUrl) URL.revokeObjectURL(previewUrl);
+        commitItems((prev) => prev.filter((it) => it.localId !== localId));
+        pumpOverflow();
+      };
+
       try {
         const norm = await normalizeBrowserImageFile(file);
+        if (epochRef.current !== myEpoch || !itemsRef.current.some((s) => s.localId === localId)) {
+          URL.revokeObjectURL(norm.previewUrl);
+          return;
+        }
         previewUrl = norm.previewUrl;
-        const placeholder: PendingComposerAttachment = {
+        const localSha = await computeBufferSha256Hex(norm.bytes);
+        if (epochRef.current !== myEpoch || !itemsRef.current.some((s) => s.localId === localId)) {
+          URL.revokeObjectURL(previewUrl);
+          return;
+        }
+        const preUploadItem: PendingComposerAttachment = {
           localId,
           fileName: file.name || "image",
           previewUrl,
@@ -126,39 +203,58 @@ export function useComposerAttachments({
           height: norm.height,
           bytes: norm.bytes.byteLength,
           status: "uploading",
-          sha256: null,
+          sha256: localSha,
         };
-        setItems((prev) => [...prev, placeholder]);
+        const preCount = itemsRef.current.length;
+        const preRecon = reconcileAttachmentSlotUpdate(itemsRef.current, localId, preUploadItem);
+        for (const u of preRecon.removedPreviewUrls) URL.revokeObjectURL(u);
+        commitItems(() => preRecon.nextSlots);
+        if (preRecon.nextSlots.length < preCount) pumpOverflow();
+        if (!preRecon.nextSlots.some((s) => s.localId === localId)) {
+          return;
+        }
+
         const meta = await onUploadAttachment({ bytes: norm.bytes, mimeType: norm.mimeType });
-        setItems((prev) =>
-          prev.map((it) =>
-            it.localId === localId
-              ? {
-                  ...it,
-                  width: meta.width,
-                  height: meta.height,
-                  bytes: meta.bytes,
-                  status: "ready",
-                  sha256: meta.sha256,
-                }
-              : it,
-          ),
-        );
+        if (epochRef.current !== myEpoch || !itemsRef.current.some((s) => s.localId === localId)) {
+          return;
+        }
+        const readyItem: PendingComposerAttachment = {
+          ...preUploadItem,
+          width: meta.width,
+          height: meta.height,
+          bytes: meta.bytes,
+          status: "ready",
+          sha256: meta.sha256,
+        };
+        const readyCount = itemsRef.current.length;
+        const recon = reconcileAttachmentSlotUpdate(itemsRef.current, localId, readyItem);
+        for (const u of recon.removedPreviewUrls) URL.revokeObjectURL(u);
+        commitItems(() => recon.nextSlots);
+        if (recon.nextSlots.length < readyCount) pumpOverflow();
+        if (!recon.nextSlots.some((s) => s.localId === localId)) {
+          return;
+        }
+        pumpOverflow();
       } catch (err) {
-        if (previewUrl) URL.revokeObjectURL(previewUrl);
-        setItems((prev) => prev.filter((it) => it.localId !== localId));
+        if (epochRef.current !== myEpoch) {
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
+          return;
+        }
         setErrorText(mapAttachmentUploadError(err));
+        removeAndPump();
       }
     },
-    [onUploadAttachment],
+    [commitItems, onUploadAttachment],
   );
 
   const ingestFiles = useCallback(
     async (files: readonly File[]) => {
       const svgFiles = files.filter(isSvgCandidateFile);
-      for (const svg of svgFiles) {
-        const text = await svg.text().catch(() => "");
-        if (text) onAppendSvgText(text);
+      if (svgFiles.length > 0) {
+        const svgTexts = (
+          await Promise.all(svgFiles.map((svg) => svg.text().catch(() => "")))
+        ).filter((t) => t.length > 0);
+        if (svgTexts.length > 0) onAppendSvgText(svgTexts.join("\n"));
       }
       const rasterFiles = files.filter((f) => !isSvgCandidateFile(f));
       if (rasterFiles.length === 0) return;
@@ -172,19 +268,41 @@ export function useComposerAttachments({
       } else {
         setErrorText("");
       }
+      if (validRasters.length === 0) return;
+
       const remaining = Math.max(0, MAX_MESSAGE_ATTACHMENTS - itemsRef.current.length);
       if (remaining === 0) {
-        setErrorText(`单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片。`);
+        if (itemsRef.current.some((it) => it.status === "uploading")) {
+          overflowQueueRef.current.push(...validRasters);
+        } else {
+          setErrorText(`单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片。`);
+        }
         return;
       }
-      if (validRasters.length > remaining) {
-        setErrorText(
-          `单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片，已截取前 ${remaining} 张。`,
-        );
+
+      const myEpoch = epochRef.current;
+      const toStart = validRasters.slice(0, remaining);
+      const overflow = validRasters.slice(remaining);
+      if (overflow.length > 0) {
+        overflowQueueRef.current.push(...overflow);
       }
-      await Promise.all(validRasters.slice(0, remaining).map((f) => uploadSingleRaster(f)));
+      const reserved = toStart.map((file, idx) => ({
+        file,
+        slot: {
+          localId: `att-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name || "image",
+          previewUrl: "",
+          width: 0,
+          height: 0,
+          bytes: file.size,
+          status: "uploading" as const,
+          sha256: null,
+        },
+      }));
+      commitItems((prev) => [...prev, ...reserved.map((r) => r.slot)]);
+      await Promise.all(reserved.map((r) => processSlot(r.file, r.slot.localId, myEpoch)));
     },
-    [onAppendSvgText, supportsVision, uploadSingleRaster],
+    [commitItems, onAppendSvgText, processSlot, supportsVision],
   );
 
   const handlePaste = useCallback(
@@ -264,10 +382,14 @@ export function PendingAttachmentTray({
           data-sha256={item.sha256 ?? undefined}
           className="desk-att-slot"
         >
-          <img src={item.previewUrl} alt={item.fileName} className="desk-att-slot__thumb" />
+          {item.previewUrl ? (
+            <img src={item.previewUrl} alt={item.fileName} className="desk-att-slot__thumb" />
+          ) : (
+            <span className="desk-att-slot__thumb" aria-hidden="true" />
+          )}
           <div className="desk-att-slot__meta tabular-nums">
             <span className="desk-att-slot__dims">
-              {item.width}×{item.height}
+              {item.width > 0 ? `${item.width}×${item.height}` : "处理中"}
             </span>
             <span className="desk-att-slot__size">
               {item.status === "uploading" ? "上传中…" : formatShortBytes(item.bytes)}

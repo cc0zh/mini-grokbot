@@ -1061,6 +1061,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
   }
 
   if (file.startsWith("src/web/")) {
+    addSelections(formalMap, ["web-projection"], `改动 ${file}`, allFormalSet);
     addSelections(
       pbtMap,
       ["web-projection-parsers", "multimodal-image-invariants"],

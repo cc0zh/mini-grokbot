@@ -385,6 +385,7 @@ export function CommandDeskApp({
               onCompositionStart={draftCtl.onCompositionStart}
               onCompositionEnd={draftCtl.onCompositionEnd}
               onChangeDraft={draftCtl.setDraft}
+              onClearDraftForThread={draftCtl.clearDraft}
               onRefreshSkills={() => {
                 void store.refreshSessionOnly(activeThreadId);
               }}
