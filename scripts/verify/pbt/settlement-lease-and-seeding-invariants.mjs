@@ -22,6 +22,8 @@ import {
   formatInheritedFileReadsBlock,
   INHERITED_READS_MAX_CHARS,
 } from "../../../dist/orchestration/subagent-operations.js";
+import { formatDeskUpdatesEnvelope } from "../../../dist/runtime/desk-context.js";
+import { buildSituationXml } from "../../../dist/runtime/desk-prompt-parts.js";
 import { openDatabase } from "../../../dist/state/db.js";
 import { DeskStore } from "../../../dist/state/desk-store.js";
 import { runProperty } from "../pbt-harness.mjs";
@@ -1054,6 +1056,168 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
   });
 }
 
+function verifyTreeBoundPostEditStaleVerificationInvariants() {
+  const coworkerCaps = DispatchPolicy.resolveCapabilities("coworker");
+  runProperty(
+    "tree-bound-verification-invalidates-on-post-pass-edit-or-tree-drift",
+    24,
+    (rng, idx) => {
+      const hexA = String(idx % 10).repeat(64);
+      const hexB = String((idx + 1) % 10).repeat(64);
+      return {
+        idx,
+        hexA,
+        hexB,
+        driftedAfterPass: idx % 2 === 1,
+        useTreeHashes: rng() > 0.25,
+      };
+    },
+    (s) => {
+      const currentTree = s.driftedAfterPass ? s.hexB : s.hexA;
+      const outcome = s.useTreeHashes
+        ? SettlementPolicy.resolveVerificationOutcome({
+            changedFiles: ["src/core.ts"],
+            currentTreeSha256: currentTree,
+            scriptRuns: [
+              {
+                command: "pnpm",
+                args: ["test:changed"],
+                ok: true,
+                exitCode: 0,
+                timedOut: false,
+                seq: 2,
+                postExecTreeSha256: s.hexA,
+              },
+            ],
+          })
+        : SettlementPolicy.resolveVerificationOutcome({
+            changedFiles: ["src/core.ts"],
+            fileMutations: s.driftedAfterPass
+              ? [
+                  { path: "src/core.ts", seq: 1 },
+                  { path: "src/core.ts", seq: 3 },
+                ]
+              : [
+                  { path: "src/core.ts", seq: 1 },
+                  { path: "README.md", seq: 3 },
+                ],
+            scriptRuns: [
+              {
+                command: "pnpm",
+                args: ["test:changed"],
+                ok: true,
+                exitCode: 0,
+                timedOut: false,
+                seq: 2,
+              },
+            ],
+          });
+
+      if (s.driftedAfterPass) {
+        assert.equal(outcome.verificationStatus, "unverified");
+        assert.equal(outcome.treeVerified, false);
+        assert.equal(outcome.verifiedTreeSha256, undefined);
+        assert(outcome.unverified?.includes("末次写后复验"));
+
+        const followUp = SettlementPolicy.evaluateEmpiricalFollowUp({
+          enforceEmpiricalVerification: true,
+          isHumanTurn: false,
+          isTopLevelSession: true,
+          isWorkflowNode: false,
+          hasActiveChildSubagents: false,
+          canRunProjectExec: true,
+          hasAskRequest: false,
+          receiptStatus: "done",
+          verificationStatus: outcome.verificationStatus,
+          unverified: outcome.unverified,
+          changedFiles: ["src/core.ts"],
+          empiricalFollowUpAttempt: 0,
+        });
+        assert.equal(followUp.shouldFollowUp, true);
+        assert(followUp.followUpPrompt.includes("末次写后复验"));
+      } else {
+        assert.equal(outcome.verificationStatus, "passed");
+        assert.equal(outcome.unverified, undefined);
+        if (s.useTreeHashes) {
+          assert.equal(outcome.treeVerified, true);
+          assert.equal(outcome.verifiedTreeSha256, s.hexA);
+        }
+      }
+
+      const enriched = mergeEnrichedReceipt(
+        {
+          status: "done",
+          summary: "声称已全部验证通过",
+          changedFiles: ["src/core.ts"],
+          verification: outcome.verification,
+          verificationStatus: outcome.verificationStatus,
+          ...(outcome.treeVerified !== undefined ? { treeVerified: outcome.treeVerified } : {}),
+          ...(outcome.verifiedTreeSha256 ? { verifiedTreeSha256: outcome.verifiedTreeSha256 } : {}),
+          ...(outcome.unverified ? { unverified: outcome.unverified } : {}),
+        },
+        ["src/core.ts"],
+      );
+      const reduced = TurnKernel.reduceTurnCompletion(
+        {
+          threadId: `w-tree-${s.idx}`,
+          sessionKind: "coworker",
+          runId: `r-tree-${s.idx}`,
+          currentEpoch: 1,
+          ownerKind: "secretary",
+          capabilities: coworkerCaps,
+          topicId: `t-tree-${s.idx}`,
+          topicTitle: "TreeTopic",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "Verify tree binding",
+          receipt: enriched,
+          checkpointId: `cp-tree-${s.idx}`,
+          needsMirrorSync: false,
+          escalated: false,
+          blockedToolAttempts: [],
+          childDispatches: [],
+          createdAttentionId: null,
+          retryBudget: s.driftedAfterPass ? 1 : 0,
+        },
+        "2026-12-16T00:00:00.000Z",
+      );
+      assert(reduced.parentNotice);
+      const envelope = formatDeskUpdatesEnvelope([reduced.parentNotice.update]);
+      const situationXml = buildSituationXml({
+        openAttentionCount: 0,
+        topics: [
+          {
+            topicId: `t-tree-${s.idx}`,
+            title: "TreeTopic",
+            openAttentionCount: 0,
+            workers: [
+              {
+                workerSessionId: `w-tree-${s.idx}`,
+                name: "Worker",
+                state: "done",
+                verificationStatus: enriched.verificationStatus,
+                treeVerified: enriched.treeVerified,
+                latestReceiptOneLiner: enriched.summary,
+              },
+            ],
+          },
+        ],
+      }).xml;
+      if (s.driftedAfterPass) {
+        assert(envelope.includes('verificationStatus="unverified"'));
+        assert(envelope.includes('treeVerified="false"'));
+        assert(!envelope.includes("verifiedTreeSha256="));
+        assert(situationXml.includes('verificationStatus="unverified" treeVerified="false"'));
+      } else if (s.useTreeHashes) {
+        assert(envelope.includes('verificationStatus="passed"'));
+        assert(envelope.includes('treeVerified="true"'));
+        assert(envelope.includes(`verifiedTreeSha256="${s.hexA}"`));
+        assert(situationXml.includes('verificationStatus="passed" treeVerified="true"'));
+      }
+    },
+  );
+}
+
 export default async function verifySettlementLeaseAndSeedingInvariants() {
   verifyEmpiricalSettlementPolicyAndKernelFollowUp();
   verifyProgressLeasedWatchdogInvariants();
@@ -1061,4 +1225,5 @@ export default async function verifySettlementLeaseAndSeedingInvariants() {
   verifyCasReadSetSeedingAndUntrustedWrap();
   verifySinglePathWorkflowAndWriteScopeInvariants();
   verifyVerificationStatusAndParallelLoopInvariants();
+  verifyTreeBoundPostEditStaleVerificationInvariants();
 }

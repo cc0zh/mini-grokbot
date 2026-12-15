@@ -1,11 +1,12 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { TOOL_OUTPUT_SPILL_REL_DIR } from "../contracts/index.js";
+import { TOOL_OUTPUT_SPILL_MAX_BYTES, TOOL_OUTPUT_SPILL_REL_DIR } from "../contracts/index.js";
 import { isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 import { createWorkspaceIgnoreMatcher, isMandatoryWorkspaceIgnored } from "./workspace-ignore.js";
 
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_DEPTH = 10;
+const MAX_SKIPPED_OVERSIZE_PATHS = 8;
 
 type WorkspacePathErrorCode =
   | "workspace_not_bound"
@@ -145,6 +146,8 @@ export function grepWorkspaceFiles(
       ok: true;
       matches: Array<{ path: string; line: number; text: string }>;
       truncated: boolean;
+      skippedOversizeCount?: number;
+      skippedOversizePaths?: string[];
     }
   | {
       ok: false;
@@ -168,15 +171,27 @@ export function grepWorkspaceFiles(
   const globMatchBasename = Boolean(globStr && !globStr.replaceAll("\\", "/").includes("/"));
   const maxResults = Math.min(100, Math.max(1, Math.trunc(input.maxResults ?? 40)));
   const matches: Array<{ path: string; line: number; text: string }> = [];
+  const skippedOversizePaths: string[] = [];
+  let skippedOversizeCount = 0;
   let truncated = false;
 
   walkWorkspaceFiles(target, (absPath, relPath, size) => {
-    if (size > MAX_SEARCH_FILE_BYTES) return true;
     if (
       globRe &&
       !globRe.test(relPath) &&
       (!globMatchBasename || !globRe.test(path.posix.basename(relPath)))
     ) {
+      return true;
+    }
+    const maxFileBytes =
+      target.isFile || isExplicitToolOutputSpillTarget(relPath)
+        ? TOOL_OUTPUT_SPILL_MAX_BYTES
+        : MAX_SEARCH_FILE_BYTES;
+    if (size > maxFileBytes) {
+      skippedOversizeCount += 1;
+      if (skippedOversizePaths.length < MAX_SKIPPED_OVERSIZE_PATHS) {
+        skippedOversizePaths.push(relPath);
+      }
       return true;
     }
     const buf = readFileSync(absPath);
@@ -197,7 +212,12 @@ export function grepWorkspaceFiles(
     }
     return true;
   });
-  return { ok: true, matches, truncated };
+  return {
+    ok: true,
+    matches,
+    truncated,
+    ...(skippedOversizeCount > 0 ? { skippedOversizeCount, skippedOversizePaths } : {}),
+  };
 }
 
 export function findWorkspaceFiles(

@@ -181,6 +181,12 @@ export function collectSessionContextData(
             workerSessionId: w.id,
             name: w.name,
             state: w.workerState,
+            ...(w.lastReceipt?.verificationStatus
+              ? { verificationStatus: w.lastReceipt.verificationStatus }
+              : {}),
+            ...(w.lastReceipt?.treeVerified !== undefined
+              ? { treeVerified: w.lastReceipt.treeVerified }
+              : {}),
             latestReceiptOneLiner: w.lastReceipt?.summary ?? null,
           })),
         };

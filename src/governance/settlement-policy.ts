@@ -1,9 +1,18 @@
 import type {
   AgentType,
+  ObservedFileMutation,
   ObservedScriptRun,
   VerificationStatus,
   WorkerReceiptStatus,
 } from "../contracts/index.js";
+
+export interface VerificationOutcomeResult {
+  readonly verificationStatus: VerificationStatus;
+  readonly verification?: string;
+  readonly unverified?: string;
+  readonly treeVerified?: boolean;
+  readonly verifiedTreeSha256?: string;
+}
 
 export const DEFAULT_VERIFICATION_RETRY_BUDGET = 2;
 export const MAX_VERIFICATION_RETRY_BUDGET = 3;
@@ -176,29 +185,100 @@ function parseNoteParts(note: string): { cmd: string; ok: boolean } {
   return { cmd, ok: status.startsWith("ok") };
 }
 
-function resolveOutcomeFromScriptRuns(
-  scriptRuns: readonly ObservedScriptRun[],
-  changedFiles: readonly string[] | undefined,
-): { verificationStatus: VerificationStatus; verification?: string; unverified?: string } {
+function resolvePassedSubstantiveOutcome(params: {
+  readonly latestSub: ObservedScriptRun;
+  readonly verification: string | undefined;
+  readonly fileMutations: readonly ObservedFileMutation[] | undefined;
+  readonly currentTreeSha256: string | null | undefined;
+}): VerificationOutcomeResult {
+  const { latestSub, verification, fileMutations, currentTreeSha256 } = params;
+  const verifiedTree = latestSub.postExecTreeSha256?.trim();
+  const currentTree = currentTreeSha256?.trim();
+  const passLabel = formatScriptLabel(latestSub.command, latestSub.args);
+
+  if (verifiedTree && currentTree) {
+    if (verifiedTree === currentTree) {
+      return {
+        verificationStatus: "passed",
+        treeVerified: true,
+        verifiedTreeSha256: verifiedTree,
+        ...(verification ? { verification } : {}),
+      };
+    }
+    return {
+      verificationStatus: "unverified",
+      treeVerified: false,
+      verification: sanitizeDigestText(
+        `写后未复验 (上次通过: ${formatObservedScriptNote(latestSub)})`,
+      ),
+      unverified: sanitizeDigestText(
+        `验证脚本 (${passLabel}) 通过后工作树发生变更，当前工作树未经末次写后复验`,
+      ),
+    };
+  }
+
+  const latestSeq = latestSub.seq;
+  const postWrites =
+    latestSeq !== undefined
+      ? (fileMutations ?? [])
+          .filter((m) => m.seq > latestSeq && !isProseOnlyPath(m.path))
+          .map((m) => m.path)
+      : [];
+  if (postWrites.length > 0) {
+    const shown = [...new Set(postWrites)].slice(0, 6).join(", ");
+    return {
+      verificationStatus: "unverified",
+      treeVerified: false,
+      verification: sanitizeDigestText(
+        `写后未复验 (上次通过: ${formatObservedScriptNote(latestSub)})`,
+      ),
+      unverified: sanitizeDigestText(
+        `验证脚本 (${passLabel}) 通过后又修改了 ${shown}，当前工作树未经末次写后复验`,
+      ),
+    };
+  }
+
+  return {
+    verificationStatus: "passed",
+    ...(verifiedTree ? { treeVerified: true, verifiedTreeSha256: verifiedTree } : {}),
+    ...(verification ? { verification } : {}),
+  };
+}
+
+function resolveOutcomeFromScriptRuns(input: {
+  readonly scriptRuns: readonly ObservedScriptRun[];
+  readonly changedFiles: readonly string[] | undefined;
+  readonly fileMutations?: readonly ObservedFileMutation[] | undefined;
+  readonly currentTreeSha256?: string | null | undefined;
+}): VerificationOutcomeResult {
+  const { scriptRuns, changedFiles } = input;
   const allNotes = scriptRuns.map(formatObservedScriptNote);
   const verification = formatVerificationDigestFromNotes(allNotes);
   const substantive = scriptRuns.filter((r) => isSubstantiveVerificationCommand(r.command, r.args));
   const latestSub = substantive.at(-1);
+  const hasCodeChanges = hasExecutableOrConfigChanges(changedFiles);
   if (!latestSub) {
     return {
       verificationStatus: "unverified",
+      ...(hasCodeChanges ? { treeVerified: false } : {}),
       ...(verification ? { verification } : {}),
-      ...(hasExecutableOrConfigChanges(changedFiles) || scriptRuns.length > 0
+      ...(hasCodeChanges || scriptRuns.length > 0
         ? { unverified: "仅运行了探针/版本查看命令，尚未执行实质项目验证脚本" }
         : {}),
     };
   }
   if (latestSub.ok && latestSub.exitCode === 0 && !latestSub.timedOut && !latestSub.blockedCode) {
-    return { verificationStatus: "passed", ...(verification ? { verification } : {}) };
+    return resolvePassedSubstantiveOutcome({
+      latestSub,
+      verification,
+      fileMutations: input.fileMutations,
+      currentTreeSha256: input.currentTreeSha256,
+    });
   }
   const latestFailNote = formatObservedScriptNote(latestSub);
   return {
     verificationStatus: "failed",
+    treeVerified: false,
     ...(verification ? { verification } : {}),
     unverified: sanitizeDigestText(`最近验证未通过 (${latestFailNote})`),
   };
@@ -208,17 +288,23 @@ function resolveVerificationOutcome(input: {
   readonly scriptRuns?: readonly ObservedScriptRun[] | undefined;
   readonly verificationNotes?: readonly string[] | undefined;
   readonly changedFiles?: readonly string[] | undefined;
-}): { verificationStatus: VerificationStatus; verification?: string; unverified?: string } {
+  readonly fileMutations?: readonly ObservedFileMutation[] | undefined;
+  readonly currentTreeSha256?: string | null | undefined;
+}): VerificationOutcomeResult {
   if (input.scriptRuns && input.scriptRuns.length > 0) {
-    return resolveOutcomeFromScriptRuns(input.scriptRuns, input.changedFiles);
+    return resolveOutcomeFromScriptRuns({
+      scriptRuns: input.scriptRuns,
+      changedFiles: input.changedFiles,
+      fileMutations: input.fileMutations,
+      currentTreeSha256: input.currentTreeSha256,
+    });
   }
   const notes = (input.verificationNotes ?? []).map((n) => n.trim()).filter(Boolean);
   if (notes.length === 0) {
+    const hasCodeChanges = hasExecutableOrConfigChanges(input.changedFiles);
     return {
       verificationStatus: "unverified",
-      ...(hasExecutableOrConfigChanges(input.changedFiles)
-        ? { unverified: "未运行项目脚本验证" }
-        : {}),
+      ...(hasCodeChanges ? { treeVerified: false, unverified: "未运行项目脚本验证" } : {}),
     };
   }
   const verification = formatVerificationDigestFromNotes(notes);
@@ -297,16 +383,20 @@ function evaluateEmpiricalFollowUp(input: {
       followUpPrompt: `[系统实证收口提示] 最近一次项目验证脚本未通过（${input.unverified?.trim() || "测试/检查失败"}）。请定位并修复问题后立即再次调用 run_project_script 验证通过，切勿在未通过时直接声明完成。`,
     };
   }
-  const hasUnverified = Boolean(input.unverified?.trim());
-  if (!hasUnverified || !hasExecutableOrConfigChanges(input.changedFiles)) {
+  const unverifiedReason = input.unverified?.trim() ?? "";
+  if (!unverifiedReason || !hasExecutableOrConfigChanges(input.changedFiles)) {
     return { shouldFollowUp: false };
   }
   const shown = files.slice(0, 8).join(", ");
+  const isStalePostEdit = unverifiedReason.includes("末次写后复验");
+  const followUpPrompt = isStalePostEdit
+    ? `[系统实证收口提示] ${unverifiedReason}（涉及变更：${shown}）。请立即调用 run_project_script 对当前最新工作树重新运行项目测试或检查脚本，确认最终工作树验证通过后再汇报收口（除非验证报错需修复，切勿创建额外报告文件）。`
+    : `[系统实证收口提示] 你已修改可执行源码或配置文件（${shown}），但尚未运行项目验证脚本。请立即调用 run_project_script 运行对应的项目测试或检查脚本确认通过后再汇报收口（除非验证报错需修复，切勿创建额外报告文件）。`;
   return {
     shouldFollowUp: true,
     nextAttempt: input.empiricalFollowUpAttempt + 1,
     carryChangedFiles: files,
-    followUpPrompt: `[系统实证收口提示] 你已修改可执行源码或配置文件（${shown}），但尚未运行项目验证脚本。请立即调用 run_project_script 运行对应的项目测试或检查脚本确认通过后再汇报收口（除非验证报错需修复，切勿创建额外报告文件）。`,
+    followUpPrompt,
   };
 }
 

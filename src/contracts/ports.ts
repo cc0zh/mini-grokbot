@@ -5,10 +5,12 @@ import type {
   CapabilityPackId,
   Message,
   RawLlmUsage,
+  Schedule,
   SessionActivityEvent,
   SessionLoopTerminalStatus,
   ToolId,
   Topic,
+  VerificationStatus,
   WorkerReceipt,
   WorkerSession,
   WorkerState,
@@ -76,6 +78,8 @@ export interface DeskSituationTopic {
     name: string;
     agentType?: AgentType;
     state: string;
+    verificationStatus?: VerificationStatus;
+    treeVerified?: boolean;
     latestReceiptOneLiner: string | null;
   }>;
   workflows?: TopicWorkflowSummaryItem[];
@@ -119,6 +123,9 @@ export interface DeskQueuedUpdate {
   originalTask?: string;
   changedFiles?: readonly string[];
   verification?: string | null;
+  verificationStatus?: VerificationStatus;
+  treeVerified?: boolean;
+  verifiedTreeSha256?: string | null;
   unverified?: string | null;
   timestamp: string;
 }
@@ -461,6 +468,11 @@ export type TurnPromptContextSpec =
       activatedGlobalSkillDirs?: Set<string>;
     };
 
+export interface ObservedFileMutation {
+  readonly path: string;
+  readonly seq: number;
+}
+
 export interface ObservedScriptRun {
   readonly command: string;
   readonly args?: readonly string[];
@@ -468,13 +480,17 @@ export interface ObservedScriptRun {
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly blockedCode?: string;
+  readonly seq?: number;
+  readonly postExecTreeSha256?: string;
 }
 
 export interface EmpiricalTurnEvidence {
   readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
   readonly changedFiles: readonly string[];
+  readonly fileMutations?: readonly ObservedFileMutation[];
   readonly verificationNotes: readonly string[];
   readonly scriptRuns?: readonly ObservedScriptRun[];
+  readonly currentTreeSha256?: string | null;
   readonly askRequest: {
     readonly question: string;
     readonly options: readonly string[];
@@ -628,4 +644,22 @@ export type RawSessionContextData = RawDispatcherContextData | RawWorkerContextD
 export interface CollectedSessionContextData {
   current: RawSessionContextData;
   peers: RawSessionContextData[];
+}
+
+export type ScheduleExternalDigests = Readonly<Record<string, string | null | undefined>>;
+
+export interface ScheduleExternalProbeInput {
+  readonly schedule: Schedule;
+  readonly topic: Topic | null;
+  readonly signal?: AbortSignal;
+}
+
+export interface ScheduleExternalProbePort {
+  probe(
+    input: ScheduleExternalProbeInput,
+  ):
+    | Promise<ScheduleExternalDigests | null | undefined>
+    | ScheduleExternalDigests
+    | null
+    | undefined;
 }

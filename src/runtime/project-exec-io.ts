@@ -1,9 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { TOOL_OUTPUT_SPILL_REL_DIR, truncateToolOutputText } from "../contracts/index.js";
+import {
+  TOOL_OUTPUT_SPILL_MAX_BYTES,
+  TOOL_OUTPUT_SPILL_REL_DIR,
+  truncateToolOutputText,
+} from "../contracts/index.js";
 
-const MAX_EXEC_SPILL_CAPTURE_BYTES = 2 * 1024 * 1024;
+const MAX_EXEC_SPILL_CAPTURE_BYTES = TOOL_OUTPUT_SPILL_MAX_BYTES;
 const MAX_EXEC_COMBINED_LINES = 1_850;
 const MAX_EXEC_COMBINED_BYTES = 44 * 1024;
 

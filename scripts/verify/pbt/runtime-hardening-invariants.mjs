@@ -14,6 +14,7 @@ import {
   DEFAULT_IDLE_MODEL_MS,
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
+  TOOL_OUTPUT_SPILL_MAX_BYTES,
   TOOL_OUTPUT_SPILL_REL_DIR,
   truncateToolOutputText,
 } from "../../../dist/contracts/index.js";
@@ -49,6 +50,7 @@ import { runProperty } from "../pbt-harness.mjs";
 function verifyWriteTimeTruncationBounds() {
   assert.equal(TOOL_OUTPUT_MAX_LINES, 2_000);
   assert.equal(TOOL_OUTPUT_MAX_BYTES, 51_200);
+  assert.equal(TOOL_OUTPUT_SPILL_MAX_BYTES, 2 * 1024 * 1024);
   assert.equal(TOOL_OUTPUT_SPILL_REL_DIR, ".mgb-tmp/tool-outputs");
 
   const smallText = "line1\nline2\nline3";
@@ -795,6 +797,78 @@ async function verifySpillDirExplicitQueryAndKeepaliveStreamInvariants() {
     assert.equal(explicitDirFind.ok, true);
     assert.equal(explicitDirFind.files.length, 1);
     assert.equal(explicitDirFind.files[0]?.path, execRes.spilledOutputPath);
+
+    // 528 KB ~ 1.5 MB spill log grep alignment (up to 2 MiB) + >512 KB general scan skippedOversizeCount
+    const bigSpillRel = ".mgb-tmp/tool-outputs/oversize-640kb.log";
+    const over2MbSpillRel = ".mgb-tmp/tool-outputs/over-2mb.log";
+    const chunkLine = `${"p".repeat(120)}\n`;
+    const pad320Kb = chunkLine.repeat(2800);
+    writeFileSync(
+      join(root, bigSpillRel),
+      `${pad320Kb}STAGE4_SPILL_640KB_NEEDLE: summary 42 passed\n${pad320Kb}`,
+      "utf8",
+    );
+    writeFileSync(
+      join(root, over2MbSpillRel),
+      `${chunkLine.repeat(18_000)}STAGE4_SPILL_640KB_NEEDLE_TOO_BIG\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(root, "large-general.txt"),
+      `${chunkLine.repeat(5_000)}GENERAL_SCAN_NEEDLE_SKIPPED\n`,
+      "utf8",
+    );
+    writeFileSync(join(root, "small-general.txt"), "GENERAL_SCAN_NEEDLE_HIT\n", "utf8");
+
+    const bigSpillFileGrep = grepWorkspaceFiles(root, {
+      pattern: "STAGE4_SPILL_640KB_NEEDLE",
+      path: bigSpillRel,
+    });
+    assert.equal(bigSpillFileGrep.ok, true);
+    assert.equal(
+      bigSpillFileGrep.matches.length,
+      1,
+      ">512KB spill log up to 2MB must match via explicit file path",
+    );
+    assert.equal(bigSpillFileGrep.skippedOversizeCount, undefined);
+
+    const bigSpillDirGrep = grepWorkspaceFiles(root, {
+      pattern: "STAGE4_SPILL_640KB_NEEDLE",
+      path: ".mgb-tmp/tool-outputs",
+    });
+    assert.equal(bigSpillDirGrep.ok, true);
+    assert.equal(
+      bigSpillDirGrep.matches.length,
+      1,
+      ">512KB spill log up to 2MB must match via .mgb-tmp/tool-outputs dir scan",
+    );
+    assert.equal(
+      bigSpillDirGrep.skippedOversizeCount,
+      1,
+      ">2MB spill file must report oversize skip",
+    );
+    assert.deepEqual(bigSpillDirGrep.skippedOversizePaths, [over2MbSpillRel]);
+
+    const generalScanWithOversize = grepWorkspaceFiles(root, {
+      pattern: "GENERAL_SCAN_NEEDLE",
+    });
+    assert.equal(generalScanWithOversize.ok, true);
+    assert.equal(generalScanWithOversize.matches.length, 1);
+    assert.equal(generalScanWithOversize.matches[0]?.path, "small-general.txt");
+    assert.equal(generalScanWithOversize.skippedOversizeCount, 1);
+    assert.deepEqual(generalScanWithOversize.skippedOversizePaths, ["large-general.txt"]);
+
+    const globScopedGeneralScan = grepWorkspaceFiles(root, {
+      pattern: "GENERAL_SCAN_NEEDLE",
+      glob: "small-*.txt",
+    });
+    assert.equal(globScopedGeneralScan.ok, true);
+    assert.equal(globScopedGeneralScan.matches.length, 1);
+    assert.equal(
+      globScopedGeneralScan.skippedOversizeCount,
+      undefined,
+      "files filtered out by glob must not inflate skippedOversizeCount",
+    );
   } finally {
     rmSync(root, {
       recursive: true,

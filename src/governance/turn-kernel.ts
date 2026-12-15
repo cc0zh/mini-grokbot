@@ -79,6 +79,8 @@ function computeSignalFingerprint(update: {
   readonly blocker?: string | null;
   readonly needsUserInput?: string | null;
   readonly checkpointId?: string | null;
+  readonly verificationStatus?: string | null;
+  readonly treeVerified?: boolean | null;
 }): string {
   const canonical = JSON.stringify([
     update.kind,
@@ -88,6 +90,8 @@ function computeSignalFingerprint(update: {
     update.blocker ?? "",
     update.needsUserInput ?? "",
     update.checkpointId ?? "",
+    update.verificationStatus,
+    update.treeVerified,
   ]);
   return createHash("sha256").update(canonical).digest("hex").slice(0, 24);
 }
@@ -359,6 +363,9 @@ function buildReceiptAttentionPayload(
     blocker: receipt.blocker,
     changedFiles: receipt.changedFiles ? [...receipt.changedFiles] : undefined,
     verification: receipt.verification,
+    verificationStatus: receipt.verificationStatus,
+    treeVerified: receipt.treeVerified,
+    verifiedTreeSha256: receipt.verifiedTreeSha256,
     unverified: receipt.unverified,
     checkpointId: input.checkpointId ?? undefined,
     options: input.decisionOptions ? [...input.decisionOptions] : undefined,
@@ -391,6 +398,9 @@ function buildParentNoticeFromCompletion(
       decisionOptions: input.decisionOptions,
       changedFiles: receipt.changedFiles,
       verification: receipt.verification,
+      verificationStatus: receipt.verificationStatus,
+      treeVerified: receipt.treeVerified,
+      verifiedTreeSha256: receipt.verifiedTreeSha256,
       unverified: receipt.unverified,
       checkpointId: input.checkpointId ?? undefined,
       retryBudget: input.retryBudget ?? 0,
@@ -817,14 +827,14 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
           receiptStatus: receipt.status,
           emitAttention: !isHumanTurn && failReason !== "interrupted",
           isHumanTurn,
-          payload: {
+          payload: omitEmptyFields({
             status: receipt.status,
             summary: receipt.summary,
             blocker: classified.blocker,
             originalTask: input.originalTask,
-            ...(receipt.changedFiles?.length ? { changedFiles: [...receipt.changedFiles] } : {}),
-            ...(receipt.verification ? { verification: receipt.verification } : {}),
-          },
+            changedFiles: receipt.changedFiles,
+            verification: receipt.verification,
+          }) as ReceiptAttentionPayload,
         })
       : null;
   const parentNotice = buildFailureParentNotice({
