@@ -1,15 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type {
-  Api,
-  AssistantMessage,
-  ImageContent,
-  ProviderId,
-  TextContent,
-  ToolCall,
-  ToolResultMessage,
-  Usage,
-  UserMessage,
-} from "@earendil-works/pi-ai";
+import type { ImageContent, TextContent, UserMessage } from "@earendil-works/pi-ai";
 import {
   ATTACHMENT_TAG_SOURCE,
   DESK_DISPATCH_END_MARKER,
@@ -39,6 +29,7 @@ import {
   buildSituationXml,
   escapeXmlAttr,
   formatDeskUpdateEntryXml,
+  formatHandoffAnchorXml,
   formatHardRulesXml,
   formatHistoryMessageLine,
   formatMemoryIndexXml,
@@ -49,32 +40,20 @@ import {
   WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
+import {
+  appendOrphanReplayForUserMessage,
+  appendReplayReceiptsForRun,
+  DEFAULT_HISTORY_MODEL,
+  type HistoryModelMeta,
+  indexReplayReceipts,
+  makeAssistantMsg,
+} from "./replay-messages.js";
 import { expandLeadingSkillsForPrompt } from "./skill-loader.js";
 
+export type { HistoryModelMeta };
 export { WORKER_SYSTEM_PROMPT };
 
 export const HISTORY_CHUNK_SIZE = CompactionPolicy.HISTORY_CHUNK_SIZE;
-
-const ZERO_USAGE: Usage = {
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-export type HistoryModelMeta = {
-  api: Api;
-  provider: ProviderId;
-  id: string;
-};
-
-const DEFAULT_HISTORY_MODEL: HistoryModelMeta = {
-  api: "openai-completions",
-  provider: "openai",
-  id: "history",
-};
 
 export function hydrateUserMessageContent(
   text: string,
@@ -104,41 +83,6 @@ export function hydrateUserMessageContent(
   return [{ type: "text", text: nextText }, ...images];
 }
 
-function hydrateReplayReceiptContent(
-  row: ToolReceiptReplayRow,
-  vision?: VisionHydrationOptions,
-): (TextContent | ImageContent)[] {
-  const textPart: TextContent = { type: "text", text: row.replayText };
-  if (!vision?.supportsVision || row.folded || !row.ok) return [textPart];
-  if (!row.replayText.includes('"visionInjected":true')) return [textPart];
-  try {
-    const parsed = JSON.parse(row.replayText) as {
-      kind?: unknown;
-      visionInjected?: unknown;
-      casSha256?: unknown;
-    };
-    if (
-      parsed.kind !== "image" ||
-      parsed.visionInjected !== true ||
-      typeof parsed.casSha256 !== "string"
-    ) {
-      return [textPart];
-    }
-    const rec = vision.attachmentCas?.get(parsed.casSha256);
-    if (!rec) return [textPart];
-    return [
-      textPart,
-      {
-        type: "image",
-        mimeType: rec.mimeType,
-        data: Buffer.from(rec.bytes).toString("base64"),
-      },
-    ];
-  } catch {
-    return [textPart];
-  }
-}
-
 function makeUserMsg(
   text: string,
   timestamp: number,
@@ -147,123 +91,9 @@ function makeUserMsg(
   return { role: "user", content: hydrateUserMessageContent(text, vision), timestamp };
 }
 
-function makeAssistantMsg(
-  text: string,
-  timestamp: number,
-  modelMeta: HistoryModelMeta,
-): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    api: modelMeta.api,
-    provider: modelMeta.provider,
-    model: modelMeta.id,
-    usage: ZERO_USAGE,
-    stopReason: "stop",
-    timestamp,
-  };
-}
-
-function safeParseToolArgs(argsJson: string): ToolCall["arguments"] {
-  try {
-    const parsed = JSON.parse(argsJson);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as ToolCall["arguments"])
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function appendReplayReceiptsForRun(
-  out: AgentMessage[],
-  receipts: readonly ToolReceiptReplayRow[],
-  modelMeta: HistoryModelMeta,
-  vision?: VisionHydrationOptions,
-): void {
-  for (const r of receipts) {
-    const rts = Number.isFinite(Date.parse(r.createdAt)) ? Date.parse(r.createdAt) : 0;
-    const callId = r.toolCallId || r.receiptId;
-    const callMsg: AssistantMessage = {
-      role: "assistant",
-      content: [
-        {
-          type: "toolCall",
-          id: callId,
-          name: r.toolName,
-          arguments: safeParseToolArgs(r.argsJson),
-        },
-      ],
-      api: modelMeta.api,
-      provider: modelMeta.provider,
-      model: modelMeta.id,
-      usage: ZERO_USAGE,
-      stopReason: "toolUse",
-      timestamp: rts,
-    };
-    const resultMsg: ToolResultMessage = {
-      role: "toolResult",
-      toolCallId: callId,
-      toolName: r.toolName,
-      content: hydrateReplayReceiptContent(r, vision),
-      isError: !r.ok,
-      timestamp: rts,
-    };
-    out.push(callMsg, resultMsg);
-  }
-}
-
-const INTERRUPTED_RUN_REPLAY_NOTE = "[本轮执行中断，以上为已落盘工具回执。]";
-
-function indexReplayReceipts(
-  retainedMessages: readonly Message[],
-  replayReceipts?: readonly ToolReceiptReplayRow[],
-): {
-  byAssistantRun: Map<string, ToolReceiptReplayRow[]>;
-  orphanByInputMsg: Map<string, ToolReceiptReplayRow[]>;
-} | null {
-  if (!replayReceipts?.length) {
-    return null;
-  }
-  const claimedRunIds = new Set<string>();
-  for (const msg of retainedMessages) {
-    if (msg.author === "assistant" && msg.runId) {
-      claimedRunIds.add(msg.runId);
-    }
-  }
-  const byAssistantRun = new Map<string, ToolReceiptReplayRow[]>();
-  const orphanByInputMsg = new Map<string, ToolReceiptReplayRow[]>();
-  for (const r of replayReceipts) {
-    if (claimedRunIds.has(r.runId)) {
-      const list = byAssistantRun.get(r.runId) ?? [];
-      list.push(r);
-      byAssistantRun.set(r.runId, list);
-    } else if (r.inputMessageId) {
-      const list = orphanByInputMsg.get(r.inputMessageId) ?? [];
-      list.push(r);
-      orphanByInputMsg.set(r.inputMessageId, list);
-    }
-  }
-  return { byAssistantRun, orphanByInputMsg };
-}
-
-function appendOrphanReplayForUserMessage(
-  out: AgentMessage[],
-  orphanReceipts: readonly ToolReceiptReplayRow[] | undefined,
-  fallbackTs: number,
-  modelMeta: HistoryModelMeta,
-  vision?: VisionHydrationOptions,
-): void {
-  if (!orphanReceipts?.length) return;
-  appendReplayReceiptsForRun(out, orphanReceipts, modelMeta, vision);
-  const lastIso = orphanReceipts.at(-1)?.createdAt;
-  const parsedTs = lastIso ? Date.parse(lastIso) : Number.NaN;
-  const endTs = Number.isFinite(parsedTs) ? parsedTs : fallbackTs;
-  out.push(makeAssistantMsg(INTERRUPTED_RUN_REPLAY_NOTE, endTs, modelMeta));
-}
-
 function buildNativeHistoryMessages(input: {
   stablePrefix: string;
+  handoffAnchor?: string;
   retainedMessages: readonly Message[];
   omittedCount: number;
   replayReceipts?: readonly ToolReceiptReplayRow[];
@@ -301,6 +131,10 @@ function buildNativeHistoryMessages(input: {
   if (input.stablePrefix) {
     pushMessage("user", input.stablePrefix, 0);
     pushMessage("assistant", "已确认规则与上下文。", 0);
+  }
+  if (input.handoffAnchor) {
+    pushMessage("user", input.handoffAnchor, 0);
+    pushMessage("assistant", "已确认前序交接摘要。", 0);
   }
   if (input.omittedCount > 0) {
     pushMessage("user", `<omitted count="${input.omittedCount}" />`, 0);
@@ -544,15 +378,14 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
   });
   const memoryIndexXml = spec.memoryIndexXml?.trim() ?? "";
   const availableSkillsXml = spec.availableSkillsXml?.trim() ?? "";
-  const handoffXml = spec.handoffSummary?.trim()
-    ? `<handoff-summary>\n${escapePromptData(spec.handoffSummary.trim())}\n</handoff-summary>`
-    : "";
-  const stablePrefix = [hardRulesXml, memoryIndexXml, availableSkillsXml, handoffXml]
+  const handoffXml = formatHandoffAnchorXml(spec.handoffSummary);
+  const stablePrefix = [hardRulesXml, memoryIndexXml, availableSkillsXml]
     .filter(Boolean)
     .join("\n");
   const promptMessage = spec.tailBlocks.filter(Boolean).join("\n");
   const baseEnvelope = [
     stablePrefix,
+    handoffXml,
     '<history>\n<omitted count="999" />\n</history>',
     promptMessage,
   ]
@@ -590,6 +423,7 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
 
   const historyMessages = buildNativeHistoryMessages({
     stablePrefix,
+    ...(handoffXml ? { handoffAnchor: handoffXml } : {}),
     retainedMessages: trimmed.retainedMessages,
     omittedCount: trimmed.historyOmitted,
     ...(spec.replayReceipts ? { replayReceipts: spec.replayReceipts } : {}),
@@ -597,7 +431,9 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
     ...(spec.vision ? { vision: spec.vision } : {}),
   });
 
-  const userPrompt = [stablePrefix, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n");
+  const userPrompt = [stablePrefix, handoffXml, trimmed.historyBlock, promptMessage]
+    .filter(Boolean)
+    .join("\n");
 
   return {
     hardRulesXml,
@@ -850,6 +686,11 @@ function buildMemoryCompactionUserPrompt(req: MemoryCompactionDistillRequest): s
       "  </turn>",
     ].join("\n");
   });
+  const retryBlock = req.retryFeedback?.trim()
+    ? [
+        `<previous-output-error>\n${escapePromptData(req.retryFeedback.trim())}\n请严格只输出单个合法 JSON 对象：{"noop":true,"candidates":[]} 或 {"noop":false,"candidates":[{"summary":"...","detail":"...","keywords":["..."],"relPath":null,"supersedesId":null}]}。\n</previous-output-error>`,
+      ]
+    : [];
   return [
     `<memory-compaction-input topicId="${escapeXmlAttr(req.topicId)}" topicTitle="${escapeXmlAttr(req.topicTitle)}">`,
     `<existing-experiences count="${existingLines.length}">`,
@@ -859,6 +700,7 @@ function buildMemoryCompactionUserPrompt(req: MemoryCompactionDistillRequest): s
     `<settled-turns count="${turnLines.length}">`,
     ...turnLines,
     "</settled-turns>",
+    ...retryBlock,
     "</memory-compaction-input>",
   ].join("\n");
 }
@@ -867,4 +709,5 @@ export const MemoryCompactionPrompt = Object.freeze({
   SYSTEM_PROMPT: MEMORY_COMPACTION_SYSTEM_PROMPT,
   buildUserPrompt: buildMemoryCompactionUserPrompt,
   parseReply: MemoryPolicy.parseCompactionModelOutput,
+  isTransientError: MemoryPolicy.isTransientCompactionNetworkError,
 });

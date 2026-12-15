@@ -210,7 +210,7 @@ function buildTddCriticLoopBlueprint(args: WorkflowPresetBuildArgs = {}): Workfl
         nodeId: "critic_review",
         title: "同人只读复核",
         agentType: "reviewer",
-        promptTemplate: `以同一审查上下文只读复核实现改动、测试真实性与潜在回归问题：\n${goal}`,
+        promptTemplate: `以同一审查上下文只读复核实现改动、测试真实性与潜在回归问题：\n${goal}\n\n[强制裁决格式] 回复末尾必须单独一行输出严格封闭标签 <verdict>PASS</verdict>（仅在完全通过时）或 <verdict>REJECT</verdict>（存在缺陷或未充分验证时）。缺失或非法标签将被按 Fail-Closed 规则判为 REJECT 打回。`,
         sandboxMode: "readonly_shared",
         sessionSlot: "critic",
         ...packs,
@@ -633,6 +633,45 @@ export function listAvailableWorkflowPresetIds(options?: {
   return [...seen.entries()].map(([presetId, presetSource]) => ({ presetId, presetSource }));
 }
 
+export type CriticVerdictReason =
+  | "explicit_pass"
+  | "explicit_reject"
+  | "missing_tag"
+  | "invalid_value"
+  | "conflicting_tags";
+
+const VERDICT_TAG_RE = /<verdict>([\s\S]*?)<\/verdict>/g;
+
+export function parseCriticVerdict(rawText: string): {
+  readonly verdict: "PASS" | "REJECT";
+  readonly reason: CriticVerdictReason;
+} {
+  if (!rawText) return { verdict: "REJECT", reason: "missing_tag" };
+  const values: string[] = [];
+  VERDICT_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = VERDICT_TAG_RE.exec(rawText);
+  while (match) {
+    values.push((match[1] ?? "").trim());
+    match = VERDICT_TAG_RE.exec(rawText);
+  }
+  if (values.length === 0) {
+    return { verdict: "REJECT", reason: "missing_tag" };
+  }
+  for (const v of values) {
+    if (v !== "PASS" && v !== "REJECT") {
+      return { verdict: "REJECT", reason: "invalid_value" };
+    }
+  }
+  const hasPass = values.includes("PASS");
+  const hasReject = values.includes("REJECT");
+  if (hasPass && hasReject) {
+    return { verdict: "REJECT", reason: "conflicting_tags" };
+  }
+  return hasPass
+    ? { verdict: "PASS", reason: "explicit_pass" }
+    : { verdict: "REJECT", reason: "explicit_reject" };
+}
+
 export const WORKFLOW_PRESETS = Object.freeze({
   "arena-compare": buildArenaCompareBlueprint,
   "tdd-critic-loop": buildTddCriticLoopBlueprint,
@@ -641,5 +680,6 @@ export const WORKFLOW_PRESETS = Object.freeze({
   build: buildPresetBlueprint,
   resolve: resolveWorkflowPreset,
   listAvailable: listAvailableWorkflowPresetIds,
+  parseCriticVerdict,
   ids: workflowBuiltinPresetIdSchema.options,
 });

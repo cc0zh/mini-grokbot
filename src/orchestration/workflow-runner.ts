@@ -15,7 +15,7 @@ import type {
 } from "../contracts/index.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
-import { WORKFLOW_PRESETS } from "../governance/workflow-presets.js";
+import { parseCriticVerdict, WORKFLOW_PRESETS } from "../governance/workflow-presets.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -36,8 +36,6 @@ import {
   resolveWorkflowAttentionInTx,
   withRunLock,
 } from "./workflow-runner-effects.js";
-
-const REVIEW_REJECT_RE = /(?:\bREJECTED\b|\bCHANGES_REQUESTED\b|不通过|打回|驳回)/i;
 
 export interface DispatchWorkflowInput {
   readonly topicId?: string;
@@ -241,27 +239,34 @@ export async function handleWorkerTurnSettledOp(
     );
     if (!runningState) return;
 
-    const worker = ctx.store.transaction(() => {
+    const { receipt, reviewText } = ctx.store.transaction(() => {
       dismissWorkerAttentionTypesInTx(
         ctx.store,
         threadId,
         ["STALLED_OR_ERROR", "READY_FOR_REVIEW"],
         "dismissed",
       );
-      return ctx.store.getWorkerSession(threadId);
+      const worker = ctx.store.getWorkerSession(threadId);
+      const lastAssistant = ctx.store
+        .listMessages(threadId)
+        .filter((m) => m.author === "assistant")
+        .at(-1)?.text;
+      return {
+        receipt: worker?.lastReceipt ?? null,
+        reviewText: lastAssistant ?? worker?.lastReceipt?.summary ?? "",
+      };
     });
     if (runningState.snapshotId) refreshSnapshotStateOp(ctx, runningState.snapshotId);
 
-    const receipt = worker?.lastReceipt ?? null;
     const hasReviewLoop = run.blueprint.edges.some(
       (e) =>
         e.kind === "loop" &&
         e.fromNodeId === runningState.nodeId &&
         e.onCondition === "review_rejected",
     );
+    const verdictParsed = hasReviewLoop ? parseCriticVerdict(reviewText) : null;
     const reviewRejected =
-      hasReviewLoop &&
-      Boolean(receipt?.blocker || (receipt?.summary && REVIEW_REJECT_RE.test(receipt.summary)));
+      hasReviewLoop && (Boolean(receipt?.blocker) || verdictParsed?.verdict !== "PASS");
     const failed = settledStatus !== "completed" || receipt?.status === "error";
     const nowIso = new Date().toISOString();
 
@@ -278,7 +283,11 @@ export async function handleWorkerTurnSettledOp(
           ...(reviewRejected
             ? {
                 reviewRejected: true,
-                feedback: receipt?.blocker || receipt?.summary || "Review rejected.",
+                feedback:
+                  receipt?.blocker ||
+                  (verdictParsed?.reason === "explicit_reject"
+                    ? receipt?.summary || "Review rejected (<verdict>REJECT</verdict>)."
+                    : `Review fail-closed REJECT (${verdictParsed?.reason ?? "missing_tag"}): ${receipt?.summary || "missing <verdict>PASS</verdict>"}`),
               }
             : {}),
         };

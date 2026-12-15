@@ -156,6 +156,7 @@ export interface SessionActivityEvent {
   toolCallId?: string;
   isError?: boolean;
   targetKey?: string;
+  observationHash?: string;
   at: number;
 }
 
@@ -203,6 +204,9 @@ export const workerReceiptStatusSchema = z.enum([
   "interrupted",
 ]);
 
+export const verificationStatusSchema = z.enum(["passed", "failed", "unverified"]);
+export type VerificationStatus = z.infer<typeof verificationStatusSchema>;
+
 const receiptPlainText = nonblankText.refine(
   (text) =>
     !text.includes("\0") &&
@@ -227,6 +231,7 @@ export const workerReceiptSchema = z.strictObject({
     .max(32)
     .optional(),
   verification: receiptPlainText.optional(),
+  verificationStatus: verificationStatusSchema.optional(),
   unverified: receiptPlainText.optional(),
 });
 
@@ -259,11 +264,20 @@ export const runFailureSchema = z.enum([
 ]);
 export const runStatusSchema = z.enum(["running", "completed", "failed"]);
 
+export const rawLlmUsageSchema = z.strictObject({
+  inputTokens: z.int().nonnegative(),
+  outputTokens: z.int().nonnegative(),
+  cacheReadTokens: z.int().nonnegative(),
+  cacheWriteTokens: z.int().nonnegative(),
+});
+export type RawLlmUsage = z.infer<typeof rawLlmUsageSchema>;
+
 const runFields = {
   id,
   inputMessageId: id,
   ownerKind: runOwnerKindSchema.default("system"),
   startedAt: timestamp,
+  usage: rawLlmUsageSchema.optional(),
 };
 
 export const runningRunSchema = z.strictObject({

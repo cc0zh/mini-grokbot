@@ -1,20 +1,16 @@
-import {
-  type ApprovalDispatchPayload,
-  type AttentionItemType,
-  type AttentionPayloadMap,
-  CHAIN_TIMEOUT_MS,
-  type NeedDecisionPayload,
-  type ReadyForReviewPayload,
-  RUN_MAX_TIMEOUT_MS,
-  RUN_TIMEOUT_MS,
-  type RunFailure,
-  type ScheduleKind,
-  type ScheduleStatus,
-  type SessionActivityKind,
-  type SessionKind,
-  type StalledOrErrorPayload,
-  type WorkerReceiptStatus,
-  type WorkerState,
+import type {
+  ApprovalDispatchPayload,
+  AttentionItemType,
+  AttentionPayloadMap,
+  NeedDecisionPayload,
+  ReadyForReviewPayload,
+  RunFailure,
+  ScheduleKind,
+  ScheduleStatus,
+  SessionKind,
+  StalledOrErrorPayload,
+  WorkerReceiptStatus,
+  WorkerState,
 } from "../contracts/index.js";
 
 /* -------------------------------------------------------------------------- */
@@ -56,6 +52,8 @@ function stripModelErrorPrefix(rawError: string | null | undefined): {
 }
 
 const BUDGET_EXCEEDED_LIVENESS_RE = /^(?:llm_turn_budget_exceeded|tool_call_budget_exceeded)$/i;
+const LOOP_GUARD_LIVENESS_RE =
+  /^(?:repeated_failure_streak|no_progress_loop|tool_error_budget_exceeded)$/i;
 
 function classifyLivenessAbort(
   livenessReason: string,
@@ -68,6 +66,15 @@ function classifyLivenessAbort(
       failReason: "model_output_truncated",
       isRetryable: true,
       retryBudget: usedRetries < maxRetries ? 1 : 0,
+      blocker: cleanLiveness,
+      shouldTriggerCompaction: false,
+    };
+  }
+  if (LOOP_GUARD_LIVENESS_RE.test(cleanLiveness)) {
+    return {
+      failReason: "internal_error",
+      isRetryable: false,
+      retryBudget: 0,
       blocker: cleanLiveness,
       shouldTriggerCompaction: false,
     };
@@ -177,286 +184,10 @@ export const FailurePolicy = Object.freeze({
 });
 
 /* -------------------------------------------------------------------------- */
-/* 2. LivenessPolicy                                                          */
+/* 2. LivenessPolicy (re-exported for kernel import compatibility)            */
 /* -------------------------------------------------------------------------- */
 
-const DEFAULT_LIVENESS_TABLE = Object.freeze({
-  idleWindowMs: Object.freeze({
-    idle_model: 45_000,
-    idle_text: 30_000,
-    idle_tool: 25_000,
-  }),
-  runTimeoutMs: RUN_TIMEOUT_MS,
-  maxRunTimeoutMs: RUN_MAX_TIMEOUT_MS,
-  chainTimeoutMs: CHAIN_TIMEOUT_MS,
-  stallThresholdMs: 120_000,
-  roleBudgets: Object.freeze({
-    coworker: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
-    subagent: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
-    secretary: Object.freeze({ maxLlmTurns: 32, maxToolCalls: 64 }),
-  }),
-});
-
-interface LivenessLimits {
-  readonly idleWindowMs: {
-    readonly idle_model: number;
-    readonly idle_text: number;
-    readonly idle_tool: number;
-  };
-  readonly runTimeoutMs: number;
-  readonly maxRunTimeoutMs: number;
-  readonly chainTimeoutMs: number;
-  readonly stallThresholdMs: number;
-  readonly maxLlmTurns?: number;
-  readonly maxToolCalls?: number;
-}
-
-interface LivenessState {
-  readonly threadId: string;
-  readonly sessionKind: SessionKind;
-  readonly startedAtMs: number;
-  readonly chainStartedAtMs: number;
-  readonly lastActivityAtMs: number;
-  readonly idleCause: keyof LivenessLimits["idleWindowMs"];
-  readonly idleDeadlineMs: number;
-  readonly runLeaseDeadlineMs: number;
-  readonly hardRunDeadlineMs: number;
-  readonly leaseRenewalCount: number;
-  readonly failureStreak: number;
-  readonly maxFailureStreak: number;
-  readonly recentTargets: readonly string[];
-  readonly llmTurnCount: number;
-  readonly toolCallCount: number;
-  readonly warnedBudget: boolean;
-  readonly limits: LivenessLimits;
-}
-
-export interface LivenessEvent {
-  type: SessionActivityKind | "tick";
-  cause?: "model" | "text" | "tool" | undefined;
-  toolName?: string | undefined;
-  toolOk?: boolean | undefined;
-  targetKey?: string | undefined;
-  anomalyBlocked?: boolean | undefined;
-  nowMs: number;
-}
-
-type LivenessDecision =
-  | "continue"
-  | { action: "warn"; reason: string }
-  | { action: "abort"; reason: string };
-
-function resolveLivenessLimits(
-  sessionKind: SessionKind,
-  overrides?: Partial<{
-    idleWindowMs: Partial<Record<keyof LivenessLimits["idleWindowMs"], number>>;
-    runTimeoutMs: number;
-    maxRunTimeoutMs: number;
-    chainTimeoutMs: number;
-    stallThresholdMs: number;
-    maxLlmTurns: number;
-    maxToolCalls: number;
-  }>,
-): LivenessLimits {
-  const roleDefaults = DEFAULT_LIVENESS_TABLE.roleBudgets[sessionKind];
-  const runTimeoutMs = overrides?.runTimeoutMs ?? DEFAULT_LIVENESS_TABLE.runTimeoutMs;
-  const maxRunTimeoutMs =
-    overrides?.maxRunTimeoutMs ?? Math.max(runTimeoutMs, DEFAULT_LIVENESS_TABLE.maxRunTimeoutMs);
-  return {
-    idleWindowMs: {
-      ...DEFAULT_LIVENESS_TABLE.idleWindowMs,
-      ...overrides?.idleWindowMs,
-    },
-    runTimeoutMs,
-    maxRunTimeoutMs,
-    chainTimeoutMs: overrides?.chainTimeoutMs ?? DEFAULT_LIVENESS_TABLE.chainTimeoutMs,
-    stallThresholdMs: overrides?.stallThresholdMs ?? DEFAULT_LIVENESS_TABLE.stallThresholdMs,
-    maxLlmTurns: overrides?.maxLlmTurns ?? roleDefaults.maxLlmTurns,
-    maxToolCalls: overrides?.maxToolCalls ?? roleDefaults.maxToolCalls,
-  };
-}
-
-function createLivenessState(input: {
-  threadId: string;
-  sessionKind: SessionKind;
-  nowMs: number;
-  limits?: Parameters<typeof resolveLivenessLimits>[1];
-}): LivenessState {
-  const limits = resolveLivenessLimits(input.sessionKind, input.limits);
-  const initialLeaseMs = Math.min(limits.runTimeoutMs, limits.maxRunTimeoutMs);
-  return {
-    threadId: input.threadId,
-    sessionKind: input.sessionKind,
-    startedAtMs: input.nowMs,
-    chainStartedAtMs: input.nowMs,
-    lastActivityAtMs: input.nowMs,
-    idleCause: "idle_model",
-    idleDeadlineMs: input.nowMs + limits.idleWindowMs.idle_model,
-    runLeaseDeadlineMs: input.nowMs + initialLeaseMs,
-    hardRunDeadlineMs: input.nowMs + limits.maxRunTimeoutMs,
-    leaseRenewalCount: 0,
-    failureStreak: 0,
-    maxFailureStreak: 0,
-    recentTargets: [],
-    llmTurnCount: 0,
-    toolCallCount: 0,
-    warnedBudget: false,
-    limits,
-  };
-}
-
-function hasSameTargetLoopInWindow(targets: readonly string[]): boolean {
-  const counts = new Map<string, number>();
-  for (const key of targets) {
-    const next = (counts.get(key) ?? 0) + 1;
-    if (next >= 4) return true;
-    counts.set(key, next);
-  }
-  return false;
-}
-
-function updateProgressLeaseOnToolEnd(
-  state: LivenessState,
-  event: LivenessEvent,
-): Pick<
-  LivenessState,
-  | "runLeaseDeadlineMs"
-  | "leaseRenewalCount"
-  | "failureStreak"
-  | "maxFailureStreak"
-  | "recentTargets"
-> {
-  if (event.type !== "tool_execution_end") {
-    return {
-      runLeaseDeadlineMs: state.runLeaseDeadlineMs,
-      leaseRenewalCount: state.leaseRenewalCount,
-      failureStreak: state.failureStreak,
-      maxFailureStreak: state.maxFailureStreak,
-      recentTargets: state.recentTargets,
-    };
-  }
-  const targetKey = event.targetKey ?? event.toolName ?? "tool";
-  const recentTargets = [...state.recentTargets.slice(-7), targetKey];
-  const toolOk = event.toolOk !== false;
-  const failureStreak = Number(!toolOk) * (state.failureStreak + 1);
-  const maxFailureStreak = Math.max(state.maxFailureStreak, failureStreak);
-  const canExtend =
-    toolOk &&
-    !event.anomalyBlocked &&
-    maxFailureStreak < 3 &&
-    !hasSameTargetLoopInWindow(recentTargets);
-  const extended = canExtend
-    ? Math.min(
-        state.hardRunDeadlineMs,
-        Math.max(state.runLeaseDeadlineMs, event.nowMs + state.limits.runTimeoutMs),
-      )
-    : state.runLeaseDeadlineMs;
-  return {
-    runLeaseDeadlineMs: extended,
-    leaseRenewalCount: state.leaseRenewalCount + Number(extended > state.runLeaseDeadlineMs),
-    failureStreak,
-    maxFailureStreak,
-    recentTargets,
-  };
-}
-
-function isBudgetThresholdApproaching(state: LivenessState): boolean {
-  if (state.warnedBudget) return false;
-  const toolNear =
-    state.limits.maxToolCalls !== undefined &&
-    state.toolCallCount >= Math.ceil(state.limits.maxToolCalls * 0.8);
-  const turnNear =
-    state.limits.maxLlmTurns !== undefined &&
-    state.llmTurnCount >= Math.ceil(state.limits.maxLlmTurns * 0.8);
-  return toolNear || turnNear;
-}
-
-function checkLivenessBudgetAbort(state: LivenessState): LivenessDecision | null {
-  if (state.limits.maxToolCalls !== undefined && state.toolCallCount > state.limits.maxToolCalls) {
-    return { action: "abort", reason: "tool_call_budget_exceeded" };
-  }
-  if (state.limits.maxLlmTurns !== undefined && state.llmTurnCount > state.limits.maxLlmTurns) {
-    return { action: "abort", reason: "llm_turn_budget_exceeded" };
-  }
-  return null;
-}
-
-const IDLE_CAUSE_BY_PROGRESS = Object.freeze({
-  text: "idle_text",
-  tool: "idle_tool",
-  model: "idle_model",
-} as const);
-
-function resolveIdleCause(cause?: "model" | "text" | "tool"): keyof LivenessLimits["idleWindowMs"] {
-  return IDLE_CAUSE_BY_PROGRESS[cause ?? "model"];
-}
-
-function reduceLiveness(
-  state: LivenessState,
-  event: LivenessEvent,
-): { state: LivenessState; decision: LivenessDecision } {
-  const { nowMs } = event;
-  if (nowMs >= state.chainStartedAtMs + state.limits.chainTimeoutMs) {
-    return {
-      state,
-      decision: { action: "abort", reason: "watchdog_chain_hard" },
-    };
-  }
-  if (nowMs >= Math.min(state.runLeaseDeadlineMs, state.hardRunDeadlineMs)) {
-    return {
-      state,
-      decision: { action: "abort", reason: "watchdog_run_hard" },
-    };
-  }
-  if (event.type === "tick") {
-    return nowMs >= state.idleDeadlineMs
-      ? {
-          state,
-          decision: { action: "abort", reason: `watchdog_${state.idleCause}` },
-        }
-      : { state, decision: "continue" };
-  }
-
-  const nextIdleCause = resolveIdleCause(event.cause);
-  const leasePatch = updateProgressLeaseOnToolEnd(state, event);
-  const nextState: LivenessState = {
-    ...state,
-    ...leasePatch,
-    lastActivityAtMs: nowMs,
-    idleCause: nextIdleCause,
-    idleDeadlineMs: nowMs + state.limits.idleWindowMs[nextIdleCause],
-    llmTurnCount: state.llmTurnCount + Number(event.type === "turn_start"),
-    toolCallCount: state.toolCallCount + Number(event.type === "tool_execution_start"),
-  };
-
-  const budgetAbort = checkLivenessBudgetAbort(nextState);
-  if (budgetAbort) {
-    return { state: nextState, decision: budgetAbort };
-  }
-  if (isBudgetThresholdApproaching(nextState)) {
-    return {
-      state: { ...nextState, warnedBudget: true },
-      decision: { action: "warn", reason: "budget_threshold_approaching" },
-    };
-  }
-  return { state: nextState, decision: "continue" };
-}
-
-function isHeartbeatStalled(
-  lastHeartbeatAtMs: number,
-  nowMs: number,
-  stallThresholdMs = DEFAULT_LIVENESS_TABLE.stallThresholdMs,
-): boolean {
-  return nowMs - lastHeartbeatAtMs >= Math.max(1_000, stallThresholdMs);
-}
-
-export const LivenessPolicy = Object.freeze({
-  table: DEFAULT_LIVENESS_TABLE,
-  resolveLimits: resolveLivenessLimits,
-  createState: createLivenessState,
-  reduce: reduceLiveness,
-  isHeartbeatStalled,
-});
+export { type LivenessEvent, LivenessPolicy } from "./liveness-policy.js";
 
 /* -------------------------------------------------------------------------- */
 /* 3. AttentionPolicy                                                         */
@@ -868,7 +599,7 @@ const SECRETARY_CAPABILITIES: RoleCapabilities = Object.freeze({
 });
 
 const COWORKER_CAPABILITIES: RoleCapabilities = Object.freeze({
-  livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
+  livenessDefaults: Object.freeze({ maxLlmTurns: 45, maxToolCalls: 96 }),
   compactionStrategy: "in_place",
   supportsAskRelay: true,
   captureWorkspaceCheckpoint: true,
@@ -880,7 +611,7 @@ const COWORKER_CAPABILITIES: RoleCapabilities = Object.freeze({
 });
 
 const SUBAGENT_CAPABILITIES: RoleCapabilities = Object.freeze({
-  livenessDefaults: Object.freeze({ maxLlmTurns: 48, maxToolCalls: 96 }),
+  livenessDefaults: Object.freeze({ maxLlmTurns: 45, maxToolCalls: 96 }),
   compactionStrategy: "in_place",
   supportsAskRelay: false,
   captureWorkspaceCheckpoint: false,

@@ -367,7 +367,7 @@ export default async function verifyWorkflowPredecessorSeeding() {
         return;
       }
       if (lastUser.includes("以同一审查上下文只读复核")) {
-        await sseText(res, "同槽位只读复核通过。", { model });
+        await sseText(res, "同槽位只读复核通过。\n<verdict>PASS</verdict>", { model });
         return;
       }
     }

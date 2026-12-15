@@ -81,6 +81,7 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: Att
       input: {
         command: string;
         args?: string[];
+        cwd?: string;
         timeoutMs?: number;
         signal?: AbortSignal;
         executionRootDir?: string | null;
@@ -93,6 +94,7 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: Att
         rootDir: execRoot,
         command: input.command,
         ...(input.args ? { args: input.args } : {}),
+        ...(input.cwd ? { cwd: input.cwd } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
         ...(input.activatedGlobalSkillDirs

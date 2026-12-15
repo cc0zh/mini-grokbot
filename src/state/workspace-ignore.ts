@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";
 
-const MANDATORY_IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv"]);
+const MANDATORY_IGNORED_DIRS = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp"]);
 const SQLITE_DB_FILE_RE = /\.sqlite(?:-wal|-shm|-journal)?$/i;
 
 interface CompiledIgnoreRule {

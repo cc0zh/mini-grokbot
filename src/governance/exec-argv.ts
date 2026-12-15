@@ -140,7 +140,8 @@ export function canonicalizeExecArgv(
       return {
         ok: false,
         code: parsed.code,
-        message: "Shell metacharacters or malformed quotes are forbidden.",
+        message:
+          'Shell metacharacters (|, &, ;, <, >, $(), backticks) or malformed quotes are forbidden (shell: false direct argv only). Rewrite examples: use { command: "npm", args: ["test"], cwd: "packages/app" } instead of "cd packages/app && npm test", or make separate run_project_script calls.',
       };
     }
     rawBin = parsed.argv[0] ?? "";
@@ -160,7 +161,7 @@ export function canonicalizeExecArgv(
     return {
       ok: false,
       code: "invalid_command",
-      message: `Direct shell interpreter "${baseBinName}" is forbidden.`,
+      message: `Direct shell interpreter "${baseBinName}" is forbidden (shell: false direct argv only). Example: call { command: "node", args: ["script.mjs"] } or { command: "npm", args: ["test"], cwd: "subdir" } instead of invoking "${baseBinName}".`,
     };
   }
 

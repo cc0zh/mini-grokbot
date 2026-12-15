@@ -20,6 +20,7 @@ export interface ToolReceiptRecord {
 
 export interface ToolReceiptReplayRow extends ToolReceiptRecord {
   readonly inputMessageId?: string | null | undefined;
+  readonly llmTurnIndex?: number | undefined;
   readonly toolCallId: string;
   readonly argsJson: string;
   readonly replayText: string;
@@ -28,6 +29,7 @@ export interface ToolReceiptReplayRow extends ToolReceiptRecord {
 
 export interface ToolExecutionCapture {
   readonly seq: number;
+  readonly llmTurnIndex?: number | undefined;
   readonly toolCallId: string;
   readonly toolName: string;
   readonly args: Record<string, unknown>;

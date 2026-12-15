@@ -420,7 +420,9 @@ export default async function verifyWorkflowArenaAndTdd() {
       if (lastUser.includes("以同一审查上下文只读复核")) {
         captured.criticReviewToolNames = getToolNames(body);
         captured.criticReviewMessageCount = messages.length;
-        await sseText(res, "同人只读复核通过，测试与实现一致。", { model });
+        await sseText(res, "同人只读复核通过，测试与实现一致。\n<verdict>PASS</verdict>", {
+          model,
+        });
         return;
       }
     }

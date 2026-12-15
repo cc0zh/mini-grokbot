@@ -14,20 +14,21 @@ import {
   type SessionStatsAnomaly,
   type SessionStatsResult,
   type SnapshotReadSet,
-  type StaleReadNotice,
   type ToolExecutionCapture,
   type ToolReceiptRecord,
   type ToolReceiptReplayRow,
   TREE_HASH_EXEC_TOOL_SET,
   type WorkspaceManifest,
 } from "../contracts/index.js";
+import {
+  checkFileWriteFreshnessFromDb,
+  DELETED_FILE_SENTINEL,
+  detectStaleReadsFromDb,
+} from "./receipt-freshness.js";
 import { resolveRecordedExecutionFileSha } from "./receipt-read-seeding.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
-const INLINE_RECEIPT_CHAR_LIMIT = 800;
-const ERROR_TAIL_LINES = 15;
-const ERROR_TAIL_CHAR_LIMIT = 1200;
 const MAX_ARGS_SUMMARY_CHARS = 120;
 
 function resolveBlobDir(
@@ -80,10 +81,13 @@ export function summarizeToolArgs(args: Record<string, unknown>): string {
   return raw === "{}" ? "" : compactText(raw, MAX_ARGS_SUMMARY_CHARS);
 }
 
+const SHA256_EMPTY_PLACEHOLDER = DELETED_FILE_SENTINEL;
+
 function resolveFileTargetInfo(
   toolName: string,
   args: Record<string, unknown>,
   workspacePath: string | null | undefined,
+  rawOutput: string,
 ): { targetPath: string; fileSha256: string; isReadTool: boolean } {
   if (!FILE_TARGET_TOOL_SET.has(toolName) || typeof args.path !== "string") {
     return { targetPath: "", fileSha256: "", isReadTool: false };
@@ -94,12 +98,17 @@ function resolveFileTargetInfo(
     return { targetPath: "", fileSha256: "", isReadTool };
   }
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-  const fileSha256 = st?.isFile()
-    ? hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true })
-    : "";
+  if (st?.isFile()) {
+    return {
+      targetPath: resolved.relPath,
+      fileSha256: hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true }),
+      isReadTool,
+    };
+  }
+  const confirmedMissing = isReadTool && rawOutput.includes('"file_not_found"');
   return {
     targetPath: resolved.relPath,
-    fileSha256,
+    fileSha256: confirmedMissing ? SHA256_EMPTY_PLACEHOLDER : "",
     isReadTool,
   };
 }
@@ -120,12 +129,6 @@ function extractInspectableText(rawOutput: string): string {
   }
 }
 
-function buildErrorTail(rawOutput: string): string {
-  const inspectable = extractInspectableText(rawOutput);
-  const lines = inspectable.replace(/\r\n/g, "\n").split("\n");
-  return lines.slice(-ERROR_TAIL_LINES).join("\n").slice(-ERROR_TAIL_CHAR_LIMIT);
-}
-
 export function buildReceiptReplayText(input: {
   receiptId: string;
   toolName: string;
@@ -137,15 +140,7 @@ export function buildReceiptReplayText(input: {
   outputBlobId: string;
   rawOutput: string;
 }): string {
-  if (input.rawOutput.length <= INLINE_RECEIPT_CHAR_LIMIT) {
-    return input.rawOutput;
-  }
-  const summaryPart = input.argsSummary ? ` ${input.argsSummary}` : "";
-  const header = `[receipt #${input.receiptId} | ${input.toolName}${summaryPart} | ok=${input.ok} | ${input.durationMs}ms | ${input.lineCount} lines (${input.byteLen}B) -> blob:${input.outputBlobId.slice(0, 12)}]`;
-  if (!input.ok) {
-    return `${header}\n${buildErrorTail(input.rawOutput)}`;
-  }
-  return `${header}\nUse inspect_receipt("${input.receiptId}") to read slices or grep.`;
+  return input.rawOutput;
 }
 
 function mapReceiptRow(row: Record<string, unknown>): ToolReceiptReplayRow {
@@ -155,6 +150,7 @@ function mapReceiptRow(row: Record<string, unknown>): ToolReceiptReplayRow {
     runId: String(row.run_id),
     inputMessageId: row.input_message_id as string | null | undefined,
     seq: Number(row.seq),
+    llmTurnIndex: Number(row.llm_turn_index ?? 0),
     toolName: String(row.tool_name),
     argsSummary: decodeText(row.args_summary as SQLOutputValue | undefined),
     ok: Number(row.ok) === 1,
@@ -306,10 +302,10 @@ export const ReceiptStore = Object.freeze({
     const insert = stmt(
       db,
       `INSERT OR IGNORE INTO tool_receipts (
-         receipt_id, thread_id, run_id, seq, tool_name, args_summary, ok,
+         receipt_id, thread_id, run_id, seq, llm_turn_index, tool_name, args_summary, ok,
          duration_ms, byte_len, line_count, output_blob_id, target_path, file_sha256,
          is_read_tool, tool_call_id, args_json, replay_text, folded, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     );
     const records: ToolReceiptRecord[] = [];
     for (let execIdx = 0; execIdx < input.executions.length; execIdx += 1) {
@@ -321,7 +317,7 @@ export const ReceiptStore = Object.freeze({
       const lineCount =
         inspectable.length === 0 ? 0 : inspectable.replace(/\r\n/g, "\n").split("\n").length;
       const outputBlobId = writeBlobText(blobDir, inspectable);
-      const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, execRoot);
+      const fileInfo = resolveFileTargetInfo(exec.toolName, exec.args, execRoot, exec.rawOutput);
       const fileSha256 = resolveRecordedExecutionFileSha({
         exec,
         execIdx,
@@ -347,6 +343,7 @@ export const ReceiptStore = Object.freeze({
         input.threadId,
         input.runId,
         exec.seq,
+        Math.max(0, Math.trunc(exec.llmTurnIndex ?? 0)),
         exec.toolName,
         encodeText(argsSummary),
         exec.ok ? 1 : 0,
@@ -399,10 +396,10 @@ export const ReceiptStore = Object.freeze({
     const insert = stmt(
       db,
       `INSERT INTO tool_receipts (
-         receipt_id, thread_id, run_id, seq, tool_name, args_summary, ok,
+         receipt_id, thread_id, run_id, seq, llm_turn_index, tool_name, args_summary, ok,
          duration_ms, byte_len, line_count, output_blob_id, target_path, file_sha256,
          is_read_tool, tool_call_id, args_json, replay_text, folded, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     let cloned = 0;
     for (const [oldRunId, newRunId] of input.runIdMap.entries()) {
@@ -418,6 +415,7 @@ export const ReceiptStore = Object.freeze({
           input.targetThreadId,
           newRunId,
           rec.seq,
+          rec.llmTurnIndex ?? 0,
           rec.toolName,
           encodeText(rec.argsSummary),
           rec.ok ? 1 : 0,
@@ -486,52 +484,41 @@ export const ReceiptStore = Object.freeze({
     };
   },
 
-  detectStaleReads(
+  detectStaleReads: detectStaleReadsFromDb,
+  checkFileWriteFreshness: checkFileWriteFreshnessFromDb,
+
+  rollbackFileBaselinesForRewind(
     db: DatabaseSync,
-    threadId: string,
-    workspacePath: string | null,
-    executionRootDir?: string | null,
-  ): StaleReadNotice[] {
-    const effectiveRoot = executionRootDir ?? workspacePath;
-    if (!isBoundWorkspaceDir(effectiveRoot)) return [];
+    input: {
+      threadId: string;
+      excludedMessageIds: readonly string[];
+      checkpointCreatedAt?: string | undefined;
+    },
+  ): number {
+    const excludedSet = new Set(input.excludedMessageIds);
     const rows = stmt(
       db,
-      `SELECT receipt_id, target_path, file_sha256 FROM tool_receipts
-       WHERE thread_id = ? AND is_read_tool = 1 AND target_path <> '' AND file_sha256 <> ''
-       ORDER BY rowid ASC`,
-    ).all(threadId);
-    const latestByPath = new Map<string, { receiptId: string; fileSha256: string }>();
+      `SELECT tr.receipt_id, tr.created_at, r.input_message_id, m.id AS assistant_msg_id
+       FROM tool_receipts tr
+       LEFT JOIN runs r ON r.thread_id = tr.thread_id AND r.id = tr.run_id
+       LEFT JOIN messages m ON m.thread_id = tr.thread_id AND m.run_id = tr.run_id AND m.role = 'assistant'
+       WHERE tr.thread_id = ? AND tr.folded = 0`,
+    ).all(input.threadId);
+    const foldStmt = stmt(db, "UPDATE tool_receipts SET folded = 1 WHERE receipt_id = ?");
+    let foldedCount = 0;
     for (const row of rows) {
-      latestByPath.set(String(row.target_path), {
-        receiptId: String(row.receipt_id),
-        fileSha256: String(row.file_sha256),
-      });
+      const inId = row.input_message_id ? String(row.input_message_id) : "";
+      const outId = row.assistant_msg_id ? String(row.assistant_msg_id) : "";
+      const afterCut =
+        excludedSet.has(inId) ||
+        excludedSet.has(outId) ||
+        (excludedSet.size === 0 &&
+          Boolean(input.checkpointCreatedAt) &&
+          String(row.created_at) > (input.checkpointCreatedAt ?? ""));
+      if (!afterCut) continue;
+      foldedCount += Number(foldStmt.run(String(row.receipt_id)).changes);
     }
-    const notices: StaleReadNotice[] = [];
-    for (const [relPath, info] of latestByPath.entries()) {
-      const resolved = resolveSafeWorkspacePath(effectiveRoot, relPath);
-      if (!resolved.ok) continue;
-      const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-      if (!st?.isFile()) {
-        notices.push({
-          receiptId: info.receiptId,
-          path: relPath,
-          reason: "deleted",
-        });
-        continue;
-      }
-      const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, {
-        racySafe: true,
-      });
-      if (currentSha !== info.fileSha256) {
-        notices.push({
-          receiptId: info.receiptId,
-          path: relPath,
-          reason: "modified",
-        });
-      }
-    }
-    return notices;
+    return foldedCount;
   },
 
   extractReadSetForThreads(

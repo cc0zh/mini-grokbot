@@ -28,6 +28,7 @@
     "attention_items",
     "checkpoints",
     "memory_compaction_batches",
+    "memory_compaction_dead_letters",
     "memory_compaction_watermarks",
     "memory_funnel_stats",
     "memory_items",
@@ -368,6 +369,11 @@
       "in_progress",
       "done",
       "completed"
+    ],
+    "verificationStatusSchema": [
+      "passed",
+      "failed",
+      "unverified"
     ],
     "workerAskRelayStatusSchema": [
       "pending_secretary",

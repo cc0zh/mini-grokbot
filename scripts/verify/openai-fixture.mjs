@@ -193,20 +193,32 @@ function parseReasoningOverride(turnScope) {
   return match ? match[1] : null;
 }
 
-function makeChunk(model, delta, finishReason = null) {
+function parseUsageOverride(turnScope) {
+  const match = /\[\[usage:(\{[\s\S]*?\})\]\]/u.exec(turnScope);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = JSON.parse(match[1]);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function makeChunk(model, delta, finishReason = null, usage = undefined) {
   return `data: ${JSON.stringify({
     id: `chatcmpl-${randomUUID().slice(0, 8)}`,
     object: "chat.completion.chunk",
     created: 1,
     model,
     choices: [{ index: 0, delta, finish_reason: finishReason }],
+    ...(usage ? { usage } : {}),
   })}\n\n`;
 }
 
 export async function sseText(
   res,
   text,
-  { delayMs = 0, chunkSize = 12, reasoning = null, model = FIXTURE_MODEL } = {},
+  { delayMs = 0, chunkSize = 12, reasoning = null, model = FIXTURE_MODEL, usage = undefined } = {},
 ) {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   res.write(makeChunk(model, { role: "assistant" }));
@@ -224,12 +236,16 @@ export async function sseText(
     res.write(makeChunk(model, { content: text.slice(i, i + chunkSize) }));
   }
   if (res.writableEnded || res.destroyed) return;
-  res.write(makeChunk(model, {}, "stop"));
+  res.write(makeChunk(model, {}, "stop", usage));
   res.write("data: [DONE]\n\n");
   res.end();
 }
 
-export async function sseToolCalls(res, calls, { delayMs = 0, model = FIXTURE_MODEL } = {}) {
+export async function sseToolCalls(
+  res,
+  calls,
+  { delayMs = 0, model = FIXTURE_MODEL, usage = undefined } = {},
+) {
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   res.write(makeChunk(model, { role: "assistant" }));
   if (delayMs > 0) {
@@ -250,7 +266,7 @@ export async function sseToolCalls(res, calls, { delayMs = 0, model = FIXTURE_MO
       })),
     }),
   );
-  res.write(makeChunk(model, {}, "tool_calls"));
+  res.write(makeChunk(model, {}, "tool_calls", usage));
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -279,10 +295,11 @@ export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE
     tailMsg?.role === "user" && !isSyntheticToolResultImageUserMessage(tailMsg)
       ? parseDirectiveCalls(turnScope, "call")
       : [];
+  const usage = parseUsageOverride(turnScope) ?? undefined;
   const calls =
     turnCalls.length > 0 ? turnCalls : sawToolResult ? [] : parseDirectiveCalls(turnScope, "tool");
   if (calls.length > 0) {
-    await sseToolCalls(res, calls, { model });
+    await sseToolCalls(res, calls, { model, usage });
     return;
   }
   const slowMs = parseSlowMs(turnScope);
@@ -297,10 +314,10 @@ export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE
     const chunkSize = Math.max(1, Math.ceil(reply.length / parts));
     const actualParts = Math.max(1, Math.ceil(reply.length / chunkSize));
     const perChunkDelay = Math.max(10, Math.round(slowMs / actualParts));
-    await sseText(res, reply, { delayMs: perChunkDelay, chunkSize, reasoning, model });
+    await sseText(res, reply, { delayMs: perChunkDelay, chunkSize, reasoning, model, usage });
     return;
   }
-  await sseText(res, reply, { reasoning, model });
+  await sseText(res, reply, { reasoning, model, usage });
 }
 
 export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 0 } = {}) {
@@ -361,6 +378,7 @@ export async function startOpenAiFixture(onChatCompletion, { port: listenPort = 
           at: Date.now(),
           index: requestCount,
           model: body?.model,
+          headers: { ...req.headers },
           messageCount: messages.length,
           systemSha256: systemMsg ? sha256Hex(JSON.stringify(systemMsg)) : undefined,
           messageSha256: messages.map((m) => sha256Hex(JSON.stringify(m))),

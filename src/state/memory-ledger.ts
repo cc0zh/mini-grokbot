@@ -5,12 +5,14 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   canonicalTombstoneSeed,
   type MemoryCompactionBatchRecord,
+  type MemoryCompactionDeadLetterRecord,
   type MemoryCompactionPriorRecord,
   type MemoryCompactionWatermark,
   type MemoryFileState,
   type MemoryFunnelReport,
   type MemoryFunnelStats,
   type MemoryScope,
+  memoryCompactionDeadLetterSchema,
   memoryCompactionPriorRecordSchema,
   type SettledMainlineTurnSlice,
 } from "../contracts/index.js";
@@ -567,6 +569,76 @@ function buildFunnelReport(
   };
 }
 
+function recordCompactionDeadLetter(
+  db: DatabaseSync,
+  input: {
+    topicId: string;
+    fromRowid: number;
+    toRowid: number;
+    errorSummary: string;
+    rawOutputSha256: string;
+    attempts: number;
+  },
+): MemoryCompactionDeadLetterRecord {
+  const id = `mdlq_${randomUUID().slice(0, 12)}`;
+  const createdAt = nowIso();
+  const cleanSummary = input.errorSummary.trim().slice(0, 400) || "invalid_compaction_output";
+  const fromRowid = Math.max(0, Math.trunc(input.fromRowid));
+  const toRowid = Math.max(fromRowid, Math.trunc(input.toRowid));
+  const attempts = Math.max(1, Math.trunc(input.attempts));
+  stmt(
+    db,
+    `INSERT INTO memory_compaction_dead_letters (
+       id, topic_id, from_rowid, to_rowid, error_summary, raw_output_sha256, attempts, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    input.topicId,
+    fromRowid,
+    toRowid,
+    encodeText(cleanSummary),
+    input.rawOutputSha256,
+    attempts,
+    createdAt,
+  );
+  return memoryCompactionDeadLetterSchema.parse({
+    id,
+    topicId: input.topicId,
+    fromRowid,
+    toRowid,
+    errorSummary: cleanSummary,
+    rawOutputSha256: input.rawOutputSha256,
+    attempts,
+    createdAt,
+  });
+}
+
+function listCompactionDeadLetters(
+  db: DatabaseSync,
+  topicId: string,
+  limit = 50,
+): MemoryCompactionDeadLetterRecord[] {
+  const capped = Math.min(200, Math.max(1, Math.trunc(limit)));
+  const rows = stmt(
+    db,
+    `SELECT * FROM memory_compaction_dead_letters
+     WHERE topic_id = ?
+     ORDER BY rowid DESC LIMIT ?`,
+  ).all(topicId, capped) as Row[];
+  return rows.map((row) =>
+    memoryCompactionDeadLetterSchema.parse({
+      id: String(row.id),
+      topicId: String(row.topic_id),
+      fromRowid: Number(row.from_rowid),
+      toRowid: Number(row.to_rowid),
+      errorSummary: decodeText(row.error_summary),
+      rawOutputSha256: String(row.raw_output_sha256),
+      attempts: Number(row.attempts),
+      createdAt: String(row.created_at),
+    }),
+  );
+}
+
 export const MemoryCompactionLedger = Object.freeze({
   getWatermark: getTopicWatermark,
   saveWatermark: saveTopicWatermark,
@@ -575,5 +647,7 @@ export const MemoryCompactionLedger = Object.freeze({
   getBatchById: getCompactionBatchById,
   listBatches: listCompactionBatches,
   markBatchRolledBack: markCompactionBatchRolledBack,
+  recordDeadLetter: recordCompactionDeadLetter,
+  listDeadLetters: listCompactionDeadLetters,
   getFunnelReport: buildFunnelReport,
 });

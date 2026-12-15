@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   Agent,
   type AgentMessage,
@@ -330,6 +331,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       detail: string | null;
       args: Record<string, unknown>;
       seq: number;
+      llmTurnIndex: number;
     }
   >();
   const toolExecutions: ToolExecutionCapture[] = [];
@@ -451,6 +453,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       detail,
       args: argsObj,
       seq: execSeq,
+      llmTurnIndex: llmTurnCount,
     });
     input.onToolActivity?.({
       phase: "started",
@@ -482,15 +485,6 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       typeof meta?.args.path === "string" && meta.args.path.length > 0
         ? meta.args.path
         : `${event.toolName}:${meta?.detail ?? ""}`;
-    input.onActivity?.({
-      kind: "tool_execution_end",
-      cause: "model",
-      toolName: event.toolName,
-      toolCallId: event.toolCallId,
-      isError: Boolean(event.isError),
-      targetKey,
-      at: Date.now(),
-    });
     const durationMs =
       meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt));
     const rawOutput = (() => {
@@ -508,8 +502,23 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       }
       return typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
     })();
+    const observationHash = createHash("sha256")
+      .update(`${event.toolName}\0${JSON.stringify(meta?.args ?? {})}\0${rawOutput}`)
+      .digest("hex")
+      .slice(0, 24);
+    input.onActivity?.({
+      kind: "tool_execution_end",
+      cause: "model",
+      toolName: event.toolName,
+      toolCallId: event.toolCallId,
+      isError: Boolean(event.isError),
+      targetKey,
+      observationHash,
+      at: Date.now(),
+    });
     const capture: ToolExecutionCapture = {
       seq: meta?.seq ?? toolExecutions.length + 1,
+      llmTurnIndex: meta?.llmTurnIndex ?? llmTurnCount,
       toolCallId: event.toolCallId,
       toolName: event.toolName,
       args: meta?.args ?? {},

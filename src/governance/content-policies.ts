@@ -55,7 +55,9 @@ export const RewindPolicy = Object.freeze({
 const OUTPUT_RESERVE_TOKENS = 4096;
 const PROMPT_SAFETY_MARGIN_TOKENS = 128;
 const HISTORY_CHUNK_SIZE = 8;
-const DEFAULT_SESSION_ROLL_TOKENS = 32_000;
+const DEFAULT_SESSION_ROLL_TOKENS = 120_000;
+const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
+const SMALL_WINDOW_ROLL_RATIO = 0.8;
 const MESSAGE_FRAMING_OVERHEAD_TOKENS = 6;
 
 function estimateMessageTokens(input: string | { text: string } | { content: string }): number {
@@ -116,6 +118,100 @@ function selectChunkAlignedHistoryStart(
   return chunkAligned < totalMessages ? chunkAligned : fitStart;
 }
 
+function resolveEffectiveRollThreshold(input: {
+  readonly configuredThreshold?: number | undefined;
+  readonly contextWindow?: number | undefined;
+}): number {
+  if (input.configuredThreshold !== undefined && input.configuredThreshold > 0) {
+    return Math.trunc(input.configuredThreshold);
+  }
+  if (input.contextWindow !== undefined && input.contextWindow > 0) {
+    return Math.max(
+      1,
+      Math.min(
+        DEFAULT_SESSION_ROLL_TOKENS,
+        Math.floor(input.contextWindow * SMALL_WINDOW_ROLL_RATIO),
+      ),
+    );
+  }
+  return DEFAULT_SESSION_ROLL_TOKENS;
+}
+
+function selectHandoffCutIndex(input: {
+  readonly messages: readonly { readonly author: "user" | "assistant" }[];
+  readonly tokensPerMessage: readonly number[];
+  readonly keepRecentTokens?: number | undefined;
+  readonly force?: boolean | undefined;
+}): number {
+  const total = input.messages.length;
+  if (total === 0) return 0;
+  if (input.force) return total;
+  const keepBudget = Math.max(0, input.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS);
+  if (keepBudget === 0) return total;
+
+  const groupStarts: number[] = [];
+  for (let i = 0; i < total; i += 1) {
+    if (i === 0 || input.messages[i]?.author === "user") {
+      groupStarts.push(i);
+    }
+  }
+  if (groupStarts.length <= 1) {
+    let singleGroupTokens = 0;
+    for (let i = 0; i < total; i += 1) {
+      singleGroupTokens += Math.max(0, input.tokensPerMessage[i] ?? 0);
+    }
+    return singleGroupTokens > keepBudget ? total : 0;
+  }
+  let keptTokens = 0;
+  let cutIdx = groupStarts.at(-1) ?? 0;
+  for (let g = groupStarts.length - 1; g >= 0; g -= 1) {
+    const start = groupStarts[g] ?? 0;
+    const end = g + 1 < groupStarts.length ? (groupStarts[g + 1] ?? total) : total;
+    let groupTokens = 0;
+    for (let i = start; i < end; i += 1) {
+      groupTokens += Math.max(0, input.tokensPerMessage[i] ?? 0);
+    }
+    if (g < groupStarts.length - 1 && keptTokens + groupTokens > keepBudget) {
+      break;
+    }
+    keptTokens += groupTokens;
+    cutIdx = start;
+  }
+  return cutIdx;
+}
+
+function selectNativeMessageTailStart(
+  messages: readonly { readonly role: string }[],
+  tokensPerMessage: readonly number[],
+  keepRecentTokens = DEFAULT_KEEP_RECENT_TOKENS,
+): number {
+  const total = messages.length;
+  if (total === 0) return 0;
+  const groupStarts: number[] = [];
+  for (let i = 0; i < total; i += 1) {
+    const role = messages[i]?.role;
+    if (i === 0 || role === "user" || (role === "assistant" && messages[i - 1]?.role !== "user")) {
+      groupStarts.push(i);
+    }
+  }
+  let keptTokens = 0;
+  let cutStart = groupStarts.at(-1) ?? 0;
+  for (let g = groupStarts.length - 1; g >= 0; g -= 1) {
+    const start = groupStarts[g] ?? 0;
+    const end = g + 1 < groupStarts.length ? (groupStarts[g + 1] ?? total) : total;
+    let groupTokens = 0;
+    for (let i = start; i < end; i += 1) {
+      groupTokens += Math.max(0, tokensPerMessage[i] ?? 0);
+    }
+    if (g < groupStarts.length - 1 && keptTokens + groupTokens > keepRecentTokens) {
+      break;
+    }
+    keptTokens += groupTokens;
+    cutStart = start;
+  }
+  return cutStart;
+}
+
 function shouldRollHandoff(input: {
   estimatedTokens: number;
   thresholdTokens?: number;
@@ -132,10 +228,15 @@ export const CompactionPolicy = Object.freeze({
   PROMPT_SAFETY_MARGIN_TOKENS,
   HISTORY_CHUNK_SIZE,
   DEFAULT_SESSION_ROLL_TOKENS,
+  DEFAULT_KEEP_RECENT_TOKENS,
+  SMALL_WINDOW_ROLL_RATIO,
   estimateMessageTokens,
   estimateMessagesTokens,
   computeHistoryBudgetTokens,
   selectChunkAlignedHistoryStart,
+  resolveEffectiveRollThreshold,
+  selectHandoffCutIndex,
+  selectNativeMessageTailStart,
   shouldRollHandoff,
 });
 
@@ -242,9 +343,11 @@ import {
   type DispatchedWorkerRecord,
   type EmpiricalTurnEvidence,
   type SessionLoopTerminalStatus,
+  type VerificationStatus,
   type WorkerReceipt,
   workerReceiptSchema,
 } from "../contracts/index.js";
+import { SettlementPolicy } from "./settlement-policy.js";
 
 export interface SynthesizedWorkerTurnOutcome {
   readonly replyText: string;
@@ -256,7 +359,12 @@ export interface SynthesizedWorkerTurnOutcome {
 function buildWaitingUserReceiptOutcome(params: {
   topicTitle: string;
   finalReply: string;
-  receiptEvidence: { changedFiles?: string[]; verification?: string };
+  receiptEvidence: {
+    changedFiles?: string[];
+    verification?: string;
+    verificationStatus?: VerificationStatus;
+    unverified?: string;
+  };
   ask: EmpiricalTurnEvidence["askRequest"];
 }): SynthesizedWorkerTurnOutcome | null {
   if (!params.ask) return null;
@@ -281,17 +389,6 @@ function buildWaitingUserReceiptOutcome(params: {
       ...params.receiptEvidence,
     }),
   };
-}
-
-function formatVerificationDigest(allNotes: readonly string[]): string | undefined {
-  if (allNotes.length === 0) return undefined;
-  if (allNotes.length === 1) {
-    return sanitizePlainText(allNotes[0] ?? "", 300, "已执行脚本验证");
-  }
-  const latest = allNotes.at(-1) ?? "";
-  const lead = latest.includes(": ok") ? `最终验证通过 (${latest})` : `最近验证未通过 (${latest})`;
-  const history = allNotes.slice(-5, -1).join("; ");
-  return sanitizePlainText(`${lead}；前序记录: ${history}`, 300, "已执行脚本验证");
 }
 
 function resolveTruncatedReceiptMeta(
@@ -333,10 +430,17 @@ function synthesizeWorkerReceiptFromEvidence(input: {
 }): SynthesizedWorkerTurnOutcome {
   const changedFiles = [...input.evidence.changedFiles].slice(0, 32);
   const allNotes = [...input.evidence.verificationNotes, ...(input.extraVerificationNotes ?? [])];
-  const verification = formatVerificationDigest(allNotes);
+  const outcome = SettlementPolicy.resolveVerificationOutcome({
+    scriptRuns: input.evidence.scriptRuns,
+    verificationNotes: allNotes,
+    changedFiles,
+  });
+  const verification = outcome.verification;
   const receiptEvidence = {
     ...(changedFiles.length > 0 ? { changedFiles } : {}),
     ...(verification ? { verification } : {}),
+    verificationStatus: outcome.verificationStatus,
+    ...(outcome.unverified ? { unverified: outcome.unverified } : {}),
   };
 
   const textReply = input.finalTurnText || input.lastAnyTurnText;

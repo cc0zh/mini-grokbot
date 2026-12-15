@@ -1,5 +1,6 @@
 import type {
   Message,
+  RawLlmUsage,
   RunFailure,
   RunOwnerKind,
   SessionKind,
@@ -112,6 +113,7 @@ export interface TraceLlmFrame {
   stopReason: string | null;
   errorMessage: string | null;
   elapsedMs: number;
+  usage?: RawLlmUsage;
 }
 
 export interface TraceWebSearchRecord {

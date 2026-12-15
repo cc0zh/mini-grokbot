@@ -4,6 +4,7 @@ import type {
   ApprovalDispatchPayload,
   CapabilityPackId,
   Message,
+  RawLlmUsage,
   SessionActivityEvent,
   SessionLoopTerminalStatus,
   ToolId,
@@ -316,6 +317,7 @@ export interface DataPlaneToolHandlers {
   onExecStart?(): void;
   onExecEnd?(): void;
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
+  checkFileWriteFreshness?(relPath: string): FileWriteFreshnessCheckResult;
 }
 
 export interface WorkspaceToolHooks {
@@ -363,6 +365,7 @@ export interface WorkspaceToolHooks {
     input: {
       command: string;
       args?: string[];
+      cwd?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
       executionRootDir?: string | null;
@@ -387,6 +390,17 @@ export type ToolInvokeHandler<TInput = never, TResult = unknown> = (
 ) => Promise<TResult> | TResult;
 
 export type ToolHandlerMap = Readonly<Partial<Record<ToolId, (input: unknown) => unknown>>>;
+
+export type FileWriteFreshnessCheckResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: "stale_file_write_blocked";
+      readonly path: string;
+      readonly reason: "modified" | "deleted";
+      readonly receiptId: string;
+      readonly message: string;
+    };
 
 export type TurnToolBindingSpec =
   | {
@@ -413,6 +427,7 @@ export type TurnToolBindingSpec =
       onExecStart?(): void;
       onExecEnd?(): void;
       resolveTargetTopicId?(toolName: string, args: unknown): string | undefined;
+      checkFileWriteFreshness?(relPath: string): FileWriteFreshnessCheckResult;
       handlers: DataPlaneToolHandlers;
     };
 
@@ -445,10 +460,20 @@ export type TurnPromptContextSpec =
       activatedGlobalSkillDirs?: Set<string>;
     };
 
+export interface ObservedScriptRun {
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly ok: boolean;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly blockedCode?: string;
+}
+
 export interface EmpiricalTurnEvidence {
   readonly dispatchedWorkers: readonly DispatchedWorkerRecord[];
   readonly changedFiles: readonly string[];
   readonly verificationNotes: readonly string[];
+  readonly scriptRuns?: readonly ObservedScriptRun[];
   readonly askRequest: {
     readonly question: string;
     readonly options: readonly string[];
@@ -500,6 +525,7 @@ export interface AgentTurnExecutionResult {
     historyOmitted: number;
   };
   evidence: EmpiricalTurnEvidence;
+  usage?: RawLlmUsage | undefined;
   toolExecutions?: readonly ToolExecutionCapture[];
 }
 
@@ -530,6 +556,7 @@ export interface MemoryCompactionDistillRequest {
     readonly exists: boolean;
     readonly excerpt: string | null;
   }>;
+  readonly retryFeedback?: string | null;
   readonly signal: AbortSignal;
 }
 
@@ -542,7 +569,9 @@ export type MemoryCompactionDistillResult =
     }
   | {
       readonly ok: false;
+      readonly errorKind?: "invalid_output" | "transient_network" | "fatal";
       readonly errorMessage: string;
+      readonly rawText?: string;
     };
 
 export interface AgentTurnDriver {

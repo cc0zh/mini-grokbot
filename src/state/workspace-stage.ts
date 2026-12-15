@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -26,7 +27,47 @@ import {
 } from "./workspace-fs.js";
 
 const LINKED_DEP_DIRS = ["node_modules", ".venv"] as const;
-const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const;
+const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 } as const;
+const RETRYABLE_RM_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+function clearReadOnlyAttributesRecursively(targetPath: string): void {
+  const lst = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!lst || lst.isSymbolicLink()) return;
+  if (lst.isDirectory()) {
+    try {
+      chmodSync(targetPath, 0o777);
+    } catch {
+      // Ignore chmod error and descend into readable entries.
+    }
+    try {
+      for (const entry of readdirSync(targetPath, { withFileTypes: true })) {
+        clearReadOnlyAttributesRecursively(path.join(targetPath, entry.name));
+      }
+    } catch {
+      // Ignore directory enumeration failure.
+    }
+    return;
+  }
+  try {
+    chmodSync(targetPath, 0o666);
+  } catch {
+    // Ignore file chmod error.
+  }
+}
+
+export function removePathWithRetry(targetPath: string): void {
+  if (!lstatSync(targetPath, { throwIfNoEntry: false })) return;
+  try {
+    rmSync(targetPath, RM_RETRY_OPTS);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (!code || !RETRYABLE_RM_CODES.has(code)) {
+      throw err;
+    }
+    clearReadOnlyAttributesRecursively(targetPath);
+    rmSync(targetPath, RM_RETRY_OPTS);
+  }
+}
 
 export interface StagedWriteItem {
   readonly relPath: string;
@@ -266,7 +307,7 @@ export function applyStagedTreeFs(plan: PreparedTreeStagePlan): {
 }
 
 export function cleanupStageDir(stageDir: string): void {
-  if (existsSync(stageDir)) rmSync(stageDir, RM_RETRY_OPTS);
+  removePathWithRetry(stageDir);
 }
 
 export function resolveSandboxRoot(
@@ -321,7 +362,7 @@ export function teardownSandboxDir(sandboxDir: string | null | undefined): void 
       unlinkSymbolicLinkSafely(path.join(sandboxDir, dirent.name));
     }
   }
-  rmSync(sandboxDir, RM_RETRY_OPTS);
+  removePathWithRetry(sandboxDir);
 }
 
 export function materializeCowSandbox(input: {

@@ -128,6 +128,10 @@ const schema = `
     started_at TEXT NOT NULL,
     ended_at TEXT,
     failure_code TEXT CHECK (failure_code IN (${runFailures})),
+    input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR cache_read_tokens >= 0),
+    cache_write_tokens INTEGER CHECK (cache_write_tokens IS NULL OR cache_write_tokens >= 0),
     PRIMARY KEY (thread_id, id),
     UNIQUE (thread_id, submission_id),
     CHECK (
@@ -418,11 +422,26 @@ const schema = `
   CREATE INDEX IF NOT EXISTS memory_compaction_batches_by_topic
     ON memory_compaction_batches(topic_id, created_at DESC);
 
+  CREATE TABLE IF NOT EXISTS memory_compaction_dead_letters (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    from_rowid INTEGER NOT NULL CHECK (from_rowid >= 0),
+    to_rowid INTEGER NOT NULL CHECK (to_rowid >= from_rowid),
+    error_summary TEXT NOT NULL CHECK (length(trim(error_summary)) > 0),
+    raw_output_sha256 TEXT NOT NULL CHECK (length(raw_output_sha256) = 64),
+    attempts INTEGER NOT NULL CHECK (attempts >= 1),
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS idx_mem_compaction_dlq_topic
+    ON memory_compaction_dead_letters(topic_id, created_at DESC);
+
   CREATE TABLE IF NOT EXISTS tool_receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads(id),
     run_id TEXT NOT NULL,
     seq INTEGER NOT NULL CHECK (seq > 0),
+    llm_turn_index INTEGER NOT NULL DEFAULT 0 CHECK (llm_turn_index >= 0),
     tool_name TEXT NOT NULL,
     args_summary TEXT NOT NULL DEFAULT '',
     ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
@@ -458,11 +477,13 @@ function hasSchemaColumns(
   pragmaSql:
     | "PRAGMA table_info(topics)"
     | "PRAGMA table_info(threads)"
+    | "PRAGMA table_info(runs)"
     | "PRAGMA table_info(messages)"
     | "PRAGMA table_info(worker_ask_relays)"
     | "PRAGMA table_info(schedules)"
     | "PRAGMA table_info(workflow_runs)"
-    | "PRAGMA table_info(memory_items)",
+    | "PRAGMA table_info(memory_items)"
+    | "PRAGMA table_info(tool_receipts)",
   required: readonly string[],
 ): boolean {
   const existing = new Set(
@@ -506,6 +527,14 @@ function isCurrentSchemaVersion(db: DatabaseSync, initialVersion: number): boole
     hasSchemaTable(db, "memory_funnel_stats") &&
     hasSchemaTable(db, "memory_compaction_watermarks") &&
     hasSchemaTable(db, "memory_compaction_batches") &&
+    hasSchemaTable(db, "memory_compaction_dead_letters") &&
+    hasSchemaColumns(db, "PRAGMA table_info(runs)", [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "cache_write_tokens",
+    ]) &&
+    hasSchemaColumns(db, "PRAGMA table_info(tool_receipts)", ["llm_turn_index"]) &&
     hasSchemaColumns(db, "PRAGMA table_info(memory_items)", [
       "keywords",
       "rel_path",

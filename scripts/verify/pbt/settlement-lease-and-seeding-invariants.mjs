@@ -16,6 +16,7 @@ import { TurnKernel } from "../../../dist/governance/turn-kernel.js";
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
 import { dispatchWorker } from "../../../dist/orchestration/desk-actions.js";
 import { RunWatchdog } from "../../../dist/orchestration/run-watchdog.js";
+import { mergeEnrichedReceipt } from "../../../dist/orchestration/session-checkpoint.js";
 import {
   formatInheritedFileReadsBlock,
   INHERITED_READS_MAX_CHARS,
@@ -698,10 +699,325 @@ function verifySinglePathWorkflowAndWriteScopeInvariants() {
   );
 }
 
+function verifyVerificationStatusAndParallelLoopInvariants() {
+  // 1. Substantive vs non-substantive probes & verificationStatus settlement
+  assert.equal(SettlementPolicy.isSubstantiveVerificationCommand("node", ["-v"]), false);
+  assert.equal(SettlementPolicy.isSubstantiveVerificationCommand("npm", ["--version"]), false);
+  assert.equal(SettlementPolicy.isSubstantiveVerificationCommand("pwd"), false);
+  assert.equal(SettlementPolicy.isSubstantiveVerificationCommand("node", ["test.mjs"]), true);
+  assert.equal(SettlementPolicy.isSubstantiveVerificationCommand("npm", ["test"]), true);
+
+  const probeOutcome = SettlementPolicy.resolveVerificationOutcome({
+    changedFiles: ["src/app.ts"],
+    scriptRuns: [{ command: "node", args: ["-v"], ok: true, exitCode: 0, timedOut: false }],
+  });
+  assert.equal(probeOutcome.verificationStatus, "unverified");
+  assert(Boolean(probeOutcome.unverified));
+
+  const failedOutcome = SettlementPolicy.resolveVerificationOutcome({
+    changedFiles: ["src/app.ts"],
+    scriptRuns: [{ command: "npm", args: ["test"], ok: false, exitCode: 1, timedOut: false }],
+  });
+  assert.equal(failedOutcome.verificationStatus, "failed");
+
+  const mergedFailed = mergeEnrichedReceipt(
+    {
+      status: "done",
+      summary: "edited app.ts",
+      verification: "npm test: failed (exit 1)",
+      verificationStatus: "failed",
+    },
+    ["src/app.ts"],
+  );
+  assert.equal(mergedFailed.verificationStatus, "failed");
+  assert(
+    Boolean(mergedFailed.unverified),
+    "non-empty verification text must not clear failed unverified",
+  );
+
+  const mergedUnverifiedText = mergeEnrichedReceipt(
+    {
+      status: "done",
+      summary: "edited app.ts",
+      verification: "node -v: ok (exit 0)",
+      verificationStatus: "unverified",
+    },
+    ["src/app.ts"],
+  );
+  assert.equal(mergedUnverifiedText.verificationStatus, "unverified");
+  assert(Boolean(mergedUnverifiedText.unverified), "probe text must not wipe unverified state");
+
+  const followUp = SettlementPolicy.evaluateEmpiricalFollowUp({
+    enforceEmpiricalVerification: true,
+    isHumanTurn: false,
+    isTopLevelSession: true,
+    isWorkflowNode: false,
+    hasActiveChildSubagents: false,
+    canRunProjectExec: true,
+    hasAskRequest: false,
+    receiptStatus: mergedFailed.status,
+    verificationStatus: mergedFailed.verificationStatus,
+    unverified: mergedFailed.unverified,
+    changedFiles: mergedFailed.changedFiles,
+    empiricalFollowUpAttempt: 0,
+  });
+  assert.equal(followUp.shouldFollowUp, true);
+  assert(followUp.followUpPrompt.includes("run_project_script"));
+
+  assert.equal(
+    SettlementPolicy.computeCompletionRetryBudget({
+      emitParentNoticeOnDelegatedEnd: true,
+      isHumanTurn: false,
+      isTopLevelSession: true,
+      isWorkflowNode: false,
+      receiptStatus: mergedFailed.status,
+      verificationStatus: mergedFailed.verificationStatus,
+      unverified: mergedFailed.unverified,
+      changedFiles: mergedFailed.changedFiles,
+      hasProgress: false,
+      usedRetries: 0,
+      maxRetries: 2,
+      maxVerificationRetries: 2,
+    }),
+    1,
+    "k=2 retries allows retryCount=0 to retry even without progress boost",
+  );
+  assert.equal(
+    SettlementPolicy.computeCompletionRetryBudget({
+      emitParentNoticeOnDelegatedEnd: true,
+      isHumanTurn: false,
+      isTopLevelSession: true,
+      isWorkflowNode: false,
+      receiptStatus: "error",
+      verificationStatus: "failed",
+      blocker: "verification_failed",
+      unverified: mergedFailed.unverified,
+      changedFiles: mergedFailed.changedFiles,
+      hasProgress: true,
+      usedRetries: 2,
+      maxRetries: 5,
+      maxVerificationRetries: 5,
+    }),
+    1,
+    "maxVerificationRetries > 3 must clamp to MAX_VERIFICATION_RETRY_BUDGET = 3 so usedRetries=2 gives 1",
+  );
+  assert.equal(
+    SettlementPolicy.computeCompletionRetryBudget({
+      emitParentNoticeOnDelegatedEnd: true,
+      isHumanTurn: false,
+      isTopLevelSession: true,
+      isWorkflowNode: false,
+      receiptStatus: "error",
+      verificationStatus: "failed",
+      blocker: "verification_failed",
+      unverified: mergedFailed.unverified,
+      changedFiles: mergedFailed.changedFiles,
+      hasProgress: true,
+      usedRetries: 3,
+      maxRetries: 5,
+      maxVerificationRetries: 5,
+    }),
+    0,
+    "hard cap of MAX_VERIFICATION_RETRY_BUDGET = 3 stops retries at usedRetries=3",
+  );
+
+  assert.equal(
+    SettlementPolicy.computeCompletionRetryBudget({
+      emitParentNoticeOnDelegatedEnd: true,
+      isHumanTurn: false,
+      isTopLevelSession: true,
+      isWorkflowNode: false,
+      receiptStatus: "error",
+      verificationStatus: "failed",
+      blocker: "verification_failed",
+      hasProgress: true,
+      usedRetries: 1,
+      maxRetries: 2,
+      maxVerificationRetries: 2,
+    }),
+    1,
+  );
+  assert.equal(
+    SettlementPolicy.computeCompletionRetryBudget({
+      emitParentNoticeOnDelegatedEnd: true,
+      isHumanTurn: false,
+      isTopLevelSession: true,
+      isWorkflowNode: false,
+      receiptStatus: "error",
+      verificationStatus: "failed",
+      blocker: "verification_failed",
+      hasProgress: true,
+      usedRetries: 2,
+      maxRetries: 2,
+      maxVerificationRetries: 2,
+    }),
+    0,
+  );
+
+  // 2. Liveness: maxLlmTurns=45, parallel tool errors count once per turn, 3rd warn, 4th abort, 4 no-progress, 10 errors
+  assert.equal(LivenessPolicy.resolveLimits("coworker").maxLlmTurns, 45);
+  assert.equal(LivenessPolicy.resolveLimits("subagent").maxLlmTurns, 45);
+
+  let st = LivenessPolicy.createState({
+    threadId: "th-parallel-err",
+    sessionKind: "coworker",
+    nowMs: 1_000,
+  });
+  // Turn 1: 3 parallel failing tool calls count as failureStreak = 1
+  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 1_100 }).state;
+  for (let i = 0; i < 3; i += 1) {
+    st = LivenessPolicy.reduce(st, {
+      type: "tool_execution_end",
+      cause: "tool",
+      toolName: "edit_project_file",
+      toolOk: false,
+      targetKey: `f${i}.ts`,
+      observationHash: `obs-err-${i}`,
+      nowMs: 1_200 + i,
+    }).state;
+  }
+  st = LivenessPolicy.reduce(st, { type: "turn_end", cause: "model", nowMs: 1_300 }).state;
+  assert.equal(
+    st.failureStreak,
+    1,
+    "parallel errors inside one LLM turn must coalesce to 1 streak",
+  );
+  assert.equal(st.totalToolErrors, 3);
+
+  // Turn 2: failing
+  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 1_400 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "tool_execution_end",
+    cause: "tool",
+    toolName: "edit_project_file",
+    toolOk: false,
+    targetKey: "a.ts",
+    observationHash: "obs-t2",
+    nowMs: 1_500,
+  }).state;
+  st = LivenessPolicy.reduce(st, { type: "turn_end", cause: "model", nowMs: 1_600 }).state;
+  assert.equal(st.failureStreak, 2);
+
+  // Turn 3: warns at streak 3
+  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 1_700 }).state;
+  const warnStep = LivenessPolicy.reduce(st, {
+    type: "tool_execution_end",
+    cause: "tool",
+    toolName: "edit_project_file",
+    toolOk: false,
+    targetKey: "b.ts",
+    observationHash: "obs-t3",
+    nowMs: 1_800,
+  });
+  assert.deepEqual(warnStep.decision, {
+    action: "warn",
+    reason: "repeated_failure_streak_warning",
+  });
+  st = LivenessPolicy.reduce(warnStep.state, {
+    type: "turn_end",
+    cause: "model",
+    nowMs: 1_900,
+  }).state;
+
+  // Turn 4: aborts at streak 4
+  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 2_000 }).state;
+  const abortStep = LivenessPolicy.reduce(st, {
+    type: "tool_execution_end",
+    cause: "tool",
+    toolName: "edit_project_file",
+    toolOk: false,
+    targetKey: "c.ts",
+    observationHash: "obs-t4",
+    nowMs: 2_100,
+  });
+  assert.deepEqual(abortStep.decision, {
+    action: "abort",
+    reason: "repeated_failure_streak",
+  });
+
+  // No-progress loop: 4 identical observationHashes on OK tools
+  let np = LivenessPolicy.createState({
+    threadId: "th-noprogress",
+    sessionKind: "coworker",
+    nowMs: 10_000,
+  });
+  let npDecision = "continue";
+  for (let i = 0; i < 4; i += 1) {
+    const res = LivenessPolicy.reduce(np, {
+      type: "tool_execution_end",
+      cause: "tool",
+      toolName: "read_project_file",
+      toolOk: true,
+      targetKey: `file-${i}.ts`,
+      observationHash: "same-action-and-obs",
+      nowMs: 10_100 + i,
+    });
+    np = res.state;
+    npDecision = res.decision;
+  }
+  assert.deepEqual(npDecision, { action: "abort", reason: "no_progress_loop" });
+
+  // Total tool error ceiling: 10 intermittent errors (broken by ok turns so streak < 4)
+  let errBudgetState = LivenessPolicy.createState({
+    threadId: "th-err-budget",
+    sessionKind: "coworker",
+    nowMs: 20_000,
+  });
+  let lastBudgetDecision = "continue";
+  for (let t = 0; t < 10; t += 1) {
+    errBudgetState = LivenessPolicy.reduce(errBudgetState, {
+      type: "turn_start",
+      cause: "model",
+      nowMs: 20_100 + t * 50,
+    }).state;
+    const errRes = LivenessPolicy.reduce(errBudgetState, {
+      type: "tool_execution_end",
+      cause: "tool",
+      toolName: "run_project_script",
+      toolOk: false,
+      targetKey: `err-${t}`,
+      observationHash: `obs-${t}`,
+      nowMs: 20_110 + t * 50,
+    });
+    errBudgetState = errRes.state;
+    lastBudgetDecision = errRes.decision;
+    if (lastBudgetDecision !== "continue" && lastBudgetDecision.action === "abort") break;
+    errBudgetState = LivenessPolicy.reduce(errBudgetState, {
+      type: "turn_end",
+      cause: "model",
+      nowMs: 20_120 + t * 50,
+    }).state;
+    errBudgetState = LivenessPolicy.reduce(errBudgetState, {
+      type: "turn_start",
+      cause: "model",
+      nowMs: 20_130 + t * 50,
+    }).state;
+    errBudgetState = LivenessPolicy.reduce(errBudgetState, {
+      type: "tool_execution_end",
+      cause: "tool",
+      toolName: "read_project_file",
+      toolOk: true,
+      targetKey: `ok-${t}`,
+      observationHash: `ok-obs-${t}`,
+      nowMs: 20_135 + t * 50,
+    }).state;
+    errBudgetState = LivenessPolicy.reduce(errBudgetState, {
+      type: "turn_end",
+      cause: "model",
+      nowMs: 20_140 + t * 50,
+    }).state;
+  }
+  assert.deepEqual(lastBudgetDecision, {
+    action: "abort",
+    reason: "tool_error_budget_exceeded",
+  });
+}
+
 export default async function verifySettlementLeaseAndSeedingInvariants() {
   verifyEmpiricalSettlementPolicyAndKernelFollowUp();
   verifyProgressLeasedWatchdogInvariants();
   verifyCallbackSameWorkerRetryLockAndTimeoutProgressRetry();
   verifyCasReadSetSeedingAndUntrustedWrap();
   verifySinglePathWorkflowAndWriteScopeInvariants();
+  verifyVerificationStatusAndParallelLoopInvariants();
 }

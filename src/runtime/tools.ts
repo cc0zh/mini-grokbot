@@ -1,17 +1,25 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
 import {
+  FILE_READ_TOOL_SET,
   getToolCatalogEntry,
   SECRETARY_CONTROL_TOOL_SET,
   SECRETARY_TOOL_IDS,
   SECRETARY_TOOL_SET,
   type SessionKind,
   TOOL_CATALOG,
+  TOOL_OUTPUT_MAX_BYTES,
+  TOOL_OUTPUT_MAX_LINES,
+  TOOL_OUTPUT_SPILL_REL_DIR,
   type TodoWriteInput,
   type TodoWriteResult,
   type ToolHandlerMap,
   type ToolId,
   todoWriteInputSchema,
+  truncateToolOutputText,
   type WorkerToolId,
 } from "../contracts/index.js";
 import type {
@@ -270,7 +278,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   run_project_script: Object.freeze({
     description:
-      "在当前项目文件夹内运行脚本命令（禁止访问 .desk 或越出项目目录，只读角色禁止执行）。",
+      "在当前项目文件夹内运行脚本命令（严格 shell: false 直接 argv 执行；严禁使用 | & ; < > $() 等 Shell 元字符或 cmd/powershell/pwsh/bash/sh 解释器；支持可选项目内相对目录 cwd，禁止访问 .desk 或越出项目目录，只读角色禁止执行）。",
     parameters: PROJECT_TOOL_SCHEMAS.runProjectScript,
     prepareArguments: PROJECT_TOOL_PARSERS.runProjectScript,
     execute: (context: AnyToolContext, args: unknown) => runProjectScriptTool(context, args),
@@ -367,6 +375,61 @@ export function toolRisk(toolName: string): ToolRisk {
   return getToolCatalogEntry(toolName)?.risk ?? "write";
 }
 
+function spillOversizedToolText(
+  toolName: ToolId,
+  executionRootDir: string | null | undefined,
+  text: string,
+): string | undefined {
+  if (
+    !executionRootDir ||
+    !existsSync(executionRootDir) ||
+    !statSync(executionRootDir).isDirectory()
+  ) {
+    return undefined;
+  }
+  try {
+    const fileName = `${toolName}-${Date.now()}-${randomUUID().slice(0, 8)}.log`;
+    const spillAbs = path.join(executionRootDir, TOOL_OUTPUT_SPILL_REL_DIR, fileName);
+    mkdirSync(path.dirname(spillAbs), { recursive: true });
+    writeFileSync(spillAbs, text, "utf8");
+    return `${TOOL_OUTPUT_SPILL_REL_DIR}/${fileName}`;
+  } catch {
+    return undefined;
+  }
+}
+
+async function executeWithWriteTimeBounds(
+  id: ToolId,
+  binding: RuntimeToolBinding,
+  context: AnyToolContext,
+  args: unknown,
+): ReturnType<AgentTool["execute"]> {
+  const result = await binding.execute(context, args);
+  const mode = FILE_READ_TOOL_SET.has(id) ? "head" : "head_tail";
+  let modified = false;
+  const boundedContent = result.content.map((part) => {
+    if (part.type !== "text") return part;
+    const probe = truncateToolOutputText(part.text, {
+      mode,
+      maxLines: TOOL_OUTPUT_MAX_LINES,
+      maxBytes: TOOL_OUTPUT_MAX_BYTES,
+    });
+    if (!probe.truncated) return part;
+    modified = true;
+    const spillRelPath = spillOversizedToolText(id, context.executionRootDir, part.text);
+    const bounded = spillRelPath
+      ? truncateToolOutputText(part.text, {
+          mode,
+          maxLines: TOOL_OUTPUT_MAX_LINES,
+          maxBytes: TOOL_OUTPUT_MAX_BYTES,
+          spillRelPath,
+        })
+      : probe;
+    return { ...part, text: bounded.text };
+  });
+  return modified ? { ...result, content: boundedContent } : result;
+}
+
 function instantiateTool(id: ToolId, context: AnyToolContext): AgentTool {
   const catalogMeta = TOOL_CATALOG[id];
   const binding = TOOL_REGISTRY[id];
@@ -379,7 +442,7 @@ function instantiateTool(id: ToolId, context: AnyToolContext): AgentTool {
       ? { executionMode: catalogMeta.executionMode }
       : {}),
     ...(binding.prepareArguments ? { prepareArguments: binding.prepareArguments } : {}),
-    execute: (_callId, args) => binding.execute(context, args),
+    execute: (_callId, args) => executeWithWriteTimeBounds(id, binding, context, args),
   };
 }
 

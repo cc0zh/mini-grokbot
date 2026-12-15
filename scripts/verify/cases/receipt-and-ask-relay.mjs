@@ -112,17 +112,22 @@ export default async function verifyReceiptAndAskRelay() {
       return;
     }
 
-    if (lastUserText.includes("第 95 行错误码")) {
+    if (lastUserText.includes("第 1050 行错误码")) {
       const allToolTexts = msgs.filter((m) => m.role === "tool").map(readMessageContent);
-      const dehydrated = allToolTexts.find((t) => t.includes("[receipt #r_"));
-      if (dehydrated) state.observedReceiptReplay = true;
+      const bounded = allToolTexts.find((t) => t.includes(".mgb-tmp/tool-outputs/"));
+      if (bounded && !bounded.includes("[receipt #r_")) {
+        state.observedReceiptReplay = true;
+      }
       if (lastMsg?.role === "tool" && readMessageContent(lastMsg).includes("ERR_QUORUM_7742")) {
-        sendText("第 95 行错误码是 ERR_QUORUM_7742。");
+        sendText("第 1050 行错误码是 ERR_QUORUM_7742。");
         return;
       }
-      const match = dehydrated?.match(/\[receipt #(r_[a-zA-Z0-9_]+)/);
-      assert(match?.[1], "expected dehydrated receipt id in replayed history");
-      sendToolCall("inspect_receipt", { receipt_id: match[1], offset_line: 90, limit_lines: 10 });
+      const match = bounded?.match(/(\.mgb-tmp\/tool-outputs\/[^\s"\\]+)/);
+      assert(
+        match?.[1],
+        "expected write-time spilled tool output path in verbatim replayed history",
+      );
+      sendToolCall("read_project_file", { path: match[1], offset: 1045, limit: 15 });
       return;
     }
 
@@ -638,8 +643,8 @@ export default async function verifyReceiptAndAskRelay() {
       [
         'import { appendFileSync } from "node:fs";',
         'appendFileSync(".runs.log", "run\\n");',
-        "for (let i = 1; i <= 120; i += 1) {",
-        '  if (i === 95) console.log("LINE 95 FATAL ERR_QUORUM_7742 quorum lost");',
+        "for (let i = 1; i <= 2100; i += 1) {",
+        '  if (i === 1050) console.log("LINE 1050 FATAL ERR_QUORUM_7742 quorum lost");',
         '  else console.log("LINE " + i + " info heartbeat payload=" + "x".repeat(24));',
         "}",
       ].join("\n"),
@@ -668,21 +673,34 @@ export default async function verifyReceiptAndAskRelay() {
       });
     };
 
-    // 1. Receipt dehydration + inspect_receipt without script re-run
+    // 1. Write-time bounded spill + verbatim Turn N+1 replay + read offset + CAS inspect without script re-run
     const w1 = desk.store.createWorkerSession({ topicId: topic.id, name: "日志专员" });
     const a1 = await sendWorkerAndWait(w1.id, "请采集长日志", 1);
     assert.equal(a1.text, "已完成长日志采集。");
 
-    const a2 = await sendWorkerAndWait(w1.id, "第 95 行错误码是什么？", 2);
+    const a2 = await sendWorkerAndWait(w1.id, "第 1050 行错误码是什么？", 2);
     assert.equal(state.fixtureError, null);
     assert.equal(
       state.observedReceiptReplay,
       true,
-      `turn 2 must see dehydrated receipt (receipts=${JSON.stringify(desk.store.receipts.listReplayReceipts(w1.id))})`,
+      `turn 2 must see verbatim write-time bounded spill path (receipts=${JSON.stringify(desk.store.receipts.listReplayReceipts(w1.id))})`,
     );
     assert(a2.text.includes("ERR_QUORUM_7742"));
     const runsLog = (await readFile(join(workspaceDir, ".runs.log"), "utf8")).trim().split("\n");
     assert.equal(runsLog.length, 1, "emit-log.mjs must not be re-run");
+    const w1Receipts = desk.store.receipts.listReplayReceipts(w1.id);
+    const inspectedScript = desk.store.receipts.inspect(
+      { receiptId: w1Receipts[0].receiptId, grep: "mgb-tmp/tool-outputs" },
+      workspaceDir,
+    );
+    assert.equal(inspectedScript.ok, true);
+    assert(inspectedScript.content.includes(".mgb-tmp/tool-outputs/"));
+    const inspectedRead = desk.store.receipts.inspect(
+      { receiptId: w1Receipts[1].receiptId, grep: "ERR_QUORUM_7742" },
+      workspaceDir,
+    );
+    assert.equal(inspectedRead.ok, true);
+    assert(inspectedRead.content.includes("ERR_QUORUM_7742"));
 
     // 2. <stale-reads> tail notice on external file modification
     await sendWorkerAndWait(w1.id, "读取配置文件 app.txt", 3);

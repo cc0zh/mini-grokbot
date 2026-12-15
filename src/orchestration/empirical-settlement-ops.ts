@@ -5,11 +5,23 @@ import {
   type TurnToolBindingSpec,
   type WorkerReceipt,
   type WorkerSession,
+  workerReceiptSchema,
 } from "../contracts/index.js";
 import { FailurePolicy, type RoleCapabilities } from "../governance/execution-policies.js";
 import { SettlementPolicy } from "../governance/settlement-policy.js";
 import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
 import type { EngineTurnDescriptor, PreparedRoleTurn } from "./role-specs.js";
+import type { PreparedTaskCompletion } from "./session-checkpoint.js";
+
+function resolveVerificationRetryLimit(env: NodeJS.ProcessEnv): number {
+  const raw = env.DESK_VERIFICATION_RETRY_BUDGET?.trim();
+  if (!raw) return SettlementPolicy.DEFAULT_VERIFICATION_RETRY_BUDGET;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return SettlementPolicy.DEFAULT_VERIFICATION_RETRY_BUDGET;
+  }
+  return Math.min(SettlementPolicy.MAX_VERIFICATION_RETRY_BUDGET, parsed);
+}
 
 function countOkToolExecutions(
   toolExecutions: readonly ToolExecutionCapture[] | undefined,
@@ -71,6 +83,7 @@ export function evaluateDataTurnEmpiricalFollowUp(params: {
     canRunProjectExec: isWorkerProjectExecAllowed(topic, worker, prepared.toolSpec),
     hasAskRequest,
     receiptStatus: receipt.status,
+    verificationStatus: receipt.verificationStatus,
     unverified: receipt.unverified,
     changedFiles: receipt.changedFiles,
     empiricalFollowUpAttempt: turn.empiricalFollowUpAttempt ?? 0,
@@ -106,12 +119,14 @@ export function computeCompletionRetryBudgetForTurn(params: {
     isTopLevelSession: worker.depth < 2,
     isWorkflowNode: Boolean(workflowRunId),
     receiptStatus: receipt.status,
+    verificationStatus: receipt.verificationStatus,
     blocker: receipt.blocker,
     unverified: receipt.unverified,
     changedFiles: receipt.changedFiles,
     hasProgress,
     usedRetries,
     maxRetries: resolveMaxCallbackAutoRetries(ctx.env),
+    maxVerificationRetries: resolveVerificationRetryLimit(ctx.env),
   });
 }
 
@@ -132,4 +147,72 @@ export function resolveCallbackDispatchAllowancesInTx(
     allowedWorkerIds.add(item.update.workerSessionId);
   }
   return { allowedWorkerIds };
+}
+
+export function resolveEmpiricalSettlementOutcome(params: {
+  readonly ctx: DeskRuntimeContext;
+  readonly turn: EngineTurnDescriptor;
+  readonly prepared: PreparedRoleTurn;
+  readonly capabilities: RoleCapabilities;
+  readonly topic: Topic;
+  readonly worker: WorkerSession;
+  readonly preparedCompletion: PreparedTaskCompletion | null;
+  readonly finalReceipt: WorkerReceipt;
+  readonly hasAskRequest: boolean;
+  readonly toolExecutions: readonly ToolExecutionCapture[] | undefined;
+}): {
+  readonly finalReceipt: WorkerReceipt;
+  readonly preparedCompletion: PreparedTaskCompletion | null;
+  readonly followUp: ReturnType<typeof evaluateDataTurnEmpiricalFollowUp>;
+  readonly retryBudget: number;
+} {
+  let { finalReceipt, preparedCompletion } = params;
+  const followUp = evaluateDataTurnEmpiricalFollowUp({
+    ctx: params.ctx,
+    turn: params.turn,
+    prepared: params.prepared,
+    capabilities: params.capabilities,
+    topic: params.topic,
+    worker: params.worker,
+    receipt: finalReceipt,
+    hasAskRequest: params.hasAskRequest,
+  });
+  if (followUp.shouldFollowUp) {
+    if (preparedCompletion) {
+      preparedCompletion = { ...preparedCompletion, markDone: false };
+    }
+    return { finalReceipt, preparedCompletion, followUp, retryBudget: 0 };
+  }
+  if (
+    SettlementPolicy.shouldForceVerificationFailureError({
+      hasAskRequest: params.hasAskRequest,
+      verificationStatus: finalReceipt.verificationStatus,
+      isWorkflowNode: Boolean(params.prepared.internalState.workflowRunId),
+      agentType: params.worker.agentType,
+    })
+  ) {
+    finalReceipt = workerReceiptSchema.parse({
+      ...finalReceipt,
+      status: "error",
+      blocker: finalReceipt.blocker ?? "verification_failed",
+      unverified: finalReceipt.unverified ?? finalReceipt.verification ?? "最近验证未通过",
+    });
+    if (preparedCompletion) {
+      preparedCompletion = {
+        ...preparedCompletion,
+        markDone: false,
+        enrichedReceipt: finalReceipt,
+      };
+    }
+  }
+  const retryBudget = computeCompletionRetryBudgetForTurn({
+    ctx: params.ctx,
+    worker: params.worker,
+    turn: params.turn,
+    workflowRunId: params.prepared.internalState.workflowRunId,
+    capabilities: params.capabilities,
+    receipt: finalReceipt,
+    toolExecutions: params.toolExecutions,
+  });
+  return { finalReceipt, preparedCompletion, followUp, retryBudget };
 }

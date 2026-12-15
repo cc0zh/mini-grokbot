@@ -10,6 +10,7 @@ export * from "./ports.js";
 export * from "./receipt-schemas.js";
 export * from "./skill-schemas.js";
 export * from "./tool-catalog.js";
+export * from "./tool-output.js";
 export * from "./trace-schemas.js";
 export * from "./workflow-schemas.js";
 export * from "./workspace-path.js";

@@ -6,6 +6,7 @@ import type {
   DeskSendMessageResponse,
   DeskToolActivityEvent,
   EmpiricalTurnEvidence,
+  RawLlmUsage,
   RunFailure,
   RunOwnerKind,
   SessionActivityEvent,
@@ -152,13 +153,19 @@ function createUniversalTurnMonitor(
     if (livenessState.runLeaseDeadlineMs > prevLeaseDeadline) {
       watchdog.extendLease(nowMs);
     }
-    if (
-      reduced.decision !== "continue" &&
-      reduced.decision.action === "abort" &&
-      !controller.signal.aborted
-    ) {
-      livenessReason = reduced.decision.reason;
-      controller.abort(new Error(livenessReason));
+    if (reduced.decision !== "continue") {
+      if (
+        reduced.decision.action === "warn" &&
+        reduced.decision.reason === "repeated_failure_streak_warning"
+      ) {
+        ctx.liveHandles.trySteer(
+          turn.threadId,
+          "[系统防空转纠偏] 你已连续 3 轮工具执行报错。请停止重复相同尝试，先核对错误信息、检查参数或路径，换一种根因修复方案；若再次连续报错将被自动中止。",
+        );
+      } else if (reduced.decision.action === "abort" && !controller.signal.aborted) {
+        livenessReason = reduced.decision.reason;
+        controller.abort(new Error(livenessReason));
+      }
     }
     const turnFence = resolveTurnFence(turn);
     if (!ctx.isClosed()) {
@@ -184,6 +191,7 @@ function createUniversalTurnMonitor(
         toolName: evt.toolName,
         toolOk: !evt.isError,
         targetKey: evt.targetKey,
+        observationHash: evt.observationHash,
       });
     },
     onFallbackText: () => {
@@ -215,6 +223,7 @@ function commitFencedTurnFailure(params: {
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
   toolExecutions?: readonly ToolExecutionCapture[] | undefined;
   evidence?: EmpiricalTurnEvidence | undefined;
+  usage?: RawLlmUsage | undefined;
 }): { failureCode: RunFailure | null; receipt: WorkerReceipt | null } {
   const { ctx, turn, roleSpec, prepared } = params;
   if (ctx.isClosed()) return { failureCode: null, receipt: null };
@@ -258,7 +267,7 @@ function commitFencedTurnFailure(params: {
       },
       nowStr,
     );
-    ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason);
+    ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason, params.usage);
     let createdAttentionId: string | null = null;
     if (reduced.receipt && reduced.nextWorkerState) {
       ctx.store.saveWorkerReceipt(turn.threadId, reduced.receipt, reduced.nextWorkerState);
@@ -304,6 +313,7 @@ function commitFencedTurnCompletion(params: {
   thinkingText: string | null;
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
   toolExecutions?: readonly ToolExecutionCapture[] | undefined;
+  usage?: RawLlmUsage | undefined;
 }): { checkpointId: string | null } {
   const { ctx, turn, roleSpec, prepared, translated } = params;
   const nowStr = new Date().toISOString();
@@ -347,6 +357,7 @@ function commitFencedTurnCompletion(params: {
       runId: turn.runId,
       replyText: translated.replyText,
       thinkingText: params.thinkingText,
+      usage: params.usage,
     });
 
     let attentionItemId: string | null = translated.createdAttentionId;
@@ -499,6 +510,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           blockedToolAttempts: execResult.blockedToolAttempts,
           toolExecutions: execResult.toolExecutions,
           evidence: execResult.evidence,
+          usage: execResult.usage,
         });
         traceSession.finalizeFailure({
           execResult,
@@ -534,6 +546,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         thinkingText: execResult.thinkingText ?? null,
         blockedToolAttempts: execResult.blockedToolAttempts,
         toolExecutions: execResult.toolExecutions,
+        usage: execResult.usage,
       });
       traceSession.finalizeSuccess({
         execResult,

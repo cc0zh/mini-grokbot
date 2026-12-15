@@ -308,6 +308,11 @@ function applySingleWorkerRewindCut(input: {
     : undefined;
   const restoreMessageIds = cut.keptMessageIds.length > 0 ? cut.keptMessageIds : undefined;
   const excludedCount = addRewoundGroup ? addRewoundGroup.excludedMessageIds.length : 0;
+  ctx.store.receipts.rollbackFileBaselinesForRewind({
+    threadId: cut.threadId,
+    excludedMessageIds: cut.excludedMessageIds,
+    checkpointCreatedAt: cp.createdAt,
+  });
   if (rewindPlan.clearHandoffPastCut) ctx.store.sessions.clearHandoffBoundary(cut.threadId);
   if (rewindPlan.bounceTaskMeta && ctx.store.tasks.get(cut.threadId)) {
     const noteText = formatRewindBounceNote(

@@ -421,7 +421,11 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     } else if (/content-policies/.test(file)) {
       addSelections(
         pbtMap,
-        ["sse-and-context-invariants", "isolation-and-memory-invariants"],
+        [
+          "sse-and-context-invariants",
+          "isolation-and-memory-invariants",
+          "runtime-hardening-invariants",
+        ],
         `改动 ${file}`,
         allPbtSet,
       );
@@ -432,12 +436,18 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "token-estimate",
           "receipt-and-ask-relay",
           "budget-overflow-continuation",
+          "magpie-runtime-hardening",
         ],
         `改动 ${file}`,
         allCaseSet,
       );
     } else {
-      addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
+      addSelections(
+        formalMap,
+        ["ask-relay", "verification-and-compaction"],
+        `改动 ${file}`,
+        allFormalSet,
+      );
       addSelections(
         pbtMap,
         [
@@ -446,6 +456,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "settlement-lease-and-seeding-invariants",
           "stateful-dst-simulation",
           "subagent-attenuation-invariants",
+          "runtime-hardening-invariants",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -460,6 +471,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "coworker-subagent-and-rewind",
           "budget-overflow-continuation",
           "empirical-settlement-and-seeding",
+          "magpie-runtime-hardening",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -735,10 +747,15 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     } else if (/web-capabilities/.test(file)) {
       addSelections(caseMap, ["web-fallback"], `改动 ${file}`, allCaseSet);
     } else if (/model-config/.test(file)) {
-      addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(
+        pbtMap,
+        ["multimodal-image-invariants", "runtime-hardening-invariants"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
       addSelections(
         caseMap,
-        ["live-config", "live-openai-compat", "multimodal-image-loop"],
+        ["live-config", "live-openai-compat", "multimodal-image-loop", "magpie-runtime-hardening"],
         `改动 ${file}`,
         allCaseSet,
       );
@@ -752,6 +769,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "sse-and-context-invariants",
           "subagent-attenuation-invariants",
           "skill-v0-invariants",
+          "runtime-hardening-invariants",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -768,6 +786,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "coworker-subagent-and-rewind",
           "skill-v0-benchmark",
           "trace-replay",
+          "magpie-runtime-hardening",
         ],
         `改动 ${file}`,
         allCaseSet,
@@ -963,7 +982,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       addSelections(pbtMap, ["sse-and-context-invariants"], `改动 ${file}`, allPbtSet);
       addSelections(caseMap, ["context-telemetry", "token-estimate"], `改动 ${file}`, allCaseSet);
     } else {
-      addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
+      addSelections(
+        formalMap,
+        ["ask-relay", "verification-and-compaction"],
+        `改动 ${file}`,
+        allFormalSet,
+      );
       addSelections(
         pbtMap,
         [
@@ -974,6 +998,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "stateful-dst-simulation",
           "subagent-attenuation-invariants",
           "workflow-dag-invariants",
+          "runtime-hardening-invariants",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -993,6 +1018,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "workflow-predecessor-seeding",
           "workspace-and-escalation",
           "budget-overflow-continuation",
+          "magpie-runtime-hardening",
         ],
         `改动 ${file}`,
         allCaseSet,

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DEFAULT_COMPACTION_WATERMARK_TURNS,
   type DirtyMemoryReauditDecision,
@@ -16,6 +17,10 @@ import { inspectWorkspaceMemoryFileState } from "../state/memory-ledger.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import { syncMirrorsForScope } from "./memory-operations.js";
 
+export const MAX_COMPACTION_PARSE_RETRIES = 2;
+export const MAX_COMPACTION_TRANSIENT_RETRIES = 2;
+const DEFAULT_TRANSIENT_BACKOFF_MS = 250;
+
 export type TopicCompactionOutcome =
   | {
       readonly executed: false;
@@ -28,8 +33,10 @@ export type TopicCompactionOutcome =
         | "below_watermark"
         | "driver_unavailable"
         | "distill_failed"
+        | "poison_pill_dead_lettered"
         | "watermark_shifted";
       readonly errorMessage?: string;
+      readonly deadLetterId?: string;
     }
   | {
       readonly executed: true;
@@ -442,38 +449,148 @@ export class MemoryCompactionRunner {
     };
   }
 
+  private sleepBackoff(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (this.closed || this.ctx.isClosed() || signal.aborted) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(!this.closed && !this.ctx.isClosed() && !signal.aborted);
+        },
+        Math.max(1, ms),
+      ).unref();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   private async resolveRawCandidates(
     prepared: PreparedTopicCompaction,
     signal: AbortSignal,
     overrideCandidates?: readonly MemoryCompactionCandidateInput[],
   ): Promise<
-    | { readonly ok: true; readonly candidates: readonly MemoryCompactionCandidateInput[] }
-    | { readonly ok: false; readonly outcome: TopicCompactionOutcome }
+    | { readonly kind: "ok"; readonly candidates: readonly MemoryCompactionCandidateInput[] }
+    | {
+        readonly kind: "poison_pill";
+        readonly errorMessage: string;
+        readonly rawText: string;
+        readonly attempts: number;
+      }
+    | { readonly kind: "abort"; readonly outcome: TopicCompactionOutcome }
   > {
     if (overrideCandidates !== undefined) {
-      return { ok: true, candidates: overrideCandidates };
+      return { kind: "ok", candidates: overrideCandidates };
     }
     if (prepared.turns.length === 0 && prepared.dirtyFiles.every((df) => !df.exists)) {
-      return { ok: true, candidates: [] };
+      return { kind: "ok", candidates: [] };
     }
     if (!this.ctx.driver.distillTopicMemory) {
-      return { ok: false, outcome: { executed: false, reason: "driver_unavailable" } };
+      return { kind: "abort", outcome: { executed: false, reason: "driver_unavailable" } };
     }
-    const res = await this.ctx.driver.distillTopicMemory({
-      topicId: prepared.topicId,
-      topicTitle: prepared.topicTitle,
-      turns: prepared.turns,
-      existingExperiences: prepared.existingExperiences,
-      dirtyFiles: prepared.dirtyFiles,
-      signal,
-    });
-    if (!res.ok) {
+    const baseBackoffMs =
+      parsePositiveIntEnv(this.ctx.env.DESK_COMPACTION_TRANSIENT_BACKOFF_MS) ??
+      DEFAULT_TRANSIENT_BACKOFF_MS;
+    let parseRetries = 0;
+    let transientRetries = 0;
+    let retryFeedback: string | null = null;
+    while (!this.closed && !this.ctx.isClosed() && !signal.aborted) {
+      const res = await this.ctx.driver.distillTopicMemory({
+        topicId: prepared.topicId,
+        topicTitle: prepared.topicTitle,
+        turns: prepared.turns,
+        existingExperiences: prepared.existingExperiences,
+        dirtyFiles: prepared.dirtyFiles,
+        ...(retryFeedback ? { retryFeedback } : {}),
+        signal,
+      });
+      if (res.ok) {
+        return { kind: "ok", candidates: res.noop ? [] : res.candidates };
+      }
+      if (res.errorKind === "transient_network") {
+        if (transientRetries >= MAX_COMPACTION_TRANSIENT_RETRIES) {
+          return {
+            kind: "abort",
+            outcome: { executed: false, reason: "distill_failed", errorMessage: res.errorMessage },
+          };
+        }
+        transientRetries += 1;
+        const okWait = await this.sleepBackoff(baseBackoffMs * 2 ** (transientRetries - 1), signal);
+        if (!okWait)
+          return { kind: "abort", outcome: { executed: false, reason: "coordinator_closed" } };
+        continue;
+      }
+      if (res.errorKind === "invalid_output") {
+        if (parseRetries < MAX_COMPACTION_PARSE_RETRIES) {
+          parseRetries += 1;
+          retryFeedback = res.errorMessage;
+          continue;
+        }
+        return {
+          kind: "poison_pill",
+          errorMessage: res.errorMessage,
+          rawText: res.rawText ?? "",
+          attempts: parseRetries + 1,
+        };
+      }
       return {
-        ok: false,
+        kind: "abort",
         outcome: { executed: false, reason: "distill_failed", errorMessage: res.errorMessage },
       };
     }
-    return { ok: true, candidates: res.noop ? [] : res.candidates };
+    return { kind: "abort", outcome: { executed: false, reason: "coordinator_closed" } };
+  }
+
+  private commitPoisonPillDeadLetterInTx(
+    prepared: PreparedTopicCompaction,
+    info: { readonly errorMessage: string; readonly rawText: string; readonly attempts: number },
+  ): TopicCompactionOutcome {
+    return this.ctx.store.transaction<TopicCompactionOutcome>(() => {
+      if (this.closed || this.ctx.isClosed()) {
+        return { executed: false, reason: "coordinator_closed" };
+      }
+      const topic = this.ctx.store.getTopic(prepared.topicId);
+      if (!topic) return { executed: false, reason: "topic_not_found" };
+      if (!isTopicIdleInTx(this.ctx.store, prepared.topicId)) {
+        return { executed: false, reason: "topic_busy" };
+      }
+      const reconciled = reconcileTopicMemoryWatermarkInTx(this.ctx.store, prepared.topicId);
+      if (reconciled.watermark.lastMessageRowid < prepared.toRowid) {
+        return { executed: false, reason: "watermark_shifted" };
+      }
+      const rawOutputSha256 = createHash("sha256").update(info.rawText, "utf8").digest("hex");
+      const deadLetter = this.ctx.store.memory.recordCompactionDeadLetter({
+        topicId: prepared.topicId,
+        fromRowid: prepared.fromRowid,
+        toRowid: prepared.toRowid,
+        errorSummary: info.errorMessage,
+        rawOutputSha256,
+        attempts: info.attempts,
+      });
+      const remainingAfterRowid = selectSubstantiveMainlineTurns(
+        this.ctx.store.memory.collectSettledMainlineTurns(prepared.topicId),
+      ).filter((t) => t.assistantMessageRowid > prepared.toRowid);
+      const nextCompactedSeq = Math.max(
+        0,
+        reconciled.watermark.settledSeq - remainingAfterRowid.length,
+      );
+      this.ctx.store.memory.saveWatermark({
+        topicId: prepared.topicId,
+        settledSeq: reconciled.watermark.settledSeq,
+        compactedSeq: nextCompactedSeq,
+        unmergedTurns: remainingAfterRowid.length,
+        lastMessageRowid: reconciled.watermark.lastMessageRowid,
+        compactedMessageRowid: prepared.toRowid,
+      });
+      return {
+        executed: false,
+        reason: "poison_pill_dead_lettered",
+        deadLetterId: deadLetter.id,
+        errorMessage: info.errorMessage,
+      };
+    });
   }
 
   private async executeLockedCompaction(
@@ -491,9 +608,12 @@ export class MemoryCompactionRunner {
     }
 
     const distilled = await this.resolveRawCandidates(prep.prepared, signal, options?.candidates);
-    if (!distilled.ok) return distilled.outcome;
+    if (distilled.kind === "abort") return distilled.outcome;
     if (this.closed || this.ctx.isClosed() || signal.aborted) {
       return { executed: false, reason: "coordinator_closed" };
+    }
+    if (distilled.kind === "poison_pill") {
+      return this.commitPoisonPillDeadLetterInTx(prep.prepared, distilled);
     }
 
     const committed = this.commitEvaluatedBatchInTx(prep.prepared, distilled.candidates);

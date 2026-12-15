@@ -173,69 +173,134 @@ export function isEphemeralProgressLog(summary: string, detail: string): boolean
   return !anyPrinciple && PROGRESS_DETAIL_ONLY_RE.test(`${s} ${d}`);
 }
 
-function extractFirstJsonObject(rawText: string): unknown {
+const TRANSIENT_COMPACTION_ERROR_RE =
+  /(?:TRANSIENT_|\b(?:408|429|500|502|503|504|52[0-9])\b|rate[_\s-]*limit|too many requests|overloaded|service unavailable|bad gateway|gateway timeout|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error|timeout|timed out)/i;
+
+export function isTransientCompactionNetworkError(message: string): boolean {
+  return TRANSIENT_COMPACTION_ERROR_RE.test(message);
+}
+
+function parseCompactionJsonObject(
+  rawText: string,
+):
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly errorMessage: string } {
   const trimmed = rawText.trim();
-  if (!trimmed) return null;
+  if (!trimmed) return { ok: false, errorMessage: "empty_response" };
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
   const body = (fenced?.[1] ?? trimmed).trim();
   const firstBrace = body.indexOf("{");
   const lastBrace = body.lastIndexOf("}");
-  if (firstBrace < 0 || lastBrace <= firstBrace) return null;
+  if (firstBrace < 0 || lastBrace <= firstBrace) {
+    return { ok: false, errorMessage: "missing_json_object" };
+  }
   try {
-    return JSON.parse(body.slice(firstBrace, lastBrace + 1));
-  } catch {
-    return null;
+    return { ok: true, value: JSON.parse(body.slice(firstBrace, lastBrace + 1)) };
+  } catch (err) {
+    return {
+      ok: false,
+      errorMessage: `invalid_json: ${err instanceof Error ? err.message : String(err)}`.slice(
+        0,
+        180,
+      ),
+    };
   }
 }
 
-function coerceOptionalString(val: unknown): string | undefined {
-  return typeof val === "string" ? val : undefined;
+function validateKeywordsField(
+  val: unknown,
+): { ok: true; value?: string | readonly string[] } | { ok: false } {
+  if (val === undefined) return { ok: true };
+  if (typeof val === "string") return { ok: true, value: val };
+  if (Array.isArray(val) && val.every((x) => typeof x === "string")) {
+    return { ok: true, value: val };
+  }
+  return { ok: false };
 }
 
-function coerceNullableString(val: unknown): string | null {
-  return typeof val === "string" ? val : null;
-}
-
-function coerceKeywordsField(val: unknown): string | readonly string[] | undefined {
-  if (typeof val === "string") return val;
-  if (Array.isArray(val)) return val.filter((x): x is string => typeof x === "string");
-  return undefined;
-}
-
-function coerceCandidateEntry(entry: unknown): MemoryCompactionCandidateInput | null {
-  if (!entry || typeof entry !== "object") return null;
+function validateCandidateEntry(
+  entry: unknown,
+  idx: number,
+):
+  | { readonly ok: true; readonly candidate: MemoryCompactionCandidateInput }
+  | { readonly ok: false; readonly errorMessage: string } {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { ok: false, errorMessage: `schema_invalid: candidates[${idx}] must be an object` };
+  }
   const rec = entry as Record<string, unknown>;
-  const keywords = coerceKeywordsField(rec.keywords);
-  const kind = coerceOptionalString(rec.kind);
-  const scope = coerceOptionalString(rec.scope);
+  if (typeof rec.summary !== "string" || rec.summary.trim().length === 0) {
+    return {
+      ok: false,
+      errorMessage: `schema_invalid: candidates[${idx}].summary must be non-empty string`,
+    };
+  }
+  if (typeof rec.detail !== "string" || rec.detail.trim().length === 0) {
+    return {
+      ok: false,
+      errorMessage: `schema_invalid: candidates[${idx}].detail must be non-empty string`,
+    };
+  }
+  const kw = validateKeywordsField(rec.keywords);
+  if (!kw.ok) {
+    return {
+      ok: false,
+      errorMessage: `schema_invalid: candidates[${idx}].keywords must be string or string[]`,
+    };
+  }
   return {
-    summary: coerceOptionalString(rec.summary) ?? "",
-    detail: coerceOptionalString(rec.detail) ?? "",
-    ...(keywords !== undefined ? { keywords } : {}),
-    relPath: coerceNullableString(rec.relPath),
-    supersedesId: coerceNullableString(rec.supersedesId),
-    ...(kind !== undefined ? { kind } : {}),
-    ...(scope !== undefined ? { scope } : {}),
-    originMessageId: coerceNullableString(rec.originMessageId),
+    ok: true,
+    candidate: {
+      summary: rec.summary,
+      detail: rec.detail,
+      ...(kw.value !== undefined ? { keywords: kw.value } : {}),
+      relPath: typeof rec.relPath === "string" ? rec.relPath : null,
+      supersedesId: typeof rec.supersedesId === "string" ? rec.supersedesId : null,
+      ...(typeof rec.kind === "string" ? { kind: rec.kind } : {}),
+      ...(typeof rec.scope === "string" ? { scope: rec.scope } : {}),
+      originMessageId: typeof rec.originMessageId === "string" ? rec.originMessageId : null,
+    },
   };
 }
 
-export function parseCompactionModelOutput(rawText: string): {
-  readonly noop: boolean;
-  readonly candidates: MemoryCompactionCandidateInput[];
-} {
-  const parsed = extractFirstJsonObject(rawText);
+export type ParsedCompactionModelOutput =
+  | {
+      readonly ok: true;
+      readonly noop: boolean;
+      readonly candidates: MemoryCompactionCandidateInput[];
+    }
+  | {
+      readonly ok: false;
+      readonly errorMessage: string;
+    };
+
+export function parseCompactionModelOutput(rawText: string): ParsedCompactionModelOutput {
+  const jsonRes = parseCompactionJsonObject(rawText);
+  if (!jsonRes.ok) return jsonRes;
+  const parsed = jsonRes.value;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { noop: true, candidates: [] };
+    return { ok: false, errorMessage: "schema_invalid: root must be a JSON object" };
   }
   const obj = parsed as { noop?: unknown; candidates?: unknown };
-  if (obj.noop === true || !Array.isArray(obj.candidates)) {
-    return { noop: true, candidates: [] };
+  if (typeof obj.noop !== "boolean") {
+    return { ok: false, errorMessage: "schema_invalid: missing boolean 'noop'" };
+  }
+  if (obj.noop) {
+    if (obj.candidates !== undefined && !Array.isArray(obj.candidates)) {
+      return { ok: false, errorMessage: "schema_invalid: 'candidates' must be an array" };
+    }
+    return { ok: true, noop: true, candidates: [] };
+  }
+  if (!Array.isArray(obj.candidates) || obj.candidates.length === 0) {
+    return {
+      ok: false,
+      errorMessage: "schema_invalid: non-empty 'candidates' array required when noop is false",
+    };
   }
   const candidates: MemoryCompactionCandidateInput[] = [];
-  for (const entry of obj.candidates.slice(0, 12)) {
-    const coerced = coerceCandidateEntry(entry);
-    if (coerced) candidates.push(coerced);
+  for (let i = 0; i < Math.min(obj.candidates.length, 12); i += 1) {
+    const res = validateCandidateEntry(obj.candidates[i], i);
+    if (!res.ok) return res;
+    candidates.push(res.candidate);
   }
-  return { noop: candidates.length === 0, candidates };
+  return { ok: true, noop: false, candidates };
 }

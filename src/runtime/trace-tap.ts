@@ -1,10 +1,62 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type {
-  ExternalTapeResolver,
-  TraceRawToolCall,
-  TurnTraceCollector,
+import {
+  type ExternalTapeResolver,
+  type RawLlmUsage,
+  type ToolExecutionCapture,
+  TREE_HASH_EXEC_TOOL_SET,
+  type TraceRawToolCall,
+  type TurnTraceCollector,
 } from "../contracts/index.js";
+
+function extractPostExecTreeSha256(rawOutput: string): string | undefined {
+  const trimmed = rawOutput.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as { postExecTreeSha256?: unknown };
+    return typeof parsed.postExecTreeSha256 === "string" && parsed.postExecTreeSha256.length > 0
+      ? parsed.postExecTreeSha256
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function enrichSingleToolExecution(exec: ToolExecutionCapture): ToolExecutionCapture {
+  if (exec.postExecTreeSha256 || !TREE_HASH_EXEC_TOOL_SET.has(exec.toolName)) {
+    return exec;
+  }
+  const postExecTreeSha256 = extractPostExecTreeSha256(exec.rawOutput);
+  return postExecTreeSha256 ? { ...exec, postExecTreeSha256 } : exec;
+}
+
+export function enrichToolExecutions(
+  executions: readonly ToolExecutionCapture[],
+): ToolExecutionCapture[] {
+  return executions.map(enrichSingleToolExecution);
+}
+
+export function createUsageAccumulator() {
+  const total: RawLlmUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+  let seen = false;
+  return {
+    record(u: RawLlmUsage) {
+      seen = true;
+      total.inputTokens += u.inputTokens;
+      total.outputTokens += u.outputTokens;
+      total.cacheReadTokens += u.cacheReadTokens;
+      total.cacheWriteTokens += u.cacheWriteTokens;
+    },
+    snapshot(): RawLlmUsage | undefined {
+      return seen ? { ...total } : undefined;
+    },
+  };
+}
 
 interface RawToolCallBuilder {
   id: string;
@@ -35,6 +87,59 @@ function collectProviderToolCalls(
     }
     toolCalls.set(idx, current);
   }
+}
+
+function nonNegInt(val: unknown): number {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
+}
+
+function readUsageObject(raw: unknown): RawLlmUsage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as Record<string, unknown>;
+  const details =
+    u.prompt_tokens_details && typeof u.prompt_tokens_details === "object"
+      ? (u.prompt_tokens_details as Record<string, unknown>)
+      : null;
+  const inputTokens = nonNegInt(u.prompt_tokens ?? u.input_tokens);
+  const outputTokens = nonNegInt(u.completion_tokens ?? u.output_tokens);
+  const cacheReadTokens = nonNegInt(
+    details?.cached_tokens ??
+      u.cache_read_input_tokens ??
+      u.prompt_cache_hit_tokens ??
+      u.cached_tokens,
+  );
+  const cacheWriteTokens = nonNegInt(
+    details?.cache_write_tokens ?? u.cache_creation_input_tokens ?? u.prompt_cache_write_tokens,
+  );
+  if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) {
+    return null;
+  }
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+}
+
+function extractRawUsageFromChunk(data: unknown): RawLlmUsage | null {
+  if (!data || typeof data !== "object") return null;
+  const rec = data as { usage?: unknown; choices?: unknown };
+  const top = readUsageObject(rec.usage);
+  if (top) return top;
+  if (!Array.isArray(rec.choices) || rec.choices.length === 0) return null;
+  const first = rec.choices[0];
+  return first && typeof first === "object"
+    ? readUsageObject((first as { usage?: unknown }).usage)
+    : null;
+}
+
+function fallbackUsageFromMessage(message: AssistantMessage): RawLlmUsage | undefined {
+  const u = message.usage;
+  if (!u) return undefined;
+  const cacheReadTokens = nonNegInt(u.cacheRead);
+  const cacheWriteTokens = nonNegInt(u.cacheWrite);
+  const inputTokens = nonNegInt(u.input) + cacheReadTokens + cacheWriteTokens;
+  const outputTokens = nonNegInt(u.output);
+  if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) {
+    return undefined;
+  }
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
 }
 
 function collectProviderChunk(
@@ -91,10 +196,12 @@ export function wrapStreamFnWithTraceTap(
       historyIncluded: number;
       historyOmitted: number;
     };
+    extraHeaders?: Readonly<Record<string, string>> | undefined;
+    onUsage?: ((usage: RawLlmUsage) => void) | undefined;
   },
 ): StreamFn {
-  const { traceCollector, systemPromptHash, historyStats } = params;
-  if (!traceCollector) return baseStreamFn;
+  const { traceCollector, systemPromptHash, historyStats, extraHeaders, onUsage } = params;
+  if (!traceCollector && !extraHeaders && !onUsage) return baseStreamFn;
 
   let turnIndex = 0;
   return (model, context, options) => {
@@ -103,21 +210,35 @@ export function wrapStreamFnWithTraceTap(
     const startedAt = performance.now();
     const textChunks: string[] = [];
     const toolCalls = new Map<number, RawToolCallBuilder>();
+    let rawChunkUsage: RawLlmUsage | null = null;
     const prevObserver = options?.onProviderStreamEvent;
 
+    const mergedHeaders = extraHeaders
+      ? { ...options?.headers, ...extraHeaders }
+      : options?.headers;
     const mergedOptions = {
       ...options,
+      ...(mergedHeaders ? { headers: mergedHeaders } : {}),
       onProviderStreamEvent: (data: unknown, m: typeof model) => {
-        collectProviderChunk(data, textChunks, toolCalls);
+        const chunkUsage = extractRawUsageFromChunk(data);
+        if (chunkUsage) rawChunkUsage = chunkUsage;
+        if (traceCollector) collectProviderChunk(data, textChunks, toolCalls);
         return prevObserver?.(data, m);
       },
     };
 
     const streamOrPromise = baseStreamFn(model, context, mergedOptions);
+    if (!traceCollector && !onUsage) {
+      return streamOrPromise;
+    }
+
     const finalize = (stream: Awaited<ReturnType<StreamFn>>) => {
       void stream
         .result()
         .then((message) => {
+          const usage = rawChunkUsage ?? fallbackUsageFromMessage(message);
+          if (usage) onUsage?.(usage);
+          if (!traceCollector) return;
           const orderedCalls: TraceRawToolCall[] =
             toolCalls.size > 0
               ? [...toolCalls.entries()]
@@ -138,10 +259,12 @@ export function wrapStreamFnWithTraceTap(
             stopReason: message.stopReason ?? null,
             errorMessage: message.errorMessage ?? null,
             elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            ...(usage ? { usage } : {}),
           });
         })
         .catch((err) => {
-          traceCollector.recordLlmFrame({
+          if (rawChunkUsage) onUsage?.(rawChunkUsage);
+          traceCollector?.recordLlmFrame({
             turnIndex: currentTurn,
             systemPromptHash,
             historyStats: { ...historyStats },
@@ -150,6 +273,7 @@ export function wrapStreamFnWithTraceTap(
             stopReason: "error",
             errorMessage: err instanceof Error ? err.message : String(err),
             elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            ...(rawChunkUsage ? { usage: rawChunkUsage } : {}),
           });
         });
     };
@@ -202,7 +326,7 @@ export async function runTappedWebFetch(
 }
 
 export async function runTappedProjectScript(
-  input: { command: string; args?: string[]; timeoutMs?: number },
+  input: { command: string; args?: string[]; cwd?: string; timeoutMs?: number },
   liveExec: () => Promise<unknown>,
   externalTape: ExternalTapeResolver | undefined,
   traceCollector: TurnTraceCollector | undefined,

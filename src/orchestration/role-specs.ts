@@ -37,9 +37,8 @@ import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
-  computeCompletionRetryBudgetForTurn,
-  evaluateDataTurnEmpiricalFollowUp,
   resolveCallbackDispatchAllowancesInTx,
+  resolveEmpiricalSettlementOutcome,
 } from "./empirical-settlement-ops.js";
 import { recallControlRulesForPromptInTx, resolveWorkerL1MemoryInTx } from "./memory-operations.js";
 import {
@@ -477,6 +476,9 @@ function buildDataTurnToolSpec(
     ...(activatedGlobalSkillDirs ? { activatedGlobalSkillDirs } : {}),
     ...(dataTools.handlers.onExecStart ? { onExecStart: dataTools.handlers.onExecStart } : {}),
     ...(dataTools.handlers.onExecEnd ? { onExecEnd: dataTools.handlers.onExecEnd } : {}),
+    ...(dataTools.handlers.checkFileWriteFreshness
+      ? { checkFileWriteFreshness: dataTools.handlers.checkFileWriteFreshness }
+      : {}),
     resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
     handlers: dataTools.handlers,
   };
@@ -863,31 +865,21 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         finalReceipt = preparedCompletion.enrichedReceipt;
       }
 
-      const followUp = evaluateDataTurnEmpiricalFollowUp({
+      const settled = resolveEmpiricalSettlementOutcome({
         ctx,
         turn,
         prepared,
         capabilities,
         topic,
         worker,
-        receipt: finalReceipt,
+        preparedCompletion,
+        finalReceipt,
         hasAskRequest: Boolean(effectiveAsk),
+        toolExecutions: execResult.toolExecutions,
       });
-      if (followUp.shouldFollowUp && preparedCompletion) {
-        preparedCompletion = { ...preparedCompletion, markDone: false };
-      }
-
-      const retryBudget = followUp.shouldFollowUp
-        ? 0
-        : computeCompletionRetryBudgetForTurn({
-            ctx,
-            worker,
-            turn,
-            workflowRunId: prepared.internalState.workflowRunId,
-            capabilities,
-            receipt: finalReceipt,
-            toolExecutions: execResult.toolExecutions,
-          });
+      finalReceipt = settled.finalReceipt;
+      preparedCompletion = settled.preparedCompletion;
+      const { followUp, retryBudget } = settled;
 
       const askRelay = extractAskRelayFromEvidence(effectiveAsk);
       return {

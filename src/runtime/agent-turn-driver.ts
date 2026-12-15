@@ -12,9 +12,9 @@ import {
   type ExternalTapeResolver,
   type MemoryCompactionDistillRequest,
   type MemoryCompactionDistillResult,
+  type ObservedScriptRun,
   SECRETARY_TOOL_SET,
   type ToolExecutionCapture,
-  TREE_HASH_EXEC_TOOL_SET,
   type TurnPromptContextSpec,
   type TurnToolBindingSpec,
   type TurnTraceCollector,
@@ -44,6 +44,9 @@ import {
   toolRisk,
 } from "./tools.js";
 import {
+  createUsageAccumulator,
+  enrichSingleToolExecution,
+  enrichToolExecutions,
   runTappedProjectScript,
   runTappedWebFetch,
   runTappedWebSearch,
@@ -56,6 +59,7 @@ export { runSessionLoop };
 interface WorkspaceObservationCollector {
   changedFiles: Set<string>;
   verificationNotes: string[];
+  scriptRuns: ObservedScriptRun[];
 }
 
 function recordObservedFileChange(
@@ -72,7 +76,7 @@ function recordObservedFileChange(
 }
 
 function recordObservedScriptRun(
-  notes: string[],
+  collector: WorkspaceObservationCollector,
   command: string,
   scriptArgs: readonly string[] | undefined,
   result: unknown,
@@ -84,48 +88,51 @@ function recordObservedScriptRun(
     timedOut?: unknown;
     code?: unknown;
   };
+  const exitCode = typeof rec.exitCode === "number" ? rec.exitCode : null;
+  const timedOut = rec.timedOut === true;
+  const blockedCode = typeof rec.code === "string" ? rec.code : undefined;
+  const ok = rec.ok === true && !timedOut && !blockedCode;
+  collector.scriptRuns.push({
+    command,
+    ...(scriptArgs && scriptArgs.length > 0 ? { args: [...scriptArgs] } : {}),
+    ok,
+    exitCode,
+    timedOut,
+    ...(blockedCode ? { blockedCode } : {}),
+  });
   const fullCmd =
     scriptArgs && scriptArgs.length > 0 ? `${command.trim()} ${scriptArgs.join(" ")}` : command;
   const label = fullCmd.replace(/\s+/g, " ").trim().slice(0, 60) || "script";
-  if (rec.ok === true) {
-    notes.push(`${label}: ok (exit 0)`);
+  if (ok) {
+    collector.verificationNotes.push(`${label}: ok (exit 0)`);
     return;
   }
-  if (rec.timedOut === true) {
-    notes.push(`${label}: timeout`);
+  if (timedOut) {
+    collector.verificationNotes.push(`${label}: timeout`);
     return;
   }
-  if (typeof rec.code === "string") {
-    notes.push(`${label}: blocked (${rec.code})`);
+  if (blockedCode) {
+    collector.verificationNotes.push(`${label}: blocked (${blockedCode})`);
     return;
   }
-  const codeText = typeof rec.exitCode === "number" ? String(rec.exitCode) : "error";
-  notes.push(`${label}: failed (exit ${codeText})`);
+  collector.verificationNotes.push(`${label}: failed (exit ${exitCode ?? "error"})`);
 }
 
-function extractPostExecTreeSha256(rawOutput: string): string | undefined {
-  const trimmed = rawOutput.trim();
-  if (!trimmed.startsWith("{")) return undefined;
-  try {
-    const parsed = JSON.parse(trimmed) as { postExecTreeSha256?: unknown };
-    return typeof parsed.postExecTreeSha256 === "string" && parsed.postExecTreeSha256.length > 0
-      ? parsed.postExecTreeSha256
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function enrichSingleToolExecution(exec: ToolExecutionCapture): ToolExecutionCapture {
-  if (exec.postExecTreeSha256 || !TREE_HASH_EXEC_TOOL_SET.has(exec.toolName)) {
-    return exec;
-  }
-  const postExecTreeSha256 = extractPostExecTreeSha256(exec.rawOutput);
-  return postExecTreeSha256 ? { ...exec, postExecTreeSha256 } : exec;
-}
-
-function enrichToolExecutions(executions: readonly ToolExecutionCapture[]): ToolExecutionCapture[] {
-  return executions.map(enrichSingleToolExecution);
+function resolveMagpieHeadersForRequest(
+  request: AgentTurnExecutionRequest,
+): Record<string, string> {
+  const sessionPrefix =
+    request.promptSpec.plane === "control"
+      ? "desk:secretary"
+      : `desk:${request.promptSpec.sessionKind ?? "coworker"}:${request.threadId}`;
+  const isSubagentLike =
+    request.promptSpec.plane === "data" &&
+    (request.promptSpec.sessionKind === "subagent" ||
+      Boolean(request.toolSpec.plane === "data" && request.toolSpec.workflowRunId));
+  return {
+    "X-Magpie-Session": sessionPrefix,
+    ...(isSubagentLike ? { "X-Magpie-Subagent": request.runId } : {}),
+  };
 }
 
 function buildWorkspaceToolContext(
@@ -139,6 +146,10 @@ function buildWorkspaceToolContext(
   traceCollector: TurnTraceCollector | undefined,
   supportsVision: boolean,
   activatedGlobalSkillDirs?: Set<string>,
+  checkFileWriteFreshness?: Extract<
+    TurnToolBindingSpec,
+    { plane: "data" }
+  >["checkFileWriteFreshness"],
 ): Partial<ToolContext> {
   const unbound = { ok: false, code: "workspace_not_bound" };
   const stale = { ok: false, code: "stale_epoch" };
@@ -157,6 +168,17 @@ function buildWorkspaceToolContext(
         : unbound,
     writeProjectFile: (relPath, content) => {
       if (isTurnStale()) return stale;
+      const fresh = checkFileWriteFreshness?.(relPath);
+      if (fresh && !fresh.ok) {
+        return {
+          ok: false,
+          code: fresh.code,
+          path: fresh.path,
+          reason: fresh.reason,
+          receiptId: fresh.receiptId,
+          error: fresh.message,
+        };
+      }
       const res = workspaceHooks
         ? workspaceHooks.writeProjectFile(topicId, executionRootDir, relPath, content)
         : unbound;
@@ -165,6 +187,17 @@ function buildWorkspaceToolContext(
     },
     editProjectFile: (editInput) => {
       if (isTurnStale()) return stale;
+      const fresh = checkFileWriteFreshness?.(editInput.path);
+      if (fresh && !fresh.ok) {
+        return {
+          ok: false,
+          code: fresh.code,
+          path: fresh.path,
+          reason: fresh.reason,
+          receiptId: fresh.receiptId,
+          error: fresh.message,
+        };
+      }
       const res = workspaceHooks?.editProjectFile
         ? workspaceHooks.editProjectFile(topicId, executionRootDir, editInput)
         : unbound;
@@ -188,6 +221,7 @@ function buildWorkspaceToolContext(
       const scriptInput = {
         command: args.command,
         ...(args.args ? { args: args.args } : {}),
+        ...(args.cwd ? { cwd: args.cwd } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
       };
       const res = await runTappedProjectScript(
@@ -207,7 +241,7 @@ function buildWorkspaceToolContext(
         externalTape,
         traceCollector,
       );
-      recordObservedScriptRun(collector.verificationNotes, args.command, args.args, res);
+      recordObservedScriptRun(collector, args.command, args.args, res);
       return res;
     },
   };
@@ -300,6 +334,7 @@ function bindGatedTurnTools(params: {
       request.traceCollector,
       supportsVision,
       toolSpec.activatedGlobalSkillDirs,
+      toolSpec.checkFileWriteFreshness,
     ),
     ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
     ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
@@ -406,15 +441,19 @@ export function createAgentTurnDriver({
   const webProvider = createWebCapabilityProvider(env);
   let paidLlmCalls = 0;
 
-  async function resolveLiveModel(): Promise<{
+  async function resolveLiveModel(options?: {
+    readonly useBackgroundModel?: boolean;
+    readonly extraHeaders?: Readonly<Record<string, string>>;
+  }): Promise<{
     liveModel: Model<Api>;
     liveStreamFn: StreamFn;
   }> {
     const config = await resolveModelConfig(env);
+    const activeModelId = options?.useBackgroundModel ? config.backgroundModelId : config.modelId;
     const provider = "openai-compatible";
     const model: Model<Api> = {
-      id: config.modelId,
-      name: config.modelId,
+      id: activeModelId,
+      name: activeModelId,
       provider,
       baseUrl: config.baseUrl,
       api: "openai-completions",
@@ -423,6 +462,7 @@ export function createAgentTurnDriver({
       contextWindow: config.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
       maxTokens: config.explicitMaxTokens ?? Math.max(config.maxTokens, 16_384),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      ...(options?.extraHeaders ? { headers: { ...options.extraHeaders } } : {}),
     };
     const models = createModels();
     models.setProvider(
@@ -457,35 +497,59 @@ export function createAgentTurnDriver({
       request: MemoryCompactionDistillRequest,
     ): Promise<MemoryCompactionDistillResult> {
       try {
-        const { liveModel: model, liveStreamFn } = await resolveLiveModel();
+        const compactionSessionId = `desk:compaction:${request.topicId}`;
+        const magpieHeaders = {
+          "X-Magpie-Session": compactionSessionId,
+          "X-Magpie-Subagent": `mem-compact-${request.topicId}`,
+        };
+        const { liveModel: model, liveStreamFn } = await resolveLiveModel({
+          useBackgroundModel: true,
+          extraHeaders: magpieHeaders,
+        });
+        const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
+          traceCollector: undefined,
+          systemPromptHash: "",
+          historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
+          extraHeaders: magpieHeaders,
+        });
         const gate = createToolGate({
           runId: `mem-compact-${request.topicId}`,
-          threadId: `desk:compaction:${request.topicId}`,
+          threadId: compactionSessionId,
           trustLevel: "delegated",
           sessionKind: "coworker",
         });
         const loopResult = await runSessionLoop({
           model,
-          streamFn: liveStreamFn,
+          streamFn,
           systemPrompt: MemoryCompactionPrompt.SYSTEM_PROMPT,
           historyMessages: [],
           promptMessage: MemoryCompactionPrompt.buildUserPrompt(request),
           tools: [],
           gate,
           allowedToolNames: new Set(),
-          sessionId: `desk:compaction:${request.topicId}`,
+          sessionId: compactionSessionId,
           signal: request.signal,
           maxLlmTurns: 1,
           maxToolCalls: 0,
         });
         if (loopResult.status === "aborted" || loopResult.status === "error") {
+          const msg = loopResult.errorMessage ?? loopResult.status;
           return {
             ok: false,
-            errorMessage: loopResult.errorMessage ?? loopResult.status,
+            errorKind: MemoryCompactionPrompt.isTransientError(msg) ? "transient_network" : "fatal",
+            errorMessage: msg,
           };
         }
         const rawText = loopResult.finalTurnText || loopResult.lastAnyTurnText;
         const parsed = MemoryCompactionPrompt.parseReply(rawText);
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            errorKind: "invalid_output",
+            errorMessage: parsed.errorMessage,
+            rawText,
+          };
+        }
         return {
           ok: true,
           rawText,
@@ -493,9 +557,11 @@ export function createAgentTurnDriver({
           candidates: parsed.candidates,
         };
       } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
         return {
           ok: false,
-          errorMessage: error instanceof Error ? error.message : String(error),
+          errorKind: MemoryCompactionPrompt.isTransientError(msg) ? "transient_network" : "fatal",
+          errorMessage: msg,
         };
       }
     },
@@ -504,8 +570,12 @@ export function createAgentTurnDriver({
       const collector: WorkspaceObservationCollector = {
         changedFiles: new Set<string>(),
         verificationNotes: [],
+        scriptRuns: [],
       };
-      const { liveModel: model, liveStreamFn } = await resolveLiveModel();
+      const magpieHeaders = resolveMagpieHeadersForRequest(request);
+      const { liveModel: model, liveStreamFn } = await resolveLiveModel({
+        extraHeaders: magpieHeaders,
+      });
       const supportsVision = model.input.includes("image");
       const vision: VisionHydrationOptions = {
         supportsVision,
@@ -529,6 +599,7 @@ export function createAgentTurnDriver({
         vision,
       });
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
+      const usageAcc = createUsageAccumulator();
       const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
         traceCollector: request.traceCollector,
         systemPromptHash,
@@ -537,6 +608,8 @@ export function createAgentTurnDriver({
           historyIncluded: assembled.historyIncluded,
           historyOmitted: assembled.historyOmitted,
         },
+        extraHeaders: magpieHeaders,
+        onUsage: usageAcc.record,
       });
 
       const loopResult = await runSessionLoop({
@@ -599,9 +672,11 @@ export function createAgentTurnDriver({
         dispatchedWorkers: [],
         changedFiles: [...collector.changedFiles].slice(0, 32),
         verificationNotes: collector.verificationNotes,
+        scriptRuns: collector.scriptRuns,
         askRequest: null,
       };
 
+      const usage = usageAcc.snapshot();
       return {
         status: loopResult.status,
         finalTurnText: loopResult.finalTurnText,
@@ -619,6 +694,7 @@ export function createAgentTurnDriver({
           historyOmitted: assembled.historyOmitted,
         },
         evidence,
+        ...(usage ? { usage } : {}),
         toolExecutions: enrichToolExecutions(loopResult.toolExecutions),
       };
     },

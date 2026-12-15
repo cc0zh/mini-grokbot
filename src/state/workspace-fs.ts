@@ -15,6 +15,7 @@ import path from "node:path";
 import {
   normalizeWorkspaceRelPath,
   type SafeWorkspaceRelPath,
+  TOOL_OUTPUT_MAX_LINES,
   type WorkspaceEntry,
   type WorkspacePreview,
 } from "../contracts/index.js";
@@ -27,7 +28,7 @@ const fileHashCache = new Map<string, { size: number; mtimeMs: number; sha256: s
 const MAX_TREE_ENTRIES = 500;
 const MAX_TREE_DEPTH = 6;
 const MAX_PREVIEW_BYTES = 256 * 1024;
-const MAX_RANGE_BYTES = 64 * 1024;
+const MAX_RANGE_BYTES = 48 * 1024;
 const MAX_MANIFEST_FILE_BYTES = 10 * 1024 * 1024;
 
 type WorkspacePathErrorCode = "invalid_path" | "desk_meta_forbidden" | "workspace_not_bound";
@@ -310,7 +311,7 @@ export function readWorkspaceFileRange(
   const allLines = text.length === 0 ? [] : text.replace(/\r\n/g, "\n").split("\n");
   const totalLines = allLines.length;
   const offset = Math.max(1, Math.trunc(options?.offset ?? 1));
-  const limit = Math.min(500, Math.max(1, Math.trunc(options?.limit ?? 200)));
+  const limit = Math.min(TOOL_OUTPUT_MAX_LINES, Math.max(1, Math.trunc(options?.limit ?? 200)));
   const mtimeMs = Math.round(st.mtimeMs);
   if (totalLines === 0 || offset > totalLines) {
     return {
