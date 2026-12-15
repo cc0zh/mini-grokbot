@@ -6,6 +6,7 @@ import {
   type AgentTurnDriver,
   type AgentTurnExecutionRequest,
   type AgentTurnExecutionResult,
+  type AttachmentCasPort,
   type DeskQueuedUpdate,
   type EmpiricalTurnEvidence,
   type ExternalTapeResolver,
@@ -17,6 +18,7 @@ import {
   type TurnPromptContextSpec,
   type TurnToolBindingSpec,
   type TurnTraceCollector,
+  type VisionHydrationOptions,
   type WorkspaceToolHooks,
 } from "../contracts/index.js";
 import type {
@@ -135,6 +137,7 @@ function buildWorkspaceToolContext(
   collector: WorkspaceObservationCollector,
   externalTape: ExternalTapeResolver | undefined,
   traceCollector: TurnTraceCollector | undefined,
+  supportsVision: boolean,
   activatedGlobalSkillDirs?: Set<string>,
 ): Partial<ToolContext> {
   const unbound = { ok: false, code: "workspace_not_bound" };
@@ -142,11 +145,15 @@ function buildWorkspaceToolContext(
   const isTurnStale = () => signal.aborted || (livenessCheck !== undefined && !livenessCheck());
   return {
     executionRootDir,
+    supportsVision,
     listProjectFiles: () =>
       workspaceHooks ? workspaceHooks.listProjectFiles(topicId, executionRootDir) : unbound,
     readProjectFile: (relPath, options) =>
       workspaceHooks
-        ? workspaceHooks.readProjectFile(topicId, executionRootDir, relPath, options)
+        ? workspaceHooks.readProjectFile(topicId, executionRootDir, relPath, {
+            ...options,
+            supportsVision: options?.supportsVision ?? supportsVision,
+          })
         : unbound,
     writeProjectFile: (relPath, content) => {
       if (isTurnStale()) return stale;
@@ -214,6 +221,7 @@ function bindGatedTurnTools(params: {
   workspaceHooks: WorkspaceToolHooks | undefined;
   collector: WorkspaceObservationCollector;
   externalTape: ExternalTapeResolver | undefined;
+  supportsVision: boolean;
 }): {
   tools: AgentTool[];
   gate: ToolGate;
@@ -227,6 +235,7 @@ function bindGatedTurnTools(params: {
     workspaceHooks,
     collector,
     externalTape,
+    supportsVision,
   } = params;
   if (toolSpec.plane === "control") {
     const gate = createToolGate({
@@ -289,6 +298,7 @@ function bindGatedTurnTools(params: {
       collector,
       externalTape,
       request.traceCollector,
+      supportsVision,
       toolSpec.activatedGlobalSkillDirs,
     ),
     ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
@@ -308,8 +318,9 @@ function assembleEnvelopeForSpec(params: {
   promptSpec: TurnPromptContextSpec;
   tools: readonly AgentTool[];
   model: Model<Api>;
+  vision: VisionHydrationOptions;
 }) {
-  const { request, promptSpec, tools, model } = params;
+  const { request, promptSpec, tools, model, vision } = params;
   const modelMeta = { api: model.api, provider: model.provider, id: model.id };
   if (promptSpec.plane === "control") {
     const systemPrompt = SECRETARY_SYSTEM_PROMPT;
@@ -329,6 +340,7 @@ function assembleEnvelopeForSpec(params: {
       tools,
       contextWindow: model.contextWindow,
       model: modelMeta,
+      vision,
     });
     return {
       roleTag: promptSpec.sessionKind,
@@ -368,6 +380,7 @@ function assembleEnvelopeForSpec(params: {
     tools,
     contextWindow: model.contextWindow,
     model: modelMeta,
+    vision,
   });
   return {
     roleTag: promptSpec.sessionKind,
@@ -381,11 +394,13 @@ export function createAgentTurnDriver({
   env,
   capabilityRegistry,
   workspaceHooks,
+  attachmentCas,
   externalTape,
 }: {
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   workspaceHooks?: WorkspaceToolHooks;
+  attachmentCas?: AttachmentCasPort;
   externalTape?: ExternalTapeResolver;
 }): AgentTurnDriver {
   const webProvider = createWebCapabilityProvider(env);
@@ -404,7 +419,7 @@ export function createAgentTurnDriver({
       baseUrl: config.baseUrl,
       api: "openai-completions",
       reasoning: false,
-      input: ["text"],
+      input: config.supportsVision ? ["text", "image"] : ["text"],
       contextWindow: config.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
       maxTokens: config.explicitMaxTokens ?? Math.max(config.maxTokens, 16_384),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -490,6 +505,12 @@ export function createAgentTurnDriver({
         changedFiles: new Set<string>(),
         verificationNotes: [],
       };
+      const { liveModel: model, liveStreamFn } = await resolveLiveModel();
+      const supportsVision = model.input.includes("image");
+      const vision: VisionHydrationOptions = {
+        supportsVision,
+        ...(attachmentCas ? { attachmentCas } : {}),
+      };
       const { tools, gate, allowedToolNames } = bindGatedTurnTools({
         request,
         toolSpec: request.toolSpec,
@@ -498,13 +519,14 @@ export function createAgentTurnDriver({
         workspaceHooks,
         collector,
         externalTape,
+        supportsVision,
       });
-      const { liveModel: model, liveStreamFn } = await resolveLiveModel();
       const assembled = assembleEnvelopeForSpec({
         request,
         promptSpec: request.promptSpec,
         tools,
         model,
+        vision,
       });
       const systemPromptHash = createHash("sha256").update(assembled.systemPrompt).digest("hex");
       const streamFn = wrapStreamFnWithTraceTap(liveStreamFn, {
@@ -523,6 +545,7 @@ export function createAgentTurnDriver({
         systemPrompt: assembled.systemPrompt,
         historyMessages: assembled.historyMessages,
         promptMessage: assembled.promptMessage,
+        vision,
         tools,
         gate,
         ...(allowedToolNames ? { allowedToolNames } : {}),

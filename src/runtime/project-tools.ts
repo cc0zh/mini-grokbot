@@ -61,12 +61,33 @@ export const PROJECT_TOOL_PARSERS = {
   runProjectScript: (args: unknown) => runProjectScriptArgs.parse(args),
 };
 
+export interface DeskToolImageEnvelope {
+  readonly __deskToolImage: {
+    readonly mimeType: string;
+    readonly data: string;
+  };
+  readonly meta: Record<string, unknown>;
+}
+
+function isDeskToolImageEnvelope(val: unknown): val is DeskToolImageEnvelope {
+  if (!val || typeof val !== "object") return false;
+  const rec = val as { __deskToolImage?: unknown; meta?: unknown };
+  if (!rec.__deskToolImage || typeof rec.__deskToolImage !== "object") return false;
+  if (!rec.meta || typeof rec.meta !== "object") return false;
+  const img = rec.__deskToolImage as { mimeType?: unknown; data?: unknown };
+  return typeof img.mimeType === "string" && typeof img.data === "string";
+}
+
 export interface ProjectToolRuntimeContext {
   toolHandlers?: ToolHandlerMap;
   executionRootDir?: string | null;
+  supportsVision?: boolean;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   listProjectFiles?(): unknown;
-  readProjectFile?(path: string, options?: { offset?: number; limit?: number }): unknown;
+  readProjectFile?(
+    path: string,
+    options?: { offset?: number; limit?: number; supportsVision?: boolean },
+  ): unknown;
   writeProjectFile?(path: string, content: string): unknown;
   editProjectFile?(input: {
     path: string;
@@ -110,13 +131,32 @@ export async function runListProjectFilesTool(context: ProjectToolRuntimeContext
 export async function runReadProjectFileTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("read_project_file");
   const { path, offset, limit } = readProjectFileArgs.parse(args);
-  const options =
-    offset !== undefined || limit !== undefined
-      ? { ...(offset !== undefined ? { offset } : {}), ...(limit !== undefined ? { limit } : {}) }
-      : undefined;
+  const hasOpts =
+    offset !== undefined || limit !== undefined || context.supportsVision !== undefined;
+  const options = hasOpts
+    ? {
+        ...(offset !== undefined ? { offset } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(context.supportsVision !== undefined ? { supportsVision: context.supportsVision } : {}),
+      }
+    : undefined;
   const result = context.readProjectFile
     ? context.readProjectFile(path, options)
     : { ok: false, code: "workspace_not_bound" };
+  if (isDeskToolImageEnvelope(result)) {
+    return {
+      content: [
+        { type: "text" as const, text: JSON.stringify(result.meta) },
+        {
+          type: "image" as const,
+          mimeType: result.__deskToolImage.mimeType,
+          data: result.__deskToolImage.data,
+        },
+      ],
+      details: result.meta,
+      isError: false,
+    };
+  }
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,

@@ -1,5 +1,6 @@
 import type {
   AgentTurnDriver,
+  AttachmentCasPort,
   CreateTopicBody,
   DeskQueuedUpdate,
   DeskSseEventName,
@@ -59,6 +60,7 @@ export interface DeskRuntimeContext {
   readonly workspaceHooks?: WorkspaceToolHooks | undefined;
   readonly skillRuntime?: SkillRuntimePort | undefined;
   readonly skillSessions?: SkillSessionManager | undefined;
+  readonly attachments?: AttachmentCasPort | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;

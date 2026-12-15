@@ -14,9 +14,14 @@ import {
   parseWorkspaceFileRef,
   stripProtocolIds,
 } from "../state/message-formatters.js";
-import { formatTimeHMS, stripInternalTaskJargon } from "../state/parsers.js";
+import {
+  formatTimeHMS,
+  parseMessageAttachments,
+  stripInternalTaskJargon,
+} from "../state/parsers.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ToolCallCard, ToolCallGroup } from "../ui/tool-call-card.js";
+import { MessageAttachmentGallery } from "./AttachmentPreviewCards.js";
 import { CheckpointAnchorBar } from "./CheckpointAnchorBar.js";
 import { SENDER_KIND_LABEL } from "./meta.js";
 import {
@@ -44,6 +49,7 @@ export interface StreamMessageBlockCallbacks {
     checkpointId: string,
     options?: { mode?: RewindCheckpointMode; revertMemoryIds?: readonly string[] },
   ) => Promise<void>;
+  readonly onFetchAttachmentBlob?: ((sha256: string) => Promise<Blob>) | undefined;
 }
 
 function createMarkdownComponents(
@@ -110,10 +116,12 @@ function UserTurnView({
   blockKey,
   msg,
   highlighted,
+  fetchAttachmentBlob,
 }: {
   readonly blockKey: string;
   readonly msg: UserMessage;
   readonly highlighted: boolean;
+  readonly fetchAttachmentBlob?: ((sha256: string) => Promise<Blob>) | undefined;
 }) {
   const [expanded, setExpanded] = useState(false);
   const classified = classifyUserMessage(msg);
@@ -162,6 +170,10 @@ function UserTurnView({
           <div className="desk-smb__dispatch-tag">常驻秘书答复</div>
         ) : null}
         <FoldedEnvelopesDisclosure envelopes={classified.envelopes} />
+        <MessageAttachmentGallery
+          attachments={classified.attachments}
+          fetchAttachmentBlob={fetchAttachmentBlob}
+        />
         {classified.text ? (
           <div
             data-quote-zone="stream"
@@ -189,6 +201,62 @@ function UserTurnView({
   );
 }
 
+function ExecutionUnitDetail({
+  msgId,
+  block,
+  fetchAttachmentBlob,
+}: {
+  readonly msgId: string;
+  readonly block: Extract<StreamBlock, { kind: "execution_unit" }>;
+  readonly fetchAttachmentBlob?: ((sha256: string) => Promise<Blob>) | undefined;
+}) {
+  const dispatchParsed = block.dispatch ? parseMessageAttachments(block.dispatch.prompt) : null;
+  const promptExtracted = dispatchParsed
+    ? extractInternalEnvelopes(stripInternalTaskJargon(dispatchParsed.cleanText))
+    : null;
+  return (
+    <div data-testid={`exec-detail-${msgId}`} className="desk-smb__exec-detail">
+      {promptExtracted ? (
+        <>
+          <FoldedEnvelopesDisclosure envelopes={promptExtracted.envelopes} />
+          {dispatchParsed && dispatchParsed.attachments.length > 0 ? (
+            <MessageAttachmentGallery
+              attachments={dispatchParsed.attachments}
+              fetchAttachmentBlob={fetchAttachmentBlob}
+            />
+          ) : null}
+          {promptExtracted.mainText ? (
+            <pre className="desk-smb__exec-pre">{stripProtocolIds(promptExtracted.mainText)}</pre>
+          ) : null}
+        </>
+      ) : null}
+      {block.updates?.items.map((u) => {
+        const itemEnv = extractInternalEnvelopes(stripInternalTaskJargon(u.content));
+        return (
+          <div
+            key={`${u.workerSessionId}:${u.content.slice(0, 20)}`}
+            className="desk-smb__exec-line"
+          >
+            <p style={{ margin: 0 }}>
+              <strong>{u.topicTitle || u.topicId}</strong> · {stripProtocolIds(itemEnv.mainText)}
+            </p>
+            <FoldedEnvelopesDisclosure envelopes={itemEnv.envelopes} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function buildExecutionUnitTitle(block: Extract<StreamBlock, { kind: "execution_unit" }>): string {
+  if (!block.dispatch) {
+    return `后台进展：${stripProtocolIds(stripInternalTaskJargon(block.updates?.summary ?? ""))}`;
+  }
+  const cleanBrief = parseMessageAttachments(block.dispatch.brief).cleanText || "看图处理任务";
+  const topicLabel = block.dispatch.topicTitle || block.dispatch.topicId;
+  return `已派给「${topicLabel}」：${stripProtocolIds(stripInternalTaskJargon(cleanBrief))}`;
+}
+
 function ExecutionUnitView({
   block,
   highlighted,
@@ -203,12 +271,7 @@ function ExecutionUnitView({
   const workerId =
     block.dispatch?.workerSessionId || block.updates?.items[0]?.workerSessionId || "";
   const topicId = block.dispatch?.topicId || block.updates?.items[0]?.topicId || callbacks.topicId;
-  const title = block.dispatch
-    ? `已派给「${block.dispatch.topicTitle || block.dispatch.topicId}」：${stripProtocolIds(stripInternalTaskJargon(block.dispatch.brief))}`
-    : `后台进展：${stripProtocolIds(stripInternalTaskJargon(block.updates?.summary ?? ""))}`;
-  const promptExtracted = block.dispatch
-    ? extractInternalEnvelopes(stripInternalTaskJargon(block.dispatch.prompt))
-    : null;
+  const title = buildExecutionUnitTitle(block);
   return (
     <div
       id={`msg-${msgId}`}
@@ -247,33 +310,11 @@ function ExecutionUnitView({
         ) : null}
       </div>
       {execOpen ? (
-        <div data-testid={`exec-detail-${msgId}`} className="desk-smb__exec-detail">
-          {promptExtracted ? (
-            <>
-              <FoldedEnvelopesDisclosure envelopes={promptExtracted.envelopes} />
-              {promptExtracted.mainText ? (
-                <pre className="desk-smb__exec-pre">
-                  {stripProtocolIds(promptExtracted.mainText)}
-                </pre>
-              ) : null}
-            </>
-          ) : null}
-          {block.updates?.items.map((u) => {
-            const itemEnv = extractInternalEnvelopes(stripInternalTaskJargon(u.content));
-            return (
-              <div
-                key={`${u.workerSessionId}:${u.content.slice(0, 20)}`}
-                className="desk-smb__exec-line"
-              >
-                <p style={{ margin: 0 }}>
-                  <strong>{u.topicTitle || u.topicId}</strong> ·{" "}
-                  {stripProtocolIds(itemEnv.mainText)}
-                </p>
-                <FoldedEnvelopesDisclosure envelopes={itemEnv.envelopes} />
-              </div>
-            );
-          })}
-        </div>
+        <ExecutionUnitDetail
+          msgId={msgId}
+          block={block}
+          fetchAttachmentBlob={callbacks.onFetchAttachmentBlob}
+        />
       ) : null}
       {block.checkpointAnchor ? (
         <CheckpointAnchorBar
@@ -330,7 +371,12 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
     return (
       <>
         {styleTag}
-        <UserTurnView blockKey={block.key} msg={block.message} highlighted={highlighted} />
+        <UserTurnView
+          blockKey={block.key}
+          msg={block.message}
+          highlighted={highlighted}
+          fetchAttachmentBlob={callbacks.onFetchAttachmentBlob}
+        />
       </>
     );
   }
@@ -339,7 +385,10 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
   const doneLabel = durationMs
     ? `思考已完成 · ${Math.max(1, Math.round(durationMs / 1000))}s`
     : "思考已完成";
-  const assistantExtracted = extractInternalEnvelopes(stripInternalTaskJargon(msg.text));
+  const assistantParsed = parseMessageAttachments(msg.text);
+  const assistantExtracted = extractInternalEnvelopes(
+    stripInternalTaskJargon(assistantParsed.cleanText),
+  );
 
   return (
     <div

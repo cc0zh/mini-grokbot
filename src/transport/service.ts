@@ -19,6 +19,7 @@ import { EventCursorResetError } from "../orchestration/desk-events.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
 import { createSkillRuntime } from "../runtime/skill-loader.js";
+import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase } from "../state/db.js";
 import { resolveTraceDir } from "../state/trace-store.js";
 import { isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
@@ -27,6 +28,7 @@ import {
   previewWorkspaceFile,
   readWorkspaceRawFile,
 } from "../state/workspace-fs.js";
+import { registerAttachmentRoutes } from "./attachment-routes.js";
 import {
   canRoundTripJson,
   createWorkspaceHooks,
@@ -64,11 +66,14 @@ export function createService({
   const db = openDatabase(dbPath);
   let desk: DeskCoordinator;
   let capabilityRegistry: TopicCapabilityRegistry;
+  let attachments: ReturnType<typeof createAttachmentCasStore>;
   try {
     capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
       desk.store.getTopicCapabilityPackIds(topicId),
     );
-    const workspaceHooks = createWorkspaceHooks(env);
+    const attachmentCas = createAttachmentCasStore({ dbPath, env });
+    attachments = attachmentCas;
+    const workspaceHooks = createWorkspaceHooks(env, attachmentCas);
     const skillRuntime = createSkillRuntime({
       env,
       ...(globalSkillsDir !== undefined ? { globalSkillsDir } : {}),
@@ -78,6 +83,7 @@ export function createService({
       env,
       capabilityRegistry,
       workspaceHooks,
+      attachmentCas,
       ...(externalTape ? { externalTape } : {}),
     });
     const globalMemoryDir =
@@ -96,6 +102,7 @@ export function createService({
       effectiveTraceDir,
       workspaceHooks,
       skillRuntime,
+      attachmentCas,
     );
   } catch (error) {
     db.close();
@@ -365,6 +372,9 @@ export function createService({
       200,
     );
   });
+
+  // 8b & 8c. POST /api/v1/desk/attachments & GET /api/v1/desk/attachments/:sha256
+  registerAttachmentRoutes(app, attachments);
 
   // 9. POST /api/v1/desk/sessions/:threadId/messages
   app.post(ep.deskSendMessage.path, async (c) => {

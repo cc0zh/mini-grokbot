@@ -1,8 +1,11 @@
 import { z } from "zod";
+import { ImagePolicy } from "../governance/image-policy.js";
 
 const positiveTokenCount = z.int().positive();
 const DEFAULT_MAX_TOKENS = 16_384;
 export const DEFAULT_CONTEXT_WINDOW = 273_000;
+
+export const resolveVisionSupport = ImagePolicy.resolveVisionSupport;
 
 export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
   const mode = env.AI_MODE ?? "live";
@@ -48,11 +51,16 @@ export async function resolveModelConfig(env: NodeJS.ProcessEnv) {
 
   const baseUrl = url.href;
   const maxTokens = explicitMaxTokens ?? DEFAULT_MAX_TOKENS;
+  const supportsVision = ImagePolicy.resolveVisionSupport({
+    OPENAI_SUPPORTS_VISION: env.OPENAI_SUPPORTS_VISION,
+    OPENAI_MODEL: modelId,
+  });
   return {
     mode,
     baseUrl,
     apiKey,
     modelId,
+    supportsVision,
     contextWindow: explicitWindow,
     explicitMaxTokens,
     maxTokens,

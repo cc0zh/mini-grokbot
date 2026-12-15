@@ -52,8 +52,9 @@ flowchart LR
 - **Schema v1（18 张 STRICT 表）**：`attention_items`、`checkpoints`、`memory_compaction_batches`、`memory_compaction_watermarks`、`memory_funnel_stats`、`memory_items`、`memory_tombstones`、`messages`、`rewind_journal`、`runs`、`schedules`、`session_mailbox`、`snapshots`、`threads`、`tool_receipts`、`topics`、`worker_ask_relays`、`workflow_runs`
 - **工具注册表（31 个）**：`activate_skill (read)`、`ask (control)`、`cancel_workflow (control)`、`create_topic (control)`、`dismiss_coworker (control)`、`dispatch_worker (control)`、`dispatch_workflow (control)`、`edit_project_file (write)`、`find_project_files (read)`、`get_worker_receipt (read)`、`grep_project_files (read)`、`inspect_receipt (read)`、`list_project_files (read)`、`list_topics (read)`、`manage_schedule (control)`、`memory_read (read)`、`memory_search (read)`、`read_project_file (read)`、`reply_worker_ask (control)`、`resume_workflow (control)`、`run_project_script (write)`、`session_activity (read)`、`session_read (read)`、`session_stats (read)`、`spawn_subagent (control)`、`steer_worker (control)`、`stop_worker (control)`、`todo_write (control)`、`web_fetch (read)`、`web_search (read)`、`write_project_file (write)`
 - **Desk SSE 事件（6 类）**：`desk.run_finished`、`desk.run_started`、`desk.text_delta`、`desk.thinking_delta`、`desk.tool_activity`、`desk.updated`
-- **HTTP 契约路由（14 条）**：
+- **HTTP 契约路由（16 条）**：
   - `GET /api/v1/desk (deskSnapshot)`
+  - `GET /api/v1/desk/attachments/:sha256 (deskGetAttachment)`
   - `GET /api/v1/desk/events (deskEvents)`
   - `GET /api/v1/desk/memory (deskListMemory)`
   - `GET /api/v1/desk/projects/:topicId (deskProjectView)`
@@ -62,6 +63,7 @@ flowchart LR
   - `GET /api/v1/desk/sessions/:threadId (deskSession)`
   - `PATCH /api/v1/desk/topics/:topicId (updateTopic)`
   - `POST /api/v1/desk/actions (deskAction)`
+  - `POST /api/v1/desk/attachments (deskUploadAttachment)`
   - `POST /api/v1/desk/memory (deskMutateMemory)`
   - `POST /api/v1/desk/schedules (deskMutateSchedule)`
   - `POST /api/v1/desk/sessions (deskCreateSession)`

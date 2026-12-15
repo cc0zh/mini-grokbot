@@ -30,9 +30,20 @@ function rawMessageText(msg) {
   return String(msg.content ?? "");
 }
 
+function isSyntheticToolResultImageUserMessage(msg) {
+  if (msg?.role !== "user" || !Array.isArray(msg.content)) return false;
+  const text = rawMessageText(msg).trim();
+  return (
+    text === "Attached image(s) from tool result:" &&
+    msg.content.some((part) => part?.type === "image_url")
+  );
+}
+
 export function extractLastUserText(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
-  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  const lastUser = [...messages]
+    .reverse()
+    .find((m) => m.role === "user" && !isSyntheticToolResultImageUserMessage(m));
   if (!lastUser) return "";
   const raw = rawMessageText(lastUser);
   const historyIdx = raw.lastIndexOf("</history>");
@@ -42,7 +53,9 @@ export function extractLastUserText(body) {
 
 export function extractTopicWorkerId(body, topicId) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
-  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  const lastUser = [...messages]
+    .reverse()
+    .find((m) => m.role === "user" && !isSyntheticToolResultImageUserMessage(m));
   if (!lastUser) return undefined;
   const raw = rawMessageText(lastUser);
   const topicStart = raw.indexOf(`<topic id="${topicId}"`);
@@ -65,7 +78,7 @@ export function isSecretaryRequest(body) {
 function findLastUserIndex(messages) {
   const list = Array.isArray(messages) ? messages : [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
-    if (list[i]?.role === "user") return i;
+    if (list[i]?.role === "user" && !isSyntheticToolResultImageUserMessage(list[i])) return i;
   }
   return -1;
 }
@@ -261,7 +274,11 @@ export async function handleDirectiveChatCompletion({ res, body, model = FIXTURE
   const lastUserIdx = findLastUserIndex(messages);
   const turnScope = lastUserIdx >= 0 ? extractTurnDirectiveScope(messages[lastUserIdx]) : "";
   const sawToolResult = hasToolResultSinceLastUser(messages, lastUserIdx);
-  const turnCalls = messages.at(-1)?.role === "user" ? parseDirectiveCalls(turnScope, "call") : [];
+  const tailMsg = messages.at(-1);
+  const turnCalls =
+    tailMsg?.role === "user" && !isSyntheticToolResultImageUserMessage(tailMsg)
+      ? parseDirectiveCalls(turnScope, "call")
+      : [];
   const calls =
     turnCalls.length > 0 ? turnCalls : sawToolResult ? [] : parseDirectiveCalls(turnScope, "tool");
   if (calls.length > 0) {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_MESSAGE_ATTACHMENTS, sha256HexSchema } from "./attachment-schemas.js";
 import {
   agentTypeSchema,
   assistantMessageSchema,
@@ -63,6 +64,7 @@ export const deskSnapshotSchema = z.strictObject({
   attentionItems: z.array(attentionItemSchema),
   schedules: z.array(scheduleSchema).default([]),
   runtime: deskRuntimeInfoSchema,
+  supportsVision: z.boolean(),
   eventCursor: cursor,
   eventEpoch: id,
 });
@@ -318,12 +320,20 @@ export const deskRunScheduleResponseSchema = z.strictObject({
   workflowRunId: id.optional(),
 });
 
-export const deskSendMessageBodySchema = z.strictObject({
-  submissionId: id,
-  text: nonblankText.refine((text) => !text.includes("\0")),
-  topicId: id.optional(),
-  mode: z.enum(["steer"]).optional(),
-});
+export const deskSendMessageBodySchema = z
+  .strictObject({
+    submissionId: id,
+    text: z.string().refine((text) => !text.includes("\0")),
+    attachments: z.array(sha256HexSchema).max(MAX_MESSAGE_ATTACHMENTS).optional(),
+    topicId: id.optional(),
+    mode: z.enum(["steer"]).optional(),
+  })
+  .refine(
+    (body) =>
+      body.text.trim().length > 0 ||
+      (body.attachments !== undefined && body.attachments.length > 0),
+    { message: "Either non-blank text or at least one attachment is required" },
+  );
 
 export const deskBlockedToolAttemptSchema = z.strictObject({
   toolName: id,

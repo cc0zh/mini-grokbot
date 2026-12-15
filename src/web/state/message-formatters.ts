@@ -4,7 +4,11 @@ import {
   normalizeWorkspaceRelPath,
   type UserMessage,
 } from "../../contracts/index.js";
-import { formatOpeningDispatchText, stripInternalTaskJargon } from "./parsers.js";
+import {
+  formatOpeningDispatchText,
+  parseMessageAttachments,
+  stripInternalTaskJargon,
+} from "./parsers.js";
 
 export interface FoldedEnvelope {
   readonly id: string;
@@ -18,27 +22,32 @@ export type ClassifiedUserMessage =
       readonly kind: "system_notice";
       readonly text: string;
       readonly envelopes: readonly FoldedEnvelope[];
+      readonly attachments: readonly string[];
     }
   | {
       readonly kind: "user_decision";
       readonly badge: string;
       readonly text: string;
       readonly envelopes: readonly FoldedEnvelope[];
+      readonly attachments: readonly string[];
     }
   | {
       readonly kind: "secretary_reply";
       readonly text: string;
       readonly envelopes: readonly FoldedEnvelope[];
+      readonly attachments: readonly string[];
     }
   | {
       readonly kind: "dispatch";
       readonly text: string;
       readonly envelopes: readonly FoldedEnvelope[];
+      readonly attachments: readonly string[];
     }
   | {
       readonly kind: "user";
       readonly text: string;
       readonly envelopes: readonly FoldedEnvelope[];
+      readonly attachments: readonly string[];
     };
 
 export interface WorkspaceFileRef {
@@ -146,11 +155,17 @@ const USER_DECISION_PREFIXES: readonly (readonly [RegExp, string])[] = [
 ];
 
 export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
-  const { mainText, envelopes } = extractInternalEnvelopes(msg.text);
+  const { cleanText: withoutAttachmentTags, attachments } = parseMessageAttachments(msg.text);
+  const { mainText, envelopes } = extractInternalEnvelopes(withoutAttachmentTags);
   const cleaned = stripProtocolIds(stripInternalTaskJargon(mainText));
 
   if (/^\[系统实证收口提示\]/.test(cleaned)) {
-    return { kind: "system_notice", text: formatSettlementNotice(cleaned), envelopes };
+    return {
+      kind: "system_notice",
+      text: formatSettlementNotice(cleaned),
+      envelopes,
+      attachments,
+    };
   }
 
   for (const [re, badge] of USER_DECISION_PREFIXES) {
@@ -160,6 +175,7 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
         badge,
         text: cleaned.replace(re, "").trim(),
         envelopes,
+        attachments,
       };
     }
   }
@@ -172,6 +188,7 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
       kind: "secretary_reply",
       text: stripProtocolIds(secReplyMatch[1] ?? ""),
       envelopes,
+      attachments,
     };
   }
 
@@ -181,10 +198,11 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
       kind: "dispatch",
       text: stripProtocolIds(hasBrief ? formatOpeningDispatchText(mainText) : cleaned),
       envelopes,
+      attachments,
     };
   }
 
-  return { kind: "user", text: cleaned, envelopes };
+  return { kind: "user", text: cleaned, envelopes, attachments };
 }
 
 export function formatBlockedToolAttempts(

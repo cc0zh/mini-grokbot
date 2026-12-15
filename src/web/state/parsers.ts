@@ -1,6 +1,9 @@
 import {
+  ATTACHMENT_TAG_SOURCE,
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
+  MAX_MESSAGE_ATTACHMENTS,
+  SHA256_HEX_REGEX,
   type WorkspaceEntry,
 } from "../../contracts/index.js";
 
@@ -93,6 +96,35 @@ function readStr(val: unknown, fallback = ""): string {
 
 const INSPECTOR_WIDTH_STORAGE_KEY = "desk.inspector.width.v1";
 
+export function parseMessageAttachments(rawText: string): {
+  readonly cleanText: string;
+  readonly attachments: readonly string[];
+} {
+  if (!rawText.includes("[attachment:")) {
+    return { cleanText: rawText, attachments: [] };
+  }
+  const seen = new Set<string>();
+  const attachments: string[] = [];
+  const tagRe = new RegExp(ATTACHMENT_TAG_SOURCE, "gi");
+  const stripped = rawText.replace(tagRe, (_full, rawSha: string) => {
+    const sha = rawSha.toLowerCase();
+    if (
+      SHA256_HEX_REGEX.test(sha) &&
+      !seen.has(sha) &&
+      attachments.length < MAX_MESSAGE_ATTACHMENTS
+    ) {
+      seen.add(sha);
+      attachments.push(sha);
+    }
+    return "";
+  });
+  const cleanText = stripped
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { cleanText, attachments };
+}
+
 export function stripInternalTaskJargon(text: string): string {
   return stripUntrustedEnvelope(text)
     .replace(/（后台标识[^）]*）/g, "")
@@ -165,14 +197,14 @@ function parseJsonUpdateEntries(trimmed: string): ParsedDeskUpdateItem[] | null 
     };
     if (obj.desk_envelope !== "updates" || !Array.isArray(obj.updates)) return null;
     return obj.updates.map((raw) => {
-      const topicId = readStr(raw.topicId) || readStr(raw.topic);
-      const body = readStr(raw.summary) || readStr(raw.content);
+      const topicId = readStr(raw.topicId, readStr(raw.topic));
+      const body = readStr(raw.summary, readStr(raw.content));
       const cp = readStr(raw.checkpointId);
       return {
         kind: readStr(raw.kind, "update"),
         topicId,
-        topicTitle: readStr(raw.topicTitle) || readStr(raw.topic_title) || topicId,
-        workerSessionId: readStr(raw.workerSessionId) || readStr(raw.worker),
+        topicTitle: readStr(raw.topicTitle, readStr(raw.topic_title, topicId)),
+        workerSessionId: readStr(raw.workerSessionId, readStr(raw.worker)),
         content: stripUntrustedEnvelope(body),
         ...(cp ? { checkpointId: cp } : {}),
       };

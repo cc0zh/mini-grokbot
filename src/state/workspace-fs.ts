@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
   writeFileSync,
@@ -440,17 +443,47 @@ export function editWorkspaceFile(
 export function readWorkspaceRawFile(
   rootDir: string,
   rawRelPath: string,
+  options?: { maxBytes?: number },
 ):
-  | { ok: true; bytes: Buffer; contentType: string; mtimeMs: number }
+  | {
+      ok: true;
+      path: SafeWorkspaceRelPath;
+      ext: string;
+      size: number;
+      bytes: Buffer;
+      contentType: string;
+      mtimeMs: number;
+    }
   | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
   if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
   if (!st?.isFile()) return { ok: false, code: "file_not_found" };
+  const ext = path.extname(resolved.relPath).toLowerCase();
+  let bytes: Buffer;
+  if (options?.maxBytes !== undefined) {
+    const cap = Math.min(st.size, Math.max(0, options.maxBytes));
+    const buf = Buffer.allocUnsafe(cap);
+    let readLen = 0;
+    if (cap > 0) {
+      const fd = openSync(resolved.absPath, "r");
+      try {
+        readLen = readSync(fd, buf, 0, cap, 0);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    bytes = readLen === cap ? buf : buf.subarray(0, readLen);
+  } else {
+    bytes = readFileSync(resolved.absPath);
+  }
   return {
     ok: true,
-    bytes: readFileSync(resolved.absPath),
-    contentType: contentTypeForExt(path.extname(resolved.relPath).toLowerCase()),
+    path: resolved.relPath,
+    ext,
+    size: st.size,
+    bytes,
+    contentType: contentTypeForExt(ext),
     mtimeMs: Math.round(st.mtimeMs),
   };
 }

@@ -4,6 +4,7 @@ import {
   agentTypeSchema,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
+  MAX_MESSAGE_ATTACHMENTS,
   scheduleKindSchema,
   skillNameListSchema,
   type TaskLifecycleMode,
@@ -37,8 +38,13 @@ export interface SecretaryToolContext
     agentType?: AgentType;
     lifecycleMode?: TaskLifecycleMode;
     skills?: readonly string[];
+    attachments?: readonly string[];
   }): unknown;
-  steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
+  steerWorker?(input: {
+    workerSessionId: string;
+    instruction: string;
+    attachments?: readonly string[];
+  }): unknown;
   stopWorker(input: { workerSessionId: string }): unknown;
   dismissCoworker?(input: { workerSessionId: string }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
@@ -86,11 +92,13 @@ const dispatchWorkerArgs = z.strictObject({
   agentType: agentTypeSchema.optional(),
   lifecycleMode: taskLifecycleModeSchema.optional(),
   skills: skillNameListSchema.optional(),
+  attachments: z.array(z.string()).max(MAX_MESSAGE_ATTACHMENTS).optional(),
 });
 
 const steerWorkerArgs = z.strictObject({
   workerSessionId: z.string().trim().min(1),
   instruction: z.string().trim().min(1).max(2000),
+  attachments: z.array(z.string()).max(MAX_MESSAGE_ATTACHMENTS).optional(),
 });
 
 const stopWorkerArgs = z.strictObject({ workerSessionId: z.string().min(1) });
@@ -226,6 +234,7 @@ export async function runDispatchWorkerTool(context: Partial<SecretaryToolContex
         ...(parsed.agentType ? { agentType: parsed.agentType } : {}),
         ...(parsed.lifecycleMode ? { lifecycleMode: parsed.lifecycleMode } : {}),
         ...(parsed.skills !== undefined ? { skills: parsed.skills } : {}),
+        ...(parsed.attachments !== undefined ? { attachments: parsed.attachments } : {}),
       })
     : { accepted: false, code: "unavailable" };
   return {
@@ -243,6 +252,7 @@ export async function runSteerWorkerTool(context: Partial<SecretaryToolContext>,
     ? await fn({
         workerSessionId: parsed.workerSessionId,
         instruction: parsed.instruction,
+        ...(parsed.attachments !== undefined ? { attachments: parsed.attachments } : {}),
       })
     : { accepted: false, code: "unavailable" };
   const rec = result as { accepted?: boolean; ok?: boolean } | null;

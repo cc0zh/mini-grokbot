@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   AgentTurnDriver,
+  AttachmentCasPort,
   CreateTopicBody,
   DeskCreateMemoryBody,
   DeskCreateScheduleBody,
@@ -28,6 +29,7 @@ import type {
   WorkspaceToolHooks,
 } from "../contracts/index.js";
 import type { ReceiptAttentionPayload } from "../governance/execution-policies.js";
+import { ImagePolicy } from "../governance/image-policy.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
 import { DeskStore } from "../state/desk-store.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
@@ -140,6 +142,7 @@ export class DeskCoordinator {
     traceDir: string | null = null,
     workspaceHooks?: WorkspaceToolHooks,
     skillRuntime?: SkillRuntimePort,
+    private readonly attachments?: AttachmentCasPort,
   ) {
     this.store = new DeskStore(db, traceDir, env);
     this.ctx = {
@@ -152,6 +155,7 @@ export class DeskCoordinator {
       liveHandles: this.liveHandles,
       ...(workspaceHooks ? { workspaceHooks } : {}),
       ...(skillRuntime ? { skillRuntime } : {}),
+      ...(attachments ? { attachments } : {}),
       skillSessions: this.skillSessions,
       createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,
@@ -367,6 +371,7 @@ export class DeskCoordinator {
         attentionItems,
         schedules,
         runtime: this.getRuntimeInfo(),
+        supportsVision: ImagePolicy.resolveVisionSupport(this.env),
         eventCursor: this.events.cursor(),
         eventEpoch: this.events.eventEpoch,
       };
@@ -491,8 +496,26 @@ export class DeskCoordinator {
     };
   }
 
-  sendMessage = (threadId: string, body: DeskSendMessageBody) =>
-    this.engine.sendMessage(threadId, body);
+  sendMessage = async (
+    threadId: string,
+    body: DeskSendMessageBody,
+  ): Promise<
+    | Awaited<ReturnType<SessionTurnEngine["sendMessage"]>>
+    | { status: 400; code: "invalid_request" | "attachment_not_found" }
+  > => {
+    const rawAttachments = body.attachments;
+    if (rawAttachments && rawAttachments.length > 0) {
+      if (!this.attachments || rawAttachments.some((sha) => !this.attachments?.has(sha))) {
+        return { status: 400, code: "attachment_not_found" };
+      }
+      const composedText = ImagePolicy.composeTextWithAttachments(body.text, rawAttachments);
+      return this.engine.sendMessage(threadId, { ...body, text: composedText });
+    }
+    if (body.text.trim().length === 0) {
+      return { status: 400, code: "invalid_request" };
+    }
+    return this.engine.sendMessage(threadId, body);
+  };
 
   resolveAttentionItem = (
     attentionId: string,

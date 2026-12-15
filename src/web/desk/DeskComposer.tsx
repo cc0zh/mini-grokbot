@@ -9,15 +9,17 @@ import {
   useRef,
   useState,
 } from "react";
-import type {
-  AttentionItem,
-  DeskContextTelemetry,
-  DeskTopicView,
-  DeskWorkerSummary,
-  PublicSkillMeta,
+import {
+  type AttentionItem,
+  type DeskContextTelemetry,
+  type DeskTopicView,
+  type DeskWorkerSummary,
+  MAX_MESSAGE_ATTACHMENTS,
+  type PublicSkillMeta,
 } from "../../contracts/index.js";
 import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
 import type { DockedTodoProjection } from "../state/desk-view-model.js";
+import { VISION_DISABLED_TOOLTIP } from "../state/image-normalizer.js";
 import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
 import {
   applySlashSkillCompletion,
@@ -28,6 +30,11 @@ import { shouldSubmitComposerOnKeyDown } from "../state/use-draft-buffer.js";
 import { DropdownMenu } from "../ui/dropdown-menu.js";
 import { Icon } from "../ui/icons.js";
 import { ProgressTracker } from "../ui/progress-tracker.js";
+import {
+  PendingAttachmentTray,
+  type UploadAttachmentFn,
+  useComposerAttachments,
+} from "./AttachmentPreviewCards.js";
 import { ContextWindowWidget } from "./ContextWindowWidget.js";
 
 export interface DeskComposerProps {
@@ -39,6 +46,7 @@ export interface DeskComposerProps {
   readonly quotes: readonly ComposerQuoteItem[];
   readonly sending: boolean;
   readonly isThreadRunning: boolean;
+  readonly supportsVision: boolean;
   readonly todoProjection: DockedTodoProjection;
   readonly availableSkills: readonly PublicSkillMeta[];
   readonly composerTargetDecision: AttentionItem | null;
@@ -52,7 +60,11 @@ export interface DeskComposerProps {
   readonly onRemoveQuote: (quoteId: string) => void;
   readonly onClearQuotes: () => void;
   readonly onSelectTopic: (topicId: string) => void;
-  readonly onSubmit: (text: string, options?: { mode?: "steer" }) => Promise<boolean>;
+  readonly onUploadAttachment?: UploadAttachmentFn | undefined;
+  readonly onSubmit: (
+    text: string,
+    options?: { mode?: "steer"; attachments?: readonly string[] },
+  ) => Promise<boolean>;
   readonly onStopWorker: (workerId: string) => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onHandoffSession: () => void;
@@ -101,18 +113,31 @@ function ComposerToolbarLeft({
   isSecretary,
   topics,
   effectiveTopicId,
+  supportsVision,
+  attachmentCount,
   onSelectTopic,
+  onPickImages,
 }: {
   readonly isSecretary: boolean;
   readonly topics: readonly DeskTopicView[];
   readonly effectiveTopicId: string;
+  readonly supportsVision: boolean;
+  readonly attachmentCount: number;
   readonly onSelectTopic: (topicId: string) => void;
+  readonly onPickImages: () => void;
 }) {
   const activeTopics = topics.filter((t) => !t.archivedAt);
   const currentTopicTitle =
     activeTopics.find((t) => t.id === effectiveTopicId)?.title ??
     activeTopics[0]?.title ??
     "选择项目";
+  const atLimit = attachmentCount >= MAX_MESSAGE_ATTACHMENTS;
+  const attachTooltip = !supportsVision
+    ? VISION_DISABLED_TOOLTIP
+    : atLimit
+      ? `单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片`
+      : "粘贴、拖拽或选择图片（PNG/JPEG/WebP/GIF，≤4 张）";
+
   return (
     <div className="desk-cmp__pills">
       {isSecretary && activeTopics.length > 0 ? (
@@ -144,6 +169,131 @@ function ComposerToolbarLeft({
           }))}
         />
       ) : null}
+      <span
+        data-testid="composer-attach-tip-wrap"
+        title={attachTooltip}
+        className="desk-cmp__attach-wrap"
+      >
+        <button
+          type="button"
+          aria-label="添加图片附件"
+          title={attachTooltip}
+          data-testid="composer-attach-image-btn"
+          data-vision-enabled={supportsVision ? "true" : "false"}
+          disabled={!supportsVision || atLimit}
+          onClick={onPickImages}
+          className="desk-cmp__capsule desk-cmp__attach-btn"
+        >
+          <Icon name="image" size={12.5} />
+          <span>图片{attachmentCount > 0 ? ` (${attachmentCount})` : ""}</span>
+        </button>
+      </span>
+    </div>
+  );
+}
+
+function SlashSkillPopover({
+  candidates,
+  activeIdx,
+  onHover,
+  onSelect,
+}: {
+  readonly candidates: readonly PublicSkillMeta[];
+  readonly activeIdx: number;
+  readonly onHover: (idx: number) => void;
+  readonly onSelect: (skill: PublicSkillMeta) => void;
+}) {
+  return (
+    <div
+      role="listbox"
+      aria-label="可用技能"
+      data-testid="slash-skill-menu"
+      className="desk-cmp__slash-menu"
+    >
+      {candidates.map((skill, idx) => {
+        const active = idx === activeIdx;
+        return (
+          <button
+            key={skill.name}
+            type="button"
+            role="option"
+            aria-selected={active}
+            data-testid={`slash-skill-opt-${skill.name}`}
+            data-active={active ? "true" : "false"}
+            onMouseEnter={() => onHover(idx)}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              onSelect(skill);
+            }}
+            className="desk-cmp__slash-item"
+          >
+            <span className="desk-cmp__slash-head">
+              <span className="desk-cmp__slash-name">/skill:{skill.name}</span>
+              <span className="desk-cmp__slash-badge" data-origin={skill.origin}>
+                {ORIGIN_BADGE[skill.origin]}
+              </span>
+            </span>
+            <span className="desk-cmp__slash-desc">{skill.description}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ComposerQuoteTray({
+  quotes,
+  onRemoveQuote,
+}: {
+  readonly quotes: readonly ComposerQuoteItem[];
+  readonly onRemoveQuote: (quoteId: string) => void;
+}) {
+  if (quotes.length === 0) return null;
+  return (
+    <div data-testid="composer-quote-tray" className="desk-cmp__quotes">
+      {quotes.map((q, idx) => (
+        <div key={q.id} data-testid="composer-quote-item" className="desk-cmp__quote">
+          <span className="desk-cmp__quote-label">{q.label}</span>
+          <span className="desk-cmp__quote-excerpt">{q.excerpt}</span>
+          <button
+            type="button"
+            aria-label={`移除引用 ${q.label}`}
+            data-testid={`composer-quote-remove-${idx}`}
+            onClick={() => onRemoveQuote(q.id)}
+            className="desk-cmp__quote-x"
+          >
+            ×
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ComposerRunningBar({
+  visible,
+  activeWorkerId,
+  onStopWorker,
+}: {
+  readonly visible: boolean;
+  readonly activeWorkerId: string;
+  readonly onStopWorker: (workerId: string) => void;
+}) {
+  if (!visible) return null;
+  return (
+    <div data-testid="composer-running-status" className="desk-cmp__running">
+      <span className="desk-cmp__running-dot" aria-hidden="true" />
+      <span className="desk-cmp__running-text">任务执行中 · 发送消息将直接插入当前任务</span>
+      {activeWorkerId ? (
+        <button
+          type="button"
+          data-testid="composer-running-stop-btn"
+          onClick={() => onStopWorker(activeWorkerId)}
+          className="desk-cmp__running-stop"
+        >
+          停止
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -160,11 +310,22 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   });
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isPastingRef = useRef(false);
   const lastSkillRefreshAtRef = useRef(0);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+
+  const attachmentCtl = useComposerAttachments({
+    activeThreadId: props.activeThreadId,
+    supportsVision: props.supportsVision,
+    onUploadAttachment: props.onUploadAttachment,
+    onAppendSvgText: (svgText) => {
+      const next = props.draft ? `${props.draft}\n${svgText}` : svgText;
+      props.onChangeDraft(next);
+    },
+  });
 
   // Immediately reset slash popover state when switching active thread.
   useEffect(() => {
@@ -208,16 +369,45 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
     });
   };
 
+  const readyAttachmentShas = useMemo(
+    () =>
+      attachmentCtl.items
+        .filter(
+          (it): it is typeof it & { readonly sha256: string } =>
+            it.status === "ready" && Boolean(it.sha256),
+        )
+        .map((it) => it.sha256),
+    [attachmentCtl.items],
+  );
+  const hasUploadingAttachment = useMemo(
+    () => attachmentCtl.items.some((it) => it.status === "uploading"),
+    [attachmentCtl.items],
+  );
+
   const triggerSubmit = async () => {
     const composed = composeMessageWithQuotes(props.quotes, props.draft);
-    if (!composed || props.sending) return;
+    if (
+      (!composed && readyAttachmentShas.length === 0) ||
+      hasUploadingAttachment ||
+      props.sending
+    ) {
+      return;
+    }
     const savedDraft = props.draft;
     props.onChangeDraft("");
     setCursorPos(0);
     setSlashDismissed(false);
-    const ok = await props.onSubmit(composed, effectiveSteer ? { mode: "steer" } : undefined);
-    if (ok) props.onClearQuotes();
-    else props.onChangeDraft(savedDraft);
+    const submitOpts: { mode?: "steer"; attachments?: readonly string[] } = {
+      ...(effectiveSteer ? { mode: "steer" as const } : {}),
+      ...(readyAttachmentShas.length > 0 ? { attachments: readyAttachmentShas } : {}),
+    };
+    const ok = await props.onSubmit(composed, submitOpts);
+    if (ok) {
+      props.onClearQuotes();
+      attachmentCtl.clearAll();
+    } else {
+      props.onChangeDraft(savedDraft);
+    }
   };
 
   const handleFormSubmit = (event: FormEvent) => {
@@ -283,8 +473,11 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   };
 
   const activeWorkerId = props.activeWorker?.id ?? "";
-  const canSend = Boolean(props.draft.trim() || props.quotes.length > 0);
-  const showStopButton = workerRunning && !canSend && Boolean(activeWorkerId);
+  const canSend =
+    !hasUploadingAttachment &&
+    Boolean(props.draft.trim() || props.quotes.length > 0 || readyAttachmentShas.length > 0);
+  const showStopButton =
+    workerRunning && !canSend && !hasUploadingAttachment && Boolean(activeWorkerId);
   const defaultDecisionOpt = getDefaultDecisionOption(props.composerTargetDecision);
 
   return (
@@ -294,40 +487,12 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
       </style>
       <div className="desk-cmp__lane">
         {slashMenuOpen ? (
-          <div
-            role="listbox"
-            aria-label="可用技能"
-            data-testid="slash-skill-menu"
-            className="desk-cmp__slash-menu"
-          >
-            {slashCandidates.map((skill, idx) => {
-              const active = idx === safeActiveIdx;
-              return (
-                <button
-                  key={skill.name}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  data-testid={`slash-skill-opt-${skill.name}`}
-                  data-active={active ? "true" : "false"}
-                  onMouseEnter={() => setSlashActiveIdx(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySlashSkill(skill);
-                  }}
-                  className="desk-cmp__slash-item"
-                >
-                  <span className="desk-cmp__slash-head">
-                    <span className="desk-cmp__slash-name">/skill:{skill.name}</span>
-                    <span className="desk-cmp__slash-badge" data-origin={skill.origin}>
-                      {ORIGIN_BADGE[skill.origin]}
-                    </span>
-                  </span>
-                  <span className="desk-cmp__slash-desc">{skill.description}</span>
-                </button>
-              );
-            })}
-          </div>
+          <SlashSkillPopover
+            candidates={slashCandidates}
+            activeIdx={safeActiveIdx}
+            onHover={setSlashActiveIdx}
+            onSelect={applySlashSkill}
+          />
         ) : null}
 
         {props.todoProjection.visible ? (
@@ -345,47 +510,48 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
 
         <form
           onSubmit={handleFormSubmit}
+          onDragOver={attachmentCtl.handleDragOver}
+          onDragLeave={attachmentCtl.handleDragLeave}
+          onDrop={attachmentCtl.handleDrop}
           data-has-dock={props.todoProjection.visible ? "" : undefined}
+          data-drag-over={attachmentCtl.dragOver ? "" : undefined}
           className="desk-cmp__box"
         >
-          {effectiveSteer ? (
-            <div data-testid="composer-running-status" className="desk-cmp__running">
-              <span className="desk-cmp__running-dot" aria-hidden="true" />
-              <span className="desk-cmp__running-text">
-                任务执行中 · 发送消息将直接插入当前任务
-              </span>
-              {activeWorkerId ? (
-                <button
-                  type="button"
-                  data-testid="composer-running-stop-btn"
-                  onClick={() => props.onStopWorker(activeWorkerId)}
-                  className="desk-cmp__running-stop"
-                >
-                  停止
-                </button>
-              ) : null}
+          <ComposerRunningBar
+            visible={effectiveSteer}
+            activeWorkerId={activeWorkerId}
+            onStopWorker={props.onStopWorker}
+          />
+
+          <ComposerQuoteTray quotes={props.quotes} onRemoveQuote={props.onRemoveQuote} />
+
+          <PendingAttachmentTray items={attachmentCtl.items} onRemove={attachmentCtl.removeItem} />
+
+          {attachmentCtl.errorText ? (
+            <div
+              role="status"
+              data-testid="composer-attachment-error"
+              className="desk-cmp__att-err"
+            >
+              {attachmentCtl.errorText}
             </div>
           ) : null}
 
-          {props.quotes.length > 0 ? (
-            <div data-testid="composer-quote-tray" className="desk-cmp__quotes">
-              {props.quotes.map((q, idx) => (
-                <div key={q.id} data-testid="composer-quote-item" className="desk-cmp__quote">
-                  <span className="desk-cmp__quote-label">{q.label}</span>
-                  <span className="desk-cmp__quote-excerpt">{q.excerpt}</span>
-                  <button
-                    type="button"
-                    aria-label={`移除引用 ${q.label}`}
-                    data-testid={`composer-quote-remove-${idx}`}
-                    onClick={() => props.onRemoveQuote(q.id)}
-                    className="desk-cmp__quote-x"
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : null}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            tabIndex={-1}
+            aria-hidden="true"
+            data-testid="composer-file-input"
+            onChange={(e) => {
+              const files = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
+              e.currentTarget.value = "";
+              if (files.length > 0) void attachmentCtl.ingestFiles(files);
+            }}
+            className="desk-cmp__file-input"
+          />
 
           <textarea
             ref={textareaRef}
@@ -395,7 +561,8 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
             placeholder={placeholder}
             onCompositionStart={props.onCompositionStart}
             onCompositionEnd={props.onCompositionEnd}
-            onPaste={() => {
+            onPaste={(e) => {
+              if (attachmentCtl.handlePaste(e)) return;
               isPastingRef.current = true;
               queueMicrotask(() => {
                 isPastingRef.current = false;
@@ -415,7 +582,10 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
               isSecretary={isSecretary}
               topics={props.topics}
               effectiveTopicId={props.effectiveTopic?.id ?? ""}
+              supportsVision={props.supportsVision}
+              attachmentCount={attachmentCtl.items.length}
               onSelectTopic={props.onSelectTopic}
+              onPickImages={() => fileInputRef.current?.click()}
             />
 
             <div className="desk-cmp__right">
@@ -471,6 +641,11 @@ const css = /* css */ `
 .desk-cmp__box { display: flex; flex-direction: column; border-radius: var(--aui-radius-xl, 12px); background: var(--aui-surface); box-shadow: 0 0 0 0.5px var(--aui-border-strong), 0 2px 6px rgba(0, 0, 0, 0.04); transition: box-shadow 150ms ease; }
 .desk-cmp__box[data-has-dock] { border-top-left-radius: 0; border-top-right-radius: 0; }
 .desk-cmp__box:focus-within { box-shadow: 0 0 0 1px var(--aui-ink), 0 3px 10px rgba(0, 0, 0, 0.06); }
+.desk-cmp__box[data-drag-over] { box-shadow: 0 0 0 1.5px var(--aui-blue), 0 4px 14px rgba(0, 96, 226, 0.12); }
+.desk-cmp__file-input { display: none; }
+.desk-cmp__attach-wrap { display: inline-flex; }
+.desk-cmp__attach-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.desk-cmp__att-err { padding: 5px 12px; border-bottom: 0.5px solid var(--aui-border); font-size: 11.5px; color: var(--aui-amber); background: var(--aui-amber-soft); }
 .desk-cmp__running { display: flex; align-items: center; gap: 7px; padding: 6px 12px; border-bottom: 0.5px solid var(--aui-border); font-size: 11.5px; color: var(--aui-muted); }
 .desk-cmp__running-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--aui-blue); flex: none; }
 .desk-cmp__running-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

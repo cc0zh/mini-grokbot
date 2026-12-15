@@ -18,8 +18,10 @@ import {
   type SessionProgressCause,
   type ToolExecutionCapture,
   type TurnTraceCollector,
+  type VisionHydrationOptions,
 } from "../contracts/index.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
+import { hydrateUserMessageContent } from "./desk-context.js";
 import { formatToolDetail } from "./desk-formatters.js";
 import { toolProgressPhrase, toolRisk } from "./tools.js";
 
@@ -50,6 +52,7 @@ export interface RunSessionLoopInput {
   maxLlmTurns?: number;
   maxToolCalls?: number;
   traceCollector?: TurnTraceCollector;
+  vision?: VisionHydrationOptions;
 }
 
 export interface RunSessionLoopResult {
@@ -411,14 +414,10 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       afterLlmTurns: llmTurnCount,
       atOffsetMs: Math.max(0, Math.round(performance.now() - loopStartedAt)),
     });
+    const steerWrapped = `${DESK_STEER_OPEN_TAG}${escapePromptData(steerText)}${DESK_STEER_CLOSE_TAG}`;
     agent.steer({
       role: "user",
-      content: [
-        {
-          type: "text",
-          text: `${DESK_STEER_OPEN_TAG}${escapePromptData(steerText)}${DESK_STEER_CLOSE_TAG}`,
-        },
-      ],
+      content: hydrateUserMessageContent(steerWrapped, input.vision),
       timestamp: Date.now(),
     });
     return true;
@@ -495,12 +494,17 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     const durationMs =
       meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt));
     const rawOutput = (() => {
-      const res = event.result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+      const res = event.result as
+        | { content?: Array<{ type?: string; text?: string }>; details?: unknown }
+        | undefined;
       if (Array.isArray(res?.content)) {
         return res.content
           .filter((c) => c?.type === "text" && typeof c.text === "string")
           .map((c) => c.text ?? "")
           .join("\n");
+      }
+      if (res && typeof res === "object" && "__deskToolImage" in res && "meta" in res) {
+        return JSON.stringify((res as { meta: unknown }).meta);
       }
       return typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
     })();
@@ -590,7 +594,11 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     } else if (input.livenessCheck && !input.livenessCheck()) {
       livenessAborted = true;
     } else {
-      await agent.prompt(input.promptMessage);
+      await agent.prompt({
+        role: "user",
+        content: hydrateUserMessageContent(input.promptMessage, input.vision),
+        timestamp: Date.now(),
+      });
     }
   } catch (error) {
     promptErrorMessage = error instanceof Error ? error.message : String(error);

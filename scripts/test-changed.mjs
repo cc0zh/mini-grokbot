@@ -254,6 +254,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         allCaseSet,
       );
     }
+    if (/attachment/.test(file)) {
+      addSelections(caseMap, ["multimodal-image-loop"], `改动 ${file}`, allCaseSet);
+    }
     if (/tool-catalog|domain|ports|http|index/.test(file)) {
       addSelections(
         caseMap,
@@ -361,6 +364,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/image-policy/.test(file)) {
+      addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["multimodal-image-loop"], `改动 ${file}`, allCaseSet);
     } else if (/skill|todo/.test(file)) {
       addSelections(
         pbtMap,
@@ -539,6 +545,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/attachment-cas/.test(file)) {
+      addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["multimodal-image-loop"], `改动 ${file}`, allCaseSet);
     } else if (/trace/.test(file)) {
       addSelections(caseMap, ["trace-replay"], `改动 ${file}`, allCaseSet);
     } else if (/checkpoint|workspace|stage-loop/.test(file)) {
@@ -616,6 +625,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/image-policy/.test(file)) {
+      addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["multimodal-image-loop"], `改动 ${file}`, allCaseSet);
     } else if (/skill|todo/.test(file)) {
       addSelections(
         pbtMap,
@@ -722,7 +734,13 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     } else if (/web-capabilities/.test(file)) {
       addSelections(caseMap, ["web-fallback"], `改动 ${file}`, allCaseSet);
     } else if (/model-config/.test(file)) {
-      addSelections(caseMap, ["live-config", "live-openai-compat"], `改动 ${file}`, allCaseSet);
+      addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(
+        caseMap,
+        ["live-config", "live-openai-compat", "multimodal-image-loop"],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     } else {
       addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
       addSelections(
@@ -829,6 +847,9 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
+    } else if (/image-policy/.test(file)) {
+      addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["multimodal-image-loop"], `改动 ${file}`, allCaseSet);
     } else if (/skill|todo/.test(file)) {
       addSelections(
         pbtMap,
@@ -949,8 +970,19 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     return;
   }
 
+  if (file === "src/transport/attachment-routes.ts") {
+    addSelections(pbtMap, ["multimodal-image-invariants"], `改动 ${file}`, allPbtSet);
+    addSelections(caseMap, ["multimodal-image-loop", "daily-crud"], `改动 ${file}`, allCaseSet);
+    return;
+  }
+
   if (file.startsWith("src/transport/")) {
-    addSelections(pbtMap, ["sse-and-context-invariants"], `改动 ${file}`, allPbtSet);
+    addSelections(
+      pbtMap,
+      ["sse-and-context-invariants", "multimodal-image-invariants"],
+      `改动 ${file}`,
+      allPbtSet,
+    );
     addSelections(
       caseMap,
       [
@@ -972,7 +1004,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
   }
 
   if (file.startsWith("src/web/")) {
-    addSelections(pbtMap, ["web-projection-parsers"], `改动 ${file}`, allPbtSet);
+    addSelections(
+      pbtMap,
+      ["web-projection-parsers", "multimodal-image-invariants"],
+      `改动 ${file}`,
+      allPbtSet,
+    );
     addSelections(caseMap, ["server-static", "auth-entry"], `改动 ${file}`, allCaseSet);
   }
 }
