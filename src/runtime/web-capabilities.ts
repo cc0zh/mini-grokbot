@@ -1,4 +1,15 @@
 import { setTimeout as waitMs } from "node:timers/promises";
+import {
+  DEFAULT_WEB_USER_AGENT,
+  fetchDirectWebPage,
+  MAX_WEB_FETCH_BODY_CHARS,
+  parseExaMcpSearchResults,
+  searchViaDirectFetch,
+  stripHtmlToText,
+  stripInlineHtmlToSingleLine,
+} from "./web-content-extractors.js";
+
+export { parseExaMcpSearchResults, stripHtmlToText };
 
 export interface WebSearchResult {
   title: string;
@@ -47,22 +58,6 @@ async function delayRetry(ms: number): Promise<void> {
   await waitMs(ms);
 }
 
-const MAX_WEB_FETCH_BODY_CHARS = 4_096;
-
-function stripHtmlToText(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_WEB_FETCH_BODY_CHARS);
-}
-
 function isDeepSeekHost(baseUrl?: string): boolean {
   if (!baseUrl) return false;
   try {
@@ -103,6 +98,7 @@ async function searchViaExaMcp(
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
+        "User-Agent": DEFAULT_WEB_USER_AGENT,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -123,123 +119,7 @@ async function searchViaExaMcp(
     if (!msg?.result || msg.result.isError) return null;
     const text = (msg.result.content ?? []).map((p) => p.text ?? "").join("\n");
     if (!text.trim()) return null;
-
-    const results: WebSearchResult[] = [];
-    for (const match of text.matchAll(
-      /^Title:\s*(.+)\r?\nURL:\s*(\S+)(?:\r?\nText:\s*([^\n]+))?/gm,
-    )) {
-      const title = (match[1] ?? "").trim();
-      const url = (match[2] ?? "").trim();
-      const snippet = (match[3] ?? "").trim().slice(0, 400);
-      if (!/^https?:\/\//.test(url)) continue;
-      if (results.some((r) => r.url === url)) continue;
-      results.push({ title: title || url, url, snippet });
-      if (results.length >= 5) break;
-    }
-    return results.length > 0 ? results : null;
-  } catch {
-    return null;
-  }
-}
-
-function unwrapDuckDuckGoUrl(rawHref: string): string {
-  const href = rawHref.trim();
-  if (!href) return "";
-  try {
-    const normalized = href.startsWith("//") ? `https:${href}` : href;
-    const parsed = new URL(normalized, "https://html.duckduckgo.com");
-    const uddg = parsed.searchParams.get("uddg");
-    if (uddg && /^https?:\/\//.test(uddg)) return uddg;
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
-  } catch {
-    return /^https?:\/\//.test(href) ? href : "";
-  }
-  return "";
-}
-
-async function fetchDirectWebPage(
-  url: string,
-  fetchImpl: typeof fetch,
-): Promise<{ ok: true; page: WebFetchResponse } | { ok: false; code: string; retryable: boolean }> {
-  try {
-    const response = await fetchImpl(url, {
-      headers: { Accept: "text/html,text/plain,application/json" },
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (!response.ok) {
-      return {
-        ok: false,
-        code: `fetch_http_${response.status}`,
-        retryable: response.status >= 500 || response.status === 429,
-      };
-    }
-    const html = await response.text();
-    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-    const parsed = new URL(url);
-    return {
-      ok: true,
-      page: {
-        ok: true,
-        mode: "live",
-        url,
-        title: titleMatch ? stripHtmlToText(titleMatch[1] ?? "").slice(0, 120) : parsed.hostname,
-        rawBody: stripHtmlToText(html),
-      },
-    };
-  } catch {
-    return { ok: false, code: "web_fetch_failed", retryable: true };
-  }
-}
-
-async function searchViaDirectFetch(
-  query: string,
-  fetchImpl: typeof fetch,
-  directSearchBaseUrl: string,
-): Promise<WebSearchResult[] | null> {
-  const inlineUrlMatch = /https?:\/\/[^\s"'<>]+/i.exec(query);
-  if (inlineUrlMatch) {
-    const targetUrl = inlineUrlMatch[0];
-    const directPage = await fetchDirectWebPage(targetUrl, fetchImpl);
-    if (directPage.ok && directPage.page.rawBody) {
-      return [
-        {
-          title: directPage.page.title || targetUrl,
-          url: targetUrl,
-          snippet: directPage.page.rawBody.slice(0, 400),
-        },
-      ];
-    }
-  }
-  try {
-    const endpoint = `${directSearchBaseUrl}?q=${encodeURIComponent(query)}`;
-    const response = await fetchImpl(endpoint, {
-      headers: {
-        Accept: "text/html,application/xhtml+xml",
-        "User-Agent": "mini-grokbot/0.1 (local-research-desk)",
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) return null;
-    const html = await response.text();
-    const linkMatches = [
-      ...html.matchAll(
-        /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
-      ),
-    ];
-    const snippetMatches = [
-      ...html.matchAll(
-        /<(?:a|div|span)[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi,
-      ),
-    ];
-    const results: WebSearchResult[] = [];
-    for (const [idx, match] of linkMatches.entries()) {
-      const url = unwrapDuckDuckGoUrl(match[1] ?? "");
-      if (!url || results.some((r) => r.url === url)) continue;
-      const title = stripHtmlToText(match[2] ?? "").slice(0, 140) || url;
-      const snippet = stripHtmlToText(snippetMatches[idx]?.[1] ?? "").slice(0, 400);
-      results.push({ title, url, snippet });
-      if (results.length >= 5) break;
-    }
+    const results = parseExaMcpSearchResults(text);
     return results.length > 0 ? results : null;
   } catch {
     return null;
@@ -341,7 +221,10 @@ export function createWebCapabilityProvider(
       if (customEndpoint) {
         try {
           const response = await fetchImpl(customEndpoint, {
-            headers: { Accept: "text/html,application/json" },
+            headers: {
+              Accept: "text/html,application/json",
+              "User-Agent": DEFAULT_WEB_USER_AGENT,
+            },
             signal: AbortSignal.timeout(8_000),
           });
           if (!response.ok) return { ok: false, code: `search_http_${response.status}` };
@@ -350,7 +233,7 @@ export function createWebCapabilityProvider(
             ...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
           ];
           const results = links.slice(0, 5).map((match) => ({
-            title: stripHtmlToText(match[2] ?? "").slice(0, 120) || clean,
+            title: stripInlineHtmlToSingleLine(match[2] ?? "", 120) || clean,
             url: match[1] ?? "",
             snippet: "",
           }));
@@ -369,7 +252,6 @@ export function createWebCapabilityProvider(
         }
       }
 
-      // Tier 1: Exa MCP with 1 automatic retry
       let exaResults = await searchViaExaMcp(clean, fetchImpl, exaEndpoint);
       if (!exaResults) {
         await delayRetry(retryDelayMs);
@@ -379,7 +261,6 @@ export function createWebCapabilityProvider(
         return { ok: true, mode: "live", source: "exa_mcp", query: clean, results: exaResults };
       }
 
-      // Tier 2: Direct URL or HTML fetch fallback
       const directResults = await searchViaDirectFetch(clean, fetchImpl, directSearchBaseUrl);
       if (directResults) {
         return {
@@ -391,7 +272,6 @@ export function createWebCapabilityProvider(
         };
       }
 
-      // Tier 3: Fall back cleanly to <hard-rules> / <memory-index> + direct conclusion
       return {
         ok: false,
         code: "web_search_failed",

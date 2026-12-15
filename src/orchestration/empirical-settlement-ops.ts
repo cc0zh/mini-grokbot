@@ -1,9 +1,12 @@
 import {
   type AgentTurnExecutionResult,
+  diffManifests,
   type EmpiricalTurnEvidence,
+  FILE_WRITE_TOOL_SET,
   type ObservedScriptRun,
   TOOL_CATALOG,
   type ToolExecutionCapture,
+  type ToolReceiptReplayRow,
   type Topic,
   TREE_HASH_EXEC_TOOL_SET,
   type TurnToolBindingSpec,
@@ -107,6 +110,154 @@ export function prepareTurnEmpiricalEvidence(params: {
       currentTreeSha256,
       askRequest: effectiveAsk,
     },
+  };
+}
+
+function parseScriptArgsFromReceipt(
+  row: ToolReceiptReplayRow,
+): { command: string; args?: string[] } | null {
+  try {
+    const parsed = JSON.parse(row.argsJson) as { command?: unknown; args?: unknown };
+    const command = typeof parsed.command === "string" ? parsed.command.trim() : "";
+    if (!command) return null;
+    const args = Array.isArray(parsed.args)
+      ? parsed.args.filter((item): item is string => typeof item === "string")
+      : undefined;
+    return args && args.length > 0 ? { command, args } : { command };
+  } catch {
+    const fallback = row.argsSummary.trim();
+    return fallback ? { command: fallback } : null;
+  }
+}
+
+function parseScriptRunFromReceipt(row: ToolReceiptReplayRow): ObservedScriptRun | null {
+  if (!TREE_HASH_EXEC_TOOL_SET.has(row.toolName)) return null;
+  const cmd = parseScriptArgsFromReceipt(row);
+  if (!cmd) return null;
+  let exitCode: number | null = row.ok ? 0 : null;
+  let timedOut = false;
+  let blockedCode: string | undefined;
+  let ok = row.ok;
+  let postExecTreeSha256 = /^[0-9a-f]{64}$/i.test(row.fileSha256) ? row.fileSha256 : undefined;
+  const trimmed = row.replayText.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const out = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof out.exitCode === "number") exitCode = out.exitCode;
+      timedOut = out.timedOut === true;
+      if (typeof out.code === "string") blockedCode = out.code;
+      if (typeof out.ok === "boolean") ok = out.ok && !timedOut && !blockedCode;
+      if (typeof out.postExecTreeSha256 === "string" && out.postExecTreeSha256.length > 0) {
+        postExecTreeSha256 = out.postExecTreeSha256;
+      }
+    } catch {
+      // Keep row metadata fallback when replayText is truncated.
+    }
+  }
+  return {
+    ...cmd,
+    ok,
+    exitCode,
+    timedOut,
+    ...(blockedCode ? { blockedCode } : {}),
+    seq: row.seq,
+    ...(postExecTreeSha256 ? { postExecTreeSha256 } : {}),
+  };
+}
+
+function collectPersistedFailureReceipts(params: {
+  readonly ctx: DeskRuntimeContext;
+  readonly worker: WorkerSession;
+  readonly turn: EngineTurnDescriptor;
+}): {
+  readonly priorScriptRuns: ObservedScriptRun[];
+  readonly currentRunScriptRuns: ObservedScriptRun[];
+  readonly persistedChangedPaths: string[];
+} {
+  const { ctx, worker, turn } = params;
+  const rows = ctx.store.transaction(
+    () => ctx.store.receipts.listReplayReceipts(worker.id),
+    "BEGIN",
+  );
+  const carryUnfinished =
+    Boolean(turn.empiricalFollowUpAttempt) ||
+    (worker.lastReceipt !== null && worker.lastReceipt.status !== "done");
+  const priorRows = carryUnfinished ? rows.filter((r) => r.runId !== turn.runId) : [];
+  const currentRows = rows.filter((r) => r.runId === turn.runId);
+  const extractRuns = (list: readonly ToolReceiptReplayRow[]) =>
+    list.map(parseScriptRunFromReceipt).filter((r): r is ObservedScriptRun => r !== null);
+  const persistedChangedPaths = [...priorRows, ...currentRows]
+    .filter((r) => r.ok && FILE_WRITE_TOOL_SET.has(r.toolName) && r.targetPath.length > 0)
+    .map((r) => r.targetPath);
+  return {
+    priorScriptRuns: extractRuns(priorRows),
+    currentRunScriptRuns: extractRuns(currentRows),
+    persistedChangedPaths,
+  };
+}
+
+function mergeFailureChangedFiles(params: {
+  readonly worker: WorkerSession;
+  readonly turn: EngineTurnDescriptor;
+  readonly persistedChangedPaths: readonly string[];
+  readonly liveChangedFiles?: readonly string[] | undefined;
+  readonly diskDiffPaths: readonly string[];
+}): string[] {
+  const priorFiles =
+    params.worker.lastReceipt && params.worker.lastReceipt.status !== "done"
+      ? (params.worker.lastReceipt.changedFiles ?? [])
+      : [];
+  return [
+    ...new Set([
+      ...(params.turn.carriedChangedFiles ?? []),
+      ...priorFiles,
+      ...params.persistedChangedPaths,
+      ...(params.liveChangedFiles ?? []),
+      ...params.diskDiffPaths,
+    ]),
+  ].slice(0, 32);
+}
+
+export function prepareFailureEmpiricalEvidence(params: {
+  readonly ctx: DeskRuntimeContext;
+  readonly turn: EngineTurnDescriptor;
+  readonly topic: Topic | null;
+  readonly worker: WorkerSession | null;
+  readonly executionRootDir: string | null;
+  readonly baselineManifest: Record<string, WorkspaceManifestEntry> | null;
+  readonly observedScripts: readonly string[];
+  readonly askRequest: EmpiricalTurnEvidence["askRequest"];
+  readonly toolExecutions?: readonly ToolExecutionCapture[] | undefined;
+  readonly evidence?: EmpiricalTurnEvidence | undefined;
+}): EmpiricalTurnEvidence | undefined {
+  const { ctx, turn, topic, worker } = params;
+  if (!topic || !worker) return params.evidence;
+  const execRoot = params.executionRootDir ?? topic.workspacePath;
+  const execManifest = isBoundWorkspaceDir(execRoot) ? scanWorkspaceManifest(execRoot) : null;
+  const currentTreeSha256 = execManifest ? computeManifestTreeSha256(execManifest) : null;
+  const diskDiffPaths =
+    params.baselineManifest && execManifest && execRoot === topic.workspacePath
+      ? diffManifests(params.baselineManifest, execManifest).map((f) => f.path)
+      : [];
+  const persisted = collectPersistedFailureReceipts({ ctx, worker, turn });
+  const liveRuns = backfillScriptRunsTreeSha(params.evidence?.scriptRuns, params.toolExecutions);
+  const currentScriptRuns = liveRuns?.length ? liveRuns : persisted.currentRunScriptRuns;
+  const changedFiles = mergeFailureChangedFiles({
+    worker,
+    turn,
+    persistedChangedPaths: persisted.persistedChangedPaths,
+    liveChangedFiles: params.evidence?.changedFiles,
+    diskDiffPaths,
+  });
+  const liveNotes = params.evidence?.verificationNotes;
+  return {
+    dispatchedWorkers: params.evidence?.dispatchedWorkers ?? [],
+    changedFiles,
+    ...(params.evidence?.fileMutations ? { fileMutations: params.evidence.fileMutations } : {}),
+    verificationNotes: liveNotes?.length ? [...liveNotes] : [...params.observedScripts],
+    scriptRuns: [...persisted.priorScriptRuns, ...currentScriptRuns],
+    currentTreeSha256,
+    askRequest: params.askRequest ?? params.evidence?.askRequest ?? null,
   };
 }
 

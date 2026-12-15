@@ -1218,6 +1218,117 @@ function verifyTreeBoundPostEditStaleVerificationInvariants() {
   );
 }
 
+function verifyFailureSettlementTreeHashProofInvariants() {
+  const coworkerCaps = DispatchPolicy.resolveCapabilities("coworker");
+  runProperty(
+    "failure-and-interrupt-settlement-preserves-verified-tree-hash-proof",
+    24,
+    (_rng, idx) => {
+      const hexA = String((idx % 9) + 1).repeat(64);
+      const hexB = String(((idx + 3) % 9) + 1).repeat(64);
+      const failureKind = ["timeout", "interrupted", "upstream_error"][idx % 3];
+      return {
+        idx,
+        hexA,
+        hexB,
+        failureKind,
+        driftedAfterPass: idx % 2 === 1,
+      };
+    },
+    (s) => {
+      const currentTree = s.driftedAfterPass ? s.hexB : s.hexA;
+      const reduced = TurnKernel.reduceTurnFailure(
+        {
+          threadId: `w-fail-tree-${s.idx}`,
+          sessionKind: "coworker",
+          runId: `r-fail-tree-${s.idx}`,
+          currentEpoch: 2,
+          ownerKind: "secretary",
+          capabilities: coworkerCaps,
+          topicId: `t-fail-tree-${s.idx}`,
+          topicTitle: "FailureTreeTopic",
+          workerName: "Worker",
+          parentThreadId: "secretary",
+          originalTask: "Verify failure tree proof",
+          rawError: s.failureKind === "upstream_error" ? "HTTP 429 rate_limit_exceeded" : null,
+          stopReason: s.failureKind === "interrupted" ? "aborted" : "error",
+          livenessReason: s.failureKind === "timeout" ? "run_timeout_exceeded" : null,
+          aborted: s.failureKind === "interrupted",
+          usedRetries: 0,
+          maxRetries: 1,
+          hasBudgetProgress: true,
+          evidence: {
+            changedFiles: ["src/core.ts"],
+            currentTreeSha256: currentTree,
+            scriptRuns: [
+              {
+                command: "npm",
+                args: ["test"],
+                ok: true,
+                exitCode: 0,
+                timedOut: false,
+                seq: 2,
+                postExecTreeSha256: s.hexA,
+              },
+            ],
+          },
+          blockedToolAttempts: [],
+        },
+        "2026-12-16T00:00:00.000Z",
+      );
+      assert(reduced.receipt, "failure settlement must produce structured WorkerReceipt");
+      const situationXml = buildSituationXml({
+        openAttentionCount: 0,
+        topics: [
+          {
+            topicId: `t-fail-tree-${s.idx}`,
+            title: "FailureTreeTopic",
+            openAttentionCount: 0,
+            workers: [
+              {
+                workerSessionId: `w-fail-tree-${s.idx}`,
+                name: "Worker",
+                state: reduced.nextWorkerState ?? "stalled",
+                verificationStatus: reduced.receipt.verificationStatus,
+                treeVerified: reduced.receipt.treeVerified,
+                latestReceiptOneLiner: reduced.receipt.summary,
+              },
+            ],
+          },
+        ],
+      }).xml;
+      if (s.driftedAfterPass) {
+        assert.equal(reduced.receipt.verificationStatus, "unverified");
+        assert.equal(reduced.receipt.treeVerified, false);
+        assert.equal(reduced.receipt.verifiedTreeSha256, undefined);
+        assert(Boolean(reduced.receipt.unverified));
+        assert(situationXml.includes('verificationStatus="unverified" treeVerified="false"'));
+      } else {
+        assert.equal(reduced.receipt.verificationStatus, "passed");
+        assert.equal(reduced.receipt.treeVerified, true);
+        assert.equal(reduced.receipt.verifiedTreeSha256, s.hexA);
+        assert.equal(reduced.receipt.unverified, undefined);
+        assert(situationXml.includes('verificationStatus="passed" treeVerified="true"'));
+      }
+      if (s.failureKind === "interrupted") {
+        assert.equal(reduced.parentNotice, null);
+      } else {
+        assert(reduced.parentNotice, "timeout/error failure must produce parentNotice");
+        const envelope = formatDeskUpdatesEnvelope([reduced.parentNotice.update]);
+        if (s.driftedAfterPass) {
+          assert(envelope.includes('verificationStatus="unverified"'));
+          assert(envelope.includes('treeVerified="false"'));
+          assert(!envelope.includes("verifiedTreeSha256="));
+        } else {
+          assert(envelope.includes('verificationStatus="passed"'));
+          assert(envelope.includes('treeVerified="true"'));
+          assert(envelope.includes(`verifiedTreeSha256="${s.hexA}"`));
+        }
+      }
+    },
+  );
+}
+
 export default async function verifySettlementLeaseAndSeedingInvariants() {
   verifyEmpiricalSettlementPolicyAndKernelFollowUp();
   verifyProgressLeasedWatchdogInvariants();
@@ -1226,4 +1337,5 @@ export default async function verifySettlementLeaseAndSeedingInvariants() {
   verifySinglePathWorkflowAndWriteScopeInvariants();
   verifyVerificationStatusAndParallelLoopInvariants();
   verifyTreeBoundPostEditStaleVerificationInvariants();
+  verifyFailureSettlementTreeHashProofInvariants();
 }

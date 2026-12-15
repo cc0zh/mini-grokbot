@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createService } from "../../../dist/transport/service.js";
@@ -529,6 +531,186 @@ export default async function verifyScheduleRunner() {
     } finally {
       probeService.close();
       await probeFixture.close();
+    }
+
+    // 10. Built-in HTTP HEAD ScheduleExternalProbePort adapter (loopback 200 -> ETag 304 -> ETag change -> timeout -> Last-Modified 304)
+    let feedMode = "etag";
+    let feedEtag = '"rel-etag-v1"';
+    const feedLastModified = "Wed, 16 Dec 2026 00:00:00 GMT";
+    let feedDelayMs = 0;
+    const observedHeadReqs = [];
+    const feedServer = createServer(async (req, res) => {
+      observedHeadReqs.push({
+        method: req.method,
+        url: req.url,
+        ifNoneMatch: req.headers["if-none-match"] ?? null,
+        ifModifiedSince: req.headers["if-modified-since"] ?? null,
+      });
+      if (feedDelayMs > 0) {
+        await sleep(feedDelayMs);
+      }
+      if (feedMode === "etag") {
+        if (req.headers["if-none-match"] === feedEtag) {
+          res.writeHead(304, { ETag: feedEtag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { ETag: feedEtag, "Content-Length": "128" });
+        res.end();
+        return;
+      }
+      if (req.headers["if-modified-since"] === feedLastModified) {
+        res.writeHead(304, { "Last-Modified": feedLastModified });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Last-Modified": feedLastModified, "Content-Length": "256" });
+      res.end();
+    });
+    await once(feedServer.listen(0, "127.0.0.1"), "listening");
+    const feedPort = feedServer.address().port;
+    const feedEtagUrl = `http://127.0.0.1:${feedPort}/releases?channel=stable`;
+    const feedLmUrl = `http://127.0.0.1:${feedPort}/changelog`;
+
+    let httpProbeLlmCalls = 0;
+    const httpProbeFixture = await startOpenAiFixture(async ({ res, body, model }) => {
+      const raw = JSON.stringify(body?.messages ?? []);
+      if (raw.includes("HTTP_HEAD_PROBE_PATROL")) httpProbeLlmCalls += 1;
+      await sseText(res, "已完成 HTTP HEAD 探针巡检。", { model });
+    });
+    const httpProbeService = createService({
+      dbPath: join(dir, "http-head-probe.sqlite"),
+      accessToken: TOKEN,
+      env: {
+        ...TEST_LIVE_ENV,
+        ...httpProbeFixture.env,
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+      },
+      externalProbeOptions: {
+        timeoutMs: 120,
+      },
+    });
+    try {
+      const hpTopicRes = await api(httpProbeService.app, "POST", "/api/v1/desk/topics", {
+        title: "HTTP HEAD 探针回环验证主题",
+        workspacePath: wsPatrolDir,
+        autoDispatch: true,
+      });
+      assert.equal(hpTopicRes.status, 201);
+      const hpTopicId = hpTopicRes.json.id;
+
+      const waitHpWorkersSettled = async (expectedCalls) => {
+        for (let i = 0; i < 100; i++) {
+          const snap = await api(httpProbeService.app, "GET", "/api/v1/desk");
+          const workers = snap.json.topics.find((t) => t.id === hpTopicId)?.workers ?? [];
+          if (
+            workers.length > 0 &&
+            workers.every((w) => w.workerState === "done" && w.lastReceipt !== null) &&
+            httpProbeLlmCalls >= expectedCalls
+          ) {
+            return workers;
+          }
+          await sleep(25);
+        }
+        throw new Error(`Timed out waiting for HTTP probe worker (calls=${httpProbeLlmCalls})`);
+      };
+
+      const hpSchedRes = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "create",
+        topicId: hpTopicId,
+        kind: "recurring",
+        cronExpr: "every:1h",
+        taskPrompt: `HTTP_HEAD_PROBE_PATROL ${feedEtagUrl}`,
+      });
+      assert.equal(hpSchedRes.status, 201);
+      const hpSchedId = hpSchedRes.json.id;
+
+      // 10A: Initial 200 HEAD -> changed: true, wakes worker
+      const hpRun1 = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: hpSchedId,
+      });
+      assert.equal(hpRun1.status, 200);
+      assert.equal(hpRun1.json.changed, true);
+      await waitHpWorkersSettled(1);
+      assert.equal(observedHeadReqs.at(-1)?.method, "HEAD");
+      assert.equal(observedHeadReqs.at(-1)?.ifNoneMatch, null);
+      const callsAfter10A = httpProbeLlmCalls;
+
+      // 10B: Conditional If-None-Match -> 304 Not Modified -> 0-Token noop
+      const hpRun2 = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: hpSchedId,
+      });
+      assert.equal(hpRun2.status, 200);
+      assert.equal(hpRun2.json.changed, false, "304 ETag response must 0-Token noop");
+      assert.equal(observedHeadReqs.at(-1)?.ifNoneMatch, '"rel-etag-v1"');
+      await sleep(60);
+      assert.equal(httpProbeLlmCalls, callsAfter10A);
+
+      // 10C: ETag changes on server -> 200 -> changed: true, wakes worker
+      feedEtag = '"rel-etag-v2"';
+      const hpRun3 = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: hpSchedId,
+      });
+      assert.equal(hpRun3.status, 200);
+      assert.equal(hpRun3.json.changed, true, "new ETag must wake patrol worker");
+      await waitHpWorkersSettled(callsAfter10A + 1);
+      const callsAfter10C = httpProbeLlmCalls;
+
+      // 10D: Upstream hangs past AbortSignal timeout (320ms > 120ms) -> safe degradation
+      feedDelayMs = 320;
+      const hpRunTimeout = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: hpSchedId,
+      });
+      feedDelayMs = 0;
+      assert.equal(hpRunTimeout.status, 200, "HEAD timeout must degrade safely without 500");
+      assert.equal(hpRunTimeout.json.executed, true);
+      if (!hpRunTimeout.json.changed) {
+        assert.equal(httpProbeLlmCalls, callsAfter10C);
+      } else {
+        await waitHpWorkersSettled(callsAfter10C + 1);
+      }
+
+      // 10E: Last-Modified / If-Modified-Since -> 200 initial wakeup then 304 0-Token noop
+      feedMode = "last-modified";
+      const lmSchedRes = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "create",
+        topicId: hpTopicId,
+        kind: "recurring",
+        cronExpr: "every:1h",
+        taskPrompt: `HTTP_HEAD_PROBE_PATROL ${feedLmUrl}`,
+      });
+      assert.equal(lmSchedRes.status, 201);
+      const lmSchedId = lmSchedRes.json.id;
+      const preLmCalls = httpProbeLlmCalls;
+
+      const lmRun1 = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: lmSchedId,
+      });
+      assert.equal(lmRun1.status, 200);
+      assert.equal(lmRun1.json.changed, true);
+      await waitHpWorkersSettled(preLmCalls + 1);
+      const afterLm1Calls = httpProbeLlmCalls;
+
+      const lmRun2 = await api(httpProbeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: lmSchedId,
+      });
+      assert.equal(lmRun2.status, 200);
+      assert.equal(lmRun2.json.changed, false, "Last-Modified 304 must 0-Token noop");
+      assert.equal(observedHeadReqs.at(-1)?.ifModifiedSince, feedLastModified);
+      await sleep(60);
+      assert.equal(httpProbeLlmCalls, afterLm1Calls);
+    } finally {
+      httpProbeService.close();
+      await httpProbeFixture.close();
+      feedServer.closeAllConnections?.();
+      await new Promise((resolve) => feedServer.close(resolve));
     }
 
     console.log(

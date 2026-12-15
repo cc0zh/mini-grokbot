@@ -87,6 +87,8 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
   let postEditStaleTurns = 0;
   let secretaryUpdatesForAuto = 0;
   let secretaryPostEditUpdateXml = "";
+  let secretaryVerifiedFailureUpdateXml = "";
+  let secretaryDirtyFailureUpdateXml = "";
   const callbackRejectedResults = [];
   let subagentReceivedTaskPrompt = "";
 
@@ -110,6 +112,25 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
       const currentTurnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
       const toolResults = currentTurnMsgs.filter((m) => m.role === "tool");
       const toolResultCount = toolResults.length;
+
+      if (
+        !isSecretary &&
+        !allText.includes("<memory-compaction-input") &&
+        toolResultCount === 2 &&
+        (lastUserText.includes("TASK_MULTIHUNK_PASS_THEN_FAIL") ||
+          lastUserText.includes("TASK_PASS_THEN_DIRTY_THEN_FAIL"))
+      ) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "simulated_upstream_circuit_breaker_mid_turn",
+              type: "invalid_request_error",
+            },
+          }),
+        );
+        return;
+      }
 
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const chunk = (delta, finish_reason = null) => {
@@ -208,9 +229,41 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
             chunk({ content: "已派发驻场同事。" });
             chunk({}, "stop");
           }
+        } else if (lastUserText.includes("SCENARIO_MULTIHUNK_VERIFIED_FAILURE")) {
+          const topicId = /TOPIC_ID=([\w-]+)/.exec(lastUserText)?.[1] ?? "";
+          if (toolResultCount === 0) {
+            sendTool("dispatch_worker", {
+              topicId,
+              brief: "多块原子编辑跑通门禁后遭遇上游熔断",
+              prompt: "TASK_MULTIHUNK_PASS_THEN_FAIL",
+            });
+          } else {
+            chunk({ content: "已派发多块编辑验证任务。" });
+            chunk({}, "stop");
+          }
+        } else if (lastUserText.includes("SCENARIO_DIRTY_TREE_FAILURE")) {
+          const topicId = /TOPIC_ID=([\w-]+)/.exec(lastUserText)?.[1] ?? "";
+          if (toolResultCount === 0) {
+            sendTool("dispatch_worker", {
+              topicId,
+              brief: "测试通过后再改脏工作树遭遇熔断",
+              prompt: "TASK_PASS_THEN_DIRTY_THEN_FAIL",
+            });
+          } else {
+            chunk({ content: "已派发脏树熔断任务。" });
+            chunk({}, "stop");
+          }
         } else if (lastUserText.includes("<desk-updates")) {
           const updatesSlice = lastUserText.slice(lastUserText.indexOf("<desk-updates"));
-          if (updatesSlice.includes("已对末次编辑后的最终工作树补跑测试")) {
+          if (updatesSlice.includes("多块编辑验证后中断主题")) {
+            secretaryVerifiedFailureUpdateXml = updatesSlice;
+            chunk({ content: "已确认中断前工作树已通过门禁，免重派。" });
+            chunk({}, "stop");
+          } else if (updatesSlice.includes("脏工作树中断主题")) {
+            secretaryDirtyFailureUpdateXml = updatesSlice;
+            chunk({ content: "已确认中断时工作树处于未验证脏态。" });
+            chunk({}, "stop");
+          } else if (updatesSlice.includes("已对末次编辑后的最终工作树补跑测试")) {
             secretaryPostEditUpdateXml = updatesSlice;
             chunk({ content: "末次写后树哈希绑定验证已通过。" });
             chunk({}, "stop");
@@ -423,6 +476,34 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
         } else {
           chunk({ content: "已完成隔离草稿修改。" });
           chunk({}, "stop");
+        }
+      } else if (lastUserText.includes("TASK_MULTIHUNK_PASS_THEN_FAIL")) {
+        if (toolResultCount === 0) {
+          sendTool("edit_project_file", {
+            path: "math-fail.mjs",
+            edits: [
+              {
+                oldText: "export const add = (a, b) => a - b;",
+                newText: "export const add = (a, b) => a + b;",
+              },
+              {
+                oldText: "export const mul = (a, b) => a + b;",
+                newText: "export const mul = (a, b) => a * b;",
+              },
+            ],
+          });
+        } else if (toolResultCount === 1) {
+          sendTool("run_project_script", { command: "npm", args: ["test"] });
+        }
+      } else if (lastUserText.includes("TASK_PASS_THEN_DIRTY_THEN_FAIL")) {
+        if (toolResultCount === 0) {
+          sendTool("run_project_script", { command: "npm", args: ["test"] });
+        } else if (toolResultCount === 1) {
+          sendTool("edit_project_file", {
+            path: "math-dirty.mjs",
+            oldText: "export const val = () => 7;",
+            newText: "export const val = () => 8;",
+          });
         }
       } else {
         chunk({ content: "已完成子代理回执汇总。" });
@@ -776,6 +857,117 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
       await readFile(join(wsLinearWf, "src", "unverified-draft.mjs"), "utf8"),
       /draft = true/,
     );
+
+    // =========================================================================
+    // 6. Atomic Multi-Hunk edit_project_file + Failure Settlement Tree-Hash Proof
+    // =========================================================================
+    const wsVerifiedFail = join(dir, "ws-verified-fail");
+    await mkdir(wsVerifiedFail, { recursive: true });
+    await writeFile(
+      join(wsVerifiedFail, "package.json"),
+      JSON.stringify({ name: "vf-pkg", type: "module", scripts: { test: "node --test" } }),
+      "utf8",
+    );
+    await writeFile(
+      join(wsVerifiedFail, "math-fail.mjs"),
+      "export const add = (a, b) => a - b;   \r\nexport const mul = (a, b) => a + b;\t\r\n",
+      "utf8",
+    );
+    await writeFile(
+      join(wsVerifiedFail, "math-fail.test.mjs"),
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { add, mul } from "./math-fail.mjs";',
+        'test("math", () => { assert.equal(add(2, 3), 5); assert.equal(mul(2, 3), 6); });',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const topicVfRes = await api("POST", "/api/v1/desk/topics", {
+      title: "多块编辑验证后中断主题",
+      workspacePath: wsVerifiedFail,
+      autoDispatch: true,
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    });
+    assert.equal(topicVfRes.status, 201);
+    const topicVfId = topicVfRes.json.id;
+    await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: topicVfId,
+      text: `SCENARIO_MULTIHUNK_VERIFIED_FAILURE TOPIC_ID=${topicVfId}`,
+    });
+    const settledVf = await waitUntil(async () => {
+      if (fixtureError) throw fixtureError;
+      if (service.desk.store.getActiveRunId("secretary")) return null;
+      const snap = await api("GET", "/api/v1/desk");
+      const worker = snap.json.topics.find((t) => t.id === topicVfId)?.workers?.[0];
+      return worker?.workerState === "stalled" && secretaryVerifiedFailureUpdateXml.length > 0
+        ? worker
+        : null;
+    });
+    assert(settledVf, "failed turn after passing verification must settle and notify secretary");
+    assert.equal(settledVf.lastReceipt?.status, "error");
+    assert.equal(settledVf.lastReceipt?.verificationStatus, "passed");
+    assert.equal(settledVf.lastReceipt?.treeVerified, true);
+    assert.match(settledVf.lastReceipt?.verifiedTreeSha256 ?? "", /^[0-9a-f]{64}$/);
+    assert(secretaryVerifiedFailureUpdateXml.includes('verificationStatus="passed"'));
+    assert(secretaryVerifiedFailureUpdateXml.includes('treeVerified="true"'));
+    assert(
+      secretaryVerifiedFailureUpdateXml.includes(
+        `verifiedTreeSha256="${settledVf.lastReceipt.verifiedTreeSha256}"`,
+      ),
+    );
+
+    // 6B: Dirty tree after passing test -> upstream failure must mark treeVerified: false
+    const wsDirtyFail = join(dir, "ws-dirty-fail");
+    await mkdir(wsDirtyFail, { recursive: true });
+    await writeFile(
+      join(wsDirtyFail, "package.json"),
+      JSON.stringify({ name: "df-pkg", type: "module", scripts: { test: "node --test" } }),
+      "utf8",
+    );
+    await writeFile(join(wsDirtyFail, "math-dirty.mjs"), "export const val = () => 7;\n", "utf8");
+    await writeFile(
+      join(wsDirtyFail, "math-dirty.test.mjs"),
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { val } from "./math-dirty.mjs";',
+        'test("val", () => { assert.equal(val(), 7); });',
+      ].join("\n"),
+      "utf8",
+    );
+    const topicDfRes = await api("POST", "/api/v1/desk/topics", {
+      title: "脏工作树中断主题",
+      workspacePath: wsDirtyFail,
+      autoDispatch: true,
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    });
+    assert.equal(topicDfRes.status, 201);
+    const topicDfId = topicDfRes.json.id;
+    await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: topicDfId,
+      text: `SCENARIO_DIRTY_TREE_FAILURE TOPIC_ID=${topicDfId}`,
+    });
+    const settledDf = await waitUntil(async () => {
+      if (fixtureError) throw fixtureError;
+      if (service.desk.store.getActiveRunId("secretary")) return null;
+      const snap = await api("GET", "/api/v1/desk");
+      const worker = snap.json.topics.find((t) => t.id === topicDfId)?.workers?.[0];
+      return worker?.workerState === "stalled" && secretaryDirtyFailureUpdateXml.length > 0
+        ? worker
+        : null;
+    });
+    assert(settledDf, "failed turn on post-test dirty tree must settle and notify secretary");
+    assert.equal(settledDf.lastReceipt?.status, "error");
+    assert.equal(settledDf.lastReceipt?.verificationStatus, "unverified");
+    assert.equal(settledDf.lastReceipt?.treeVerified, false);
+    assert.equal(settledDf.lastReceipt?.verifiedTreeSha256, undefined);
+    assert(secretaryDirtyFailureUpdateXml.includes('verificationStatus="unverified"'));
+    assert(secretaryDirtyFailureUpdateXml.includes('treeVerified="false"'));
+    assert(!secretaryDirtyFailureUpdateXml.includes("verifiedTreeSha256="));
   } finally {
     service.close();
     upstream.close();

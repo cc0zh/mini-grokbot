@@ -21,6 +21,11 @@ import {
 } from "../contracts/index.js";
 import { parseDelimitedRows } from "./workspace-browse.js";
 import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
+import {
+  applyAtomicWorkspaceEdits,
+  type WorkspaceEditFailureReason,
+  type WorkspaceFileEditOptions,
+} from "./workspace-text-edit.js";
 
 const HASH_CACHE_MAX_ENTRIES = 4096;
 const RACY_MTIME_WINDOW_MS = 1000;
@@ -366,12 +371,13 @@ const MANAGED_MEMORY_MIRROR_MSG =
 export function editWorkspaceFile(
   rootDir: string,
   rawRelPath: string,
-  input: { oldText: string; newText: string; replaceAll?: boolean },
+  input: WorkspaceFileEditOptions,
 ):
   | {
       ok: true;
       path: string;
       replacements: number;
+      appliedEdits: number;
       size: number;
       mtimeMs: number;
       diffPreview: string;
@@ -385,6 +391,8 @@ export function editWorkspaceFile(
         | "invalid_edit"
         | "not_found"
         | "ambiguous_match";
+      reason?: WorkspaceEditFailureReason;
+      failedEditIndex?: number;
       matchCount?: number;
       message: string;
     } {
@@ -400,54 +408,21 @@ export function editWorkspaceFile(
     }
     return { ok: false, code: "file_not_found", message: "File not found." };
   }
-  if (!input.oldText) {
-    return { ok: false, code: "invalid_edit", message: "oldText must be non-empty." };
-  }
-
   const raw = readFileSync(resolved.absPath, "utf8");
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  const normalized = raw.replace(/\r\n/g, "\n");
-  const normOld = input.oldText.replace(/\r\n/g, "\n");
-  const normNew = input.newText.replace(/\r\n/g, "\n");
-
-  let matchCount = 0;
-  let cursor = 0;
-  while (true) {
-    const idx = normalized.indexOf(normOld, cursor);
-    if (idx === -1) break;
-    matchCount += 1;
-    cursor = idx + normOld.length;
+  const edited = applyAtomicWorkspaceEdits(raw, input);
+  if (!edited.ok) {
+    return edited;
   }
-  if (matchCount === 0) {
-    return { ok: false, code: "not_found", matchCount: 0, message: "oldText not found in file." };
-  }
-  if (matchCount > 1 && input.replaceAll !== true) {
-    return {
-      ok: false,
-      code: "ambiguous_match",
-      matchCount,
-      message: `oldText matched ${matchCount} locations; include more context or set replaceAll: true.`,
-    };
-  }
-
-  const updatedNorm = input.replaceAll
-    ? normalized.split(normOld).join(normNew)
-    : normalized.replace(normOld, () => normNew);
-  const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
-  writeFileSync(resolved.absPath, finalContent, "utf8");
+  writeFileSync(resolved.absPath, edited.finalContent, "utf8");
   const nextSt = statSync(resolved.absPath);
-  const diffLines = [
-    ...normOld.split("\n").map((l) => `- ${l}`),
-    ...normNew.split("\n").map((l) => `+ ${l}`),
-  ].join("\n");
-  const diffPreview = diffLines.length > 600 ? `${diffLines.slice(0, 599)}…` : diffLines;
   return {
     ok: true,
     path: resolved.relPath,
-    replacements: input.replaceAll ? matchCount : 1,
+    replacements: edited.replacements,
+    appliedEdits: edited.appliedEdits,
     size: nextSt.size,
     mtimeMs: Math.round(nextSt.mtimeMs),
-    diffPreview,
+    diffPreview: edited.diffPreview,
   };
 }
 

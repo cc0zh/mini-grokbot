@@ -5,6 +5,8 @@ import type {
   DeskQueuedUpdateKind,
   DeskSseEventName,
   DeskUpdateReason,
+  ObservedFileMutation,
+  ObservedScriptRun,
   RunFailure,
   RunOwnerKind,
   SessionKind,
@@ -18,6 +20,7 @@ import {
   type ReceiptAttentionPayload,
   type RoleCapabilities,
 } from "./execution-policies.js";
+import { SettlementPolicy } from "./settlement-policy.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. Algebraic Effects as Data (Interpreted strictly post-transaction)       */
@@ -583,8 +586,11 @@ function reduceTurnCompletion(
 
 export interface TurnFailureEvidenceSnapshot {
   readonly changedFiles?: readonly string[] | undefined;
+  readonly fileMutations?: readonly ObservedFileMutation[] | undefined;
   readonly verification?: string | undefined;
   readonly verificationNotes?: readonly string[] | undefined;
+  readonly scriptRuns?: readonly ObservedScriptRun[] | undefined;
+  readonly currentTreeSha256?: string | null | undefined;
 }
 
 export interface TurnFailureReductionInput {
@@ -606,7 +612,7 @@ export interface TurnFailureReductionInput {
   readonly usedRetries: number;
   readonly maxRetries: number;
   readonly hasBudgetProgress?: boolean | undefined;
-  readonly summaryOverride?: string;
+  readonly summaryOverride?: string | undefined;
   readonly evidence?: TurnFailureEvidenceSnapshot | undefined;
   readonly blockedToolAttempts: readonly DeskBlockedToolAttempt[];
 }
@@ -661,19 +667,13 @@ function synthesizeFailureReceipt(
   const status: WorkerReceipt["status"] =
     failReason === "timeout" ? "stalled" : failReason === "interrupted" ? "interrupted" : "error";
   const nextWorkerState: WorkerState = failReason === "interrupted" ? "paused" : "stalled";
-  const changedFiles = evidence?.changedFiles?.slice(0, 32);
-  const verification =
-    evidence?.verification ??
-    (evidence?.verificationNotes && evidence.verificationNotes.length > 0
-      ? evidence.verificationNotes.slice(-4).join("; ").slice(0, 260)
-      : undefined);
+  const verifFields = SettlementPolicy.resolveFailureVerificationFields(evidence);
   return {
     receipt: omitEmptyFields({
       status,
       summary,
       blocker,
-      changedFiles,
-      verification,
+      ...verifFields,
     }) as WorkerReceipt,
     nextWorkerState,
   };
@@ -712,6 +712,10 @@ function buildFailureParentNotice(params: {
       blocker,
       changedFiles: receipt.changedFiles,
       verification: receipt.verification,
+      verificationStatus: receipt.verificationStatus,
+      treeVerified: receipt.treeVerified,
+      verifiedTreeSha256: receipt.verifiedTreeSha256,
+      unverified: receipt.unverified,
       retryBudget,
       originalTask: input.originalTask,
       timestamp: nowIso,
@@ -828,12 +832,11 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
           emitAttention: !isHumanTurn && failReason !== "interrupted",
           isHumanTurn,
           payload: omitEmptyFields({
-            status: receipt.status,
-            summary: receipt.summary,
+            ...buildReceiptAttentionPayload(receipt, {
+              checkpointId: null,
+              originalTask: input.originalTask,
+            }),
             blocker: classified.blocker,
-            originalTask: input.originalTask,
-            changedFiles: receipt.changedFiles,
-            verification: receipt.verification,
           }) as ReceiptAttentionPayload,
         })
       : null;
