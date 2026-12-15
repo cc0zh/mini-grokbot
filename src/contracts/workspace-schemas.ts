@@ -478,6 +478,7 @@ export type DeskSnapshotFileDiffResponse = z.infer<typeof deskSnapshotFileDiffRe
 
 export interface SnapshotMergeBranchInput {
   readonly snapshotId: string;
+  readonly baseManifest?: Readonly<WorkspaceManifest>;
   readonly headManifest: Readonly<WorkspaceManifest>;
   readonly readSet: Readonly<SnapshotReadSet>;
   readonly writeSet?: readonly CheckpointFileChange[];
@@ -522,3 +523,46 @@ export type ChildCapabilityValidationResult =
       readonly code: "depth_limit_exceeded" | "capability_pack_escalation";
       readonly reason: string;
     };
+
+/**
+ * Computes the canonical sorted file-level diff between two workspace manifests.
+ * Equality is content-addressed (`sha256`), so identical content with different `mtimeMs`
+ * produces no change entry; deletions emit `sizeBytes: 0` and `afterHash: null`.
+ */
+export function diffManifests(
+  before: Readonly<WorkspaceManifest>,
+  after: Readonly<WorkspaceManifest>,
+): CheckpointFileChange[] {
+  const paths = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+  const changes: CheckpointFileChange[] = [];
+  for (const relPath of paths) {
+    const prev = before[relPath];
+    const next = after[relPath];
+    if (!prev && next) {
+      changes.push({
+        path: relPath,
+        change: "added",
+        beforeHash: null,
+        afterHash: next.sha256,
+        sizeBytes: next.size,
+      });
+    } else if (prev && !next) {
+      changes.push({
+        path: relPath,
+        change: "deleted",
+        beforeHash: prev.sha256,
+        afterHash: null,
+        sizeBytes: 0,
+      });
+    } else if (prev && next && prev.sha256 !== next.sha256) {
+      changes.push({
+        path: relPath,
+        change: "modified",
+        beforeHash: prev.sha256,
+        afterHash: next.sha256,
+        sizeBytes: next.size,
+      });
+    }
+  }
+  return changes;
+}

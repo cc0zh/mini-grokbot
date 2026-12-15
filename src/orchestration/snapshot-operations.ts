@@ -556,13 +556,12 @@ export function mergeSnapshotsOp(ctx: DeskRuntimeContext, input: MergeSnapshotsI
   }
 
   const liveManifest = scanWorkspaceManifest(first.workspacePath);
-  const baseManifest = first.snapshot.baseManifest;
   const mergeEval = SnapshotMergePolicy.evaluateDisjointMerge({
-    baseManifest,
     liveManifest,
     allowReadWriteOverlap: input.promoteToWorkspace === false,
     branches: refreshedList.map(({ snapshot }) => ({
       snapshotId: snapshot.id,
+      baseManifest: snapshot.baseManifest,
       headManifest: snapshot.headManifest,
       readSet: snapshot.readSet,
       writeSet: snapshot.writeSet,
@@ -575,7 +574,7 @@ export function mergeSnapshotsOp(ctx: DeskRuntimeContext, input: MergeSnapshotsI
       ctx,
       topic: first.topic,
       workspacePath: first.workspacePath,
-      baseManifest,
+      baseManifest: liveManifest,
       mergedManifest: mergeEval.mergedManifest,
       mergedReadSet: mergeEval.mergedReadSet,
       mergedWriteSet: mergeEval.mergedWriteSet,

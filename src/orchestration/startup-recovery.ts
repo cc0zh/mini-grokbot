@@ -6,16 +6,25 @@ import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
 import { reconcileRunningWorkflowsOnStartupInTx } from "./workflow-runner.js";
 
-function cleanupOrphanRewindStages(workspaces: readonly (string | null)[]): void {
+function normalizeStagePathForCompare(dirPath: string): string {
+  const resolved = path.resolve(dirPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function cleanupOrphanRewindStages(
+  workspaces: readonly (string | null)[],
+  pendingStageDirs: ReadonlySet<string>,
+): void {
   for (const ws of workspaces) {
     if (!ws) continue;
     const deskDir = path.join(ws, ".desk");
     if (!existsSync(deskDir)) continue;
     try {
       for (const entry of readdirSync(deskDir)) {
-        if (entry.startsWith(".rewind_stage_")) {
-          rmSync(path.join(deskDir, entry), { recursive: true, force: true });
-        }
+        if (!entry.startsWith(".rewind_stage_")) continue;
+        const full = path.join(deskDir, entry);
+        if (pendingStageDirs.has(normalizeStagePathForCompare(full))) continue;
+        rmSync(full, { recursive: true, force: true });
       }
     } catch {
       // Best-effort cleanup of orphaned staging directories
@@ -84,7 +93,12 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
     }
   });
   ctx.store.checkpoints.rollForwardRewindJournals();
-  cleanupOrphanRewindStages(workspacePaths);
+  const pendingStageDirs = new Set(
+    ctx.store.checkpoints
+      .listPendingRewindStageDirs()
+      .map((dir) => normalizeStagePathForCompare(dir)),
+  );
+  cleanupOrphanRewindStages(workspacePaths, pendingStageDirs);
   teardownSandboxDirsSafe(workflowSandboxDirs);
   for (const update of orphanUpdates) {
     if (update.workerSessionId) {

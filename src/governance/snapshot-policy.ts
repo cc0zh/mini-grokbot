@@ -3,6 +3,7 @@ import {
   type CapabilityPackId,
   type CheckpointFileChange,
   type ChildCapabilityValidationResult,
+  diffManifests,
   MAX_CALLER_DEPTH,
   type SnapshotConflictEntry,
   type SnapshotConflictReason,
@@ -51,44 +52,6 @@ function computeTreeSha256(manifest: Readonly<WorkspaceManifest>): string {
     hash.update(`${relPath}\0${entry.sha256}\0${entry.size}\n`);
   }
   return hash.digest("hex");
-}
-
-function diffManifests(
-  baseManifest: Readonly<WorkspaceManifest>,
-  headManifest: Readonly<WorkspaceManifest>,
-): CheckpointFileChange[] {
-  const paths = sortedUnique([...Object.keys(baseManifest), ...Object.keys(headManifest)]);
-  const changes: CheckpointFileChange[] = [];
-  for (const relPath of paths) {
-    const prev = baseManifest[relPath];
-    const next = headManifest[relPath];
-    if (!prev && next) {
-      changes.push({
-        path: relPath,
-        change: "added",
-        beforeHash: null,
-        afterHash: next.sha256,
-        sizeBytes: next.size,
-      });
-    } else if (prev && !next) {
-      changes.push({
-        path: relPath,
-        change: "deleted",
-        beforeHash: prev.sha256,
-        afterHash: null,
-        sizeBytes: 0,
-      });
-    } else if (prev && next && prev.sha256 !== next.sha256) {
-      changes.push({
-        path: relPath,
-        change: "modified",
-        beforeHash: prev.sha256,
-        afterHash: next.sha256,
-        sizeBytes: next.size,
-      });
-    }
-  }
-  return changes;
 }
 
 function evaluateSinglePromotion(input: {
@@ -140,6 +103,7 @@ function evaluateSinglePromotion(input: {
 interface BranchPathRef {
   readonly idx: number;
   readonly snapshotId: string;
+  readonly baseManifest: Readonly<WorkspaceManifest>;
 }
 
 interface IndexedBranch {
@@ -157,7 +121,7 @@ function pushPathRef(map: Map<string, BranchPathRef[]>, relPath: string, ref: Br
 }
 
 function indexMergeBranches(
-  baseManifest: Readonly<WorkspaceManifest>,
+  fallbackBaseManifest: Readonly<WorkspaceManifest>,
   branches: readonly SnapshotMergeBranchInput[],
 ): {
   indexed: IndexedBranch[];
@@ -171,9 +135,10 @@ function indexMergeBranches(
   for (let idx = 0; idx < branches.length; idx += 1) {
     const branch = branches[idx];
     if (!branch) continue;
-    const writeSet = branch.writeSet ?? diffManifests(baseManifest, branch.headManifest);
+    const branchBase = branch.baseManifest ?? fallbackBaseManifest;
+    const writeSet = branch.writeSet ?? diffManifests(branchBase, branch.headManifest);
     indexed.push({ branch, writeSet });
-    const ref: BranchPathRef = { idx, snapshotId: branch.snapshotId };
+    const ref: BranchPathRef = { idx, snapshotId: branch.snapshotId, baseManifest: branchBase };
     for (const change of writeSet) {
       pushPathRef(writersByPath, change.path, ref);
     }
@@ -185,7 +150,6 @@ function indexMergeBranches(
 }
 
 function collectDisjointMergeConflicts(
-  baseManifest: Readonly<WorkspaceManifest>,
   liveManifest: Readonly<WorkspaceManifest>,
   writersByPath: ReadonlyMap<string, readonly BranchPathRef[]>,
   readersByPath: ReadonlyMap<string, readonly BranchPathRef[]>,
@@ -216,11 +180,15 @@ function collectDisjointMergeConflicts(
         snapshotIds: sortedUnique([...readers, ...writers].map((ref) => ref.snapshotId)),
       });
     }
-    if (liveManifest[relPath]?.sha256 !== baseManifest[relPath]?.sha256) {
+    const liveSha = liveManifest[relPath]?.sha256;
+    const driftedRefs = [...writers, ...readers].filter(
+      (ref) => liveSha !== ref.baseManifest[relPath]?.sha256,
+    );
+    if (driftedRefs.length > 0) {
       conflicts.push({
         path: relPath,
         reason: "live_workspace_drift",
-        snapshotIds: sortedUnique([...writers, ...readers].map((ref) => ref.snapshotId)),
+        snapshotIds: sortedUnique(driftedRefs.map((ref) => ref.snapshotId)),
       });
     }
   }
@@ -240,17 +208,16 @@ function resolvePrimaryConflictReason(
 }
 
 function evaluateDisjointMerge(input: {
-  baseManifest: Readonly<WorkspaceManifest>;
+  baseManifest?: Readonly<WorkspaceManifest>;
   liveManifest: Readonly<WorkspaceManifest>;
   branches: readonly SnapshotMergeBranchInput[];
   allowReadWriteOverlap?: boolean;
 }): SnapshotDisjointMergeResult {
   const { indexed, writersByPath, readersByPath } = indexMergeBranches(
-    input.baseManifest,
+    input.baseManifest ?? {},
     input.branches,
   );
   const conflicts = collectDisjointMergeConflicts(
-    input.baseManifest,
     input.liveManifest,
     writersByPath,
     readersByPath,
@@ -269,7 +236,10 @@ function evaluateDisjointMerge(input: {
   const mergedWriteSet: CheckpointFileChange[] = [];
   const mergedReadSet: SnapshotReadSet = {};
 
-  for (const { branch, writeSet } of indexed) {
+  const orderedForReadSet = [...indexed].sort((a, b) =>
+    a.branch.snapshotId.localeCompare(b.branch.snapshotId),
+  );
+  for (const { branch, writeSet } of orderedForReadSet) {
     applyWriteSetToManifest(mergedManifest, branch.headManifest, writeSet);
     mergedWriteSet.push(...writeSet);
     for (const [readPath, readSha] of Object.entries(branch.readSet)) {

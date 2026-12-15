@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as contracts from "../../../dist/contracts/index.js";
 import {
   CAPABILITY_PACK_IDS,
   isToolAllowedAtDepth,
@@ -26,6 +27,7 @@ import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js
 import { createToolGate, RoleToolPolicy } from "../../../dist/governance/tool-gate.js";
 import { runProjectScript } from "../../../dist/runtime/project-exec.js";
 import { bindWorkerToolsForTopic, toolRisk } from "../../../dist/runtime/tools.js";
+import * as checkpointsMod from "../../../dist/state/checkpoints.js";
 import {
   commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
@@ -50,6 +52,7 @@ import {
 } from "../../../dist/state/workspace-fs.js";
 import { grepWorkspaceFiles } from "../../../dist/state/workspace-query.js";
 import {
+  applyStagedTreeFs,
   materializeCowSandbox,
   prepareManifestTreeStage,
   resolveSandboxRoot,
@@ -1413,10 +1416,283 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
   );
 }
 
+function verifyStageApplyFailureAndRecoveryIdempotency() {
+  runProperty(
+    "i5-stage-apply-failure-and-recovery-matrix",
+    12,
+    (rng, idx) => ({
+      idx,
+      tok: `stage-fail-${idx}-${Math.floor(rng() * 100_000)}`,
+      failSlot: Math.floor(rng() * 3),
+      deleteObsolete: rng() > 0.35,
+      nestedAdd: rng() > 0.4,
+    }),
+    (s) => {
+      const root = mkdtempSync(join(tmpdir(), `mgb-pbt-i5-${s.idx}-`));
+      const ws = join(root, "workspace");
+      mkdirSync(join(ws, "src", "nested"), { recursive: true });
+      const db = openDatabase(join(root, "desk.sqlite"));
+      const store = new DeskStore(db);
+      try {
+        const topic = store.createTopic({ title: `Topic ${s.idx}`, workspacePath: ws });
+        writeFileSync(join(ws, "src", "keep.txt"), `keep-${s.tok}`, "utf8");
+        writeFileSync(join(ws, "src", "alpha.txt"), `alpha-old-${s.tok}`, "utf8");
+        writeFileSync(join(ws, "src", "beta.txt"), `beta-old-${s.tok}`, "utf8");
+        if (s.deleteObsolete) {
+          writeFileSync(join(ws, "src", "nested", "obsolete.txt"), `obs-${s.tok}`, "utf8");
+        }
+        const baseline = scanWorkspaceManifest(ws);
+
+        // Build targetTree in a temporary staging source dir
+        const srcTreeDir = join(root, "target-src");
+        mkdirSync(join(srcTreeDir, "src", "nested"), { recursive: true });
+        writeFileSync(join(srcTreeDir, "src", "keep.txt"), `keep-${s.tok}`, "utf8");
+        writeFileSync(join(srcTreeDir, "src", "alpha.txt"), `alpha-new-${s.tok}`, "utf8");
+        writeFileSync(join(srcTreeDir, "src", "beta.txt"), `beta-new-${s.tok}`, "utf8");
+        writeFileSync(
+          join(srcTreeDir, "src", s.nestedAdd ? "nested/gamma.txt" : "gamma.txt"),
+          `gamma-new-${s.tok}`,
+          "utf8",
+        );
+        const targetTree = scanWorkspaceManifest(srcTreeDir);
+
+        const staged = prepareManifestTreeStage({
+          workspacePath: ws,
+          targetTree,
+          currentManifest: baseline,
+          sourceSandboxDirs: [srcTreeDir],
+        });
+        assert.equal(staged.ok, true);
+        assert(staged.plan.stagedWrites.length >= 3);
+
+        const preparedCp = prepareCheckpointDiffAssets({
+          topicId: topic.id,
+          workspacePath: ws,
+          blobSourceDir: ws,
+          baselineManifest: baseline,
+          currentManifest: targetTree,
+          kind: "task_complete",
+          intentSummary: `Stage fail test ${s.tok}`,
+        });
+        commitPreparedCheckpoint(db, preparedCp);
+        const failItem = staged.plan.stagedWrites[s.failSlot % staged.plan.stagedWrites.length];
+        const journalId = `j-fail-${s.idx}`;
+        recordRewindJournal(db, {
+          id: journalId,
+          topicId: topic.id,
+          checkpointId: preparedCp.id,
+          stageDir: staged.plan.stageDir,
+          payload: {
+            stagedWrites: staged.plan.stagedWrites.map((w) => ({
+              relPath: w.relPath,
+              stageAbs: w.stageAbs,
+              targetAbs: w.targetAbs,
+              sha256: w.entry.sha256,
+            })),
+            toDelete: staged.plan.toDelete,
+          },
+        });
+
+        // Inject real FS failure on failItem.targetAbs via non-empty blocker directory
+        rmSync(failItem.targetAbs, { recursive: true, force: true });
+        mkdirSync(failItem.targetAbs, { recursive: true });
+        writeFileSync(join(failItem.targetAbs, "lock.txt"), "locked", "utf8");
+
+        assert.throws(() => applyStagedTreeFs(staged.plan));
+
+        // A06-01: stageDir & staged files and rewind_journal MUST survive apply failure
+        assert.equal(
+          existsSync(staged.plan.stageDir),
+          true,
+          "stageDir must NOT be deleted when applyStagedTreeFs fails",
+        );
+        const pendingAfterFail = db
+          .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
+          .get(journalId);
+        assert.equal(
+          Number(pendingAfterFail.cnt),
+          1,
+          "rewind_journal must remain after apply fail",
+        );
+
+        // Recovery-time failure: blocker is STILL present -> recovery must fail without deleting journal or stageDir
+        const firstRecovery = rollForwardRewindJournals(db);
+        assert.equal(
+          firstRecovery,
+          0,
+          "rollForwardRewindJournals must NOT report success when FS apply still fails",
+        );
+        const pendingAfterFailedRecovery = db
+          .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
+          .get(journalId);
+        assert.equal(
+          Number(pendingAfterFailedRecovery.cnt),
+          1,
+          "rewind_journal must NOT be deleted on failed recovery",
+        );
+        assert.equal(
+          existsSync(staged.plan.stageDir),
+          true,
+          "stageDir must survive failed recovery attempt",
+        );
+
+        // Clear blocker -> next recovery attempt must succeed and converge idempotently
+        rmSync(failItem.targetAbs, RM_OPTS);
+        assert.equal(rollForwardRewindJournals(db), 1);
+        assert.equal(rollForwardRewindJournals(db), 0);
+        const pendingAfterSuccess = db
+          .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
+          .get(journalId);
+        assert.equal(Number(pendingAfterSuccess.cnt), 0);
+        assert.deepEqual(listStageDirs(ws), [], "stageDir must be cleaned up after real recovery");
+
+        const actualManifest = scanWorkspaceManifest(ws);
+        assert.deepEqual(Object.keys(actualManifest).sort(), Object.keys(targetTree).sort());
+        for (const [rel, entry] of Object.entries(targetTree)) {
+          assert.equal(actualManifest[rel]?.sha256, entry.sha256, `mismatch on ${rel}`);
+        }
+
+        // Unrecoverable missing stage + missing blob must NEVER silently delete rewind_journal
+        const ghostJournalId = `j-ghost-${s.idx}`;
+        const ghostStageDir = join(ws, ".desk", `.rewind_stage_ghost_${s.idx}`);
+        const missingSha = sha256Text(`never-written-${s.tok}`);
+        const missingTarget = join(ws, "src", "ghost.txt");
+        recordRewindJournal(db, {
+          id: ghostJournalId,
+          topicId: topic.id,
+          checkpointId: preparedCp.id,
+          stageDir: ghostStageDir,
+          payload: {
+            stagedWrites: [
+              {
+                relPath: "src/ghost.txt",
+                stageAbs: join(ghostStageDir, "src", "ghost.txt"),
+                targetAbs: missingTarget,
+                sha256: missingSha,
+              },
+            ],
+            toDelete: [],
+          },
+        });
+        assert.equal(
+          rollForwardRewindJournals(db),
+          0,
+          "missing staged file with missing target & blob must NOT succeed",
+        );
+        const ghostCount = db
+          .prepare("SELECT count(*) AS cnt FROM rewind_journal WHERE id = ?")
+          .get(ghostJournalId);
+        assert.equal(
+          Number(ghostCount.cnt),
+          1,
+          "journal must NOT be deleted when staged file & target are missing",
+        );
+      } finally {
+        db.close();
+        rmSync(root, RM_OPTS);
+      }
+    },
+  );
+}
+
+function verifyManifestDiffInvariants() {
+  assert.equal(
+    typeof contracts.diffManifests,
+    "function",
+    "contracts.diffManifests must be exported as the single canonical implementation",
+  );
+  assert.equal(
+    SnapshotMergePolicy.diffManifests,
+    contracts.diffManifests,
+    "SnapshotMergePolicy.diffManifests must reuse contracts.diffManifests",
+  );
+  assert.equal(
+    "diffManifests" in checkpointsMod,
+    false,
+    "state/checkpoints.ts must NOT export a duplicate diffManifests",
+  );
+
+  const universe = ["z/tail.txt", "a/empty.txt", "a/head.txt", "m/mid.txt", "del.txt"];
+  runProperty(
+    "i6-manifest-diff-canonical-semantics",
+    24,
+    (rng, idx) => {
+      const before = {};
+      const after = {};
+      for (const rel of universe) {
+        const inBefore = rng() > 0.3;
+        const inAfter = rng() > 0.3;
+        const isEmpty = rel === "a/empty.txt" || rng() < 0.2;
+        const contentA = isEmpty ? "" : `before-${idx}-${rel}-${Math.floor(rng() * 10)}`;
+        const sameContent = rng() < 0.35;
+        const contentB = sameContent
+          ? contentA
+          : isEmpty && !inBefore
+            ? ""
+            : `after-${idx}-${rel}-${Math.floor(rng() * 10)}`;
+        if (inBefore) {
+          before[rel] = makeManifestEntry(contentA, 1_700_000_000_000 + idx);
+        }
+        if (inAfter) {
+          after[rel] = makeManifestEntry(
+            inBefore && sameContent ? contentA : contentB,
+            1_800_000_000_000 + Math.floor(rng() * 50_000),
+          );
+        }
+      }
+      return { before, after };
+    },
+    ({ before, after }) => {
+      assert.deepEqual(contracts.diffManifests(before, before), []);
+      const changes = contracts.diffManifests(before, after);
+      for (let i = 1; i < changes.length; i += 1) {
+        assert(
+          changes[i - 1].path < changes[i].path,
+          `diffManifests output must be strictly sorted: ${changes[i - 1].path} vs ${changes[i].path}`,
+        );
+      }
+
+      const applied = new Map(
+        Object.entries(before).map(([p, e]) => [p, { sha256: e.sha256, size: e.size }]),
+      );
+      for (const ch of changes) {
+        const prev = before[ch.path];
+        const next = after[ch.path];
+        if (ch.change === "added") {
+          assert(!prev && next);
+          assert.equal(ch.beforeHash, null);
+          assert.equal(ch.afterHash, next.sha256);
+          assert.equal(ch.sizeBytes, next.size);
+          applied.set(ch.path, { sha256: ch.afterHash, size: ch.sizeBytes });
+        } else if (ch.change === "deleted") {
+          assert(prev && !next);
+          assert.equal(ch.beforeHash, prev.sha256);
+          assert.equal(ch.afterHash, null);
+          assert.equal(ch.sizeBytes, 0);
+          applied.delete(ch.path);
+        } else {
+          assert(prev && next && prev.sha256 !== next.sha256);
+          assert.equal(ch.beforeHash, prev.sha256);
+          assert.equal(ch.afterHash, next.sha256);
+          assert.equal(ch.sizeBytes, next.size);
+          applied.set(ch.path, { sha256: ch.afterHash, size: ch.sizeBytes });
+        }
+      }
+
+      const expectedAfter = new Map(
+        Object.entries(after).map(([p, e]) => [p, { sha256: e.sha256, size: e.size }]),
+      );
+      assert.deepEqual(applied, expectedAfter);
+    },
+  );
+}
+
 export default async function verifyFractalSnapshotInvariants() {
   verifyFsBlobAndMemoryIsolationSync();
   await verifySandboxedRunProjectScriptIsolation();
   verifyCacheVenvJunctionAndCasAntiPoisoning();
   verifyDisjointMergeWalAndCrashRecovery();
   verifyMonotonicAttenuationAndCascadingDrop();
+  verifyStageApplyFailureAndRecoveryIdempotency();
+  verifyManifestDiffInvariants();
 }

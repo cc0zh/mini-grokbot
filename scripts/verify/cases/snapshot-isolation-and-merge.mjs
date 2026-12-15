@@ -435,6 +435,149 @@ export default async function verifySnapshotIsolationAndMerge() {
       await readFile(join(workspaceDir, "src", "config.txt"), "utf8"),
       branchDConfigContent,
     );
+
+    // 11. A06-02: Multi-baseline merge CAS must check each branch against its own baseManifest (permutation-invariant)
+    await writeFile(join(workspaceDir, "src", "e.txt"), "e-v0\n", "utf8");
+    await writeFile(join(workspaceDir, "src", "f.txt"), "f-v0\n", "utf8");
+    await writeFile(join(workspaceDir, "src", "g.txt"), "g-v0\n", "utf8");
+    await writeFile(join(workspaceDir, "src", "h.txt"), "h-v0\n", "utf8");
+
+    // Fork E1, E2, G, and prepF at baseline v0 (src/f.txt = "f-v0")
+    const branchE1 = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-e1",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-e1", depth: 1 },
+    });
+    const branchE2 = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-e2",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-e2", depth: 1 },
+    });
+    const branchG = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-g",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-g", depth: 1 },
+    });
+    const prepF = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "prep-f",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-prep-f", depth: 1 },
+    });
+    assert(branchE1.ok && branchE2.ok && branchG.ok && prepF.ok);
+
+    // Advance live workspace src/f.txt to "f-v1" via prepF
+    await sendWorkerTurnAndWait(
+      service,
+      prepF.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/f.txt", content: "f-v1\n" })}]] [[final:prepF done.]]`,
+    );
+    const prepFPromo = service.desk.promoteSnapshot({
+      snapshotId: prepF.snapshot.id,
+      intentSummary: "Advance f.txt to f-v1",
+    });
+    assert.equal(prepFPromo.ok, true);
+
+    // Fork F1, F2, and H at newer baseline v1 (src/f.txt = "f-v1")
+    const branchF1 = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-f1",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-f1", depth: 1 },
+    });
+    const branchF2 = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-f2",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-f2", depth: 1 },
+    });
+    const branchH = service.desk.forkSnapshot({
+      topicId: topic.id,
+      branchKey: "branch-h",
+      sandboxMode: "cow_isolated",
+      createWorker: { name: "worker-h", depth: 1 },
+    });
+    assert(branchF1.ok && branchF2.ok && branchH.ok);
+
+    await sendWorkerTurnAndWait(
+      service,
+      branchE1.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/e.txt", content: "e-from-E\n" })}]] [[final:E1 done.]]`,
+    );
+    await sendWorkerTurnAndWait(
+      service,
+      branchE2.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/e.txt", content: "e-from-E\n" })}]] [[final:E2 done.]]`,
+    );
+    await sendWorkerTurnAndWait(
+      service,
+      branchF1.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/f.txt", content: "f-from-F\n" })}]] [[final:F1 done.]]`,
+    );
+    await sendWorkerTurnAndWait(
+      service,
+      branchF2.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/f.txt", content: "f-from-F\n" })}]] [[final:F2 done.]]`,
+    );
+    // branchG reads stale src/f.txt ("f-v0") and writes src/g.txt; branchH writes src/h.txt
+    await sendWorkerTurnAndWait(
+      service,
+      branchG.workerThreadId,
+      [
+        `[[call:read_project_file ${JSON.stringify({ path: "src/f.txt" })}]]`,
+        `[[call:write_project_file ${JSON.stringify({ path: "src/g.txt", content: "g-from-G\n" })}]]`,
+        "[[final:G done.]]",
+      ].join(" "),
+    );
+    await sendWorkerTurnAndWait(
+      service,
+      branchH.workerThreadId,
+      `[[call:write_project_file ${JSON.stringify({ path: "src/h.txt", content: "h-from-H\n" })}]] [[final:H done.]]`,
+    );
+
+    // Order 1: [E1, F1] (older baseline first) -> must succeed without false drift on src/f.txt
+    const mergeOrder1 = service.desk.mergeSnapshots({
+      snapshotIds: [branchE1.snapshot.id, branchF1.snapshot.id],
+      promoteToWorkspace: false,
+      mergedBranchKey: "merged-ef-1",
+    });
+    assert.equal(
+      mergeOrder1.ok,
+      true,
+      `multi-baseline merge [E1, F1] must succeed: ${JSON.stringify(mergeOrder1)}`,
+    );
+
+    // Order 2: [F2, E2] (newer baseline first) -> must succeed and match Order 1
+    const mergeOrder2 = service.desk.mergeSnapshots({
+      snapshotIds: [branchF2.snapshot.id, branchE2.snapshot.id],
+      promoteToWorkspace: true,
+      intentSummary: "Multi-baseline merge [F2, E2]",
+    });
+    assert.equal(
+      mergeOrder2.ok,
+      true,
+      `multi-baseline merge [F2, E2] must succeed: ${JSON.stringify(mergeOrder2)}`,
+    );
+    assert.deepEqual(mergeOrder1.mergedWriteSet, mergeOrder2.mergedWriteSet);
+    assert.equal(await readFile(join(workspaceDir, "src", "e.txt"), "utf8"), "e-from-E\n");
+    assert.equal(await readFile(join(workspaceDir, "src", "f.txt"), "utf8"), "f-from-F\n");
+
+    // Stale-baseline detection must hold regardless of branch order ([H, G] vs [G, H])
+    const staleFirst = service.desk.mergeSnapshots({
+      snapshotIds: [branchG.snapshot.id, branchH.snapshot.id],
+    });
+    const staleSecond = service.desk.mergeSnapshots({
+      snapshotIds: [branchH.snapshot.id, branchG.snapshot.id],
+    });
+    assert.equal(staleFirst.ok, false, "merge([G, H]) must reject stale read on src/f.txt");
+    assert.equal(staleSecond.ok, false, "merge([H, G]) must ALSO reject stale read on src/f.txt");
+    assert.equal(staleFirst.reason, "live_workspace_drift");
+    assert.equal(staleSecond.reason, "live_workspace_drift");
+    assert.deepEqual(staleFirst.conflictPaths, ["src/f.txt"]);
+    assert.deepEqual(staleSecond.conflictPaths, ["src/f.txt"]);
   } finally {
     db?.close();
     service?.close();

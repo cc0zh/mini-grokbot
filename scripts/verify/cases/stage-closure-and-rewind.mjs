@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { CAPABILITY_PACK_IDS } from "../../../dist/contracts/index.js";
 import { createService } from "../../../dist/transport/service.js";
 
@@ -73,7 +75,7 @@ export default async function verifyStageClosureAndRewind() {
         if (lastMsg?.role === "tool") {
           chunk({ content: "已派发任务。" });
           chunk({}, "stop");
-        } else if (lastUser.includes("<desk-updates")) {
+        } else if (lastUser.includes("<desk-updates") && !lastUser.includes("crash-recovery-v2")) {
           chunk({ content: "任务已交回，待你验收。" });
           chunk({}, "stop");
         } else if (lastUser.includes("请整理项目B调研要点")) {
@@ -81,6 +83,20 @@ export default async function verifyStageClosureAndRewind() {
             topicId: "proj-b",
             brief: "整理项目B要点",
             prompt: "整理项目B要点（无需改文件）",
+            requiresApproval: false,
+          });
+        } else if (lastUser.includes("crash-recovery-v2") && lastMsg?.role !== "tool") {
+          sendToolCall("dispatch_worker", {
+            topicId: "proj-crash",
+            brief: "写入崩溃测试 v2",
+            prompt: "写入崩溃测试 v2 并新增 extra.txt",
+            requiresApproval: false,
+          });
+        } else if (lastUser.includes("crash-recovery-v1") && lastMsg?.role !== "tool") {
+          sendToolCall("dispatch_worker", {
+            topicId: "proj-crash",
+            brief: "写入崩溃测试 v1",
+            prompt: "写入崩溃测试 v1 doc.md",
             requiresApproval: false,
           });
         } else {
@@ -99,6 +115,31 @@ export default async function verifyStageClosureAndRewind() {
         if (lastUser.includes("整理项目B要点")) {
           chunk({ content: "已完成项目B口头调研结论。" });
           chunk({}, "stop");
+        } else if (lastUser.includes("写入崩溃测试 v2")) {
+          if (toolCount === 0) {
+            sendToolCall("write_project_file", {
+              path: "doc.md",
+              content: "# Crash Test v2\n",
+            });
+          } else if (toolCount === 1) {
+            sendToolCall("write_project_file", {
+              path: "extra.txt",
+              content: "extra-ephemeral\n",
+            });
+          } else {
+            chunk({ content: "已写入崩溃测试 v2 与 extra.txt。" });
+            chunk({}, "stop");
+          }
+        } else if (lastUser.includes("写入崩溃测试 v1")) {
+          if (toolCount === 0) {
+            sendToolCall("write_project_file", {
+              path: "doc.md",
+              content: "# Crash Test v1\n",
+            });
+          } else {
+            chunk({ content: "已写入崩溃测试 v1。" });
+            chunk({}, "stop");
+          }
         } else if (lastUser.includes("【用户打回重做】")) {
           if (toolCount === 0) {
             workerRuns += 1;
@@ -453,8 +494,174 @@ export default async function verifyStageClosureAndRewind() {
     );
     assert.equal(dynamicLoop.json.stageCounts.动态阶段, 1);
 
+    // 7. A06-03: Rewind crash recovery equivalence (file tree, rewind checkpoint, explainFile, timeline)
+    const wsCrash = join(dir, "proj-crash");
+    await mkdir(wsCrash, { recursive: true });
+    await writeFile(join(wsCrash, "doc.md"), "# Crash Test v0\n", "utf8");
+    service.desk.store.transaction(() => {
+      service.desk.store.createTopic({
+        id: "proj-crash",
+        title: "崩溃恢复等价项目",
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+        autoDispatch: true,
+        memoryDoc: "",
+        workspacePath: wsCrash,
+      });
+    });
+
+    const crashMsg1 = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: "proj-crash",
+      text: "crash-recovery-v1",
+    });
+    assert.equal(crashMsg1.status, 200);
+    let crashLoop1 = null;
+    const dlCrash1 = Date.now() + 15_000;
+    while (Date.now() < dlCrash1) {
+      if (fixtureError) throw fixtureError;
+      const res = await api("GET", "/api/v1/desk/projects/proj-crash?view=stage-loop");
+      if (res.status === 200 && res.json.items[0]?.pendingReviewAttentionId) {
+        crashLoop1 = res.json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert(crashLoop1, "proj-crash v1 must reach pending_review");
+    const crashCp1 = crashLoop1.items[0].checkpoints[0];
+    assert(crashCp1, "proj-crash v1 checkpoint must exist");
+
+    const crashAppr1 = await api("POST", "/api/v1/desk/actions", {
+      action: "resolve_attention",
+      attentionId: crashLoop1.items[0].pendingReviewAttentionId,
+      decision: "resolve",
+    });
+    assert.equal(crashAppr1.status, 200);
+
+    const crashMsg2 = await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: "proj-crash",
+      text: "crash-recovery-v2",
+    });
+    assert.equal(crashMsg2.status, 200);
+    let crashLoop2 = null;
+    const dlCrash2 = Date.now() + 15_000;
+    while (Date.now() < dlCrash2) {
+      if (fixtureError) throw fixtureError;
+      const res = await api("GET", "/api/v1/desk/projects/proj-crash?view=stage-loop");
+      if (res.status === 200 && res.json.items[0]?.pendingReviewAttentionId) {
+        crashLoop2 = res.json;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert(crashLoop2, "proj-crash v2 must reach pending_review");
+    assert.equal(await readFile(join(wsCrash, "doc.md"), "utf8"), "# Crash Test v2\n");
+    assert.equal(await readFile(join(wsCrash, "extra.txt"), "utf8"), "extra-ephemeral\n");
+
+    // Inject real FS blocker on doc.md via an empty directory at doc.md:
+    // scanWorkspaceManifest ignores empty dirs, so Phase 1+2 commit rewind_journal + backupCheckpoint,
+    // and Phase 3 renameSync(file, existingDir) fails with EPERM/EISDIR.
+    rmSync(join(wsCrash, "doc.md"), { force: true });
+    mkdirSync(join(wsCrash, "doc.md"), { recursive: true });
+
+    let phase3Failed = false;
+    try {
+      const failRw = await api("POST", "/api/v1/desk/actions", {
+        action: "rewind_checkpoint",
+        checkpointId: crashCp1.id,
+        mode: "files_and_context",
+        note: "崩溃恢复等价测试",
+      });
+      if (failRw.status >= 500) phase3Failed = true;
+    } catch {
+      phase3Failed = true;
+    }
+    assert.equal(phase3Failed, true, "Phase 3 rewind apply must fail under FS blocker");
+
+    // Close first service, clear blocker, restart service to run startup recovery
+    service.close();
+    rmSync(join(wsCrash, "doc.md"), { recursive: true, force: true });
+
+    const serviceRestarted = createService({
+      dbPath,
+      accessToken: token,
+      env: {
+        ...process.env,
+        AI_MODE: "live",
+        OPENAI_API_KEY: KEY,
+        OPENAI_BASE_URL: `http://127.0.0.1:${addr.port}`,
+        OPENAI_MODEL: MODEL,
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+      },
+    });
+    try {
+      const api2 = async (method, path, body) => {
+        const res = await serviceRestarted.app.request(`http://desk.local${path}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        return { status: res.status, json: await res.json() };
+      };
+
+      assert.equal(readFileSync(join(wsCrash, "doc.md"), "utf8"), "# Crash Test v1\n");
+      assert.equal(existsSync(join(wsCrash, "extra.txt")), false);
+
+      const cpListRes = await api2("GET", "/api/v1/desk/projects/proj-crash?view=checkpoints");
+      assert.equal(cpListRes.status, 200);
+      const checkpoints = cpListRes.json.checkpoints;
+      assert(
+        checkpoints.some((c) => c.kind === "rewind_backup"),
+        "crash-recovered rewind must retain rewind_backup checkpoint",
+      );
+      const rewindCp = checkpoints.find((c) => c.kind === "rewind");
+      assert(rewindCp, "crash-recovered rewind MUST produce kind='rewind' checkpoint");
+      assert.equal(rewindCp.decisionNotes, "崩溃恢复等价测试");
+      assert(
+        rewindCp.files.some((f) => f.path === "extra.txt" && f.change === "deleted"),
+        "rewind checkpoint must record deleted extra.txt",
+      );
+
+      const explainRes = await api2(
+        "GET",
+        "/api/v1/desk/projects/proj-crash?view=explain&path=extra.txt",
+      );
+      assert.equal(explainRes.status, 200);
+      assert(
+        explainRes.json.history.some((h) => h.kind === "rewind" && h.checkpointId === rewindCp.id),
+        "explainFile must surface crash-recovered rewind checkpoint",
+      );
+
+      const desk2 = await api2("GET", "/api/v1/desk");
+      const crashWorker = desk2.json.topics
+        .find((t) => t.id === "proj-crash")
+        ?.workers.find((w) => w.id === crashLoop1.items[0].taskId);
+      assert(
+        (crashWorker?.taskMeta?.rewoundMessageGroups?.length ?? 0) >= 1,
+        "timeline rewoundMessageGroups must be preserved after rewind crash recovery",
+      );
+
+      const checkDb = new DatabaseSync(dbPath);
+      try {
+        const jCnt = checkDb.prepare("SELECT count(*) AS cnt FROM rewind_journal").get();
+        assert.equal(Number(jCnt.cnt), 0, "rewind_journal must be empty after recovery");
+      } finally {
+        checkDb.close();
+      }
+      const deskEntries = readdirSync(join(wsCrash, ".desk")).filter((n) =>
+        n.startsWith(".rewind_stage_"),
+      );
+      assert.deepEqual(deskEntries, [], "no orphan .rewind_stage_* dirs after recovery");
+    } finally {
+      serviceRestarted.close();
+    }
+
     console.log(
-      "stage-closure-and-rewind: review gate (pending_review -> reject/redo -> approved), deterministic bounce on reject & rewind, stage notes, and global __all__ stage-loop PASS",
+      "stage-closure-and-rewind: review gate (pending_review -> reject/redo -> approved), deterministic bounce on reject & rewind, stage notes, global __all__ stage-loop, and crash recovery equivalence PASS",
     );
   } finally {
     service.close();

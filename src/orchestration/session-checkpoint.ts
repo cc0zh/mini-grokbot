@@ -6,8 +6,8 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../contracts/index.js";
-import { workerReceiptSchema } from "../contracts/index.js";
-import { diffManifests, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
+import { diffManifests, workerReceiptSchema } from "../contracts/index.js";
+import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import {
   isBoundWorkspaceDir,

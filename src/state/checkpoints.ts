@@ -1,5 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
@@ -8,6 +17,7 @@ import {
   type CheckpointKind,
   checkpointSchema,
   deskRewindCheckpointPreviewSchema,
+  diffManifests,
   type FileExplainEntry,
   fileExplainEntrySchema,
   normalizeWorkspaceRelPath,
@@ -26,6 +36,7 @@ import {
   type PreparedTreeStagePlan,
   prepareManifestTreeStage,
   pruneEmptyParents,
+  removePathWithRetry,
   storeWorkspaceBlob,
 } from "./workspace-stage.js";
 
@@ -92,44 +103,6 @@ function insertCheckpointRow(db: DatabaseSync, cp: Checkpoint): Checkpoint {
     cp.createdAt,
   );
   return cp;
-}
-
-export function diffManifests(
-  before: Record<string, WorkspaceManifestEntry>,
-  after: Record<string, WorkspaceManifestEntry>,
-): CheckpointFileChange[] {
-  const paths = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
-  const changes: CheckpointFileChange[] = [];
-  for (const relPath of paths) {
-    const prev = before[relPath];
-    const next = after[relPath];
-    if (!prev && next) {
-      changes.push({
-        path: relPath,
-        change: "added",
-        beforeHash: null,
-        afterHash: next.sha256,
-        sizeBytes: next.size,
-      });
-    } else if (prev && !next) {
-      changes.push({
-        path: relPath,
-        change: "deleted",
-        beforeHash: prev.sha256,
-        afterHash: null,
-        sizeBytes: 0,
-      });
-    } else if (prev && next && prev.sha256 !== next.sha256) {
-      changes.push({
-        path: relPath,
-        change: "modified",
-        beforeHash: prev.sha256,
-        afterHash: next.sha256,
-        sizeBytes: next.size,
-      });
-    }
-  }
-  return changes;
 }
 
 function cleanCheckpointIntentSummary(text: string, maxChars = 140): string {
@@ -364,6 +337,38 @@ export function cleanupPreparedRewindStage(plan: PreparedRewindPlan): void {
   cleanupStageDir(plan.stageDir);
 }
 
+interface RewindJournalStagedWrite {
+  readonly relPath: string;
+  readonly stageAbs: string;
+  readonly targetAbs: string;
+  readonly sha256?: string;
+}
+
+interface RewindJournalDeleteItem {
+  readonly relPath?: string;
+  readonly absPath: string;
+  readonly rootRealPath: string;
+}
+
+interface RewindCheckpointRecoverySpec {
+  readonly baselineManifest: Record<string, WorkspaceManifestEntry>;
+  readonly targetTree: Record<string, WorkspaceManifestEntry>;
+  readonly taskId: string | null;
+  readonly parentSessionId: string | null;
+  readonly stage: string | null;
+  readonly intentSummary: string;
+  readonly decisionNotes: string;
+}
+
+interface RewindJournalPayload {
+  readonly operation?: "promote" | "rewind";
+  readonly workspacePath?: string;
+  readonly blobsDir?: string;
+  readonly stagedWrites?: ReadonlyArray<RewindJournalStagedWrite>;
+  readonly toDelete?: ReadonlyArray<RewindJournalDeleteItem>;
+  readonly rewindCheckpointSpec?: RewindCheckpointRecoverySpec;
+}
+
 export function recordRewindJournal(
   db: DatabaseSync,
   entry: {
@@ -372,8 +377,29 @@ export function recordRewindJournal(
     checkpointId: string;
     stageDir: string;
     payload: {
-      stagedWrites: ReadonlyArray<{ relPath: string; stageAbs: string; targetAbs: string }>;
-      toDelete: ReadonlyArray<{ relPath: string; absPath: string; rootRealPath: string }>;
+      readonly operation?: "promote" | "rewind";
+      readonly workspacePath?: string;
+      readonly blobsDir?: string;
+      readonly stagedWrites?: ReadonlyArray<{
+        readonly relPath: string;
+        readonly stageAbs: string;
+        readonly targetAbs: string;
+        readonly sha256?: string;
+      }>;
+      readonly toDelete?: ReadonlyArray<{
+        readonly relPath?: string;
+        readonly absPath: string;
+        readonly rootRealPath: string;
+      }>;
+      readonly rewindCheckpointSpec?: {
+        readonly baselineManifest: Record<string, WorkspaceManifestEntry>;
+        readonly targetTree: Record<string, WorkspaceManifestEntry>;
+        readonly taskId: string | null;
+        readonly parentSessionId: string | null;
+        readonly stage: string | null;
+        readonly intentSummary: string;
+        readonly decisionNotes: string;
+      };
     };
   },
 ): void {
@@ -395,37 +421,230 @@ export function deleteRewindJournal(db: DatabaseSync, id: string): void {
   stmt(db, "DELETE FROM rewind_journal WHERE id = ?").run(id);
 }
 
+export function listPendingRewindStageDirs(db: DatabaseSync): string[] {
+  return stmt(db, "SELECT stage_dir FROM rewind_journal")
+    .all()
+    .map((row) => String(row.stage_dir));
+}
+
+function sha256MatchesFile(absPath: string, expectedSha256: string): boolean {
+  if (!existsSync(absPath)) return false;
+  const bytes = readFileSync(absPath);
+  return createHash("sha256").update(bytes).digest("hex") === expectedSha256;
+}
+
+function resolveJournalPaths(
+  db: DatabaseSync,
+  topicId: string,
+  stageDir: string,
+  payload: RewindJournalPayload,
+): { workspacePath: string | null; blobsDir: string | null } {
+  if (payload.workspacePath) {
+    return {
+      workspacePath: payload.workspacePath,
+      blobsDir: payload.blobsDir ?? path.join(payload.workspacePath, ".desk", "blobs"),
+    };
+  }
+  const row = stmt(db, "SELECT workspace_path FROM topics WHERE id = ?").get(topicId);
+  const topicWs = row?.workspace_path ? String(row.workspace_path) : null;
+  if (topicWs) {
+    return {
+      workspacePath: topicWs,
+      blobsDir: payload.blobsDir ?? path.join(topicWs, ".desk", "blobs"),
+    };
+  }
+  const deskParent = path.dirname(stageDir);
+  if (path.basename(deskParent) === ".desk") {
+    const inferredWs = path.dirname(deskParent);
+    return {
+      workspacePath: inferredWs,
+      blobsDir: payload.blobsDir ?? path.join(deskParent, "blobs"),
+    };
+  }
+  return { workspacePath: null, blobsDir: payload.blobsDir ?? null };
+}
+
+function applyJournalDeletes(toDelete: ReadonlyArray<RewindJournalDeleteItem>): void {
+  for (const item of toDelete) {
+    if (!existsSync(item.absPath)) continue;
+    rmSync(item.absPath, { force: true });
+    pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
+    if (existsSync(item.absPath)) {
+      throw new Error(`Rewind journal failed to remove deleted path: ${item.absPath}`);
+    }
+  }
+}
+
+function applySingleJournalWrite(
+  item: RewindJournalStagedWrite,
+  stageDir: string,
+  blobsDir: string | null,
+  expectedSha: string | undefined,
+): void {
+  if (existsSync(item.stageAbs)) {
+    if (expectedSha && !sha256MatchesFile(item.stageAbs, expectedSha)) {
+      const blobPath = blobsDir ? path.join(blobsDir, expectedSha) : null;
+      if (!blobPath || !sha256MatchesFile(blobPath, expectedSha)) {
+        throw new Error(`Corrupted staged asset for ${item.relPath ?? item.targetAbs}`);
+      }
+      copyFileSync(blobPath, item.stageAbs);
+    }
+    mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+    renameSync(item.stageAbs, item.targetAbs);
+  } else if (expectedSha && sha256MatchesFile(item.targetAbs, expectedSha)) {
+    // Target already matches expected content from an earlier partial roll-forward.
+  } else if (expectedSha && blobsDir) {
+    const blobPath = path.join(blobsDir, expectedSha);
+    if (!sha256MatchesFile(blobPath, expectedSha)) {
+      throw new Error(`Missing staged file and CAS blob for ${item.relPath ?? item.targetAbs}`);
+    }
+    mkdirSync(stageDir, { recursive: true });
+    const tmpStage = path.join(stageDir, `.recover_${randomUUID()}`);
+    copyFileSync(blobPath, tmpStage);
+    mkdirSync(path.dirname(item.targetAbs), { recursive: true });
+    renameSync(tmpStage, item.targetAbs);
+  } else {
+    throw new Error(`Missing staged asset for ${item.relPath ?? item.targetAbs}`);
+  }
+  if (!existsSync(item.targetAbs)) {
+    throw new Error(`Target file absent after roll-forward: ${item.targetAbs}`);
+  }
+  if (expectedSha && !sha256MatchesFile(item.targetAbs, expectedSha)) {
+    throw new Error(`Target file hash mismatch after roll-forward: ${item.targetAbs}`);
+  }
+}
+
+function buildRecoveredRewindCheckpoint(
+  db: DatabaseSync,
+  input: {
+    topicId: string;
+    checkpointId: string;
+    workspacePath: string | null;
+    payload: RewindJournalPayload;
+    legacyTargetTree: Record<string, WorkspaceManifestEntry> | null;
+  },
+): Checkpoint | null {
+  const { topicId, checkpointId, workspacePath, payload, legacyTargetTree } = input;
+  if (payload.operation === "rewind" && payload.rewindCheckpointSpec && workspacePath) {
+    const spec = payload.rewindCheckpointSpec;
+    const postManifest = refreshAppliedManifestStats(workspacePath, spec.targetTree);
+    return prepareCheckpointDiffAssets({
+      topicId,
+      workspacePath,
+      baselineManifest: spec.baselineManifest,
+      currentManifest: postManifest,
+      taskId: spec.taskId,
+      parentSessionId: spec.parentSessionId,
+      stage: spec.stage,
+      kind: "rewind",
+      intentSummary: spec.intentSummary,
+      decisionNotes: spec.decisionNotes,
+    });
+  }
+  if (payload.operation || !workspacePath) return null;
+  const recent = listProjectCheckpoints(db, topicId, 20);
+  const backupIdx = recent.findIndex(
+    (cp) => cp.kind === "rewind_backup" && cp.intentSummary.includes(checkpointId.slice(0, 8)),
+  );
+  if (backupIdx < 0) return null;
+  const hasClosingRewind = recent.slice(0, backupIdx).some((cp) => cp.kind === "rewind");
+  if (hasClosingRewind) return null;
+  const backupCp = recent[backupIdx];
+  const targetCp = getCheckpointById(db, checkpointId);
+  if (!backupCp || !targetCp) return null;
+  const backupLoaded = readCheckpointTreeManifest(backupCp, workspacePath);
+  if (!backupLoaded.ok || !legacyTargetTree) return null;
+  const postManifest = refreshAppliedManifestStats(workspacePath, legacyTargetTree);
+  return prepareCheckpointDiffAssets({
+    topicId,
+    workspacePath,
+    baselineManifest: backupLoaded.treeManifest,
+    currentManifest: postManifest,
+    taskId: targetCp.taskId,
+    parentSessionId: targetCp.parentSessionId,
+    stage: targetCp.stage,
+    kind: "rewind",
+    intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${targetCp.intentSummary.slice(0, 60)}）`,
+    decisionNotes: backupCp.decisionNotes,
+  });
+}
+
+function refreshAppliedManifestStats(
+  workspacePath: string,
+  targetTree: Record<string, WorkspaceManifestEntry>,
+): Record<string, WorkspaceManifestEntry> {
+  const refreshed: Record<string, WorkspaceManifestEntry> = { ...targetTree };
+  for (const [relPath, entry] of Object.entries(targetTree)) {
+    const abs = path.join(workspacePath, ...relPath.split("/"));
+    if (!existsSync(abs)) continue;
+    const st = statSync(abs);
+    refreshed[relPath] = {
+      sha256: entry.sha256,
+      size: st.size,
+      mtimeMs: Math.round(st.mtimeMs),
+    };
+  }
+  return refreshed;
+}
+
 export function rollForwardRewindJournals(db: DatabaseSync): number {
   const rows = stmt(
     db,
-    "SELECT id, stage_dir, payload_json FROM rewind_journal ORDER BY created_at ASC, rowid ASC",
+    "SELECT id, topic_id, checkpoint_id, stage_dir, payload_json FROM rewind_journal ORDER BY created_at ASC, rowid ASC",
   ).all();
   let rolled = 0;
   for (const row of rows) {
     const id = String(row.id);
+    const topicId = String(row.topic_id);
+    const checkpointId = String(row.checkpoint_id);
     const stageDir = String(row.stage_dir);
     try {
-      const payload = JSON.parse(String(row.payload_json ?? "{}")) as {
-        stagedWrites?: Array<{ stageAbs: string; targetAbs: string }>;
-        toDelete?: Array<{ absPath: string; rootRealPath: string }>;
-      };
-      for (const item of payload.toDelete ?? []) {
-        if (existsSync(item.absPath)) {
-          rmSync(item.absPath, { force: true });
-          pruneEmptyParents(path.dirname(item.absPath), item.rootRealPath);
-        }
-      }
+      const payload = JSON.parse(String(row.payload_json ?? "{}")) as RewindJournalPayload;
+      const { workspacePath, blobsDir } = resolveJournalPaths(db, topicId, stageDir, payload);
+      const targetCp = getCheckpointById(db, checkpointId);
+      const legacyLoaded =
+        targetCp && workspacePath ? readCheckpointTreeManifest(targetCp, workspacePath) : null;
+      const legacyTargetTree =
+        payload.rewindCheckpointSpec?.targetTree ??
+        (legacyLoaded?.ok ? legacyLoaded.treeManifest : null);
+
+      applyJournalDeletes(payload.toDelete ?? []);
       for (const item of payload.stagedWrites ?? []) {
-        if (existsSync(item.stageAbs)) {
-          mkdirSync(path.dirname(item.targetAbs), { recursive: true });
-          renameSync(item.stageAbs, item.targetAbs);
+        const expectedSha =
+          item.sha256 ?? (item.relPath ? legacyTargetTree?.[item.relPath]?.sha256 : undefined);
+        applySingleJournalWrite(item, stageDir, blobsDir, expectedSha);
+      }
+
+      const recoveredRewindCp = buildRecoveredRewindCheckpoint(db, {
+        topicId,
+        checkpointId,
+        workspacePath,
+        payload,
+        legacyTargetTree,
+      });
+
+      const spName = `rf_journal_${rolled}`;
+      db.exec(`SAVEPOINT ${spName}`);
+      try {
+        if (recoveredRewindCp) commitPreparedCheckpoint(db, recoveredRewindCp);
+        deleteRewindJournal(db, id);
+        db.exec(`RELEASE SAVEPOINT ${spName}`);
+      } catch (txErr) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+        db.exec(`RELEASE SAVEPOINT ${spName}`);
+        throw txErr;
+      }
+
+      if (existsSync(stageDir)) {
+        try {
+          removePathWithRetry(stageDir);
+        } catch {
+          // Best-effort stage cleanup after journal committed; startup sweep cleans any residual.
         }
       }
-      if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
-      deleteRewindJournal(db, id);
       rolled += 1;
     } catch {
-      // Best-effort roll-forward; leave journal row if filesystem is temporarily unavailable
+      // Leave journal row and stage directory intact for subsequent recovery attempts.
     }
   }
   return rolled;
