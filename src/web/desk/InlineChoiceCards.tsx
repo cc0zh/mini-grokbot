@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AttentionItem,
   DeskResolveAttentionDecision,
   DeskTopicView,
 } from "../../contracts/index.js";
+import { resolveChoiceShortcutAction } from "../state/desk-update-router.js";
 import type { SettledChoiceRecord } from "../state/desk-view-model.js";
 import {
   resolveRecommendedDecisionIndex,
@@ -46,13 +47,23 @@ function NeedDecisionCard({
   item,
   topicTitle,
   busy,
-  composerDraftEmpty,
+  selectedOpt,
+  customNote,
+  isShortcutTarget,
+  onSelectOpt,
+  onChangeCustomNote,
+  onFocusCard,
   onResolve,
 }: {
   readonly item: AttentionItem;
   readonly topicTitle: string;
   readonly busy: boolean;
-  readonly composerDraftEmpty: boolean;
+  readonly selectedOpt: string;
+  readonly customNote: string;
+  readonly isShortcutTarget: boolean;
+  readonly onSelectOpt: (opt: string) => void;
+  readonly onChangeCustomNote: (note: string) => void;
+  readonly onFocusCard: () => void;
   readonly onResolve: (
     item: AttentionItem,
     decision: DeskResolveAttentionDecision,
@@ -66,47 +77,17 @@ function NeedDecisionCard({
       )
     : [];
   const recommendedIdx = resolveRecommendedDecisionIndex(rawOptions, payload.suggestedAction);
-  const defaultIdx = Math.max(recommendedIdx, 0);
-  const [selectedOpt, setSelectedOpt] = useState<string>(rawOptions[defaultIdx] ?? "");
-  const [customNote, setCustomNote] = useState("");
   const summary = extractDecisionText(item);
   const effectiveNote = customNote.trim() || selectedOpt;
-
-  useEffect(() => {
-    if (!composerDraftEmpty || busy || customNote.trim()) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.metaKey ||
-        event.ctrlKey ||
-        event.altKey ||
-        event.isComposing ||
-        event.keyCode === 229
-      ) {
-        return;
-      }
-      if (shouldIgnoreQuickShortcut(event.target)) return;
-      if (event.key >= "1" && event.key <= "9") {
-        const picked = rawOptions[Number(event.key) - 1];
-        if (!picked) return;
-        event.preventDefault();
-        onResolve(item, "resolve", picked);
-        return;
-      }
-      if (event.key === "Enter" && effectiveNote) {
-        const tag = (event.target as HTMLElement | null)?.tagName;
-        if (tag === "BUTTON" || tag === "A" || tag === "TEXTAREA") return;
-        event.preventDefault();
-        onResolve(item, "resolve", effectiveNote);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [composerDraftEmpty, busy, customNote, effectiveNote, item, onResolve, rawOptions]);
 
   return (
     <div
       data-testid={`attention-card-${item.id}`}
+      data-attention-id={item.id}
       data-attention-type="NEED_DECISION"
+      data-shortcut-target={isShortcutTarget ? "true" : undefined}
+      onFocusCapture={onFocusCard}
+      onMouseDownCapture={onFocusCard}
       className="desk-icc"
     >
       <div className="desk-icc__head">
@@ -130,8 +111,8 @@ function NeedDecisionCard({
                 data-active={active ? "" : undefined}
                 data-recommended={isRecommended ? "true" : undefined}
                 onClick={() => {
-                  setSelectedOpt(opt);
-                  setCustomNote("");
+                  onSelectOpt(opt);
+                  onChangeCustomNote("");
                 }}
                 className="desk-icc__opt"
               >
@@ -155,9 +136,9 @@ function NeedDecisionCard({
           type="text"
           data-testid={`decision-custom-input-${item.id}`}
           value={customNote}
-          onChange={(e) => setCustomNote(e.target.value)}
+          onChange={(e) => onChangeCustomNote(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing && effectiveNote) {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing && effectiveNote && !busy) {
               e.preventDefault();
               onResolve(item, "resolve", effectiveNote);
             }
@@ -169,7 +150,7 @@ function NeedDecisionCard({
           variant="primary"
           size="sm"
           loading={busy}
-          disabled={!effectiveNote}
+          disabled={!effectiveNote || busy}
           data-testid="resolve-decision-btn"
           onClick={() => onResolve(item, "resolve", effectiveNote)}
         >
@@ -299,6 +280,28 @@ export function SettledChoiceRow({ record }: { readonly record: SettledChoiceRec
   );
 }
 
+function resolveDefaultNeedDecisionOption(item: AttentionItem): string {
+  const payload = item.payload as { options?: unknown; suggestedAction?: unknown };
+  const rawOptions: string[] = Array.isArray(payload.options)
+    ? payload.options.filter(
+        (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
+      )
+    : [];
+  const defaultIdx = Math.max(
+    resolveRecommendedDecisionIndex(rawOptions, payload.suggestedAction),
+    0,
+  );
+  return rawOptions[defaultIdx] ?? "";
+}
+
+function readFocusedCardIdFromDom(): string | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return null;
+  return (
+    active.closest<HTMLElement>("[data-attention-id]")?.getAttribute("data-attention-id") ?? null
+  );
+}
+
 export function ActiveChoiceRail({
   items,
   topics,
@@ -318,6 +321,63 @@ export function ActiveChoiceRail({
 }) {
   const topicMap = new Map(topics.map((t) => [t.id, t.title]));
   const isEmpty = items.length === 0;
+  const [focusedItemId, setFocusedItemId] = useState<string | null>(null);
+  const [selectedOptById, setSelectedOptById] = useState<Record<string, string>>({});
+  const [customNoteById, setCustomNoteById] = useState<Record<string, string>>({});
+  const shortcutBusyRef = useRef(false);
+  if (busyActionId === null) shortcutBusyRef.current = false;
+
+  const activeFocusedId =
+    focusedItemId && items.some((it) => it.id === focusedItemId) ? focusedItemId : null;
+  const firstNeedDecisionId = items.find((it) => it.type === "NEED_DECISION")?.id ?? null;
+  const shortcutTargetId =
+    activeFocusedId && items.find((it) => it.id === activeFocusedId)?.type === "NEED_DECISION"
+      ? activeFocusedId
+      : firstNeedDecisionId;
+
+  useEffect(() => {
+    if (isEmpty || !composerDraftEmpty || busyActionId !== null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        shortcutBusyRef.current ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+      if (shouldIgnoreQuickShortcut(event.target)) return;
+      const domFocusedId = readFocusedCardIdFromDom();
+      const action = resolveChoiceShortcutAction({
+        items,
+        focusedItemId: domFocusedId ?? activeFocusedId,
+        composerDraftEmpty,
+        busyActionId,
+        selectedOptById,
+        customNoteById,
+        key: event.key,
+        targetTagName: (event.target as HTMLElement | null)?.tagName ?? null,
+        recommendedIndexResolver: resolveRecommendedDecisionIndex,
+      });
+      if (!action) return;
+      event.preventDefault();
+      shortcutBusyRef.current = true;
+      onResolveAttention(action.item, action.decision, action.note);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeFocusedId,
+    busyActionId,
+    composerDraftEmpty,
+    customNoteById,
+    isEmpty,
+    items,
+    onResolveAttention,
+    selectedOptById,
+  ]);
 
   return (
     <>
@@ -333,36 +393,57 @@ export function ActiveChoiceRail({
           const title = topicMap.get(item.topicId) ?? item.topicId;
           const busy = busyActionId === item.id;
           if (item.type === "NEED_DECISION") {
+            const selectedOpt = selectedOptById[item.id] ?? resolveDefaultNeedDecisionOption(item);
+            const customNote = customNoteById[item.id] ?? "";
             return (
               <NeedDecisionCard
                 key={item.id}
                 item={item}
                 topicTitle={title}
                 busy={busy}
-                composerDraftEmpty={composerDraftEmpty}
+                selectedOpt={selectedOpt}
+                customNote={customNote}
+                isShortcutTarget={item.id === shortcutTargetId}
+                onSelectOpt={(opt) => setSelectedOptById((prev) => ({ ...prev, [item.id]: opt }))}
+                onChangeCustomNote={(note) =>
+                  setCustomNoteById((prev) => ({ ...prev, [item.id]: note }))
+                }
+                onFocusCard={() => setFocusedItemId(item.id)}
                 onResolve={onResolveAttention}
               />
             );
           }
           if (item.type === "STALLED_OR_ERROR") {
             return (
-              <StalledAnomalyBar
+              <div
                 key={item.id}
+                data-attention-id={item.id}
+                onFocusCapture={() => setFocusedItemId(item.id)}
+                onMouseDownCapture={() => setFocusedItemId(item.id)}
+              >
+                <StalledAnomalyBar
+                  item={item}
+                  topicTitle={title}
+                  busy={busy}
+                  onResolve={onResolveAttention}
+                />
+              </div>
+            );
+          }
+          return (
+            <div
+              key={item.id}
+              data-attention-id={item.id}
+              onFocusCapture={() => setFocusedItemId(item.id)}
+              onMouseDownCapture={() => setFocusedItemId(item.id)}
+            >
+              <ApprovalDispatchBar
                 item={item}
                 topicTitle={title}
                 busy={busy}
                 onResolve={onResolveAttention}
               />
-            );
-          }
-          return (
-            <ApprovalDispatchBar
-              key={item.id}
-              item={item}
-              topicTitle={title}
-              busy={busy}
-              onResolve={onResolveAttention}
-            />
+            </div>
           );
         })}
       </section>

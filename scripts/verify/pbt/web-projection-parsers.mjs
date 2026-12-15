@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   collectSessionFileTouches,
+  collectVisibleWorkflows,
   composeMessageWithQuotes,
   planDeskUpdatedRefresh,
 } from "../../../dist/web/state/desk-update-router.js";
@@ -11,6 +12,7 @@ import {
   projectSidebarTopics,
   projectStreamBlocks,
 } from "../../../dist/web/state/desk-view-model.js";
+import { reduceLiveStreams } from "../../../dist/web/state/live-stream-reducer.js";
 import {
   classifyUserMessage,
   extractInternalEnvelopes,
@@ -732,9 +734,108 @@ function verifyWorkflowLayoutDiffAndIme() {
   );
 }
 
+function verifyStreamFencingAndWorkflowVersionMerge() {
+  runProperty(
+    "workflow-version-merge-and-stream-run-fencing",
+    16,
+    (rng, idx) => ({
+      idx,
+      threadId: `w-fence-${idx}`,
+      staleRunId: `run-old-${idx}`,
+      activeRunId: `run-new-${idx}`,
+      topicId: `t-wf-${idx}`,
+      wfId: `wf-ver-${idx}`,
+      staleDelta: `stale-delta-${Math.floor(rng() * 1000)}`,
+      activeDelta: `active-delta-${Math.floor(rng() * 1000)}`,
+    }),
+    (s) => {
+      // 1. Settled/superseded run-1 late delta must NEVER resurrect over run-2
+      let streams = reduceLiveStreams(
+        {},
+        {
+          type: "run_started",
+          evt: { threadId: s.threadId, runId: s.staleRunId, role: "coworker", topicId: s.topicId },
+        },
+      );
+      streams = reduceLiveStreams(streams, {
+        type: "text_delta",
+        evt: { threadId: s.threadId, runId: s.staleRunId, role: "coworker", delta: s.staleDelta },
+      });
+      streams = reduceLiveStreams(streams, {
+        type: "clear_settled",
+        threadId: s.threadId,
+        runId: s.staleRunId,
+      });
+      streams = reduceLiveStreams(streams, {
+        type: "run_started",
+        evt: { threadId: s.threadId, runId: s.activeRunId, role: "coworker", topicId: s.topicId },
+      });
+      streams = reduceLiveStreams(streams, {
+        type: "text_delta",
+        evt: { threadId: s.threadId, runId: s.activeRunId, role: "coworker", delta: s.activeDelta },
+      });
+      // Late delta from already-settled staleRunId arrives out of order:
+      streams = reduceLiveStreams(streams, {
+        type: "text_delta",
+        evt: { threadId: s.threadId, runId: s.staleRunId, role: "coworker", delta: s.staleDelta },
+      });
+      assert.equal(streams[s.threadId]?.runId, s.activeRunId);
+      assert.equal(streams[s.threadId]?.text, s.activeDelta);
+
+      // 2. Older cached workflowsByTopic must NEVER overwrite newer topic.workflowRuns
+      const newerWf = {
+        id: s.wfId,
+        topicId: s.topicId,
+        rootSnapshotId: "snap-1",
+        presetId: null,
+        presetSource: "builtin",
+        triggerSource: "manual",
+        scheduleId: null,
+        stoppedByUser: false,
+        title: "WF",
+        status: "completed",
+        blueprint: {
+          title: "WF",
+          entryNodeId: "n1",
+          autoPromoteOnVerify: false,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "n1",
+              title: "Step 1",
+              agentType: "worker",
+              promptTemplate: "do",
+            },
+          ],
+          edges: [],
+        },
+        nodeStates: {},
+        edgeBounces: {},
+        branches: [],
+        mergedCheckpointId: null,
+        createdAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:10.000Z",
+      };
+      const olderWf = {
+        ...newerWf,
+        status: "running",
+        updatedAt: "2026-12-15T00:00:01.000Z",
+      };
+      const topic = { id: s.topicId, archivedAt: null, workflowRuns: [newerWf] };
+      const merged = collectVisibleWorkflows("secretary", [topic], topic, {
+        [s.topicId]: [olderWf],
+      });
+      assert.equal(merged.length, 1);
+      assert.equal(merged[0].status, "completed");
+      assert.equal(merged[0].updatedAt, "2026-12-15T00:00:10.000Z");
+    },
+  );
+}
+
 export default function verifyWebProjectionParsersPbt() {
   verifyParsersXmlRoundtripAndFuzz();
   verifyStreamProjectionConservationAndRewind();
   verifyDeOaAttentionAndSidebarInvariants();
   verifyWorkflowLayoutDiffAndIme();
+  verifyStreamFencingAndWorkflowVersionMerge();
 }

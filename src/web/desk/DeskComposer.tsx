@@ -19,7 +19,7 @@ import {
 } from "../../contracts/index.js";
 import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
 import type { DockedTodoProjection } from "../state/desk-view-model.js";
-import { VISION_DISABLED_TOOLTIP } from "../state/image-normalizer.js";
+import { dedupeAttachmentShas, VISION_DISABLED_TOOLTIP } from "../state/image-normalizer.js";
 import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
 import {
   applySlashSkillCompletion,
@@ -56,6 +56,7 @@ export interface DeskComposerProps {
   readonly onCompositionStart: () => void;
   readonly onCompositionEnd: () => void;
   readonly onChangeDraft: (text: string) => void;
+  readonly onClearDraftForThread?: ((threadId: string) => void) | undefined;
   readonly onRefreshSkills?: (() => void) | undefined;
   readonly onRemoveQuote: (quoteId: string) => void;
   readonly onClearQuotes: () => void;
@@ -318,6 +319,10 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isPastingRef = useRef(false);
   const lastSkillRefreshAtRef = useRef(0);
+  const activeThreadRef = useRef(props.activeThreadId);
+  activeThreadRef.current = props.activeThreadId;
+  const draftRef = useRef(props.draft);
+  draftRef.current = props.draft;
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
@@ -327,7 +332,8 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
     supportsVision: props.supportsVision === true,
     onUploadAttachment: props.onUploadAttachment,
     onAppendSvgText: (svgText) => {
-      const next = props.draft ? `${props.draft}\n${svgText}` : svgText;
+      const cur = draftRef.current;
+      const next = cur ? `${cur}\n${svgText}` : svgText;
       props.onChangeDraft(next);
     },
   });
@@ -376,12 +382,14 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
 
   const readyAttachmentShas = useMemo(
     () =>
-      attachmentCtl.items
-        .filter(
-          (it): it is typeof it & { readonly sha256: string } =>
-            it.status === "ready" && Boolean(it.sha256),
-        )
-        .map((it) => it.sha256),
+      dedupeAttachmentShas(
+        attachmentCtl.items
+          .filter(
+            (it): it is typeof it & { readonly sha256: string } =>
+              it.status === "ready" && Boolean(it.sha256),
+          )
+          .map((it) => it.sha256),
+      ),
     [attachmentCtl.items],
   );
   const hasUploadingAttachment = useMemo(
@@ -398,20 +406,21 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
     ) {
       return;
     }
-    const savedDraft = props.draft;
-    props.onChangeDraft("");
-    setCursorPos(0);
-    setSlashDismissed(false);
+    const submitThreadId = props.activeThreadId;
     const submitOpts: { mode?: "steer"; attachments?: readonly string[] } = {
       ...(effectiveSteer ? { mode: "steer" as const } : {}),
       ...(readyAttachmentShas.length > 0 ? { attachments: readyAttachmentShas } : {}),
     };
     const ok = await props.onSubmit(composed, submitOpts);
-    if (ok) {
+    if (!ok) return;
+    if (activeThreadRef.current === submitThreadId) {
+      props.onChangeDraft("");
+      setCursorPos(0);
+      setSlashDismissed(false);
       props.onClearQuotes();
       attachmentCtl.clearAll();
     } else {
-      props.onChangeDraft(savedDraft);
+      props.onClearDraftForThread?.(submitThreadId);
     }
   };
 
