@@ -44,6 +44,7 @@ export function createService({
   externalTape,
   traceDir,
   globalSkillsDir,
+  builtinSkillsDir,
 }: {
   dbPath: string;
   accessToken: string;
@@ -51,6 +52,7 @@ export function createService({
   externalTape?: ExternalTapeResolver;
   traceDir?: string | null;
   globalSkillsDir?: string | null;
+  builtinSkillsDir?: string | null;
 }) {
   const ep = httpEndpoints;
   if (
@@ -70,6 +72,7 @@ export function createService({
     const skillRuntime = createSkillRuntime({
       env,
       ...(globalSkillsDir !== undefined ? { globalSkillsDir } : {}),
+      ...(builtinSkillsDir !== undefined ? { builtinSkillsDir } : {}),
     });
     const turnDriver = createAgentTurnDriver({
       env,

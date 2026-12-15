@@ -247,7 +247,12 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
       addSelections(caseMap, ["trace-replay"], `改动 ${file}`, allCaseSet);
     }
     if (/skill/.test(file)) {
-      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
+      addSelections(
+        caseMap,
+        ["skill-v0-benchmark", "todo-and-slash-skills"],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     }
     if (/tool-catalog|domain|ports|http|index/.test(file)) {
       addSelections(
@@ -260,6 +265,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "receipt-and-ask-relay",
           "skill-v0-benchmark",
           "snapshot-isolation-and-merge",
+          "todo-and-slash-skills",
           "workflow-arena-and-tdd",
           "workflow-predecessor-seeding",
           "workspace-and-escalation",
@@ -355,9 +361,19 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/skill/.test(file)) {
-      addSelections(pbtMap, ["skill-v0-invariants"], `改动 ${file}`, allPbtSet);
-      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
+    } else if (/skill|todo/.test(file)) {
+      addSelections(
+        pbtMap,
+        ["skill-v0-invariants", "todo-and-slash-skills-invariants"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
+      addSelections(
+        caseMap,
+        ["skill-v0-benchmark", "todo-and-slash-skills"],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     } else if (/settlement-policy/.test(file)) {
       addSelections(
         pbtMap,
@@ -600,9 +616,19 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/skill/.test(file)) {
-      addSelections(pbtMap, ["skill-v0-invariants"], `改动 ${file}`, allPbtSet);
-      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
+    } else if (/skill|todo/.test(file)) {
+      addSelections(
+        pbtMap,
+        ["skill-v0-invariants", "todo-and-slash-skills-invariants"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
+      addSelections(
+        caseMap,
+        ["skill-v0-benchmark", "todo-and-slash-skills"],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     } else if (/receipt-tools/.test(file)) {
       addSelections(formalMap, ["ask-relay"], `改动 ${file}`, allFormalSet);
       addSelections(pbtMap, ["subagent-attenuation-invariants"], `改动 ${file}`, allPbtSet);
@@ -803,9 +829,19 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/skill/.test(file)) {
-      addSelections(pbtMap, ["skill-v0-invariants"], `改动 ${file}`, allPbtSet);
-      addSelections(caseMap, ["skill-v0-benchmark"], `改动 ${file}`, allCaseSet);
+    } else if (/skill|todo/.test(file)) {
+      addSelections(
+        pbtMap,
+        ["skill-v0-invariants", "todo-and-slash-skills-invariants"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
+      addSelections(
+        caseMap,
+        ["skill-v0-benchmark", "todo-and-slash-skills"],
+        `改动 ${file}`,
+        allCaseSet,
+      );
     } else if (/workflow-runner|workflow-settlement/.test(file)) {
       addSelections(
         pbtMap,

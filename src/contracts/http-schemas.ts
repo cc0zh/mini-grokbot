@@ -17,6 +17,7 @@ import {
   userMessageSchema,
   workerSessionSchema,
 } from "./domain.js";
+import { publicSkillMetaSchema } from "./skill-schemas.js";
 import { workflowPresetIdSchema, workflowRunSummarySchema } from "./workflow-schemas.js";
 import {
   stageLoopViewSchema as baseStageLoopViewSchema,
@@ -75,6 +76,7 @@ export const deskSessionSnapshotSchema = z.strictObject({
   subagents: z.array(stageSubagentSummarySchema).default([]),
   attentionItems: z.array(attentionItemSchema),
   latestRun: runSchema.nullable(),
+  availableSkills: z.array(publicSkillMetaSchema).default([]),
   contextTelemetry: deskContextTelemetrySchema.optional(),
   eventCursor: cursor,
   eventEpoch: id,

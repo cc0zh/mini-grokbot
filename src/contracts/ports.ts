@@ -32,10 +32,16 @@ import type {
   ActivateSkillResult,
   DiscoveredSkillMeta,
   FrozenSkillCatalog,
+  PublicSkillMeta,
 } from "./skill-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "./workflow-schemas.js";
-import type { SnapshotSandboxMode, TaskLifecycleMode } from "./workspace-schemas.js";
+import type {
+  SnapshotSandboxMode,
+  TaskLifecycleMode,
+  TodoWriteInput,
+  TodoWriteResult,
+} from "./workspace-schemas.js";
 
 export function escapePromptData(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -183,6 +189,10 @@ export interface SkillRuntimePort {
     resourcePath?: string;
     activatedGlobalSkillDirs: Set<string>;
   }): ActivateSkillResult;
+  listSessionSkills?(input: {
+    plane: "control" | "data";
+    workspaceRoot: string | null;
+  }): readonly PublicSkillMeta[];
 }
 
 export interface ControlPlaneToolHandlers {
@@ -263,6 +273,7 @@ export interface DataPlaneToolHandlers {
   memoryRead(input: { id: string }): unknown;
   inspectReceipt?(input: InspectReceiptInput): unknown;
   activateSkill?(input: ActivateSkillInput): ActivateSkillResult;
+  todoWrite?(input: TodoWriteInput): TodoWriteResult;
   ask?(input: WorkerAskInput): {
     accepted: boolean;
     route: "secretary_relay" | "human_attention";

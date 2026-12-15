@@ -76,6 +76,7 @@ export interface ToolCatalogEntry {
   readonly controlPlaneGroup?: ControlPlaneToolGroup;
   readonly capabilityPack?: CapabilityPackId;
   readonly workerBuiltIn?: boolean;
+  readonly coworkerOnly?: boolean;
   readonly workerScopePolicy?: WorkerScopeToolPolicy;
   readonly delegatedPolicy?: DelegatedTrustToolPolicy;
   readonly fileAccess?: "read" | "write";
@@ -402,6 +403,18 @@ export const TOOL_CATALOG = Object.freeze({
     detailField: "name",
     workerBuiltIn: true,
     delegatedPolicy: "allow",
+  }),
+  todo_write: Object.freeze({
+    id: "todo_write",
+    label: "更新任务清单",
+    risk: "control",
+    executionMode: "parallel",
+    progressPhrase: "正在更新任务清单",
+    workerBuiltIn: true,
+    coworkerOnly: true,
+    delegatedPolicy: "allow",
+    maxCallerDepth: 1,
+    allowedAgentTypes: ["general", "worker", "reviewer", "tester"] as const,
   }),
 } satisfies Record<string, ToolCatalogEntry>);
 

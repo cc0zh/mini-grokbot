@@ -434,14 +434,24 @@ function verifyDeOaAttentionAndSidebarInvariants() {
       );
       assert.equal(sidebar.activeTopics[0].unreadCount, 1);
 
-      // Idle single-turn session hides docked Todo bar.
+      // Completed todos remain visible for ProgressTracker's 2.5s settle-to-summary UX; empty todos hide it.
       const idleTodo = projectDockedTodoTracker({
         workflows: [],
         taskMeta: { todos: [{ id: "1", text: "done step", status: "done" }] },
         workerState: "done",
         subagents: [],
       });
-      assert.equal(idleTodo.visible, false);
+      assert.equal(idleTodo.visible, true);
+      assert.equal(idleTodo.mode, "completed");
+      assert.equal(idleTodo.statusSummary, "✓ 已完成 1/1");
+
+      const emptyTodo = projectDockedTodoTracker({
+        workflows: [],
+        taskMeta: { todos: [] },
+        workerState: "done",
+        subagents: [],
+      });
+      assert.equal(emptyTodo.visible, false);
 
       // Active workflow hides duplicate docked Todo bar (progress lives inside InlineWorkflowBlock).
       const wfTodo = projectDockedTodoTracker({

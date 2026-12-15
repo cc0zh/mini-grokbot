@@ -27,6 +27,7 @@ export type ToolGateDenialCode =
   | "mutation_budget_exceeded"
   | "readonly_sandbox_write_forbidden"
   | "caller_depth_forbidden"
+  | "coworker_only_tool_forbidden"
   | "agent_type_tool_forbidden"
   | "write_scope_forbidden"
   | "workflow_nested_spawn_forbidden";
@@ -60,6 +61,7 @@ const DENIAL_CODES = new Set<string>([
   "mutation_budget_exceeded",
   "readonly_sandbox_write_forbidden",
   "caller_depth_forbidden",
+  "coworker_only_tool_forbidden",
   "agent_type_tool_forbidden",
   "write_scope_forbidden",
   "workflow_nested_spawn_forbidden",
@@ -86,6 +88,7 @@ const DENIAL_FORMATTERS: Readonly<
   readonly_sandbox_write_forbidden: (t, s) =>
     `Tool "${t}" performs writes and is blocked in readonly_shared sandbox mode${s}.`,
   caller_depth_forbidden: (t, s) => `Tool "${t}" is forbidden at caller depth${s}.`,
+  coworker_only_tool_forbidden: (t, s) => `Tool "${t}" is restricted to resident coworkers${s}.`,
   agent_type_tool_forbidden: (t, s) => `Tool "${t}" is forbidden for agent_type${s}.`,
   write_scope_forbidden: (t, s) => `Tool "${t}" target path falls outside allowed writeScope${s}.`,
   workflow_nested_spawn_forbidden: (t, s) =>
@@ -341,6 +344,13 @@ export const RoleToolPolicy = Object.freeze({
           );
     if (!baseDecision.allowed) return baseDecision;
     if (input.sessionKind !== "secretary") {
+      if (meta?.coworkerOnly === true && input.sessionKind !== "coworker") {
+        return {
+          allowed: false,
+          code: "coworker_only_tool_forbidden",
+          detail: `sessionKind=${input.sessionKind}`,
+        };
+      }
       const roleDecision = evaluateAgentTypeAndWorkflowPolicy(
         meta,
         input.args,

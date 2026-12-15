@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { AttentionItem, DeskTopicView } from "../contracts/index.js";
+import type { AttentionItem, DeskTopicView, PublicSkillMeta } from "../contracts/index.js";
 import { ContextInspector } from "./desk/ContextInspector.js";
 import { DeskComposer } from "./desk/DeskComposer.js";
 import { DeskTopbar } from "./desk/DeskTopbar.js";
@@ -23,6 +23,7 @@ const NEXT_THEME: Readonly<Record<ThemeMode, ThemeMode>> = {
 };
 
 const EMPTY_TOPICS: readonly DeskTopicView[] = [];
+const EMPTY_SKILLS: readonly PublicSkillMeta[] = [];
 
 export function CommandDeskApp({
   request,
@@ -374,6 +375,7 @@ export function CommandDeskApp({
               sending={store.sending}
               isThreadRunning={isThreadRunning}
               todoProjection={store.todoProjection}
+              availableSkills={store.session?.availableSkills ?? EMPTY_SKILLS}
               composerTargetDecision={store.attention.composerTargetDecision}
               contextTelemetry={store.contextTelemetry}
               hasCommittedMessages={(store.session?.messages.length ?? 0) > 0}
@@ -381,6 +383,9 @@ export function CommandDeskApp({
               onCompositionStart={draftCtl.onCompositionStart}
               onCompositionEnd={draftCtl.onCompositionEnd}
               onChangeDraft={draftCtl.setDraft}
+              onRefreshSkills={() => {
+                void store.refreshSessionOnly(activeThreadId);
+              }}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
               onSelectTopic={selectTopic}

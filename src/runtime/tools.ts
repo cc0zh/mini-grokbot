@@ -7,14 +7,18 @@ import {
   SECRETARY_TOOL_SET,
   type SessionKind,
   TOOL_CATALOG,
+  type TodoWriteInput,
+  type TodoWriteResult,
   type ToolHandlerMap,
   type ToolId,
+  todoWriteInputSchema,
   type WorkerToolId,
 } from "../contracts/index.js";
 import type {
   TopicCapabilityRegistry,
   WorkerToolResolutionOptions,
 } from "../governance/capabilities.js";
+import { TodoPolicy } from "../governance/todo-policy.js";
 import type { ToolRisk } from "../governance/tool-gate.js";
 import {
   MEMORY_TOOL_SCHEMAS,
@@ -95,6 +99,7 @@ interface RuntimeToolBinding {
 
 const webSearchToolArgs = z.strictObject({ query: z.string().min(1) });
 const webFetchToolArgs = z.strictObject({ url: z.string().min(1) });
+const todoWriteToolSchema = z.toJSONSchema(todoWriteInputSchema, { io: "input" });
 
 const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freeze({
   create_topic: Object.freeze({
@@ -325,6 +330,32 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     parameters: SKILL_TOOL_SCHEMAS.activateSkill,
     prepareArguments: SKILL_TOOL_PARSERS.activateSkill,
     execute: (context: AnyToolContext, args: unknown) => runActivateSkillTool(context, args),
+  }),
+  todo_write: Object.freeze({
+    description:
+      "全量替换当前驻场同事的任务清单（最多 10 条、单条 <=120 字，支持传 [] 清空）。规则：(1) 1-2 步简单问答、单文件小改或纯只读检索禁止调用；(2) >=3 步复杂任务必须在首轮与第一个实质读/执行工具同批并行发出，不单独耗费规划轮次，推进中按实情更新进度，严禁将未完成项标为 done。",
+    parameters: todoWriteToolSchema,
+    prepareArguments: (args: unknown): TodoWriteInput => ({
+      todos: TodoPolicy.normalizeTodoWriteInput(args),
+    }),
+    async execute(context: AnyToolContext, args: unknown) {
+      await context.beforeToolExecution?.("todo_write");
+      const todos = TodoPolicy.normalizeTodoWriteInput(args);
+      const fn = context.toolHandlers?.todo_write;
+      const result: TodoWriteResult = fn
+        ? ((await fn({ todos })) as TodoWriteResult)
+        : {
+            ok: false,
+            todos: [],
+            summary: "todo_write handler not configured",
+            code: "todo_write_not_configured",
+          };
+      return {
+        content: [{ type: "text" as const, text: result.summary }],
+        details: result,
+        isError: result.ok === false,
+      };
+    },
   }),
 });
 

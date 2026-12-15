@@ -7,7 +7,9 @@ import {
   MAX_NODE_SKILLS,
   MAX_SKILL_BODY_CHARS,
   MAX_SKILL_DESCRIPTION_CHARS,
+  type PublicSkillMeta,
   type SkillDiscoveryDiagnostic,
+  type SkillOrigin,
   skillNameSchema,
   tokenizeMemoryText,
 } from "../contracts/index.js";
@@ -17,6 +19,7 @@ export type SkillFrontmatterParseResult =
       readonly ok: true;
       readonly name: string;
       readonly description: string;
+      readonly manualOnly: boolean;
       readonly body: string;
     }
   | {
@@ -374,10 +377,15 @@ function parseSkillFrontmatter(
       message: "Skill frontmatter must include a non-empty description",
     };
   }
+  const rawDisableModel = (parsedFields.fields["disable-model-invocation"] ?? "")
+    .trim()
+    .toLowerCase();
+  const manualOnly = rawDisableModel === "true";
   return {
     ok: true,
     name: validName.data,
     description,
+    manualOnly,
     body: lines
       .slice(closeIdx + 1)
       .join("\n")
@@ -417,9 +425,26 @@ function formatSkillCatalogXml(skills: readonly DiscoveredSkillMeta[]): string {
   return `<available_skills>\n${lines.join("\n")}\n</available_skills>`;
 }
 
+const SKILL_ORIGIN_OVERRIDE_PRIORITY: Readonly<Record<SkillOrigin, number>> = Object.freeze({
+  repo: 3,
+  global: 2,
+  builtin: 1,
+});
+
+const SKILL_ORIGIN_BUDGET_ORDER: Readonly<Record<SkillOrigin, number>> = Object.freeze({
+  repo: 0,
+  builtin: 1,
+  global: 2,
+});
+
 function compareSkillCatalogEntry(a: DiscoveredSkillMeta, b: DiscoveredSkillMeta): number {
-  if (a.origin !== b.origin) return a.origin === "repo" ? -1 : 1;
+  const orderDiff = SKILL_ORIGIN_BUDGET_ORDER[a.origin] - SKILL_ORIGIN_BUDGET_ORDER[b.origin];
+  if (orderDiff !== 0) return orderDiff;
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+function shouldOverrideSkillOrigin(existing: SkillOrigin, incoming: SkillOrigin): boolean {
+  return SKILL_ORIGIN_OVERRIDE_PRIORITY[incoming] > SKILL_ORIGIN_OVERRIDE_PRIORITY[existing];
 }
 
 function dedupAndSortSkills(
@@ -430,13 +455,23 @@ function dedupAndSortSkills(
     const normalized: DiscoveredSkillMeta = {
       ...item,
       description: normalizeSkillDescription(item.description),
+      manualOnly: Boolean(item.manualOnly),
     };
     const existing = byName.get(normalized.name);
-    if (!existing || (existing.origin === "global" && normalized.origin === "repo")) {
+    if (!existing || shouldOverrideSkillOrigin(existing.origin, normalized.origin)) {
       byName.set(normalized.name, normalized);
     }
   }
   return [...byName.values()].sort(compareSkillCatalogEntry);
+}
+
+function toPublicSkillList(discovered: readonly DiscoveredSkillMeta[]): PublicSkillMeta[] {
+  return dedupAndSortSkills(discovered).map((skill) => ({
+    name: skill.name,
+    description: skill.description,
+    origin: skill.origin,
+    manualOnly: Boolean(skill.manualOnly),
+  }));
 }
 
 function buildSkillCatalog(
@@ -449,25 +484,32 @@ function buildSkillCatalog(
       ? Math.max(0, Math.floor(rawBudget))
       : DEFAULT_SKILL_CATALOG_BUDGET_TOKENS;
   const sorted = dedupAndSortSkills(discovered);
-  const selected: DiscoveredSkillMeta[] = [];
+  const autoDiscoverable = sorted.filter((skill) => !skill.manualOnly);
+  const manualOnlySkills = sorted.filter((skill) => Boolean(skill.manualOnly));
+  const selectedAuto: DiscoveredSkillMeta[] = [];
   let availableSkillsXml = "";
   let totalTokens = 0;
 
-  for (const skill of sorted) {
-    const candidateList = [...selected, skill];
+  for (const skill of autoDiscoverable) {
+    const candidateList = [...selectedAuto, skill];
     const candidateXml = formatSkillCatalogXml(candidateList);
     const candidateTokens = estimateSkillIndexTokens(candidateXml);
     if (candidateTokens > budgetTokens) break;
-    selected.push(skill);
+    selectedAuto.push(skill);
     availableSkillsXml = candidateXml;
     totalTokens = candidateTokens;
   }
 
+  const skills =
+    manualOnlySkills.length > 0
+      ? [...selectedAuto, ...manualOnlySkills].sort(compareSkillCatalogEntry)
+      : selectedAuto;
+
   return {
-    skills: selected,
+    skills,
     availableSkillsXml,
     totalTokens,
-    omittedCount: sorted.length - selected.length,
+    omittedCount: autoDiscoverable.length - selectedAuto.length,
   };
 }
 
@@ -543,6 +585,9 @@ export const SkillPolicy = Object.freeze({
   normalizeSkillDescription,
   estimateSkillIndexTokens,
   formatSkillCatalogXml,
+  dedupAndSortSkills,
+  toPublicSkillList,
+  shouldOverrideSkillOrigin,
   buildSkillCatalog,
   parseLeadingSkillInvocations,
   mergeSkillNames,

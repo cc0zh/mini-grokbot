@@ -10,12 +10,14 @@ import {
   mintEpochFenceToken,
   type ReplyWorkerAskInput,
   type SpawnSubagentInput,
+  type TodoWriteInput,
   type ToolHandlerMap,
   type Topic,
   type WorkerAskInput,
   type WorkerSession,
 } from "../contracts/index.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
+import { TodoPolicy } from "../governance/todo-policy.js";
 import {
   dismissCoworkerOp,
   dispatchWorker,
@@ -491,6 +493,35 @@ export function buildDataPlaneToolBindings(
         input: args,
         fence: workerFence,
       }),
+    todoWrite: (args) => {
+      const normalized = TodoPolicy.normalizeTodoWriteInput(args);
+      const updated = ctx.store.fencedTransaction(workerFence, () => {
+        ctx.store.tasks.ensure({
+          taskId: worker.id,
+          originSessionId: parentThreadId,
+          originText: worker.name,
+        });
+        return ctx.store.tasks.update([], worker.id, { todos: normalized });
+      });
+      if (!updated.committed) {
+        return {
+          ok: false,
+          todos: [],
+          summary: "Skipped todo update due to stale epoch",
+          code: "stale_epoch",
+        };
+      }
+      ctx.emitUpdate("worker_updated", {
+        topicId: topic.id,
+        threadId: worker.id,
+        workerSessionId: worker.id,
+      });
+      return {
+        ok: true,
+        todos: normalized,
+        summary: TodoPolicy.formatTodoWriteSummary(normalized),
+      };
+    },
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
@@ -514,6 +545,7 @@ export function buildDataPlaneToolBindings(
     activate_skill: (raw) => handlers.activateSkill?.(raw as ActivateSkillInput),
     ask: (raw) => handlers.ask?.(raw as WorkerAskInput),
     spawn_subagent: (raw) => handlers.spawnSubagent?.(raw as SpawnSubagentInput),
+    todo_write: (raw) => handlers.todoWrite?.(raw as TodoWriteInput),
   });
 
   return { handlers, toolHandlers };

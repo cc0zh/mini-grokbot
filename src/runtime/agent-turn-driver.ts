@@ -251,6 +251,7 @@ function bindGatedTurnTools(params: {
       ? toolSpec.executionRootDir
       : toolSpec.topic.workspacePath;
   const toolOptions: WorkerToolResolutionOptions = {
+    ...(toolSpec.sessionKind !== undefined ? { sessionKind: toolSpec.sessionKind } : {}),
     ...(toolSpec.sandboxMode !== undefined ? { sandboxMode: toolSpec.sandboxMode } : {}),
     ...(toolSpec.callerDepth !== undefined ? { callerDepth: toolSpec.callerDepth } : {}),
     ...(toolSpec.allowedPacks !== undefined ? { allowedPacks: toolSpec.allowedPacks } : {}),

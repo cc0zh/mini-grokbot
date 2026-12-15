@@ -154,6 +154,7 @@ async function verifyBudgetAndPosition2Stability(root, fixture) {
     dbPath,
     accessToken: token,
     globalSkillsDir: globalBudget,
+    builtinSkillsDir: null,
     env: {
       ...process.env,
       ...fixture.env,
@@ -688,6 +689,7 @@ export default async function verifySkillV0Benchmark() {
     dbPath,
     accessToken: token,
     globalSkillsDir: globalSkillsMain,
+    builtinSkillsDir: null,
     env: {
       ...process.env,
       ...fixture.env,
