@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  attachmentParamsSchema,
+  deskAttachmentMetaSchema,
+  deskUploadAttachmentBodySchema,
+} from "./attachment-schemas.js";
 import { agentTypeSchema, contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
 import {
   createTopicBodySchema,
@@ -301,13 +306,39 @@ export const httpEndpoints = {
     request: { headers: privateHeaders, params: threadParams, body: null },
     json: { 200: deskSessionSnapshotSchema, ...commonErrors, 404: apiError("thread_not_found") },
   },
+  deskUploadAttachment: {
+    method: "POST",
+    path: "/api/v1/desk/attachments",
+    request: {
+      headers: privateHeaders,
+      params: null,
+      body: deskUploadAttachmentBodySchema.nullable(),
+    },
+    json: {
+      200: deskAttachmentMetaSchema,
+      400: apiError("invalid_request", "unsupported_image_format", "image_dimensions_exceeded"),
+      413: apiError("image_too_large"),
+      ...commonErrors,
+    },
+  },
+  deskGetAttachment: {
+    method: "GET",
+    path: "/api/v1/desk/attachments/:sha256",
+    request: { headers: privateHeaders, params: attachmentParamsSchema, body: null },
+    json: {
+      ...commonErrors,
+      400: apiError("invalid_request"),
+      404: apiError("attachment_not_found"),
+    },
+  },
   deskSendMessage: {
     method: "POST",
     path: "/api/v1/desk/sessions/:threadId/messages",
     request: { headers: privateHeaders, params: threadParams, body: deskSendMessageBodySchema },
     json: {
       200: deskSendMessageResponseSchema,
-      ...mutationErrors,
+      400: apiError("invalid_request", "attachment_not_found"),
+      ...commonErrors,
       404: apiError("thread_not_found"),
       409: apiError("thread_busy", "submission_conflict", "coworker_dismissed"),
     },

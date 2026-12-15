@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { z } from "zod";
-import type { httpEndpoints } from "../contracts/index.js";
+import type { AttachmentCasPort, httpEndpoints } from "../contracts/index.js";
 import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { browseLocalDirectories } from "../state/workspace-browse.js";
@@ -10,23 +10,14 @@ import {
   editWorkspaceFile,
   isBoundWorkspaceDir,
   listWorkspaceTree,
-  previewWorkspaceFile,
-  readWorkspaceFileRange,
   resolveSafeWorkspacePath,
   scanWorkspaceManifest,
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
+import { canRoundTripJson, readProjectFileWithVision } from "./attachment-routes.js";
 
-const canRoundTripText = (text: string | undefined) =>
-  text === undefined || (!text.includes("\0") && !/\p{Surrogate}/u.test(text));
-
-export const canRoundTripJson = (value: unknown): boolean => {
-  if (typeof value === "string") return canRoundTripText(value);
-  if (Array.isArray(value)) return value.every(canRoundTripJson);
-  if (value && typeof value === "object") return Object.values(value).every(canRoundTripJson);
-  return true;
-};
+export { canRoundTripJson };
 
 function openInOsApp(absPath: string): void {
   if (process.platform === "win32") {
@@ -41,7 +32,7 @@ function openInOsApp(absPath: string): void {
   spawn(cmd, [absPath], { detached: true, stdio: "ignore" }).unref();
 }
 
-export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
+export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: AttachmentCasPort) {
   return {
     listProjectFiles: (_topicId: string, wp: string | null) =>
       isBoundWorkspaceDir(wp)
@@ -51,19 +42,16 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv) {
       topicId: string,
       wp: string | null,
       relPath: string,
-      options?: { offset?: number; limit?: number },
-    ) => {
-      if (!wp) return { ok: false, code: "workspace_not_bound" };
-      if (options?.offset !== undefined || options?.limit !== undefined) {
-        return readWorkspaceFileRange(wp, relPath, options);
-      }
-      const res = previewWorkspaceFile(wp, topicId, relPath);
-      if (res.ok && "content" in res.preview) {
-        const c = res.preview.content;
-        return { ...res, totalLines: c.length === 0 ? 0 : c.split(/\r?\n/).length };
-      }
-      return res;
-    },
+      options?: { offset?: number; limit?: number; supportsVision?: boolean },
+    ) =>
+      readProjectFileWithVision({
+        topicId,
+        wp,
+        relPath,
+        env,
+        attachmentCas,
+        options,
+      }),
     writeProjectFile: (_topicId: string, wp: string | null, relPath: string, content: string) =>
       wp ? writeWorkspaceFile(wp, relPath, content) : { ok: false, code: "workspace_not_bound" },
     editProjectFile: (

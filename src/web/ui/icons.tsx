@@ -45,7 +45,8 @@ export type IconName =
   | "terminal"
   | "sparkles"
   | "archive"
-  | "copy";
+  | "copy"
+  | "image";
 
 export interface IconProps {
   readonly name: IconName;
@@ -167,6 +168,11 @@ const ICON_PATHS: Readonly<Record<IconName, readonly string[]>> = {
   copy: [
     "M8.5 8.5h9a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 7 18v-8a1.5 1.5 0 0 1 1.5-1.5Z",
     "M5 15.5V6A1.5 1.5 0 0 1 6.5 4.5h9",
+  ],
+  image: [
+    "M4.5 5.5h15A1.5 1.5 0 0 1 21 7v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7a1.5 1.5 0 0 1 1.5-1.5Z",
+    "M8.5 10.2a1.2 1.2 0 1 0 0-2.4 1.2 1.2 0 0 0 0 2.4Z",
+    "m21 15.5-4.8-4.5L7 18.5",
   ],
 };
 

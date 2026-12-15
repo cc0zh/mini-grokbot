@@ -2,13 +2,16 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   Api,
   AssistantMessage,
+  ImageContent,
   ProviderId,
+  TextContent,
   ToolCall,
   ToolResultMessage,
   Usage,
   UserMessage,
 } from "@earendil-works/pi-ai";
 import {
+  ATTACHMENT_TAG_SOURCE,
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
   DESK_UPDATES_CLOSE_TAG,
@@ -18,6 +21,7 @@ import {
   type DiscoveredSkillMeta,
   escapePromptData,
   estimateTextTokens,
+  MAX_MESSAGE_ATTACHMENTS,
   type MemoryCompactionDistillRequest,
   type MemoryItem,
   type MemorySummaryItem,
@@ -25,8 +29,10 @@ import {
   SECRETARY_TOOL_IDS,
   type StaleReadNotice,
   type ToolReceiptReplayRow,
+  type VisionHydrationOptions,
 } from "../contracts/index.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
+import { ImagePolicy } from "../governance/image-policy.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import {
@@ -70,8 +76,75 @@ const DEFAULT_HISTORY_MODEL: HistoryModelMeta = {
   id: "history",
 };
 
-function makeUserMsg(text: string, timestamp: number): UserMessage {
-  return { role: "user", content: [{ type: "text", text }], timestamp };
+export function hydrateUserMessageContent(
+  text: string,
+  vision?: VisionHydrationOptions,
+): (TextContent | ImageContent)[] {
+  if (!vision || !text.includes("[attachment:")) {
+    return [{ type: "text", text }];
+  }
+  const seen = new Set<string>();
+  const images: ImageContent[] = [];
+  const tagRe = new RegExp(ATTACHMENT_TAG_SOURCE, "gi");
+  const nextText = text.replace(tagRe, (_full, rawSha: string) => {
+    const sha = rawSha.toLowerCase();
+    if (!vision.supportsVision) return ImagePolicy.formatOmittedAttachmentNotice(sha);
+    const rec = vision.attachmentCas?.get(sha);
+    if (!rec) return ImagePolicy.formatOmittedAttachmentNotice(sha);
+    if (!seen.has(sha) && images.length < MAX_MESSAGE_ATTACHMENTS) {
+      seen.add(sha);
+      images.push({
+        type: "image",
+        mimeType: rec.mimeType,
+        data: Buffer.from(rec.bytes).toString("base64"),
+      });
+    }
+    return ImagePolicy.formatAttachmentTag(sha);
+  });
+  return [{ type: "text", text: nextText }, ...images];
+}
+
+function hydrateReplayReceiptContent(
+  row: ToolReceiptReplayRow,
+  vision?: VisionHydrationOptions,
+): (TextContent | ImageContent)[] {
+  const textPart: TextContent = { type: "text", text: row.replayText };
+  if (!vision?.supportsVision || row.folded || !row.ok) return [textPart];
+  if (!row.replayText.includes('"visionInjected":true')) return [textPart];
+  try {
+    const parsed = JSON.parse(row.replayText) as {
+      kind?: unknown;
+      visionInjected?: unknown;
+      casSha256?: unknown;
+    };
+    if (
+      parsed.kind !== "image" ||
+      parsed.visionInjected !== true ||
+      typeof parsed.casSha256 !== "string"
+    ) {
+      return [textPart];
+    }
+    const rec = vision.attachmentCas?.get(parsed.casSha256);
+    if (!rec) return [textPart];
+    return [
+      textPart,
+      {
+        type: "image",
+        mimeType: rec.mimeType,
+        data: Buffer.from(rec.bytes).toString("base64"),
+      },
+    ];
+  } catch {
+    return [textPart];
+  }
+}
+
+function makeUserMsg(
+  text: string,
+  timestamp: number,
+  vision?: VisionHydrationOptions,
+): UserMessage {
+  return { role: "user", content: hydrateUserMessageContent(text, vision), timestamp };
 }
 
 function makeAssistantMsg(
@@ -106,6 +179,7 @@ function appendReplayReceiptsForRun(
   out: AgentMessage[],
   receipts: readonly ToolReceiptReplayRow[],
   modelMeta: HistoryModelMeta,
+  vision?: VisionHydrationOptions,
 ): void {
   for (const r of receipts) {
     const rts = Number.isFinite(Date.parse(r.createdAt)) ? Date.parse(r.createdAt) : 0;
@@ -131,7 +205,7 @@ function appendReplayReceiptsForRun(
       role: "toolResult",
       toolCallId: callId,
       toolName: r.toolName,
-      content: [{ type: "text", text: r.replayText }],
+      content: hydrateReplayReceiptContent(r, vision),
       isError: !r.ok,
       timestamp: rts,
     };
@@ -178,9 +252,10 @@ function appendOrphanReplayForUserMessage(
   orphanReceipts: readonly ToolReceiptReplayRow[] | undefined,
   fallbackTs: number,
   modelMeta: HistoryModelMeta,
+  vision?: VisionHydrationOptions,
 ): void {
   if (!orphanReceipts?.length) return;
-  appendReplayReceiptsForRun(out, orphanReceipts, modelMeta);
+  appendReplayReceiptsForRun(out, orphanReceipts, modelMeta, vision);
   const lastIso = orphanReceipts.at(-1)?.createdAt;
   const parsedTs = lastIso ? Date.parse(lastIso) : Number.NaN;
   const endTs = Number.isFinite(parsedTs) ? parsedTs : fallbackTs;
@@ -193,6 +268,7 @@ function buildNativeHistoryMessages(input: {
   omittedCount: number;
   replayReceipts?: readonly ToolReceiptReplayRow[];
   model?: HistoryModelMeta;
+  vision?: VisionHydrationOptions;
 }): AgentMessage[] {
   const modelMeta = input.model ?? DEFAULT_HISTORY_MODEL;
   const out: AgentMessage[] = [];
@@ -206,7 +282,7 @@ function buildNativeHistoryMessages(input: {
           typeof prev.content === "string"
             ? prev.content
             : prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
-        out[out.length - 1] = makeUserMsg(`${prevText}\n\n${text}`, prev.timestamp);
+        out[out.length - 1] = makeUserMsg(`${prevText}\n\n${text}`, prev.timestamp, input.vision);
       } else if (prev.role === "assistant" && !prev.content.some((p) => p.type === "toolCall")) {
         const prevText = prev.content.map((p) => (p.type === "text" ? p.text : "")).join("");
         out[out.length - 1] = makeAssistantMsg(`${prevText}\n\n${text}`, prev.timestamp, modelMeta);
@@ -216,7 +292,9 @@ function buildNativeHistoryMessages(input: {
       return;
     }
     out.push(
-      role === "user" ? makeUserMsg(text, timestamp) : makeAssistantMsg(text, timestamp, modelMeta),
+      role === "user"
+        ? makeUserMsg(text, timestamp, input.vision)
+        : makeAssistantMsg(text, timestamp, modelMeta),
     );
   };
 
@@ -242,11 +320,12 @@ function buildNativeHistoryMessages(input: {
         indexedReceipts?.orphanByInputMsg.get(msg.id),
         ts,
         modelMeta,
+        input.vision,
       );
     } else {
       const runReceipts = msg.runId ? indexedReceipts?.byAssistantRun.get(msg.runId) : undefined;
       if (runReceipts?.length) {
-        appendReplayReceiptsForRun(out, runReceipts, modelMeta);
+        appendReplayReceiptsForRun(out, runReceipts, modelMeta, input.vision);
       }
       pushMessage("assistant", stripLeadingThinkBlocks(msg.text), ts);
     }
@@ -281,6 +360,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 - 运行中改向优先用 steer_worker：若目标 Worker 当前处于 running 状态需要补充要求、纠偏或中场改向，优先调用 steer_worker(workerSessionId, instruction) 将新指令直接注入运行中会话，严禁动辄 stop_worker 后重派新 Worker。
 - 调用 dispatch_worker 时，提供 brief（≤30 字的一句话人话意图）和 prompt（忠实转达任务目标、消解后的上下文与硬约束；未通过回执看见仓库实证前，不替数据面预写代码级微观实现）。省略 requiresApproval 以遵循主题的 autoDispatch 策略；高风险或不可逆变更显式设 requiresApproval: true。
 - 若 <available_skills> 列出了匹配任务的可复用技能，可在 dispatch_worker / dispatch_workflow 中通过 skills 参数显式指派技能名列表。
+- 当用户消息带有 [attachment: <sha256>] 且任务需驻场同事看图处理时，在 dispatch_worker 或 steer_worker 的 attachments 参数中原样填入该 64 位 sha256 透传原图，切勿仅靠文字猜测画面细节。
 - 如需取消或恢复工作流，可从 <desk-situation> 中的 <workflow id="..." status="..." stoppedByUser="..." /> 读取 workflow id 调用 cancel_workflow / resume_workflow；若 stoppedByUser="true"，严禁擅自重跑或恢复。
 - 派活前先查看目标 <topic ... coworkers="N/5"> 在编名额：若同主题驻场同事已达上限（5/5），优先复用已有 idle/done 同事，或经用户确认后调用 dismiss_coworker 释放名额再新开。
 
@@ -438,6 +518,7 @@ export interface PromptEnvelopeSpec {
   readonly contextWindow: number;
   readonly historyTokenBudgetOverride?: number;
   readonly model?: HistoryModelMeta;
+  readonly vision?: VisionHydrationOptions;
 }
 
 export interface AssembledPromptEnvelope {
@@ -513,6 +594,7 @@ export function assemblePromptEnvelope(spec: PromptEnvelopeSpec): AssembledPromp
     omittedCount: trimmed.historyOmitted,
     ...(spec.replayReceipts ? { replayReceipts: spec.replayReceipts } : {}),
     ...(spec.model ? { model: spec.model } : {}),
+    ...(spec.vision ? { vision: spec.vision } : {}),
   });
 
   const userPrompt = [stablePrefix, trimmed.historyBlock, promptMessage].filter(Boolean).join("\n");
@@ -568,6 +650,7 @@ export function buildSecretaryUserPrompt(input: {
   contextWindow: number;
   historyTokenBudgetOverride?: number;
   model?: HistoryModelMeta;
+  vision?: VisionHydrationOptions;
 }): {
   userPrompt: string;
   historyMessages: AgentMessage[];
@@ -613,6 +696,7 @@ export function buildSecretaryUserPrompt(input: {
       ? { historyTokenBudgetOverride: input.historyTokenBudgetOverride }
       : {}),
     ...(input.model ? { model: input.model } : {}),
+    ...(input.vision ? { vision: input.vision } : {}),
   });
 
   return {
@@ -662,6 +746,7 @@ export function buildWorkerUserPrompt(input: {
   contextWindow: number;
   historyTokenBudgetOverride?: number;
   model?: HistoryModelMeta;
+  vision?: VisionHydrationOptions;
 }): {
   userPrompt: string;
   historyMessages: AgentMessage[];
@@ -718,6 +803,7 @@ export function buildWorkerUserPrompt(input: {
       ? { historyTokenBudgetOverride: input.historyTokenBudgetOverride }
       : {}),
     ...(input.model ? { model: input.model } : {}),
+    ...(input.vision ? { vision: input.vision } : {}),
   });
 
   return {

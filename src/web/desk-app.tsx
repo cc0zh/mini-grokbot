@@ -192,6 +192,7 @@ export function CommandDeskApp({
         opts?: { mode?: "files_only" | "files_and_context" | "full" },
       ) => api.previewRewindCheckpoint(checkpointId, opts),
       onConfirmRewind: rewindToCheckpoint,
+      onFetchAttachmentBlob: (sha256: string) => api.fetchAttachmentBlob(sha256),
     }),
     [
       effectiveTopicId,
@@ -374,6 +375,7 @@ export function CommandDeskApp({
               quotes={quotes}
               sending={store.sending}
               isThreadRunning={isThreadRunning}
+              supportsVision={store.desk?.supportsVision ?? null}
               todoProjection={store.todoProjection}
               availableSkills={store.session?.availableSkills ?? EMPTY_SKILLS}
               composerTargetDecision={store.attention.composerTargetDecision}
@@ -389,6 +391,7 @@ export function CommandDeskApp({
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
               onSelectTopic={selectTopic}
+              onUploadAttachment={(payload) => api.uploadAttachment(payload)}
               onSubmit={store.submitComposer}
               onStopWorker={handleStopWorker}
               onSelectThread={selectThread}

@@ -562,16 +562,20 @@ export function useDeskStore(request: typeof fetch, credential: string) {
   );
 
   const submitComposer = useCallback(
-    async (rawText: string, options?: { mode?: "steer" }) => {
+    async (rawText: string, options?: { mode?: "steer"; attachments?: readonly string[] }) => {
       const text = rawText.trim();
-      if (!text || sending) return false;
+      const attachments = options?.attachments ?? [];
+      if ((!text && attachments.length === 0) || sending) return false;
       setSending(true);
       setBannerError("");
       setBlockedHint("");
       setBlockedCodes([]);
       try {
-        const targetDecision = options?.mode === "steer" ? null : attention.composerTargetDecision;
-        if (targetDecision) {
+        const targetDecision =
+          options?.mode === "steer" || attachments.length > 0
+            ? null
+            : attention.composerTargetDecision;
+        if (targetDecision && text) {
           await resolveAttentionAction(targetDecision, "resolve", text);
           return true;
         }
@@ -579,6 +583,7 @@ export function useDeskStore(request: typeof fetch, credential: string) {
         const res = await api.sendMessage(activeThreadId, {
           text,
           submissionId: makeSubmissionId(),
+          ...(attachments.length > 0 ? { attachments } : {}),
           ...(activeThreadId === "secretary" && effectiveTopicId
             ? { topicId: effectiveTopicId }
             : {}),

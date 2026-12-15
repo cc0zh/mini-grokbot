@@ -1,3 +1,4 @@
+import type { DeskAttachmentMeta, RasterImageMimeType } from "./attachment-schemas.js";
 import type {
   AgentType,
   ApprovalDispatchPayload,
@@ -173,6 +174,31 @@ export interface DispatchedWorkerRecord {
   prompt: string;
 }
 
+export interface AttachmentCasRecord {
+  readonly sha256: string;
+  readonly mimeType: RasterImageMimeType;
+  readonly width: number;
+  readonly height: number;
+  readonly byteLength: number;
+  readonly bytes: Uint8Array;
+}
+
+export interface AttachmentCasPort {
+  putVerifiedImage(input: {
+    readonly bytes: Uint8Array;
+    readonly mimeType: RasterImageMimeType;
+    readonly width: number;
+    readonly height: number;
+  }): DeskAttachmentMeta;
+  get(sha256: string): AttachmentCasRecord | null;
+  has(sha256: string): boolean;
+}
+
+export interface VisionHydrationOptions {
+  readonly supportsVision: boolean;
+  readonly attachmentCas?: AttachmentCasPort | undefined;
+}
+
 export interface SkillRuntimePort {
   resolveControlPlaneCatalog(input: {
     workspaceRoots: readonly string[];
@@ -211,11 +237,16 @@ export interface ControlPlaneToolHandlers {
     originMessageId?: string;
     originText?: string;
     skills?: readonly string[];
+    attachments?: readonly string[];
     extraPayload?: Partial<ApprovalDispatchPayload>;
   }): DispatchWorkerResult;
   stopWorker(input: { workerSessionId: string; dismiss?: boolean }): unknown;
   dismissCoworker?(input: { workerSessionId: string }): unknown;
-  steerWorker?(input: { workerSessionId: string; instruction: string }): unknown;
+  steerWorker?(input: {
+    workerSessionId: string;
+    instruction: string;
+    attachments?: readonly string[];
+  }): unknown;
   getWorkerReceipt(input: { workerSessionId: string }): unknown;
   sessionStats?(input: { threadId: string }): unknown;
   sessionActivity?(input: { threadId: string; limit?: number }): unknown;
@@ -293,7 +324,7 @@ export interface WorkspaceToolHooks {
     topicId: string,
     workspacePath: string | null,
     relPath: string,
-    options?: { offset?: number; limit?: number },
+    options?: { offset?: number; limit?: number; supportsVision?: boolean },
   ): unknown;
   writeProjectFile(
     topicId: string,

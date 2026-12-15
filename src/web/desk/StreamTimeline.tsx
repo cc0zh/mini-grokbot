@@ -12,7 +12,7 @@ import type {
 } from "../../contracts/index.js";
 import type { LiveThreadStream, StreamBlock } from "../state/desk-view-model.js";
 import { stripProtocolIds } from "../state/message-formatters.js";
-import { stripInternalTaskJargon } from "../state/parsers.js";
+import { parseMessageAttachments, stripInternalTaskJargon } from "../state/parsers.js";
 import type { LocatedTurnFlash } from "../state/use-desk-store.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
@@ -86,7 +86,9 @@ function LiveStreamTail({ stream }: { readonly stream: LiveThreadStream }) {
       {stream.text ? (
         <div className="desk-prose">
           <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>
-            {stripProtocolIds(stripInternalTaskJargon(stream.text))}
+            {stripProtocolIds(
+              stripInternalTaskJargon(parseMessageAttachments(stream.text).cleanText),
+            )}
           </Markdown>
         </div>
       ) : null}

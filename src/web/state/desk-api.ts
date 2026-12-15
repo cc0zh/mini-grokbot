@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import {
   type CapabilityPackId,
+  type DeskAttachmentMeta,
   type DeskCreateMemoryBody,
   type DeskCreateScheduleBody,
   type DeskDeleteMemoryResponse,
@@ -25,6 +26,7 @@ import {
   type DeskWorkspaceFileResponse,
   type DeskWorkspaceOpenResponse,
   type DeskWorkspaceTreeResponse,
+  deskAttachmentMetaSchema,
   deskBrowseDirectoriesResponseSchema,
   deskDeleteMemoryResponseSchema,
   deskDeleteScheduleResponseSchema,
@@ -52,6 +54,7 @@ import {
   type MemoryScope,
   type MemoryStatus,
   memoryItemSchema,
+  type RasterImageMimeType,
   type RewindCheckpointMode,
   type Schedule,
   type SessionHandoffResult,
@@ -253,9 +256,45 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         sessionHandoffResultSchema,
       );
     },
+    async uploadAttachment(payload: {
+      bytes: Uint8Array;
+      mimeType: RasterImageMimeType;
+    }): Promise<DeskAttachmentMeta> {
+      const res = await request("/api/v1/desk/attachments", {
+        method: "POST",
+        headers: {
+          authorization: authHeader,
+          "content-type": payload.mimeType,
+        },
+        body: new Blob([Uint8Array.from(payload.bytes)], { type: payload.mimeType }),
+      });
+      if (!res.ok) {
+        let code = `http_${res.status}`;
+        try {
+          code = extractErrorCode(await res.json(), code);
+        } catch {
+          // Keep status fallback.
+        }
+        throw new DeskHttpError(res.status, code);
+      }
+      return deskAttachmentMetaSchema.parse(await res.json());
+    },
+    async fetchAttachmentBlob(sha256: string): Promise<Blob> {
+      const res = await request(`/api/v1/desk/attachments/${encodeURIComponent(sha256)}`, {
+        headers: { authorization: authHeader },
+      });
+      if (!res.ok) throw new DeskHttpError(res.status, `http_${res.status}`);
+      return res.blob();
+    },
     sendMessage(
       threadId: string,
-      payload: { text: string; submissionId: string; topicId?: string; mode?: "steer" },
+      payload: {
+        text: string;
+        submissionId: string;
+        attachments?: readonly string[];
+        topicId?: string;
+        mode?: "steer";
+      },
     ): Promise<DeskSendMessageResponse> {
       return requestJson(
         `/api/v1/desk/sessions/${encodeURIComponent(threadId)}/messages`,

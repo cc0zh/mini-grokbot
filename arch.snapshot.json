@@ -79,6 +79,7 @@
   ],
   "endpoints": [
     "GET /api/v1/desk (deskSnapshot)",
+    "GET /api/v1/desk/attachments/:sha256 (deskGetAttachment)",
     "GET /api/v1/desk/events (deskEvents)",
     "GET /api/v1/desk/memory (deskListMemory)",
     "GET /api/v1/desk/projects/:topicId (deskProjectView)",
@@ -87,6 +88,7 @@
     "GET /api/v1/desk/sessions/:threadId (deskSession)",
     "PATCH /api/v1/desk/topics/:topicId (updateTopic)",
     "POST /api/v1/desk/actions (deskAction)",
+    "POST /api/v1/desk/attachments (deskUploadAttachment)",
     "POST /api/v1/desk/memory (deskMutateMemory)",
     "POST /api/v1/desk/schedules (deskMutateSchedule)",
     "POST /api/v1/desk/sessions (deskCreateSession)",
@@ -215,6 +217,12 @@
       "coworker",
       "workflow",
       "subagent"
+    ],
+    "rasterImageMimeTypeSchema": [
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/gif"
     ],
     "rewindCheckpointModeSchema": [
       "files_only",

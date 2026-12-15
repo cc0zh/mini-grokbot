@@ -16,6 +16,7 @@ import {
   type WorkerAskInput,
   type WorkerSession,
 } from "../contracts/index.js";
+import { ImagePolicy } from "../governance/image-policy.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { TodoPolicy } from "../governance/todo-policy.js";
 import {
@@ -95,6 +96,14 @@ export function buildControlPlaneToolBindings(
         () => {
           const leaseExp = ctx.store.getTopicFocusLease(args.topicId);
           const mergedSkills = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
+          const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
+            Boolean(ctx.attachments?.has(sha)),
+          );
+          const effectivePrompt = ImagePolicy.composeTextWithAttachments(
+            args.prompt ?? args.task,
+            validAttachments,
+          );
+          const effectiveTask = ImagePolicy.composeTextWithAttachments(args.task, validAttachments);
           const extraPayload =
             mergedSkills.length > 0
               ? { ...args.extraPayload, skills: [...mergedSkills] }
@@ -104,8 +113,8 @@ export function buildControlPlaneToolBindings(
             {
               topicId: args.topicId,
               ...(args.brief ? { brief: args.brief } : {}),
-              ...(args.prompt ? { prompt: args.prompt } : {}),
-              task: args.task,
+              prompt: effectivePrompt,
+              task: effectiveTask,
               ...(args.requiresApproval !== undefined
                 ? { requiresApproval: args.requiresApproval }
                 : {}),
@@ -138,10 +147,21 @@ export function buildControlPlaneToolBindings(
         { accepted: false as const, code: "stale_epoch" as const },
       ),
     steerWorker: (args) => {
-      const res = fence(
-        () => mailboxDeliverSignal(ctx, args.workerSessionId, args.instruction, "control_plane"),
-        null,
-      );
+      const res = fence(() => {
+        const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
+          Boolean(ctx.attachments?.has(sha)),
+        );
+        const effectiveInstruction = ImagePolicy.composeTextWithAttachments(
+          args.instruction,
+          validAttachments,
+        );
+        return mailboxDeliverSignal(
+          ctx,
+          args.workerSessionId,
+          effectiveInstruction,
+          "control_plane",
+        );
+      }, null);
       if (!res) return { ok: false, accepted: false, code: "stale_epoch" };
       return res.ok
         ? {
@@ -318,6 +338,13 @@ export function buildControlPlaneToolBindings(
             "回调轮次仅允许向本次携带 retryBudget 的原 workerSessionId 追发指令，禁止新建驻场同事或改派其他会话。",
         };
       }
+      const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
+        Boolean(ctx.attachments?.has(sha)),
+      );
+      const effectivePrompt = ImagePolicy.composeTextWithAttachments(
+        args.prompt || args.task,
+        validAttachments,
+      );
       const { requiresApproval, ...rest } = args;
       const res = handlers.dispatchWorker({
         ...rest,
@@ -327,7 +354,7 @@ export function buildControlPlaneToolBindings(
         dispatchedWorkers.push({
           topicId: args.topicId,
           ...(args.brief ? { brief: args.brief } : {}),
-          prompt: args.prompt || args.task,
+          prompt: effectivePrompt,
           ...(res.accepted
             ? { workerSessionId: res.workerSessionId }
             : res.code === "approval_required"
