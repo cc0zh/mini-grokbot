@@ -71,6 +71,6 @@ export default async function verifyLiveConfig() {
       `live-config: valid live config ready; mock mode and ${cases.length - 1} invalid configurations rejected before ready`,
     );
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }

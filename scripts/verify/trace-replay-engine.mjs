@@ -521,7 +521,7 @@ export async function replayTraceBundle(bundle, options = {}) {
     service?.close();
     await sseServer.close();
     try {
-      rmSync(tmpRoot, { recursive: true, force: true });
+      rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {
       // ignore Windows transient file lock on cleanup
     }

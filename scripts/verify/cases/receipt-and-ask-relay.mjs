@@ -1081,6 +1081,6 @@ export default async function verifyReceiptAndAskRelay() {
   } finally {
     service?.close();
     await closeHttpServer(upstream);
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }

@@ -1075,7 +1075,9 @@ try {
   if (runningB3) await stopChild(runningB3.child).catch(() => {});
   if (fixture) await fixture.close().catch(() => {});
   if (fixtureSteer) await fixtureSteer.close().catch(() => {});
-  await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+    () => {},
+  );
 }
 
 printSummary({ passIcon: "🟢", failIcon: "🔴" });

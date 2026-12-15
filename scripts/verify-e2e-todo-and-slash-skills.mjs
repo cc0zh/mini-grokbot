@@ -338,7 +338,9 @@ try {
   if (browser) await browser.close().catch(() => {});
   if (running) await stopChild(running.child).catch(() => {});
   if (fixture) await fixture.close().catch(() => {});
-  await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(
+    () => {},
+  );
 }
 
 printSummary();

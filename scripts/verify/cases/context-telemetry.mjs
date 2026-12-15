@@ -236,7 +236,7 @@ export default async function verifyContextTelemetry() {
       try {
         await fixture.close();
       } finally {
-        await rm(dir, { recursive: true, force: true });
+        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     }
   }
