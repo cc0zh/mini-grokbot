@@ -1,9 +1,30 @@
 import type { WebFetchResponse, WebSearchResult } from "./web-capabilities.js";
+import {
+  guardedWebFetch,
+  isWebFetchDenied,
+  validateWebFetchUrl,
+  type WebFetchGuardOptions,
+  type WebFetchValidateOptions,
+} from "./web-fetch-guard.js";
 
 export const MAX_WEB_FETCH_BODY_CHARS = 12_000;
 export const DIRECT_FETCH_TIMEOUT_MS = 15_000;
 export const DEFAULT_WEB_USER_AGENT =
   "Mozilla/5.0 (compatible; mini-grokbot/0.1; +https://github.com/cc0zh/mini-grokbot)";
+
+export type DirectWebPageFetchResult =
+  | {
+      readonly ok: true;
+      readonly page: WebFetchResponse;
+      readonly finalUrl: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly retryable: boolean;
+      readonly denied: boolean;
+      readonly targetVerified: boolean;
+    };
 
 function decodeHtmlEntities(text: string): string {
   return text
@@ -82,7 +103,7 @@ function isHtmlPayload(contentType: string, rawText: string): boolean {
 }
 
 function formatPlainOrHtmlPage(
-  originalUrl: string,
+  reportedUrl: string,
   parsedUrl: URL,
   contentType: string,
   rawText: string,
@@ -100,7 +121,7 @@ function formatPlainOrHtmlPage(
     return {
       ok: true,
       mode: "live",
-      url: originalUrl,
+      url: reportedUrl,
       title: fallbackTitle.slice(0, 120),
       rawBody: normalized,
     };
@@ -110,7 +131,7 @@ function formatPlainOrHtmlPage(
   return {
     ok: true,
     mode: "live",
-    url: originalUrl,
+    url: reportedUrl,
     title: extractedTitle || parsedUrl.hostname,
     rawBody: stripHtmlToText(rawText, MAX_WEB_FETCH_BODY_CHARS),
   };
@@ -134,24 +155,26 @@ export function parseExaMcpSearchResults(text: string): WebSearchResult[] {
 async function tryFetchGitHubSpecialTarget(
   originalUrl: string,
   parsed: URL,
-  fetchImpl: typeof fetch,
+  guardBase: WebFetchGuardOptions,
 ): Promise<WebFetchResponse | null> {
   if (parsed.hostname.toLowerCase() !== "github.com") return null;
   const blobMatch = /^\/([^/]+)\/([^/]+)\/blob\/(.+)$/.exec(parsed.pathname);
   if (blobMatch) {
     const rawUrl = `https://raw.githubusercontent.com/${blobMatch[1]}/${blobMatch[2]}/${blobMatch[3]}`;
     try {
-      const res = await fetchImpl(rawUrl, {
+      const { response } = await guardedWebFetch(rawUrl, {
+        ...guardBase,
         headers: {
           Accept: "text/plain,text/markdown,*/*",
           "User-Agent": DEFAULT_WEB_USER_AGENT,
         },
-        signal: AbortSignal.timeout(DIRECT_FETCH_TIMEOUT_MS),
+        timeoutMs: DIRECT_FETCH_TIMEOUT_MS,
       });
-      if (res.ok) {
-        return formatPlainOrHtmlPage(originalUrl, parsed, "text/plain", await res.text());
+      if (response.ok) {
+        return formatPlainOrHtmlPage(originalUrl, parsed, "text/plain", await response.text());
       }
-    } catch {
+    } catch (err) {
+      if (isWebFetchDenied(err)) throw err;
       return null;
     }
   }
@@ -159,15 +182,20 @@ async function tryFetchGitHubSpecialTarget(
   if (!issueMatch) return null;
   const apiUrl = `https://api.github.com/repos/${issueMatch[1]}/${issueMatch[2]}/issues/${issueMatch[3]}`;
   try {
-    const res = await fetchImpl(apiUrl, {
+    const { response } = await guardedWebFetch(apiUrl, {
+      ...guardBase,
       headers: {
         Accept: "application/vnd.github+json",
         "User-Agent": DEFAULT_WEB_USER_AGENT,
       },
-      signal: AbortSignal.timeout(DIRECT_FETCH_TIMEOUT_MS),
+      timeoutMs: DIRECT_FETCH_TIMEOUT_MS,
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { title?: string; state?: string; body?: string | null };
+    if (!response.ok) return null;
+    const data = (await response.json()) as {
+      title?: string;
+      state?: string;
+      body?: string | null;
+    };
     const cleanTitle = (data.title ?? "").trim();
     const header = cleanTitle ? `# ${cleanTitle}${data.state ? ` [${data.state}]` : ""}` : "";
     const bodyText = [header, (data.body ?? "").trim()]
@@ -182,7 +210,8 @@ async function tryFetchGitHubSpecialTarget(
       title: (cleanTitle || parsed.hostname).slice(0, 120),
       rawBody: bodyText,
     };
-  } catch {
+  } catch (err) {
+    if (isWebFetchDenied(err)) throw err;
     return null;
   }
 }
@@ -190,34 +219,61 @@ async function tryFetchGitHubSpecialTarget(
 export async function fetchDirectWebPage(
   url: string,
   fetchImpl: typeof fetch,
-): Promise<{ ok: true; page: WebFetchResponse } | { ok: false; code: string; retryable: boolean }> {
+  guardOptions: WebFetchValidateOptions & { readonly maxRedirects?: number | undefined } = {},
+): Promise<DirectWebPageFetchResult> {
+  let targetVerified = false;
   try {
-    const parsed = new URL(url);
-    const ghPage = await tryFetchGitHubSpecialTarget(url, parsed, fetchImpl);
-    if (ghPage) return { ok: true, page: ghPage };
+    const parsedInitial = await validateWebFetchUrl(url, guardOptions);
+    targetVerified = true;
+    const guardBase: WebFetchGuardOptions = {
+      ...guardOptions,
+      fetchImpl,
+    };
+    const ghPage = await tryFetchGitHubSpecialTarget(url, parsedInitial, guardBase);
+    if (ghPage) return { ok: true, page: ghPage, finalUrl: parsedInitial.toString() };
 
-    const response = await fetchImpl(url, {
+    const { response, finalUrl, parsedFinalUrl, redirectCount } = await guardedWebFetch(url, {
+      ...guardBase,
       headers: {
         Accept: "text/html,text/plain,text/markdown,application/json",
         "User-Agent": DEFAULT_WEB_USER_AGENT,
       },
-      signal: AbortSignal.timeout(DIRECT_FETCH_TIMEOUT_MS),
+      timeoutMs: DIRECT_FETCH_TIMEOUT_MS,
     });
     if (!response.ok) {
       return {
         ok: false,
         code: `fetch_http_${response.status}`,
         retryable: response.status >= 500 || response.status === 429,
+        denied: false,
+        targetVerified: true,
       };
     }
     const rawText = await response.text();
     const contentType = response.headers.get("content-type") ?? "";
+    const reportedUrl = redirectCount > 0 ? finalUrl : url;
     return {
       ok: true,
-      page: formatPlainOrHtmlPage(url, parsed, contentType, rawText),
+      page: formatPlainOrHtmlPage(reportedUrl, parsedFinalUrl, contentType, rawText),
+      finalUrl,
     };
-  } catch {
-    return { ok: false, code: "web_fetch_failed", retryable: true };
+  } catch (err) {
+    if (isWebFetchDenied(err)) {
+      return {
+        ok: false,
+        code: err.code,
+        retryable: false,
+        denied: true,
+        targetVerified: false,
+      };
+    }
+    return {
+      ok: false,
+      code: "web_fetch_failed",
+      retryable: true,
+      denied: false,
+      targetVerified,
+    };
   }
 }
 
@@ -319,11 +375,12 @@ export async function searchViaDirectFetch(
   query: string,
   fetchImpl: typeof fetch,
   directSearchBaseUrl: string,
+  guardOptions?: WebFetchValidateOptions & { readonly maxRedirects?: number | undefined },
 ): Promise<WebSearchResult[] | null> {
   const inlineUrlMatch = /https?:\/\/[^\s"'<>]+/i.exec(query);
   if (inlineUrlMatch) {
     const targetUrl = inlineUrlMatch[0];
-    const directPage = await fetchDirectWebPage(targetUrl, fetchImpl);
+    const directPage = await fetchDirectWebPage(targetUrl, fetchImpl, guardOptions);
     if (directPage.ok && directPage.page.rawBody) {
       return [
         {
