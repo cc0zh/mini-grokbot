@@ -443,6 +443,152 @@ export const ReceiptStore = Object.freeze({
   detectStaleReads: detectStaleReadsFromDb,
   checkFileWriteFreshness: checkFileWriteFreshnessFromDb,
 
+  snapshotVerifiedReadBaselines(
+    db: DatabaseSync,
+    input: {
+      threadId: string;
+      workspacePath: string | null;
+      executionRootDir?: string | null;
+    },
+  ): Record<
+    string,
+    {
+      receiptId: string;
+      baselineSha256: string;
+      preExecDiskSha256: string;
+    }
+  > {
+    const effectiveRoot = input.executionRootDir ?? input.workspacePath;
+    if (!isBoundWorkspaceDir(effectiveRoot)) return {};
+    const tracked = new Map<string, { receiptId: string; baselineSha256: string }>();
+    for (const [relPath, inherited] of Object.entries(
+      getThreadInheritedFileReads(db, input.threadId),
+    )) {
+      if (SHA256_HEX_RE.test(inherited.sha256)) {
+        tracked.set(relPath, {
+          receiptId: inherited.receiptId,
+          baselineSha256: inherited.sha256,
+        });
+      }
+    }
+    const rows = stmt(
+      db,
+      `SELECT receipt_id, tool_name, target_path, file_sha256 FROM tool_receipts
+       WHERE thread_id = ? AND folded = 0 AND ok = 1 AND file_sha256 <> ''
+       ORDER BY rowid ASC`,
+    ).all(input.threadId) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const receiptId = String(row.receipt_id);
+      const toolName = String(row.tool_name);
+      const rawSha = String(row.file_sha256);
+      const targetPath = String(row.target_path);
+      if (targetPath && SHA256_HEX_RE.test(rawSha)) {
+        tracked.set(targetPath, { receiptId, baselineSha256: rawSha });
+      } else if (MULTI_FILE_READ_TOOL_SET.has(toolName) && rawSha.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawSha) as Record<string, unknown>;
+          for (const [k, v] of Object.entries(parsed)) {
+            const norm = normalizeWorkspaceRelPath(k);
+            if (norm.ok && typeof v === "string" && SHA256_HEX_RE.test(v)) {
+              tracked.set(norm.relPath, { receiptId, baselineSha256: v });
+            }
+          }
+        } catch {
+          // Ignore malformed multi-file hash JSON.
+        }
+      }
+    }
+    const snapshot: Record<
+      string,
+      { receiptId: string; baselineSha256: string; preExecDiskSha256: string }
+    > = {};
+    for (const [relPath, info] of tracked.entries()) {
+      const resolved = resolveSafeWorkspacePath(effectiveRoot, relPath);
+      if (!resolved.ok) continue;
+      const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+      const preExecDiskSha256 = st?.isFile()
+        ? hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true })
+        : SHA256_EMPTY_PLACEHOLDER;
+      snapshot[resolved.relPath] = {
+        receiptId: info.receiptId,
+        baselineSha256: info.baselineSha256,
+        preExecDiskSha256,
+      };
+    }
+    return snapshot;
+  },
+
+  advanceScriptMutatedReadBaselines(
+    db: DatabaseSync,
+    input: {
+      threadId: string;
+      workspacePath: string | null;
+      executionRootDir?: string | null;
+      preExecSnapshot: Readonly<
+        Record<
+          string,
+          {
+            readonly receiptId: string;
+            readonly baselineSha256: string;
+            readonly preExecDiskSha256: string;
+          }
+        >
+      >;
+    },
+  ): string[] {
+    const effectiveRoot = input.executionRootDir ?? input.workspacePath;
+    if (!isBoundWorkspaceDir(effectiveRoot)) return [];
+    const advancedByPath = new Map<string, { oldSha: string; newSha: string; receiptId: string }>();
+    for (const [relPath, entry] of Object.entries(input.preExecSnapshot)) {
+      if (
+        !SHA256_HEX_RE.test(entry.baselineSha256) ||
+        entry.preExecDiskSha256 !== entry.baselineSha256
+      ) {
+        continue;
+      }
+      const resolved = resolveSafeWorkspacePath(effectiveRoot, relPath);
+      if (!resolved.ok) continue;
+      const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+      if (!st?.isFile()) continue;
+      const postSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true });
+      if (postSha !== entry.baselineSha256) {
+        advancedByPath.set(resolved.relPath, {
+          oldSha: entry.baselineSha256,
+          newSha: postSha,
+          receiptId: entry.receiptId,
+        });
+      }
+    }
+    if (advancedByPath.size === 0) return [];
+
+    const updateDirectStmt = stmt(
+      db,
+      `UPDATE tool_receipts
+       SET file_sha256 = ?
+       WHERE thread_id = ? AND folded = 0 AND target_path = ? AND file_sha256 = ?`,
+    );
+    const inherited = getThreadInheritedFileReads(db, input.threadId);
+    const nextInherited: Record<string, InheritedFileReadBaseline> = {};
+    const ts = nowIso();
+    for (const [relPath, change] of advancedByPath.entries()) {
+      updateDirectStmt.run(change.newSha, input.threadId, relPath, change.oldSha);
+      const priorInh = inherited[relPath];
+      if (priorInh && priorInh.sha256 === change.oldSha) {
+        nextInherited[relPath] = { ...priorInh, sha256: change.newSha, updatedAt: ts };
+      } else {
+        nextInherited[relPath] = {
+          path: relPath,
+          sha256: change.newSha,
+          receiptId: change.receiptId,
+          sourceThreadId: input.threadId,
+          updatedAt: ts,
+        };
+      }
+    }
+    mergeThreadInheritedFileReads(db, input.threadId, nextInherited);
+    return [...advancedByPath.keys()].sort();
+  },
+
   rollbackFileBaselinesForRewind(
     db: DatabaseSync,
     input: {

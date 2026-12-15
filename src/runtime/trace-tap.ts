@@ -395,16 +395,35 @@ export async function runTappedWebFetch(
   return result;
 }
 
+export interface ScriptReadReconciler {
+  readonly isStale?: (() => boolean) | undefined;
+  readonly capturePreScriptReadState?: (() => unknown) | undefined;
+  readonly reconcilePostScriptReadState?: ((preState: unknown) => readonly string[]) | undefined;
+}
+
 export async function runTappedProjectScript(
   input: { command: string; args?: string[]; cwd?: string; timeoutMs?: number },
   liveExec: () => Promise<unknown>,
   externalTape: ExternalTapeResolver | undefined,
   traceCollector: TurnTraceCollector | undefined,
+  reconciler?: ScriptReadReconciler,
 ): Promise<unknown> {
+  const preReadState = reconciler?.capturePreScriptReadState?.();
   const startedAt = performance.now();
-  const result = externalTape?.resolveProjectScript
+  const rawResult = externalTape?.resolveProjectScript
     ? await externalTape.resolveProjectScript(input)
     : await liveExec();
+  const modifiedTracked =
+    !reconciler?.isStale?.() && preReadState !== undefined
+      ? (reconciler?.reconcilePostScriptReadState?.(preReadState) ?? [])
+      : [];
+  const result =
+    modifiedTracked.length > 0 &&
+    rawResult &&
+    typeof rawResult === "object" &&
+    !Array.isArray(rawResult)
+      ? { ...(rawResult as Record<string, unknown>), scriptModifiedReadFiles: [...modifiedTracked] }
+      : rawResult;
   traceCollector?.recordProjectScript({
     command: input.command,
     ...(input.args ? { args: [...input.args] } : {}),

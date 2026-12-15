@@ -627,6 +627,30 @@ export function buildDataPlaneToolBindings(
         message: `文件 ${res.path} 自上次读取或写入（#${res.receiptId}）后已在磁盘发生${res.reason === "deleted" ? "删除" : "变更或回滚"}。请先调用 read_project_file(path="${res.path}") 重新确认最新内容后再修改。`,
       };
     },
+    capturePreScriptReadState: () =>
+      ctx.store.transaction(
+        () =>
+          ctx.store.receipts.snapshotVerifiedReadBaselines({
+            threadId: worker.id,
+            workspacePath: topic.workspacePath,
+            executionRootDir: effectiveRootDir,
+          }),
+        "BEGIN",
+      ),
+    reconcilePostScriptReadState: (preState) => {
+      if (!preState || typeof preState !== "object") return [];
+      const fenced = ctx.store.fencedTransaction(workerFence, () =>
+        ctx.store.receipts.advanceScriptMutatedReadBaselines({
+          threadId: worker.id,
+          workspacePath: topic.workspacePath,
+          executionRootDir: effectiveRootDir,
+          preExecSnapshot: preState as Parameters<
+            typeof ctx.store.receipts.advanceScriptMutatedReadBaselines
+          >[0]["preExecSnapshot"],
+        }),
+      );
+      return fenced.committed ? fenced.value : [];
+    },
   };
 
   const toolHandlers: ToolHandlerMap = Object.freeze({

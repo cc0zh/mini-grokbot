@@ -248,7 +248,7 @@ export default async function verifyWorkflowArenaAndTdd() {
     if (lastUser.includes("TAG_RESUME_STEP2")) {
       if (!afterTool) {
         captured.resumeStep2Calls += 1;
-        if (captured.resumeStep2Calls === 1) {
+        if (captured.resumeStep2Calls <= 3) {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: { message: "SIMULATED_STEP2_CRASH" } }));
           return;
@@ -1641,6 +1641,7 @@ export default async function verifyWorkflowArenaAndTdd() {
       return run?.status === "failed" ? run : null;
     });
     assert.equal(captured.resumeStep1Calls, 1);
+    assert.equal(captured.resumeStep2Calls, 3);
 
     const resumeAction = await api("/api/v1/desk/actions", {
       method: "POST",

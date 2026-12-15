@@ -57,7 +57,8 @@ export function reduceLiveStreams(
     return { ...state, [threadId]: { ...base, text: nextText } };
   }
   if (action.type === "thinking_delta") {
-    return { ...state, [threadId]: { ...base, thinking: base.thinking + action.evt.delta } };
+    const nextThinking = action.evt.reset ? action.evt.delta : base.thinking + action.evt.delta;
+    return { ...state, [threadId]: { ...base, thinking: nextThinking } };
   }
 
   const evt = action.evt;

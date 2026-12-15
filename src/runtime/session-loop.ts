@@ -24,10 +24,21 @@ import {
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
 import { hydrateUserMessageContent } from "./desk-context.js";
 import { formatToolDetail } from "./desk-formatters.js";
+import {
+  createTurnThinkSplitter,
+  type LlmStreamRetryPolicy,
+  wrapStreamFnWithTransientRetry,
+} from "./llm-stream-retry.js";
 import { toolProgressPhrase, toolRisk } from "./tools.js";
 import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";
 
-export type { SessionActivityEvent, SessionActivityType, SessionProgressCause };
+export type {
+  LlmStreamRetryPolicy,
+  SessionActivityEvent,
+  SessionActivityType,
+  SessionProgressCause,
+};
+export { createTurnThinkSplitter };
 
 export type SessionLoopStatus = "completed" | "truncated" | "aborted" | "error";
 
@@ -39,22 +50,23 @@ export interface RunSessionLoopInput {
   promptMessage: string;
   tools: AgentTool[];
   gate: ToolGate;
-  allowedToolNames?: ReadonlySet<string>;
+  allowedToolNames?: ReadonlySet<string> | undefined;
   sessionId: string;
   signal: AbortSignal;
-  steeringMode?: QueueMode;
-  toolExecution?: ToolExecutionMode;
-  setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
-  onActivity?: (evt: SessionActivityEvent) => void;
-  onTextDelta?: (delta: string, meta?: { readonly reset?: boolean }) => void;
-  onThinkingDelta?: (delta: string) => void;
-  onToolActivity?: (evt: DeskToolActivityEvent) => void;
-  onToolExecution?: (capture: ToolExecutionCapture) => void;
-  livenessCheck?: () => boolean;
-  maxLlmTurns?: number;
-  maxToolCalls?: number;
-  traceCollector?: TurnTraceCollector;
-  vision?: VisionHydrationOptions;
+  steeringMode?: QueueMode | undefined;
+  toolExecution?: ToolExecutionMode | undefined;
+  setSteerHandler?: ((handler: ((text: string) => boolean) | undefined) => void) | undefined;
+  onActivity?: ((evt: SessionActivityEvent) => void) | undefined;
+  onTextDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;
+  onThinkingDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;
+  onToolActivity?: ((evt: DeskToolActivityEvent) => void) | undefined;
+  onToolExecution?: ((capture: ToolExecutionCapture) => void) | undefined;
+  livenessCheck?: (() => boolean) | undefined;
+  maxLlmTurns?: number | undefined;
+  maxToolCalls?: number | undefined;
+  traceCollector?: TurnTraceCollector | undefined;
+  vision?: VisionHydrationOptions | undefined;
+  retryPolicy?: LlmStreamRetryPolicy | undefined;
 }
 
 export interface RunSessionLoopResult {
@@ -69,191 +81,6 @@ export interface RunSessionLoopResult {
   toolCallCount: number;
   llmTurnCount: number;
   toolExecutions: ToolExecutionCapture[];
-}
-
-const THINK_OPEN = "<think>";
-const THINK_CLOSE = "</think>";
-
-function splitStaticThinkBlock(raw: string): {
-  thinking: string;
-  body: string;
-} {
-  const match = /^\s*<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/i.exec(raw);
-  if (!match) return { thinking: "", body: raw.trim() };
-  return { thinking: (match[1] ?? "").trim(), body: (match[2] ?? "").trim() };
-}
-
-function extractAssistantParts(msg: AssistantMessage | null): {
-  thinking: string;
-  text: string;
-} {
-  if (!msg) return { thinking: "", text: "" };
-  const nativeThinking = msg.content
-    .filter((b): b is { type: "thinking"; thinking: string } => b.type === "thinking")
-    .map((b) => b.thinking)
-    .join("")
-    .trim();
-  const rawText = msg.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("");
-  const split = splitStaticThinkBlock(rawText);
-  const combinedThinking = [nativeThinking, split.thinking].filter(Boolean).join("\n\n");
-  return { thinking: combinedThinking, text: split.body };
-}
-
-function trailingClosePrefixLen(buf: string): number {
-  const lower = buf.toLowerCase();
-  const maxCheck = Math.min(THINK_CLOSE.length - 1, lower.length);
-  for (let len = maxCheck; len >= 1; len -= 1) {
-    if (THINK_CLOSE.startsWith(lower.slice(-len))) return len;
-  }
-  return 0;
-}
-
-interface TurnThinkSplitter {
-  resetTurn(): void;
-  pushNativeThinking(delta: string): void;
-  pushTextDelta(delta: string): void;
-  flushTurn(fallbackMsg: AssistantMessage | null): {
-    turnBody: string;
-    turnThinking: string;
-  };
-  finalize(): { thinkingText: string | null; thinkingDurationMs: number };
-}
-
-export function createTurnThinkSplitter(callbacks: {
-  onTextDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;
-  onThinkingDelta?: ((delta: string) => void) | undefined;
-}): TurnThinkSplitter {
-  let phase: "detect_open" | "in_think" | "body" = "detect_open";
-  let buf = "";
-  let turnBody = "";
-  let turnThinking = "";
-  let hasEmittedBodyInPriorTurn = false;
-  let emittedBodyInCurrentTurn = false;
-  const allTurnThinkings: string[] = [];
-  let firstThinkAt: number | null = null;
-  let lastThinkAt: number | null = null;
-
-  const emitThink = (chunk: string) => {
-    if (!chunk) return;
-    const now = performance.now();
-    if (firstThinkAt === null) firstThinkAt = now;
-    lastThinkAt = now;
-    turnThinking += chunk;
-    callbacks.onThinkingDelta?.(chunk);
-  };
-
-  const emitBody = (rawChunk: string) => {
-    const chunk = turnBody.length === 0 ? rawChunk.replace(/^[\r\n]+/, "") : rawChunk;
-    if (!chunk) return;
-    turnBody += chunk;
-    const shouldReset = !emittedBodyInCurrentTurn && hasEmittedBodyInPriorTurn;
-    emittedBodyInCurrentTurn = true;
-    if (shouldReset) {
-      callbacks.onTextDelta?.(chunk, { reset: true });
-      return;
-    }
-    callbacks.onTextDelta?.(chunk);
-  };
-
-  const drainInThinkBuffer = () => {
-    const lower = buf.toLowerCase();
-    const closeIdx = lower.indexOf(THINK_CLOSE);
-    if (closeIdx >= 0) {
-      emitThink(buf.slice(0, closeIdx));
-      const after = buf.slice(closeIdx + THINK_CLOSE.length).replace(/^\r?\n/, "");
-      buf = "";
-      phase = "body";
-      emitBody(after);
-      return;
-    }
-    const hold = trailingClosePrefixLen(buf);
-    const safeLen = buf.length - hold;
-    if (safeLen > 0) {
-      emitThink(buf.slice(0, safeLen));
-      buf = buf.slice(safeLen);
-    }
-  };
-
-  return {
-    resetTurn() {
-      if (emittedBodyInCurrentTurn) {
-        hasEmittedBodyInPriorTurn = true;
-      }
-      emittedBodyInCurrentTurn = false;
-      phase = "detect_open";
-      buf = "";
-      turnBody = "";
-      turnThinking = "";
-    },
-    pushNativeThinking(delta: string) {
-      emitThink(delta);
-    },
-    pushTextDelta(delta: string) {
-      if (!delta) return;
-      if (phase === "body") {
-        emitBody(delta);
-        return;
-      }
-      buf += delta;
-      if (phase === "in_think") {
-        drainInThinkBuffer();
-        return;
-      }
-      const trimmed = buf.trimStart();
-      if (trimmed.length === 0) {
-        if (buf.length > 32) {
-          phase = "body";
-          emitBody(buf);
-          buf = "";
-        }
-        return;
-      }
-      const lower = trimmed.toLowerCase();
-      if (lower.length < THINK_OPEN.length && THINK_OPEN.startsWith(lower)) {
-        return;
-      }
-      if (lower.startsWith(THINK_OPEN)) {
-        buf = trimmed.slice(THINK_OPEN.length).replace(/^\r?\n/, "");
-        phase = "in_think";
-        drainInThinkBuffer();
-        return;
-      }
-      phase = "body";
-      emitBody(buf);
-      buf = "";
-    },
-    flushTurn(fallbackMsg: AssistantMessage | null) {
-      if (buf.length > 0) {
-        if (phase === "in_think") emitThink(buf);
-        else emitBody(buf);
-        buf = "";
-      }
-      const fallback = extractAssistantParts(fallbackMsg);
-      const resolvedThinking = turnThinking.trim() || fallback.thinking;
-      if (!turnThinking.trim() && fallback.thinking) {
-        emitThink(fallback.thinking);
-      }
-      const resolvedBody = turnBody.trim() || fallback.text;
-      if (resolvedThinking) {
-        allTurnThinkings.push(resolvedThinking);
-      }
-      return { turnBody: resolvedBody, turnThinking: resolvedThinking };
-    },
-    finalize() {
-      const joined = allTurnThinkings.join("\n\n").trim();
-      const durationMs =
-        firstThinkAt !== null && lastThinkAt !== null
-          ? Math.max(0, Math.round(lastThinkAt - firstThinkAt))
-          : 0;
-      return {
-        thinkingText: joined.length > 0 ? joined : null,
-        thinkingDurationMs: durationMs,
-      };
-    },
-  };
 }
 
 function getAbortReasonText(signal: AbortSignal): string {
@@ -373,7 +200,18 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     sessionId: input.sessionId,
     steeringMode: input.steeringMode ?? "all",
     toolExecution: input.toolExecution ?? "parallel",
-    streamFn: wrapStreamFnWithKeepaliveActivity(input.streamFn, input.onActivity),
+    streamFn: wrapStreamFnWithTransientRetry(
+      wrapStreamFnWithKeepaliveActivity(input.streamFn, input.onActivity),
+      {
+        signal: input.signal,
+        livenessCheck: input.livenessCheck,
+        policy: input.retryPolicy,
+        onRetryAttemptStart: () => {
+          splitter.resetFailedAttempt();
+          input.onActivity?.({ kind: "stream_keepalive", cause: "model", at: Date.now() });
+        },
+      },
+    ),
     prepareRequest: () => {
       if (input.livenessCheck && !input.livenessCheck()) {
         livenessAborted = true;

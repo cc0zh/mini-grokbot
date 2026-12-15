@@ -145,10 +145,31 @@ interface SliceCollectorState {
   readonly sourceManifestByThread: ReadonlyMap<string, Readonly<WorkspaceManifest>> | undefined;
   readonly blobDir: string;
   readonly maxChars: number;
+  readonly seenDirectPaths: Set<string>;
   readonly seenFullPaths: Set<string>;
   readonly seenSliceKeys: Set<string>;
   readonly slices: InheritedReadSlice[];
   usedChars: number;
+}
+
+function unwrapDirectReadBlobContent(rawBlob: string): string {
+  const trimmed = rawBlob.trim();
+  if (!trimmed.startsWith("{")) return rawBlob;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed.content === "string") return parsed.content;
+    const preview = parsed.preview;
+    if (
+      preview &&
+      typeof preview === "object" &&
+      typeof (preview as { content?: unknown }).content === "string"
+    ) {
+      return (preview as { content: string }).content;
+    }
+    return rawBlob;
+  } catch {
+    return rawBlob;
+  }
 }
 
 function tryAppendSlice(
@@ -163,14 +184,14 @@ function tryAppendSlice(
     sliceKey: string;
     isFullRead: boolean;
   },
-): void {
+): boolean {
   if (state.seenFullPaths.has(candidate.relPath) || state.seenSliceKeys.has(candidate.sliceKey)) {
-    return;
+    return false;
   }
   const normalized = candidate.content.replaceAll("\r\n", "\n");
-  if (!normalized) return;
+  if (!normalized) return false;
   const entryCost = normalized.length + candidate.relPath.length + 96;
-  if (state.usedChars + entryCost > state.maxChars) return;
+  if (state.usedChars + entryCost > state.maxChars) return false;
   state.slices.push({
     receiptId: candidate.receiptId,
     path: candidate.relPath,
@@ -182,6 +203,7 @@ function tryAppendSlice(
   state.usedChars += entryCost;
   state.seenSliceKeys.add(candidate.sliceKey);
   if (candidate.isFullRead) state.seenFullPaths.add(candidate.relPath);
+  return true;
 }
 
 function collectDirectReadRow(state: SliceCollectorState, row: Record<string, unknown>): void {
@@ -195,13 +217,13 @@ function collectDirectReadRow(state: SliceCollectorState, row: Record<string, un
     rawTargetPath,
     recordedSha,
   });
-  if (!relPath || state.seenFullPaths.has(relPath)) return;
+  if (!relPath || state.seenDirectPaths.has(relPath) || state.seenFullPaths.has(relPath)) return;
   const sliceMeta = parseReadSliceArgs(String(row.args_json));
   const rawBlob = readCasBlobText(state.blobDir, String(row.output_blob_id));
   if (!rawBlob) return;
-  const content = rawBlob.replaceAll("\r\n", "\n");
+  const content = unwrapDirectReadBlobContent(rawBlob).replaceAll("\r\n", "\n");
   const lineCount = content.split("\n").length;
-  tryAppendSlice(state, {
+  const appended = tryAppendSlice(state, {
     receiptId: String(row.receipt_id),
     relPath,
     sha256: recordedSha,
@@ -211,6 +233,7 @@ function collectDirectReadRow(state: SliceCollectorState, row: Record<string, un
     sliceKey: `${relPath}::${sliceMeta.sliceKeySuffix}`,
     isFullRead: sliceMeta.isFullRead,
   });
+  if (appended) state.seenDirectPaths.add(relPath);
 }
 
 function parseGrepShaMap(rawShaField: string): Record<string, string> {
@@ -268,7 +291,9 @@ function collectGrepReadRow(state: SliceCollectorState, row: Record<string, unkn
       rawTargetPath: normPath,
       recordedSha,
     });
-    if (!relPath || state.seenFullPaths.has(relPath)) continue;
+    if (!relPath || state.seenDirectPaths.has(relPath) || state.seenFullPaths.has(relPath)) {
+      continue;
+    }
 
     const probe = readWorkspaceFileRange(state.childExecutionRootDir, relPath, {
       offset: 1,
@@ -309,14 +334,14 @@ function collectWrittenFileRow(state: SliceCollectorState, row: Record<string, u
     rawTargetPath,
     recordedSha,
   });
-  if (!relPath || state.seenFullPaths.has(relPath)) return;
+  if (!relPath || state.seenDirectPaths.has(relPath) || state.seenFullPaths.has(relPath)) return;
   const range = readWorkspaceFileRange(state.childExecutionRootDir, relPath, {
     offset: 1,
     limit: WRITTEN_FILE_SLICE_MAX_LINES,
   });
   if (!range.ok || range.endLine === 0) return;
   const isFull = range.startLine === 1 && !range.truncated;
-  tryAppendSlice(state, {
+  const appended = tryAppendSlice(state, {
     receiptId: String(row.receipt_id),
     relPath,
     sha256: recordedSha,
@@ -326,6 +351,7 @@ function collectWrittenFileRow(state: SliceCollectorState, row: Record<string, u
     sliceKey: `${relPath}::${isFull ? "all:all" : `1:${WRITTEN_FILE_SLICE_MAX_LINES}`}`,
     isFullRead: isFull,
   });
+  if (appended) state.seenDirectPaths.add(relPath);
 }
 
 function resolveOrderedSourceThreadIds(input: CollectInheritedReadSlicesInput): string[] {
@@ -357,6 +383,7 @@ export function collectInheritedReadSlices(
     sourceManifestByThread: input.sourceManifestByThread,
     blobDir: resolveCasBlobDir(input.workspacePath, input.fallbackBlobDir),
     maxChars: Math.max(0, Math.trunc(input.maxTotalChars ?? 20_000)),
+    seenDirectPaths: new Set<string>(),
     seenFullPaths: new Set<string>(),
     seenSliceKeys: new Set<string>(),
     slices: [],
@@ -370,19 +397,32 @@ export function collectInheritedReadSlices(
      ORDER BY rowid DESC`,
   );
 
+  const explicitFileRows: Array<Record<string, unknown>> = [];
+  const multiFileRows: Array<Record<string, unknown>> = [];
   for (const tid of threadIds) {
     const rows = selectByThread.all(tid) as Array<Record<string, unknown>>;
     for (const row of rows) {
       if (!input.validRunIds.has(String(row.run_id))) continue;
       const toolName = String(row.tool_name);
-      if (FILE_READ_TOOL_SET.has(toolName)) {
-        collectDirectReadRow(state, row);
+      if (
+        FILE_READ_TOOL_SET.has(toolName) ||
+        (input.includeWrittenFiles && FILE_WRITE_TOOL_SET.has(toolName))
+      ) {
+        explicitFileRows.push(row);
       } else if (MULTI_FILE_READ_TOOL_SET.has(toolName)) {
-        collectGrepReadRow(state, row);
-      } else if (input.includeWrittenFiles && FILE_WRITE_TOOL_SET.has(toolName)) {
-        collectWrittenFileRow(state, row);
+        multiFileRows.push(row);
       }
     }
+  }
+  for (const row of explicitFileRows) {
+    if (FILE_READ_TOOL_SET.has(String(row.tool_name))) {
+      collectDirectReadRow(state, row);
+    } else {
+      collectWrittenFileRow(state, row);
+    }
+  }
+  for (const row of multiFileRows) {
+    collectGrepReadRow(state, row);
   }
   return state.slices;
 }

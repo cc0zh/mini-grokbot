@@ -33,6 +33,14 @@ export function extractInspectableText(rawOutput: string): string {
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     if (typeof parsed.content === "string") return parsed.content;
+    const preview = parsed.preview;
+    if (
+      preview &&
+      typeof preview === "object" &&
+      typeof (preview as { content?: unknown }).content === "string"
+    ) {
+      return (preview as { content: string }).content;
+    }
     const parts: string[] = [];
     if (typeof parsed.stdout === "string" && parsed.stdout.length > 0) parts.push(parsed.stdout);
     if (typeof parsed.stderr === "string" && parsed.stderr.length > 0) parts.push(parsed.stderr);

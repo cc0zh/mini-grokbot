@@ -257,7 +257,7 @@ try {
     }
 
     if (userStr.includes("模拟可恢复异常")) {
-      if (transientFailCount === 0) {
+      if (transientFailCount < 3) {
         transientFailCount += 1;
         sseError(res, 500, "TRANSIENT_UPSTREAM_TIMEOUT");
         return;
@@ -337,6 +337,7 @@ try {
 
   runningA = await startChild(dbPathA, token, {
     ...fixture.env,
+    DESK_LLM_RETRY_BASE_MS: "20",
     DESK_WORKER_IDLE_MS: "1200",
     DESK_WORKER_HARD_TIMEOUT_MS: "2200",
   });
@@ -614,7 +615,11 @@ try {
         { timeout: 12_000 },
       );
 
-      assert.equal(transientFailCount, 1, "transient upstream 500 must fail exactly once");
+      assert.equal(
+        transientFailCount,
+        3,
+        "transient upstream 500 must exhaust 1 + 2 stream retries before Secretary callback retry",
+      );
       assert.equal(autoRetryDispatchCount, 1, "auto-retry dispatch must be capped at 1");
       assert.equal(
         await page.getByTestId("desk-right-rail").getAttribute("data-empty"),

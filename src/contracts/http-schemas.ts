@@ -429,6 +429,7 @@ export const deskSseEvents = {
     runId: id,
     role: sessionKindSchema,
     delta: z.string().min(1),
+    reset: z.boolean().optional(),
   }),
   "desk.text_delta": z.strictObject({
     threadId: id,

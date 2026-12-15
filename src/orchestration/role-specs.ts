@@ -388,10 +388,12 @@ function createControlPlaneRoleSpec(): RoleSpec {
               ) {
                 continue;
               }
-              ctx.store.mailbox.setAutoRetryCount(
-                child.workerSessionId,
-                ctx.store.mailbox.getAutoRetryCount(child.workerSessionId) + 1,
-              );
+              if (ctx.store.getLatestRun(child.workerSessionId)?.status !== "failed") {
+                ctx.store.mailbox.setAutoRetryCount(
+                  child.workerSessionId,
+                  ctx.store.mailbox.getAutoRetryCount(child.workerSessionId) + 1,
+                );
+              }
               const cleared = dismissWorkerAttentionTypesInTx(
                 ctx.store,
                 child.workerSessionId,
@@ -522,6 +524,12 @@ function buildDataTurnToolSpec(
     ...(dataTools.handlers.onExecEnd ? { onExecEnd: dataTools.handlers.onExecEnd } : {}),
     ...(dataTools.handlers.checkFileWriteFreshness
       ? { checkFileWriteFreshness: dataTools.handlers.checkFileWriteFreshness }
+      : {}),
+    ...(dataTools.handlers.capturePreScriptReadState
+      ? { capturePreScriptReadState: dataTools.handlers.capturePreScriptReadState }
+      : {}),
+    ...(dataTools.handlers.reconcilePostScriptReadState
+      ? { reconcilePostScriptReadState: dataTools.handlers.reconcilePostScriptReadState }
       : {}),
     resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
     handlers: dataTools.handlers,
@@ -733,9 +741,13 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           if (outcome !== "failed") return true;
           cancelFailedTurnAsksInTx(ctx.store, loaded.worker.id, turn.epoch);
           const stats = ctx.store.receipts.computeSessionStats(loaded.worker.id);
+          const persistedOk = Math.max(
+            0,
+            (stats?.totalToolCalls ?? 0) - (stats?.failureCount ?? 0),
+          );
           return FailurePolicy.hasProgressForBudgetRetry({
             changedFilesCount: evidence?.changedFiles.length ?? 0,
-            okToolCount: countOkToolExecutions(toolExecutions),
+            okToolCount: Math.max(countOkToolExecutions(toolExecutions), persistedOk),
             anomalies: stats?.anomalies ?? [],
           });
         },

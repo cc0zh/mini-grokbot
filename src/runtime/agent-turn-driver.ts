@@ -164,6 +164,10 @@ function buildWorkspaceToolContext(
     { plane: "data" }
   >["checkFileWriteFreshness"],
   readonlyMounts?: Extract<TurnToolBindingSpec, { plane: "data" }>["readonlyMounts"],
+  scriptReadReconciler?: {
+    readonly capturePreScriptReadState?: (() => unknown) | undefined;
+    readonly reconcilePostScriptReadState?: ((preState: unknown) => readonly string[]) | undefined;
+  },
 ): Partial<ToolContext> {
   const unbound = { ok: false, code: "workspace_not_bound" };
   const stale = { ok: false, code: "stale_epoch" };
@@ -243,10 +247,9 @@ function buildWorkspaceToolContext(
         scriptInput,
         async () => {
           if (!workspaceHooks) return unbound;
-          const skillDirs =
-            activatedGlobalSkillDirs && activatedGlobalSkillDirs.size > 0
-              ? [...activatedGlobalSkillDirs]
-              : undefined;
+          const skillDirs = activatedGlobalSkillDirs?.size
+            ? [...activatedGlobalSkillDirs]
+            : undefined;
           const effectiveMounts = args.readonlyMounts ?? readonlyMounts;
           return workspaceHooks.runProjectScript(scriptRoot, {
             ...scriptInput,
@@ -257,6 +260,7 @@ function buildWorkspaceToolContext(
         },
         externalTape,
         traceCollector,
+        { ...scriptReadReconciler, isStale: isTurnStale },
       );
       recordObservedScriptRun(collector, args.command, args.args, res);
       return res;
@@ -353,6 +357,10 @@ function bindGatedTurnTools(params: {
       toolSpec.activatedGlobalSkillDirs,
       toolSpec.checkFileWriteFreshness,
       toolSpec.readonlyMounts,
+      {
+        capturePreScriptReadState: toolSpec.capturePreScriptReadState,
+        reconcilePostScriptReadState: toolSpec.reconcilePostScriptReadState,
+      },
     ),
     ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
     ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
@@ -641,24 +649,21 @@ export function createAgentTurnDriver({
         vision,
         tools,
         gate,
-        ...(allowedToolNames ? { allowedToolNames } : {}),
+        allowedToolNames,
         sessionId: assembled.sessionId,
         signal: request.signal,
-        ...(request.maxLlmTurns !== undefined ? { maxLlmTurns: request.maxLlmTurns } : {}),
-        ...(request.maxToolCalls !== undefined ? { maxToolCalls: request.maxToolCalls } : {}),
-        ...(request.livenessCheck ? { livenessCheck: request.livenessCheck } : {}),
-        ...(request.setSteerHandler ? { setSteerHandler: request.setSteerHandler } : {}),
-        ...(request.onActivity ? { onActivity: request.onActivity } : {}),
-        ...(request.onTextDelta ? { onTextDelta: request.onTextDelta } : {}),
-        ...(request.onThinkingDelta ? { onThinkingDelta: request.onThinkingDelta } : {}),
-        ...(request.onToolActivity ? { onToolActivity: request.onToolActivity } : {}),
-        ...(request.onToolExecution
-          ? {
-              onToolExecution: (cap: ToolExecutionCapture) =>
-                request.onToolExecution?.(enrichSingleToolExecution(cap)),
-            }
-          : {}),
-        ...(request.traceCollector ? { traceCollector: request.traceCollector } : {}),
+        maxLlmTurns: request.maxLlmTurns,
+        maxToolCalls: request.maxToolCalls,
+        livenessCheck: request.livenessCheck,
+        setSteerHandler: request.setSteerHandler,
+        onActivity: request.onActivity,
+        onTextDelta: request.onTextDelta,
+        onThinkingDelta: request.onThinkingDelta,
+        onToolActivity: request.onToolActivity,
+        onToolExecution: request.onToolExecution
+          ? (cap: ToolExecutionCapture) => request.onToolExecution?.(enrichSingleToolExecution(cap))
+          : undefined,
+        traceCollector: request.traceCollector,
       });
 
       const promptSpec = request.promptSpec;
