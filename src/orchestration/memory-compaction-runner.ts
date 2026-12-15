@@ -34,7 +34,8 @@ export type TopicCompactionOutcome =
         | "driver_unavailable"
         | "distill_failed"
         | "poison_pill_dead_lettered"
-        | "watermark_shifted";
+        | "watermark_shifted"
+        | "workspace_changed";
       readonly errorMessage?: string;
       readonly deadLetterId?: string;
     }
@@ -221,9 +222,61 @@ interface PreparedTopicCompaction {
   readonly toSeq: number;
   readonly fromRowid: number;
   readonly toRowid: number;
+  readonly sliceKeys: readonly string[];
   readonly turns: readonly MemoryCompactionTurnDigest[];
   readonly existingExperiences: MemoryCompactionDistillRequest["existingExperiences"];
   readonly dirtyFiles: MemoryCompactionDistillRequest["dirtyFiles"];
+}
+
+function sliceKeyOf(slice: SettledMainlineTurnSlice): string {
+  return `${slice.runId}:${slice.inputMessageId}:${slice.assistantMessageId}:${slice.assistantMessageRowid}`;
+}
+
+function isPreparedBatchStillValid(
+  prepared: PreparedTopicCompaction,
+  reconciled: {
+    readonly watermark: MemoryCompactionWatermark;
+    readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
+  },
+): boolean {
+  if (
+    reconciled.watermark.compactedMessageRowid !== prepared.fromRowid ||
+    reconciled.watermark.compactedSeq !== prepared.fromSeq
+  ) {
+    return false;
+  }
+  const prefixSlices = reconciled.unmergedSlices.filter(
+    (t) => t.assistantMessageRowid <= prepared.toRowid,
+  );
+  if (prefixSlices.length !== prepared.sliceKeys.length) {
+    return false;
+  }
+  return prefixSlices.every((t, idx) => sliceKeyOf(t) === prepared.sliceKeys[idx]);
+}
+
+function advanceWatermarkPastBatchInTx(
+  store: DeskStore,
+  prepared: PreparedTopicCompaction,
+  reconciled: {
+    readonly watermark: MemoryCompactionWatermark;
+    readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
+  },
+): MemoryCompactionWatermark {
+  const remainingAfterRowid = reconciled.unmergedSlices.filter(
+    (t) => t.assistantMessageRowid > prepared.toRowid,
+  );
+  const nextCompactedSeq = Math.max(
+    0,
+    reconciled.watermark.settledSeq - remainingAfterRowid.length,
+  );
+  return store.memory.saveWatermark({
+    topicId: prepared.topicId,
+    settledSeq: reconciled.watermark.settledSeq,
+    compactedSeq: nextCompactedSeq,
+    unmergedTurns: remainingAfterRowid.length,
+    lastMessageRowid: reconciled.watermark.lastMessageRowid,
+    compactedMessageRowid: prepared.toRowid,
+  });
 }
 
 export class MemoryCompactionRunner {
@@ -435,6 +488,7 @@ export class MemoryCompactionRunner {
         toSeq: snap.watermark.settledSeq,
         fromRowid: snap.watermark.compactedMessageRowid,
         toRowid: snap.watermark.lastMessageRowid,
+        sliceKeys: snap.unmergedSlices.map(sliceKeyOf),
         turns,
         existingExperiences: snap.activeExps.map((r) => ({
           id: r.item.id,
@@ -543,9 +597,12 @@ export class MemoryCompactionRunner {
     return { kind: "abort", outcome: { executed: false, reason: "coordinator_closed" } };
   }
 
-  private commitPoisonPillDeadLetterInTx(
+  private commitInAuthorizedTx(
     prepared: PreparedTopicCompaction,
-    info: { readonly errorMessage: string; readonly rawText: string; readonly attempts: number },
+    onAuthorized: (context: {
+      readonly topic: NonNullable<ReturnType<DeskStore["getTopic"]>>;
+      readonly nextWatermark: MemoryCompactionWatermark;
+    }) => TopicCompactionOutcome,
   ): TopicCompactionOutcome {
     return this.ctx.store.transaction<TopicCompactionOutcome>(() => {
       if (this.closed || this.ctx.isClosed()) {
@@ -553,13 +610,27 @@ export class MemoryCompactionRunner {
       }
       const topic = this.ctx.store.getTopic(prepared.topicId);
       if (!topic) return { executed: false, reason: "topic_not_found" };
+      if (topic.archivedAt) return { executed: false, reason: "topic_archived" };
+      if ((topic.workspacePath ?? null) !== (prepared.workspacePath ?? null)) {
+        return { executed: false, reason: "workspace_changed" };
+      }
       if (!isTopicIdleInTx(this.ctx.store, prepared.topicId)) {
         return { executed: false, reason: "topic_busy" };
       }
       const reconciled = reconcileTopicMemoryWatermarkInTx(this.ctx.store, prepared.topicId);
-      if (reconciled.watermark.lastMessageRowid < prepared.toRowid) {
+      if (!isPreparedBatchStillValid(prepared, reconciled)) {
         return { executed: false, reason: "watermark_shifted" };
       }
+      const nextWatermark = advanceWatermarkPastBatchInTx(this.ctx.store, prepared, reconciled);
+      return onAuthorized({ topic, nextWatermark });
+    });
+  }
+
+  private commitPoisonPillDeadLetterInTx(
+    prepared: PreparedTopicCompaction,
+    info: { readonly errorMessage: string; readonly rawText: string; readonly attempts: number },
+  ): TopicCompactionOutcome {
+    return this.commitInAuthorizedTx(prepared, () => {
       const rawOutputSha256 = createHash("sha256").update(info.rawText, "utf8").digest("hex");
       const deadLetter = this.ctx.store.memory.recordCompactionDeadLetter({
         topicId: prepared.topicId,
@@ -568,21 +639,6 @@ export class MemoryCompactionRunner {
         errorSummary: info.errorMessage,
         rawOutputSha256,
         attempts: info.attempts,
-      });
-      const remainingAfterRowid = selectSubstantiveMainlineTurns(
-        this.ctx.store.memory.collectSettledMainlineTurns(prepared.topicId),
-      ).filter((t) => t.assistantMessageRowid > prepared.toRowid);
-      const nextCompactedSeq = Math.max(
-        0,
-        reconciled.watermark.settledSeq - remainingAfterRowid.length,
-      );
-      this.ctx.store.memory.saveWatermark({
-        topicId: prepared.topicId,
-        settledSeq: reconciled.watermark.settledSeq,
-        compactedSeq: nextCompactedSeq,
-        unmergedTurns: remainingAfterRowid.length,
-        lastMessageRowid: reconciled.watermark.lastMessageRowid,
-        compactedMessageRowid: prepared.toRowid,
       });
       return {
         executed: false,
@@ -628,21 +684,7 @@ export class MemoryCompactionRunner {
     prepared: PreparedTopicCompaction,
     rawCandidates: readonly MemoryCompactionCandidateInput[],
   ): TopicCompactionOutcome {
-    return this.ctx.store.transaction<TopicCompactionOutcome>(() => {
-      if (this.closed || this.ctx.isClosed()) {
-        return { executed: false, reason: "coordinator_closed" };
-      }
-      const topic = this.ctx.store.getTopic(prepared.topicId);
-      if (!topic) return { executed: false, reason: "topic_not_found" };
-      if (!isTopicIdleInTx(this.ctx.store, prepared.topicId)) {
-        return { executed: false, reason: "topic_busy" };
-      }
-
-      const reconciled = reconcileTopicMemoryWatermarkInTx(this.ctx.store, prepared.topicId);
-      if (reconciled.watermark.lastMessageRowid < prepared.toRowid) {
-        return { executed: false, reason: "watermark_shifted" };
-      }
-
+    return this.commitInAuthorizedTx(prepared, ({ topic, nextWatermark }) => {
       const existingRecords = this.ctx.store.memory.listAllActiveForCompaction(prepared.topicId);
       const topicTombstones = this.ctx.store.memory.listTombstones({
         scope: "topic",
@@ -655,22 +697,6 @@ export class MemoryCompactionRunner {
         tombstones: [...topicTombstones, ...globalTombstones],
         validateRelPath: MemoryPolicy.validateSafeRelPath,
         inspectFileState: (rel) => inspectWorkspaceMemoryFileState(topic.workspacePath, rel),
-      });
-
-      const remainingAfterRowid = selectSubstantiveMainlineTurns(
-        this.ctx.store.memory.collectSettledMainlineTurns(prepared.topicId),
-      ).filter((t) => t.assistantMessageRowid > prepared.toRowid);
-      const nextCompactedSeq = Math.max(
-        0,
-        reconciled.watermark.settledSeq - remainingAfterRowid.length,
-      );
-      const nextWatermark = this.ctx.store.memory.saveWatermark({
-        topicId: prepared.topicId,
-        settledSeq: reconciled.watermark.settledSeq,
-        compactedSeq: nextCompactedSeq,
-        unmergedTurns: remainingAfterRowid.length,
-        lastMessageRowid: reconciled.watermark.lastMessageRowid,
-        compactedMessageRowid: prepared.toRowid,
       });
 
       if (evaluated.isNoop) {
