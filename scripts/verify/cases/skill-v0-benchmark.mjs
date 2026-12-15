@@ -725,7 +725,7 @@ export default async function verifySkillV0Benchmark() {
   };
 
   const waitWorkerSettled = async (workerId, prevRunId) => {
-    await pollUntil(`worker ${workerId} settled`, async () => {
+    return await pollUntil(`worker ${workerId} settled`, async () => {
       const snap = service.desk.getSessionSnapshot(workerId);
       const run = snap?.latestRun;
       if (run && run.id !== prevRunId && run.status !== "running") {
@@ -1315,7 +1315,7 @@ export default async function verifySkillV0Benchmark() {
       text: "TAG_REUSE_SPAWN 派生子代理验证技能继承",
     });
     assert.equal(spawnTurnRes.status, 200);
-    await waitWorkerSettled(reusedWorkerId, prevReuseRun3);
+    const spawnRun = await waitWorkerSettled(reusedWorkerId, prevReuseRun3);
 
     const spawnOutputs = captured.toolOutputsByTag.get("TAG_REUSE_SPAWN") ?? [];
     assert.equal(spawnOutputs.length, 1);
@@ -1323,6 +1323,7 @@ export default async function verifySkillV0Benchmark() {
     const childSubagentId = spawnOutputs[0].subagentSessionId;
     assert(childSubagentId);
     await waitWorkerSettled(childSubagentId, null);
+    await waitWorkerSettled(reusedWorkerId, spawnRun.id);
 
     const subagentOutputs = captured.toolOutputsByTag.get("TAG_SUBAGENT_INHERIT") ?? [];
     assert.equal(subagentOutputs.length, 2);
@@ -1350,7 +1351,7 @@ export default async function verifySkillV0Benchmark() {
       text: "TAG_REUSE_ESCALATE_SPAWN 尝试派生带全局技能前缀的子代理",
     });
     assert.equal(escSpawnTurnRes.status, 200);
-    await waitWorkerSettled(reusedWorkerId, prevReuseRun4);
+    const escSpawnRun = await waitWorkerSettled(reusedWorkerId, prevReuseRun4);
 
     const escSpawnOutputs = captured.toolOutputsByTag.get("TAG_REUSE_ESCALATE_SPAWN") ?? [];
     assert.equal(escSpawnOutputs.length, 1);
@@ -1358,6 +1359,7 @@ export default async function verifySkillV0Benchmark() {
     const escChildId = escSpawnOutputs[0].subagentSessionId;
     assert(escChildId);
     await waitWorkerSettled(escChildId, null);
+    await waitWorkerSettled(reusedWorkerId, escSpawnRun.id);
 
     const subEscReq = captured.workerRequestsByTag.get("TAG_SUBAGENT_ESCALATE");
     assert(subEscReq, "expected TAG_SUBAGENT_ESCALATE worker request");

@@ -243,6 +243,29 @@ export function prepareManifestTreeStage(input: {
   }
 }
 
+function verifyFileSha256(absPath: string, expectedSha256: string): boolean {
+  const bytes = readFileSync(absPath);
+  return createHash("sha256").update(bytes).digest("hex") === expectedSha256;
+}
+
+function restoreWrittenStageFiles(
+  blobsDir: string,
+  writtenItems: ReadonlyArray<{ targetAbs: string; stageAbs: string; sha256: string }>,
+): void {
+  for (const item of writtenItems) {
+    if (existsSync(item.stageAbs)) continue;
+    const blobPath = path.join(blobsDir, item.sha256);
+    const source = existsSync(blobPath)
+      ? blobPath
+      : existsSync(item.targetAbs)
+        ? item.targetAbs
+        : null;
+    if (!source) continue;
+    mkdirSync(path.dirname(item.stageAbs), { recursive: true });
+    copyFileSync(source, item.stageAbs);
+  }
+}
+
 function rollbackStagedApply(
   plan: PreparedTreeStagePlan,
   writtenItems: ReadonlyArray<{ relPath: string; targetAbs: string }>,
@@ -274,7 +297,12 @@ export function applyStagedTreeFs(plan: PreparedTreeStagePlan): {
 } {
   const restoredFiles: string[] = [];
   const deletedItems: Array<{ relPath: string; absPath: string }> = [];
-  const writtenItems: Array<{ relPath: string; targetAbs: string }> = [];
+  const writtenItems: Array<{
+    relPath: string;
+    targetAbs: string;
+    stageAbs: string;
+    sha256: string;
+  }> = [];
   const postApplyManifest: Record<string, WorkspaceManifestEntry> = { ...plan.targetTree };
   try {
     for (const item of plan.toDelete) {
@@ -285,10 +313,22 @@ export function applyStagedTreeFs(plan: PreparedTreeStagePlan): {
       restoredFiles.push(item.relPath);
     }
     for (const item of plan.stagedWrites) {
-      if (!existsSync(item.stageAbs)) continue;
+      if (!existsSync(item.stageAbs)) {
+        const blobPath = path.join(plan.blobsDir, item.entry.sha256);
+        if (!existsSync(blobPath) || !verifyFileSha256(blobPath, item.entry.sha256)) {
+          throw new Error(`Missing staged file for ${item.relPath}: ${item.stageAbs}`);
+        }
+        mkdirSync(path.dirname(item.stageAbs), { recursive: true });
+        copyFileSync(blobPath, item.stageAbs);
+      }
       mkdirSync(path.dirname(item.targetAbs), { recursive: true });
       renameSync(item.stageAbs, item.targetAbs);
-      writtenItems.push({ relPath: item.relPath, targetAbs: item.targetAbs });
+      writtenItems.push({
+        relPath: item.relPath,
+        targetAbs: item.targetAbs,
+        stageAbs: item.stageAbs,
+        sha256: item.entry.sha256,
+      });
       const st = statSync(item.targetAbs);
       postApplyManifest[item.relPath] = {
         sha256: item.entry.sha256,
@@ -297,12 +337,16 @@ export function applyStagedTreeFs(plan: PreparedTreeStagePlan): {
       };
       restoredFiles.push(item.relPath);
     }
+    try {
+      cleanupStageDir(plan.stageDir);
+    } catch {
+      // Best-effort cleanup of empty stage directory after successful apply.
+    }
     return { restoredFiles: [...new Set(restoredFiles)].sort(), postApplyManifest };
   } catch (err) {
+    restoreWrittenStageFiles(plan.blobsDir, writtenItems);
     rollbackStagedApply(plan, writtenItems, deletedItems);
     throw err;
-  } finally {
-    cleanupStageDir(plan.stageDir);
   }
 }
 

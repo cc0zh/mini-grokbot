@@ -557,16 +557,29 @@ export function rewindCheckpointOp(
       checkpointId: cp.id,
       stageDir: preparedFs.plan.stageDir,
       payload: {
+        operation: "rewind",
+        workspacePath: topic.workspacePath,
+        blobsDir: preparedFs.plan.blobsDir,
         stagedWrites: preparedFs.plan.stagedWrites.map((w) => ({
           relPath: w.relPath,
           stageAbs: w.stageAbs,
           targetAbs: w.targetAbs,
+          sha256: w.entry.sha256,
         })),
         toDelete: preparedFs.plan.toDelete.map((d) => ({
           relPath: d.relPath,
           absPath: d.absPath,
           rootRealPath: d.rootRealPath,
         })),
+        rewindCheckpointSpec: {
+          baselineManifest: currentManifest,
+          targetTree: preparedFs.plan.targetTree,
+          taskId: cp.taskId,
+          parentSessionId: cp.parentSessionId,
+          stage: cp.stage,
+          intentSummary: `回退至检查点 ${checkpointId.slice(0, 8)}（${cp.intentSummary.slice(0, 60)}）`,
+          decisionNotes: note ?? "",
+        },
       },
     });
 
