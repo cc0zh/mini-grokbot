@@ -100,7 +100,7 @@ export function formatStaleReadsXml(staleReads?: readonly StaleReadNotice[]): st
   if (!staleReads || staleReads.length === 0) return "";
   const lines = staleReads.map(
     (s) =>
-      `  <stale path="${escapeXmlAttr(s.path)}" receiptId="${escapeXmlAttr(s.receiptId)}" reason="${escapeXmlAttr(s.reason)}">文件自 #${escapeXmlAttr(s.receiptId)} 读取后已${s.reason === "deleted" ? "删除" : "变更"}，请勿依赖旧行号，必要时重新读取。</stale>`,
+      `  <stale path="${escapeXmlAttr(s.path)}" receiptId="${escapeXmlAttr(s.receiptId)}" reason="${escapeXmlAttr(s.reason)}">文件自上次读取/写入（#${escapeXmlAttr(s.receiptId)}）后已在磁盘发生${s.reason === "deleted" ? "删除" : "外部变更或回滚"}，禁止盲目覆盖；修改前必须重新 read_project_file 确认最新内容。</stale>`,
   );
   return `<stale-reads>\n${lines.join("\n")}\n</stale-reads>`;
 }
@@ -279,4 +279,42 @@ export function formatDeskUpdateEntryXml(u: DeskUpdateFormatItem): string {
   const attrs = formatDeskUpdateAttrs(u);
   const bodyLines = formatDeskUpdateBodyLines(u);
   return `  <update ${attrs}>\n    ${wrapUntrustedContent(source, bodyLines.join("\n"))}\n  </update>`;
+}
+
+function extractTagLines(text: string, tag: "read-files" | "modified-files"): string[] {
+  const re = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "gi");
+  const out: string[] = [];
+  let match: RegExpExecArray | null = re.exec(text);
+  while (match) {
+    for (const raw of (match[1] ?? "").split(/\r?\n/)) {
+      const cleaned = raw.replace(/^\s*[-*]\s*/, "").trim();
+      if (cleaned) out.push(cleaned);
+    }
+    match = re.exec(text);
+  }
+  return [...new Set(out)];
+}
+
+export function formatHandoffAnchorXml(rawSummary: string | null | undefined): string {
+  const trimmed = rawSummary?.trim() ?? "";
+  if (!trimmed) return "";
+  const readFiles = extractTagLines(trimmed, "read-files");
+  const modifiedFiles = extractTagLines(trimmed, "modified-files");
+  const prose = trimmed
+    .replace(/<read-files>[\s\S]*?<\/read-files>/gi, "")
+    .replace(/<modified-files>[\s\S]*?<\/modified-files>/gi, "")
+    .trim();
+  const blocks: string[] = [];
+  if (prose) blocks.push(escapePromptData(prose));
+  if (readFiles.length > 0) {
+    blocks.push(
+      `<read-files>\n${readFiles.map((f) => `- ${escapePromptData(f)}`).join("\n")}\n</read-files>`,
+    );
+  }
+  if (modifiedFiles.length > 0) {
+    blocks.push(
+      `<modified-files>\n${modifiedFiles.map((f) => `- ${escapePromptData(f)}`).join("\n")}\n</modified-files>`,
+    );
+  }
+  return `<handoff-summary>\n${blocks.join("\n")}\n</handoff-summary>`;
 }

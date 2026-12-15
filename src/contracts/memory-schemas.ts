@@ -13,6 +13,18 @@ export const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
 export const memoryDirtyReasonSchema = z.enum(["file_missing", "file_modified"]);
 export const memoryCompactionBatchStatusSchema = z.enum(["committed", "rolled_back"]);
 
+export const memoryCompactionDeadLetterSchema = z.strictObject({
+  id,
+  topicId: id,
+  fromRowid: z.int().nonnegative(),
+  toRowid: z.int().nonnegative(),
+  errorSummary: nonblankText,
+  rawOutputSha256: z.string().length(64),
+  attempts: z.int().positive(),
+  createdAt: timestamp,
+});
+export type MemoryCompactionDeadLetterRecord = z.infer<typeof memoryCompactionDeadLetterSchema>;
+
 export const MAX_MEMORY_SUMMARY_CHARS = 80;
 export const MAX_MEMORY_DETAIL_CHARS = 8_000;
 export const MAX_LSM_EXPERIENCE_DETAIL_CHARS = 1_500;

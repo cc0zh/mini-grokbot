@@ -300,12 +300,12 @@ function verifyHydrationPrefixConstancyAndVisionGating() {
     height: 5,
   });
 
-  // Model vision inference & explicit env override
+  // Model vision support is strictly explicit via OPENAI_SUPPORTS_VISION (no model-name regex guessing)
   assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "local-test-model" }), false);
-  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "gpt-4o-mini" }), true);
-  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "claude-4-sonnet" }), true);
-  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "gemini-2.5-pro" }), true);
-  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "qwen2.5-vl-72b" }), true);
+  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "gpt-4o-mini" }), false);
+  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "claude-4-sonnet" }), false);
+  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "gemini-2.5-pro" }), false);
+  assert.equal(ImagePolicy.resolveVisionSupport({ OPENAI_MODEL: "qwen2.5-vl-72b" }), false);
   assert.equal(
     ImagePolicy.resolveVisionSupport({
       OPENAI_MODEL: "gpt-4o",
@@ -315,8 +315,22 @@ function verifyHydrationPrefixConstancyAndVisionGating() {
   );
   assert.equal(
     ImagePolicy.resolveVisionSupport({
+      OPENAI_MODEL: "gpt-4o",
+      OPENAI_SUPPORTS_VISION: "0",
+    }),
+    false,
+  );
+  assert.equal(
+    ImagePolicy.resolveVisionSupport({
       OPENAI_MODEL: "local-test-model",
       OPENAI_SUPPORTS_VISION: "1",
+    }),
+    true,
+  );
+  assert.equal(
+    ImagePolicy.resolveVisionSupport({
+      OPENAI_MODEL: "local-test-model",
+      OPENAI_SUPPORTS_VISION: "true",
     }),
     true,
   );

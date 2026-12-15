@@ -160,6 +160,8 @@ const MEMORY_METHODS = Object.freeze({
   getCompactionBatchById: MemoryCompactionLedger.getBatchById,
   listCompactionBatches: MemoryCompactionLedger.listBatches,
   markCompactionBatchRolledBack: MemoryCompactionLedger.markBatchRolledBack,
+  recordCompactionDeadLetter: MemoryCompactionLedger.recordDeadLetter,
+  listCompactionDeadLetters: MemoryCompactionLedger.listDeadLetters,
   syncGlobalMirrors: syncGlobalMemoryMirrors,
   syncTopicMirrors: syncTopicMemoryMirrors,
 });
@@ -288,6 +290,8 @@ export class DeskStore extends SessionStore {
       cloneForRunMap: ReceiptStore.cloneReceiptsForRunMap,
       getById: ReceiptStore.getReceiptById,
       detectStaleReads: ReceiptStore.detectStaleReads,
+      checkFileWriteFreshness: ReceiptStore.checkFileWriteFreshness,
+      rollbackFileBaselinesForRewind: ReceiptStore.rollbackFileBaselinesForRewind,
       listActivity: ReceiptStore.listActivity,
       computeSessionStats: ReceiptStore.computeSessionStats,
     });

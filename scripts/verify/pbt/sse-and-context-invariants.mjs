@@ -250,6 +250,31 @@ function verifyPrefixCacheAndProtocolFrameInvariants() {
         JSON.stringify(wHuman.historyMessages),
         "Worker Position-2 native prefix+history messages must stay byte-identical across topic rename, stage edit, and human/delegated switch",
       );
+      if (s.handoff) {
+        const wNoHandoff = buildWorkerUserPrompt({
+          history: sharedHistory,
+          hardRules: { global: [], topic: [sharedRule] },
+          currentTask: s.task1,
+          topicMeta: {
+            topicId: "topic-fixed",
+            topicTitle: s.title1,
+            workerName: "W1",
+            isHumanTurn: false,
+          },
+          systemPrompt: WORKER_SYSTEM_PROMPT,
+          tools: [],
+          contextWindow: s.contextWindow,
+        });
+        assert.equal(
+          JSON.stringify(wDelegated.historyMessages[0]),
+          JSON.stringify(wNoHandoff.historyMessages[0]),
+          "Position-2 stablePrefix message must stay byte-identical when Position-3 handoffSummary changes",
+        );
+        assert(
+          JSON.stringify(wDelegated.historyMessages.slice(2)).includes("<handoff-summary>"),
+          "handoffSummary must reside in Position-3 anchor rather than Position-2 stablePrefix",
+        );
+      }
       assert(wHuman.promptMessage.includes('mode="human_direct"'));
       assert(wDelegated.promptMessage.includes('mode="delegated_task"'));
 
@@ -720,7 +745,12 @@ function verifyOrphanFailedRunReceiptsCompactionAndRewindInvariants() {
           );
           assert(receiptsAfter1.every((r) => r.inputMessageId === run1.inputMessage.id));
           const longReceipt1 = receiptsAfter1[1];
-          assert(longReceipt1.replayText.includes(`[receipt #${longReceipt1.receiptId}`));
+          assert.equal(
+            longReceipt1.replayText,
+            execs1[1].rawOutput,
+            "Turn N+1 receipt replayText must stay verbatim (no 800-char post-hoc folding)",
+          );
+          assert(longReceipt1.replayText.includes(`LOG_A_${s.idx}_L15_TOKEN_${s.tokenNoise}`));
 
           // Run 2: continuation (either same-text retry without pre-append or new prompt)
           const prompt2 = s.sameTextRetry ? prompt1 : `继续完成阶段二 #${s.idx}`;
@@ -771,7 +801,8 @@ function verifyOrphanFailedRunReceiptsCompactionAndRewindInvariants() {
               `continuation historyMessages must replay toolCallId ${rec.toolCallId}`,
             );
           }
-          assert(serializedRun2.includes(`[receipt #${longReceipt1.receiptId}`));
+          assert(serializedRun2.includes(`LOG_A_${s.idx}_L15_TOKEN_${s.tokenNoise}`));
+          assert.equal(serializedRun2.includes(`[receipt #${longReceipt1.receiptId}`), false);
           assert(serializedRun2.includes("[本轮执行中断，以上为已落盘工具回执。]"));
 
           // Complete Run 2 normally, then execute Run 3 which modifies rewound file & FAILS
@@ -838,7 +869,8 @@ function verifyOrphanFailedRunReceiptsCompactionAndRewindInvariants() {
           assertValidAgentMessageAlternation(builtAfterRewind.historyMessages);
           const serializedAfterRewind = JSON.stringify(builtAfterRewind.historyMessages);
           assert(
-            serializedAfterRewind.includes(longReceipt1.receiptId),
+            serializedAfterRewind.includes(longReceipt1.toolCallId) &&
+              serializedAfterRewind.includes(`LOG_A_${s.idx}_L15_TOKEN_${s.tokenNoise}`),
             "pre-checkpoint failed Run receipts must remain replayed after rewind",
           );
           assert.equal(
@@ -924,7 +956,7 @@ function verifyOrphanFailedRunReceiptsCompactionAndRewindInvariants() {
           );
           assert(
             JSON.stringify(builtPostBoundary.historyMessages).includes(longReceipt1.receiptId),
-            "post-boundary stablePrefix <handoff-summary> must still expose #r_ anchor",
+            "post-boundary Position-3 <handoff-summary> anchor must still expose #r_ anchor",
           );
         } finally {
           db.close();

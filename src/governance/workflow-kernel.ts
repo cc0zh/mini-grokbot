@@ -497,6 +497,7 @@ function evaluateReceiptStatusGate(
   const ok = [
     Boolean(wr),
     wr?.status === "done",
+    wr?.verificationStatus !== "failed",
     !wr?.needs_user_input,
     !wr?.blocker,
     !input.hasPendingAsk,
@@ -508,7 +509,9 @@ function evaluateReceiptStatusGate(
     status: "failed",
     reason: input.hasPendingAsk
       ? "Worker still has a pending ask."
-      : `Worker receipt not done (status=${String(wr?.status ?? "missing")}).`,
+      : wr?.verificationStatus === "failed"
+        ? "Worker receipt verification failed."
+        : `Worker receipt not done (status=${String(wr?.status ?? "missing")}).`,
     receiptId: null,
   };
 }

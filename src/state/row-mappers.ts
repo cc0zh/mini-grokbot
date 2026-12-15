@@ -8,6 +8,9 @@ import {
   type Message,
   memoryItemSchema,
   messageSchema,
+  type RawLlmUsage,
+  type Run,
+  runSchema,
   type Schedule,
   type SecretarySession,
   type SnapshotRecord,
@@ -251,3 +254,41 @@ export const snapshotFromRow = (row: Row): SnapshotRecord =>
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+
+function extractRunUsage(row: Row): RawLlmUsage | undefined {
+  const hasUsage =
+    row.input_tokens != null ||
+    row.output_tokens != null ||
+    row.cache_read_tokens != null ||
+    row.cache_write_tokens != null;
+  if (!hasUsage) return undefined;
+  return {
+    inputTokens: Number(row.input_tokens ?? 0),
+    outputTokens: Number(row.output_tokens ?? 0),
+    cacheReadTokens: Number(row.cache_read_tokens ?? 0),
+    cacheWriteTokens: Number(row.cache_write_tokens ?? 0),
+  };
+}
+
+export const runFromRow = (row: Row): Run => {
+  const usage = extractRunUsage(row);
+  const base = {
+    id: row.id,
+    inputMessageId: row.input_message_id,
+    ownerKind: row.owner_kind ?? "system",
+    startedAt: row.started_at,
+    ...(usage ? { usage } : {}),
+  };
+  if (row.status === "running") {
+    return runSchema.parse({ ...base, status: "running" });
+  }
+  if (row.status === "completed") {
+    return runSchema.parse({ ...base, status: "completed", endedAt: row.ended_at });
+  }
+  return runSchema.parse({
+    ...base,
+    status: "failed",
+    endedAt: row.ended_at,
+    reason: row.failure_code,
+  });
+};

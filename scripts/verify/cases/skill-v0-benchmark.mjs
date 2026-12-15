@@ -577,8 +577,15 @@ export default async function verifySkillV0Benchmark() {
     const msgs = Array.isArray(body?.messages) ? body.messages : [];
     const allText = msgs.map(readMsgText).join("\n");
     const lastMsg = msgs.at(-1);
+    const hasTrailingSteer = lastMsg?.role === "user" && readMsgText(lastMsg).includes("<steer>");
+    const effectiveLastIdx = hasTrailingSteer ? msgs.length - 2 : msgs.length - 1;
+    const effectiveLastMsg = effectiveLastIdx >= 0 ? msgs[effectiveLastIdx] : undefined;
     const userMsgs = msgs.filter((m) => m.role === "user").map(readMsgText);
     const lastUser = extractLastUserText(body);
+    const lastNonSteerUser = [...msgs]
+      .reverse()
+      .find((m) => m.role === "user" && !readMsgText(m).includes("<steer>"));
+    const effectiveUserText = readMsgText(lastNonSteerUser) || lastUser;
 
     if (allText.includes("<memory-compaction-input")) {
       captured.compactionInputs.push(allText);
@@ -621,13 +628,13 @@ export default async function verifySkillV0Benchmark() {
       "TAG_SUBAGENT_ESCALATE",
       "请完成核查",
     ];
-    const matchedTag = TRACKED_WORKER_TAGS.find((tag) => lastUser.includes(tag)) ?? null;
+    const matchedTag = TRACKED_WORKER_TAGS.find((tag) => effectiveUserText.includes(tag)) ?? null;
 
-    if (lastMsg?.role === "tool") {
+    if (effectiveLastMsg?.role === "tool") {
       const effectiveTag = matchedTag ?? captured.currentWorkerTag;
       if (effectiveTag) {
         const list = captured.toolOutputsByTag.get(effectiveTag) ?? [];
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        for (let i = effectiveLastIdx; i >= 0; i -= 1) {
           if (msgs[i]?.role !== "tool") break;
           list.push(JSON.parse(readMsgText(msgs[i])));
         }

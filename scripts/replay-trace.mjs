@@ -78,8 +78,17 @@ function cmdInspect(filePath) {
   for (const f of bundle.llmFrames) {
     const calls = f.toolCalls.map((c) => `${c.name}(${c.rawArguments.slice(0, 80)})`).join(", ");
     const textPreview = f.textChunks.join("").replace(/\s+/g, " ").slice(0, 80);
+    let usageTag = "";
+    if (f.usage && typeof f.usage === "object") {
+      const hitPct =
+        f.usage.inputTokens > 0
+          ? `${((f.usage.cacheReadTokens / f.usage.inputTokens) * 100).toFixed(1)}%`
+          : "n/a";
+      usageTag = ` rawUsage[in=${f.usage.inputTokens} out=${f.usage.outputTokens} cacheRead=${f.usage.cacheReadTokens} cacheWrite=${f.usage.cacheWriteTokens} hitRate=${hitPct}]`;
+    }
     console.log(
       `  #${f.turnIndex} promptHash=${f.systemPromptHash.slice(0, 10)} stop=${f.stopReason} ${f.elapsedMs}ms` +
+        usageTag +
         (calls ? ` calls=[${calls}]` : "") +
         (textPreview ? ` text="${textPreview}"` : ""),
     );

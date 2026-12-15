@@ -19,6 +19,7 @@ const ENCODED_COLUMNS = new Map([
   ["checkpoints", new Set(["intent_summary", "decision_notes"])],
   ["memory_items", new Set(["summary", "detail", "keywords"])],
   ["memory_tombstones", new Set(["summary_excerpt"])],
+  ["memory_compaction_dead_letters", new Set(["error_summary"])],
   ["tool_receipts", new Set(["args_summary", "replay_text"])],
   ["worker_ask_relays", new Set(["question", "answer"])],
   ["snapshots", new Set(["verify_summary"])],
@@ -191,6 +192,10 @@ const RAW_TEXT_COLUMNS = new Map([
       "created_at",
       "rolled_back_at",
     ]),
+  ],
+  [
+    "memory_compaction_dead_letters",
+    new Set(["id", "topic_id", "raw_output_sha256", "created_at"]),
   ],
   [
     "snapshots",

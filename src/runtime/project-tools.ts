@@ -1,12 +1,12 @@
 import { z } from "zod";
-import type { ToolHandlerMap } from "../contracts/index.js";
+import { TOOL_OUTPUT_MAX_LINES, type ToolHandlerMap } from "../contracts/index.js";
 
 const listProjectFilesArgs = z.strictObject({});
 
 const readProjectFileArgs = z.strictObject({
   path: z.string().trim().min(1),
   offset: z.number().int().min(1).optional(),
-  limit: z.number().int().min(1).max(500).optional(),
+  limit: z.number().int().min(1).max(TOOL_OUTPUT_MAX_LINES).optional(),
 });
 
 const writeProjectFileArgs = z.strictObject({
@@ -38,6 +38,7 @@ const findProjectFilesArgs = z.strictObject({
 const runProjectScriptArgs = z.strictObject({
   command: z.string().trim().min(1).max(500),
   args: z.array(z.string().max(4096)).max(24).optional(),
+  cwd: z.string().trim().min(1).max(260).optional(),
   timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
 });
 
@@ -106,6 +107,7 @@ export interface ProjectToolRuntimeContext {
   runProjectScript?(input: {
     command: string;
     args?: string[];
+    cwd?: string;
     timeoutMs?: number;
     executionRootDir?: string | null;
     activatedGlobalSkillDirs?: readonly string[];
@@ -247,6 +249,7 @@ export async function runProjectScriptTool(context: ProjectToolRuntimeContext, a
     const result = await context.runProjectScript({
       command: parsed.command,
       ...(parsed.args ? { args: parsed.args } : {}),
+      ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
       ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
       ...(context.executionRootDir ? { executionRootDir: context.executionRootDir } : {}),
     });

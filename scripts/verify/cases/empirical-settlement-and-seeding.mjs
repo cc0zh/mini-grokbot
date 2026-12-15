@@ -92,8 +92,10 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
     try {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
       const msgs = body.messages ?? [];
-      const lastMsg = msgs.at(-1);
-      const lastUserMsg = [...msgs].reverse().find((m) => m.role === "user");
+      const lastUserIdx = msgs.findLastIndex(
+        (m) => m.role === "user" && !readMsgText(m).includes("<steer>"),
+      );
+      const lastUserMsg = lastUserIdx >= 0 ? msgs[lastUserIdx] : undefined;
       const lastUserText = readMsgText(lastUserMsg);
       const allText = msgs.map(readMsgText).join("\n");
       const toolNames = (body.tools ?? []).map((t) =>
@@ -103,7 +105,6 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
         toolNames.includes("dispatch_worker") || toolNames.includes("list_topics");
       const isSubagent = !isSecretary && !toolNames.includes("spawn_subagent");
 
-      const lastUserIdx = msgs.findLastIndex((m) => m.role === "user");
       const currentTurnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : msgs;
       const toolResults = currentTurnMsgs.filter((m) => m.role === "tool");
       const toolResultCount = toolResults.length;
@@ -135,6 +136,13 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
       };
 
       chunk({ role: "assistant" });
+
+      if (allText.includes("<memory-compaction-input")) {
+        chunk({ content: '{"noop":true,"candidates":[]}' });
+        chunk({}, "stop");
+        res.end("data: [DONE]\n\n");
+        return;
+      }
 
       if (isSecretary) {
         assert(!toolNames.includes("memory_read"), "secretary must never receive memory_read");
@@ -205,7 +213,7 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
                 prompt: "ILLEGAL_NEW_WORKER",
               });
             } else if (toolResultCount === 1) {
-              callbackRejectedResults.push(JSON.parse(readMsgText(lastMsg)));
+              callbackRejectedResults.push(JSON.parse(readMsgText(toolResults.at(-1))));
               // 2nd attempt on callback turn: target non-matching workerSessionId
               sendTool("dispatch_worker", {
                 topicId,
@@ -214,7 +222,7 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
                 prompt: "ILLEGAL_OTHER_WORKER",
               });
             } else if (toolResultCount === 2) {
-              callbackRejectedResults.push(JSON.parse(readMsgText(lastMsg)));
+              callbackRejectedResults.push(JSON.parse(readMsgText(toolResults.at(-1))));
               // 3rd attempt on callback turn: try bypassing lock via dispatch_workflow -> rejected!
               sendTool("dispatch_workflow", {
                 topicId,
@@ -223,7 +231,7 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
                 verifyCommand: "npm test",
               });
             } else if (toolResultCount === 3) {
-              callbackRejectedResults.push(JSON.parse(readMsgText(lastMsg)));
+              callbackRejectedResults.push(JSON.parse(readMsgText(toolResults.at(-1))));
               // 4th attempt: target the exact original workerSessionId -> allowed!
               sendTool("dispatch_worker", {
                 topicId,

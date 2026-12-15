@@ -38,8 +38,6 @@ export type RasterImageInspection =
     };
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
-const VISION_MODEL_RE =
-  /gpt-4o|gpt-4\.1|gpt-5|claude-[34]|gemini|\bvl\b|-vl\b|vl-|vision|pixtral|grok-(?:2-vision|4)|qwen[0-9.]*-vl|llava|minicpm-v|internvl|kimi-vl|glm-4v/i;
 
 function byteAt(bytes: Uint8Array, idx: number): number {
   return Number(bytes[idx]);
@@ -326,13 +324,9 @@ function decodeBase64Payload(raw: string): Uint8Array | null {
 
 function resolveVisionSupport(env: {
   readonly OPENAI_SUPPORTS_VISION?: string | undefined;
-  readonly OPENAI_MODEL?: string | undefined;
 }): boolean {
   const explicit = env.OPENAI_SUPPORTS_VISION?.trim().toLowerCase();
-  if (explicit === "true" || explicit === "1") return true;
-  if (explicit === "false" || explicit === "0") return false;
-  const modelId = env.OPENAI_MODEL?.trim() ?? "";
-  return modelId.length > 0 && VISION_MODEL_RE.test(modelId);
+  return explicit === "true" || explicit === "1";
 }
 
 function formatAttachmentTag(sha256: string): string {

@@ -1,11 +1,12 @@
-import {
-  type Checkpoint,
-  type CheckpointKind,
-  type Topic,
-  type WorkerReceipt,
-  type WorkerSession,
-  workerReceiptSchema,
+import type {
+  Checkpoint,
+  CheckpointKind,
+  Topic,
+  VerificationStatus,
+  WorkerReceipt,
+  WorkerSession,
 } from "../contracts/index.js";
+import { workerReceiptSchema } from "../contracts/index.js";
 import { diffManifests, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import {
@@ -15,6 +16,29 @@ import {
 } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
+function inferReceiptVerificationStatus(receipt: WorkerReceipt): VerificationStatus {
+  if (receipt.verificationStatus) return receipt.verificationStatus;
+  if (receipt.unverified) return "unverified";
+  if (receipt.verification) {
+    return /(?:未通过|: failed\b|: timeout\b|: blocked\b)/i.test(receipt.verification)
+      ? "failed"
+      : "passed";
+  }
+  return "unverified";
+}
+
+function resolveMergedUnverifiedReason(
+  receipt: WorkerReceipt,
+  verificationStatus: VerificationStatus,
+  mergedFiles: readonly string[],
+): string | undefined {
+  if (verificationStatus === "passed") return undefined;
+  if (verificationStatus === "failed") {
+    return receipt.unverified ?? receipt.verification ?? "最近验证未通过";
+  }
+  return receipt.unverified ?? (mergedFiles.length > 0 ? "未运行项目脚本验证" : undefined);
+}
+
 export function mergeEnrichedReceipt(
   receipt: WorkerReceipt,
   diffPaths: readonly string[],
@@ -23,12 +47,8 @@ export function mergeEnrichedReceipt(
     .map((p) => p.trim())
     .filter((p) => p.length > 0 && p.length <= 260 && !p.includes("\0"))
     .slice(0, 32);
-  const unverified =
-    receipt.verification || receipt.unverified
-      ? receipt.unverified
-      : mergedFiles.length > 0
-        ? "未运行项目脚本验证"
-        : undefined;
+  const verificationStatus = inferReceiptVerificationStatus(receipt);
+  const unverified = resolveMergedUnverifiedReason(receipt, verificationStatus, mergedFiles);
   return workerReceiptSchema.parse({
     status: receipt.status,
     summary: receipt.summary,
@@ -36,6 +56,7 @@ export function mergeEnrichedReceipt(
     ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
     ...(mergedFiles.length > 0 ? { changedFiles: mergedFiles } : {}),
     ...(receipt.verification ? { verification: receipt.verification } : {}),
+    verificationStatus,
     ...(unverified ? { unverified } : {}),
   });
 }
@@ -251,6 +272,15 @@ export function formatLivenessAbortSummary(reason: string): string {
   }
   if (reason === "tool_call_budget_exceeded") {
     return "任务超过最大工具调用次数上限，已安全中止，可收窄范围重试。";
+  }
+  if (reason === "repeated_failure_streak") {
+    return "连续 4 轮工具执行报错无修复进展，已自动中止防空转，请调整思路后重试或直接接管。";
+  }
+  if (reason === "no_progress_loop") {
+    return "检测到连续 4 次完全相同的动作与观测无实质进展，已自动中止防空转。";
+  }
+  if (reason === "tool_error_budget_exceeded") {
+    return "单轮任务累计工具执行错误达 10 次上限，已自动中止，建议排查根因后重试。";
   }
   return `任务因活性保护（${reason}）自动中止，建议重新派发或直接接管。`;
 }

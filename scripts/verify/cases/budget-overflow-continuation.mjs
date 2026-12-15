@@ -750,8 +750,13 @@ export default async function verifyBudgetOverflowContinuation() {
       "retry wire must replay write_project_file receipt",
     );
     assert(
+      retryWireStr.includes("W4_LONG_LOG_LINE_15_MARKER_8821_PADDING_ABCDEF"),
+      "retry wire must replay verbatim exec output",
+    );
+    assert.equal(
       /\[receipt #r_[a-zA-Z0-9]+_3\b/.test(retryWireStr),
-      "retry wire must replay #r_ CAS stub",
+      false,
+      "Turn N+1 retry must not post-hoc fold into #r_ stub",
     );
     assert(retryWireStr.includes("[本轮执行中断，以上为已落盘工具回执。]"));
 

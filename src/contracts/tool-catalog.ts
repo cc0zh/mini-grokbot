@@ -60,7 +60,8 @@ export const CAPABILITY_PACK_CATALOG: Readonly<
   project_exec: Object.freeze({
     id: "project_exec",
     label: "脚本执行",
-    description: "Run data processing scripts inside the bound project folder.",
+    description:
+      "Run commands inside the bound project folder with shell: false (direct argv; shell operators | & ; < > $() and cmd/powershell/bash are forbidden). Supports optional workspace-relative cwd.",
     topicScoped: true,
   }),
 });

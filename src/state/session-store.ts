@@ -10,10 +10,10 @@ import {
   type EpochFenceToken,
   type Message,
   type MessageSenderKind,
+  type RawLlmUsage,
   type Run,
   type RunFailure,
   type RunOwnerKind,
-  runSchema,
   type Schedule,
   type ScheduleStatus,
   type SecretarySession,
@@ -33,6 +33,7 @@ import {
   messageFromRow,
   nowIso,
   type Row,
+  runFromRow,
   secretaryFromRow,
   workerFromRow,
 } from "./row-mappers.js";
@@ -43,19 +44,28 @@ export type FencedCommitResult<T> =
   | { committed: true; value: T }
   | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
 
+const OWNER_SENDER_MAP: Partial<Record<RunOwnerKind, MessageSenderKind>> = {
+  human: "user",
+  secretary: "secretary",
+  schedule: "secretary",
+};
+
+function sqlUsageParams(
+  usage?: RawLlmUsage,
+): readonly [number | null, number | null, number | null, number | null] {
+  if (!usage) return [null, null, null, null];
+  return [usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens];
+}
+
 function inferDefaultUserSenderKind(
   ownerKind: RunOwnerKind | undefined,
   userText: string,
 ): MessageSenderKind {
   const trimmed = userText.trim();
   if (trimmed.startsWith("<desk-updates")) {
-    if (/kind="workflow_/.test(trimmed)) return "workflow";
-    return "coworker";
+    return /kind="workflow_/.test(trimmed) ? "workflow" : "coworker";
   }
-  if (ownerKind === "human") return "user";
-  if (ownerKind === "secretary") return "secretary";
-  if (ownerKind === "schedule") return "secretary";
-  return "user";
+  return (ownerKind ? OWNER_SENDER_MAP[ownerKind] : undefined) ?? "user";
 }
 
 function inferDefaultAssistantSenderKind(row: Row | undefined): MessageSenderKind {
@@ -449,7 +459,7 @@ export class SessionStore {
       "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at ASC, rowid ASC LIMIT ?",
     )
       .all(threadId, Math.min(500, Math.max(1, limit)))
-      .map((row) => this.mapRunRow(row));
+      .map(runFromRow);
   }
 
   hasThread(threadId: string): boolean {
@@ -474,33 +484,12 @@ export class SessionStore {
     return row ? String(row.id) : null;
   }
 
-  private mapRunRow(row: Row): Run {
-    const base = {
-      id: row.id,
-      inputMessageId: row.input_message_id,
-      ownerKind: row.owner_kind ?? "system",
-      startedAt: row.started_at,
-    };
-    if (row.status === "running") {
-      return runSchema.parse({ ...base, status: "running" });
-    }
-    if (row.status === "completed") {
-      return runSchema.parse({ ...base, status: "completed", endedAt: row.ended_at });
-    }
-    return runSchema.parse({
-      ...base,
-      status: "failed",
-      endedAt: row.ended_at,
-      reason: row.failure_code,
-    });
-  }
-
   getLatestRun(threadId: string): Run | null {
     const row = stmt(
       this.db,
       "SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at DESC, id DESC LIMIT 1",
     ).get(threadId);
-    return row ? this.mapRunRow(row) : null;
+    return row ? runFromRow(row) : null;
   }
 
   findRunBySubmission(threadId: string, submissionId: string) {
@@ -646,6 +635,7 @@ export class SessionStore {
     replyText: string;
     senderKind?: MessageSenderKind;
     thinkingText?: string | null;
+    usage?: RawLlmUsage | undefined;
   }): AssistantMessage {
     const ts = nowIso();
     const threadRow = stmt(
@@ -665,8 +655,11 @@ export class SessionStore {
     });
     stmt(
       this.db,
-      "UPDATE runs SET status = 'completed', active_exec_count = 0, ended_at = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
-    ).run(ts, input.threadId, input.runId);
+      `UPDATE runs
+       SET status = 'completed', active_exec_count = 0, ended_at = ?,
+           input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?
+       WHERE thread_id = ? AND id = ? AND status = 'running'`,
+    ).run(ts, ...sqlUsageParams(input.usage), input.threadId, input.runId);
     stmt(
       this.db,
       `INSERT INTO messages (thread_id, id, position, role, sender_kind, text, thinking_text, created_at, run_id)
@@ -684,11 +677,14 @@ export class SessionStore {
     return message;
   }
 
-  failRun(threadId: string, runId: string, reason: RunFailure): void {
+  failRun(threadId: string, runId: string, reason: RunFailure, usage?: RawLlmUsage): void {
     stmt(
       this.db,
-      "UPDATE runs SET status = 'failed', active_exec_count = 0, ended_at = ?, failure_code = ? WHERE thread_id = ? AND id = ? AND status = 'running'",
-    ).run(nowIso(), reason, threadId, runId);
+      `UPDATE runs
+       SET status = 'failed', active_exec_count = 0, ended_at = ?, failure_code = ?,
+           input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?
+       WHERE thread_id = ? AND id = ? AND status = 'running'`,
+    ).run(nowIso(), reason, ...sqlUsageParams(usage), threadId, runId);
   }
 
   failAllRunningRuns(threadId: string, reason: RunFailure): number {

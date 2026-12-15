@@ -561,6 +561,27 @@ export function buildDataPlaneToolBindings(
       }
       return undefined;
     },
+    checkFileWriteFreshness: (rawRelPath: string) => {
+      const res = ctx.store.transaction(
+        () =>
+          ctx.store.receipts.checkFileWriteFreshness({
+            threadId: worker.id,
+            workspacePath: topic.workspacePath,
+            executionRootDir: effectiveRootDir,
+            rawRelPath,
+          }),
+        "BEGIN",
+      );
+      if (res.ok) return { ok: true as const };
+      return {
+        ok: false as const,
+        code: res.code,
+        path: res.path,
+        reason: res.reason,
+        receiptId: res.receiptId,
+        message: `文件 ${res.path} 自上次读取或写入（#${res.receiptId}）后已在磁盘发生${res.reason === "deleted" ? "删除" : "变更或回滚"}。请先调用 read_project_file(path="${res.path}") 重新确认最新内容后再修改。`,
+      };
+    },
   };
 
   const toolHandlers: ToolHandlerMap = Object.freeze({
