@@ -2,7 +2,8 @@ export const TOOL_OUTPUT_MAX_LINES = 2_000;
 export const TOOL_OUTPUT_MAX_BYTES = 51_200;
 export const TOOL_OUTPUT_SPILL_REL_DIR = ".mgb-tmp/tool-outputs";
 
-const utf8ByteLength = (text: string): number => Buffer.byteLength(text, "utf8");
+const utf8Encoder = new TextEncoder();
+const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).length;
 
 function sliceUtf8PrefixByCodePoints(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || text.length === 0) return "";
@@ -61,10 +62,25 @@ function formatTruncationFooter(
   totalLines: number,
   totalBytes: number,
   spillRelPath?: string,
+  options?: {
+    readonly captureTruncated?: boolean;
+    readonly spillFailed?: boolean;
+  },
 ): string {
-  const pathHint = spillRelPath
-    ? `; full output saved to ${spillRelPath} — use read_project_file(path="${spillRelPath}", offset=1, limit=200) to inspect`
-    : "";
+  const captureTruncated = options?.captureTruncated === true;
+  const spillFailed = options?.spillFailed === true;
+  let pathHint = "";
+  if (spillRelPath) {
+    pathHint = captureTruncated
+      ? `; output incomplete (2 MiB capture limit reached); captured output saved to ${spillRelPath} — use read_project_file(path="${spillRelPath}", offset=1, limit=200) to inspect`
+      : `; full output saved to ${spillRelPath} — use read_project_file(path="${spillRelPath}", offset=1, limit=200) to inspect`;
+  } else if (spillFailed) {
+    pathHint = captureTruncated
+      ? "; output incomplete (2 MiB capture limit reached; spill to disk failed)"
+      : "; output incomplete (spill to disk failed)";
+  } else if (captureTruncated) {
+    pathHint = "; output incomplete (2 MiB capture limit reached)";
+  }
   return `\n...[truncated: ${totalLines} lines, ${totalBytes}B${pathHint}]`;
 }
 
@@ -113,6 +129,8 @@ export function truncateToolOutputText(
     readonly maxLines?: number;
     readonly maxBytes?: number;
     readonly spillRelPath?: string;
+    readonly captureTruncated?: boolean;
+    readonly spillFailed?: boolean;
   },
 ): {
   readonly text: string;
@@ -126,11 +144,14 @@ export function truncateToolOutputText(
   const normalized = text.replace(/\r\n/g, "\n");
   const totalLines = countNormalizedLines(normalized);
 
-  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+  if (totalLines <= maxLines && totalBytes <= maxBytes && !options.captureTruncated) {
     return { text, truncated: false, totalLines, totalBytes };
   }
 
-  const footer = formatTruncationFooter(totalLines, totalBytes, options.spillRelPath);
+  const footer = formatTruncationFooter(totalLines, totalBytes, options.spillRelPath, {
+    ...(options.captureTruncated ? { captureTruncated: true } : {}),
+    ...(options.spillFailed ? { spillFailed: true } : {}),
+  });
   const footerBytes = utf8ByteLength(footer);
   const bodyMaxBytes = Math.max(128, maxBytes - footerBytes);
   const bodyMaxLines = Math.max(2, maxLines - 1);

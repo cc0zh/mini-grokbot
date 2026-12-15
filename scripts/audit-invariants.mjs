@@ -1280,6 +1280,77 @@ function checkWorkerLifecycleFanin(relPath, sf) {
   return violations;
 }
 
+function checkContractsBrowserSafe(relPath, sf) {
+  if (!relPath.startsWith("src/contracts/")) return [];
+  const violations = [];
+  const visit = (node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteralLike(node.moduleSpecifier) &&
+      node.moduleSpecifier.text.startsWith("node:")
+    ) {
+      violations.push({
+        rule: "CONTRACTS_BROWSER_SAFE",
+        file: relPath,
+        line: lineOf(sf, node.getStart(sf)),
+        message: `src/contracts/ must remain browser-safe and never import "${node.moduleSpecifier.text}"`,
+      });
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteralLike(node.moduleReference.expression) &&
+      node.moduleReference.expression.text.startsWith("node:")
+    ) {
+      violations.push({
+        rule: "CONTRACTS_BROWSER_SAFE",
+        file: relPath,
+        line: lineOf(sf, node.getStart(sf)),
+        message: `src/contracts/ must remain browser-safe and never require "${node.moduleReference.expression.text}"`,
+      });
+    } else if (
+      ts.isCallExpression(node) &&
+      node.arguments.length >= 1 &&
+      ts.isStringLiteralLike(node.arguments[0]) &&
+      node.arguments[0].text.startsWith("node:")
+    ) {
+      const callee = unwrapExpr(node.expression);
+      const isImportOrRequire =
+        callee.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(callee) && callee.text === "require");
+      if (isImportOrRequire) {
+        violations.push({
+          rule: "CONTRACTS_BROWSER_SAFE",
+          file: relPath,
+          line: lineOf(sf, node.getStart(sf)),
+          message: `src/contracts/ must remain browser-safe and never load "${node.arguments[0].text}"`,
+        });
+      }
+    } else if (ts.isPropertyAccessExpression(node)) {
+      const receiver = unwrapExpr(node.expression);
+      if (
+        receiver &&
+        ((ts.isIdentifier(receiver) && receiver.text === "Buffer") ||
+          (ts.isPropertyAccessExpression(receiver) &&
+            ts.isIdentifier(receiver.expression) &&
+            receiver.expression.text === "globalThis" &&
+            receiver.name.text === "Buffer"))
+      ) {
+        violations.push({
+          rule: "CONTRACTS_BROWSER_SAFE",
+          file: relPath,
+          line: lineOf(sf, node.getStart(sf)),
+          message:
+            "src/contracts/ must remain browser-safe and never reference Node global Buffer; use TextEncoder / Uint8Array instead",
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
 function auditSourceFile(relPath, sf, checker) {
   return [
     ...checkTransportRoundTrip(relPath, sf),
@@ -1289,6 +1360,7 @@ function auditSourceFile(relPath, sf, checker) {
     ...checkNoMockInSrc(relPath, sf),
     ...checkNoJsonStateMutation(relPath, sf),
     ...checkWorkerLifecycleFanin(relPath, sf),
+    ...checkContractsBrowserSafe(relPath, sf),
   ];
 }
 
@@ -1478,6 +1550,16 @@ function runSelfTests() {
         }
       `,
     },
+    {
+      name: "CONTRACTS_BROWSER_SAFE catches node:* import and Buffer. global inside src/contracts/",
+      file: "src/contracts/tool-output.ts",
+      expectedRule: "CONTRACTS_BROWSER_SAFE",
+      code: `
+        import { createHash } from "node:crypto";
+        export const byteLen = (s: string) => Buffer.byteLength(s, "utf8");
+        export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+      `,
+    },
   ];
 
   for (const tc of negativeCases) {
@@ -1603,6 +1685,14 @@ function runSelfTests() {
         }
       `,
     },
+    {
+      name: "CONTRACTS_BROWSER_SAFE allows TextEncoder UTF-8 calculation in src/contracts/",
+      file: "src/contracts/tool-output.ts",
+      code: `
+        const encoder = new TextEncoder();
+        export const utf8ByteLength = (text: string): number => encoder.encode(text).length;
+      `,
+    },
   ];
 
   for (const tc of positiveCases) {
@@ -1654,6 +1744,6 @@ if (allViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN)`,
+    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN, CONTRACTS_BROWSER_SAFE)`,
   );
 }

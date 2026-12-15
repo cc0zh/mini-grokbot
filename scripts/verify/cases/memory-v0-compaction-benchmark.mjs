@@ -76,7 +76,10 @@ export default async function verifyMemoryV0CompactionBenchmark() {
     if (allText.includes("<memory-compaction-input")) {
       capturedCompactionInputs.push(allText);
       if (holdCompactionTurn) {
-        await holdCompactionTurn.promise;
+        const gate = holdCompactionTurn;
+        holdCompactionTurn = null;
+        gate.notifyStarted?.();
+        await gate.promise;
       }
       const nextPayload =
         compactionReplyQueue.length > 0
@@ -814,8 +817,201 @@ export default async function verifyMemoryV0CompactionBenchmark() {
     assert(proseFunnelFinal.stage1Write.tombstoneBlocks >= 1);
     assert(proseFunnelFinal.stage1Write.rolledBackBatches >= 1);
 
+    // =========================================================================
+    // Case 19 (A09-01 & A09-02): Compaction across in-flight Rewind + new turn,
+    // Topic archive, and Workspace switch must reject stale commits across
+    // success, noop, and DLQ paths without advancing watermark.
+    // =========================================================================
+    const holdNextCompaction = () => {
+      let release;
+      let notifyStarted;
+      const started = new Promise((r) => {
+        notifyStarted = r;
+      });
+      holdCompactionTurn = {
+        notifyStarted,
+        promise: new Promise((r) => {
+          release = r;
+        }),
+      };
+      return { started, release };
+    };
+
+    const wsRaceA = join(root, "ws-race-a");
+    const wsRaceB = join(root, "ws-race-b");
+    await mkdir(join(wsRaceA, "src"), { recursive: true });
+    await mkdir(join(wsRaceB, "src"), { recursive: true });
+    await writeFile(join(wsRaceA, "src", "anchor.ts"), "export const v = 1;\n", "utf8");
+    await writeFile(join(wsRaceB, "src", "anchor.ts"), "export const v = 2;\n", "utf8");
+
+    const raceTopicRes = await api("/api/v1/desk/topics", {
+      method: "POST",
+      body: JSON.stringify({
+        title: "Compaction Race Guard Topic",
+        workspacePath: wsRaceA,
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+      }),
+    });
+    assert.equal(raceTopicRes.status, 201);
+    const topicRace = raceTopicRes.json;
+    const raceWorkerRes = await api("/api/v1/desk/sessions", {
+      method: "POST",
+      body: JSON.stringify({ topicId: topicRace.id, name: "并发竞态同事" }),
+    });
+    assert.equal(raceWorkerRes.status, 201);
+    const raceWorker = raceWorkerRes.json;
+
+    // Anchor turn + checkpoint
+    pendingWorkerToolOp = {
+      tool: "write_project_file",
+      args: { path: "src/anchor.ts", content: "export const v = 10;\n" },
+    };
+    await sendWorkerTurn(raceWorker.id, "落定锚点配置 export const v = 10 并生成检查点。");
+    const raceCps = service.desk.listCheckpoints(topicRace.id);
+    assert.equal(raceCps.status, 200);
+    const raceAnchorCp = raceCps.data.checkpoints[0];
+    assert(raceAnchorCp);
+
+    // 1) A09-01 across success, noop, and DLQ: rewind + new turn (lastMessageRowid > prepared.toRowid)
+    for (const mode of ["success", "noop", "dlq"]) {
+      await sendWorkerTurn(
+        raceWorker.id,
+        `即将被回退的误导方案 STALE_REWOUND_${mode}：采用明文口令直连。`,
+      );
+      const wmBeforeRace = service.desk.getTopicMemoryWatermark(topicRace.id);
+      const gate = holdNextCompaction();
+      if (mode === "success") {
+        compactionReplyQueue.push({
+          noop: false,
+          candidates: [
+            {
+              summary: `禁止提交的回退脏记忆 STALE_REWOUND_${mode}`,
+              detail: "该条目来自已被 rewind 撤销的会话分支，绝不允许落库。",
+              keywords: ["回退脏记忆", "禁止提交", "STALE_REWOUND", mode],
+            },
+          ],
+        });
+      } else if (mode === "noop") {
+        compactionReplyQueue.push({ noop: true, candidates: [] });
+      } else {
+        compactionReplyQueue.push("{bad1", "{bad2", "{bad3");
+      }
+
+      const inFlight = service.desk.compactTopicMemory(topicRace.id, { force: true });
+      await gate.started;
+
+      const rw = service.desk.rewindCheckpoint(raceAnchorCp.id, {
+        mode: "files_and_context",
+        note: `rewind before ${mode} compaction commits`,
+      });
+      assert.equal(rw.status, 200);
+      await sendWorkerTurn(
+        raceWorker.id,
+        `回退后新主线回合 POST_REWIND_VALID_${mode}：严格校验双因子鉴权边界。`,
+      );
+      const wmAfterNewTurn = service.desk.getTopicMemoryWatermark(topicRace.id);
+      assert(
+        wmAfterNewTurn.lastMessageRowid > wmBeforeRace.lastMessageRowid,
+        "new post-rewind turn must advance lastMessageRowid past stale prepared.toRowid",
+      );
+
+      gate.release();
+      const raceOutcome = await inFlight;
+      assert.equal(raceOutcome.executed, false, `A09-01 (${mode}) must reject stale batch`);
+      assert.equal(raceOutcome.reason, "watermark_shifted");
+      assert.equal(
+        service.desk.getTopicMemoryWatermark(topicRace.id).compactedMessageRowid,
+        wmBeforeRace.compactedMessageRowid,
+        `A09-01 (${mode}) must NOT advance compactedMessageRowid`,
+      );
+      assert.equal(
+        service.desk
+          .listMemory({ scope: "topic", topicId: topicRace.id, status: "all" })
+          .items.some((it) => it.summary.includes(`STALE_REWOUND_${mode}`)),
+        false,
+        `A09-01 (${mode}) must never persist rewound memory`,
+      );
+      assert.equal(
+        service.desk.store.memory.listCompactionDeadLetters(topicRace.id).length,
+        0,
+        `A09-01 (${mode}) must never record DLQ for stale batch`,
+      );
+    }
+
+    // 2) A09-02a: Workspace switched while compaction is in flight (write & DLQ)
+    for (const [idx, mode] of ["write", "dlq"].entries()) {
+      const targetWs = idx === 0 ? wsRaceB : wsRaceA;
+      const wmBeforeWs = service.desk.getTopicMemoryWatermark(topicRace.id);
+      const gate = holdNextCompaction();
+      if (mode === "write") {
+        compactionReplyQueue.push({
+          noop: false,
+          candidates: [
+            {
+              summary: "切换工作区前的过期路径经验",
+              detail: "基于旧工作区 src/anchor.ts 蒸馏，工作区切换后不得提交。",
+              keywords: ["工作区切换", "过期路径", "anchor", "race"],
+              relPath: "src/anchor.ts",
+            },
+          ],
+        });
+      } else {
+        compactionReplyQueue.push("{bad1", "{bad2", "{bad3");
+      }
+      const inFlight = service.desk.compactTopicMemory(topicRace.id, { force: true });
+      await gate.started;
+      const patchWs = await api(`/api/v1/desk/topics/${topicRace.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ workspacePath: targetWs }),
+      });
+      assert.equal(patchWs.status, 200);
+      gate.release();
+      const wsOutcome = await inFlight;
+      assert.equal(wsOutcome.executed, false, `A09-02 workspace switch (${mode}) must reject`);
+      assert.equal(wsOutcome.reason, "workspace_changed");
+      assert.equal(
+        service.desk.getTopicMemoryWatermark(topicRace.id).compactedMessageRowid,
+        wmBeforeWs.compactedMessageRowid,
+      );
+      assert.equal(service.desk.store.memory.listCompactionDeadLetters(topicRace.id).length, 0);
+    }
+
+    // 3) A09-02b: Topic archived while compaction is in flight (write & DLQ)
+    const wmBeforeArchive = service.desk.getTopicMemoryWatermark(topicRace.id);
+    const gateArchive = holdNextCompaction();
+    compactionReplyQueue.push({
+      noop: false,
+      candidates: [
+        {
+          summary: "归档后不得写入的记忆",
+          detail: "Topic 已归档，挂载在途的压缩批次必须放弃提交。",
+          keywords: ["归档拦截", "过期批次", "Topic", "记忆"],
+        },
+      ],
+    });
+    const inFlightArchive = service.desk.compactTopicMemory(topicRace.id, { force: true });
+    await gateArchive.started;
+    const patchArch = await api(`/api/v1/desk/topics/${topicRace.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(patchArch.status, 200);
+    gateArchive.release();
+    const archiveOutcome = await inFlightArchive;
+    assert.equal(archiveOutcome.executed, false, "A09-02 archived topic must reject commit");
+    assert.equal(archiveOutcome.reason, "topic_archived");
+    assert.equal(
+      service.desk.getTopicMemoryWatermark(topicRace.id).compactedMessageRowid,
+      wmBeforeArchive.compactedMessageRowid,
+    );
+    assert.equal(
+      service.desk.listMemory({ scope: "topic", topicId: topicRace.id, status: "all" }).items
+        .length,
+      0,
+    );
+
     console.log(
-      "memory-v0-compaction-benchmark: 18/18 deterministic write-path, anti-bloat, rollback & 4-stage funnel cases PASS",
+      "memory-v0-compaction-benchmark: 19/19 deterministic write-path, race-safety, anti-bloat, rollback & 4-stage funnel cases PASS",
     );
   } finally {
     service.close();

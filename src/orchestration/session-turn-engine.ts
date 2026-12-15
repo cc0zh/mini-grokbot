@@ -117,6 +117,16 @@ function createUniversalTurnMonitor(
   let livenessReason: string | null = null;
   let sawActivity = false;
 
+  const touchHeartbeat = () => {
+    if (ctx.isClosed()) return;
+    ctx.store.fencedTransaction(resolveTurnFence(turn), () => {
+      if (roleSpec.capabilities.recordStructuredReceipt) {
+        ctx.store.tasks.touchHeartbeat(turn.threadId);
+      }
+      ctx.store.touchRunHeartbeat(turn.threadId, turn.runId);
+    });
+  };
+
   const watchdog = new RunWatchdog(
     livenessState.startedAtMs,
     livenessState.chainStartedAtMs,
@@ -128,6 +138,7 @@ function createUniversalTurnMonitor(
       );
       if ((activeInfo?.activeExecCount ?? 0) > 0 && cause === "idle_tool") {
         watchdog.setIdle("idle_tool");
+        touchHeartbeat();
         return;
       }
       livenessReason = `watchdog_${cause}`;
@@ -167,15 +178,7 @@ function createUniversalTurnMonitor(
         controller.abort(new Error(livenessReason));
       }
     }
-    const turnFence = resolveTurnFence(turn);
-    if (!ctx.isClosed()) {
-      ctx.store.fencedTransaction(turnFence, () => {
-        if (roleSpec.capabilities.recordStructuredReceipt) {
-          ctx.store.tasks.touchHeartbeat(turn.threadId);
-        }
-        ctx.store.touchRunHeartbeat(turn.threadId, turn.runId);
-      });
-    }
+    touchHeartbeat();
   };
 
   return {

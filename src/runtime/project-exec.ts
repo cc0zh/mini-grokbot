@@ -9,7 +9,11 @@ import {
   parseShellFreeArgv,
   TRAVERSAL_PATTERN,
 } from "../governance/exec-argv.js";
-import { appendBoundedStreamChunk, finalizeBoundedExecOutputs } from "./project-exec-io.js";
+import {
+  appendBoundedStreamChunk,
+  decodeBoundedUtf8Buffer,
+  finalizeBoundedExecOutputs,
+} from "./project-exec-io.js";
 import {
   ABORT_EXIT_GRACE_MS,
   destroyChildStreams,
@@ -71,6 +75,10 @@ export interface ProjectExecResult {
   stdout: string;
   stderr: string;
   spilledOutputPath?: string;
+  outputTruncated?: boolean;
+  captureTruncated?: boolean;
+  spillFailed?: boolean;
+  outputIncomplete?: boolean;
   timedOut: boolean;
   durationMs: number;
   postExecTreeSha256?: string;
@@ -468,6 +476,8 @@ export async function runProjectScript(input: {
     const stderrChunks: Buffer[] = [];
     let stdoutCapturedBytes = 0;
     let stderrCapturedBytes = 0;
+    let stdoutReceivedBytes = 0;
+    let stderrReceivedBytes = 0;
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -488,10 +498,13 @@ export async function runProjectScript(input: {
       if (settled) return;
       settled = true;
       cleanup();
+      const stdoutCaptureTruncated = stdoutReceivedBytes > stdoutCapturedBytes;
+      const stderrCaptureTruncated = stderrReceivedBytes > stderrCapturedBytes;
       const bounded = finalizeBoundedExecOutputs(
         rootDir,
-        Buffer.concat(stdoutChunks).toString("utf8"),
-        Buffer.concat(stderrChunks).toString("utf8"),
+        decodeBoundedUtf8Buffer(stdoutChunks, stdoutCaptureTruncated),
+        decodeBoundedUtf8Buffer(stderrChunks, stderrCaptureTruncated),
+        { stdoutCaptureTruncated, stderrCaptureTruncated },
       );
       resolve({
         ok: !timedOut && !aborted && exitCode === 0,
@@ -499,6 +512,10 @@ export async function runProjectScript(input: {
         stdout: bounded.stdout,
         stderr: bounded.stderr,
         ...(bounded.spilledOutputPath ? { spilledOutputPath: bounded.spilledOutputPath } : {}),
+        ...(bounded.outputTruncated ? { outputTruncated: true } : {}),
+        ...(bounded.captureTruncated ? { captureTruncated: true } : {}),
+        ...(bounded.spillFailed ? { spillFailed: true } : {}),
+        ...(bounded.outputIncomplete ? { outputIncomplete: true } : {}),
         timedOut,
         durationMs: Math.max(0, Date.now() - startedAt),
       });
@@ -549,12 +566,14 @@ export async function runProjectScript(input: {
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutReceivedBytes += chunk.length;
       stdoutCapturedBytes = appendBoundedStreamChunk(stdoutChunks, stdoutCapturedBytes, chunk);
       if (childExited && !timedOut && !aborted) {
         armExitGraceTimer();
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
+      stderrReceivedBytes += chunk.length;
       stderrCapturedBytes = appendBoundedStreamChunk(stderrChunks, stderrCapturedBytes, chunk);
       if (childExited && !timedOut && !aborted) {
         armExitGraceTimer();
@@ -570,10 +589,12 @@ export async function runProjectScript(input: {
       if (settled) return;
       settled = true;
       cleanup();
+      const stdoutCaptureTruncated = stdoutReceivedBytes > stdoutCapturedBytes;
       const bounded = finalizeBoundedExecOutputs(
         rootDir,
-        Buffer.concat(stdoutChunks).toString("utf8"),
+        decodeBoundedUtf8Buffer(stdoutChunks, stdoutCaptureTruncated),
         err.message,
+        { stdoutCaptureTruncated, stderrCaptureTruncated: false },
       );
       resolve({
         ok: false,
@@ -581,6 +602,10 @@ export async function runProjectScript(input: {
         stdout: bounded.stdout,
         stderr: bounded.stderr,
         ...(bounded.spilledOutputPath ? { spilledOutputPath: bounded.spilledOutputPath } : {}),
+        ...(bounded.outputTruncated ? { outputTruncated: true } : {}),
+        ...(bounded.captureTruncated ? { captureTruncated: true } : {}),
+        ...(bounded.spillFailed ? { spillFailed: true } : {}),
+        ...(bounded.outputIncomplete ? { outputIncomplete: true } : {}),
         timedOut: false,
         durationMs: Math.max(0, Date.now() - startedAt),
       });

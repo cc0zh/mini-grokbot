@@ -21,10 +21,6 @@ export const EMPTY_SKILL_CATALOG: FrozenSkillCatalog = Object.freeze({
 export class SkillSessionManager {
   private readonly assignedSkillsByThread = new Map<string, readonly string[]>();
   private readonly frozenCatalogByThread = new Map<string, FrozenSkillCatalog>();
-  private readonly activeDataCatalogByThread = new Map<
-    string,
-    { readonly key: string; readonly catalog: FrozenSkillCatalog }
-  >();
   private readonly activatedGlobalDirsByThread = new Map<string, Set<string>>();
 
   assignSkills(threadId: string, skills: readonly string[] | undefined): readonly string[] {
@@ -77,17 +73,12 @@ export class SkillSessionManager {
       explicitSkills,
       this.assignedSkillsByThread.get(threadId),
     );
-    const cacheKey = `${workspaceRoot ?? ""}\0${assignedSkills.join(",")}`;
     const activeCatalog = skillRuntime
       ? skillRuntime.resolveDataPlaneCatalog({
           workspaceRoot,
           ...(assignedSkills.length > 0 ? { assignedSkills } : {}),
         })
       : EMPTY_SKILL_CATALOG;
-    this.activeDataCatalogByThread.set(threadId, {
-      key: cacheKey,
-      catalog: activeCatalog,
-    });
     let frozen = this.frozenCatalogByThread.get(threadId);
     if (!frozen) {
       frozen = activeCatalog;
@@ -121,7 +112,6 @@ export class SkillSessionManager {
   clearThread(threadId: string): void {
     this.assignedSkillsByThread.delete(threadId);
     this.frozenCatalogByThread.delete(threadId);
-    this.activeDataCatalogByThread.delete(threadId);
     this.activatedGlobalDirsByThread.delete(threadId);
   }
 
@@ -129,7 +119,6 @@ export class SkillSessionManager {
     return (
       this.assignedSkillsByThread.has(threadId) ||
       this.frozenCatalogByThread.has(threadId) ||
-      this.activeDataCatalogByThread.has(threadId) ||
       this.activatedGlobalDirsByThread.has(threadId)
     );
   }
