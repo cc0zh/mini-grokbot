@@ -292,6 +292,9 @@ function commitFencedTurnFailure(params: {
         reduced.attentionPlan,
       );
     }
+    if (reduced.retryBudget > 0) {
+      ctx.store.mailbox.setAutoRetryCount(turn.threadId, usedRetries + 1);
+    }
     persistCoalescedParentNoticeInTx(ctx, reduced.parentNotice);
     ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
     return {
@@ -480,12 +483,13 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
             reset: meta?.reset,
           });
         },
-        onThinkingDelta: (delta) => {
+        onThinkingDelta: (delta, meta) => {
           ctx.emitStreamEvent("desk.thinking_delta", {
             threadId: turn.threadId,
             runId: turn.runId,
             role: turn.sessionKind,
             delta,
+            reset: meta?.reset,
           });
         },
         onToolActivity: (evt) => {

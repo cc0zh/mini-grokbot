@@ -115,6 +115,7 @@ export interface DeskQueuedUpdate {
   summary: string;
   report?: string;
   blocker: string | null;
+  reason?: string | null;
   needsUserInput?: string | null;
   decisionOptions?: readonly string[];
   recommendedIndex?: number | null;
@@ -334,6 +335,8 @@ export interface DataPlaneToolHandlers {
   onExecEnd?(): void;
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;
   checkFileWriteFreshness?(relPath: string): FileWriteFreshnessCheckResult;
+  capturePreScriptReadState?(): unknown;
+  reconcilePostScriptReadState?(preState: unknown): readonly string[];
 }
 
 export interface ProjectFileEditHunk {
@@ -455,6 +458,8 @@ export type TurnToolBindingSpec =
       onExecEnd?(): void;
       resolveTargetTopicId?(toolName: string, args: unknown): string | undefined;
       checkFileWriteFreshness?(relPath: string): FileWriteFreshnessCheckResult;
+      capturePreScriptReadState?(): unknown;
+      reconcilePostScriptReadState?(preState: unknown): readonly string[];
       handlers: DataPlaneToolHandlers;
     };
 
@@ -536,7 +541,7 @@ export interface AgentTurnExecutionRequest {
   maxLlmTurns?: number;
   maxToolCalls?: number;
   onActivity?: (event: SessionActivityEvent) => void;
-  onThinkingDelta?: (delta: string) => void;
+  onThinkingDelta?: (delta: string, meta?: { readonly reset?: boolean }) => void;
   onTextDelta?: (delta: string, meta?: { readonly reset?: boolean }) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
   onToolExecution?: ((capture: ToolExecutionCapture) => void) | undefined;

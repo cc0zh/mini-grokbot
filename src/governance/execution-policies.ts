@@ -32,12 +32,12 @@ const MODEL_TRUNCATED_RE =
   /model_output_truncated|output_truncated|max_output_tokens|finish_reason[=:\s"']*length/i;
 
 const MODEL_CONFIG_RE =
-  /\b(?:401|403|404|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication|model[_\s-]*not[_\s-]*found|endpoint[_\s-]*not[_\s-]*found|missing[_\s-]*(?:api[_\s-]*key|base[_\s-]*url)|OPENAI_(?:API_KEY|BASE_URL|MODEL|CONTEXT_WINDOW)|AI_MODE)\b/i;
+  /\b(?:401|403|404|422|circuit[_\s-]*breaker|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication|model[_\s-]*not[_\s-]*found|endpoint[_\s-]*not[_\s-]*found|missing[_\s-]*(?:api[_\s-]*key|base[_\s-]*url)|OPENAI_(?:API_KEY|BASE_URL|MODEL|CONTEXT_WINDOW)|AI_MODE)\b/i;
 
 const INTERRUPTED_RE = /\b(?:aborted|interrupted|worker_aborted|cancelled|canceled)\b/i;
 
 const TRANSIENT_ERROR_RE =
-  /(?:TRANSIENT_|\b(?:408|429|502|503|504|52[0-9])\b|\b(?:http[\s/]*500|status(?:\s*code)?\s*[:=]?\s*500|500\s+(?:status\s+code|internal\s+server\s+error))\b|internal server error|origin is unreachable|web server is down|connection timed out|rate[_\s-]*limit|too many requests|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error|timeout|timed out|temporarily unavailable|overloaded|service unavailable|bad gateway|gateway timeout)/i;
+  /(?:TRANSIENT_|\b(?:408|429|502|503|504|52[0-9])\b|\b(?:http[\s/]*500|status(?:\s*code)?\s*[:=]?\s*500|500\s+(?:status\s+code|internal\s+server\s+error))\b|internal server error|origin is unreachable|web server is down|connection timed out|connection (?:closed|reset|terminated)|unexpected[_\s-]*eof|premature close|stream ended without|stream (?:disconnected|was interrupted)|other side closed|\bterminated\b|you can retry your request|try your request again|please retry your request|rate[_\s-]*limit|too many requests|econnreset|etimedout|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error|timeout|timed out|temporarily unavailable|overloaded|service unavailable|bad gateway|gateway timeout)/i;
 
 const TIMEOUT_REASON_RE = /\b(?:timeout|timed out|etimedout|504)\b/i;
 

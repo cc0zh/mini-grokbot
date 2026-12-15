@@ -401,6 +401,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "settlement-lease-and-seeding-invariants",
           "subagent-attenuation-invariants",
           "fractal-snapshot-invariants",
+          "stage7-stream-resilience-and-seeding",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -458,6 +459,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "stateful-dst-simulation",
           "subagent-attenuation-invariants",
           "runtime-hardening-invariants",
+          "stage7-stream-resilience-and-seeding",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -545,6 +547,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "settlement-lease-and-seeding-invariants",
           "subagent-attenuation-invariants",
           "stage6-scout-handoff-and-cow-mounts",
+          "stage7-stream-resilience-and-seeding",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -626,8 +629,16 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
   }
 
   if (file.startsWith("src/runtime/")) {
-    if (/context-telemetry|token-estimate|prompt|desk-context|desk-formatters/.test(file)) {
-      addSelections(pbtMap, ["sse-and-context-invariants"], `改动 ${file}`, allPbtSet);
+    if (/schedule-external-probe|schedule-probe-http/.test(file)) {
+      addSelections(pbtMap, ["schedule-probe-invariants"], `改动 ${file}`, allPbtSet);
+      addSelections(caseMap, ["schedule-runner"], `改动 ${file}`, allCaseSet);
+    } else if (/context-telemetry|token-estimate|prompt|desk-context|desk-formatters/.test(file)) {
+      addSelections(
+        pbtMap,
+        ["sse-and-context-invariants", "stage7-stream-resilience-and-seeding"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
       addSelections(
         caseMap,
         [
@@ -685,6 +696,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         allCaseSet,
       );
     } else if (/trace-tap/.test(file)) {
+      addSelections(pbtMap, ["stage7-stream-resilience-and-seeding"], `改动 ${file}`, allPbtSet);
       addSelections(caseMap, ["trace-replay"], `改动 ${file}`, allCaseSet);
     } else if (/memory-tools/.test(file)) {
       addSelections(
@@ -780,6 +792,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "subagent-attenuation-invariants",
           "skill-v0-invariants",
           "runtime-hardening-invariants",
+          "stage7-stream-resilience-and-seeding",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -1012,6 +1025,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "workflow-dag-invariants",
           "runtime-hardening-invariants",
           "stage6-scout-handoff-and-cow-mounts",
+          "stage7-stream-resilience-and-seeding",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -1078,7 +1092,11 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
     addSelections(formalMap, ["web-projection"], `改动 ${file}`, allFormalSet);
     addSelections(
       pbtMap,
-      ["web-projection-parsers", "multimodal-image-invariants"],
+      [
+        "web-projection-parsers",
+        "multimodal-image-invariants",
+        "stage7-stream-resilience-and-seeding",
+      ],
       `改动 ${file}`,
       allPbtSet,
     );
@@ -1269,6 +1287,17 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
     formal: ["ask-relay"],
     pbt: ["worker-lifecycle-invariants", "kernel-lifecycle-invariants"],
     cases: ["receipt-and-ask-relay", "coworker-subagent-and-rewind"],
+  });
+  expectRoute("src/runtime/schedule-external-probe.ts", {
+    pbt: ["schedule-probe-invariants"],
+    cases: ["schedule-runner"],
+  });
+  expectRoute("src/runtime/schedule-probe-http.ts", {
+    pbt: ["schedule-probe-invariants"],
+    cases: ["schedule-runner"],
+  });
+  expectRoute("src/runtime/llm-stream-retry.ts", {
+    pbt: ["stage7-stream-resilience-and-seeding"],
   });
 
   console.log(

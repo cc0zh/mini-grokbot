@@ -683,11 +683,12 @@ function buildFailureParentNotice(params: {
   input: TurnFailureReductionInput;
   receipt: WorkerReceipt | null;
   failReason: RunFailure;
+  failureDetail: string;
   blocker: string;
   retryBudget: number;
   nowIso: string;
 }): TurnCompletionReduction["parentNotice"] {
-  const { input, receipt, failReason, blocker, retryBudget, nowIso } = params;
+  const { input, receipt, failReason, failureDetail, blocker, retryBudget, nowIso } = params;
   if (
     !receipt ||
     !input.capabilities.emitParentNoticeOnDelegatedEnd ||
@@ -697,6 +698,7 @@ function buildFailureParentNotice(params: {
     return null;
   }
   const targetThreadId = input.parentThreadId ?? "secretary";
+  const reason = failureDetail ? failureDetail.slice(0, 180) : undefined;
   return {
     targetThreadId,
     dedupKey: `worker:${input.threadId}`,
@@ -710,6 +712,7 @@ function buildFailureParentNotice(params: {
       workerName: input.workerName,
       summary: receipt.summary,
       blocker,
+      reason,
       changedFiles: receipt.changedFiles,
       verification: receipt.verification,
       verificationStatus: receipt.verificationStatus,
@@ -801,9 +804,20 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
   const failReason: RunFailure =
     input.aborted && !input.livenessReason ? "interrupted" : classified.failReason;
   const failureDetail = FailurePolicy.sanitizeFailureDetail(input.rawError ?? input.livenessReason);
+  const progressRecoverableRetry =
+    (failReason === "timeout" || failReason === "model_error") &&
+    input.hasBudgetProgress === true &&
+    input.usedRetries < input.maxRetries
+      ? 1
+      : 0;
   const summary =
     input.summaryOverride ??
-    defaultFailureSummary(failReason, classified.isRetryable, input.rawError, input.ownerKind);
+    defaultFailureSummary(
+      failReason,
+      classified.isRetryable || progressRecoverableRetry > 0,
+      input.rawError,
+      input.ownerKind,
+    );
   const { receipt, nextWorkerState } = synthesizeFailureReceipt(
     input.capabilities.recordStructuredReceipt,
     failReason,
@@ -811,18 +825,11 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
     classified.blocker,
     input.evidence,
   );
-  const progressTimeoutRetry =
-    failReason === "timeout" &&
-    input.livenessReason &&
-    input.hasBudgetProgress === true &&
-    input.usedRetries < input.maxRetries
-      ? 1
-      : 0;
   const effectiveRetryBudget =
     !input.capabilities.emitParentNoticeOnDelegatedEnd ||
     (failReason === "model_output_truncated" && input.hasBudgetProgress === false)
       ? 0
-      : Math.max(classified.retryBudget, progressTimeoutRetry);
+      : Math.max(classified.retryBudget, progressRecoverableRetry);
   const isHumanTurn = input.ownerKind === "human";
   const attentionPlan =
     receipt && input.capabilities.emitDirectAttention
@@ -844,6 +851,7 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
     input,
     receipt,
     failReason,
+    failureDetail,
     blocker: classified.blocker,
     retryBudget: effectiveRetryBudget,
     nowIso,

@@ -298,6 +298,8 @@ export class DeskStore extends SessionStore {
       getById: ReceiptStore.getReceiptById,
       detectStaleReads: ReceiptStore.detectStaleReads,
       checkFileWriteFreshness: ReceiptStore.checkFileWriteFreshness,
+      snapshotVerifiedReadBaselines: ReceiptStore.snapshotVerifiedReadBaselines,
+      advanceScriptMutatedReadBaselines: ReceiptStore.advanceScriptMutatedReadBaselines,
       propagateVerifiedFileReads: ReceiptStore.propagateVerifiedFileReads,
       rollbackFileBaselinesForRewind: ReceiptStore.rollbackFileBaselinesForRewind,
       listActivity: ReceiptStore.listActivity,

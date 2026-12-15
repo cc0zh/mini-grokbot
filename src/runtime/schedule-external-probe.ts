@@ -4,6 +4,12 @@ import type {
   ScheduleExternalProbeInput,
   ScheduleExternalProbePort,
 } from "../contracts/index.js";
+import {
+  cancelResponseBodySafe,
+  computeBoundedResponseBodySha256,
+  MAX_PROBE_BODY_DIGEST_BYTES,
+  parseRetryAfterMs,
+} from "./schedule-probe-http.js";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 const MIN_PROBE_TIMEOUT_MS = 50;
@@ -16,13 +22,17 @@ export interface HttpScheduleExternalProbeOptions {
   readonly urls?: readonly string[];
   readonly extractTaskPromptUrls?: boolean;
   readonly timeoutMs?: number;
+  readonly maxBodyBytes?: number;
+  readonly now?: () => number;
   readonly fetchImpl?: typeof fetch;
 }
 
-interface CachedHeadEntry {
+interface CachedEndpointState {
   readonly etag?: string;
   readonly lastModified?: string;
-  readonly fingerprint: string;
+  readonly fingerprint?: string;
+  readonly getOnly?: boolean;
+  readonly cooldownUntilMs?: number;
 }
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -59,10 +69,17 @@ function clampProbeTimeoutMs(raw?: number): number {
   return Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(MIN_PROBE_TIMEOUT_MS, Math.trunc(raw)));
 }
 
+function clampMaxBodyBytes(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) {
+    return MAX_PROBE_BODY_DIGEST_BYTES;
+  }
+  return Math.min(MAX_PROBE_BODY_DIGEST_BYTES, Math.trunc(raw));
+}
+
 function setBoundedCache(
-  cache: Map<string, CachedHeadEntry>,
+  cache: Map<string, CachedEndpointState>,
   key: string,
-  entry: CachedHeadEntry,
+  entry: CachedEndpointState,
 ): void {
   if (cache.has(key)) {
     cache.delete(key);
@@ -73,69 +90,273 @@ function setBoundedCache(
   cache.set(key, entry);
 }
 
+function buildPreservedState(
+  cached: CachedEndpointState | undefined,
+  getOnly: boolean,
+  cooldownUntilMs?: number,
+): CachedEndpointState {
+  return {
+    ...(cached?.etag ? { etag: cached.etag } : {}),
+    ...(cached?.lastModified ? { lastModified: cached.lastModified } : {}),
+    ...(cached?.fingerprint ? { fingerprint: cached.fingerprint } : {}),
+    ...(getOnly ? { getOnly: true } : {}),
+    ...(cooldownUntilMs !== undefined ? { cooldownUntilMs } : {}),
+  };
+}
+
+async function executeSingleFetch(params: {
+  readonly fetchImpl: typeof fetch;
+  readonly targetUrl: string;
+  readonly method: "HEAD" | "GET";
+  readonly headers: Record<string, string>;
+  readonly timeoutMs: number;
+  readonly outerSignal: AbortSignal | undefined;
+}): Promise<{ ok: true; response: Response } | { ok: false; errorCode: string }> {
+  const timeoutSignal = AbortSignal.timeout(params.timeoutMs);
+  const signal = params.outerSignal
+    ? AbortSignal.any([params.outerSignal, timeoutSignal])
+    : timeoutSignal;
+  try {
+    const response = await params.fetchImpl(params.targetUrl, {
+      method: params.method,
+      headers: params.headers,
+      redirect: "error",
+      credentials: "omit",
+      signal,
+    });
+    return { ok: true, response };
+  } catch (err) {
+    const timedOut =
+      timeoutSignal.aborted ||
+      Boolean(params.outerSignal?.aborted) ||
+      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"));
+    return {
+      ok: false,
+      errorCode: timedOut ? "external_probe_timeout" : "external_probe_network_error",
+    };
+  }
+}
+
+async function handleNonOkProbeResponse(params: {
+  readonly response: Response;
+  readonly digestKey: string;
+  readonly cacheKey: string;
+  readonly cache: Map<string, CachedEndpointState>;
+  readonly cached: CachedEndpointState | undefined;
+  readonly getOnly: boolean;
+  readonly nowMs: number;
+}): Promise<readonly [string, string]> {
+  const { response, digestKey, cacheKey, cache, cached, getOnly, nowMs } = params;
+  if (response.status === 304) {
+    await cancelResponseBodySafe(response);
+    const etag = response.headers.get("etag")?.trim() || cached?.etag;
+    const lastModified = response.headers.get("last-modified")?.trim() || cached?.lastModified;
+    const fingerprint = cached?.fingerprint ?? sha256Hex(`304:${etag ?? ""}:${lastModified ?? ""}`);
+    setBoundedCache(cache, cacheKey, {
+      ...(etag ? { etag } : {}),
+      ...(lastModified ? { lastModified } : {}),
+      ...(getOnly ? { getOnly: true } : {}),
+      fingerprint,
+    });
+    return [digestKey, fingerprint];
+  }
+
+  let cooldownUntilMs: number | undefined;
+  if (response.status === 429 || response.status === 503) {
+    const retryMs = parseRetryAfterMs(response.headers.get("retry-after"), nowMs);
+    if (retryMs !== null && retryMs > 0) {
+      cooldownUntilMs = nowMs + retryMs;
+    }
+  }
+  await cancelResponseBodySafe(response);
+
+  if (cached?.fingerprint || getOnly || cooldownUntilMs !== undefined) {
+    setBoundedCache(cache, cacheKey, buildPreservedState(cached, getOnly, cooldownUntilMs));
+  }
+  if (cached?.fingerprint) {
+    return [digestKey, cached.fingerprint];
+  }
+  throw new Error(`external_probe_http_${response.status}`);
+}
+
+async function handleOkProbeResponse(params: {
+  readonly response: Response;
+  readonly methodUsed: "HEAD" | "GET";
+  readonly getOnly: boolean;
+  readonly targetUrl: string;
+  readonly headers: Record<string, string>;
+  readonly timeoutMs: number;
+  readonly maxBodyBytes: number;
+  readonly outerSignal: AbortSignal | undefined;
+  readonly fetchImpl: typeof fetch;
+  readonly digestKey: string;
+  readonly cacheKey: string;
+  readonly cache: Map<string, CachedEndpointState>;
+  readonly cached: CachedEndpointState | undefined;
+}): Promise<readonly [string, string]> {
+  const { response, getOnly, digestKey, cacheKey, cache, cached } = params;
+  const etag = response.headers.get("etag")?.trim() || undefined;
+  const lastModified = response.headers.get("last-modified")?.trim() || undefined;
+
+  if (etag !== undefined || lastModified !== undefined) {
+    await cancelResponseBodySafe(response);
+    const contentLength = response.headers.get("content-length")?.trim() || "";
+    const fingerprint = sha256Hex(
+      JSON.stringify([response.status, etag ?? "", lastModified ?? "", contentLength]),
+    );
+    setBoundedCache(cache, cacheKey, {
+      ...(etag ? { etag } : {}),
+      ...(lastModified ? { lastModified } : {}),
+      ...(getOnly ? { getOnly: true } : {}),
+      fingerprint,
+    });
+    return [digestKey, fingerprint];
+  }
+
+  let bodyResponse = response;
+  if (params.methodUsed === "HEAD") {
+    await cancelResponseBodySafe(response);
+    const getFetched = await executeSingleFetch({
+      fetchImpl: params.fetchImpl,
+      targetUrl: params.targetUrl,
+      method: "GET",
+      headers: params.headers,
+      timeoutMs: params.timeoutMs,
+      outerSignal: params.outerSignal,
+    });
+    if (!getFetched.ok) {
+      if (cached?.fingerprint) {
+        setBoundedCache(cache, cacheKey, buildPreservedState(cached, getOnly));
+        return [digestKey, cached.fingerprint];
+      }
+      throw new Error(getFetched.errorCode);
+    }
+    if (!getFetched.response.ok) {
+      await cancelResponseBodySafe(getFetched.response);
+      if (cached?.fingerprint) {
+        setBoundedCache(cache, cacheKey, buildPreservedState(cached, getOnly));
+        return [digestKey, cached.fingerprint];
+      }
+      throw new Error(`external_probe_http_${getFetched.response.status}`);
+    }
+    bodyResponse = getFetched.response;
+  }
+
+  const bodyDigest = await computeBoundedResponseBodySha256(bodyResponse, params.maxBodyBytes);
+  if (!bodyDigest.ok) {
+    if (cached?.fingerprint) {
+      setBoundedCache(cache, cacheKey, buildPreservedState(cached, getOnly));
+      return [digestKey, cached.fingerprint];
+    }
+    throw new Error(
+      bodyDigest.reason === "oversize"
+        ? "external_probe_body_too_large"
+        : "external_probe_stream_error",
+    );
+  }
+
+  const fingerprint = sha256Hex(
+    JSON.stringify([bodyResponse.status, "body-sha256", bodyDigest.sha256]),
+  );
+  setBoundedCache(cache, cacheKey, {
+    ...(getOnly ? { getOnly: true } : {}),
+    fingerprint,
+  });
+  return [digestKey, fingerprint];
+}
+
 async function probeSingleEndpoint(params: {
   readonly scheduleId: string;
   readonly rawUrl: string;
   readonly timeoutMs: number;
+  readonly maxBodyBytes: number;
+  readonly now: () => number;
   readonly outerSignal: AbortSignal | undefined;
   readonly fetchImpl: typeof fetch;
-  readonly cache: Map<string, CachedHeadEntry>;
+  readonly cache: Map<string, CachedEndpointState>;
 }): Promise<readonly [digestKey: string, fingerprint: string]> {
   const { targetUrl, digestKey } = validateSafeProbeUrl(params.rawUrl);
   const cacheKey = `${params.scheduleId}:${sha256Hex(targetUrl)}`;
   const cached = params.cache.get(cacheKey);
+  const nowMs = params.now();
+
+  if (cached?.cooldownUntilMs !== undefined && nowMs < cached.cooldownUntilMs) {
+    if (cached.fingerprint) return [digestKey, cached.fingerprint];
+    throw new Error("external_probe_cooldown_active");
+  }
+
   const headers: Record<string, string> = {
     Accept: "*/*",
     "User-Agent": "mini-grokbot-schedule-probe/0.1",
     ...(cached?.etag ? { "If-None-Match": cached.etag } : {}),
     ...(cached?.lastModified ? { "If-Modified-Since": cached.lastModified } : {}),
   };
-  const timeoutSignal = AbortSignal.timeout(params.timeoutMs);
-  const signal = params.outerSignal
-    ? AbortSignal.any([params.outerSignal, timeoutSignal])
-    : timeoutSignal;
 
-  let response: Response;
-  try {
-    response = await params.fetchImpl(targetUrl, {
-      method: "HEAD",
+  let getOnly = Boolean(cached?.getOnly);
+  let methodUsed: "HEAD" | "GET" = getOnly ? "GET" : "HEAD";
+  let fetched = await executeSingleFetch({
+    fetchImpl: params.fetchImpl,
+    targetUrl,
+    method: methodUsed,
+    headers,
+    timeoutMs: params.timeoutMs,
+    outerSignal: params.outerSignal,
+  });
+
+  if (
+    fetched.ok &&
+    methodUsed === "HEAD" &&
+    (fetched.response.status === 405 || fetched.response.status === 501)
+  ) {
+    await cancelResponseBodySafe(fetched.response);
+    getOnly = true;
+    methodUsed = "GET";
+    setBoundedCache(params.cache, cacheKey, buildPreservedState(cached, true));
+    fetched = await executeSingleFetch({
+      fetchImpl: params.fetchImpl,
+      targetUrl,
+      method: "GET",
       headers,
-      redirect: "error",
-      credentials: "omit",
-      signal,
+      timeoutMs: params.timeoutMs,
+      outerSignal: params.outerSignal,
     });
-  } catch (err) {
-    const timedOut =
-      timeoutSignal.aborted ||
-      Boolean(params.outerSignal?.aborted) ||
-      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"));
-    throw new Error(timedOut ? "external_probe_timeout" : "external_probe_network_error");
   }
 
-  if (response.status === 304) {
-    if (cached) {
-      setBoundedCache(params.cache, cacheKey, cached);
+  if (!fetched.ok) {
+    if (cached?.fingerprint) {
+      setBoundedCache(params.cache, cacheKey, buildPreservedState(cached, getOnly));
       return [digestKey, cached.fingerprint];
     }
-    const fallbackFp = sha256Hex(`304:${response.headers.get("etag")?.trim() ?? ""}`);
-    return [digestKey, fallbackFp];
-  }
-  if (!response.ok) {
-    throw new Error(`external_probe_http_${response.status}`);
+    throw new Error(fetched.errorCode);
   }
 
-  const etag = response.headers.get("etag")?.trim() || undefined;
-  const lastModified = response.headers.get("last-modified")?.trim() || undefined;
-  const contentLength = response.headers.get("content-length")?.trim() || "";
-  const fingerprint = sha256Hex(
-    JSON.stringify([response.status, etag ?? "", lastModified ?? "", contentLength]),
-  );
-  setBoundedCache(params.cache, cacheKey, {
-    ...(etag ? { etag } : {}),
-    ...(lastModified ? { lastModified } : {}),
-    fingerprint,
+  if (!fetched.response.ok) {
+    return handleNonOkProbeResponse({
+      response: fetched.response,
+      digestKey,
+      cacheKey,
+      cache: params.cache,
+      cached,
+      getOnly,
+      nowMs,
+    });
+  }
+
+  return handleOkProbeResponse({
+    response: fetched.response,
+    methodUsed,
+    getOnly,
+    targetUrl,
+    headers,
+    timeoutMs: params.timeoutMs,
+    maxBodyBytes: params.maxBodyBytes,
+    outerSignal: params.outerSignal,
+    fetchImpl: params.fetchImpl,
+    digestKey,
+    cacheKey,
+    cache: params.cache,
+    cached,
   });
-  return [digestKey, fingerprint];
 }
 
 export function createHttpScheduleExternalProbe(
@@ -143,8 +364,10 @@ export function createHttpScheduleExternalProbe(
 ): ScheduleExternalProbePort {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = clampProbeTimeoutMs(options.timeoutMs);
+  const maxBodyBytes = clampMaxBodyBytes(options.maxBodyBytes);
+  const now = options.now ?? Date.now;
   const extractPrompt = options.extractTaskPromptUrls !== false;
-  const cache = new Map<string, CachedHeadEntry>();
+  const cache = new Map<string, CachedEndpointState>();
 
   return {
     async probe(input: ScheduleExternalProbeInput): Promise<ScheduleExternalDigests | undefined> {
@@ -162,6 +385,8 @@ export function createHttpScheduleExternalProbe(
           scheduleId: input.schedule.id,
           rawUrl,
           timeoutMs,
+          maxBodyBytes,
+          now,
           outerSignal: input.signal,
           fetchImpl,
           cache,
