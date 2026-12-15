@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { TOOL_OUTPUT_MAX_LINES, type ToolHandlerMap } from "../contracts/index.js";
+import {
+  type EditProjectFileInput,
+  TOOL_OUTPUT_MAX_LINES,
+  type ToolHandlerMap,
+} from "../contracts/index.js";
+
+export const MAX_PROJECT_FILE_EDITS = 24;
 
 const listProjectFilesArgs = z.strictObject({});
 
@@ -14,11 +20,44 @@ const writeProjectFileArgs = z.strictObject({
   content: z.string(),
 });
 
-const editProjectFileArgs = z.strictObject({
-  path: z.string().trim().min(1),
+const editProjectFileHunkArgs = z.strictObject({
   oldText: z.string().min(1),
   newText: z.string(),
   replaceAll: z.boolean().optional(),
+});
+
+const editProjectFileBaseArgs = z.strictObject({
+  path: z.string().trim().min(1),
+  oldText: z.string().min(1).optional(),
+  newText: z.string().optional(),
+  replaceAll: z.boolean().optional(),
+  edits: z
+    .array(editProjectFileHunkArgs)
+    .min(1)
+    .max(MAX_PROJECT_FILE_EDITS)
+    .describe(
+      "同文件多处顺序原子替换块列表（与顶层 oldText/newText 二选一，最多 24 块；任一块失配整文件零落盘）",
+    )
+    .optional(),
+});
+
+const editProjectFileArgs = editProjectFileBaseArgs.superRefine((val, ctx) => {
+  const hasSingle =
+    val.oldText !== undefined || val.newText !== undefined || val.replaceAll !== undefined;
+  const hasEdits = val.edits !== undefined;
+  if (hasSingle && hasEdits) {
+    ctx.addIssue({
+      code: "custom",
+      message: "Provide either top-level oldText/newText or edits[], not both.",
+    });
+    return;
+  }
+  if (!hasEdits && (val.oldText === undefined || val.newText === undefined)) {
+    ctx.addIssue({
+      code: "custom",
+      message: "Provide either top-level oldText + newText or a non-empty edits[] array.",
+    });
+  }
 });
 
 const grepProjectFilesArgs = z.strictObject({
@@ -46,7 +85,7 @@ export const PROJECT_TOOL_SCHEMAS = {
   listProjectFiles: z.toJSONSchema(listProjectFilesArgs, { io: "input" }),
   readProjectFile: z.toJSONSchema(readProjectFileArgs, { io: "input" }),
   writeProjectFile: z.toJSONSchema(writeProjectFileArgs, { io: "input" }),
-  editProjectFile: z.toJSONSchema(editProjectFileArgs, { io: "input" }),
+  editProjectFile: z.toJSONSchema(editProjectFileBaseArgs, { io: "input" }),
   grepProjectFiles: z.toJSONSchema(grepProjectFilesArgs, { io: "input" }),
   findProjectFiles: z.toJSONSchema(findProjectFilesArgs, { io: "input" }),
   runProjectScript: z.toJSONSchema(runProjectScriptArgs, { io: "input" }),
@@ -90,12 +129,7 @@ export interface ProjectToolRuntimeContext {
     options?: { offset?: number; limit?: number; supportsVision?: boolean },
   ): unknown;
   writeProjectFile?(path: string, content: string): unknown;
-  editProjectFile?(input: {
-    path: string;
-    oldText: string;
-    newText: string;
-    replaceAll?: boolean;
-  }): unknown;
+  editProjectFile?(input: EditProjectFileInput): unknown;
   grepProjectFiles?(input: {
     pattern: string;
     path?: string;
@@ -182,13 +216,23 @@ export async function runWriteProjectFileTool(context: ProjectToolRuntimeContext
 export async function runEditProjectFileTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("edit_project_file");
   const parsed = editProjectFileArgs.parse(args);
-  const result = context.editProjectFile
-    ? context.editProjectFile({
+  const editInput: EditProjectFileInput = parsed.edits
+    ? {
         path: parsed.path,
-        oldText: parsed.oldText,
-        newText: parsed.newText,
+        edits: parsed.edits.map((h) => ({
+          oldText: h.oldText,
+          newText: h.newText,
+          ...(h.replaceAll !== undefined ? { replaceAll: h.replaceAll } : {}),
+        })),
+      }
+    : {
+        path: parsed.path,
+        oldText: parsed.oldText ?? "",
+        newText: parsed.newText ?? "",
         ...(parsed.replaceAll !== undefined ? { replaceAll: parsed.replaceAll } : {}),
-      })
+      };
+  const result = context.editProjectFile
+    ? context.editProjectFile(editInput)
     : { ok: false, code: "workspace_not_bound" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],

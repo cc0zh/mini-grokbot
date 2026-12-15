@@ -266,7 +266,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   edit_project_file: Object.freeze({
     description:
-      "对项目文件执行精确局部文本替换（oldText 默认需唯一匹配，或传 replaceAll: true）；修改已有文件时优先使用而非整文件覆盖。",
+      "对项目文件执行精确局部文本替换：支持单处 { path, oldText, newText, replaceAll? } 或单文件多处一次性原子批量 { path, edits: [{ oldText, newText, replaceAll? }] }（最多 24 块，任一块失配则整文件零落盘回滚）；同文件多处修改请用 edits 一次性原子编辑以避免多轮串行往返。",
     parameters: PROJECT_TOOL_SCHEMAS.editProjectFile,
     prepareArguments: PROJECT_TOOL_PARSERS.editProjectFile,
     execute: (context: AnyToolContext, args: unknown) => runEditProjectFileTool(context, args),

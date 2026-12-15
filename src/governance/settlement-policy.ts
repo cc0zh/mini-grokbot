@@ -467,6 +467,45 @@ function shouldForceVerificationFailureError(input: {
   return true;
 }
 
+export interface FailureVerificationEvidenceInput {
+  readonly changedFiles?: readonly string[] | undefined;
+  readonly fileMutations?: readonly ObservedFileMutation[] | undefined;
+  readonly verification?: string | undefined;
+  readonly verificationNotes?: readonly string[] | undefined;
+  readonly scriptRuns?: readonly ObservedScriptRun[] | undefined;
+  readonly currentTreeSha256?: string | null | undefined;
+}
+
+function resolveFailureVerificationFields(evidence?: FailureVerificationEvidenceInput) {
+  if (!evidence) return {};
+  const changedFiles = evidence.changedFiles?.slice(0, 32);
+  const hasEmpiricalInputs = Boolean(
+    evidence.scriptRuns?.length ||
+      evidence.verificationNotes?.length ||
+      changedFiles?.length ||
+      evidence.currentTreeSha256,
+  );
+  if (!hasEmpiricalInputs) {
+    return { changedFiles, verification: evidence.verification };
+  }
+  const outcome = resolveVerificationOutcome({
+    scriptRuns: evidence.scriptRuns,
+    verificationNotes: evidence.verificationNotes,
+    changedFiles,
+    fileMutations: evidence.fileMutations,
+    currentTreeSha256: evidence.currentTreeSha256,
+  });
+  const treeVerified = outcome.treeVerified ?? (evidence.currentTreeSha256 ? false : undefined);
+  return {
+    changedFiles,
+    verification: evidence.verification ?? outcome.verification,
+    verificationStatus: outcome.verificationStatus,
+    treeVerified,
+    verifiedTreeSha256: outcome.verifiedTreeSha256,
+    unverified: outcome.unverified,
+  };
+}
+
 export const SettlementPolicy = Object.freeze({
   DEFAULT_VERIFICATION_RETRY_BUDGET,
   MAX_VERIFICATION_RETRY_BUDGET,
@@ -474,6 +513,7 @@ export const SettlementPolicy = Object.freeze({
   hasExecutableOrConfigChanges,
   isSubstantiveVerificationCommand,
   resolveVerificationOutcome,
+  resolveFailureVerificationFields,
   evaluateEmpiricalFollowUp,
   computeCompletionRetryBudget,
   shouldForceVerificationFailureError,

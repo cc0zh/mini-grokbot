@@ -38,6 +38,7 @@ import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
   clearUntouchedStaleTodosOnSettleInTx,
+  prepareFailureEmpiricalEvidence,
   prepareTurnEmpiricalEvidence,
   resolveCallbackDispatchAllowancesInTx,
   resolveEmpiricalSettlementOutcome,
@@ -188,6 +189,10 @@ export interface PreparedRoleTurn {
   readonly toolSpec: TurnToolBindingSpec;
   onToolActivityHook?(evt: DeskToolActivityEvent): void;
   onToolExecutionHook?(capture: ToolExecutionCapture): void;
+  prepareFailureEvidence(input: {
+    readonly toolExecutions?: readonly ToolExecutionCapture[] | undefined;
+    readonly evidence?: EmpiricalTurnEvidence | undefined;
+  }): EmpiricalTurnEvidence | undefined;
   onBeforeSettleInTx(input: {
     readonly outcome: "completed" | "failed";
     readonly toolExecutions: readonly ToolExecutionCapture[] | undefined;
@@ -341,6 +346,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           toolHandlers: controlTools.toolHandlers,
           handlers: controlTools.handlers,
         },
+        prepareFailureEvidence: ({ evidence }) => evidence,
         onBeforeSettleInTx: () => false,
         resolveParentNoticeInTx: ({ defaultNotice }) => defaultNotice,
         commitArtifactsInTx: (translated) => {
@@ -724,6 +730,19 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           dataTools,
           dataSkills.activatedGlobalSkillDirs,
         ),
+        prepareFailureEvidence: ({ toolExecutions, evidence }) =>
+          prepareFailureEmpiricalEvidence({
+            ctx,
+            turn,
+            topic: loaded.topic,
+            worker: loaded.worker,
+            executionRootDir: loaded.executionRootDir,
+            baselineManifest,
+            observedScripts,
+            askRequest: internalState.askRequest,
+            toolExecutions,
+            evidence,
+          }),
         onBeforeSettleInTx: ({ outcome, toolExecutions, evidence }) => {
           if (toolExecutions && toolExecutions.length > 0) {
             ctx.store.receipts.recordTurnExecutions({

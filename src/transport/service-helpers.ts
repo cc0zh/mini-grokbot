@@ -1,9 +1,18 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { z } from "zod";
-import type { AttachmentCasPort, httpEndpoints } from "../contracts/index.js";
+import type {
+  AttachmentCasPort,
+  EditProjectFileInput,
+  httpEndpoints,
+  ScheduleExternalProbePort,
+} from "../contracts/index.js";
 import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { runProjectScript } from "../runtime/project-exec.js";
+import {
+  createHttpScheduleExternalProbe,
+  type HttpScheduleExternalProbeOptions,
+} from "../runtime/schedule-external-probe.js";
 import { browseLocalDirectories } from "../state/workspace-browse.js";
 import {
   computeManifestTreeSha256,
@@ -18,6 +27,29 @@ import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query
 import { canRoundTripJson, readProjectFileWithVision } from "./attachment-routes.js";
 
 export { canRoundTripJson };
+
+export function resolveConfiguredExternalProbe(
+  env: NodeJS.ProcessEnv,
+  externalProbe?: ScheduleExternalProbePort,
+  externalProbeOptions?: HttpScheduleExternalProbeOptions,
+): ScheduleExternalProbePort | undefined {
+  if (externalProbe) return externalProbe;
+  if (externalProbeOptions) return createHttpScheduleExternalProbe(externalProbeOptions);
+  const rawUrls = env.DESK_SCHEDULE_PROBE_URLS?.trim() ?? "";
+  const enabledByEnv = env.DESK_ENABLE_HTTP_EXTERNAL_PROBE?.trim() === "1";
+  if (!rawUrls && !enabledByEnv) return undefined;
+  const urls = rawUrls
+    ? rawUrls
+        .split(/[\s,]+/)
+        .map((u) => u.trim())
+        .filter(Boolean)
+    : undefined;
+  const parsedTimeout = Number.parseInt(env.DESK_SCHEDULE_PROBE_TIMEOUT_MS?.trim() ?? "", 10);
+  return createHttpScheduleExternalProbe({
+    ...(urls?.length ? { urls } : {}),
+    ...(Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? { timeoutMs: parsedTimeout } : {}),
+  });
+}
 
 function openInOsApp(absPath: string): void {
   if (process.platform === "win32") {
@@ -54,11 +86,7 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: Att
       }),
     writeProjectFile: (_topicId: string, wp: string | null, relPath: string, content: string) =>
       wp ? writeWorkspaceFile(wp, relPath, content) : { ok: false, code: "workspace_not_bound" },
-    editProjectFile: (
-      _topicId: string,
-      wp: string | null,
-      input: { path: string; oldText: string; newText: string; replaceAll?: boolean },
-    ) =>
+    editProjectFile: (_topicId: string, wp: string | null, input: EditProjectFileInput) =>
       wp ? editWorkspaceFile(wp, input.path, input) : { ok: false, code: "workspace_not_bound" },
     grepProjectFiles: (
       _topicId: string,

@@ -19,6 +19,10 @@ import { DeskCoordinator } from "../orchestration/desk-coordinator.js";
 import { EventCursorResetError } from "../orchestration/desk-events.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { buildContextWindowTelemetry } from "../runtime/context-telemetry.js";
+import {
+  createHttpScheduleExternalProbe,
+  type HttpScheduleExternalProbeOptions,
+} from "../runtime/schedule-external-probe.js";
 import { createSkillRuntime } from "../runtime/skill-loader.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase } from "../state/db.js";
@@ -34,9 +38,12 @@ import {
   canRoundTripJson,
   createWorkspaceHooks,
   dispatchDeskAction,
+  resolveConfiguredExternalProbe,
   resolveSnapshotDiffProjectView,
   resolveWorkflowsProjectView,
 } from "./service-helpers.js";
+
+export { createHttpScheduleExternalProbe, type HttpScheduleExternalProbeOptions };
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
 
@@ -49,6 +56,7 @@ export function createService({
   globalSkillsDir,
   builtinSkillsDir,
   externalProbe,
+  externalProbeOptions,
 }: {
   dbPath: string;
   accessToken: string;
@@ -58,6 +66,7 @@ export function createService({
   globalSkillsDir?: string | null;
   builtinSkillsDir?: string | null;
   externalProbe?: ScheduleExternalProbePort;
+  externalProbeOptions?: HttpScheduleExternalProbeOptions;
 }) {
   const ep = httpEndpoints;
   if (
@@ -96,6 +105,11 @@ export function createService({
       env.DESK_WORKSPACES_DIR?.trim() ||
       (dbPath === ":memory:" ? null : path.join(path.dirname(dbPath), "workspaces"));
     const effectiveTraceDir = traceDir !== undefined ? traceDir : resolveTraceDir(dbPath, env);
+    const effectiveExternalProbe = resolveConfiguredExternalProbe(
+      env,
+      externalProbe,
+      externalProbeOptions,
+    );
     desk = new DeskCoordinator(
       db,
       turnDriver,
@@ -106,7 +120,7 @@ export function createService({
       workspaceHooks,
       skillRuntime,
       attachmentCas,
-      externalProbe,
+      effectiveExternalProbe,
     );
   } catch (error) {
     db.close();

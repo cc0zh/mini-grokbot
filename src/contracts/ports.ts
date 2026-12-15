@@ -328,6 +328,20 @@ export interface DataPlaneToolHandlers {
   checkFileWriteFreshness?(relPath: string): FileWriteFreshnessCheckResult;
 }
 
+export interface ProjectFileEditHunk {
+  readonly oldText: string;
+  readonly newText: string;
+  readonly replaceAll?: boolean | undefined;
+}
+
+export interface EditProjectFileInput {
+  readonly path: string;
+  readonly oldText?: string | undefined;
+  readonly newText?: string | undefined;
+  readonly replaceAll?: boolean | undefined;
+  readonly edits?: readonly ProjectFileEditHunk[] | undefined;
+}
+
 export interface WorkspaceToolHooks {
   listProjectFiles(topicId: string, workspacePath: string | null): unknown;
   readProjectFile(
@@ -345,12 +359,7 @@ export interface WorkspaceToolHooks {
   editProjectFile?(
     topicId: string,
     workspacePath: string | null,
-    input: {
-      path: string;
-      oldText: string;
-      newText: string;
-      replaceAll?: boolean;
-    },
+    input: EditProjectFileInput,
   ): unknown;
   grepProjectFiles?(
     topicId: string,

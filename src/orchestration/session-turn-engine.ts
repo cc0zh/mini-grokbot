@@ -237,12 +237,16 @@ function commitFencedTurnFailure(params: {
       ? formatLivenessAbortSummary(params.livenessReason)
       : undefined;
 
+  const resolvedEvidence = prepared?.prepareFailureEvidence({
+    toolExecutions: params.toolExecutions,
+    evidence: params.evidence,
+  });
   const turnFence = resolveTurnFence(turn);
   const fenced = ctx.store.fencedTransaction(turnFence, () => {
     const hasBudgetProgress = prepared?.onBeforeSettleInTx({
       outcome: "failed",
       toolExecutions: params.toolExecutions,
-      evidence: params.evidence,
+      evidence: resolvedEvidence,
     });
     const usedRetries = ctx.store.mailbox.getAutoRetryCount(turn.threadId);
     const reduced = TurnKernel.reduceTurnFailure(
@@ -265,8 +269,8 @@ function commitFencedTurnFailure(params: {
         usedRetries,
         maxRetries: resolveMaxCallbackAutoRetries(ctx.env),
         hasBudgetProgress,
-        ...(summaryOverride ? { summaryOverride } : {}),
-        evidence: params.evidence,
+        summaryOverride,
+        evidence: resolvedEvidence,
         blockedToolAttempts: params.blockedToolAttempts,
       },
       nowStr,
