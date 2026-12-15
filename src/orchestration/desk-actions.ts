@@ -9,6 +9,7 @@ import {
   type MessageSenderKind,
   mintEpochFenceToken,
   type TaskLifecycleMode,
+  type Topic,
   type TopicSummaryView,
   type TopicWorkflowSummaryItem,
   type WorkerReceipt,
@@ -25,6 +26,7 @@ import {
 import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
 import {
   dismissWorkerAttentionTypesInTx,
   stopWorkerLifecycleOp,
@@ -207,7 +209,7 @@ function resolveActivatedWorker(params: {
 
 function activateDispatchedWorker(params: {
   store: DeskStore;
-  topic: { id: string; title: string };
+  topic: Topic;
   targetWorker: WorkerSession | null;
   parentId: string;
   effectivePrompt: string;
@@ -260,8 +262,19 @@ function activateDispatchedWorker(params: {
     originMessageId: params.originMessageId ?? null,
     originText: params.originText ?? effectivePrompt,
   });
-  store.appendUserMessage(worker.id, effectivePrompt, params.senderKind);
-  return { accepted: true, workerSessionId: worker.id, workerState: "running" };
+  const dispatchedPrompt = seedWorkerFromPriorTopicScoutInTx({
+    store,
+    topic,
+    targetWorker: worker,
+    basePrompt: effectivePrompt,
+  });
+  store.appendUserMessage(worker.id, dispatchedPrompt, params.senderKind);
+  return {
+    accepted: true,
+    workerSessionId: worker.id,
+    workerState: "running",
+    dispatchedPrompt,
+  };
 }
 
 function clampOptionalBrief(raw: string | undefined): string | undefined {

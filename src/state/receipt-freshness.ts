@@ -2,10 +2,15 @@ import { statSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import type { FileWriteFreshnessCheckResult, StaleReadNotice } from "../contracts/index.js";
 import { stmt } from "./sql-primitives.js";
+import { getThreadInheritedFileReads } from "./standalone-sessions.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
 export const DELETED_FILE_SENTINEL = "__deleted__";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isValidBaselineSha(sha: string): boolean {
+  return sha === DELETED_FILE_SENTINEL || SHA256_HEX_RE.test(sha);
+}
 
 function checkSinglePathAgainstBaseline(
   effectiveRoot: string,
@@ -35,6 +40,14 @@ export function detectStaleReadsFromDb(
 ): StaleReadNotice[] {
   const effectiveRoot = executionRootDir ?? workspacePath;
   if (!isBoundWorkspaceDir(effectiveRoot)) return [];
+  const latestByPath = new Map<string, { receiptId: string; fileSha256: string }>();
+  for (const [relPath, inherited] of Object.entries(getThreadInheritedFileReads(db, threadId))) {
+    if (!isValidBaselineSha(inherited.sha256)) continue;
+    latestByPath.set(relPath, {
+      receiptId: inherited.receiptId,
+      fileSha256: inherited.sha256,
+    });
+  }
   const rows = stmt(
     db,
     `SELECT receipt_id, target_path, file_sha256 FROM tool_receipts
@@ -42,10 +55,9 @@ export function detectStaleReadsFromDb(
        AND (ok = 1 OR (is_read_tool = 1 AND file_sha256 = ?))
      ORDER BY rowid ASC`,
   ).all(threadId, DELETED_FILE_SENTINEL);
-  const latestByPath = new Map<string, { receiptId: string; fileSha256: string }>();
   for (const row of rows) {
     const sha = String(row.file_sha256);
-    if (sha !== DELETED_FILE_SENTINEL && !SHA256_HEX_RE.test(sha)) continue;
+    if (!isValidBaselineSha(sha)) continue;
     latestByPath.set(String(row.target_path), {
       receiptId: String(row.receipt_id),
       fileSha256: sha,
@@ -79,13 +91,24 @@ export function checkFileWriteFreshnessFromDb(
        AND (ok = 1 OR (is_read_tool = 1 AND file_sha256 = ?))
      ORDER BY rowid DESC LIMIT 1`,
   ).get(input.threadId, resolved.relPath, DELETED_FILE_SENTINEL);
-  if (!row) return { ok: true };
-  const sha = String(row.file_sha256);
-  if (sha !== DELETED_FILE_SENTINEL && !SHA256_HEX_RE.test(sha)) return { ok: true };
-  const drift = checkSinglePathAgainstBaseline(effectiveRoot, resolved.relPath, {
-    receiptId: String(row.receipt_id),
-    fileSha256: sha,
-  });
+
+  let baseline: { receiptId: string; fileSha256: string } | null = null;
+  if (row) {
+    baseline = {
+      receiptId: String(row.receipt_id),
+      fileSha256: String(row.file_sha256),
+    };
+  } else {
+    const inherited = getThreadInheritedFileReads(db, input.threadId)[resolved.relPath];
+    if (inherited) {
+      baseline = {
+        receiptId: inherited.receiptId,
+        fileSha256: inherited.sha256,
+      };
+    }
+  }
+  if (!baseline || !isValidBaselineSha(baseline.fileSha256)) return { ok: true };
+  const drift = checkSinglePathAgainstBaseline(effectiveRoot, resolved.relPath, baseline);
   if (!drift) return { ok: true };
   return {
     ok: false,

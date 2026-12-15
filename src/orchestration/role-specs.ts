@@ -1,5 +1,6 @@
 import {
   type AgentTurnExecutionResult,
+  type CowReadonlyMount,
   type DeskQueuedUpdate,
   type DeskSituationSnapshot,
   type DeskToolActivityEvent,
@@ -51,6 +52,12 @@ import {
   resolveTurnParentNotice,
 } from "./receipt-and-ask-ops.js";
 import { buildControlPlaneToolBindings, buildDataPlaneToolBindings } from "./role-tool-bindings.js";
+import {
+  clampResearchReport,
+  DESK_UPDATE_REPORT_MAX_CHARS,
+  isReadOnlyAgentType,
+  resolveWorkflowNodeSandboxMode,
+} from "./scout-handoff.js";
 import {
   commitPreparedTaskCompletionInTx,
   type PreparedTaskCompletion,
@@ -284,6 +291,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
         const focusTopicId = turn.preferredTopicId ?? null;
         const recalled = recallControlRulesForPromptInTx(ctx.store, focusTopicId);
         const callbackAllowances = resolveCallbackDispatchAllowancesInTx(
+          ctx.store,
           isUpdatesTurn,
           turn.claimedNotices,
         );
@@ -308,8 +316,12 @@ function createControlPlaneRoleSpec(): RoleSpec {
         workspaceRoots: loaded.workspaceRoots,
         skillRuntime: ctx.skillRuntime,
       });
-      const allowDispatch = !isUpdatesTurn || Boolean(turn.allowNoticeRetryDispatch);
+      const allowDispatch =
+        !isUpdatesTurn ||
+        Boolean(turn.allowNoticeRetryDispatch) ||
+        loaded.callbackAllowances.canDispatch;
       const dispatchedWorkers: DispatchedWorkerRecord[] = [];
+      let handoffCardCleared = false;
       const controlTools = buildControlPlaneToolBindings(
         ctx,
         { ...turn, turnFence: resolveTurnFence(turn) },
@@ -318,6 +330,10 @@ function createControlPlaneRoleSpec(): RoleSpec {
         allowDispatch,
         dispatchedWorkers,
         loaded.callbackAllowances.allowedWorkerIds,
+        loaded.callbackAllowances.allowedHandoffTopics,
+        () => {
+          handoffCardCleared = true;
+        },
       );
 
       return {
@@ -350,7 +366,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
         onBeforeSettleInTx: () => false,
         resolveParentNoticeInTx: ({ defaultNotice }) => defaultNotice,
         commitArtifactsInTx: (translated) => {
-          let clearedSupersededCards = false;
+          let clearedSupersededCards = handoffCardCleared;
           if (turn.claimedNotices && turn.claimedNotices.length > 0) {
             for (const item of turn.claimedNotices) {
               ctx.store.mailbox.deleteParentNoticeIfFingerprint(item.id, item.fingerprint);
@@ -366,6 +382,12 @@ function createControlPlaneRoleSpec(): RoleSpec {
             translated.childDispatches.length > 0
           ) {
             for (const child of translated.childDispatches) {
+              if (
+                loaded.callbackAllowances.allowedWorkerIds &&
+                !loaded.callbackAllowances.allowedWorkerIds.has(child.workerSessionId)
+              ) {
+                continue;
+              }
               ctx.store.mailbox.setAutoRetryCount(
                 child.workerSessionId,
                 ctx.store.mailbox.getAutoRetryCount(child.workerSessionId) + 1,
@@ -450,7 +472,7 @@ function createControlPlaneRoleSpec(): RoleSpec {
           seenWorkers.add(ws.id);
           childDispatches.push({
             workerSessionId: ws.id,
-            prompt: d.prompt || turn.inputText,
+            prompt: d.dispatchedPrompt ?? (d.prompt || turn.inputText),
           });
         }
       }
@@ -473,6 +495,7 @@ function buildDataTurnToolSpec(
   topic: Topic,
   worker: WorkerSession,
   executionRootDir: string | null,
+  readonlyMounts: readonly CowReadonlyMount[] | undefined,
   sandboxMode: SnapshotSandboxMode | undefined,
   workflowRunId: string | null,
   workflowNodeId: string | null,
@@ -490,6 +513,7 @@ function buildDataTurnToolSpec(
     topic,
     toolHandlers: dataTools.toolHandlers,
     executionRootDir,
+    ...(readonlyMounts ? { readonlyMounts } : {}),
     ...(sandboxMode !== undefined ? { sandboxMode } : {}),
     callerDepth: worker.depth,
     ...(worker.allowedPacks !== null ? { allowedPacks: worker.allowedPacks } : {}),
@@ -501,55 +525,6 @@ function buildDataTurnToolSpec(
       : {}),
     resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
     handlers: dataTools.handlers,
-  };
-}
-
-function resolveWorkflowNodeSandboxMode(
-  ctx: DeskRuntimeContext,
-  workerId: string,
-  workflowRunId: string | null,
-  fallbackMode: SnapshotSandboxMode | undefined,
-): {
-  workflowRunId: string | null;
-  workflowNodeId: string | null;
-  sandboxMode: SnapshotSandboxMode | undefined;
-  writeScope: readonly string[] | null;
-  skills: readonly string[] | null;
-} {
-  const run = workflowRunId
-    ? ctx.store.workflows.getById(workflowRunId)
-    : ctx.store.workflows.findByWorkerThreadId(workerId);
-  if (!run) {
-    return {
-      workflowRunId,
-      workflowNodeId: null,
-      sandboxMode: fallbackMode,
-      writeScope: null,
-      skills: null,
-    };
-  }
-  const runningNs = Object.values(run.nodeStates).find(
-    (ns) => ns.workerSessionId === workerId && ns.status === "running",
-  );
-  const wfNode = runningNs
-    ? run.blueprint.nodes.find((n) => n.nodeId === runningNs.nodeId)
-    : undefined;
-  const sandboxMode =
-    wfNode?.kind === "task" && wfNode.sandboxMode === "readonly_shared"
-      ? "readonly_shared"
-      : fallbackMode;
-  const writeScope =
-    wfNode?.kind === "task" && wfNode.writeScope && wfNode.writeScope.length > 0
-      ? wfNode.writeScope
-      : null;
-  const skills =
-    wfNode?.kind === "task" && wfNode.skills && wfNode.skills.length > 0 ? wfNode.skills : null;
-  return {
-    workflowRunId: run.id,
-    workflowNodeId: runningNs?.nodeId ?? null,
-    sandboxMode,
-    writeScope,
-    skills,
   };
 }
 
@@ -629,6 +604,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           writeScope: workflowContext.writeScope ?? execCfg.writeScope ?? null,
           workflowSkills: workflowContext.skills,
           executionRootDir: snapshotExec.executionRootDir,
+          readonlyMounts: snapshotExec.readonlyMounts,
           sandboxMode: workflowContext.sandboxMode,
           parentThreadId: taskMeta?.originSessionId ?? worker.parentThreadId ?? "secretary",
           history,
@@ -723,6 +699,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           loaded.topic,
           loaded.worker,
           loaded.executionRootDir,
+          loaded.readonlyMounts,
           loaded.sandboxMode,
           loaded.workflowRunId,
           loaded.workflowNodeId,
@@ -772,7 +749,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           if (translated.inSessionFollowUp || loaded.worker.depth >= 2 || loaded.workflowRunId) {
             return null;
           }
-          return resolveTurnParentNotice({
+          const resolved = resolveTurnParentNotice({
             ctx,
             threadId: loaded.worker.id,
             settledEpoch,
@@ -787,6 +764,17 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             fallback: defaultNotice,
             nowIso,
           });
+          if (
+            resolved &&
+            resolved.update.kind === "worker_done" &&
+            isReadOnlyAgentType(loaded.worker.agentType)
+          ) {
+            const report = clampResearchReport(translated.replyText, DESK_UPDATE_REPORT_MAX_CHARS);
+            if (report.length > 0) {
+              return { ...resolved, update: { ...resolved.update, report } };
+            }
+          }
+          return resolved;
         },
         onToolActivityHook: (evt) => {
           if (evt.phase === "finished" && evt.toolName === "run_project_script") {

@@ -1,24 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  chmodSync,
   copyFileSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
-  rmdirSync,
   rmSync,
   statSync,
-  symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../contracts/index.js";
+import {
+  ensureWorkspaceDeskDirs,
+  materializeCowSandbox,
+  removePathWithRetry,
+  resolveSandboxRoot,
+  storeWorkspaceBlob,
+  teardownSandboxDir,
+} from "./workspace-cow-sandbox.js";
 import {
   hashFileCached,
   resolveSafeWorkspacePath,
@@ -26,57 +27,23 @@ import {
   type WorkspaceManifestEntry,
 } from "./workspace-fs.js";
 
-const LINKED_DEP_DIRS = ["node_modules", ".venv"] as const;
-const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 } as const;
-const RETRYABLE_RM_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+export {
+  ensureWorkspaceDeskDirs,
+  materializeCowSandbox,
+  removePathWithRetry,
+  resolveSandboxRoot,
+  storeWorkspaceBlob,
+  teardownSandboxDir,
+};
 
-function clearReadOnlyAttributesRecursively(targetPath: string): void {
-  const lst = lstatSync(targetPath, { throwIfNoEntry: false });
-  if (!lst || lst.isSymbolicLink()) return;
-  if (lst.isDirectory()) {
-    try {
-      chmodSync(targetPath, 0o777);
-    } catch {
-      // Ignore chmod error and descend into readable entries.
-    }
-    try {
-      for (const entry of readdirSync(targetPath, { withFileTypes: true })) {
-        clearReadOnlyAttributesRecursively(path.join(targetPath, entry.name));
-      }
-    } catch {
-      // Ignore directory enumeration failure.
-    }
-    return;
-  }
-  try {
-    chmodSync(targetPath, 0o666);
-  } catch {
-    // Ignore file chmod error.
-  }
-}
-
-export function removePathWithRetry(targetPath: string): void {
-  if (!lstatSync(targetPath, { throwIfNoEntry: false })) return;
-  try {
-    rmSync(targetPath, RM_RETRY_OPTS);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (!code || !RETRYABLE_RM_CODES.has(code)) {
-      throw err;
-    }
-    clearReadOnlyAttributesRecursively(targetPath);
-    rmSync(targetPath, RM_RETRY_OPTS);
-  }
-}
-
-export interface StagedWriteItem {
+interface StagedWriteItem {
   readonly relPath: string;
   readonly stageAbs: string;
   readonly targetAbs: string;
   readonly entry: WorkspaceManifestEntry;
 }
 
-export interface StagedDeleteItem {
+interface StagedDeleteItem {
   readonly relPath: string;
   readonly absPath: string;
   readonly rootRealPath: string;
@@ -90,29 +57,6 @@ export interface PreparedTreeStagePlan {
   readonly targetTree: Record<string, WorkspaceManifestEntry>;
   readonly stagedWrites: readonly StagedWriteItem[];
   readonly toDelete: readonly StagedDeleteItem[];
-}
-
-export function ensureWorkspaceDeskDirs(rootDir: string) {
-  const deskDir = path.join(rootDir, ".desk");
-  const blobsDir = path.join(deskDir, "blobs");
-  const cpDir = path.join(deskDir, "checkpoints");
-  const transcriptsDir = path.join(deskDir, "transcripts");
-  mkdirSync(blobsDir, { recursive: true });
-  mkdirSync(cpDir, { recursive: true });
-  mkdirSync(transcriptsDir, { recursive: true });
-  return { deskDir, blobsDir, cpDir, transcriptsDir };
-}
-
-export function storeWorkspaceBlob(blobsDir: string, absFilePath: string, sha256: string): boolean {
-  const blobPath = path.join(blobsDir, sha256);
-  if (existsSync(blobPath)) return true;
-  const st = statSync(absFilePath, { throwIfNoEntry: false });
-  if (!st?.isFile()) return false;
-  const bytes = readFileSync(absFilePath);
-  const actual = createHash("sha256").update(bytes).digest("hex");
-  if (actual !== sha256) return false;
-  writeFileSync(blobPath, bytes);
-  return true;
 }
 
 export function persistSandboxBlobs(
@@ -154,7 +98,7 @@ function collectStagedDeletes(
   return toDelete;
 }
 
-export function stageTargetTreeBlobs(input: {
+function stageTargetTreeBlobs(input: {
   workspacePath: string;
   blobsDir: string;
   stageDir: string;
@@ -352,106 +296,4 @@ export function applyStagedTreeFs(plan: PreparedTreeStagePlan): {
 
 export function cleanupStageDir(stageDir: string): void {
   removePathWithRetry(stageDir);
-}
-
-export function resolveSandboxRoot(
-  workspacePath: string,
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const wsReal = existsSync(workspacePath)
-    ? realpathSync(workspacePath)
-    : path.resolve(workspacePath);
-  const wsKey = createHash("sha256").update(wsReal).digest("hex").slice(0, 12);
-  const envOverride = env.DESK_SANDBOX_ROOT?.trim();
-  if (envOverride) {
-    const target = path.join(path.resolve(envOverride), wsKey);
-    mkdirSync(target, { recursive: true });
-    return target;
-  }
-  const parentDir = path.dirname(wsReal);
-  if (parentDir !== wsReal) {
-    const siblingRoot = path.join(parentDir, ".mgb-sandboxes", wsKey);
-    try {
-      mkdirSync(siblingRoot, { recursive: true });
-      return siblingRoot;
-    } catch {
-      // Fallback to tmpdir when sibling parent is read-only or EACCES.
-    }
-  }
-  const tmpRoot = path.join(tmpdir(), "mgb-sandboxes", wsKey);
-  mkdirSync(tmpRoot, { recursive: true });
-  return tmpRoot;
-}
-
-function unlinkSymbolicLinkSafely(linkPath: string): void {
-  const lst = lstatSync(linkPath, { throwIfNoEntry: false });
-  if (!lst?.isSymbolicLink()) return;
-  try {
-    unlinkSync(linkPath);
-  } catch {
-    rmdirSync(linkPath);
-  }
-  if (lstatSync(linkPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Error(`Failed to unlink sandbox symlink before teardown: ${linkPath}`);
-  }
-}
-
-export function teardownSandboxDir(sandboxDir: string | null | undefined): void {
-  if (!sandboxDir || !existsSync(sandboxDir)) return;
-  for (const depName of LINKED_DEP_DIRS) {
-    unlinkSymbolicLinkSafely(path.join(sandboxDir, depName));
-  }
-  for (const dirent of readdirSync(sandboxDir, { withFileTypes: true })) {
-    if (dirent.isSymbolicLink()) {
-      unlinkSymbolicLinkSafely(path.join(sandboxDir, dirent.name));
-    }
-  }
-  removePathWithRetry(sandboxDir);
-}
-
-export function materializeCowSandbox(input: {
-  workspacePath: string;
-  snapshotId: string;
-  baseManifest: Readonly<Record<string, WorkspaceManifestEntry>>;
-  env?: NodeJS.ProcessEnv;
-}): { sandboxDir: string; linkedDeps: string[]; skippedDeps: string[] } {
-  if (!input.snapshotId || /[\\/\0]|\.\./.test(input.snapshotId)) {
-    throw new RangeError(`Invalid snapshotId for sandbox materialization: ${input.snapshotId}`);
-  }
-  const wsReal = realpathSync(input.workspacePath);
-  const { blobsDir } = ensureWorkspaceDeskDirs(wsReal);
-  const sandboxDir = path.join(resolveSandboxRoot(wsReal, input.env), input.snapshotId);
-  if (existsSync(sandboxDir)) teardownSandboxDir(sandboxDir);
-  mkdirSync(sandboxDir, { recursive: true });
-
-  for (const [relPath, entry] of Object.entries(input.baseManifest)) {
-    const norm = normalizeWorkspaceRelPath(relPath);
-    if (!norm.ok) continue;
-    const blobPath = path.join(blobsDir, entry.sha256);
-    if (!existsSync(blobPath)) {
-      const srcAbs = path.join(wsReal, ...norm.relPath.split("/"));
-      if (!storeWorkspaceBlob(blobsDir, srcAbs, entry.sha256)) {
-        throw new Error(`Missing or drifted baseline blob ${entry.sha256} for ${norm.relPath}`);
-      }
-    }
-    const destPath = path.join(sandboxDir, ...norm.relPath.split("/"));
-    mkdirSync(path.dirname(destPath), { recursive: true });
-    copyFileSync(blobPath, destPath);
-  }
-
-  const linkedDeps: string[] = [];
-  const skippedDeps: string[] = [];
-  const linkType = process.platform === "win32" ? "junction" : "dir";
-  for (const depName of LINKED_DEP_DIRS) {
-    const srcDep = path.join(wsReal, depName);
-    if (!statSync(srcDep, { throwIfNoEntry: false })?.isDirectory()) continue;
-    const linkPath = path.join(sandboxDir, depName);
-    try {
-      symlinkSync(srcDep, linkPath, linkType);
-      linkedDeps.push(depName);
-    } catch {
-      skippedDeps.push(depName);
-    }
-  }
-  return { sandboxDir, linkedDeps, skippedDeps };
 }

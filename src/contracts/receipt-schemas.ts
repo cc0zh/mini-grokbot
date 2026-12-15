@@ -45,6 +45,14 @@ export interface StaleReadNotice {
   readonly reason: "modified" | "deleted";
 }
 
+export interface InheritedFileReadBaseline {
+  readonly path: string;
+  readonly sha256: string;
+  readonly receiptId: string;
+  readonly sourceThreadId: string;
+  readonly updatedAt: string;
+}
+
 export interface InspectReceiptInput {
   readonly receiptId: string;
   readonly offsetLine?: number;
@@ -148,15 +156,17 @@ export interface ReplyWorkerAskInput {
 }
 
 export type SubagentMode = "scout" | "subworker";
+export type AwaitedSubagentStatus = "completed" | "failed" | "cancelled";
 
 export interface SpawnSubagentInput {
   readonly mode?: SubagentMode;
-  readonly agentType?: Exclude<AgentType, "general">;
+  readonly agentType?: AgentType;
   readonly brief: string;
   readonly prompt: string;
   readonly packs?: readonly CapabilityPackId[];
   readonly verifyCommand?: string;
   readonly writeScope?: readonly string[];
+  readonly wait?: boolean;
 }
 
 export type SpawnSubagentResult =
@@ -167,6 +177,10 @@ export type SpawnSubagentResult =
       readonly subagentSessionId: string;
       readonly snapshotId: string | null;
       readonly allowedPacks: readonly CapabilityPackId[];
+      readonly waited?: boolean;
+      readonly status?: AwaitedSubagentStatus;
+      readonly report?: string;
+      readonly verifiedFiles?: readonly string[];
     }
   | {
       readonly accepted: false;

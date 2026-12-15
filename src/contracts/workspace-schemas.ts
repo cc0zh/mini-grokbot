@@ -465,6 +465,19 @@ export type ContextSegment = z.infer<typeof contextSegmentSchema>;
 export type ContextPeerSession = z.infer<typeof contextPeerSessionSchema>;
 export type DeskContextTelemetry = z.infer<typeof deskContextTelemetrySchema>;
 export type SnapshotSandboxMode = z.infer<typeof snapshotSandboxModeSchema>;
+
+export interface CowReadonlyMount {
+  readonly name: string;
+  readonly mountPath: string;
+  readonly targetRealPath: string;
+}
+
+export interface CowSandboxInfo {
+  readonly sandboxDir: string;
+  readonly linkedDeps: string[];
+  readonly skippedDeps: string[];
+  readonly readonlyMounts: readonly CowReadonlyMount[];
+}
 export type SnapshotStatus = z.infer<typeof snapshotStatusSchema>;
 export type WorkspaceManifestEntry = z.infer<typeof workspaceManifestEntrySchema>;
 export type WorkspaceManifest = z.infer<typeof workspaceManifestSchema>;

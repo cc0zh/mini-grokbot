@@ -3,23 +3,31 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { InheritedFileReadBaseline } from "../contracts/index.js";
 import {
   type DeskTurnToolReceipt,
   FILE_READ_TOOL_SET,
   FILE_TARGET_TOOL_SET,
   type InspectReceiptInput,
   type InspectReceiptResult,
+  MULTI_FILE_READ_TOOL_SET,
+  normalizeWorkspaceRelPath,
   type SessionActivityItem,
   type SessionActivityResult,
-  type SessionStatsAnomaly,
   type SessionStatsResult,
   type SnapshotReadSet,
   type ToolExecutionCapture,
   type ToolReceiptRecord,
   type ToolReceiptReplayRow,
-  TREE_HASH_EXEC_TOOL_SET,
   type WorkspaceManifest,
 } from "../contracts/index.js";
+import {
+  detectAnomalies,
+  extractInspectableText,
+  grepLines,
+  sliceLines,
+  summarizeToolArgs,
+} from "./receipt-analysis.js";
 import {
   checkFileWriteFreshnessFromDb,
   DELETED_FILE_SENTINEL,
@@ -27,9 +35,16 @@ import {
 } from "./receipt-freshness.js";
 import { resolveRecordedExecutionFileSha } from "./receipt-read-seeding.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
+import {
+  getThreadInheritedFileReads,
+  mergeThreadInheritedFileReads,
+} from "./standalone-sessions.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
-const MAX_ARGS_SUMMARY_CHARS = 120;
+export { summarizeToolArgs };
+
+const SHA256_EMPTY_PLACEHOLDER = DELETED_FILE_SENTINEL;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 function resolveBlobDir(
   workspacePath: string | null | undefined,
@@ -61,28 +76,6 @@ function readBlobText(blobDir: string, blobId: string): string | null {
   return readFileSync(target, "utf8");
 }
 
-function compactText(value: string, maxLen: number): string {
-  const oneLine = value.replace(/\s+/g, " ").trim();
-  return oneLine.length <= maxLen ? oneLine : `${oneLine.slice(0, maxLen - 1)}…`;
-}
-
-const SUMMARY_ARG_KEYS = ["path", "pattern", "query", "receipt_id", "receiptId", "goal"] as const;
-
-export function summarizeToolArgs(args: Record<string, unknown>): string {
-  if (typeof args.command === "string") {
-    const argv = Array.isArray(args.args) ? args.args.map(String) : [];
-    return compactText([args.command, ...argv].join(" "), MAX_ARGS_SUMMARY_CHARS);
-  }
-  for (const key of SUMMARY_ARG_KEYS) {
-    const val = args[key];
-    if (typeof val === "string" && val.length > 0) return compactText(val, MAX_ARGS_SUMMARY_CHARS);
-  }
-  const raw = JSON.stringify(args);
-  return raw === "{}" ? "" : compactText(raw, MAX_ARGS_SUMMARY_CHARS);
-}
-
-const SHA256_EMPTY_PLACEHOLDER = DELETED_FILE_SENTINEL;
-
 function resolveFileTargetInfo(
   toolName: string,
   args: Record<string, unknown>,
@@ -111,22 +104,6 @@ function resolveFileTargetInfo(
     fileSha256: confirmedMissing ? SHA256_EMPTY_PLACEHOLDER : "",
     isReadTool,
   };
-}
-
-function extractInspectableText(rawOutput: string): string {
-  const trimmed = rawOutput.trim();
-  if (!trimmed.startsWith("{")) return rawOutput;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof parsed.content === "string") return parsed.content;
-    const parts: string[] = [];
-    if (typeof parsed.stdout === "string" && parsed.stdout.length > 0) parts.push(parsed.stdout);
-    if (typeof parsed.stderr === "string" && parsed.stderr.length > 0) parts.push(parsed.stderr);
-    if (parts.length > 0) return parts.join("\n");
-    return rawOutput;
-  } catch {
-    return rawOutput;
-  }
 }
 
 export function buildReceiptReplayText(input: {
@@ -169,117 +146,62 @@ function mapReceiptRow(row: Record<string, unknown>): ToolReceiptReplayRow {
   };
 }
 
-function sliceLines(
-  allLines: readonly string[],
-  input: InspectReceiptInput,
-): { startLine: number; endLine: number; truncated: boolean; content: string } {
-  const total = allLines.length;
-  if (total === 0) return { startLine: 0, endLine: 0, truncated: false, content: "" };
-  if (input.tailLines !== undefined && input.tailLines > 0) {
-    const count = Math.min(200, Math.max(1, Math.trunc(input.tailLines)));
-    const startIdx = Math.max(0, total - count);
-    const picked = allLines.slice(startIdx).map((line, i) => `L${startIdx + i + 1}: ${line}`);
-    return {
-      startLine: startIdx + 1,
-      endLine: total,
-      truncated: startIdx > 0,
-      content: picked.join("\n"),
-    };
-  }
-  const offset = Math.max(1, Math.trunc(input.offsetLine ?? 1));
-  const limit = Math.min(200, Math.max(1, Math.trunc(input.limitLines ?? 80)));
-  if (offset > total) return { startLine: offset, endLine: 0, truncated: false, content: "" };
-  const endLine = Math.min(total, offset + limit - 1);
-  const picked = allLines.slice(offset - 1, endLine).map((line, i) => `L${offset + i}: ${line}`);
-  return {
-    startLine: offset,
-    endLine,
-    truncated: endLine < total,
-    content: picked.join("\n"),
+function collectSourceVerifiedReadBaselines(
+  db: DatabaseSync,
+  sourceThreadId: string,
+  validRunIds?: ReadonlySet<string>,
+): Record<string, InheritedFileReadBaseline> {
+  const baselines: Record<string, InheritedFileReadBaseline> = {
+    ...getThreadInheritedFileReads(db, sourceThreadId),
   };
-}
+  const rows = stmt(
+    db,
+    `SELECT receipt_id, run_id, tool_name, target_path, file_sha256, created_at
+     FROM tool_receipts
+     WHERE thread_id = ? AND ok = 1 AND folded = 0 AND file_sha256 <> ''
+     ORDER BY rowid ASC`,
+  ).all(sourceThreadId) as Array<Record<string, unknown>>;
 
-function grepLines(
-  allLines: readonly string[],
-  pattern: string,
-  limitLines: number,
-): { startLine: number; endLine: number; truncated: boolean; content: string } {
-  const limit = Math.min(200, Math.max(1, Math.trunc(limitLines)));
-  let matcher: (line: string) => boolean;
-  try {
-    const regex = new RegExp(pattern, "i");
-    matcher = (line) => regex.test(line);
-  } catch {
-    const lower = pattern.toLowerCase();
-    matcher = (line) => line.toLowerCase().includes(lower);
-  }
-  const matchedIndices = new Set<number>();
-  for (let i = 0; i < allLines.length; i += 1) {
-    if (!matcher(allLines[i] ?? "")) continue;
-    if (i > 0) matchedIndices.add(i - 1);
-    matchedIndices.add(i);
-    if (i + 1 < allLines.length) matchedIndices.add(i + 1);
-  }
-  const sorted = [...matchedIndices].sort((a, b) => a - b);
-  const truncated = sorted.length > limit;
-  const shown = sorted.slice(0, limit);
-  const content = shown.map((idx) => `L${idx + 1}: ${allLines[idx] ?? ""}`).join("\n");
-  return {
-    startLine: shown[0] !== undefined ? shown[0] + 1 : 0,
-    endLine: shown.length > 0 ? (shown[shown.length - 1] ?? 0) + 1 : 0,
-    truncated,
-    content,
-  };
-}
-
-function computeMaxFailureStreak(rows: readonly ToolReceiptReplayRow[]): number {
-  let streak = 0;
-  let maxStreak = 0;
-  let hasMutatedWorkspace = false;
-  let prevFailSig = "";
-  for (const r of rows) {
-    if (r.ok) {
-      streak = 0;
-      prevFailSig = "";
-      hasMutatedWorkspace = FILE_TARGET_TOOL_SET.has(r.toolName)
-        ? !r.isReadTool || hasMutatedWorkspace
-        : hasMutatedWorkspace;
+  for (const row of rows) {
+    if (validRunIds && !validRunIds.has(String(row.run_id))) continue;
+    const toolName = String(row.tool_name);
+    const receiptId = String(row.receipt_id);
+    const updatedAt = String(row.created_at);
+    const rawSha = String(row.file_sha256);
+    if (FILE_READ_TOOL_SET.has(toolName)) {
+      const norm = normalizeWorkspaceRelPath(String(row.target_path));
+      if (norm.ok && SHA256_HEX_RE.test(rawSha)) {
+        baselines[norm.relPath] = {
+          path: norm.relPath,
+          sha256: rawSha,
+          receiptId,
+          sourceThreadId,
+          updatedAt,
+        };
+      }
       continue;
     }
-    const sig = `${r.toolName}:${r.argsSummary}`;
-    const isDistinctBaselineProbe =
-      !hasMutatedWorkspace && TREE_HASH_EXEC_TOOL_SET.has(r.toolName) && sig !== prevFailSig;
-    streak = isDistinctBaselineProbe ? Math.max(1, streak) : streak + 1;
-    prevFailSig = sig;
-    maxStreak = Math.max(maxStreak, streak);
+    if (MULTI_FILE_READ_TOOL_SET.has(toolName) && rawSha.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(rawSha) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(parsed)) {
+          const norm = normalizeWorkspaceRelPath(k);
+          if (norm.ok && typeof v === "string" && SHA256_HEX_RE.test(v)) {
+            baselines[norm.relPath] = {
+              path: norm.relPath,
+              sha256: v,
+              receiptId,
+              sourceThreadId,
+              updatedAt,
+            };
+          }
+        }
+      } catch {
+        // Ignore malformed multi-file hash JSON.
+      }
+    }
   }
-  return maxStreak;
-}
-
-function detectAnomalies(rows: readonly ToolReceiptReplayRow[]): SessionStatsAnomaly[] {
-  const anomalies: SessionStatsAnomaly[] = [];
-  if (computeMaxFailureStreak(rows) >= 3) anomalies.push("repeated_failure_streak");
-
-  const recent = rows.slice(-8);
-  const targetCounts = new Map<string, number>();
-  for (const r of recent) {
-    const key = r.targetPath || `${r.toolName}:${r.argsSummary}`;
-    targetCounts.set(key, (targetCounts.get(key) ?? 0) + 1);
-  }
-  if ([...targetCounts.values()].some((c) => c >= 4)) {
-    anomalies.push("same_target_loop");
-  }
-
-  const readStreakByPath = new Map<string, number>();
-  let maxReadStreak = 0;
-  for (const r of rows) {
-    if (!r.targetPath) continue;
-    const next = r.isReadTool ? (readStreakByPath.get(r.targetPath) ?? 0) + 1 : 0;
-    readStreakByPath.set(r.targetPath, next);
-    maxReadStreak = Math.max(maxReadStreak, next);
-  }
-  if (maxReadStreak >= 3) anomalies.push("high_reread_churn");
-  return anomalies;
+  return baselines;
 }
 
 /** Sole SQL writer for tool_receipts (Write Fan-in = 1). */
@@ -378,6 +300,40 @@ export const ReceiptStore = Object.freeze({
       });
     }
     return records;
+  },
+
+  propagateVerifiedFileReads(
+    db: DatabaseSync,
+    input: {
+      sourceThreadId: string;
+      targetThreadId: string;
+      validRunIds?: ReadonlySet<string>;
+      workspacePath: string | null;
+      executionRootDir?: string | null;
+    },
+  ): { verifiedFiles: string[]; propagatedCount: number } {
+    const baselines = collectSourceVerifiedReadBaselines(
+      db,
+      input.sourceThreadId,
+      input.validRunIds,
+    );
+    const propagatedCount = mergeThreadInheritedFileReads(db, input.targetThreadId, baselines);
+    const effectiveRoot = input.executionRootDir ?? input.workspacePath;
+    const verifiedFiles: string[] = [];
+    for (const entry of Object.values(baselines)) {
+      if (!isBoundWorkspaceDir(effectiveRoot)) {
+        verifiedFiles.push(entry.path);
+        continue;
+      }
+      const resolved = resolveSafeWorkspacePath(effectiveRoot, entry.path);
+      if (!resolved.ok) continue;
+      const st = statSync(resolved.absPath, { throwIfNoEntry: false });
+      if (!st?.isFile()) continue;
+      const diskSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, { racySafe: true });
+      if (diskSha === entry.sha256) verifiedFiles.push(resolved.relPath);
+    }
+    verifiedFiles.sort();
+    return { verifiedFiles, propagatedCount };
   },
 
   cloneReceiptsForRunMap(
@@ -531,6 +487,16 @@ export const ReceiptStore = Object.freeze({
     },
   ): SnapshotReadSet {
     if (input.threadIds.length === 0) return {};
+    const readSet: Record<string, string> = {};
+    for (const threadId of input.threadIds) {
+      for (const [relPath, inherited] of Object.entries(
+        getThreadInheritedFileReads(db, threadId),
+      )) {
+        if (!(relPath in readSet) && SHA256_HEX_RE.test(inherited.sha256)) {
+          readSet[relPath] = inherited.sha256;
+        }
+      }
+    }
     const query = stmt(
       db,
       `SELECT tr.rowid, tr.target_path, tr.file_sha256
@@ -543,7 +509,6 @@ export const ReceiptStore = Object.freeze({
     const rows = input.threadIds
       .flatMap((threadId) => query.all(threadId))
       .sort((a, b) => Number(a.rowid) - Number(b.rowid));
-    const readSet: Record<string, string> = {};
     for (const row of rows) {
       const targetPath = String(row.target_path);
       if (!(targetPath in readSet)) {

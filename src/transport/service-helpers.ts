@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import type { z } from "zod";
 import type {
   AttachmentCasPort,
+  CowReadonlyMount,
   EditProjectFileInput,
   httpEndpoints,
   ScheduleExternalProbePort,
@@ -14,6 +15,7 @@ import {
   type HttpScheduleExternalProbeOptions,
 } from "../runtime/schedule-external-probe.js";
 import { browseLocalDirectories } from "../state/workspace-browse.js";
+import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -113,13 +115,16 @@ export function createWorkspaceHooks(env: NodeJS.ProcessEnv, attachmentCas?: Att
         timeoutMs?: number;
         signal?: AbortSignal;
         executionRootDir?: string | null;
+        readonlyMounts?: readonly CowReadonlyMount[];
         activatedGlobalSkillDirs?: readonly string[];
       },
     ) => {
       const execRoot =
         input.executionRootDir && input.executionRootDir.length > 0 ? input.executionRootDir : wp;
+      const readonlyMounts = input.readonlyMounts ?? resolveVerifiedCowSandboxMounts(execRoot, wp);
       const result = await runProjectScript({
         rootDir: execRoot,
+        ...(readonlyMounts.length > 0 ? { readonlyMounts } : {}),
         command: input.command,
         ...(input.args ? { args: input.args } : {}),
         ...(input.cwd ? { cwd: input.cwd } : {}),

@@ -210,6 +210,7 @@ export default async function verifyCoworkerSubagentAndRewind() {
               name: "spawn_subagent",
               arguments: {
                 mode: "scout",
+                wait: false,
                 brief: "只读探子侦察",
                 prompt: `TAG_SCOUT_EXEC parentReceipt=${captured.parentReceiptId}`,
                 packs: ["project_fs"],

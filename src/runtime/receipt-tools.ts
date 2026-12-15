@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  agentTypeSchema,
   capabilityPackIdSchema,
   type InspectReceiptInput,
   type ReplyWorkerAskInput,
@@ -55,11 +56,9 @@ const replyWorkerAskArgs = z.strictObject({
   recommended_index: z.number().int().min(-1).optional(),
 });
 
-const subagentTypeEnum = z.enum(["scout", "worker", "reviewer", "tester"]);
-
 const spawnSubagentArgs = z.strictObject({
   mode: z.enum(["scout", "subworker"]).optional(),
-  agentType: subagentTypeEnum.optional(),
+  agentType: agentTypeSchema.optional(),
   brief: z
     .string()
     .trim()
@@ -85,6 +84,7 @@ const spawnSubagentArgs = z.strictObject({
     .refine((text) => !text.includes("\0"), "verifyCommand cannot contain NUL")
     .optional(),
   writeScope: z.array(z.string().trim().min(1).max(200)).max(32).optional(),
+  wait: z.boolean().optional(),
 });
 
 export const RECEIPT_TOOL_SCHEMAS = {
@@ -291,9 +291,11 @@ function formatSpawnResult(result: SpawnSubagentResult) {
 export async function runSpawnSubagentTool(ctx: ReceiptToolRuntimeContext, args: unknown) {
   await ctx.beforeToolExecution?.("spawn_subagent");
   const parsed = spawnSubagentArgs.parse(args);
-  const resolvedAgentType = parsed.agentType ?? (parsed.mode === "subworker" ? "worker" : "scout");
-  const isReadOnlyRole = resolvedAgentType === "scout" || resolvedAgentType === "reviewer";
+  const rawAgentType = parsed.agentType ?? (parsed.mode === "subworker" ? "worker" : "scout");
+  const isReadOnlyRole = rawAgentType === "scout" || rawAgentType === "reviewer";
+  const resolvedAgentType = rawAgentType === "general" ? "worker" : rawAgentType;
   const resolvedMode = parsed.mode ?? (isReadOnlyRole ? "scout" : "subworker");
+  const resolvedWait = parsed.wait ?? isReadOnlyRole;
 
   if (parsed.verifyCommand !== undefined) {
     if (resolvedMode === "scout" || isReadOnlyRole) {
@@ -321,6 +323,7 @@ export async function runSpawnSubagentTool(ctx: ReceiptToolRuntimeContext, args:
     ...(parsed.packs !== undefined ? { packs: parsed.packs } : {}),
     ...(parsed.verifyCommand !== undefined ? { verifyCommand: parsed.verifyCommand } : {}),
     ...(parsed.writeScope !== undefined ? { writeScope: parsed.writeScope } : {}),
+    wait: resolvedWait,
   };
 
   const fn = ctx.toolHandlers?.spawn_subagent ?? ctx.spawnSubagent;

@@ -194,6 +194,7 @@ export default async function verifyTodoAndSlashSkillsCase() {
             name: "spawn_subagent",
             arguments: {
               mode: "scout",
+              wait: false,
               brief: "检查目录结构",
               prompt: "请检查工作区目录结构。",
             },

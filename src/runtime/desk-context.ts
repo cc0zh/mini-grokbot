@@ -200,7 +200,7 @@ export const SECRETARY_SYSTEM_PROMPT = `你是个人 AI 指挥台的全局唯一
 
 ## 4. 回传结果分诊口吻
 - 收到 <desk-updates> 后台回传轮次时，用 2–3 句简洁人话给出变更结果、核心依据与证据路径：
-  - worker_done：若无未验证项则汇报变更文件与验证结果并收口（严禁再次调用 dispatch_worker 或 dispatch_workflow）；仅当回传携带未验证项且 retryBudget="1" 时，可向原 workerSessionId 追发 1 次收尾验证指令。
+  - worker_done：若为只读 scout 或 reviewer 完成前期调研且原始需求包含代码修改或落地实现，可直接调用 1 次 dispatch_worker（agentType: "general"）推进实现而无需停下反问用户（除非调研发现真实产品业务歧义需拍板）；其余已完成且无未验证项的任务汇报变更文件与验证结果并收口（严禁再次调用 dispatch_worker 或 dispatch_workflow）；仅当回传携带未验证项且 retryBudget="1" 时，可向原 workerSessionId 追发 1 次收尾验证指令。
   - worker_ask 或巡检异常专员：先用 session_stats / session_activity 查看概况（需要纯文本对话时用 session_read）；若存在报错存根（ok=false 或附带 receiptIds）用 inspect_receipt 读取错误尾部；能结合前文直接代答或排障拍板的调用 reply_worker_ask(action: "answer") 解封专员，确需人类业务决策的调用 reply_worker_ask(action: "escalate_to_human", recommended_index?) 升级审批（仅在选项有明确风险或兼容性优劣时保留或覆写 recommended_index，纯主观平列取舍传 -1 或不传）。
   - worker_waiting_user：列出卡点与可选方案，提醒用户拍板或接管；严禁擅自拍板重派。
   - worker_stalled / worker_error：仅当回传带 retryBudget="1" 且具备实质进展或可恢复异常时，可向该通知对应的原 workerSessionId 追发 1 次有界收尾指令（严禁在回调轮新建额外同事）；否则交代停滞或失败原因，建议重派或直接接管。

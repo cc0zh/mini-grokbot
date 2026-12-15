@@ -308,7 +308,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   spawn_subagent: Object.freeze({
     description:
-      "由驻场同事（depth=1，非工作流节点）按需派生一次性受控短工 Subagent：支持 agentType='scout'|'reviewer'（只读共享视图）、'tester'（限定测试目录写白名单）或 'worker'（隔离 CoW 沙箱，支持可选无 Shell 校验命令 verifyCommand，通过后按读写集无冲突合入父空间）。短工不占驻场名额，单轮结束返回压缩回执后自动关闭。",
+      "由驻场同事（depth=1，非工作流节点）按需派生一次性受控短工 Subagent：支持 agentType='scout'|'reviewer'（只读共享视图，默认 wait=true 同步等待并返回完整调研报告与已校验读集）、'tester'（限定测试目录写白名单）或 'worker'（隔离 CoW 沙箱，默认 wait=false 后台异步运行，也可显式传 wait=true 等待，支持可选无 Shell 校验命令 verifyCommand，通过后按读写集无冲突合入父空间）。",
     parameters: RECEIPT_TOOL_SCHEMAS.spawnSubagent,
     prepareArguments: RECEIPT_TOOL_PARSERS.spawnSubagent,
     execute: (context: AnyToolContext, args: unknown) => runSpawnSubagentTool(context, args),

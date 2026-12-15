@@ -162,6 +162,18 @@ function assignApprovedDispatchSkills(
   }
 }
 
+function buildDispatchedLaunchTarget(
+  dispatch: Extract<DispatchWorkerResult, { accepted: true }>,
+  fallbackTask: string,
+  topicId: string,
+): { workerSessionId: string; task: string; topicId: string } {
+  return {
+    workerSessionId: dispatch.workerSessionId,
+    task: dispatch.dispatchedPrompt ?? fallbackTask,
+    topicId,
+  };
+}
+
 export function resolveAttentionItemOp(
   ctx: DeskRuntimeContext,
   attentionId: string,
@@ -205,11 +217,7 @@ export function resolveAttentionItemOp(
       ctx.store.afterCommit(() =>
         assignApprovedDispatchSkills(ctx, item, dispatch.workerSessionId),
       );
-      launchTarget = {
-        workerSessionId: dispatch.workerSessionId,
-        task: plan.task,
-        topicId: item.topicId,
-      };
+      launchTarget = buildDispatchedLaunchTarget(dispatch, plan.task, item.topicId);
       return { status: 200, data: { attentionItem: resolved, workerSession: worker } };
     }
 

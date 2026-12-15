@@ -1,5 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { FrozenSessionL1Memory, Message } from "../contracts/index.js";
+import type {
+  FrozenSessionL1Memory,
+  InheritedFileReadBaseline,
+  Message,
+} from "../contracts/index.js";
 import {
   messageFromRow,
   parseRawThreadMeta,
@@ -15,6 +19,8 @@ export interface ThreadExecutionConfig {
   readonly verifyCommand: string | null;
   readonly writeScope: readonly string[] | null;
   readonly subagentMode: "scout" | "subworker" | null;
+  readonly scoutHandoffConsumedRunId: string | null;
+  readonly seededScoutRunIds: readonly string[];
 }
 
 export function getThreadExecutionConfig(
@@ -25,7 +31,13 @@ export function getThreadExecutionConfig(
     | Row
     | undefined;
   if (!row) {
-    return { verifyCommand: null, writeScope: null, subagentMode: null };
+    return {
+      verifyCommand: null,
+      writeScope: null,
+      subagentMode: null,
+      scoutHandoffConsumedRunId: null,
+      seededScoutRunIds: [],
+    };
   }
   const parsed = parseRawThreadMeta(row);
   const verifyCommand =
@@ -39,10 +51,20 @@ export function getThreadExecutionConfig(
     parsed.subagentMode === "scout" || parsed.subagentMode === "subworker"
       ? parsed.subagentMode
       : null;
+  const scoutHandoffConsumedRunId =
+    typeof parsed.scoutHandoffConsumedRunId === "string" &&
+    parsed.scoutHandoffConsumedRunId.trim().length > 0
+      ? parsed.scoutHandoffConsumedRunId.trim()
+      : null;
+  const seededScoutRunIds = Array.isArray(parsed.seededScoutRunIds)
+    ? parsed.seededScoutRunIds.filter((s): s is string => typeof s === "string" && s.length > 0)
+    : [];
   return {
     verifyCommand,
     writeScope: writeScope && writeScope.length > 0 ? writeScope : null,
     subagentMode,
+    scoutHandoffConsumedRunId,
+    seededScoutRunIds,
   };
 }
 
@@ -53,6 +75,8 @@ export function setThreadExecutionConfig(
     verifyCommand?: string | null;
     writeScope?: readonly string[] | null;
     subagentMode?: "scout" | "subworker" | null;
+    scoutHandoffConsumedRunId?: string | null;
+    seededScoutRunIds?: readonly string[] | null;
   },
 ): void {
   const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
@@ -70,7 +94,68 @@ export function setThreadExecutionConfig(
     if (patch.subagentMode) current.subagentMode = patch.subagentMode;
     else delete current.subagentMode;
   }
+  if (patch.scoutHandoffConsumedRunId !== undefined) {
+    if (patch.scoutHandoffConsumedRunId) {
+      current.scoutHandoffConsumedRunId = patch.scoutHandoffConsumedRunId;
+    } else {
+      delete current.scoutHandoffConsumedRunId;
+    }
+  }
+  if (patch.seededScoutRunIds !== undefined) {
+    if (patch.seededScoutRunIds && patch.seededScoutRunIds.length > 0) {
+      current.seededScoutRunIds = [...new Set(patch.seededScoutRunIds)];
+    } else {
+      delete current.seededScoutRunIds;
+    }
+  }
   threadMutations.updateMetaJsonOnly(db, threadId, JSON.stringify(current), nowIso());
+}
+
+export function getThreadInheritedFileReads(
+  db: DatabaseSync,
+  threadId: string,
+): Record<string, InheritedFileReadBaseline> {
+  const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
+    | Row
+    | undefined;
+  if (!row) return {};
+  const parsed = parseRawThreadMeta(row);
+  if (!parsed.inheritedFileReads || typeof parsed.inheritedFileReads !== "object") return {};
+  const out: Record<string, InheritedFileReadBaseline> = {};
+  for (const [relPath, entry] of Object.entries(parsed.inheritedFileReads)) {
+    if (
+      entry &&
+      typeof entry.path === "string" &&
+      typeof entry.sha256 === "string" &&
+      typeof entry.receiptId === "string"
+    ) {
+      out[relPath] = entry;
+    }
+  }
+  return out;
+}
+
+export function mergeThreadInheritedFileReads(
+  db: DatabaseSync,
+  threadId: string,
+  incoming: Readonly<Record<string, InheritedFileReadBaseline>>,
+): number {
+  const entries = Object.entries(incoming);
+  if (entries.length === 0) return 0;
+  const row = stmt(db, "SELECT meta_json FROM threads WHERE id = ?").get(threadId) as
+    | Row
+    | undefined;
+  if (!row) return 0;
+  const current: StoredThreadMetaJson = parseRawThreadMeta(row);
+  const merged: Record<string, InheritedFileReadBaseline> = {
+    ...(current.inheritedFileReads ?? {}),
+  };
+  for (const [relPath, item] of entries) {
+    merged[relPath] = item;
+  }
+  current.inheritedFileReads = merged;
+  threadMutations.updateMetaJsonOnly(db, threadId, JSON.stringify(current), nowIso());
+  return entries.length;
 }
 
 export function setThreadHandoffBoundary(

@@ -6,6 +6,7 @@ import {
   type CapabilityPackId,
   type Checkpoint,
   type CheckpointFileChange,
+  type CowReadonlyMount,
   normalizeWorkspaceRelPath,
   type SnapshotConflictEntry,
   type SnapshotConflictReason,
@@ -19,6 +20,7 @@ import {
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
+import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import {
   materializeCowSandbox,
@@ -95,13 +97,22 @@ export function resolveSnapshotExecutionDir(
   store: DeskStore,
   snapshot: SnapshotRecord | null,
   workspacePath: string | null,
-): { executionRootDir: string | null; sandboxMode?: SnapshotSandboxMode } {
+): {
+  executionRootDir: string | null;
+  sandboxMode?: SnapshotSandboxMode;
+  readonlyMounts?: readonly CowReadonlyMount[];
+} {
   if (!snapshot) return { executionRootDir: workspacePath };
   const chain = store.snapshots.listAncestorChain(snapshot.id);
   const withSandbox = chain.find((node) => Boolean(node.sandboxRelDir));
+  const executionRootDir = withSandbox?.sandboxRelDir ?? workspacePath;
+  const readonlyMounts = withSandbox?.sandboxRelDir
+    ? resolveVerifiedCowSandboxMounts(withSandbox.sandboxRelDir, workspacePath)
+    : undefined;
   return {
-    executionRootDir: withSandbox?.sandboxRelDir ?? workspacePath,
+    executionRootDir,
     sandboxMode: snapshot.sandboxMode,
+    ...(readonlyMounts && readonlyMounts.length > 0 ? { readonlyMounts } : {}),
   };
 }
 

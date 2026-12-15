@@ -45,6 +45,11 @@ import {
   sessionStatsOp,
 } from "./receipt-and-ask-ops.js";
 import { manageSchedule } from "./schedule-runner.js";
+import {
+  consumeCallbackHandoffInTx,
+  evaluateControlCallbackDispatchInTx,
+  type ScoutHandoffTopicAllowance,
+} from "./scout-handoff.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
 import { EMPTY_SKILL_CATALOG } from "./skill-sessions.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
@@ -59,6 +64,47 @@ export interface TurnToolBindingTurnMeta {
   readonly inputMessageId: string | null;
 }
 
+function buildControlDispatchInput(
+  ctx: DeskRuntimeContext,
+  turn: TurnToolBindingTurnMeta,
+  turnExplicitSkills: readonly string[],
+  args: Parameters<ControlPlaneToolHandlers["dispatchWorker"]>[0],
+  handoff: ScoutHandoffTopicAllowance | null,
+) {
+  const mergedSkills = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
+  const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
+    Boolean(ctx.attachments?.has(sha)),
+  );
+  const effectivePrompt = ImagePolicy.composeTextWithAttachments(
+    args.prompt ?? args.task,
+    validAttachments,
+  );
+  const effectiveTask = ImagePolicy.composeTextWithAttachments(args.task, validAttachments);
+  const extraPayload =
+    mergedSkills.length > 0
+      ? { ...args.extraPayload, skills: [...mergedSkills] }
+      : args.extraPayload;
+  const resolvedOriginMsgId =
+    args.originMessageId ?? handoff?.originMessageId ?? turn.inputMessageId;
+  const input: Parameters<typeof dispatchWorker>[1] = {
+    topicId: args.topicId,
+    ...(args.brief ? { brief: args.brief } : {}),
+    prompt: effectivePrompt,
+    task: effectiveTask,
+    ...(args.requiresApproval !== undefined ? { requiresApproval: args.requiresApproval } : {}),
+    ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
+    ...(args.agentType ? { agentType: args.agentType } : {}),
+    ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
+    ...(args.stage ? { stage: args.stage } : {}),
+    originSessionId: args.originSessionId ?? turn.threadId,
+    ...(resolvedOriginMsgId ? { originMessageId: resolvedOriginMsgId } : {}),
+    originText: args.originText ?? handoff?.originText ?? turn.inputText,
+    ...(extraPayload ? { extraPayload } : {}),
+    requestedBy: "secretary",
+  };
+  return { input, mergedSkills };
+}
+
 export function buildControlPlaneToolBindings(
   ctx: DeskRuntimeContext,
   turn: TurnToolBindingTurnMeta,
@@ -67,12 +113,15 @@ export function buildControlPlaneToolBindings(
   allowDispatch: boolean,
   dispatchedWorkers: DispatchedWorkerRecord[],
   allowedCallbackWorkerIds: ReadonlySet<string> | null = null,
+  allowedHandoffTopics: ReadonlyMap<string, ScoutHandoffTopicAllowance> | null = null,
+  onHandoffCardCleared?: () => void,
 ): {
   handlers: ControlPlaneToolHandlers;
   toolHandlers: ToolHandlerMap;
 } {
   const { turnFence } = turn;
   const turnExplicitSkills = SkillPolicy.parseLeadingSkillInvocations(turn.inputText).skillNames;
+  const consumedHandoffTopics = new Set<string>();
   const fence = <T, R>(onCommit: () => T, onStale: R) =>
     withFencedTurn(ctx, turnFence, onCommit, onStale);
 
@@ -96,54 +145,42 @@ export function buildControlPlaneToolBindings(
     dispatchWorker: (args) =>
       fence(
         () => {
+          const gate = evaluateControlCallbackDispatchInTx({
+            store: ctx.store,
+            topicId: args.topicId,
+            workerSessionId: args.workerSessionId,
+            agentType: args.agentType,
+            allowedCallbackWorkerIds,
+            allowedHandoffTopics,
+            consumedHandoffTopics,
+          });
+          if (!gate.ok) {
+            return {
+              accepted: false as const,
+              code: "callback_target_locked" as const,
+              reason: gate.reason,
+            };
+          }
+          const handoff = gate.mode === "scout_handoff" ? gate.handoffAllowance : null;
+          const built = buildControlDispatchInput(ctx, turn, turnExplicitSkills, args, handoff);
           const leaseExp = ctx.store.getTopicFocusLease(args.topicId);
-          const mergedSkills = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
-          const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
-            Boolean(ctx.attachments?.has(sha)),
-          );
-          const effectivePrompt = ImagePolicy.composeTextWithAttachments(
-            args.prompt ?? args.task,
-            validAttachments,
-          );
-          const effectiveTask = ImagePolicy.composeTextWithAttachments(args.task, validAttachments);
-          const extraPayload =
-            mergedSkills.length > 0
-              ? { ...args.extraPayload, skills: [...mergedSkills] }
-              : args.extraPayload;
-          const res = dispatchWorker(
-            ctx.store,
-            {
-              topicId: args.topicId,
-              ...(args.brief ? { brief: args.brief } : {}),
-              prompt: effectivePrompt,
-              task: effectiveTask,
-              ...(args.requiresApproval !== undefined
-                ? { requiresApproval: args.requiresApproval }
-                : {}),
-              ...(args.workerSessionId ? { workerSessionId: args.workerSessionId } : {}),
-              ...(args.agentType ? { agentType: args.agentType } : {}),
-              ...(args.lifecycleMode ? { lifecycleMode: args.lifecycleMode } : {}),
-              ...(args.stage ? { stage: args.stage } : {}),
-              originSessionId: args.originSessionId ?? turn.threadId,
-              ...(args.originMessageId
-                ? { originMessageId: args.originMessageId }
-                : turn.inputMessageId
-                  ? { originMessageId: turn.inputMessageId }
-                  : {}),
-              originText: args.originText ?? turn.inputText,
-              ...(extraPayload ? { extraPayload } : {}),
-              requestedBy: "secretary",
-            },
-            {
-              activeRunThreadIds: ctx.store.listActiveRunThreadIds(),
-              activeHumanTurnWorkerIds: ctx.store.listActiveHumanWorkerIds(),
-              focusLeaseActive: leaseExp !== null && Date.now() < leaseExp,
-              ...(allowedCallbackWorkerIds !== null ? { allowedCallbackWorkerIds } : {}),
-            },
-          );
-          if (res.accepted && mergedSkills.length > 0) {
+          const retryFilter =
+            gate.mode === "retry" && allowedCallbackWorkerIds !== null
+              ? { allowedCallbackWorkerIds }
+              : {};
+          const res = dispatchWorker(ctx.store, built.input, {
+            activeRunThreadIds: ctx.store.listActiveRunThreadIds(),
+            activeHumanTurnWorkerIds: ctx.store.listActiveHumanWorkerIds(),
+            focusLeaseActive: leaseExp !== null && Date.now() < leaseExp,
+            ...retryFilter,
+          });
+          if (handoff && (res.accepted || res.code === "approval_required")) {
+            consumedHandoffTopics.add(args.topicId);
+            if (consumeCallbackHandoffInTx(ctx.store, handoff)) onHandoffCardCleared?.();
+          }
+          if (res.accepted && built.mergedSkills.length > 0) {
             ctx.store.afterCommit(() =>
-              ctx.skillSessions?.assignSkills(res.workerSessionId, mergedSkills),
+              ctx.skillSessions?.assignSkills(res.workerSessionId, built.mergedSkills),
             );
           }
           return res;
@@ -331,17 +368,6 @@ export function buildControlPlaneToolBindings(
         return { accepted: false as const, code: "worker_running" as const };
       }
       const args = raw as Parameters<ControlPlaneToolHandlers["dispatchWorker"]>[0];
-      if (
-        allowedCallbackWorkerIds !== null &&
-        (!args.workerSessionId || !allowedCallbackWorkerIds.has(args.workerSessionId))
-      ) {
-        return {
-          accepted: false as const,
-          code: "callback_target_locked" as const,
-          reason:
-            "回调轮次仅允许向本次携带 retryBudget 的原 workerSessionId 追发指令，禁止新建驻场同事或改派其他会话。",
-        };
-      }
       const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
         Boolean(ctx.attachments?.has(sha)),
       );
@@ -360,7 +386,10 @@ export function buildControlPlaneToolBindings(
           ...(args.brief ? { brief: args.brief } : {}),
           prompt: effectivePrompt,
           ...(res.accepted
-            ? { workerSessionId: res.workerSessionId }
+            ? {
+                workerSessionId: res.workerSessionId,
+                ...(res.dispatchedPrompt ? { dispatchedPrompt: res.dispatchedPrompt } : {}),
+              }
             : res.code === "approval_required"
               ? { attentionItemId: res.attentionItemId }
               : {}),
@@ -405,7 +434,7 @@ export function buildControlPlaneToolBindings(
       if (!allowDispatch) {
         return { ok: false as const, accepted: false as const, code: "worker_running" as const };
       }
-      if (allowedCallbackWorkerIds !== null) {
+      if (allowedCallbackWorkerIds !== null || allowedHandoffTopics !== null) {
         return {
           ok: false as const,
           accepted: false as const,
@@ -533,6 +562,8 @@ export function buildDataPlaneToolBindings(
         parentThreadId: worker.id,
         input: args,
         fence: workerFence,
+        onExecStart: handlers.onExecStart,
+        onExecEnd: handlers.onExecEnd,
       }),
     todoWrite: (args) => {
       const normalized = TodoPolicy.normalizeTodoWriteInput(args);

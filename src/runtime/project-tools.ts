@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  type CowReadonlyMount,
   type EditProjectFileInput,
   TOOL_OUTPUT_MAX_LINES,
   type ToolHandlerMap,
@@ -121,6 +122,7 @@ function isDeskToolImageEnvelope(val: unknown): val is DeskToolImageEnvelope {
 export interface ProjectToolRuntimeContext {
   toolHandlers?: ToolHandlerMap;
   executionRootDir?: string | null;
+  readonlyMounts?: readonly CowReadonlyMount[];
   supportsVision?: boolean;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   listProjectFiles?(): unknown;
@@ -144,6 +146,7 @@ export interface ProjectToolRuntimeContext {
     cwd?: string;
     timeoutMs?: number;
     executionRootDir?: string | null;
+    readonlyMounts?: readonly CowReadonlyMount[];
     activatedGlobalSkillDirs?: readonly string[];
   }): Promise<unknown> | unknown;
 
@@ -296,6 +299,7 @@ export async function runProjectScriptTool(context: ProjectToolRuntimeContext, a
       ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
       ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
       ...(context.executionRootDir ? { executionRootDir: context.executionRootDir } : {}),
+      ...(context.readonlyMounts ? { readonlyMounts: context.readonlyMounts } : {}),
     });
     return {
       content: [{ type: "text" as const, text: JSON.stringify(result) }],
