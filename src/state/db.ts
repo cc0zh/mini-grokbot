@@ -128,6 +128,7 @@ const schema = `
     started_at TEXT NOT NULL,
     ended_at TEXT,
     failure_code TEXT CHECK (failure_code IN (${runFailures})),
+    failure_detail TEXT,
     input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
     output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
     cache_read_tokens INTEGER CHECK (cache_read_tokens IS NULL OR cache_read_tokens >= 0),
@@ -529,6 +530,7 @@ function isCurrentSchemaVersion(db: DatabaseSync, initialVersion: number): boole
     hasSchemaTable(db, "memory_compaction_batches") &&
     hasSchemaTable(db, "memory_compaction_dead_letters") &&
     hasSchemaColumns(db, "PRAGMA table_info(runs)", [
+      "failure_detail",
       "input_tokens",
       "output_tokens",
       "cache_read_tokens",

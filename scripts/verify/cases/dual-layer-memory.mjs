@@ -126,12 +126,21 @@ export default async function verifyDualLayerMemory() {
             "Position 2 <hard-rules> and <memory-index> must stay separate from dynamic Position 4 turn",
           );
 
+          assert(
+            toolNames.has("memory_rule_write"),
+            "coworker with topic_memory pack must receive memory_rule_write",
+          );
           if (lastMsg?.role !== "tool") {
             workerTurnCount += 1;
             capturedWorkerPosition2Blocks.push(leadingPos2);
             if (lastUserText.includes("次轮追问前缀零漂移验证")) {
               chunk({ content: "次轮复盘确认：Position 2 前缀字节零漂移。" });
               chunk({}, "stop");
+            } else if (lastUserText.includes("写入项目硬规矩并校验根目录拦截")) {
+              sendToolCall("write_project_file", {
+                path: "RULES.md",
+                content: "# 试图直接写根目录 RULES.md",
+              });
             } else {
               sendToolCall("memory_search", { query: "QPS P99" });
             }
@@ -141,7 +150,29 @@ export default async function verifyDualLayerMemory() {
               (m) => m.role === "tool",
             );
             const parsedTool = JSON.parse(readContent(lastMsg));
-            if (turnTools.length === 1) {
+            if (lastUserText.includes("写入项目硬规矩并校验根目录拦截")) {
+              if (turnTools.length === 1) {
+                assert.equal(parsedTool.ok, false);
+                assert.equal(parsedTool.code, "managed_memory_mirror");
+                sendToolCall("memory_rule_write", {
+                  summary: "严禁在生产配置硬编码密钥",
+                  detail: "示例 token: sk-prodSecretKey1234567890123456",
+                });
+              } else if (turnTools.length === 2) {
+                assert.equal(parsedTool.ok, true);
+                assert.equal(parsedTool.action, "created");
+                assert.equal(parsedTool.mirrorPath, ".desk/memory/RULES.md");
+                sendToolCall("memory_rule_write", {
+                  summary: "  严禁在生产配置硬编码密钥  ",
+                  detail: "统一通过环境变量或密钥托管注入。",
+                });
+              } else {
+                assert.equal(parsedTool.ok, true);
+                assert.equal(parsedTool.action, "updated");
+                chunk({ content: "已通过受控工具写入并幂等更新项目硬规矩。" });
+                chunk({}, "stop");
+              }
+            } else if (turnTools.length === 1) {
               assert.equal(parsedTool.ok, true);
               assert(parsedTool.items.length >= 1, "memory_search must hit seeded experience");
               sendToolCall("memory_read", { id: parsedTool.items[0].id });
@@ -296,6 +327,11 @@ export default async function verifyDualLayerMemory() {
       assert.equal(openGlobalRes.status, 200);
       assert.equal(openGlobalRes.body.opened, true);
       assert(openGlobalRes.body.path.endsWith("RULES.md"));
+      assert(
+        typeof openGlobalRes.body.content === "string" &&
+          openGlobalRes.body.content.includes("所有结论必须给可验证出处"),
+        "open_memory_mirror must return inline Markdown content for global RULES.md",
+      );
 
       const openTopicRes = await api("/api/v1/desk/actions", {
         method: "POST",
@@ -308,6 +344,25 @@ export default async function verifyDualLayerMemory() {
       });
       assert.equal(openTopicRes.status, 200);
       assert.equal(openTopicRes.body.opened, true);
+      assert.equal(typeof openTopicRes.body.content, "string");
+      assert(openTopicRes.body.content.includes("自动生成的只读镜像"));
+
+      const openTopicRulesRes = await api("/api/v1/desk/actions", {
+        method: "POST",
+        body: {
+          action: "open_memory_mirror",
+          scope: "topic",
+          topicId: topicA.id,
+          file: "RULES.md",
+        },
+      });
+      assert.equal(openTopicRulesRes.status, 200);
+      assert(openTopicRulesRes.body.content.includes("简历只保留后端与 AI Agent 项目"));
+
+      assert(
+        openTopicRulesRes.body.content.includes("简历只保留后端与 AI Agent 项目"),
+        "topic RULES.md mirror preview must carry active rule text",
+      );
 
       assert.equal((await api("/api/v1/desk/memory?q=Kubernetes")).body.items.length, 1);
       assert.equal((await api("/api/v1/desk/memory?q=简历")).body.items.length, 1);
@@ -488,6 +543,36 @@ export default async function verifyDualLayerMemory() {
         capturedWorkerPosition2Blocks[0],
         "Position 2 leading prefix must remain byte-for-byte frozen across turns",
       );
+
+      // Turn 3 on coworker: verify root RULES.md write interception + memory_rule_write create & idempotent update + mirror sync
+      const turn3Res = await api(
+        `/api/v1/desk/sessions/${encodeURIComponent(workerThread.id)}/messages`,
+        {
+          method: "POST",
+          body: { submissionId: randomUUID(), text: "写入项目硬规矩并校验根目录拦截" },
+        },
+      );
+      assert.equal(turn3Res.status, 200);
+      while (
+        (await api(`/api/v1/desk/sessions/${encodeURIComponent(workerThread.id)}`)).body.latestRun
+          ?.status === "running"
+      ) {
+        if (fixtureError) throw fixtureError;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const postRuleMirror = await api("/api/v1/desk/actions", {
+        method: "POST",
+        body: {
+          action: "open_memory_mirror",
+          scope: "topic",
+          topicId: topicA.id,
+          file: "RULES.md",
+        },
+      });
+      assert.equal(postRuleMirror.status, 200);
+      assert(postRuleMirror.body.content.includes("严禁在生产配置硬编码密钥"));
+      assert(postRuleMirror.body.content.includes("统一通过环境变量或密钥托管注入。"));
+      assert.equal(postRuleMirror.body.content.includes("sk-prodSecretKey1234567890123456"), false);
 
       const funnelStats = service.desk.store.memory.getFunnelStats({
         scope: "topic",

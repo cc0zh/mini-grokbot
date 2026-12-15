@@ -129,12 +129,10 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       for (const t of desk.topics) {
         if (t.workers.some((w) => w.id === activeThreadId)) return t;
       }
+      return null;
     }
-    if (selectedTopicId) {
-      const found = desk.topics.find((t) => t.id === selectedTopicId);
-      if (found) return found;
-    }
-    return desk.topics.find((t) => !t.archivedAt) ?? desk.topics[0] ?? null;
+    if (!selectedTopicId) return null;
+    return desk.topics.find((t) => t.id === selectedTopicId && !t.archivedAt) ?? null;
   }, [desk, activeThreadId, selectedTopicId]);
 
   const effectiveTopicId = effectiveTopic?.id ?? "";
@@ -282,8 +280,7 @@ export function useDeskStore(request: typeof fetch, credential: string) {
 
         const validThread =
           targetThreadId === afterDesk.activeThreadId ? targetThreadId : afterDesk.activeThreadId;
-        const preferredTopic =
-          afterDesk.selectedTopicId || nextDesk.topics.find((t) => !t.archivedAt)?.id || undefined;
+        const preferredTopic = afterDesk.selectedTopicId || undefined;
         const req: SessionSyncRequestMeta = {
           gen: afterDesk.sessionReqGen + 1,
           threadId: validThread,
@@ -326,12 +323,29 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     [api, dispatchProj, loadTopicAuxData],
   );
 
+  const prevSecretaryTopicRef = useRef<string | null>(null);
+
   useEffect(() => {
     const p = refreshDeskAndSession(activeThreadId);
     if (!bootstrapPromiseRef.current) {
       bootstrapPromiseRef.current = p;
     }
   }, [activeThreadId, refreshDeskAndSession]);
+
+  useEffect(() => {
+    if (activeThreadId !== "secretary") {
+      prevSecretaryTopicRef.current = null;
+      return;
+    }
+    if (prevSecretaryTopicRef.current === null) {
+      prevSecretaryTopicRef.current = selectedTopicId;
+      return;
+    }
+    if (prevSecretaryTopicRef.current !== selectedTopicId) {
+      prevSecretaryTopicRef.current = selectedTopicId;
+      void refreshSessionOnly("secretary", selectedTopicId);
+    }
+  }, [activeThreadId, selectedTopicId, refreshSessionOnly]);
 
   useEffect(() => {
     if (effectiveTopicId) void loadTopicAuxData(effectiveTopicId);
@@ -352,9 +366,18 @@ export function useDeskStore(request: typeof fetch, credential: string) {
           onUpdated: (evt) => {
             const curThread = projRef.current.activeThreadId;
             const plan = planDeskUpdatedRefresh(evt, curThread, effectiveTopicIdRef.current);
+            if (plan.selectTopicId) {
+              prevSecretaryTopicRef.current = plan.selectTopicId;
+              dispatchProj({ type: "select_topic", topicId: plan.selectTopicId });
+            }
             if (plan.refreshMemory) void refreshMemory();
             if (plan.refreshDesk) void refreshDeskOnly();
-            if (plan.refreshSession) void refreshSessionOnly(curThread);
+            if (plan.refreshSession) {
+              void refreshSessionOnly(
+                curThread,
+                plan.selectTopicId ?? projRef.current.selectedTopicId,
+              );
+            }
             if (plan.loadCheckpointsTopicId) {
               void loadTopicCheckpoints(plan.loadCheckpointsTopicId);
             }
@@ -566,6 +589,22 @@ export function useDeskStore(request: typeof fetch, credential: string) {
       dispatchProj({ type: "select_topic", topicId });
     },
     [dispatchProj],
+  );
+
+  const activateCreatedTopic = useCallback(
+    (topic: DeskTopicView) => {
+      clearLocateTimer();
+      setBannerError("");
+      setBlockedHint("");
+      setBlockedCodes([]);
+      setLocatedTurn(null);
+      setReturnToSecretary(false);
+      dispatchProj({ type: "activate_created_topic", topic });
+      setWorkspaceRefreshTick((n) => n + 1);
+      void loadTopicAuxData(topic.id);
+      void refreshDeskOnly();
+    },
+    [clearLocateTimer, dispatchProj, loadTopicAuxData, refreshDeskOnly],
   );
 
   const openInspectorFile = useCallback(
@@ -837,6 +876,7 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     selectThread,
     enterCoworkerFromSecretary,
     selectTopic,
+    activateCreatedTopic,
     openInspectorFile,
     openInspectorMemory,
     inspectSnapshotDiff,

@@ -66,6 +66,9 @@ const TOOL_GATE_CODE_LABELS: Readonly<Record<string, string>> = {
   readonly_sandbox_write_forbidden: "只读沙箱禁止写入",
   delegated_trust_forbidden: "受托模式下禁止该操作",
   caller_depth_forbidden: "超出子代理深度限制",
+  coworker_only_tool_forbidden: "仅限驻场同事调用",
+  duplicate_mutation_blocked: "同一回合重复变更已拦截",
+  mutation_budget_exceeded: "超出单轮受托变更次数上限",
   agent_type_tool_forbidden: "当前角色无权调用",
   workflow_nested_spawn_forbidden: "工作流内禁止嵌套派发",
 };
@@ -96,22 +99,29 @@ const ENVELOPE_DEFS: readonly {
 ];
 
 const PROTOCOL_ID_PATTERNS: readonly RegExp[] = [
-  /\[(?:ask_[a-zA-Z0-9_-]+)\]\s*/g,
+  /\[(?:ask_[a-zA-Z0-9_-]+)\][ \t]*/g,
   /#ask_[a-zA-Z0-9_-]+/g,
-  /\[receipt\s+#r_[a-zA-Z0-9_-]+\]/gi,
-  /\(\s*#r_[a-zA-Z0-9_-]+\s*\)/g,
+  /\[receipt[ \t]+#r_[a-zA-Z0-9_-]+\]/gi,
+  /\([ \t]*#r_[a-zA-Z0-9_-]+[ \t]*\)/g,
   /#r_[a-zA-Z0-9_-]+/g,
 ];
+
+import {
+  normalizeMarkdownTables,
+  transformLinesOutsideFences,
+} from "./markdown-table-normalizer.js";
+
+export { normalizeMarkdownTables };
 
 export function stripProtocolIds(text: string): string {
   let out = text;
   for (const re of PROTOCOL_ID_PATTERNS) {
     out = out.replace(re, "");
   }
-  return out
-    .replace(/\n\n【审批补充要求】/g, "\n\n补充要求：")
-    .replace(/[ \t]{2,}/g, " ")
-    .trim();
+  out = out.replace(/\n\n【审批补充要求】/g, "\n\n补充要求：");
+  return transformLinesOutsideFences(out, (line, _i, _lines, acc) => {
+    acc.push(line.replace(/(?<=\S)[ \t]{2,}/g, " "));
+  }).trim();
 }
 
 export function extractInternalEnvelopes(raw: string): {

@@ -1,9 +1,11 @@
+import { existsSync, readFileSync } from "node:fs";
 import {
   type DeskCreateMemoryBody,
   type DeskDeleteMemoryResponse,
   type DeskListMemoryResponse,
   type DeskOpenMemoryMirrorBody,
   type DeskUpdateMemoryBody,
+  type EpochFenceToken,
   type MemoryFileLivenessDecision,
   type MemoryItem,
   type MemoryKind,
@@ -13,6 +15,7 @@ import {
   type MemorySummaryItem,
   memorySummaryItemSchema,
   type SessionKind,
+  type SnapshotSandboxMode,
   type StoredMemoryRecord,
 } from "../contracts/index.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
@@ -390,7 +393,7 @@ export function openMemoryMirrorOp(
   ctx: DeskRuntimeContext,
   body: DeskOpenMemoryMirrorBody,
 ):
-  | { status: 200; absPath: string }
+  | { status: 200; absPath: string; content: string }
   | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
   let workspacePath: string | null = null;
   if (body.scope === "topic") {
@@ -411,7 +414,96 @@ export function openMemoryMirrorOp(
     workspacePath,
   });
   if (!resolved.ok) return { status: 404, code: resolved.code };
-  return { status: 200, absPath: resolved.absPath };
+  const content = existsSync(resolved.absPath) ? readFileSync(resolved.absPath, "utf8") : "";
+  return { status: 200, absPath: resolved.absPath, content };
+}
+
+export function writeTopicRuleForWorkerOp(
+  ctx: DeskRuntimeContext,
+  input: {
+    readonly fence: EpochFenceToken;
+    readonly topicId: string;
+    readonly sandboxMode?: SnapshotSandboxMode | undefined;
+    readonly originMessageId?: string | null | undefined;
+    readonly summary: string;
+    readonly detail?: string | undefined;
+  },
+):
+  | {
+      readonly ok: true;
+      readonly action: "created" | "updated";
+      readonly item: MemoryItem;
+      readonly mirrorPath: ".desk/memory/RULES.md";
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "readonly_sandbox_write_forbidden"
+        | "prompt_injection_blocked"
+        | "invalid_summary"
+        | "topic_not_found"
+        | "stale_epoch";
+    } {
+  if (input.sandboxMode === "readonly_shared") {
+    return { ok: false, code: "readonly_sandbox_write_forbidden" };
+  }
+  const rawSummary = MemoryPolicy.stripEchoBlocks(input.summary).trim();
+  const rawDetail = MemoryPolicy.stripEchoBlocks(input.detail ?? "").trim();
+  if (!rawSummary) return { ok: false, code: "invalid_summary" };
+  if (
+    MemoryPolicy.containsPromptInjection(rawSummary) ||
+    (rawDetail.length > 0 && MemoryPolicy.containsPromptInjection(rawDetail))
+  ) {
+    return { ok: false, code: "prompt_injection_blocked" };
+  }
+  const cleanSummary = MemoryPolicy.redactSecrets(rawSummary).text.replace(/\s+/g, " ").trim();
+  const cleanDetail = rawDetail ? MemoryPolicy.redactSecrets(rawDetail).text.trim() : "";
+  if (!cleanSummary) return { ok: false, code: "invalid_summary" };
+  const normTarget = cleanSummary.toLowerCase();
+
+  const txRes = ctx.store.fencedTransaction(input.fence, () => {
+    const existingRules = ctx.store.memory.list({
+      scope: "topic",
+      topicId: input.topicId,
+      kind: "rule",
+      status: "active",
+      limit: 200,
+    });
+    const matched = existingRules.find(
+      (item) => item.summary.replace(/\s+/g, " ").trim().toLowerCase() === normTarget,
+    );
+    if (matched) {
+      const updated = ctx.store.memory.updateOwner(matched.id, {
+        summary: cleanSummary,
+        detail: cleanDetail,
+      });
+      if (updated) {
+        return { ok: true as const, action: "updated" as const, item: updated };
+      }
+    }
+    const created = ctx.store.memory.createOwner({
+      scope: "topic",
+      topicId: input.topicId,
+      kind: "rule",
+      summary: cleanSummary,
+      detail: cleanDetail,
+      originMessageId: input.originMessageId ?? null,
+    });
+    return created.ok
+      ? { ok: true as const, action: "created" as const, item: created.item }
+      : { ok: false as const, code: created.code };
+  });
+
+  if (!txRes.committed) return { ok: false, code: "stale_epoch" };
+  if (!txRes.value.ok) return txRes.value;
+  syncMirrorsForScope(ctx, "topic", input.topicId);
+  ctx.emitUpdate("memory_updated", { topicId: input.topicId });
+  return {
+    ok: true,
+    action: txRes.value.action,
+    item: txRes.value.item,
+    mirrorPath: ".desk/memory/RULES.md",
+  };
 }
 
 export function resolveWorkerL1MemoryInTx(

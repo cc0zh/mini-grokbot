@@ -247,7 +247,24 @@ export class RunStore {
     return message;
   }
 
-  failRun(threadId: string, runId: string, reason: RunFailure, usage?: RawLlmUsage): void {
+  failRun(
+    threadId: string,
+    runId: string,
+    reason: RunFailure,
+    usage?: RawLlmUsage,
+    failureDetail?: string | null,
+  ): void {
+    const cleanedDetail = failureDetail?.trim() ?? "";
+    if (cleanedDetail.length > 0) {
+      stmt(
+        this.db,
+        `UPDATE runs
+         SET status = 'failed', active_exec_count = 0, ended_at = ?, failure_code = ?,
+             failure_detail = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?
+         WHERE thread_id = ? AND id = ? AND status = 'running'`,
+      ).run(nowIso(), reason, encodeText(cleanedDetail), ...sqlUsageParams(usage), threadId, runId);
+      return;
+    }
     stmt(
       this.db,
       `UPDATE runs

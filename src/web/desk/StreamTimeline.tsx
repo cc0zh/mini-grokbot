@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Markdown from "react-markdown";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import type {
@@ -11,15 +11,19 @@ import type {
   WorkflowRunSummary,
 } from "../../contracts/index.js";
 import type { LiveThreadStream, StreamBlock } from "../state/desk-view-model.js";
-import { stripProtocolIds } from "../state/message-formatters.js";
+import { normalizeMarkdownTables, stripProtocolIds } from "../state/message-formatters.js";
 import { parseMessageAttachments, stripInternalTaskJargon } from "../state/parsers.js";
 import type { LocatedTurnFlash } from "../state/use-desk-store.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ActiveChoiceRail, SettledChoiceRow } from "./InlineChoiceCards.js";
 import { InlineWorkflowBlock, type InlineWorkflowBlockProps } from "./InlineWorkflowBlock.js";
-import { StreamMessageBlock, type StreamMessageBlockCallbacks } from "./StreamMessageBlock.js";
-import { HandoffDivider } from "./StreamMessageParts.js";
+import {
+  createMarkdownComponents,
+  StreamMessageBlock,
+  type StreamMessageBlockCallbacks,
+} from "./StreamMessageBlock.js";
+import { HandoffDivider, RunFailureCard } from "./StreamMessageParts.js";
 
 const STICKY_BOTTOM_THRESHOLD_PX = 88;
 
@@ -52,8 +56,85 @@ export interface StreamTimelineProps {
   readonly onJumpToAttentionContext: (item: AttentionItem) => void;
 }
 
-function LiveStreamTail({ stream }: { readonly stream: LiveThreadStream }) {
+const LIVE_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})/;
+
+function splitStableLiveMarkdown(text: string): {
+  readonly stablePrefix: string;
+  readonly activeTail: string;
+} {
+  if (!text.includes("\n\n")) return { stablePrefix: "", activeTail: text };
+  const lines = text.split("\n");
+  let fenceChar = "";
+  let fenceLen = 0;
+  let offset = 0;
+  let lastClosedBreakEnd = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    const fm = LIVE_FENCE_RE.exec(line);
+    if (!fenceChar) {
+      if (fm?.[1]) {
+        fenceChar = fm[1][0] ?? "";
+        fenceLen = fm[1].length;
+      } else if (line.trim().length === 0 && offset > 0) {
+        lastClosedBreakEnd = offset + line.length + 1;
+      }
+    } else if (
+      fm?.[1] &&
+      fm[1][0] === fenceChar &&
+      fm[1].length >= fenceLen &&
+      line.slice(fm[0].length).trim().length === 0
+    ) {
+      fenceChar = "";
+      fenceLen = 0;
+    }
+    offset += line.length + 1;
+  }
+
+  if (lastClosedBreakEnd <= 0 || lastClosedBreakEnd >= text.length) {
+    return { stablePrefix: "", activeTail: text };
+  }
+  const stablePrefix = text.slice(0, lastClosedBreakEnd).trimEnd();
+  const activeTail = text.slice(lastClosedBreakEnd).replace(/^\n+/, "");
+  if (!stablePrefix || !activeTail) return { stablePrefix: "", activeTail: text };
+  return { stablePrefix, activeTail };
+}
+
+function hasActiveSelectionInScroller(scroller: HTMLElement | null): boolean {
+  if (!scroller || typeof window === "undefined") return false;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+  if (sel.toString().trim().length === 0) return false;
+  const range = sel.getRangeAt(0);
+  return scroller.contains(range.startContainer) || scroller.contains(range.endContainer);
+}
+
+const StableLiveMarkdownPrefix = memo(function StableLiveMarkdownPrefix({
+  content,
+  components,
+}: {
+  readonly content: string;
+  readonly components: Components;
+}) {
+  return (
+    <Markdown components={components} remarkPlugins={[remarkGfm, remarkBreaks]}>
+      {content}
+    </Markdown>
+  );
+});
+
+function LiveStreamTail({
+  stream,
+  callbacks,
+}: {
+  readonly stream: LiveThreadStream;
+  readonly callbacks: StreamMessageBlockCallbacks;
+}) {
   const [thinkingOpen, setThinkingOpen] = useState(false);
+  const mdComponents = useMemo(
+    () => createMarkdownComponents(callbacks.topicId, callbacks.onInspectFile),
+    [callbacks.topicId, callbacks.onInspectFile],
+  );
   const runningTool = [...stream.activities].reverse().find((a) => a.phase === "started");
   const activePhase = runningTool
     ? runningTool.detail
@@ -62,6 +143,21 @@ function LiveStreamTail({ stream }: { readonly stream: LiveThreadStream }) {
     : stream.thinking && !stream.text
       ? "正在深度思考…"
       : "正在生成答复…";
+  const cleanedText = useMemo(
+    () =>
+      stream.text
+        ? normalizeMarkdownTables(
+            stripProtocolIds(
+              stripInternalTaskJargon(parseMessageAttachments(stream.text).cleanText),
+            ),
+          )
+        : "",
+    [stream.text],
+  );
+  const { stablePrefix, activeTail } = useMemo(
+    () => splitStableLiveMarkdown(cleanedText),
+    [cleanedText],
+  );
   return (
     <div data-testid="live-stream-tail" className="desk-st__live">
       <ThinkingLoader variant="plain" size="sm" phases={[activePhase]} />
@@ -83,13 +179,16 @@ function LiveStreamTail({ stream }: { readonly stream: LiveThreadStream }) {
           ) : null}
         </div>
       ) : null}
-      {stream.text ? (
-        <div className="desk-prose">
-          <Markdown remarkPlugins={[remarkGfm, remarkBreaks]}>
-            {stripProtocolIds(
-              stripInternalTaskJargon(parseMessageAttachments(stream.text).cleanText),
-            )}
-          </Markdown>
+      {cleanedText ? (
+        <div data-quote-zone="stream" data-quote-live="true" className="desk-prose">
+          {stablePrefix ? (
+            <StableLiveMarkdownPrefix content={stablePrefix} components={mdComponents} />
+          ) : null}
+          {activeTail ? (
+            <Markdown components={mdComponents} remarkPlugins={[remarkGfm, remarkBreaks]}>
+              {activeTail}
+            </Markdown>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -226,7 +325,10 @@ function toInboxEntry(
 }
 
 function isBlockHighlighted(
-  block: Exclude<StreamBlock, { kind: "workflow_run" } | { kind: "settled_choice" }>,
+  block: Exclude<
+    StreamBlock,
+    { kind: "workflow_run" } | { kind: "settled_choice" } | { kind: "run_failure" }
+  >,
   loc: LocatedTurnFlash | null,
 ): boolean {
   if (!loc) return false;
@@ -251,8 +353,21 @@ function isBlockHighlighted(
 export function StreamTimeline(props: StreamTimelineProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
+  const pointerSelectingRef = useRef(false);
   const scrolledNonceRef = useRef<number>(0);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+
+  useEffect(() => {
+    const clearPointerSelecting = () => {
+      pointerSelectingRef.current = false;
+    };
+    window.addEventListener("pointerup", clearPointerSelecting);
+    window.addEventListener("pointercancel", clearPointerSelecting);
+    return () => {
+      window.removeEventListener("pointerup", clearPointerSelecting);
+      window.removeEventListener("pointercancel", clearPointerSelecting);
+    };
+  }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
     const el = scrollerRef.current;
@@ -276,7 +391,13 @@ export function StreamTimeline(props: StreamTimelineProps) {
   }, [props.activeThreadId, scrollToBottom]);
 
   useEffect(() => {
-    if (pinnedBottomRef.current) scrollToBottom("auto");
+    if (
+      pinnedBottomRef.current &&
+      !pointerSelectingRef.current &&
+      !hasActiveSelectionInScroller(scrollerRef.current)
+    ) {
+      scrollToBottom("auto");
+    }
   }, [props.streamBlocks.length, props.liveStream?.text, scrollToBottom]);
 
   useEffect(() => {
@@ -343,6 +464,9 @@ export function StreamTimeline(props: StreamTimelineProps) {
         data-session-id={
           props.loadedSessionId === props.activeThreadId ? props.activeThreadId : "loading"
         }
+        onPointerDown={() => {
+          pointerSelectingRef.current = true;
+        }}
         onScroll={handleScroll}
         className="desk-st__scroller desk-scroll"
       >
@@ -404,6 +528,17 @@ export function StreamTimeline(props: StreamTimelineProps) {
             if (block.kind === "settled_choice") {
               return <SettledChoiceRow key={block.key} record={block.record} />;
             }
+            if (block.kind === "run_failure") {
+              return (
+                <RunFailureCard
+                  key={block.key}
+                  runId={block.runId}
+                  reason={block.reason}
+                  detail={block.detail}
+                  createdAt={block.createdAt}
+                />
+              );
+            }
             return (
               <StreamMessageBlock
                 key={block.key}
@@ -414,7 +549,9 @@ export function StreamTimeline(props: StreamTimelineProps) {
             );
           })}
 
-          {props.liveStream ? <LiveStreamTail stream={props.liveStream} /> : null}
+          {props.liveStream ? (
+            <LiveStreamTail stream={props.liveStream} callbacks={props.messageCallbacks} />
+          ) : null}
 
           <ActiveChoiceRail
             items={props.inlineChoiceItems}

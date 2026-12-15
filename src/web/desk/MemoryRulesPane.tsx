@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   DeskCreateMemoryBody,
   DeskOpenMemoryMirrorBody,
+  DeskOpenMemoryMirrorResponse,
   DeskTopicView,
   DeskUpdateMemoryBody,
   MemoryItem,
@@ -25,7 +26,7 @@ export interface MemoryRulesPaneProps {
   readonly onUpdate: (memoryId: string, body: DeskUpdateMemoryBody) => Promise<unknown>;
   readonly onPinAsRule: (memoryId: string) => Promise<unknown>;
   readonly onDelete: (memoryId: string) => Promise<unknown>;
-  readonly onOpenMirror: (body: DeskOpenMemoryMirrorBody) => Promise<unknown>;
+  readonly onOpenMirror: (body: DeskOpenMemoryMirrorBody) => Promise<DeskOpenMemoryMirrorResponse>;
   readonly onInspectFile?: ((relPath: string, topicId?: string) => void) | undefined;
 }
 
@@ -73,9 +74,21 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
   const [createSummary, setCreateSummary] = useState("");
   const [createDetail, setCreateDetail] = useState("");
   const [deletedBackup, setDeletedBackup] = useState<MemoryItem | null>(null);
+  const [mirrorPreview, setMirrorPreview] = useState<{
+    readonly label: string;
+    readonly relHint: string;
+    readonly body: DeskOpenMemoryMirrorBody;
+    readonly content: string;
+  } | null>(null);
   const [error, setError] = useState("");
 
   const currentTopicId = props.currentTopic?.id ?? "";
+
+  useEffect(() => {
+    setMirrorPreview((prev) =>
+      prev && prev.body.scope === "topic" && prev.body.topicId !== currentTopicId ? null : prev,
+    );
+  }, [currentTopicId]);
   const topicTitles = useMemo(
     () => new Map(props.topics.map((t) => [t.id, t.title])),
     [props.topics],
@@ -132,15 +145,22 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
     });
   };
 
-  const mirrors: { id: string; label: string; body: DeskOpenMemoryMirrorBody }[] = [
+  const mirrors: {
+    id: string;
+    label: string;
+    relHint: string;
+    body: DeskOpenMemoryMirrorBody;
+  }[] = [
     {
       id: "open-global-rules-mirror",
       label: "全局 RULES.md",
+      relHint: "global/RULES.md",
       body: { scope: "global", file: "RULES.md" },
     },
     {
       id: "open-global-memory-mirror",
       label: "全局 MEMORY.md",
+      relHint: "global/MEMORY.md",
       body: { scope: "global", file: "MEMORY.md" },
     },
     ...(props.currentTopic?.workspacePath
@@ -148,16 +168,33 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
           {
             id: "open-topic-rules-mirror",
             label: "项目 RULES.md",
+            relHint: ".desk/memory/RULES.md",
             body: { scope: "topic" as const, topicId: currentTopicId, file: "RULES.md" as const },
           },
           {
             id: "open-topic-memory-mirror",
             label: "项目 MEMORY.md",
+            relHint: ".desk/memory/MEMORY.md",
             body: { scope: "topic" as const, topicId: currentTopicId, file: "MEMORY.md" as const },
           },
         ]
       : []),
   ];
+
+  const handleOpenMirror = async (m: (typeof mirrors)[number]) => {
+    setError("");
+    try {
+      const res = await props.onOpenMirror(m.body);
+      setMirrorPreview({
+        label: m.label,
+        relHint: m.relHint,
+        body: m.body,
+        content: res.content,
+      });
+    } catch {
+      setError("读取只读镜像文件失败，请确认项目工作区目录已绑定。");
+    }
+  };
 
   return (
     <div data-testid="memory-drawer" className="desk-mrp">
@@ -323,13 +360,48 @@ export function MemoryRulesPane(props: MemoryRulesPaneProps) {
         )}
       </div>
 
+      {mirrorPreview ? (
+        <div data-testid="memory-mirror-preview" className="desk-mrp__preview">
+          <div className="desk-mrp__preview-head">
+            <span className="desk-mrp__preview-title">{mirrorPreview.label}</span>
+            <span className="desk-mrp__preview-path">{mirrorPreview.relHint}</span>
+            <button
+              type="button"
+              data-testid="memory-mirror-open-external"
+              onClick={() => {
+                void props
+                  .onOpenMirror({ ...mirrorPreview.body, openExternal: true })
+                  .catch(() => setError("调用外部编辑器打开镜像文件失败。"));
+              }}
+              className="desk-mrp__preview-btn"
+            >
+              外部打开
+            </button>
+            <button
+              type="button"
+              data-testid="memory-mirror-preview-close"
+              onClick={() => setMirrorPreview(null)}
+              className="desk-mrp__preview-btn"
+            >
+              关闭
+            </button>
+          </div>
+          <pre
+            data-testid="memory-mirror-preview-content"
+            className="desk-mrp__preview-body desk-scroll"
+          >
+            {mirrorPreview.content || "（空镜像文件）"}
+          </pre>
+        </div>
+      ) : null}
+
       <div className="desk-mrp__mirrors">
         {mirrors.map((m) => (
           <button
             key={m.id}
             type="button"
             data-testid={m.id}
-            onClick={() => void props.onOpenMirror(m.body).catch(() => {})}
+            onClick={() => void handleOpenMirror(m)}
             className="desk-mrp__mirror"
           >
             {m.label}
@@ -370,6 +442,13 @@ const css = /* css */ `
 .desk-mrp__act:hover { color: var(--aui-ink); }
 .desk-mrp__act--blue { color: var(--aui-blue); }
 .desk-mrp__act--red { color: var(--aui-danger); }
+.desk-mrp__preview { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--aui-subtle); max-height: 220px; }
+.desk-mrp__preview-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.desk-mrp__preview-title { font-size: 11.5px; font-weight: 600; color: var(--aui-ink-strong); flex: none; }
+.desk-mrp__preview-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--aui-font-mono); font-size: 10.5px; color: var(--aui-muted); }
+.desk-mrp__preview-btn { flex: none; padding: 2px 6px; border: 0; border-radius: 4px; background: var(--aui-surface); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.desk-mrp__preview-btn:hover { color: var(--aui-ink); }
+.desk-mrp__preview-body { margin: 0; flex: 1; min-height: 72px; max-height: 168px; padding: 7px 9px; border-radius: 6px; background: var(--aui-surface); box-shadow: inset 0 0 0 0.5px var(--aui-border-strong); font-family: var(--aui-font-mono); font-size: 11px; line-height: 1.5; color: var(--aui-ink); white-space: pre-wrap; word-break: break-word; overflow: auto; }
 .desk-mrp__mirrors { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 12px; border-top: 1px solid var(--border); }
 .desk-mrp__mirror { padding: 2px 7px; border: 0; border-radius: 5px; background: var(--aui-surface); box-shadow: var(--aui-shadow-card); color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .desk-mrp__mirror:hover { color: var(--aui-ink); }

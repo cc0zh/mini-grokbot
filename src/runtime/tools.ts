@@ -32,8 +32,10 @@ import {
   MEMORY_TOOL_SCHEMAS,
   type MemoryToolRuntimeContext,
   memoryReadArgs,
+  memoryRuleWriteArgs,
   memorySearchArgs,
   runMemoryReadTool,
+  runMemoryRuleWriteTool,
   runMemorySearchTool,
 } from "./memory-tools.js";
 import {
@@ -195,6 +197,13 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     parameters: MEMORY_TOOL_SCHEMAS.memoryRead,
     prepareArguments: (args: unknown) => memoryReadArgs.parse(args),
     execute: (context: AnyToolContext, args: unknown) => runMemoryReadTool(context, args),
+  }),
+  memory_rule_write: Object.freeze({
+    description:
+      "在当前项目记忆库（memory_items, scope='topic', kind='rule'）新增或按相同摘要幂等更新项目硬规矩，并自动同步只读镜像 .desk/memory/RULES.md（仅限已挂载 topic_memory 能力包的驻场同事调用；严禁在工作区根目录直接创建 RULES.md 或 MEMORY.md）。",
+    parameters: MEMORY_TOOL_SCHEMAS.memoryRuleWrite,
+    prepareArguments: (args: unknown) => memoryRuleWriteArgs.parse(args),
+    execute: (context: AnyToolContext, args: unknown) => runMemoryRuleWriteTool(context, args),
   }),
   web_search: Object.freeze({
     description: "主题工作区联网搜索（仅限已挂载 web_search_fetch 能力包的执行会话使用）。",

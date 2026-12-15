@@ -142,6 +142,7 @@ export const deskOpenMemoryMirrorBodySchema = z
     scope: memoryScopeSchema,
     topicId: id.nullable().optional(),
     file: memoryMirrorFileSchema,
+    openExternal: z.boolean().optional(),
   })
   .refine(
     (value) =>
@@ -153,6 +154,7 @@ export const deskOpenMemoryMirrorBodySchema = z
 export const deskOpenMemoryMirrorResponseSchema = z.strictObject({
   opened: z.literal(true),
   path: nonblankText,
+  content: z.string(),
 });
 
 export const memoryCompactionPriorRecordSchema = z.strictObject({

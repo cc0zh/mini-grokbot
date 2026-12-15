@@ -604,6 +604,7 @@ export interface TurnFailureReductionInput {
 export interface TurnFailureReduction {
   readonly nextEpoch: number;
   readonly failReason: RunFailure;
+  readonly failureDetail: string;
   readonly receipt: WorkerReceipt | null;
   readonly nextWorkerState: WorkerState | null;
   readonly retryBudget: number;
@@ -712,12 +713,13 @@ function buildFailurePostEffects(params: {
   input: TurnFailureReductionInput;
   nextEpoch: number;
   failReason: RunFailure;
+  failureDetail: string;
   receipt: WorkerReceipt | null;
   shouldTriggerCompaction: boolean;
   hasCreatedAttention: boolean;
   parentNotice: TurnCompletionReduction["parentNotice"];
 }): KernelEffect[] {
-  const { input, nextEpoch, failReason, receipt } = params;
+  const { input, nextEpoch, failReason, failureDetail, receipt } = params;
   const effects: KernelEffect[] = [];
   if (params.shouldTriggerCompaction) {
     effects.push({
@@ -748,6 +750,8 @@ function buildFailurePostEffects(params: {
       role: input.sessionKind,
       topicId: input.topicId,
       status: sseStatus,
+      failureReason: failReason,
+      ...(failureDetail ? { failureDetail } : {}),
       blockedToolAttempts: [...input.blockedToolAttempts],
     },
   });
@@ -782,6 +786,7 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
   );
   const failReason: RunFailure =
     input.aborted && !input.livenessReason ? "interrupted" : classified.failReason;
+  const failureDetail = FailurePolicy.sanitizeFailureDetail(input.rawError ?? input.livenessReason);
   const summary =
     input.summaryOverride ??
     defaultFailureSummary(failReason, classified.isRetryable, input.rawError, input.ownerKind);
@@ -834,6 +839,7 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
     input,
     nextEpoch,
     failReason,
+    failureDetail,
     receipt,
     shouldTriggerCompaction: classified.shouldTriggerCompaction,
     hasCreatedAttention: Boolean(attentionPlan?.create),
@@ -843,6 +849,7 @@ function reduceTurnFailure(input: TurnFailureReductionInput, nowIso: string): Tu
   return {
     nextEpoch,
     failReason,
+    failureDetail,
     receipt,
     nextWorkerState,
     retryBudget: effectiveRetryBudget,

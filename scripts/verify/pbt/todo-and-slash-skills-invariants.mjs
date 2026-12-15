@@ -7,10 +7,13 @@ import {
   DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
   estimateTextTokens,
 } from "../../../dist/contracts/index.js";
+import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { SkillPolicy } from "../../../dist/governance/skill-policy.js";
 import { TodoPolicy } from "../../../dist/governance/todo-policy.js";
 import { createToolGate } from "../../../dist/governance/tool-gate.js";
+import { buildContextWindowTelemetry } from "../../../dist/runtime/context-telemetry.js";
 import { projectDockedTodoTracker } from "../../../dist/web/state/docked-todo-projection.js";
+import { formatBlockedToolAttempts } from "../../../dist/web/state/message-formatters.js";
 import {
   applySlashSkillCompletion,
   filterSlashSkillCandidates,
@@ -406,6 +409,112 @@ function verifyTodoWriteRoleIsolation() {
   }).evaluate("todo_write", "control", { todos: [] });
   assert.equal(secretaryGate.allowed, false);
   assert.equal(secretaryGate.code, "secretary_tool_forbidden");
+
+  // Repeated identical todo_write & memory_rule_write in the same delegated run must NEVER hit duplicate_mutation_blocked or consume mutation budget
+  const fullReg = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+  const delegatedGate = createToolGate({
+    runId: "run-idempotent",
+    threadId: "thread-coworker",
+    trustLevel: "delegated",
+    sessionKind: "coworker",
+    agentType: "general",
+    actorTopicId: "topic-alpha",
+    capabilityRegistry: fullReg,
+    callerDepth: 1,
+    maxDelegatedMutations: 1,
+  });
+  const sameTodoArgs = {
+    todos: [
+      { id: "t1", text: "Step 1", status: "done" },
+      { id: "t2", text: "Step 2", status: "in_progress" },
+    ],
+  };
+  for (let i = 0; i < 4; i += 1) {
+    const dec = delegatedGate.evaluate("todo_write", "control", sameTodoArgs);
+    assert.equal(dec.allowed, true, `todo_write repeat #${i} must be allowed`);
+    delegatedGate.recordSuccess("todo_write", "control", dec.idempotencyKey);
+  }
+  assert.equal(
+    delegatedGate.getRecordedMutationCount(),
+    0,
+    "idempotentSessionState tools must not consume delegated mutation budget",
+  );
+
+  // Contrast: non-idempotent control tool (ask) still blocks identical duplicate and counts toward budget
+  const askDec1 = delegatedGate.evaluate("ask", "control", { question: "Need decision?" });
+  assert.equal(askDec1.allowed, true);
+  delegatedGate.recordSuccess("ask", "control", askDec1.idempotencyKey);
+  assert.equal(delegatedGate.getRecordedMutationCount(), 1);
+  const askDup = delegatedGate.evaluate("ask", "control", { question: "Need decision?" });
+  assert.equal(askDup.allowed, false);
+  assert.equal(askDup.code, "duplicate_mutation_blocked");
+
+  // Blocked tool formatter translates all new denial codes to Chinese labels
+  const formattedBlocked = formatBlockedToolAttempts([
+    { toolName: "todo_write", code: "coworker_only_tool_forbidden" },
+    { toolName: "ask", code: "duplicate_mutation_blocked" },
+    { toolName: "write_project_file", code: "mutation_budget_exceeded" },
+  ]);
+  assert(formattedBlocked.text.includes("仅限驻场同事调用"));
+  assert(formattedBlocked.text.includes("同一回合重复变更已拦截"));
+  assert(formattedBlocked.text.includes("超出单轮受托变更次数上限"));
+  assert.equal(formattedBlocked.text.includes("duplicate_mutation_blocked"), false);
+
+  // Context telemetry forwards sessionKind/agentType/callerDepth so subagent/scout tool breakdown excludes todo_write & memory_rule_write
+  const dummyTopic = {
+    id: "topic-alpha",
+    title: "Alpha",
+    capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    autoDispatch: false,
+    workspacePath: null,
+    memoryDoc: "",
+    stages: [],
+    createdAt: "2026-12-15T00:00:00.000Z",
+    updatedAt: "2026-12-15T00:00:00.000Z",
+    archivedAt: null,
+  };
+  const subTelemetry = buildContextWindowTelemetry({
+    collected: {
+      current: {
+        kind: "worker",
+        threadId: "sub-1",
+        name: "Scout",
+        sessionKind: "subagent",
+        agentType: "scout",
+        topic: dummyTopic,
+        worker: {
+          id: "sub-1",
+          topicId: "topic-alpha",
+          name: "Scout",
+          sessionKind: "subagent",
+          agentType: "scout",
+          depth: 2,
+          parentThreadId: "w-1",
+          activeSnapshotId: null,
+          allowedPacks: [...CAPABILITY_PACK_IDS],
+          workflowRunId: null,
+          workflowNodeId: null,
+          workerState: "running",
+          lastReceipt: null,
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+          dismissedAt: null,
+        },
+        history: [],
+        hardRules: { global: [], topic: [] },
+        memoryIndex: [],
+        recentCheckpoints: [],
+        hasActiveRun: true,
+        isHumanTurn: false,
+      },
+      peers: [],
+    },
+    env: {},
+    capabilityRegistry: fullReg,
+  });
+  const subToolLabels = subTelemetry.segments.flatMap((seg) => seg.details).map((d) => d.id);
+  assert.equal(subToolLabels.includes("todo_write"), false);
+  assert.equal(subToolLabels.includes("memory_rule_write"), false);
 }
 
 export default async function verifyTodoAndSlashSkillsInvariants() {

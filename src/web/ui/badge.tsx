@@ -40,6 +40,9 @@ const css = /* css */ `
 .ui-bdgc {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
   gap: 5px;
   height: 20px;
   padding: 0 7px;

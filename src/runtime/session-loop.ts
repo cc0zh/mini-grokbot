@@ -45,7 +45,7 @@ export interface RunSessionLoopInput {
   toolExecution?: ToolExecutionMode;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;
   onActivity?: (evt: SessionActivityEvent) => void;
-  onTextDelta?: (delta: string) => void;
+  onTextDelta?: (delta: string, meta?: { readonly reset?: boolean }) => void;
   onThinkingDelta?: (delta: string) => void;
   onToolActivity?: (evt: DeskToolActivityEvent) => void;
   onToolExecution?: (capture: ToolExecutionCapture) => void;
@@ -122,13 +122,15 @@ interface TurnThinkSplitter {
 }
 
 export function createTurnThinkSplitter(callbacks: {
-  onTextDelta?: ((delta: string) => void) | undefined;
+  onTextDelta?: ((delta: string, meta?: { readonly reset?: boolean }) => void) | undefined;
   onThinkingDelta?: ((delta: string) => void) | undefined;
 }): TurnThinkSplitter {
   let phase: "detect_open" | "in_think" | "body" = "detect_open";
   let buf = "";
   let turnBody = "";
   let turnThinking = "";
+  let hasEmittedBodyInPriorTurn = false;
+  let emittedBodyInCurrentTurn = false;
   const allTurnThinkings: string[] = [];
   let firstThinkAt: number | null = null;
   let lastThinkAt: number | null = null;
@@ -146,6 +148,12 @@ export function createTurnThinkSplitter(callbacks: {
     const chunk = turnBody.length === 0 ? rawChunk.replace(/^[\r\n]+/, "") : rawChunk;
     if (!chunk) return;
     turnBody += chunk;
+    const shouldReset = !emittedBodyInCurrentTurn && hasEmittedBodyInPriorTurn;
+    emittedBodyInCurrentTurn = true;
+    if (shouldReset) {
+      callbacks.onTextDelta?.(chunk, { reset: true });
+      return;
+    }
     callbacks.onTextDelta?.(chunk);
   };
 
@@ -170,6 +178,10 @@ export function createTurnThinkSplitter(callbacks: {
 
   return {
     resetTurn() {
+      if (emittedBodyInCurrentTurn) {
+        hasEmittedBodyInPriorTurn = true;
+      }
+      emittedBodyInCurrentTurn = false;
       phase = "detect_open";
       buf = "";
       turnBody = "";

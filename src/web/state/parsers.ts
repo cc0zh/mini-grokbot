@@ -128,12 +128,12 @@ export function parseMessageAttachments(rawText: string): {
 export function stripInternalTaskJargon(text: string): string {
   return stripUntrustedEnvelope(text)
     .replace(/（后台标识[^）]*）/g, "")
-    .replace(/\s*\[TaskID:\s*[^\]]+\]/gi, "")
-    .replace(/\s*TaskID:\s*[a-zA-Z0-9_-]+/gi, "")
-    .replace(/\[(?:ask_[a-zA-Z0-9_-]+)\]\s*/g, "")
+    .replace(/[ \t]*\[TaskID:[ \t]*[^\]]+\]/gi, "")
+    .replace(/[ \t]*TaskID:[ \t]*[a-zA-Z0-9_-]+/gi, "")
+    .replace(/\[(?:ask_[a-zA-Z0-9_-]+)\][ \t]*/g, "")
     .replace(/#ask_[a-zA-Z0-9_-]+/g, "")
-    .replace(/\[receipt\s+#r_[a-zA-Z0-9_-]+\]/gi, "")
-    .replace(/\(\s*#r_[a-zA-Z0-9_-]+\s*\)/g, "")
+    .replace(/\[receipt[ \t]+#r_[a-zA-Z0-9_-]+\]/gi, "")
+    .replace(/\([ \t]*#r_[a-zA-Z0-9_-]+[ \t]*\)/g, "")
     .replace(/#r_[a-zA-Z0-9_-]+/g, "")
     .replace(/\n\n【审批补充要求】/g, "\n\n补充要求：")
     .trim();

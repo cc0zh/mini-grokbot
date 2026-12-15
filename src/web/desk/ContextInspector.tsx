@@ -3,6 +3,7 @@
 import type {
   DeskCreateMemoryBody,
   DeskOpenMemoryMirrorBody,
+  DeskOpenMemoryMirrorResponse,
   DeskTopicView,
   DeskUpdateMemoryBody,
   MemoryItem,
@@ -39,7 +40,9 @@ export interface ContextInspectorProps {
   readonly onUpdateMemory: (id: string, body: DeskUpdateMemoryBody) => Promise<unknown>;
   readonly onPinMemoryAsRule: (id: string) => Promise<unknown>;
   readonly onDeleteMemory: (id: string) => Promise<unknown>;
-  readonly onOpenMemoryMirror: (body: DeskOpenMemoryMirrorBody) => Promise<unknown>;
+  readonly onOpenMemoryMirror: (
+    body: DeskOpenMemoryMirrorBody,
+  ) => Promise<DeskOpenMemoryMirrorResponse>;
 }
 
 export function ContextInspector(props: ContextInspectorProps) {

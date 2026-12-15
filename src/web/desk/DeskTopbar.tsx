@@ -18,6 +18,7 @@ export interface DeskTopbarProps {
   readonly busyActionId: string | null;
   readonly showReturnToSecretary: boolean;
   readonly onReturnToSecretary: () => void;
+  readonly onClearTopic?: (() => void) | undefined;
   readonly onToggleSidebar: () => void;
   readonly onToggleFilesInspector: () => void;
   readonly onToggleMemoryInspector: () => void;
@@ -35,6 +36,7 @@ export function DeskTopbar({
   busyActionId,
   showReturnToSecretary,
   onReturnToSecretary,
+  onClearTopic,
   onToggleSidebar,
   onToggleFilesInspector,
   onToggleMemoryInspector,
@@ -82,23 +84,44 @@ export function DeskTopbar({
           <>
             <h1 className="desk-tb__title">常驻秘书</h1>
             {effectiveTopic ? (
-              <button
-                type="button"
-                onClick={() => onOpenTopicSettings(effectiveTopic.id)}
-                className="desk-tb__crumb"
-              >
-                <span>当前项目：{effectiveTopic.title}</span>
-              </button>
+              <div className="desk-tb__crumb-group">
+                <button
+                  type="button"
+                  title={`当前项目：${effectiveTopic.title}（点击设置）`}
+                  onClick={() => onOpenTopicSettings(effectiveTopic.id)}
+                  className="desk-tb__crumb"
+                >
+                  <span className="desk-tb__crumb-text">当前项目：{effectiveTopic.title}</span>
+                </button>
+                {onClearTopic ? (
+                  <button
+                    type="button"
+                    aria-label="切回全局秘书"
+                    title="切回全局秘书"
+                    data-testid="topbar-clear-topic-btn"
+                    onClick={onClearTopic}
+                    className="desk-tb__crumb-clear"
+                  >
+                    ×
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </>
         ) : (
           <>
             {effectiveTopic ? (
-              <span className="desk-tb__project">{effectiveTopic.title} /</span>
+              <span className="desk-tb__project" title={effectiveTopic.title}>
+                {effectiveTopic.title} /
+              </span>
             ) : null}
-            <h1 className="desk-tb__title">{activeWorker?.name ?? "执行代理"}</h1>
+            <h1 className="desk-tb__title" title={activeWorker?.name ?? "执行代理"}>
+              {activeWorker?.name ?? "执行代理"}
+            </h1>
             {activeWorker ? (
-              <Badge tone="outline">{AGENT_TYPE_LABEL[activeWorker.agentType]}</Badge>
+              <Badge tone="outline" className="desk-tb__agent-badge">
+                {AGENT_TYPE_LABEL[activeWorker.agentType]}
+              </Badge>
             ) : null}
             {workerMeta ? (
               <Badge tone={workerMeta.tone} dot={activeWorker?.workerState === "running"}>
@@ -127,9 +150,12 @@ export function DeskTopbar({
           variant={filesActive ? "secondary" : "ghost"}
           size="sm"
           data-testid="toggle-workspace-btn"
+          aria-label="文件与变更"
+          title="文件与变更"
           aria-pressed={filesActive}
           icon={<Icon name="folder-open" size={13.5} />}
           onClick={onToggleFilesInspector}
+          className="desk-tb__inspector-btn"
         >
           文件与变更
         </Button>
@@ -138,9 +164,12 @@ export function DeskTopbar({
           variant={memoryActive ? "secondary" : "ghost"}
           size="sm"
           data-testid="open-memory-drawer-btn"
+          aria-label="记忆与规则"
+          title="记忆与规则"
           aria-pressed={memoryActive}
           icon={<Icon name="book" size={13.5} />}
           onClick={onToggleMemoryInspector}
+          className="desk-tb__inspector-btn"
         >
           记忆与规则
         </Button>
@@ -151,6 +180,8 @@ export function DeskTopbar({
 
 const css = /* css */ `
 .desk-tb {
+  container-type: inline-size;
+  container-name: topbar;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -159,6 +190,7 @@ const css = /* css */ `
   padding: 0 18px;
   border-bottom: 1px solid var(--border);
   background: var(--aui-canvas);
+  overflow: hidden;
   flex: none;
 }
 .desk-tb__left {
@@ -166,16 +198,23 @@ const css = /* css */ `
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1;
+  overflow: hidden;
+  flex: 1 1 0%;
 }
 .desk-tb__project {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12.5px;
   color: var(--aui-muted);
   white-space: nowrap;
 }
 .desk-tb__title {
   margin: 0;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 44px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -183,29 +222,91 @@ const css = /* css */ `
   font-weight: 600;
   color: var(--aui-ink-strong);
 }
-.desk-tb__crumb {
+.desk-tb__crumb-group {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 240px;
   height: 22px;
-  padding: 0 8px;
-  border: 0;
   border-radius: 5px;
   background: var(--aui-subtle);
+  overflow: hidden;
+}
+.desk-tb__crumb {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
   color: var(--aui-muted);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
+  overflow: hidden;
 }
 .desk-tb__crumb:hover {
   background: var(--aui-subtle-strong);
   color: var(--aui-ink);
 }
+.desk-tb__crumb-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desk-tb__crumb-clear {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--aui-muted);
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+.desk-tb__crumb-clear:hover {
+  background: var(--aui-subtle-strong);
+  color: var(--aui-ink-strong);
+}
 .desk-tb__back {
-  flex: none;
+  flex: 0 0 auto;
   color: var(--aui-muted);
 }
 .desk-tb__right {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+}
+@container topbar (max-width: 560px) {
+  .desk-tb {
+    padding: 0 10px;
+    gap: 8px;
+  }
+  .desk-tb__left {
+    gap: 6px;
+  }
+  .desk-tb__inspector-btn {
+    padding: 0 7px;
+  }
+  .desk-tb__inspector-btn .ui-btnc__label {
+    display: none;
+  }
+  .desk-tb__agent-badge {
+    display: none;
+  }
+}
+@container topbar (max-width: 460px) {
+  .desk-tb__project {
+    display: none;
+  }
+  .desk-tb__crumb-group {
+    max-width: 152px;
+  }
 }
 `;

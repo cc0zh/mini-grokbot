@@ -195,6 +195,7 @@ export interface ResetWorkerExecutionOptions {
   readonly resetAutoRetry?: boolean;
   readonly nextWorkerState?: WorkerState;
   readonly clearQueuedHumanTurns?: boolean;
+  readonly clearTodos?: boolean;
 }
 
 export interface PromoteSnapshotWithWalInput {
@@ -351,6 +352,9 @@ export class DeskStore extends SessionStore {
     }
     if (options.resetAutoRetry) {
       this.mailbox.setAutoRetryCount(workerId, 0);
+    }
+    if (options.clearTodos && (this.tasks.get(workerId)?.todos.length ?? 0) > 0) {
+      this.tasks.update([], workerId, { todos: [] });
     }
     if (options.nextWorkerState) {
       this.updateWorkerState(workerId, options.nextWorkerState);

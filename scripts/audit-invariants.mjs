@@ -12,7 +12,7 @@ const SERVER_PLANES = new Set(["state", "governance", "runtime", "orchestration"
 const ENCODED_COLUMNS = new Map([
   ["topics", new Set(["title"])],
   ["threads", new Set(["handoff_summary"])],
-  ["runs", new Set(["submission_id"])],
+  ["runs", new Set(["submission_id", "failure_detail"])],
   ["messages", new Set(["text", "thinking_text"])],
   ["session_mailbox", new Set(["text"])],
   ["schedules", new Set(["task_prompt"])],

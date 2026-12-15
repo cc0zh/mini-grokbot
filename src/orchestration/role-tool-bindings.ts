@@ -9,6 +9,7 @@ import {
   type InspectReceiptInput,
   mintEpochFenceToken,
   type ReplyWorkerAskInput,
+  type SnapshotSandboxMode,
   type SpawnSubagentInput,
   type TodoWriteInput,
   type ToolHandlerMap,
@@ -33,6 +34,7 @@ import {
   readAgentMemoryOp,
   resolveMemoryTargetTopicId,
   searchAgentMemoryOp,
+  writeTopicRuleForWorkerOp,
 } from "./memory-operations.js";
 import {
   handleReplyWorkerAskOp,
@@ -439,6 +441,7 @@ export function buildDataPlaneToolBindings(
   onAskAccepted: (ask: NonNullable<EmpiricalTurnEvidence["askRequest"]>) => void,
   skillCatalog?: FrozenSkillCatalog,
   activatedGlobalSkillDirs?: Set<string>,
+  sandboxMode?: SnapshotSandboxMode,
 ): { handlers: DataPlaneToolHandlers; toolHandlers: ToolHandlerMap } {
   const workerFence = mintEpochFenceToken(worker.id, turn.epoch);
   const effectiveRootDir = executionRootDir ?? topic.workspacePath;
@@ -470,6 +473,15 @@ export function buildDataPlaneToolBindings(
         id: args.id,
         actorTopicId: worker.topicId,
         executionRootDir: effectiveRootDir,
+      }),
+    memoryRuleWrite: (args) =>
+      writeTopicRuleForWorkerOp(ctx, {
+        fence: workerFence,
+        topicId: topic.id,
+        sandboxMode,
+        originMessageId: turn.inputMessageId,
+        summary: args.summary,
+        ...(args.detail !== undefined ? { detail: args.detail } : {}),
       }),
     inspectReceipt: (args) =>
       inspectReceiptForActor(ctx, {
@@ -591,6 +603,8 @@ export function buildDataPlaneToolBindings(
       handlers.memorySearch(raw as Parameters<DataPlaneToolHandlers["memorySearch"]>[0]),
     memory_read: (raw) =>
       handlers.memoryRead(raw as Parameters<DataPlaneToolHandlers["memoryRead"]>[0]),
+    memory_rule_write: (raw) =>
+      handlers.memoryRuleWrite?.(raw as { summary: string; detail?: string | undefined }),
     inspect_receipt: (raw) => handlers.inspectReceipt?.(raw as InspectReceiptInput),
     activate_skill: (raw) => handlers.activateSkill?.(raw as ActivateSkillInput),
     ask: (raw) => handlers.ask?.(raw as WorkerAskInput),

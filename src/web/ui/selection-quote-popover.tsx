@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./icons.js";
 
 export interface SelectionQuoteDraft {
@@ -89,7 +89,10 @@ function measureVisibleRangeRect(range: Range, zoneEl: HTMLElement): DOMRect | n
   return rect;
 }
 
-function readActiveQuoteTarget(): FloatingQuoteState | null {
+function readActiveQuoteTarget(): {
+  readonly state: FloatingQuoteState;
+  readonly scroller: HTMLElement | null;
+} | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
   const rawText = sel.toString().replace(/\r\n/g, "\n").trim();
@@ -112,15 +115,18 @@ function readActiveQuoteTarget(): FloatingQuoteState | null {
   const left = Math.min(Math.max(rect.left + rect.width / 2, 72), window.innerWidth - 72);
 
   return {
-    top,
-    left,
-    draft: {
-      source,
-      label: formatQuoteLabel(source, filePath, span.startLine, span.endLine),
-      excerpt,
-      ...(filePath ? { filePath } : {}),
-      ...(span.startLine !== undefined ? { startLine: span.startLine } : {}),
-      ...(span.endLine !== undefined ? { endLine: span.endLine } : {}),
+    scroller: zoneEl.closest<HTMLElement>(".desk-scroll"),
+    state: {
+      top,
+      left,
+      draft: {
+        source,
+        label: formatQuoteLabel(source, filePath, span.startLine, span.endLine),
+        excerpt,
+        ...(filePath ? { filePath } : {}),
+        ...(span.startLine !== undefined ? { startLine: span.startLine } : {}),
+        ...(span.endLine !== undefined ? { endLine: span.endLine } : {}),
+      },
     },
   };
 }
@@ -131,26 +137,80 @@ export function SelectionQuotePopover({
   readonly onQuote: (draft: SelectionQuoteDraft) => void;
 }) {
   const [floating, setFloating] = useState<FloatingQuoteState | null>(null);
+  const latchMetaRef = useRef<{
+    scroller: HTMLElement | null;
+    scrollTop: number;
+    lastUserWheelAt: number;
+  }>({ scroller: null, scrollTop: 0, lastUserWheelAt: 0 });
 
-  const syncSelection = useCallback(() => {
-    setFloating(readActiveQuoteTarget());
+  const captureSelection = useCallback(() => {
+    const active = readActiveQuoteTarget();
+    if (!active) return;
+    latchMetaRef.current = {
+      scroller: active.scroller,
+      scrollTop: active.scroller?.scrollTop ?? window.scrollY,
+      lastUserWheelAt: latchMetaRef.current.lastUserWheelAt,
+    };
+    setFloating(active.state);
   }, []);
 
   useEffect(() => {
     const hide = () => setFloating(null);
-    document.addEventListener("mouseup", syncSelection);
-    document.addEventListener("keyup", syncSelection);
-    document.addEventListener("selectionchange", syncSelection);
-    window.addEventListener("scroll", hide, true);
+    const onPointerDown = (e: Event) => {
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest(".ui-sqp")) return;
+      setFloating(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFloating(null);
+    };
+    const onUserScrollIntent = () => {
+      latchMetaRef.current.lastUserWheelAt = Date.now();
+    };
+    const onScroll = () => {
+      const active = readActiveQuoteTarget();
+      if (active) {
+        latchMetaRef.current.scroller = active.scroller;
+        latchMetaRef.current.scrollTop = active.scroller?.scrollTop ?? window.scrollY;
+        setFloating(active.state);
+        return;
+      }
+      const scroller = latchMetaRef.current.scroller;
+      if (scroller && !scroller.isConnected) {
+        setFloating(null);
+        return;
+      }
+      const curTop = scroller?.scrollTop ?? window.scrollY;
+      const delta = Math.abs(curTop - latchMetaRef.current.scrollTop);
+      const userScrolled = Date.now() - latchMetaRef.current.lastUserWheelAt < 350;
+      if (userScrolled || delta >= 8) {
+        setFloating(null);
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("mouseup", captureSelection);
+    document.addEventListener("keyup", captureSelection);
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("selectionchange", captureSelection);
+    window.addEventListener("wheel", onUserScrollIntent, { capture: true, passive: true });
+    window.addEventListener("touchmove", onUserScrollIntent, { capture: true, passive: true });
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", hide);
     return () => {
-      document.removeEventListener("mouseup", syncSelection);
-      document.removeEventListener("keyup", syncSelection);
-      document.removeEventListener("selectionchange", syncSelection);
-      window.removeEventListener("scroll", hide, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("mouseup", captureSelection);
+      document.removeEventListener("keyup", captureSelection);
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("selectionchange", captureSelection);
+      window.removeEventListener("wheel", onUserScrollIntent, true);
+      window.removeEventListener("touchmove", onUserScrollIntent, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", hide);
     };
-  }, [syncSelection]);
+  }, [captureSelection]);
 
   if (!floating) return null;
 

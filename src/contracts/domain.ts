@@ -294,6 +294,7 @@ export const failedRunSchema = z.strictObject({
   status: z.literal(runStatusSchema.enum.failed),
   endedAt: timestamp,
   reason: runFailureSchema,
+  detail: z.string().max(400).optional(),
 });
 export const runSchema = z.discriminatedUnion("status", [
   runningRunSchema,

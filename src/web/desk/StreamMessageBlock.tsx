@@ -11,6 +11,7 @@ import {
   classifyUserMessage,
   extractInternalEnvelopes,
   formatToolReceiptDisplay,
+  normalizeMarkdownTables,
   parseWorkspaceFileRef,
   stripProtocolIds,
 } from "../state/message-formatters.js";
@@ -52,7 +53,7 @@ export interface StreamMessageBlockCallbacks {
   readonly onFetchAttachmentBlob?: ((sha256: string) => Promise<Blob>) | undefined;
 }
 
-function createMarkdownComponents(
+export function createMarkdownComponents(
   topicId: string,
   onInspectFile: StreamMessageBlockCallbacks["onInspectFile"],
 ): Components {
@@ -334,7 +335,10 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
   highlighted,
   callbacks,
 }: {
-  readonly block: Exclude<StreamBlock, { kind: "workflow_run" } | { kind: "settled_choice" }>;
+  readonly block: Exclude<
+    StreamBlock,
+    { kind: "workflow_run" } | { kind: "settled_choice" } | { kind: "run_failure" }
+  >;
   readonly highlighted: boolean;
   readonly callbacks: StreamMessageBlockCallbacks;
 }) {
@@ -450,7 +454,7 @@ export const StreamMessageBlock = memo(function StreamMessageBlock({
 
       <div data-quote-zone="stream" className="desk-prose">
         <Markdown components={mdComponents} remarkPlugins={[remarkGfm, remarkBreaks]}>
-          {stripProtocolIds(assistantExtracted.mainText)}
+          {normalizeMarkdownTables(stripProtocolIds(assistantExtracted.mainText))}
         </Markdown>
       </div>
 

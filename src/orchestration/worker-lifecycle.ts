@@ -31,6 +31,7 @@ interface WorkerLifecyclePolicy {
   readonly nextWorkerState: WorkerState | null;
   readonly resetAutoRetry: boolean;
   readonly clearQueuedHumanTurns: boolean;
+  readonly clearTodos: boolean;
   readonly cascadeChildren: boolean;
   readonly dismissAttentionTypes: readonly AttentionItemType[];
   readonly dropOwnedSnapshots: boolean;
@@ -72,6 +73,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "paused",
     resetAutoRetry: false,
     clearQueuedHumanTurns: true,
+    clearTodos: false,
     cascadeChildren: true,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -85,6 +87,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "paused",
     resetAutoRetry: true,
     clearQueuedHumanTurns: true,
+    clearTodos: true,
     cascadeChildren: true,
     dismissAttentionTypes: ALL_WORKER_ATTENTION_TYPES,
     dropOwnedSnapshots: true,
@@ -98,6 +101,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "paused",
     resetAutoRetry: true,
     clearQueuedHumanTurns: true,
+    clearTodos: true,
     cascadeChildren: true,
     dismissAttentionTypes: ALL_WORKER_ATTENTION_TYPES,
     dropOwnedSnapshots: true,
@@ -111,6 +115,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: null,
     resetAutoRetry: false,
     clearQueuedHumanTurns: false,
+    clearTodos: false,
     cascadeChildren: false,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -124,6 +129,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: null,
     resetAutoRetry: true,
     clearQueuedHumanTurns: true,
+    clearTodos: true,
     cascadeChildren: false,
     dismissAttentionTypes: REWIND_AND_SETTLE_ATTENTION_TYPES,
     dropOwnedSnapshots: false,
@@ -137,6 +143,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "paused",
     resetAutoRetry: true,
     clearQueuedHumanTurns: true,
+    clearTodos: true,
     cascadeChildren: false,
     dismissAttentionTypes: REWIND_AND_SETTLE_ATTENTION_TYPES,
     dropOwnedSnapshots: false,
@@ -150,6 +157,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "running",
     resetAutoRetry: true,
     clearQueuedHumanTurns: false,
+    clearTodos: false,
     cascadeChildren: false,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -163,6 +171,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: null,
     resetAutoRetry: false,
     clearQueuedHumanTurns: true,
+    clearTodos: false,
     cascadeChildren: false,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -176,6 +185,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: null,
     resetAutoRetry: false,
     clearQueuedHumanTurns: false,
+    clearTodos: false,
     cascadeChildren: false,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -189,6 +199,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "paused",
     resetAutoRetry: true,
     clearQueuedHumanTurns: true,
+    clearTodos: false,
     cascadeChildren: true,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -202,6 +213,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     nextWorkerState: "paused",
     resetAutoRetry: true,
     clearQueuedHumanTurns: true,
+    clearTodos: false,
     cascadeChildren: true,
     dismissAttentionTypes: [],
     dropOwnedSnapshots: false,
@@ -235,6 +247,7 @@ function resetSingleThreadByPolicyInTx(
     ...(policy.resetAutoRetry ? { resetAutoRetry: true } : {}),
     ...(policy.nextWorkerState ? { nextWorkerState: policy.nextWorkerState } : {}),
     ...(policy.clearQueuedHumanTurns ? { clearQueuedHumanTurns: true } : {}),
+    ...(policy.clearTodos ? { clearTodos: true } : {}),
   });
 }
 
