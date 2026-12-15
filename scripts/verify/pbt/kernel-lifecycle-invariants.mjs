@@ -427,7 +427,11 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
           blockedToolAttempts: [],
           childDispatches: [],
           createdAttentionId: null,
-          humanAskEscalation: { askId: "ask_1234", question: "Q", options: ["A", "B"] },
+          humanAskEscalation: {
+            askId: "ask_1234",
+            question: "Q",
+            options: ["A", "B"],
+          },
         },
         "2026-12-14T00:00:00.000Z",
       );
@@ -1401,6 +1405,127 @@ function verifyWindowsCmdShimProgressHandoffAndAnomalyPrecision() {
   }
 }
 
+function verifyScheduleExternalDigestsPolicyInvariants() {
+  const baseInput = {
+    schedule: {
+      topicId: "topic-ext-1",
+      workerSessionId: "worker-patrol-1",
+      taskPrompt: "check external sources",
+      updatedAt: "2026-12-16T00:00:00.000Z",
+    },
+    topicTitle: "External Probe Topic",
+    rules: [{ source: "owner", summary: "rule-a" }],
+    experiences: [{ source: "owner", summary: "exp-a" }],
+    workers: [
+      {
+        id: "worker-patrol-1",
+        workerState: "done",
+        lastReceipt: { summary: "self ignored" },
+      },
+      {
+        id: "worker-other-2",
+        workerState: "done",
+        lastReceipt: { summary: "peer kept" },
+      },
+    ],
+    workspaceDigest: "ws-sha-1",
+  };
+
+  // 1. Omitted / null / empty / blank-only externalDigests must produce byte-identical legacy output
+  const baselineJson = SchedulePolicy.serializeDigestInput(baseInput);
+  assert.equal("externalDigests" in JSON.parse(baselineJson), false);
+  for (const emptyVariant of [
+    undefined,
+    null,
+    {},
+    {
+      "": "val",
+      "   ": "val2",
+      validKey: "",
+      blankVal: "  \t\n ",
+      nilVal: null,
+      undefVal: undefined,
+    },
+  ]) {
+    const out = SchedulePolicy.serializeDigestInput({
+      ...baseInput,
+      externalDigests: emptyVariant,
+    });
+    assert.equal(
+      out,
+      baselineJson,
+      "empty/blank externalDigests must omit field for 100% legacy last_digest_hash compatibility",
+    );
+  }
+
+  // 2. UTF-16 code-unit ordering (never localeCompare and never V8 numeric index reordering)
+  const utf16Sample = {
+    a: "va",
+    Z: "vZ",
+    2: "v2",
+    10: "v10",
+    "\u00e9": "ve-acute",
+    z: "vz",
+    "!head": "vhead",
+  };
+  const parsedUtf16 = JSON.parse(
+    SchedulePolicy.serializeDigestInput({
+      ...baseInput,
+      externalDigests: utf16Sample,
+    }),
+  );
+  assert.deepEqual(parsedUtf16.externalDigests, [
+    ["!head", "vhead"],
+    ["10", "v10"],
+    ["2", "v2"],
+    ["Z", "vZ"],
+    ["a", "va"],
+    ["z", "vz"],
+    ["\u00e9", "ve-acute"],
+  ]);
+
+  // 3. Permutations & trim-collision convergence (largest raw UTF-16 code-unit key with non-empty value wins)
+  // Raw keys trimming to "probe": " probe" (0x20...) < "probe" (0x70...) < "probe " (0x70..., len 6) < "probe\t" (0x70..., 0x09 vs 0x20: 0x09 < 0x20!)
+  // Note: "probe\t" (char 5 = 0x09) < "probe " (char 5 = 0x20), while "probe\u00a0" (char 5 = 0xa0, trimmed by .trim()) > "probe "!
+  // And an even larger raw key "probe\u2003" with blank value "   " must be filtered out before convergence.
+  const collisionEntries = [
+    [" probe ", "from-leading-space"],
+    ["probe", "from-exact"],
+    ["probe\t", "from-tab"],
+    ["probe ", "from-trailing-space"],
+    ["probe\u2003", "   "],
+    ["other", "  keep-trimmed-val  "],
+  ];
+
+  runProperty(
+    "schedule-external-digests-permutation-and-trim-collision-determinism",
+    24,
+    (rng) => {
+      const shuffled = [...collisionEntries];
+      for (let i = shuffled.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = shuffled[i];
+        shuffled[i] = shuffled[j];
+        shuffled[j] = tmp;
+      }
+      return shuffled;
+    },
+    (shuffled) => {
+      const dict = {};
+      for (const [k, v] of shuffled) dict[k] = v;
+      const serialized = SchedulePolicy.serializeDigestInput({
+        ...baseInput,
+        externalDigests: dict,
+      });
+      const parsed = JSON.parse(serialized);
+      assert.deepEqual(parsed.externalDigests, [
+        ["other", "keep-trimmed-val"],
+        ["probe", "from-trailing-space"],
+      ]);
+    },
+  );
+}
+
 export default async function verifyKernelLifecycleInvariants() {
   verifyTurnKernelPureReducers();
   verifyFailureLivenessAttentionAndSchedulePolicies();
@@ -1408,4 +1533,5 @@ export default async function verifyKernelLifecycleInvariants() {
   verifyMidTurnCompleteMediationFencing();
   verifyUnifiedWorkerResetCancelsAskRelaysAcrossAllPaths();
   verifyWindowsCmdShimProgressHandoffAndAnomalyPrecision();
+  verifyScheduleExternalDigestsPolicyInvariants();
 }

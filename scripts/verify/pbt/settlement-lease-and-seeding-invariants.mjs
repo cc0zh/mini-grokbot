@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CHAIN_TIMEOUT_MS,
+  DEFAULT_IDLE_MODEL_MS,
   RUN_LEASE_MS,
   RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
@@ -184,8 +185,9 @@ function verifyProgressLeasedWatchdogInvariants() {
   assert.equal(RUN_TIMEOUT_MS, 240_000);
   assert.equal(RUN_MAX_TIMEOUT_MS, 900_000);
   assert.equal(CHAIN_TIMEOUT_MS, 1_200_000);
+  assert.equal(DEFAULT_IDLE_MODEL_MS, 120_000);
   assert.deepEqual(LivenessPolicy.table.idleWindowMs, {
-    idle_model: 45_000,
+    idle_model: 120_000,
     idle_text: 30_000,
     idle_tool: 25_000,
   });
@@ -622,7 +624,14 @@ function verifySinglePathWorkflowAndWriteScopeInvariants() {
             onFail: "escalate",
           },
         ],
-        edges: [{ kind: "next", edgeId: "e1", fromNodeId: "impl", toNodeId: "verify" }],
+        edges: [
+          {
+            kind: "next",
+            edgeId: "e1",
+            fromNodeId: "impl",
+            toNodeId: "verify",
+          },
+        ],
       };
       const snapId = `snap-win-${s.idx}`;
       const advVerify = WorkflowKernel.advanceAfterNode({
@@ -716,7 +725,15 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
 
   const failedOutcome = SettlementPolicy.resolveVerificationOutcome({
     changedFiles: ["src/app.ts"],
-    scriptRuns: [{ command: "npm", args: ["test"], ok: false, exitCode: 1, timedOut: false }],
+    scriptRuns: [
+      {
+        command: "npm",
+        args: ["test"],
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+      },
+    ],
   });
   assert.equal(failedOutcome.verificationStatus, "failed");
 
@@ -864,7 +881,11 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
     nowMs: 1_000,
   });
   // Turn 1: 3 parallel failing tool calls count as failureStreak = 1
-  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 1_100 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "turn_start",
+    cause: "model",
+    nowMs: 1_100,
+  }).state;
   for (let i = 0; i < 3; i += 1) {
     st = LivenessPolicy.reduce(st, {
       type: "tool_execution_end",
@@ -876,7 +897,11 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
       nowMs: 1_200 + i,
     }).state;
   }
-  st = LivenessPolicy.reduce(st, { type: "turn_end", cause: "model", nowMs: 1_300 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "turn_end",
+    cause: "model",
+    nowMs: 1_300,
+  }).state;
   assert.equal(
     st.failureStreak,
     1,
@@ -885,7 +910,11 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
   assert.equal(st.totalToolErrors, 3);
 
   // Turn 2: failing
-  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 1_400 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "turn_start",
+    cause: "model",
+    nowMs: 1_400,
+  }).state;
   st = LivenessPolicy.reduce(st, {
     type: "tool_execution_end",
     cause: "tool",
@@ -895,11 +924,19 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
     observationHash: "obs-t2",
     nowMs: 1_500,
   }).state;
-  st = LivenessPolicy.reduce(st, { type: "turn_end", cause: "model", nowMs: 1_600 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "turn_end",
+    cause: "model",
+    nowMs: 1_600,
+  }).state;
   assert.equal(st.failureStreak, 2);
 
   // Turn 3: warns at streak 3
-  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 1_700 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "turn_start",
+    cause: "model",
+    nowMs: 1_700,
+  }).state;
   const warnStep = LivenessPolicy.reduce(st, {
     type: "tool_execution_end",
     cause: "tool",
@@ -920,7 +957,11 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
   }).state;
 
   // Turn 4: aborts at streak 4
-  st = LivenessPolicy.reduce(st, { type: "turn_start", cause: "model", nowMs: 2_000 }).state;
+  st = LivenessPolicy.reduce(st, {
+    type: "turn_start",
+    cause: "model",
+    nowMs: 2_000,
+  }).state;
   const abortStep = LivenessPolicy.reduce(st, {
     type: "tool_execution_end",
     cause: "tool",

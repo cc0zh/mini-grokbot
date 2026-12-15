@@ -48,6 +48,7 @@ export function mintEpochFenceToken(threadId: string, expectedEpoch: number): Ep
   return Object.freeze({ threadId, expectedEpoch }) as EpochFenceToken;
 }
 
+export const DEFAULT_IDLE_MODEL_MS = 120_000;
 export const RUN_LEASE_MS = 240_000;
 export const RUN_TIMEOUT_MS = RUN_LEASE_MS;
 export const RUN_MAX_TIMEOUT_MS = 900_000;
@@ -145,7 +146,8 @@ export type SessionActivityKind =
   | "thinking_start"
   | "thinking_delta"
   | "toolcall_start"
-  | "toolcall_delta";
+  | "toolcall_delta"
+  | "stream_keepalive";
 export type SessionProgressCause = "model" | "text" | "tool";
 export type SessionActivityType = SessionActivityKind;
 

@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { TOOL_OUTPUT_SPILL_REL_DIR } from "../contracts/index.js";
 import { isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
-import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
+import { createWorkspaceIgnoreMatcher, isMandatoryWorkspaceIgnored } from "./workspace-ignore.js";
 
 const MAX_SEARCH_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_DEPTH = 10;
@@ -45,13 +46,25 @@ function resolveSearchTarget(
   rootDir: string,
   subPath?: string,
 ):
-  | { ok: true; rootReal: string; targetAbs: string; relPrefix: string; isFile: boolean }
+  | {
+      ok: true;
+      rootReal: string;
+      targetAbs: string;
+      relPrefix: string;
+      isFile: boolean;
+    }
   | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
   if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
   const rootReal = realpathSync(rootDir);
   const trimmed = subPath?.trim();
   if (!trimmed || trimmed === "." || trimmed === "./") {
-    return { ok: true, rootReal, targetAbs: rootReal, relPrefix: "", isFile: false };
+    return {
+      ok: true,
+      rootReal,
+      targetAbs: rootReal,
+      relPrefix: "",
+      isFile: false,
+    };
   }
   const resolved = resolveSafeWorkspacePath(rootDir, trimmed);
   if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
@@ -66,8 +79,19 @@ function resolveSearchTarget(
   };
 }
 
+function isExplicitToolOutputSpillTarget(relPrefix: string): boolean {
+  return (
+    relPrefix === TOOL_OUTPUT_SPILL_REL_DIR || relPrefix.startsWith(`${TOOL_OUTPUT_SPILL_REL_DIR}/`)
+  );
+}
+
 function walkWorkspaceFiles(
-  target: { rootReal: string; targetAbs: string; relPrefix: string; isFile: boolean },
+  target: {
+    rootReal: string;
+    targetAbs: string;
+    relPrefix: string;
+    isFile: boolean;
+  },
   visitFile: (absPath: string, relPath: string, size: number, mtimeMs: number) => boolean,
 ): void {
   if (target.isFile) {
@@ -76,7 +100,8 @@ function walkWorkspaceFiles(
       visitFile(target.targetAbs, target.relPrefix, st.size, Math.round(st.mtimeMs));
     return;
   }
-  const ignoreMatcher = createWorkspaceIgnoreMatcher(target.rootReal);
+  const allowSpillDir = isExplicitToolOutputSpillTarget(target.relPrefix);
+  const ignoreMatcher = allowSpillDir ? null : createWorkspaceIgnoreMatcher(target.rootReal);
   let stopped = false;
   const walk = (dirAbs: string, relPrefix: string, depth: number) => {
     if (stopped || depth > MAX_SEARCH_DEPTH) return;
@@ -93,7 +118,10 @@ function walkWorkspaceFiles(
         continue;
       }
       const isDir = st.isDirectory();
-      if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
+      const ignored = ignoreMatcher
+        ? ignoreMatcher.isIgnored(relPath, isDir)
+        : isMandatoryWorkspaceIgnored(dirent.name, isDir);
+      if (ignored) continue;
       if (isDir) walk(fullAbs, relPath, depth + 1);
       else if (st.isFile()) {
         if (!visitFile(fullAbs, relPath, st.size, Math.round(st.mtimeMs))) stopped = true;
@@ -113,7 +141,11 @@ export function grepWorkspaceFiles(
     maxResults?: number;
   },
 ):
-  | { ok: true; matches: Array<{ path: string; line: number; text: string }>; truncated: boolean }
+  | {
+      ok: true;
+      matches: Array<{ path: string; line: number; text: string }>;
+      truncated: boolean;
+    }
   | {
       ok: false;
       code: WorkspacePathErrorCode | "file_not_found" | "invalid_pattern";
@@ -172,7 +204,11 @@ export function findWorkspaceFiles(
   rootDir: string,
   input: { pattern?: string; path?: string; maxResults?: number },
 ):
-  | { ok: true; files: Array<{ path: string; size: number; mtimeMs: number }>; truncated: boolean }
+  | {
+      ok: true;
+      files: Array<{ path: string; size: number; mtimeMs: number }>;
+      truncated: boolean;
+    }
   | { ok: false; code: WorkspacePathErrorCode | "file_not_found" } {
   const target = resolveSearchTarget(rootDir, input.path);
   if (!target.ok) return target;
