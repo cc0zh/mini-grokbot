@@ -1,6 +1,6 @@
 # Mini-Grokbot · 声明式事务工作流与分形多模态快照树架构设计 (`WORKFLOW_SNAPSHOT_DESIGN.md`)
 
-> **基线锚点**：基于 `943884f`（7-Plane 架构、`TOOL_CATALOG` 单一事实源、CAS `tool_receipts`、冻结 `TurnKernel` 与 `STRICT` `worker_ask_relays`）。
+> **基线锚点**：基于 `943884f` 立项设计；Slice 1–4 已全部合入 `main`（并随新记忆 V0 与生命周期扇入门禁持续演进；第 6 节早期规划组件名 `StageLoopView` / `StageNodeDrawer` / `FilePreviewPane` / `AttentionRail` 已在前端重构中收敛为 `InlineWorkflowBlock`、`ContextInspector`（`WorkspaceFilesPane` / `WorkspacePreviewViews`）、`InlineChoiceCards`（`ActiveChoiceRail`）与 `DecisionInbox`，现行实时架构见 [`docs/ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md)）。
 > **文档用途**：作为系统架构规范、论文核心机制形式化定义及后续 4 个垂直 Slice 的编码实施蓝图。编码实现须严格遵守根目录 [`AGENTS.md`](../AGENTS.md)、[`PRODUCT.md`](../PRODUCT.md)、[`DESIGN.md`](../DESIGN.md) 与 [`docs/ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md) 中的全部机器门禁。
 
 ---
