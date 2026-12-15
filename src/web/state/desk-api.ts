@@ -61,6 +61,9 @@ import {
   scheduleSchema,
   sessionHandoffResultSchema,
 } from "../../contracts/index.js";
+import { type DeskSseCursor, evaluateSseCursorFrame } from "./web-projection-kernel.js";
+
+export type { DeskSseCursor };
 
 export type DeskRewindPreview = z.infer<typeof deskRewindCheckpointPreviewSchema>;
 export type BrowseDirectoriesResult = z.infer<typeof deskBrowseDirectoriesResponseSchema>;
@@ -82,7 +85,12 @@ export type DeskUpdateTopicPatch = {
 
 export interface DeskEventStreamHandlers {
   onUpdated: (evt: DeskSseUpdatedData) => void;
-  onResyncRequired?: () => void;
+  getCursor?: () => DeskSseCursor | null;
+  onResyncRequired?: () =>
+    | Promise<DeskSseCursor | null | undefined>
+    | DeskSseCursor
+    | null
+    | undefined;
   onRunStarted?: (evt: DeskSseRunStartedData) => void;
   onTextDelta?: (evt: DeskSseTextDeltaData) => void;
   onThinkingDelta?: (evt: DeskSseThinkingDeltaData) => void;
@@ -159,19 +167,25 @@ async function consumeSseResponse(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   handlers: DeskEventStreamHandlers,
-  onCursorId: (lastId: string) => void,
-): Promise<void> {
+  cursorState: { applied: DeskSseCursor | null },
+): Promise<"eof" | "cursor_reset"> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let eventName = "message";
+  let frameId: string | null = null;
   let dataLines: string[] = [];
 
   const flushEvent = () => {
     if (dataLines.length > 0) {
-      dispatchParsedSseFrame(eventName, dataLines.join("\n"), handlers);
+      const check = evaluateSseCursorFrame(cursorState.applied, frameId);
+      if (check.accept) {
+        cursorState.applied = check.nextApplied;
+        dispatchParsedSseFrame(eventName, dataLines.join("\n"), handlers);
+      }
     }
     eventName = "message";
+    frameId = null;
     dataLines = [];
   };
 
@@ -186,10 +200,10 @@ async function consumeSseResponse(
         if (line === "") {
           flushEvent();
         } else if (line.startsWith(":")) {
-          if (line.includes("event_cursor_reset")) handlers.onResyncRequired?.();
+          if (line.includes("event_cursor_reset")) return "cursor_reset";
         } else if (line.startsWith("id:")) {
           const nextId = line.slice(3).trim();
-          if (nextId) onCursorId(nextId);
+          if (nextId) frameId = nextId;
         } else if (line.startsWith("event:")) {
           eventName = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
@@ -197,6 +211,7 @@ async function consumeSseResponse(
         }
       }
     }
+    return "eof";
   } finally {
     reader.releaseLock();
   }
@@ -516,27 +531,43 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         }),
       });
     },
-    subscribeEvents(
-      handlers: DeskEventStreamHandlers,
-      initialCursor?: { eventCursor: number; eventEpoch: string },
-    ): () => void {
+    subscribeEvents(handlers: DeskEventStreamHandlers, initialCursor?: DeskSseCursor): () => void {
       const controller = new AbortController();
-      let lastEventId = initialCursor
-        ? `${initialCursor.eventEpoch}:${initialCursor.eventCursor}`
-        : "";
+      const cursorState: { applied: DeskSseCursor | null } = {
+        applied: initialCursor ?? handlers.getCursor?.() ?? null,
+      };
+      const formatHeader = (c: DeskSseCursor | null): string =>
+        c ? `${c.eventEpoch}:${c.eventCursor}` : "";
+      const performResync = async () => {
+        cursorState.applied = null;
+        const fresh = await handlers.onResyncRequired?.();
+        cursorState.applied = fresh ?? handlers.getCursor?.() ?? null;
+      };
 
       const connectLoop = async () => {
+        let attempts = 0;
         while (!controller.signal.aborted) {
           try {
+            if (!cursorState.applied) {
+              const latest = handlers.getCursor?.() ?? null;
+              if (latest) cursorState.applied = latest;
+            }
+            if (attempts > 0 && !cursorState.applied) {
+              await performResync();
+            }
+            attempts += 1;
             const headers: Record<string, string> = { authorization: authHeader };
+            const lastEventId = formatHeader(cursorState.applied);
             if (lastEventId) headers["last-event-id"] = lastEventId;
             const res = await request("/api/v1/desk/events", {
               headers,
               signal: controller.signal,
             });
             if (res.status === 409) {
-              lastEventId = "";
-              handlers.onResyncRequired?.();
+              await performResync();
+              if (!cursorState.applied && !controller.signal.aborted) {
+                await new Promise((r) => window.setTimeout(r, 1200));
+              }
               continue;
             }
             if (!res.ok || !res.body) {
@@ -544,9 +575,15 @@ export function createDeskApi(request: typeof fetch, credential: string) {
               await new Promise((r) => window.setTimeout(r, 1200));
               continue;
             }
-            await consumeSseResponse(res.body, controller.signal, handlers, (nextId) => {
-              lastEventId = nextId;
-            });
+            const outcome = await consumeSseResponse(
+              res.body,
+              controller.signal,
+              handlers,
+              cursorState,
+            );
+            if (outcome === "cursor_reset" && !controller.signal.aborted) {
+              await performResync();
+            }
           } catch {
             if (controller.signal.aborted) return;
             await new Promise((r) => window.setTimeout(r, 1200));

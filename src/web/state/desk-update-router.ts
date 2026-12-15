@@ -9,6 +9,7 @@ import type {
 } from "../../contracts/index.js";
 import type { DeskSseUpdatedData } from "./desk-api.js";
 import type { SettledChoiceRecord, StreamBlock } from "./desk-view-model.js";
+import { mergeWorkflowRuns } from "./web-projection-kernel.js";
 
 export interface DeskUpdatePlan {
   readonly refreshMemory: boolean;
@@ -98,34 +99,48 @@ export function findWorkerById(
   return null;
 }
 
+export function collectSyncAuxTopicIds(
+  topics: readonly DeskTopicView[],
+  validThread: string,
+  topicToLoad: string,
+  isResync: boolean,
+): string[] {
+  const auxTopics: string[] = topicToLoad ? [topicToLoad] : [];
+  for (const t of topics) {
+    if (t.id === topicToLoad) continue;
+    const include = isResync
+      ? !t.archivedAt
+      : (validThread === "secretary" && !t.archivedAt) || t.workflowRuns.length > 0;
+    if (include) auxTopics.push(t.id);
+  }
+  return auxTopics;
+}
+
 export function collectVisibleWorkflows(
   activeThreadId: string,
   topics: readonly DeskTopicView[],
   effectiveTopic: DeskTopicView | null,
-  workflowsByTopic: Readonly<Record<string, WorkflowRunSummary[]>>,
+  workflowsByTopic: Readonly<Record<string, readonly WorkflowRunSummary[]>>,
 ): readonly WorkflowRunSummary[] {
-  const byId = new Map<string, WorkflowRunSummary>();
-  const addRuns = (runs: readonly WorkflowRunSummary[]) => {
-    for (const r of runs) byId.set(r.id, r);
-  };
+  let acc: WorkflowRunSummary[] = [];
   if (activeThreadId === "secretary") {
     for (const t of topics) {
       if (t.archivedAt) continue;
-      addRuns(t.workflowRuns);
-      addRuns(workflowsByTopic[t.id] ?? []);
+      acc = mergeWorkflowRuns(acc, t.workflowRuns);
+      acc = mergeWorkflowRuns(acc, workflowsByTopic[t.id] ?? []);
     }
   } else if (effectiveTopic) {
-    addRuns(effectiveTopic.workflowRuns);
-    addRuns(workflowsByTopic[effectiveTopic.id] ?? []);
+    acc = mergeWorkflowRuns(acc, effectiveTopic.workflowRuns);
+    acc = mergeWorkflowRuns(acc, workflowsByTopic[effectiveTopic.id] ?? []);
   }
-  return [...byId.values()];
+  return acc;
 }
 
 export function collectVisibleCheckpoints(
   activeThreadId: string,
   topics: readonly DeskTopicView[],
   effectiveTopicId: string,
-  checkpointsByTopic: Readonly<Record<string, Checkpoint[]>>,
+  checkpointsByTopic: Readonly<Record<string, readonly Checkpoint[]>>,
 ): readonly Checkpoint[] {
   if (activeThreadId === "secretary") {
     const all: Checkpoint[] = [];
@@ -308,4 +323,57 @@ export function composeMessageWithQuotes(
     return `> [${q.label}]\n${quotedLines}`;
   });
   return cleanInstr ? `${blocks.join("\n\n")}\n\n${cleanInstr}` : blocks.join("\n\n");
+}
+
+function pickShortcutTarget(
+  items: readonly AttentionItem[],
+  focusedItemId: string | null,
+  customNoteById: Readonly<Record<string, string>>,
+): AttentionItem | null {
+  const focused = focusedItemId ? items.find((it) => it.id === focusedItemId) : undefined;
+  if (focused && focused.type !== "NEED_DECISION") return null;
+  const target = focused ?? items.find((it) => it.type === "NEED_DECISION");
+  if (!target) return null;
+  return (customNoteById[target.id] ?? "").trim() ? null : target;
+}
+
+const IGNORED_ENTER_TAGS = new Set(["BUTTON", "A", "TEXTAREA"]);
+
+export function resolveChoiceShortcutAction(params: {
+  readonly items: readonly AttentionItem[];
+  readonly focusedItemId: string | null;
+  readonly composerDraftEmpty: boolean;
+  readonly busyActionId: string | null;
+  readonly selectedOptById: Readonly<Record<string, string>>;
+  readonly customNoteById: Readonly<Record<string, string>>;
+  readonly key: string;
+  readonly targetTagName: string | null;
+  readonly recommendedIndexResolver: (
+    options: readonly string[],
+    suggestedAction?: unknown,
+  ) => number;
+}): {
+  readonly item: AttentionItem;
+  readonly decision: "resolve";
+  readonly note: string;
+} | null {
+  if (!params.composerDraftEmpty || params.busyActionId !== null) return null;
+  const target = pickShortcutTarget(params.items, params.focusedItemId, params.customNoteById);
+  if (!target) return null;
+
+  const payload = target.payload as { options?: unknown; suggestedAction?: unknown };
+  const options = Array.isArray(payload.options)
+    ? payload.options.filter(
+        (o: unknown): o is string => typeof o === "string" && o.trim().length > 0,
+      )
+    : [];
+  if (params.key >= "1" && params.key <= "9") {
+    const picked = options[Number(params.key) - 1];
+    return picked ? { item: target, decision: "resolve", note: picked } : null;
+  }
+  if (params.key !== "Enter" || IGNORED_ENTER_TAGS.has(params.targetTagName ?? "")) return null;
+  const defaultIdx = Math.max(params.recommendedIndexResolver(options, payload.suggestedAction), 0);
+  const stored = params.selectedOptById[target.id];
+  const selectedOpt = stored && options.includes(stored) ? stored : (options[defaultIdx] ?? "");
+  return selectedOpt ? { item: target, decision: "resolve", note: selectedOpt } : null;
 }

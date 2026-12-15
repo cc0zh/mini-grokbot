@@ -2,7 +2,9 @@ import {
   MAX_IMAGE_DIMENSION,
   MAX_IMAGE_PIXELS,
   MAX_IMAGE_RAW_BYTES,
+  MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
+  SHA256_HEX_REGEX,
 } from "../../contracts/index.js";
 
 export interface NormalizedBrowserImage {
@@ -192,4 +194,85 @@ export async function normalizeBrowserImageFile(file: File): Promise<NormalizedB
   } finally {
     bitmap.close();
   }
+}
+
+export interface AttachmentSlotBase {
+  readonly localId: string;
+  readonly previewUrl: string;
+  readonly status: "uploading" | "ready";
+  readonly sha256: string | null;
+}
+
+export function dedupeAttachmentShas(
+  shas: readonly string[],
+  maxCount = MAX_MESSAGE_ATTACHMENTS,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of shas) {
+    const sha = raw.trim().toLowerCase();
+    if (!SHA256_HEX_REGEX.test(sha) || seen.has(sha)) continue;
+    seen.add(sha);
+    out.push(sha);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function reconcileAttachmentSlotUpdate<T extends AttachmentSlotBase>(
+  slots: readonly T[],
+  localId: string,
+  updated: T,
+): { readonly nextSlots: T[]; readonly removedPreviewUrls: readonly string[] } {
+  const selfIdx = slots.findIndex((s) => s.localId === localId);
+  if (selfIdx < 0) return { nextSlots: [...slots], removedPreviewUrls: [] };
+
+  const sha = updated.sha256?.toLowerCase() ?? null;
+  if (!sha) {
+    return {
+      nextSlots: slots.map((s) => (s.localId === localId ? updated : s)),
+      removedPreviewUrls: [],
+    };
+  }
+
+  const dupIdx = slots.findIndex((s, i) => i !== selfIdx && s.sha256?.toLowerCase() === sha);
+  if (dupIdx < 0) {
+    return {
+      nextSlots: slots.map((s) => (s.localId === localId ? updated : s)),
+      removedPreviewUrls: [],
+    };
+  }
+
+  // Keep the earliest slot index in user input order; drop & revoke the later duplicate.
+  const keepSelf = selfIdx < dupIdx;
+  const dupSlot = slots[dupIdx];
+  const removedPreviewUrls: string[] = [];
+  if (keepSelf) {
+    if (dupSlot?.previewUrl) removedPreviewUrls.push(dupSlot.previewUrl);
+    return {
+      nextSlots: slots
+        .filter((_, i) => i !== dupIdx)
+        .map((s) => (s.localId === localId ? updated : s)),
+      removedPreviewUrls,
+    };
+  }
+  if (updated.previewUrl) removedPreviewUrls.push(updated.previewUrl);
+  return {
+    nextSlots: slots.filter((_, i) => i !== selfIdx),
+    removedPreviewUrls,
+  };
+}
+
+export async function computeBufferSha256Hex(bytes: Uint8Array): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await subtle.digest("SHA-256", copy);
+  const view = new Uint8Array(digest);
+  let hex = "";
+  for (const b of view) {
+    hex += b.toString(16).padStart(2, "0");
+  }
+  return hex;
 }

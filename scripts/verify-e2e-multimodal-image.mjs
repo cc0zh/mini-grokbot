@@ -22,7 +22,7 @@ import { startChild, stopChild } from "./verify/server-process.mjs";
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const { buildRequested, runCheck, snap, printSummary, hasFailures } = await createE2eContext({
   rootDir,
-  totalChecks: 4,
+  totalChecks: 5,
   title: "E2E Multimodal Image Loop Summary",
 });
 
@@ -439,6 +439,104 @@ try {
         roDb.close();
       }
       return `lightbox natural 2000x1125 verified + coworker card + slim SQLite receipt (<512B)`;
+    },
+  );
+
+  await runCheck(
+    "5",
+    "Multi-image batch (4 unique + CAS duplicate) preserves order, deduplicates, and enforces cap=4",
+    async () => {
+      await page.getByTestId("nav-secretary").click();
+      await page.waitForSelector('[data-testid="stream-timeline"][data-session-id="secretary"]', {
+        timeout: 10_000,
+      });
+
+      // Synthesize 5 files: [largeA(2200x1200), dupA(2200x1200), smallB(48x48), smallC(64x64), smallD(80x80)]
+      // Expected after CAS dedup & order preservation: 4 unique slots in order [2000×1091, 48×48, 64×64, 80×80]
+      await page.evaluate(async () => {
+        const makePngFile = async (w, h, color, name) => {
+          const c = document.createElement("canvas");
+          c.width = w;
+          c.height = h;
+          const g = c.getContext("2d");
+          if (!g) throw new Error("no 2d context");
+          g.fillStyle = color;
+          g.fillRect(0, 0, w, h);
+          g.fillStyle = "#ffffff";
+          g.fillRect(4, 4, Math.max(4, Math.floor(w / 4)), Math.max(4, Math.floor(h / 4)));
+          const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+          return new File([blob], name, { type: "image/png" });
+        };
+        const largeA = await makePngFile(2200, 1200, "#1d4ed8", "01-large.png");
+        const dupBytes = new Uint8Array(await largeA.arrayBuffer());
+        const dupA = new File([dupBytes], "02-large-dup.png", { type: "image/png" });
+        const smallB = await makePngFile(48, 48, "#dc2626", "03-small-b.png");
+        const smallC = await makePngFile(64, 64, "#16a34a", "04-small-c.png");
+        const smallD = await makePngFile(80, 80, "#9333ea", "05-small-d.png");
+
+        const dt = new DataTransfer();
+        for (const f of [largeA, dupA, smallB, smallC, smallD]) dt.items.add(f);
+        const box = document.querySelector("form.desk-cmp__box");
+        box?.dispatchEvent(
+          new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }),
+        );
+      });
+
+      await page.waitForFunction(
+        () => {
+          const slots = [...document.querySelectorAll('[data-testid="composer-attachment-slot"]')];
+          return (
+            slots.length === 4 &&
+            slots.every(
+              (s) => s.getAttribute("data-status") === "ready" && s.getAttribute("data-sha256"),
+            )
+          );
+        },
+        null,
+        { timeout: 15_000 },
+      );
+
+      const slotInfo = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-testid="composer-attachment-slot"]')].map((el) => ({
+          dims: el.querySelector(".desk-att-slot__dims")?.textContent?.trim() ?? "",
+          sha: el.getAttribute("data-sha256") ?? "",
+        })),
+      );
+      assert.equal(slotInfo.length, 4, `expected 4 slots, got ${slotInfo.length}`);
+      assert.equal(
+        new Set(slotInfo.map((s) => s.sha)).size,
+        4,
+        `expected 4 distinct CAS sha256s, got ${JSON.stringify(slotInfo)}`,
+      );
+      assert.deepEqual(
+        slotInfo.map((s) => s.dims),
+        ["2000×1091", "48×48", "64×64", "80×80"],
+        `expected exact input order [2000×1091, 48×48, 64×64, 80×80], got ${JSON.stringify(slotInfo)}`,
+      );
+
+      // Dropping a 5th distinct image when 4 are attached must show limit notice and keep 4 slots
+      await page.evaluate(async () => {
+        const c = document.createElement("canvas");
+        c.width = 96;
+        c.height = 96;
+        const g = c.getContext("2d");
+        if (!g) throw new Error("no 2d context");
+        g.fillStyle = "#ea580c";
+        g.fillRect(0, 0, 96, 96);
+        const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+        const dt = new DataTransfer();
+        dt.items.add(new File([blob], "06-extra.png", { type: "image/png" }));
+        const box = document.querySelector("form.desk-cmp__box");
+        box?.dispatchEvent(
+          new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }),
+        );
+      });
+      const errBanner = page.getByTestId("composer-attachment-error");
+      await errBanner.waitFor({ state: "visible", timeout: 5_000 });
+      assert((await errBanner.textContent())?.includes("最多附带 4 张图片"));
+      assert.equal(await page.getByTestId("composer-attachment-slot").count(), 4);
+
+      return "4 unique CAS slots preserved exact order [2000×1091, 48×48, 64×64, 80×80] + CAS dedup + 5th rejected";
     },
   );
 
