@@ -4,6 +4,7 @@ import {
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
   isToolAllowedAtDepth,
+  type SessionKind,
   type SnapshotSandboxMode,
   TOOL_CATALOG,
   type ToolCatalogEntry,
@@ -57,6 +58,7 @@ export type TopicAccessDecision =
   | { allowed: false; code: "cross_topic_denied" | "capability_not_mounted" };
 
 export interface WorkerToolResolutionOptions {
+  readonly sessionKind?: SessionKind | undefined;
   readonly sandboxMode?: SnapshotSandboxMode | undefined;
   readonly callerDepth?: number | undefined;
   readonly allowedPacks?: readonly CapabilityPackId[] | null | undefined;
@@ -86,6 +88,13 @@ function isToolPermittedByOptions(
   options?: WorkerToolResolutionOptions,
 ): boolean {
   const entry: ToolCatalogEntry = TOOL_CATALOG[toolName];
+  if (
+    entry.coworkerOnly === true &&
+    options?.sessionKind !== undefined &&
+    options.sessionKind !== "coworker"
+  ) {
+    return false;
+  }
   if (options?.callerDepth !== undefined && !isToolAllowedAtDepth(toolName, options.callerDepth)) {
     return false;
   }

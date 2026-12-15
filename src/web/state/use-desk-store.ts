@@ -741,6 +741,7 @@ export function useDeskStore(request: typeof fetch, credential: string) {
     promoteWorkflowBranchAction,
     locateTurn,
     refreshDeskAndSession,
+    refreshSessionOnly,
     refreshMemory,
     loadTopicAuxData,
   };

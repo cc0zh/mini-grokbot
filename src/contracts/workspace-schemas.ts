@@ -15,6 +15,26 @@ export const taskTodoSchema = z.strictObject({
   status: taskTodoStatusSchema,
 });
 
+export const todoWriteInputStatusSchema = z.enum(["pending", "in_progress", "done", "completed"]);
+
+export const todoWriteInputItemSchema = z.strictObject({
+  id: z.string().optional(),
+  text: z.string(),
+  status: todoWriteInputStatusSchema,
+});
+
+export const todoWriteInputSchema = z.strictObject({
+  todos: z.array(todoWriteInputItemSchema),
+});
+export type TodoWriteInput = z.infer<typeof todoWriteInputSchema>;
+
+export interface TodoWriteResult {
+  readonly ok: boolean;
+  readonly todos: readonly z.infer<typeof taskTodoSchema>[];
+  readonly summary: string;
+  readonly code?: string | undefined;
+}
+
 export const taskStageVisitStatusSchema = z.enum(["active", "passed", "bounced", "done"]);
 
 export const taskStageVisitSchema = z.strictObject({

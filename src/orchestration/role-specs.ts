@@ -29,6 +29,7 @@ import {
   type RoleCapabilities,
 } from "../governance/execution-policies.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
+import { TodoPolicy } from "../governance/todo-policy.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
@@ -563,6 +564,11 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         );
         const execCfg = ctx.store.sessions.getExecutionConfig(worker.id);
         const taskMeta = ctx.store.tasks.get(worker.id);
+        let clearedCompletedTodos = false;
+        if (sessionKind === "coworker" && TodoPolicy.isTodoListAllDone(taskMeta?.todos)) {
+          ctx.store.tasks.update([], worker.id, { todos: [] });
+          clearedCompletedTodos = true;
+        }
         const rawMsgs = ctx.store.sessions
           .listMessagesSinceHandoffBoundary(worker.id)
           .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
@@ -603,8 +609,17 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           memoryIndex: recalled.memoryIndex,
           l2RemainingCount: recalled.l2RemainingCount,
           recentCheckpoints,
+          clearedCompletedTodos,
         };
       });
+
+      if (loaded.clearedCompletedTodos) {
+        ctx.emitUpdate("worker_updated", {
+          topicId: loaded.topic.id,
+          threadId: loaded.worker.id,
+          workerSessionId: loaded.worker.id,
+        });
+      }
 
       const baselineManifest =
         capabilities.captureWorkspaceCheckpoint && !loaded.activeSnapshot && loaded.worker.depth < 2

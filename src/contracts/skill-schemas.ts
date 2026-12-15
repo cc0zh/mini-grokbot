@@ -6,7 +6,7 @@ export const MAX_SKILL_BODY_CHARS = 32_000;
 export const MAX_NODE_SKILLS = 32;
 export const SKILL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
-export const skillOriginSchema = z.enum(["repo", "global"]);
+export const skillOriginSchema = z.enum(["repo", "global", "builtin"]);
 export type SkillOrigin = z.infer<typeof skillOriginSchema>;
 
 export const skillNameSchema = z
@@ -36,10 +36,19 @@ export const discoveredSkillMetaSchema = z.strictObject({
   name: skillNameSchema,
   description: z.string().trim().min(1),
   origin: skillOriginSchema,
+  manualOnly: z.boolean().optional(),
   skillDir: z.string().min(1),
   skillFilePath: z.string().min(1),
 });
 export type DiscoveredSkillMeta = z.infer<typeof discoveredSkillMetaSchema>;
+
+export const publicSkillMetaSchema = z.strictObject({
+  name: skillNameSchema,
+  description: z.string().trim().min(1),
+  origin: skillOriginSchema,
+  manualOnly: z.boolean(),
+});
+export type PublicSkillMeta = z.infer<typeof publicSkillMetaSchema>;
 
 export const activateSkillInputSchema = z.strictObject({
   name: skillNameSchema,

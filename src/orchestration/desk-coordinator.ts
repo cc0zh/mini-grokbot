@@ -401,23 +401,27 @@ export class DeskCoordinator {
   }
 
   getSessionSnapshot(threadId: string): DeskSessionSnapshot | null {
-    return this.store.transaction(() => {
+    const base = this.store.transaction(() => {
       if (threadId === "secretary") {
         const secretary = this.store.ensureSecretarySession();
         return {
-          session: secretary,
-          topic: null,
-          messages: this.store.listMessages(secretary.id),
-          runs: this.store.listRuns(secretary.id),
-          toolReceipts: this.store.receipts.listTurnReceipts({
-            threadId: secretary.id,
-            workspacePath: null,
-          }),
-          subagents: [],
-          attentionItems: this.store.listAttentionItems({ status: "open" }),
-          latestRun: this.store.getLatestRun(secretary.id),
-          eventCursor: this.events.cursor(),
-          eventEpoch: this.events.eventEpoch,
+          plane: "control" as const,
+          workspaceRoot: null,
+          snapshot: {
+            session: secretary,
+            topic: null,
+            messages: this.store.listMessages(secretary.id),
+            runs: this.store.listRuns(secretary.id),
+            toolReceipts: this.store.receipts.listTurnReceipts({
+              threadId: secretary.id,
+              workspacePath: null,
+            }),
+            subagents: [],
+            attentionItems: this.store.listAttentionItems({ status: "open" }),
+            latestRun: this.store.getLatestRun(secretary.id),
+            eventCursor: this.events.cursor(),
+            eventEpoch: this.events.eventEpoch,
+          },
         };
       }
       const worker = this.store.getWorkerSession(threadId);
@@ -453,21 +457,38 @@ export class DeskCoordinator {
         };
       });
       return {
-        session: worker,
-        topic,
-        messages: this.store.listMessages(worker.id),
-        runs: this.store.listRuns(worker.id),
-        toolReceipts: this.store.receipts.listTurnReceipts({
-          threadId: worker.id,
-          workspacePath: topic?.workspacePath ?? null,
-        }),
-        subagents: childSubagents,
-        attentionItems,
-        latestRun: this.store.getLatestRun(worker.id),
-        eventCursor: this.events.cursor(),
-        eventEpoch: this.events.eventEpoch,
+        plane: "data" as const,
+        workspaceRoot: topic?.workspacePath ?? null,
+        snapshot: {
+          session: worker,
+          topic,
+          messages: this.store.listMessages(worker.id),
+          runs: this.store.listRuns(worker.id),
+          toolReceipts: this.store.receipts.listTurnReceipts({
+            threadId: worker.id,
+            workspacePath: topic?.workspacePath ?? null,
+          }),
+          subagents: childSubagents,
+          attentionItems,
+          latestRun: this.store.getLatestRun(worker.id),
+          eventCursor: this.events.cursor(),
+          eventEpoch: this.events.eventEpoch,
+        },
       };
     }, "BEGIN");
+    if (!base) return null;
+    const availableSkills = this.ctx.skillRuntime?.listSessionSkills
+      ? [
+          ...this.ctx.skillRuntime.listSessionSkills({
+            plane: base.plane,
+            workspaceRoot: base.workspaceRoot,
+          }),
+        ]
+      : [];
+    return {
+      ...base.snapshot,
+      availableSkills,
+    };
   }
 
   sendMessage = (threadId: string, body: DeskSendMessageBody) =>

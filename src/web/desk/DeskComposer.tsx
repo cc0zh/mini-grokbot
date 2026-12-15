@@ -1,15 +1,29 @@
 "use client";
 
-import { type FormEvent, memo } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   AttentionItem,
   DeskContextTelemetry,
   DeskTopicView,
   DeskWorkerSummary,
+  PublicSkillMeta,
 } from "../../contracts/index.js";
 import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
 import type { DockedTodoProjection } from "../state/desk-view-model.js";
 import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
+import {
+  applySlashSkillCompletion,
+  filterSlashSkillCandidates,
+  matchLeadingSlashSkill,
+} from "../state/slash-skill-completion.js";
 import { shouldSubmitComposerOnKeyDown } from "../state/use-draft-buffer.js";
 import { DropdownMenu } from "../ui/dropdown-menu.js";
 import { Icon } from "../ui/icons.js";
@@ -26,6 +40,7 @@ export interface DeskComposerProps {
   readonly sending: boolean;
   readonly isThreadRunning: boolean;
   readonly todoProjection: DockedTodoProjection;
+  readonly availableSkills: readonly PublicSkillMeta[];
   readonly composerTargetDecision: AttentionItem | null;
   readonly contextTelemetry: DeskContextTelemetry | null;
   readonly hasCommittedMessages: boolean;
@@ -33,6 +48,7 @@ export interface DeskComposerProps {
   readonly onCompositionStart: () => void;
   readonly onCompositionEnd: () => void;
   readonly onChangeDraft: (text: string) => void;
+  readonly onRefreshSkills?: (() => void) | undefined;
   readonly onRemoveQuote: (quoteId: string) => void;
   readonly onClearQuotes: () => void;
   readonly onSelectTopic: (topicId: string) => void;
@@ -42,6 +58,14 @@ export interface DeskComposerProps {
   readonly onHandoffSession: () => void;
   readonly onTodoStepClick: (stepId: string) => void;
 }
+
+const ORIGIN_BADGE: Readonly<Record<PublicSkillMeta["origin"], string>> = {
+  repo: "项目",
+  builtin: "内置",
+  global: "全局",
+};
+
+const SKILL_REFRESH_COOLDOWN_MS = 3_000;
 
 function getDefaultDecisionOption(decision: AttentionItem | null): string | null {
   if (!decision) return null;
@@ -68,9 +92,9 @@ function resolveComposerPlaceholder(params: {
     return "输入补充指令，将在当前步骤间自动插入…";
   }
   if (params.isSecretary) {
-    return "交代任务或直接提问（Shift+Enter 换行）…";
+    return "交代任务或输入 / 调用技能（Shift+Enter 换行）…";
   }
-  return `直接与 ${params.workerName} 对话…`;
+  return `直接与 ${params.workerName} 对话，或输入 / 调用技能…`;
 }
 
 function ComposerToolbarLeft({
@@ -135,11 +159,62 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
     workerName: props.activeWorker?.name ?? "执行代理",
   });
 
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const isPastingRef = useRef(false);
+  const lastSkillRefreshAtRef = useRef(0);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+
+  // Immediately reset slash popover state when switching active thread.
+  useEffect(() => {
+    void props.activeThreadId;
+    setSlashDismissed(false);
+    setSlashActiveIdx(0);
+    setCursorPos(0);
+    isPastingRef.current = false;
+  }, [props.activeThreadId]);
+
+  const effectiveCursor = Math.min(cursorPos, props.draft.length);
+  const textBeforeCursor = props.draft.slice(0, effectiveCursor);
+  const slashMatch = useMemo(
+    () => (slashDismissed ? null : matchLeadingSlashSkill(textBeforeCursor)),
+    [slashDismissed, textBeforeCursor],
+  );
+  const slashCandidates = useMemo(
+    () => (slashMatch ? filterSlashSkillCandidates(props.availableSkills, slashMatch.query) : []),
+    [slashMatch, props.availableSkills],
+  );
+  const slashMenuOpen = slashMatch !== null && slashCandidates.length > 0;
+  const safeActiveIdx =
+    slashCandidates.length > 0 ? Math.min(slashActiveIdx, slashCandidates.length - 1) : 0;
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [slashMatch?.query]);
+
+  const applySlashSkill = (skill: PublicSkillMeta) => {
+    const applied = applySlashSkillCompletion(props.draft, effectiveCursor, skill.name);
+    props.onChangeDraft(applied.nextDraft);
+    setCursorPos(applied.nextCursorPos);
+    setSlashDismissed(false);
+    setSlashActiveIdx(0);
+    queueMicrotask(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(applied.nextCursorPos, applied.nextCursorPos);
+      }
+    });
+  };
+
   const triggerSubmit = async () => {
     const composed = composeMessageWithQuotes(props.quotes, props.draft);
     if (!composed || props.sending) return;
     const savedDraft = props.draft;
     props.onChangeDraft("");
+    setCursorPos(0);
+    setSlashDismissed(false);
     const ok = await props.onSubmit(composed, effectiveSteer ? { mode: "steer" } : undefined);
     if (ok) props.onClearQuotes();
     else props.onChangeDraft(savedDraft);
@@ -148,6 +223,63 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   const handleFormSubmit = (event: FormEvent) => {
     event.preventDefault();
     void triggerSubmit();
+  };
+
+  const handleTextareaChange = (nextValue: string, nextSelection: number) => {
+    const wasEmpty = props.draft.length === 0;
+    const pasting = isPastingRef.current;
+    props.onChangeDraft(nextValue);
+    setCursorPos(nextSelection);
+    if (pasting) {
+      setSlashDismissed(true);
+      return;
+    }
+    setSlashDismissed(false);
+    if (wasEmpty && nextValue.trimStart().startsWith("/")) {
+      const now = Date.now();
+      if (now - lastSkillRefreshAtRef.current > SKILL_REFRESH_COOLDOWN_MS) {
+        lastSkillRefreshAtRef.current = now;
+        props.onRefreshSkills?.();
+      }
+    }
+  };
+
+  const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || props.isComposingRef.current) {
+      return;
+    }
+    if (slashMenuOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setSlashActiveIdx((prev) => (prev + 1) % slashCandidates.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setSlashActiveIdx((prev) => (prev - 1 + slashCandidates.length) % slashCandidates.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const selected = slashCandidates[safeActiveIdx];
+        if (selected) applySlashSkill(selected);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setSlashDismissed(true);
+        return;
+      }
+    }
+    if (shouldSubmitComposerOnKeyDown(event, props.isComposingRef.current)) {
+      event.preventDefault();
+      if (!canSend && defaultDecisionOpt && !props.sending) {
+        void props.onSubmit(defaultDecisionOpt);
+        return;
+      }
+      void triggerSubmit();
+    }
   };
 
   const activeWorkerId = props.activeWorker?.id ?? "";
@@ -161,11 +293,52 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
         {css}
       </style>
       <div className="desk-cmp__lane">
+        {slashMenuOpen ? (
+          <div
+            role="listbox"
+            aria-label="可用技能"
+            data-testid="slash-skill-menu"
+            className="desk-cmp__slash-menu"
+          >
+            {slashCandidates.map((skill, idx) => {
+              const active = idx === safeActiveIdx;
+              return (
+                <button
+                  key={skill.name}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  data-testid={`slash-skill-opt-${skill.name}`}
+                  data-active={active ? "true" : "false"}
+                  onMouseEnter={() => setSlashActiveIdx(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashSkill(skill);
+                  }}
+                  className="desk-cmp__slash-item"
+                >
+                  <span className="desk-cmp__slash-head">
+                    <span className="desk-cmp__slash-name">/skill:{skill.name}</span>
+                    <span className="desk-cmp__slash-badge" data-origin={skill.origin}>
+                      {ORIGIN_BADGE[skill.origin]}
+                    </span>
+                  </span>
+                  <span className="desk-cmp__slash-desc">{skill.description}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
         {props.todoProjection.visible ? (
           <ProgressTracker
+            threadId={props.activeThreadId}
             testId="docked-todo-tracker"
             title={props.todoProjection.title}
             steps={props.todoProjection.steps}
+            mode={props.todoProjection.mode}
+            workerRunning={props.todoProjection.workerRunning}
+            statusSummary={props.todoProjection.statusSummary}
             onStepSelect={props.onTodoStepClick}
           />
         ) : null}
@@ -215,23 +388,25 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
           ) : null}
 
           <textarea
+            ref={textareaRef}
             rows={2}
             data-testid="chat-composer-input"
             value={props.draft}
             placeholder={placeholder}
             onCompositionStart={props.onCompositionStart}
             onCompositionEnd={props.onCompositionEnd}
-            onChange={(e) => props.onChangeDraft(e.target.value)}
-            onKeyDown={(event) => {
-              if (shouldSubmitComposerOnKeyDown(event, props.isComposingRef.current)) {
-                event.preventDefault();
-                if (!canSend && defaultDecisionOpt && !props.sending) {
-                  void props.onSubmit(defaultDecisionOpt);
-                  return;
-                }
-                void triggerSubmit();
-              }
+            onPaste={() => {
+              isPastingRef.current = true;
+              queueMicrotask(() => {
+                isPastingRef.current = false;
+              });
             }}
+            onChange={(e) =>
+              handleTextareaChange(e.target.value, e.target.selectionStart ?? e.target.value.length)
+            }
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? props.draft.length)}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? props.draft.length)}
+            onKeyDown={handleTextareaKeyDown}
             className="desk-cmp__textarea desk-scroll"
           />
 
@@ -284,7 +459,15 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
 
 const css = /* css */ `
 .desk-cmp__wrap { flex: none; padding: 0 20px 14px; background: var(--aui-canvas); }
-.desk-cmp__lane { width: 100%; max-width: 660px; margin: 0 auto; }
+.desk-cmp__lane { position: relative; width: 100%; max-width: 660px; margin: 0 auto; }
+.desk-cmp__slash-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 30; max-height: 240px; overflow-y: auto; padding: 4px; border-radius: 10px; background: var(--aui-surface); box-shadow: 0 0 0 0.5px var(--aui-border-strong), 0 8px 24px rgba(0, 0, 0, 0.12); display: flex; flex-direction: column; gap: 2px; }
+.desk-cmp__slash-item { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 6px 9px; margin: 0; border: 0; border-radius: 7px; background: transparent; color: var(--aui-ink); font: inherit; text-align: left; cursor: pointer; }
+.desk-cmp__slash-item[data-active="true"], .desk-cmp__slash-item:hover { background: var(--aui-subtle); }
+.desk-cmp__slash-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.desk-cmp__slash-name { font-family: var(--aui-font-mono); font-size: 12px; font-weight: 600; color: var(--aui-ink-strong); }
+.desk-cmp__slash-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface-1); color: var(--aui-muted); box-shadow: inset 0 0 0 0.5px var(--aui-border); }
+.desk-cmp__slash-badge[data-origin="repo"] { color: var(--aui-blue); background: var(--aui-blue-soft); box-shadow: none; }
+.desk-cmp__slash-desc { font-size: 11.5px; color: var(--aui-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .desk-cmp__box { display: flex; flex-direction: column; border-radius: var(--aui-radius-xl, 12px); background: var(--aui-surface); box-shadow: 0 0 0 0.5px var(--aui-border-strong), 0 2px 6px rgba(0, 0, 0, 0.04); transition: box-shadow 150ms ease; }
 .desk-cmp__box[data-has-dock] { border-top-left-radius: 0; border-top-right-radius: 0; }
 .desk-cmp__box:focus-within { box-shadow: 0 0 0 1px var(--aui-ink), 0 3px 10px rgba(0, 0, 0, 0.06); }

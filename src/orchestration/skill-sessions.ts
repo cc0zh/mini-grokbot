@@ -48,13 +48,20 @@ export class SkillSessionManager {
     workspaceRoots: readonly string[],
     skillRuntime: SkillRuntimePort | undefined,
   ): FrozenSkillCatalog {
-    const existing = this.frozenCatalogByThread.get(threadId);
-    if (existing) return existing;
-    const catalog = skillRuntime
+    const fresh = skillRuntime
       ? skillRuntime.resolveControlPlaneCatalog({ workspaceRoots })
       : EMPTY_SKILL_CATALOG;
-    this.frozenCatalogByThread.set(threadId, catalog);
-    return catalog;
+    const existing = this.frozenCatalogByThread.get(threadId);
+    if (!existing) {
+      this.frozenCatalogByThread.set(threadId, fresh);
+      return fresh;
+    }
+    return Object.freeze({
+      ...fresh,
+      availableSkillsXml: existing.availableSkillsXml,
+      totalTokens: existing.totalTokens,
+      omittedCount: existing.omittedCount,
+    });
   }
 
   resolveDataCatalogs(
@@ -71,22 +78,16 @@ export class SkillSessionManager {
       this.assignedSkillsByThread.get(threadId),
     );
     const cacheKey = `${workspaceRoot ?? ""}\0${assignedSkills.join(",")}`;
-    const cachedActive = this.activeDataCatalogByThread.get(threadId);
-    const activeCatalog =
-      cachedActive && cachedActive.key === cacheKey
-        ? cachedActive.catalog
-        : skillRuntime
-          ? skillRuntime.resolveDataPlaneCatalog({
-              workspaceRoot,
-              ...(assignedSkills.length > 0 ? { assignedSkills } : {}),
-            })
-          : EMPTY_SKILL_CATALOG;
-    if (!cachedActive || cachedActive.key !== cacheKey) {
-      this.activeDataCatalogByThread.set(threadId, {
-        key: cacheKey,
-        catalog: activeCatalog,
-      });
-    }
+    const activeCatalog = skillRuntime
+      ? skillRuntime.resolveDataPlaneCatalog({
+          workspaceRoot,
+          ...(assignedSkills.length > 0 ? { assignedSkills } : {}),
+        })
+      : EMPTY_SKILL_CATALOG;
+    this.activeDataCatalogByThread.set(threadId, {
+      key: cacheKey,
+      catalog: activeCatalog,
+    });
     let frozen = this.frozenCatalogByThread.get(threadId);
     if (!frozen) {
       frozen = activeCatalog;

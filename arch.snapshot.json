@@ -72,6 +72,7 @@
     "spawn_subagent (control)",
     "steer_worker (control)",
     "stop_worker (control)",
+    "todo_write (control)",
     "web_fetch (read)",
     "web_search (read)",
     "write_project_file (write)"
@@ -298,7 +299,8 @@
     ],
     "skillOriginSchema": [
       "repo",
-      "global"
+      "global",
+      "builtin"
     ],
     "snapshotConflictReasonSchema": [
       "write_write_conflict",
@@ -353,6 +355,12 @@
       "in_progress",
       "done"
     ],
+    "todoWriteInputStatusSchema": [
+      "pending",
+      "in_progress",
+      "done",
+      "completed"
+    ],
     "workerAskRelayStatusSchema": [
       "pending_secretary",
       "escalated_human",
@@ -389,7 +397,8 @@
       "run_project_script",
       "ask",
       "spawn_subagent",
-      "activate_skill"
+      "activate_skill",
+      "todo_write"
     ],
     "workflowBuiltinPresetIdSchema": [
       "arena-compare",
