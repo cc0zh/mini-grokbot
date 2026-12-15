@@ -12,6 +12,7 @@ import type { SettledChoiceRecord, StreamBlock } from "./desk-view-model.js";
 import { mergeWorkflowRuns } from "./web-projection-kernel.js";
 
 export interface DeskUpdatePlan {
+  readonly selectTopicId: string | null;
   readonly refreshMemory: boolean;
   readonly refreshDesk: boolean;
   readonly refreshSession: boolean;
@@ -21,6 +22,7 @@ export interface DeskUpdatePlan {
 }
 
 const EMPTY_PLAN: DeskUpdatePlan = {
+  selectTopicId: null,
   refreshMemory: false,
   refreshDesk: false,
   refreshSession: false,
@@ -28,6 +30,25 @@ const EMPTY_PLAN: DeskUpdatePlan = {
   loadWorkflowsTopicId: null,
   bumpWorkspaceTree: false,
 };
+
+function planTopicRefresh(
+  evt: DeskSseUpdatedData,
+  curThread: string,
+  sameTopic: boolean,
+): DeskUpdatePlan {
+  const autoSelect =
+    evt.reason === "topic_created" && curThread === "secretary" && evt.topicId ? evt.topicId : null;
+  const targetTopic = autoSelect ?? (sameTopic ? evt.topicId : null);
+  return {
+    ...EMPTY_PLAN,
+    selectTopicId: autoSelect,
+    refreshDesk: true,
+    refreshSession: Boolean(autoSelect),
+    loadCheckpointsTopicId: targetTopic,
+    loadWorkflowsTopicId: targetTopic,
+    bumpWorkspaceTree: Boolean(targetTopic),
+  };
+}
 
 export function planDeskUpdatedRefresh(
   evt: DeskSseUpdatedData,
@@ -62,13 +83,7 @@ export function planDeskUpdatedRefresh(
     };
   }
   if (evt.reason === "topic_created" || evt.reason === "topic_updated") {
-    return {
-      ...EMPTY_PLAN,
-      refreshDesk: true,
-      loadCheckpointsTopicId: sameTopic ? evt.topicId : null,
-      loadWorkflowsTopicId: sameTopic ? evt.topicId : null,
-      bumpWorkspaceTree: sameTopic,
-    };
+    return planTopicRefresh(evt, curThread, sameTopic);
   }
   if (evt.reason === "worker_updated") {
     return {

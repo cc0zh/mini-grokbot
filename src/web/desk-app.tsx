@@ -250,7 +250,12 @@ export function CommandDeskApp({
     ],
   );
 
-  const handleSelectSecretary = useCallback(() => selectThread("secretary"), [selectThread]);
+  const handleSelectGlobalSecretary = useCallback(
+    () => selectThread("secretary", ""),
+    [selectThread],
+  );
+  const handleReturnToSecretary = useCallback(() => selectThread("secretary"), [selectThread]);
+  const handleClearTopic = useCallback(() => selectTopic(""), [selectTopic]);
   const handleOpenSchedules = useCallback(() => setSchedulesOpen(true), []);
   const handleSelectTopic = useCallback(
     (topicId: string) => selectThread("secretary", topicId),
@@ -300,7 +305,7 @@ export function CommandDeskApp({
             unreadByWorkerId={store.attention.unreadByWorkerId}
             runtime={store.desk?.runtime ?? null}
             themeMode={themeMode}
-            onSelectSecretary={handleSelectSecretary}
+            onSelectSecretary={handleSelectGlobalSecretary}
             onOpenSchedules={handleOpenSchedules}
             onSelectTopic={handleSelectTopic}
             onSelectCoworker={handleSelectCoworker}
@@ -322,7 +327,8 @@ export function CommandDeskApp({
               inspectorTab={store.inspectorTab}
               busyActionId={store.busyActionId}
               showReturnToSecretary={store.returnToSecretary}
-              onReturnToSecretary={handleSelectSecretary}
+              onReturnToSecretary={handleReturnToSecretary}
+              onClearTopic={handleClearTopic}
               onToggleSidebar={toggleSidebar}
               onToggleFilesInspector={() => {
                 if (store.inspectorOpen && store.inspectorTab === "files") {
@@ -448,8 +454,7 @@ export function CommandDeskApp({
         api={store.api}
         onClose={() => setCreateTopicOpen(false)}
         onCreated={(topic) => {
-          store.selectTopic(topic.id);
-          void store.refreshDeskAndSession();
+          store.activateCreatedTopic(topic);
         }}
       />
 

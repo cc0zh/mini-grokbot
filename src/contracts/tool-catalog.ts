@@ -70,6 +70,7 @@ export interface ToolCatalogEntry {
   readonly id: string;
   readonly label: string;
   readonly risk: ToolRiskKind;
+  readonly idempotentSessionState?: boolean;
   readonly executionMode?: ToolExecutionConcurrency;
   readonly progressPhrase: string;
   readonly detailField?: string;
@@ -277,6 +278,19 @@ export const TOOL_CATALOG = Object.freeze({
     capabilityPack: "topic_memory",
     delegatedPolicy: "allow",
   }),
+  memory_rule_write: Object.freeze({
+    id: "memory_rule_write",
+    label: "写入项目规则",
+    risk: "write",
+    idempotentSessionState: true,
+    executionMode: "sequential",
+    progressPhrase: "正在写入项目规则",
+    detailField: "summary",
+    capabilityPack: "topic_memory",
+    coworkerOnly: true,
+    delegatedPolicy: "allow",
+    allowedAgentTypes: ["general", "worker"] as const,
+  }),
   web_search: Object.freeze({
     id: "web_search",
     label: "联网搜索",
@@ -409,6 +423,7 @@ export const TOOL_CATALOG = Object.freeze({
     id: "todo_write",
     label: "更新任务清单",
     risk: "control",
+    idempotentSessionState: true,
     executionMode: "parallel",
     progressPhrase: "正在更新任务清单",
     workerBuiltIn: true,

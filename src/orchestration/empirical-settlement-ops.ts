@@ -216,3 +216,46 @@ export function resolveEmpiricalSettlementOutcome(params: {
   });
   return { finalReceipt, preparedCompletion, followUp, retryBudget };
 }
+
+export function formatTodosSignature(
+  todos:
+    | ReadonlyArray<{ readonly id: string; readonly status: string; readonly text: string }>
+    | undefined,
+): string {
+  if (!todos || todos.length === 0) return "";
+  return todos.map((t) => `${t.id}:${t.status}:${t.text}`).join("\n");
+}
+
+export function resolveInitialUnfinishedTodosSig(
+  sessionKind: string,
+  clearedCompletedTodos: boolean,
+  todos:
+    | ReadonlyArray<{ readonly id: string; readonly status: string; readonly text: string }>
+    | undefined,
+): string {
+  if (sessionKind !== "coworker" || clearedCompletedTodos) return "";
+  return formatTodosSignature(todos);
+}
+
+export function clearUntouchedStaleTodosOnSettleInTx(params: {
+  readonly ctx: DeskRuntimeContext;
+  readonly workerId: string;
+  readonly sessionKind: string;
+  readonly initialUnfinishedSignature: string;
+  readonly askRequest: unknown;
+  readonly receiptStatus: string | undefined;
+  readonly inSessionFollowUp: unknown;
+}): void {
+  if (params.sessionKind !== "coworker" || !params.initialUnfinishedSignature) return;
+  if (params.askRequest || params.receiptStatus === "waiting_user" || params.inSessionFollowUp) {
+    return;
+  }
+  const currentTodos = params.ctx.store.tasks.get(params.workerId)?.todos;
+  if (
+    currentTodos &&
+    currentTodos.length > 0 &&
+    formatTodosSignature(currentTodos) === params.initialUnfinishedSignature
+  ) {
+    params.ctx.store.tasks.update([], params.workerId, { todos: [] });
+  }
+}

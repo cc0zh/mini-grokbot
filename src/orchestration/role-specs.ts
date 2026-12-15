@@ -37,8 +37,10 @@ import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
+  clearUntouchedStaleTodosOnSettleInTx,
   resolveCallbackDispatchAllowancesInTx,
   resolveEmpiricalSettlementOutcome,
+  resolveInitialUnfinishedTodosSig,
 } from "./empirical-settlement-ops.js";
 import { recallControlRulesForPromptInTx, resolveWorkerL1MemoryInTx } from "./memory-operations.js";
 import {
@@ -579,6 +581,11 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           ctx.store.tasks.update([], worker.id, { todos: [] });
           clearedCompletedTodos = true;
         }
+        const initialUnfinishedTodosSig = resolveInitialUnfinishedTodosSig(
+          sessionKind,
+          clearedCompletedTodos,
+          taskMeta?.todos,
+        );
         const rawMsgs = ctx.store.sessions
           .listMessagesSinceHandoffBoundary(worker.id)
           .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
@@ -620,6 +627,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           l2RemainingCount: recalled.l2RemainingCount,
           recentCheckpoints,
           clearedCompletedTodos,
+          initialUnfinishedTodosSig,
         };
       });
 
@@ -672,6 +680,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         },
         dataSkills.skillCatalog,
         dataSkills.activatedGlobalSkillDirs,
+        loaded.sandboxMode,
       );
 
       return {
@@ -779,6 +788,15 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
               }
             }
           }
+          clearUntouchedStaleTodosOnSettleInTx({
+            ctx,
+            workerId: loaded.worker.id,
+            sessionKind,
+            initialUnfinishedSignature: loaded.initialUnfinishedTodosSig,
+            askRequest: internalState.askRequest,
+            receiptStatus: translated.receipt?.status,
+            inSessionFollowUp: translated.inSessionFollowUp,
+          });
           const carriedCpId = turn.carriedCheckpointId ?? null;
           if (!translated.preparedCompletion) {
             return {

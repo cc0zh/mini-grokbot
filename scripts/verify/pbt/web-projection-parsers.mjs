@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { FailurePolicy } from "../../../dist/governance/execution-policies.js";
+import { createTurnThinkSplitter } from "../../../dist/runtime/session-loop.js";
 import {
   collectSessionFileTouches,
   collectVisibleWorkflows,
@@ -18,8 +20,10 @@ import {
   extractInternalEnvelopes,
   formatBlockedToolAttempts,
   formatToolReceiptDisplay,
+  normalizeMarkdownTables,
   parseWorkspaceFileRef,
   resolveRecommendedDecisionIndex,
+  stripProtocolIds,
 } from "../../../dist/web/state/message-formatters.js";
 import {
   buildWorkspaceHierarchy,
@@ -28,11 +32,16 @@ import {
   parseDeskDispatchMessage,
   parseDeskUpdatesMessage,
   parseUnifiedDiffLines,
+  stripInternalTaskJargon,
 } from "../../../dist/web/state/parsers.js";
 import {
   isImeComposingKeyEvent,
   shouldSubmitComposerOnKeyDown,
 } from "../../../dist/web/state/use-draft-buffer.js";
+import {
+  createInitialDeskProjectionState,
+  reduceDeskProjection,
+} from "../../../dist/web/state/web-projection-kernel.js";
 import { computeWorkflowLayout } from "../../../dist/web/state/workflow-layout.js";
 import { runProperty } from "../pbt-harness.mjs";
 
@@ -832,10 +841,237 @@ function verifyStreamFencingAndWorkflowVersionMerge() {
   );
 }
 
+function verifyRunFailureSanitizationProjectionAndLiveCleanup() {
+  assert.equal(
+    FailurePolicy.classify("HTTP 404 model endpoint missing").failReason,
+    "model_config",
+  );
+  assert.equal(FailurePolicy.classify("Missing OPENAI_API_KEY in env").failReason, "model_config");
+  assert.equal(FailurePolicy.classify("Invalid AI_MODE configuration").failReason, "model_config");
+
+  const secretRaw =
+    "model_error: 401 Authorization: Bearer sk-liveSecret1234567890 token=github_pat_abc123XYZ https://admin:pw99@api.local/v1?api_key=sekretKey OPENAI_API_KEY=sk-secondSecret";
+  const sanitized = FailurePolicy.sanitizeFailureDetail(secretRaw);
+  assert.equal(sanitized.includes("sk-liveSecret1234567890"), false);
+  assert.equal(sanitized.includes("github_pat_abc123XYZ"), false);
+  assert.equal(sanitized.includes("pw99"), false);
+  assert.equal(sanitized.includes("sekretKey"), false);
+  assert.equal(sanitized.includes("sk-secondSecret"), false);
+  assert(sanitized.length > 0 && sanitized.length <= 280);
+
+  // Non-resync session snapshot with failed latestRun clears stale liveStreams[threadId]
+  let proj = createInitialDeskProjectionState({ activeThreadId: "secretary", selectedTopicId: "" });
+  proj = reduceDeskProjection(proj, {
+    type: "sse_run_started",
+    evt: { threadId: "secretary", runId: "run-fail-1", role: "secretary", topicId: null },
+  });
+  proj = reduceDeskProjection(proj, {
+    type: "sse_text_delta",
+    evt: { threadId: "secretary", runId: "run-fail-1", role: "secretary", delta: "partial..." },
+  });
+  assert(Boolean(proj.liveStreams.secretary), "liveStream active before failure");
+
+  const reqMeta = {
+    gen: proj.sessionReqGen + 1,
+    threadId: "secretary",
+    topicId: "",
+    atStreamSeq: proj.nextStreamSeq,
+    isResync: false,
+  };
+  proj = reduceDeskProjection(proj, { type: "begin_session_sync", req: reqMeta });
+  const failedSession = {
+    session: { id: "secretary", sessionKind: "secretary", handoffSummary: null },
+    topic: null,
+    messages: [
+      {
+        id: "msg-u1",
+        author: "user",
+        senderKind: "user",
+        text: "测试配置失败",
+        createdAt: "2026-12-15T10:00:00.000Z",
+      },
+    ],
+    runs: [
+      {
+        id: "run-fail-1",
+        inputMessageId: "msg-u1",
+        ownerKind: "human",
+        status: "failed",
+        reason: "model_config",
+        detail: sanitized,
+        startedAt: "2026-12-15T10:00:00.100Z",
+        endedAt: "2026-12-15T10:00:00.500Z",
+      },
+      {
+        id: "run-int-2",
+        inputMessageId: "msg-u1",
+        ownerKind: "human",
+        status: "failed",
+        reason: "interrupted",
+        startedAt: "2026-12-15T10:01:00.100Z",
+        endedAt: "2026-12-15T10:01:00.500Z",
+      },
+    ],
+    toolReceipts: [],
+    subagents: [],
+    attentionItems: [],
+    latestRun: {
+      id: "run-fail-1",
+      inputMessageId: "msg-u1",
+      ownerKind: "human",
+      status: "failed",
+      reason: "model_config",
+      detail: sanitized,
+      startedAt: "2026-12-15T10:00:00.100Z",
+      endedAt: "2026-12-15T10:00:00.500Z",
+    },
+    eventCursor: 2,
+    eventEpoch: "ep-1",
+  };
+  proj = reduceDeskProjection(proj, {
+    type: "receive_session_response",
+    req: reqMeta,
+    session: failedSession,
+  });
+  assert.equal(
+    proj.liveStreams.secretary,
+    undefined,
+    "failed snapshot must clear orphan liveStream",
+  );
+
+  const blocks = projectStreamBlocks({
+    activeThreadId: "secretary",
+    session: failedSession,
+    taskMeta: null,
+    checkpoints: [],
+    workflows: [],
+    openAttentionItems: [],
+    settledChoices: [],
+  });
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].kind, "user_turn");
+  assert.equal(blocks[1].kind, "run_failure");
+  assert.equal(blocks[1].reason, "model_config");
+  assert.equal(blocks[1].detail, sanitized);
+}
+
+function verifyMultiTurnStreamResetMarkdownTablesAndTopicSelect() {
+  // 1. createTurnThinkSplitter + reduceLiveStreams / reduceDeskProjection multi-turn reset
+  const emitted = [];
+  const splitter = createTurnThinkSplitter({
+    onTextDelta: (delta, meta) => emitted.push({ delta, reset: Boolean(meta?.reset) }),
+  });
+  splitter.resetTurn();
+  splitter.pushTextDelta("我先调用工具核查…");
+  splitter.flushTurn(null);
+  splitter.resetTurn();
+  splitter.pushTextDelta("核查结论如下：");
+  splitter.pushTextDelta("一切正常。");
+  splitter.flushTurn(null);
+
+  assert.deepEqual(emitted, [
+    { delta: "我先调用工具核查…", reset: false },
+    { delta: "核查结论如下：", reset: true },
+    { delta: "一切正常。", reset: false },
+  ]);
+
+  let streams = reduceLiveStreams(
+    {},
+    {
+      type: "run_started",
+      evt: { threadId: "w-1", runId: "r-1", role: "coworker", topicId: "t-1" },
+    },
+  );
+  for (const item of emitted) {
+    streams = reduceLiveStreams(streams, {
+      type: "text_delta",
+      evt: {
+        threadId: "w-1",
+        runId: "r-1",
+        role: "coworker",
+        delta: item.delta,
+        ...(item.reset ? { reset: true } : {}),
+      },
+    });
+  }
+  assert.equal(streams["w-1"]?.text, "核查结论如下：一切正常。");
+
+  // 2. stripInternalTaskJargon / stripProtocolIds preserve newlines + normalizeMarkdownTables idempotency
+  const rawMd = [
+    "对比结论 [TaskID: t_99]",
+    "| 字段 | 类型 |",
+    "| --- | --- |",
+    '| status | `"running" | "failed"` |',
+    "",
+    "```ts",
+    'type Raw = "x" | "y";',
+    "| not | table |",
+    "```",
+  ].join("\n");
+  const cleaned = normalizeMarkdownTables(stripProtocolIds(stripInternalTaskJargon(rawMd)));
+  assert(cleaned.includes("对比结论\n\n| 字段 | 类型 |"), "must insert blank line before table");
+  assert(
+    cleaned.includes('| status | `"running" \\| "failed"` |'),
+    "must escape pipe inside inline code within GFM table row",
+  );
+  assert(
+    cleaned.includes('type Raw = "x" | "y";\n| not | table |'),
+    "fenced code blocks must stay byte-for-byte untouched",
+  );
+  assert.equal(
+    normalizeMarkdownTables(cleaned),
+    cleaned,
+    "normalizeMarkdownTables must be idempotent",
+  );
+
+  // 3. Secretary topic_created auto-select & activate_created_topic -> global unselect
+  const topicPlan = planDeskUpdatedRefresh(
+    { reason: "topic_created", topicId: "topic-new", threadId: null, workerSessionId: null },
+    "secretary",
+    "",
+  );
+  assert.equal(topicPlan.selectTopicId, "topic-new");
+  assert.equal(topicPlan.refreshSession, true);
+
+  const workerTopicPlan = planDeskUpdatedRefresh(
+    { reason: "topic_created", topicId: "topic-new", threadId: null, workerSessionId: null },
+    "worker-1",
+    "topic-old",
+  );
+  assert.equal(workerTopicPlan.selectTopicId, null);
+
+  let navProj = createInitialDeskProjectionState({
+    activeThreadId: "secretary",
+    selectedTopicId: "",
+  });
+  navProj = reduceDeskProjection(navProj, {
+    type: "activate_created_topic",
+    topic: {
+      id: "topic-new",
+      title: "新项目",
+      capabilityPackIds: [],
+      autoDispatch: true,
+      workspacePath: null,
+      memoryDoc: "",
+      stages: [],
+      archivedAt: null,
+      activeCoworkerCount: 0,
+      maxActiveCoworkers: 4,
+      workers: [],
+      workflowRuns: [],
+    },
+  });
+  assert.equal(navProj.selectedTopicId, "topic-new");
+  navProj = reduceDeskProjection(navProj, { type: "select_topic", topicId: "" });
+  assert.equal(navProj.selectedTopicId, "");
+}
+
 export default function verifyWebProjectionParsersPbt() {
   verifyParsersXmlRoundtripAndFuzz();
   verifyStreamProjectionConservationAndRewind();
   verifyDeOaAttentionAndSidebarInvariants();
   verifyWorkflowLayoutDiffAndIme();
   verifyStreamFencingAndWorkflowVersionMerge();
+  verifyRunFailureSanitizationProjectionAndLiveCleanup();
+  verifyMultiTurnStreamResetMarkdownTablesAndTopicSelect();
 }

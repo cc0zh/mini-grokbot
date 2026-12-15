@@ -9,6 +9,7 @@ import type {
   DeskWorkerSummary,
   Message,
   Run,
+  RunFailure,
   StageSubagentSummary,
   TaskMeta,
   UserMessage,
@@ -83,6 +84,15 @@ export type StreamBlock =
       readonly key: string;
       readonly createdAt: string;
       readonly messages: readonly Message[];
+    }
+  | {
+      readonly kind: "run_failure";
+      readonly key: string;
+      readonly runId: string;
+      readonly inputMessageId: string;
+      readonly createdAt: string;
+      readonly reason: RunFailure;
+      readonly detail?: string | undefined;
     }
   | {
       readonly kind: "settled_choice";
@@ -405,6 +415,56 @@ function tryConsumeDispatchOrUpdate(params: {
   };
 }
 
+function findFailedRunAnchorIndex(
+  messageBlocks: readonly StreamBlock[],
+  failedRun: Extract<Run, { status: "failed" }>,
+): number {
+  for (let i = messageBlocks.length - 1; i >= 0; i -= 1) {
+    const b = messageBlocks[i];
+    if (b?.kind === "assistant_turn" && b.message.runId === failedRun.id) {
+      return i;
+    }
+  }
+  return messageBlocks.findIndex(
+    (b) =>
+      (b.kind === "user_turn" && b.message.id === failedRun.inputMessageId) ||
+      (b.kind === "execution_unit" &&
+        (b.dispatchMsg?.id === failedRun.inputMessageId ||
+          b.updatesMsg?.id === failedRun.inputMessageId)),
+  );
+}
+
+function attachFailedRunBlocks(
+  messageBlocks: StreamBlock[],
+  runs: readonly Run[],
+  rewoundIds: ReadonlySet<string>,
+): void {
+  const failedRunsChronological = [...runs]
+    .reverse()
+    .filter(
+      (r): r is Extract<Run, { status: "failed" }> =>
+        r.status === "failed" && r.reason !== "interrupted" && !rewoundIds.has(r.inputMessageId),
+    );
+  for (const failedRun of failedRunsChronological) {
+    const targetIdx = findFailedRunAnchorIndex(messageBlocks, failedRun);
+    const anchorBlock = targetIdx >= 0 ? messageBlocks[targetIdx] : undefined;
+    const failureBlock: StreamBlock = {
+      kind: "run_failure",
+      key: `run-fail-${failedRun.id}`,
+      runId: failedRun.id,
+      inputMessageId: failedRun.inputMessageId,
+      createdAt: anchorBlock ? anchorBlock.createdAt : failedRun.endedAt || failedRun.startedAt,
+      reason: failedRun.reason,
+      ...(failedRun.detail ? { detail: failedRun.detail } : {}),
+    };
+    if (targetIdx >= 0) {
+      messageBlocks.splice(targetIdx + 1, 0, failureBlock);
+    } else {
+      messageBlocks.push(failureBlock);
+    }
+  }
+}
+
 export function projectStreamBlocks(params: {
   readonly activeThreadId: string;
   readonly session: DeskSessionSnapshot | null;
@@ -527,6 +587,8 @@ export function projectStreamBlocks(params: {
       idx += 1;
     }
   }
+
+  attachFailedRunBlocks(messageBlocks, session.runs, rewoundIds);
 
   const settledBlocks: StreamBlock[] = params.settledChoices
     .filter((c) => params.activeThreadId === "secretary" || c.threadId === params.activeThreadId)

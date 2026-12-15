@@ -478,6 +478,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       if (!policyDecision.allowed) {
         return deny(toolName, risk, policyDecision.code, idempotencyKey, policyDecision.detail);
       }
+      const isIdempotentState = getToolCatalogEntry(toolName)?.idempotentSessionState === true;
       if (context.sandboxMode === "readonly_shared" && risk === "write") {
         return deny(
           toolName,
@@ -487,10 +488,11 @@ export function createToolGate(context: ToolGateContext): ToolGate {
           "readonly_shared",
         );
       }
-      if (risk === "control" && succeededControlKeys.has(idempotencyKey)) {
+      if (!isIdempotentState && risk === "control" && succeededControlKeys.has(idempotencyKey)) {
         return deny(toolName, risk, "duplicate_mutation_blocked", idempotencyKey);
       }
       if (
+        !isIdempotentState &&
         trustLevel === "delegated" &&
         (risk === "control" || risk === "write") &&
         recordedMutationCount >= maxDelegatedMutations
@@ -507,7 +509,8 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       logDecision(toolName, risk, "allow");
       return { allowed: true, trustLevel, idempotencyKey };
     },
-    recordSuccess(_toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+    recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+      if (getToolCatalogEntry(toolName)?.idempotentSessionState === true) return;
       if (risk === "control") {
         succeededControlKeys.add(idempotencyKey);
       }

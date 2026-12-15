@@ -27,6 +27,7 @@ export type ProgressTrackerProps = {
 };
 
 const DEFAULT_SETTLE_COLLAPSE_MS = 2_500;
+const DEFAULT_UNFINISHED_COLLAPSE_MS = 4_000;
 
 const STEP_RING_GLYPH: Readonly<Record<ProgressStepStatus, string>> = {
   done: "✓",
@@ -55,6 +56,26 @@ function resolveSummaryText(params: {
     return `已完成 ${params.doneCount}/${params.totalCount} · 未完结`;
   }
   return `${params.doneCount}/${params.totalCount}`;
+}
+
+function resolveCompactSummaryMode(params: {
+  readonly isCompletedIdle: boolean;
+  readonly settledCollapsed: boolean;
+  readonly isUnfinishedIdle: boolean;
+  readonly unfinishedCollapsed: boolean;
+  readonly userOverride: boolean | null;
+}): {
+  readonly summaryMode: "completed-summary" | "unfinished";
+  readonly dismissLabel: string;
+} | null {
+  if (params.userOverride === true) return null;
+  if (params.isCompletedIdle && params.settledCollapsed) {
+    return { summaryMode: "completed-summary", dismissLabel: "关闭已完成清单" };
+  }
+  if (params.isUnfinishedIdle && params.unfinishedCollapsed) {
+    return { summaryMode: "unfinished", dismissLabel: "关闭未完结清单" };
+  }
+  return null;
 }
 
 function resolveAutoExpanded(params: {
@@ -107,15 +128,19 @@ function ProgressStepList({
   );
 }
 
-function CompactDoneSummaryBar({
+function CompactSummaryBar({
   testId,
   className,
+  summaryMode,
+  dismissLabel,
   summaryText,
   onExpand,
   onDismiss,
 }: {
   readonly testId?: string | undefined;
   readonly className?: string | undefined;
+  readonly summaryMode: "completed-summary" | "unfinished";
+  readonly dismissLabel: string;
   readonly summaryText: string;
   readonly onExpand: () => void;
   readonly onDismiss: () => void;
@@ -124,7 +149,7 @@ function CompactDoneSummaryBar({
     <div
       data-testid={testId}
       data-expanded="false"
-      data-mode="completed-summary"
+      data-mode={summaryMode}
       className={["ui-pgtc", "ui-pgtc--summary", className].filter(Boolean).join(" ")}
     >
       <style href="ui-progress-tracker-clean" precedence="default">
@@ -138,11 +163,14 @@ function CompactDoneSummaryBar({
           className="ui-pgtc__summary-btn"
           data-testid="todo-summary-expand"
         >
+          {summaryMode === "unfinished" ? (
+            <span className="ui-pgtc__pulse ui-pgtc__pulse--unfinished" aria-hidden="true" />
+          ) : null}
           <span className="ui-pgtc__summary-text tabular-nums">{summaryText}</span>
         </button>
         <button
           type="button"
-          aria-label="关闭已完成清单"
+          aria-label={dismissLabel}
           data-testid="todo-summary-dismiss"
           onClick={onDismiss}
           className="ui-pgtc__dismiss"
@@ -167,35 +195,49 @@ export function ProgressTracker({
   testId,
   className,
 }: ProgressTrackerProps) {
+  const stepsSignature = steps.map((s) => `${s.id}:${s.status}:${s.label}`).join("|");
   const prevLenRef = useRef(0);
   const prevThreadRef = useRef(threadId);
+  const prevStepsSigRef = useRef(stepsSignature);
+  const prevRunningRef = useRef(workerRunning);
   const [listEpoch, setListEpoch] = useState(0);
   const [overrideByKey, setOverrideByKey] = useState<Record<string, boolean | null>>({});
   const [dismissedByKey, setDismissedByKey] = useState<Record<string, boolean>>({});
   const [settledByKey, setSettledByKey] = useState<Record<string, boolean>>({});
+  const [unfinishedCollapsedByKey, setUnfinishedCollapsedByKey] = useState<Record<string, boolean>>(
+    {},
+  );
 
   useEffect(() => {
     if (prevThreadRef.current !== threadId) {
       prevThreadRef.current = threadId;
       prevLenRef.current = steps.length;
+      prevStepsSigRef.current = stepsSignature;
+      prevRunningRef.current = workerRunning;
       setListEpoch(steps.length > 0 ? 1 : 0);
       return;
     }
-    if (prevLenRef.current === 0 && steps.length > 0) {
+    const sigChanged = prevStepsSigRef.current !== stepsSignature;
+    const resumedRunning = !prevRunningRef.current && workerRunning;
+    if ((prevLenRef.current === 0 && steps.length > 0) || sigChanged || resumedRunning) {
       setListEpoch((n) => n + 1);
     }
     prevLenRef.current = steps.length;
-  }, [threadId, steps.length]);
+    prevStepsSigRef.current = stepsSignature;
+    prevRunningRef.current = workerRunning;
+  }, [threadId, steps.length, stepsSignature, workerRunning]);
 
   const epochKey = `${threadId}:${listEpoch}`;
   const userOverride = overrideByKey[epochKey] ?? null;
   const dismissed = Boolean(dismissedByKey[epochKey]);
   const settledCollapsed = Boolean(settledByKey[epochKey]);
+  const unfinishedCollapsed = Boolean(unfinishedCollapsedByKey[epochKey]);
 
   const doneCount = steps.filter((s) => s.status === "done").length;
   const totalCount = steps.length;
   const isCompletedIdle =
     (mode === "completed" || (totalCount > 0 && doneCount === totalCount)) && !workerRunning;
+  const isUnfinishedIdle = mode === "unfinished" && !isCompletedIdle && !workerRunning;
 
   useEffect(() => {
     if (!isCompletedIdle || totalCount === 0 || settledByKey[epochKey]) return;
@@ -204,6 +246,14 @@ export function ProgressTracker({
     }, settleCollapseMs);
     return () => window.clearTimeout(timer);
   }, [isCompletedIdle, totalCount, epochKey, settleCollapseMs, settledByKey]);
+
+  useEffect(() => {
+    if (!isUnfinishedIdle || totalCount === 0 || unfinishedCollapsedByKey[epochKey]) return;
+    const timer = window.setTimeout(() => {
+      setUnfinishedCollapsedByKey((prev) => ({ ...prev, [epochKey]: true }));
+    }, DEFAULT_UNFINISHED_COLLAPSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [isUnfinishedIdle, totalCount, epochKey, unfinishedCollapsedByKey]);
 
   if (totalCount === 0 || dismissed) return null;
 
@@ -230,14 +280,27 @@ export function ProgressTracker({
     setOverrideByKey((prev) => ({ ...prev, [epochKey]: !expanded }));
   };
 
-  if (isCompletedIdle && settledCollapsed && userOverride !== true) {
+  const handleDismiss = () => {
+    setDismissedByKey((prev) => ({ ...prev, [epochKey]: true }));
+  };
+
+  const compactConfig = resolveCompactSummaryMode({
+    isCompletedIdle,
+    settledCollapsed,
+    isUnfinishedIdle,
+    unfinishedCollapsed,
+    userOverride,
+  });
+  if (compactConfig) {
     return (
-      <CompactDoneSummaryBar
+      <CompactSummaryBar
         testId={testId}
         className={className}
+        summaryMode={compactConfig.summaryMode}
+        dismissLabel={compactConfig.dismissLabel}
         summaryText={summaryText}
         onExpand={toggleExpanded}
-        onDismiss={() => setDismissedByKey((prev) => ({ ...prev, [epochKey]: true }))}
+        onDismiss={handleDismiss}
       />
     );
   }
@@ -252,24 +315,37 @@ export function ProgressTracker({
       <style href="ui-progress-tracker-clean" precedence="default">
         {css}
       </style>
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={toggleExpanded}
-        className="ui-pgtc__dock"
-      >
-        <span className={resolvePulseClass(workerRunning, mode)} aria-hidden="true" />
-        <span className="ui-pgtc__title">{title}</span>
-        {!expanded && activeStep && mode !== "unfinished" ? (
-          <span className="ui-pgtc__current">· {activeStep.label}</span>
+      <div className="ui-pgtc__dock-row">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={toggleExpanded}
+          className="ui-pgtc__dock"
+        >
+          <span className={resolvePulseClass(workerRunning, mode)} aria-hidden="true" />
+          <span className="ui-pgtc__title">{title}</span>
+          {!expanded && activeStep && mode !== "unfinished" ? (
+            <span className="ui-pgtc__current">· {activeStep.label}</span>
+          ) : null}
+          <span className="ui-pgtc__count tabular-nums" data-testid="todo-tracker-summary">
+            {summaryText}
+          </span>
+          <span className="ui-pgtc__chev" aria-hidden="true">
+            {expanded ? "▾" : "▴"}
+          </span>
+        </button>
+        {!workerRunning ? (
+          <button
+            type="button"
+            aria-label="关闭任务清单"
+            data-testid="todo-dock-dismiss"
+            onClick={handleDismiss}
+            className="ui-pgtc__dismiss ui-pgtc__dock-close"
+          >
+            ×
+          </button>
         ) : null}
-        <span className="ui-pgtc__count tabular-nums" data-testid="todo-tracker-summary">
-          {summaryText}
-        </span>
-        <span className="ui-pgtc__chev" aria-hidden="true">
-          {expanded ? "▾" : "▴"}
-        </span>
-      </button>
+      </div>
       <div
         role="progressbar"
         aria-label={title}
@@ -338,11 +414,20 @@ const css = /* css */ `
   background: var(--aui-subtle);
   color: var(--aui-ink);
 }
+.ui-pgtc__dock-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+.ui-pgtc__dock-close {
+  margin-right: 6px;
+}
 .ui-pgtc__dock {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 7px;
-  width: 100%;
   height: 32px;
   padding: 0 12px;
   margin: 0;

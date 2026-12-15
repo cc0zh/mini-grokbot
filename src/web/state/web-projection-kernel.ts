@@ -2,6 +2,7 @@ import type {
   Checkpoint,
   DeskSessionSnapshot,
   DeskSnapshot,
+  DeskTopicView,
   MemoryItem,
   WorkflowRunSummary,
 } from "../../contracts/index.js";
@@ -189,6 +190,7 @@ export type DeskProjectionAction =
       readonly topicHintId?: string | undefined;
     }
   | { readonly type: "select_topic"; readonly topicId: string }
+  | { readonly type: "activate_created_topic"; readonly topic: DeskTopicView }
   | { readonly type: "set_memory_query"; readonly query: string }
   | { readonly type: "begin_desk_sync"; readonly gen: number }
   | { readonly type: "receive_desk_response"; readonly gen: number; readonly desk: DeskSnapshot }
@@ -288,9 +290,8 @@ function applySessionResponse(
   if (existing) {
     const latest = session.latestRun;
     const isConfirmedSettled = settledSet.has(existing.runId);
-    const isResyncReconciled =
-      req.isResync && existing.streamSeq <= req.atStreamSeq && latest?.status !== "running";
-    if (isConfirmedSettled || isResyncReconciled) {
+    const isSnapshotSettled = existing.streamSeq <= req.atStreamSeq && latest?.status !== "running";
+    if (isConfirmedSettled || isSnapshotSettled) {
       const copy = { ...state.liveStreams };
       delete copy[req.threadId];
       liveStreams = copy;
@@ -353,12 +354,13 @@ function applySseStreamUpdate(
   };
 
   if (action.type === "sse_text_delta") {
+    const nextText = action.evt.reset ? action.evt.delta : base.text + action.evt.delta;
     return {
       ...state,
       nextStreamSeq: nextSeq,
       liveStreams: {
         ...state.liveStreams,
-        [threadId]: { ...base, text: base.text + action.evt.delta },
+        [threadId]: { ...base, text: nextText },
       },
     };
   }
@@ -396,9 +398,29 @@ function applyNavAction(
   state: DeskProjectionState,
   action: Extract<
     DeskProjectionAction,
-    { type: "select_thread" | "select_topic" | "set_memory_query" }
+    { type: "select_thread" | "select_topic" | "activate_created_topic" | "set_memory_query" }
   >,
 ): DeskProjectionState {
+  if (action.type === "activate_created_topic") {
+    const nextDesk = state.desk
+      ? {
+          ...state.desk,
+          topics: state.desk.topics.some((t) => t.id === action.topic.id)
+            ? state.desk.topics.map((t) => (t.id === action.topic.id ? action.topic : t))
+            : [action.topic, ...state.desk.topics],
+        }
+      : null;
+    const changed =
+      state.activeThreadId !== "secretary" || state.selectedTopicId !== action.topic.id;
+    return {
+      ...state,
+      ...(nextDesk ? { desk: nextDesk } : {}),
+      activeThreadId: "secretary",
+      selectedTopicId: action.topic.id,
+      sessionReqGen: changed ? state.sessionReqGen + 1 : state.sessionReqGen,
+      session: state.session?.session.id === "secretary" ? state.session : null,
+    };
+  }
   if (action.type === "select_thread") {
     const nextTopicId = action.topicHintId ?? state.selectedTopicId;
     if (action.threadId === state.activeThreadId && nextTopicId === state.selectedTopicId) {
@@ -478,6 +500,7 @@ export function reduceDeskProjection(
   if (
     action.type === "select_thread" ||
     action.type === "select_topic" ||
+    action.type === "activate_created_topic" ||
     action.type === "set_memory_query"
   ) {
     return applyNavAction(state, action);

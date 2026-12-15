@@ -53,7 +53,8 @@ export function reduceLiveStreams(
     return { ...state, [threadId]: { threadId, runId, text: "", thinking: "", activities: [] } };
   }
   if (action.type === "text_delta") {
-    return { ...state, [threadId]: { ...base, text: base.text + action.evt.delta } };
+    const nextText = action.evt.reset ? action.evt.delta : base.text + action.evt.delta;
+    return { ...state, [threadId]: { ...base, text: nextText } };
   }
   if (action.type === "thinking_delta") {
     return { ...state, [threadId]: { ...base, thinking: base.thinking + action.evt.delta } };

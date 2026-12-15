@@ -128,10 +128,10 @@ function ComposerToolbarLeft({
   readonly onPickImages: () => void;
 }) {
   const activeTopics = topics.filter((t) => !t.archivedAt);
-  const currentTopicTitle =
-    activeTopics.find((t) => t.id === effectiveTopicId)?.title ??
-    activeTopics[0]?.title ??
-    "选择项目";
+  const selectedTopic = effectiveTopicId
+    ? (activeTopics.find((t) => t.id === effectiveTopicId) ?? null)
+    : null;
+  const currentTopicTitle = selectedTopic?.title ?? "全局秘书";
   const atLimit = attachmentCount >= MAX_MESSAGE_ATTACHMENTS;
   const attachTooltip =
     supportsVision === null
@@ -155,7 +155,7 @@ function ComposerToolbarLeft({
               type="button"
               aria-label="选择目标项目"
               data-testid="composer-topic-select"
-              data-topic-id={effectiveTopicId}
+              data-topic-id={selectedTopic?.id ?? ""}
               onClick={toggle}
               className="desk-cmp__capsule"
             >
@@ -164,13 +164,22 @@ function ComposerToolbarLeft({
               <span>▾</span>
             </button>
           )}
-          items={activeTopics.map((topic) => ({
-            id: topic.id,
-            label: topic.title,
-            active: topic.id === effectiveTopicId,
-            testId: `composer-topic-opt-${topic.id}`,
-            onSelect: () => onSelectTopic(topic.id),
-          }))}
+          items={[
+            {
+              id: "__global__",
+              label: "全局秘书（不限定项目）",
+              active: selectedTopic === null,
+              testId: "composer-topic-opt-global",
+              onSelect: () => onSelectTopic(""),
+            },
+            ...activeTopics.map((topic) => ({
+              id: topic.id,
+              label: topic.title,
+              active: topic.id === effectiveTopicId,
+              testId: `composer-topic-opt-${topic.id}`,
+              onSelect: () => onSelectTopic(topic.id),
+            })),
+          ]}
         />
       ) : null}
       <span

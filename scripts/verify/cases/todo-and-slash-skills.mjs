@@ -146,21 +146,19 @@ export default async function verifyTodoAndSlashSkillsCase() {
     }
 
     if (lastUser.includes("TURN_1_UNFINISHED")) {
+      const identicalArgs = {
+        todos: [
+          { id: "dup", text: "第一步：读取配置", status: "completed" },
+          { id: "dup", text: "   ", status: "pending" },
+          { text: "第二步：实现核心逻辑", status: "in_progress" },
+          { text: "第三步：运行验证", status: "in_progress" },
+        ],
+      };
       await sseToolCalls(
         res,
         [
-          {
-            id: "call_todo_1",
-            name: "todo_write",
-            arguments: {
-              todos: [
-                { id: "dup", text: "第一步：读取配置", status: "completed" },
-                { id: "dup", text: "   ", status: "pending" },
-                { text: "第二步：实现核心逻辑", status: "in_progress" },
-                { text: "第三步：运行验证", status: "in_progress" },
-              ],
-            },
-          },
+          { id: "call_todo_1a", name: "todo_write", arguments: identicalArgs },
+          { id: "call_todo_1b", name: "todo_write", arguments: identicalArgs },
         ],
         { model },
       );
@@ -342,6 +340,14 @@ export default async function verifyTodoAndSlashSkillsCase() {
     );
 
     const snapAfterTurn1 = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+    const todoReceiptsTurn1 = (snapAfterTurn1.body.toolReceipts ?? []).filter(
+      (r) => r.toolName === "todo_write",
+    );
+    assert.equal(todoReceiptsTurn1.length, 2, "both identical todo_write calls must execute");
+    assert(
+      todoReceiptsTurn1.every((r) => r.ok === true),
+      "identical todo_write calls in same run must never fail with duplicate_mutation_blocked",
+    );
     const todos1 = snapAfterTurn1.body.session.taskMeta?.todos ?? [];
     assert.equal(todos1.length, 3, "blank item must be filtered");
     assert.equal(todos1[0].status, "done", "completed must map to done");
@@ -422,6 +428,39 @@ export default async function verifyTodoAndSlashSkillsCase() {
       return s.body.session.workerState !== "running" && observedHotSkillPrompt.length > 0;
     });
     assert(observedHotSkillPrompt.includes("HOT_ADDED_MARKER"));
+
+    // 9. Stale unfinished todos from Turn N must deterministically clear when Turn N+1 settles normally without touching todo_write
+    const t5Res = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}/messages`, {
+      method: "POST",
+      body: { submissionId: randomUUID(), text: "TURN_1_UNFINISHED_AGAIN" },
+    });
+    assert.equal(t5Res.status, 200);
+    await pollUntil("turn 5 unfinished settled", async () => {
+      const s = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+      return (
+        s.body.session.workerState !== "running" &&
+        (s.body.session.taskMeta?.todos?.length ?? 0) === 3
+      );
+    });
+
+    const t6Res = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}/messages`, {
+      method: "POST",
+      body: { submissionId: randomUUID(), text: "普通问答不调todo直接完结" },
+    });
+    assert.equal(t6Res.status, 200);
+    await pollUntil("turn 6 normal settle clears stale unfinished todos", async () => {
+      const s = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+      return (
+        s.body.session.workerState !== "running" &&
+        (s.body.session.taskMeta?.todos?.length ?? -1) === 0
+      );
+    });
+    const snapAfterTurn6 = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+    assert.deepEqual(
+      snapAfterTurn6.body.session.taskMeta?.todos ?? [],
+      [],
+      "Untouched stale unfinished todos from prior turn must be cleared on normal turn completion",
+    );
   } finally {
     await service.close();
     await fixture.close();

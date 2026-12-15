@@ -300,7 +300,13 @@ function computeWorkerMetrics(
   registry: TopicCapabilityRegistry,
 ) {
   const systemPrompt = WORKER_SYSTEM_PROMPT;
-  const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id);
+  const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id, {
+    sessionKind: data.sessionKind,
+    agentType: data.agentType,
+    callerDepth: data.worker.depth,
+    ...(data.worker.allowedPacks !== null ? { allowedPacks: data.worker.allowedPacks } : {}),
+    ...(data.worker.workflowRunId ? { workflowRunId: data.worker.workflowRunId } : {}),
+  });
   const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
 
   const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex, data.l2RemainingCount ?? 0);

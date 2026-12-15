@@ -932,12 +932,19 @@ try {
 
         // 5b (P1-2): When composer resolves the remaining NEED_DECISION card and receives 409, draft & quote MUST be preserved.
         await page5.evaluate(() => {
-          const prose = document.querySelector(
-            '[data-testid="stream-timeline"] [data-quote-zone="stream"]',
-          );
+          const zones = [
+            ...document.querySelectorAll(
+              '[data-testid="stream-timeline"] [data-quote-zone="stream"]',
+            ),
+          ];
+          const prose = zones.at(-1);
           if (!prose) return;
+          prose.scrollIntoView({ block: "nearest" });
           const walker = document.createTreeWalker(prose, NodeFilter.SHOW_TEXT);
-          const firstText = walker.nextNode();
+          let firstText = walker.nextNode();
+          while (firstText && (firstText.textContent?.trim().length ?? 0) < 2) {
+            firstText = walker.nextNode();
+          }
           if (!firstText) return;
           const range = document.createRange();
           range.setStart(firstText, 0);

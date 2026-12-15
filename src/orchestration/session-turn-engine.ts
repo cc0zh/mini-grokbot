@@ -271,7 +271,13 @@ function commitFencedTurnFailure(params: {
       },
       nowStr,
     );
-    ctx.store.failRun(turn.threadId, turn.runId, reduced.failReason, params.usage);
+    ctx.store.failRun(
+      turn.threadId,
+      turn.runId,
+      reduced.failReason,
+      params.usage,
+      reduced.failureDetail,
+    );
     let createdAttentionId: string | null = null;
     if (reduced.receipt && reduced.nextWorkerState) {
       ctx.store.saveWorkerReceipt(turn.threadId, reduced.receipt, reduced.nextWorkerState);
@@ -460,13 +466,14 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         maxLlmTurns: monitor.maxLlmTurns,
         maxToolCalls: monitor.maxToolCalls,
         onActivity: monitor.onActivity,
-        onTextDelta: (delta) => {
+        onTextDelta: (delta, meta) => {
           monitor.onFallbackText();
           ctx.emitStreamEvent("desk.text_delta", {
             threadId: turn.threadId,
             runId: turn.runId,
             role: turn.sessionKind,
             delta,
+            reset: meta?.reset,
           });
         },
         onThinkingDelta: (delta) => {

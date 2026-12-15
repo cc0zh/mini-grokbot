@@ -197,7 +197,9 @@ export const SidebarNav = memo(function SidebarNav(props: SidebarNavProps) {
         <button
           type="button"
           data-testid="nav-secretary"
-          data-active={props.activeThreadId === "secretary" ? "" : undefined}
+          data-active={
+            props.activeThreadId === "secretary" && !props.selectedTopicId ? "" : undefined
+          }
           onClick={props.onSelectSecretary}
           className="desk-sb__fixed-item"
         >
@@ -351,8 +353,8 @@ const css = /* css */ `
 .desk-sb__unread-dot { width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--aui-blue); flex: none; }
 .desk-sb__archived { margin-top: 8px; padding-top: 6px; border-top: 0.5px solid var(--aui-border); }
 .desk-sb__archived-toggle { display: flex; align-items: center; gap: 5px; width: 100%; height: 25px; padding: 0 6px; border: 0; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11.5px; cursor: pointer; }
-.desk-sb__foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 6px 2px; border-top: 1px solid var(--border); font-size: 11px; color: var(--aui-muted); }
-.desk-sb__model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--aui-font-mono); font-size: 10.5px; }
-.desk-sb__theme-btn { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 7px; border: 0; border-radius: 5px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.desk-sb__foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 6px 2px; border-top: 1px solid var(--border); font-size: 11px; color: var(--aui-muted); min-width: 0; }
+.desk-sb__model { flex: 1 1 0%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--aui-font-mono); font-size: 10.5px; }
+.desk-sb__theme-btn { flex: 0 0 auto; flex-shrink: 0; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 7px; border: 0; border-radius: 5px; background: transparent; color: var(--aui-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .desk-sb__theme-btn:hover { background: var(--aui-subtle); color: var(--aui-ink); }
 `;

@@ -32,7 +32,7 @@ const MODEL_TRUNCATED_RE =
   /model_output_truncated|output_truncated|max_output_tokens|finish_reason[=:\s"']*length/i;
 
 const MODEL_CONFIG_RE =
-  /\b(?:401|403|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication|model[_\s-]*not[_\s-]*found|missing[_\s-]*(?:api[_\s-]*key|base[_\s-]*url))\b/i;
+  /\b(?:401|403|404|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|authentication|model[_\s-]*not[_\s-]*found|endpoint[_\s-]*not[_\s-]*found|missing[_\s-]*(?:api[_\s-]*key|base[_\s-]*url)|OPENAI_(?:API_KEY|BASE_URL|MODEL|CONTEXT_WINDOW)|AI_MODE)\b/i;
 
 const INTERRUPTED_RE = /\b(?:aborted|interrupted|worker_aborted|cancelled|canceled)\b/i;
 
@@ -178,9 +178,32 @@ function hasProgressForBudgetRetry(input: {
   return !anomalies.includes("repeated_failure_streak") && !anomalies.includes("high_reread_churn");
 }
 
+function sanitizeFailureDetail(rawError: string | null | undefined): string {
+  const { body } = stripModelErrorPrefix(rawError);
+  if (!body) return "";
+  const redacted = body
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]+/g, "[REDACTED_KEY]")
+    .replace(/\bgithub_pat_\S+/g, "[REDACTED_TOKEN]")
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED_TOKEN]")
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+@)/g, "$1[REDACTED]@")
+    .replace(
+      /([?&](?:api[_-]?key|key|token|secret|password|access_token|auth|signature|sig)=)[^&\s#]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /\b((?:OPENAI_API_KEY|API_KEY|SECRET|TOKEN|PASSWORD|AUTHORIZATION)\s*[:=]\s*["']?)[^\s"',;]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  return redacted.length > 280 ? `${redacted.slice(0, 279)}…` : redacted;
+}
+
 export const FailurePolicy = Object.freeze({
   classify: classifyExecutionFailure,
   hasProgressForBudgetRetry,
+  sanitizeFailureDetail,
 });
 
 /* -------------------------------------------------------------------------- */

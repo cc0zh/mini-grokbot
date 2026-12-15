@@ -303,6 +303,7 @@ export interface DataPlaneToolHandlers {
     limit?: number;
   }): unknown;
   memoryRead(input: { id: string }): unknown;
+  memoryRuleWrite?(input: { summary: string; detail?: string | undefined }): unknown;
   inspectReceipt?(input: InspectReceiptInput): unknown;
   activateSkill?(input: ActivateSkillInput): ActivateSkillResult;
   todoWrite?(input: TodoWriteInput): TodoWriteResult;
@@ -501,7 +502,7 @@ export interface AgentTurnExecutionRequest {
   maxToolCalls?: number;
   onActivity?: (event: SessionActivityEvent) => void;
   onThinkingDelta?: (delta: string) => void;
-  onTextDelta?: (delta: string) => void;
+  onTextDelta?: (delta: string, meta?: { readonly reset?: boolean }) => void;
   onToolActivity?: (event: DeskToolActivityEvent) => void;
   onToolExecution?: ((capture: ToolExecutionCapture) => void) | undefined;
   setSteerHandler?: (handler: ((text: string) => boolean) | undefined) => void;

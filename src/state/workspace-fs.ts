@@ -359,6 +359,10 @@ export function readWorkspaceFileRange(
   };
 }
 
+const MANAGED_ROOT_MEMORY_RE = /^(?:RULES|MEMORY)\.md$/i;
+const MANAGED_MEMORY_MIRROR_MSG =
+  "项目规则与经验由记忆库 memory_items 统一管理并自动镜像至 .desk/memory/RULES.md 与 MEMORY.md；写入项目规则请调用 memory_rule_write 工具，勿在工作区根目录直接创建 RULES.md 或 MEMORY.md。";
+
 export function editWorkspaceFile(
   rootDir: string,
   rawRelPath: string,
@@ -376,6 +380,7 @@ export function editWorkspaceFile(
       ok: false;
       code:
         | WorkspacePathErrorCode
+        | "managed_memory_mirror"
         | "file_not_found"
         | "invalid_edit"
         | "not_found"
@@ -389,7 +394,12 @@ export function editWorkspaceFile(
     return { ok: false, code, message: `Invalid target path: ${code}` };
   }
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-  if (!st?.isFile()) return { ok: false, code: "file_not_found", message: "File not found." };
+  if (!st?.isFile()) {
+    if (MANAGED_ROOT_MEMORY_RE.test(resolved.relPath)) {
+      return { ok: false, code: "managed_memory_mirror", message: MANAGED_MEMORY_MIRROR_MSG };
+    }
+    return { ok: false, code: "file_not_found", message: "File not found." };
+  }
   if (!input.oldText) {
     return { ok: false, code: "invalid_edit", message: "oldText must be non-empty." };
   }
@@ -495,9 +505,12 @@ export function writeWorkspaceFile(
   content: string,
 ):
   | { ok: true; path: string; size: number; mtimeMs: number }
-  | { ok: false; code: WorkspacePathErrorCode } {
+  | { ok: false; code: WorkspacePathErrorCode | "managed_memory_mirror"; message?: string } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
   if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
+  if (MANAGED_ROOT_MEMORY_RE.test(resolved.relPath) && !existsSync(resolved.absPath)) {
+    return { ok: false, code: "managed_memory_mirror", message: MANAGED_MEMORY_MIRROR_MSG };
+  }
   mkdirSync(path.dirname(resolved.absPath), { recursive: true });
   writeFileSync(resolved.absPath, content, "utf8");
   const st = statSync(resolved.absPath);

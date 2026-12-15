@@ -355,10 +355,13 @@ export function dispatchDeskAction(
       scope: act.scope,
       ...(act.topicId !== undefined ? { topicId: act.topicId } : {}),
       file: act.file,
+      ...(act.openExternal !== undefined ? { openExternal: act.openExternal } : {}),
     });
     if (res.status === 404) return { status: 404, body: { error: { code: res.code } } };
-    if (env.DESK_OPEN_DRY_RUN !== "1") openInOsApp(res.absPath);
-    return { status: 200, body: { opened: true, path: res.absPath } };
+    if (act.openExternal === true && env.DESK_OPEN_DRY_RUN !== "1") {
+      openInOsApp(res.absPath);
+    }
+    return { status: 200, body: { opened: true, path: res.absPath, content: res.content } };
   }
   if (isCheckpointForkAction(act)) {
     return handleCheckpointForkAction(desk, act);

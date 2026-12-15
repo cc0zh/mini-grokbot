@@ -9,6 +9,7 @@ import {
   contractId,
   contractNonblankText,
   contractTimestamp,
+  runFailureSchema,
   runSchema,
   scheduleKindSchema,
   scheduleSchema,
@@ -434,6 +435,7 @@ export const deskSseEvents = {
     runId: id,
     role: sessionKindSchema,
     delta: z.string().min(1),
+    reset: z.boolean().optional(),
   }),
   "desk.tool_activity": z.strictObject({
     threadId: id,
@@ -453,6 +455,8 @@ export const deskSseEvents = {
     role: sessionKindSchema,
     topicId: id.nullable(),
     status: z.enum(["completed", "waiting_user", "stalled", "error", "interrupted"]),
+    failureReason: runFailureSchema.optional(),
+    failureDetail: z.string().max(400).optional(),
     blockedToolAttempts: z.array(deskBlockedToolAttemptSchema),
   }),
 } as const;

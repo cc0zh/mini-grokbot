@@ -285,10 +285,12 @@ export const runFromRow = (row: Row): Run => {
   if (row.status === "completed") {
     return runSchema.parse({ ...base, status: "completed", endedAt: row.ended_at });
   }
+  const rawDetail = row.failure_detail != null ? decodeText(row.failure_detail).trim() : "";
   return runSchema.parse({
     ...base,
     status: "failed",
     endedAt: row.ended_at,
     reason: row.failure_code,
+    ...(rawDetail.length > 0 ? { detail: rawDetail } : {}),
   });
 };
