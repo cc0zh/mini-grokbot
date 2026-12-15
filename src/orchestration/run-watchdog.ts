@@ -20,6 +20,7 @@ export class RunWatchdog {
   private idle: { cause: IdleCause; deadline: number } | undefined;
   private timer: NodeJS.Timeout | undefined;
   private disposed = false;
+  private scheduleSeq = 0;
   private readonly idleMs: Record<IdleCause, number>;
   private readonly runLeaseMs: number;
   private readonly maxRunTimeoutMs: number;
@@ -57,6 +58,7 @@ export class RunWatchdog {
     const next = Math.min(ceiling, Math.max(this.runLeaseDeadline, nowMs + this.runLeaseMs));
     if (next > this.runLeaseDeadline) {
       this.runLeaseDeadline = next;
+      this.scheduleSeq += 1;
       this.arm();
     }
     return this.runLeaseDeadline;
@@ -68,6 +70,7 @@ export class RunWatchdog {
       cause,
       deadline: performance.now() + this.idleMs[cause],
     };
+    this.scheduleSeq += 1;
     this.arm();
   }
 
@@ -95,8 +98,15 @@ export class RunWatchdog {
         : time >= this.runLeaseDeadline
           ? "run_hard"
           : cause;
-    this.dispose();
+    const seqBefore = this.scheduleSeq;
+    clearTimeout(this.timer);
+    this.timer = undefined;
     this.onTimeout(expired);
+    if (this.disposed) return false;
+    if (this.scheduleSeq !== seqBefore && this.nextTimeout().deadline > performance.now()) {
+      return true;
+    }
+    this.dispose();
     return false;
   }
 

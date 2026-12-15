@@ -58,8 +58,8 @@ jobs:
           TMP: ${{ runner.temp }}
         run: |
           pnpm run build:server
-          node scripts/verify-pbt.mjs --case fractal-snapshot-invariants,rewind-and-workspace-invariants,subagent-attenuation-invariants
-          node scripts/verify-desk.mjs --case snapshot-isolation-and-merge,coworker-subagent-and-rewind,workspace-core-workflow,workspace-and-escalation,receipt-and-ask-relay,dual-layer-memory
+          node scripts/verify-pbt.mjs --case fractal-snapshot-invariants,rewind-and-workspace-invariants,subagent-attenuation-invariants,runtime-hardening-invariants
+          node scripts/verify-desk.mjs --case snapshot-isolation-and-merge,coworker-subagent-and-rewind,workspace-core-workflow,workspace-and-escalation,receipt-and-ask-relay,dual-layer-memory,magpie-runtime-hardening
       - name: Build and run full Windows verification suite (main push)
         if: github.event_name != 'pull_request'
         env:

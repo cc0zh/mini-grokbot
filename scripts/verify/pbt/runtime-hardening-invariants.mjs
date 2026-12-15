@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,10 +23,13 @@ import { SettlementPolicy } from "../../../dist/governance/settlement-policy.js"
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
 import { parseCriticVerdict } from "../../../dist/governance/workflow-presets.js";
 import { buildCompactHandoffSummary } from "../../../dist/orchestration/handoff-summary.js";
+import { RunWatchdog } from "../../../dist/orchestration/run-watchdog.js";
+import { SkillSessionManager } from "../../../dist/orchestration/skill-sessions.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../../../dist/runtime/desk-context.js";
 import {
   buildSanitizedExecEnv,
   resolveWindowsNodeCliShim,
+  runProjectScript,
   unwrapWindowsCmdShim,
 } from "../../../dist/runtime/project-exec.js";
 import { removePathWithRetry } from "../../../dist/state/workspace-stage.js";
@@ -373,9 +384,259 @@ function verifySettlementAndReceiptGateInvariants() {
   assert(gateRes.reason?.includes("verification failed"));
 }
 
+async function verifyWatchdogIdleToolDeferralInvariant() {
+  const events = [];
+  let execRunning = true;
+  let idleModelTimedOut = false;
+  const start = performance.now();
+  const wd = new RunWatchdog(
+    start,
+    start,
+    (cause) => {
+      events.push(cause);
+      if (cause === "idle_tool" && execRunning) {
+        wd.setIdle("idle_tool");
+        return;
+      }
+      if (cause === "idle_model") {
+        idleModelTimedOut = true;
+      }
+    },
+    {
+      idleWindowMs: { idle_tool: 35, idle_model: 45, idle_text: 40 },
+      runTimeoutMs: 5_000,
+      maxRunTimeoutMs: 10_000,
+      chainTimeoutMs: 15_000,
+    },
+  );
+  try {
+    wd.setIdle("idle_tool");
+    await new Promise((r) => setTimeout(r, 95));
+    assert(
+      events.filter((c) => c === "idle_tool").length >= 2,
+      `watchdog must survive multiple idle_tool deferrals while exec runs (got ${JSON.stringify(events)})`,
+    );
+    execRunning = false;
+    wd.extendLease();
+    wd.setIdle("idle_model");
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      idleModelTimedOut,
+      true,
+      `watchdog must still fire idle_model after deferred long script returns (events=${JSON.stringify(events)})`,
+    );
+  } finally {
+    wd.dispose();
+  }
+}
+
+function verifyUtf8ByteEquivalencePbt() {
+  const encoder = new TextEncoder();
+  const corpusFragments = [
+    "ascii-only-1234",
+    "中文边界测试，包含标点！",
+    "🚀🔥🧪👩🏽‍🔬",
+    "e\u0301",
+    "\uD83D", // lone high surrogate
+    "\uDE80", // lone low surrogate
+    "mix\0null\r\nCRLF",
+  ];
+  runProperty(
+    "text-encoder-utf8-byte-length-equals-node-buffer",
+    50,
+    (rng, idx) => {
+      const parts = [];
+      const count = 2 + (idx % 6);
+      for (let i = 0; i < count; i += 1) {
+        parts.push(corpusFragments[Math.floor(rng() * corpusFragments.length)]);
+      }
+      return parts.join("");
+    },
+    (sample) => {
+      assert.equal(
+        encoder.encode(sample).length,
+        Buffer.byteLength(sample, "utf8"),
+        "TextEncoder UTF-8 byte length must match Buffer.byteLength 100%",
+      );
+      const lineText = `${sample}\n`;
+      const lineBytes = Math.max(1, Buffer.byteLength(lineText, "utf8"));
+      const repeats = Math.ceil((TOOL_OUTPUT_MAX_BYTES + 2_048) / lineBytes);
+      const repeated = lineText.repeat(repeats);
+      const bounded = truncateToolOutputText(repeated, {
+        mode: "head_tail",
+        spillRelPath: `${TOOL_OUTPUT_SPILL_REL_DIR}/utf8-${lineBytes}.log`,
+      });
+      assert.equal(bounded.truncated, true);
+      assert(
+        Buffer.byteLength(bounded.text, "utf8") <= TOOL_OUTPUT_MAX_BYTES,
+        "UTF-8/emoji/surrogate truncation must stay within 51,200 bytes",
+      );
+      assert.equal(
+        bounded.text.includes("\uFFFD") && !sample.includes("\uD83D") && !sample.includes("\uDE80"),
+        false,
+        "valid UTF-8 truncation must never split surrogate pairs into U+FFFD",
+      );
+    },
+  );
+}
+
+async function verifyExecOutputCompletenessMatrix() {
+  const root = mkdtempSync(join(tmpdir(), "mgb-pbt-exec-io-"));
+  try {
+    const wsOk = join(root, "ws-ok");
+    const wsSpillFail = join(root, "ws-spill-fail");
+    mkdirSync(wsOk, { recursive: true });
+    mkdirSync(wsSpillFail, { recursive: true });
+    // Block spill dir creation in wsSpillFail by placing a regular file at .mgb-tmp
+    writeFileSync(join(wsSpillFail, ".mgb-tmp"), "blocking file", "utf8");
+
+    const scriptDual = [
+      'process.stdout.write("OUT_LINE\\n".repeat(3200));',
+      'process.stderr.write("ERR_LINE\\n".repeat(3200));',
+    ].join("\n");
+    writeFileSync(join(wsOk, "dual-large.mjs"), scriptDual, "utf8");
+    const dualRes = await runProjectScript({
+      rootDir: wsOk,
+      command: "node",
+      args: ["dual-large.mjs"],
+      timeoutMs: 10_000,
+    });
+    assert.equal(dualRes.ok, true);
+    assert.equal(dualRes.exitCode, 0);
+    assert.equal(dualRes.outputTruncated, true);
+    assert.notEqual(dualRes.outputIncomplete, true);
+    assert(dualRes.spilledOutputPath, "dual-stream large output must spill to disk");
+    const dualSpillBody = readFileSync(join(wsOk, dualRes.spilledOutputPath), "utf8");
+    assert(dualSpillBody.includes("=== STDOUT ===") && dualSpillBody.includes("=== STDERR ==="));
+    assert(
+      Buffer.byteLength(dualRes.stdout, "utf8") + Buffer.byteLength(dualRes.stderr, "utf8") <=
+        46 * 1024,
+      "dual-stream combined inline output must stay bounded",
+    );
+
+    // >2 MiB capture limit with 3-byte UTF-8 Chinese chars (2 MiB % 3 === 2 -> tests boundary slicing)
+    writeFileSync(
+      join(wsOk, "over-2mib-utf8.mjs"),
+      'const chunk = "中".repeat(64 * 1024); for (let i = 0; i < 12; i++) process.stdout.write(chunk);\n',
+      "utf8",
+    );
+    const over2MibRes = await runProjectScript({
+      rootDir: wsOk,
+      command: "node",
+      args: ["over-2mib-utf8.mjs"],
+      timeoutMs: 15_000,
+    });
+    assert.equal(over2MibRes.ok, true, "capture truncation must NOT turn exit 0 into ok=false");
+    assert.equal(over2MibRes.exitCode, 0);
+    assert.equal(over2MibRes.captureTruncated, true);
+    assert.equal(over2MibRes.outputTruncated, true);
+    assert.equal(over2MibRes.outputIncomplete, true);
+    assert(over2MibRes.spilledOutputPath);
+    assert.equal(
+      over2MibRes.stdout.includes("full output saved"),
+      false,
+      "must NOT falsely claim full output saved when >2 MiB capture limit was hit",
+    );
+    const spilled2Mib = readFileSync(join(wsOk, over2MibRes.spilledOutputPath), "utf8");
+    assert.equal(
+      spilled2Mib.endsWith("\uFFFD"),
+      false,
+      "2 MiB UTF-8 capture boundary must not leave trailing U+FFFD",
+    );
+
+    // Spill failure with exit 0 vs exit 1
+    writeFileSync(
+      join(wsSpillFail, "spill-fail-ok.mjs"),
+      'process.stdout.write("LINE_OK\\n".repeat(4500));\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(wsSpillFail, "spill-fail-exit1.mjs"),
+      'process.stderr.write("ERR_FAIL\\n".repeat(4500)); process.exit(1);\n',
+      "utf8",
+    );
+    const spillFailOk = await runProjectScript({
+      rootDir: wsSpillFail,
+      command: "node",
+      args: ["spill-fail-ok.mjs"],
+      timeoutMs: 10_000,
+    });
+    assert.equal(spillFailOk.ok, true, "spill failure must NOT mark exit 0 command as failed");
+    assert.equal(spillFailOk.exitCode, 0);
+    assert.equal(spillFailOk.spillFailed, true);
+    assert.equal(spillFailOk.outputIncomplete, true);
+    assert.equal(spillFailOk.outputTruncated, true);
+    assert.equal(spillFailOk.spilledOutputPath, undefined);
+    assert(
+      spillFailOk.stdout.includes("spill") || spillFailOk.stdout.includes("incomplete"),
+      "truncation footer must report spill failure / incomplete output",
+    );
+
+    const spillFailExit1 = await runProjectScript({
+      rootDir: wsSpillFail,
+      command: "node",
+      args: ["spill-fail-exit1.mjs"],
+      timeoutMs: 10_000,
+    });
+    assert.equal(spillFailExit1.ok, false);
+    assert.equal(spillFailExit1.exitCode, 1);
+    assert.equal(spillFailExit1.spillFailed, true);
+    assert.equal(spillFailExit1.outputIncomplete, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+function verifySkillSessionManagerEquivalence() {
+  const mgr = new SkillSessionManager();
+  const fakeRuntime = {
+    resolveControlPlaneCatalog: () => ({
+      skills: [],
+      availableSkillsXml: "<skills>ctrl</skills>",
+      totalTokens: 5,
+      omittedCount: 0,
+      diagnostics: [],
+    }),
+    resolveDataPlaneCatalog: ({ workspaceRoot, assignedSkills }) => ({
+      skills: (assignedSkills ?? []).map((name) => ({
+        name,
+        description: `${name}:${workspaceRoot ?? "none"}`,
+        filePath: `/ws/${name}/SKILL.md`,
+        baseDir: `/ws/${name}`,
+        source: "project",
+        disableModelInvocation: false,
+      })),
+      availableSkillsXml: `<skills ws="${workspaceRoot ?? ""}">${(assignedSkills ?? []).join(",")}</skills>`,
+      totalTokens: 10,
+      omittedCount: 0,
+      diagnostics: [],
+    }),
+  };
+  assert.equal(mgr.hasThreadState("t-skill"), false);
+  const first = mgr.resolveDataCatalogs("t-skill", "/ws/a", ["alpha"], fakeRuntime);
+  assert.equal(mgr.hasThreadState("t-skill"), true);
+  const second = mgr.resolveDataCatalogs("t-skill", "/ws/b", ["beta"], fakeRuntime);
+  assert.equal(
+    second.frozenAvailableSkillsXml,
+    first.frozenAvailableSkillsXml,
+    "Position-2 frozen XML must remain invariant across workspace/skill changes",
+  );
+  assert.equal(
+    second.activeCatalog.skills[0]?.name,
+    "beta",
+    "Position-3 active catalog must reflect live skills",
+  );
+  mgr.clearThread("t-skill");
+  assert.equal(mgr.hasThreadState("t-skill"), false);
+}
+
 export default async function verifyRuntimeHardeningInvariants() {
   verifyWriteTimeTruncationBounds();
   verifyCompaction120KAnd20KTailInvariants();
   verifyVerdictCompactionAndExecWinInvariants();
   verifySettlementAndReceiptGateInvariants();
+  await verifyWatchdogIdleToolDeferralInvariant();
+  verifyUtf8ByteEquivalencePbt();
+  await verifyExecOutputCompletenessMatrix();
+  verifySkillSessionManagerEquivalence();
 }

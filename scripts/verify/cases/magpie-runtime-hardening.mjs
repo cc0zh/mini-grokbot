@@ -95,6 +95,7 @@ export default async function verifyMagpieRuntimeHardening() {
     compactionModels: [],
     compactionRetryFeedbacks: 0,
     compactionSubagentHeaders: [],
+    watchdogLongScriptReturned: false,
   };
 
   let wfTopicId = null;
@@ -520,6 +521,28 @@ export default async function verifyMagpieRuntimeHardening() {
       await sseText(res, "重读后已安全更新至 version=3。", { model });
       return;
     }
+    if (lastUserText.includes("WATCHDOG_LONG_EXEC_SILENCE")) {
+      const toolMsgs = messages.filter((m) => m.role === "tool").map(readMsgText);
+      if (toolMsgs.length === 0) {
+        await sseToolCalls(
+          res,
+          [{ name: "run_project_script", arguments: { command: "node", args: ["sleep-320.mjs"] } }],
+          { model },
+        );
+        return;
+      }
+      const parsed = JSON.parse(toolMsgs[0]);
+      assert.equal(parsed.ok, true);
+      assert(parsed.stdout.includes("LONG_SCRIPT_OK"));
+      state.watchdogLongScriptReturned = true;
+      await new Promise((resolve) => {
+        req.once("close", resolve);
+        res.once("close", resolve);
+        setTimeout(resolve, 4_000).unref();
+      });
+      return;
+    }
+
     if (lastUserText.includes("ABA_STEP_4_CTX")) {
       const staleInCurrent = lastUserText.includes("<stale-reads>");
       state.abaCtxRewindClearedStale = !staleInCurrent;
@@ -555,6 +578,7 @@ export default async function verifyMagpieRuntimeHardening() {
 
   let service = null;
   let ovService = null;
+  let wdService = null;
   try {
     service = createService({ dbPath, accessToken: token, env: baseEnv });
     const authed = async (path, init = {}) => {
@@ -876,7 +900,58 @@ export default async function verifyMagpieRuntimeHardening() {
       "watermark must advance past dead-lettered interval",
     );
     assert.equal(wmAfter.unmergedTurns, 0);
+
+    // 8. A08-01: Long script exceeding idle_tool window extends watchdog instead of disposing it,
+    //    so post-script model silence still triggers watchdog_idle_model.
+    await writeFile(
+      join(wsDir, "sleep-320.mjs"),
+      'setTimeout(() => { console.log("LONG_SCRIPT_OK"); }, 320);\n',
+      "utf8",
+    );
+    wdService = createService({
+      dbPath: ":memory:",
+      accessToken: "wd",
+      env: {
+        ...baseEnv,
+        DESK_WORKER_IDLE_MS: "120",
+        DESK_WORKER_HARD_TIMEOUT_MS: "5000",
+      },
+    });
+    const wdTopicRes = await wdService.app.request("http://desk.local/api/v1/desk/topics", {
+      method: "POST",
+      headers: { authorization: "Bearer wd", "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Watchdog Deferral Topic",
+        workspacePath: wsDir,
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+      }),
+    });
+    assert.equal(wdTopicRes.status, 201);
+    const wdTopic = await wdTopicRes.json();
+    const wWatchdog = wdService.desk.store.createWorkerSession({
+      topicId: wdTopic.id,
+      name: "wd-worker",
+    });
+    await wdService.app.request(`http://desk.local/api/v1/desk/sessions/${wWatchdog.id}/messages`, {
+      method: "POST",
+      headers: { authorization: "Bearer wd", "content-type": "application/json" },
+      body: JSON.stringify({ submissionId: randomUUID(), text: "WATCHDOG_LONG_EXEC_SILENCE" }),
+    });
+    const wdRun = await waitUntil(() => {
+      const r = wdService.desk.store.getLatestRun(wWatchdog.id);
+      return r && r.status !== "running" ? r : null;
+    }, 3_500);
+    assert(wdRun, "post-script model silence must be aborted by watchdog_idle_model, not hang");
+    assert.equal(state.watchdogLongScriptReturned, true);
+    assert.equal(wdRun.status, "failed");
+    assert.equal(wdRun.reason, "timeout");
+    await waitUntil(
+      () => wdService.desk.store.getWorkerSession(wWatchdog.id)?.workerState !== "running",
+      1_000,
+    );
+    await new Promise((r) => setTimeout(r, 30));
   } finally {
+    if (wdService) await wdService.close();
     if (ovService) await ovService.close();
     if (service) await service.close();
     await fixture.close();
