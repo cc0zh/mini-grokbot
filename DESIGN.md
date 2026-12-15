@@ -2,13 +2,13 @@
 
 ## Visual World & Aesthetic Direction
 
-**Benchmark**: Kettu-calibrated physical surface, lighting, and depth system (`src/web/tokens.css`) paired with macOS-style vibrancy, hairline precision, and calm operational hierarchy.
-**Design Stance**: Zero nested card clutter, zero gratuitous gradients, zero decorative AI chrome. Every pixel serves clarity, hierarchy, and calm operational control.
+**Benchmark**: `affectUI` Clean token and single-stream layout architecture (`src/web/tokens.css`) paired with `0.5px` hairline borders, restrained tonal elevation, and calm operational hierarchy.
+**Design Stance**: Zero third-party CSS frameworks, zero nested card clutter, zero gratuitous gradients, zero decorative AI chrome. Every pixel serves readability, delegation clarity, and low-noise operational control.
 
 ## Surface Hierarchy & Material System
 
-- **Light Mode (Daylight Paper & Navy Hairlines)**: `#f8f8f8` shell, `#ffffff` floating panes, `0.5px` navy hairlines (`rgba(20, 26, 51, 0.08)`), negative-spread ambient shadows, and `inset 0 1px 0 #ffffff` top specular highlights.
-- **Dark Mode (Deep Graphite & Specular Depth)**: `#0e0e10` shell, `#141316` / `#1b1a1d` / `#232226` tonal elevation ladder, subtle `inset 0 1px 0 rgba(255, 255, 255, 0.065)` top specular rim, and negative-spread shadows.
+- **Light Mode (Clean Paper & Hairline Elevation)**: `#fcfcfc` sidebar shell, `#ffffff` primary canvas and elevated surfaces, `#f7f7f8` / `#f1f1f3` recessed trays and code blocks, and `0.5px` hairline borders (`rgba(0, 0, 0, 0.07)`).
+- **Dark Mode (Deep Graphite & Tonal Contrast)**: `#111113` sidebar shell, `#0c0c0d` primary canvas, `#161618` / `#1e1e21` elevated surfaces, and crisp `0.5px` rim borders (`rgba(255, 255, 255, 0.09)`).
 
 <!-- GENERATED:DESIGN_TOKENS:BEGIN -->
 | Token                | Light Mode | Dark Mode |
@@ -30,33 +30,29 @@
 
 ## Typography & Optical Craft
 
-- **Font Stack**: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, sans-serif`
-- **Monospace**: `"SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace`
-- **Dynamic Type**: All sizes expressed in `rem` (`0.75rem` caption → `0.8125rem` label → `0.875rem` body-sm → `0.9375rem` body → `1.0625rem` title → `1.625rem` heading1) so OS/browser font scaling never breaks alignment.
-- **Kerning & Tracking**: `font-kerning: normal; text-rendering: optimizeLegibility;` with tightened optical tracking (`-0.015em` titles, `-0.005em` chat prose).
-- **Tabular Numerals**: `font-variant-numeric: tabular-nums` enforced on timestamps, attention counters, context token telemetry, file sizes, and stage bounce/stale counters to eliminate layout jitter.
+- **Sans Stack (`--aui-font`)**: `"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", sans-serif`
+- **Monospace Stack (`--aui-font-mono`)**: `"JetBrains Mono", "SF Mono", "Cascadia Mono", Menlo, Consolas, ui-monospace, monospace`
+- **Scale & Stream Prose**: `13.5px` (`line-height: 1.55`) operational chrome paired with `14px` (`line-height: 1.68`) `.desk-prose` stream Markdown in a centered `660px` max-width reading lane, clickable inline file-reference pills (`.desk-prose__file-ref`), and zero artificial letter-spacing on CJK text (`:lang(zh)`).
+- **Tabular Numerals**: `.tabular-nums` (`font-variant-numeric: tabular-nums`) enforced on timestamps, unread/triage badges, context token segments, todo step counters, diff line stats, and checkpoint ordinals to prevent layout jitter.
 
 ## Four Pillars of Interaction Craft
 
-### 1. Manipulation Feel & Precision
+### 1. Manipulation Feel & Spatial Layout
 
-- **Hit Slop & Focus Precision**: Compact icon controls maintain generous touch/pointer hit areas via `.apple-hit-slop`, while interactive surfaces preserve native text selection inside chat prose and file previews.
-- **Input Buffering**: Per-thread composer drafts persist via `useDraftBuffer` across thread switches, live streaming, and SSE reconnects; IME composition (`isComposing`) is guarded so CJK input never misfires submit.
-- **Inertial Scrolling & Edge Polish**: Smooth momentum scrolling (`.apple-scroll` with `overscroll-behavior-y: contain` and macOS auto-hiding scrollbars), `.kettu-scroll-fade` soft edge fading, sticky frosted `.glass-header` bars, and crisp tactile press feedback (`.apple-press`, `scale(0.975)` with `cubic-bezier(0.2, 0.8, 0.2, 1)`).
-- **Non-Intrusive Side Drawers**: `WorkspaceSidebar` (`FilePreviewPane`), `MemoryDrawer`, and `StageNodeDrawer` open cleanly beside the center pane (`desk-center`) without stacking modal clutter or disrupting the active timeline.
+- **Resizable Three-Column Shell**: `ResizableThreeColumnShell` keeps `SidebarNav` (`236px`) collapsible on the left, the active stream + composer centered, and `ContextInspector` (`290px–580px`, persisted width) on the right for read-only workspace previews, branch diffs, and memory rules without stacking modal clutter.
+- **Draft, Quote & Attachment Continuity**: Per-thread composer drafts persist across thread switches and SSE reconnects via `useDraftBuffer` with CJK IME composition guards (`isComposing`); selecting stream text surfaces `SelectionQuotePopover` to queue up to 8 structured quotes into `DeskComposer`, alongside drag/paste/picker image attachments (`PendingAttachmentTray` + zoomable lightbox in `AttachmentPreviewCards`) and leading `/` skill completion.
 
 ### 2. Responsiveness & Motion Restraint
 
-- Zero decorative animations. Transitions are fast (`150ms–220ms`) and spring-weighted (`--ease-apple`) for sidebar width, `cmdk` command palette height, and subtle timeline updates.
-- Every animation respects `@media (prefers-reduced-motion: reduce)` and `MotionConfig reducedMotion="user"`.
+- Zero decorative animations. Transitions use `--aui-ease` (`cubic-bezier(0.22, 1, 0.36, 1)`) with thin custom scrollbars (`.desk-scroll`) and sticky bottom follow with a floating `回到底部 ↓` pill when scrolled up.
+- Background tabs pause active CSS animations via `html[data-page-hidden="true"]`, and `@media (prefers-reduced-motion: reduce)` collapses animation and transition durations globally.
 
-### 3. Accessibility & Situational Constraints
+### 3. Accessibility & Keyboard Operability
 
-- Full keyboard operability (`⌘K` / `Ctrl+K` Command Palette, `⌘\` / `Ctrl+\` sidebar compact toggle, `Esc` modal/palette dismiss, visible `2px` focus rings `:focus-visible`).
-- Responsive layout adapts gracefully under narrow viewports without crushing text into unreadable columns.
+- Keyboard shortcuts cover `⌘\` / `Ctrl+\` sidebar toggle, `1–9` and `Enter` single-keystroke decision resolution on active choice cards when the composer draft is empty, arrow/Tab navigation in the `/` skill menu, and `Esc` dismissal across dialogs, popovers, and the image lightbox.
+- Interactive controls preserve native text selection inside stream prose, code blocks, and file previews while maintaining high-contrast focus outlines (`--aui-focus`).
 
 ### 4. AI Interaction Design
 
-- **Control vs. Execution Clarity**: Secretary and standalone dispatcher views surface delegation cards (`dispatch_worker`) and rolling session handoff (`handoffSession`), while Worker views expose a calm status bar (`worker-control-bar`) with stage badge, mid-run `steer`, human takeover (`human_taken_over`), and one-click hand-back (`交回秘书管理`).
-- **Closure & Rewind Trust**: Stage Loop (`阶段闭环`) visualizes stage nodes, review gates (`READY_FOR_REVIEW` approve/reject), and bounce logs; `FilePreviewPane` and `StageNodeDrawer` present file-explain provenance and explicit Rewind impact previews (`files_and_context` vs. `files_only` + optional Agent memory revert) before applying changes.
-- **Quiet Attention & Context Telemetry**: Live tool activity renders as compact inline progress; `ContextWindowPopover` surfaces token segments (`messages`, `system_prompt`, `system_tools`, `capability_tools`, `rules`, `memory_context`, `subagents`) and prompt cache split; the Attention Rail (`desk-right-rail`) stays physically blank when empty.
+- **Control vs. Execution Clarity**: Secretary sessions project delegation summaries, cross-topic `DecisionInbox` triage banners, and rolling session handoffs (`HandoffDivider`), while Co-Worker sessions expose `DeskTopbar` return-to-Secretary navigation, mid-run `steer`, and docked `ProgressTracker` step lists that collapse into a settled summary bar on completion.
+- **Inline Workflows, Checkpoints & Quiet Telemetry**: Multi-branch workflows render inline (`InlineWorkflowBlock`) with branch verification badges, diff inspection links into `WorkspacePreviewViews`, and one-click branch promotion; `CheckpointAnchorBar` previews exact file and message-cut counts before applying `files_and_context` or `files_only` Rewind; `ContextWindowWidget` breaks down cached prefix vs. new input tokens; and `ActiveChoiceRail` (`data-testid="desk-right-rail"`) stays physically hidden (`data-empty="true"`) whenever no decision is pending.
