@@ -201,6 +201,9 @@ try {
   const pageDisabled = await ctxDisabled.newPage();
   await runCheck("1", "Pure-text model disables image button with hover hint", async () => {
     await loginDeskPage(pageDisabled, running.origin, token);
+    await pageDisabled
+      .getByTestId("nav-topic-topic-ui-vision")
+      .waitFor({ state: "visible", timeout: 10_000 });
     const btn = pageDisabled.getByTestId("composer-attach-image-btn");
     await btn.waitFor({ state: "visible", timeout: 10_000 });
     assert.equal(await btn.isDisabled(), true);
@@ -228,6 +231,7 @@ try {
     await snap(pageDisabled, "01-vision-disabled-guard.png");
     return "attach button disabled + exact tooltip & paste guard verified";
   });
+  await pageDisabled.goto("about:blank");
   await ctxDisabled.close();
   await stopChild(running.child);
   running = null;
@@ -247,6 +251,9 @@ try {
   const ctxVision = await browser.newContext({ viewport: { width: 1380, height: 860 } });
   const page = await ctxVision.newPage();
   await loginDeskPage(page, running.origin, token);
+  await page
+    .getByTestId("nav-topic-topic-ui-vision")
+    .waitFor({ state: "visible", timeout: 10_000 });
 
   let uploadedSha = "";
 
@@ -437,10 +444,10 @@ try {
 
   await ctxVision.close();
 } finally {
-  if (running) await stopChild(running.child);
-  if (browser) await browser.close();
-  await fixture.close();
-  await rm(tempDir, { recursive: true, force: true });
+  if (browser) await browser.close().catch(() => {});
+  if (running) await stopChild(running.child).catch(() => {});
+  await fixture.close().catch(() => {});
+  await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 }
 
 printSummary();

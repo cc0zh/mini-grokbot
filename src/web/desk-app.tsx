@@ -375,7 +375,7 @@ export function CommandDeskApp({
               quotes={quotes}
               sending={store.sending}
               isThreadRunning={isThreadRunning}
-              supportsVision={store.desk?.supportsVision ?? false}
+              supportsVision={store.desk?.supportsVision ?? null}
               todoProjection={store.todoProjection}
               availableSkills={store.session?.availableSkills ?? EMPTY_SKILLS}
               composerTargetDecision={store.attention.composerTargetDecision}

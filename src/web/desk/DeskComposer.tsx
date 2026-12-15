@@ -46,7 +46,7 @@ export interface DeskComposerProps {
   readonly quotes: readonly ComposerQuoteItem[];
   readonly sending: boolean;
   readonly isThreadRunning: boolean;
-  readonly supportsVision: boolean;
+  readonly supportsVision: boolean | null;
   readonly todoProjection: DockedTodoProjection;
   readonly availableSkills: readonly PublicSkillMeta[];
   readonly composerTargetDecision: AttentionItem | null;
@@ -121,7 +121,7 @@ function ComposerToolbarLeft({
   readonly isSecretary: boolean;
   readonly topics: readonly DeskTopicView[];
   readonly effectiveTopicId: string;
-  readonly supportsVision: boolean;
+  readonly supportsVision: boolean | null;
   readonly attachmentCount: number;
   readonly onSelectTopic: (topicId: string) => void;
   readonly onPickImages: () => void;
@@ -132,11 +132,14 @@ function ComposerToolbarLeft({
     activeTopics[0]?.title ??
     "选择项目";
   const atLimit = attachmentCount >= MAX_MESSAGE_ATTACHMENTS;
-  const attachTooltip = !supportsVision
-    ? VISION_DISABLED_TOOLTIP
-    : atLimit
-      ? `单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片`
-      : "粘贴、拖拽或选择图片（PNG/JPEG/WebP/GIF，≤4 张）";
+  const attachTooltip =
+    supportsVision === null
+      ? "正在同步模型视觉能力…"
+      : !supportsVision
+        ? VISION_DISABLED_TOOLTIP
+        : atLimit
+          ? `单条消息最多附带 ${MAX_MESSAGE_ATTACHMENTS} 张图片`
+          : "粘贴、拖拽或选择图片（PNG/JPEG/WebP/GIF，≤4 张）";
 
   return (
     <div className="desk-cmp__pills">
@@ -179,8 +182,10 @@ function ComposerToolbarLeft({
           aria-label="添加图片附件"
           title={attachTooltip}
           data-testid="composer-attach-image-btn"
-          data-vision-enabled={supportsVision ? "true" : "false"}
-          disabled={!supportsVision || atLimit}
+          data-vision-enabled={
+            supportsVision === null ? "loading" : supportsVision ? "true" : "false"
+          }
+          disabled={supportsVision !== true || atLimit}
           onClick={onPickImages}
           className="desk-cmp__capsule desk-cmp__attach-btn"
         >
@@ -319,7 +324,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
 
   const attachmentCtl = useComposerAttachments({
     activeThreadId: props.activeThreadId,
-    supportsVision: props.supportsVision,
+    supportsVision: props.supportsVision === true,
     onUploadAttachment: props.onUploadAttachment,
     onAppendSvgText: (svgText) => {
       const next = props.draft ? `${props.draft}\n${svgText}` : svgText;
