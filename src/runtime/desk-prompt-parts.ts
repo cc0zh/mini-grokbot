@@ -176,7 +176,12 @@ export function buildSituationXml(situation: DeskSituationSnapshot): {
         : "";
       if (receiptXml) hasUntrusted = true;
       const agentTypeAttr = w.agentType ? ` agentType="${escapeXmlAttr(w.agentType)}"` : "";
-      return `      <worker id="${escapeXmlAttr(w.workerSessionId)}" name="${escapeXmlAttr(w.name)}"${agentTypeAttr} state="${escapeXmlAttr(w.state)}">${receiptXml}</worker>`;
+      const verifAttr = w.verificationStatus
+        ? ` verificationStatus="${escapeXmlAttr(w.verificationStatus)}"`
+        : "";
+      const treeAttr =
+        w.treeVerified !== undefined ? ` treeVerified="${w.treeVerified ? "true" : "false"}"` : "";
+      return `      <worker id="${escapeXmlAttr(w.workerSessionId)}" name="${escapeXmlAttr(w.name)}"${agentTypeAttr} state="${escapeXmlAttr(w.state)}"${verifAttr}${treeAttr}>${receiptXml}</worker>`;
     });
     const workflowLines = (topic.workflows ?? []).map(
       (wf) =>
@@ -241,6 +246,15 @@ function formatDeskUpdateAttrs(u: DeskUpdateFormatItem): string {
   if (u.needsUserInput) attrs.push(`needsUserInput="${escapeXmlAttr(u.needsUserInput)}"`);
   if (u.retryBudget !== undefined) attrs.push(`retryBudget="${String(u.retryBudget)}"`);
   if (u.checkpointId) attrs.push(`checkpointId="${escapeXmlAttr(u.checkpointId)}"`);
+  if (u.verificationStatus) {
+    attrs.push(`verificationStatus="${escapeXmlAttr(u.verificationStatus)}"`);
+  }
+  if (u.treeVerified !== undefined) {
+    attrs.push(`treeVerified="${u.treeVerified ? "true" : "false"}"`);
+  }
+  if (u.verifiedTreeSha256) {
+    attrs.push(`verifiedTreeSha256="${escapeXmlAttr(u.verifiedTreeSha256)}"`);
+  }
   if (u.askId) attrs.push(`askId="${escapeXmlAttr(u.askId)}"`);
   if (u.recommendedIndex !== undefined && u.recommendedIndex !== null) {
     attrs.push(`recommendedIndex="${String(u.recommendedIndex)}"`);

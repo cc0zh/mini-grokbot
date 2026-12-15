@@ -5,6 +5,8 @@ import type {
   DeskRunScheduleResponse,
   DeskUpdateReason,
   Schedule,
+  ScheduleExternalDigests,
+  ScheduleExternalProbePort,
   ScheduleKind,
   WorkflowPresetId,
 } from "../contracts/index.js";
@@ -106,7 +108,11 @@ function computeScheduleWorkspaceDigest(workspacePath: string | null | undefined
   return computeManifestTreeSha256(filtered);
 }
 
-export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): string {
+export function buildScheduleDigestInput(
+  store: DeskStore,
+  schedule: Schedule,
+  externalDigests?: ScheduleExternalDigests | null,
+): string {
   const { topic, workers, rules, experiences } = store.transaction(() => {
     const t = store.getTopic(schedule.topicId);
     const w = store.listWorkerSessions(schedule.topicId);
@@ -128,7 +134,31 @@ export function buildScheduleDigestInput(store: DeskStore, schedule: Schedule): 
     experiences,
     workers,
     workspaceDigest,
+    ...(externalDigests ? { externalDigests } : {}),
   });
+}
+
+export async function probeScheduleExternalDigestsSafe(
+  externalProbe: ScheduleExternalProbePort | undefined,
+  store: DeskStore,
+  schedule: Schedule,
+): Promise<ScheduleExternalDigests | undefined> {
+  if (!externalProbe) return undefined;
+  const topic = store.transaction(() => store.getTopic(schedule.topicId), "BEGIN");
+  try {
+    const probed = await externalProbe.probe({ schedule, topic });
+    return probed ?? undefined;
+  } catch (error) {
+    const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+    console.error(
+      JSON.stringify({
+        type: "schedule_external_probe_error",
+        scheduleId: schedule.id,
+        message,
+      }),
+    );
+    return undefined;
+  }
 }
 
 export class ScheduleRunner {
@@ -139,20 +169,25 @@ export class ScheduleRunner {
   constructor(
     private readonly options: {
       pollIntervalMs: number;
-      onTick: () => void;
+      onTick: () => Promise<void> | void;
     },
   ) {}
 
   start(): void {
     if (this.closed || this.timer) return;
-    this.timer = setInterval(() => this.tick(), this.options.pollIntervalMs).unref();
+    this.timer = setInterval(() => {
+      this.tick().catch((error: unknown) => {
+        const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
+        console.error(JSON.stringify({ type: "schedule_runner_error", message }));
+      });
+    }, this.options.pollIntervalMs).unref();
   }
 
-  tick(): void {
+  async tick(): Promise<void> {
     if (this.closed || this.running) return;
     this.running = true;
     try {
-      this.options.onTick();
+      await this.options.onTick();
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 160);
       console.error(JSON.stringify({ type: "schedule_runner_error", message }));
@@ -490,6 +525,7 @@ export function runScheduleNowOp(
   scheduleId: string,
   options: {
     digestInput?: string;
+    externalDigests?: ScheduleExternalDigests | null;
     nowMs?: number;
     onLaunchWorker?: (workerSessionId: string, taskPrompt: string) => void;
     onLaunchWorkflow?: (launch: {
@@ -504,7 +540,8 @@ export function runScheduleNowOp(
   const schedule = store.transaction(() => store.getSchedule(scheduleId), "BEGIN");
   if (!schedule) return { status: 404, code: "schedule_not_found" };
   const nowMs = options.nowMs ?? Date.now();
-  const digestInput = options.digestInput ?? buildScheduleDigestInput(store, schedule);
+  const digestInput =
+    options.digestInput ?? buildScheduleDigestInput(store, schedule, options.externalDigests);
   const nextRunAt = schedule.kind === "once" ? null : computeNextRunAt(schedule, nowMs);
   const evalRes = evaluateWithLease(
     {

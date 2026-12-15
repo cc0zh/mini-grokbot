@@ -412,8 +412,127 @@ export default async function verifyScheduleRunner() {
     assert.equal(workersAfterRun3.length, 1, "Run 3 must reuse bound worker without slot leak");
     assert.equal(workersAfterRun3[0].id, boundWorkerId);
 
+    // 9. ScheduleExternalProbePort: 0-Token external digest pre-check + change wakeup + safe error fallback
+    let currentExternalEtag = 'W/"etag-v1"';
+    let shouldThrowProbeError = false;
+    let probeInvocations = 0;
+    let externalProbeLlmCalls = 0;
+    const probeFixture = await startOpenAiFixture(async ({ res, body, model }) => {
+      const raw = JSON.stringify(body?.messages ?? []);
+      if (raw.includes("外部源 ETag 变更巡检")) externalProbeLlmCalls += 1;
+      await sseText(res, "已处理外部源变更巡检。", { model });
+    });
+    const probeService = createService({
+      dbPath: join(dir, "probe-desk.sqlite"),
+      accessToken: TOKEN,
+      env: {
+        ...TEST_LIVE_ENV,
+        ...probeFixture.env,
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+      },
+      externalProbe: {
+        async probe({ schedule, topic }) {
+          probeInvocations += 1;
+          assert(topic?.title === "外部探针预检主题");
+          assert(schedule.taskPrompt.includes("外部源 ETag 变更巡检"));
+          await sleep(10);
+          if (shouldThrowProbeError) {
+            throw new Error("simulated_upstream_head_timeout");
+          }
+          return { "https://feed.example.local/releases": currentExternalEtag };
+        },
+      },
+    });
+    try {
+      const extTopicRes = await api(probeService.app, "POST", "/api/v1/desk/topics", {
+        title: "外部探针预检主题",
+        workspacePath: wsPatrolDir,
+        autoDispatch: true,
+      });
+      assert.equal(extTopicRes.status, 201);
+      const extTopicId = extTopicRes.json.id;
+
+      const extSchedRes = await api(probeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "create",
+        topicId: extTopicId,
+        kind: "recurring",
+        cronExpr: "every:1h",
+        taskPrompt: "外部源 ETag 变更巡检",
+      });
+      assert.equal(extSchedRes.status, 201);
+      const extSchedId = extSchedRes.json.id;
+
+      const waitExtWorkersSettled = async (expectedCalls) => {
+        for (let i = 0; i < 100; i++) {
+          const snap = await api(probeService.app, "GET", "/api/v1/desk");
+          const workers = snap.json.topics.find((t) => t.id === extTopicId)?.workers ?? [];
+          if (
+            workers.length > 0 &&
+            workers.every((w) => w.workerState === "done" && w.lastReceipt !== null) &&
+            externalProbeLlmCalls >= expectedCalls
+          ) {
+            return workers;
+          }
+          await sleep(25);
+        }
+        throw new Error(
+          `Timed out waiting for externalProbe worker (calls=${externalProbeLlmCalls})`,
+        );
+      };
+
+      // 9A: Initial ETag v1 -> changed: true, 1 LLM turn
+      const extRun1 = await api(probeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: extSchedId,
+      });
+      assert.equal(extRun1.status, 200);
+      assert.equal(extRun1.json.executed, true);
+      assert.equal(extRun1.json.changed, true);
+      await waitExtWorkersSettled(1);
+      assert.equal(probeInvocations, 1);
+      const baselineExtCalls = externalProbeLlmCalls;
+
+      // 9B: Unchanged ETag v1 -> 0-Token noop (changed: false, +0 LLM calls)
+      const extRun2 = await api(probeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: extSchedId,
+      });
+      assert.equal(extRun2.status, 200);
+      assert.equal(extRun2.json.executed, true);
+      assert.equal(extRun2.json.changed, false, "unchanged external digest must 0-Token noop");
+      await sleep(80);
+      assert.equal(externalProbeLlmCalls, baselineExtCalls);
+      assert.equal(probeInvocations, 2);
+
+      // 9C: Changed ETag v2 (local workspace untouched) -> changed: true, wakes worker!
+      currentExternalEtag = 'W/"etag-v2"';
+      const extRun3 = await api(probeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: extSchedId,
+      });
+      assert.equal(extRun3.status, 200);
+      assert.equal(extRun3.json.executed, true);
+      assert.equal(extRun3.json.changed, true, "changed external digest must wake patrol");
+      await waitExtWorkersSettled(baselineExtCalls + 1);
+      assert.equal(probeInvocations, 3);
+
+      // 9D: Probe throws network timeout -> safe degradation without 500 or crashing patrol
+      shouldThrowProbeError = true;
+      const extRunErr = await api(probeService.app, "POST", "/api/v1/desk/schedules", {
+        action: "run",
+        scheduleId: extSchedId,
+      });
+      assert.equal(extRunErr.status, 200, "throwing externalProbe must degrade safely");
+      assert.equal(extRunErr.json.executed, true);
+      assert.equal(probeInvocations, 4);
+    } finally {
+      probeService.close();
+      await probeFixture.close();
+    }
+
     console.log(
-      "schedule-runner: background runner, digest dedupe, lease/takeover gates, headless workflow, CRUD, and A2 patrol binding PASS",
+      "schedule-runner: background runner, digest dedupe, lease/takeover gates, headless workflow, CRUD, A2 patrol binding, and externalProbe PASS",
     );
   } finally {
     const closeStart = performance.now();

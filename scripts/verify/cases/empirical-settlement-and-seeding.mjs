@@ -84,7 +84,9 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
   let fixtureError = null;
   let autoVerifyWorkerTurns = 0;
   let proseOnlyWorkerTurns = 0;
+  let postEditStaleTurns = 0;
   let secretaryUpdatesForAuto = 0;
+  let secretaryPostEditUpdateXml = "";
   const callbackRejectedResults = [];
   let subagentReceivedTaskPrompt = "";
 
@@ -170,6 +172,18 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
             chunk({ content: "已派发文档更新。" });
             chunk({}, "stop");
           }
+        } else if (lastUserText.includes("SCENARIO_EDIT_AFTER_VERIFY")) {
+          const topicId = /TOPIC_ID=([\w-]+)/.exec(lastUserText)?.[1] ?? "";
+          if (toolResultCount === 0) {
+            sendTool("dispatch_worker", {
+              topicId,
+              brief: "先跑测试再改代码试图假完成",
+              prompt: "TASK_PASS_THEN_EDIT_STALE",
+            });
+          } else {
+            chunk({ content: "已派发写后复验检查任务。" });
+            chunk({}, "stop");
+          }
         } else if (lastUserText.includes("SCENARIO_CALLBACK_LOCK")) {
           const topicId = /TOPIC_ID=([\w-]+)/.exec(lastUserText)?.[1] ?? "";
           if (toolResultCount === 0) {
@@ -195,7 +209,12 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
             chunk({}, "stop");
           }
         } else if (lastUserText.includes("<desk-updates")) {
-          if (lastUserText.includes("calc.mjs") && lastUserText.includes("验证结果：")) {
+          const updatesSlice = lastUserText.slice(lastUserText.indexOf("<desk-updates"));
+          if (updatesSlice.includes("已对末次编辑后的最终工作树补跑测试")) {
+            secretaryPostEditUpdateXml = updatesSlice;
+            chunk({ content: "末次写后树哈希绑定验证已通过。" });
+            chunk({}, "stop");
+          } else if (updatesSlice.includes("calc.mjs") && updatesSlice.includes("验证结果：")) {
             secretaryUpdatesForAuto += 1;
             chunk({ content: "修复已通过脚本验证。" });
             chunk({}, "stop");
@@ -297,6 +316,34 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
           });
         } else {
           chunk({ content: "已写入 NOTES.md。" });
+          chunk({}, "stop");
+        }
+      } else if (lastUserText.includes("TASK_PASS_THEN_EDIT_STALE")) {
+        if (toolResultCount === 0) {
+          postEditStaleTurns += 1;
+          // Step 1: Run passing npm test BEFORE editing code
+          sendTool("run_project_script", { command: "npm", args: ["test"] });
+        } else if (toolResultCount === 1) {
+          // Step 2: Mutate math-tree.mjs AFTER npm test passed -> invalidates postExecTreeSha256!
+          sendTool("edit_project_file", {
+            path: "math-tree.mjs",
+            oldText: "n * 2",
+            newText: "(n * 2) + 0",
+          });
+        } else {
+          // Step 3: Prematurely claim done without re-verifying final tree
+          chunk({ content: "测试已通过且顺手微调了表达式，全部完成！" });
+          chunk({}, "stop");
+        }
+      } else if (
+        lastUserText.includes("[系统实证收口提示]") &&
+        allText.includes("TASK_PASS_THEN_EDIT_STALE")
+      ) {
+        if (toolResultCount === 0) {
+          postEditStaleTurns += 1;
+          sendTool("run_project_script", { command: "npm", args: ["test"] });
+        } else {
+          chunk({ content: "已对末次编辑后的最终工作树补跑测试通过。" });
           chunk({}, "stop");
         }
       } else if (
@@ -473,6 +520,66 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
     });
     assert(settledProse, "prose-only edit must settle cleanly");
     assert.equal(proseOnlyWorkerTurns, 1, "prose-only .md edit must not trigger extra verify turn");
+
+    // =========================================================================
+    // 2. Tree-Hash Bound Post-Edit Verification: pass npm test -> edit code -> must re-verify!
+    // =========================================================================
+    const wsPostEdit = join(dir, "ws-post-edit");
+    await mkdir(wsPostEdit, { recursive: true });
+    await writeFile(
+      join(wsPostEdit, "package.json"),
+      JSON.stringify({ name: "post-edit-pkg", type: "module", scripts: { test: "node --test" } }),
+      "utf8",
+    );
+    await writeFile(
+      join(wsPostEdit, "math-tree.mjs"),
+      "export const double = (n) => n * 2;\n",
+      "utf8",
+    );
+    await writeFile(
+      join(wsPostEdit, "math-tree.test.mjs"),
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { double } from "./math-tree.mjs";',
+        'test("double", () => { assert.equal(double(4), 8); });',
+      ].join("\n"),
+      "utf8",
+    );
+    const topicPostEditRes = await api("POST", "/api/v1/desk/topics", {
+      title: "写后树哈希绑定复验主题",
+      workspacePath: wsPostEdit,
+      autoDispatch: true,
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+    });
+    assert.equal(topicPostEditRes.status, 201);
+    const topicPostEditId = topicPostEditRes.json.id;
+    await api("POST", "/api/v1/desk/sessions/secretary/messages", {
+      submissionId: randomUUID(),
+      topicId: topicPostEditId,
+      text: `SCENARIO_EDIT_AFTER_VERIFY TOPIC_ID=${topicPostEditId}`,
+    });
+    const settledPostEdit = await waitUntil(async () => {
+      if (fixtureError) throw fixtureError;
+      if (service.desk.store.getActiveRunId("secretary")) return null;
+      const snap = await api("GET", "/api/v1/desk");
+      const worker = snap.json.topics.find((t) => t.id === topicPostEditId)?.workers?.[0];
+      return worker?.workerState === "done" && secretaryPostEditUpdateXml.length > 0
+        ? worker
+        : null;
+    });
+    assert(settledPostEdit, "post-test edit must trigger empirical re-verify and settle cleanly");
+    assert.equal(
+      postEditStaleTurns,
+      2,
+      "must reject pre-edit npm test pass and run 2nd turn to re-verify final tree",
+    );
+    assert.equal(settledPostEdit.lastReceipt?.verificationStatus, "passed");
+    assert.equal(settledPostEdit.lastReceipt?.treeVerified, true);
+    assert.match(settledPostEdit.lastReceipt?.verifiedTreeSha256 ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(settledPostEdit.lastReceipt?.unverified, undefined);
+    assert(secretaryPostEditUpdateXml.includes('verificationStatus="passed"'));
+    assert(secretaryPostEditUpdateXml.includes('treeVerified="true"'));
 
     // =========================================================================
     // 3. Callback-turn same-session retry hard lock (rejects new Coworker creation)

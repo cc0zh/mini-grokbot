@@ -1,7 +1,11 @@
 import {
+  type AgentTurnExecutionResult,
+  type EmpiricalTurnEvidence,
+  type ObservedScriptRun,
   TOOL_CATALOG,
   type ToolExecutionCapture,
   type Topic,
+  TREE_HASH_EXEC_TOOL_SET,
   type TurnToolBindingSpec,
   type WorkerReceipt,
   type WorkerSession,
@@ -9,6 +13,12 @@ import {
 } from "../contracts/index.js";
 import { FailurePolicy, type RoleCapabilities } from "../governance/execution-policies.js";
 import { SettlementPolicy } from "../governance/settlement-policy.js";
+import {
+  computeManifestTreeSha256,
+  isBoundWorkspaceDir,
+  scanWorkspaceManifest,
+  type WorkspaceManifestEntry,
+} from "../state/workspace-fs.js";
 import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
 import type { EngineTurnDescriptor, PreparedRoleTurn } from "./role-specs.js";
 import type { PreparedTaskCompletion } from "./session-checkpoint.js";
@@ -31,6 +41,73 @@ function countOkToolExecutions(
     if (item.ok) count += 1;
   }
   return count;
+}
+
+function backfillScriptRunsTreeSha(
+  scriptRuns: readonly ObservedScriptRun[] | undefined,
+  toolExecutions: readonly ToolExecutionCapture[] | undefined,
+): readonly ObservedScriptRun[] | undefined {
+  if (!scriptRuns || scriptRuns.length === 0) return scriptRuns;
+  const execCaptures = (toolExecutions ?? []).filter((e) =>
+    TREE_HASH_EXEC_TOOL_SET.has(e.toolName),
+  );
+  if (execCaptures.length === 0) return scriptRuns;
+  return scriptRuns.map((run, idx) => {
+    if (run.postExecTreeSha256) return run;
+    const capSha = execCaptures[idx]?.postExecTreeSha256;
+    return capSha ? { ...run, postExecTreeSha256: capSha } : run;
+  });
+}
+
+export function prepareTurnEmpiricalEvidence(params: {
+  readonly turn: EngineTurnDescriptor;
+  readonly prepared: PreparedRoleTurn;
+  readonly topic: Topic;
+  readonly worker: WorkerSession;
+  readonly execResult: AgentTurnExecutionResult;
+  readonly effectiveAsk: EmpiricalTurnEvidence["askRequest"];
+}): {
+  readonly mergedEvidence: EmpiricalTurnEvidence;
+  readonly workspaceCurrentManifest: Record<string, WorkspaceManifestEntry> | null;
+} {
+  const { turn, prepared, topic, worker, execResult, effectiveAsk } = params;
+  const priorUnverifiedFiles =
+    turn.ownerKind === "secretary" &&
+    worker.lastReceipt?.verificationStatus === "unverified" &&
+    worker.lastReceipt.unverified
+      ? (worker.lastReceipt.changedFiles ?? [])
+      : [];
+  const combinedEvidenceFiles = [
+    ...new Set([
+      ...(turn.carriedChangedFiles ?? []),
+      ...priorUnverifiedFiles,
+      ...execResult.evidence.changedFiles,
+    ]),
+  ].slice(0, 32);
+
+  const execRoot =
+    prepared.toolSpec.plane === "data" && prepared.toolSpec.executionRootDir
+      ? prepared.toolSpec.executionRootDir
+      : topic.workspacePath;
+  const execManifest = isBoundWorkspaceDir(execRoot) ? scanWorkspaceManifest(execRoot) : null;
+  const currentTreeSha256 = execManifest ? computeManifestTreeSha256(execManifest) : null;
+  const scriptRuns = backfillScriptRunsTreeSha(
+    execResult.evidence.scriptRuns,
+    execResult.toolExecutions,
+  );
+  const workspaceCurrentManifest =
+    execManifest && execRoot === topic.workspacePath ? execManifest : null;
+
+  return {
+    workspaceCurrentManifest,
+    mergedEvidence: {
+      ...execResult.evidence,
+      changedFiles: combinedEvidenceFiles,
+      ...(scriptRuns ? { scriptRuns } : {}),
+      currentTreeSha256,
+      askRequest: effectiveAsk,
+    },
+  };
 }
 
 export function isWorkerProjectExecAllowed(
@@ -191,9 +268,11 @@ export function resolveEmpiricalSettlementOutcome(params: {
       agentType: params.worker.agentType,
     })
   ) {
+    const { verifiedTreeSha256: _dropSha, ...restReceipt } = finalReceipt;
     finalReceipt = workerReceiptSchema.parse({
-      ...finalReceipt,
+      ...restReceipt,
       status: "error",
+      treeVerified: false,
       blocker: finalReceipt.blocker ?? "verification_failed",
       unverified: finalReceipt.unverified ?? finalReceipt.verification ?? "最近验证未通过",
     });

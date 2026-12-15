@@ -7,6 +7,7 @@ import type {
   DeskTopicView,
   DeskUpdateReason,
   RunOwnerKind,
+  ScheduleExternalProbePort,
   SkillRuntimePort,
   WorkspaceToolHooks,
 } from "../contracts/index.js";
@@ -61,6 +62,7 @@ export interface DeskRuntimeContext {
   readonly skillRuntime?: SkillRuntimePort | undefined;
   readonly skillSessions?: SkillSessionManager | undefined;
   readonly attachments?: AttachmentCasPort | undefined;
+  readonly externalProbe?: ScheduleExternalProbePort | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;

@@ -12,6 +12,7 @@ import {
   type ExternalTapeResolver,
   type MemoryCompactionDistillRequest,
   type MemoryCompactionDistillResult,
+  type ObservedFileMutation,
   type ObservedScriptRun,
   SECRETARY_TOOL_SET,
   type ToolExecutionCapture,
@@ -57,13 +58,15 @@ import { createWebCapabilityProvider, type WebCapabilityProvider } from "./web-c
 export { runSessionLoop };
 
 interface WorkspaceObservationCollector {
+  opSeq: number;
   changedFiles: Set<string>;
+  fileMutations: ObservedFileMutation[];
   verificationNotes: string[];
   scriptRuns: ObservedScriptRun[];
 }
 
 function recordObservedFileChange(
-  changedFiles: Set<string>,
+  collector: WorkspaceObservationCollector,
   fallbackPath: string,
   result: unknown,
 ): void {
@@ -71,7 +74,9 @@ function recordObservedFileChange(
   const rawPath = (result as { path?: unknown }).path;
   const relPath = typeof rawPath === "string" && rawPath.length > 0 ? rawPath : fallbackPath;
   if (relPath.length > 0 && relPath.length <= 260 && !relPath.includes("\0")) {
-    changedFiles.add(relPath);
+    collector.opSeq += 1;
+    collector.changedFiles.add(relPath);
+    collector.fileMutations.push({ path: relPath, seq: collector.opSeq });
   }
 }
 
@@ -87,11 +92,17 @@ function recordObservedScriptRun(
     exitCode?: unknown;
     timedOut?: unknown;
     code?: unknown;
+    postExecTreeSha256?: unknown;
   };
   const exitCode = typeof rec.exitCode === "number" ? rec.exitCode : null;
   const timedOut = rec.timedOut === true;
   const blockedCode = typeof rec.code === "string" ? rec.code : undefined;
   const ok = rec.ok === true && !timedOut && !blockedCode;
+  const postExecTreeSha256 =
+    typeof rec.postExecTreeSha256 === "string" && rec.postExecTreeSha256.length > 0
+      ? rec.postExecTreeSha256
+      : undefined;
+  collector.opSeq += 1;
   collector.scriptRuns.push({
     command,
     ...(scriptArgs && scriptArgs.length > 0 ? { args: [...scriptArgs] } : {}),
@@ -99,6 +110,8 @@ function recordObservedScriptRun(
     exitCode,
     timedOut,
     ...(blockedCode ? { blockedCode } : {}),
+    seq: collector.opSeq,
+    ...(postExecTreeSha256 ? { postExecTreeSha256 } : {}),
   });
   const fullCmd =
     scriptArgs && scriptArgs.length > 0 ? `${command.trim()} ${scriptArgs.join(" ")}` : command;
@@ -182,7 +195,7 @@ function buildWorkspaceToolContext(
       const res = workspaceHooks
         ? workspaceHooks.writeProjectFile(topicId, executionRootDir, relPath, content)
         : unbound;
-      recordObservedFileChange(collector.changedFiles, relPath, res);
+      recordObservedFileChange(collector, relPath, res);
       return res;
     },
     editProjectFile: (editInput) => {
@@ -201,7 +214,7 @@ function buildWorkspaceToolContext(
       const res = workspaceHooks?.editProjectFile
         ? workspaceHooks.editProjectFile(topicId, executionRootDir, editInput)
         : unbound;
-      recordObservedFileChange(collector.changedFiles, editInput.path, res);
+      recordObservedFileChange(collector, editInput.path, res);
       return res;
     },
     grepProjectFiles: (grepInput) =>
@@ -568,7 +581,9 @@ export function createAgentTurnDriver({
 
     async executeTurn(request: AgentTurnExecutionRequest): Promise<AgentTurnExecutionResult> {
       const collector: WorkspaceObservationCollector = {
+        opSeq: 0,
         changedFiles: new Set<string>(),
+        fileMutations: [],
         verificationNotes: [],
         scriptRuns: [],
       };
@@ -671,6 +686,7 @@ export function createAgentTurnDriver({
       const evidence: EmpiricalTurnEvidence = {
         dispatchedWorkers: [],
         changedFiles: [...collector.changedFiles].slice(0, 32),
+        fileMutations: collector.fileMutations,
         verificationNotes: collector.verificationNotes,
         scriptRuns: collector.scriptRuns,
         askRequest: null,

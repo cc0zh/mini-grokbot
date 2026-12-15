@@ -49,6 +49,12 @@ export function mergeEnrichedReceipt(
     .slice(0, 32);
   const verificationStatus = inferReceiptVerificationStatus(receipt);
   const unverified = resolveMergedUnverifiedReason(receipt, verificationStatus, mergedFiles);
+  const treeVerified =
+    verificationStatus === "passed"
+      ? receipt.treeVerified
+      : receipt.treeVerified !== undefined || unverified
+        ? false
+        : undefined;
   return workerReceiptSchema.parse({
     status: receipt.status,
     summary: receipt.summary,
@@ -57,6 +63,10 @@ export function mergeEnrichedReceipt(
     ...(mergedFiles.length > 0 ? { changedFiles: mergedFiles } : {}),
     ...(receipt.verification ? { verification: receipt.verification } : {}),
     verificationStatus,
+    ...(treeVerified !== undefined ? { treeVerified } : {}),
+    ...(treeVerified === true && receipt.verifiedTreeSha256
+      ? { verifiedTreeSha256: receipt.verifiedTreeSha256 }
+      : {}),
     ...(unverified ? { unverified } : {}),
   });
 }
@@ -108,6 +118,7 @@ export function prepareTaskCompletionCheckpoint(
     worker: WorkerSession;
     topic: Topic;
     baselineManifest: Record<string, WorkspaceManifestEntry>;
+    currentManifest?: Record<string, WorkspaceManifestEntry> | null;
     receipt: WorkerReceipt;
     task: string;
     replyText: string;
@@ -157,9 +168,11 @@ export function prepareTaskCompletionCheckpoint(
   }
 
   const effectiveKind = input.kind ?? "task_complete";
-  const currentManifest = isBoundWorkspaceDir(input.topic.workspacePath)
-    ? scanWorkspaceManifest(input.topic.workspacePath)
-    : {};
+  const currentManifest =
+    input.currentManifest ??
+    (isBoundWorkspaceDir(input.topic.workspacePath)
+      ? scanWorkspaceManifest(input.topic.workspacePath)
+      : {});
   const siblingActiveCount = ctx.store.transaction(
     () =>
       ctx.store

@@ -38,6 +38,7 @@ import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
   clearUntouchedStaleTodosOnSettleInTx,
+  prepareTurnEmpiricalEvidence,
   resolveCallbackDispatchAllowancesInTx,
   resolveEmpiricalSettlementOutcome,
   resolveInitialUnfinishedTodosSig,
@@ -122,6 +123,12 @@ export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): Desk
             name: w.name,
             agentType: w.agentType,
             state: w.workerState,
+            ...(w.lastReceipt?.verificationStatus
+              ? { verificationStatus: w.lastReceipt.verificationStatus }
+              : {}),
+            ...(w.lastReceipt?.treeVerified !== undefined
+              ? { treeVerified: w.lastReceipt.treeVerified }
+              : {}),
             latestReceiptOneLiner: formatReceiptOneLiner(w.lastReceipt),
           })),
           workflows,
@@ -825,14 +832,14 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
       const worker = prepared.internalState.worker;
       if (!topic || !worker) throw new Error("worker_context_missing");
       const effectiveAsk = prepared.internalState.askRequest ?? execResult.evidence.askRequest;
-      const combinedEvidenceFiles = [
-        ...new Set([...(turn.carriedChangedFiles ?? []), ...execResult.evidence.changedFiles]),
-      ].slice(0, 32);
-      const mergedEvidence: EmpiricalTurnEvidence = {
-        ...execResult.evidence,
-        changedFiles: combinedEvidenceFiles,
-        askRequest: effectiveAsk,
-      };
+      const { mergedEvidence, workspaceCurrentManifest } = prepareTurnEmpiricalEvidence({
+        turn,
+        prepared,
+        topic,
+        worker,
+        execResult,
+        effectiveAsk,
+      });
 
       const extraVerificationNotes =
         mergedEvidence.verificationNotes.length === 0 ? prepared.internalState.observedScripts : [];
@@ -857,6 +864,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           worker,
           topic,
           baselineManifest: prepared.internalState.baselineManifest,
+          currentManifest: workspaceCurrentManifest,
           receipt: synthesized.receipt,
           task: turn.inputText,
           replyText: synthesized.replyText,

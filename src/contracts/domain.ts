@@ -234,6 +234,11 @@ export const workerReceiptSchema = z.strictObject({
     .optional(),
   verification: receiptPlainText.optional(),
   verificationStatus: verificationStatusSchema.optional(),
+  treeVerified: z.boolean().optional(),
+  verifiedTreeSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   unverified: receiptPlainText.optional(),
 });
 
@@ -413,6 +418,12 @@ export const needDecisionPayloadSchema = z.strictObject({
   blocker: z.string().optional(),
   changedFiles: z.array(z.string()).optional(),
   verification: z.string().optional(),
+  verificationStatus: verificationStatusSchema.optional(),
+  treeVerified: z.boolean().optional(),
+  verifiedTreeSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   unverified: z.string().optional(),
   reason: z.string().optional(),
   targetTopicHint: z.string().optional(),
@@ -439,6 +450,12 @@ export const readyForReviewPayloadSchema = z.strictObject({
   options: z.array(z.string()).optional(),
   changedFiles: z.array(z.string()).optional(),
   verification: z.string().optional(),
+  verificationStatus: verificationStatusSchema.optional(),
+  treeVerified: z.boolean().optional(),
+  verifiedTreeSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   unverified: z.string().optional(),
   checkpointId: z.string().nullable().optional(),
   originalTask: z.string().optional(),
@@ -458,6 +475,12 @@ export const stalledOrErrorPayloadSchema = z.strictObject({
   options: z.array(z.string()).optional(),
   changedFiles: z.array(z.string()).optional(),
   verification: z.string().optional(),
+  verificationStatus: verificationStatusSchema.optional(),
+  treeVerified: z.boolean().optional(),
+  verifiedTreeSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   unverified: z.string().optional(),
   originalTask: z.string().optional(),
   checkpointId: z.string().nullable().optional(),

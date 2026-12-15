@@ -363,6 +363,8 @@ function buildWaitingUserReceiptOutcome(params: {
     changedFiles?: string[];
     verification?: string;
     verificationStatus?: VerificationStatus;
+    treeVerified?: boolean;
+    verifiedTreeSha256?: string;
     unverified?: string;
   };
   ask: EmpiricalTurnEvidence["askRequest"];
@@ -434,12 +436,16 @@ function synthesizeWorkerReceiptFromEvidence(input: {
     scriptRuns: input.evidence.scriptRuns,
     verificationNotes: allNotes,
     changedFiles,
+    fileMutations: input.evidence.fileMutations,
+    currentTreeSha256: input.evidence.currentTreeSha256,
   });
   const verification = outcome.verification;
   const receiptEvidence = {
     ...(changedFiles.length > 0 ? { changedFiles } : {}),
     ...(verification ? { verification } : {}),
     verificationStatus: outcome.verificationStatus,
+    ...(outcome.treeVerified !== undefined ? { treeVerified: outcome.treeVerified } : {}),
+    ...(outcome.verifiedTreeSha256 ? { verifiedTreeSha256: outcome.verifiedTreeSha256 } : {}),
     ...(outcome.unverified ? { unverified: outcome.unverified } : {}),
   };
 

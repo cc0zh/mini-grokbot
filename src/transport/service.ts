@@ -8,6 +8,7 @@ import {
   type MemoryKind,
   type MemoryScope,
   type MemoryStatus,
+  type ScheduleExternalProbePort,
 } from "../contracts/index.js";
 import {
   createTopicCapabilityRegistry,
@@ -47,6 +48,7 @@ export function createService({
   traceDir,
   globalSkillsDir,
   builtinSkillsDir,
+  externalProbe,
 }: {
   dbPath: string;
   accessToken: string;
@@ -55,6 +57,7 @@ export function createService({
   traceDir?: string | null;
   globalSkillsDir?: string | null;
   builtinSkillsDir?: string | null;
+  externalProbe?: ScheduleExternalProbePort;
 }) {
   const ep = httpEndpoints;
   if (
@@ -103,6 +106,7 @@ export function createService({
       workspaceHooks,
       skillRuntime,
       attachmentCas,
+      externalProbe,
     );
   } catch (error) {
     db.close();
@@ -511,7 +515,7 @@ export function createService({
         ? c.json(ep.deskMutateSchedule.json[200].parse(res.data), 200)
         : c.json(ep.deskMutateSchedule.json[404].parse({ error: { code: res.code } }), 404);
     }
-    const res = desk.runScheduleNow(act.scheduleId, {
+    const res = await desk.runScheduleNow(act.scheduleId, {
       ...(act.digestInput !== undefined ? { digestInput: act.digestInput } : {}),
     });
     return res.status === 200

@@ -21,6 +21,8 @@ import type {
   DeskUpdateTaskMetaBody,
   DeskWorkerSummary,
   MemoryScope,
+  ScheduleExternalDigests,
+  ScheduleExternalProbePort,
   SecretarySession,
   SkillRuntimePort,
   SnapshotStatus,
@@ -86,6 +88,7 @@ import {
   evaluateSchedule,
   type ManageScheduleCommand,
   manageSchedule,
+  probeScheduleExternalDigestsSafe,
   runScheduleNowOp,
   type ScheduleEvaluationResult,
   ScheduleRunner,
@@ -143,6 +146,7 @@ export class DeskCoordinator {
     workspaceHooks?: WorkspaceToolHooks,
     skillRuntime?: SkillRuntimePort,
     private readonly attachments?: AttachmentCasPort,
+    private readonly externalProbe?: ScheduleExternalProbePort,
   ) {
     this.store = new DeskStore(db, traceDir, env);
     this.ctx = {
@@ -156,6 +160,7 @@ export class DeskCoordinator {
       ...(workspaceHooks ? { workspaceHooks } : {}),
       ...(skillRuntime ? { skillRuntime } : {}),
       ...(attachments ? { attachments } : {}),
+      ...(externalProbe ? { externalProbe } : {}),
       skillSessions: this.skillSessions,
       createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,
@@ -647,7 +652,17 @@ export class DeskCoordinator {
     );
   }
 
-  runScheduleNow(scheduleId: string, options?: { digestInput?: string; nowMs?: number }) {
+  async runScheduleNow(scheduleId: string, options?: { digestInput?: string; nowMs?: number }) {
+    let externalDigests: ScheduleExternalDigests | undefined;
+    if (options?.digestInput === undefined && this.externalProbe) {
+      const schedule = this.store.transaction(() => this.store.getSchedule(scheduleId), "BEGIN");
+      if (!schedule) return { status: 404 as const, code: "schedule_not_found" as const };
+      externalDigests = await probeScheduleExternalDigestsSafe(
+        this.externalProbe,
+        this.store,
+        schedule,
+      );
+    }
     return runScheduleNowOp(
       this.store,
       (reason, refs) => this.emitUpdate(reason, refs),
@@ -655,6 +670,7 @@ export class DeskCoordinator {
       scheduleId,
       {
         ...options,
+        ...(externalDigests ? { externalDigests } : {}),
         onLaunchWorker: (workerSessionId, taskPrompt) => {
           setImmediate(() =>
             this.runGuarded("schedule_worker_dispatch", () =>
@@ -676,14 +692,14 @@ export class DeskCoordinator {
     );
   }
 
-  runDueSchedules(nowMs = Date.now()): void {
+  async runDueSchedules(nowMs = Date.now()): Promise<void> {
     const due = this.store.transaction(
       () => this.store.listDueSchedules(new Date(nowMs).toISOString()),
       "BEGIN",
     );
     for (const schedule of due) {
       if (this.closed) return;
-      this.runScheduleNow(schedule.id, { nowMs });
+      await this.runScheduleNow(schedule.id, { nowMs });
     }
   }
 

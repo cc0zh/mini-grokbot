@@ -4,7 +4,7 @@ import { SettlementPolicy } from "../../../dist/governance/settlement-policy.js"
 
 interface VerificationWorld {
   hasCodeChange: boolean;
-  lastScript: "none" | "probe" | "fail" | "pass";
+  lastScript: "none" | "probe" | "fail" | "pass" | "stale_after_pass";
   followUpAttempt: number;
   retryCount: number;
   maxVerifRetries: 2 | 3 | 5;
@@ -35,15 +35,45 @@ function verifKey(w: VerificationWorld): string {
   ].join("|");
 }
 
+const TREE_SHA_VERIFIED = "a".repeat(64);
+const TREE_SHA_DRIFTED = "b".repeat(64);
+
 function buildScriptRuns(lastScript: VerificationWorld["lastScript"]) {
   if (lastScript === "probe") {
-    return [{ command: "node", args: ["-v"], ok: true, exitCode: 0, timedOut: false }];
+    return [
+      {
+        command: "node",
+        args: ["-v"],
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        postExecTreeSha256: TREE_SHA_VERIFIED,
+      },
+    ];
   }
   if (lastScript === "fail") {
-    return [{ command: "npm", args: ["test"], ok: false, exitCode: 1, timedOut: false }];
+    return [
+      {
+        command: "npm",
+        args: ["test"],
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        postExecTreeSha256: TREE_SHA_VERIFIED,
+      },
+    ];
   }
-  if (lastScript === "pass") {
-    return [{ command: "npm", args: ["test"], ok: true, exitCode: 0, timedOut: false }];
+  if (lastScript === "pass" || lastScript === "stale_after_pass") {
+    return [
+      {
+        command: "npm",
+        args: ["test"],
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        postExecTreeSha256: TREE_SHA_VERIFIED,
+      },
+    ];
   }
   return [];
 }
@@ -56,6 +86,9 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
     if (!w.hasCodeChange) {
       out.push(["edit_code", { ...w, hasCodeChange: true, lastScript: "none" }]);
     }
+    if (w.lastScript === "pass") {
+      out.push(["edit_after_pass", { ...w, hasCodeChange: true, lastScript: "stale_after_pass" }]);
+    }
     for (const nextScript of ["probe", "fail", "pass"] as const) {
       if (w.lastScript !== nextScript) {
         out.push([`run_${nextScript}`, { ...w, lastScript: nextScript }]);
@@ -64,9 +97,12 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
 
     const changedFiles = w.hasCodeChange ? ["src/app.ts"] : ["README.md"];
     const scriptRuns = buildScriptRuns(w.lastScript);
+    const currentTreeSha256 =
+      w.lastScript === "stale_after_pass" ? TREE_SHA_DRIFTED : TREE_SHA_VERIFIED;
     const outcome = SettlementPolicy.resolveVerificationOutcome({
       changedFiles,
       scriptRuns,
+      currentTreeSha256,
     });
     const probeCleared =
       w.probeClearedUnverified ||
@@ -203,8 +239,13 @@ function exploreVerificationBfs(maxVerifRetries: 2 | 3 | 5, minStates: number): 
       ) {
         throw new Error(`Verification invariant violated at ${k}`);
       }
-      if (s.phase === "terminal_done" && s.lastScript === "fail") {
-        throw new Error(`Dead state violation: terminal_done reached with failed script (${k})`);
+      if (
+        s.phase === "terminal_done" &&
+        (s.lastScript === "fail" || s.lastScript === "stale_after_pass")
+      ) {
+        throw new Error(
+          `Dead state violation: terminal_done reached with ${s.lastScript} script (${k})`,
+        );
       }
       if (!s.phase.startsWith("terminal_") && edges.length === 0) {
         throw new Error(`Deadlock in verification state machine at ${k}`);
