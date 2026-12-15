@@ -358,24 +358,11 @@ export function computeCompletionRetryBudgetForTurn(params: {
   });
 }
 
-export interface CallbackDispatchAllowances {
-  readonly allowedWorkerIds: ReadonlySet<string> | null;
-}
-
-export function resolveCallbackDispatchAllowancesInTx(
-  isUpdatesTurn: boolean,
-  claimedNotices: EngineTurnDescriptor["claimedNotices"],
-): CallbackDispatchAllowances {
-  if (!isUpdatesTurn) {
-    return { allowedWorkerIds: null };
-  }
-  const allowedWorkerIds = new Set<string>();
-  for (const item of claimedNotices ?? []) {
-    if ((item.update.retryBudget ?? 0) <= 0 || !item.update.workerSessionId) continue;
-    allowedWorkerIds.add(item.update.workerSessionId);
-  }
-  return { allowedWorkerIds };
-}
+export {
+  type CallbackDispatchAllowances,
+  resolveCallbackDispatchAllowancesInTx,
+  type ScoutHandoffTopicAllowance,
+} from "./scout-handoff.js";
 
 export function resolveEmpiricalSettlementOutcome(params: {
   readonly ctx: DeskRuntimeContext;

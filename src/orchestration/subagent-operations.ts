@@ -4,7 +4,6 @@ import {
   type CapabilityPackId,
   type DeskQueuedUpdate,
   type EpochFenceToken,
-  escapeXmlAttr,
   type SnapshotRecord,
   type SpawnSubagentInput,
   type SpawnSubagentResult,
@@ -17,10 +16,15 @@ import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-arg
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import type { DeskStore } from "../state/desk-store.js";
-import type { InheritedReadSlice } from "../state/receipt-read-seeding.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import {
+  clampResearchReport,
+  formatInheritedFileReadsBlock,
+  INHERITED_READS_MAX_CHARS,
+  SCOUT_REPORT_MAX_CHARS,
+} from "./scout-handoff.js";
 import {
   dropSnapshotSubtreeOp,
   forkSnapshotOp,
@@ -29,42 +33,26 @@ import {
   refreshSnapshotStateOp,
   resolveSnapshotExecutionDir,
 } from "./snapshot-operations.js";
+import {
+  awaitSpawnedSubagentCompletion,
+  collectCascadingRewindSubtreeInTx,
+  propagateAndExtractChildReport,
+  resolveScoutOrFailedSubagentDelivery,
+  settleAwaitedSubagentWaiter,
+} from "./subagent-settlement.js";
 import { createKeyedAsyncMutex, evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
 import {
-  applyWorkerLifecycleInTx,
   flushWorkerLifecyclePostCommit,
   resolveActiveParentForSubagentSettle,
   settleEphemeralSubagentInTx,
 } from "./worker-lifecycle.js";
 
+export {
+  collectCascadingRewindSubtreeInTx,
+  formatInheritedFileReadsBlock,
+  INHERITED_READS_MAX_CHARS,
+};
 export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 4;
-export const INHERITED_READS_MAX_CHARS = 20_000;
-
-const INHERITED_READS_OPEN =
-  '<inherited-file-reads note="以上文件切片已在父会话读取且当前哈希未变，可直接参考，编辑前或怀疑变更时再重读">';
-const INHERITED_READS_CLOSE = "</inherited-file-reads>";
-
-export function formatInheritedFileReadsBlock(
-  slices: ReadonlyArray<
-    Pick<InheritedReadSlice, "path" | "sha256" | "startLine" | "endLine" | "content">
-  >,
-  maxChars = INHERITED_READS_MAX_CHARS,
-): string {
-  if (slices.length === 0 || maxChars <= 0) return "";
-  const entries: string[] = [];
-  let totalLen = INHERITED_READS_OPEN.length + INHERITED_READS_CLOSE.length + 2;
-  for (const s of slices) {
-    const safeBody = s.content
-      .replaceAll("</file>", "<\\/file>")
-      .replaceAll("</inherited-file-reads>", "<\\/inherited-file-reads>");
-    const entry = `<file path="${escapeXmlAttr(s.path)}" sha256="${escapeXmlAttr(s.sha256.slice(0, 16))}" lines="${s.startLine}-${s.endLine}">\n${safeBody}\n</file>`;
-    if (totalLen + entry.length + 1 > maxChars) continue;
-    entries.push(entry);
-    totalLen += entry.length + 1;
-  }
-  if (entries.length === 0) return "";
-  return [INHERITED_READS_OPEN, ...entries, INHERITED_READS_CLOSE].join("\n");
-}
 
 function buildSeededSubagentPrompt(params: {
   ctx: DeskRuntimeContext;
@@ -113,7 +101,10 @@ const parentSettlementMutex = createKeyedAsyncMutex();
 export interface SpawnSubagentOpInput {
   readonly parentThreadId: string;
   readonly input: SpawnSubagentInput;
-  readonly fence?: EpochFenceToken;
+  readonly fence?: EpochFenceToken | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly onExecStart?: (() => void) | undefined;
+  readonly onExecEnd?: (() => void) | undefined;
 }
 
 function failSpawn(
@@ -127,7 +118,9 @@ function resolveSubagentRole(input: SpawnSubagentInput): {
   agentType: Exclude<WorkerSession["agentType"], "general">;
   mode: "scout" | "subworker";
 } {
-  const agentType = input.agentType ?? (input.mode === "subworker" ? "worker" : "scout");
+  const rawType = input.agentType ?? (input.mode === "subworker" ? "worker" : "scout");
+  const agentType: Exclude<WorkerSession["agentType"], "general"> =
+    rawType === "general" ? "worker" : rawType;
   const mode = input.mode ?? (READONLY_AGENT_SET.has(agentType) ? "scout" : "subworker");
   return { agentType, mode };
 }
@@ -378,7 +371,7 @@ function provisionSubagentSession(params: {
 export function spawnSubagentOp(
   ctx: DeskRuntimeContext,
   params: SpawnSubagentOpInput,
-): SpawnSubagentResult {
+): Promise<SpawnSubagentResult> | SpawnSubagentResult {
   if (params.fence && !isTurnLive(ctx, params.fence)) {
     return failSpawn("unavailable", "stale_epoch");
   }
@@ -416,12 +409,7 @@ export function spawnSubagentOp(
     allowedPacks: checked.allowedPacks,
     basePrompt: params.input.prompt,
   });
-  setImmediate(() =>
-    ctx.runGuarded("subagent_turn", () =>
-      ctx.spawnDelegatedTurn(provisioned.childThreadId, promptText, "system"),
-    ),
-  );
-  return {
+  const baseResult: Extract<SpawnSubagentResult, { accepted: true }> = {
     accepted: true,
     mode: checked.mode,
     agentType: checked.agentType,
@@ -429,6 +417,25 @@ export function spawnSubagentOp(
     snapshotId: provisioned.snapshotId,
     allowedPacks: checked.allowedPacks,
   };
+  const shouldWait = params.input.wait ?? READONLY_AGENT_SET.has(checked.agentType);
+  if (shouldWait) {
+    return awaitSpawnedSubagentCompletion(ctx, {
+      parent: checked.parent,
+      childThreadId: provisioned.childThreadId,
+      snapshotId: provisioned.snapshotId,
+      promptText,
+      baseResult,
+      signal: params.signal,
+      onExecStart: params.onExecStart,
+      onExecEnd: params.onExecEnd,
+    });
+  }
+  setImmediate(() =>
+    ctx.runGuarded("subagent_turn", () =>
+      ctx.spawnDelegatedTurn(provisioned.childThreadId, promptText, "system"),
+    ),
+  );
+  return baseResult;
 }
 
 function deliverNoticeToParent(
@@ -493,6 +500,7 @@ function buildSubagentNotice(params: {
   parentThreadId: string;
   kind: DeskQueuedUpdate["kind"];
   summary: string;
+  report?: string;
   blocker: string | null;
   receiptIds: readonly string[];
   changedFiles?: readonly string[];
@@ -509,6 +517,7 @@ function buildSubagentNotice(params: {
     workerSessionId: params.child.id,
     workerName: params.child.name,
     summary: params.summary,
+    ...(params.report ? { report: params.report } : {}),
     blocker: params.blocker,
     receiptIds: [...new Set(params.receiptIds)].slice(-16),
     changedFiles,
@@ -816,22 +825,32 @@ export async function settleSubagentTurnOp(
   const dedupKey = `subagent:${child.id}:${latestRunId ?? "settled"}`;
 
   await parentSettlementMutex.withLock(parentThreadId, async () => {
+    const { report, verifiedFiles } = propagateAndExtractChildReport({
+      ctx,
+      child,
+      parentThreadId,
+      parentSnap,
+      turnFailed,
+    });
     if (!isSubworker || !childSnap || turnFailed) {
       if (childSnap) dropSnapshotSubtreeOp(ctx, childSnap.id);
-      deliverNoticeToParent(
-        ctx,
-        parentThreadId,
-        dedupKey,
-        buildSubagentNotice({
-          child,
-          topicTitle,
-          parentThreadId,
-          kind: turnFailed ? "worker_error" : "worker_done",
-          summary: `[${isSubworker ? "subworker" : "scout"} 子代理「${child.name}」回执] ${receipt?.summary ?? settledStatus}`,
-          blocker: receipt?.blocker ?? (turnFailed ? settledStatus : null),
-          receiptIds,
-        }),
-      );
+      const notice = resolveScoutOrFailedSubagentDelivery({
+        child,
+        isSubworker,
+        turnFailed,
+        settledStatus,
+        report,
+        verifiedFiles,
+        buildNotice: (info) =>
+          buildSubagentNotice({
+            child,
+            topicTitle,
+            parentThreadId,
+            receiptIds,
+            ...info,
+          }),
+      });
+      if (notice) deliverNoticeToParent(ctx, parentThreadId, dedupKey, notice);
       return;
     }
 
@@ -847,96 +866,18 @@ export async function settleSubagentTurnOp(
       verifyCommand,
       receiptIds,
     });
+    const subworkerOk = notice.kind === "worker_done";
+    const subworkerReport = subworkerOk ? report || notice.summary : notice.summary;
+    if (
+      settleAwaitedSubagentWaiter(child.id, {
+        status: subworkerOk ? "completed" : "failed",
+        report: clampResearchReport(subworkerReport, SCOUT_REPORT_MAX_CHARS),
+        verifiedFiles,
+      })
+    ) {
+      return;
+    }
     deliverNoticeToParent(ctx, parentThreadId, dedupKey, notice);
   });
   return true;
-}
-
-function collectDescendantThreadIds(
-  allWorkers: readonly WorkerSession[],
-  seedThreadIds: ReadonlySet<string>,
-  checkpointCreatedAt: string,
-): string[] {
-  const childrenByParent = new Map<string, string[]>();
-  const descendants = new Set<string>();
-  const queue: string[] = [...seedThreadIds];
-  for (const w of allWorkers) {
-    if (w.parentThreadId) {
-      const bucket = childrenByParent.get(w.parentThreadId) ?? [];
-      bucket.push(w.id);
-      childrenByParent.set(w.parentThreadId, bucket);
-    }
-    if (w.depth >= 2 && (w.createdAt >= checkpointCreatedAt || w.activeSnapshotId !== null)) {
-      descendants.add(w.id);
-      queue.push(w.id);
-    }
-  }
-  for (let head = 0; head < queue.length; head += 1) {
-    for (const childId of childrenByParent.get(queue[head] as string) ?? []) {
-      if (!descendants.has(childId)) {
-        descendants.add(childId);
-        queue.push(childId);
-      }
-    }
-  }
-  return [...descendants];
-}
-
-/**
- * Transactional cascading rewind helper invoked from `rewindCheckpointOp` inside SQLite tx.
- */
-export function collectCascadingRewindSubtreeInTx(
-  store: DeskStore,
-  input: {
-    readonly topicId: string;
-    readonly checkpointCreatedAt: string;
-    readonly rewoundThreadIds: readonly string[];
-  },
-): {
-  droppedIds: string[];
-  sandboxDirs: string[];
-  droppedMemories: number;
-  pausedThreadIds: string[];
-} {
-  const allWorkers = store.listWorkerSessions(input.topicId, {
-    includeSubagents: true,
-    includeDismissed: true,
-  });
-  const seedSet = new Set(input.rewoundThreadIds);
-  const pausedThreadIds = collectDescendantThreadIds(
-    allWorkers,
-    seedSet,
-    input.checkpointCreatedAt,
-  );
-  const descendantSet = new Set(pausedThreadIds);
-
-  for (const tid of pausedThreadIds) {
-    applyWorkerLifecycleInTx(store, tid, "rewind_cascade_child");
-    store.updateWorkerSnapshotBinding(tid, { activeSnapshotId: null });
-    store.tasks.setUndeliveredCompletion(tid, false);
-  }
-
-  const allSnapshots = store.snapshots.listByTopic(input.topicId, {
-    limit: 200,
-  });
-  const targetSnapshots = allSnapshots.filter((snap) => {
-    if (snap.status === "dropped") return false;
-    const inTree =
-      snap.ownerThreadId !== null &&
-      (seedSet.has(snap.ownerThreadId) || descendantSet.has(snap.ownerThreadId));
-    return snap.status !== "promoted" || snap.createdAt >= input.checkpointCreatedAt || inTree;
-  });
-  const targetIds = new Set(targetSnapshots.map((s) => s.id));
-  const roots = targetSnapshots.filter((s) => !targetIds.has(s.parentSnapshotId ?? ""));
-
-  const droppedIds: string[] = [];
-  const sandboxDirs: string[] = [];
-  let droppedMemories = 0;
-  for (const root of roots) {
-    const res = store.dropSnapshotSubtreeInTx(root.id);
-    droppedIds.push(...res.droppedIds);
-    sandboxDirs.push(...res.sandboxDirs);
-    droppedMemories += res.droppedMemories;
-  }
-  return { droppedIds, sandboxDirs, droppedMemories, pausedThreadIds };
 }

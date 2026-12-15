@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -48,14 +49,14 @@ export interface WorkspaceManifestEntry {
   mtimeMs: number;
 }
 
-export type ResolveWorkspacePathResult =
+type ResolveWorkspacePathResult =
   | { ok: true; relPath: SafeWorkspaceRelPath; absPath: string; rootRealPath: string }
   | {
       ok: false;
       code: "workspace_not_bound" | "invalid_path" | "desk_meta_forbidden" | "path_outside_root";
     };
 
-export function resolveBrandedWorkspaceAbsPath(
+function resolveBrandedWorkspaceAbsPath(
   rootRealPath: string,
   safeRelPath: SafeWorkspaceRelPath,
 ): string {
@@ -119,7 +120,7 @@ function isInsideRoot(rootReal: string, candidate: string): boolean {
 function resolveNearestExistingRealPath(targetAbs: string): string | null {
   let cursor = targetAbs;
   while (true) {
-    if (existsSync(cursor)) return realpathSync(cursor);
+    if (existsSync(cursor)) return realpathSync.native(cursor);
     const parent = path.dirname(cursor);
     if (parent === cursor) return null;
     cursor = parent;
@@ -154,7 +155,7 @@ export function resolveSafeWorkspacePath(
   if (!isBoundWorkspaceDir(rootDir)) return { ok: false, code: "workspace_not_bound" };
   const normalized = normalizeWorkspaceRelPath(rawRelPath);
   if (!normalized.ok) return normalized;
-  const rootRealPath = realpathSync(rootDir);
+  const rootRealPath = realpathSync.native(rootDir);
   const absPath = resolveBrandedWorkspaceAbsPath(rootRealPath, normalized.relPath);
   if (!isInsideRoot(rootRealPath, absPath)) return { ok: false, code: "path_outside_root" };
   const nearestReal = resolveNearestExistingRealPath(absPath);
@@ -166,7 +167,7 @@ export function resolveSafeWorkspacePath(
 
 export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return [];
-  const rootReal = realpathSync(rootDir);
+  const rootReal = realpathSync.native(rootDir);
   const ignoreMatcher = createWorkspaceIgnoreMatcher(rootReal);
   const entries: WorkspaceEntry[] = [];
 
@@ -185,7 +186,8 @@ export function listWorkspaceTree(rootDir: string): WorkspaceEntry[] {
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
+      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync.native(fullAbs)))
+        continue;
       const isDir = st.isDirectory();
       if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
       const kind = isDir ? "dir" : "file";
@@ -365,8 +367,16 @@ export function readWorkspaceFileRange(
 }
 
 const MANAGED_ROOT_MEMORY_RE = /^(?:RULES|MEMORY)\.md$/i;
+const READONLY_DEP_SEGMENTS = new Set(["node_modules", ".venv"]);
 const MANAGED_MEMORY_MIRROR_MSG =
   "项目规则与经验由记忆库 memory_items 统一管理并自动镜像至 .desk/memory/RULES.md 与 MEMORY.md；写入项目规则请调用 memory_rule_write 工具，勿在工作区根目录直接创建 RULES.md 或 MEMORY.md。";
+
+function isForbiddenMutationTarget(relPath: string, absPath: string): boolean {
+  if (relPath.split("/").some((seg) => READONLY_DEP_SEGMENTS.has(seg.toLowerCase()))) {
+    return true;
+  }
+  return Boolean(lstatSync(absPath, { throwIfNoEntry: false })?.isSymbolicLink());
+}
 
 export function editWorkspaceFile(
   rootDir: string,
@@ -400,6 +410,13 @@ export function editWorkspaceFile(
   if (!resolved.ok) {
     const code = mapResolveCode(resolved.code);
     return { ok: false, code, message: `Invalid target path: ${code}` };
+  }
+  if (isForbiddenMutationTarget(resolved.relPath, resolved.absPath)) {
+    return {
+      ok: false,
+      code: "invalid_path",
+      message: "Mutations inside read-only dependency mounts or symbolic links are forbidden.",
+    };
   }
   const st = statSync(resolved.absPath, { throwIfNoEntry: false });
   if (!st?.isFile()) {
@@ -483,6 +500,13 @@ export function writeWorkspaceFile(
   | { ok: false; code: WorkspacePathErrorCode | "managed_memory_mirror"; message?: string } {
   const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
   if (!resolved.ok) return { ok: false, code: mapResolveCode(resolved.code) };
+  if (isForbiddenMutationTarget(resolved.relPath, resolved.absPath)) {
+    return {
+      ok: false,
+      code: "invalid_path",
+      message: "Mutations inside read-only dependency mounts or symbolic links are forbidden.",
+    };
+  }
   if (MANAGED_ROOT_MEMORY_RE.test(resolved.relPath) && !existsSync(resolved.absPath)) {
     return { ok: false, code: "managed_memory_mirror", message: MANAGED_MEMORY_MIRROR_MSG };
   }
@@ -495,7 +519,7 @@ export function writeWorkspaceFile(
 export function scanWorkspaceManifest(rootDir: string): Record<string, WorkspaceManifestEntry> {
   const manifest: Record<string, WorkspaceManifestEntry> = {};
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return manifest;
-  const rootReal = realpathSync(rootDir);
+  const rootReal = realpathSync.native(rootDir);
   const ignoreMatcher = createWorkspaceIgnoreMatcher(rootReal);
 
   const walk = (dirAbs: string, relPrefix: string) => {
@@ -504,7 +528,8 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
       const st = statSync(fullAbs, { throwIfNoEntry: false });
       if (!st) continue;
-      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync(fullAbs))) continue;
+      if (dirent.isSymbolicLink() && !isInsideRoot(rootReal, realpathSync.native(fullAbs)))
+        continue;
       const isDir = st.isDirectory();
       if (ignoreMatcher.isIgnored(relPath, isDir)) continue;
       if (isDir) {

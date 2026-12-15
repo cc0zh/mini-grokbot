@@ -35,6 +35,8 @@ import { decodeText, nowIso } from "./sql-primitives.js";
 export type Row = Record<string, SQLOutputValue>;
 export { nowIso };
 
+import type { InheritedFileReadBaseline } from "../contracts/index.js";
+
 export interface StoredThreadMetaJson {
   initialized?: boolean;
   lifecycleMode?: TaskLifecycleMode;
@@ -50,6 +52,9 @@ export interface StoredThreadMetaJson {
   writeScope?: string[];
   subagentMode?: "scout" | "subworker";
   frozenL1Memory?: FrozenSessionL1Memory;
+  inheritedFileReads?: Record<string, InheritedFileReadBaseline>;
+  scoutHandoffConsumedRunId?: string | null;
+  seededScoutRunIds?: string[];
 }
 
 export function parseRawThreadMeta(row: Row): StoredThreadMetaJson {

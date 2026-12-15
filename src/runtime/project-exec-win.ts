@@ -1,76 +1,12 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import type { CowReadonlyMount } from "../contracts/index.js";
+import { isPathInsideExecRoot } from "./project-exec-guard.js";
+
+export { isPathInsideExecRoot };
 
 export const EXIT_STDIO_GRACE_MS = 250;
 export const ABORT_EXIT_GRACE_MS = 5_000;
-
-export function isPathInsideExecRoot(rootDir: string, candidateAbs: string): boolean {
-  const rootReal = realpathSync(rootDir);
-  const targetReal = existsSync(candidateAbs)
-    ? realpathSync(candidateAbs)
-    : path.resolve(candidateAbs);
-  const rel = path.relative(rootReal, targetReal);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-export function destroyChildStreams(child: ChildProcess): void {
-  for (const stream of [child.stdout, child.stderr]) {
-    if (!stream || stream.destroyed) continue;
-    try {
-      stream.destroy();
-    } catch {
-      // Ignore already closed stream handles.
-    }
-  }
-}
-
-export function terminateProcessTree(child: ChildProcess): void {
-  // Guard against Windows PID reuse races: never issue taskkill once the direct child exited.
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
-  const pid = child.pid;
-  if (process.platform === "win32") {
-    if (pid !== undefined) {
-      const systemRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
-      const taskkillExe = path.join(systemRoot, "System32", "taskkill.exe");
-      const taskkillBin = existsSync(taskkillExe) ? taskkillExe : "taskkill.exe";
-      try {
-        spawn(taskkillBin, ["/pid", String(pid), "/T", "/F"], {
-          shell: false,
-          windowsHide: true,
-          stdio: "ignore",
-        }).unref();
-      } catch {
-        // Fallback to direct kill below if taskkill is unavailable.
-      }
-    }
-    if (child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill();
-      } catch {
-        // Child already terminated.
-      }
-    }
-    return;
-  }
-  if (pid !== undefined) {
-    try {
-      process.kill(-pid, "SIGKILL");
-      return;
-    } catch {
-      // Fallback to direct child kill when process group is already gone.
-    }
-  }
-  if (child.exitCode === null && child.signalCode === null) {
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // Child already terminated.
-    }
-  }
-}
 
 const BUNDLED_NODE_CLI_REL_PATHS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   npm: ["node_modules", "npm", "bin", "npm-cli.js"],
@@ -213,11 +149,17 @@ function findLocalBinDirs(rootDir: string, execCwd?: string): string[] {
   return dirs;
 }
 
+function isLexicallyInsideRoot(rootDir: string, candidateAbs: string): boolean {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(candidateAbs));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 function findWindowsCmdCandidate(
   rawBin: string,
   rootDir: string,
   execCwd: string,
   pathEnv: string | undefined,
+  readonlyMounts?: readonly CowReadonlyMount[],
 ): string | null {
   if (rawBin.includes("/") || rawBin.includes("\\")) {
     if (!/\.cmd$/i.test(rawBin)) return null;
@@ -225,7 +167,7 @@ function findWindowsCmdCandidate(
     const candidateAbs = path.isAbsolute(normalizedBin)
       ? normalizedBin
       : path.resolve(execCwd, normalizedBin);
-    return isPathInsideExecRoot(rootDir, candidateAbs) && existsSync(candidateAbs)
+    return isPathInsideExecRoot(rootDir, candidateAbs, readonlyMounts) && existsSync(candidateAbs)
       ? candidateAbs
       : null;
   }
@@ -257,12 +199,13 @@ export function resolveWindowsNodeCliShim(input: {
   platform?: NodeJS.Platform;
   nodeExecPath?: string;
   pathEnv?: string | undefined;
+  readonlyMounts?: readonly CowReadonlyMount[];
 }): { execBin: string; execArgs: string[]; extraNodePath?: string } | null {
   const platform = input.platform ?? process.platform;
   if (platform !== "win32") return null;
   const nodeExecPath = input.nodeExecPath ?? process.execPath;
   const execCwd = input.execCwd ?? input.rootDir;
-  const { rawBin, argList, rootDir } = input;
+  const { rawBin, argList, rootDir, readonlyMounts } = input;
 
   if (!rawBin.includes("/") && !rawBin.includes("\\")) {
     const stem = path
@@ -283,15 +226,22 @@ export function resolveWindowsNodeCliShim(input: {
     rootDir,
     execCwd,
     "pathEnv" in input ? input.pathEnv : process.env.PATH,
+    readonlyMounts,
   );
   if (!cmdPath) return null;
   try {
     const content = readFileSync(cmdPath, "utf8");
     const unwrapped = unwrapWindowsCmdShim(cmdPath, content);
     if (!unwrapped) return null;
+    if (
+      isLexicallyInsideRoot(rootDir, cmdPath) &&
+      !isPathInsideExecRoot(rootDir, unwrapped.scriptPath, readonlyMounts)
+    ) {
+      return null;
+    }
     return {
       execBin: nodeExecPath,
-      execArgs: [...[unwrapped.scriptPath], ...unwrapped.prefixArgs, ...argList],
+      execArgs: [unwrapped.scriptPath, ...unwrapped.prefixArgs, ...argList],
       ...(unwrapped.extraNodePath ? { extraNodePath: unwrapped.extraNodePath } : {}),
     };
   } catch {

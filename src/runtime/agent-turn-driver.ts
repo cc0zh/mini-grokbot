@@ -163,12 +163,14 @@ function buildWorkspaceToolContext(
     TurnToolBindingSpec,
     { plane: "data" }
   >["checkFileWriteFreshness"],
+  readonlyMounts?: Extract<TurnToolBindingSpec, { plane: "data" }>["readonlyMounts"],
 ): Partial<ToolContext> {
   const unbound = { ok: false, code: "workspace_not_bound" };
   const stale = { ok: false, code: "stale_epoch" };
   const isTurnStale = () => signal.aborted || (livenessCheck !== undefined && !livenessCheck());
   return {
     executionRootDir,
+    ...(readonlyMounts ? { readonlyMounts } : {}),
     supportsVision,
     listProjectFiles: () =>
       workspaceHooks ? workspaceHooks.listProjectFiles(topicId, executionRootDir) : unbound,
@@ -245,9 +247,11 @@ function buildWorkspaceToolContext(
             activatedGlobalSkillDirs && activatedGlobalSkillDirs.size > 0
               ? [...activatedGlobalSkillDirs]
               : undefined;
+          const effectiveMounts = args.readonlyMounts ?? readonlyMounts;
           return workspaceHooks.runProjectScript(scriptRoot, {
             ...scriptInput,
             signal,
+            ...(effectiveMounts ? { readonlyMounts: effectiveMounts } : {}),
             ...(skillDirs ? { activatedGlobalSkillDirs: skillDirs } : {}),
           });
         },
@@ -348,6 +352,7 @@ function bindGatedTurnTools(params: {
       supportsVision,
       toolSpec.activatedGlobalSkillDirs,
       toolSpec.checkFileWriteFreshness,
+      toolSpec.readonlyMounts,
     ),
     ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
     ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),

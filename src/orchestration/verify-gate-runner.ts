@@ -7,6 +7,7 @@ import {
 } from "../contracts/index.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
+import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 
@@ -114,9 +115,11 @@ export async function executeVerifyGateScript(params: {
       failureReason: "VerifyGate aborted.",
     };
   }
+  const readonlyMounts = resolveVerifiedCowSandboxMounts(execRoot, workspacePath);
   const rawRes = (await ctx.workspaceHooks.runProjectScript(execRoot, {
     command,
     args: [...args],
+    ...(readonlyMounts.length > 0 ? { readonlyMounts } : {}),
     ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
     ...(params.signal ? { signal: params.signal } : {}),
   })) as {

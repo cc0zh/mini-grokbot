@@ -41,6 +41,7 @@ import type {
 import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { WorkflowBlueprint, WorkflowPresetId } from "./workflow-schemas.js";
 import type {
+  CowReadonlyMount,
   SnapshotSandboxMode,
   TaskLifecycleMode,
   TodoWriteInput,
@@ -112,6 +113,7 @@ export interface DeskQueuedUpdate {
   workerName: string | null;
   workflowRunId?: string | null;
   summary: string;
+  report?: string;
   blocker: string | null;
   needsUserInput?: string | null;
   decisionOptions?: readonly string[];
@@ -140,7 +142,12 @@ export interface DeskToolActivityEvent {
 }
 
 export type DispatchWorkerResult =
-  | { accepted: true; workerSessionId: string; workerState: "running" }
+  | {
+      accepted: true;
+      workerSessionId: string;
+      workerState: "running";
+      dispatchedPrompt?: string;
+    }
   | {
       accepted: false;
       code:
@@ -180,6 +187,7 @@ export interface DispatchedWorkerRecord {
   attentionItemId?: string;
   brief?: string;
   prompt: string;
+  dispatchedPrompt?: string;
 }
 
 export interface AttachmentCasRecord {
@@ -386,6 +394,7 @@ export interface WorkspaceToolHooks {
       timeoutMs?: number;
       signal?: AbortSignal;
       executionRootDir?: string | null;
+      readonlyMounts?: readonly CowReadonlyMount[];
       maxConcurrentExecs?: number;
       activatedGlobalSkillDirs?: readonly string[];
     },
@@ -437,6 +446,7 @@ export type TurnToolBindingSpec =
       topic: Topic;
       toolHandlers: ToolHandlerMap;
       executionRootDir?: string | null;
+      readonlyMounts?: readonly CowReadonlyMount[];
       sandboxMode?: SnapshotSandboxMode;
       callerDepth?: number;
       allowedPacks?: readonly CapabilityPackId[] | null;

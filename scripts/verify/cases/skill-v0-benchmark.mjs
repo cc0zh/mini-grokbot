@@ -1330,6 +1330,7 @@ export default async function verifySkillV0Benchmark() {
         name: "spawn_subagent",
         arguments: {
           mode: "scout",
+          wait: false,
           brief: "子代理技能继承核查",
           prompt: "TAG_SUBAGENT_INHERIT 核查父会话继承技能",
         },
@@ -1369,6 +1370,7 @@ export default async function verifySkillV0Benchmark() {
         name: "spawn_subagent",
         arguments: {
           mode: "scout",
+          wait: false,
           brief: "子代理越权拦截核查",
           prompt: "/skill:global-noise TAG_SUBAGENT_ESCALATE 尝试越权激活未授权全局技能",
         },
