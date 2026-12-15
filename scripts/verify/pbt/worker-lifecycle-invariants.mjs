@@ -21,6 +21,7 @@ import {
   handleWorkerAskOp,
   sessionReadOp,
 } from "../../../dist/orchestration/receipt-and-ask-ops.js";
+import { noticeSenderKind } from "../../../dist/orchestration/role-specs.js";
 import { deliverSignal } from "../../../dist/orchestration/session-mailbox.js";
 import { SkillSessionManager } from "../../../dist/orchestration/skill-sessions.js";
 import { forkSnapshotOp } from "../../../dist/orchestration/snapshot-operations.js";
@@ -252,6 +253,20 @@ function verifyAskRelayEscalatedHumanSettlementAndClaimability() {
           });
         }
 
+        if (s.idx === 0) {
+          store.mailbox.setAutoRetryCount(worker.id, 7);
+          store.mailbox.setAutoRetryCount("secretary", 3);
+          const text = '  <desk-updates kind="workflow_completed">';
+          const human = deliverSignal(ctx, "secretary", text, "human");
+          assert.equal(human.delivered, "started");
+          assert.equal(human.response.userMessage.senderKind, "user");
+          assert.equal(store.mailbox.getAutoRetryCount("secretary"), 0);
+          assert.equal(store.mailbox.getAutoRetryCount(worker.id), 7);
+          store.failAllRunningRuns("secretary", "interrupted");
+          const notice = { kind: "worker_done", summary: text };
+          assert.equal(noticeSenderKind([notice]), "coworker");
+          assert.equal(noticeSenderKind([notice, { kind: "workflow_failed" }]), "workflow");
+        }
         const workerEpoch = store.mailbox.bumpThreadEpoch(worker.id);
         const workerFence = mintEpochFenceToken(worker.id, workerEpoch);
         const options = Array.from({ length: s.optionCount }, (_, i) => `Option-${i}`);
@@ -291,6 +306,25 @@ function verifyAskRelayEscalatedHumanSettlementAndClaimability() {
             "escalated_human",
           );
           assert.equal(store.isNoticeTargetClaimable(worker.id), false);
+          // An otherwise open card cannot approve an earlier generation or a canceled relay.
+          for (const invalidate of [
+            () => store.mailbox.bumpThreadEpoch(worker.id),
+            () => stopWorkerOp(ctx, worker.id),
+          ]) {
+            assert.throws(
+              () =>
+                store.transaction(() => {
+                  invalidate();
+                  store.updateWorkerState(worker.id, "waiting_user");
+                  const stale = resolveAttentionItemOp(ctx, attentionItemId, "resolve");
+                  assert.equal(stale.status, 409);
+                  assert.equal(store.getAttentionItem(attentionItemId)?.status, "open");
+                  assert.equal(store.getWorkerSession(worker.id)?.workerState, "waiting_user");
+                  throw new Error("rollback stale generation");
+                }),
+              /rollback stale generation/,
+            );
+          }
         }
 
         if (s.exitKind === "startup_orphan" || s.exitKind === "watchdog_stall") {
@@ -444,7 +478,11 @@ async function verifySubtreeQuiescenceAndLateSubworkerWriteFence() {
         capabilityPackIds: [...CAPABILITY_PACK_IDS],
         autoDispatch: true,
       });
-      const { ctx, liveHandles, skillSessions } = buildRuntimeCtx({ store, dir, sandboxRoot });
+      const { ctx, liveHandles, skillSessions, emittedUpdates } = buildRuntimeCtx({
+        store,
+        dir,
+        sandboxRoot,
+      });
       const cp = seedBaselineCheckpoint(store, db, topic, ws, null, "baseline");
 
       let parentWorker;
@@ -581,16 +619,65 @@ async function verifySubtreeQuiescenceAndLateSubworkerWriteFence() {
         });
       }
 
-      if (s.action === "stop_worker") {
-        const res = stopWorkerOp(ctx, parentWorker.id);
-        assert.equal(res.status, 200);
-      } else if (s.action === "dismiss_coworker") {
-        const res = dismissCoworkerOp(ctx, parentWorker.id);
-        assert.equal(res.status, 200);
-      } else {
-        const res = discardForkOp(ctx, { workerId: parentWorker.id });
-        assert.equal(res.status, 200);
-      }
+      const before = emittedUpdates.length;
+      const teardown = () => {
+        const result =
+          s.action === "stop_worker"
+            ? stopWorkerOp(ctx, parentWorker.id)
+            : s.action === "dismiss_coworker"
+              ? dismissCoworkerOp(ctx, parentWorker.id)
+              : discardForkOp(ctx, { workerId: parentWorker.id });
+        assert.equal(result.status, 200);
+      };
+      const assertUnpublished = () => {
+        assert.equal(emittedUpdates.length, before);
+        assert.equal(parentController.signal.aborted, false);
+        assert.equal(skillSessions.hasThreadState(parentWorker.id), true);
+        for (const child of childRecords) {
+          assert.equal(child.signal.aborted, false);
+          assert.equal(skillSessions.hasThreadState(child.id), true);
+          if (child.sandboxDir) assert.equal(existsSync(child.sandboxDir), true);
+        }
+      };
+      assert.throws(
+        () =>
+          store.transaction(() => {
+            teardown();
+            assertUnpublished();
+            throw new Error("outer rollback");
+          }),
+        /outer rollback/,
+      );
+      assert.equal(store.getActiveRunId(parentWorker.id), pRun.runId);
+      const effects = [];
+      store.transaction(() => {
+        store.afterCommit(() => effects.push("outer"));
+        assert.throws(
+          () =>
+            store.transaction(() => {
+              teardown();
+              store.afterCommit(() => effects.push("rolled back"));
+              throw new Error("savepoint rollback");
+            }),
+          /savepoint rollback/,
+        );
+        store.transaction(() => store.afterCommit(() => effects.push("inner")));
+        assert.deepEqual(effects, []);
+      });
+      assert.deepEqual(effects, ["outer", "inner"]);
+      assertUnpublished();
+      store.transaction(() => {
+        teardown();
+        assertUnpublished();
+      });
+      assert.equal(
+        emittedUpdates
+          .slice(before)
+          .filter(
+            ({ reason, refs }) => reason === "worker_updated" && refs.threadId === parentWorker.id,
+          ).length,
+        1,
+      );
 
       // Universal Subtree Quiescence Invariants (hold across ALL 3 actions!)
       assert.equal(parentController.signal.aborted, true, "parent live handle must abort");

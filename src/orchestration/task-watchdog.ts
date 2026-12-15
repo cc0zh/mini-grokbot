@@ -109,24 +109,26 @@ export class TaskWatchdog {
           });
           attentionItemId = recorded?.attentionItem?.id ?? null;
         });
-        this.ctx.enqueueParentNotice(`worker:${candidate.taskId}`, {
-          kind: "worker_stalled",
-          wakeSecretary: true,
-          targetSessionId: candidate.originSessionId ?? "secretary",
-          topicId: topic.id,
-          topicTitle: topic.title,
-          workerSessionId: candidate.taskId,
-          workerName: candidate.taskName,
-          summary,
-          blocker: "heartbeat_stalled",
-          retryBudget: 0,
-          timestamp: new Date(nowMs).toISOString(),
-        });
-        this.ctx.emitUpdate("attention_updated", {
-          topicId: topic.id,
-          threadId: candidate.taskId,
-          workerSessionId: candidate.taskId,
-          attentionItemId,
+        this.ctx.store.afterCommit(() => {
+          this.ctx.enqueueParentNotice(`worker:${candidate.taskId}`, {
+            kind: "worker_stalled",
+            wakeSecretary: true,
+            targetSessionId: candidate.originSessionId ?? "secretary",
+            topicId: topic.id,
+            topicTitle: topic.title,
+            workerSessionId: candidate.taskId,
+            workerName: candidate.taskName,
+            summary,
+            blocker: "heartbeat_stalled",
+            retryBudget: 0,
+            timestamp: new Date(nowMs).toISOString(),
+          });
+          this.ctx.emitUpdate("attention_updated", {
+            topicId: topic.id,
+            threadId: candidate.taskId,
+            workerSessionId: candidate.taskId,
+            attentionItemId,
+          });
         });
         recoveredStalled += 1;
       }

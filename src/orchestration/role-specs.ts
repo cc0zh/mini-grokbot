@@ -58,7 +58,7 @@ import {
   prepareDataTurnSkills,
 } from "./skill-sessions.js";
 import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
-import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
+import { cancelFailedTurnAsksInTx, dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   if (!receipt) return null;
@@ -147,6 +147,10 @@ export interface EngineTurnDescriptor {
   readonly carriedCheckpointId?: string | null | undefined;
 }
 
+export function noticeSenderKind(updates: readonly DeskQueuedUpdate[]) {
+  return updates.some(({ kind }) => kind.startsWith("workflow_")) ? "workflow" : "coworker";
+}
+
 export function resolveTurnFence(
   turn: Pick<EngineTurnDescriptor, "threadId" | "epoch" | "fence">,
 ): EpochFenceToken {
@@ -182,6 +186,7 @@ export interface PreparedRoleTurn {
   }): boolean;
   resolveParentNoticeInTx(input: {
     readonly settledEpoch: number;
+    readonly attentionItemId: string | null;
     readonly translated: TranslatedRoleTurn;
     readonly defaultNotice: TurnParentNoticeSpec | null;
     readonly nowIso: string;
@@ -714,6 +719,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             });
           }
           if (outcome !== "failed") return true;
+          cancelFailedTurnAsksInTx(ctx.store, loaded.worker.id, turn.epoch);
           const stats = ctx.store.receipts.computeSessionStats(loaded.worker.id);
           return FailurePolicy.hasProgressForBudgetRetry({
             changedFilesCount: evidence?.changedFiles.length ?? 0,
@@ -721,7 +727,13 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             anomalies: stats?.anomalies ?? [],
           });
         },
-        resolveParentNoticeInTx: ({ settledEpoch, translated, defaultNotice, nowIso }) => {
+        resolveParentNoticeInTx: ({
+          settledEpoch,
+          attentionItemId,
+          translated,
+          defaultNotice,
+          nowIso,
+        }) => {
           if (translated.inSessionFollowUp || loaded.worker.depth >= 2 || loaded.workflowRunId) {
             return null;
           }
@@ -729,6 +741,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
             ctx,
             threadId: loaded.worker.id,
             settledEpoch,
+            attentionItemId,
             prepared: {
               topicId: loaded.topic.id,
               topicTitle: loaded.topic.title,

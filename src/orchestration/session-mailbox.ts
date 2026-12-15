@@ -111,10 +111,12 @@ function deliverControlPlaneSteer(
       createdAt: new Date().toISOString(),
     };
   });
-  ctx.emitUpdate("message_committed", {
-    threadId,
-    topicId: check.worker.topicId,
-    workerSessionId: check.worker.id,
+  ctx.store.afterCommit(() => {
+    ctx.emitUpdate("message_committed", {
+      threadId,
+      topicId: check.worker.topicId,
+      workerSessionId: check.worker.id,
+    });
   });
   return {
     ok: true,
@@ -200,30 +202,13 @@ function startAdmittedHumanTurnInTx(
     threadId,
     caps.recordStructuredReceipt,
   );
+  flushWorkerLifecyclePostCommit(ctx, lifecycle);
+  const worker = caps.recordStructuredReceipt ? ctx.store.getWorkerSession(threadId) : null;
+  const topic = worker ? ctx.store.getTopic(worker.topicId) : null;
   if (caps.recordStructuredReceipt) {
-    const worker = ctx.store.getWorkerSession(threadId);
-    const topic = worker ? ctx.store.getTopic(worker.topicId) : null;
-    if (!worker || !topic) {
+    if (!worker || !topic)
       return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
-    }
     ctx.store.tasks.touchHeartbeat(threadId);
-    const started = ctx.store.startRun({
-      threadId,
-      submissionId,
-      userText: text,
-      ownerKind: "human",
-    });
-    return {
-      kind: "admitted",
-      threadId,
-      sessionKind: kind,
-      runId: started.runId,
-      epoch: lifecycle.fence.expectedEpoch,
-      fence: lifecycle.fence,
-      inputMessage: started.inputMessage,
-      worker,
-      topic,
-    };
   }
   const started = ctx.store.startRun({
     threadId,
@@ -239,6 +224,7 @@ function startAdmittedHumanTurnInTx(
     epoch: lifecycle.fence.expectedEpoch,
     fence: lifecycle.fence,
     inputMessage: started.inputMessage,
+    ...(worker && topic ? { worker, topic } : {}),
   };
 }
 
@@ -248,7 +234,6 @@ function evaluateHumanAdmissionInTx(
   submissionId: string,
   text: string,
   options: DeliverSignalOptions | undefined,
-  onPreempt: (tid: string) => void,
 ): InternalAdmissionOutcome {
   const kind = ctx.store.resolveAdmissibleThreadKind(threadId);
   if (!kind) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
@@ -311,7 +296,6 @@ function evaluateHumanAdmissionInTx(
       workerBefore,
     });
   }
-  if (decision.preemptActiveRunId) onPreempt(threadId);
   return startAdmittedHumanTurnInTx(ctx, threadId, kind, submissionId, text);
 }
 
@@ -326,33 +310,25 @@ export function deliverSignal(
     return deliverControlPlaneSteer(ctx, threadId, text);
   }
   const submissionId = options?.submissionId ?? `sig-${randomUUID()}`;
-  let preemptedThreadId: string | null = null;
   const admission = ctx.store.transaction(() =>
-    evaluateHumanAdmissionInTx(ctx, threadId, submissionId, text, options, (tid) => {
-      preemptedThreadId = tid;
-    }),
+    evaluateHumanAdmissionInTx(ctx, threadId, submissionId, text, options),
   );
-  if (preemptedThreadId) {
-    flushWorkerLifecyclePostCommit(ctx, {
-      abortTargets: [{ threadId: preemptedThreadId, reason: "preempted_by_human" }],
-      sandboxDirsToCleanup: [],
-      skillThreadsToRelease: [],
-    });
-  }
   if (admission.kind === "error") return admission;
   if (admission.kind === "replay") {
     return { ok: true, delivered: "replay", response: admission.data };
   }
   if (admission.kind === "steered" || admission.kind === "queued") {
-    if (admission.worker) ctx.touchTopicFocusLease(admission.worker.topicId);
-    if (admission.kind === "steered") {
-      ctx.emitUpdate("message_committed", {
-        threadId,
-        ...(admission.worker
-          ? { topicId: admission.worker.topicId, workerSessionId: admission.worker.id }
-          : {}),
-      });
-    }
+    ctx.store.afterCommit(() => {
+      if (admission.worker) ctx.touchTopicFocusLease(admission.worker.topicId);
+      if (admission.kind === "steered") {
+        ctx.emitUpdate("message_committed", {
+          threadId,
+          ...(admission.worker
+            ? { topicId: admission.worker.topicId, workerSessionId: admission.worker.id }
+            : {}),
+        });
+      }
+    });
     return {
       ok: true,
       delivered: admission.kind,
@@ -368,8 +344,10 @@ export function deliverSignal(
         : {}),
     };
   }
-  if (admission.topic) ctx.touchTopicFocusLease(admission.topic.id);
-  options?.onAdmittedHumanTurn?.(admission);
+  ctx.store.afterCommit(() => {
+    if (admission.topic) ctx.touchTopicFocusLease(admission.topic.id);
+    options?.onAdmittedHumanTurn?.(admission);
+  });
   return {
     ok: true,
     delivered: "started",

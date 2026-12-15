@@ -6,8 +6,8 @@ import type {
   UserMessage,
   WorkerAskRelayStatus,
 } from "../contracts/index.js";
-import { threadMutations } from "./session-store.js";
 import { decodeText, encodeText, nowIso, stmt } from "./sql-primitives.js";
+import { threadMutations } from "./thread-store.js";
 
 export interface QueuedHumanTurnItem {
   readonly id: number;
@@ -347,11 +347,11 @@ export const MailboxStore = Object.freeze({
     ).run(workerEpoch, nowIso(), workerSessionId, askId);
   },
 
-  cancelPendingWorkerAskRelays(db: DatabaseSync, workerSessionId: string): number {
+  cancelPendingWorkerAskRelays(db: DatabaseSync, workerSessionId: string, epoch?: number): number {
     const res = stmt(
       db,
-      "UPDATE worker_ask_relays SET status = 'canceled', updated_at = ? WHERE worker_session_id = ? AND status IN ('pending_secretary', 'escalated_human')",
-    ).run(nowIso(), workerSessionId);
+      "UPDATE worker_ask_relays SET status = 'canceled', updated_at = ? WHERE worker_session_id = ? AND status IN ('pending_secretary', 'escalated_human') AND (? IS NULL OR worker_epoch = ?)",
+    ).run(nowIso(), workerSessionId, epoch ?? null, epoch ?? null);
     return Number(res.changes ?? 0);
   },
 
@@ -369,17 +369,15 @@ export const MailboxStore = Object.freeze({
       db,
       `UPDATE worker_ask_relays
        SET status = ?, answer = ?, updated_at = ?
-       WHERE attention_item_id = ? AND status IN ('pending_secretary', 'escalated_human')`,
-    ).run(input.status, encodeText(input.answer ?? ""), ts, input.attentionItemId);
-    const count = Number(byItem.changes ?? 0);
-    if (count > 0 || !input.workerSessionId) return count;
-    const byWorker = stmt(
-      db,
-      `UPDATE worker_ask_relays
-       SET status = ?, answer = ?, updated_at = ?
-       WHERE worker_session_id = ? AND status = 'escalated_human'`,
-    ).run(input.status, encodeText(input.answer ?? ""), ts, input.workerSessionId);
-    return Number(byWorker.changes ?? 0);
+       WHERE attention_item_id = ? AND worker_session_id = ? AND status = 'escalated_human'`,
+    ).run(
+      input.status,
+      encodeText(input.answer ?? ""),
+      ts,
+      input.attentionItemId,
+      input.workerSessionId ?? null,
+    );
+    return Number(byItem.changes);
   },
 
   listWorkerAskRelays(

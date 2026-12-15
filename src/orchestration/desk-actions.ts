@@ -564,7 +564,7 @@ export function withFencedTurn<T, R>(
 ): T | R {
   const fenced = ctx.store.fencedTransaction(fence, onCommit);
   if (!fenced.committed) return onStale;
-  afterCommit?.(fenced.value);
+  if (afterCommit) ctx.store.afterCommit(() => afterCommit(fenced.value));
   return fenced.value;
 }
 

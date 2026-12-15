@@ -166,6 +166,8 @@ function applyHumanResolve(
     state.workerPhase !== "waiting_human" ||
     state.activeAsk === null ||
     state.activeAsk.askId !== event.askId ||
+    state.activeAsk.status !== "escalated_human" ||
+    state.activeAsk.epoch !== state.epoch ||
     !state.openAttention
   ) {
     return { accepted: false, reason: "invalid_human_resolve", next: state };
@@ -231,6 +233,7 @@ export interface LiveAskRelayProjectionInput {
   readonly currentEpoch: number;
   readonly openAttentionItems: readonly LiveAskRelayAttentionItem[];
   readonly targetRelay: {
+    readonly id: number;
     readonly workerEpoch: number;
     readonly status: "pending_secretary" | "escalated_human" | "answered" | "canceled";
   };
@@ -271,7 +274,7 @@ export function projectLiveAskRelayState(input: LiveAskRelayProjectionInput): As
     input.targetRelay.status === "pending_secretary" ||
     input.targetRelay.status === "escalated_human"
       ? {
-          askId: 1,
+          askId: input.targetRelay.id,
           epoch: input.targetRelay.workerEpoch,
           mustAskHuman: false,
           status: input.targetRelay.status,

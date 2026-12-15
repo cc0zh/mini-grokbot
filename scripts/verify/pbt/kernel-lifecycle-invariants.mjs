@@ -370,14 +370,14 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
             payload: { summary: "prior turn" },
           },
         ],
-        targetRelay: { workerEpoch: 3, status: "pending_secretary" },
+        targetRelay: { id: 17, workerEpoch: 3, status: "pending_secretary" },
       });
       assert.equal(nonBlockingProjected.workerPhase, "waiting_secretary");
       assert.equal(nonBlockingProjected.openAttention, false);
       assert.equal(
         transitionAskRelay(nonBlockingProjected, {
           type: "secretary_answer",
-          askId: 1,
+          askId: 17,
           expectedEpoch: 3,
         }).accepted,
         true,
@@ -395,7 +395,7 @@ function verifyFailureLivenessAttentionAndSchedulePolicies() {
             payload: { summary: "blocking" },
           },
         ],
-        targetRelay: { workerEpoch: 3, status: "pending_secretary" },
+        targetRelay: { id: 17, workerEpoch: 3, status: "pending_secretary" },
       });
       assert.equal(blockingProjected.workerPhase, "waiting_human");
       assert.equal(blockingProjected.openAttention, true);

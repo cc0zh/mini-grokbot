@@ -65,14 +65,6 @@ export function interpretKernelEffects(
   for (const effect of effects) {
     if (ctx.isClosed()) return;
     switch (effect.type) {
-      case "abort_live_handle": {
-        ctx.liveHandles.abort(effect.threadId, new Error(effect.reason));
-        break;
-      }
-      case "steer_live_handle": {
-        ctx.liveHandles.trySteer(effect.threadId, effect.text);
-        break;
-      }
       case "spawn_turn": {
         dispatchSpawnTurnEffect(ctx, effect);
         break;

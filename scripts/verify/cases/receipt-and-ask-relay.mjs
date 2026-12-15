@@ -103,6 +103,11 @@ export default async function verifyReceiptAndAskRelay() {
   };
 
   async function handleWorkerTurn(msgs, lastMsg, lastUserText, { chunk, sendToolCall, sendText }) {
+    if (lastUserText.includes("提问后模型中断")) {
+      if (lastMsg?.role === "tool") chunk({}, "content_filter");
+      else sendToolCall("ask", { question: "未结算的问题" });
+      return;
+    }
     if (lastUserText.includes("采集长日志")) {
       if (lastMsg?.role === "tool") {
         sendText("已完成长日志采集。");
@@ -927,6 +932,11 @@ export default async function verifyReceiptAndAskRelay() {
         `zero-delay resolve_attention must return 200 (got ${resolution.status}: ${JSON.stringify(resolution.body)})`,
       );
       assert.equal(resolution.body.attentionItem.status, "resolved");
+      const direct = desk.store.mailbox
+        .listWorkerAskRelays(state.a4WorkerId, false)
+        .find((r) => r.attentionItemId === resolution.body.attentionItem.id);
+      assert.equal(direct?.status, "answered");
+      assert.equal(direct.answer, "采纳方案 A");
       assert.equal(
         "suggestedAction" in (resolution.body.attentionItem.payload ?? {}),
         false,
@@ -1049,6 +1059,23 @@ export default async function verifyReceiptAndAskRelay() {
       false,
       "escalate_to_human with recommended_index: -1 must clear suggestedAction",
     );
+
+    // Reuse the stopped worker after the dispatch cases to stay within the topic cap.
+    const previous = desk.store.mailbox.listWorkerAskRelays(w3.id, false).length;
+    const failedAsk = await authed(`/api/v1/desk/sessions/${w3.id}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ submissionId: randomUUID(), text: "提问后模型中断" }),
+    });
+    assert.equal(failedAsk.status, 200);
+    await waitFor(() => desk.store.getLatestRun(w3.id)?.status === "failed");
+    assert.deepEqual(
+      desk.store.mailbox
+        .listWorkerAskRelays(w3.id, false)
+        .slice(previous)
+        .map((r) => r.status),
+      ["canceled"],
+    );
+    assert.equal(desk.store.isNoticeTargetClaimable(w3.id), true);
 
     assert.equal(state.fixtureError, null);
   } finally {

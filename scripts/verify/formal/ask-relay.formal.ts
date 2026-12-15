@@ -238,6 +238,7 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
         currentEpoch: next.kernel.epoch,
         openAttentionItems: liveOpenItems,
         targetRelay: {
+          id: next.kernel.activeAsk.askId,
           workerEpoch: next.kernel.activeAsk.epoch,
           status:
             next.kernel.activeAsk.status === "pending_secretary"
@@ -247,7 +248,7 @@ function successors(w: World, cfg: ExploreConfig): [label: string, next: World][
       });
       const liveRes = transitionAskRelay(projected, {
         type: act.kind,
-        askId: 1,
+        askId: act.askId,
         expectedEpoch: act.expectedEpoch,
       });
       if (!liveRes.accepted) {
