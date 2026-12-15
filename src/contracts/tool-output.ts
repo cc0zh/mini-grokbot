@@ -71,9 +71,10 @@ function formatTruncationFooter(
   const spillFailed = options?.spillFailed === true;
   let pathHint = "";
   if (spillRelPath) {
+    const inspectHint = `use read_project_file(path="${spillRelPath}", offset=1, limit=200) or grep_project_files(pattern="...", path="${spillRelPath}") to inspect`;
     pathHint = captureTruncated
-      ? `; output incomplete (2 MiB capture limit reached); captured output saved to ${spillRelPath} — use read_project_file(path="${spillRelPath}", offset=1, limit=200) to inspect`
-      : `; full output saved to ${spillRelPath} — use read_project_file(path="${spillRelPath}", offset=1, limit=200) to inspect`;
+      ? `; output incomplete (2 MiB capture limit reached); captured output saved to ${spillRelPath} — ${inspectHint}`
+      : `; full output saved to ${spillRelPath} — ${inspectHint}`;
   } else if (spillFailed) {
     pathHint = captureTruncated
       ? "; output incomplete (2 MiB capture limit reached; spill to disk failed)"

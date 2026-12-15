@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_IDLE_MODEL_MS,
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
   TOOL_OUTPUT_SPILL_REL_DIR,
@@ -18,6 +19,7 @@ import {
 } from "../../../dist/contracts/index.js";
 import { CompactionPolicy } from "../../../dist/governance/content-policies.js";
 import { canonicalizeExecArgv } from "../../../dist/governance/exec-argv.js";
+import { LivenessPolicy } from "../../../dist/governance/execution-policies.js";
 import { MemoryPolicy } from "../../../dist/governance/memory-policy.js";
 import { SettlementPolicy } from "../../../dist/governance/settlement-policy.js";
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
@@ -28,10 +30,19 @@ import { SkillSessionManager } from "../../../dist/orchestration/skill-sessions.
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../../../dist/runtime/desk-context.js";
 import {
   buildSanitizedExecEnv,
+  DEFAULT_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS,
   resolveWindowsNodeCliShim,
   runProjectScript,
   unwrapWindowsCmdShim,
 } from "../../../dist/runtime/project-exec.js";
+import { PROJECT_TOOL_PARSERS } from "../../../dist/runtime/project-tools.js";
+import {
+  createKeepaliveTappedFetch,
+  DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS,
+} from "../../../dist/runtime/trace-tap.js";
+import { scanWorkspaceManifest } from "../../../dist/state/workspace-fs.js";
+import { findWorkspaceFiles, grepWorkspaceFiles } from "../../../dist/state/workspace-query.js";
 import { removePathWithRetry } from "../../../dist/state/workspace-stage.js";
 import { runProperty } from "../pbt-harness.mjs";
 
@@ -141,13 +152,27 @@ function verifyCompaction120KAnd20KTailInvariants() {
 
   // Multi-roll accumulation of <read-files> and <modified-files> + Position-3 isolation
   const roll1 = buildCompactHandoffSummary(
-    [{ id: "u1", author: "user", text: "必须严格校验输入", createdAt: "2026-12-15T00:00:00Z" }],
+    [
+      {
+        id: "u1",
+        author: "user",
+        text: "必须严格校验输入",
+        createdAt: "2026-12-15T00:00:00Z",
+      },
+    ],
     null,
     "threshold",
     { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
   );
   const roll2 = buildCompactHandoffSummary(
-    [{ id: "u2", author: "user", text: "继续修复", createdAt: "2026-12-15T00:01:00Z" }],
+    [
+      {
+        id: "u2",
+        author: "user",
+        text: "继续修复",
+        createdAt: "2026-12-15T00:01:00Z",
+      },
+    ],
     roll1,
     "threshold",
     { readFiles: ["src/c.ts"], modifiedFiles: ["src/d.ts"] },
@@ -175,7 +200,14 @@ function verifyCompaction120KAnd20KTailInvariants() {
     updatedAt: "2026-12-15T00:00:00Z",
   };
   const withoutHandoff = buildWorkerUserPrompt({
-    history: [{ id: "u3", author: "user", text: "hi", createdAt: "2026-12-15T00:02:00Z" }],
+    history: [
+      {
+        id: "u3",
+        author: "user",
+        text: "hi",
+        createdAt: "2026-12-15T00:02:00Z",
+      },
+    ],
     hardRules: { global: [], topic: [sampleRule] },
     currentTask: "do work",
     systemPrompt: WORKER_SYSTEM_PROMPT,
@@ -183,7 +215,14 @@ function verifyCompaction120KAnd20KTailInvariants() {
     contextWindow: 64_000,
   });
   const withHandoff = buildWorkerUserPrompt({
-    history: [{ id: "u3", author: "user", text: "hi", createdAt: "2026-12-15T00:02:00Z" }],
+    history: [
+      {
+        id: "u3",
+        author: "user",
+        text: "hi",
+        createdAt: "2026-12-15T00:02:00Z",
+      },
+    ],
     handoffSummary: roll2,
     hardRules: { global: [], topic: [sampleRule] },
     currentTask: "do work",
@@ -240,11 +279,39 @@ function verifyVerdictCompactionAndExecWinInvariants() {
   assert.equal(MemoryPolicy.isTransientCompactionNetworkError("400 Bad Request"), false);
   assert.equal(MemoryPolicy.isTransientCompactionNetworkError("invalid_json: Unexpected"), false);
 
-  // Sanitized exec env & rewrite hints
+  // Sanitized exec env (cleanroom isolation of host DESK_*/OPENAI_*/AI_MODE/DB_PATH/PORT/ACCESS_TOKEN) & timeout bounds
+  assert.equal(DEFAULT_EXEC_TIMEOUT_MS, 60_000);
+  assert.equal(MAX_EXEC_TIMEOUT_MS, 180_000);
+  assert.equal(
+    PROJECT_TOOL_PARSERS.runProjectScript({
+      command: "node",
+      timeoutMs: 180_000,
+    }).timeoutMs,
+    180_000,
+  );
+  assert.throws(() =>
+    PROJECT_TOOL_PARSERS.runProjectScript({
+      command: "node",
+      timeoutMs: 180_001,
+    }),
+  );
+
   const sanitized = buildSanitizedExecEnv(
     {
       PATH: process.env.PATH,
       OPENAI_API_KEY: "secret-key",
+      OPENAI_BASE_URL: "https://host-gateway.example/v1",
+      OPENAI_MODEL: "auto/gpt-6.3-astra",
+      OPENAI_BACKGROUND_MODEL: "bg-model",
+      DESK_TRACE_DIR: "/host/desk.sqlite.traces",
+      DESK_SANDBOX_ROOT: "/host/sandboxes",
+      DESK_WORKER_IDLE_MS: "45000",
+      DESK_ENV_FILE: "/host/.env",
+      DESK_PROJECT_ROOT: "/host/wrong-root",
+      AI_MODE: "live",
+      DB_PATH: "/host/desk.sqlite",
+      PORT: "3123",
+      ACCESS_TOKEN: "host-access-token",
       GITHUB_TOKEN: "ghp_xxx",
       CUSTOM_SECRET: "bad",
       KEEP_ME: "yes",
@@ -257,9 +324,28 @@ function verifyVerdictCompactionAndExecWinInvariants() {
   assert.equal(sanitized.PYTHONUTF8, "1");
   assert.equal(sanitized.DESK_PROJECT_ROOT, "/ws/demo");
   assert.equal(sanitized.KEEP_ME, "yes");
-  assert.equal(sanitized.OPENAI_API_KEY, undefined);
-  assert.equal(sanitized.GITHUB_TOKEN, undefined);
-  assert.equal(sanitized.CUSTOM_SECRET, undefined);
+  for (const strippedKey of [
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_MODEL",
+    "OPENAI_BACKGROUND_MODEL",
+    "DESK_TRACE_DIR",
+    "DESK_SANDBOX_ROOT",
+    "DESK_WORKER_IDLE_MS",
+    "DESK_ENV_FILE",
+    "AI_MODE",
+    "DB_PATH",
+    "PORT",
+    "ACCESS_TOKEN",
+    "GITHUB_TOKEN",
+    "CUSTOM_SECRET",
+  ]) {
+    assert.equal(
+      sanitized[strippedKey],
+      undefined,
+      `${strippedKey} must be stripped from child env`,
+    );
+  }
 
   const chained = canonicalizeExecArgv("cd packages/app && npm test");
   assert.equal(chained.ok, false);
@@ -333,7 +419,12 @@ function verifyVerdictCompactionAndExecWinInvariants() {
     removePathWithRetry(readonlyDir);
     assert.equal(existsSync(readonlyDir), false, "removePathWithRetry must delete 0o444 files");
   } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
   }
 }
 
@@ -583,7 +674,12 @@ async function verifyExecOutputCompletenessMatrix() {
     assert.equal(spillFailExit1.spillFailed, true);
     assert.equal(spillFailExit1.outputIncomplete, true);
   } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
   }
 }
 
@@ -630,6 +726,182 @@ function verifySkillSessionManagerEquivalence() {
   assert.equal(mgr.hasThreadState("t-skill"), false);
 }
 
+async function verifySpillDirExplicitQueryAndKeepaliveStreamInvariants() {
+  // 1. .mgb-tmp/tool-outputs explicit path grep/find readability while keeping root queries & manifest clean
+  const root = mkdtempSync(join(tmpdir(), "mgb-pbt-spill-query-"));
+  try {
+    writeFileSync(join(root, "src.txt"), "NORMAL_SOURCE_LINE\n", "utf8");
+    writeFileSync(
+      join(root, "emit-spill.mjs"),
+      [
+        "for (let i = 0; i < 2400; i += 1) {",
+        '  console.log(i === 1200 ? "SPILL_NEEDLE_" + "TARGET_42" : "padding_line_" + i);',
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const execRes = await runProjectScript({
+      rootDir: root,
+      command: "node",
+      args: ["emit-spill.mjs"],
+    });
+    assert.equal(execRes.ok, true);
+    assert.equal(execRes.outputTruncated, true);
+    assert(execRes.spilledOutputPath?.startsWith(".mgb-tmp/tool-outputs/"));
+    assert(
+      execRes.stdout.includes("read_project_file") && execRes.stdout.includes("grep_project_files"),
+      "truncation hint must mention both read_project_file and grep_project_files",
+    );
+
+    // Snapshot manifest must still ignore .mgb-tmp
+    const manifest = scanWorkspaceManifest(root);
+    assert.equal(
+      Object.keys(manifest).some((k) => k.startsWith(".mgb-tmp")),
+      false,
+      "CAS workspace manifest must continue ignoring .mgb-tmp",
+    );
+
+    // Default root search must still ignore .mgb-tmp/tool-outputs
+    const rootGrep = grepWorkspaceFiles(root, {
+      pattern: "SPILL_NEEDLE_TARGET_42",
+    });
+    assert.equal(rootGrep.ok, true);
+    assert.equal(rootGrep.matches.length, 0);
+    const rootFind = findWorkspaceFiles(root, { pattern: "*.log" });
+    assert.equal(rootFind.ok, true);
+    assert.equal(rootFind.files.length, 0);
+
+    // Explicit .mgb-tmp/tool-outputs directory & file path must succeed for grep & find
+    const explicitDirGrep = grepWorkspaceFiles(root, {
+      pattern: "SPILL_NEEDLE_TARGET_42",
+      path: ".mgb-tmp/tool-outputs",
+    });
+    assert.equal(explicitDirGrep.ok, true);
+    assert.equal(explicitDirGrep.matches.length, 1);
+    assert.equal(explicitDirGrep.matches[0]?.path, execRes.spilledOutputPath);
+    assert.equal(explicitDirGrep.matches[0]?.line, 1201);
+
+    const explicitFileGrep = grepWorkspaceFiles(root, {
+      pattern: "SPILL_NEEDLE_TARGET_42",
+      path: execRes.spilledOutputPath,
+    });
+    assert.equal(explicitFileGrep.ok, true);
+    assert.equal(explicitFileGrep.matches.length, 1);
+
+    const explicitDirFind = findWorkspaceFiles(root, {
+      pattern: "*.log",
+      path: ".mgb-tmp/tool-outputs",
+    });
+    assert.equal(explicitDirFind.ok, true);
+    assert.equal(explicitDirFind.files.length, 1);
+    assert.equal(explicitDirFind.files[0]?.path, execRes.spilledOutputPath);
+  } finally {
+    rmSync(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
+  }
+
+  // 2. SSE : keepalive byte-stream liveness refresh (throttled >= 5s) + hard_wall ceiling preservation
+  assert.equal(DEFAULT_IDLE_MODEL_MS, 120_000);
+  assert.equal(DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS, 5_000);
+
+  let virtualNowMs = 10_000;
+  const activityTimestamps = [];
+  let livenessState = LivenessPolicy.createState({
+    threadId: "th-keepalive",
+    sessionKind: "coworker",
+    nowMs: virtualNowMs,
+    limits: {
+      runTimeoutMs: 300_000,
+      maxRunTimeoutMs: 300_000,
+      chainTimeoutMs: 600_000,
+    },
+  });
+
+  const frameScheduleDeltasMs = [
+    1_000, // t=11s: first chunk -> emits immediately (lastEmitMs=11s)
+    1_500, // t=12.5s: +1.5s < 5s -> throttled
+    3_400, // t=15.9s: +4.9s < 5s -> throttled
+    200, // t=16.1s: +5.1s >= 5s -> emits (lastEmitMs=16.1s)
+    40_000, // t=56.1s: emits
+    45_000, // t=101.1s: emits
+    45_000, // t=146.1s (>130s total reasoning time > 120s initial idle_model!): emits & survives!
+  ];
+  const encoder = new TextEncoder();
+  let idx = 0;
+  const upstreamBody = new ReadableStream(
+    {
+      pull(controller) {
+        if (idx >= frameScheduleDeltasMs.length) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+            ),
+          );
+          controller.close();
+          return;
+        }
+        virtualNowMs += frameScheduleDeltasMs[idx];
+        idx += 1;
+        controller.enqueue(encoder.encode(": keepalive\n\n"));
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  const tappedFetch = createKeepaliveTappedFetch({
+    baseFetch: async () =>
+      new Response(upstreamBody, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+    now: () => virtualNowMs,
+    onChunkActivity: () => {
+      activityTimestamps.push(virtualNowMs);
+      const reduced = LivenessPolicy.reduce(livenessState, {
+        type: "stream_keepalive",
+        cause: "model",
+        nowMs: virtualNowMs,
+      });
+      assert.equal(reduced.decision, "continue");
+      livenessState = reduced.state;
+    },
+  });
+
+  const res = await tappedFetch("http://upstream.local/v1/chat/completions");
+  const fullText = await res.text();
+  assert(fullText.includes(": keepalive") && fullText.includes('"content":"ok"'));
+  assert.deepEqual(activityTimestamps, [11_000, 16_100, 56_100, 101_100, 146_100]);
+  assert.equal(livenessState.llmTurnCount, 0, "stream_keepalive must not inflate llmTurnCount");
+  assert.equal(livenessState.toolCallCount, 0, "stream_keepalive must not inflate toolCallCount");
+  assert.equal(
+    LivenessPolicy.reduce(livenessState, {
+      type: "tick",
+      nowMs: 146_100 + 119_999,
+    }).decision,
+    "continue",
+  );
+  assert.deepEqual(
+    LivenessPolicy.reduce(livenessState, {
+      type: "tick",
+      nowMs: 146_100 + 120_000,
+    }).decision,
+    { action: "abort", reason: "watchdog_idle_model" },
+  );
+  // Hard wall ceiling must still abort even if stream_keepalive keeps arriving up to 10_000 + 300_000 = 310_000
+  assert.deepEqual(
+    LivenessPolicy.reduce(livenessState, {
+      type: "stream_keepalive",
+      cause: "model",
+      nowMs: 310_000,
+    }).decision,
+    { action: "abort", reason: "watchdog_run_hard" },
+  );
+}
+
 export default async function verifyRuntimeHardeningInvariants() {
   verifyWriteTimeTruncationBounds();
   verifyCompaction120KAnd20KTailInvariants();
@@ -639,4 +911,5 @@ export default async function verifyRuntimeHardeningInvariants() {
   verifyUtf8ByteEquivalencePbt();
   await verifyExecOutputCompletenessMatrix();
   verifySkillSessionManagerEquivalence();
+  await verifySpillDirExplicitQueryAndKeepaliveStreamInvariants();
 }

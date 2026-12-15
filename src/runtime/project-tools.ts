@@ -39,7 +39,7 @@ const runProjectScriptArgs = z.strictObject({
   command: z.string().trim().min(1).max(500),
   args: z.array(z.string().max(4096)).max(24).optional(),
   cwd: z.string().trim().min(1).max(260).optional(),
-  timeoutMs: z.number().int().min(1_000).max(60_000).optional(),
+  timeoutMs: z.number().int().min(1_000).max(180_000).optional(),
 });
 
 export const PROJECT_TOOL_SCHEMAS = {

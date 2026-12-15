@@ -1,14 +1,17 @@
 import {
   CHAIN_TIMEOUT_MS,
+  DEFAULT_IDLE_MODEL_MS,
   RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
   type SessionActivityKind,
   type SessionKind,
 } from "../contracts/index.js";
 
+export { DEFAULT_IDLE_MODEL_MS };
+
 const DEFAULT_LIVENESS_TABLE = Object.freeze({
   idleWindowMs: Object.freeze({
-    idle_model: 45_000,
+    idle_model: DEFAULT_IDLE_MODEL_MS,
     idle_text: 30_000,
     idle_tool: 25_000,
   }),
@@ -416,7 +419,10 @@ function reduceLiveness(
   }
   const failWarn = checkFailureWarningDecision(state, nextState, event);
   if (failWarn) {
-    return { state: { ...nextState, warnedFailureStreak: true }, decision: failWarn };
+    return {
+      state: { ...nextState, warnedFailureStreak: true },
+      decision: failWarn,
+    };
   }
   if (isBudgetThresholdApproaching(nextState)) {
     return {

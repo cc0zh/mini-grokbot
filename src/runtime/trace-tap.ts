@@ -3,11 +3,81 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   type ExternalTapeResolver,
   type RawLlmUsage,
+  type SessionActivityEvent,
   type ToolExecutionCapture,
   TREE_HASH_EXEC_TOOL_SET,
   type TraceRawToolCall,
   type TurnTraceCollector,
 } from "../contracts/index.js";
+
+export const DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS = 5_000;
+
+export function createKeepaliveTappedFetch(params: {
+  readonly baseFetch?: typeof fetch | undefined;
+  readonly onChunkActivity: () => void;
+  readonly throttleMs?: number | undefined;
+  readonly now?: (() => number) | undefined;
+}): typeof fetch {
+  const baseFetch = params.baseFetch ?? globalThis.fetch;
+  const throttleMs = Math.max(0, params.throttleMs ?? DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS);
+  const nowFn = params.now ?? (() => performance.now());
+  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const res = await baseFetch(input, init);
+    if (!res.ok || !res.body) return res;
+    let lastEmitMs: number | null = null;
+    const reader = res.body.getReader();
+    const tappedBody = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        if (value.byteLength > 0) {
+          const currentMs = nowFn();
+          if (lastEmitMs === null || currentMs - lastEmitMs >= throttleMs) {
+            lastEmitMs = currentMs;
+            params.onChunkActivity();
+          }
+        }
+        controller.enqueue(value);
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    });
+    return new Response(tappedBody, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+  }) as typeof fetch;
+}
+
+export function wrapStreamFnWithKeepaliveActivity(
+  baseStreamFn: StreamFn,
+  onActivity: ((evt: SessionActivityEvent) => void) | undefined,
+  throttleMs = DEFAULT_STREAM_KEEPALIVE_THROTTLE_MS,
+): StreamFn {
+  if (!onActivity) return baseStreamFn;
+  return (model, context, options) => {
+    const tappedFetch = createKeepaliveTappedFetch({
+      baseFetch: options?.fetch,
+      throttleMs,
+      onChunkActivity: () => {
+        onActivity({
+          kind: "stream_keepalive",
+          cause: "model",
+          at: Date.now(),
+        });
+      },
+    });
+    return baseStreamFn(model, context, {
+      ...options,
+      fetch: tappedFetch,
+    });
+  };
+}
 
 function extractPostExecTreeSha256(rawOutput: string): string | undefined {
   const trimmed = rawOutput.trim();

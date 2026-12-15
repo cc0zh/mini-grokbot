@@ -175,7 +175,9 @@ export default async function verifyMagpieRuntimeHardening() {
           );
           return;
         }
-        await sseText(res, "验证重派预算已耗尽，停止重派并报告阻塞。", { model });
+        await sseText(res, "验证重派预算已耗尽，停止重派并报告阻塞。", {
+          model,
+        });
         return;
       }
 
@@ -296,7 +298,10 @@ export default async function verifyMagpieRuntimeHardening() {
         [
           {
             name: "write_project_file",
-            arguments: { path: "impl-wf.mjs", content: "export const ok = true;\n" },
+            arguments: {
+              path: "impl-wf.mjs",
+              content: "export const ok = true;\n",
+            },
           },
           {
             name: "run_project_script",
@@ -323,7 +328,11 @@ export default async function verifyMagpieRuntimeHardening() {
           [
             {
               name: "run_project_script",
-              arguments: { command: "node", args: ["subcheck.mjs"], cwd: "packages/app" },
+              arguments: {
+                command: "node",
+                args: ["subcheck.mjs"],
+                cwd: "packages/app",
+              },
             },
           ],
           { model },
@@ -338,7 +347,11 @@ export default async function verifyMagpieRuntimeHardening() {
           [
             {
               name: "run_project_script",
-              arguments: { command: "node", args: ["subcheck.mjs"], cwd: "../outside" },
+              arguments: {
+                command: "node",
+                args: ["subcheck.mjs"],
+                cwd: "../outside",
+              },
             },
           ],
           { model },
@@ -352,7 +365,12 @@ export default async function verifyMagpieRuntimeHardening() {
         state.winCwdRejectedInvalidPath = true;
         await sseToolCalls(
           res,
-          [{ name: "run_project_script", arguments: { command: "node", args: ["pipe-leak.mjs"] } }],
+          [
+            {
+              name: "run_project_script",
+              arguments: { command: "node", args: ["pipe-leak.mjs"] },
+            },
+          ],
           { model },
         );
         return;
@@ -367,7 +385,11 @@ export default async function verifyMagpieRuntimeHardening() {
           [
             {
               name: "run_project_script",
-              arguments: { command: "node", args: ["hang.mjs"], timeoutMs: 1_000 },
+              arguments: {
+                command: "node",
+                args: ["hang.mjs"],
+                timeoutMs: 1_000,
+              },
             },
           ],
           { model },
@@ -437,7 +459,10 @@ export default async function verifyMagpieRuntimeHardening() {
               content: `export const run = ${state.verifDispatches};\n`,
             },
           },
-          { name: "run_project_script", arguments: { command: "node", args: ["check-fail.mjs"] } },
+          {
+            name: "run_project_script",
+            arguments: { command: "node", args: ["check-fail.mjs"] },
+          },
         ],
         { model },
       );
@@ -453,8 +478,14 @@ export default async function verifyMagpieRuntimeHardening() {
       await sseToolCalls(
         res,
         [
-          { name: "write_project_file", arguments: { path: "aba.txt", content: "version=1\n" } },
-          { name: "run_project_script", arguments: { command: "node", args: ["check-ok.mjs"] } },
+          {
+            name: "write_project_file",
+            arguments: { path: "aba.txt", content: "version=1\n" },
+          },
+          {
+            name: "run_project_script",
+            arguments: { command: "node", args: ["check-ok.mjs"] },
+          },
         ],
         { model },
       );
@@ -468,8 +499,14 @@ export default async function verifyMagpieRuntimeHardening() {
       await sseToolCalls(
         res,
         [
-          { name: "write_project_file", arguments: { path: "aba.txt", content: "version=2\n" } },
-          { name: "run_project_script", arguments: { command: "node", args: ["check-ok.mjs"] } },
+          {
+            name: "write_project_file",
+            arguments: { path: "aba.txt", content: "version=2\n" },
+          },
+          {
+            name: "run_project_script",
+            arguments: { command: "node", args: ["check-ok.mjs"] },
+          },
         ],
         { model },
       );
@@ -487,7 +524,11 @@ export default async function verifyMagpieRuntimeHardening() {
           [
             {
               name: "edit_project_file",
-              arguments: { path: "aba.txt", oldText: "version=1", newText: "version=3" },
+              arguments: {
+                path: "aba.txt",
+                oldText: "version=1",
+                newText: "version=3",
+              },
             },
           ],
           { model },
@@ -510,9 +551,16 @@ export default async function verifyMagpieRuntimeHardening() {
           [
             {
               name: "edit_project_file",
-              arguments: { path: "aba.txt", oldText: "version=1", newText: "version=3" },
+              arguments: {
+                path: "aba.txt",
+                oldText: "version=1",
+                newText: "version=3",
+              },
             },
-            { name: "run_project_script", arguments: { command: "node", args: ["check-ok.mjs"] } },
+            {
+              name: "run_project_script",
+              arguments: { command: "node", args: ["check-ok.mjs"] },
+            },
           ],
           { model },
         );
@@ -521,12 +569,40 @@ export default async function verifyMagpieRuntimeHardening() {
       await sseText(res, "重读后已安全更新至 version=3。", { model });
       return;
     }
+    if (lastUserText.includes("WATCHDOG_SSE_KEEPALIVE_SURVIVES")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.flushHeaders();
+      await new Promise((r) => setTimeout(r, 140).unref());
+      if (res.writableEnded || res.destroyed) return;
+      res.write(": keepalive\n\n");
+      await new Promise((r) => setTimeout(r, 140).unref());
+      if (res.writableEnded || res.destroyed) return;
+      const chunk = (delta, finishReason = null) =>
+        `data: ${JSON.stringify({
+          id: "chatcmpl-ka",
+          object: "chat.completion.chunk",
+          created: 1,
+          model,
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+        })}\n\n`;
+      res.write(chunk({ role: "assistant" }));
+      res.write(chunk({ content: "KEEPALIVE_STREAM_SURVIVED_OK" }));
+      res.write(chunk({}, "stop"));
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
     if (lastUserText.includes("WATCHDOG_LONG_EXEC_SILENCE")) {
       const toolMsgs = messages.filter((m) => m.role === "tool").map(readMsgText);
       if (toolMsgs.length === 0) {
         await sseToolCalls(
           res,
-          [{ name: "run_project_script", arguments: { command: "node", args: ["sleep-320.mjs"] } }],
+          [
+            {
+              name: "run_project_script",
+              arguments: { command: "node", args: ["sleep-320.mjs"] },
+            },
+          ],
           { model },
         );
         return;
@@ -660,8 +736,14 @@ export default async function verifyMagpieRuntimeHardening() {
     });
     await ovService.app.request("http://desk.local/api/v1/desk/sessions/secretary/messages", {
       method: "POST",
-      headers: { authorization: "Bearer ov", "content-type": "application/json" },
-      body: JSON.stringify({ submissionId: randomUUID(), text: "EXPLICIT_OVERRIDE_PING" }),
+      headers: {
+        authorization: "Bearer ov",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "EXPLICIT_OVERRIDE_PING",
+      }),
     });
     await waitUntil(() =>
       ovService.desk.store
@@ -680,7 +762,10 @@ export default async function verifyMagpieRuntimeHardening() {
     });
     await authed(`/api/v1/desk/sessions/${wWin.id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ submissionId: randomUUID(), text: "WIN_EXEC_TEST" }),
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "WIN_EXEC_TEST",
+      }),
     });
     await waitUntil(() => {
       const w = service.desk.store.getWorkerSession(wWin.id);
@@ -700,7 +785,10 @@ export default async function verifyMagpieRuntimeHardening() {
     });
     await authed(`/api/v1/desk/sessions/${wLoop.id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ submissionId: randomUUID(), text: "LOOP_GUARD_TEST" }),
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "LOOP_GUARD_TEST",
+      }),
     });
     const loopRun = await waitUntil(() => {
       const r = service.desk.store.getLatestRun(wLoop.id);
@@ -721,7 +809,10 @@ export default async function verifyMagpieRuntimeHardening() {
     // 4. Verification failed never washed clean -> k=2 Secretary callbacks then stopped in error
     await authed("/api/v1/desk/sessions/secretary/messages", {
       method: "POST",
-      body: JSON.stringify({ submissionId: randomUUID(), text: "DISPATCH_FAIL_VERIF" }),
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "DISPATCH_FAIL_VERIF",
+      }),
     });
     const verifSettled = await waitUntil(() => {
       if (!state.verifWorkerId) return null;
@@ -833,7 +924,10 @@ export default async function verifyMagpieRuntimeHardening() {
     wfTopicId = wfTopicRes.json.id;
     await authed("/api/v1/desk/sessions/secretary/messages", {
       method: "POST",
-      body: JSON.stringify({ submissionId: randomUUID(), text: "WF_VERDICT_START" }),
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "WF_VERDICT_START",
+      }),
     });
     const wfDone = await waitUntil(() => {
       const runs = service.desk.store.workflows.listSummariesByTopic(wfTopicId);
@@ -867,7 +961,10 @@ export default async function verifyMagpieRuntimeHardening() {
       const prevId = service.desk.store.getLatestRun(wMem.id)?.id ?? null;
       await authed(`/api/v1/desk/sessions/${wMem.id}/messages`, {
         method: "POST",
-        body: JSON.stringify({ submissionId: randomUUID(), text: `请落定架构规范：${label}` }),
+        body: JSON.stringify({
+          submissionId: randomUUID(),
+          text: `请落定架构规范：${label}`,
+        }),
       });
       await waitUntil(() => {
         const w = service.desk.store.getWorkerSession(wMem.id);
@@ -879,7 +976,9 @@ export default async function verifyMagpieRuntimeHardening() {
     }
     const wmBefore = service.desk.store.memory.getWatermark(memTopicId);
     assert(wmBefore.unmergedTurns >= 2);
-    const compactOut = await service.desk.compactTopicMemory(memTopicId, { force: true });
+    const compactOut = await service.desk.compactTopicMemory(memTopicId, {
+      force: true,
+    });
     assert.equal(compactOut.executed, false);
     assert.equal(compactOut.reason, "poison_pill_dead_lettered");
     assert.equal(
@@ -913,13 +1012,16 @@ export default async function verifyMagpieRuntimeHardening() {
       accessToken: "wd",
       env: {
         ...baseEnv,
-        DESK_WORKER_IDLE_MS: "120",
+        DESK_WORKER_IDLE_MS: "220",
         DESK_WORKER_HARD_TIMEOUT_MS: "5000",
       },
     });
     const wdTopicRes = await wdService.app.request("http://desk.local/api/v1/desk/topics", {
       method: "POST",
-      headers: { authorization: "Bearer wd", "content-type": "application/json" },
+      headers: {
+        authorization: "Bearer wd",
+        "content-type": "application/json",
+      },
       body: JSON.stringify({
         title: "Watchdog Deferral Topic",
         workspacePath: wsDir,
@@ -928,14 +1030,53 @@ export default async function verifyMagpieRuntimeHardening() {
     });
     assert.equal(wdTopicRes.status, 201);
     const wdTopic = await wdTopicRes.json();
+
+    // 8a. SSE ": keepalive" frames refresh idle_model past 220ms window (~280ms total pre-token wait)
+    const wKeepalive = wdService.desk.store.createWorkerSession({
+      topicId: wdTopic.id,
+      name: "wd-keepalive-worker",
+    });
+    await wdService.app.request(
+      `http://desk.local/api/v1/desk/sessions/${wKeepalive.id}/messages`,
+      {
+        method: "POST",
+        headers: {
+          authorization: "Bearer wd",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          submissionId: randomUUID(),
+          text: "WATCHDOG_SSE_KEEPALIVE_SURVIVES",
+        }),
+      },
+    );
+    const kaRun = await waitUntil(() => {
+      const r = wdService.desk.store.getLatestRun(wKeepalive.id);
+      return r && r.status !== "running" ? r : null;
+    }, 3_500);
+    assert(kaRun, "SSE : keepalive turn must settle cleanly");
+    assert.equal(kaRun.status, "completed");
+    assert(
+      wdService.desk.store
+        .listMessages(wKeepalive.id)
+        .some((m) => m.author === "assistant" && m.text.includes("KEEPALIVE_STREAM_SURVIVED_OK")),
+      "assistant reply after SSE : keepalive heartbeat must be committed",
+    );
+
     const wWatchdog = wdService.desk.store.createWorkerSession({
       topicId: wdTopic.id,
       name: "wd-worker",
     });
     await wdService.app.request(`http://desk.local/api/v1/desk/sessions/${wWatchdog.id}/messages`, {
       method: "POST",
-      headers: { authorization: "Bearer wd", "content-type": "application/json" },
-      body: JSON.stringify({ submissionId: randomUUID(), text: "WATCHDOG_LONG_EXEC_SILENCE" }),
+      headers: {
+        authorization: "Bearer wd",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        submissionId: randomUUID(),
+        text: "WATCHDOG_LONG_EXEC_SILENCE",
+      }),
     });
     const wdRun = await waitUntil(() => {
       const r = wdService.desk.store.getLatestRun(wWatchdog.id);
@@ -955,6 +1096,11 @@ export default async function verifyMagpieRuntimeHardening() {
     if (ovService) await ovService.close();
     if (service) await service.close();
     await fixture.close();
-    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await rm(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
   }
 }

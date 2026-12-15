@@ -33,11 +33,12 @@ export {
   unwrapWindowsCmdShim,
 };
 
-const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
-const MAX_EXEC_TIMEOUT_MS = 60_000;
+export const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
+export const MAX_EXEC_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_CONCURRENT_EXECS = 2;
 const SENSITIVE_ENV_KEY_RE =
   /(?:^|_)(?:API_KEY|ACCESS_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|AUTH_TOKEN|COOKIE|SESSION_KEY)(?:$|_)/i;
+const HOST_INSTANCE_ENV_KEY_RE = /^(?:DESK_|OPENAI_)/i;
 const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
   "OPENAI_API_KEY",
   "DESK_ACCESS_TOKEN",
@@ -46,6 +47,9 @@ const EXPLICIT_BLOCKED_ENV_KEYS = new Set([
   "GEMINI_API_KEY",
   "GITHUB_TOKEN",
   "GH_TOKEN",
+  "AI_MODE",
+  "DB_PATH",
+  "PORT",
 ]);
 
 export function buildSanitizedExecEnv(
@@ -55,7 +59,12 @@ export function buildSanitizedExecEnv(
   const sanitized: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (EXPLICIT_BLOCKED_ENV_KEYS.has(key.toUpperCase()) || SENSITIVE_ENV_KEY_RE.test(key)) {
+    const upperKey = key.toUpperCase();
+    if (
+      EXPLICIT_BLOCKED_ENV_KEYS.has(upperKey) ||
+      HOST_INSTANCE_ENV_KEY_RE.test(upperKey) ||
+      SENSITIVE_ENV_KEY_RE.test(key)
+    ) {
       continue;
     }
     sanitized[key] = value;
@@ -124,7 +133,11 @@ function resolveExecutionCwd(
   relCwd?: string,
 ):
   | { ok: true; execCwd: string }
-  | { ok: false; code: NonNullable<ProjectExecResult["code"]>; message: string } {
+  | {
+      ok: false;
+      code: NonNullable<ProjectExecResult["code"]>;
+      message: string;
+    } {
   if (relCwd === undefined) return { ok: true, execCwd: rootDir };
   const trimmed = relCwd.trim();
   if (!trimmed || trimmed === ".") return { ok: true, execCwd: rootDir };
@@ -349,7 +362,12 @@ function resolveSafeInvocation(
   if (baseBinName === "node" || baseBinName === "node.exe") {
     return { ok: true, execBin: process.execPath, execArgs: argList };
   }
-  const winShim = resolveWindowsNodeCliShim({ rawBin, argList, rootDir, execCwd });
+  const winShim = resolveWindowsNodeCliShim({
+    rawBin,
+    argList,
+    rootDir,
+    execCwd,
+  });
   if (winShim) {
     return { ok: true, ...winShim };
   }

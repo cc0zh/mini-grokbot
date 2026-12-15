@@ -25,6 +25,7 @@ import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gat
 import { hydrateUserMessageContent } from "./desk-context.js";
 import { formatToolDetail } from "./desk-formatters.js";
 import { toolProgressPhrase, toolRisk } from "./tools.js";
+import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";
 
 export type { SessionActivityEvent, SessionActivityType, SessionProgressCause };
 
@@ -372,7 +373,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     sessionId: input.sessionId,
     steeringMode: input.steeringMode ?? "all",
     toolExecution: input.toolExecution ?? "parallel",
-    streamFn: input.streamFn,
+    streamFn: wrapStreamFnWithKeepaliveActivity(input.streamFn, input.onActivity),
     prepareRequest: () => {
       if (input.livenessCheck && !input.livenessCheck()) {
         livenessAborted = true;
