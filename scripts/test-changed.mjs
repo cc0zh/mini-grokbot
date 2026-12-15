@@ -380,7 +380,8 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/settlement-policy/.test(file)) {
+    } else if (/settlement-policy|verification-outcome/.test(file)) {
+      addSelections(formalMap, ["verification-and-compaction"], `改动 ${file}`, allFormalSet);
       addSelections(
         pbtMap,
         ["settlement-lease-and-seeding-invariants", "kernel-lifecycle-invariants"],
@@ -548,6 +549,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "subagent-attenuation-invariants",
           "stage6-scout-handoff-and-cow-mounts",
           "stage7-stream-resilience-and-seeding",
+          "web-fetch-safety",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -766,7 +768,13 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
         `改动 ${file}`,
         allCaseSet,
       );
-    } else if (/web-capabilities/.test(file)) {
+    } else if (/web-capabilities|web-content-extractors|web-fetch-guard/.test(file)) {
+      addSelections(
+        pbtMap,
+        ["web-fetch-safety", "rewind-and-workspace-invariants"],
+        `改动 ${file}`,
+        allPbtSet,
+      );
       addSelections(caseMap, ["web-fallback"], `改动 ${file}`, allCaseSet);
     } else if (/model-config/.test(file)) {
       addSelections(
@@ -1026,6 +1034,7 @@ function mapChangedFile(file, pbtMap, caseMap, formalMap, allPbtSet, allCaseSet,
           "runtime-hardening-invariants",
           "stage6-scout-handoff-and-cow-mounts",
           "stage7-stream-resilience-and-seeding",
+          "web-fetch-safety",
         ],
         `改动 ${file}`,
         allPbtSet,
@@ -1298,6 +1307,32 @@ function runSelfTest(allPbt, allCases, allFormal, allPbtSet, allCaseSet, allForm
   });
   expectRoute("src/runtime/llm-stream-retry.ts", {
     pbt: ["stage7-stream-resilience-and-seeding"],
+  });
+  expectRoute("src/governance/verification-outcome.ts", {
+    formal: ["verification-and-compaction"],
+    pbt: ["settlement-lease-and-seeding-invariants"],
+    cases: ["empirical-settlement-and-seeding"],
+  });
+  expectRoute("src/governance/workflow-validation.ts", {
+    pbt: ["workflow-dag-invariants", "fractal-snapshot-invariants"],
+    cases: ["workflow-arena-and-tdd", "workflow-predecessor-seeding"],
+  });
+  expectRoute("src/orchestration/control-role-spec.ts", {
+    formal: ["ask-relay", "verification-and-compaction"],
+    pbt: ["kernel-lifecycle-invariants", "settlement-lease-and-seeding-invariants"],
+    cases: ["kernel-steer-and-handoff", "secretary-coworker-empirical"],
+  });
+  expectRoute("src/state/receipt-read-candidates.ts", {
+    pbt: ["settlement-lease-and-seeding-invariants", "web-fetch-safety"],
+    cases: ["empirical-settlement-and-seeding"],
+  });
+  expectRoute("src/runtime/web-fetch-guard.ts", {
+    pbt: ["web-fetch-safety", "rewind-and-workspace-invariants"],
+    cases: ["web-fallback"],
+  });
+  expectRoute("src/runtime/web-content-extractors.ts", {
+    pbt: ["web-fetch-safety", "rewind-and-workspace-invariants"],
+    cases: ["web-fallback"],
   });
 
   console.log(

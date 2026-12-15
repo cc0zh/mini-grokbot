@@ -8,6 +8,7 @@ import {
   stripHtmlToText,
   stripInlineHtmlToSingleLine,
 } from "./web-content-extractors.js";
+import type { WebFetchDnsLookup } from "./web-fetch-guard.js";
 
 export { parseExaMcpSearchResults, stripHtmlToText };
 
@@ -48,10 +49,17 @@ export interface WebCapabilityProvider {
 
 export interface WebCapabilityProviderOptions {
   fetchImpl?: typeof fetch;
+  lookupImpl?: WebFetchDnsLookup;
+  allowLoopbackForTesting?: boolean;
+  allowedLoopbackOriginsForTesting?: ReadonlySet<string>;
+  maxRedirects?: number;
   exaEndpoint?: string;
   directSearchBaseUrl?: string;
   retryDelayMs?: number;
 }
+
+const WEB_FETCH_FALLBACK_HINT =
+  "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_search / memory_read 查阅既有经验），切勿空手退出。";
 
 async function delayRetry(ms: number): Promise<void> {
   if (ms <= 0) return;
@@ -130,9 +138,10 @@ async function searchViaDeepSeek(
   query: string,
   baseUrl: string,
   apiKey: string,
+  fetchImpl: typeof fetch,
 ): Promise<WebSearchResult[] | null> {
   try {
-    const response = await fetch(`${deepSeekRoot(baseUrl)}/v1/tools/search`, {
+    const response = await fetchImpl(`${deepSeekRoot(baseUrl)}/v1/tools/search`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -174,9 +183,10 @@ async function fetchViaDeepSeek(
   url: string,
   baseUrl: string,
   apiKey: string,
+  fetchImpl: typeof fetch,
 ): Promise<WebFetchResponse | null> {
   try {
-    const response = await fetch(`${deepSeekRoot(baseUrl)}/v1/tools/fetch`, {
+    const response = await fetchImpl(`${deepSeekRoot(baseUrl)}/v1/tools/fetch`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -212,6 +222,12 @@ export function createWebCapabilityProvider(
   const exaEndpoint = options.exaEndpoint ?? "https://mcp.exa.ai/mcp?tools=web_search_exa";
   const directSearchBaseUrl = options.directSearchBaseUrl ?? "https://html.duckduckgo.com/html/";
   const retryDelayMs = options.retryDelayMs ?? 400;
+  const guardOptions = {
+    lookupImpl: options.lookupImpl,
+    allowLoopbackForTesting: options.allowLoopbackForTesting,
+    allowedLoopbackOriginsForTesting: options.allowedLoopbackOriginsForTesting,
+    maxRedirects: options.maxRedirects,
+  };
 
   return {
     async webSearch(query) {
@@ -246,7 +262,7 @@ export function createWebCapabilityProvider(
       const baseUrl = env.OPENAI_BASE_URL?.trim();
       const apiKey = env.OPENAI_API_KEY?.trim();
       if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
-        const dsResults = await searchViaDeepSeek(clean, baseUrl, apiKey);
+        const dsResults = await searchViaDeepSeek(clean, baseUrl, apiKey, fetchImpl);
         if (dsResults) {
           return { ok: true, mode: "live", source: "deepseek", query: clean, results: dsResults };
         }
@@ -261,7 +277,12 @@ export function createWebCapabilityProvider(
         return { ok: true, mode: "live", source: "exa_mcp", query: clean, results: exaResults };
       }
 
-      const directResults = await searchViaDirectFetch(clean, fetchImpl, directSearchBaseUrl);
+      const directResults = await searchViaDirectFetch(
+        clean,
+        fetchImpl,
+        directSearchBaseUrl,
+        guardOptions,
+      );
       if (directResults) {
         return {
           ok: true,
@@ -281,42 +302,30 @@ export function createWebCapabilityProvider(
     },
 
     async webFetch(url) {
-      let parsed: URL;
-      try {
-        parsed = new URL(url);
-      } catch {
-        return { ok: false, code: "invalid_url" };
+      let attempt = await fetchDirectWebPage(url, fetchImpl, guardOptions);
+      if (attempt.ok) return attempt.page;
+      if (attempt.denied) return { ok: false, code: attempt.code };
+
+      if (attempt.retryable) {
+        await delayRetry(retryDelayMs);
+        attempt = await fetchDirectWebPage(url, fetchImpl, guardOptions);
+        if (attempt.ok) return attempt.page;
+        if (attempt.denied) return { ok: false, code: attempt.code };
       }
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return { ok: false, code: "unsupported_protocol" };
-      }
-      const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-      if (!isLoopback) {
+
+      if (attempt.targetVerified) {
         const baseUrl = env.OPENAI_BASE_URL?.trim();
         const apiKey = env.OPENAI_API_KEY?.trim();
         if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
-          const dsFetched = await fetchViaDeepSeek(url, baseUrl, apiKey);
+          const dsFetched = await fetchViaDeepSeek(url, baseUrl, apiKey, fetchImpl);
           if (dsFetched) return dsFetched;
         }
       }
-      const firstAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl);
-      if (firstAttempt.ok) return firstAttempt.page;
-      if (firstAttempt.retryable) {
-        await delayRetry(retryDelayMs);
-        const retryAttempt = await fetchDirectWebPage(parsed.toString(), fetchImpl);
-        if (retryAttempt.ok) return retryAttempt.page;
-        return {
-          ok: false,
-          code: retryAttempt.code,
-          fallbackHint:
-            "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_search / memory_read 查阅既有经验），切勿空手退出。",
-        };
-      }
+
       return {
         ok: false,
-        code: firstAttempt.code,
-        fallbackHint:
-          "目标网页抓取失败，请直接基于 <hard-rules>、<memory-index> 与已有检索摘要整理结论（必要时调用 memory_search / memory_read 查阅既有经验），切勿空手退出。",
+        code: attempt.code,
+        fallbackHint: WEB_FETCH_FALLBACK_HINT,
       };
     },
   };

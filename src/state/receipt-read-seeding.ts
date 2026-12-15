@@ -1,43 +1,35 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   FILE_READ_TOOL_SET,
-  FILE_TARGET_TOOL_SET,
   FILE_WRITE_TOOL_SET,
   MULTI_FILE_READ_TOOL_SET,
-  normalizeWorkspaceRelPath,
-  type ToolExecutionCapture,
-  TREE_HASH_EXEC_TOOL_SET,
   type WorkspaceManifest,
 } from "../contracts/index.js";
-import { stmt } from "./sql-primitives.js";
 import {
-  hashFileCached,
-  isBoundWorkspaceDir,
-  readWorkspaceFileRange,
-  resolveSafeWorkspacePath,
-} from "./workspace-fs.js";
+  parseGrepMatchesByPath,
+  parseGrepShaMap,
+  parseReadSliceArgs,
+  readCasBlobText,
+  resolveCasBlobDir,
+  resolveRecordedExecutionFileSha,
+  unwrapDirectReadBlobContent,
+  verifyInheritedCandidateOnDisk,
+} from "./receipt-read-candidates.js";
+import { stmt } from "./sql-primitives.js";
+import { isBoundWorkspaceDir, readWorkspaceFileRange } from "./workspace-fs.js";
 import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
 
-const SENSITIVE_INHERITED_BASENAMES = new Set([
-  ".env",
-  ".npmrc",
-  ".pypirc",
-  ".netrc",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "credentials.json",
-  "secrets.json",
-]);
-const SENSITIVE_INHERITED_EXTS = new Set([".pem", ".key", ".pfx", ".p12", ".kdbx"]);
+export { resolveRecordedExecutionFileSha };
 
 const GREP_FULL_FILE_MAX_LINES = 120;
 const GREP_WINDOW_LINES = 80;
 const GREP_WINDOW_LEADING_LINES = 15;
 const WRITTEN_FILE_SLICE_MAX_LINES = 160;
+const MAX_DIRECT_RANGES_PER_FILE = 2;
+const MIN_BUDGET_EDGE_FALLBACK_CHARS = 2_000;
+const SLICE_ENTRY_OVERHEAD_CHARS = 96;
+const BUDGET_HEAD_SAFETY_CHARS = 128;
+const BUDGET_TRUNCATION_MARKER = "\n... [truncated for handoff budget]";
 
 export interface InheritedReadSlice {
   readonly receiptId: string;
@@ -61,83 +53,6 @@ export interface CollectInheritedReadSlicesInput {
   readonly maxTotalChars?: number;
 }
 
-function resolveCasBlobDir(
-  workspacePath: string | null | undefined,
-  fallbackDir: string | null,
-): string {
-  if (isBoundWorkspaceDir(workspacePath)) {
-    return path.join(workspacePath, ".desk", "blobs");
-  }
-  const base =
-    fallbackDir && fallbackDir.length > 0 ? fallbackDir : path.join(tmpdir(), "mini-grokbot-blobs");
-  return path.join(base, ".desk", "blobs");
-}
-
-function readCasBlobText(blobDir: string, blobId: string): string | null {
-  if (!blobId) return "";
-  const target = path.join(blobDir, blobId);
-  return existsSync(target) ? readFileSync(target, "utf8") : null;
-}
-
-function isSensitiveInheritedRelPath(relPath: string): boolean {
-  const lower = relPath.toLowerCase();
-  const slashIdx = lower.lastIndexOf("/");
-  const base = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
-  if (SENSITIVE_INHERITED_BASENAMES.has(base) || base.startsWith(".env.")) return true;
-  const dotIdx = base.lastIndexOf(".");
-  return dotIdx > 0 && SENSITIVE_INHERITED_EXTS.has(base.slice(dotIdx));
-}
-
-function parseReadSliceArgs(argsJson: string): {
-  isFullRead: boolean;
-  startOffset: number;
-  sliceKeySuffix: string;
-} {
-  try {
-    const parsed = JSON.parse(argsJson) as {
-      offset?: unknown;
-      limit?: unknown;
-    };
-    const hasOffset = typeof parsed.offset === "number" && Number.isFinite(parsed.offset);
-    const hasLimit = typeof parsed.limit === "number" && Number.isFinite(parsed.limit);
-    const startOffset = hasOffset ? Math.max(1, Math.trunc(parsed.offset as number)) : 1;
-    const limitPart = hasLimit ? String(Math.max(1, Math.trunc(parsed.limit as number))) : "all";
-    return {
-      isFullRead: !hasOffset && !hasLimit,
-      startOffset,
-      sliceKeySuffix: `${hasOffset ? String(startOffset) : "all"}:${limitPart}`,
-    };
-  } catch {
-    return { isFullRead: true, startOffset: 1, sliceKeySuffix: "all:all" };
-  }
-}
-
-function verifyInheritedCandidateOnDisk(params: {
-  childExecutionRootDir: string;
-  ignoreMatcher: ReturnType<typeof createWorkspaceIgnoreMatcher>;
-  childHeadManifest: Readonly<WorkspaceManifest> | null | undefined;
-  rawTargetPath: string;
-  recordedSha: string;
-}): string | null {
-  if (!params.recordedSha) return null;
-  const resolved = resolveSafeWorkspacePath(params.childExecutionRootDir, params.rawTargetPath);
-  if (!resolved.ok) return null;
-  if (
-    isSensitiveInheritedRelPath(resolved.relPath) ||
-    params.ignoreMatcher.isIgnored(resolved.relPath, false)
-  ) {
-    return null;
-  }
-  const manifestSha = params.childHeadManifest?.[resolved.relPath]?.sha256;
-  if (manifestSha !== undefined && manifestSha !== params.recordedSha) return null;
-  const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-  if (!st?.isFile()) return null;
-  const currentSha = hashFileCached(resolved.absPath, st.size, st.mtimeMs, {
-    racySafe: true,
-  });
-  return currentSha === params.recordedSha ? resolved.relPath : null;
-}
-
 interface SliceCollectorState {
   readonly childExecutionRootDir: string;
   readonly ignoreMatcher: ReturnType<typeof createWorkspaceIgnoreMatcher>;
@@ -152,24 +67,42 @@ interface SliceCollectorState {
   usedChars: number;
 }
 
-function unwrapDirectReadBlobContent(rawBlob: string): string {
-  const trimmed = rawBlob.trim();
-  if (!trimmed.startsWith("{")) return rawBlob;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof parsed.content === "string") return parsed.content;
-    const preview = parsed.preview;
-    if (
-      preview &&
-      typeof preview === "object" &&
-      typeof (preview as { content?: unknown }).content === "string"
-    ) {
-      return (preview as { content: string }).content;
-    }
-    return rawBlob;
-  } catch {
-    return rawBlob;
-  }
+interface DirectReadCandidate {
+  readonly orderIndex: number;
+  readonly receiptId: string;
+  readonly relPath: string;
+  readonly sha256: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly content: string;
+  readonly substantiveLen: number;
+  readonly sliceKey: string;
+  readonly isFullRead: boolean;
+}
+
+function trimDirectSliceToBudget(
+  normalized: string,
+  relPath: string,
+  startLine: number,
+  remainingChars: number,
+): { content: string; endLine: number } | null {
+  if (remainingChars < MIN_BUDGET_EDGE_FALLBACK_CHARS) return null;
+  const closeTagEscapes =
+    normalized.split("</file>").length -
+    1 +
+    (normalized.split("</inherited-file-reads>").length - 1);
+  const maxBodyChars = remainingChars - relPath.length - BUDGET_HEAD_SAFETY_CHARS - closeTagEscapes;
+  const maxPrefixChars = maxBodyChars - BUDGET_TRUNCATION_MARKER.length;
+  if (maxPrefixChars <= 0) return null;
+  const windowText = normalized.slice(0, maxPrefixChars);
+  const lastNewline = windowText.lastIndexOf("\n");
+  if (lastNewline <= 0) return null;
+  const headText = windowText.slice(0, lastNewline);
+  const keptLineCount = headText.split("\n").length;
+  return {
+    content: `${headText}${BUDGET_TRUNCATION_MARKER}`,
+    endLine: startLine + keptLineCount - 1,
+  };
 }
 
 function tryAppendSlice(
@@ -183,6 +116,7 @@ function tryAppendSlice(
     content: string;
     sliceKey: string;
     isFullRead: boolean;
+    allowBudgetHeadFallback?: boolean;
   },
 ): boolean {
   if (state.seenFullPaths.has(candidate.relPath) || state.seenSliceKeys.has(candidate.sliceKey)) {
@@ -190,87 +124,110 @@ function tryAppendSlice(
   }
   const normalized = candidate.content.replaceAll("\r\n", "\n");
   if (!normalized) return false;
-  const entryCost = normalized.length + candidate.relPath.length + 96;
-  if (state.usedChars + entryCost > state.maxChars) return false;
+
+  let finalContent = normalized;
+  let finalEndLine = candidate.endLine;
+  let finalIsFull = candidate.isFullRead;
+  let entryCost = finalContent.length + candidate.relPath.length + SLICE_ENTRY_OVERHEAD_CHARS;
+
+  if (state.usedChars + entryCost > state.maxChars) {
+    if (!candidate.allowBudgetHeadFallback) return false;
+    const trimmed = trimDirectSliceToBudget(
+      normalized,
+      candidate.relPath,
+      candidate.startLine,
+      state.maxChars - state.usedChars,
+    );
+    if (!trimmed) return false;
+    finalContent = trimmed.content;
+    finalEndLine = trimmed.endLine;
+    finalIsFull = false;
+    entryCost = finalContent.length + candidate.relPath.length + SLICE_ENTRY_OVERHEAD_CHARS;
+  }
+
   state.slices.push({
     receiptId: candidate.receiptId,
     path: candidate.relPath,
     sha256: candidate.sha256,
     startLine: candidate.startLine,
-    endLine: candidate.endLine,
-    content: normalized,
+    endLine: finalEndLine,
+    content: finalContent,
   });
   state.usedChars += entryCost;
   state.seenSliceKeys.add(candidate.sliceKey);
-  if (candidate.isFullRead) state.seenFullPaths.add(candidate.relPath);
+  if (finalIsFull) state.seenFullPaths.add(candidate.relPath);
   return true;
 }
 
-function collectDirectReadRow(state: SliceCollectorState, row: Record<string, unknown>): void {
-  const rawTargetPath = String(row.target_path);
-  const recordedSha = String(row.file_sha256);
-  if (!rawTargetPath || !recordedSha) return;
-  const relPath = verifyInheritedCandidateOnDisk({
-    childExecutionRootDir: state.childExecutionRootDir,
-    ignoreMatcher: state.ignoreMatcher,
-    childHeadManifest: state.childHeadManifest,
-    rawTargetPath,
-    recordedSha,
-  });
-  if (!relPath || state.seenDirectPaths.has(relPath) || state.seenFullPaths.has(relPath)) return;
-  const sliceMeta = parseReadSliceArgs(String(row.args_json));
-  const rawBlob = readCasBlobText(state.blobDir, String(row.output_blob_id));
-  if (!rawBlob) return;
-  const content = unwrapDirectReadBlobContent(rawBlob).replaceAll("\r\n", "\n");
-  const lineCount = content.split("\n").length;
-  const appended = tryAppendSlice(state, {
-    receiptId: String(row.receipt_id),
-    relPath,
-    sha256: recordedSha,
-    startLine: sliceMeta.startOffset,
-    endLine: sliceMeta.startOffset + lineCount - 1,
-    content,
-    sliceKey: `${relPath}::${sliceMeta.sliceKeySuffix}`,
-    isFullRead: sliceMeta.isFullRead,
-  });
-  if (appended) state.seenDirectPaths.add(relPath);
+function compareDirectCandidates(a: DirectReadCandidate, b: DirectReadCandidate): number {
+  if (a.isFullRead !== b.isFullRead) return a.isFullRead ? -1 : 1;
+  if (b.substantiveLen !== a.substantiveLen) return b.substantiveLen - a.substantiveLen;
+  if (b.content.length !== a.content.length) return b.content.length - a.content.length;
+  return a.orderIndex - b.orderIndex;
 }
 
-function parseGrepShaMap(rawShaField: string): Record<string, string> {
-  if (!rawShaField.startsWith("{")) return {};
-  try {
-    const parsed = JSON.parse(rawShaField) as Record<string, unknown>;
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "string" && v.length > 0) out[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
+function selectNonOverlappingDirectReads(
+  candidates: readonly DirectReadCandidate[],
+): DirectReadCandidate[] {
+  const ranked = [...candidates].sort(compareDirectCandidates);
+  const selected: DirectReadCandidate[] = [];
+  for (const cand of ranked) {
+    const overlaps = selected.some(
+      (existing) => cand.startLine <= existing.endLine && existing.startLine <= cand.endLine,
+    );
+    if (overlaps) continue;
+    selected.push(cand);
+    if (cand.isFullRead || selected.length >= MAX_DIRECT_RANGES_PER_FILE) break;
   }
+  return selected;
 }
 
-function parseGrepMatchesByPath(rawBlob: string | null): Map<string, number[]> {
-  const grouped = new Map<string, number[]>();
-  if (!rawBlob) return grouped;
-  try {
-    const parsed = JSON.parse(rawBlob) as {
-      matches?: Array<{ path?: unknown; line?: unknown }>;
+function indexDirectReadCandidates(
+  state: SliceCollectorState,
+  explicitFileRows: readonly Record<string, unknown>[],
+): {
+  byPath: Map<string, DirectReadCandidate[]>;
+  relPathByRowIndex: Map<number, string>;
+} {
+  const byPath = new Map<string, DirectReadCandidate[]>();
+  const relPathByRowIndex = new Map<number, string>();
+  for (const [idx, row] of explicitFileRows.entries()) {
+    if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) continue;
+    const rawTargetPath = String(row.target_path);
+    const recordedSha = String(row.file_sha256);
+    if (!rawTargetPath || !recordedSha) continue;
+    const relPath = verifyInheritedCandidateOnDisk({
+      childExecutionRootDir: state.childExecutionRootDir,
+      ignoreMatcher: state.ignoreMatcher,
+      childHeadManifest: state.childHeadManifest,
+      rawTargetPath,
+      recordedSha,
+    });
+    if (!relPath) continue;
+    const rawBlob = readCasBlobText(state.blobDir, String(row.output_blob_id));
+    if (!rawBlob) continue;
+    const content = unwrapDirectReadBlobContent(rawBlob).replaceAll("\r\n", "\n");
+    if (!content) continue;
+    const sliceMeta = parseReadSliceArgs(String(row.args_json));
+    const lineCount = content.split("\n").length;
+    const candidate: DirectReadCandidate = {
+      orderIndex: idx,
+      receiptId: String(row.receipt_id),
+      relPath,
+      sha256: recordedSha,
+      startLine: sliceMeta.startOffset,
+      endLine: sliceMeta.startOffset + lineCount - 1,
+      content,
+      substantiveLen: content.trim().length,
+      sliceKey: `${relPath}::${sliceMeta.sliceKeySuffix}`,
+      isFullRead: sliceMeta.isFullRead,
     };
-    if (!Array.isArray(parsed.matches)) return grouped;
-    for (const m of parsed.matches) {
-      if (typeof m?.path !== "string") continue;
-      const norm = normalizeWorkspaceRelPath(m.path);
-      if (!norm.ok) continue;
-      const lineNo = typeof m.line === "number" && Number.isFinite(m.line) ? Math.trunc(m.line) : 1;
-      const list = grouped.get(norm.relPath) ?? [];
-      list.push(Math.max(1, lineNo));
-      grouped.set(norm.relPath, list);
-    }
-  } catch {
-    // Ignore non-JSON payloads.
+    relPathByRowIndex.set(idx, relPath);
+    const list = byPath.get(relPath);
+    if (list) list.push(candidate);
+    else byPath.set(relPath, [candidate]);
   }
-  return grouped;
+  return { byPath, relPathByRowIndex };
 }
 
 function collectGrepReadRow(state: SliceCollectorState, row: Record<string, unknown>): void {
@@ -350,6 +307,7 @@ function collectWrittenFileRow(state: SliceCollectorState, row: Record<string, u
     content: range.content,
     sliceKey: `${relPath}::${isFull ? "all:all" : `1:${WRITTEN_FILE_SLICE_MAX_LINES}`}`,
     isFullRead: isFull,
+    allowBudgetHeadFallback: true,
   });
   if (appended) state.seenDirectPaths.add(relPath);
 }
@@ -362,6 +320,42 @@ function resolveOrderedSourceThreadIds(input: CollectInheritedReadSlicesInput): 
         ? [input.threadId]
         : [];
   return [...new Set(raw.filter((id): id is string => Boolean(id)))];
+}
+
+function collectSelectedRowsByThread(
+  db: DatabaseSync,
+  threadIds: readonly string[],
+  validRunIds: ReadonlySet<string>,
+  includeWrittenFiles: boolean,
+): {
+  explicitFileRows: Array<Record<string, unknown>>;
+  multiFileRows: Array<Record<string, unknown>>;
+} {
+  const selectByThread = stmt(
+    db,
+    `SELECT receipt_id, thread_id, run_id, tool_name, target_path, file_sha256, output_blob_id, args_json
+     FROM tool_receipts
+     WHERE thread_id = ? AND ok = 1 AND folded = 0 AND output_blob_id <> ''
+     ORDER BY rowid DESC`,
+  );
+  const explicitFileRows: Array<Record<string, unknown>> = [];
+  const multiFileRows: Array<Record<string, unknown>> = [];
+  for (const tid of threadIds) {
+    const rows = selectByThread.all(tid) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      if (!validRunIds.has(String(row.run_id))) continue;
+      const toolName = String(row.tool_name);
+      if (
+        FILE_READ_TOOL_SET.has(toolName) ||
+        (includeWrittenFiles && FILE_WRITE_TOOL_SET.has(toolName))
+      ) {
+        explicitFileRows.push(row);
+      } else if (MULTI_FILE_READ_TOOL_SET.has(toolName)) {
+        multiFileRows.push(row);
+      }
+    }
+  }
+  return { explicitFileRows, multiFileRows };
 }
 
 export function collectInheritedReadSlices(
@@ -389,100 +383,32 @@ export function collectInheritedReadSlices(
     slices: [],
     usedChars: 140,
   };
-  const selectByThread = stmt(
-    db,
-    `SELECT receipt_id, thread_id, run_id, tool_name, target_path, file_sha256, output_blob_id, args_json
-     FROM tool_receipts
-     WHERE thread_id = ? AND ok = 1 AND folded = 0 AND output_blob_id <> ''
-     ORDER BY rowid DESC`,
-  );
 
-  const explicitFileRows: Array<Record<string, unknown>> = [];
-  const multiFileRows: Array<Record<string, unknown>> = [];
-  for (const tid of threadIds) {
-    const rows = selectByThread.all(tid) as Array<Record<string, unknown>>;
-    for (const row of rows) {
-      if (!input.validRunIds.has(String(row.run_id))) continue;
-      const toolName = String(row.tool_name);
-      if (
-        FILE_READ_TOOL_SET.has(toolName) ||
-        (input.includeWrittenFiles && FILE_WRITE_TOOL_SET.has(toolName))
-      ) {
-        explicitFileRows.push(row);
-      } else if (MULTI_FILE_READ_TOOL_SET.has(toolName)) {
-        multiFileRows.push(row);
-      }
-    }
-  }
-  for (const row of explicitFileRows) {
-    if (FILE_READ_TOOL_SET.has(String(row.tool_name))) {
-      collectDirectReadRow(state, row);
-    } else {
+  const { explicitFileRows, multiFileRows } = collectSelectedRowsByThread(
+    db,
+    threadIds,
+    input.validRunIds,
+    Boolean(input.includeWrittenFiles),
+  );
+  const { byPath, relPathByRowIndex } = indexDirectReadCandidates(state, explicitFileRows);
+  const handledDirectPaths = new Set<string>();
+
+  for (const [idx, row] of explicitFileRows.entries()) {
+    if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) {
       collectWrittenFileRow(state, row);
+      continue;
+    }
+    const relPath = relPathByRowIndex.get(idx);
+    if (!relPath || handledDirectPaths.has(relPath) || state.seenFullPaths.has(relPath)) continue;
+    handledDirectPaths.add(relPath);
+    const chosen = selectNonOverlappingDirectReads(byPath.get(relPath) ?? []);
+    for (const cand of chosen) {
+      const appended = tryAppendSlice(state, { ...cand, allowBudgetHeadFallback: true });
+      if (appended) state.seenDirectPaths.add(relPath);
     }
   }
   for (const row of multiFileRows) {
     collectGrepReadRow(state, row);
   }
   return state.slices;
-}
-
-function extractGrepPathsFromJson(blobText: string): string[] {
-  if (!blobText) return [];
-  try {
-    const parsed = JSON.parse(blobText) as { matches?: Array<{ path?: unknown }> };
-    if (!Array.isArray(parsed.matches)) return [];
-    return parsed.matches
-      .map((entry) => entry?.path)
-      .filter((p): p is string => typeof p === "string" && p.length > 0);
-  } catch {
-    return [];
-  }
-}
-
-function collectLaterMutatedRelPaths(
-  executions: readonly ToolExecutionCapture[],
-  fromIdx: number,
-  execRoot: string,
-): Set<string> {
-  const mutated = new Set<string>();
-  for (let j = fromIdx + 1; j < executions.length; j += 1) {
-    const later = executions[j];
-    if (!later?.ok || !FILE_TARGET_TOOL_SET.has(later.toolName)) continue;
-    if (FILE_READ_TOOL_SET.has(later.toolName) || typeof later.args.path !== "string") continue;
-    const resolved = resolveSafeWorkspacePath(execRoot, later.args.path);
-    if (resolved.ok) mutated.add(resolved.relPath);
-  }
-  return mutated;
-}
-
-export function resolveRecordedExecutionFileSha(params: {
-  exec: ToolExecutionCapture;
-  execIdx: number;
-  executions: readonly ToolExecutionCapture[];
-  inspectable: string;
-  execRoot: string | null | undefined;
-  fallbackFileSha256: string;
-}): string {
-  const { exec, execIdx, executions, inspectable, execRoot, fallbackFileSha256 } = params;
-  if (TREE_HASH_EXEC_TOOL_SET.has(exec.toolName) && exec.postExecTreeSha256) {
-    return exec.postExecTreeSha256;
-  }
-  if (!exec.ok || !MULTI_FILE_READ_TOOL_SET.has(exec.toolName) || !isBoundWorkspaceDir(execRoot)) {
-    return fallbackFileSha256;
-  }
-  const uniquePaths = [...new Set(extractGrepPathsFromJson(inspectable))].slice(0, 32);
-  if (uniquePaths.length === 0) return "";
-  const mutatedLater = collectLaterMutatedRelPaths(executions, execIdx, execRoot);
-  const shaMap: Record<string, string> = {};
-  for (const rawPath of uniquePaths) {
-    const resolved = resolveSafeWorkspacePath(execRoot, rawPath);
-    if (!resolved.ok || mutatedLater.has(resolved.relPath)) continue;
-    const st = statSync(resolved.absPath, { throwIfNoEntry: false });
-    if (!st?.isFile()) continue;
-    shaMap[resolved.relPath] = hashFileCached(resolved.absPath, st.size, st.mtimeMs, {
-      racySafe: true,
-    });
-  }
-  return Object.keys(shaMap).length > 0 ? JSON.stringify(shaMap) : "";
 }
