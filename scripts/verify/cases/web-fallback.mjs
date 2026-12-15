@@ -238,6 +238,6 @@ export default async function verifyWebFallback() {
     service.close();
     upstream.closeAllConnections?.();
     await new Promise((resolve) => upstream.close(resolve));
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }

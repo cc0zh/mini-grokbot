@@ -421,6 +421,6 @@ export default async function verifyScheduleRunner() {
     const closeElapsedMs = performance.now() - closeStart;
     assert(closeElapsedMs < 2_000, `service.close() must finish < 2s, took ${closeElapsedMs}ms`);
     await fixture.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }

@@ -95,18 +95,20 @@ export async function startChild(dbPath, accessToken, isolatedModelEnv) {
 
 export async function stopChild(child) {
   if (child.pid && child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, "exit");
+    const closed = once(child, "close");
     child.kill("SIGTERM");
     try {
       await Promise.race([
-        exited,
+        closed,
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("child did not exit")), 10_000).unref(),
+          setTimeout(() => reject(new Error("child did not close")), 10_000).unref(),
         ),
       ]);
     } catch (error) {
       child.kill("SIGKILL");
-      await exited;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
       throw error;
     }
   }

@@ -1494,7 +1494,7 @@ function verifyStageApplyFailureAndRecoveryIdempotency() {
         });
 
         // Inject real FS failure on failItem.targetAbs via non-empty blocker directory
-        rmSync(failItem.targetAbs, { recursive: true, force: true });
+        rmSync(failItem.targetAbs, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         mkdirSync(failItem.targetAbs, { recursive: true });
         writeFileSync(join(failItem.targetAbs, "lock.txt"), "locked", "utf8");
 

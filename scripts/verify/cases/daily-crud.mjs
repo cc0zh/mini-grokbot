@@ -357,5 +357,5 @@ export default async function verifyDailyCrud() {
     checkDb.close();
   }
 
-  await rm(dir, { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }

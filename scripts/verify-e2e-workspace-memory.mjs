@@ -652,7 +652,7 @@ try {
   if (browser) await browser.close();
   if (running) await stopChild(running.child);
   if (fixture) await fixture.close();
-  await rm(tempDir, { recursive: true, force: true });
+  await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 
 printSummary();

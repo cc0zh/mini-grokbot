@@ -195,6 +195,6 @@ export default async function verifyDigestLeasePreemption() {
     );
   } finally {
     service.close();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
