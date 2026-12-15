@@ -14,8 +14,8 @@ import {
   type Row,
   type StoredThreadMetaJson,
 } from "./row-mappers.js";
-import { threadMutations } from "./session-store.js";
 import { stmt } from "./sql-primitives.js";
+import { threadMutations } from "./thread-store.js";
 
 const nowIso = () => new Date().toISOString();
 

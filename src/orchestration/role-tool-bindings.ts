@@ -140,7 +140,9 @@ export function buildControlPlaneToolBindings(
             },
           );
           if (res.accepted && mergedSkills.length > 0) {
-            ctx.skillSessions?.assignSkills(res.workerSessionId, mergedSkills);
+            ctx.store.afterCommit(() =>
+              ctx.skillSessions?.assignSkills(res.workerSessionId, mergedSkills),
+            );
           }
           return res;
         },

@@ -395,7 +395,6 @@ export function cancelWorkflowOp(
   );
   if (!run) return { status: 404, code: "workflow_not_found" };
 
-  abortWorkflowRunController(ctx, run.id);
   const workerIds = collectRunWorkerIds(run);
   const nowIso = new Date().toISOString();
   const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {};
@@ -412,16 +411,20 @@ export function cancelWorkflowOp(
         : ns;
   }
 
-  const postCommitAborts: Array<{ readonly threadId: string; readonly reason: string }> = [];
-  const postCommitSkillReleases: string[] = [];
   const summary = ctx.store.transaction(() => {
+    ctx.store.afterCommit(() => abortWorkflowRunController(ctx, run.id));
     for (const wid of workerIds) {
       if (ctx.store.getWorkerSession(wid)) {
-        const effects = applyWorkerLifecycleInTx(ctx.store, wid, "workflow_cancel");
-        postCommitAborts.push(...effects.abortTargets);
-        postCommitSkillReleases.push(...effects.skillThreadsToRelease);
+        flushWorkerLifecyclePostCommit(
+          ctx,
+          applyWorkerLifecycleInTx(ctx.store, wid, "workflow_cancel"),
+        );
       } else {
-        postCommitAborts.push({ threadId: wid, reason: "workflow_cancelled" });
+        flushWorkerLifecyclePostCommit(ctx, {
+          abortTargets: [{ threadId: wid, reason: "workflow_cancelled" }],
+          sandboxDirsToCleanup: [],
+          skillThreadsToRelease: [],
+        });
       }
     }
     const targetThread = run.originSessionId ?? "secretary";
@@ -437,16 +440,13 @@ export function cancelWorkflowOp(
       stoppedByUser: true,
       updatedAt: nowIso,
     });
+    dropRunSnapshots(ctx, run);
     return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
   });
-  flushWorkerLifecyclePostCommit(ctx, {
-    abortTargets: postCommitAborts,
-    sandboxDirsToCleanup: [],
-    skillThreadsToRelease: postCommitSkillReleases,
+  ctx.store.afterCommit(() => {
+    ctx.emitUpdate("attention_updated", { topicId: run.topicId });
+    ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
   });
-  dropRunSnapshots(ctx, run);
-  ctx.emitUpdate("attention_updated", { topicId: run.topicId });
-  ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
   return { status: 200, data: { workflowRun: summary, checkpointId: null } };
 }
 

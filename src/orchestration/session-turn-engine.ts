@@ -25,6 +25,7 @@ import {
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import {
   type EngineTurnDescriptor,
+  noticeSenderKind,
   type PreparedRoleTurn,
   type RoleSpec,
   resolveRoleSpec,
@@ -317,7 +318,7 @@ function commitFencedTurnCompletion(params: {
   blockedToolAttempts: readonly DeskBlockedToolAttempt[];
   toolExecutions?: readonly ToolExecutionCapture[] | undefined;
   usage?: RawLlmUsage | undefined;
-}): { checkpointId: string | null } {
+}): { committed: boolean; checkpointId: string | null } {
   const { ctx, turn, roleSpec, prepared, translated } = params;
   const nowStr = new Date().toISOString();
   const turnFence = resolveTurnFence(turn);
@@ -389,6 +390,7 @@ function commitFencedTurnCompletion(params: {
     const settledEpoch = ctx.store.mailbox.bumpThreadEpoch(turn.threadId);
     const finalParentNotice = prepared.resolveParentNoticeInTx({
       settledEpoch,
+      attentionItemId,
       translated,
       defaultNotice: reduction.parentNotice,
       nowIso: nowStr,
@@ -414,9 +416,9 @@ function commitFencedTurnCompletion(params: {
 
   if (fenced.committed) {
     interpretKernelEffects(ctx, fenced.value.effects);
-    return { checkpointId: fenced.value.checkpointId };
+    return { committed: true, checkpointId: fenced.value.checkpointId };
   }
-  return { checkpointId: null };
+  return { committed: false, checkpointId: null };
 }
 
 export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
@@ -437,7 +439,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
 
     let prepared: PreparedRoleTurn | null = null;
     let traceSession: TurnTraceSession | null = null;
-    let inSessionFollowUpScheduled = false;
+    let settled = false;
     try {
       prepared = roleSpec.prepareTurnInput(ctx, turn);
       traceSession = createTurnTraceSession(ctx, turn, prepared);
@@ -515,6 +517,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           evidence: execResult.evidence,
           usage: execResult.usage,
         });
+        settled = failed.failureCode !== null;
         traceSession.finalizeFailure({
           execResult,
           failureCode: failed.failureCode,
@@ -539,7 +542,6 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         return;
       }
 
-      inSessionFollowUpScheduled = Boolean(translated.inSessionFollowUp);
       const committed = commitFencedTurnCompletion({
         ctx,
         turn,
@@ -551,6 +553,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         toolExecutions: execResult.toolExecutions,
         usage: execResult.usage,
       });
+      settled = committed.committed;
       traceSession.finalizeSuccess({
         execResult,
         translated,
@@ -571,6 +574,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         aborted: controller.signal.aborted,
         blockedToolAttempts: [],
       });
+      settled ||= failed.failureCode !== null;
       traceSession?.finalizeFailure({
         failureCode: failed.failureCode,
         stopReason: null,
@@ -583,11 +587,8 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
     } finally {
       monitor.watchdog.dispose();
       ctx.liveHandles.release(turn.threadId, turn.runId);
-      if (
-        !ctx.isClosed() &&
-        roleSpec.capabilities.drainOwnMailboxAfterTurn &&
-        !inSessionFollowUpScheduled
-      ) {
+      // Committed plans own the drain or follow-up. Only unsettled exits need a fallback.
+      if (!settled && !ctx.isClosed() && roleSpec.capabilities.drainOwnMailboxAfterTurn) {
         drainMailbox(turn.threadId);
       }
     }
@@ -654,13 +655,14 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
           ctx.store.tasks.setUndeliveredCompletion(notice.update.workerSessionId, false);
         }
       }
-      const envelope = ctx.driver.formatDeskUpdates(claimed.map((n) => n.update));
+      const updates = claimed.map((n) => n.update);
       const fence = ctx.store.mailbox.bumpAndMintFence(claimTarget);
       const started = ctx.store.startRun({
         threadId: claimTarget,
         submissionId: `notice-${randomUUID()}`,
-        userText: envelope,
+        userText: ctx.driver.formatDeskUpdates(updates),
         ownerKind: "system",
+        senderKind: noticeSenderKind(updates),
       });
       return {
         threadId: claimTarget,
@@ -669,7 +671,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         epoch: fence.expectedEpoch,
         fence,
         ownerKind: "system",
-        inputText: envelope,
+        inputText: started.inputMessage.text,
         inputMessageId: started.inputMessage.id,
         ...(claimed[0]?.update.topicId ? { preferredTopicId: claimed[0].update.topicId } : {}),
         isUpdatesTurn: true,

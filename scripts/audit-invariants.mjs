@@ -1260,16 +1260,12 @@ function checkWorkerLifecycleFanin(relPath, sf) {
             line,
             message: `Direct \`store.dismissCoworker(...)\` call in ${relPath} bypasses unified coworker teardown invariants (child subagent cascade, snapshot drop, attention dismissal, SkillSessionManager release). Fix: call \`teardownCoworkerLifecycleOp(...)\` in \`src/orchestration/worker-lifecycle.ts\`.`,
           });
-        } else if (
-          name === "abort" &&
-          relPath !== "src/orchestration/effect-interpreter.ts" &&
-          isLiveHandlesReceiver(callee.expression, sf)
-        ) {
+        } else if (name === "abort" && isLiveHandlesReceiver(callee.expression, sf)) {
           violations.push({
             rule: "WORKER_LIFECYCLE_FANIN",
             file: relPath,
             line,
-            message: `Direct \`liveHandles.abort(...)\` call in ${relPath} bypasses unified post-commit lifecycle fencing. Fix: route worker/workflow aborts through \`flushWorkerLifecyclePostCommit(...)\` in \`src/orchestration/worker-lifecycle.ts\` (or emit a \`KernelEffect\` \`abort_live_handle\`).`,
+            message: `Direct \`liveHandles.abort(...)\` call in ${relPath} bypasses unified post-commit lifecycle fencing. Fix: route worker/workflow aborts through \`flushWorkerLifecyclePostCommit(...)\` in \`src/orchestration/worker-lifecycle.ts\`.`,
           });
         }
       }

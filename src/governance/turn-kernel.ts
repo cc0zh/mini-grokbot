@@ -25,16 +25,6 @@ import {
 
 export type KernelEffect =
   | {
-      readonly type: "abort_live_handle";
-      readonly threadId: string;
-      readonly reason: string;
-    }
-  | {
-      readonly type: "steer_live_handle";
-      readonly threadId: string;
-      readonly text: string;
-    }
-  | {
       readonly type: "spawn_turn";
       readonly threadId: string;
       readonly runId: string;

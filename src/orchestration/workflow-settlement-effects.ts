@@ -51,7 +51,7 @@ export function dropRunSnapshots(
       sandboxDirs.push(...res.sandboxDirs);
     }
   });
-  teardownSandboxDirsSafe(sandboxDirs);
+  ctx.store.afterCommit(() => teardownSandboxDirsSafe(sandboxDirs));
 }
 
 export function resolveWorkflowAttentionInTx(

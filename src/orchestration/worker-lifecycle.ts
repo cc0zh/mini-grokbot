@@ -349,21 +349,23 @@ export function applyWorkerLifecycleInTx(
 }
 
 export function flushWorkerLifecyclePostCommit(
-  ctx: Pick<DeskRuntimeContext, "liveHandles" | "skillSessions">,
+  ctx: Pick<DeskRuntimeContext, "store" | "liveHandles" | "skillSessions">,
   effects: Pick<
     WorkerLifecycleEffects,
     "abortTargets" | "sandboxDirsToCleanup" | "skillThreadsToRelease"
   >,
 ): void {
-  for (const target of effects.abortTargets) {
-    ctx.liveHandles.abort(target.threadId, new Error(target.reason));
-  }
-  if (effects.sandboxDirsToCleanup.length > 0) {
-    teardownSandboxDirsSafe(effects.sandboxDirsToCleanup);
-  }
-  for (const tid of effects.skillThreadsToRelease) {
-    ctx.skillSessions?.clearThread(tid);
-  }
+  ctx.store.afterCommit(() => {
+    for (const target of effects.abortTargets) {
+      ctx.liveHandles.abort(target.threadId, new Error(target.reason));
+    }
+    if (effects.sandboxDirsToCleanup.length > 0) {
+      teardownSandboxDirsSafe(effects.sandboxDirsToCleanup);
+    }
+    for (const tid of effects.skillThreadsToRelease) {
+      ctx.skillSessions?.clearThread(tid);
+    }
+  });
 }
 
 export function stopWorkerLifecycleOp(
@@ -392,17 +394,19 @@ export function stopWorkerLifecycleOp(
       : { status: 409, code: "worker_human_busy" };
   }
   flushWorkerLifecyclePostCommit(ctx, stopped.effects);
-  for (const cid of stopped.effects.childThreadIds) {
+  ctx.store.afterCommit(() => {
+    for (const cid of stopped.effects.childThreadIds) {
+      ctx.emitUpdate("worker_updated", {
+        topicId: stopped.worker.topicId,
+        threadId: cid,
+        workerSessionId: cid,
+      });
+    }
     ctx.emitUpdate("worker_updated", {
       topicId: stopped.worker.topicId,
-      threadId: cid,
-      workerSessionId: cid,
+      threadId: stopped.worker.id,
+      workerSessionId: stopped.worker.id,
     });
-  }
-  ctx.emitUpdate("worker_updated", {
-    topicId: stopped.worker.topicId,
-    threadId: stopped.worker.id,
-    workerSessionId: stopped.worker.id,
   });
   return { status: 200, workerSession: stopped.worker };
 }
@@ -455,13 +459,15 @@ export function teardownCoworkerLifecycleOp(
       : { status: 404, code: "worker_not_found" };
   }
   flushWorkerLifecyclePostCommit(ctx, committed.effects);
-  if (committed.effects.dismissedAttentionCount > 0 || input.reason === "dismiss_coworker") {
-    ctx.emitUpdate("attention_updated", { topicId: committed.worker.topicId });
-  }
-  ctx.emitUpdate("worker_updated", {
-    topicId: committed.worker.topicId,
-    threadId: committed.worker.id,
-    workerSessionId: committed.worker.id,
+  ctx.store.afterCommit(() => {
+    if (committed.effects.dismissedAttentionCount > 0 || input.reason === "dismiss_coworker") {
+      ctx.emitUpdate("attention_updated", { topicId: committed.worker.topicId });
+    }
+    ctx.emitUpdate("worker_updated", {
+      topicId: committed.worker.topicId,
+      threadId: committed.worker.id,
+      workerSessionId: committed.worker.id,
+    });
   });
   return {
     status: 200,
@@ -469,6 +475,10 @@ export function teardownCoworkerLifecycleOp(
     droppedSnapshotIds: committed.droppedSnapshotIds,
     droppedMemories: committed.effects.droppedMemories,
   };
+}
+
+export function cancelFailedTurnAsksInTx(store: DeskStore, workerId: string, epoch: number): void {
+  store.mailbox.cancelPendingWorkerAskRelays(workerId, epoch);
 }
 
 export function settleHumanAttentionAskRelayInTx(
@@ -523,7 +533,7 @@ export function preemptThreadForHumanTurnInTx(
     return applyWorkerLifecycleInTx(store, threadId, "human_preempt");
   }
   store.failAllRunningRuns(threadId, "interrupted");
-  store.mailbox.resetAllAutoRetryCounts();
+  store.mailbox.setAutoRetryCount(threadId, 0);
   const fence = store.mailbox.bumpAndMintFence(threadId);
   return {
     fence,

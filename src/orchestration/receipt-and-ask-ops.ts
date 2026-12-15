@@ -142,7 +142,10 @@ export function sessionReadOp(
     const kind = ctx.store.getThreadKind(input.threadId);
     if (!kind) return { ok: false, code: "thread_not_found" as const };
     const worker = kind !== "secretary" ? ctx.store.getWorkerSession(input.threadId) : null;
-    const pendingRelays = ctx.store.mailbox.listWorkerAskRelays(input.threadId, true);
+    // Direct human asks are bound to their own worker for epoch fencing only.
+    const pendingRelays = ctx.store.mailbox
+      .listWorkerAskRelays(input.threadId, true)
+      .filter((relay) => relay.targetThreadId !== input.threadId);
     const openAttentionCount = ctx.store
       .listAttentionItems({ status: "open" })
       .filter(
@@ -278,6 +281,7 @@ function buildLiveAskRelayState(
   ctx: DeskRuntimeContext,
   worker: WorkerSession,
   target: {
+    readonly id: number;
     readonly workerEpoch: number;
     readonly status: "pending_secretary" | "escalated_human" | "answered" | "canceled";
   },
@@ -294,6 +298,27 @@ function buildLiveAskRelayState(
     openAttentionItems,
     targetRelay: target,
   });
+}
+
+export function canResumeHumanDecisionInTx(
+  ctx: DeskRuntimeContext,
+  workerId: string,
+  attentionId: string,
+): boolean {
+  const worker = ctx.store.getWorkerSession(workerId);
+  if (!worker || worker.dismissedAt) return false;
+  const relays = ctx.store.mailbox.listWorkerAskRelays(workerId, false);
+  const target = relays.find((relay) => relay.attentionItemId === attentionId);
+  // A receipt decision or a legacy direct card has no relay. It cannot answer
+  // an unrelated open ask, including one issued in a newer worker epoch.
+  if (!target)
+    return !relays.some((r) => r.status === "pending_secretary" || r.status === "escalated_human");
+  if (target.topicId !== worker.topicId) return false;
+  return transitionAskRelay(buildLiveAskRelayState(ctx, worker, target), {
+    type: "human_resolve",
+    askId: target.id,
+    decision: "approve",
+  }).accepted;
 }
 
 function resolveEscalatedRecommendedIndex(
@@ -351,7 +376,7 @@ export function handleReplyWorkerAskOp(
           };
         const step = transitionAskRelay(kernelState, {
           type: "secretary_answer",
-          askId: 1,
+          askId: target.id,
           expectedEpoch: target.workerEpoch,
         });
         if (!step.accepted) {
@@ -384,7 +409,7 @@ export function handleReplyWorkerAskOp(
 
       const step = transitionAskRelay(kernelState, {
         type: "secretary_escalate_human",
-        askId: 1,
+        askId: target.id,
         expectedEpoch: target.workerEpoch,
       });
       if (!step.accepted) {
@@ -437,22 +462,24 @@ export function handleReplyWorkerAskOp(
   );
 
   if (!res.ok) return res;
-  if ("action" in res && res.action === "answered") {
-    ctx.emitUpdate("worker_updated", {
-      topicId: res.topicId,
-      threadId: res.workerSessionId,
-      workerSessionId: res.workerSessionId,
-    });
-    ctx.runGuarded(`resume-worker-ask-${res.workerSessionId}`, () =>
-      ctx.spawnDelegatedTurn(res.workerSessionId, res.resumePrompt, "secretary"),
-    );
-  } else if ("action" in res && res.action === "escalated_to_human") {
-    ctx.emitUpdate("attention_updated", {
-      topicId: res.topicId,
-      workerSessionId: res.workerSessionId,
-      attentionItemId: res.attentionItemId,
-    });
-  }
+  ctx.store.afterCommit(() => {
+    if ("action" in res && res.action === "answered") {
+      ctx.emitUpdate("worker_updated", {
+        topicId: res.topicId,
+        threadId: res.workerSessionId,
+        workerSessionId: res.workerSessionId,
+      });
+      ctx.runGuarded(`resume-worker-ask-${res.workerSessionId}`, () =>
+        ctx.spawnDelegatedTurn(res.workerSessionId, res.resumePrompt, "secretary"),
+      );
+    } else if ("action" in res && res.action === "escalated_to_human") {
+      ctx.emitUpdate("attention_updated", {
+        topicId: res.topicId,
+        workerSessionId: res.workerSessionId,
+        attentionItemId: res.attentionItemId,
+      });
+    }
+  });
   return res;
 }
 
@@ -460,12 +487,26 @@ export function resolveTurnParentNotice(params: {
   ctx: DeskRuntimeContext;
   threadId: string;
   settledEpoch: number;
+  attentionItemId: string | null;
   prepared: PreparedRoleTurn;
   translated: TranslatedRoleTurn;
   fallback: ParentNoticePayload;
   nowIso: string;
 }): ParentNoticePayload {
   const { translated, prepared } = params;
+  const direct = translated.humanAskEscalation;
+  if (direct && params.attentionItemId && prepared.topicId) {
+    params.ctx.store.mailbox.upsertWorkerAskRelay({
+      ...direct,
+      targetThreadId: params.threadId,
+      workerSessionId: params.threadId,
+      topicId: prepared.topicId,
+      workerEpoch: params.settledEpoch,
+      receiptIds: [],
+      status: "escalated_human",
+      attentionItemId: params.attentionItemId,
+    });
+  }
   if (!translated.askRelay || !prepared.parentThreadId || !prepared.topicId) {
     return params.fallback;
   }

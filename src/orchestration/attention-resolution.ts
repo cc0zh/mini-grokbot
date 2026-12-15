@@ -7,6 +7,7 @@ import type {
 } from "../contracts/index.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { canResumeHumanDecisionInTx } from "./receipt-and-ask-ops.js";
 import { settleHumanAttentionAskRelayInTx } from "./worker-lifecycle.js";
 
 type ResolveAttentionResult =
@@ -68,6 +69,9 @@ function resolveResumePlan(
   | { kind: "error"; result: ResolveAttentionResult }
   | { kind: "close" } {
   if (item.type === "NEED_DECISION" && decision === "resolve" && item.workerSessionId) {
+    if (!canResumeHumanDecisionInTx(ctx, item.workerSessionId, item.id)) {
+      return { kind: "error", result: { status: 409, code: "attention_not_open" } };
+    }
     const fallback =
       Array.isArray(item.payload.options) && typeof item.payload.options[0] === "string"
         ? item.payload.options[0]
@@ -198,7 +202,9 @@ export function resolveAttentionItemOp(
       if (!resolved) return { status: 404, code: "attention_not_found" };
       const worker = ctx.store.getWorkerSession(dispatch.workerSessionId);
       if (plan.resetRetry) ctx.store.mailbox.setAutoRetryCount(dispatch.workerSessionId, 0);
-      assignApprovedDispatchSkills(ctx, item, dispatch.workerSessionId);
+      ctx.store.afterCommit(() =>
+        assignApprovedDispatchSkills(ctx, item, dispatch.workerSessionId),
+      );
       launchTarget = {
         workerSessionId: dispatch.workerSessionId,
         task: plan.task,
@@ -230,20 +236,22 @@ export function resolveAttentionItemOp(
   });
 
   if (result.status === 200) {
-    enqueueCanceledDispatchNotice(ctx, result.data);
-    ctx.emitUpdate("attention_updated", {
-      topicId: result.data.attentionItem.topicId,
-      workerSessionId: result.data.workerSession?.id ?? null,
-      attentionItemId: result.data.attentionItem.id,
+    ctx.store.afterCommit(() => {
+      enqueueCanceledDispatchNotice(ctx, result.data);
+      ctx.emitUpdate("attention_updated", {
+        topicId: result.data.attentionItem.topicId,
+        workerSessionId: result.data.workerSession?.id ?? null,
+        attentionItemId: result.data.attentionItem.id,
+      });
+      if (launchTarget) {
+        const target = launchTarget;
+        setImmediate(() =>
+          ctx.runGuarded("worker_background_resume", () =>
+            ctx.spawnDelegatedTurn(target.workerSessionId, target.task, "secretary"),
+          ),
+        );
+      }
     });
-    if (launchTarget) {
-      const target = launchTarget;
-      setImmediate(() =>
-        ctx.runGuarded("worker_background_resume", () =>
-          ctx.spawnDelegatedTurn(target.workerSessionId, target.task, "secretary"),
-        ),
-      );
-    }
   }
   return result;
 }
