@@ -191,7 +191,9 @@ async function verifyBudgetAndPosition2Stability(root, fixture) {
     assert.equal(turn1.status, 200);
     await pollUntil("budget secretary turn 1", async () => {
       const s = await api("/api/v1/desk/sessions/secretary");
-      return s.status === 200 && s.body.latestRun?.status === "completed" ? s.body : null;
+      if (s.status !== 200) return null;
+      const run = s.body.runs.find((r) => r.inputMessageId === turn1.body.userMessage.id);
+      return run?.status === "completed" ? s.body : null;
     });
 
     // Mutate an existing SKILL.md and add a brand-new ASCII-first repo skill between turns
@@ -228,9 +230,9 @@ async function verifyBudgetAndPosition2Stability(root, fixture) {
     assert.equal(turn2.status, 200);
     await pollUntil("budget secretary turn 2", async () => {
       const s = await api("/api/v1/desk/sessions/secretary");
-      return s.status === 200 && s.body.runs.length >= 2 && s.body.latestRun?.status === "completed"
-        ? s.body
-        : null;
+      if (s.status !== 200 || s.body.runs.length < 2) return null;
+      const run = s.body.runs.find((r) => r.inputMessageId === turn2.body.userMessage.id);
+      return run?.status === "completed" ? s.body : null;
     });
 
     const reqRes = await fetch(`${fixture.origin}/__requests`);
@@ -713,26 +715,45 @@ export default async function verifySkillV0Benchmark() {
   });
   const api = makeApiClient(service, token);
 
-  const waitSecretaryIdle = async (minRuns) => {
+  const waitSecretaryIdle = async (minRuns, inputMessageId = null) => {
     await pollUntil(`secretary idle (runs>=${minRuns})`, async () => {
       const s = await api("/api/v1/desk/sessions/secretary");
-      return s.status === 200 &&
-        s.body.runs.length >= minRuns &&
-        s.body.latestRun?.status === "completed"
-        ? s.body
-        : null;
+      if (s.status !== 200 || s.body.runs.length < minRuns) return null;
+      if (
+        inputMessageId &&
+        !s.body.runs.some((r) => r.inputMessageId === inputMessageId && r.status === "completed")
+      ) {
+        return null;
+      }
+      return s.body.runs.every((r) => r.status !== "running") ? s.body : null;
     });
   };
 
-  const waitWorkerSettled = async (workerId, prevRunId) => {
-    return await pollUntil(`worker ${workerId} settled`, async () => {
-      const snap = service.desk.getSessionSnapshot(workerId);
-      const run = snap?.latestRun;
-      if (run && run.id !== prevRunId && run.status !== "running") {
-        assert.equal(run.status, "completed");
-        return run;
-      }
-      return null;
+  const waitWorkerRunByInputMessage = async (workerId, inputMessageId) => {
+    assert(
+      inputMessageId && !inputMessageId.startsWith("queued-"),
+      "expected admitted turn inputMessageId",
+    );
+    return await pollUntil(`worker ${workerId} inputMsg ${inputMessageId} settled`, async () => {
+      const res = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+      if (res.status !== 200) return null;
+      const idx = res.body.runs.findIndex((r) => r.inputMessageId === inputMessageId);
+      if (idx < 0) return null;
+      const run = res.body.runs[idx];
+      if (run.status === "running") return null;
+      assert.equal(run.status, "completed");
+      return { run, runIndex: idx };
+    });
+  };
+
+  const waitWorkerRunAtIndex = async (workerId, expectedIndex) => {
+    return await pollUntil(`worker ${workerId} run[${expectedIndex}] settled`, async () => {
+      const res = await api(`/api/v1/desk/sessions/${encodeURIComponent(workerId)}`);
+      if (res.status !== 200 || res.body.runs.length <= expectedIndex) return null;
+      const run = res.body.runs[expectedIndex];
+      if (run.status === "running" || res.body.session?.workerState === "running") return null;
+      assert.equal(run.status, "completed");
+      return run;
     });
   };
 
@@ -776,7 +797,7 @@ export default async function verifySkillV0Benchmark() {
       },
     });
     assert.equal(secTurn1.status, 200);
-    await waitSecretaryIdle(1);
+    await waitSecretaryIdle(1, secTurn1.body.userMessage.id);
 
     const dispatchedSnap = await pollUntil("dispatched worker settled", async () => {
       const deskSnap = service.desk.getDeskSnapshot();
@@ -785,7 +806,12 @@ export default async function verifySkillV0Benchmark() {
       if (workers.length === 0) return null;
       const w = workers[0];
       const snap = service.desk.getSessionSnapshot(w.id);
-      return snap?.latestRun?.status === "completed" ? snap : null;
+      return snap &&
+        snap.runs.length >= 1 &&
+        snap.runs[0].status === "completed" &&
+        snap.session.workerState !== "running"
+        ? snap
+        : null;
     });
     assert(dispatchedSnap);
 
@@ -909,7 +935,7 @@ export default async function verifySkillV0Benchmark() {
       body: { submissionId: randomUUID(), text: "启动两节点DAG验证技能作用域" },
     });
     assert.equal(secTurn2.status, 200);
-    await waitSecretaryIdle(2);
+    await waitSecretaryIdle(2, secTurn2.body.userMessage.id);
 
     await pollUntil("2-node DAG workflow completed", async () => {
       const wfRes = await api(
@@ -956,7 +982,7 @@ export default async function verifySkillV0Benchmark() {
       text: rawLeadingText,
     });
     assert.equal(leadTurnRes.status, 200);
-    await waitWorkerSettled(wLead.id, null);
+    await waitWorkerRunByInputMessage(wLead.id, leadTurnRes.data.userMessage.id);
 
     const leadReq = captured.workerRequestsByTag.get("请完成核查");
     assert(leadReq, "expected leading-skill worker request");
@@ -1017,23 +1043,24 @@ export default async function verifySkillV0Benchmark() {
       const workers = topicView?.workers ?? [];
       if (workers.length === 0) return null;
       const snap = service.desk.getSessionSnapshot(workers[0].id);
-      return snap?.latestRun?.status === "completed" ? snap : null;
+      return snap &&
+        snap.runs.length >= 1 &&
+        snap.runs[0].status === "completed" &&
+        snap.session.workerState !== "running"
+        ? snap
+        : null;
     });
-    await pollUntil("secretary idle after runner dispatch", async () => {
-      const s = await api("/api/v1/desk/sessions/secretary");
-      return s.status === 200 && s.body.latestRun?.status === "completed" ? s.body : null;
-    });
+    await waitSecretaryIdle(3, secTurn3.body.userMessage.id);
     const runnerId = runnerSession.session.id;
 
     const runRunnerOps = async (ops) => {
       captured.toolOutputsByTag.set("TAG_RUNNER_OP", []);
       captured.pendingWorkerOps.push(...ops);
-      const prevRunId = service.desk.getSessionSnapshot(runnerId)?.latestRun?.id ?? null;
       const sendRes = await service.desk.sendMessage(runnerId, {
         text: "TAG_RUNNER_OP 执行技能与脚本核查",
       });
       assert.equal(sendRes.status, 200);
-      await waitWorkerSettled(runnerId, prevRunId);
+      await waitWorkerRunByInputMessage(runnerId, sendRes.data.userMessage.id);
       const outputs = captured.toolOutputsByTag.get("TAG_RUNNER_OP") ?? [];
       assert.equal(outputs.length, ops.length);
       return outputs;
@@ -1152,10 +1179,9 @@ export default async function verifySkillV0Benchmark() {
     const wCompact = wCompactRes.body;
 
     const sendCompactTurn = async (text) => {
-      const prevRunId = service.desk.getSessionSnapshot(wCompact.id)?.latestRun?.id ?? null;
       const r = await service.desk.sendMessage(wCompact.id, { text });
       assert.equal(r.status, 200);
-      await waitWorkerSettled(wCompact.id, prevRunId);
+      await waitWorkerRunByInputMessage(wCompact.id, r.data.userMessage.id);
     };
 
     await sendCompactTurn(
@@ -1219,7 +1245,12 @@ export default async function verifySkillV0Benchmark() {
       const workers = topicView?.workers ?? [];
       if (workers.length === 0) return null;
       const snap = service.desk.getSessionSnapshot(workers[0].id);
-      return snap?.latestRun?.status === "completed" ? snap : null;
+      return snap &&
+        snap.runs.length >= 1 &&
+        snap.runs[0].status === "completed" &&
+        snap.session.workerState !== "running"
+        ? snap
+        : null;
     });
     const reusedWorkerId = reusedWorkerSnap.session.id;
     const reuseReq1 = captured.workerRequestsByTag.get("TAG_REUSE_T1");
@@ -1227,16 +1258,14 @@ export default async function verifySkillV0Benchmark() {
     const reusePos2Hash1 = sha256Text(reuseReq1.pos2);
     assert.equal(reuseReq1.pos2.includes("global-dag-a"), false);
 
-    await pollUntil("secretary idle after reuse turn 1", async () => {
-      const s = await api("/api/v1/desk/sessions/secretary");
-      return s.status === 200 && s.body.latestRun?.status === "completed" ? s.body : null;
-    });
+    await waitSecretaryIdle(4, secReuse1.body.userMessage.id);
 
     // 9B: Turn 2 reuses SAME workerSessionId with newly assigned global skill ["global-dag-a"]
     captured.pendingOpsByTag.set("TAG_REUSE_T2", [
       { name: "activate_skill", arguments: { name: "global-dag-a" } },
     ]);
-    const prevReuseRun1 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
+    const prevReuseRunCount1 = service.desk.getSessionSnapshot(reusedWorkerId)?.runs.length ?? 0;
+    assert.equal(prevReuseRunCount1, 1);
     captured.pendingSecAction = {
       name: "dispatch_worker",
       arguments: {
@@ -1255,7 +1284,8 @@ export default async function verifySkillV0Benchmark() {
       },
     });
     assert.equal(secReuse2.status, 200);
-    await waitWorkerSettled(reusedWorkerId, prevReuseRun1);
+    await waitSecretaryIdle(5, secReuse2.body.userMessage.id);
+    await waitWorkerRunAtIndex(reusedWorkerId, prevReuseRunCount1);
 
     const reuseReq2 = captured.workerRequestsByTag.get("TAG_REUSE_T2");
     assert(reuseReq2, "expected TAG_REUSE_T2 worker request");
@@ -1274,13 +1304,12 @@ export default async function verifySkillV0Benchmark() {
     assert.equal(reuseT2Outputs[0].name, "global-dag-a");
 
     // 9C: Turn 3 human directly chats /skill:global-extra on reused Coworker
-    const prevReuseRun2 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
     const rawDirectGlobal = "/skill:global-extra TAG_REUSE_DIRECT 人类直聊追加全局技能";
     const directRes = await service.desk.sendMessage(reusedWorkerId, {
       text: rawDirectGlobal,
     });
     assert.equal(directRes.status, 200);
-    await waitWorkerSettled(reusedWorkerId, prevReuseRun2);
+    await waitWorkerRunByInputMessage(reusedWorkerId, directRes.data.userMessage.id);
 
     const reuseReq3 = captured.workerRequestsByTag.get("TAG_REUSE_DIRECT");
     assert(reuseReq3, "expected TAG_REUSE_DIRECT worker request");
@@ -1310,20 +1339,22 @@ export default async function verifySkillV0Benchmark() {
       { name: "activate_skill", arguments: { name: "global-dag-a" } },
       { name: "activate_skill", arguments: { name: "global-noise" } },
     ]);
-    const prevReuseRun3 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
     const spawnTurnRes = await service.desk.sendMessage(reusedWorkerId, {
       text: "TAG_REUSE_SPAWN 派生子代理验证技能继承",
     });
     assert.equal(spawnTurnRes.status, 200);
-    const spawnRun = await waitWorkerSettled(reusedWorkerId, prevReuseRun3);
+    const { runIndex: spawnRunIdx } = await waitWorkerRunByInputMessage(
+      reusedWorkerId,
+      spawnTurnRes.data.userMessage.id,
+    );
 
     const spawnOutputs = captured.toolOutputsByTag.get("TAG_REUSE_SPAWN") ?? [];
     assert.equal(spawnOutputs.length, 1);
     assert.equal(spawnOutputs[0].accepted, true);
     const childSubagentId = spawnOutputs[0].subagentSessionId;
     assert(childSubagentId);
-    await waitWorkerSettled(childSubagentId, null);
-    await waitWorkerSettled(reusedWorkerId, spawnRun.id);
+    await waitWorkerRunAtIndex(childSubagentId, 0);
+    await waitWorkerRunAtIndex(reusedWorkerId, spawnRunIdx + 1);
 
     const subagentOutputs = captured.toolOutputsByTag.get("TAG_SUBAGENT_INHERIT") ?? [];
     assert.equal(subagentOutputs.length, 2);
@@ -1346,20 +1377,22 @@ export default async function verifySkillV0Benchmark() {
     captured.pendingOpsByTag.set("TAG_SUBAGENT_ESCALATE", [
       { name: "activate_skill", arguments: { name: "global-noise" } },
     ]);
-    const prevReuseRun4 = service.desk.getSessionSnapshot(reusedWorkerId)?.latestRun?.id ?? null;
     const escSpawnTurnRes = await service.desk.sendMessage(reusedWorkerId, {
       text: "TAG_REUSE_ESCALATE_SPAWN 尝试派生带全局技能前缀的子代理",
     });
     assert.equal(escSpawnTurnRes.status, 200);
-    const escSpawnRun = await waitWorkerSettled(reusedWorkerId, prevReuseRun4);
+    const { runIndex: escSpawnRunIdx } = await waitWorkerRunByInputMessage(
+      reusedWorkerId,
+      escSpawnTurnRes.data.userMessage.id,
+    );
 
     const escSpawnOutputs = captured.toolOutputsByTag.get("TAG_REUSE_ESCALATE_SPAWN") ?? [];
     assert.equal(escSpawnOutputs.length, 1);
     assert.equal(escSpawnOutputs[0].accepted, true);
     const escChildId = escSpawnOutputs[0].subagentSessionId;
     assert(escChildId);
-    await waitWorkerSettled(escChildId, null);
-    await waitWorkerSettled(reusedWorkerId, escSpawnRun.id);
+    await waitWorkerRunAtIndex(escChildId, 0);
+    await waitWorkerRunAtIndex(reusedWorkerId, escSpawnRunIdx + 1);
 
     const subEscReq = captured.workerRequestsByTag.get("TAG_SUBAGENT_ESCALATE");
     assert(subEscReq, "expected TAG_SUBAGENT_ESCALATE worker request");
