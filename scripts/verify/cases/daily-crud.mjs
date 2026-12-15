@@ -304,6 +304,52 @@ export default async function verifyDailyCrud() {
     liveService.close();
   }
 
+  // 8. Same-millisecond runs: getLatestRun must break ties by insertion order (rowid DESC), not UUID
+  const sameMsDbPath = join(dir, "same-ms-runs.sqlite");
+  const initSameMs = createService({
+    dbPath: sameMsDbPath,
+    accessToken: TOKEN,
+    env: TEST_LIVE_ENV,
+  });
+  try {
+    const initDesk = await api(initSameMs.app, "GET", "/api/v1/desk");
+    assert.equal(initDesk.status, 200);
+  } finally {
+    initSameMs.close();
+  }
+  const sameMsTs = "2026-01-01T00:00:00.000Z";
+  const earlierRunId = "ffff0000-0000-4000-8000-000000000001";
+  const laterRunId = "00000000-0000-4000-8000-000000000002";
+  const seedDb = new DatabaseSync(sameMsDbPath);
+  try {
+    const insertRun = seedDb.prepare(
+      "INSERT INTO runs (thread_id, id, input_message_id, owner_kind, status, started_at, ended_at) VALUES ('secretary', ?, ?, 'human', 'completed', ?, ?)",
+    );
+    insertRun.run(earlierRunId, "msg-earlier", sameMsTs, sameMsTs);
+    insertRun.run(laterRunId, "msg-later", sameMsTs, sameMsTs);
+  } finally {
+    seedDb.close();
+  }
+  const sameMsService = createService({
+    dbPath: sameMsDbPath,
+    accessToken: TOKEN,
+    env: TEST_LIVE_ENV,
+  });
+  try {
+    const secSnap = await api(sameMsService.app, "GET", "/api/v1/desk/sessions/secretary");
+    assert.equal(secSnap.status, 200);
+    assert.equal(secSnap.json.runs.length, 2);
+    assert.equal(secSnap.json.runs[0]?.id, earlierRunId);
+    assert.equal(secSnap.json.runs[1]?.id, laterRunId);
+    assert.equal(
+      secSnap.json.latestRun?.id,
+      laterRunId,
+      "same-millisecond runs must resolve latestRun by rowid DESC rather than lexicographical UUID",
+    );
+  } finally {
+    sameMsService.close();
+  }
+
   const checkDb = new DatabaseSync(dbPath, { readOnly: true });
   try {
     assert.deepEqual(checkDb.prepare("PRAGMA foreign_key_check").all(), []);
