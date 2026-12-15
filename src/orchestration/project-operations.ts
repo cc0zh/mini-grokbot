@@ -31,8 +31,8 @@ import type { DeskRuntimeContext } from "./desk-types.js";
 import { reconcileTopicMemoryWatermarkInTx } from "./memory-compaction-runner.js";
 import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operations.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
-import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
 import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
+import { applyWorkerLifecycleInTx, flushWorkerLifecyclePostCommit } from "./worker-lifecycle.js";
 
 export function createTopicOp(
   ctx: DeskRuntimeContext,
@@ -279,12 +279,10 @@ function applySingleWorkerRewindCut(input: {
   dismissedReviews: number;
 } {
   const { ctx, cp, topicStages, cut, rewindPlan, note, filesOnlyNotice, fullRewindSummary } = input;
-  ctx.store.resetWorkerExecutionInTx(cut.threadId, {
-    ...(rewindPlan.resetWorkerState ? { resetAutoRetry: true } : {}),
-  });
   const isTargetWorker = cut.threadId === cp.taskId;
   const hasCutMessages = cut.excludedMessageIds.length > 0;
   if (!isTargetWorker && !hasCutMessages) {
+    applyWorkerLifecycleInTx(ctx.store, cut.threadId, "rewind_files_only");
     return {
       affected: false,
       isTargetWorker,
@@ -296,9 +294,11 @@ function applySingleWorkerRewindCut(input: {
   const targetWorker = ctx.store.getWorkerSession(cut.threadId);
   const workerName = targetWorker?.name ?? null;
   if (!rewindPlan.cutContext) {
+    applyWorkerLifecycleInTx(ctx.store, cut.threadId, "rewind_files_only");
     if (isTargetWorker) applyFilesOnlyWorkerNotice(ctx, topicStages, cut.threadId, filesOnlyNotice);
     return { affected: true, isTargetWorker, workerName, excludedCount: 0, dismissedReviews: 0 };
   }
+  const cutLifecycle = applyWorkerLifecycleInTx(ctx.store, cut.threadId, "rewind_context_cut");
   const addRewoundGroup = hasCutMessages
     ? {
         checkpointId: cp.id,
@@ -322,9 +322,7 @@ function applySingleWorkerRewindCut(input: {
       ...(restoreMessageIds ? { restoreMessageIds } : {}),
     });
   }
-  const dismissedReviews = rewindPlan.dismissReview
-    ? ctx.store.resolveOpenAttentionForWorker(cut.threadId, "READY_FOR_REVIEW", "dismissed")
-    : 0;
+  const dismissedReviews = rewindPlan.dismissReview ? cutLifecycle.dismissedAttentionCount : 0;
   if (rewindPlan.resetWorkerState && targetWorker) {
     ctx.store.saveWorkerReceipt(
       cut.threadId,
@@ -622,6 +620,7 @@ export function rewindCheckpointOp(
       affectedWorkerIds,
       unrevertedMemoryCount: 0,
       droppedSandboxDirs: droppedSnapshots.sandboxDirs,
+      pausedChildIds: droppedSnapshots.pausedThreadIds,
     };
   });
   if (!dbRes.ok) {
@@ -649,7 +648,14 @@ export function rewindCheckpointOp(
     ctx.store.checkpoints.deleteRewindJournal(journalId);
     return cp;
   });
-  teardownSandboxDirsSafe(dbRes.droppedSandboxDirs);
+  flushWorkerLifecyclePostCommit(ctx, {
+    abortTargets: dbRes.pausedChildIds.map((tid) => ({
+      threadId: tid,
+      reason: "checkpoint_rewound",
+    })),
+    sandboxDirsToCleanup: dbRes.droppedSandboxDirs,
+    skillThreadsToRelease: dbRes.pausedChildIds,
+  });
   const res = {
     ...dbRes,
     rewindCheckpoint,

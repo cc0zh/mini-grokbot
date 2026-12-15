@@ -350,9 +350,36 @@ export const MailboxStore = Object.freeze({
   cancelPendingWorkerAskRelays(db: DatabaseSync, workerSessionId: string): number {
     const res = stmt(
       db,
-      "UPDATE worker_ask_relays SET status = 'canceled', updated_at = ? WHERE worker_session_id = ? AND status = 'pending_secretary'",
+      "UPDATE worker_ask_relays SET status = 'canceled', updated_at = ? WHERE worker_session_id = ? AND status IN ('pending_secretary', 'escalated_human')",
     ).run(nowIso(), workerSessionId);
     return Number(res.changes ?? 0);
+  },
+
+  settleWorkerAskRelayByAttentionItem(
+    db: DatabaseSync,
+    input: {
+      attentionItemId: string;
+      workerSessionId?: string | null;
+      status: "answered" | "canceled";
+      answer?: string;
+    },
+  ): number {
+    const ts = nowIso();
+    const byItem = stmt(
+      db,
+      `UPDATE worker_ask_relays
+       SET status = ?, answer = ?, updated_at = ?
+       WHERE attention_item_id = ? AND status IN ('pending_secretary', 'escalated_human')`,
+    ).run(input.status, encodeText(input.answer ?? ""), ts, input.attentionItemId);
+    const count = Number(byItem.changes ?? 0);
+    if (count > 0 || !input.workerSessionId) return count;
+    const byWorker = stmt(
+      db,
+      `UPDATE worker_ask_relays
+       SET status = ?, answer = ?, updated_at = ?
+       WHERE worker_session_id = ? AND status = 'escalated_human'`,
+    ).run(input.status, encodeText(input.answer ?? ""), ts, input.workerSessionId);
+    return Number(byWorker.changes ?? 0);
   },
 
   listWorkerAskRelays(

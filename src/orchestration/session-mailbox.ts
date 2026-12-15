@@ -11,6 +11,10 @@ import type {
 import { DispatchPolicy } from "../governance/execution-policies.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import {
+  flushWorkerLifecyclePostCommit,
+  preemptThreadForHumanTurnInTx,
+} from "./worker-lifecycle.js";
 
 export type SignalSource = "human" | "control_plane";
 
@@ -191,12 +195,12 @@ function startAdmittedHumanTurnInTx(
   text: string,
 ): InternalAdmissionOutcome {
   const caps = DispatchPolicy.resolveCapabilities(kind);
+  const lifecycle = preemptThreadForHumanTurnInTx(
+    ctx.store,
+    threadId,
+    caps.recordStructuredReceipt,
+  );
   if (caps.recordStructuredReceipt) {
-    const fence = ctx.store.resetWorkerExecutionInTx(threadId, {
-      failRunningReason: "interrupted",
-      resetAutoRetry: true,
-      nextWorkerState: "running",
-    });
     const worker = ctx.store.getWorkerSession(threadId);
     const topic = worker ? ctx.store.getTopic(worker.topicId) : null;
     if (!worker || !topic) {
@@ -214,16 +218,13 @@ function startAdmittedHumanTurnInTx(
       threadId,
       sessionKind: kind,
       runId: started.runId,
-      epoch: fence.expectedEpoch,
-      fence,
+      epoch: lifecycle.fence.expectedEpoch,
+      fence: lifecycle.fence,
       inputMessage: started.inputMessage,
       worker,
       topic,
     };
   }
-  ctx.store.failAllRunningRuns(threadId, "interrupted");
-  ctx.store.mailbox.resetAllAutoRetryCounts();
-  const fence = ctx.store.mailbox.bumpAndMintFence(threadId);
   const started = ctx.store.startRun({
     threadId,
     submissionId,
@@ -235,8 +236,8 @@ function startAdmittedHumanTurnInTx(
     threadId,
     sessionKind: kind,
     runId: started.runId,
-    epoch: fence.expectedEpoch,
-    fence,
+    epoch: lifecycle.fence.expectedEpoch,
+    fence: lifecycle.fence,
     inputMessage: started.inputMessage,
   };
 }
@@ -332,7 +333,11 @@ export function deliverSignal(
     }),
   );
   if (preemptedThreadId) {
-    ctx.liveHandles.abort(preemptedThreadId, new Error("preempted_by_human"));
+    flushWorkerLifecyclePostCommit(ctx, {
+      abortTargets: [{ threadId: preemptedThreadId, reason: "preempted_by_human" }],
+      sandboxDirsToCleanup: [],
+      skillThreadsToRelease: [],
+    });
   }
   if (admission.kind === "error") return admission;
   if (admission.kind === "replay") {

@@ -7,6 +7,7 @@ import type {
 } from "../contracts/index.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { settleHumanAttentionAskRelayInTx } from "./worker-lifecycle.js";
 
 type ResolveAttentionResult =
   | { status: 200; data: DeskResolveAttentionResponse }
@@ -184,6 +185,12 @@ export function resolveAttentionItemOp(
       });
       if (!dispatch.accepted) return mapDispatchFailure(dispatch.code);
       plan.beforeResolve?.();
+      settleHumanAttentionAskRelayInTx(
+        ctx.store,
+        item,
+        decision,
+        note?.trim() || plan.task.replace(/^【用户拍板决定】/, ""),
+      );
       const resolved = ctx.store.resolveAttentionItem(
         attentionId,
         plan.resolveStatus ?? "resolved",
@@ -213,6 +220,7 @@ export function resolveAttentionItemOp(
       decision === "cancel" || decision === "dismiss" || decision === "reject"
         ? "dismissed"
         : "resolved";
+    settleHumanAttentionAskRelayInTx(ctx.store, item, decision, note?.trim());
     const updated = ctx.store.resolveAttentionItem(attentionId, nextStatus);
     if (!updated) return { status: 404, code: "attention_not_found" };
     const worker = updated.workerSessionId

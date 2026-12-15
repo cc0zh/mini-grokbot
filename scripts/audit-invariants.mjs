@@ -1193,6 +1193,88 @@ function checkNoJsonStateMutation(relPath, sf) {
   return violations;
 }
 
+const LIFECYCLE_EXCLUSIVE_PRIMITIVES = new Set([
+  "resetWorkerExecutionInTx",
+  "failAllRunningRuns",
+  "cancelPendingWorkerAskRelays",
+  "settleWorkerAskRelayByAttentionItem",
+  "clearHumanTurns",
+]);
+
+function isStoreReceiver(expr, sf) {
+  const clean = unwrapExpr(expr);
+  if (!clean) return false;
+  if (ts.isIdentifier(clean)) return clean.text === "store";
+  if (ts.isPropertyAccessExpression(clean)) return clean.name.text === "store";
+  const raw = clean.getText(sf).trim();
+  return raw === "store" || raw.endsWith(".store");
+}
+
+function isLiveHandlesReceiver(expr, sf) {
+  const clean = unwrapExpr(expr);
+  if (!clean) return false;
+  if (ts.isIdentifier(clean)) return clean.text === "liveHandles";
+  if (ts.isPropertyAccessExpression(clean)) return clean.name.text === "liveHandles";
+  const raw = clean.getText(sf).trim();
+  return raw === "liveHandles" || raw.endsWith(".liveHandles");
+}
+
+function checkWorkerLifecycleFanin(relPath, sf) {
+  if (
+    !relPath.startsWith("src/orchestration/") ||
+    !relPath.endsWith(".ts") ||
+    relPath === "src/orchestration/worker-lifecycle.ts"
+  ) {
+    return [];
+  }
+  const violations = [];
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpr(node.expression);
+      const line = lineOf(sf, node.getStart(sf));
+      if (callee && ts.isIdentifier(callee) && LIFECYCLE_EXCLUSIVE_PRIMITIVES.has(callee.text)) {
+        violations.push({
+          rule: "WORKER_LIFECYCLE_FANIN",
+          file: relPath,
+          line,
+          message: `Direct call to lifecycle primitive \`${callee.text}(...)\` in ${relPath} bypasses unified worker lifecycle cleanup. Fix: route through \`WORKER_LIFECYCLE_POLICIES\` / helpers in \`src/orchestration/worker-lifecycle.ts\`.`,
+        });
+      } else if (callee && ts.isPropertyAccessExpression(callee)) {
+        const name = callee.name.text;
+        if (LIFECYCLE_EXCLUSIVE_PRIMITIVES.has(name)) {
+          violations.push({
+            rule: "WORKER_LIFECYCLE_FANIN",
+            file: relPath,
+            line,
+            message: `Direct call to lifecycle primitive \`.${name}(...)\` in ${relPath} bypasses unified worker lifecycle cleanup. Fix: route through \`WORKER_LIFECYCLE_POLICIES\` / helpers in \`src/orchestration/worker-lifecycle.ts\`.`,
+          });
+        } else if (name === "dismissCoworker" && isStoreReceiver(callee.expression, sf)) {
+          violations.push({
+            rule: "WORKER_LIFECYCLE_FANIN",
+            file: relPath,
+            line,
+            message: `Direct \`store.dismissCoworker(...)\` call in ${relPath} bypasses unified coworker teardown invariants (child subagent cascade, snapshot drop, attention dismissal, SkillSessionManager release). Fix: call \`teardownCoworkerLifecycleOp(...)\` in \`src/orchestration/worker-lifecycle.ts\`.`,
+          });
+        } else if (
+          name === "abort" &&
+          relPath !== "src/orchestration/effect-interpreter.ts" &&
+          isLiveHandlesReceiver(callee.expression, sf)
+        ) {
+          violations.push({
+            rule: "WORKER_LIFECYCLE_FANIN",
+            file: relPath,
+            line,
+            message: `Direct \`liveHandles.abort(...)\` call in ${relPath} bypasses unified post-commit lifecycle fencing. Fix: route worker/workflow aborts through \`flushWorkerLifecyclePostCommit(...)\` in \`src/orchestration/worker-lifecycle.ts\` (or emit a \`KernelEffect\` \`abort_live_handle\`).`,
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
 function auditSourceFile(relPath, sf, checker) {
   return [
     ...checkTransportRoundTrip(relPath, sf),
@@ -1201,6 +1283,7 @@ function auditSourceFile(relPath, sf, checker) {
     ...checkFloatingAsyncCalls(relPath, sf, checker),
     ...checkNoMockInSrc(relPath, sf),
     ...checkNoJsonStateMutation(relPath, sf),
+    ...checkWorkerLifecycleFanin(relPath, sf),
   ];
 }
 
@@ -1369,6 +1452,27 @@ function runSelfTests() {
         }
       `,
     },
+    {
+      name: "WORKER_LIFECYCLE_FANIN catches direct resetWorkerExecutionInTx outside worker-lifecycle.ts",
+      file: "src/orchestration/desk-actions.ts",
+      expectedRule: "WORKER_LIFECYCLE_FANIN",
+      code: `
+        export function adHocReset(ctx: any, wid: string) {
+          ctx.store.resetWorkerExecutionInTx(wid, { nextWorkerState: "paused" });
+        }
+      `,
+    },
+    {
+      name: "WORKER_LIFECYCLE_FANIN catches direct store.dismissCoworker and liveHandles.abort outside worker-lifecycle.ts",
+      file: "src/orchestration/checkpoint-fork-operations.ts",
+      expectedRule: "WORKER_LIFECYCLE_FANIN",
+      code: `
+        export function adHocDiscard(ctx: any, wid: string) {
+          ctx.store.dismissCoworker(wid);
+          ctx.liveHandles.abort(wid, new Error("ad_hoc"));
+        }
+      `,
+    },
   ];
 
   for (const tc of negativeCases) {
@@ -1473,6 +1577,27 @@ function runSelfTests() {
         }
       `,
     },
+    {
+      name: "WORKER_LIFECYCLE_FANIN allows canonical primitives inside worker-lifecycle.ts and effect-interpreter.ts",
+      file: "src/orchestration/worker-lifecycle.ts",
+      code: `
+        export function canonicalTeardown(ctx: any, wid: string) {
+          ctx.store.resetWorkerExecutionInTx(wid, { clearQueuedHumanTurns: true });
+          ctx.store.dismissCoworker(wid);
+          ctx.liveHandles.abort(wid, new Error("canonical"));
+        }
+      `,
+    },
+    {
+      name: "WORKER_LIFECYCLE_FANIN allows handlers.dismissCoworker forwarding and liveHandles.abortAll",
+      file: "src/orchestration/role-tool-bindings.ts",
+      code: `
+        export function bindHandlers(handlers: any, liveHandles: any, raw: unknown) {
+          liveHandles.abortAll(new Error("shutdown"));
+          return handlers.dismissCoworker?.(raw);
+        }
+      `,
+    },
   ];
 
   for (const tc of positiveCases) {
@@ -1524,6 +1649,6 @@ if (allViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC, NO_JSON_STATE_MUTATION)`,
+    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN)`,
   );
 }

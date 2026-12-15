@@ -13,14 +13,10 @@ import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { prepareCheckpointDiffAssets, snapshotBaselineBlobs } from "../state/checkpoints.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { materializeCowSandbox, persistSandboxBlobs } from "../state/workspace-stage.js";
-import { stopWorkerOp } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { reconcileTopicMemoryWatermarkOp } from "./memory-compaction-runner.js";
-import {
-  dropSnapshotSubtreeOp,
-  refreshSnapshotStateOp,
-  teardownSandboxDirsSafe,
-} from "./snapshot-operations.js";
+import { refreshSnapshotStateOp, teardownSandboxDirsSafe } from "./snapshot-operations.js";
+import { teardownCoworkerLifecycleOp } from "./worker-lifecycle.js";
 
 export interface ForkCheckpointInput {
   readonly checkpointId: string;
@@ -375,47 +371,19 @@ export function discardForkOp(
   | { status: 200; data: DeskDiscardForkResponse }
   | { status: 404; code: "worker_not_found" }
   | { status: 409; code: "fork_not_active" } {
-  const checked = ctx.store.transaction(() => {
-    const worker = ctx.store.getWorkerSession(input.workerId);
-    if (worker?.sessionKind !== "coworker") {
-      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
-    }
-    if (!worker.activeSnapshotId) {
-      return { ok: false as const, status: 409 as const, code: "fork_not_active" as const };
-    }
-    return {
-      ok: true as const,
-      worker,
-      snapshotId: worker.activeSnapshotId,
-      isRunning: worker.workerState === "running" || Boolean(ctx.store.getActiveRunId(worker.id)),
-    };
-  }, "BEGIN");
-  if (!checked.ok) {
-    return checked.status === 409
-      ? { status: 409, code: checked.code }
-      : { status: 404, code: checked.code };
-  }
-
-  if (checked.isRunning) {
-    stopWorkerOp(ctx, checked.worker.id, { allowPreemptHuman: true });
-  }
-  const dropped = dropSnapshotSubtreeOp(ctx, checked.snapshotId);
-  const dismissed =
-    ctx.store.transaction(() => ctx.store.dismissCoworker(checked.worker.id)) ?? checked.worker;
-
-  ctx.emitUpdate("worker_updated", {
-    topicId: dismissed.topicId,
-    threadId: dismissed.id,
-    workerSessionId: dismissed.id,
+  const res = teardownCoworkerLifecycleOp(ctx, {
+    workerId: input.workerId,
+    reason: "discard_fork",
+    requireActiveFork: true,
   });
-
+  if (res.status !== 200) return res;
   return {
     status: 200,
     data: {
       discarded: true,
-      workerSession: dismissed,
-      droppedSnapshotIds: dropped.ok ? [...dropped.droppedIds] : [checked.snapshotId],
-      droppedMemories: dropped.ok ? dropped.droppedMemories : 0,
+      workerSession: res.workerSession,
+      droppedSnapshotIds: res.droppedSnapshotIds,
+      droppedMemories: res.droppedMemories,
     },
   };
 }

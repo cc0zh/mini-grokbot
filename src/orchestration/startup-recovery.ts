@@ -3,6 +3,7 @@ import path from "node:path";
 import { type DeskQueuedUpdate, workerReceiptSchema } from "../contracts/index.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
+import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
 import { reconcileRunningWorkflowsOnStartupInTx } from "./workflow-runner.js";
 
 function cleanupOrphanRewindStages(workspaces: readonly (string | null)[]): void {
@@ -31,10 +32,7 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
   let workspacePaths: Array<string | null> = [];
   let workflowSandboxDirs: string[] = [];
   ctx.store.transaction(() => {
-    for (const controlThreadId of ctx.store.failOrphanControlRuns()) {
-      ctx.store.mailbox.bumpThreadEpoch(controlThreadId);
-    }
-    ctx.store.mailbox.clearHumanTurns();
+    reconcileStartupControlPlaneInTx(ctx.store);
     const wfReconciled = reconcileRunningWorkflowsOnStartupInTx(ctx.store);
     workflowSandboxDirs = wfReconciled.sandboxDirs;
     workspacePaths = ctx.store.listTopics().map((t) => t.workspacePath);
@@ -43,9 +41,7 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
       .filter((o) => !wfReconciled.handledWorkerIds.has(o.worker.id));
     if (orphans.length === 0) return;
     for (const orphan of orphans) {
-      ctx.store.resetWorkerExecutionInTx(orphan.worker.id, {
-        failRunningReason: "interrupted",
-      });
+      applyWorkerLifecycleInTx(ctx.store, orphan.worker.id, "startup_orphan");
       const summary = `服务重启导致「${orphan.topicTitle}」后台任务中断，已安全收口，请确认是否重派。`;
       const receipt = workerReceiptSchema.parse({
         status: "interrupted",
