@@ -16,7 +16,6 @@ import { TurnKernel } from "../../../dist/governance/turn-kernel.js";
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
 import { dispatchWorker } from "../../../dist/orchestration/desk-actions.js";
 import { RunWatchdog } from "../../../dist/orchestration/run-watchdog.js";
-import { mergeEnrichedReceipt } from "../../../dist/orchestration/session-checkpoint.js";
 import {
   formatInheritedFileReadsBlock,
   INHERITED_READS_MAX_CHARS,
@@ -720,49 +719,84 @@ function verifyVerificationStatusAndParallelLoopInvariants() {
   });
   assert.equal(failedOutcome.verificationStatus, "failed");
 
-  const mergedFailed = mergeEnrichedReceipt(
-    {
-      status: "done",
-      summary: "edited app.ts",
-      verification: "npm test: failed (exit 1)",
-      verificationStatus: "failed",
-    },
-    ["src/app.ts"],
-  );
-  assert.equal(mergedFailed.verificationStatus, "failed");
-  assert(
-    Boolean(mergedFailed.unverified),
-    "non-empty verification text must not clear failed unverified",
-  );
-
-  const mergedUnverifiedText = mergeEnrichedReceipt(
-    {
-      status: "done",
-      summary: "edited app.ts",
-      verification: "node -v: ok (exit 0)",
-      verificationStatus: "unverified",
-    },
-    ["src/app.ts"],
-  );
-  assert.equal(mergedUnverifiedText.verificationStatus, "unverified");
-  assert(Boolean(mergedUnverifiedText.unverified), "probe text must not wipe unverified state");
-
-  const followUp = SettlementPolicy.evaluateEmpiricalFollowUp({
+  const facts = {
     enforceEmpiricalVerification: true,
     isHumanTurn: false,
     isTopLevelSession: true,
     isWorkflowNode: false,
     hasActiveChildSubagents: false,
     canRunProjectExec: true,
-    hasAskRequest: false,
-    receiptStatus: mergedFailed.status,
-    verificationStatus: mergedFailed.verificationStatus,
-    unverified: mergedFailed.unverified,
-    changedFiles: mergedFailed.changedFiles,
     empiricalFollowUpAttempt: 0,
-  });
-  assert.equal(followUp.shouldFollowUp, true);
-  assert(followUp.followUpPrompt.includes("run_project_script"));
+    agentType: "worker",
+    prior: null,
+    emitParentNoticeOnDelegatedEnd: true,
+    usedRetries: 0,
+    maxRetries: 2,
+    maxVerificationRetries: 2,
+    okToolCount: 0,
+    anomalies: [],
+  };
+  const decide = (scriptRuns, overrides = {}, verificationNotes = []) =>
+    SettlementPolicy.settle(
+      {
+        topicTitle: "example",
+        status: "completed",
+        finalTurnText: "全部通过",
+        lastAnyTurnText: "",
+        errorMessage: null,
+        diffPaths: ["src/app.ts"],
+        evidence: {
+          changedFiles: [],
+          askRequest: null,
+          dispatchedWorkers: [],
+          verificationNotes,
+          scriptRuns,
+        },
+      },
+      { ...facts, ...overrides },
+    );
+  const fail = { command: "npm", args: ["test"], ok: false, exitCode: 1, timedOut: false };
+  const pass = { ...fail, ok: true, exitCode: 0 };
+  const probe = { ...pass, command: "node", args: ["-v"] };
+  const first = decide([fail, probe]);
+  const mergedFailed = first.receipt;
+  assert.deepEqual(mergedFailed.changedFiles, ["src/app.ts"]);
+  assert.equal(mergedFailed.verificationStatus, "failed");
+  assert.match(mergedFailed.verification, /^最近验证未通过/);
+  assert.equal(first.markTaskDone, false);
+  assert.equal(first.callbackRetryBudget, 0);
+  assert(
+    first.followUp.shouldFollowUp && first.followUp.followUpPrompt.includes("run_project_script"),
+  );
+  assert(decide([]).followUp.shouldFollowUp, "checkpoint-only changes must trigger verification");
+  const probeOnly = decide([probe]);
+  assert.equal(probeOnly.receipt.verificationStatus, "unverified");
+  assert(probeOnly.receipt.unverified);
+  const continuation = { empiricalFollowUpAttempt: 1, prior: mergedFailed };
+  for (const runs of [[], [probe], [fail, probe]]) {
+    const final = decide(runs, continuation);
+    assert.equal(final.receipt.status, "error");
+    assert.equal(final.receipt.blocker, "verification_failed");
+    assert.equal(final.receipt.verificationStatus, "failed");
+    assert.match(final.receipt.summary, /最近验证未通过.*npm test/);
+    assert.equal(final.replyText, final.receipt.summary);
+    assert.equal(final.markTaskDone, false);
+    assert.equal(final.followUp.shouldFollowUp, false);
+    assert.equal(final.callbackRetryBudget, 1);
+  }
+  assert.equal(decide([], { ...continuation, usedRetries: 2 }).callbackRetryBudget, 0);
+  assert.equal(decide([], { prior: mergedFailed }).receipt.verificationStatus, "unverified");
+  for (const decision of [
+    decide([pass, probe], continuation),
+    decide([], continuation, ["npm test: ok (exit 0)", "node -v: failed (exit 1)"]),
+  ]) {
+    assert.equal(decision.receipt.status, "done");
+    assert.equal(decision.receipt.verificationStatus, "passed");
+    assert.match(decision.receipt.verification, /^最终验证通过 \(npm test/);
+    assert.equal(decision.markTaskDone, true);
+    assert.equal(decision.callbackRetryBudget, 0);
+    assert.equal(decision.receipt.unverified, undefined);
+  }
 
   assert.equal(
     SettlementPolicy.computeCompletionRetryBudget({

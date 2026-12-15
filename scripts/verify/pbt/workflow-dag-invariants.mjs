@@ -83,6 +83,62 @@ function pickOne(rng, items) {
 }
 
 function verifyStaticDagAndTerminationInvariants() {
+  const task = makeTaskNode("start", "start");
+  const gate = makeVerifyNode("gate", "gate", { kind: "files_exist", paths: ["a.txt"] });
+  const joinNode = makeJoinNode("join", "join", "auto_disjoint_merge");
+  const blueprint = {
+    id: "lifecycle",
+    title: "Lifecycle",
+    entryNodeId: "start",
+    nodes: [task, gate],
+    edges: [{ kind: "next", edgeId: "go", fromNodeId: "start", toNodeId: "gate" }],
+  };
+  for (const route of ["entry", "next", "loop", "fork", "resume"]) {
+    const schedule = (node) => WorkflowKernel.scheduleNode(node, route, "main", "saved").kind;
+    assert.equal(schedule(task), "dispatch_task_node");
+    assert.equal(schedule(gate), route === "fork" ? "fail_run" : "run_host_verify");
+    assert.equal(schedule(joinNode), route === "next" ? "evaluate_join" : "fail_run");
+  }
+  assert.equal(
+    WorkflowKernel.validateBlueprint({
+      ...blueprint,
+      entryNodeId: "join",
+      nodes: [joinNode],
+      edges: [],
+    }).ok,
+    false,
+  );
+  for (const status of ["pending", "running"]) {
+    const run = {
+      id: "example",
+      blueprint,
+      status: "running",
+      rootSnapshotId: "root",
+      nodeStates: {
+        start: { nodeId: "start", branchKey: "main", status: "passed", snapshotId: "saved" },
+        gate: { nodeId: "gate", branchKey: "main", status, snapshotId: "saved" },
+      },
+    };
+    for (const reason of ["stopped_by_user", "service_restarted"]) {
+      const transition = WorkflowKernel.interruptWorkflow(run, reason, NOW_ISO);
+      const stopped = reason === "stopped_by_user";
+      assert.equal(run.nodeStates.gate.status, status);
+      assert.equal(transition.patch.status, stopped ? "cancelled" : "failed");
+      assert.equal(transition.patch.nodeStates.gate.errorMessage, reason);
+      assert.equal(transition.patch.nodeStates.start.status, "passed");
+      assert.deepEqual([...transition.retainedSnapshotIds], stopped ? [] : ["saved"]);
+      const interrupted = { ...run, ...transition.patch };
+      assert.equal(WorkflowKernel.resumeWorkflow(interrupted, new Set(["root"]), NOW_ISO), null);
+      const resumed = WorkflowKernel.resumeWorkflow(interrupted, new Set(["saved"]), NOW_ISO);
+      if (stopped) assert.equal(resumed, null);
+      else {
+        assert.equal(resumed.patch.nodeStates.gate.status, "pending");
+        assert.deepEqual(resumed.effects, [
+          { kind: "run_host_verify", nodeId: "gate", branchKey: "main", snapshotId: "saved" },
+        ]);
+      }
+    }
+  }
   runProperty(
     "workflow-static-dag-non-loop-cycles-rejected",
     24,

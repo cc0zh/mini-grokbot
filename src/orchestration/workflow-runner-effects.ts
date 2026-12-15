@@ -158,10 +158,12 @@ function ensureTaskSnapshot(
   branchKey: string,
   incomingSnapshotId: string | null,
 ): string | null {
-  const baseSnapId = incomingSnapshotId ?? run.rootSnapshotId;
+  const baseSnapId = incomingSnapshotId;
+  if (!baseSnapId) return null;
   const existing = ctx.store.transaction(() => ctx.store.snapshots.getById(baseSnapId), "BEGIN");
+  if (!existing || existing.status === "dropped") return null;
   const needsCowFork =
-    node.sandboxMode !== "readonly_shared" && existing?.sandboxMode !== "cow_isolated";
+    node.sandboxMode !== "readonly_shared" && existing.sandboxMode !== "cow_isolated";
   if (!needsCowFork) return baseSnapId;
   const forked = forkSnapshotOp(ctx, {
     topicId: run.topicId,
@@ -181,9 +183,19 @@ function dispatchTaskNodeEffect(
   const node = run.blueprint.nodes.find(
     (n): n is WorkflowTaskNode => n.kind === "task" && n.nodeId === effect.nodeId,
   );
-  if (!node) return;
+  if (!node) {
+    finalizeRunStatusEffect(ctx, run, "failed", releaseWorkflowRunController, {
+      reason: "missing_task_node",
+    });
+    return;
+  }
   const snapshotId = ensureTaskSnapshot(ctx, run, node, effect.branchKey, effect.snapshotId);
-  if (!snapshotId) return;
+  if (!snapshotId) {
+    finalizeRunStatusEffect(ctx, run, "failed", releaseWorkflowRunController, {
+      reason: "missing_task_snapshot",
+    });
+    return;
+  }
 
   const key = WorkflowKernel.makeNodeStateKey(node.nodeId, effect.branchKey);
   const prevNodeState = run.nodeStates[key];
@@ -477,11 +489,14 @@ async function runHostVerifyGateEffect(
   const gateNode = run.blueprint.nodes.find(
     (n): n is WorkflowVerifyGateNode => n.kind === "verify_gate" && n.nodeId === effect.nodeId,
   );
-  if (!gateNode || signal.aborted) return [];
+  if (signal.aborted) return [];
+  if (!gateNode || !effect.snapshotId)
+    return [{ kind: "fail_run", reason: "missing_verify_input" }];
 
-  const snapId = effect.snapshotId ?? run.rootSnapshotId;
+  const snapId = effect.snapshotId;
   const refreshed = refreshSnapshotStateOp(ctx, snapId);
-  if (!refreshed.ok) return [];
+  if (!refreshed.ok || refreshed.snapshot.status === "dropped")
+    return [{ kind: "fail_run", reason: "missing_verify_snapshot" }];
 
   const workerInfo = resolveBranchWorkerForVerify(ctx, run, effect.branchKey, refreshed.snapshot);
   const workerReceipt = ctx.store.transaction(
@@ -608,29 +623,29 @@ function forkSnapshotsEffect(
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "fork_snapshots" }>,
 ): WorkflowEffect[] {
+  if (!effect.fromSnapshotId) return [{ kind: "fail_run", reason: "missing_fork_snapshot" }];
   const dispatched: WorkflowEffect[] = [];
   for (const br of effect.branches) {
     const targetNode = run.blueprint.nodes.find((n) => n.nodeId === br.targetNodeId);
-    const mode =
-      targetNode?.kind === "task" && targetNode.sandboxMode === "readonly_shared"
-        ? "readonly_shared"
-        : "cow_isolated";
+    const scheduled = WorkflowKernel.scheduleNode(
+      targetNode,
+      "fork",
+      br.branchKey,
+      effect.fromSnapshotId,
+      br.promptOverride,
+    );
+    if (scheduled.kind !== "dispatch_task_node" || targetNode?.kind !== "task")
+      return [{ kind: "fail_run", reason: "invalid_fork_target" }];
+    const mode = targetNode.sandboxMode ?? "cow_isolated";
     const forked = forkSnapshotOp(ctx, {
       topicId: run.topicId,
-      parentSnapshotId: effect.fromSnapshotId ?? run.rootSnapshotId,
+      parentSnapshotId: effect.fromSnapshotId,
       branchKey: br.branchKey,
       sandboxMode: mode,
       workflowRunId: run.id,
     });
-    if (forked.ok) {
-      dispatched.push({
-        kind: "dispatch_task_node",
-        nodeId: br.targetNodeId,
-        branchKey: br.branchKey,
-        snapshotId: forked.snapshot.id,
-        ...(br.promptOverride !== undefined ? { promptOverride: br.promptOverride } : {}),
-      });
-    }
+    if (!forked.ok) return [{ kind: "fail_run", reason: forked.code }];
+    dispatched.push({ ...scheduled, snapshotId: forked.snapshot.id });
   }
   return dispatched;
 }
@@ -643,7 +658,7 @@ function evaluateJoinEffect(
   const joinNode = run.blueprint.nodes.find(
     (n): n is WorkflowJoinNode => n.kind === "join" && n.nodeId === effect.nodeId,
   );
-  if (!joinNode) return [];
+  if (!joinNode) return [{ kind: "fail_run", reason: "missing_join_node" }];
   const { branches, workspacePath, baseManifest } = collectJoinBranchResults(ctx, run);
   const liveManifest = workspacePath ? scanWorkspaceManifest(workspacePath) : {};
   const hasDownstreamEdge = run.blueprint.edges.some(

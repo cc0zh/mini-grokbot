@@ -82,6 +82,7 @@ export default async function verifyMagpieRuntimeHardening() {
   const state = {
     verifWorkerId: null,
     verifDispatches: 0,
+    followUps: [],
     loopSteerObservedBeforeTurn4: false,
     loopLlmTurns: 0,
     winCwdRejectedInvalidPath: false,
@@ -427,6 +428,18 @@ export default async function verifyMagpieRuntimeHardening() {
         await sseText(res, "已修改并运行测试脚本，当前输出供审阅。", { model });
         return;
       }
+      if (lastUserText.includes("系统实证收口提示")) {
+        const probe = state.verifDispatches === 2;
+        state.followUps.push(probe ? "probe" : "text");
+        if (probe)
+          await sseToolCalls(
+            res,
+            [{ name: "run_project_script", arguments: { command: "node", args: ["-v"] } }],
+            { model },
+          );
+        else await sseText(res, "验证通过，任务已完成。", { model });
+        return;
+      }
       await sseToolCalls(
         res,
         [
@@ -741,6 +754,9 @@ export default async function verifyMagpieRuntimeHardening() {
     assert.equal(verifSettled.lastReceipt?.status, "error");
     assert.equal(verifSettled.lastReceipt?.verificationStatus, "failed");
     assert.equal(verifSettled.lastReceipt?.blocker, "verification_failed");
+    assert.deepEqual(state.followUps, ["text", "probe", "text"]);
+    assert.match(verifSettled.lastReceipt.summary, /最近验证未通过.*check-fail/);
+    assert.match(verifSettled.lastReceipt.verification, /check-fail/);
     assert(Boolean(verifSettled.lastReceipt?.unverified));
     assert.equal(state.verifDispatches, 3, "initial dispatch + k=2 retries = 3 dispatches");
 

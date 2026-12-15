@@ -69,6 +69,12 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
   }
 
   // Seed wsSeed for mid-turn CAS Read-Set Seeding
+  // The parent edit can trigger the same npm test callback as the other workspaces.
+  await writeFile(
+    join(wsSeed, "package.json"),
+    JSON.stringify({ scripts: { test: "node --check stale.mjs" } }),
+    "utf8",
+  );
   await writeFile(
     join(wsSeed, "fresh.mjs"),
     'export const FRESH_MARKER = "fresh_cas_slice_v1";\n',

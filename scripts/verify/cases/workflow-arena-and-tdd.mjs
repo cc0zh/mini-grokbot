@@ -182,6 +182,7 @@ export default async function verifyWorkflowArenaAndTdd() {
     criticReviewToolNames: null,
     criticReviewMessageCount: 0,
     resumeStep1Calls: 0,
+    restartHanging: false,
     resumeStep2Calls: 0,
     resumeStep2ReadContent: "",
     secretaryPromptTexts: [],
@@ -245,7 +246,12 @@ export default async function verifyWorkflowArenaAndTdd() {
       await sseText(res, "步骤1已落沙箱。", { model });
       return;
     }
-    if (lastUser.includes("TAG_RESUME_STEP2")) {
+    if (lastUser.includes("TAG_RESTART_STEP2") && !captured.restartHanging) {
+      captured.restartHanging = true;
+      sseHang(req, res, 30_000);
+      return;
+    }
+    if (lastUser.includes("TAG_RESUME_STEP2") || lastUser.includes("TAG_RESTART_STEP2")) {
       if (!afterTool) {
         captured.resumeStep2Calls += 1;
         if (captured.resumeStep2Calls === 1) {
@@ -266,7 +272,7 @@ export default async function verifyWorkflowArenaAndTdd() {
         );
         return;
       }
-      captured.resumeStep2ReadContent = JSON.stringify(messages);
+      captured.resumeStep2ReadContent = JSON.stringify(messages.filter((m) => m.role === "tool"));
       await sseText(res, "步骤2续跑成功并复用步骤1快照。", { model });
       return;
     }
@@ -1034,6 +1040,19 @@ export default async function verifyWorkflowArenaAndTdd() {
       ],
     };
 
+    const countRuns = () => db.prepare("SELECT COUNT(*) AS n FROM workflow_runs").get().n;
+    const runsBefore = countRuns();
+    const badFork = structuredClone(postMergeBlueprint);
+    badFork.edges[0].branches[0].targetNodeId = "verify_a";
+    for (const blueprint of [{ ...postMergeBlueprint, entryNodeId: "join_merged" }, badFork]) {
+      const rejected = await api("/api/v1/desk/actions", {
+        method: "POST",
+        body: { action: "dispatch_workflow", topicId: topicMerged.id, blueprint },
+      });
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.body.error.code, "invalid_request");
+      assert.equal(countRuns(), runsBefore);
+    }
     const mergedDispatch = await api("/api/v1/desk/actions", {
       method: "POST",
       body: {
@@ -1589,46 +1608,47 @@ export default async function verifyWorkflowArenaAndTdd() {
     );
 
     // (d) resume_workflow continues failed workflow from succeeded node snapshot without re-running step 1
+    const resumeBlueprint = {
+      id: "resume-two-step",
+      title: "断点续跑验证流",
+      entryNodeId: "step1",
+      autoPromoteOnVerify: true,
+      nodes: [
+        {
+          kind: "task",
+          nodeId: "step1",
+          title: "首步落快照",
+          agentType: "worker",
+          sandboxMode: "cow_isolated",
+          promptTemplate: "TAG_RESUME_STEP1",
+        },
+        {
+          kind: "task",
+          nodeId: "step2",
+          title: "次步续跑",
+          agentType: "worker",
+          sandboxMode: "cow_isolated",
+          promptTemplate: "TAG_RESUME_STEP2",
+        },
+        {
+          kind: "verify_gate",
+          nodeId: "verify_step2",
+          title: "续跑实证",
+          gate: { kind: "files_exist", paths: ["src/step2.txt"] },
+          onFail: "escalate",
+        },
+      ],
+      edges: [
+        { kind: "next", edgeId: "e12", fromNodeId: "step1", toNodeId: "step2" },
+        { kind: "next", edgeId: "e2v", fromNodeId: "step2", toNodeId: "verify_step2" },
+      ],
+    };
     const resumeDispatch = await api("/api/v1/desk/actions", {
       method: "POST",
       body: {
         action: "dispatch_workflow",
         topicId: topicShadow.id,
-        blueprint: {
-          id: "resume-two-step",
-          title: "断点续跑验证流",
-          entryNodeId: "step1",
-          autoPromoteOnVerify: true,
-          nodes: [
-            {
-              kind: "task",
-              nodeId: "step1",
-              title: "首步落快照",
-              agentType: "worker",
-              sandboxMode: "cow_isolated",
-              promptTemplate: "TAG_RESUME_STEP1",
-            },
-            {
-              kind: "task",
-              nodeId: "step2",
-              title: "次步续跑",
-              agentType: "worker",
-              sandboxMode: "cow_isolated",
-              promptTemplate: "TAG_RESUME_STEP2",
-            },
-            {
-              kind: "verify_gate",
-              nodeId: "verify_step2",
-              title: "续跑实证",
-              gate: { kind: "files_exist", paths: ["src/step2.txt"] },
-              onFail: "escalate",
-            },
-          ],
-          edges: [
-            { kind: "next", edgeId: "e12", fromNodeId: "step1", toNodeId: "step2" },
-            { kind: "next", edgeId: "e2v", fromNodeId: "step2", toNodeId: "verify_step2" },
-          ],
-        },
+        blueprint: resumeBlueprint,
       },
     });
     assert.equal(resumeDispatch.status, 200);
@@ -1670,6 +1690,15 @@ export default async function verifyWorkflowArenaAndTdd() {
     // =========================================================================
     // 4. Startup Crash Recovery over SQLite with an in-progress workflow_runs row
     // =========================================================================
+    const restartBlueprint = structuredClone(resumeBlueprint);
+    restartBlueprint.nodes[1].promptTemplate = "TAG_RESTART_STEP2";
+    const persisted = await api("/api/v1/desk/actions", {
+      method: "POST",
+      body: { action: "dispatch_workflow", topicId: topicCrash.id, blueprint: restartBlueprint },
+    });
+    assert.equal(persisted.status, 200);
+    const savedRunId = persisted.body.workflowRun.id;
+    await pollUntil("step2 suspended after successful step1", () => captured.restartHanging);
     const crashDispatch = await api("/api/v1/desk/actions", {
       method: "POST",
       body: {
@@ -1755,6 +1784,48 @@ export default async function verifyWorkflowArenaAndTdd() {
       0,
       "no active orphan snapshots may remain after startup recovery",
     );
+    const resumeAfterRestart = (workflowRunId) =>
+      api2("/api/v1/desk/actions", {
+        method: "POST",
+        body: { action: "resume_workflow", workflowRunId },
+      });
+    const missing = await resumeAfterRestart(crashRunId);
+    assert.equal(missing.status, 409);
+    assert.equal(missing.body.error.code, "workflow_invalid_state");
+    assert.equal(
+      db.prepare("SELECT status FROM workflow_runs WHERE id=?").get(crashRunId).status,
+      "failed",
+    );
+    const readStates = () =>
+      JSON.parse(
+        db.prepare("SELECT node_states_json FROM workflow_runs WHERE id=?").get(savedRunId)
+          .node_states_json,
+      );
+    const savedStates = readStates();
+    assert.equal(savedStates.step1.status, "passed");
+    assert.equal(savedStates.step2.errorMessage, "service_restarted");
+    const saved = db
+      .prepare("SELECT status,sandbox_rel_dir FROM snapshots WHERE id=?")
+      .get(savedStates.step1.snapshotId);
+    assert.notEqual(saved.status, "dropped");
+    assert.equal(
+      await readFile(join(saved.sandbox_rel_dir, "src", "step1.txt"), "utf8"),
+      "STEP1_SAVED\n",
+    );
+    assert(!existsSync(join(wsCrash, "src", "step1.txt")));
+    captured.resumeStep2ReadContent = "";
+    const restarted = await resumeAfterRestart(savedRunId);
+    assert.equal(restarted.status, 200);
+    await pollUntil(
+      "completion from retained sandbox",
+      () =>
+        db.prepare("SELECT status FROM workflow_runs WHERE id=?").get(savedRunId).status ===
+        "completed",
+    );
+    assert.equal(captured.resumeStep1Calls, 2, "step1 must not run again after restart");
+    assert.equal(readStates().step2.snapshotId, savedStates.step1.snapshotId);
+    assert.match(captured.resumeStep2ReadContent, /STEP1_SAVED/);
+    assert.equal(await readFile(join(wsCrash, "src", "step2.txt"), "utf8"), "STEP2_RESUMED\n");
   } finally {
     db?.close();
     service?.close();

@@ -1,247 +1,30 @@
-import type {
-  AgentType,
-  ObservedScriptRun,
-  VerificationStatus,
-  WorkerReceiptStatus,
+import {
+  type AgentType,
+  type EmpiricalTurnEvidence,
+  MAX_WORKER_RECEIPT_SUMMARY,
+  type SessionLoopTerminalStatus,
+  type VerificationStatus,
+  type WorkerReceipt,
+  type WorkerReceiptStatus,
+  workerReceiptSchema,
 } from "../contracts/index.js";
+import { FailurePolicy } from "./execution-policies.js";
+import { sanitizePlainText } from "./receipt-text.js";
+import {
+  hasExecutableOrConfigChanges,
+  isProseOnlyPath,
+  isSubstantiveVerificationCommand,
+  resolveVerificationOutcome,
+} from "./verification-evidence.js";
 
 export const DEFAULT_VERIFICATION_RETRY_BUDGET = 2;
 export const MAX_VERIFICATION_RETRY_BUDGET = 3;
 
-const PROSE_ONLY_EXTS = new Set([".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc"]);
-const PROSE_ONLY_BASENAMES = new Set([
-  "readme",
-  "license",
-  "licence",
-  "notice",
-  "changelog",
-  "authors",
-  "todo",
-  "notes",
-]);
 const RETRYABLE_COMPLETION_BLOCKERS = new Set([
   "model_output_truncated",
   "llm_turn_budget_exceeded",
   "tool_call_budget_exceeded",
 ]);
-const TRIVIAL_PROBE_COMMANDS = new Set([
-  "echo",
-  "printf",
-  "pwd",
-  "ls",
-  "dir",
-  "cat",
-  "type",
-  "head",
-  "tail",
-  "which",
-  "where",
-  "whoami",
-  "env",
-  "printenv",
-  "true",
-  "hostname",
-  "date",
-  "uname",
-  "ver",
-]);
-const VERSION_HELP_TOKENS = new Set(["-v", "--version", "version", "-h", "--help", "help"]);
-const READONLY_GIT_SUBS = new Set([
-  "status",
-  "diff",
-  "log",
-  "branch",
-  "show",
-  "rev-parse",
-  "describe",
-  "ls-files",
-  "remote",
-  "config",
-  "tag",
-]);
-const READONLY_PM_SUBS = new Set([
-  "ls",
-  "list",
-  "view",
-  "info",
-  "whoami",
-  "config",
-  "root",
-  "bin",
-  "prefix",
-  "outdated",
-  "why",
-]);
-const NODE_ASSERTIVE_RE = /\b(?:assert|test|expect|require|import|throw|exitCode|exit)\b/i;
-
-function isProseOnlyPath(rawPath: string): boolean {
-  const norm = rawPath.replaceAll("\\", "/").trim();
-  if (!norm) return true;
-  const slashIdx = norm.lastIndexOf("/");
-  const base = (slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm).toLowerCase();
-  const dotIdx = base.lastIndexOf(".");
-  if (dotIdx <= 0) return PROSE_ONLY_BASENAMES.has(base);
-  return PROSE_ONLY_EXTS.has(base.slice(dotIdx));
-}
-
-function hasExecutableOrConfigChanges(changedFiles: readonly string[] | undefined): boolean {
-  if (!changedFiles || changedFiles.length === 0) return false;
-  return changedFiles.some((filePath) => !isProseOnlyPath(filePath));
-}
-
-function normalizeBaseCmd(rawCommand: string): string {
-  const trimmed = rawCommand.replaceAll("\\", "/").trim();
-  const slashIdx = trimmed.lastIndexOf("/");
-  const base = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).toLowerCase();
-  return base.replace(/\.(?:exe|cmd|bat|sh)$/i, "");
-}
-
-function splitCmdAndArgs(
-  command: string,
-  args: readonly string[] = [],
-): { base: string; argv: string[] } {
-  if (args.length > 0) {
-    return { base: normalizeBaseCmd(command), argv: args.map((a) => a.trim()).filter(Boolean) };
-  }
-  const parts = command.trim().split(/\s+/).filter(Boolean);
-  return { base: normalizeBaseCmd(parts[0] ?? ""), argv: parts.slice(1) };
-}
-
-function isTrivialNodeEval(argv: readonly string[]): boolean {
-  if (argv[0] !== "-e" && argv[0] !== "-p") return false;
-  const body = argv.slice(1).join(" ");
-  return !NODE_ASSERTIVE_RE.test(body);
-}
-
-function isSubstantiveVerificationCommand(command: string, args: readonly string[] = []): boolean {
-  const { base, argv } = splitCmdAndArgs(command, args);
-  if (!base || TRIVIAL_PROBE_COMMANDS.has(base)) return false;
-  const nonFlag = argv.filter((a) => !a.startsWith("-"));
-  if (
-    argv.length > 0 &&
-    argv.every((a) => VERSION_HELP_TOKENS.has(a.toLowerCase()) || a === "-V")
-  ) {
-    return false;
-  }
-  const sub = (nonFlag[0] ?? "").toLowerCase();
-  if (sub === "version" || sub === "help") return false;
-  if (base === "git") return Boolean(sub) && !READONLY_GIT_SUBS.has(sub);
-  if (base === "npm" || base === "pnpm" || base === "yarn") {
-    return Boolean(sub) && !READONLY_PM_SUBS.has(sub);
-  }
-  if (base === "node" && isTrivialNodeEval(argv)) return false;
-  return true;
-}
-
-function formatScriptLabel(command: string, args?: readonly string[]): string {
-  const joined = args && args.length > 0 ? `${command.trim()} ${args.join(" ")}` : command;
-  return joined.replace(/\s+/g, " ").trim().slice(0, 60) || "script";
-}
-
-function formatObservedScriptNote(run: ObservedScriptRun): string {
-  const label = formatScriptLabel(run.command, run.args);
-  if (run.ok && run.exitCode === 0 && !run.timedOut && !run.blockedCode) {
-    return `${label}: ok (exit 0)`;
-  }
-  if (run.timedOut) return `${label}: timeout`;
-  if (run.blockedCode) return `${label}: blocked (${run.blockedCode})`;
-  const codeText = typeof run.exitCode === "number" ? String(run.exitCode) : "error";
-  return `${label}: failed (exit ${codeText})`;
-}
-
-function sanitizeDigestText(text: string): string {
-  const stripped = text
-    .replace(/<[a-zA-Z!/][^>]*>/g, "")
-    .replace(/```+/g, "")
-    .replaceAll("\0", "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const chars = [...stripped];
-  return chars.length <= 300 ? stripped : `${chars.slice(0, 299).join("")}…`;
-}
-
-function formatVerificationDigestFromNotes(notes: readonly string[]): string | undefined {
-  if (notes.length === 0) return undefined;
-  if (notes.length === 1) return sanitizeDigestText(notes[0] ?? "");
-  const latest = notes.at(-1) ?? "";
-  const lead = latest.includes(": ok") ? `最终验证通过 (${latest})` : `最近验证未通过 (${latest})`;
-  const history = notes.slice(-5, -1).join("; ");
-  return sanitizeDigestText(`${lead}；前序记录: ${history}`);
-}
-
-function parseNoteParts(note: string): { cmd: string; ok: boolean } {
-  const idx = note.lastIndexOf(": ");
-  const cmd = idx >= 0 ? note.slice(0, idx).trim() : note.trim();
-  const status = idx >= 0 ? note.slice(idx + 2).trim() : "";
-  return { cmd, ok: status.startsWith("ok") };
-}
-
-function resolveOutcomeFromScriptRuns(
-  scriptRuns: readonly ObservedScriptRun[],
-  changedFiles: readonly string[] | undefined,
-): { verificationStatus: VerificationStatus; verification?: string; unverified?: string } {
-  const allNotes = scriptRuns.map(formatObservedScriptNote);
-  const verification = formatVerificationDigestFromNotes(allNotes);
-  const substantive = scriptRuns.filter((r) => isSubstantiveVerificationCommand(r.command, r.args));
-  const latestSub = substantive.at(-1);
-  if (!latestSub) {
-    return {
-      verificationStatus: "unverified",
-      ...(verification ? { verification } : {}),
-      ...(hasExecutableOrConfigChanges(changedFiles) || scriptRuns.length > 0
-        ? { unverified: "仅运行了探针/版本查看命令，尚未执行实质项目验证脚本" }
-        : {}),
-    };
-  }
-  if (latestSub.ok && latestSub.exitCode === 0 && !latestSub.timedOut && !latestSub.blockedCode) {
-    return { verificationStatus: "passed", ...(verification ? { verification } : {}) };
-  }
-  const latestFailNote = formatObservedScriptNote(latestSub);
-  return {
-    verificationStatus: "failed",
-    ...(verification ? { verification } : {}),
-    unverified: sanitizeDigestText(`最近验证未通过 (${latestFailNote})`),
-  };
-}
-
-function resolveVerificationOutcome(input: {
-  readonly scriptRuns?: readonly ObservedScriptRun[] | undefined;
-  readonly verificationNotes?: readonly string[] | undefined;
-  readonly changedFiles?: readonly string[] | undefined;
-}): { verificationStatus: VerificationStatus; verification?: string; unverified?: string } {
-  if (input.scriptRuns && input.scriptRuns.length > 0) {
-    return resolveOutcomeFromScriptRuns(input.scriptRuns, input.changedFiles);
-  }
-  const notes = (input.verificationNotes ?? []).map((n) => n.trim()).filter(Boolean);
-  if (notes.length === 0) {
-    return {
-      verificationStatus: "unverified",
-      ...(hasExecutableOrConfigChanges(input.changedFiles)
-        ? { unverified: "未运行项目脚本验证" }
-        : {}),
-    };
-  }
-  const verification = formatVerificationDigestFromNotes(notes);
-  const substantiveNotes = notes.filter((note) =>
-    isSubstantiveVerificationCommand(parseNoteParts(note).cmd),
-  );
-  const latestSub = substantiveNotes.at(-1);
-  if (!latestSub) {
-    return {
-      verificationStatus: "unverified",
-      ...(verification ? { verification } : {}),
-      unverified: "仅运行了探针/版本查看命令，尚未执行实质项目验证脚本",
-    };
-  }
-  if (parseNoteParts(latestSub).ok) {
-    return { verificationStatus: "passed", ...(verification ? { verification } : {}) };
-  }
-  return {
-    verificationStatus: "failed",
-    ...(verification ? { verification } : {}),
-    unverified: sanitizeDigestText(`最近验证未通过 (${latestSub})`),
-  };
-}
 
 function canAdvanceEmpiricalTurn(input: {
   readonly enforceEmpiricalVerification: boolean;
@@ -377,7 +160,196 @@ function shouldForceVerificationFailureError(input: {
   return true;
 }
 
+function resolveTruncatedReceiptMeta(
+  topicTitle: string,
+  errorMessage: string | null,
+  textReply: string,
+): { blocker: string; summaryText: string } {
+  const err = (errorMessage ?? "").trim();
+  if (err === "llm_turn_budget_exceeded") {
+    const tail = textReply ? `：${textReply}` : "。";
+    return {
+      blocker: "llm_turn_budget_exceeded",
+      summaryText: `[${topicTitle}] 单次运行达到对话轮次上限，已保留当前改动与验证存根，可继续派发完成剩余步骤${tail}`,
+    };
+  }
+  if (err === "tool_call_budget_exceeded") {
+    const tail = textReply ? `：${textReply}` : "。";
+    return {
+      blocker: "tool_call_budget_exceeded",
+      summaryText: `[${topicTitle}] 单次运行达到工具调用上限，已保留当前改动与验证存根，可继续派发完成剩余步骤${tail}`,
+    };
+  }
+  return {
+    blocker: "model_output_truncated",
+    summaryText: textReply
+      ? `[${topicTitle}] 模型输出达到长度上限被截断：${textReply}`
+      : `[${topicTitle}] 模型输出达到长度上限被截断，任务未完成。`,
+  };
+}
+
+export interface SettlementContext {
+  enforceEmpiricalVerification: boolean;
+  isHumanTurn: boolean;
+  isTopLevelSession: boolean;
+  isWorkflowNode: boolean;
+  hasActiveChildSubagents: boolean;
+  canRunProjectExec: boolean;
+  empiricalFollowUpAttempt: number;
+  agentType: AgentType;
+  prior: WorkerReceipt | null;
+  emitParentNoticeOnDelegatedEnd: boolean;
+  usedRetries: number;
+  maxRetries: number;
+  maxVerificationRetries: number;
+  okToolCount: number;
+  anomalies: readonly string[];
+}
+
+export interface SettlementInput {
+  readonly topicTitle: string;
+  readonly status: SessionLoopTerminalStatus;
+  readonly finalTurnText: string;
+  readonly lastAnyTurnText: string;
+  readonly errorMessage: string | null;
+  readonly evidence: EmpiricalTurnEvidence;
+  readonly diffPaths?: readonly string[];
+  readonly extraVerificationNotes?: readonly string[];
+}
+
+function buildReceipt(
+  input: SettlementInput,
+  decision: {
+    status: WorkerReceiptStatus;
+    changedFiles: string[];
+    outcome: ReturnType<typeof resolveVerificationOutcome>;
+    truncated: ReturnType<typeof resolveTruncatedReceiptMeta> | null;
+    failed: boolean;
+    textReply: string;
+  },
+) {
+  const { status, changedFiles, outcome, truncated, failed, textReply } = decision;
+  const ask = input.evidence.askRequest;
+  const evidenceSummary = [
+    changedFiles.length ? `已修改文件：${changedFiles.join(", ")}` : "",
+    outcome.verification ? `验证结果：${outcome.verification}` : "",
+  ]
+    .filter(Boolean)
+    .join("；");
+  const summaryText =
+    ask?.question ||
+    (outcome.verificationStatus === "failed" ? outcome.unverified : textReply) ||
+    evidenceSummary;
+  if (!summaryText && !truncated) throw new Error("model_error: empty_model_response");
+  const summary = sanitizePlainText(
+    truncated?.summaryText ?? `[${input.topicTitle}] ${summaryText}`,
+    MAX_WORKER_RECEIPT_SUMMARY,
+    ask ? "等待协调回复" : truncated ? "输出被截断" : "已完成主题任务。",
+  );
+  const receipt = workerReceiptSchema.parse({
+    status,
+    summary,
+    ...outcome,
+    ...(changedFiles.length ? { changedFiles } : {}),
+    ...(ask
+      ? {
+          needs_user_input: sanitizePlainText(
+            ask.question + (ask.options.length ? `（可选：${ask.options.join(" / ")}）` : ""),
+            MAX_WORKER_RECEIPT_SUMMARY,
+            ask.question,
+          ),
+        }
+      : {}),
+    ...(truncated
+      ? { blocker: truncated.blocker }
+      : failed
+        ? { blocker: "verification_failed" }
+        : {}),
+  });
+  const replyText = failed
+    ? summary
+    : textReply || (truncated ? summary : evidenceSummary || ask?.question || summary);
+  return { receipt, replyText };
+}
+
+function settle(input: SettlementInput, context?: SettlementContext) {
+  const changedFiles = [
+    ...new Set(
+      [...input.evidence.changedFiles, ...(input.diffPaths ?? [])]
+        .map((p) => p.trim())
+        .filter((p) => p.length && p.length <= 260 && !p.includes("\0")),
+    ),
+  ].slice(0, 32);
+  const outcome = resolveVerificationOutcome({
+    scriptRuns: input.evidence.scriptRuns,
+    verificationNotes: [
+      ...input.evidence.verificationNotes,
+      ...(input.extraVerificationNotes ?? []),
+    ],
+    changedFiles,
+    prior: context?.empiricalFollowUpAttempt ? context.prior : null,
+  });
+  const ask = input.evidence.askRequest;
+  const textReply = input.finalTurnText || input.lastAnyTurnText;
+  const truncated =
+    !ask && input.status === "truncated"
+      ? resolveTruncatedReceiptMeta(input.topicTitle, input.errorMessage, textReply)
+      : null;
+  const hasAskRequest = Boolean(ask);
+  const followUp = context
+    ? evaluateEmpiricalFollowUp({
+        ...context,
+        ...outcome,
+        unverified: outcome.unverified,
+        changedFiles,
+        hasAskRequest,
+        receiptStatus: ask ? "waiting_user" : truncated ? "error" : "done",
+      })
+    : { shouldFollowUp: false as const };
+  const failed =
+    !followUp.shouldFollowUp &&
+    shouldForceVerificationFailureError({
+      hasAskRequest,
+      verificationStatus: outcome.verificationStatus,
+      isWorkflowNode: context?.isWorkflowNode ?? false,
+      agentType: context?.agentType,
+    });
+  const status = ask ? "waiting_user" : truncated || failed ? "error" : "done";
+  const { receipt, replyText } = buildReceipt(input, {
+    status,
+    changedFiles,
+    outcome,
+    truncated,
+    failed,
+    textReply,
+  });
+  const callbackRetryBudget =
+    context && !followUp.shouldFollowUp
+      ? computeCompletionRetryBudget({
+          ...context,
+          ...outcome,
+          receiptStatus: status,
+          blocker: receipt.blocker,
+          changedFiles,
+          hasProgress: FailurePolicy.hasProgressForBudgetRetry({
+            ...context,
+            changedFilesCount: changedFiles.length,
+          }),
+        })
+      : 0;
+  return {
+    receipt,
+    markTaskDone: status === "done" && !followUp.shouldFollowUp,
+    followUp,
+    callbackRetryBudget,
+    replyText,
+    escalated: hasAskRequest,
+    decisionOptions: ask?.options,
+  };
+}
+
 export const SettlementPolicy = Object.freeze({
+  settle,
   DEFAULT_VERIFICATION_RETRY_BUDGET,
   MAX_VERIFICATION_RETRY_BUDGET,
   isProseOnlyPath,

@@ -2,10 +2,7 @@ import { randomUUID } from "node:crypto";
 import type {
   CapabilityPackId,
   WorkflowBlueprint,
-  WorkflowEffect,
-  WorkflowNode,
   WorkflowNodeOutcome,
-  WorkflowNodeRuntimeState,
   WorkflowPresetBuildArgs,
   WorkflowPresetId,
   WorkflowPresetSource,
@@ -27,7 +24,6 @@ import {
 } from "./worker-lifecycle.js";
 import {
   abortWorkflowRunController,
-  collectRunSnapshotIds,
   collectRunWorkerIds,
   deliverWorkflowBoundaryNotice,
   dropRunSnapshots,
@@ -36,6 +32,11 @@ import {
   resolveWorkflowAttentionInTx,
   withRunLock,
 } from "./workflow-runner-effects.js";
+
+import {
+  availableWorkflowSnapshots,
+  dropInterruptedSnapshotsInTx,
+} from "./workflow-settlement-effects.js";
 
 export interface DispatchWorkflowInput {
   readonly topicId?: string;
@@ -187,30 +188,8 @@ export function dispatchWorkflowOp(
     };
   });
 
-  const entryNode = blueprint.nodes.find(
-    (n): n is WorkflowNode => n.nodeId === blueprint.entryNodeId,
-  );
-  const initialEffects: WorkflowEffect[] =
-    entryNode?.kind === "task"
-      ? [
-          {
-            kind: "dispatch_task_node",
-            nodeId: entryNode.nodeId,
-            branchKey: "main",
-            snapshotId: created.runRootId,
-          },
-        ]
-      : entryNode?.kind === "verify_gate"
-        ? [
-            {
-              kind: "run_host_verify",
-              nodeId: entryNode.nodeId,
-              branchKey: "main",
-              snapshotId: created.runRootId,
-            },
-          ]
-        : [];
-
+  const entry = blueprint.nodes.find((n) => n.nodeId === blueprint.entryNodeId);
+  const initialEffects = [WorkflowKernel.scheduleNode(entry, "entry", "main", created.runRootId)];
   ensureWorkflowRunSignal(ctx, runId);
   ctx.emitUpdate("workflow_updated", { topicId: topic.id });
   ctx.runGuarded("workflow_start", () =>
@@ -396,21 +375,11 @@ export function cancelWorkflowOp(
   if (!run) return { status: 404, code: "workflow_not_found" };
 
   const workerIds = collectRunWorkerIds(run);
-  const nowIso = new Date().toISOString();
-  const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {};
-  for (const [k, ns] of Object.entries(run.nodeStates)) {
-    nextNodeStates[k] =
-      ns.status === "running" || ns.status === "pending" || ns.status === "waiting_human"
-        ? {
-            ...ns,
-            status: "cancelled",
-            errorMessage: "stopped_by_user",
-            endedAt: nowIso,
-            updatedAt: nowIso,
-          }
-        : ns;
-  }
-
+  const { patch } = WorkflowKernel.interruptWorkflow(
+    run,
+    "stopped_by_user",
+    new Date().toISOString(),
+  );
   const summary = ctx.store.transaction(() => {
     ctx.store.afterCommit(() => abortWorkflowRunController(ctx, run.id));
     for (const wid of workerIds) {
@@ -433,13 +402,7 @@ export function cancelWorkflowOp(
       ctx.store.mailbox.deleteParentNotice("secretary", `workflow:${run.id}:${b}`);
     }
     resolveWorkflowAttentionInTx(ctx.store, run.topicId, run.id, "dismissed");
-    ctx.store.workflows.saveTransition({
-      runId: run.id,
-      nodeStates: nextNodeStates,
-      status: "cancelled",
-      stoppedByUser: true,
-      updatedAt: nowIso,
-    });
+    ctx.store.workflows.saveTransition(patch);
     dropRunSnapshots(ctx, run);
     return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
   });
@@ -456,63 +419,24 @@ export function resumeWorkflowOp(
 ):
   | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
   | { status: 404; code: "workflow_not_found" | "topic_not_found" | "workspace_not_bound" }
-  | { status: 409; code: "workflow_not_failed" | "no_resumable_nodes" } {
+  | { status: 409; code: "workflow_invalid_state" } {
   const run = ctx.store.transaction(
     () => ctx.store.workflows.getById(input.workflowRunId),
     "BEGIN",
   );
   if (!run) return { status: 404, code: "workflow_not_found" };
-  if (run.status !== "failed") return { status: 409, code: "workflow_not_failed" };
   const topic = ctx.store.transaction(() => ctx.store.getTopic(run.topicId), "BEGIN");
   if (!topic) return { status: 404, code: "topic_not_found" };
   if (!topic.workspacePath) return { status: 404, code: "workspace_not_bound" };
 
-  const effectsToRun: WorkflowEffect[] = [];
-  const nextStates: Record<string, WorkflowNodeRuntimeState> = { ...run.nodeStates };
-  const ts = new Date().toISOString();
-
-  for (const [key, ns] of Object.entries(run.nodeStates)) {
-    if (ns.status !== "failed") continue;
-    const node = run.blueprint.nodes.find((n) => n.nodeId === ns.nodeId);
-    if (!node || (node.kind !== "task" && node.kind !== "verify_gate")) continue;
-    const snap = ns.snapshotId ? ctx.store.snapshots.getById(ns.snapshotId) : null;
-    const effectiveSnapshotId = snap && snap.status !== "dropped" ? snap.id : run.rootSnapshotId;
-    nextStates[key] = {
-      ...ns,
-      status: "pending",
-      errorMessage: null,
-      endedAt: null,
-      updatedAt: ts,
-    };
-    effectsToRun.push(
-      node.kind === "task"
-        ? {
-            kind: "dispatch_task_node",
-            nodeId: node.nodeId,
-            branchKey: ns.branchKey,
-            snapshotId: effectiveSnapshotId,
-          }
-        : {
-            kind: "run_host_verify",
-            nodeId: node.nodeId,
-            branchKey: ns.branchKey,
-            snapshotId: effectiveSnapshotId,
-          },
-    );
-  }
-
-  if (effectsToRun.length === 0) {
-    return { status: 409, code: "no_resumable_nodes" };
-  }
-
+  const transition = WorkflowKernel.resumeWorkflow(
+    run,
+    availableWorkflowSnapshots(ctx.store, run),
+    new Date().toISOString(),
+  );
+  if (!transition) return { status: 409, code: "workflow_invalid_state" };
   const summary = ctx.store.transaction(() => {
-    ctx.store.workflows.saveTransition({
-      runId: run.id,
-      status: "running",
-      stoppedByUser: false,
-      nodeStates: nextStates,
-      updatedAt: ts,
-    });
+    ctx.store.workflows.saveTransition(transition.patch);
     return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
   });
 
@@ -520,7 +444,7 @@ export function resumeWorkflowOp(
   ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
   setImmediate(() =>
     ctx.runGuarded("workflow_resume", () =>
-      withRunLock(ctx, run.id, () => processWorkflowEffects(ctx, run.id, effectsToRun)),
+      withRunLock(ctx, run.id, () => processWorkflowEffects(ctx, run.id, transition.effects)),
     ),
   );
   return { status: 200, data: { workflowRun: summary, checkpointId: null } };
@@ -556,29 +480,13 @@ export function reconcileRunningWorkflowsOnStartupInTx(store: DeskStore): {
         applyWorkerLifecycleInTx(store, wid, "workflow_startup_abort");
       }
     }
-    for (const sid of collectRunSnapshotIds(store, run)) {
-      const dropped = store.dropSnapshotSubtreeInTx(sid);
-      sandboxDirs.push(...dropped.sandboxDirs);
-    }
-    const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {};
-    for (const [k, ns] of Object.entries(run.nodeStates)) {
-      nextNodeStates[k] =
-        ns.status === "running" || ns.status === "pending"
-          ? {
-              ...ns,
-              status: "failed",
-              errorMessage: "service_restarted",
-              endedAt: ts,
-              updatedAt: ts,
-            }
-          : ns;
-    }
-    store.workflows.saveTransition({
-      runId: run.id,
-      nodeStates: nextNodeStates,
-      status: "failed",
-      updatedAt: ts,
-    });
+    const { patch, retainedSnapshotIds } = WorkflowKernel.interruptWorkflow(
+      run,
+      "service_restarted",
+      ts,
+    );
+    sandboxDirs.push(...dropInterruptedSnapshotsInTx(store, run, retainedSnapshotIds));
+    store.workflows.saveTransition(patch);
   }
   return { handledWorkerIds, sandboxDirs };
 }

@@ -28,6 +28,7 @@ import {
   FailurePolicy,
   type RoleCapabilities,
 } from "../governance/execution-policies.js";
+import { SettlementPolicy } from "../governance/settlement-policy.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { TodoPolicy } from "../governance/todo-policy.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
@@ -37,8 +38,8 @@ import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
+  collectSettlementFacts,
   resolveCallbackDispatchAllowancesInTx,
-  resolveEmpiricalSettlementOutcome,
 } from "./empirical-settlement-ops.js";
 import { recallControlRulesForPromptInTx, resolveWorkerL1MemoryInTx } from "./memory-operations.js";
 import {
@@ -49,8 +50,8 @@ import {
 import { buildControlPlaneToolBindings, buildDataPlaneToolBindings } from "./role-tool-bindings.js";
 import {
   commitPreparedTaskCompletionInTx,
+  inspectTaskCompletion,
   type PreparedTaskCompletion,
-  prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
 import {
   collectControlWorkspaceRoots,
@@ -818,88 +819,74 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
 
       const extraVerificationNotes =
         mergedEvidence.verificationNotes.length === 0 ? prepared.internalState.observedScripts : [];
-      const synthesized = ReceiptSynthesisPolicy.synthesizeWorkerReceipt({
-        topicTitle: topic.title,
-        status: execResult.status,
-        finalTurnText: execResult.finalTurnText,
-        lastAnyTurnText: execResult.lastAnyTurnText,
-        errorMessage: execResult.errorMessage,
-        evidence: mergedEvidence,
-        extraVerificationNotes,
-      });
-
-      let preparedCompletion: PreparedTaskCompletion | null = null;
-      let finalReceipt = synthesized.receipt;
-      if (
-        capabilities.captureWorkspaceCheckpoint &&
-        prepared.internalState.baselineManifest &&
-        worker.depth < 2
-      ) {
-        preparedCompletion = prepareTaskCompletionCheckpoint(ctx, {
-          worker,
+      const baselineManifest = prepared.internalState.baselineManifest;
+      const plan =
+        capabilities.captureWorkspaceCheckpoint && baselineManifest && worker.depth < 2
+          ? inspectTaskCompletion(ctx, {
+              worker,
+              topic,
+              baselineManifest,
+              trackedFiles: combinedEvidenceFiles,
+              expectedEpoch: turn.epoch,
+              ranProjectScript: Boolean(
+                mergedEvidence.scriptRuns?.length ||
+                  mergedEvidence.verificationNotes.length ||
+                  extraVerificationNotes.length,
+              ),
+            })
+          : null;
+      if (plan?.abort)
+        return {
+          replyText: execResult.finalTurnText,
+          receipt: null,
+          preparedCompletion: null,
+          escalated: false,
+          childDispatches: [],
+          createdAttentionId: null,
+          retryBudget: 0,
+          effectiveTopicId: topic.id,
+          staleOrGuardedAbort: plan.abort,
+        };
+      const settled = SettlementPolicy.settle(
+        {
+          topicTitle: topic.title,
+          status: execResult.status,
+          finalTurnText: execResult.finalTurnText,
+          lastAnyTurnText: execResult.lastAnyTurnText,
+          errorMessage: execResult.errorMessage,
+          evidence: mergedEvidence,
+          extraVerificationNotes,
+          diffPaths: plan?.diffPaths ?? [],
+        },
+        collectSettlementFacts({
+          ctx,
+          turn,
+          prepared,
+          capabilities,
           topic,
-          baselineManifest: prepared.internalState.baselineManifest,
-          receipt: synthesized.receipt,
-          task: turn.inputText,
-          replyText: synthesized.replyText,
-          expectedEpoch: turn.epoch,
-          markDone: synthesized.receipt.status === "done",
-          ...(execResult.evidence.verificationNotes.length > 0 ||
-          prepared.internalState.observedScripts.length > 0
-            ? { ranProjectScript: true }
-            : {}),
-        });
-        if (preparedCompletion.staleEpoch) {
-          return {
-            replyText: synthesized.replyText,
-            receipt: finalReceipt,
-            preparedCompletion: null,
-            escalated: synthesized.escalated,
-            childDispatches: [],
-            createdAttentionId: null,
-            retryBudget: 0,
-            effectiveTopicId: topic.id,
-            staleOrGuardedAbort: "stale_epoch",
-          };
-        }
-        if (preparedCompletion.guardedRunning) {
-          return {
-            replyText: synthesized.replyText,
-            receipt: finalReceipt,
-            preparedCompletion: null,
-            escalated: synthesized.escalated,
-            childDispatches: [],
-            createdAttentionId: null,
-            retryBudget: 0,
-            effectiveTopicId: topic.id,
-            staleOrGuardedAbort: "guarded_running",
-          };
-        }
-        finalReceipt = preparedCompletion.enrichedReceipt;
-      }
-
-      const settled = resolveEmpiricalSettlementOutcome({
-        ctx,
-        turn,
-        prepared,
-        capabilities,
-        topic,
-        worker,
-        preparedCompletion,
-        finalReceipt,
-        hasAskRequest: Boolean(effectiveAsk),
-        toolExecutions: execResult.toolExecutions,
-      });
-      finalReceipt = settled.finalReceipt;
-      preparedCompletion = settled.preparedCompletion;
-      const { followUp, retryBudget } = settled;
+          worker,
+          toolExecutions: execResult.toolExecutions,
+        }),
+      );
+      const { followUp, callbackRetryBudget: retryBudget } = settled;
+      const preparedCompletion = plan
+        ? {
+            preparedCheckpoint: plan.prepare(
+              settled.receipt.summary,
+              turn.inputText,
+              settled.replyText,
+            ),
+            summary: settled.receipt.summary,
+            markTaskDone: settled.markTaskDone,
+          }
+        : null;
 
       const askRelay = extractAskRelayFromEvidence(effectiveAsk);
       return {
-        replyText: synthesized.replyText,
-        receipt: finalReceipt,
+        replyText: settled.replyText,
+        receipt: settled.receipt,
         preparedCompletion,
-        ...(synthesized.decisionOptions ? { decisionOptions: synthesized.decisionOptions } : {}),
+        ...(settled.decisionOptions ? { decisionOptions: settled.decisionOptions } : {}),
         ...(askRelay ? { askRelay } : {}),
         ...resolveTopLevelHumanAskFields(
           worker,
@@ -907,9 +894,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           effectiveAsk,
         ),
         escalated:
-          worker.depth >= 2 ||
-          Boolean(prepared.internalState.workflowRunId) ||
-          synthesized.escalated,
+          worker.depth >= 2 || Boolean(prepared.internalState.workflowRunId) || settled.escalated,
         childDispatches: [],
         createdAttentionId: null,
         retryBudget,

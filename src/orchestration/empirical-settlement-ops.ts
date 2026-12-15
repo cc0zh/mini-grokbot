@@ -3,15 +3,12 @@ import {
   type ToolExecutionCapture,
   type Topic,
   type TurnToolBindingSpec,
-  type WorkerReceipt,
   type WorkerSession,
-  workerReceiptSchema,
 } from "../contracts/index.js";
-import { FailurePolicy, type RoleCapabilities } from "../governance/execution-policies.js";
+import type { RoleCapabilities } from "../governance/execution-policies.js";
 import { SettlementPolicy } from "../governance/settlement-policy.js";
 import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
 import type { EngineTurnDescriptor, PreparedRoleTurn } from "./role-specs.js";
-import type { PreparedTaskCompletion } from "./session-checkpoint.js";
 
 function resolveVerificationRetryLimit(env: NodeJS.ProcessEnv): number {
   const raw = env.DESK_VERIFICATION_RETRY_BUDGET?.trim();
@@ -53,17 +50,16 @@ export function isWorkerProjectExecAllowed(
   return !allowedTypes || allowedTypes.includes(worker.agentType);
 }
 
-export function evaluateDataTurnEmpiricalFollowUp(params: {
+export function collectSettlementFacts(params: {
   ctx: DeskRuntimeContext;
   turn: EngineTurnDescriptor;
   prepared: PreparedRoleTurn;
   capabilities: RoleCapabilities;
   topic: Topic;
   worker: WorkerSession;
-  receipt: WorkerReceipt;
-  hasAskRequest: boolean;
+  toolExecutions: readonly ToolExecutionCapture[] | undefined;
 }) {
-  const { ctx, turn, prepared, capabilities, topic, worker, receipt, hasAskRequest } = params;
+  const { ctx, turn, prepared, capabilities, topic, worker, toolExecutions } = params;
   const hasActiveChildSubagents =
     capabilities.enforceEmpiricalVerification && worker.depth < 2
       ? ctx.store.transaction(
@@ -74,33 +70,17 @@ export function evaluateDataTurnEmpiricalFollowUp(params: {
           "BEGIN",
         )
       : false;
-  return SettlementPolicy.evaluateEmpiricalFollowUp({
+  const facts = {
     enforceEmpiricalVerification: capabilities.enforceEmpiricalVerification,
     isHumanTurn: turn.ownerKind === "human",
     isTopLevelSession: worker.depth < 2,
     isWorkflowNode: Boolean(prepared.internalState.workflowRunId),
     hasActiveChildSubagents,
     canRunProjectExec: isWorkerProjectExecAllowed(topic, worker, prepared.toolSpec),
-    hasAskRequest,
-    receiptStatus: receipt.status,
-    verificationStatus: receipt.verificationStatus,
-    unverified: receipt.unverified,
-    changedFiles: receipt.changedFiles,
     empiricalFollowUpAttempt: turn.empiricalFollowUpAttempt ?? 0,
-  });
-}
-
-export function computeCompletionRetryBudgetForTurn(params: {
-  readonly ctx: DeskRuntimeContext;
-  readonly worker: WorkerSession;
-  readonly turn: EngineTurnDescriptor;
-  readonly workflowRunId: string | null;
-  readonly capabilities: RoleCapabilities;
-  readonly receipt: WorkerReceipt;
-  readonly toolExecutions: readonly ToolExecutionCapture[] | undefined;
-}): number {
-  const { ctx, worker, turn, workflowRunId, capabilities, receipt, toolExecutions } = params;
-  if (!capabilities.emitParentNoticeOnDelegatedEnd) return 0;
+    prior: worker.lastReceipt,
+    agentType: worker.agentType,
+  };
   const { usedRetries, prevAnomalies } = ctx.store.transaction(
     () => ({
       usedRetries: ctx.store.mailbox.getAutoRetryCount(worker.id),
@@ -108,26 +88,15 @@ export function computeCompletionRetryBudgetForTurn(params: {
     }),
     "BEGIN",
   );
-  const hasProgress = FailurePolicy.hasProgressForBudgetRetry({
-    changedFilesCount: receipt.changedFiles?.length ?? 0,
+  return {
+    ...facts,
+    emitParentNoticeOnDelegatedEnd: capabilities.emitParentNoticeOnDelegatedEnd,
     okToolCount: countOkToolExecutions(toolExecutions),
     anomalies: prevAnomalies,
-  });
-  return SettlementPolicy.computeCompletionRetryBudget({
-    emitParentNoticeOnDelegatedEnd: capabilities.emitParentNoticeOnDelegatedEnd,
-    isHumanTurn: turn.ownerKind === "human",
-    isTopLevelSession: worker.depth < 2,
-    isWorkflowNode: Boolean(workflowRunId),
-    receiptStatus: receipt.status,
-    verificationStatus: receipt.verificationStatus,
-    blocker: receipt.blocker,
-    unverified: receipt.unverified,
-    changedFiles: receipt.changedFiles,
-    hasProgress,
     usedRetries,
     maxRetries: resolveMaxCallbackAutoRetries(ctx.env),
     maxVerificationRetries: resolveVerificationRetryLimit(ctx.env),
-  });
+  };
 }
 
 export interface CallbackDispatchAllowances {
@@ -147,72 +116,4 @@ export function resolveCallbackDispatchAllowancesInTx(
     allowedWorkerIds.add(item.update.workerSessionId);
   }
   return { allowedWorkerIds };
-}
-
-export function resolveEmpiricalSettlementOutcome(params: {
-  readonly ctx: DeskRuntimeContext;
-  readonly turn: EngineTurnDescriptor;
-  readonly prepared: PreparedRoleTurn;
-  readonly capabilities: RoleCapabilities;
-  readonly topic: Topic;
-  readonly worker: WorkerSession;
-  readonly preparedCompletion: PreparedTaskCompletion | null;
-  readonly finalReceipt: WorkerReceipt;
-  readonly hasAskRequest: boolean;
-  readonly toolExecutions: readonly ToolExecutionCapture[] | undefined;
-}): {
-  readonly finalReceipt: WorkerReceipt;
-  readonly preparedCompletion: PreparedTaskCompletion | null;
-  readonly followUp: ReturnType<typeof evaluateDataTurnEmpiricalFollowUp>;
-  readonly retryBudget: number;
-} {
-  let { finalReceipt, preparedCompletion } = params;
-  const followUp = evaluateDataTurnEmpiricalFollowUp({
-    ctx: params.ctx,
-    turn: params.turn,
-    prepared: params.prepared,
-    capabilities: params.capabilities,
-    topic: params.topic,
-    worker: params.worker,
-    receipt: finalReceipt,
-    hasAskRequest: params.hasAskRequest,
-  });
-  if (followUp.shouldFollowUp) {
-    if (preparedCompletion) {
-      preparedCompletion = { ...preparedCompletion, markDone: false };
-    }
-    return { finalReceipt, preparedCompletion, followUp, retryBudget: 0 };
-  }
-  if (
-    SettlementPolicy.shouldForceVerificationFailureError({
-      hasAskRequest: params.hasAskRequest,
-      verificationStatus: finalReceipt.verificationStatus,
-      isWorkflowNode: Boolean(params.prepared.internalState.workflowRunId),
-      agentType: params.worker.agentType,
-    })
-  ) {
-    finalReceipt = workerReceiptSchema.parse({
-      ...finalReceipt,
-      status: "error",
-      blocker: finalReceipt.blocker ?? "verification_failed",
-      unverified: finalReceipt.unverified ?? finalReceipt.verification ?? "最近验证未通过",
-    });
-    if (preparedCompletion) {
-      preparedCompletion = {
-        ...preparedCompletion,
-        markDone: false,
-        enrichedReceipt: finalReceipt,
-      };
-    }
-  }
-  const retryBudget = computeCompletionRetryBudgetForTurn({
-    ctx: params.ctx,
-    worker: params.worker,
-    turn: params.turn,
-    workflowRunId: params.prepared.internalState.workflowRunId,
-    capabilities: params.capabilities,
-    receipt: finalReceipt,
-    toolExecutions: params.toolExecutions,
-  });
-  return { finalReceipt, preparedCompletion, followUp, retryBudget };
 }

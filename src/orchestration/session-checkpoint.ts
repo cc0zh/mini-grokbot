@@ -1,12 +1,9 @@
-import type {
-  Checkpoint,
-  CheckpointKind,
-  Topic,
-  VerificationStatus,
-  WorkerReceipt,
-  WorkerSession,
+import {
+  type Checkpoint,
+  diffManifests,
+  type Topic,
+  type WorkerSession,
 } from "../contracts/index.js";
-import { diffManifests, workerReceiptSchema } from "../contracts/index.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import {
@@ -16,57 +13,10 @@ import {
 } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
-function inferReceiptVerificationStatus(receipt: WorkerReceipt): VerificationStatus {
-  if (receipt.verificationStatus) return receipt.verificationStatus;
-  if (receipt.unverified) return "unverified";
-  if (receipt.verification) {
-    return /(?:未通过|: failed\b|: timeout\b|: blocked\b)/i.test(receipt.verification)
-      ? "failed"
-      : "passed";
-  }
-  return "unverified";
-}
-
-function resolveMergedUnverifiedReason(
-  receipt: WorkerReceipt,
-  verificationStatus: VerificationStatus,
-  mergedFiles: readonly string[],
-): string | undefined {
-  if (verificationStatus === "passed") return undefined;
-  if (verificationStatus === "failed") {
-    return receipt.unverified ?? receipt.verification ?? "最近验证未通过";
-  }
-  return receipt.unverified ?? (mergedFiles.length > 0 ? "未运行项目脚本验证" : undefined);
-}
-
-export function mergeEnrichedReceipt(
-  receipt: WorkerReceipt,
-  diffPaths: readonly string[],
-): WorkerReceipt {
-  const mergedFiles = [...new Set([...(receipt.changedFiles ?? []), ...diffPaths])]
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0 && p.length <= 260 && !p.includes("\0"))
-    .slice(0, 32);
-  const verificationStatus = inferReceiptVerificationStatus(receipt);
-  const unverified = resolveMergedUnverifiedReason(receipt, verificationStatus, mergedFiles);
-  return workerReceiptSchema.parse({
-    status: receipt.status,
-    summary: receipt.summary,
-    ...(receipt.needs_user_input ? { needs_user_input: receipt.needs_user_input } : {}),
-    ...(receipt.blocker ? { blocker: receipt.blocker } : {}),
-    ...(mergedFiles.length > 0 ? { changedFiles: mergedFiles } : {}),
-    ...(receipt.verification ? { verification: receipt.verification } : {}),
-    verificationStatus,
-    ...(unverified ? { unverified } : {}),
-  });
-}
-
 export interface PreparedTaskCompletion {
-  readonly guardedRunning: boolean;
-  readonly staleEpoch?: boolean;
   readonly preparedCheckpoint: Checkpoint | null;
-  readonly enrichedReceipt: WorkerReceipt;
-  readonly markDone: boolean;
+  readonly summary: string;
+  readonly markTaskDone: boolean;
 }
 
 function scopeManifestForSiblingWorkers(params: {
@@ -102,61 +52,28 @@ function scopeManifestForSiblingWorkers(params: {
  * Phase 1 (outside SQLite transaction):
  * Diff changed workspace files, stage CAS blobs under .desk/blobs, and build checkpoint manifest.
  */
-export function prepareTaskCompletionCheckpoint(
+export function inspectTaskCompletion(
   ctx: DeskRuntimeContext,
   input: {
     worker: WorkerSession;
     topic: Topic;
     baselineManifest: Record<string, WorkspaceManifestEntry>;
-    receipt: WorkerReceipt;
-    task: string;
-    replyText: string;
-    kind?: CheckpointKind;
-    memoryIds?: readonly string[];
-    expectedEpoch?: number;
-    markDone?: boolean;
-    ranProjectScript?: boolean;
+    trackedFiles: readonly string[];
+    expectedEpoch: number;
+    ranProjectScript: boolean;
   },
-): PreparedTaskCompletion {
-  if (input.worker.depth >= 2) {
-    return {
-      guardedRunning: false,
-      preparedCheckpoint: null,
-      enrichedReceipt: input.receipt,
-      markDone: false,
-    };
-  }
-  if (input.expectedEpoch !== undefined) {
-    const epochValid = ctx.store.transaction(
-      () => ctx.store.mailbox.isThreadEpochCurrent(input.worker.id, input.expectedEpoch as number),
-      "BEGIN",
-    );
-    if (!epochValid) {
-      return {
-        guardedRunning: false,
-        staleEpoch: true,
-        preparedCheckpoint: null,
-        enrichedReceipt: input.receipt,
-        markDone: false,
-      };
-    }
-  }
-
+) {
+  const epochValid = ctx.store.transaction(
+    () => ctx.store.mailbox.isThreadEpochCurrent(input.worker.id, input.expectedEpoch),
+    "BEGIN",
+  );
+  if (!epochValid) return { abort: "stale_epoch" as const };
   const meta = ctx.store.transaction(() => ctx.store.tasks.get(input.worker.id), "BEGIN");
   const activeRun = ctx.store.transaction(
     () => ctx.store.getActiveRunInfo(input.worker.id),
     "BEGIN",
   );
-  if ((activeRun?.activeExecCount ?? 0) > 0) {
-    return {
-      guardedRunning: true,
-      preparedCheckpoint: null,
-      enrichedReceipt: input.receipt,
-      markDone: false,
-    };
-  }
-
-  const effectiveKind = input.kind ?? "task_complete";
+  if ((activeRun?.activeExecCount ?? 0) > 0) return { abort: "guarded_running" as const };
   const currentManifest = isBoundWorkspaceDir(input.topic.workspacePath)
     ? scanWorkspaceManifest(input.topic.workspacePath)
     : {};
@@ -174,58 +91,44 @@ export function prepareTaskCompletionCheckpoint(
   const { effectiveCurrentManifest, concurrencyNote } = scopeManifestForSiblingWorkers({
     baselineManifest: input.baselineManifest,
     currentManifest,
-    trackedFiles: input.receipt.changedFiles ?? [],
+    trackedFiles: input.trackedFiles,
     siblingActiveCount,
     ranProjectScript: Boolean(input.ranProjectScript),
   });
   const changedFiles = diffManifests(input.baselineManifest, effectiveCurrentManifest);
-  const enrichedReceipt = mergeEnrichedReceipt(
-    input.receipt,
-    changedFiles.map((f) => f.path),
-  );
-  const markDone = input.markDone ?? input.receipt.status === "done";
-
-  if (effectiveKind === "task_complete" && changedFiles.length === 0) {
-    return {
-      guardedRunning: false,
-      preparedCheckpoint: null,
-      enrichedReceipt,
-      markDone,
-    };
-  }
-
-  const messages = ctx.store.transaction(
-    () =>
-      ctx.store
-        .listMessages(input.worker.id)
-        .filter((m) => !isMessageExcludedByRewind(m.id, meta?.rewoundMessageGroups)),
-    "BEGIN",
-  );
-
-  const preparedCheckpoint = prepareCheckpointDiffAssets({
-    topicId: input.topic.id,
-    workspacePath: input.topic.workspacePath,
-    baselineManifest: input.baselineManifest,
-    currentManifest: effectiveCurrentManifest,
-    taskId: input.worker.id,
-    parentSessionId: meta?.originSessionId ?? input.worker.parentThreadId,
-    originMessageId: meta?.originMessageId ?? null,
-    stage: meta?.stage ?? null,
-    kind: effectiveKind,
-    intentSummary: enrichedReceipt.summary,
-    decisionNotes: `${input.replyText.slice(0, 600)}${concurrencyNote}`,
-    transcript: {
-      task: input.task,
-      replyText: input.replyText,
-      messages,
-    },
-  });
-
   return {
-    guardedRunning: false,
-    preparedCheckpoint,
-    enrichedReceipt,
-    markDone,
+    diffPaths: changedFiles.map((f) => f.path),
+    prepare(summary: string, task: string, replyText: string) {
+      if (!changedFiles.length) return null;
+      const messages = ctx.store.transaction(
+        () =>
+          ctx.store
+            .listMessages(input.worker.id)
+            .filter((m) => !isMessageExcludedByRewind(m.id, meta?.rewoundMessageGroups)),
+        "BEGIN",
+      );
+
+      const preparedCheckpoint = prepareCheckpointDiffAssets({
+        topicId: input.topic.id,
+        workspacePath: input.topic.workspacePath,
+        baselineManifest: input.baselineManifest,
+        currentManifest: effectiveCurrentManifest,
+        taskId: input.worker.id,
+        parentSessionId: meta?.originSessionId ?? input.worker.parentThreadId,
+        originMessageId: meta?.originMessageId ?? null,
+        stage: meta?.stage ?? null,
+        kind: "task_complete",
+        intentSummary: summary,
+        decisionNotes: `${replyText.slice(0, 600)}${concurrencyNote}`,
+        transcript: {
+          task,
+          replyText,
+          messages,
+        },
+      });
+
+      return preparedCheckpoint;
+    },
   };
 }
 
@@ -248,10 +151,10 @@ export function commitPreparedTaskCompletionInTx(
     return { checkpoint: null, needsMirrorSync: false };
   }
   if (!prepared.preparedCheckpoint) {
-    if (prepared.markDone) {
+    if (prepared.markTaskDone) {
       ctx.store.tasks.update([], input.workerId, {
         markDone: true,
-        note: prepared.enrichedReceipt.summary,
+        note: prepared.summary,
       });
     }
     return { checkpoint: null, needsMirrorSync: false };
@@ -260,8 +163,8 @@ export function commitPreparedTaskCompletionInTx(
   const cp = ctx.store.checkpoints.commitPrepared(prepared.preparedCheckpoint);
   ctx.store.tasks.update([], input.workerId, {
     checkpointId: cp.id,
-    ...(prepared.markDone ? { markDone: true } : {}),
-    note: prepared.enrichedReceipt.summary,
+    ...(prepared.markTaskDone ? { markDone: true } : {}),
+    note: prepared.summary,
   });
   return { checkpoint: cp, needsMirrorSync: false };
 }

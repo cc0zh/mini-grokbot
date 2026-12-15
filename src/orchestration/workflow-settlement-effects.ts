@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import type {
   SnapshotRecord,
   WorkflowEffect,
@@ -29,6 +30,48 @@ export function collectRunSnapshotIds(store: DeskStore, run: WorkflowRunRecord):
     .filter((s): s is string => Boolean(s));
   for (const sid of stateSnaps) ids.add(sid);
   return [...ids];
+}
+
+// Subtree deletion must not reach a retained descendant through its parent.
+export function dropInterruptedSnapshotsInTx(
+  store: DeskStore,
+  run: WorkflowRunRecord,
+  retained: ReadonlySet<string>,
+): string[] {
+  const keep = new Set<string>();
+  for (const id of retained) {
+    for (const snap of store.snapshots.listAncestorChain(id)) keep.add(snap.id);
+  }
+  const dirs: string[] = [];
+  for (const id of collectRunSnapshotIds(store, run)) {
+    if (!keep.has(id)) dirs.push(...store.dropSnapshotSubtreeInTx(id).sandboxDirs);
+  }
+  return dirs;
+}
+
+export function availableWorkflowSnapshots(store: DeskStore, run: WorkflowRunRecord): Set<string> {
+  const available = new Set<string>();
+  for (const state of Object.values(run.nodeStates)) {
+    if (state.status !== "failed" || !state.snapshotId) continue;
+    const chain = store.snapshots.listAncestorChain(state.snapshotId);
+    const root = chain.findIndex((s) => s.id === run.rootSnapshotId);
+    if (root < 0) continue;
+    const valid = chain
+      .slice(0, root + 1)
+      .every(
+        (s) =>
+          s.workflowRunId === run.id &&
+          s.topicId === run.topicId &&
+          (s.status === "active" || s.status === "verified") &&
+          (s.sandboxMode === "readonly_shared" ||
+            Boolean(
+              s.sandboxRelDir &&
+                statSync(s.sandboxRelDir, { throwIfNoEntry: false })?.isDirectory(),
+            )),
+      );
+    if (valid) available.add(state.snapshotId);
+  }
+  return available;
 }
 
 export function collectRunWorkerIds(run: WorkflowRunRecord): string[] {
