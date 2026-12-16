@@ -10,7 +10,7 @@ import {
   exploreEngineConfig,
   FAST_CONFIGS,
   FULL_CONFIGS,
-  KNOWN_FINDING_SECRETARY_CALLBACK_CONFIG,
+  SECRETARY_CALLBACK_INTERRUPT_CONFIG,
 } from "./session-turn-engine.formal.ts";
 
 const FULL = process.env.FORMAL_FULL?.trim() === "1";
@@ -24,7 +24,7 @@ const deps: EngineFormalDeps = {
 describe("SessionTurnEngine & DeskCoordinator real-instance bounded model checking", () => {
   const activeConfigs = FULL ? FULL_CONFIGS : FAST_CONFIGS;
 
-  for (const cfg of activeConfigs) {
+  for (const cfg of [...activeConfigs, SECRETARY_CALLBACK_INTERRUPT_CONFIG]) {
     it(`verifies safety, replay determinism, and quiescent convergence for ${cfg.name}`, async () => {
       const t0 = Date.now();
       const res = await exploreEngineConfig(cfg, deps);
@@ -34,14 +34,4 @@ describe("SessionTurnEngine & DeskCoordinator real-instance bounded model checki
       expect(res.states).toBeGreaterThan(cfg.minStates);
     }, 60_000);
   }
-
-  it("已知发现：秘书回调轮内已调用 dispatch_worker 置 running 但回合完结前遭 interrupt 抢占会遗留无 activeRun 的 running Worker", async () => {
-    const res = await exploreEngineConfig(KNOWN_FINDING_SECRETARY_CALLBACK_CONFIG, deps);
-    expect(res.counterexample).toBeDefined();
-    expect(res.counterexample).toContain("secretary_callback_dispatch");
-    expect(res.counterexample).toContain("send_human(secretary,");
-    expect(res.counterexample).toContain(
-      "CONVERGENCE: worker W2 stuck in workerState='running' after all turns and timers drained",
-    );
-  });
 });

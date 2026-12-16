@@ -31,6 +31,7 @@ import {
   withFencedTurn,
 } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { interpretKernelEffects } from "./effect-interpreter.js";
 import {
   readAgentMemoryOp,
   resolveMemoryTargetTopicId,
@@ -103,7 +104,7 @@ function buildControlDispatchInput(
     ...(extraPayload ? { extraPayload } : {}),
     requestedBy: "secretary",
   };
-  return { input, mergedSkills };
+  return { input, mergedSkills, effectivePrompt };
 }
 
 export function buildControlPlaneToolBindings(
@@ -116,6 +117,7 @@ export function buildControlPlaneToolBindings(
   allowedCallbackWorkerIds: ReadonlySet<string> | null = null,
   allowedHandoffTopics: ReadonlyMap<string, ScoutHandoffTopicAllowance> | null = null,
   onHandoffCardCleared?: () => void,
+  onDispatchAcceptedInTx?: (workerSessionId: string) => void,
 ): {
   handlers: ControlPlaneToolHandlers;
   toolHandlers: ToolHandlerMap;
@@ -123,6 +125,11 @@ export function buildControlPlaneToolBindings(
   const { turnFence } = turn;
   const turnExplicitSkills = SkillPolicy.parseLeadingSkillInvocations(turn.inputText).skillNames;
   const consumedHandoffTopics = new Set<string>();
+  const message = "Worker 已异步启动。请立即结束当前回合，等待异步回传，不要在本回合轮询该会话。";
+  const pollingNotice = (workerSessionId: string) =>
+    dispatchedWorkers.some((record) => record.workerSessionId === workerSessionId)
+      ? { ok: true, code: "await_worker_callback", workerSessionId, message }
+      : null;
   const fence = <T, R>(onCommit: () => T, onStale: R) =>
     withFencedTurn(ctx, turnFence, onCommit, onStale);
 
@@ -179,12 +186,42 @@ export function buildControlPlaneToolBindings(
             consumedHandoffTopics.add(args.topicId);
             if (consumeCallbackHandoffInTx(ctx.store, handoff)) onHandoffCardCleared?.();
           }
-          if (res.accepted && built.mergedSkills.length > 0) {
+          ctx.store.afterCommit(() => {
+            dispatchedWorkers.push({
+              topicId: args.topicId,
+              ...(args.brief ? { brief: args.brief } : {}),
+              prompt: built.effectivePrompt,
+              ...(res.accepted
+                ? {
+                    workerSessionId: res.workerSessionId,
+                    ...(res.dispatchedPrompt ? { dispatchedPrompt: res.dispatchedPrompt } : {}),
+                  }
+                : res.code === "approval_required"
+                  ? { attentionItemId: res.attentionItemId }
+                  : {}),
+            });
+          });
+          if (!res.accepted) return res;
+          const { workerSessionId } = res;
+          onDispatchAcceptedInTx?.(workerSessionId);
+          if (built.mergedSkills.length > 0) {
             ctx.store.afterCommit(() =>
-              ctx.skillSessions?.assignSkills(res.workerSessionId, built.mergedSkills),
+              ctx.skillSessions?.assignSkills(workerSessionId, built.mergedSkills),
             );
           }
-          return res;
+          ctx.store.afterCommit(() => {
+            interpretKernelEffects(ctx, [
+              {
+                type: "spawn_turn",
+                threadId: workerSessionId,
+                runId: "",
+                epoch: 0,
+                ownerKind: "secretary",
+                inputText: res.dispatchedPrompt ?? built.effectivePrompt,
+              },
+            ]);
+          });
+          return { ...res, message };
         },
         { accepted: false as const, code: "stale_epoch" as const },
       ),
@@ -238,10 +275,12 @@ export function buildControlPlaneToolBindings(
           }
         : { ok: false, accepted: false, code: dismissed.code };
     },
-    getWorkerReceipt: (args) => getWorkerReceipt(ctx.store, args.workerSessionId),
-    sessionStats: (args) => sessionStatsOp(ctx, args.threadId),
-    sessionActivity: (args) => sessionActivityOp(ctx, args.threadId, args.limit),
-    sessionRead: (args) => sessionReadOp(ctx, args),
+    getWorkerReceipt: (args) =>
+      pollingNotice(args.workerSessionId) ?? getWorkerReceipt(ctx.store, args.workerSessionId),
+    sessionStats: (args) => pollingNotice(args.threadId) ?? sessionStatsOp(ctx, args.threadId),
+    sessionActivity: (args) =>
+      pollingNotice(args.threadId) ?? sessionActivityOp(ctx, args.threadId, args.limit),
+    sessionRead: (args) => pollingNotice(args.threadId) ?? sessionReadOp(ctx, args),
     inspectReceipt: (args) =>
       inspectReceiptForActor(ctx, {
         actorRole: sessionKind,
@@ -369,34 +408,7 @@ export function buildControlPlaneToolBindings(
         return { accepted: false as const, code: "worker_running" as const };
       }
       const args = raw as Parameters<ControlPlaneToolHandlers["dispatchWorker"]>[0];
-      const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
-        Boolean(ctx.attachments?.has(sha)),
-      );
-      const effectivePrompt = ImagePolicy.composeTextWithAttachments(
-        args.prompt || args.task,
-        validAttachments,
-      );
-      const { requiresApproval, ...rest } = args;
-      const res = handlers.dispatchWorker({
-        ...rest,
-        ...(requiresApproval !== undefined ? { requiresApproval } : {}),
-      });
-      if (res.accepted || (res.code !== "stale_epoch" && res.code !== "callback_target_locked")) {
-        dispatchedWorkers.push({
-          topicId: args.topicId,
-          ...(args.brief ? { brief: args.brief } : {}),
-          prompt: effectivePrompt,
-          ...(res.accepted
-            ? {
-                workerSessionId: res.workerSessionId,
-                ...(res.dispatchedPrompt ? { dispatchedPrompt: res.dispatchedPrompt } : {}),
-              }
-            : res.code === "approval_required"
-              ? { attentionItemId: res.attentionItemId }
-              : {}),
-        });
-      }
-      return res;
+      return handlers.dispatchWorker(args);
     },
     steer_worker: (raw) =>
       handlers.steerWorker?.(

@@ -123,6 +123,85 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     }
   });
 
+  it("starts a committed dispatch before secretary settlement and limits polling to that turn and worker", async () => {
+    const { driver, ordered } = createControlledDriver();
+    const db = openDatabase(":memory:");
+    dbs.push(db);
+    const desk = new DeskCoordinator(db, driver, {
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+      DESK_DISABLE_MEMORY_COMPACTION: "1",
+    });
+    coordinators.push(desk);
+    const topic = desk.createTopic({
+      title: "Dispatch",
+      autoDispatch: true,
+      workspacePath: makeTempDir("dispatch-"),
+    });
+    const historical = desk.createCoworkerSession({ topicId: topic.id, name: "Previous" });
+    if (historical.status !== 201) throw new Error("Cannot create previous worker");
+    const target = desk.createCoworkerSession({ topicId: topic.id, name: "Target" });
+    if (target.status !== 201) throw new Error("Cannot create target worker");
+    await desk.sendMessage("secretary", { text: "Delegate", submissionId: "dispatch-now" });
+    await flushTurnLoop();
+    const parent = ordered[0] as PendingTurn;
+    const tools = parent.request.toolSpec.toolHandlers;
+    const input = { topicId: topic.id, prompt: "Review files", task: "Review files" };
+    const approval = tools.dispatch_worker?.({
+      ...input,
+      requiresApproval: true,
+      workerSessionId: historical.data.id,
+    });
+    expect(approval).toMatchObject({ accepted: false, code: "approval_required" });
+    await flushTurnLoop();
+    expect(ordered).toHaveLength(1);
+    const accepted = tools.dispatch_worker?.({ ...input, workerSessionId: target.data.id });
+    expect(accepted).toMatchObject({
+      accepted: true,
+      message: expect.stringContaining("异步启动"),
+    });
+    await flushTurnLoop();
+    expect(ordered).toHaveLength(2);
+    const worker = ordered[1] as PendingTurn;
+    const id = worker.request.threadId;
+    expect(id).toBe(target.data.id);
+    expect(id).not.toBe(historical.data.id);
+    expect(accepted).toMatchObject({ workerSessionId: id });
+    expect(desk.store.transaction(() => desk.store.getActiveRunId("secretary"))).toBe(
+      parent.request.runId,
+    );
+    expect(desk.store.transaction(() => desk.store.getActiveRunId(id))).toBe(worker.request.runId);
+    const inspect = (bindings: typeof tools, threadId: string) => [
+      bindings.session_activity?.({ threadId }),
+      bindings.session_stats?.({ threadId }),
+      bindings.session_read?.({ threadId }),
+      bindings.get_worker_receipt?.({ workerSessionId: threadId }),
+    ];
+    for (const result of inspect(tools, id)) {
+      expect(result).toMatchObject({
+        ok: true,
+        workerSessionId: id,
+        code: "await_worker_callback",
+        message: expect.stringContaining("结束当前回合"),
+      });
+    }
+    const readable = (threadId: string, state: "idle" | "running") => [
+      { ok: true, threadId, items: expect.any(Array) },
+      { ok: true, threadId, state, sessionKind: "coworker" },
+      { ok: true, threadId, state, messages: expect.any(Array) },
+      { workerSessionId: threadId, topicId: topic.id, workerState: state, receipt: null },
+    ];
+    expect(inspect(tools, historical.data.id)).toMatchObject(readable(historical.data.id, "idle"));
+    parent.resolve(makeTurnResult({ status: "completed", text: "Delegated", stopReason: "stop" }));
+    await flushTurnLoop();
+    expect(desk.store.transaction(() => desk.store.getActiveRunId("secretary"))).toBeNull();
+    expect(ordered.filter((entry) => entry.request.threadId === id)).toEqual([worker]);
+    await desk.sendMessage("secretary", { text: "Check status", submissionId: "check-later" });
+    await flushTurnLoop();
+    const next = ordered[2] as PendingTurn;
+    expect(inspect(next.request.toolSpec.toolHandlers, id)).toMatchObject(readable(id, "running"));
+  });
+
   it("fence :244 (commitFencedTurnFailure): rejects stale-epoch failure settlement so late errors neither overwrite paused/preempted state nor bump active epoch", async () => {
     const { driver, ordered } = createControlledDriver();
     const db = openDatabase(":memory:");
