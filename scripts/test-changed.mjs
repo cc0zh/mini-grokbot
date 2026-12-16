@@ -339,6 +339,7 @@ const ctx = await startVitest(
         pool: "threads",
         isolate: false,
         include: affectedTests,
+        exclude: ["**/node_modules/**", "**/dist/**", "**/.desk/**", "**/.mgb-tmp/**"],
         maxWorkers: affectedTests.length <= 2 ? 1 : 2,
       }
     : {
