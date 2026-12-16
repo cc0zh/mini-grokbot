@@ -44,14 +44,14 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
     "utf8",
   );
 
-  // Seed wsAuto & wsCallback with runnable npm test suites
+  // Seed wsAuto & wsCallback with runnable static check + npm test suites
   for (const ws of [wsAuto, wsCallback]) {
     await writeFile(
       join(ws, "package.json"),
       JSON.stringify({
         name: "emp-pkg",
         type: "module",
-        scripts: { test: "node --test" },
+        scripts: { check: "node --check calc.mjs", test: "node --test" },
       }),
       "utf8",
     );
@@ -116,9 +116,8 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
       if (
         !isSecretary &&
         !allText.includes("<memory-compaction-input") &&
-        toolResultCount === 2 &&
-        (lastUserText.includes("TASK_MULTIHUNK_PASS_THEN_FAIL") ||
-          lastUserText.includes("TASK_PASS_THEN_DIRTY_THEN_FAIL"))
+        ((lastUserText.includes("TASK_MULTIHUNK_PASS_THEN_FAIL") && toolResultCount === 3) ||
+          (lastUserText.includes("TASK_PASS_THEN_DIRTY_THEN_FAIL") && toolResultCount === 2))
       ) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(
@@ -272,6 +271,7 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
             chunk({ content: "修复已通过脚本验证。" });
             chunk({}, "stop");
           } else if (
+            updatesSlice.includes("回调轮同会话硬锁主题") &&
             lastUserText.includes("未验证项：") &&
             lastUserText.includes('retryBudget="1"')
           ) {
@@ -355,9 +355,11 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
       ) {
         if (toolResultCount === 0) {
           autoVerifyWorkerTurns += 1;
+          sendTool("run_project_script", { command: "npm", args: ["run", "check"] });
+        } else if (toolResultCount === 1) {
           sendTool("run_project_script", { command: "npm", args: ["test"] });
         } else {
-          chunk({ content: "已补跑 npm test 验证通过。" });
+          chunk({ content: "已补跑 npm run check 与 npm test 验证通过。" });
           chunk({}, "stop");
         }
       } else if (lastUserText.includes("TASK_WRITE_PROSE_MD")) {
@@ -394,6 +396,8 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
       ) {
         if (toolResultCount === 0) {
           postEditStaleTurns += 1;
+          sendTool("run_project_script", { command: "npm", args: ["run", "check"] });
+        } else if (toolResultCount === 1) {
           sendTool("run_project_script", { command: "npm", args: ["test"] });
         } else {
           chunk({ content: "已对末次编辑后的最终工作树补跑测试通过。" });
@@ -416,6 +420,8 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
         }
       } else if (lastUserText.includes("TASK_CALLBACK_RUN_VERIFY_NOW")) {
         if (toolResultCount === 0) {
+          sendTool("run_project_script", { command: "npm", args: ["run", "check"] });
+        } else if (toolResultCount === 1) {
           sendTool("run_project_script", { command: "npm", args: ["test"] });
         } else {
           chunk({ content: "已在原会话完成最终脚本验证。" });
@@ -493,6 +499,8 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
             ],
           });
         } else if (toolResultCount === 1) {
+          sendTool("run_project_script", { command: "npm", args: ["run", "check"] });
+        } else if (toolResultCount === 2) {
           sendTool("run_project_script", { command: "npm", args: ["test"] });
         }
       } else if (lastUserText.includes("TASK_PASS_THEN_DIRTY_THEN_FAIL")) {
@@ -609,7 +617,11 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
     await mkdir(wsPostEdit, { recursive: true });
     await writeFile(
       join(wsPostEdit, "package.json"),
-      JSON.stringify({ name: "post-edit-pkg", type: "module", scripts: { test: "node --test" } }),
+      JSON.stringify({
+        name: "post-edit-pkg",
+        type: "module",
+        scripts: { check: "node --check math-tree.mjs", test: "node --test" },
+      }),
       "utf8",
     );
     await writeFile(
@@ -865,7 +877,11 @@ export default async function verifyEmpiricalSettlementAndSeeding() {
     await mkdir(wsVerifiedFail, { recursive: true });
     await writeFile(
       join(wsVerifiedFail, "package.json"),
-      JSON.stringify({ name: "vf-pkg", type: "module", scripts: { test: "node --test" } }),
+      JSON.stringify({
+        name: "vf-pkg",
+        type: "module",
+        scripts: { check: "node --check math-fail.mjs", test: "node --test" },
+      }),
       "utf8",
     );
     await writeFile(

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { auditGitSourceTestCoverage } from "./lib/source-test-coverage-guard.mjs";
 
 const excluded = (path) =>
   path.startsWith(".github/workflows/") ||
@@ -251,6 +252,7 @@ if (process.argv.includes("--self-test")) {
     const currentRepo = detectCurrentRepo();
     const violations = [
       ...auditPatch(diff(base, "--unified=0")),
+      ...auditGitSourceTestCoverage(base),
       ...(prBody ? auditPrBody(prBody, commitHasFile, currentRepo) : []),
     ];
     if (violations.length) {

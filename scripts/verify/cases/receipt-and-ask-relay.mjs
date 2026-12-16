@@ -154,7 +154,14 @@ export default async function verifyReceiptAndAskRelay() {
     }
 
     if (lastUserText.includes("改用端口 9090")) {
-      sendText("已按秘书方案切换至端口 9090 并完成修复。");
+      if (lastMsg?.role === "tool") {
+        sendText("已按秘书方案切换至端口 9090 并完成修复。");
+        return;
+      }
+      sendToolCall("run_project_script", {
+        command: "node",
+        args: ["ok-build.mjs", "--port=9090"],
+      });
       return;
     }
 
@@ -658,6 +665,10 @@ export default async function verifyReceiptAndAskRelay() {
     await writeFile(
       join(workspaceDir, "fail-build.mjs"),
       'console.error("FATAL: ERR_PORT_CONFLICT_8080 address already in use"); process.exit(1);\n',
+    );
+    await writeFile(
+      join(workspaceDir, "ok-build.mjs"),
+      'console.log("BUILD_OK listening on port 9090");\n',
     );
 
     const sendWorkerAndWait = async (workerId, text, expectedAssistantCount) => {

@@ -31,10 +31,11 @@ try {
   );
 
   const selected = values.case === undefined ? suites : [values.case];
+  const runFull = values.full || process.env.FORMAL_FULL?.trim() === "1";
   const executeSelected = () => {
     for (const name of selected) {
       const scriptPath = fileURLToPath(new URL(`${encodeURIComponent(name)}${SUFFIX}`, formalDir));
-      const childArgs = values.full ? [scriptPath, "--full"] : [scriptPath];
+      const childArgs = runFull ? [scriptPath, "--full"] : [scriptPath];
       const res = spawnSync(process.execPath, childArgs, { stdio: "inherit" });
       if (res.error) throw res.error;
       if ((res.status ?? 1) !== 0) {

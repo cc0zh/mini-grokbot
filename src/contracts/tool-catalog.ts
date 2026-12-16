@@ -83,6 +83,7 @@ export interface ToolCatalogEntry {
   readonly workerScopePolicy?: WorkerScopeToolPolicy;
   readonly delegatedPolicy?: DelegatedTrustToolPolicy;
   readonly fileAccess?: "read" | "write";
+  readonly scriptExecution?: boolean;
   readonly maxCallerDepth?: number;
   readonly capturesTreeHash?: boolean;
   readonly multiFileRead?: boolean;
@@ -383,6 +384,7 @@ export const TOOL_CATALOG = Object.freeze({
     detailField: "command",
     capabilityPack: "project_exec",
     delegatedPolicy: "allow",
+    scriptExecution: true,
     capturesTreeHash: true,
     allowedAgentTypes: ["general", "worker", "tester"] as const,
   }),
@@ -525,6 +527,12 @@ export const FILE_WRITE_TOOL_SET: ReadonlySet<string> = new Set(
 export const TREE_HASH_EXEC_TOOL_SET: ReadonlySet<string> = new Set(
   (Object.values(TOOL_CATALOG) as ToolCatalogEntry[])
     .filter((entry) => entry.capturesTreeHash === true)
+    .map((entry) => entry.id),
+);
+
+export const SCRIPT_EXEC_TOOL_SET: ReadonlySet<string> = new Set(
+  (Object.values(TOOL_CATALOG) as ToolCatalogEntry[])
+    .filter((entry) => entry.scriptExecution === true)
     .map((entry) => entry.id),
 );
 

@@ -30,9 +30,10 @@ export type ToolGateDenialCode =
   | "coworker_only_tool_forbidden"
   | "agent_type_tool_forbidden"
   | "write_scope_forbidden"
-  | "workflow_nested_spawn_forbidden";
+  | "workflow_nested_spawn_forbidden"
+  | "repeated_identical_error_blocked";
 
-export interface GateableToolResult {
+interface GateableToolResult {
   content: unknown[];
   details: unknown;
   isError?: boolean | undefined;
@@ -49,6 +50,7 @@ export interface GateableTool<TArgs = unknown, TPartial = unknown> {
 }
 
 const DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN = 32;
+const DEFAULT_MAX_IDENTICAL_ERROR_STREAK = 3;
 
 const DENIAL_CODES = new Set<string>([
   "secretary_tool_forbidden",
@@ -65,6 +67,7 @@ const DENIAL_CODES = new Set<string>([
   "agent_type_tool_forbidden",
   "write_scope_forbidden",
   "workflow_nested_spawn_forbidden",
+  "repeated_identical_error_blocked",
 ]);
 
 const DENIAL_FORMATTERS: Readonly<
@@ -93,6 +96,8 @@ const DENIAL_FORMATTERS: Readonly<
   write_scope_forbidden: (t, s) => `Tool "${t}" target path falls outside allowed writeScope${s}.`,
   workflow_nested_spawn_forbidden: (t, s) =>
     `Tool "${t}" is forbidden inside managed workflow node runs${s}.`,
+  repeated_identical_error_blocked: (t, s) =>
+    `Repeated identical failing invocation of "${t}" with unchanged error fingerprint was circuit-broken${s}.`,
 });
 
 export function formatToolGateDenialReason(
@@ -125,6 +130,7 @@ export interface ToolGateContext {
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
   maxDelegatedMutations?: number | undefined;
+  maxIdenticalErrorStreak?: number | undefined;
   sandboxMode?: SnapshotSandboxMode | undefined;
   callerDepth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
@@ -261,10 +267,18 @@ function evaluateWorkerToolPolicy(
   if (meta?.workerScopePolicy === "topic_only_write") {
     const rec = asArgsRecord(args);
     if (rec?.scope === "global") {
-      return { allowed: false, code: "scope_forbidden", detail: "global scope" };
+      return {
+        allowed: false,
+        code: "scope_forbidden",
+        detail: "global scope",
+      };
     }
     if (typeof rec?.topicId === "string" && rec.topicId !== actorTopicId) {
-      return { allowed: false, code: "scope_forbidden", detail: `target ${rec.topicId}` };
+      return {
+        allowed: false,
+        code: "scope_forbidden",
+        detail: `target ${rec.topicId}`,
+      };
     }
   }
   if (!capabilityRegistry) {
@@ -273,12 +287,20 @@ function evaluateWorkerToolPolicy(
       meta?.capabilityPack &&
       !allowedPacks.includes(meta.capabilityPack)
     ) {
-      return { allowed: false, code: "capability_not_mounted", detail: meta.capabilityPack };
+      return {
+        allowed: false,
+        code: "capability_not_mounted",
+        detail: meta.capabilityPack,
+      };
     }
     return { allowed: true };
   }
   if (!actorTopicId) {
-    return { allowed: false, code: "cross_topic_denied", detail: "missing actor topicId" };
+    return {
+      allowed: false,
+      code: "cross_topic_denied",
+      detail: "missing actor topicId",
+    };
   }
   const explicitTarget = resolveTargetTopicId?.(toolName, args) ?? extractTopicIdFromArgs(args);
   if (explicitTarget !== undefined && explicitTarget !== actorTopicId) {
@@ -392,7 +414,14 @@ export interface ToolGate {
   readonly trustLevel: TrustLevel;
   evaluate(toolName: string, risk: ToolRisk, args: unknown): ToolGateDecision;
   recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void;
+  recordFailure?(
+    toolName: string,
+    risk: ToolRisk,
+    idempotencyKey: string,
+    outcomeFingerprint: string,
+  ): void;
   getRecordedMutationCount(): number;
+  getConsecutiveErrorStreak?(): number;
 }
 
 function stableJson(value: unknown): string {
@@ -404,6 +433,37 @@ function stableJson(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
+export function computeToolErrorFingerprint(result: unknown): string {
+  if (typeof result === "string") {
+    return createHash("sha256").update(result.trim()).digest("hex").slice(0, 16);
+  }
+  const rawDetails =
+    result && typeof result === "object" && "details" in result
+      ? (result as { details?: unknown }).details
+      : result;
+  let normalized: unknown = rawDetails;
+  if (rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)) {
+    const {
+      durationMs: _d,
+      postExecTreeSha256: _sha,
+      spilledOutputPath: _spill,
+      ...stableFields
+    } = rawDetails as Record<string, unknown>;
+    normalized = stableFields;
+  }
+  return createHash("sha256").update(stableJson(normalized)).digest("hex").slice(0, 16);
+}
+
+function countsTowardMutationQuota(toolName: string, risk: ToolRisk): boolean {
+  const meta = getToolCatalogEntry(toolName);
+  if (meta?.idempotentSessionState === true || meta?.scriptExecution === true) return false;
+  if (risk === "control") return true;
+  if (risk === "write") {
+    return meta ? meta.fileAccess === "write" : true;
+  }
+  return false;
+}
+
 export function createToolGate(context: ToolGateContext): ToolGate {
   const trustLevel: TrustLevel = context.trustLevel ?? "human";
   const actorTopicId = context.actorTopicId ?? context.topicId ?? null;
@@ -412,8 +472,17 @@ export function createToolGate(context: ToolGateContext): ToolGate {
     1,
     context.maxDelegatedMutations ?? DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN,
   );
+  const maxIdenticalErrorStreak = Math.max(
+    2,
+    context.maxIdenticalErrorStreak ?? DEFAULT_MAX_IDENTICAL_ERROR_STREAK,
+  );
   const succeededControlKeys = new Set<string>();
   let recordedMutationCount = 0;
+  let lastErrorTuple: {
+    idempotencyKey: string;
+    outcomeFingerprint: string;
+    streak: number;
+  } | null = null;
 
   const logDecision = (
     toolName: string,
@@ -488,13 +557,25 @@ export function createToolGate(context: ToolGateContext): ToolGate {
           "readonly_shared",
         );
       }
+      if (
+        lastErrorTuple &&
+        lastErrorTuple.idempotencyKey === idempotencyKey &&
+        lastErrorTuple.streak >= maxIdenticalErrorStreak
+      ) {
+        return deny(
+          toolName,
+          risk,
+          "repeated_identical_error_blocked",
+          idempotencyKey,
+          `streak=${lastErrorTuple.streak}, fingerprint=${lastErrorTuple.outcomeFingerprint}`,
+        );
+      }
       if (!isIdempotentState && risk === "control" && succeededControlKeys.has(idempotencyKey)) {
         return deny(toolName, risk, "duplicate_mutation_blocked", idempotencyKey);
       }
       if (
-        !isIdempotentState &&
         trustLevel === "delegated" &&
-        (risk === "control" || risk === "write") &&
+        countsTowardMutationQuota(toolName, risk) &&
         recordedMutationCount >= maxDelegatedMutations
       ) {
         return deny(
@@ -510,15 +591,37 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       return { allowed: true, trustLevel, idempotencyKey };
     },
     recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void {
+      lastErrorTuple = null;
       if (getToolCatalogEntry(toolName)?.idempotentSessionState === true) return;
       if (risk === "control") {
         succeededControlKeys.add(idempotencyKey);
       }
-      if (risk === "control" || risk === "write") {
+      if (countsTowardMutationQuota(toolName, risk)) {
         recordedMutationCount += 1;
       }
     },
+    recordFailure(
+      _toolName: string,
+      _risk: ToolRisk,
+      idempotencyKey: string,
+      outcomeFingerprint: string,
+    ): void {
+      if (
+        lastErrorTuple &&
+        lastErrorTuple.idempotencyKey === idempotencyKey &&
+        lastErrorTuple.outcomeFingerprint === outcomeFingerprint
+      ) {
+        lastErrorTuple = {
+          idempotencyKey,
+          outcomeFingerprint,
+          streak: lastErrorTuple.streak + 1,
+        };
+        return;
+      }
+      lastErrorTuple = { idempotencyKey, outcomeFingerprint, streak: 1 };
+    },
     getRecordedMutationCount: () => recordedMutationCount,
+    getConsecutiveErrorStreak: () => lastErrorTuple?.streak ?? 0,
   };
 }
 
@@ -551,6 +654,13 @@ export function wrapToolsWithGate<TArgs, TPartial, T extends GateableTool<TArgs,
           const accepted = (result.details as { accepted?: boolean } | undefined)?.accepted;
           if (!result.isError && accepted !== false) {
             gate.recordSuccess(tool.name, risk, decision.idempotencyKey);
+          } else {
+            gate.recordFailure?.(
+              tool.name,
+              risk,
+              decision.idempotencyKey,
+              computeToolErrorFingerprint(result),
+            );
           }
           return result;
         },

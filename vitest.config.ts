@@ -13,8 +13,8 @@ export default defineConfig({
           environment: "node",
           pool: "threads",
           isolate: false,
-          include: ["src/**/*.{test,spec}.{ts,tsx}", "scripts/**/*.{test,spec}.ts"],
-          exclude: ["**/*.isolated.{test,spec}.{ts,tsx}", ...SHARED_EXCLUDES],
+          include: ["src/**/*.{test,spec}.{ts,tsx}", "scripts/**/*.{test,spec}.{ts,mjs}"],
+          exclude: ["**/*.isolated.{test,spec}.{ts,tsx,mjs}", ...SHARED_EXCLUDES],
         },
       },
       {
@@ -25,7 +25,7 @@ export default defineConfig({
           isolate: true,
           include: [
             "src/**/*.isolated.{test,spec}.{ts,tsx}",
-            "scripts/**/*.isolated.{test,spec}.ts",
+            "scripts/**/*.isolated.{test,spec}.{ts,mjs}",
           ],
           exclude: SHARED_EXCLUDES,
         },

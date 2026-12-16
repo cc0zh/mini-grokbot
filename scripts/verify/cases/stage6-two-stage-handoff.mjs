@@ -79,6 +79,18 @@ export default async function verifyStage6TwoStageHandoff() {
 
   await writeFile(join(ws, "src", "target.ts"), 'export const targetMode = "legacy";\n', "utf8");
   await writeFile(join(ws, "src", "drifted.ts"), 'export const driftState = "clean";\n', "utf8");
+  await writeFile(
+    join(ws, "package.json"),
+    JSON.stringify({
+      name: "s6-handoff-pkg",
+      type: "module",
+      scripts: {
+        check: "node node_modules/verify-pkg/check.mjs",
+        test: "node node_modules/verify-pkg/check.mjs",
+      },
+    }),
+    "utf8",
+  );
   await writeFile(join(ws, "src", "feature.ts"), 'export const featureValue = "v1";\n', "utf8");
   await writeFile(
     join(ws, "node_modules", "verify-pkg", "check.mjs"),
@@ -411,7 +423,11 @@ export default async function verifyStage6TwoStageHandoff() {
           process.platform === "win32" ? "verify-feature" : "node_modules/verify-pkg/check.mjs";
         await sseToolCalls(
           res,
-          [{ name: "run_project_script", arguments: { command: checkCmd } }],
+          [
+            { name: "run_project_script", arguments: { command: checkCmd } },
+            { name: "run_project_script", arguments: { command: "npm", args: ["run", "check"] } },
+            { name: "run_project_script", arguments: { command: "npm", args: ["test"] } },
+          ],
           { model },
         );
         return;
