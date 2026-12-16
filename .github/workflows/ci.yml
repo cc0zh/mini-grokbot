@@ -30,9 +30,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm arch:check
       - run: pnpm run audit:invariants
+      - run: pnpm run audit:test-hygiene
       - run: pnpm lint
       - run: node scripts/audit-agents.mjs
-      - run: node scripts/test-changed.mjs --self-test
+      - run: pnpm run typecheck
+      - run: pnpm run test:unit
       - run: pnpm build
       - run: node scripts/verify-formal.mjs
       - run: node scripts/verify-pbt.mjs
@@ -71,6 +73,7 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
+          pnpm run test:unit
           pnpm build
           node scripts/verify-formal.mjs
           node scripts/verify-pbt.mjs

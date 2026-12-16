@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { ensureDistBuilt } from "./verify/ensure-build.mjs";
+import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 import { parseCaseSelection, resolveConcurrency, runChildPool } from "./verify/parallel-pool.mjs";
 
 const scriptsDir = fileURLToPath(new URL("./", import.meta.url));
@@ -60,29 +61,36 @@ try {
 
   ensureDistBuilt({ rootDir, force: Boolean(values.build) });
 
-  if (selected.length === 1 || concurrency === 1) {
-    for (const slug of selected) {
-      const res = spawnSync(process.execPath, buildChildArgs(slug, values.screenshots), {
-        cwd: rootDir,
-        stdio: "inherit",
-      });
-      if (res.error) throw res.error;
-      if ((res.status ?? 1) !== 0) {
-        process.exitCode = res.status ?? 1;
-        throw new Error(`E2E journey failed: verify-e2e-${slug}.mjs (exit ${res.status ?? 1})`);
+  const executeSelected = async () => {
+    if (selected.length === 1 || concurrency === 1) {
+      for (const slug of selected) {
+        const res = spawnSync(process.execPath, buildChildArgs(slug, values.screenshots), {
+          cwd: rootDir,
+          stdio: "inherit",
+        });
+        if (res.error) throw res.error;
+        if ((res.status ?? 1) !== 0) {
+          process.exitCode = res.status ?? 1;
+          throw new Error(`E2E journey failed: verify-e2e-${slug}.mjs (exit ${res.status ?? 1})`);
+        }
       }
+    } else {
+      await runChildPool({
+        items: selected,
+        priorityFirst: HEAVY_E2E_FIRST,
+        concurrency,
+        buildSpawnSpec: (slug) => ({
+          command: process.execPath,
+          args: buildChildArgs(slug, values.screenshots),
+          cwd: rootDir,
+        }),
+      });
     }
+  };
+  if (values.case === undefined) {
+    await withFullTestLock("verify-e2e:full", executeSelected);
   } else {
-    await runChildPool({
-      items: selected,
-      priorityFirst: HEAVY_E2E_FIRST,
-      concurrency,
-      buildSpawnSpec: (slug) => ({
-        command: process.execPath,
-        args: buildChildArgs(slug, values.screenshots),
-        cwd: rootDir,
-      }),
-    });
+    await executeSelected();
   }
 
   const durationMs = Math.round(performance.now() - startedAt);

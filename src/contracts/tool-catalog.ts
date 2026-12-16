@@ -19,6 +19,7 @@ export const TESTER_DEFAULT_WRITE_SCOPE = Object.freeze([
   "**/*.spec.*",
   "test/**",
   "tests/**",
+  "scripts/verify/**",
 ] as const);
 
 export type ToolRiskKind = "read" | "control" | "write";

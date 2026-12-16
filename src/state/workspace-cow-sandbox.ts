@@ -25,7 +25,12 @@ import {
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";
 
 const LINKED_DEP_DIRS = ["node_modules", ".venv"] as const;
-const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 10, retryDelay: 100 } as const;
+const RM_RETRY_OPTS = {
+  recursive: true,
+  force: true,
+  maxRetries: 10,
+  retryDelay: 100,
+} as const;
 const RETRYABLE_RM_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 const verifiedMountsBySandboxReal = new Map<string, readonly CowReadonlyMount[]>();
@@ -227,6 +232,18 @@ export function materializeCowSandbox(input: {
       skippedDeps.push(depName);
     }
   }
+  const sandboxDeskDir = path.join(sandboxDir, ".desk");
+  mkdirSync(sandboxDeskDir, { recursive: true });
+  writeFileSync(
+    path.join(sandboxDeskDir, "cow-baseline.json"),
+    JSON.stringify({
+      version: 1,
+      snapshotId: input.snapshotId,
+      baseManifest: input.baseManifest,
+    }),
+    "utf8",
+  );
+
   const frozenMounts = Object.freeze([...readonlyMounts]);
   verifiedMountsBySandboxReal.set(sandboxReal, frozenMounts);
   return { sandboxDir, linkedDeps, skippedDeps, readonlyMounts: frozenMounts };

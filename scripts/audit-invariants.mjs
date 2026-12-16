@@ -259,13 +259,15 @@ const RAW_TEXT_COLUMNS = new Map([
 
 const toPosix = (p) => path.relative(ROOT, p).split(path.sep).join("/");
 
+const isColocatedTestFile = (name) => /\.(?:test|spec)\.tsx?$/.test(name);
+
 function walkTsFiles(dir, out = []) {
   for (const entry of readdirSync(dir)) {
     const full = path.join(dir, entry);
     const st = statSync(full);
     if (st.isDirectory()) {
       walkTsFiles(full, out);
-    } else if (/\.tsx?$/.test(entry) && !entry.endsWith(".d.ts")) {
+    } else if (/\.tsx?$/.test(entry) && !entry.endsWith(".d.ts") && !isColocatedTestFile(entry)) {
       out.push(full);
     }
   }
@@ -997,40 +999,6 @@ function checkFloatingAsyncCalls(relPath, sf, checker) {
   return violations;
 }
 
-const BANNED_MOCK_IDENTIFIER_RE = /^(?:fauxProvider|fauxAssistantMessage|DESK_MOCK_.*)$/;
-
-function checkNoMockInSrc(relPath, sf) {
-  const violations = [];
-  if (/mock/i.test(relPath)) {
-    violations.push({
-      rule: "NO_MOCK_IN_SRC",
-      file: relPath,
-      line: 1,
-      message: `Mock/fake source files are forbidden inside src/: ${relPath}`,
-    });
-  }
-  const visit = (node) => {
-    if (ts.isIdentifier(node) && BANNED_MOCK_IDENTIFIER_RE.test(node.text)) {
-      violations.push({
-        rule: "NO_MOCK_IN_SRC",
-        file: relPath,
-        line: lineOf(sf, node.getStart(sf)),
-        message: `Forbidden mock/faux identifier \`${node.text}\` inside src/`,
-      });
-    } else if (ts.isStringLiteralLike(node) && node.text.trim().toLowerCase() === "mock") {
-      violations.push({
-        rule: "NO_MOCK_IN_SRC",
-        file: relPath,
-        line: lineOf(sf, node.getStart(sf)),
-        message: `Forbidden "mock" mode string literal inside src/`,
-      });
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return violations;
-}
-
 let cachedBaseCompilerOptions;
 let cachedBaseHost;
 const cachedLibSourceFiles = new Map();
@@ -1105,7 +1073,10 @@ function createVirtualProgram(relPath, sourceText) {
     },
   };
   const program = ts.createProgram([absTarget], options, host);
-  return { sf: program.getSourceFile(absTarget) ?? targetSf, checker: program.getTypeChecker() };
+  return {
+    sf: program.getSourceFile(absTarget) ?? targetSf,
+    checker: program.getTypeChecker(),
+  };
 }
 
 function isJsonParseExpr(expr) {
@@ -1353,7 +1324,6 @@ function auditSourceFile(relPath, sf, checker) {
     ...checkEncodedSqlWrites(relPath, sf),
     ...checkTimersUnref(relPath, sf),
     ...checkFloatingAsyncCalls(relPath, sf, checker),
-    ...checkNoMockInSrc(relPath, sf),
     ...checkNoJsonStateMutation(relPath, sf),
     ...checkWorkerLifecycleFanin(relPath, sf),
     ...checkContractsBrowserSafe(relPath, sf),
@@ -1499,15 +1469,6 @@ function runSelfTests() {
         function trigger() {
           runCb(() => work());
         }
-      `,
-    },
-    {
-      name: "NO_MOCK_IN_SRC catches fauxProvider and mock string literal inside src/",
-      file: "src/runtime/model-config.ts",
-      expectedRule: "NO_MOCK_IN_SRC",
-      code: `
-        const mode = env.AI_MODE ?? "mock";
-        const provider = fauxProvider();
       `,
     },
     {
@@ -1740,6 +1701,6 @@ if (allViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_MOCK_IN_SRC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN, CONTRACTS_BROWSER_SAFE)`,
+    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN, CONTRACTS_BROWSER_SAFE)`,
   );
 }

@@ -1,0 +1,25 @@
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const VITEST_CLI = path.join(ROOT, "node_modules", "vitest", "vitest.mjs");
+const rawArgs = process.argv.slice(2);
+const extraArgs = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+
+const exitCode = await withFullTestLock("vitest:full", () => {
+  const res = spawnSync(
+    process.execPath,
+    [VITEST_CLI, "run", "--passWithNoTests", "--root", ROOT, ...extraArgs],
+    {
+      cwd: ROOT,
+      stdio: "inherit",
+      env: process.env,
+    },
+  );
+  if (res.error) throw res.error;
+  return res.status ?? 1;
+});
+
+process.exit(exitCode);

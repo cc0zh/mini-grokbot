@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 
 const formalDir = new URL("./verify/formal/", import.meta.url);
 const SUFFIX = ".formal.ts";
@@ -30,16 +31,23 @@ try {
   );
 
   const selected = values.case === undefined ? suites : [values.case];
-  for (const name of selected) {
-    const scriptPath = fileURLToPath(new URL(`${encodeURIComponent(name)}${SUFFIX}`, formalDir));
-    const childArgs = values.full ? [scriptPath, "--full"] : [scriptPath];
-    const res = spawnSync(process.execPath, childArgs, { stdio: "inherit" });
-    if (res.error) throw res.error;
-    if ((res.status ?? 1) !== 0) {
-      process.exitCode = res.status ?? 1;
-      throw new Error(`Formal suite failed: formal/${name} (exit ${res.status ?? 1})`);
+  const executeSelected = () => {
+    for (const name of selected) {
+      const scriptPath = fileURLToPath(new URL(`${encodeURIComponent(name)}${SUFFIX}`, formalDir));
+      const childArgs = values.full ? [scriptPath, "--full"] : [scriptPath];
+      const res = spawnSync(process.execPath, childArgs, { stdio: "inherit" });
+      if (res.error) throw res.error;
+      if ((res.status ?? 1) !== 0) {
+        process.exitCode = res.status ?? 1;
+        throw new Error(`Formal suite failed: formal/${name} (exit ${res.status ?? 1})`);
+      }
+      console.log(`PASS formal/${name}`);
     }
-    console.log(`PASS formal/${name}`);
+  };
+  if (values.case === undefined) {
+    await withFullTestLock("verify-formal:full", executeSelected);
+  } else {
+    executeSelected();
   }
   const durationMs = Math.round(performance.now() - startedAt);
   console.log(`Formal summary: ${selected.length} suite(s) passed in ${durationMs}ms`);
