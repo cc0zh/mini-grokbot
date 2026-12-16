@@ -47,7 +47,7 @@ function abortChildSubagentOnCancel(
         verifyCommand: null,
         subagentMode: null,
       });
-      return applyWorkerLifecycleInTx(ctx.store, childThreadId, "stop_worker");
+      return applyWorkerLifecycleInTx(ctx.store, childThreadId, "worker_stop");
     });
     flushWorkerLifecyclePostCommit(ctx, effects);
     if (snapshotId) {

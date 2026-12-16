@@ -19,6 +19,7 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../contracts/index.js";
+import { SCRIPT_EXEC_TOOL_SET } from "../contracts/index.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import {
   DispatchPolicy,
@@ -245,10 +246,14 @@ function buildDataTurnToolSpec(
       ? { checkFileWriteFreshness: dataTools.handlers.checkFileWriteFreshness }
       : {}),
     ...(dataTools.handlers.capturePreScriptReadState
-      ? { capturePreScriptReadState: dataTools.handlers.capturePreScriptReadState }
+      ? {
+          capturePreScriptReadState: dataTools.handlers.capturePreScriptReadState,
+        }
       : {}),
     ...(dataTools.handlers.reconcilePostScriptReadState
-      ? { reconcilePostScriptReadState: dataTools.handlers.reconcilePostScriptReadState }
+      ? {
+          reconcilePostScriptReadState: dataTools.handlers.reconcilePostScriptReadState,
+        }
       : {}),
     resolveTargetTopicId: dataTools.handlers.resolveTargetTopicId,
     handlers: dataTools.handlers,
@@ -508,7 +513,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           return resolved;
         },
         onToolActivityHook: (evt) => {
-          if (evt.phase === "finished" && evt.toolName === "run_project_script") {
+          if (evt.phase === "finished" && SCRIPT_EXEC_TOOL_SET.has(evt.toolName)) {
             observedScripts.push(`${evt.detail || "script"}: ${evt.isError ? "failed" : "ok"}`);
           }
         },

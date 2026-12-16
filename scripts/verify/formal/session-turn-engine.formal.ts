@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   AgentTurnDriver,
   AgentTurnExecutionRequest,
   AgentTurnExecutionResult,
   DeskQueuedUpdate,
   EmpiricalTurnEvidence,
-} from "../../../dist/contracts/index.js";
-import { DeskCoordinator } from "../../../dist/orchestration/desk-coordinator.js";
-import {
-  applyWorkerLifecycleInTx,
-  reconcileStartupControlPlaneInTx,
-} from "../../../dist/orchestration/worker-lifecycle.js";
-import { openDatabase } from "../../../dist/state/db.js";
+} from "../../../src/contracts/index.js";
+import type { DeskCoordinator as DeskCoordinatorType } from "../../../src/orchestration/desk-coordinator.js";
+import type {
+  applyWorkerLifecycleInTx as applyWorkerLifecycleInTxType,
+  reconcileStartupControlPlaneInTx as reconcileStartupControlPlaneInTxType,
+} from "../../../src/orchestration/worker-lifecycle.js";
+import type { openDatabase as openDatabaseType } from "../../../src/state/db.js";
 
 const RETRY_DELAY_MS = 400;
 const WATCHDOG_ADVANCE_MS = 125_000;
@@ -391,22 +393,37 @@ interface StepInspection {
   readonly actions: readonly EngineAction[];
 }
 
+export interface EngineFormalDeps {
+  readonly openDatabase: typeof openDatabaseType;
+  readonly DeskCoordinator: typeof DeskCoordinatorType;
+  readonly applyWorkerLifecycleInTx: typeof applyWorkerLifecycleInTxType;
+  readonly reconcileStartupControlPlaneInTx: typeof reconcileStartupControlPlaneInTxType;
+}
+
 interface ReusableMemoryDb {
-  readonly db: ReturnType<typeof openDatabase>;
+  readonly db: ReturnType<typeof openDatabaseType>;
+  countQueuedHumanTurns(tid: string): number;
   resetClean(): void;
   close(): void;
 }
 
-function createReusableMemoryDb(): ReusableMemoryDb {
-  const db = openDatabase(":memory:");
+function createReusableMemoryDb(openDb: typeof openDatabaseType): ReusableMemoryDb {
+  const db = openDb(":memory:");
   const rows = db
     .prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'meta' AND name NOT LIKE '%_fts%'",
     )
     .all() as Array<{ name: string }>;
   const clearStatements = rows.map((r) => db.prepare(`DELETE FROM "${r.name}"`));
+  const countQueuedStmt = db.prepare(
+    "SELECT COUNT(*) AS cnt FROM session_mailbox WHERE target_thread_id = ? AND signal_kind = 'human_turn'",
+  );
   return {
     db,
+    countQueuedHumanTurns(tid: string): number {
+      const row = countQueuedStmt.get(tid) as { cnt?: number } | undefined;
+      return Number(row?.cnt ?? 0);
+    },
     resetClean() {
       db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
       for (const stmt of clearStatements) {
@@ -426,20 +443,13 @@ async function runReplaySession(
   knownNodeSignatures: Map<string, string>,
   reusableDb: ReusableMemoryDb,
   clock: ReturnType<typeof createEngineVirtualClock>,
+  deps: EngineFormalDeps,
 ): Promise<StepInspection> {
   clock.reset();
   clock.install();
   reusableDb.resetClean();
   const { db } = reusableDb;
-
-  const countQueuedHumanTurns = (tid: string): number => {
-    const row = db
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM session_mailbox WHERE target_thread_id = ? AND signal_kind = 'human_turn'",
-      )
-      .get(tid) as { cnt?: number } | undefined;
-    return Number(row?.cnt ?? 0);
-  };
+  const countQueuedHumanTurns = (tid: string): number => reusableDb.countQueuedHumanTurns(tid);
 
   const threadByAlias = new Map<string, string>([["secretary", "secretary"]]);
   const aliasByThread = new Map<string, string>([["secretary", "secretary"]]);
@@ -538,7 +548,7 @@ async function runReplaySession(
     DESK_MAX_CALLBACK_AUTO_RETRIES: "1",
   };
 
-  const desk = new DeskCoordinator(db, driver, env);
+  const desk = new deps.DeskCoordinator(db, driver, env);
   const origPublish = desk.events.publish.bind(desk.events);
   desk.events.publish = ((event, data) => {
     const payload = data as { runId?: unknown };
@@ -823,7 +833,7 @@ async function runReplaySession(
       return null;
     };
 
-    const checkDeterminismAtPrefix = (prefixKey: string): void => {
+    const checkDeterminismAtPrefix = (prefixKey: string): string => {
       const sig = computeSignature();
       const expected = knownNodeSignatures.get(prefixKey);
       if (expected !== undefined && expected !== sig) {
@@ -832,10 +842,12 @@ async function runReplaySession(
         );
       }
       knownNodeSignatures.set(prefixKey, sig);
+      return sig;
     };
 
+    let initSig: string | null = null;
     if (trace.length === 0) {
-      checkDeterminismAtPrefix("");
+      initSig = checkDeterminismAtPrefix("");
     }
 
     const prefixLabels: string[] = [];
@@ -845,15 +857,15 @@ async function runReplaySession(
         // Verify known parent node signature determinism on every replayed branch before applying the leaf action
         checkDeterminismAtPrefix(prefixLabels.join(" >> "));
       }
-      await applyAction(act, desk, clock, harness);
+      await applyAction(act, desk, clock, harness, deps);
       await clock.drainMicrotasksAndImmediates();
       prefixLabels.push(formatActionLabel(act));
     }
 
-    if (trace.length > 0) {
-      checkDeterminismAtPrefix(prefixLabels.join(" >> "));
-    }
-    const finalSig = computeSignature();
+    const finalSig =
+      trace.length > 0
+        ? checkDeterminismAtPrefix(prefixLabels.join(" >> "))
+        : (initSig ?? computeSignature());
     const finalViolation = checkViolation();
     const actions = finalViolation ? [] : buildCandidateActions(desk, clock, harness);
     return { signature: finalSig, violation: finalViolation, actions };
@@ -865,9 +877,10 @@ async function runReplaySession(
 
 async function applyAction(
   act: EngineAction,
-  desk: DeskCoordinator,
+  desk: DeskCoordinatorType,
   clock: ReturnType<typeof createEngineVirtualClock>,
   harness: ReplayHarness,
+  deps: EngineFormalDeps,
 ): Promise<void> {
   switch (act.kind) {
     case "send_human": {
@@ -1014,9 +1027,9 @@ async function applyAction(
       h.staleEpochFencedInDb = true;
       desk.store.transaction(() => {
         if (h.threadAlias === "secretary") {
-          reconcileStartupControlPlaneInTx(desk.store);
+          deps.reconcileStartupControlPlaneInTx(desk.store);
         } else {
-          applyWorkerLifecycleInTx(desk.store, h.threadId, "workflow_startup_abort");
+          deps.applyWorkerLifecycleInTx(desk.store, h.threadId, "workflow_startup_abort");
         }
       });
       return;
@@ -1137,7 +1150,7 @@ async function applyAction(
 }
 
 function buildCandidateActions(
-  desk: DeskCoordinator,
+  desk: DeskCoordinatorType,
   clock: ReturnType<typeof createEngineVirtualClock>,
   harness: ReplayHarness,
 ): EngineAction[] {
@@ -1277,7 +1290,10 @@ function buildCandidateActions(
       !h.callbackDispatched &&
       (h.threadAlias === "secretary" || h.threadAlias.startsWith("S"))
     ) {
-      actions.push({ kind: "fence_epoch_without_signal", runAlias: h.runAlias });
+      actions.push({
+        kind: "fence_epoch_without_signal",
+        runAlias: h.runAlias,
+      });
     }
 
     actions.push({ kind: "driver_complete", runAlias: h.runAlias });
@@ -1288,12 +1304,20 @@ function buildCandidateActions(
 
 export async function exploreEngineConfig(
   cfg: EngineExploreConfig,
+  deps: EngineFormalDeps,
 ): Promise<{ states: number; counterexample?: string }> {
-  const reusableDb = createReusableMemoryDb();
+  const reusableDb = createReusableMemoryDb(deps.openDatabase);
   const clock = createEngineVirtualClock();
   try {
     const knownNodeSignatures = new Map<string, string>();
-    const initInspect = await runReplaySession([], cfg, knownNodeSignatures, reusableDb, clock);
+    const initInspect = await runReplaySession(
+      [],
+      cfg,
+      knownNodeSignatures,
+      reusableDb,
+      clock,
+      deps,
+    );
     if (initInspect.violation) {
       return { states: 1, counterexample: `=> ${initInspect.violation}` };
     }
@@ -1319,6 +1343,7 @@ export async function exploreEngineConfig(
             knownNodeSignatures,
             reusableDb,
             clock,
+            deps,
           );
           const nk = inspected.signature;
           if (inspected.violation) {
@@ -1354,7 +1379,7 @@ export async function exploreEngineConfig(
   }
 }
 
-const FAST_CONFIGS: readonly EngineExploreConfig[] = [
+export const FAST_CONFIGS: readonly EngineExploreConfig[] = [
   {
     name: "engine-stream-retry-preempt-fast",
     mode: "stream_retry_preempt",
@@ -1396,7 +1421,7 @@ const FAST_CONFIGS: readonly EngineExploreConfig[] = [
   },
 ];
 
-const FULL_CONFIGS: readonly EngineExploreConfig[] = [
+export const FULL_CONFIGS: readonly EngineExploreConfig[] = [
   {
     name: "engine-stream-retry-preempt-full",
     mode: "stream_retry_preempt",
@@ -1438,29 +1463,7 @@ const FULL_CONFIGS: readonly EngineExploreConfig[] = [
   },
 ];
 
-const FULL = process.env.FORMAL_FULL?.trim() === "1" || process.argv.includes("--full");
-const activeConfigs = FULL ? FULL_CONFIGS : FAST_CONFIGS;
-
-let totalStates = 0;
-const suiteStart = Date.now();
-for (const cfg of activeConfigs) {
-  const t0 = Date.now();
-  const res = await exploreEngineConfig(cfg);
-  const dt = Date.now() - t0;
-  assert.equal(
-    res.counterexample,
-    undefined,
-    `Formal violation in ${cfg.name}:\n${res.counterexample ?? ""}`,
-  );
-  assert(
-    res.states > cfg.minStates,
-    `${cfg.name}: expected > ${cfg.minStates} states, got ${res.states}`,
-  );
-  totalStates += res.states;
-  console.log(`PASS [formal] ${cfg.name}: ${res.states} states explored in ${dt}ms`);
-}
-
-const bugProbeCfg: EngineExploreConfig = {
+export const KNOWN_FINDING_SECRETARY_CALLBACK_CONFIG: EngineExploreConfig = {
   name: "known-finding-secretary-callback-interrupt-after-dispatch",
   mode: "secretary_callback_handoff",
   maxHumanTurns: 1,
@@ -1474,14 +1477,58 @@ const bugProbeCfg: EngineExploreConfig = {
   allowInterruptAfterCallbackDispatch: true,
   minStates: 10,
 };
-const bugProbeRes = await exploreEngineConfig(bugProbeCfg);
-assert(
-  bugProbeRes.counterexample?.includes("secretary_callback_dispatch") &&
-    bugProbeRes.counterexample.includes(
-      "CONVERGENCE: worker W2 stuck in workerState='running' after all turns and timers drained",
-    ),
-  "Known finding probe for secretary callback preemption after dispatch_worker did not reproduce expected counterexample",
-);
-console.log(
-  `PASS [formal] session-turn-engine (${FULL ? "full" : "fast"}): ${totalStates} states + known-finding probe verified in ${Date.now() - suiteStart}ms`,
-);
+
+const isDirectCli =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+
+if (isDirectCli) {
+  const [
+    { DeskCoordinator },
+    { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx },
+    { openDatabase },
+  ] = await Promise.all([
+    import("../../../dist/orchestration/desk-coordinator.js"),
+    import("../../../dist/orchestration/worker-lifecycle.js"),
+    import("../../../dist/state/db.js"),
+  ]);
+  const deps = {
+    openDatabase,
+    DeskCoordinator,
+    applyWorkerLifecycleInTx,
+    reconcileStartupControlPlaneInTx,
+  } as unknown as EngineFormalDeps;
+  const FULL = process.env.FORMAL_FULL?.trim() === "1" || process.argv.includes("--full");
+  const activeConfigs = FULL ? FULL_CONFIGS : FAST_CONFIGS;
+
+  let totalStates = 0;
+  const suiteStart = Date.now();
+  for (const cfg of activeConfigs) {
+    const t0 = Date.now();
+    const res = await exploreEngineConfig(cfg, deps);
+    const dt = Date.now() - t0;
+    assert.equal(
+      res.counterexample,
+      undefined,
+      `Formal violation in ${cfg.name}:\n${res.counterexample ?? ""}`,
+    );
+    assert(
+      res.states > cfg.minStates,
+      `${cfg.name}: expected > ${cfg.minStates} states, got ${res.states}`,
+    );
+    totalStates += res.states;
+    console.log(`PASS [formal] ${cfg.name}: ${res.states} states explored in ${dt}ms`);
+  }
+
+  const bugProbeRes = await exploreEngineConfig(KNOWN_FINDING_SECRETARY_CALLBACK_CONFIG, deps);
+  assert(
+    bugProbeRes.counterexample?.includes("secretary_callback_dispatch") &&
+      bugProbeRes.counterexample.includes(
+        "CONVERGENCE: worker W2 stuck in workerState='running' after all turns and timers drained",
+      ),
+    "Known finding probe for secretary callback preemption after dispatch_worker did not reproduce expected counterexample",
+  );
+  console.log(
+    `PASS [formal] session-turn-engine (${FULL ? "full" : "fast"}): ${totalStates} states + known-finding probe verified in ${Date.now() - suiteStart}ms`,
+  );
+}

@@ -7,6 +7,7 @@ description: >
 # SessionTurnEngine 与 DeskCoordinator 的形式化验证
 
 属性：
+
 - **安全性（每步必查）**：
   1. 任意会话线程在 SQLite `runs` 表中最多存在 1 条 `running` 记录，且与 `getActiveRunId` 严格一致；违反会导致同会话并发双写与回执覆盖。
   2. 任意 `runId` 最多发出 1 次 `desk.run_finished` 终态事件，且进入 `completed`/`failed` 后终态与 `failureCode` 不可逆转；违反会导致前端流式状态错乱与重复回调。
@@ -18,31 +19,31 @@ description: >
 
 ## 运行与结果解读
 
-- 日常快速档：`pnpm run test:unit src/orchestration/session-turn-engine.formal.test.ts` 或 `node scripts/verify-formal.mjs --case session-turn-engine`
-- 完整穷举档：`FORMAL_FULL=1 pnpm run test:unit src/orchestration/session-turn-engine.formal.test.ts` 或 `node scripts/verify-formal.mjs --case session-turn-engine --full`
+- 日常快速档：`pnpm run test:unit scripts/verify/formal/session-turn-engine.formal.test.ts` 或 `node scripts/verify-formal.mjs --case session-turn-engine`
+- 完整穷举档：`FORMAL_FULL=1 pnpm run test:unit scripts/verify/formal/session-turn-engine.formal.test.ts` 或 `node scripts/verify-formal.mjs --case session-turn-engine --full`
 - 步骤读法与排错原则：先对照源码确认模型事件顺序是否真实；模型错修模型，业务错先补确定性单测复现再修业务代码；严禁放宽断言或调小核心配额与状态数下限。若抛出 `回放不确定`，说明生产路径引入了越过虚拟时钟的真实时间、随机数或外部异步 I/O，必须封堵非确定性来源。
 
 ## 覆盖与源码同步
 
 最后核对一致提交：`55ae57b`（`2026-12-16`），关键依赖版本：`node>=22.19.0 (node:sqlite)`、`typescript@5.9.3`。
 
-| 模型部分 | 对应生产代码文件与函数 |
-| --- | --- |
-| `send_human(..., queue / interrupt)` | `src/orchestration/desk-coordinator.ts` `sendMessage` -> `src/orchestration/session-mailbox.ts` `deliverSignal` |
-| `stop_worker(W1 / W2)` | `src/orchestration/worker-lifecycle.ts` `stopWorkerLifecycleOp` / `applyWorkerLifecycleInTx` |
-| `driver_delta` / `clock_advance_watchdog` | `src/orchestration/session-turn-engine.ts` `createUniversalTurnMonitor` & `src/orchestration/run-watchdog.ts` `RunWatchdog` |
-| `driver_transient_drop` / `clock_advance_retry` / `driver_transient_fail` | `src/orchestration/session-turn-engine.ts` `executeTurn` / `commitFencedTurnFailure` |
+| 模型部分                                                                     | 对应生产代码文件与函数                                                                                                                                                     |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `send_human(..., queue / interrupt)`                                         | `src/orchestration/desk-coordinator.ts` `sendMessage` -> `src/orchestration/session-mailbox.ts` `deliverSignal`                                                            |
+| `stop_worker(W1 / W2)`                                                       | `src/orchestration/worker-lifecycle.ts` `stopWorkerLifecycleOp` / `applyWorkerLifecycleInTx`                                                                               |
+| `driver_delta` / `clock_advance_watchdog`                                    | `src/orchestration/session-turn-engine.ts` `createUniversalTurnMonitor` & `src/orchestration/run-watchdog.ts` `RunWatchdog`                                                |
+| `driver_transient_drop` / `clock_advance_retry` / `driver_transient_fail`    | `src/orchestration/session-turn-engine.ts` `executeTurn` / `commitFencedTurnFailure`                                                                                       |
 | `driver_ack_abort` / `fence_epoch_without_signal` / `driver_zombie_complete` | `src/orchestration/session-turn-engine.ts` `commitFencedTurnCompletion` (`fencedTransaction(turnFence)`) & `reconcileStartupControlPlaneInTx` / `applyWorkerLifecycleInTx` |
-| `spawn_scout_wait` / `spawn_scout_async` | `src/orchestration/subagent-operations.ts` `spawnSubagentOp` & `src/orchestration/subagent-settlement.ts` `awaitSpawnedSubagentCompletion` / `settleSubagentTurnOp` |
-| `secretary_callback_dispatch` | `src/orchestration/control-role-spec.ts` `createControlPlaneRoleSpec` & `src/orchestration/role-tool-bindings.ts` `buildControlPlaneToolBindings` |
+| `spawn_scout_wait` / `spawn_scout_async`                                     | `src/orchestration/subagent-operations.ts` `spawnSubagentOp` & `src/orchestration/subagent-settlement.ts` `awaitSpawnedSubagentCompletion` / `settleSubagentTurnOp`        |
+| `secretary_callback_dispatch`                                                | `src/orchestration/control-role-spec.ts` `createControlPlaneRoleSpec` & `src/orchestration/role-tool-bindings.ts` `buildControlPlaneToolBindings`                          |
 
 检查变更命令：`git diff --stat 55ae57b..HEAD -- src/orchestration/session-turn-engine.ts src/orchestration/session-mailbox.ts src/orchestration/worker-lifecycle.ts src/orchestration/subagent-operations.ts src/orchestration/subagent-settlement.ts src/orchestration/control-role-spec.ts`
 
 ## 自检：故意改坏代码必须变红
 
-| 临时破坏改法 | 预期报错反例 |
-| --- | --- |
-| 在 `src/orchestration/worker-lifecycle.ts` 将 `WORKER_LIFECYCLE_POLICIES.stop_worker.cascadeChildren` 改为 `false` | `1. spawn_scout_async(R1) -> 2. stop_worker(W1) => SAFETY: paused/dismissed parent W1 left child subagent S1 in running state` |
+| 临时破坏改法                                                                                                                                                                                  | 预期报错反例                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 在 `src/orchestration/worker-lifecycle.ts` 将 `WORKER_LIFECYCLE_POLICIES.worker_stop.cascadeChildren` 改为 `false`                                                                            | `1. spawn_scout_async(R1) -> 2. stop_worker(W1) => SAFETY: paused/dismissed parent W1 left child subagent S1 in running state`                      |
 | 在 `src/orchestration/session-turn-engine.ts` 单独令 `commitFencedTurnCompletion` (:337) 绕过旧 `turnFence` 版本号校验（即使保留 `:517` `controller.signal.aborted` 与 `:550` `stale_epoch`） | `1. fence_epoch_without_signal(R1) -> 2. driver_zombie_complete(R1) => SAFETY: zombie stale driver output polluted committed messages on secretary` |
 
 ## 验证范围与不覆盖清单
