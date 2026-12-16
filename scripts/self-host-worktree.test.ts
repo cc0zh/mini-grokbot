@@ -355,6 +355,10 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     expect(parsed.hostVerifyTier).toBe("full");
     expect(parsed.minProdPlanes).toBe(2);
     expect(parsed.minCorePlanes).toBe(2);
+    expect(parsed.keepWorktree).toBe(false);
+    expect(parseSelfHostCliArgs(["--prompt", "Keep wt", "--keep-worktree"]).keepWorktree).toBe(
+      true,
+    );
     expect(CORE_PROD_PLANES).toEqual(["governance", "orchestration", "state"]);
 
     const tempDir = makeTempRoot("mgb-self-host-env-");
@@ -1374,4 +1378,185 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
       await noopUpstream.close();
     }
   }, 45_000);
+
+  it("supports minProdPlanes=0 for non-src changes while preserving zero-change/hygiene checks and retains worktree when keepWorktree=true", async () => {
+    const tempDir = makeTempRoot("mgb-keep-wt-");
+    const repoDir = path.join(tempDir, "repo");
+    const worktreeRoot = path.join(tempDir, "wt");
+    const artifactsDir = path.join(tempDir, "artifacts");
+    initFixtureGitRepo(repoDir);
+
+    // 1. Empty porcelain still fails even when minProdPlanes=0, minCorePlanes=0
+    const emptyZeroMin = auditTargetWorktreeChanges({
+      worktreeDir: repoDir,
+      minProdPlanes: 0,
+      minCorePlanes: 0,
+    });
+    expect(emptyZeroMin.ok).toBe(false);
+    expect(emptyZeroMin.violations).toContain(
+      "Target worktree has zero git changes (git status --porcelain is empty).",
+    );
+
+    // 2. Non-src file passes when minProdPlanes=0, minCorePlanes=0, and junk/hygiene still fail
+    mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+    writeFileSync(path.join(repoDir, "docs", "guide.md"), "# Guide\n", "utf8");
+    const nonSrcAudit = auditTargetWorktreeChanges({
+      worktreeDir: repoDir,
+      minProdPlanes: 0,
+      minCorePlanes: 0,
+    });
+    expect(nonSrcAudit.ok).toBe(true);
+    expect(nonSrcAudit.changedPaths).toEqual(["docs/guide.md"]);
+
+    writeFileSync(path.join(repoDir, "scratch.tmp"), "junk\n", "utf8");
+    const junkAudit = auditTargetWorktreeChanges({
+      worktreeDir: repoDir,
+      minProdPlanes: 0,
+      minCorePlanes: 0,
+    });
+    expect(junkAudit.ok).toBe(false);
+    expect(
+      junkAudit.violations.some((v) => v.includes("Uncleaned temporary/secret junk files")),
+    ).toBe(true);
+    rmSync(path.join(repoDir, "scratch.tmp"), { force: true });
+    rmSync(path.join(repoDir, "docs"), { recursive: true, force: true });
+
+    // 3. Full loopback run with keepWorktree=true + minProdPlanes=0 retains worktree & writes summary metadata
+    const upstream = await startLoopbackFakeUpstream(({ res, body }) => {
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const tools = Array.isArray(body.tools) ? body.tools : [];
+      const toolNames = tools.map((t) => {
+        if (!t || typeof t !== "object") return "";
+        const fn = (t as { function?: { name?: string }; name?: string }).function;
+        return fn?.name ?? (t as { name?: string }).name ?? "";
+      });
+      const isSecretary = toolNames.includes("dispatch_worker");
+      const lastUserIdx = messages.findLastIndex(
+        (m) =>
+          Boolean(m && typeof m === "object" && (m as { role?: string }).role === "user") &&
+          !readMessageContent(m).includes("<steer>"),
+      );
+      const lastUserText = lastUserIdx >= 0 ? readMessageContent(messages[lastUserIdx]) : "";
+      const trailingToolMsgs = (
+        lastUserIdx >= 0 ? messages.slice(lastUserIdx + 1) : messages
+      ).filter((m) =>
+        Boolean(m && typeof m === "object" && (m as { role?: string }).role === "tool"),
+      );
+      const usage = { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 };
+
+      if (isSecretary) {
+        if (lastUserText.includes("<desk-updates")) {
+          writeSseReply(res, "非源码交付已完成。", usage);
+          return;
+        }
+        if (trailingToolMsgs.length === 0) {
+          const topicId = /<topic id="([^"]+)"/.exec(lastUserText)?.[1] ?? "";
+          writeSseToolCalls(
+            res,
+            [
+              {
+                name: "dispatch_worker",
+                arguments: {
+                  topicId,
+                  brief: "生成非源码文档",
+                  prompt: "写入 docs/guide.md 并运行 check",
+                },
+              },
+            ],
+            usage,
+          );
+          return;
+        }
+        writeSseReply(res, "已派发文档任务。", usage);
+        return;
+      }
+
+      if (trailingToolMsgs.length === 0) {
+        writeSseToolCalls(
+          res,
+          [
+            {
+              name: "write_project_file",
+              arguments: { path: "docs/guide.md", content: "# Retained Guide\n" },
+            },
+          ],
+          usage,
+        );
+        return;
+      }
+      if (trailingToolMsgs.length === 1) {
+        writeSseToolCalls(
+          res,
+          [
+            {
+              name: "run_project_script",
+              arguments: { command: "npm", args: ["run", "check"] },
+            },
+            {
+              name: "run_project_script",
+              arguments: {
+                command: "node",
+                args: ["--test", "src/governance/calc.test.ts", "src/state/ledger.test.ts"],
+              },
+            },
+          ],
+          usage,
+        );
+        return;
+      }
+      writeSseReply(res, "已写入 docs/guide.md 并通过 check。", usage);
+    });
+
+    let runRes: Awaited<ReturnType<typeof runSelfHostWorktree>> | null = null;
+    try {
+      runRes = await runSelfHostWorktree({
+        prompt: "生成 docs/guide.md 并保留工作树以供后续采摘。",
+        repoRoot: repoDir,
+        worktreeRoot,
+        artifactsDir,
+        keepArtifacts: true,
+        keepWorktree: true,
+        minProdPlanes: 0,
+        minCorePlanes: 0,
+        dryRunLoopback: true,
+        modelOverrides: {
+          OPENAI_BASE_URL: upstream.baseUrl,
+          OPENAI_API_KEY: "sk-keep-wt-loopback-key-123456",
+          OPENAI_MODEL: "loopback-dry-run-model",
+        },
+        serverEntryPath: SERVER_DIST_ENTRY,
+        customVerifyCommands: [{ command: "node", args: ["scripts/check.mjs"] }],
+      });
+
+      expect(runRes.error).toBeNull();
+      expect(runRes.ok).toBe(true);
+      expect(runRes.worktreeRetained).toBe(true);
+      expect(runRes.worktreeDir && existsSync(runRes.worktreeDir)).toBe(true);
+      expect(runRes.branchName).toBeTruthy();
+      expect(existsSync(path.join(runRes.worktreeDir as string, "docs", "guide.md"))).toBe(true);
+
+      const summary = JSON.parse(
+        readFileSync(path.join(artifactsDir, "run-summary.json"), "utf8"),
+      ) as {
+        cleanup?: {
+          worktreeRetained?: boolean;
+          worktreeDir?: string | null;
+          branchName?: string | null;
+        };
+      };
+      expect(summary.cleanup?.worktreeRetained).toBe(true);
+      expect(summary.cleanup?.worktreeDir).toBe("<WORKTREE>");
+      expect(summary.cleanup?.branchName).toBe(runRes.branchName);
+    } finally {
+      await upstream.close();
+      if (runRes?.worktreeDir && runRes.branchName) {
+        cleanupIsolatedWorktree({
+          repoRoot: repoDir,
+          runRootDir: path.dirname(runRes.worktreeDir),
+          worktreeDir: runRes.worktreeDir,
+          branchName: runRes.branchName,
+        });
+      }
+    }
+  }, 60_000);
 });

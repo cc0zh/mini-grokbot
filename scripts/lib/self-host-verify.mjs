@@ -733,7 +733,7 @@ export function auditTargetWorktreeChanges({
   if (junkFiles.length > 0) {
     violations.push(`Uncleaned temporary/secret junk files in worktree: ${junkFiles.join(", ")}`);
   }
-  if (prodSrcFiles.length === 0) {
+  if (minProdPlanes > 0 && prodSrcFiles.length === 0) {
     violations.push("No production source files under src/**/*.ts(x) were created or modified.");
   }
   if (prodPlanes.size < minProdPlanes) {
@@ -751,7 +751,7 @@ export function auditTargetWorktreeChanges({
   const colocatedTestFiles = testFiles.filter(
     (t) => /\.test\.tsx?$/.test(t) && prodDirs.has(path.posix.dirname(t)),
   );
-  if (colocatedTestFiles.length === 0) {
+  if (minProdPlanes > 0 && colocatedTestFiles.length === 0) {
     violations.push(
       "Expected at least one co-located *.test.ts(x) change in the same directory as a modified production file.",
     );

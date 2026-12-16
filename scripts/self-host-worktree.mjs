@@ -120,6 +120,7 @@ export function formatSelfHostCliHelp() {
     "      --min-prod-planes <int>       Minimum touched src/<plane>/ count required (default: 2)",
     "      --min-core-planes <int>       Minimum touched core planes in {governance, orchestration, state} (default: 2)",
     "      --topic-title <title>         Topic title created on target Desk (default: Self-Host Worktree Task)",
+    "      --keep-worktree               Retain isolated worktree and temp branch after run completes",
     "      --keep-on-failure             Retain isolated worktree and temp branch when run fails",
     "  -h, --help                        Show this help message",
   ].join("\n");
@@ -154,6 +155,7 @@ export function parseSelfHostCliArgs(rawArgv = process.argv.slice(2)) {
       "min-prod-planes": { type: "string", default: "2" },
       "min-core-planes": { type: "string", default: "2" },
       "topic-title": { type: "string", default: "Self-Host Worktree Task" },
+      "keep-worktree": { type: "boolean", default: false },
       "keep-on-failure": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -220,6 +222,7 @@ export function parseSelfHostCliArgs(rawArgv = process.argv.slice(2)) {
     minProdPlanes: parseNonNegIntFlag(values["min-prod-planes"], "--min-prod-planes"),
     minCorePlanes: parseNonNegIntFlag(values["min-core-planes"], "--min-core-planes"),
     topicTitle: values["topic-title"]?.trim() || "Self-Host Worktree Task",
+    keepWorktree: Boolean(values["keep-worktree"]),
     keepOnFailure: Boolean(values["keep-on-failure"]),
   };
 }
@@ -713,6 +716,7 @@ export async function runSelfHostWorktree({
   minProdPlanes = 2,
   minCorePlanes = 2,
   topicTitle = "Self-Host Worktree Task",
+  keepWorktree = false,
   keepOnFailure = false,
   serverEntryPath,
   autoApproveDispatch = true,
@@ -757,6 +761,7 @@ export async function runSelfHostWorktree({
   let agentExecutionMs = 0;
   let cleanupReport = { ok: true, errors: [] };
   let pidVerification = { allExited: true, alivePids: [] };
+  let retainWorktree = false;
 
   try {
     failureStage = "model_preflight";
@@ -899,7 +904,7 @@ export async function runSelfHostWorktree({
       failureError = `Tracked subprocess PIDs still alive after teardown: ${pidVerification.alivePids.join(", ")}`;
     }
 
-    const retainWorktree = keepOnFailure && exitCode !== 0;
+    retainWorktree = Boolean(keepWorktree || (keepOnFailure && exitCode !== 0));
     if (worktree && !retainWorktree) {
       cleanupReport = cleanupIsolatedWorktree(worktree);
       if (!cleanupReport.ok && exitCode === 0) {
@@ -950,6 +955,8 @@ export async function runSelfHostWorktree({
             : null,
           cleanup: {
             worktreeRetained: retainWorktree,
+            worktreeDir: retainWorktree ? (worktree?.worktreeDir ?? null) : null,
+            branchName: retainWorktree ? (worktree?.branchName ?? null) : null,
             cleanupOk: cleanupReport.ok,
             cleanupErrors: cleanupReport.errors,
             allPidsExited: pidVerification.allExited,
@@ -978,10 +985,10 @@ export async function runSelfHostWorktree({
         ? proxy.sanitizer.sanitizeText(failureError)
         : failureError
       : null,
-    artifactsDir: keepArtifacts || (keepOnFailure && exitCode !== 0) ? artifactsDir : null,
+    artifactsDir: keepArtifacts || retainWorktree ? artifactsDir : null,
     worktreeDir: worktree?.worktreeDir ?? null,
     branchName: worktree?.branchName ?? null,
-    worktreeRetained: Boolean(keepOnFailure && exitCode !== 0),
+    worktreeRetained: retainWorktree,
     settlement: deskResult?.settlement ?? null,
     proxyMetrics: proxy?.getMetrics() ?? null,
     hostVerification,
@@ -1022,6 +1029,9 @@ if (isDirectCli) {
           failureStage: result.failureStage,
           error: result.error,
           artifactsDir: result.artifactsDir,
+          worktreeRetained: result.worktreeRetained,
+          worktreeDir: result.worktreeRetained ? result.worktreeDir : null,
+          branchName: result.worktreeRetained ? result.branchName : null,
           settlement: result.settlement,
           proxyBreaker: result.proxyMetrics?.breaker ?? null,
           proxyTokens: result.proxyMetrics
