@@ -1,6 +1,3 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import {
   type CapabilityPackId,
   MAX_FORK_BRANCHES,
@@ -431,21 +428,17 @@ function buildPresetBlueprint(
   return PRESET_BUILDERS[presetId](args);
 }
 
-const WORKFLOW_FILE_EXTS = [".yaml", ".yml", ".json"] as const;
-
-function resolveGlobalWorkflowsDir(overrideDir?: string | null, env = process.env): string {
-  const custom = overrideDir?.trim() || env.DESK_GLOBAL_WORKFLOWS_DIR?.trim();
-  return custom || path.join(os.homedir(), ".grokbot", "workflows");
-}
-
-function findPresetFileInDir(dir: string | null, presetId: string): string | null {
-  if (!dir || !existsSync(dir)) return null;
-  for (const ext of WORKFLOW_FILE_EXTS) {
-    const candidate = path.join(dir, `${presetId}${ext}`);
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
+export type ExternalWorkflowPresetInput =
+  | {
+      readonly presetSource: "project" | "global";
+      readonly rawText: string;
+      readonly readError?: undefined;
+    }
+  | {
+      readonly presetSource: "project" | "global";
+      readonly readError: string;
+      readonly rawText?: undefined;
+    };
 
 export type ResolvedWorkflowPresetResult =
   | {
@@ -460,18 +453,29 @@ export type ResolvedWorkflowPresetResult =
       readonly errors: readonly WorkflowValidationError[];
     };
 
-function loadAndValidateExternalFile(params: {
-  filePath: string;
+function parseAndValidateExternalDocument(params: {
+  externalPreset: ExternalWorkflowPresetInput;
   presetId: WorkflowPresetId;
-  presetSource: "project" | "global";
   mergedArgs: Readonly<Record<string, unknown>>;
   titleOverride?: string | undefined;
   topicCapabilityPacks?: readonly CapabilityPackId[] | undefined;
 }): ResolvedWorkflowPresetResult {
+  if ("readError" in params.externalPreset && typeof params.externalPreset.readError === "string") {
+    return {
+      ok: false,
+      code: "invalid_blueprint",
+      errors: [
+        {
+          code: "invalid_blueprint_syntax",
+          message: params.externalPreset.readError,
+        },
+      ],
+    };
+  }
+
   let parsedDoc: unknown;
   try {
-    const rawText = readFileSync(params.filePath, "utf8");
-    parsedDoc = parseDeclarativeWorkflowDocument(rawText);
+    parsedDoc = parseDeclarativeWorkflowDocument(params.externalPreset.rawText);
   } catch (error) {
     return {
       ok: false,
@@ -514,16 +518,14 @@ function loadAndValidateExternalFile(params: {
   return {
     ok: true,
     presetId: params.presetId,
-    presetSource: params.presetSource,
+    presetSource: params.externalPreset.presetSource,
     blueprint: schemaRes.data,
   };
 }
 
 export function resolveWorkflowPreset(input: {
   readonly presetId: string;
-  readonly workspacePath?: string | null;
-  readonly globalWorkflowsDir?: string | null;
-  readonly env?: NodeJS.ProcessEnv;
+  readonly externalPreset?: ExternalWorkflowPresetInput | null;
   readonly args?: Readonly<Record<string, unknown>>;
   readonly presetArgs?: WorkflowPresetBuildArgs;
   readonly topicCapabilityPacks?: readonly CapabilityPackId[];
@@ -534,7 +536,10 @@ export function resolveWorkflowPreset(input: {
       ok: false,
       code: "preset_not_found",
       errors: [
-        { code: "invalid_blueprint_syntax", message: `Invalid presetId "${input.presetId}".` },
+        {
+          code: "invalid_blueprint_syntax",
+          message: `Invalid presetId "${input.presetId}".`,
+        },
       ],
     };
   }
@@ -549,28 +554,10 @@ export function resolveWorkflowPreset(input: {
       : {}),
   };
 
-  const projectDir = input.workspacePath
-    ? path.join(input.workspacePath, ".grokbot", "workflows")
-    : null;
-  const projectFile = findPresetFileInDir(projectDir, presetId);
-  if (projectFile) {
-    return loadAndValidateExternalFile({
-      filePath: projectFile,
+  if (input.externalPreset) {
+    return parseAndValidateExternalDocument({
+      externalPreset: input.externalPreset,
       presetId,
-      presetSource: "project",
-      mergedArgs,
-      titleOverride: input.presetArgs?.title,
-      topicCapabilityPacks: input.topicCapabilityPacks,
-    });
-  }
-
-  const globalDir = resolveGlobalWorkflowsDir(input.globalWorkflowsDir, input.env);
-  const globalFile = findPresetFileInDir(globalDir, presetId);
-  if (globalFile) {
-    return loadAndValidateExternalFile({
-      filePath: globalFile,
-      presetId,
-      presetSource: "global",
       mergedArgs,
       titleOverride: input.presetArgs?.title,
       topicCapabilityPacks: input.topicCapabilityPacks,
@@ -602,35 +589,6 @@ export function resolveWorkflowPreset(input: {
       },
     ],
   };
-}
-
-export function listAvailableWorkflowPresetIds(options?: {
-  readonly workspacePath?: string | null;
-  readonly globalWorkflowsDir?: string | null;
-  readonly env?: NodeJS.ProcessEnv;
-}): Array<{ presetId: WorkflowPresetId; presetSource: WorkflowPresetSource }> {
-  const seen = new Map<WorkflowPresetId, WorkflowPresetSource>();
-  const scanDir = (dir: string | null, source: "project" | "global") => {
-    if (!dir || !existsSync(dir)) return;
-    for (const entry of readdirSync(dir).sort()) {
-      const ext = WORKFLOW_FILE_EXTS.find((e) => entry.endsWith(e));
-      if (!ext) continue;
-      const slug = entry.slice(0, -ext.length);
-      const parsed = workflowPresetIdSchema.safeParse(slug);
-      if (parsed.success && !seen.has(parsed.data)) {
-        seen.set(parsed.data, source);
-      }
-    }
-  };
-  scanDir(
-    options?.workspacePath ? path.join(options.workspacePath, ".grokbot", "workflows") : null,
-    "project",
-  );
-  scanDir(resolveGlobalWorkflowsDir(options?.globalWorkflowsDir, options?.env), "global");
-  for (const id of workflowBuiltinPresetIdSchema.options) {
-    if (!seen.has(id)) seen.set(id, "builtin");
-  }
-  return [...seen.entries()].map(([presetId, presetSource]) => ({ presetId, presetSource }));
 }
 
 export type CriticVerdictReason =
@@ -679,7 +637,6 @@ export const WORKFLOW_PRESETS = Object.freeze({
   "shadow-self-heal": buildShadowSelfHealBlueprint,
   build: buildPresetBlueprint,
   resolve: resolveWorkflowPreset,
-  listAvailable: listAvailableWorkflowPresetIds,
   parseCriticVerdict,
   ids: workflowBuiltinPresetIdSchema.options,
 });

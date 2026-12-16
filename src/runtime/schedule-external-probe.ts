@@ -10,6 +10,11 @@ import {
   MAX_PROBE_BODY_DIGEST_BYTES,
   parseRetryAfterMs,
 } from "./schedule-probe-http.js";
+import {
+  guardedWebFetch,
+  isWebFetchDenied,
+  type WebFetchValidateOptions,
+} from "./web-fetch-guard.js";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 const MIN_PROBE_TIMEOUT_MS = 50;
@@ -18,13 +23,17 @@ const MAX_PROBE_URLS_PER_SCHEDULE = 8;
 const MAX_CACHE_ENTRIES = 256;
 const INLINE_URL_SCHEME_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>)\]]+/g;
 
-export interface HttpScheduleExternalProbeOptions {
+export interface HttpScheduleExternalProbeOptions extends WebFetchValidateOptions {
   readonly urls?: readonly string[];
   readonly extractTaskPromptUrls?: boolean;
   readonly timeoutMs?: number;
   readonly maxBodyBytes?: number;
   readonly now?: () => number;
   readonly fetchImpl?: typeof fetch;
+}
+
+interface ProbeGuardForwardOptions extends WebFetchValidateOptions {
+  readonly fetchImpl?: typeof fetch | undefined;
 }
 
 interface CachedEndpointState {
@@ -43,7 +52,10 @@ function extractPromptCandidateUrls(taskPrompt: string): string[] {
   return matches.map((raw) => raw.replace(/[.,;:!?]+$/g, "")).filter((u) => u.length > 0);
 }
 
-function validateSafeProbeUrl(rawUrl: string): { targetUrl: string; digestKey: string } {
+function normalizeProbeTargetKey(rawUrl: string): {
+  targetUrl: string;
+  digestKey: string;
+} {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -105,33 +117,42 @@ function buildPreservedState(
 }
 
 async function executeSingleFetch(params: {
-  readonly fetchImpl: typeof fetch;
+  readonly guardOptions: ProbeGuardForwardOptions;
   readonly targetUrl: string;
   readonly method: "HEAD" | "GET";
   readonly headers: Record<string, string>;
   readonly timeoutMs: number;
   readonly outerSignal: AbortSignal | undefined;
-}): Promise<{ ok: true; response: Response } | { ok: false; errorCode: string }> {
+}): Promise<{ ok: true; response: Response } | { ok: false; denied: boolean; errorCode: string }> {
   const timeoutSignal = AbortSignal.timeout(params.timeoutMs);
   const signal = params.outerSignal
     ? AbortSignal.any([params.outerSignal, timeoutSignal])
     : timeoutSignal;
   try {
-    const response = await params.fetchImpl(params.targetUrl, {
+    const { response } = await guardedWebFetch(params.targetUrl, {
+      ...params.guardOptions,
+      maxRedirects: 0,
+      timeoutMs: params.timeoutMs,
+      signal,
       method: params.method,
       headers: params.headers,
-      redirect: "error",
-      credentials: "omit",
-      signal,
     });
     return { ok: true, response };
   } catch (err) {
+    if (isWebFetchDenied(err)) {
+      return {
+        ok: false,
+        denied: true,
+        errorCode: `external_probe_${err.code}`,
+      };
+    }
     const timedOut =
       timeoutSignal.aborted ||
       Boolean(params.outerSignal?.aborted) ||
       (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"));
     return {
       ok: false,
+      denied: false,
       errorCode: timedOut ? "external_probe_timeout" : "external_probe_network_error",
     };
   }
@@ -188,7 +209,7 @@ async function handleOkProbeResponse(params: {
   readonly timeoutMs: number;
   readonly maxBodyBytes: number;
   readonly outerSignal: AbortSignal | undefined;
-  readonly fetchImpl: typeof fetch;
+  readonly guardOptions: ProbeGuardForwardOptions;
   readonly digestKey: string;
   readonly cacheKey: string;
   readonly cache: Map<string, CachedEndpointState>;
@@ -217,7 +238,7 @@ async function handleOkProbeResponse(params: {
   if (params.methodUsed === "HEAD") {
     await cancelResponseBodySafe(response);
     const getFetched = await executeSingleFetch({
-      fetchImpl: params.fetchImpl,
+      guardOptions: params.guardOptions,
       targetUrl: params.targetUrl,
       method: "GET",
       headers: params.headers,
@@ -225,7 +246,7 @@ async function handleOkProbeResponse(params: {
       outerSignal: params.outerSignal,
     });
     if (!getFetched.ok) {
-      if (cached?.fingerprint) {
+      if (!getFetched.denied && cached?.fingerprint) {
         setBoundedCache(cache, cacheKey, buildPreservedState(cached, getOnly));
         return [digestKey, cached.fingerprint];
       }
@@ -272,10 +293,10 @@ async function probeSingleEndpoint(params: {
   readonly maxBodyBytes: number;
   readonly now: () => number;
   readonly outerSignal: AbortSignal | undefined;
-  readonly fetchImpl: typeof fetch;
+  readonly guardOptions: ProbeGuardForwardOptions;
   readonly cache: Map<string, CachedEndpointState>;
 }): Promise<readonly [digestKey: string, fingerprint: string]> {
-  const { targetUrl, digestKey } = validateSafeProbeUrl(params.rawUrl);
+  const { targetUrl, digestKey } = normalizeProbeTargetKey(params.rawUrl);
   const cacheKey = `${params.scheduleId}:${sha256Hex(targetUrl)}`;
   const cached = params.cache.get(cacheKey);
   const nowMs = params.now();
@@ -295,7 +316,7 @@ async function probeSingleEndpoint(params: {
   let getOnly = Boolean(cached?.getOnly);
   let methodUsed: "HEAD" | "GET" = getOnly ? "GET" : "HEAD";
   let fetched = await executeSingleFetch({
-    fetchImpl: params.fetchImpl,
+    guardOptions: params.guardOptions,
     targetUrl,
     method: methodUsed,
     headers,
@@ -313,7 +334,7 @@ async function probeSingleEndpoint(params: {
     methodUsed = "GET";
     setBoundedCache(params.cache, cacheKey, buildPreservedState(cached, true));
     fetched = await executeSingleFetch({
-      fetchImpl: params.fetchImpl,
+      guardOptions: params.guardOptions,
       targetUrl,
       method: "GET",
       headers,
@@ -323,7 +344,7 @@ async function probeSingleEndpoint(params: {
   }
 
   if (!fetched.ok) {
-    if (cached?.fingerprint) {
+    if (!fetched.denied && cached?.fingerprint) {
       setBoundedCache(params.cache, cacheKey, buildPreservedState(cached, getOnly));
       return [digestKey, cached.fingerprint];
     }
@@ -351,7 +372,7 @@ async function probeSingleEndpoint(params: {
     timeoutMs: params.timeoutMs,
     maxBodyBytes: params.maxBodyBytes,
     outerSignal: params.outerSignal,
-    fetchImpl: params.fetchImpl,
+    guardOptions: params.guardOptions,
     digestKey,
     cacheKey,
     cache: params.cache,
@@ -362,7 +383,12 @@ async function probeSingleEndpoint(params: {
 export function createHttpScheduleExternalProbe(
   options: HttpScheduleExternalProbeOptions = {},
 ): ScheduleExternalProbePort {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const guardOptions: ProbeGuardForwardOptions = {
+    lookupImpl: options.lookupImpl,
+    allowLoopbackForTesting: options.allowLoopbackForTesting,
+    allowedLoopbackOriginsForTesting: options.allowedLoopbackOriginsForTesting,
+    fetchImpl: options.fetchImpl,
+  };
   const timeoutMs = clampProbeTimeoutMs(options.timeoutMs);
   const maxBodyBytes = clampMaxBodyBytes(options.maxBodyBytes);
   const now = options.now ?? Date.now;
@@ -388,7 +414,7 @@ export function createHttpScheduleExternalProbe(
           maxBodyBytes,
           now,
           outerSignal: input.signal,
-          fetchImpl,
+          guardOptions,
           cache,
         });
         digests[digestKey] = fingerprint;

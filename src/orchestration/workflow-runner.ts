@@ -18,6 +18,7 @@ import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import { parseCriticVerdict, WORKFLOW_PRESETS } from "../governance/workflow-presets.js";
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
+import { readExternalWorkflowPresetFile } from "../state/workflow-preset-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { promoteSnapshotOp, refreshSnapshotStateOp } from "./snapshot-operations.js";
 import {
@@ -79,6 +80,7 @@ function resolveBlueprintFromInput(
   input: DispatchWorkflowInput,
   workspacePath: string,
   topicCapabilityPacks: readonly CapabilityPackId[],
+  env: NodeJS.ProcessEnv,
 ):
   | {
       ok: true;
@@ -97,9 +99,14 @@ function resolveBlueprintFromInput(
     };
   }
   if (!input.presetId) return { ok: false };
-  const resolved = WORKFLOW_PRESETS.resolve({
+  const externalPreset = readExternalWorkflowPresetFile({
     presetId: input.presetId,
     workspacePath,
+    env,
+  });
+  const resolved = WORKFLOW_PRESETS.resolve({
+    presetId: input.presetId,
+    externalPreset,
     ...(input.args ? { args: input.args } : {}),
     presetArgs: buildPresetArgsFromInput(input, topicCapabilityPacks),
     topicCapabilityPacks,
@@ -117,7 +124,10 @@ export function dispatchWorkflowOp(
   ctx: DeskRuntimeContext,
   input: DispatchWorkflowInput,
 ):
-  | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
+  | {
+      status: 200;
+      data: { workflowRun: WorkflowRunSummary; checkpointId: null };
+    }
   | { status: 400; code: "invalid_request"; errors?: readonly unknown[] }
   | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
   const targetTopicId = input.topicId?.trim();
@@ -126,7 +136,12 @@ export function dispatchWorkflowOp(
   if (!topic) return { status: 404, code: "topic_not_found" };
   if (!topic.workspacePath) return { status: 404, code: "workspace_not_bound" };
 
-  const resolved = resolveBlueprintFromInput(input, topic.workspacePath, topic.capabilityPackIds);
+  const resolved = resolveBlueprintFromInput(
+    input,
+    topic.workspacePath,
+    topic.capabilityPackIds,
+    ctx.env,
+  );
   if (!resolved.ok) {
     return {
       status: 400,
@@ -157,7 +172,10 @@ export function dispatchWorkflowOp(
   const baseManifest = snapshotBaselineBlobs(topic.workspacePath);
   const runId = randomUUID();
   const created = ctx.store.transaction(() => {
-    const topicRoot = ctx.store.snapshots.ensureRootSnapshot({ topicId: topic.id, baseManifest });
+    const topicRoot = ctx.store.snapshots.ensureRootSnapshot({
+      topicId: topic.id,
+      baseManifest,
+    });
     const runRoot = ctx.store.snapshots.forkSnapshot({
       topicId: topic.id,
       parentSnapshotId: topicRoot.id,
@@ -216,7 +234,10 @@ export function dispatchWorkflowOp(
   ctx.runGuarded("workflow_start", () =>
     withRunLock(ctx, runId, () => processWorkflowEffects(ctx, runId, initialEffects)),
   );
-  return { status: 200, data: { workflowRun: created.summary, checkpointId: null } };
+  return {
+    status: 200,
+    data: { workflowRun: created.summary, checkpointId: null },
+  };
 }
 
 export async function handleWorkerTurnSettledOp(
@@ -310,7 +331,10 @@ export async function handleWorkerTurnSettledOp(
         updatedAt: nowIso,
       });
     });
-    ctx.emitUpdate("workflow_updated", { topicId: run.topicId, workerSessionId: threadId });
+    ctx.emitUpdate("workflow_updated", {
+      topicId: run.topicId,
+      workerSessionId: threadId,
+    });
     await processWorkflowEffects(ctx, run.id, adv.effects);
   });
 }
@@ -319,7 +343,10 @@ export function promoteWorkflowBranchOp(
   ctx: DeskRuntimeContext,
   input: { workflowRunId: string; branchKey: string },
 ):
-  | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: string } }
+  | {
+      status: 200;
+      data: { workflowRun: WorkflowRunSummary; checkpointId: string };
+    }
   | {
       status: 404;
       code: "workflow_not_found" | "branch_not_found" | "workspace_not_bound" | "manifest_missing";
@@ -380,14 +407,20 @@ export function promoteWorkflowBranchOp(
     `人工裁决已采纳分支「${input.branchKey}」（Checkpoint ${promo.checkpoint.id.slice(0, 8)}）。`,
     { checkpointId: promo.checkpoint.id, wakeSecretary: false },
   );
-  return { status: 200, data: { workflowRun: summary, checkpointId: promo.checkpoint.id } };
+  return {
+    status: 200,
+    data: { workflowRun: summary, checkpointId: promo.checkpoint.id },
+  };
 }
 
 export function cancelWorkflowOp(
   ctx: DeskRuntimeContext,
   input: { workflowRunId: string },
 ):
-  | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
+  | {
+      status: 200;
+      data: { workflowRun: WorkflowRunSummary; checkpointId: null };
+    }
   | { status: 404; code: "workflow_not_found" } {
   const run = ctx.store.transaction(
     () => ctx.store.workflows.getById(input.workflowRunId),
@@ -454,8 +487,14 @@ export function resumeWorkflowOp(
   ctx: DeskRuntimeContext,
   input: { workflowRunId: string },
 ):
-  | { status: 200; data: { workflowRun: WorkflowRunSummary; checkpointId: null } }
-  | { status: 404; code: "workflow_not_found" | "topic_not_found" | "workspace_not_bound" }
+  | {
+      status: 200;
+      data: { workflowRun: WorkflowRunSummary; checkpointId: null };
+    }
+  | {
+      status: 404;
+      code: "workflow_not_found" | "topic_not_found" | "workspace_not_bound";
+    }
   | { status: 409; code: "workflow_not_failed" | "no_resumable_nodes" } {
   const run = ctx.store.transaction(
     () => ctx.store.workflows.getById(input.workflowRunId),
@@ -468,7 +507,9 @@ export function resumeWorkflowOp(
   if (!topic.workspacePath) return { status: 404, code: "workspace_not_bound" };
 
   const effectsToRun: WorkflowEffect[] = [];
-  const nextStates: Record<string, WorkflowNodeRuntimeState> = { ...run.nodeStates };
+  const nextStates: Record<string, WorkflowNodeRuntimeState> = {
+    ...run.nodeStates,
+  };
   const ts = new Date().toISOString();
 
   for (const [key, ns] of Object.entries(run.nodeStates)) {

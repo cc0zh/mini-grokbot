@@ -10,7 +10,10 @@ async function closeServer(srv: Server): Promise<void> {
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-function makeTopicAndSchedule(taskPrompt: string): { topic: Topic; schedule: Schedule } {
+function makeTopicAndSchedule(taskPrompt: string): {
+  topic: Topic;
+  schedule: Schedule;
+} {
   const nowIso = "2026-12-16T00:00:00.000Z";
   return {
     topic: {
@@ -39,7 +42,10 @@ function makeTopicAndSchedule(taskPrompt: string): { topic: Topic; schedule: Sch
 describe("schedule-external-probe", () => {
   it("handles HEAD 405 -> GET fallback, If-None-Match 304 cache hit, and Retry-After 429 cooldown with virtual clock", async () => {
     let clockMs = Date.UTC(2026, 11, 16, 10, 0, 0);
-    const seenRequests: Array<{ method: string; ifNoneMatch: string | undefined }> = [];
+    const seenRequests: Array<{
+      method: string;
+      ifNoneMatch: string | undefined;
+    }> = [];
     let currentEtag = '"v1"';
     let forceStatus: number | null = null;
 
@@ -64,7 +70,10 @@ describe("schedule-external-probe", () => {
         res.end();
         return;
       }
-      res.writeHead(200, { ETag: currentEtag, "Content-Type": "application/json" });
+      res.writeHead(200, {
+        ETag: currentEtag,
+        "Content-Type": "application/json",
+      });
       res.end(JSON.stringify({ version: currentEtag }));
     });
 
@@ -75,6 +84,7 @@ describe("schedule-external-probe", () => {
     try {
       const probePort = createHttpScheduleExternalProbe({
         now: () => clockMs,
+        allowLoopbackForTesting: true,
       });
       const { topic, schedule } = makeTopicAndSchedule(`Check ${feedUrl}.`);
 
@@ -143,9 +153,13 @@ describe("schedule-external-probe", () => {
 
     await once(srv.listen(0, "127.0.0.1"), "listening");
     const port = (srv.address() as AddressInfo).port;
+    const allowedOrigins = new Set([`http://127.0.0.1:${port}`]);
 
     try {
-      const probePort = createHttpScheduleExternalProbe({ maxBodyBytes: 1024 });
+      const probePort = createHttpScheduleExternalProbe({
+        maxBodyBytes: 1024,
+        allowedLoopbackOriginsForTesting: allowedOrigins,
+      });
       const ctx = makeTopicAndSchedule(`Monitor http://127.0.0.1:${port}/plain`);
       const d1 = await probePort.probe(ctx);
       payloadMode = "small_v2";
@@ -156,17 +170,26 @@ describe("schedule-external-probe", () => {
 
       // Uncached oversize body fails closed with external_probe_body_too_large
       payloadMode = "oversize";
-      const freshOversizeProbe = createHttpScheduleExternalProbe({ maxBodyBytes: 1024 });
+      const freshOversizeProbe = createHttpScheduleExternalProbe({
+        maxBodyBytes: 1024,
+        allowedLoopbackOriginsForTesting: allowedOrigins,
+      });
       await expect(freshOversizeProbe.probe(ctx)).rejects.toThrow("external_probe_body_too_large");
 
-      // Redirect fails closed under redirect: "error"
+      // Redirect fails closed under guardedWebFetch maxRedirects: 0
       payloadMode = "redirect";
-      const freshRedirectProbe = createHttpScheduleExternalProbe({ maxBodyBytes: 1024 });
-      await expect(freshRedirectProbe.probe(ctx)).rejects.toThrow("external_probe_network_error");
+      const freshRedirectProbe = createHttpScheduleExternalProbe({
+        maxBodyBytes: 1024,
+        allowedLoopbackOriginsForTesting: allowedOrigins,
+      });
+      await expect(freshRedirectProbe.probe(ctx)).rejects.toThrow(
+        "external_probe_too_many_redirects",
+      );
 
       // Protocol & embedded credential guards
       const credProbe = createHttpScheduleExternalProbe({
         urls: [`http://admin:pass@127.0.0.1:${port}/plain`],
+        allowedLoopbackOriginsForTesting: allowedOrigins,
       });
       await expect(credProbe.probe(makeTopicAndSchedule("no inline url"))).rejects.toThrow(
         "external_probe_credentials_forbidden",
@@ -180,6 +203,56 @@ describe("schedule-external-probe", () => {
       );
     } finally {
       await closeServer(srv);
+    }
+  });
+
+  it("blocks SSRF probes against loopback, private RFC1918, cloud metadata IPs, and DNS-rebound private addresses by default", async () => {
+    let loopbackHits = 0;
+    const trapServer = createServer((req, res) => {
+      loopbackHits += 1;
+      req.resume();
+      res.writeHead(200, { ETag: '"secret"' });
+      res.end("internal-secret");
+    });
+
+    await once(trapServer.listen(0, "127.0.0.1"), "listening");
+    const port = (trapServer.address() as AddressInfo).port;
+
+    try {
+      const defaultProbe = createHttpScheduleExternalProbe();
+
+      await expect(
+        defaultProbe.probe(makeTopicAndSchedule(`Poll http://127.0.0.1:${port}/secret`)),
+      ).rejects.toThrow("external_probe_blocked_ip");
+
+      await expect(
+        defaultProbe.probe(makeTopicAndSchedule(`Poll http://localhost:${port}/secret`)),
+      ).rejects.toThrow("external_probe_blocked_hostname");
+
+      await expect(
+        defaultProbe.probe(makeTopicAndSchedule("Poll http://169.254.169.254/latest/meta-data/")),
+      ).rejects.toThrow("external_probe_blocked_ip");
+
+      await expect(
+        defaultProbe.probe(makeTopicAndSchedule("Poll http://10.0.0.1/internal-admin")),
+      ).rejects.toThrow("external_probe_blocked_ip");
+
+      // DNS resolution returning a private/loopback IP must fail closed before issuing fetch
+      let fetchCalls = 0;
+      const dnsRebindProbe = createHttpScheduleExternalProbe({
+        lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          return new Response("unexpected", { status: 200 });
+        },
+      });
+      await expect(
+        dnsRebindProbe.probe(makeTopicAndSchedule("Poll https://rebind.example.com/feed.xml")),
+      ).rejects.toThrow("external_probe_blocked_ip");
+      expect(fetchCalls).toBe(0);
+      expect(loopbackHits).toBe(0);
+    } finally {
+      await closeServer(trapServer);
     }
   });
 });

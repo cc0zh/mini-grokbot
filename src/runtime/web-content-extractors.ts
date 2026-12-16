@@ -293,7 +293,7 @@ async function tryFetchGitHubSpecialTarget(
 
 export async function fetchDirectWebPage(
   url: string,
-  fetchImpl: typeof fetch,
+  fetchImpl?: typeof fetch,
   guardOptions: DirectWebExtractorOptions = {},
 ): Promise<DirectWebPageFetchResult> {
   const maxResponseBytes = guardOptions.maxResponseBytes ?? MAX_WEB_RESPONSE_BYTES;
@@ -480,7 +480,7 @@ async function searchViaGitHubPublicApi(
 
 export async function searchViaDirectFetch(
   query: string,
-  fetchImpl: typeof fetch,
+  fetchImpl: typeof fetch | undefined,
   directSearchBaseUrl: string,
   guardOptions: DirectWebExtractorOptions = {},
 ): Promise<WebSearchResult[] | null> {

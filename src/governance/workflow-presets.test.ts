@@ -1,6 +1,3 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "./exec-argv.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
@@ -58,7 +55,7 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
     });
   });
 
-  it("validates builtin presets, project > global > builtin YAML resolution, and incompatible_agent_sandbox static rejection", () => {
+  it("validates builtin presets, pure in-memory YAML/JSON resolution, and incompatible_agent_sandbox static rejection", () => {
     const arena = WORKFLOW_PRESETS["arena-compare"]({
       prompt: "对比两种缓存实现",
       branches: ["LRU", "LFU"],
@@ -72,63 +69,68 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
     }
     expect(WorkflowKernel.validateBlueprint(arena).ok).toBe(true);
 
-    const root = mkdtempSync(join(tmpdir(), "mgb-wf-presets-"));
-    try {
-      const wsDir = join(root, "ws");
-      const globalDir = join(root, "global");
-      mkdirSync(join(wsDir, ".grokbot", "workflows"), { recursive: true });
-      mkdirSync(globalDir, { recursive: true });
+    const validYaml = (title: string) =>
+      [
+        `title: "${title}"`,
+        "entryNodeId: step1",
+        "autoPromoteOnVerify: false",
+        "nodes:",
+        "  - kind: task",
+        "    nodeId: step1",
+        "    title: 第一步",
+        "    agentType: scout",
+        "    sandboxMode: readonly_shared",
+        '    promptTemplate: "只读调研 {{goal}}"',
+        "edges: []",
+      ].join("\n");
 
-      const validYaml = (title: string) =>
-        [
-          `title: "${title}"`,
-          "entryNodeId: step1",
-          "autoPromoteOnVerify: false",
-          "nodes:",
-          "  - kind: task",
-          "    nodeId: step1",
-          "    title: 第一步",
-          "    agentType: scout",
-          "    sandboxMode: readonly_shared",
-          '    promptTemplate: "只读调研 {{goal}}"',
-          "edges: []",
-        ].join("\n");
+    const globalResolved = WORKFLOW_PRESETS.resolve({
+      presetId: "custom-flow",
+      externalPreset: {
+        presetSource: "global",
+        rawText: validYaml("Global Flow"),
+      },
+      args: { goal: "缓存架构" },
+    });
+    expect(globalResolved.ok).toBe(true);
+    if (globalResolved.ok) {
+      expect(globalResolved.presetSource).toBe("global");
+      expect(globalResolved.blueprint.title).toBe("Global Flow");
+      const n0 = globalResolved.blueprint.nodes[0];
+      expect(n0?.kind === "task" ? n0.promptTemplate : "").toBe("只读调研 缓存架构");
+    }
 
-      writeFileSync(join(globalDir, "custom-flow.yaml"), validYaml("Global Flow"), "utf8");
-      const globalResolved = WORKFLOW_PRESETS.resolve({
-        presetId: "custom-flow",
-        workspacePath: wsDir,
-        globalWorkflowsDir: globalDir,
-        args: { goal: "缓存架构" },
-      });
-      expect(globalResolved.ok).toBe(true);
-      if (globalResolved.ok) {
-        expect(globalResolved.presetSource).toBe("global");
-        expect(globalResolved.blueprint.title).toBe("Global Flow");
-      }
+    const projectResolved = WORKFLOW_PRESETS.resolve({
+      presetId: "custom-flow",
+      externalPreset: {
+        presetSource: "project",
+        rawText: validYaml("Project Override"),
+      },
+      args: { goal: "缓存架构" },
+    });
+    expect(projectResolved.ok).toBe(true);
+    if (projectResolved.ok) {
+      expect(projectResolved.presetSource).toBe("project");
+      expect(projectResolved.blueprint.title).toBe("Project Override");
+    }
 
-      // Project workflow overrides global workflow of the same ID
-      writeFileSync(
-        join(wsDir, ".grokbot", "workflows", "custom-flow.yaml"),
-        validYaml("Project Override"),
-        "utf8",
-      );
-      const projectResolved = WORKFLOW_PRESETS.resolve({
-        presetId: "custom-flow",
-        workspacePath: wsDir,
-        globalWorkflowsDir: globalDir,
-        args: { goal: "缓存架构" },
-      });
-      expect(projectResolved.ok).toBe(true);
-      if (projectResolved.ok) {
-        expect(projectResolved.presetSource).toBe("project");
-        expect(projectResolved.blueprint.title).toBe("Project Override");
-      }
+    // Builtin fallback when no externalPreset is provided
+    const builtinFallback = WORKFLOW_PRESETS.resolve({
+      presetId: "shadow-self-heal",
+      externalPreset: null,
+      presetArgs: { prompt: "修复连接池泄漏" },
+    });
+    expect(builtinFallback.ok).toBe(true);
+    if (builtinFallback.ok) {
+      expect(builtinFallback.presetSource).toBe("builtin");
+    }
 
-      // Readonly agentType (scout/reviewer) paired with cow_isolated must be rejected statically
-      writeFileSync(
-        join(wsDir, ".grokbot", "workflows", "bad-sandbox.yaml"),
-        [
+    // Readonly agentType (scout/reviewer) paired with cow_isolated must be rejected statically
+    const badResolved = WORKFLOW_PRESETS.resolve({
+      presetId: "bad-sandbox",
+      externalPreset: {
+        presetSource: "project",
+        rawText: [
           'title: "Bad Sandbox"',
           "entryNodeId: s1",
           "autoPromoteOnVerify: false",
@@ -141,19 +143,11 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
           '    promptTemplate: "hi"',
           "edges: []",
         ].join("\n"),
-        "utf8",
-      );
-      const badResolved = WORKFLOW_PRESETS.resolve({
-        presetId: "bad-sandbox",
-        workspacePath: wsDir,
-        globalWorkflowsDir: globalDir,
-      });
-      expect(badResolved.ok).toBe(false);
-      if (!badResolved.ok) {
-        expect(badResolved.errors.some((e) => e.code === "incompatible_agent_sandbox")).toBe(true);
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true });
+      },
+    });
+    expect(badResolved.ok).toBe(false);
+    if (!badResolved.ok) {
+      expect(badResolved.errors.some((e) => e.code === "incompatible_agent_sandbox")).toBe(true);
     }
   });
 
@@ -179,10 +173,16 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
           onFail: "escalate" as const,
         },
       ],
-      edges: [{ kind: "next" as const, edgeId: "e1", fromNodeId: "impl", toNodeId: "verify" }],
+      edges: [
+        {
+          kind: "next" as const,
+          edgeId: "e1",
+          fromNodeId: "impl",
+          toNodeId: "verify",
+        },
+      ],
     };
 
-    // receipt_status gate fails if workerReceipt has verificationStatus: "failed"
     const failedGate = WorkflowKernel.evaluateVerifyGate({
       gate: { kind: "receipt_status" },
       currentTreeSha256: "a".repeat(64),
@@ -195,7 +195,6 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
     });
     expect(failedGate.status).toBe("failed");
 
-    // Single-path terminal verify_gate auto-emits promote_snapshot before complete_run
     const adv = WorkflowKernel.advanceAfterNode({
       blueprint: linearBp,
       nodeStates: {},
@@ -213,7 +212,6 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
     expect(adv.nextRunStatus).toBe("completed");
     expect(adv.effects.map((e) => e.kind)).toEqual(["promote_snapshot", "complete_run"]);
 
-    // Upstream workflow handoff XML escapes nested tags and stays <= UPSTREAM_HANDOFF_MAX_CHARS
     const handoff = WorkflowKernel.formatUpstreamWorkflowHandoffBlock([
       {
         nodeId: "n1",
@@ -224,7 +222,11 @@ describe("governance/workflow-presets, exec-argv & workflow-kernel invariants", 
         changedFiles: ["src/a.ts"],
         verification: "ok",
         receiptAnchors: [
-          { receiptId: "r_1", toolName: "read_project_file", argsSummary: "src/a.ts" },
+          {
+            receiptId: "r_1",
+            toolName: "read_project_file",
+            argsSummary: "src/a.ts",
+          },
         ],
       },
     ]);
