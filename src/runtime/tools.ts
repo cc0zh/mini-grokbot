@@ -128,7 +128,7 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
   }),
   dispatch_workflow: Object.freeze({
     description:
-      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图或自定义 YAML/DAG blueprint；节点 writeScope 支持目录名、尾斜杠目录或 glob 模式，单路终态验证通过自动晋升快照），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
+      "在指定 Topic 下启动持久化声明式事务工作流（支持 presetId 预设蓝图或自定义 YAML/DAG blueprint；支持可选 baseSnapshotId 以指定候选分支快照为基线继续衍生子分支而不污染主工作区；节点 writeScope 支持目录名、尾斜杠目录或 glob 模式，单路终态验证通过自动晋升快照），在隔离快照中执行并行分叉、确定性实证门禁、有界打回环路与汇流裁决。",
     parameters: SECRETARY_TOOL_SCHEMAS.dispatchWorkflow,
     prepareArguments: SECRETARY_TOOL_PARSERS.dispatchWorkflow,
     execute: (context: AnyToolContext, args: unknown) => runDispatchWorkflowTool(context, args),
@@ -246,14 +246,15 @@ const TOOL_REGISTRY: Readonly<Record<ToolId, RuntimeToolBinding>> = Object.freez
     },
   }),
   list_project_files: Object.freeze({
-    description: "列出当前项目绑定文件夹下的目录与文件清单（自动屏蔽 .desk 元信息区）。",
+    description:
+      "列出当前项目绑定文件夹下的目录与文件清单（自动屏蔽 .desk 元信息区；支持可选 snapshotId 查看同项目候选分支快照内的文件清单）。",
     parameters: PROJECT_TOOL_SCHEMAS.listProjectFiles,
     prepareArguments: PROJECT_TOOL_PARSERS.listProjectFiles,
     execute: (context: AnyToolContext, args: unknown) => runListProjectFilesTool(context, args),
   }),
   read_project_file: Object.freeze({
     description:
-      "读取当前项目文件夹内的文本/Markdown/CSV/JSON 文件内容，支持可选 offset（1-based 起始行）与 limit（行数上限）分页读取。",
+      "读取当前项目文件夹内的文本/Markdown/CSV/JSON 文件内容，支持可选 offset（1-based 起始行）、limit（行数上限）分页读取及可选 snapshotId（只读读取同项目候选分支快照中的文件）。",
     parameters: PROJECT_TOOL_SCHEMAS.readProjectFile,
     prepareArguments: PROJECT_TOOL_PARSERS.readProjectFile,
     execute: (context: AnyToolContext, args: unknown) => runReadProjectFileTool(context, args),

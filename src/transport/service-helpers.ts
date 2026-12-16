@@ -276,6 +276,7 @@ function handleWorkflowAction(
   if (act.action === "dispatch_workflow") {
     const res = desk.dispatchWorkflow({
       topicId: act.topicId,
+      ...(act.baseSnapshotId !== undefined ? { baseSnapshotId: act.baseSnapshotId } : {}),
       ...(act.presetId !== undefined ? { presetId: act.presetId } : {}),
       ...(act.blueprint !== undefined ? { blueprint: act.blueprint } : {}),
       ...(act.title !== undefined ? { title: act.title } : {}),
@@ -293,6 +294,7 @@ function handleWorkflowAction(
     const res = desk.promoteWorkflowBranch({
       workflowRunId: act.workflowRunId,
       branchKey: act.branchKey,
+      ...(act.strategy !== undefined ? { strategy: act.strategy } : {}),
     });
     return res.status === 200
       ? { status: 200, body: res.data }

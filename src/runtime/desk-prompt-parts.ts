@@ -183,10 +183,23 @@ export function buildSituationXml(situation: DeskSituationSnapshot): {
         w.treeVerified !== undefined ? ` treeVerified="${w.treeVerified ? "true" : "false"}"` : "";
       return `      <worker id="${escapeXmlAttr(w.workerSessionId)}" name="${escapeXmlAttr(w.name)}"${agentTypeAttr} state="${escapeXmlAttr(w.state)}"${verifAttr}${treeAttr}>${receiptXml}</worker>`;
     });
-    const workflowLines = (topic.workflows ?? []).map(
-      (wf) =>
-        `      <workflow id="${escapeXmlAttr(wf.workflowRunId)}" title="${escapeXmlAttr(wf.title)}" preset="${escapeXmlAttr(wf.presetId ?? "")}" status="${escapeXmlAttr(wf.status)}" stoppedByUser="${wf.stoppedByUser ? "true" : "false"}" />`,
-    );
+    const workflowLines = (topic.workflows ?? []).map((wf) => {
+      const derivedAttr = wf.derivedFromSnapshotId
+        ? ` derivedFromSnapshotId="${escapeXmlAttr(wf.derivedFromSnapshotId)}"${wf.derivedFromBranchKey ? ` derivedFromBranch="${escapeXmlAttr(wf.derivedFromBranchKey)}"` : ""}`
+        : "";
+      const headAttrs = `id="${escapeXmlAttr(wf.workflowRunId)}" title="${escapeXmlAttr(wf.title)}" preset="${escapeXmlAttr(wf.presetId ?? "")}" status="${escapeXmlAttr(wf.status)}" stoppedByUser="${wf.stoppedByUser ? "true" : "false"}"${derivedAttr}`;
+      if (!wf.branches || wf.branches.length === 0) {
+        return `      <workflow ${headAttrs} />`;
+      }
+      const branchXml = wf.branches.map((b) => {
+        const filesAttr =
+          b.changedFiles.length > 0
+            ? ` files="${escapeXmlAttr(b.changedFiles.slice(0, 8).join(", "))}"`
+            : "";
+        return `        <branch key="${escapeXmlAttr(b.branchKey)}" label="${escapeXmlAttr(b.label)}" snapshotId="${escapeXmlAttr(b.snapshotId)}" status="${escapeXmlAttr(b.status)}"${filesAttr} />`;
+      });
+      return [`      <workflow ${headAttrs}>`, ...branchXml, "      </workflow>"].join("\n");
+    });
     const xml = [
       `    <topic id="${escapeXmlAttr(topic.topicId)}" title="${escapeXmlAttr(topic.title)}" openAttentionCount="${topic.openAttentionCount}" coworkers="${activeCoworkers}/${maxCoworkers}">`,
       ...workerLines,

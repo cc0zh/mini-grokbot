@@ -85,6 +85,9 @@ function resolveFileTargetInfo(
   if (!FILE_TARGET_TOOL_SET.has(toolName) || typeof args.path !== "string") {
     return { targetPath: "", fileSha256: "", isReadTool: false };
   }
+  if (typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0) {
+    return { targetPath: "", fileSha256: "", isReadTool: false };
+  }
   const isReadTool = FILE_READ_TOOL_SET.has(toolName);
   const resolved = resolveSafeWorkspacePath(workspacePath, args.path);
   if (!resolved.ok) {

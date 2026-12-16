@@ -9,6 +9,7 @@ import {
   type SnapshotDiffChangeKind,
   type SnapshotRecord,
   type SnapshotVerifyReceiptExcerpt,
+  TOOL_OUTPUT_MAX_LINES,
 } from "../contracts/index.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SnapshotStore } from "./snapshot-store.js";
@@ -325,7 +326,8 @@ export function readSnapshotFileDiff(
       : { exists: false, isBinary: false, text: null };
     baseSha = safeLive.ok && baseFile.exists ? hashFileCached(safeLive.absPath) : undefined;
   } else {
-    const baseEntry = snap.baseManifest[relPath];
+    const { origin } = SnapshotStore.resolveLineageOrigin(db, snap.id);
+    const baseEntry = (origin ?? snap).baseManifest[relPath];
     baseFile = baseEntry
       ? readBoundedFile(path.join(blobsDir, baseEntry.sha256))
       : { exists: false, isBinary: false, text: null };
@@ -369,4 +371,109 @@ export function readSnapshotFileDiff(
     verifyReceiptExcerpt,
   });
   return { ok: true, diff };
+}
+
+export function listSnapshotFiles(
+  db: DatabaseSync,
+  input: {
+    readonly topicId: string;
+    readonly workspacePath: string | null;
+    readonly snapshotId: string;
+  },
+) {
+  const snap = SnapshotStore.getById(db, input.snapshotId);
+  if (!snap) return { ok: false as const, code: "snapshot_not_found" as const };
+  if (snap.topicId !== input.topicId) {
+    return { ok: false as const, code: "cross_topic_denied" as const };
+  }
+  if (!input.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+  const entries = Object.entries(snap.headManifest)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([relPath, entry]) => ({
+      path: relPath,
+      name: path.posix.basename(relPath),
+      kind: "file" as const,
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
+      ext: path.posix.extname(relPath).toLowerCase(),
+    }));
+  return {
+    ok: true as const,
+    snapshotId: snap.id,
+    branchKey: snap.branchKey,
+    status: snap.status,
+    entries,
+  };
+}
+
+export function readSnapshotFileRange(
+  db: DatabaseSync,
+  input: {
+    readonly topicId: string;
+    readonly workspacePath: string | null;
+    readonly snapshotId: string;
+    readonly relPath: string;
+    readonly offset?: number | undefined;
+    readonly limit?: number | undefined;
+  },
+) {
+  const norm = normalizeWorkspaceRelPath(input.relPath);
+  if (!norm.ok) {
+    return { ok: false as const, code: norm.code };
+  }
+  const snap = SnapshotStore.getById(db, input.snapshotId);
+  if (!snap) return { ok: false as const, code: "snapshot_not_found" as const };
+  if (snap.topicId !== input.topicId) {
+    return { ok: false as const, code: "cross_topic_denied" as const };
+  }
+  if (!input.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
+
+  const blobsDir = path.join(input.workspacePath, ".desk", "blobs");
+  const { file } = readBranchFile(db, snap, blobsDir, norm.relPath);
+  if (!file.exists) return { ok: false as const, code: "file_not_found" as const };
+  if (file.isBinary) return { ok: false as const, code: "binary_file" as const };
+
+  const rawText = file.text ?? "";
+  const allLines = rawText.length === 0 ? [] : rawText.replace(/\r\n/g, "\n").split("\n");
+  const totalLines = allLines.length;
+  const offset = Math.max(1, Math.trunc(input.offset ?? 1));
+  const limit = Math.min(TOOL_OUTPUT_MAX_LINES, Math.max(1, Math.trunc(input.limit ?? 200)));
+  const entryMeta = snap.headManifest[norm.relPath];
+  const size = entryMeta?.size ?? Buffer.byteLength(rawText, "utf8");
+  const mtimeMs = entryMeta?.mtimeMs ?? 0;
+
+  if (totalLines === 0 || offset > totalLines) {
+    return {
+      ok: true as const,
+      snapshotId: snap.id,
+      branchKey: snap.branchKey,
+      path: norm.relPath,
+      content: "",
+      startLine: totalLines === 0 ? 0 : offset,
+      endLine: 0,
+      totalLines,
+      truncated: false,
+      nextOffset: null,
+      size,
+      mtimeMs,
+    };
+  }
+
+  const picked = allLines.slice(offset - 1, offset - 1 + limit);
+  const endLine = offset + picked.length - 1;
+  const truncated = endLine < totalLines;
+  return {
+    ok: true as const,
+    snapshotId: snap.id,
+    branchKey: snap.branchKey,
+    path: norm.relPath,
+    content: picked.join("\n"),
+    startLine: offset,
+    endLine,
+    totalLines,
+    truncated,
+    nextOffset: truncated ? endLine + 1 : null,
+    size,
+    mtimeMs,
+  };
 }

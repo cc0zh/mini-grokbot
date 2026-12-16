@@ -61,16 +61,17 @@ export interface SecretaryToolContext
   }): unknown;
   listTopics(): unknown;
   dispatchWorkflow?(input: {
-    topicId?: string;
-    presetId?: WorkflowPresetId;
-    blueprint?: WorkflowBlueprint;
-    title?: string;
-    prompt?: string;
-    verifyCommand?: string;
-    branches?: string[];
-    maxBounces?: number;
-    args?: Record<string, unknown>;
-    skills?: readonly string[];
+    topicId?: string | undefined;
+    baseSnapshotId?: string | undefined;
+    presetId?: WorkflowPresetId | undefined;
+    blueprint?: WorkflowBlueprint | undefined;
+    title?: string | undefined;
+    prompt?: string | undefined;
+    verifyCommand?: string | undefined;
+    branches?: string[] | undefined;
+    maxBounces?: number | undefined;
+    args?: Record<string, unknown> | undefined;
+    skills?: readonly string[] | undefined;
   }): unknown;
   cancelWorkflow?(input: { workflowRunId: string }): unknown;
   resumeWorkflow?(input: { workflowRunId: string }): unknown;
@@ -125,6 +126,7 @@ const listTopicsArgs = z.strictObject({});
 
 const dispatchWorkflowArgs = z.strictObject({
   topicId: z.string().trim().min(1).optional(),
+  baseSnapshotId: z.string().trim().min(1).max(128).optional(),
   presetId: workflowPresetIdSchema.optional(),
   blueprint: workflowBlueprintSchema.optional(),
   title: z.string().trim().min(1).max(80).optional(),
@@ -351,6 +353,7 @@ export async function runDispatchWorkflowTool(
   const parsed = prepareDispatchWorkflowArgs(args);
   const payload = {
     ...(parsed.topicId !== undefined ? { topicId: parsed.topicId } : {}),
+    ...(parsed.baseSnapshotId !== undefined ? { baseSnapshotId: parsed.baseSnapshotId } : {}),
     ...(parsed.presetId !== undefined ? { presetId: parsed.presetId } : {}),
     ...(parsed.blueprint !== undefined ? { blueprint: parsed.blueprint } : {}),
     ...(parsed.title !== undefined ? { title: parsed.title } : {}),

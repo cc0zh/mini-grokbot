@@ -7,6 +7,7 @@ import {
   type Checkpoint,
   type CheckpointFileChange,
   type CowReadonlyMount,
+  type ForkPromoteStrategy,
   normalizeWorkspaceRelPath,
   type SnapshotConflictEntry,
   type SnapshotConflictReason,
@@ -18,7 +19,7 @@ import {
   type WorkspaceManifest,
 } from "../contracts/index.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
-import { snapshotBaselineBlobs } from "../state/checkpoints.js";
+import { prepareCheckpointDiffAssets, snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
@@ -51,9 +52,10 @@ export interface ForkSnapshotInput {
 
 export interface PromoteSnapshotInput {
   readonly snapshotId: string;
-  readonly intentSummary?: string;
-  readonly decisionNotes?: string;
-  readonly stage?: string | null;
+  readonly intentSummary?: string | undefined;
+  readonly decisionNotes?: string | undefined;
+  readonly stage?: string | null | undefined;
+  readonly strategy?: ForkPromoteStrategy | undefined;
 }
 
 export interface MergeSnapshotsInput {
@@ -105,6 +107,9 @@ export function resolveSnapshotExecutionDir(
   if (!snapshot) return { executionRootDir: workspacePath };
   const chain = store.snapshots.listAncestorChain(snapshot.id);
   const withSandbox = chain.find((node) => Boolean(node.sandboxRelDir));
+  if (snapshot.sandboxMode === "cow_isolated" && !withSandbox?.sandboxRelDir) {
+    return { executionRootDir: null, sandboxMode: snapshot.sandboxMode };
+  }
   const executionRootDir = withSandbox?.sandboxRelDir ?? workspacePath;
   const readonlyMounts = withSandbox?.sandboxRelDir
     ? resolveVerifiedCowSandboxMounts(withSandbox.sandboxRelDir, workspacePath)
@@ -213,7 +218,15 @@ function resolveForkBaseline(
     persistSandboxBlobs(workspacePath, sandboxDir, baseManifest);
     return { ok: true, parent, baseManifest };
   }
-  persistSandboxBlobs(workspacePath, workspacePath, parent.headManifest);
+  const parentExec = ctx.store.transaction(
+    () => resolveSnapshotExecutionDir(ctx.store, parent, workspacePath),
+    "BEGIN",
+  );
+  const blobSourceDir =
+    parentExec.executionRootDir && existsSync(parentExec.executionRootDir)
+      ? parentExec.executionRootDir
+      : workspacePath;
+  persistSandboxBlobs(workspacePath, blobSourceDir, parent.headManifest);
   return { ok: true, parent, baseManifest: parent.headManifest };
 }
 
@@ -388,6 +401,14 @@ export function refreshSnapshotStateOp(ctx: DeskRuntimeContext, snapshotId: stri
     };
   }, "BEGIN");
   if (!loaded.ok) return loaded;
+  if (TERMINAL_STATUSES.has(loaded.snapshot.status)) {
+    return {
+      ok: true as const,
+      snapshot: loaded.snapshot,
+      topic: loaded.topic,
+      workspacePath: loaded.workspacePath,
+    };
+  }
 
   const canScan =
     loaded.snapshot.sandboxMode === "cow_isolated" &&
@@ -396,6 +417,9 @@ export function refreshSnapshotStateOp(ctx: DeskRuntimeContext, snapshotId: stri
   const headManifest = canScan
     ? scanWorkspaceManifest(loaded.scanRoot as string)
     : loaded.snapshot.headManifest;
+  if (canScan) {
+    persistSandboxBlobs(loaded.workspacePath, loaded.scanRoot as string, headManifest);
+  }
   const writeSet = SnapshotMergePolicy.diffManifests(loaded.snapshot.baseManifest, headManifest);
   const readSet = mergeReadSetsPreservingFirst(loaded.snapshot.readSet, loaded.extractedReadSet);
 
@@ -415,6 +439,22 @@ export function refreshSnapshotStateOp(ctx: DeskRuntimeContext, snapshotId: stri
   };
 }
 
+function resolvePromotionLineageBaseline(
+  store: DeskStore,
+  snapshot: SnapshotRecord,
+): {
+  readonly originBaseManifest: WorkspaceManifest;
+  readonly cumulativeReadSet: SnapshotReadSet;
+} {
+  const { origin, unpromotedChain } = store.snapshots.resolveLineageOrigin(snapshot.id);
+  const originBaseManifest = origin?.baseManifest ?? snapshot.baseManifest;
+  let cumulativeReadSet: SnapshotReadSet = {};
+  for (const node of unpromotedChain) {
+    cumulativeReadSet = mergeReadSetsPreservingFirst(cumulativeReadSet, node.readSet);
+  }
+  return { originBaseManifest, cumulativeReadSet };
+}
+
 export function promoteSnapshotOp(
   ctx: DeskRuntimeContext,
   input: PromoteSnapshotInput,
@@ -422,6 +462,7 @@ export function promoteSnapshotOp(
   | {
       readonly ok: true;
       readonly checkpoint: Checkpoint;
+      readonly backupCheckpoint: Checkpoint | null;
       readonly restoredFiles: string[];
       readonly promotedMemoryIds: string[];
       readonly supersededMemoryIds: string[];
@@ -437,6 +478,14 @@ export function promoteSnapshotOp(
         | "invalid_snapshot_status"
         | "readonly_sandbox_violation";
     } {
+  const preSnap = ctx.store.transaction(
+    () => ctx.store.snapshots.getById(input.snapshotId),
+    "BEGIN",
+  );
+  if (!preSnap) return { ok: false, code: "snapshot_not_found" };
+  if (TERMINAL_STATUSES.has(preSnap.status)) {
+    return { ok: false, code: "invalid_snapshot_status" };
+  }
   const refreshed = refreshSnapshotStateOp(ctx, input.snapshotId);
   if (!refreshed.ok) return refreshed;
   const { snapshot, topic, workspacePath } = refreshed;
@@ -449,17 +498,53 @@ export function promoteSnapshotOp(
     return { ok: false, code: "readonly_sandbox_violation" };
   }
 
+  const { originBaseManifest, cumulativeReadSet } = ctx.store.transaction(
+    () => resolvePromotionLineageBaseline(ctx.store, snapshot),
+    "BEGIN",
+  );
   const liveManifest = scanWorkspaceManifest(workspacePath);
   const evalRes = SnapshotMergePolicy.evaluateSinglePromotion({
-    baseManifest: snapshot.baseManifest,
+    baseManifest: originBaseManifest,
     headManifest: snapshot.headManifest,
-    readSet: snapshot.readSet,
+    readSet: cumulativeReadSet,
     liveManifest,
     snapshotId: snapshot.id,
   });
-  if (!evalRes.conflictFree) {
+  const strategy: ForkPromoteStrategy = input.strategy ?? "strict_patch";
+  if (!evalRes.conflictFree && strategy === "strict_patch") {
     ctx.store.transaction(() => ctx.store.snapshots.markStatus(snapshot.id, "conflicted"));
     return toConflictFailure(evalRes);
+  }
+
+  let targetTree: WorkspaceManifest;
+  let writeSet: readonly CheckpointFileChange[];
+  let backupCheckpoint: Checkpoint | null = null;
+  if (evalRes.conflictFree) {
+    targetTree = evalRes.targetManifest;
+    writeSet = evalRes.writeSet;
+  } else {
+    const overlay = SnapshotMergePolicy.applyBranchOverlayToManifest({
+      baseManifest: originBaseManifest,
+      headManifest: snapshot.headManifest,
+      liveManifest,
+    });
+    targetTree = overlay.targetManifest;
+    writeSet = overlay.effectiveWriteSet;
+    if (overlay.overwrittenDriftPaths.length > 0) {
+      const preparedBackup = prepareCheckpointDiffAssets({
+        topicId: topic.id,
+        workspacePath,
+        baselineManifest: originBaseManifest,
+        currentManifest: liveManifest,
+        taskId: snapshot.ownerThreadId,
+        kind: "rewind_backup",
+        intentSummary: `候选分支「${snapshot.branchKey}」合入前主线自动备份`,
+        decisionNotes: `合入候选分支前自动备份主工作区并发修改（涉及：${overlay.overwrittenDriftPaths.slice(0, 6).join(", ")}）`,
+      });
+      backupCheckpoint = ctx.store.transaction(() =>
+        ctx.store.checkpoints.commitPrepared(preparedBackup),
+      );
+    }
   }
 
   const walRes = commitWalPromotionAndNotify({
@@ -467,7 +552,7 @@ export function promoteSnapshotOp(
     snapshotIds: [snapshot.id],
     topic,
     workspacePath,
-    targetTree: evalRes.targetManifest,
+    targetTree,
     liveManifest,
     taskId: snapshot.ownerThreadId,
     stage: input.stage,
@@ -478,10 +563,11 @@ export function promoteSnapshotOp(
   return {
     ok: true,
     checkpoint: walRes.checkpoint,
+    backupCheckpoint,
     restoredFiles: walRes.restoredFiles,
     promotedMemoryIds: walRes.promotedMemoryIds,
     supersededMemoryIds: walRes.supersededMemoryIds,
-    writeSet: evalRes.writeSet,
+    writeSet,
   };
 }
 

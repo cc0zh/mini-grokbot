@@ -32,6 +32,16 @@ export interface InlineWorkflowBlockProps {
   readonly highlighted: boolean;
   readonly busyActionId: string | null;
   readonly onPromoteBranch: (workflowRunId: string, branchKey: string) => void;
+  readonly onDeriveBranch?:
+    | ((params: {
+        topicId: string;
+        workflowTitle: string;
+        branchKey: string;
+        branchLabel: string;
+        snapshotId: string;
+        files: readonly string[];
+      }) => void)
+    | undefined;
   readonly onCancelWorkflow: (workflowRunId: string) => void;
   readonly onResumeWorkflow: (workflowRunId: string) => void;
   readonly onInspectSnapshotDiff: (params: {
@@ -55,11 +65,13 @@ function CandidateBranchesDeck({
   run,
   busyActionId,
   onPromoteBranch,
+  onDeriveBranch,
   onInspectSnapshotDiff,
 }: {
   readonly run: WorkflowRunSummary;
   readonly busyActionId: string | null;
   readonly onPromoteBranch: (workflowRunId: string, branchKey: string) => void;
+  readonly onDeriveBranch?: InlineWorkflowBlockProps["onDeriveBranch"];
   readonly onInspectSnapshotDiff: InlineWorkflowBlockProps["onInspectSnapshotDiff"];
 }) {
   if (run.status !== "waiting_human" || run.branches.length === 0) return null;
@@ -67,20 +79,39 @@ function CandidateBranchesDeck({
   return (
     <div data-testid={`workflow-compare-${run.id}`} className="ui-alpc__compare">
       <div className="ui-alpc__compare-head">
-        <span>方案对比（点击文件名可在右侧查看 Diff）</span>
+        <span>方案对比（点击文件名可在右侧查看 Diff，或选定方案继续衍生子分支）</span>
       </div>
       <div className="ui-alpc__branches">
         {run.branches.map((branch, idx) => {
           const label = formatBranchOptionLabel(branch.branchKey, idx, branch.label);
-          const verified = branch.verifyStatus === "passed";
-          const failed = branch.verifyStatus === "failed";
+          const isDropped = branch.status === "dropped";
+          const isConflicted = branch.status === "conflicted";
+          const verified = !isDropped && branch.verifyStatus === "passed";
+          const failed = isDropped || branch.verifyStatus === "failed";
           const busy = busyActionId === `${run.id}:${branch.branchKey}`;
-          const badgeTone = verified ? "green" : failed ? "red" : "amber";
-          const badgeText = verified ? "门禁通过" : failed ? "门禁失败" : "待核对";
+          const badgeTone = isDropped
+            ? "neutral"
+            : isConflicted
+              ? "amber"
+              : verified
+                ? "green"
+                : failed
+                  ? "red"
+                  : "amber";
+          const badgeText = isDropped
+            ? "快照已失效"
+            : isConflicted
+              ? "主线有变更（合入自动备份）"
+              : verified
+                ? "门禁通过"
+                : failed
+                  ? "门禁失败"
+                  : "待核对";
           return (
             <div
               key={branch.snapshotId}
               data-testid={`workflow-branch-card-${branch.branchKey}`}
+              data-branch-status={branch.status}
               className="ui-alpc__branch"
             >
               <div className="ui-alpc__branch-top">
@@ -103,6 +134,7 @@ function CandidateBranchesDeck({
                     <button
                       key={file.path}
                       type="button"
+                      disabled={isDropped}
                       data-testid={`branch-diff-trigger-${branch.branchKey}-${file.path}`}
                       onClick={() =>
                         onInspectSnapshotDiff({
@@ -119,15 +151,38 @@ function CandidateBranchesDeck({
                   ))
                 )}
               </div>
-              <Button
-                variant="primary"
-                size="xs"
-                loading={busy}
-                data-testid={`promote-branch-${branch.branchKey}`}
-                onClick={() => onPromoteBranch(run.id, branch.branchKey)}
-              >
-                合入{label}
-              </Button>
+              <div className="ui-alpc__branch-actions">
+                <Button
+                  variant="primary"
+                  size="xs"
+                  loading={busy}
+                  disabled={isDropped}
+                  data-testid={`promote-branch-${branch.branchKey}`}
+                  onClick={() => onPromoteBranch(run.id, branch.branchKey)}
+                >
+                  合入{label}
+                </Button>
+                {onDeriveBranch ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={isDropped || busy}
+                    data-testid={`derive-branch-${branch.branchKey}`}
+                    onClick={() =>
+                      onDeriveBranch({
+                        topicId: run.topicId,
+                        workflowTitle: run.title,
+                        branchKey: branch.branchKey,
+                        branchLabel: label,
+                        snapshotId: branch.snapshotId,
+                        files: branch.writeSet.map((w) => w.path),
+                      })
+                    }
+                  >
+                    继续衍生…
+                  </Button>
+                ) : null}
+              </div>
             </div>
           );
         })}
@@ -201,6 +256,9 @@ export function InlineWorkflowBlock(props: InlineWorkflowBlockProps) {
         <div className="ui-alpc__title-row">
           <Icon name="branch" size={14} />
           <span className="ui-alpc__title">{run.title}</span>
+          {run.derivedFrom ? (
+            <Badge tone="outline">衍生自 {run.derivedFrom.branchKey}</Badge>
+          ) : null}
           <Badge tone={statusMeta.tone} dot={run.status === "running"}>
             {statusMeta.label}
           </Badge>
@@ -305,6 +363,7 @@ export function InlineWorkflowBlock(props: InlineWorkflowBlockProps) {
         run={run}
         busyActionId={props.busyActionId}
         onPromoteBranch={props.onPromoteBranch}
+        onDeriveBranch={props.onDeriveBranch}
         onInspectSnapshotDiff={props.onInspectSnapshotDiff}
       />
 
@@ -363,7 +422,9 @@ const css = /* css */ `
 .ui-alpc__del { color: var(--aui-danger); font-family: var(--aui-font-mono); }
 .ui-alpc__branch-note { margin: 0; font-size: 11.5px; color: var(--aui-muted); }
 .ui-alpc__branch-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.ui-alpc__branch-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 .ui-alpc__file-chip { padding: 1.5px 6px; border: 0; border-radius: 4px; background: var(--aui-surface); box-shadow: 0 0 0 0.5px var(--aui-border-strong); font-family: var(--aui-font-mono); font-size: 10.5px; color: var(--aui-blue); cursor: pointer; }
+.ui-alpc__file-chip:disabled { opacity: 0.45; cursor: default; }
 .ui-alpc__muted { font-size: 11px; color: var(--aui-placeholder); }
 .ui-alpc__cp { padding: 0 12px 10px; }
 `;

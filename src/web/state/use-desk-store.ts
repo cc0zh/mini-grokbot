@@ -662,10 +662,17 @@ export function useDeskStore(request: typeof fetch, credential: string) {
             ? { ...prev, loading: false, data }
             : prev,
         );
-      } catch {
+      } catch (err) {
+        const code = err instanceof DeskHttpError ? err.code : "";
+        const errMsg =
+          code === "snapshot_not_found"
+            ? "该候选分支快照不存在或已被清理。"
+            : code === "workspace_not_bound"
+              ? "当前项目未绑定本地工作区目录。"
+              : "读取分支文件差异失败。";
         setBranchDiff((prev) =>
           prev && prev.snapshotId === params.snapshotId && prev.path === params.path
-            ? { ...prev, loading: false, error: "读取分支文件差异失败。" }
+            ? { ...prev, loading: false, error: errMsg }
             : prev,
         );
       }
@@ -799,8 +806,17 @@ export function useDeskStore(request: typeof fetch, credential: string) {
         setWorkspaceRefreshTick((n) => n + 1);
         await loadTopicAuxData(res.workflowRun.topicId);
         await refreshDeskAndSession(projRef.current?.activeThreadId ?? "secretary");
-      } catch {
-        setBannerError("合入工作流候选分支失败。");
+      } catch (err) {
+        const code = err instanceof DeskHttpError ? err.code : "";
+        const errMsg =
+          code === "workflow_invalid_state"
+            ? "该工作流已不在待裁决状态，无法重复合入。"
+            : code === "branch_not_found" || code === "manifest_missing"
+              ? "候选分支快照文件已缺失或被清理，无法合入。"
+              : code === "workflow_conflict"
+                ? "候选分支状态冲突或已失效，请刷新页面后核对。"
+                : "合入工作流候选分支失败。";
+        setBannerError(errMsg);
       } finally {
         setBusyActionId(null);
       }

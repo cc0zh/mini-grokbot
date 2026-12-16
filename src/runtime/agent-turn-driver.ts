@@ -340,6 +340,19 @@ function bindGatedTurnTools(params: {
   });
   const dataContext: ToolContext = {
     toolHandlers: toolSpec.toolHandlers,
+    ...(toolSpec.handlers.listSnapshotFiles
+      ? { listSnapshotFiles: (sid: string) => toolSpec.handlers.listSnapshotFiles?.(sid) }
+      : {}),
+    ...(toolSpec.handlers.readSnapshotFile
+      ? {
+          readSnapshotFile: (inp: {
+            readonly snapshotId: string;
+            readonly path: string;
+            readonly offset?: number | undefined;
+            readonly limit?: number | undefined;
+          }) => toolSpec.handlers.readSnapshotFile?.(inp),
+        }
+      : {}),
     webSearch: (query) =>
       runTappedWebSearch(
         query,

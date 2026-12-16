@@ -8,12 +8,15 @@ import {
 
 export const MAX_PROJECT_FILE_EDITS = 24;
 
-const listProjectFilesArgs = z.strictObject({});
+const listProjectFilesArgs = z.strictObject({
+  snapshotId: z.string().trim().min(1).max(128).optional(),
+});
 
 const readProjectFileArgs = z.strictObject({
   path: z.string().trim().min(1),
   offset: z.number().int().min(1).optional(),
   limit: z.number().int().min(1).max(TOOL_OUTPUT_MAX_LINES).optional(),
+  snapshotId: z.string().trim().min(1).max(128).optional(),
 });
 
 const writeProjectFileArgs = z.strictObject({
@@ -126,10 +129,17 @@ export interface ProjectToolRuntimeContext {
   supportsVision?: boolean;
   beforeToolExecution?: (toolName: string) => Promise<void>;
   listProjectFiles?(): unknown;
+  listSnapshotFiles?(snapshotId: string): unknown;
   readProjectFile?(
     path: string,
     options?: { offset?: number; limit?: number; supportsVision?: boolean },
   ): unknown;
+  readSnapshotFile?(input: {
+    readonly snapshotId: string;
+    readonly path: string;
+    readonly offset?: number | undefined;
+    readonly limit?: number | undefined;
+  }): unknown;
   writeProjectFile?(path: string, content: string): unknown;
   editProjectFile?(input: EditProjectFileInput): unknown;
   grepProjectFiles?(input: {
@@ -156,10 +166,14 @@ export interface ProjectToolRuntimeContext {
 
 export async function runListProjectFilesTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("list_project_files");
-  listProjectFilesArgs.parse(args);
-  const result = context.listProjectFiles
-    ? context.listProjectFiles()
-    : { ok: false, code: "workspace_not_bound" };
+  const { snapshotId } = listProjectFilesArgs.parse(args ?? {});
+  const result = snapshotId
+    ? context.listSnapshotFiles
+      ? context.listSnapshotFiles(snapshotId)
+      : { ok: false, code: "snapshot_not_found" }
+    : context.listProjectFiles
+      ? context.listProjectFiles()
+      : { ok: false, code: "workspace_not_bound" };
   return {
     content: [{ type: "text" as const, text: JSON.stringify(result) }],
     details: result,
@@ -169,7 +183,22 @@ export async function runListProjectFilesTool(context: ProjectToolRuntimeContext
 
 export async function runReadProjectFileTool(context: ProjectToolRuntimeContext, args: unknown) {
   await context.beforeToolExecution?.("read_project_file");
-  const { path, offset, limit } = readProjectFileArgs.parse(args);
+  const { path, offset, limit, snapshotId } = readProjectFileArgs.parse(args);
+  if (snapshotId) {
+    const snapRes = context.readSnapshotFile
+      ? context.readSnapshotFile({
+          snapshotId,
+          path,
+          ...(offset !== undefined ? { offset } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+      : { ok: false, code: "snapshot_not_found" };
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(snapRes) }],
+      details: snapRes,
+      isError: (snapRes as { ok?: boolean }).ok === false,
+    };
+  }
   const hasOpts =
     offset !== undefined || limit !== undefined || context.supportsVision !== undefined;
   const options = hasOpts

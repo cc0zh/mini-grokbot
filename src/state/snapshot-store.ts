@@ -176,16 +176,44 @@ export const SnapshotStore = Object.freeze({
     return chain;
   },
 
-  listDescendantIds(db: DatabaseSync, rootSnapshotId: string, includeSelf = true): string[] {
+  resolveLineageOrigin(
+    db: DatabaseSync,
+    snapshotId: string,
+  ): { origin: SnapshotRecord | null; unpromotedChain: SnapshotRecord[] } {
+    const chain = SnapshotStore.listAncestorChain(db, snapshotId);
+    if (chain.length === 0) return { origin: null, unpromotedChain: [] };
+    const unpromotedNewestFirst: SnapshotRecord[] = [];
+    for (let i = 0; i < chain.length; i += 1) {
+      const node = chain[i] as SnapshotRecord;
+      if (i > 0 && (node.parentSnapshotId === null || node.status === "promoted")) {
+        break;
+      }
+      unpromotedNewestFirst.push(node);
+    }
+    const unpromotedChain = unpromotedNewestFirst.reverse();
+    return {
+      origin: unpromotedChain[0] ?? null,
+      unpromotedChain,
+    };
+  },
+
+  listDescendantIds(
+    db: DatabaseSync,
+    rootSnapshotId: string,
+    includeSelf = true,
+    scopeWorkflowRunId?: string | null,
+  ): string[] {
+    const scope = scopeWorkflowRunId ?? null;
     const rows = stmt(
       db,
       `WITH RECURSIVE tree(id) AS (
          SELECT id FROM snapshots WHERE id = ?
          UNION ALL
          SELECT s.id FROM snapshots s JOIN tree t ON s.parent_snapshot_id = t.id
+         WHERE (? IS NULL OR s.workflow_run_id IS NULL OR s.workflow_run_id = ?)
        )
        SELECT id FROM tree`,
-    ).all(rootSnapshotId);
+    ).all(rootSnapshotId, scope, scope);
     const ids = rows.map((row) => String(row.id));
     return includeSelf ? ids : ids.filter((id) => id !== rootSnapshotId);
   },
@@ -262,8 +290,14 @@ export const SnapshotStore = Object.freeze({
   markSubtreeDropped(
     db: DatabaseSync,
     rootSnapshotId: string,
+    options?: { readonly scopeWorkflowRunId?: string | null | undefined },
   ): { droppedIds: string[]; sandboxDirs: string[] } {
-    const subtreeIds = SnapshotStore.listDescendantIds(db, rootSnapshotId, true);
+    const subtreeIds = SnapshotStore.listDescendantIds(
+      db,
+      rootSnapshotId,
+      true,
+      options?.scopeWorkflowRunId,
+    );
     if (subtreeIds.length === 0) return { droppedIds: [], sandboxDirs: [] };
     const ts = nowIso();
     const selectOne = stmt(db, "SELECT status, sandbox_rel_dir FROM snapshots WHERE id = ?");
