@@ -60,12 +60,23 @@ export function wrapUntrustedContent(source: string, content: string): string {
   return `<untrusted-content source="${escapeXmlAttr(source)}">${escapePromptData(content)}</untrusted-content>`;
 }
 
+export interface TopicWorkflowBranchBrief {
+  readonly branchKey: string;
+  readonly label: string;
+  readonly snapshotId: string;
+  readonly status: string;
+  readonly changedFiles: readonly string[];
+}
+
 export interface TopicWorkflowSummaryItem {
   workflowRunId: string;
   title: string;
   presetId: string | null;
   status: string;
-  stoppedByUser?: boolean;
+  stoppedByUser?: boolean | undefined;
+  derivedFromSnapshotId?: string | null | undefined;
+  derivedFromBranchKey?: string | null | undefined;
+  branches?: readonly TopicWorkflowBranchBrief[] | undefined;
 }
 
 export interface DeskSituationTopic {
@@ -296,15 +307,16 @@ export interface ControlPlaneToolHandlers {
   }): unknown;
   dispatchWorkflow?(input: {
     topicId: string;
-    presetId?: WorkflowPresetId;
-    blueprint?: WorkflowBlueprint;
-    title?: string;
-    prompt?: string;
-    verifyCommand?: string;
-    branches?: string[];
-    maxBounces?: number;
-    args?: Record<string, unknown>;
-    skills?: readonly string[];
+    baseSnapshotId?: string | undefined;
+    presetId?: WorkflowPresetId | undefined;
+    blueprint?: WorkflowBlueprint | undefined;
+    title?: string | undefined;
+    prompt?: string | undefined;
+    verifyCommand?: string | undefined;
+    branches?: string[] | undefined;
+    maxBounces?: number | undefined;
+    args?: Record<string, unknown> | undefined;
+    skills?: readonly string[] | undefined;
   }): unknown;
   cancelWorkflow?(input: { workflowRunId: string }): unknown;
   resumeWorkflow?(input: { workflowRunId: string }): unknown;
@@ -331,6 +343,13 @@ export interface DataPlaneToolHandlers {
     code?: string;
   };
   spawnSubagent?(input: SpawnSubagentInput): Promise<SpawnSubagentResult> | SpawnSubagentResult;
+  listSnapshotFiles?(snapshotId: string): unknown;
+  readSnapshotFile?(input: {
+    readonly snapshotId: string;
+    readonly path: string;
+    readonly offset?: number | undefined;
+    readonly limit?: number | undefined;
+  }): unknown;
   onExecStart?(): void;
   onExecEnd?(): void;
   resolveTargetTopicId(toolName: string, args: unknown): string | undefined;

@@ -217,7 +217,7 @@ function collectDescendantThreadIds(
       bucket.push(w.id);
       childrenByParent.set(w.parentThreadId, bucket);
     }
-    if (w.depth >= 2 && (w.createdAt >= checkpointCreatedAt || w.activeSnapshotId !== null)) {
+    if (w.depth >= 2 && w.workflowRunId === null && w.createdAt >= checkpointCreatedAt) {
       descendants.add(w.id);
       queue.push(w.id);
     }
@@ -268,11 +268,12 @@ export function collectCascadingRewindSubtreeInTx(
     limit: 200,
   });
   const targetSnapshots = allSnapshots.filter((snap) => {
-    if (snap.status === "dropped") return false;
+    if (snap.status === "dropped" || snap.status === "promoted") return false;
+    if (snap.parentSnapshotId === null || snap.workflowRunId !== null) return false;
     const inTree =
       snap.ownerThreadId !== null &&
       (seedSet.has(snap.ownerThreadId) || descendantSet.has(snap.ownerThreadId));
-    return snap.status !== "promoted" || snap.createdAt >= input.checkpointCreatedAt || inTree;
+    return snap.createdAt >= input.checkpointCreatedAt || inTree;
   });
   const targetIds = new Set(targetSnapshots.map((s) => s.id));
   const roots = targetSnapshots.filter((s) => !targetIds.has(s.parentSnapshotId ?? ""));

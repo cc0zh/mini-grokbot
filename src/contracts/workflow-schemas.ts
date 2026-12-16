@@ -236,10 +236,17 @@ export const workflowBranchCompareItemSchema = z.strictObject({
   writeSet: z.array(checkpointFileChangeSchema).default([]),
 });
 
+export const workflowDerivedFromSchema = z.strictObject({
+  snapshotId: id,
+  branchKey: nonblankText,
+  workflowRunId: id.nullable().default(null),
+});
+
 export const workflowRunSummarySchema = z.strictObject({
   id,
   topicId: id,
   rootSnapshotId: id,
+  derivedFrom: workflowDerivedFromSchema.nullable().default(null),
   presetId: workflowPresetIdSchema.nullable().default(null),
   presetSource: workflowPresetSourceSchema.default("builtin"),
   triggerSource: workflowTriggerSourceSchema.default("manual"),
@@ -263,7 +270,10 @@ export const deskListWorkflowsResponseSchema = z.strictObject({
 export const deskWorkflowActionResponseSchema = z.strictObject({
   workflowRun: workflowRunSummarySchema,
   checkpointId: id.nullable().optional(),
+  backupCheckpointId: id.nullable().optional(),
 });
+
+export type WorkflowDerivedFrom = z.infer<typeof workflowDerivedFromSchema>;
 
 export type WorkflowBuiltinPresetId = z.infer<typeof workflowBuiltinPresetIdSchema>;
 export type WorkflowPresetId = z.infer<typeof workflowPresetIdSchema>;

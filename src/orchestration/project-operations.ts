@@ -33,6 +33,7 @@ import { syncAllMirrorsForTopicOp, syncMirrorsForScope } from "./memory-operatio
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
 import { applyWorkerLifecycleInTx, flushWorkerLifecyclePostCommit } from "./worker-lifecycle.js";
+import { reconcileOrphanWaitingWorkflowsInTx } from "./workflow-runner.js";
 
 export function createTopicOp(
   ctx: DeskRuntimeContext,
@@ -420,6 +421,7 @@ function emitPostRewindNotifications(
     revertedMemoryIds: string[];
     unrevertedMemoryCount: number;
     dismissedReviews: number;
+    reconciledWorkflowCount?: number | undefined;
     affectedWorkerIds: string[];
   },
 ): void {
@@ -466,6 +468,7 @@ function emitPostRewindNotifications(
     ctx.emitUpdate("memory_updated", scopeMeta);
   }
   if (res.dismissedReviews > 0) ctx.emitUpdate("attention_updated", scopeMeta);
+  if ((res.reconciledWorkflowCount ?? 0) > 0) ctx.emitUpdate("workflow_updated", scopeMeta);
   for (const workerId of res.affectedWorkerIds) {
     ctx.emitUpdate("worker_updated", {
       topicId: res.rewoundTo.topicId,
@@ -623,6 +626,8 @@ export function rewindCheckpointOp(
       rewoundThreadIds: affectedWorkerIds,
     });
     affectedWorkerIds.push(...droppedSnapshots.pausedThreadIds);
+    const orphanWorkflows = reconcileOrphanWaitingWorkflowsInTx(ctx.store, cp.topicId);
+    dismissedReviews += orphanWorkflows.resolvedAttentionCount;
     reconcileTopicMemoryWatermarkInTx(ctx.store, cp.topicId);
 
     return {
@@ -635,6 +640,7 @@ export function rewindCheckpointOp(
       topicTitle: topic.title,
       workerName,
       dismissedReviews,
+      reconciledWorkflowCount: orphanWorkflows.reconciledRunIds.length,
       affectedWorkerIds,
       unrevertedMemoryCount: 0,
       droppedSandboxDirs: droppedSnapshots.sandboxDirs,

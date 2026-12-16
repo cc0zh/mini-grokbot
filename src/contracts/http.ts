@@ -80,6 +80,7 @@ const topicParams = z.strictObject({ topicId: id });
 export const deskDispatchWorkflowActionSchema = z.strictObject({
   action: z.literal("dispatch_workflow"),
   topicId: id,
+  baseSnapshotId: id.optional(),
   presetId: workflowPresetIdSchema.optional(),
   blueprint: workflowBlueprintSchema.optional(),
   title: nonblankText.optional(),
@@ -94,6 +95,7 @@ export const deskPromoteWorkflowBranchActionSchema = z.strictObject({
   action: z.literal("promote_workflow_branch"),
   workflowRunId: id,
   branchKey: workflowBranchKeySchema,
+  strategy: forkPromoteStrategySchema.optional(),
 });
 
 export const deskCancelWorkflowActionSchema = z.strictObject({

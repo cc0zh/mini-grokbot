@@ -617,7 +617,7 @@ export class DeskCoordinator {
   }
 
   dispatchWorkflow = (input: DispatchWorkflowInput) => dispatchWorkflowOp(this.ctx, input);
-  promoteWorkflowBranch = (input: { workflowRunId: string; branchKey: string }) =>
+  promoteWorkflowBranch = (input: Parameters<typeof promoteWorkflowBranchOp>[1]) =>
     promoteWorkflowBranchOp(this.ctx, input);
   cancelWorkflow = (input: { workflowRunId: string }) => cancelWorkflowOp(this.ctx, input);
   resumeWorkflow = (input: { workflowRunId: string }) => resumeWorkflowOp(this.ctx, input);

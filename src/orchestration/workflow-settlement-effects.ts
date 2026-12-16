@@ -47,7 +47,7 @@ export function dropRunSnapshots(
   const sandboxDirs: string[] = [];
   ctx.store.transaction(() => {
     for (const sid of ids) {
-      const res = ctx.store.dropSnapshotSubtreeInTx(sid);
+      const res = ctx.store.dropSnapshotSubtreeInTx(sid, { scopeWorkflowRunId: run.id });
       sandboxDirs.push(...res.sandboxDirs);
     }
   });

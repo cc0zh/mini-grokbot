@@ -42,7 +42,7 @@ export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): Desk
       topics: topics.map((topic) => {
         const workers = ctx.store.listWorkerSessions(topic.id);
         const workflows = selectTopicWorkflowSummaries(
-          ctx.store.workflows.listByTopic(topic.id, 30),
+          ctx.store.workflows.listSummariesByTopic(topic.id, 30),
         );
         return {
           topicId: topic.id,

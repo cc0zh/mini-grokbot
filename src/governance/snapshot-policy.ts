@@ -100,6 +100,37 @@ function evaluateSinglePromotion(input: {
   };
 }
 
+function applyBranchOverlayToManifest(input: {
+  baseManifest: Readonly<WorkspaceManifest>;
+  headManifest: Readonly<WorkspaceManifest>;
+  liveManifest: Readonly<WorkspaceManifest>;
+}): {
+  readonly targetManifest: WorkspaceManifest;
+  readonly branchWriteSet: readonly CheckpointFileChange[];
+  readonly effectiveWriteSet: readonly CheckpointFileChange[];
+  readonly overwrittenDriftPaths: readonly string[];
+} {
+  const branchWriteSet = diffManifests(input.baseManifest, input.headManifest);
+  const overwrittenDriftPaths: string[] = [];
+  for (const change of branchWriteSet) {
+    const baseSha = input.baseManifest[change.path]?.sha256;
+    const liveSha = input.liveManifest[change.path]?.sha256;
+    const branchSha = input.headManifest[change.path]?.sha256;
+    if (liveSha !== baseSha && liveSha !== branchSha) {
+      overwrittenDriftPaths.push(change.path);
+    }
+  }
+  const targetManifest = cloneManifest(input.liveManifest);
+  applyWriteSetToManifest(targetManifest, input.headManifest, branchWriteSet);
+  const effectiveWriteSet = diffManifests(input.liveManifest, targetManifest);
+  return {
+    targetManifest,
+    branchWriteSet,
+    effectiveWriteSet,
+    overwrittenDriftPaths: sortedUnique(overwrittenDriftPaths),
+  };
+}
+
 interface BranchPathRef {
   readonly idx: number;
   readonly snapshotId: string;
@@ -383,6 +414,7 @@ export const SnapshotMergePolicy = Object.freeze({
   computeTreeSha256,
   diffManifests,
   evaluateSinglePromotion,
+  applyBranchOverlayToManifest,
   evaluateDisjointMerge,
   computeCascadingDropIds,
   validateChildCapabilities,

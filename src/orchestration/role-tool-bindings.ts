@@ -582,6 +582,29 @@ export function buildDataPlaneToolBindings(
         onExecStart: handlers.onExecStart,
         onExecEnd: handlers.onExecEnd,
       }),
+    listSnapshotFiles: (snapshotId) =>
+      ctx.store.transaction(
+        () =>
+          ctx.store.snapshots.listFiles({
+            topicId: topic.id,
+            workspacePath: topic.workspacePath,
+            snapshotId,
+          }),
+        "BEGIN",
+      ),
+    readSnapshotFile: (inp) =>
+      ctx.store.transaction(
+        () =>
+          ctx.store.snapshots.readFileRange({
+            topicId: topic.id,
+            workspacePath: topic.workspacePath,
+            snapshotId: inp.snapshotId,
+            relPath: inp.path,
+            ...(inp.offset !== undefined ? { offset: inp.offset } : {}),
+            ...(inp.limit !== undefined ? { limit: inp.limit } : {}),
+          }),
+        "BEGIN",
+      ),
     todoWrite: (args) => {
       const normalized = TodoPolicy.normalizeTodoWriteInput(args);
       const updated = ctx.store.fencedTransaction(workerFence, () => {

@@ -60,7 +60,7 @@ import { syncGlobalMemoryMirrors, syncTopicMemoryMirrors } from "./memory-mirror
 import { collectInheritedReadSlices } from "./receipt-read-seeding.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { SessionStore } from "./session-store.js";
-import { readSnapshotFileDiff } from "./snapshot-diff.js";
+import { listSnapshotFiles, readSnapshotFileDiff, readSnapshotFileRange } from "./snapshot-diff.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import { buildStageLoopView, buildSubagentSummariesForParent } from "./stage-loop-view.js";
 import {
@@ -290,6 +290,9 @@ export class DeskStore extends SessionStore {
       ...baseSnapshots,
       readFileDiff: (input: Omit<Parameters<typeof readSnapshotFileDiff>[1], "fallbackBlobDir">) =>
         readSnapshotFileDiff(db, { ...input, fallbackBlobDir }),
+      listFiles: (input: Parameters<typeof listSnapshotFiles>[1]) => listSnapshotFiles(db, input),
+      readFileRange: (input: Parameters<typeof readSnapshotFileRange>[1]) =>
+        readSnapshotFileRange(db, input),
     });
     this.workflows = bindDbMethods(db, WorkflowStore);
     const baseReceipts = bindDbMethods(db, {
@@ -369,7 +372,10 @@ export class DeskStore extends SessionStore {
     return fence;
   }
 
-  dropSnapshotSubtreeInTx(rootSnapshotId: string): {
+  dropSnapshotSubtreeInTx(
+    rootSnapshotId: string,
+    options?: { readonly scopeWorkflowRunId?: string | null | undefined },
+  ): {
     droppedIds: string[];
     sandboxDirs: string[];
     droppedMemories: number;
@@ -378,6 +384,7 @@ export class DeskStore extends SessionStore {
       const { droppedIds, sandboxDirs } = SnapshotStore.markSubtreeDropped(
         this.rawDb,
         rootSnapshotId,
+        options,
       );
       this.clearSnapshotBindings(droppedIds);
       return { droppedIds, sandboxDirs, droppedMemories: 0 };
@@ -394,8 +401,11 @@ export class DeskStore extends SessionStore {
     for (const sid of input.snapshotIds) {
       const snap = SnapshotStore.getById(this.rawDb, sid);
       if (!snap || snap.topicId !== input.topicId) return null;
-      if (snap.sandboxRelDir) dirs.add(snap.sandboxRelDir);
-      for (const change of snap.writeSet) promotionWritePaths.add(change.path);
+      const { unpromotedChain } = SnapshotStore.resolveLineageOrigin(this.rawDb, sid);
+      for (const anc of unpromotedChain) {
+        if (anc.sandboxRelDir) dirs.add(anc.sandboxRelDir);
+        for (const change of anc.writeSet) promotionWritePaths.add(change.path);
+      }
     }
     return { sourceSandboxDirs: [...dirs], promotionWritePaths };
   }

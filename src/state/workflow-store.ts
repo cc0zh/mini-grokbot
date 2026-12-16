@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
   type CheckpointFileChange,
+  diffManifests,
   normalizeWorkspaceRelPath,
   type SnapshotRecord,
   TREE_HASH_EXEC_TOOL_SET,
@@ -20,6 +21,7 @@ import {
   workflowRunSummarySchema,
 } from "../contracts/index.js";
 import { nowIso, type Row, snapshotFromRow } from "./row-mappers.js";
+import { SnapshotStore } from "./snapshot-store.js";
 import { decodeText, encodeText, stmt } from "./sql-primitives.js";
 
 const MAX_DIFF_BLOB_BYTES = 256 * 1024;
@@ -184,6 +186,13 @@ function resolveBranchVerifyInfo(
   verifyReceiptId: string | null;
   verifySummary: string;
 } {
+  if (snap.status === "dropped") {
+    return {
+      verifyStatus: "failed",
+      verifyReceiptId: snap.verifyReceiptId,
+      verifySummary: snap.verifySummary || "候选快照已失效或已被清理。",
+    };
+  }
   let latestGate: WorkflowNodeRuntimeState | null = null;
   for (const nodeState of branchNodes) {
     if (!verifyGateNodeIds.has(nodeState.nodeId)) continue;
@@ -209,7 +218,7 @@ function resolveBranchVerifyInfo(
   const verifyStatus: WorkflowBranchCompareItem["verifyStatus"] =
     snap.status === "verified" || snap.status === "promoted" || snap.verifyReceiptId !== null
       ? "passed"
-      : snap.status === "dropped" || snap.status === "conflicted"
+      : snap.status === "conflicted"
         ? "failed"
         : "pending";
   return {
@@ -283,11 +292,35 @@ function buildWorkflowRunSummary(
   const allNodeStates = Object.values(run.nodeStates);
   const workspacePath = resolveTopicWorkspacePath(db, run.topicId, workspacePathCache);
 
+  const rootSnap = SnapshotStore.getById(db, run.rootSnapshotId);
+  const parentOfRoot = rootSnap?.parentSnapshotId
+    ? SnapshotStore.getById(db, rootSnap.parentSnapshotId)
+    : null;
+  const derivedFrom =
+    parentOfRoot && parentOfRoot.parentSnapshotId !== null
+      ? {
+          snapshotId: parentOfRoot.id,
+          branchKey: parentOfRoot.branchKey,
+          workflowRunId: parentOfRoot.workflowRunId,
+        }
+      : null;
+
   const branches: WorkflowBranchCompareItem[] = [];
   for (const [branchKey, snap] of latestByBranch.entries()) {
     const branchNodes = allNodeStates.filter((ns) => ns.branchKey === branchKey);
     const verify = resolveBranchVerifyInfo(branchNodes, verifyGateNodeIds, snap);
-    const lineStats = computeWriteSetLineStats(workspacePath, snap.sandboxRelDir, snap.writeSet);
+    const effectiveWriteSet =
+      derivedFrom !== null
+        ? (() => {
+            const { origin } = SnapshotStore.resolveLineageOrigin(db, snap.id);
+            return origin ? diffManifests(origin.baseManifest, snap.headManifest) : snap.writeSet;
+          })()
+        : snap.writeSet;
+    const lineStats = computeWriteSetLineStats(
+      workspacePath,
+      snap.sandboxRelDir,
+      effectiveWriteSet,
+    );
     branches.push({
       branchKey,
       label: labelByBranchKey.get(branchKey) ?? branchKey,
@@ -296,11 +329,11 @@ function buildWorkflowRunSummary(
       verifyStatus: verify.verifyStatus,
       verifyReceiptId: verify.verifyReceiptId,
       verifySummary: verify.verifySummary,
-      changedFilesCount: snap.writeSet.length,
+      changedFilesCount: effectiveWriteSet.length,
       linesAdded: lineStats.linesAdded,
       linesDeleted: lineStats.linesDeleted,
       durationMs: computeBranchDurationMs(branchNodes, snap),
-      writeSet: snap.writeSet,
+      writeSet: effectiveWriteSet,
     });
   }
 
@@ -308,6 +341,7 @@ function buildWorkflowRunSummary(
     id: run.id,
     topicId: run.topicId,
     rootSnapshotId: run.rootSnapshotId,
+    derivedFrom,
     presetId: run.presetId,
     presetSource: run.presetSource,
     triggerSource: run.triggerSource,
@@ -416,6 +450,19 @@ export const WorkflowStore = Object.freeze({
       db,
       "SELECT * FROM workflow_runs WHERE status = 'running' ORDER BY created_at ASC, rowid ASC",
     ).all();
+    return rows.map(workflowRunFromRow);
+  },
+
+  listWaitingHuman(db: DatabaseSync, topicId?: string): WorkflowRunRecord[] {
+    const rows = topicId
+      ? stmt(
+          db,
+          "SELECT * FROM workflow_runs WHERE status = 'waiting_human' AND topic_id = ? ORDER BY created_at ASC, rowid ASC",
+        ).all(topicId)
+      : stmt(
+          db,
+          "SELECT * FROM workflow_runs WHERE status = 'waiting_human' ORDER BY created_at ASC, rowid ASC",
+        ).all();
     return rows.map(workflowRunFromRow);
   },
 

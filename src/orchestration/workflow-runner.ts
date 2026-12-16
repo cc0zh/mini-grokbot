@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type {
   CapabilityPackId,
+  ForkPromoteStrategy,
   WorkflowBlueprint,
   WorkflowEffect,
   WorkflowNode,
@@ -12,6 +13,7 @@ import type {
   WorkflowRunSummary,
   WorkflowTriggerSource,
   WorkflowValidationError,
+  WorkspaceManifest,
 } from "../contracts/index.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
@@ -19,8 +21,13 @@ import { parseCriticVerdict, WORKFLOW_PRESETS } from "../governance/workflow-pre
 import { snapshotBaselineBlobs } from "../state/checkpoints.js";
 import type { DeskStore } from "../state/desk-store.js";
 import { readExternalWorkflowPresetFile } from "../state/workflow-preset-fs.js";
+import { materializeCowSandbox, teardownSandboxDir } from "../state/workspace-stage.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
-import { promoteSnapshotOp, refreshSnapshotStateOp } from "./snapshot-operations.js";
+import {
+  promoteSnapshotOp,
+  refreshSnapshotStateOp,
+  teardownSandboxDirsSafe,
+} from "./snapshot-operations.js";
 import {
   applyWorkerLifecycleInTx,
   dismissWorkerAttentionTypesInTx,
@@ -39,21 +46,22 @@ import {
 } from "./workflow-runner-effects.js";
 
 export interface DispatchWorkflowInput {
-  readonly topicId?: string;
-  readonly presetId?: WorkflowPresetId;
-  readonly blueprint?: WorkflowBlueprint;
-  readonly title?: string;
-  readonly prompt?: string;
-  readonly verifyCommand?: string;
-  readonly branches?: readonly string[];
-  readonly maxBounces?: number;
-  readonly args?: Record<string, unknown>;
-  readonly originSessionId?: string | null;
-  readonly originMessageId?: string | null;
-  readonly triggerSource?: WorkflowTriggerSource;
-  readonly scheduleId?: string | null;
-  readonly skills?: readonly string[];
-  readonly inheritedSkills?: readonly string[];
+  readonly topicId?: string | undefined;
+  readonly baseSnapshotId?: string | undefined;
+  readonly presetId?: WorkflowPresetId | undefined;
+  readonly blueprint?: WorkflowBlueprint | undefined;
+  readonly title?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly verifyCommand?: string | undefined;
+  readonly branches?: readonly string[] | undefined;
+  readonly maxBounces?: number | undefined;
+  readonly args?: Record<string, unknown> | undefined;
+  readonly originSessionId?: string | null | undefined;
+  readonly originMessageId?: string | null | undefined;
+  readonly triggerSource?: WorkflowTriggerSource | undefined;
+  readonly scheduleId?: string | null | undefined;
+  readonly skills?: readonly string[] | undefined;
+  readonly inheritedSkills?: readonly string[] | undefined;
 }
 
 function buildPresetArgsFromInput(
@@ -129,7 +137,8 @@ export function dispatchWorkflowOp(
       data: { workflowRun: WorkflowRunSummary; checkpointId: null };
     }
   | { status: 400; code: "invalid_request"; errors?: readonly unknown[] }
-  | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
+  | { status: 404; code: "topic_not_found" | "workspace_not_bound" | "snapshot_not_found" }
+  | { status: 409; code: "workflow_invalid_state" } {
   const targetTopicId = input.topicId?.trim();
   if (!targetTopicId) return { status: 404, code: "topic_not_found" };
   const topic = ctx.store.transaction(() => ctx.store.getTopic(targetTopicId), "BEGIN");
@@ -169,41 +178,81 @@ export function dispatchWorkflowOp(
   const validation = WorkflowKernel.validateBlueprint(blueprint, topic.capabilityPackIds);
   if (!validation.ok) return { status: 400, code: "invalid_request", errors: validation.errors };
 
-  const baseManifest = snapshotBaselineBlobs(topic.workspacePath);
+  const trimmedBaseSnapId = input.baseSnapshotId?.trim();
+  let baseManifest: WorkspaceManifest;
+  let parentSnapshotId: string | null = null;
+  let rootSandboxDir: string | null = null;
   const runId = randomUUID();
-  const created = ctx.store.transaction(() => {
-    const topicRoot = ctx.store.snapshots.ensureRootSnapshot({
-      topicId: topic.id,
+  const rootSnapId = randomUUID();
+
+  if (trimmedBaseSnapId) {
+    const rawBase = ctx.store.transaction(
+      () => ctx.store.snapshots.getById(trimmedBaseSnapId),
+      "BEGIN",
+    );
+    if (!rawBase || rawBase.topicId !== topic.id) {
+      return { status: 404, code: "snapshot_not_found" };
+    }
+    if (rawBase.status === "dropped") {
+      return { status: 409, code: "workflow_invalid_state" };
+    }
+    const refreshedBase = refreshSnapshotStateOp(ctx, rawBase.id);
+    const effectiveBase = refreshedBase.ok ? refreshedBase.snapshot : rawBase;
+    baseManifest = effectiveBase.headManifest;
+    parentSnapshotId = effectiveBase.id;
+    rootSandboxDir = materializeCowSandbox({
+      workspacePath: topic.workspacePath,
+      snapshotId: rootSnapId,
       baseManifest,
+      env: ctx.env,
+    }).sandboxDir;
+  } else {
+    baseManifest = snapshotBaselineBlobs(topic.workspacePath);
+  }
+
+  let created: { runRootId: string; summary: WorkflowRunSummary };
+  try {
+    created = ctx.store.transaction(() => {
+      const effectiveParentId =
+        parentSnapshotId ??
+        ctx.store.snapshots.ensureRootSnapshot({
+          topicId: topic.id,
+          baseManifest,
+        }).id;
+      const runRoot = ctx.store.snapshots.forkSnapshot({
+        id: rootSnapId,
+        topicId: topic.id,
+        parentSnapshotId: effectiveParentId,
+        workflowRunId: runId,
+        branchKey: "root",
+        sandboxMode: "readonly_shared",
+        sandboxRelDir: rootSandboxDir,
+        baseManifest,
+        headManifest: baseManifest,
+      });
+      ctx.store.workflows.createRun({
+        id: runId,
+        topicId: topic.id,
+        rootSnapshotId: runRoot.id,
+        originSessionId: input.originSessionId ?? null,
+        originMessageId: input.originMessageId ?? null,
+        presetId: resolved.presetId,
+        presetSource: resolved.presetSource,
+        triggerSource: input.triggerSource ?? "manual",
+        scheduleId: input.scheduleId ?? null,
+        title: blueprint.title,
+        blueprint,
+        status: "running",
+      });
+      return {
+        runRootId: runRoot.id,
+        summary: ctx.store.workflows.getSummaryById(runId) as WorkflowRunSummary,
+      };
     });
-    const runRoot = ctx.store.snapshots.forkSnapshot({
-      topicId: topic.id,
-      parentSnapshotId: topicRoot.id,
-      workflowRunId: runId,
-      branchKey: "root",
-      sandboxMode: "readonly_shared",
-      baseManifest,
-      headManifest: baseManifest,
-    });
-    ctx.store.workflows.createRun({
-      id: runId,
-      topicId: topic.id,
-      rootSnapshotId: runRoot.id,
-      originSessionId: input.originSessionId ?? null,
-      originMessageId: input.originMessageId ?? null,
-      presetId: resolved.presetId,
-      presetSource: resolved.presetSource,
-      triggerSource: input.triggerSource ?? "manual",
-      scheduleId: input.scheduleId ?? null,
-      title: blueprint.title,
-      blueprint,
-      status: "running",
-    });
-    return {
-      runRootId: runRoot.id,
-      summary: ctx.store.workflows.getSummaryById(runId) as WorkflowRunSummary,
-    };
-  });
+  } catch (err) {
+    if (rootSandboxDir) teardownSandboxDir(rootSandboxDir);
+    throw err;
+  }
 
   const entryNode = blueprint.nodes.find(
     (n): n is WorkflowNode => n.nodeId === blueprint.entryNodeId,
@@ -341,11 +390,19 @@ export async function handleWorkerTurnSettledOp(
 
 export function promoteWorkflowBranchOp(
   ctx: DeskRuntimeContext,
-  input: { workflowRunId: string; branchKey: string },
+  input: {
+    workflowRunId: string;
+    branchKey: string;
+    strategy?: ForkPromoteStrategy | undefined;
+  },
 ):
   | {
       status: 200;
-      data: { workflowRun: WorkflowRunSummary; checkpointId: string };
+      data: {
+        workflowRun: WorkflowRunSummary;
+        checkpointId: string;
+        backupCheckpointId?: string | null;
+      };
     }
   | {
       status: 404;
@@ -368,9 +425,31 @@ export function promoteWorkflowBranchOp(
   );
   if (!branchSnap) return { status: 404, code: "branch_not_found" };
 
+  const { ancestorWaitingRunIds, ancestorLineageSnapshotIds } = ctx.store.transaction(() => {
+    const chain = ctx.store.snapshots.listAncestorChain(branchSnap.id);
+    const runIds = new Set<string>();
+    const snapIds = new Set<string>();
+    for (const node of chain) {
+      if (node.workflowRunId && node.workflowRunId !== run.id) {
+        const ancRun = ctx.store.workflows.getById(node.workflowRunId);
+        if (ancRun && ancRun.topicId === run.topicId && ancRun.status === "waiting_human") {
+          runIds.add(ancRun.id);
+          if (node.id !== ancRun.rootSnapshotId) {
+            snapIds.add(node.id);
+          }
+        }
+      }
+    }
+    return {
+      ancestorWaitingRunIds: [...runIds],
+      ancestorLineageSnapshotIds: snapIds,
+    };
+  }, "BEGIN");
+
   const promo = promoteSnapshotOp(ctx, {
     snapshotId: branchSnap.id,
     intentSummary: `采纳工作流分支「${input.branchKey}」：${run.title}`,
+    strategy: input.strategy ?? "adopt_branch_tree",
   });
   if (!promo.ok) {
     if (
@@ -386,7 +465,24 @@ export function promoteWorkflowBranchOp(
     };
   }
 
-  dropRunSnapshots(ctx, run, new Set([branchSnap.id]));
+  const preserveIds = new Set<string>([branchSnap.id, ...ancestorLineageSnapshotIds]);
+  if (ancestorLineageSnapshotIds.size > 0) {
+    const ancestorSandboxDirs: string[] = [];
+    ctx.store.transaction(() => {
+      for (const ancSnapId of ancestorLineageSnapshotIds) {
+        const existing = ctx.store.snapshots.getById(ancSnapId);
+        if (existing?.sandboxRelDir) ancestorSandboxDirs.push(existing.sandboxRelDir);
+        ctx.store.snapshots.markStatus(ancSnapId, "promoted", { clearSandboxRelDir: true });
+      }
+      ctx.store.clearSnapshotBindings([...ancestorLineageSnapshotIds]);
+    });
+    teardownSandboxDirsSafe(ancestorSandboxDirs);
+  }
+  dropRunSnapshots(ctx, run, preserveIds);
+  for (const ancRunId of ancestorWaitingRunIds) {
+    const ancRun = ctx.store.transaction(() => ctx.store.workflows.getById(ancRunId), "BEGIN");
+    if (ancRun) dropRunSnapshots(ctx, ancRun, preserveIds);
+  }
   const nowIso = new Date().toISOString();
   const summary = ctx.store.transaction(() => {
     resolveWorkflowAttentionInTx(ctx.store, run.topicId, run.id, "resolved");
@@ -396,6 +492,15 @@ export function promoteWorkflowBranchOp(
       mergedCheckpointId: promo.checkpoint.id,
       updatedAt: nowIso,
     });
+    for (const ancRunId of ancestorWaitingRunIds) {
+      resolveWorkflowAttentionInTx(ctx.store, run.topicId, ancRunId, "resolved");
+      ctx.store.workflows.saveTransition({
+        runId: ancRunId,
+        status: "completed",
+        mergedCheckpointId: promo.checkpoint.id,
+        updatedAt: nowIso,
+      });
+    }
     return ctx.store.workflows.getSummaryById(run.id) as WorkflowRunSummary;
   });
   ctx.emitUpdate("attention_updated", { topicId: run.topicId });
@@ -409,7 +514,11 @@ export function promoteWorkflowBranchOp(
   );
   return {
     status: 200,
-    data: { workflowRun: summary, checkpointId: promo.checkpoint.id },
+    data: {
+      workflowRun: summary,
+      checkpointId: promo.checkpoint.id,
+      ...(promo.backupCheckpoint ? { backupCheckpointId: promo.backupCheckpoint.id } : {}),
+    },
   };
 }
 
@@ -581,10 +690,56 @@ export function listWorkflowsOp(
   return { status: 200, data: { workflowRuns: res } };
 }
 
+export function reconcileOrphanWaitingWorkflowsInTx(
+  store: DeskStore,
+  topicId?: string,
+): {
+  reconciledRunIds: string[];
+  resolvedAttentionCount: number;
+} {
+  const waiting = store.workflows.listWaitingHuman(topicId);
+  const ts = new Date().toISOString();
+  const reconciledRunIds: string[] = [];
+  let resolvedAttentionCount = 0;
+
+  for (const run of waiting) {
+    const branchSnaps = store.snapshots
+      .listByTopic(run.topicId, { workflowRunId: run.id, limit: 200 })
+      .filter((s) => s.id !== run.rootSnapshotId);
+    if (branchSnaps.length === 0) continue;
+    const hasUsableBranch = branchSnaps.some((s) => s.status !== "dropped");
+    if (hasUsableBranch) continue;
+
+    const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {};
+    for (const [k, ns] of Object.entries(run.nodeStates)) {
+      nextNodeStates[k] =
+        ns.status === "waiting_human" || ns.status === "running" || ns.status === "pending"
+          ? {
+              ...ns,
+              status: "cancelled",
+              errorMessage: "snapshots_dropped",
+              endedAt: ts,
+              updatedAt: ts,
+            }
+          : ns;
+    }
+    resolvedAttentionCount += resolveWorkflowAttentionInTx(store, run.topicId, run.id, "dismissed");
+    store.workflows.saveTransition({
+      runId: run.id,
+      nodeStates: nextNodeStates,
+      status: "cancelled",
+      updatedAt: ts,
+    });
+    reconciledRunIds.push(run.id);
+  }
+  return { reconciledRunIds, resolvedAttentionCount };
+}
+
 export function reconcileRunningWorkflowsOnStartupInTx(store: DeskStore): {
   handledWorkerIds: Set<string>;
   sandboxDirs: string[];
 } {
+  reconcileOrphanWaitingWorkflowsInTx(store);
   const running = store.workflows.listRunning();
   const handledWorkerIds = new Set<string>();
   const sandboxDirs: string[] = [];

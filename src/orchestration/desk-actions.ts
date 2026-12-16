@@ -16,6 +16,7 @@ import {
   type WorkerSession,
   type WorkerState,
   type WorkflowRunRecord,
+  type WorkflowRunSummary,
   workerReceiptSchema,
 } from "../contracts/index.js";
 import {
@@ -41,11 +42,11 @@ export interface DispatchWorkerPolicyOptions {
 }
 
 export function selectTopicWorkflowSummaries(
-  runs: readonly WorkflowRunRecord[],
+  runs: ReadonlyArray<WorkflowRunRecord | WorkflowRunSummary>,
   maxTerminal = 4,
 ): TopicWorkflowSummaryItem[] {
-  const active: WorkflowRunRecord[] = [];
-  const terminal: WorkflowRunRecord[] = [];
+  const active: Array<WorkflowRunRecord | WorkflowRunSummary> = [];
+  const terminal: Array<WorkflowRunRecord | WorkflowRunSummary> = [];
   for (const run of runs) {
     if (run.status === "running" || run.status === "waiting_human") {
       active.push(run);
@@ -53,13 +54,36 @@ export function selectTopicWorkflowSummaries(
       terminal.push(run);
     }
   }
-  return [...active, ...terminal.slice(0, maxTerminal)].map((r) => ({
-    workflowRunId: r.id,
-    title: r.title,
-    presetId: r.presetId,
-    status: r.status,
-    stoppedByUser: r.stoppedByUser,
-  }));
+  return [...active, ...terminal.slice(0, maxTerminal)].map((r) => {
+    const isSummary = "branches" in r;
+    const activeBranches =
+      isSummary && r.status === "waiting_human"
+        ? r.branches
+            .filter((b) => b.status !== "dropped")
+            .map((b) => ({
+              branchKey: b.branchKey,
+              label: b.label,
+              snapshotId: b.snapshotId,
+              status: b.status,
+              changedFiles: b.writeSet.map((w) => w.path),
+            }))
+        : undefined;
+    const derived = isSummary ? r.derivedFrom : null;
+    return {
+      workflowRunId: r.id,
+      title: r.title,
+      presetId: r.presetId,
+      status: r.status,
+      stoppedByUser: r.stoppedByUser,
+      ...(derived
+        ? {
+            derivedFromSnapshotId: derived.snapshotId,
+            derivedFromBranchKey: derived.branchKey,
+          }
+        : {}),
+      ...(activeBranches && activeBranches.length > 0 ? { branches: activeBranches } : {}),
+    };
+  });
 }
 
 export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
@@ -69,7 +93,9 @@ export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
       const workers = store
         .listWorkerSessions(topic.id)
         .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
-      const workflows = selectTopicWorkflowSummaries(store.workflows.listByTopic(topic.id, 30));
+      const workflows = selectTopicWorkflowSummaries(
+        store.workflows.listSummariesByTopic(topic.id, 30),
+      );
       return {
         id: topic.id,
         title: topic.title,

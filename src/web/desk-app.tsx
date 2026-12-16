@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AttentionItem, DeskTopicView, PublicSkillMeta } from "../contracts/index.js";
 import { ContextInspector } from "./desk/ContextInspector.js";
 import { DeskComposer } from "./desk/DeskComposer.js";
@@ -41,6 +41,7 @@ export function CommandDeskApp({
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [schedulesOpen, setSchedulesOpen] = useState(false);
   const [quotes, setQuotes] = useState<readonly ComposerQuoteItem[]>([]);
+  const pendingQuotesOnSwitchRef = useRef<readonly ComposerQuoteItem[] | null>(null);
   const initialRightWidth = useMemo(() => deskStorage.readInspectorWidth(364, 290, 580), []);
 
   const toggleSidebar = useCallback(() => {
@@ -103,6 +104,11 @@ export function CommandDeskApp({
 
   useEffect(() => {
     void activeThreadId;
+    if (pendingQuotesOnSwitchRef.current) {
+      setQuotes(pendingQuotesOnSwitchRef.current);
+      pendingQuotesOnSwitchRef.current = null;
+      return;
+    }
     setQuotes([]);
   }, [activeThreadId]);
 
@@ -205,12 +211,44 @@ export function CommandDeskApp({
     ],
   );
 
+  const handleDeriveFromBranch = useCallback(
+    (params: {
+      topicId: string;
+      workflowTitle: string;
+      branchKey: string;
+      branchLabel: string;
+      snapshotId: string;
+      files: readonly string[];
+    }) => {
+      const filesPart =
+        params.files.length > 0 ? `，当前变更文件：${params.files.slice(0, 6).join(", ")}` : "";
+      const quoteItem: ComposerQuoteItem = {
+        id: `q-derive-${params.snapshotId}`,
+        source: "stream",
+        label: `衍生基线 · ${params.branchLabel}`,
+        excerpt: `基于工作流「${params.workflowTitle}」候选分支「${params.branchLabel}」（baseSnapshotId=${params.snapshotId}${filesPart}）调用 dispatch_workflow 继续派生新的并行候选子分支`,
+      };
+      if (activeThreadId !== "secretary") {
+        pendingQuotesOnSwitchRef.current = [quoteItem];
+        selectThread("secretary", params.topicId);
+      } else {
+        selectTopic(params.topicId);
+        setQuotes((prev) => [...prev.filter((q) => !q.id.startsWith("q-derive-")), quoteItem]);
+      }
+      window.setTimeout(() => {
+        document.querySelector<HTMLTextAreaElement>('[data-testid="desk-composer-input"]')?.focus();
+      }, 30);
+    },
+    [activeThreadId, selectThread, selectTopic],
+  );
+
   const workflowCallbacks = useMemo(
     () => ({
       busyActionId: store.busyActionId,
       onPromoteBranch: (wfId: string, branchKey: string) => {
         void store.promoteWorkflowBranchAction(wfId, branchKey);
       },
+      onDeriveBranch: handleDeriveFromBranch,
       onCancelWorkflow: (wfId: string) => {
         void api.cancelWorkflow(wfId).then(async () => {
           if (effectiveTopicId) await loadTopicAuxData(effectiveTopicId);
@@ -238,6 +276,7 @@ export function CommandDeskApp({
     [
       store.busyActionId,
       store.promoteWorkflowBranchAction,
+      handleDeriveFromBranch,
       api,
       effectiveTopicId,
       loadTopicAuxData,
