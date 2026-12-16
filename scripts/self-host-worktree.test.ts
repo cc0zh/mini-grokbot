@@ -32,6 +32,7 @@ import {
   reconcileHostVerification,
   resolveHostVerifyCommands,
   runSelfHostWorktree,
+  type SettlementVerificationSummary,
   startMeteredLlmProxy,
   unlinkNestedJunctionsAndSymlinks,
   verifyUpstreamModelListed,
@@ -1137,4 +1138,240 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
       await upstream.close();
     }
   }, 30_000);
+
+  it("rejects each non-null settlement mismatch, baseline zero-change worktree, and post-gate tracked tree pollution", async () => {
+    const tempDir = makeTempRoot("mgb-negative-reconcile-");
+    const repoDir = path.join(tempDir, "repo");
+    initFixtureGitRepo(repoDir);
+
+    const initialBaselineSha = computeHostWorkspaceTreeSha256(repoDir);
+
+    // Apply valid 2-core-plane production + co-located zero-mock test updates so diffAudit passes cleanly
+    writeFileSync(
+      path.join(repoDir, "src", "governance", "calc.ts"),
+      'import { BASE } from "../contracts/math.ts";\nexport const addBase = (n: number): number => n + BASE * 3;\n',
+      "utf8",
+    );
+    writeFileSync(
+      path.join(repoDir, "src", "governance", "calc.test.ts"),
+      [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        'import { addBase } from "./calc.ts";',
+        'test("addBase", () => { assert.equal(addBase(4), 7); });',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(repoDir, "src", "state", "ledger.ts"),
+      'import { addBase } from "../governance/calc.ts";\nexport const recordTotal = (n: number): number => addBase(n) + 5;\n',
+      "utf8",
+    );
+    writeFileSync(
+      path.join(repoDir, "src", "state", "ledger.test.ts"),
+      [
+        'import assert from "node:assert/strict";',
+        'import test from "node:test";',
+        'import { recordTotal } from "./ledger.ts";',
+        'test("recordTotal", () => { assert.equal(recordTotal(4), 12); });',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const hostTreeSha256 = computeHostWorkspaceTreeSha256(repoDir);
+    expect(hostTreeSha256).not.toBe(initialBaselineSha);
+
+    const validSettlement: SettlementVerificationSummary = {
+      workerSessionId: "worker-neg-check",
+      workerState: "done",
+      receiptStatus: "done",
+      verificationStatus: "passed",
+      treeVerified: true,
+      verifiedTreeSha256: hostTreeSha256,
+      changedFiles: [
+        "src/governance/calc.ts",
+        "src/governance/calc.test.ts",
+        "src/state/ledger.ts",
+        "src/state/ledger.test.ts",
+      ],
+      summary: "cross-core-plane verified changes",
+    };
+
+    // Positive control: valid settlement + changed baseline + clean gate passes completely
+    const cleanRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: validSettlement,
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: [{ command: "node", args: ["scripts/check.mjs"] }],
+    });
+    expect(cleanRecon.ok).toBe(true);
+    expect(cleanRecon.violations).toEqual([]);
+    expect(cleanRecon.treeShaMatched).toBe(true);
+    expect(cleanRecon.diffAudit.ok).toBe(true);
+    expect(cleanRecon.gateRuns).toHaveLength(1);
+    expect(cleanRecon.postGateTreeSha256).toBe(hostTreeSha256);
+
+    // ESM-safe sentinel script outside repoDir that exits 0 if precheck short-circuit is ever bypassed
+    const markerFile = path.join(tempDir, "shortcircuit-sentinel.txt");
+    const sentinelScript = path.join(tempDir, "sentinel-gate.mjs");
+    writeFileSync(
+      sentinelScript,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerFile)}, "ran", "utf8");\n`,
+      "utf8",
+    );
+    const sentinelCommands = [{ command: "node", args: [sentinelScript] }];
+
+    // B1-a: verifiedTreeSha256 !== hostTreeSha256
+    const forgedSha = `${hostTreeSha256.startsWith("0") ? "f" : "0"}${hostTreeSha256.slice(1)}`;
+    const shaMismatchRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: { ...validSettlement, verifiedTreeSha256: forgedSha },
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: sentinelCommands,
+    });
+    expect(shaMismatchRecon.diffAudit.ok).toBe(true);
+    expect(shaMismatchRecon.ok).toBe(false);
+    expect(shaMismatchRecon.treeShaMatched).toBe(false);
+    expect(shaMismatchRecon.violations).toEqual([
+      `Tree SHA-256 mismatch: receipt.verifiedTreeSha256 (${forgedSha}) !== host independent SHA-256 (${hostTreeSha256})`,
+    ]);
+    expect(shaMismatchRecon.gateRuns).toHaveLength(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // B1-b: treeVerified !== true
+    const unverifiedTreeRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: { ...validSettlement, treeVerified: false },
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: sentinelCommands,
+    });
+    expect(unverifiedTreeRecon.diffAudit.ok).toBe(true);
+    expect(unverifiedTreeRecon.ok).toBe(false);
+    expect(unverifiedTreeRecon.violations).toEqual([
+      "Expected receipt.treeVerified === true, got false",
+    ]);
+    expect(unverifiedTreeRecon.gateRuns).toHaveLength(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // B1-c1: workerState !== "done"
+    const badWorkerStateRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: { ...validSettlement, workerState: "failed" },
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: sentinelCommands,
+    });
+    expect(badWorkerStateRecon.diffAudit.ok).toBe(true);
+    expect(badWorkerStateRecon.ok).toBe(false);
+    expect(badWorkerStateRecon.violations).toEqual([
+      'Expected workerState === "done", got "failed"',
+    ]);
+    expect(badWorkerStateRecon.gateRuns).toHaveLength(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // B1-c2: receiptStatus !== "done"
+    const badReceiptStatusRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: { ...validSettlement, receiptStatus: "failed" },
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: sentinelCommands,
+    });
+    expect(badReceiptStatusRecon.diffAudit.ok).toBe(true);
+    expect(badReceiptStatusRecon.ok).toBe(false);
+    expect(badReceiptStatusRecon.violations).toEqual([
+      'Expected receipt.status === "done", got "failed"',
+    ]);
+    expect(badReceiptStatusRecon.gateRuns).toHaveLength(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // B1-c3: verificationStatus !== "passed"
+    const badVerificationStatusRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: { ...validSettlement, verificationStatus: "failed" },
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: sentinelCommands,
+    });
+    expect(badVerificationStatusRecon.diffAudit.ok).toBe(true);
+    expect(badVerificationStatusRecon.ok).toBe(false);
+    expect(badVerificationStatusRecon.violations).toEqual([
+      'Expected receipt.verificationStatus === "passed", got "failed"',
+    ]);
+    expect(badVerificationStatusRecon.gateRuns).toHaveLength(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // B3: hostTreeSha256 === baselineTreeSha256 rejected even when settlement and git diffAudit pass
+    const unchangedBaselineRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: validSettlement,
+      baselineTreeSha256: hostTreeSha256,
+      customVerifyCommands: sentinelCommands,
+    });
+    expect(unchangedBaselineRecon.diffAudit.ok).toBe(true);
+    expect(unchangedBaselineRecon.treeShaMatched).toBe(true);
+    expect(unchangedBaselineRecon.ok).toBe(false);
+    expect(unchangedBaselineRecon.violations).toEqual([
+      "Working tree SHA-256 did not change from initial baseline.",
+    ]);
+    expect(unchangedBaselineRecon.gateRuns).toHaveLength(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // B2: Host gate command exits 0 but mutates tracked file -> postGateTreeSha256 !== hostTreeSha256 fails
+    const dirtyGateScript = path.join(tempDir, "dirty-gate.mjs");
+    writeFileSync(
+      dirtyGateScript,
+      'import { appendFileSync } from "node:fs";\nappendFileSync("src/contracts/math.ts", "\\nexport const DIRTY_FROM_GATE = 1;\\n", "utf8");\n',
+      "utf8",
+    );
+    const dirtyGateRecon = await reconcileHostVerification({
+      worktreeDir: repoDir,
+      settlement: validSettlement,
+      baselineTreeSha256: initialBaselineSha,
+      customVerifyCommands: [{ command: "node", args: [dirtyGateScript] }],
+    });
+    expect(dirtyGateRecon.diffAudit.ok).toBe(true);
+    expect(dirtyGateRecon.treeShaMatched).toBe(true);
+    expect(dirtyGateRecon.gateRuns).toHaveLength(1);
+    expect(dirtyGateRecon.gateRuns[0]?.ok).toBe(true);
+    expect(dirtyGateRecon.postGateTreeSha256).not.toBe(hostTreeSha256);
+    expect(dirtyGateRecon.ok).toBe(false);
+    expect(dirtyGateRecon.violations).toEqual([
+      `Host gate execution mutated tracked working tree (${hostTreeSha256} -> ${dirtyGateRecon.postGateTreeSha256})`,
+    ]);
+
+    // End-to-end runner reconciliation failure: zero worktree edits returns exitCode 3 at host_reconciliation
+    const noopSourceRepo = path.join(tempDir, "noop-source-repo");
+    initFixtureGitRepo(noopSourceRepo);
+    const noopUpstream = await startLoopbackFakeUpstream(({ res }) => {
+      writeSseReply(res, "未派发 Worker，未改动任何工作树文件。", {
+        prompt_tokens: 30,
+        completion_tokens: 10,
+        total_tokens: 40,
+      });
+    });
+    try {
+      const noopRun = await runSelfHostWorktree({
+        prompt: "空操作以验证宿主机基线零变化对账失败退出码",
+        repoRoot: noopSourceRepo,
+        worktreeRoot: path.join(tempDir, "noop-wt"),
+        dryRunLoopback: true,
+        modelOverrides: {
+          OPENAI_BASE_URL: noopUpstream.baseUrl,
+          OPENAI_API_KEY: "sk-noop-loopback-key-123456",
+          OPENAI_MODEL: "loopback-dry-run-model",
+        },
+        serverEntryPath: SERVER_DIST_ENTRY,
+        customVerifyCommands: sentinelCommands,
+      });
+      expect(noopRun.ok).toBe(false);
+      expect(noopRun.exitCode).toBe(3);
+      expect(noopRun.failureStage).toBe("host_reconciliation");
+      expect(noopRun.error).toContain("Working tree SHA-256 did not change from initial baseline.");
+      expect(noopRun.pidVerification.allExited).toBe(true);
+      expect(noopRun.worktreeDir && existsSync(noopRun.worktreeDir)).toBe(false);
+      expect(existsSync(markerFile)).toBe(false);
+    } finally {
+      await noopUpstream.close();
+    }
+  }, 45_000);
 });

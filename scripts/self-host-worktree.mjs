@@ -852,6 +852,7 @@ export async function runSelfHostWorktree({
     hostVerification = await reconcileHostVerification({
       worktreeDir: worktree.worktreeDir,
       settlement: deskResult.settlement,
+      baselineTreeSha256,
       minProdPlanes,
       minCorePlanes,
       hostVerifyTier,
@@ -860,13 +861,7 @@ export async function runSelfHostWorktree({
       env: buildCleanOsEnv(),
     });
 
-    if (hostVerification.hostTreeSha256 === baselineTreeSha256) {
-      hostVerification.violations.push(
-        "Working tree SHA-256 did not change from initial baseline.",
-      );
-    }
-
-    if (!hostVerification.ok || hostVerification.violations.length > 0) {
+    if (!hostVerification.ok) {
       exitCode = 3;
       throw new Error(
         `Host independent verification failed:\n- ${hostVerification.violations.join("\n- ")}`,

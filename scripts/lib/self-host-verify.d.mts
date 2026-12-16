@@ -127,6 +127,7 @@ export function resolveHostVerifyCommands(
 export function reconcileHostVerification(options: {
   readonly worktreeDir: string;
   readonly settlement: SettlementVerificationSummary | null;
+  readonly baselineTreeSha256?: string | null;
   readonly minProdPlanes?: number;
   readonly minCorePlanes?: number;
   readonly corePlanes?: readonly string[];

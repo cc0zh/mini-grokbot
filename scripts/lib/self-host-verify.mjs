@@ -844,6 +844,7 @@ export function resolveHostVerifyCommands(tier = "full", platform = process.plat
 export async function reconcileHostVerification({
   worktreeDir,
   settlement,
+  baselineTreeSha256 = null,
   minProdPlanes = 2,
   minCorePlanes = 2,
   corePlanes = CORE_PROD_PLANES,
@@ -882,6 +883,10 @@ export async function reconcileHostVerification({
         `Tree SHA-256 mismatch: receipt.verifiedTreeSha256 (${settlement.verifiedTreeSha256 ?? "missing"}) !== host independent SHA-256 (${hostTreeSha256})`,
       );
     }
+  }
+
+  if (baselineTreeSha256 && hostTreeSha256 === baselineTreeSha256) {
+    violations.push("Working tree SHA-256 did not change from initial baseline.");
   }
 
   const diffAudit = auditTargetWorktreeChanges({
