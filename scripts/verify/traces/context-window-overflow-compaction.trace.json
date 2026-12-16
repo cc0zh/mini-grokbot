@@ -1,0 +1,137 @@
+{
+  "meta": {
+    "traceVersion": 1,
+    "runId": "run_fault_ctx_overflow_006",
+    "threadId": "worker_fault_ctx_overflow_006",
+    "sessionKind": "coworker",
+    "topicId": "topic_fault_ctx_overflow_006",
+    "epoch": 1,
+    "ownerKind": "delegated",
+    "recordedAt": "2026-12-15T10:30:00.000Z",
+    "inputText": "Read docs/large-spec.md and synthesize full cross-module matrix.",
+    "durationMs": 35
+  },
+  "replayOptions": {
+    "virtualClock": true
+  },
+  "recordedOutcome": {
+    "status": "error",
+    "failureCode": "context_overflow",
+    "stopReason": "error",
+    "livenessReason": null,
+    "errorMessage": "400 This model's maximum context length is 128000 tokens. However, your messages resulted in 134210 tokens.",
+    "blockedToolAttempts": [],
+    "receipt": {
+      "status": "error",
+      "summary": "上下文窗口溢出",
+      "changedFiles": [],
+      "blocker": "context_overflow",
+      "needsUserInput": null
+    },
+    "checkpointId": null,
+    "replyText": null,
+    "changedFiles": [],
+    "llmTurnCount": 2,
+    "toolCallCount": 1
+  },
+  "seedState": {
+    "thread": {
+      "id": "worker_fault_ctx_overflow_006",
+      "name": "Fault Replay Worker",
+      "sessionKind": "coworker",
+      "agentType": "general",
+      "topicId": "topic_fault_ctx_overflow_006",
+      "parentThreadId": "secretary",
+      "workerState": "idle",
+      "lastReceipt": null,
+      "handoffSummary": null,
+      "handoffBoundaryMsgId": null,
+      "metaJson": "{}",
+      "taskMeta": null,
+      "autoRetryCount": 0,
+      "runEpoch": 1,
+      "createdAt": "2026-12-15T10:00:00.000Z",
+      "updatedAt": "2026-12-15T10:00:00.000Z"
+    },
+    "messages": [],
+    "handoffSummary": null,
+    "topic": {
+      "id": "topic_fault_ctx_overflow_006",
+      "title": "Offline Fault Replay Suite",
+      "capabilityPackIds": ["project_fs", "project_exec"],
+      "autoDispatch": true,
+      "workspacePath": null,
+      "stages": [],
+      "createdAt": "2026-12-15T10:00:00.000Z",
+      "updatedAt": "2026-12-15T10:00:00.000Z"
+    },
+    "hardRules": {
+      "global": [],
+      "topic": []
+    },
+    "memoryItems": [],
+    "claimedNotices": [],
+    "silentUpdates": [],
+    "baselineManifest": {
+      "docs/large-spec.md": {
+        "sha256": "5ff5010d9e3b5899a9deacd2825d403d7ef20ae3ba4a34c4382a0391917a0288",
+        "size": 39,
+        "mtimeMs": 1734000000000
+      }
+    },
+    "sourceBlobsDir": null,
+    "inlineBlobs": {
+      "5ff5010d9e3b5899a9deacd2825d403d7ef20ae3ba4a34c4382a0391917a0288": "# Large Spec\nContext boundary fixture.\n"
+    }
+  },
+  "llmFrames": [
+    {
+      "turnIndex": 0,
+      "systemPromptHash": "0613142edf15f6fa85668533cdbb2469d546d10c8677c362202afd786b384d2c",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "textChunks": [],
+      "toolCalls": [
+        {
+          "id": "call_read_large",
+          "name": "read_project_file",
+          "rawArguments": "{\"path\":\"docs/large-spec.md\"}"
+        }
+      ],
+      "stopReason": "toolUse",
+      "errorMessage": null,
+      "elapsedMs": 12
+    },
+    {
+      "turnIndex": 1,
+      "systemPromptHash": "0613142edf15f6fa85668533cdbb2469d546d10c8677c362202afd786b384d2c",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "httpStatus": 400,
+      "httpErrorBody": {
+        "error": {
+          "message": "This model's maximum context length is 128000 tokens. However, your messages resulted in 134210 tokens.",
+          "type": "invalid_request_error",
+          "code": "context_length_exceeded"
+        }
+      },
+      "textChunks": [],
+      "toolCalls": [],
+      "stopReason": "error",
+      "errorMessage": "This model's maximum context length is 128000 tokens. However, your messages resulted in 134210 tokens.",
+      "elapsedMs": 15
+    }
+  ],
+  "externalTape": {
+    "webSearches": [],
+    "webFetches": [],
+    "projectScripts": [],
+    "signals": []
+  }
+}

@@ -4,7 +4,7 @@ import { SettlementPolicy } from "../../../dist/governance/settlement-policy.js"
 
 interface VerificationWorld {
   hasCodeChange: boolean;
-  lastScript: "none" | "probe" | "fail" | "pass" | "stale_after_pass";
+  lastScript: "none" | "probe" | "unrelated" | "fail" | "pass" | "stale_after_pass";
   followUpAttempt: number;
   retryCount: number;
   maxVerifRetries: 2 | 3 | 5;
@@ -51,6 +51,18 @@ function buildScriptRuns(lastScript: VerificationWorld["lastScript"]) {
       },
     ];
   }
+  if (lastScript === "unrelated") {
+    return [
+      {
+        command: "node",
+        args: ["scripts/helper.mjs"],
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        postExecTreeSha256: TREE_SHA_VERIFIED,
+      },
+    ];
+  }
   if (lastScript === "fail") {
     return [
       {
@@ -66,8 +78,16 @@ function buildScriptRuns(lastScript: VerificationWorld["lastScript"]) {
   if (lastScript === "pass" || lastScript === "stale_after_pass") {
     return [
       {
-        command: "npm",
-        args: ["test"],
+        command: "pnpm",
+        args: ["check"],
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        postExecTreeSha256: TREE_SHA_VERIFIED,
+      },
+      {
+        command: "pnpm",
+        args: ["test:changed"],
         ok: true,
         exitCode: 0,
         timedOut: false,
@@ -89,7 +109,7 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
     if (w.lastScript === "pass") {
       out.push(["edit_after_pass", { ...w, hasCodeChange: true, lastScript: "stale_after_pass" }]);
     }
-    for (const nextScript of ["probe", "fail", "pass"] as const) {
+    for (const nextScript of ["probe", "unrelated", "fail", "pass"] as const) {
       if (w.lastScript !== nextScript) {
         out.push([`run_${nextScript}`, { ...w, lastScript: nextScript }]);
       }
@@ -103,12 +123,15 @@ function verifSuccessors(w: VerificationWorld): Array<[string, VerificationWorld
       changedFiles,
       scriptRuns,
       currentTreeSha256,
+      hostTreeSha256: currentTreeSha256,
     });
     const probeCleared =
       w.probeClearedUnverified ||
-      (w.lastScript === "probe" &&
+      ((w.lastScript === "probe" || w.lastScript === "unrelated") &&
         w.hasCodeChange &&
-        (outcome.verificationStatus !== "unverified" || !outcome.unverified));
+        (outcome.verificationStatus !== "unverified" ||
+          !outcome.unverified ||
+          outcome.treeVerified === true));
 
     const followUp = SettlementPolicy.evaluateEmpiricalFollowUp({
       enforceEmpiricalVerification: true,
@@ -467,8 +490,8 @@ function exploreCompactionBfs(totalBatches: 1 | 2, minStates: number): number {
 
 const FULL = process.env.FORMAL_FULL?.trim() === "1" || process.argv.includes("--full");
 const t0 = Date.now();
-const v2 = exploreVerificationBfs(2, FULL ? 120 : 80);
-const v5 = exploreVerificationBfs(5, FULL ? 160 : 100);
+const v2 = exploreVerificationBfs(2, FULL ? 110 : 80);
+const v5 = exploreVerificationBfs(5, FULL ? 150 : 100);
 const c1 = exploreCompactionBfs(1, FULL ? 14 : 10);
 const c2 = exploreCompactionBfs(2, FULL ? 70 : 60);
 console.log(

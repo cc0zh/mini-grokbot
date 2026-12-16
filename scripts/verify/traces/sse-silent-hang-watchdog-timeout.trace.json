@@ -1,0 +1,116 @@
+{
+  "meta": {
+    "traceVersion": 1,
+    "runId": "run_fault_watchdog_hang_007",
+    "threadId": "worker_fault_watchdog_hang_007",
+    "sessionKind": "coworker",
+    "topicId": "topic_fault_watchdog_hang_007",
+    "epoch": 1,
+    "ownerKind": "delegated",
+    "recordedAt": "2026-12-15T10:35:00.000Z",
+    "inputText": "Stream response from upstream endpoint that hangs silently after HTTP 200 headers.",
+    "durationMs": 120050
+  },
+  "replayOptions": {
+    "virtualClock": true
+  },
+  "recordedOutcome": {
+    "status": "stalled",
+    "failureCode": "timeout",
+    "stopReason": "aborted",
+    "livenessReason": "watchdog_idle_model",
+    "errorMessage": null,
+    "blockedToolAttempts": [],
+    "receipt": {
+      "status": "stalled",
+      "summary": "模型响应超时中止",
+      "changedFiles": [],
+      "blocker": "watchdog_idle_model",
+      "needsUserInput": null
+    },
+    "checkpointId": null,
+    "replyText": null,
+    "changedFiles": [],
+    "llmTurnCount": 1,
+    "toolCallCount": 0
+  },
+  "seedState": {
+    "thread": {
+      "id": "worker_fault_watchdog_hang_007",
+      "name": "Fault Replay Worker",
+      "sessionKind": "coworker",
+      "agentType": "general",
+      "topicId": "topic_fault_watchdog_hang_007",
+      "parentThreadId": "secretary",
+      "workerState": "idle",
+      "lastReceipt": null,
+      "handoffSummary": null,
+      "handoffBoundaryMsgId": null,
+      "metaJson": "{}",
+      "taskMeta": null,
+      "autoRetryCount": 0,
+      "runEpoch": 1,
+      "createdAt": "2026-12-15T10:00:00.000Z",
+      "updatedAt": "2026-12-15T10:00:00.000Z"
+    },
+    "messages": [],
+    "handoffSummary": null,
+    "topic": {
+      "id": "topic_fault_watchdog_hang_007",
+      "title": "Offline Fault Replay Suite",
+      "capabilityPackIds": ["project_fs", "project_exec"],
+      "autoDispatch": true,
+      "workspacePath": null,
+      "stages": [],
+      "createdAt": "2026-12-15T10:00:00.000Z",
+      "updatedAt": "2026-12-15T10:00:00.000Z"
+    },
+    "hardRules": {
+      "global": [],
+      "topic": []
+    },
+    "memoryItems": [],
+    "claimedNotices": [],
+    "silentUpdates": [],
+    "baselineManifest": {
+      "README.md": {
+        "sha256": "0cba3c17a41a6bbb37c89a5c6ffa75373e64cbdc42bf79a893c4d1f681ee4c5a",
+        "size": 17,
+        "mtimeMs": 1734000000000
+      }
+    },
+    "sourceBlobsDir": null,
+    "inlineBlobs": {
+      "0cba3c17a41a6bbb37c89a5c6ffa75373e64cbdc42bf79a893c4d1f681ee4c5a": "# Watchdog Probe\n"
+    }
+  },
+  "llmFrames": [
+    {
+      "turnIndex": 0,
+      "systemPromptHash": "0613142edf15f6fa85668533cdbb2469d546d10c8677c362202afd786b384d2c",
+      "historyStats": {
+        "historyTotal": 0,
+        "historyIncluded": 0,
+        "historyOmitted": 0
+      },
+      "streamEvents": [
+        {
+          "type": "hold_until_client_abort",
+          "maxVirtualAdvanceMs": 130000,
+          "stepMs": 25000
+        }
+      ],
+      "textChunks": [],
+      "toolCalls": [],
+      "stopReason": "aborted",
+      "errorMessage": "watchdog_idle_model",
+      "elapsedMs": 125000
+    }
+  ],
+  "externalTape": {
+    "webSearches": [],
+    "webFetches": [],
+    "projectScripts": [],
+    "signals": []
+  }
+}
