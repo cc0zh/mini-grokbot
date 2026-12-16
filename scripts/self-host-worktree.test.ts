@@ -294,14 +294,6 @@ function initFixtureGitRepo(repoDir: string, withNodeModulesSource?: string): vo
     "utf8",
   );
 
-  if (withNodeModulesSource) {
-    symlinkSync(
-      withNodeModulesSource,
-      path.join(repoDir, "node_modules"),
-      process.platform === "win32" ? "junction" : "dir",
-    );
-  }
-
   const git = (...args: string[]) =>
     execFileSync("git", ["-C", repoDir, ...args], {
       encoding: "utf8",
@@ -312,6 +304,14 @@ function initFixtureGitRepo(repoDir: string, withNodeModulesSource?: string): vo
   git("config", "user.email", "fixture@local.invalid");
   git("add", ".");
   git("commit", "-m", "chore: initial fixture baseline");
+
+  if (withNodeModulesSource) {
+    symlinkSync(
+      withNodeModulesSource,
+      path.join(repoDir, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  }
 }
 
 describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loopback)", () => {

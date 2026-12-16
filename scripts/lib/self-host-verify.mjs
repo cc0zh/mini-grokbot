@@ -652,9 +652,15 @@ function parsePorcelainStatusEntries(worktreeDir) {
     if (!token || token.length < 4) continue;
     const xy = token.slice(0, 2);
     const relPath = token.slice(3).replaceAll("\\", "/").trim();
-    if (relPath) {
-      entries.push({ xy, relPath });
+    if (!relPath) continue;
+    if (
+      xy === "??" &&
+      relPath === "node_modules" &&
+      lstatSync(path.join(worktreeDir, "node_modules"), { throwIfNoEntry: false })?.isSymbolicLink()
+    ) {
+      continue;
     }
+    entries.push({ xy, relPath });
   }
   return entries;
 }
