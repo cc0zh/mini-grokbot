@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -1318,6 +1319,282 @@ function checkContractsBrowserSafe(relPath, sf) {
   return violations;
 }
 
+const GLOBAL_HOST_OBJECTS = new Set(["globalThis", "window", "self", "global"]);
+
+const ALLOWED_BARE_FETCH_FILES = new Set([
+  "src/runtime/web-fetch-guard.ts",
+  "src/runtime/trace-tap.ts",
+]);
+
+const NODE_BUILTIN_MODULE_NAMES = new Set([
+  ...builtinModules.map((m) => m.replace(/^node:/, "")),
+  "sqlite",
+  "test",
+]);
+
+const GOVERNANCE_FORBIDDEN_GLOBALS = new Set(["process", "fetch", "WebSocket", "XMLHttpRequest"]);
+
+function collectDeclaredValueNamesInNode(declName, out) {
+  if (!declName) return;
+  if (ts.isIdentifier(declName)) {
+    out.add(declName.text);
+  } else if (ts.isObjectBindingPattern(declName) || ts.isArrayBindingPattern(declName)) {
+    for (const el of declName.elements) {
+      if (ts.isBindingElement(el)) collectDeclaredValueNamesInNode(el.name, out);
+    }
+  }
+}
+
+function findGlobalValueReferences(sf, targetNames) {
+  const hits = [];
+  const scopes = [new Set()];
+
+  const isLocallyDeclared = (name) => {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+      if (scopes[i].has(name)) return true;
+    }
+    return false;
+  };
+
+  const registerScopeDeclarations = (container) => {
+    const scope = scopes[scopes.length - 1];
+    if (ts.isSourceFile(container) || ts.isBlock(container) || ts.isModuleBlock(container)) {
+      for (const stmt of container.statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+          scope.add(stmt.name.text);
+        } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+          scope.add(stmt.name.text);
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            collectDeclaredValueNamesInNode(d.name, scope);
+          }
+        } else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+          const cl = stmt.importClause;
+          if (cl.name) scope.add(cl.name.text);
+          if (cl.namedBindings) {
+            if (ts.isNamespaceImport(cl.namedBindings)) {
+              scope.add(cl.namedBindings.name.text);
+            } else if (ts.isNamedImports(cl.namedBindings)) {
+              for (const spec of cl.namedBindings.elements) {
+                scope.add(spec.name.text);
+              }
+            }
+          }
+        }
+      }
+    } else if (ts.isFunctionLike(container)) {
+      if (
+        (ts.isFunctionExpression(container) || ts.isFunctionDeclaration(container)) &&
+        container.name &&
+        ts.isIdentifier(container.name)
+      ) {
+        scope.add(container.name.text);
+      }
+      for (const param of container.parameters) {
+        collectDeclaredValueNamesInNode(param.name, scope);
+      }
+    } else if (ts.isCatchClause(container) && container.variableDeclaration) {
+      collectDeclaredValueNamesInNode(container.variableDeclaration.name, scope);
+    }
+  };
+
+  registerScopeDeclarations(sf);
+
+  const isGlobalHostReceiver = (expr) => {
+    const clean = unwrapExpr(expr);
+    return Boolean(
+      clean &&
+        ts.isIdentifier(clean) &&
+        GLOBAL_HOST_OBJECTS.has(clean.text) &&
+        !isLocallyDeclared(clean.text),
+    );
+  };
+
+  const visit = (node) => {
+    if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
+      return;
+    }
+
+    const opensScope =
+      node !== sf &&
+      (ts.isBlock(node) ||
+        ts.isModuleBlock(node) ||
+        ts.isFunctionLike(node) ||
+        ts.isCatchClause(node));
+    if (opensScope) {
+      scopes.push(new Set());
+      registerScopeDeclarations(node);
+    }
+
+    if (ts.isPropertyAccessExpression(node) && isGlobalHostReceiver(node.expression)) {
+      const member = node.name.text;
+      if (targetNames.has(member)) {
+        hits.push({
+          name: member,
+          access: `${unwrapExpr(node.expression).text}.${member}`,
+          line: lineOf(sf, node.getStart(sf)),
+        });
+      }
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      isGlobalHostReceiver(node.expression) &&
+      node.argumentExpression &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      targetNames.has(node.argumentExpression.text)
+    ) {
+      const member = node.argumentExpression.text;
+      hits.push({
+        name: member,
+        access: `${unwrapExpr(node.expression).text}["${member}"]`,
+        line: lineOf(sf, node.getStart(sf)),
+      });
+    } else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isObjectBindingPattern(node.name) &&
+      node.initializer &&
+      isGlobalHostReceiver(node.initializer)
+    ) {
+      const hostName = unwrapExpr(node.initializer).text;
+      for (const el of node.name.elements) {
+        const propNode = el.propertyName ?? el.name;
+        const propName =
+          ts.isIdentifier(propNode) || ts.isStringLiteralLike(propNode) ? propNode.text : null;
+        if (propName && targetNames.has(propName)) {
+          hits.push({
+            name: propName,
+            access: `{ ${propName} } = ${hostName}`,
+            line: lineOf(sf, el.getStart(sf)),
+          });
+        }
+      }
+    } else if (
+      ts.isIdentifier(node) &&
+      targetNames.has(node.text) &&
+      !isLocallyDeclared(node.text)
+    ) {
+      const parent = node.parent;
+      const isNonValueSlot =
+        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        ((ts.isMethodDeclaration(parent) ||
+          ts.isPropertyDeclaration(parent) ||
+          ts.isGetAccessorDeclaration(parent) ||
+          ts.isSetAccessorDeclaration(parent) ||
+          ts.isEnumMember(parent)) &&
+          parent.name === node) ||
+        ((ts.isVariableDeclaration(parent) ||
+          ts.isParameter(parent) ||
+          ts.isFunctionDeclaration(parent) ||
+          ts.isFunctionExpression(parent) ||
+          ts.isClassDeclaration(parent) ||
+          ts.isClassExpression(parent) ||
+          ts.isBindingElement(parent)) &&
+          parent.name === node) ||
+        ts.isImportSpecifier(parent) ||
+        ts.isImportClause(parent) ||
+        ts.isNamespaceImport(parent) ||
+        ts.isImportEqualsDeclaration(parent) ||
+        ts.isExportSpecifier(parent) ||
+        ((ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) &&
+          parent.label === node) ||
+        ts.isMetaProperty(parent);
+      if (!isNonValueSlot) {
+        hits.push({
+          name: node.text,
+          access: node.text,
+          line: lineOf(sf, node.getStart(sf)),
+        });
+      }
+    }
+
+    ts.forEachChild(node, visit);
+    if (opensScope) scopes.pop();
+  };
+
+  visit(sf);
+  return hits;
+}
+
+function checkNoBareFetch(relPath, sf) {
+  if (
+    !relPath.startsWith("src/") ||
+    relPath.startsWith("src/web/") ||
+    ALLOWED_BARE_FETCH_FILES.has(relPath)
+  ) {
+    return [];
+  }
+  return findGlobalValueReferences(sf, new Set(["fetch"])).map((hit) => ({
+    rule: "NO_BARE_FETCH",
+    file: relPath,
+    line: hit.line,
+    message: `Direct reference to global fetch (${hit.access}) is forbidden in server/runtime code. Fix: use guardedWebFetch from src/runtime/web-fetch-guard.ts instead of bare fetch / globalThis.fetch.`,
+  }));
+}
+
+function isForbiddenGovernanceModule(spec) {
+  if (spec === "node:crypto") return false;
+  if (spec.startsWith("node:")) return true;
+  const bare = spec.replace(/^node:/, "");
+  if (NODE_BUILTIN_MODULE_NAMES.has(bare)) return true;
+  const rootSeg = bare.split("/")[0] ?? "";
+  return !spec.startsWith(".") && NODE_BUILTIN_MODULE_NAMES.has(rootSeg);
+}
+
+function checkGovernanceZeroIo(relPath, sf) {
+  if (!relPath.startsWith("src/governance/")) return [];
+  const violations = [];
+  const reportModule = (spec, pos) => {
+    if (!isForbiddenGovernanceModule(spec)) return;
+    violations.push({
+      rule: "GOVERNANCE_ZERO_IO",
+      file: relPath,
+      line: lineOf(sf, pos),
+      message: `src/governance/ must remain a zero-I/O pure functional plane and never import "${spec}" (only "node:crypto" is allowed). Fix: move file, environment, or network I/O into src/state/ or src/runtime/ and pass pure data into src/governance/.`,
+    });
+  };
+
+  const visit = (node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteralLike(node.moduleSpecifier)
+    ) {
+      reportModule(node.moduleSpecifier.text, node.getStart(sf));
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteralLike(node.moduleReference.expression)
+    ) {
+      reportModule(node.moduleReference.expression.text, node.getStart(sf));
+    } else if (
+      ts.isCallExpression(node) &&
+      node.arguments.length >= 1 &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      const callee = unwrapExpr(node.expression);
+      const isImportOrRequire =
+        callee.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(callee) && callee.text === "require");
+      if (isImportOrRequire) {
+        reportModule(node.arguments[0].text, node.getStart(sf));
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  for (const hit of findGlobalValueReferences(sf, GOVERNANCE_FORBIDDEN_GLOBALS)) {
+    violations.push({
+      rule: "GOVERNANCE_ZERO_IO",
+      file: relPath,
+      line: hit.line,
+      message: `src/governance/ must remain a zero-I/O pure functional plane and never access global "${hit.access}". Fix: move file, environment, or network I/O into src/state/ or src/runtime/ and pass pure data into src/governance/.`,
+    });
+  }
+
+  return violations;
+}
+
 function auditSourceFile(relPath, sf, checker) {
   return [
     ...checkTransportRoundTrip(relPath, sf),
@@ -1327,6 +1604,8 @@ function auditSourceFile(relPath, sf, checker) {
     ...checkNoJsonStateMutation(relPath, sf),
     ...checkWorkerLifecycleFanin(relPath, sf),
     ...checkContractsBrowserSafe(relPath, sf),
+    ...checkNoBareFetch(relPath, sf),
+    ...checkGovernanceZeroIo(relPath, sf),
   ];
 }
 
@@ -1517,6 +1796,53 @@ function runSelfTests() {
         export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
       `,
     },
+    {
+      name: "NO_BARE_FETCH catches historical options.fetchImpl ?? globalThis.fetch fallback in schedule-external-probe.ts",
+      file: "src/runtime/schedule-external-probe.ts",
+      expectedRule: "NO_BARE_FETCH",
+      code: `
+        export function createProbe(options: { fetchImpl?: typeof fetch } = {}) {
+          const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+          return fetchImpl;
+        }
+      `,
+    },
+    {
+      name: "NO_BARE_FETCH catches direct bare fetch(url) and destructured globalThis fetch in server code",
+      file: "src/runtime/ad-hoc-http.ts",
+      expectedRule: "NO_BARE_FETCH",
+      code: `
+        export async function loadFeed(url: string) {
+          const { fetch: rawFetch } = globalThis;
+          await rawFetch(url);
+          return await fetch(url);
+        }
+      `,
+    },
+    {
+      name: "GOVERNANCE_ZERO_IO catches historical node:fs import and process.env read in src/governance/workflow-presets.ts",
+      file: "src/governance/workflow-presets.ts",
+      expectedRule: "GOVERNANCE_ZERO_IO",
+      code: `
+        import { existsSync, readFileSync } from "node:fs";
+        import path from "node:path";
+        export function resolveGlobalDir(env = process.env) {
+          const dir = env.DESK_GLOBAL_WORKFLOWS_DIR ?? "/tmp";
+          return existsSync(dir) ? readFileSync(path.join(dir, "a.yaml"), "utf8") : "";
+        }
+      `,
+    },
+    {
+      name: "GOVERNANCE_ZERO_IO catches bare Node builtin require/dynamic-import and globalThis.process in src/governance/",
+      file: "src/governance/sneaky-io.ts",
+      expectedRule: "GOVERNANCE_ZERO_IO",
+      code: `
+        export async function readHost() {
+          const os = await import("os");
+          return [os, globalThis.process.cwd()];
+        }
+      `,
+    },
   ];
 
   for (const tc of negativeCases) {
@@ -1650,6 +1976,35 @@ function runSelfTests() {
         export const utf8ByteLength = (text: string): number => encoder.encode(text).length;
       `,
     },
+    {
+      name: "NO_BARE_FETCH allows canonical web-fetch-guard.ts, trace-tap.ts, Hono app.fetch property, and typeof fetch type queries",
+      file: "src/transport/server.ts",
+      code: `
+        export interface ForwardOpts {
+          readonly fetchImpl?: typeof fetch;
+        }
+        export function mountServer(serve: any, service: { app: { fetch: typeof fetch } }) {
+          return serve({ fetch: service.app.fetch, hostname: "127.0.0.1", port: 0 });
+        }
+      `,
+    },
+    {
+      name: "NO_BARE_FETCH allows globalThis.fetch inside canonical src/runtime/web-fetch-guard.ts",
+      file: "src/runtime/web-fetch-guard.ts",
+      code: `
+        export async function guarded(url: string, fetchImpl = globalThis.fetch) {
+          return await fetchImpl(url, { redirect: "manual" });
+        }
+      `,
+    },
+    {
+      name: "GOVERNANCE_ZERO_IO allows pure in-memory node:crypto hashing inside src/governance/",
+      file: "src/governance/turn-kernel.ts",
+      code: `
+        import { createHash } from "node:crypto";
+        export const digestHex = (raw: string): string => createHash("sha256").update(raw).digest("hex");
+      `,
+    },
   ];
 
   for (const tc of positiveCases) {
@@ -1701,6 +2056,6 @@ if (allViolations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN, CONTRACTS_BROWSER_SAFE)`,
+    `🟢 GREEN — Runtime invariants OK (${files.length} files: ROUNDTRIP_JSON, ENCODED_SQL_TEXT, TIMER_UNREF, FLOATING_ASYNC, NO_JSON_STATE_MUTATION, WORKER_LIFECYCLE_FANIN, CONTRACTS_BROWSER_SAFE, NO_BARE_FETCH, GOVERNANCE_ZERO_IO)`,
   );
 }

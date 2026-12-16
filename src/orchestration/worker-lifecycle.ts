@@ -14,8 +14,8 @@ import type { DeskRuntimeContext } from "./desk-types.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
 
 export type WorkerLifecycleReason =
-  | "stop_worker"
-  | "dismiss_coworker"
+  | "worker_stop"
+  | "coworker_dismiss"
   | "discard_fork"
   | "rewind_files_only"
   | "rewind_context_cut"
@@ -49,7 +49,10 @@ interface WorkerLifecycleEffects {
   readonly droppedSnapshotIds: readonly string[];
   readonly droppedMemories: number;
   readonly sandboxDirsToCleanup: readonly string[];
-  readonly abortTargets: ReadonlyArray<{ readonly threadId: string; readonly reason: string }>;
+  readonly abortTargets: ReadonlyArray<{
+    readonly threadId: string;
+    readonly reason: string;
+  }>;
   readonly skillThreadsToRelease: readonly string[];
 }
 
@@ -68,7 +71,7 @@ const REWIND_AND_SETTLE_ATTENTION_TYPES: readonly AttentionItemType[] = Object.f
  * Adding a new lifecycle reason or cleanup dimension forces compile-time review across all entries.
  */
 export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
-  stop_worker: Object.freeze({
+  worker_stop: Object.freeze({
     failRunningReason: "interrupted",
     nextWorkerState: "paused",
     resetAutoRetry: false,
@@ -82,7 +85,7 @@ export const WORKER_LIFECYCLE_POLICIES = Object.freeze({
     abortReason: "worker_stopped",
     childAbortReason: "parent_worker_stopped",
   }),
-  dismiss_coworker: Object.freeze({
+  coworker_dismiss: Object.freeze({
     failRunningReason: "interrupted",
     nextWorkerState: "paused",
     resetAutoRetry: true,
@@ -337,7 +340,10 @@ export function applyWorkerLifecycleInTx(
     store.dismissCoworker(workerId);
   }
 
-  const abortTargets: Array<{ readonly threadId: string; readonly reason: string }> = [];
+  const abortTargets: Array<{
+    readonly threadId: string;
+    readonly reason: string;
+  }> = [];
   if (policy.abortReason) {
     abortTargets.push({ threadId: workerId, reason: policy.abortReason });
   }
@@ -392,12 +398,20 @@ export function stopWorkerLifecycleOp(
   const stopped = ctx.store.transaction(() => {
     const target = ctx.store.getWorkerSession(workerId);
     if (!target) {
-      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
+      return {
+        ok: false as const,
+        status: 404 as const,
+        code: "worker_not_found" as const,
+      };
     }
     if (!options?.allowPreemptHuman && ctx.store.isHumanRunning(workerId)) {
-      return { ok: false as const, status: 409 as const, code: "worker_human_busy" as const };
+      return {
+        ok: false as const,
+        status: 409 as const,
+        code: "worker_human_busy" as const,
+      };
     }
-    const effects = applyWorkerLifecycleInTx(ctx.store, workerId, "stop_worker");
+    const effects = applyWorkerLifecycleInTx(ctx.store, workerId, "worker_stop");
     const updated = ctx.store.getWorkerSession(workerId) ?? target;
     return { ok: true as const, effects, worker: updated };
   });
@@ -428,7 +442,7 @@ export function teardownCoworkerLifecycleOp(
   ctx: DeskRuntimeContext,
   input: {
     readonly workerId: string;
-    readonly reason: "dismiss_coworker" | "discard_fork";
+    readonly reason: "coworker_dismiss" | "discard_fork";
     readonly requireActiveFork?: boolean;
   },
 ):
@@ -443,11 +457,19 @@ export function teardownCoworkerLifecycleOp(
   const committed = ctx.store.transaction(() => {
     const target = ctx.store.getWorkerSession(input.workerId);
     if (target?.sessionKind !== "coworker") {
-      return { ok: false as const, status: 404 as const, code: "worker_not_found" as const };
+      return {
+        ok: false as const,
+        status: 404 as const,
+        code: "worker_not_found" as const,
+      };
     }
     const forkSnapshotId = target.activeSnapshotId;
     if (input.requireActiveFork && !forkSnapshotId) {
-      return { ok: false as const, status: 409 as const, code: "fork_not_active" as const };
+      return {
+        ok: false as const,
+        status: 409 as const,
+        code: "fork_not_active" as const,
+      };
     }
     const effects = applyWorkerLifecycleInTx(ctx.store, input.workerId, input.reason, {
       explicitSnapshotId: forkSnapshotId,
@@ -473,8 +495,10 @@ export function teardownCoworkerLifecycleOp(
   }
   flushWorkerLifecyclePostCommit(ctx, committed.effects);
   ctx.store.afterCommit(() => {
-    if (committed.effects.dismissedAttentionCount > 0 || input.reason === "dismiss_coworker") {
-      ctx.emitUpdate("attention_updated", { topicId: committed.worker.topicId });
+    if (committed.effects.dismissedAttentionCount > 0 || input.reason === "coworker_dismiss") {
+      ctx.emitUpdate("attention_updated", {
+        topicId: committed.worker.topicId,
+      });
     }
     ctx.emitUpdate("worker_updated", {
       topicId: committed.worker.topicId,

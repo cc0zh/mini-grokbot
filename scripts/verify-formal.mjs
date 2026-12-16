@@ -4,6 +4,7 @@ import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
+import { parseCaseSelection } from "./verify/parallel-pool.mjs";
 
 const formalDir = new URL("./verify/formal/", import.meta.url);
 const SUFFIX = ".formal.ts";
@@ -15,7 +16,7 @@ try {
   const { values } = parseArgs({
     args,
     options: {
-      case: { type: "string" },
+      case: { type: "string", multiple: true },
       full: { type: "boolean", default: false },
     },
   });
@@ -25,12 +26,8 @@ try {
     .map(({ name }) => name.slice(0, -SUFFIX.length))
     .sort();
   assert(suites.length > 0, "Add a formal verification suite to scripts/verify/formal/");
-  assert(
-    values.case === undefined || suites.includes(values.case),
-    `Unknown formal suite: ${values.case}`,
-  );
 
-  const selected = values.case === undefined ? suites : [values.case];
+  const selected = parseCaseSelection(values.case, suites, "formal suite");
   const runFull = values.full || process.env.FORMAL_FULL?.trim() === "1";
   const executeSelected = () => {
     for (const name of selected) {

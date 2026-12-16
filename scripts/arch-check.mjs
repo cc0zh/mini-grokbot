@@ -36,16 +36,39 @@ const ALLOWED_VERIFY_DIST_TARGETS = new Set([
   "dist/contracts/index.js",
 ]);
 
+const TOOL_LITERAL_FORBIDDEN_PLANES = new Set(["governance", "orchestration"]);
+
 const TOOL_LITERAL_FORBIDDEN_FILES = new Set([
   "src/contracts/domain.ts",
-  "src/governance/capabilities.ts",
-  "src/governance/tool-gate.ts",
   "src/runtime/context-telemetry.ts",
   "src/runtime/desk-formatters.ts",
   "src/runtime/agent-turn-driver.ts",
   "src/state/receipt-store.ts",
-  "src/orchestration/session-turn-engine.ts",
 ]);
+
+export function isToolLiteralForbiddenTarget(rel, fromPlane = classifyPlane(rel)) {
+  return TOOL_LITERAL_FORBIDDEN_PLANES.has(fromPlane) || TOOL_LITERAL_FORBIDDEN_FILES.has(rel);
+}
+
+export function findToolLiteralViolationsInSource(rel, sourceText, catalogIds) {
+  const fromPlane = classifyPlane(rel);
+  if (!isToolLiteralForbiddenTarget(rel, fromPlane)) return [];
+  const catSet = catalogIds instanceof Set ? catalogIds : new Set(catalogIds);
+  const kind = rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(rel, sourceText, ts.ScriptTarget.Latest, true, kind);
+  const out = [];
+  const visit = (node) => {
+    if (ts.isStringLiteral(node) && catSet.has(node.text)) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      out.push(
+        `[TOOL_CATALOG_SSOT] ${rel}:${line} hardcodes concrete tool literal "${node.text}". Fix: derive tool metadata/policies from TOOL_CATALOG in src/contracts/tool-catalog.ts instead of scattering tool names across kernel/policy modules.`,
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
 
 function walkTsFiles(dir, out = []) {
   for (const entry of readdirSync(dir)) {
@@ -578,8 +601,8 @@ function analyze() {
         );
       }
     }
-    for (const { rel, sf } of parsedSources) {
-      if (!TOOL_LITERAL_FORBIDDEN_FILES.has(rel)) continue;
+    for (const { rel, fromPlane, sf } of parsedSources) {
+      if (!isToolLiteralForbiddenTarget(rel, fromPlane)) continue;
       const checkToolLiterals = (node) => {
         if (ts.isStringLiteral(node) && catSet.has(node.text)) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
@@ -686,20 +709,26 @@ function renderShow(snapshot) {
   for (const ep of snapshot.endpoints) console.log(`  - ${ep}`);
 }
 
-const args = new Set(process.argv.slice(2));
-const { violations, snapshot } = analyze();
+const isDirectCli =
+  process.argv[1] &&
+  path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
 
-if (args.has("--show")) {
-  renderShow(snapshot);
-  process.exit(0);
+if (isDirectCli) {
+  const args = new Set(process.argv.slice(2));
+  const { violations, snapshot } = analyze();
+
+  if (args.has("--show")) {
+    renderShow(snapshot);
+    process.exit(0);
+  }
+
+  if (violations.length > 0) {
+    console.error("🔴 RED — Architecture boundary violation:");
+    for (const v of violations) console.error(`  ❌ ${v}`);
+    process.exit(1);
+  }
+
+  console.log(
+    `🟢 GREEN — Arch OK · ${snapshot.planes.length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · 0 violations`,
+  );
 }
-
-if (violations.length > 0) {
-  console.error("🔴 RED — Architecture boundary violation:");
-  for (const v of violations) console.error(`  ❌ ${v}`);
-  process.exit(1);
-}
-
-console.log(
-  `🟢 GREEN — Arch OK · ${snapshot.planes.length} planes · v${snapshot.schemaVersion} (${snapshot.tables.length} tables) · ${snapshot.tools.length} tools · ${snapshot.endpoints.length} routes · 0 violations`,
-);

@@ -564,7 +564,10 @@ export default async function verifyScheduleRunner() {
         res.end();
         return;
       }
-      res.writeHead(200, { "Last-Modified": feedLastModified, "Content-Length": "256" });
+      res.writeHead(200, {
+        "Last-Modified": feedLastModified,
+        "Content-Length": "256",
+      });
       res.end();
     });
     await once(feedServer.listen(0, "127.0.0.1"), "listening");
@@ -589,6 +592,7 @@ export default async function verifyScheduleRunner() {
       },
       externalProbeOptions: {
         timeoutMs: 120,
+        allowedLoopbackOriginsForTesting: new Set([`http://127.0.0.1:${feedPort}`]),
       },
     });
     try {
@@ -722,6 +726,11 @@ export default async function verifyScheduleRunner() {
     const closeElapsedMs = performance.now() - closeStart;
     assert(closeElapsedMs < 2_000, `service.close() must finish < 2s, took ${closeElapsedMs}ms`);
     await fixture.close();
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
   }
 }

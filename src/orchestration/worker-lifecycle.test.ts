@@ -101,7 +101,8 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     dog.dispose();
 
     // Exhaustive lifecycle policy table covers all 11 canonical reasons
-    expect(WORKER_LIFECYCLE_POLICIES.dismiss_coworker.dismissCoworkerRow).toBe(true);
+    expect(WORKER_LIFECYCLE_POLICIES.worker_stop.cascadeChildren).toBe(true);
+    expect(WORKER_LIFECYCLE_POLICIES.coworker_dismiss.dismissCoworkerRow).toBe(true);
     expect(WORKER_LIFECYCLE_POLICIES.discard_fork.dropOwnedSnapshots).toBe(true);
     expect(WORKER_LIFECYCLE_POLICIES.rewind_files_only.clearTodos).toBe(false);
     expect(WORKER_LIFECYCLE_POLICIES.rewind_context_cut.clearTodos).toBe(true);
@@ -143,7 +144,11 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
         userText: "Create v1",
         ownerKind: "human",
       });
-      desk.store.completeRun({ threadId: workerId, runId: r1.runId, replyText: "Created v1." });
+      desk.store.completeRun({
+        threadId: workerId,
+        runId: r1.runId,
+        replyText: "Created v1.",
+      });
       return desk.store.listMessages(workerId)[0]?.id ?? null;
     });
     const cp1 = prepareCheckpointDiffAssets({
@@ -165,16 +170,23 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     writeFileSync(path.join(snap1?.sandboxRelDir ?? "", "app.ts"), "export const v = 2;\n", "utf8");
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
 
-    const promoted = desk.promoteFork({ workerId: fork1.data.workerSession.id });
+    const promoted = desk.promoteFork({
+      workerId: fork1.data.workerSession.id,
+    });
     expect(promoted.status).toBe(200);
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 2;\n");
 
     // Fork 2 from cp1 -> discardFork cleans up CoW sandbox and releases active coworker slot
-    const fork2 = desk.forkCheckpoint({ checkpointId: cp1.id, name: "Fork-Discard" });
+    const fork2 = desk.forkCheckpoint({
+      checkpointId: cp1.id,
+      name: "Fork-Discard",
+    });
     expect(fork2.status).toBe(200);
     if (fork2.status !== 200) return;
     const snap2 = desk.store.transaction(() => desk.store.snapshots.getById(fork2.data.snapshotId));
-    const discarded = desk.discardFork({ workerId: fork2.data.workerSession.id });
+    const discarded = desk.discardFork({
+      workerId: fork2.data.workerSession.id,
+    });
     expect(discarded.status).toBe(200);
     if (snap2?.sandboxRelDir) {
       expect(existsSync(snap2.sandboxRelDir)).toBe(false);
@@ -202,6 +214,49 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     // Dismiss coworker releases slot cleanly
     const dismissed = desk.dismissCoworker(workerId);
     expect(dismissed.status).toBe(200);
+
+    // dispatchWorkflow honors DeskCoordinator env.DESK_GLOBAL_WORKFLOWS_DIR without mutating process.env
+    const globalWfDir = makeTempDir("mgb-orch-global-wf-");
+    writeFileSync(
+      path.join(globalWfDir, "global-env-preset.yaml"),
+      [
+        'title: "Env Global Preset"',
+        "entryNodeId: step1",
+        "autoPromoteOnVerify: false",
+        "nodes:",
+        "  - kind: task",
+        "    nodeId: step1",
+        "    title: 侦察步骤",
+        "    agentType: scout",
+        "    sandboxMode: readonly_shared",
+        '    promptTemplate: "inspect workspace"',
+        "edges: []",
+      ].join("\n"),
+      "utf8",
+    );
+    const envScopedDb = openDatabase(":memory:");
+    dbs.push(envScopedDb);
+    const envScopedDesk = new DeskCoordinator(envScopedDb, makeInertDriver(), {
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+      DESK_DISABLE_MEMORY_COMPACTION: "1",
+      DESK_GLOBAL_WORKFLOWS_DIR: globalWfDir,
+    });
+    coordinators.push(envScopedDesk);
+    const wfTopic = envScopedDesk.createTopic({
+      title: "Global Preset Topic",
+      workspacePath: ws,
+      capabilityPackIds: ["project_fs"],
+    });
+    const wfDispatched = envScopedDesk.dispatchWorkflow({
+      topicId: wfTopic.id,
+      presetId: "global-env-preset",
+    });
+    expect(wfDispatched.status).toBe(200);
+    if (wfDispatched.status === 200) {
+      expect(wfDispatched.data.workflowRun.presetSource).toBe("global");
+      expect(wfDispatched.data.workflowRun.title).toBe("Env Global Preset");
+    }
   });
 
   it("cascades stopWorker from parent session to running child subagents in real :memory: SQLite orchestration", async () => {
@@ -262,7 +317,13 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
       brief: "ChildScout",
       prompt: "Inspect modules in background",
       wait: false,
-    })) as { accepted?: boolean; childThreadId?: string; subagentSessionId?: string } | undefined;
+    })) as
+      | {
+          accepted?: boolean;
+          childThreadId?: string;
+          subagentSessionId?: string;
+        }
+      | undefined;
     expect(spawnRaw?.accepted).toBe(true);
     await flushImmediates();
 

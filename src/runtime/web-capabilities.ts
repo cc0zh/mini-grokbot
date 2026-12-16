@@ -224,10 +224,10 @@ async function fetchViaDeepSeek(
       await cancelResponseBodySafe(response);
       return null;
     }
-    const data = await readBoundedResponseJson<{ title?: string; content?: string }>(
-      response,
-      maxResponseBytes,
-    );
+    const data = await readBoundedResponseJson<{
+      title?: string;
+      content?: string;
+    }>(response, maxResponseBytes);
     const content = typeof data.content === "string" ? data.content.trim() : "";
     if (!content) return null;
     return {
@@ -300,7 +300,7 @@ export function createWebCapabilityProvider(
   env: NodeJS.ProcessEnv,
   options: WebCapabilityProviderOptions = {},
 ): WebCapabilityProvider {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = options.fetchImpl;
   const exaEndpoint = options.exaEndpoint ?? "https://mcp.exa.ai/mcp?tools=web_search_exa";
   const directSearchBaseUrl = options.directSearchBaseUrl ?? "https://html.duckduckgo.com/html/";
   const retryDelayMs = options.retryDelayMs ?? 400;
@@ -339,7 +339,13 @@ export function createWebCapabilityProvider(
             maxResponseBytes,
           );
           if (dsResults) {
-            return { ok: true, mode: "live", source: "deepseek", query: clean, results: dsResults };
+            return {
+              ok: true,
+              mode: "live",
+              source: "deepseek",
+              query: clean,
+              results: dsResults,
+            };
           }
         }
 
@@ -349,7 +355,13 @@ export function createWebCapabilityProvider(
           exaResults = await searchViaExaMcp(clean, exaEndpoint, guardBase, maxResponseBytes);
         }
         if (exaResults) {
-          return { ok: true, mode: "live", source: "exa_mcp", query: clean, results: exaResults };
+          return {
+            ok: true,
+            mode: "live",
+            source: "exa_mcp",
+            query: clean,
+            results: exaResults,
+          };
         }
 
         const directResults = await searchViaDirectFetch(

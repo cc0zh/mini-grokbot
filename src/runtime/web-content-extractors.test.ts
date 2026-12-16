@@ -31,7 +31,9 @@ describe("web-content-extractors", () => {
 
     const searchServer = createServer((req, res) => {
       req.resume();
-      res.writeHead(302, { Location: `http://127.0.0.1:${trapPort}/private-search` });
+      res.writeHead(302, {
+        Location: `http://127.0.0.1:${trapPort}/private-search`,
+      });
       res.end();
     });
 
@@ -48,7 +50,7 @@ describe("web-content-extractors", () => {
       await expect(
         searchViaDirectFetch(
           "sqlite wal checkpoint",
-          globalThis.fetch,
+          undefined,
           `http://127.0.0.1:${searchPort}/html/`,
           { allowedLoopbackOriginsForTesting: allowedOrigins },
         ),
@@ -93,11 +95,9 @@ describe("web-content-extractors", () => {
     const allowedOrigins = new Set([`http://127.0.0.1:${port}`]);
 
     try {
-      const result = await fetchDirectWebPage(
-        `http://127.0.0.1:${port}/oversized`,
-        globalThis.fetch,
-        { allowedLoopbackOriginsForTesting: allowedOrigins },
-      );
+      const result = await fetchDirectWebPage(`http://127.0.0.1:${port}/oversized`, undefined, {
+        allowedLoopbackOriginsForTesting: allowedOrigins,
+      });
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -141,8 +141,16 @@ describe("web-content-extractors", () => {
     ].join("\n");
     const parsed = parseExaMcpSearchResults(exaRaw);
     expect(parsed).toEqual([
-      { title: "First Hit", url: "https://example.com/a", snippet: "First snippet body." },
-      { title: "Second Hit", url: "https://example.com/b", snippet: "Highlighted text." },
+      {
+        title: "First Hit",
+        url: "https://example.com/a",
+        snippet: "First snippet body.",
+      },
+      {
+        title: "Second Hit",
+        url: "https://example.com/b",
+        snippet: "Highlighted text.",
+      },
     ]);
   });
 });

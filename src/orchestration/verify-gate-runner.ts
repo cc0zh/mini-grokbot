@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   type SnapshotRecord,
+  TOOL_CATALOG,
   TREE_HASH_EXEC_TOOL_SET,
   type WorkerReceipt,
   type WorkflowVerifyGatePredicate,
@@ -11,7 +12,7 @@ import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 
-const EXEC_TOOL_NAME = [...TREE_HASH_EXEC_TOOL_SET][0] ?? "run_project_script";
+const EXEC_TOOL_NAME = [...TREE_HASH_EXEC_TOOL_SET][0] ?? TOOL_CATALOG.run_project_script.id;
 const MAX_VERIFY_STREAM_CHARS = 8_000;
 
 export interface KeyedAsyncMutex {
@@ -63,7 +64,10 @@ function extractStreamsFromReceiptOutput(
   );
   if (!hit?.outputPreview) return { stdout: "", stderr: "" };
   try {
-    const parsed = JSON.parse(hit.outputPreview) as { stdout?: unknown; stderr?: unknown };
+    const parsed = JSON.parse(hit.outputPreview) as {
+      stdout?: unknown;
+      stderr?: unknown;
+    };
     return {
       stdout: clampStreamLog(typeof parsed.stdout === "string" ? parsed.stdout : ""),
       stderr: clampStreamLog(typeof parsed.stderr === "string" ? parsed.stderr : ""),

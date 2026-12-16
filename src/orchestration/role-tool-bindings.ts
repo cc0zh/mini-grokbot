@@ -11,6 +11,7 @@ import {
   type ReplyWorkerAskInput,
   type SnapshotSandboxMode,
   type SpawnSubagentInput,
+  TOOL_CATALOG,
   type TodoWriteInput,
   type ToolHandlerMap,
   type Topic,
@@ -432,7 +433,11 @@ export function buildControlPlaneToolBindings(
       ),
     dispatch_workflow: (raw) => {
       if (!allowDispatch) {
-        return { ok: false as const, accepted: false as const, code: "worker_running" as const };
+        return {
+          ok: false as const,
+          accepted: false as const,
+          code: "worker_running" as const,
+        };
       }
       if (allowedCallbackWorkerIds !== null || allowedHandoffTopics !== null) {
         return {
@@ -597,7 +602,11 @@ export function buildDataPlaneToolBindings(
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
-      if (toolName === "memory_read" && typeof record.id === "string" && record.id.length > 0) {
+      if (
+        toolName === TOOL_CATALOG.memory_read.id &&
+        typeof record.id === "string" &&
+        record.id.length > 0
+      ) {
         return resolveMemoryTargetTopicId(ctx, record.id);
       }
       if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
