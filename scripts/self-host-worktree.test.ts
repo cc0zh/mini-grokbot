@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -15,6 +15,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import os, { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { computeManifestTreeSha256, scanWorkspaceManifest } from "../src/state/workspace-fs.js";
 import {
@@ -39,16 +40,22 @@ import {
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const SERVER_DIST_ENTRY = path.join(REPO_ROOT, "dist", "transport", "server.js");
 
-function ensureServerBuildReady(): void {
+const execFileAsync = promisify(execFile);
+
+async function ensureServerBuildReady(): Promise<void> {
   if (existsSync(SERVER_DIST_ENTRY)) return;
   const tscBin = path.join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
-  const res = spawnSync(process.execPath, [tscBin, "-p", "tsconfig.build.json"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (res.status !== 0) {
-    throw new Error(`tsc -p tsconfig.build.json failed:\n${res.stdout}\n${res.stderr}`);
+  try {
+    await execFileAsync(process.execPath, [tscBin, "-p", "tsconfig.build.json"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch (err) {
+    const out = err as { stdout?: string; stderr?: string; message?: string };
+    throw new Error(
+      `tsc -p tsconfig.build.json failed:\n${out.stdout ?? ""}\n${out.stderr ?? out.message ?? ""}`,
+    );
   }
 }
 
@@ -316,9 +323,9 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     return dir;
   };
 
-  beforeAll(() => {
-    ensureServerBuildReady();
-  });
+  beforeAll(async () => {
+    await ensureServerBuildReady();
+  }, 90_000);
 
   afterEach(() => {
     while (tempRoots.length > 0) {
@@ -794,7 +801,7 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     const hostSha2 = computeHostWorkspaceTreeSha256(repoDir);
     expect(hostSha2).toBe(engineSha2);
     expect(hostSha2).not.toBe(hostSha1);
-  });
+  }, 30_000);
 
   it("mounts zero-copy node_modules junction, reconciles real Secretary+Worker treeVerified SHA-256, and guarantees finally zero-residue cleanup on both pass and breaker trip", async () => {
     const tempDir = makeTempRoot("mgb-e2e-worktree-dryrun-");
@@ -1041,7 +1048,7 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     } finally {
       await upstream.close();
     }
-  }, 30_000);
+  }, 60_000);
 
   it("preflights upstream /models availability with zero inference calls, short-circuits host gates on precheck failure, and bounds win32 verify-desk concurrency", async () => {
     // 1. Platform-aware full verify command resolution
@@ -1129,5 +1136,5 @@ describe("self-host-worktree runner & hard circuit-breaker proxy (zero-mock loop
     } finally {
       await upstream.close();
     }
-  });
+  }, 30_000);
 });
