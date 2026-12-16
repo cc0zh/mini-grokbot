@@ -11,8 +11,23 @@ const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const VITEST_TEST_RE = /^(?:src|scripts)\/.*\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
 const ISOLATED_TEST_RE = /\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
 const FORMAL_TEST_RE = /\.formal\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
-const REL_IMPORT_RE = /(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.[^"']+)["']/g;
+const STMT_IMPORT_RE =
+  /\b(?:import|export)\s+([^;]*?)\bfrom\s*["'](\.[^"']+)["']|\bimport\s*(?:\(\s*|\s+)["'](\.[^"']+)["']/g;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
+
+function isTypeOnlyImportClause(rawClause) {
+  const clause = rawClause.trim();
+  if (/^type\b(?!\s*from\b)/.test(clause)) return true;
+  if (clause.startsWith("{") && clause.endsWith("}")) {
+    const specs = clause
+      .slice(1, -1)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return specs.length > 0 && specs.every((s) => /^type\s+/.test(s));
+  }
+  return false;
+}
 const codeTextCache = new Map();
 
 const toPosixList = (raw) =>
@@ -182,9 +197,19 @@ function resolveAffectedVitestFiles(targets, { fullClosure }) {
   const reverseDeps = new Map();
   for (const rel of codeFiles) {
     const src = codeTextCache.get(rel) ?? readFileSync(path.join(ROOT, rel), "utf8");
-    for (const m of src.matchAll(REL_IMPORT_RE)) {
-      const dep = resolveRelativeModule(rel, m[1], knownCodeSet);
+    for (const m of src.matchAll(STMT_IMPORT_RE)) {
+      const spec = m[2] ?? m[3];
+      if (!spec) continue;
+      const dep = resolveRelativeModule(rel, spec, knownCodeSet);
       if (!dep) continue;
+      if (
+        !fullClosure &&
+        m[1] &&
+        !dep.startsWith("src/contracts/") &&
+        isTypeOnlyImportClause(m[1])
+      ) {
+        continue;
+      }
       let importers = reverseDeps.get(dep);
       if (!importers) {
         importers = new Set();
@@ -300,13 +325,31 @@ const projectFilter =
   hasUnit && !hasIsolated ? ["unit"] : hasIsolated && !hasUnit ? ["isolated"] : undefined;
 
 const { startVitest } = await import("vitest/node");
-const ctx = await startVitest("test", affectedTests, {
-  run: true,
-  passWithNoTests: true,
-  root: ROOT,
-  maxWorkers: baseArg ? undefined : Math.min(2, affectedTests.length),
-  ...(projectFilter ? { project: projectFilter } : {}),
-});
+const useFastUnitInlineConfig = !baseArg && hasUnit && !hasIsolated;
+const ctx = await startVitest(
+  "test",
+  affectedTests,
+  useFastUnitInlineConfig
+    ? {
+        config: false,
+        run: true,
+        passWithNoTests: true,
+        root: ROOT,
+        environment: "node",
+        pool: "threads",
+        isolate: false,
+        include: affectedTests,
+        maxWorkers: affectedTests.length <= 2 ? 1 : 2,
+      }
+    : {
+        run: true,
+        passWithNoTests: true,
+        root: ROOT,
+        maxWorkers: baseArg ? undefined : Math.min(2, affectedTests.length),
+        ...(projectFilter ? { project: projectFilter } : {}),
+      },
+  useFastUnitInlineConfig ? { cacheDir: path.join(ROOT, ".mgb-tmp", "vitest") } : {},
+);
 const failed = !ctx || ctx.state.getCountOfFailedTests() > 0 || process.exitCode === 1;
 await ctx?.close();
 process.exit(failed ? 1 : 0);
