@@ -34,6 +34,7 @@
     "test:changed": "node scripts/test-changed.mjs",
     "verify:formal": "node scripts/verify-formal.mjs",
     "verify:pbt": "node scripts/verify-pbt.mjs",
+    "verify:self-host": "node scripts/self-host-worktree.mjs",
     "verify:e2e:core": "node scripts/verify-e2e-core-loop.mjs",
     "verify:e2e:workspace": "node scripts/verify-e2e-workspace-memory.mjs",
     "verify:e2e:resilience": "node scripts/verify-e2e-resilience.mjs",
