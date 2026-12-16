@@ -14,23 +14,24 @@
 ## 7-Plane 核心架构与测试卫生红线
 
 - **加字段 / HTTP / SSE 契约**：先改 `src/contracts/`（Zod Schema + 类型 + `httpEndpoints` / `deskSseEvents`，保持零 `node:*` 依赖 `CONTRACTS_BROWSER_SAFE`），再同步 `src/state/db.ts`（`STRICT` 表约束）与 `scripts/audit-invariants.mjs` 的 `ENCODED_COLUMNS` / `RAW_TEXT_COLUMNS`。
-- **加工具与角色权限**：在单一事实源 `src/contracts/tool-catalog.ts`（`TOOL_CATALOG` 自动派生枚举、能力包与 `ToolGate` 策略）登记元数据 → `src/runtime/tools.ts`（`TOOL_REGISTRY` 1:1 绑定且完备声明 JSON Schema `[TOOL_CATALOG_BIJECTION]`）→ `src/orchestration/role-tool-bindings.ts`。核心引擎禁写具体工具名（`[TOOL_CATALOG_SSOT]`）与角色字面量（`[ROLE_COLORBLIND_ENGINE]`）。
-- **状态落 SQLite、生命周期扇入与事务后副作用红线**：
-  - 所有 SQL 写入严格收敛在 `src/state/`，单表唯一写者（`[SQL_WRITE_FANIN]`），禁 JSON 读改写循环（`[NO_JSON_STATE_MUTATION]`）；`orchestration` 仅经 `DeskStore` 门面访问（`[STATE_ENCAPSULATION]`）。
+- **加工具与角色权限**：在单一事实源 `src/contracts/tool-catalog.ts`（`TOOL_CATALOG` 自动派生枚举、能力包与 `ToolGate` 策略）登记元数据 → `src/runtime/tools.ts`（`TOOL_REGISTRY` 1:1 绑定且完备声明 JSON Schema `[TOOL_CATALOG_BIJECTION]`）→ `src/orchestration/role-tool-bindings.ts`。`src/governance/` 与 `src/orchestration/` 全目录及核心支撑模块严禁硬编码具体工具名（`[TOOL_CATALOG_SSOT]`），核心引擎严禁角色字面量（`[ROLE_COLORBLIND_ENGINE]`）。
+- **状态落 SQLite、受控外部抓取、生命周期扇入与事务后副作用红线**：
+  - 所有 SQL 写入严格收敛在 `src/state/`，单表唯一写者（`[SQL_WRITE_FANIN]`），禁 JSON 读改写循环（`[NO_JSON_STATE_MUTATION]`）；`orchestration` 仅经 `DeskStore` 门面访问数据库（`[STATE_ENCAPSULATION]`）。
+  - 服务端/运行时出站 HTTP 请求统一经 `src/runtime/web-fetch-guard.ts` 的 `guardedWebFetch` 执行 DNS/私网/回环/重定向 SSRF 校验，严禁裸调 `fetch` / `globalThis.fetch`（`NO_BARE_FETCH`）。
   - Worker 停止、解雇、分叉丢弃、回退、超时与孤儿回收统一经 `src/orchestration/worker-lifecycle.ts` 扇入门禁（`[WORKER_LIFECYCLE_FANIN]`）；服务端定时器必调 `.unref()`（`TIMER_UNREF`），异步调用必消费或经 `runGuarded` 包裹（`FLOATING_ASYNC`）。
   - 用户/模型自由文本写入必经 `encodeText(...)`（`ENCODED_SQL_TEXT`），HTTP 变更路由入参必经 `canRoundTripJson(...)`（`ROUNDTRIP_JSON`）。
-  - 状态转移与策略纯逻辑放 `src/governance/`（零 I/O），仅返回状态补丁与 `KernelEffect[]`；外部 I/O 严格在 SQLite 事务提交后由 `EffectInterpreter` 执行。
+  - 状态转移与策略纯逻辑放 `src/governance/`（零 I/O，由 `GOVERNANCE_ZERO_IO` 强制拦截除 `node:crypto` 外的所有 Node 内置模块及 `process`/`fetch`/`WebSocket`/`XMLHttpRequest`），仅返回状态补丁与 `KernelEffect[]`；文件/环境读取下沉至 `src/state/` 或 `src/runtime/`，外部副作用严格在 SQLite 事务提交后由 `EffectInterpreter` 执行。
 - **静态 System Prompt 零插值红线**：`Position 0`（字典序工具定义）、`Position 1`（静态角色 System Prompt）与 `Position 2`（稳定规则与冻结 L1 记忆锚点）保持跨轮字节恒定；动态态势、图像与历史仅追加在 `Position 3` 尾部。
 - **零劫持与分层测试卫生红线（`audit:test-hygiene`）**：
   - 生产源码（`src/**` 非 `*.test.ts(x)`）严禁导入 `vitest`、`openai-fixture` 或测试文件，严禁包含测试环境返回假数据的特判分支。
-  - 全仓测试严禁模块劫持与过程断言（`vi.mock` / `vi.doMock` / `vi.spyOn` / `vi.resetModules` / `vi.fn` / `node:test` `mock.*` / `toHaveBeenCalled*`），严禁 `.skip` / `.only` 与 `@ts-ignore` / `@ts-expect-error` / `biome-ignore`。
+  - 全仓测试严禁模块劫持与过程断言（`NO_MODULE_MOCKING` / `NO_PROCESS_ASSERTION`：`vi.mock` / `vi.doMock` / `vi.spyOn` / `vi.resetModules` / `vi.fn` / `node:test` `mock.*` / `toHaveBeenCalled*`），严禁聚焦、跳过或条件跳过测试（`NO_FOCUSED_OR_SKIPPED_TEST`：`.only` / `.skip` / `.todo` / `.skipIf` / `.runIf` / `fit` / `xit` 及 `{ skip/only/todo: true }`）；全仓源码与脚本真实注释严禁抑制指令（`NO_SUPPRESSION_COMMENT`：`@ts-ignore` / `@ts-expect-error` / `@ts-nocheck` / `eslint-disable` / `biome-ignore` / `v8|c8|istanbul ignore`）。
   - 同目录快速单测（`src/**/*.test.ts`，含环境/子进程隔离场景用 `*.isolated.test.ts`）与形式化验证（`scripts/verify/formal/*.formal.ts`）严禁裸 `setTimeout` 慢等待；普通测试严禁 `readFileSync`/`readFile` 读取 `src/**/*.ts(x)` 文本做字符串假断言；全仓严禁 `pkill`/`killall`/`taskkill /im` 按名盲杀进程（仅按 PID 清理）。
   - 端到端黑盒用例（`scripts/verify/cases/*.mjs`）仅导入公开边界 `dist/transport/service.js` 或 `dist/contracts/index.js`。
 
 ## 日常快测与收尾命令
 
 ```bash
-# 秒级增量快测（基于 Vitest 原生模块导入图免 tsc 预编译直跑，兼容 Git 工作树与无 .git 的 cow_isolated 沙箱）
+# 全层增量测试路由（基于仓内完整模块反向导入传递闭包：同目录 Vitest 免预编译直跑，命中 formal/pbt/cases 时按需构建 dist/ 并路由执行，兼容 Git 工作树与无 .git 的 cow_isolated 沙箱）
 pnpm test:changed
 pnpm test:changed -- --dry             # 仅预览受影响范围
 
@@ -41,7 +42,7 @@ pnpm test:formal -- --case <name>      # 单跑 scripts/verify/formal/<name>.for
 
 # 提交前完整静态门禁与验证套件
 pnpm run check                         # arch:check + audit:invariants + audit:test-hygiene + lint + audit:agents + typecheck
-pnpm run verify:ci                     # check + test:unit + build + verify:formal + verify-desk + audit:diff
+pnpm run verify:ci                     # check + test:unit + build + verify:formal + verify:pbt + verify-desk + audit:diff
 pnpm run verify:e2e                    # Playwright 本地回环假模型旅程（零外部 API 成本）
 ```
 

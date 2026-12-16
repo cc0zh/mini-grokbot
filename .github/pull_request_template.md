@@ -10,9 +10,9 @@
 
 ## 机器红绿灯门禁
 
-- [ ] `pnpm run check`（`arch:check` + `audit:invariants` + `lint` + `audit:agents` + `typecheck`）
-- [ ] `pnpm run build`、`pnpm run verify:pbt` & `pnpm test`（或一键 `pnpm run verify:ci`）
-- [ ] `node scripts/audit-agents.mjs` & `node scripts/audit-diff.mjs origin/main`
+- [ ] `pnpm run check`（`arch:check` + `audit:invariants` + `audit:test-hygiene` + `lint` + `audit:agents` + `typecheck`）
+- [ ] `pnpm run test:unit`、`pnpm run build`、`pnpm run verify:formal`、`pnpm run verify:pbt` & `pnpm test`（或一键 `pnpm run verify:ci`）
+- [ ] `pnpm run audit:diff`（`node scripts/audit-diff.mjs --self-test && node scripts/audit-diff.mjs origin/main`）
 - [ ] `pnpm run verify:e2e`（Playwright E2E：无 UI/交互改动填 N/A，有改动勾选并附截图）
 
 ## 架构红线、取舍与边界
