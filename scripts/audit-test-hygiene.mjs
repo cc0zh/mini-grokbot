@@ -642,7 +642,10 @@ function buildModuleBindingTracker(sf) {
     if (ts.isCallExpression(node)) {
       const reqSpec = extractStaticModuleRequireOrImport(node);
       if (reqSpec && classifyBuiltinModuleFamily(reqSpec) === "timers/promises") {
-        timersPromisesImportSites.push({ spec: reqSpec, pos: node.getStart(sf) });
+        timersPromisesImportSites.push({
+          spec: reqSpec,
+          pos: node.getStart(sf),
+        });
       }
     }
     if (ts.isVariableDeclaration(node) && node.initializer) {
@@ -1074,6 +1077,266 @@ function checkNoBlindProcessKill(relPath, sf, varInits, bindings) {
   return violations;
 }
 
+const DEFAULT_TEST_API_ROOTS = new Set(["describe", "it", "test", "suite", "bench", "vi"]);
+const DEFAULT_BANNED_TEST_GLOBALS = new Set(["fit", "fdescribe", "xit", "xtest", "xdescribe"]);
+const BANNED_TEST_MODIFIERS = new Set(["only", "skip", "todo", "skipIf", "runIf", "fixme"]);
+const BANNED_TEST_OPTION_KEYS = new Set(["only", "skip", "todo"]);
+
+function isTestFrameworkModule(spec) {
+  return (
+    spec === "vitest" ||
+    spec.startsWith("@vitest/") ||
+    spec === "node:test" ||
+    spec === "@playwright/test" ||
+    spec === "playwright-core"
+  );
+}
+
+function checkNoFocusedOrSkippedTests(relPath, sf) {
+  const violations = [];
+  const testApiRoots = new Set(DEFAULT_TEST_API_ROOTS);
+  const viRoots = new Set(["vi"]);
+  const bannedDirectCallees = new Set(DEFAULT_BANNED_TEST_GLOBALS);
+  const testNamespaces = new Set();
+
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteralLike(stmt.moduleSpecifier)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const clause = stmt.importClause;
+    if (!clause || !isTestFrameworkModule(spec)) continue;
+
+    if (clause.name && spec === "node:test") {
+      testApiRoots.add(clause.name.text);
+    }
+    if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+      testNamespaces.add(clause.namedBindings.name.text);
+    } else if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      for (const el of clause.namedBindings.elements) {
+        const imported = (el.propertyName ?? el.name).text;
+        const local = el.name.text;
+        if (DEFAULT_TEST_API_ROOTS.has(imported)) {
+          testApiRoots.add(local);
+          if (imported === "vi") viRoots.add(local);
+        } else if (
+          DEFAULT_BANNED_TEST_GLOBALS.has(imported) ||
+          BANNED_TEST_MODIFIERS.has(imported)
+        ) {
+          bannedDirectCallees.add(local);
+        }
+      }
+    }
+  }
+
+  const varDecls = [];
+  const collectDecls = (node) => {
+    if (ts.isVariableDeclaration(node) && node.initializer) varDecls.push(node);
+    ts.forEachChild(node, collectDecls);
+  };
+  collectDecls(sf);
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false;
+    for (const decl of varDecls) {
+      const init = unwrapExpr(decl.initializer);
+      if (!init) continue;
+      if (ts.isIdentifier(decl.name) && ts.isIdentifier(init)) {
+        if (testApiRoots.has(init.text) && !testApiRoots.has(decl.name.text)) {
+          testApiRoots.add(decl.name.text);
+          if (viRoots.has(init.text)) viRoots.add(decl.name.text);
+          changed = true;
+        }
+        if (bannedDirectCallees.has(init.text) && !bannedDirectCallees.has(decl.name.text)) {
+          bannedDirectCallees.add(decl.name.text);
+          changed = true;
+        }
+      } else if (
+        ts.isObjectBindingPattern(decl.name) &&
+        ts.isIdentifier(init) &&
+        testNamespaces.has(init.text)
+      ) {
+        for (const el of decl.name.elements) {
+          if (!ts.isIdentifier(el.name)) continue;
+          const propNode = el.propertyName ?? el.name;
+          const propName =
+            ts.isIdentifier(propNode) || ts.isStringLiteralLike(propNode) ? propNode.text : null;
+          if (!propName) continue;
+          if (DEFAULT_TEST_API_ROOTS.has(propName) && !testApiRoots.has(el.name.text)) {
+            testApiRoots.add(el.name.text);
+            if (propName === "vi") viRoots.add(el.name.text);
+            changed = true;
+          } else if (
+            (DEFAULT_BANNED_TEST_GLOBALS.has(propName) || BANNED_TEST_MODIFIERS.has(propName)) &&
+            !bannedDirectCallees.has(el.name.text)
+          ) {
+            bannedDirectCallees.add(el.name.text);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  const resolveChainRootKind = (expr) => {
+    const clean = unwrapExpr(expr);
+    if (!clean) return null;
+    if (ts.isIdentifier(clean)) {
+      if (viRoots.has(clean.text)) return "vi";
+      if (testApiRoots.has(clean.text) || bannedDirectCallees.has(clean.text)) return "runner";
+      return null;
+    }
+    if (ts.isPropertyAccessExpression(clean) || ts.isElementAccessExpression(clean)) {
+      const recv = unwrapExpr(clean.expression);
+      const member = extractAccessedMemberName(clean);
+      if (recv && ts.isIdentifier(recv) && testNamespaces.has(recv.text)) {
+        if (member === "vi") return "vi";
+        if (
+          member &&
+          (DEFAULT_TEST_API_ROOTS.has(member) ||
+            DEFAULT_BANNED_TEST_GLOBALS.has(member) ||
+            BANNED_TEST_MODIFIERS.has(member))
+        ) {
+          return "runner";
+        }
+        return null;
+      }
+      return resolveChainRootKind(clean.expression);
+    }
+    if (ts.isCallExpression(clean)) {
+      return resolveChainRootKind(clean.expression);
+    }
+    return null;
+  };
+
+  const visit = (node) => {
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const member = extractAccessedMemberName(node);
+      if (member && BANNED_TEST_MODIFIERS.has(member)) {
+        const rootKind = resolveChainRootKind(node.expression);
+        if (rootKind !== null) {
+          violations.push({
+            rule: "NO_FOCUSED_OR_SKIPPED_TEST",
+            file: relPath,
+            line: lineOf(sf, node.getStart(sf)),
+            message: `Forbidden focused/skipped test modifier ".${member}"; fix and run tests unconditionally or delete obsolete tests`,
+          });
+        }
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = unwrapExpr(node.expression);
+      if (callee && ts.isIdentifier(callee) && bannedDirectCallees.has(callee.text)) {
+        violations.push({
+          rule: "NO_FOCUSED_OR_SKIPPED_TEST",
+          file: relPath,
+          line: lineOf(sf, callee.getStart(sf)),
+          message: `Forbidden focused/skipped test helper "${callee.text}(...)"; fix and run tests unconditionally`,
+        });
+      } else if (
+        callee &&
+        resolveChainRootKind(callee) === "runner" &&
+        node.arguments.length >= 2
+      ) {
+        const optArg = unwrapExpr(node.arguments[1]);
+        if (optArg && ts.isObjectLiteralExpression(optArg)) {
+          for (const prop of optArg.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const key =
+                ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name)
+                  ? prop.name.text
+                  : null;
+              if (!key || !BANNED_TEST_OPTION_KEYS.has(key)) continue;
+              const val = unwrapExpr(prop.initializer);
+              const isExplicitOff =
+                val &&
+                (val.kind === ts.SyntaxKind.FalseKeyword ||
+                  (ts.isIdentifier(val) && val.text === "undefined"));
+              if (!isExplicitOff) {
+                violations.push({
+                  rule: "NO_FOCUSED_OR_SKIPPED_TEST",
+                  file: relPath,
+                  line: lineOf(sf, prop.getStart(sf)),
+                  message: `Forbidden test registration option "{ ${key}: ... }"; fix and run tests unconditionally`,
+                });
+              }
+            } else if (
+              ts.isShorthandPropertyAssignment(prop) &&
+              BANNED_TEST_OPTION_KEYS.has(prop.name.text)
+            ) {
+              violations.push({
+                rule: "NO_FOCUSED_OR_SKIPPED_TEST",
+                file: relPath,
+                line: lineOf(sf, prop.getStart(sf)),
+                message: `Forbidden test registration option "{ ${prop.name.text} }"; fix and run tests unconditionally`,
+              });
+            }
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
+const SUPPRESSION_COMMENT_RE = new RegExp(
+  [
+    `@(?:${"ts" + "-ignore"}|${"ts-expect" + "-error"}|ts-nocheck)\\b`,
+    `\\b${"eslint" + "-disable"}(?:-(?:next-line|line))?\\b`,
+    `\\b${"biome" + "-ignore"}\\b`,
+    "\\b(?:v8|c8|istanbul)\\s+ignore\\b",
+  ].join("|"),
+);
+
+function checkNoSuppressionComments(relPath, sourceText, sf) {
+  const violations = [];
+
+  const inspectTriviaRange = (triviaStart, triviaEnd) => {
+    if (triviaEnd <= triviaStart) return;
+    const slice = sourceText.slice(triviaStart, triviaEnd);
+    if (!slice.includes("//") && !slice.includes("/*")) return;
+    const scanner = ts.createScanner(
+      ts.ScriptTarget.Latest,
+      false,
+      ts.LanguageVariant.Standard,
+      slice,
+    );
+    let tok = scanner.scan();
+    while (tok !== ts.SyntaxKind.EndOfFileToken) {
+      if (
+        tok === ts.SyntaxKind.SingleLineCommentTrivia ||
+        tok === ts.SyntaxKind.MultiLineCommentTrivia
+      ) {
+        const text = scanner.getTokenText();
+        const match = SUPPRESSION_COMMENT_RE.exec(text);
+        if (match) {
+          const absPos = triviaStart + scanner.getTokenStart();
+          violations.push({
+            rule: "NO_SUPPRESSION_COMMENT",
+            file: relPath,
+            line: lineOf(sf, absPos),
+            message: `Suppression comment "${match[0]}" is forbidden; fix the underlying type, lint, or coverage defect directly instead of suppressing it`,
+          });
+        }
+      }
+      tok = scanner.scan();
+    }
+  };
+
+  const walkCst = (node) => {
+    const children = node.getChildren(sf);
+    if (children.length === 0) {
+      inspectTriviaRange(node.getFullStart(), node.getStart(sf));
+      return;
+    }
+    for (const child of children) {
+      walkCst(child);
+    }
+  };
+  walkCst(sf);
+  return violations;
+}
+
 export function auditHygieneSource(relPath, sourceText, options = {}) {
   const rootDir = options.rootDir ?? DEFAULT_ROOT;
   const role = classifyHygieneRole(relPath);
@@ -1098,6 +1361,7 @@ export function auditHygieneSource(relPath, sourceText, options = {}) {
   }
   if (role.isTestFile) {
     violations.push(...checkNoMockingAndProcessAssertions(role.norm, sf));
+    violations.push(...checkNoFocusedOrSkippedTests(role.norm, sf));
   }
   if (role.isFastTestNoSleep) {
     violations.push(...checkNoBareSleepInFastTests(role.norm, sf, bindings));
@@ -1108,6 +1372,7 @@ export function auditHygieneSource(relPath, sourceText, options = {}) {
     );
   }
   violations.push(...checkNoBlindProcessKill(role.norm, sf, varInits, bindings));
+  violations.push(...checkNoSuppressionComments(role.norm, sourceText, sf));
 
   return violations;
 }
@@ -1168,7 +1433,7 @@ if (isDirectCli) {
     process.exitCode = 1;
   } else {
     console.log(
-      `🟢 GREEN — Test hygiene OK (${scannedCount} files: SRC_NO_TEST_IMPORT, SRC_NO_FAKE_TEST_BRANCH, NO_MODULE_MOCKING, NO_PROCESS_ASSERTION, NO_BARE_SLEEP_IN_FAST_TESTS, NO_SRC_TEXT_ASSERTION, NO_BLIND_PROCESS_KILL)`,
+      `🟢 GREEN — Test hygiene OK (${scannedCount} files: SRC_NO_TEST_IMPORT, SRC_NO_FAKE_TEST_BRANCH, NO_MODULE_MOCKING, NO_PROCESS_ASSERTION, NO_FOCUSED_OR_SKIPPED_TEST, NO_SUPPRESSION_COMMENT, NO_BARE_SLEEP_IN_FAST_TESTS, NO_SRC_TEXT_ASSERTION, NO_BLIND_PROCESS_KILL)`,
     );
   }
 }

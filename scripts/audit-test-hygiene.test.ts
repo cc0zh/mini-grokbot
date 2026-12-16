@@ -240,6 +240,97 @@ describe("audit-test-hygiene AST hard gate (positive & negative samples)", () =>
     );
     expect(timerAliasHits.filter((h) => h.rule === "NO_BARE_SLEEP_IN_FAST_TESTS")).toHaveLength(6);
   });
+
+  it("blocks focused/skipped/todo/conditional tests (focused/skipped/todo/skipIf/runIf, aliases, options) without false positives on domain objects", () => {
+    const dotOnly = `.${"on" + "ly"}`;
+    const dotSkip = `.${"sk" + "ip"}`;
+    const focusedAndSkippedHits = auditHygieneSource(
+      "src/orchestration/focused-and-skipped.test.ts",
+      [
+        'import { describe as d, it as t, test, suite, bench } from "vitest";',
+        "const myIt = t;",
+        `d${dotOnly}("focused suite", () => {`,
+        `  t${dotSkip}("skipped case", () => {});`,
+        `  myIt.concurrent${dotSkip}("chained concurrent skip", async () => {});`,
+        `  d${dotOnly}.each([1, 2])("table %i", () => {});`,
+        '  test["todo"]("bracket todo");',
+        '  suite.skipIf(true)("conditional skipIf", () => {});',
+        '  bench.runIf(false)("conditional runIf", () => {});',
+        '  fit("global fit", () => {});',
+        '  xdescribe("global xdescribe", () => {});',
+        '  test("options skip", { skip: true }, () => {});',
+        '  t("options only", { only: true }, () => {});',
+        '  d("options todo", { todo: true }, () => {});',
+        "});",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(
+      focusedAndSkippedHits.filter((h) => h.rule === "NO_FOCUSED_OR_SKIPPED_TEST"),
+    ).toHaveLength(12);
+
+    // Domain objects with { action: "skip" }, .skippedDeps, or { skip: false } must produce 0 false positives
+    const cleanDomainAndTestHits = auditHygieneSource(
+      "src/governance/domain-skip.test.ts",
+      [
+        'import { describe, expect, it } from "vitest";',
+        'describe("workflow skip policy", () => {',
+        '  it("handles skippedDeps and action: skip cleanly", { skip: false }, () => {',
+        '    const decision = { action: "skip", skippedDeps: ["n1"], skip: true };',
+        "    expect(decision.skip).toBe(true);",
+        "    expect(decision.skippedDeps).toEqual(['n1']);",
+        "  });",
+        "});",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(cleanDomainAndTestHits).toEqual([]);
+  });
+
+  it("blocks type/lint/coverage suppression comments in real comment tokens while allowing string literal and regex fixtures", () => {
+    const tsIgnore = `@${"ts" + "-ignore"}`;
+    const tsExpectErr = `@${"ts-expect" + "-error"}`;
+    const eslintDisable = `${"eslint" + "-disable"}`;
+    const biomeIgnore = `${"biome" + "-ignore"}`;
+    const suppressionHits = auditHygieneSource(
+      "src/runtime/suppressed.ts",
+      [
+        "// @ts-nocheck",
+        "export function demo(x: unknown) {",
+        `  // ${tsIgnore} legacy`,
+        "  const a = x;",
+        `  /* ${tsExpectErr} bad cast */`,
+        "  const b = a;",
+        `  // ${eslintDisable}-next-line no-console`,
+        `  /* ${eslintDisable} */`,
+        `  // ${biomeIgnore} lint/suspicious/noExplicitAny: bypass`,
+        "  /* v8 ignore next */",
+        "  // c8 ignore start",
+        "  /* istanbul ignore if */",
+        "  return [a, b];",
+        "}",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(suppressionHits.filter((h) => h.rule === "NO_SUPPRESSION_COMMENT")).toHaveLength(9);
+
+    // String literals, template literals, and URL regexes with // must never trigger NO_SUPPRESSION_COMMENT
+    const stringFixtureHits = auditHygieneSource(
+      "scripts/audit-fixture-check.test.ts",
+      [
+        'import { expect, it } from "vitest";',
+        'it("treats suppression text inside strings and regexes as data, not comments", () => {',
+        `  const sample1 = "// ${tsIgnore} and /* ${tsExpectErr} */ and // ${biomeIgnore}";`,
+        `  const sample2 = \`// @ts-nocheck\\n// ${eslintDisable}-next-line\\n/* v8 ignore next */\`;`,
+        "  const urlRe = /^https?://example.com/;",
+        "  expect(urlRe.test('https://example.com')).toBe(true);",
+        "  expect(sample1.length + sample2.length).toBeGreaterThan(10);",
+        "});",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(stringFixtureHits).toEqual([]);
+  });
 });
 
 describe("FIFO full-test queue lock (PID liveness & stale heartbeat reclamation)", () => {
