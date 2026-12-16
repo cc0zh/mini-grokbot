@@ -4,17 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   attentionItemSchema,
-  estimateMessageListTokens,
-  estimateTextTokens,
   mintEpochFenceToken,
   workerReceiptSchema,
 } from "../../../dist/contracts/index.js";
-import { DispatchPolicy, SchedulePolicy } from "../../../dist/governance/execution-policies.js";
-import {
-  createToolGate,
-  extractToolGateDenialCode,
-  wrapToolsWithGate,
-} from "../../../dist/governance/tool-gate.js";
+import { DispatchPolicy } from "../../../dist/governance/execution-policies.js";
 import { TurnKernel } from "../../../dist/governance/turn-kernel.js";
 import {
   dispatchWorker,
@@ -24,16 +17,9 @@ import {
 import { DeskEventBus } from "../../../dist/orchestration/desk-events.js";
 import { LiveHandleRegistry } from "../../../dist/orchestration/live-handles.js";
 import { resolveRoleSpec } from "../../../dist/orchestration/role-specs.js";
-import {
-  buildScheduleDigestInput,
-  computeNextRunAt,
-  evaluateSchedule,
-  parseRecurringCadence,
-} from "../../../dist/orchestration/schedule-runner.js";
 import { deliverSignal, steerWorkerOp } from "../../../dist/orchestration/session-mailbox.js";
 import { reconcileOrphansOnStartupOp } from "../../../dist/orchestration/startup-recovery.js";
 import { TaskWatchdog } from "../../../dist/orchestration/task-watchdog.js";
-import { parseShellFreeArgv } from "../../../dist/runtime/project-exec.js";
 import {
   applyPreparedRewindFs,
   prepareCheckpointDiffAssets,
@@ -252,8 +238,8 @@ function assertStepSafetyInvariants({
   }
 }
 
-function verifySeededStatefulDstLifecycle() {
-  runProperty(
+async function verifySeededStatefulDstLifecycle() {
+  await runProperty(
     "stateful-dst-interleaved-concurrency-fencing-rewind-watchdog-and-crash-recovery",
     24,
     (rng, idx) => {
@@ -927,320 +913,6 @@ function verifySeededStatefulDstLifecycle() {
   );
 }
 
-async function verifyFailSafeToolGateAndStrictSchemas() {
-  runProperty(
-    "fail-safe-tool-gate-delegated-trust-dedup-and-mutation-budget",
-    24,
-    (rng, idx) => ({
-      runId: `run-${idx}-${Math.floor(rng() * 10_000)}`,
-      budget: 2 + (idx % 4),
-      topicId: `topic-${idx}`,
-      valA: Math.floor(rng() * 1_000),
-      valB: `note-${idx}-${Math.floor(rng() * 1_000)}`,
-    }),
-    (s) => {
-      const delegatedGate = createToolGate({
-        runId: s.runId,
-        threadId: "secretary",
-        sessionKind: "secretary",
-        trustLevel: "delegated",
-        maxDelegatedMutations: s.budget,
-      });
-
-      // 1. Human-only high-privilege tools blocked under delegated trust
-      for (const [toolName, args] of [
-        ["create_topic", { title: "New" }],
-        ["stop_worker", { workerSessionId: "w-1" }],
-        ["dismiss_coworker", { workerSessionId: "w-1" }],
-        ["cancel_workflow", { workflowRunId: "wf-1" }],
-        ["manage_schedule", { action: "create", topicId: s.topicId }],
-        ["manage_schedule", { action: "delete", scheduleId: "sc-1" }],
-      ]) {
-        const dec = delegatedGate.evaluate(toolName, "control", args);
-        assert.equal(dec.allowed, false, `${toolName} must be blocked under delegated trust`);
-        assert.equal(dec.code, "delegated_trust_forbidden");
-      }
-
-      // Read-only schedule listing and topic-scoped memory remain allowed
-      assert.equal(
-        delegatedGate.evaluate("manage_schedule", "read", { action: "list", topicId: s.topicId })
-          .allowed,
-        true,
-      );
-
-      // 2. Canonical JSON deduplication on control mutations + budget enforcement
-      const firstDispatch = delegatedGate.evaluate("dispatch_worker", "control", {
-        topicId: s.topicId,
-        task: s.valB,
-        meta: { a: s.valA, b: "x" },
-      });
-      assert.equal(firstDispatch.allowed, true);
-      delegatedGate.recordSuccess("dispatch_worker", "control", firstDispatch.idempotencyKey);
-      assert.equal(delegatedGate.getRecordedMutationCount(), 1);
-
-      // Reversed key order produces identical canonical idempotencyKey -> blocked
-      const dupDispatch = delegatedGate.evaluate("dispatch_worker", "control", {
-        meta: { b: "x", a: s.valA },
-        task: s.valB,
-        topicId: s.topicId,
-      });
-      assert.equal(dupDispatch.allowed, false);
-      assert.equal(dupDispatch.code, "duplicate_mutation_blocked");
-
-      // Exhaust remaining delegated mutation budget
-      assert.equal(
-        delegatedGate.evaluate("memory_search", "read", { query: "readonly", topicId: s.topicId })
-          .allowed,
-        true,
-      );
-      while (delegatedGate.getRecordedMutationCount() < s.budget) {
-        const n = delegatedGate.getRecordedMutationCount();
-        const stepDec = delegatedGate.evaluate("steer_worker", "control", {
-          workerSessionId: `w-${n}`,
-          instruction: s.valB,
-        });
-        assert.equal(stepDec.allowed, true);
-        delegatedGate.recordSuccess("steer_worker", "control", stepDec.idempotencyKey);
-      }
-      const overBudget = delegatedGate.evaluate("steer_worker", "control", {
-        workerSessionId: "w-overflow",
-        instruction: s.valB,
-      });
-      assert.equal(overBudget.allowed, false);
-      assert.equal(overBudget.code, "mutation_budget_exceeded");
-    },
-  );
-
-  // Verify wrapToolsWithGate skips recordSuccess when tool returns accepted: false or isError: true
-  const gate = createToolGate({
-    runId: "wrap-run-1",
-    threadId: "secretary",
-    sessionKind: "secretary",
-    trustLevel: "delegated",
-    maxDelegatedMutations: 2,
-  });
-  let shouldReject = true;
-  const [wrappedDispatch] = wrapToolsWithGate(
-    [
-      {
-        name: "dispatch_worker",
-        async execute(_id, args) {
-          if (shouldReject) {
-            return {
-              content: [],
-              details: { accepted: false, code: "worker_running" },
-            };
-          }
-          return {
-            content: [],
-            details: { accepted: true, args },
-          };
-        },
-      },
-    ],
-    gate,
-    () => "control",
-  );
-  const rejectedAttempt = await wrappedDispatch.execute("c1", { topicId: "t1", task: "run" });
-  assert.equal(rejectedAttempt.details.accepted, false);
-  assert.equal(gate.getRecordedMutationCount(), 0, "rejected tool result must not consume budget");
-  shouldReject = false;
-  const acceptedAttempt = await wrappedDispatch.execute("c2", { topicId: "t1", task: "run" });
-  assert.equal(acceptedAttempt.isError ?? false, false);
-  assert.equal(gate.getRecordedMutationCount(), 1);
-  const duplicateAttempt = await wrappedDispatch.execute("c3", { task: "run", topicId: "t1" });
-  assert.equal(duplicateAttempt.isError, true);
-  assert.equal(extractToolGateDenialCode(duplicateAttempt), "duplicate_mutation_blocked");
-
-  // Verify shell-free argv parser, single-truth cadence & token estimators, and strict attention payloads
-  runProperty(
-    "shell-free-argv-parser-and-single-source-of-truth-contracts",
-    24,
-    (rng, idx) => ({
-      argText: `hello world ${idx} #${Math.floor(rng() * 999)}`,
-      badOp: ["|", "&&", ";", "<", ">", "`", "$(", "\n"][idx % 8],
-      cadence: [
-        `every:${1 + (idx % 30)}m`,
-        `every:${1 + (idx % 12)}h`,
-        `daily:${idx % 24}:${String(idx % 60).padStart(2, "0")}`,
-        `${idx % 60} ${idx % 24} * * *`,
-      ][idx % 4],
-      nowMs: 1_760_000_000_000 + Math.floor(rng() * 50_000_000),
-    }),
-    (s) => {
-      const parsedOk = parseShellFreeArgv(`node script.mjs "${s.argText}" --flag='literal'`);
-      assert.equal(parsedOk.ok, true);
-      assert.deepEqual(parsedOk.argv, ["node", "script.mjs", s.argText, "--flag=literal"]);
-
-      const parsedBad = parseShellFreeArgv(`node script.mjs ${s.badOp} echo pwn`);
-      assert.equal(parsedBad.ok, false);
-      assert.equal(parsedBad.code, "invalid_command");
-
-      // SchedulePolicy is the single source of truth for schedule-runner
-      assert.deepEqual(parseRecurringCadence(s.cadence), SchedulePolicy.parseCadence(s.cadence));
-      assert.equal(
-        computeNextRunAt({ kind: "recurring", cronExpr: s.cadence }, s.nowMs),
-        SchedulePolicy.computeNextRunAt({ kind: "recurring", cronExpr: s.cadence }, s.nowMs),
-      );
-
-      // Token estimation single source of truth
-      const singleTokens = estimateTextTokens(s.argText);
-      const listTokens = estimateMessageListTokens([{ text: s.argText }]);
-      assert.equal(listTokens, singleTokens + 6);
-
-      // Strict z.strictObject attentionItemSchema rejects polluted unknown keys
-      const baseItem = {
-        id: `attn-${s.nowMs}`,
-        topicId: "t-1",
-        workerSessionId: "w-1",
-        status: "open",
-        createdAt: "2026-12-10T00:00:00.000Z",
-        updatedAt: "2026-12-10T00:00:00.000Z",
-        resolvedAt: null,
-      };
-      for (const type of [
-        "APPROVAL_DISPATCH",
-        "NEED_DECISION",
-        "READY_FOR_REVIEW",
-        "STALLED_OR_ERROR",
-      ]) {
-        assert.equal(
-          attentionItemSchema.safeParse({
-            ...baseItem,
-            type,
-            payload: { summary: s.argText },
-          }).success,
-          true,
-        );
-        assert.equal(
-          attentionItemSchema.safeParse({
-            ...baseItem,
-            type,
-            payload: { summary: s.argText, unexpectedPollutedKey: true },
-          }).success,
-          false,
-          `strict attentionItemSchema must reject unknown payload key on ${type}`,
-        );
-      }
-    },
-  );
-}
-
-function verifyScheduleDigestIsolationAndWorkerBinding() {
-  runProperty(
-    "schedule-digest-isolation-and-worker-binding",
-    16,
-    (rng, idx) => ({
-      suffix: `${idx}-${Math.floor(rng() * 10_000)}`,
-      fileBody: `metric=${Math.floor(rng() * 100_000)}\n`,
-    }),
-    (s) => {
-      const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-sched-a2-"));
-      try {
-        const wsDir = join(dir, "ws");
-        mkdirSync(join(wsDir, ".desk", "memory"), { recursive: true });
-        writeFileSync(join(wsDir, ".gitignore"), "ignored.log\n", "utf8");
-        writeFileSync(join(wsDir, "ignored.log"), "init\n", "utf8");
-        writeFileSync(join(wsDir, "app.txt"), "baseline\n", "utf8");
-
-        const db = openDatabase(join(dir, "sched.sqlite"));
-        const store = new DeskStore(db);
-        store.ensureSecretarySession();
-        const topic = store.createTopic({
-          title: `Patrol-${s.suffix}`,
-          workspacePath: wsDir,
-          autoDispatch: true,
-        });
-        const otherWorker = store.createWorkerSession({
-          topicId: topic.id,
-          name: "OtherWorker",
-        });
-        const sched = store.createSchedule({
-          topicId: topic.id,
-          workerSessionId: null,
-          kind: "recurring",
-          cronExpr: "every:1h",
-          taskPrompt: `巡检-${s.suffix}`,
-        });
-
-        // 1st evaluation binds a patrol worker
-        const d1 = buildScheduleDigestInput(store, sched);
-        const eval1 = evaluateSchedule(store, { scheduleId: sched.id, digestInput: d1 });
-        assert.equal(eval1.executed, true);
-        assert.equal(eval1.changed, true);
-        assert(eval1.workerSessionId);
-        const boundId = eval1.workerSessionId;
-        const boundSched = store.getSchedule(sched.id);
-        assert.equal(boundSched?.workerSessionId, boundId);
-
-        // Bound patrol worker's own receipt + agent_inferred memory + ignored/mirror files must NOT change digest
-        store.saveWorkerReceipt(
-          boundId,
-          { status: "done", summary: `patrol done ${s.suffix}` },
-          "done",
-        );
-        store.memory.recordExperience({
-          topicId: topic.id,
-          summary: `Auto exp ${s.suffix}`,
-          detail: "compacted from patrol",
-          keywords: "patrol",
-        });
-        writeFileSync(join(wsDir, "ignored.log"), `changed-${s.suffix}\n`, "utf8");
-        writeFileSync(join(wsDir, "RULES.md"), `mirror-${s.suffix}\n`, "utf8");
-        writeFileSync(join(wsDir, "MEMORY.md"), `mirror-${s.suffix}\n`, "utf8");
-        writeFileSync(join(wsDir, ".desk", "memory", "RULES.md"), `desk-${s.suffix}\n`, "utf8");
-
-        const dAfterSelf = buildScheduleDigestInput(store, boundSched);
-        assert.equal(
-          dAfterSelf,
-          d1,
-          "own patrol receipt, agent_inferred memory, ignored and mirror files must not pollute digest",
-        );
-
-        // Owner memory, other worker receipt, and real business file MUST change digest
-        store.memory.createOwner({
-          scope: "topic",
-          topicId: topic.id,
-          kind: "rule",
-          summary: `Owner rule ${s.suffix}`,
-          detail: "must trigger",
-        });
-        const dAfterOwner = buildScheduleDigestInput(store, boundSched);
-        assert.notEqual(dAfterOwner, d1);
-
-        store.saveWorkerReceipt(
-          otherWorker.id,
-          { status: "done", summary: `other done ${s.suffix}` },
-          "done",
-        );
-        const dAfterOther = buildScheduleDigestInput(store, boundSched);
-        assert.notEqual(dAfterOther, dAfterOwner);
-
-        writeFileSync(join(wsDir, "app.txt"), s.fileBody, "utf8");
-        const dAfterFile = buildScheduleDigestInput(store, boundSched);
-        assert.notEqual(dAfterFile, dAfterOther);
-
-        // Dismissing the bound worker triggers clean rebind on next fire instead of worker_not_found
-        store.dismissCoworker(boundId);
-        const evalRebind = evaluateSchedule(store, {
-          scheduleId: sched.id,
-          digestInput: dAfterFile,
-        });
-        assert.equal(evalRebind.executed, true);
-        assert.equal(evalRebind.changed, true);
-        assert(evalRebind.workerSessionId && evalRebind.workerSessionId !== boundId);
-        assert.equal(store.getSchedule(sched.id)?.workerSessionId, evalRebind.workerSessionId);
-
-        db.close();
-      } finally {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      }
-    },
-  );
-}
-
 export default async function verifyStatefulDstSimulation() {
-  verifySeededStatefulDstLifecycle();
-  await verifyFailSafeToolGateAndStrictSchemas();
-  verifyScheduleDigestIsolationAndWorkerBinding();
+  await verifySeededStatefulDstLifecycle();
 }

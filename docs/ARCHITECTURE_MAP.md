@@ -1,6 +1,6 @@
 # Architecture Map (7-Plane Durable Multi-Agent Runtime)
 
-本文档记录本地单机 **Durable Multi-Agent Execution Runtime** 的核心不变量、7-Plane 物理分层边界、源码落点与开源归属；第 3 节中的依赖拓扑、表名、工具与路由快照由 `scripts/arch-check.mjs` 从代码自动生成并门禁校验。
+本文档记录本地单机 **Durable Multi-Agent Execution Runtime** 的核心不变量、7-Plane 物理分层边界、源码落点与开源归属（实时拓扑可随时通过 `pnpm run arch:show` 从源码直接查看）。
 
 ## 1. 五条核心架构铁律
 
@@ -24,7 +24,6 @@
 
 ## 3. 机器门禁 & 实时架构快照
 
-<!-- GENERATED:ARCH_SNAPSHOT:BEGIN -->
 ```mermaid
 flowchart LR
   contracts["contracts"]
@@ -69,10 +68,9 @@ flowchart LR
   - `POST /api/v1/desk/sessions (deskCreateSession)`
   - `POST /api/v1/desk/sessions/:threadId/messages (deskSendMessage)`
   - `POST /api/v1/desk/topics (createTopic)`
-<!-- GENERATED:ARCH_SNAPSHOT:END -->
-
-- **架构、深度模块与文档漂移门禁**：`pnpm run arch:check`（校验 7-Plane 依赖图、`[ROLE_COLORBLIND_ENGINE]`、`[TOOL_CATALOG_SSOT]`、`[FROZEN_KERNEL_IMPORTS]`、`[STATE_ENCAPSULATION]`、`[FAIL_SAFE_EXEC]`、`[SQL_WRITE_FANIN]`、深度模块阈值、形式化/PBT/黑盒导入边界与 3 处自动生成文档块，由 `scripts/arch-check.mjs` 执行；`pnpm arch:accept` 同步快照）
-- **运行时不变量 AST 门禁**：`pnpm run audit:invariants`（`scripts/audit-invariants.mjs` 含自测，强制校验 `ROUNDTRIP_JSON`、`ENCODED_SQL_TEXT`、`TIMER_UNREF`、`FLOATING_ASYNC`、`NO_MOCK_IN_SRC`、`NO_JSON_STATE_MUTATION` 与 `WORKER_LIFECYCLE_FANIN` 七项源码不变量）
+- **架构与分层边界门禁**：`pnpm run arch:check`（校验 7-Plane 单向无环依赖图与 `import type` 禁边、`[ROLE_COLORBLIND_ENGINE]`、`[TOOL_CATALOG_BIJECTION]`、`[TOOL_CATALOG_SSOT]`、`[TOOL_SCHEMA_COMPLETE]`、`[STATE_ENCAPSULATION]`、`[FAIL_SAFE_EXEC]`、`[SQL_WRITE_FANIN]` 与黑盒测试导入边界）
+- **运行时不变量 AST 门禁**：`pnpm run audit:invariants`（`scripts/audit-invariants.mjs` 含自测，强制校验 `ROUNDTRIP_JSON`、`ENCODED_SQL_TEXT`、`TIMER_UNREF`、`FLOATING_ASYNC`、`NO_JSON_STATE_MUTATION`、`WORKER_LIFECYCLE_FANIN` 与 `CONTRACTS_BROWSER_SAFE` 七项源码不变量）
+- **测试卫生与零劫持 AST 门禁**：`pnpm run audit:test-hygiene`（`scripts/audit-test-hygiene.mjs`，强制拦截生产代码测试污染、`vi.mock`/`vi.spyOn`/`vi.fn`/`toHaveBeenCalled*` 劫持与过程断言、单测裸 `setTimeout` 等待、读取 `src/` 源码文本假断言及 `pkill`/`killall`/`taskkill /im` 按名盲杀进程）
 - **有界状态空间形式化验证**：`pnpm run verify:formal`（`scripts/verify-formal.mjs` 驱动 `scripts/verify/formal/*.formal.ts`，对编译后真实生产内核做零 Mock 穷尽状态转移校验；支持 `-- --full` 全状态空间扫描）
 - **零 Mock 属性测试与确定性仿真（15 套 PBT + Stateful DST）**：`pnpm run verify:pbt`（`scripts/verify-pbt.mjs` 自动发现 `scripts/verify/pbt/*.mjs`，含虚拟时钟 `stateful-dst-simulation.mjs`、分形快照、工作流 DAG、新记忆 V0、Skill V0、多模态与 Worker 生命周期扇入不变量）
 - **黑盒契约验证套件（32 个端到端用例）**：`pnpm test`（`scripts/verify-desk.mjs` 自动发现 `scripts/verify/cases/*.mjs`，100% 仅经公开 `dist/transport/service.js` 与 `dist/contracts/index.js` 边界测试）

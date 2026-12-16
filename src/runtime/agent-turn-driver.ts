@@ -36,6 +36,7 @@ import {
   SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./desk-context.js";
+import { resolveLlmStreamRetryPolicyFromEnv } from "./llm-stream-retry.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
 import { runSessionLoop } from "./session-loop.js";
 import {
@@ -53,7 +54,11 @@ import {
   runTappedWebSearch,
   wrapStreamFnWithTraceTap,
 } from "./trace-tap.js";
-import { createWebCapabilityProvider, type WebCapabilityProvider } from "./web-capabilities.js";
+import {
+  createWebCapabilityProvider,
+  type WebCapabilityProvider,
+  type WebCapabilityProviderOptions,
+} from "./web-capabilities.js";
 
 export { runSessionLoop };
 
@@ -457,14 +462,16 @@ export function createAgentTurnDriver({
   workspaceHooks,
   attachmentCas,
   externalTape,
+  webCapabilityOptions,
 }: {
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   workspaceHooks?: WorkspaceToolHooks;
   attachmentCas?: AttachmentCasPort;
   externalTape?: ExternalTapeResolver;
+  webCapabilityOptions?: WebCapabilityProviderOptions;
 }): AgentTurnDriver {
-  const webProvider = createWebCapabilityProvider(env);
+  const webProvider = createWebCapabilityProvider(env, webCapabilityOptions);
   let paidLlmCalls = 0;
 
   async function resolveLiveModel(options?: {
@@ -557,6 +564,7 @@ export function createAgentTurnDriver({
           signal: request.signal,
           maxLlmTurns: 1,
           maxToolCalls: 0,
+          retryPolicy: resolveLlmStreamRetryPolicyFromEnv(env),
         });
         if (loopResult.status === "aborted" || loopResult.status === "error") {
           const msg = loopResult.errorMessage ?? loopResult.status;
@@ -664,6 +672,7 @@ export function createAgentTurnDriver({
           ? (cap: ToolExecutionCapture) => request.onToolExecution?.(enrichSingleToolExecution(cap))
           : undefined,
         traceCollector: request.traceCollector,
+        retryPolicy: resolveLlmStreamRetryPolicyFromEnv(env),
       });
 
       const promptSpec = request.promptSpec;

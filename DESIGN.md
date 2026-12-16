@@ -10,7 +10,6 @@
 - **Light Mode (Clean Paper & Hairline Elevation)**: `#fcfcfc` sidebar shell, `#ffffff` primary canvas and elevated surfaces, `#f7f7f8` / `#f1f1f3` recessed trays and code blocks, and `0.5px` hairline borders (`rgba(0, 0, 0, 0.07)`).
 - **Dark Mode (Deep Graphite & Tonal Contrast)**: `#111113` sidebar shell, `#0c0c0d` primary canvas, `#161618` / `#1e1e21` elevated surfaces, and crisp `0.5px` rim borders (`rgba(255, 255, 255, 0.09)`).
 
-<!-- GENERATED:DESIGN_TOKENS:BEGIN -->
 | Token                | Light Mode | Dark Mode |
 | -------------------- | ---------- | --------- |
 | `--shell`            | `#fcfcfc`  | `#111113` |
@@ -26,7 +25,6 @@
 | `--warning`          | `#b25e00`  | `#f2a15c` |
 | `--destructive`      | `#c4320a`  | `#ff8a7a` |
 | `--border`           | `#ebebee`  | `#222226` |
-<!-- GENERATED:DESIGN_TOKENS:END -->
 
 ## Typography & Optical Craft
 

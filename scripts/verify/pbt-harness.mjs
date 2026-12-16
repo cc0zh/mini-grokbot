@@ -1,4 +1,5 @@
 export const MIN_PBT_TRIALS = 8;
+const MAX_SHRINK_STEPS = 64;
 
 function sampleKey(value) {
   try {
@@ -16,7 +17,7 @@ export function makeRng(seed) {
   };
 }
 
-export function runProperty(name, trials, gen, check, shrink) {
+export async function runProperty(name, trials, gen, check, shrink) {
   if (typeof name !== "string" || name.trim().length === 0) {
     throw new Error("PBT property name must be a non-empty string");
   }
@@ -26,29 +27,40 @@ export function runProperty(name, trials, gen, check, shrink) {
   if (typeof gen !== "function" || typeof check !== "function") {
     throw new Error(`PBT [${name}] requires generator and check functions`);
   }
+  if (typeof shrink !== "function") {
+    throw new Error(`PBT [${name}] requires a shrink(sample) generator function`);
+  }
   const rng = makeRng(0x5eed1234 + name.length * 7919);
   const seenSamples = new Set();
   for (let i = 0; i < trials; i += 1) {
-    const sample = gen(rng, i);
+    const sample = await gen(rng, i);
     seenSamples.add(sampleKey(sample));
     try {
-      check(sample);
+      await check(sample);
     } catch (err) {
       let minimal = sample;
       let lastErr = err;
-      if (shrink) {
-        for (const candidate of shrink(sample)) {
+      let steps = 0;
+      while (steps < MAX_SHRINK_STEPS) {
+        let improved = false;
+        const currentKey = sampleKey(minimal);
+        for (const candidate of shrink(minimal)) {
+          if (sampleKey(candidate) === currentKey) continue;
           try {
-            check(candidate);
+            await check(candidate);
           } catch (subErr) {
             minimal = candidate;
             lastErr = subErr;
+            improved = true;
+            steps += 1;
+            break;
           }
         }
+        if (!improved) break;
       }
       const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
       throw new Error(
-        `PBT [${name}] failed at trial ${i} (shrunk=${JSON.stringify(minimal)}): ${msg}`,
+        `PBT [${name}] failed at trial ${i} after ${steps} shrink step(s) (shrunk=${sampleKey(minimal)}): ${msg}`,
       );
     }
   }

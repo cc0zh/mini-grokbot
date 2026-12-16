@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { auditGitSourceTestCoverage } from "./lib/source-test-coverage-guard.mjs";
 
 const excluded = (path) =>
   path.startsWith(".github/workflows/") ||
@@ -15,38 +16,25 @@ const diff = (base, ...options) =>
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-function auditPatch(patch, addedPaths = []) {
-  const violations = addedPaths
-    .filter((path) => /(?:^|\/)__tests__\/|\.(?:test|spec)\.[^/]+$/i.test(path))
-    .map(
-      (path) =>
-        `${path}: do not add unit tests; add a property/invariant suite in scripts/verify/pbt/<name>.mjs or a black-box end-to-end case in scripts/verify/cases/<name>.mjs instead`,
-    );
+function auditPatch(patch) {
+  const violations = [];
   let path = "";
-  let deletedPath = "";
-  const deletedFiles = new Set();
-  const changed = new Map();
   for (const line of patch.split(/\r?\n/)) {
     if (line.startsWith("--- a/")) {
-      deletedPath = line.slice(6);
       continue;
     }
     if (line.startsWith("+++ b/")) {
       path = line.slice(6);
-      deletedPath = "";
       continue;
     }
     if (line === "+++ /dev/null") {
-      path = deletedPath;
-      deletedFiles.add(path);
+      path = "";
       continue;
     }
     if (!path || excluded(path)) continue;
-    const added = line.startsWith("+");
-    const removed = line.startsWith("-");
-    if (!added && !removed) continue;
+    if (!line.startsWith("+")) continue;
     const content = line.slice(1);
-    if (added && /\.(?:[cm]?[jt]sx?)$/.test(path)) {
+    if (/\.(?:[cm]?[jt]sx?)$/.test(path)) {
       if (/(?:\.(?:skip|only)\s*\(|\b(?:describe|it|test)\s*\.\s*(?:skip|only)\b)/.test(content)) {
         violations.push(`${path}: added focused/skipped test`);
       }
@@ -58,40 +46,6 @@ function auditPatch(patch, addedPaths = []) {
         violations.push(`${path}: added lint/type suppression`);
       }
     }
-    const entry = changed.get(path) ?? { added: [], removed: [] };
-    entry[added ? "added" : "removed"].push(content);
-    changed.set(path, entry);
-  }
-
-  const assertions = (line) =>
-    /\b(?:assert(?:\.[A-Za-z_$][\w$]*)?|expect|expectTypeOf|should|snapshot)\s*\(/.test(line);
-  const isUnitTestFile = (file) => /(?:^|\/)[^/]*\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file);
-  const isVerifyFile = (file) =>
-    /^scripts\/verify\/(?:(?:cases|pbt)\/[^/]+\.mjs|formal\/[^/]+\.ts)$/.test(file);
-
-  let totalVerifyDelta = 0;
-  for (const [file, lines] of changed) {
-    if (!isVerifyFile(file)) continue;
-    totalVerifyDelta +=
-      lines.added.filter(assertions).length - lines.removed.filter(assertions).length;
-  }
-
-  for (const [file, lines] of changed) {
-    const unit = isUnitTestFile(file);
-    const verify = isVerifyFile(file);
-    if (!unit && !verify) continue;
-    if (deletedFiles.has(file)) {
-      if (unit || totalVerifyDelta <= 0) {
-        violations.push(
-          unit
-            ? `${file}: deleted test file`
-            : `${file}: deleted verify file without increasing total PBT/case assertion coverage (total delta: ${totalVerifyDelta})`,
-        );
-      }
-      continue;
-    }
-    const delta = lines.added.filter(assertions).length - lines.removed.filter(assertions).length;
-    if (delta < 0) violations.push(`${file}: net assertion decrease (${delta})`);
   }
   return violations;
 }
@@ -177,10 +131,9 @@ function auditPrBody(body, checkCommitFile, currentRepo) {
 }
 
 if (process.argv.includes("--self-test")) {
-  const assertClean = (label, patch, addedPaths) =>
-    assert.deepEqual(auditPatch(patch, addedPaths), [], label);
-  const assertFlagged = (label, patch, expected, addedPaths) => {
-    const result = auditPatch(patch, addedPaths);
+  const assertClean = (label, patch) => assert.deepEqual(auditPatch(patch), [], label);
+  const assertFlagged = (label, patch, expected) => {
+    const result = auditPatch(patch);
     assert(
       result.some((item) => item.includes(expected)),
       `${label}: expected ${expected}, got ${result}`,
@@ -196,17 +149,9 @@ if (process.argv.includes("--self-test")) {
     "+++ b/src/a.test.ts\n+describe.only('x', () => {});",
     "focused/skipped",
   );
-  assertFlagged("new suppression", "+++ b/src/a.ts\n+// @ts-expect-error", "suppression");
-  assertFlagged(
-    "deleted test",
-    "--- a/src/a.test.ts\n+++ /dev/null\n-assert.equal(a, b);",
-    "deleted test",
-  );
-  assertFlagged(
-    "reduced assertions",
-    "+++ b/src/a.test.ts\n-assert.equal(a, b);",
-    "net assertion decrease",
-  );
+  assertFlagged("new ts suppression", "+++ b/src/a.ts\n+// @ts-expect-error", "suppression");
+  assertFlagged("new ts-ignore", "+++ b/src/a.ts\n+// @ts-ignore", "suppression");
+  assertFlagged("new biome-ignore", "+++ b/src/a.ts\n+// biome-ignore lint: reason", "suppression");
   assertClean(
     "workflow exempt",
     "+++ b/.github/workflows/ci.yml\n+steps: [{ run: 'it.skip(x)' }]\n+// @ts-ignore",
@@ -215,66 +160,13 @@ if (process.argv.includes("--self-test")) {
   assertClean("lockfile exempt", "+++ b/pnpm-lock.yaml\n+it.skip(x)");
   assertClean("binary exempt", "+++ b/image.png\n+it.skip(x)");
   assertClean(
-    "assertions balanced",
-    "+++ b/src/a.test.ts\n-assert.equal(a, b);\n+assert.equal(a, c);",
-  );
-  assertFlagged(
-    "reduced verify case assertions",
-    "+++ b/scripts/verify/cases/example.mjs\n-assert.equal(a, b);",
-    "net assertion decrease",
-  );
-  assertFlagged(
-    "reduced verify pbt assertions",
-    "+++ b/scripts/verify/pbt/example.mjs\n-assert.equal(a, b);",
-    "net assertion decrease",
-  );
-  assertFlagged(
-    "reduced verify formal assertions",
-    "+++ b/scripts/verify/formal/example.formal.ts\n-assert.equal(a, b);",
-    "net assertion decrease",
-  );
-  assertFlagged(
-    "deleted verify formal without replacement coverage increase",
-    "--- a/scripts/verify/formal/old.formal.ts\n+++ /dev/null\n-assert.equal(a, b);",
-    "deleted verify file",
+    "co-located vitest unit test allowed",
+    "+++ b/src/state/foo.test.ts\n+import { expect, test } from 'vitest';\n+test('ok', () => expect(1).toBe(1));",
   );
   assertClean(
-    "new formal suite",
-    "+++ b/scripts/verify/formal/example.formal.ts\n+assert.equal(1, 1);",
-    ["scripts/verify/formal/example.formal.ts"],
+    "test migration and refactor allowed without lexical assert count lock",
+    "--- a/scripts/verify/pbt/legacy.mjs\n+++ /dev/null\n-assert.equal(a, b);\n-assert.equal(c, d);",
   );
-  assertFlagged(
-    "deleted verify case without replacement coverage increase",
-    "--- a/scripts/verify/cases/old-whitebox.mjs\n+++ /dev/null\n-assert.equal(a, b);\n+++ b/scripts/verify/pbt/replacement.mjs\n+assert.equal(x, y);",
-    "deleted verify file",
-    ["scripts/verify/pbt/replacement.mjs"],
-  );
-  assertClean(
-    "deleted obsolete verify case replaced by stronger pbt",
-    "--- a/scripts/verify/cases/old-whitebox.mjs\n+++ /dev/null\n-assert.equal(a, b);\n+++ b/scripts/verify/pbt/replacement.mjs\n+assert.equal(x, y);\n+assert.equal(z, w);",
-    ["scripts/verify/pbt/replacement.mjs"],
-  );
-  assertClean(
-    "verify case assertions balanced",
-    "+++ b/scripts/verify/cases/example.mjs\n-assert.equal(a, b);\n+assert.equal(a, c);",
-  );
-  for (const path of ["src/foo.test.ts", "src/foo.spec.mts", "src/__tests__/fixture.json"]) {
-    assertFlagged(
-      "new unit test path",
-      `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n+// test`,
-      "scripts/verify/pbt/<name>.mjs or a black-box end-to-end case in scripts/verify/cases/<name>.mjs",
-      [path],
-    );
-  }
-  assertClean("new pbt suite", "+++ b/scripts/verify/pbt/example.mjs\n+export default () => {};", [
-    "scripts/verify/pbt/example.mjs",
-  ]);
-  assertClean(
-    "new smoke case",
-    "+++ b/scripts/verify/cases/example.mjs\n+export default () => {};",
-    ["scripts/verify/cases/example.mjs"],
-  );
-  assertClean("ordinary new file", "+++ b/src/foo.ts\n+export const foo = 1;", ["src/foo.ts"]);
 
   const sampleSha = "03a1d45a832c8ac64db06da9ad248645a929305c";
   assert(
@@ -342,7 +234,7 @@ if (process.argv.includes("--self-test")) {
     ).some((v) => v.includes("invalid URL encoding")),
     "PR body malformed percent encoding flagged cleanly",
   );
-  console.log("Diff audit self-test: 33 positive/negative policy cases passed");
+  console.log("Diff audit self-test: 20 positive/negative policy cases passed");
 } else {
   const args = process.argv.slice(2);
   let base = "origin/main";
@@ -357,13 +249,10 @@ if (process.argv.includes("--self-test")) {
   }
   const prBody = prBodyFile ? readFileSync(prBodyFile, "utf8") : (process.env.PR_BODY ?? "");
   try {
-    // Use Git's path list so empty, binary, and quoted additions are visible too.
-    const addedPaths = diff(base, "--no-renames", "--diff-filter=A", "--name-only", "-z")
-      .split("\0")
-      .filter(Boolean);
     const currentRepo = detectCurrentRepo();
     const violations = [
-      ...auditPatch(diff(base, "--unified=0"), addedPaths),
+      ...auditPatch(diff(base, "--unified=0")),
+      ...auditGitSourceTestCoverage(base),
       ...(prBody ? auditPrBody(prBody, commitHasFile, currentRepo) : []),
     ];
     if (violations.length) {

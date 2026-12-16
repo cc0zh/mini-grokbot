@@ -13,7 +13,6 @@ const MODEL = "web-fallback-fixture-model";
 
 export default async function verifyWebFallback() {
   const dir = await mkdtemp(join(tmpdir(), "mini-grokbot-web-fallback-"));
-  const origFetch = globalThis.fetch;
   let webHandler = async () => new Response("unconfigured", { status: 500 });
   const observedToolOutputs = [];
   let scenarioCall = null;
@@ -78,22 +77,22 @@ export default async function verifyWebFallback() {
   await once(upstream.listen(0, "127.0.0.1"), "listening");
   const port = upstream.address().port;
 
-  globalThis.fetch = async (input, init) => {
-    const url =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : String(input?.url ?? input);
-    if (url.startsWith(`http://127.0.0.1:${port}`)) {
-      return origFetch(input, init);
-    }
-    return webHandler(url, init);
-  };
-
   const service = createService({
     dbPath: join(dir, "web.sqlite"),
     accessToken: TOKEN,
+    webCapabilityOptions: {
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : String(input?.url ?? input);
+        return webHandler(url, init);
+      },
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      retryDelayMs: 20,
+    },
     env: {
       AI_MODE: "live",
       OPENAI_API_KEY: "test-key",
@@ -234,7 +233,6 @@ export default async function verifyWebFallback() {
     assert.equal(failFetch.code, "fetch_http_502");
     assert.equal(failFetch.fallbackHint?.includes("<memory-index>"), true);
   } finally {
-    globalThis.fetch = origFetch;
     service.close();
     upstream.closeAllConnections?.();
     await new Promise((resolve) => upstream.close(resolve));

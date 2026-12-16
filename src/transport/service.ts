@@ -24,6 +24,7 @@ import {
   type HttpScheduleExternalProbeOptions,
 } from "../runtime/schedule-external-probe.js";
 import { createSkillRuntime } from "../runtime/skill-loader.js";
+import type { WebCapabilityProviderOptions } from "../runtime/web-capabilities.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase } from "../state/db.js";
 import { resolveTraceDir } from "../state/trace-store.js";
@@ -43,7 +44,11 @@ import {
   resolveWorkflowsProjectView,
 } from "./service-helpers.js";
 
-export { createHttpScheduleExternalProbe, type HttpScheduleExternalProbeOptions };
+export {
+  createHttpScheduleExternalProbe,
+  type HttpScheduleExternalProbeOptions,
+  type WebCapabilityProviderOptions,
+};
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
 
@@ -57,6 +62,7 @@ export function createService({
   builtinSkillsDir,
   externalProbe,
   externalProbeOptions,
+  webCapabilityOptions,
 }: {
   dbPath: string;
   accessToken: string;
@@ -67,6 +73,7 @@ export function createService({
   builtinSkillsDir?: string | null;
   externalProbe?: ScheduleExternalProbePort;
   externalProbeOptions?: HttpScheduleExternalProbeOptions;
+  webCapabilityOptions?: WebCapabilityProviderOptions;
 }) {
   const ep = httpEndpoints;
   if (
@@ -97,6 +104,7 @@ export function createService({
       workspaceHooks,
       attachmentCas,
       ...(externalTape ? { externalTape } : {}),
+      ...(webCapabilityOptions ? { webCapabilityOptions } : {}),
     });
     const globalMemoryDir =
       env.DESK_GLOBAL_MEMORY_DIR?.trim() ||

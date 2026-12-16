@@ -53,11 +53,9 @@ Requires **Node.js ≥ 22.19.0** and **pnpm 10.4.1**.
 
 ## Persistence & Verification Gates
 
-<!-- GENERATED:README_FACTS:BEGIN -->
 - **Persistence**: Node.js built-in `node:sqlite` (`STRICT` tables, **Schema v1**, 19 tables, no ORM).
 - **Architecture Surface**: 7 planes, 32 tools, 16 `/api/v1/desk/*` HTTP endpoints, 6 Desk SSE events (see [Architecture Map](docs/ARCHITECTURE_MAP.md)).
-- **Static & Architecture Gate (`pnpm check`)**: `pnpm run arch:check && pnpm run audit:invariants && pnpm run lint && pnpm run audit:agents && pnpm run typecheck`
-<!-- GENERATED:README_FACTS:END -->
+- **Static & Architecture Gate (`pnpm check`)**: `pnpm run arch:check && pnpm run audit:invariants && pnpm run audit:test-hygiene && pnpm run lint && pnpm run audit:agents && pnpm run typecheck`
 
 - Incompatible external database files are rejected untouched at startup; point `DB_PATH` at a fresh file path to initialize a clean WAL database.
 - Full local CI gate (`check` + `test-changed --self-test` + `build` + bounded state-space formal verification + 15 zero-mock PBT/DST suites + 32 black-box verify cases + `audit:diff`): `pnpm run verify:ci` (or run `pnpm run verify:formal`, `pnpm run verify:pbt`, and `pnpm test` individually after `pnpm run build:server`).

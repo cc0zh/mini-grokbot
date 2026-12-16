@@ -44,6 +44,19 @@ function resolveEnvInt(raw: string | undefined): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+export function resolveLlmStreamRetryPolicyFromEnv(
+  env: NodeJS.ProcessEnv | undefined,
+): LlmStreamRetryPolicy | undefined {
+  if (!env) return undefined;
+  const maxRetries = resolveEnvInt(env.DESK_LLM_STREAM_MAX_RETRIES);
+  const baseDelayMs = resolveEnvInt(env.DESK_LLM_RETRY_BASE_MS);
+  if (maxRetries === undefined && baseDelayMs === undefined) return undefined;
+  return {
+    ...(maxRetries !== undefined ? { maxRetries } : {}),
+    ...(baseDelayMs !== undefined ? { baseDelayMs } : {}),
+  };
+}
+
 export function computeLlmStreamRetryDelayMs(
   attemptIndex: number,
   policy?: LlmStreamRetryPolicy,

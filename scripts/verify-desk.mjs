@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { withFullTestLock } from "./verify/fifo-test-lock.mjs";
 import { parseCaseSelection, resolveConcurrency, runChildPool } from "./verify/parallel-pool.mjs";
 
 const casesDir = new URL("./verify/cases/", import.meta.url);
@@ -64,21 +65,28 @@ try {
   const selected = parseCaseSelection(values.case, cases, "case");
   const concurrency = resolveConcurrency(values.concurrency, selected.length, 6);
 
-  if (selected.length === 1 || concurrency === 1) {
-    for (const name of selected) {
-      await runCaseInProcess(name);
+  const executeSelected = async () => {
+    if (selected.length === 1 || concurrency === 1) {
+      for (const name of selected) {
+        await runCaseInProcess(name);
+      }
+    } else {
+      await runChildPool({
+        items: selected,
+        priorityFirst: HEAVY_CASES_FIRST,
+        concurrency,
+        buildSpawnSpec: (name) => ({
+          command: process.execPath,
+          args: [selfPath, "--worker", "--case", name],
+          cwd: rootDir,
+        }),
+      });
     }
+  };
+  if (!values.worker && values.case === undefined) {
+    await withFullTestLock("verify-desk:full", executeSelected);
   } else {
-    await runChildPool({
-      items: selected,
-      priorityFirst: HEAVY_CASES_FIRST,
-      concurrency,
-      buildSpawnSpec: (name) => ({
-        command: process.execPath,
-        args: [selfPath, "--worker", "--case", name],
-        cwd: rootDir,
-      }),
-    });
+    await executeSelected();
   }
 
   if (!values.worker && selected.length > 1) {

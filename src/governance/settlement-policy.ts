@@ -1,15 +1,21 @@
 import type { AgentType, VerificationStatus, WorkerReceiptStatus } from "../contracts/index.js";
 import {
+  classifyVerificationCommand,
   type FailureVerificationEvidenceInput,
   hasExecutableOrConfigChanges,
   isProseOnlyPath,
   isSubstantiveVerificationCommand,
   resolveFailureVerificationFields,
   resolveVerificationOutcome,
+  type VerificationCommandClassification,
   type VerificationOutcomeResult,
 } from "./verification-outcome.js";
 
-export type { FailureVerificationEvidenceInput, VerificationOutcomeResult };
+export type {
+  FailureVerificationEvidenceInput,
+  VerificationCommandClassification,
+  VerificationOutcomeResult,
+};
 
 export const DEFAULT_VERIFICATION_RETRY_BUDGET = 2;
 export const MAX_VERIFICATION_RETRY_BUDGET = 3;
@@ -164,6 +170,7 @@ export const SettlementPolicy = Object.freeze({
   isProseOnlyPath,
   hasExecutableOrConfigChanges,
   isSubstantiveVerificationCommand,
+  classifyVerificationCommand,
   resolveVerificationOutcome,
   resolveFailureVerificationFields,
   evaluateEmpiricalFollowUp,

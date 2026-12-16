@@ -62,6 +62,31 @@ function backfillScriptRunsTreeSha(
   });
 }
 
+function resolveExecutionRootDir(prepared: PreparedRoleTurn, topic: Topic): string | null {
+  return prepared.toolSpec.plane === "data"
+    ? (prepared.toolSpec.executionRootDir ?? topic.workspacePath)
+    : topic.workspacePath;
+}
+
+function collectPriorTreeMatchedRuns(
+  turn: EngineTurnDescriptor,
+  worker: WorkerSession,
+  currentTreeSha256: string | null,
+  replayReceipts: readonly ToolReceiptReplayRow[],
+): ObservedScriptRun[] {
+  if (!currentTreeSha256) return [];
+  const last = worker.lastReceipt;
+  const shouldCarry =
+    Boolean(turn.empiricalFollowUpAttempt) ||
+    Boolean(last && (last.status !== "done" || last.treeVerified === false));
+  if (!shouldCarry) return [];
+  return replayReceipts
+    .map(parseScriptRunFromReceipt)
+    .filter(
+      (r): r is ObservedScriptRun => r !== null && r.postExecTreeSha256 === currentTreeSha256,
+    );
+}
+
 export function prepareTurnEmpiricalEvidence(params: {
   readonly turn: EngineTurnDescriptor;
   readonly prepared: PreparedRoleTurn;
@@ -74,32 +99,40 @@ export function prepareTurnEmpiricalEvidence(params: {
   readonly workspaceCurrentManifest: Record<string, WorkspaceManifestEntry> | null;
 } {
   const { turn, prepared, topic, worker, execResult, effectiveAsk } = params;
+  const execRoot = resolveExecutionRootDir(prepared, topic);
+  const execManifest = isBoundWorkspaceDir(execRoot) ? scanWorkspaceManifest(execRoot) : null;
+  const currentTreeSha256 = execManifest ? computeManifestTreeSha256(execManifest) : null;
+  const workspaceCurrentManifest = execRoot === topic.workspacePath ? execManifest : null;
+  const baseManifest = prepared.internalState.baselineManifest;
+  const diskDiffPaths =
+    baseManifest && workspaceCurrentManifest
+      ? diffManifests(baseManifest, workspaceCurrentManifest).map((f) => f.path)
+      : [];
+  const last = worker.lastReceipt;
   const priorUnverifiedFiles =
-    turn.ownerKind === "secretary" &&
-    worker.lastReceipt?.verificationStatus === "unverified" &&
-    worker.lastReceipt.unverified
-      ? (worker.lastReceipt.changedFiles ?? [])
+    turn.ownerKind === "secretary" && last?.verificationStatus === "unverified" && last.unverified
+      ? (last.changedFiles ?? [])
       : [];
   const combinedEvidenceFiles = [
     ...new Set([
       ...(turn.carriedChangedFiles ?? []),
       ...priorUnverifiedFiles,
       ...execResult.evidence.changedFiles,
+      ...diskDiffPaths,
     ]),
   ].slice(0, 32);
 
-  const execRoot =
-    prepared.toolSpec.plane === "data" && prepared.toolSpec.executionRootDir
-      ? prepared.toolSpec.executionRootDir
-      : topic.workspacePath;
-  const execManifest = isBoundWorkspaceDir(execRoot) ? scanWorkspaceManifest(execRoot) : null;
-  const currentTreeSha256 = execManifest ? computeManifestTreeSha256(execManifest) : null;
-  const scriptRuns = backfillScriptRunsTreeSha(
+  const liveRuns = backfillScriptRunsTreeSha(
     execResult.evidence.scriptRuns,
     execResult.toolExecutions,
   );
-  const workspaceCurrentManifest =
-    execManifest && execRoot === topic.workspacePath ? execManifest : null;
+  const priorRuns = collectPriorTreeMatchedRuns(
+    turn,
+    worker,
+    currentTreeSha256,
+    prepared.replayReceipts,
+  );
+  const scriptRuns = priorRuns.length > 0 ? [...priorRuns, ...(liveRuns ?? [])] : liveRuns;
 
   return {
     workspaceCurrentManifest,
@@ -117,7 +150,10 @@ function parseScriptArgsFromReceipt(
   row: ToolReceiptReplayRow,
 ): { command: string; args?: string[] } | null {
   try {
-    const parsed = JSON.parse(row.argsJson) as { command?: unknown; args?: unknown };
+    const parsed = JSON.parse(row.argsJson) as {
+      command?: unknown;
+      args?: unknown;
+    };
     const command = typeof parsed.command === "string" ? parsed.command.trim() : "";
     if (!command) return null;
     const args = Array.isArray(parsed.args)
@@ -364,6 +400,31 @@ export {
   type ScoutHandoffTopicAllowance,
 } from "./scout-handoff.js";
 
+function reverifyReceiptAgainstHostTreeReadOnly(
+  prepared: PreparedRoleTurn,
+  topic: Topic,
+  receipt: WorkerReceipt,
+): WorkerReceipt {
+  if (receipt.treeVerified !== true) return receipt;
+  const execRoot =
+    prepared.toolSpec.plane === "data" && prepared.toolSpec.executionRootDir
+      ? prepared.toolSpec.executionRootDir
+      : topic.workspacePath;
+  const hostSha = isBoundWorkspaceDir(execRoot)
+    ? computeManifestTreeSha256(scanWorkspaceManifest(execRoot))
+    : null;
+  if (hostSha && receipt.verifiedTreeSha256 === hostSha) {
+    return receipt;
+  }
+  const { verifiedTreeSha256: _dropSha, ...rest } = receipt;
+  return workerReceiptSchema.parse({
+    ...rest,
+    verificationStatus: "unverified",
+    treeVerified: false,
+    unverified: "宿主只读复核工作树哈希不一致，当前工作树未经末次写后复验",
+  });
+}
+
 export function resolveEmpiricalSettlementOutcome(params: {
   readonly ctx: DeskRuntimeContext;
   readonly turn: EngineTurnDescriptor;
@@ -382,6 +443,20 @@ export function resolveEmpiricalSettlementOutcome(params: {
   readonly retryBudget: number;
 } {
   let { finalReceipt, preparedCompletion } = params;
+  const reverifiedReceipt = reverifyReceiptAgainstHostTreeReadOnly(
+    params.prepared,
+    params.topic,
+    finalReceipt,
+  );
+  if (reverifiedReceipt !== finalReceipt) {
+    finalReceipt = reverifiedReceipt;
+    if (preparedCompletion) {
+      preparedCompletion = {
+        ...preparedCompletion,
+        enrichedReceipt: finalReceipt,
+      };
+    }
+  }
   const followUp = evaluateDataTurnEmpiricalFollowUp({
     ctx: params.ctx,
     turn: params.turn,
@@ -436,7 +511,11 @@ export function resolveEmpiricalSettlementOutcome(params: {
 
 export function formatTodosSignature(
   todos:
-    | ReadonlyArray<{ readonly id: string; readonly status: string; readonly text: string }>
+    | ReadonlyArray<{
+        readonly id: string;
+        readonly status: string;
+        readonly text: string;
+      }>
     | undefined,
 ): string {
   if (!todos || todos.length === 0) return "";
@@ -447,7 +526,11 @@ export function resolveInitialUnfinishedTodosSig(
   sessionKind: string,
   clearedCompletedTodos: boolean,
   todos:
-    | ReadonlyArray<{ readonly id: string; readonly status: string; readonly text: string }>
+    | ReadonlyArray<{
+        readonly id: string;
+        readonly status: string;
+        readonly text: string;
+      }>
     | undefined,
 ): string {
   if (sessionKind !== "coworker" || clearedCompletedTodos) return "";
