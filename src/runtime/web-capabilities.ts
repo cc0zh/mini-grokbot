@@ -242,6 +242,20 @@ async function fetchViaDeepSeek(
   }
 }
 
+function withConfiguredEndpointLoopbackOrigin(
+  endpoint: string,
+  guardBase: WebFetchGuardOptions,
+): WebFetchGuardOptions {
+  try {
+    const origin = new URL(endpoint.trim()).origin;
+    const merged = new Set(guardBase.allowedLoopbackOriginsForTesting);
+    merged.add(origin);
+    return { ...guardBase, allowedLoopbackOriginsForTesting: merged };
+  } catch {
+    return guardBase;
+  }
+}
+
 async function executeCustomWebSearch(
   query: string,
   customEndpoint: string,
@@ -250,7 +264,7 @@ async function executeCustomWebSearch(
 ): Promise<WebSearchResponse | WebCapabilityFailure> {
   try {
     const { response } = await guardedWebFetch(customEndpoint, {
-      ...guardBase,
+      ...withConfiguredEndpointLoopbackOrigin(customEndpoint, guardBase),
       headers: {
         Accept: "text/html,application/json",
         "User-Agent": DEFAULT_WEB_USER_AGENT,

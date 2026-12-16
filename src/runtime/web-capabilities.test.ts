@@ -42,6 +42,13 @@ describe("web-capabilities", () => {
         res.end();
         return;
       }
+      if (u.pathname === "/custom-ok") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          '<html><body><a class="result__a" href="https://sqlite.org/wal.html">SQLite WAL</a></body></html>',
+        );
+        return;
+      }
       if (u.pathname === "/exa-503") {
         res.writeHead(503, { "Content-Type": "text/plain" });
         res.end("upstream unavailable");
@@ -62,10 +69,22 @@ describe("web-capabilities", () => {
     const allowedOrigins = new Set([`http://127.0.0.1:${gatewayPort}`]);
 
     try {
-      // 1. Custom WEB_SEARCH_ENDPOINT redirecting 302 -> private trap must fail closed
+      // 1a. Operator-configured local loopback WEB_SEARCH_ENDPOINT works on its own origin, while webFetch to that same loopback origin remains blocked
+      const localCustomOk = createWebCapabilityProvider(
+        { WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-ok` },
+        { retryDelayMs: 0 },
+      );
+      const okSearch = await localCustomOk.webSearch("local searxng");
+      expect(okSearch.ok).toBe(true);
+      const untrustedFetchToSameOrigin = await localCustomOk.webFetch(
+        `http://127.0.0.1:${gatewayPort}/custom-ok`,
+      );
+      expect(untrustedFetchToSameOrigin).toEqual({ ok: false, code: "blocked_ip" });
+
+      // 1b. Custom WEB_SEARCH_ENDPOINT redirecting 302 -> another loopback/private trap must fail closed
       const customProvider = createWebCapabilityProvider(
         { WEB_SEARCH_ENDPOINT: `http://127.0.0.1:${gatewayPort}/custom-redirect` },
-        { allowedLoopbackOriginsForTesting: allowedOrigins, retryDelayMs: 0 },
+        { retryDelayMs: 0 },
       );
       const customRes = await customProvider.webSearch("ssrf via custom endpoint");
       expect(customRes.ok).toBe(false);

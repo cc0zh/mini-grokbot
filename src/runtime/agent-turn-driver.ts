@@ -54,7 +54,11 @@ import {
   runTappedWebSearch,
   wrapStreamFnWithTraceTap,
 } from "./trace-tap.js";
-import { createWebCapabilityProvider, type WebCapabilityProvider } from "./web-capabilities.js";
+import {
+  createWebCapabilityProvider,
+  type WebCapabilityProvider,
+  type WebCapabilityProviderOptions,
+} from "./web-capabilities.js";
 
 export { runSessionLoop };
 
@@ -458,14 +462,16 @@ export function createAgentTurnDriver({
   workspaceHooks,
   attachmentCas,
   externalTape,
+  webCapabilityOptions,
 }: {
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
   workspaceHooks?: WorkspaceToolHooks;
   attachmentCas?: AttachmentCasPort;
   externalTape?: ExternalTapeResolver;
+  webCapabilityOptions?: WebCapabilityProviderOptions;
 }): AgentTurnDriver {
-  const webProvider = createWebCapabilityProvider(env);
+  const webProvider = createWebCapabilityProvider(env, webCapabilityOptions);
   let paidLlmCalls = 0;
 
   async function resolveLiveModel(options?: {
