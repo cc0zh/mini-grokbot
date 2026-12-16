@@ -384,6 +384,7 @@ interface StepInspection {
 
 interface ReusableMemoryDb {
   readonly db: ReturnType<typeof openDatabase>;
+  countQueuedHumanTurns(tid: string): number;
   resetClean(): void;
   close(): void;
 }
@@ -396,8 +397,15 @@ function createReusableMemoryDb(): ReusableMemoryDb {
     )
     .all() as Array<{ name: string }>;
   const clearStatements = rows.map((r) => db.prepare(`DELETE FROM "${r.name}"`));
+  const countQueuedStmt = db.prepare(
+    "SELECT COUNT(*) AS cnt FROM session_mailbox WHERE target_thread_id = ? AND signal_kind = 'human_turn'",
+  );
   return {
     db,
+    countQueuedHumanTurns(tid: string): number {
+      const row = countQueuedStmt.get(tid) as { cnt?: number } | undefined;
+      return Number(row?.cnt ?? 0);
+    },
     resetClean() {
       db.exec("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;");
       for (const stmt of clearStatements) {
@@ -422,15 +430,7 @@ async function runReplaySession(
   clock.install();
   reusableDb.resetClean();
   const { db } = reusableDb;
-
-  const countQueuedHumanTurns = (tid: string): number => {
-    const row = db
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM session_mailbox WHERE target_thread_id = ? AND signal_kind = 'human_turn'",
-      )
-      .get(tid) as { cnt?: number } | undefined;
-    return Number(row?.cnt ?? 0);
-  };
+  const countQueuedHumanTurns = (tid: string): number => reusableDb.countQueuedHumanTurns(tid);
 
   const threadByAlias = new Map<string, string>([["secretary", "secretary"]]);
   const aliasByThread = new Map<string, string>([["secretary", "secretary"]]);
@@ -812,7 +812,7 @@ async function runReplaySession(
       return null;
     };
 
-    const checkDeterminismAtPrefix = (prefixKey: string): void => {
+    const checkDeterminismAtPrefix = (prefixKey: string): string => {
       const sig = computeSignature();
       const expected = knownNodeSignatures.get(prefixKey);
       if (expected !== undefined && expected !== sig) {
@@ -821,10 +821,12 @@ async function runReplaySession(
         );
       }
       knownNodeSignatures.set(prefixKey, sig);
+      return sig;
     };
 
+    let initSig: string | null = null;
     if (trace.length === 0) {
-      checkDeterminismAtPrefix("");
+      initSig = checkDeterminismAtPrefix("");
     }
 
     const prefixLabels: string[] = [];
@@ -839,10 +841,10 @@ async function runReplaySession(
       prefixLabels.push(formatActionLabel(act));
     }
 
-    if (trace.length > 0) {
-      checkDeterminismAtPrefix(prefixLabels.join(" >> "));
-    }
-    const finalSig = computeSignature();
+    const finalSig =
+      trace.length > 0
+        ? checkDeterminismAtPrefix(prefixLabels.join(" >> "))
+        : (initSig ?? computeSignature());
     const finalViolation = checkViolation();
     const actions = finalViolation ? [] : buildCandidateActions(desk, clock, harness);
     return { signature: finalSig, violation: finalViolation, actions };

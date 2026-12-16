@@ -197,11 +197,17 @@ describe("state/workspace-fs & workspace-query invariants", () => {
       const h2 = hashFileCached(target, 14, 1001);
       expect(h2).toBe(sha256("v2-body-longer"));
 
-      // Push > 4100 synthetic keys through hashFileCached to exercise LRU cap (4096) without error
+      // Push > 4100 distinct unnormalized path keys through hashFileCached via 65 empty subdirs to exercise 4096 LRU eviction cleanly
+      for (let d = 0; d < 65; d += 1) {
+        mkdirSync(join(root, `d${d}`));
+      }
+      const expectedH2 = sha256("v2-body-longer");
       for (let i = 0; i < 4105; i += 1) {
-        writeFileSync(target, `lru-${i}`, "utf8");
-        const digest = hashFileCached(target, `lru-${i}`.length, 2000 + i);
-        if (i === 4104) expect(digest).toBe(sha256("lru-4104"));
+        const hi = Math.floor(i / 64);
+        const lo = i % 64;
+        const distinctPath = `${root}/d${hi}/../d${lo}/../a.txt`;
+        const digest = hashFileCached(distinctPath, 14, 2000 + i);
+        if (i === 4104) expect(digest).toBe(expectedH2);
       }
 
       writeFileSync(join(root, "table.csv"), "col1,col2\n1,2\n", "utf8");

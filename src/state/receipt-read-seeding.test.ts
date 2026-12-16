@@ -59,7 +59,7 @@ function withWorkspaceStore<T>(
   const dir = mkdtempSync(path.join(tmpdir(), "mgb-read-seeding-"));
   const wsDir = path.join(dir, "ws");
   mkdirSync(path.join(wsDir, "src"), { recursive: true });
-  const db = openDatabase(path.join(dir, "desk.sqlite"));
+  const db = openDatabase(":memory:");
   const store = new DeskStore(db, dir);
   try {
     const topic = store.createTopic({
@@ -314,9 +314,26 @@ describe("receipt-read-seeding", () => {
     );
     const fullText = sourceLines.join("\n");
 
-    const checkSequence = (ops: readonly ReadOp[]): boolean =>
-      withWorkspaceStore(({ wsDir, store, threadId, runId }) => {
-        writeFileSync(path.join(wsDir, "src", "prop.ts"), fullText, "utf8");
+    withWorkspaceStore(({ wsDir, store, threadId: baseThreadId, runId: initRunId }) => {
+      store.completeRun({ threadId: baseThreadId, runId: initRunId, replyText: "init" });
+      const topicId = store.getWorkerSession(baseThreadId)?.topicId ?? "";
+      writeFileSync(path.join(wsDir, "src", "prop.ts"), fullText, "utf8");
+      let seqRun = 0;
+
+      const checkSequence = (ops: readonly ReadOp[]): boolean => {
+        seqRun += 1;
+        const trialWorker = store.createWorkerSession({
+          topicId,
+          name: `Prop-${seqRun}`,
+          sessionKind: "coworker",
+        });
+        const threadId = trialWorker.id;
+        const { runId } = store.startRun({
+          threadId,
+          submissionId: `prop-sub-${seqRun}`,
+          userText: `prop-trial-${seqRun}`,
+          ownerKind: "human",
+        });
         const executions = ops.map((op, idx) =>
           makeRealReadCapture(
             wsDir,
@@ -336,21 +353,17 @@ describe("receipt-read-seeding", () => {
           workspacePath: wsDir,
           executions,
         });
+        store.completeRun({ threadId, runId, replyText: "ok" });
 
         const expectedUnion = new Set<number>();
-        for (const op of ops) {
-          const res = readWorkspaceFileRange(
-            wsDir,
-            "src/prop.ts",
-            op.offset === undefined && op.limit === undefined
-              ? undefined
-              : {
-                  ...(op.offset !== undefined ? { offset: op.offset } : {}),
-                  ...(op.limit !== undefined ? { limit: op.limit } : {}),
-                },
-          );
-          if (res.ok && res.endLine >= res.startLine && res.endLine > 0) {
-            for (let ln = res.startLine; ln <= res.endLine; ln += 1) {
+        for (const cap of executions) {
+          const parsed = JSON.parse(cap.rawOutput) as {
+            ok: boolean;
+            startLine: number;
+            endLine: number;
+          };
+          if (parsed.ok && parsed.endLine >= parsed.startLine && parsed.endLine > 0) {
+            for (let ln = parsed.startLine; ln <= parsed.endLine; ln += 1) {
               expectedUnion.add(ln);
             }
           }
@@ -381,40 +394,41 @@ describe("receipt-read-seeding", () => {
           if (!actualUnion.has(ln)) return false;
         }
         return true;
-      });
+      };
 
-    for (let trial = 0; trial < 32; trial += 1) {
-      const opCount = 2 + Math.floor(rng() * 6);
-      const ops: ReadOp[] = [];
-      for (let k = 0; k < opCount; k += 1) {
-        const mode = rng();
-        if (mode < 0.22) {
-          // Default implicit read (no offset/limit -> L1..200 truncated!)
-          ops.push({});
-        } else if (mode < 0.65) {
-          // Paginated / overlapping window
-          const offset = 1 + Math.floor(rng() * (totalFileLines - 10));
-          const limit = 8 + Math.floor(rng() * 195);
-          ops.push({ offset, limit });
-        } else {
-          // Adjacent overlap with previous read if present
-          const prev = ops.at(-1);
-          const baseStart = prev?.offset ?? 1;
-          const baseLen = prev?.limit ?? 200;
-          const overlap = 1 + Math.floor(rng() * 25);
-          const offset = Math.max(1, Math.min(totalFileLines, baseStart + baseLen - overlap));
-          const limit = 15 + Math.floor(rng() * 160);
-          ops.push({ offset, limit });
+      for (let trial = 0; trial < 32; trial += 1) {
+        const opCount = 2 + Math.floor(rng() * 6);
+        const ops: ReadOp[] = [];
+        for (let k = 0; k < opCount; k += 1) {
+          const mode = rng();
+          if (mode < 0.22) {
+            // Default implicit read (no offset/limit -> L1..200 truncated!)
+            ops.push({});
+          } else if (mode < 0.65) {
+            // Paginated / overlapping window
+            const offset = 1 + Math.floor(rng() * (totalFileLines - 10));
+            const limit = 8 + Math.floor(rng() * 195);
+            ops.push({ offset, limit });
+          } else {
+            // Adjacent overlap with previous read if present
+            const prev = ops.at(-1);
+            const baseStart = prev?.offset ?? 1;
+            const baseLen = prev?.limit ?? 200;
+            const overlap = 1 + Math.floor(rng() * 25);
+            const offset = Math.max(1, Math.min(totalFileLines, baseStart + baseLen - overlap));
+            const limit = 15 + Math.floor(rng() * 160);
+            ops.push({ offset, limit });
+          }
+        }
+
+        if (!checkSequence(ops)) {
+          const shrunk = shrinkReadOps(ops, (cand) => !checkSequence(cand));
+          throw new Error(
+            `Random pagination/overlap invariant failed on trial ${trial}; shrunk minimal counterexample (${shrunk.length} ops): ${JSON.stringify(shrunk)}`,
+          );
         }
       }
-
-      if (!checkSequence(ops)) {
-        const shrunk = shrinkReadOps(ops, (cand) => !checkSequence(cand));
-        throw new Error(
-          `Random pagination/overlap invariant failed on trial ${trial}; shrunk minimal counterexample (${shrunk.length} ops): ${JSON.stringify(shrunk)}`,
-        );
-      }
-    }
+    });
   });
 
   it("preserves SHA-256 verification, timeline isolation, preview unwrap, grep fallback, written-file seeding, and budget head-trimming", () => {

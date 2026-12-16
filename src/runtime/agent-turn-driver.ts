@@ -36,6 +36,7 @@ import {
   SECRETARY_SYSTEM_PROMPT,
   WORKER_SYSTEM_PROMPT,
 } from "./desk-context.js";
+import { resolveLlmStreamRetryPolicyFromEnv } from "./llm-stream-retry.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "./model-config.js";
 import { runSessionLoop } from "./session-loop.js";
 import {
@@ -557,6 +558,7 @@ export function createAgentTurnDriver({
           signal: request.signal,
           maxLlmTurns: 1,
           maxToolCalls: 0,
+          retryPolicy: resolveLlmStreamRetryPolicyFromEnv(env),
         });
         if (loopResult.status === "aborted" || loopResult.status === "error") {
           const msg = loopResult.errorMessage ?? loopResult.status;
@@ -664,6 +666,7 @@ export function createAgentTurnDriver({
           ? (cap: ToolExecutionCapture) => request.onToolExecution?.(enrichSingleToolExecution(cap))
           : undefined,
         traceCollector: request.traceCollector,
+        retryPolicy: resolveLlmStreamRetryPolicyFromEnv(env),
       });
 
       const promptSpec = request.promptSpec;

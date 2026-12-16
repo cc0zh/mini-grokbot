@@ -171,6 +171,7 @@ describe("llm-stream-retry & trace-tap", () => {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
+          "x-should-retry": "false",
         });
         res.write(
           `data: ${JSON.stringify({
@@ -191,7 +192,7 @@ describe("llm-stream-retry & trace-tap", () => {
         return;
       }
       if (attempt === 2) {
-        res.writeHead(502, { "Content-Type": "text/plain" });
+        res.writeHead(502, { "Content-Type": "text/plain", "x-should-retry": "false" });
         res.end("502 Bad Gateway");
         return;
       }

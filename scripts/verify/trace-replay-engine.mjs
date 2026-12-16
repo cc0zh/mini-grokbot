@@ -22,10 +22,12 @@ let cachedCreateService = null;
 
 async function resolveCreateService() {
   if (cachedCreateService) return cachedCreateService;
+  const srcTarget = ["../..", "src", "transport", "service.ts"].join("/");
+  const distTarget = ["../..", "dist", "transport", "service.js"].join("/");
   try {
-    ({ createService: cachedCreateService } = await import("../../src/transport/service.ts"));
+    ({ createService: cachedCreateService } = await import(srcTarget));
   } catch {
-    ({ createService: cachedCreateService } = await import("../../dist/transport/service.js"));
+    ({ createService: cachedCreateService } = await import(distTarget));
   }
   return cachedCreateService;
 }
@@ -277,7 +279,12 @@ function substituteReplayPlaceholders(rawText, workspaceDir) {
   return rawText.replaceAll("{{LAST_SPILLED_OUTPUT_PATH}}", latestRel);
 }
 
-async function settleLoopbackWire() {
+async function settleLoopbackWire(fastVirtual = false) {
+  if (fastVirtual) {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    return;
+  }
   await rawDelay(LOOPBACK_IO_SETTLE_MS);
 }
 

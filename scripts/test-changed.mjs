@@ -5,11 +5,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const VITEST_CLI = path.join(ROOT, "node_modules", "vitest", "vitest.mjs");
 const RUN_VITEST_FULL = path.join(ROOT, "scripts", "run-vitest.mjs");
 const FULL_SUITE_RE = /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json|vitest\.config\.ts)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
+const VITEST_TEST_RE = /^(?:src|scripts)\/.*\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
+const ISOLATED_TEST_RE = /\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
+const FORMAL_TEST_RE = /\.formal\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
+const REL_IMPORT_RE = /(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.[^"']+)["']/g;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
+const codeTextCache = new Map();
 
 const toPosixList = (raw) =>
   raw
@@ -24,7 +28,13 @@ const git = (...args) =>
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 
-const sha256File = (absPath) => createHash("sha256").update(readFileSync(absPath)).digest("hex");
+function sha256AndCacheFile(rel, absPath, cacheText = false) {
+  const buf = readFileSync(absPath);
+  if (cacheText && CODE_OR_TEST_RE.test(rel) && !/\.d\.[cm]?ts$/.test(rel)) {
+    codeTextCache.set(rel, buf.toString("utf8"));
+  }
+  return createHash("sha256").update(buf).digest("hex");
+}
 
 function scanSandboxFiles(rootDir) {
   const files = new Map();
@@ -35,11 +45,15 @@ function scanSandboxFiles(rootDir) {
       if (IGNORED.has(name) || name.endsWith(".traces")) continue;
       const full = path.join(dirAbs, name);
       const rel = prefix ? `${prefix}/${name}` : name;
-      const st = statSync(full, { throwIfNoEntry: false });
-      if (!st) continue;
-      if (st.isDirectory()) walk(full, rel);
-      else if (st.isFile() && !/\.sqlite(?:-wal|-shm|-journal)?$/i.test(name) && name !== ".env") {
-        files.set(rel, { abs: full, size: st.size });
+      if (dirent.isDirectory()) {
+        walk(full, rel);
+      } else if (
+        dirent.isFile() &&
+        !/\.sqlite(?:-wal|-shm|-journal)?$/i.test(name) &&
+        name !== ".env"
+      ) {
+        const st = statSync(full, { throwIfNoEntry: false });
+        if (st) files.set(rel, { abs: full, size: st.size });
       }
     }
   };
@@ -52,7 +66,9 @@ function diffAgainstBaselineManifest(baseManifest) {
   const changed = new Set();
   for (const [rel, cur] of current.entries()) {
     const base = baseManifest[rel];
-    if (!base || base.size !== cur.size || sha256File(cur.abs) !== base.sha256) changed.add(rel);
+    if (!base || base.size !== cur.size || sha256AndCacheFile(rel, cur.abs, true) !== base.sha256) {
+      changed.add(rel);
+    }
   }
   for (const rel of Object.keys(baseManifest)) {
     if (!current.has(rel)) changed.add(rel);
@@ -77,7 +93,7 @@ function collectCowSandboxChangedFiles() {
     const originRoot = path.dirname(realpathSync(nmPath));
     const baseManifest = {};
     for (const [rel, info] of scanSandboxFiles(originRoot).entries()) {
-      baseManifest[rel] = { size: info.size, sha256: sha256File(info.abs) };
+      baseManifest[rel] = { size: info.size, sha256: sha256AndCacheFile(rel, info.abs, false) };
     }
     return {
       label: "cow_isolated (linked workspace origin)",
@@ -125,8 +141,102 @@ function collectGitChangedFiles(baseArg) {
   return { ...resolveBranchFallback(), fallback: null };
 }
 
+function resolveRelativeModule(fromRel, spec, knownCodeSet) {
+  const fromDir = path.posix.dirname(fromRel);
+  const joined = path.posix.normalize(path.posix.join(fromDir, spec));
+  const stripped = joined.replace(/\.(?:[cm]?js|[cm]?ts|tsx|jsx)$/, "");
+  for (const cand of [
+    joined,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mjs`,
+    `${stripped}.js`,
+    `${stripped}/index.ts`,
+    `${stripped}/index.tsx`,
+    `${stripped}/index.mjs`,
+  ]) {
+    if (knownCodeSet.has(cand)) return cand;
+  }
+  return null;
+}
+
+function resolveAffectedVitestFiles(targets, { fullClosure }) {
+  const codeFiles = [];
+  for (const top of ["src", "scripts"]) {
+    const topAbs = path.join(ROOT, top);
+    if (!existsSync(topAbs)) continue;
+    const walk = (dirAbs, prefix) => {
+      for (const d of readdirSync(dirAbs, { withFileTypes: true })) {
+        if (d.isSymbolicLink() || IGNORED.has(d.name)) continue;
+        const full = path.join(dirAbs, d.name);
+        const rel = `${prefix}/${d.name}`;
+        if (d.isDirectory()) walk(full, rel);
+        else if (d.isFile() && CODE_OR_TEST_RE.test(d.name) && !/\.d\.[cm]?ts$/.test(d.name)) {
+          codeFiles.push(rel);
+        }
+      }
+    };
+    walk(topAbs, top);
+  }
+  const knownCodeSet = new Set(codeFiles);
+  const reverseDeps = new Map();
+  for (const rel of codeFiles) {
+    const src = codeTextCache.get(rel) ?? readFileSync(path.join(ROOT, rel), "utf8");
+    for (const m of src.matchAll(REL_IMPORT_RE)) {
+      const dep = resolveRelativeModule(rel, m[1], knownCodeSet);
+      if (!dep) continue;
+      let importers = reverseDeps.get(dep);
+      if (!importers) {
+        importers = new Set();
+        reverseDeps.set(dep, importers);
+      }
+      importers.add(rel);
+    }
+  }
+  codeTextCache.clear();
+
+  const planeOf = (rel) => (rel.startsWith("src/") ? rel.split("/")[1] : "scripts");
+  const isBarrel = (rel) => /(?:^|\/)index\.(?:[cm]?[jt]sx?)$/.test(rel);
+  const targetPlanes = new Set(targets.map(planeOf));
+
+  // 0-1 BFS so barrel re-exports (index.ts) add 0 hop distance
+  const distByNode = new Map();
+  const deque = [];
+  for (const t of targets) {
+    distByNode.set(t, 0);
+    deque.push(t);
+  }
+  while (deque.length > 0) {
+    const cur = deque.shift();
+    const curDist = distByNode.get(cur);
+    for (const importer of reverseDeps.get(cur) ?? []) {
+      const step = isBarrel(importer) ? 0 : 1;
+      const candDist = curDist + step;
+      const prev = distByNode.get(importer);
+      if (prev === undefined || candDist < prev) {
+        distByNode.set(importer, candDist);
+        if (step === 0) deque.unshift(importer);
+        else deque.push(importer);
+      }
+    }
+  }
+
+  const affected = [];
+  for (const [rel, dist] of distByNode.entries()) {
+    if (!VITEST_TEST_RE.test(rel)) continue;
+    if (!fullClosure) {
+      if (FORMAL_TEST_RE.test(rel) && dist > 1) continue;
+      const samePlane = targetPlanes.has(planeOf(rel));
+      if (!samePlane && dist > 2) continue;
+    }
+    affected.push(rel);
+  }
+  return affected.sort();
+}
+
 function classifyPlan(files) {
-  const isCode = (f) => CODE_OR_TEST_RE.test(f) && !f.startsWith("dist/");
+  const isCode = (f) =>
+    CODE_OR_TEST_RE.test(f) && !f.startsWith("dist/") && !/\.d\.[cm]?ts$/.test(f);
   const fullReason =
     files.find((f) => FULL_SUITE_RE.test(f)) ??
     files.find((f) => isCode(f) && !existsSync(path.join(ROOT, f)));
@@ -172,11 +282,31 @@ if (plan.targets.length === 0) {
   console.log("[test:changed] 未检测到受影响的代码或测试文件，跳过执行。");
   process.exit(0);
 }
-console.log(`[test:changed] Vitest 模块图增量定位（${plan.targets.length} 个目标文件）`);
-if (dry) process.exit(0);
-const res = spawnSync(
-  process.execPath,
-  [VITEST_CLI, "related", "--run", "--passWithNoTests", "--root", ROOT, ...plan.targets],
-  { cwd: ROOT, stdio: "inherit" },
+
+const affectedTests = resolveAffectedVitestFiles(plan.targets, { fullClosure: Boolean(baseArg) });
+if (affectedTests.length === 0) {
+  console.log("[test:changed] 模块导入图未命中受影响的 Vitest 测试文件，跳过执行。");
+  process.exit(0);
+}
+console.log(
+  `[test:changed] 模块图命中 ${affectedTests.length} 个测试文件（源自 ${plan.targets.length} 个改动模块）`,
 );
-process.exit(res.status ?? 1);
+for (const tf of affectedTests.slice(0, 12)) console.log(`  * ${tf}`);
+if (dry) process.exit(0);
+
+const hasUnit = affectedTests.some((tf) => !ISOLATED_TEST_RE.test(tf));
+const hasIsolated = affectedTests.some((tf) => ISOLATED_TEST_RE.test(tf));
+const projectFilter =
+  hasUnit && !hasIsolated ? ["unit"] : hasIsolated && !hasUnit ? ["isolated"] : undefined;
+
+const { startVitest } = await import("vitest/node");
+const ctx = await startVitest("test", affectedTests, {
+  run: true,
+  passWithNoTests: true,
+  root: ROOT,
+  maxWorkers: baseArg ? undefined : Math.min(2, affectedTests.length),
+  ...(projectFilter ? { project: projectFilter } : {}),
+});
+const failed = !ctx || ctx.state.getCountOfFailedTests() > 0 || process.exitCode === 1;
+await ctx?.close();
+process.exit(failed ? 1 : 0);
