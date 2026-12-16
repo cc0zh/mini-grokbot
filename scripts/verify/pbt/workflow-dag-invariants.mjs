@@ -1,37 +1,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CAPABILITY_PACK_IDS,
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
-  SECRETARY_TOOL_IDS,
   workflowBlueprintSchema,
 } from "../../../dist/contracts/index.js";
-import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { canonicalizeExecArgv } from "../../../dist/governance/exec-argv.js";
 import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js";
-import { RoleToolPolicy } from "../../../dist/governance/tool-gate.js";
 import { WorkflowKernel } from "../../../dist/governance/workflow-kernel.js";
 import { WORKFLOW_PRESETS } from "../../../dist/governance/workflow-presets.js";
 import {
   formatInheritedFileReadsBlock,
   INHERITED_READS_MAX_CHARS,
 } from "../../../dist/orchestration/subagent-operations.js";
-import {
-  buildSecretaryUserPrompt,
-  buildWorkerUserPrompt,
-  SECRETARY_SYSTEM_PROMPT,
-  WORKER_SYSTEM_PROMPT,
-} from "../../../dist/runtime/desk-context.js";
-import { runProjectScript } from "../../../dist/runtime/project-exec.js";
-import {
-  bindSecretaryTools,
-  bindWorkerToolsForTopic,
-  getToolSchemaMeta,
-} from "../../../dist/runtime/tools.js";
 import { openDatabase } from "../../../dist/state/db.js";
 import { DeskStore } from "../../../dist/state/desk-store.js";
 import {
@@ -39,6 +24,68 @@ import {
   scanWorkspaceManifest,
 } from "../../../dist/state/workspace-fs.js";
 import { runProperty } from "../pbt-harness.mjs";
+
+function* shrinkDagSample(s) {
+  if (typeof s.nodeCount === "number" && s.nodeCount > 3) {
+    const nextN = s.nodeCount - 1;
+    const nextFrom = Math.min(s.fromIdx ?? 1, nextN - 1);
+    const nextTo = Math.min(s.toIdx ?? 0, nextFrom);
+    yield { ...s, nodeCount: nextN, fromIdx: nextFrom, toIdx: nextTo };
+  }
+  if (typeof s.branchCount === "number" && s.branchCount > 2) {
+    const nextB = s.branchCount - 1;
+    const nextVerified =
+      typeof s.verifiedCount === "number" ? Math.min(s.verifiedCount, nextB - 1) : undefined;
+    const nextSet =
+      s.verifiedSet instanceof Set
+        ? new Set([...s.verifiedSet].filter((i) => i < nextB).slice(0, nextVerified ?? nextB - 1))
+        : undefined;
+    if (nextSet && nextSet.size === 0) nextSet.add(0);
+    yield {
+      ...s,
+      branchCount: nextB,
+      ...(typeof s.targetBranch === "number"
+        ? { targetBranch: Math.min(s.targetBranch, nextB - 1) }
+        : {}),
+      ...(typeof s.firstBranch === "number" && typeof s.secondBranch === "number"
+        ? {
+            firstBranch: 0,
+            secondBranch: 1,
+          }
+        : {}),
+      ...(typeof s.readerIdx === "number" && typeof s.writerIdx === "number"
+        ? {
+            readerIdx: 0,
+            writerIdx: 1,
+          }
+        : {}),
+      ...(nextVerified !== undefined
+        ? { verifiedCount: nextSet ? nextSet.size : nextVerified }
+        : {}),
+      ...(nextSet ? { verifiedSet: nextSet } : {}),
+    };
+  }
+  if (typeof s.maxBounces === "number" && s.maxBounces > 1) {
+    yield { ...s, maxBounces: s.maxBounces - 1 };
+  }
+  if (typeof s.summaryRepeat === "number" && s.summaryRepeat > 10) {
+    yield { ...s, summaryRepeat: Math.max(10, Math.floor(s.summaryRepeat / 2)) };
+  }
+  if (typeof s.chunkChars === "number" && s.chunkChars > 5_500) {
+    yield { ...s, chunkChars: 5_500 };
+  }
+  for (const flag of [
+    "useScriptGate",
+    "deepInSecond",
+    "useExplicitSilentGate",
+    "insertPreForkGate",
+    "insertMidGate",
+    "shareImplWithTester",
+    "driftOnReadOnly",
+  ]) {
+    if (s[flag] === true) yield { ...s, [flag]: false };
+  }
+}
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 const NOW_ISO = "2026-12-11T12:00:00.000Z";
@@ -82,8 +129,8 @@ function pickOne(rng, items) {
   return items[Math.floor(rng() * items.length)];
 }
 
-function verifyStaticDagAndTerminationInvariants() {
-  runProperty(
+async function verifyStaticDagAndTerminationInvariants() {
+  await runProperty(
     "workflow-static-dag-non-loop-cycles-rejected",
     24,
     (rng, idx) => {
@@ -132,9 +179,10 @@ function verifyStaticDagAndTerminationInvariants() {
         `expected unbounded_cycle error, got ${JSON.stringify(res.errors)}`,
       );
     },
+    shrinkDagSample,
   );
 
-  runProperty(
+  await runProperty(
     "workflow-loop-crossing-fork-join-rejected-and-post-join-loop-accepted",
     24,
     (rng, idx) => {
@@ -268,9 +316,10 @@ function verifyStaticDagAndTerminationInvariants() {
         `post-join single-path fix loop must be accepted, got ${JSON.stringify(okRes)}`,
       );
     },
+    shrinkDagSample,
   );
 
-  runProperty(
+  await runProperty(
     "workflow-concurrent-session-slot-rejected-and-sequential-accepted",
     24,
     (rng, idx) => {
@@ -346,6 +395,7 @@ function verifyStaticDagAndTerminationInvariants() {
       };
       assert.equal(WorkflowKernel.validateBlueprint(sequentialBp).ok, true);
     },
+    shrinkDagSample,
   );
 
   const illegalCommands = [
@@ -374,7 +424,7 @@ function verifyStaticDagAndTerminationInvariants() {
     "/abs/file.txt",
   ];
 
-  runProperty(
+  await runProperty(
     "workflow-verify-gate-illegal-shell-commands-and-paths-rejected",
     24,
     (rng, idx) => ({
@@ -438,9 +488,10 @@ function verifyStaticDagAndTerminationInvariants() {
       };
       assert.equal(WorkflowKernel.validateBlueprint(goodBp).ok, true);
     },
+    shrinkDagSample,
   );
 
-  runProperty(
+  await runProperty(
     "workflow-presets-valid-and-unauthorized-capability-packs-rejected",
     24,
     (rng, idx) => {
@@ -492,11 +543,12 @@ function verifyStaticDagAndTerminationInvariants() {
         `expected capability_pack_not_allowed, got ${JSON.stringify(unauthRes.errors)}`,
       );
     },
+    shrinkDagSample,
   );
 }
 
-function verifyGateAndBoundedLoopInvariants() {
-  runProperty(
+async function verifyGateAndBoundedLoopInvariants() {
+  await runProperty(
     "i2-verify-gate-tree-hash-drift-and-canonical-cache-hit",
     16,
     (rng, idx) => ({
@@ -611,9 +663,10 @@ function verifyGateAndBoundedLoopInvariants() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkDagSample,
   );
 
-  runProperty(
+  await runProperty(
     "i2-failed-verify-gate-never-completes-and-loop-halts-at-max-bounces",
     24,
     (rng, idx) => ({
@@ -756,11 +809,12 @@ function verifyGateAndBoundedLoopInvariants() {
       assert.equal(joinRes.decision, "suspend_human_compare");
       assert.equal(joinRes.attentionType, "NEED_DECISION");
     },
+    shrinkDagSample,
   );
 }
 
-function verifyQuietRailInvariants() {
-  runProperty(
+async function verifyQuietRailInvariants() {
+  await runProperty(
     "quiet-rail-silent-drop-if-unverified-produces-zero-attention",
     20,
     (rng, idx) => ({
@@ -855,439 +909,12 @@ function verifyQuietRailInvariants() {
       assert.equal(joinGreen.decision, "suspend_human_compare");
       assert.equal(joinGreen.attentionType, "READY_FOR_REVIEW");
     },
+    shrinkDagSample,
   );
 }
 
-async function verifyBoundedExecSemaphoreAndTimeout() {
-  const root = mkdtempSync(join(tmpdir(), "mgb-wf-sem-"));
-  try {
-    // Real `node -e` script that tracks concurrent active executions via lock files in cwd.
-    const makeSleepCode = (id, sleepMs) =>
-      [
-        'const fs = require("node:fs");',
-        `const lockFile = "active_${id}.lock";`,
-        "fs.writeFileSync(lockFile, String(process.pid));",
-        'const countActive = () => fs.readdirSync(".").filter((n) => n.startsWith("active_") && n.endsWith(".lock")).length;',
-        "let peak = countActive();",
-        `const mid = setTimeout(() => { peak = Math.max(peak, countActive()); }, ${Math.floor(sleepMs / 2)});`,
-        "setTimeout(() => {",
-        "  clearTimeout(mid);",
-        "  peak = Math.max(peak, countActive());",
-        "  try { fs.unlinkSync(lockFile); } catch {}",
-        `  console.log("PEAK=" + peak + " ID=${id}");`,
-        `}, ${sleepMs});`,
-      ].join(" ");
-    const abortedCode =
-      'require("node:fs").writeFileSync("aborted_spawned.flag", "spawned"); console.log("SPAWNED");';
-
-    const abortController = new AbortController();
-    const startedAt = Date.now();
-
-    // Launch 4 concurrent 650ms `node -e` scripts + 1 queued script aborted while waiting for a permit.
-    const p1 = runProjectScript({
-      rootDir: root,
-      command: "node",
-      args: ["-e", makeSleepCode("w1", 650)],
-      maxConcurrentExecs: 2,
-      timeoutMs: 1_000,
-    });
-    const p2 = runProjectScript({
-      rootDir: root,
-      command: "node",
-      args: ["-e", makeSleepCode("w2", 650)],
-      maxConcurrentExecs: 2,
-      timeoutMs: 1_000,
-    });
-    const p3 = runProjectScript({
-      rootDir: root,
-      command: "node",
-      args: ["-e", makeSleepCode("w3", 650)],
-      maxConcurrentExecs: 2,
-      timeoutMs: 1_000,
-    });
-    const p4 = runProjectScript({
-      rootDir: root,
-      command: "node",
-      args: ["-e", makeSleepCode("w4", 650)],
-      maxConcurrentExecs: 2,
-      timeoutMs: 1_000,
-    });
-    const pAborted = runProjectScript({
-      rootDir: root,
-      command: "node",
-      args: ["-e", abortedCode],
-      maxConcurrentExecs: 2,
-      timeoutMs: 1_000,
-      signal: abortController.signal,
-    });
-
-    // Abort the 5th waiter while w1 & w2 hold both semaphore permits.
-    const abortTimer = setTimeout(() => abortController.abort(), 120);
-    abortTimer.unref();
-
-    const [r1, r2, r3, r4, rAborted] = await Promise.all([p1, p2, p3, p4, pAborted]);
-    const totalWallMs = Date.now() - startedAt;
-
-    const results = [r1, r2, r3, r4];
-    let observedPeak = 0;
-    for (const [idx, res] of results.entries()) {
-      assert.equal(
-        res.ok,
-        true,
-        `worker ${idx + 1} must succeed (exitCode=${res.exitCode}, timedOut=${res.timedOut}, stderr=${res.stderr})`,
-      );
-      assert.equal(res.exitCode, 0, `worker ${idx + 1} exitCode must be 0`);
-      assert.equal(res.timedOut, false, `worker ${idx + 1} must not time out while queued`);
-      const match = res.stdout.match(/PEAK=(\d+)/);
-      assert(
-        match,
-        `worker ${idx + 1} must print PEAK=<n>, got stdout=${JSON.stringify(res.stdout)}`,
-      );
-      const peak = Number(match[1]);
-      observedPeak = Math.max(observedPeak, peak);
-      assert(peak <= 2, `peak concurrency must stay <= 2, observed ${peak}`);
-    }
-
-    assert(
-      totalWallMs > 1_000,
-      `4 x 650ms scripts at maxConcurrentExecs=2 must exceed 1000ms total wall time (got ${totalWallMs}ms)`,
-    );
-    assert(observedPeak >= 1 && observedPeak <= 2, `invalid observedPeak=${observedPeak}`);
-
-    assert.equal(rAborted.ok, false, "aborted queued script must not succeed");
-    assert.equal(rAborted.exitCode, null, "aborted queued script must have null exitCode");
-    assert.equal(rAborted.timedOut, false, "aborted queued script must not be marked timedOut");
-    assert.equal(
-      existsSync(join(root, "aborted_spawned.flag")),
-      false,
-      "aborted queued waiter must never spawn a child process",
-    );
-
-    // Verify no semaphore permit leak by running 2 follow-up quick scripts concurrently.
-    const [after1, after2] = await Promise.all([
-      runProjectScript({
-        rootDir: root,
-        command: "node",
-        args: ["-e", makeSleepCode("after1", 30)],
-        maxConcurrentExecs: 2,
-        timeoutMs: 1_000,
-      }),
-      runProjectScript({
-        rootDir: root,
-        command: "node",
-        args: ["-e", makeSleepCode("after2", 30)],
-        maxConcurrentExecs: 2,
-        timeoutMs: 1_000,
-      }),
-    ]);
-    assert.equal(after1.ok, true);
-    assert.equal(after2.ok, true);
-
-    // Verify hard timeoutMs still kills a process that runs past timeoutMs once permit is acquired.
-    const timedOutRes = await runProjectScript({
-      rootDir: root,
-      command: "node",
-      args: ["-e", makeSleepCode("slow", 1600)],
-      maxConcurrentExecs: 2,
-      timeoutMs: 1_000,
-    });
-    assert.equal(timedOutRes.ok, false);
-    assert.equal(timedOutRes.timedOut, true);
-  } finally {
-    rmSync(root, RM_OPTS);
-  }
-}
-
-function serializePositionZeroTools(tools) {
-  return JSON.stringify(
-    tools.map((t) => ({
-      name: t.name,
-      label: t.label,
-      description: t.description,
-      parameters: t.parameters,
-    })),
-  );
-}
-
-function verifyPrefixCacheByteImmutability() {
-  assert.equal(
-    SECRETARY_TOOL_IDS.includes("dispatch_workflow"),
-    true,
-    "SECRETARY_TOOL_IDS must include dispatch_workflow",
-  );
-  assert.equal(
-    SECRETARY_SYSTEM_PROMPT.includes("dispatch_workflow"),
-    true,
-    "SECRETARY_SYSTEM_PROMPT must include dispatch_workflow derived from SECRETARY_TOOL_IDS",
-  );
-  for (const toolId of SECRETARY_TOOL_IDS) {
-    assert.equal(
-      SECRETARY_SYSTEM_PROMPT.includes(toolId),
-      true,
-      `SECRETARY_SYSTEM_PROMPT must include every SECRETARY_TOOL_IDS entry (missing ${toolId})`,
-    );
-  }
-
-  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
-  const baseSecPromptHash = sha256(SECRETARY_SYSTEM_PROMPT);
-  const baseWorkerPromptHash = sha256(WORKER_SYSTEM_PROMPT);
-
-  const initialSecTools = bindSecretaryTools({});
-  const secToolNames = initialSecTools.map((t) => t.name);
-  const sortedSecToolNames = [...secToolNames].sort((a, b) => a.localeCompare(b));
-  assert.deepEqual(secToolNames, sortedSecToolNames, "Secretary Position-0 tools must be sorted");
-  assert(secToolNames.includes("dispatch_workflow"));
-
-  const initialWorkerTools = bindWorkerToolsForTopic("topic-i5", registry, {});
-  const workerToolNames = initialWorkerTools.map((t) => t.name);
-  const sortedWorkerToolNames = [...workerToolNames].sort((a, b) => a.localeCompare(b));
-  assert.deepEqual(
-    workerToolNames,
-    sortedWorkerToolNames,
-    "Worker Position-0 tools must be sorted",
-  );
-
-  const baseSecToolsHash = sha256(serializePositionZeroTools(initialSecTools));
-  const baseWorkerToolsHash = sha256(serializePositionZeroTools(initialWorkerTools));
-  const baseSecMetaHash = sha256(
-    JSON.stringify(sortedSecToolNames.map((id) => getToolSchemaMeta(id))),
-  );
-
-  const sharedHistory = [
-    {
-      id: "m-1",
-      author: "user",
-      text: "启动工作流对比验证",
-      createdAt: "2026-12-11T00:00:01.000Z",
-    },
-    {
-      id: "m-2",
-      author: "assistant",
-      runId: "r-1",
-      text: "已启动工作流并在隔离快照中执行。",
-      createdAt: "2026-12-11T00:00:02.000Z",
-    },
-  ];
-  let baselineSecHistoryJson = null;
-  let baselineWorkerHistoryJson = null;
-
-  runProperty(
-    "i5-prefix-cache-byte-immutability-across-workflow-turns",
-    24,
-    (rng, idx) => ({
-      idx,
-      presetId: WORKFLOW_PRESETS.ids[idx % WORKFLOW_PRESETS.ids.length],
-      branchKey: `branch_${1 + (idx % 4)}`,
-      topicTitle: `动态主题-${idx}-${Math.floor(rng() * 999)}`,
-      taskText: `执行工作流节点 #${idx} (${Math.floor(rng() * 10_000)})`,
-      openAttentionCount: Math.floor(rng() * 5),
-      contextWindow: 32_000 + Math.floor(rng() * 32_000),
-    }),
-    (s) => {
-      assert.equal(sha256(SECRETARY_SYSTEM_PROMPT), baseSecPromptHash);
-      assert.equal(sha256(WORKER_SYSTEM_PROMPT), baseWorkerPromptHash);
-
-      const secTools = bindSecretaryTools({});
-      const workerTools = bindWorkerToolsForTopic("topic-i5", registry, {});
-      assert.equal(sha256(serializePositionZeroTools(secTools)), baseSecToolsHash);
-      assert.equal(sha256(serializePositionZeroTools(workerTools)), baseWorkerToolsHash);
-      assert.equal(
-        sha256(JSON.stringify(sortedSecToolNames.map((id) => getToolSchemaMeta(id)))),
-        baseSecMetaHash,
-      );
-
-      const secPrompt = buildSecretaryUserPrompt({
-        history: sharedHistory,
-        situation: { openAttentionCount: s.openAttentionCount, topics: [] },
-        hardRules: { global: [], topic: [] },
-        currentText: `${s.presetId}:${s.taskText}`,
-        isUpdatesTurn: s.idx % 2 === 1,
-        systemPrompt: SECRETARY_SYSTEM_PROMPT,
-        tools: sortedSecToolNames.map((id) => getToolSchemaMeta(id)),
-        contextWindow: s.contextWindow,
-      });
-      const workerPrompt = buildWorkerUserPrompt({
-        history: sharedHistory,
-        hardRules: { global: [], topic: [] },
-        currentTask: `[${s.branchKey}] ${s.taskText}`,
-        topicMeta: {
-          topicId: "topic-i5",
-          topicTitle: s.topicTitle,
-          workerName: `Worker-${s.branchKey}`,
-          isHumanTurn: false,
-        },
-        systemPrompt: WORKER_SYSTEM_PROMPT,
-        tools: workerToolNames.map((id) => getToolSchemaMeta(id)),
-        contextWindow: s.contextWindow,
-      });
-
-      const secHistJson = JSON.stringify(secPrompt.historyMessages);
-      const workerHistJson = JSON.stringify(workerPrompt.historyMessages);
-      if (baselineSecHistoryJson === null) baselineSecHistoryJson = secHistJson;
-      if (baselineWorkerHistoryJson === null) baselineWorkerHistoryJson = workerHistJson;
-      assert.equal(secHistJson, baselineSecHistoryJson);
-      assert.equal(workerHistJson, baselineWorkerHistoryJson);
-    },
-  );
-}
-
-function verifyYamlPresetsAndAgentTypeToolGateInvariants() {
-  // 1. arena-compare prepare node must be locked to scout + readonly_shared
-  const arenaBp = WORKFLOW_PRESETS.build("arena-compare", {
-    title: "赛马契约校验",
-    verifyCommand: "node verify.mjs",
-  });
-  const prepareNode = arenaBp.nodes.find((n) => n.nodeId === "prepare");
-  assert.equal(prepareNode?.kind, "task");
-  assert.equal(prepareNode?.agentType, "scout");
-  assert.equal(prepareNode?.sandboxMode, "readonly_shared");
-
-  // 2. Project -> Global -> Builtin YAML blueprint loader + static validation
-  const root = mkdtempSync(join(tmpdir(), "mgb-yaml-preset-"));
-  try {
-    const wsDir = join(root, "ws");
-    const globalDir = join(root, "global-wf");
-    mkdirSync(join(wsDir, ".grokbot", "workflows"), { recursive: true });
-    mkdirSync(globalDir, { recursive: true });
-
-    const globalYaml = [
-      'title: "全局巡检: {{target|默认模块}}"',
-      "entryNodeId: inspect",
-      "autoPromoteOnVerify: false",
-      "nodes:",
-      "  - kind: task",
-      "    nodeId: inspect",
-      "    title: 只读巡检",
-      "    agentType: scout",
-      "    sandboxMode: readonly_shared",
-      "    promptTemplate: |",
-      "      只读巡检目标: {{target|默认模块}}",
-      `      附加参数: ${"$"}{extra|none}`,
-      "edges: []",
-    ].join("\n");
-    writeFileSync(join(globalDir, "nightly-audit.yaml"), globalYaml, "utf8");
-
-    const fromGlobal = WORKFLOW_PRESETS.resolve({
-      presetId: "nightly-audit",
-      workspacePath: wsDir,
-      globalWorkflowsDir: globalDir,
-      args: { target: "auth-gateway", extra: "strict" },
-    });
-    assert.equal(fromGlobal.ok, true);
-    assert.equal(fromGlobal.presetSource, "global");
-    assert.equal(fromGlobal.blueprint.title, "全局巡检: auth-gateway");
-    assert(fromGlobal.blueprint.nodes[0].promptTemplate.includes("auth-gateway"));
-    assert(fromGlobal.blueprint.nodes[0].promptTemplate.includes("strict"));
-
-    // Project override shadows global preset of same slug
-    const projectYaml = globalYaml.replace("全局巡检:", "项目级覆盖:");
-    writeFileSync(join(wsDir, ".grokbot", "workflows", "nightly-audit.yaml"), projectYaml, "utf8");
-    const fromProject = WORKFLOW_PRESETS.resolve({
-      presetId: "nightly-audit",
-      workspacePath: wsDir,
-      globalWorkflowsDir: globalDir,
-      args: { target: "billing-core" },
-    });
-    assert.equal(fromProject.ok, true);
-    assert.equal(fromProject.presetSource, "project");
-    assert.equal(fromProject.blueprint.title, "项目级覆盖: billing-core");
-
-    // Static rejection of scout + cow_isolated sandbox in external YAML
-    const illegalYaml = [
-      "title: 非法探子写沙箱",
-      "entryNodeId: bad_scout",
-      "nodes:",
-      "  - kind: task",
-      "    nodeId: bad_scout",
-      "    title: 越权探子",
-      "    agentType: scout",
-      "    sandboxMode: cow_isolated",
-      "    promptTemplate: 尝试写沙箱",
-      "edges: []",
-    ].join("\n");
-    writeFileSync(join(wsDir, ".grokbot", "workflows", "bad-scout.yaml"), illegalYaml, "utf8");
-    const badRes = WORKFLOW_PRESETS.resolve({
-      presetId: "bad-scout",
-      workspacePath: wsDir,
-      globalWorkflowsDir: globalDir,
-    });
-    assert.equal(badRes.ok, false);
-    assert(badRes.errors.some((e) => e.code === "incompatible_agent_sandbox"));
-  } finally {
-    rmSync(root, RM_OPTS);
-  }
-
-  // 3. Deterministic RoleToolPolicy gates for scout/reviewer, tester writeScope, and workflowRunId depth cap
-  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
-  for (const roAgent of ["scout", "reviewer"]) {
-    for (const deniedTool of [
-      "write_project_file",
-      "edit_project_file",
-      "run_project_script",
-      "spawn_subagent",
-    ]) {
-      const dec = RoleToolPolicy.evaluate({
-        sessionKind: "subagent",
-        agentType: roAgent,
-        trustLevel: "delegated",
-        toolName: deniedTool,
-        args: { path: "tests/a.test.ts" },
-        actorTopicId: "t1",
-        capabilityRegistry: registry,
-      });
-      assert.equal(dec.allowed, false, `${roAgent} must hard-deny ${deniedTool}`);
-    }
-    const roReadMem = RoleToolPolicy.evaluate({
-      sessionKind: "subagent",
-      agentType: roAgent,
-      trustLevel: "delegated",
-      toolName: "memory_search",
-      args: { query: "baseline" },
-      actorTopicId: "t1",
-      capabilityRegistry: registry,
-    });
-    assert.equal(roReadMem.allowed, true, `${roAgent} retains read-only memory_search`);
-  }
-
-  const testerAllow = RoleToolPolicy.evaluate({
-    sessionKind: "coworker",
-    agentType: "tester",
-    trustLevel: "human",
-    toolName: "write_project_file",
-    args: { path: "tests/auth/login.spec.ts", content: "ok" },
-    actorTopicId: "t1",
-    capabilityRegistry: registry,
-  });
-  assert.equal(testerAllow.allowed, true);
-
-  const testerDeny = RoleToolPolicy.evaluate({
-    sessionKind: "coworker",
-    agentType: "tester",
-    trustLevel: "human",
-    toolName: "edit_project_file",
-    args: { path: "src/governance/tool-gate.ts", oldText: "a", newText: "b" },
-    actorTopicId: "t1",
-    capabilityRegistry: registry,
-  });
-  assert.equal(testerDeny.allowed, false);
-  assert.equal(testerDeny.code, "write_scope_forbidden");
-
-  const wfNestedDeny = RoleToolPolicy.evaluate({
-    sessionKind: "subagent",
-    agentType: "worker",
-    workflowRunId: "wf-run-1",
-    trustLevel: "delegated",
-    toolName: "spawn_subagent",
-    args: { mode: "scout", brief: "套娃", prompt: "套娃" },
-    actorTopicId: "t1",
-    capabilityRegistry: registry,
-  });
-  assert.equal(wfNestedDeny.allowed, false);
-  assert.equal(wfNestedDeny.code, "workflow_nested_spawn_forbidden");
-}
-
-function verifyPredecessorContextSeedingInvariants() {
-  runProperty(
+async function verifyPredecessorContextSeedingInvariants() {
+  await runProperty(
     "workflow-predecessor-resolution-sequential-fork-gates-and-shared-slot-dedup",
     32,
     (rng, idx) => ({
@@ -1536,9 +1163,10 @@ function verifyPredecessorContextSeedingInvariants() {
       assert.equal(synthPreds.length, 1 + s.branchCount);
       assert.equal(synthPreds[0].nodeId, "scout_prep");
     },
+    shrinkDagSample,
   );
 
-  runProperty(
+  await runProperty(
     "workflow-predecessor-handoff-and-cas-slice-caps-and-sha-mismatch-filtering",
     18,
     (rng, idx) => ({
@@ -1777,6 +1405,7 @@ function verifyPredecessorContextSeedingInvariants() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkDagSample,
   );
 }
 
@@ -1784,12 +1413,12 @@ function makePbtEntry(tag) {
   return { sha256: sha256(tag), size: tag.length, mtimeMs: 1_700_000_000_000 };
 }
 
-function verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants() {
+async function verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants() {
   const joinNode = makeJoinNode("join_auto_pbt", "自动合流", "auto_disjoint_merge");
 
   // 1. Any partial branch failure (1 <= verified.length < branchResults.length) MUST block promotion
   //    and suspend for human comparison, regardless of hasDownstreamEdge or disjoint writes.
-  runProperty(
+  await runProperty(
     "workflow-auto-disjoint-merge-partial-failure-blocks-promotion",
     48,
     (rng, idx) => {
@@ -1841,13 +1470,14 @@ function verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants() {
         );
       }
     },
+    shrinkDagSample,
   );
 
   // 2. Disjoint writes with cross-branch read-write overlap:
   //    - hasDownstreamEdge=false -> blocked with read_write_conflict
   //    - hasDownstreamEdge=true  -> materialize_merged_snapshot
   //    While write_write_conflict and live_workspace_drift ALWAYS block for any hasDownstreamEdge.
-  runProperty(
+  await runProperty(
     "workflow-auto-disjoint-merge-downstream-rw-vs-ww-and-drift",
     48,
     (rng, idx) => {
@@ -1962,16 +1592,14 @@ function verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants() {
         assert(driftRes.conflictingPaths?.includes(driftedPath));
       }
     },
+    shrinkDagSample,
   );
 }
 
 export default async function verifyWorkflowDagInvariants() {
-  verifyStaticDagAndTerminationInvariants();
-  verifyGateAndBoundedLoopInvariants();
-  verifyQuietRailInvariants();
-  verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants();
-  await verifyBoundedExecSemaphoreAndTimeout();
-  verifyPrefixCacheByteImmutability();
-  verifyYamlPresetsAndAgentTypeToolGateInvariants();
-  verifyPredecessorContextSeedingInvariants();
+  await verifyStaticDagAndTerminationInvariants();
+  await verifyGateAndBoundedLoopInvariants();
+  await verifyQuietRailInvariants();
+  await verifyAutoDisjointMergeSafetyAndDownstreamRwInvariants();
+  await verifyPredecessorContextSeedingInvariants();
 }

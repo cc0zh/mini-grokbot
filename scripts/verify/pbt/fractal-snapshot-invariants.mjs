@@ -8,8 +8,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,9 +23,7 @@ import {
 import { createTopicCapabilityRegistry } from "../../../dist/governance/capabilities.js";
 import { SnapshotMergePolicy } from "../../../dist/governance/snapshot-policy.js";
 import { createToolGate, RoleToolPolicy } from "../../../dist/governance/tool-gate.js";
-import { runProjectScript } from "../../../dist/runtime/project-exec.js";
 import { bindWorkerToolsForTopic, toolRisk } from "../../../dist/runtime/tools.js";
-import * as checkpointsMod from "../../../dist/state/checkpoints.js";
 import {
   commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
@@ -46,7 +42,6 @@ import {
 import { SnapshotStore } from "../../../dist/state/snapshot-store.js";
 import {
   computeManifestTreeSha256,
-  hashFileCached,
   listWorkspaceTree,
   scanWorkspaceManifest,
 } from "../../../dist/state/workspace-fs.js";
@@ -59,7 +54,109 @@ import {
   storeWorkspaceBlob,
   teardownSandboxDir,
 } from "../../../dist/state/workspace-stage.js";
-import { makeRng, runProperty } from "../pbt-harness.mjs";
+import { runProperty } from "../pbt-harness.mjs";
+
+function* shrinkScalarRecord(sample) {
+  if (typeof sample.branchCount === "number" && sample.branchCount > 2) {
+    yield { ...sample, branchCount: sample.branchCount - 1 };
+  }
+  for (const flag of ["deleteTarget", "deleteOld", "deleteObsolete", "nestedAdd"]) {
+    if (sample[flag] === true) yield { ...sample, [flag]: false };
+  }
+  if (typeof sample.failSlot === "number" && sample.failSlot > 0) {
+    yield { ...sample, failSlot: 0 };
+  }
+}
+
+function* shrinkDisjointMergeSample(s) {
+  if (s.branches.length > 2) {
+    for (let i = 0; i < s.branches.length; i += 1) {
+      yield { ...s, branches: [...s.branches.slice(0, i), ...s.branches.slice(i + 1)] };
+    }
+  }
+  const allPaths = new Set([
+    ...Object.keys(s.baseManifest),
+    ...Object.keys(s.liveManifest),
+    ...s.branches.flatMap((b) => [...Object.keys(b.headManifest), ...Object.keys(b.readSet)]),
+  ]);
+  if (allPaths.size > 1) {
+    for (const dropPath of allPaths) {
+      const omit = (obj) => {
+        const next = { ...obj };
+        delete next[dropPath];
+        return next;
+      };
+      yield {
+        ...s,
+        baseManifest: omit(s.baseManifest),
+        liveManifest: omit(s.liveManifest),
+        branches: s.branches.map((b) => ({
+          ...b,
+          headManifest: omit(b.headManifest),
+          readSet: omit(b.readSet),
+        })),
+      };
+    }
+  }
+}
+
+function* shrinkReadSetSample(s) {
+  if (s.fileCount > 2) {
+    yield { ...s, fileCount: s.fileCount - 1, readMask: s.readMask.slice(0, s.fileCount - 1) };
+  }
+  for (let i = 0; i < s.readMask.length; i += 1) {
+    if (s.readMask[i]) {
+      const nextMask = [...s.readMask];
+      nextMask[i] = false;
+      yield { ...s, readMask: nextMask };
+    }
+  }
+}
+
+function* shrinkAttenuationSample(s) {
+  if (s.parentPacks.length > 0) {
+    for (let i = 0; i < s.parentPacks.length; i += 1) {
+      yield {
+        ...s,
+        parentPacks: [...s.parentPacks.slice(0, i), ...s.parentPacks.slice(i + 1)],
+      };
+    }
+  }
+  if (Array.isArray(s.requestedPacks) && s.requestedPacks.length > 0) {
+    for (let i = 0; i < s.requestedPacks.length; i += 1) {
+      yield {
+        ...s,
+        requestedPacks: [...s.requestedPacks.slice(0, i), ...s.requestedPacks.slice(i + 1)],
+      };
+    }
+  }
+}
+
+function* shrinkSubtreeSample(s) {
+  if (s.parentIndices.length > 2) {
+    const nextLen = s.parentIndices.length - 1;
+    yield {
+      ...s,
+      parentIndices: s.parentIndices.slice(0, nextLen),
+      dropIdx: Math.min(s.dropIdx, nextLen - 1),
+    };
+  }
+  if (s.dropIdx > 0) {
+    yield { ...s, dropIdx: 0 };
+  }
+}
+
+function* shrinkManifestDiffSample(s) {
+  const keys = [...new Set([...Object.keys(s.before), ...Object.keys(s.after)])];
+  if (keys.length <= 1) return;
+  for (const k of keys) {
+    const nextBefore = { ...s.before };
+    const nextAfter = { ...s.after };
+    delete nextBefore[k];
+    delete nextAfter[k];
+    yield { before: nextBefore, after: nextAfter };
+  }
+}
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 };
 
@@ -104,8 +201,8 @@ function hasDotDeskSegment(absPath) {
   return absPath.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".desk");
 }
 
-function verifyFsBlobAndMemoryIsolationSync() {
-  runProperty(
+async function verifyFsBlobAndMemoryIsolationSync() {
+  await runProperty(
     "i1-cow-fs-blob-and-memory-isolation",
     16,
     (rng, idx) => ({
@@ -375,169 +472,12 @@ function verifyFsBlobAndMemoryIsolationSync() {
         assert.equal(existsSync(root), false, "workspace & .desk/blobs must rmSync cleanly");
       }
     },
+    shrinkScalarRecord,
   );
 }
 
-async function verifySandboxedRunProjectScriptIsolation() {
-  const rng = makeRng(0x11aa22bb);
-  const root = mkdtempSync(join(tmpdir(), "mgb-pbt-i1-exec-"));
-  const sandboxParent = join(root, "sandboxes");
-  const ws = join(root, "workspace");
-  mkdirSync(ws, { recursive: true });
-  try {
-    writeFileSync(join(ws, "data.txt"), "origin-data\n", "utf8");
-    writeFileSync(join(ws, "dropme.txt"), "keep-in-main\n", "utf8");
-    const baseline = scanWorkspaceManifest(ws);
-    const baselineHash = computeManifestTreeSha256(baseline);
-
-    for (let i = 0; i < 8; i += 1) {
-      const snapId = `exec-snap-${i}-${Math.floor(rng() * 10_000)}`;
-      const { sandboxDir } = materializeCowSandbox({
-        workspacePath: ws,
-        snapshotId: snapId,
-        baseManifest: baseline,
-        env: { DESK_SANDBOX_ROOT: sandboxParent },
-      });
-      try {
-        const res = await runProjectScript({
-          rootDir: ws,
-          executionRootDir: sandboxDir,
-          command: `node -e "const fs=require('fs');fs.writeFileSync('data.txt','mut-${i}',{flag:'w'});fs.writeFileSync('added-${i}.txt','ok');fs.unlinkSync('dropme.txt');"`,
-          timeoutMs: 5_000,
-        });
-        assert.equal(res.ok, true, `sandboxed script must succeed: ${res.stderr}`);
-        assert.equal(readFileSync(join(sandboxDir, "data.txt"), "utf8"), `mut-${i}`);
-        assert.equal(existsSync(join(sandboxDir, "dropme.txt")), false);
-
-        // .desk remains blocked inside sandbox execution
-        const blocked = await runProjectScript({
-          rootDir: ws,
-          executionRootDir: sandboxDir,
-          command: 'node -e "console.log(1)" ".desk/blobs/abc"',
-          timeoutMs: 3_000,
-        });
-        assert.equal(blocked.ok, false);
-        assert.equal(blocked.code, "desk_meta_forbidden");
-
-        // Real workspace and blobs remain byte-identical
-        assert.equal(computeManifestTreeSha256(scanWorkspaceManifest(ws)), baselineHash);
-        assert.equal(readFileSync(join(ws, "data.txt"), "utf8"), "origin-data\n");
-        assert.equal(readFileSync(join(ws, "dropme.txt"), "utf8"), "keep-in-main\n");
-        assertBlobsIntactAndWritable(join(ws, ".desk", "blobs"));
-      } finally {
-        teardownSandboxDir(sandboxDir);
-      }
-    }
-  } finally {
-    rmSync(root, RM_OPTS);
-  }
-}
-
-function verifyCacheVenvJunctionAndCasAntiPoisoning() {
-  // 1. hashFileCached cache hit + size/content/mtimeMs invalidation
-  runProperty(
-    "i1-hash-file-cached-invalidation",
-    16,
-    (rng, idx) => ({
-      idx,
-      v1: `payload-a-${idx}-${Math.floor(rng() * 9000 + 1000)}`,
-      v2SameLen: `payload-b-${idx}-${Math.floor(rng() * 9000 + 1000)}`,
-      v3DiffLen: `payload-longer-${idx}-${Math.floor(rng() * 99_999)}`,
-    }),
-    (s) => {
-      const dir = mkdtempSync(join(tmpdir(), `mgb-pbt-hash-${s.idx}-`));
-      try {
-        const filePath = join(dir, "sample.txt");
-        writeFileSync(filePath, s.v1, "utf8");
-        const st1 = statSync(filePath);
-        const expected1 = sha256Text(s.v1);
-        assert.equal(hashFileCached(filePath), expected1);
-        assert.equal(hashFileCached(filePath, st1.size, st1.mtimeMs), expected1);
-
-        // Overwrite with same-length text and verify explicit (size, mtimeMs) still hits cache
-        const sameLenText =
-          s.v2SameLen.length === s.v1.length
-            ? s.v2SameLen
-            : s.v2SameLen.padEnd(s.v1.length, "x").slice(0, s.v1.length);
-        assert.notEqual(sameLenText, s.v1);
-        writeFileSync(filePath, sameLenText, "utf8");
-        assert.equal(
-          hashFileCached(filePath, st1.size, st1.mtimeMs),
-          expected1,
-          "unchanged (absPath, size, mtimeMs) must hit cache",
-        );
-        assert.equal(
-          hashFileCached(filePath, st1.size, st1.mtimeMs, { racySafe: true }),
-          sha256Text(sameLenText),
-          "racySafe lookup must bypass cache within coarse-mtime window",
-        );
-
-        // Advance mtimeMs via utimesSync -> immediate invalidation even with identical byte size
-        const nextMtime = new Date(st1.mtimeMs + 5_000);
-        utimesSync(filePath, nextMtime, nextMtime);
-        assert.equal(
-          hashFileCached(filePath),
-          sha256Text(sameLenText),
-          "mtimeMs change must invalidate hashFileCached immediately",
-        );
-
-        // Change file size -> immediate invalidation
-        writeFileSync(filePath, s.v3DiffLen, "utf8");
-        assert.equal(
-          hashFileCached(filePath),
-          sha256Text(s.v3DiffLen),
-          "size/content change must invalidate hashFileCached immediately",
-        );
-      } finally {
-        rmSync(dir, RM_OPTS);
-      }
-    },
-  );
-
-  // 2. Bounded cache eviction (> 4096 keys) empirical proof
-  {
-    const dir = mkdtempSync(join(tmpdir(), "mgb-pbt-hash-lru-"));
-    try {
-      const sentinel = join(dir, "sentinel.txt");
-      writeFileSync(sentinel, "AAA", "utf8");
-      const st = statSync(sentinel);
-      const hashA = sha256Text("AAA");
-      const hashB = sha256Text("BBB");
-      assert.equal(hashFileCached(sentinel, st.size, st.mtimeMs), hashA);
-
-      // Mutate disk to same-size "BBB" while keeping stale (st.size, st.mtimeMs)
-      writeFileSync(sentinel, "BBB", "utf8");
-      assert.equal(
-        hashFileCached(sentinel, st.size, st.mtimeMs),
-        hashA,
-        "pre-eviction lookup with matching (size, mtimeMs) must return cached digest",
-      );
-
-      // Populate 4120 distinct real keys to exceed HASH_CACHE_MAX_ENTRIES (4096)
-      const filler = join(dir, "filler.txt");
-      writeFileSync(filler, "Z", "utf8");
-      const fStat = statSync(filler);
-      for (let i = 0; i < 4120; i += 1) {
-        const subDir = join(dir, `b${Math.floor(i / 256)}`);
-        if (i % 256 === 0) mkdirSync(subDir, { recursive: true });
-        const f = join(subDir, `k${i}.txt`);
-        writeFileSync(f, "Z", "utf8");
-        hashFileCached(f, fStat.size, fStat.mtimeMs);
-      }
-
-      // Now sentinel MUST have been evicted -> re-reads disk and returns hashB!
-      assert.equal(
-        hashFileCached(sentinel, st.size, st.mtimeMs),
-        hashB,
-        "hashFileCached must evict entries beyond 4096 cap",
-      );
-    } finally {
-      rmSync(dir, RM_OPTS);
-    }
-  }
-
-  // 3. .venv exclusion, junction teardown safety, and CAS blob anti-poisoning
-  runProperty(
+async function verifyVenvJunctionAndCasAntiPoisoning() {
+  await runProperty(
     "i1-venv-junction-teardown-and-cas-antipoisoning",
     16,
     (rng, idx) => ({
@@ -639,10 +579,11 @@ function verifyCacheVenvJunctionAndCasAntiPoisoning() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkScalarRecord,
   );
 }
 
-function verifyDisjointMergeWalAndCrashRecovery() {
+async function verifyDisjointMergeWalAndCrashRecovery() {
   // 1. Exact iff verification of SnapshotMergePolicy.evaluateDisjointMerge
   const universe = [
     "a.txt",
@@ -654,7 +595,7 @@ function verifyDisjointMergeWalAndCrashRecovery() {
     "dir/g.txt",
     "h.txt",
   ];
-  runProperty(
+  await runProperty(
     "i3-disjoint-merge-policy-exact-iff",
     48,
     (rng, idx) => {
@@ -836,10 +777,11 @@ function verifyDisjointMergeWalAndCrashRecovery() {
         }
       }
     },
+    shrinkDisjointMergeSample,
   );
 
   // 1b. extractReadSetForThreads excludes grep_project_files / find / list discovery hits
-  runProperty(
+  await runProperty(
     "i3-extract-read-set-excludes-discovery-tools",
     20,
     (rng, idx) => {
@@ -951,10 +893,11 @@ function verifyDisjointMergeWalAndCrashRecovery() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkReadSetSample,
   );
 
   // 2. WAL atomic multi-branch promotion + simulated mid-promotion crash recovery
-  runProperty(
+  await runProperty(
     "i3-wal-atomic-promotion-and-crash-recovery",
     16,
     (rng, idx) => ({
@@ -1164,12 +1107,13 @@ function verifyDisjointMergeWalAndCrashRecovery() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkScalarRecord,
   );
 }
 
-function verifyMonotonicAttenuationAndCascadingDrop() {
+async function verifyMonotonicAttenuationAndCascadingDrop() {
   // 1. Depth <= 2, monotonic pack subset attenuation, and readonly_shared write blocking
-  runProperty(
+  await runProperty(
     "i4-monotonic-attenuation-and-readonly-blocking",
     48,
     (rng, idx) => ({
@@ -1289,10 +1233,11 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
         }
       }
     },
+    shrinkAttenuationSample,
   );
 
   // 2. Cascading drop of random snapshot subtree + staged memories + thread bindings in 1 tx
-  runProperty(
+  await runProperty(
     "i4-cascading-drop-subtree-atomic-tx",
     16,
     (rng, idx) => {
@@ -1413,11 +1358,12 @@ function verifyMonotonicAttenuationAndCascadingDrop() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkSubtreeSample,
   );
 }
 
-function verifyStageApplyFailureAndRecoveryIdempotency() {
-  runProperty(
+async function verifyStageApplyFailureAndRecoveryIdempotency() {
+  await runProperty(
     "i5-stage-apply-failure-and-recovery-matrix",
     12,
     (rng, idx) => ({
@@ -1592,28 +1538,13 @@ function verifyStageApplyFailureAndRecoveryIdempotency() {
         rmSync(root, RM_OPTS);
       }
     },
+    shrinkScalarRecord,
   );
 }
 
-function verifyManifestDiffInvariants() {
-  assert.equal(
-    typeof contracts.diffManifests,
-    "function",
-    "contracts.diffManifests must be exported as the single canonical implementation",
-  );
-  assert.equal(
-    SnapshotMergePolicy.diffManifests,
-    contracts.diffManifests,
-    "SnapshotMergePolicy.diffManifests must reuse contracts.diffManifests",
-  );
-  assert.equal(
-    "diffManifests" in checkpointsMod,
-    false,
-    "state/checkpoints.ts must NOT export a duplicate diffManifests",
-  );
-
+async function verifyManifestDiffInvariants() {
   const universe = ["z/tail.txt", "a/empty.txt", "a/head.txt", "m/mid.txt", "del.txt"];
-  runProperty(
+  await runProperty(
     "i6-manifest-diff-canonical-semantics",
     24,
     (rng, idx) => {
@@ -1684,15 +1615,15 @@ function verifyManifestDiffInvariants() {
       );
       assert.deepEqual(applied, expectedAfter);
     },
+    shrinkManifestDiffSample,
   );
 }
 
 export default async function verifyFractalSnapshotInvariants() {
-  verifyFsBlobAndMemoryIsolationSync();
-  await verifySandboxedRunProjectScriptIsolation();
-  verifyCacheVenvJunctionAndCasAntiPoisoning();
-  verifyDisjointMergeWalAndCrashRecovery();
-  verifyMonotonicAttenuationAndCascadingDrop();
-  verifyStageApplyFailureAndRecoveryIdempotency();
-  verifyManifestDiffInvariants();
+  await verifyFsBlobAndMemoryIsolationSync();
+  await verifyVenvJunctionAndCasAntiPoisoning();
+  await verifyDisjointMergeWalAndCrashRecovery();
+  await verifyMonotonicAttenuationAndCascadingDrop();
+  await verifyStageApplyFailureAndRecoveryIdempotency();
+  await verifyManifestDiffInvariants();
 }

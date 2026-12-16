@@ -54,7 +54,7 @@ export function isSensitiveInheritedRelPath(relPath: string): boolean {
 }
 
 export function parseReadSliceArgs(argsJson: string): {
-  isFullRead: boolean;
+  hasExplicitRange: boolean;
   startOffset: number;
   sliceKeySuffix: string;
 } {
@@ -68,12 +68,55 @@ export function parseReadSliceArgs(argsJson: string): {
     const startOffset = hasOffset ? Math.max(1, Math.trunc(parsed.offset as number)) : 1;
     const limitPart = hasLimit ? String(Math.max(1, Math.trunc(parsed.limit as number))) : "all";
     return {
-      isFullRead: !hasOffset && !hasLimit,
+      hasExplicitRange: hasOffset || hasLimit,
       startOffset,
       sliceKeySuffix: `${hasOffset ? String(startOffset) : "all"}:${limitPart}`,
     };
   } catch {
-    return { isFullRead: true, startOffset: 1, sliceKeySuffix: "all:all" };
+    return { hasExplicitRange: false, startOffset: 1, sliceKeySuffix: "all:all" };
+  }
+}
+
+export function evaluateDirectReadSlice(params: {
+  argsJson: string;
+  content: string;
+  diskContent: string;
+}): {
+  startLine: number;
+  endLine: number;
+  lines: string[];
+  isFullRead: boolean;
+  sliceKeySuffix: string;
+} {
+  const normalizedContent = params.content.replaceAll("\r\n", "\n");
+  const normalizedDisk = params.diskContent.replaceAll("\r\n", "\n");
+  const sliceMeta = parseReadSliceArgs(params.argsJson);
+  const lines = normalizedContent.split("\n");
+  const startLine = sliceMeta.startOffset;
+  const endLine = startLine + lines.length - 1;
+  const isFullRead =
+    startLine === 1 &&
+    (normalizedContent === normalizedDisk ||
+      (!sliceMeta.hasExplicitRange && `${normalizedContent}\n` === normalizedDisk));
+  return {
+    startLine,
+    endLine,
+    lines,
+    isFullRead,
+    sliceKeySuffix: isFullRead ? "all:all" : `${startLine}:${endLine}`,
+  };
+}
+
+export function readVerifiedDiskNormalizedText(
+  childExecutionRootDir: string,
+  relPath: string,
+): string | null {
+  const resolved = resolveSafeWorkspacePath(childExecutionRootDir, relPath);
+  if (!resolved.ok) return null;
+  try {
+    return readFileSync(resolved.absPath, "utf8").replaceAll("\r\n", "\n");
+  } catch {
+    return null;
   }
 }
 
