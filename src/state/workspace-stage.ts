@@ -1,10 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
+  constants,
   copyFileSync,
   existsSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -21,7 +28,6 @@ import {
   teardownSandboxDir,
 } from "./workspace-cow-sandbox.js";
 import {
-  hashFileCached,
   resolveSafeWorkspacePath,
   scanWorkspaceManifest,
   type WorkspaceManifestEntry,
@@ -98,6 +104,82 @@ function collectStagedDeletes(
   return toDelete;
 }
 
+// Publish the exact buffer we verified. A concurrent winner is never replaced;
+// stageTargetTreeBlobs still verifies the final CAS object independently.
+function publishVerifiedBlob(blobPath: string, bytes: Buffer): void {
+  const temp = `${blobPath}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, bytes, { flag: "wx" });
+    try {
+      linkSync(temp, blobPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+function readVerifiedSource(root: string, relPath: string, sha256: string): Buffer | null {
+  const safe = resolveSafeWorkspacePath(root, relPath);
+  if (!safe.ok || safe.relPath !== relPath) return null;
+  const file = safe.absPath;
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
+  if (realpathSync.native(file) !== file) return null;
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || realpathSync.native(file) !== file) return null;
+    const current = lstatSync(file);
+    if (opened.dev !== current.dev || opened.ino !== current.ino) return null;
+    const bytes = readFileSync(fd);
+    return createHash("sha256").update(bytes).digest("hex") === sha256 ? bytes : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function prepareSourceBlobs(
+  workspacePath: string,
+  blobsDir: string,
+  current: Record<string, WorkspaceManifestEntry>,
+  target: Record<string, WorkspaceManifestEntry>,
+  writes: ReadonlySet<string> | undefined,
+  sandboxes: readonly string[],
+): boolean {
+  const passthrough = new Map<string, string>();
+  // Resolve branch outputs first: even a live file with identical content at
+  // another path cannot supply a missing branch artifact.
+  for (const [rel, { sha256 }] of Object.entries(target)) {
+    if (!/^[a-f0-9]{64}$/.test(sha256)) return false;
+    if (
+      writes &&
+      !writes.has(rel) &&
+      Object.hasOwn(current, rel) &&
+      current[rel]?.sha256 === sha256
+    ) {
+      passthrough.set(rel, sha256);
+      continue;
+    }
+    const blob = path.join(blobsDir, sha256);
+    if (lstatSync(blob, { throwIfNoEntry: false })) continue;
+    const found = sandboxes.some((dir) => {
+      const bytes = readVerifiedSource(dir, rel, sha256);
+      if (!bytes) return false;
+      publishVerifiedBlob(blob, bytes);
+      return true;
+    });
+    if (!found) return false;
+  }
+  for (const [rel, sha256] of passthrough) {
+    const blob = path.join(blobsDir, sha256);
+    const bytes = readVerifiedSource(workspacePath, rel, sha256);
+    if (!bytes) return false;
+    if (!lstatSync(blob, { throwIfNoEntry: false })) publishVerifiedBlob(blob, bytes);
+  }
+  return true;
+}
+
 function stageTargetTreeBlobs(input: {
   workspacePath: string;
   blobsDir: string;
@@ -108,22 +190,22 @@ function stageTargetTreeBlobs(input: {
   const stagedWrites: StagedWriteItem[] = [];
   for (const [relPath, entry] of Object.entries(input.targetTree)) {
     const safe = resolveSafeWorkspacePath(input.workspacePath, relPath);
-    if (!safe.ok) continue;
+    if (!safe.ok || safe.relPath !== relPath || !/^[a-f0-9]{64}$/.test(entry.sha256))
+      return { ok: false };
     const blobPath = path.join(input.blobsDir, entry.sha256);
-    const blobStat = statSync(blobPath, { throwIfNoEntry: false });
+    const blobStat = lstatSync(blobPath, { throwIfNoEntry: false });
     if (!blobStat?.isFile()) return { ok: false };
     const cur = input.currentManifest[relPath];
     const needsWrite = !cur || cur.sha256 !== entry.sha256 || !existsSync(safe.absPath);
-    if (!needsWrite) {
-      const blobHash = hashFileCached(blobPath, blobStat.size, blobStat.mtimeMs, {
-        racySafe: true,
-      });
-      if (blobHash !== entry.sha256) return { ok: false };
-      continue;
+    let blobBytes: Buffer;
+    try {
+      blobBytes = readFileSync(blobPath);
+    } catch {
+      return { ok: false };
     }
-    const blobBytes = readFileSync(blobPath);
     const actualHash = createHash("sha256").update(blobBytes).digest("hex");
     if (actualHash !== entry.sha256) return { ok: false };
+    if (!needsWrite) continue;
     const stageAbs = path.join(input.stageDir, ...relPath.split("/"));
     mkdirSync(path.dirname(stageAbs), { recursive: true });
     writeFileSync(stageAbs, blobBytes);
@@ -138,23 +220,42 @@ export function prepareManifestTreeStage(input: {
   currentManifest?: Record<string, WorkspaceManifestEntry>;
   sourceSandboxDir?: string | null;
   sourceSandboxDirs?: readonly string[];
+  // Only WAL promotion supplies this union. Sandbox-only stages and rewinds cannot import live bytes.
+  promotionWritePaths?: ReadonlySet<string>;
 }):
   | { ok: true; plan: PreparedTreeStagePlan }
   | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
   if (!input.workspacePath || !existsSync(input.workspacePath)) {
     return { ok: false, code: "workspace_not_bound" };
   }
-  const { blobsDir } = ensureWorkspaceDeskDirs(input.workspacePath);
-  const sourceDirs = [
-    ...(input.sourceSandboxDir ? [input.sourceSandboxDir] : []),
-    ...(input.sourceSandboxDirs ?? []),
-  ];
-  for (const dir of sourceDirs) {
-    if (dir && existsSync(dir)) {
-      persistSandboxBlobs(input.workspacePath, dir, input.targetTree);
+  const missing = { ok: false, code: "manifest_missing" } as const;
+  const desk = path.join(input.workspacePath, ".desk");
+  const blobsDir = path.join(desk, "blobs");
+  let currentManifest: Record<string, WorkspaceManifestEntry>;
+  try {
+    for (const dir of [desk, blobsDir]) {
+      const st = lstatSync(dir, { throwIfNoEntry: false });
+      if (st && !st.isDirectory()) return missing;
     }
+    ensureWorkspaceDeskDirs(input.workspacePath);
+    currentManifest = input.currentManifest ?? scanWorkspaceManifest(input.workspacePath);
+    const sandboxes = [...(input.sourceSandboxDirs ?? [])];
+    if (input.sourceSandboxDir) sandboxes.push(input.sourceSandboxDir);
+    if (
+      (input.promotionWritePaths || sandboxes.length > 0) &&
+      !prepareSourceBlobs(
+        input.workspacePath,
+        blobsDir,
+        currentManifest,
+        input.targetTree,
+        input.promotionWritePaths,
+        sandboxes,
+      )
+    )
+      return missing;
+  } catch {
+    return missing;
   }
-  const currentManifest = input.currentManifest ?? scanWorkspaceManifest(input.workspacePath);
   const stageDir = path.join(input.workspacePath, ".desk", `.rewind_stage_${randomUUID()}`);
   try {
     const toDelete = collectStagedDeletes(input.workspacePath, currentManifest, input.targetTree);

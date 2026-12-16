@@ -26,6 +26,7 @@ export interface ParsedSelfHostCliArgs {
   readonly minProdPlanes?: number;
   readonly minCorePlanes?: number;
   readonly topicTitle?: string;
+  readonly keepWorktree?: boolean;
   readonly keepOnFailure?: boolean;
 }
 
@@ -51,6 +52,7 @@ export interface SelfHostWorktreeRunOptions {
   readonly minProdPlanes?: number;
   readonly minCorePlanes?: number;
   readonly topicTitle?: string;
+  readonly keepWorktree?: boolean;
   readonly keepOnFailure?: boolean;
   readonly serverEntryPath?: string;
   readonly autoApproveDispatch?: boolean;

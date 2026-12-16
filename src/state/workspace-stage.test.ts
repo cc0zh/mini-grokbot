@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { diffManifests } from "../contracts/index.js";
 import {
   commitPreparedCheckpoint,
   listPendingRewindStageDirs,
@@ -102,6 +103,100 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
       expect(existsSync(join(blobsDir, wrongSha))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a missing second branch output even when live bytes match at two paths", () => {
+    const ws = mkdtempSync(join(tmpdir(), "promotion-write-set-"));
+    const db = openDatabase(":memory:");
+    try {
+      const store = new DeskStore(db);
+      const topic = store.createTopic({
+        title: "Branch provenance",
+        workspacePath: ws,
+        capabilityPackIds: ["project_fs"],
+        autoDispatch: true,
+      });
+      const snapshotIds = ["first", "second"].map(
+        (id) =>
+          store.snapshots.forkSnapshot({
+            id,
+            topicId: topic.id,
+            branchKey: id,
+            sandboxMode: "cow_isolated",
+            baseManifest: {},
+          }).id,
+      );
+      writeFileSync(join(ws, "alias.txt"), "same");
+      writeFileSync(join(ws, "output.txt"), "same");
+      const live = scanWorkspaceManifest(ws);
+      const head = { ...live };
+      delete head["alias.txt"];
+      store.snapshots.updateHeadAndSets("second", {
+        headManifest: head,
+        readSet: {},
+        writeSet: diffManifests({}, head),
+      });
+      const result = store.promoteSnapshotWithWal({
+        snapshotIds,
+        topicId: topic.id,
+        workspacePath: ws,
+        currentManifest: live,
+        targetTree: live,
+        checkpoint: { intentSummary: "No sandbox bytes" },
+      });
+      expect(result).toEqual({ ok: false, code: "manifest_missing" });
+      expect(existsSync(join(ws, ".desk", "blobs", sha256("same")))).toBe(false);
+      for (const id of snapshotIds)
+        expect(store.snapshots.getById(id)?.status).not.toBe("promoted");
+    } finally {
+      db.close();
+      removePathWithRetry(ws);
+    }
+  });
+
+  it("only closes verified live passthroughs, never branch outputs or damaged CAS", () => {
+    const root = mkdtempSync(join(tmpdir(), "promotion-cas-"));
+    try {
+      const ws = join(root, "ws");
+      const dir = join(ws, "src");
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "live.txt");
+      writeFileSync(file, "expected");
+      const currentManifest = scanWorkspaceManifest(ws);
+      const input = { workspacePath: ws, targetTree: currentManifest, currentManifest };
+      const stage = (paths: string[] = []) =>
+        prepareManifestTreeStage({ ...input, promotionWritePaths: new Set(paths) });
+      const missing = { ok: false, code: "manifest_missing" };
+      const blob = join(ws, ".desk", "blobs", sha256("expected"));
+      expect(prepareManifestTreeStage(input)).toEqual(missing);
+      expect(
+        prepareManifestTreeStage({ ...input, sourceSandboxDirs: [join(root, "empty")] }),
+      ).toEqual(missing);
+      expect(stage(["src/live.txt"])).toEqual(missing);
+      expect(existsSync(blob)).toBe(false);
+      writeFileSync(file, "drifted!");
+      expect(stage()).toEqual(missing);
+      expect(existsSync(blob)).toBe(false);
+      unlinkSync(file);
+      expect(stage()).toEqual(missing);
+      rmSync(dir, { recursive: true });
+      const outside = join(root, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "live.txt"), "expected");
+      symlinkSync(outside, dir, "junction");
+      expect(stage()).toEqual(missing);
+      expect(existsSync(blob)).toBe(false);
+      unlinkSync(dir);
+      mkdirSync(dir);
+      writeFileSync(file, "expected");
+      expect(stage()).toMatchObject({ ok: true, plan: { stagedWrites: [] } });
+      expect(readFileSync(blob, "utf8")).toBe("expected");
+      writeFileSync(blob, "corrupt!");
+      expect(stage()).toEqual(missing);
+      expect(readFileSync(blob, "utf8")).toBe("corrupt!");
+    } finally {
+      removePathWithRetry(root);
     }
   });
 

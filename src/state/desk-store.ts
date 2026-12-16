@@ -384,7 +384,8 @@ export class DeskStore extends SessionStore {
     });
   }
 
-  private collectPromotionSandboxDirs(input: PromoteSnapshotWithWalInput): string[] {
+  private collectPromotionSources(input: PromoteSnapshotWithWalInput) {
+    const promotionWritePaths = new Set<string>();
     const dirs = new Set<string>();
     if (input.sourceSandboxDir) dirs.add(input.sourceSandboxDir);
     for (const dir of input.sourceSandboxDirs ?? []) {
@@ -392,18 +393,21 @@ export class DeskStore extends SessionStore {
     }
     for (const sid of input.snapshotIds) {
       const snap = SnapshotStore.getById(this.rawDb, sid);
-      if (snap?.sandboxRelDir) dirs.add(snap.sandboxRelDir);
+      if (!snap || snap.topicId !== input.topicId) return null;
+      if (snap.sandboxRelDir) dirs.add(snap.sandboxRelDir);
+      for (const change of snap.writeSet) promotionWritePaths.add(change.path);
     }
-    return [...dirs];
+    return { sourceSandboxDirs: [...dirs], promotionWritePaths };
   }
 
   promoteSnapshotWithWal(input: PromoteSnapshotWithWalInput): PromoteSnapshotWithWalResult {
-    const sourceSandboxDirs = this.collectPromotionSandboxDirs(input);
+    const sources = this.collectPromotionSources(input);
+    if (!sources) return { ok: false, code: "manifest_missing" };
     const staged = prepareManifestTreeStage({
       workspacePath: input.workspacePath,
       targetTree: input.targetTree,
       ...(input.currentManifest ? { currentManifest: input.currentManifest } : {}),
-      sourceSandboxDirs,
+      ...sources,
     });
     if (!staged.ok) return staged;
     const { plan } = staged;
