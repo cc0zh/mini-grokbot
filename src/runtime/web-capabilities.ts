@@ -1,16 +1,26 @@
 import { setTimeout as waitMs } from "node:timers/promises";
+import { cancelResponseBodySafe } from "./schedule-probe-http.js";
 import {
   DEFAULT_WEB_USER_AGENT,
   fetchDirectWebPage,
+  isWebResponseOversize,
   MAX_WEB_FETCH_BODY_CHARS,
+  MAX_WEB_RESPONSE_BYTES,
   parseExaMcpSearchResults,
+  readBoundedResponseJson,
+  readBoundedResponseText,
   searchViaDirectFetch,
   stripHtmlToText,
   stripInlineHtmlToSingleLine,
 } from "./web-content-extractors.js";
-import type { WebFetchDnsLookup } from "./web-fetch-guard.js";
+import {
+  guardedWebFetch,
+  isWebFetchDenied,
+  type WebFetchDnsLookup,
+  type WebFetchGuardOptions,
+} from "./web-fetch-guard.js";
 
-export { parseExaMcpSearchResults, stripHtmlToText };
+export { MAX_WEB_RESPONSE_BYTES, parseExaMcpSearchResults, stripHtmlToText };
 
 export interface WebSearchResult {
   title: string;
@@ -53,8 +63,10 @@ export interface WebCapabilityProviderOptions {
   allowLoopbackForTesting?: boolean;
   allowedLoopbackOriginsForTesting?: ReadonlySet<string>;
   maxRedirects?: number;
+  maxResponseBytes?: number;
   exaEndpoint?: string;
   directSearchBaseUrl?: string;
+  githubSearchEndpoint?: string;
   retryDelayMs?: number;
 }
 
@@ -94,14 +106,15 @@ function parseSseDataEvents(raw: string): Record<string, unknown>[] {
   return events;
 }
 
-// Fallback pattern inspired by J3n5en/EnsoCode (src/agent/tools/webSearch.ts): zero-key Exa MCP.
 async function searchViaExaMcp(
   query: string,
-  fetchImpl: typeof fetch,
   exaEndpoint: string,
+  guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
 ): Promise<WebSearchResult[] | null> {
   try {
-    const response = await fetchImpl(exaEndpoint, {
+    const { response } = await guardedWebFetch(exaEndpoint, {
+      ...guardBase,
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -114,10 +127,13 @@ async function searchViaExaMcp(
         method: "tools/call",
         params: { name: "web_search_exa", arguments: { query, numResults: 5 } },
       }),
-      signal: AbortSignal.timeout(15_000),
+      timeoutMs: 15_000,
     });
-    if (!response.ok) return null;
-    const raw = await response.text();
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return null;
+    }
+    const raw = await readBoundedResponseText(response, maxResponseBytes);
     const frames = raw.trimStart().startsWith("{")
       ? [JSON.parse(raw) as Record<string, unknown>]
       : parseSseDataEvents(raw);
@@ -129,7 +145,8 @@ async function searchViaExaMcp(
     if (!text.trim()) return null;
     const results = parseExaMcpSearchResults(text);
     return results.length > 0 ? results : null;
-  } catch {
+  } catch (err) {
+    if (isWebFetchDenied(err) || isWebResponseOversize(err)) throw err;
     return null;
   }
 }
@@ -138,10 +155,12 @@ async function searchViaDeepSeek(
   query: string,
   baseUrl: string,
   apiKey: string,
-  fetchImpl: typeof fetch,
+  guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
 ): Promise<WebSearchResult[] | null> {
   try {
-    const response = await fetchImpl(`${deepSeekRoot(baseUrl)}/v1/tools/search`, {
+    const { response } = await guardedWebFetch(`${deepSeekRoot(baseUrl)}/v1/tools/search`, {
+      ...guardBase,
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -152,17 +171,20 @@ async function searchViaDeepSeek(
         count: 5,
         need_content: false,
       }),
-      signal: AbortSignal.timeout(12_000),
+      timeoutMs: 12_000,
     });
-    if (!response.ok) return null;
-    const data = (await response.json()) as {
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return null;
+    }
+    const data = await readBoundedResponseJson<{
       results?: Array<{
         title?: string;
         url?: string;
         snippet?: string;
         summary?: string;
       }>;
-    };
+    }>(response, maxResponseBytes);
     const results: WebSearchResult[] = [];
     for (const item of data.results ?? []) {
       const url = typeof item.url === "string" ? item.url.trim() : "";
@@ -174,7 +196,8 @@ async function searchViaDeepSeek(
       });
     }
     return results.length > 0 ? results : null;
-  } catch {
+  } catch (err) {
+    if (isWebFetchDenied(err) || isWebResponseOversize(err)) throw err;
     return null;
   }
 }
@@ -183,20 +206,28 @@ async function fetchViaDeepSeek(
   url: string,
   baseUrl: string,
   apiKey: string,
-  fetchImpl: typeof fetch,
+  guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
 ): Promise<WebFetchResponse | null> {
   try {
-    const response = await fetchImpl(`${deepSeekRoot(baseUrl)}/v1/tools/fetch`, {
+    const { response } = await guardedWebFetch(`${deepSeekRoot(baseUrl)}/v1/tools/fetch`, {
+      ...guardBase,
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ url: url.slice(0, 8192) }),
-      signal: AbortSignal.timeout(12_000),
+      timeoutMs: 12_000,
     });
-    if (!response.ok) return null;
-    const data = (await response.json()) as { title?: string; content?: string };
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return null;
+    }
+    const data = await readBoundedResponseJson<{ title?: string; content?: string }>(
+      response,
+      maxResponseBytes,
+    );
     const content = typeof data.content === "string" ? data.content.trim() : "";
     if (!content) return null;
     return {
@@ -211,6 +242,43 @@ async function fetchViaDeepSeek(
   }
 }
 
+async function executeCustomWebSearch(
+  query: string,
+  customEndpoint: string,
+  guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
+): Promise<WebSearchResponse | WebCapabilityFailure> {
+  try {
+    const { response } = await guardedWebFetch(customEndpoint, {
+      ...guardBase,
+      headers: {
+        Accept: "text/html,application/json",
+        "User-Agent": DEFAULT_WEB_USER_AGENT,
+      },
+      timeoutMs: 8_000,
+    });
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return { ok: false, code: `search_http_${response.status}` };
+    }
+    const html = await readBoundedResponseText(response, maxResponseBytes);
+    const links = [
+      ...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
+    ];
+    const results = links.slice(0, 5).map((match) => ({
+      title: stripInlineHtmlToSingleLine(match[2] ?? "", 120) || query,
+      url: match[1] ?? "",
+      snippet: "",
+    }));
+    return { ok: true, mode: "live", source: "custom", query, results };
+  } catch (err) {
+    if (isWebFetchDenied(err) || isWebResponseOversize(err)) {
+      return { ok: false, code: err.code };
+    }
+    return { ok: false, code: "web_search_failed" };
+  }
+}
+
 /**
  * Provides web_search and web_fetch implementations strictly for Topic Workers.
  */
@@ -222,11 +290,18 @@ export function createWebCapabilityProvider(
   const exaEndpoint = options.exaEndpoint ?? "https://mcp.exa.ai/mcp?tools=web_search_exa";
   const directSearchBaseUrl = options.directSearchBaseUrl ?? "https://html.duckduckgo.com/html/";
   const retryDelayMs = options.retryDelayMs ?? 400;
-  const guardOptions = {
+  const maxResponseBytes = options.maxResponseBytes ?? MAX_WEB_RESPONSE_BYTES;
+  const extractorOptions = {
     lookupImpl: options.lookupImpl,
     allowLoopbackForTesting: options.allowLoopbackForTesting,
     allowedLoopbackOriginsForTesting: options.allowedLoopbackOriginsForTesting,
     maxRedirects: options.maxRedirects,
+    maxResponseBytes,
+    githubSearchEndpoint: options.githubSearchEndpoint,
+  };
+  const guardBase: WebFetchGuardOptions = {
+    ...extractorOptions,
+    fetchImpl,
   };
 
   return {
@@ -235,62 +310,53 @@ export function createWebCapabilityProvider(
       if (!clean) return { ok: false, code: "invalid_query" };
       const customEndpoint = env.WEB_SEARCH_ENDPOINT?.trim();
       if (customEndpoint) {
-        try {
-          const response = await fetchImpl(customEndpoint, {
-            headers: {
-              Accept: "text/html,application/json",
-              "User-Agent": DEFAULT_WEB_USER_AGENT,
-            },
-            signal: AbortSignal.timeout(8_000),
-          });
-          if (!response.ok) return { ok: false, code: `search_http_${response.status}` };
-          const html = await response.text();
-          const links = [
-            ...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
-          ];
-          const results = links.slice(0, 5).map((match) => ({
-            title: stripInlineHtmlToSingleLine(match[2] ?? "", 120) || clean,
-            url: match[1] ?? "",
-            snippet: "",
-          }));
-          return { ok: true, mode: "live", source: "custom", query: clean, results };
-        } catch {
-          return { ok: false, code: "web_search_failed" };
+        return executeCustomWebSearch(clean, customEndpoint, guardBase, maxResponseBytes);
+      }
+
+      try {
+        const baseUrl = env.OPENAI_BASE_URL?.trim();
+        const apiKey = env.OPENAI_API_KEY?.trim();
+        if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
+          const dsResults = await searchViaDeepSeek(
+            clean,
+            baseUrl,
+            apiKey,
+            guardBase,
+            maxResponseBytes,
+          );
+          if (dsResults) {
+            return { ok: true, mode: "live", source: "deepseek", query: clean, results: dsResults };
+          }
         }
-      }
 
-      const baseUrl = env.OPENAI_BASE_URL?.trim();
-      const apiKey = env.OPENAI_API_KEY?.trim();
-      if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
-        const dsResults = await searchViaDeepSeek(clean, baseUrl, apiKey, fetchImpl);
-        if (dsResults) {
-          return { ok: true, mode: "live", source: "deepseek", query: clean, results: dsResults };
+        let exaResults = await searchViaExaMcp(clean, exaEndpoint, guardBase, maxResponseBytes);
+        if (!exaResults) {
+          await delayRetry(retryDelayMs);
+          exaResults = await searchViaExaMcp(clean, exaEndpoint, guardBase, maxResponseBytes);
         }
-      }
+        if (exaResults) {
+          return { ok: true, mode: "live", source: "exa_mcp", query: clean, results: exaResults };
+        }
 
-      let exaResults = await searchViaExaMcp(clean, fetchImpl, exaEndpoint);
-      if (!exaResults) {
-        await delayRetry(retryDelayMs);
-        exaResults = await searchViaExaMcp(clean, fetchImpl, exaEndpoint);
-      }
-      if (exaResults) {
-        return { ok: true, mode: "live", source: "exa_mcp", query: clean, results: exaResults };
-      }
-
-      const directResults = await searchViaDirectFetch(
-        clean,
-        fetchImpl,
-        directSearchBaseUrl,
-        guardOptions,
-      );
-      if (directResults) {
-        return {
-          ok: true,
-          mode: "live",
-          source: "direct_fetch",
-          query: clean,
-          results: directResults,
-        };
+        const directResults = await searchViaDirectFetch(
+          clean,
+          fetchImpl,
+          directSearchBaseUrl,
+          extractorOptions,
+        );
+        if (directResults) {
+          return {
+            ok: true,
+            mode: "live",
+            source: "direct_fetch",
+            query: clean,
+            results: directResults,
+          };
+        }
+      } catch (err) {
+        if (isWebFetchDenied(err) || isWebResponseOversize(err)) {
+          return { ok: false, code: err.code };
+        }
       }
 
       return {
@@ -302,13 +368,13 @@ export function createWebCapabilityProvider(
     },
 
     async webFetch(url) {
-      let attempt = await fetchDirectWebPage(url, fetchImpl, guardOptions);
+      let attempt = await fetchDirectWebPage(url, fetchImpl, extractorOptions);
       if (attempt.ok) return attempt.page;
       if (attempt.denied) return { ok: false, code: attempt.code };
 
       if (attempt.retryable) {
         await delayRetry(retryDelayMs);
-        attempt = await fetchDirectWebPage(url, fetchImpl, guardOptions);
+        attempt = await fetchDirectWebPage(url, fetchImpl, extractorOptions);
         if (attempt.ok) return attempt.page;
         if (attempt.denied) return { ok: false, code: attempt.code };
       }
@@ -317,7 +383,13 @@ export function createWebCapabilityProvider(
         const baseUrl = env.OPENAI_BASE_URL?.trim();
         const apiKey = env.OPENAI_API_KEY?.trim();
         if (baseUrl && apiKey && isDeepSeekHost(baseUrl)) {
-          const dsFetched = await fetchViaDeepSeek(url, baseUrl, apiKey, fetchImpl);
+          const dsFetched = await fetchViaDeepSeek(
+            url,
+            baseUrl,
+            apiKey,
+            guardBase,
+            maxResponseBytes,
+          );
           if (dsFetched) return dsFetched;
         }
       }

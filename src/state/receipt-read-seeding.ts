@@ -6,10 +6,11 @@ import {
   type WorkspaceManifest,
 } from "../contracts/index.js";
 import {
+  evaluateDirectReadSlice,
   parseGrepMatchesByPath,
   parseGrepShaMap,
-  parseReadSliceArgs,
   readCasBlobText,
+  readVerifiedDiskNormalizedText,
   resolveCasBlobDir,
   resolveRecordedExecutionFileSha,
   unwrapDirectReadBlobContent,
@@ -25,7 +26,9 @@ const GREP_FULL_FILE_MAX_LINES = 120;
 const GREP_WINDOW_LINES = 80;
 const GREP_WINDOW_LEADING_LINES = 15;
 const WRITTEN_FILE_SLICE_MAX_LINES = 160;
-const MAX_DIRECT_RANGES_PER_FILE = 2;
+const MAX_DIRECT_RANGES_PER_FILE = 16;
+const SUBSTANTIVE_SLICE_MIN_LINES = 25;
+const SUBSTANTIVE_SLICE_MIN_CHARS = 500;
 const MIN_BUDGET_EDGE_FALLBACK_CHARS = 2_000;
 const SLICE_ENTRY_OVERHEAD_CHARS = 96;
 const BUDGET_HEAD_SAFETY_CHARS = 128;
@@ -74,11 +77,26 @@ interface DirectReadCandidate {
   readonly sha256: string;
   readonly startLine: number;
   readonly endLine: number;
+  readonly lines: readonly string[];
   readonly content: string;
   readonly substantiveLen: number;
   readonly sliceKey: string;
   readonly isFullRead: boolean;
 }
+
+type ScheduledExplicitItem =
+  | {
+      readonly kind: "direct";
+      readonly tier: 0 | 1;
+      readonly orderIndex: number;
+      readonly candidate: DirectReadCandidate;
+    }
+  | {
+      readonly kind: "written";
+      readonly tier: 0;
+      readonly orderIndex: number;
+      readonly row: Record<string, unknown>;
+    };
 
 function trimDirectSliceToBudget(
   normalized: string,
@@ -166,31 +184,84 @@ function compareDirectCandidates(a: DirectReadCandidate, b: DirectReadCandidate)
   return a.orderIndex - b.orderIndex;
 }
 
+function buildTrimmedSubCandidate(
+  base: DirectReadCandidate,
+  segStart: number,
+  segEnd: number,
+): DirectReadCandidate | null {
+  const segLines = base.lines.slice(segStart - base.startLine, segEnd - base.startLine + 1);
+  if (segLines.length === 0) return null;
+  const segContent = segLines.join("\n");
+  if (segContent.length === 0) return null;
+  return {
+    orderIndex: base.orderIndex,
+    receiptId: base.receiptId,
+    relPath: base.relPath,
+    sha256: base.sha256,
+    startLine: segStart,
+    endLine: segEnd,
+    lines: segLines,
+    content: segContent,
+    substantiveLen: segContent.trim().length,
+    sliceKey: `${base.relPath}::${segStart}:${segEnd}`,
+    isFullRead: false,
+  };
+}
+
+function subtractCoveredInterval(
+  cand: DirectReadCandidate,
+  covStart: number,
+  covEnd: number,
+): DirectReadCandidate[] {
+  if (cand.endLine < covStart || cand.startLine > covEnd) return [cand];
+  const out: DirectReadCandidate[] = [];
+  if (cand.startLine < covStart) {
+    const left = buildTrimmedSubCandidate(cand, cand.startLine, covStart - 1);
+    if (left) out.push(left);
+  }
+  if (cand.endLine > covEnd) {
+    const right = buildTrimmedSubCandidate(cand, covEnd + 1, cand.endLine);
+    if (right) out.push(right);
+  }
+  return out;
+}
+
 function selectNonOverlappingDirectReads(
   candidates: readonly DirectReadCandidate[],
 ): DirectReadCandidate[] {
-  const ranked = [...candidates].sort(compareDirectCandidates);
+  let pool = [...candidates];
   const selected: DirectReadCandidate[] = [];
-  for (const cand of ranked) {
-    const overlaps = selected.some(
-      (existing) => cand.startLine <= existing.endLine && existing.startLine <= cand.endLine,
-    );
-    if (overlaps) continue;
-    selected.push(cand);
-    if (cand.isFullRead || selected.length >= MAX_DIRECT_RANGES_PER_FILE) break;
+  while (pool.length > 0 && selected.length < MAX_DIRECT_RANGES_PER_FILE) {
+    pool.sort(compareDirectCandidates);
+    const chosen = pool[0];
+    if (!chosen) break;
+    selected.push(chosen);
+    if (chosen.isFullRead) break;
+    const nextPool: DirectReadCandidate[] = [];
+    for (let i = 1; i < pool.length; i += 1) {
+      const rem = pool[i];
+      if (!rem) continue;
+      nextPool.push(...subtractCoveredInterval(rem, chosen.startLine, chosen.endLine));
+    }
+    pool = nextPool;
   }
   return selected;
+}
+
+function isShortPartialSlice(cand: DirectReadCandidate): boolean {
+  if (cand.isFullRead) return false;
+  const lineCount = cand.endLine - cand.startLine + 1;
+  return (
+    lineCount < SUBSTANTIVE_SLICE_MIN_LINES || cand.substantiveLen < SUBSTANTIVE_SLICE_MIN_CHARS
+  );
 }
 
 function indexDirectReadCandidates(
   state: SliceCollectorState,
   explicitFileRows: readonly Record<string, unknown>[],
-): {
-  byPath: Map<string, DirectReadCandidate[]>;
-  relPathByRowIndex: Map<number, string>;
-} {
+): Map<string, DirectReadCandidate[]> {
   const byPath = new Map<string, DirectReadCandidate[]>();
-  const relPathByRowIndex = new Map<number, string>();
+  const diskTextByPath = new Map<string, string | null>();
   for (const [idx, row] of explicitFileRows.entries()) {
     if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) continue;
     const rawTargetPath = String(row.target_path);
@@ -204,30 +275,70 @@ function indexDirectReadCandidates(
       recordedSha,
     });
     if (!relPath) continue;
+    let diskText = diskTextByPath.get(relPath);
+    if (diskText === undefined) {
+      diskText = readVerifiedDiskNormalizedText(state.childExecutionRootDir, relPath);
+      diskTextByPath.set(relPath, diskText);
+    }
+    if (diskText === null) continue;
     const rawBlob = readCasBlobText(state.blobDir, String(row.output_blob_id));
     if (!rawBlob) continue;
     const content = unwrapDirectReadBlobContent(rawBlob).replaceAll("\r\n", "\n");
     if (!content) continue;
-    const sliceMeta = parseReadSliceArgs(String(row.args_json));
-    const lineCount = content.split("\n").length;
+    const evaluated = evaluateDirectReadSlice({
+      argsJson: String(row.args_json),
+      content,
+      diskContent: diskText,
+    });
     const candidate: DirectReadCandidate = {
       orderIndex: idx,
       receiptId: String(row.receipt_id),
       relPath,
       sha256: recordedSha,
-      startLine: sliceMeta.startOffset,
-      endLine: sliceMeta.startOffset + lineCount - 1,
+      startLine: evaluated.startLine,
+      endLine: evaluated.endLine,
+      lines: evaluated.lines,
       content,
       substantiveLen: content.trim().length,
-      sliceKey: `${relPath}::${sliceMeta.sliceKeySuffix}`,
-      isFullRead: sliceMeta.isFullRead,
+      sliceKey: `${relPath}::${evaluated.sliceKeySuffix}`,
+      isFullRead: evaluated.isFullRead,
     };
-    relPathByRowIndex.set(idx, relPath);
     const list = byPath.get(relPath);
     if (list) list.push(candidate);
     else byPath.set(relPath, [candidate]);
   }
-  return { byPath, relPathByRowIndex };
+  return byPath;
+}
+
+function scheduleExplicitFileItems(
+  explicitFileRows: readonly Record<string, unknown>[],
+  byPath: ReadonlyMap<string, readonly DirectReadCandidate[]>,
+): ScheduledExplicitItem[] {
+  const scheduled: ScheduledExplicitItem[] = [];
+  for (const candidates of byPath.values()) {
+    for (const cand of selectNonOverlappingDirectReads(candidates)) {
+      scheduled.push({
+        kind: "direct",
+        tier: isShortPartialSlice(cand) ? 1 : 0,
+        orderIndex: cand.orderIndex,
+        candidate: cand,
+      });
+    }
+  }
+  for (const [idx, row] of explicitFileRows.entries()) {
+    if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) {
+      scheduled.push({ kind: "written", tier: 0, orderIndex: idx, row });
+    }
+  }
+  scheduled.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.orderIndex !== b.orderIndex) return a.orderIndex - b.orderIndex;
+    if (a.kind === "direct" && b.kind === "direct") {
+      return compareDirectCandidates(a.candidate, b.candidate);
+    }
+    return 0;
+  });
+  return scheduled;
 }
 
 function collectGrepReadRow(state: SliceCollectorState, row: Record<string, unknown>): void {
@@ -390,22 +501,21 @@ export function collectInheritedReadSlices(
     input.validRunIds,
     Boolean(input.includeWrittenFiles),
   );
-  const { byPath, relPathByRowIndex } = indexDirectReadCandidates(state, explicitFileRows);
-  const handledDirectPaths = new Set<string>();
+  const byPath = indexDirectReadCandidates(state, explicitFileRows);
+  const scheduled = scheduleExplicitFileItems(explicitFileRows, byPath);
 
-  for (const [idx, row] of explicitFileRows.entries()) {
-    if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) {
-      collectWrittenFileRow(state, row);
+  for (const item of scheduled) {
+    if (item.kind === "written") {
+      if (!byPath.has(String(item.row.target_path))) {
+        collectWrittenFileRow(state, item.row);
+      }
       continue;
     }
-    const relPath = relPathByRowIndex.get(idx);
-    if (!relPath || handledDirectPaths.has(relPath) || state.seenFullPaths.has(relPath)) continue;
-    handledDirectPaths.add(relPath);
-    const chosen = selectNonOverlappingDirectReads(byPath.get(relPath) ?? []);
-    for (const cand of chosen) {
-      const appended = tryAppendSlice(state, { ...cand, allowBudgetHeadFallback: true });
-      if (appended) state.seenDirectPaths.add(relPath);
-    }
+    const appended = tryAppendSlice(state, {
+      ...item.candidate,
+      allowBudgetHeadFallback: true,
+    });
+    if (appended) state.seenDirectPaths.add(item.candidate.relPath);
   }
   for (const row of multiFileRows) {
     collectGrepReadRow(state, row);

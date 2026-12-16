@@ -11,10 +11,8 @@ const rootDir = fileURLToPath(new URL("../", import.meta.url));
 // Longest-Processing-Time-First (LPT) dispatch order so heavy disk/SQLite suites start immediately.
 const HEAVY_PBT_FIRST = [
   "fractal-snapshot-invariants",
-  "subagent-attenuation-invariants",
   "stateful-dst-simulation",
   "workflow-dag-invariants",
-  "kernel-lifecycle-invariants",
 ];
 
 async function runSuiteInProcess(name) {

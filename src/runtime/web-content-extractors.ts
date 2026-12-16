@@ -1,3 +1,4 @@
+import { cancelResponseBodySafe } from "./schedule-probe-http.js";
 import type { WebFetchResponse, WebSearchResult } from "./web-capabilities.js";
 import {
   guardedWebFetch,
@@ -8,9 +9,71 @@ import {
 } from "./web-fetch-guard.js";
 
 export const MAX_WEB_FETCH_BODY_CHARS = 12_000;
+export const MAX_WEB_RESPONSE_BYTES = 512 * 1024;
 export const DIRECT_FETCH_TIMEOUT_MS = 15_000;
 export const DEFAULT_WEB_USER_AGENT =
   "Mozilla/5.0 (compatible; mini-grokbot/0.1; +https://github.com/cc0zh/mini-grokbot)";
+const DEFAULT_GITHUB_SEARCH_ENDPOINT = "https://api.github.com/search/repositories";
+
+export class WebResponseOversizeError extends Error {
+  readonly code = "response_too_large" as const;
+  readonly maxBytes: number;
+
+  constructor(maxBytes: number) {
+    super(`Response body exceeded maximum byte limit (${maxBytes} bytes)`);
+    this.name = "WebResponseOversizeError";
+    this.maxBytes = maxBytes;
+  }
+}
+
+export function isWebResponseOversize(err: unknown): err is WebResponseOversizeError {
+  return err instanceof WebResponseOversizeError;
+}
+
+export async function readBoundedResponseText(
+  response: Response,
+  maxBytes = MAX_WEB_RESPONSE_BYTES,
+): Promise<string> {
+  const rawCl = response.headers.get("content-length")?.trim();
+  if (rawCl && /^\d+$/.test(rawCl)) {
+    const declaredLen = Number.parseInt(rawCl, 10);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      await cancelResponseBodySafe(response);
+      throw new WebResponseOversizeError(maxBytes);
+    }
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const step = await reader.read();
+      if (step.done) break;
+      const chunk = step.value;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel("web_response_too_large").catch(() => {});
+        throw new WebResponseOversizeError(maxBytes);
+      }
+      chunks.push(chunk);
+    }
+  } catch (err) {
+    if (!isWebResponseOversize(err)) {
+      await reader.cancel("web_response_stream_error").catch(() => {});
+    }
+    throw err;
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
+}
+
+export async function readBoundedResponseJson<T>(
+  response: Response,
+  maxBytes = MAX_WEB_RESPONSE_BYTES,
+): Promise<T> {
+  const raw = await readBoundedResponseText(response, maxBytes);
+  return JSON.parse(raw) as T;
+}
 
 export type DirectWebPageFetchResult =
   | {
@@ -25,6 +88,12 @@ export type DirectWebPageFetchResult =
       readonly denied: boolean;
       readonly targetVerified: boolean;
     };
+
+export interface DirectWebExtractorOptions extends WebFetchValidateOptions {
+  readonly maxRedirects?: number | undefined;
+  readonly maxResponseBytes?: number | undefined;
+  readonly githubSearchEndpoint?: string | undefined;
+}
 
 function decodeHtmlEntities(text: string): string {
   return text
@@ -156,6 +225,7 @@ async function tryFetchGitHubSpecialTarget(
   originalUrl: string,
   parsed: URL,
   guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
 ): Promise<WebFetchResponse | null> {
   if (parsed.hostname.toLowerCase() !== "github.com") return null;
   const blobMatch = /^\/([^/]+)\/([^/]+)\/blob\/(.+)$/.exec(parsed.pathname);
@@ -171,10 +241,12 @@ async function tryFetchGitHubSpecialTarget(
         timeoutMs: DIRECT_FETCH_TIMEOUT_MS,
       });
       if (response.ok) {
-        return formatPlainOrHtmlPage(originalUrl, parsed, "text/plain", await response.text());
+        const raw = await readBoundedResponseText(response, maxResponseBytes);
+        return formatPlainOrHtmlPage(originalUrl, parsed, "text/plain", raw);
       }
+      await cancelResponseBodySafe(response);
     } catch (err) {
-      if (isWebFetchDenied(err)) throw err;
+      if (isWebFetchDenied(err) || isWebResponseOversize(err)) throw err;
       return null;
     }
   }
@@ -190,12 +262,15 @@ async function tryFetchGitHubSpecialTarget(
       },
       timeoutMs: DIRECT_FETCH_TIMEOUT_MS,
     });
-    if (!response.ok) return null;
-    const data = (await response.json()) as {
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return null;
+    }
+    const data = await readBoundedResponseJson<{
       title?: string;
       state?: string;
       body?: string | null;
-    };
+    }>(response, maxResponseBytes);
     const cleanTitle = (data.title ?? "").trim();
     const header = cleanTitle ? `# ${cleanTitle}${data.state ? ` [${data.state}]` : ""}` : "";
     const bodyText = [header, (data.body ?? "").trim()]
@@ -211,7 +286,7 @@ async function tryFetchGitHubSpecialTarget(
       rawBody: bodyText,
     };
   } catch (err) {
-    if (isWebFetchDenied(err)) throw err;
+    if (isWebFetchDenied(err) || isWebResponseOversize(err)) throw err;
     return null;
   }
 }
@@ -219,8 +294,9 @@ async function tryFetchGitHubSpecialTarget(
 export async function fetchDirectWebPage(
   url: string,
   fetchImpl: typeof fetch,
-  guardOptions: WebFetchValidateOptions & { readonly maxRedirects?: number | undefined } = {},
+  guardOptions: DirectWebExtractorOptions = {},
 ): Promise<DirectWebPageFetchResult> {
+  const maxResponseBytes = guardOptions.maxResponseBytes ?? MAX_WEB_RESPONSE_BYTES;
   let targetVerified = false;
   try {
     const parsedInitial = await validateWebFetchUrl(url, guardOptions);
@@ -229,7 +305,12 @@ export async function fetchDirectWebPage(
       ...guardOptions,
       fetchImpl,
     };
-    const ghPage = await tryFetchGitHubSpecialTarget(url, parsedInitial, guardBase);
+    const ghPage = await tryFetchGitHubSpecialTarget(
+      url,
+      parsedInitial,
+      guardBase,
+      maxResponseBytes,
+    );
     if (ghPage) return { ok: true, page: ghPage, finalUrl: parsedInitial.toString() };
 
     const { response, finalUrl, parsedFinalUrl, redirectCount } = await guardedWebFetch(url, {
@@ -241,6 +322,7 @@ export async function fetchDirectWebPage(
       timeoutMs: DIRECT_FETCH_TIMEOUT_MS,
     });
     if (!response.ok) {
+      await cancelResponseBodySafe(response);
       return {
         ok: false,
         code: `fetch_http_${response.status}`,
@@ -249,7 +331,7 @@ export async function fetchDirectWebPage(
         targetVerified: true,
       };
     }
-    const rawText = await response.text();
+    const rawText = await readBoundedResponseText(response, maxResponseBytes);
     const contentType = response.headers.get("content-type") ?? "";
     const reportedUrl = redirectCount > 0 ? finalUrl : url;
     return {
@@ -264,6 +346,15 @@ export async function fetchDirectWebPage(
         code: err.code,
         retryable: false,
         denied: true,
+        targetVerified: false,
+      };
+    }
+    if (isWebResponseOversize(err)) {
+      return {
+        ok: false,
+        code: err.code,
+        retryable: false,
+        denied: false,
         targetVerified: false,
       };
     }
@@ -294,19 +385,26 @@ function unwrapDuckDuckGoUrl(rawHref: string): string {
 
 async function searchViaDuckDuckGoHtml(
   query: string,
-  fetchImpl: typeof fetch,
   directSearchBaseUrl: string,
+  guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
 ): Promise<WebSearchResult[] | null> {
   try {
-    const response = await fetchImpl(`${directSearchBaseUrl}?q=${encodeURIComponent(query)}`, {
+    const separator = directSearchBaseUrl.includes("?") ? "&" : "?";
+    const targetUrl = `${directSearchBaseUrl}${separator}q=${encodeURIComponent(query)}`;
+    const { response } = await guardedWebFetch(targetUrl, {
+      ...guardBase,
       headers: {
         Accept: "text/html,application/xhtml+xml",
         "User-Agent": DEFAULT_WEB_USER_AGENT,
       },
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
     });
-    if (!response.ok) return null;
-    const html = await response.text();
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return null;
+    }
+    const html = await readBoundedResponseText(response, maxResponseBytes);
     const linkMatches = [
       ...html.matchAll(
         /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi,
@@ -327,33 +425,41 @@ async function searchViaDuckDuckGoHtml(
       if (results.length >= 5) break;
     }
     return results.length > 0 ? results : null;
-  } catch {
+  } catch (err) {
+    if (isWebFetchDenied(err) || isWebResponseOversize(err)) throw err;
     return null;
   }
 }
 
 async function searchViaGitHubPublicApi(
   query: string,
-  fetchImpl: typeof fetch,
+  githubSearchEndpoint: string,
+  guardBase: WebFetchGuardOptions,
+  maxResponseBytes: number,
 ): Promise<WebSearchResult[] | null> {
   try {
-    const endpoint = `https://api.github.com/search/repositories?q=${encodeURIComponent(query.slice(0, 160))}&per_page=5`;
-    const response = await fetchImpl(endpoint, {
+    const separator = githubSearchEndpoint.includes("?") ? "&" : "?";
+    const endpoint = `${githubSearchEndpoint}${separator}q=${encodeURIComponent(query.slice(0, 160))}&per_page=5`;
+    const { response } = await guardedWebFetch(endpoint, {
+      ...guardBase,
       headers: {
         Accept: "application/vnd.github+json",
         "User-Agent": DEFAULT_WEB_USER_AGENT,
       },
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
     });
-    if (!response.ok) return null;
-    const data = (await response.json()) as {
+    if (!response.ok) {
+      await cancelResponseBodySafe(response);
+      return null;
+    }
+    const data = await readBoundedResponseJson<{
       items?: Array<{
         full_name?: string;
         html_url?: string;
         description?: string | null;
         stargazers_count?: number;
       }>;
-    };
+    }>(response, maxResponseBytes);
     const results: WebSearchResult[] = [];
     for (const item of data.items ?? []) {
       const url = typeof item.html_url === "string" ? item.html_url.trim() : "";
@@ -366,7 +472,8 @@ async function searchViaGitHubPublicApi(
       if (results.length >= 5) break;
     }
     return results.length > 0 ? results : null;
-  } catch {
+  } catch (err) {
+    if (isWebFetchDenied(err) || isWebResponseOversize(err)) throw err;
     return null;
   }
 }
@@ -375,8 +482,14 @@ export async function searchViaDirectFetch(
   query: string,
   fetchImpl: typeof fetch,
   directSearchBaseUrl: string,
-  guardOptions?: WebFetchValidateOptions & { readonly maxRedirects?: number | undefined },
+  guardOptions: DirectWebExtractorOptions = {},
 ): Promise<WebSearchResult[] | null> {
+  const maxResponseBytes = guardOptions.maxResponseBytes ?? MAX_WEB_RESPONSE_BYTES;
+  const githubSearchEndpoint = guardOptions.githubSearchEndpoint ?? DEFAULT_GITHUB_SEARCH_ENDPOINT;
+  const guardBase: WebFetchGuardOptions = {
+    ...guardOptions,
+    fetchImpl,
+  };
   const inlineUrlMatch = /https?:\/\/[^\s"'<>]+/i.exec(query);
   if (inlineUrlMatch) {
     const targetUrl = inlineUrlMatch[0];
@@ -391,6 +504,14 @@ export async function searchViaDirectFetch(
       ];
     }
   }
-  const ddgResults = await searchViaDuckDuckGoHtml(query, fetchImpl, directSearchBaseUrl);
-  return ddgResults ?? searchViaGitHubPublicApi(query, fetchImpl);
+  const ddgResults = await searchViaDuckDuckGoHtml(
+    query,
+    directSearchBaseUrl,
+    guardBase,
+    maxResponseBytes,
+  );
+  return (
+    ddgResults ??
+    (await searchViaGitHubPublicApi(query, githubSearchEndpoint, guardBase, maxResponseBytes))
+  );
 }
