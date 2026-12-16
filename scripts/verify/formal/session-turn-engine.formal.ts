@@ -390,6 +390,7 @@ interface ReplayHarness {
 interface StepInspection {
   readonly signature: string;
   readonly violation: string | null;
+  readonly interruptedAfterDispatch: boolean;
   readonly actions: readonly EngineAction[];
 }
 
@@ -868,7 +869,15 @@ async function runReplaySession(
         : (initSig ?? computeSignature());
     const finalViolation = checkViolation();
     const actions = finalViolation ? [] : buildCandidateActions(desk, clock, harness);
-    return { signature: finalSig, violation: finalViolation, actions };
+    const previous = trace.at(-2);
+    const last = trace.at(-1);
+    const interruptedAfterDispatch =
+      previous?.kind === "secretary_callback_dispatch" &&
+      last?.kind === "send_human" &&
+      last.target === "secretary" &&
+      threadByAlias.has("W2") &&
+      harness.handlesByRunAlias.get(previous.runAlias)?.abortedSignalSeen === true;
+    return { signature: finalSig, violation: finalViolation, actions, interruptedAfterDispatch };
   } finally {
     desk.stop();
     clock.uninstall();
@@ -1331,6 +1340,7 @@ export async function exploreEngineConfig(
       next: readonly EngineAction[];
     }> = [{ trace: [], sig: initInspect.signature, next: initInspect.actions }];
 
+    let coveredDispatchInterrupt = false;
     while (frontier.length > 0) {
       const nextFrontier: typeof frontier = [];
       for (const node of frontier) {
@@ -1345,6 +1355,7 @@ export async function exploreEngineConfig(
             clock,
             deps,
           );
+          coveredDispatchInterrupt ||= inspected.interruptedAfterDispatch;
           const nk = inspected.signature;
           if (inspected.violation) {
             const steps: string[] = [];
@@ -1372,6 +1383,9 @@ export async function exploreEngineConfig(
       frontier = nextFrontier;
     }
 
+    if (cfg.allowInterruptAfterCallbackDispatch) {
+      assert(coveredDispatchInterrupt, "Expected secretary preemption after W2 dispatch");
+    }
     return { states: parent.size };
   } finally {
     clock.uninstall();
@@ -1463,8 +1477,8 @@ export const FULL_CONFIGS: readonly EngineExploreConfig[] = [
   },
 ];
 
-export const KNOWN_FINDING_SECRETARY_CALLBACK_CONFIG: EngineExploreConfig = {
-  name: "known-finding-secretary-callback-interrupt-after-dispatch",
+export const SECRETARY_CALLBACK_INTERRUPT_CONFIG: EngineExploreConfig = {
+  name: "secretary-callback-interrupt-after-dispatch-no-orphan-worker",
   mode: "secretary_callback_handoff",
   maxHumanTurns: 1,
   maxStops: 0,
@@ -1503,7 +1517,7 @@ if (isDirectCli) {
 
   let totalStates = 0;
   const suiteStart = Date.now();
-  for (const cfg of activeConfigs) {
+  for (const cfg of [...activeConfigs, SECRETARY_CALLBACK_INTERRUPT_CONFIG]) {
     const t0 = Date.now();
     const res = await exploreEngineConfig(cfg, deps);
     const dt = Date.now() - t0;
@@ -1520,15 +1534,7 @@ if (isDirectCli) {
     console.log(`PASS [formal] ${cfg.name}: ${res.states} states explored in ${dt}ms`);
   }
 
-  const bugProbeRes = await exploreEngineConfig(KNOWN_FINDING_SECRETARY_CALLBACK_CONFIG, deps);
-  assert(
-    bugProbeRes.counterexample?.includes("secretary_callback_dispatch") &&
-      bugProbeRes.counterexample.includes(
-        "CONVERGENCE: worker W2 stuck in workerState='running' after all turns and timers drained",
-      ),
-    "Known finding probe for secretary callback preemption after dispatch_worker did not reproduce expected counterexample",
-  );
   console.log(
-    `PASS [formal] session-turn-engine (${FULL ? "full" : "fast"}): ${totalStates} states + known-finding probe verified in ${Date.now() - suiteStart}ms`,
+    `PASS [formal] session-turn-engine (${FULL ? "full" : "fast"}): ${totalStates} states verified in ${Date.now() - suiteStart}ms`,
   );
 }

@@ -125,7 +125,32 @@ export function createControlPlaneRoleSpec(): RoleSpec {
         Boolean(turn.allowNoticeRetryDispatch) ||
         loaded.callbackAllowances.canDispatch;
       const dispatchedWorkers: DispatchedWorkerRecord[] = [];
-      let handoffCardCleared = false;
+      let clearedSupersededCards = false;
+      // Read the previous run and dismiss its cards before a fast retry can settle.
+      const recordRetryInTx = (workerSessionId: string) => {
+        if (!isUpdatesTurn || !turn.allowNoticeRetryDispatch) return;
+        const allowed = loaded.callbackAllowances.allowedWorkerIds;
+        if (allowed && !allowed.has(workerSessionId)) return;
+        if (ctx.store.getLatestRun(workerSessionId)?.status !== "failed") {
+          ctx.store.mailbox.setAutoRetryCount(
+            workerSessionId,
+            ctx.store.mailbox.getAutoRetryCount(workerSessionId) + 1,
+          );
+        }
+        const cleared = dismissWorkerAttentionTypesInTx(
+          ctx.store,
+          workerSessionId,
+          ["STALLED_OR_ERROR"],
+          "resolved",
+        );
+        const clearedReview = dismissWorkerAttentionTypesInTx(
+          ctx.store,
+          workerSessionId,
+          ["READY_FOR_REVIEW"],
+          "dismissed",
+        );
+        if (cleared > 0 || clearedReview > 0) clearedSupersededCards = true;
+      };
       const controlTools = buildControlPlaneToolBindings(
         ctx,
         { ...turn, turnFence: resolveTurnFence(turn) },
@@ -136,8 +161,9 @@ export function createControlPlaneRoleSpec(): RoleSpec {
         loaded.callbackAllowances.allowedWorkerIds,
         loaded.callbackAllowances.allowedHandoffTopics,
         () => {
-          handoffCardCleared = true;
+          clearedSupersededCards = true;
         },
+        recordRetryInTx,
       );
 
       return {
@@ -170,7 +196,6 @@ export function createControlPlaneRoleSpec(): RoleSpec {
         onBeforeSettleInTx: () => false,
         resolveParentNoticeInTx: ({ defaultNotice }) => defaultNotice,
         commitArtifactsInTx: (translated) => {
-          let clearedSupersededCards = handoffCardCleared;
           if (turn.claimedNotices && turn.claimedNotices.length > 0) {
             for (const item of turn.claimedNotices) {
               ctx.store.mailbox.deleteParentNoticeIfFingerprint(item.id, item.fingerprint);
@@ -180,39 +205,7 @@ export function createControlPlaneRoleSpec(): RoleSpec {
             }
           }
 
-          if (
-            isUpdatesTurn &&
-            turn.allowNoticeRetryDispatch &&
-            translated.childDispatches.length > 0
-          ) {
-            for (const child of translated.childDispatches) {
-              if (
-                loaded.callbackAllowances.allowedWorkerIds &&
-                !loaded.callbackAllowances.allowedWorkerIds.has(child.workerSessionId)
-              ) {
-                continue;
-              }
-              if (ctx.store.getLatestRun(child.workerSessionId)?.status !== "failed") {
-                ctx.store.mailbox.setAutoRetryCount(
-                  child.workerSessionId,
-                  ctx.store.mailbox.getAutoRetryCount(child.workerSessionId) + 1,
-                );
-              }
-              const cleared = dismissWorkerAttentionTypesInTx(
-                ctx.store,
-                child.workerSessionId,
-                ["STALLED_OR_ERROR"],
-                "resolved",
-              );
-              const clearedReview = dismissWorkerAttentionTypesInTx(
-                ctx.store,
-                child.workerSessionId,
-                ["READY_FOR_REVIEW"],
-                "dismissed",
-              );
-              if (cleared > 0 || clearedReview > 0) clearedSupersededCards = true;
-            }
-          }
+          for (const child of translated.childDispatches) recordRetryInTx(child.workerSessionId);
           return {
             checkpointId: null,
             needsMirrorSync: false,
@@ -232,10 +225,10 @@ export function createControlPlaneRoleSpec(): RoleSpec {
     },
 
     translateTurnResult(ctx, turn, prepared, execResult) {
-      const dispatched =
-        prepared.internalState.dispatchedWorkers.length > 0
-          ? prepared.internalState.dispatchedWorkers
-          : execResult.evidence.dispatchedWorkers;
+      // Tool dispatches already scheduled their turns after commit. Only evidence-only
+      // drivers still need the settlement kernel to spawn children.
+      const bound = prepared.internalState.dispatchedWorkers;
+      const dispatched = bound.length > 0 ? bound : execResult.evidence.dispatchedWorkers;
       const baseReply = ReceiptSynthesisPolicy.finalizeControlReply({
         status: execResult.status,
         finalTurnText: execResult.finalTurnText,
@@ -261,7 +254,7 @@ export function createControlPlaneRoleSpec(): RoleSpec {
         if (!d.workerSessionId || d.attentionItemId) continue;
         const targetId = d.workerSessionId;
         const ws = ctx.store.transaction(() => ctx.store.getWorkerSession(targetId), "BEGIN");
-        if (ws?.workerState !== "running") continue;
+        if (!ws || (bound.length === 0 && ws.workerState !== "running")) continue;
         effectiveTopicId = ws.topicId;
         const topicTitle =
           ctx.store.transaction(() => ctx.store.getTopic(ws.topicId)?.title, "BEGIN") ?? ws.topicId;
@@ -274,7 +267,7 @@ export function createControlPlaneRoleSpec(): RoleSpec {
             prompt: d.prompt,
           }),
         );
-        if (!seenWorkers.has(ws.id)) {
+        if (bound.length === 0 && !seenWorkers.has(ws.id)) {
           seenWorkers.add(ws.id);
           childDispatches.push({
             workerSessionId: ws.id,
