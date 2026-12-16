@@ -46,6 +46,36 @@ const EXEC_CALLEE_NAMES = new Set([
   "runProjectScript",
 ]);
 
+const CP_EXEC_MEMBERS = new Set([
+  "spawn",
+  "spawnSync",
+  "exec",
+  "execSync",
+  "execFile",
+  "execFileSync",
+  "fork",
+]);
+
+const FS_READ_MEMBERS = new Set([
+  "readFileSync",
+  "readFile",
+  "openSync",
+  "open",
+  "createReadStream",
+]);
+
+const TIMERS_SLEEP_MEMBERS = new Set(["setTimeout"]);
+
+function classifyBuiltinModuleFamily(spec) {
+  if (spec === "fs" || spec === "node:fs") return "fs";
+  if (spec === "fs/promises" || spec === "node:fs/promises") return "fs/promises";
+  if (spec === "child_process" || spec === "node:child_process") return "cp";
+  if (spec === "timers" || spec === "node:timers") return "timers";
+  if (spec === "timers/promises" || spec === "node:timers/promises") return "timers/promises";
+  if (spec === "util" || spec === "node:util") return "util";
+  return null;
+}
+
 const BANNED_PROD_IDENTIFIERS = /^(?:fauxProvider|fauxAssistantMessage|DESK_MOCK_.*)$/;
 const PROCESS_ASSERTION_RE = /^(?:toHaveBeenCalled|toBeCalled)/;
 
@@ -411,40 +441,303 @@ function checkNoMockingAndProcessAssertions(relPath, sf) {
   return violations;
 }
 
-function checkNoBareSleepInFastTests(relPath, sf) {
-  const violations = [];
-  const timerSleepAliases = new Set();
+function extractStaticModuleRequireOrImport(expr) {
+  let cur = unwrapExpr(expr);
+  if (cur && ts.isAwaitExpression(cur)) cur = unwrapExpr(cur.expression);
+  if (!cur || !ts.isCallExpression(cur) || cur.arguments.length < 1) return null;
+  const callee = unwrapExpr(cur.expression);
+  const firstArg = unwrapExpr(cur.arguments[0]);
+  if (!firstArg || !ts.isStringLiteralLike(firstArg)) return null;
+  if (
+    callee.kind === ts.SyntaxKind.ImportKeyword ||
+    (ts.isIdentifier(callee) && callee.text === "require")
+  ) {
+    return firstArg.text;
+  }
+  return null;
+}
+
+function buildModuleBindingTracker(sf) {
+  const moduleNs = new Map([
+    ["globalThis", "global"],
+    ["global", "global"],
+    ["window", "global"],
+  ]);
+  const fsReadFns = new Set();
+  const cpExecFns = new Set(EXEC_CALLEE_NAMES);
+  const timerSleepFns = new Set(["setTimeout"]);
+  const promisifyFns = new Set(["promisify"]);
+  const timersPromisesImportSites = [];
+
+  const registerImportedMember = (family, importedName, localName) => {
+    if (!family || !localName) return;
+    if (family === "fs" || family === "fs/promises") {
+      if (importedName === "promises" && family === "fs") {
+        moduleNs.set(localName, "fs/promises");
+      } else if (FS_READ_MEMBERS.has(importedName)) {
+        fsReadFns.add(localName);
+      }
+    } else if (family === "cp") {
+      if (CP_EXEC_MEMBERS.has(importedName)) {
+        cpExecFns.add(localName);
+      }
+    } else if (family === "timers" || family === "timers/promises") {
+      if (importedName === "promises" && family === "timers") {
+        moduleNs.set(localName, "timers/promises");
+      } else if (TIMERS_SLEEP_MEMBERS.has(importedName)) {
+        timerSleepFns.add(localName);
+      }
+    } else if (family === "util") {
+      if (importedName === "promisify") {
+        promisifyFns.add(localName);
+      }
+    } else if (family === "global") {
+      if (TIMERS_SLEEP_MEMBERS.has(importedName)) {
+        timerSleepFns.add(localName);
+      }
+    }
+  };
 
   for (const stmt of sf.statements) {
-    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteralLike(stmt.moduleSpecifier)) continue;
-    const spec = stmt.moduleSpecifier.text;
-    if (spec === "node:timers/promises" || spec === "timers/promises") {
-      violations.push({
-        rule: "NO_BARE_SLEEP_IN_FAST_TESTS",
-        file: relPath,
-        line: lineOf(sf, stmt.getStart(sf)),
-        message: `Importing "${spec}" for real-time sleep is forbidden in unit/property/formal tests; use deterministic virtual clocks or direct event barriers`,
-      });
-      const bindings = stmt.importClause?.namedBindings;
-      if (bindings && ts.isNamedImports(bindings)) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
+      const family = classifyBuiltinModuleFamily(spec);
+      if (family === "timers/promises") {
+        timersPromisesImportSites.push({ spec, pos: stmt.getStart(sf) });
+      }
+      if (!family || !stmt.importClause) continue;
+      const clause = stmt.importClause;
+      if (clause.name) {
+        moduleNs.set(clause.name.text, family);
+      }
+      const bindings = clause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) {
+        moduleNs.set(bindings.name.text, family);
+      } else if (bindings && ts.isNamedImports(bindings)) {
         for (const el of bindings.elements) {
-          timerSleepAliases.add(el.name.text);
+          const imported = (el.propertyName ?? el.name).text;
+          registerImportedMember(family, imported, el.name.text);
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteralLike(stmt.moduleReference.expression)
+    ) {
+      const spec = stmt.moduleReference.expression.text;
+      const family = classifyBuiltinModuleFamily(spec);
+      if (family === "timers/promises") {
+        timersPromisesImportSites.push({ spec, pos: stmt.getStart(sf) });
+      }
+      if (family) moduleNs.set(stmt.name.text, family);
+    }
+  }
+
+  const resolveModuleFamily = (expr) => {
+    const clean = unwrapExpr(expr);
+    if (!clean) return null;
+    if (ts.isAwaitExpression(clean)) return resolveModuleFamily(clean.expression);
+    const reqSpec = extractStaticModuleRequireOrImport(clean);
+    if (reqSpec) return classifyBuiltinModuleFamily(reqSpec);
+    if (ts.isIdentifier(clean)) return moduleNs.get(clean.text) ?? null;
+    if (ts.isPropertyAccessExpression(clean) || ts.isElementAccessExpression(clean)) {
+      const member = extractAccessedMemberName(clean);
+      const recvFam = resolveModuleFamily(clean.expression);
+      if (!member || !recvFam) return null;
+      if (member === "default") return recvFam;
+      if (member === "promises" && recvFam === "fs") return "fs/promises";
+      if (member === "promises" && recvFam === "timers") return "timers/promises";
+    }
+    return null;
+  };
+
+  const unwrapPromisifyArg = (expr) => {
+    const clean = unwrapExpr(expr);
+    if (!clean || !ts.isCallExpression(clean) || clean.arguments.length < 1) return null;
+    const callee = unwrapExpr(clean.expression);
+    if (ts.isIdentifier(callee) && promisifyFns.has(callee.text)) {
+      return unwrapExpr(clean.arguments[0]);
+    }
+    if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+      const member = extractAccessedMemberName(callee);
+      const recvFam = resolveModuleFamily(callee.expression);
+      if (member === "promisify" && (recvFam === "util" || ts.isIdentifier(callee.expression))) {
+        return unwrapExpr(clean.arguments[0]);
+      }
+    }
+    return null;
+  };
+
+  const isFsReadCallee = (expr) => {
+    const clean = unwrapExpr(expr);
+    if (!clean) return false;
+    const promArg = unwrapPromisifyArg(clean);
+    if (promArg) return isFsReadCallee(promArg);
+    if (ts.isIdentifier(clean)) {
+      return (
+        fsReadFns.has(clean.text) || clean.text === "readFileSync" || clean.text === "readFile"
+      );
+    }
+    if (ts.isPropertyAccessExpression(clean) || ts.isElementAccessExpression(clean)) {
+      const member = extractAccessedMemberName(clean);
+      if (!member || !FS_READ_MEMBERS.has(member)) return false;
+      const recvFam = resolveModuleFamily(clean.expression);
+      if (recvFam === "fs" || recvFam === "fs/promises") return true;
+      if (member === "readFileSync" || member === "readFile") {
+        if (
+          ts.isPropertyAccessExpression(clean.expression) &&
+          clean.expression.name.text === "sys"
+        ) {
+          return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isCpExecCallee = (expr) => {
+    const clean = unwrapExpr(expr);
+    if (!clean) return false;
+    const promArg = unwrapPromisifyArg(clean);
+    if (promArg) return isCpExecCallee(promArg);
+    if (ts.isIdentifier(clean)) {
+      return cpExecFns.has(clean.text) || EXEC_CALLEE_NAMES.has(clean.text);
+    }
+    if (ts.isPropertyAccessExpression(clean) || ts.isElementAccessExpression(clean)) {
+      const member = extractAccessedMemberName(clean);
+      if (!member) return false;
+      const recvFam = resolveModuleFamily(clean.expression);
+      if (recvFam === "cp" && CP_EXEC_MEMBERS.has(member)) return true;
+      return EXEC_CALLEE_NAMES.has(member);
+    }
+    return false;
+  };
+
+  const isTimerSleepCallee = (expr) => {
+    const clean = unwrapExpr(expr);
+    if (!clean) return false;
+    const promArg = unwrapPromisifyArg(clean);
+    if (promArg) return isTimerSleepCallee(promArg);
+    if (ts.isIdentifier(clean)) {
+      return timerSleepFns.has(clean.text);
+    }
+    if (ts.isPropertyAccessExpression(clean) || ts.isElementAccessExpression(clean)) {
+      const member = extractAccessedMemberName(clean);
+      if (!member || !TIMERS_SLEEP_MEMBERS.has(member)) return false;
+      const recvFam = resolveModuleFamily(clean.expression);
+      if (recvFam === "timers" || recvFam === "timers/promises" || recvFam === "global") {
+        return true;
+      }
+      const recv = unwrapExpr(clean.expression);
+      if (ts.isIdentifier(recv) && (recv.text === "timers" || recv.text === "globalThis")) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const varDecls = [];
+  const collectDecls = (node) => {
+    if (ts.isCallExpression(node)) {
+      const reqSpec = extractStaticModuleRequireOrImport(node);
+      if (reqSpec && classifyBuiltinModuleFamily(reqSpec) === "timers/promises") {
+        timersPromisesImportSites.push({ spec: reqSpec, pos: node.getStart(sf) });
+      }
+    }
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      varDecls.push(node);
+    }
+    ts.forEachChild(node, collectDecls);
+  };
+  collectDecls(sf);
+
+  // Fixed-point propagation across variable aliases, object destructuring, and promisify(...) wrappers
+  for (let pass = 0; pass < 4; pass += 1) {
+    let changed = false;
+    const addSet = (set, key) => {
+      if (!set.has(key)) {
+        set.add(key);
+        changed = true;
+      }
+    };
+    const setMap = (map, key, val) => {
+      if (map.get(key) !== val) {
+        map.set(key, val);
+        changed = true;
+      }
+    };
+
+    for (const decl of varDecls) {
+      const init = unwrapExpr(decl.initializer);
+      if (!init) continue;
+      if (ts.isIdentifier(decl.name)) {
+        const local = decl.name.text;
+        const fam = resolveModuleFamily(init);
+        if (fam) setMap(moduleNs, local, fam);
+        if (isFsReadCallee(init)) addSet(fsReadFns, local);
+        if (isCpExecCallee(init)) addSet(cpExecFns, local);
+        if (isTimerSleepCallee(init)) addSet(timerSleepFns, local);
+        if (
+          (ts.isIdentifier(init) && promisifyFns.has(init.text)) ||
+          ((ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) &&
+            extractAccessedMemberName(init) === "promisify" &&
+            resolveModuleFamily(init.expression) === "util")
+        ) {
+          addSet(promisifyFns, local);
+        }
+      } else if (ts.isObjectBindingPattern(decl.name)) {
+        const fam = resolveModuleFamily(init);
+        if (!fam) continue;
+        const prevNsSize = moduleNs.size;
+        const prevFsSize = fsReadFns.size;
+        const prevCpSize = cpExecFns.size;
+        const prevTmSize = timerSleepFns.size;
+        const prevPrSize = promisifyFns.size;
+        for (const el of decl.name.elements) {
+          if (!ts.isIdentifier(el.name)) continue;
+          const propNode = el.propertyName ?? el.name;
+          const propName =
+            ts.isIdentifier(propNode) || ts.isStringLiteralLike(propNode) ? propNode.text : null;
+          if (propName) registerImportedMember(fam, propName, el.name.text);
+        }
+        if (
+          moduleNs.size !== prevNsSize ||
+          fsReadFns.size !== prevFsSize ||
+          cpExecFns.size !== prevCpSize ||
+          timerSleepFns.size !== prevTmSize ||
+          promisifyFns.size !== prevPrSize
+        ) {
+          changed = true;
         }
       }
     }
+    if (!changed) break;
+  }
+
+  return {
+    timersPromisesImportSites,
+    isFsReadCallee,
+    isCpExecCallee,
+    isTimerSleepCallee,
+  };
+}
+
+function checkNoBareSleepInFastTests(relPath, sf, bindings) {
+  const violations = [];
+
+  for (const site of bindings.timersPromisesImportSites) {
+    violations.push({
+      rule: "NO_BARE_SLEEP_IN_FAST_TESTS",
+      file: relPath,
+      line: lineOf(sf, site.pos),
+      message: `Importing "${site.spec}" for real-time sleep is forbidden in unit/property/formal tests; use deterministic virtual clocks or direct event barriers`,
+    });
   }
 
   const visit = (node) => {
     if (ts.isCallExpression(node)) {
-      const callee = unwrapExpr(node.expression);
-      const isBareSetTimeout =
-        (ts.isIdentifier(callee) &&
-          (callee.text === "setTimeout" || timerSleepAliases.has(callee.text))) ||
-        (ts.isPropertyAccessExpression(callee) &&
-          callee.name.text === "setTimeout" &&
-          ts.isIdentifier(callee.expression) &&
-          (callee.expression.text === "globalThis" || callee.expression.text === "timers"));
-      if (isBareSetTimeout) {
+      if (bindings.isTimerSleepCallee(node.expression)) {
         violations.push({
           rule: "NO_BARE_SLEEP_IN_FAST_TESTS",
           file: relPath,
@@ -636,21 +929,11 @@ function resolvesToRepoSrcTsFile(evaluated, absFilePath, rootDir) {
   return null;
 }
 
-function checkNoSrcTextAssertion(relPath, absFilePath, rootDir, sf, varInits) {
+function checkNoSrcTextAssertion(relPath, absFilePath, rootDir, sf, varInits, bindings) {
   const violations = [];
   const visit = (node) => {
     if (ts.isCallExpression(node) && node.arguments.length >= 1) {
-      const callee = unwrapExpr(node.expression);
-      const isReadCall =
-        (ts.isIdentifier(callee) &&
-          (callee.text === "readFileSync" || callee.text === "readFile")) ||
-        (ts.isPropertyAccessExpression(callee) &&
-          (callee.name.text === "readFileSync" || callee.name.text === "readFile") &&
-          !(
-            ts.isPropertyAccessExpression(callee.expression) &&
-            callee.expression.name.text === "sys"
-          ));
-      if (isReadCall) {
+      if (bindings.isFsReadCallee(node.expression)) {
         const evaluated = evaluateRepoAnchorExpr(node.arguments[0], varInits, absFilePath, rootDir);
         const hitRel = resolvesToRepoSrcTsFile(evaluated, absFilePath, rootDir);
         if (hitRel) {
@@ -658,7 +941,7 @@ function checkNoSrcTextAssertion(relPath, absFilePath, rootDir, sf, varInits) {
             rule: "NO_SRC_TEXT_ASSERTION",
             file: relPath,
             line: lineOf(sf, node.getStart(sf)),
-            message: `Ordinary test must not read production source text ("${hitRel}") via readFileSync/readFile for string/regex assertions; execute real modules instead`,
+            message: `Ordinary test must not read production source text ("${hitRel}") via fs read/open APIs for string/regex assertions; execute real modules instead`,
           });
         }
       }
@@ -720,19 +1003,13 @@ function detectBlindKillReason(tokens) {
   return null;
 }
 
-function checkNoBlindProcessKill(relPath, sf, varInits) {
+function checkNoBlindProcessKill(relPath, sf, varInits, bindings) {
   if (relPath === "scripts/audit-test-hygiene.mjs") return [];
   const violations = [];
 
   const visit = (node) => {
     if (ts.isCallExpression(node) && node.arguments.length >= 1) {
-      const callee = unwrapExpr(node.expression);
-      const fnName = ts.isIdentifier(callee)
-        ? callee.text
-        : ts.isPropertyAccessExpression(callee)
-          ? callee.name.text
-          : "";
-      if (EXEC_CALLEE_NAMES.has(fnName)) {
+      if (bindings.isCpExecCallee(node.expression)) {
         const tokens = [];
         for (const arg of node.arguments.slice(0, 2)) {
           extractStaticStrings(arg, varInits, tokens);
@@ -779,13 +1056,7 @@ function checkNoBlindProcessKill(relPath, sf, varInits) {
         const alreadyReportedOnCall =
           parentCall &&
           ts.isCallExpression(parentCall) &&
-          EXEC_CALLEE_NAMES.has(
-            ts.isIdentifier(parentCall.expression)
-              ? parentCall.expression.text
-              : ts.isPropertyAccessExpression(parentCall.expression)
-                ? parentCall.expression.name.text
-                : "",
-          );
+          bindings.isCpExecCallee(parentCall.expression);
         if (!alreadyReportedOnCall && elems.some((t) => /\.exe$/i.test(t) || /taskkill/i.test(t))) {
           violations.push({
             rule: "NO_BLIND_PROCESS_KILL",
@@ -819,6 +1090,7 @@ export function auditHygieneSource(relPath, sourceText, options = {}) {
 
   const sf = ts.createSourceFile(absFilePath, sourceText, ts.ScriptTarget.Latest, true, scriptKind);
   const varInits = collectVarInitializers(sf);
+  const bindings = buildModuleBindingTracker(sf);
   const violations = [];
 
   if (role.isProdSrc) {
@@ -828,12 +1100,14 @@ export function auditHygieneSource(relPath, sourceText, options = {}) {
     violations.push(...checkNoMockingAndProcessAssertions(role.norm, sf));
   }
   if (role.isFastTestNoSleep) {
-    violations.push(...checkNoBareSleepInFastTests(role.norm, sf));
+    violations.push(...checkNoBareSleepInFastTests(role.norm, sf, bindings));
   }
   if (role.isOrdinaryTestNoSrcRead) {
-    violations.push(...checkNoSrcTextAssertion(role.norm, absFilePath, rootDir, sf, varInits));
+    violations.push(
+      ...checkNoSrcTextAssertion(role.norm, absFilePath, rootDir, sf, varInits, bindings),
+    );
   }
-  violations.push(...checkNoBlindProcessKill(role.norm, sf, varInits));
+  violations.push(...checkNoBlindProcessKill(role.norm, sf, varInits, bindings));
 
   return violations;
 }

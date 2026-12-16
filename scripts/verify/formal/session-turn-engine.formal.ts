@@ -7,6 +7,10 @@ import type {
   EmpiricalTurnEvidence,
 } from "../../../dist/contracts/index.js";
 import { DeskCoordinator } from "../../../dist/orchestration/desk-coordinator.js";
+import {
+  applyWorkerLifecycleInTx,
+  reconcileStartupControlPlaneInTx,
+} from "../../../dist/orchestration/worker-lifecycle.js";
 import { openDatabase } from "../../../dist/state/db.js";
 
 const RETRY_DELAY_MS = 400;
@@ -43,6 +47,7 @@ type EngineAction =
   | { readonly kind: "driver_complete"; readonly runAlias: string }
   | { readonly kind: "driver_transient_fail"; readonly runAlias: string }
   | { readonly kind: "driver_ack_abort"; readonly runAlias: string }
+  | { readonly kind: "fence_epoch_without_signal"; readonly runAlias: string }
   | { readonly kind: "driver_zombie_complete"; readonly runAlias: string }
   | { readonly kind: "spawn_scout_wait"; readonly runAlias: string }
   | { readonly kind: "spawn_scout_async"; readonly runAlias: string }
@@ -288,6 +293,7 @@ interface ControlledTurnHandle {
   scoutOutcomeStatus: string | null;
   callbackDispatched: boolean;
   abortedSignalSeen: boolean;
+  staleEpochFencedInDb: boolean;
   settledInDriver: boolean;
   retryTimerHandle: NodeJS.Timeout | null;
   readonly resolvePromise: (result: AgentTurnExecutionResult) => void;
@@ -344,6 +350,8 @@ function formatActionLabel(act: EngineAction): string {
       return `driver_transient_fail(${act.runAlias})`;
     case "driver_ack_abort":
       return `driver_ack_abort(${act.runAlias})`;
+    case "fence_epoch_without_signal":
+      return `fence_epoch_without_signal(${act.runAlias})`;
     case "driver_zombie_complete":
       return `driver_zombie_complete(${act.runAlias})`;
     case "spawn_scout_wait":
@@ -373,6 +381,7 @@ interface ReplayHarness {
   watchdogFiresUsed: number;
   deltasUsed: number;
   scoutsSpawned: number;
+  epochFenceRacesUsed: number;
   immediateViolation: string | null;
 }
 
@@ -496,6 +505,7 @@ async function runReplaySession(
           scoutOutcomeStatus: null,
           callbackDispatched: false,
           abortedSignalSeen: request.signal.aborted,
+          staleEpochFencedInDb: false,
           settledInDriver: false,
           retryTimerHandle: null,
           resolvePromise: resolve,
@@ -594,6 +604,7 @@ async function runReplaySession(
       watchdogFiresUsed: 0,
       deltasUsed: 0,
       scoutsSpawned: 0,
+      epochFenceRacesUsed: 0,
       immediateViolation: null,
     };
 
@@ -681,7 +692,7 @@ async function runReplaySession(
         .sort((a, b) => a.runAlias.localeCompare(b.runAlias))
         .map(
           (h) =>
-            `${h.runAlias}@${h.threadAlias}:${h.phase}:c${h.streamChunks}:r${h.retriesUsed}:sw${h.awaitingScoutWait ? 1 : 0}:ss${h.spawnedScout ? 1 : 0}:cd${h.callbackDispatched ? 1 : 0}:ab${h.abortedSignalSeen ? 1 : 0}`,
+            `${h.runAlias}@${h.threadAlias}:${h.phase}:c${h.streamChunks}:r${h.retriesUsed}:sw${h.awaitingScoutWait ? 1 : 0}:ss${h.spawnedScout ? 1 : 0}:cd${h.callbackDispatched ? 1 : 0}:ab${h.abortedSignalSeen ? 1 : 0}:ef${h.staleEpochFencedInDb ? 1 : 0}`,
         )
         .join(",");
 
@@ -692,7 +703,7 @@ async function runReplaySession(
         `handles=(${handleParts})`,
         `imm=${clock.pendingImmediateCount()}`,
         `tmr=(${clock.timerSummarySignature()})`,
-        `cnt=${harness.humanTurnsSent},${harness.stopsUsed},${harness.transientDropsUsed},${harness.watchdogFiresUsed},${harness.scoutsSpawned}`,
+        `cnt=${harness.humanTurnsSent},${harness.stopsUsed},${harness.transientDropsUsed},${harness.watchdogFiresUsed},${harness.scoutsSpawned},${harness.epochFenceRacesUsed}`,
         `v=${harness.immediateViolation ?? ""}`,
       ].join("|");
     };
@@ -988,9 +999,31 @@ async function applyAction(
       );
       return;
     }
+    case "fence_epoch_without_signal": {
+      const h = harness.handlesByRunAlias.get(act.runAlias);
+      if (
+        !h ||
+        h.settledInDriver ||
+        h.abortedSignalSeen ||
+        h.staleEpochFencedInDb ||
+        h.phase !== "streaming"
+      ) {
+        return;
+      }
+      harness.epochFenceRacesUsed += 1;
+      h.staleEpochFencedInDb = true;
+      desk.store.transaction(() => {
+        if (h.threadAlias === "secretary") {
+          reconcileStartupControlPlaneInTx(desk.store);
+        } else {
+          applyWorkerLifecycleInTx(desk.store, h.threadId, "workflow_startup_abort");
+        }
+      });
+      return;
+    }
     case "driver_zombie_complete": {
       const h = harness.handlesByRunAlias.get(act.runAlias);
-      if (!h || h.settledInDriver || !h.abortedSignalSeen) return;
+      if (!h || h.settledInDriver || (!h.abortedSignalSeen && !h.staleEpochFencedInDb)) return;
       h.settledInDriver = true;
       harness.zombieAttemptedRuns.add(h.runAlias);
       h.resolvePromise(
@@ -1115,14 +1148,16 @@ function buildCandidateActions(
     .filter((h) => !h.settledInDriver)
     .sort((a, b) => a.runAlias.localeCompare(b.runAlias));
 
-  // 1. Aborted handles MUST test both cooperative ack_abort and racy late zombie_complete
-  const abortedHandles = openHandles.filter((h) => h.abortedSignalSeen);
-  if (abortedHandles.length > 0) {
-    const firstAborted = abortedHandles[0] as ControlledTurnHandle;
-    actions.push({ kind: "driver_ack_abort", runAlias: firstAborted.runAlias });
+  // 1. Aborted or DB-epoch-fenced handles MUST test cooperative ack_abort and/or racy late zombie_complete
+  const staleHandles = openHandles.filter((h) => h.abortedSignalSeen || h.staleEpochFencedInDb);
+  if (staleHandles.length > 0) {
+    const firstStale = staleHandles[0] as ControlledTurnHandle;
+    if (firstStale.abortedSignalSeen) {
+      actions.push({ kind: "driver_ack_abort", runAlias: firstStale.runAlias });
+    }
     actions.push({
       kind: "driver_zombie_complete",
-      runAlias: firstAborted.runAlias,
+      runAlias: firstStale.runAlias,
     });
     return actions;
   }
@@ -1234,6 +1269,15 @@ function buildCandidateActions(
       harness.transientDropsUsed < cfg.maxTransientDrops
     ) {
       actions.push({ kind: "driver_transient_fail", runAlias: h.runAlias });
+    }
+
+    if (
+      harness.epochFenceRacesUsed < 1 &&
+      !h.staleEpochFencedInDb &&
+      !h.callbackDispatched &&
+      (h.threadAlias === "secretary" || h.threadAlias.startsWith("S"))
+    ) {
+      actions.push({ kind: "fence_epoch_without_signal", runAlias: h.runAlias });
     }
 
     actions.push({ kind: "driver_complete", runAlias: h.runAlias });

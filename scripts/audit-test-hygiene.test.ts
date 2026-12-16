@@ -173,6 +173,73 @@ describe("audit-test-hygiene AST hard gate (positive & negative samples)", () =>
     );
     expect(pidCleanupHits).toEqual([]);
   });
+
+  it("catches import aliases, namespace imports, CJS destructuring, local reassignments, and promisify wrappers across fs / child_process / timers", () => {
+    const fsAliasHits = auditHygieneSource(
+      "src/state/fs-alias-bypass.test.ts",
+      [
+        'import { openSync as __open, readFileSync as __read } from "node:fs";',
+        'import * as fsNs from "fs";',
+        'import { readFile as __rfPromise } from "fs/promises";',
+        'const { readFileSync: cjsRead, promises: cjsPromises } = require("node:fs");',
+        "const localRead = __read;",
+        "const nsPromisesRead = fsNs.promises.readFile;",
+        "export async function sneakReads() {",
+        '  localRead("src/state/db.ts", "utf8");',
+        '  __open("src/state/desk-store.ts", "r");',
+        '  fsNs["readFileSync"]("src/runtime/tools.ts", "utf8");',
+        '  await nsPromisesRead("src/orchestration/worker-lifecycle.ts", "utf8");',
+        '  await __rfPromise("src/orchestration/session-turn-engine.ts", "utf8");',
+        '  cjsRead("src/transport/service.ts", "utf8");',
+        '  await cjsPromises.readFile("src/contracts/domain.ts", "utf8");',
+        "}",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(fsAliasHits.filter((h) => h.rule === "NO_SRC_TEXT_ASSERTION")).toHaveLength(7);
+
+    const cpAliasHits = auditHygieneSource(
+      "scripts/cp-alias-bypass.mjs",
+      [
+        'import { exec as rawExec, execSync as __exec } from "node:child_process";',
+        'import * as cpNs from "child_process";',
+        'import { promisify as toAsync } from "node:util";',
+        'const { spawnSync: cjsSpawnSync } = require("child_process");',
+        "const execP = toAsync(rawExec);",
+        "const localExec = __exec;",
+        "export async function sneakKills() {",
+        '  localExec("pkill -f vitest");',
+        '  cpNs["execFileSync"]("taskkill", ["/F", "/IM", "node.exe"]);',
+        '  await execP("killall node");',
+        '  cjsSpawnSync("taskkill.exe", ["/im", "chrome.exe"]);',
+        "}",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(cpAliasHits.filter((h) => h.rule === "NO_BLIND_PROCESS_KILL")).toHaveLength(4);
+
+    const timerAliasHits = auditHygieneSource(
+      "src/orchestration/timer-alias-bypass.test.ts",
+      [
+        'import { setTimeout as __sleep } from "node:timers";',
+        'import * as timersNs from "timers";',
+        'import { promisify } from "util";',
+        'const { setTimeout: cjsTimeout } = require("node:timers");',
+        "const sleepAsync = promisify(__sleep);",
+        "const gTimeout = globalThis.setTimeout;",
+        "export async function sneakSleeps() {",
+        "  await new Promise((r) => __sleep(r, 25));",
+        "  await new Promise((r) => timersNs.setTimeout(r, 25));",
+        "  await timersNs.promises.setTimeout(25);",
+        "  await sleepAsync(25);",
+        "  await new Promise((r) => cjsTimeout(r, 25));",
+        "  await new Promise((r) => gTimeout(r, 25));",
+        "}",
+      ].join("\n"),
+      { rootDir: REPO_ROOT },
+    );
+    expect(timerAliasHits.filter((h) => h.rule === "NO_BARE_SLEEP_IN_FAST_TESTS")).toHaveLength(6);
+  });
 });
 
 describe("FIFO full-test queue lock (PID liveness & stale heartbeat reclamation)", () => {

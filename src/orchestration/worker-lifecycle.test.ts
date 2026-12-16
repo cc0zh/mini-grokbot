@@ -2,7 +2,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentTurnDriver } from "../contracts/index.js";
+import type {
+  AgentTurnDriver,
+  AgentTurnExecutionRequest,
+  AgentTurnExecutionResult,
+} from "../contracts/index.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
@@ -198,5 +202,154 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     // Dismiss coworker releases slot cleanly
     const dismissed = desk.dismissCoworker(workerId);
     expect(dismissed.status).toBe(200);
+  });
+
+  it("cascades stopWorker from parent session to running child subagents in real :memory: SQLite orchestration", async () => {
+    const inFlightByThread = new Map<
+      string,
+      {
+        request: AgentTurnExecutionRequest;
+        resolve: (res: AgentTurnExecutionResult) => void;
+      }
+    >();
+    const flushImmediates = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    const controlledDriver: AgentTurnDriver = {
+      ...makeInertDriver(),
+      executeTurn: (request) =>
+        new Promise<AgentTurnExecutionResult>((resolve) => {
+          inFlightByThread.set(request.threadId, { request, resolve });
+        }),
+    };
+
+    const db = openDatabase(":memory:");
+    dbs.push(db);
+    const desk = new DeskCoordinator(db, controlledDriver, {
+      DESK_DISABLE_SCHEDULE_RUNNER: "1",
+      DESK_DISABLE_WATCHDOG: "1",
+      DESK_DISABLE_MEMORY_COMPACTION: "1",
+    });
+    coordinators.push(desk);
+
+    const topic = desk.createTopic({
+      title: "Cascade Stop Topic",
+      capabilityPackIds: ["project_fs"],
+    });
+    const dispatched = desk.dispatchWorker({
+      topicId: topic.id,
+      task: "Coordinate parent work with background scout",
+      requiresApproval: false,
+      requestedBy: "secretary",
+    });
+    expect(dispatched.accepted).toBe(true);
+    if (!dispatched.accepted) return;
+    const parentId = dispatched.workerSessionId;
+
+    const sendRes = await desk.sendMessage(parentId, {
+      text: "Launch a child scout and wait for instructions",
+      submissionId: "sub-cascade-parent-1",
+    });
+    expect(sendRes.status).toBe(200);
+    await flushImmediates();
+
+    const parentHandle = inFlightByThread.get(parentId);
+    expect(parentHandle).toBeDefined();
+    if (parentHandle?.request.toolSpec.plane !== "data") return;
+
+    const spawnRaw = (await parentHandle.request.toolSpec.toolHandlers.spawn_subagent?.({
+      agentType: "scout",
+      mode: "scout",
+      brief: "ChildScout",
+      prompt: "Inspect modules in background",
+      wait: false,
+    })) as { accepted?: boolean; childThreadId?: string; subagentSessionId?: string } | undefined;
+    expect(spawnRaw?.accepted).toBe(true);
+    await flushImmediates();
+
+    const childrenBeforeStop = desk.store.transaction(() =>
+      desk.store.listSubagentSessionsByParent(parentId),
+    );
+    expect(childrenBeforeStop).toHaveLength(1);
+    const childId = childrenBeforeStop[0]?.id ?? "";
+    expect(childId.length).toBeGreaterThan(0);
+
+    const childHandle = inFlightByThread.get(childId);
+    expect(childHandle).toBeDefined();
+    expect(
+      desk.store.transaction(() => ({
+        parentState: desk.store.getWorkerSession(parentId)?.workerState,
+        parentActiveRun: desk.store.getActiveRunId(parentId),
+        childState: desk.store.getWorkerSession(childId)?.workerState,
+        childActiveRun: desk.store.getActiveRunId(childId),
+      })),
+    ).toEqual({
+      parentState: "running",
+      parentActiveRun: parentHandle.request.runId,
+      childState: "running",
+      childActiveRun: childHandle?.request.runId ?? null,
+    });
+
+    // Stopping parent worker MUST cascade pause + run interruption + AbortSignal to running child subagents
+    const stopped = desk.stopWorker(parentId, { allowPreemptHuman: true });
+    expect(stopped.status).toBe(200);
+
+    const postStopSnap = desk.store.transaction(() => ({
+      parentState: desk.store.getWorkerSession(parentId)?.workerState,
+      parentActiveRun: desk.store.getActiveRunId(parentId),
+      parentLatestRun: desk.store.getLatestRun(parentId),
+      childState: desk.store.getWorkerSession(childId)?.workerState,
+      childActiveRun: desk.store.getActiveRunId(childId),
+      childLatestRun: desk.store.getLatestRun(childId),
+    }));
+
+    expect(postStopSnap.parentState).toBe("paused");
+    expect(postStopSnap.parentActiveRun).toBeNull();
+    expect(postStopSnap.parentLatestRun?.status).toBe("failed");
+    expect(parentHandle.request.signal.aborted).toBe(true);
+
+    expect(postStopSnap.childState).toBe("paused");
+    expect(postStopSnap.childActiveRun).toBeNull();
+    expect(postStopSnap.childLatestRun?.status).toBe("failed");
+    if (postStopSnap.childLatestRun?.status === "failed") {
+      expect(postStopSnap.childLatestRun.reason).toBe("interrupted");
+    }
+    expect(childHandle?.request.signal.aborted).toBe(true);
+
+    // Cleanly settle pending driver promises so engine teardown exits without dangling handles
+    parentHandle.resolve({
+      status: "aborted",
+      finalTurnText: "",
+      lastAnyTurnText: "",
+      stopReason: "aborted",
+      errorMessage: "aborted",
+      blockedToolAttempts: [],
+      llmTurnCount: 1,
+      toolCallCount: 1,
+      historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
+      evidence: {
+        dispatchedWorkers: [],
+        changedFiles: [],
+        verificationNotes: [],
+        askRequest: null,
+      },
+    });
+    childHandle?.resolve({
+      status: "aborted",
+      finalTurnText: "",
+      lastAnyTurnText: "",
+      stopReason: "aborted",
+      errorMessage: "aborted",
+      blockedToolAttempts: [],
+      llmTurnCount: 1,
+      toolCallCount: 0,
+      historyStats: { historyTotal: 0, historyIncluded: 0, historyOmitted: 0 },
+      evidence: {
+        dispatchedWorkers: [],
+        changedFiles: [],
+        verificationNotes: [],
+        askRequest: null,
+      },
+    });
+    await flushImmediates();
   });
 });

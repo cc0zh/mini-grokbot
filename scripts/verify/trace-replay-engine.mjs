@@ -22,12 +22,10 @@ let cachedCreateService = null;
 
 async function resolveCreateService() {
   if (cachedCreateService) return cachedCreateService;
-  const srcTarget = ["../..", "src", "transport", "service.ts"].join("/");
-  const distTarget = ["../..", "dist", "transport", "service.js"].join("/");
   try {
-    ({ createService: cachedCreateService } = await import(srcTarget));
+    ({ createService: cachedCreateService } = await import("../../src/transport/service.ts"));
   } catch {
-    ({ createService: cachedCreateService } = await import(distTarget));
+    ({ createService: cachedCreateService } = await import("../../dist/transport/service.js"));
   }
   return cachedCreateService;
 }

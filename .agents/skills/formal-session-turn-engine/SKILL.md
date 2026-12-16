@@ -32,7 +32,7 @@ description: >
 | `stop_worker(W1 / W2)` | `src/orchestration/worker-lifecycle.ts` `stopWorkerLifecycleOp` / `applyWorkerLifecycleInTx` |
 | `driver_delta` / `clock_advance_watchdog` | `src/orchestration/session-turn-engine.ts` `createUniversalTurnMonitor` & `src/orchestration/run-watchdog.ts` `RunWatchdog` |
 | `driver_transient_drop` / `clock_advance_retry` / `driver_transient_fail` | `src/orchestration/session-turn-engine.ts` `executeTurn` / `commitFencedTurnFailure` |
-| `driver_ack_abort` / `driver_zombie_complete` | `src/orchestration/session-turn-engine.ts` `commitFencedTurnCompletion` (`fencedTransaction(turnFence)`) |
+| `driver_ack_abort` / `fence_epoch_without_signal` / `driver_zombie_complete` | `src/orchestration/session-turn-engine.ts` `commitFencedTurnCompletion` (`fencedTransaction(turnFence)`) & `reconcileStartupControlPlaneInTx` / `applyWorkerLifecycleInTx` |
 | `spawn_scout_wait` / `spawn_scout_async` | `src/orchestration/subagent-operations.ts` `spawnSubagentOp` & `src/orchestration/subagent-settlement.ts` `awaitSpawnedSubagentCompletion` / `settleSubagentTurnOp` |
 | `secretary_callback_dispatch` | `src/orchestration/control-role-spec.ts` `createControlPlaneRoleSpec` & `src/orchestration/role-tool-bindings.ts` `buildControlPlaneToolBindings` |
 
@@ -43,7 +43,7 @@ description: >
 | 临时破坏改法 | 预期报错反例 |
 | --- | --- |
 | 在 `src/orchestration/worker-lifecycle.ts` 将 `WORKER_LIFECYCLE_POLICIES.stop_worker.cascadeChildren` 改为 `false` | `1. spawn_scout_async(R1) -> 2. stop_worker(W1) => SAFETY: paused/dismissed parent W1 left child subagent S1 in running state` |
-| 在 `src/orchestration/session-turn-engine.ts` 去掉完成分支的 `controller.signal.aborted`/`stale_epoch` 拦截并令 `commitFencedTurnCompletion` 绕过旧 `turnFence` 版本号校验 | `1. send_human(W1, queue) -> 2. stop_worker(W1) -> 3. driver_zombie_complete(R1) => SAFETY: zombie stale driver output polluted committed messages on W1` |
+| 在 `src/orchestration/session-turn-engine.ts` 单独令 `commitFencedTurnCompletion` (:337) 绕过旧 `turnFence` 版本号校验（即使保留 `:517` `controller.signal.aborted` 与 `:550` `stale_epoch`） | `1. fence_epoch_without_signal(R1) -> 2. driver_zombie_complete(R1) => SAFETY: zombie stale driver output polluted committed messages on secretary` |
 
 ## 验证范围与不覆盖清单
 
