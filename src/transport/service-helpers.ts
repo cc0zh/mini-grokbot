@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import type { z } from "zod";
 import type { AttachmentCasPort } from "../contracts/attachment-port.js";
 import type { httpEndpoints } from "../contracts/http.js";
-import type { ScheduleExternalProbePort } from "../contracts/skill-schedule-ports.js";
+import type { ScheduleExternalProbePort } from "../contracts/schedule-probe-port.js";
 import type { EditProjectFileInput } from "../contracts/workspace-edit-types.js";
 import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
 import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";

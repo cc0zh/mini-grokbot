@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { AttachmentCasPort } from "../contracts/attachment-port.js";
 import type { Message } from "../contracts/domain.js";
 import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
 import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
@@ -163,23 +162,11 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
   it("hydrates CAS image attachments, prioritizes active workflows when >16 topics exist, and computes additive context telemetry", () => {
     const sha = "a".repeat(64);
     const pngBytes = new Uint8Array([137, 80, 78, 71]);
-    const inMemoryCas: AttachmentCasPort = {
-      putVerifiedImage: () => ({
-        sha256: sha,
-        mimeType: "image/png",
-        bytes: pngBytes.byteLength,
-        width: 1,
-        height: 1,
-      }),
-      has: (id) => id === sha,
-      get: (id) =>
+    const inMemoryCas = {
+      get: (id: string) =>
         id === sha
           ? {
-              sha256: sha,
-              mimeType: "image/png",
-              byteLength: pngBytes.byteLength,
-              width: 1,
-              height: 1,
+              mimeType: "image/png" as const,
               bytes: pngBytes,
             }
           : null,
@@ -237,15 +224,38 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
     expect(rendered.xml).toContain('workflow id="wf_18"');
     expect(rendered.xml).toContain("<topic-index>");
 
+    const secHistory: Message[] = [
+      {
+        id: "sec-m1",
+        author: "user",
+        senderKind: "user",
+        text: "你好",
+        createdAt: "2026-12-16T00:00:00.000Z",
+      },
+      {
+        id: "sec-m2",
+        author: "assistant",
+        senderKind: "secretary",
+        runId: "sec-r1",
+        thinkingText: null,
+        text: "收到，已记录。",
+        createdAt: "2026-12-16T00:00:01.000Z",
+      },
+    ];
     const secPrompt = buildSecretaryUserPrompt({
-      history: [],
+      history: secHistory,
       situation,
-      currentText: "Status update",
+      currentText: "请汇总现状",
       systemPrompt: SECRETARY_SYSTEM_PROMPT,
       tools: [],
       contextWindow: 128_000,
     });
-    expect(secPrompt.promptMessage).toContain("<desk-situation");
+    expect(secPrompt.historyMessages.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(secPrompt.historyMessages[0])).toContain("你好");
+    const sitIdx = secPrompt.promptMessage.indexOf("<desk-situation");
+    const reqIdx = secPrompt.promptMessage.indexOf("<request>");
+    expect(sitIdx).toBeGreaterThanOrEqual(0);
+    expect(reqIdx).toBeGreaterThan(sitIdx);
     expect(
       formatDeskDispatchEnvelope({
         topicId: "top_1",

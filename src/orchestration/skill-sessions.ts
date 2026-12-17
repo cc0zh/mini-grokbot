@@ -1,7 +1,12 @@
 import type { Topic } from "../contracts/domain.js";
-import type { SkillRuntimePort } from "../contracts/skill-schedule-ports.js";
+import type { SkillRuntimePort } from "../contracts/skill-port.js";
 import type { DiscoveredSkillMeta, FrozenSkillCatalog } from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
+import type { SkillAssignmentTracker } from "./desk-types.js";
+
+export interface SkillTurnContext {
+  readonly skillRuntime?: SkillRuntimePort | undefined;
+}
 
 export const EMPTY_SKILL_CATALOG: FrozenSkillCatalog = Object.freeze({
   skills: Object.freeze([]),
@@ -15,7 +20,7 @@ export const EMPTY_SKILL_CATALOG: FrozenSkillCatalog = Object.freeze({
  * Holds per-thread skill assignments, frozen Position-2 skill catalogs,
  * and activated global skill directory grants across turns in memory.
  */
-export class SkillSessionManager {
+export class SkillSessionManager implements SkillAssignmentTracker {
   private readonly assignedSkillsByThread = new Map<string, readonly string[]>();
   private readonly frozenCatalogByThread = new Map<string, FrozenSkillCatalog>();
   private readonly activatedGlobalDirsByThread = new Map<string, Set<string>>();
@@ -143,7 +148,7 @@ export function collectControlWorkspaceRoots(
 }
 
 export function prepareControlTurnSkills(
-  skillSessions: SkillSessionManager | undefined,
+  skillSessions: SkillSessionManager | SkillAssignmentTracker | undefined,
   input: {
     readonly threadId: string;
     readonly workspaceRoots: readonly string[];
@@ -153,7 +158,7 @@ export function prepareControlTurnSkills(
   readonly availableSkillsXml?: string;
   readonly loadedSkills?: readonly DiscoveredSkillMeta[];
 } {
-  if (!skillSessions) return {};
+  if (!(skillSessions instanceof SkillSessionManager)) return {};
   const catalog = skillSessions.getOrFreezeControlCatalog(
     input.threadId,
     input.workspaceRoots,
@@ -166,7 +171,7 @@ export function prepareControlTurnSkills(
 }
 
 export function prepareDataTurnSkills(
-  skillSessions: SkillSessionManager | undefined,
+  skillSessions: SkillSessionManager | SkillAssignmentTracker | undefined,
   input: {
     readonly threadId: string;
     readonly executionRootDir: string | null;
@@ -183,7 +188,7 @@ export function prepareDataTurnSkills(
     readonly activatedGlobalSkillDirs: Set<string>;
   };
 } {
-  if (!skillSessions) {
+  if (!(skillSessions instanceof SkillSessionManager)) {
     const activatedGlobalSkillDirs = new Set<string>();
     return {
       skillCatalog: undefined,

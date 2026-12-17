@@ -242,4 +242,60 @@ describe("state/workspace-fs & workspace-query invariants", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("hides .desk metadata from tree view, serves structured 2-row CSV & HTML previews, and blocks ../secret.txt & .desk/checkpoints/x.json", () => {
+    const root = mkdtempSync(join(tmpdir(), "mgb-ws-interview-"));
+    try {
+      const interviewDir = join(root, "interview");
+      mkdirSync(join(interviewDir, "jd"), { recursive: true });
+      mkdirSync(join(interviewDir, "resume"), { recursive: true });
+      mkdirSync(join(interviewDir, ".desk", "checkpoints"), { recursive: true });
+      writeFileSync(
+        join(interviewDir, "jd", "senior.md"),
+        "# 高级后端工程师 JD\n要求高并发与 AI Agent 经验。",
+        "utf8",
+      );
+      writeFileSync(join(interviewDir, "resume", "main.md"), "# 初始简历 v0\n待精修", "utf8");
+      writeFileSync(
+        join(interviewDir, "tracker.csv"),
+        "公司,阶段,状态\nAcmeAI,简历,进行中\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(interviewDir, "score-chart.html"),
+        "<html><body><h1>Interview Progress</h1></body></html>",
+        "utf8",
+      );
+      writeFileSync(join(interviewDir, ".desk", "checkpoints", "x.json"), "{}", "utf8");
+
+      const paths = listWorkspaceTree(interviewDir).map((e) => e.path);
+      expect(paths).toContain("resume/main.md");
+      expect(paths).toContain("tracker.csv");
+      expect(paths).toContain("score-chart.html");
+      expect(paths.some((p) => p.startsWith(".desk"))).toBe(false);
+
+      const csvPreview = previewWorkspaceFile(interviewDir, "proj-interview", "tracker.csv");
+      expect(csvPreview.ok).toBe(true);
+      if (csvPreview.ok && csvPreview.preview.previewKind === "csv") {
+        expect(csvPreview.preview.rows).toHaveLength(2);
+        expect(csvPreview.preview.rows[1]).toEqual(["AcmeAI", "简历", "进行中"]);
+      }
+
+      const htmlPreview = previewWorkspaceFile(interviewDir, "proj-interview", "score-chart.html");
+      expect(htmlPreview.ok).toBe(true);
+
+      expect(previewWorkspaceFile(interviewDir, "proj-interview", "../secret.txt")).toEqual({
+        ok: false,
+        code: "invalid_path",
+      });
+      expect(
+        previewWorkspaceFile(interviewDir, "proj-interview", ".desk/checkpoints/x.json"),
+      ).toEqual({
+        ok: false,
+        code: "desk_meta_forbidden",
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

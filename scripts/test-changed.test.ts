@@ -14,7 +14,7 @@ describe("test-changed full-closure multi-suite routing", () => {
   it("maps dist/<plane>/<mod>.js imports back to src/<plane>/<mod>.ts(x) accurately", () => {
     expect(
       resolveRelativeModule(
-        "scripts/verify/cases/schedule-runner.mjs",
+        "scripts/verify/cases/coworker-subagent-and-rewind.mjs",
         "../../../dist/transport/service.js",
         graph.knownCodeSet,
       ),
@@ -49,7 +49,7 @@ describe("test-changed full-closure multi-suite routing", () => {
     expect(plan.vitestFiles).toContain("src/orchestration/session-turn-engine.formal.test.ts");
     expect(plan.vitestFiles).toContain("src/orchestration/stateful-dst.formal.test.ts");
     expect(plan.vitestFiles).toContain("src/state/workspace-stage.formal.test.ts");
-    expect(plan.deskCases).toContain("schedule-runner");
+    expect(plan.deskCases).toContain("coworker-subagent-and-rewind");
     expect(plan.buildMode).toBe("server");
   });
 
@@ -69,11 +69,11 @@ describe("test-changed full-closure multi-suite routing", () => {
     expect(directFormalPlan.buildMode).toBe("none");
 
     const directDeskPlan = planAffectedVerification(
-      ["scripts\\verify\\cases\\schedule-runner.mjs"],
+      ["scripts\\verify\\cases\\coworker-subagent-and-rewind.mjs"],
       { rootDir: REPO_ROOT, graph, webUiBuilt: true },
     );
     expect(directDeskPlan.vitestFiles).toEqual([]);
-    expect(directDeskPlan.deskCases).toEqual(["schedule-runner"]);
+    expect(directDeskPlan.deskCases).toEqual(["coworker-subagent-and-rewind"]);
     expect(directDeskPlan.buildMode).toBe("server");
 
     const kernelPlan = planAffectedVerification(["src\\governance\\ask-relay-kernel.ts"], {
@@ -136,5 +136,24 @@ describe("test-changed full-closure multi-suite routing", () => {
     });
     expect(biomePlan.fullSuiteReason).toBe("biome.json");
     expect(biomePlan.runAllVitest).toBe(true);
+  });
+
+  it("bounds in-process Vitest blast radius of all 4 domain contract ports to <= 15 files", () => {
+    for (const portFile of [
+      "src/contracts/skill-port.ts",
+      "src/contracts/schedule-probe-port.ts",
+      "src/contracts/attachment-port.ts",
+      "src/contracts/workspace-port.ts",
+    ]) {
+      const plan = planAffectedVerification([portFile], {
+        rootDir: REPO_ROOT,
+        graph,
+        webUiBuilt: true,
+      });
+      expect(
+        plan.vitestFiles.length,
+        `${portFile} hit ${plan.vitestFiles.length} Vitest files: ${plan.vitestFiles.join(", ")}`,
+      ).toBeLessThanOrEqual(15);
+    }
   });
 });

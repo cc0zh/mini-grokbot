@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -99,5 +99,35 @@ describe("Offline streaming & context fault replay suite (virtual clock + real p
     expect(replayed.recordedOutcome.livenessReason).toBe("watchdog_idle_model");
     expect(diff.virtualElapsedMs).toBeGreaterThanOrEqual(120_000);
     expect(diff.replayElapsedMs).toBeLessThan(3_000);
+  });
+
+  it("7. dynamically scans scripts/verify/traces/*.trace.json (all 8+ bundles) and replays every promoted trace not already covered above", async () => {
+    expect(existsSync(TRACES_DIR)).toBe(true);
+    const alreadyCovered = new Set([
+      "sse-pretoken-keepalive-long-think.trace.json",
+      "midstream-tcp-eof-retry-recovery.trace.json",
+      "oversized-tool-output-spill-inspect.trace.json",
+      "self-formatting-script-tree-hash-reconcile.trace.json",
+      "self-formatting-stale-hash-unverified.trace.json",
+      "context-window-overflow-compaction.trace.json",
+      "sse-silent-hang-watchdog-timeout.trace.json",
+    ]);
+    const promotedFiles = readdirSync(TRACES_DIR)
+      .filter((f) => f.endsWith(".trace.json"))
+      .sort();
+    expect(promotedFiles.length).toBeGreaterThanOrEqual(8);
+    for (const covered of alreadyCovered) {
+      expect(promotedFiles).toContain(covered);
+    }
+    const remaining = promotedFiles.filter((f) => !alreadyCovered.has(f));
+    expect(remaining.length).toBeGreaterThanOrEqual(1);
+    for (const filename of remaining) {
+      const bundle = loadPromotedTrace(filename);
+      const { diff, replayed } = await replayTraceBundle(bundle);
+      expect(diff.statusMatch, `${filename} statusMatch`).toBe(true);
+      expect(replayed.recordedOutcome.changedFiles, `${filename} changedFiles`).toEqual(
+        bundle.recordedOutcome.changedFiles,
+      );
+    }
   });
 });

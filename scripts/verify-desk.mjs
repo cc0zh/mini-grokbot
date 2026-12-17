@@ -13,15 +13,11 @@ const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const HEAVY_CASES_FIRST = [
   "live-config",
   "schema-version",
-  "web-fallback",
   "workflow-arena-and-tdd",
   "coworker-subagent-and-rewind",
   "secretary-coworker-empirical",
   "kernel-steer-and-handoff",
   "receipt-and-ask-relay",
-  "workspace-and-escalation",
-  "workspace-core-workflow",
-  "snapshot-isolation-and-merge",
   "skill-v0-benchmark",
   "live-openai-compat",
 ];

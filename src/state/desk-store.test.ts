@@ -299,6 +299,22 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
       const loaded = cas2.get(put.sha256);
       expect(loaded?.width).toBe(12);
       expect(loaded?.height).toBe(9);
+
+      // Same-millisecond runs break ties by insertion order (rowid DESC), not lexicographical UUID
+      store.ensureSecretarySession();
+      const sameMsTs = "2026-01-01T00:00:00.000Z";
+      const earlierRunId = "ffff0000-0000-4000-8000-000000000001";
+      const laterRunId = "00000000-0000-4000-8000-000000000002";
+      const insertRun = db.prepare(
+        "INSERT INTO runs (thread_id, id, input_message_id, owner_kind, status, started_at, ended_at) VALUES ('secretary', ?, ?, 'human', 'completed', ?, ?)",
+      );
+      insertRun.run(earlierRunId, "msg-earlier", sameMsTs, sameMsTs);
+      insertRun.run(laterRunId, "msg-later", sameMsTs, sameMsTs);
+
+      const secRuns = store.listRuns("secretary");
+      expect(secRuns.map((r) => r.id)).toEqual([earlierRunId, laterRunId]);
+      expect(store.getLatestRun("secretary")?.id).toBe(laterRunId);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       db.close();
       rmSync(root, { recursive: true, force: true });

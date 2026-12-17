@@ -8,7 +8,6 @@ import {
   type ToolExecutionMode,
 } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, StopReason } from "@earendil-works/pi-ai";
-import type { VisionHydrationOptions } from "../contracts/attachment-port.js";
 import {
   DESK_STEER_CLOSE_TAG,
   DESK_STEER_OPEN_TAG,
@@ -29,6 +28,7 @@ import {
   type LlmStreamRetryPolicy,
   wrapStreamFnWithTransientRetry,
 } from "./llm-stream-retry.js";
+import type { PromptVisionLookup } from "./replay-messages.js";
 import { toolProgressPhrase, toolRisk } from "./tools.js";
 import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";
 
@@ -65,7 +65,7 @@ export interface RunSessionLoopInput {
   maxLlmTurns?: number | undefined;
   maxToolCalls?: number | undefined;
   traceCollector?: TurnTraceCollector | undefined;
-  vision?: VisionHydrationOptions | undefined;
+  vision?: PromptVisionLookup | undefined;
   retryPolicy?: LlmStreamRetryPolicy | undefined;
 }
 

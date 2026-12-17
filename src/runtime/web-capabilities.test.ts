@@ -288,7 +288,10 @@ describe("web-capabilities", () => {
       if (r2.ok) {
         expect(r2.source).toBe("direct_fetch");
         expect(r2.results[0]?.url).toBe("https://sqlite.org/wal.html");
+        expect(r2.results[0]?.title).toBe("SQLite WAL");
       }
+
+      expect(exaCalls).toBe(4);
 
       mode = "all_down";
       const r3 = await provider.webSearch("offline");
@@ -296,9 +299,52 @@ describe("web-capabilities", () => {
       if (!r3.ok) {
         expect(r3.code).toBe("web_search_failed");
         expect(r3.fallbackHint).toContain("<memory-index>");
+        expect(r3.fallbackHint).toContain("memory_search");
+        expect(r3.fallbackHint).not.toContain("memory_upsert");
       }
     } finally {
       await closeServer(server);
+    }
+  });
+
+  it("retries transient webFetch ECONNRESET once and returns non-memory_upsert fallbackHint on 502 exhaustion", async () => {
+    const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    let fetchCalls = 0;
+    let mode: "retry_ok" | "http_502" = "retry_ok";
+    const provider = createWebCapabilityProvider(
+      {},
+      {
+        lookupImpl: publicLookup,
+        retryDelayMs: 0,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          if (mode === "retry_ok") {
+            if (fetchCalls === 1) throw new Error("ECONNRESET");
+            return new Response(
+              "<html><title>Fetched OK</title><body><p>Recovered body</p></body></html>",
+              { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },
+            );
+          }
+          return new Response("bad gateway", { status: 502 });
+        },
+      },
+    );
+
+    const okFetch = await provider.webFetch("https://example.com/article");
+    expect(okFetch.ok).toBe(true);
+    expect(fetchCalls).toBe(2);
+    if (okFetch.ok) {
+      expect(okFetch.title).toBe("Fetched OK");
+      expect(okFetch.rawBody).toContain("Recovered body");
+    }
+
+    mode = "http_502";
+    const failFetch = await provider.webFetch("https://example.com/down");
+    expect(failFetch.ok).toBe(false);
+    if (!failFetch.ok) {
+      expect(failFetch.code).toBe("fetch_http_502");
+      expect(failFetch.fallbackHint).toContain("<memory-index>");
+      expect(failFetch.fallbackHint).not.toContain("memory_upsert");
     }
   });
 

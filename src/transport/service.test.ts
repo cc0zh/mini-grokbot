@@ -476,5 +476,105 @@ describe("transport createService end-to-end orchestration invariants", () => {
       const body = (await res.json()) as { error?: { code?: string } };
       expect(body.error?.code).toBe("invalid_request");
     }
+
+    // PATCH memoryDoc NUL rejection, Topic CRUD / CJK / archive-restore, runtime secret stripping, /pages/* 404, and unknown attachment SHA 400
+    const liveSvc = createService({
+      dbPath: ":memory:",
+      accessToken: token,
+      env: {
+        AI_MODE: "live",
+        OPENAI_API_KEY: "secret-key-must-never-leak",
+        OPENAI_BASE_URL: "https://example.invalid/v1",
+        OPENAI_MODEL: "gpt-showcase-test",
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
+      },
+    });
+    services.push(liveSvc);
+
+    const snap0 = await liveSvc.app.request("/api/v1/desk", { headers });
+    expect(snap0.status).toBe(200);
+    const snap0Json = (await snap0.json()) as {
+      runtime: Record<string, unknown>;
+    };
+    expect(snap0Json.runtime).toEqual({
+      aiMode: "live",
+      modelId: "gpt-showcase-test",
+    });
+    expect("apiKey" in snap0Json.runtime).toBe(false);
+    expect("baseUrl" in snap0Json.runtime).toBe(false);
+    expect(JSON.stringify(snap0Json).includes("secret-key-must-never-leak")).toBe(false);
+
+    const createdRes = await liveSvc.app.request("/api/v1/desk/topics", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: "初始主题", memoryDoc: "初始记忆" }),
+    });
+    expect(createdRes.status).toBe(201);
+    const createdJson = (await createdRes.json()) as { id: string; archivedAt: string | null };
+    expect(createdJson.archivedAt).toBeNull();
+
+    const memListRes = await liveSvc.app.request(
+      `/api/v1/desk/memory?scope=topic&topicId=${encodeURIComponent(createdJson.id)}`,
+      { headers },
+    );
+    expect(memListRes.status).toBe(200);
+    const memListJson = (await memListRes.json()) as { items: Array<{ detail: string }> };
+    expect(memListJson.items.some((m) => m.detail.includes("初始记忆"))).toBe(true);
+
+    const updatedMemory = '核心约定：\n- 第一条 "严格不丢消息"\n- 第二条 📌 仅做本地私有部署';
+    const patchedRes = await liveSvc.app.request(`/api/v1/desk/topics/${createdJson.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ title: "重构后主题 📌", memoryDoc: updatedMemory }),
+    });
+    expect(patchedRes.status).toBe(200);
+    const patchedJson = (await patchedRes.json()) as { title: string; archivedAt: string | null };
+    expect(patchedJson.title).toBe("重构后主题 📌");
+    expect(patchedJson.archivedAt).toBeNull();
+
+    const nulMemPatch = await liveSvc.app.request(`/api/v1/desk/topics/${createdJson.id}`, {
+      method: "PATCH",
+      headers,
+      body: '{"memoryDoc":"bad\\u0000text"}',
+    });
+    expect(nulMemPatch.status).toBe(400);
+
+    const archivedRes = await liveSvc.app.request(`/api/v1/desk/topics/${createdJson.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ archived: true }),
+    });
+    expect(archivedRes.status).toBe(200);
+    const archivedJson = (await archivedRes.json()) as { archivedAt: string | null };
+    expect(typeof archivedJson.archivedAt === "string" && archivedJson.archivedAt.length > 0).toBe(
+      true,
+    );
+
+    const restoredRes = await liveSvc.app.request(`/api/v1/desk/topics/${createdJson.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ archived: false }),
+    });
+    expect(restoredRes.status).toBe(200);
+    expect(((await restoredRes.json()) as { archivedAt: string | null }).archivedAt).toBeNull();
+
+    const pageGone = await liveSvc.app.request("/api/v1/desk/pages/nonexistent", { headers });
+    expect(pageGone.status).toBe(404);
+
+    const unknownAttSend = await liveSvc.app.request("/api/v1/desk/sessions/secretary/messages", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        submissionId: "sub-bad-att",
+        text: "",
+        attachments: ["a".repeat(64)],
+      }),
+    });
+    expect(unknownAttSend.status).toBe(400);
+    expect(((await unknownAttSend.json()) as { error: { code: string } }).error.code).toBe(
+      "attachment_not_found",
+    );
   });
 });
