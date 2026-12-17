@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { agentTypeSchema, type CapabilityPackId } from "./tool-catalog.js";
+import { agentTypeSchema, type CapabilityPackId } from "./agent-primitives.js";
 
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();

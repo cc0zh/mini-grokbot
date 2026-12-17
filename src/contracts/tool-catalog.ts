@@ -1,71 +1,11 @@
 import { z } from "zod";
-
-export const capabilityPackIdSchema = z.enum([
-  "topic_memory",
-  "web_search_fetch",
-  "project_fs",
-  "project_exec",
-]);
-export type CapabilityPackId = z.infer<typeof capabilityPackIdSchema>;
-export const CAPABILITY_PACK_IDS = capabilityPackIdSchema.options;
-
-export const agentTypeSchema = z.enum(["general", "scout", "worker", "reviewer", "tester"]);
-export type AgentType = z.infer<typeof agentTypeSchema>;
-export const AGENT_TYPE_IDS = agentTypeSchema.options;
-
-export const MAX_ACTIVE_COWORKERS = 5;
-export const TESTER_DEFAULT_WRITE_SCOPE = Object.freeze([
-  "**/*.test.*",
-  "**/*.spec.*",
-  "test/**",
-  "tests/**",
-  "scripts/verify/**",
-] as const);
+import { type AgentType, type CapabilityPackId, MAX_CALLER_DEPTH } from "./agent-primitives.js";
 
 export type ToolRiskKind = "read" | "control" | "write";
 export type ToolExecutionConcurrency = "sequential" | "parallel";
 export type ControlPlaneToolGroup = "control" | "shared";
 export type WorkerScopeToolPolicy = "default" | "topic_only_write";
 export type DelegatedTrustToolPolicy = "allow" | "forbid" | "list_action_only" | "topic_scope_only";
-
-export interface CapabilityPackCatalogEntry {
-  readonly id: CapabilityPackId;
-  readonly label: string;
-  readonly description: string;
-  readonly topicScoped: true;
-}
-
-export const CAPABILITY_PACK_CATALOG: Readonly<
-  Record<CapabilityPackId, CapabilityPackCatalogEntry>
-> = Object.freeze({
-  topic_memory: Object.freeze({
-    id: "topic_memory",
-    label: "记忆能力包",
-    description:
-      "Search summaries, read full topic/global experiences, and record active topic experiences.",
-    topicScoped: true,
-  }),
-  web_search_fetch: Object.freeze({
-    id: "web_search_fetch",
-    label: "联网检索",
-    description: "Search the web and fetch page contents within the topic's execution sandbox.",
-    topicScoped: true,
-  }),
-  project_fs: Object.freeze({
-    id: "project_fs",
-    label: "项目文件",
-    description:
-      "List, find, search, read, edit, and write files inside the bound project folder (excluding .desk metadata).",
-    topicScoped: true,
-  }),
-  project_exec: Object.freeze({
-    id: "project_exec",
-    label: "脚本执行",
-    description:
-      "Run commands inside the bound project folder with shell: false (direct argv; shell operators | & ; < > $() and cmd/powershell/bash are forbidden). Supports optional workspace-relative cwd.",
-    topicScoped: true,
-  }),
-});
 
 export interface ToolCatalogEntry {
   readonly id: string;
@@ -541,8 +481,6 @@ export const MULTI_FILE_READ_TOOL_SET: ReadonlySet<string> = new Set(
     .filter((entry) => entry.multiFileRead === true)
     .map((entry) => entry.id),
 );
-
-export const MAX_CALLER_DEPTH = 2;
 
 export function getToolCatalogEntry(toolName: string): ToolCatalogEntry | undefined {
   return Object.hasOwn(TOOL_CATALOG, toolName) ? TOOL_CATALOG[toolName as ToolId] : undefined;

@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import type { SessionKind } from "../contracts/session-state.js";
 import {
   type AgentType,
   type CapabilityPackId,
+  TESTER_DEFAULT_WRITE_SCOPE,
+} from "../contracts/agent-primitives.js";
+import type { SessionKind } from "../contracts/session-state.js";
+import {
   getToolCatalogEntry,
   isToolAllowedAtDepth,
-  TESTER_DEFAULT_WRITE_SCOPE,
   type ToolCatalogEntry,
   type ToolRiskKind,
 } from "../contracts/tool-catalog.js";

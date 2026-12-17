@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import {
   listWorkspaceTree,
   scanWorkspaceManifest,

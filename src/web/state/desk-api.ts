@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { CapabilityPackId } from "../../contracts/agent-primitives.js";
 import {
   type DeskAttachmentMeta,
   deskAttachmentMetaSchema,
@@ -61,7 +62,6 @@ import {
   memoryItemSchema,
 } from "../../contracts/memory-schemas.js";
 import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
-import type { CapabilityPackId } from "../../contracts/tool-catalog.js";
 import {
   type DeskListWorkflowsResponse,
   type DeskWorkflowActionResponse,

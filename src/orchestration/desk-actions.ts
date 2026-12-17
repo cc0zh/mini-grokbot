@@ -1,4 +1,9 @@
 import {
+  type AgentType,
+  type CapabilityPackId,
+  MAX_ACTIVE_COWORKERS,
+} from "../contracts/agent-primitives.js";
+import {
   type ApprovalDispatchPayload,
   type AttentionItem,
   type EpochFenceToken,
@@ -10,11 +15,6 @@ import {
   workerReceiptSchema,
 } from "../contracts/domain.js";
 import type { MessageSenderKind, WorkerState } from "../contracts/session-state.js";
-import {
-  type AgentType,
-  type CapabilityPackId,
-  MAX_ACTIVE_COWORKERS,
-} from "../contracts/tool-catalog.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "../contracts/tool-handler-ports.js";
 import type { WorkflowRunRecord, WorkflowRunSummary } from "../contracts/workflow-schemas.js";
 import type { TaskLifecycleMode } from "../contracts/workspace-schemas.js";

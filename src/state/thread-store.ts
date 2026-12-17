@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { AgentType, CapabilityPackId } from "../contracts/agent-primitives.js";
 import {
   type SecretarySession,
   secretarySessionSchema,
@@ -13,7 +14,6 @@ import {
   sessionKindSchema,
   type WorkerState,
 } from "../contracts/session-state.js";
-import type { AgentType, CapabilityPackId } from "../contracts/tool-catalog.js";
 import { nowIso, secretaryFromRow, workerFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";
 

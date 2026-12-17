@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
+import type { CapabilityPackId } from "../contracts/agent-primitives.js";
 import type { ForkPromoteStrategy } from "../contracts/session-state.js";
-import type { CapabilityPackId } from "../contracts/tool-catalog.js";
 import type {
   WorkflowBlueprint,
   WorkflowEffect,

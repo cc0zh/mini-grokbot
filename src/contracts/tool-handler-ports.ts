@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  type AgentType,
+  agentTypeSchema,
+  type CapabilityPackId,
+  capabilityPackIdSchema,
+} from "./agent-primitives.js";
 import { MAX_MESSAGE_ATTACHMENTS } from "./attachment-schemas.js";
 import {
   type ApprovalDispatchPayload,
@@ -14,13 +20,7 @@ import type {
 } from "./receipt-schemas.js";
 import type { WorkerState } from "./session-state.js";
 import { activateSkillInputSchema, skillNameListSchema } from "./skill-schemas.js";
-import {
-  type AgentType,
-  agentTypeSchema,
-  type CapabilityPackId,
-  capabilityPackIdSchema,
-  type ToolId,
-} from "./tool-catalog.js";
+import type { ToolId } from "./tool-catalog.js";
 import { TOOL_OUTPUT_MAX_LINES } from "./tool-output.js";
 import {
   MAX_FORK_BRANCHES,

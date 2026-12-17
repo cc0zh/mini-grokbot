@@ -1,3 +1,4 @@
+import type { AgentType, CapabilityPackId } from "./agent-primitives.js";
 import type {
   DeskBlockedToolAttempt,
   DeskQueuedUpdate,
@@ -24,7 +25,6 @@ import type {
 } from "./receipt-schemas.js";
 import type { SessionLoopTerminalStatus, VerificationStatus } from "./session-state.js";
 import type { DiscoveredSkillMeta } from "./skill-schemas.js";
-import type { AgentType, CapabilityPackId } from "./tool-catalog.js";
 import type { TypedToolHandlerMap } from "./tool-handler-ports.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
 import type { CowReadonlyMount, SnapshotSandboxMode } from "./workspace-schemas.js";

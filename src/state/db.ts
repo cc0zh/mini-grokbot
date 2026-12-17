@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 
 export type SqliteDatabase = DatabaseSync;
 
+import { AGENT_TYPE_IDS } from "../contracts/agent-primitives.js";
 import {
   attentionItemStatusSchema,
   attentionItemTypeSchema,
@@ -29,7 +30,6 @@ import {
   WORKER_ASK_RELAY_STATUSES,
   WORKER_STATES,
 } from "../contracts/session-state.js";
-import { AGENT_TYPE_IDS } from "../contracts/tool-catalog.js";
 import {
   workflowPresetSourceSchema,
   workflowRunStatusSchema,

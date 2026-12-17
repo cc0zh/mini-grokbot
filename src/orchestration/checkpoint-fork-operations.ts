@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { type AgentType, MAX_ACTIVE_COWORKERS } from "../contracts/agent-primitives.js";
 import type {
   DeskDiscardForkResponse,
   DeskForkCheckpointResponse,
   DeskPromoteForkResponse,
 } from "../contracts/domain.js";
 import type { ForkPromoteStrategy } from "../contracts/session-state.js";
-import { type AgentType, MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import type { Checkpoint } from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { prepareCheckpointDiffAssets, snapshotBaselineBlobs } from "../state/checkpoints.js";

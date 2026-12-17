@@ -12,13 +12,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { mintEpochFenceToken } from "../contracts/domain.js";
-import {
-  CAPABILITY_PACK_IDS,
-  getToolCatalogEntry,
-  toolIdSchema,
-  WORKER_TOOL_SET,
-} from "../contracts/tool-catalog.js";
+import { getToolCatalogEntry, toolIdSchema, WORKER_TOOL_SET } from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import { runProjectScript } from "../runtime/project-exec.js";

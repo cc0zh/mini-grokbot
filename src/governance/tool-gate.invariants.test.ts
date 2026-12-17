@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS, getToolCatalogEntry } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
+import { getToolCatalogEntry } from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import {
   createToolGate,

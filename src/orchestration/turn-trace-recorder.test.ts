@@ -11,8 +11,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import type { TurnTraceBundle } from "../contracts/trace-schemas.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";

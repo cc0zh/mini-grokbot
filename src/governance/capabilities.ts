@@ -1,9 +1,11 @@
-import type { SessionKind } from "../contracts/session-state.js";
 import {
   type AgentType,
   CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
+} from "../contracts/agent-primitives.js";
+import type { SessionKind } from "../contracts/session-state.js";
+import {
   isToolAllowedAtDepth,
   TOOL_CATALOG,
   type ToolCatalogEntry,

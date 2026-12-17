@@ -1,3 +1,4 @@
+import type { AgentType } from "./agent-primitives.js";
 import type {
   DeskBlockedToolAttempt,
   DeskQueuedUpdate,
@@ -8,7 +9,6 @@ import type {
 } from "./domain.js";
 import type { MemoryItem } from "./memory-schemas.js";
 import type { RunFailure, RunOwnerKind, SessionKind, WorkerState } from "./session-state.js";
-import type { AgentType } from "./tool-catalog.js";
 import type { TaskMeta } from "./workspace-schemas.js";
 
 export interface TraceWorkspaceManifestEntry {

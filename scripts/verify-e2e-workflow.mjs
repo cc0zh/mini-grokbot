@@ -230,7 +230,7 @@ async function auditCleanDesignInvariants(
 ensureDistBuilt({ rootDir, force: buildRequested });
 
 const { createService } = await import("../dist/transport/service.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/tool-catalog.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
 
 const tempDir = await mkdtemp(join(tmpdir(), "mini-grokbot-e2e-workflow-"));
 const dbPath = join(tempDir, "workflow-e2e.sqlite");

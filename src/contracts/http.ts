@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentTypeSchema } from "./agent-primitives.js";
 import {
   attachmentParamsSchema,
   deskAttachmentMetaSchema,
@@ -48,7 +49,6 @@ import {
   deskUpdateMemoryBodySchema,
   memoryItemSchema,
 } from "./memory-schemas.js";
-import { agentTypeSchema } from "./tool-catalog.js";
 import {
   deskListWorkflowsResponseSchema,
   deskWorkflowActionResponseSchema,

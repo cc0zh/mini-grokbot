@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { type PbtRng, runProperty } from "../contracts/pbt-harness.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import {
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,

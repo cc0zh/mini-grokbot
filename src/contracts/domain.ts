@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { agentTypeSchema, capabilityPackIdSchema } from "./agent-primitives.js";
 import { MAX_MESSAGE_ATTACHMENTS, sha256HexSchema } from "./attachment-schemas.js";
 import {
   type DeskQueuedUpdateKind,
@@ -16,7 +17,6 @@ import {
   workerStateSchema,
 } from "./session-state.js";
 import { skillNameListSchema } from "./skill-schemas.js";
-import { agentTypeSchema, capabilityPackIdSchema } from "./tool-catalog.js";
 import {
   checkpointFileChangeSchema,
   checkpointSchema,

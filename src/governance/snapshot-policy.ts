@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { type CapabilityPackId, MAX_CALLER_DEPTH } from "../contracts/tool-catalog.js";
+import { type CapabilityPackId, MAX_CALLER_DEPTH } from "../contracts/agent-primitives.js";
 import {
   type CheckpointFileChange,
   type ChildCapabilityValidationResult,

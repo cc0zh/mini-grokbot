@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { createDeterministicVirtualClock } from "../contracts/virtual-clock.js";
 import { createKeepaliveTappedFetch } from "../runtime/trace-tap.js";
 import { makeCompletedTurnResult } from "./driver-test-fixture.js";

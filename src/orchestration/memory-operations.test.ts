@@ -3,8 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { mintEpochFenceToken } from "../contracts/domain.js";
-import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_SET } from "../contracts/tool-catalog.js";
+import { SECRETARY_TOOL_SET } from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../runtime/desk-context.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";

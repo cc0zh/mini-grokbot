@@ -1,4 +1,4 @@
-import { AGENT_TYPE_IDS, type AgentType } from "../contracts/tool-catalog.js";
+import { AGENT_TYPE_IDS, type AgentType } from "../contracts/agent-primitives.js";
 import type { WorkflowBlueprint, WorkflowValidationError } from "../contracts/workflow-schemas.js";
 
 const VALID_AGENT_TYPES = new Set<string>(AGENT_TYPE_IDS);

@@ -1,3 +1,4 @@
+import { MAX_ACTIVE_COWORKERS } from "../contracts/agent-primitives.js";
 import {
   type DeskQueuedUpdate,
   type EpochFenceToken,
@@ -7,7 +8,6 @@ import {
 } from "../contracts/domain.js";
 import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
 import type { DispatchedWorkerRecord } from "../contracts/receipt-schemas.js";
-import { MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";

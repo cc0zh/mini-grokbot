@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { deskContextTelemetrySchema } from "../contracts/workspace-schemas.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";

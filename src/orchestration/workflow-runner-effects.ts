@@ -1,5 +1,5 @@
+import type { CapabilityPackId } from "../contracts/agent-primitives.js";
 import { escapeXmlAttr } from "../contracts/domain.js";
-import type { CapabilityPackId } from "../contracts/tool-catalog.js";
 import type {
   WorkflowEffect,
   WorkflowJoinBranchResult,

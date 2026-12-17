@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { CAPABILITY_PACK_IDS, MAX_ACTIVE_COWORKERS } from "../contracts/agent-primitives.js";
 import type { DeskTopicView, StageLoopView } from "../contracts/desk-views.js";
 import type {
   CreateTopicBody,
@@ -8,7 +9,6 @@ import type {
   Topic,
   WorkerSession,
 } from "../contracts/domain.js";
-import { CAPABILITY_PACK_IDS, MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import type {
   Checkpoint,
   FileExplainEntry,

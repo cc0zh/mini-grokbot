@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import type { AgentType, CapabilityPackId } from "../contracts/agent-primitives.js";
 import type { Topic } from "../contracts/domain.js";
 import type { ForkPromoteStrategy } from "../contracts/session-state.js";
-import type { AgentType, CapabilityPackId } from "../contracts/tool-catalog.js";
 import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import type {
   Checkpoint,

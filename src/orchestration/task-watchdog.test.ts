@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { TaskWatchdog } from "./task-watchdog.js";
 

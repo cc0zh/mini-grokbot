@@ -580,8 +580,9 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { workerReceiptSchema } from "../contracts/domain.js";
-import { CAPABILITY_PACK_IDS, WORKER_TOOL_IDS } from "../contracts/tool-catalog.js";
+import { WORKER_TOOL_IDS } from "../contracts/tool-catalog.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";

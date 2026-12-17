@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { openDatabase } from "./db.js";
 import { DeskStore } from "./desk-store.js";
 import { extractInspectableText } from "./receipt-analysis.js";

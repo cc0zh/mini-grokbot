@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { CapabilityPackId } from "../contracts/agent-primitives.js";
 import type {
   AttentionItem,
   AttentionItemType,
@@ -7,7 +8,6 @@ import type {
   ScheduleStatus,
   Topic,
 } from "../contracts/domain.js";
-import type { CapabilityPackId } from "../contracts/tool-catalog.js";
 import { RunStore } from "./run-store.js";
 import { stmt } from "./sql-primitives.js";
 import { ThreadStore } from "./thread-store.js";

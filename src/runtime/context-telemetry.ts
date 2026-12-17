@@ -1,3 +1,4 @@
+import { CAPABILITY_PACK_CATALOG } from "../contracts/agent-primitives.js";
 import { estimateTextTokens } from "../contracts/domain.js";
 import type {
   CollectedSessionContextData,
@@ -6,12 +7,7 @@ import type {
   RawWorkerContextData,
 } from "../contracts/driver-port.js";
 import type { MemoryItem } from "../contracts/memory-schemas.js";
-import {
-  CAPABILITY_PACK_CATALOG,
-  getToolCatalogEntry,
-  SECRETARY_TOOL_IDS,
-  type ToolId,
-} from "../contracts/tool-catalog.js";
+import { getToolCatalogEntry, SECRETARY_TOOL_IDS, type ToolId } from "../contracts/tool-catalog.js";
 import {
   type ContextPeerSession,
   type ContextSegment,

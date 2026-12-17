@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { TypedToolHandlerMap } from "../contracts/tool-handler-ports.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { ImagePolicy } from "../governance/image-policy.js";

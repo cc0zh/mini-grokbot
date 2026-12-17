@@ -1,12 +1,12 @@
 import { z } from "zod";
-import type { WorkerReceipt } from "./domain.js";
-import { skillNameListSchema } from "./skill-schemas.js";
 import {
   type AgentType,
   agentTypeSchema,
   type CapabilityPackId,
   capabilityPackIdSchema,
-} from "./tool-catalog.js";
+} from "./agent-primitives.js";
+import type { WorkerReceipt } from "./domain.js";
+import { skillNameListSchema } from "./skill-schemas.js";
 import {
   type CheckpointFileChange,
   checkpointFileChangeSchema,

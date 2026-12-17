@@ -582,7 +582,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
     const token = `auth-${Math.random().toString(36).slice(2)}`;
     const privateText = "只给授权人员的内部纪要：核对口令 🚀";
     const { httpEndpoints } = await import("../contracts/http.js");
-    const { CAPABILITY_PACK_IDS } = await import("../contracts/tool-catalog.js");
+    const { CAPABILITY_PACK_IDS } = await import("../contracts/agent-primitives.js");
     const { createTopic, deskSnapshot, deskListMemory, deskMutateMemory } = httpEndpoints;
 
     const svc = createService({
