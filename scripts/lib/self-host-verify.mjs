@@ -839,10 +839,8 @@ export function resolveHostVerifyCommands(tier = "full", platform = process.plat
     return [
       { command: "pnpm", args: ["run", "check"] },
       { command: "pnpm", args: ["run", "test:changed"] },
-      { command: "pnpm", args: ["run", "test:unit"] },
+      { command: "node", args: ["scripts/run-vitest.mjs", "--full"] },
       { command: "pnpm", args: ["run", "build"] },
-      { command: "pnpm", args: ["run", "verify:formal"] },
-      { command: "pnpm", args: ["run", "verify:pbt"] },
       { command: "node", args: verifyDeskArgs },
     ];
   }

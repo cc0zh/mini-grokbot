@@ -31,13 +31,11 @@ jobs:
       - run: pnpm lint
       - run: node scripts/audit-agents.mjs
       - run: pnpm run typecheck
-      - run: pnpm run test:unit
-      - run: pnpm build
-      - name: Run full formal state-space verification
+      - name: Run unit and full formal state-space verification
         env:
           FORMAL_FULL: "1"
-        run: node scripts/verify-formal.mjs --full
-      - run: node scripts/verify-pbt.mjs
+        run: pnpm run test:unit
+      - run: pnpm build
       - run: node scripts/verify-desk.mjs
 
   ci-windows:
@@ -72,11 +70,10 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+          FORMAL_FULL: "1"
         run: |
           pnpm run test:unit
           pnpm build
-          node scripts/verify-formal.mjs
-          node scripts/verify-pbt.mjs
           node scripts/verify-desk.mjs
 
   desk-e2e:

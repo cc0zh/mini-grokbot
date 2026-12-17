@@ -22,16 +22,16 @@ describe("test-changed full-closure multi-suite routing", () => {
 
     expect(
       resolveRelativeModule(
-        "scripts/verify/formal/ask-relay.formal.ts",
-        "../../../dist/governance/ask-relay-kernel.js",
+        "src/governance/ask-relay-kernel.formal.test.ts",
+        "./ask-relay-kernel.js",
         graph.knownCodeSet,
       ),
     ).toBe("src/governance/ask-relay-kernel.ts");
 
     expect(
       resolveRelativeModule(
-        "scripts/verify/formal/web-projection.formal.ts",
-        "../../../dist/web/state/web-projection-kernel.js",
+        "src/web/state/web-projection-kernel.formal.test.ts",
+        "./web-projection-kernel.js",
         graph.knownCodeSet,
       ),
     ).toBe("src/web/state/web-projection-kernel.ts");
@@ -46,27 +46,42 @@ describe("test-changed full-closure multi-suite routing", () => {
 
     expect(plan.vitestFiles).toContain("src/transport/service.test.ts");
     expect(plan.vitestFiles).toContain("src/orchestration/worker-lifecycle.test.ts");
-    expect(plan.vitestFiles).toContain("scripts/verify/formal/session-turn-engine.formal.test.ts");
-    expect(plan.formalSuites).toContain("session-turn-engine");
-    expect(plan.pbtSuites).toContain("stateful-dst-simulation");
+    expect(plan.vitestFiles).toContain("src/orchestration/session-turn-engine.formal.test.ts");
+    expect(plan.vitestFiles).toContain("src/orchestration/stateful-dst.formal.test.ts");
+    expect(plan.vitestFiles).toContain("src/state/workspace-stage.formal.test.ts");
     expect(plan.deskCases).toContain("schedule-runner");
     expect(plan.buildMode).toBe("server");
   });
 
-  it("routes Windows backslash paths, direct formal/pbt/desk suite edits, frontend web edits, and gate script self-tests", () => {
-    const directSuitesPlan = planAffectedVerification(
+  it("routes Windows backslash paths, co-located *.formal.test.ts with zero dist/ build, frontend web edits, and gate script self-tests", () => {
+    const directFormalPlan = planAffectedVerification(
       [
-        "scripts\\verify\\formal\\ask-relay.formal.ts",
-        "scripts\\verify\\pbt\\workflow-dag-invariants.mjs",
-        "scripts\\verify\\cases\\schedule-runner.mjs",
+        "src\\governance\\ask-relay-kernel.formal.test.ts",
+        "src\\governance\\workflow-kernel.formal.test.ts",
       ],
       { rootDir: REPO_ROOT, graph, webUiBuilt: true },
     );
-    expect(directSuitesPlan.vitestFiles).toEqual([]);
-    expect(directSuitesPlan.formalSuites).toEqual(["ask-relay"]);
-    expect(directSuitesPlan.pbtSuites).toEqual(["workflow-dag-invariants"]);
-    expect(directSuitesPlan.deskCases).toEqual(["schedule-runner"]);
-    expect(directSuitesPlan.buildMode).toBe("server");
+    expect(directFormalPlan.vitestFiles).toEqual([
+      "src/governance/ask-relay-kernel.formal.test.ts",
+      "src/governance/workflow-kernel.formal.test.ts",
+    ]);
+    expect(directFormalPlan.deskCases).toEqual([]);
+    expect(directFormalPlan.buildMode).toBe("none");
+
+    const directDeskPlan = planAffectedVerification(
+      ["scripts\\verify\\cases\\schedule-runner.mjs"],
+      { rootDir: REPO_ROOT, graph, webUiBuilt: true },
+    );
+    expect(directDeskPlan.vitestFiles).toEqual([]);
+    expect(directDeskPlan.deskCases).toEqual(["schedule-runner"]);
+    expect(directDeskPlan.buildMode).toBe("server");
+
+    const kernelPlan = planAffectedVerification(["src\\governance\\ask-relay-kernel.ts"], {
+      rootDir: REPO_ROOT,
+      graph,
+      webUiBuilt: true,
+    });
+    expect(kernelPlan.vitestFiles).toContain("src/governance/ask-relay-kernel.formal.test.ts");
 
     const webPlan = planAffectedVerification(["src\\web\\state\\web-projection-kernel.ts"], {
       rootDir: REPO_ROOT,
@@ -74,8 +89,7 @@ describe("test-changed full-closure multi-suite routing", () => {
       webUiBuilt: true,
     });
     expect(webPlan.buildMode).toBe("full");
-    expect(webPlan.formalSuites).toEqual(["web-projection"]);
-    expect(webPlan.pbtSuites).toEqual([]);
+    expect(webPlan.vitestFiles).toContain("src/web/state/web-projection-kernel.formal.test.ts");
     expect(webPlan.deskCases).toEqual(["server-static"]);
 
     const gatePlan = planAffectedVerification(
@@ -103,8 +117,6 @@ describe("test-changed full-closure multi-suite routing", () => {
         ["src/transport/top.ts", new Set(["src/transport/top.test.ts"])],
       ]),
       allVitest: ["src/transport/top.test.ts"],
-      allFormal: [],
-      allPbt: [],
       allDesk: [],
     };
     const plan = planAffectedVerification(["src/state/leaf-types.ts"], {

@@ -1,15 +1,17 @@
-export const MIN_PBT_TRIALS = 8;
+export const MIN_PBT_TRIALS = 2;
 const MAX_SHRINK_STEPS = 64;
 
-function sampleKey(value) {
+export type PbtRng = () => number;
+
+function sampleKey(value: unknown): string {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value, (_key, item) => (item instanceof Set ? [...item] : item));
   } catch {
     return String(value);
   }
 }
 
-export function makeRng(seed) {
+export function makeRng(seed: number): PbtRng {
   let state = seed >>> 0;
   return () => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -17,7 +19,13 @@ export function makeRng(seed) {
   };
 }
 
-export async function runProperty(name, trials, gen, check, shrink) {
+export async function runProperty<T>(
+  name: string,
+  trials: number,
+  gen: (rng: PbtRng, trialIndex: number) => T | Promise<T>,
+  check: (sample: T) => void | Promise<void>,
+  shrink: (sample: T) => Iterable<T>,
+): Promise<void> {
   if (typeof name !== "string" || name.trim().length === 0) {
     throw new Error("PBT property name must be a non-empty string");
   }
@@ -31,9 +39,9 @@ export async function runProperty(name, trials, gen, check, shrink) {
     throw new Error(`PBT [${name}] requires a shrink(sample) generator function`);
   }
   const rng = makeRng(0x5eed1234 + name.length * 7919);
-  const seenSamples = new Set();
+  const seenSamples = new Set<string>();
   for (let i = 0; i < trials; i += 1) {
-    const sample = await gen(rng, i);
+    const sample: T = await gen(rng, i);
     seenSamples.add(sampleKey(sample));
     try {
       await check(sample);

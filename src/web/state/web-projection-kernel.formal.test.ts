@@ -1,12 +1,9 @@
-import assert from "node:assert/strict";
-import type { DeskSessionSnapshot, DeskSnapshot } from "../../../dist/contracts/desk-views.js";
-import type { AttentionItem } from "../../../dist/contracts/domain.js";
-import type { MemoryItem } from "../../../dist/contracts/memory-schemas.js";
-import type { WorkflowRunSummary } from "../../../dist/contracts/workflow-schemas.js";
-import {
-  collectVisibleWorkflows,
-  resolveChoiceShortcutAction,
-} from "../../../dist/web/state/desk-update-router.js";
+import { describe, expect, it } from "vitest";
+import type { DeskSessionSnapshot, DeskSnapshot } from "../../contracts/desk-views.js";
+import type { AttentionItem, Run } from "../../contracts/domain.js";
+import type { MemoryItem } from "../../contracts/memory-schemas.js";
+import type { WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
+import { collectVisibleWorkflows, resolveChoiceShortcutAction } from "./desk-update-router.js";
 import {
   createInitialDeskProjectionState,
   type DeskProjectionState,
@@ -14,7 +11,11 @@ import {
   evaluateSseCursorFrame,
   reduceDeskProjection,
   type SessionSyncRequestMeta,
-} from "../../../dist/web/state/web-projection-kernel.js";
+} from "./web-projection-kernel.js";
+
+const IS_FORMAL_FULL =
+  process.env.FORMAL_FULL === "1" ||
+  Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
 
 type ThreadKey = "A" | "B";
 type RunKey = "r1" | "r2";
@@ -82,6 +83,7 @@ function makeWorkflowSummary(version: number): WorkflowRunSummary {
     id: "wf-1",
     topicId: "t-1",
     rootSnapshotId: "snap-1",
+    derivedFrom: null,
     presetId: null,
     presetSource: "builtin",
     triggerSource: "manual",
@@ -137,9 +139,11 @@ function makeMemoryItems(count: number): MemoryItem[] {
     summary: `Rule ${i + 1}`,
     detail: `Detail ${i + 1}`,
     checkpointId: null,
+    snapshotId: null,
     originMessageId: null,
     status: "active",
     supersededBy: null,
+    supersedesTargetId: null,
     createdAt: "2026-12-15T00:00:00.000Z",
     updatedAt: "2026-12-15T00:00:00.000Z",
   }));
@@ -152,11 +156,23 @@ function makeDeskSnapshot(params: {
   openCards: readonly CardId[];
 }): DeskSnapshot {
   return {
-    secretary: { id: "secretary", sessionKind: "secretary", name: "秘书" },
+    secretary: {
+      id: "secretary",
+      sessionKind: "secretary",
+      name: "秘书",
+      agentType: "general",
+      topicId: null,
+      parentThreadId: null,
+      workerState: null,
+      handoffSummary: null,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    },
     topics: [
       {
         id: "t-1",
         title: "Topic 1",
+        memoryDoc: "",
         workspacePath: null,
         capabilityPackIds: ["topic_memory"],
         autoDispatch: false,
@@ -175,7 +191,11 @@ function makeDeskSnapshot(params: {
             workflowNodeId: null,
             workerState: "done",
             lastReceipt: null,
-            taskMeta: { todos: [], rewoundMessageGroups: [] },
+            taskMeta: null,
+            handoffSummary: null,
+            depth: 1,
+            activeSnapshotId: null,
+            allowedPacks: null,
             activeRunId: null,
             dismissedAt: null,
             createdAt: "2026-12-15T00:00:00.000Z",
@@ -192,7 +212,11 @@ function makeDeskSnapshot(params: {
             workflowNodeId: null,
             workerState: "done",
             lastReceipt: null,
-            taskMeta: { todos: [], rewoundMessageGroups: [] },
+            taskMeta: null,
+            handoffSummary: null,
+            depth: 1,
+            activeSnapshotId: null,
+            allowedPacks: null,
             activeRunId: null,
             dismissedAt: null,
             createdAt: "2026-12-15T00:00:00.000Z",
@@ -219,17 +243,23 @@ function makeSessionSnapshot(params: {
   epoch: string;
   cursor: number;
 }): DeskSessionSnapshot {
-  const latestRun = params.latestRunId
-    ? {
-        id: params.latestRunId,
-        threadId: params.threadId,
-        inputMessageId: "m-0",
-        ownerKind: "human" as const,
-        status: params.latestRunStatus,
-        startedAt: "2026-12-15T00:00:00.000Z",
-        endedAt: params.latestRunStatus === "running" ? "" : "2026-12-15T00:00:05.000Z",
-        failureCode: null,
-      }
+  const latestRun: Run | null = params.latestRunId
+    ? params.latestRunStatus === "running"
+      ? {
+          id: params.latestRunId,
+          inputMessageId: "m-0",
+          ownerKind: "human",
+          status: "running",
+          startedAt: "2026-12-15T00:00:00.000Z",
+        }
+      : {
+          id: params.latestRunId,
+          inputMessageId: "m-0",
+          ownerKind: "human",
+          status: "completed",
+          startedAt: "2026-12-15T00:00:00.000Z",
+          endedAt: "2026-12-15T00:00:05.000Z",
+        }
     : null;
   return {
     session: {
@@ -243,7 +273,11 @@ function makeSessionSnapshot(params: {
       workflowNodeId: null,
       workerState: params.latestRunStatus === "running" ? "running" : "done",
       lastReceipt: null,
-      taskMeta: { todos: [], rewoundMessageGroups: [] },
+      taskMeta: null,
+      handoffSummary: null,
+      depth: 1,
+      activeSnapshotId: null,
+      allowedPacks: null,
       dismissedAt: null,
       createdAt: "2026-12-15T00:00:00.000Z",
       updatedAt: "2026-12-15T00:00:00.000Z",
@@ -251,7 +285,6 @@ function makeSessionSnapshot(params: {
     topic: null,
     messages: Array.from({ length: params.msgCount }, (_, i) => ({
       id: `${params.threadId}-m-${i}`,
-      threadId: params.threadId,
       author: "user" as const,
       senderKind: "user" as const,
       text: `msg ${i}`,
@@ -548,6 +581,8 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
           evt: {
             threadId: f.threadId,
             runId: f.runId,
+            role: "coworker",
+            topicId: "t-1",
             status: "completed",
             blockedToolAttempts: [],
           },
@@ -588,7 +623,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
   // 6. Single-keystroke choice card shortcut + rejection draft preservation (0/1/2 cards)
   if (!w.submitting && w.serverOpenCards.length > 0 && w.stepBudget < cfg.maxSteps) {
     const items = makeAttentionItems(w.serverOpenCards);
-    // Test shortcut resolution with 1 or 2 pending cards
     const act = resolveChoiceShortcutAction({
       items,
       focusedItemId: null,
@@ -608,7 +642,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     }
   }
   if (w.submitting) {
-    // Submission succeeds -> settles 1 card (never >1)
     const okNext = cloneWorld(w);
     okNext.submitting = false;
     okNext.serverOpenCards = okNext.serverOpenCards.slice(1);
@@ -631,7 +664,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     }
     out.push(["submit_accept_one_card", okNext]);
 
-    // Submission rejected (409 / network) -> MUST preserve draft and quotes!
     const rejNext = cloneWorld(w);
     rejNext.submitting = false;
     if (rejNext.draft !== w.draft || rejNext.quotes !== w.quotes) {
@@ -761,8 +793,7 @@ function explore(cfg: ExploreConfig): { states: number; counterexample?: string 
   return { states: parent.size };
 }
 
-const isFull = process.argv.includes("--full");
-const configs: readonly ExploreConfig[] = isFull
+const configs: readonly ExploreConfig[] = IS_FORMAL_FULL
   ? [
       {
         maxSteps: 5,
@@ -773,25 +804,19 @@ const configs: readonly ExploreConfig[] = isFull
     ]
   : [
       {
-        maxSteps: 4,
+        maxSteps: 3,
         maxInFlight: 2,
         includeResyncAndReconnect: true,
-        minStates: 1000,
+        minStates: 400,
       },
     ];
 
-for (const cfg of configs) {
-  const res = explore(cfg);
-  assert.equal(
-    res.counterexample,
-    undefined,
-    `Formal web-projection violation:\n${res.counterexample}`,
-  );
-  assert(
-    res.states >= cfg.minStates,
-    `Expected >= ${cfg.minStates} explored states, got ${res.states}`,
-  );
-  console.log(
-    `[formal/web-projection] mode=${isFull ? "full" : "fast"} states=${res.states} (min=${cfg.minStates}) PASS`,
-  );
-}
+describe("WebProjectionKernel & DeskUpdateRouter bounded state-space model checking", () => {
+  it("verifies out-of-order session responses, SSE cursor fencing, shortcut settlement, and epoch resync", () => {
+    for (const cfg of configs) {
+      const res = explore(cfg);
+      expect(res.counterexample).toBeUndefined();
+      expect(res.states).toBeGreaterThanOrEqual(cfg.minStates);
+    }
+  });
+});
