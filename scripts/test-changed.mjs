@@ -10,34 +10,31 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createRequire, enableCompileCache } from "node:module";
+import { enableCompileCache } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 try {
   enableCompileCache(path.join(ROOT, ".mgb-tmp", "v8-compile-cache"));
 } catch {}
-const GRAPH_CACHE_VERSION = 7;
+const GRAPH_CACHE_VERSION = 8;
 
 const FULL_SUITE_RE = /^(?:package\.json|pnpm-lock\.yaml|tsconfig[^/]*\.json|biome\.json)$/;
 const FULL_VITEST_TRIGGER_RE = /^(?:vitest\.config\.ts|scripts\/run-vitest\.mjs)$/;
 const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const VITEST_TEST_RE = /^(?:src|scripts)\/.*\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
+const SELF_HOST_TEST_REL = "scripts/self-host-worktree.test.ts";
 const STRICT_ISOLATED_TEST_RE = /\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
 const FORMAL_ISOLATED_TEST_RE = /^src\/(?:state|orchestration)\/.*\.formal\.(?:test|spec)\.ts$/;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
 
 const codeTextCache = new Map();
-const requireFromHere = createRequire(import.meta.url);
-let cachedTs = null;
 
-function getTypeScript() {
-  if (!cachedTs) {
-    cachedTs = requireFromHere("typescript");
-  }
-  return cachedTs;
+function isUnitVitestPath(rel) {
+  return VITEST_TEST_RE.test(rel) && rel !== SELF_HOST_TEST_REL;
 }
 
 export function normalizeRepoRelPath(rawPath) {
@@ -239,8 +236,24 @@ function saveImportGraphCache(cacheDir, cachePath, filesMap) {
   } catch {}
 }
 
-function extractRelativeImportSpecs(rel, src) {
-  const ts = getTypeScript();
+function isTypeOnlyImportClause(clause) {
+  if (!clause) return false;
+  if (clause.isTypeOnly) return true;
+  if (clause.name) return false;
+  const bindings = clause.namedBindings;
+  if (!bindings) return false;
+  if (ts.isNamespaceImport(bindings)) return false;
+  return bindings.elements.length > 0 && bindings.elements.every((el) => el.isTypeOnly);
+}
+
+function isTypeOnlyExportDecl(node) {
+  if (node.isTypeOnly) return true;
+  const clause = node.exportClause;
+  if (!clause || ts.isNamespaceExport(clause)) return false;
+  return clause.elements.length > 0 && clause.elements.every((el) => el.isTypeOnly);
+}
+
+export function extractRelativeImportSpecs(rel, src) {
   const kind = rel.endsWith(".tsx")
     ? ts.ScriptKind.TSX
     : rel.endsWith(".jsx")
@@ -257,13 +270,24 @@ function extractRelativeImportSpecs(rel, src) {
   };
   const visit = (node) => {
     if (
-      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      ts.isImportDeclaration(node) &&
       node.moduleSpecifier &&
       ts.isStringLiteralLike(node.moduleSpecifier)
     ) {
-      addSpec(node.moduleSpecifier.text);
+      if (!isTypeOnlyImportClause(node.importClause)) {
+        addSpec(node.moduleSpecifier.text);
+      }
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteralLike(node.moduleSpecifier)
+    ) {
+      if (!isTypeOnlyExportDecl(node)) {
+        addSpec(node.moduleSpecifier.text);
+      }
     } else if (
       ts.isImportEqualsDeclaration(node) &&
+      !node.isTypeOnly &&
       ts.isExternalModuleReference(node.moduleReference) &&
       ts.isStringLiteralLike(node.moduleReference.expression)
     ) {
@@ -364,7 +388,7 @@ export function buildRepoImportGraph(options = {}) {
 
   const allVitest = [];
   for (const rel of [...knownCodeSet].sort()) {
-    if (VITEST_TEST_RE.test(rel)) allVitest.push(rel);
+    if (isUnitVitestPath(rel)) allVitest.push(rel);
   }
 
   return {
@@ -372,7 +396,6 @@ export function buildRepoImportGraph(options = {}) {
     knownCodeSet,
     reverseDeps,
     allVitest,
-    allDesk: [],
   };
 }
 
@@ -395,6 +418,16 @@ function collectGateScriptChecks(normalizedChanged, knownCodeSet) {
       label: "audit-diff --self-test",
       script: "scripts/audit-diff.mjs",
       args: ["--self-test"],
+    });
+  }
+  if (
+    (changedSet.has("scripts/self-host-worktree.mjs") || changedSet.has(SELF_HOST_TEST_REL)) &&
+    knownCodeSet.has(SELF_HOST_TEST_REL)
+  ) {
+    checks.push({
+      label: "test:self-host",
+      script: "scripts/run-vitest.mjs",
+      args: ["--project", "self-host"],
     });
   }
   return checks;
@@ -432,7 +465,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       buildMode: "none",
       gateChecks,
       vitestFiles: [...graph.allVitest],
-      deskCases: [],
     };
   }
 
@@ -472,7 +504,7 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
   }
 
   for (const rel of reached) {
-    if (VITEST_TEST_RE.test(rel)) {
+    if (isUnitVitestPath(rel)) {
       vitestSet.add(rel);
     }
     if (rel === "scripts/run-vitest.mjs") {
@@ -491,7 +523,6 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
     buildMode: "none",
     gateChecks,
     vitestFiles: [...vitestSet].sort(),
-    deskCases: [],
   };
 }
 

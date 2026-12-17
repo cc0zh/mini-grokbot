@@ -3,7 +3,6 @@ export interface RepoImportGraph {
   readonly knownCodeSet: ReadonlySet<string>;
   readonly reverseDeps: ReadonlyMap<string, ReadonlySet<string>>;
   readonly allVitest: readonly string[];
-  readonly allDesk: readonly string[];
 }
 
 export interface GateScriptCheck {
@@ -19,10 +18,11 @@ export interface AffectedVerificationPlan {
   readonly buildMode: "none" | "server" | "full";
   readonly gateChecks: readonly GateScriptCheck[];
   readonly vitestFiles: readonly string[];
-  readonly deskCases: readonly string[];
 }
 
 export function normalizeRepoRelPath(rawPath: string): string;
+
+export function extractRelativeImportSpecs(rel: string, src: string): string[];
 
 export function resolveRelativeModule(
   fromRel: string,

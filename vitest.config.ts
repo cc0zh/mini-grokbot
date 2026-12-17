@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 
 const SHARED_EXCLUDES = ["**/node_modules/**", "**/dist/**", "**/.desk/**", "**/.mgb-tmp/**"];
+const SELF_HOST_SUITE = "scripts/self-host-worktree.test.ts";
 
 export default defineConfig({
   cacheDir: ".mgb-tmp/vitest",
@@ -20,6 +21,7 @@ export default defineConfig({
             "**/*.isolated.{test,spec}.{ts,tsx,mjs}",
             "src/state/**/*.formal.{test,spec}.ts",
             "src/orchestration/**/*.formal.{test,spec}.ts",
+            SELF_HOST_SUITE,
             ...SHARED_EXCLUDES,
           ],
         },
@@ -39,6 +41,18 @@ export default defineConfig({
             "src/state/**/*.formal.{test,spec}.ts",
             "src/orchestration/**/*.formal.{test,spec}.ts",
           ],
+          exclude: [SELF_HOST_SUITE, ...SHARED_EXCLUDES],
+        },
+      },
+      {
+        test: {
+          name: "self-host",
+          environment: "node",
+          pool: "forks",
+          isolate: true,
+          sequence: { groupOrder: 2 },
+          testTimeout: 120_000,
+          include: [SELF_HOST_SUITE],
           exclude: SHARED_EXCLUDES,
         },
       },
