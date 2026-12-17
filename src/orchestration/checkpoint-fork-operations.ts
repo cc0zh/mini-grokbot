@@ -19,15 +19,15 @@ import { teardownCoworkerLifecycleOp } from "./worker-lifecycle.js";
 
 export interface ForkCheckpointInput {
   readonly checkpointId: string;
-  readonly name?: string;
-  readonly prompt?: string;
-  readonly agentType?: AgentType;
+  readonly name?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly agentType?: AgentType | undefined;
 }
 
 export interface PromoteForkInput {
   readonly workerId: string;
-  readonly note?: string;
-  readonly strategy?: ForkPromoteStrategy;
+  readonly note?: string | undefined;
+  readonly strategy?: ForkPromoteStrategy | undefined;
 }
 
 export interface DiscardForkInput {

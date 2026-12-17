@@ -5,40 +5,41 @@ import {
   deskAttachmentMetaSchema,
   deskUploadAttachmentBodySchema,
 } from "./attachment-schemas.js";
-import { contractId, scheduleSchema, workerSessionSchema } from "./domain.js";
 import {
-  createTopicBodySchema,
-  deskBrowseDirectoriesResponseSchema,
   deskCreateScheduleBodySchema,
+  deskRunScheduleResponseSchema,
+  deskSessionSnapshotSchema,
+  deskSnapshotSchema,
+  deskTopicViewSchema,
+  stageLoopViewSchema,
+} from "./desk-views.js";
+import {
+  contractId,
+  createTopicBodySchema,
   deskCreateSessionBodySchema,
-  deskDeleteScheduleResponseSchema,
   deskDiscardForkResponseSchema,
-  deskExplainFileResponseSchema,
   deskForkCheckpointResponseSchema,
-  deskListCheckpointsResponseSchema,
-  deskListSchedulesResponseSchema,
   deskPromoteForkResponseSchema,
-  deskResolveAttentionDecisionSchema,
   deskResolveAttentionResponseSchema,
   deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
-  deskRunScheduleResponseSchema,
   deskSendMessageBodySchema,
   deskSendMessageResponseSchema,
-  deskSessionSnapshotSchema,
-  deskSnapshotFileDiffResponseSchema,
-  deskSnapshotSchema,
   deskSseEvents,
-  deskTopicViewSchema,
   deskWorkerActionResponseSchema,
+  scheduleSchema,
+  updateTopicBodySchema,
+  workerSessionSchema,
+} from "./domain.js";
+import {
+  deskBrowseDirectoriesResponseSchema,
+  deskDeleteScheduleResponseSchema,
+  deskExplainFileResponseSchema,
+  deskListCheckpointsResponseSchema,
+  deskListSchedulesResponseSchema,
   deskWorkspaceFileResponseSchema,
   deskWorkspaceOpenResponseSchema,
   deskWorkspaceTreeResponseSchema,
-  forkPromoteStrategySchema,
-  sessionHandoffResultSchema,
-  stageLoopViewSchema,
-  taskMetaSchema,
-  updateTopicBodySchema,
 } from "./http-schemas.js";
 import {
   deskCreateMemoryBodySchema,
@@ -49,6 +50,7 @@ import {
   deskUpdateMemoryBodySchema,
   memoryItemSchema,
 } from "./memory-schemas.js";
+import { deskResolveAttentionDecisionSchema, forkPromoteStrategySchema } from "./session-state.js";
 import {
   deskListWorkflowsResponseSchema,
   deskWorkflowActionResponseSchema,
@@ -59,13 +61,22 @@ import {
   workflowPresetIdSchema,
 } from "./workflow-schemas.js";
 import {
+  deskSnapshotFileDiffResponseSchema,
   rewindCheckpointModeSchema,
+  sessionHandoffResultSchema,
   taskLifecycleModeSchema,
+  taskMetaSchema,
   taskTodoSchema,
 } from "./workspace-schemas.js";
 
 const id = contractId;
 const nonblankText = z.string().refine((text) => text.trim().length > 0 && !text.includes("\0"));
+const cleanTrimmed = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .refine((t) => !t.includes("\0"));
 
 const apiError = <const Codes extends readonly string[]>(...codes: Codes) =>
   z.strictObject({ error: z.strictObject({ code: z.enum(codes) }) });
@@ -125,12 +136,7 @@ export const deskForkCheckpointActionSchema = z.strictObject({
 export const deskPromoteForkActionSchema = z.strictObject({
   action: z.literal("promote_fork"),
   workerId: id,
-  note: z
-    .string()
-    .trim()
-    .max(300)
-    .refine((t) => !t.includes("\0"))
-    .optional(),
+  note: cleanTrimmed(300).optional(),
   strategy: forkPromoteStrategySchema.optional(),
 });
 
@@ -139,92 +145,211 @@ export const deskDiscardForkActionSchema = z.strictObject({
   workerId: id,
 });
 
+export const deskActions = {
+  resolve_attention: {
+    requestSchema: z.strictObject({
+      action: z.literal("resolve_attention"),
+      attentionId: id,
+      decision: deskResolveAttentionDecisionSchema,
+      note: z.string().trim().max(500).optional(),
+    }),
+    responseSchema: deskResolveAttentionResponseSchema,
+  },
+  stop_worker: {
+    requestSchema: z.strictObject({
+      action: z.literal("stop_worker"),
+      workerId: id,
+      dismiss: z.boolean().optional(),
+    }),
+    responseSchema: deskWorkerActionResponseSchema,
+  },
+  dismiss_coworker: {
+    requestSchema: deskDismissCoworkerActionSchema,
+    responseSchema: deskWorkerActionResponseSchema,
+  },
+  handoff_session: {
+    requestSchema: z.strictObject({
+      action: z.literal("handoff_session"),
+      threadId: id,
+      reason: cleanTrimmed(200).optional(),
+    }),
+    responseSchema: sessionHandoffResultSchema,
+  },
+  update_task_meta: {
+    requestSchema: z.strictObject({
+      action: z.literal("update_task_meta"),
+      taskId: id,
+      stage: nonblankText.nullable().optional(),
+      bounce: z.boolean().optional(),
+      todos: z.array(taskTodoSchema).optional(),
+      lifecycleMode: taskLifecycleModeSchema.optional(),
+    }),
+    responseSchema: taskMetaSchema,
+  },
+  rewind_checkpoint: {
+    requestSchema: z.strictObject({
+      action: z.literal("rewind_checkpoint"),
+      checkpointId: id,
+      note: cleanTrimmed(300).optional(),
+      mode: rewindCheckpointModeSchema.optional(),
+      dryRun: z.boolean().optional(),
+      revertMemoryIds: z.array(id).max(100).optional(),
+    }),
+    responseSchema: z.union([
+      deskRewindCheckpointResponseSchema,
+      deskRewindCheckpointPreviewSchema,
+    ]),
+  },
+  open_workspace: {
+    requestSchema: z.strictObject({
+      action: z.literal("open_workspace"),
+      topicId: id,
+      path: nonblankText,
+    }),
+    responseSchema: deskWorkspaceOpenResponseSchema,
+  },
+  browse_directories: {
+    requestSchema: z.strictObject({
+      action: z.literal("browse_directories"),
+      path: z
+        .string()
+        .refine((t) => !t.includes("\0"))
+        .optional(),
+      showHidden: z.boolean().optional(),
+    }),
+    responseSchema: deskBrowseDirectoriesResponseSchema,
+  },
+  open_memory_mirror: {
+    requestSchema: deskOpenMemoryMirrorBodySchema.and(
+      z.object({ action: z.literal("open_memory_mirror") }),
+    ),
+    responseSchema: deskOpenMemoryMirrorResponseSchema,
+  },
+  dispatch_workflow: {
+    requestSchema: deskDispatchWorkflowActionSchema,
+    responseSchema: deskWorkflowActionResponseSchema,
+  },
+  promote_workflow_branch: {
+    requestSchema: deskPromoteWorkflowBranchActionSchema,
+    responseSchema: deskWorkflowActionResponseSchema,
+  },
+  cancel_workflow: {
+    requestSchema: deskCancelWorkflowActionSchema,
+    responseSchema: deskWorkflowActionResponseSchema,
+  },
+  resume_workflow: {
+    requestSchema: deskResumeWorkflowActionSchema,
+    responseSchema: deskWorkflowActionResponseSchema,
+  },
+  fork_checkpoint: {
+    requestSchema: deskForkCheckpointActionSchema,
+    responseSchema: deskForkCheckpointResponseSchema,
+  },
+  promote_fork: {
+    requestSchema: deskPromoteForkActionSchema,
+    responseSchema: deskPromoteForkResponseSchema,
+  },
+  discard_fork: {
+    requestSchema: deskDiscardForkActionSchema,
+    responseSchema: deskDiscardForkResponseSchema,
+  },
+} as const;
+
+export type DeskActionName = keyof typeof deskActions;
+export type DeskActionOf<A extends DeskActionName> = z.output<
+  (typeof deskActions)[A]["requestSchema"]
+>;
+export type DeskActionResult<A extends DeskActionName> = z.output<
+  (typeof deskActions)[A]["responseSchema"]
+>;
+
 export const deskActionBodySchema = z.union([
-  z.strictObject({
-    action: z.literal("resolve_attention"),
-    attentionId: id,
-    decision: deskResolveAttentionDecisionSchema,
-    note: z.string().trim().max(500).optional(),
-  }),
-  z.strictObject({
-    action: z.literal("stop_worker"),
-    workerId: id,
-    dismiss: z.boolean().optional(),
-  }),
-  deskDismissCoworkerActionSchema,
-  z.strictObject({
-    action: z.literal("handoff_session"),
-    threadId: id,
-    reason: z
-      .string()
-      .trim()
-      .max(200)
-      .refine((t) => !t.includes("\0"))
-      .optional(),
-  }),
-  z.strictObject({
-    action: z.literal("update_task_meta"),
-    taskId: id,
-    stage: nonblankText.nullable().optional(),
-    bounce: z.boolean().optional(),
-    todos: z.array(taskTodoSchema).optional(),
-    lifecycleMode: taskLifecycleModeSchema.optional(),
-  }),
-  z.strictObject({
-    action: z.literal("rewind_checkpoint"),
-    checkpointId: id,
-    note: z
-      .string()
-      .trim()
-      .max(300)
-      .refine((t) => !t.includes("\0"))
-      .optional(),
-    mode: rewindCheckpointModeSchema.optional(),
-    dryRun: z.boolean().optional(),
-    revertMemoryIds: z.array(id).max(100).optional(),
-  }),
-  z.strictObject({
-    action: z.literal("open_workspace"),
-    topicId: id,
-    path: nonblankText,
-  }),
-  z.strictObject({
-    action: z.literal("browse_directories"),
-    path: z
-      .string()
-      .refine((t) => !t.includes("\0"))
-      .optional(),
-    showHidden: z.boolean().optional(),
-  }),
-  deskOpenMemoryMirrorBodySchema.and(z.object({ action: z.literal("open_memory_mirror") })),
-  deskDispatchWorkflowActionSchema,
-  deskPromoteWorkflowBranchActionSchema,
-  deskCancelWorkflowActionSchema,
-  deskResumeWorkflowActionSchema,
-  deskForkCheckpointActionSchema,
-  deskPromoteForkActionSchema,
-  deskDiscardForkActionSchema,
+  deskActions.resolve_attention.requestSchema,
+  deskActions.stop_worker.requestSchema,
+  deskActions.dismiss_coworker.requestSchema,
+  deskActions.handoff_session.requestSchema,
+  deskActions.update_task_meta.requestSchema,
+  deskActions.rewind_checkpoint.requestSchema,
+  deskActions.open_workspace.requestSchema,
+  deskActions.browse_directories.requestSchema,
+  deskActions.open_memory_mirror.requestSchema,
+  deskActions.dispatch_workflow.requestSchema,
+  deskActions.promote_workflow_branch.requestSchema,
+  deskActions.cancel_workflow.requestSchema,
+  deskActions.resume_workflow.requestSchema,
+  deskActions.fork_checkpoint.requestSchema,
+  deskActions.promote_fork.requestSchema,
+  deskActions.discard_fork.requestSchema,
 ]);
+
+export const deskProjectViews = {
+  tree: deskWorkspaceTreeResponseSchema,
+  checkpoints: deskListCheckpointsResponseSchema,
+  explain: deskExplainFileResponseSchema,
+  "stage-loop": stageLoopViewSchema,
+  workflows: deskListWorkflowsResponseSchema,
+  "snapshot-diff": deskSnapshotFileDiffResponseSchema,
+} as const;
+
+export const deskMemoryActions = {
+  create: {
+    requestSchema: deskCreateMemoryBodySchema.and(z.object({ action: z.literal("create") })),
+    responseSchema: memoryItemSchema,
+  },
+  update: {
+    requestSchema: deskUpdateMemoryBodySchema.and(
+      z.object({ action: z.literal("update"), memoryId: id }),
+    ),
+    responseSchema: memoryItemSchema,
+  },
+  delete: {
+    requestSchema: z.strictObject({ action: z.literal("delete"), memoryId: id }),
+    responseSchema: deskDeleteMemoryResponseSchema,
+  },
+} as const;
 
 export const deskMutateMemoryBodySchema = z.union([
-  deskCreateMemoryBodySchema.and(z.object({ action: z.literal("create") })),
-  deskUpdateMemoryBodySchema.and(z.object({ action: z.literal("update"), memoryId: id })),
-  z.strictObject({ action: z.literal("delete"), memoryId: id }),
+  deskMemoryActions.create.requestSchema,
+  deskMemoryActions.update.requestSchema,
+  deskMemoryActions.delete.requestSchema,
 ]);
 
+export const deskScheduleActions = {
+  create: {
+    requestSchema: deskCreateScheduleBodySchema.and(z.object({ action: z.literal("create") })),
+    responseSchema: scheduleSchema,
+  },
+  pause: {
+    requestSchema: z.strictObject({ action: z.literal("pause"), scheduleId: id }),
+    responseSchema: scheduleSchema,
+  },
+  resume: {
+    requestSchema: z.strictObject({ action: z.literal("resume"), scheduleId: id }),
+    responseSchema: scheduleSchema,
+  },
+  delete: {
+    requestSchema: z.strictObject({ action: z.literal("delete"), scheduleId: id }),
+    responseSchema: deskDeleteScheduleResponseSchema,
+  },
+  run: {
+    requestSchema: z.strictObject({
+      action: z.literal("run"),
+      scheduleId: id,
+      digestInput: z
+        .string()
+        .refine((t) => !t.includes("\0"))
+        .optional(),
+    }),
+    responseSchema: deskRunScheduleResponseSchema,
+  },
+} as const;
+
 export const deskMutateScheduleBodySchema = z.union([
-  deskCreateScheduleBodySchema.and(z.object({ action: z.literal("create") })),
-  z.strictObject({ action: z.literal("pause"), scheduleId: id }),
-  z.strictObject({ action: z.literal("resume"), scheduleId: id }),
-  z.strictObject({ action: z.literal("delete"), scheduleId: id }),
-  z.strictObject({
-    action: z.literal("run"),
-    scheduleId: id,
-    digestInput: z
-      .string()
-      .refine((t) => !t.includes("\0"))
-      .optional(),
-  }),
+  deskScheduleActions.create.requestSchema,
+  deskScheduleActions.pause.requestSchema,
+  deskScheduleActions.resume.requestSchema,
+  deskScheduleActions.delete.requestSchema,
+  deskScheduleActions.run.requestSchema,
 ]);
 
 export const httpEndpoints = {
@@ -265,15 +390,8 @@ export const httpEndpoints = {
     method: "GET",
     path: "/api/v1/desk/projects/:topicId",
     request: { headers: privateHeaders, params: topicParams, body: null },
+    views: deskProjectViews,
     json: {
-      200: z.union([
-        deskWorkspaceTreeResponseSchema,
-        deskListCheckpointsResponseSchema,
-        deskExplainFileResponseSchema,
-        stageLoopViewSchema,
-        deskListWorkflowsResponseSchema,
-        deskSnapshotFileDiffResponseSchema,
-      ]),
       400: apiError("invalid_path", "invalid_request"),
       403: apiError("desk_meta_forbidden", "cross_topic_denied"),
       ...commonErrors,
@@ -350,22 +468,8 @@ export const httpEndpoints = {
     method: "POST",
     path: "/api/v1/desk/actions",
     request: { headers: privateHeaders, params: null, body: deskActionBodySchema },
+    actions: deskActions,
     json: {
-      200: z.union([
-        deskResolveAttentionResponseSchema,
-        deskWorkerActionResponseSchema,
-        sessionHandoffResultSchema,
-        taskMetaSchema,
-        deskRewindCheckpointResponseSchema,
-        deskRewindCheckpointPreviewSchema,
-        deskWorkspaceOpenResponseSchema,
-        deskBrowseDirectoriesResponseSchema,
-        deskOpenMemoryMirrorResponseSchema,
-        deskWorkflowActionResponseSchema,
-        deskForkCheckpointResponseSchema,
-        deskPromoteForkResponseSchema,
-        deskDiscardForkResponseSchema,
-      ]),
       ...mutationErrors,
       403: apiError("desk_meta_forbidden", "readonly_sandbox_violation"),
       404: apiError(
@@ -406,9 +510,8 @@ export const httpEndpoints = {
     method: "POST",
     path: "/api/v1/desk/memory",
     request: { headers: privateHeaders, params: null, body: deskMutateMemoryBodySchema },
+    actions: deskMemoryActions,
     json: {
-      200: z.union([memoryItemSchema, deskDeleteMemoryResponseSchema]),
-      201: memoryItemSchema,
       ...mutationErrors,
       404: apiError("topic_not_found", "memory_not_found"),
     },
@@ -423,13 +526,8 @@ export const httpEndpoints = {
     method: "POST",
     path: "/api/v1/desk/schedules",
     request: { headers: privateHeaders, params: null, body: deskMutateScheduleBodySchema },
+    actions: deskScheduleActions,
     json: {
-      200: z.union([
-        scheduleSchema,
-        deskDeleteScheduleResponseSchema,
-        deskRunScheduleResponseSchema,
-      ]),
-      201: scheduleSchema,
       ...mutationErrors,
       404: apiError("topic_not_found", "schedule_not_found"),
       409: apiError("invalid_schedule_cadence", "cross_topic_denied", "schedule_already_completed"),

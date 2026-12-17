@@ -848,3 +848,27 @@ export function listSnapshotsOp(
   );
   return { ok: true, snapshots };
 }
+
+export function getSnapshotFileDiffOp(
+  store: DeskStore,
+  input: {
+    topicId: string;
+    snapshotId: string;
+    path: string;
+    against?: "base" | "live" | undefined;
+  },
+) {
+  return store.transaction(() => {
+    const topic = store.getTopic(input.topicId);
+    if (!topic) {
+      return { ok: false as const, status: 404 as const, code: "topic_not_found" as const };
+    }
+    return store.snapshots.readFileDiff({
+      topicId: topic.id,
+      workspacePath: topic.workspacePath,
+      snapshotId: input.snapshotId,
+      relPath: input.path,
+      ...(input.against ? { against: input.against } : {}),
+    });
+  }, "BEGIN");
+}

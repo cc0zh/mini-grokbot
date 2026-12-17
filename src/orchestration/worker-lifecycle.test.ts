@@ -13,10 +13,14 @@ import {
 } from "../contracts/virtual-clock.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
+import { discardForkOp, forkCheckpointOp, promoteForkOp } from "./checkpoint-fork-operations.js";
+import { dismissCoworkerOp, dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
+import { createCoworkerSessionOp, rewindCheckpointOp } from "./project-operations.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 import { WORKER_LIFECYCLE_POLICIES } from "./worker-lifecycle.js";
+import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 const makeInertDriver = createInertTurnDriver;
 
@@ -108,7 +112,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
       workspacePath: ws,
       capabilityPackIds: ["project_fs"],
     });
-    const createdWorkerRes = desk.createCoworkerSession({
+    const createdWorkerRes = createCoworkerSessionOp(desk.ctx, {
       topicId: topic.id,
       name: "Primary",
       agentType: "general",
@@ -143,7 +147,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     desk.store.transaction(() => desk.store.checkpoints.commitPrepared(cp1));
 
     // Fork 1 from cp1 -> edit inside CoW sandbox -> live workspace untouched until promoteFork
-    const fork1 = desk.forkCheckpoint({ checkpointId: cp1.id, name: "Fork-A" });
+    const fork1 = forkCheckpointOp(desk.ctx, { checkpointId: cp1.id, name: "Fork-A" });
     expect(fork1.status).toBe(200);
     if (fork1.status !== 200) return;
     const snap1 = desk.store.transaction(() => desk.store.snapshots.getById(fork1.data.snapshotId));
@@ -151,21 +155,21 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     writeFileSync(path.join(snap1?.sandboxRelDir ?? "", "app.ts"), "export const v = 2;\n", "utf8");
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
 
-    const promoted = desk.promoteFork({
+    const promoted = promoteForkOp(desk.ctx, {
       workerId: fork1.data.workerSession.id,
     });
     expect(promoted.status).toBe(200);
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 2;\n");
 
     // Fork 2 from cp1 -> discardFork cleans up CoW sandbox and releases active coworker slot
-    const fork2 = desk.forkCheckpoint({
+    const fork2 = forkCheckpointOp(desk.ctx, {
       checkpointId: cp1.id,
       name: "Fork-Discard",
     });
     expect(fork2.status).toBe(200);
     if (fork2.status !== 200) return;
     const snap2 = desk.store.transaction(() => desk.store.snapshots.getById(fork2.data.snapshotId));
-    const discarded = desk.discardFork({
+    const discarded = discardForkOp(desk.ctx, {
       workerId: fork2.data.workerSession.id,
     });
     expect(discarded.status).toBe(200);
@@ -177,14 +181,14 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     const msg2Id = desk.store.transaction(() =>
       desk.store.appendUserMessage(workerId, "Post-v1 message to cut on full rewind"),
     );
-    const filesOnly = desk.rewindCheckpoint(cp1.id, { mode: "files_only" });
+    const filesOnly = rewindCheckpointOp(desk.ctx, cp1.id, { mode: "files_only" });
     expect(filesOnly.status).toBe(200);
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
     const taskAfterFilesOnly = desk.store.transaction(() => desk.store.tasks.get(workerId));
     expect(taskAfterFilesOnly?.rewoundMessageGroups.length ?? 0).toBe(0);
 
     writeFileSync(appFile, "export const v = 99;\n", "utf8");
-    const fullRewind = desk.rewindCheckpoint(cp1.id, { mode: "full" });
+    const fullRewind = rewindCheckpointOp(desk.ctx, cp1.id, { mode: "full" });
     expect(fullRewind.status).toBe(200);
     expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
     const taskAfterFull = desk.store.transaction(() => desk.store.tasks.get(workerId));
@@ -193,7 +197,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     expect(excludedIds).toContain(msg2Id);
 
     // Dismiss coworker releases slot cleanly
-    const dismissed = desk.dismissCoworker(workerId);
+    const dismissed = dismissCoworkerOp(desk.ctx, workerId);
     expect(dismissed.status).toBe(200);
 
     // dispatchWorkflow honors DeskCoordinator env.DESK_GLOBAL_WORKFLOWS_DIR without mutating process.env
@@ -229,7 +233,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
       workspacePath: ws,
       capabilityPackIds: ["project_fs"],
     });
-    const wfDispatched = envScopedDesk.dispatchWorkflow({
+    const wfDispatched = dispatchWorkflowOp(envScopedDesk.ctx, {
       topicId: wfTopic.id,
       presetId: "global-env-preset",
     });
@@ -271,7 +275,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
       title: "Cascade Stop Topic",
       capabilityPackIds: ["project_fs"],
     });
-    const dispatched = desk.dispatchWorker({
+    const dispatched = dispatchWorkerOp(desk.ctx, {
       topicId: topic.id,
       task: "Coordinate parent work with background scout",
       requiresApproval: false,
@@ -332,7 +336,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     });
 
     // Stopping parent worker MUST cascade pause + run interruption + AbortSignal to running child subagents
-    const stopped = desk.stopWorker(parentId, { allowPreemptHuman: true });
+    const stopped = stopWorkerOp(desk.ctx, parentId, { allowPreemptHuman: true });
     expect(stopped.status).toBe(200);
 
     const postStopSnap = desk.store.transaction(() => ({

@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DeskCoordinator } from "../orchestration/desk-coordinator.js";
+import { createMemoryOp } from "../orchestration/memory-operations.js";
+import { handoffSessionOp } from "../orchestration/project-operations.js";
 import { createService } from "./service.js";
 
 async function closeServer(srv: Server): Promise<void> {
@@ -208,7 +210,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
       });
       targetTopicId = topic.id;
 
-      svc.desk.createMemory({
+      createMemoryOp(svc.desk.ctx, {
         scope: "topic",
         topicId: topic.id,
         kind: "rule",
@@ -242,7 +244,7 @@ describe("transport createService end-to-end orchestration invariants", () => {
       expect(workerId.length).toBeGreaterThan(0);
 
       // Force session handoff compaction and verify active rule + modified file anchor survive in summary
-      const handoff = svc.desk.handoffSession(workerId, "unit_compaction_check");
+      const handoff = handoffSessionOp(svc.desk.ctx, workerId, "unit_compaction_check");
       expect(handoff.status).toBe(200);
       if (handoff.status === 200) {
         expect(handoff.data.handoffSummary).toContain("Preserve audit trail in handoff");
@@ -672,5 +674,48 @@ describe("transport createService end-to-end orchestration invariants", () => {
     });
     services.push(seededSvc);
     expect(seededTables).toBeGreaterThan(0);
+  });
+  it("dispatches /api/v1/desk/actions directly to domain operations and enforces 1:1 action-to-response schemas", async () => {
+    const token = "action-1to1-token";
+    const { deskActions, httpEndpoints } = await import("../contracts/http.js");
+    const svc = createService({
+      dbPath: ":memory:",
+      accessToken: token,
+      env: {
+        AI_MODE: "disabled",
+        DESK_DISABLE_SCHEDULE_RUNNER: "1",
+        DESK_DISABLE_WATCHDOG: "1",
+        DESK_DISABLE_MEMORY_COMPACTION: "1",
+      },
+    });
+    services.push(svc);
+
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+    const topic = svc.desk.createTopic({ title: "Action 1:1 Topic" });
+    const sessionRes = await svc.app.request(httpEndpoints.deskCreateSession.path, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ topicId: topic.id, name: "Worker-1to1" }),
+    });
+    expect(sessionRes.status).toBe(201);
+    const worker = httpEndpoints.deskCreateSession.json[201].parse(await sessionRes.json());
+
+    const stopRes = await svc.app.request(httpEndpoints.deskAction.path, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ action: "stop_worker", workerId: worker.id }),
+    });
+    expect(stopRes.status).toBe(200);
+    const stopped = deskActions.stop_worker.responseSchema.parse(await stopRes.json());
+    expect(stopped.workerSession.id).toBe(worker.id);
+
+    // Cross-action response isolation: valid open_workspace payload is rejected by stop_worker schema
+    expect(
+      deskActions.stop_worker.responseSchema.safeParse({ opened: true, path: "a.ts" }).success,
+    ).toBe(false);
+    expect(deskActions.open_workspace.responseSchema.safeParse(stopped).success).toBe(false);
   });
 });

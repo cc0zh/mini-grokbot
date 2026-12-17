@@ -19,8 +19,7 @@ import { ImagePolicy } from "../governance/image-policy.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
-import { readProjectFileWithVision } from "../transport/attachment-routes.js";
-import { createWorkspaceHooks } from "../transport/service-helpers.js";
+import { createWorkspaceHooks, readProjectFileWithVision } from "../transport/service-helpers.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
 

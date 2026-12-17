@@ -25,7 +25,7 @@ import {
 } from "../governance/execution-policies.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
-import type { DeskRuntimeContext } from "./desk-types.js";
+import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
 import {
   dismissWorkerAttentionTypesInTx,
@@ -607,3 +607,50 @@ export function withFencedTurn<T, R>(
 }
 
 export { steerWorkerOp } from "./session-mailbox.js";
+
+export function touchTopicFocusLease(
+  store: DeskStore,
+  env: NodeJS.ProcessEnv,
+  topicId: string,
+  nowMs = Date.now(),
+): number {
+  const expiresAt = nowMs + (parsePositiveIntEnv(env.DESK_FOCUS_LEASE_MS) ?? 120_000);
+  store.transaction(() => {
+    store.setTopicFocusLease(topicId, expiresAt);
+  });
+  return expiresAt;
+}
+
+export function isTopicFocusLeaseActive(
+  store: DeskStore,
+  topicId: string,
+  nowMs = Date.now(),
+): boolean {
+  return store.transaction(() => {
+    const expiresAt = store.getTopicFocusLease(topicId);
+    if (expiresAt === null) return false;
+    if (nowMs >= expiresAt) {
+      store.deleteTopicFocusLease(topicId);
+      return false;
+    }
+    return true;
+  });
+}
+
+export function dispatchWorkerOp(
+  ctx: DeskRuntimeContext,
+  input: Parameters<typeof dispatchWorker>[1],
+): DispatchWorkerResult {
+  const res = dispatchWorker(ctx.store, input, {
+    activeRunThreadIds: ctx.store.transaction(() => ctx.store.listActiveRunThreadIds(), "BEGIN"),
+    activeHumanTurnWorkerIds: ctx.store.transaction(
+      () => ctx.store.listActiveHumanWorkerIds(),
+      "BEGIN",
+    ),
+    focusLeaseActive: isTopicFocusLeaseActive(ctx.store, input.topicId),
+  });
+  if (res.accepted && input.skills && input.skills.length > 0) {
+    ctx.skillSessions?.assignSkills(res.workerSessionId, input.skills);
+  }
+  return res;
+}

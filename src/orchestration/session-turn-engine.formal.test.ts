@@ -8,7 +8,9 @@ import type {
 } from "../contracts/driver-port.js";
 import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
 import { openDatabase } from "../state/db.js";
+import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
+import { createCoworkerSessionOp } from "./project-operations.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
 
 const IS_FORMAL_FULL =
@@ -564,14 +566,14 @@ async function runReplaySession(
     });
 
     if (cfg.mode === "stream_retry_preempt") {
-      const created = desk.createCoworkerSession({
+      const created = createCoworkerSessionOp(desk.ctx, {
         topicId: topic.id,
         name: "Worker 1",
       });
       if (created.status !== 201) throw new Error("Failed to seed Worker 1");
       ensureThreadAlias(created.data.id, "coworker");
     } else if (cfg.mode === "readonly_scout_wait") {
-      const disp = desk.dispatchWorker({
+      const disp = dispatchWorkerOp(desk.ctx, {
         topicId: topic.id,
         task: "Coordinate parent analysis with scout subagent",
         requiresApproval: false,
@@ -873,7 +875,7 @@ async function applyAction(
       const wid = harness.threadByAlias.get(act.target);
       if (!wid) return;
       harness.stopsUsed += 1;
-      const res = desk.stopWorker(wid, { allowPreemptHuman: true });
+      const res = stopWorkerOp(desk.ctx, wid, { allowPreemptHuman: true });
       if (res.status === 200) {
         const remainingQueue = harness.countQueuedHumanTurns(wid);
         if (remainingQueue > 0) {

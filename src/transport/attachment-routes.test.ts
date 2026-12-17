@@ -8,8 +8,8 @@ import { describe, expect, it } from "vitest";
 import { MAX_IMAGE_BASE64_CHARS, MAX_IMAGE_RAW_BYTES } from "../contracts/attachment-schemas.js";
 import { httpEndpoints } from "../contracts/http.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
-import { readProjectFileWithVision, registerAttachmentRoutes } from "./attachment-routes.js";
-import { parseRoundTripJsonBody } from "./service-helpers.js";
+import { registerAttachmentRoutes } from "./attachment-routes.js";
+import { parseRoundTripJsonBody, readProjectFileWithVision } from "./service-helpers.js";
 
 function makeRealPng(
   width: number,
