@@ -18,10 +18,11 @@ export const findProjectFilesTool = defineTool({
     path: z.string().trim().min(1).optional(),
     maxResults: z.number().int().min(1).max(200).optional(),
   }),
-  execute(context, parsed) {
+  select: ({ findProjectFiles }) => findProjectFiles,
+  execute(findProjectFiles, parsed) {
     return formatJsonToolResult(
-      context.findProjectFiles
-        ? context.findProjectFiles({
+      findProjectFiles
+        ? findProjectFiles({
             ...(parsed.pattern !== undefined ? { pattern: parsed.pattern } : {}),
             ...(parsed.path !== undefined ? { path: parsed.path } : {}),
             ...(parsed.maxResults !== undefined ? { maxResults: parsed.maxResults } : {}),

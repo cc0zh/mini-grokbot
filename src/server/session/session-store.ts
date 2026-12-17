@@ -16,22 +16,17 @@ import {
   type WorkerState,
 } from "../../shared/session-protocol.js";
 import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
-import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
-import { sqlEnumList, stmt } from "../infra/sql-primitives.js";
-import {
-  getSqliteExecutor,
-  registerSchemaDdl,
-  type SqliteExecutor,
-} from "../infra/sqlite-executor.js";
-import * as MailboxMod from "./mailbox-store.js";
-import { collectInheritedReadSlices } from "./receipt-read-seeding.js";
-import { ReceiptStore } from "./receipt-store.js";
-import { RunStore } from "./run-store.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import { sqlEnumList } from "../infra/sql-primitives.js";
+import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
+import { createMailboxStore } from "./mailbox-store.js";
+import { createReceiptStore } from "./receipt-store.js";
+import { createRunStore } from "./run-store.js";
 import { MAILBOX_SIGNAL_KINDS, WORKER_ASK_RELAY_STATUSES } from "./session-types.js";
-import * as StandaloneSessions from "./standalone-sessions.js";
-import * as TaskMetaMod from "./task-meta.js";
-import { ThreadStore } from "./thread-store.js";
-import { TopicStore } from "./topic-store.js";
+import { createSessionMetadataStore } from "./standalone-sessions.js";
+import { createTaskStore } from "./task-meta.js";
+import { createThreadStore } from "./thread-store.js";
+import { createTopicStore } from "./topic-store.js";
 
 const runStatuses = sqlEnumList(RUN_STATUSES);
 const runFailures = sqlEnumList(RUN_FAILURES);
@@ -243,56 +238,6 @@ export const SESSION_SCHEMA_DDL = `
 
 registerSchemaDdl("sessions", SESSION_SCHEMA_DDL);
 
-type BoundDbModule<M> = {
-  readonly [K in keyof M]: M[K] extends (db: DatabaseSync, ...args: infer A) => infer R
-    ? (...args: A) => R
-    : never;
-};
-
-function bindDbMethods<M extends object>(db: DatabaseSync, methods: M): Readonly<BoundDbModule<M>> {
-  const bound: Record<string, (...args: unknown[]) => unknown> = {};
-  for (const [key, fn] of Object.entries(methods)) {
-    if (typeof fn !== "function") continue;
-    const target = fn as (dbArg: DatabaseSync, ...rest: unknown[]) => unknown;
-    bound[key] = (...args: unknown[]) => target(db, ...args);
-  }
-  return Object.freeze(bound) as unknown as Readonly<BoundDbModule<M>>;
-}
-
-const TASK_META_METHODS = {
-  get: TaskMetaMod.getTaskMeta,
-  ensure: TaskMetaMod.ensureTaskMeta,
-  update: TaskMetaMod.updateTaskMeta,
-  touchHeartbeat: TaskMetaMod.touchTaskHeartbeat,
-  setUndeliveredCompletion: TaskMetaMod.setTaskUndeliveredCompletion,
-  listStalledCandidates: TaskMetaMod.listStalledTaskCandidates,
-  listUndeliveredCompleted: TaskMetaMod.listUndeliveredCompletedTasks,
-};
-
-const THREAD_SESSION_METHODS = {
-  setHandoffBoundary: StandaloneSessions.setThreadHandoffBoundary,
-  clearHandoffBoundary: StandaloneSessions.clearThreadHandoffBoundary,
-  getHandoffContext: StandaloneSessions.getThreadHandoffContext,
-  getExecutionConfig: StandaloneSessions.getThreadExecutionConfig,
-  setExecutionConfig: StandaloneSessions.setThreadExecutionConfig,
-  getInheritedFileReads: StandaloneSessions.getThreadInheritedFileReads,
-  mergeInheritedFileReads: StandaloneSessions.mergeThreadInheritedFileReads,
-  getFrozenL1Memory: StandaloneSessions.getThreadFrozenL1Memory,
-  setFrozenL1Memory: StandaloneSessions.setThreadFrozenL1Memory,
-  resolveLiveTargetSessionId: StandaloneSessions.resolveLiveTargetSessionId,
-  listMessagesSinceHandoffBoundary: StandaloneSessions.listMessagesSinceHandoffBoundary,
-  getTraceSeedThread: StandaloneSessions.getTraceSeedThread,
-};
-
-const EPOCH_AND_RETRY_METHODS = {
-  getThreadEpoch: MailboxMod.getThreadEpoch,
-  bumpThreadEpoch: MailboxMod.bumpThreadEpoch,
-  isThreadEpochCurrent: MailboxMod.isThreadEpochCurrent,
-  getAutoRetryCount: MailboxMod.getAutoRetryCount,
-  setAutoRetryCount: MailboxMod.setAutoRetryCount,
-  resetAllAutoRetryCounts: MailboxMod.resetAllAutoRetryCounts,
-};
-
 export interface ResetWorkerExecutionOptions {
   readonly failRunningReason?: RunFailure;
   readonly resetAutoRetry?: boolean;
@@ -305,147 +250,69 @@ export type FencedCommitResult<T> =
   | { committed: true; value: T }
   | { committed: false; code: "stale_epoch"; expectedEpoch: number; actualEpoch: number };
 
-type PublicMethods<T> = { readonly [K in keyof T]: T[K] };
+export type SessionStore = ReturnType<typeof createSessionStore>;
 
-const SessionDelegatesBase = class {
-  constructor(db: DatabaseSync) {
-    for (const delegate of [new TopicStore(db), new ThreadStore(db), new RunStore(db)]) {
-      const proto = Object.getPrototypeOf(delegate) as Record<string, unknown>;
-      for (const key of Object.getOwnPropertyNames(proto)) {
-        if (key !== "constructor" && typeof proto[key] === "function") {
-          Object.defineProperty(this, key, {
-            value: (proto[key] as (...args: unknown[]) => unknown).bind(delegate),
-            enumerable: true,
-          });
-        }
-      }
-    }
-  }
-} as unknown as new (
+export function createSessionStore(
   db: DatabaseSync,
-) => PublicMethods<TopicStore> & PublicMethods<ThreadStore> & PublicMethods<RunStore>;
+  traceDir: string | null = null,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const executor = getSqliteExecutor(db);
+  executor.ensureModuleDdl("sessions", SESSION_SCHEMA_DDL);
+  const topics = createTopicStore(db);
+  const threads = createThreadStore(db);
+  const runs = createRunStore(db);
+  const mailbox = createMailboxStore(db);
+  const tasks = createTaskStore(db);
 
-export class SessionStore extends SessionDelegatesBase {
-  readonly executor: SqliteExecutor;
-  readonly mailbox;
-  readonly tasks;
-  readonly sessions;
-  readonly receipts;
+  return {
+    ...topics,
+    ...threads,
+    ...runs,
+    mailbox,
+    tasks,
+    sessions: createSessionMetadataStore(db),
+    receipts: createReceiptStore(db, traceDir ?? env.DESK_WORKSPACES_DIR ?? null),
+    executor,
+    transaction: executor.transaction.bind(executor),
+    afterCommit: executor.afterCommit.bind(executor),
+    getTopicCapabilityPackIds(topicId: string): readonly CapabilityPackId[] {
+      return topics.getTopic(topicId)?.capabilityPackIds ?? [];
+    },
 
-  constructor(
-    private readonly db: DatabaseSync,
-    traceDir: string | null = null,
-    env: NodeJS.ProcessEnv = process.env,
-  ) {
-    super(db);
-    this.executor = getSqliteExecutor(db);
-    this.executor.ensureModuleDdl("sessions", SESSION_SCHEMA_DDL);
-
-    this.mailbox = Object.freeze({
-      ...bindDbMethods(db, MailboxMod.MailboxStore),
-      ...bindDbMethods(db, EPOCH_AND_RETRY_METHODS),
-      bumpAndMintFence: (threadId: string): EpochFenceToken =>
-        mintEpochFenceToken(threadId, MailboxMod.bumpThreadEpoch(db, threadId)),
-      isFenceCurrent: (fence: EpochFenceToken): boolean =>
-        MailboxMod.isThreadEpochCurrent(db, fence.threadId, fence.expectedEpoch),
-    });
-    this.tasks = bindDbMethods(db, TASK_META_METHODS);
-    this.sessions = bindDbMethods(db, THREAD_SESSION_METHODS);
-
-    const fallbackBlobDir = traceDir ?? env.DESK_WORKSPACES_DIR ?? null;
-    type OmitFallback<F extends (d: DatabaseSync, i: never) => unknown> = Omit<
-      Parameters<F>[1],
-      "fallbackBlobDir"
-    >;
-    this.receipts = Object.freeze({
-      ...bindDbMethods(db, {
-        listReplayReceipts: ReceiptStore.listReplayReceipts,
-        cloneForRunMap: ReceiptStore.cloneReceiptsForRunMap,
-        getById: ReceiptStore.getReceiptById,
-        detectStaleReads: ReceiptStore.detectStaleReads,
-        checkFileWriteFreshness: ReceiptStore.checkFileWriteFreshness,
-        snapshotVerifiedReadBaselines: ReceiptStore.snapshotVerifiedReadBaselines,
-        advanceScriptMutatedReadBaselines: ReceiptStore.advanceScriptMutatedReadBaselines,
-        propagateVerifiedFileReads: ReceiptStore.propagateVerifiedFileReads,
-        rollbackFileBaselinesForRewind: ReceiptStore.rollbackFileBaselinesForRewind,
-        listActivity: ReceiptStore.listActivity,
-        computeSessionStats: ReceiptStore.computeSessionStats,
-        listExecForThread: ReceiptStore.listExecReceiptsForThread,
-      }),
-      listTurnReceipts: (input: OmitFallback<typeof ReceiptStore.listTurnReceipts>) =>
-        ReceiptStore.listTurnReceipts(db, { ...input, fallbackBlobDir }),
-      recordTurnExecutions: (input: OmitFallback<typeof ReceiptStore.recordTurnExecutions>) =>
-        ReceiptStore.recordTurnExecutions(db, { ...input, fallbackBlobDir }),
-      inspect: (
-        input: Parameters<typeof ReceiptStore.inspectReceipt>[1],
-        workspacePath: string | null,
-      ) => ReceiptStore.inspectReceipt(db, input, workspacePath, fallbackBlobDir),
-      extractReadSetForThreads: (
-        input: OmitFallback<typeof ReceiptStore.extractReadSetForThreads>,
-      ) => ReceiptStore.extractReadSetForThreads(db, { ...input, fallbackBlobDir }),
-      collectInheritedReadSlices: (input: OmitFallback<typeof collectInheritedReadSlices>) =>
-        collectInheritedReadSlices(db, { ...input, fallbackBlobDir }),
-    });
-  }
-
-  getTopicCapabilityPackIds(topicId: string): readonly CapabilityPackId[] {
-    return this.getTopic(topicId)?.capabilityPackIds ?? [];
-  }
-
-  resetWorkerExecutionInTx(
-    workerId: string,
-    options: ResetWorkerExecutionOptions = {},
-  ): EpochFenceToken {
-    const fence = this.mailbox.bumpAndMintFence(workerId);
-    this.mailbox.cancelPendingWorkerAskRelays(workerId);
-    if (options.clearQueuedHumanTurns) {
-      this.mailbox.clearHumanTurns(workerId);
-    }
-    if (options.failRunningReason) {
-      this.failAllRunningRuns(workerId, options.failRunningReason);
-    }
-    if (options.resetAutoRetry) {
-      this.mailbox.setAutoRetryCount(workerId, 0);
-    }
-    if (options.clearTodos && (this.tasks.get(workerId)?.todos.length ?? 0) > 0) {
-      this.tasks.update([], workerId, { todos: [] });
-    }
-    if (options.nextWorkerState) {
-      this.updateWorkerState(workerId, options.nextWorkerState);
-    }
-    return fence;
-  }
-
-  fencedTransaction<T>(fence: EpochFenceToken, operation: () => T): FencedCommitResult<T>;
-  fencedTransaction<T>(
-    threadId: string,
-    expectedEpoch: number,
-    operation: () => T,
-  ): FencedCommitResult<T>;
-  fencedTransaction<T>(
-    threadOrFence: string | EpochFenceToken,
-    epochOrOp: number | (() => T),
-    maybeOp?: () => T,
-  ): FencedCommitResult<T> {
-    const threadId = typeof threadOrFence === "string" ? threadOrFence : threadOrFence.threadId;
-    const expectedEpoch =
-      typeof threadOrFence === "string" ? (epochOrOp as number) : threadOrFence.expectedEpoch;
-    const operation = typeof epochOrOp === "function" ? epochOrOp : (maybeOp as () => T);
-    return this.transaction(() => {
-      const row = stmt(this.db, "SELECT run_epoch FROM threads WHERE id = ?").get(threadId);
-      const actualEpoch = row ? Number(row.run_epoch ?? 0) : -1;
-      if (actualEpoch !== expectedEpoch) {
-        return { committed: false, code: "stale_epoch", expectedEpoch, actualEpoch } as const;
+    resetWorkerExecutionInTx(
+      workerId: string,
+      options: ResetWorkerExecutionOptions = {},
+    ): EpochFenceToken {
+      const fence = mailbox.bumpAndMintFence(workerId);
+      mailbox.cancelPendingWorkerAskRelays(workerId);
+      if (options.clearQueuedHumanTurns) {
+        mailbox.clearHumanTurns(workerId);
       }
-      return { committed: true, value: operation() } as const;
-    });
-  }
+      if (options.failRunningReason) {
+        runs.failAllRunningRuns(workerId, options.failRunningReason);
+      }
+      if (options.resetAutoRetry) {
+        mailbox.setAutoRetryCount(workerId, 0);
+      }
+      if (options.clearTodos && (tasks.get(workerId)?.todos.length ?? 0) > 0) {
+        tasks.update([], workerId, { todos: [] });
+      }
+      if (options.nextWorkerState) {
+        threads.updateWorkerState(workerId, options.nextWorkerState);
+      }
+      return fence;
+    },
 
-  afterCommit(effect: () => void): void {
-    this.executor.afterCommit(effect);
-  }
-
-  transaction<T>(operation: () => T, begin = "BEGIN IMMEDIATE"): T {
-    return this.executor.transaction(operation, begin);
-  }
+    fencedTransaction<T>(fence: EpochFenceToken, operation: () => T): FencedCommitResult<T> {
+      const { threadId, expectedEpoch } = fence;
+      return executor.transaction(() => {
+        const actualEpoch = mailbox.readEpoch(threadId) ?? -1;
+        if (actualEpoch !== expectedEpoch) {
+          return { committed: false, code: "stale_epoch", expectedEpoch, actualEpoch } as const;
+        }
+        return { committed: true, value: operation() } as const;
+      });
+    },
+  };
 }

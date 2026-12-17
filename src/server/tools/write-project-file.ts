@@ -20,10 +20,11 @@ export const writeProjectFileTool = defineTool({
     path: z.string().trim().min(1),
     content: z.string(),
   }),
-  execute(context, { path, content }) {
+  select: ({ writeProjectFile }) => writeProjectFile,
+  execute(writeProjectFile, { path, content }) {
     return formatJsonToolResult(
-      context.writeProjectFile
-        ? context.writeProjectFile(path, content)
+      writeProjectFile
+        ? writeProjectFile(path, content)
         : { ok: false, code: "workspace_not_bound" },
     );
   },

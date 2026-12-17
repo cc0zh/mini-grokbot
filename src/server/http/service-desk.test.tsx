@@ -1,10 +1,10 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
-import { createService } from "../../server/http/service.js";
-import { CommandDeskApp } from "../desk-app.js";
-import { createDeskStores } from "./desk-stores.js";
-import { setDeskRenderProbe } from "./store-cell.js";
+import { CommandDeskApp } from "../../web/desk-app.js";
+import { createDeskStores } from "../../web/stores/desk-stores.js";
+import { setDeskRenderProbe } from "../../web/stores/store-cell.js";
+import { createService } from "./service.js";
 
 function installDomEnvironment(initialNav?: Record<string, unknown>): () => void {
   const prevWindow = (globalThis as Record<string, unknown>).window;
@@ -363,7 +363,7 @@ describe("desk-stores multi-slice orchestration & 20-frame 0-rerender regression
     });
 
     stores.enterCoworkerFromSecretary(workerId, createdTopic.id);
-    await stores.refreshDeskAndSession(workerId);
+    await stores.refreshDeskAndSession();
 
     expect(stores.sessionCell.get().activeThreadId).toBe(workerId);
     expect(stores.sessionCell.get().returnToSecretary).toBe(true);

@@ -1,4 +1,3 @@
-import type { AttentionItemType } from "../../shared/attention-protocol.js";
 import type { ScheduleKind, ScheduleStatus } from "../../shared/schedule-protocol.js";
 import type { WorkerState } from "../../shared/session-protocol.js";
 export interface ScheduleDigestPolicyInput {
@@ -96,7 +95,6 @@ export function serializeScheduleDigestInput(input: ScheduleDigestPolicyInput): 
 const EVERY_PATTERN = /^every:(\d+)(s|m|h)$/i;
 const DAILY_PATTERN = /^daily:(\d{1,2}):(\d{2})$/i;
 const CRON_DAILY_PATTERN = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/;
-const DEFAULT_FOCUS_LEASE_BACKOFF_MS = 30_000;
 
 type ScheduleCadence =
   | { type: "interval"; intervalMs: number }
@@ -165,20 +163,8 @@ function computeNextRunAt(
   return candidate.toISOString();
 }
 
-function isFocusLeaseActive(
-  focusLeaseExpiresAtMs: number | null | undefined,
-  nowMs = Date.now(),
-): boolean {
-  return (
-    focusLeaseExpiresAtMs !== null &&
-    focusLeaseExpiresAtMs !== undefined &&
-    nowMs < focusLeaseExpiresAtMs
-  );
-}
-
 type ScheduleDecision =
-  | { action: "skip"; reason: "schedule_not_active" | "worker_human_busy" }
-  | { action: "backoff"; reason: "focus_lease_active"; nextRunAt: string }
+  | { action: "skip"; reason: "schedule_not_active" | "worker_human_busy" | "focus_lease_active" }
   | {
       action: "noop";
       digestHash: string;
@@ -190,36 +176,8 @@ type ScheduleDecision =
       digestHash: string;
       markCompleted: boolean;
       nextRunAt: string | null;
-      dispatchMode: "auto_dispatch" | "require_approval" | "attention_only";
-      attentionType: AttentionItemType | null;
       targetWorkerBusy: boolean;
     };
-
-function isWorkerHumanPreempted(
-  worker: { id: string; workerState: WorkerState },
-  activeHumanTurnWorkerIds?: ReadonlySet<string>,
-): boolean {
-  return Boolean(activeHumanTurnWorkerIds?.has(worker.id));
-}
-
-function resolveScheduleDispatchMode(
-  autoDispatch: boolean,
-  wakeupType?: AttentionItemType,
-): {
-  dispatchMode: "auto_dispatch" | "require_approval" | "attention_only";
-  attentionType: AttentionItemType | null;
-} {
-  if (wakeupType && wakeupType !== "READY_FOR_REVIEW") {
-    return { dispatchMode: "attention_only", attentionType: wakeupType };
-  }
-  if (autoDispatch) {
-    return { dispatchMode: "auto_dispatch", attentionType: null };
-  }
-  return {
-    dispatchMode: "require_approval",
-    attentionType: "APPROVAL_DISPATCH",
-  };
-}
 
 function evaluateScheduleTick(input: {
   schedule: {
@@ -237,32 +195,21 @@ function evaluateScheduleTick(input: {
   digestHash: string;
   nowMs?: number;
   focusLeaseExpiresAtMs?: number | null | undefined;
-  focusLeaseBackoffMs?: number;
   activeHumanTurnWorkerIds?: ReadonlySet<string> | undefined;
   activeRunThreadIds?: ReadonlySet<string> | undefined;
-  wakeupType?: AttentionItemType | undefined;
 }): ScheduleDecision {
   const nowMs = input.nowMs ?? Date.now();
   const { schedule } = input;
   if (schedule.status !== "active") {
     return { action: "skip", reason: "schedule_not_active" };
   }
-  if (isFocusLeaseActive(input.focusLeaseExpiresAtMs, nowMs)) {
-    const leaseFloor = input.focusLeaseExpiresAtMs ?? nowMs;
-    const backoffAt = Math.max(
-      leaseFloor,
-      nowMs + (input.focusLeaseBackoffMs ?? DEFAULT_FOCUS_LEASE_BACKOFF_MS),
-    );
-    return {
-      action: "backoff",
-      reason: "focus_lease_active",
-      nextRunAt: new Date(backoffAt).toISOString(),
-    };
+  if (input.focusLeaseExpiresAtMs != null && nowMs < input.focusLeaseExpiresAtMs) {
+    return { action: "skip", reason: "focus_lease_active" };
   }
   const relevantWorkers = schedule.workerSessionId
     ? input.topicWorkers.filter((w) => w.id === schedule.workerSessionId)
     : input.topicWorkers;
-  if (relevantWorkers.some((w) => isWorkerHumanPreempted(w, input.activeHumanTurnWorkerIds))) {
+  if (relevantWorkers.some((w) => input.activeHumanTurnWorkerIds?.has(w.id))) {
     return { action: "skip", reason: "worker_human_busy" };
   }
 
@@ -277,10 +224,6 @@ function evaluateScheduleTick(input: {
     };
   }
 
-  const { dispatchMode, attentionType } = resolveScheduleDispatchMode(
-    Boolean(input.topic?.autoDispatch),
-    input.wakeupType,
-  );
   const targetWorkerBusy = schedule.workerSessionId
     ? Boolean(input.activeRunThreadIds?.has(schedule.workerSessionId)) ||
       relevantWorkers.some((w) => w.workerState === "running")
@@ -291,8 +234,6 @@ function evaluateScheduleTick(input: {
     digestHash: input.digestHash,
     markCompleted,
     nextRunAt,
-    dispatchMode,
-    attentionType,
     targetWorkerBusy,
   };
 }
@@ -300,8 +241,6 @@ function evaluateScheduleTick(input: {
 export const SchedulePolicy = Object.freeze({
   parseCadence,
   computeNextRunAt,
-  isFocusLeaseActive,
-  resolveDispatchMode: resolveScheduleDispatchMode,
   evaluateTick: evaluateScheduleTick,
   serializeDigestInput: serializeScheduleDigestInput,
 });

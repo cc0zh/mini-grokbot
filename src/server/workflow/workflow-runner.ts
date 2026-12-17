@@ -31,18 +31,15 @@ import { materializeCowSandbox, teardownSandboxDir } from "../workspace/workspac
 import { WorkflowKernel } from "./workflow-kernel.js";
 import { readExternalWorkflowPresetFile } from "./workflow-preset-fs.js";
 import { parseCriticVerdict, WORKFLOW_PRESETS } from "./workflow-presets.js";
+import { processWorkflowEffects, type WorkflowExecution } from "./workflow-runner-effects.js";
 import {
-  abortWorkflowRunController,
   collectRunSnapshotIds,
   collectRunWorkerIds,
   deliverWorkflowBoundaryNotice,
   dropRunSnapshots,
-  ensureWorkflowRunSignal,
-  processWorkflowEffects,
+  requireWorkflows,
   resolveWorkflowAttentionInTx,
-  withRunLock,
-} from "./workflow-runner-effects.js";
-import { requireWorkflows } from "./workflow-settlement-effects.js";
+} from "./workflow-settlement-effects.js";
 import type { WorkflowStore } from "./workflow-store.js";
 import type {
   WorkflowEffect,
@@ -135,7 +132,7 @@ function resolveBlueprintFromInput(
 }
 
 export function dispatchWorkflowOp(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   input: DispatchWorkflowInput,
 ):
   | {
@@ -283,11 +280,14 @@ export function dispatchWorkflowOp(
           ]
         : [];
 
-  ensureWorkflowRunSignal(ctx, runId);
-  ctx.emitUpdate("workflow_updated", { topicId: topic.id });
-  ctx.runGuarded("workflow_start", () =>
-    withRunLock(ctx, runId, () => processWorkflowEffects(ctx, runId, initialEffects)),
-  );
+  ctx.store.afterCommit(() => {
+    ctx.emitUpdate("workflow_updated", { topicId: topic.id });
+    ctx.runGuarded("workflow_start", () =>
+      workflows.queue.runs.withLock(runId, () =>
+        processWorkflowEffects(ctx, runId, initialEffects),
+      ),
+    );
+  });
   return {
     status: 200,
     data: { workflowRun: created.summary, checkpointId: null },
@@ -295,7 +295,7 @@ export function dispatchWorkflowOp(
 }
 
 export async function handleWorkerTurnSettledOp(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   threadId: string,
   settledStatus: string,
 ): Promise<void> {
@@ -304,7 +304,8 @@ export async function handleWorkerTurnSettledOp(
   const initialRun = ctx.store.transaction(() => workflows.findByWorkerThreadId(threadId), "BEGIN");
   if (initialRun?.status !== "running") return;
 
-  await withRunLock(ctx, initialRun.id, async () => {
+  await workflows.queue.runs.withLock(initialRun.id, async () => {
+    if (ctx.isClosed()) return;
     const run = ctx.store.transaction(() => workflows.getById(initialRun.id), "BEGIN");
     if (run?.status !== "running") return;
 
@@ -393,7 +394,10 @@ export async function handleWorkerTurnSettledOp(
 }
 
 export function promoteWorkflowBranchOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<
+    DeskRuntimeContext,
+    "store" | "workflows" | "snapshots" | "drainMailbox" | "isClosed" | "emitUpdate"
+  >,
   input: {
     workflowRunId: string;
     branchKey: string;
@@ -526,7 +530,16 @@ export function promoteWorkflowBranchOp(
 }
 
 export function cancelWorkflowOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<
+    DeskRuntimeContext,
+    | "store"
+    | "workflows"
+    | "snapshots"
+    | "workspace"
+    | "skillSessions"
+    | "liveHandles"
+    | "emitUpdate"
+  >,
   input: { workflowRunId: string },
 ):
   | {
@@ -555,7 +568,6 @@ export function cancelWorkflowOp(
   }
 
   const summary = ctx.store.transaction(() => {
-    ctx.store.afterCommit(() => abortWorkflowRunController(ctx, run.id));
     for (const wid of workerIds) {
       if (ctx.store.getWorkerSession(wid)) {
         flushWorkerLifecyclePostCommit(
@@ -596,7 +608,7 @@ export function cancelWorkflowOp(
 }
 
 export function resumeWorkflowOp(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   input: { workflowRunId: string },
 ):
   | {
@@ -668,18 +680,21 @@ export function resumeWorkflowOp(
     return workflows.getSummaryById(run.id) as WorkflowRunSummary;
   });
 
-  ensureWorkflowRunSignal(ctx, run.id);
-  ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
-  setImmediate(() =>
-    ctx.runGuarded("workflow_resume", () =>
-      withRunLock(ctx, run.id, () => processWorkflowEffects(ctx, run.id, effectsToRun)),
-    ),
-  );
+  ctx.store.afterCommit(() => {
+    ctx.emitUpdate("workflow_updated", { topicId: run.topicId });
+    setImmediate(() =>
+      ctx.runGuarded("workflow_resume", () =>
+        workflows.queue.runs.withLock(run.id, () =>
+          processWorkflowEffects(ctx, run.id, effectsToRun),
+        ),
+      ),
+    );
+  });
   return { status: 200, data: { workflowRun: summary, checkpointId: null } };
 }
 
 export function listWorkflowsOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
   topicId: string,
 ):
   | { status: 200; data: { workflowRuns: WorkflowRunSummary[] } }

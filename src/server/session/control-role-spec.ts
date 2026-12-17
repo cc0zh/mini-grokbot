@@ -48,7 +48,9 @@ function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
   return parts.join(" | ");
 }
 
-export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): DeskSituationSnapshot {
+export function buildSituationSnapshotWithContext(
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
+): DeskSituationSnapshot {
   return ctx.store.transaction(() => {
     const topics = ctx.store.listTopics().filter((t) => !t.archivedAt);
     const openItems = ctx.store

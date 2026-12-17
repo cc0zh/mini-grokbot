@@ -112,7 +112,7 @@ function scopeManifestForSiblingWorkers(params: {
  * Diff changed workspace files, stage CAS blobs under .desk/blobs, and build checkpoint manifest.
  */
 export function prepareTaskCompletionCheckpoint(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workspace">,
   input: {
     worker: WorkerSession;
     topic: Topic;
@@ -246,7 +246,7 @@ export function prepareTaskCompletionCheckpoint(
  * Commit checkpoint row, bind agent experience memories, and advance task stage metadata.
  */
 export function commitPreparedTaskCompletionInTx(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workspace">,
   input: {
     workerId: string;
     topic: Topic;

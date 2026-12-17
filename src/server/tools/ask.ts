@@ -22,7 +22,8 @@ export const askTool = defineTool({
     receipt_ids: z.array(z.string().trim().min(1).max(64)).max(12).optional(),
     must_ask_human: z.boolean().optional(),
   }),
-  async execute(context, p) {
+  select: ({ toolHandlers }) => toolHandlers?.ask,
+  async execute(fn, p) {
     const optionsCount = p.options?.length ?? 0;
     if (
       p.recommended_index !== undefined &&
@@ -34,7 +35,6 @@ export const askTool = defineTool({
         reason: `recommended_index (${p.recommended_index}) is out of bounds for options (${optionsCount})`,
       });
     }
-    const fn = context.toolHandlers?.ask;
     const result = fn
       ? await fn({
           question: p.question,

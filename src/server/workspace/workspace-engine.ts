@@ -14,21 +14,13 @@ import {
 } from "../infra/sqlite-executor.js";
 import { RewindPolicy } from "../session/content-policies.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { enqueueParentNotice } from "../session/session-mailbox.js";
 import { collectCascadingRewindSubtreeInTx } from "../session/subagent-settlement.js";
 import { isMessageExcludedByRewind } from "../session/task-meta.js";
 import {
   applyWorkerLifecycleInTx,
   flushWorkerLifecyclePostCommit,
 } from "../session/worker-lifecycle.js";
-import {
-  type DiscardForkInput,
-  discardForkOp,
-  type ForkCheckpointInput,
-  forkCheckpointOp,
-  type PromoteForkInput,
-  promoteForkOp,
-  settleForkedCoworkerTurnOp,
-} from "./checkpoint-fork-operations.js";
 import {
   applyPreparedRewindFs,
   cleanupPreparedRewindStage,
@@ -49,22 +41,15 @@ import {
 } from "./checkpoints.js";
 import {
   dropSnapshotSubtreeOp,
-  type ForkSnapshotInput,
   forkSnapshotOp,
-  getSnapshotFileDiffOp,
-  type MergeChildSnapshotInput,
-  type MergeSnapshotsInput,
   mergeChildSnapshotOp,
-  mergeSnapshotsOp,
-  type PromoteSnapshotInput,
   promoteSnapshotOp,
   refreshSnapshotStateOp,
   teardownSandboxDirsSafe,
 } from "./snapshot-operations.js";
 import { getSnapshotStore, type SnapshotStore } from "./snapshot-store.js";
-import type { SnapshotRecord } from "./snapshot-types.js";
 import { evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
-import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";
+import { scanWorkspaceManifest } from "./workspace-fs.js";
 
 function normalizeStagePathForCompare(dirPath: string): string {
   const resolved = path.resolve(dirPath);
@@ -93,7 +78,7 @@ function cleanupOrphanRewindStages(
 }
 
 function applyFilesOnlyWorkerNotice(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   topicStages: readonly string[],
   threadId: string,
   filesOnlyNotice: string,
@@ -211,7 +196,7 @@ function applySingleWorkerRewindCut(input: {
 }
 
 function dryRunRewindPreview(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   checkpointId: string,
 ):
   | { status: 200; data: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse> }
@@ -229,7 +214,7 @@ function dryRunRewindPreview(
     : { status: 404, code: previewRes.code };
 }
 
-function readPreRewindTarget(ctx: DeskRuntimeContext, checkpointId: string) {
+function readPreRewindTarget(ctx: Pick<DeskRuntimeContext, "store">, checkpointId: string) {
   return ctx.store.transaction(() => {
     const cp = getCheckpointById(ctx.store.executor.db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
@@ -319,7 +304,7 @@ function emitPostRewindNotifications(
     );
   }
   syncParts.push("后续汇总或调度请以当前工作区与最新状态为准，勿沿用回退前已撤销的内容。");
-  ctx.enqueueParentNotice(`rewind:${res.rewoundTo.topicId}:${res.rewoundTo.taskId ?? "topic"}`, {
+  enqueueParentNotice(ctx, `rewind:${res.rewoundTo.topicId}:${res.rewoundTo.taskId ?? "topic"}`, {
     kind: "dispatch_canceled",
     wakeSecretary: false,
     topicId: res.rewoundTo.topicId,
@@ -377,7 +362,7 @@ export type RewindCheckpointResult =
   | { status: 409; code: "worker_running" };
 
 export function listCheckpointsOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   topicId: string,
 ): { status: 200; data: { checkpoints: Checkpoint[] } } | { status: 404; code: "topic_not_found" } {
   ensureCheckpointsDdl(ctx.store.executor.db);
@@ -391,7 +376,7 @@ export function listCheckpointsOp(
 }
 
 export function explainFileOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   topicId: string,
   relPath: string,
 ):
@@ -618,49 +603,21 @@ export function rewindCheckpointOp(
  * and CoW snapshot sandboxes.
  */
 export class WorkspaceEngine {
-  readonly executor: SqliteExecutor;
   readonly snapshots: SnapshotStore;
 
-  constructor(executor: SqliteExecutor, fallbackBlobDir: string | null = null) {
-    this.executor = executor;
-    ensureCheckpointsDdl(executor.db);
+  constructor(
+    readonly executor: SqliteExecutor,
+    fallbackBlobDir?: string | null,
+  ) {
     this.snapshots = getSnapshotStore(executor, fallbackBlobDir);
-  }
-
-  setFallbackBlobDir(fallbackBlobDir: string | null): void {
-    this.snapshots.setFallbackBlobDir(fallbackBlobDir);
-  }
-
-  listCheckpoints(ctx: DeskRuntimeContext, topicId: string) {
-    return listCheckpointsOp(ctx, topicId);
-  }
-
-  explainFile(ctx: DeskRuntimeContext, topicId: string, relPath: string) {
-    return explainFileOp(ctx, topicId, relPath);
-  }
-
-  rewindCheckpoint(
-    ctx: DeskRuntimeContext,
-    checkpointId: string,
-    options?: RewindCheckpointOptions,
-  ): RewindCheckpointResult {
-    return rewindCheckpointOp(ctx, checkpointId, options);
   }
 
   listRecentCheckpointSummaries(topicId: string, limit = 5) {
     return listRecentCheckpointSummariesForRelay(this.executor.db, topicId, limit);
   }
 
-  snapshotBaselineBlobs(
-    rootDir: string | null,
-    existingManifest?: Record<string, WorkspaceManifestEntry>,
-  ) {
-    return snapshotBaselineBlobs(rootDir, existingManifest);
-  }
-
-  prepareCheckpointDiffAssets(input: Parameters<typeof prepareCheckpointDiffAssets>[0]) {
-    return prepareCheckpointDiffAssets(input);
-  }
+  readonly snapshotBaselineBlobs = snapshotBaselineBlobs;
+  readonly prepareCheckpointDiffAssets = prepareCheckpointDiffAssets;
 
   commitPreparedCheckpoint(cp: Checkpoint): Checkpoint {
     return commitPreparedCheckpoint(this.executor.db, cp);
@@ -678,76 +635,18 @@ export class WorkspaceEngine {
     teardownSandboxDirsSafe(sandboxDirsToCleanup);
   }
 
-  forkCheckpoint(ctx: DeskRuntimeContext, input: ForkCheckpointInput) {
-    return forkCheckpointOp(ctx, input);
-  }
-
-  promoteFork(ctx: DeskRuntimeContext, input: PromoteForkInput) {
-    return promoteForkOp(ctx, input);
-  }
-
-  discardFork(ctx: DeskRuntimeContext, input: DiscardForkInput) {
-    return discardForkOp(ctx, input);
-  }
-
-  settleForkedCoworkerTurn(ctx: DeskRuntimeContext, threadId: string): boolean {
-    return settleForkedCoworkerTurnOp(ctx, threadId);
-  }
-
-  forkSnapshot(ctx: DeskRuntimeContext, input: ForkSnapshotInput) {
-    return forkSnapshotOp(ctx, input);
-  }
-
-  promoteSnapshot(ctx: DeskRuntimeContext, input: PromoteSnapshotInput) {
-    return promoteSnapshotOp(ctx, input);
-  }
-
-  mergeSnapshots(ctx: DeskRuntimeContext, input: MergeSnapshotsInput) {
-    return mergeSnapshotsOp(ctx, input);
-  }
-
-  mergeChildSnapshot(ctx: DeskRuntimeContext, input: MergeChildSnapshotInput) {
-    return mergeChildSnapshotOp(ctx, input);
-  }
-
-  dropSnapshotSubtree(ctx: DeskRuntimeContext, snapshotId: string) {
-    return dropSnapshotSubtreeOp(ctx, snapshotId);
-  }
-
-  refreshSnapshotState(ctx: DeskRuntimeContext, snapshotId: string) {
-    return refreshSnapshotStateOp(ctx, snapshotId);
-  }
-
-  getSnapshotFileDiff(ctx: DeskRuntimeContext, input: Parameters<typeof getSnapshotFileDiffOp>[1]) {
-    return getSnapshotFileDiffOp(ctx, input);
-  }
-
-  resolveExecutionDir(snapshot: SnapshotRecord | null, workspacePath: string | null) {
-    return this.snapshots.resolveExecutionDir(snapshot, workspacePath);
-  }
-
-  teardownSandboxDirs(dirs: readonly (string | null | undefined)[]): void {
-    teardownSandboxDirsSafe(dirs);
-  }
-
-  evaluateAndRunVerifyGate(params: Parameters<typeof evaluateAndRunVerifyGate>[0]) {
-    return evaluateAndRunVerifyGate(params);
-  }
+  readonly forkSnapshot = forkSnapshotOp;
+  readonly promoteSnapshot = promoteSnapshotOp;
+  readonly mergeChildSnapshot = mergeChildSnapshotOp;
+  readonly dropSnapshotSubtree = dropSnapshotSubtreeOp;
+  readonly refreshSnapshotState = refreshSnapshotStateOp;
+  readonly teardownSandboxDirs = teardownSandboxDirsSafe;
+  readonly evaluateAndRunVerifyGate = evaluateAndRunVerifyGate;
 }
-
-const workspaceEngineByExecutor = new WeakMap<SqliteExecutor, WorkspaceEngine>();
 
 export function getWorkspaceEngine(
   target: SqliteExecutorTarget,
   fallbackBlobDir?: string | null,
 ): WorkspaceEngine {
-  const executor = getSqliteExecutor(target);
-  let engine = workspaceEngineByExecutor.get(executor);
-  if (!engine) {
-    engine = new WorkspaceEngine(executor, fallbackBlobDir ?? null);
-    workspaceEngineByExecutor.set(executor, engine);
-  } else if (fallbackBlobDir !== undefined) {
-    engine.setFallbackBlobDir(fallbackBlobDir);
-  }
-  return engine;
+  return new WorkspaceEngine(getSqliteExecutor(target), fallbackBlobDir);
 }

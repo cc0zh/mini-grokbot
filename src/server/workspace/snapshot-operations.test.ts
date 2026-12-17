@@ -12,10 +12,19 @@ import {
   commitPreparedTaskCompletionInTx,
   prepareTaskCompletionCheckpoint,
 } from "../session/session-checkpoint.js";
-import { SessionStore } from "../session/session-store.js";
+import { createSessionStore } from "../session/session-store.js";
+import { askTool } from "../tools/ask.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { findProjectFilesTool } from "../tools/find-project-files.js";
+import { grepProjectFilesTool } from "../tools/grep-project-files.js";
+import { listProjectFilesTool } from "../tools/list-project-files.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { webSearchTool } from "../tools/web-search.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import {
   discardForkOp,
   forkCheckpointOp,
@@ -43,6 +52,18 @@ import {
   removePathWithRetry,
   teardownSandboxDir,
 } from "./workspace-stage.js";
+
+const { policyView } = defineToolSet([
+  webSearchTool,
+  listProjectFilesTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  editProjectFileTool,
+  grepProjectFilesTool,
+  findProjectFilesTool,
+  runProjectScriptTool,
+  askTool,
+]);
 
 describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2 readonly stripping, 3 conflict gates, WAL promote & A06-02 multi-baseline merge", () => {
   const tempDirs: string[] = [];
@@ -309,7 +330,7 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     expect(childWorker).not.toBeNull();
     const registry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopic(tid)?.capabilityPackIds ?? [],
-      TEST_TOOL_POLICY_VIEW,
+      policyView,
     );
     const childToolNames = new Set(
       registry.resolveAllowedWorkerTools(topic.id, {
@@ -681,7 +702,7 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     const db = openDatabase(":memory:");
     cleanups.push(() => db.close());
 
-    const store = new SessionStore(db);
+    const store = createSessionStore(db);
     const snapshots = getSnapshotStore(db);
     const topic = store.createTopic({
       title: "Branch provenance & DDL checks",

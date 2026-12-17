@@ -442,7 +442,7 @@ export const DeskComposer = memo(function DeskComposer() {
       const now = Date.now();
       if (now - lastSkillRefreshAtRef.current > SKILL_REFRESH_COOLDOWN_MS) {
         lastSkillRefreshAtRef.current = now;
-        void stores.refreshSessionOnly(activeThreadId);
+        void stores.refreshSessionOnly();
       }
     }
   };

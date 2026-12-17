@@ -27,20 +27,20 @@ const INITIAL_FEEDBACK: FeedbackState = {
 };
 
 export function createFeedbackStore(): FeedbackStore {
-  const cell = createStoreCell<FeedbackState>(INITIAL_FEEDBACK);
+  const { cell, set } = createStoreCell<FeedbackState>(INITIAL_FEEDBACK);
   return {
     cell,
     setBusyAction: (busyActionId) =>
-      cell.set((s) => (s.busyActionId === busyActionId ? s : { ...s, busyActionId })),
-    setSending: (sending) => cell.set((s) => (s.sending === sending ? s : { ...s, sending })),
+      set((s) => (s.busyActionId === busyActionId ? s : { ...s, busyActionId })),
+    setSending: (sending) => set((s) => (s.sending === sending ? s : { ...s, sending })),
     setBannerError: (bannerError) =>
-      cell.set((s) => (s.bannerError === bannerError ? s : { ...s, bannerError })),
+      set((s) => (s.bannerError === bannerError ? s : { ...s, bannerError })),
     setBlockedAttempts(attempts) {
       const formatted = formatBlockedToolAttempts(attempts);
-      cell.set((s) => ({ ...s, blockedHint: formatted.text, blockedCodes: formatted.codes }));
+      set((s) => ({ ...s, blockedHint: formatted.text, blockedCodes: formatted.codes }));
     },
     clearFeedback: () =>
-      cell.set((s) =>
+      set((s) =>
         !s.bannerError && !s.blockedHint && s.blockedCodes.length === 0
           ? s
           : { ...s, bannerError: "", blockedHint: "", blockedCodes: [] },

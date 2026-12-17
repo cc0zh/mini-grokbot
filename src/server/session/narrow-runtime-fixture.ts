@@ -1,31 +1,24 @@
-import { randomUUID } from "node:crypto";
-import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import type { CreateTopicBody, DeskTopicView } from "../../shared/http.js";
-import type {
-  DeskSseEventName,
-  DeskUpdateReason,
-  RunOwnerKind,
-} from "../../shared/session-protocol.js";
-import { DeskEventBus, type DeskSseDataMap } from "../infra/desk-events.js";
+import type { RunOwnerKind } from "../../shared/session-protocol.js";
+import { DeskEventBus } from "../infra/desk-events.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
-import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
-import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
+import { TraceStore } from "../infra/trace-store.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-store.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
-import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
+import { touchTopicFocusLease } from "./desk-actions.js";
 import {
   type DeskRuntimeContext,
   resolveWatchdogLimitsFromEnv,
   type SkillAssignmentTracker,
+  sessionEnvironment,
 } from "./desk-types.js";
 import type { AgentTurnDriver } from "./driver-port.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
-import { SessionStore } from "./session-store.js";
-import { TurnKernel } from "./turn-kernel.js";
+import { buildTopicView, createTopicOp } from "./project-operations.js";
+import { createSessionStore } from "./session-store.js";
 
 export interface NarrowRuntimeFixtureOptions {
   readonly dbPath?: string;
@@ -42,7 +35,7 @@ export interface NarrowRuntimeFixtureOptions {
   readonly workflows?: WorkflowStore;
   readonly memory?: MemoryStore;
   readonly schedules?: ScheduleStore;
-  readonly workspaceHooks?: unknown;
+  readonly workspaceHooks?: DeskRuntimeContext["workspaceHooks"];
   readonly attachments?: { has(sha256: string): boolean };
   readonly onDrainMailbox?: (targetThreadId?: string) => void;
   readonly onSpawnDelegatedTurn?: (
@@ -58,7 +51,7 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
   const ownsDb = options.ownsDb ?? !options.db;
   const db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
   const env: NodeJS.ProcessEnv = options.env ?? {};
-  const store = new SessionStore(db, options.traceDir ?? null, env);
+  const store = createSessionStore(db, options.traceDir ?? null, env);
   const events = new DeskEventBus();
   const liveHandles = new LiveHandleRegistry();
   const driver = options.driver ?? createInertTurnDriver();
@@ -70,26 +63,14 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
   const backgroundTasks: Promise<unknown>[] = [];
   let closed = false;
 
-  const buildTopicView = (topicId: string): DeskTopicView => {
-    const topic = store.getTopic(topicId);
-    if (!topic) throw new Error(`Topic not found: ${topicId}`);
-    const workers = store
-      .listWorkerSessions(topic.id)
-      .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null)
-      .map((w) => ({ ...w, activeRunId: store.getActiveRunId(w.id) }));
-    const workflowRuns = options.workflows?.listSummariesByTopic(topic.id) ?? [];
-    return { ...topic, workers, workflowRuns };
-  };
-
-  let ctx!: DeskRuntimeContext;
-  ctx = {
+  const ctx: DeskRuntimeContext = {
     store,
     driver,
     events,
-    env,
+    env: sessionEnvironment(env),
     globalMemoryDir: options.globalMemoryDir ?? env.DESK_GLOBAL_MEMORY_DIR?.trim() ?? null,
     defaultWorkspacesDir: options.defaultWorkspacesDir ?? env.DESK_WORKSPACES_DIR?.trim() ?? null,
-    traceDir: options.traceDir ?? null,
+    traces: options.traceDir ? new TraceStore(options.traceDir, env) : undefined,
     liveHandles,
     ...(options.skillSessions ? { skillSessions: options.skillSessions } : {}),
     ...(options.workspace ? { workspace: options.workspace } : {}),
@@ -100,78 +81,14 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     ...(options.memory ? { memory: options.memory } : {}),
     ...(options.schedules ? { schedules: options.schedules } : {}),
     ...(options.workspaceHooks ? { workspaceHooks: options.workspaceHooks } : {}),
-    ...(options.attachments ? { attachments: options.attachments } : {}),
-    createTopic: (input: CreateTopicBody) => {
-      const topicId = randomUUID();
-      const explicitWs = input.workspacePath?.trim();
-      const resolvedWs = explicitWs
-        ? explicitWs
-        : ctx.defaultWorkspacesDir
-          ? provisionManagedWorkspaceDir(ctx.defaultWorkspacesDir, topicId, input.title)
-          : null;
-      const view = store.transaction(() => {
-        store.ensureSecretarySession();
-        const topic = store.createTopic({
-          id: topicId,
-          title: input.title,
-          capabilityPackIds: input.capabilityPackIds ?? [...CAPABILITY_PACK_IDS],
-          autoDispatch: input.autoDispatch ?? true,
-          memoryDoc: input.memoryDoc ?? "",
-          workspacePath: resolvedWs,
-        });
-        if (input.memoryDoc?.trim()) {
-          ctx.memory?.seedInitialTopicMemory({
-            topicId: topic.id,
-            memoryDoc: input.memoryDoc,
-            createdAt: topic.createdAt,
-          });
-        }
-        return buildTopicView(topic.id);
-      });
-      if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
-      ctx.emitUpdate("topic_created", { topicId: view.id });
-      return view;
-    },
+    hasAttachment: options.attachments?.has.bind(options.attachments),
+    createTopic: (input) => createTopicOp(ctx, input),
     isClosed: () => closed,
     readWatchdogLimits: () => resolveWatchdogLimitsFromEnv(env),
-    touchTopicFocusLease: (topicId: string, nowMs = Date.now()) => {
-      const leaseMs = parsePositiveIntEnv(env.DESK_FOCUS_LEASE_MS) ?? 120_000;
-      const expiresAt = nowMs + leaseMs;
-      store.transaction(() => store.setTopicFocusLease(topicId, expiresAt));
-      return expiresAt;
-    },
-    emitUpdate: (
-      reason: DeskUpdateReason,
-      refs: Record<string, string | null | undefined> = {},
-    ) => {
-      events.publish("desk.updated", {
-        reason,
-        topicId: refs.topicId ?? null,
-        threadId: refs.threadId ?? null,
-        workerSessionId: refs.workerSessionId ?? null,
-        attentionItemId: refs.attentionItemId ?? null,
-      });
-    },
-    emitStreamEvent: <Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]) => {
+    touchTopicFocusLease: (topicId, nowMs) => touchTopicFocusLease(store, env, topicId, nowMs),
+    emitUpdate: events.emitUpdate,
+    emitStreamEvent: (event, data) => {
       if (!closed) events.publish(event, data);
-    },
-    enqueueParentNotice: (dedupKey: string, update: DeskQueuedUpdate) => {
-      if (closed) return;
-      const wakeTarget = store.transaction(() => {
-        const targetThreadId = store.sessions.resolveLiveTargetSessionId(update.targetSessionId);
-        const existing = store.mailbox.getParentNoticeMeta(targetThreadId, dedupKey);
-        const decision = TurnKernel.decideNoticeCoalescing(targetThreadId, existing, update);
-        if (decision.action === "coalesce_noop") return null;
-        store.mailbox.upsertParentNotice({
-          targetThreadId,
-          dedupKey,
-          fingerprint: decision.fingerprint,
-          wake: decision.wake,
-          update,
-        });
-        return decision.wake ? targetThreadId : null;
-      });
-      if (wakeTarget) options.onDrainMailbox?.(wakeTarget);
     },
     drainMailbox: (targetThreadId?: string) => {
       options.onDrainMailbox?.(targetThreadId);
@@ -197,12 +114,17 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     driver,
     ctx,
     delegatedSpawns,
-    buildTopicView,
+    buildTopicView(topicId: string) {
+      const topic = store.getTopic(topicId);
+      if (!topic) throw new Error(`Topic not found: ${topicId}`);
+      return buildTopicView(store, topic, options.workflows);
+    },
     flushBackground: async () => {
       await Promise.allSettled(backgroundTasks.splice(0));
     },
     close: () => {
       closed = true;
+      options.workflows?.queue.close();
       liveHandles.abortAll(new Error("fixture_closed"));
       if (ownsDb) db.close();
     },

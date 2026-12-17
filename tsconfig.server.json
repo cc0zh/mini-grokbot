@@ -6,8 +6,7 @@
     "outDir": ".mgb-tmp/tsc-types",
     "tsBuildInfoFile": ".mgb-tmp/tsconfig.server.tsbuildinfo",
     "lib": ["ES2023"],
-    "types": ["node"],
-    "assumeChangesOnlyAffectDirectDependencies": true
+    "types": ["node"]
   },
   "references": [
     {

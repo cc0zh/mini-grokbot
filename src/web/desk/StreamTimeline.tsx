@@ -21,9 +21,9 @@ import {
 } from "../stores/desk-stores.js";
 import type { StreamBlock } from "../stores/desk-view-model.js";
 import type { LocatedTurnFlash } from "../stores/inspector-store.js";
-import type { LiveThreadStream } from "../stores/live-stream-store.js";
 import { normalizeMarkdownTables, stripProtocolIds } from "../stores/message-formatters.js";
 import { parseMessageAttachments, stripInternalTaskJargon } from "../stores/parsers.js";
+import type { LiveThreadStream } from "../stores/web-projection-kernel.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ActiveChoiceRail, SettledChoiceRow } from "./InlineChoiceCards.js";

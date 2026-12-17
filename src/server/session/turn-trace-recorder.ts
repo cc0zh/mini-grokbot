@@ -12,7 +12,6 @@ import type {
   TurnTraceBundle,
   TurnTraceCollector,
 } from "../infra/trace-store.js";
-import { TraceStore } from "../infra/trace-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { AgentTurnExecutionResult } from "./driver-port.js";
 import {
@@ -73,11 +72,12 @@ function captureSilentUpdates(prepared: PreparedRoleTurn) {
 }
 
 export function createTurnTraceSession(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "traces" | "store" | "memory">,
   turn: EngineTurnDescriptor,
   prepared: PreparedRoleTurn,
 ): TurnTraceSession {
-  if (!ctx.traceDir) {
+  const { traces } = ctx;
+  if (!traces) {
     return {
       collector: undefined,
       finalizeSuccess: () => {},
@@ -95,7 +95,6 @@ export function createTurnTraceSession(
     signals: [],
   };
 
-  const traces = new TraceStore(ctx.traceDir, ctx.env);
   let seedState: TraceSeedState | null = null;
   try {
     seedState = traces.buildSeedState({

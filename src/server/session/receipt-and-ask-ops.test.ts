@@ -5,9 +5,18 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
+import { askTool } from "../tools/ask.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { inspectReceiptTool } from "../tools/inspect-receipt.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { replyWorkerAskTool } from "../tools/reply-worker-ask.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { sessionActivityTool } from "../tools/session-activity.js";
+import { sessionReadTool } from "../tools/session-read.js";
+import { sessionStatsTool } from "../tools/session-stats.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -21,9 +30,21 @@ import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../workspace/workspace-query.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { isNoticeTargetClaimable } from "./control-role-spec.js";
-import { dismissCoworkerOp, stopWorkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
+import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  sessionStatsTool,
+  sessionActivityTool,
+  sessionReadTool,
+  inspectReceiptTool,
+  replyWorkerAskTool,
+  readProjectFileTool,
+  runProjectScriptTool,
+  askTool,
+]);
 
 interface WireMsg {
   readonly role?: string;
@@ -674,9 +695,9 @@ describe("receipt-and-ask-ops >64KB spill replay, <stale-reads>, Secretary ask r
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({

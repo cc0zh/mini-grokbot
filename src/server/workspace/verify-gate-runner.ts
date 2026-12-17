@@ -148,7 +148,7 @@ function clampStreamLog(raw: string | undefined): string {
 }
 
 function extractStreamsFromReceiptOutput(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   threadId: string,
   workspacePath: string,
   receiptId: string | null,
@@ -198,8 +198,15 @@ export interface VerifyGateWorkspaceHooks {
   ): Promise<unknown> | unknown;
 }
 
-export type VerifyGateRuntimeContext = DeskRuntimeContext & {
-  readonly workspaceHooks?: VerifyGateWorkspaceHooks | undefined;
+type VerifyGateRuntimeContext = Pick<DeskRuntimeContext, "store" | "snapshots" | "workspaceHooks">;
+
+const cancelledGate: VerifyGateScriptOutcome = {
+  passed: false,
+  exitCode: null,
+  stdout: "",
+  stderr: "VerifyGate aborted.",
+  receiptId: null,
+  failureReason: "VerifyGate aborted.",
 };
 
 export async function executeVerifyGateScript(params: {
@@ -225,16 +232,7 @@ export async function executeVerifyGateScript(params: {
       failureReason: "Workspace execution hooks unavailable.",
     };
   }
-  if (params.signal?.aborted) {
-    return {
-      passed: false,
-      exitCode: null,
-      stdout: "",
-      stderr: "VerifyGate aborted.",
-      receiptId: null,
-      failureReason: "VerifyGate aborted.",
-    };
-  }
+  if (params.signal?.aborted) return cancelledGate;
   const readonlyMounts = resolveVerifiedCowSandboxMounts(execRoot, workspacePath);
   const rawRes = (await ctx.workspaceHooks.runProjectScript(execRoot, {
     command,
@@ -250,6 +248,7 @@ export async function executeVerifyGateScript(params: {
     durationMs?: number;
     postExecTreeSha256?: string;
   };
+  if (params.signal?.aborted) return cancelledGate;
   const passed = Boolean(rawRes.ok) && rawRes.exitCode === 0;
   const stdout = clampStreamLog(rawRes.stdout);
   const stderr = clampStreamLog(rawRes.stderr);
@@ -372,6 +371,17 @@ export async function evaluateAndRunVerifyGate(params: {
     rerunStderr = rerun.stderr;
     spawnedReceiptId = rerun.receiptId;
 
+    if (params.signal?.aborted) {
+      return {
+        status: "failed",
+        receiptId: null,
+        reason: "VerifyGate aborted.",
+        stdout: "",
+        stderr: "VerifyGate aborted.",
+        snapshot: snap,
+        spawnedReceiptId: null,
+      };
+    }
     const postRefresh = refreshSnapshotStateOp(ctx, snap.id);
     if (postRefresh.ok) snap = postRefresh.snapshot;
 

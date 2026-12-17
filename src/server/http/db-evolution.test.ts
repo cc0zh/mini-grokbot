@@ -19,7 +19,7 @@ import {
 } from "../infra/sqlite-executor.js";
 import { getMemoryStore } from "../memory/memory.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
-import { SessionStore } from "../session/session-store.js";
+import { createSessionStore } from "../session/session-store.js";
 import { getWorkflowStore } from "../workflow/workflow-store.js";
 import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
 
@@ -329,7 +329,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
   it("round-trips NUL, lone UTF-16 surrogates, astral emoji, and SQL metacharacters via encodeText/SessionStore while enforcing CHECK(char(0)) on raw columns", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       store.ensureSecretarySession();
 
       const trickyPayloads = [
@@ -439,7 +439,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         expect(tableNamesStage1).not.toContain("snapshots");
         expect(tableNamesStage1).not.toContain("checkpoints");
 
-        const sessions1 = new SessionStore(stage1Db);
+        const sessions1 = createSessionStore(stage1Db);
         sessions1.ensureSecretarySession();
         const topic = sessions1.createTopic({
           title: "存量持久化演进项目",
@@ -489,7 +489,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
       // Stage 2b: Reopen the EXACT SAME disk .sqlite file with ALL modules registered
       const stage2bDb = openDatabase(diskDbPath);
       try {
-        const sessions2 = new SessionStore(stage2bDb);
+        const sessions2 = createSessionStore(stage2bDb);
         expect(sessions2.getTopic(topicId)?.title).toBe("存量持久化演进项目");
         const msgs = sessions2.listMessages(workerId);
         expect(msgs).toHaveLength(2);

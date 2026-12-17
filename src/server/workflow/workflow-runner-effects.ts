@@ -6,8 +6,6 @@ import type {
   WorkflowVerifyGateNode,
 } from "../../shared/workflow-protocol.js";
 import { escapeXmlAttr } from "../infra/prompt-xml.js";
-import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
-import { createKeyedAsyncMutex } from "../infra/timers.js";
 import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
@@ -33,14 +31,9 @@ import type {
 import {
   applyAutoPromoteEffect,
   applyJoinDecision,
-  collectRunSnapshotIds,
-  collectRunWorkerIds,
   createWorkflowAttention,
-  deliverWorkflowBoundaryNotice,
-  dropRunSnapshots,
   finalizeRunStatusEffect,
   requireWorkflows,
-  resolveWorkflowAttentionInTx,
 } from "./workflow-settlement-effects.js";
 import type {
   WorkflowEffect,
@@ -48,120 +41,23 @@ import type {
   WorkflowRunRecord,
 } from "./workflow-types.js";
 
-export {
-  collectRunSnapshotIds,
-  collectRunWorkerIds,
-  deliverWorkflowBoundaryNotice,
-  dropRunSnapshots,
-  resolveWorkflowAttentionInTx,
-};
-
-const DEFAULT_MAX_CONCURRENT_WORKFLOW_TURNS = 4;
-
-class BoundedTurnSemaphore {
-  private active = 0;
-  private readonly waiters: Array<() => void> = [];
-
-  constructor(private readonly maxConcurrent: number) {}
-
-  acquire(): Promise<void> {
-    if (this.active < this.maxConcurrent) {
-      this.active += 1;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.waiters.push(() => {
-        this.active += 1;
-        resolve();
-      });
-    });
-  }
-
-  release(): void {
-    this.active = Math.max(0, this.active - 1);
-    const next = this.waiters.shift();
-    if (next) next();
-  }
-}
-
-interface RunnerControlHandles {
-  readonly semaphore: BoundedTurnSemaphore;
-  readonly runMutex: ReturnType<typeof createKeyedAsyncMutex>;
-  readonly runControllers: Map<string, AbortController>;
-}
-
-const runnerHandles = new WeakMap<DeskRuntimeContext, RunnerControlHandles>();
-
-function getRunnerHandles(ctx: DeskRuntimeContext): RunnerControlHandles {
-  let handles = runnerHandles.get(ctx);
-  if (!handles) {
-    const cap =
-      parsePositiveIntEnv(ctx.env.DESK_MAX_CONCURRENT_WORKFLOW_TURNS) ??
-      DEFAULT_MAX_CONCURRENT_WORKFLOW_TURNS;
-    handles = {
-      semaphore: new BoundedTurnSemaphore(cap),
-      runMutex: createKeyedAsyncMutex(),
-      runControllers: new Map(),
-    };
-    runnerHandles.set(ctx, handles);
-  }
-  return handles;
-}
-
-export function ensureWorkflowRunSignal(ctx: DeskRuntimeContext, runId: string): AbortSignal {
-  const { runControllers } = getRunnerHandles(ctx);
-  let ac = runControllers.get(runId);
-  if (!ac || ac.signal.aborted) {
-    ac = new AbortController();
-    runControllers.set(runId, ac);
-  }
-  return ac.signal;
-}
-
-export function abortWorkflowRunController(ctx: DeskRuntimeContext, runId: string): void {
-  const { runControllers } = getRunnerHandles(ctx);
-  const ac = runControllers.get(runId);
-  if (ac) {
-    runControllers.delete(runId);
-    if (!ac.signal.aborted) ac.abort(new Error("workflow_cancelled"));
-  }
-}
-
-export function releaseWorkflowRunController(ctx: DeskRuntimeContext, runId: string): void {
-  getRunnerHandles(ctx).runControllers.delete(runId);
-}
-
-export function withRunLock<T>(
-  ctx: DeskRuntimeContext,
-  runId: string,
-  fn: () => Promise<T>,
-): Promise<T> {
-  return getRunnerHandles(ctx).runMutex.withLock(runId, fn);
-}
-
-function enqueueWorkflowWorkerTurn(
-  ctx: DeskRuntimeContext,
-  runId: string,
-  workerId: string,
-  prompt: string,
-): void {
-  const { semaphore, runControllers } = getRunnerHandles(ctx);
-  setImmediate(() =>
-    ctx.runGuarded("workflow_worker_turn", async () => {
-      if (runControllers.get(runId)?.signal.aborted) return;
-      await semaphore.acquire();
-      try {
-        if (runControllers.get(runId)?.signal.aborted) return;
-        await ctx.spawnDelegatedTurn(workerId, prompt, "system");
-      } finally {
-        semaphore.release();
-      }
-    }),
-  );
-}
+export type WorkflowExecution = Pick<
+  DeskRuntimeContext,
+  | "store"
+  | "workflows"
+  | "snapshots"
+  | "emitUpdate"
+  | "drainMailbox"
+  | "env"
+  | "runGuarded"
+  | "spawnDelegatedTurn"
+  | "isClosed"
+  | "skillSessions"
+  | "workspaceHooks"
+>;
 
 function ensureTaskSnapshot(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">,
   run: WorkflowRunRecord,
   node: WorkflowTaskNode,
   branchKey: string,
@@ -183,7 +79,7 @@ function ensureTaskSnapshot(
 }
 
 function dispatchTaskNodeEffect(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "dispatch_task_node" }>,
 ): void {
@@ -289,8 +185,10 @@ function dispatchTaskNodeEffect(
     workerId,
     basePrompt: promptWithFeedback,
   });
-  ctx.emitUpdate("workflow_updated", { topicId: run.topicId, workerSessionId: workerId });
-  enqueueWorkflowWorkerTurn(ctx, run.id, workerId, fullPrompt);
+  ctx.store.afterCommit(() => {
+    requireWorkflows(ctx).queue.enqueue(ctx, run.id, workerId, fullPrompt);
+    ctx.emitUpdate("workflow_updated", { topicId: run.topicId, workerSessionId: workerId });
+  });
 }
 
 function collectActiveRunIdsForThread(store: SessionStore, threadId: string): string[] {
@@ -368,7 +266,7 @@ function buildPredecessorHandoffItem(
 }
 
 function buildSeededWorkflowTaskPrompt(params: {
-  ctx: DeskRuntimeContext;
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">;
   run: WorkflowRunRecord;
   node: WorkflowTaskNode;
   branchKey: string;
@@ -449,7 +347,7 @@ function buildSeededWorkflowTaskPrompt(params: {
 }
 
 function resolveBranchWorkerForVerify(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store">,
   run: WorkflowRunRecord,
   branchKey: string,
   snap: SnapshotRecord,
@@ -479,7 +377,7 @@ function resolveBranchWorkerForVerify(
 }
 
 async function runHostVerifyGateEffect(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "run_host_verify" }>,
   signal: AbortSignal,
@@ -511,7 +409,7 @@ async function runHostVerifyGateEffect(
     signal,
     callIdPrefix: "vgate",
   });
-  if (signal.aborted) return [];
+  if (signal.aborted || ctx.isClosed()) return [];
 
   const latestRun = ctx.store.transaction(() => requireWorkflows(ctx).getById(run.id), "BEGIN");
   if (latestRun?.status !== "running") return [];
@@ -565,7 +463,7 @@ async function runHostVerifyGateEffect(
 }
 
 function collectJoinBranchResults(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
   run: WorkflowRunRecord,
 ): {
   branches: WorkflowJoinBranchResult[];
@@ -614,7 +512,7 @@ function collectJoinBranchResults(
 }
 
 function forkSnapshotsEffect(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots" | "env">,
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "fork_snapshots" }>,
 ): WorkflowEffect[] {
@@ -646,7 +544,7 @@ function forkSnapshotsEffect(
 }
 
 function evaluateJoinEffect(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   run: WorkflowRunRecord,
   effect: Extract<WorkflowEffect, { kind: "evaluate_join" }>,
 ): readonly WorkflowEffect[] {
@@ -666,78 +564,59 @@ function evaluateJoinEffect(
     liveManifest,
     hasDownstreamEdge,
   });
-  return applyJoinDecision(ctx, run, joinNode, decision, releaseWorkflowRunController);
+  return applyJoinDecision(ctx, run, joinNode, decision);
 }
 
-type EffectExecTable = {
-  [K in WorkflowEffect["kind"]]: (
-    ctx: DeskRuntimeContext,
-    run: WorkflowRunRecord,
-    effect: Extract<WorkflowEffect, { kind: K }>,
-    signal: AbortSignal,
-    queue: WorkflowEffect[],
-  ) => Promise<void> | void;
-};
-
-const EFFECT_EXEC_TABLE: EffectExecTable = {
-  fork_snapshots: (ctx, run, effect, _s, queue) => {
-    queue.push(...forkSnapshotsEffect(ctx, run, effect));
-  },
-  dispatch_task_node: (ctx, run, effect) => {
-    dispatchTaskNodeEffect(ctx, run, effect);
-  },
-  run_host_verify: async (ctx, run, effect, signal, queue) => {
-    queue.push(...(await runHostVerifyGateEffect(ctx, run, effect, signal)));
-  },
-  evaluate_join: (ctx, run, effect, _s, queue) => {
-    queue.push(...evaluateJoinEffect(ctx, run, effect));
-  },
-  promote_snapshot: (ctx, run, effect, _s, queue) => {
-    if (!applyAutoPromoteEffect(ctx, run, effect.snapshotId, releaseWorkflowRunController)) {
-      queue.length = 0;
-    }
-  },
-  create_attention: (ctx, run, effect) => {
-    createWorkflowAttention(ctx, run, {
-      type: effect.attentionType,
-      summary: effect.summary,
-      ...(effect.branchKeys ? { candidateBranchKeys: effect.branchKeys } : {}),
-    });
-  },
-  silent_drop_run: (ctx, run) => {
-    finalizeRunStatusEffect(ctx, run, "dropped", releaseWorkflowRunController);
-  },
-  fail_run: (ctx, run, effect) => {
-    finalizeRunStatusEffect(ctx, run, "failed", releaseWorkflowRunController, {
-      reason: effect.reason,
-    });
-  },
-  complete_run: (ctx, run, effect) => {
-    finalizeRunStatusEffect(ctx, run, "completed", releaseWorkflowRunController, {
-      winningSnapshotId: effect.winningSnapshotId,
-    });
-  },
-};
-
 export async function processWorkflowEffects(
-  ctx: DeskRuntimeContext,
+  ctx: WorkflowExecution,
   runId: string,
   initialEffects: readonly WorkflowEffect[],
 ): Promise<void> {
-  const signal = ensureWorkflowRunSignal(ctx, runId);
-  const queue: WorkflowEffect[] = [...initialEffects];
-  while (queue.length > 0 && !ctx.isClosed()) {
-    if (signal.aborted) return;
-    const effect = queue.shift() as WorkflowEffect;
-    const run = ctx.store.transaction(() => requireWorkflows(ctx).getById(runId), "BEGIN");
+  const workflows = requireWorkflows(ctx);
+  const queue = [...initialEffects];
+  while (!ctx.isClosed()) {
+    const effect = queue.shift();
+    if (!effect) return;
+    const run = ctx.store.transaction(() => workflows.getById(runId), "BEGIN");
     if (!run || run.stoppedByUser || run.status === "cancelled") return;
-    const handler = EFFECT_EXEC_TABLE[effect.kind] as (
-      ctx: DeskRuntimeContext,
-      run: WorkflowRunRecord,
-      effect: WorkflowEffect,
-      signal: AbortSignal,
-      queue: WorkflowEffect[],
-    ) => Promise<void> | void;
-    await handler(ctx, run, effect, signal, queue);
+    switch (effect.kind) {
+      case "fork_snapshots":
+        queue.push(...forkSnapshotsEffect(ctx, run, effect));
+        break;
+      case "dispatch_task_node":
+        dispatchTaskNodeEffect(ctx, run, effect);
+        break;
+      case "run_host_verify":
+        queue.push(
+          ...(await runHostVerifyGateEffect(ctx, run, effect, workflows.queue.signal(runId))),
+        );
+        break;
+      case "evaluate_join":
+        queue.push(...evaluateJoinEffect(ctx, run, effect));
+        break;
+      case "promote_snapshot":
+        if (!applyAutoPromoteEffect(ctx, run, effect.snapshotId)) return;
+        break;
+      case "create_attention":
+        createWorkflowAttention(ctx, run, {
+          type: effect.attentionType,
+          summary: effect.summary,
+          ...(effect.branchKeys ? { candidateBranchKeys: effect.branchKeys } : {}),
+        });
+        break;
+      case "silent_drop_run":
+        finalizeRunStatusEffect(ctx, run, "dropped");
+        break;
+      case "fail_run":
+        finalizeRunStatusEffect(ctx, run, "failed", { reason: effect.reason });
+        break;
+      case "complete_run":
+        finalizeRunStatusEffect(ctx, run, "completed", {
+          winningSnapshotId: effect.winningSnapshotId,
+        });
+        break;
+      default:
+        effect satisfies never;
+    }
   }
 }

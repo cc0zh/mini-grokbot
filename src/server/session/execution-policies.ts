@@ -217,10 +217,6 @@ export type ReceiptAttentionPayload = ReadyForReviewPayload &
   NeedDecisionPayload &
   StalledOrErrorPayload;
 
-export type ScheduleAttentionPayload = ApprovalDispatchPayload &
-  NeedDecisionPayload &
-  StalledOrErrorPayload;
-
 type AttentionPlanCreate = {
   [K in AttentionItemType]: {
     readonly type: K;
@@ -236,12 +232,6 @@ export type AttentionMutationEvent =
       isHumanTurn?: boolean | undefined;
       escalated?: boolean | undefined;
       payload: ReceiptAttentionPayload;
-    }
-  | {
-      kind: "schedule_digest_changed";
-      autoDispatch: boolean;
-      wakeupType?: AttentionItemType | undefined;
-      payload: ScheduleAttentionPayload;
     }
   | {
       kind: "dispatch_requires_approval";
@@ -294,15 +284,6 @@ function decideAttentionMutations(event: AttentionMutationEvent): AttentionMutat
   switch (event.kind) {
     case "worker_receipt":
       return decideWorkerReceiptAttention(event);
-    case "schedule_digest_changed": {
-      const explicitType =
-        event.wakeupType && event.wakeupType !== "READY_FOR_REVIEW" ? event.wakeupType : null;
-      const targetType = explicitType ?? (event.autoDispatch ? null : "APPROVAL_DISPATCH");
-      return {
-        dismissTypes: [],
-        create: targetType ? { type: targetType, payload: event.payload } : null,
-      };
-    }
     case "dispatch_requires_approval":
       return {
         dismissTypes: [],

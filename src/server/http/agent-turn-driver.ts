@@ -340,19 +340,12 @@ function bindGatedTurnTools(params: {
   });
   const dataContext: ToolContext = {
     toolHandlers: toolSpec.toolHandlers,
-    ...(toolSpec.listSnapshotFiles
-      ? { listSnapshotFiles: (sid: string) => toolSpec.listSnapshotFiles?.(sid) }
-      : {}),
-    ...(toolSpec.readSnapshotFile
-      ? {
-          readSnapshotFile: (inp: {
-            readonly snapshotId: string;
-            readonly path: string;
-            readonly offset?: number | undefined;
-            readonly limit?: number | undefined;
-          }) => toolSpec.readSnapshotFile?.(inp),
-        }
-      : {}),
+    ...(toolSpec.listSnapshotFiles && {
+      listSnapshotFiles: toolSpec.listSnapshotFiles.bind(toolSpec),
+    }),
+    ...(toolSpec.readSnapshotFile && {
+      readSnapshotFile: toolSpec.readSnapshotFile.bind(toolSpec),
+    }),
     webSearch: (query) =>
       runTappedWebSearch(
         query,
@@ -380,8 +373,8 @@ function bindGatedTurnTools(params: {
         reconcilePostScriptReadState: toolSpec.reconcilePostScriptReadState,
       },
     ),
-    ...(toolSpec.onExecStart ? { onExecStart: () => toolSpec.onExecStart?.() } : {}),
-    ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
+    ...(toolSpec.onExecStart && { onExecStart: toolSpec.onExecStart.bind(toolSpec) }),
+    ...(toolSpec.onExecEnd && { onExecEnd: toolSpec.onExecEnd.bind(toolSpec) }),
   };
   const bound = bindWorkerToolsForTopic(
     definedTools,

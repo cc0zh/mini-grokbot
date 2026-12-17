@@ -10,7 +10,6 @@ import type {
   StageLoopView,
   UpdateTopicBody,
 } from "../../shared/http.js";
-import type { Schedule } from "../../shared/schedule-protocol.js";
 import type {
   DeskWorkerSummary,
   SecretarySession,
@@ -48,7 +47,13 @@ export function buildTopicView(
   };
 }
 
-export function createTopicOp(ctx: DeskRuntimeContext, input: CreateTopicBody): DeskTopicView {
+export function createTopicOp(
+  ctx: Pick<
+    DeskRuntimeContext,
+    "defaultWorkspacesDir" | "store" | "memory" | "workflows" | "emitUpdate"
+  >,
+  input: CreateTopicBody,
+): DeskTopicView {
   const topicId = randomUUID();
   const explicitWorkspace = input.workspacePath?.trim();
   const resolvedWorkspace = explicitWorkspace
@@ -82,7 +87,7 @@ export function createTopicOp(ctx: DeskRuntimeContext, input: CreateTopicBody): 
 }
 
 export function createCoworkerSessionOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate">,
   body: DeskCreateSessionBody,
 ):
   | { status: 201; data: WorkerSession }
@@ -128,7 +133,7 @@ export function createCoworkerSessionOp(
 }
 
 export function handoffSessionOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "env" | "memory" | "emitUpdate">,
   threadId: string,
   reason?: string,
 ):
@@ -154,7 +159,7 @@ export function handoffSessionOp(
 }
 
 export function getStageLoopViewOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows">,
   topicId: string,
 ): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" } {
   const view = ctx.store.transaction(
@@ -171,7 +176,7 @@ export function getStageLoopViewOp(
 }
 
 export function updateTaskMetaOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate">,
   taskId: string,
   body: DeskUpdateTaskMetaBody,
 ):
@@ -208,7 +213,7 @@ export function updateTaskMetaOp(
 }
 
 export function updateTopicOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "memory" | "workflows" | "emitUpdate">,
   topicId: string,
   body: UpdateTopicBody,
 ): { status: 200; data: DeskTopicView } | { status: 404; code: "topic_not_found" } {
@@ -239,8 +244,7 @@ export function updateTopicOp(
 }
 
 export function getDeskSnapshotOp(
-  ctx: DeskRuntimeContext,
-  schedules?: readonly Schedule[],
+  ctx: Pick<DeskRuntimeContext, "store" | "workflows" | "schedules" | "events" | "env">,
 ): DeskSnapshot {
   return ctx.store.transaction(() => {
     const secretary: SecretarySession = ctx.store.ensureSecretarySession();
@@ -252,7 +256,7 @@ export function getDeskSnapshotOp(
       secretary,
       topics,
       attentionItems,
-      schedules: schedules ? [...schedules] : (ctx.schedules?.list() ?? []),
+      schedules: ctx.schedules?.list() ?? [],
       runtime: { aiMode: "live", modelId: ctx.env.OPENAI_MODEL?.trim() || null },
       supportsVision: ImagePolicy.resolveVisionSupport(ctx.env),
       eventCursor: ctx.events.cursor(),
@@ -262,7 +266,7 @@ export function getDeskSnapshotOp(
 }
 
 export function getSessionSnapshotOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "events" | "skillSessions">,
   threadId: string,
 ): DeskSessionSnapshot | null {
   const base = ctx.store.transaction(() => {

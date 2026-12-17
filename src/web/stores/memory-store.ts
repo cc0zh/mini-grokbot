@@ -11,13 +11,13 @@ import { createStoreCell, type StoreCell } from "./store-cell.js";
 export interface MemorySliceState {
   readonly items: readonly MemoryItem[];
   readonly searchQuery: string;
-  readonly reqGen: number;
 }
 
 export interface MemoryStore {
   readonly cell: StoreCell<MemorySliceState>;
   setSearchQuery(query: string): void;
-  refreshMemory(q?: string): Promise<void>;
+  refreshMemory(): Promise<void>;
+  dispose(): void;
   createMemory(body: DeskCreateMemoryBody): Promise<unknown>;
   updateMemory(id: string, body: DeskUpdateMemoryBody): Promise<unknown>;
   pinMemoryAsRule(id: string): Promise<void>;
@@ -25,18 +25,25 @@ export interface MemoryStore {
   openMemoryMirror(body: DeskOpenMemoryMirrorBody): Promise<DeskOpenMemoryMirrorResponse>;
 }
 
-export function createMemoryStore(api: DeskApi): MemoryStore {
-  const cell = createStoreCell<MemorySliceState>({ items: [], searchQuery: "", reqGen: 0 });
+export function createMemoryStore(
+  api: Pick<
+    DeskApi,
+    "listMemory" | "createMemory" | "updateMemory" | "deleteMemory" | "openMemoryMirror"
+  >,
+): MemoryStore {
+  const { cell, set } = createStoreCell<MemorySliceState>({ items: [], searchQuery: "" });
 
-  async function refreshMemory(q = cell.get().searchQuery): Promise<void> {
-    const gen = cell.get().reqGen + 1;
-    cell.set((s) => ({ ...s, reqGen: gen }));
+  let generation = 0;
+
+  async function refreshMemory(): Promise<void> {
+    const gen = ++generation;
+    const q = cell.get().searchQuery.trim();
     try {
       const res = await api.listMemory({
         status: "all",
-        ...(q.trim() ? { q: q.trim() } : {}),
+        ...(q ? { q } : {}),
       });
-      cell.set((s) => (s.reqGen === gen && s.searchQuery === q ? { ...s, items: res.items } : s));
+      if (gen === generation) set((s) => ({ ...s, items: res.items }));
     } catch {
       // Ignore transient memory fetch errors.
     }
@@ -45,12 +52,13 @@ export function createMemoryStore(api: DeskApi): MemoryStore {
   return {
     cell,
     setSearchQuery(query) {
-      cell.set((s) =>
-        s.searchQuery === query ? s : { ...s, searchQuery: query, reqGen: s.reqGen + 1 },
-      );
-      void refreshMemory(query);
+      set((s) => (s.searchQuery === query ? s : { ...s, searchQuery: query }));
+      void refreshMemory();
     },
     refreshMemory,
+    dispose() {
+      generation++;
+    },
     async createMemory(body) {
       const item = await api.createMemory(body);
       await refreshMemory();

@@ -41,19 +41,14 @@ import {
   type InspectorState,
   type InspectorStore,
 } from "./inspector-store.js";
-import {
-  createLiveStreamStore,
-  type LiveStreamMap,
-  type LiveThreadStream,
-} from "./live-stream-store.js";
 import { createMemoryStore, type MemorySliceState, type MemoryStore } from "./memory-store.js";
 import { deskStorage, type ThemeMode } from "./parsers.js";
-import { createStoreCell, type StoreCell, useStoreSlice } from "./store-cell.js";
+import { createStoreCell, useStoreSlice } from "./store-cell.js";
 import {
   createInitialDeskProjectionState,
   type DeskProjectionAction,
   type DeskProjectionState,
-  type DeskSseCursor,
+  type LiveThreadStream,
   reduceDeskProjection,
   type SessionSyncRequestMeta,
 } from "./web-projection-kernel.js";
@@ -218,9 +213,10 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   let settledChoices: readonly SettledChoiceRecord[] = [];
   let returnToSecretary = false;
   let started = false;
+  let lifetime = new AbortController();
   const autoResolvedSet = new Set<string>();
 
-  const liveStreams: StoreCell<LiveStreamMap> = createLiveStreamStore();
+  const { cell: liveStreams, set: setLiveStreams } = createStoreCell(proj.liveStreams);
   const feedback: FeedbackStore = createFeedbackStore();
   const memory: MemoryStore = createMemoryStore(api);
   const inspector: InspectorStore = createInspectorStore(
@@ -228,7 +224,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     { open: initialNav.inspectorOpen, tab: initialNav.inspectorTab },
     (topicId) => selectTopic(topicId),
   );
-  const ui = createStoreCell<DeskUiState>({
+  const { cell: ui, set: setUi } = createStoreCell<DeskUiState>({
     themeMode: deskStorage.readThemeMode(),
     sidebarOpen: true,
     createTopicOpen: false,
@@ -238,7 +234,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     hasDraftText: false,
   });
 
-  const sessionCell = createStoreCell<DeskSessionView>(
+  const { cell: sessionCell, set: setSession } = createStoreCell<DeskSessionView>(
     buildSessionView(proj, settledChoices, returnToSecretary, null),
   );
 
@@ -253,7 +249,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   }
 
   function commitSessionView(): DeskSessionView {
-    const nextView = sessionCell.set((prev) =>
+    const nextView = setSession((prev) =>
       buildSessionView(proj, settledChoices, returnToSecretary, prev),
     );
     for (const attId of nextView.attention.autoClearUnreadIds) {
@@ -261,7 +257,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       autoResolvedSet.add(attId);
       void api
         .resolveAttention(attId, "resolve")
-        .then(() => refreshDeskAndSession(proj.activeThreadId))
+        .then(() => refreshDeskAndSession())
         .catch(() => {
           autoResolvedSet.delete(attId);
         });
@@ -275,7 +271,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     if (next === prev) return prev;
     proj = next;
     if (next.liveStreams !== prev.liveStreams) {
-      liveStreams.set(next.liveStreams);
+      setLiveStreams(next.liveStreams);
     }
     const navChanged =
       next.activeThreadId !== prev.activeThreadId || next.selectedTopicId !== prev.selectedTopicId;
@@ -298,11 +294,13 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   }
 
   async function loadTopicCheckpoints(topicId: string): Promise<void> {
-    if (!topicId) return;
+    const { signal } = lifetime;
+    if (!topicId || signal.aborted) return;
     const gen = (proj.checkpointReqGenByTopic[topicId] ?? 0) + 1;
     dispatchProj({ type: "begin_aux_sync", kind: "checkpoints", topicId, gen });
     try {
       const cpRes = await api.listCheckpoints(topicId);
+      if (signal.aborted) return;
       dispatchProj({
         type: "receive_checkpoints_response",
         topicId,
@@ -315,11 +313,13 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   }
 
   async function loadTopicWorkflows(topicId: string): Promise<void> {
-    if (!topicId) return;
+    const { signal } = lifetime;
+    if (!topicId || signal.aborted) return;
     const gen = (proj.workflowReqGenByTopic[topicId] ?? 0) + 1;
     dispatchProj({ type: "begin_aux_sync", kind: "workflows", topicId, gen });
     try {
       const wfRes = await api.listWorkflows(topicId);
+      if (signal.aborted) return;
       dispatchProj({
         type: "receive_workflows_response",
         topicId,
@@ -336,110 +336,71 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     await Promise.all([loadTopicCheckpoints(topicId), loadTopicWorkflows(topicId)]);
   }
 
-  async function refreshDeskOnly(): Promise<DeskSnapshot | null> {
-    const gen = proj.deskReqGen + 1;
-    dispatchProj({ type: "begin_desk_sync", gen });
-    try {
-      const nextDesk = await api.getDesk();
-      const prevThread = proj.activeThreadId;
-      const after = dispatchProj({ type: "receive_desk_response", gen, desk: nextDesk });
-      if (started && after.activeThreadId !== prevThread) {
-        void refreshSessionOnly(after.activeThreadId, after.selectedTopicId);
-      }
-      return nextDesk;
-    } catch {
-      return null;
-    }
-  }
-
-  async function refreshSessionOnly(
-    targetThreadId = proj.activeThreadId,
-    preferredTopic = proj.selectedTopicId,
-    isResync = false,
-  ): Promise<DeskSessionSnapshot | null> {
+  async function refreshSessionOnly(reportErrors = false): Promise<DeskSessionSnapshot | null> {
+    const { signal } = lifetime;
+    if (signal.aborted) return null;
+    const { activeThreadId: threadId, selectedTopicId: topicId } = proj;
     const req: SessionSyncRequestMeta = {
       gen: proj.sessionReqGen + 1,
-      threadId: targetThreadId,
-      topicId: preferredTopic,
+      threadId,
+      topicId,
       atStreamSeq: proj.nextStreamSeq,
-      isResync,
     };
     dispatchProj({ type: "begin_session_sync", req });
     try {
-      const nextSession = await api.getSession(
-        targetThreadId,
-        targetThreadId === "secretary" ? preferredTopic || undefined : undefined,
+      const session = await api.getSession(
+        threadId,
+        threadId === "secretary" ? topicId || undefined : undefined,
+        signal,
       );
-      dispatchProj({ type: "receive_session_response", req, session: nextSession });
-      return nextSession;
+      if (signal.aborted || req.gen !== proj.sessionReqGen) return null;
+      dispatchProj({ type: "receive_session_response", req, session });
+      return session;
     } catch (err) {
-      if (
-        err instanceof DeskHttpError &&
-        err.status === 404 &&
-        targetThreadId !== "secretary" &&
-        proj.activeThreadId === targetThreadId
-      ) {
-        dispatchProj({ type: "select_thread", threadId: "secretary" });
-        if (started) void refreshDeskAndSession("secretary");
+      if (signal.aborted || req.gen !== proj.sessionReqGen) return null;
+      if (err instanceof DeskHttpError && err.status === 404 && threadId !== "secretary") {
+        selectThread("secretary");
+      } else if (reportErrors) {
+        feedback.setBannerError("无法同步指挥台状态，请检查本地服务连接。");
       }
       return null;
     }
   }
 
-  async function refreshDeskAndSession(
-    targetThreadId = proj.activeThreadId,
-    options?: { readonly isResync?: boolean },
-  ): Promise<void> {
-    const isResync = Boolean(options?.isResync);
-    const deskGen = proj.deskReqGen + 1;
-    dispatchProj({ type: "begin_desk_sync", gen: deskGen });
+  async function refreshDesk(mode: "desk" | "session" | "resync"): Promise<void> {
+    const { signal } = lifetime;
+    if (signal.aborted) return;
+    const gen = proj.deskReqGen + 1;
+    const isResync = mode === "resync";
+    dispatchProj({ type: "begin_desk_sync", gen });
     try {
-      const nextDesk = await api.getDesk();
-      const afterDesk = dispatchProj({
-        type: "receive_desk_response",
-        gen: deskGen,
-        desk: nextDesk,
-        isResync,
-      });
-      if (afterDesk.deskReqGen !== deskGen) return;
-
-      const validThread =
-        targetThreadId === afterDesk.activeThreadId ? targetThreadId : afterDesk.activeThreadId;
-      const preferredTopic = afterDesk.selectedTopicId || undefined;
-      const req: SessionSyncRequestMeta = {
-        gen: afterDesk.sessionReqGen + 1,
-        threadId: validThread,
-        topicId: afterDesk.selectedTopicId,
-        atStreamSeq: afterDesk.nextStreamSeq,
-        isResync,
-      };
-      dispatchProj({ type: "begin_session_sync", req });
-      const nextSession = await api.getSession(
-        validThread,
-        validThread === "secretary" ? preferredTopic : undefined,
-      );
-      dispatchProj({ type: "receive_session_response", req, session: nextSession });
-
-      const topicToLoad = nextSession.topic?.id ?? preferredTopic ?? "";
-      const auxTopics = collectSyncAuxTopicIds(nextDesk.topics, validThread, topicToLoad, isResync);
-      if (isResync) {
-        await Promise.all(auxTopics.map((id) => loadTopicAuxData(id)));
-      } else {
-        for (const id of auxTopics) void loadTopicAuxData(id);
-      }
-    } catch (err) {
-      if (
-        err instanceof DeskHttpError &&
-        err.status === 404 &&
-        targetThreadId !== "secretary" &&
-        proj.activeThreadId === targetThreadId
-      ) {
-        dispatchProj({ type: "select_thread", threadId: "secretary" });
-        if (started) void refreshDeskAndSession("secretary");
+      const desk = await api.getDesk(signal);
+      if (signal.aborted || gen !== proj.deskReqGen) return;
+      const prevThread = proj.activeThreadId;
+      dispatchProj({ type: "receive_desk_response", gen, desk, isResync });
+      if (mode === "desk") {
+        if (started && proj.activeThreadId !== prevThread) void refreshSessionOnly();
         return;
       }
-      feedback.setBannerError("无法同步指挥台状态，请检查本地服务连接。");
+      const session = await refreshSessionOnly(true);
+      if (!session || signal.aborted || proj.session !== session) return;
+      const topics = collectSyncAuxTopicIds(
+        desk.topics,
+        proj.activeThreadId,
+        session.topic?.id ?? proj.selectedTopicId,
+        isResync,
+      );
+      const loads = topics.map(loadTopicAuxData);
+      if (isResync) await Promise.all(loads);
+    } catch {
+      if (!signal.aborted && gen === proj.deskReqGen && mode !== "desk") {
+        feedback.setBannerError("无法同步指挥台状态，请检查本地服务连接。");
+      }
     }
+  }
+
+  function refreshDeskAndSession() {
+    return refreshDesk("session");
   }
 
   function switchThreadInternal(
@@ -453,16 +414,20 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     returnToSecretary = showReturn;
     feedback.clearFeedback();
     inspector.clearLocatedTurn();
-    ui.set((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] }));
+    setUi((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] }));
     const after = dispatchProj({ type: "select_thread", threadId, topicHintId });
-    if (after === proj && returnChanged) {
+    if (
+      after.activeThreadId === prevThread &&
+      after.selectedTopicId === prevTopic &&
+      returnChanged
+    ) {
       commitSessionView();
     }
     if (!started) return;
     if (after.activeThreadId !== prevThread) {
-      void refreshDeskAndSession(after.activeThreadId);
+      void refreshDeskAndSession();
     } else if (after.activeThreadId === "secretary" && after.selectedTopicId !== prevTopic) {
-      void refreshSessionOnly("secretary", after.selectedTopicId);
+      void refreshSessionOnly();
     }
   }
 
@@ -486,7 +451,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     const prevTopic = proj.selectedTopicId;
     const after = dispatchProj({ type: "select_topic", topicId });
     if (started && after.activeThreadId === "secretary" && after.selectedTopicId !== prevTopic) {
-      void refreshSessionOnly("secretary", after.selectedTopicId);
+      void refreshSessionOnly();
     }
   }
 
@@ -496,17 +461,14 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     returnToSecretary = false;
     feedback.clearFeedback();
     inspector.clearLocatedTurn();
-    ui.set((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] }));
+    setUi((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] }));
     const after = dispatchProj({ type: "activate_created_topic", topic });
     inspector.bumpWorkspaceRefresh();
-    void loadTopicAuxData(topic.id);
-    void refreshDeskOnly();
-    if (started) {
-      if (after.activeThreadId !== prevThread) {
-        void refreshDeskAndSession("secretary");
-      } else if (after.selectedTopicId !== prevTopic) {
-        void refreshSessionOnly("secretary", topic.id);
-      }
+    if (started && after.activeThreadId !== prevThread) {
+      void refreshDeskAndSession();
+    } else {
+      void refreshDesk("desk");
+      if (started && after.selectedTopicId !== prevTopic) void refreshSessionOnly();
     }
   }
 
@@ -521,7 +483,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       await api.resolveAttention(item.id, decision, note);
       settledChoices = [...settledChoices, buildSettledChoiceRecord(item, decision, note)];
       commitSessionView();
-      await refreshDeskAndSession(proj.activeThreadId);
+      await refreshDeskAndSession();
       return true;
     } catch (err) {
       feedback.setBannerError(
@@ -566,7 +528,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       if (res.blockedToolAttempts.length > 0) {
         feedback.setBlockedAttempts(res.blockedToolAttempts);
       }
-      await refreshDeskAndSession(activeThreadId);
+      await refreshDeskAndSession();
       return true;
     } catch (err) {
       feedback.setBannerError(
@@ -595,7 +557,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       if (effId) await loadTopicAuxData(effId);
       inspector.bumpWorkspaceRefresh();
       await memory.refreshMemory();
-      await refreshDeskAndSession(proj.activeThreadId);
+      await refreshDeskAndSession();
     } catch {
       feedback.setBannerError("回退存档点失败，请重试。");
     } finally {
@@ -626,7 +588,7 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       commitSessionView();
       inspector.bumpWorkspaceRefresh();
       await loadTopicAuxData(res.workflowRun.topicId);
-      await refreshDeskAndSession(proj.activeThreadId);
+      await refreshDeskAndSession();
     } catch (err) {
       const code = err instanceof DeskHttpError ? err.code : "";
       const errMsg =
@@ -676,10 +638,10 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     };
     if (proj.activeThreadId !== "secretary") {
       selectThread("secretary", params.topicId);
-      ui.set((s) => ({ ...s, quotes: [quoteItem] }));
+      setUi((s) => ({ ...s, quotes: [quoteItem] }));
     } else {
       selectTopic(params.topicId);
-      ui.set((s) => ({
+      setUi((s) => ({
         ...s,
         quotes: [...s.quotes.filter((q) => !q.id.startsWith("q-derive-")), quoteItem],
       }));
@@ -694,8 +656,10 @@ export function createDeskStores(request: typeof fetch, credential: string) {
   }
 
   function start(): () => void {
+    if (started) return () => {};
     started = true;
-    let cancelled = false;
+    if (lifetime.signal.aborted) lifetime = new AbortController();
+    const { signal } = lifetime;
     let stopSse: (() => void) | null = null;
 
     syncNavStorage();
@@ -711,63 +675,55 @@ export function createDeskStores(request: typeof fetch, credential: string) {
       }
     });
 
-    const boot = refreshDeskAndSession(proj.activeThreadId);
+    const boot = refreshDeskAndSession();
     void memory.refreshMemory();
 
     void boot.finally(() => {
-      if (cancelled) return;
+      if (signal.aborted) return;
       stopSse = api.subscribeEvents({
         getCursor: () => proj.appliedCursor,
-        setCursor: (cursor: DeskSseCursor | null) => {
+        setCursor: (cursor) => {
           dispatchProj({ type: "set_applied_cursor", cursor });
         },
-        onUpdated: (evt) => {
-          const curThread = proj.activeThreadId;
-          const effTopicId = sessionCell.get().effectiveTopicId;
-          const plan = planDeskUpdatedRefresh(evt, curThread, effTopicId);
-          if (plan.selectTopicId) {
-            dispatchProj({ type: "select_topic", topicId: plan.selectTopicId });
+        onEvent(frame) {
+          if (frame.event === "desk.updated") {
+            const plan = planDeskUpdatedRefresh(
+              frame.data,
+              proj.activeThreadId,
+              sessionCell.get().effectiveTopicId,
+            );
+            if (plan.selectTopicId)
+              dispatchProj({ type: "select_topic", topicId: plan.selectTopicId });
+            if (plan.refreshMemory) void memory.refreshMemory();
+            if (plan.refreshDesk) void refreshDesk("desk");
+            if (plan.refreshSession) void refreshSessionOnly();
+            if (plan.loadCheckpointsTopicId) void loadTopicCheckpoints(plan.loadCheckpointsTopicId);
+            if (plan.loadWorkflowsTopicId) void loadTopicWorkflows(plan.loadWorkflowsTopicId);
+            if (plan.bumpWorkspaceTree) inspector.bumpWorkspaceRefresh();
+            return;
           }
-          if (plan.refreshMemory) void memory.refreshMemory();
-          if (plan.refreshDesk) void refreshDeskOnly();
-          if (plan.refreshSession) {
-            void refreshSessionOnly(curThread, plan.selectTopicId ?? proj.selectedTopicId);
+          const prev = proj;
+          dispatchProj(frame);
+          if (frame.event !== "desk.run_finished") return;
+          const { threadId, runId, blockedToolAttempts } = frame.data;
+          const active = prev.liveStreams[threadId];
+          if (active && active.runId !== runId) return;
+          if (blockedToolAttempts.length && threadId === proj.activeThreadId) {
+            feedback.setBlockedAttempts(blockedToolAttempts);
           }
-          if (plan.loadCheckpointsTopicId) void loadTopicCheckpoints(plan.loadCheckpointsTopicId);
-          if (plan.loadWorkflowsTopicId) void loadTopicWorkflows(plan.loadWorkflowsTopicId);
-          if (plan.bumpWorkspaceTree) inspector.bumpWorkspaceRefresh();
+          void refreshDeskAndSession();
         },
-        onResyncRequired: async () => {
-          await Promise.all([
-            refreshDeskAndSession(proj.activeThreadId, { isResync: true }),
-            memory.refreshMemory(),
-          ]);
-          inspector.bumpWorkspaceRefresh();
-        },
-        onRunStarted: (evt) => {
-          dispatchProj({ type: "sse_run_started", evt });
-        },
-        onTextDelta: (evt) => {
-          dispatchProj({ type: "sse_text_delta", evt });
-        },
-        onThinkingDelta: (evt) => {
-          dispatchProj({ type: "sse_thinking_delta", evt });
-        },
-        onToolActivity: (evt) => {
-          dispatchProj({ type: "sse_tool_activity", evt });
-        },
-        onRunFinished: (evt) => {
-          dispatchProj({ type: "sse_run_finished", evt });
-          if (evt.blockedToolAttempts.length > 0 && evt.threadId === proj.activeThreadId) {
-            feedback.setBlockedAttempts(evt.blockedToolAttempts);
-          }
-          void refreshDeskAndSession(proj.activeThreadId);
+        async onResyncRequired() {
+          await Promise.all([refreshDesk("resync"), memory.refreshMemory()]);
+          if (!signal.aborted) inspector.bumpWorkspaceRefresh();
         },
       });
     });
 
     return () => {
-      cancelled = true;
+      if (signal.aborted) return;
+      lifetime.abort();
+      memory.dispose();
       started = false;
       stopSse?.();
       unsubIns();
@@ -801,39 +757,39 @@ export function createDeskStores(request: typeof fetch, credential: string) {
     refreshSessionOnly,
     loadTopicAuxData,
     stopWorker: (workerId: string) => {
-      void api.stopWorker(workerId).then(() => refreshDeskAndSession(proj.activeThreadId));
+      void api.stopWorker(workerId).then(() => refreshDeskAndSession());
     },
     dismissCoworker: (workerId: string) => {
       void api.dismissCoworker(workerId).then(() => refreshDeskAndSession());
     },
     handoffSession: () => {
       const t = proj.activeThreadId;
-      void api.handoffSession(t).then(() => refreshDeskAndSession(t));
+      void api.handoffSession(t).then(() => refreshDeskAndSession());
     },
     cancelWorkflow: (wfId: string) => {
       void api.cancelWorkflow(wfId).then(async () => {
         const effId = sessionCell.get().effectiveTopicId;
         if (effId) await loadTopicAuxData(effId);
-        await refreshDeskAndSession(proj.activeThreadId);
+        await refreshDeskAndSession();
       });
     },
     resumeWorkflow: (wfId: string) => {
       void api.resumeWorkflow(wfId).then(async () => {
         const effId = sessionCell.get().effectiveTopicId;
         if (effId) await loadTopicAuxData(effId);
-        await refreshDeskAndSession(proj.activeThreadId);
+        await refreshDeskAndSession();
       });
     },
-    toggleSidebar: () => ui.set((s) => ({ ...s, sidebarOpen: !s.sidebarOpen })),
-    cycleTheme: () => ui.set((s) => ({ ...s, themeMode: NEXT_THEME[s.themeMode] })),
+    toggleSidebar: () => setUi((s) => ({ ...s, sidebarOpen: !s.sidebarOpen })),
+    cycleTheme: () => setUi((s) => ({ ...s, themeMode: NEXT_THEME[s.themeMode] })),
     setCreateTopicOpen: (createTopicOpen: boolean) =>
-      ui.set((s) => (s.createTopicOpen === createTopicOpen ? s : { ...s, createTopicOpen })),
+      setUi((s) => (s.createTopicOpen === createTopicOpen ? s : { ...s, createTopicOpen })),
     setEditingTopicId: (editingTopicId: string | null) =>
-      ui.set((s) => (s.editingTopicId === editingTopicId ? s : { ...s, editingTopicId })),
+      setUi((s) => (s.editingTopicId === editingTopicId ? s : { ...s, editingTopicId })),
     setSchedulesOpen: (schedulesOpen: boolean) =>
-      ui.set((s) => (s.schedulesOpen === schedulesOpen ? s : { ...s, schedulesOpen })),
+      setUi((s) => (s.schedulesOpen === schedulesOpen ? s : { ...s, schedulesOpen })),
     addQuote: (draft: SelectionQuoteDraft) =>
-      ui.set((s) => {
+      setUi((s) => {
         if (s.quotes.some((q) => q.label === draft.label && q.excerpt === draft.excerpt)) return s;
         const item: ComposerQuoteItem = {
           ...draft,
@@ -842,10 +798,10 @@ export function createDeskStores(request: typeof fetch, credential: string) {
         return { ...s, quotes: [...s.quotes, item].slice(-8) };
       }),
     removeQuote: (quoteId: string) =>
-      ui.set((s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== quoteId) })),
-    clearQuotes: () => ui.set((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] })),
+      setUi((s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== quoteId) })),
+    clearQuotes: () => setUi((s) => (s.quotes.length === 0 ? s : { ...s, quotes: [] })),
     setHasDraftText: (hasDraftText: boolean) =>
-      ui.set((s) => (s.hasDraftText === hasDraftText ? s : { ...s, hasDraftText })),
+      setUi((s) => (s.hasDraftText === hasDraftText ? s : { ...s, hasDraftText })),
   };
 }
 

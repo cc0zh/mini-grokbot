@@ -54,7 +54,10 @@ function resolveForkAgentType(
   return "general";
 }
 
-export function settleForkedCoworkerTurnOp(ctx: DeskRuntimeContext, threadId: string): boolean {
+export function settleForkedCoworkerTurnOp(
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
+  threadId: string,
+): boolean {
   if (!ctx.snapshots) return false;
   const snapshots = ctx.snapshots;
   const info = ctx.store.transaction(() => {
@@ -82,7 +85,10 @@ export function settleForkedCoworkerTurnOp(ctx: DeskRuntimeContext, threadId: st
 }
 
 export function forkCheckpointOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<
+    DeskRuntimeContext,
+    "store" | "snapshots" | "env" | "emitUpdate" | "runGuarded" | "spawnDelegatedTurn"
+  >,
   input: ForkCheckpointInput,
 ):
   | { status: 200; data: DeskForkCheckpointResponse }
@@ -248,7 +254,7 @@ export function forkCheckpointOp(
 }
 
 export function promoteForkOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "memory" | "snapshots" | "isClosed" | "emitUpdate">,
   input: PromoteForkInput,
 ):
   | { status: 200; data: DeskPromoteForkResponse }
@@ -388,7 +394,7 @@ export function promoteForkOp(
 }
 
 export function discardForkOp(
-  ctx: DeskRuntimeContext,
+  ctx: Parameters<typeof teardownCoworkerLifecycleOp>[0],
   input: DiscardForkInput,
 ):
   | { status: 200; data: DeskDiscardForkResponse }

@@ -5,9 +5,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
+import { activateSkillTool } from "../tools/activate-skill.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { spawnSubagentTool } from "../tools/spawn-subagent.js";
+import { todoWriteTool } from "../tools/todo-write.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -24,6 +28,13 @@ import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { createSkillRuntime, resolveBuiltinSkillsDir } from "./skill-loader.js";
 import { SkillSessionManager } from "./skill-sessions.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  spawnSubagentTool,
+  activateSkillTool,
+  todoWriteTool,
+]);
 
 interface WireMsg {
   readonly role?: string;
@@ -239,8 +250,8 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
     const skillSessions = new SkillSessionManager(skillRuntime);
 
     // 1. Static tool ID & sanitized listSessionSkills boundaries
-    expect(TEST_TOOL_POLICY_VIEW.secretaryToolIds.includes("activate_skill")).toBe(false);
-    expect(TEST_TOOL_POLICY_VIEW.secretaryToolIds.includes("todo_write")).toBe(false);
+    expect(policyView.secretaryToolIds.includes("activate_skill")).toBe(false);
+    expect(policyView.secretaryToolIds.includes("todo_write")).toBe(false);
 
     const controlPublicSkills = skillSessions.listSessionSkills({
       plane: "control",
@@ -597,9 +608,9 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
 

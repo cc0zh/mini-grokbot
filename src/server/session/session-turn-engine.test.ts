@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DeskEventBus } from "../infra/desk-events.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
+import { TraceStore } from "../infra/trace-store.js";
 import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import { getWorkspaceEngine, listCheckpointsOp } from "../workspace/workspace-engine.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
-import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
+import { dispatchWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { AgentTurnExecutionResult } from "./driver-port.js";
@@ -23,13 +24,28 @@ import {
   updateTopicOp,
 } from "./project-operations.js";
 import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
-import { SessionStore } from "./session-store.js";
+import { createSessionStore } from "./session-store.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import {
   applyWorkerLifecycleInTx,
   flushWorkerLifecyclePostCommit,
   reconcileStartupControlPlaneInTx,
+  stopWorkerOp,
 } from "./worker-lifecycle.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  steerWorkerTool,
+  listTopicsTool,
+  memorySearchTool,
+  webSearchTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  editProjectFileTool,
+  grepProjectFilesTool,
+  findProjectFilesTool,
+  runProjectScriptTool,
+]);
 
 function emptyEvidence(): EmpiricalTurnEvidence {
   return {
@@ -392,7 +408,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     const { driver, ordered } = createControlledDriver();
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new SessionStore(db, traceDir, { DESK_TRACE_DIR: traceDir });
+    const store = createSessionStore(db, traceDir, { DESK_TRACE_DIR: traceDir });
     const events = new DeskEventBus();
     const liveHandles = new LiveHandleRegistry();
 
@@ -400,12 +416,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       store,
       driver,
       events,
-      env: {
-        DESK_TRACE_DIR: traceDir,
-        DESK_DISABLE_SCHEDULE_RUNNER: "1",
-        DESK_DISABLE_WATCHDOG: "1",
-        DESK_DISABLE_MEMORY_COMPACTION: "1",
-      },
+      env: {},
       globalMemoryDir: null,
       defaultWorkspacesDir: null,
       liveHandles,
@@ -434,7 +445,6 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       touchTopicFocusLease: () => 0,
       emitUpdate: () => {},
       emitStreamEvent: () => {},
-      enqueueParentNotice: () => {},
       drainMailbox: () => {},
       runGuarded: (_label, fn) => {
         Promise.resolve(fn()).catch(() => {});
@@ -506,13 +516,12 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
         DESK_DISABLE_WATCHDOG: "1",
         DESK_DISABLE_MEMORY_COMPACTION: "1",
       },
-      null,
-      null,
-      traceDir,
-      undefined,
-      undefined,
-      undefined,
-      { workspace: getWorkspaceEngine(db) },
+      {
+        globalMemoryDir: null,
+        defaultWorkspacesDir: null,
+        traces: new TraceStore(traceDir, {}),
+        workspace: getWorkspaceEngine(db),
+      },
     );
     coordinators.push(desk);
 
@@ -597,8 +606,19 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { workerReceiptSchema } from "../../shared/session-protocol.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { findProjectFilesTool } from "../tools/find-project-files.js";
+import { grepProjectFilesTool } from "../tools/grep-project-files.js";
+import { listTopicsTool } from "../tools/list-topics.js";
+import { memorySearchTool } from "../tools/memory-search.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { steerWorkerTool } from "../tools/steer-worker.js";
+import { webSearchTool } from "../tools/web-search.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -1064,23 +1084,17 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         env,
         capabilityRegistry: createTopicCapabilityRegistry(
           (tid) => d.store.getTopicCapabilityPackIds(tid),
-          TEST_TOOL_POLICY_VIEW,
+          policyView,
         ),
-        tools: TEST_DEFINED_TOOLS,
+        tools,
         workspaceHooks,
       });
-      d = new DeskCoordinator(
-        db,
-        driver,
-        env,
-        null,
-        null,
-        null,
+      d = new DeskCoordinator(db, driver, env, {
+        globalMemoryDir: null,
+        defaultWorkspacesDir: null,
         workspaceHooks,
-        undefined,
-        undefined,
-        { workspace: getWorkspaceEngine(db) },
-      );
+        workspace: getWorkspaceEngine(db),
+      });
       coordinators.push(d);
       return d;
     };
@@ -1248,7 +1262,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
       "grep_project_files",
       "find_project_files",
     ] as const) {
-      expect(TEST_TOOL_POLICY_VIEW.workerToolIds).toContain(toolId);
+      expect(policyView.workerToolIds).toContain(toolId);
     }
     expect(workerReceiptSchema.safeParse({ status: "done", summary: "ok" }).success).toBe(true);
     expect(
@@ -1666,23 +1680,17 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => desk.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
-    desk = new DeskCoordinator(
-      db,
-      driver,
-      env,
-      null,
-      null,
-      null,
+    desk = new DeskCoordinator(db, driver, env, {
+      globalMemoryDir: null,
+      defaultWorkspacesDir: null,
       workspaceHooks,
-      undefined,
-      undefined,
-      { workspace: getWorkspaceEngine(db) },
-    );
+      workspace: getWorkspaceEngine(db),
+    });
     coordinators.push(desk);
 
     // Default autoDispatch=true

@@ -59,11 +59,11 @@ export interface InspectorStore {
 }
 
 export function createInspectorStore(
-  api: DeskApi,
+  api: Pick<DeskApi, "getSnapshotFileDiff">,
   initial: { readonly open: boolean; readonly tab: InspectorTab },
   onSelectTopic: (topicId: string) => void,
 ): InspectorStore {
-  const cell = createStoreCell<InspectorState>({
+  const { cell, set } = createStoreCell<InspectorState>({
     open: initial.open,
     tab: initial.tab,
     requestedFileTarget: null,
@@ -71,6 +71,7 @@ export function createInspectorStore(
     workspaceRefreshTick: 0,
     locatedTurn: null,
   });
+  let diffRequest = 0;
   let locateTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearLocateTimer(): void {
@@ -82,7 +83,7 @@ export function createInspectorStore(
 
   function openFile(relPath?: string, topicId?: string, line?: number, endLine?: number): void {
     if (topicId) onSelectTopic(topicId);
-    cell.set((s) => ({
+    set((s) => ({
       ...s,
       open: true,
       tab: "files",
@@ -95,33 +96,33 @@ export function createInspectorStore(
 
   function openMemory(topicId?: string): void {
     if (topicId) onSelectTopic(topicId);
-    cell.set((s) => (s.open && s.tab === "memory" ? s : { ...s, open: true, tab: "memory" }));
+    set((s) => (s.open && s.tab === "memory" ? s : { ...s, open: true, tab: "memory" }));
   }
 
   return {
     cell,
-    setOpen: (open) => cell.set((s) => (s.open === open ? s : { ...s, open })),
-    setTab: (tab) => cell.set((s) => (s.tab === tab ? s : { ...s, tab })),
+    setOpen: (open) => set((s) => (s.open === open ? s : { ...s, open })),
+    setTab: (tab) => set((s) => (s.tab === tab ? s : { ...s, tab })),
     toggleFiles() {
       const s = cell.get();
-      if (s.open && s.tab === "files") cell.set({ ...s, open: false });
+      if (s.open && s.tab === "files") set({ ...s, open: false });
       else openFile();
     },
     toggleMemory() {
       const s = cell.get();
-      if (s.open && s.tab === "memory") cell.set({ ...s, open: false });
+      if (s.open && s.tab === "memory") set({ ...s, open: false });
       else openMemory();
     },
-    clearBranchDiff: () =>
-      cell.set((s) => (s.branchDiff === null ? s : { ...s, branchDiff: null })),
+    clearBranchDiff: () => set((s) => (s.branchDiff === null ? s : { ...s, branchDiff: null })),
     bumpWorkspaceRefresh: () =>
-      cell.set((s) => ({ ...s, workspaceRefreshTick: s.workspaceRefreshTick + 1 })),
+      set((s) => ({ ...s, workspaceRefreshTick: s.workspaceRefreshTick + 1 })),
     openFile,
     openMemory,
     async inspectSnapshotDiff(params) {
+      const request = ++diffRequest;
       const against = params.against ?? "base";
       onSelectTopic(params.topicId);
-      cell.set((s) => ({
+      set((s) => ({
         ...s,
         open: true,
         tab: "files",
@@ -142,8 +143,8 @@ export function createInspectorStore(
           params.path,
           against,
         );
-        cell.set((s) =>
-          s.branchDiff?.snapshotId === params.snapshotId && s.branchDiff.path === params.path
+        set((s) =>
+          request === diffRequest && s.branchDiff
             ? { ...s, branchDiff: { ...s.branchDiff, loading: false, data } }
             : s,
         );
@@ -155,8 +156,8 @@ export function createInspectorStore(
             : code === "workspace_not_bound"
               ? "当前项目未绑定本地工作区目录。"
               : "读取分支文件差异失败。";
-        cell.set((s) =>
-          s.branchDiff?.snapshotId === params.snapshotId && s.branchDiff.path === params.path
+        set((s) =>
+          request === diffRequest && s.branchDiff
             ? { ...s, branchDiff: { ...s.branchDiff, loading: false, error } }
             : s,
         );
@@ -164,16 +165,19 @@ export function createInspectorStore(
     },
     flashLocatedTurn(target) {
       clearLocateTimer();
-      cell.set((s) => ({ ...s, locatedTurn: { ...target, nonce: Date.now() } }));
+      set((s) => ({ ...s, locatedTurn: { ...target, nonce: Date.now() } }));
       locateTimer = setTimeout(() => {
         locateTimer = null;
-        cell.set((s) => (s.locatedTurn === null ? s : { ...s, locatedTurn: null }));
+        set((s) => (s.locatedTurn === null ? s : { ...s, locatedTurn: null }));
       }, 3000);
     },
     clearLocatedTurn() {
       clearLocateTimer();
-      cell.set((s) => (s.locatedTurn === null ? s : { ...s, locatedTurn: null }));
+      set((s) => (s.locatedTurn === null ? s : { ...s, locatedTurn: null }));
     },
-    dispose: clearLocateTimer,
+    dispose() {
+      diffRequest++;
+      clearLocateTimer();
+    },
   };
 }

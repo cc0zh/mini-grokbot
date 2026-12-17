@@ -1,14 +1,16 @@
 import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
+import {
+  deskCreateScheduleBodySchema,
+  type ScheduleChange,
+} from "../../shared/schedule-protocol.js";
 import type { Topic, WorkerSession } from "../../shared/session-protocol.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import {
-  dismissCoworkerOp,
   dispatchWorker,
   getWorkerReceipt,
   isTurnLive,
   listTopicsSummary,
-  stopWorkerOp,
   withFencedTurn,
 } from "./desk-actions.js";
 import type { DeskRuntimeContext, TurnToolBindingTurnMeta } from "./desk-types.js";
@@ -32,19 +34,16 @@ import {
   evaluateControlCallbackDispatchInTx,
   type ScoutHandoffTopicAllowance,
 } from "./scout-handoff.js";
-import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
+import { steerWorkerOp } from "./session-mailbox.js";
 import { type FrozenSkillCatalog, SkillPolicy } from "./skill-policy.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
 import { TodoPolicy } from "./todo-policy.js";
+import { dismissCoworkerOp, stopWorkerOp } from "./worker-lifecycle.js";
 
 export type { TurnToolBindingTurnMeta };
 
-type ToolBindingContext = DeskRuntimeContext & {
-  readonly attachments?: { has(sha256: string): boolean } | undefined;
-};
-
 function buildControlDispatchInput(
-  ctx: ToolBindingContext,
+  ctx: DeskRuntimeContext,
   turn: TurnToolBindingTurnMeta,
   turnExplicitSkills: readonly string[],
   args: NormalizedDispatchWorkerInput,
@@ -52,7 +51,7 @@ function buildControlDispatchInput(
 ) {
   const mergedSkills = SkillPolicy.mergeSkillNames(turnExplicitSkills, args.skills);
   const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
-    Boolean(ctx.attachments?.has(sha)),
+    Boolean(ctx.hasAttachment?.(sha)),
   );
   const effectivePrompt = ImagePolicy.composeTextWithAttachments(
     args.prompt ?? args.task,
@@ -85,7 +84,7 @@ function buildControlDispatchInput(
 }
 
 export function buildControlPlaneToolBindings(
-  ctx: ToolBindingContext,
+  ctx: DeskRuntimeContext,
   turn: TurnToolBindingTurnMeta,
   sessionKind: "secretary",
   actorTopicId: string | null,
@@ -112,7 +111,7 @@ export function buildControlPlaneToolBindings(
     fence(
       () => {
         if (!ctx.workflows) return { ok: false, accepted: false, code: "workflow_not_found" };
-        const res = ctx.workflows[method](ctx, { workflowRunId: args.workflowRunId });
+        const res = ctx.workflows[method](ctx, args);
         return res.status === 200
           ? {
               ok: true,
@@ -225,29 +224,15 @@ export function buildControlPlaneToolBindings(
     steer_worker: (args) => {
       const res = fence(() => {
         const validAttachments = ImagePolicy.filterValidCasAttachments(args.attachments, (sha) =>
-          Boolean(ctx.attachments?.has(sha)),
+          Boolean(ctx.hasAttachment?.(sha)),
         );
         const effectiveInstruction = ImagePolicy.composeTextWithAttachments(
           args.instruction,
           validAttachments,
         );
-        return mailboxDeliverSignal(
-          ctx,
-          args.workerSessionId,
-          effectiveInstruction,
-          "control_plane",
-        );
+        return steerWorkerOp(ctx, args.workerSessionId, effectiveInstruction);
       }, null);
-      if (!res) return { ok: false, accepted: false, code: "stale_epoch" };
-      return res.ok
-        ? {
-            ok: true,
-            accepted: true,
-            delivered: res.delivered,
-            workerSessionId: res.workerSessionId ?? args.workerSessionId,
-            workerState: res.workerState ?? "running",
-          }
-        : { ok: false, accepted: false, code: res.code };
+      return res ?? { ok: false, accepted: false, code: "stale_epoch" };
     },
     stop_worker: (args) => {
       const r = fence(() => stopWorkerOp(ctx, args.workerSessionId), null);
@@ -270,17 +255,11 @@ export function buildControlPlaneToolBindings(
     },
     get_worker_receipt: (args) =>
       pollingNotice(args.workerSessionId) ?? getWorkerReceipt(ctx.store, args.workerSessionId),
-    session_stats: (args) => pollingNotice(args.threadId) ?? sessionStatsOp(ctx, args.threadId),
+    session_stats: (args) =>
+      pollingNotice(args.threadId) ?? sessionStatsOp(ctx.store, args.threadId),
     session_activity: (args) =>
-      pollingNotice(args.threadId) ?? sessionActivityOp(ctx, args.threadId, args.limit),
-    session_read: (args) =>
-      pollingNotice(args.threadId) ??
-      sessionReadOp(ctx, {
-        threadId: args.threadId,
-        ...(args.limit !== undefined ? { limit: args.limit } : {}),
-        ...(args.messageId !== undefined ? { messageId: args.messageId } : {}),
-        ...(args.offset !== undefined ? { offset: args.offset } : {}),
-      }),
+      pollingNotice(args.threadId) ?? sessionActivityOp(ctx.store, args.threadId, args.limit),
+    session_read: (args) => pollingNotice(args.threadId) ?? sessionReadOp(ctx.store, args),
     inspect_receipt: (args) =>
       inspectReceiptForActor(ctx, {
         actorRole: sessionKind,
@@ -337,42 +316,27 @@ export function buildControlPlaneToolBindings(
     manage_schedule: (args) => {
       const schedules = ctx.schedules;
       if (!schedules) return { ok: false, code: "unavailable" };
-      if (args.action === "list") {
-        return schedules.manageCommand(ctx.store, {
-          action: "list",
-          ...(args.topicId ? { topicId: args.topicId } : {}),
-        });
-      }
+      if (args.action === "list") return { ok: true, schedules: schedules.list(args.topicId) };
+      let command: ScheduleChange;
       if (args.action === "create") {
-        if (!args.topicId || !args.kind || (!args.taskPrompt && !args.workflowPresetId)) {
-          return { ok: false, code: "invalid_request" };
-        }
-        const topicId = args.topicId;
-        const kind = args.kind;
-        const taskPrompt =
-          args.taskPrompt ?? `定时触发工作流：${args.workflowPresetId ?? "workflow"}`;
-        return fence(
-          () =>
-            schedules.manageCommand(ctx.store, {
-              action: "create",
-              topicId,
-              kind,
-              taskPrompt,
-              ...(args.cronExpr ? { cronExpr: args.cronExpr } : {}),
-              ...(args.runAt ? { runAt: args.runAt } : {}),
-              ...(args.workflowPresetId ? { workflowPresetId: args.workflowPresetId } : {}),
-              ...(args.workflowArgs ? { workflowArgs: args.workflowArgs } : {}),
-            }),
-          { ok: false, code: "stale_epoch" },
-        );
+        const { action, scheduleId: _, ...body } = args;
+        const parsed = deskCreateScheduleBodySchema.safeParse(body);
+        if (!parsed.success) return { ok: false, code: "invalid_request" };
+        command = { action, ...parsed.data };
+      } else {
+        if (!args.scheduleId) return { ok: false, code: "invalid_request" };
+        command = { action: args.action, scheduleId: args.scheduleId };
       }
-      if (!args.scheduleId) return { ok: false, code: "invalid_request" };
-      const action = args.action;
-      const scheduleId = args.scheduleId;
-      return fence(() => schedules.manageCommand(ctx.store, { action, scheduleId }), {
-        ok: false,
-        code: "stale_epoch",
-      });
+      return fence(
+        () => {
+          const res = schedules.change(ctx, command);
+          if ("code" in res) return { ok: false, code: res.code };
+          return "deleted" in res.data
+            ? { ok: true, deleted: true }
+            : { ok: true, schedule: res.data };
+        },
+        { ok: false, code: "stale_epoch" },
+      );
     },
     memory_search: (args) =>
       ctx.memory
@@ -386,7 +350,7 @@ export function buildControlPlaneToolBindings(
 }
 
 export function buildDataPlaneToolBindings(
-  ctx: ToolBindingContext,
+  ctx: DeskRuntimeContext,
   turn: Pick<TurnToolBindingTurnMeta, "runId" | "epoch" | "inputMessageId">,
   worker: WorkerSession,
   topic: Topic,

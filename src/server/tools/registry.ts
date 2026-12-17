@@ -2,7 +2,7 @@ import { activateSkillTool } from "./activate-skill.js";
 import { askTool } from "./ask.js";
 import { cancelWorkflowTool } from "./cancel-workflow.js";
 import { createTopicTool } from "./create-topic.js";
-import type { DefinedTool } from "./define-tool.js";
+import { defineToolSet } from "./define-tool.js";
 import { dismissCoworkerTool } from "./dismiss-coworker.js";
 import { dispatchWorkerTool } from "./dispatch-worker.js";
 import { dispatchWorkflowTool } from "./dispatch-workflow.js";
@@ -28,7 +28,6 @@ import { spawnSubagentTool } from "./spawn-subagent.js";
 import { steerWorkerTool } from "./steer-worker.js";
 import { stopWorkerTool } from "./stop-worker.js";
 import { todoWriteTool } from "./todo-write.js";
-import { createToolPolicyRegistryView, type ToolPolicyRegistryView } from "./tool-spec.js";
 import { webFetchTool } from "./web-fetch.js";
 import { webSearchTool } from "./web-search.js";
 import { writeProjectFileTool } from "./write-project-file.js";
@@ -37,7 +36,7 @@ import { writeProjectFileTool } from "./write-project-file.js";
  * Top-level tool assembly root.
  * Strict anti-funnel invariant: only src/server/http/service.ts and src/server/tools/registry.formal.test.ts may import this file.
  */
-export const ALL_DEFINED_TOOLS: readonly DefinedTool[] = Object.freeze([
+export const { tools: ALL_DEFINED_TOOLS, policyView: ALL_TOOL_POLICY_VIEW } = defineToolSet([
   createTopicTool,
   dispatchWorkerTool,
   dispatchWorkflowTool,
@@ -71,7 +70,3 @@ export const ALL_DEFINED_TOOLS: readonly DefinedTool[] = Object.freeze([
   activateSkillTool,
   todoWriteTool,
 ]);
-
-export const ALL_TOOL_POLICY_VIEW: ToolPolicyRegistryView = createToolPolicyRegistryView(
-  ALL_DEFINED_TOOLS.map((t) => t.descriptor),
-);

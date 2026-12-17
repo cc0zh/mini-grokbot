@@ -9,13 +9,16 @@ import {
   isTransientLlmStreamError,
 } from "../infra/llm-stream-retry.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import {
   createKeepaliveTappedFetch,
   enrichToolExecutions,
   runTappedProjectScript,
 } from "./trace-tap.js";
+
+const { tools, policyView } = defineToolSet([runProjectScriptTool]);
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();
@@ -224,11 +227,11 @@ describe("llm-stream-retry & trace-tap", () => {
     try {
       const registry = createTopicCapabilityRegistry(
         () => ["project_fs", "project_exec"],
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       );
       const syntheticApiKey = ["unit", "loopback", "key"].join("-");
       const driver = createAgentTurnDriver({
-        tools: TEST_DEFINED_TOOLS,
+        tools,
         env: {
           OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
           OPENAI_API_KEY: syntheticApiKey,

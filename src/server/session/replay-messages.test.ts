@@ -7,8 +7,14 @@ import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
+import { inspectReceiptTool } from "../tools/inspect-receipt.js";
+import { listTopicsTool } from "../tools/list-topics.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -43,6 +49,15 @@ import {
 } from "../workspace/workspace-engine.js";
 import { createCoworkerSessionOp, handoffSessionOp } from "./project-operations.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkerTool,
+  inspectReceiptTool,
+  listTopicsTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  runProjectScriptTool,
+]);
 
 interface WireMessage {
   readonly role?: string;
@@ -248,12 +263,12 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
     const workspaceHooks = makeLocalWorkspaceHooks(env);
     const capabilityRegistry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopicCapabilityPackIds(tid),
-      TEST_TOOL_POLICY_VIEW,
+      policyView,
     );
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry,
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({

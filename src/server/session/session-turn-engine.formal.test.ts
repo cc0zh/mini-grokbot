@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { isNoticeTargetClaimable } from "./control-role-spec.js";
-import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
+import { dispatchWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import type {
   AgentTurnDriver,
@@ -12,7 +12,11 @@ import type {
 } from "./driver-port.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
 import type { EmpiricalTurnEvidence } from "./receipt-schemas.js";
-import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
+import {
+  applyWorkerLifecycleInTx,
+  reconcileStartupControlPlaneInTx,
+  stopWorkerOp,
+} from "./worker-lifecycle.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||

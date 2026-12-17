@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { SqliteExecutor } from "../infra/sqlite-executor.js";
-import { ScheduleStore } from "./schedule-store.js";
+import { getScheduleStore, ScheduleStore } from "./schedule-store.js";
 
 describe("ScheduleStore standalone local DDL & SqliteExecutor savepoint/afterCommit semantics", () => {
   it("bootstraps local schedules STRICT DDL on a bare SqliteExecutor without DeskStore/openDatabase, enforces CHECK constraints, and rolls back nested SAVEPOINTs & afterCommit effects", () => {
@@ -68,4 +68,24 @@ describe("ScheduleStore standalone local DDL & SqliteExecutor savepoint/afterCom
       db.close();
     }
   });
+});
+
+it("retries lazy schedule DDL after rollback of the outer transaction or a savepoint", () => {
+  const db = new DatabaseSync(":memory:");
+  const sql = new SqliteExecutor(db);
+  const rollback = () => {
+    expect(() =>
+      sql.transaction(() => {
+        expect(getScheduleStore(sql).list()).toEqual([]);
+        throw new Error("cancel setup");
+      }),
+    ).toThrow("cancel setup");
+  };
+  try {
+    rollback();
+    sql.transaction(rollback);
+    expect(getScheduleStore(sql).list()).toEqual([]);
+  } finally {
+    db.close();
+  }
 });

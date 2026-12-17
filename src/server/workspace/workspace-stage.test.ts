@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { SessionStore } from "../session/session-store.js";
+import { createSessionStore } from "../session/session-store.js";
 import {
   commitPreparedCheckpoint,
   listPendingRewindStageDirs,
@@ -163,7 +163,7 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
       writeFileSync(join(wsDir, "local.sqlite"), "sqlite-bytes", "utf8");
       writeFileSync(join(wsDir, "src", "main.ts"), "export const step = 1;\n", "utf8");
 
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const topic = store.createTopic({
         title: "WAL Topic",
         workspacePath: wsDir,

@@ -8,6 +8,15 @@ describe("desk-events", () => {
     expect(bus.cursor()).toBe(0);
     expect(bus.floorCursor()).toBe(0);
 
+    expect(() =>
+      bus.publish("desk.text_delta", {
+        threadId: "secretary",
+        role: "secretary",
+        runId: "r",
+        delta: "",
+      }),
+    ).toThrow();
+    expect(bus.cursor()).toBe(0);
     const f1 = bus.publish("desk.updated", {
       reason: "topic_created",
       topicId: "top_1",

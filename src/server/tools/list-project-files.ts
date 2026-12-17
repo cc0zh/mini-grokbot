@@ -18,14 +18,15 @@ export const listProjectFilesTool = defineTool({
     "列出当前项目绑定文件夹下的目录与文件清单（自动屏蔽 .desk 元信息区；支持可选 snapshotId 查看同项目候选分支快照内的文件清单）。",
   schema: listProjectFilesSchema,
   prepareArguments: (args: unknown) => listProjectFilesSchema.parse(args ?? {}),
-  execute(context, { snapshotId }) {
+  select: ({ listSnapshotFiles, listProjectFiles }) => ({ listSnapshotFiles, listProjectFiles }),
+  execute({ listSnapshotFiles, listProjectFiles }, { snapshotId }) {
     return formatJsonToolResult(
       snapshotId
-        ? context.listSnapshotFiles
-          ? context.listSnapshotFiles(snapshotId)
+        ? listSnapshotFiles
+          ? listSnapshotFiles(snapshotId)
           : { ok: false, code: "snapshot_not_found" }
-        : context.listProjectFiles
-          ? context.listProjectFiles()
+        : listProjectFiles
+          ? listProjectFiles()
           : { ok: false, code: "workspace_not_bound" },
     );
   },

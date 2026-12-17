@@ -21,11 +21,19 @@ export const readProjectFileTool = defineTool({
     limit: z.number().int().min(1).max(TOOL_OUTPUT_MAX_LINES).optional(),
     snapshotId: z.string().trim().min(1).max(128).optional(),
   }),
-  execute(context, { path, offset, limit, snapshotId }) {
+  select: ({ readSnapshotFile, supportsVision, readProjectFile }) => ({
+    readSnapshotFile,
+    supportsVision,
+    readProjectFile,
+  }),
+  execute(
+    { readSnapshotFile, supportsVision, readProjectFile },
+    { path, offset, limit, snapshotId },
+  ) {
     if (snapshotId) {
       return formatJsonToolResult(
-        context.readSnapshotFile
-          ? context.readSnapshotFile({
+        readSnapshotFile
+          ? readSnapshotFile({
               snapshotId,
               path,
               ...(offset !== undefined ? { offset } : {}),
@@ -34,19 +42,16 @@ export const readProjectFileTool = defineTool({
           : { ok: false, code: "snapshot_not_found" },
       );
     }
-    const hasOpts =
-      offset !== undefined || limit !== undefined || context.supportsVision !== undefined;
+    const hasOpts = offset !== undefined || limit !== undefined || supportsVision !== undefined;
     const options = hasOpts
       ? {
           ...(offset !== undefined ? { offset } : {}),
           ...(limit !== undefined ? { limit } : {}),
-          ...(context.supportsVision !== undefined
-            ? { supportsVision: context.supportsVision }
-            : {}),
+          ...(supportsVision !== undefined ? { supportsVision } : {}),
         }
       : undefined;
-    const result = context.readProjectFile
-      ? context.readProjectFile(path, options)
+    const result = readProjectFile
+      ? readProjectFile(path, options)
       : { ok: false, code: "workspace_not_bound" };
     if (isDeskToolImageEnvelope(result)) {
       return {

@@ -102,6 +102,8 @@ describe("turn-trace-recorder DESK_TRACE_DIR redaction, replay consistency & out
       driver: recordDriver,
       onDrainMailbox: (tid) => engineRef?.drainMailbox(tid),
     });
+    expect(fx.ctx.env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(fx.ctx.traces).not.toHaveProperty("env");
     engineRef = createSessionTurnEngine(fx.ctx);
 
     try {

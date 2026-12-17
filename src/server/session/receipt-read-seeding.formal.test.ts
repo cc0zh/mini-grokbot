@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "vitest";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { SessionStore } from "./session-store.js";
+import { createSessionStore } from "./session-store.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -48,7 +48,7 @@ describe("collectInheritedReadSlices CAS slice caps, secret filtering & SHA-256 
         mkdirSync(join(sandboxDir, "src"), { recursive: true });
         mkdirSync(join(sandboxDir, "tests"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new SessionStore(db, root);
+        const store = createSessionStore(db, root);
         try {
           const topic = store.createTopic({
             title: `WfSeedTopic-${s.idx}`,

@@ -23,24 +23,34 @@ export const runProjectScriptTool = defineTool({
     cwd: z.string().trim().min(1).max(260).optional(),
     timeoutMs: z.number().int().min(1_000).max(180_000).optional(),
   }),
-  async execute(context, parsed) {
-    if (!context.runProjectScript) {
+  select: ({ runProjectScript, onExecStart, executionRootDir, readonlyMounts, onExecEnd }) => ({
+    runProjectScript,
+    onExecStart,
+    executionRootDir,
+    readonlyMounts,
+    onExecEnd,
+  }),
+  async execute(
+    { runProjectScript, onExecStart, executionRootDir, readonlyMounts, onExecEnd },
+    parsed,
+  ) {
+    if (!runProjectScript) {
       return formatJsonToolResult({ ok: false, code: "workspace_not_bound" });
     }
-    context.onExecStart?.();
+    onExecStart?.();
     try {
       return formatJsonToolResult(
-        await context.runProjectScript({
+        await runProjectScript({
           command: parsed.command,
           ...(parsed.args ? { args: parsed.args } : {}),
           ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
           ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
-          ...(context.executionRootDir ? { executionRootDir: context.executionRootDir } : {}),
-          ...(context.readonlyMounts ? { readonlyMounts: context.readonlyMounts } : {}),
+          ...(executionRootDir ? { executionRootDir } : {}),
+          ...(readonlyMounts ? { readonlyMounts } : {}),
         }),
       );
     } finally {
-      context.onExecEnd?.();
+      onExecEnd?.();
     }
   },
 });

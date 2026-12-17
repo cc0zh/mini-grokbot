@@ -1,17 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
+  type DeskSseDataMap,
   type DeskSseEvent,
   type DeskSseEventName,
-  deskSseEvents,
+  type DeskUpdateReason,
+  parseDeskSsePayload,
 } from "../../shared/session-protocol.js";
 import { startUnrefTimer } from "./timers.js";
 
 const KEEPALIVE_MS = 15_000;
 const MAX_BUFFER = 4_096;
-
-export type DeskSseDataMap = {
-  [Name in DeskSseEventName]: Extract<DeskSseEvent, { event: Name }>["data"];
-};
 
 export class EventCursorResetError extends Error {
   readonly code = "event_cursor_reset" as const;
@@ -36,6 +34,24 @@ export class DeskEventBus {
     };
   }
 
+  readonly emitUpdate = (
+    reason: DeskUpdateReason,
+    refs: {
+      topicId?: string | null;
+      threadId?: string | null;
+      workerSessionId?: string | null;
+      attentionItemId?: string | null;
+    } = {},
+  ): void => {
+    this.publish("desk.updated", {
+      reason,
+      topicId: refs.topicId ?? null,
+      threadId: refs.threadId ?? null,
+      workerSessionId: refs.workerSessionId ?? null,
+      attentionItemId: refs.attentionItemId ?? null,
+    });
+  };
+
   cursor(): number {
     return this.seq;
   }
@@ -50,12 +66,7 @@ export class DeskEventBus {
   }
 
   publish<Name extends DeskSseEventName>(event: Name, data: DeskSseDataMap[Name]): DeskSseEvent {
-    const id = ++this.seq;
-    const frame = {
-      id,
-      event,
-      data: deskSseEvents[event].parse(data),
-    } as DeskSseEvent;
+    const frame = { ...parseDeskSsePayload(event, data), id: ++this.seq };
     this.buffer.push(frame);
     if (this.buffer.length > MAX_BUFFER) {
       const removed = this.buffer.splice(0, this.buffer.length - MAX_BUFFER);

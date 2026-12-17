@@ -12,8 +12,16 @@ import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import { reconcileOrphansOnStartupOp } from "../session/startup-recovery.js";
 import { settleSubagentTurnOp } from "../session/subagent-operations.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { defineToolSet } from "../tools/define-tool.js";
+import { dispatchWorkflowTool } from "../tools/dispatch-workflow.js";
+import { editProjectFileTool } from "../tools/edit-project-file.js";
+import { grepProjectFilesTool } from "../tools/grep-project-files.js";
+import { listProjectFilesTool } from "../tools/list-project-files.js";
+import { listTopicsTool } from "../tools/list-topics.js";
 import { runProjectScript } from "../tools/project-exec.js";
-import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../tools/tool-test-fixture.js";
+import { readProjectFileTool } from "../tools/read-project-file.js";
+import { runProjectScriptTool } from "../tools/run-project-script.js";
+import { writeProjectFileTool } from "../tools/write-project-file.js";
 import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operations.js";
 import { getSnapshotStore } from "../workspace/snapshot-store.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
@@ -37,6 +45,17 @@ import {
   resumeWorkflowOp,
 } from "./workflow-runner.js";
 import { getWorkflowStore } from "./workflow-store.js";
+
+const { tools, policyView } = defineToolSet([
+  dispatchWorkflowTool,
+  listTopicsTool,
+  listProjectFilesTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+  editProjectFileTool,
+  grepProjectFilesTool,
+  runProjectScriptTool,
+]);
 
 interface WireMsg {
   readonly role?: string;
@@ -690,9 +709,9 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       env,
       capabilityRegistry: createTopicCapabilityRegistry(
         (tid) => fx.store.getTopicCapabilityPackIds(tid),
-        TEST_TOOL_POLICY_VIEW,
+        policyView,
       ),
-      tools: TEST_DEFINED_TOOLS,
+      tools,
       workspaceHooks,
     });
     const db = openDatabase(":memory:");
@@ -1448,9 +1467,9 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
             env,
             capabilityRegistry: createTopicCapabilityRegistry(
               (tid) => crashFx.store.getTopicCapabilityPackIds(tid),
-              TEST_TOOL_POLICY_VIEW,
+              policyView,
             ),
-            tools: TEST_DEFINED_TOOLS,
+            tools,
             workspaceHooks,
           });
           const crashDb = openDatabase(dbPath);
@@ -1584,7 +1603,7 @@ import {
 import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
 
 const fxTool = (id: string) => {
-  const found = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === id);
+  const found = tools.find((t) => t.descriptor.id === id);
   if (!found) throw new Error(`Missing fixture tool: ${id}`);
   return found;
 };

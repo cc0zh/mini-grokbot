@@ -91,6 +91,12 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard, I4 &
 
     // Retired tools must never reappear
     for (const retired of ["memory_upsert", "update_task_progress"]) {
+      expect(
+        createTopicCapabilityRegistry(
+          () => CAPABILITY_PACK_IDS,
+          ALL_TOOL_POLICY_VIEW,
+        ).resolveAllowedWorkerTools("topic", { sessionKind: "coworker" }),
+      ).not.toContain(retired);
       expect(ALL_TOOL_POLICY_VIEW.get(retired)).toBeUndefined();
       expect(ALL_TOOL_POLICY_VIEW.workerToolSet.has(retired)).toBe(false);
       expect(ALL_TOOL_POLICY_VIEW.secretaryToolSet.has(retired)).toBe(false);
@@ -260,7 +266,7 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard, I4 &
     );
   });
 
-  it("4. enforces static anti-funnel lock: registry.ts has only 2 allowed importers and all 32 single-tool files hit <= 6 Vitest suites", async () => {
+  it("4. enforces static anti-funnel lock: registry.ts has only 2 allowed importers and at most 6 suites are reached indirectly per tool", async () => {
     const testChangedHref = new URL("../../../scripts/test-changed.mjs", import.meta.url).href;
     const mod = (await import(testChangedHref)) as {
       buildRepoImportGraph: (opts: { rootDir: string; useCache: boolean }) => {
@@ -292,10 +298,18 @@ describe("runtime/tools/registry completeness, prompt sync, readonly guard, I4 &
     for (const fileName of singleToolFiles) {
       const rel = `src/server/tools/${fileName}`;
       const plan = mod.planAffectedVerification([rel], { rootDir: REPO_ROOT, graph });
-      expect(
-        plan.vitestFiles.length,
-        `${rel} exceeded <= 6 Vitest blast-radius cap (${plan.vitestFiles.length}): ${plan.vitestFiles.join(", ")}`,
-      ).toBeLessThanOrEqual(6);
+      // A real consumer is useful coverage. Keep transitive fan-out bounded and
+      // make sure the incremental runner cannot quietly drop the real tests.
+      const direct = [...(graph.reverseDeps.get(rel) ?? [])].filter((f) => f.endsWith(".test.ts"));
+      expect(plan.vitestFiles).toEqual(
+        expect.arrayContaining([
+          ...direct,
+          "src/server/tools/registry.formal.test.ts",
+          "src/server/http/service.test.ts",
+        ]),
+      );
+      const indirect = plan.vitestFiles.filter((f) => !direct.includes(f));
+      expect(indirect.length, `${rel} -> ${indirect.join(", ")}`).toBeLessThanOrEqual(6);
     }
   });
 });

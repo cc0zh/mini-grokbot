@@ -1,6 +1,7 @@
 import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
 import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
+  DeskSseDataMap,
   Message,
   RunOwnerKind,
   SessionKind,
@@ -8,7 +9,7 @@ import type {
   WorkerReceipt,
   WorkerSession,
 } from "../../shared/session-protocol.js";
-import type { DeskSseDataMap } from "../infra/desk-events.js";
+
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";

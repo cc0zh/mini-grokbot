@@ -4,13 +4,13 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { scanWorkspaceManifest } from "../workspace/workspace-fs.js";
-import { SessionStore } from "./session-store.js";
+import { createSessionStore } from "./session-store.js";
 
 describe("state/session-store epochs, savepoints, fork cloning & receipt baseline invariants", () => {
   it("enforces fencedTransaction stale_epoch rejection, savepoint afterCommit rollback discipline, and compare-and-delete parent notices", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const topic = store.createTopic({
         title: "Epoch & Savepoint",
         capabilityPackIds: ["project_fs"],
@@ -104,7 +104,7 @@ describe("state/session-store epochs, savepoints, fork cloning & receipt baselin
       writeFileSync(join(wsDir, "src", "a.ts"), "export const a = 1;\n", "utf8");
       writeFileSync(join(wsDir, "src", "b.ts"), "export const b = 1;\n", "utf8");
 
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const topic = store.createTopic({
         title: "Fork & Baselines",
         workspacePath: wsDir,
@@ -241,7 +241,7 @@ describe("state/session-store epochs, savepoints, fork cloning & receipt baselin
     const root = mkdtempSync(join(tmpdir(), "mgb-cas-stats-"));
     const db = openDatabase(":memory:");
     try {
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const topic = store.createTopic({
         title: "Stats",
         capabilityPackIds: ["project_fs"],

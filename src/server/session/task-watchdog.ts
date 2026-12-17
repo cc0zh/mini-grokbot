@@ -2,6 +2,7 @@ import { workerReceiptSchema } from "../../shared/session-protocol.js";
 import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+import { enqueueParentNotice } from "./session-mailbox.js";
 import { applyWorkerLifecycleInTx } from "./worker-lifecycle.js";
 
 const DEFAULT_POLL_MS = 15_000;
@@ -56,7 +57,7 @@ export class TaskWatchdog {
           "BEGIN",
         );
         if (!topic) continue;
-        this.ctx.enqueueParentNotice(`worker:${item.taskId}`, {
+        enqueueParentNotice(this.ctx, `worker:${item.taskId}`, {
           kind: "worker_done",
           wakeSecretary: true,
           targetSessionId: targetParentId,
@@ -111,7 +112,7 @@ export class TaskWatchdog {
           attentionItemId = recorded?.attentionItem?.id ?? null;
         });
         this.ctx.store.afterCommit(() => {
-          this.ctx.enqueueParentNotice(`worker:${candidate.taskId}`, {
+          enqueueParentNotice(this.ctx, `worker:${candidate.taskId}`, {
             kind: "worker_stalled",
             wakeSecretary: true,
             targetSessionId: candidate.originSessionId ?? "secretary",

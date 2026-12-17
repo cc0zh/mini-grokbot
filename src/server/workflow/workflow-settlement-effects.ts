@@ -1,5 +1,6 @@
 import type { WorkflowJoinNode, WorkflowNodeRuntimeState } from "../../shared/workflow-protocol.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { enqueueParentNotice } from "../session/session-mailbox.js";
 import type { SessionStore } from "../session/session-store.js";
 import {
   mergeSnapshotsOp,
@@ -17,7 +18,11 @@ import type {
   WorkflowRunRecord,
 } from "./workflow-types.js";
 
-export function requireWorkflows(ctx: DeskRuntimeContext): WorkflowStore {
+type SettlementContext = Pick<
+  DeskRuntimeContext,
+  "store" | "workflows" | "snapshots" | "drainMailbox" | "isClosed" | "emitUpdate"
+>;
+export function requireWorkflows(ctx: Pick<DeskRuntimeContext, "workflows">): WorkflowStore {
   if (!ctx.workflows) {
     throw new Error("WorkflowStore is not mounted on DeskRuntimeContext");
   }
@@ -50,7 +55,7 @@ export function collectRunWorkerIds(run: WorkflowRunRecord): string[] {
 }
 
 export function dropRunSnapshots(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
   run: WorkflowRunRecord,
   excludeIds: ReadonlySet<string> = new Set(),
 ): void {
@@ -91,7 +96,7 @@ const BOUNDARY_NOTICE_META = {
 } as const;
 
 export function deliverWorkflowBoundaryNotice(
-  ctx: DeskRuntimeContext,
+  ctx: SettlementContext,
   runId: string,
   boundary: keyof typeof BOUNDARY_NOTICE_META,
   summaryText: string,
@@ -112,7 +117,7 @@ export function deliverWorkflowBoundaryNotice(
   if (!loaded) return;
   const { run, topicTitle } = loaded;
   const meta = BOUNDARY_NOTICE_META[boundary];
-  ctx.enqueueParentNotice(`workflow:${run.id}:${boundary}`, {
+  enqueueParentNotice(ctx, `workflow:${run.id}:${boundary}`, {
     kind: meta.kind,
     wakeSecretary: extra?.wakeSecretary ?? true,
     targetSessionId: run.originSessionId ?? "secretary",
@@ -128,7 +133,7 @@ export function deliverWorkflowBoundaryNotice(
   });
 }
 
-function summarizeCompletedWorkflowReport(ctx: DeskRuntimeContext, run: WorkflowRunRecord): string {
+function summarizeCompletedWorkflowReport(ctx: SettlementContext, run: WorkflowRunRecord): string {
   return ctx.store.transaction(() => {
     const latest = requireWorkflows(ctx).getById(run.id) ?? run;
     const passed = Object.values(latest.nodeStates).filter((ns) => ns.status === "passed");
@@ -146,7 +151,7 @@ function summarizeCompletedWorkflowReport(ctx: DeskRuntimeContext, run: Workflow
 }
 
 export function createWorkflowAttention(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "emitUpdate">,
   run: WorkflowRunRecord,
   input: {
     type: "READY_FOR_REVIEW" | "NEED_DECISION" | "STALLED_OR_ERROR";
@@ -222,15 +227,13 @@ function makePatchedJoinStates(
 }
 
 export function applyJoinDecision(
-  ctx: DeskRuntimeContext,
+  ctx: SettlementContext & Pick<DeskRuntimeContext, "env">,
   run: WorkflowRunRecord,
   joinNode: WorkflowJoinNode,
   decision: WorkflowEvaluateJoinResult,
-  releaseRunController: (ctx: DeskRuntimeContext, runId: string) => void,
 ): readonly WorkflowEffect[] {
   const nowIso = new Date().toISOString();
   if (decision.decision === "silent_drop") {
-    releaseRunController(ctx, run.id);
     ctx.store.transaction(() => {
       requireWorkflows(ctx).saveTransition({
         runId: run.id,
@@ -244,7 +247,6 @@ export function applyJoinDecision(
     return [];
   }
   if (decision.decision === "suspend_human_compare") {
-    releaseRunController(ctx, run.id);
     ctx.store.transaction(() => {
       requireWorkflows(ctx).saveTransition({
         runId: run.id,
@@ -270,20 +272,13 @@ export function applyJoinDecision(
       intentSummary: `工作流自动合流：${run.title}`,
     });
     if (!(promo.ok && promo.promoted)) {
-      return applyJoinDecision(
-        ctx,
-        run,
-        joinNode,
-        {
-          decision: "suspend_human_compare",
-          attentionType: "NEED_DECISION",
-          candidateBranchKeys: [],
-          reason: "自动晋升受阻，转人工裁决。",
-        },
-        releaseRunController,
-      );
+      return applyJoinDecision(ctx, run, joinNode, {
+        decision: "suspend_human_compare",
+        attentionType: "NEED_DECISION",
+        candidateBranchKeys: [],
+        reason: "自动晋升受阻，转人工裁决。",
+      });
     }
-    releaseRunController(ctx, run.id);
     ctx.store.transaction(() => {
       requireWorkflows(ctx).saveTransition({
         runId: run.id,
@@ -310,18 +305,12 @@ export function applyJoinDecision(
     mergedBranchKey: "merged",
   });
   if (!mat.ok || mat.promoted) {
-    return applyJoinDecision(
-      ctx,
-      run,
-      joinNode,
-      {
-        decision: "suspend_human_compare",
-        attentionType: "NEED_DECISION",
-        candidateBranchKeys: [],
-        reason: "合并中间快照失败，转人工裁决。",
-      },
-      releaseRunController,
-    );
+    return applyJoinDecision(ctx, run, joinNode, {
+      decision: "suspend_human_compare",
+      attentionType: "NEED_DECISION",
+      candidateBranchKeys: [],
+      reason: "合并中间快照失败，转人工裁决。",
+    });
   }
   const adv = WorkflowKernel.advanceAfterNode({
     blueprint: run.blueprint,
@@ -346,14 +335,12 @@ export function applyJoinDecision(
 }
 
 function retainWinningSnapshotForHumanReview(
-  ctx: DeskRuntimeContext,
+  ctx: SettlementContext,
   run: WorkflowRunRecord,
   snap: SnapshotRecord,
   attentionType: "READY_FOR_REVIEW" | "NEED_DECISION",
   summary: string,
-  releaseRunController: (ctx: DeskRuntimeContext, runId: string) => void,
 ): void {
-  releaseRunController(ctx, run.id);
   const nowIso = new Date().toISOString();
   ctx.store.transaction(() => {
     requireWorkflows(ctx).saveTransition({
@@ -372,7 +359,7 @@ function retainWinningSnapshotForHumanReview(
 }
 
 function resolveUnpromotedDirtySnapshot(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "snapshots">,
   run: WorkflowRunRecord,
   winningSnapshotId: string | null | undefined,
 ): SnapshotRecord | null {
@@ -386,10 +373,9 @@ function resolveUnpromotedDirtySnapshot(
 }
 
 export function finalizeRunStatusEffect(
-  ctx: DeskRuntimeContext,
+  ctx: SettlementContext,
   run: WorkflowRunRecord,
   status: "dropped" | "failed" | "completed",
-  releaseRunController: (ctx: DeskRuntimeContext, runId: string) => void,
   detail?: { winningSnapshotId?: string | null | undefined; reason?: string | undefined },
 ): void {
   if (status === "completed") {
@@ -401,12 +387,10 @@ export function finalizeRunStatusEffect(
         unpromotedSnap,
         "READY_FOR_REVIEW",
         "工作流已在隔离沙箱完成变更，保留快照待确认合入。",
-        releaseRunController,
       );
       return;
     }
   }
-  releaseRunController(ctx, run.id);
   ctx.store.transaction(() => {
     requireWorkflows(ctx).saveTransition({ runId: run.id, status });
   });
@@ -437,10 +421,9 @@ export function finalizeRunStatusEffect(
 }
 
 export function applyAutoPromoteEffect(
-  ctx: DeskRuntimeContext,
+  ctx: SettlementContext,
   run: WorkflowRunRecord,
   snapshotId: string,
-  releaseRunController: (ctx: DeskRuntimeContext, runId: string) => void,
 ): boolean {
   const ref = refreshSnapshotStateOp(ctx, snapshotId);
   const snap = ref.ok
@@ -464,13 +447,6 @@ export function applyAutoPromoteEffect(
     return true;
   }
   const conflictSummary = `自动晋升落盘冲突（${promo.code}），已保留胜出快照待人工合入。`;
-  retainWinningSnapshotForHumanReview(
-    ctx,
-    run,
-    snap,
-    "NEED_DECISION",
-    conflictSummary,
-    releaseRunController,
-  );
+  retainWinningSnapshotForHumanReview(ctx, run, snap, "NEED_DECISION", conflictSummary);
   return false;
 }

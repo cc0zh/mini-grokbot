@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { DeskSendMessageResponse } from "../../shared/http.js";
+import type { DeskSendMessageBody, DeskSendMessageResponse } from "../../shared/http.js";
 import type {
   SessionKind,
   Topic,
   UserMessage,
   WorkerSession,
-  WorkerState,
 } from "../../shared/session-protocol.js";
 import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { type DeskRuntimeContext, type OpaqueRoleKind, sealRoleKind } from "./desk-types.js";
 import { DispatchPolicy } from "./execution-policies.js";
 import type { SessionStore } from "./session-store.js";
@@ -17,9 +17,55 @@ import {
   preemptThreadForHumanTurnInTx,
 } from "./worker-lifecycle.js";
 
-export type SignalSource = "human" | "control_plane";
+/** Persist with the turn that produced the notice. Recovery drains only after workspace repair. */
+export function persistParentNoticeInTx(
+  store: Pick<SessionStore, "mailbox" | "sessions">,
+  notice: { targetThreadId?: string; dedupKey: string; update: DeskQueuedUpdate } | null,
+): string | null {
+  if (!notice) return null;
+  const { dedupKey, update } = notice;
+  const targetThreadId =
+    notice.targetThreadId ?? store.sessions.resolveLiveTargetSessionId(update.targetSessionId);
+  const existing = store.mailbox.getParentNoticeMeta(targetThreadId, dedupKey);
+  const decision = TurnKernel.decideNoticeCoalescing(targetThreadId, existing, update);
+  if (decision.action === "coalesce_noop") return null;
+  store.mailbox.upsertParentNotice({
+    targetThreadId,
+    dedupKey,
+    update,
+    fingerprint: decision.fingerprint,
+    wake: decision.wake,
+  });
+  return decision.wake ? targetThreadId : null;
+}
 
-export interface AdmittedHumanTurn {
+export function enqueueParentNotice(
+  ctx: Pick<DeskRuntimeContext, "store" | "isClosed" | "drainMailbox">,
+  dedupKey: string,
+  update: DeskQueuedUpdate,
+): void {
+  if (ctx.isClosed()) return;
+  const target = ctx.store.transaction(() =>
+    persistParentNoticeInTx(ctx.store, { dedupKey, update }),
+  );
+  if (target)
+    ctx.store.afterCommit(() => {
+      if (!ctx.isClosed()) ctx.drainMailbox(target);
+    });
+}
+
+type AdmissionContext = Pick<
+  DeskRuntimeContext,
+  | "store"
+  | "liveHandles"
+  | "emitUpdate"
+  | "touchTopicFocusLease"
+  | "snapshots"
+  | "workspace"
+  | "skillSessions"
+>;
+
+interface AdmittedHumanTurn {
   threadId: string;
   roleKind: OpaqueRoleKind;
   runId: string;
@@ -29,33 +75,6 @@ export interface AdmittedHumanTurn {
   worker?: WorkerSession;
   topic?: Topic;
 }
-
-export interface DeliverSignalOptions {
-  submissionId?: string;
-  topicId?: string;
-  mode?: "steer";
-  onAdmittedHumanTurn?: (admitted: AdmittedHumanTurn) => void;
-}
-
-export type DeliverSignalResult =
-  | {
-      ok: true;
-      delivered: "steered" | "queued" | "started" | "replay";
-      response: DeskSendMessageResponse;
-      workerSessionId?: string;
-      workerState?: WorkerState;
-    }
-  | {
-      ok: false;
-      status: 404 | 409;
-      code:
-        | "thread_not_found"
-        | "worker_not_found"
-        | "worker_not_running"
-        | "worker_human_busy"
-        | "submission_conflict"
-        | "thread_busy";
-    };
 
 type InternalAdmissionOutcome =
   | { kind: "replay"; data: DeskSendMessageResponse }
@@ -69,84 +88,59 @@ type InternalAdmissionOutcome =
       code: "thread_not_found" | "submission_conflict" | "thread_busy";
     };
 
-function deliverControlPlaneSteer(
-  ctx: DeskRuntimeContext,
+export function steerWorkerOp(
+  ctx: Pick<DeskRuntimeContext, "store" | "liveHandles" | "emitUpdate">,
   threadId: string,
   text: string,
-): DeliverSignalResult {
-  const check = ctx.store.transaction<
-    | { ok: true; worker: WorkerSession }
-    | {
-        ok: false;
-        status: 404 | 409;
-        code: "worker_not_found" | "worker_human_busy" | "worker_not_running";
-      }
-  >(() => {
+) {
+  return ctx.store.transaction(() => {
     const worker = ctx.store.getWorkerSession(threadId);
-    if (!worker) return { ok: false, status: 404, code: "worker_not_found" };
-    const activeRun = ctx.store.getActiveRunInfo(threadId);
-    if (activeRun?.ownerKind === "human") {
-      return { ok: false, status: 409, code: "worker_human_busy" };
+    if (!worker) return { ok: false, accepted: false, code: "worker_not_found" } as const;
+    const run = ctx.store.getActiveRunInfo(threadId);
+    if (run?.ownerKind === "human") {
+      return { ok: false, accepted: false, code: "worker_human_busy" } as const;
     }
     if (
-      !activeRun ||
+      !run ||
       worker.workerState !== "running" ||
-      !ctx.liveHandles.trySteer(threadId, text)
+      !ctx.liveHandles.trySteer(threadId, run.id, text)
     ) {
-      return { ok: false, status: 409, code: "worker_not_running" };
+      return { ok: false, accepted: false, code: "worker_not_running" } as const;
     }
-    return { ok: true, worker };
-  });
-  if (!check.ok) return check;
-
-  const userMessage = ctx.store.transaction(() => {
-    const dispatcherKind = ctx.store.ensureSecretarySession().sessionKind;
-    const msgId = ctx.store.appendUserMessage(threadId, text, dispatcherKind);
+    const dispatcher = ctx.store.ensureSecretarySession();
+    ctx.store.appendUserMessage(threadId, text, dispatcher.sessionKind);
     ctx.store.tasks.touchHeartbeat(threadId);
     ctx.store.touchRunHeartbeat(threadId);
-    return {
-      author: "user" as const,
-      senderKind: dispatcherKind,
-      id: msgId,
-      text,
-      createdAt: new Date().toISOString(),
-    };
-  });
-  ctx.store.afterCommit(() => {
-    ctx.emitUpdate("message_committed", {
-      threadId,
-      topicId: check.worker.topicId,
-      workerSessionId: check.worker.id,
+    ctx.store.afterCommit(() => {
+      ctx.emitUpdate("message_committed", {
+        threadId,
+        topicId: worker.topicId,
+        workerSessionId: worker.id,
+      });
     });
+    return {
+      ok: true,
+      accepted: true,
+      delivered: "steered",
+      workerSessionId: threadId,
+      workerState: worker.workerState,
+    } as const;
   });
-  return {
-    ok: true,
-    delivered: "steered",
-    workerSessionId: check.worker.id,
-    workerState: check.worker.workerState,
-    response: {
-      userMessage,
-      assistantMessage: null,
-      workerSession: check.worker,
-      attentionItem: null,
-      blockedToolAttempts: [],
-    },
-  };
 }
 
 function applySteerOrQueueInTx(
-  ctx: DeskRuntimeContext,
+  ctx: AdmissionContext,
   params: {
     threadId: string;
     submissionId: string;
     text: string;
     topicId?: string | undefined;
-    trySteerFirst: boolean;
+    steerRunId: string | undefined;
     workerBefore: WorkerSession | null;
   },
 ): InternalAdmissionOutcome {
   const { threadId, submissionId, text, topicId, workerBefore } = params;
-  if (params.trySteerFirst && ctx.liveHandles.trySteer(threadId, text)) {
+  if (params.steerRunId && ctx.liveHandles.trySteer(threadId, params.steerRunId, text)) {
     const msgId = ctx.store.appendUserMessage(threadId, text, "user");
     const userMessage: UserMessage = {
       author: "user",
@@ -191,7 +185,7 @@ function applySteerOrQueueInTx(
 }
 
 function startAdmittedHumanTurnInTx(
-  ctx: DeskRuntimeContext,
+  ctx: AdmissionContext,
   threadId: string,
   kind: SessionKind,
   submissionId: string,
@@ -242,12 +236,11 @@ function resolveAdmissibleThreadKind(store: SessionStore, threadId: string): Ses
 }
 
 function evaluateHumanAdmissionInTx(
-  ctx: DeskRuntimeContext,
+  ctx: AdmissionContext,
   threadId: string,
-  submissionId: string,
-  text: string,
-  options: DeliverSignalOptions | undefined,
+  options: DeskSendMessageBody,
 ): InternalAdmissionOutcome {
+  const { submissionId, text } = options;
   const kind = resolveAdmissibleThreadKind(ctx.store, threadId);
   if (!kind) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
   const caps = DispatchPolicy.resolveCapabilities(kind);
@@ -257,7 +250,9 @@ function evaluateHumanAdmissionInTx(
   const existingText = existingRun?.inputMessage.text ?? steeredPrev?.text ?? null;
   const activeRun = ctx.store.getActiveRunInfo(threadId);
   const liveEntry = ctx.liveHandles.get(threadId);
-  const liveActive = Boolean(liveEntry && !liveEntry.controller.signal.aborted);
+  const liveActive = Boolean(
+    liveEntry && liveEntry.runId === activeRun?.id && !liveEntry.signal.aborted,
+  );
   const workerBefore = caps.recordStructuredReceipt ? ctx.store.getWorkerSession(threadId) : null;
 
   const decision = TurnKernel.decideHumanAdmission(
@@ -265,18 +260,18 @@ function evaluateHumanAdmissionInTx(
       threadExists: true,
       threadId,
       sessionKind: kind,
-      topicId: workerBefore?.topicId ?? options?.topicId ?? null,
+      topicId: workerBefore?.topicId ?? options.topicId ?? null,
       currentEpoch: ctx.store.mailbox.getThreadEpoch(threadId),
       activeRun: activeRun ? { runId: activeRun.id, ownerKind: activeRun.ownerKind } : null,
       hasLiveHandle: liveActive,
-      canSteerLive: Boolean(liveActive && liveEntry?.steerFn),
+      canSteerLive: Boolean(liveActive && liveEntry?.canSteer),
       existingSubmissionText: existingText,
     },
     {
       submissionId,
       text,
-      ...(options?.mode ? { mode: options.mode } : {}),
-      ...(options?.topicId ? { preferredTopicId: options.topicId } : {}),
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.topicId ? { preferredTopicId: options.topicId } : {}),
     },
   );
 
@@ -304,109 +299,42 @@ function evaluateHumanAdmissionInTx(
       threadId,
       submissionId,
       text,
-      topicId: options?.topicId,
-      trySteerFirst: decision.kind === "steered_live",
+      topicId: options.topicId,
+      steerRunId: decision.kind === "steered_live" ? activeRun?.id : undefined,
       workerBefore,
     });
   }
   return startAdmittedHumanTurnInTx(ctx, threadId, kind, submissionId, text);
 }
 
-export function deliverSignal(
-  ctx: DeskRuntimeContext,
+export function admitHumanMessage(
+  ctx: AdmissionContext,
   threadId: string,
-  text: string,
-  source: SignalSource,
-  options?: DeliverSignalOptions,
-): DeliverSignalResult {
-  if (source === "control_plane") {
-    return deliverControlPlaneSteer(ctx, threadId, text);
-  }
-  const submissionId = options?.submissionId ?? `sig-${randomUUID()}`;
-  const admission = ctx.store.transaction(() =>
-    evaluateHumanAdmissionInTx(ctx, threadId, submissionId, text, options),
-  );
+  body: DeskSendMessageBody,
+) {
+  const admission = ctx.store.transaction(() => evaluateHumanAdmissionInTx(ctx, threadId, body));
   if (admission.kind === "error") return admission;
   if (admission.kind === "replay") {
-    return { ok: true, delivered: "replay", response: admission.data };
+    return { ok: true, delivered: "replay", response: admission.data } as const;
   }
-  if (admission.kind === "steered" || admission.kind === "queued") {
-    ctx.store.afterCommit(() => {
-      if (admission.worker) ctx.touchTopicFocusLease(admission.worker.topicId);
-      if (admission.kind === "steered") {
-        ctx.emitUpdate("message_committed", {
-          threadId,
-          ...(admission.worker
-            ? { topicId: admission.worker.topicId, workerSessionId: admission.worker.id }
-            : {}),
-        });
-      }
-    });
-    return {
-      ok: true,
-      delivered: admission.kind,
-      response: {
-        userMessage: admission.userMessage,
-        assistantMessage: null,
-        workerSession: admission.worker,
-        attentionItem: null,
-        blockedToolAttempts: [],
-      },
-      ...(admission.worker
-        ? { workerSessionId: admission.worker.id, workerState: admission.worker.workerState }
-        : {}),
-    };
-  }
+  const { worker } = admission;
   ctx.store.afterCommit(() => {
-    if (admission.topic) ctx.touchTopicFocusLease(admission.topic.id);
-    options?.onAdmittedHumanTurn?.(admission);
-  });
-  return {
-    ok: true,
-    delivered: "started",
-    response: {
-      userMessage: admission.inputMessage,
-      assistantMessage: null,
-      workerSession: admission.worker ?? null,
-      attentionItem: null,
-      blockedToolAttempts: [],
-    },
-    ...(admission.worker
-      ? { workerSessionId: admission.worker.id, workerState: admission.worker.workerState }
-      : {}),
-  };
-}
-
-export function steerWorkerOp(
-  ctx: DeskRuntimeContext,
-  workerSessionId: string,
-  instruction: string,
-):
-  | {
-      ok: true;
-      accepted: true;
-      delivered: "steered";
-      workerSessionId: string;
-      workerState: WorkerState;
+    if (worker) ctx.touchTopicFocusLease(worker.topicId);
+    if (admission.kind === "steered") {
+      ctx.emitUpdate("message_committed", {
+        threadId,
+        ...(worker ? { topicId: worker.topicId, workerSessionId: worker.id } : {}),
+      });
     }
-  | {
-      ok: false;
-      accepted: false;
-      code:
-        | "worker_not_found"
-        | "worker_not_running"
-        | "worker_human_busy"
-        | "thread_not_found"
-        | "submission_conflict"
-        | "thread_busy";
-    } {
-  const res = deliverSignal(ctx, workerSessionId, instruction, "control_plane");
-  if (!res.ok) return { ok: false, accepted: false, code: res.code };
-  return {
-    ok: true,
-    accepted: true,
-    delivered: "steered",
-    workerSessionId: res.workerSessionId ?? workerSessionId,
-    workerState: res.workerState ?? "running",
+  });
+  const response: DeskSendMessageResponse = {
+    userMessage: admission.kind === "admitted" ? admission.inputMessage : admission.userMessage,
+    assistantMessage: null,
+    workerSession: worker ?? null,
+    attentionItem: null,
+    blockedToolAttempts: [],
   };
+  return admission.kind === "admitted"
+    ? ({ ok: true, delivered: "started", response, admitted: admission } as const)
+    : ({ ok: true, delivered: admission.kind, response } as const);
 }

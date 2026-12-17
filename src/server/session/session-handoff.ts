@@ -292,7 +292,7 @@ export function rollSessionIfNeeded(
 }
 
 export function applySessionCompactionRoll(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "env" | "memory" | "emitUpdate">,
   threadId: string,
   expectedEpoch?: number,
   forceOverflow?: boolean,

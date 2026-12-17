@@ -9,7 +9,7 @@ import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { formatMemoryIndexXml } from "../session/desk-prompt-parts.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { SessionStore } from "../session/session-store.js";
+import { createSessionStore } from "../session/session-store.js";
 import { getMemoryStore, MemoryStore } from "./memory.js";
 import {
   readAgentMemoryOp,
@@ -115,7 +115,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
   it("enforces cross-topic search/read denial, ROM owner_rule_immutable guard, and tombstone block + owner clear", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const topicA = store.createTopic({
         title: "Topic A",
         capabilityPackIds: ["topic_memory"],
@@ -217,7 +217,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
   it("applies and rolls back compaction batch mutations as an exact state inverse (including FTS & dirty reasons)", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const topic = store.createTopic({
         title: "Batch Rollback",
         capabilityPackIds: ["topic_memory"],
@@ -330,7 +330,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
 
     const db = openDatabase(":memory:");
     try {
-      const store = new SessionStore(db);
+      const store = createSessionStore(db);
       const narrowCtx = { store, memory: getMemoryStore(db) } as unknown as DeskRuntimeContext;
       store.ensureSecretarySession();
 

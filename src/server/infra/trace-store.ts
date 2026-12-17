@@ -269,10 +269,19 @@ function pruneDirectory(dir: string, maxFiles: number): void {
 }
 
 export class TraceStore {
+  readonly #secrets: () => readonly string[];
+
   constructor(
     private readonly traceDir: string | null,
-    private readonly env: NodeJS.ProcessEnv = process.env,
-  ) {}
+    env: NodeJS.ProcessEnv = process.env,
+    accessToken?: string,
+  ) {
+    this.#secrets = () => {
+      const values = collectSecretValues(env);
+      if (accessToken && accessToken.length >= 8) values.push(accessToken);
+      return values;
+    };
+  }
 
   getTraceDir(): string | null {
     return this.traceDir;
@@ -329,7 +338,7 @@ export class TraceStore {
     const filePath = path.join(targetDir, filename);
 
     const rawJson = JSON.stringify(bundle, null, 2);
-    const sanitized = redactTraceJson(rawJson, collectSecretValues(this.env));
+    const sanitized = redactTraceJson(rawJson, this.#secrets());
     writeFileSync(filePath, sanitized, "utf8");
     pruneDirectory(targetDir, bucket === "incidents" ? INCIDENTS_LIMIT : RECENT_LIMIT);
     return filePath;

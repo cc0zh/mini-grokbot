@@ -21,7 +21,7 @@ import {
   type WorkspaceManifestEntry,
 } from "../infra/workspace-manifest.js";
 import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
-import { SessionStore } from "../session/session-store.js";
+import { createSessionStore } from "../session/session-store.js";
 import {
   commitPreparedCheckpoint,
   prepareCheckpointDiffAssets,
@@ -222,7 +222,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         }
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new SessionStore(db);
+        const store = createSessionStore(db);
         const snapshots = getSnapshotStore(db);
         const sandboxes: string[] = [];
         try {
@@ -489,7 +489,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         const ws = join(root, "ws");
         mkdirSync(join(ws, "src"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new SessionStore(db, root);
+        const store = createSessionStore(db, root);
         try {
           const relPaths: string[] = [];
           for (let i = 0; i < s.fileCount; i += 1) {
@@ -612,7 +612,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         writeFileSync(join(ws, "src", "obsolete.txt"), `old-${s.tok}`, "utf8");
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new SessionStore(db);
+        const store = createSessionStore(db);
         const snapshots = getSnapshotStore(db);
         const sandboxes: string[] = [];
         try {
@@ -787,7 +787,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         writeFileSync(join(ws, "seed.txt"), `seed-${s.idx}`, "utf8");
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new SessionStore(db);
+        const store = createSessionStore(db);
         const snapshots = getSnapshotStore(db);
         const createdSandboxes: string[] = [];
         try {
@@ -889,7 +889,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         const ws = join(root, "workspace");
         mkdirSync(join(ws, "src", "nested"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new SessionStore(db);
+        const store = createSessionStore(db);
         try {
           const topic = store.createTopic({ title: `Topic ${s.idx}`, workspacePath: ws });
           writeFileSync(join(ws, "src", "keep.txt"), `keep-${s.tok}`, "utf8");

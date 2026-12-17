@@ -33,7 +33,6 @@ import {
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
 import { diffManifests } from "../infra/workspace-manifest.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import { ensureCheckpointsDdl } from "../workspace/checkpoints.js";
 import {
@@ -45,9 +44,9 @@ import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import { SNAPSHOT_SCHEMA_DDL } from "../workspace/snapshot-store.js";
 import type { SnapshotRecord } from "../workspace/snapshot-types.js";
 import { isUpstreamWorkflowThread } from "./workflow-predecessors.js";
+import { WorkflowQueue } from "./workflow-queue.js";
 import {
   cancelWorkflowOp,
-  type DispatchWorkflowInput,
   dispatchWorkflowOp,
   handleWorkerTurnSettledOp,
   reconcileOrphanWaitingWorkflowsInTx,
@@ -434,14 +433,19 @@ function matchesWorkerThread(run: WorkflowRunRecord, threadId: string): boolean 
   return false;
 }
 
-const workflowStoreByExecutor = new WeakMap<SqliteExecutor, WorkflowStore>();
+// All writers for the same SQLite connection must cancel the same pending turns.
+const queues = new WeakMap<DatabaseSync, WorkflowQueue>();
 
 /** Sole SQL writer for the workflow_runs table (Write Fan-in = 1). */
 export class WorkflowStore {
+  readonly queue: WorkflowQueue;
+
   constructor(readonly executor: SqliteExecutor) {
     ensureCheckpointsDdl(this.executor.db);
     this.executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
     this.executor.ensureModuleDdl("workflows", WORKFLOW_SCHEMA_DDL);
+    this.queue = queues.get(this.db) ?? new WorkflowQueue();
+    queues.set(this.db, this.queue);
   }
 
   private get db(): DatabaseSync {
@@ -611,6 +615,9 @@ export class WorkflowStore {
       nextRecord.updatedAt,
       input.runId,
     );
+    if (row && nextRecord.status !== "running") {
+      this.executor.afterCommit(() => this.queue.end(nextRecord.id));
+    }
     return row ? workflowRunFromRow(row) : null;
   }
 
@@ -626,25 +633,11 @@ export class WorkflowStore {
     return runs.map((run) => buildWorkflowRunSummary(this.db, run, workspacePathCache));
   }
 
-  dispatch(ctx: DeskRuntimeContext, input: DispatchWorkflowInput) {
-    return dispatchWorkflowOp(ctx, input);
-  }
-
-  cancel(ctx: DeskRuntimeContext, input: { readonly workflowRunId: string }) {
-    return cancelWorkflowOp(ctx, input);
-  }
-
-  resume(ctx: DeskRuntimeContext, input: { readonly workflowRunId: string }) {
-    return resumeWorkflowOp(ctx, input);
-  }
-
-  handleWorkerTurnSettled(
-    ctx: DeskRuntimeContext,
-    threadId: string,
-    status: string,
-  ): Promise<void> {
-    return handleWorkerTurnSettledOp(ctx, threadId, status);
-  }
+  // Optional capabilities. Importing the session core must not load the workflow runner.
+  readonly dispatch = dispatchWorkflowOp;
+  readonly cancel = cancelWorkflowOp;
+  readonly resume = resumeWorkflowOp;
+  readonly handleWorkerTurnSettled = handleWorkerTurnSettledOp;
 
   reconcileOnStartupInTx(store: SessionStore, snapshots?: SnapshotStore) {
     return reconcileRunningWorkflowsOnStartupInTx(store, this, snapshots);
@@ -678,11 +671,5 @@ export class WorkflowStore {
 }
 
 export function getWorkflowStore(target: SqliteExecutorTarget): WorkflowStore {
-  const executor = getSqliteExecutor(target);
-  let store = workflowStoreByExecutor.get(executor);
-  if (!store) {
-    store = new WorkflowStore(executor);
-    workflowStoreByExecutor.set(executor, store);
-  }
-  return store;
+  return new WorkflowStore(getSqliteExecutor(target));
 }

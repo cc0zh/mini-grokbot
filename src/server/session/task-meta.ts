@@ -62,54 +62,6 @@ export function getTaskMeta(db: DatabaseSync, taskId: string): TaskMeta | null {
   return row ? parseTaskMetaFromThreadRow(row) : null;
 }
 
-export function ensureTaskMeta(
-  db: DatabaseSync,
-  input: {
-    taskId: string;
-    lifecycleMode?: TaskLifecycleMode;
-    stage?: string | null;
-    originSessionId?: string | null;
-    originMessageId?: string | null;
-    originText?: string;
-  },
-): TaskMeta {
-  const existing = getTaskMeta(db, input.taskId);
-  const ts = nowIso();
-  if (!existing) {
-    const stageHistory: TaskStageVisit[] = input.stage
-      ? [{ stage: input.stage, enteredAt: ts, status: "active", checkpointId: null }]
-      : [];
-    const meta = taskMetaSchema.parse({
-      taskId: input.taskId,
-      lifecycleMode: input.lifecycleMode ?? "ephemeral",
-      stage: input.stage ?? null,
-      stageHistory,
-      bounceCount: 0,
-      todos: [],
-      originSessionId: input.originSessionId ?? null,
-      originMessageId: input.originMessageId ?? null,
-      originText: input.originText ?? "",
-      activeExecCount: 0,
-      lastHeartbeatAt: ts,
-      undeliveredCompletion: false,
-      updatedAt: ts,
-    });
-    writeTaskMeta(db, meta);
-    return meta;
-  }
-  const updated = taskMetaSchema.parse({
-    ...existing,
-    lifecycleMode: input.lifecycleMode ?? existing.lifecycleMode,
-    originSessionId: input.originSessionId ?? existing.originSessionId,
-    originMessageId: input.originMessageId ?? existing.originMessageId,
-    originText: input.originText ? input.originText : existing.originText,
-    lastHeartbeatAt: ts,
-    updatedAt: ts,
-  });
-  writeTaskMeta(db, updated);
-  return updated;
-}
-
 export function validateTaskStage(
   topicStages: readonly string[],
   stage: string | null | undefined,
@@ -242,140 +194,186 @@ function applySameStageUpdate(input: {
   return { nextStage, bounceDelta: 0 };
 }
 
-export function updateTaskMeta(
-  db: DatabaseSync,
-  topicStages: readonly string[],
-  taskId: string,
-  patch: {
-    stage?: string | null;
-    bounce?: boolean;
-    note?: string;
-    todos?: TaskTodo[];
-    lifecycleMode?: TaskLifecycleMode;
-    checkpointId?: string | null;
-    markDone?: boolean;
-    addRewoundGroup?: TaskRewoundMessageGroup;
-    restoreMessageIds?: readonly string[];
-  },
-): TaskMeta | null {
-  const existing = getTaskMeta(db, taskId);
-  if (!existing) return null;
-  const ts = nowIso();
-  const cleanNote = patch.note?.trim().slice(0, 300) || undefined;
-  const nextHistory = existing.stageHistory.map((item) => ({ ...item }));
-  let nextStage = existing.stage;
-  let nextBounce = existing.bounceCount;
-  const stageCheck = validateTaskStage(topicStages, patch.stage);
-  const safePatchStage = stageCheck.ok ? stageCheck.stage : undefined;
+export function createTaskStore(db: DatabaseSync) {
+  return Object.freeze({
+    get: getTaskMeta.bind(null, db),
 
-  const stageResult =
-    safePatchStage !== undefined && safePatchStage !== existing.stage
-      ? applyStageTransition({
-          existing,
-          topicStages,
-          safePatchStage,
-          nextHistory,
-          ts,
-          cleanNote,
-          bounce: patch.bounce,
-          markDone: patch.markDone,
-          checkpointId: patch.checkpointId,
-        })
-      : applySameStageUpdate({
-          nextStage,
-          topicStages,
-          nextHistory,
-          ts,
-          cleanNote,
-          bounce: patch.bounce,
-          markDone: patch.markDone,
-          checkpointId: patch.checkpointId,
+    ensure(input: {
+      taskId: string;
+      lifecycleMode?: TaskLifecycleMode;
+      stage?: string | null;
+      originSessionId?: string | null;
+      originMessageId?: string | null;
+      originText?: string;
+    }): TaskMeta {
+      const existing = getTaskMeta(db, input.taskId);
+      const ts = nowIso();
+      if (!existing) {
+        const stageHistory: TaskStageVisit[] = input.stage
+          ? [{ stage: input.stage, enteredAt: ts, status: "active", checkpointId: null }]
+          : [];
+        const meta = taskMetaSchema.parse({
+          taskId: input.taskId,
+          lifecycleMode: input.lifecycleMode ?? "ephemeral",
+          stage: input.stage ?? null,
+          stageHistory,
+          bounceCount: 0,
+          todos: [],
+          originSessionId: input.originSessionId ?? null,
+          originMessageId: input.originMessageId ?? null,
+          originText: input.originText ?? "",
+          activeExecCount: 0,
+          lastHeartbeatAt: ts,
+          undeliveredCompletion: false,
+          updatedAt: ts,
         });
-  nextStage = stageResult.nextStage;
-  nextBounce += stageResult.bounceDelta;
+        writeTaskMeta(db, meta);
+        return meta;
+      }
+      const updated = taskMetaSchema.parse({
+        ...existing,
+        lifecycleMode: input.lifecycleMode ?? existing.lifecycleMode,
+        originSessionId: input.originSessionId ?? existing.originSessionId,
+        originMessageId: input.originMessageId ?? existing.originMessageId,
+        originText: input.originText ? input.originText : existing.originText,
+        lastHeartbeatAt: ts,
+        updatedAt: ts,
+      });
+      writeTaskMeta(db, updated);
+      return updated;
+    },
 
-  const restoreSet =
-    patch.restoreMessageIds && patch.restoreMessageIds.length > 0
-      ? new Set(patch.restoreMessageIds)
-      : null;
-  const baseRewoundGroups = restoreSet
-    ? existing.rewoundMessageGroups
-        .map((g) => ({
-          ...g,
-          excludedMessageIds: g.excludedMessageIds.filter((id) => !restoreSet.has(id)),
-        }))
-        .filter((g) => g.excludedMessageIds.length > 0)
-    : existing.rewoundMessageGroups;
-  const nextRewoundGroups = patch.addRewoundGroup
-    ? [...baseRewoundGroups, patch.addRewoundGroup]
-    : baseRewoundGroups;
+    update(
+      topicStages: readonly string[],
+      taskId: string,
+      patch: {
+        stage?: string | null;
+        bounce?: boolean;
+        note?: string;
+        todos?: TaskTodo[];
+        lifecycleMode?: TaskLifecycleMode;
+        checkpointId?: string | null;
+        markDone?: boolean;
+        addRewoundGroup?: TaskRewoundMessageGroup;
+        restoreMessageIds?: readonly string[];
+      },
+    ): TaskMeta | null {
+      const existing = getTaskMeta(db, taskId);
+      if (!existing) return null;
+      const ts = nowIso();
+      const cleanNote = patch.note?.trim().slice(0, 300) || undefined;
+      const nextHistory = existing.stageHistory.map((item) => ({ ...item }));
+      let nextStage = existing.stage;
+      let nextBounce = existing.bounceCount;
+      const stageCheck = validateTaskStage(topicStages, patch.stage);
+      const safePatchStage = stageCheck.ok ? stageCheck.stage : undefined;
 
-  const updated = taskMetaSchema.parse({
-    ...existing,
-    lifecycleMode: patch.lifecycleMode ?? existing.lifecycleMode,
-    stage: nextStage,
-    stageHistory: nextHistory,
-    bounceCount: nextBounce,
-    todos: patch.todos ?? existing.todos,
-    rewoundMessageGroups: nextRewoundGroups,
-    lastHeartbeatAt: ts,
-    updatedAt: ts,
-  });
-  writeTaskMeta(db, updated);
-  return updated;
-}
+      const stageResult =
+        safePatchStage !== undefined && safePatchStage !== existing.stage
+          ? applyStageTransition({
+              existing,
+              topicStages,
+              safePatchStage,
+              nextHistory,
+              ts,
+              cleanNote,
+              bounce: patch.bounce,
+              markDone: patch.markDone,
+              checkpointId: patch.checkpointId,
+            })
+          : applySameStageUpdate({
+              nextStage,
+              topicStages,
+              nextHistory,
+              ts,
+              cleanNote,
+              bounce: patch.bounce,
+              markDone: patch.markDone,
+              checkpointId: patch.checkpointId,
+            });
+      nextStage = stageResult.nextStage;
+      nextBounce += stageResult.bounceDelta;
 
-export function touchTaskHeartbeat(db: DatabaseSync, taskId: string): void {
-  threadMutations.touchTaskHeartbeat(db, taskId, nowIso());
-}
+      const restoreSet =
+        patch.restoreMessageIds && patch.restoreMessageIds.length > 0
+          ? new Set(patch.restoreMessageIds)
+          : null;
+      const baseRewoundGroups = restoreSet
+        ? existing.rewoundMessageGroups
+            .map((g) => ({
+              ...g,
+              excludedMessageIds: g.excludedMessageIds.filter((id) => !restoreSet.has(id)),
+            }))
+            .filter((g) => g.excludedMessageIds.length > 0)
+        : existing.rewoundMessageGroups;
+      const nextRewoundGroups = patch.addRewoundGroup
+        ? [...baseRewoundGroups, patch.addRewoundGroup]
+        : baseRewoundGroups;
 
-export function setTaskUndeliveredCompletion(
-  db: DatabaseSync,
-  taskId: string,
-  undelivered: boolean,
-): void {
-  threadMutations.setTaskUndeliveredCompletion(db, taskId, undelivered, nowIso());
-}
+      const updated = taskMetaSchema.parse({
+        ...existing,
+        lifecycleMode: patch.lifecycleMode ?? existing.lifecycleMode,
+        stage: nextStage,
+        stageHistory: nextHistory,
+        bounceCount: nextBounce,
+        todos: patch.todos ?? existing.todos,
+        rewoundMessageGroups: nextRewoundGroups,
+        lastHeartbeatAt: ts,
+        updatedAt: ts,
+      });
+      writeTaskMeta(db, updated);
+      return updated;
+    },
 
-export function listStalledTaskCandidates(db: DatabaseSync, staleBeforeIso: string) {
-  const rows = stmt(
-    db,
-    `SELECT t.id, t.topic_id, t.name, t.meta_json, t.last_heartbeat_at, t.undelivered_completion, t.updated_at,
+    touchHeartbeat(taskId: string): void {
+      threadMutations.touchTaskHeartbeat(db, taskId, nowIso());
+    },
+
+    setUndeliveredCompletion(taskId: string, undelivered: boolean): void {
+      threadMutations.setTaskUndeliveredCompletion(db, taskId, undelivered, nowIso());
+    },
+
+    listStalledCandidates(staleBeforeIso: string) {
+      const rows = stmt(
+        db,
+        `SELECT t.id, t.topic_id, t.name, t.meta_json, t.last_heartbeat_at, t.undelivered_completion, t.updated_at,
             COALESCE((SELECT MAX(r.active_exec_count) FROM runs r WHERE r.thread_id = t.id AND r.status = 'running'), 0) AS active_exec_count
      FROM threads t
      WHERE t.session_kind = 'coworker' AND t.dismissed_at IS NULL AND t.worker_state = 'running' AND t.last_heartbeat_at IS NOT NULL AND t.last_heartbeat_at < ?`,
-  ).all(staleBeforeIso);
-  return rows.map((row) => {
-    const meta = parseTaskMetaFromThreadRow(row);
-    return {
-      taskId: String(row.id),
-      topicId: String(row.topic_id),
-      taskName: String(row.name),
-      originSessionId: meta?.originSessionId ?? null,
-      lastHeartbeatAt: String(row.last_heartbeat_at),
-      activeExecCount: meta?.activeExecCount ?? 0,
-    };
-  });
-}
+      ).all(staleBeforeIso);
+      return rows.map((row) => {
+        const meta = parseTaskMetaFromThreadRow(row);
+        return {
+          taskId: String(row.id),
+          topicId: String(row.topic_id),
+          taskName: String(row.name),
+          originSessionId: meta?.originSessionId ?? null,
+          lastHeartbeatAt: String(row.last_heartbeat_at),
+          activeExecCount: meta?.activeExecCount ?? 0,
+        };
+      });
+    },
 
-export function listUndeliveredCompletedTasks(db: DatabaseSync) {
-  const rows = stmt(
-    db,
-    `SELECT id, topic_id, name, last_receipt_json, meta_json, last_heartbeat_at, undelivered_completion, updated_at
+    listUndeliveredCompleted() {
+      const rows = stmt(
+        db,
+        `SELECT id, topic_id, name, last_receipt_json, meta_json, last_heartbeat_at, undelivered_completion, updated_at
      FROM threads
      WHERE session_kind = 'coworker' AND dismissed_at IS NULL AND worker_state = 'done' AND undelivered_completion = 1`,
-  ).all();
-  return rows.map((row) => {
-    const meta = parseTaskMetaFromThreadRow(row);
-    const receipt = row.last_receipt_json
-      ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
-      : null;
-    return {
-      taskId: String(row.id),
-      topicId: String(row.topic_id),
-      taskName: String(row.name),
-      originSessionId: meta?.originSessionId ?? null,
-      summary: receipt?.summary ?? "后台任务已完成（巡检补投递）。",
-    };
+      ).all();
+      return rows.map((row) => {
+        const meta = parseTaskMetaFromThreadRow(row);
+        const receipt = row.last_receipt_json
+          ? workerReceiptSchema.parse(JSON.parse(String(row.last_receipt_json)))
+          : null;
+        return {
+          taskId: String(row.id),
+          topicId: String(row.topic_id),
+          taskName: String(row.name),
+          originSessionId: meta?.originSessionId ?? null,
+          summary: receipt?.summary ?? "后台任务已完成（巡检补投递）。",
+        };
+      });
+    },
   });
 }

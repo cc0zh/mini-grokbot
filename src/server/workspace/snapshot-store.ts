@@ -150,6 +150,11 @@ function insertSnapshotRow(db: DatabaseSync, record: SnapshotRecord): SnapshotRe
 
 const snapshotStoreByExecutor = new WeakMap<SqliteExecutor, SnapshotStore>();
 
+function ensureSnapshotSchema(executor: SqliteExecutor) {
+  ensureCheckpointsDdl(executor.db);
+  executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+}
+
 export class SnapshotStore {
   private fallbackBlobDir: string | null;
 
@@ -157,8 +162,7 @@ export class SnapshotStore {
     readonly executor: SqliteExecutor,
     fallbackBlobDir: string | null = null,
   ) {
-    ensureCheckpointsDdl(this.executor.db);
-    this.executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+    ensureSnapshotSchema(executor);
     this.fallbackBlobDir = fallbackBlobDir;
   }
 
@@ -570,8 +574,10 @@ export function getSnapshotStore(
   if (!store) {
     store = new SnapshotStore(executor, fallbackBlobDir ?? null);
     snapshotStoreByExecutor.set(executor, store);
-  } else if (fallbackBlobDir !== undefined) {
-    store.setFallbackBlobDir(fallbackBlobDir);
+  } else {
+    // The instance owns the blob directory, but an outer rollback can undo its DDL.
+    ensureSnapshotSchema(executor);
+    if (fallbackBlobDir !== undefined) store.setFallbackBlobDir(fallbackBlobDir);
   }
   return store;
 }

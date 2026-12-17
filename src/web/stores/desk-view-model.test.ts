@@ -418,16 +418,16 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       selectedTopicId: "t-1",
     });
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_run_started",
-      evt: { threadId: "w-1", runId: "r-old", role: "coworker", topicId: "t-1" },
+      event: "desk.run_started",
+      data: { threadId: "w-1", runId: "r-old", role: "coworker", topicId: "t-1" },
     });
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_text_delta",
-      evt: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "old" },
+      event: "desk.text_delta",
+      data: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "old" },
     });
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_run_finished",
-      evt: {
+      event: "desk.run_finished",
+      data: {
         threadId: "w-1",
         runId: "r-old",
         role: "coworker",
@@ -437,23 +437,23 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       },
     });
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_run_started",
-      evt: { threadId: "w-1", runId: "r-new", role: "coworker", topicId: "t-1" },
+      event: "desk.run_started",
+      data: { threadId: "w-1", runId: "r-new", role: "coworker", topicId: "t-1" },
     });
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_text_delta",
-      evt: { threadId: "w-1", runId: "r-new", role: "coworker", delta: "first-turn" },
+      event: "desk.text_delta",
+      data: { threadId: "w-1", runId: "r-new", role: "coworker", delta: "first-turn" },
     });
     // Out-of-order stale delta ignored
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_text_delta",
-      evt: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "zombie" },
+      event: "desk.text_delta",
+      data: { threadId: "w-1", runId: "r-old", role: "coworker", delta: "zombie" },
     });
     expect(streamProj.liveStreams["w-1"]?.text).toBe("first-turn");
     // Multi-turn reset replaces prior turn draft cleanly
     streamProj = reduceDeskProjection(streamProj, {
-      type: "sse_text_delta",
-      evt: {
+      event: "desk.text_delta",
+      data: {
         threadId: "w-1",
         runId: "r-new",
         role: "coworker",
@@ -492,8 +492,8 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       selectedTopicId: "",
     });
     proj = reduceDeskProjection(proj, {
-      type: "sse_run_started",
-      evt: {
+      event: "desk.run_started",
+      data: {
         threadId: "secretary",
         runId: "run-fail-1",
         role: "secretary",
@@ -501,8 +501,8 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       },
     });
     proj = reduceDeskProjection(proj, {
-      type: "sse_text_delta",
-      evt: {
+      event: "desk.text_delta",
+      data: {
         threadId: "secretary",
         runId: "run-fail-1",
         role: "secretary",
@@ -514,7 +514,6 @@ describe("web/state/desk-view-model & projection reducers invariants", () => {
       threadId: "secretary",
       topicId: "",
       atStreamSeq: proj.nextStreamSeq,
-      isResync: false,
     };
     proj = reduceDeskProjection(proj, {
       type: "begin_session_sync",

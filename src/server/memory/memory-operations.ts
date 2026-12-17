@@ -30,7 +30,10 @@ import {
   toMemorySummaryItem,
 } from "./memory-types.js";
 
-function requireMemoryStore(ctx: DeskRuntimeContext): MemoryStore {
+type MemoryReader = Pick<DeskRuntimeContext, "store" | "memory">;
+type MemoryWriter = Pick<DeskRuntimeContext, "store" | "memory" | "globalMemoryDir" | "emitUpdate">;
+
+function requireMemoryStore(ctx: Pick<DeskRuntimeContext, "memory">): MemoryStore {
   if (!ctx.memory) {
     throw new Error("MemoryStore is not mounted on DeskRuntimeContext");
   }
@@ -84,7 +87,7 @@ export function evaluateMemoryRecordLivenessInTx(
   return decision;
 }
 
-export function resolveWorkerL1FromMemoryInTx(
+export function resolveWorkerL1MemoryInTx(
   store: SessionStore,
   memory: MemoryStore,
   input: {
@@ -190,7 +193,7 @@ const activeMirrorSyncs = new Set<string>();
 const pendingMirrorResyncs = new Set<string>();
 
 export function syncMirrorsForScope(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "memory" | "globalMemoryDir" | "store">,
   scope: MemoryScope,
   topicId: string | null | undefined,
 ): void {
@@ -290,7 +293,7 @@ function collectLiveVisibleSearchItemsInTx(
 }
 
 export function searchAgentMemoryOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryReader,
   input: {
     query: string;
     scope?: "all" | "global" | "topic";
@@ -349,7 +352,7 @@ export function searchAgentMemoryOp(
 }
 
 export function readAgentMemoryOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryReader,
   input: { id: string; actorTopicId?: string; executionRootDir?: string | null },
 ) {
   const mem = ctx.memory;
@@ -396,7 +399,7 @@ export function readAgentMemoryOp(
 }
 
 export function listMemoryOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryReader,
   filter?: {
     scope?: MemoryScope | "all";
     topicId?: string;
@@ -433,7 +436,7 @@ export function listMemoryOp(
 }
 
 export function createMemoryOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryWriter,
   body: DeskCreateMemoryBody,
 ): { status: 201; data: MemoryItem } | { status: 404; code: "topic_not_found" } {
   const mem = requireMemoryStore(ctx);
@@ -454,7 +457,7 @@ export function createMemoryOp(
 }
 
 export function updateMemoryOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryWriter,
   memoryId: string,
   patch: DeskUpdateMemoryBody,
 ): { status: 200; data: MemoryItem } | { status: 404; code: "memory_not_found" } {
@@ -474,7 +477,7 @@ export function updateMemoryOp(
 }
 
 export function deleteMemoryOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryWriter,
   memoryId: string,
 ): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
   const mem = requireMemoryStore(ctx);
@@ -489,7 +492,7 @@ export function deleteMemoryOp(
 }
 
 export function openMemoryMirrorOp(
-  ctx: DeskRuntimeContext,
+  ctx: Pick<DeskRuntimeContext, "store" | "memory" | "globalMemoryDir">,
   body: DeskOpenMemoryMirrorBody,
 ):
   | { status: 200; absPath: string; content: string }
@@ -519,7 +522,7 @@ export function openMemoryMirrorOp(
 }
 
 export function writeTopicRuleForWorkerOp(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryWriter,
   input: {
     readonly fence: EpochFenceToken;
     readonly topicId: string;
@@ -595,12 +598,4 @@ export function writeTopicRuleForWorkerOp(
     item: txRes.value.item,
     mirrorPath: ".desk/memory/RULES.md",
   };
-}
-
-export function resolveWorkerL1MemoryInTx(
-  store: SessionStore,
-  memory: MemoryStore,
-  input: Parameters<typeof resolveWorkerL1FromMemoryInTx>[2],
-) {
-  return resolveWorkerL1FromMemoryInTx(store, memory, input);
 }
