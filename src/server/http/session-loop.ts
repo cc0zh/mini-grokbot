@@ -8,26 +8,28 @@ import {
   type ToolExecutionMode,
 } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, StopReason } from "@earendil-works/pi-ai";
-import {
-  DESK_STEER_CLOSE_TAG,
-  DESK_STEER_OPEN_TAG,
-  type DeskBlockedToolAttempt,
-  type DeskToolActivityEvent,
-  escapePromptData,
-  type SessionActivityEvent,
-  type SessionActivityType,
-  type SessionProgressCause,
-} from "../../shared/domain.js";
+import type { DeskBlockedToolAttempt } from "../../shared/session-protocol.js";
 import {
   createTurnThinkSplitter,
   type LlmStreamRetryPolicy,
   wrapStreamFnWithTransientRetry,
 } from "../infra/llm-stream-retry.js";
+import {
+  DESK_STEER_CLOSE_TAG,
+  DESK_STEER_OPEN_TAG,
+  escapePromptData,
+} from "../infra/prompt-xml.js";
 import type { TurnTraceCollector } from "../infra/trace-store.js";
 import { hydrateUserMessageContent } from "../session/desk-context.js";
 import { formatToolDetail } from "../session/desk-formatters.js";
 import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
 import type { PromptVisionLookup } from "../session/replay-messages.js";
+import type {
+  DeskToolActivityEvent,
+  SessionActivityEvent,
+  SessionActivityType,
+  SessionProgressCause,
+} from "../session/session-types.js";
 import { extractToolGateDenialCode, type ToolGate } from "../tools/tool-gate.js";
 import type { ToolPolicyRegistryView } from "../tools/tool-spec.js";
 import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";

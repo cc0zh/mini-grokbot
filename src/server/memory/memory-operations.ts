@@ -1,32 +1,34 @@
 import { existsSync, readFileSync } from "node:fs";
-import type { EpochFenceToken } from "../../shared/domain.js";
-import {
-  type DeskCreateMemoryBody,
-  type DeskDeleteMemoryResponse,
-  type DeskListMemoryResponse,
-  type DeskOpenMemoryMirrorBody,
-  type DeskUpdateMemoryBody,
-  type MemoryCompactionWatermark,
-  type MemoryFileLivenessDecision,
-  type MemoryItem,
-  type MemoryKind,
-  type MemoryL1Candidate,
-  type MemoryScope,
-  type MemoryStatus,
-  type MemorySummaryItem,
-  memorySummaryItemSchema,
-  type SettledMainlineTurnSlice,
-  type StoredMemoryRecord,
-  toMemorySummaryItem,
-} from "../../shared/memory-schemas.js";
-import type { SessionKind } from "../../shared/session-state.js";
-import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
+import type {
+  DeskCreateMemoryBody,
+  DeskDeleteMemoryResponse,
+  DeskListMemoryResponse,
+  DeskOpenMemoryMirrorBody,
+  DeskUpdateMemoryBody,
+  MemoryItem,
+  MemoryKind,
+  MemoryScope,
+  MemoryStatus,
+} from "../../shared/memory-protocol.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import type { MemorySummaryItem } from "../infra/prompt-xml.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
 import type { MemoryStore } from "./memory.js";
 import { resolveMemoryMirrorPath } from "./memory-mirror.js";
 import { MemoryPolicy } from "./memory-policy.js";
+import {
+  type MemoryCompactionWatermark,
+  type MemoryFileLivenessDecision,
+  type MemoryL1Candidate,
+  memorySummaryItemSchema,
+  type SettledMainlineTurnSlice,
+  type StoredMemoryRecord,
+  toMemorySummaryItem,
+} from "./memory-types.js";
 
 function requireMemoryStore(ctx: DeskRuntimeContext): MemoryStore {
   if (!ctx.memory) {

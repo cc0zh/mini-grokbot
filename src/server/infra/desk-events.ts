@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { type DeskSseEvent, type DeskSseEventName, deskSseEvents } from "../../shared/domain.js";
+import {
+  type DeskSseEvent,
+  type DeskSseEventName,
+  deskSseEvents,
+} from "../../shared/session-protocol.js";
 import { startUnrefTimer } from "./timers.js";
 
 const KEEPALIVE_MS = 15_000;

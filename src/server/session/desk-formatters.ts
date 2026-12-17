@@ -1,4 +1,4 @@
-import { MAX_WORKER_RECEIPT_SUMMARY } from "../../shared/domain.js";
+import { MAX_WORKER_RECEIPT_SUMMARY } from "../../shared/session-protocol.js";
 import type { ToolDescriptor } from "../tools/tool-spec.js";
 
 export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {

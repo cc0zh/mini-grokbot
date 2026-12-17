@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
-import type { DeskCreateScheduleBody, DeskRunScheduleResponse } from "../../shared/desk-views.js";
-import type { AttentionItemType, Schedule, Topic } from "../../shared/domain.js";
-import type { DeskUpdateReason } from "../../shared/session-state.js";
-import type { WorkflowPresetId } from "../../shared/workflow-schemas.js";
+import type { AttentionItemType } from "../../shared/attention-protocol.js";
+import type {
+  DeskCreateScheduleBody,
+  DeskRunScheduleResponse,
+  Schedule,
+} from "../../shared/schedule-protocol.js";
+import type { DeskUpdateReason, Topic } from "../../shared/session-protocol.js";
+import type { WorkflowPresetId } from "../../shared/workflow-protocol.js";
 import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import type { MemoryStore } from "../memory/memory.js";
 import { dispatchWorker, isTopicFocusLeaseActive } from "../session/desk-actions.js";

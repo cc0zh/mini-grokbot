@@ -1,19 +1,17 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { type AgentType, agentTypeSchema } from "../../shared/agent-primitives.js";
-import type { StageLoopView } from "../../shared/desk-views.js";
-import { type Topic, workerReceiptSchema } from "../../shared/domain.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import {
-  type Checkpoint,
-  checkpointSchema,
-  type StageLoopCounts,
-  type StageLoopItem,
-  type StageLoopNode,
-  type StageLoopStatusBucket,
-  type StageSubagentMode,
-  type StageSubagentSummary,
-  type TaskMeta,
-} from "../../shared/workspace-schemas.js";
+import type {
+  StageLoopCounts,
+  StageLoopItem,
+  StageLoopNode,
+  StageLoopStatusBucket,
+  StageLoopView,
+  StageSubagentMode,
+  StageSubagentSummary,
+} from "../../shared/http.js";
+import { type TaskMeta, type Topic, workerReceiptSchema } from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import { type Checkpoint, checkpointSchema } from "../../shared/workspace-protocol.js";
 import { decodeText, stmt } from "../infra/sql-primitives.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { parseRawThreadMeta, parseTaskMetaFromThreadRow, topicFromRow } from "./row-mappers.js";

@@ -4,7 +4,7 @@ import type {
   DeskOpenMemoryMirrorResponse,
   DeskUpdateMemoryBody,
   MemoryItem,
-} from "../../shared/memory-schemas.js";
+} from "../../shared/memory-protocol.js";
 import type { DeskApi } from "./desk-api.js";
 import { createStoreCell, type StoreCell } from "./store-cell.js";
 

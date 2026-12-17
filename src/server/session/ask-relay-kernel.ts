@@ -1,5 +1,5 @@
-import type { AttentionItemType } from "../../shared/domain.js";
-import type { WorkerState } from "../../shared/session-state.js";
+import type { AttentionItemType } from "../../shared/attention-protocol.js";
+import type { WorkerState } from "../../shared/session-protocol.js";
 import { AttentionPolicy } from "./execution-policies.js";
 
 export type AskRelayWorkerPhase =

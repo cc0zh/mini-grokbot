@@ -1,8 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { WorkflowNode, WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { RewindCheckpointMode } from "../../shared/workspace-schemas.js";
+import type { WorkflowNode, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
 import type { DeskRewindPreview } from "../stores/desk-api.js";
 import type { CheckpointAnchorView } from "../stores/desk-view-model.js";
 import { stripInternalTaskJargon } from "../stores/parsers.js";

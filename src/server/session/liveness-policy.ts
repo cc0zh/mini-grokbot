@@ -1,13 +1,10 @@
-import {
-  CHAIN_TIMEOUT_MS,
-  DEFAULT_IDLE_MODEL_MS,
-  RUN_MAX_TIMEOUT_MS,
-  RUN_TIMEOUT_MS,
-  type SessionActivityKind,
-} from "../../shared/domain.js";
-import type { SessionKind } from "../../shared/session-state.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
+import type { SessionActivityKind } from "./session-types.js";
 
-export { DEFAULT_IDLE_MODEL_MS };
+export const DEFAULT_IDLE_MODEL_MS = 120_000;
+export const RUN_TIMEOUT_MS = 240_000;
+export const RUN_MAX_TIMEOUT_MS = 900_000;
+export const CHAIN_TIMEOUT_MS = 1_200_000;
 
 const DEFAULT_LIVENESS_TABLE = Object.freeze({
   idleWindowMs: Object.freeze({

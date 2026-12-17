@@ -7,7 +7,6 @@ import {
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
-
 export interface ParsedRasterHeader {
   readonly mimeType: RasterImageMimeType;
   readonly width: number;

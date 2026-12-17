@@ -13,14 +13,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
-import {
-  diffManifests,
-  type SnapshotRecord,
-  type WorkspaceManifest,
-  type WorkspaceManifestEntry,
-} from "../../shared/workspace-schemas.js";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
+import {
+  diffManifests,
+  type WorkspaceManifest,
+  type WorkspaceManifestEntry,
+} from "../infra/workspace-manifest.js";
 import type { ToolExecutionCapture } from "../session/receipt-schemas.js";
 import { SessionStore } from "../session/session-store.js";
 import {
@@ -30,6 +29,7 @@ import {
   rollForwardRewindJournals,
 } from "./checkpoints.js";
 import { getSnapshotStore, SnapshotStore } from "./snapshot-store.js";
+import type { SnapshotRecord } from "./snapshot-types.js";
 import {
   computeManifestTreeSha256,
   listWorkspaceTree,

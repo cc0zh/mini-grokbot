@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
-  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
-  MAX_MEMORY_SUMMARY_CHARS,
-  type StoredMemoryRecord,
-} from "../../shared/memory-schemas.js";
+import { MAX_MEMORY_SUMMARY_CHARS } from "../../shared/memory-protocol.js";
 import {
   computeTombstoneFingerprint,
   evaluateCompactionBatch,
@@ -12,6 +7,11 @@ import {
   normalizeCompactionKeywords,
 } from "./memory-compaction-policy.js";
 import { MemoryPolicy } from "./memory-policy.js";
+import {
+  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  type StoredMemoryRecord,
+} from "./memory-types.js";
 
 function makeStoredRecord(overrides: {
   id: string;

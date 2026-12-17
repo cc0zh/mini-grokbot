@@ -1,6 +1,6 @@
-import type { UserMessage } from "../../shared/domain.js";
+import type { DeskTurnToolReceipt } from "../../shared/http.js";
+import type { UserMessage } from "../../shared/session-protocol.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import type { DeskTurnToolReceipt } from "../../shared/workspace-schemas.js";
 import {
   normalizeMarkdownTables,
   transformLinesOutsideFences,

@@ -8,7 +8,6 @@ import {
   type WorkflowBlueprint,
   type WorkflowEdge,
   type WorkflowForkBranch,
-  type WorkflowJoinBranchResult,
   type WorkflowJoinMode,
   type WorkflowJoinNode,
   type WorkflowNode,
@@ -17,15 +16,15 @@ import {
   type WorkflowVerifyGateNode,
   type WorkflowVerifyGateOnFail,
   type WorkflowVerifyGatePredicate,
-  type WorkflowVerifyGateReceiptInput,
   workflowBlueprintSchema,
-} from "../../shared/workflow-schemas.js";
-import type { WorkspaceManifest, WorkspaceManifestEntry } from "../../shared/workspace-schemas.js";
+} from "../../shared/workflow-protocol.js";
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
+import type { WorkspaceManifest, WorkspaceManifestEntry } from "../infra/workspace-manifest.js";
 import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
 import { WORKFLOW_PRESETS } from "./workflow-presets.js";
+import type { WorkflowJoinBranchResult, WorkflowVerifyGateReceiptInput } from "./workflow-types.js";
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||

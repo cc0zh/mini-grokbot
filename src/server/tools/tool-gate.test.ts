@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS, TESTER_DEFAULT_WRITE_SCOPE } from "../../shared/agent-primitives.js";
+import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
+import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { WORKFLOW_PRESETS } from "../workflow/workflow-presets.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import {

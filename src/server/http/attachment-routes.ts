@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import type { z } from "zod";
-import { MAX_IMAGE_BASE64_CHARS } from "../../shared/attachment-schemas.js";
+export const MAX_IMAGE_BASE64_CHARS = 4_718_592;
+
 import { httpEndpoints } from "../../shared/http.js";
 import type { AttachmentCasPort } from "../infra/attachment-cas.js";
 import { ImagePolicy } from "../infra/image-policy.js";

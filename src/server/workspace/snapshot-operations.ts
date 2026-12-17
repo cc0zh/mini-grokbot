@@ -1,22 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
-import type { Topic } from "../../shared/domain.js";
-import type { ForkPromoteStrategy } from "../../shared/session-state.js";
+import type {
+  AgentType,
+  CapabilityPackId,
+  SnapshotSandboxMode,
+} from "../../shared/agent-primitives.js";
+import type { Topic } from "../../shared/session-protocol.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import type {
   Checkpoint,
   CheckpointFileChange,
-  CowReadonlyMount,
-  SnapshotConflictEntry,
-  SnapshotConflictReason,
-  SnapshotReadSet,
-  SnapshotRecord,
-  SnapshotSandboxMode,
+  ForkPromoteStrategy,
   SnapshotStatus,
+} from "../../shared/workspace-protocol.js";
+import type {
+  CowReadonlyMount,
+  SnapshotReadSet,
   WorkspaceManifest,
-} from "../../shared/workspace-schemas.js";
+} from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import {
@@ -26,6 +28,11 @@ import {
 } from "./checkpoints.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
 import type { SnapshotStore } from "./snapshot-store.js";
+import type {
+  SnapshotConflictEntry,
+  SnapshotConflictReason,
+  SnapshotRecord,
+} from "./snapshot-types.js";
 import { scanWorkspaceManifest } from "./workspace-fs.js";
 import {
   materializeCowSandbox,

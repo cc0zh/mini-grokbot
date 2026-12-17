@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { MemoryItem, MemoryMirrorFile, MemoryScope } from "../../shared/memory-schemas.js";
-
+import type { MemoryItem, MemoryMirrorFile, MemoryScope } from "../../shared/memory-protocol.js";
 export const READONLY_MIRROR_BANNER =
   "<!-- 自动生成的只读镜像，请勿直接编辑，修改请使用工作台记忆抽屉 -->";
 

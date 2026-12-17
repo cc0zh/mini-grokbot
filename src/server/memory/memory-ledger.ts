@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { MemoryScope } from "../../shared/memory-protocol.js";
+import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
+import { canonicalTombstoneSeed } from "../infra/text-tokenizer.js";
+import { parseTaskMetaFromThreadRow } from "../session/row-mappers.js";
 import {
   type MemoryCompactionBatchRecord,
   type MemoryCompactionDeadLetterRecord,
@@ -7,14 +11,10 @@ import {
   type MemoryCompactionWatermark,
   type MemoryFunnelReport,
   type MemoryFunnelStats,
-  type MemoryScope,
   memoryCompactionDeadLetterSchema,
   memoryCompactionPriorRecordSchema,
   type SettledMainlineTurnSlice,
-} from "../../shared/memory-schemas.js";
-import { decodeText, encodeText, nowIso, type Row, stmt } from "../infra/sql-primitives.js";
-import { canonicalTombstoneSeed } from "../infra/text-tokenizer.js";
-import { parseTaskMetaFromThreadRow } from "../session/row-mappers.js";
+} from "./memory-types.js";
 
 export function hashMemoryTombstoneFingerprint(summary: string, detail = ""): string {
   return createHash("sha256")

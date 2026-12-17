@@ -1,5 +1,5 @@
 import type { AgentType } from "../../shared/agent-primitives.js";
-import type { VerificationStatus, WorkerReceiptStatus } from "../../shared/session-state.js";
+import type { VerificationStatus, WorkerReceiptStatus } from "../../shared/session-protocol.js";
 import {
   classifyVerificationCommand,
   type FailureVerificationEvidenceInput,

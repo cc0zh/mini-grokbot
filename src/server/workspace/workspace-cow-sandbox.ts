@@ -18,7 +18,8 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import type { CowReadonlyMount, CowSandboxInfo } from "../../shared/workspace-schemas.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
+import type { CowSandboxInfo } from "./snapshot-types.js";
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";
 
 const LINKED_DEP_DIRS = ["node_modules", ".venv"] as const;

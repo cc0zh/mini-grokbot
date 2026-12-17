@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import { type Api, createModels, createProvider, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import type { DeskQueuedUpdate } from "../../shared/domain.js";
 import { resolveLlmStreamRetryPolicyFromEnv } from "../infra/llm-stream-retry.js";
 import { DEFAULT_CONTEXT_WINDOW, resolveModelConfig } from "../infra/model-config.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { ExternalTapeResolver, TurnTraceCollector } from "../infra/trace-store.js";
 import { MemoryCompactionPrompt } from "../memory/memory-compaction-policy.js";
 import {

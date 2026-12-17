@@ -13,12 +13,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { MemoryFileState } from "../../shared/memory-schemas.js";
 import {
   normalizeWorkspaceRelPath,
   type SafeWorkspaceRelPath,
 } from "../../shared/workspace-path.js";
-import type { WorkspaceEntry, WorkspacePreview } from "../../shared/workspace-schemas.js";
+import type { WorkspaceEntry, WorkspacePreview } from "../../shared/workspace-protocol.js";
+import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-output.js";
 import { parseDelimitedRows } from "./workspace-browse.js";
 import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";

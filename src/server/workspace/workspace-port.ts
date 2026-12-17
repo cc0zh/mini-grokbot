@@ -1,4 +1,4 @@
-import type { CowReadonlyMount } from "../../shared/workspace-schemas.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import type { EditProjectFileInput } from "./workspace-edit-types.js";
 
 export interface WorkspaceToolHooks {

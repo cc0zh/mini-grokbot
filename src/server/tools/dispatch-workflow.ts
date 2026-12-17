@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { skillNameListSchema } from "../../shared/skill-schemas.js";
+import { skillNameListSchema } from "../../shared/skill-protocol.js";
 import {
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   workflowBlueprintSchema,
   workflowPresetIdSchema,
-} from "../../shared/workflow-schemas.js";
+} from "../../shared/workflow-protocol.js";
 import { defineHandlerTool } from "./define-tool.js";
 
 const dispatchWorkflowSchema = z.strictObject({

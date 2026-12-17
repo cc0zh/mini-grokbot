@@ -1,13 +1,13 @@
 import type {
-  ApprovalDispatchPayload,
   AttentionItem,
-  DeskResolveAttentionResponse,
-} from "../../shared/domain.js";
-import type { DeskResolveAttentionDecision } from "../../shared/session-state.js";
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { DeskResolveAttentionResponse } from "../../shared/http.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { DispatchWorkerResult } from "./driver-port.js";
 import { canResumeHumanDecisionInTx } from "./receipt-and-ask-ops.js";
+import type { ApprovalDispatchPayload } from "./session-types.js";
 import { settleHumanAttentionAskRelayInTx } from "./worker-lifecycle.js";
 
 type ResolveAttentionResult =

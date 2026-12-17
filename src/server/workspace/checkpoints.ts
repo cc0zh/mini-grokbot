@@ -11,20 +11,20 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { deskRewindCheckpointPreviewSchema } from "../../shared/domain.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import {
   type Checkpoint,
   type CheckpointFileChange,
   type CheckpointKind,
   checkpointSchema,
-  diffManifests,
+  deskRewindCheckpointPreviewSchema,
   type FileExplainEntry,
   fileExplainEntrySchema,
   type RewindThreadCut,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/workspace-protocol.js";
 import { decodeText, encodeText, stmt } from "../infra/sql-primitives.js";
 import { getSqliteExecutor, registerSchemaDdl } from "../infra/sqlite-executor.js";
+import { diffManifests } from "../infra/workspace-manifest.js";
 import { listWorkerThreadIdsByTopic } from "../session/mailbox-store.js";
 import { getTaskMeta, isMessageExcludedByRewind } from "../session/task-meta.js";
 import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";

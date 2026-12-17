@@ -12,7 +12,7 @@ import {
   deskScheduleActions,
   httpEndpoints,
 } from "../../shared/http.js";
-import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-schemas.js";
+import type { MemoryKind, MemoryScope, MemoryStatus } from "../../shared/memory-protocol.js";
 import { createAttachmentCasStore } from "../infra/attachment-cas.js";
 import { EventCursorResetError } from "../infra/desk-events.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";

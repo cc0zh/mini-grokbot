@@ -1,9 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import type { Message } from "../../shared/domain.js";
-import type { RunFailure } from "../../shared/session-state.js";
-import type { StageSubagentSummary } from "../../shared/workspace-schemas.js";
+import type { StageSubagentSummary } from "../../shared/http.js";
+import type { Message, RunFailure } from "../../shared/session-protocol.js";
 import {
   type FoldedEnvelope,
   formatToolReceiptDisplay,

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { EpochFenceToken, Topic, WorkerSession } from "../../shared/domain.js";
-import type { SessionKind } from "../../shared/session-state.js";
+import type { SessionKind, Topic, WorkerSession } from "../../shared/session-protocol.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import {
   type AskRelayState,
   decideAskRoute,

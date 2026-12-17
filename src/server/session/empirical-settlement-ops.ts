@@ -3,8 +3,8 @@ import {
   type WorkerReceipt,
   type WorkerSession,
   workerReceiptSchema,
-} from "../../shared/domain.js";
-import { diffManifests } from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import { diffManifests } from "../infra/workspace-manifest.js";
 import { isFileWriteTool, isTreeHashExecTool } from "../tools/tool-spec.js";
 import {
   computeManifestTreeSha256,

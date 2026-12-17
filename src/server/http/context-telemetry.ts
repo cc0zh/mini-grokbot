@@ -1,13 +1,14 @@
-import { CAPABILITY_PACK_CATALOG } from "../../shared/agent-primitives.js";
-import { estimateTextTokens, type Message } from "../../shared/domain.js";
-import type { MemoryItem } from "../../shared/memory-schemas.js";
 import {
   type ContextPeerSession,
   type ContextSegment,
   type ContextSegmentDetail,
   type DeskContextTelemetry,
   deskContextTelemetrySchema,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/http.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { Message } from "../../shared/session-protocol.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
+import { CAPABILITY_PACK_CATALOG } from "../infra/agent-catalog.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../infra/model-config.js";
 import { CompactionPolicy } from "../session/content-policies.js";
 import { assemblePromptEnvelope, SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";

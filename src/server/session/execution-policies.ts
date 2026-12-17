@@ -1,12 +1,16 @@
+import type { AttentionItemType } from "../../shared/attention-protocol.js";
+import type {
+  RunFailure,
+  SessionKind,
+  WorkerReceiptStatus,
+} from "../../shared/session-protocol.js";
 import type {
   ApprovalDispatchPayload,
-  AttentionItemType,
   AttentionPayloadMap,
   NeedDecisionPayload,
   ReadyForReviewPayload,
   StalledOrErrorPayload,
-} from "../../shared/domain.js";
-import type { RunFailure, SessionKind, WorkerReceiptStatus } from "../../shared/session-state.js";
+} from "./session-types.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. FailurePolicy                                                           */

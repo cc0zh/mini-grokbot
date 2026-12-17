@@ -9,13 +9,12 @@ import {
   type DeskSnapshotFileDiffResponse,
   deskSnapshotFileDiffResponseSchema,
   type SnapshotDiffChangeKind,
-  type SnapshotRecord,
   type SnapshotVerifyReceiptExcerpt,
-  snapshotRecordSchema,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/workspace-protocol.js";
 import { decodeText, type Row, stmt } from "../infra/sql-primitives.js";
 import { ReceiptStore } from "../session/receipt-store.js";
 import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-output.js";
+import { type SnapshotRecord, snapshotRecordSchema } from "./snapshot-types.js";
 import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";
 
 export const snapshotFromRow = (row: Row): SnapshotRecord =>

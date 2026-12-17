@@ -1,6 +1,6 @@
-import type { AgentType } from "../../shared/agent-primitives.js";
-import { escapeXmlAttr, type Topic, type WorkerSession } from "../../shared/domain.js";
-import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import type { AgentType, SnapshotSandboxMode } from "../../shared/agent-primitives.js";
+import type { Topic, WorkerSession } from "../../shared/session-protocol.js";
+import { escapeXmlAttr } from "../infra/prompt-xml.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { StoredParentNoticeItem } from "./mailbox-store.js";

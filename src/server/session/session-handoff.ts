@@ -1,11 +1,8 @@
-import {
-  type AttentionItem,
-  estimateMessageListTokens,
-  estimateTextTokens,
-  type Message,
-} from "../../shared/domain.js";
-import type { SessionKind } from "../../shared/session-state.js";
-import type { SessionHandoffResult } from "../../shared/workspace-schemas.js";
+import type { AttentionItem } from "../../shared/attention-protocol.js";
+import type { SessionHandoffResult } from "../../shared/http.js";
+import type { Message, SessionKind } from "../../shared/session-protocol.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
+import { estimateMessageListTokens } from "../infra/prompt-xml.js";
 import type { MemoryStore } from "../memory/memory.js";
 import { isFileTargetTool, isTreeHashExecTool } from "../tools/tool-spec.js";
 import { CompactionPolicy } from "./content-policies.js";

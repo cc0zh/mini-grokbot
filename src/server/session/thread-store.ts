@@ -3,17 +3,15 @@ import type { DatabaseSync } from "node:sqlite";
 import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
 import {
   type SecretarySession,
+  type SessionKind,
   secretarySessionSchema,
+  sessionKindSchema,
   type WorkerReceipt,
   type WorkerSession,
+  type WorkerState,
   workerReceiptSchema,
   workerSessionSchema,
-} from "../../shared/domain.js";
-import {
-  type SessionKind,
-  sessionKindSchema,
-  type WorkerState,
-} from "../../shared/session-state.js";
+} from "../../shared/session-protocol.js";
 import { encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
 import { secretaryFromRow, workerFromRow } from "./row-mappers.js";
 

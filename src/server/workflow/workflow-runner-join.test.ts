@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import type { WorkflowBlueprint } from "../../shared/workflow-schemas.js";
+import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
@@ -1566,7 +1566,6 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
   });
 });
 
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
 import { selectTopicWorkflowSummaries } from "../session/desk-actions.js";
 import { buildSituationXml } from "../session/desk-prompt-parts.js";
 import type {

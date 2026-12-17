@@ -1,14 +1,15 @@
-import { MAX_ACTIVE_COWORKERS } from "../../shared/agent-primitives.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { Message } from "../../shared/session-protocol.js";
+import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import {
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
   type DeskQueuedUpdate,
   escapePromptData,
   escapeXmlAttr,
-  type Message,
+  type MemorySummaryItem,
   wrapUntrustedContent,
-} from "../../shared/domain.js";
-import type { MemoryItem, MemorySummaryItem } from "../../shared/memory-schemas.js";
+} from "../infra/prompt-xml.js";
 import type { DeskSituationSnapshot } from "./driver-port.js";
 import type { StaleReadNotice } from "./receipt-schemas.js";
 

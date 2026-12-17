@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { CowReadonlyMount } from "../../shared/workspace-schemas.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import { isPathInsideExecRoot } from "./project-exec-guard.js";
 
 export { isPathInsideExecRoot };

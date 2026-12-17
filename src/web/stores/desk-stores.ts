@@ -1,9 +1,17 @@
 import { createContext, useContext } from "react";
-import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/desk-views.js";
-import type { AttentionItem, DeskWorkerSummary } from "../../shared/domain.js";
-import type { DeskResolveAttentionDecision } from "../../shared/session-state.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { DeskContextTelemetry, RewindCheckpointMode } from "../../shared/workspace-schemas.js";
+import type {
+  AttentionItem,
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type {
+  DeskContextTelemetry,
+  DeskSessionSnapshot,
+  DeskSnapshot,
+  DeskTopicView,
+} from "../../shared/http.js";
+import type { DeskWorkerSummary } from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
 import type { SelectionQuoteDraft } from "../ui/selection-quote-popover.js";
 import { createDeskApi, DeskHttpError } from "./desk-api.js";
 import {

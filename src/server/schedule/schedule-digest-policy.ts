@@ -1,6 +1,6 @@
-import type { AttentionItemType, ScheduleKind, ScheduleStatus } from "../../shared/domain.js";
-import type { WorkerState } from "../../shared/session-state.js";
-
+import type { AttentionItemType } from "../../shared/attention-protocol.js";
+import type { ScheduleKind, ScheduleStatus } from "../../shared/schedule-protocol.js";
+import type { WorkerState } from "../../shared/session-protocol.js";
 export interface ScheduleDigestPolicyInput {
   readonly schedule: {
     readonly topicId: string;

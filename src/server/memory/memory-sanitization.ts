@@ -1,8 +1,8 @@
+import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import {
   MEMORY_FILE_SOFT_DIRTY_NOTICE,
   type MemoryCompactionCandidateInput,
-} from "../../shared/memory-schemas.js";
-import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
+} from "./memory-types.js";
 
 const ECHO_BLOCK_PATTERNS: readonly RegExp[] = [
   /<hard-rules\b[^>]*>[\s\S]*?<\/hard-rules>/gi,

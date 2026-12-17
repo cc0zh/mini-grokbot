@@ -1,12 +1,11 @@
 import { createHash } from "node:crypto";
-import {
-  type AgentType,
-  type CapabilityPackId,
-  MAX_CALLER_DEPTH,
-  TESTER_DEFAULT_WRITE_SCOPE,
+import type {
+  AgentType,
+  CapabilityPackId,
+  SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
-import type { SessionKind } from "../../shared/session-state.js";
-import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
+import { MAX_CALLER_DEPTH, TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
 import type { ToolDescriptor, ToolPolicyRegistryView, ToolRiskKind } from "./tool-spec.js";

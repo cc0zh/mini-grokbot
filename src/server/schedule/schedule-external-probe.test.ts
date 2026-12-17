@@ -2,7 +2,8 @@ import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import type { Schedule, Topic } from "../../shared/domain.js";
+import type { Schedule } from "../../shared/schedule-protocol.js";
+import type { Topic } from "../../shared/session-protocol.js";
 import { createHttpScheduleExternalProbe } from "./schedule-external-probe.js";
 
 async function closeServer(srv: Server): Promise<void> {

@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { z } from "zod";
-import type { CowReadonlyMount } from "../../shared/workspace-schemas.js";
 import type { AttachmentCasPort } from "../infra/attachment-cas.js";
 import { ImagePolicy } from "../infra/image-policy.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import { runProjectScript, spawnSafeChild } from "../tools/project-exec.js";
 import { resolveVerifiedCowSandboxMounts } from "../workspace/workspace-cow-sandbox.js";
 import type { EditProjectFileInput } from "../workspace/workspace-edit-types.js";

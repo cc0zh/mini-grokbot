@@ -3,8 +3,7 @@ import type {
   WorkflowNode,
   WorkflowNodeRuntimeState,
   WorkflowNodeStatus,
-} from "../../shared/workflow-schemas.js";
-
+} from "../../shared/workflow-protocol.js";
 export interface WorkflowRuntimeLike {
   readonly blueprint: WorkflowBlueprint;
   readonly nodeStates: Readonly<Record<string, WorkflowNodeRuntimeState>>;

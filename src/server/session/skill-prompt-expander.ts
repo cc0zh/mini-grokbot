@@ -1,6 +1,5 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import type { DiscoveredSkillMeta } from "../../shared/skill-schemas.js";
-import { SkillPolicy } from "./skill-policy.js";
+import { type DiscoveredSkillMeta, SkillPolicy } from "./skill-policy.js";
 import { isStrictlyInsideDir } from "./skill-tools.js";
 
 function indexLoadedSkills(

@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { scheduleKindSchema } from "../../shared/domain.js";
-import { workflowPresetIdSchema } from "../../shared/workflow-schemas.js";
+import { scheduleKindSchema } from "../../shared/schedule-protocol.js";
+import { workflowPresetIdSchema } from "../../shared/workflow-protocol.js";
 import { defineHandlerTool } from "./define-tool.js";
 
 export const manageScheduleTool = defineHandlerTool({

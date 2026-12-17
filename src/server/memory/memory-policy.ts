@@ -1,24 +1,16 @@
-import { escapePromptData, escapeXmlAttr, utf8ByteLength } from "../../shared/domain.js";
-import {
-  DEFAULT_COMPACTION_WATERMARK_TURNS,
-  DEFAULT_L1_MEMORY_BUDGET_BYTES,
-  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
-  MAX_L1_MEMORY_BUDGET_BYTES,
-  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
-  MEMORY_FILE_SOFT_DIRTY_NOTICE,
-  type MemoryFileLivenessDecision,
-  type MemoryFileState,
-  type MemoryL1Candidate,
-  type MemorySearchCandidate,
-  type MemorySummaryItem,
-  MIN_L1_MEMORY_BUDGET_BYTES,
-} from "../../shared/memory-schemas.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
+import {
+  escapePromptData,
+  escapeXmlAttr,
+  type MemorySummaryItem,
+  utf8ByteLength,
+} from "../infra/prompt-xml.js";
 import {
   buildFtsMatchQuery,
   tokenizeMemoryText,
   tokenizeToFtsColumn,
 } from "../infra/text-tokenizer.js";
+import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import {
   computeTombstoneFingerprint,
   evaluateCompactionBatch,
@@ -34,6 +26,18 @@ import {
   redactMemorySecrets,
   stripMemoryEchoBlocks,
 } from "./memory-sanitization.js";
+import {
+  DEFAULT_COMPACTION_WATERMARK_TURNS,
+  DEFAULT_L1_MEMORY_BUDGET_BYTES,
+  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
+  MAX_L1_MEMORY_BUDGET_BYTES,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  MEMORY_FILE_SOFT_DIRTY_NOTICE,
+  type MemoryFileLivenessDecision,
+  type MemoryL1Candidate,
+  type MemorySearchCandidate,
+  MIN_L1_MEMORY_BUDGET_BYTES,
+} from "./memory-types.js";
 
 export { buildFtsMatchQuery, computeTombstoneFingerprint, tokenizeMemoryText, tokenizeToFtsColumn };
 

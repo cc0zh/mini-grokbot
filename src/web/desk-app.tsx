@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo } from "react";
-import type { DeskTopicView } from "../shared/desk-views.js";
-import type { Schedule } from "../shared/domain.js";
+import type { DeskTopicView } from "../shared/http.js";
+import type { Schedule } from "../shared/schedule-protocol.js";
 import { ContextInspector } from "./desk/ContextInspector.js";
 import { DeskComposer } from "./desk/DeskComposer.js";
 import { DeskTopbar } from "./desk/DeskTopbar.js";

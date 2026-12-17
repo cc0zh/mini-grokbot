@@ -1,16 +1,17 @@
+import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
-  DeskQueuedUpdate,
-  DeskToolActivityEvent,
-  EpochFenceToken,
   Message,
+  RunOwnerKind,
+  SessionKind,
   Topic,
   WorkerReceipt,
   WorkerSession,
-} from "../../shared/domain.js";
-import type { MemoryItem } from "../../shared/memory-schemas.js";
-import type { RunOwnerKind, SessionKind } from "../../shared/session-state.js";
-import type { CowReadonlyMount, SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
 import type { DeskSseDataMap } from "../infra/desk-events.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import { isScriptExecTool } from "../tools/tool-spec.js";
 import type { WorkspaceManifestEntry } from "../workspace/workspace-fs.js";
 import { ReceiptSynthesisPolicy } from "./content-policies.js";
@@ -66,6 +67,7 @@ import {
   prepareTaskCompletionCheckpoint,
 } from "./session-checkpoint.js";
 import type { SessionStore } from "./session-store.js";
+import type { DeskToolActivityEvent } from "./session-types.js";
 import { SkillPolicy } from "./skill-policy.js";
 import { isMessageExcludedByRewind } from "./task-meta.js";
 import { TodoPolicy } from "./todo-policy.js";

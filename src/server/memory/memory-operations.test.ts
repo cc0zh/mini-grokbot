@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { mintEpochFenceToken } from "../../shared/domain.js";
+import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { memoryReadTool } from "../tools/memory-read.js";
 import { memoryRuleWriteTool } from "../tools/memory-rule-write.js";
 import { memorySearchTool } from "../tools/memory-search.js";

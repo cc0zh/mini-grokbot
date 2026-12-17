@@ -1,4 +1,4 @@
-import type { Topic, WorkerSession } from "../../shared/domain.js";
+import type { Topic, WorkerSession } from "../../shared/session-protocol.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
 import type {

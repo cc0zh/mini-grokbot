@@ -1,9 +1,5 @@
-import {
-  type AgentType,
-  type CapabilityPackId,
-  MAX_CALLER_DEPTH,
-} from "../../shared/agent-primitives.js";
-
+import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
+import { MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
 export type ToolRiskKind = "read" | "control" | "write";
 export type ToolExecutionConcurrency = "sequential" | "parallel";
 export type ControlPlaneToolGroup = "control" | "shared";

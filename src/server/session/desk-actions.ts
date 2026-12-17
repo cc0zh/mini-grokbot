@@ -1,24 +1,20 @@
+import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
+import type { AttentionItem } from "../../shared/attention-protocol.js";
 import {
-  type AgentType,
-  type CapabilityPackId,
-  MAX_ACTIVE_COWORKERS,
-} from "../../shared/agent-primitives.js";
-import {
-  type ApprovalDispatchPayload,
-  type AttentionItem,
-  type EpochFenceToken,
-  mintEpochFenceToken,
+  type MessageSenderKind,
+  type TaskLifecycleMode,
   type Topic,
-  type TopicWorkflowSummaryItem,
   type WorkerReceipt,
   type WorkerSession,
+  type WorkerState,
   workerReceiptSchema,
-} from "../../shared/domain.js";
-import type { MessageSenderKind, WorkerState } from "../../shared/session-state.js";
-import type { WorkflowRunRecord, WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { TaskLifecycleMode } from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
+import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
+import type { WorkflowRunRecord } from "../workflow/workflow-types.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "./driver-port.js";
@@ -29,6 +25,7 @@ import {
 } from "./execution-policies.js";
 import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
 import type { SessionStore } from "./session-store.js";
+import type { ApprovalDispatchPayload, TopicWorkflowSummaryItem } from "./session-types.js";
 import {
   dismissWorkerAttentionTypesInTx,
   stopWorkerLifecycleOp,

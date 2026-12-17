@@ -1,13 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { DeskTopicView } from "../../shared/desk-views.js";
+import type { DeskTopicView } from "../../shared/http.js";
 import type {
   DeskOpenMemoryMirrorBody,
   MemoryItem,
   MemoryKind,
   MemoryScope,
-} from "../../shared/memory-schemas.js";
+} from "../../shared/memory-protocol.js";
 import { useDeskStores, useMemorySlice, useSessionSlice } from "../stores/desk-stores.js";
 import { Button } from "../ui/button.js";
 import { Checkbox } from "../ui/checkbox.js";

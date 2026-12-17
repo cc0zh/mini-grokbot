@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import type { deskRewindCheckpointPreviewSchema } from "../../shared/domain.js";
 import type {
   Checkpoint,
+  deskRewindCheckpointPreviewSchema,
   FileExplainEntry,
   RewindCheckpointMode,
-  SnapshotRecord,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/workspace-protocol.js";
 import {
   getSqliteExecutor,
   type SqliteExecutor,
@@ -63,6 +62,7 @@ import {
   teardownSandboxDirsSafe,
 } from "./snapshot-operations.js";
 import { getSnapshotStore, type SnapshotStore } from "./snapshot-store.js";
+import type { SnapshotRecord } from "./snapshot-types.js";
 import { evaluateAndRunVerifyGate } from "./verify-gate-runner.js";
 import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";
 

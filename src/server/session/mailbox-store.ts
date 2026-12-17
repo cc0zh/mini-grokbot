@@ -1,12 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  DeskQueuedUpdate,
-  DeskSendMessageResponse,
-  UserMessage,
-} from "../../shared/domain.js";
-import type { WorkerAskRelayStatus } from "../../shared/session-state.js";
+import type { DeskSendMessageResponse } from "../../shared/http.js";
+import type { UserMessage } from "../../shared/session-protocol.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
+import type { WorkerAskRelayStatus } from "./session-types.js";
 import { threadMutations } from "./thread-store.js";
 
 export interface QueuedHumanTurnItem {

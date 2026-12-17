@@ -1,4 +1,5 @@
-import { type DeskQueuedUpdate, workerReceiptSchema } from "../../shared/domain.js";
+import { workerReceiptSchema } from "../../shared/session-protocol.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
 

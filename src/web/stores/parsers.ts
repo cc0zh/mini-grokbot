@@ -3,9 +3,8 @@ import {
   MAX_MESSAGE_ATTACHMENTS,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
-import { DESK_DISPATCH_END_MARKER, DESK_DISPATCH_MARKER } from "../../shared/domain.js";
-import type { WorkspaceEntry } from "../../shared/workspace-schemas.js";
-
+import { DESK_DISPATCH_END_MARKER, DESK_DISPATCH_MARKER } from "../../shared/session-protocol.js";
+import type { WorkspaceEntry } from "../../shared/workspace-protocol.js";
 export type ThemeMode = "light" | "dark" | "system";
 export type InspectorTab = "files" | "memory";
 

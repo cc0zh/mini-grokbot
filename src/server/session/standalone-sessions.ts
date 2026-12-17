@@ -1,8 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AgentType } from "../../shared/agent-primitives.js";
-import type { Message, WorkerReceipt } from "../../shared/domain.js";
-import type { FrozenSessionL1Memory } from "../../shared/memory-schemas.js";
-import type { SessionKind, WorkerState } from "../../shared/session-state.js";
+import type {
+  Message,
+  SessionKind,
+  WorkerReceipt,
+  WorkerState,
+} from "../../shared/session-protocol.js";
+import type { FrozenSessionL1Memory } from "../infra/prompt-xml.js";
 import { decodeText, type Row, stmt } from "../infra/sql-primitives.js";
 import type { TraceSeedThread } from "../infra/trace-store.js";
 import type { InheritedFileReadBaseline } from "./receipt-schemas.js";

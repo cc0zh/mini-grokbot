@@ -1,12 +1,13 @@
 import {
-  estimateTextTokens,
   MAX_WORKER_RECEIPT_SUMMARY,
+  type VerificationStatus,
   type WorkerReceipt,
   workerReceiptSchema,
-} from "../../shared/domain.js";
-import type { SessionLoopTerminalStatus, VerificationStatus } from "../../shared/session-state.js";
-import type { RewindCheckpointMode } from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
+import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
 import type { DispatchedWorkerRecord, EmpiricalTurnEvidence } from "./receipt-schemas.js";
+import type { SessionLoopTerminalStatus } from "./session-types.js";
 
 /* -------------------------------------------------------------------------- */
 /* 1. RewindPolicy                                                            */

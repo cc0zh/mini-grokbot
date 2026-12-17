@@ -8,12 +8,11 @@ import {
   type WorkflowLoopEdge,
   type WorkflowNextEdge,
   type WorkflowNode,
-  type WorkflowValidationError,
-  type WorkflowValidationResult,
   type WorkflowVerifyGateNode,
-} from "../../shared/workflow-schemas.js";
+} from "../../shared/workflow-protocol.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
+import type { WorkflowValidationError, WorkflowValidationResult } from "./workflow-types.js";
 import { validateBlueprintAgentAndSandboxConstraints } from "./workflow-yaml.js";
 
 function pushAdj(map: Map<string, string[]>, from: string, to: string): void {

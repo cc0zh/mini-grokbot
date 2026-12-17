@@ -1,6 +1,7 @@
-import type { DeskQueuedUpdate, WorkerSession } from "../../shared/domain.js";
-import type { SnapshotRecord } from "../../shared/workspace-schemas.js";
+import type { WorkerSession } from "../../shared/session-protocol.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
+import type { SnapshotRecord } from "../workspace/snapshot-types.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { AwaitedSubagentStatus, SpawnSubagentResult } from "./receipt-schemas.js";
 import {

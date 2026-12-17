@@ -1,23 +1,20 @@
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentType } from "../../shared/agent-primitives.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
 import type {
   DeskBlockedToolAttempt,
-  DeskQueuedUpdate,
   Message,
   RawLlmUsage,
-  Topic,
-  WorkerReceipt,
-} from "../../shared/domain.js";
-import type { MemoryItem } from "../../shared/memory-schemas.js";
-import type {
   RunFailure,
   RunOwnerKind,
   SessionKind,
+  TaskMeta,
+  Topic,
+  WorkerReceipt,
   WorkerState,
-} from "../../shared/session-state.js";
-import type { TaskMeta } from "../../shared/workspace-schemas.js";
-
+} from "../../shared/session-protocol.js";
+import type { DeskQueuedUpdate } from "./prompt-xml.js";
 export interface TraceWorkspaceManifestEntry {
   sha256: string;
   size: number;

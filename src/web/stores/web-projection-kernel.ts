@@ -1,7 +1,7 @@
-import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/desk-views.js";
-import type { MemoryItem } from "../../shared/memory-schemas.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { Checkpoint } from "../../shared/workspace-schemas.js";
+import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/http.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import type {
   DeskSseRunFinishedData,
   DeskSseRunStartedData,

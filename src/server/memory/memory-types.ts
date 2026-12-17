@@ -1,15 +1,33 @@
 import { z } from "zod";
+import {
+  type MemoryItem,
+  type MemoryStatus,
+  mainlineMemoryStatusSchema,
+  memoryKindSchema,
+  memoryScopeSchema,
+  memorySourceSchema,
+  memoryStatusSchema,
+  memorySummaryTextSchema,
+} from "../../shared/memory-protocol.js";
+import type { MemorySummaryItem } from "../infra/prompt-xml.js";
+
+export const memorySummaryItemSchema = z.strictObject({
+  id: z.string().min(1),
+  scope: memoryScopeSchema,
+  topicId: z.string().min(1).nullable(),
+  kind: memoryKindSchema,
+  summary: memorySummaryTextSchema,
+  source: memorySourceSchema,
+  status: memoryStatusSchema,
+  updatedAt: z.iso.datetime(),
+  relPath: z.string().nullable().optional(),
+  livenessNotice: z.string().nullable().optional(),
+});
 
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
 const nonblankText = z.string().refine((text) => text.trim().length > 0);
 
-export const memoryScopeSchema = z.enum(["global", "topic"]);
-export const memoryKindSchema = z.enum(["rule", "experience"]);
-export const memorySourceSchema = z.enum(["owner", "agent_inferred"]);
-export const memoryStatusSchema = z.enum(["active", "staged", "superseded", "dropped"]);
-export const mainlineMemoryStatusSchema = z.enum(["active", "superseded"]);
-export const memoryMirrorFileSchema = z.enum(["RULES.md", "MEMORY.md"]);
 export const memoryDirtyReasonSchema = z.enum(["file_missing", "file_modified"]);
 export const memoryCompactionBatchStatusSchema = z.enum(["committed", "rolled_back"]);
 
@@ -25,8 +43,6 @@ export const memoryCompactionDeadLetterSchema = z.strictObject({
 });
 export type MemoryCompactionDeadLetterRecord = z.infer<typeof memoryCompactionDeadLetterSchema>;
 
-export const MAX_MEMORY_SUMMARY_CHARS = 80;
-export const MAX_MEMORY_DETAIL_CHARS = 8_000;
 export const MAX_LSM_EXPERIENCE_DETAIL_CHARS = 1_500;
 export const MAX_COMPACTION_NEW_ITEMS_PER_BATCH = 2;
 export const DEFAULT_COMPACTION_WATERMARK_TURNS = 2;
@@ -34,119 +50,6 @@ export const DEFAULT_L1_MEMORY_BUDGET_BYTES = 7_168;
 export const MIN_L1_MEMORY_BUDGET_BYTES = 6_144;
 export const MAX_L1_MEMORY_BUDGET_BYTES = 8_192;
 export const MEMORY_FILE_SOFT_DIRTY_NOTICE = "[关联文件近期有改动，请以现行文件为准]";
-
-export const memorySummaryTextSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .refine((text) => [...text].length <= MAX_MEMORY_SUMMARY_CHARS && !text.includes("\0"), {
-    message: `summary must be at most ${MAX_MEMORY_SUMMARY_CHARS} characters without NUL`,
-  });
-
-export const memoryDetailTextSchema = z
-  .string()
-  .refine((text) => [...text].length <= MAX_MEMORY_DETAIL_CHARS && !text.includes("\0"), {
-    message: `detail must be at most ${MAX_MEMORY_DETAIL_CHARS} characters without NUL`,
-  });
-
-export const memoryItemSchema = z
-  .strictObject({
-    id,
-    scope: memoryScopeSchema,
-    topicId: id.nullable(),
-    kind: memoryKindSchema,
-    summary: memorySummaryTextSchema,
-    detail: memoryDetailTextSchema,
-    source: memorySourceSchema,
-    originMessageId: id.nullable(),
-    status: memoryStatusSchema,
-    supersededBy: id.nullable(),
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  })
-  .refine(
-    (item) =>
-      (item.scope === "global" && item.topicId === null) ||
-      (item.scope === "topic" && item.topicId !== null),
-    {
-      message: "global memory must have null topicId; topic memory requires topicId",
-    },
-  );
-
-export const memorySummaryItemSchema = z.strictObject({
-  id,
-  scope: memoryScopeSchema,
-  topicId: id.nullable(),
-  kind: memoryKindSchema,
-  summary: memorySummaryTextSchema,
-  source: memorySourceSchema,
-  status: memoryStatusSchema,
-  updatedAt: timestamp,
-  relPath: z.string().nullable().optional(),
-  livenessNotice: z.string().nullable().optional(),
-});
-
-export const deskListMemoryResponseSchema = z.strictObject({
-  items: z.array(memoryItemSchema),
-});
-
-export const deskCreateMemoryBodySchema = z
-  .strictObject({
-    scope: memoryScopeSchema,
-    topicId: id.nullable().optional(),
-    kind: memoryKindSchema.default("rule"),
-    summary: memorySummaryTextSchema,
-    detail: memoryDetailTextSchema,
-    originMessageId: id.nullable().optional(),
-  })
-  .refine(
-    (value) =>
-      (value.scope === "global" && !value.topicId) ||
-      (value.scope === "topic" && Boolean(value.topicId)),
-    { message: "global scope forbids topicId; topic scope requires topicId" },
-  );
-
-export const deskUpdateMemoryBodySchema = z
-  .strictObject({
-    summary: memorySummaryTextSchema.optional(),
-    detail: memoryDetailTextSchema.optional(),
-    pinAsRule: z.boolean().optional(),
-    status: mainlineMemoryStatusSchema.optional(),
-  })
-  .refine(
-    (value) =>
-      value.summary !== undefined ||
-      value.detail !== undefined ||
-      value.pinAsRule !== undefined ||
-      value.status !== undefined,
-    { message: "at least one field is required" },
-  );
-
-export const deskDeleteMemoryResponseSchema = z.strictObject({
-  deleted: z.literal(true),
-  memoryId: id,
-  restoredIds: z.array(id),
-});
-
-export const deskOpenMemoryMirrorBodySchema = z
-  .strictObject({
-    scope: memoryScopeSchema,
-    topicId: id.nullable().optional(),
-    file: memoryMirrorFileSchema,
-    openExternal: z.boolean().optional(),
-  })
-  .refine(
-    (value) =>
-      (value.scope === "global" && !value.topicId) ||
-      (value.scope === "topic" && Boolean(value.topicId)),
-    { message: "topic mirror requires topicId" },
-  );
-
-export const deskOpenMemoryMirrorResponseSchema = z.strictObject({
-  opened: z.literal(true),
-  path: nonblankText,
-  content: z.string(),
-});
 
 export const memoryCompactionPriorRecordSchema = z.strictObject({
   id,
@@ -157,21 +60,8 @@ export const memoryCompactionPriorRecordSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
-export type MemoryScope = z.infer<typeof memoryScopeSchema>;
-export type MemoryKind = z.infer<typeof memoryKindSchema>;
-export type MemorySource = z.infer<typeof memorySourceSchema>;
-export type MemoryStatus = z.infer<typeof memoryStatusSchema>;
-export type MemoryMirrorFile = z.infer<typeof memoryMirrorFileSchema>;
 export type MemoryDirtyReason = z.infer<typeof memoryDirtyReasonSchema>;
 export type MemoryCompactionBatchStatus = z.infer<typeof memoryCompactionBatchStatusSchema>;
-export type MemoryItem = z.infer<typeof memoryItemSchema>;
-export type MemorySummaryItem = z.infer<typeof memorySummaryItemSchema>;
-export type DeskListMemoryResponse = z.infer<typeof deskListMemoryResponseSchema>;
-export type DeskCreateMemoryBody = z.infer<typeof deskCreateMemoryBodySchema>;
-export type DeskUpdateMemoryBody = z.infer<typeof deskUpdateMemoryBodySchema>;
-export type DeskDeleteMemoryResponse = z.infer<typeof deskDeleteMemoryResponseSchema>;
-export type DeskOpenMemoryMirrorBody = z.infer<typeof deskOpenMemoryMirrorBodySchema>;
-export type DeskOpenMemoryMirrorResponse = z.infer<typeof deskOpenMemoryMirrorResponseSchema>;
 export type MemoryCompactionPriorRecord = z.infer<typeof memoryCompactionPriorRecordSchema>;
 
 export interface StoredMemoryRecord {
@@ -201,13 +91,6 @@ export function toMemorySummaryItem(
     ...(record.relPath ? { relPath: record.relPath } : {}),
     ...(livenessNotice ? { livenessNotice } : {}),
   });
-}
-
-export interface FrozenSessionL1Memory {
-  readonly items: readonly MemorySummaryItem[];
-  readonly l2RemainingCount: number;
-  readonly byteLength: number;
-  readonly frozenAt: string;
 }
 
 export interface MemoryFunnelStats {
@@ -345,12 +228,6 @@ export interface DirtyMemoryReauditDecision {
   readonly action: "archive_missing" | "refresh_sha256" | "superseded_by_candidate";
   readonly nextSha256: string | null;
 }
-
-export type MemoryFileState =
-  | { readonly state: "unbound" }
-  | { readonly state: "unsafe" }
-  | { readonly state: "missing" }
-  | { readonly state: "present"; readonly sha256: string };
 
 export type MemoryFileLivenessDecision =
   | {

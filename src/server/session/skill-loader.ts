@@ -9,15 +9,14 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-  DiscoveredSkillMeta,
-  FrozenSkillCatalog,
-  PublicSkillMeta,
-  SkillDiscoveryDiagnostic,
-  SkillOrigin,
-} from "../../shared/skill-schemas.js";
-import type { SkillRuntimePort } from "./skill-policy.js";
-import { SkillPolicy } from "./skill-policy.js";
+import type { PublicSkillMeta, SkillOrigin } from "../../shared/skill-protocol.js";
+import {
+  type DiscoveredSkillMeta,
+  type FrozenSkillCatalog,
+  type SkillDiscoveryDiagnostic,
+  SkillPolicy,
+  type SkillRuntimePort,
+} from "./skill-policy.js";
 import { expandLeadingSkillsForPrompt } from "./skill-prompt-expander.js";
 import { executeActivateSkill } from "./skill-tools.js";
 

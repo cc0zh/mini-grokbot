@@ -1,6 +1,6 @@
-import { mintEpochFenceToken, type Topic, type WorkerSession } from "../../shared/domain.js";
-import type { FrozenSkillCatalog } from "../../shared/skill-schemas.js";
-import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import type { SnapshotSandboxMode } from "../../shared/agent-primitives.js";
+import type { Topic, WorkerSession } from "../../shared/session-protocol.js";
+import { mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import {
   dismissCoworkerOp,
@@ -33,7 +33,7 @@ import {
   type ScoutHandoffTopicAllowance,
 } from "./scout-handoff.js";
 import { deliverSignal as mailboxDeliverSignal } from "./session-mailbox.js";
-import { SkillPolicy } from "./skill-policy.js";
+import { type FrozenSkillCatalog, SkillPolicy } from "./skill-policy.js";
 import { spawnSubagentOp } from "./subagent-operations.js";
 import { TodoPolicy } from "./todo-policy.js";
 

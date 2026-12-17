@@ -1,4 +1,4 @@
-import { workerReceiptSchema } from "../../shared/domain.js";
+import { workerReceiptSchema } from "../../shared/session-protocol.js";
 import { startUnrefInterval, type UnrefTimer } from "../infra/timers.js";
 import { recordWorkerReceipt } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";

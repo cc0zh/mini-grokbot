@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { Schedule, Topic } from "../../shared/domain.js";
+import type { Schedule } from "../../shared/schedule-protocol.js";
+import type { Topic } from "../../shared/session-protocol.js";
 import {
   cancelResponseBodySafe,
   guardedWebFetch,

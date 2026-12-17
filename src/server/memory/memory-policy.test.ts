@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { StoredMemoryRecord } from "../../shared/memory-schemas.js";
 import { MemoryPolicy } from "./memory-policy.js";
+import type { StoredMemoryRecord } from "./memory-types.js";
 
 function makeActiveExperience(overrides?: Partial<StoredMemoryRecord>): StoredMemoryRecord {
   const iso = "2026-12-15T00:00:00.000Z";

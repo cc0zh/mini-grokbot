@@ -1,4 +1,23 @@
-import type { TaskTodo, TaskTodoStatus } from "../../shared/workspace-schemas.js";
+import { z } from "zod";
+import type { TaskTodo, TaskTodoStatus } from "../../shared/session-protocol.js";
+
+export const todoWriteInputSchema = z.strictObject({
+  todos: z.array(
+    z.strictObject({
+      id: z.string().optional(),
+      text: z.string(),
+      status: z.enum(["pending", "in_progress", "done", "completed"]),
+    }),
+  ),
+});
+export type TodoWriteInput = z.infer<typeof todoWriteInputSchema>;
+
+export interface TodoWriteResult {
+  readonly ok: boolean;
+  readonly todos: readonly TaskTodo[];
+  readonly summary: string;
+  readonly code?: string | undefined;
+}
 
 export const MAX_TODO_ITEMS = 10;
 export const MAX_TODO_TEXT_CHARS = 120;

@@ -1,6 +1,5 @@
+import { type AttentionItem, attentionItemSchema } from "../../shared/attention-protocol.js";
 import {
-  type AttentionItem,
-  attentionItemSchema,
   type Message,
   messageSchema,
   type RawLlmUsage,
@@ -8,21 +7,19 @@ import {
   runSchema,
   type SecretarySession,
   secretarySessionSchema,
-  type Topic,
-  topicSchema,
-  type WorkerSession,
-  workerReceiptSchema,
-  workerSessionSchema,
-} from "../../shared/domain.js";
-import type { FrozenSessionL1Memory } from "../../shared/memory-schemas.js";
-import {
   type TaskLifecycleMode,
   type TaskMeta,
   type TaskRewoundMessageGroup,
   type TaskStageVisit,
   type TaskTodo,
+  type Topic,
   taskMetaSchema,
-} from "../../shared/workspace-schemas.js";
+  topicSchema,
+  type WorkerSession,
+  workerReceiptSchema,
+  workerSessionSchema,
+} from "../../shared/session-protocol.js";
+import type { FrozenSessionL1Memory } from "../infra/prompt-xml.js";
 import { decodeText, nowIso, type Row } from "../infra/sql-primitives.js";
 import type { InheritedFileReadBaseline } from "./receipt-schemas.js";
 

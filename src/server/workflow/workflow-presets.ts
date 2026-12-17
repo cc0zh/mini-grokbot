@@ -1,25 +1,25 @@
-import {
-  type CapabilityPackId,
-  TESTER_DEFAULT_WRITE_SCOPE,
-} from "../../shared/agent-primitives.js";
+import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import {
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,
   type WorkflowBlueprint,
-  type WorkflowBuiltinPresetId,
   type WorkflowEdge,
   type WorkflowForkBranch,
   type WorkflowNode,
-  type WorkflowPresetBuildArgs,
   type WorkflowPresetId,
   type WorkflowPresetSource,
-  type WorkflowValidationError,
   type WorkflowVerifyGatePredicate,
   workflowBlueprintSchema,
-  workflowBuiltinPresetIdSchema,
   workflowPresetIdSchema,
-} from "../../shared/workflow-schemas.js";
+} from "../../shared/workflow-protocol.js";
+import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
+import {
+  type WorkflowBuiltinPresetId,
+  type WorkflowPresetBuildArgs,
+  type WorkflowValidationError,
+  workflowBuiltinPresetIdSchema,
+} from "./workflow-types.js";
 import { parseDeclarativeWorkflowDocument, substituteBlueprintArgs } from "./workflow-yaml.js";
 
 function clampNodeTitle(raw: string | undefined, fallback: string): string {

@@ -3,15 +3,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
+import { attentionItemSchema } from "../../shared/attention-protocol.js";
 import {
-  attentionItemSchema,
-  type EpochFenceToken,
-  mintEpochFenceToken,
+  type RunOwnerKind,
+  type SessionKind,
   workerReceiptSchema,
-} from "../../shared/domain.js";
-import type { RunOwnerKind, SessionKind } from "../../shared/session-state.js";
-import type { Checkpoint } from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import { DeskEventBus } from "../infra/desk-events.js";
+import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
 import { runProperty } from "../infra/pbt-test-fixture.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";

@@ -1,5 +1,4 @@
-import { utf8ByteLength } from "../../shared/domain.js";
-
+const utf8ByteLength = (text: string): number => Buffer.byteLength(text, "utf8");
 export const TOOL_OUTPUT_MAX_LINES = 2_000;
 export const TOOL_OUTPUT_MAX_BYTES = 51_200;
 export const TOOL_OUTPUT_SPILL_MAX_BYTES = 2 * 1024 * 1024;

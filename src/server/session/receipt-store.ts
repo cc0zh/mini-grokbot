@@ -3,13 +3,10 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { DeskTurnToolReceipt } from "../../shared/http.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import type {
-  DeskTurnToolReceipt,
-  SnapshotReadSet,
-  WorkspaceManifest,
-} from "../../shared/workspace-schemas.js";
 import { decodeText, encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
+import type { SnapshotReadSet, WorkspaceManifest } from "../infra/workspace-manifest.js";
 import {
   isFileReadTool,
   isFileTargetTool,

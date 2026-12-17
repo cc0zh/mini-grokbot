@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { estimateTextTokens } from "../../shared/domain.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
 import {
   DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
   type DiscoveredSkillMeta,
-} from "../../shared/skill-schemas.js";
-import { SkillPolicy } from "./skill-policy.js";
+  SkillPolicy,
+} from "./skill-policy.js";
 
 function makeRng(seed: number): () => number {
   let state = seed >>> 0;

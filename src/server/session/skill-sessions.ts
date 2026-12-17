@@ -1,14 +1,13 @@
-import type { Topic } from "../../shared/domain.js";
-import type {
-  ActivateSkillResult,
-  DiscoveredSkillMeta,
-  FrozenSkillCatalog,
-  PublicSkillMeta,
-} from "../../shared/skill-schemas.js";
+import type { Topic } from "../../shared/session-protocol.js";
+import type { PublicSkillMeta } from "../../shared/skill-protocol.js";
 import type { SkillAssignmentTracker } from "./desk-types.js";
-import type { SkillRuntimePort } from "./skill-policy.js";
-import { SkillPolicy } from "./skill-policy.js";
-
+import {
+  type ActivateSkillResult,
+  type DiscoveredSkillMeta,
+  type FrozenSkillCatalog,
+  SkillPolicy,
+  type SkillRuntimePort,
+} from "./skill-policy.js";
 export interface SkillTurnContext {
   readonly skillRuntime?: SkillRuntimePort | undefined;
 }

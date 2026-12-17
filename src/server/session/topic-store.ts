@@ -2,16 +2,15 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { CAPABILITY_PACK_IDS, type CapabilityPackId } from "../../shared/agent-primitives.js";
 import {
-  type AttentionCreateInput,
   type AttentionItem,
   type AttentionItemStatus,
   type AttentionItemType,
   attentionItemSchema,
-  type Topic,
-  topicSchema,
-} from "../../shared/domain.js";
+} from "../../shared/attention-protocol.js";
+import { type Topic, topicSchema } from "../../shared/session-protocol.js";
 import { encodeText, nowIso, stmt } from "../infra/sql-primitives.js";
 import { attentionFromRow, topicFromRow } from "./row-mappers.js";
+import type { AttentionCreateInput } from "./session-types.js";
 
 export class TopicStore {
   constructor(private readonly db: DatabaseSync) {}

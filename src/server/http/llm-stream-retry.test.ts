@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import type { Topic } from "../../shared/domain.js";
+import type { Topic } from "../../shared/session-protocol.js";
 import {
   computeLlmStreamRetryDelayMs,
   createTurnThinkSplitter,

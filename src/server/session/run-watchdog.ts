@@ -1,10 +1,10 @@
+import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 import {
   CHAIN_TIMEOUT_MS,
   DEFAULT_IDLE_MODEL_MS,
   RUN_MAX_TIMEOUT_MS,
   RUN_TIMEOUT_MS,
-} from "../../shared/domain.js";
-import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
+} from "./liveness-policy.js";
 
 const idleWindowMs = {
   idle_model: DEFAULT_IDLE_MODEL_MS,

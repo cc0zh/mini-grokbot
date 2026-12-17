@@ -1,14 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  DEFAULT_COMPACTION_WATERMARK_TURNS,
-  type DirtyMemoryReauditDecision,
-  type MemoryCompactionBatchRecord,
-  type MemoryCompactionCandidateInput,
-  type MemoryCompactionWatermark,
-  type MemoryItem,
-  type RejectedCompactionCandidate,
-  type SettledMainlineTurnSlice,
-} from "../../shared/memory-schemas.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
@@ -22,6 +13,15 @@ import { inspectWorkspaceMemoryFileState } from "../workspace/workspace-fs.js";
 import { getMemoryStore } from "./memory.js";
 import { reconcileTopicWatermarkFromMemoryInTx, syncMirrorsForScope } from "./memory-operations.js";
 import { MemoryPolicy } from "./memory-policy.js";
+import {
+  DEFAULT_COMPACTION_WATERMARK_TURNS,
+  type DirtyMemoryReauditDecision,
+  type MemoryCompactionBatchRecord,
+  type MemoryCompactionCandidateInput,
+  type MemoryCompactionWatermark,
+  type RejectedCompactionCandidate,
+  type SettledMainlineTurnSlice,
+} from "./memory-types.js";
 
 export const MAX_COMPACTION_PARSE_RETRIES = 2;
 export const MAX_COMPACTION_TRANSIENT_RETRIES = 2;

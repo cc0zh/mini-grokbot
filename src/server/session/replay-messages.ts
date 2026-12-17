@@ -9,7 +9,7 @@ import type {
   ToolResultMessage,
   Usage,
 } from "@earendil-works/pi-ai";
-import type { Message } from "../../shared/domain.js";
+import type { Message } from "../../shared/session-protocol.js";
 import type { ToolReceiptReplayRow } from "./receipt-schemas.js";
 
 export interface PromptVisionLookup {

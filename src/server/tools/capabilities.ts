@@ -1,11 +1,11 @@
 import {
   type AgentType,
-  CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
+  type SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
-import type { SessionKind } from "../../shared/session-state.js";
-import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
+import { CAPABILITY_PACK_CATALOG } from "../infra/agent-catalog.js";
 import {
   EMPTY_TOOL_POLICY_VIEW,
   type ToolDescriptor,

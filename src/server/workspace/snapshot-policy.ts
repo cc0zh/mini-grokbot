@@ -1,17 +1,20 @@
 import { createHash } from "node:crypto";
-import { type CapabilityPackId, MAX_CALLER_DEPTH } from "../../shared/agent-primitives.js";
+import type { CapabilityPackId } from "../../shared/agent-primitives.js";
+import type { CheckpointFileChange } from "../../shared/workspace-protocol.js";
+import { MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
 import {
-  type CheckpointFileChange,
-  type ChildCapabilityValidationResult,
   diffManifests,
-  type SnapshotConflictEntry,
-  type SnapshotConflictReason,
-  type SnapshotDisjointMergeResult,
-  type SnapshotMergeBranchInput,
-  type SnapshotPromotionCheckResult,
   type SnapshotReadSet,
   type WorkspaceManifest,
-} from "../../shared/workspace-schemas.js";
+} from "../infra/workspace-manifest.js";
+import type {
+  ChildCapabilityValidationResult,
+  SnapshotConflictEntry,
+  SnapshotConflictReason,
+  SnapshotDisjointMergeResult,
+  SnapshotMergeBranchInput,
+  SnapshotPromotionCheckResult,
+} from "./snapshot-types.js";
 
 function cloneManifest(manifest: Readonly<WorkspaceManifest>): WorkspaceManifest {
   const copy: WorkspaceManifest = {};

@@ -1,27 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
-  type DirtyMemoryReauditDecision,
-  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
   MAX_MEMORY_DETAIL_CHARS,
   MAX_MEMORY_SUMMARY_CHARS,
-  type MemoryCompactionPriorRecord,
-  type MemoryDirtyReason,
   type MemoryItem,
   type MemoryKind,
   type MemoryScope,
-  type MemorySearchCandidate,
   type MemoryStatus,
   mainlineMemoryStatusSchema,
-  memoryCompactionBatchStatusSchema,
-  memoryDirtyReasonSchema,
   memoryItemSchema,
   memoryKindSchema,
   memoryScopeSchema,
   memorySourceSchema,
-  type SanitizedCompactionCandidate,
-  type StoredMemoryRecord,
-} from "../../shared/memory-schemas.js";
+} from "../../shared/memory-protocol.js";
 import {
   decodeText,
   encodeText,
@@ -62,6 +53,17 @@ import {
   syncMirrorsForScope,
   writeTopicRuleForWorkerOp,
 } from "./memory-operations.js";
+import {
+  type DirtyMemoryReauditDecision,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  type MemoryCompactionPriorRecord,
+  type MemoryDirtyReason,
+  type MemorySearchCandidate,
+  memoryCompactionBatchStatusSchema,
+  memoryDirtyReasonSchema,
+  type SanitizedCompactionCandidate,
+  type StoredMemoryRecord,
+} from "./memory-types.js";
 
 const memoryScopes = sqlEnumList(memoryScopeSchema.options);
 const memoryKinds = sqlEnumList(memoryKindSchema.options);

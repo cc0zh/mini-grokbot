@@ -2,14 +2,10 @@ import {
   type AttentionItem,
   type AttentionItemType,
   attentionItemTypeSchema,
-  type EpochFenceToken,
-  type WorkerSession,
-} from "../../shared/domain.js";
-import type {
-  DeskResolveAttentionDecision,
-  RunFailure,
-  WorkerState,
-} from "../../shared/session-state.js";
+  type DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { RunFailure, WorkerSession, WorkerState } from "../../shared/session-protocol.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import { abortLiveHandleFromLifecycle } from "../infra/live-handles.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";

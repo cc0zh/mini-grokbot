@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
-import type { SessionKind } from "../../shared/session-state.js";
-import type { CowReadonlyMount } from "../../shared/workspace-schemas.js";
+import type { SessionKind } from "../../shared/session-protocol.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import type {
   DataTurnRuntimeHooks,
   ToolHandlerInputMap,

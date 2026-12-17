@@ -1,38 +1,26 @@
-import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
 import type {
-  ApprovalDispatchPayload,
+  AgentType,
+  CapabilityPackId,
+  SnapshotSandboxMode,
+} from "../../shared/agent-primitives.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { ScheduleKind } from "../../shared/schedule-protocol.js";
+import type {
   DeskBlockedToolAttempt,
-  DeskQueuedUpdate,
-  DeskToolActivityEvent,
   Message,
-  RawCheckpointRelay,
   RawLlmUsage,
-  ScheduleKind,
-  SessionActivityEvent,
+  TaskLifecycleMode,
   Topic,
-  TopicWorkflowSummaryItem,
+  VerificationStatus,
   WorkerReceipt,
   WorkerSession,
-} from "../../shared/domain.js";
-import type {
-  MemoryCompactionCandidateInput,
-  MemoryItem,
-  MemorySummaryItem,
-} from "../../shared/memory-schemas.js";
-import type {
-  SessionLoopTerminalStatus,
-  VerificationStatus,
   WorkerState,
-} from "../../shared/session-state.js";
-import type { ActivateSkillInput, DiscoveredSkillMeta } from "../../shared/skill-schemas.js";
-import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-schemas.js";
-import type {
-  CowReadonlyMount,
-  SnapshotSandboxMode,
-  TaskLifecycleMode,
-  TodoWriteInput,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import type { WorkflowBlueprint, WorkflowPresetId } from "../../shared/workflow-protocol.js";
+import type { DeskQueuedUpdate, MemorySummaryItem } from "../infra/prompt-xml.js";
 import type { TurnTraceCollector } from "../infra/trace-store.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
+import type { MemoryCompactionCandidateInput } from "../memory/memory-types.js";
 import type {
   EmpiricalTurnEvidence,
   FileWriteFreshnessCheckResult,
@@ -44,6 +32,16 @@ import type {
   ToolReceiptReplayRow,
   WorkerAskInput,
 } from "./receipt-schemas.js";
+import type {
+  ApprovalDispatchPayload,
+  DeskToolActivityEvent,
+  RawCheckpointRelay,
+  SessionActivityEvent,
+  SessionLoopTerminalStatus,
+  TopicWorkflowSummaryItem,
+} from "./session-types.js";
+import type { ActivateSkillInput, DiscoveredSkillMeta } from "./skill-policy.js";
+import type { TodoWriteInput } from "./todo-policy.js";
 
 export type DispatchWorkerFailureCode =
   | "topic_not_found"

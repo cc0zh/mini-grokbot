@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { type AgentType, MAX_ACTIVE_COWORKERS } from "../../shared/agent-primitives.js";
+import type { AgentType } from "../../shared/agent-primitives.js";
 import type {
   DeskDiscardForkResponse,
   DeskForkCheckpointResponse,
   DeskPromoteForkResponse,
-} from "../../shared/domain.js";
-import type { ForkPromoteStrategy } from "../../shared/session-state.js";
-import type { Checkpoint } from "../../shared/workspace-schemas.js";
+} from "../../shared/http.js";
+import type { Checkpoint, ForkPromoteStrategy } from "../../shared/workspace-protocol.js";
+import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import { teardownCoworkerLifecycleOp } from "../session/worker-lifecycle.js";
 import {

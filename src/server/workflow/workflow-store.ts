@@ -8,22 +8,16 @@ import {
   type WorkflowNodeRuntimeState,
   type WorkflowPresetId,
   type WorkflowPresetSource,
-  type WorkflowRunRecord,
   type WorkflowRunStatus,
   type WorkflowRunSummary,
   type WorkflowTriggerSource,
   workflowPresetSourceSchema,
-  workflowRunRecordSchema,
   workflowRunStatusSchema,
   workflowRunSummarySchema,
   workflowTriggerSourceSchema,
-} from "../../shared/workflow-schemas.js";
+} from "../../shared/workflow-protocol.js";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import {
-  type CheckpointFileChange,
-  diffManifests,
-  type SnapshotRecord,
-} from "../../shared/workspace-schemas.js";
+import type { CheckpointFileChange } from "../../shared/workspace-protocol.js";
 import {
   decodeText,
   encodeText,
@@ -38,6 +32,7 @@ import {
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
+import { diffManifests } from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import { ensureCheckpointsDdl } from "../workspace/checkpoints.js";
@@ -48,6 +43,7 @@ import {
 } from "../workspace/snapshot-diff.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
 import { SNAPSHOT_SCHEMA_DDL } from "../workspace/snapshot-store.js";
+import type { SnapshotRecord } from "../workspace/snapshot-types.js";
 import { isUpstreamWorkflowThread } from "./workflow-predecessors.js";
 import {
   cancelWorkflowOp,
@@ -58,6 +54,7 @@ import {
   reconcileRunningWorkflowsOnStartupInTx,
   resumeWorkflowOp,
 } from "./workflow-runner.js";
+import { type WorkflowRunRecord, workflowRunRecordSchema } from "./workflow-types.js";
 
 const workflowRunStatuses = sqlEnumList(workflowRunStatusSchema.options);
 const workflowTriggerSources = sqlEnumList(workflowTriggerSourceSchema.options);

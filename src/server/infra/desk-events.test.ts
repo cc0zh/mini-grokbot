@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { DeskSseEvent } from "../../shared/domain.js";
+import type { DeskSseEvent } from "../../shared/session-protocol.js";
 import { DeskEventBus, EventCursorResetError } from "./desk-events.js";
 
 describe("desk-events", () => {

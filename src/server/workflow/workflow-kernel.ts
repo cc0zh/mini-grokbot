@@ -1,13 +1,8 @@
 import type {
-  WorkflowAdvanceInput,
-  WorkflowAdvanceResult,
-  WorkflowEffect,
-  WorkflowEvaluateJoinInput,
-  WorkflowEvaluateJoinResult,
   WorkflowForkBranch,
   WorkflowNode,
   WorkflowNodeRuntimeState,
-} from "../../shared/workflow-schemas.js";
+} from "../../shared/workflow-protocol.js";
 import { SnapshotMergePolicy } from "../workspace/snapshot-policy.js";
 import { evaluateVerifyGate } from "../workspace/verify-gate-runner.js";
 import {
@@ -16,6 +11,13 @@ import {
   resolveCompletedTaskPredecessors,
   UPSTREAM_HANDOFF_MAX_CHARS,
 } from "./workflow-predecessors.js";
+import type {
+  WorkflowAdvanceInput,
+  WorkflowAdvanceResult,
+  WorkflowEffect,
+  WorkflowEvaluateJoinInput,
+  WorkflowEvaluateJoinResult,
+} from "./workflow-types.js";
 import {
   collectReachable,
   type IndexedBlueprint,

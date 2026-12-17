@@ -1,14 +1,9 @@
-import type { DeskTopicView } from "../../shared/desk-views.js";
-import type {
-  CreateTopicBody,
-  DeskQueuedUpdate,
-  DeskSendMessageBody,
-  DeskSseEventName,
-} from "../../shared/domain.js";
-import type { DeskUpdateReason } from "../../shared/session-state.js";
+import type { CreateTopicBody, DeskSendMessageBody, DeskTopicView } from "../../shared/http.js";
+import type { DeskSseEventName, DeskUpdateReason } from "../../shared/session-protocol.js";
 import { DeskEventBus, type DeskSseDataMap } from "../infra/desk-events.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";

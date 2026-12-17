@@ -11,9 +11,9 @@ import {
   useState,
 } from "react";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
-import type { DeskTopicView } from "../../shared/desk-views.js";
-import type { AttentionItem } from "../../shared/domain.js";
-import type { PublicSkillMeta } from "../../shared/skill-schemas.js";
+import type { AttentionItem } from "../../shared/attention-protocol.js";
+import type { DeskTopicView } from "../../shared/http.js";
+import type { PublicSkillMeta } from "../../shared/skill-protocol.js";
 import {
   useDeskStores,
   useFeedbackSlice,

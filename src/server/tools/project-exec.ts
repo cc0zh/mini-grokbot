@@ -2,13 +2,13 @@ import type { ChildProcess } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import type { CowReadonlyMount } from "../../shared/workspace-schemas.js";
 import {
   canonicalizeExecArgv,
   isForbiddenShellBinary,
   parseShellFreeArgv,
 } from "../infra/exec-argv.js";
 import { startUnrefTimer, type UnrefTimer } from "../infra/timers.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import { isPathInsideActivatedSkillScripts } from "../session/skill-tools.js";
 import {
   acquireExecPermit,

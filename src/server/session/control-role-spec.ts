@@ -1,11 +1,7 @@
-import { MAX_ACTIVE_COWORKERS } from "../../shared/agent-primitives.js";
-import {
-  type DeskQueuedUpdate,
-  type EpochFenceToken,
-  mintEpochFenceToken,
-  type Topic,
-  type WorkerReceipt,
-} from "../../shared/domain.js";
+import type { Topic, WorkerReceipt } from "../../shared/session-protocol.js";
+import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
+import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { ReceiptSynthesisPolicy } from "./content-policies.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";

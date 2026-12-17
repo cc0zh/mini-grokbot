@@ -1,4 +1,4 @@
-import type { Message } from "../../shared/domain.js";
+import type { Message } from "../../shared/session-protocol.js";
 
 const HARD_RULES_HEADER = "【硬规矩与长期约束（必须持续遵守）】";
 const WORKSPACE_PROGRESS_HEADER = "【工作区进度锚点】";

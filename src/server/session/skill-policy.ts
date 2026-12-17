@@ -1,18 +1,87 @@
-import { escapePromptData, escapeXmlAttr, estimateTextTokens } from "../../shared/domain.js";
+import { z } from "zod";
 import {
-  type ActivateSkillResult,
-  DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
-  type DiscoveredSkillMeta,
-  type FrozenSkillCatalog,
   MAX_NODE_SKILLS,
-  MAX_SKILL_BODY_CHARS,
-  MAX_SKILL_DESCRIPTION_CHARS,
   type PublicSkillMeta,
-  type SkillDiscoveryDiagnostic,
   type SkillOrigin,
   skillNameSchema,
-} from "../../shared/skill-schemas.js";
+} from "../../shared/skill-protocol.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
+import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
+
+export const DEFAULT_SKILL_CATALOG_BUDGET_TOKENS = 1_500;
+export const MAX_SKILL_DESCRIPTION_CHARS = 240;
+export const MAX_SKILL_BODY_CHARS = 32_000;
+
+export interface DiscoveredSkillMeta {
+  readonly name: string;
+  readonly description: string;
+  readonly origin: SkillOrigin;
+  readonly manualOnly?: boolean | undefined;
+  readonly skillDir: string;
+  readonly skillFilePath: string;
+}
+
+export const activateSkillInputSchema = z.strictObject({
+  name: skillNameSchema,
+  resourcePath: z.string().trim().min(1).max(512).optional(),
+});
+export type ActivateSkillInput = z.infer<typeof activateSkillInputSchema>;
+
+export interface SkillDiscoveryDiagnostic {
+  readonly origin: SkillOrigin;
+  readonly skillDir: string;
+  readonly skillFilePath: string;
+  readonly code:
+    | "missing_frontmatter"
+    | "malformed_frontmatter"
+    | "missing_description"
+    | "invalid_name"
+    | "read_error";
+  readonly message: string;
+}
+
+export interface FrozenSkillCatalog {
+  readonly skills: readonly DiscoveredSkillMeta[];
+  readonly availableSkillsXml: string;
+  readonly totalTokens: number;
+  readonly omittedCount: number;
+  readonly diagnostics: readonly SkillDiscoveryDiagnostic[];
+}
+
+export type ActivateSkillResult =
+  | {
+      readonly ok: true;
+      readonly name: string;
+      readonly origin: SkillOrigin;
+      readonly skillDir: string;
+      readonly mode: "skill";
+      readonly content: string;
+      readonly truncated: boolean;
+      readonly resources: {
+        readonly references: readonly string[];
+        readonly scripts: readonly string[];
+      };
+    }
+  | {
+      readonly ok: true;
+      readonly name: string;
+      readonly origin: SkillOrigin;
+      readonly mode: "resource";
+      readonly resourcePath: string;
+      readonly content: string;
+      readonly truncated: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "skill_not_found"
+        | "invalid_resource_path"
+        | "resource_not_found"
+        | "resource_outside_skill"
+        | "read_failed";
+      readonly message: string;
+    };
 
 export type SkillFrontmatterParseResult =
   | {

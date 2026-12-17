@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { agentTypeSchema } from "../../shared/agent-primitives.js";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
-import { skillNameListSchema } from "../../shared/skill-schemas.js";
-import { taskLifecycleModeSchema } from "../../shared/workspace-schemas.js";
+import { taskLifecycleModeSchema } from "../../shared/session-protocol.js";
+import { skillNameListSchema } from "../../shared/skill-protocol.js";
 import { extractBrief } from "../session/desk-context.js";
 import { defineHandlerTool } from "./define-tool.js";
 

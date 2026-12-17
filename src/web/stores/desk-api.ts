@@ -1,13 +1,7 @@
 import type { z } from "zod";
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import type { RasterImageMimeType } from "../../shared/attachment-schemas.js";
-import type { DeskCreateScheduleBody } from "../../shared/desk-views.js";
-import {
-  type DeskRewindCheckpointResponse,
-  deskRewindCheckpointPreviewSchema,
-  deskRewindCheckpointResponseSchema,
-  deskSseEvents,
-} from "../../shared/domain.js";
+import type { DeskResolveAttentionDecision } from "../../shared/attention-protocol.js";
 import {
   type DeskActionName,
   type DeskActionResult,
@@ -24,9 +18,15 @@ import type {
   MemoryKind,
   MemoryScope,
   MemoryStatus,
-} from "../../shared/memory-schemas.js";
-import type { DeskResolveAttentionDecision } from "../../shared/session-state.js";
-import type { RewindCheckpointMode } from "../../shared/workspace-schemas.js";
+} from "../../shared/memory-protocol.js";
+import type { DeskCreateScheduleBody } from "../../shared/schedule-protocol.js";
+import { deskSseEvents } from "../../shared/session-protocol.js";
+import {
+  type DeskRewindCheckpointResponse,
+  deskRewindCheckpointPreviewSchema,
+  deskRewindCheckpointResponseSchema,
+  type RewindCheckpointMode,
+} from "../../shared/workspace-protocol.js";
 import { type DeskSseCursor, evaluateSseCursorFrame } from "./web-projection-kernel.js";
 
 export type { DeskSseCursor };

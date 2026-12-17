@@ -1,22 +1,15 @@
 import { randomUUID } from "node:crypto";
-import {
-  type AgentType,
-  type CapabilityPackId,
-  MAX_CALLER_DEPTH,
-  TESTER_DEFAULT_WRITE_SCOPE,
-} from "../../shared/agent-primitives.js";
-import type {
-  DeskQueuedUpdate,
-  EpochFenceToken,
-  Topic,
-  WorkerSession,
-} from "../../shared/domain.js";
-import type { WorkflowVerifyGatePredicate } from "../../shared/workflow-schemas.js";
+import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
+import type { Topic, WorkerSession } from "../../shared/session-protocol.js";
+import type { WorkflowVerifyGatePredicate } from "../../shared/workflow-protocol.js";
+import { MAX_CALLER_DEPTH, TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
+import { canonicalizeExecArgv, parseShellFreeArgv } from "../infra/exec-argv.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import type {
   ChildCapabilityValidationResult,
   SnapshotRecord,
-} from "../../shared/workspace-schemas.js";
-import { canonicalizeExecArgv, parseShellFreeArgv } from "../infra/exec-argv.js";
+} from "../workspace/snapshot-types.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import type { SpawnSubagentInput, SpawnSubagentResult } from "./receipt-schemas.js";

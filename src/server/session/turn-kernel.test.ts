@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WORKER_RECEIPT_STATUSES } from "../../shared/session-state.js";
+import { WORKER_RECEIPT_STATUSES } from "../../shared/session-protocol.js";
 import {
   createInitialAskRelayState,
   projectLiveAskRelayState,

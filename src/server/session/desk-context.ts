@@ -1,19 +1,21 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent, UserMessage } from "@earendil-works/pi-ai";
 import { ATTACHMENT_TAG_SOURCE, MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
 import {
   DESK_DISPATCH_END_MARKER,
   DESK_DISPATCH_MARKER,
+  type Message,
+} from "../../shared/session-protocol.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
+import { ImagePolicy } from "../infra/image-policy.js";
+import {
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
   type DeskQueuedUpdate,
   escapePromptData,
-  estimateTextTokens,
-  type Message,
-} from "../../shared/domain.js";
-import type { MemoryItem, MemorySummaryItem } from "../../shared/memory-schemas.js";
-import type { DiscoveredSkillMeta } from "../../shared/skill-schemas.js";
-import { ImagePolicy } from "../infra/image-policy.js";
+  type MemorySummaryItem,
+} from "../infra/prompt-xml.js";
 import { CompactionPolicy } from "./content-policies.js";
 import {
   buildSituationXml,
@@ -41,7 +43,7 @@ import {
   indexReplayReceipts,
   makeAssistantMsg,
 } from "./replay-messages.js";
-import { SkillPolicy } from "./skill-policy.js";
+import { type DiscoveredSkillMeta, SkillPolicy } from "./skill-policy.js";
 import { expandLeadingSkillsForPrompt } from "./skill-prompt-expander.js";
 
 export type { HistoryModelMeta };

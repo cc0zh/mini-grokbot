@@ -6,7 +6,6 @@ import {
   type RasterImageMimeType,
   SHA256_HEX_REGEX,
 } from "../../shared/attachment-schemas.js";
-
 export interface AttachmentCasRecord {
   readonly sha256: string;
   readonly mimeType: RasterImageMimeType;

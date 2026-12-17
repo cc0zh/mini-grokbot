@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { DeskSessionSnapshot, DeskSnapshot } from "../../shared/desk-views.js";
-import type { AttentionItem, Run } from "../../shared/domain.js";
-import type { MemoryItem } from "../../shared/memory-schemas.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
+import type { AttentionItem } from "../../shared/attention-protocol.js";
+import type { DeskSessionSnapshot, DeskSnapshot } from "../../shared/http.js";
+import type { MemoryItem } from "../../shared/memory-protocol.js";
+import type { Run } from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import { collectVisibleWorkflows, resolveChoiceShortcutAction } from "./desk-update-router.js";
 import {
   createInitialDeskProjectionState,

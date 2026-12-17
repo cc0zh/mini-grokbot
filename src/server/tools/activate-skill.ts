@@ -1,4 +1,4 @@
-import { activateSkillInputSchema } from "../../shared/skill-schemas.js";
+import { activateSkillInputSchema } from "../session/skill-policy.js";
 import { defineHandlerTool } from "./define-tool.js";
 
 export const activateSkillTool = defineHandlerTool({

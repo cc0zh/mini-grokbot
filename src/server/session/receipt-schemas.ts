@@ -1,5 +1,4 @@
 import type { AgentType, CapabilityPackId } from "../../shared/agent-primitives.js";
-
 export interface ToolReceiptRecord {
   readonly receiptId: string;
   readonly threadId: string;

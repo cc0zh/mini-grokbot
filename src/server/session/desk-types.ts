@@ -1,19 +1,15 @@
-import type { DeskTopicView } from "../../shared/desk-views.js";
+import type { CreateTopicBody, DeskTopicView } from "../../shared/http.js";
 import type {
-  CreateTopicBody,
-  DeskQueuedUpdate,
   DeskSseEventName,
-  EpochFenceToken,
-} from "../../shared/domain.js";
-import type { DeskUpdateReason, RunOwnerKind, SessionKind } from "../../shared/session-state.js";
-import type {
-  ActivateSkillResult,
-  DiscoveredSkillMeta,
-  FrozenSkillCatalog,
-  PublicSkillMeta,
-} from "../../shared/skill-schemas.js";
+  DeskUpdateReason,
+  RunOwnerKind,
+  SessionKind,
+} from "../../shared/session-protocol.js";
+import type { PublicSkillMeta } from "../../shared/skill-protocol.js";
 import type { DeskEventBus, DeskSseDataMap } from "../infra/desk-events.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import type { ScopedLiveHandles } from "../infra/live-handles.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { ScheduleStore } from "../schedule/schedule-store.js";
@@ -23,8 +19,12 @@ import type { WorkspaceEngine } from "../workspace/workspace-engine.js";
 import type { AgentTurnDriver } from "./driver-port.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
 import type { SessionStore } from "./session-store.js";
-import { SkillPolicy } from "./skill-policy.js";
-
+import {
+  type ActivateSkillResult,
+  type DiscoveredSkillMeta,
+  type FrozenSkillCatalog,
+  SkillPolicy,
+} from "./skill-policy.js";
 export interface TurnToolBindingTurnMeta {
   readonly threadId: string;
   readonly runId: string;

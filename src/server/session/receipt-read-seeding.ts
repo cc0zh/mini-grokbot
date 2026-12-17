@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { WorkspaceManifest } from "../../shared/workspace-schemas.js";
 import { stmt } from "../infra/sql-primitives.js";
+import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import { isFileReadTool, isFileWriteTool, isMultiFileReadTool } from "../tools/tool-spec.js";
 import { isBoundWorkspaceDir, readWorkspaceFileRange } from "../workspace/workspace-fs.js";
 import { createWorkspaceIgnoreMatcher } from "../workspace/workspace-ignore.js";

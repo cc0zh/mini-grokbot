@@ -4,12 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import {
-  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
-  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
-  MEMORY_FILE_SOFT_DIRTY_NOTICE,
-  type MemoryCompactionCandidateInput,
-} from "../../shared/memory-schemas.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { startUnrefTimer } from "../infra/timers.js";
 import type {
@@ -41,6 +35,12 @@ import {
   resolveWorkerL1MemoryInTx,
   searchAgentMemoryOp,
 } from "./memory-operations.js";
+import {
+  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  MEMORY_FILE_SOFT_DIRTY_NOTICE,
+  type MemoryCompactionCandidateInput,
+} from "./memory-types.js";
 
 function sha256Text(text: string): string {
   return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");

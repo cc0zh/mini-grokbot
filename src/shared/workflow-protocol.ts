@@ -1,20 +1,11 @@
 import { z } from "zod";
 import {
-  type AgentType,
   agentTypeSchema,
-  type CapabilityPackId,
   capabilityPackIdSchema,
-} from "./agent-primitives.js";
-import type { WorkerReceipt } from "./domain.js";
-import { skillNameListSchema } from "./skill-schemas.js";
-import {
-  type CheckpointFileChange,
-  checkpointFileChangeSchema,
-  type SnapshotReadSet,
   snapshotSandboxModeSchema,
-  snapshotStatusSchema,
-  type WorkspaceManifest,
-} from "./workspace-schemas.js";
+} from "./agent-primitives.js";
+import { skillNameListSchema } from "./skill-protocol.js";
+import { checkpointFileChangeSchema, snapshotStatusSchema } from "./workspace-protocol.js";
 
 const id = z.string().min(1);
 const timestamp = z.iso.datetime();
@@ -27,13 +18,6 @@ export const MAX_LOOP_BOUNCES = 5;
 export const SESSION_SLOT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const BRANCH_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 export const WORKFLOW_PRESET_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-
-export const workflowBuiltinPresetIdSchema = z.enum([
-  "arena-compare",
-  "tdd-critic-loop",
-  "parallel-research",
-  "shadow-self-heal",
-]);
 
 export const workflowPresetIdSchema = z
   .string()
@@ -204,28 +188,6 @@ export const workflowNodeRuntimeStateSchema = z.strictObject({
   updatedAt: timestamp,
 });
 
-export const workflowRunRecordSchema = z.strictObject({
-  id,
-  topicId: id,
-  rootSnapshotId: id,
-  originSessionId: id.nullable().default(null),
-  originMessageId: id.nullable().default(null),
-  presetId: workflowPresetIdSchema.nullable().default(null),
-  presetSource: workflowPresetSourceSchema.default("builtin"),
-  triggerSource: workflowTriggerSourceSchema.default("manual"),
-  scheduleId: id.nullable().default(null),
-  stoppedByUser: z.boolean().default(false),
-  title: nonblankText,
-  blueprint: workflowBlueprintSchema,
-  nodeStates: z.record(z.string().min(1), workflowNodeRuntimeStateSchema).default({}),
-  slotThreads: z.record(z.string().min(1), id).default({}),
-  edgeBounces: z.record(z.string().min(1), z.int().nonnegative()).default({}),
-  status: workflowRunStatusSchema,
-  mergedCheckpointId: id.nullable().default(null),
-  createdAt: timestamp,
-  updatedAt: timestamp,
-});
-
 export const workflowBranchCompareItemSchema = z.strictObject({
   branchKey: nonblankText,
   label: nonblankText,
@@ -279,8 +241,6 @@ export const deskWorkflowActionResponseSchema = z.strictObject({
 });
 
 export type WorkflowDerivedFrom = z.infer<typeof workflowDerivedFromSchema>;
-
-export type WorkflowBuiltinPresetId = z.infer<typeof workflowBuiltinPresetIdSchema>;
 export type WorkflowPresetId = z.infer<typeof workflowPresetIdSchema>;
 export type WorkflowTriggerSource = z.infer<typeof workflowTriggerSourceSchema>;
 export type WorkflowPresetSource = z.infer<typeof workflowPresetSourceSchema>;
@@ -304,236 +264,7 @@ export type WorkflowLoopEdge = z.infer<typeof workflowLoopEdgeSchema>;
 export type WorkflowEdge = z.infer<typeof workflowEdgeSchema>;
 export type WorkflowBlueprint = z.infer<typeof workflowBlueprintSchema>;
 export type WorkflowNodeRuntimeState = z.infer<typeof workflowNodeRuntimeStateSchema>;
-export type WorkflowRunRecord = z.infer<typeof workflowRunRecordSchema>;
 export type WorkflowBranchCompareItem = z.infer<typeof workflowBranchCompareItemSchema>;
 export type WorkflowRunSummary = z.infer<typeof workflowRunSummarySchema>;
 export type DeskListWorkflowsResponse = z.infer<typeof deskListWorkflowsResponseSchema>;
 export type DeskWorkflowActionResponse = z.infer<typeof deskWorkflowActionResponseSchema>;
-
-export type WorkflowValidationErrorCode =
-  | "empty_nodes"
-  | "too_many_nodes"
-  | "duplicate_node_id"
-  | "duplicate_edge_id"
-  | "missing_entry_node"
-  | "dangling_edge_node"
-  | "invalid_fork_branches"
-  | "duplicate_branch_key"
-  | "unbounded_cycle"
-  | "loop_crosses_fork_join"
-  | "concurrent_session_slot_conflict"
-  | "capability_pack_not_allowed"
-  | "invalid_verify_command"
-  | "invalid_verify_path"
-  | "invalid_agent_type"
-  | "incompatible_agent_sandbox"
-  | "invalid_blueprint_syntax";
-
-export interface WorkflowValidationError {
-  readonly code: WorkflowValidationErrorCode;
-  readonly message: string;
-  readonly nodeId?: string;
-  readonly edgeId?: string;
-}
-
-export type WorkflowValidationResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly errors: readonly WorkflowValidationError[] };
-
-export interface WorkflowVerifyGateReceiptInput {
-  readonly receiptId: string;
-  readonly toolName: string;
-  readonly ok: boolean;
-  readonly argsJson: string;
-  readonly fileSha256: string;
-  readonly createdAt: string;
-}
-
-export interface WorkflowVerifyGateEvalInput {
-  readonly gate: WorkflowVerifyGatePredicate;
-  readonly currentTreeSha256: string;
-  readonly receiptsInTurn: readonly WorkflowVerifyGateReceiptInput[];
-  readonly existingFiles?: Readonly<Record<string, { readonly size: number }>>;
-  readonly workerReceipt?: WorkerReceipt | null;
-}
-
-export type WorkflowVerifyGateEvalResult =
-  | {
-      readonly status: "passed";
-      readonly receiptId: string | null;
-      readonly summary: string;
-    }
-  | {
-      readonly status: "needs_host_rerun";
-      readonly command: string;
-      readonly args: readonly string[];
-      readonly argv: readonly string[];
-      readonly timeoutMs?: number;
-    }
-  | {
-      readonly status: "failed";
-      readonly reason: string;
-      readonly receiptId?: string | null;
-    };
-
-export type WorkflowNodeOutcome =
-  | {
-      readonly kind: "task_completed";
-      readonly workerReceipt: WorkerReceipt | null;
-      readonly snapshotId: string | null;
-      readonly reviewRejected?: boolean;
-      readonly feedback?: string;
-    }
-  | {
-      readonly kind: "task_failed";
-      readonly errorMessage: string;
-      readonly snapshotId: string | null;
-    }
-  | {
-      readonly kind: "verify_passed";
-      readonly receiptId: string | null;
-      readonly summary: string;
-      readonly snapshotId: string | null;
-      readonly stdout?: string;
-      readonly stderr?: string;
-    }
-  | {
-      readonly kind: "verify_failed";
-      readonly reason: string;
-      readonly receiptId?: string | null;
-      readonly snapshotId: string | null;
-      readonly stdout?: string;
-      readonly stderr?: string;
-    }
-  | {
-      readonly kind: "join_settled";
-      readonly mergedSnapshotId: string | null;
-    };
-
-export type WorkflowEffect =
-  | {
-      readonly kind: "fork_snapshots";
-      readonly fromSnapshotId: string | null;
-      readonly edgeId: string;
-      readonly branches: readonly {
-        readonly branchKey: string;
-        readonly label: string;
-        readonly targetNodeId: string;
-        readonly promptOverride?: string;
-      }[];
-    }
-  | {
-      readonly kind: "dispatch_task_node";
-      readonly nodeId: string;
-      readonly branchKey: string;
-      readonly snapshotId: string | null;
-      readonly promptFeedback?: string;
-      readonly promptOverride?: string;
-    }
-  | {
-      readonly kind: "run_host_verify";
-      readonly nodeId: string;
-      readonly branchKey: string;
-      readonly snapshotId: string | null;
-    }
-  | {
-      readonly kind: "evaluate_join";
-      readonly nodeId: string;
-      readonly branchKey: string;
-    }
-  | {
-      readonly kind: "promote_snapshot";
-      readonly snapshotId: string;
-      readonly branchKey: string;
-    }
-  | {
-      readonly kind: "create_attention";
-      readonly attentionType: "READY_FOR_REVIEW" | "NEED_DECISION" | "STALLED_OR_ERROR";
-      readonly summary: string;
-      readonly branchKeys?: readonly string[];
-    }
-  | {
-      readonly kind: "silent_drop_run";
-      readonly reason: string;
-    }
-  | {
-      readonly kind: "fail_run";
-      readonly reason: string;
-    }
-  | {
-      readonly kind: "complete_run";
-      readonly winningSnapshotId?: string | null;
-    };
-
-export interface WorkflowAdvanceInput {
-  readonly blueprint: WorkflowBlueprint;
-  readonly nodeStates: Readonly<Record<string, WorkflowNodeRuntimeState>>;
-  readonly edgeBounces: Readonly<Record<string, number>>;
-  readonly completedNodeId: string;
-  readonly branchKey: string;
-  readonly outcome: WorkflowNodeOutcome;
-  readonly nowIso: string;
-}
-
-export interface WorkflowAdvanceResult {
-  readonly nodeStates: Record<string, WorkflowNodeRuntimeState>;
-  readonly edgeBounces: Record<string, number>;
-  readonly nextRunStatus: WorkflowRunStatus;
-  readonly effects: readonly WorkflowEffect[];
-}
-
-export interface WorkflowJoinBranchResult {
-  readonly branchKey: string;
-  readonly label: string;
-  readonly snapshotId: string;
-  readonly verified: boolean;
-  readonly headManifest: Readonly<WorkspaceManifest>;
-  readonly readSet: Readonly<SnapshotReadSet>;
-  readonly writeSet?: readonly CheckpointFileChange[];
-}
-
-export interface WorkflowEvaluateJoinInput {
-  readonly joinNode: WorkflowJoinNode;
-  readonly branchResults: readonly WorkflowJoinBranchResult[];
-  readonly baseManifest: Readonly<WorkspaceManifest>;
-  readonly liveManifest: Readonly<WorkspaceManifest>;
-  readonly hasDownstreamEdge: boolean;
-}
-
-export type WorkflowEvaluateJoinResult =
-  | {
-      readonly decision: "promote_directly";
-      readonly winningSnapshotIds: readonly string[];
-      readonly mergedManifest: WorkspaceManifest;
-      readonly mergedWriteSet: readonly CheckpointFileChange[];
-    }
-  | {
-      readonly decision: "materialize_merged_snapshot";
-      readonly sourceSnapshotIds: readonly string[];
-      readonly mergedManifest: WorkspaceManifest;
-      readonly mergedWriteSet: readonly CheckpointFileChange[];
-      readonly mergedReadSet: SnapshotReadSet;
-    }
-  | {
-      readonly decision: "suspend_human_compare";
-      readonly attentionType: "READY_FOR_REVIEW" | "NEED_DECISION";
-      readonly candidateBranchKeys: readonly string[];
-      readonly reason: string;
-      readonly conflictingPaths?: readonly string[];
-    }
-  | {
-      readonly decision: "silent_drop";
-      readonly reason: string;
-    };
-
-export interface WorkflowPresetBuildArgs {
-  readonly title?: string;
-  readonly prompt?: string;
-  readonly verifyCommand?: string;
-  readonly branches?: readonly string[];
-  readonly maxBounces?: number;
-  readonly capabilityPacks?: readonly CapabilityPackId[];
-  readonly args?: Readonly<Record<string, unknown>>;
-  readonly agentType?: AgentType;
-  readonly skills?: readonly string[];
-}

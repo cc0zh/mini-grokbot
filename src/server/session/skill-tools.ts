@@ -13,8 +13,8 @@ import {
   type DiscoveredSkillMeta,
   type FrozenSkillCatalog,
   MAX_SKILL_BODY_CHARS,
-} from "../../shared/skill-schemas.js";
-import { SkillPolicy } from "./skill-policy.js";
+  SkillPolicy,
+} from "./skill-policy.js";
 
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
 

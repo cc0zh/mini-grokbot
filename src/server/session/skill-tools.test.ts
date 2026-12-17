@@ -2,8 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { estimateTextTokens } from "../../shared/domain.js";
-import { MAX_SKILL_BODY_CHARS } from "../../shared/skill-schemas.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { tokenizeMemoryText } from "../infra/text-tokenizer.js";
 import { runProjectScript } from "../tools/project-exec.js";
 import {
@@ -13,6 +12,7 @@ import {
   resolveBuiltinSkillsDir,
   scanSkillsRoot,
 } from "./skill-loader.js";
+import { MAX_SKILL_BODY_CHARS } from "./skill-policy.js";
 import { executeActivateSkill, isPathInsideActivatedSkillScripts } from "./skill-tools.js";
 
 describe("skill-loader & skill-tools", () => {

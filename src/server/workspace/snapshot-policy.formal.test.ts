@@ -4,20 +4,20 @@ import { describe, it } from "vitest";
 import {
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
-  MAX_CALLER_DEPTH,
+  type SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
+import { MAX_CALLER_DEPTH } from "../infra/agent-catalog.js";
+import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import {
   diffManifests,
-  type SnapshotMergeBranchInput,
-  type SnapshotSandboxMode,
   type WorkspaceManifest,
   type WorkspaceManifestEntry,
-} from "../../shared/workspace-schemas.js";
-import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
+} from "../infra/workspace-manifest.js";
 import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
 import { createToolGate, RoleToolPolicy } from "../tools/tool-gate.js";
 import { createToolPolicyRegistryView } from "../tools/tool-spec.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
+import type { SnapshotMergeBranchInput } from "./snapshot-types.js";
 
 const SYNTHETIC_POLICY_VIEW = createToolPolicyRegistryView([
   {

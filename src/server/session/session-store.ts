@@ -1,13 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
-import { AGENT_TYPE_IDS, type CapabilityPackId } from "../../shared/agent-primitives.js";
+import type { CapabilityPackId } from "../../shared/agent-primitives.js";
 import {
   attentionItemStatusSchema,
   attentionItemTypeSchema,
-  type EpochFenceToken,
-  mintEpochFenceToken,
-} from "../../shared/domain.js";
+} from "../../shared/attention-protocol.js";
 import {
-  MAILBOX_SIGNAL_KINDS,
   MESSAGE_SENDER_KINDS,
   RUN_FAILURES,
   RUN_OWNER_KINDS,
@@ -15,10 +12,11 @@ import {
   type RunFailure,
   runStatusSchema,
   SESSION_KINDS,
-  WORKER_ASK_RELAY_STATUSES,
   WORKER_STATES,
   type WorkerState,
-} from "../../shared/session-state.js";
+} from "../../shared/session-protocol.js";
+import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
+import { type EpochFenceToken, mintEpochFenceToken } from "../infra/epoch-fence.js";
 import { sqlEnumList, stmt } from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
@@ -29,6 +27,7 @@ import * as MailboxMod from "./mailbox-store.js";
 import { collectInheritedReadSlices } from "./receipt-read-seeding.js";
 import { ReceiptStore } from "./receipt-store.js";
 import { RunStore } from "./run-store.js";
+import { MAILBOX_SIGNAL_KINDS, WORKER_ASK_RELAY_STATUSES } from "./session-types.js";
 import * as StandaloneSessions from "./standalone-sessions.js";
 import * as TaskMetaMod from "./task-meta.js";
 import { ThreadStore } from "./thread-store.js";

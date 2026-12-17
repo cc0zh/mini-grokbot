@@ -1,15 +1,13 @@
 import { randomUUID } from "node:crypto";
+import type { DeskSendMessageBody, DeskSendMessageResponse } from "../../shared/http.js";
 import type {
   DeskBlockedToolAttempt,
-  DeskQueuedUpdate,
-  DeskSendMessageBody,
-  DeskSendMessageResponse,
-  DeskToolActivityEvent,
   RawLlmUsage,
-  SessionActivityEvent,
+  RunFailure,
+  RunOwnerKind,
   WorkerReceipt,
-} from "../../shared/domain.js";
-import type { RunFailure, RunOwnerKind } from "../../shared/session-state.js";
+} from "../../shared/session-protocol.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { isTurnLive } from "./desk-actions.js";
 import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
@@ -35,6 +33,7 @@ import {
   type DeliverSignalResult,
   deliverSignal as mailboxDeliverSignal,
 } from "./session-mailbox.js";
+import type { DeskToolActivityEvent, SessionActivityEvent } from "./session-types.js";
 import { type KernelEffect, TurnKernel } from "./turn-kernel.js";
 import { createTurnTraceSession, type TurnTraceSession } from "./turn-trace-recorder.js";
 

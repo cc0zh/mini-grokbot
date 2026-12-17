@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterAll, describe, expect, it } from "vitest";
-import type { DeskQueuedUpdate } from "../../shared/domain.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { isNoticeTargetClaimable } from "./control-role-spec.js";
 import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";

@@ -1,12 +1,11 @@
 import type { AgentType } from "../../shared/agent-primitives.js";
-import { escapeXmlAttr } from "../../shared/domain.js";
 import type {
   WorkflowBlueprint,
   WorkflowNode,
   WorkflowNodeRuntimeState,
   WorkflowTaskNode,
-} from "../../shared/workflow-schemas.js";
-
+} from "../../shared/workflow-protocol.js";
+import { escapeXmlAttr } from "../infra/prompt-xml.js";
 export const UPSTREAM_HANDOFF_MAX_CHARS = 3_200;
 const MAX_HANDOFF_SUMMARY_CHARS = 360;
 const MAX_HANDOFF_FILES_PER_NODE = 16;

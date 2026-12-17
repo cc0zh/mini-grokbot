@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { diffManifests } from "../../shared/workspace-schemas.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
+import { diffManifests } from "../infra/workspace-manifest.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createCoworkerSessionOp } from "../session/project-operations.js";
 import {

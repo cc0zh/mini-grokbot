@@ -1,8 +1,8 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { estimateTextTokens } from "../../shared/domain.js";
-import type { ContextSegmentId, DeskContextTelemetry } from "../../shared/workspace-schemas.js";
+import type { ContextSegmentId, DeskContextTelemetry } from "../../shared/http.js";
+import { estimateTextTokens } from "../../shared/text-tokens.js";
 import { Popover } from "../ui/popover.js";
 
 const SEGMENT_COLORS: Readonly<Record<ContextSegmentId, string>> = {

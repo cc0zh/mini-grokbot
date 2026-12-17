@@ -1,6 +1,6 @@
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { StageSubagentSummary, TaskMeta } from "../../shared/workspace-schemas.js";
-
+import type { StageSubagentSummary } from "../../shared/http.js";
+import type { TaskMeta } from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 export type DockedTodoStepStatus = "pending" | "active" | "done" | "failed" | "unfinished";
 export type DockedTodoMode = "none" | "running" | "completed" | "unfinished";
 

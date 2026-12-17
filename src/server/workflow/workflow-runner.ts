@@ -1,20 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
-import type { ForkPromoteStrategy } from "../../shared/session-state.js";
 import type {
   WorkflowBlueprint,
-  WorkflowEffect,
   WorkflowNode,
-  WorkflowNodeOutcome,
   WorkflowNodeRuntimeState,
-  WorkflowPresetBuildArgs,
   WorkflowPresetId,
   WorkflowPresetSource,
   WorkflowRunSummary,
   WorkflowTriggerSource,
-  WorkflowValidationError,
-} from "../../shared/workflow-schemas.js";
-import type { WorkspaceManifest } from "../../shared/workspace-schemas.js";
+} from "../../shared/workflow-protocol.js";
+import type { ForkPromoteStrategy } from "../../shared/workspace-protocol.js";
+import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import { SkillPolicy } from "../session/skill-policy.js";
@@ -48,6 +44,12 @@ import {
 } from "./workflow-runner-effects.js";
 import { requireWorkflows } from "./workflow-settlement-effects.js";
 import type { WorkflowStore } from "./workflow-store.js";
+import type {
+  WorkflowEffect,
+  WorkflowNodeOutcome,
+  WorkflowPresetBuildArgs,
+  WorkflowValidationError,
+} from "./workflow-types.js";
 
 export interface DispatchWorkflowInput {
   readonly topicId?: string | undefined;

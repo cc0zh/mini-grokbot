@@ -1,15 +1,12 @@
 import {
   type Topic,
+  type VerificationStatus,
   type WorkerReceipt,
   type WorkerSession,
   workerReceiptSchema,
-} from "../../shared/domain.js";
-import type { VerificationStatus } from "../../shared/session-state.js";
-import {
-  type Checkpoint,
-  type CheckpointKind,
-  diffManifests,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import type { Checkpoint, CheckpointKind } from "../../shared/workspace-protocol.js";
+import { diffManifests } from "../infra/workspace-manifest.js";
 import {
   isBoundWorkspaceDir,
   scanWorkspaceManifest,

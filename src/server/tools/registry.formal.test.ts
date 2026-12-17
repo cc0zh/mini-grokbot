@@ -4,12 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
-  AGENT_TYPE_IDS,
   type AgentType,
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
+  type SnapshotSandboxMode,
 } from "../../shared/agent-primitives.js";
-import type { SnapshotSandboxMode } from "../../shared/workspace-schemas.js";
+import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
 import { type PbtRng, runProperty } from "../infra/pbt-test-fixture.js";
 import { SECRETARY_SYSTEM_PROMPT } from "../session/desk-context.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";

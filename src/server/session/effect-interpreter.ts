@@ -1,4 +1,4 @@
-import type { DeskSseEventName } from "../../shared/domain.js";
+import type { DeskSseEventName } from "../../shared/session-protocol.js";
 import type { DeskSseDataMap } from "../infra/desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { applySessionCompactionRoll } from "./session-handoff.js";

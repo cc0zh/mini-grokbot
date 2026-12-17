@@ -4,9 +4,9 @@ import path from "node:path";
 import {
   type WorkflowPresetId,
   type WorkflowPresetSource,
-  workflowBuiltinPresetIdSchema,
   workflowPresetIdSchema,
-} from "../../shared/workflow-schemas.js";
+} from "../../shared/workflow-protocol.js";
+import { workflowBuiltinPresetIdSchema } from "./workflow-types.js";
 
 const WORKFLOW_FILE_EXTS = [".yaml", ".yml", ".json"] as const;
 

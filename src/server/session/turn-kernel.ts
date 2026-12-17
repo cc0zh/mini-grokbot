@@ -1,20 +1,17 @@
 import { createHash } from "node:crypto";
 import type {
   DeskBlockedToolAttempt,
-  DeskQueuedUpdate,
-  DeskSseEventName,
-  WorkerReceipt,
-} from "../../shared/domain.js";
-import type {
-  DeskQueuedUpdateKind,
   DeskRunFinishedStatus,
+  DeskSseEventName,
   DeskUpdateReason,
   RunFailure,
   RunOwnerKind,
   SessionKind,
+  WorkerReceipt,
   WorkerReceiptStatus,
   WorkerState,
-} from "../../shared/session-state.js";
+} from "../../shared/session-protocol.js";
+import type { DeskQueuedUpdate, DeskQueuedUpdateKind } from "../infra/prompt-xml.js";
 import {
   type AttentionMutationPlan,
   AttentionPolicy,

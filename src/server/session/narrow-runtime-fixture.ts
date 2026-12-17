@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import type { DeskTopicView } from "../../shared/desk-views.js";
-import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../../shared/domain.js";
-import type { DeskUpdateReason, RunOwnerKind } from "../../shared/session-state.js";
+import type { CreateTopicBody, DeskTopicView } from "../../shared/http.js";
+import type {
+  DeskSseEventName,
+  DeskUpdateReason,
+  RunOwnerKind,
+} from "../../shared/session-protocol.js";
 import { DeskEventBus, type DeskSseDataMap } from "../infra/desk-events.js";
 import { LiveHandleRegistry } from "../infra/live-handles.js";
+import type { DeskQueuedUpdate } from "../infra/prompt-xml.js";
 import { parsePositiveIntEnv } from "../infra/sql-primitives.js";
 import { openDatabase, type SqliteDatabase } from "../infra/sqlite-executor.js";
 import type { MemoryStore } from "../memory/memory.js";

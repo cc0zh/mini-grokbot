@@ -1,8 +1,11 @@
-import type { DeskSnapshot, DeskTopicView } from "../../shared/desk-views.js";
-import type { AttentionItem, DeskWorkerSummary } from "../../shared/domain.js";
-import type { DeskResolveAttentionDecision } from "../../shared/session-state.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { Checkpoint } from "../../shared/workspace-schemas.js";
+import type {
+  AttentionItem,
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { DeskSnapshot, DeskTopicView } from "../../shared/http.js";
+import type { DeskWorkerSummary } from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import type { DeskSseUpdatedData } from "./desk-api.js";
 import type { SettledChoiceRecord, StreamBlock } from "./desk-view-model.js";
 import { mergeWorkflowRuns } from "./web-projection-kernel.js";

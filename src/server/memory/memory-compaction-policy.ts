@@ -1,17 +1,8 @@
 import { createHash } from "node:crypto";
-import { escapePromptData, escapeXmlAttr } from "../../shared/domain.js";
-import {
-  type DirtyMemoryReauditDecision,
-  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
-  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
-  MAX_MEMORY_SUMMARY_CHARS,
-  type MemoryCompactionCandidateInput,
-  type MemoryFileState,
-  type RejectedCompactionCandidate,
-  type SanitizedCompactionCandidate,
-  type StoredMemoryRecord,
-} from "../../shared/memory-schemas.js";
+import { MAX_MEMORY_SUMMARY_CHARS } from "../../shared/memory-protocol.js";
+import { escapePromptData, escapeXmlAttr } from "../infra/prompt-xml.js";
 import { canonicalTombstoneSeed, tokenizeMemoryText } from "../infra/text-tokenizer.js";
+import type { MemoryFileState } from "../infra/workspace-manifest.js";
 import type { MemoryCompactionDistillRequest } from "../session/driver-port.js";
 import {
   containsMemoryPromptInjection,
@@ -22,6 +13,15 @@ import {
   redactMemorySecrets,
   stripMemoryEchoBlocks,
 } from "./memory-sanitization.js";
+import {
+  type DirtyMemoryReauditDecision,
+  MAX_COMPACTION_NEW_ITEMS_PER_BATCH,
+  MAX_LSM_EXPERIENCE_DETAIL_CHARS,
+  type MemoryCompactionCandidateInput,
+  type RejectedCompactionCandidate,
+  type SanitizedCompactionCandidate,
+  type StoredMemoryRecord,
+} from "./memory-types.js";
 
 export function computeTombstoneFingerprint(summary: string, detail = ""): string {
   return createHash("sha256")

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/desk-views.js";
-import type { AttentionItem, Message } from "../../shared/domain.js";
-import type { WorkerState } from "../../shared/session-state.js";
-import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type { Checkpoint, TaskMeta, TaskTodo } from "../../shared/workspace-schemas.js";
+import type { AttentionItem } from "../../shared/attention-protocol.js";
+import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/http.js";
+import type { Message, TaskMeta, TaskTodo, WorkerState } from "../../shared/session-protocol.js";
+import type { WorkflowBlueprint, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import {
   collectSessionFileTouches,
   collectVisibleWorkflows,

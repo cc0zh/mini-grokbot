@@ -1,5 +1,4 @@
-import type { PublicSkillMeta, SkillOrigin } from "../../shared/skill-schemas.js";
-
+import type { PublicSkillMeta, SkillOrigin } from "../../shared/skill-protocol.js";
 /**
  * Strictly isomorphic to backend LEADING_SKILL_INVOCATION_RE:
  * only triggers at the start of the composer before the cursor,

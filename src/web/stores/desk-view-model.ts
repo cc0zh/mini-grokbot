@@ -1,20 +1,22 @@
-import type { DeskSessionSnapshot, DeskSnapshot, DeskTopicView } from "../../shared/desk-views.js";
+import type { AttentionItem } from "../../shared/attention-protocol.js";
+import type {
+  DeskSessionSnapshot,
+  DeskSnapshot,
+  DeskTopicView,
+  DeskTurnToolReceipt,
+  StageSubagentSummary,
+} from "../../shared/http.js";
 import type {
   AssistantMessage,
-  AttentionItem,
   DeskWorkerSummary,
   Message,
   Run,
-  UserMessage,
-} from "../../shared/domain.js";
-import type { RunFailure } from "../../shared/session-state.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
-import type {
-  Checkpoint,
-  DeskTurnToolReceipt,
-  StageSubagentSummary,
+  RunFailure,
   TaskMeta,
-} from "../../shared/workspace-schemas.js";
+  UserMessage,
+} from "../../shared/session-protocol.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { Checkpoint } from "../../shared/workspace-protocol.js";
 import {
   type ParsedDeskDispatch,
   type ParsedDeskUpdates,

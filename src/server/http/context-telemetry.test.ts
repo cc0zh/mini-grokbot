@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
-import { deskContextTelemetrySchema } from "../../shared/workspace-schemas.js";
+import { deskContextTelemetrySchema } from "../../shared/http.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { collectSessionContextData } from "../session/context-snapshot.js";
 import { SessionStore } from "../session/session-store.js";

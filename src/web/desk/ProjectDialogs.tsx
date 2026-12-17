@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { CapabilityPackId } from "../../shared/agent-primitives.js";
-import type { DeskTopicView } from "../../shared/desk-views.js";
+import type { DeskTopicView } from "../../shared/http.js";
 import type { DeskApi, DeskUpdateTopicPatch } from "../stores/desk-api.js";
 import { Button } from "../ui/button.js";
 import { Checkbox } from "../ui/checkbox.js";

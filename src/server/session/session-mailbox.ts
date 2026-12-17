@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
+import type { DeskSendMessageResponse } from "../../shared/http.js";
 import type {
-  DeskSendMessageResponse,
-  EpochFenceToken,
+  SessionKind,
   Topic,
   UserMessage,
   WorkerSession,
-} from "../../shared/domain.js";
-import type { SessionKind, WorkerState } from "../../shared/session-state.js";
+  WorkerState,
+} from "../../shared/session-protocol.js";
+import type { EpochFenceToken } from "../infra/epoch-fence.js";
 import { type DeskRuntimeContext, type OpaqueRoleKind, sealRoleKind } from "./desk-types.js";
 import { DispatchPolicy } from "./execution-policies.js";
 import type { SessionStore } from "./session-store.js";

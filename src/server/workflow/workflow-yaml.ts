@@ -1,5 +1,7 @@
-import { AGENT_TYPE_IDS, type AgentType } from "../../shared/agent-primitives.js";
-import type { WorkflowBlueprint, WorkflowValidationError } from "../../shared/workflow-schemas.js";
+import type { AgentType } from "../../shared/agent-primitives.js";
+import type { WorkflowBlueprint } from "../../shared/workflow-protocol.js";
+import { AGENT_TYPE_IDS } from "../infra/agent-catalog.js";
+import type { WorkflowValidationError } from "./workflow-types.js";
 
 const VALID_AGENT_TYPES = new Set<string>(AGENT_TYPE_IDS);
 const READONLY_AGENT_TYPES = new Set<AgentType>(["scout", "reviewer"]);

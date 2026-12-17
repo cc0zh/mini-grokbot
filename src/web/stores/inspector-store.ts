@@ -1,4 +1,4 @@
-import type { DeskSnapshotFileDiffResponse } from "../../shared/workspace-schemas.js";
+import type { DeskSnapshotFileDiffResponse } from "../../shared/workspace-protocol.js";
 import { type DeskApi, DeskHttpError } from "./desk-api.js";
 import type { InspectorTab } from "./parsers.js";
 import { createStoreCell, type StoreCell } from "./store-cell.js";

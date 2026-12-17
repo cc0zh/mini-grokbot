@@ -1,5 +1,4 @@
 import type { DatabaseSync } from "node:sqlite";
-import { workerReceiptSchema } from "../../shared/domain.js";
 import {
   type TaskLifecycleMode,
   type TaskMeta,
@@ -7,7 +6,8 @@ import {
   type TaskStageVisit,
   type TaskTodo,
   taskMetaSchema,
-} from "../../shared/workspace-schemas.js";
+  workerReceiptSchema,
+} from "../../shared/session-protocol.js";
 import { nowIso, type Row, stmt } from "../infra/sql-primitives.js";
 import {
   parseRawThreadMeta,

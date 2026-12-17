@@ -1,9 +1,9 @@
 import {
+  TodoPolicy,
   type TodoWriteInput,
   type TodoWriteResult,
   todoWriteInputSchema,
-} from "../../shared/workspace-schemas.js";
-import { TodoPolicy } from "../session/todo-policy.js";
+} from "../session/todo-policy.js";
 import { defineTool } from "./define-tool.js";
 
 export const todoWriteTool = defineTool({

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { utf8ByteLength } from "../../shared/domain.js";
+import { utf8ByteLength } from "../infra/prompt-xml.js";
 import {
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,

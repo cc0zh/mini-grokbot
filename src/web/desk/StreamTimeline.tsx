@@ -4,10 +4,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type { DeskTopicView } from "../../shared/desk-views.js";
-import type { AttentionItem } from "../../shared/domain.js";
-import type { DeskResolveAttentionDecision } from "../../shared/session-state.js";
-import type { WorkflowRunSummary } from "../../shared/workflow-schemas.js";
+import type {
+  AttentionItem,
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { DeskTopicView } from "../../shared/http.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import {
   useDeskStores,
   useFeedbackSlice,

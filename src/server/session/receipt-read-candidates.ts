@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import type { WorkspaceManifest } from "../../shared/workspace-schemas.js";
+import type { WorkspaceManifest } from "../infra/workspace-manifest.js";
 import {
   isFileReadTool,
   isFileTargetTool,

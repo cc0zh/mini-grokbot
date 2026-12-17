@@ -1,19 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
+  type SnapshotSandboxMode,
+  snapshotSandboxModeSchema,
+} from "../../shared/agent-primitives.js";
+import {
   type Checkpoint,
   type CheckpointFileChange,
   type CheckpointKind,
-  type CowReadonlyMount,
-  type SnapshotReadSet,
-  type SnapshotRecord,
-  type SnapshotSandboxMode,
   type SnapshotStatus,
-  snapshotRecordSchema,
-  snapshotSandboxModeSchema,
   snapshotStatusSchema,
-  type WorkspaceManifest,
-} from "../../shared/workspace-schemas.js";
+} from "../../shared/workspace-protocol.js";
 import { encodeText, nowIso, sqlEnumList, stmt } from "../infra/sql-primitives.js";
 import {
   getSqliteExecutor,
@@ -21,6 +18,11 @@ import {
   type SqliteExecutor,
   type SqliteExecutorTarget,
 } from "../infra/sqlite-executor.js";
+import type {
+  CowReadonlyMount,
+  SnapshotReadSet,
+  WorkspaceManifest,
+} from "../infra/workspace-manifest.js";
 import {
   commitPreparedCheckpoint,
   deleteRewindJournal,
@@ -37,6 +39,7 @@ import {
   resolveSnapshotLineageOrigin,
   snapshotFromRow,
 } from "./snapshot-diff.js";
+import { type SnapshotRecord, snapshotRecordSchema } from "./snapshot-types.js";
 import { resolveVerifiedCowSandboxMounts } from "./workspace-cow-sandbox.js";
 import type { WorkspaceManifestEntry } from "./workspace-fs.js";
 import {

@@ -4,12 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  MAX_L1_MEMORY_BUDGET_BYTES,
-  MEMORY_FILE_SOFT_DIRTY_NOTICE,
-  type MemoryKind,
-  type MemoryScope,
-} from "../../shared/memory-schemas.js";
+import type { MemoryKind, MemoryScope } from "../../shared/memory-protocol.js";
 import { decodeText, encodeText } from "../infra/sql-primitives.js";
 import { openDatabase, SqliteExecutor } from "../infra/sqlite-executor.js";
 import { formatMemoryIndexXml } from "../session/desk-prompt-parts.js";
@@ -21,6 +16,7 @@ import {
   resolveWorkerL1MemoryInTx,
   searchAgentMemoryOp,
 } from "./memory-operations.js";
+import { MAX_L1_MEMORY_BUDGET_BYTES, MEMORY_FILE_SOFT_DIRTY_NOTICE } from "./memory-types.js";
 
 interface BenchmarkCorpusEntry {
   readonly key: string;

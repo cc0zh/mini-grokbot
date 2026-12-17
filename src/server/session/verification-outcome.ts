@@ -1,4 +1,4 @@
-import type { VerificationStatus } from "../../shared/session-state.js";
+import type { VerificationStatus } from "../../shared/session-protocol.js";
 import type { ObservedFileMutation, ObservedScriptRun } from "./receipt-schemas.js";
 
 export interface VerificationOutcomeResult {

@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { DeskTopicView } from "../../shared/desk-views.js";
-import type { AttentionItem } from "../../shared/domain.js";
-import type { DeskResolveAttentionDecision } from "../../shared/session-state.js";
+import type {
+  AttentionItem,
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { DeskTopicView } from "../../shared/http.js";
 import { resolveChoiceShortcutAction } from "../stores/desk-update-router.js";
 import type { SettledChoiceRecord } from "../stores/desk-view-model.js";
 import {

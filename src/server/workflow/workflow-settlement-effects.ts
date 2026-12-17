@@ -1,11 +1,4 @@
-import type {
-  WorkflowEffect,
-  WorkflowEvaluateJoinResult,
-  WorkflowJoinNode,
-  WorkflowNodeRuntimeState,
-  WorkflowRunRecord,
-} from "../../shared/workflow-schemas.js";
-import type { SnapshotRecord } from "../../shared/workspace-schemas.js";
+import type { WorkflowJoinNode, WorkflowNodeRuntimeState } from "../../shared/workflow-protocol.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
 import type { SessionStore } from "../session/session-store.js";
 import {
@@ -15,8 +8,14 @@ import {
   teardownSandboxDirsSafe,
 } from "../workspace/snapshot-operations.js";
 import type { SnapshotStore } from "../workspace/snapshot-store.js";
+import type { SnapshotRecord } from "../workspace/snapshot-types.js";
 import { WorkflowKernel } from "./workflow-kernel.js";
 import type { WorkflowStore } from "./workflow-store.js";
+import type {
+  WorkflowEffect,
+  WorkflowEvaluateJoinResult,
+  WorkflowRunRecord,
+} from "./workflow-types.js";
 
 export function requireWorkflows(ctx: DeskRuntimeContext): WorkflowStore {
   if (!ctx.workflows) {

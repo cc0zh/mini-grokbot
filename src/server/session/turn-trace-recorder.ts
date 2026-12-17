@@ -1,5 +1,8 @@
-import type { DeskBlockedToolAttempt, WorkerReceipt } from "../../shared/domain.js";
-import type { RunFailure } from "../../shared/session-state.js";
+import type {
+  DeskBlockedToolAttempt,
+  RunFailure,
+  WorkerReceipt,
+} from "../../shared/session-protocol.js";
 import type {
   TraceExternalTape,
   TraceLlmFrame,

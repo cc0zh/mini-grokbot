@@ -1,29 +1,31 @@
 import { randomUUID } from "node:crypto";
-import { CAPABILITY_PACK_IDS, MAX_ACTIVE_COWORKERS } from "../../shared/agent-primitives.js";
-import type {
-  DeskSessionSnapshot,
-  DeskSnapshot,
-  DeskTopicView,
-  StageLoopView,
-} from "../../shared/desk-views.js";
+import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import type {
   CreateTopicBody,
   DeskCreateSessionBody,
-  DeskUpdateTaskMetaBody,
-  DeskWorkerSummary,
-  Schedule,
-  SecretarySession,
-  Topic,
+  DeskSessionSnapshot,
+  DeskSnapshot,
+  DeskTopicView,
+  SessionHandoffResult,
+  StageLoopView,
   UpdateTopicBody,
+} from "../../shared/http.js";
+import type { Schedule } from "../../shared/schedule-protocol.js";
+import type {
+  DeskWorkerSummary,
+  SecretarySession,
+  TaskMeta,
+  Topic,
   WorkerSession,
-} from "../../shared/domain.js";
-import type { SessionHandoffResult, TaskMeta } from "../../shared/workspace-schemas.js";
+} from "../../shared/session-protocol.js";
+import { MAX_ACTIVE_COWORKERS } from "../infra/agent-catalog.js";
 import { ImagePolicy } from "../infra/image-policy.js";
 import type { WorkflowStore } from "../workflow/workflow-store.js";
 import { provisionManagedWorkspaceDir } from "../workspace/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { resolveSessionRollThreshold, rollSessionIfNeeded } from "./session-handoff.js";
 import type { SessionStore } from "./session-store.js";
+import type { DeskUpdateTaskMetaBody } from "./session-types.js";
 import { buildStageLoopView } from "./stage-loop-view.js";
 import { validateTaskStage } from "./task-meta.js";
 

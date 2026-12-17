@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
-import type { WorkerReceipt } from "../../shared/domain.js";
+import type { WorkerReceipt } from "../../shared/session-protocol.js";
+import type { WorkflowVerifyGatePredicate } from "../../shared/workflow-protocol.js";
+import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
+import { canonicalizeExecArgv } from "../infra/exec-argv.js";
+import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
+import type { DeskRuntimeContext } from "../session/desk-types.js";
+import { DEFAULT_TREE_HASH_EXEC_TOOL_ID, isTreeHashExecTool } from "../tools/tool-spec.js";
 import type {
   WorkflowVerifyGateEvalInput,
   WorkflowVerifyGateEvalResult,
-  WorkflowVerifyGatePredicate,
   WorkflowVerifyGateReceiptInput,
-} from "../../shared/workflow-schemas.js";
-import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
-import type { CowReadonlyMount, SnapshotRecord } from "../../shared/workspace-schemas.js";
-import { canonicalizeExecArgv } from "../infra/exec-argv.js";
-import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { DEFAULT_TREE_HASH_EXEC_TOOL_ID, isTreeHashExecTool } from "../tools/tool-spec.js";
+} from "../workflow/workflow-types.js";
 import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
+import type { SnapshotRecord } from "./snapshot-types.js";
 import { resolveVerifiedCowSandboxMounts } from "./workspace-cow-sandbox.js";
 
 const EXEC_TOOL_NAME = DEFAULT_TREE_HASH_EXEC_TOOL_ID;

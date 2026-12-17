@@ -6,8 +6,8 @@ import {
   scheduleKindSchema,
   scheduleSchema,
   scheduleStatusSchema,
-} from "../../shared/domain.js";
-import type { WorkflowPresetId } from "../../shared/workflow-schemas.js";
+} from "../../shared/schedule-protocol.js";
+import type { WorkflowPresetId } from "../../shared/workflow-protocol.js";
 import {
   decodeText,
   encodeText,
