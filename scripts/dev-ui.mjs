@@ -24,8 +24,8 @@ const accessToken = process.env.ACCESS_TOKEN?.trim() || "dev-ui-token";
 
 ensureDistBuilt({ rootDir, force: !skipBuild });
 
-const { createService } = await import("../dist/transport/service.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
+const { createService } = await import("../dist/server/http/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/shared/agent-primitives.js");
 
 function hasToolResultInTurn(messages) {
   const list = Array.isArray(messages) ? messages : [];

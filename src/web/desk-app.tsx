@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo } from "react";
-import type { DeskTopicView } from "../contracts/desk-views.js";
-import type { Schedule } from "../contracts/domain.js";
+import type { DeskTopicView } from "../shared/desk-views.js";
+import type { Schedule } from "../shared/domain.js";
 import { ContextInspector } from "./desk/ContextInspector.js";
 import { DeskComposer } from "./desk/DeskComposer.js";
 import { DeskTopbar } from "./desk/DeskTopbar.js";
@@ -16,9 +16,9 @@ import {
   useDeskStores,
   useSessionSlice,
   useUiSlice,
-} from "./state/desk-stores.js";
-import { deskStorage } from "./state/parsers.js";
-import { markDeskRender, useStoreSlice } from "./state/store-cell.js";
+} from "./stores/desk-stores.js";
+import { deskStorage } from "./stores/parsers.js";
+import { markDeskRender, useStoreSlice } from "./stores/store-cell.js";
 import { ResizableThreeColumnShell } from "./ui/resizable.js";
 import { SelectionQuotePopover } from "./ui/selection-quote-popover.js";
 

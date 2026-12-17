@@ -27,8 +27,8 @@ const { buildRequested, runCheck, snap, printSummary } = await createE2eContext(
 
 ensureDistBuilt({ rootDir, force: buildRequested });
 
-const { createService } = await import("../dist/transport/service.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
+const { createService } = await import("../dist/server/http/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/shared/agent-primitives.js");
 const READONLY_MIRROR_BANNER =
   "<!-- 自动生成的只读镜像，请勿直接编辑，修改请使用工作台记忆抽屉 -->";
 

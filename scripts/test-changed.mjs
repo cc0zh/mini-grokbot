@@ -28,7 +28,8 @@ const CODE_OR_TEST_RE = /\.(?:[cm]?[jt]sx?)$/;
 const VITEST_TEST_RE = /^(?:src|scripts)\/.*\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
 const SELF_HOST_TEST_REL = "scripts/self-host-worktree.test.ts";
 const STRICT_ISOLATED_TEST_RE = /\.isolated\.(?:test|spec)\.(?:ts|tsx|mjs)$/;
-const FORMAL_ISOLATED_TEST_RE = /^src\/(?:state|orchestration)\/.*\.formal\.(?:test|spec)\.ts$/;
+const FORMAL_ISOLATED_TEST_RE =
+  /^src\/server\/(?:session\/(?:receipt-read-seeding|session-turn-engine|stateful-dst)|workspace\/workspace-stage)\.formal\.(?:test|spec)\.ts$/;
 const IGNORED = new Set([".desk", ".git", "node_modules", ".venv", ".mgb-tmp", ".scratch", "dist"]);
 
 const codeTextCache = new Map();
@@ -482,8 +483,8 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       }
     }
     if (file === "scripts/verify/fixtures/memory-v0-benchmark.json") {
-      if (graph.knownCodeSet.has("src/state/memory.test.ts")) {
-        vitestSet.add("src/state/memory.test.ts");
+      if (graph.knownCodeSet.has("src/server/memory/memory.test.ts")) {
+        vitestSet.add("src/server/memory/memory.test.ts");
       }
     }
     if (graph.knownCodeSet.has(file)) {

@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": ".mgb-tmp/tsc-types",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.server.tsbuildinfo",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "assumeChangesOnlyAffectDirectDependencies": true
+  },
+  "references": [
+    {
+      "path": "./tsconfig.shared.json"
+    }
+  ],
+  "include": ["src/server/**/*.ts"],
+  "exclude": ["src/server/**/*.test.ts", "src/server/**/*.spec.ts", "src/server/**/*-fixture.ts"]
+}

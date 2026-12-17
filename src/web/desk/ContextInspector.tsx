@@ -1,7 +1,7 @@
 "use client";
 
-import { useDeskStores, useInspectorSlice } from "../state/desk-stores.js";
-import { markDeskRender } from "../state/store-cell.js";
+import { useDeskStores, useInspectorSlice } from "../stores/desk-stores.js";
+import { markDeskRender } from "../stores/store-cell.js";
 import { IconButton } from "../ui/icon-button.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";

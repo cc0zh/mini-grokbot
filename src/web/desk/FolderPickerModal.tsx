@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import type { BrowseDirectoriesResult, DeskApi } from "../state/desk-api.js";
+import type { BrowseDirectoriesResult, DeskApi } from "../stores/desk-api.js";
 import { Button } from "../ui/button.js";
 import { Checkbox } from "../ui/checkbox.js";
 import { Dialog } from "../ui/dialog.js";

@@ -53,7 +53,7 @@ export default async function verifyServerBootContract() {
         /^(systemroot|windir|path|tmp|temp|tmpdir)$/i.test(key),
       ),
     );
-    const child = spawn(process.execPath, ["dist/transport/server.js"], {
+    const child = spawn(process.execPath, ["dist/server/http/server.js"], {
       cwd: fileURLToPath(ROOT_URL),
       env: {
         ...inherited,

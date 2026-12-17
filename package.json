@@ -17,7 +17,7 @@
     "typecheck": "tsc -b tsconfig.typecheck.json",
     "build:server": "tsc -p tsconfig.build.json",
     "build": "tsc -p tsconfig.build.json && vite build",
-    "start": "node --env-file-if-exists=.env dist/transport/server.js",
+    "start": "node --env-file-if-exists=.env dist/server/http/server.js",
     "dev": "vite",
     "dev:ui": "node scripts/dev-ui.mjs",
     "preview": "vite preview",

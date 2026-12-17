@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "outDir": ".mgb-tmp/tsc-types",
+    "tsBuildInfoFile": ".mgb-tmp/tsconfig.shared.tsbuildinfo",
+    "lib": ["ES2023"],
+    "types": []
+  },
+  "include": ["src/shared/**/*.ts"],
+  "exclude": ["src/shared/**/*.test.ts", "src/shared/**/*.spec.ts"]
+}

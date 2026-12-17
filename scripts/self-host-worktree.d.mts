@@ -4,9 +4,6 @@ import type {
   SettlementVerificationSummary,
 } from "./lib/self-host-verify.mjs";
 
-export * from "./lib/self-host-proxy.mjs";
-export * from "./lib/self-host-verify.mjs";
-
 export interface ParsedSelfHostCliArgs {
   readonly help: boolean;
   readonly checkEnvOnly?: boolean;

@@ -16,39 +16,39 @@ describe("test-changed pure in-process zero-dist routing", () => {
     expect(
       resolveRelativeModule(
         "scripts/verify/cases/openai-wire-roundtrip.mjs",
-        "../../../dist/transport/service.js",
+        "../../../dist/server/http/service.js",
         graph.knownCodeSet,
       ),
-    ).toBe("src/transport/service.ts");
+    ).toBe("src/server/http/service.ts");
 
     expect(
       resolveRelativeModule(
-        "src/governance/ask-relay-kernel.formal.test.ts",
+        "src/server/session/ask-relay-kernel.formal.test.ts",
         "./ask-relay-kernel.js",
         graph.knownCodeSet,
       ),
-    ).toBe("src/governance/ask-relay-kernel.ts");
+    ).toBe("src/server/session/ask-relay-kernel.ts");
 
     expect(
       resolveRelativeModule(
-        "src/web/state/web-projection-kernel.formal.test.ts",
+        "src/web/stores/web-projection-kernel.formal.test.ts",
         "./web-projection-kernel.js",
         graph.knownCodeSet,
       ),
-    ).toBe("src/web/state/web-projection-kernel.ts");
+    ).toBe("src/web/stores/web-projection-kernel.ts");
   });
 
   it("computes complete >2-hop cross-plane runtime reverse closure with zero dist/ build", () => {
-    const plan = planAffectedVerification(["src/state/topic-store.ts"], {
+    const plan = planAffectedVerification(["src/server/session/topic-store.ts"], {
       rootDir: REPO_ROOT,
       graph,
     });
 
-    expect(plan.vitestFiles).toContain("src/transport/service.test.ts");
-    expect(plan.vitestFiles).toContain("src/orchestration/worker-lifecycle.test.ts");
-    expect(plan.vitestFiles).toContain("src/orchestration/session-turn-engine.formal.test.ts");
-    expect(plan.vitestFiles).toContain("src/orchestration/stateful-dst.formal.test.ts");
-    expect(plan.vitestFiles).toContain("src/state/workspace-stage.formal.test.ts");
+    expect(plan.vitestFiles).toContain("src/server/http/service.test.ts");
+    expect(plan.vitestFiles).toContain("src/server/session/worker-lifecycle.test.ts");
+    expect(plan.vitestFiles).toContain("src/server/session/session-turn-engine.formal.test.ts");
+    expect(plan.vitestFiles).toContain("src/server/session/stateful-dst.formal.test.ts");
+    expect(plan.vitestFiles).toContain("src/server/workspace/workspace-stage.formal.test.ts");
     expect(plan.vitestFiles).not.toContain("scripts/self-host-worktree.test.ts");
     expect(plan.buildMode).toBe("none");
   });
@@ -56,14 +56,14 @@ describe("test-changed pure in-process zero-dist routing", () => {
   it("routes Windows backslash paths, co-located *.formal.test.ts, frontend web edits, and gate script self-tests purely in-process", () => {
     const directFormalPlan = planAffectedVerification(
       [
-        "src\\governance\\ask-relay-kernel.formal.test.ts",
-        "src\\governance\\workflow-kernel.formal.test.ts",
+        "src\\server\\session\\ask-relay-kernel.formal.test.ts",
+        "src\\server\\workflow\\workflow-kernel.formal.test.ts",
       ],
       { rootDir: REPO_ROOT, graph },
     );
     expect(directFormalPlan.vitestFiles).toEqual([
-      "src/governance/ask-relay-kernel.formal.test.ts",
-      "src/governance/workflow-kernel.formal.test.ts",
+      "src/server/session/ask-relay-kernel.formal.test.ts",
+      "src/server/workflow/workflow-kernel.formal.test.ts",
     ]);
     expect(directFormalPlan.buildMode).toBe("none");
 
@@ -74,19 +74,19 @@ describe("test-changed pure in-process zero-dist routing", () => {
     expect(outerSmokeEditPlan.vitestFiles).toEqual([]);
     expect(outerSmokeEditPlan.buildMode).toBe("none");
 
-    const kernelPlan = planAffectedVerification(["src\\governance\\ask-relay-kernel.ts"], {
+    const kernelPlan = planAffectedVerification(["src\\server\\session\\ask-relay-kernel.ts"], {
       rootDir: REPO_ROOT,
       graph,
     });
-    expect(kernelPlan.vitestFiles).toContain("src/governance/ask-relay-kernel.formal.test.ts");
+    expect(kernelPlan.vitestFiles).toContain("src/server/session/ask-relay-kernel.formal.test.ts");
     expect(kernelPlan.buildMode).toBe("none");
 
-    const webPlan = planAffectedVerification(["src\\web\\state\\web-projection-kernel.ts"], {
+    const webPlan = planAffectedVerification(["src\\web\\stores\\web-projection-kernel.ts"], {
       rootDir: REPO_ROOT,
       graph,
     });
     expect(webPlan.buildMode).toBe("none");
-    expect(webPlan.vitestFiles).toContain("src/web/state/web-projection-kernel.formal.test.ts");
+    expect(webPlan.vitestFiles).toContain("src/web/stores/web-projection-kernel.formal.test.ts");
 
     const gatePlan = planAffectedVerification(
       ["scripts\\audit-agents.mjs", "scripts\\audit-diff.mjs", "scripts\\self-host-worktree.mjs"],
@@ -114,7 +114,7 @@ describe("test-changed pure in-process zero-dist routing", () => {
       'import "./side-effect.js";',
       'export * from "./value-export-star.js";',
       'export { type ExportedType, runtimeConst } from "./mixed-export.js";',
-      'async function load() { return await import("../dist/transport/service.js"); }',
+      'async function load() { return await import("../dist/server/http/service.js"); }',
     ].join("\n");
 
     const extracted = extractRelativeImportSpecs("src/sample/probe.ts", sampleSource);
@@ -124,10 +124,10 @@ describe("test-changed pure in-process zero-dist routing", () => {
       "./side-effect.js",
       "./value-export-star.js",
       "./mixed-export.js",
-      "../dist/transport/service.js",
+      "../dist/server/http/service.js",
     ]);
 
-    const pureTypePortPlan = planAffectedVerification(["src/contracts/driver-port.ts"], {
+    const pureTypePortPlan = planAffectedVerification(["src/server/session/driver-port.ts"], {
       rootDir: REPO_ROOT,
       graph,
     });
@@ -135,9 +135,9 @@ describe("test-changed pure in-process zero-dist routing", () => {
 
     const syntheticGraph = {
       rootDir: REPO_ROOT,
-      knownCodeSet: new Set(["src/transport/top.ts", "src/transport/top.test.ts"]),
-      reverseDeps: new Map([["src/transport/top.ts", new Set(["src/transport/top.test.ts"])]]),
-      allVitest: ["src/transport/top.test.ts"],
+      knownCodeSet: new Set(["src/server/http/top.ts", "src/server/http/top.test.ts"]),
+      reverseDeps: new Map([["src/server/http/top.ts", new Set(["src/server/http/top.test.ts"])]]),
+      allVitest: ["src/server/http/top.test.ts"],
     };
     const biomePlan = planAffectedVerification(["biome.json"], {
       rootDir: REPO_ROOT,
@@ -151,10 +151,10 @@ describe("test-changed pure in-process zero-dist routing", () => {
 
   it("bounds in-process Vitest blast radius of all single-domain contract ports to <= 15 files with 0 out-of-process scripts", () => {
     for (const portFile of [
-      "src/contracts/skill-port.ts",
-      "src/contracts/schedule-probe-port.ts",
-      "src/contracts/attachment-port.ts",
-      "src/contracts/workspace-port.ts",
+      "src/server/session/skill-port.ts",
+      "src/server/schedule/schedule-probe-port.ts",
+      "src/server/workspace/attachment-port.ts",
+      "src/server/workspace/workspace-port.ts",
     ]) {
       const plan = planAffectedVerification([portFile], {
         rootDir: REPO_ROOT,

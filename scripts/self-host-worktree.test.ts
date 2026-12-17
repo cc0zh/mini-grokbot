@@ -17,29 +17,33 @@ import os, { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { computeManifestTreeSha256, scanWorkspaceManifest } from "../src/state/workspace-fs.js";
+import {
+  computeManifestTreeSha256,
+  scanWorkspaceManifest,
+} from "../src/server/workspace/workspace-fs.js";
+import {
+  DEFAULT_MAX_EFFECTIVE_TOKENS,
+  DEFAULT_MAX_REQUESTS,
+  DEFAULT_TIMEOUT_MS,
+  loadAllowlistedModelEnv,
+  startMeteredLlmProxy,
+  verifyUpstreamModelListed,
+} from "./lib/self-host-proxy.mjs";
 import {
   auditTargetWorktreeChanges,
   CORE_PROD_PLANES,
   cleanupIsolatedWorktree,
   computeHostWorkspaceTreeSha256,
   createIsolatedWorktree,
-  DEFAULT_MAX_EFFECTIVE_TOKENS,
-  DEFAULT_MAX_REQUESTS,
-  DEFAULT_TIMEOUT_MS,
-  loadAllowlistedModelEnv,
-  parseSelfHostCliArgs,
   reconcileHostVerification,
   resolveHostVerifyCommands,
-  runSelfHostWorktree,
   type SettlementVerificationSummary,
-  startMeteredLlmProxy,
   unlinkNestedJunctionsAndSymlinks,
-  verifyUpstreamModelListed,
-} from "./self-host-worktree.mjs";
+} from "./lib/self-host-verify.mjs";
+import { parseSelfHostCliArgs, runSelfHostWorktree } from "./self-host-worktree.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
-const SERVER_DIST_ENTRY = path.join(REPO_ROOT, "dist", "transport", "server.js");
+const SERVER_DIST_ENTRY = path.join(REPO_ROOT, "dist", "server", "http", "server.js");
 
 const execFileAsync = promisify(execFile);
 

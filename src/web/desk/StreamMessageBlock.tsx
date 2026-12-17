@@ -4,10 +4,10 @@ import { type ComponentPropsWithoutRef, memo, useMemo, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type { UserMessage } from "../../contracts/domain.js";
-import type { RewindCheckpointMode } from "../../contracts/workspace-schemas.js";
-import type { DeskRewindPreview } from "../state/desk-api.js";
-import type { StreamBlock } from "../state/desk-view-model.js";
+import type { UserMessage } from "../../shared/domain.js";
+import type { RewindCheckpointMode } from "../../shared/workspace-schemas.js";
+import type { DeskRewindPreview } from "../stores/desk-api.js";
+import type { StreamBlock } from "../stores/desk-view-model.js";
 import {
   classifyUserMessage,
   extractInternalEnvelopes,
@@ -15,12 +15,12 @@ import {
   normalizeMarkdownTables,
   parseWorkspaceFileRef,
   stripProtocolIds,
-} from "../state/message-formatters.js";
+} from "../stores/message-formatters.js";
 import {
   formatTimeHMS,
   parseMessageAttachments,
   stripInternalTaskJargon,
-} from "../state/parsers.js";
+} from "../stores/parsers.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ToolCallCard, ToolCallGroup } from "../ui/tool-call-card.js";
 import { MessageAttachmentGallery } from "./AttachmentPreviewCards.js";

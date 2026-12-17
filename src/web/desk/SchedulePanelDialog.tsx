@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { Schedule, ScheduleKind } from "../../contracts/domain.js";
-import type { DeskApi } from "../state/desk-api.js";
-import { formatDateTimeShort } from "../state/parsers.js";
+import type { DeskTopicView } from "../../shared/desk-views.js";
+import type { Schedule, ScheduleKind } from "../../shared/domain.js";
+import type { DeskApi } from "../stores/desk-api.js";
+import { formatDateTimeShort } from "../stores/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { Dialog } from "../ui/dialog.js";

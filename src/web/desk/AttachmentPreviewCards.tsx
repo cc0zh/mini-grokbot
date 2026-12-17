@@ -12,7 +12,7 @@ import {
   type DeskAttachmentMeta,
   MAX_MESSAGE_ATTACHMENTS,
   type RasterImageMimeType,
-} from "../../contracts/attachment-schemas.js";
+} from "../../shared/attachment-schemas.js";
 import {
   computeBufferSha256Hex,
   isRasterCandidateFile,
@@ -20,7 +20,7 @@ import {
   normalizeBrowserImageFile,
   reconcileAttachmentSlotUpdate,
   VISION_DISABLED_TOOLTIP,
-} from "../state/image-normalizer.js";
+} from "../stores/image-normalizer.js";
 
 export interface PendingComposerAttachment {
   readonly localId: string;

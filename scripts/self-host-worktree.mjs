@@ -25,35 +25,6 @@ import {
   verifyTrackedPidsExited,
 } from "./lib/self-host-verify.mjs";
 
-export {
-  createTraceSanitizer,
-  DEFAULT_MAX_EFFECTIVE_TOKENS,
-  DEFAULT_MAX_REQUESTS,
-  DEFAULT_TIMEOUT_MS,
-  ENV_CONFIG_ALLOWLIST,
-  inspectEnvFileKeys,
-  isLoopbackHostname,
-  loadAllowlistedModelEnv,
-  parseDotEnvText,
-  parseUpstreamUsage,
-  startMeteredLlmProxy,
-  verifyUpstreamModelListed,
-} from "./lib/self-host-proxy.mjs";
-export {
-  auditTargetWorktreeChanges,
-  CORE_PROD_PLANES,
-  cleanupIsolatedWorktree,
-  computeHostWorkspaceTreeSha256,
-  createIsolatedWorktree,
-  isPidAlive,
-  reconcileHostVerification,
-  resolveHostVerifyCommands,
-  scanHostWorkspaceManifest,
-  terminateRecordedPid,
-  unlinkNestedJunctionsAndSymlinks,
-  verifyTrackedPidsExited,
-} from "./lib/self-host-verify.mjs";
-
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const SAFE_OS_ENV_KEY_RE =
@@ -239,7 +210,7 @@ async function startIsolatedTargetServer({
 }) {
   const resolvedEntry = serverEntryPath
     ? path.resolve(worktree.worktreeDir, serverEntryPath)
-    : path.join(worktree.worktreeDir, "dist", "transport", "server.js");
+    : path.join(worktree.worktreeDir, "dist", "server", "http", "server.js");
 
   if (!existsSync(resolvedEntry)) {
     const tscScript = path.join(worktree.worktreeDir, "node_modules", "typescript", "bin", "tsc");

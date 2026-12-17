@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { serve } from "@hono/node-server";
-import { createService } from "../../../dist/transport/service.js";
+import { createService } from "../../../dist/server/http/service.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 export default async function verifySseStreamAndCursor() {

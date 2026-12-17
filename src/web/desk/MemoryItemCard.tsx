@@ -1,8 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { DeskUpdateMemoryBody, MemoryItem } from "../../contracts/memory-schemas.js";
-import { extractWorkspaceFilePaths } from "../state/message-formatters.js";
+import type { DeskUpdateMemoryBody, MemoryItem } from "../../shared/memory-schemas.js";
+import { extractWorkspaceFilePaths } from "../stores/message-formatters.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 

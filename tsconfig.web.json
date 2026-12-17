@@ -5,11 +5,13 @@
     "emitDeclarationOnly": true,
     "outDir": ".mgb-tmp/tsc-types",
     "tsBuildInfoFile": ".mgb-tmp/tsconfig.web.tsbuildinfo",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": [],
     "assumeChangesOnlyAffectDirectDependencies": true
   },
   "references": [
     {
-      "path": "./tsconfig.contracts.json"
+      "path": "./tsconfig.shared.json"
     }
   ],
   "include": ["src/web/**/*.ts", "src/web/**/*.tsx"],

@@ -51,8 +51,8 @@ async function waitUntil(fn, { timeoutMs = 10_000, intervalMs = 60, label = "con
 
 ensureDistBuilt({ rootDir, force: buildRequested });
 
-const { createService } = await import("../dist/transport/service.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
+const { createService } = await import("../dist/server/http/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/shared/agent-primitives.js");
 
 function seedDeskDb(pathToDb, interviewDir, researchDir, seedToken) {
   const seedService = createService({

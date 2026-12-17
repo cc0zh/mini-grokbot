@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { httpEndpoints } from "../contracts/http.js";
+import { httpEndpoints } from "../shared/http.js";
 import { AccessEntry } from "./access-entry.js";
 import { CommandDeskApp } from "./desk-app.js";
-import { deskStorage } from "./state/parsers.js";
+import { deskStorage } from "./stores/parsers.js";
 import "./tokens.css";
 
 const tokenKey = "mini-grokbot.access-token";

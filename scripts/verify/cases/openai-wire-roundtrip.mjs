@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { serve } from "@hono/node-server";
-import { createService } from "../../../dist/transport/service.js";
+import { createService } from "../../../dist/server/http/service.js";
 import { sseText, sseToolCalls, startOpenAiFixture } from "../openai-fixture.mjs";
 
 export default async function verifyOpenAiWireRoundtrip() {

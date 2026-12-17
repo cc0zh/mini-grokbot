@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { deflateSync } from "node:zlib";
 import { serve } from "@hono/node-server";
-import { MAX_IMAGE_RAW_BYTES } from "../../../dist/contracts/attachment-schemas.js";
-import { createService } from "../../../dist/transport/service.js";
+import { createService } from "../../../dist/server/http/service.js";
+import { MAX_IMAGE_RAW_BYTES } from "../../../dist/shared/attachment-schemas.js";
 import { TEST_LIVE_ENV } from "../server-process.mjs";
 
 function makeTinyPng() {

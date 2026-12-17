@@ -10,25 +10,25 @@ import {
   useRef,
   useState,
 } from "react";
-import { MAX_MESSAGE_ATTACHMENTS } from "../../contracts/attachment-schemas.js";
-import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { AttentionItem } from "../../contracts/domain.js";
-import type { PublicSkillMeta } from "../../contracts/skill-schemas.js";
+import { MAX_MESSAGE_ATTACHMENTS } from "../../shared/attachment-schemas.js";
+import type { DeskTopicView } from "../../shared/desk-views.js";
+import type { AttentionItem } from "../../shared/domain.js";
+import type { PublicSkillMeta } from "../../shared/skill-schemas.js";
 import {
   useDeskStores,
   useFeedbackSlice,
   useSessionSlice,
   useUiSlice,
-} from "../state/desk-stores.js";
-import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
-import { dedupeAttachmentShas, VISION_DISABLED_TOOLTIP } from "../state/image-normalizer.js";
-import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
+} from "../stores/desk-stores.js";
+import { type ComposerQuoteItem, composeMessageWithQuotes } from "../stores/desk-update-router.js";
+import { dedupeAttachmentShas, VISION_DISABLED_TOOLTIP } from "../stores/image-normalizer.js";
+import { resolveRecommendedDecisionIndex } from "../stores/message-formatters.js";
 import {
   applySlashSkillCompletion,
   filterSlashSkillCandidates,
   matchLeadingSlashSkill,
-} from "../state/slash-skill-completion.js";
-import { shouldSubmitComposerOnKeyDown, useDraftBuffer } from "../state/use-draft-buffer.js";
+} from "../stores/slash-skill-completion.js";
+import { shouldSubmitComposerOnKeyDown, useDraftBuffer } from "../stores/use-draft-buffer.js";
 import { DropdownMenu } from "../ui/dropdown-menu.js";
 import { Icon } from "../ui/icons.js";
 import { ProgressTracker } from "../ui/progress-tracker.js";
