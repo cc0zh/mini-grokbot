@@ -15,7 +15,11 @@ import { resolveCallbackDispatchAllowancesInTx } from "./empirical-settlement-op
 import { recallControlRulesForPromptInTx } from "./memory-operations.js";
 import type { EngineTurnDescriptor, RoleSpecCore } from "./role-specs.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
-import { collectControlWorkspaceRoots, prepareControlTurnSkills } from "./skill-sessions.js";
+import {
+  collectControlWorkspaceRoots,
+  prepareControlTurnSkills,
+  type SkillTurnContext,
+} from "./skill-sessions.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
 
 function formatReceiptOneLiner(receipt: WorkerReceipt | null): string | null {
@@ -115,10 +119,11 @@ export function createControlPlaneRoleSpec(): RoleSpecCore {
         ? ctx.store.transaction(() => ctx.store.mailbox.claimSilentParentNotices(turn.threadId))
         : [];
       const situation = buildSituationSnapshotWithContext(ctx);
+      const skillCtx = ctx as DeskRuntimeContext & SkillTurnContext;
       const controlSkillFields = prepareControlTurnSkills(ctx.skillSessions, {
         threadId: turn.threadId,
         workspaceRoots: loaded.workspaceRoots,
-        skillRuntime: ctx.skillRuntime,
+        skillRuntime: skillCtx.skillRuntime,
       });
       const allowDispatch =
         !isUpdatesTurn ||

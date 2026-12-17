@@ -1,6 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, TextContent, UserMessage } from "@earendil-works/pi-ai";
-import type { VisionHydrationOptions } from "../contracts/attachment-port.js";
 import { ATTACHMENT_TAG_SOURCE, MAX_MESSAGE_ATTACHMENTS } from "../contracts/attachment-schemas.js";
 import {
   DESK_DISPATCH_END_MARKER,
@@ -39,6 +38,7 @@ import {
   WORKER_SYSTEM_PROMPT,
   wrapUntrustedContent,
 } from "./desk-prompt-parts.js";
+import type { PromptVisionLookup as VisionHydrationOptions } from "./replay-messages.js";
 import {
   appendOrphanReplayForUserMessage,
   appendReplayReceiptsForRun,
@@ -47,7 +47,7 @@ import {
   indexReplayReceipts,
   makeAssistantMsg,
 } from "./replay-messages.js";
-import { expandLeadingSkillsForPrompt } from "./skill-loader.js";
+import { expandLeadingSkillsForPrompt } from "./skill-prompt-expander.js";
 
 export type { HistoryModelMeta };
 export { WORKER_SYSTEM_PROMPT };

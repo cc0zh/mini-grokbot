@@ -481,11 +481,15 @@ export function planAffectedVerification(rawChangedFiles, options = {}) {
       }
     }
     if (file.startsWith("scripts/verify/traces/")) {
+      if (graph.knownCodeSet.has("scripts/verify/trace-replay-engine.test.mjs")) {
+        vitestSet.add("scripts/verify/trace-replay-engine.test.mjs");
+      }
       addDesk("trace-replay");
     }
     if (file === "scripts/verify/fixtures/memory-v0-benchmark.json") {
-      addDesk("memory-v0-read-benchmark");
-      addDesk("memory-v0-compaction-benchmark");
+      if (graph.knownCodeSet.has("src/state/memory.test.ts")) {
+        vitestSet.add("src/state/memory.test.ts");
+      }
     }
     if (file === "scripts/verify/ensure-build.mjs") {
       needsFrontendBuild = true;

@@ -145,8 +145,21 @@ function sanitizeTurnForCompactionPrompt(
   };
 }
 
+export interface MemoryCompactionWorkspaceHooks {
+  readProjectFile(
+    topicId: string,
+    workspacePath: string | null,
+    relPath: string,
+    options?: { offset?: number; limit?: number; supportsVision?: boolean },
+  ): unknown;
+}
+
+export type MemoryCompactionContext = DeskRuntimeContext & {
+  readonly workspaceHooks?: MemoryCompactionWorkspaceHooks | undefined;
+};
+
 function readDirtyFileExcerpts(
-  ctx: DeskRuntimeContext,
+  ctx: MemoryCompactionContext,
   topicId: string,
   workspacePath: string | null,
   dirtyRecords: ReadonlyArray<{ readonly id: string; readonly relPath: string }>,
@@ -292,7 +305,7 @@ export class MemoryCompactionRunner {
   private closed = false;
 
   constructor(
-    private readonly ctx: DeskRuntimeContext,
+    private readonly ctx: MemoryCompactionContext,
     private readonly options: {
       readonly idleDebounceMs: number;
       readonly pollIntervalMs: number;

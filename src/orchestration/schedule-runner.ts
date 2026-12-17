@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import type { DeskCreateScheduleBody, DeskRunScheduleResponse } from "../contracts/desk-views.js";
 import type { AttentionItemType, Schedule, ScheduleKind } from "../contracts/domain.js";
-import type { DeskUpdateReason } from "../contracts/session-state.js";
 import type {
   ScheduleExternalDigests,
   ScheduleExternalProbePort,
-} from "../contracts/skill-schedule-ports.js";
+} from "../contracts/schedule-probe-port.js";
+import type { DeskUpdateReason } from "../contracts/session-state.js";
 import { startUnrefInterval, type UnrefTimer } from "../contracts/timers.js";
 import type { WorkflowPresetId } from "../contracts/workflow-schemas.js";
 import {

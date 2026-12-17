@@ -1,18 +1,11 @@
-import type { AttachmentCasPort } from "../contracts/attachment-port.js";
 import type { DeskTopicView } from "../contracts/desk-views.js";
 import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../contracts/domain.js";
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason, RunOwnerKind, SessionKind } from "../contracts/session-state.js";
-import type {
-  ScheduleExternalProbePort,
-  SkillRuntimePort,
-} from "../contracts/skill-schedule-ports.js";
-import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { ScopedLiveHandles } from "./live-handles.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
-import type { SkillSessionManager } from "./skill-sessions.js";
 
 declare const OPAQUE_ROLE_BRAND: unique symbol;
 
@@ -30,6 +23,12 @@ export function sealRoleKind(kind: SessionKind): OpaqueRoleKind {
 
 export function unsealRoleKind(roleKind: OpaqueRoleKind): SessionKind {
   return roleKind as unknown as SessionKind;
+}
+
+export interface SkillAssignmentTracker {
+  assignSkills(threadId: string, skills: readonly string[] | undefined): readonly string[];
+  getAssignedSkills(threadId: string): readonly string[];
+  clearThread(threadId: string): void;
 }
 
 export const MAX_CALLBACK_AUTO_RETRIES = 1;
@@ -73,11 +72,7 @@ export interface DeskRuntimeContext {
   readonly globalMemoryDir: string | null;
   readonly defaultWorkspacesDir: string | null;
   readonly liveHandles: ScopedLiveHandles;
-  readonly workspaceHooks?: WorkspaceToolHooks | undefined;
-  readonly skillRuntime?: SkillRuntimePort | undefined;
-  readonly skillSessions?: SkillSessionManager | undefined;
-  readonly attachments?: AttachmentCasPort | undefined;
-  readonly externalProbe?: ScheduleExternalProbePort | undefined;
+  readonly skillSessions?: SkillAssignmentTracker | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;

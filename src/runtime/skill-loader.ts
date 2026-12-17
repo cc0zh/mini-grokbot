@@ -9,7 +9,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SkillRuntimePort } from "../contracts/skill-schedule-ports.js";
+import type { SkillRuntimePort } from "../contracts/skill-port.js";
 import type {
   DiscoveredSkillMeta,
   FrozenSkillCatalog,
@@ -18,7 +18,8 @@ import type {
   SkillOrigin,
 } from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
-import { executeActivateSkill, isStrictlyInsideDir } from "./skill-tools.js";
+import { expandLeadingSkillsForPrompt } from "./skill-prompt-expander.js";
+import { executeActivateSkill } from "./skill-tools.js";
 
 interface CachedSkillRootScan {
   readonly signature: string;
@@ -317,70 +318,6 @@ export function listSanitizedSessionSkills(input: {
   return SkillPolicy.toPublicSkillList(discovered);
 }
 
-function indexLoadedSkills(
-  loadedSkills: readonly DiscoveredSkillMeta[],
-): Map<string, DiscoveredSkillMeta> {
-  const byName = new Map<string, DiscoveredSkillMeta>();
-  for (const skill of loadedSkills) {
-    const existing = byName.get(skill.name);
-    if (!existing || SkillPolicy.shouldOverrideSkillOrigin(existing.origin, skill.origin)) {
-      byName.set(skill.name, skill);
-    }
-  }
-  return byName;
-}
-
-function readTransientSkillBlock(
-  skill: DiscoveredSkillMeta,
-  activatedGlobalSkillDirs?: Set<string>,
-): string | null {
-  try {
-    const skillDirReal = realpathSync(skill.skillDir);
-    const skillFileReal = realpathSync(skill.skillFilePath);
-    if (!isStrictlyInsideDir(skillDirReal, skillFileReal)) return null;
-    if (!statSync(skillFileReal).isFile()) return null;
-    const raw = readFileSync(skillFileReal, "utf8");
-    const body = SkillPolicy.stripSkillFrontmatter(raw);
-    const block = SkillPolicy.formatTransientSkillBlock(skill, body);
-    if (skill.origin === "global" && activatedGlobalSkillDirs) {
-      activatedGlobalSkillDirs.add(skillDirReal);
-    }
-    return block;
-  } catch {
-    return null;
-  }
-}
-
-export function expandLeadingSkillsForPrompt(input: {
-  text: string;
-  loadedSkills?: readonly DiscoveredSkillMeta[];
-  activatedGlobalSkillDirs?: Set<string>;
-}): { skillBlocks: readonly string[]; displayText: string } {
-  const parsed = SkillPolicy.parseLeadingSkillInvocations(input.text);
-  if (parsed.skillNames.length === 0 || !input.loadedSkills?.length) {
-    return { skillBlocks: [], displayText: input.text };
-  }
-  const byName = indexLoadedSkills(input.loadedSkills);
-  const skillBlocks: string[] = [];
-
-  for (const skillName of parsed.skillNames) {
-    const skill = byName.get(skillName);
-    if (!skill) continue;
-    const block = readTransientSkillBlock(skill, input.activatedGlobalSkillDirs);
-    if (block) {
-      skillBlocks.push(block);
-    }
-  }
-
-  if (skillBlocks.length === 0) {
-    return { skillBlocks: [], displayText: input.text };
-  }
-  return {
-    skillBlocks,
-    displayText: parsed.remainder || input.text,
-  };
-}
-
 export function createSkillRuntime(options?: {
   env?: NodeJS.ProcessEnv;
   globalSkillsDir?: string | null;
@@ -420,3 +357,5 @@ export function createSkillRuntime(options?: {
       }),
   };
 }
+
+export { expandLeadingSkillsForPrompt };

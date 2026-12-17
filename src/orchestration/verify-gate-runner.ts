@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { WorkerReceipt } from "../contracts/domain.js";
 import { TOOL_CATALOG, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
 import type { WorkflowVerifyGatePredicate } from "../contracts/workflow-schemas.js";
-import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
+import type { CowReadonlyMount, SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
 import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";
@@ -83,8 +83,25 @@ export interface VerifyGateScriptOutcome {
   readonly failureReason?: string;
 }
 
+export interface VerifyGateWorkspaceHooks {
+  runProjectScript(
+    workspacePath: string | null,
+    input: {
+      command: string;
+      args?: string[];
+      readonlyMounts?: readonly CowReadonlyMount[];
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<unknown> | unknown;
+}
+
+export type VerifyGateRuntimeContext = DeskRuntimeContext & {
+  readonly workspaceHooks?: VerifyGateWorkspaceHooks | undefined;
+};
+
 export async function executeVerifyGateScript(params: {
-  readonly ctx: DeskRuntimeContext;
+  readonly ctx: VerifyGateRuntimeContext;
   readonly workspacePath: string;
   readonly execRoot: string;
   readonly threadId: string;
@@ -202,7 +219,7 @@ export type CanonicalVerifyGateResult =
     };
 
 export async function evaluateAndRunVerifyGate(params: {
-  readonly ctx: DeskRuntimeContext;
+  readonly ctx: VerifyGateRuntimeContext;
   readonly gate: WorkflowVerifyGatePredicate;
   readonly snapshot: SnapshotRecord;
   readonly workspacePath: string;

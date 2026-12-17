@@ -1,9 +1,80 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  MAX_L1_MEMORY_BUDGET_BYTES,
+  MEMORY_FILE_SOFT_DIRTY_NOTICE,
+  type MemoryKind,
+  type MemoryScope,
+} from "../contracts/memory-schemas.js";
+import type { DeskRuntimeContext } from "../orchestration/desk-types.js";
+import {
+  readAgentMemoryOp,
+  resolveWorkerL1MemoryInTx,
+  searchAgentMemoryOp,
+} from "../orchestration/memory-operations.js";
+import { formatMemoryIndexXml } from "../runtime/desk-prompt-parts.js";
 import { openDatabase } from "./db.js";
 import { DeskStore } from "./desk-store.js";
 import { decodeText, encodeText } from "./sql-primitives.js";
 
+interface BenchmarkCorpusEntry {
+  readonly key: string;
+  readonly source: "owner" | "agent_inferred";
+  readonly scope: MemoryScope;
+  readonly kind: MemoryKind;
+  readonly summary: string;
+  readonly detail: string;
+  readonly keywords?: string;
+  readonly relPath?: string | null;
+  readonly supersedesKey?: string | null;
+}
+
+interface BenchmarkQueryCase {
+  readonly id: string;
+  readonly query: string;
+  readonly includeSuperseded?: boolean;
+  readonly expectEmpty?: boolean;
+  readonly expectTopKey?: string;
+  readonly expectMustInclude?: readonly string[];
+  readonly expectMustExclude?: readonly string[];
+  readonly expectLivenessNotice?: string | null;
+}
+
+interface MemoryV0BenchmarkSpec {
+  readonly corpus: readonly BenchmarkCorpusEntry[];
+  readonly otherTopicCorpus: ReadonlyArray<{
+    readonly key: string;
+    readonly summary: string;
+    readonly detail: string;
+    readonly keywords?: string;
+  }>;
+  readonly queryCases: readonly BenchmarkQueryCase[];
+  readonly structuralChecks: readonly unknown[];
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+}
+
 describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic isolation & batch rollback", () => {
+  const tempDirs: string[] = [];
+
+  const makeTempDir = (prefix: string): string => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("roundtrips arbitrary Unicode/NUL/lone-surrogate strings losslessly through encodeText/decodeText", () => {
     const trickyStrings = [
       "普通中文与 Emoji 🚀",
@@ -182,6 +253,310 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       expect(store.memory.getById(applied.createdItems[0]?.id ?? "")).toBeNull();
       expect(store.memory.getRecordById(old1.item.id)).toEqual(before1);
       expect(store.memory.getRecordById(old2.item.id)).toEqual(before2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("passes all 23 C01..C23 FTS5 retrieval & 2-tier file-liveness benchmark cases, 65-item L1 budget truncation (<l2-stock>), and tombstone recreate unblocking (C26)", () => {
+    const fixtureJsonPath = path.resolve(
+      import.meta.dirname,
+      "../../scripts/verify/fixtures/memory-v0-benchmark.json",
+    );
+    const spec = JSON.parse(readFileSync(fixtureJsonPath, "utf8")) as MemoryV0BenchmarkSpec;
+    expect(spec.queryCases).toHaveLength(23);
+    expect(spec.structuralChecks).toHaveLength(3);
+
+    const root = makeTempDir("mgb-mem-v0-bench-");
+    const wsAlpha = path.join(root, "ws-alpha");
+    const wsOverflow = path.join(root, "ws-overflow");
+    for (const sub of [
+      "src/governance",
+      "src/state",
+      "src/contracts",
+      "src/pricing",
+      "src/router",
+      "src/legacy",
+      "certs",
+    ]) {
+      mkdirSync(path.join(wsAlpha, sub), { recursive: true });
+    }
+    mkdirSync(path.join(root, "outside"), { recursive: true });
+    mkdirSync(wsOverflow, { recursive: true });
+
+    writeFileSync(path.join(root, "outside", "secret.txt"), "OUTSIDE_SECRET\n", "utf8");
+    writeFileSync(path.join(wsAlpha, ".env.production"), "API_SECRET=never-expose\n", "utf8");
+    writeFileSync(path.join(wsAlpha, "certs", "prod.key"), "PRIVATE_KEY_MATERIAL\n", "utf8");
+
+    const initialFiles: Record<string, string> = {
+      "src/governance/workflow-kernel.ts": "export function evaluateDisjointMerge() {}\n",
+      "src/state/receipt-store.ts": "export const RECEIPT_COL = 'file_sha256';\n",
+      "src/contracts/memory-schemas.ts": "export const ROUTE = '/api/v1/desk/memory';\n",
+      "src/pricing/discount.ts": "export const MIN_DISCOUNT = 0.85;\n",
+      "src/router/cache.ts": "export const DEFAULT_ROUTE_TTL_MS = 1500;\n",
+      "src/legacy/xml-adapter.ts": "export class LegacyXmlAdapter {}\n",
+    };
+    const initialHashes: Record<string, string> = {};
+    for (const [rel, body] of Object.entries(initialFiles)) {
+      writeFileSync(path.join(wsAlpha, rel), body, "utf8");
+      initialHashes[rel] = sha256Text(body);
+    }
+
+    const db = openDatabase(":memory:");
+    try {
+      const store = new DeskStore(db);
+      const narrowCtx = { store } as unknown as DeskRuntimeContext;
+      store.ensureSecretarySession();
+
+      const topicAlpha = store.createTopic({
+        title: "Benchmark Alpha",
+        workspacePath: wsAlpha,
+        capabilityPackIds: ["topic_memory", "project_fs"],
+        autoDispatch: true,
+      });
+      const topicBeta = store.createTopic({
+        title: "Benchmark Beta",
+        capabilityPackIds: ["topic_memory"],
+        autoDispatch: true,
+      });
+
+      const idByKey = new Map<string, string>();
+      const keyById = new Map<string, string>();
+
+      store.transaction(() => {
+        for (const entry of spec.corpus) {
+          const relPath = entry.relPath ?? null;
+          const fileSha256 =
+            relPath && initialHashes[relPath] ? initialHashes[relPath] : "f".repeat(64);
+          if (entry.source === "owner") {
+            const created = store.memory.createOwner({
+              scope: entry.scope,
+              topicId: entry.scope === "topic" ? topicAlpha.id : null,
+              kind: entry.kind,
+              summary: entry.summary,
+              detail: entry.detail,
+              keywords: entry.keywords ?? "",
+            });
+            expect(created.ok).toBe(true);
+            if (!created.ok) continue;
+            idByKey.set(entry.key, created.item.id);
+            keyById.set(created.item.id, entry.key);
+          } else {
+            const supersedesId = entry.supersedesKey ? idByKey.get(entry.supersedesKey) : null;
+            const recorded = store.memory.recordExperience({
+              topicId: topicAlpha.id,
+              summary: entry.summary,
+              detail: entry.detail,
+              keywords: entry.keywords ?? "",
+              ...(relPath ? { relPath, fileSha256 } : {}),
+              ...(supersedesId ? { supersedesId } : {}),
+            });
+            expect(recorded.ok, `failed seeding ${entry.key}`).toBe(true);
+            if (!recorded.ok) continue;
+            idByKey.set(entry.key, recorded.item.id);
+            keyById.set(recorded.item.id, entry.key);
+          }
+        }
+
+        for (const entry of spec.otherTopicCorpus) {
+          const recorded = store.memory.recordExperience({
+            topicId: topicBeta.id,
+            summary: entry.summary,
+            detail: entry.detail,
+            keywords: entry.keywords ?? "",
+          });
+          expect(recorded.ok).toBe(true);
+        }
+      });
+
+      // Apply filesystem mutations after seeding to trigger 2-tier 0-Token file liveness
+      writeFileSync(
+        path.join(wsAlpha, "src", "router", "cache.ts"),
+        "export const DEFAULT_ROUTE_TTL_MS = 3000; // modified\n",
+        "utf8",
+      );
+      unlinkSync(path.join(wsAlpha, "src", "legacy", "xml-adapter.ts"));
+
+      // Execute all 23 query & file-liveness benchmark cases (C01..C23)
+      for (const tc of spec.queryCases) {
+        const out = searchAgentMemoryOp(narrowCtx, {
+          query: tc.query,
+          actorRole: "coworker",
+          actorTopicId: topicAlpha.id,
+          ...(tc.includeSuperseded ? { includeSuperseded: true } : {}),
+        });
+        expect(out.ok, `[${tc.id}] memory_search must succeed`).toBe(true);
+        if (!out.ok) continue;
+        const hitKeys = out.items.map((it) => keyById.get(it.id) ?? `unknown:${it.id}`);
+
+        if (tc.expectEmpty) {
+          expect(hitKeys, `[${tc.id}] query="${tc.query}" expected empty`).toEqual([]);
+          continue;
+        }
+
+        expect(hitKeys.length, `[${tc.id}] query="${tc.query}" returned 0 hits`).toBeGreaterThan(0);
+        expect(hitKeys[0], `[${tc.id}] top1 mismatch for "${tc.query}"`).toBe(tc.expectTopKey);
+        for (const mustKey of tc.expectMustInclude ?? []) {
+          expect(hitKeys, `[${tc.id}] missing ${mustKey}`).toContain(mustKey);
+        }
+        for (const excludedKey of tc.expectMustExclude ?? []) {
+          expect(hitKeys, `[${tc.id}] must exclude ${excludedKey}`).not.toContain(excludedKey);
+        }
+        if ("expectLivenessNotice" in tc) {
+          expect(out.items[0]?.livenessNotice ?? null, `[${tc.id}] livenessNotice`).toBe(
+            tc.expectLivenessNotice ?? null,
+          );
+        }
+      }
+
+      // Modified file read prepends soft dirty notice & increments hitCount; deleted file read hard-fails
+      const modId = idByKey.get("exp_modified_file") ?? "";
+      const modRead = readAgentMemoryOp(narrowCtx, {
+        id: modId,
+        actorTopicId: topicAlpha.id,
+      });
+      expect(modRead.ok).toBe(true);
+      if (modRead.ok) {
+        expect(modRead.item.detail.startsWith(MEMORY_FILE_SOFT_DIRTY_NOTICE)).toBe(true);
+      }
+
+      const delId = idByKey.get("exp_deleted_file") ?? "";
+      const delRead = readAgentMemoryOp(narrowCtx, {
+        id: delId,
+        actorTopicId: topicAlpha.id,
+      });
+      expect(delRead.ok).toBe(false);
+      if (!delRead.ok) {
+        expect(delRead.code).toBe("memory_not_found");
+      }
+
+      // Also resolve L1 once on Alpha worker so L1 fileHardSkips contributes just like coworker Turn-1
+      const alphaWorker = store.createWorkerSession({
+        topicId: topicAlpha.id,
+        name: "BenchWorker",
+      });
+      store.transaction(() =>
+        resolveWorkerL1MemoryInTx(store, {
+          threadId: alphaWorker.id,
+          topicId: topicAlpha.id,
+          workspacePath: wsAlpha,
+          freeze: true,
+        }),
+      );
+
+      const alphaFunnel = store.memory.getFunnelStats({
+        scope: "topic",
+        topicId: topicAlpha.id,
+      });
+      expect(alphaFunnel.fileHardSkips).toBeGreaterThanOrEqual(4);
+      expect(alphaFunnel.fileSoftMarks).toBeGreaterThanOrEqual(1);
+      expect(alphaFunnel.searchExposures).toBeGreaterThanOrEqual(15);
+      expect(alphaFunnel.readHits).toBe(1);
+
+      // C24 & C25: 65-item L1 fixed byte budget truncation + <l2-stock> hint + Turn-1 freeze zero-byte drift
+      const topicOverflow = store.createTopic({
+        title: "Benchmark L1 Budget & Freeze",
+        workspacePath: wsOverflow,
+        capabilityPackIds: ["topic_memory"],
+        autoDispatch: true,
+      });
+      store.transaction(() => {
+        for (let i = 0; i < 65; i += 1) {
+          const r = store.memory.recordExperience({
+            topicId: topicOverflow.id,
+            summary: `容量基准样本 #${String(i).padStart(2, "0")}：LSM 派生经验目录页在固定字节预算内的截断与留存验证`,
+            detail: `容量基准详情 #${i}`,
+            keywords: `容量 基准 预算 sample_${i}`,
+          });
+          expect(r.ok).toBe(true);
+        }
+      });
+      const overflowWorker = store.createWorkerSession({
+        topicId: topicOverflow.id,
+        name: "OverflowWorker",
+      });
+
+      const resolvedTurn1 = store.transaction(() =>
+        resolveWorkerL1MemoryInTx(store, {
+          threadId: overflowWorker.id,
+          topicId: topicOverflow.id,
+          workspacePath: wsOverflow,
+          taskText: "BENCH_OVERFLOW_TURN_1 容量基准",
+          freeze: true,
+        }),
+      );
+      const pos2Turn1 = formatMemoryIndexXml(
+        resolvedTurn1.memoryIndex,
+        resolvedTurn1.l2RemainingCount,
+      );
+      expect(pos2Turn1).toContain("<memory-index");
+      expect(pos2Turn1).toContain('<l2-stock remaining="');
+      expect(resolvedTurn1.l2RemainingCount).toBeGreaterThan(0);
+      expect(Buffer.byteLength(pos2Turn1, "utf8")).toBeLessThanOrEqual(
+        MAX_L1_MEMORY_BUDGET_BYTES + 1024,
+      );
+
+      // Mid-session insertion must NOT alter already-frozen Position 2 L1 block on Turn 2
+      store.transaction(() => {
+        const added = store.memory.recordExperience({
+          topicId: topicOverflow.id,
+          summary: "会话中途新写入的经验条目绝不能改变当前会话已冻结的 Position 2 字节前缀",
+          detail: "保障多轮 KV Prefix Cache 100% 稳定。",
+          keywords: "容量 基准 新写入",
+        });
+        expect(added.ok).toBe(true);
+      });
+      const resolvedTurn2 = store.transaction(() =>
+        resolveWorkerL1MemoryInTx(store, {
+          threadId: overflowWorker.id,
+          topicId: topicOverflow.id,
+          workspacePath: wsOverflow,
+          taskText: "BENCH_OVERFLOW_TURN_2 次轮零漂移",
+          freeze: true,
+        }),
+      );
+      const pos2Turn2 = formatMemoryIndexXml(
+        resolvedTurn2.memoryIndex,
+        resolvedTurn2.l2RemainingCount,
+      );
+      expect(pos2Turn2).toBe(pos2Turn1);
+
+      // C26: Human delete writes tombstone blocking compaction re-insertion; owner recreate clears tombstone
+      const resumeId = idByKey.get("exp_resume_qps") ?? "";
+      const resumeBefore = store.memory.getById(resumeId);
+      expect(resumeBefore).not.toBeNull();
+      if (!resumeBefore) return;
+
+      const delRes = store.memory.deleteOwner(resumeId);
+      expect(delRes.ok).toBe(true);
+
+      const blockedReinsert = store.transaction(() =>
+        store.memory.recordExperience({
+          topicId: topicAlpha.id,
+          summary: resumeBefore.summary,
+          detail: resumeBefore.detail,
+        }),
+      );
+      expect(blockedReinsert).toEqual({ ok: false, code: "tombstone_blocked" });
+
+      const undoRes = store.transaction(() =>
+        store.memory.createOwner({
+          scope: "topic",
+          topicId: topicAlpha.id,
+          kind: "experience",
+          summary: resumeBefore.summary,
+          detail: resumeBefore.detail,
+        }),
+      );
+      expect(undoRes.ok).toBe(true);
+      expect(
+        store.memory.isTombstoned({
+          scope: "topic",
+          topicId: topicAlpha.id,
+          summary: resumeBefore.summary,
+          detail: resumeBefore.detail,
+        }),
+      ).toBe(false);
     } finally {
       db.close();
     }

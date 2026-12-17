@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   attentionItemSchema,
+  createTopicBodySchema,
   estimateMessageListTokens,
   estimateTextTokens,
   mintEpochFenceToken,
   utf8ByteLength,
+  workerReceiptSchema,
   wrapUntrustedContent,
 } from "./domain.js";
+import { SECRETARY_TOOL_IDS } from "./tool-catalog.js";
 import {
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
@@ -150,6 +153,26 @@ describe("contracts/domain & tool-output & manifest diff invariants", () => {
     expect(estimateMessageListTokens(msgs)).toBe(
       6 + estimateTextTokens("first message") + 6 + estimateTextTokens("second message"),
     );
+
+    const chinese = "这是中文材料。".repeat(10);
+    const english = "Report ".repeat(10);
+    expect(chinese.length).toBe(english.length);
+    expect(estimateTextTokens(chinese)).toBeGreaterThan(3 * estimateTextTokens(english));
+
+    const ranges: ReadonlyArray<readonly [string, string, number, number]> = [
+      ["Chinese", chinese, 80, 95],
+      ["English", english, 18, 25],
+      ["mixed", "HTTP 材料 ready", 5, 8],
+      ["emoji", "📌🚀🙂", 3, 8],
+      ["empty", "", 0, 0],
+    ];
+    for (const [label, text, min, max] of ranges) {
+      const tokens = estimateTextTokens(text);
+      expect(Number.isInteger(tokens), label).toBe(true);
+      expect(tokens, label).toBeGreaterThanOrEqual(min);
+      expect(tokens, label).toBeLessThanOrEqual(max);
+      expect(tokens, label).toBeLessThanOrEqual(byteLen(text));
+    }
   });
 
   it("enforces strict z.strictObject rejection on unknown keys in attentionItemSchema", () => {
@@ -227,5 +250,60 @@ describe("contracts/domain & tool-output & manifest diff invariants", () => {
       }
       expect(diffManifests(before, before)).toEqual([]);
     }
+  });
+
+  it("locks exact 17 control-plane SECRETARY_TOOL_IDS (excluding memory_upsert), strict workerReceiptSchema boundaries, and legacy stages rejection", () => {
+    expect([...SECRETARY_TOOL_IDS]).toEqual([
+      "create_topic",
+      "dispatch_worker",
+      "dispatch_workflow",
+      "cancel_workflow",
+      "resume_workflow",
+      "steer_worker",
+      "stop_worker",
+      "dismiss_coworker",
+      "get_worker_receipt",
+      "session_stats",
+      "session_activity",
+      "session_read",
+      "inspect_receipt",
+      "reply_worker_ask",
+      "manage_schedule",
+      "list_topics",
+      "memory_search",
+    ]);
+    expect((SECRETARY_TOOL_IDS as readonly string[]).includes("memory_upsert")).toBe(false);
+
+    expect(() =>
+      workerReceiptSchema.parse({
+        status: "done",
+        summary: "ok",
+        raw_tool_output: "secret",
+      }),
+    ).toThrow();
+    expect(() =>
+      workerReceiptSchema.parse({
+        status: "done",
+        summary: "<b>injected</b>",
+      }),
+    ).toThrow();
+    expect(() =>
+      workerReceiptSchema.parse({
+        status: "done",
+        summary: "字".repeat(1201),
+      }),
+    ).toThrow();
+    expect(
+      workerReceiptSchema.parse({
+        status: "done",
+        summary: "已完成主题调研并汇报结构化结论。",
+      }).status,
+    ).toBe("done");
+
+    expect(
+      createTopicBodySchema.safeParse({ title: "旧阶段字段拒绝验证", stages: [] }).success,
+    ).toBe(false);
+    const zeroCfg = createTopicBodySchema.parse({ title: "零配置项目" });
+    expect("stages" in zeroCfg).toBe(false);
   });
 });

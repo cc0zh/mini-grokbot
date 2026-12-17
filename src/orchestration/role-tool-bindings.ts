@@ -9,6 +9,7 @@ import type {
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
 } from "../contracts/receipt-schemas.js";
+import type { SkillRuntimePort } from "../contracts/skill-port.js";
 import type { FrozenSkillCatalog } from "../contracts/skill-schemas.js";
 import { TOOL_CATALOG } from "../contracts/tool-catalog.js";
 import type {
@@ -64,8 +65,13 @@ export interface TurnToolBindingTurnMeta {
   readonly inputMessageId: string | null;
 }
 
+type ToolBindingContext = DeskRuntimeContext & {
+  readonly attachments?: { has(sha256: string): boolean } | undefined;
+  readonly skillRuntime?: SkillRuntimePort | undefined;
+};
+
 function buildControlDispatchInput(
-  ctx: DeskRuntimeContext,
+  ctx: ToolBindingContext,
   turn: TurnToolBindingTurnMeta,
   turnExplicitSkills: readonly string[],
   args: NormalizedDispatchWorkerInput,
@@ -106,7 +112,7 @@ function buildControlDispatchInput(
 }
 
 export function buildControlPlaneToolBindings(
-  ctx: DeskRuntimeContext,
+  ctx: ToolBindingContext,
   turn: TurnToolBindingTurnMeta,
   sessionKind: "secretary",
   actorTopicId: string | null,
@@ -425,7 +431,7 @@ export function buildControlPlaneToolBindings(
 }
 
 export function buildDataPlaneToolBindings(
-  ctx: DeskRuntimeContext,
+  ctx: ToolBindingContext,
   turn: Pick<TurnToolBindingTurnMeta, "runId" | "epoch" | "inputMessageId">,
   worker: WorkerSession,
   topic: Topic,

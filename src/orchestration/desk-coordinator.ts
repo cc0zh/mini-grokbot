@@ -25,12 +25,12 @@ import type {
   DeskUpdateMemoryBody,
   MemoryScope,
 } from "../contracts/memory-schemas.js";
-import type { DeskResolveAttentionDecision, DeskUpdateReason } from "../contracts/session-state.js";
 import type {
   ScheduleExternalDigests,
   ScheduleExternalProbePort,
-  SkillRuntimePort,
-} from "../contracts/skill-schedule-ports.js";
+} from "../contracts/schedule-probe-port.js";
+import type { DeskResolveAttentionDecision, DeskUpdateReason } from "../contracts/session-state.js";
+import type { SkillRuntimePort } from "../contracts/skill-port.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import type { SnapshotStatus } from "../contracts/workspace-schemas.js";
 import type { ReceiptAttentionPayload } from "../governance/execution-policies.js";
@@ -137,7 +137,12 @@ export class DeskCoordinator {
   private readonly taskWatchdog: TaskWatchdog;
   private readonly memoryCompactor: MemoryCompactionRunner;
   private readonly skillSessions = new SkillSessionManager();
-  private readonly ctx: DeskRuntimeContext;
+  private readonly ctx: DeskRuntimeContext & {
+    readonly workspaceHooks?: WorkspaceToolHooks | undefined;
+    readonly skillRuntime?: SkillRuntimePort | undefined;
+    readonly attachments?: AttachmentCasPort | undefined;
+    readonly skillSessions: SkillSessionManager;
+  };
   private readonly engine: SessionTurnEngine;
 
   constructor(
@@ -164,7 +169,6 @@ export class DeskCoordinator {
       ...(workspaceHooks ? { workspaceHooks } : {}),
       ...(skillRuntime ? { skillRuntime } : {}),
       ...(attachments ? { attachments } : {}),
-      ...(externalProbe ? { externalProbe } : {}),
       skillSessions: this.skillSessions,
       createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,

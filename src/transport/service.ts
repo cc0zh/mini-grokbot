@@ -4,7 +4,7 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { httpEndpoints } from "../contracts/http.js";
 import type { MemoryKind, MemoryScope, MemoryStatus } from "../contracts/memory-schemas.js";
-import type { ScheduleExternalProbePort } from "../contracts/skill-schedule-ports.js";
+import type { ScheduleExternalProbePort } from "../contracts/schedule-probe-port.js";
 import type { ExternalTapeResolver } from "../contracts/trace-schemas.js";
 import {
   createTopicCapabilityRegistry,

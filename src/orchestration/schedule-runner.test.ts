@@ -1,19 +1,85 @@
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { openDatabase } from "../state/db.js";
+import type { ScheduleExternalProbePort } from "../contracts/schedule-probe-port.js";
+import { startUnrefTimer } from "../contracts/timers.js";
+import { createDeterministicVirtualClock } from "../contracts/virtual-clock.js";
+import { createHttpScheduleExternalProbe } from "../runtime/schedule-external-probe.js";
 import type { DeskStore } from "../state/desk-store.js";
-import { DeskCoordinator } from "./desk-coordinator.js";
-import { createInertTurnDriver } from "./driver-test-fixture.js";
-import { buildScheduleDigestInput, evaluateSchedule } from "./schedule-runner.js";
+import { buildSituationSnapshotWithContext } from "./control-role-spec.js";
+import {
+  dismissCoworkerOp,
+  dispatchWorker,
+  recordWorkerReceipt,
+  stopWorkerOp,
+} from "./desk-actions.js";
+import { createNarrowRuntimeContextFixture } from "./driver-test-fixture.js";
+import { createCoworkerSessionOp } from "./project-operations.js";
+import {
+  buildScheduleDigestInput,
+  createScheduleOp,
+  deleteScheduleOp,
+  type EvaluateScheduleInput,
+  evaluateSchedule,
+  manageSchedule,
+  probeScheduleExternalDigestsSafe,
+  runScheduleNowOp,
+  type ScheduleEvaluationResult,
+  ScheduleRunner,
+  updateScheduleOp,
+} from "./schedule-runner.js";
+import {
+  dispatchWorkflowOp,
+  handleWorkerTurnSettledOp,
+  listWorkflowsOp,
+} from "./workflow-runner.js";
 
-const makeInertDriver = createInertTurnDriver;
+async function closeServer(srv: Server): Promise<void> {
+  srv.closeAllConnections?.();
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+}
 
-describe("schedule-runner digest isolation, focus lease deferral & worker rebinding", () => {
+function isTopicFocusLeaseActive(store: DeskStore, topicId: string, nowMs = Date.now()): boolean {
+  return store.transaction(() => {
+    const expiresAt = store.getTopicFocusLease(topicId);
+    if (expiresAt === null) return false;
+    if (nowMs >= expiresAt) {
+      store.deleteTopicFocusLease(topicId);
+      return false;
+    }
+    return true;
+  });
+}
+
+function evaluateScheduleWithLease(
+  store: DeskStore,
+  input: EvaluateScheduleInput,
+  nowMs = Date.now(),
+):
+  | ScheduleEvaluationResult
+  | {
+      executed: false;
+      reason: "focus_lease_active";
+      attentionCreated: false;
+    } {
+  const schedule = store.transaction(() => store.getSchedule(input.scheduleId), "BEGIN");
+  if (schedule && isTopicFocusLeaseActive(store, schedule.topicId, nowMs)) {
+    return {
+      executed: false,
+      reason: "focus_lease_active",
+      attentionCreated: false,
+    };
+  }
+  return evaluateSchedule(store, input);
+}
+
+describe("schedule-runner digest isolation, focus lease persistence, human preemption, headless workflow & external probes", () => {
   const tempDirs: string[] = [];
-  const coordinators: DeskCoordinator[] = [];
-  const dbs: Array<{ close(): void }> = [];
+  const cleanups: Array<() => void> = [];
 
   const makeTempDir = (prefix: string): string => {
     const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -22,114 +88,89 @@ describe("schedule-runner digest isolation, focus lease deferral & worker rebind
   };
 
   afterEach(() => {
-    while (coordinators.length > 0) coordinators.pop()?.stop();
-    while (dbs.length > 0) dbs.pop()?.close();
+    while (cleanups.length > 0) cleanups.pop()?.();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("isolates schedule digest from patrol worker's own receipt, inferred memories, and ignored/mirror files while triggering on real changes", () => {
-    const wsDir = makeTempDir("mgb-sched-digest-");
-    mkdirSync(path.join(wsDir, ".desk", "memory"), { recursive: true });
-    writeFileSync(path.join(wsDir, ".gitignore"), "ignored.log\n", "utf8");
-    writeFileSync(path.join(wsDir, "ignored.log"), "init\n", "utf8");
-    writeFileSync(path.join(wsDir, "app.txt"), "baseline\n", "utf8");
-
-    const db = openDatabase(":memory:");
-    dbs.push(db);
-    const desk = new DeskCoordinator(db, makeInertDriver(), {
-      DESK_DISABLE_SCHEDULE_RUNNER: "1",
-      DESK_DISABLE_WATCHDOG: "1",
-      DESK_DISABLE_MEMORY_COMPACTION: "1",
+  it("covers situation snapshot fields, cross-restart focus lease persistence, digest dedup, autoDispatch:false approval gate, and single-turn human preemption", () => {
+    const dir = makeTempDir("mgb-sched-lease-");
+    const dbPath = path.join(dir, "desk.sqlite");
+    const fx1 = createNarrowRuntimeContextFixture({
+      dbPath,
+      env: { DESK_FOCUS_LEASE_MS: "100" },
     });
-    coordinators.push(desk);
-    const store: DeskStore = desk.store;
 
-    const topic = desk.createTopic({
-      title: "Patrol Topic",
-      workspacePath: wsDir,
-      autoDispatch: true,
-      capabilityPackIds: ["project_fs", "topic_memory"],
-    });
-    const otherRes = desk.createCoworkerSession({
-      topicId: topic.id,
-      name: "OtherWorker",
-      agentType: "general",
-    });
-    expect(otherRes.status).toBe(201);
-    if (otherRes.status !== 201) return;
+    let topicAId = "";
+    let scheduleId = "";
+    const now = 1_765_800_000_000;
 
-    const schedRes = desk.createSchedule({
-      topicId: topic.id,
-      kind: "recurring",
-      cronExpr: "every:1h",
-      taskPrompt: "Patrol repo health",
-    });
-    expect(schedRes.status).toBe(201);
-    if (schedRes.status !== 201) return;
-    const sched = schedRes.data;
-
-    // 1st evaluation binds a patrol worker
-    const d1 = buildScheduleDigestInput(store, sched);
-    const eval1 = evaluateSchedule(store, { scheduleId: sched.id, digestInput: d1 });
-    expect(eval1.executed).toBe(true);
-    if (!eval1.executed || !eval1.changed) return;
-    const boundId = eval1.workerSessionId ?? "";
-    expect(boundId.length).toBeGreaterThan(0);
-
-    // Bound patrol worker's own receipt + agent_inferred experience + gitignored/mirror files must NOT pollute digest
-    store.transaction(() => {
-      store.saveWorkerReceipt(boundId, { status: "done", summary: "Patrol green" }, "done");
-      store.memory.recordExperience({
-        topicId: topic.id,
-        summary: "Patrol auto experience",
-        detail: "Inferred note",
-        keywords: "patrol",
+    try {
+      fx1.store.ensureSecretarySession();
+      const topicA = fx1.ctx.createTopic({
+        title: "东京出差筹备",
+        capabilityPackIds: [],
+        autoDispatch: false,
+        memoryDoc: "",
+        workspacePath: null,
       });
-    });
-    writeFileSync(path.join(wsDir, "ignored.log"), "mutated-log\n", "utf8");
-    writeFileSync(path.join(wsDir, "RULES.md"), "mirror\n", "utf8");
-    writeFileSync(path.join(wsDir, "MEMORY.md"), "mirror\n", "utf8");
-    writeFileSync(path.join(wsDir, ".desk", "memory", "RULES.md"), "desk-mirror\n", "utf8");
-
-    const boundSched = store.transaction(() => store.getSchedule(sched.id)) ?? sched;
-    const dAfterSelf = buildScheduleDigestInput(store, boundSched);
-    expect(dAfterSelf).toBe(d1);
-    const evalNoChange = evaluateSchedule(store, { scheduleId: sched.id, digestInput: dAfterSelf });
-    expect(evalNoChange).toMatchObject({ executed: true, changed: false });
-
-    // Owner rule, other worker receipt, and real business file change MUST update digest
-    desk.createMemory({
-      scope: "topic",
-      topicId: topic.id,
-      kind: "rule",
-      summary: "Owner rule triggers patrol",
-      detail: "Check new rule",
-    });
-    const dAfterOwner = buildScheduleDigestInput(store, boundSched);
-    expect(dAfterOwner).not.toBe(d1);
-
-    store.transaction(() => {
-      store.saveWorkerReceipt(
-        otherRes.data.id,
-        { status: "done", summary: "Feature merged" },
-        "done",
+      topicAId = topicA.id;
+      const workerA = fx1.store.createWorkerSession({
+        topicId: topicAId,
+        name: "行程搭档",
+      });
+      fx1.store.memory.createOwner({
+        scope: "topic",
+        topicId: topicAId,
+        kind: "experience",
+        summary: "预算上限调整为 2 万人民币，优先住新宿附近",
+        detail: "预算上限调整为 2 万人民币，优先住新宿附近",
+      });
+      recordWorkerReceipt(
+        fx1.store,
+        workerA.id,
+        { status: "done", summary: "已按新预算 2 万更新酒店备选" },
+        { emitAttention: false },
       );
+
+      const situation = buildSituationSnapshotWithContext(fx1.ctx);
+      const topicView = situation.topics.find((t) => t.topicId === topicAId);
+      expect(topicView).toBeDefined();
+      expect("memoryExcerpt" in (topicView ?? {})).toBe(false);
+      expect(topicView?.workers[0]?.latestReceiptOneLiner).toBe("已按新预算 2 万更新酒店备选");
+
+      const schedCreated = manageSchedule(fx1.store, {
+        action: "create",
+        topicId: topicAId,
+        kind: "recurring",
+        cronExpr: "0 9 * * *",
+        taskPrompt: "巡检机票价格",
+      });
+      expect(schedCreated.ok).toBe(true);
+      if (!schedCreated.ok || !schedCreated.schedule) return;
+      expect(schedCreated.schedule.status).toBe("active");
+      expect(schedCreated.schedule.kind).toBe("recurring");
+      scheduleId = schedCreated.schedule.id;
+
+      // Touch focus lease and close DB -> lease persists across reopen
+      fx1.ctx.touchTopicFocusLease(topicAId, now);
+    } finally {
+      fx1.close();
+    }
+
+    const fx2 = createNarrowRuntimeContextFixture({
+      dbPath,
+      env: { DESK_FOCUS_LEASE_MS: "100" },
     });
-    const dAfterOther = buildScheduleDigestInput(store, boundSched);
-    expect(dAfterOther).not.toBe(dAfterOwner);
+    cleanups.push(() => fx2.close());
 
-    writeFileSync(path.join(wsDir, "app.txt"), "v2\n", "utf8");
-    const dAfterFile = buildScheduleDigestInput(store, boundSched);
-    expect(dAfterFile).not.toBe(dAfterOther);
-
-    // Active focus lease defers schedule execution; after lease expiry + dismissCoworker, schedule rebinds cleanly
-    desk.touchTopicFocusLease(topic.id, 10_000);
-    const deferred = desk.evaluateScheduleWithLease(
-      { scheduleId: sched.id, digestInput: dAfterFile },
-      10_500,
+    expect(isTopicFocusLeaseActive(fx2.store, topicAId, now)).toBe(true);
+    const deferred = evaluateScheduleWithLease(
+      fx2.store,
+      { scheduleId, digestInput: "flight-price-v1" },
+      now,
     );
     expect(deferred).toEqual({
       executed: false,
@@ -137,15 +178,716 @@ describe("schedule-runner digest isolation, focus lease deferral & worker rebind
       attentionCreated: false,
     });
 
-    desk.dismissCoworker(boundId);
-    const rebound = desk.evaluateScheduleWithLease(
-      { scheduleId: sched.id, digestInput: dAfterFile },
-      500_000,
+    // After lease expires at now + 150
+    expect(isTopicFocusLeaseActive(fx2.store, topicAId, now + 150)).toBe(false);
+    const clock = createDeterministicVirtualClock(10_000, now + 150);
+    clock.install();
+    try {
+      const resumed = evaluateScheduleWithLease(
+        fx2.store,
+        { scheduleId, digestInput: "flight-price-v1" },
+        now + 150,
+      );
+      expect(resumed).toMatchObject({
+        executed: true,
+        changed: true,
+        attentionCreated: true,
+      });
+      const countAfterFirst = fx2.store.listAttentionItems({ topicId: topicAId }).length;
+
+      clock.advanceByMs(50);
+      const deduped = evaluateScheduleWithLease(
+        fx2.store,
+        { scheduleId, digestInput: "flight-price-v1" },
+        now + 200,
+      );
+      expect(deduped).toMatchObject({
+        executed: true,
+        changed: false,
+        attentionCreated: false,
+      });
+      expect(fx2.store.listAttentionItems({ topicId: topicAId })).toHaveLength(countAfterFirst);
+
+      clock.advanceByMs(50);
+      const changed = evaluateScheduleWithLease(
+        fx2.store,
+        { scheduleId, digestInput: "flight-price-v2" },
+        now + 250,
+      );
+      expect(changed).toMatchObject({
+        executed: true,
+        changed: true,
+        attentionCreated: true,
+      });
+      expect(fx2.store.listAttentionItems({ topicId: topicAId })).toHaveLength(countAfterFirst + 1);
+    } finally {
+      clock.uninstall();
+    }
+
+    // autoDispatch: false approval card & single-turn human preemption (Q3=C)
+    const takeoverTopic = fx2.ctx.createTopic({
+      title: "接管互斥主题",
+      capabilityPackIds: [],
+      autoDispatch: false,
+      memoryDoc: "",
+      workspacePath: null,
+    });
+    const runDispatch = (input: Parameters<typeof dispatchWorker>[1]) =>
+      dispatchWorker(fx2.store, input, {
+        activeRunThreadIds: fx2.store.listActiveRunThreadIds(),
+        activeHumanTurnWorkerIds: fx2.store.listActiveHumanWorkerIds(),
+        focusLeaseActive: isTopicFocusLeaseActive(fx2.store, input.topicId),
+      });
+
+    const unapproved = runDispatch({
+      topicId: takeoverTopic.id,
+      task: "巡检仓库变更",
+      requestedBy: "secretary",
+    });
+    expect(unapproved.accepted).toBe(false);
+    if (!unapproved.accepted) {
+      expect(unapproved.code).toBe("approval_required");
+    }
+    const cards = fx2.store.listAttentionItems({ topicId: takeoverTopic.id });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.type).toBe("APPROVAL_DISPATCH");
+    expect(cards[0]?.payload).toMatchObject({
+      requestedBy: "secretary",
+      task: "巡检仓库变更",
+    });
+
+    const approved = runDispatch({
+      topicId: takeoverTopic.id,
+      task: "巡检仓库变更",
+      requestedBy: "secretary",
+      approvalConfirmed: true,
+    });
+    expect(approved.accepted).toBe(true);
+    if (!approved.accepted) return;
+    const workerId = approved.workerSessionId;
+
+    const humanRun = fx2.store.transaction(() => {
+      fx2.store.updateWorkerState(workerId, "running");
+      return fx2.store.startRun({
+        threadId: workerId,
+        submissionId: "human-preempt-1",
+        userText: "先别动，我自己排查一下",
+        ownerKind: "human",
+      });
+    });
+    expect(fx2.store.isHumanRunning(workerId)).toBe(true);
+    expect(
+      runDispatch({
+        topicId: takeoverTopic.id,
+        workerSessionId: workerId,
+        task: "自动覆盖任务",
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      }),
+    ).toEqual({ accepted: false, code: "worker_human_busy" });
+    expect(
+      runDispatch({
+        topicId: takeoverTopic.id,
+        workerSessionId: workerId,
+        task: "定时自动派发",
+        requestedBy: "schedule",
+        approvalConfirmed: true,
+      }),
+    ).toEqual({ accepted: false, code: "worker_human_busy" });
+    expect(stopWorkerOp(fx2.ctx, workerId)).toEqual({
+      status: 409,
+      code: "worker_human_busy",
+    });
+
+    // Human turn finishes -> worker is immediately dispatchable again
+    fx2.store.transaction(() => {
+      fx2.store.failRun(workerId, humanRun.runId, "interrupted");
+      fx2.store.updateWorkerState(workerId, "done");
+    });
+    expect(fx2.store.isHumanRunning(workerId)).toBe(false);
+    expect(
+      runDispatch({
+        topicId: takeoverTopic.id,
+        workerSessionId: workerId,
+        task: "回合结束后继续巡检",
+        requestedBy: "secretary",
+        approvalConfirmed: true,
+      }).accepted,
+    ).toBe(true);
+  });
+
+  it("covers ScheduleRunner virtual-clock once completion & 409 resume lock, invalid cron 409, CRUD, headless YAML workflow {{target}}, and A2 bound patrol worker reuse", async () => {
+    const wsSched = makeTempDir("mgb-ws-sched-");
+    mkdirSync(path.join(wsSched, ".grokbot", "workflows"), { recursive: true });
+    writeFileSync(
+      path.join(wsSched, ".grokbot", "workflows", "nightly-audit.yaml"),
+      [
+        "id: nightly-audit",
+        'title: "夜间巡检 {{target}}"',
+        "entryNodeId: inspect",
+        "nodes:",
+        "  - kind: task",
+        "    nodeId: inspect",
+        "    title: 只读巡检",
+        "    agentType: scout",
+        "    sandboxMode: readonly_shared",
+        '    promptTemplate: "只读巡检模块 {{target}}"',
+        "edges: []",
+        "",
+      ].join("\n"),
+      "utf8",
     );
-    expect(rebound.executed).toBe(true);
-    if (rebound.executed && rebound.changed) {
-      expect(rebound.workerSessionId).toBeTruthy();
-      expect(rebound.workerSessionId).not.toBe(boundId);
+
+    const wsPatrol = makeTempDir("mgb-ws-patrol-");
+    mkdirSync(path.join(wsPatrol, ".desk", "memory"), { recursive: true });
+    writeFileSync(path.join(wsPatrol, ".gitignore"), "ignored.tmp\n", "utf8");
+    writeFileSync(path.join(wsPatrol, "ignored.tmp"), "noise-0\n", "utf8");
+    writeFileSync(path.join(wsPatrol, "status.log"), "2026-12-14 ok errors=0\n", "utf8");
+
+    let patrolWorkerLaunches = 0;
+    const fx = createNarrowRuntimeContextFixture({
+      env: { DESK_FOCUS_LEASE_MS: "220" },
+      onSpawnDelegatedTurn: async (workerSessionId, task) => {
+        if (task.includes("巡检 status.log 是否有异常")) {
+          patrolWorkerLaunches += 1;
+        }
+        const run = fx.store.startRun({
+          threadId: workerSessionId,
+          submissionId: `sched-run-${Date.now()}-${Math.random()}`,
+          userText: task,
+          ownerKind: "schedule",
+        });
+        fx.store.completeRun({
+          threadId: workerSessionId,
+          runId: run.runId,
+          replyText: "定时只读巡检完毕，模块状态正常。",
+        });
+        fx.store.saveWorkerReceipt(
+          workerSessionId,
+          { status: "done", summary: "定时只读巡检完毕，模块状态正常。" },
+          "done",
+        );
+        await handleWorkerTurnSettledOp(fx.ctx, workerSessionId, "completed");
+      },
+    });
+    cleanups.push(() => fx.close());
+    fx.store.ensureSecretarySession();
+
+    const emit = (
+      reason: Parameters<typeof fx.ctx.emitUpdate>[0],
+      refs?: Parameters<typeof fx.ctx.emitUpdate>[1],
+    ) => fx.ctx.emitUpdate(reason, refs);
+
+    const topic = fx.ctx.createTopic({
+      title: "定时巡检测试主题",
+      capabilityPackIds: ["project_fs", "topic_memory"],
+      autoDispatch: false,
+      memoryDoc: "初始记忆基线 v1",
+      workspacePath: null,
+    });
+
+    // 1. Invalid cron cadence -> 409 invalid_schedule_cadence
+    const badCadence = createScheduleOp(fx.store, emit, {
+      topicId: topic.id,
+      kind: "recurring",
+      cronExpr: "invalid-cron-syntax",
+      taskPrompt: "非法周期测试",
+    });
+    expect(badCadence).toEqual({ status: 409, code: "invalid_schedule_cadence" });
+
+    // 2. Real ScheduleRunner fires due once schedule via virtual clock -> status=completed, nextRunAt=null, 0 duplicate wakeups, resume -> 409
+    const clock = createDeterministicVirtualClock(10_000, 1_765_900_000_000);
+    clock.install();
+    try {
+      const onceCreated = createScheduleOp(fx.store, emit, {
+        topicId: topic.id,
+        kind: "once",
+        runAt: new Date(Date.now() + 25).toISOString(),
+        taskPrompt: "一次性巡检任务",
+      });
+      expect(onceCreated.status).toBe(201);
+      if (onceCreated.status !== 201) return;
+      const onceId = onceCreated.data.id;
+
+      const runner = new ScheduleRunner({
+        pollIntervalMs: 40,
+        onTick: () => {
+          const due = fx.store.listDueSchedules(new Date(Date.now()).toISOString());
+          for (const sched of due) {
+            runScheduleNowOp(
+              fx.store,
+              emit,
+              (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+              sched.id,
+              { nowMs: Date.now() },
+            );
+          }
+        },
+      });
+      runner.start();
+      try {
+        clock.advanceByMs(50);
+        await new Promise<void>((r) => setImmediate(r));
+        const afterOnce = fx.store.getSchedule(onceId);
+        expect(afterOnce?.status).toBe("completed");
+        expect(afterOnce?.nextRunAt).toBeNull();
+        const attnAfterOnce = fx.store.listAttentionItems({ topicId: topic.id }).length;
+        expect(attnAfterOnce).toBe(1);
+
+        // Multiple subsequent poll ticks produce 0 duplicate attention items
+        clock.advanceByMs(160);
+        await new Promise<void>((r) => setImmediate(r));
+        expect(fx.store.listAttentionItems({ topicId: topic.id })).toHaveLength(1);
+      } finally {
+        runner.stop();
+      }
+
+      const resumeOnce = updateScheduleOp(fx.store, emit, onceId, "resume");
+      expect(resumeOnce).toEqual({ status: 409, code: "schedule_already_completed" });
+    } finally {
+      clock.uninstall();
+    }
+
+    // 3. Recurring digest dedupe, pause/resume/delete CRUD, and worker_human_busy gate on runScheduleNowOp
+    const recCreated = createScheduleOp(fx.store, emit, {
+      topicId: topic.id,
+      kind: "recurring",
+      cronExpr: "every:1h",
+      taskPrompt: "周期巡检记忆变化",
+    });
+    expect(recCreated.status).toBe(201);
+    if (recCreated.status !== 201) return;
+    const recId = recCreated.data.id;
+
+    const r1 = runScheduleNowOp(
+      fx.store,
+      emit,
+      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+      recId,
+    );
+    expect(r1.status).toBe(200);
+    if (r1.status === 200) {
+      expect(r1.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
+    }
+    const r2 = runScheduleNowOp(
+      fx.store,
+      emit,
+      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+      recId,
+    );
+    if (r2.status === 200) {
+      expect(r2.data).toMatchObject({ executed: true, changed: false, attentionCreated: false });
+    }
+
+    fx.store.memory.createOwner({
+      scope: "topic",
+      topicId: topic.id,
+      kind: "experience",
+      summary: "更新后的记忆 v2",
+      detail: "更新后的记忆 v2",
+    });
+    const r3 = runScheduleNowOp(
+      fx.store,
+      emit,
+      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+      recId,
+    );
+    if (r3.status === 200) {
+      expect(r3.data).toMatchObject({ executed: true, changed: true, attentionCreated: true });
+    }
+
+    // Human busy worker on topic blocks schedule with worker_human_busy
+    const busyWorker = fx.store.createWorkerSession({
+      topicId: topic.id,
+      name: "人工焦点测试助手",
+      workerState: "running",
+    });
+    const busyRun = fx.store.startRun({
+      threadId: busyWorker.id,
+      submissionId: "sched-human-busy-1",
+      userText: "人工正在排查",
+      ownerKind: "human",
+    });
+    const blockedByHuman = runScheduleNowOp(
+      fx.store,
+      emit,
+      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+      recId,
+      { digestInput: "takeover-digest" },
+    );
+    if (blockedByHuman.status === 200) {
+      expect(blockedByHuman.data).toMatchObject({
+        executed: false,
+        reason: "worker_human_busy",
+      });
+    }
+    fx.store.failRun(busyWorker.id, busyRun.runId, "interrupted");
+    fx.store.updateWorkerState(busyWorker.id, "done");
+
+    const paused = updateScheduleOp(fx.store, emit, recId, "pause");
+    expect(paused.status === 200 && paused.data.status).toBe("paused");
+    const resumed = updateScheduleOp(fx.store, emit, recId, "resume");
+    expect(resumed.status === 200 && resumed.data.status).toBe("active");
+    const deleted = deleteScheduleOp(fx.store, emit, recId);
+    expect(deleted).toEqual({ status: 200, data: { deleted: true, scheduleId: recId } });
+    expect(fx.store.listSchedules().some((s) => s.id === recId)).toBe(false);
+
+    // 4. Headless scheduled WorkflowRun launch from .grokbot/workflows/nightly-audit.yaml + {{target}} substitution
+    const wfTopic = fx.ctx.createTopic({
+      title: "定时工作流巡检主题",
+      capabilityPackIds: ["project_fs"],
+      autoDispatch: true,
+      memoryDoc: "夜间自动巡检",
+      workspacePath: wsSched,
+    });
+    const wfSched = createScheduleOp(fx.store, emit, {
+      topicId: wfTopic.id,
+      kind: "once",
+      runAt: new Date().toISOString(),
+      workflowPresetId: "nightly-audit",
+      workflowArgs: { target: "auth-gateway" },
+    });
+    expect(wfSched.status).toBe(201);
+    if (wfSched.status !== 201) return;
+
+    runScheduleNowOp(
+      fx.store,
+      emit,
+      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+      wfSched.data.id,
+      {
+        onLaunchWorkflow: (launch) => {
+          dispatchWorkflowOp(fx.ctx, {
+            topicId: launch.topicId,
+            presetId: launch.presetId,
+            prompt: launch.prompt,
+            ...(launch.args ? { args: launch.args } : {}),
+            triggerSource: "schedule",
+            scheduleId: launch.scheduleId,
+          });
+        },
+      },
+    );
+    for (let i = 0; i < 4; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await fx.flushBackground();
+    }
+    const wfList = listWorkflowsOp(fx.ctx, wfTopic.id);
+    expect(wfList.status).toBe(200);
+    if (wfList.status === 200) {
+      const launched = wfList.data.workflowRuns.find((r) => r.scheduleId === wfSched.data.id);
+      expect(launched).toBeDefined();
+      expect(launched?.status).toBe("completed");
+      expect(launched?.triggerSource).toBe("schedule");
+      expect(launched?.presetSource).toBe("project");
+      expect(launched?.title).toBe("夜间巡检 auth-gateway");
+    }
+
+    // 5. A2 regression: autoDispatch + bound workspace + omitted workerSessionId reuses bound worker & 0-token skips noise
+    const patrolTopic = fx.ctx.createTopic({
+      title: "A2 自动巡检闭环主题",
+      capabilityPackIds: ["project_fs", "topic_memory"],
+      autoDispatch: true,
+      memoryDoc: "",
+      workspacePath: wsPatrol,
+    });
+    const otherRes = createCoworkerSessionOp(fx.ctx, {
+      topicId: patrolTopic.id,
+      name: "OtherWorker",
+      agentType: "general",
+    });
+    expect(otherRes.status).toBe(201);
+
+    const patrolSched = createScheduleOp(fx.store, emit, {
+      topicId: patrolTopic.id,
+      kind: "recurring",
+      cronExpr: "every:1h",
+      taskPrompt: "巡检 status.log 是否有异常",
+    });
+    expect(patrolSched.status).toBe(201);
+    if (patrolSched.status !== 201) return;
+    expect(patrolSched.data.workerSessionId).toBeNull();
+
+    const firePatrol = async () => {
+      const res = runScheduleNowOp(
+        fx.store,
+        emit,
+        (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+        patrolSched.data.id,
+        {
+          onLaunchWorker: (wId, prompt) => {
+            fx.ctx.runGuarded("patrol", () => fx.ctx.spawnDelegatedTurn(wId, prompt, "schedule"));
+          },
+        },
+      );
+      await fx.flushBackground();
+      return res;
+    };
+
+    const pRun1 = await firePatrol();
+    expect(pRun1.status).toBe(200);
+    if (pRun1.status !== 200) return;
+    expect(pRun1.data.changed).toBe(true);
+    const boundWorkerId = pRun1.data.schedule.workerSessionId;
+    expect(boundWorkerId).toBeTruthy();
+    expect(patrolWorkerLaunches).toBe(1);
+
+    // Inferred memory + gitignored file + read-only mirror file -> changed=false, +0 LLM launches
+    fx.store.memory.recordExperience({
+      topicId: patrolTopic.id,
+      summary: "上轮巡检自动压缩经验",
+      detail: "自动提炼经验详情",
+      keywords: "巡检",
+    });
+    writeFileSync(path.join(wsPatrol, "ignored.tmp"), "noise-1\n", "utf8");
+    writeFileSync(path.join(wsPatrol, "RULES.md"), "mirror-noise\n", "utf8");
+    writeFileSync(path.join(wsPatrol, "MEMORY.md"), "mirror-noise\n", "utf8");
+    writeFileSync(path.join(wsPatrol, ".desk", "memory", "RULES.md"), "desk-mirror\n", "utf8");
+
+    const pRun2 = await firePatrol();
+    expect(pRun2.status === 200 && pRun2.data.changed).toBe(false);
+    expect(patrolWorkerLaunches).toBe(1);
+
+    // Real business file change -> changed=true, reuses exact same boundWorkerId without slot leak
+    writeFileSync(path.join(wsPatrol, "status.log"), "2026-12-14 alert errors=3\n", "utf8");
+    const pRun3 = await firePatrol();
+    expect(pRun3.status === 200 && pRun3.data.changed).toBe(true);
+    expect(pRun3.status === 200 && pRun3.data.schedule.workerSessionId).toBe(boundWorkerId);
+    expect(patrolWorkerLaunches).toBe(2);
+    const patrolWorkers = fx.store
+      .listWorkerSessions(patrolTopic.id)
+      .filter((w) => w.id !== (otherRes.status === 201 ? otherRes.data.id : ""));
+    expect(patrolWorkers).toHaveLength(1);
+
+    // Dismissing bound worker allows clean rebinding on next digest change
+    if (boundWorkerId) {
+      dismissCoworkerOp(fx.ctx, boundWorkerId);
+      const latestSched = fx.store.getSchedule(patrolSched.data.id);
+      if (latestSched) {
+        const dNext = buildScheduleDigestInput(fx.store, latestSched);
+        const rebound = evaluateSchedule(fx.store, {
+          scheduleId: latestSched.id,
+          digestInput: `${dNext}-rebind`,
+        });
+        expect(rebound.executed).toBe(true);
+        if (rebound.executed && rebound.changed) {
+          expect(rebound.workerSessionId).toBeTruthy();
+          expect(rebound.workerSessionId).not.toBe(boundWorkerId);
+        }
+      }
+    }
+  });
+
+  it("covers custom ScheduleExternalProbePort and built-in HTTP HEAD ETag/Last-Modified 304 skip + timeout safe degradation", async () => {
+    const wsDir = makeTempDir("mgb-ws-probe-");
+    writeFileSync(path.join(wsDir, "status.log"), "ok\n", "utf8");
+
+    let workerWakeups = 0;
+    const fx = createNarrowRuntimeContextFixture({
+      onSpawnDelegatedTurn: async (wId, prompt) => {
+        workerWakeups += 1;
+        const run = fx.store.startRun({
+          threadId: wId,
+          submissionId: `probe-run-${workerWakeups}`,
+          userText: prompt,
+          ownerKind: "schedule",
+        });
+        fx.store.completeRun({ threadId: wId, runId: run.runId, replyText: "probe handled" });
+        fx.store.saveWorkerReceipt(wId, { status: "done", summary: "probe handled" }, "done");
+      },
+    });
+    cleanups.push(() => fx.close());
+    fx.store.ensureSecretarySession();
+
+    const emit = (
+      reason: Parameters<typeof fx.ctx.emitUpdate>[0],
+      refs?: Parameters<typeof fx.ctx.emitUpdate>[1],
+    ) => fx.ctx.emitUpdate(reason, refs);
+
+    const runWithProbe = async (scheduleId: string, probe: ScheduleExternalProbePort) => {
+      const sched = fx.store.getSchedule(scheduleId);
+      if (!sched) throw new Error("missing schedule");
+      const externalDigests = await probeScheduleExternalDigestsSafe(probe, fx.store, sched);
+      const res = runScheduleNowOp(
+        fx.store,
+        emit,
+        (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
+        scheduleId,
+        {
+          ...(externalDigests ? { externalDigests } : {}),
+          onLaunchWorker: (wId, prompt) => {
+            fx.ctx.runGuarded("probe_worker", () =>
+              fx.ctx.spawnDelegatedTurn(wId, prompt, "schedule"),
+            );
+          },
+        },
+      );
+      await fx.flushBackground();
+      return res;
+    };
+
+    // Part A: Custom ScheduleExternalProbePort
+    let currentExternalEtag = 'W/"etag-v1"';
+    let shouldThrow = false;
+    let probeCalls = 0;
+    const customTopic = fx.ctx.createTopic({
+      title: "外部探针预检主题",
+      capabilityPackIds: ["project_fs"],
+      autoDispatch: true,
+      memoryDoc: "",
+      workspacePath: wsDir,
+    });
+    const customProbe: ScheduleExternalProbePort = {
+      async probe({ schedule, topic }) {
+        probeCalls += 1;
+        expect(topic?.title).toBe("外部探针预检主题");
+        expect(schedule.taskPrompt).toContain("外部源 ETag 变更巡检");
+        if (shouldThrow) throw new Error("simulated_upstream_head_timeout");
+        return { "https://feed.example.local/releases": currentExternalEtag };
+      },
+    };
+    const customSched = createScheduleOp(fx.store, emit, {
+      topicId: customTopic.id,
+      kind: "recurring",
+      cronExpr: "every:1h",
+      taskPrompt: "外部源 ETag 变更巡检",
+    });
+    expect(customSched.status).toBe(201);
+    if (customSched.status !== 201) return;
+
+    const c1 = await runWithProbe(customSched.data.id, customProbe);
+    expect(c1.status === 200 && c1.data.changed).toBe(true);
+    expect(workerWakeups).toBe(1);
+    expect(probeCalls).toBe(1);
+
+    const c2 = await runWithProbe(customSched.data.id, customProbe);
+    expect(c2.status === 200 && c2.data.changed).toBe(false);
+    expect(workerWakeups).toBe(1);
+    expect(probeCalls).toBe(2);
+
+    currentExternalEtag = 'W/"etag-v2"';
+    const c3 = await runWithProbe(customSched.data.id, customProbe);
+    expect(c3.status === 200 && c3.data.changed).toBe(true);
+    expect(workerWakeups).toBe(2);
+    expect(probeCalls).toBe(3);
+
+    shouldThrow = true;
+    const cErr = await runWithProbe(customSched.data.id, customProbe);
+    expect(cErr.status).toBe(200);
+    expect(cErr.status === 200 && cErr.data.executed).toBe(true);
+    expect(probeCalls).toBe(4);
+
+    // Part B: Built-in HTTP HEAD ScheduleExternalProbePort adapter over real loopback HTTP
+    let feedMode: "etag" | "last-modified" = "etag";
+    let feedEtag = '"rel-etag-v1"';
+    const feedLastModified = "Wed, 16 Dec 2026 00:00:00 GMT";
+    let feedDelayMs = 0;
+    const observedHeadReqs: Array<{
+      method: string | undefined;
+      ifNoneMatch: string | null;
+      ifModifiedSince: string | null;
+    }> = [];
+
+    const feedServer = createServer(async (req, res) => {
+      observedHeadReqs.push({
+        method: req.method,
+        ifNoneMatch: (req.headers["if-none-match"] as string | undefined) ?? null,
+        ifModifiedSince: (req.headers["if-modified-since"] as string | undefined) ?? null,
+      });
+      if (feedDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          startUnrefTimer(resolve, feedDelayMs);
+        });
+      }
+      if (res.destroyed) return;
+      if (feedMode === "etag") {
+        if (req.headers["if-none-match"] === feedEtag) {
+          res.writeHead(304, { ETag: feedEtag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { ETag: feedEtag, "Content-Length": "128" });
+        res.end();
+        return;
+      }
+      if (req.headers["if-modified-since"] === feedLastModified) {
+        res.writeHead(304, { "Last-Modified": feedLastModified });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Last-Modified": feedLastModified, "Content-Length": "256" });
+      res.end();
+    });
+    await once(feedServer.listen(0, "127.0.0.1"), "listening");
+    const feedPort = (feedServer.address() as AddressInfo).port;
+    const feedEtagUrl = `http://127.0.0.1:${feedPort}/releases?channel=stable`;
+    const feedLmUrl = `http://127.0.0.1:${feedPort}/changelog`;
+
+    try {
+      const httpProbe = createHttpScheduleExternalProbe({
+        timeoutMs: 80,
+        allowedLoopbackOriginsForTesting: new Set([`http://127.0.0.1:${feedPort}`]),
+      });
+      const hpTopic = fx.ctx.createTopic({
+        title: "HTTP HEAD 探针回环验证主题",
+        capabilityPackIds: ["project_fs"],
+        autoDispatch: true,
+        memoryDoc: "",
+        workspacePath: wsDir,
+      });
+      const hpSched = createScheduleOp(fx.store, emit, {
+        topicId: hpTopic.id,
+        kind: "recurring",
+        cronExpr: "every:1h",
+        taskPrompt: `HTTP_HEAD_PROBE_PATROL ${feedEtagUrl}`,
+      });
+      expect(hpSched.status).toBe(201);
+      if (hpSched.status !== 201) return;
+
+      const baseWakeups = workerWakeups;
+      const h1 = await runWithProbe(hpSched.data.id, httpProbe);
+      expect(h1.status === 200 && h1.data.changed).toBe(true);
+      expect(observedHeadReqs.at(-1)?.method).toBe("HEAD");
+      expect(observedHeadReqs.at(-1)?.ifNoneMatch).toBeNull();
+      expect(workerWakeups).toBe(baseWakeups + 1);
+
+      const h2 = await runWithProbe(hpSched.data.id, httpProbe);
+      expect(h2.status === 200 && h2.data.changed).toBe(false);
+      expect(observedHeadReqs.at(-1)?.ifNoneMatch).toBe('"rel-etag-v1"');
+      expect(workerWakeups).toBe(baseWakeups + 1);
+
+      feedEtag = '"rel-etag-v2"';
+      const h3 = await runWithProbe(hpSched.data.id, httpProbe);
+      expect(h3.status === 200 && h3.data.changed).toBe(true);
+      expect(workerWakeups).toBe(baseWakeups + 2);
+
+      feedDelayMs = 240;
+      const hTimeout = await runWithProbe(hpSched.data.id, httpProbe);
+      feedDelayMs = 0;
+      expect(hTimeout.status).toBe(200);
+      expect(hTimeout.status === 200 && hTimeout.data.executed).toBe(true);
+
+      feedMode = "last-modified";
+      const lmSched = createScheduleOp(fx.store, emit, {
+        topicId: hpTopic.id,
+        kind: "recurring",
+        cronExpr: "every:1h",
+        taskPrompt: `HTTP_HEAD_PROBE_PATROL ${feedLmUrl}`,
+      });
+      expect(lmSched.status).toBe(201);
+      if (lmSched.status !== 201) return;
+
+      const preLmWakeups = workerWakeups;
+      const lm1 = await runWithProbe(lmSched.data.id, httpProbe);
+      expect(lm1.status === 200 && lm1.data.changed).toBe(true);
+      expect(workerWakeups).toBe(preLmWakeups + 1);
+
+      const lm2 = await runWithProbe(lmSched.data.id, httpProbe);
+      expect(lm2.status === 200 && lm2.data.changed).toBe(false);
+      expect(observedHeadReqs.at(-1)?.ifModifiedSince).toBe(feedLastModified);
+      expect(workerWakeups).toBe(preLmWakeups + 1);
+    } finally {
+      await closeServer(feedServer);
     }
   });
 });

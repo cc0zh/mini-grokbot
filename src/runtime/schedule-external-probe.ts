@@ -3,7 +3,7 @@ import type {
   ScheduleExternalDigests,
   ScheduleExternalProbeInput,
   ScheduleExternalProbePort,
-} from "../contracts/skill-schedule-ports.js";
+} from "../contracts/schedule-probe-port.js";
 import {
   cancelResponseBodySafe,
   computeBoundedResponseBodySha256,

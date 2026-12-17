@@ -9,9 +9,19 @@ import type {
   ToolResultMessage,
   Usage,
 } from "@earendil-works/pi-ai";
-import type { VisionHydrationOptions } from "../contracts/attachment-port.js";
 import type { Message } from "../contracts/domain.js";
 import type { ToolReceiptReplayRow } from "../contracts/receipt-schemas.js";
+
+export interface PromptVisionLookup {
+  readonly supportsVision: boolean;
+  readonly attachmentCas?:
+    | {
+        get(sha256: string): { readonly mimeType: string; readonly bytes: Uint8Array } | null;
+      }
+    | null
+    | undefined;
+}
+type VisionHydrationOptions = PromptVisionLookup;
 
 const ZERO_USAGE: Usage = {
   input: 0,

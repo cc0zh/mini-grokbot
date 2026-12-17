@@ -35,7 +35,7 @@ describe("tester writeScope & tdd-critic-loop co-located test alignment", () => 
       "src/state/receipt-read-seeding.test.ts",
       "src/runtime/web-capabilities.isolated.test.ts",
       "src/governance/ask-relay-kernel.formal.test.ts",
-      "scripts/verify/cases/daily-crud.mjs",
+      "scripts/verify/cases/live-config.mjs",
       "tests/smoke.spec.ts",
     ]) {
       const dec = RoleToolPolicy.evaluate({
