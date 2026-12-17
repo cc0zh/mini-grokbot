@@ -48,7 +48,6 @@ interface InFlightSseFrame {
 
 interface WebWorld {
   proj: DeskProjectionState;
-  appliedSse: DeskSseCursor | null;
   serverEpoch: "ep1" | "ep2";
   serverCursor: number;
   serverMsgs: Record<ThreadKey, number>;
@@ -333,7 +332,6 @@ function createInitWorld(cfg: ExploreConfig): WebWorld {
   });
   return {
     proj,
-    appliedSse: { eventEpoch: "ep1", eventCursor: 1 },
     serverEpoch: "ep1",
     serverCursor: 1,
     serverMsgs: { A: 1, B: 1 },
@@ -376,7 +374,9 @@ function keyOf(w: WebWorld): string {
     live,
     w.proj.settledRunIds.join(","),
     w.proj.memoryItems.length,
-    w.appliedSse ? `${w.appliedSse.eventEpoch}:${w.appliedSse.eventCursor}` : "none",
+    w.proj.appliedCursor
+      ? `${w.proj.appliedCursor.eventEpoch}:${w.proj.appliedCursor.eventCursor}`
+      : "none",
     w.serverEpoch,
     w.serverCursor,
     w.serverMsgs.A,
@@ -490,6 +490,69 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     out.push([`deliver_session(${item.req.threadId}, gen=${item.req.gen})`, next]);
   }
 
+  // 3b. Start & deliver in-flight getDesk snapshot out-of-order against newer SSE frames
+  if (w.inFlightDesk.length < cfg.maxInFlight && w.stepBudget < cfg.maxSteps) {
+    const next = cloneWorld(w);
+    next.stepBudget += 1;
+    const gen = next.proj.deskReqGen + 1;
+    next.proj = reduceDeskProjection(next.proj, { type: "begin_desk_sync", gen });
+    next.inFlightDesk.push({
+      gen,
+      epoch: next.serverEpoch,
+      cursor: next.serverCursor,
+      wfVersion: next.serverWfVersion,
+      openCards: [...next.serverOpenCards],
+      memoryCount: next.serverMemoryCount,
+      isResync: false,
+    });
+    out.push([`fetch_desk(gen=${gen}, cursor=${next.serverCursor})`, next]);
+  }
+
+  for (let i = 0; i < w.inFlightDesk.length; i += 1) {
+    const item = w.inFlightDesk[i];
+    if (!item) continue;
+    const next = cloneWorld(w);
+    next.inFlightDesk.splice(i, 1);
+    const cursorBefore: DeskSseCursor | null = next.proj.appliedCursor;
+    next.proj = reduceDeskProjection(next.proj, {
+      type: "receive_desk_response",
+      gen: item.gen,
+      isResync: item.isResync,
+      desk: makeDeskSnapshot({
+        epoch: item.epoch,
+        cursor: item.cursor,
+        wfVersion: item.wfVersion,
+        openCards: item.openCards,
+      }),
+    });
+    const cursorAfter = next.proj.appliedCursor;
+    if (
+      !item.isResync &&
+      cursorBefore &&
+      cursorBefore.eventEpoch === item.epoch &&
+      (!cursorAfter ||
+        cursorAfter.eventEpoch !== item.epoch ||
+        cursorAfter.eventCursor < cursorBefore.eventCursor)
+    ) {
+      next.violated = `Slow same-epoch getDesk snapshot (cursor=${item.cursor}) rewound appliedCursor from ${cursorBefore.eventCursor} to ${cursorAfter?.eventCursor ?? "null"}`;
+    }
+    if (
+      !item.isResync &&
+      cursorBefore &&
+      cursorBefore.eventEpoch === item.epoch &&
+      cursorBefore.eventCursor > item.cursor
+    ) {
+      const replayCheck = evaluateSseCursorFrame(
+        next.proj.appliedCursor,
+        `${item.epoch}:${cursorBefore.eventCursor}`,
+      );
+      if (replayCheck.accept) {
+        next.violated = `Slow getDesk allowed already-applied SSE frame ${item.epoch}:${cursorBefore.eventCursor} to be re-accepted`;
+      }
+    }
+    out.push([`deliver_desk(gen=${item.gen}, cursor=${item.cursor})`, next]);
+  }
+
   // 4. Server run lifecycle & SSE events (run_1 -> run_2 on active thread, plus duplicate delivery)
   if (w.stepBudget < cfg.maxSteps && w.inFlightSse.length < cfg.maxInFlight) {
     const t = w.proj.activeThreadId as ThreadKey;
@@ -559,9 +622,12 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     next.inFlightSse.splice(i, 1);
     const activeRunBefore = next.proj.liveStreams[f.threadId]?.runId ?? null;
     const textBefore = next.proj.liveStreams[f.threadId]?.text ?? "";
-    const cursorCheck = evaluateSseCursorFrame(next.appliedSse, f.frameId);
+    const cursorCheck = evaluateSseCursorFrame(next.proj.appliedCursor, f.frameId);
     if (cursorCheck.accept) {
-      next.appliedSse = cursorCheck.nextApplied;
+      next.proj = reduceDeskProjection(next.proj, {
+        type: "set_applied_cursor",
+        cursor: cursorCheck.nextApplied,
+      });
       if (f.kind === "run_started") {
         next.proj = reduceDeskProjection(next.proj, {
           type: "sse_run_started",
@@ -607,8 +673,11 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
     out.push([`deliver_sse(${f.frameId}:${f.kind}:${f.runId})`, next]);
 
     // 5b. Duplicate replay probe of already-applied frame ID
-    if (w.appliedSse && f.frameId === `${w.appliedSse.eventEpoch}:${w.appliedSse.eventCursor}`) {
-      const dupCheck = evaluateSseCursorFrame(w.appliedSse, f.frameId);
+    if (
+      w.proj.appliedCursor &&
+      f.frameId === `${w.proj.appliedCursor.eventEpoch}:${w.proj.appliedCursor.eventCursor}`
+    ) {
+      const dupCheck = evaluateSseCursorFrame(w.proj.appliedCursor, f.frameId);
       if (dupCheck.accept) {
         const bad = cloneWorld(w);
         bad.violated = `Duplicate SSE frame ${f.frameId} was accepted`;
@@ -684,11 +753,13 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
   if (w.needsResync && w.inFlightDesk.length < cfg.maxInFlight) {
     const next = cloneWorld(w);
     next.needsResync = false;
+    next.proj = reduceDeskProjection(next.proj, { type: "set_applied_cursor", cursor: null });
     const gen = next.proj.deskReqGen + 1;
     next.proj = reduceDeskProjection(next.proj, { type: "begin_desk_sync", gen });
     next.proj = reduceDeskProjection(next.proj, {
       type: "receive_desk_response",
       gen,
+      isResync: true,
       desk: makeDeskSnapshot({
         epoch: next.serverEpoch,
         cursor: next.serverCursor,
@@ -725,8 +796,6 @@ function successors(w: WebWorld, cfg: ExploreConfig): [string, WebWorld][] {
         cursor: next.serverCursor,
       }),
     });
-    next.appliedSse = next.proj.cursor;
-
     const visibleWfs = collectVisibleWorkflows(
       "secretary",
       next.proj.desk?.topics ?? [],

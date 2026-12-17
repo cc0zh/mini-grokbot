@@ -30,11 +30,6 @@ export {
   type DockedTodoProjection,
   projectDockedTodoTracker,
 } from "./docked-todo-projection.js";
-export {
-  type LiveStreamAction,
-  type LiveThreadStream,
-  reduceLiveStreams,
-} from "./live-stream-reducer.js";
 
 export interface CheckpointAnchorView {
   readonly checkpoint: Checkpoint;

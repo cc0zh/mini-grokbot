@@ -1,49 +1,28 @@
 "use client";
 
-import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { DeskWorkerSummary } from "../../contracts/domain.js";
-import type { InspectorTab } from "../state/parsers.js";
+import {
+  useDeskStores,
+  useFeedbackSlice,
+  useInspectorSlice,
+  useSessionSlice,
+  useUiSlice,
+} from "../state/desk-stores.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { IconButton } from "../ui/icon-button.js";
 import { Icon } from "../ui/icons.js";
 import { AGENT_TYPE_LABEL, WORKER_STATE_META } from "./meta.js";
 
-export interface DeskTopbarProps {
-  readonly activeThreadId: string;
-  readonly effectiveTopic: DeskTopicView | null;
-  readonly activeWorker: DeskWorkerSummary | null;
-  readonly sidebarOpen: boolean;
-  readonly inspectorOpen: boolean;
-  readonly inspectorTab: InspectorTab;
-  readonly busyActionId: string | null;
-  readonly showReturnToSecretary: boolean;
-  readonly onReturnToSecretary: () => void;
-  readonly onClearTopic?: (() => void) | undefined;
-  readonly onToggleSidebar: () => void;
-  readonly onToggleFilesInspector: () => void;
-  readonly onToggleMemoryInspector: () => void;
-  readonly onStopWorker: (workerId: string) => void;
-  readonly onOpenTopicSettings: (topicId: string) => void;
-}
-
-export function DeskTopbar({
-  activeThreadId,
-  effectiveTopic,
-  activeWorker,
-  sidebarOpen,
-  inspectorOpen,
-  inspectorTab,
-  busyActionId,
-  showReturnToSecretary,
-  onReturnToSecretary,
-  onClearTopic,
-  onToggleSidebar,
-  onToggleFilesInspector,
-  onToggleMemoryInspector,
-  onStopWorker,
-  onOpenTopicSettings,
-}: DeskTopbarProps) {
+export function DeskTopbar() {
+  const stores = useDeskStores();
+  const activeThreadId = useSessionSlice((s) => s.activeThreadId);
+  const effectiveTopic = useSessionSlice((s) => s.effectiveTopic);
+  const activeWorker = useSessionSlice((s) => s.activeWorkerSummary);
+  const showReturnToSecretary = useSessionSlice((s) => s.returnToSecretary);
+  const sidebarOpen = useUiSlice((s) => s.sidebarOpen);
+  const inspectorOpen = useInspectorSlice((s) => s.open);
+  const inspectorTab = useInspectorSlice((s) => s.tab);
+  const busyActionId = useFeedbackSlice((s) => s.busyActionId);
   const isSecretary = activeThreadId === "secretary";
   const workerMeta = activeWorker ? WORKER_STATE_META[activeWorker.workerState] : null;
   const filesActive = inspectorOpen && inspectorTab === "files";
@@ -66,7 +45,7 @@ export function DeskTopbar({
             label="展开左侧导航栏 (⌘\)"
             size="sm"
             data-testid="expand-sidebar-btn"
-            onClick={onToggleSidebar}
+            onClick={stores.toggleSidebar}
           />
         ) : null}
         {!isSecretary && showReturnToSecretary ? (
@@ -75,7 +54,7 @@ export function DeskTopbar({
             size="sm"
             data-testid="return-to-secretary-btn"
             icon={<Icon name="arrow-left" size={13} />}
-            onClick={onReturnToSecretary}
+            onClick={() => stores.selectThread("secretary")}
             className="desk-tb__back"
           >
             返回秘书
@@ -89,23 +68,21 @@ export function DeskTopbar({
                 <button
                   type="button"
                   title={`当前项目：${effectiveTopic.title}（点击设置）`}
-                  onClick={() => onOpenTopicSettings(effectiveTopic.id)}
+                  onClick={() => stores.setEditingTopicId(effectiveTopic.id)}
                   className="desk-tb__crumb"
                 >
                   <span className="desk-tb__crumb-text">当前项目：{effectiveTopic.title}</span>
                 </button>
-                {onClearTopic ? (
-                  <button
-                    type="button"
-                    aria-label="切回全局秘书"
-                    title="切回全局秘书"
-                    data-testid="topbar-clear-topic-btn"
-                    onClick={onClearTopic}
-                    className="desk-tb__crumb-clear"
-                  >
-                    ×
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  aria-label="切回全局秘书"
+                  title="切回全局秘书"
+                  data-testid="topbar-clear-topic-btn"
+                  onClick={() => stores.selectTopic("")}
+                  className="desk-tb__crumb-clear"
+                >
+                  ×
+                </button>
               </div>
             ) : null}
           </>
@@ -141,7 +118,7 @@ export function DeskTopbar({
             data-testid="topbar-stop-worker-btn"
             loading={busyActionId === activeWorker.id}
             icon={<Icon name="stop" size={11} />}
-            onClick={() => onStopWorker(activeWorker.id)}
+            onClick={() => stores.stopWorker(activeWorker.id)}
           >
             停止运行
           </Button>
@@ -155,7 +132,7 @@ export function DeskTopbar({
           title="文件与变更"
           aria-pressed={filesActive}
           icon={<Icon name="folder-open" size={13.5} />}
-          onClick={onToggleFilesInspector}
+          onClick={stores.inspector.toggleFiles}
           className="desk-tb__inspector-btn"
         >
           文件与变更
@@ -169,7 +146,7 @@ export function DeskTopbar({
           title="记忆与规则"
           aria-pressed={memoryActive}
           icon={<Icon name="book" size={13.5} />}
-          onClick={onToggleMemoryInspector}
+          onClick={stores.inspector.toggleMemory}
           className="desk-tb__inspector-btn"
         >
           记忆与规则

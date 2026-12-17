@@ -50,13 +50,10 @@ export type DeskUpdateTopicPatch = {
 };
 
 export interface DeskEventStreamHandlers {
+  getCursor: () => DeskSseCursor | null;
+  setCursor: (cursor: DeskSseCursor | null) => void;
   onUpdated: (evt: DeskSseUpdatedData) => void;
-  getCursor?: () => DeskSseCursor | null;
-  onResyncRequired?: () =>
-    | Promise<DeskSseCursor | null | undefined>
-    | DeskSseCursor
-    | null
-    | undefined;
+  onResyncRequired?: () => Promise<void> | void;
   onRunStarted?: (evt: DeskSseRunStartedData) => void;
   onTextDelta?: (evt: DeskSseTextDeltaData) => void;
   onThinkingDelta?: (evt: DeskSseThinkingDeltaData) => void;
@@ -133,7 +130,6 @@ async function consumeSseResponse(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   handlers: DeskEventStreamHandlers,
-  cursorState: { applied: DeskSseCursor | null },
 ): Promise<"eof" | "cursor_reset"> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -144,9 +140,9 @@ async function consumeSseResponse(
 
   const flushEvent = () => {
     if (dataLines.length > 0) {
-      const check = evaluateSseCursorFrame(cursorState.applied, frameId);
+      const check = evaluateSseCursorFrame(handlers.getCursor(), frameId);
       if (check.accept) {
-        cursorState.applied = check.nextApplied;
+        handlers.setCursor(check.nextApplied);
         dispatchParsedSseFrame(eventName, dataLines.join("\n"), handlers);
       }
     }
@@ -429,31 +425,23 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         },
         deskScheduleActions.run.responseSchema,
       ),
-    subscribeEvents(handlers: DeskEventStreamHandlers, initialCursor?: DeskSseCursor): () => void {
+    subscribeEvents(handlers: DeskEventStreamHandlers): () => void {
       const controller = new AbortController();
-      const cursorState: { applied: DeskSseCursor | null } = {
-        applied: initialCursor ?? handlers.getCursor?.() ?? null,
-      };
       const performResync = async () => {
-        cursorState.applied = null;
-        const fresh = await handlers.onResyncRequired?.();
-        cursorState.applied = fresh ?? handlers.getCursor?.() ?? null;
+        handlers.setCursor(null);
+        await handlers.onResyncRequired?.();
       };
 
       const connectLoop = async () => {
         let attempts = 0;
         while (!controller.signal.aborted) {
           try {
-            if (!cursorState.applied) {
-              const latest = handlers.getCursor?.() ?? null;
-              if (latest) cursorState.applied = latest;
-            }
-            if (attempts > 0 && !cursorState.applied) await performResync();
+            if (attempts > 0 && !handlers.getCursor()) await performResync();
             attempts += 1;
             const headers: Record<string, string> = { authorization: authHeader };
-            if (cursorState.applied) {
-              headers["last-event-id"] =
-                `${cursorState.applied.eventEpoch}:${cursorState.applied.eventCursor}`;
+            const applied = handlers.getCursor();
+            if (applied) {
+              headers["last-event-id"] = `${applied.eventEpoch}:${applied.eventCursor}`;
             }
             const res = await request(ep.deskEvents.path, {
               headers,
@@ -461,7 +449,7 @@ export function createDeskApi(request: typeof fetch, credential: string) {
             });
             if (res.status === 409) {
               await performResync();
-              if (!cursorState.applied && !controller.signal.aborted) {
+              if (!handlers.getCursor() && !controller.signal.aborted) {
                 await new Promise((r) => window.setTimeout(r, 1200));
               }
               continue;
@@ -471,12 +459,7 @@ export function createDeskApi(request: typeof fetch, credential: string) {
               await new Promise((r) => window.setTimeout(r, 1200));
               continue;
             }
-            const outcome = await consumeSseResponse(
-              res.body,
-              controller.signal,
-              handlers,
-              cursorState,
-            );
+            const outcome = await consumeSseResponse(res.body, controller.signal, handlers);
             if (outcome === "cursor_reset" && !controller.signal.aborted) await performResync();
           } catch {
             if (controller.signal.aborted) return;

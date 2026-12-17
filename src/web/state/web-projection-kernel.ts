@@ -50,7 +50,7 @@ export interface DeskProjectionState {
   readonly liveStreams: Readonly<Record<string, KernelLiveStream>>;
   readonly settledRunIds: readonly string[];
   readonly nextStreamSeq: number;
-  readonly cursor: DeskSseCursor | null;
+  readonly appliedCursor: DeskSseCursor | null;
   readonly workflowsByTopic: Readonly<Record<string, readonly WorkflowRunSummary[]>>;
   readonly checkpointsByTopic: Readonly<Record<string, readonly Checkpoint[]>>;
   readonly memoryItems: readonly MemoryItem[];
@@ -147,7 +147,7 @@ export function createInitialDeskProjectionState(params: {
     liveStreams: {},
     settledRunIds: [],
     nextStreamSeq: 0,
-    cursor: null,
+    appliedCursor: null,
     workflowsByTopic: {},
     checkpointsByTopic: {},
     memoryItems: [],
@@ -183,6 +183,20 @@ export function evaluateSseCursorFrame(
   return { accept: true, nextApplied: parsed };
 }
 
+export function advanceCursorFromDeskSnapshot(
+  applied: DeskSseCursor | null,
+  incoming: DeskSseCursor,
+  isResync = false,
+): DeskSseCursor {
+  if (isResync || !applied || applied.eventEpoch !== incoming.eventEpoch) {
+    return incoming;
+  }
+  return {
+    eventEpoch: incoming.eventEpoch,
+    eventCursor: Math.max(applied.eventCursor, incoming.eventCursor),
+  };
+}
+
 export type DeskProjectionAction =
   | {
       readonly type: "select_thread";
@@ -192,11 +206,13 @@ export type DeskProjectionAction =
   | { readonly type: "select_topic"; readonly topicId: string }
   | { readonly type: "activate_created_topic"; readonly topic: DeskTopicView }
   | { readonly type: "set_memory_query"; readonly query: string }
+  | { readonly type: "set_applied_cursor"; readonly cursor: DeskSseCursor | null }
   | { readonly type: "begin_desk_sync"; readonly gen: number }
   | {
       readonly type: "receive_desk_response";
       readonly gen: number;
       readonly desk: DeskSnapshot;
+      readonly isResync?: boolean | undefined;
     }
   | {
       readonly type: "begin_session_sync";
@@ -248,6 +264,7 @@ function applyDeskResponse(
   state: DeskProjectionState,
   gen: number,
   desk: DeskSnapshot,
+  isResync = false,
 ): DeskProjectionState {
   if (gen !== state.deskReqGen) return state;
   let nextActiveThread = state.activeThreadId;
@@ -256,10 +273,11 @@ function applyDeskResponse(
     if (!exists) nextActiveThread = "secretary";
   }
   const threadChanged = nextActiveThread !== state.activeThreadId;
-  const nextCursor: DeskSseCursor = {
-    eventCursor: desk.eventCursor,
-    eventEpoch: desk.eventEpoch,
-  };
+  const nextCursor = advanceCursorFromDeskSnapshot(
+    state.appliedCursor,
+    { eventCursor: desk.eventCursor, eventEpoch: desk.eventEpoch },
+    isResync,
+  );
   const nextWorkflowsByTopic: Record<string, readonly WorkflowRunSummary[]> = {
     ...state.workflowsByTopic,
   };
@@ -272,7 +290,7 @@ function applyDeskResponse(
   return {
     ...state,
     desk,
-    cursor: nextCursor,
+    appliedCursor: nextCursor,
     activeThreadId: nextActiveThread,
     sessionReqGen: threadChanged ? state.sessionReqGen + 1 : state.sessionReqGen,
     session: threadChanged && state.session?.session.id !== nextActiveThread ? null : state.session,
@@ -536,11 +554,20 @@ export function reduceDeskProjection(
   ) {
     return applyNavAction(state, action);
   }
+  if (action.type === "set_applied_cursor") {
+    if (
+      state.appliedCursor?.eventEpoch === action.cursor?.eventEpoch &&
+      state.appliedCursor?.eventCursor === action.cursor?.eventCursor
+    ) {
+      return state;
+    }
+    return { ...state, appliedCursor: action.cursor };
+  }
   if (action.type === "begin_desk_sync") {
     return { ...state, deskReqGen: Math.max(state.deskReqGen, action.gen) };
   }
   if (action.type === "receive_desk_response") {
-    return applyDeskResponse(state, action.gen, action.desk);
+    return applyDeskResponse(state, action.gen, action.desk, Boolean(action.isResync));
   }
   if (action.type === "begin_session_sync") {
     return {

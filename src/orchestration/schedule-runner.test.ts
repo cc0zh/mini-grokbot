@@ -770,7 +770,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
 
     try {
       const httpProbe = createHttpScheduleExternalProbe({
-        timeoutMs: 80,
+        timeoutMs: 400,
         allowedLoopbackOriginsForTesting: new Set([`http://127.0.0.1:${feedPort}`]),
       });
       const hpTopic = fx.ctx.createTopic({
@@ -806,7 +806,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
       expect(h3.status === 200 && h3.data.changed).toBe(true);
       expect(workerWakeups).toBe(baseWakeups + 2);
 
-      feedDelayMs = 240;
+      feedDelayMs = 900;
       const hTimeout = await runWithProbe(hpSched.data.id, httpProbe);
       feedDelayMs = 0;
       expect(hTimeout.status).toBe(200);

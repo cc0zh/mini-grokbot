@@ -4,6 +4,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -11,11 +12,15 @@ import {
 } from "react";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../contracts/attachment-schemas.js";
 import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { AttentionItem, DeskWorkerSummary } from "../../contracts/domain.js";
+import type { AttentionItem } from "../../contracts/domain.js";
 import type { PublicSkillMeta } from "../../contracts/skill-schemas.js";
-import type { DeskContextTelemetry } from "../../contracts/workspace-schemas.js";
+import {
+  useDeskStores,
+  useFeedbackSlice,
+  useSessionSlice,
+  useUiSlice,
+} from "../state/desk-stores.js";
 import { type ComposerQuoteItem, composeMessageWithQuotes } from "../state/desk-update-router.js";
-import type { DockedTodoProjection } from "../state/desk-view-model.js";
 import { dedupeAttachmentShas, VISION_DISABLED_TOOLTIP } from "../state/image-normalizer.js";
 import { resolveRecommendedDecisionIndex } from "../state/message-formatters.js";
 import {
@@ -23,51 +28,15 @@ import {
   filterSlashSkillCandidates,
   matchLeadingSlashSkill,
 } from "../state/slash-skill-completion.js";
-import { shouldSubmitComposerOnKeyDown } from "../state/use-draft-buffer.js";
+import { shouldSubmitComposerOnKeyDown, useDraftBuffer } from "../state/use-draft-buffer.js";
 import { DropdownMenu } from "../ui/dropdown-menu.js";
 import { Icon } from "../ui/icons.js";
 import { ProgressTracker } from "../ui/progress-tracker.js";
-import {
-  PendingAttachmentTray,
-  type UploadAttachmentFn,
-  useComposerAttachments,
-} from "./AttachmentPreviewCards.js";
+import { PendingAttachmentTray, useComposerAttachments } from "./AttachmentPreviewCards.js";
 import { ContextWindowWidget } from "./ContextWindowWidget.js";
 
-export interface DeskComposerProps {
-  readonly activeThreadId: string;
-  readonly topics: readonly DeskTopicView[];
-  readonly effectiveTopic: DeskTopicView | null;
-  readonly activeWorker: DeskWorkerSummary | null;
-  readonly draft: string;
-  readonly quotes: readonly ComposerQuoteItem[];
-  readonly sending: boolean;
-  readonly isThreadRunning: boolean;
-  readonly supportsVision: boolean | null;
-  readonly todoProjection: DockedTodoProjection;
-  readonly availableSkills: readonly PublicSkillMeta[];
-  readonly composerTargetDecision: AttentionItem | null;
-  readonly contextTelemetry: DeskContextTelemetry | null;
-  readonly hasCommittedMessages: boolean;
-  readonly isComposingRef: React.RefObject<boolean>;
-  readonly onCompositionStart: () => void;
-  readonly onCompositionEnd: () => void;
-  readonly onChangeDraft: (text: string) => void;
-  readonly onClearDraftForThread?: ((threadId: string) => void) | undefined;
-  readonly onRefreshSkills?: (() => void) | undefined;
-  readonly onRemoveQuote: (quoteId: string) => void;
-  readonly onClearQuotes: () => void;
-  readonly onSelectTopic: (topicId: string) => void;
-  readonly onUploadAttachment?: UploadAttachmentFn | undefined;
-  readonly onSubmit: (
-    text: string,
-    options?: { mode?: "steer"; attachments?: readonly string[] },
-  ) => Promise<boolean>;
-  readonly onStopWorker: (workerId: string) => void;
-  readonly onSelectThread: (threadId: string) => void;
-  readonly onHandoffSession: () => void;
-  readonly onTodoStepClick: (stepId: string) => void;
-}
+const EMPTY_TOPICS: readonly DeskTopicView[] = [];
+const EMPTY_SKILLS: readonly PublicSkillMeta[] = [];
 
 const ORIGIN_BADGE: Readonly<Record<PublicSkillMeta["origin"], string>> = {
   repo: "项目",
@@ -313,58 +282,83 @@ function ComposerRunningBar({
   );
 }
 
-export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps) {
-  const isSecretary = props.activeThreadId === "secretary";
-  const workerRunning = props.activeWorker?.workerState === "running";
+export const DeskComposer = memo(function DeskComposer() {
+  const stores = useDeskStores();
+  const activeThreadId = useSessionSlice((s) => s.activeThreadId);
+  const topics = useSessionSlice((s) => s.desk?.topics ?? EMPTY_TOPICS);
+  const effectiveTopic = useSessionSlice((s) => s.effectiveTopic);
+  const activeWorker = useSessionSlice((s) => s.activeWorkerSummary);
+  const supportsVision = useSessionSlice((s) => s.desk?.supportsVision ?? null);
+  const todoProjection = useSessionSlice((s) => s.todoProjection);
+  const availableSkills = useSessionSlice((s) => s.session?.availableSkills ?? EMPTY_SKILLS);
+  const composerTargetDecision = useSessionSlice((s) => s.attention.composerTargetDecision);
+  const contextTelemetry = useSessionSlice((s) => s.contextTelemetry);
+  const hasCommittedMessages = useSessionSlice((s) => (s.session?.messages.length ?? 0) > 0);
+  const sending = useFeedbackSlice((s) => s.sending);
+  const quotes = useUiSlice((s) => s.quotes);
+
+  const draftCtl = useDraftBuffer(activeThreadId);
+  const hasDraft = Boolean(draftCtl.draft.trim());
+  useEffect(() => {
+    stores.setHasDraftText(hasDraft);
+  }, [stores, hasDraft]);
+
+  const isSecretary = activeThreadId === "secretary";
+  const workerRunning = activeWorker?.workerState === "running";
   const effectiveSteer = !isSecretary && workerRunning;
   const placeholder = resolveComposerPlaceholder({
-    hasDecision: props.composerTargetDecision !== null,
+    hasDecision: composerTargetDecision !== null,
     effectiveSteer,
     isSecretary,
-    workerName: props.activeWorker?.name ?? "执行代理",
+    workerName: activeWorker?.name ?? "执行代理",
   });
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isPastingRef = useRef(false);
   const lastSkillRefreshAtRef = useRef(0);
-  const activeThreadRef = useRef(props.activeThreadId);
-  activeThreadRef.current = props.activeThreadId;
-  const draftRef = useRef(props.draft);
-  draftRef.current = props.draft;
+  const activeThreadRef = useRef(activeThreadId);
+  activeThreadRef.current = activeThreadId;
+  const draftRef = useRef(draftCtl.draft);
+  draftRef.current = draftCtl.draft;
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
+  const uploadAttachment = useCallback(
+    (payload: Parameters<typeof stores.api.uploadAttachment>[0]) =>
+      stores.api.uploadAttachment(payload),
+    [stores],
+  );
+
   const attachmentCtl = useComposerAttachments({
-    activeThreadId: props.activeThreadId,
-    supportsVision: props.supportsVision === true,
-    onUploadAttachment: props.onUploadAttachment,
+    activeThreadId,
+    supportsVision: supportsVision === true,
+    onUploadAttachment: uploadAttachment,
     onAppendSvgText: (svgText) => {
       const cur = draftRef.current;
       const next = cur ? `${cur}\n${svgText}` : svgText;
-      props.onChangeDraft(next);
+      draftCtl.setDraft(next);
     },
   });
 
-  // Immediately reset slash popover state when switching active thread.
   useEffect(() => {
-    void props.activeThreadId;
+    void activeThreadId;
     setSlashDismissed(false);
     setSlashActiveIdx(0);
     setCursorPos(0);
     isPastingRef.current = false;
-  }, [props.activeThreadId]);
+  }, [activeThreadId]);
 
-  const effectiveCursor = Math.min(cursorPos, props.draft.length);
-  const textBeforeCursor = props.draft.slice(0, effectiveCursor);
+  const effectiveCursor = Math.min(cursorPos, draftCtl.draft.length);
+  const textBeforeCursor = draftCtl.draft.slice(0, effectiveCursor);
   const slashMatch = useMemo(
     () => (slashDismissed ? null : matchLeadingSlashSkill(textBeforeCursor)),
     [slashDismissed, textBeforeCursor],
   );
   const slashCandidates = useMemo(
-    () => (slashMatch ? filterSlashSkillCandidates(props.availableSkills, slashMatch.query) : []),
-    [slashMatch, props.availableSkills],
+    () => (slashMatch ? filterSlashSkillCandidates(availableSkills, slashMatch.query) : []),
+    [slashMatch, availableSkills],
   );
   const slashMenuOpen = slashMatch !== null && slashCandidates.length > 0;
   const safeActiveIdx =
@@ -375,8 +369,8 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   }, [slashMatch?.query]);
 
   const applySlashSkill = (skill: PublicSkillMeta) => {
-    const applied = applySlashSkillCompletion(props.draft, effectiveCursor, skill.name);
-    props.onChangeDraft(applied.nextDraft);
+    const applied = applySlashSkillCompletion(draftCtl.draft, effectiveCursor, skill.name);
+    draftCtl.setDraft(applied.nextDraft);
     setCursorPos(applied.nextCursorPos);
     setSlashDismissed(false);
     setSlashActiveIdx(0);
@@ -407,29 +401,25 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   );
 
   const triggerSubmit = async () => {
-    const composed = composeMessageWithQuotes(props.quotes, props.draft);
-    if (
-      (!composed && readyAttachmentShas.length === 0) ||
-      hasUploadingAttachment ||
-      props.sending
-    ) {
+    const composed = composeMessageWithQuotes(quotes, draftCtl.draft);
+    if ((!composed && readyAttachmentShas.length === 0) || hasUploadingAttachment || sending) {
       return;
     }
-    const submitThreadId = props.activeThreadId;
+    const submitThreadId = activeThreadId;
     const submitOpts: { mode?: "steer"; attachments?: readonly string[] } = {
       ...(effectiveSteer ? { mode: "steer" as const } : {}),
       ...(readyAttachmentShas.length > 0 ? { attachments: readyAttachmentShas } : {}),
     };
-    const ok = await props.onSubmit(composed, submitOpts);
+    const ok = await stores.submitComposer(composed, submitOpts);
     if (!ok) return;
     if (activeThreadRef.current === submitThreadId) {
-      props.onChangeDraft("");
+      draftCtl.setDraft("");
       setCursorPos(0);
       setSlashDismissed(false);
-      props.onClearQuotes();
+      stores.clearQuotes();
       attachmentCtl.clearAll();
     } else {
-      props.onClearDraftForThread?.(submitThreadId);
+      draftCtl.clearDraft(submitThreadId);
     }
   };
 
@@ -439,9 +429,9 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
   };
 
   const handleTextareaChange = (nextValue: string, nextSelection: number) => {
-    const wasEmpty = props.draft.length === 0;
+    const wasEmpty = draftCtl.draft.length === 0;
     const pasting = isPastingRef.current;
-    props.onChangeDraft(nextValue);
+    draftCtl.setDraft(nextValue);
     setCursorPos(nextSelection);
     if (pasting) {
       setSlashDismissed(true);
@@ -452,13 +442,13 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
       const now = Date.now();
       if (now - lastSkillRefreshAtRef.current > SKILL_REFRESH_COOLDOWN_MS) {
         lastSkillRefreshAtRef.current = now;
-        props.onRefreshSkills?.();
+        void stores.refreshSessionOnly(activeThreadId);
       }
     }
   };
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229 || props.isComposingRef.current) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || draftCtl.isComposingRef.current) {
       return;
     }
     if (slashMenuOpen) {
@@ -485,23 +475,36 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
         return;
       }
     }
-    if (shouldSubmitComposerOnKeyDown(event, props.isComposingRef.current)) {
+    if (shouldSubmitComposerOnKeyDown(event, draftCtl.isComposingRef.current)) {
       event.preventDefault();
-      if (!canSend && defaultDecisionOpt && !props.sending) {
-        void props.onSubmit(defaultDecisionOpt);
+      if (!canSend && defaultDecisionOpt && !sending) {
+        void stores.submitComposer(defaultDecisionOpt);
         return;
       }
       void triggerSubmit();
     }
   };
 
-  const activeWorkerId = props.activeWorker?.id ?? "";
+  const handleTodoStepClick = useCallback(
+    (stepId: string) => {
+      const step = todoProjection.steps.find((s) => s.id === stepId);
+      if (step?.targetBlockKey) {
+        document.getElementById(step.targetBlockKey)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+      }
+    },
+    [todoProjection.steps],
+  );
+
+  const activeWorkerId = activeWorker?.id ?? "";
   const canSend =
     !hasUploadingAttachment &&
-    Boolean(props.draft.trim() || props.quotes.length > 0 || readyAttachmentShas.length > 0);
+    Boolean(draftCtl.draft.trim() || quotes.length > 0 || readyAttachmentShas.length > 0);
   const showStopButton =
     workerRunning && !canSend && !hasUploadingAttachment && Boolean(activeWorkerId);
-  const defaultDecisionOpt = getDefaultDecisionOption(props.composerTargetDecision);
+  const defaultDecisionOpt = getDefaultDecisionOption(composerTargetDecision);
 
   return (
     <div className="desk-cmp__wrap">
@@ -518,16 +521,16 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
           />
         ) : null}
 
-        {props.todoProjection.visible ? (
+        {todoProjection.visible ? (
           <ProgressTracker
-            threadId={props.activeThreadId}
+            threadId={activeThreadId}
             testId="docked-todo-tracker"
-            title={props.todoProjection.title}
-            steps={props.todoProjection.steps}
-            mode={props.todoProjection.mode}
-            workerRunning={props.todoProjection.workerRunning}
-            statusSummary={props.todoProjection.statusSummary}
-            onStepSelect={props.onTodoStepClick}
+            title={todoProjection.title}
+            steps={todoProjection.steps}
+            mode={todoProjection.mode}
+            workerRunning={todoProjection.workerRunning}
+            statusSummary={todoProjection.statusSummary}
+            onStepSelect={handleTodoStepClick}
           />
         ) : null}
 
@@ -536,17 +539,17 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
           onDragOver={attachmentCtl.handleDragOver}
           onDragLeave={attachmentCtl.handleDragLeave}
           onDrop={attachmentCtl.handleDrop}
-          data-has-dock={props.todoProjection.visible ? "" : undefined}
+          data-has-dock={todoProjection.visible ? "" : undefined}
           data-drag-over={attachmentCtl.dragOver ? "" : undefined}
           className="desk-cmp__box"
         >
           <ComposerRunningBar
             visible={effectiveSteer}
             activeWorkerId={activeWorkerId}
-            onStopWorker={props.onStopWorker}
+            onStopWorker={stores.stopWorker}
           />
 
-          <ComposerQuoteTray quotes={props.quotes} onRemoveQuote={props.onRemoveQuote} />
+          <ComposerQuoteTray quotes={quotes} onRemoveQuote={stores.removeQuote} />
 
           <PendingAttachmentTray items={attachmentCtl.items} onRemove={attachmentCtl.removeItem} />
 
@@ -580,10 +583,10 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
             ref={textareaRef}
             rows={2}
             data-testid="chat-composer-input"
-            value={props.draft}
+            value={draftCtl.draft}
             placeholder={placeholder}
-            onCompositionStart={props.onCompositionStart}
-            onCompositionEnd={props.onCompositionEnd}
+            onCompositionStart={draftCtl.onCompositionStart}
+            onCompositionEnd={draftCtl.onCompositionEnd}
             onPaste={(e) => {
               if (attachmentCtl.handlePaste(e)) return;
               isPastingRef.current = true;
@@ -594,8 +597,8 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
             onChange={(e) =>
               handleTextareaChange(e.target.value, e.target.selectionStart ?? e.target.value.length)
             }
-            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? props.draft.length)}
-            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? props.draft.length)}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draftCtl.draft.length)}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draftCtl.draft.length)}
             onKeyDown={handleTextareaKeyDown}
             className="desk-cmp__textarea desk-scroll"
           />
@@ -603,22 +606,22 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
           <div className="desk-cmp__toolbar">
             <ComposerToolbarLeft
               isSecretary={isSecretary}
-              topics={props.topics}
-              effectiveTopicId={props.effectiveTopic?.id ?? ""}
-              supportsVision={props.supportsVision}
+              topics={topics}
+              effectiveTopicId={effectiveTopic?.id ?? ""}
+              supportsVision={supportsVision}
               attachmentCount={attachmentCtl.items.length}
-              onSelectTopic={props.onSelectTopic}
+              onSelectTopic={stores.selectTopic}
               onPickImages={() => fileInputRef.current?.click()}
             />
 
             <div className="desk-cmp__right">
               <ContextWindowWidget
-                telemetry={props.contextTelemetry}
-                draft={props.draft}
+                telemetry={contextTelemetry}
+                draft={draftCtl.draft}
                 isSecretaryView={isSecretary}
-                hasCommittedMessages={props.hasCommittedMessages}
-                onSelectThread={props.onSelectThread}
-                onHandoffSession={props.onHandoffSession}
+                hasCommittedMessages={hasCommittedMessages}
+                onSelectThread={stores.selectThread}
+                onHandoffSession={stores.handoffSession}
               />
 
               {showStopButton ? (
@@ -626,7 +629,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
                   type="button"
                   data-testid="composer-stop-btn"
                   aria-label="停止运行"
-                  onClick={() => props.onStopWorker(activeWorkerId)}
+                  onClick={() => stores.stopWorker(activeWorkerId)}
                   className="desk-cmp__send desk-cmp__send--stop"
                 >
                   <Icon name="stop" size={12} />
@@ -636,7 +639,7 @@ export const DeskComposer = memo(function DeskComposer(props: DeskComposerProps)
                   type="submit"
                   data-testid="chat-send-btn"
                   aria-label="发送"
-                  disabled={props.sending || !canSend}
+                  disabled={sending || !canSend}
                   className="desk-cmp__send"
                 >
                   <Icon name="send" size={14} />
