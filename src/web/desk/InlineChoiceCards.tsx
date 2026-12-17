@@ -1,17 +1,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { AttentionItem } from "../../contracts/domain.js";
-import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
-import { resolveChoiceShortcutAction } from "../state/desk-update-router.js";
-import type { SettledChoiceRecord } from "../state/desk-view-model.js";
+import type {
+  AttentionItem,
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { DeskTopicView } from "../../shared/http.js";
+import { resolveChoiceShortcutAction } from "../stores/desk-update-router.js";
+import type { SettledChoiceRecord } from "../stores/desk-view-model.js";
 import {
   resolveRecommendedDecisionIndex,
   stripProtocolIds,
   stripRedundantRecommendedTag,
-} from "../state/message-formatters.js";
-import { stripInternalTaskJargon } from "../state/parsers.js";
+} from "../stores/message-formatters.js";
+import { stripInternalTaskJargon } from "../stores/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { Icon } from "../ui/icons.js";

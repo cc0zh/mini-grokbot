@@ -1,11 +1,11 @@
 "use client";
 
 import { memo, useCallback, useState } from "react";
-import type { DeskWorkerSummary } from "../../contracts/domain.js";
-import { useDeskStores, useSessionSlice, useUiSlice } from "../state/desk-stores.js";
-import type { SidebarTopicEntry } from "../state/desk-view-model.js";
-import type { ThemeMode } from "../state/parsers.js";
-import { markDeskRender } from "../state/store-cell.js";
+import type { DeskWorkerSummary } from "../../shared/session-protocol.js";
+import { useDeskStores, useSessionSlice, useUiSlice } from "../stores/desk-stores.js";
+import type { SidebarTopicEntry } from "../stores/desk-view-model.js";
+import type { ThemeMode } from "../stores/parsers.js";
+import { markDeskRender } from "../stores/store-cell.js";
 import { IconButton } from "../ui/icon-button.js";
 import { Icon } from "../ui/icons.js";
 

@@ -28,8 +28,8 @@ const { buildRequested, runCheck, snap, printSummary, hasFailures } = await crea
 
 ensureDistBuilt({ rootDir, force: buildRequested });
 
-const { createService } = await import("../dist/transport/service.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
+const { createService } = await import("../dist/server/http/service.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/shared/agent-primitives.js");
 
 function makeWorkspacePng(width, height) {
   const ihdr = Buffer.alloc(13);

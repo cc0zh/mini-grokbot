@@ -4,7 +4,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { httpEndpoints } from "../../../dist/contracts/http.js";
+import { httpEndpoints } from "../../../dist/shared/http.js";
 import { ensureDistBuilt } from "../ensure-build.mjs";
 import { startChild, stopChild, TEST_LIVE_ENV } from "../server-process.mjs";
 

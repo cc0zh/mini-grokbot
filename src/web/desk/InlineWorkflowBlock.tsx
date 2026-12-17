@@ -1,18 +1,18 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { WorkflowNode, WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
-import type { RewindCheckpointMode } from "../../contracts/workspace-schemas.js";
-import type { DeskRewindPreview } from "../state/desk-api.js";
-import type { CheckpointAnchorView } from "../state/desk-view-model.js";
-import { stripInternalTaskJargon } from "../state/parsers.js";
+import type { WorkflowNode, WorkflowRunSummary } from "../../shared/workflow-protocol.js";
+import type { RewindCheckpointMode } from "../../shared/workspace-protocol.js";
+import type { DeskRewindPreview } from "../stores/desk-api.js";
+import type { CheckpointAnchorView } from "../stores/desk-view-model.js";
+import { stripInternalTaskJargon } from "../stores/parsers.js";
 import {
   aggregateNodeDisplayStatus,
   computeBounceSumForEdge,
   computeNodeDurationText,
   computeWorkflowLayout,
   extractNodeStatesForNode,
-} from "../state/workflow-layout.js";
+} from "../stores/workflow-layout.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { Icon } from "../ui/icons.js";

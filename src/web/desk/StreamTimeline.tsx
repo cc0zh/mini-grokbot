@@ -4,10 +4,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
-import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { AttentionItem } from "../../contracts/domain.js";
-import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
-import type { WorkflowRunSummary } from "../../contracts/workflow-schemas.js";
+import type {
+  AttentionItem,
+  DeskResolveAttentionDecision,
+} from "../../shared/attention-protocol.js";
+import type { DeskTopicView } from "../../shared/http.js";
+import type { WorkflowRunSummary } from "../../shared/workflow-protocol.js";
 import {
   useDeskStores,
   useFeedbackSlice,
@@ -16,12 +18,12 @@ import {
   useSessionSlice,
   useThreadLiveStream,
   useUiSlice,
-} from "../state/desk-stores.js";
-import type { StreamBlock } from "../state/desk-view-model.js";
-import type { LocatedTurnFlash } from "../state/inspector-store.js";
-import type { LiveThreadStream } from "../state/live-stream-store.js";
-import { normalizeMarkdownTables, stripProtocolIds } from "../state/message-formatters.js";
-import { parseMessageAttachments, stripInternalTaskJargon } from "../state/parsers.js";
+} from "../stores/desk-stores.js";
+import type { StreamBlock } from "../stores/desk-view-model.js";
+import type { LocatedTurnFlash } from "../stores/inspector-store.js";
+import type { LiveThreadStream } from "../stores/live-stream-store.js";
+import { normalizeMarkdownTables, stripProtocolIds } from "../stores/message-formatters.js";
+import { parseMessageAttachments, stripInternalTaskJargon } from "../stores/parsers.js";
 import { DecisionInbox, type DecisionInboxEntry } from "../ui/decision-inbox.js";
 import { ThinkingLoader } from "../ui/thinking-loader.js";
 import { ActiveChoiceRail, SettledChoiceRow } from "./InlineChoiceCards.js";

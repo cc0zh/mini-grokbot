@@ -22,9 +22,9 @@ let cachedCreateService = null;
 async function resolveCreateService() {
   if (cachedCreateService) return cachedCreateService;
   try {
-    ({ createService: cachedCreateService } = await import("../../src/transport/service.ts"));
+    ({ createService: cachedCreateService } = await import("../../src/server/http/service.ts"));
   } catch {
-    ({ createService: cachedCreateService } = await import("../../dist/transport/service.js"));
+    ({ createService: cachedCreateService } = await import("../../dist/server/http/service.js"));
   }
   return cachedCreateService;
 }

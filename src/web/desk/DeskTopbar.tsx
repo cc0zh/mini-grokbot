@@ -6,7 +6,7 @@ import {
   useInspectorSlice,
   useSessionSlice,
   useUiSlice,
-} from "../state/desk-stores.js";
+} from "../stores/desk-stores.js";
 import { Badge } from "../ui/badge.js";
 import { Button } from "../ui/button.js";
 import { IconButton } from "../ui/icon-button.js";

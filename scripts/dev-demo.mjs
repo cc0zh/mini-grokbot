@@ -22,7 +22,7 @@ if (missingLiveVars.length > 0 && !existsSync(resolve(rootDir, ".env"))) {
 }
 
 const distMissing =
-  !existsSync(resolve(rootDir, "dist/transport/server.js")) ||
+  !existsSync(resolve(rootDir, "dist/server/http/server.js")) ||
   !existsSync(resolve(rootDir, "dist/web-ui/index.html"));
 if (!skipBuild || distMissing) {
   console.log("[dev:demo] Building latest dist/ (pass --no-build to skip)...");
@@ -42,13 +42,13 @@ if (resetDb) {
   console.log(`[dev:demo] Reset demo database: ${dbPath}`);
 }
 
-await import("../dist/state/memory.js");
-await import("../dist/state/schedule-store.js");
-await import("../dist/state/snapshot-store.js");
-await import("../dist/state/workflow-store.js");
-const { openDatabase } = await import("../dist/state/sqlite-executor.js");
-const { SessionStore } = await import("../dist/state/session-store.js");
-const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
+await import("../dist/server/memory/memory.js");
+await import("../dist/server/schedule/schedule-store.js");
+await import("../dist/server/workspace/snapshot-store.js");
+await import("../dist/server/workflow/workflow-store.js");
+const { openDatabase } = await import("../dist/server/infra/sqlite-executor.js");
+const { SessionStore } = await import("../dist/server/session/session-store.js");
+const { CAPABILITY_PACK_IDS } = await import("../dist/shared/agent-primitives.js");
 
 const db = openDatabase(dbPath);
 try {
@@ -119,7 +119,7 @@ try {
   db.close();
 }
 
-const child = spawn(process.execPath, ["--env-file-if-exists=.env", "dist/transport/server.js"], {
+const child = spawn(process.execPath, ["--env-file-if-exists=.env", "dist/server/http/server.js"], {
   cwd: rootDir,
   env: {
     ...process.env,

@@ -1,0 +1,589 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import {
+  decodeText,
+  encodeText,
+  hasLoneSurrogateOrNul,
+  parsePositiveIntEnv,
+  stmt,
+} from "../infra/sql-primitives.js";
+import {
+  EXPECTED_SCHEMA_TABLES,
+  getSqliteExecutor,
+  openDatabase,
+  SCHEMA_VERSION,
+} from "../infra/sqlite-executor.js";
+import { getMemoryStore } from "../memory/memory.js";
+import { getScheduleStore } from "../schedule/schedule-store.js";
+import { SessionStore } from "../session/session-store.js";
+import { getWorkflowStore } from "../workflow/workflow-store.js";
+import { getWorkspaceEngine } from "../workspace/workspace-engine.js";
+
+const fileSha256 = (filePath: string): string =>
+  createHash("sha256").update(readFileSync(filePath)).digest("hex");
+
+describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", () => {
+  it("opens fresh file DB in WAL mode at SCHEMA_VERSION=1 and rejects all incompatible user_version / stale v1 databases with 0-byte file mutation", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-schema-v1-"));
+    try {
+      const freshPath = path.join(tmpDir, "fresh.sqlite");
+      const freshDb = openDatabase(freshPath);
+      freshDb.close();
+
+      const checkFresh = new DatabaseSync(freshPath, { readOnly: true });
+      try {
+        expect(Number(checkFresh.prepare("PRAGMA user_version").get()?.user_version)).toBe(
+          SCHEMA_VERSION,
+        );
+        expect(SCHEMA_VERSION).toBe(1);
+        expect(
+          String(checkFresh.prepare("PRAGMA journal_mode").get()?.journal_mode).toLowerCase(),
+        ).toBe("wal");
+        expect(checkFresh.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      } finally {
+        checkFresh.close();
+      }
+
+      for (const version of [0, 2, 3, 10, 12, 20, 21]) {
+        const dbPath = path.join(tmpDir, `incompatible-v${version}.sqlite`);
+        const fixture = new DatabaseSync(dbPath);
+        try {
+          fixture.exec(`
+            CREATE TABLE external_notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL) STRICT;
+            INSERT INTO external_notes (text) VALUES ('记录 📌');
+            PRAGMA user_version = ${version};
+          `);
+          expect(Number(fixture.prepare("PRAGMA user_version").get()?.user_version)).toBe(version);
+        } finally {
+          fixture.close();
+        }
+        const before = fileSha256(dbPath);
+        expect(() => {
+          const leaked = openDatabase(dbPath);
+          leaked.close();
+        }).toThrow(
+          new RegExp(`数据库版本 ${version} 不兼容（需要 ${SCHEMA_VERSION}）.*删除数据库文件`),
+        );
+        expect(fileSha256(dbPath)).toBe(before);
+        const verifyUnchanged = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+          expect(Number(verifyUnchanged.prepare("PRAGMA user_version").get()?.user_version)).toBe(
+            version,
+          );
+        } finally {
+          verifyUnchanged.close();
+        }
+      }
+
+      const staleV1Path = path.join(tmpDir, "stale-v1-missing-snapshots.sqlite");
+      const staleFixture = new DatabaseSync(staleV1Path);
+      try {
+        staleFixture.exec(`
+          CREATE TABLE session_mailbox (id INTEGER PRIMARY KEY) STRICT;
+          CREATE TABLE snapshots (id TEXT PRIMARY KEY) STRICT;
+          PRAGMA user_version = 1;
+        `);
+      } finally {
+        staleFixture.close();
+      }
+      const staleBefore = fileSha256(staleV1Path);
+      expect(() => {
+        const leaked = openDatabase(staleV1Path);
+        leaked.close();
+      }).toThrow(/数据库版本 1 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(staleV1Path)).toBe(staleBefore);
+
+      const fullWrongVerPath = path.join(tmpDir, "full-schema-v2.sqlite");
+      openDatabase(fullWrongVerPath).close();
+      const rawVerDb = new DatabaseSync(fullWrongVerPath);
+      try {
+        rawVerDb.exec("PRAGMA user_version = 2; PRAGMA journal_mode = DELETE;");
+      } finally {
+        rawVerDb.close();
+      }
+      const fullVerBefore = fileSha256(fullWrongVerPath);
+      expect(() => {
+        const leaked = openDatabase(fullWrongVerPath);
+        leaked.close();
+      }).toThrow(/数据库版本 2 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(fullWrongVerPath)).toBe(fullVerBefore);
+
+      const staleColsPath = path.join(tmpDir, "stale-cols.sqlite");
+      openDatabase(staleColsPath).close();
+      const rawColsDb = new DatabaseSync(staleColsPath);
+      try {
+        rawColsDb.exec("PRAGMA foreign_keys = OFF;");
+        rawColsDb.exec("DROP INDEX IF EXISTS topics_by_updated_at;");
+        rawColsDb.exec("ALTER TABLE topics DROP COLUMN updated_at;");
+        rawColsDb.exec("PRAGMA journal_mode = DELETE;");
+      } finally {
+        rawColsDb.close();
+      }
+      const colsBefore = fileSha256(staleColsPath);
+      expect(() => {
+        const leaked = openDatabase(staleColsPath);
+        leaked.close();
+      }).toThrow(/数据库版本 1 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(staleColsPath)).toBe(colsBefore);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces STRICT tables, FTS5, retired table absence, unique secretary index, CHECK constraints, foreign keys, and idempotent reopen", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-schema-inv-"));
+    try {
+      const invPath = path.join(tmpDir, "schema-v1-invariants.sqlite");
+      openDatabase(invPath).close();
+
+      const invDb = new DatabaseSync(invPath);
+      try {
+        expect(Number(invDb.prepare("PRAGMA user_version").get()?.user_version)).toBe(
+          SCHEMA_VERSION,
+        );
+        expect(String(invDb.prepare("PRAGMA journal_mode").get()?.journal_mode).toLowerCase()).toBe(
+          "wal",
+        );
+
+        const rows = invDb
+          .prepare(
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'memory_items_fts*' ORDER BY name",
+          )
+          .all() as Array<{ name: string; sql: string }>;
+        expect(rows.length).toBeGreaterThanOrEqual(10);
+        expect(rows.length).toBe(EXPECTED_SCHEMA_TABLES.strictTables.size);
+        for (const row of rows) {
+          expect(row.sql, `table ${row.name} must be STRICT`).toMatch(/\)\s*STRICT\b/i);
+          const cols = invDb.prepare(`PRAGMA table_info(${row.name})`).all();
+          expect(cols.length).toBeGreaterThan(0);
+        }
+        expect(rows.map((r) => r.name)).toEqual(
+          [...EXPECTED_SCHEMA_TABLES.strictTables.keys()].sort(),
+        );
+        for (const [tableName, expectedCols] of EXPECTED_SCHEMA_TABLES.strictTables) {
+          const liveCols = invDb
+            .prepare("SELECT name FROM pragma_table_info(?)")
+            .all(tableName)
+            .map((r) => String(r.name));
+          expect(liveCols).toEqual([...expectedCols]);
+        }
+
+        const expectedStrictTables = [
+          "topics",
+          "threads",
+          "runs",
+          "messages",
+          "session_mailbox",
+          "worker_ask_relays",
+          "attention_items",
+          "checkpoints",
+          "rewind_journal",
+          "tool_receipts",
+        ];
+        for (const table of expectedStrictTables) {
+          const info = invDb
+            .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")
+            .get(table) as { sql?: string } | undefined;
+          expect(info?.sql).toContain("STRICT");
+        }
+
+        for (const absentTable of [
+          "bots",
+          "runtime_queue",
+          "thread_bots",
+          "thread_events",
+          "bot_memories",
+          "pages",
+        ]) {
+          expect(
+            invDb
+              .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+              .get(absentTable),
+          ).toBeUndefined();
+        }
+
+        const threadCols = invDb
+          .prepare("PRAGMA table_info(threads)")
+          .all()
+          .map((r) => String(r.name));
+        for (const col of ["run_epoch", "depth", "active_snapshot_id", "allowed_packs_json"]) {
+          expect(threadCols).toContain(col);
+        }
+        expect(threadCols).not.toContain("takeover_baseline_msg_id");
+
+        const runCols = invDb
+          .prepare("PRAGMA table_info(runs)")
+          .all()
+          .map((r) => String(r.name));
+        for (const col of ["owner_kind", "active_exec_count", "last_heartbeat_at"]) {
+          expect(runCols).toContain(col);
+        }
+        expect(runCols).not.toContain("handoff_chain_id");
+        expect(runCols).not.toContain("active_bot_id");
+
+        const msgCols = invDb
+          .prepare("PRAGMA table_info(messages)")
+          .all()
+          .map((r) => String(r.name));
+        expect(msgCols).toContain("role");
+        expect(msgCols).not.toContain("bot_id");
+
+        const relayCols = invDb
+          .prepare("PRAGMA table_info(worker_ask_relays)")
+          .all()
+          .map((r) => String(r.name));
+        expect(relayCols).toContain("recommended_index");
+
+        for (const idx of ["one_secretary_session", "checkpoints_by_topic_created"]) {
+          expect(
+            invDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(idx),
+            `missing index ${idx}`,
+          ).toBeTruthy();
+        }
+
+        const ts = "2026-01-01T00:00:00.000Z";
+        invDb
+          .prepare("INSERT INTO topics (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)")
+          .run("t1", '"主题一"', ts, ts);
+        invDb
+          .prepare(
+            `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+             VALUES ('sec-1', '主秘书', 'secretary', NULL, NULL, NULL, NULL, ?, ?)`,
+          )
+          .run(ts, ts);
+        expect(() =>
+          invDb
+            .prepare(
+              `INSERT INTO threads (id, name, session_kind, topic_id, parent_thread_id, worker_state, last_receipt_json, created_at, updated_at)
+               VALUES ('sec-2', '第二秘书', 'secretary', NULL, NULL, NULL, NULL, ?, ?)`,
+            )
+            .run(ts, ts),
+        ).toThrow(/UNIQUE constraint failed/);
+
+        expect(() =>
+          invDb
+            .prepare(
+              `INSERT INTO attention_items (id, type, status, topic_id, payload_json, created_at, updated_at, resolved_at)
+               VALUES ('bad-attn', 'INVALID_TYPE', 'open', 't1', '{}', ?, ?, NULL)`,
+            )
+            .run(ts, ts),
+        ).toThrow(/CHECK constraint failed/);
+
+        expect(() =>
+          invDb
+            .prepare(
+              `INSERT INTO session_mailbox (target_thread_id, signal_kind, dedup_key, text, payload_json, created_at, updated_at)
+               VALUES ('sec-1', 'invalid_signal', 'k1', '""', '{}', ?, ?)`,
+            )
+            .run(ts, ts),
+        ).toThrow(/CHECK constraint failed/);
+
+        expect(() =>
+          invDb.prepare("UPDATE threads SET run_epoch = -1 WHERE id = 'sec-1'").run(),
+        ).toThrow(/CHECK constraint failed/);
+        expect(
+          Number(invDb.prepare("SELECT depth FROM threads WHERE id = 'sec-1'").get()?.depth),
+        ).toBe(1);
+        invDb.prepare("UPDATE threads SET depth = 0 WHERE id = 'sec-1'").run();
+        invDb.prepare("UPDATE threads SET depth = 2 WHERE id = 'sec-1'").run();
+        invDb.prepare("UPDATE threads SET depth = 0 WHERE id = 'sec-1'").run();
+        expect(() =>
+          invDb.prepare("UPDATE threads SET depth = -1 WHERE id = 'sec-1'").run(),
+        ).toThrow(/CHECK constraint failed/);
+        expect(() =>
+          invDb.prepare("UPDATE threads SET depth = 3 WHERE id = 'sec-1'").run(),
+        ).toThrow(/CHECK constraint failed/);
+        invDb
+          .prepare(`UPDATE threads SET allowed_packs_json = '["project_fs"]' WHERE id = 'sec-1'`)
+          .run();
+        expect(() =>
+          invDb.prepare("UPDATE threads SET allowed_packs_json = '{}' WHERE id = 'sec-1'").run(),
+        ).toThrow(/CHECK constraint failed/);
+        invDb.prepare("UPDATE threads SET allowed_packs_json = NULL WHERE id = 'sec-1'").run();
+
+        expect(invDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(invDb.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      } finally {
+        invDb.close();
+      }
+
+      const reopened = openDatabase(invPath);
+      try {
+        expect(Number(reopened.prepare("PRAGMA user_version").get()?.user_version)).toBe(
+          SCHEMA_VERSION,
+        );
+        expect(reopened.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(reopened.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("round-trips NUL, lone UTF-16 surrogates, astral emoji, and SQL metacharacters via encodeText/SessionStore while enforcing CHECK(char(0)) on raw columns", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const store = new SessionStore(db);
+      store.ensureSecretarySession();
+
+      const trickyPayloads = [
+        "plain ascii",
+        "contains-nul:\u0000:after-nul",
+        "lone-high:\ud800:lone-low:\udfff:end",
+        "valid-surrogate-pair:😀:𠜎:中文",
+        "quotes: 'single' \"double\" \\backslash\\ -- ; DROP TABLE topics;",
+      ];
+
+      expect(hasLoneSurrogateOrNul("normal 😀")).toBe(false);
+      expect(hasLoneSurrogateOrNul("nul\u0000")).toBe(true);
+      expect(hasLoneSurrogateOrNul("high\ud800")).toBe(true);
+      expect(hasLoneSurrogateOrNul("low\udfff")).toBe(true);
+      expect(decodeText(null)).toBe("");
+      expect(decodeText(undefined)).toBe("");
+      expect(decodeText("")).toBe("");
+
+      for (const sample of trickyPayloads) {
+        expect(decodeText(encodeText(sample))).toBe(sample);
+      }
+
+      expect(() =>
+        store.createTopic({
+          title: "bad\u0000title",
+          capabilityPackIds: [],
+          autoDispatch: false,
+          memoryDoc: "",
+          workspacePath: null,
+        }),
+      ).toThrow();
+
+      const topic = store.createTopic({
+        title: "SQLite Text RoundTrip Topic",
+        capabilityPackIds: [],
+        autoDispatch: true,
+        memoryDoc: "",
+        workspacePath: null,
+      });
+      const worker = store.createWorkerSession({
+        topicId: topic.id,
+        name: "Worker 'quote' 😀",
+      });
+
+      const specialBody = trickyPayloads.join(" | ");
+      const started = store.startRun({
+        threadId: worker.id,
+        submissionId: "sub-special-1",
+        userText: specialBody,
+        ownerKind: "human",
+      });
+      store.completeRun({
+        threadId: worker.id,
+        runId: started.runId,
+        replyText: specialBody,
+        thinkingText: "thinking:\u0000:\ud800",
+      });
+
+      const messages = store.listMessages(worker.id);
+      expect(messages).toHaveLength(2);
+      expect(messages[0]?.text).toBe(specialBody);
+      expect(messages[1]?.text).toBe(specialBody);
+      if (messages[1]?.author === "assistant") {
+        expect(messages[1].thinkingText).toBe("thinking:\u0000:\ud800");
+      }
+
+      store.mailbox.enqueueHumanTurn({
+        threadId: worker.id,
+        submissionId: "sub-queued-special",
+        text: specialBody,
+        message: {
+          author: "user",
+          senderKind: "user",
+          id: "msg-queued-special",
+          text: specialBody,
+          createdAt: new Date().toISOString(),
+        },
+      });
+      const shifted = store.mailbox.shiftHumanTurn(worker.id);
+      expect(shifted?.text).toBe(specialBody);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("evolves an existing persistent disk .sqlite DB from core session tables to full memory/schedule/workflow/workspace modules without data loss while preserving 0-byte rejection on tampered columns or user_version", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "mgb-disk-evolve-"));
+    try {
+      const diskDbPath = path.join(tmpDir, "persisted-desk.sqlite");
+      let topicId = "";
+      let workerId = "";
+
+      // Stage 1: Open real disk .sqlite with ONLY core sessions DDL on disk
+      const stage1Db = openDatabase(diskDbPath, { moduleIds: ["sessions"] });
+      try {
+        const tableNamesStage1 = stage1Db
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
+          )
+          .all()
+          .map((r) => String(r.name));
+        expect(tableNamesStage1).toContain("topics");
+        expect(tableNamesStage1).toContain("threads");
+        expect(tableNamesStage1).not.toContain("memory_items");
+        expect(tableNamesStage1).not.toContain("schedules");
+        expect(tableNamesStage1).not.toContain("workflow_runs");
+        expect(tableNamesStage1).not.toContain("snapshots");
+        expect(tableNamesStage1).not.toContain("checkpoints");
+
+        const sessions1 = new SessionStore(stage1Db);
+        sessions1.ensureSecretarySession();
+        const topic = sessions1.createTopic({
+          title: "存量持久化演进项目",
+          capabilityPackIds: ["project_fs"],
+          autoDispatch: true,
+          memoryDoc: "",
+          workspacePath: null,
+        });
+        topicId = topic.id;
+        const worker = sessions1.createWorkerSession({
+          topicId: topic.id,
+          name: "持久化会话同事",
+        });
+        workerId = worker.id;
+        const started = sessions1.startRun({
+          threadId: worker.id,
+          submissionId: "sub-disk-1",
+          userText: "阶段一真实磁盘消息",
+          ownerKind: "human",
+        });
+        sessions1.completeRun({
+          threadId: worker.id,
+          runId: started.runId,
+          replyText: "阶段一真实磁盘回复",
+        });
+      } finally {
+        stage1Db.close();
+      }
+
+      // Stage 2a: Runtime ensureModuleDdl on an already-open persistent disk DB
+      const stage2aDb = openDatabase(diskDbPath, { moduleIds: ["sessions"] });
+      let scheduleId = "";
+      try {
+        const schedules2a = getScheduleStore(stage2aDb);
+        const createdSchedule = schedules2a.create({
+          topicId,
+          workerSessionId: workerId,
+          kind: "recurring",
+          cronExpr: "every 30m",
+          taskPrompt: "增量模块定时巡检",
+        });
+        scheduleId = createdSchedule.id;
+      } finally {
+        stage2aDb.close();
+      }
+
+      // Stage 2b: Reopen the EXACT SAME disk .sqlite file with ALL modules registered
+      const stage2bDb = openDatabase(diskDbPath);
+      try {
+        const sessions2 = new SessionStore(stage2bDb);
+        expect(sessions2.getTopic(topicId)?.title).toBe("存量持久化演进项目");
+        const msgs = sessions2.listMessages(workerId);
+        expect(msgs).toHaveLength(2);
+        expect(msgs[0]?.text).toBe("阶段一真实磁盘消息");
+        expect(msgs[1]?.text).toBe("阶段一真实磁盘回复");
+
+        const schedules2 = getScheduleStore(stage2bDb);
+        expect(schedules2.getById(scheduleId)?.taskPrompt).toBe("增量模块定时巡检");
+
+        const memory2 = getMemoryStore(stage2bDb);
+        const memCreated = memory2.createOwner({
+          scope: "topic",
+          topicId,
+          kind: "rule",
+          summary: "磁盘增量演进后写入记忆规则",
+          detail: "完整保留阶段一会话与阶段二日程",
+        });
+        expect(memCreated.ok).toBe(true);
+        if (memCreated.ok) {
+          expect(memory2.getRecordById(memCreated.item.id)?.item.summary).toBe(
+            "磁盘增量演进后写入记忆规则",
+          );
+        }
+
+        const workspace2 = getWorkspaceEngine(stage2bDb);
+        const rootSnap = workspace2.snapshots.ensureRootSnapshot({
+          topicId,
+          baseManifest: {},
+        });
+        expect(workspace2.snapshots.getById(rootSnap.id)?.topicId).toBe(topicId);
+
+        const workflows2 = getWorkflowStore(stage2bDb);
+        expect(workflows2.listByTopic(topicId)).toEqual([]);
+
+        expect(stage2bDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(stage2bDb.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      } finally {
+        stage2bDb.close();
+      }
+
+      // Tamper guard check: tampered column on evolved disk DB rejects with 0-byte file mutation
+      const tamperDb = new DatabaseSync(diskDbPath);
+      try {
+        tamperDb.exec(
+          "PRAGMA foreign_keys = OFF; DROP INDEX IF EXISTS schedules_by_topic_status; ALTER TABLE schedules DROP COLUMN task_prompt; PRAGMA journal_mode = DELETE;",
+        );
+      } finally {
+        tamperDb.close();
+      }
+      const beforeTamperedColHash = fileSha256(diskDbPath);
+      expect(() => {
+        const leaked = openDatabase(diskDbPath);
+        leaked.close();
+      }).toThrow(/数据库版本 1 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(diskDbPath)).toBe(beforeTamperedColHash);
+
+      const tamperVerDb = new DatabaseSync(diskDbPath);
+      try {
+        tamperVerDb.exec("PRAGMA user_version = 77; PRAGMA journal_mode = DELETE;");
+      } finally {
+        tamperVerDb.close();
+      }
+      const beforeTamperedVerHash = fileSha256(diskDbPath);
+      expect(() => {
+        const leaked = openDatabase(diskDbPath);
+        leaked.close();
+      }).toThrow(/数据库版本 77 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(diskDbPath)).toBe(beforeTamperedVerHash);
+
+      // Verify nested savepoints + afterCommit rollback on inner error
+      const memDb = openDatabase(":memory:", { moduleIds: ["sessions"] });
+      try {
+        const exec = getSqliteExecutor(memDb);
+        const committed: string[] = [];
+        exec.transaction(() => {
+          stmt(
+            memDb,
+            "INSERT INTO topics (id, title, created_at, updated_at) VALUES ('tp-1', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+          ).run(encodeText("outer"));
+          exec.afterCommit(() => committed.push("outer"));
+          expect(() =>
+            exec.transaction(() => {
+              exec.afterCommit(() => committed.push("inner"));
+              throw new Error("abort_inner");
+            }),
+          ).toThrow("abort_inner");
+        });
+        expect(committed).toEqual(["outer"]);
+        expect(parsePositiveIntEnv(" 42 ")).toBe(42);
+      } finally {
+        memDb.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

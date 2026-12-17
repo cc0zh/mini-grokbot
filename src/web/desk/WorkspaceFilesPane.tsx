@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { WorkspaceEntry, WorkspacePreview } from "../../contracts/workspace-schemas.js";
-import { useDeskStores, useInspectorSlice, useSessionSlice } from "../state/desk-stores.js";
-import type { FileTouchEntry } from "../state/desk-update-router.js";
-import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../state/parsers.js";
+import type { WorkspaceEntry, WorkspacePreview } from "../../shared/workspace-protocol.js";
+import { useDeskStores, useInspectorSlice, useSessionSlice } from "../stores/desk-stores.js";
+import type { FileTouchEntry } from "../stores/desk-update-router.js";
+import { buildWorkspaceHierarchy, type WorkspaceHierarchyNode } from "../stores/parsers.js";
 import { Button } from "../ui/button.js";
 import { Icon } from "../ui/icons.js";
 import { SegmentedControl } from "../ui/segmented-control.js";

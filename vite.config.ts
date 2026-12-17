@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => ({
   server: {
     fs: {
       // Do not let Vite's development file server expose the database at the package root.
-      allow: ["src/web", "src/contracts", "node_modules"].map((path) =>
+      allow: ["src/web", "src/shared", "node_modules"].map((path) =>
         fileURLToPath(new URL(path, import.meta.url)),
       ),
     },

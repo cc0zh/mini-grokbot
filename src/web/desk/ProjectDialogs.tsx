@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { CapabilityPackId } from "../../contracts/agent-primitives.js";
-import type { DeskTopicView } from "../../contracts/desk-views.js";
-import type { DeskApi, DeskUpdateTopicPatch } from "../state/desk-api.js";
+import type { CapabilityPackId } from "../../shared/agent-primitives.js";
+import type { DeskTopicView } from "../../shared/http.js";
+import type { DeskApi, DeskUpdateTopicPatch } from "../stores/desk-api.js";
 import { Button } from "../ui/button.js";
 import { Checkbox } from "../ui/checkbox.js";
 import { Dialog } from "../ui/dialog.js";

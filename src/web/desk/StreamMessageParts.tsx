@@ -1,15 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import type { Message } from "../../contracts/domain.js";
-import type { RunFailure } from "../../contracts/session-state.js";
-import type { StageSubagentSummary } from "../../contracts/workspace-schemas.js";
+import type { StageSubagentSummary } from "../../shared/http.js";
+import type { Message, RunFailure } from "../../shared/session-protocol.js";
 import {
   type FoldedEnvelope,
   formatToolReceiptDisplay,
   stripProtocolIds,
-} from "../state/message-formatters.js";
-import { formatTimeHMS, stripInternalTaskJargon } from "../state/parsers.js";
+} from "../stores/message-formatters.js";
+import { formatTimeHMS, stripInternalTaskJargon } from "../stores/parsers.js";
 import { Badge } from "../ui/badge.js";
 import { ToolCallCard } from "../ui/tool-call-card.js";
 import { SENDER_KIND_LABEL } from "./meta.js";
