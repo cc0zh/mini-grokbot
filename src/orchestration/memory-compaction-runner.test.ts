@@ -16,8 +16,9 @@ import {
 } from "../contracts/memory-schemas.js";
 import { startUnrefTimer } from "../contracts/timers.js";
 import { MemoryCompactionPrompt } from "../runtime/desk-context.js";
-import { openDatabase } from "../state/db.js";
+import { listProjectCheckpoints } from "../state/checkpoints.js";
 import { getMemoryStore } from "../state/memory.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
 import {
@@ -401,7 +402,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
         createCheckpointOnTopicId: topicCode.id,
       },
     );
-    const cps = fx.store.checkpoints.listForProject(topicCode.id);
+    const cps = listProjectCheckpoints(db, topicCode.id);
     expect(cps.length).toBeGreaterThanOrEqual(1);
     const anchorCp = cps[0];
     expect(anchorCp).toBeDefined();
@@ -907,7 +908,7 @@ describe("memory-compaction-runner watermark, idle distillation, rewind subtract
 
     // Anchor turn + checkpoint
     addSubstantiveTurn("落定锚点配置 export const v = 10 并生成检查点。", "export const v = 10;\n");
-    const raceAnchorCp = fx.store.checkpoints.listForProject(topicRace.id)[0];
+    const raceAnchorCp = listProjectCheckpoints(db, topicRace.id)[0];
     expect(raceAnchorCp).toBeDefined();
     if (!raceAnchorCp) return;
 

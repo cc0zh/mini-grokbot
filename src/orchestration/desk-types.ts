@@ -14,9 +14,11 @@ import type {
   PublicSkillMeta,
 } from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { MemoryStore } from "../state/memory.js";
 import type { ScheduleStore } from "../state/schedule-store.js";
+import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { ScopedLiveHandles } from "./live-handles.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
@@ -138,7 +140,7 @@ export function resolveWatchdogLimitsFromEnv(
 }
 
 export interface DeskRuntimeContext {
-  readonly store: DeskStore;
+  readonly store: SessionStore;
   readonly driver: AgentTurnDriver;
   readonly events: DeskEventBus;
   readonly env: NodeJS.ProcessEnv;
@@ -147,6 +149,8 @@ export interface DeskRuntimeContext {
   readonly traceDir?: string | null | undefined;
   readonly liveHandles: ScopedLiveHandles;
   readonly skillSessions?: SkillAssignmentTracker | undefined;
+  readonly snapshots?: SnapshotStore | undefined;
+  readonly workflows?: WorkflowStore | undefined;
   readonly memory?: MemoryStore | undefined;
   readonly schedules?: ScheduleStore | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;

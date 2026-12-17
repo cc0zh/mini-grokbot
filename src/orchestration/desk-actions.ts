@@ -30,9 +30,10 @@ import {
   type ReceiptAttentionPayload,
   SchedulePolicy,
 } from "../governance/execution-policies.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { ScheduleStore } from "../state/schedule-store.js";
 import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
 import {
@@ -46,6 +47,7 @@ export interface DispatchWorkerPolicyOptions {
   activeHumanTurnWorkerIds?: ReadonlySet<string>;
   focusLeaseActive?: boolean;
   allowedCallbackWorkerIds?: ReadonlySet<string>;
+  snapshots?: SnapshotStore | undefined;
 }
 
 export function selectTopicWorkflowSummaries(
@@ -93,15 +95,18 @@ export function selectTopicWorkflowSummaries(
   });
 }
 
-export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
+export function listTopicsSummary(
+  store: SessionStore,
+  workflows?: WorkflowStore,
+): TopicSummaryView[] {
   return store.transaction(() => {
     const topics = store.listTopics();
     return topics.map((topic) => {
       const workers = store
         .listWorkerSessions(topic.id)
         .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
-      const workflows = selectTopicWorkflowSummaries(
-        store.workflows.listSummariesByTopic(topic.id, 30),
+      const topicWorkflows = selectTopicWorkflowSummaries(
+        workflows?.listSummariesByTopic(topic.id, 30) ?? [],
       );
       return {
         id: topic.id,
@@ -117,7 +122,7 @@ export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
           workerState: worker.workerState,
           lastReceipt: worker.lastReceipt,
         })),
-        workflows,
+        workflows: topicWorkflows,
       };
     });
   }, "BEGIN");
@@ -202,7 +207,7 @@ function selectTargetWorkerForDispatch(params: {
 }
 
 function resolveActivatedWorker(params: {
-  store: DeskStore;
+  store: SessionStore;
   topic: { id: string; title: string };
   targetWorker: WorkerSession | null;
   parentId: string;
@@ -241,7 +246,8 @@ function resolveActivatedWorker(params: {
 }
 
 function activateDispatchedWorker(params: {
-  store: DeskStore;
+  store: SessionStore;
+  snapshots?: SnapshotStore | undefined;
   topic: Topic;
   targetWorker: WorkerSession | null;
   parentId: string;
@@ -297,6 +303,7 @@ function activateDispatchedWorker(params: {
   });
   const dispatchedPrompt = seedWorkerFromPriorTopicScoutInTx({
     store,
+    snapshots: params.snapshots,
     topic,
     targetWorker: worker,
     basePrompt: effectivePrompt,
@@ -316,7 +323,7 @@ function clampOptionalBrief(raw: string | undefined): string | undefined {
 }
 
 function createApprovalDispatchItem(
-  store: DeskStore,
+  store: SessionStore,
   params: {
     topicId: string;
     targetWorkerId: string | null;
@@ -356,7 +363,7 @@ function createApprovalDispatchItem(
 }
 
 export function dispatchWorker(
-  store: DeskStore,
+  store: SessionStore,
   input: {
     topicId: string;
     task?: string;
@@ -457,6 +464,7 @@ export function dispatchWorker(
 
     return activateDispatchedWorker({
       store,
+      snapshots: options?.snapshots,
       topic,
       targetWorker,
       parentId,
@@ -617,7 +625,7 @@ export function withFencedTurn<T, R>(
 export { steerWorkerOp } from "./session-mailbox.js";
 
 export function touchTopicFocusLease(
-  store: DeskStore,
+  store: SessionStore,
   env: NodeJS.ProcessEnv,
   topicId: string,
   nowMs = Date.now(),
@@ -630,7 +638,7 @@ export function touchTopicFocusLease(
 }
 
 export function isTopicFocusLeaseActive(
-  store: DeskStore,
+  store: SessionStore,
   topicId: string,
   nowMs = Date.now(),
 ): boolean {
@@ -656,6 +664,7 @@ export function dispatchWorkerOp(
       "BEGIN",
     ),
     focusLeaseActive: isTopicFocusLeaseActive(ctx.store, input.topicId),
+    snapshots: ctx.snapshots,
   });
   if (res.accepted && input.skills && input.skills.length > 0) {
     ctx.skillSessions?.assignSkills(res.workerSessionId, input.skills);

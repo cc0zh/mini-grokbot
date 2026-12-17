@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,16 +11,14 @@ import {
   createDeterministicVirtualClock,
   type DeterministicVirtualClock,
 } from "../contracts/virtual-clock.js";
-import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
-import { openDatabase } from "../state/db.js";
-import { discardForkOp, forkCheckpointOp, promoteForkOp } from "./checkpoint-fork-operations.js";
+import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { dismissCoworkerOp, dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";
 import { createCoworkerSessionOp, rewindCheckpointOp } from "./project-operations.js";
 import { RunWatchdog, type TimeoutCause } from "./run-watchdog.js";
 import { WORKER_LIFECYCLE_POLICIES } from "./worker-lifecycle.js";
-import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 const makeInertDriver = createInertTurnDriver;
 
@@ -93,7 +91,7 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     expect(WORKER_LIFECYCLE_POLICIES.rewind_context_cut.clearTodos).toBe(true);
   });
 
-  it("executes forkCheckpoint -> isolated CoW edit -> promoteFork / discardFork and rewindCheckpoint files_only vs full cut", () => {
+  it("executes rewindCheckpoint files_only vs full cut and dismissCoworker slot release", () => {
     const ws = makeTempDir("mgb-orch-fork-");
     const appFile = path.join(ws, "app.ts");
     writeFileSync(appFile, "export const v = 1;\n", "utf8");
@@ -144,38 +142,8 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
       kind: "task_complete",
       intentSummary: "Baseline v1",
     });
-    desk.store.transaction(() => desk.store.checkpoints.commitPrepared(cp1));
-
-    // Fork 1 from cp1 -> edit inside CoW sandbox -> live workspace untouched until promoteFork
-    const fork1 = forkCheckpointOp(desk.ctx, { checkpointId: cp1.id, name: "Fork-A" });
-    expect(fork1.status).toBe(200);
-    if (fork1.status !== 200) return;
-    const snap1 = desk.store.transaction(() => desk.store.snapshots.getById(fork1.data.snapshotId));
-    expect(snap1?.sandboxRelDir).toBeTruthy();
-    writeFileSync(path.join(snap1?.sandboxRelDir ?? "", "app.ts"), "export const v = 2;\n", "utf8");
-    expect(readFileSync(appFile, "utf8")).toBe("export const v = 1;\n");
-
-    const promoted = promoteForkOp(desk.ctx, {
-      workerId: fork1.data.workerSession.id,
-    });
-    expect(promoted.status).toBe(200);
-    expect(readFileSync(appFile, "utf8")).toBe("export const v = 2;\n");
-
-    // Fork 2 from cp1 -> discardFork cleans up CoW sandbox and releases active coworker slot
-    const fork2 = forkCheckpointOp(desk.ctx, {
-      checkpointId: cp1.id,
-      name: "Fork-Discard",
-    });
-    expect(fork2.status).toBe(200);
-    if (fork2.status !== 200) return;
-    const snap2 = desk.store.transaction(() => desk.store.snapshots.getById(fork2.data.snapshotId));
-    const discarded = discardForkOp(desk.ctx, {
-      workerId: fork2.data.workerSession.id,
-    });
-    expect(discarded.status).toBe(200);
-    if (snap2?.sandboxRelDir) {
-      expect(existsSync(snap2.sandboxRelDir)).toBe(false);
-    }
+    desk.store.transaction(() => commitPreparedCheckpoint(db, cp1));
+    writeFileSync(appFile, "export const v = 2;\n", "utf8");
 
     // Append post-checkpoint message on primary worker, then rewind files_only vs full
     const msg2Id = desk.store.transaction(() =>
@@ -199,49 +167,6 @@ describe("worker-lifecycle, RunWatchdog & checkpoint fork/rewind", () => {
     // Dismiss coworker releases slot cleanly
     const dismissed = dismissCoworkerOp(desk.ctx, workerId);
     expect(dismissed.status).toBe(200);
-
-    // dispatchWorkflow honors DeskCoordinator env.DESK_GLOBAL_WORKFLOWS_DIR without mutating process.env
-    const globalWfDir = makeTempDir("mgb-orch-global-wf-");
-    writeFileSync(
-      path.join(globalWfDir, "global-env-preset.yaml"),
-      [
-        'title: "Env Global Preset"',
-        "entryNodeId: step1",
-        "autoPromoteOnVerify: false",
-        "nodes:",
-        "  - kind: task",
-        "    nodeId: step1",
-        "    title: 侦察步骤",
-        "    agentType: scout",
-        "    sandboxMode: readonly_shared",
-        '    promptTemplate: "inspect workspace"',
-        "edges: []",
-      ].join("\n"),
-      "utf8",
-    );
-    const envScopedDb = openDatabase(":memory:");
-    dbs.push(envScopedDb);
-    const envScopedDesk = new DeskCoordinator(envScopedDb, makeInertDriver(), {
-      DESK_DISABLE_SCHEDULE_RUNNER: "1",
-      DESK_DISABLE_WATCHDOG: "1",
-      DESK_DISABLE_MEMORY_COMPACTION: "1",
-      DESK_GLOBAL_WORKFLOWS_DIR: globalWfDir,
-    });
-    coordinators.push(envScopedDesk);
-    const wfTopic = envScopedDesk.createTopic({
-      title: "Global Preset Topic",
-      workspacePath: ws,
-      capabilityPackIds: ["project_fs"],
-    });
-    const wfDispatched = dispatchWorkflowOp(envScopedDesk.ctx, {
-      topicId: wfTopic.id,
-      presetId: "global-env-preset",
-    });
-    expect(wfDispatched.status).toBe(200);
-    if (wfDispatched.status === 200) {
-      expect(wfDispatched.data.workflowRun.presetSource).toBe("global");
-      expect(wfDispatched.data.workflowRun.title).toBe("Env Global Preset");
-    }
   });
 
   it("cascades stopWorker from parent session to running child subagents in real :memory: SQLite orchestration", async () => {

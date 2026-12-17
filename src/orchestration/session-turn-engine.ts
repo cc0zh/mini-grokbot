@@ -23,6 +23,7 @@ import {
 import { interpretKernelEffects } from "./effect-interpreter.js";
 import {
   type EngineTurnDescriptor,
+  isNoticeTargetClaimable,
   noticeSenderKind,
   type PreparedRoleTurn,
   type RoleSpec,
@@ -641,7 +642,7 @@ export function createSessionTurnEngine(ctx: DeskRuntimeContext) {
         resolvedTarget: ctx.store.sessions.resolveLiveTargetSessionId(item.update.targetSessionId),
       }));
       const isEligible = (n: (typeof allNotices)[number]) =>
-        n.item.wake && ctx.store.isNoticeTargetClaimable(n.resolvedTarget);
+        n.item.wake && isNoticeTargetClaimable(ctx.store, n.resolvedTarget);
       const wakeCandidate =
         (preferredTargetId
           ? allNotices.find((n) => n.resolvedTarget === preferredTargetId && isEligible(n))

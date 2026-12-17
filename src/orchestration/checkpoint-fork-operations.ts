@@ -9,12 +9,24 @@ import type {
 import type { ForkPromoteStrategy } from "../contracts/session-state.js";
 import type { Checkpoint } from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
-import { prepareCheckpointDiffAssets, snapshotBaselineBlobs } from "../state/checkpoints.js";
+import {
+  commitPreparedCheckpoint,
+  getCheckpointById,
+  prepareCheckpointDiffAssets,
+  readCheckpointTreeManifest,
+  resolveCheckpointKeptMessageIds,
+  snapshotBaselineBlobs,
+} from "../state/checkpoints.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { materializeCowSandbox, persistSandboxBlobs } from "../state/workspace-stage.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { reconcileTopicWatermarkFromMemoryInTx } from "./memory-operations.js";
-import { refreshSnapshotStateOp, teardownSandboxDirsSafe } from "./snapshot-operations.js";
+import {
+  isSnapshotPromotionReadonlyBlocked,
+  refreshSnapshotStateOp,
+  requireSnapshots,
+  teardownSandboxDirsSafe,
+} from "./snapshot-operations.js";
 import { teardownCoworkerLifecycleOp } from "./worker-lifecycle.js";
 
 export interface ForkCheckpointInput {
@@ -44,11 +56,13 @@ function resolveForkAgentType(
 }
 
 export function settleForkedCoworkerTurnOp(ctx: DeskRuntimeContext, threadId: string): boolean {
+  if (!ctx.snapshots) return false;
+  const snapshots = ctx.snapshots;
   const info = ctx.store.transaction(() => {
     const worker = ctx.store.getWorkerSession(threadId);
     if (worker?.sessionKind !== "coworker" || !worker.activeSnapshotId) return null;
     const topic = ctx.store.getTopic(worker.topicId);
-    const snap = ctx.store.snapshots.getById(worker.activeSnapshotId);
+    const snap = snapshots.getById(worker.activeSnapshotId);
     return { worker, topic, snap };
   }, "BEGIN");
   if (!info?.snap) return false;
@@ -78,8 +92,10 @@ export function forkCheckpointOp(
       code: "checkpoint_not_found" | "topic_not_found" | "workspace_not_bound" | "manifest_missing";
     }
   | { status: 409; code: "coworker_cap_exceeded" } {
+  const snapshots = requireSnapshots(ctx);
+  const db = ctx.store.executor.db;
   const precheck = ctx.store.transaction(() => {
-    const cp = ctx.store.checkpoints.getById(input.checkpointId);
+    const cp = getCheckpointById(db, input.checkpointId);
     if (!cp)
       return { ok: false as const, status: 404 as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
@@ -93,7 +109,7 @@ export function forkCheckpointOp(
     }
     const sourceWorker = cp.taskId ? ctx.store.getWorkerSession(cp.taskId) : null;
     const kept = cp.taskId
-      ? ctx.store.checkpoints.resolveKeptMessageIds(topic.workspacePath, cp)
+      ? resolveCheckpointKeptMessageIds(db, topic.workspacePath, cp)
       : { keptIds: new Set<string>(), anchorMessageId: null };
     return {
       ok: true as const,
@@ -110,7 +126,7 @@ export function forkCheckpointOp(
       : { status: 404, code: precheck.code };
   }
 
-  const treeRes = ctx.store.checkpoints.readTreeManifest(precheck.cp, precheck.workspacePath);
+  const treeRes = readCheckpointTreeManifest(precheck.cp, precheck.workspacePath);
   if (!treeRes.ok) return { status: 404, code: treeRes.code };
 
   const liveBaseline = snapshotBaselineBlobs(precheck.workspacePath);
@@ -135,7 +151,7 @@ export function forkCheckpointOp(
         return { ok: false as const, status: 409 as const, code: "coworker_cap_exceeded" as const };
       }
       const secretary = ctx.store.ensureSecretarySession();
-      const rootSnap = ctx.store.snapshots.ensureRootSnapshot({
+      const rootSnap = snapshots.ensureRootSnapshot({
         topicId: precheck.topic.id,
         baseManifest: liveBaseline,
       });
@@ -160,7 +176,7 @@ export function forkCheckpointOp(
         originMessageId: precheck.kept.anchorMessageId,
         originText: `分叉自检查点 ${precheck.cp.id.slice(0, 8)}：${precheck.cp.intentSummary}`,
       });
-      const snap = ctx.store.snapshots.forkSnapshot({
+      const snap = snapshots.forkSnapshot({
         id: snapshotId,
         topicId: precheck.topic.id,
         parentSnapshotId: rootSnap.id,
@@ -273,8 +289,12 @@ export function promoteForkOp(
   if (snapshot.status === "promoted" || snapshot.status === "dropped") {
     return { status: 409, code: "fork_not_active" };
   }
+  const snapshots = requireSnapshots(ctx);
   if (
-    ctx.store.transaction(() => ctx.store.isSnapshotPromotionReadonlyBlocked(snapshot), "BEGIN")
+    ctx.store.transaction(
+      () => isSnapshotPromotionReadonlyBlocked(ctx.store, snapshots, snapshot),
+      "BEGIN",
+    )
   ) {
     return { status: 403, code: "readonly_sandbox_violation" };
   }
@@ -290,7 +310,7 @@ export function promoteForkOp(
 
   const strategy: ForkPromoteStrategy = input.strategy ?? "adopt_branch_tree";
   if (!evalRes.conflictFree && strategy === "strict_patch") {
-    ctx.store.transaction(() => ctx.store.snapshots.markStatus(snapshot.id, "conflicted"));
+    ctx.store.transaction(() => snapshots.markStatus(snapshot.id, "conflicted"));
     return { status: 409, code: "live_workspace_drift" };
   }
 
@@ -307,7 +327,7 @@ export function promoteForkOp(
       decisionNotes: "合入历史分叉前自动保存当前主线工作区快照，可随时一键回退。",
     });
     backupCheckpoint = ctx.store.transaction(() =>
-      ctx.store.checkpoints.commitPrepared(preparedBackup),
+      commitPreparedCheckpoint(ctx.store.executor.db, preparedBackup),
     );
   }
 
@@ -318,7 +338,7 @@ export function promoteForkOp(
     ? `合入分叉「${checked.worker.name}」：${summaryNote}`
     : `合入分叉「${checked.worker.name}」至主工作区`;
 
-  const walRes = ctx.store.promoteSnapshotWithWal({
+  const walRes = snapshots.promoteWithWal({
     snapshotIds: [snapshot.id],
     topicId: topic.id,
     workspacePath,

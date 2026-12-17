@@ -1,18 +1,111 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import {
+  type Checkpoint,
   type CheckpointFileChange,
+  type CheckpointKind,
   type SnapshotReadSet,
   type SnapshotRecord,
   type SnapshotSandboxMode,
   type SnapshotStatus,
   snapshotRecordSchema,
+  snapshotSandboxModeSchema,
+  snapshotStatusSchema,
   type WorkspaceManifest,
 } from "../contracts/workspace-schemas.js";
+import {
+  commitPreparedCheckpoint,
+  deleteRewindJournal,
+  ensureCheckpointsDdl,
+  prepareCheckpointDiffAssets,
+  recordRewindJournal,
+} from "./checkpoints.js";
 import { nowIso, snapshotFromRow } from "./row-mappers.js";
-import { encodeText, stmt } from "./sql-primitives.js";
+import {
+  getSnapshotById,
+  listSnapshotAncestorChain,
+  listSnapshotFiles,
+  readSnapshotFileDiff,
+  readSnapshotFileRange,
+  resolveSnapshotLineageOrigin,
+} from "./snapshot-diff.js";
+import { encodeText, sqlEnumList, stmt } from "./sql-primitives.js";
+import {
+  getSqliteExecutor,
+  registerSchemaDdl,
+  type SqliteExecutor,
+  type SqliteExecutorTarget,
+} from "./sqlite-executor.js";
+import type { WorkspaceManifestEntry } from "./workspace-fs.js";
+import { applyStagedTreeFs, cleanupStageDir, prepareManifestTreeStage } from "./workspace-stage.js";
 
-const MAX_ANCESTOR_HOPS = 64;
+const snapshotSandboxModes = sqlEnumList(snapshotSandboxModeSchema.options);
+const snapshotStatuses = sqlEnumList(snapshotStatusSchema.options);
+
+export const SNAPSHOT_SCHEMA_DDL = `
+  CREATE TABLE IF NOT EXISTS snapshots (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    parent_snapshot_id TEXT REFERENCES snapshots(id),
+    owner_thread_id TEXT REFERENCES threads(id),
+    workflow_run_id TEXT,
+    branch_key TEXT NOT NULL DEFAULT 'main',
+    sandbox_mode TEXT NOT NULL CHECK (sandbox_mode IN (${snapshotSandboxModes})),
+    status TEXT NOT NULL CHECK (status IN (${snapshotStatuses})),
+    sandbox_rel_dir TEXT,
+    base_manifest_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(base_manifest_json) = 'object'),
+    head_manifest_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(head_manifest_json) = 'object'),
+    read_set_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(read_set_json) = 'object'),
+    write_set_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(write_set_json) = 'array'),
+    verify_receipt_id TEXT,
+    verify_summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (parent_snapshot_id IS NULL OR parent_snapshot_id <> id)
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS snapshots_by_topic_status
+    ON snapshots(topic_id, status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS snapshots_by_parent ON snapshots(parent_snapshot_id);
+  CREATE INDEX IF NOT EXISTS snapshots_by_workflow_run ON snapshots(workflow_run_id, branch_key);
+`;
+
+registerSchemaDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+
+export interface PromoteSnapshotWithWalInput {
+  readonly snapshotIds: readonly string[];
+  readonly topicId: string;
+  readonly workspacePath: string;
+  readonly targetTree: Record<string, WorkspaceManifestEntry>;
+  readonly currentManifest?: Record<string, WorkspaceManifestEntry>;
+  readonly sourceSandboxDir?: string | null;
+  readonly sourceSandboxDirs?: readonly string[];
+  readonly checkpoint: {
+    readonly taskId?: string | null;
+    readonly parentSessionId?: string | null;
+    readonly originMessageId?: string | null;
+    readonly stage?: string | null;
+    readonly kind?: CheckpointKind;
+    readonly intentSummary: string;
+    readonly decisionNotes?: string;
+    readonly transcript?: unknown;
+  };
+}
+
+export type PromoteSnapshotWithWalResult =
+  | {
+      readonly ok: true;
+      readonly checkpoint: Checkpoint;
+      readonly restoredFiles: string[];
+      readonly postApplyManifest: Record<string, WorkspaceManifestEntry>;
+      readonly promotedMemoryIds: string[];
+      readonly supersededMemoryIds: string[];
+      readonly sandboxDirsToCleanup: string[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: "workspace_not_bound" | "manifest_missing";
+    };
 
 function insertSnapshotRow(db: DatabaseSync, record: SnapshotRecord): SnapshotRecord {
   stmt(
@@ -45,20 +138,39 @@ function insertSnapshotRow(db: DatabaseSync, record: SnapshotRecord): SnapshotRe
   return record;
 }
 
-/** Sole SQL writer for the snapshots table (Write Fan-in = 1). */
-export const SnapshotStore = Object.freeze({
-  ensureRootSnapshot(
-    db: DatabaseSync,
-    input: {
-      topicId: string;
-      baseManifest: Readonly<WorkspaceManifest>;
-      branchKey?: string;
-      ownerThreadId?: string | null;
-      workflowRunId?: string | null;
-    },
-  ): SnapshotRecord {
+const snapshotStoreByExecutor = new WeakMap<SqliteExecutor, SnapshotStore>();
+
+export class SnapshotStore {
+  private fallbackBlobDir: string | null;
+
+  constructor(
+    readonly executor: SqliteExecutor,
+    fallbackBlobDir: string | null = null,
+  ) {
+    ensureCheckpointsDdl(this.executor.db);
+    this.executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+    this.fallbackBlobDir = fallbackBlobDir;
+  }
+
+  private get db(): DatabaseSync {
+    return this.executor.db;
+  }
+
+  setFallbackBlobDir(dir: string | null): void {
+    this.fallbackBlobDir = dir;
+  }
+
+  static getById = getSnapshotById;
+
+  ensureRootSnapshot(input: {
+    topicId: string;
+    baseManifest: Readonly<WorkspaceManifest>;
+    branchKey?: string;
+    ownerThreadId?: string | null;
+    workflowRunId?: string | null;
+  }): SnapshotRecord {
     const existing = stmt(
-      db,
+      this.db,
       `SELECT * FROM snapshots
        WHERE topic_id = ? AND parent_snapshot_id IS NULL AND status = 'active'
        ORDER BY created_at DESC, rowid DESC LIMIT 1`,
@@ -84,24 +196,21 @@ export const SnapshotStore = Object.freeze({
       createdAt: ts,
       updatedAt: ts,
     });
-    return insertSnapshotRow(db, record);
-  },
+    return insertSnapshotRow(this.db, record);
+  }
 
-  forkSnapshot(
-    db: DatabaseSync,
-    input: {
-      id?: string;
-      topicId: string;
-      parentSnapshotId?: string | null;
-      ownerThreadId?: string | null;
-      workflowRunId?: string | null;
-      branchKey: string;
-      sandboxMode: SnapshotSandboxMode;
-      sandboxRelDir?: string | null;
-      baseManifest: Readonly<WorkspaceManifest>;
-      headManifest?: Readonly<WorkspaceManifest>;
-    },
-  ): SnapshotRecord {
+  forkSnapshot(input: {
+    id?: string;
+    topicId: string;
+    parentSnapshotId?: string | null;
+    ownerThreadId?: string | null;
+    workflowRunId?: string | null;
+    branchKey: string;
+    sandboxMode: SnapshotSandboxMode;
+    sandboxRelDir?: string | null;
+    baseManifest: Readonly<WorkspaceManifest>;
+    headManifest?: Readonly<WorkspaceManifest>;
+  }): SnapshotRecord {
     const ts = nowIso();
     const record = snapshotRecordSchema.parse({
       id: input.id ?? randomUUID(),
@@ -122,22 +231,16 @@ export const SnapshotStore = Object.freeze({
       createdAt: ts,
       updatedAt: ts,
     });
-    return insertSnapshotRow(db, record);
-  },
+    return insertSnapshotRow(this.db, record);
+  }
 
-  getById(db: DatabaseSync, snapshotId: string): SnapshotRecord | null {
-    const row = stmt(db, "SELECT * FROM snapshots WHERE id = ?").get(snapshotId);
-    return row ? snapshotFromRow(row) : null;
-  },
+  getById(snapshotId: string): SnapshotRecord | null {
+    return SnapshotStore.getById(this.db, snapshotId);
+  }
 
   listByTopic(
-    db: DatabaseSync,
     topicId: string,
-    filter?: {
-      status?: SnapshotStatus;
-      workflowRunId?: string;
-      limit?: number;
-    },
+    filter?: { status?: SnapshotStatus; workflowRunId?: string; limit?: number },
   ): SnapshotRecord[] {
     const limit = Math.min(200, Math.max(1, filter?.limit ?? 100));
     const conditions = ["topic_id = ?"];
@@ -151,61 +254,29 @@ export const SnapshotStore = Object.freeze({
       params.push(filter.workflowRunId);
     }
     const rows = stmt(
-      db,
+      this.db,
       `SELECT * FROM snapshots WHERE ${conditions.join(" AND ")}
        ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     ).all(...params, limit);
     return rows.map(snapshotFromRow);
-  },
+  }
 
-  /**
-   * Returns [self, parent, grandparent, ...] up to root (nearest ancestor first).
-   */
-  listAncestorChain(db: DatabaseSync, snapshotId: string): SnapshotRecord[] {
-    const chain: SnapshotRecord[] = [];
-    const seen = new Set<string>();
-    let cursor: string | null = snapshotId;
-    while (cursor && !seen.has(cursor) && chain.length < MAX_ANCESTOR_HOPS) {
-      seen.add(cursor);
-      const row = stmt(db, "SELECT * FROM snapshots WHERE id = ?").get(cursor);
-      if (!row) break;
-      const snap = snapshotFromRow(row);
-      chain.push(snap);
-      cursor = snap.parentSnapshotId;
-    }
-    return chain;
-  },
+  listAncestorChain(snapshotId: string): SnapshotRecord[] {
+    return listSnapshotAncestorChain(this.db, snapshotId);
+  }
 
-  resolveLineageOrigin(
-    db: DatabaseSync,
-    snapshotId: string,
-  ): { origin: SnapshotRecord | null; unpromotedChain: SnapshotRecord[] } {
-    const chain = SnapshotStore.listAncestorChain(db, snapshotId);
-    if (chain.length === 0) return { origin: null, unpromotedChain: [] };
-    const unpromotedNewestFirst: SnapshotRecord[] = [];
-    for (let i = 0; i < chain.length; i += 1) {
-      const node = chain[i] as SnapshotRecord;
-      if (i > 0 && (node.parentSnapshotId === null || node.status === "promoted")) {
-        break;
-      }
-      unpromotedNewestFirst.push(node);
-    }
-    const unpromotedChain = unpromotedNewestFirst.reverse();
-    return {
-      origin: unpromotedChain[0] ?? null,
-      unpromotedChain,
-    };
-  },
+  resolveLineageOrigin(snapshotId: string) {
+    return resolveSnapshotLineageOrigin(this.db, snapshotId);
+  }
 
   listDescendantIds(
-    db: DatabaseSync,
     rootSnapshotId: string,
     includeSelf = true,
     scopeWorkflowRunId?: string | null,
   ): string[] {
     const scope = scopeWorkflowRunId ?? null;
     const rows = stmt(
-      db,
+      this.db,
       `WITH RECURSIVE tree(id) AS (
          SELECT id FROM snapshots WHERE id = ?
          UNION ALL
@@ -216,10 +287,9 @@ export const SnapshotStore = Object.freeze({
     ).all(rootSnapshotId, scope, scope);
     const ids = rows.map((row) => String(row.id));
     return includeSelf ? ids : ids.filter((id) => id !== rootSnapshotId);
-  },
+  }
 
   updateHeadAndSets(
-    db: DatabaseSync,
     snapshotId: string,
     patch: {
       headManifest?: Readonly<WorkspaceManifest>;
@@ -231,11 +301,11 @@ export const SnapshotStore = Object.freeze({
       verifySummary?: string;
     },
   ): SnapshotRecord | null {
-    const existing = SnapshotStore.getById(db, snapshotId);
+    const existing = this.getById(snapshotId);
     if (!existing) return null;
     const ts = nowIso();
     const row = stmt(
-      db,
+      this.db,
       `UPDATE snapshots
        SET head_manifest_json = ?,
            read_set_json = ?,
@@ -258,10 +328,9 @@ export const SnapshotStore = Object.freeze({
       snapshotId,
     );
     return row ? snapshotFromRow(row) : null;
-  },
+  }
 
   markStatus(
-    db: DatabaseSync,
     snapshotId: string,
     status: SnapshotStatus,
     options?: {
@@ -270,7 +339,7 @@ export const SnapshotStore = Object.freeze({
       clearSandboxRelDir?: boolean;
     },
   ): SnapshotRecord | null {
-    const existing = SnapshotStore.getById(db, snapshotId);
+    const existing = this.getById(snapshotId);
     if (!existing) return null;
     const ts = nowIso();
     const nextSandboxDir = options?.clearSandboxRelDir ? null : existing.sandboxRelDir;
@@ -279,30 +348,24 @@ export const SnapshotStore = Object.freeze({
     const nextSummary =
       options?.verifySummary !== undefined ? options.verifySummary : existing.verifySummary;
     const row = stmt(
-      db,
+      this.db,
       `UPDATE snapshots
        SET status = ?, sandbox_rel_dir = ?, verify_receipt_id = ?, verify_summary = ?, updated_at = ?
        WHERE id = ? RETURNING *`,
     ).get(status, nextSandboxDir, nextReceiptId, encodeText(nextSummary), ts, snapshotId);
     return row ? snapshotFromRow(row) : null;
-  },
+  }
 
   markSubtreeDropped(
-    db: DatabaseSync,
     rootSnapshotId: string,
     options?: { readonly scopeWorkflowRunId?: string | null | undefined },
   ): { droppedIds: string[]; sandboxDirs: string[] } {
-    const subtreeIds = SnapshotStore.listDescendantIds(
-      db,
-      rootSnapshotId,
-      true,
-      options?.scopeWorkflowRunId,
-    );
+    const subtreeIds = this.listDescendantIds(rootSnapshotId, true, options?.scopeWorkflowRunId);
     if (subtreeIds.length === 0) return { droppedIds: [], sandboxDirs: [] };
     const ts = nowIso();
-    const selectOne = stmt(db, "SELECT status, sandbox_rel_dir FROM snapshots WHERE id = ?");
+    const selectOne = stmt(this.db, "SELECT status, sandbox_rel_dir FROM snapshots WHERE id = ?");
     const updateOne = stmt(
-      db,
+      this.db,
       "UPDATE snapshots SET status = 'dropped', sandbox_rel_dir = NULL, updated_at = ? WHERE id = ? AND status <> 'promoted'",
     );
     const droppedIds: string[] = [];
@@ -315,5 +378,158 @@ export const SnapshotStore = Object.freeze({
       droppedIds.push(id);
     }
     return { droppedIds, sandboxDirs };
-  },
-});
+  }
+
+  clearSnapshotBindings(snapshotIds: readonly string[]): void {
+    if (
+      snapshotIds.length === 0 ||
+      !stmt(this.db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'threads'").get()
+    ) {
+      return;
+    }
+    const ts = nowIso();
+    const clearOne = stmt(
+      this.db,
+      "UPDATE threads SET active_snapshot_id = NULL, updated_at = ? WHERE active_snapshot_id = ?",
+    );
+    for (const sid of snapshotIds) {
+      clearOne.run(ts, sid);
+    }
+  }
+
+  dropSubtreeInTx(
+    rootSnapshotId: string,
+    options?: { readonly scopeWorkflowRunId?: string | null | undefined },
+  ): { droppedIds: string[]; sandboxDirs: string[]; droppedMemories: number } {
+    return this.executor.transaction(() => {
+      const { droppedIds, sandboxDirs } = this.markSubtreeDropped(rootSnapshotId, options);
+      this.clearSnapshotBindings(droppedIds);
+      return { droppedIds, sandboxDirs, droppedMemories: 0 };
+    });
+  }
+
+  private collectPromotionSources(input: PromoteSnapshotWithWalInput) {
+    const promotionWritePaths = new Set<string>();
+    const dirs = new Set<string>();
+    if (input.sourceSandboxDir) dirs.add(input.sourceSandboxDir);
+    for (const dir of input.sourceSandboxDirs ?? []) {
+      if (dir) dirs.add(dir);
+    }
+    for (const sid of input.snapshotIds) {
+      const snap = this.getById(sid);
+      if (!snap || snap.topicId !== input.topicId) return null;
+      const { unpromotedChain } = this.resolveLineageOrigin(sid);
+      for (const anc of unpromotedChain) {
+        if (anc.sandboxRelDir) dirs.add(anc.sandboxRelDir);
+        for (const change of anc.writeSet) promotionWritePaths.add(change.path);
+      }
+    }
+    return { sourceSandboxDirs: [...dirs], promotionWritePaths };
+  }
+
+  promoteWithWal(input: PromoteSnapshotWithWalInput): PromoteSnapshotWithWalResult {
+    const sources = this.collectPromotionSources(input);
+    if (!sources) return { ok: false, code: "manifest_missing" };
+    const staged = prepareManifestTreeStage({
+      workspacePath: input.workspacePath,
+      targetTree: input.targetTree,
+      ...(input.currentManifest ? { currentManifest: input.currentManifest } : {}),
+      ...sources,
+    });
+    if (!staged.ok) return staged;
+    const { plan } = staged;
+    const journalId = randomUUID();
+    const preparedCp = prepareCheckpointDiffAssets({
+      topicId: input.topicId,
+      workspacePath: input.workspacePath,
+      blobSourceDir: input.workspacePath,
+      baselineManifest: plan.currentManifest,
+      currentManifest: plan.targetTree,
+      taskId: input.checkpoint.taskId ?? null,
+      parentSessionId: input.checkpoint.parentSessionId ?? null,
+      originMessageId: input.checkpoint.originMessageId ?? null,
+      stage: input.checkpoint.stage ?? null,
+      kind: input.checkpoint.kind ?? "task_complete",
+      intentSummary: input.checkpoint.intentSummary,
+      ...(input.checkpoint.decisionNotes !== undefined
+        ? { decisionNotes: input.checkpoint.decisionNotes }
+        : {}),
+      ...(input.checkpoint.transcript !== undefined
+        ? { transcript: input.checkpoint.transcript }
+        : {}),
+    });
+
+    const sandboxDirsToCleanup: string[] = [];
+    try {
+      this.executor.transaction(() => {
+        commitPreparedCheckpoint(this.db, preparedCp);
+        recordRewindJournal(this.db, {
+          id: journalId,
+          topicId: input.topicId,
+          checkpointId: preparedCp.id,
+          stageDir: plan.stageDir,
+          payload: {
+            operation: "promote",
+            workspacePath: input.workspacePath,
+            blobsDir: plan.blobsDir,
+            stagedWrites: plan.stagedWrites.map((w) => ({
+              relPath: w.relPath,
+              stageAbs: w.stageAbs,
+              targetAbs: w.targetAbs,
+              sha256: w.entry.sha256,
+            })),
+            toDelete: plan.toDelete,
+          },
+        });
+        for (const sid of input.snapshotIds) {
+          const existing = this.getById(sid);
+          if (existing?.sandboxRelDir) sandboxDirsToCleanup.push(existing.sandboxRelDir);
+          this.markStatus(sid, "promoted", { clearSandboxRelDir: true });
+        }
+        this.clearSnapshotBindings(input.snapshotIds);
+      });
+    } catch (err) {
+      cleanupStageDir(plan.stageDir);
+      throw err;
+    }
+
+    const applied = applyStagedTreeFs(plan);
+    deleteRewindJournal(this.db, journalId);
+    return {
+      ok: true,
+      checkpoint: preparedCp,
+      restoredFiles: applied.restoredFiles,
+      postApplyManifest: applied.postApplyManifest,
+      promotedMemoryIds: [],
+      supersededMemoryIds: [],
+      sandboxDirsToCleanup,
+    };
+  }
+
+  readFileDiff(input: Omit<Parameters<typeof readSnapshotFileDiff>[1], "fallbackBlobDir">) {
+    return readSnapshotFileDiff(this.db, { ...input, fallbackBlobDir: this.fallbackBlobDir });
+  }
+
+  listFiles(input: Parameters<typeof listSnapshotFiles>[1]) {
+    return listSnapshotFiles(this.db, input);
+  }
+
+  readFileRange(input: Parameters<typeof readSnapshotFileRange>[1]) {
+    return readSnapshotFileRange(this.db, input);
+  }
+}
+
+export function getSnapshotStore(
+  target: SqliteExecutorTarget,
+  fallbackBlobDir?: string | null,
+): SnapshotStore {
+  const executor = getSqliteExecutor(target);
+  let store = snapshotStoreByExecutor.get(executor);
+  if (!store) {
+    store = new SnapshotStore(executor, fallbackBlobDir ?? null);
+    snapshotStoreByExecutor.set(executor, store);
+  } else if (fallbackBlobDir !== undefined) {
+    store.setFallbackBlobDir(fallbackBlobDir);
+  }
+  return store;
+}

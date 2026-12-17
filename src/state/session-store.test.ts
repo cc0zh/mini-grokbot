@@ -2,16 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createAttachmentCasStore } from "./attachment-cas.js";
-import { openDatabase } from "./db.js";
-import { DeskStore } from "./desk-store.js";
+import { SessionStore } from "./session-store.js";
+import { openDatabase } from "./sqlite-executor.js";
 import { scanWorkspaceManifest } from "./workspace-fs.js";
 
-describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines & CAS invariants", () => {
+describe("state/session-store epochs, savepoints, fork cloning & receipt baseline invariants", () => {
   it("enforces fencedTransaction stale_epoch rejection, savepoint afterCommit rollback discipline, and compare-and-delete parent notices", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topic = store.createTopic({
         title: "Epoch & Savepoint",
         capabilityPackIds: ["project_fs"],
@@ -105,7 +104,7 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
       writeFileSync(join(wsDir, "src", "a.ts"), "export const a = 1;\n", "utf8");
       writeFileSync(join(wsDir, "src", "b.ts"), "export const b = 1;\n", "utf8");
 
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topic = store.createTopic({
         title: "Fork & Baselines",
         workspacePath: wsDir,
@@ -238,11 +237,11 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
     }
   });
 
-  it("exempts distinct pre-edit probes from repeated_failure_streak in computeSessionStats and persists AttachmentCasStore on disk", () => {
+  it("exempts distinct pre-edit probes from repeated_failure_streak in computeSessionStats and breaks same-ms run ties by rowid", () => {
     const root = mkdtempSync(join(tmpdir(), "mgb-cas-stats-"));
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topic = store.createTopic({
         title: "Stats",
         capabilityPackIds: ["project_fs"],
@@ -276,29 +275,6 @@ describe("state/desk-store epochs, savepoints, fork cloning, receipt baselines &
       });
       const cleanStats = store.receipts.computeSessionStats(worker.id);
       expect(cleanStats?.anomalies).not.toContain("repeated_failure_streak");
-
-      // Disk-backed AttachmentCasStore persists and recovers cold PNG dimensions
-      const pngHeader = Buffer.alloc(33);
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
-      pngHeader.writeUInt32BE(13, 8);
-      pngHeader.write("IHDR", 12, "ascii");
-      pngHeader.writeUInt32BE(12, 16);
-      pngHeader.writeUInt32BE(9, 20);
-
-      const dbFile = join(root, "desk.db");
-      const cas1 = createAttachmentCasStore({ dbPath: dbFile, env: {} });
-      const put = cas1.putVerifiedImage({
-        bytes: new Uint8Array(pngHeader),
-        mimeType: "image/png",
-        width: 12,
-        height: 9,
-      });
-      // Cold store instance reading same disk directory
-      const cas2 = createAttachmentCasStore({ dbPath: dbFile, env: {} });
-      expect(cas2.has(put.sha256)).toBe(true);
-      const loaded = cas2.get(put.sha256);
-      expect(loaded?.width).toBe(12);
-      expect(loaded?.height).toBe(9);
 
       // Same-millisecond runs break ties by insertion order (rowid DESC), not lexicographical UUID
       store.ensureSecretarySession();

@@ -17,11 +17,10 @@ import {
   searchAgentMemoryOp,
 } from "../orchestration/memory-operations.js";
 import { formatMemoryIndexXml } from "../runtime/desk-prompt-parts.js";
-import { openDatabase } from "./db.js";
-import { DeskStore } from "./desk-store.js";
 import { getMemoryStore, MemoryStore } from "./memory.js";
+import { SessionStore } from "./session-store.js";
 import { decodeText, encodeText } from "./sql-primitives.js";
-import { SqliteExecutor } from "./sqlite-executor.js";
+import { openDatabase, SqliteExecutor } from "./sqlite-executor.js";
 
 interface BenchmarkCorpusEntry {
   readonly key: string;
@@ -120,7 +119,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
   it("enforces cross-topic search/read denial, ROM owner_rule_immutable guard, and tombstone block + owner clear", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topicA = store.createTopic({
         title: "Topic A",
         capabilityPackIds: ["topic_memory"],
@@ -222,7 +221,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
   it("applies and rolls back compaction batch mutations as an exact state inverse (including FTS & dirty reasons)", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topic = store.createTopic({
         title: "Batch Rollback",
         capabilityPackIds: ["topic_memory"],
@@ -335,7 +334,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
 
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const narrowCtx = { store, memory: getMemoryStore(db) } as unknown as DeskRuntimeContext;
       store.ensureSecretarySession();
 
@@ -588,6 +587,47 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
           detail: resumeBefore.detail,
         }),
       ).toBe(false);
+
+      // Verify MEMORY_SCHEMA_DDL STRICT tables, FTS5, retired column absence, and CHECK constraints
+      expect(
+        db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_items_fts'")
+          .get(),
+      ).toBeTruthy();
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'memory_items_by_scope_topic_status'",
+          )
+          .get(),
+      ).toBeTruthy();
+      const memoryCols = db
+        .prepare("PRAGMA table_info(memory_items)")
+        .all()
+        .map((r) => String(r.name));
+      for (const retiredCol of ["snapshot_id", "checkpoint_id", "supersedes_target_id"]) {
+        expect(memoryCols).not.toContain(retiredCol);
+      }
+      const ts = "2026-01-01T00:00:00.000Z";
+      const insertMem = db.prepare(
+        `INSERT INTO memory_items (
+           id, scope, topic_id, kind, summary, detail, keywords, dirty_reason,
+           appearances, hit_count, source, status, superseded_by, created_at, updated_at
+         ) VALUES (?, 'topic', ?, 'experience', '"摘要"', '"详情"', '""', ?, ?, ?, 'agent_inferred', ?, ?, ?, ?)`,
+      );
+      insertMem.run("m-chk-active", topicAlpha.id, null, 0, 0, "active", null, ts, ts);
+      expect(() =>
+        insertMem.run("m-chk-staged", topicAlpha.id, null, 0, 0, "staged", null, ts, ts),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        insertMem.run("m-chk-sup", topicAlpha.id, null, 0, 0, "active", "m-chk-active", ts, ts),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        insertMem.run("m-chk-dirty", topicAlpha.id, "bogus_reason", 0, 0, "active", null, ts, ts),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        insertMem.run("m-chk-neg", topicAlpha.id, null, -1, 0, "active", null, ts, ts),
+      ).toThrow(/CHECK constraint failed/);
     } finally {
       db.close();
     }

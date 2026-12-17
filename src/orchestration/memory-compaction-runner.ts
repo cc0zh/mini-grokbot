@@ -15,8 +15,9 @@ import {
 } from "../contracts/memory-schemas.js";
 import { startUnrefInterval, startUnrefTimer, type UnrefTimer } from "../contracts/timers.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
-import type { DeskStore } from "../state/desk-store.js";
 import { getMemoryStore } from "../state/memory.js";
+import type { SessionStore } from "../state/session-store.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { inspectWorkspaceMemoryFileState } from "../state/workspace-fs.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import { reconcileTopicWatermarkFromMemoryInTx, syncMirrorsForScope } from "./memory-operations.js";
@@ -71,13 +72,17 @@ export function resolveCompactionTurnThreshold(env: NodeJS.ProcessEnv): number {
   );
 }
 
-export function isTopicIdleInTx(store: DeskStore, topicId: string): boolean {
+export function isTopicIdleInTx(
+  store: SessionStore,
+  topicId: string,
+  workflows?: WorkflowStore,
+): boolean {
   if (store.hasRunningWorkerOrExecOnTopic(topicId)) return false;
-  return !store.workflows.listSummariesByTopic(topicId).some((wf) => wf.status === "running");
+  return !(workflows?.listSummariesByTopic(topicId).some((wf) => wf.status === "running") ?? false);
 }
 
 export function reconcileTopicMemoryWatermarkInTx(
-  store: DeskStore,
+  store: SessionStore,
   topicId: string,
 ): {
   readonly watermark: MemoryCompactionWatermark;
@@ -242,7 +247,7 @@ function isPreparedBatchStillValid(
 }
 
 function advanceWatermarkPastBatchInTx(
-  store: DeskStore,
+  store: SessionStore,
   prepared: PreparedTopicCompaction,
   reconciled: {
     readonly watermark: MemoryCompactionWatermark;
@@ -344,7 +349,7 @@ export class MemoryCompactionRunner {
       const ids: string[] = [];
       for (const topic of this.ctx.store.listTopics()) {
         if (topic.archivedAt || this.activeTopicLocks.has(topic.id)) continue;
-        if (!isTopicIdleInTx(this.ctx.store, topic.id)) continue;
+        if (!isTopicIdleInTx(this.ctx.store, topic.id, this.ctx.workflows)) continue;
         const { watermark } = reconcileTopicMemoryWatermarkInTx(this.ctx.store, topic.id);
         const dirtyCount = getMemoryStore(this.ctx.store).countDirtyTopicExperiences(topic.id);
         if (watermark.unmergedTurns >= threshold || dirtyCount > 0) {
@@ -429,7 +434,8 @@ export class MemoryCompactionRunner {
       const topic = this.ctx.store.getTopic(topicId);
       if (!topic) return { kind: "not_found" as const };
       if (topic.archivedAt) return { kind: "archived" as const };
-      if (!isTopicIdleInTx(this.ctx.store, topicId)) return { kind: "busy" as const };
+      if (!isTopicIdleInTx(this.ctx.store, topicId, this.ctx.workflows))
+        return { kind: "busy" as const };
 
       const { watermark, unmergedSlices } = reconcileTopicMemoryWatermarkInTx(
         this.ctx.store,
@@ -599,7 +605,7 @@ export class MemoryCompactionRunner {
   private commitInAuthorizedTx(
     prepared: PreparedTopicCompaction,
     onAuthorized: (context: {
-      readonly topic: NonNullable<ReturnType<DeskStore["getTopic"]>>;
+      readonly topic: NonNullable<ReturnType<SessionStore["getTopic"]>>;
       readonly nextWatermark: MemoryCompactionWatermark;
     }) => TopicCompactionOutcome,
   ): TopicCompactionOutcome {
@@ -613,7 +619,7 @@ export class MemoryCompactionRunner {
       if ((topic.workspacePath ?? null) !== (prepared.workspacePath ?? null)) {
         return { executed: false, reason: "workspace_changed" };
       }
-      if (!isTopicIdleInTx(this.ctx.store, prepared.topicId)) {
+      if (!isTopicIdleInTx(this.ctx.store, prepared.topicId, this.ctx.workflows)) {
         return { executed: false, reason: "topic_busy" };
       }
       const reconciled = reconcileTopicMemoryWatermarkInTx(this.ctx.store, prepared.topicId);

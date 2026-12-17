@@ -10,8 +10,8 @@ import { isFileTargetTool, isTreeHashExecTool } from "../contracts/tool-spec.js"
 import type { SessionHandoffResult } from "../contracts/workspace-schemas.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { MemoryStore } from "../state/memory.js";
+import type { SessionStore } from "../state/session-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { buildCompactHandoffSummary } from "./handoff-summary.js";
@@ -136,7 +136,7 @@ function computePerMessageTokens(
  * producing a rule-preserving handoff summary driven exclusively by `RoleCapabilities`.
  */
 export function evaluateSessionCompaction(
-  store: DeskStore,
+  store: SessionStore,
   threadId: string,
   options: {
     thresholdTokens: number;
@@ -260,7 +260,7 @@ export function evaluateSessionCompaction(
  * (`in_place` vs `fork_child`) with zero role-literal branching.
  */
 export function rollSessionIfNeeded(
-  store: DeskStore,
+  store: SessionStore,
   threadId: string,
   options: {
     thresholdTokens: number;

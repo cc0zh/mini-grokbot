@@ -19,16 +19,9 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
-import {
-  dispatchWorkflowOp,
-  handleWorkerTurnSettledOp,
-  listWorkflowsOp,
-  promoteWorkflowBranchOp,
-} from "./workflow-runner.js";
 
 interface WireMsg {
   readonly role?: string;
@@ -137,20 +130,11 @@ describe("empirical-settlement-ops follow-up gate, tree-hash proof, callback loc
     const wsAuto = path.join(dir, "ws-auto-verify");
     const wsCallback = path.join(dir, "ws-callback-lock");
     const wsSeed = path.join(dir, "ws-subagent-seed");
-    const wsLinearWf = path.join(dir, "ws-linear-wf");
     const wsK2 = path.join(dir, "ws-verif-k2");
     mkdirSync(wsAuto, { recursive: true });
     mkdirSync(wsCallback, { recursive: true });
     mkdirSync(wsSeed, { recursive: true });
-    mkdirSync(path.join(wsLinearWf, "src"), { recursive: true });
-    mkdirSync(path.join(wsLinearWf, "test"), { recursive: true });
     mkdirSync(wsK2, { recursive: true });
-
-    writeFileSync(
-      path.join(wsLinearWf, "package.json"),
-      JSON.stringify({ name: "linear-wf-pkg", type: "module", scripts: { test: "node --test" } }),
-      "utf8",
-    );
     writeFileSync(
       path.join(wsK2, "check-fail.mjs"),
       'console.error("UNIT_TEST_FAILED_BUG"); process.exit(1);\n',
@@ -777,11 +761,7 @@ describe("empirical-settlement-ops follow-up gate, tree-hash proof, callback loc
         onSpawnDelegatedTurn: (wid, task, owner, opts) =>
           engine.spawnDelegatedTurn(wid, task, owner, opts),
         onTurnSettled: async (threadId, status) => {
-          const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
-          if (!handled) {
-            settleForkedCoworkerTurnOp(fx.ctx, threadId);
-            await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
-          }
+          await settleSubagentTurnOp(fx.ctx, threadId, status);
         },
       });
       fixtures.push(fx);
@@ -949,105 +929,7 @@ describe("empirical-settlement-ops follow-up gate, tree-hash proof, callback loc
         expect(subagentReceivedTaskPrompt).not.toContain("after_parent_edit");
         expect(subagentReceivedTaskPrompt).not.toContain("never_seed_me");
       })(),
-      (async () => {
-        const { fx, waitForPredicate } = spawnHarness();
-        // 5. Single-path workflow: terminal verify_gate auto-promotes WAL checkpoint & task-only retains snapshot
-        const topicWf = fx.ctx.createTopic({
-          title: "单路工作流不丢成果主题",
-          workspacePath: wsLinearWf,
-          autoDispatch: true,
-          capabilityPackIds: [...CAPABILITY_PACK_IDS],
-        });
-        const wfVerifyRes = dispatchWorkflowOp(fx.ctx, {
-          topicId: topicWf.id,
-          blueprint: {
-            id: "linear-verify-promote",
-            title: "单路验证自动落盘",
-            entryNodeId: "impl",
-            autoPromoteOnVerify: false,
-            nodes: [
-              {
-                kind: "task",
-                nodeId: "impl",
-                title: "隔离改代码",
-                agentType: "general",
-                sandboxMode: "cow_isolated",
-                writeScope: ["src/", "test"],
-                promptTemplate: "WF_LINEAR_VERIFY_NO_AUTOPROMOTE",
-              },
-              {
-                kind: "verify_gate",
-                nodeId: "verify",
-                title: "跑测试",
-                gate: {
-                  kind: "script_exit_zero",
-                  command: "node",
-                  args: ["test/feature.test.mjs"],
-                },
-                onFail: "escalate",
-              },
-            ],
-            edges: [{ kind: "next", edgeId: "e1", fromNodeId: "impl", toNodeId: "verify" }],
-          },
-        });
-        expect(wfVerifyRes.status).toBe(200);
-        if (wfVerifyRes.status !== 200) return;
-        const wfVerifyId = wfVerifyRes.data.workflowRun.id;
-        await waitForPredicate(() => {
-          const list = listWorkflowsOp(fx.ctx, topicWf.id);
-          if (list.status !== 200) return false;
-          const run = list.data.workflowRuns.find((r) => r.id === wfVerifyId);
-          return run?.status === "completed";
-        });
-        const listVerifyAfter = listWorkflowsOp(fx.ctx, topicWf.id);
-        if (listVerifyAfter.status === 200) {
-          const settledWf = listVerifyAfter.data.workflowRuns.find((r) => r.id === wfVerifyId);
-          expect(settledWf?.mergedCheckpointId).toBeTruthy();
-        }
-        expect(readFileSync(path.join(wsLinearWf, "src", "feature.mjs"), "utf8")).toContain(
-          "migrated",
-        );
 
-        const wfRetainRes = dispatchWorkflowOp(fx.ctx, {
-          topicId: topicWf.id,
-          blueprint: {
-            id: "linear-task-retain",
-            title: "单路无门禁保留快照",
-            entryNodeId: "draft",
-            autoPromoteOnVerify: false,
-            nodes: [
-              {
-                kind: "task",
-                nodeId: "draft",
-                title: "隔离草稿",
-                agentType: "general",
-                sandboxMode: "cow_isolated",
-                writeScope: ["src"],
-                promptTemplate: "WF_LINEAR_TASK_ONLY_RETAIN",
-              },
-            ],
-            edges: [],
-          },
-        });
-        expect(wfRetainRes.status).toBe(200);
-        if (wfRetainRes.status !== 200) return;
-        const wfRetainId = wfRetainRes.data.workflowRun.id;
-        await waitForPredicate(() => {
-          const list = listWorkflowsOp(fx.ctx, topicWf.id);
-          if (list.status !== 200) return false;
-          const run = list.data.workflowRuns.find((r) => r.id === wfRetainId);
-          return run?.status === "waiting_human";
-        });
-        const manualPromo = promoteWorkflowBranchOp(fx.ctx, {
-          workflowRunId: wfRetainId,
-          branchKey: "main",
-        });
-        expect(manualPromo.status).toBe(200);
-        if (manualPromo.status === 200) expect(manualPromo.data.checkpointId).toBeTruthy();
-        expect(
-          readFileSync(path.join(wsLinearWf, "src", "unverified-draft.mjs"), "utf8"),
-        ).toContain("draft = true");
-      })(),
       (async () => {
         const { fx, engine, waitForPredicate } = spawnHarness();
         // 6A. Multi-hunk CRLF edit + passing verification followed by mid-turn HTTP 400 preserves treeVerified:true

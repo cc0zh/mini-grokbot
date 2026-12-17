@@ -22,9 +22,9 @@ import {
 import type { SessionKind } from "../contracts/session-state.js";
 import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { MemoryStore } from "../state/memory.js";
 import { resolveMemoryMirrorPath } from "../state/memory-mirror.js";
+import type { SessionStore } from "../state/session-store.js";
 import { inspectWorkspaceMemoryFileState } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 
@@ -36,7 +36,7 @@ function requireMemoryStore(ctx: DeskRuntimeContext): MemoryStore {
 }
 
 export function evaluateMemoryRecordLivenessInTx(
-  store: DeskStore,
+  store: SessionStore,
   memory: MemoryStore,
   record: StoredMemoryRecord,
   options?: {
@@ -83,7 +83,7 @@ export function evaluateMemoryRecordLivenessInTx(
 }
 
 export function resolveWorkerL1FromMemoryInTx(
-  store: DeskStore,
+  store: SessionStore,
   memory: MemoryStore,
   input: {
     readonly threadId: string;
@@ -257,7 +257,7 @@ function loadRankedSearchRecordsInTx(
 }
 
 function collectLiveVisibleSearchItemsInTx(
-  store: DeskStore,
+  store: SessionStore,
   mem: MemoryStore,
   rankedRecords: readonly StoredMemoryRecord[],
   params: {
@@ -596,7 +596,7 @@ export function writeTopicRuleForWorkerOp(
 }
 
 export function resolveWorkerL1MemoryInTx(
-  store: DeskStore,
+  store: SessionStore,
   memory: MemoryStore,
   input: Parameters<typeof resolveWorkerL1FromMemoryInTx>[2],
 ) {

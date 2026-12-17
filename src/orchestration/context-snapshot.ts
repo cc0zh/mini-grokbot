@@ -6,8 +6,9 @@ import type {
   RawSessionContextData,
   RawWorkerContextData,
 } from "../contracts/driver-port.js";
-import type { DeskStore } from "../state/desk-store.js";
+import { listRecentCheckpointSummariesForRelay } from "../state/checkpoints.js";
 import type { MemoryStore } from "../state/memory.js";
+import type { SessionStore } from "../state/session-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { resolveWorkerL1FromMemoryInTx } from "./memory-operations.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
@@ -22,7 +23,7 @@ const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
 };
 
 function buildDispatcherData(
-  store: DeskStore,
+  store: SessionStore,
   env: NodeJS.ProcessEnv,
   input: {
     threadId: string;
@@ -64,7 +65,7 @@ function buildDispatcherData(
 }
 
 function buildWorkerData(
-  store: DeskStore,
+  store: SessionStore,
   worker: WorkerSession,
   topic: Topic,
   memory?: MemoryStore,
@@ -85,7 +86,7 @@ function buildWorkerData(
         memoryIndex: [],
         l2RemainingCount: 0,
       };
-  const recentCheckpoints = store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
+  const recentCheckpoints = listRecentCheckpointSummariesForRelay(store.executor.db, topic.id, 5);
   return {
     kind: "worker",
     threadId: worker.id,
@@ -105,7 +106,7 @@ function buildWorkerData(
 }
 
 function resolveCurrentSessionContext(params: {
-  store: DeskStore;
+  store: SessionStore;
   env: NodeJS.ProcessEnv;
   threadId: string;
   secretaryId: string;
@@ -153,7 +154,7 @@ function resolveCurrentSessionContext(params: {
 }
 
 export function collectSessionContextData(
-  store: DeskStore,
+  store: SessionStore,
   env: NodeJS.ProcessEnv,
   threadId: string,
   preferredTopicId?: string,

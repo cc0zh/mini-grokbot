@@ -185,6 +185,7 @@ export function buildControlPlaneToolBindings(
             activeRunThreadIds: ctx.store.listActiveRunThreadIds(),
             activeHumanTurnWorkerIds: ctx.store.listActiveHumanWorkerIds(),
             focusLeaseActive: leaseExp !== null && Date.now() < leaseExp,
+            snapshots: ctx.snapshots,
             ...retryFilter,
           });
           if (handoff && (res.accepted || res.code === "approval_required")) {
@@ -298,7 +299,7 @@ export function buildControlPlaneToolBindings(
         input: args,
       }),
     reply_worker_ask: (args) => handleReplyWorkerAskOp(ctx, { fence: turnFence, input: args }),
-    list_topics: () => listTopicsSummary(ctx.store),
+    list_topics: () => listTopicsSummary(ctx.store, ctx.workflows),
     dispatch_workflow: (args) => {
       if (!allowDispatch) {
         return { ok: false as const, accepted: false as const, code: "worker_running" as const };
@@ -425,20 +426,21 @@ export function buildDataPlaneToolBindings(
   const rawHooks: DataTurnRuntimeHooks = {
     onExecStart,
     onExecEnd,
-    listSnapshotFiles: (snapshotId) =>
-      ctx.store.transaction(
+    listSnapshotFiles: (snapshotId) => {
+      const snaps = ctx.snapshots;
+      if (!snaps) return { ok: false, code: "snapshot_not_found" };
+      return ctx.store.transaction(
         () =>
-          ctx.store.snapshots.listFiles({
-            topicId: topic.id,
-            workspacePath: topic.workspacePath,
-            snapshotId,
-          }),
+          snaps.listFiles({ topicId: topic.id, workspacePath: topic.workspacePath, snapshotId }),
         "BEGIN",
-      ),
-    readSnapshotFile: (inp) =>
-      ctx.store.transaction(
+      );
+    },
+    readSnapshotFile: (inp) => {
+      const snaps = ctx.snapshots;
+      if (!snaps) return { ok: false, code: "snapshot_not_found" };
+      return ctx.store.transaction(
         () =>
-          ctx.store.snapshots.readFileRange({
+          snaps.readFileRange({
             topicId: topic.id,
             workspacePath: topic.workspacePath,
             snapshotId: inp.snapshotId,
@@ -447,7 +449,8 @@ export function buildDataPlaneToolBindings(
             ...(inp.limit !== undefined ? { limit: inp.limit } : {}),
           }),
         "BEGIN",
-      ),
+      );
+    },
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;

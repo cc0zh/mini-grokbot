@@ -30,11 +30,20 @@ import { ImagePolicy } from "../governance/image-policy.js";
 import {
   applyPreparedRewindFs,
   cleanupPreparedRewindStage,
+  commitPreparedCheckpoint,
+  deleteRewindJournal,
+  explainProjectFile,
+  getCheckpointById,
+  listProjectCheckpoints,
   prepareCheckpointDiffAssets,
   prepareCheckpointRewind,
+  previewCheckpointRewind,
+  recordRewindJournal,
 } from "../state/checkpoints.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
+import { buildStageLoopView } from "../state/stage-loop-view.js";
 import { isMessageExcludedByRewind, validateTaskStage } from "../state/task-meta.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { reconcileTopicWatermarkFromMemoryInTx, syncMirrorsForScope } from "./memory-operations.js";
@@ -43,7 +52,11 @@ import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
 import { applyWorkerLifecycleInTx, flushWorkerLifecyclePostCommit } from "./worker-lifecycle.js";
 import { reconcileOrphanWaitingWorkflowsInTx } from "./workflow-runner.js";
 
-export function buildTopicView(store: DeskStore, topic: Topic): DeskTopicView {
+export function buildTopicView(
+  store: SessionStore,
+  topic: Topic,
+  workflows?: WorkflowStore,
+): DeskTopicView {
   const workers = store
     .listWorkerSessions(topic.id)
     .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
@@ -54,7 +67,7 @@ export function buildTopicView(store: DeskStore, topic: Topic): DeskTopicView {
   return {
     ...topic,
     workers: workerSummaries,
-    workflowRuns: store.workflows.listSummariesByTopic(topic.id),
+    workflowRuns: workflows?.listSummariesByTopic(topic.id) ?? [],
   };
 }
 
@@ -84,7 +97,7 @@ export function createTopicOp(ctx: DeskRuntimeContext, input: CreateTopicBody): 
         createdAt: topic.createdAt,
       });
     }
-    return buildTopicView(ctx.store, topic);
+    return buildTopicView(ctx.store, topic, ctx.workflows);
   });
   if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
   ctx.emitUpdate("topic_created", { topicId: view.id });
@@ -167,7 +180,15 @@ export function getStageLoopViewOp(
   ctx: DeskRuntimeContext,
   topicId: string,
 ): { status: 200; data: StageLoopView } | { status: 404; code: "topic_not_found" } {
-  const view = ctx.store.transaction(() => ctx.store.tasks.buildStageLoopView(topicId), "BEGIN");
+  const view = ctx.store.transaction(
+    () =>
+      buildStageLoopView(
+        ctx.store.executor.db,
+        topicId,
+        ctx.workflows?.listSummariesByTopic(topicId) ?? [],
+      ),
+    "BEGIN",
+  );
   if (!view) return { status: 404, code: "topic_not_found" };
   return { status: 200, data: view };
 }
@@ -216,7 +237,7 @@ export function listCheckpointsOp(
   const res = ctx.store.transaction(() => {
     const topic = ctx.store.getTopic(topicId);
     if (!topic) return null;
-    return { checkpoints: ctx.store.checkpoints.listForProject(topicId) };
+    return { checkpoints: listProjectCheckpoints(ctx.store.executor.db, topicId) };
   }, "BEGIN");
   if (!res) return { status: 404, code: "topic_not_found" };
   return { status: 200, data: res };
@@ -238,7 +259,7 @@ export function explainFileOp(
   >(() => {
     const topic = ctx.store.getTopic(topicId);
     if (!topic) return { kind: "topic_not_found" };
-    const explained = ctx.store.checkpoints.explainFile(topicId, relPath);
+    const explained = explainProjectFile(ctx.store.executor.db, topicId, relPath);
     if (!explained.ok) return { kind: explained.code };
     return { kind: "ok", path: explained.path, history: explained.history };
   }, "BEGIN");
@@ -372,12 +393,13 @@ function dryRunRewindPreview(
 ):
   | { status: 200; data: ReturnType<typeof deskRewindCheckpointPreviewSchema.parse> }
   | { status: 404; code: "checkpoint_not_found" | "workspace_not_bound" | "manifest_missing" } {
+  const db = ctx.store.executor.db;
   const previewRes = ctx.store.transaction(() => {
-    const cp = ctx.store.checkpoints.getById(checkpointId);
+    const cp = getCheckpointById(db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
-    return ctx.store.checkpoints.previewRewind(topic.workspacePath, checkpointId);
+    return previewCheckpointRewind(db, topic.workspacePath, checkpointId);
   }, "BEGIN");
   return previewRes.ok
     ? { status: 200, data: previewRes.preview }
@@ -386,7 +408,7 @@ function dryRunRewindPreview(
 
 function readPreRewindTarget(ctx: DeskRuntimeContext, checkpointId: string) {
   return ctx.store.transaction(() => {
-    const cp = ctx.store.checkpoints.getById(checkpointId);
+    const cp = getCheckpointById(ctx.store.executor.db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
@@ -564,24 +586,21 @@ export function rewindCheckpointOp(
   });
   const journalId = randomUUID();
 
+  const db = ctx.store.executor.db;
   // Phase 2 (single sync tx): verify no running worker or active_exec_count, write rewind_journal + DB rewind
   const dbRes = ctx.store.transaction(() => {
-    const cp = ctx.store.checkpoints.getById(checkpointId);
+    const cp = getCheckpointById(db, checkpointId);
     if (!cp) return { ok: false as const, code: "checkpoint_not_found" as const };
     const topic = ctx.store.getTopic(cp.topicId);
     if (!topic?.workspacePath) return { ok: false as const, code: "workspace_not_bound" as const };
     if (ctx.store.hasRunningWorkerOrExecOnTopic(cp.topicId)) {
       return { ok: false as const, code: "worker_running" as const };
     }
-    const pre = ctx.store.checkpoints.previewRewind(
-      topic.workspacePath,
-      checkpointId,
-      currentManifest,
-    );
+    const pre = previewCheckpointRewind(db, topic.workspacePath, checkpointId, currentManifest);
     const cuts = pre.ok ? pre.perThreadCuts : [];
     const rewindPlan = RewindPolicy.resolvePlan(mode);
 
-    ctx.store.checkpoints.recordRewindJournal({
+    recordRewindJournal(db, {
       id: journalId,
       topicId: cp.topicId,
       checkpointId: cp.id,
@@ -613,7 +632,7 @@ export function rewindCheckpointOp(
       },
     });
 
-    const backupCheckpoint = ctx.store.checkpoints.commitPrepared(preparedBackup);
+    const backupCheckpoint = commitPreparedCheckpoint(db, preparedBackup);
 
     const revertedMemoryIds: string[] = [];
 
@@ -647,13 +666,18 @@ export function rewindCheckpointOp(
       affectedWorkerIds.push(cp.taskId);
     }
 
-    const droppedSnapshots = collectCascadingRewindSubtreeInTx(ctx.store, {
+    const droppedSnapshots = collectCascadingRewindSubtreeInTx(ctx.store, ctx.snapshots, {
       topicId: cp.topicId,
       checkpointCreatedAt: cp.createdAt,
       rewoundThreadIds: affectedWorkerIds,
     });
     affectedWorkerIds.push(...droppedSnapshots.pausedThreadIds);
-    const orphanWorkflows = reconcileOrphanWaitingWorkflowsInTx(ctx.store, cp.topicId);
+    const orphanWorkflows = reconcileOrphanWaitingWorkflowsInTx(
+      ctx.store,
+      ctx.workflows,
+      ctx.snapshots,
+      cp.topicId,
+    );
     dismissedReviews += orphanWorkflows.resolvedAttentionCount;
     if (ctx.memory) reconcileTopicWatermarkFromMemoryInTx(ctx.memory, cp.topicId);
 
@@ -695,8 +719,8 @@ export function rewindCheckpointOp(
     decisionNotes: note ?? "",
   });
   const rewindCheckpoint = ctx.store.transaction(() => {
-    const cp = ctx.store.checkpoints.commitPrepared(preparedRewindCp);
-    ctx.store.checkpoints.deleteRewindJournal(journalId);
+    const cp = commitPreparedCheckpoint(db, preparedRewindCp);
+    deleteRewindJournal(db, journalId);
     return cp;
   });
   flushWorkerLifecyclePostCommit(ctx, {
@@ -750,7 +774,7 @@ export function updateTopicOp(
         createdAt: updated.updatedAt,
       });
     }
-    return updated ? buildTopicView(ctx.store, updated) : null;
+    return updated ? buildTopicView(ctx.store, updated, ctx.workflows) : null;
   });
   if (!view) return { status: 404, code: "topic_not_found" };
   if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
@@ -764,7 +788,9 @@ export function getDeskSnapshotOp(
 ): DeskSnapshot {
   return ctx.store.transaction(() => {
     const secretary: SecretarySession = ctx.store.ensureSecretarySession();
-    const topics = ctx.store.listTopics().map((topic) => buildTopicView(ctx.store, topic));
+    const topics = ctx.store
+      .listTopics()
+      .map((topic) => buildTopicView(ctx.store, topic, ctx.workflows));
     const attentionItems = ctx.store.listAttentionItems({ status: "open" });
     return {
       secretary,

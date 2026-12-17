@@ -1,4 +1,10 @@
-import type { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export type SqliteDatabase = DatabaseSync;
+
+export const SCHEMA_VERSION = 1;
 
 const registeredDdls = new Map<string, string>();
 const appliedModulesByDb = new WeakMap<DatabaseSync, Set<string>>();
@@ -20,6 +26,124 @@ export function markRegisteredDdlsApplied(db: DatabaseSync): void {
   }
   for (const moduleId of registeredDdls.keys()) {
     applied.add(moduleId);
+  }
+}
+
+export function parseSchemaDdlTables(ddl: string): {
+  readonly strictTables: ReadonlyMap<string, readonly string[]>;
+  readonly virtualTables: ReadonlySet<string>;
+} {
+  const strictTables = new Map<string, readonly string[]>();
+  const virtualTables = new Set<string>();
+  const headerRe =
+    /CREATE\s+(VIRTUAL\s+)?TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z0-9_]+)(?:\s+USING\s+[a-z0-9_]+)?\s*\(/gi;
+  for (let m = headerRe.exec(ddl); m !== null; m = headerRe.exec(ddl)) {
+    const tableName = m[2];
+    if (!tableName) continue;
+    let depth = 1;
+    let quote = "";
+    let itemStart = headerRe.lastIndex;
+    const items: string[] = [];
+    for (let idx = itemStart; idx < ddl.length && depth > 0; idx += 1) {
+      const ch = ddl[idx];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) items.push(ddl.slice(itemStart, idx));
+      } else if (ch === "," && depth === 1) {
+        items.push(ddl.slice(itemStart, idx));
+        itemStart = idx + 1;
+      }
+    }
+    if (m[1]) {
+      virtualTables.add(tableName);
+      continue;
+    }
+    const cols = items
+      .map((raw) => raw.trim())
+      .filter((s) => s && !/^(?:PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|CONSTRAINT)\b/i.test(s))
+      .map((s) => /^([a-z0-9_]+)\s+/i.exec(s)?.[1])
+      .filter((c): c is string => Boolean(c));
+    strictTables.set(tableName, Object.freeze(cols));
+  }
+  return { strictTables, virtualTables };
+}
+
+export const EXPECTED_SCHEMA_TABLES = {
+  get strictTables() {
+    return parseSchemaDdlTables(getRegisteredSchemaDdl()).strictTables;
+  },
+  get virtualTables() {
+    return parseSchemaDdlTables(getRegisteredSchemaDdl()).virtualTables;
+  },
+};
+
+function isCurrentSchemaVersion(
+  db: DatabaseSync,
+  initialVersion: number,
+  expected: ReturnType<typeof parseSchemaDdlTables>,
+): boolean {
+  if (initialVersion !== SCHEMA_VERSION) return false;
+  const hasTableStmt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  for (const virtualName of expected.virtualTables) {
+    if (!hasTableStmt.get(virtualName)) return false;
+  }
+  const colsStmt = db.prepare("SELECT name FROM pragma_table_info(?)");
+  for (const [tableName, expectedCols] of expected.strictTables) {
+    if (!hasTableStmt.get(tableName)) return false;
+    const existing = new Set(colsStmt.all(tableName).map((row) => String(row.name)));
+    if (existing.size !== expectedCols.length || !expectedCols.every((c) => existing.has(c))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function openDatabase(path: string): DatabaseSync {
+  if (path !== ":memory:") {
+    mkdirSync(dirname(path), { recursive: true });
+  }
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    const initialVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+    const hasExistingTables = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get(),
+    );
+    const isFresh = initialVersion === 0 && !hasExistingTables;
+    const fullDdl = getRegisteredSchemaDdl();
+    const isCurrentSchema = isCurrentSchemaVersion(
+      db,
+      initialVersion,
+      parseSchemaDdlTables(fullDdl),
+    );
+
+    if (!isFresh && !isCurrentSchema) {
+      throw new Error(
+        `数据库版本 ${initialVersion} 不兼容（需要 ${SCHEMA_VERSION}）；请删除数据库文件后重启。`,
+      );
+    }
+
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec("BEGIN IMMEDIATE;");
+    if (fullDdl.trim().length > 0) {
+      db.exec(fullDdl);
+    }
+    if (db.prepare("PRAGMA foreign_key_check").get()) {
+      throw new Error("数据库外键一致性检查失败；请删除损坏的数据库文件后重启。");
+    }
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT; PRAGMA foreign_keys = ON;`);
+    markRegisteredDdlsApplied(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
   }
 }
 

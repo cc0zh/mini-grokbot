@@ -16,7 +16,7 @@ import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-argv.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { isTurnLive } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -68,8 +68,8 @@ function buildSeededSubagentPrompt(params: {
     return basePrompt;
   }
   const slices = ctx.store.transaction(() => {
-    const childSnap = childSnapshotId ? ctx.store.snapshots.getById(childSnapshotId) : null;
-    const childExec = resolveSnapshotExecutionDir(ctx.store, childSnap, topic.workspacePath);
+    const childSnap = childSnapshotId ? (ctx.snapshots?.getById(childSnapshotId) ?? null) : null;
+    const childExec = resolveSnapshotExecutionDir(ctx.snapshots, childSnap, topic.workspacePath);
     const taskMeta = ctx.store.tasks.get(parent.id);
     const activeMsgs = ctx.store.sessions
       .listMessagesSinceHandoffBoundary(parent.id)
@@ -142,7 +142,7 @@ function validateVerifyCommandInput(
   return canonical.ok ? null : failSpawn(canonical.code, "Invalid verifyCommand.");
 }
 
-function countActiveChildrenInTx(store: DeskStore, topicId: string, parentId: string): number {
+function countActiveChildrenInTx(store: SessionStore, topicId: string, parentId: string): number {
   let count = 0;
   for (const w of store.listWorkerSessions(topicId, {
     includeSubagents: true,
@@ -186,12 +186,12 @@ function validateSpawnPreconditions(
     const topic = ctx.store.getTopic(parent.topicId);
     if (!topic) return null;
     const parentSnap = parent.activeSnapshotId
-      ? ctx.store.snapshots.getById(parent.activeSnapshotId)
+      ? (ctx.snapshots?.getById(parent.activeSnapshotId) ?? null)
       : null;
     const parentWorkflow =
       parent.workflowRunId ??
       parentSnap?.workflowRunId ??
-      ctx.store.workflows.findByWorkerThreadId(parent.id)?.id ??
+      ctx.workflows?.findByWorkerThreadId(parent.id)?.id ??
       null;
     return {
       parent,
@@ -300,7 +300,10 @@ function provisionSubagentSession(params: {
   const writeScope = resolveChildWriteScope(agentType, input.writeScope);
   const verifyCommand = mode === "subworker" ? input.verifyCommand?.trim() || null : null;
 
-  if (!topic.workspacePath) {
+  if (
+    !topic.workspacePath ||
+    (!ctx.snapshots && mode !== "subworker" && !parent.activeSnapshotId)
+  ) {
     if (mode === "subworker") {
       return {
         ok: false,
@@ -487,7 +490,7 @@ async function runSubworkerVerifyGate(params: {
   }
   if (evalRes.receiptId) receiptIds.push(evalRes.receiptId);
   ctx.store.transaction(() => {
-    ctx.store.snapshots.markStatus(evalRes.snapshot.id, "verified", {
+    ctx.snapshots?.markStatus(evalRes.snapshot.id, "verified", {
       verifyReceiptId: evalRes.receiptId,
       verifySummary: evalRes.summary,
     });
@@ -687,13 +690,13 @@ function loadSubagentSettlementContext(ctx: DeskRuntimeContext, childThreadId: s
       ctx.store.mailbox.deleteParentNotice(child.parentThreadId, `worker:${child.id}`);
       parent = ctx.store.getWorkerSession(child.parentThreadId);
       const parentSnapId = parent?.activeSnapshotId;
-      if (parentSnapId) parentSnap = ctx.store.snapshots.getById(parentSnapId);
+      if (parentSnapId) parentSnap = ctx.snapshots?.getById(parentSnapId) ?? null;
     }
     const topicTitle = ctx.store.getTopic(child.topicId)?.title ?? child.topicId;
     const childSnap = child.activeSnapshotId
-      ? ctx.store.snapshots.getById(child.activeSnapshotId)
-      : (ctx.store.snapshots
-          .listByTopic(child.topicId, { limit: 100 })
+      ? (ctx.snapshots?.getById(child.activeSnapshotId) ?? null)
+      : (ctx.snapshots
+          ?.listByTopic(child.topicId, { limit: 100 })
           .find((s) => s.ownerThreadId === child.id) ?? null);
     const latestRunId = ctx.store.getLatestRun(child.id)?.id ?? null;
     const receiptIds = ctx.store.receipts.listReplayReceipts(child.id).map((r) => r.receiptId);

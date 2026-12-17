@@ -4,9 +4,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentTurnExecutionResult } from "../contracts/driver-port.js";
 import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
-import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
-import { openDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
+import { SessionStore } from "../state/session-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
@@ -392,7 +392,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     const { driver, ordered } = createControlledDriver();
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new DeskStore(db, traceDir, { DESK_TRACE_DIR: traceDir });
+    const store = new SessionStore(db, traceDir, { DESK_TRACE_DIR: traceDir });
     const events = new DeskEventBus();
     const liveHandles = new LiveHandleRegistry();
 
@@ -545,7 +545,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       kind: "task_complete",
       intentSummary: "Baseline cp1",
     });
-    desk.store.transaction(() => desk.store.checkpoints.commitPrepared(cp1));
+    desk.store.transaction(() => commitPreparedCheckpoint(db, cp1));
 
     // Start in-flight coworker turn R1 (captures workspace baselineManifest)
     await desk.sendMessage(workerId, {

@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { isTreeHashExecTool } from "../contracts/tool-spec.js";
+import type { DatabaseSync } from "node:sqlite";
 import {
   type WorkflowBlueprint,
   type WorkflowBranchCompareItem,
@@ -13,8 +12,11 @@ import {
   type WorkflowRunStatus,
   type WorkflowRunSummary,
   type WorkflowTriggerSource,
+  workflowPresetSourceSchema,
   workflowRunRecordSchema,
+  workflowRunStatusSchema,
   workflowRunSummarySchema,
+  workflowTriggerSourceSchema,
 } from "../contracts/workflow-schemas.js";
 import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import {
@@ -22,9 +24,50 @@ import {
   diffManifests,
   type SnapshotRecord,
 } from "../contracts/workspace-schemas.js";
+import { ensureCheckpointsDdl } from "./checkpoints.js";
 import { nowIso, type Row, snapshotFromRow } from "./row-mappers.js";
-import { SnapshotStore } from "./snapshot-store.js";
-import { decodeText, encodeText, stmt } from "./sql-primitives.js";
+import { getSnapshotById, resolveSnapshotLineageOrigin } from "./snapshot-diff.js";
+import { SNAPSHOT_SCHEMA_DDL } from "./snapshot-store.js";
+import { decodeText, encodeText, sqlEnumList, stmt } from "./sql-primitives.js";
+import {
+  getSqliteExecutor,
+  registerSchemaDdl,
+  type SqliteExecutor,
+  type SqliteExecutorTarget,
+} from "./sqlite-executor.js";
+
+const workflowRunStatuses = sqlEnumList(workflowRunStatusSchema.options);
+const workflowTriggerSources = sqlEnumList(workflowTriggerSourceSchema.options);
+const workflowPresetSources = sqlEnumList(workflowPresetSourceSchema.options);
+
+export const WORKFLOW_SCHEMA_DDL = `
+  CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    root_snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    origin_session_id TEXT REFERENCES threads(id),
+    origin_message_id TEXT,
+    preset_id TEXT,
+    preset_source TEXT NOT NULL DEFAULT 'builtin' CHECK (preset_source IN (${workflowPresetSources})),
+    trigger_source TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_source IN (${workflowTriggerSources})),
+    schedule_id TEXT,
+    stopped_by_user INTEGER NOT NULL DEFAULT 0 CHECK (stopped_by_user IN (0, 1)),
+    title TEXT NOT NULL,
+    blueprint_json TEXT NOT NULL CHECK (json_type(blueprint_json) = 'object'),
+    node_states_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(node_states_json) = 'object'),
+    slot_threads_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(slot_threads_json) = 'object'),
+    edge_bounces_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(edge_bounces_json) = 'object'),
+    status TEXT NOT NULL CHECK (status IN (${workflowRunStatuses})),
+    merged_checkpoint_id TEXT REFERENCES checkpoints(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created
+    ON workflow_runs(topic_id, created_at DESC);
+`;
+
+registerSchemaDdl("workflows", WORKFLOW_SCHEMA_DDL);
 
 const MAX_DIFF_BLOB_BYTES = 256 * 1024;
 const DEFAULT_RUN_LIST_LIMIT = 50;
@@ -294,9 +337,9 @@ function buildWorkflowRunSummary(
   const allNodeStates = Object.values(run.nodeStates);
   const workspacePath = resolveTopicWorkspacePath(db, run.topicId, workspacePathCache);
 
-  const rootSnap = SnapshotStore.getById(db, run.rootSnapshotId);
+  const rootSnap = getSnapshotById(db, run.rootSnapshotId);
   const parentOfRoot = rootSnap?.parentSnapshotId
-    ? SnapshotStore.getById(db, rootSnap.parentSnapshotId)
+    ? getSnapshotById(db, rootSnap.parentSnapshotId)
     : null;
   const derivedFrom =
     parentOfRoot && parentOfRoot.parentSnapshotId !== null
@@ -314,7 +357,7 @@ function buildWorkflowRunSummary(
     const effectiveWriteSet =
       derivedFrom !== null
         ? (() => {
-            const { origin } = SnapshotStore.resolveLineageOrigin(db, snap.id);
+            const { origin } = resolveSnapshotLineageOrigin(db, snap.id);
             return origin ? diffManifests(origin.baseManifest, snap.headManifest) : snap.writeSet;
           })()
         : snap.writeSet;
@@ -371,30 +414,39 @@ function matchesWorkerThread(run: WorkflowRunRecord, threadId: string): boolean 
   return false;
 }
 
+const workflowStoreByExecutor = new WeakMap<SqliteExecutor, WorkflowStore>();
+
 /** Sole SQL writer for the workflow_runs table (Write Fan-in = 1). */
-export const WorkflowStore = Object.freeze({
-  createRun(
-    db: DatabaseSync,
-    input: {
-      id?: string;
-      topicId: string;
-      rootSnapshotId: string;
-      originSessionId?: string | null;
-      originMessageId?: string | null;
-      presetId?: WorkflowPresetId | null;
-      presetSource?: WorkflowPresetSource;
-      triggerSource?: WorkflowTriggerSource;
-      scheduleId?: string | null;
-      stoppedByUser?: boolean;
-      title: string;
-      blueprint: WorkflowBlueprint;
-      nodeStates?: Readonly<Record<string, WorkflowNodeRuntimeState>>;
-      slotThreads?: Readonly<Record<string, string>>;
-      edgeBounces?: Readonly<Record<string, number>>;
-      status?: WorkflowRunStatus;
-      mergedCheckpointId?: string | null;
-    },
-  ): WorkflowRunRecord {
+export class WorkflowStore {
+  constructor(readonly executor: SqliteExecutor) {
+    ensureCheckpointsDdl(this.executor.db);
+    this.executor.ensureModuleDdl("snapshots", SNAPSHOT_SCHEMA_DDL);
+    this.executor.ensureModuleDdl("workflows", WORKFLOW_SCHEMA_DDL);
+  }
+
+  private get db(): DatabaseSync {
+    return this.executor.db;
+  }
+
+  createRun(input: {
+    id?: string;
+    topicId: string;
+    rootSnapshotId: string;
+    originSessionId?: string | null;
+    originMessageId?: string | null;
+    presetId?: WorkflowPresetId | null;
+    presetSource?: WorkflowPresetSource;
+    triggerSource?: WorkflowTriggerSource;
+    scheduleId?: string | null;
+    stoppedByUser?: boolean;
+    title: string;
+    blueprint: WorkflowBlueprint;
+    nodeStates?: Readonly<Record<string, WorkflowNodeRuntimeState>>;
+    slotThreads?: Readonly<Record<string, string>>;
+    edgeBounces?: Readonly<Record<string, number>>;
+    status?: WorkflowRunStatus;
+    mergedCheckpointId?: string | null;
+  }): WorkflowRunRecord {
     const ts = nowIso();
     const record = workflowRunRecordSchema.parse({
       id: input.id ?? randomUUID(),
@@ -417,20 +469,20 @@ export const WorkflowStore = Object.freeze({
       createdAt: ts,
       updatedAt: ts,
     });
-    return insertWorkflowRunRow(db, record);
-  },
+    return insertWorkflowRunRow(this.db, record);
+  }
 
-  getById(db: DatabaseSync, runId: string): WorkflowRunRecord | null {
-    const row = stmt(db, "SELECT * FROM workflow_runs WHERE id = ?").get(runId);
+  getById(runId: string): WorkflowRunRecord | null {
+    const row = stmt(this.db, "SELECT * FROM workflow_runs WHERE id = ?").get(runId);
     return row ? workflowRunFromRow(row) : null;
-  },
+  }
 
-  listByTopic(db: DatabaseSync, topicId: string, limit?: number): WorkflowRunRecord[] {
+  listByTopic(topicId: string, limit?: number): WorkflowRunRecord[] {
     const safeLimit = clampLimit(limit, DEFAULT_RUN_LIST_LIMIT);
     const rows =
       topicId === "__all__"
         ? stmt(
-            db,
+            this.db,
             `SELECT w.* FROM workflow_runs w
              JOIN topics t ON t.id = w.topic_id
              WHERE t.archived_at IS NULL
@@ -438,47 +490,49 @@ export const WorkflowStore = Object.freeze({
              LIMIT ?`,
           ).all(safeLimit)
         : stmt(
-            db,
+            this.db,
             `SELECT * FROM workflow_runs
              WHERE topic_id = ?
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?`,
           ).all(topicId, safeLimit);
     return rows.map(workflowRunFromRow);
-  },
+  }
 
-  listRunning(db: DatabaseSync): WorkflowRunRecord[] {
+  listRunning(): WorkflowRunRecord[] {
     const rows = stmt(
-      db,
+      this.db,
       "SELECT * FROM workflow_runs WHERE status = 'running' ORDER BY created_at ASC, rowid ASC",
     ).all();
     return rows.map(workflowRunFromRow);
-  },
+  }
 
-  listWaitingHuman(db: DatabaseSync, topicId?: string): WorkflowRunRecord[] {
+  listWaitingHuman(topicId?: string): WorkflowRunRecord[] {
     const rows = topicId
       ? stmt(
-          db,
+          this.db,
           "SELECT * FROM workflow_runs WHERE status = 'waiting_human' AND topic_id = ? ORDER BY created_at ASC, rowid ASC",
         ).all(topicId)
       : stmt(
-          db,
+          this.db,
           "SELECT * FROM workflow_runs WHERE status = 'waiting_human' ORDER BY created_at ASC, rowid ASC",
         ).all();
     return rows.map(workflowRunFromRow);
-  },
+  }
 
-  findByWorkerThreadId(db: DatabaseSync, threadId: string): WorkflowRunRecord | null {
-    const threadRow = stmt(db, "SELECT workflow_run_id FROM threads WHERE id = ?").get(threadId);
+  findByWorkerThreadId(threadId: string): WorkflowRunRecord | null {
+    const threadRow = stmt(this.db, "SELECT workflow_run_id FROM threads WHERE id = ?").get(
+      threadId,
+    );
     if (threadRow?.workflow_run_id) {
-      const direct = WorkflowStore.getById(db, String(threadRow.workflow_run_id));
+      const direct = this.getById(String(threadRow.workflow_run_id));
       if (direct && (direct.status === "running" || direct.status === "waiting_human")) {
         return direct;
       }
     }
     const needle = JSON.stringify(threadId);
     const rows = stmt(
-      db,
+      this.db,
       `SELECT * FROM workflow_runs
        WHERE status IN ('running', 'waiting_human')
          AND (instr(node_states_json, ?) > 0 OR instr(slot_threads_json, ?) > 0)
@@ -489,22 +543,19 @@ export const WorkflowStore = Object.freeze({
       if (matchesWorkerThread(run, threadId)) return run;
     }
     return null;
-  },
+  }
 
-  saveTransition(
-    db: DatabaseSync,
-    input: {
-      runId: string;
-      nodeStates?: Readonly<Record<string, WorkflowNodeRuntimeState>>;
-      slotThreads?: Readonly<Record<string, string>>;
-      edgeBounces?: Readonly<Record<string, number>>;
-      status?: WorkflowRunStatus;
-      stoppedByUser?: boolean;
-      mergedCheckpointId?: string | null;
-      updatedAt?: string;
-    },
-  ): WorkflowRunRecord | null {
-    const existing = WorkflowStore.getById(db, input.runId);
+  saveTransition(input: {
+    runId: string;
+    nodeStates?: Readonly<Record<string, WorkflowNodeRuntimeState>>;
+    slotThreads?: Readonly<Record<string, string>>;
+    edgeBounces?: Readonly<Record<string, number>>;
+    status?: WorkflowRunStatus;
+    stoppedByUser?: boolean;
+    mergedCheckpointId?: string | null;
+    updatedAt?: string;
+  }): WorkflowRunRecord | null {
+    const existing = this.getById(input.runId);
     if (!existing) return null;
     const nextRecord = workflowRunRecordSchema.parse({
       ...existing,
@@ -520,7 +571,7 @@ export const WorkflowStore = Object.freeze({
       updatedAt: input.updatedAt ?? nowIso(),
     });
     const row = stmt(
-      db,
+      this.db,
       `UPDATE workflow_runs
        SET node_states_json = ?,
            slot_threads_json = ?,
@@ -541,83 +592,27 @@ export const WorkflowStore = Object.freeze({
       input.runId,
     );
     return row ? workflowRunFromRow(row) : null;
-  },
+  }
 
-  getSummaryById(db: DatabaseSync, runId: string): WorkflowRunSummary | null {
-    const run = WorkflowStore.getById(db, runId);
+  getSummaryById(runId: string): WorkflowRunSummary | null {
+    const run = this.getById(runId);
     if (!run) return null;
-    return buildWorkflowRunSummary(db, run, new Map());
-  },
+    return buildWorkflowRunSummary(this.db, run, new Map());
+  }
 
-  listSummariesByTopic(db: DatabaseSync, topicId: string, limit?: number): WorkflowRunSummary[] {
-    const runs = WorkflowStore.listByTopic(
-      db,
-      topicId,
-      clampLimit(limit, DEFAULT_SUMMARY_LIST_LIMIT),
-    );
+  listSummariesByTopic(topicId: string, limit?: number): WorkflowRunSummary[] {
+    const runs = this.listByTopic(topicId, clampLimit(limit, DEFAULT_SUMMARY_LIST_LIMIT));
     const workspacePathCache = new Map<string, string | null>();
-    return runs.map((run) => buildWorkflowRunSummary(db, run, workspacePathCache));
-  },
+    return runs.map((run) => buildWorkflowRunSummary(this.db, run, workspacePathCache));
+  }
+}
 
-  listExecReceiptsForThread(
-    db: DatabaseSync,
-    threadId: string,
-    turnStartIso?: string,
-  ): Array<{
-    id: string;
-    receiptId: string;
-    toolName: string;
-    ok: boolean;
-    commandSummary: string;
-    argsJson: string;
-    fileSha256: string;
-    outputBlobId: string;
-    createdAt: string;
-  }> {
-    const rows =
-      turnStartIso && turnStartIso.length > 0
-        ? stmt(
-            db,
-            `SELECT receipt_id, tool_name, ok, args_summary, args_json, file_sha256, output_blob_id, created_at
-             FROM tool_receipts
-             WHERE thread_id = ? AND created_at >= ?
-             ORDER BY created_at DESC, seq DESC`,
-          ).all(threadId, turnStartIso)
-        : stmt(
-            db,
-            `SELECT receipt_id, tool_name, ok, args_summary, args_json, file_sha256, output_blob_id, created_at
-             FROM tool_receipts
-             WHERE thread_id = ?
-             ORDER BY created_at DESC, seq DESC`,
-          ).all(threadId);
-
-    const out: Array<{
-      id: string;
-      receiptId: string;
-      toolName: string;
-      ok: boolean;
-      commandSummary: string;
-      argsJson: string;
-      fileSha256: string;
-      outputBlobId: string;
-      createdAt: string;
-    }> = [];
-    for (const row of rows) {
-      const toolName = String(row.tool_name);
-      if (!isTreeHashExecTool(toolName)) continue;
-      const receiptId = String(row.receipt_id);
-      out.push({
-        id: receiptId,
-        receiptId,
-        toolName,
-        ok: Number(row.ok) === 1,
-        commandSummary: decodeText(row.args_summary as SQLOutputValue | undefined),
-        argsJson: String(row.args_json ?? "{}"),
-        fileSha256: String(row.file_sha256 ?? ""),
-        outputBlobId: String(row.output_blob_id ?? ""),
-        createdAt: String(row.created_at),
-      });
-    }
-    return out;
-  },
-});
+export function getWorkflowStore(target: SqliteExecutorTarget): WorkflowStore {
+  const executor = getSqliteExecutor(target);
+  let store = workflowStoreByExecutor.get(executor);
+  if (!store) {
+    store = new WorkflowStore(executor);
+    workflowStoreByExecutor.set(executor, store);
+  }
+  return store;
+}

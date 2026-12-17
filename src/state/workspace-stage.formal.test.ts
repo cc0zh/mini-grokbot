@@ -27,9 +27,9 @@ import {
   recordRewindJournal,
   rollForwardRewindJournals,
 } from "./checkpoints.js";
-import { openDatabase } from "./db.js";
-import { DeskStore } from "./desk-store.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import { SessionStore } from "./session-store.js";
+import { getSnapshotStore, SnapshotStore } from "./snapshot-store.js";
+import { openDatabase } from "./sqlite-executor.js";
 import {
   computeManifestTreeSha256,
   listWorkspaceTree,
@@ -222,7 +222,8 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         }
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new DeskStore(db);
+        const store = new SessionStore(db);
+        const snapshots = getSnapshotStore(db);
         const sandboxes: string[] = [];
         try {
           const topic = store.createTopic({ title: `Isolation-${s.idx}`, workspacePath: ws });
@@ -234,7 +235,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             "workspace tree SHA-256 must match canonical manifest hash specification",
           );
 
-          const rootSnap = SnapshotStore.ensureRootSnapshot(db, {
+          const rootSnap = snapshots.ensureRootSnapshot({
             topicId: topic.id,
             baseManifest: baseline,
           });
@@ -254,7 +255,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
               false,
               `sandbox path must contain no .desk segment: ${mat.sandboxDir}`,
             );
-            const snap = SnapshotStore.forkSnapshot(db, {
+            const snap = snapshots.forkSnapshot({
               id: snapId,
               topicId: topic.id,
               parentSnapshotId: rootSnap.id,
@@ -335,7 +336,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           const b0 = branches[0]?.snap;
           const b1 = branches[1]?.snap;
           assert(b0 && b1);
-          const child0 = SnapshotStore.forkSnapshot(db, {
+          const child0 = snapshots.forkSnapshot({
             topicId: topic.id,
             parentSnapshotId: b0.id,
             branchKey: "child-0",
@@ -488,7 +489,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         const ws = join(root, "ws");
         mkdirSync(join(ws, "src"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new DeskStore(db, root);
+        const store = new SessionStore(db, root);
         try {
           const relPaths: string[] = [];
           for (let i = 0; i < s.fileCount; i += 1) {
@@ -611,12 +612,13 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         writeFileSync(join(ws, "src", "obsolete.txt"), `old-${s.tok}`, "utf8");
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new DeskStore(db);
+        const store = new SessionStore(db);
+        const snapshots = getSnapshotStore(db);
         const sandboxes: string[] = [];
         try {
           const topic = store.createTopic({ title: `WAL-${s.idx}`, workspacePath: ws });
           const baseManifest = scanWorkspaceManifest(ws);
-          const rootSnap = SnapshotStore.ensureRootSnapshot(db, {
+          const rootSnap = snapshots.ensureRootSnapshot({
             topicId: topic.id,
             baseManifest,
           });
@@ -637,7 +639,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           });
           sandboxes.push(matA.sandboxDir, matB.sandboxDir);
 
-          const snapA = SnapshotStore.forkSnapshot(db, {
+          const snapA = snapshots.forkSnapshot({
             id: idA,
             topicId: topic.id,
             parentSnapshotId: rootSnap.id,
@@ -646,7 +648,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             sandboxRelDir: matA.sandboxDir,
             baseManifest,
           });
-          const snapB = SnapshotStore.forkSnapshot(db, {
+          const snapB = snapshots.forkSnapshot({
             id: idB,
             topicId: topic.id,
             parentSnapshotId: rootSnap.id,
@@ -667,7 +669,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           const headB = scanWorkspaceManifest(matB.sandboxDir);
           const mergedManifest = mergeDisjointManifestOverlays(baseManifest, [headA, headB]);
 
-          const promo = store.promoteSnapshotWithWal({
+          const promo = snapshots.promoteWithWal({
             snapshotIds: [snapA.id, snapB.id],
             topicId: topic.id,
             workspacePath: ws,
@@ -785,12 +787,13 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         writeFileSync(join(ws, "seed.txt"), `seed-${s.idx}`, "utf8");
 
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new DeskStore(db);
+        const store = new SessionStore(db);
+        const snapshots = getSnapshotStore(db);
         const createdSandboxes: string[] = [];
         try {
           const topic = store.createTopic({ title: `Drop-${s.idx}`, workspacePath: ws });
           const baseManifest = scanWorkspaceManifest(ws);
-          const rootSnap = SnapshotStore.ensureRootSnapshot(db, {
+          const rootSnap = snapshots.ensureRootSnapshot({
             topicId: topic.id,
             baseManifest,
           });
@@ -814,7 +817,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
               }).sandboxDir;
               createdSandboxes.push(sandboxDir);
             }
-            const snap = SnapshotStore.forkSnapshot(db, {
+            const snap = snapshots.forkSnapshot({
               id: snapId,
               topicId: topic.id,
               parentSnapshotId: parentId,
@@ -832,13 +835,13 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
             nodes.push({ snap, workerId: worker.id });
           }
 
-          const allSnaps = SnapshotStore.listByTopic(db, topic.id, { limit: 200 });
+          const allSnaps = snapshots.listByTopic(topic.id, { limit: 200 });
           const targetNode = nodes[s.dropIdx];
           assert(targetNode);
           const expectedDropIds = computeDescendantSnapshotIds(targetNode.snap.id, allSnaps);
           const expectedSet = new Set(expectedDropIds);
 
-          const res = store.dropSnapshotSubtreeInTx(targetNode.snap.id);
+          const res = snapshots.dropSubtreeInTx(targetNode.snap.id);
           assert.deepEqual([...res.droppedIds].sort(), [...expectedDropIds].sort());
           assert.equal(res.droppedMemories, 0);
 
@@ -886,7 +889,7 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
         const ws = join(root, "workspace");
         mkdirSync(join(ws, "src", "nested"), { recursive: true });
         const db = openDatabase(IS_FORMAL_FULL ? join(root, "desk.sqlite") : ":memory:");
-        const store = new DeskStore(db);
+        const store = new SessionStore(db);
         try {
           const topic = store.createTopic({ title: `Topic ${s.idx}`, workspacePath: ws });
           writeFileSync(join(ws, "src", "keep.txt"), `keep-${s.tok}`, "utf8");

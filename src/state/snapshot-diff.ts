@@ -14,8 +14,46 @@ import {
   type SnapshotVerifyReceiptExcerpt,
 } from "../contracts/workspace-schemas.js";
 import { ReceiptStore } from "./receipt-store.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import { snapshotFromRow } from "./row-mappers.js";
+import { stmt } from "./sql-primitives.js";
 import { hashFileCached, resolveSafeWorkspacePath } from "./workspace-fs.js";
+
+const MAX_ANCESTOR_HOPS = 64;
+
+export function getSnapshotById(db: DatabaseSync, snapshotId: string): SnapshotRecord | null {
+  const row = stmt(db, "SELECT * FROM snapshots WHERE id = ?").get(snapshotId);
+  return row ? snapshotFromRow(row) : null;
+}
+
+export function listSnapshotAncestorChain(db: DatabaseSync, snapshotId: string): SnapshotRecord[] {
+  const chain: SnapshotRecord[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = snapshotId;
+  while (cursor && !seen.has(cursor) && chain.length < MAX_ANCESTOR_HOPS) {
+    seen.add(cursor);
+    const snap = getSnapshotById(db, cursor);
+    if (!snap) break;
+    chain.push(snap);
+    cursor = snap.parentSnapshotId;
+  }
+  return chain;
+}
+
+export function resolveSnapshotLineageOrigin(
+  db: DatabaseSync,
+  snapshotId: string,
+): { origin: SnapshotRecord | null; unpromotedChain: SnapshotRecord[] } {
+  const chain = listSnapshotAncestorChain(db, snapshotId);
+  if (chain.length === 0) return { origin: null, unpromotedChain: [] };
+  const unpromotedNewestFirst: SnapshotRecord[] = [];
+  for (let i = 0; i < chain.length; i += 1) {
+    const node = chain[i] as SnapshotRecord;
+    if (i > 0 && (node.parentSnapshotId === null || node.status === "promoted")) break;
+    unpromotedNewestFirst.push(node);
+  }
+  const unpromotedChain = unpromotedNewestFirst.reverse();
+  return { origin: unpromotedChain[0] ?? null, unpromotedChain };
+}
 
 const MAX_DIFF_TEXT_BYTES = 256 * 1024;
 const MAX_RECEIPT_EXCERPT_BYTES = 8 * 1024;
@@ -230,7 +268,7 @@ function readBranchFile(
   blobsDir: string,
   relPath: SafeWorkspaceRelPath,
 ): { file: BoundedFileRead; resolvedSandboxDir: string | null } {
-  const chain = SnapshotStore.listAncestorChain(db, snap.id);
+  const chain = listSnapshotAncestorChain(db, snap.id);
   const sandboxDir = chain.find((node) => Boolean(node.sandboxRelDir))?.sandboxRelDir ?? null;
   if (sandboxDir && existsSync(sandboxDir)) {
     const safe = resolveSafeWorkspacePath(sandboxDir, relPath);
@@ -310,7 +348,7 @@ export function readSnapshotFileDiff(
       ? { ok: false, status: 403, code: "desk_meta_forbidden" }
       : { ok: false, status: 400, code: "invalid_path" };
   }
-  const snap = SnapshotStore.getById(db, input.snapshotId);
+  const snap = getSnapshotById(db, input.snapshotId);
   if (!snap) return { ok: false, status: 404, code: "snapshot_not_found" };
   if (snap.topicId !== input.topicId) {
     return { ok: false, status: 403, code: "cross_topic_denied" };
@@ -328,7 +366,7 @@ export function readSnapshotFileDiff(
       : { exists: false, isBinary: false, text: null };
     baseSha = safeLive.ok && baseFile.exists ? hashFileCached(safeLive.absPath) : undefined;
   } else {
-    const { origin } = SnapshotStore.resolveLineageOrigin(db, snap.id);
+    const { origin } = resolveSnapshotLineageOrigin(db, snap.id);
     const baseEntry = (origin ?? snap).baseManifest[relPath];
     baseFile = baseEntry
       ? readBoundedFile(path.join(blobsDir, baseEntry.sha256))
@@ -383,7 +421,7 @@ export function listSnapshotFiles(
     readonly snapshotId: string;
   },
 ) {
-  const snap = SnapshotStore.getById(db, input.snapshotId);
+  const snap = getSnapshotById(db, input.snapshotId);
   if (!snap) return { ok: false as const, code: "snapshot_not_found" as const };
   if (snap.topicId !== input.topicId) {
     return { ok: false as const, code: "cross_topic_denied" as const };
@@ -423,7 +461,7 @@ export function readSnapshotFileRange(
   if (!norm.ok) {
     return { ok: false as const, code: norm.code };
   }
-  const snap = SnapshotStore.getById(db, input.snapshotId);
+  const snap = getSnapshotById(db, input.snapshotId);
   if (!snap) return { ok: false as const, code: "snapshot_not_found" as const };
   if (snap.topicId !== input.topicId) {
     return { ok: false as const, code: "cross_topic_denied" as const };

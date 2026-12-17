@@ -9,10 +9,12 @@ import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason } from "../contracts/session-state.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
-import type { SqliteDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
 import type { MemoryStore } from "../state/memory.js";
 import type { ScheduleStore } from "../state/schedule-store.js";
+import { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { SqliteDatabase } from "../state/sqlite-executor.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
 import { touchTopicFocusLease } from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
@@ -35,12 +37,14 @@ import { handleWorkerTurnSettledOp } from "./workflow-runner.js";
 export * from "./desk-types.js";
 
 export interface DeskCoordinatorDomainStores {
+  readonly snapshots?: SnapshotStore;
+  readonly workflows?: WorkflowStore;
   readonly memory?: MemoryStore;
   readonly schedules?: ScheduleStore;
 }
 
 export class DeskCoordinator {
-  readonly store: DeskStore;
+  readonly store: SessionStore;
   readonly events = new DeskEventBus();
   readonly ctx: DeskRuntimeContext & {
     readonly workspaceHooks?: VerifyGateWorkspaceHooks | undefined;
@@ -64,7 +68,7 @@ export class DeskCoordinator {
     private readonly attachments?: { has(sha256: string): boolean },
     domainStores?: DeskCoordinatorDomainStores,
   ) {
-    this.store = new DeskStore(db, traceDir, env);
+    this.store = new SessionStore(db, traceDir, env);
     const resolvedSkills = skillSessions ?? createInMemorySkillAssignmentTracker();
     this.ctx = {
       store: this.store,
@@ -78,6 +82,8 @@ export class DeskCoordinator {
       ...(workspaceHooks ? { workspaceHooks } : {}),
       ...(attachments ? { attachments } : {}),
       skillSessions: resolvedSkills,
+      ...(domainStores?.snapshots ? { snapshots: domainStores.snapshots } : {}),
+      ...(domainStores?.workflows ? { workflows: domainStores.workflows } : {}),
       ...(domainStores?.memory ? { memory: domainStores.memory } : {}),
       ...(domainStores?.schedules ? { schedules: domainStores.schedules } : {}),
       createTopic: (input) => this.createTopic(input),

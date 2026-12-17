@@ -3,8 +3,8 @@ import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { deskContextTelemetrySchema } from "../contracts/workspace-schemas.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
-import { openDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import { SessionStore } from "../state/session-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import { TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
 
@@ -12,7 +12,7 @@ describe("context-telemetry additive budget & role breakdown invariants", () => 
   it("enforces 128k token conservation, peers=0 toggle, secretary 15+2 toolset, scoped topic rules, worker cachedPrefixTokens, subagents XML breakdown, and peerSessions", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       store.ensureSecretarySession();
       const env: NodeJS.ProcessEnv = {
         OPENAI_MODEL: "telemetry-fixture-model",

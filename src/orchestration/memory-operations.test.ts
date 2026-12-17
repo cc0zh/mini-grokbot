@@ -18,8 +18,8 @@ const MEMORY_POLICY_VIEW = createToolPolicyRegistryView([
 
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../runtime/desk-context.js";
-import { openDatabase } from "../state/db.js";
 import { getMemoryStore } from "../state/memory.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";
 import {
   createMemoryOp,

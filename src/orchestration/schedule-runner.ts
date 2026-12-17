@@ -9,7 +9,6 @@ import {
   type ScheduleAttentionPayload,
   SchedulePolicy,
 } from "../governance/execution-policies.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { MemoryStore } from "../state/memory.js";
 import { getScheduleStore } from "../state/schedule-store.js";
 import type { SessionStore } from "../state/session-store.js";
@@ -107,7 +106,7 @@ function computeScheduleWorkspaceDigest(workspacePath: string | null | undefined
 }
 
 export function buildScheduleDigestInput(
-  store: DeskStore,
+  store: SessionStore,
   schedule: Schedule,
   externalDigests?: ScheduleDigestMap | null,
   memory?: MemoryStore,
@@ -145,7 +144,7 @@ export function buildScheduleDigestInput(
 
 export async function probeScheduleExternalDigestsSafe(
   externalProbe: ScheduleProbeLike | undefined,
-  store: DeskStore,
+  store: SessionStore,
   schedule: Schedule,
 ): Promise<ScheduleDigestMap | undefined> {
   if (!externalProbe) return undefined;
@@ -223,7 +222,7 @@ export function manageSchedule(store: SessionStore, command: ManageScheduleComma
 }
 
 export function evaluateSchedule(
-  store: DeskStore,
+  store: SessionStore,
   input: EvaluateScheduleInput,
 ): ScheduleEvaluationResult {
   return store.transaction(() => {
@@ -291,7 +290,7 @@ export function evaluateSchedule(
 }
 
 function executeScheduleFireInTx(params: {
-  store: DeskStore;
+  store: SessionStore;
   schedule: Schedule;
   autoDispatch: boolean;
   input: EvaluateScheduleInput;
@@ -467,7 +466,7 @@ export function deleteScheduleOp(
 }
 
 export function runScheduleNowOp(
-  store: DeskStore,
+  store: SessionStore,
   emitUpdate: ScheduleEmitFn,
   evaluateWithLease: (
     input: EvaluateScheduleInput,
@@ -539,7 +538,7 @@ export function runScheduleNowOp(
 }
 
 export function evaluateScheduleWithLease(
-  store: DeskStore,
+  store: SessionStore,
   input: EvaluateScheduleInput,
   nowMs = Date.now(),
 ):

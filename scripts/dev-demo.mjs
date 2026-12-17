@@ -42,7 +42,11 @@ if (resetDb) {
   console.log(`[dev:demo] Reset demo database: ${dbPath}`);
 }
 
-const { openDatabase } = await import("../dist/state/db.js");
+await import("../dist/state/memory.js");
+await import("../dist/state/schedule-store.js");
+await import("../dist/state/snapshot-store.js");
+await import("../dist/state/workflow-store.js");
+const { openDatabase } = await import("../dist/state/sqlite-executor.js");
 const { SessionStore } = await import("../dist/state/session-store.js");
 const { CAPABILITY_PACK_IDS } = await import("../dist/contracts/agent-primitives.js");
 

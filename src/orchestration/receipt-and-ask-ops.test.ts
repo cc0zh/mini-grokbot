@@ -20,6 +20,7 @@ import {
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
+import { isNoticeTargetClaimable } from "./control-role-spec.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
@@ -1054,6 +1055,6 @@ describe("receipt-and-ask-ops >64KB spill replay, <stale-reads>, Secretary ask r
         .slice(previousRelays)
         .map((r) => r.status),
     ).toEqual(["canceled"]);
-    expect(fx.store.isNoticeTargetClaimable(w3.id)).toBe(true);
+    expect(isNoticeTargetClaimable(fx.store, w3.id)).toBe(true);
   });
 });

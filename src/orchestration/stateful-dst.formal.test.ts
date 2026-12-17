@@ -17,11 +17,15 @@ import { DispatchPolicy } from "../governance/execution-policies.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
 import {
   applyPreparedRewindFs,
+  commitPreparedCheckpoint,
+  deleteRewindJournal,
   prepareCheckpointDiffAssets,
   prepareCheckpointRewind,
+  recordRewindJournal,
+  rollForwardRewindJournals,
 } from "../state/checkpoints.js";
-import { openDatabase, type SqliteDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import { SessionStore } from "../state/session-store.js";
+import { openDatabase, type SqliteDatabase } from "../state/sqlite-executor.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { dispatchWorker, recordWorkerReceipt, stopWorkerOp } from "./desk-actions.js";
 import { DeskEventBus } from "./desk-events.js";
@@ -102,7 +106,7 @@ interface SimulatedFiber extends TurnAdmittedInfo {
 }
 
 function createDstContext(
-  store: DeskStore,
+  store: SessionStore,
   dir: string,
   liveHandles: LiveHandleRegistry,
   events: DeskEventBus,
@@ -174,7 +178,7 @@ function createDstContext(
 
 function assertStepSafetyInvariants(params: {
   db: SqliteDatabase;
-  store: DeskStore;
+  store: SessionStore;
   wsDir: string;
   trackedThreads: Set<string>;
   maxEpochSeen: Map<string, number>;
@@ -342,7 +346,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
           const wsDir = join(dir, "ws");
           mkdirSync(wsDir, { recursive: true });
           const db = openDatabase(IS_FORMAL_FULL ? join(dir, "dst.sqlite") : ":memory:");
-          const store = new DeskStore(db);
+          const store = new SessionStore(db);
           store.ensureSecretarySession();
 
           const liveHandles = new LiveHandleRegistry();
@@ -385,7 +389,8 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
 
           writeFileSync(join(wsDir, "seed.txt"), "baseline-v0", "utf8");
           expectedWorkspaceFiles.set("seed.txt", "baseline-v0");
-          const initCp = store.checkpoints.commitPrepared(
+          const initCp = commitPreparedCheckpoint(
+            db,
             prepareCheckpointDiffAssets({
               topicId: topicAuto.id,
               workspacePath: wsDir,
@@ -846,7 +851,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
 
               case "checkpoint_and_rewind": {
                 if (pendingCrashRewind.active && pendingCrashRewind.targetFiles) {
-                  const rolled = store.checkpoints.rollForwardRewindJournals();
+                  const rolled = rollForwardRewindJournals(db);
                   assert(rolled >= 1);
                   expectedWorkspaceFiles.clear();
                   for (const [k, v] of pendingCrashRewind.targetFiles.entries()) {
@@ -870,7 +875,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                   kind: "manual",
                   intentSummary: `cp-${step.nonce}`,
                 });
-                const cp = store.checkpoints.commitPrepared(preparedCp);
+                const cp = commitPreparedCheckpoint(db, preparedCp);
                 checkpoints.push({ cp, snapshot: new Map(expectedWorkspaceFiles) });
 
                 if (checkpoints.length >= 2 && step.alt) {
@@ -885,7 +890,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                   );
                   if (!prep.ok) break;
                   const journalId = `rj-${step.nonce}`;
-                  store.checkpoints.recordRewindJournal({
+                  recordRewindJournal(db, {
                     id: journalId,
                     topicId: topicAuto.id,
                     checkpointId: targetEntry.cp.id,
@@ -908,7 +913,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
                     pendingCrashRewind.targetFiles = new Map(targetEntry.snapshot);
                   } else {
                     applyPreparedRewindFs(prep.plan);
-                    store.checkpoints.deleteRewindJournal(journalId);
+                    deleteRewindJournal(db, journalId);
                     expectedWorkspaceFiles.clear();
                     for (const [k, v] of targetEntry.snapshot.entries()) {
                       expectedWorkspaceFiles.set(k, v);
@@ -1021,7 +1026,7 @@ describe("Stateful Deterministic Simulation Testing (DST) concurrency, fencing, 
             }
           }
           assert.equal(
-            store.checkpoints.rollForwardRewindJournals(),
+            rollForwardRewindJournals(db),
             0,
             "[L1] zero uncommitted rewind journals may remain at quiescence",
           );

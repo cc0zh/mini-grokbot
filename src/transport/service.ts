@@ -76,10 +76,12 @@ import { createSkillRuntime } from "../runtime/skill-loader.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../runtime/tools/registry.js";
 import type { WebCapabilityProviderOptions } from "../runtime/web-capabilities.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
-import { openDatabase, type SqliteDatabase } from "../state/db.js";
 import { getMemoryStore } from "../state/memory.js";
 import { getScheduleStore } from "../state/schedule-store.js";
+import { getSnapshotStore } from "../state/snapshot-store.js";
+import { openDatabase, type SqliteDatabase } from "../state/sqlite-executor.js";
 import { resolveTraceDir } from "../state/trace-store.js";
+import { getWorkflowStore } from "../state/workflow-store.js";
 import { browseLocalDirectories, isSafeWorkspaceRootPath } from "../state/workspace-browse.js";
 import {
   listWorkspaceTree,
@@ -88,18 +90,36 @@ import {
   resolveSafeWorkspacePath,
 } from "../state/workspace-fs.js";
 import { registerAttachmentRoutes } from "./attachment-routes.js";
-import {
-  createWorkspaceHooks,
-  openInOsApp,
-  parseRoundTripJsonBody,
-  resolveConfiguredExternalProbe,
-} from "./service-helpers.js";
+import { createWorkspaceHooks, openInOsApp, parseRoundTripJsonBody } from "./service-helpers.js";
 
 export {
   createHttpScheduleExternalProbe,
   type HttpScheduleExternalProbeOptions,
   type WebCapabilityProviderOptions,
 };
+
+function resolveConfiguredExternalProbe(
+  env: NodeJS.ProcessEnv,
+  externalProbe?: ScheduleExternalProbePort,
+  externalProbeOptions?: HttpScheduleExternalProbeOptions,
+): ScheduleExternalProbePort | undefined {
+  if (externalProbe) return externalProbe;
+  if (externalProbeOptions) return createHttpScheduleExternalProbe(externalProbeOptions);
+  const rawUrls = env.DESK_SCHEDULE_PROBE_URLS?.trim() ?? "";
+  const enabledByEnv = env.DESK_ENABLE_HTTP_EXTERNAL_PROBE?.trim() === "1";
+  if (!rawUrls && !enabledByEnv) return undefined;
+  const urls = rawUrls
+    ? rawUrls
+        .split(/[\s,]+/)
+        .map((u) => u.trim())
+        .filter(Boolean)
+    : undefined;
+  const parsedTimeout = Number.parseInt(env.DESK_SCHEDULE_PROBE_TIMEOUT_MS?.trim() ?? "", 10);
+  return createHttpScheduleExternalProbe({
+    ...(urls?.length ? { urls } : {}),
+    ...(Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? { timeoutMs: parsedTimeout } : {}),
+  });
+}
 
 const digest = (token: string) => createHash("sha256").update(token).digest();
 
@@ -197,6 +217,8 @@ export function createService({
       externalProbe,
       externalProbeOptions,
     );
+    const snapshots = getSnapshotStore(db, effectiveTraceDir ?? defaultWorkspacesDir);
+    const workflows = getWorkflowStore(db);
     const memory = getMemoryStore(db);
     const schedules = getScheduleStore(db);
     desk = new DeskCoordinator(
@@ -209,7 +231,7 @@ export function createService({
       workspaceHooks,
       new SkillSessionManager(skillRuntime),
       attachmentCas,
-      { memory, schedules },
+      { snapshots, workflows, memory, schedules },
     );
     scheduleRunner = new ScheduleRunner({
       pollIntervalMs: parsePositiveIntEnv(env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
@@ -470,7 +492,7 @@ export function createService({
           400,
         );
       }
-      const res = getSnapshotFileDiffOp(desk.store, {
+      const res = getSnapshotFileDiffOp(desk.ctx, {
         topicId,
         snapshotId,
         path: c.req.query("path") ?? "",

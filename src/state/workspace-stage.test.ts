@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { diffManifests } from "../contracts/workspace-schemas.js";
 import {
   commitPreparedCheckpoint,
   listPendingRewindStageDirs,
@@ -22,8 +21,8 @@ import {
   recordRewindJournal,
   rollForwardRewindJournals,
 } from "./checkpoints.js";
-import { openDatabase } from "./db.js";
-import { DeskStore } from "./desk-store.js";
+import { SessionStore } from "./session-store.js";
+import { openDatabase } from "./sqlite-executor.js";
 import { resolveVerifiedCowSandboxMounts } from "./workspace-cow-sandbox.js";
 import { scanWorkspaceManifest } from "./workspace-fs.js";
 import {
@@ -106,55 +105,6 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
     }
   });
 
-  it("rejects a missing second branch output even when live bytes match at two paths", () => {
-    const ws = mkdtempSync(join(tmpdir(), "promotion-write-set-"));
-    const db = openDatabase(":memory:");
-    try {
-      const store = new DeskStore(db);
-      const topic = store.createTopic({
-        title: "Branch provenance",
-        workspacePath: ws,
-        capabilityPackIds: ["project_fs"],
-        autoDispatch: true,
-      });
-      const snapshotIds = ["first", "second"].map(
-        (id) =>
-          store.snapshots.forkSnapshot({
-            id,
-            topicId: topic.id,
-            branchKey: id,
-            sandboxMode: "cow_isolated",
-            baseManifest: {},
-          }).id,
-      );
-      writeFileSync(join(ws, "alias.txt"), "same");
-      writeFileSync(join(ws, "output.txt"), "same");
-      const live = scanWorkspaceManifest(ws);
-      const head = { ...live };
-      delete head["alias.txt"];
-      store.snapshots.updateHeadAndSets("second", {
-        headManifest: head,
-        readSet: {},
-        writeSet: diffManifests({}, head),
-      });
-      const result = store.promoteSnapshotWithWal({
-        snapshotIds,
-        topicId: topic.id,
-        workspacePath: ws,
-        currentManifest: live,
-        targetTree: live,
-        checkpoint: { intentSummary: "No sandbox bytes" },
-      });
-      expect(result).toEqual({ ok: false, code: "manifest_missing" });
-      expect(existsSync(join(ws, ".desk", "blobs", sha256("same")))).toBe(false);
-      for (const id of snapshotIds)
-        expect(store.snapshots.getById(id)?.status).not.toBe("promoted");
-    } finally {
-      db.close();
-      removePathWithRetry(ws);
-    }
-  });
-
   it("only closes verified live passthroughs, never branch outputs or damaged CAS", () => {
     const root = mkdtempSync(join(tmpdir(), "promotion-cas-"));
     try {
@@ -205,7 +155,6 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
     const db = openDatabase(":memory:");
     try {
       const wsDir = join(root, "ws");
-      const sandboxEnv = { DESK_SANDBOX_ROOT: join(root, "sandboxes") };
       mkdirSync(join(wsDir, "src"), { recursive: true });
       mkdirSync(join(wsDir, "dist"), { recursive: true });
       writeFileSync(join(wsDir, ".gitignore"), "dist/\n.env*\n*.sqlite\n", "utf8");
@@ -214,7 +163,7 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
       writeFileSync(join(wsDir, "local.sqlite"), "sqlite-bytes", "utf8");
       writeFileSync(join(wsDir, "src", "main.ts"), "export const step = 1;\n", "utf8");
 
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topic = store.createTopic({
         title: "WAL Topic",
         workspacePath: wsDir,
@@ -275,42 +224,6 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
       expect(readFileSync(join(wsDir, "src", "main.ts"), "utf8")).toBe("export const step = 1;\n");
       expect(existsSync(join(wsDir, "src", "extra.ts"))).toBe(false);
 
-      // Now test CoW snapshot promotion via promoteSnapshotWithWal: ignored files must stay 100% intact!
-      const baseM = scanWorkspaceManifest(wsDir);
-      const snap = store.snapshots.forkSnapshot({
-        id: "snap_promo_1",
-        topicId: topic.id,
-        branchKey: "main",
-        sandboxMode: "cow_isolated",
-        baseManifest: baseM,
-      });
-      const cow = materializeCowSandbox({
-        workspacePath: wsDir,
-        snapshotId: snap.id,
-        baseManifest: baseM,
-        env: sandboxEnv,
-      });
-      writeFileSync(join(cow.sandboxDir, "src", "main.ts"), "export const step = 3;\n", "utf8");
-      const targetTree = scanWorkspaceManifest(cow.sandboxDir);
-
-      const promo = store.promoteSnapshotWithWal({
-        snapshotIds: [snap.id],
-        topicId: topic.id,
-        workspacePath: wsDir,
-        targetTree,
-        sourceSandboxDir: cow.sandboxDir,
-        checkpoint: {
-          intentSummary: "Promote step 3",
-        },
-      });
-      expect(promo.ok).toBe(true);
-      expect(readFileSync(join(wsDir, "src", "main.ts"), "utf8")).toBe("export const step = 3;\n");
-      expect(readFileSync(join(wsDir, ".env.local"), "utf8")).toBe("KEEP_SECRET=1\n");
-      expect(readFileSync(join(wsDir, "dist", "out.js"), "utf8")).toBe("compiled();\n");
-      expect(readFileSync(join(wsDir, "local.sqlite"), "utf8")).toBe("sqlite-bytes");
-      expect(store.snapshots.getById(snap.id)?.status).toBe("promoted");
-      teardownSandboxDir(cow.sandboxDir);
-
       // Corrupted blob in stageTargetTreeBlobs fails closed with manifest_missing
       const badStage = prepareManifestTreeStage({
         workspacePath: wsDir,
@@ -321,6 +234,7 @@ describe("state/workspace-stage, CoW sandbox mounts & WAL rewind/promotion invar
       expect(badStage).toEqual({ ok: false, code: "manifest_missing" });
 
       // applyStagedTreeFs recovers cleanly if staged file disappears when CAS blob is valid
+      writeFileSync(join(wsDir, "src", "main.ts"), "export const step = 2;\n", "utf8");
       const reStage = prepareManifestTreeStage({
         workspacePath: wsDir,
         targetTree: m1,

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { type DeskQueuedUpdate, workerReceiptSchema } from "../contracts/domain.js";
+import { listPendingRewindStageDirs, rollForwardRewindJournals } from "../state/checkpoints.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
 import { applyWorkerLifecycleInTx, reconcileStartupControlPlaneInTx } from "./worker-lifecycle.js";
@@ -42,7 +43,11 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
   let workflowSandboxDirs: string[] = [];
   ctx.store.transaction(() => {
     reconcileStartupControlPlaneInTx(ctx.store);
-    const wfReconciled = reconcileRunningWorkflowsOnStartupInTx(ctx.store);
+    const wfReconciled = reconcileRunningWorkflowsOnStartupInTx(
+      ctx.store,
+      ctx.workflows,
+      ctx.snapshots,
+    );
     workflowSandboxDirs = wfReconciled.sandboxDirs;
     workspacePaths = ctx.store.listTopics().map((t) => t.workspacePath);
     const orphans = ctx.store
@@ -92,11 +97,9 @@ export function reconcileOrphansOnStartupOp(ctx: DeskRuntimeContext): void {
       });
     }
   });
-  ctx.store.checkpoints.rollForwardRewindJournals();
+  rollForwardRewindJournals(ctx.store.executor.db);
   const pendingStageDirs = new Set(
-    ctx.store.checkpoints
-      .listPendingRewindStageDirs()
-      .map((dir) => normalizeStagePathForCompare(dir)),
+    listPendingRewindStageDirs(ctx.store.executor.db).map(normalizeStagePathForCompare),
   );
   cleanupOrphanRewindStages(workspacePaths, pendingStageDirs);
   teardownSandboxDirsSafe(workflowSandboxDirs);

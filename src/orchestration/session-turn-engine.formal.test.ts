@@ -7,7 +7,8 @@ import type {
   AgentTurnExecutionResult,
 } from "../contracts/driver-port.js";
 import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
-import { openDatabase } from "../state/db.js";
+import { openDatabase } from "../state/sqlite-executor.js";
+import { isNoticeTargetClaimable } from "./control-role-spec.js";
 import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import { createCoworkerSessionOp } from "./project-operations.js";
@@ -664,7 +665,7 @@ async function runReplaySession(
         const parentNotices = desk.store.mailbox.listParentNotices();
         const claimableWakeNoticeCount = parentNotices.filter((n) => {
           const target = desk.store.sessions.resolveLiveTargetSessionId(n.update.targetSessionId);
-          return n.wake && desk.store.isNoticeTargetClaimable(target);
+          return n.wake && isNoticeTargetClaimable(desk.store, target);
         }).length;
         return { allWorkers, threads, parentNotices, claimableWakeNoticeCount };
       }, "BEGIN");

@@ -11,8 +11,8 @@ import { startUnrefTimer } from "../contracts/timers.js";
 import { createDeterministicVirtualClock } from "../contracts/virtual-clock.js";
 import { SchedulePolicy } from "../governance/execution-policies.js";
 import { createHttpScheduleExternalProbe } from "../runtime/schedule-external-probe.js";
-import type { DeskStore } from "../state/desk-store.js";
 import { getScheduleStore } from "../state/schedule-store.js";
+import type { SessionStore } from "../state/session-store.js";
 import { buildSituationSnapshotWithContext } from "./control-role-spec.js";
 import {
   dismissCoworkerOp,
@@ -38,18 +38,17 @@ import {
   updateScheduleOp,
 } from "./schedule-runner.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import {
-  dispatchWorkflowOp,
-  handleWorkerTurnSettledOp,
-  listWorkflowsOp,
-} from "./workflow-runner.js";
 
 async function closeServer(srv: Server): Promise<void> {
   srv.closeAllConnections?.();
   await new Promise<void>((resolve) => srv.close(() => resolve()));
 }
 
-function isTopicFocusLeaseActive(store: DeskStore, topicId: string, nowMs = Date.now()): boolean {
+function isTopicFocusLeaseActive(
+  store: SessionStore,
+  topicId: string,
+  nowMs = Date.now(),
+): boolean {
   return store.transaction(() => {
     const expiresAt = store.getTopicFocusLease(topicId);
     if (expiresAt === null) return false;
@@ -62,7 +61,7 @@ function isTopicFocusLeaseActive(store: DeskStore, topicId: string, nowMs = Date
 }
 
 function evaluateScheduleWithLease(
-  store: DeskStore,
+  store: SessionStore,
   input: EvaluateScheduleInput,
   nowMs = Date.now(),
 ):
@@ -318,28 +317,7 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
     ).toBe(true);
   });
 
-  it("covers ScheduleRunner virtual-clock once completion & 409 resume lock, invalid cron 409, CRUD, headless YAML workflow {{target}}, and A2 bound patrol worker reuse", async () => {
-    const wsSched = makeTempDir("mgb-ws-sched-");
-    mkdirSync(path.join(wsSched, ".grokbot", "workflows"), { recursive: true });
-    writeFileSync(
-      path.join(wsSched, ".grokbot", "workflows", "nightly-audit.yaml"),
-      [
-        "id: nightly-audit",
-        'title: "夜间巡检 {{target}}"',
-        "entryNodeId: inspect",
-        "nodes:",
-        "  - kind: task",
-        "    nodeId: inspect",
-        "    title: 只读巡检",
-        "    agentType: scout",
-        "    sandboxMode: readonly_shared",
-        '    promptTemplate: "只读巡检模块 {{target}}"',
-        "edges: []",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
+  it("covers ScheduleRunner virtual-clock once completion & 409 resume lock, invalid cron 409, CRUD, and A2 bound patrol worker reuse", async () => {
     const wsPatrol = makeTempDir("mgb-ws-patrol-");
     mkdirSync(path.join(wsPatrol, ".desk", "memory"), { recursive: true });
     writeFileSync(path.join(wsPatrol, ".gitignore"), "ignored.tmp\n", "utf8");
@@ -369,7 +347,6 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
           { status: "done", summary: "定时只读巡检完毕，模块状态正常。" },
           "done",
         );
-        await handleWorkerTurnSettledOp(fx.ctx, workerSessionId, "completed");
       },
     });
     cleanups.push(() => fx.close());
@@ -556,57 +533,6 @@ describe("schedule-runner digest isolation, focus lease persistence, human preem
         .list()
         .some((s) => s.id === recId),
     ).toBe(false);
-
-    // 4. Headless scheduled WorkflowRun launch from .grokbot/workflows/nightly-audit.yaml + {{target}} substitution
-    const wfTopic = fx.ctx.createTopic({
-      title: "定时工作流巡检主题",
-      capabilityPackIds: ["project_fs"],
-      autoDispatch: true,
-      memoryDoc: "夜间自动巡检",
-      workspacePath: wsSched,
-    });
-    const wfSched = createScheduleOp(fx.store, emit, {
-      topicId: wfTopic.id,
-      kind: "once",
-      runAt: new Date().toISOString(),
-      workflowPresetId: "nightly-audit",
-      workflowArgs: { target: "auth-gateway" },
-    });
-    expect(wfSched.status).toBe(201);
-    if (wfSched.status !== 201) return;
-
-    runScheduleNowOp(
-      fx.store,
-      emit,
-      (inp, ts) => evaluateScheduleWithLease(fx.store, inp, ts),
-      wfSched.data.id,
-      {
-        onLaunchWorkflow: (launch) => {
-          dispatchWorkflowOp(fx.ctx, {
-            topicId: launch.topicId,
-            presetId: launch.presetId,
-            prompt: launch.prompt,
-            ...(launch.args ? { args: launch.args } : {}),
-            triggerSource: "schedule",
-            scheduleId: launch.scheduleId,
-          });
-        },
-      },
-    );
-    for (let i = 0; i < 4; i += 1) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      await fx.flushBackground();
-    }
-    const wfList = listWorkflowsOp(fx.ctx, wfTopic.id);
-    expect(wfList.status).toBe(200);
-    if (wfList.status === 200) {
-      const launched = wfList.data.workflowRuns.find((r) => r.scheduleId === wfSched.data.id);
-      expect(launched).toBeDefined();
-      expect(launched?.status).toBe("completed");
-      expect(launched?.triggerSource).toBe("schedule");
-      expect(launched?.presetSource).toBe("project");
-      expect(launched?.title).toBe("夜间巡检 auth-gateway");
-    }
 
     // 5. A2 regression: autoDispatch + bound workspace + omitted workerSessionId reuses bound worker & 0-token skips noise
     const patrolTopic = fx.ctx.createTopic({

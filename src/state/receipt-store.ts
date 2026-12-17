@@ -14,7 +14,12 @@ import type {
   ToolReceiptRecord,
   ToolReceiptReplayRow,
 } from "../contracts/receipt-schemas.js";
-import { isFileReadTool, isFileTargetTool, isMultiFileReadTool } from "../contracts/tool-spec.js";
+import {
+  isFileReadTool,
+  isFileTargetTool,
+  isMultiFileReadTool,
+  isTreeHashExecTool,
+} from "../contracts/tool-spec.js";
 import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import type {
   DeskTurnToolReceipt,
@@ -788,5 +793,31 @@ export const ReceiptStore = Object.freeze({
       idleMs: Number.isFinite(lastActiveMs) ? Math.max(0, nowMs - lastActiveMs) : 0,
       anomalies: detectAnomalies(allReceipts),
     };
+  },
+
+  listExecReceiptsForThread(db: DatabaseSync, threadId: string, turnStartIso?: string) {
+    const hasStart = Boolean(turnStartIso && turnStartIso.length > 0);
+    const sql = `SELECT receipt_id, tool_name, ok, args_summary, args_json, file_sha256, output_blob_id, created_at
+      FROM tool_receipts WHERE thread_id = ?${hasStart ? " AND created_at >= ?" : ""}
+      ORDER BY created_at DESC, seq DESC`;
+    const rows = hasStart
+      ? stmt(db, sql).all(threadId, turnStartIso as string)
+      : stmt(db, sql).all(threadId);
+    return rows
+      .filter((row) => isTreeHashExecTool(String(row.tool_name)))
+      .map((row) => {
+        const receiptId = String(row.receipt_id);
+        return {
+          id: receiptId,
+          receiptId,
+          toolName: String(row.tool_name),
+          ok: Number(row.ok) === 1,
+          commandSummary: decodeText(row.args_summary as SQLOutputValue | undefined),
+          argsJson: String(row.args_json ?? "{}"),
+          fileSha256: String(row.file_sha256 ?? ""),
+          outputBlobId: String(row.output_blob_id ?? ""),
+          createdAt: String(row.created_at),
+        };
+      });
   },
 });

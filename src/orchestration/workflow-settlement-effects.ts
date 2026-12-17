@@ -7,7 +7,9 @@ import type {
 } from "../contracts/workflow-schemas.js";
 import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { WorkflowKernel } from "../governance/workflow-kernel.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
   mergeSnapshotsOp,
@@ -16,12 +18,22 @@ import {
   teardownSandboxDirsSafe,
 } from "./snapshot-operations.js";
 
-export function collectRunSnapshotIds(store: DeskStore, run: WorkflowRunRecord): string[] {
+export function requireWorkflows(ctx: DeskRuntimeContext): WorkflowStore {
+  if (!ctx.workflows) {
+    throw new Error("WorkflowStore is not mounted on DeskRuntimeContext");
+  }
+  return ctx.workflows;
+}
+
+export function collectRunSnapshotIds(
+  snapshots: SnapshotStore | undefined,
+  run: WorkflowRunRecord,
+): string[] {
   const ids = new Set<string>([run.rootSnapshotId]);
-  for (const snap of store.snapshots.listByTopic(run.topicId, {
+  for (const snap of snapshots?.listByTopic(run.topicId, {
     workflowRunId: run.id,
     limit: 200,
-  })) {
+  }) ?? []) {
     ids.add(snap.id);
   }
   const stateSnaps = Object.values(run.nodeStates)
@@ -43,11 +55,13 @@ export function dropRunSnapshots(
   run: WorkflowRunRecord,
   excludeIds: ReadonlySet<string> = new Set(),
 ): void {
-  const ids = collectRunSnapshotIds(ctx.store, run).filter((id) => !excludeIds.has(id));
+  const snapshots = ctx.snapshots;
+  if (!snapshots) return;
+  const ids = collectRunSnapshotIds(snapshots, run).filter((id) => !excludeIds.has(id));
   const sandboxDirs: string[] = [];
   ctx.store.transaction(() => {
     for (const sid of ids) {
-      const res = ctx.store.dropSnapshotSubtreeInTx(sid, { scopeWorkflowRunId: run.id });
+      const res = snapshots.dropSubtreeInTx(sid, { scopeWorkflowRunId: run.id });
       sandboxDirs.push(...res.sandboxDirs);
     }
   });
@@ -55,7 +69,7 @@ export function dropRunSnapshots(
 }
 
 export function resolveWorkflowAttentionInTx(
-  store: DeskStore,
+  store: SessionStore,
   topicId: string,
   runId: string,
   decision: "dismissed" | "resolved",
@@ -89,7 +103,7 @@ export function deliverWorkflowBoundaryNotice(
   },
 ): void {
   const loaded = ctx.store.transaction(() => {
-    const latest = ctx.store.workflows.getById(runId);
+    const latest = requireWorkflows(ctx).getById(runId);
     if (!latest || latest.stoppedByUser) return null;
     return {
       run: latest,
@@ -117,7 +131,7 @@ export function deliverWorkflowBoundaryNotice(
 
 function summarizeCompletedWorkflowReport(ctx: DeskRuntimeContext, run: WorkflowRunRecord): string {
   return ctx.store.transaction(() => {
-    const latest = ctx.store.workflows.getById(run.id) ?? run;
+    const latest = requireWorkflows(ctx).getById(run.id) ?? run;
     const passed = Object.values(latest.nodeStates).filter((ns) => ns.status === "passed");
     const summaries = passed
       .map((ns) => {
@@ -219,7 +233,7 @@ export function applyJoinDecision(
   if (decision.decision === "silent_drop") {
     releaseRunController(ctx, run.id);
     ctx.store.transaction(() => {
-      ctx.store.workflows.saveTransition({
+      requireWorkflows(ctx).saveTransition({
         runId: run.id,
         nodeStates: makePatchedJoinStates(run, joinNode, "dropped", nowIso),
         status: "dropped",
@@ -233,7 +247,7 @@ export function applyJoinDecision(
   if (decision.decision === "suspend_human_compare") {
     releaseRunController(ctx, run.id);
     ctx.store.transaction(() => {
-      ctx.store.workflows.saveTransition({
+      requireWorkflows(ctx).saveTransition({
         runId: run.id,
         nodeStates: makePatchedJoinStates(run, joinNode, "waiting_human", nowIso),
         status: "waiting_human",
@@ -272,7 +286,7 @@ export function applyJoinDecision(
     }
     releaseRunController(ctx, run.id);
     ctx.store.transaction(() => {
-      ctx.store.workflows.saveTransition({
+      requireWorkflows(ctx).saveTransition({
         runId: run.id,
         nodeStates: makePatchedJoinStates(run, joinNode, "passed", nowIso),
         status: "completed",
@@ -320,7 +334,7 @@ export function applyJoinDecision(
     nowIso,
   });
   ctx.store.transaction(() => {
-    ctx.store.workflows.saveTransition({
+    requireWorkflows(ctx).saveTransition({
       runId: run.id,
       nodeStates: adv.nodeStates,
       edgeBounces: adv.edgeBounces,
@@ -343,7 +357,7 @@ function retainWinningSnapshotForHumanReview(
   releaseRunController(ctx, run.id);
   const nowIso = new Date().toISOString();
   ctx.store.transaction(() => {
-    ctx.store.workflows.saveTransition({
+    requireWorkflows(ctx).saveTransition({
       runId: run.id,
       status: "waiting_human",
       updatedAt: nowIso,
@@ -367,7 +381,7 @@ function resolveUnpromotedDirtySnapshot(
   const ref = refreshSnapshotStateOp(ctx, winningSnapshotId);
   const snap = ref.ok
     ? ref.snapshot
-    : ctx.store.transaction(() => ctx.store.snapshots.getById(winningSnapshotId), "BEGIN");
+    : ctx.store.transaction(() => ctx.snapshots?.getById(winningSnapshotId) ?? null, "BEGIN");
   if (snap?.status !== "active" || snap.sandboxMode !== "cow_isolated") return null;
   return snap.writeSet.length > 0 ? snap : null;
 }
@@ -395,7 +409,7 @@ export function finalizeRunStatusEffect(
   }
   releaseRunController(ctx, run.id);
   ctx.store.transaction(() => {
-    ctx.store.workflows.saveTransition({ runId: run.id, status });
+    requireWorkflows(ctx).saveTransition({ runId: run.id, status });
   });
   if (status !== "failed") {
     dropRunSnapshots(
@@ -432,7 +446,7 @@ export function applyAutoPromoteEffect(
   const ref = refreshSnapshotStateOp(ctx, snapshotId);
   const snap = ref.ok
     ? ref.snapshot
-    : ctx.store.transaction(() => ctx.store.snapshots.getById(snapshotId), "BEGIN");
+    : ctx.store.transaction(() => ctx.snapshots?.getById(snapshotId) ?? null, "BEGIN");
   if (!snap || snap.sandboxMode === "readonly_shared" || snap.writeSet.length === 0) {
     return true;
   }
@@ -442,7 +456,7 @@ export function applyAutoPromoteEffect(
   });
   if (promo.ok) {
     ctx.store.transaction(() => {
-      ctx.store.workflows.saveTransition({
+      requireWorkflows(ctx).saveTransition({
         runId: run.id,
         mergedCheckpointId: promo.checkpoint.id,
       });
