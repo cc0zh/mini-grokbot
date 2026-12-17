@@ -2,65 +2,14 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { deflateSync } from "node:zlib";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { MAX_IMAGE_RAW_BYTES } from "../../shared/attachment-schemas.js";
 import { httpEndpoints } from "../../shared/http.js";
 import { createAttachmentCasStore } from "../infra/attachment-cas.js";
+import { makeRealPng } from "../infra/png-fixture.js";
 import { MAX_IMAGE_BASE64_CHARS, registerAttachmentRoutes } from "./attachment-routes.js";
 import { parseRoundTripJsonBody, readProjectFileWithVision } from "./service-helpers.js";
-
-function makeRealPng(
-  width: number,
-  height: number,
-  rgb: readonly [number, number, number] = [24, 120, 216],
-): Buffer {
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  const rowBytes = 1 + width * 3;
-  const raw = Buffer.alloc(rowBytes * height, 0);
-  for (let y = 0; y < height; y += 1) {
-    const rowOff = y * rowBytes;
-    raw[rowOff] = 0;
-    for (let x = 0; x < width; x += 1) {
-      raw[rowOff + 1 + x * 3] = (rgb[0] + x) & 0xff;
-      raw[rowOff + 2 + x * 3] = (rgb[1] + y) & 0xff;
-      raw[rowOff + 3 + x * 3] = rgb[2] & 0xff;
-    }
-  }
-  const idat = deflateSync(raw);
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    crcTable[n] = c >>> 0;
-  }
-  const crc32 = (typeAndData: Buffer): number => {
-    let c = 0xffffffff;
-    for (let i = 0; i < typeAndData.length; i += 1) {
-      c = (crcTable[(c ^ (typeAndData[i] ?? 0)) & 0xff] ?? 0) ^ (c >>> 8);
-    }
-    return (c ^ 0xffffffff) >>> 0;
-  };
-  const chunk = (type: string, data: Buffer): Buffer => {
-    const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
-    const out = Buffer.alloc(8 + data.length + 4);
-    out.writeUInt32BE(data.length, 0);
-    td.copy(out, 4);
-    out.writeUInt32BE(crc32(td), 4 + td.length);
-    return out;
-  };
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", idat),
-    chunk("IEND", Buffer.alloc(0)),
-  ]);
-}
 
 function createNarrowAttachmentApp(token: string) {
   const digest = (t: string) => createHash("sha256").update(t).digest();
