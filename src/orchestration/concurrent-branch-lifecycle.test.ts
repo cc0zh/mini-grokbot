@@ -11,13 +11,15 @@ import type {
 import type { WorkflowRunSummary } from "../contracts/workflow-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { buildSituationXml } from "../runtime/desk-prompt-parts.js";
-import {
-  type ProjectToolRuntimeContext,
-  runEditProjectFileTool,
-  runListProjectFilesTool,
-  runReadProjectFileTool,
-  runWriteProjectFileTool,
-} from "../runtime/project-tools.js";
+import { TEST_DEFINED_TOOLS } from "../runtime/tool-test-fixture.js";
+import type { ProjectToolRuntimeContext } from "../runtime/tools/define-tool.js";
+
+const fxTool = (id: string) => {
+  const found = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === id);
+  if (!found) throw new Error(`Missing fixture tool: ${id}`);
+  return found;
+};
+
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
 import {
@@ -466,7 +468,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
           };
 
           // Seed main-workspace freshness receipt for doc.md ("base-v0\n")
-          const mainRead = await runReadProjectFileTool(toolCtx, { path: "doc.md" });
+          const mainRead = await fxTool("read_project_file").execute(toolCtx, { path: "doc.md" });
           desk.store.receipts.recordTurnExecutions({
             threadId: req.threadId,
             runId: req.runId,
@@ -485,17 +487,19 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
             ],
           });
 
-          const listSnapRes = await runListProjectFilesTool(toolCtx, { snapshotId: snapBId });
+          const listSnapRes = await fxTool("list_project_files").execute(toolCtx, {
+            snapshotId: snapBId,
+          });
           coworkerCrossBranchList = listSnapRes.details;
 
-          const readSnapOnly = await runReadProjectFileTool(toolCtx, {
+          const readSnapOnly = await fxTool("read_project_file").execute(toolCtx, {
             path: "b-only.md",
             snapshotId: snapBId,
           });
           coworkerCrossBranchRead = readSnapOnly.details;
 
           // Cross-branch read of doc.md (which has "gen1-B\n" in snapshot B!)
-          const readSnapDoc = await runReadProjectFileTool(toolCtx, {
+          const readSnapDoc = await fxTool("read_project_file").execute(toolCtx, {
             path: "doc.md",
             snapshotId: snapBId,
           });
@@ -520,13 +524,16 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
           try {
             // Freshness check on main-workspace doc.md MUST remain ok (not poisoned by snapshot B's read)!
             expect(toolSpec.checkFileWriteFreshness?.("doc.md")).toEqual({ ok: true });
-            const editRes = await runEditProjectFileTool(toolCtx, {
+            const editRes = await fxTool("edit_project_file").execute(toolCtx, {
               path: "doc.md",
               oldText: "base-v0",
               newText: "base-v0-checked",
             });
             expect(editRes.isError).toBe(false);
-            await runWriteProjectFileTool(toolCtx, { path: "doc.md", content: "base-v0\n" });
+            await fxTool("write_project_file").execute(toolCtx, {
+              path: "doc.md",
+              content: "base-v0\n",
+            });
             resolveFuseTurn?.();
             return makeOkResult("融合审阅完成");
           } catch (err) {

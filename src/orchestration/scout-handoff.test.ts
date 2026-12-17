@@ -248,6 +248,7 @@ import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { runProjectScript } from "../runtime/project-exec.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -823,9 +824,11 @@ describe("stage6 two-stage awaited subagent scout & Secretary scout -> general r
     let engine!: ReturnType<typeof createSessionTurnEngine>;
     const driver = createAgentTurnDriver({
       env,
-      capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-        fx.store.getTopicCapabilityPackIds(tid),
+      capabilityRegistry: createTopicCapabilityRegistry(
+        (tid) => fx.store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
       ),
+      tools: TEST_DEFINED_TOOLS,
       workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({

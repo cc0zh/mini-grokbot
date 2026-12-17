@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS, TESTER_DEFAULT_WRITE_SCOPE } from "../contracts/agent-primitives.js";
-import { getToolCatalogEntry } from "../contracts/tool-catalog.js";
+import { createToolPolicyRegistryView } from "../contracts/tool-spec.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import {
   computeToolErrorFingerprint,
@@ -13,16 +13,53 @@ import {
 } from "./tool-gate.js";
 import { WORKFLOW_PRESETS } from "./workflow-presets.js";
 
+const GATE_POLICY_VIEW = createToolPolicyRegistryView([
+  {
+    id: "write_project_file",
+    label: "write",
+    progressPhrase: "write",
+    risk: "write",
+    capabilityPack: "project_fs",
+    fileAccess: "write",
+    detailField: "path",
+    allowedAgentTypes: ["general", "worker", "tester"],
+    writeScopeGatedForAgentTypes: ["tester"],
+  },
+  {
+    id: "edit_project_file",
+    label: "edit",
+    progressPhrase: "edit",
+    risk: "write",
+    capabilityPack: "project_fs",
+    fileAccess: "write",
+    detailField: "path",
+    allowedAgentTypes: ["general", "worker", "tester"],
+    writeScopeGatedForAgentTypes: ["tester"],
+  },
+  {
+    id: "run_project_script",
+    label: "exec",
+    progressPhrase: "exec",
+    risk: "write",
+    capabilityPack: "project_exec",
+    scriptExecution: true,
+    allowedAgentTypes: ["general", "worker", "tester"],
+  },
+]);
+
 function riskFromCatalog(toolName: string): ToolRisk {
-  return getToolCatalogEntry(toolName)?.risk ?? "write";
+  return GATE_POLICY_VIEW.get(toolName)?.risk ?? "write";
 }
 
 function createMountedRegistry(topicId: string) {
-  return createTopicCapabilityRegistry((id) => (id === topicId ? [...CAPABILITY_PACK_IDS] : []));
+  return createTopicCapabilityRegistry(
+    (id) => (id === topicId ? [...CAPABILITY_PACK_IDS] : []),
+    GATE_POLICY_VIEW,
+  );
 }
 
 describe("tester writeScope & tdd-critic-loop co-located test alignment", () => {
-  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS], GATE_POLICY_VIEW);
 
   it("allows tester role to write co-located src/**/*.test.ts and scripts/verify/** while blocking production src/**/*.ts", () => {
     expect(TESTER_DEFAULT_WRITE_SCOPE).toContain("**/*.test.*");

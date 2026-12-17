@@ -1,5 +1,5 @@
 import { CAPABILITY_PACK_CATALOG } from "../contracts/agent-primitives.js";
-import { estimateTextTokens } from "../contracts/domain.js";
+import { estimateTextTokens, type Message } from "../contracts/domain.js";
 import type {
   CollectedSessionContextData,
   RawDispatcherContextData,
@@ -7,7 +7,6 @@ import type {
   RawWorkerContextData,
 } from "../contracts/driver-port.js";
 import type { MemoryItem } from "../contracts/memory-schemas.js";
-import { getToolCatalogEntry, SECRETARY_TOOL_IDS, type ToolId } from "../contracts/tool-catalog.js";
 import {
   type ContextPeerSession,
   type ContextSegment,
@@ -27,15 +26,13 @@ import {
   WORKER_SYSTEM_PROMPT,
 } from "./desk-prompt-parts.js";
 import { DEFAULT_CONTEXT_WINDOW } from "./model-config.js";
-import { getToolSchemaMeta } from "./tools.js";
+import { type DefinedTool, getToolSchemaMeta } from "./tools/define-tool.js";
 
 function resolveContextWindow(env: NodeJS.ProcessEnv): number {
   const raw = env.OPENAI_CONTEXT_WINDOW?.trim();
   if (raw && /^\d+$/.test(raw)) {
     const parsed = Number(raw);
-    if (Number.isSafeInteger(parsed) && parsed > 0) {
-      return parsed;
-    }
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
   }
   return DEFAULT_CONTEXT_WINDOW;
 }
@@ -66,9 +63,10 @@ function buildRuleDetails(
 }
 
 function buildToolBreakdown(
-  toolIds: readonly ToolId[],
+  toolIds: readonly string[],
   isWorker: boolean,
   registry: TopicCapabilityRegistry,
+  toolById: ReadonlyMap<string, DefinedTool>,
 ) {
   const controlDetails: ContextSegmentDetail[] = [];
   const capabilityDetails: ContextSegmentDetail[] = [];
@@ -77,70 +75,49 @@ function buildToolBreakdown(
   let capabilityTokens = 0;
 
   for (const id of toolIds) {
-    const meta = getToolSchemaMeta(id);
-    const payload = {
-      name: meta.name,
-      description: meta.description,
-      parameters: meta.parameters,
-    };
+    const defined = toolById.get(id);
+    const catalogMeta = defined?.descriptor ?? registry.policyView.get(id);
+    const meta = defined
+      ? getToolSchemaMeta(defined)
+      : {
+          name: id,
+          label: catalogMeta?.label ?? id,
+          description: "",
+          parameters: { type: "object", properties: {} },
+        };
+    const payload = { name: meta.name, description: meta.description, parameters: meta.parameters };
     toolPayloads.push(payload);
     const tokens = estimateTextTokens(JSON.stringify(payload));
-    const catalogMeta = getToolCatalogEntry(id);
     const isControl = isWorker
       ? catalogMeta?.capabilityPack === undefined
       : catalogMeta?.controlPlaneGroup === "control";
-
+    const label = `${meta.label} (${meta.name})`;
     if (isControl) {
       controlTokens += tokens;
-      controlDetails.push({
-        id,
-        label: `${meta.label} (${meta.name})`,
-        tokens,
-      });
+      controlDetails.push({ id, label, tokens });
     } else {
       capabilityTokens += tokens;
       const packId = registry.requiredPackForTool(id);
       capabilityDetails.push({
         id,
-        label: `${meta.label} (${meta.name})`,
+        label,
         meta: packId ? CAPABILITY_PACK_CATALOG[packId].label : (catalogMeta?.label ?? "共享能力"),
         tokens,
       });
     }
   }
-
-  return {
-    toolPayloads,
-    controlTokens,
-    controlDetails,
-    capabilityTokens,
-    capabilityDetails,
-  };
+  return { toolPayloads, controlTokens, controlDetails, capabilityTokens, capabilityDetails };
 }
 
-function computeDispatcherMetrics(
-  data: RawDispatcherContextData,
-  contextWindow: number,
-  registry: TopicCapabilityRegistry,
-) {
-  const systemPrompt = SECRETARY_SYSTEM_PROMPT;
-  const toolBreakdown = buildToolBreakdown(SECRETARY_TOOL_IDS, false, registry);
-  const situationRendered = buildSituationXml(data.situation);
-  const situationXml = situationRendered.xml;
-  const roleLabels = { user: "user", assistant: "secretary" };
-  const envelope = assemblePromptEnvelope({
-    systemPrompt,
-    tools: toolBreakdown.toolPayloads,
-    hardRules: data.hardRules,
-    includeRuleDetails: false,
-    ...(data.handoffSummary ? { handoffSummary: data.handoffSummary } : {}),
-    history: data.history,
-    roleLabels,
-    tailBlocks: [situationXml],
-    contextWindow,
-  });
-  const { hardRulesXml, handoffXml, trimmed } = envelope;
-
+function summarizeHistoryMessages(input: {
+  readonly retainedMessages: readonly Message[];
+  readonly historyOmitted: number;
+  readonly roleLabels: { user: string; assistant: string };
+  readonly userLabel: string;
+  readonly botLabel: string;
+  readonly trackDeskUpdates: boolean;
+  readonly handoffXml?: string;
+}) {
   let userMsgTokens = 0;
   let userMsgCount = 0;
   let botMsgTokens = 0;
@@ -149,10 +126,10 @@ function computeDispatcherMetrics(
   let updateMsgCount = 0;
   let lastLineTokens = 0;
 
-  for (const msg of trimmed.retainedMessages) {
-    const lineTokens = estimateTextTokens(`${formatHistoryMessageLine(msg, roleLabels)}\n`);
+  for (const msg of input.retainedMessages) {
+    const lineTokens = estimateTextTokens(`${formatHistoryMessageLine(msg, input.roleLabels)}\n`);
     lastLineTokens = lineTokens;
-    if (isDeskUpdateMessage(msg)) {
+    if (input.trackDeskUpdates && isDeskUpdateMessage(msg)) {
       updateMsgTokens += lineTokens;
       updateMsgCount += 1;
     } else if (msg.author === "user") {
@@ -165,32 +142,32 @@ function computeDispatcherMetrics(
   }
 
   const omittedTokens =
-    trimmed.historyOmitted > 0
-      ? estimateTextTokens(`<omitted count="${trimmed.historyOmitted}" />\n`)
+    input.historyOmitted > 0
+      ? estimateTextTokens(`<omitted count="${input.historyOmitted}" />\n`)
       : 0;
-  const handoffTokens = handoffXml ? estimateTextTokens(handoffXml) : 0;
+  const handoffTokens = input.handoffXml ? estimateTextTokens(input.handoffXml) : 0;
   const messagesTokens =
     userMsgTokens + botMsgTokens + updateMsgTokens + omittedTokens + handoffTokens;
 
-  const messageDetails: ContextSegmentDetail[] = [];
+  const details: ContextSegmentDetail[] = [];
   if (userMsgCount > 0) {
-    messageDetails.push({
+    details.push({
       id: "user_messages",
-      label: "用户消息",
+      label: input.userLabel,
       meta: `${userMsgCount} 条`,
       tokens: userMsgTokens,
     });
   }
   if (botMsgCount > 0) {
-    messageDetails.push({
+    details.push({
       id: "assistant_messages",
-      label: "助手回复",
+      label: input.botLabel,
       meta: `${botMsgCount} 条`,
       tokens: botMsgTokens,
     });
   }
   if (updateMsgCount > 0) {
-    messageDetails.push({
+    details.push({
       id: "desk_updates",
       label: "后台回传汇总",
       meta: `${updateMsgCount} 条`,
@@ -198,21 +175,87 @@ function computeDispatcherMetrics(
     });
   }
   if (handoffTokens > 0) {
-    messageDetails.push({
-      id: "handoff_summary",
-      label: "前序交接摘要",
-      tokens: handoffTokens,
-    });
+    details.push({ id: "handoff_summary", label: "前序交接摘要", tokens: handoffTokens });
   }
-  if (trimmed.historyOmitted > 0) {
-    messageDetails.push({
+  if (input.historyOmitted > 0) {
+    details.push({
       id: "omitted_marker",
       label: "已滚动省略记录",
-      meta: `已省略 ${trimmed.historyOmitted} 条`,
+      meta: `已省略 ${input.historyOmitted} 条`,
       tokens: omittedTokens,
     });
   }
+  return { messagesTokens, details, botMsgCount, lastLineTokens };
+}
 
+function finalizeRoleMetrics(input: {
+  readonly roleLabel: string;
+  readonly rollThresholdTokens: number | null;
+  readonly historyIncluded: number;
+  readonly historyOmitted: number;
+  readonly hasActiveRun: boolean;
+  readonly lastRetainedIsUser: boolean;
+  readonly botMsgCount: number;
+  readonly lastLineTokens: number;
+  readonly dynamicTailTokens: number;
+  readonly segments: ContextSegment[];
+}) {
+  const usedTokens = input.segments.reduce((sum, seg) => sum + seg.tokens, 0);
+  const trailingUserTokens =
+    input.hasActiveRun && input.lastRetainedIsUser ? input.lastLineTokens : 0;
+  const newInputTokens =
+    input.botMsgCount === 0
+      ? usedTokens
+      : Math.min(usedTokens, input.dynamicTailTokens + trailingUserTokens);
+  return {
+    roleLabel: input.roleLabel,
+    usedTokens,
+    cachedPrefixTokens: usedTokens - newInputTokens,
+    newInputTokens,
+    historyIncluded: input.historyIncluded,
+    historyOmitted: input.historyOmitted,
+    rollThresholdTokens: input.rollThresholdTokens,
+    segments: input.segments,
+  };
+}
+
+function computeDispatcherMetrics(
+  data: RawDispatcherContextData,
+  contextWindow: number,
+  registry: TopicCapabilityRegistry,
+  toolById: ReadonlyMap<string, DefinedTool>,
+) {
+  const systemPrompt = SECRETARY_SYSTEM_PROMPT;
+  const toolBreakdown = buildToolBreakdown(
+    registry.policyView.secretaryToolIds,
+    false,
+    registry,
+    toolById,
+  );
+  const situationRendered = buildSituationXml(data.situation);
+  const situationXml = situationRendered.xml;
+  const roleLabels = { user: "user", assistant: "secretary" };
+  const { hardRulesXml, handoffXml, trimmed } = assemblePromptEnvelope({
+    systemPrompt,
+    tools: toolBreakdown.toolPayloads,
+    hardRules: data.hardRules,
+    includeRuleDetails: false,
+    ...(data.handoffSummary ? { handoffSummary: data.handoffSummary } : {}),
+    history: data.history,
+    roleLabels,
+    tailBlocks: [situationXml],
+    contextWindow,
+  });
+
+  const hist = summarizeHistoryMessages({
+    retainedMessages: trimmed.retainedMessages,
+    historyOmitted: trimmed.historyOmitted,
+    roleLabels,
+    userLabel: "用户消息",
+    botLabel: "助手回复",
+    trackDeskUpdates: true,
+    handoffXml,
+  });
   const systemPromptTokens = estimateTextTokens(systemPrompt);
   const rulesTokens = hardRulesXml ? estimateTextTokens(hardRulesXml) : 0;
   const subagentsTokens = estimateTextTokens(situationXml);
@@ -233,71 +276,59 @@ function computeDispatcherMetrics(
     });
   }
 
-  const segments: ContextSegment[] = [
-    { id: "messages", label: "消息", tokens: messagesTokens, details: messageDetails },
-    {
-      id: "system_prompt",
-      label: "系统提示",
-      tokens: systemPromptTokens,
-      details: [
-        {
-          id: "secretary_prompt",
-          label: data.sessionKind === "secretary" ? "常驻秘书系统指令" : "独立调度会话指令",
-          tokens: systemPromptTokens,
-        },
-      ],
-    },
-    {
-      id: "system_tools",
-      label: "系统工具",
-      tokens: toolBreakdown.controlTokens,
-      details: toolBreakdown.controlDetails,
-    },
-    {
-      id: "capability_tools",
-      label: "能力包",
-      tokens: toolBreakdown.capabilityTokens,
-      details: toolBreakdown.capabilityDetails,
-    },
-    {
-      id: "rules",
-      label: "硬规矩",
-      tokens: rulesTokens,
-      details: buildRuleDetails(data.hardRules, false),
-    },
-    { id: "memory_context", label: "记忆与检查点", tokens: 0, details: [] },
-    {
-      id: "subagents",
-      label: "子智能体态势",
-      tokens: subagentsTokens,
-      details: subagentDetails,
-    },
-  ];
-
-  const usedTokens = segments.reduce((sum, seg) => sum + seg.tokens, 0);
-  const trailingUserTokens =
-    data.hasActiveRun && trimmed.retainedMessages.at(-1)?.author === "user" ? lastLineTokens : 0;
-  // Prefix is only cached once at least one assistant turn has populated the provider KV cache.
-  const newInputTokens =
-    botMsgCount === 0 ? usedTokens : Math.min(usedTokens, subagentsTokens + trailingUserTokens);
-  const cachedPrefixTokens = usedTokens - newInputTokens;
-
-  return {
+  return finalizeRoleMetrics({
     roleLabel: data.sessionKind === "secretary" ? "调度 · 常驻秘书" : `调度 · ${data.name}`,
-    usedTokens,
-    cachedPrefixTokens,
-    newInputTokens,
+    rollThresholdTokens: data.rollThresholdTokens,
     historyIncluded: trimmed.historyIncluded,
     historyOmitted: trimmed.historyOmitted,
-    rollThresholdTokens: data.rollThresholdTokens,
-    segments,
-  };
+    hasActiveRun: data.hasActiveRun,
+    lastRetainedIsUser: trimmed.retainedMessages.at(-1)?.author === "user",
+    botMsgCount: hist.botMsgCount,
+    lastLineTokens: hist.lastLineTokens,
+    dynamicTailTokens: subagentsTokens,
+    segments: [
+      { id: "messages", label: "消息", tokens: hist.messagesTokens, details: hist.details },
+      {
+        id: "system_prompt",
+        label: "系统提示",
+        tokens: systemPromptTokens,
+        details: [
+          {
+            id: "secretary_prompt",
+            label: data.sessionKind === "secretary" ? "常驻秘书系统指令" : "独立调度会话指令",
+            tokens: systemPromptTokens,
+          },
+        ],
+      },
+      {
+        id: "system_tools",
+        label: "系统工具",
+        tokens: toolBreakdown.controlTokens,
+        details: toolBreakdown.controlDetails,
+      },
+      {
+        id: "capability_tools",
+        label: "能力包",
+        tokens: toolBreakdown.capabilityTokens,
+        details: toolBreakdown.capabilityDetails,
+      },
+      {
+        id: "rules",
+        label: "硬规矩",
+        tokens: rulesTokens,
+        details: buildRuleDetails(data.hardRules, false),
+      },
+      { id: "memory_context", label: "记忆与检查点", tokens: 0, details: [] },
+      { id: "subagents", label: "子智能体态势", tokens: subagentsTokens, details: subagentDetails },
+    ],
+  });
 }
 
 function computeWorkerMetrics(
   data: RawWorkerContextData,
   contextWindow: number,
   registry: TopicCapabilityRegistry,
+  toolById: ReadonlyMap<string, DefinedTool>,
 ) {
   const systemPrompt = WORKER_SYSTEM_PROMPT;
   const allowedTools = registry.resolveAllowedWorkerTools(data.topic.id, {
@@ -307,12 +338,11 @@ function computeWorkerMetrics(
     ...(data.worker.allowedPacks !== null ? { allowedPacks: data.worker.allowedPacks } : {}),
     ...(data.worker.workflowRunId ? { workflowRunId: data.worker.workflowRunId } : {}),
   });
-  const toolBreakdown = buildToolBreakdown(allowedTools, true, registry);
-
+  const toolBreakdown = buildToolBreakdown(allowedTools, true, registry, toolById);
   const memoryIndexXml = formatMemoryIndexXml(data.memoryIndex, data.l2RemainingCount ?? 0);
   const checkpointsXml = formatRecentCheckpointsXml(data.recentCheckpoints);
   const roleLabels = { user: "user", assistant: "worker" };
-  const envelope = assemblePromptEnvelope({
+  const { hardRulesXml, trimmed } = assemblePromptEnvelope({
     systemPrompt,
     tools: toolBreakdown.toolPayloads,
     hardRules: data.hardRules,
@@ -323,63 +353,19 @@ function computeWorkerMetrics(
     tailBlocks: [checkpointsXml],
     contextWindow,
   });
-  const { hardRulesXml, trimmed } = envelope;
 
-  let userMsgTokens = 0;
-  let userMsgCount = 0;
-  let botMsgTokens = 0;
-  let botMsgCount = 0;
-  let lastLineTokens = 0;
-
-  for (const msg of trimmed.retainedMessages) {
-    const lineTokens = estimateTextTokens(`${formatHistoryMessageLine(msg, roleLabels)}\n`);
-    lastLineTokens = lineTokens;
-    if (msg.author === "user") {
-      userMsgTokens += lineTokens;
-      userMsgCount += 1;
-    } else {
-      botMsgTokens += lineTokens;
-      botMsgCount += 1;
-    }
-  }
-
-  const omittedTokens =
-    trimmed.historyOmitted > 0
-      ? estimateTextTokens(`<omitted count="${trimmed.historyOmitted}" />\n`)
-      : 0;
-  const messagesTokens = userMsgTokens + botMsgTokens + omittedTokens;
-
-  const messageDetails: ContextSegmentDetail[] = [];
-  if (userMsgCount > 0) {
-    messageDetails.push({
-      id: "user_messages",
-      label: "指令与输入",
-      meta: `${userMsgCount} 条`,
-      tokens: userMsgTokens,
-    });
-  }
-  if (botMsgCount > 0) {
-    messageDetails.push({
-      id: "assistant_messages",
-      label: "执行记录与结论",
-      meta: `${botMsgCount} 条`,
-      tokens: botMsgTokens,
-    });
-  }
-  if (trimmed.historyOmitted > 0) {
-    messageDetails.push({
-      id: "omitted_marker",
-      label: "已滚动省略记录",
-      meta: `已省略 ${trimmed.historyOmitted} 条`,
-      tokens: omittedTokens,
-    });
-  }
-
+  const hist = summarizeHistoryMessages({
+    retainedMessages: trimmed.retainedMessages,
+    historyOmitted: trimmed.historyOmitted,
+    roleLabels,
+    userLabel: "指令与输入",
+    botLabel: "执行记录与结论",
+    trackDeskUpdates: false,
+  });
   const systemPromptTokens = estimateTextTokens(systemPrompt);
   const rulesTokens = hardRulesXml ? estimateTextTokens(hardRulesXml) : 0;
   const memoryIndexTokens = memoryIndexXml ? estimateTextTokens(memoryIndexXml) : 0;
   const checkpointsTokens = checkpointsXml ? estimateTextTokens(checkpointsXml) : 0;
-  const memoryContextTokens = memoryIndexTokens + checkpointsTokens;
 
   const memoryDetails: ContextSegmentDetail[] = [];
   if (data.memoryIndex.length > 0) {
@@ -399,64 +385,57 @@ function computeWorkerMetrics(
     });
   }
 
-  const segments: ContextSegment[] = [
-    { id: "messages", label: "消息", tokens: messagesTokens, details: messageDetails },
-    {
-      id: "system_prompt",
-      label: "系统提示",
-      tokens: systemPromptTokens,
-      details: [
-        {
-          id: "worker_prompt",
-          label: data.isHumanTurn ? "直接对话执行指令" : "后台 Worker 执行纪律",
-          tokens: systemPromptTokens,
-        },
-      ],
-    },
-    {
-      id: "system_tools",
-      label: "系统工具",
-      tokens: toolBreakdown.controlTokens,
-      details: toolBreakdown.controlDetails,
-    },
-    {
-      id: "capability_tools",
-      label: "能力包",
-      tokens: toolBreakdown.capabilityTokens,
-      details: toolBreakdown.capabilityDetails,
-    },
-    {
-      id: "rules",
-      label: "硬规矩",
-      tokens: rulesTokens,
-      details: buildRuleDetails(data.hardRules, true),
-    },
-    {
-      id: "memory_context",
-      label: "记忆与检查点",
-      tokens: memoryContextTokens,
-      details: memoryDetails,
-    },
-    { id: "subagents", label: "子智能体态势", tokens: 0, details: [] },
-  ];
-
-  const usedTokens = segments.reduce((sum, seg) => sum + seg.tokens, 0);
-  const trailingUserTokens =
-    data.hasActiveRun && trimmed.retainedMessages.at(-1)?.author === "user" ? lastLineTokens : 0;
-  const newInputTokens =
-    botMsgCount === 0 ? usedTokens : Math.min(usedTokens, checkpointsTokens + trailingUserTokens);
-  const cachedPrefixTokens = usedTokens - newInputTokens;
-
-  return {
+  return finalizeRoleMetrics({
     roleLabel: `执行 · ${data.worker.name}`,
-    usedTokens,
-    cachedPrefixTokens,
-    newInputTokens,
+    rollThresholdTokens: null,
     historyIncluded: trimmed.historyIncluded,
     historyOmitted: trimmed.historyOmitted,
-    rollThresholdTokens: null,
-    segments,
-  };
+    hasActiveRun: data.hasActiveRun,
+    lastRetainedIsUser: trimmed.retainedMessages.at(-1)?.author === "user",
+    botMsgCount: hist.botMsgCount,
+    lastLineTokens: hist.lastLineTokens,
+    dynamicTailTokens: checkpointsTokens,
+    segments: [
+      { id: "messages", label: "消息", tokens: hist.messagesTokens, details: hist.details },
+      {
+        id: "system_prompt",
+        label: "系统提示",
+        tokens: systemPromptTokens,
+        details: [
+          {
+            id: "worker_prompt",
+            label: data.isHumanTurn ? "直接对话执行指令" : "后台 Worker 执行纪律",
+            tokens: systemPromptTokens,
+          },
+        ],
+      },
+      {
+        id: "system_tools",
+        label: "系统工具",
+        tokens: toolBreakdown.controlTokens,
+        details: toolBreakdown.controlDetails,
+      },
+      {
+        id: "capability_tools",
+        label: "能力包",
+        tokens: toolBreakdown.capabilityTokens,
+        details: toolBreakdown.capabilityDetails,
+      },
+      {
+        id: "rules",
+        label: "硬规矩",
+        tokens: rulesTokens,
+        details: buildRuleDetails(data.hardRules, true),
+      },
+      {
+        id: "memory_context",
+        label: "记忆与检查点",
+        tokens: memoryIndexTokens + checkpointsTokens,
+        details: memoryDetails,
+      },
+      { id: "subagents", label: "子智能体态势", tokens: 0, details: [] },
+    ],
+  });
 }
 
 function computePeerEntry(
@@ -464,12 +443,12 @@ function computePeerEntry(
   currentThreadId: string,
   contextWindow: number,
   registry: TopicCapabilityRegistry,
+  toolById: ReadonlyMap<string, DefinedTool>,
 ): ContextPeerSession {
   const usedTokens =
     peer.kind === "dispatcher"
-      ? computeDispatcherMetrics(peer, contextWindow, registry).usedTokens
-      : computeWorkerMetrics(peer, contextWindow, registry).usedTokens;
-
+      ? computeDispatcherMetrics(peer, contextWindow, registry, toolById).usedTokens
+      : computeWorkerMetrics(peer, contextWindow, registry, toolById).usedTokens;
   return {
     threadId: peer.threadId,
     name: peer.name,
@@ -484,28 +463,20 @@ function computePeerEntry(
   };
 }
 
-/**
- * Computes an exact, additive breakdown of the active session's prompt context window
- * and peer session context usage without making any model calls.
- */
 export function buildContextWindowTelemetry(input: {
   collected: CollectedSessionContextData;
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
+  tools?: readonly DefinedTool[] | undefined;
 }): DeskContextTelemetry {
   const contextWindow = resolveContextWindow(input.env);
   const modelId = input.env.OPENAI_MODEL?.trim() || null;
   const { current, peers } = input.collected;
-
+  const toolById = new Map((input.tools ?? []).map((t) => [t.descriptor.id, t]));
   const metrics =
     current.kind === "dispatcher"
-      ? computeDispatcherMetrics(current, contextWindow, input.capabilityRegistry)
-      : computeWorkerMetrics(current, contextWindow, input.capabilityRegistry);
-
-  const peerSessions = peers.map((peer) =>
-    computePeerEntry(peer, current.threadId, contextWindow, input.capabilityRegistry),
-  );
-
+      ? computeDispatcherMetrics(current, contextWindow, input.capabilityRegistry, toolById)
+      : computeWorkerMetrics(current, contextWindow, input.capabilityRegistry, toolById);
   return deskContextTelemetrySchema.parse({
     modelId,
     roleLabel: metrics.roleLabel,
@@ -519,6 +490,8 @@ export function buildContextWindowTelemetry(input: {
     historyOmitted: metrics.historyOmitted,
     rollThresholdTokens: metrics.rollThresholdTokens,
     segments: metrics.segments,
-    peerSessions,
+    peerSessions: peers.map((peer) =>
+      computePeerEntry(peer, current.threadId, contextWindow, input.capabilityRegistry, toolById),
+    ),
   });
 }

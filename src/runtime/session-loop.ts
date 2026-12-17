@@ -19,6 +19,7 @@ import {
   type SessionProgressCause,
 } from "../contracts/domain.js";
 import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
+import type { ToolPolicyRegistryView } from "../contracts/tool-spec.js";
 import type { TurnTraceCollector } from "../contracts/trace-schemas.js";
 import { extractToolGateDenialCode, type ToolGate } from "../governance/tool-gate.js";
 import { hydrateUserMessageContent } from "./desk-context.js";
@@ -29,7 +30,6 @@ import {
   wrapStreamFnWithTransientRetry,
 } from "./llm-stream-retry.js";
 import type { PromptVisionLookup } from "./replay-messages.js";
-import { toolProgressPhrase, toolRisk } from "./tools.js";
 import { wrapStreamFnWithKeepaliveActivity } from "./trace-tap.js";
 
 export type {
@@ -50,6 +50,7 @@ export interface RunSessionLoopInput {
   promptMessage: string;
   tools: AgentTool[];
   gate: ToolGate;
+  policyView?: ToolPolicyRegistryView | undefined;
   allowedToolNames?: ReadonlySet<string> | undefined;
   sessionId: string;
   signal: AbortSignal;
@@ -89,6 +90,20 @@ function getAbortReasonText(signal: AbortSignal): string {
   return "aborted";
 }
 
+function extractRawToolOutput(result: unknown): string {
+  const res = result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+  if (Array.isArray(res?.content)) {
+    return res.content
+      .filter((c) => c?.type === "text" && typeof c.text === "string")
+      .map((c) => c.text ?? "")
+      .join("\n");
+  }
+  if (res && typeof res === "object" && "__deskToolImage" in res && "meta" in res) {
+    return JSON.stringify((res as { meta: unknown }).meta);
+  }
+  return typeof result === "string" ? result : JSON.stringify(result ?? "");
+}
+
 const ACTIVITY_EVENT_MAP: Readonly<
   Record<string, { kind: SessionActivityType; cause: SessionProgressCause }>
 > = Object.freeze({
@@ -99,65 +114,6 @@ const ACTIVITY_EVENT_MAP: Readonly<
   thinking_start: { kind: "thinking_start", cause: "model" },
   thinking_delta: { kind: "thinking_delta", cause: "model" },
 });
-
-function resolveSessionLoopResult(params: {
-  signal: AbortSignal;
-  livenessAborted: boolean;
-  promptErrorMessage: string | null;
-  agentErrorMessage: string | undefined;
-  budgetExceededReason: string | null;
-  finalAssistant: AssistantMessage | null;
-  finalTurnText: string;
-  lastAnyTurnText: string;
-  thinkingText: string | null;
-  thinkingDurationMs: number;
-  blockedToolAttempts: DeskBlockedToolAttempt[];
-  toolCallCount: number;
-  llmTurnCount: number;
-  toolExecutions: ToolExecutionCapture[];
-}): RunSessionLoopResult {
-  const stopReason = params.finalAssistant?.stopReason ?? null;
-  const rawError =
-    params.finalAssistant?.errorMessage ??
-    params.agentErrorMessage ??
-    params.promptErrorMessage ??
-    null;
-  const base = {
-    finalTurnText: params.finalTurnText,
-    lastAnyTurnText: params.lastAnyTurnText,
-    thinkingText: params.thinkingText,
-    thinkingDurationMs: params.thinkingDurationMs,
-    stopReason,
-    blockedToolAttempts: params.blockedToolAttempts,
-    toolCallCount: params.toolCallCount,
-    llmTurnCount: params.llmTurnCount,
-    toolExecutions: params.toolExecutions,
-  };
-  if (params.signal.aborted || params.livenessAborted || stopReason === "aborted") {
-    const fallback = params.livenessAborted
-      ? "liveness_aborted"
-      : getAbortReasonText(params.signal);
-    return { ...base, status: "aborted", errorMessage: rawError ?? fallback };
-  }
-  if (rawError || stopReason === "error") {
-    return {
-      ...base,
-      status: "error",
-      errorMessage: rawError ?? "upstream_model_error",
-    };
-  }
-  if (stopReason === "length" || params.budgetExceededReason !== null) {
-    return {
-      ...base,
-      status: "truncated",
-      errorMessage: params.budgetExceededReason ?? "model_output_truncated",
-    };
-  }
-  const completed = stopReason === "stop" || stopReason === "toolUse" || stopReason === "deferred";
-  return completed
-    ? { ...base, status: "completed", errorMessage: null }
-    : { ...base, status: "error", errorMessage: "empty_model_response" };
-}
 
 export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSessionLoopResult> {
   const blockedToolAttempts: DeskBlockedToolAttempt[] = [];
@@ -179,8 +135,8 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     onTextDelta: input.onTextDelta,
     onThinkingDelta: input.onThinkingDelta,
   });
-  let execSeq = 0;
 
+  let execSeq = 0;
   let finalTurnText = "";
   let lastAnyTurnText = "";
   let lastAssistantMessage: AssistantMessage | null = null;
@@ -189,6 +145,15 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
   let livenessAborted = false;
   let budgetExceededReason: string | null = null;
   let promptErrorMessage: string | null = null;
+
+  const checkStale = () => {
+    if (input.livenessCheck && !input.livenessCheck()) {
+      livenessAborted = true;
+      agent.abort();
+      return true;
+    }
+    return false;
+  };
 
   const agent = new Agent({
     initialState: {
@@ -213,15 +178,10 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       },
     ),
     prepareRequest: () => {
-      if (input.livenessCheck && !input.livenessCheck()) {
-        livenessAborted = true;
-        agent.abort();
-      }
+      checkStale();
     },
     beforeToolCall: () => {
-      if (input.livenessCheck && !input.livenessCheck()) {
-        livenessAborted = true;
-        agent.abort();
+      if (checkStale()) {
         return Promise.resolve({
           block: true,
           reason: "Session is no longer live",
@@ -239,11 +199,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       return Promise.resolve(undefined);
     },
     finishTurn: (turn) => {
-      if (input.livenessCheck && !input.livenessCheck()) {
-        livenessAborted = true;
-        agent.abort();
-        return { action: "end" };
-      }
+      if (checkStale()) return { action: "end" };
       if (
         input.maxLlmTurns !== undefined &&
         turn.toolResults.length > 0 &&
@@ -277,13 +233,11 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
   });
 
   const onToolStart = (event: { toolName: string; toolCallId: string; args: unknown }) => {
+    const desc = input.policyView?.get(event.toolName);
     if (!boundToolNames.has(event.toolName) && !knownAllowed.has(event.toolName)) {
-      const decision = input.gate.evaluate(event.toolName, toolRisk(event.toolName), event.args);
+      const decision = input.gate.evaluate(event.toolName, desc?.risk ?? "write", event.args);
       if (!decision.allowed) {
-        blockedToolAttempts.push({
-          toolName: event.toolName,
-          code: decision.code,
-        });
+        blockedToolAttempts.push({ toolName: event.toolName, code: decision.code });
         recordedBlockedCallIds.add(event.toolCallId);
       }
     }
@@ -293,7 +247,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       toolName: event.toolName,
       at: Date.now(),
     });
-    const detail = formatToolDetail(event.toolName, event.args);
+    const detail = formatToolDetail(event.toolName, event.args, desc);
     execSeq += 1;
     const argsObj =
       event.args && typeof event.args === "object" && !Array.isArray(event.args)
@@ -309,7 +263,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     input.onToolActivity?.({
       phase: "started",
       toolName: event.toolName,
-      phrase: toolProgressPhrase(event.toolName),
+      phrase: desc?.progressPhrase ?? "正在使用工具",
       detail,
     });
   };
@@ -323,10 +277,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (event.isError && !recordedBlockedCallIds.has(event.toolCallId)) {
       const denialCode = extractToolGateDenialCode(event.result);
       if (denialCode) {
-        blockedToolAttempts.push({
-          toolName: event.toolName,
-          code: denialCode,
-        });
+        blockedToolAttempts.push({ toolName: event.toolName, code: denialCode });
         recordedBlockedCallIds.add(event.toolCallId);
       }
     }
@@ -338,21 +289,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
         : `${event.toolName}:${meta?.detail ?? ""}`;
     const durationMs =
       meta === undefined ? 0 : Math.max(0, Math.round(performance.now() - meta.startedAt));
-    const rawOutput = (() => {
-      const res = event.result as
-        | { content?: Array<{ type?: string; text?: string }>; details?: unknown }
-        | undefined;
-      if (Array.isArray(res?.content)) {
-        return res.content
-          .filter((c) => c?.type === "text" && typeof c.text === "string")
-          .map((c) => c.text ?? "")
-          .join("\n");
-      }
-      if (res && typeof res === "object" && "__deskToolImage" in res && "meta" in res) {
-        return JSON.stringify((res as { meta: unknown }).meta);
-      }
-      return typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
-    })();
+    const rawOutput = extractRawToolOutput(event.result);
     const observationHash = createHash("sha256")
       .update(`${event.toolName}\0${JSON.stringify(meta?.args ?? {})}\0${rawOutput}`)
       .digest("hex")
@@ -379,10 +316,11 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     };
     toolExecutions.push(capture);
     input.onToolExecution?.(capture);
+    const desc = input.policyView?.get(event.toolName);
     input.onToolActivity?.({
       phase: "finished",
       toolName: event.toolName,
-      phrase: toolProgressPhrase(event.toolName),
+      phrase: desc?.progressPhrase ?? "正在使用工具",
       detail: meta?.detail ?? null,
       isError: Boolean(event.isError),
       durationMs,
@@ -393,22 +331,15 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     if (event.type === "turn_start") {
       llmTurnCount += 1;
       splitter.resetTurn();
-      input.onActivity?.({
-        kind: "turn_start",
-        cause: "model",
-        at: Date.now(),
-      });
+      input.onActivity?.({ kind: "turn_start", cause: "model", at: Date.now() });
     } else if (event.type === "turn_end") {
       const assistantMsg = event.message.role === "assistant" ? event.message : null;
-      if (assistantMsg) {
-        lastAssistantMessage = assistantMsg;
-      }
+      if (assistantMsg) lastAssistantMessage = assistantMsg;
       const { turnBody } = splitter.flushTurn(assistantMsg);
       if (turnBody) {
         lastAnyTurnText = turnBody;
-        if (event.toolResults.length === 0 && assistantMsg?.stopReason === "stop") {
+        if (event.toolResults.length === 0 && assistantMsg?.stopReason === "stop")
           finalTurnText = turnBody;
-        }
       }
       input.onActivity?.({ kind: "turn_end", cause: "model", at: Date.now() });
     } else if (event.type === "tool_execution_start") {
@@ -425,9 +356,7 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
       onToolEnd(event);
     } else if (event.type === "message_update") {
       const activity = ACTIVITY_EVENT_MAP[event.assistantMessageEvent.type];
-      if (activity) {
-        input.onActivity?.({ ...activity, at: Date.now() });
-      }
+      if (activity) input.onActivity?.({ ...activity, at: Date.now() });
       if (event.assistantMessageEvent.type === "thinking_delta") {
         splitter.pushNativeThinking(event.assistantMessageEvent.delta);
       } else if (event.assistantMessageEvent.type === "text_delta") {
@@ -449,11 +378,8 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
   };
   input.signal.addEventListener("abort", onAbort, { once: true });
   try {
-    if (input.signal.aborted) {
-      agent.abort();
-    } else if (input.livenessCheck && !input.livenessCheck()) {
-      livenessAborted = true;
-    } else {
+    if (input.signal.aborted) agent.abort();
+    else if (!checkStale()) {
       await agent.prompt({
         role: "user",
         content: hydrateUserMessageContent(input.promptMessage, input.vision),
@@ -469,25 +395,47 @@ export async function runSessionLoop(input: RunSessionLoopInput): Promise<RunSes
     unsubscribe();
   }
 
-  const stateLastAssistant =
+  const finalAssistant =
+    lastAssistantMessage ??
     [...agent.state.messages]
       .reverse()
-      .find((msg): msg is AssistantMessage => msg.role === "assistant") ?? null;
+      .find((msg): msg is AssistantMessage => msg.role === "assistant") ??
+    null;
+  const stopReason = finalAssistant?.stopReason ?? null;
+  const rawError =
+    finalAssistant?.errorMessage ?? agent.state.errorMessage ?? promptErrorMessage ?? null;
   const finalizedThink = splitter.finalize();
-  return resolveSessionLoopResult({
-    signal: input.signal,
-    livenessAborted,
-    promptErrorMessage,
-    agentErrorMessage: agent.state.errorMessage,
-    budgetExceededReason,
-    finalAssistant: lastAssistantMessage ?? stateLastAssistant,
+  const base = {
     finalTurnText,
     lastAnyTurnText,
     thinkingText: finalizedThink.thinkingText,
     thinkingDurationMs: finalizedThink.thinkingDurationMs,
+    stopReason,
     blockedToolAttempts,
     toolCallCount,
     llmTurnCount,
     toolExecutions: toolExecutions.sort((a, b) => a.seq - b.seq),
-  });
+  };
+  if (input.signal.aborted || livenessAborted || stopReason === "aborted") {
+    return {
+      ...base,
+      status: "aborted",
+      errorMessage:
+        rawError ?? (livenessAborted ? "liveness_aborted" : getAbortReasonText(input.signal)),
+    };
+  }
+  if (rawError || stopReason === "error") {
+    return { ...base, status: "error", errorMessage: rawError ?? "upstream_model_error" };
+  }
+  if (stopReason === "length" || budgetExceededReason !== null) {
+    return {
+      ...base,
+      status: "truncated",
+      errorMessage: budgetExceededReason ?? "model_output_truncated",
+    };
+  }
+  const completed = stopReason === "stop" || stopReason === "toolUse" || stopReason === "deferred";
+  return completed
+    ? { ...base, status: "completed", errorMessage: null }
+    : { ...base, status: "error", errorMessage: "empty_model_response" };
 }

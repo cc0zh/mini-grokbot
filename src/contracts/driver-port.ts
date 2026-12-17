@@ -1,14 +1,17 @@
 import type { AgentType, CapabilityPackId } from "./agent-primitives.js";
 import type {
+  ApprovalDispatchPayload,
   DeskBlockedToolAttempt,
   DeskQueuedUpdate,
   DeskToolActivityEvent,
   Message,
   RawCheckpointRelay,
   RawLlmUsage,
+  ScheduleKind,
   SessionActivityEvent,
   Topic,
   TopicWorkflowSummaryItem,
+  WorkerReceipt,
   WorkerSession,
 } from "./domain.js";
 import type {
@@ -19,15 +22,156 @@ import type {
 import type {
   EmpiricalTurnEvidence,
   FileWriteFreshnessCheckResult,
+  InspectReceiptInput,
+  ReplyWorkerAskInput,
+  SpawnSubagentInput,
   StaleReadNotice,
   ToolExecutionCapture,
   ToolReceiptReplayRow,
+  WorkerAskInput,
 } from "./receipt-schemas.js";
-import type { SessionLoopTerminalStatus, VerificationStatus } from "./session-state.js";
-import type { DiscoveredSkillMeta } from "./skill-schemas.js";
-import type { TypedToolHandlerMap } from "./tool-handler-ports.js";
+import type {
+  SessionLoopTerminalStatus,
+  VerificationStatus,
+  WorkerState,
+} from "./session-state.js";
+import type { ActivateSkillInput, DiscoveredSkillMeta } from "./skill-schemas.js";
 import type { TurnTraceCollector } from "./trace-schemas.js";
-import type { CowReadonlyMount, SnapshotSandboxMode } from "./workspace-schemas.js";
+import type { WorkflowBlueprint, WorkflowPresetId } from "./workflow-schemas.js";
+import type {
+  CowReadonlyMount,
+  SnapshotSandboxMode,
+  TaskLifecycleMode,
+  TodoWriteInput,
+} from "./workspace-schemas.js";
+
+export type DispatchWorkerFailureCode =
+  | "topic_not_found"
+  | "worker_not_found"
+  | "cross_topic_denied"
+  | "worker_human_busy"
+  | "worker_running"
+  | "coworker_cap_exceeded"
+  | "coworker_dismissed"
+  | "callback_target_locked"
+  | "stale_epoch";
+
+export type DispatchWorkerResult =
+  | { accepted: true; workerSessionId: string; workerState: "running"; dispatchedPrompt?: string }
+  | { accepted: false; code: DispatchWorkerFailureCode; reason?: string }
+  | { accepted: false; code: "approval_required"; attentionItemId: string };
+
+export interface TopicSummaryView {
+  id: string;
+  title: string;
+  capabilityPackIds: CapabilityPackId[];
+  autoDispatch: boolean;
+  activeCoworkerCount?: number;
+  maxActiveCoworkers?: number;
+  workers: Array<{
+    id: string;
+    name: string;
+    agentType?: AgentType;
+    workerState: WorkerState;
+    lastReceipt: WorkerReceipt | null;
+  }>;
+  workflows?: TopicWorkflowSummaryItem[];
+}
+
+export interface NormalizedDispatchWorkerInput {
+  readonly topicId: string;
+  readonly brief?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly task: string;
+  readonly requiresApproval?: boolean | undefined;
+  readonly workerSessionId?: string | undefined;
+  readonly agentType?: AgentType | undefined;
+  readonly lifecycleMode?: TaskLifecycleMode | undefined;
+  readonly stage?: string | undefined;
+  readonly originSessionId?: string | undefined;
+  readonly originMessageId?: string | undefined;
+  readonly originText?: string | undefined;
+  readonly skills?: readonly string[] | undefined;
+  readonly attachments?: readonly string[] | undefined;
+  readonly extraPayload?: Partial<ApprovalDispatchPayload> | undefined;
+}
+
+export interface NormalizedMemorySearchInput {
+  readonly query: string;
+  readonly scope?: "all" | "global" | "topic";
+  readonly topicId?: string;
+  readonly includeSuperseded?: boolean;
+  readonly limit?: number;
+}
+
+export interface ToolHandlerInputMap {
+  readonly create_topic: {
+    title: string;
+    workspacePath?: string | undefined;
+    autoDispatch?: boolean | undefined;
+  };
+  readonly dispatch_worker: NormalizedDispatchWorkerInput;
+  readonly dispatch_workflow: {
+    topicId?: string | undefined;
+    baseSnapshotId?: string | undefined;
+    presetId?: WorkflowPresetId | undefined;
+    blueprint?: WorkflowBlueprint | undefined;
+    title?: string | undefined;
+    prompt?: string | undefined;
+    verifyCommand?: string | undefined;
+    branches?: string[] | undefined;
+    maxBounces?: number | undefined;
+    args?: Record<string, unknown> | undefined;
+    skills?: string[] | undefined;
+  };
+  readonly cancel_workflow: { workflowRunId: string };
+  readonly resume_workflow: { workflowRunId: string };
+  readonly steer_worker: {
+    workerSessionId: string;
+    instruction: string;
+    attachments?: string[] | undefined;
+  };
+  readonly stop_worker: { workerSessionId: string };
+  readonly dismiss_coworker: { workerSessionId: string };
+  readonly get_worker_receipt: { workerSessionId: string };
+  readonly manage_schedule: {
+    action: "create" | "pause" | "resume" | "delete" | "list";
+    topicId?: string | undefined;
+    scheduleId?: string | undefined;
+    kind?: ScheduleKind | undefined;
+    cronExpr?: string | undefined;
+    runAt?: string | undefined;
+    taskPrompt?: string | undefined;
+    workflowPresetId?: WorkflowPresetId | undefined;
+    workflowArgs?: Record<string, unknown> | undefined;
+  };
+  readonly list_topics: Record<string, never>;
+  readonly memory_search: NormalizedMemorySearchInput;
+  readonly memory_read: { id: string };
+  readonly memory_rule_write: { summary: string; detail?: string | undefined };
+  readonly web_search: { query: string };
+  readonly web_fetch: { url: string };
+  readonly inspect_receipt: InspectReceiptInput;
+  readonly ask: WorkerAskInput;
+  readonly spawn_subagent: SpawnSubagentInput;
+  readonly session_stats: { threadId: string };
+  readonly session_activity: { threadId: string; limit?: number | undefined };
+  readonly session_read: {
+    threadId: string;
+    limit?: number | undefined;
+    messageId?: string | undefined;
+    offset?: number | undefined;
+  };
+  readonly reply_worker_ask: ReplyWorkerAskInput;
+  readonly activate_skill: ActivateSkillInput;
+  readonly todo_write: TodoWriteInput;
+}
+
+export type TypedToolHandlerMap = {
+  readonly [K in keyof ToolHandlerInputMap]?: (
+    input: ToolHandlerInputMap[K],
+  ) => Promise<unknown> | unknown;
+};
 
 export interface DeskSituationTopic {
   topicId: string;
@@ -155,11 +299,7 @@ export interface AgentTurnExecutionResult {
   blockedToolAttempts: DeskBlockedToolAttempt[];
   llmTurnCount: number;
   toolCallCount: number;
-  historyStats: {
-    historyTotal: number;
-    historyIncluded: number;
-    historyOmitted: number;
-  };
+  historyStats: { historyTotal: number; historyIncluded: number; historyOmitted: number };
   evidence: EmpiricalTurnEvidence;
   usage?: RawLlmUsage | undefined;
   toolExecutions?: readonly ToolExecutionCapture[];

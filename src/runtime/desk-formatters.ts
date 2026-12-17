@@ -1,5 +1,5 @@
 import { MAX_WORKER_RECEIPT_SUMMARY } from "../contracts/domain.js";
-import { getToolCatalogEntry } from "../contracts/tool-catalog.js";
+import type { ToolDescriptor } from "../contracts/tool-spec.js";
 
 export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT_SUMMARY): string {
   const withoutCode = text.replace(/```[\s\S]*?```/g, " ").replace(/```+/g, " ");
@@ -37,10 +37,13 @@ export function sanitizePlainSummary(text: string, maxChars = MAX_WORKER_RECEIPT
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
 }
 
-export function formatToolDetail(toolName: string, args: unknown): string | null {
+export function formatToolDetail(
+  _toolName: string,
+  args: unknown,
+  meta?: Pick<ToolDescriptor, "detailField" | "detailFormat">,
+): string | null {
   if (!args || typeof args !== "object") return null;
   const rec = args as Record<string, unknown>;
-  const meta = getToolCatalogEntry(toolName);
   const preferredKey = meta?.detailField;
   if (meta?.detailFormat === "hostname" && preferredKey && typeof rec[preferredKey] === "string") {
     const rawUrl = rec[preferredKey] as string;

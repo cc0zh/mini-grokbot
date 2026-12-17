@@ -14,8 +14,8 @@ import {
   type WorkerSession,
   workerReceiptSchema,
 } from "../contracts/domain.js";
+import type { DispatchWorkerResult, TopicSummaryView } from "../contracts/driver-port.js";
 import type { MessageSenderKind, WorkerState } from "../contracts/session-state.js";
-import type { DispatchWorkerResult, TopicSummaryView } from "../contracts/tool-handler-ports.js";
 import type { WorkflowRunRecord, WorkflowRunSummary } from "../contracts/workflow-schemas.js";
 import type { TaskLifecycleMode } from "../contracts/workspace-schemas.js";
 import {

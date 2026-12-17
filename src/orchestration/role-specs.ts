@@ -20,7 +20,7 @@ import type {
   ToolReceiptReplayRow,
 } from "../contracts/receipt-schemas.js";
 import type { RunOwnerKind, SessionKind } from "../contracts/session-state.js";
-import { SCRIPT_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { isScriptExecTool } from "../contracts/tool-spec.js";
 import type { CowReadonlyMount, SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import {
@@ -560,7 +560,7 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           return resolved;
         },
         onToolActivityHook: (evt) => {
-          if (evt.phase === "finished" && SCRIPT_EXEC_TOOL_SET.has(evt.toolName)) {
+          if (evt.phase === "finished" && isScriptExecTool(evt.toolName)) {
             observedScripts.push(`${evt.detail || "script"}: ${evt.isError ? "failed" : "ok"}`);
           }
         },

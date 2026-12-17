@@ -11,11 +11,7 @@ import type {
   ToolExecutionCapture,
   ToolReceiptReplayRow,
 } from "../contracts/receipt-schemas.js";
-import {
-  FILE_WRITE_TOOL_SET,
-  TOOL_CATALOG,
-  TREE_HASH_EXEC_TOOL_SET,
-} from "../contracts/tool-catalog.js";
+import { isFileWriteTool, isTreeHashExecTool } from "../contracts/tool-spec.js";
 import { diffManifests } from "../contracts/workspace-schemas.js";
 import { FailurePolicy, type RoleCapabilities } from "../governance/execution-policies.js";
 import { SettlementPolicy } from "../governance/settlement-policy.js";
@@ -27,6 +23,7 @@ import {
 } from "../state/workspace-fs.js";
 import { type DeskRuntimeContext, resolveMaxCallbackAutoRetries } from "./desk-types.js";
 import type { EngineTurnDescriptor, PreparedRoleTurn } from "./role-specs.js";
+import { isReadOnlyAgentType } from "./scout-handoff.js";
 import type { PreparedTaskCompletion } from "./session-checkpoint.js";
 
 function resolveVerificationRetryLimit(env: NodeJS.ProcessEnv): number {
@@ -54,9 +51,7 @@ function backfillScriptRunsTreeSha(
   toolExecutions: readonly ToolExecutionCapture[] | undefined,
 ): readonly ObservedScriptRun[] | undefined {
   if (!scriptRuns || scriptRuns.length === 0) return scriptRuns;
-  const execCaptures = (toolExecutions ?? []).filter((e) =>
-    TREE_HASH_EXEC_TOOL_SET.has(e.toolName),
-  );
+  const execCaptures = (toolExecutions ?? []).filter((e) => isTreeHashExecTool(e.toolName));
   if (execCaptures.length === 0) return scriptRuns;
   return scriptRuns.map((run, idx) => {
     if (run.postExecTreeSha256) return run;
@@ -170,7 +165,7 @@ function parseScriptArgsFromReceipt(
 }
 
 function parseScriptRunFromReceipt(row: ToolReceiptReplayRow): ObservedScriptRun | null {
-  if (!TREE_HASH_EXEC_TOOL_SET.has(row.toolName)) return null;
+  if (!isTreeHashExecTool(row.toolName)) return null;
   const cmd = parseScriptArgsFromReceipt(row);
   if (!cmd) return null;
   let exitCode: number | null = row.ok ? 0 : null;
@@ -226,7 +221,7 @@ function collectPersistedFailureReceipts(params: {
   const extractRuns = (list: readonly ToolReceiptReplayRow[]) =>
     list.map(parseScriptRunFromReceipt).filter((r): r is ObservedScriptRun => r !== null);
   const persistedChangedPaths = [...priorRows, ...currentRows]
-    .filter((r) => r.ok && FILE_WRITE_TOOL_SET.has(r.toolName) && r.targetPath.length > 0)
+    .filter((r) => r.ok && isFileWriteTool(r.toolName) && r.targetPath.length > 0)
     .map((r) => r.targetPath);
   return {
     priorScriptRuns: extractRuns(priorRows),
@@ -314,10 +309,7 @@ export function isWorkerProjectExecAllowed(
   if (toolSpec.plane === "data" && toolSpec.sandboxMode === "readonly_shared") {
     return false;
   }
-  const allowedTypes = TOOL_CATALOG.run_project_script.allowedAgentTypes as
-    | readonly string[]
-    | undefined;
-  return !allowedTypes || allowedTypes.includes(worker.agentType);
+  return !isReadOnlyAgentType(worker.agentType);
 }
 
 export function evaluateDataTurnEmpiricalFollowUp(params: {

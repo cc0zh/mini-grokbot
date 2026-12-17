@@ -9,9 +9,9 @@ import {
   mintEpochFenceToken,
   workerReceiptSchema,
 } from "../contracts/domain.js";
+import type { TypedToolHandlerMap } from "../contracts/driver-port.js";
 import { runProperty } from "../contracts/pbt-harness.js";
 import type { RunOwnerKind, SessionKind } from "../contracts/session-state.js";
-import type { TypedToolHandlerMap } from "../contracts/tool-handler-ports.js";
 import type { Checkpoint } from "../contracts/workspace-schemas.js";
 import { DispatchPolicy } from "../governance/execution-policies.js";
 import { TurnKernel } from "../governance/turn-kernel.js";

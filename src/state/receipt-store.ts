@@ -14,11 +14,7 @@ import type {
   ToolReceiptRecord,
   ToolReceiptReplayRow,
 } from "../contracts/receipt-schemas.js";
-import {
-  FILE_READ_TOOL_SET,
-  FILE_TARGET_TOOL_SET,
-  MULTI_FILE_READ_TOOL_SET,
-} from "../contracts/tool-catalog.js";
+import { isFileReadTool, isFileTargetTool, isMultiFileReadTool } from "../contracts/tool-spec.js";
 import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import type {
   DeskTurnToolReceipt,
@@ -86,13 +82,13 @@ function resolveFileTargetInfo(
   workspacePath: string | null | undefined,
   rawOutput: string,
 ): { targetPath: string; fileSha256: string; isReadTool: boolean } {
-  if (!FILE_TARGET_TOOL_SET.has(toolName) || typeof args.path !== "string") {
+  if (!isFileTargetTool(toolName) || typeof args.path !== "string") {
     return { targetPath: "", fileSha256: "", isReadTool: false };
   }
   if (typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0) {
     return { targetPath: "", fileSha256: "", isReadTool: false };
   }
-  const isReadTool = FILE_READ_TOOL_SET.has(toolName);
+  const isReadTool = isFileReadTool(toolName);
   const resolved = resolveSafeWorkspacePath(workspacePath, args.path);
   if (!resolved.ok) {
     return { targetPath: "", fileSha256: "", isReadTool };
@@ -175,7 +171,7 @@ function collectSourceVerifiedReadBaselines(
     const receiptId = String(row.receipt_id);
     const updatedAt = String(row.created_at);
     const rawSha = String(row.file_sha256);
-    if (FILE_READ_TOOL_SET.has(toolName)) {
+    if (isFileReadTool(toolName)) {
       const norm = normalizeWorkspaceRelPath(String(row.target_path));
       if (norm.ok && SHA256_HEX_RE.test(rawSha)) {
         baselines[norm.relPath] = {
@@ -188,7 +184,7 @@ function collectSourceVerifiedReadBaselines(
       }
       continue;
     }
-    if (MULTI_FILE_READ_TOOL_SET.has(toolName) && rawSha.startsWith("{")) {
+    if (isMultiFileReadTool(toolName) && rawSha.startsWith("{")) {
       try {
         const parsed = JSON.parse(rawSha) as Record<string, unknown>;
         for (const [k, v] of Object.entries(parsed)) {
@@ -491,7 +487,7 @@ export const ReceiptStore = Object.freeze({
       const targetPath = String(row.target_path);
       if (targetPath && SHA256_HEX_RE.test(rawSha)) {
         tracked.set(targetPath, { receiptId, baselineSha256: rawSha });
-      } else if (MULTI_FILE_READ_TOOL_SET.has(toolName) && rawSha.startsWith("{")) {
+      } else if (isMultiFileReadTool(toolName) && rawSha.startsWith("{")) {
         try {
           const parsed = JSON.parse(rawSha) as Record<string, unknown>;
           for (const [k, v] of Object.entries(parsed)) {

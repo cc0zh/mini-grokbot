@@ -10,6 +10,7 @@ import {
   createTurnThinkSplitter,
   isTransientLlmStreamError,
 } from "./llm-stream-retry.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
 import {
   createKeepaliveTappedFetch,
   enrichToolExecutions,
@@ -221,9 +222,13 @@ describe("llm-stream-retry & trace-tap", () => {
     const port = (sseServer.address() as AddressInfo).port;
 
     try {
-      const registry = createTopicCapabilityRegistry(() => ["project_fs"]);
+      const registry = createTopicCapabilityRegistry(
+        () => ["project_fs", "project_exec"],
+        TEST_TOOL_POLICY_VIEW,
+      );
       const syntheticApiKey = ["unit", "loopback", "key"].join("-");
       const driver = createAgentTurnDriver({
+        tools: TEST_DEFINED_TOOLS,
         env: {
           OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
           OPENAI_API_KEY: syntheticApiKey,

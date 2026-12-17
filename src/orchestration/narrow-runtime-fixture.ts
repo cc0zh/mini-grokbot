@@ -113,12 +113,7 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     },
     emitUpdate: (
       reason: DeskUpdateReason,
-      refs: {
-        topicId?: string | null;
-        threadId?: string | null;
-        workerSessionId?: string | null;
-        attentionItemId?: string | null;
-      } = {},
+      refs: Record<string, string | null | undefined> = {},
     ) => {
       events.publish("desk.updated", {
         reason,

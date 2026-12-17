@@ -5,7 +5,17 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { mintEpochFenceToken } from "../contracts/domain.js";
-import { SECRETARY_TOOL_SET } from "../contracts/tool-catalog.js";
+import { createToolPolicyRegistryView } from "../contracts/tool-spec.js";
+import { memoryReadTool } from "../runtime/tools/memory-read.js";
+import { memoryRuleWriteTool } from "../runtime/tools/memory-rule-write.js";
+import { memorySearchTool } from "../runtime/tools/memory-search.js";
+
+const MEMORY_POLICY_VIEW = createToolPolicyRegistryView([
+  memorySearchTool.descriptor,
+  memoryReadTool.descriptor,
+  memoryRuleWriteTool.descriptor,
+]);
+
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../runtime/desk-context.js";
 import { writeWorkspaceFile } from "../state/workspace-fs.js";
@@ -63,9 +73,9 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
     cleanups.push(() => fx.close());
 
     // 1. Role tool surface isolation: secretary never gets memory_read or memory_upsert; coworker gets memory_search + memory_read + memory_rule_write
-    expect(SECRETARY_TOOL_SET.has("memory_search")).toBe(true);
-    expect(SECRETARY_TOOL_SET.has("memory_read")).toBe(false);
-    expect(SECRETARY_TOOL_SET.has("memory_upsert")).toBe(false);
+    expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_search")).toBe(true);
+    expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_read")).toBe(false);
+    expect(MEMORY_POLICY_VIEW.secretaryToolSet.has("memory_upsert")).toBe(false);
 
     const seededTopic = fx.ctx.createTopic({
       title: "初始资料种子项目",
@@ -93,6 +103,7 @@ describe("memory-operations role isolation, topic seeding, mirrors, Position-2 f
 
     const registry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopic(tid)?.capabilityPackIds ?? [],
+      MEMORY_POLICY_VIEW,
     );
     const coworkerTools = new Set(
       registry.resolveAllowedWorkerTools(topicA.id, {

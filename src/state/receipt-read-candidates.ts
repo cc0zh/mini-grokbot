@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
 import {
-  FILE_READ_TOOL_SET,
-  FILE_TARGET_TOOL_SET,
-  MULTI_FILE_READ_TOOL_SET,
-  TREE_HASH_EXEC_TOOL_SET,
-} from "../contracts/tool-catalog.js";
+  isFileReadTool,
+  isFileTargetTool,
+  isMultiFileReadTool,
+  isTreeHashExecTool,
+} from "../contracts/tool-spec.js";
 import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import type { WorkspaceManifest } from "../contracts/workspace-schemas.js";
 import { hashFileCached, isBoundWorkspaceDir, resolveSafeWorkspacePath } from "./workspace-fs.js";
@@ -224,8 +224,8 @@ function collectLaterMutatedRelPaths(
   const mutated = new Set<string>();
   for (let j = fromIdx + 1; j < executions.length; j += 1) {
     const later = executions[j];
-    if (!later?.ok || !FILE_TARGET_TOOL_SET.has(later.toolName)) continue;
-    if (FILE_READ_TOOL_SET.has(later.toolName) || typeof later.args.path !== "string") continue;
+    if (!later?.ok || !isFileTargetTool(later.toolName)) continue;
+    if (isFileReadTool(later.toolName) || typeof later.args.path !== "string") continue;
     const resolved = resolveSafeWorkspacePath(execRoot, later.args.path);
     if (resolved.ok) mutated.add(resolved.relPath);
   }
@@ -241,10 +241,10 @@ export function resolveRecordedExecutionFileSha(params: {
   fallbackFileSha256: string;
 }): string {
   const { exec, execIdx, executions, inspectable, execRoot, fallbackFileSha256 } = params;
-  if (TREE_HASH_EXEC_TOOL_SET.has(exec.toolName) && exec.postExecTreeSha256) {
+  if (isTreeHashExecTool(exec.toolName) && exec.postExecTreeSha256) {
     return exec.postExecTreeSha256;
   }
-  if (!exec.ok || !MULTI_FILE_READ_TOOL_SET.has(exec.toolName) || !isBoundWorkspaceDir(execRoot)) {
+  if (!exec.ok || !isMultiFileReadTool(exec.toolName) || !isBoundWorkspaceDir(execRoot)) {
     return fallbackFileSha256;
   }
   const uniquePaths = [...new Set(extractGrepPathsFromJson(inspectable))].slice(0, 32);

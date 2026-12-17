@@ -1,12 +1,17 @@
 import type { UserMessage } from "../../contracts/domain.js";
-import { getToolCatalogEntry } from "../../contracts/tool-catalog.js";
 import { normalizeWorkspaceRelPath } from "../../contracts/workspace-path.js";
 import type { DeskTurnToolReceipt } from "../../contracts/workspace-schemas.js";
+import {
+  normalizeMarkdownTables,
+  transformLinesOutsideFences,
+} from "./markdown-table-normalizer.js";
 import {
   formatOpeningDispatchText,
   parseMessageAttachments,
   stripInternalTaskJargon,
 } from "./parsers.js";
+
+export { normalizeMarkdownTables };
 
 export interface FoldedEnvelope {
   readonly id: string;
@@ -15,38 +20,17 @@ export interface FoldedEnvelope {
   readonly content: string;
 }
 
-export type ClassifiedUserMessage =
-  | {
-      readonly kind: "system_notice";
-      readonly text: string;
-      readonly envelopes: readonly FoldedEnvelope[];
-      readonly attachments: readonly string[];
-    }
-  | {
-      readonly kind: "user_decision";
-      readonly badge: string;
-      readonly text: string;
-      readonly envelopes: readonly FoldedEnvelope[];
-      readonly attachments: readonly string[];
-    }
-  | {
-      readonly kind: "secretary_reply";
-      readonly text: string;
-      readonly envelopes: readonly FoldedEnvelope[];
-      readonly attachments: readonly string[];
-    }
-  | {
-      readonly kind: "dispatch";
-      readonly text: string;
-      readonly envelopes: readonly FoldedEnvelope[];
-      readonly attachments: readonly string[];
-    }
-  | {
-      readonly kind: "user";
-      readonly text: string;
-      readonly envelopes: readonly FoldedEnvelope[];
-      readonly attachments: readonly string[];
-    };
+interface ClassifiedMessageBase {
+  readonly text: string;
+  readonly envelopes: readonly FoldedEnvelope[];
+  readonly attachments: readonly string[];
+}
+
+export type ClassifiedUserMessage = ClassifiedMessageBase &
+  (
+    | { readonly kind: "system_notice" | "secretary_reply" | "dispatch" | "user" }
+    | { readonly kind: "user_decision"; readonly badge: string }
+  );
 
 export interface WorkspaceFileRef {
   readonly path: string;
@@ -54,22 +38,23 @@ export interface WorkspaceFileRef {
   readonly endLine?: number | undefined;
 }
 
-const TOOL_GATE_CODE_LABELS: Readonly<Record<string, string>> = {
-  secretary_tool_forbidden: "常驻秘书不可直接执行项目工具",
-  worker_control_tool_forbidden: "执行代理不可调用调度工具",
-  capability_not_mounted: "项目未开启该权限",
-  cross_topic_denied: "禁止跨项目访问",
-  scope_forbidden: "超出允许作用域",
-  write_scope_forbidden: "超出允许写入范围",
-  readonly_sandbox_write_forbidden: "只读沙箱禁止写入",
-  delegated_trust_forbidden: "受托模式下禁止该操作",
-  caller_depth_forbidden: "超出子代理深度限制",
-  coworker_only_tool_forbidden: "仅限驻场同事调用",
-  duplicate_mutation_blocked: "同一回合重复变更已拦截",
-  mutation_budget_exceeded: "超出单轮受托变更次数上限",
-  agent_type_tool_forbidden: "当前角色无权调用",
-  workflow_nested_spawn_forbidden: "工作流内禁止嵌套派发",
-};
+const parsePairTable = (spec: string): Readonly<Record<string, string>> =>
+  Object.freeze(
+    Object.fromEntries(
+      spec.split("|").map((pair) => {
+        const idx = pair.indexOf(":");
+        return [pair.slice(0, idx), pair.slice(idx + 1)];
+      }),
+    ),
+  );
+
+const TOOL_GATE_CODE_LABELS = parsePairTable(
+  "secretary_tool_forbidden:常驻秘书不可直接执行项目工具|worker_control_tool_forbidden:执行代理不可调用调度工具|capability_not_mounted:项目未开启该权限|cross_topic_denied:禁止跨项目访问|scope_forbidden:超出允许作用域|write_scope_forbidden:超出允许写入范围|readonly_sandbox_write_forbidden:只读沙箱禁止写入|delegated_trust_forbidden:受托模式下禁止该操作|caller_depth_forbidden:超出子代理深度限制|coworker_only_tool_forbidden:仅限驻场同事调用|duplicate_mutation_blocked:同一回合重复变更已拦截|mutation_budget_exceeded:超出单轮受托变更次数上限|agent_type_tool_forbidden:当前角色无权调用|workflow_nested_spawn_forbidden:工作流内禁止嵌套派发",
+);
+
+const KNOWN_TOOL_UI_LABELS = parsePairTable(
+  "create_topic:创建新项目|dispatch_worker:派发驻场同事|dispatch_workflow:启动事务工作流|cancel_workflow:终止事务工作流|resume_workflow:续跑失败工作流|steer_worker:中场纠偏同事|stop_worker:叫停同事|dismiss_coworker:解雇归档同事|get_worker_receipt:读取同事回执|session_stats:巡检会话健康度|session_activity:巡检工具活动流|session_read:只读查看会话对话|inspect_receipt:查看存根切片|reply_worker_ask:回复或升级提问|manage_schedule:管理定时|list_topics:列出主题|memory_search:检索记忆摘要|memory_read:读取记忆正文|memory_rule_write:写入项目规则|web_search:联网搜索|web_fetch:读取网页|list_project_files:列出项目文件|read_project_file:读取项目文件|write_project_file:写入项目文件|edit_project_file:局部编辑项目文件|grep_project_files:搜索项目文件内容|find_project_files:查找项目文件|run_project_script:运行项目脚本|ask:发起提问或求助|spawn_subagent:派生子代理|activate_skill:加载技能指令|todo_write:更新任务清单",
+);
 
 const ENVELOPE_DEFS: readonly {
   readonly tag: FoldedEnvelope["tag"];
@@ -104,18 +89,9 @@ const PROTOCOL_ID_PATTERNS: readonly RegExp[] = [
   /#r_[a-zA-Z0-9_-]+/g,
 ];
 
-import {
-  normalizeMarkdownTables,
-  transformLinesOutsideFences,
-} from "./markdown-table-normalizer.js";
-
-export { normalizeMarkdownTables };
-
 export function stripProtocolIds(text: string): string {
   let out = text;
-  for (const re of PROTOCOL_ID_PATTERNS) {
-    out = out.replace(re, "");
-  }
+  for (const re of PROTOCOL_ID_PATTERNS) out = out.replace(re, "");
   out = out.replace(/\n\n【审批补充要求】/g, "\n\n补充要求：");
   return transformLinesOutsideFences(out, (line, _i, _lines, acc) => {
     acc.push(line.replace(/(?<=\S)[ \t]{2,}/g, " "));
@@ -149,8 +125,7 @@ export function extractInternalEnvelopes(raw: string): {
 }
 
 function formatSettlementNotice(body: string): string {
-  const filesMatch = /（([^）]+)）/.exec(body);
-  const filesPart = filesMatch?.[1]?.trim();
+  const filesPart = /（([^）]+)）/.exec(body)?.[1]?.trim();
   return filesPart
     ? `系统提示：检测到源码或配置变更（${filesPart}），已提醒完成项目验证后再收口。`
     : "系统提示：已提醒执行项目验证后再汇报收口。";
@@ -168,14 +143,8 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
   const cleaned = stripProtocolIds(stripInternalTaskJargon(mainText));
 
   if (/^\[系统实证收口提示\]/.test(cleaned)) {
-    return {
-      kind: "system_notice",
-      text: formatSettlementNotice(cleaned),
-      envelopes,
-      attachments,
-    };
+    return { kind: "system_notice", text: formatSettlementNotice(cleaned), envelopes, attachments };
   }
-
   for (const [re, badge] of USER_DECISION_PREFIXES) {
     if (re.test(cleaned)) {
       return {
@@ -187,7 +156,6 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
       };
     }
   }
-
   const secReplyMatch = /^\[秘书回复(?:\s+#ask_[a-zA-Z0-9_-]+)?\]\s*([\s\S]*)$/.exec(
     stripInternalTaskJargon(mainText),
   );
@@ -199,7 +167,6 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
       attachments,
     };
   }
-
   const hasBrief = /^<desk-brief\b/i.test(mainText.trim());
   if (msg.senderKind !== "user" || hasBrief) {
     return {
@@ -209,7 +176,6 @@ export function classifyUserMessage(msg: UserMessage): ClassifiedUserMessage {
       attachments,
     };
   }
-
   return { kind: "user", text: cleaned, envelopes, attachments };
 }
 
@@ -219,7 +185,7 @@ export function formatBlockedToolAttempts(
   if (attempts.length === 0) return { text: "", codes: [] };
   const codes = [...new Set(attempts.map((a) => a.code))];
   const parts = attempts.map((a) => {
-    const toolLabel = getToolCatalogEntry(a.toolName)?.label ?? a.toolName;
+    const toolLabel = KNOWN_TOOL_UI_LABELS[a.toolName] ?? a.toolName;
     const reason = TOOL_GATE_CODE_LABELS[a.code] ?? "权限策略拦截";
     return `${toolLabel}（${reason}）`;
   });
@@ -281,26 +247,15 @@ const SPECIAL_TOOL_FORMATTERS: Readonly<Record<string, (obj: Record<string, unkn
     },
   };
 
-const FALLBACK_ARG_KEYS = [
-  "path",
-  "query",
-  "pattern",
-  "command",
-  "title",
-  "brief",
-  "question",
-  "url",
-  "name",
-  "id",
-  "workerSessionId",
-  "workflowRunId",
-] as const;
+const FALLBACK_ARG_KEYS =
+  "path,query,pattern,command,title,brief,instruction,summary,question,url,name,id,workerSessionId,workflowRunId".split(
+    ",",
+  );
 
 export function formatToolReceiptDisplay(
   receipt: Pick<DeskTurnToolReceipt, "toolName" | "argsSummary" | "argsJson" | "targetPath">,
 ): { readonly label: string; readonly summary: string } {
-  const entry = getToolCatalogEntry(receipt.toolName);
-  const label = entry?.label ?? receipt.toolName;
+  const label = KNOWN_TOOL_UI_LABELS[receipt.toolName] ?? receipt.toolName;
   const obj = parseJsonObject(receipt.argsJson);
   const specialFn = SPECIAL_TOOL_FORMATTERS[receipt.toolName];
   if (obj && specialFn) {
@@ -313,10 +268,7 @@ export function formatToolReceiptDisplay(
   }
   if (receipt.targetPath) return { label, summary: receipt.targetPath };
   if (obj) {
-    const keys = entry?.detailField
-      ? [entry.detailField, ...FALLBACK_ARG_KEYS]
-      : [...FALLBACK_ARG_KEYS];
-    for (const key of keys) {
+    for (const key of FALLBACK_ARG_KEYS) {
       const val = readTrimmedStr(obj, key);
       if (val) return { label, summary: clipOneLine(stripProtocolIds(val)) };
     }
@@ -411,10 +363,9 @@ export function resolveRecommendedDecisionIndex(
     });
     if (fuzzyMatched >= 0) return fuzzyMatched;
   }
-  const tagged = options.findIndex((opt) =>
+  return options.findIndex((opt) =>
     /(?:^推荐[:：]|[（([]\s*(?:推荐|Recommended)\s*[）)\]])/i.test(opt.trim()),
   );
-  return tagged;
 }
 
 export function stripRedundantRecommendedTag(text: string): string {

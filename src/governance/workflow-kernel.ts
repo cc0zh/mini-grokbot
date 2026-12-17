@@ -1,4 +1,4 @@
-import { TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { isTreeHashExecTool } from "../contracts/tool-spec.js";
 import type {
   WorkflowAdvanceInput,
   WorkflowAdvanceResult,
@@ -91,7 +91,7 @@ function evaluateScriptGate(
       [
         treeHash.length > 0,
         r.ok,
-        TREE_HASH_EXEC_TOOL_SET.has(r.toolName),
+        isTreeHashExecTool(r.toolName),
         r.fileSha256 === treeHash,
         JSON.stringify(parseReceiptArgv(r)) === targetJson,
       ].every(Boolean),

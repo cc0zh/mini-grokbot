@@ -21,6 +21,7 @@ import {
   type HttpScheduleExternalProbeOptions,
 } from "../runtime/schedule-external-probe.js";
 import { createSkillRuntime } from "../runtime/skill-loader.js";
+import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../runtime/tools/registry.js";
 import type { WebCapabilityProviderOptions } from "../runtime/web-capabilities.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase, type SqliteDatabase } from "../state/db.js";
@@ -96,8 +97,9 @@ export function createService({
   let capabilityRegistry: TopicCapabilityRegistry;
   let attachments: ReturnType<typeof createAttachmentCasStore>;
   try {
-    capabilityRegistry = createTopicCapabilityRegistry((topicId) =>
-      desk.store.getTopicCapabilityPackIds(topicId),
+    capabilityRegistry = createTopicCapabilityRegistry(
+      (topicId) => desk.store.getTopicCapabilityPackIds(topicId),
+      ALL_TOOL_POLICY_VIEW,
     );
     const attachmentCas = createAttachmentCasStore({ dbPath, env });
     attachments = attachmentCas;
@@ -110,6 +112,7 @@ export function createService({
     const turnDriver = createAgentTurnDriver({
       env,
       capabilityRegistry,
+      tools: ALL_DEFINED_TOOLS,
       workspaceHooks,
       attachmentCas,
       ...(externalTape ? { externalTape } : {}),
@@ -429,7 +432,12 @@ export function createService({
       { includePeers },
     );
     const contextTelemetry = collected
-      ? buildContextWindowTelemetry({ collected, env, capabilityRegistry })
+      ? buildContextWindowTelemetry({
+          collected,
+          env,
+          capabilityRegistry,
+          tools: ALL_DEFINED_TOOLS,
+        })
       : undefined;
     return c.json(
       ep.deskSession.json[200].parse({

@@ -2,7 +2,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RawLlmUsage, SessionActivityEvent } from "../contracts/domain.js";
 import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
-import { TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { isTreeHashExecTool } from "../contracts/tool-spec.js";
 import type {
   ExternalTapeResolver,
   TraceRawToolCall,
@@ -92,7 +92,7 @@ function extractPostExecTreeSha256(rawOutput: string): string | undefined {
 }
 
 export function enrichSingleToolExecution(exec: ToolExecutionCapture): ToolExecutionCapture {
-  if (exec.postExecTreeSha256 || !TREE_HASH_EXEC_TOOL_SET.has(exec.toolName)) {
+  if (exec.postExecTreeSha256 || !isTreeHashExecTool(exec.toolName)) {
     return exec;
   }
   const postExecTreeSha256 = extractPostExecTreeSha256(exec.rawOutput);

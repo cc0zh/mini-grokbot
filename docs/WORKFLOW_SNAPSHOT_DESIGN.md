@@ -59,7 +59,7 @@
   - 物化步骤：
     1. **同卷独立沙箱目录与两阶段同盘原子落盘**：在 `<workspacePath>` 所在卷的独立托管沙箱根目录（路径不含 `.desk` 片段，既避免工具输出绝对路径被模型回填后触发 `project-exec.ts` 的 `BLOCKED_DESK_PATTERN` 拦截，也避免主目录文件树监听抖动）创建活跃沙箱 `<sandboxRoot>/<snapshotId>/`；最终合流/晋升写回真实 `workspacePath` 时，**必须继续复用 `checkpoints.ts` 现有的同盘 `<workspacePath>/.desk/.rewind_stage_<uuid>` 两阶段暂存 + `renameSync`**，严禁跨盘符（如 `C:` 临时目录向 `D:` 工作区）直接 `renameSync` 触发 `EXDEV`。
     2. **从 `.desk/blobs/` 独立文件复制（禁止硬链接与禁止 `0o444` 只读）**：遍历基线 `baseManifest`，确保源文件已存入 `.desk/blobs/<sha256>` 后，调用 `copyFileSync` 将 Blob 独立复制至沙箱对应相对路径——彻底阻断 `run_project_script` 外部进程原地 `O_TRUNC` 覆写改穿 `.desk/blobs/<sha256>` 与并行兄弟分支；同时**严禁**对 `.desk/blobs/*` 设置 `0o444` 只读权限，避免 Windows NTFS 下测试清理 `rmSync` 或后续回收触发 `EPERM`。
-    3. **重依赖目录只读联接与 `.desk` 屏蔽**：若 `workspacePath` 顶层存在 `node_modules` 或 `.venv` 等已排除在 Manifest 之外的依赖目录，在沙箱顶层创建目录联接（Windows `junction` / POSIX `symlink`）以便测试脚本直接运行（无需折腾各前端工具互不兼容的缓存环境变量，依靠 §3.4 的本机脚本并发信号量限制并发子进程数消除缓存锁争用）；`project-tools.ts` 与 `project-exec.ts` 的 `BLOCKED_DESK_PATTERN` 继续物理阻断任何沙箱访问 `.desk` 目录。
+    3. **重依赖目录只读联接与 `.desk` 屏蔽**：若 `workspacePath` 顶层存在 `node_modules` 或 `.venv` 等已排除在 Manifest 之外的依赖目录，在沙箱顶层创建目录联接（Windows `junction` / POSIX `symlink`）以便测试脚本直接运行（无需折腾各前端工具互不兼容的缓存环境变量，依靠 §3.4 的本机脚本并发信号量限制并发子进程数消除缓存锁争用）；`workspace-path.ts` 与 `project-exec.ts` 的 `BLOCKED_DESK_PATTERN` 继续物理阻断任何沙箱访问 `.desk` 目录。
     4. **先拆联接再清理的生命周期回收**：快照进入 `promoted`、`dropped` 或被 `Rewind` 作废后，在事务外由 `EffectInterpreter` 异步清理对应沙箱临时目录；**递归 `rmSync` 前必须先显式解除沙箱顶层 `node_modules` / `.venv` 的 `junction / symlink` 联接点**，确保任何异常路径下绝不误伤主目录真实依赖（同时保留 `.desk/blobs/` 中的内容寻址对象供历史溯源与回退使用）。
 
 ### 2.3 基于 `tool_receipts` 的确定性读写集提取与原子合流算子
@@ -242,7 +242,7 @@ CREATE INDEX IF NOT EXISTS workflow_runs_by_topic_created ON workflow_runs(topic
    - `snapshots` 表一切 `INSERT / UPDATE / DELETE` 仅允许出现在 `src/state/snapshot-store.ts`；`workflow_runs` 表一切写入仅允许出现在 `src/state/workflow-store.ts`（`[SQL_WRITE_FANIN]`）。跨 `snapshots` / `memory_items` / `checkpoints` / `rewind_journal` / `threads` 的晋升、淘汰与回退原子事务，统一在 `src/state/desk-store.ts` 的 `transaction()` 门面内组合调用各单表 owner 模块的写函数完成。
    - `session-turn-engine.ts`、`session-mailbox.ts`、`session-handoff.ts` 内**严禁出现任何角色字符串字面量**（`"secretary"`, `"standalone"`, `"worker"`, `"scout"`, `"subworker"`），一切差异通过 `RoleCapabilities` 与 `RoleSpec` 注入（`[ROLE_COLORBLIND_ENGINE]`）。
 4. **工具单一事实源与 Prefix Cache 铁律**：
-   - 新增工具（如控制面 `dispatch_workflow`、数据面 `spawn_subagent`）及调用深度策略（如 `maxCallerDepth: 1`）必须首先声明在 `src/contracts/tool-catalog.ts` 的 `TOOL_CATALOG` 中，自动派生角色绑定、深度裁剪与进度文案；严禁在 `tool-gate.ts` / `capabilities.ts` / `receipt-store.ts` 硬编码具体工具名（`[TOOL_CATALOG_SSOT]`）。
+   - 新增工具（如控制面 `dispatch_workflow`、数据面 `spawn_subagent`）及调用深度策略（如 `maxCallerDepth: 1`）内聚声明于 `src/runtime/tools/<kebab>.ts` 的 `ToolDescriptor` 中并经 `ToolPolicyRegistryView` 自动派生角色绑定与深度裁剪；严禁在 `tool-gate.ts` / `capabilities.ts` 硬编码具体工具名。
    - `SECRETARY_SYSTEM_PROMPT` 中的可用工具列表在模块加载期从 `SECRETARY_TOOL_IDS` 静态派生一次常量字符串（运行期 100% 字节不变、零 Prefix Cache 失效且永不与 `TOOL_CATALOG` 漂移）；严禁在 `SECRETARY_SYSTEM_PROMPT` 或 `WORKER_SYSTEM_PROMPT` 中拼入任何运行期动态变量；所有后台定时器必须调用 `.unref()`。
 5. **四层零 Mock 验证红线（0 付费 API 调用）**：
    - 全仓测试严禁内部业务模块劫持与过程断言（`NO_MODULE_MOCKING` / `NO_PROCESS_ASSERTION`），优先编写紧邻子系统源码的同目录进程内场景测试（`src/**/*.test.ts`）与有界形式化验证（`scripts/verify/formal/*.formal.ts`）。

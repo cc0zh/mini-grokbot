@@ -2,8 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { WORKER_TOOL_IDS } from "../contracts/tool-catalog.js";
-import { TOOL_PARAM_SCHEMAS } from "../contracts/tool-handler-ports.js";
+import { createToolPolicyRegistryView } from "../contracts/tool-spec.js";
 import {
   editWorkspaceFile,
   listWorkspaceTree,
@@ -11,16 +10,31 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import {
-  type ProjectToolRuntimeContext,
-  runEditProjectFileTool,
-  runFindProjectFilesTool,
-  runGrepProjectFilesTool,
-  runListProjectFilesTool,
-  runProjectScriptTool,
-  runReadProjectFileTool,
-  runWriteProjectFileTool,
-} from "./project-tools.js";
+import type { ProjectToolRuntimeContext } from "./tools/define-tool.js";
+import { editProjectFileTool } from "./tools/edit-project-file.js";
+import { findProjectFilesTool } from "./tools/find-project-files.js";
+import { grepProjectFilesTool } from "./tools/grep-project-files.js";
+import { listProjectFilesTool } from "./tools/list-project-files.js";
+import { readProjectFileTool } from "./tools/read-project-file.js";
+import { runProjectScriptTool } from "./tools/run-project-script.js";
+import { writeProjectFileTool } from "./tools/write-project-file.js";
+
+const PROJECT_POLICY_VIEW = createToolPolicyRegistryView([
+  listProjectFilesTool.descriptor,
+  readProjectFileTool.descriptor,
+  writeProjectFileTool.descriptor,
+  editProjectFileTool.descriptor,
+  grepProjectFilesTool.descriptor,
+  findProjectFilesTool.descriptor,
+  runProjectScriptTool.descriptor,
+]);
+const runEditProjectFileTool = editProjectFileTool.execute;
+const runFindProjectFilesTool = findProjectFilesTool.execute;
+const runGrepProjectFilesTool = grepProjectFilesTool.execute;
+const runListProjectFilesTool = listProjectFilesTool.execute;
+const runProjectScriptToolExec = runProjectScriptTool.execute;
+const runReadProjectFileTool = readProjectFileTool.execute;
+const runWriteProjectFileTool = writeProjectFileTool.execute;
 
 describe("project-tools surgical workspace operations & CRLF preservation", () => {
   const tempDirs: string[] = [];
@@ -56,10 +70,10 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
       "find_project_files",
       "read_project_file",
     ] as const) {
-      expect(WORKER_TOOL_IDS).toContain(toolId);
+      expect(PROJECT_POLICY_VIEW.workerToolIds).toContain(toolId);
     }
     expect(
-      TOOL_PARAM_SCHEMAS.read_project_file.safeParse({
+      readProjectFileTool.schema.safeParse({
         path: "docs/design.md",
         offset: 48,
         limit: 10,
@@ -182,7 +196,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
     expect(unboundWrite.isError).toBe(true);
     expect(unboundWrite.details).toEqual({ ok: false, code: "workspace_not_bound" });
 
-    const unboundScript = await runProjectScriptTool({}, { command: "node", args: ["-v"] });
+    const unboundScript = await runProjectScriptToolExec({}, { command: "node", args: ["-v"] });
     expect(unboundScript.isError).toBe(true);
     expect(unboundScript.details).toEqual({ ok: false, code: "workspace_not_bound" });
 
@@ -235,7 +249,7 @@ describe("project-tools surgical workspace operations & CRLF preservation", () =
       { type: "image", mimeType: "image/png", data: "YWJj" },
     ]);
 
-    const scriptOk = await runProjectScriptTool(visionAndSnapCtx, { command: "node" });
+    const scriptOk = await runProjectScriptToolExec(visionAndSnapCtx, { command: "node" });
     expect(scriptOk.isError).toBe(false);
     expect(maxObservedExecDepth).toBe(1);
     expect(execDepth).toBe(0);

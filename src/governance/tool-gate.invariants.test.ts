@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
-import { getToolCatalogEntry } from "../contracts/tool-catalog.js";
+import { createToolPolicyRegistryView } from "../contracts/tool-spec.js";
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import {
   createToolGate,
@@ -11,8 +11,94 @@ import {
 } from "./tool-gate.js";
 
 describe("governance/tool-gate & capabilities role/plane invariants", () => {
-  const fullRegistry = createTopicCapabilityRegistry((topicId) =>
-    topicId === "topic-empty" ? [] : [...CAPABILITY_PACK_IDS],
+  const policyView = createToolPolicyRegistryView([
+    {
+      id: "dispatch_worker",
+      label: "dispatch",
+      progressPhrase: "dispatch",
+      risk: "control",
+      controlPlaneGroup: "control",
+      forbidInWorkflowNode: true,
+    },
+    {
+      id: "manage_schedule",
+      label: "schedule",
+      progressPhrase: "schedule",
+      risk: "control",
+      controlPlaneGroup: "control",
+      delegatedPolicy: "list_action_only",
+      forbidInWorkflowNode: true,
+    },
+    {
+      id: "read_project_file",
+      label: "read",
+      progressPhrase: "read",
+      risk: "read",
+      capabilityPack: "project_fs",
+      fileAccess: "read",
+      detailField: "path",
+    },
+    {
+      id: "write_project_file",
+      label: "write",
+      progressPhrase: "write",
+      risk: "write",
+      capabilityPack: "project_fs",
+      fileAccess: "write",
+      detailField: "path",
+      allowedAgentTypes: ["general", "worker", "tester"],
+      writeScopeGatedForAgentTypes: ["tester"],
+    },
+    {
+      id: "edit_project_file",
+      label: "edit",
+      progressPhrase: "edit",
+      risk: "write",
+      capabilityPack: "project_fs",
+      fileAccess: "write",
+      detailField: "path",
+      allowedAgentTypes: ["general", "worker", "tester"],
+      writeScopeGatedForAgentTypes: ["tester"],
+    },
+    {
+      id: "web_search",
+      label: "web",
+      progressPhrase: "web",
+      risk: "read",
+      capabilityPack: "web_search_fetch",
+    },
+    {
+      id: "ask",
+      label: "ask",
+      progressPhrase: "ask",
+      risk: "control",
+      workerBuiltIn: true,
+      maxCallerDepth: 1,
+    },
+    {
+      id: "spawn_subagent",
+      label: "spawn",
+      progressPhrase: "spawn",
+      risk: "control",
+      workerBuiltIn: true,
+      maxCallerDepth: 1,
+      allowedAgentTypes: ["general", "worker"],
+      forbidInWorkflowNode: true,
+    },
+    {
+      id: "todo_write",
+      label: "todo",
+      progressPhrase: "todo",
+      risk: "control",
+      workerBuiltIn: true,
+      coworkerOnly: true,
+      idempotentSessionState: true,
+      maxCallerDepth: 1,
+    },
+  ]);
+  const fullRegistry = createTopicCapabilityRegistry(
+    (topicId) => (topicId === "topic-empty" ? [] : [...CAPABILITY_PACK_IDS]),
+    policyView,
   );
 
   it("enforces plane separation, cross-topic denial, capability pack attenuation, and caller depth limits", () => {
@@ -175,6 +261,7 @@ describe("governance/tool-gate & capabilities role/plane invariants", () => {
         trustLevel: "delegated",
         toolName: "manage_schedule",
         args: { action: "create", topicId: "topic-a" },
+        policyView,
       }),
     ).toMatchObject({ allowed: false, code: "delegated_trust_forbidden" });
 
@@ -184,6 +271,7 @@ describe("governance/tool-gate & capabilities role/plane invariants", () => {
         trustLevel: "delegated",
         toolName: "manage_schedule",
         args: { action: "list" },
+        policyView,
       }),
     ).toEqual({ allowed: true });
   });
@@ -233,7 +321,7 @@ describe("governance/tool-gate & capabilities role/plane invariants", () => {
     const [wrappedAsk] = wrapToolsWithGate(
       [askTool],
       gate,
-      (name) => getToolCatalogEntry(name)?.risk ?? "read",
+      (name) => policyView.get(name)?.risk ?? "read",
     );
 
     if (!wrappedAsk) throw new Error("missing wrappedAsk");

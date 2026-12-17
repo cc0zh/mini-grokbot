@@ -15,7 +15,6 @@ import { join } from "node:path";
 import { describe, it } from "vitest";
 import { runProperty } from "../contracts/pbt-harness.js";
 import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
-import { WORKER_TOOL_IDS } from "../contracts/tool-catalog.js";
 import {
   diffManifests,
   type SnapshotRecord,
@@ -363,7 +362,6 @@ describe("CAS+CoW workspace staging, WAL promotion & crash-recovery property-bas
           assert.equal(child0.parentSnapshotId, b0.id);
           assert.equal(child0.sandboxMode, "readonly_shared");
           assert.notEqual(b0.id, b1.id);
-          assert.equal((WORKER_TOOL_IDS as readonly string[]).includes("memory_upsert"), false);
 
           const ownerRule = createOwnerMemoryItem(db, {
             scope: "topic",

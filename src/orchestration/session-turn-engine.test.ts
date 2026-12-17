@@ -582,11 +582,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { workerReceiptSchema } from "../contracts/domain.js";
-import { WORKER_TOOL_IDS } from "../contracts/tool-catalog.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { runProjectScript } from "../runtime/project-exec.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -1049,9 +1049,11 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
       let d!: DeskCoordinator;
       const driver = createAgentTurnDriver({
         env,
-        capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-          d.store.getTopicCapabilityPackIds(tid),
+        capabilityRegistry: createTopicCapabilityRegistry(
+          (tid) => d.store.getTopicCapabilityPackIds(tid),
+          TEST_TOOL_POLICY_VIEW,
         ),
+        tools: TEST_DEFINED_TOOLS,
         workspaceHooks,
       });
       d = new DeskCoordinator(db, driver, env, null, null, null, workspaceHooks);
@@ -1222,7 +1224,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
       "grep_project_files",
       "find_project_files",
     ] as const) {
-      expect(WORKER_TOOL_IDS).toContain(toolId);
+      expect(TEST_TOOL_POLICY_VIEW.workerToolIds).toContain(toolId);
     }
     expect(workerReceiptSchema.safeParse({ status: "done", summary: "ok" }).success).toBe(true);
     expect(
@@ -1638,9 +1640,11 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     };
     const driver = createAgentTurnDriver({
       env,
-      capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-        desk.store.getTopicCapabilityPackIds(tid),
+      capabilityRegistry: createTopicCapabilityRegistry(
+        (tid) => desk.store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
       ),
+      tools: TEST_DEFINED_TOOLS,
       workspaceHooks,
     });
     desk = new DeskCoordinator(db, driver, env, null, null, null, workspaceHooks);
