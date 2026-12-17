@@ -1,8 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import type { MemoryItem, MemoryMirrorFile, MemoryScope } from "../contracts/memory-schemas.js";
-import { listMemoryItems } from "./memory.js";
 
 export const READONLY_MIRROR_BANNER =
   "<!-- 自动生成的只读镜像，请勿直接编辑，修改请使用工作台记忆抽屉 -->";
@@ -60,20 +58,12 @@ function writeMirrorFile(absPath: string, content: string): void {
   writeFileSync(absPath, content, "utf8");
 }
 
-export function syncGlobalMemoryMirrors(db: DatabaseSync, globalMemoryDir: string | null): void {
+export function writeGlobalMemoryMirrorFiles(
+  globalMemoryDir: string | null,
+  rules: readonly MemoryItem[],
+  experiences: readonly MemoryItem[],
+): void {
   if (!globalMemoryDir) return;
-  const rules = listMemoryItems(db, {
-    scope: "global",
-    kind: "rule",
-    status: "active",
-    limit: 200,
-  });
-  const experiences = listMemoryItems(db, {
-    scope: "global",
-    kind: "experience",
-    status: "all",
-    limit: 200,
-  });
   writeMirrorFile(path.join(globalMemoryDir, "RULES.md"), renderRulesMarkdown("全局", rules));
   writeMirrorFile(
     path.join(globalMemoryDir, "MEMORY.md"),
@@ -81,28 +71,14 @@ export function syncGlobalMemoryMirrors(db: DatabaseSync, globalMemoryDir: strin
   );
 }
 
-export function syncTopicMemoryMirrors(
-  db: DatabaseSync,
-  topicId: string,
+export function writeTopicMemoryMirrorFiles(
   topicTitle: string,
   workspacePath: string | null | undefined,
+  rules: readonly MemoryItem[],
+  experiences: readonly MemoryItem[],
 ): void {
   if (!workspacePath || !existsSync(workspacePath)) return;
   const mirrorDir = path.join(workspacePath, ".desk", "memory");
-  const rules = listMemoryItems(db, {
-    scope: "topic",
-    topicId,
-    kind: "rule",
-    status: "active",
-    limit: 200,
-  });
-  const experiences = listMemoryItems(db, {
-    scope: "topic",
-    topicId,
-    kind: "experience",
-    status: "all",
-    limit: 200,
-  });
   writeMirrorFile(path.join(mirrorDir, "RULES.md"), renderRulesMarkdown(topicTitle, rules));
   writeMirrorFile(path.join(mirrorDir, "MEMORY.md"), renderMemoryMarkdown(topicTitle, experiences));
 }

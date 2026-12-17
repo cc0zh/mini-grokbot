@@ -4,19 +4,42 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
+import { diffManifests } from "../contracts/workspace-schemas.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
+import { SessionStore } from "../state/session-store.js";
+import { getSnapshotStore } from "../state/snapshot-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import {
   computeManifestTreeSha256,
+  listWorkspaceTree,
   readWorkspaceFileRange,
   scanWorkspaceManifest,
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { createMemoryOp, listMemoryOp } from "./memory-operations.js";
+import {
+  materializeCowSandbox,
+  removePathWithRetry,
+  teardownSandboxDir,
+} from "../state/workspace-stage.js";
+import {
+  discardForkOp,
+  forkCheckpointOp,
+  promoteForkOp,
+  settleForkedCoworkerTurnOp,
+} from "./checkpoint-fork-operations.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
-import { listCheckpointsOp, rewindCheckpointOp } from "./project-operations.js";
+import {
+  createCoworkerSessionOp,
+  listCheckpointsOp,
+  rewindCheckpointOp,
+} from "./project-operations.js";
+import {
+  commitPreparedTaskCompletionInTx,
+  prepareTaskCompletionCheckpoint,
+} from "./session-checkpoint.js";
 import {
   dropSnapshotSubtreeOp,
   forkSnapshotOp,
@@ -48,7 +71,11 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       const root = makeTempDir("promotion-");
       const ws = join(root, "ws");
       mkdirSync(ws, { recursive: true });
+      const db = openDatabase(":memory:");
       const fx = createNarrowRuntimeContextFixture({
+        db,
+        ownsDb: true,
+        snapshots: getSnapshotStore(db),
         env: { DESK_SANDBOX_ROOT: join(root, "sandboxes") },
       });
       cleanups.push(() => fx.close());
@@ -137,7 +164,11 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     // Plain non-Git directory
     expect(existsSync(join(workspaceDir, ".git"))).toBe(false);
 
+    const db = openDatabase(":memory:");
     const fx = createNarrowRuntimeContextFixture({
+      db,
+      ownsDb: true,
+      snapshots: getSnapshotStore(db),
       globalMemoryDir: globalMemDir,
       env: { DESK_SANDBOX_ROOT: sandboxRoot },
     });
@@ -187,28 +218,13 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       });
     };
 
-    // 1. Create topic + seed baseline mainline memory & mirror
+    // 1. Create topic
     const topic = fx.ctx.createTopic({
       title: "Non-Git Snapshot Project",
       workspacePath: workspaceDir,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
       autoDispatch: true,
     });
-    const baseMemRes = createMemoryOp(fx.ctx, {
-      scope: "topic",
-      topicId: topic.id,
-      kind: "experience",
-      summary: "Baseline mainline finding v0",
-      detail: "Original mainline experience before isolated branching.",
-    });
-    expect(baseMemRes.status).toBe(201);
-    if (baseMemRes.status !== 201) return;
-    const baseMem = baseMemRes.data;
-
-    const memoryMirrorPath = join(workspaceDir, ".desk", "memory", "MEMORY.md");
-    expect(existsSync(memoryMirrorPath)).toBe(true);
-    const baselineMirrorText = readFileSync(memoryMirrorPath, "utf8");
-    expect(baselineMirrorText).toContain("Baseline mainline finding v0");
 
     // 2. Fork two cow_isolated branches (A and B) with dedicated workers
     const branchA = forkSnapshotOp(fx.ctx, {
@@ -233,7 +249,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     // 3. Branch A writes src/app.txt + executes real runProjectScript inside sandbox -> records postExecTreeSha256
     const branchAAppContent = "v1-branch-a-app\nTOKEN_SHARED_A\n";
     const branchAScriptPayload = "branch-a-script-artifact-ok";
-    const branchAMemSummary = "Mainline V0 finding v1";
 
     const writeARes = writeWorkspaceFile(branchA.sandboxDir, "src/app.txt", branchAAppContent);
     expect(writeARes.ok).toBe(true);
@@ -269,12 +284,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     );
     expect(readFileSync(join(workspaceDir, "src", "app.txt"), "utf8")).toBe(initialAppText);
     expect(existsSync(join(workspaceDir, "src", "a-script-out.txt"))).toBe(false);
-    expect(
-      listMemoryOp(fx.ctx, { topicId: topic.id, status: "all" }).items.some(
-        (m) => m.summary === branchAMemSummary,
-      ),
-    ).toBe(false);
-    expect(readFileSync(memoryMirrorPath, "utf8")).toBe(baselineMirrorText);
 
     const execReceipt = branchAReceipts.find((r) => r.toolName === "run_project_script");
     expect(execReceipt?.fileSha256).toMatch(/^[0-9a-f]{64}$/);
@@ -414,27 +423,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     }
     expect(promo.promotedMemoryIds).toEqual([]);
 
-    const committedAfterPromo = fx.store.transaction(() =>
-      fx.store.memory.recordExperience({
-        topicId: topic.id,
-        summary: branchAMemSummary,
-        detail: "Committed to mainline V0 LSM store decoupled from snapshot promotion.",
-        supersedesId: baseMem.id,
-      }),
-    );
-    expect(committedAfterPromo.ok).toBe(true);
-    fx.store.memory.syncTopicMirrors(topic.id, topic.title, workspaceDir);
-
-    const memAfterPromo = listMemoryOp(fx.ctx, { topicId: topic.id, status: "all" }).items;
-    const promotedMem = memAfterPromo.find((m) => m.summary === branchAMemSummary);
-    expect(promotedMem?.status).toBe("active");
-    expect(promotedMem?.snapshotId).toBeNull();
-    expect(promotedMem?.checkpointId).toBeNull();
-    const oldMainMem = memAfterPromo.find((m) => m.id === baseMem.id);
-    expect(oldMainMem?.status).toBe("superseded");
-    expect(oldMainMem?.supersededBy).toBe(promotedMem?.id);
-    expect(readFileSync(memoryMirrorPath, "utf8")).toContain(branchAMemSummary);
-
     expect(existsSync(branchA.sandboxDir)).toBe(false);
     expect(readFileSync(join(workspaceDir, ".venv", "lib", "sentinel.txt"), "utf8")).toBe(
       venvSentinelText,
@@ -443,7 +431,7 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       nmSentinelText,
     );
 
-    // 9. Drop Branch B -> 0 dropped memories, sandbox deleted, sentinels & V0 memory intact
+    // 9. Drop Branch B -> 0 dropped memories, sandbox deleted, sentinels intact
     const dropB = dropSnapshotSubtreeOp(fx.ctx, branchB.snapshot.id);
     expect(dropB.ok).toBe(true);
     if (dropB.ok) {
@@ -451,10 +439,6 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       expect(dropB.droppedMemories).toBe(0);
     }
     expect(existsSync(branchB.sandboxDir)).toBe(false);
-    const activeV0AfterDrop = fx.store.memory.getById(promotedMem?.id ?? "");
-    expect(activeV0AfterDrop?.status).toBe("active");
-    expect(activeV0AfterDrop?.snapshotId).toBeNull();
-    expect(activeV0AfterDrop?.checkpointId).toBeNull();
     expect(readFileSync(join(workspaceDir, ".venv", "lib", "sentinel.txt"), "utf8")).toBe(
       venvSentinelText,
     );
@@ -688,5 +672,366 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
       reason: "live_workspace_drift",
       conflictPaths: ["src/f.txt"],
     });
+  });
+
+  it("enforces snapshots STRICT table indexes, CHECK constraints, branch provenance & ignored-file preservation on promoteWithWal", () => {
+    const root = makeTempDir("snap-wal-checks-");
+    const ws = join(root, "ws");
+    mkdirSync(join(ws, "src"), { recursive: true });
+    mkdirSync(join(ws, "dist"), { recursive: true });
+    const db = openDatabase(":memory:");
+    cleanups.push(() => db.close());
+
+    const store = new SessionStore(db);
+    const snapshots = getSnapshotStore(db);
+    const topic = store.createTopic({
+      title: "Branch provenance & DDL checks",
+      workspacePath: ws,
+      capabilityPackIds: ["project_fs"],
+      autoDispatch: true,
+    });
+
+    for (const idx of [
+      "snapshots_by_topic_status",
+      "snapshots_by_parent",
+      "snapshots_by_workflow_run",
+    ]) {
+      expect(
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(idx),
+      ).toBeTruthy();
+    }
+    const ts = "2026-01-01T00:00:00.000Z";
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
+           VALUES ('snap-bad-mode', ?, 'invalid_mode', 'active', ?, ?)`,
+        )
+        .run(topic.id, ts, ts),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO snapshots (id, topic_id, parent_snapshot_id, sandbox_mode, status, created_at, updated_at)
+           VALUES ('snap-self', ?, 'snap-self', 'cow_isolated', 'active', ?, ?)`,
+        )
+        .run(topic.id, ts, ts),
+    ).toThrow(/CHECK constraint failed/);
+
+    const snapshotIds = ["first", "second"].map(
+      (id) =>
+        snapshots.forkSnapshot({
+          id,
+          topicId: topic.id,
+          branchKey: id,
+          sandboxMode: "cow_isolated",
+          baseManifest: {},
+        }).id,
+    );
+    expect(() =>
+      db.prepare("UPDATE snapshots SET base_manifest_json = '[]' WHERE id = 'first'").run(),
+    ).toThrow(/CHECK constraint failed/);
+    expect(() =>
+      db.prepare("UPDATE snapshots SET write_set_json = '{}' WHERE id = 'first'").run(),
+    ).toThrow(/CHECK constraint failed/);
+
+    writeFileSync(join(ws, "alias.txt"), "same");
+    writeFileSync(join(ws, "output.txt"), "same");
+    const live = scanWorkspaceManifest(ws);
+    const head = { ...live };
+    delete head["alias.txt"];
+    snapshots.updateHeadAndSets("second", {
+      headManifest: head,
+      readSet: {},
+      writeSet: diffManifests({}, head),
+    });
+    const missingSha = createHash("sha256").update("same", "utf8").digest("hex");
+    const badPromo = snapshots.promoteWithWal({
+      snapshotIds,
+      topicId: topic.id,
+      workspacePath: ws,
+      currentManifest: live,
+      targetTree: live,
+      checkpoint: { intentSummary: "No sandbox bytes" },
+    });
+    expect(badPromo).toEqual({ ok: false, code: "manifest_missing" });
+    expect(existsSync(join(ws, ".desk", "blobs", missingSha))).toBe(false);
+    for (const id of snapshotIds) expect(snapshots.getById(id)?.status).not.toBe("promoted");
+
+    // Ignored .env / dist / *.sqlite stay intact across promoteWithWal
+    writeFileSync(join(ws, ".gitignore"), "dist/\n.env*\n*.sqlite\n", "utf8");
+    writeFileSync(join(ws, ".env.local"), "KEEP_SECRET=1\n", "utf8");
+    writeFileSync(join(ws, "dist", "out.js"), "compiled();\n", "utf8");
+    writeFileSync(join(ws, "local.sqlite"), "sqlite-bytes", "utf8");
+    writeFileSync(join(ws, "src", "main.ts"), "export const step = 1;\n", "utf8");
+    const baseM = scanWorkspaceManifest(ws);
+    const snap = snapshots.forkSnapshot({
+      id: "snap_promo_1",
+      topicId: topic.id,
+      branchKey: "main",
+      sandboxMode: "cow_isolated",
+      baseManifest: baseM,
+    });
+    const cow = materializeCowSandbox({
+      workspacePath: ws,
+      snapshotId: snap.id,
+      baseManifest: baseM,
+      env: { DESK_SANDBOX_ROOT: join(root, "sandboxes") },
+    });
+    writeFileSync(join(cow.sandboxDir, "src", "main.ts"), "export const step = 3;\n", "utf8");
+    const promo = snapshots.promoteWithWal({
+      snapshotIds: [snap.id],
+      topicId: topic.id,
+      workspacePath: ws,
+      targetTree: scanWorkspaceManifest(cow.sandboxDir),
+      sourceSandboxDir: cow.sandboxDir,
+      checkpoint: { intentSummary: "Promote step 3" },
+    });
+    expect(promo.ok).toBe(true);
+    expect(readFileSync(join(ws, "src", "main.ts"), "utf8")).toBe("export const step = 3;\n");
+    expect(readFileSync(join(ws, ".env.local"), "utf8")).toBe("KEEP_SECRET=1\n");
+    expect(readFileSync(join(ws, "dist", "out.js"), "utf8")).toBe("compiled();\n");
+    expect(readFileSync(join(ws, "local.sqlite"), "utf8")).toBe("sqlite-bytes");
+    expect(snapshots.getById(snap.id)?.status).toBe("promoted");
+    teardownSandboxDir(cow.sandboxDir);
+    removePathWithRetry(ws);
+  });
+
+  it("clones mid-timeline Turn-1 slice on forkCheckpointOp, isolates v3 CoW edits, diffs against base & live, rejects strict_patch drift (409), promotes while preserving .env & dist/, and rewinds to backupCheckpoint", async () => {
+    const root = makeTempDir("mgb-fork-cp-");
+    const ws = join(root, "real-repo");
+    const sandboxRoot = join(root, "sandboxes");
+    mkdirSync(join(ws, "src"), { recursive: true });
+    mkdirSync(join(ws, "dist"), { recursive: true });
+    writeFileSync(
+      join(ws, ".gitignore"),
+      ["# repo ignore", ".env", "dist/", "*.log", "!important.log"].join("\n"),
+      "utf8",
+    );
+    writeFileSync(join(ws, ".env"), "OPENAI_API_KEY=local-secret-do-not-touch\n", "utf8");
+    writeFileSync(join(ws, "dist", "bundle.js"), "console.log('compiled-v0');\n", "utf8");
+    writeFileSync(join(ws, "noise.log"), "ephemeral debug noise\n", "utf8");
+    writeFileSync(join(ws, "important.log"), "tracked audit log\n", "utf8");
+    writeFileSync(join(ws, "src", "calc.js"), "export const calc = (n) => n;\n", "utf8");
+
+    const db = openDatabase(":memory:");
+    const snapshots = getSnapshotStore(db);
+    const fx = createNarrowRuntimeContextFixture({
+      db,
+      ownsDb: true,
+      snapshots,
+      env: { DESK_SANDBOX_ROOT: sandboxRoot },
+      onSpawnDelegatedTurn: async (workerSessionId, task) => {
+        const worker = fx.store.getWorkerSession(workerSessionId);
+        const snap = worker?.activeSnapshotId ? snapshots.getById(worker.activeSnapshotId) : null;
+        if (!worker || !snap?.sandboxRelDir) return;
+        writeWorkspaceFile(
+          snap.sandboxRelDir,
+          "src/calc.js",
+          "export const calc = (n) => (n * (n + 1)) / 2; // v3 gauss formula\n",
+        );
+        fx.store.transaction(() => {
+          const started = fx.store.startRun({
+            threadId: workerSessionId,
+            submissionId: `sub_${randomUUID()}`,
+            userText: task,
+            ownerKind: "human",
+          });
+          fx.store.completeRun({
+            runId: started.runId,
+            threadId: workerSessionId,
+            replyText: "已完成本轮代码与经验更新。",
+          });
+          fx.store.saveWorkerReceipt(
+            workerSessionId,
+            { status: "done", summary: "v3 gauss formula", changedFiles: ["src/calc.js"] },
+            "done",
+          );
+        });
+        settleForkedCoworkerTurnOp(fx.ctx, workerSessionId);
+      },
+    });
+    cleanups.push(() => fx.close());
+
+    const topic = fx.ctx.createTopic({
+      title: "算法方案对比仓库",
+      capabilityPackIds: [...CAPABILITY_PACK_IDS],
+      autoDispatch: true,
+      workspacePath: ws,
+    });
+    const treePaths = listWorkspaceTree(ws).map((e) => e.path);
+    expect(treePaths).toContain("src/calc.js");
+    expect(treePaths).toContain("important.log");
+    expect(treePaths).not.toContain(".env");
+    expect(treePaths).not.toContain("noise.log");
+    expect(treePaths.some((p) => p.startsWith("dist"))).toBe(false);
+
+    const workerRes = createCoworkerSessionOp(fx.ctx, {
+      topicId: topic.id,
+      name: "主线工程师",
+    });
+    expect(workerRes.status).toBe(201);
+    if (workerRes.status !== 201) return;
+    const mainWorkerId = workerRes.data.id;
+
+    const runMainlineEditTurn = (userText: string, nextCalcJs: string) => {
+      const topicRow = fx.store.getTopic(topic.id);
+      if (!topicRow) throw new Error("Topic missing");
+      const baselineManifest = scanWorkspaceManifest(ws);
+      writeWorkspaceFile(ws, "src/calc.js", nextCalcJs);
+      const replyText = "已完成本轮代码与经验更新。";
+      fx.store.transaction(() => {
+        const started = fx.store.startRun({
+          threadId: mainWorkerId,
+          submissionId: `sub_${randomUUID()}`,
+          userText,
+          ownerKind: "human",
+        });
+        fx.store.completeRun({
+          runId: started.runId,
+          threadId: mainWorkerId,
+          replyText,
+        });
+        fx.store.saveWorkerReceipt(
+          mainWorkerId,
+          { status: "done", summary: userText, changedFiles: ["src/calc.js"] },
+          "done",
+        );
+      });
+      const worker = fx.store.getWorkerSession(mainWorkerId);
+      if (!worker) throw new Error("Worker missing");
+      const prepared = prepareTaskCompletionCheckpoint(fx.ctx, {
+        worker,
+        topic: topicRow,
+        baselineManifest,
+        receipt: { status: "done", summary: userText, changedFiles: ["src/calc.js"] },
+        task: userText,
+        replyText,
+      });
+      const committed = fx.store.transaction(() =>
+        commitPreparedTaskCompletionInTx(fx.ctx, {
+          workerId: mainWorkerId,
+          topic: topicRow,
+          prepared,
+        }),
+      );
+      if (!committed.checkpoint) throw new Error("Expected checkpoint");
+      return committed.checkpoint;
+    };
+
+    const cp1 = runMainlineEditTurn(
+      "第一轮：写基础累加 v1",
+      "export const calc = (n) => n + 1; // v1 baseline\n",
+    );
+    expect(cp1.files.map((f) => f.path)).toEqual(["src/calc.js"]);
+
+    runMainlineEditTurn(
+      "第二轮：主线改成 for 循环 v2",
+      "export function calc(n) {\n  let s = 0;\n  for (let i = 0; i <= n; i++) s += i;\n  return s; // v2 loop\n}\n",
+    );
+    writeFileSync(join(ws, "dist", "bundle.js"), "console.log('compiled-after-v2');\n", "utf8");
+    expect(listCheckpointsOp(fx.ctx, topic.id)).toMatchObject({ status: 200 });
+
+    const forked = forkCheckpointOp(fx.ctx, {
+      checkpointId: cp1.id,
+      name: "高斯公式分叉",
+      prompt: "分叉实验：改用高斯公式 O(1) 方案 v3",
+    });
+    expect(forked.status).toBe(200);
+    if (forked.status !== 200) return;
+    expect(forked.data.forkedFromCheckpointId).toBe(cp1.id);
+    expect(forked.data.clonedMessageCount).toBe(2);
+    expect(forked.data.promptDispatched).toBe(true);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await fx.flushBackground();
+
+    const forkWorkerId = forked.data.workerSession.id;
+    const forkSnapshotId = forked.data.snapshotId;
+    const forkMsgs = fx.store.listMessages(forkWorkerId);
+    expect(forkMsgs).toHaveLength(4);
+    const forkTranscript = forkMsgs.map((m) => m.text).join("\n");
+    expect(forkTranscript).toContain("第一轮：写基础累加 v1");
+    expect(forkTranscript).not.toContain("第二轮：主线改成 for 循环 v2");
+
+    expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v2 loop");
+    expect(fx.store.listMessages(mainWorkerId)).toHaveLength(4);
+
+    const diffVsBase = snapshots.readFileDiff({
+      topicId: topic.id,
+      workspacePath: ws,
+      snapshotId: forkSnapshotId,
+      relPath: "src/calc.js",
+      against: "base",
+    });
+    expect(diffVsBase.ok).toBe(true);
+    if (diffVsBase.ok) {
+      expect(diffVsBase.diff.change).toBe("modified");
+      expect(diffVsBase.diff.baseText).toContain("v1 baseline");
+      expect(diffVsBase.diff.branchText).toContain("v3 gauss formula");
+    }
+
+    const diffVsLive = snapshots.readFileDiff({
+      topicId: topic.id,
+      workspacePath: ws,
+      snapshotId: forkSnapshotId,
+      relPath: "src/calc.js",
+      against: "live",
+    });
+    expect(diffVsLive.ok).toBe(true);
+    if (diffVsLive.ok) {
+      expect(diffVsLive.diff.change).toBe("modified");
+      expect(diffVsLive.diff.baseText).toContain("v2 loop");
+      expect(diffVsLive.diff.branchText).toContain("v3 gauss formula");
+    }
+
+    const disposableFork = forkCheckpointOp(fx.ctx, {
+      checkpointId: cp1.id,
+      name: "待丢弃分叉",
+    });
+    expect(disposableFork.status).toBe(200);
+    if (disposableFork.status !== 200) return;
+    const disposableSnap = snapshots.getById(disposableFork.data.snapshotId);
+    const discarded = discardForkOp(fx.ctx, { workerId: disposableFork.data.workerSession.id });
+    expect(discarded.status).toBe(200);
+    if (discarded.status === 200) {
+      expect(discarded.data.discarded).toBe(true);
+      expect(discarded.data.workerSession.dismissedAt).not.toBeNull();
+    }
+    if (disposableSnap?.sandboxRelDir) {
+      expect(existsSync(disposableSnap.sandboxRelDir)).toBe(false);
+    }
+
+    expect(
+      promoteForkOp(fx.ctx, {
+        workerId: forkWorkerId,
+        strategy: "strict_patch",
+      }),
+    ).toEqual({ status: 409, code: "live_workspace_drift" });
+
+    const promoted = promoteForkOp(fx.ctx, {
+      workerId: forkWorkerId,
+      note: "采纳 O(1) 高斯公式实现",
+    });
+    expect(promoted.status).toBe(200);
+    if (promoted.status !== 200) return;
+    expect(promoted.data.workerSession.activeSnapshotId).toBeNull();
+    expect(promoted.data.backupCheckpoint).not.toBeNull();
+    expect(promoted.data.promotedMemoryIds).toEqual([]);
+
+    expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v3 gauss formula");
+    expect(readFileSync(join(ws, ".env"), "utf8")).toBe(
+      "OPENAI_API_KEY=local-secret-do-not-touch\n",
+    );
+    expect(readFileSync(join(ws, "dist", "bundle.js"), "utf8")).toBe(
+      "console.log('compiled-after-v2');\n",
+    );
+
+    const backupId = promoted.data.backupCheckpoint?.id ?? "";
+    const rewoundBack = rewindCheckpointOp(fx.ctx, backupId, { mode: "files_only" });
+    expect(rewoundBack.status).toBe(200);
+    expect(readFileSync(join(ws, "src", "calc.js"), "utf8")).toContain("v2 loop");
+    expect(existsSync(join(ws, ".env"))).toBe(true);
+    expect(existsSync(join(ws, "dist", "bundle.js"))).toBe(true);
   });
 });

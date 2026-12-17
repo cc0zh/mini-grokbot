@@ -10,8 +10,8 @@ import type {
   RunFailure,
   WorkerState,
 } from "../contracts/session-state.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { abortLiveHandleFromLifecycle } from "./live-handles.js";
 import { teardownSandboxDirsSafe } from "./snapshot-operations.js";
@@ -244,7 +244,7 @@ export function dismissWorkerAttentionTypesInTx(
 }
 
 function resetSingleThreadByPolicyInTx(
-  store: DeskStore,
+  store: SessionStore,
   threadId: string,
   policy: WorkerLifecyclePolicy,
 ): EpochFenceToken {
@@ -258,11 +258,13 @@ function resetSingleThreadByPolicyInTx(
 }
 
 function dropOwnedSnapshotsForThreadsInTx(
-  store: DeskStore,
+  store: SessionStore,
+  snapshots: SnapshotStore | undefined,
   topicId: string | null,
   ownedThreadIds: ReadonlySet<string>,
   explicitSnapshotId: string | null | undefined,
 ): { droppedIds: string[]; sandboxDirs: string[]; droppedMemories: number } {
+  if (!snapshots) return { droppedIds: [], sandboxDirs: [], droppedMemories: 0 };
   const candidateIds = new Set<string>();
   if (explicitSnapshotId) candidateIds.add(explicitSnapshotId);
   for (const tid of ownedThreadIds) {
@@ -271,7 +273,7 @@ function dropOwnedSnapshotsForThreadsInTx(
   }
   const parentBySnap = new Map<string, string | null>();
   if (topicId) {
-    for (const snap of store.snapshots.listByTopic(topicId, { limit: 200 })) {
+    for (const snap of snapshots.listByTopic(topicId, { limit: 200 })) {
       parentBySnap.set(snap.id, snap.parentSnapshotId);
       if (
         snap.ownerThreadId !== null &&
@@ -289,7 +291,7 @@ function dropOwnedSnapshotsForThreadsInTx(
   for (const sid of candidateIds) {
     const parentId = parentBySnap.get(sid);
     if (parentId && candidateIds.has(parentId)) continue;
-    const res = store.dropSnapshotSubtreeInTx(sid);
+    const res = snapshots.dropSubtreeInTx(sid);
     for (const id of res.droppedIds) droppedSet.add(id);
     for (const dir of res.sandboxDirs) sandboxSet.add(dir);
     droppedMemories += res.droppedMemories;
@@ -302,10 +304,13 @@ function dropOwnedSnapshotsForThreadsInTx(
 }
 
 export function applyWorkerLifecycleInTx(
-  store: DeskStore,
+  store: SessionStore,
   workerId: string,
   reason: WorkerLifecycleReason,
-  options?: { readonly explicitSnapshotId?: string | null },
+  options?: {
+    readonly explicitSnapshotId?: string | null;
+    readonly snapshots?: SnapshotStore | undefined;
+  },
 ): WorkerLifecycleEffects {
   const policy = WORKER_LIFECYCLE_POLICIES[reason];
   const target = store.getWorkerSession(workerId);
@@ -333,6 +338,7 @@ export function applyWorkerLifecycleInTx(
   const snapRes = policy.dropOwnedSnapshots
     ? dropOwnedSnapshotsForThreadsInTx(
         store,
+        options?.snapshots,
         target?.topicId ?? null,
         new Set(affectedThreadIds),
         options?.explicitSnapshotId,
@@ -414,7 +420,9 @@ export function stopWorkerLifecycleOp(
         code: "worker_human_busy" as const,
       };
     }
-    const effects = applyWorkerLifecycleInTx(ctx.store, workerId, "worker_stop");
+    const effects = applyWorkerLifecycleInTx(ctx.store, workerId, "worker_stop", {
+      snapshots: ctx.snapshots,
+    });
     const updated = ctx.store.getWorkerSession(workerId) ?? target;
     return { ok: true as const, effects, worker: updated };
   });
@@ -476,6 +484,7 @@ export function teardownCoworkerLifecycleOp(
     }
     const effects = applyWorkerLifecycleInTx(ctx.store, input.workerId, input.reason, {
       explicitSnapshotId: forkSnapshotId,
+      snapshots: ctx.snapshots,
     });
     const dismissed = ctx.store.getWorkerSession(input.workerId) ?? target;
     const droppedSnapshotIds =
@@ -517,12 +526,16 @@ export function teardownCoworkerLifecycleOp(
   };
 }
 
-export function cancelFailedTurnAsksInTx(store: DeskStore, workerId: string, epoch: number): void {
+export function cancelFailedTurnAsksInTx(
+  store: SessionStore,
+  workerId: string,
+  epoch: number,
+): void {
   store.mailbox.cancelPendingWorkerAskRelays(workerId, epoch);
 }
 
 export function settleHumanAttentionAskRelayInTx(
-  store: DeskStore,
+  store: SessionStore,
   item: AttentionItem,
   decision: DeskResolveAttentionDecision,
   resolvedAnswer?: string,
@@ -538,7 +551,7 @@ export function settleHumanAttentionAskRelayInTx(
 }
 
 export function resolveActiveParentForSubagentSettle(
-  store: DeskStore,
+  store: SessionStore,
   parentThreadId: string | null,
   fallbackParent: WorkerSession | null,
 ): WorkerSession | null {
@@ -553,7 +566,7 @@ export function resolveActiveParentForSubagentSettle(
   return liveParent;
 }
 
-export function settleEphemeralSubagentInTx(store: DeskStore, childThreadId: string): void {
+export function settleEphemeralSubagentInTx(store: SessionStore, childThreadId: string): void {
   store.mailbox.cancelPendingWorkerAskRelays(childThreadId);
   store.mailbox.clearHumanTurns(childThreadId);
   dismissWorkerAttentionTypesInTx(
@@ -565,12 +578,13 @@ export function settleEphemeralSubagentInTx(store: DeskStore, childThreadId: str
 }
 
 export function preemptThreadForHumanTurnInTx(
-  store: DeskStore,
+  store: SessionStore,
   threadId: string,
   isStructuredWorker: boolean,
+  snapshots?: SnapshotStore,
 ): WorkerLifecycleEffects {
   if (isStructuredWorker) {
-    return applyWorkerLifecycleInTx(store, threadId, "human_preempt");
+    return applyWorkerLifecycleInTx(store, threadId, "human_preempt", { snapshots });
   }
   store.failAllRunningRuns(threadId, "interrupted");
   store.mailbox.setAutoRetryCount(threadId, 0);
@@ -588,7 +602,7 @@ export function preemptThreadForHumanTurnInTx(
   };
 }
 
-export function reconcileStartupControlPlaneInTx(store: DeskStore): void {
+export function reconcileStartupControlPlaneInTx(store: SessionStore): void {
   for (const controlThreadId of store.failOrphanControlRuns()) {
     store.mailbox.bumpThreadEpoch(controlThreadId);
   }

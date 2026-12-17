@@ -23,6 +23,14 @@ export class DeskEventBus {
   private floor = 0;
   private readonly buffer: DeskSseEvent[] = [];
   private readonly listeners = new Set<() => void>();
+  private readonly subscribers = new Set<(event: DeskSseEvent) => void>();
+
+  subscribe(listener: (event: DeskSseEvent) => void): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
 
   cursor(): number {
     return this.seq;
@@ -49,6 +57,7 @@ export class DeskEventBus {
       const removed = this.buffer.splice(0, this.buffer.length - MAX_BUFFER);
       this.floor = removed.at(-1)?.id ?? this.floor;
     }
+    for (const listener of this.subscribers) listener(frame);
     for (const wake of this.listeners) wake();
     return frame;
   }

@@ -4,9 +4,9 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { ToolExecutionCapture } from "../contracts/receipt-schemas.js";
-import { openDatabase } from "./db.js";
-import { DeskStore } from "./desk-store.js";
 import { extractInspectableText } from "./receipt-analysis.js";
+import { SessionStore } from "./session-store.js";
+import { openDatabase } from "./sqlite-executor.js";
 import { readWorkspaceFileRange } from "./workspace-fs.js";
 
 const RM_OPTS = { recursive: true, force: true, maxRetries: 8, retryDelay: 50 };
@@ -55,13 +55,19 @@ function shrinkReadOps(
 }
 
 function withWorkspaceStore<T>(
-  fn: (ctx: { dir: string; wsDir: string; store: DeskStore; threadId: string; runId: string }) => T,
+  fn: (ctx: {
+    dir: string;
+    wsDir: string;
+    store: SessionStore;
+    threadId: string;
+    runId: string;
+  }) => T,
 ): T {
   const dir = mkdtempSync(path.join(tmpdir(), "mgb-read-seeding-"));
   const wsDir = path.join(dir, "ws");
   mkdirSync(path.join(wsDir, "src"), { recursive: true });
   const db = openDatabase(":memory:");
-  const store = new DeskStore(db, dir);
+  const store = new SessionStore(db, dir);
   try {
     const topic = store.createTopic({
       title: "Read Seeding Suite",

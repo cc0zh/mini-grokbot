@@ -8,7 +8,11 @@ import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { runProjectScript } from "../runtime/project-exec.js";
+import { createSkillRuntime } from "../runtime/skill-loader.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
+import { getSnapshotStore } from "../state/snapshot-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
+import { getWorkflowStore } from "../state/workflow-store.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -20,8 +24,11 @@ import {
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
 import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
+import { createInertTurnDriver, makeCompletedTurnResult } from "./driver-test-fixture.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
+import { createScheduleOp, evaluateSchedule, runScheduleNowOp } from "./schedule-runner.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
+import { SkillSessionManager } from "./skill-sessions.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
 import {
   dispatchWorkflowOp,
@@ -662,7 +669,14 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       tools: TEST_DEFINED_TOOLS,
       workspaceHooks,
     });
+    const db = openDatabase(":memory:");
+    const snapshots = getSnapshotStore(db);
+    const workflows = getWorkflowStore(db);
     fx = createNarrowRuntimeContextFixture({
+      db,
+      ownsDb: true,
+      snapshots,
+      workflows,
       driver,
       env,
       workspaceHooks,
@@ -708,6 +722,8 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       env,
       workspaceHooks,
       fx,
+      snapshots,
+      workflows,
       engine,
       captured,
       wsArena,
@@ -738,6 +754,8 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
     const h = makeScenarioHarness("wf-arena-tdd.local");
     const {
       fx,
+      snapshots,
+      workflows,
       engine,
       captured,
       wsArena,
@@ -769,7 +787,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
             text: "SEC_DISPATCH_ARENA",
           });
           await waitForPredicate(() => {
-            const run = fx.store.workflows
+            const run = workflows
               .listByTopic(topicArena.id)
               .find((r) => r.presetId === "arena-compare");
             return run?.status === "waiting_human" && fx.store.getActiveRunId("secretary") === null;
@@ -838,7 +856,7 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
           expect(existsSync(path.join(wsArena, "src", "alpha.txt"))).toBe(false);
           expect(existsSync(path.join(wsArena, "src", "beta.txt"))).toBe(false);
 
-          const arenaSandboxes = fx.store.snapshots
+          const arenaSandboxes = snapshots
             .listByTopic(topicArena.id, { workflowRunId: arenaRun.id, limit: 20 })
             .filter((s) => s.sandboxRelDir !== null);
           expect(arenaSandboxes).toHaveLength(2);
@@ -884,10 +902,8 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
           if (tddDispatch.status !== 200) return;
           const tddRunId = tddDispatch.data.workflowRun.id;
 
-          await waitForPredicate(
-            () => fx.store.workflows.getById(tddRunId)?.status === "waiting_human",
-          );
-          const tddFullRun = fx.store.workflows.getById(tddRunId);
+          await waitForPredicate(() => workflows.getById(tddRunId)?.status === "waiting_human");
+          const tddFullRun = workflows.getById(tddRunId);
           expect(tddFullRun).not.toBeNull();
           if (!tddFullRun) return;
 
@@ -1216,7 +1232,14 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
         tools: TEST_DEFINED_TOOLS,
         workspaceHooks,
       });
+      const db = openDatabase(":memory:");
+      const snapshots = getSnapshotStore(db);
+      const workflows = getWorkflowStore(db);
       fx = createNarrowRuntimeContextFixture({
+        db,
+        ownsDb: true,
+        snapshots,
+        workflows,
         driver,
         env,
         workspaceHooks,
@@ -1368,10 +1391,9 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
       if (slotDispatch.status !== 200) return;
       await waitForPredicate(
         () =>
-          fx.store.workflows.getById(arenaDispatch.data.workflowRun.id)?.status ===
-            "waiting_human" &&
-          fx.store.workflows.getById(testerDispatch.data.workflowRun.id)?.status === "completed" &&
-          fx.store.workflows.getById(slotDispatch.data.workflowRun.id)?.status === "waiting_human",
+          workflows.getById(arenaDispatch.data.workflowRun.id)?.status === "waiting_human" &&
+          workflows.getById(testerDispatch.data.workflowRun.id)?.status === "completed" &&
+          workflows.getById(slotDispatch.data.workflowRun.id)?.status === "waiting_human",
       );
 
       const baselineReq = recordedInitialReqs.find((r) =>
@@ -1455,6 +1477,378 @@ describe("workflow-runner DAG presets, VerifyGate, JoinNode safety, predecessor 
     } finally {
       hostHandlers.delete(host);
       fx?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.concurrent("3. enforces workflow_runs STRICT DDL constraints, DESK_GLOBAL_WORKFLOWS_DIR, scheduled YAML {{target}} launch, single-path WAL auto-promotion/retention, and 2-node DAG global skill isolation", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "mgb-wf-ext-"));
+    const globalWfDir = path.join(root, "global-workflows");
+    const globalSkillsDir = path.join(root, "global-skills");
+    const wsSched = path.join(root, "ws-sched");
+    const wsLinear = path.join(root, "ws-linear");
+    mkdirSync(globalWfDir, { recursive: true });
+    mkdirSync(path.join(globalSkillsDir, "global-dag-a"), { recursive: true });
+    mkdirSync(path.join(globalSkillsDir, "global-noise"), { recursive: true });
+    mkdirSync(path.join(wsSched, ".grokbot", "workflows"), { recursive: true });
+    mkdirSync(path.join(wsLinear, "src"), { recursive: true });
+    mkdirSync(path.join(wsLinear, "test"), { recursive: true });
+    mkdirSync(path.join(wsLinear, ".agents", "skills", "repo-only"), { recursive: true });
+
+    writeFileSync(
+      path.join(globalWfDir, "global-env-preset.yaml"),
+      [
+        'title: "Env Global Preset"',
+        "entryNodeId: step1",
+        "autoPromoteOnVerify: false",
+        "nodes:",
+        "  - kind: task",
+        "    nodeId: step1",
+        "    title: 侦察步骤",
+        "    agentType: scout",
+        "    sandboxMode: readonly_shared",
+        '    promptTemplate: "inspect workspace"',
+        "edges: []",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(wsSched, ".grokbot", "workflows", "nightly-audit.yaml"),
+      [
+        "id: nightly-audit",
+        'title: "夜间巡检 {{target}}"',
+        "entryNodeId: inspect",
+        "nodes:",
+        "  - kind: task",
+        "    nodeId: inspect",
+        "    title: 只读巡检",
+        "    agentType: scout",
+        "    sandboxMode: readonly_shared",
+        '    promptTemplate: "只读巡检模块 {{target}}"',
+        "edges: []",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(globalSkillsDir, "global-dag-a", "SKILL.md"),
+      "---\nname: global-dag-a\ndescription: DAG node A exclusive skill\n---\nDAG_A_BODY\n",
+      "utf8",
+    );
+    writeFileSync(
+      path.join(globalSkillsDir, "global-noise", "SKILL.md"),
+      "---\nname: global-noise\ndescription: Unassigned global noise\n---\nNOISE_BODY\n",
+      "utf8",
+    );
+    writeFileSync(
+      path.join(wsLinear, ".agents", "skills", "repo-only", "SKILL.md"),
+      "---\nname: repo-only\ndescription: Repo local skill\n---\nREPO_BODY\n",
+      "utf8",
+    );
+
+    const db = openDatabase(":memory:");
+    const snapshots = getSnapshotStore(db);
+    const workflows = getWorkflowStore(db);
+    const env: NodeJS.ProcessEnv = {
+      DESK_SANDBOX_ROOT: path.join(root, "sandboxes"),
+      DESK_GLOBAL_WORKFLOWS_DIR: globalWfDir,
+    };
+    const skillSessions = new SkillSessionManager(
+      createSkillRuntime({ env, globalSkillsDir, builtinSkillsDir: null }),
+    );
+    let dagNodeAXml = "";
+    let dagNodeBXml = "";
+
+    let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
+    let engine!: ReturnType<typeof createSessionTurnEngine>;
+    const workspaceHooks = buildWorkspaceHooks(env);
+    fx = createNarrowRuntimeContextFixture({
+      db,
+      ownsDb: true,
+      snapshots,
+      workflows,
+      env,
+      workspaceHooks,
+      skillSessions,
+      driver: {
+        ...createInertTurnDriver(),
+        executeTurn: async (req) => {
+          if (req.promptSpec.plane === "data" && req.toolSpec.plane === "data") {
+            const text = req.promptSpec.inputText;
+            const execDir = req.toolSpec.executionRootDir;
+            const skillsXml = req.promptSpec.availableSkillsXml ?? "";
+            if (text.includes("DAG_NODE_A_PROMPT")) dagNodeAXml = skillsXml;
+            if (text.includes("DAG_NODE_B_PROMPT")) dagNodeBXml = skillsXml;
+            if (text.includes("WF_LINEAR_VERIFY_NO_AUTOPROMOTE") && execDir) {
+              writeWorkspaceFile(execDir, "src/feature.mjs", "export const migrated = () => 42;\n");
+              writeWorkspaceFile(
+                execDir,
+                "test/feature.test.mjs",
+                'import assert from "node:assert/strict"; import { migrated } from "../src/feature.mjs"; assert.equal(migrated(), 42);\n',
+              );
+              return makeCompletedTurnResult("单路迁移完成", {
+                changedFiles: ["src/feature.mjs", "test/feature.test.mjs"],
+              });
+            }
+            if (text.includes("WF_LINEAR_TASK_ONLY_RETAIN") && execDir) {
+              writeWorkspaceFile(
+                execDir,
+                "src/unverified-draft.mjs",
+                "export const draft = true;\n",
+              );
+              return makeCompletedTurnResult("草稿修改完成", {
+                changedFiles: ["src/unverified-draft.mjs"],
+              });
+            }
+          }
+          return makeCompletedTurnResult("ok");
+        },
+      },
+      onDrainMailbox: (t) => engine.drainMailbox(t),
+      onSpawnDelegatedTurn: (wid, task, owner, opts) =>
+        engine.spawnDelegatedTurn(wid, task, owner, opts),
+      onTurnSettled: async (threadId, status) => {
+        const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
+        if (!handled) {
+          settleForkedCoworkerTurnOp(fx.ctx, threadId);
+          await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
+        }
+      },
+    });
+    engine = createSessionTurnEngine(fx.ctx);
+
+    const waitWorkflowStatus = async (topicId: string, runId: string, target: string) => {
+      const match = () => {
+        const list = listWorkflowsOp(fx.ctx, topicId);
+        return (
+          list.status === 200 &&
+          list.data.workflowRuns.find((r) => r.id === runId)?.status === target
+        );
+      };
+      if (match()) return;
+      const ac = new AbortController();
+      const cur = fx.events.cursor();
+      try {
+        for await (const _e of fx.events.follow(cur, ac.signal)) {
+          if (match()) {
+            ac.abort();
+            return;
+          }
+        }
+      } finally {
+        ac.abort();
+      }
+    };
+
+    try {
+      // A. workflow_runs STRICT DDL index & CHECK constraints
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'workflow_runs_by_topic_created'",
+          )
+          .get(),
+      ).toBeTruthy();
+
+      // B. DESK_GLOBAL_WORKFLOWS_DIR preset resolution
+      const globalTopic = fx.ctx.createTopic({
+        title: "Global Preset Topic",
+        workspacePath: wsSched,
+        capabilityPackIds: ["project_fs"],
+      });
+      const globalDispatched = dispatchWorkflowOp(fx.ctx, {
+        topicId: globalTopic.id,
+        presetId: "global-env-preset",
+      });
+      expect(globalDispatched.status).toBe(200);
+      if (globalDispatched.status === 200) {
+        expect(globalDispatched.data.workflowRun.presetSource).toBe("global");
+        expect(globalDispatched.data.workflowRun.title).toBe("Env Global Preset");
+        for (const col of [
+          "blueprint_json",
+          "node_states_json",
+          "slot_threads_json",
+          "edge_bounces_json",
+        ]) {
+          expect(() =>
+            db
+              .prepare(`UPDATE workflow_runs SET ${col} = '[]' WHERE id = ?`)
+              .run(globalDispatched.data.workflowRun.id),
+          ).toThrow(/CHECK constraint failed/);
+        }
+        await waitWorkflowStatus(globalTopic.id, globalDispatched.data.workflowRun.id, "completed");
+      }
+
+      // C. Scheduled YAML workflow {{target}} substitution
+      const wfSched = createScheduleOp(
+        fx.store,
+        (reason, refs) => fx.ctx.emitUpdate(reason, refs),
+        {
+          topicId: globalTopic.id,
+          kind: "once",
+          runAt: new Date().toISOString(),
+          workflowPresetId: "nightly-audit",
+          workflowArgs: { target: "auth-gateway" },
+        },
+      );
+      expect(wfSched.status).toBe(201);
+      if (wfSched.status === 201) {
+        let scheduledRunId = "";
+        runScheduleNowOp(
+          fx.store,
+          (reason, refs) => fx.ctx.emitUpdate(reason, refs),
+          (inp) => evaluateSchedule(fx.store, inp),
+          wfSched.data.id,
+          {
+            onLaunchWorkflow: (launch) => {
+              const res = dispatchWorkflowOp(fx.ctx, {
+                topicId: launch.topicId,
+                presetId: launch.presetId,
+                prompt: launch.prompt,
+                ...(launch.args ? { args: launch.args } : {}),
+                triggerSource: "schedule",
+                scheduleId: launch.scheduleId,
+              });
+              if (res.status === 200) scheduledRunId = res.data.workflowRun.id;
+            },
+          },
+        );
+        expect(scheduledRunId).toBeTruthy();
+        await waitWorkflowStatus(globalTopic.id, scheduledRunId, "completed");
+        const wfList = listWorkflowsOp(fx.ctx, globalTopic.id);
+        expect(wfList.status).toBe(200);
+        if (wfList.status === 200) {
+          const launched = wfList.data.workflowRuns.find((r) => r.id === scheduledRunId);
+          expect(launched?.triggerSource).toBe("schedule");
+          expect(launched?.presetSource).toBe("project");
+          expect(launched?.title).toBe("夜间巡检 auth-gateway");
+        }
+      }
+
+      // D. Single-path workflow: terminal verify_gate auto-promotes WAL checkpoint & task-only retains snapshot
+      const linearTopic = fx.ctx.createTopic({
+        title: "Single-Path & DAG Skill Topic",
+        workspacePath: wsLinear,
+        capabilityPackIds: [...CAPABILITY_PACK_IDS],
+      });
+      const wfVerifyRes = dispatchWorkflowOp(fx.ctx, {
+        topicId: linearTopic.id,
+        blueprint: {
+          id: "linear-verify-promote",
+          title: "单路验证自动落盘",
+          entryNodeId: "impl",
+          autoPromoteOnVerify: false,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "impl",
+              title: "隔离改代码",
+              agentType: "general",
+              sandboxMode: "cow_isolated",
+              writeScope: ["src/", "test"],
+              promptTemplate: "WF_LINEAR_VERIFY_NO_AUTOPROMOTE",
+            },
+            {
+              kind: "verify_gate",
+              nodeId: "verify",
+              title: "跑测试",
+              gate: {
+                kind: "script_exit_zero",
+                command: "node",
+                args: ["test/feature.test.mjs"],
+              },
+              onFail: "escalate",
+            },
+          ],
+          edges: [{ kind: "next", edgeId: "e1", fromNodeId: "impl", toNodeId: "verify" }],
+        },
+      });
+      expect(wfVerifyRes.status).toBe(200);
+      if (wfVerifyRes.status === 200) {
+        const vid = wfVerifyRes.data.workflowRun.id;
+        await waitWorkflowStatus(linearTopic.id, vid, "completed");
+        expect(workflows.getSummaryById(vid)?.mergedCheckpointId).toBeTruthy();
+        expect(readFileSync(path.join(wsLinear, "src", "feature.mjs"), "utf8")).toContain(
+          "migrated",
+        );
+      }
+
+      const wfRetainRes = dispatchWorkflowOp(fx.ctx, {
+        topicId: linearTopic.id,
+        blueprint: {
+          id: "linear-task-retain",
+          title: "单路无门禁保留快照",
+          entryNodeId: "draft",
+          autoPromoteOnVerify: false,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "draft",
+              title: "隔离草稿",
+              agentType: "general",
+              sandboxMode: "cow_isolated",
+              writeScope: ["src"],
+              promptTemplate: "WF_LINEAR_TASK_ONLY_RETAIN",
+            },
+          ],
+          edges: [],
+        },
+      });
+      expect(wfRetainRes.status).toBe(200);
+      if (wfRetainRes.status === 200) {
+        const rid = wfRetainRes.data.workflowRun.id;
+        await waitWorkflowStatus(linearTopic.id, rid, "waiting_human");
+        const manualPromo = promoteWorkflowBranchOp(fx.ctx, {
+          workflowRunId: rid,
+          branchKey: "main",
+        });
+        expect(manualPromo.status).toBe(200);
+        expect(readFileSync(path.join(wsLinear, "src", "unverified-draft.mjs"), "utf8")).toContain(
+          "draft = true",
+        );
+      }
+
+      // E. 2-Node Workflow DAG global skill node isolation
+      const dagRes = dispatchWorkflowOp(fx.ctx, {
+        topicId: linearTopic.id,
+        blueprint: {
+          id: "dag-skill-isolation",
+          title: "DAG 节点级全局技能隔离",
+          entryNodeId: "node_a",
+          autoPromoteOnVerify: false,
+          nodes: [
+            {
+              kind: "task",
+              nodeId: "node_a",
+              title: "节点A挂载专属全局技能",
+              agentType: "scout",
+              sandboxMode: "readonly_shared",
+              skills: ["global-dag-a"],
+              promptTemplate: "DAG_NODE_A_PROMPT",
+            },
+            {
+              kind: "task",
+              nodeId: "node_b",
+              title: "节点B零全局技能",
+              agentType: "scout",
+              sandboxMode: "readonly_shared",
+              promptTemplate: "DAG_NODE_B_PROMPT",
+            },
+          ],
+          edges: [{ kind: "next", edgeId: "e_ab", fromNodeId: "node_a", toNodeId: "node_b" }],
+        },
+      });
+      expect(dagRes.status).toBe(200);
+      if (dagRes.status === 200) {
+        await waitWorkflowStatus(linearTopic.id, dagRes.data.workflowRun.id, "completed");
+      }
+      expect(dagNodeAXml).toContain('name="global-dag-a"');
+      expect(dagNodeAXml).toContain('name="repo-only"');
+      expect(dagNodeAXml).not.toContain('name="global-noise"');
+      expect(dagNodeBXml).toContain('name="repo-only"');
+      expect(dagNodeBXml).not.toContain('name="global-dag-a"');
+      expect(dagNodeBXml).not.toContain('name="global-noise"');
+    } finally {
+      fx.close();
       rmSync(root, { recursive: true, force: true });
     }
   });

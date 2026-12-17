@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { type AgentType, agentTypeSchema } from "../contracts/agent-primitives.js";
 import type { StageLoopView } from "../contracts/desk-views.js";
 import { type Topic, workerReceiptSchema } from "../contracts/domain.js";
+import type { WorkflowRunSummary } from "../contracts/workflow-schemas.js";
 import {
   type Checkpoint,
   checkpointSchema,
@@ -16,7 +17,6 @@ import {
 import { ReceiptStore } from "./receipt-store.js";
 import { parseRawThreadMeta, parseTaskMetaFromThreadRow, topicFromRow } from "./row-mappers.js";
 import { decodeText, stmt } from "./sql-primitives.js";
-import { WorkflowStore } from "./workflow-store.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -47,7 +47,14 @@ function hasWorkflowRunIdInPayloadJson(rawJson: SQLOutputValue | undefined): boo
   }
 }
 
+function hasSqliteTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    stmt(db, "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(tableName),
+  );
+}
+
 function indexStageLoopLookups(
+  db: DatabaseSync,
   queryRows: (allSql: string, scopedSql: string) => Row[],
   topicById: Map<string, Topic>,
 ) {
@@ -78,10 +85,12 @@ function indexStageLoopLookups(
   }
 
   const checkpointsByTaskId = new Map<string, Checkpoint[]>();
-  const cpRows = queryRows(
-    "SELECT * FROM checkpoints ORDER BY created_at ASC, rowid ASC",
-    "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
-  );
+  const cpRows = hasSqliteTable(db, "checkpoints")
+    ? queryRows(
+        "SELECT * FROM checkpoints ORDER BY created_at ASC, rowid ASC",
+        "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at ASC, rowid ASC",
+      )
+    : [];
   for (const row of cpRows) {
     const cp = checkpointFromRow(row);
     if (!cp.taskId || !topicById.has(cp.topicId)) continue;
@@ -239,6 +248,7 @@ function resolveSubagentMode(
   }
   const agentType = String(row.agent_type ?? "");
   if (agentType === "scout" || agentType === "reviewer") return "scout";
+  if (!hasSqliteTable(db, "snapshots")) return "scout";
   if (snapshotId) {
     const snap = stmt(db, "SELECT sandbox_mode FROM snapshots WHERE id = ?").get(snapshotId);
     if (snap?.sandbox_mode === "cow_isolated") return "subworker";
@@ -249,23 +259,6 @@ function resolveSubagentMode(
     "SELECT sandbox_mode FROM snapshots WHERE owner_thread_id = ? ORDER BY created_at DESC LIMIT 1",
   ).get(String(row.id));
   return latestSnap?.sandbox_mode === "cow_isolated" ? "subworker" : "scout";
-}
-
-export function buildSubagentSummariesForParent(
-  db: DatabaseSync,
-  parentThreadId: string,
-  workspacePath: string | null = null,
-  fallbackBlobDir: string | null = null,
-): StageSubagentSummary[] {
-  const childRows = stmt(
-    db,
-    `SELECT * FROM threads
-     WHERE session_kind = 'subagent' AND workflow_run_id IS NULL AND parent_thread_id = ?
-     ORDER BY created_at ASC, rowid ASC`,
-  ).all(parentThreadId);
-  return (
-    buildSubagentsByParent(db, childRows, workspacePath, fallbackBlobDir).get(parentThreadId) ?? []
-  );
 }
 
 function buildSubagentsByParent(
@@ -392,7 +385,11 @@ function buildStageLoopItem(input: {
   };
 }
 
-export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoopView | null {
+export function buildStageLoopView(
+  db: DatabaseSync,
+  topicId: string,
+  workflowRuns: readonly WorkflowRunSummary[] = [],
+): StageLoopView | null {
   const isGlobal = topicId === "__all__";
   const topicRows = isGlobal
     ? stmt(db, "SELECT * FROM topics WHERE archived_at IS NULL ORDER BY updated_at DESC").all()
@@ -415,7 +412,7 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     "SELECT t.* FROM threads t WHERE t.session_kind = 'subagent' AND t.workflow_run_id IS NULL AND t.topic_id = ? ORDER BY t.created_at ASC, t.rowid ASC",
   ).filter((r) => topicById.has(String(r.topic_id)));
 
-  const lookups = indexStageLoopLookups(queryRows, topicById);
+  const lookups = indexStageLoopLookups(db, queryRows, topicById);
   const stageCounts: Record<string, number> = {};
   const counts: StageLoopCounts = {
     waitingUser: 0,
@@ -451,8 +448,6 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     );
   }
 
-  const workflowRuns = WorkflowStore.listSummariesByTopic(db, topicId);
-
   return {
     projectId: isGlobal ? "__all__" : (topics[0]?.id ?? topicId),
     projectTitle: isGlobal ? "全部项目" : (topics[0]?.title ?? "项目"),
@@ -461,6 +456,6 @@ export function buildStageLoopView(db: DatabaseSync, topicId: string): StageLoop
     counts,
     stageCounts,
     items,
-    workflowRuns,
+    workflowRuns: [...workflowRuns],
   };
 }

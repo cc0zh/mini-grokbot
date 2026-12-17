@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import type { MemoryFileState } from "../contracts/memory-schemas.js";
 import { TOOL_OUTPUT_MAX_LINES } from "../contracts/tool-output.js";
 import {
   normalizeWorkspaceRelPath,
@@ -543,4 +544,27 @@ export function scanWorkspaceManifest(rootDir: string): Record<string, Workspace
 
   walk(rootReal, "");
   return manifest;
+}
+
+export function inspectWorkspaceMemoryFileState(
+  rootDir: string | null | undefined,
+  rawRelPath: string,
+): MemoryFileState {
+  if (!isBoundWorkspaceDir(rootDir)) return { state: "unbound" };
+  const resolved = resolveSafeWorkspacePath(rootDir, rawRelPath);
+  if (!resolved.ok) return { state: "unsafe" };
+  if (!existsSync(resolved.absPath)) return { state: "missing" };
+  try {
+    const realTarget = realpathSync(resolved.absPath);
+    const rel = path.relative(resolved.rootRealPath, realTarget);
+    if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
+      return { state: "unsafe" };
+    }
+    const st = statSync(realTarget);
+    if (!st.isFile()) return { state: "unsafe" };
+    const sha256 = hashFileCached(realTarget, st.size, st.mtimeMs, { racySafe: true });
+    return { state: "present", sha256 };
+  } catch {
+    return { state: "missing" };
+  }
 }

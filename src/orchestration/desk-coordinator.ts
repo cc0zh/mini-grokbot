@@ -9,8 +9,12 @@ import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason } from "../contracts/session-state.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
-import type { SqliteDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import type { MemoryStore } from "../state/memory.js";
+import type { ScheduleStore } from "../state/schedule-store.js";
+import { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { SqliteDatabase } from "../state/sqlite-executor.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
 import { touchTopicFocusLease } from "./desk-actions.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
@@ -22,12 +26,7 @@ import {
   type SkillAssignmentTracker,
 } from "./desk-types.js";
 import { LiveHandleRegistry } from "./live-handles.js";
-import {
-  MemoryCompactionRunner,
-  type MemoryCompactionWorkspaceHooks,
-} from "./memory-compaction-runner.js";
 import { createTopicOp } from "./project-operations.js";
-import { runDueSchedulesOp, type ScheduleProbeLike, ScheduleRunner } from "./schedule-runner.js";
 import { createSessionTurnEngine, type SessionTurnEngine } from "./session-turn-engine.js";
 import { reconcileOrphansOnStartupOp } from "./startup-recovery.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
@@ -37,22 +36,24 @@ import { handleWorkerTurnSettledOp } from "./workflow-runner.js";
 
 export * from "./desk-types.js";
 
+export interface DeskCoordinatorDomainStores {
+  readonly snapshots?: SnapshotStore;
+  readonly workflows?: WorkflowStore;
+  readonly memory?: MemoryStore;
+  readonly schedules?: ScheduleStore;
+}
+
 export class DeskCoordinator {
-  readonly store: DeskStore;
+  readonly store: SessionStore;
   readonly events = new DeskEventBus();
   readonly ctx: DeskRuntimeContext & {
-    readonly workspaceHooks?:
-      | (VerifyGateWorkspaceHooks & MemoryCompactionWorkspaceHooks)
-      | undefined;
+    readonly workspaceHooks?: VerifyGateWorkspaceHooks | undefined;
     readonly attachments?: { has(sha256: string): boolean } | undefined;
     readonly skillSessions: SkillAssignmentTracker;
   };
-  readonly externalProbe?: ScheduleProbeLike | undefined;
   private readonly liveHandles = new LiveHandleRegistry();
   private closed = false;
-  private readonly scheduleRunner: ScheduleRunner;
   private readonly taskWatchdog: TaskWatchdog;
-  private readonly memoryCompactor: MemoryCompactionRunner;
   private readonly engine: SessionTurnEngine;
 
   constructor(
@@ -62,13 +63,12 @@ export class DeskCoordinator {
     globalMemoryDir: string | null = env.DESK_GLOBAL_MEMORY_DIR?.trim() || null,
     defaultWorkspacesDir: string | null = env.DESK_WORKSPACES_DIR?.trim() || null,
     traceDir: string | null = null,
-    workspaceHooks?: VerifyGateWorkspaceHooks & MemoryCompactionWorkspaceHooks,
+    workspaceHooks?: VerifyGateWorkspaceHooks,
     skillSessions?: SkillAssignmentTracker,
     private readonly attachments?: { has(sha256: string): boolean },
-    externalProbe?: ScheduleProbeLike,
+    domainStores?: DeskCoordinatorDomainStores,
   ) {
-    this.store = new DeskStore(db, traceDir, env);
-    this.externalProbe = externalProbe;
+    this.store = new SessionStore(db, traceDir, env);
     const resolvedSkills = skillSessions ?? createInMemorySkillAssignmentTracker();
     this.ctx = {
       store: this.store,
@@ -77,10 +77,15 @@ export class DeskCoordinator {
       env: this.env,
       globalMemoryDir,
       defaultWorkspacesDir,
+      traceDir,
       liveHandles: this.liveHandles,
       ...(workspaceHooks ? { workspaceHooks } : {}),
       ...(attachments ? { attachments } : {}),
       skillSessions: resolvedSkills,
+      ...(domainStores?.snapshots ? { snapshots: domainStores.snapshots } : {}),
+      ...(domainStores?.workflows ? { workflows: domainStores.workflows } : {}),
+      ...(domainStores?.memory ? { memory: domainStores.memory } : {}),
+      ...(domainStores?.schedules ? { schedules: domainStores.schedules } : {}),
       createTopic: (input) => this.createTopic(input),
       isClosed: () => this.closed,
       readWatchdogLimits: () => resolveWatchdogLimitsFromEnv(this.env),
@@ -93,9 +98,6 @@ export class DeskCoordinator {
       runGuarded: (label, fn) => this.runGuarded(label, fn),
       spawnDelegatedTurn: (workerSessionId, task, ownerKind, options) =>
         this.engine.spawnDelegatedTurn(workerSessionId, task, ownerKind, options),
-      onTurnFinishedSync: (threadId, status) => {
-        if (status === "completed") this.memoryCompactor.onMainlineTurnFinishedSync(threadId);
-      },
       onTurnSettled: async (threadId, status) => {
         const handledBySubagent = await settleSubagentTurnOp(this.ctx, threadId, status);
         if (!handledBySubagent) {
@@ -105,22 +107,12 @@ export class DeskCoordinator {
       },
     };
     this.engine = createSessionTurnEngine(this.ctx);
-    this.scheduleRunner = new ScheduleRunner({
-      pollIntervalMs: parsePositiveIntEnv(this.env.DESK_SCHEDULE_POLL_MS) ?? 15_000,
-      onTick: () => runDueSchedulesOp(this.ctx, { externalProbe: this.externalProbe }),
-    });
     this.taskWatchdog = new TaskWatchdog(this.ctx, {
       pollIntervalMs: parsePositiveIntEnv(this.env.DESK_WATCHDOG_POLL_MS) ?? 15_000,
       stallThresholdMs: parsePositiveIntEnv(this.env.DESK_TASK_STALL_MS) ?? 120_000,
     });
-    this.memoryCompactor = new MemoryCompactionRunner(this.ctx, {
-      idleDebounceMs: parsePositiveIntEnv(this.env.DESK_MEMORY_COMPACTION_IDLE_MS) ?? 15_000,
-      pollIntervalMs: parsePositiveIntEnv(this.env.DESK_MEMORY_COMPACTION_POLL_MS) ?? 30_000,
-    });
     reconcileOrphansOnStartupOp(this.ctx);
-    if (this.env.DESK_DISABLE_SCHEDULE_RUNNER !== "1") this.scheduleRunner.start();
     if (this.env.DESK_DISABLE_WATCHDOG !== "1") this.taskWatchdog.start();
-    if (this.env.DESK_DISABLE_MEMORY_COMPACTION !== "1") this.memoryCompactor.start();
     this.engine.drainMailbox();
   }
 
@@ -200,9 +192,7 @@ export class DeskCoordinator {
 
   stop(): void {
     this.closed = true;
-    this.scheduleRunner.stop();
     this.taskWatchdog.stop();
-    this.memoryCompactor.stop();
     this.liveHandles.abortAll(new Error("coordinator_stopped"));
   }
 }

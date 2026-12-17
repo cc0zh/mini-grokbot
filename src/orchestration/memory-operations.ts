@@ -6,6 +6,7 @@ import {
   type DeskListMemoryResponse,
   type DeskOpenMemoryMirrorBody,
   type DeskUpdateMemoryBody,
+  type MemoryCompactionWatermark,
   type MemoryFileLivenessDecision,
   type MemoryItem,
   type MemoryKind,
@@ -14,16 +15,174 @@ import {
   type MemoryStatus,
   type MemorySummaryItem,
   memorySummaryItemSchema,
+  type SettledMainlineTurnSlice,
   type StoredMemoryRecord,
+  toMemorySummaryItem,
 } from "../contracts/memory-schemas.js";
 import type { SessionKind } from "../contracts/session-state.js";
 import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
-import type { DeskStore } from "../state/desk-store.js";
-import { toMemorySummaryItem } from "../state/memory.js";
-import { inspectWorkspaceMemoryFileState } from "../state/memory-ledger.js";
+import type { MemoryStore } from "../state/memory.js";
 import { resolveMemoryMirrorPath } from "../state/memory-mirror.js";
+import type { SessionStore } from "../state/session-store.js";
+import { inspectWorkspaceMemoryFileState } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
+
+function requireMemoryStore(ctx: DeskRuntimeContext): MemoryStore {
+  if (!ctx.memory) {
+    throw new Error("MemoryStore is not mounted on DeskRuntimeContext");
+  }
+  return ctx.memory;
+}
+
+export function evaluateMemoryRecordLivenessInTx(
+  store: SessionStore,
+  memory: MemoryStore,
+  record: StoredMemoryRecord,
+  options?: {
+    readonly overrideWorkspacePath?: string | null;
+    readonly mutateDb?: boolean;
+  },
+): MemoryFileLivenessDecision {
+  const relPath = record.relPath?.trim() ?? "";
+  if (!relPath) {
+    return { action: "clean", dirtyReason: null, funnelCounter: null, notice: null };
+  }
+  const wsPath =
+    options?.overrideWorkspacePath !== undefined
+      ? options.overrideWorkspacePath
+      : record.item.scope === "topic" && record.item.topicId
+        ? (store.getTopic(record.item.topicId)?.workspacePath ?? null)
+        : null;
+  const fileState = inspectWorkspaceMemoryFileState(wsPath, relPath);
+  const decision = MemoryPolicy.evaluateFileLiveness({
+    relPath,
+    recordedSha256: record.fileSha256,
+    fileState,
+  });
+
+  if (options?.mutateDb !== false) {
+    if (record.dirtyReason !== decision.dirtyReason) {
+      memory.setDirtyReason(record.item.id, decision.dirtyReason);
+    }
+    if (decision.funnelCounter === "file_hard_skips") {
+      memory.incrementFunnel({
+        scope: record.item.scope,
+        topicId: record.item.topicId,
+        fileHardSkips: 1,
+      });
+    } else if (decision.funnelCounter === "file_soft_marks") {
+      memory.incrementFunnel({
+        scope: record.item.scope,
+        topicId: record.item.topicId,
+        fileSoftMarks: 1,
+      });
+    }
+  }
+  return decision;
+}
+
+export function resolveWorkerL1FromMemoryInTx(
+  store: SessionStore,
+  memory: MemoryStore,
+  input: {
+    readonly threadId: string;
+    readonly topicId: string;
+    readonly workspacePath: string | null;
+    readonly taskText?: string;
+    readonly freeze: boolean;
+  },
+): {
+  readonly hardRules: { global: MemoryItem[]; topic: MemoryItem[] };
+  readonly memoryIndex: readonly MemorySummaryItem[];
+  readonly l2RemainingCount: number;
+} {
+  const rules = memory.listActiveRulesForPrompt(input.topicId);
+  const existingFrozen = store.sessions.getFrozenL1Memory(input.threadId);
+  if (existingFrozen) {
+    return {
+      hardRules: { global: rules.globalRules, topic: rules.topicRules },
+      memoryIndex: existingFrozen.items.map((it) => memorySummaryItemSchema.parse(it)),
+      l2RemainingCount: existingFrozen.l2RemainingCount,
+    };
+  }
+
+  const records = memory.listActiveTopicExperiences(input.topicId, 120);
+  const l1Candidates: MemoryL1Candidate[] = [];
+  for (const rec of records) {
+    const decision = evaluateMemoryRecordLivenessInTx(store, memory, rec, {
+      overrideWorkspacePath: input.workspacePath,
+      mutateDb: input.freeze,
+    });
+    if (decision.action === "hard_skip") continue;
+    l1Candidates.push({
+      summaryItem: toMemorySummaryItem(rec, decision.notice),
+      keywordsText: rec.keywords,
+      detailText: rec.item.detail,
+      hitCount: rec.hitCount,
+    });
+  }
+
+  const packed = MemoryPolicy.packL1Directory({
+    candidates: l1Candidates,
+    ...(input.taskText ? { taskText: input.taskText } : {}),
+  });
+
+  if (input.freeze) {
+    store.sessions.setFrozenL1Memory(input.threadId, {
+      items: packed.items,
+      l2RemainingCount: packed.l2RemainingCount,
+      byteLength: packed.byteLength,
+      frozenAt: new Date().toISOString(),
+    });
+    if (packed.items.length > 0) {
+      memory.incrementAppearances(packed.items.map((it) => it.id));
+      memory.incrementFunnel({
+        scope: "topic",
+        topicId: input.topicId,
+        l1Exposures: packed.items.length,
+      });
+    }
+  }
+
+  return {
+    hardRules: { global: rules.globalRules, topic: rules.topicRules },
+    memoryIndex: packed.items,
+    l2RemainingCount: packed.l2RemainingCount,
+  };
+}
+
+export function reconcileTopicWatermarkFromMemoryInTx(
+  memory: MemoryStore,
+  topicId: string,
+): {
+  readonly watermark: MemoryCompactionWatermark;
+  readonly unmergedSlices: readonly SettledMainlineTurnSlice[];
+} {
+  const prev = memory.getWatermark(topicId);
+  const substantive = memory.collectSettledMainlineTurns(topicId).filter((turn) =>
+    MemoryPolicy.isSubstantiveTurnForWatermark({
+      userText: turn.userText,
+      assistantText: turn.assistantText,
+      toolCount: turn.toolCount,
+    }),
+  );
+  const settledSeq = substantive.length;
+  const lastRowid = substantive.at(-1)?.assistantMessageRowid ?? 0;
+  const compactedRowid = Math.min(prev.compactedMessageRowid, lastRowid);
+  const unmergedSlices = substantive.filter((t) => t.assistantMessageRowid > compactedRowid);
+  const compactedSeq = Math.max(0, settledSeq - unmergedSlices.length);
+
+  const watermark = memory.saveWatermark({
+    topicId,
+    settledSeq,
+    compactedSeq,
+    unmergedTurns: unmergedSlices.length,
+    lastMessageRowid: lastRowid,
+    compactedMessageRowid: compactedRowid,
+  });
+  return { watermark, unmergedSlices };
+}
 
 const activeMirrorSyncs = new Set<string>();
 const pendingMirrorResyncs = new Set<string>();
@@ -33,6 +192,8 @@ export function syncMirrorsForScope(
   scope: MemoryScope,
   topicId: string | null | undefined,
 ): void {
+  const mem = ctx.memory;
+  if (!mem) return;
   const key = scope === "global" ? "global" : topicId ? `topic:${topicId}` : "";
   if (!key) return;
   if (activeMirrorSyncs.has(key)) {
@@ -44,11 +205,11 @@ export function syncMirrorsForScope(
     do {
       pendingMirrorResyncs.delete(key);
       if (scope === "global") {
-        ctx.store.memory.syncGlobalMirrors(ctx.globalMemoryDir);
+        mem.syncGlobalMirrors(ctx.globalMemoryDir);
       } else if (topicId) {
         const topic = ctx.store.transaction(() => ctx.store.getTopic(topicId), "BEGIN");
         if (topic) {
-          ctx.store.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+          mem.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
         }
       }
     } while (pendingMirrorResyncs.has(key));
@@ -58,65 +219,8 @@ export function syncMirrorsForScope(
   }
 }
 
-export function syncAllMirrorsForTopicOp(ctx: DeskRuntimeContext, topicId: string): void {
-  syncMirrorsForScope(ctx, "topic", topicId);
-}
-
-function resolveRecordWorkspacePathInTx(
-  store: DeskStore,
-  record: StoredMemoryRecord,
-  overrideWorkspacePath?: string | null,
-): string | null {
-  if (overrideWorkspacePath !== undefined) return overrideWorkspacePath;
-  if (record.item.scope === "topic" && record.item.topicId) {
-    return store.getTopic(record.item.topicId)?.workspacePath ?? null;
-  }
-  return null;
-}
-
-function evaluateRecordLivenessInTx(
-  store: DeskStore,
-  record: StoredMemoryRecord,
-  options?: {
-    readonly overrideWorkspacePath?: string | null;
-    readonly mutateDb?: boolean;
-  },
-): MemoryFileLivenessDecision {
-  const relPath = record.relPath?.trim() ?? "";
-  if (!relPath) {
-    return { action: "clean", dirtyReason: null, funnelCounter: null, notice: null };
-  }
-  const wsPath = resolveRecordWorkspacePathInTx(store, record, options?.overrideWorkspacePath);
-  const fileState = inspectWorkspaceMemoryFileState(wsPath, relPath);
-  const decision = MemoryPolicy.evaluateFileLiveness({
-    relPath,
-    recordedSha256: record.fileSha256,
-    fileState,
-  });
-
-  if (options?.mutateDb !== false) {
-    if (record.dirtyReason !== decision.dirtyReason) {
-      store.memory.setDirtyReason(record.item.id, decision.dirtyReason);
-    }
-    if (decision.funnelCounter === "file_hard_skips") {
-      store.memory.incrementFunnel({
-        scope: record.item.scope,
-        topicId: record.item.topicId,
-        fileHardSkips: 1,
-      });
-    } else if (decision.funnelCounter === "file_soft_marks") {
-      store.memory.incrementFunnel({
-        scope: record.item.scope,
-        topicId: record.item.topicId,
-        fileSoftMarks: 1,
-      });
-    }
-  }
-  return decision;
-}
-
 function loadRankedSearchRecordsInTx(
-  store: DeskStore,
+  mem: MemoryStore,
   params: {
     readonly scope: "all" | "global" | "topic";
     readonly effectiveTopicId: string | undefined;
@@ -131,12 +235,12 @@ function loadRankedSearchRecordsInTx(
       : {};
   const status = params.includeSuperseded ? ("all" as const) : ("active" as const);
   if (!params.query) {
-    return store.memory
+    return mem
       .list({ scope: params.scope, ...topicFilter, status, limit: params.limit * 2 })
-      .map((it) => store.memory.getRecordById(it.id))
+      .map((it) => mem.getRecordById(it.id))
       .filter((r): r is StoredMemoryRecord => r !== null);
   }
-  const { candidates, corpusSize } = store.memory.queryFtsCandidates({
+  const { candidates, corpusSize } = mem.queryFtsCandidates({
     scope: params.scope,
     ...topicFilter,
     status,
@@ -153,7 +257,8 @@ function loadRankedSearchRecordsInTx(
 }
 
 function collectLiveVisibleSearchItemsInTx(
-  store: DeskStore,
+  store: SessionStore,
+  mem: MemoryStore,
   rankedRecords: readonly StoredMemoryRecord[],
   params: {
     readonly actorRole: SessionKind;
@@ -171,7 +276,7 @@ function collectLiveVisibleSearchItemsInTx(
     if (!allowedForActor) continue;
     const useOverride =
       params.executionRootDir !== undefined && rec.item.topicId === params.actorTopicId;
-    const decision = evaluateRecordLivenessInTx(store, rec, {
+    const decision = evaluateMemoryRecordLivenessInTx(store, mem, rec, {
       ...(useOverride ? { overrideWorkspacePath: params.executionRootDir } : {}),
       mutateDb: true,
     });
@@ -196,7 +301,9 @@ export function searchAgentMemoryOp(
   },
 ):
   | { ok: true; items: MemorySummaryItem[] }
-  | { ok: false; code: "cross_topic_denied" | "invalid_request" } {
+  | { ok: false; code: "cross_topic_denied" | "invalid_request" | "unavailable" } {
+  const mem = ctx.memory;
+  if (!mem) return { ok: false, code: "unavailable" };
   const scope = input.scope ?? "all";
   let effectiveTopicId = input.topicId;
   if (input.actorRole !== "secretary") {
@@ -213,23 +320,23 @@ export function searchAgentMemoryOp(
   const query = input.query.trim();
 
   return ctx.store.transaction(() => {
-    const rankedRecords = loadRankedSearchRecordsInTx(ctx.store, {
+    const rankedRecords = loadRankedSearchRecordsInTx(mem, {
       scope,
       effectiveTopicId,
       includeSuperseded: Boolean(input.includeSuperseded),
       query,
       limit,
     });
-    const visible = collectLiveVisibleSearchItemsInTx(ctx.store, rankedRecords, {
+    const visible = collectLiveVisibleSearchItemsInTx(ctx.store, mem, rankedRecords, {
       actorRole: input.actorRole,
       ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
       ...(input.executionRootDir !== undefined ? { executionRootDir: input.executionRootDir } : {}),
       limit,
     });
     if (visible.length > 0) {
-      ctx.store.memory.incrementAppearances(visible.map((v) => v.id));
+      mem.incrementAppearances(visible.map((v) => v.id));
       const funnelScope: MemoryScope = effectiveTopicId && scope !== "global" ? "topic" : "global";
-      ctx.store.memory.incrementFunnel({
+      mem.incrementFunnel({
         scope: funnelScope,
         topicId: funnelScope === "topic" ? (effectiveTopicId ?? null) : null,
         searchExposures: visible.length,
@@ -243,8 +350,10 @@ export function readAgentMemoryOp(
   ctx: DeskRuntimeContext,
   input: { id: string; actorTopicId?: string; executionRootDir?: string | null },
 ) {
+  const mem = ctx.memory;
+  if (!mem) return { ok: false as const, code: "unavailable" as const };
   return ctx.store.transaction(() => {
-    const res = ctx.store.memory.readForActor({
+    const res = mem.readForActor({
       id: input.id,
       ...(input.actorTopicId !== undefined ? { actorTopicId: input.actorTopicId } : {}),
     });
@@ -254,7 +363,7 @@ export function readAgentMemoryOp(
       input.executionRootDir !== undefined && res.record.item.topicId === input.actorTopicId
         ? input.executionRootDir
         : undefined;
-    const decision = evaluateRecordLivenessInTx(ctx.store, res.record, {
+    const decision = evaluateMemoryRecordLivenessInTx(ctx.store, mem, res.record, {
       ...(overrideWs !== undefined ? { overrideWorkspacePath: overrideWs } : {}),
       mutateDb: true,
     });
@@ -266,8 +375,8 @@ export function readAgentMemoryOp(
       };
     }
 
-    ctx.store.memory.incrementHitCount(res.record.item.id);
-    ctx.store.memory.incrementFunnel({
+    mem.incrementHitCount(res.record.item.id);
+    mem.incrementFunnel({
       scope: res.record.item.scope,
       topicId: res.record.item.topicId,
       readHits: 1,
@@ -276,24 +385,12 @@ export function readAgentMemoryOp(
     if (decision.action === "soft_dirty") {
       return {
         ok: true as const,
-        item: {
-          ...res.item,
-          detail: `${decision.notice}\n${res.item.detail}`,
-        },
+        item: { ...res.item, detail: `${decision.notice}\n${res.item.detail}` },
         livenessNotice: decision.notice,
       };
     }
     return { ok: true as const, item: res.item };
   });
-}
-
-export function resolveMemoryTargetTopicId(
-  ctx: DeskRuntimeContext,
-  memoryId: string,
-): string | undefined {
-  const item = ctx.store.transaction(() => ctx.store.memory.getById(memoryId), "BEGIN");
-  if (item?.scope !== "topic") return undefined;
-  return item.topicId ?? undefined;
 }
 
 export function listMemoryOp(
@@ -307,27 +404,28 @@ export function listMemoryOp(
     limit?: number;
   },
 ): DeskListMemoryResponse {
+  const mem = ctx.memory;
+  if (!mem) return { items: [] };
   const query = filter?.q?.trim() ?? "";
   if (!query) {
-    const items = ctx.store.transaction(() => ctx.store.memory.list(filter), "BEGIN");
-    return { items };
+    return {
+      items: ctx.store.transaction(() => mem.list(filter), "BEGIN"),
+    };
   }
   const limit = Math.min(200, Math.max(1, filter?.limit ?? 100));
   const items = ctx.store.transaction(() => {
-    const { candidates, corpusSize } = ctx.store.memory.queryFtsCandidates({
+    const { candidates, corpusSize } = mem.queryFtsCandidates({
       ...filter,
       q: query,
       limit,
     });
-    const includeSuperseded = filter?.status !== "active";
-    const ranked = MemoryPolicy.filterAndRankSearchHits({
+    return MemoryPolicy.filterAndRankSearchHits({
       query,
       candidates,
       corpusSize,
-      includeSuperseded,
+      includeSuperseded: filter?.status !== "active",
       limit,
-    });
-    return ranked.map((r) => r.item);
+    }).map((r) => r.item);
   }, "BEGIN");
   return { items };
 }
@@ -336,8 +434,9 @@ export function createMemoryOp(
   ctx: DeskRuntimeContext,
   body: DeskCreateMemoryBody,
 ): { status: 201; data: MemoryItem } | { status: 404; code: "topic_not_found" } {
+  const mem = requireMemoryStore(ctx);
   const res = ctx.store.transaction(() =>
-    ctx.store.memory.createOwner({
+    mem.createOwner({
       scope: body.scope,
       topicId: body.topicId ?? null,
       kind: body.kind,
@@ -357,8 +456,9 @@ export function updateMemoryOp(
   memoryId: string,
   patch: DeskUpdateMemoryBody,
 ): { status: 200; data: MemoryItem } | { status: 404; code: "memory_not_found" } {
+  const mem = requireMemoryStore(ctx);
   const updated = ctx.store.transaction(() =>
-    ctx.store.memory.updateOwner(memoryId, {
+    mem.updateOwner(memoryId, {
       ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
       ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
       ...(patch.pinAsRule !== undefined ? { pinAsRule: patch.pinAsRule } : {}),
@@ -375,17 +475,14 @@ export function deleteMemoryOp(
   ctx: DeskRuntimeContext,
   memoryId: string,
 ): { status: 200; data: DeskDeleteMemoryResponse } | { status: 404; code: "memory_not_found" } {
-  const res = ctx.store.transaction(() => ctx.store.memory.deleteOwner(memoryId));
+  const mem = requireMemoryStore(ctx);
+  const res = ctx.store.transaction(() => mem.deleteOwner(memoryId));
   if (!res.ok) return { status: 404, code: res.code };
   syncMirrorsForScope(ctx, res.item.scope, res.item.topicId);
   ctx.emitUpdate("memory_updated", { topicId: res.item.topicId });
   return {
     status: 200,
-    data: {
-      deleted: true,
-      memoryId: res.item.id,
-      restoredIds: res.restoredIds,
-    },
+    data: { deleted: true, memoryId: res.item.id, restoredIds: res.restoredIds },
   };
 }
 
@@ -395,6 +492,7 @@ export function openMemoryMirrorOp(
 ):
   | { status: 200; absPath: string; content: string }
   | { status: 404; code: "topic_not_found" | "workspace_not_bound" } {
+  const mem = requireMemoryStore(ctx);
   let workspacePath: string | null = null;
   if (body.scope === "topic") {
     const targetTopicId = body.topicId;
@@ -403,9 +501,9 @@ export function openMemoryMirrorOp(
       : null;
     if (!topic) return { status: 404, code: "topic_not_found" };
     workspacePath = topic.workspacePath;
-    ctx.store.memory.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
+    mem.syncTopicMirrors(topic.id, topic.title, topic.workspacePath);
   } else {
-    ctx.store.memory.syncGlobalMirrors(ctx.globalMemoryDir);
+    mem.syncGlobalMirrors(ctx.globalMemoryDir);
   }
   const resolved = resolveMemoryMirrorPath({
     scope: body.scope,
@@ -442,8 +540,11 @@ export function writeTopicRuleForWorkerOp(
         | "prompt_injection_blocked"
         | "invalid_summary"
         | "topic_not_found"
-        | "stale_epoch";
+        | "stale_epoch"
+        | "unavailable";
     } {
+  const mem = ctx.memory;
+  if (!mem) return { ok: false, code: "unavailable" };
   if (input.sandboxMode === "readonly_shared") {
     return { ok: false, code: "readonly_sandbox_write_forbidden" };
   }
@@ -462,26 +563,14 @@ export function writeTopicRuleForWorkerOp(
   const normTarget = cleanSummary.toLowerCase();
 
   const txRes = ctx.store.fencedTransaction(input.fence, () => {
-    const existingRules = ctx.store.memory.list({
-      scope: "topic",
-      topicId: input.topicId,
-      kind: "rule",
-      status: "active",
-      limit: 200,
-    });
-    const matched = existingRules.find(
-      (item) => item.summary.replace(/\s+/g, " ").trim().toLowerCase() === normTarget,
-    );
+    const matched = mem
+      .list({ scope: "topic", topicId: input.topicId, kind: "rule", status: "active", limit: 200 })
+      .find((item) => item.summary.replace(/\s+/g, " ").trim().toLowerCase() === normTarget);
     if (matched) {
-      const updated = ctx.store.memory.updateOwner(matched.id, {
-        summary: cleanSummary,
-        detail: cleanDetail,
-      });
-      if (updated) {
-        return { ok: true as const, action: "updated" as const, item: updated };
-      }
+      const updated = mem.updateOwner(matched.id, { summary: cleanSummary, detail: cleanDetail });
+      if (updated) return { ok: true as const, action: "updated" as const, item: updated };
     }
-    const created = ctx.store.memory.createOwner({
+    const created = mem.createOwner({
       scope: "topic",
       topicId: input.topicId,
       kind: "rule",
@@ -507,96 +596,9 @@ export function writeTopicRuleForWorkerOp(
 }
 
 export function resolveWorkerL1MemoryInTx(
-  store: DeskStore,
-  input: {
-    readonly threadId: string;
-    readonly topicId: string;
-    readonly workspacePath: string | null;
-    readonly taskText?: string;
-    readonly freeze: boolean;
-  },
-): {
-  readonly hardRules: { global: MemoryItem[]; topic: MemoryItem[] };
-  readonly memoryIndex: readonly MemorySummaryItem[];
-  readonly l2RemainingCount: number;
-} {
-  const rules = store.memory.listActiveRulesForPrompt(input.topicId);
-  const existingFrozen = store.sessions.getFrozenL1Memory(input.threadId);
-  if (existingFrozen) {
-    return {
-      hardRules: { global: rules.globalRules, topic: rules.topicRules },
-      memoryIndex: existingFrozen.items.map((it) => memorySummaryItemSchema.parse(it)),
-      l2RemainingCount: existingFrozen.l2RemainingCount,
-    };
-  }
-
-  const records = store.memory.listActiveTopicExperiences(input.topicId, 120);
-  const l1Candidates: MemoryL1Candidate[] = [];
-  for (const rec of records) {
-    const decision = evaluateRecordLivenessInTx(store, rec, {
-      overrideWorkspacePath: input.workspacePath,
-      mutateDb: input.freeze,
-    });
-    if (decision.action === "hard_skip") continue;
-    l1Candidates.push({
-      summaryItem: toMemorySummaryItem(rec, decision.notice),
-      keywordsText: rec.keywords,
-      detailText: rec.item.detail,
-      hitCount: rec.hitCount,
-    });
-  }
-
-  const packed = MemoryPolicy.packL1Directory({
-    candidates: l1Candidates,
-    ...(input.taskText ? { taskText: input.taskText } : {}),
-  });
-
-  if (input.freeze) {
-    store.sessions.setFrozenL1Memory(input.threadId, {
-      items: packed.items,
-      l2RemainingCount: packed.l2RemainingCount,
-      byteLength: packed.byteLength,
-      frozenAt: new Date().toISOString(),
-    });
-    if (packed.items.length > 0) {
-      store.memory.incrementAppearances(packed.items.map((it) => it.id));
-      store.memory.incrementFunnel({
-        scope: "topic",
-        topicId: input.topicId,
-        l1Exposures: packed.items.length,
-      });
-    }
-  }
-
-  return {
-    hardRules: { global: rules.globalRules, topic: rules.topicRules },
-    memoryIndex: packed.items,
-    l2RemainingCount: packed.l2RemainingCount,
-  };
-}
-
-export function recallControlRulesForPromptInTx(
-  store: DeskStore,
-  topicId?: string | null,
-): { hardRules: { global: MemoryItem[]; topic: MemoryItem[] } } {
-  const scopedTopicId = topicId ?? null;
-  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
-  if (scopedTopicId) {
-    return { hardRules: { global: rules.globalRules, topic: rules.topicRules } };
-  }
-  const activeTopicIds = new Set(
-    store
-      .listTopics()
-      .filter((topic) => !topic.archivedAt)
-      .map((topic) => topic.id),
-  );
-  const topicRules = store.memory
-    .list({
-      scope: "topic",
-      kind: "rule",
-      status: "active",
-      limit: 30,
-    })
-    .filter((item) => item.topicId !== null && activeTopicIds.has(item.topicId));
-  return { hardRules: { global: rules.globalRules, topic: topicRules } };
+  store: SessionStore,
+  memory: MemoryStore,
+  input: Parameters<typeof resolveWorkerL1FromMemoryInTx>[2],
+) {
+  return resolveWorkerL1FromMemoryInTx(store, memory, input);
 }

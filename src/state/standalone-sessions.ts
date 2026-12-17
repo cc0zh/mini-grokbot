@@ -1,7 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Message } from "../contracts/domain.js";
+import type { AgentType } from "../contracts/agent-primitives.js";
+import type { Message, WorkerReceipt } from "../contracts/domain.js";
 import type { FrozenSessionL1Memory } from "../contracts/memory-schemas.js";
 import type { InheritedFileReadBaseline } from "../contracts/receipt-schemas.js";
+import type { SessionKind, WorkerState } from "../contracts/session-state.js";
+import type { TraceSeedThread } from "../contracts/trace-schemas.js";
 import {
   messageFromRow,
   parseRawThreadMeta,
@@ -9,6 +12,7 @@ import {
   type StoredThreadMetaJson,
 } from "./row-mappers.js";
 import { decodeText, stmt } from "./sql-primitives.js";
+import { getTaskMeta } from "./task-meta.js";
 import { threadMutations } from "./thread-store.js";
 
 const nowIso = () => new Date().toISOString();
@@ -246,4 +250,45 @@ export function setThreadFrozenL1Memory(
   const { frozenL1Memory: _prev, ...rest } = parseRawThreadMeta(row);
   const next: StoredThreadMetaJson = frozen ? { ...rest, frozenL1Memory: frozen } : rest;
   threadMutations.updateMetaJsonOnly(db, threadId, JSON.stringify(next), nowIso());
+}
+
+export function getTraceSeedThread(db: DatabaseSync, threadId: string): TraceSeedThread | null {
+  const row = stmt(
+    db,
+    `SELECT id, name, session_kind, agent_type, topic_id, parent_thread_id,
+            workflow_run_id, workflow_node_id, dismissed_at, worker_state,
+            last_receipt_json, handoff_summary, handoff_boundary_msg_id, meta_json,
+            auto_retry_count, run_epoch, created_at, updated_at
+     FROM threads WHERE id = ?`,
+  ).get(threadId);
+  if (!row) return null;
+  let lastReceipt: WorkerReceipt | null = null;
+  if (row.last_receipt_json) {
+    try {
+      lastReceipt = JSON.parse(String(row.last_receipt_json)) as WorkerReceipt;
+    } catch {
+      lastReceipt = null;
+    }
+  }
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    sessionKind: row.session_kind as SessionKind,
+    agentType: row.agent_type as AgentType,
+    topicId: row.topic_id ? String(row.topic_id) : null,
+    parentThreadId: row.parent_thread_id ? String(row.parent_thread_id) : null,
+    workflowRunId: row.workflow_run_id ? String(row.workflow_run_id) : null,
+    workflowNodeId: row.workflow_node_id ? String(row.workflow_node_id) : null,
+    dismissedAt: row.dismissed_at != null ? Number(row.dismissed_at) : null,
+    workerState: (row.worker_state as WorkerState | null) ?? null,
+    lastReceipt,
+    handoffSummary: row.handoff_summary ? decodeText(row.handoff_summary) : null,
+    handoffBoundaryMsgId: row.handoff_boundary_msg_id ? String(row.handoff_boundary_msg_id) : null,
+    metaJson: String(row.meta_json ?? "{}"),
+    taskMeta: getTaskMeta(db, String(row.id)),
+    autoRetryCount: Number(row.auto_retry_count ?? 0),
+    runEpoch: Number(row.run_epoch ?? 0),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
 }

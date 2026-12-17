@@ -234,7 +234,7 @@ export async function evaluateAndRunVerifyGate(params: {
   let snap = params.snapshot;
   const readReceipts = () =>
     ctx.store.transaction(
-      () => ctx.store.workflows.listExecReceiptsForThread(threadId, params.turnStartIso),
+      () => ctx.store.receipts.listExecForThread(threadId, params.turnStartIso),
       "BEGIN",
     );
 
@@ -252,7 +252,8 @@ export async function evaluateAndRunVerifyGate(params: {
 
   if (evalRes.status === "needs_host_rerun") {
     const execRoot =
-      resolveSnapshotExecutionDir(ctx.store, snap, workspacePath).executionRootDir ?? workspacePath;
+      resolveSnapshotExecutionDir(ctx.snapshots, snap, workspacePath).executionRootDir ??
+      workspacePath;
     const rerun = await executeVerifyGateScript({
       ctx,
       workspacePath,

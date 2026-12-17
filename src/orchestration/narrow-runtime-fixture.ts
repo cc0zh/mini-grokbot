@@ -5,8 +5,12 @@ import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../con
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason, RunOwnerKind } from "../contracts/session-state.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
-import { openDatabase, type SqliteDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import type { MemoryStore } from "../state/memory.js";
+import type { ScheduleStore } from "../state/schedule-store.js";
+import { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import { openDatabase, type SqliteDatabase } from "../state/sqlite-executor.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { provisionManagedWorkspaceDir } from "../state/workspace-fs.js";
 import { DeskEventBus, type DeskSseDataMap } from "./desk-events.js";
 import {
@@ -21,12 +25,17 @@ import { LiveHandleRegistry } from "./live-handles.js";
 export interface NarrowRuntimeFixtureOptions {
   readonly dbPath?: string;
   readonly db?: SqliteDatabase;
+  readonly ownsDb?: boolean;
   readonly driver?: AgentTurnDriver;
   readonly env?: NodeJS.ProcessEnv;
   readonly globalMemoryDir?: string | null;
   readonly defaultWorkspacesDir?: string | null;
   readonly traceDir?: string | null;
   readonly skillSessions?: SkillAssignmentTracker;
+  readonly snapshots?: SnapshotStore;
+  readonly workflows?: WorkflowStore;
+  readonly memory?: MemoryStore;
+  readonly schedules?: ScheduleStore;
   readonly workspaceHooks?: unknown;
   readonly attachments?: { has(sha256: string): boolean };
   readonly onDrainMailbox?: (targetThreadId?: string) => void;
@@ -36,15 +45,14 @@ export interface NarrowRuntimeFixtureOptions {
     ownerKind?: RunOwnerKind,
     options?: Parameters<DeskRuntimeContext["spawnDelegatedTurn"]>[3],
   ) => Promise<void>;
-  readonly onTurnFinishedSync?: (threadId: string, status: string) => void;
   readonly onTurnSettled?: (threadId: string, status: string) => Promise<void> | void;
 }
 
 export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureOptions = {}) {
-  const ownsDb = !options.db;
+  const ownsDb = options.ownsDb ?? !options.db;
   const db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
   const env: NodeJS.ProcessEnv = options.env ?? {};
-  const store = new DeskStore(db, options.traceDir ?? null, env);
+  const store = new SessionStore(db, options.traceDir ?? null, env);
   const events = new DeskEventBus();
   const liveHandles = new LiveHandleRegistry();
   const driver = options.driver ?? createInertTurnDriver();
@@ -63,19 +71,25 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
       .listWorkerSessions(topic.id)
       .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null)
       .map((w) => ({ ...w, activeRunId: store.getActiveRunId(w.id) }));
-    const workflowRuns = store.workflows.listSummariesByTopic(topic.id);
+    const workflowRuns = options.workflows?.listSummariesByTopic(topic.id) ?? [];
     return { ...topic, workers, workflowRuns };
   };
 
-  const ctx: DeskRuntimeContext = {
+  let ctx!: DeskRuntimeContext;
+  ctx = {
     store,
     driver,
     events,
     env,
     globalMemoryDir: options.globalMemoryDir ?? env.DESK_GLOBAL_MEMORY_DIR?.trim() ?? null,
     defaultWorkspacesDir: options.defaultWorkspacesDir ?? env.DESK_WORKSPACES_DIR?.trim() ?? null,
+    traceDir: options.traceDir ?? null,
     liveHandles,
     ...(options.skillSessions ? { skillSessions: options.skillSessions } : {}),
+    ...(options.snapshots ? { snapshots: options.snapshots } : {}),
+    ...(options.workflows ? { workflows: options.workflows } : {}),
+    ...(options.memory ? { memory: options.memory } : {}),
+    ...(options.schedules ? { schedules: options.schedules } : {}),
     ...(options.workspaceHooks ? { workspaceHooks: options.workspaceHooks } : {}),
     ...(options.attachments ? { attachments: options.attachments } : {}),
     createTopic: (input: CreateTopicBody) => {
@@ -96,10 +110,16 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
           memoryDoc: input.memoryDoc ?? "",
           workspacePath: resolvedWs,
         });
+        if (input.memoryDoc?.trim()) {
+          ctx.memory?.seedInitialTopicMemory({
+            topicId: topic.id,
+            memoryDoc: input.memoryDoc,
+            createdAt: topic.createdAt,
+          });
+        }
         return buildTopicView(topic.id);
       });
-      if (view.workspacePath)
-        store.memory.syncTopicMirrors(view.id, view.title, view.workspacePath);
+      if (view.workspacePath) ctx.memory?.syncTopicMirrors(view.id, view.title, view.workspacePath);
       ctx.emitUpdate("topic_created", { topicId: view.id });
       return view;
     },
@@ -157,7 +177,6 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
         await options.onSpawnDelegatedTurn(workerSessionId, task, ownerKind, spawnOptions);
       }
     },
-    ...(options.onTurnFinishedSync ? { onTurnFinishedSync: options.onTurnFinishedSync } : {}),
     ...(options.onTurnSettled ? { onTurnSettled: options.onTurnSettled } : {}),
   };
 

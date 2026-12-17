@@ -32,14 +32,18 @@ import {
 import { SkillPolicy } from "../governance/skill-policy.js";
 import { TodoPolicy } from "../governance/todo-policy.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
-import { snapshotBaselineBlobs } from "../state/checkpoints.js";
-import type { DeskStore } from "../state/desk-store.js";
+import {
+  listRecentCheckpointSummariesForRelay,
+  snapshotBaselineBlobs,
+} from "../state/checkpoints.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
+import type { SessionStore } from "../state/session-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { WorkspaceManifestEntry } from "../state/workspace-fs.js";
 import {
   buildSituationSnapshotWithContext,
   createControlPlaneRoleSpec,
+  isNoticeTargetClaimable,
   noticeSenderKind,
   resolveTurnFence,
 } from "./control-role-spec.js";
@@ -57,7 +61,7 @@ import {
   resolveEmpiricalSettlementOutcome,
   resolveInitialUnfinishedTodosSig,
 } from "./empirical-settlement-ops.js";
-import { resolveWorkerL1MemoryInTx } from "./memory-operations.js";
+import { resolveWorkerL1FromMemoryInTx } from "./memory-operations.js";
 import {
   extractAskRelayFromEvidence,
   extractHumanAskEscalationFromEvidence,
@@ -78,7 +82,12 @@ import {
 import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 import { cancelFailedTurnAsksInTx } from "./worker-lifecycle.js";
 
-export { buildSituationSnapshotWithContext, noticeSenderKind, resolveTurnFence };
+export {
+  buildSituationSnapshotWithContext,
+  isNoticeTargetClaimable,
+  noticeSenderKind,
+  resolveTurnFence,
+};
 
 function excludeCurrentTurnInputMessage(
   rawMsgs: readonly Message[],
@@ -106,7 +115,7 @@ function countOkToolExecutions(
 export { type OpaqueRoleKind, sealRoleKind, unsealRoleKind };
 
 export function resolveOpaqueThreadRole(
-  store: Pick<DeskStore, "getThreadKind">,
+  store: Pick<SessionStore, "getThreadKind">,
   threadId: string,
 ): OpaqueRoleKind | null {
   const kind = store.getThreadKind(threadId);
@@ -324,10 +333,10 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
         const topic = ctx.store.getTopic(worker.topicId);
         if (!topic) throw new Error("topic_not_found");
         const activeSnapshot = worker.activeSnapshotId
-          ? ctx.store.snapshots.getById(worker.activeSnapshotId)
+          ? (ctx.snapshots?.getById(worker.activeSnapshotId) ?? null)
           : null;
         const snapshotExec = resolveSnapshotExecutionDir(
-          ctx.store,
+          ctx.snapshots,
           activeSnapshot,
           topic.workspacePath,
         );
@@ -354,14 +363,24 @@ function createDataPlaneRoleSpec(sessionKind: "coworker" | "subagent"): RoleSpec
           .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
         const history = excludeCurrentTurnInputMessage(rawMsgs, turn);
         const handoff = ctx.store.sessions.getHandoffContext(worker.id);
-        const recentCheckpoints = ctx.store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
-        const recalled = resolveWorkerL1MemoryInTx(ctx.store, {
-          threadId: worker.id,
-          topicId: topic.id,
-          workspacePath: snapshotExec.executionRootDir ?? topic.workspacePath,
-          taskText: turn.inputText,
-          freeze: true,
-        });
+        const recentCheckpoints = listRecentCheckpointSummariesForRelay(
+          ctx.store.executor.db,
+          topic.id,
+          5,
+        );
+        const recalled = ctx.memory
+          ? resolveWorkerL1FromMemoryInTx(ctx.store, ctx.memory, {
+              threadId: worker.id,
+              topicId: topic.id,
+              workspacePath: snapshotExec.executionRootDir ?? topic.workspacePath,
+              taskText: turn.inputText,
+              freeze: true,
+            })
+          : {
+              hardRules: { global: [], topic: [] },
+              memoryIndex: [],
+              l2RemainingCount: 0,
+            };
         const replayReceipts = ctx.store.receipts.listReplayReceipts(worker.id);
         const staleReads = ctx.store.receipts.detectStaleReads(
           worker.id,

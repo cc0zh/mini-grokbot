@@ -6,9 +6,11 @@ import type {
   RawSessionContextData,
   RawWorkerContextData,
 } from "../contracts/driver-port.js";
-import type { DeskStore } from "../state/desk-store.js";
+import { listRecentCheckpointSummariesForRelay } from "../state/checkpoints.js";
+import type { MemoryStore } from "../state/memory.js";
+import type { SessionStore } from "../state/session-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
-import { resolveWorkerL1MemoryInTx } from "./memory-operations.js";
+import { resolveWorkerL1FromMemoryInTx } from "./memory-operations.js";
 import { resolveSessionRollThreshold } from "./session-handoff.js";
 
 const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
@@ -21,7 +23,7 @@ const ACTIVE_WORKER_PRIORITY: Record<string, number> = {
 };
 
 function buildDispatcherData(
-  store: DeskStore,
+  store: SessionStore,
   env: NodeJS.ProcessEnv,
   input: {
     threadId: string;
@@ -32,22 +34,16 @@ function buildDispatcherData(
     activeTopicIds: ReadonlySet<string>;
     situation: DeskSituationSnapshot;
     preferredTopicId?: string;
+    memory?: MemoryStore | undefined;
   },
 ): RawDispatcherContextData {
   const history = store.sessions.listMessagesSinceHandoffBoundary(input.threadId);
   const handoff = store.sessions.getHandoffContext(input.threadId);
   const scopedTopicId = input.preferredTopicId || input.topicId || null;
-  const rules = store.memory.listActiveRulesForPrompt(scopedTopicId);
+  const rules = input.memory?.listActiveRulesForPrompt(scopedTopicId);
   const topicRules = scopedTopicId
-    ? rules.topicRules
-    : store.memory
-        .list({
-          scope: "topic",
-          kind: "rule",
-          status: "active",
-          limit: 20,
-        })
-        .filter((item) => item.topicId !== null && input.activeTopicIds.has(item.topicId));
+    ? (rules?.topicRules ?? [])
+    : (rules?.topicRules ?? []).slice(0, 20);
 
   return {
     kind: "dispatcher",
@@ -59,7 +55,7 @@ function buildDispatcherData(
     history,
     handoffSummary: handoff.handoffSummary,
     hardRules: {
-      global: rules.globalRules,
+      global: rules?.globalRules ?? [],
       topic: topicRules,
     },
     situation: input.situation,
@@ -69,21 +65,28 @@ function buildDispatcherData(
 }
 
 function buildWorkerData(
-  store: DeskStore,
+  store: SessionStore,
   worker: WorkerSession,
   topic: Topic,
+  memory?: MemoryStore,
 ): RawWorkerContextData {
   const taskMeta = store.tasks.get(worker.id);
   const history = store.sessions
     .listMessagesSinceHandoffBoundary(worker.id)
     .filter((m) => !isMessageExcludedByRewind(m.id, taskMeta?.rewoundMessageGroups));
-  const l1 = resolveWorkerL1MemoryInTx(store, {
-    threadId: worker.id,
-    topicId: topic.id,
-    workspacePath: topic.workspacePath,
-    freeze: false,
-  });
-  const recentCheckpoints = store.checkpoints.listRecentSummariesForRelay(topic.id, 5);
+  const l1 = memory
+    ? resolveWorkerL1FromMemoryInTx(store, memory, {
+        threadId: worker.id,
+        topicId: topic.id,
+        workspacePath: topic.workspacePath,
+        freeze: false,
+      })
+    : {
+        hardRules: { global: [], topic: [] },
+        memoryIndex: [],
+        l2RemainingCount: 0,
+      };
+  const recentCheckpoints = listRecentCheckpointSummariesForRelay(store.executor.db, topic.id, 5);
   return {
     kind: "worker",
     threadId: worker.id,
@@ -103,7 +106,7 @@ function buildWorkerData(
 }
 
 function resolveCurrentSessionContext(params: {
-  store: DeskStore;
+  store: SessionStore;
   env: NodeJS.ProcessEnv;
   threadId: string;
   secretaryId: string;
@@ -111,6 +114,7 @@ function resolveCurrentSessionContext(params: {
   topicMap: Map<string, Topic>;
   activeTopicIds: Set<string>;
   situation: DeskSituationSnapshot;
+  memory?: MemoryStore | undefined;
 }): { current: RawSessionContextData; focusTopicId: string | null } | null {
   const {
     store,
@@ -121,6 +125,7 @@ function resolveCurrentSessionContext(params: {
     topicMap,
     activeTopicIds,
     situation,
+    memory,
   } = params;
   if (threadId === "secretary") {
     return {
@@ -134,6 +139,7 @@ function resolveCurrentSessionContext(params: {
         activeTopicIds,
         situation,
         ...(preferredTopicId ? { preferredTopicId } : {}),
+        memory,
       }),
     };
   }
@@ -141,15 +147,18 @@ function resolveCurrentSessionContext(params: {
   if (!worker) return null;
   const topic = topicMap.get(worker.topicId) ?? store.getTopic(worker.topicId);
   if (!topic) return null;
-  return { focusTopicId: worker.topicId, current: buildWorkerData(store, worker, topic) };
+  return {
+    focusTopicId: worker.topicId,
+    current: buildWorkerData(store, worker, topic, memory),
+  };
 }
 
 export function collectSessionContextData(
-  store: DeskStore,
+  store: SessionStore,
   env: NodeJS.ProcessEnv,
   threadId: string,
   preferredTopicId?: string,
-  options?: { includePeers?: boolean },
+  options?: { includePeers?: boolean; memory?: MemoryStore | undefined },
 ): CollectedSessionContextData | null {
   return store.transaction(() => {
     const allTopics = store.listTopics();
@@ -202,6 +211,7 @@ export function collectSessionContextData(
       topicMap,
       activeTopicIds,
       situation,
+      memory: options?.memory,
     });
     if (!resolved) return null;
     const { current, focusTopicId } = resolved;
@@ -231,6 +241,7 @@ export function collectSessionContextData(
           activeTopicIds,
           situation,
           ...(focusTopicId ? { preferredTopicId: focusTopicId } : {}),
+          memory: options?.memory,
         }),
       );
     }
@@ -258,7 +269,7 @@ export function collectSessionContextData(
       if (worker.id === current.threadId) {
         addPeer(current);
       } else {
-        addPeer(buildWorkerData(store, worker, topic));
+        addPeer(buildWorkerData(store, worker, topic, options?.memory));
       }
     }
 

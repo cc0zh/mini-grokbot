@@ -4,9 +4,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentTurnExecutionResult } from "../contracts/driver-port.js";
 import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
-import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
-import { openDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
+import { SessionStore } from "../state/session-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
@@ -24,7 +24,6 @@ import {
   listCheckpointsOp,
   updateTopicOp,
 } from "./project-operations.js";
-import { createScheduleOp, runScheduleWithContextOp } from "./schedule-runner.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import {
   applyWorkerLifecycleInTx,
@@ -393,7 +392,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     const { driver, ordered } = createControlledDriver();
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new DeskStore(db, traceDir, { DESK_TRACE_DIR: traceDir });
+    const store = new SessionStore(db, traceDir, { DESK_TRACE_DIR: traceDir });
     const events = new DeskEventBus();
     const liveHandles = new LiveHandleRegistry();
 
@@ -546,7 +545,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       kind: "task_complete",
       intentSummary: "Baseline cp1",
     });
-    desk.store.transaction(() => desk.store.checkpoints.commitPrepared(cp1));
+    desk.store.transaction(() => commitPreparedCheckpoint(db, cp1));
 
     // Start in-flight coworker turn R1 (captures workspace baselineManifest)
     await desk.sendMessage(workerId, {
@@ -1934,36 +1933,5 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     }
     await waitForDeskPredicate(desk, () => desk.store.getActiveRunId(targetWorkerId) === null);
     expect(existsSync(path.join(ws, "notes", "zombie-after-stop.md"))).toBe(false);
-
-    // Scenario C2 (#21): Schedule auto-dispatch leaves exactly 1 open READY_FOR_REVIEW card
-    const schedTopic = desk.createTopic({
-      title: "定时巡检主题",
-      workspacePath: ws,
-      autoDispatch: true,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    });
-    const schedCreated = createScheduleOp(desk.store, (r, refs) => desk.ctx.emitUpdate(r, refs), {
-      topicId: schedTopic.id,
-      kind: "once",
-      runAt: new Date(Date.now() + 60_000).toISOString(),
-      taskPrompt: "执行定时巡检并汇报状态",
-    });
-    expect(schedCreated.status).toBe(201);
-    if (schedCreated.status === 201) {
-      const schedRun = await runScheduleWithContextOp(desk.ctx, schedCreated.data.id, {
-        digestInput: "empirical-schedule-tick-1",
-      });
-      expect(schedRun.status).toBe(200);
-      if (schedRun.status === 200) expect(schedRun.data.executed).toBe(true);
-      await waitForDeskPredicate(desk, () => {
-        const w = getDeskSnapshotOp(desk.ctx).topics.find((t) => t.id === schedTopic.id)
-          ?.workers[0];
-        return w?.workerState === "done" && desk.store.getActiveRunId("secretary") === null;
-      });
-      const openSchedReady = getDeskSnapshotOp(desk.ctx).attentionItems.filter(
-        (i) => i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
-      );
-      expect(openSchedReady).toHaveLength(1);
-    }
   });
 });

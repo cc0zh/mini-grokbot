@@ -7,15 +7,10 @@ import {
   type AttentionItemStatus,
   type AttentionItemType,
   attentionItemSchema,
-  type Schedule,
-  type ScheduleKind,
-  type ScheduleStatus,
-  scheduleSchema,
   type Topic,
   topicSchema,
 } from "../contracts/domain.js";
-import { seedInitialTopicMemory } from "./memory.js";
-import { attentionFromRow, nowIso, scheduleFromRow, topicFromRow } from "./row-mappers.js";
+import { attentionFromRow, nowIso, topicFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";
 
 export class TopicStore {
@@ -54,13 +49,6 @@ export class TopicStore {
       topic.createdAt,
       topic.updatedAt,
     );
-    if (input.memoryDoc?.trim()) {
-      seedInitialTopicMemory(this.db, {
-        topicId: topic.id,
-        memoryDoc: input.memoryDoc,
-        createdAt: topic.createdAt,
-      });
-    }
     return topic;
   }
 
@@ -97,13 +85,6 @@ export class TopicStore {
     const nextCapabilityPackIds = patch.capabilityPackIds
       ? [...patch.capabilityPackIds]
       : existing.capabilityPackIds;
-    if (patch.memoryDoc?.trim()) {
-      seedInitialTopicMemory(this.db, {
-        topicId,
-        memoryDoc: patch.memoryDoc,
-        createdAt: ts,
-      });
-    }
     const row = stmt(
       this.db,
       `UPDATE topics
@@ -239,132 +220,5 @@ export class TopicStore {
       "UPDATE attention_items SET status = ?, resolved_at = ?, updated_at = ? WHERE worker_session_id = ? AND type = ? AND status = 'open'",
     ).run(status, ts, ts, workerSessionId, type);
     return Number(res.changes);
-  }
-
-  createSchedule(input: {
-    topicId: string;
-    workerSessionId?: string | null;
-    kind: ScheduleKind;
-    cronExpr?: string | null;
-    runAt?: string | null;
-    taskPrompt?: string;
-    workflowPresetId?: string | null;
-    workflowArgs?: Record<string, unknown> | null;
-    nextRunAt?: string | null;
-  }): Schedule {
-    const ts = nowIso();
-    const effectivePrompt =
-      input.taskPrompt?.trim() ||
-      (input.workflowPresetId ? `定时工作流：${input.workflowPresetId}` : "");
-    const schedule = scheduleSchema.parse({
-      id: randomUUID(),
-      topicId: input.topicId,
-      workerSessionId: input.workerSessionId ?? null,
-      kind: input.kind,
-      cronExpr: input.cronExpr ?? null,
-      runAt: input.runAt ?? null,
-      taskPrompt: effectivePrompt,
-      workflowPresetId: input.workflowPresetId ?? null,
-      workflowArgs: input.workflowArgs ?? null,
-      status: "active",
-      lastDigestHash: null,
-      lastRunAt: null,
-      nextRunAt: input.nextRunAt ?? (input.kind === "once" ? (input.runAt ?? null) : null),
-      createdAt: ts,
-      updatedAt: ts,
-    });
-    stmt(
-      this.db,
-      `INSERT INTO schedules (
-         id, topic_id, worker_session_id, kind, cron_expr, run_at, task_prompt,
-         workflow_preset_id, workflow_args_json, status, last_digest_hash, last_run_at, next_run_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?, ?)`,
-    ).run(
-      schedule.id,
-      schedule.topicId,
-      schedule.workerSessionId,
-      schedule.kind,
-      schedule.cronExpr,
-      schedule.runAt,
-      encodeText(schedule.taskPrompt),
-      schedule.workflowPresetId,
-      schedule.workflowArgs ? JSON.stringify(schedule.workflowArgs) : null,
-      schedule.nextRunAt,
-      ts,
-      ts,
-    );
-    return schedule;
-  }
-
-  getSchedule(id: string): Schedule | null {
-    const row = stmt(this.db, "SELECT * FROM schedules WHERE id = ?").get(id);
-    return row ? scheduleFromRow(row) : null;
-  }
-
-  listSchedules(topicId?: string): Schedule[] {
-    const rows = topicId
-      ? stmt(this.db, "SELECT * FROM schedules WHERE topic_id = ? ORDER BY rowid").all(topicId)
-      : stmt(this.db, "SELECT * FROM schedules ORDER BY rowid").all();
-    return rows.map(scheduleFromRow);
-  }
-
-  listDueSchedules(nowIsoStr: string): Schedule[] {
-    return stmt(
-      this.db,
-      "SELECT * FROM schedules WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at ASC",
-    )
-      .all(nowIsoStr)
-      .map(scheduleFromRow);
-  }
-
-  updateScheduleStatus(
-    id: string,
-    status: ScheduleStatus,
-    nextRunAt?: string | null,
-  ): Schedule | null {
-    const ts = nowIso();
-    const row =
-      nextRunAt !== undefined
-        ? stmt(
-            this.db,
-            "UPDATE schedules SET status = ?, next_run_at = ?, updated_at = ? WHERE id = ? RETURNING *",
-          ).get(status, nextRunAt, ts, id)
-        : stmt(
-            this.db,
-            "UPDATE schedules SET status = ?, updated_at = ? WHERE id = ? RETURNING *",
-          ).get(status, ts, id);
-    return row ? scheduleFromRow(row) : null;
-  }
-
-  deleteSchedule(id: string): boolean {
-    return Number(stmt(this.db, "DELETE FROM schedules WHERE id = ?").run(id).changes) > 0;
-  }
-
-  recordScheduleRun(
-    id: string,
-    input: {
-      digestHash: string;
-      ranAt?: string;
-      markCompleted?: boolean;
-      nextRunAt?: string | null;
-    },
-  ): Schedule | null {
-    const ts = input.ranAt ?? nowIso();
-    const nextStatus = input.markCompleted ? "completed" : "active";
-    const nextRun = input.markCompleted ? null : (input.nextRunAt ?? null);
-    const row = stmt(
-      this.db,
-      "UPDATE schedules SET last_digest_hash = ?, last_run_at = ?, next_run_at = ?, status = ?, updated_at = ? WHERE id = ? RETURNING *",
-    ).get(input.digestHash, ts, nextRun, nextStatus, ts, id);
-    return row ? scheduleFromRow(row) : null;
-  }
-
-  bindScheduleWorkerSession(id: string, workerSessionId: string): Schedule | null {
-    const ts = nowIso();
-    const row = stmt(
-      this.db,
-      "UPDATE schedules SET worker_session_id = ?, updated_at = ? WHERE id = ? RETURNING *",
-    ).get(workerSessionId, ts, id);
-    return row ? scheduleFromRow(row) : null;
   }
 }

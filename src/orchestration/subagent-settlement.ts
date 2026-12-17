@@ -1,7 +1,8 @@
 import type { DeskQueuedUpdate, WorkerSession } from "../contracts/domain.js";
 import type { AwaitedSubagentStatus, SpawnSubagentResult } from "../contracts/receipt-schemas.js";
 import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import {
   clampResearchReport,
@@ -43,7 +44,9 @@ function abortChildSubagentOnCancel(
         verifyCommand: null,
         subagentMode: null,
       });
-      return applyWorkerLifecycleInTx(ctx.store, childThreadId, "worker_stop");
+      return applyWorkerLifecycleInTx(ctx.store, childThreadId, "worker_stop", {
+        snapshots: ctx.snapshots,
+      });
     });
     flushWorkerLifecyclePostCommit(ctx, effects);
     if (snapshotId) {
@@ -142,7 +145,7 @@ export function propagateAndExtractChildReport(params: {
   return ctx.store.transaction(() => {
     const topic = ctx.store.getTopic(child.topicId);
     const parentExec = resolveSnapshotExecutionDir(
-      ctx.store,
+      ctx.snapshots,
       parentSnap,
       topic?.workspacePath ?? null,
     );
@@ -230,7 +233,8 @@ function collectDescendantThreadIds(
 }
 
 export function collectCascadingRewindSubtreeInTx(
-  store: DeskStore,
+  store: SessionStore,
+  snapshots: SnapshotStore | undefined,
   input: {
     readonly topicId: string;
     readonly checkpointCreatedAt: string;
@@ -255,12 +259,16 @@ export function collectCascadingRewindSubtreeInTx(
   const descendantSet = new Set(pausedThreadIds);
 
   for (const tid of pausedThreadIds) {
-    applyWorkerLifecycleInTx(store, tid, "rewind_cascade_child");
+    applyWorkerLifecycleInTx(store, tid, "rewind_cascade_child", { snapshots });
     store.updateWorkerSnapshotBinding(tid, { activeSnapshotId: null });
     store.tasks.setUndeliveredCompletion(tid, false);
   }
 
-  const allSnapshots = store.snapshots.listByTopic(input.topicId, {
+  if (!snapshots) {
+    return { droppedIds: [], sandboxDirs: [], droppedMemories: 0, pausedThreadIds };
+  }
+
+  const allSnapshots = snapshots.listByTopic(input.topicId, {
     limit: 200,
   });
   const targetSnapshots = allSnapshots.filter((snap) => {
@@ -278,7 +286,7 @@ export function collectCascadingRewindSubtreeInTx(
   const sandboxDirs: string[] = [];
   let droppedMemories = 0;
   for (const root of roots) {
-    const res = store.dropSnapshotSubtreeInTx(root.id);
+    const res = snapshots.dropSubtreeInTx(root.id);
     droppedIds.push(...res.droppedIds);
     sandboxDirs.push(...res.sandboxDirs);
     droppedMemories += res.droppedMemories;

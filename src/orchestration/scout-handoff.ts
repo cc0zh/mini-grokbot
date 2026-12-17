@@ -1,9 +1,10 @@
 import type { AgentType } from "../contracts/agent-primitives.js";
 import { escapeXmlAttr, type Topic, type WorkerSession } from "../contracts/domain.js";
 import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
-import type { DeskStore } from "../state/desk-store.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";
 import type { InheritedReadSlice } from "../state/receipt-read-seeding.js";
+import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { resolveSnapshotExecutionDir } from "./snapshot-operations.js";
@@ -34,8 +35,8 @@ export function resolveWorkflowNodeSandboxMode(
   skills: readonly string[] | null;
 } {
   const run = workflowRunId
-    ? ctx.store.workflows.getById(workflowRunId)
-    : ctx.store.workflows.findByWorkerThreadId(workerId);
+    ? (ctx.workflows?.getById(workflowRunId) ?? null)
+    : (ctx.workflows?.findByWorkerThreadId(workerId) ?? null);
   if (!run) {
     return {
       workflowRunId,
@@ -81,7 +82,7 @@ export function clampResearchReport(rawText: string, maxChars = SCOUT_REPORT_MAX
 }
 
 export function extractLatestAssistantReportInTx(
-  store: DeskStore,
+  store: SessionStore,
   threadId: string,
   maxChars = SCOUT_REPORT_MAX_CHARS,
 ): string {
@@ -150,7 +151,7 @@ export interface CallbackDispatchAllowances {
 }
 
 function hasImplementationDispatchedInChainInTx(
-  store: DeskStore,
+  store: SessionStore,
   topicId: string,
   scoutStartedAt: string,
   originMessageId: string | null,
@@ -170,7 +171,7 @@ function hasImplementationDispatchedInChainInTx(
 }
 
 function resolveScoutHandoffAllowanceForNoticeInTx(
-  store: DeskStore,
+  store: SessionStore,
   item: StoredParentNoticeItem,
 ): ScoutHandoffTopicAllowance | null {
   if (item.update.kind !== "worker_done" || !item.update.workerSessionId) return null;
@@ -205,7 +206,7 @@ function resolveScoutHandoffAllowanceForNoticeInTx(
 }
 
 export function resolveCallbackDispatchAllowancesInTx(
-  store: DeskStore,
+  store: SessionStore,
   isUpdatesTurn: boolean,
   claimedNotices: readonly StoredParentNoticeItem[] | undefined,
 ): CallbackDispatchAllowances {
@@ -247,7 +248,7 @@ type ControlCallbackDispatchGate =
     };
 
 export function evaluateControlCallbackDispatchInTx(params: {
-  readonly store: DeskStore;
+  readonly store: SessionStore;
   readonly topicId: string;
   readonly workerSessionId?: string | undefined;
   readonly agentType?: AgentType | undefined;
@@ -299,7 +300,7 @@ export function evaluateControlCallbackDispatchInTx(params: {
 }
 
 export function consumeCallbackHandoffInTx(
-  store: DeskStore,
+  store: SessionStore,
   allowance: ScoutHandoffTopicAllowance,
 ): boolean {
   store.sessions.setExecutionConfig(allowance.sourceWorkerId, {
@@ -314,7 +315,7 @@ export function consumeCallbackHandoffInTx(
   return dismissed > 0;
 }
 
-function collectValidThreadRunIdsInTx(store: DeskStore, threadId: string): Set<string> {
+function collectValidThreadRunIdsInTx(store: SessionStore, threadId: string): Set<string> {
   const taskMeta = store.tasks.get(threadId);
   const activeMsgs = store.sessions
     .listMessagesSinceHandoffBoundary(threadId)
@@ -332,12 +333,13 @@ function collectValidThreadRunIdsInTx(store: DeskStore, threadId: string): Set<s
 }
 
 export function seedWorkerFromPriorTopicScoutInTx(params: {
-  readonly store: DeskStore;
+  readonly store: SessionStore;
+  readonly snapshots?: SnapshotStore | undefined;
   readonly topic: Topic;
   readonly targetWorker: WorkerSession;
   readonly basePrompt: string;
 }): string {
-  const { store, topic, targetWorker, basePrompt } = params;
+  const { store, snapshots, topic, targetWorker, basePrompt } = params;
   if (targetWorker.sessionKind !== "coworker" || isReadOnlyAgentType(targetWorker.agentType)) {
     return basePrompt;
   }
@@ -368,9 +370,9 @@ export function seedWorkerFromPriorTopicScoutInTx(params: {
   if (!chosenScout || !chosenRunId) return basePrompt;
 
   const activeSnap = targetWorker.activeSnapshotId
-    ? store.snapshots.getById(targetWorker.activeSnapshotId)
+    ? (snapshots?.getById(targetWorker.activeSnapshotId) ?? null)
     : null;
-  const targetExec = resolveSnapshotExecutionDir(store, activeSnap, topic.workspacePath);
+  const targetExec = resolveSnapshotExecutionDir(snapshots, activeSnap, topic.workspacePath);
   const validRunIds = collectValidThreadRunIdsInTx(store, chosenScout.id);
 
   store.sessions.setExecutionConfig(targetWorker.id, {

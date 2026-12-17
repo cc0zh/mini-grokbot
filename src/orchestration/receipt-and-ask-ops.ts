@@ -39,7 +39,7 @@ function isSameWorkflowUpstreamAllowed(
   if (!actorWorker || actorWorker.topicId !== actorTopicId) return false;
   const runId = actorWorker.workflowRunId;
   if (!runId || ownerWorker.workflowRunId !== runId) return false;
-  const wfRun = ctx.store.workflows.getById(runId);
+  const wfRun = ctx.workflows?.getById(runId) ?? null;
   if (!wfRun || wfRun.topicId !== actorTopicId) return false;
   return WorkflowKernel.isUpstreamWorkflowThread({
     blueprint: wfRun.blueprint,

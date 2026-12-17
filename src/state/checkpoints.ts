@@ -21,14 +21,14 @@ import {
   diffManifests,
   type FileExplainEntry,
   fileExplainEntrySchema,
+  type RewindThreadCut,
 } from "../contracts/workspace-schemas.js";
-import {
-  computeTopicConsistentCut,
-  readCheckpointTreeManifest,
-  type TopicThreadConsistentCut,
-} from "./checkpoint-rewind-cut.js";
+import { listWorkerThreadIdsByTopic } from "./mailbox-store.js";
 import { decodeText, encodeText, stmt } from "./sql-primitives.js";
+import { getSqliteExecutor, registerSchemaDdl } from "./sqlite-executor.js";
+import { getTaskMeta, isMessageExcludedByRewind } from "./task-meta.js";
 import { scanWorkspaceManifest, type WorkspaceManifestEntry } from "./workspace-fs.js";
+import { filterManifestByWorkspaceIgnore } from "./workspace-ignore.js";
 import {
   applyStagedTreeFs,
   cleanupStageDir,
@@ -39,6 +39,41 @@ import {
   removePathWithRetry,
   storeWorkspaceBlob,
 } from "./workspace-stage.js";
+
+export const CHECKPOINT_SCHEMA_DDL = `
+  CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    task_id TEXT REFERENCES threads(id),
+    parent_session_id TEXT REFERENCES threads(id),
+    origin_message_id TEXT,
+    stage TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('task_complete', 'manual', 'rewind_backup', 'rewind')),
+    intent_summary TEXT NOT NULL,
+    decision_notes TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(files_json) = 'array'),
+    transcript_rel_path TEXT,
+    created_at TEXT NOT NULL
+  ) STRICT;
+
+  CREATE INDEX IF NOT EXISTS checkpoints_by_topic_created
+    ON checkpoints(topic_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS rewind_journal (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id),
+    checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id),
+    stage_dir TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) STRICT;
+`;
+
+registerSchemaDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
+
+export function ensureCheckpointsDdl(db: DatabaseSync): void {
+  getSqliteExecutor(db).ensureModuleDdl("checkpoints", CHECKPOINT_SCHEMA_DDL);
+}
 
 type Row = Record<string, SQLOutputValue>;
 const nowIso = () => new Date().toISOString();
@@ -82,6 +117,7 @@ function rowToCheckpoint(row: Row): Checkpoint {
 }
 
 function insertCheckpointRow(db: DatabaseSync, cp: Checkpoint): Checkpoint {
+  ensureCheckpointsDdl(db);
   stmt(
     db,
     `INSERT INTO checkpoints (
@@ -216,6 +252,7 @@ export function commitPreparedCheckpoint(db: DatabaseSync, cp: Checkpoint): Chec
 }
 
 export function getCheckpointById(db: DatabaseSync, checkpointId: string): Checkpoint | null {
+  ensureCheckpointsDdl(db);
   const row = stmt(db, "SELECT * FROM checkpoints WHERE id = ?").get(checkpointId);
   return row ? rowToCheckpoint(row) : null;
 }
@@ -225,6 +262,7 @@ export function listProjectCheckpoints(
   topicId: string,
   limit = 50,
 ): Checkpoint[] {
+  ensureCheckpointsDdl(db);
   return stmt(
     db,
     "SELECT * FROM checkpoints WHERE topic_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -258,6 +296,7 @@ export function explainProjectFile(
   | { ok: false; code: "invalid_path" | "desk_meta_forbidden" } {
   const normalized = normalizeWorkspaceRelPath(rawRelPath);
   if (!normalized.ok) return normalized;
+  ensureCheckpointsDdl(db);
 
   const rows = stmt(
     db,
@@ -376,33 +415,10 @@ export function recordRewindJournal(
     topicId: string;
     checkpointId: string;
     stageDir: string;
-    payload: {
-      readonly operation?: "promote" | "rewind";
-      readonly workspacePath?: string;
-      readonly blobsDir?: string;
-      readonly stagedWrites?: ReadonlyArray<{
-        readonly relPath: string;
-        readonly stageAbs: string;
-        readonly targetAbs: string;
-        readonly sha256?: string;
-      }>;
-      readonly toDelete?: ReadonlyArray<{
-        readonly relPath?: string;
-        readonly absPath: string;
-        readonly rootRealPath: string;
-      }>;
-      readonly rewindCheckpointSpec?: {
-        readonly baselineManifest: Record<string, WorkspaceManifestEntry>;
-        readonly targetTree: Record<string, WorkspaceManifestEntry>;
-        readonly taskId: string | null;
-        readonly parentSessionId: string | null;
-        readonly stage: string | null;
-        readonly intentSummary: string;
-        readonly decisionNotes: string;
-      };
-    };
+    payload: RewindJournalPayload;
   },
 ): void {
+  ensureCheckpointsDdl(db);
   stmt(
     db,
     `INSERT INTO rewind_journal (id, topic_id, checkpoint_id, stage_dir, payload_json, created_at)
@@ -418,10 +434,12 @@ export function recordRewindJournal(
 }
 
 export function deleteRewindJournal(db: DatabaseSync, id: string): void {
+  ensureCheckpointsDdl(db);
   stmt(db, "DELETE FROM rewind_journal WHERE id = ?").run(id);
 }
 
 export function listPendingRewindStageDirs(db: DatabaseSync): string[] {
+  ensureCheckpointsDdl(db);
   return stmt(db, "SELECT stage_dir FROM rewind_journal")
     .all()
     .map((row) => String(row.stage_dir));
@@ -588,6 +606,7 @@ function refreshAppliedManifestStats(
 }
 
 export function rollForwardRewindJournals(db: DatabaseSync): number {
+  ensureCheckpointsDdl(db);
   const rows = stmt(
     db,
     "SELECT id, topic_id, checkpoint_id, stage_dir, payload_json FROM rewind_journal ORDER BY created_at ASC, rowid ASC",
@@ -726,4 +745,165 @@ export function previewCheckpointRewind(
       agentMemoriesToRevert: agentMemories,
     }),
   };
+}
+
+export function readCheckpointTreeManifest(
+  target: Checkpoint,
+  workspacePath: string | null | undefined,
+):
+  | { ok: true; treeManifest: Record<string, WorkspaceManifestEntry> }
+  | { ok: false; code: "workspace_not_bound" | "manifest_missing" } {
+  if (!workspacePath || !existsSync(workspacePath)) {
+    return { ok: false, code: "workspace_not_bound" };
+  }
+  const manifestFile = path.join(workspacePath, ".desk", "checkpoints", `${target.id}.json`);
+  if (!existsSync(manifestFile)) return { ok: false, code: "manifest_missing" };
+  try {
+    const parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+      treeManifest?: Record<string, WorkspaceManifestEntry>;
+    };
+    return {
+      ok: true,
+      treeManifest: filterManifestByWorkspaceIgnore(workspacePath, parsed.treeManifest ?? {}),
+    };
+  } catch {
+    return { ok: false, code: "manifest_missing" };
+  }
+}
+
+export type TopicThreadConsistentCut = RewindThreadCut;
+
+function formatCutSnippet(
+  role: SQLOutputValue | undefined,
+  rawText: SQLOutputValue | undefined,
+): string | null {
+  const prefix = role === "assistant" ? "[AI]" : "[你]";
+  const clean = String(decodeText(rawText)).replace(/\s+/g, " ").trim().slice(0, 80);
+  return clean ? `${prefix} ${clean}` : null;
+}
+
+function expandKeptWithCompletedTurnReplies(
+  db: DatabaseSync,
+  threadId: string,
+  seedIds: readonly string[],
+): { keptIds: Set<string>; anchorMessageId: string | null } {
+  const seedSet = new Set(seedIds);
+  if (seedSet.size === 0) return { keptIds: seedSet, anchorMessageId: null };
+  const findPairedAsst = stmt(
+    db,
+    `SELECT m.id FROM messages m
+     JOIN runs r ON r.thread_id = m.thread_id AND r.id = m.run_id
+     WHERE m.thread_id = ? AND m.role = 'assistant' AND r.input_message_id = ?`,
+  );
+  for (const msgId of seedIds) {
+    for (const row of findPairedAsst.all(threadId, msgId)) {
+      seedSet.add(String(row.id));
+    }
+  }
+  const ordered = stmt(db, "SELECT id FROM messages WHERE thread_id = ? ORDER BY position ASC")
+    .all(threadId)
+    .map((r) => String(r.id))
+    .filter((id) => seedSet.has(id));
+  return { keptIds: new Set(ordered), anchorMessageId: ordered.at(-1) ?? null };
+}
+
+export function resolveCheckpointKeptMessageIds(
+  db: DatabaseSync,
+  workspacePath: string,
+  target: Checkpoint,
+): { keptIds: Set<string>; anchorMessageId: string | null } {
+  if (!target.taskId) return { keptIds: new Set(), anchorMessageId: null };
+  if (target.transcriptRelPath) {
+    const abs = path.join(workspacePath, ...target.transcriptRelPath.split("/"));
+    if (existsSync(abs)) {
+      try {
+        const raw = JSON.parse(readFileSync(abs, "utf8")) as {
+          messages?: Array<{ id?: unknown }>;
+        };
+        if (Array.isArray(raw.messages)) {
+          const ids = raw.messages
+            .map((m) => (typeof m?.id === "string" ? m.id : null))
+            .filter((id): id is string => Boolean(id));
+          if (ids.length > 0) {
+            return expandKeptWithCompletedTurnReplies(db, target.taskId, ids);
+          }
+        }
+      } catch {
+        // Fallback to DB timestamp lookup below
+      }
+    }
+  }
+  const rows = stmt(
+    db,
+    "SELECT id FROM messages WHERE thread_id = ? AND created_at <= ? ORDER BY position ASC",
+  ).all(target.taskId, target.createdAt);
+  const ids = rows.map((r) => String(r.id));
+  return expandKeptWithCompletedTurnReplies(db, target.taskId, ids);
+}
+
+export function computeTopicConsistentCut(
+  db: DatabaseSync,
+  workspacePath: string,
+  targetCheckpoint: Checkpoint,
+): TopicThreadConsistentCut[] {
+  const workerThreadIds = listWorkerThreadIdsByTopic(db, targetCheckpoint.topicId);
+  const cuts: TopicThreadConsistentCut[] = [];
+
+  for (const threadId of workerThreadIds) {
+    const meta = getTaskMeta(db, threadId);
+    const rows = stmt(
+      db,
+      "SELECT id, text, role, created_at FROM messages WHERE thread_id = ? ORDER BY position ASC",
+    ).all(threadId);
+
+    const excludedMessageIds: string[] = [];
+    const snippets: string[] = [];
+
+    if (targetCheckpoint.taskId && threadId === targetCheckpoint.taskId) {
+      const kept = resolveCheckpointKeptMessageIds(db, workspacePath, targetCheckpoint);
+      for (const row of rows) {
+        const msgId = String(row.id);
+        if (kept.keptIds.has(msgId)) continue;
+        if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
+        excludedMessageIds.push(msgId);
+        if (snippets.length < 6) {
+          const snippet = formatCutSnippet(row.role, row.text);
+          if (snippet) snippets.push(snippet);
+        }
+      }
+      cuts.push({
+        threadId,
+        anchorMessageId: kept.anchorMessageId,
+        keptMessageIds: [...kept.keptIds],
+        excludedMessageIds,
+        snippets,
+      });
+      continue;
+    }
+
+    const keptMessageIds: string[] = [];
+    for (const row of rows) {
+      const msgId = String(row.id);
+      const createdAt = String(row.created_at);
+      if (createdAt <= targetCheckpoint.createdAt) {
+        keptMessageIds.push(msgId);
+        continue;
+      }
+      if (isMessageExcludedByRewind(msgId, meta?.rewoundMessageGroups)) continue;
+      excludedMessageIds.push(msgId);
+      if (snippets.length < 6) {
+        const snippet = formatCutSnippet(row.role, row.text);
+        if (snippet) snippets.push(snippet);
+      }
+    }
+    cuts.push({
+      threadId,
+      anchorMessageId: keptMessageIds.at(-1) ?? null,
+      keptMessageIds,
+      excludedMessageIds,
+      snippets,
+    });
+  }
+
+  return cuts;
 }

@@ -15,13 +15,14 @@ import type {
   ResolvedWorkflowTaskPredecessor,
   WorkflowPredecessorHandoffItem,
 } from "../governance/workflow-predecessors.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { SessionStore } from "../state/session-store.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import {
   forkSnapshotOp,
   refreshSnapshotStateOp,
+  requireSnapshots,
   resolveSnapshotExecutionDir,
 } from "./snapshot-operations.js";
 import { formatInheritedFileReadsBlock, INHERITED_READS_MAX_CHARS } from "./subagent-operations.js";
@@ -35,6 +36,7 @@ import {
   deliverWorkflowBoundaryNotice,
   dropRunSnapshots,
   finalizeRunStatusEffect,
+  requireWorkflows,
   resolveWorkflowAttentionInTx,
 } from "./workflow-settlement-effects.js";
 
@@ -158,7 +160,7 @@ function ensureTaskSnapshot(
   incomingSnapshotId: string | null,
 ): string | null {
   const baseSnapId = incomingSnapshotId ?? run.rootSnapshotId;
-  const existing = ctx.store.transaction(() => ctx.store.snapshots.getById(baseSnapId), "BEGIN");
+  const existing = ctx.store.transaction(() => ctx.snapshots?.getById(baseSnapId) ?? null, "BEGIN");
   const needsCowFork =
     node.sandboxMode !== "readonly_shared" && existing?.sandboxMode !== "cow_isolated";
   if (!needsCowFork) return baseSnapId;
@@ -224,9 +226,10 @@ function dispatchTaskNodeEffect(
       });
       targetId = worker.id;
     }
-    const snap = ctx.store.snapshots.getById(snapshotId);
+    const snapshots = requireSnapshots(ctx);
+    const snap = snapshots.getById(snapshotId);
     if (snap && !snap.ownerThreadId) {
-      ctx.store.snapshots.updateHeadAndSets(snapshotId, { ownerThreadId: targetId });
+      snapshots.updateHeadAndSets(snapshotId, { ownerThreadId: targetId });
     }
     const nextNodeStates: Record<string, WorkflowNodeRuntimeState> = {
       ...run.nodeStates,
@@ -251,7 +254,7 @@ function dispatchTaskNodeEffect(
     const nextSlots = node.sessionSlot
       ? { ...run.slotThreads, [node.sessionSlot]: targetId }
       : run.slotThreads;
-    ctx.store.workflows.saveTransition({
+    requireWorkflows(ctx).saveTransition({
       runId: run.id,
       nodeStates: nextNodeStates,
       slotThreads: nextSlots,
@@ -282,7 +285,7 @@ function dispatchTaskNodeEffect(
   enqueueWorkflowWorkerTurn(ctx, run.id, workerId, fullPrompt);
 }
 
-function collectActiveRunIdsForThread(store: DeskStore, threadId: string): string[] {
+function collectActiveRunIdsForThread(store: SessionStore, threadId: string): string[] {
   const taskMeta = store.tasks.get(threadId);
   const activeMsgIds = new Set(
     store.sessions
@@ -311,7 +314,7 @@ function isPredecessorAlreadyDelivered(
 }
 
 function resolvePredecessorFallbackSummary(
-  store: DeskStore,
+  store: SessionStore,
   run: WorkflowRunRecord,
   pred: ResolvedWorkflowTaskPredecessor,
 ): string {
@@ -327,7 +330,7 @@ function resolvePredecessorFallbackSummary(
 }
 
 function buildPredecessorHandoffItem(
-  store: DeskStore,
+  store: SessionStore,
   run: WorkflowRunRecord,
   pred: ResolvedWorkflowTaskPredecessor,
   predSnap: SnapshotRecord | null,
@@ -384,7 +387,7 @@ function buildSeededWorkflowTaskPrompt(params: {
     const snapById = new Map<string, SnapshotRecord | null>();
     const getSnap = (sid: string | null) => {
       if (!sid) return null;
-      if (!snapById.has(sid)) snapById.set(sid, ctx.store.snapshots.getById(sid));
+      if (!snapById.has(sid)) snapById.set(sid, ctx.snapshots?.getById(sid) ?? null);
       return snapById.get(sid) ?? null;
     };
 
@@ -400,7 +403,7 @@ function buildSeededWorkflowTaskPrompt(params: {
     }
 
     const targetSnap = getSnap(snapshotId);
-    const targetExec = resolveSnapshotExecutionDir(ctx.store, targetSnap, topic.workspacePath);
+    const targetExec = resolveSnapshotExecutionDir(ctx.snapshots, targetSnap, topic.workspacePath);
     const validRunIds = new Set<string>();
     const sourceManifestByThread = new Map<string, Readonly<WorkspaceManifest>>();
     const closestFirst = [...activePreds].sort((a, b) => a.distance - b.distance);
@@ -502,7 +505,7 @@ async function runHostVerifyGateEffect(
   });
   if (signal.aborted) return [];
 
-  const latestRun = ctx.store.transaction(() => ctx.store.workflows.getById(run.id), "BEGIN");
+  const latestRun = ctx.store.transaction(() => requireWorkflows(ctx).getById(run.id), "BEGIN");
   if (latestRun?.status !== "running") return [];
 
   const nowIso = new Date().toISOString();
@@ -536,12 +539,12 @@ async function runHostVerifyGateEffect(
   });
   ctx.store.transaction(() => {
     if (outcome.kind === "verify_passed") {
-      ctx.store.snapshots.markStatus(evalRes.snapshot.id, "verified", {
+      requireSnapshots(ctx).markStatus(evalRes.snapshot.id, "verified", {
         verifyReceiptId: outcome.receiptId,
         verifySummary: outcome.summary,
       });
     }
-    ctx.store.workflows.saveTransition({
+    requireWorkflows(ctx).saveTransition({
       runId: latestRun.id,
       nodeStates: adv.nodeStates,
       edgeBounces: adv.edgeBounces,
@@ -563,9 +566,9 @@ function collectJoinBranchResults(
 } {
   const { rootSnap, topic, snaps } = ctx.store.transaction(
     () => ({
-      rootSnap: ctx.store.snapshots.getById(run.rootSnapshotId),
+      rootSnap: ctx.snapshots?.getById(run.rootSnapshotId) ?? null,
       topic: ctx.store.getTopic(run.topicId),
-      snaps: ctx.store.snapshots.listByTopic(run.topicId, { workflowRunId: run.id, limit: 200 }),
+      snaps: ctx.snapshots?.listByTopic(run.topicId, { workflowRunId: run.id, limit: 200 }) ?? [],
     }),
     "BEGIN",
   );
@@ -718,7 +721,7 @@ export async function processWorkflowEffects(
   while (queue.length > 0 && !ctx.isClosed()) {
     if (signal.aborted) return;
     const effect = queue.shift() as WorkflowEffect;
-    const run = ctx.store.transaction(() => ctx.store.workflows.getById(runId), "BEGIN");
+    const run = ctx.store.transaction(() => requireWorkflows(ctx).getById(runId), "BEGIN");
     if (!run || run.stoppedByUser || run.status === "cancelled") return;
     const handler = EFFECT_EXEC_TABLE[effect.kind] as (
       ctx: DeskRuntimeContext,

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   MAX_L1_MEMORY_BUDGET_BYTES,
@@ -16,9 +17,10 @@ import {
   searchAgentMemoryOp,
 } from "../orchestration/memory-operations.js";
 import { formatMemoryIndexXml } from "../runtime/desk-prompt-parts.js";
-import { openDatabase } from "./db.js";
-import { DeskStore } from "./desk-store.js";
+import { getMemoryStore, MemoryStore } from "./memory.js";
+import { SessionStore } from "./session-store.js";
 import { decodeText, encodeText } from "./sql-primitives.js";
+import { openDatabase, SqliteExecutor } from "./sqlite-executor.js";
 
 interface BenchmarkCorpusEntry {
   readonly key: string;
@@ -75,6 +77,32 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
     }
   });
 
+  it("bootstraps local 7-table memory STRICT + FTS5 DDL on a bare SqliteExecutor without DeskStore/openDatabase and enforces zero retired columns", () => {
+    const rawDb = new DatabaseSync(":memory:");
+    try {
+      rawDb.exec("CREATE TABLE topics (id TEXT PRIMARY KEY NOT NULL) STRICT;");
+      rawDb.prepare("INSERT INTO topics (id) VALUES ('t-bare')").run();
+      const executor = new SqliteExecutor(rawDb);
+      const mem = new MemoryStore(executor);
+      const seeded = mem.seedInitialTopicMemory({
+        topicId: "t-bare",
+        memoryDoc: "裸 SqliteExecutor 记忆表自引导测试",
+      });
+      expect(seeded?.summary).toBe("裸 SqliteExecutor 记忆表自引导测试");
+      const hits = mem.list({ topicId: "t-bare", q: "SqliteExecutor" });
+      expect(hits).toHaveLength(1);
+      const cols = rawDb
+        .prepare("PRAGMA table_info(memory_items)")
+        .all()
+        .map((r) => String(r.name));
+      expect(cols).not.toContain("snapshot_id");
+      expect(cols).not.toContain("checkpoint_id");
+      expect(cols).not.toContain("supersedes_target_id");
+    } finally {
+      rawDb.close();
+    }
+  });
+
   it("roundtrips arbitrary Unicode/NUL/lone-surrogate strings losslessly through encodeText/decodeText", () => {
     const trickyStrings = [
       "普通中文与 Emoji 🚀",
@@ -91,7 +119,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
   it("enforces cross-topic search/read denial, ROM owner_rule_immutable guard, and tombstone block + owner clear", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topicA = store.createTopic({
         title: "Topic A",
         capabilityPackIds: ["topic_memory"],
@@ -103,7 +131,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         autoDispatch: true,
       });
 
-      const ruleRes = store.memory.createOwner({
+      const ruleRes = getMemoryStore(store).createOwner({
         scope: "topic",
         topicId: topicA.id,
         kind: "rule",
@@ -114,7 +142,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       if (!ruleRes.ok) return;
 
       // Inferred experience attempting to supersede an owner ROM rule MUST fail with owner_rule_immutable
-      const overwriteRule = store.memory.recordExperience({
+      const overwriteRule = getMemoryStore(store).recordExperience({
         topicId: topicA.id,
         summary: "试图覆盖规则",
         detail: "试图覆盖 owner rule",
@@ -125,7 +153,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         code: "owner_rule_immutable",
       });
 
-      const expA = store.memory.recordExperience({
+      const expA = getMemoryStore(store).recordExperience({
         topicId: topicA.id,
         summary: "TopicA 专属缓存失效策略必须带版本号",
         detail: "版本号递增防止并发旧缓存回填。",
@@ -135,8 +163,9 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       if (!expA.ok) return;
 
       // Coworker in topicB cannot search or read topicA memories
+      const narrowCtx = { store, memory: getMemoryStore(db) } as unknown as DeskRuntimeContext;
       expect(
-        store.memory.search({
+        searchAgentMemoryOp(narrowCtx, {
           query: "缓存",
           topicId: topicA.id,
           actorRole: "coworker",
@@ -144,7 +173,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         }),
       ).toEqual({ ok: false, code: "cross_topic_denied" });
 
-      const scopedSearchB = store.memory.search({
+      const scopedSearchB = searchAgentMemoryOp(narrowCtx, {
         query: "缓存",
         actorRole: "coworker",
         actorTopicId: topicB.id,
@@ -155,27 +184,28 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       }
 
       expect(
-        store.memory.readForActor({
+        getMemoryStore(store).readForActor({
           id: expA.item.id,
           actorTopicId: topicB.id,
         }),
       ).toEqual({ ok: false, code: "cross_topic_denied" });
 
       // Deleting an item records a tombstone that blocks agent re-learning, until owner explicitly recreates it
-      const del = store.memory.deleteOwner(expA.item.id);
+      const del = getMemoryStore(store).deleteOwner(expA.item.id);
       expect(del.ok).toBe(true);
 
-      const relearn = store.memory.recordExperience({
+      const relearn = getMemoryStore(store).recordExperience({
         topicId: topicA.id,
         summary: "TopicA 专属缓存失效策略必须带版本号",
         detail: "版本号递增防止并发旧缓存回填。",
       });
       expect(relearn).toEqual({ ok: false, code: "tombstone_blocked" });
       expect(
-        store.memory.getFunnelStats({ scope: "topic", topicId: topicA.id }).tombstoneBlocks,
+        getMemoryStore(store).getFunnelStats({ scope: "topic", topicId: topicA.id })
+          .tombstoneBlocks,
       ).toBe(1);
 
-      const ownerRecreate = store.memory.createOwner({
+      const ownerRecreate = getMemoryStore(store).createOwner({
         scope: "topic",
         topicId: topicA.id,
         kind: "experience",
@@ -191,14 +221,14 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
   it("applies and rolls back compaction batch mutations as an exact state inverse (including FTS & dirty reasons)", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       const topic = store.createTopic({
         title: "Batch Rollback",
         capabilityPackIds: ["topic_memory"],
         autoDispatch: true,
       });
 
-      const old1 = store.memory.recordExperience({
+      const old1 = getMemoryStore(store).recordExperience({
         topicId: topic.id,
         summary: "旧连接池上限固定为 4",
         detail: "初始单机连接池配置。",
@@ -206,7 +236,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         relPath: "src/db.ts",
         fileSha256: "1".repeat(64),
       });
-      const old2 = store.memory.recordExperience({
+      const old2 = getMemoryStore(store).recordExperience({
         topicId: topic.id,
         summary: "旧重试退避间隔固定为 200ms",
         detail: "初始退避配置。",
@@ -217,13 +247,13 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       expect(old1.ok && old2.ok).toBe(true);
       if (!old1.ok || !old2.ok) return;
 
-      store.memory.setDirtyReason(old1.item.id, "file_modified");
-      store.memory.setDirtyReason(old2.item.id, "file_missing");
+      getMemoryStore(store).setDirtyReason(old1.item.id, "file_modified");
+      getMemoryStore(store).setDirtyReason(old2.item.id, "file_missing");
 
-      const before1 = store.memory.getRecordById(old1.item.id);
-      const before2 = store.memory.getRecordById(old2.item.id);
+      const before1 = getMemoryStore(store).getRecordById(old1.item.id);
+      const before2 = getMemoryStore(store).getRecordById(old2.item.id);
 
-      const applied = store.memory.applyCompactionBatchMutations({
+      const applied = getMemoryStore(store).applyCompactionBatchMutations({
         topicId: topic.id,
         accepted: [
           {
@@ -240,19 +270,19 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         dirtyActions: [{ id: old2.item.id, action: "archive_missing", nextSha256: null }],
       });
       expect(applied.createdItems).toHaveLength(1);
-      expect(store.memory.getById(old1.item.id)?.status).toBe("superseded");
-      expect(store.memory.getById(old2.item.id)?.status).toBe("superseded");
+      expect(getMemoryStore(store).getById(old1.item.id)?.status).toBe("superseded");
+      expect(getMemoryStore(store).getById(old2.item.id)?.status).toBe("superseded");
 
       // Rollback restores exact prior status, supersededBy, fileSha256, dirtyReason, and deletes created items
-      const rb = store.memory.rollbackCompactionBatchMutations({
+      const rb = getMemoryStore(store).rollbackCompactionBatchMutations({
         createdIds: applied.createdItems.map((i) => i.id),
         priorRecords: applied.priorRecords,
       });
       expect(rb.deletedCount).toBe(1);
       expect(rb.restoredIds.sort()).toEqual([old1.item.id, old2.item.id].sort());
-      expect(store.memory.getById(applied.createdItems[0]?.id ?? "")).toBeNull();
-      expect(store.memory.getRecordById(old1.item.id)).toEqual(before1);
-      expect(store.memory.getRecordById(old2.item.id)).toEqual(before2);
+      expect(getMemoryStore(store).getById(applied.createdItems[0]?.id ?? "")).toBeNull();
+      expect(getMemoryStore(store).getRecordById(old1.item.id)).toEqual(before1);
+      expect(getMemoryStore(store).getRecordById(old2.item.id)).toEqual(before2);
     } finally {
       db.close();
     }
@@ -304,8 +334,8 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
 
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
-      const narrowCtx = { store } as unknown as DeskRuntimeContext;
+      const store = new SessionStore(db);
+      const narrowCtx = { store, memory: getMemoryStore(db) } as unknown as DeskRuntimeContext;
       store.ensureSecretarySession();
 
       const topicAlpha = store.createTopic({
@@ -329,7 +359,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
           const fileSha256 =
             relPath && initialHashes[relPath] ? initialHashes[relPath] : "f".repeat(64);
           if (entry.source === "owner") {
-            const created = store.memory.createOwner({
+            const created = getMemoryStore(store).createOwner({
               scope: entry.scope,
               topicId: entry.scope === "topic" ? topicAlpha.id : null,
               kind: entry.kind,
@@ -343,7 +373,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
             keyById.set(created.item.id, entry.key);
           } else {
             const supersedesId = entry.supersedesKey ? idByKey.get(entry.supersedesKey) : null;
-            const recorded = store.memory.recordExperience({
+            const recorded = getMemoryStore(store).recordExperience({
               topicId: topicAlpha.id,
               summary: entry.summary,
               detail: entry.detail,
@@ -359,7 +389,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         }
 
         for (const entry of spec.otherTopicCorpus) {
-          const recorded = store.memory.recordExperience({
+          const recorded = getMemoryStore(store).recordExperience({
             topicId: topicBeta.id,
             summary: entry.summary,
             detail: entry.detail,
@@ -436,7 +466,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         name: "BenchWorker",
       });
       store.transaction(() =>
-        resolveWorkerL1MemoryInTx(store, {
+        resolveWorkerL1MemoryInTx(store, getMemoryStore(store), {
           threadId: alphaWorker.id,
           topicId: topicAlpha.id,
           workspacePath: wsAlpha,
@@ -444,7 +474,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         }),
       );
 
-      const alphaFunnel = store.memory.getFunnelStats({
+      const alphaFunnel = getMemoryStore(store).getFunnelStats({
         scope: "topic",
         topicId: topicAlpha.id,
       });
@@ -462,7 +492,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       });
       store.transaction(() => {
         for (let i = 0; i < 65; i += 1) {
-          const r = store.memory.recordExperience({
+          const r = getMemoryStore(store).recordExperience({
             topicId: topicOverflow.id,
             summary: `容量基准样本 #${String(i).padStart(2, "0")}：LSM 派生经验目录页在固定字节预算内的截断与留存验证`,
             detail: `容量基准详情 #${i}`,
@@ -477,7 +507,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       });
 
       const resolvedTurn1 = store.transaction(() =>
-        resolveWorkerL1MemoryInTx(store, {
+        resolveWorkerL1MemoryInTx(store, getMemoryStore(store), {
           threadId: overflowWorker.id,
           topicId: topicOverflow.id,
           workspacePath: wsOverflow,
@@ -498,7 +528,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
 
       // Mid-session insertion must NOT alter already-frozen Position 2 L1 block on Turn 2
       store.transaction(() => {
-        const added = store.memory.recordExperience({
+        const added = getMemoryStore(store).recordExperience({
           topicId: topicOverflow.id,
           summary: "会话中途新写入的经验条目绝不能改变当前会话已冻结的 Position 2 字节前缀",
           detail: "保障多轮 KV Prefix Cache 100% 稳定。",
@@ -507,7 +537,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
         expect(added.ok).toBe(true);
       });
       const resolvedTurn2 = store.transaction(() =>
-        resolveWorkerL1MemoryInTx(store, {
+        resolveWorkerL1MemoryInTx(store, getMemoryStore(store), {
           threadId: overflowWorker.id,
           topicId: topicOverflow.id,
           workspacePath: wsOverflow,
@@ -523,15 +553,15 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
 
       // C26: Human delete writes tombstone blocking compaction re-insertion; owner recreate clears tombstone
       const resumeId = idByKey.get("exp_resume_qps") ?? "";
-      const resumeBefore = store.memory.getById(resumeId);
+      const resumeBefore = getMemoryStore(store).getById(resumeId);
       expect(resumeBefore).not.toBeNull();
       if (!resumeBefore) return;
 
-      const delRes = store.memory.deleteOwner(resumeId);
+      const delRes = getMemoryStore(store).deleteOwner(resumeId);
       expect(delRes.ok).toBe(true);
 
       const blockedReinsert = store.transaction(() =>
-        store.memory.recordExperience({
+        getMemoryStore(store).recordExperience({
           topicId: topicAlpha.id,
           summary: resumeBefore.summary,
           detail: resumeBefore.detail,
@@ -540,7 +570,7 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       expect(blockedReinsert).toEqual({ ok: false, code: "tombstone_blocked" });
 
       const undoRes = store.transaction(() =>
-        store.memory.createOwner({
+        getMemoryStore(store).createOwner({
           scope: "topic",
           topicId: topicAlpha.id,
           kind: "experience",
@@ -550,13 +580,54 @@ describe("state/memory SQLite FTS, ROM rule protection, tombstones, cross-topic 
       );
       expect(undoRes.ok).toBe(true);
       expect(
-        store.memory.isTombstoned({
+        getMemoryStore(store).isTombstoned({
           scope: "topic",
           topicId: topicAlpha.id,
           summary: resumeBefore.summary,
           detail: resumeBefore.detail,
         }),
       ).toBe(false);
+
+      // Verify MEMORY_SCHEMA_DDL STRICT tables, FTS5, retired column absence, and CHECK constraints
+      expect(
+        db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_items_fts'")
+          .get(),
+      ).toBeTruthy();
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'memory_items_by_scope_topic_status'",
+          )
+          .get(),
+      ).toBeTruthy();
+      const memoryCols = db
+        .prepare("PRAGMA table_info(memory_items)")
+        .all()
+        .map((r) => String(r.name));
+      for (const retiredCol of ["snapshot_id", "checkpoint_id", "supersedes_target_id"]) {
+        expect(memoryCols).not.toContain(retiredCol);
+      }
+      const ts = "2026-01-01T00:00:00.000Z";
+      const insertMem = db.prepare(
+        `INSERT INTO memory_items (
+           id, scope, topic_id, kind, summary, detail, keywords, dirty_reason,
+           appearances, hit_count, source, status, superseded_by, created_at, updated_at
+         ) VALUES (?, 'topic', ?, 'experience', '"摘要"', '"详情"', '""', ?, ?, ?, 'agent_inferred', ?, ?, ?, ?)`,
+      );
+      insertMem.run("m-chk-active", topicAlpha.id, null, 0, 0, "active", null, ts, ts);
+      expect(() =>
+        insertMem.run("m-chk-staged", topicAlpha.id, null, 0, 0, "staged", null, ts, ts),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        insertMem.run("m-chk-sup", topicAlpha.id, null, 0, 0, "active", "m-chk-active", ts, ts),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        insertMem.run("m-chk-dirty", topicAlpha.id, "bogus_reason", 0, 0, "active", null, ts, ts),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        insertMem.run("m-chk-neg", topicAlpha.id, null, -1, 0, "active", null, ts, ts),
+      ).toThrow(/CHECK constraint failed/);
     } finally {
       db.close();
     }

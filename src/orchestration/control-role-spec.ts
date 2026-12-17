@@ -10,10 +10,10 @@ import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
 import type { DispatchedWorkerRecord } from "../contracts/receipt-schemas.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
+import type { SessionStore } from "../state/session-store.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { resolveCallbackDispatchAllowancesInTx } from "./empirical-settlement-ops.js";
-import { recallControlRulesForPromptInTx } from "./memory-operations.js";
 import type { EngineTurnDescriptor, RoleSpecCore } from "./role-specs.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
 import { dismissWorkerAttentionTypesInTx } from "./worker-lifecycle.js";
@@ -63,7 +63,7 @@ export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): Desk
       topics: topics.map((topic) => {
         const workers = ctx.store.listWorkerSessions(topic.id);
         const workflows = selectTopicWorkflowSummaries(
-          ctx.store.workflows.listSummariesByTopic(topic.id, 30),
+          ctx.workflows?.listSummariesByTopic(topic.id, 30) ?? [],
         );
         return {
           topicId: topic.id,
@@ -91,6 +91,20 @@ export function buildSituationSnapshotWithContext(ctx: DeskRuntimeContext): Desk
   }, "BEGIN");
 }
 
+export function isNoticeTargetClaimable(store: SessionStore, threadId: string): boolean {
+  if (store.getActiveRunId(threadId)) return false;
+  if (threadId === "secretary") {
+    store.ensureSecretarySession();
+    return true;
+  }
+  const kind = store.getThreadKind(threadId);
+  if (!kind) return false;
+  if (kind === "secretary") return true;
+  const worker = store.getWorkerSession(threadId);
+  if (!worker || worker.workerState === "paused" || worker.dismissedAt !== null) return false;
+  return store.mailbox.listWorkerAskRelays(threadId, true).length === 0;
+}
+
 export function noticeSenderKind(updates: readonly DeskQueuedUpdate[]) {
   return updates.some(({ kind }) => kind.startsWith("workflow_")) ? "workflow" : "coworker";
 }
@@ -114,7 +128,10 @@ export function createControlPlaneRoleSpec(): RoleSpecCore {
           .filter((msg) => msg.id !== turn.inputMessageId);
         const handoff = ctx.store.sessions.getHandoffContext(turn.threadId);
         const focusTopicId = turn.preferredTopicId ?? null;
-        const recalled = recallControlRulesForPromptInTx(ctx.store, focusTopicId);
+        const rules = ctx.memory?.listActiveRulesForPrompt(focusTopicId);
+        const recalled = {
+          hardRules: { global: rules?.globalRules ?? [], topic: rules?.topicRules ?? [] },
+        };
         const callbackAllowances = resolveCallbackDispatchAllowancesInTx(
           ctx.store,
           isUpdatesTurn,

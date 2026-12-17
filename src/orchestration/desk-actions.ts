@@ -8,6 +8,8 @@ import {
   type AttentionItem,
   type EpochFenceToken,
   mintEpochFenceToken,
+  type Schedule,
+  type ScheduleKind,
   type Topic,
   type TopicWorkflowSummaryItem,
   type WorkerReceipt,
@@ -16,15 +18,22 @@ import {
 } from "../contracts/domain.js";
 import type { DispatchWorkerResult, TopicSummaryView } from "../contracts/driver-port.js";
 import type { MessageSenderKind, WorkerState } from "../contracts/session-state.js";
-import type { WorkflowRunRecord, WorkflowRunSummary } from "../contracts/workflow-schemas.js";
+import type {
+  WorkflowPresetId,
+  WorkflowRunRecord,
+  WorkflowRunSummary,
+} from "../contracts/workflow-schemas.js";
 import type { TaskLifecycleMode } from "../contracts/workspace-schemas.js";
 import {
   AttentionPolicy,
   DispatchPolicy,
   type ReceiptAttentionPayload,
+  SchedulePolicy,
 } from "../governance/execution-policies.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { ScheduleStore } from "../state/schedule-store.js";
 import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import { type DeskRuntimeContext, parsePositiveIntEnv } from "./desk-types.js";
 import { seedWorkerFromPriorTopicScoutInTx } from "./scout-handoff.js";
 import {
@@ -38,6 +47,7 @@ export interface DispatchWorkerPolicyOptions {
   activeHumanTurnWorkerIds?: ReadonlySet<string>;
   focusLeaseActive?: boolean;
   allowedCallbackWorkerIds?: ReadonlySet<string>;
+  snapshots?: SnapshotStore | undefined;
 }
 
 export function selectTopicWorkflowSummaries(
@@ -85,15 +95,18 @@ export function selectTopicWorkflowSummaries(
   });
 }
 
-export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
+export function listTopicsSummary(
+  store: SessionStore,
+  workflows?: WorkflowStore,
+): TopicSummaryView[] {
   return store.transaction(() => {
     const topics = store.listTopics();
     return topics.map((topic) => {
       const workers = store
         .listWorkerSessions(topic.id)
         .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
-      const workflows = selectTopicWorkflowSummaries(
-        store.workflows.listSummariesByTopic(topic.id, 30),
+      const topicWorkflows = selectTopicWorkflowSummaries(
+        workflows?.listSummariesByTopic(topic.id, 30) ?? [],
       );
       return {
         id: topic.id,
@@ -109,7 +122,7 @@ export function listTopicsSummary(store: DeskStore): TopicSummaryView[] {
           workerState: worker.workerState,
           lastReceipt: worker.lastReceipt,
         })),
-        workflows,
+        workflows: topicWorkflows,
       };
     });
   }, "BEGIN");
@@ -194,7 +207,7 @@ function selectTargetWorkerForDispatch(params: {
 }
 
 function resolveActivatedWorker(params: {
-  store: DeskStore;
+  store: SessionStore;
   topic: { id: string; title: string };
   targetWorker: WorkerSession | null;
   parentId: string;
@@ -233,7 +246,8 @@ function resolveActivatedWorker(params: {
 }
 
 function activateDispatchedWorker(params: {
-  store: DeskStore;
+  store: SessionStore;
+  snapshots?: SnapshotStore | undefined;
   topic: Topic;
   targetWorker: WorkerSession | null;
   parentId: string;
@@ -289,6 +303,7 @@ function activateDispatchedWorker(params: {
   });
   const dispatchedPrompt = seedWorkerFromPriorTopicScoutInTx({
     store,
+    snapshots: params.snapshots,
     topic,
     targetWorker: worker,
     basePrompt: effectivePrompt,
@@ -308,7 +323,7 @@ function clampOptionalBrief(raw: string | undefined): string | undefined {
 }
 
 function createApprovalDispatchItem(
-  store: DeskStore,
+  store: SessionStore,
   params: {
     topicId: string;
     targetWorkerId: string | null;
@@ -348,7 +363,7 @@ function createApprovalDispatchItem(
 }
 
 export function dispatchWorker(
-  store: DeskStore,
+  store: SessionStore,
   input: {
     topicId: string;
     task?: string;
@@ -449,6 +464,7 @@ export function dispatchWorker(
 
     return activateDispatchedWorker({
       store,
+      snapshots: options?.snapshots,
       topic,
       targetWorker,
       parentId,
@@ -609,7 +625,7 @@ export function withFencedTurn<T, R>(
 export { steerWorkerOp } from "./session-mailbox.js";
 
 export function touchTopicFocusLease(
-  store: DeskStore,
+  store: SessionStore,
   env: NodeJS.ProcessEnv,
   topicId: string,
   nowMs = Date.now(),
@@ -622,7 +638,7 @@ export function touchTopicFocusLease(
 }
 
 export function isTopicFocusLeaseActive(
-  store: DeskStore,
+  store: SessionStore,
   topicId: string,
   nowMs = Date.now(),
 ): boolean {
@@ -648,9 +664,85 @@ export function dispatchWorkerOp(
       "BEGIN",
     ),
     focusLeaseActive: isTopicFocusLeaseActive(ctx.store, input.topicId),
+    snapshots: ctx.snapshots,
   });
   if (res.accepted && input.skills && input.skills.length > 0) {
     ctx.skillSessions?.assignSkills(res.workerSessionId, input.skills);
   }
   return res;
+}
+
+export type ManageScheduleCommand =
+  | {
+      action: "create";
+      topicId: string;
+      workerSessionId?: string | null;
+      kind: ScheduleKind;
+      cronExpr?: string | null;
+      runAt?: string | null;
+      taskPrompt: string;
+      workflowPresetId?: WorkflowPresetId | null;
+      workflowArgs?: Record<string, unknown> | null;
+      nextRunAt?: string | null;
+    }
+  | { action: "pause"; scheduleId: string }
+  | { action: "resume"; scheduleId: string }
+  | { action: "delete"; scheduleId: string }
+  | { action: "list"; topicId?: string };
+
+export function manageScheduleWithStore(
+  store: SessionStore,
+  schedules: ScheduleStore,
+  command: ManageScheduleCommand,
+):
+  | { ok: true; schedule?: Schedule; schedules?: Schedule[]; deleted?: boolean }
+  | {
+      ok: false;
+      code:
+        | "schedule_not_found"
+        | "topic_not_found"
+        | "cross_topic_denied"
+        | "schedule_already_completed";
+    } {
+  return store.transaction(() => {
+    if (command.action === "list") {
+      return { ok: true, schedules: schedules.list(command.topicId) };
+    }
+    if (command.action === "create") {
+      const topic = store.getTopic(command.topicId);
+      if (!topic) return { ok: false, code: "topic_not_found" };
+      if (command.workerSessionId) {
+        const worker = store.getWorkerSession(command.workerSessionId);
+        if (!worker || worker.topicId !== command.topicId) {
+          return { ok: false, code: "cross_topic_denied" };
+        }
+      }
+      const nextRunAt = command.nextRunAt ?? SchedulePolicy.computeNextRunAt(command);
+      const schedule = schedules.create({
+        ...command,
+        ...(nextRunAt !== null ? { nextRunAt } : {}),
+      });
+      return { ok: true, schedule };
+    }
+    if (command.action === "delete") {
+      const deleted = schedules.delete(command.scheduleId);
+      return deleted ? { ok: true, deleted: true } : { ok: false, code: "schedule_not_found" };
+    }
+    if (command.action === "pause") {
+      const updated = schedules.updateStatus(command.scheduleId, "paused");
+      return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+    }
+    const existing = schedules.getById(command.scheduleId);
+    if (!existing) return { ok: false, code: "schedule_not_found" };
+    if (existing.status === "completed") {
+      return { ok: false, code: "schedule_already_completed" };
+    }
+    const nowIso = new Date().toISOString();
+    const nextRunAt =
+      existing.kind === "recurring" && (!existing.nextRunAt || existing.nextRunAt <= nowIso)
+        ? SchedulePolicy.computeNextRunAt(existing)
+        : existing.nextRunAt;
+    const updated = schedules.updateStatus(command.scheduleId, "active", nextRunAt);
+    return updated ? { ok: true, schedule: updated } : { ok: false, code: "schedule_not_found" };
+  });
 }

@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { openDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import { SessionStore } from "../state/session-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import {
   clampResearchReport,
   consumeCallbackHandoffInTx,
@@ -29,7 +29,7 @@ describe("scout-handoff & inherited file-read seeding", () => {
   it("allows exactly 1 implementation dispatch after scout worker_done callback and blocks chained scout or second dispatch", () => {
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new DeskStore(db);
+    const store = new SessionStore(db);
 
     const { topic, scout } = store.transaction(() => {
       const sec = store.ensureSecretarySession();
@@ -146,7 +146,7 @@ describe("scout-handoff & inherited file-read seeding", () => {
 
     const db = openDatabase(":memory:");
     dbs.push(db);
-    const store = new DeskStore(db);
+    const store = new SessionStore(db);
 
     store.transaction(() => {
       const sec = store.ensureSecretarySession();
@@ -259,11 +259,10 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
 import { dismissCoworkerOp, stopWorkerOp } from "./desk-actions.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
+import { createCoworkerSessionOp } from "./project-operations.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
-import { dropSnapshotSubtreeOp, forkSnapshotOp } from "./snapshot-operations.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
 
 interface Stage6WireMsg {
@@ -839,10 +838,7 @@ describe("stage6 two-stage awaited subagent scout & Secretary scout -> general r
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),
       onTurnSettled: async (threadId, status) => {
-        const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
-        if (!handled) {
-          settleForkedCoworkerTurnOp(fx.ctx, threadId);
-        }
+        await settleSubagentTurnOp(fx.ctx, threadId, status);
       },
     });
     fixtures.push(fx);
@@ -873,16 +869,14 @@ describe("stage6 two-stage awaited subagent scout & Secretary scout -> general r
     captured.topicId = topic.id;
 
     // 1. Awaited subagent scout (>4500 chars report + verifiedFiles read baseline seeding + 0 async parent wake notices)
-    const parentFork = forkSnapshotOp(fx.ctx, {
+    const parentRes = createCoworkerSessionOp(fx.ctx, {
       topicId: topic.id,
-      branchKey: "s6-parent-worker",
-      sandboxMode: "cow_isolated",
-      createWorker: { name: "主编码同事", depth: 1 },
+      name: "主编码同事",
     });
-    expect(parentFork.ok).toBe(true);
-    if (!parentFork.ok || !parentFork.workerThreadId || !parentFork.sandboxDir) return;
-    const parentThreadId = parentFork.workerThreadId;
-    captured.parentSandboxDir = parentFork.sandboxDir;
+    expect(parentRes.status).toBe(201);
+    if (parentRes.status !== 201) return;
+    const parentThreadId = parentRes.data.id;
+    captured.parentSandboxDir = ws;
 
     const prevParentRunId = fx.store.transaction(
       () => fx.store.getLatestRun(parentThreadId)?.id ?? null,
@@ -945,7 +939,6 @@ describe("stage6 two-stage awaited subagent scout & Secretary scout -> general r
       }, "BEGIN"),
     );
 
-    dropSnapshotSubtreeOp(fx.ctx, parentFork.snapshot.id);
     expect(dismissCoworkerOp(fx.ctx, parentThreadId).status).toBe(200);
 
     // 3. Two-stage Secretary -> scout -> general -> Secretary pipeline

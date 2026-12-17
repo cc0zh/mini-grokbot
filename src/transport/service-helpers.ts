@@ -1,15 +1,10 @@
 import { createHash } from "node:crypto";
 import type { z } from "zod";
 import type { AttachmentCasPort } from "../contracts/attachment-port.js";
-import type { ScheduleExternalProbePort } from "../contracts/schedule-probe-port.js";
 import type { EditProjectFileInput } from "../contracts/workspace-edit-types.js";
 import type { CowReadonlyMount } from "../contracts/workspace-schemas.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { runProjectScript, spawnSafeChild } from "../runtime/project-exec.js";
-import {
-  createHttpScheduleExternalProbe,
-  type HttpScheduleExternalProbeOptions,
-} from "../runtime/schedule-external-probe.js";
 import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.js";
 import {
   computeManifestTreeSha256,
@@ -58,29 +53,6 @@ export async function parseRoundTripJsonBody<S extends z.ZodTypeAny>(
     return { ok: false, reason: "invalid_request" };
   }
   return { ok: true, data: parsed.data };
-}
-
-export function resolveConfiguredExternalProbe(
-  env: NodeJS.ProcessEnv,
-  externalProbe?: ScheduleExternalProbePort,
-  externalProbeOptions?: HttpScheduleExternalProbeOptions,
-): ScheduleExternalProbePort | undefined {
-  if (externalProbe) return externalProbe;
-  if (externalProbeOptions) return createHttpScheduleExternalProbe(externalProbeOptions);
-  const rawUrls = env.DESK_SCHEDULE_PROBE_URLS?.trim() ?? "";
-  const enabledByEnv = env.DESK_ENABLE_HTTP_EXTERNAL_PROBE?.trim() === "1";
-  if (!rawUrls && !enabledByEnv) return undefined;
-  const urls = rawUrls
-    ? rawUrls
-        .split(/[\s,]+/)
-        .map((u) => u.trim())
-        .filter(Boolean)
-    : undefined;
-  const parsedTimeout = Number.parseInt(env.DESK_SCHEDULE_PROBE_TIMEOUT_MS?.trim() ?? "", 10);
-  return createHttpScheduleExternalProbe({
-    ...(urls?.length ? { urls } : {}),
-    ...(Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? { timeoutMs: parsedTimeout } : {}),
-  });
 }
 
 export function openInOsApp(absPath: string): void {

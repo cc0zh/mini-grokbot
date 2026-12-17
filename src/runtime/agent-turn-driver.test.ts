@@ -17,8 +17,8 @@ import type { TypedToolHandlerMap } from "../contracts/driver-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
-import { openDatabase } from "../state/db.js";
-import { DeskStore } from "../state/desk-store.js";
+import { SessionStore } from "../state/session-store.js";
+import { openDatabase } from "../state/sqlite-executor.js";
 import { createWorkspaceHooks, readProjectFileWithVision } from "../transport/service-helpers.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
@@ -206,7 +206,7 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
 
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       store.ensureSecretarySession();
       const topic = store.createTopic({
         title: "岗位面试准备",
@@ -446,7 +446,7 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
 
     const db = openDatabase(dbPath);
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       store.ensureSecretarySession();
       const topic = store.createTopic({
         title: "UI 多模态自检项目",

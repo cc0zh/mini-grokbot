@@ -9,6 +9,7 @@ import type {
 import type { SessionKind, WorkerState } from "../contracts/session-state.js";
 import { DispatchPolicy } from "../governance/execution-policies.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
+import type { SessionStore } from "../state/session-store.js";
 import { type DeskRuntimeContext, type OpaqueRoleKind, sealRoleKind } from "./desk-types.js";
 import {
   flushWorkerLifecyclePostCommit,
@@ -200,6 +201,7 @@ function startAdmittedHumanTurnInTx(
     ctx.store,
     threadId,
     caps.recordStructuredReceipt,
+    ctx.snapshots,
   );
   flushWorkerLifecyclePostCommit(ctx, lifecycle);
   const worker = caps.recordStructuredReceipt ? ctx.store.getWorkerSession(threadId) : null;
@@ -227,6 +229,17 @@ function startAdmittedHumanTurnInTx(
   };
 }
 
+function resolveAdmissibleThreadKind(store: SessionStore, threadId: string): SessionKind | null {
+  if (threadId === "secretary") store.ensureSecretarySession();
+  const kind = store.getThreadKind(threadId);
+  if (!kind) return null;
+  if (kind === "coworker") {
+    const worker = store.getWorkerSession(threadId);
+    if (!worker || worker.dismissedAt !== null) return null;
+  }
+  return kind;
+}
+
 function evaluateHumanAdmissionInTx(
   ctx: DeskRuntimeContext,
   threadId: string,
@@ -234,7 +247,7 @@ function evaluateHumanAdmissionInTx(
   text: string,
   options: DeliverSignalOptions | undefined,
 ): InternalAdmissionOutcome {
-  const kind = ctx.store.resolveAdmissibleThreadKind(threadId);
+  const kind = resolveAdmissibleThreadKind(ctx.store, threadId);
   if (!kind) return { kind: "error", ok: false, status: 404, code: "thread_not_found" };
   const caps = DispatchPolicy.resolveCapabilities(kind);
 

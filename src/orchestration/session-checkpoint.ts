@@ -10,7 +10,7 @@ import {
   type CheckpointKind,
   diffManifests,
 } from "../contracts/workspace-schemas.js";
-import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
+import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { isMessageExcludedByRewind } from "../state/task-meta.js";
 import {
   isBoundWorkspaceDir,
@@ -273,7 +273,7 @@ export function commitPreparedTaskCompletionInTx(
     return { checkpoint: null, needsMirrorSync: false };
   }
 
-  const cp = ctx.store.checkpoints.commitPrepared(prepared.preparedCheckpoint);
+  const cp = commitPreparedCheckpoint(ctx.store.executor.db, prepared.preparedCheckpoint);
   ctx.store.tasks.update([], input.workerId, {
     checkpointId: cp.id,
     ...(prepared.markDone ? { markDone: true } : {}),

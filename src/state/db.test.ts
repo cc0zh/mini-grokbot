@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { EXPECTED_SCHEMA_TABLES, openDatabase, SCHEMA_VERSION } from "./db.js";
-import { DeskStore } from "./desk-store.js";
+import { SessionStore } from "./session-store.js";
 import { decodeText, encodeText, hasLoneSurrogateOrNul } from "./sql-primitives.js";
+import { EXPECTED_SCHEMA_TABLES, openDatabase, SCHEMA_VERSION } from "./sqlite-executor.js";
 
 const fileSha256 = (filePath: string): string =>
   createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -76,23 +76,43 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         staleFixture.close();
       }
       const staleBefore = fileSha256(staleV1Path);
-      expect(() => openDatabase(staleV1Path)).toThrow(
-        /数据库版本 1 不兼容（需要 1）.*删除数据库文件/,
-      );
+      expect(() => {
+        const leaked = openDatabase(staleV1Path);
+        leaked.close();
+      }).toThrow(/数据库版本 1 不兼容（需要 1）.*删除数据库文件/);
       expect(fileSha256(staleV1Path)).toBe(staleBefore);
 
+      const fullWrongVerPath = path.join(tmpDir, "full-schema-v2.sqlite");
+      openDatabase(fullWrongVerPath).close();
+      const rawVerDb = new DatabaseSync(fullWrongVerPath);
+      try {
+        rawVerDb.exec("PRAGMA user_version = 2; PRAGMA journal_mode = DELETE;");
+      } finally {
+        rawVerDb.close();
+      }
+      const fullVerBefore = fileSha256(fullWrongVerPath);
+      expect(() => {
+        const leaked = openDatabase(fullWrongVerPath);
+        leaked.close();
+      }).toThrow(/数据库版本 2 不兼容（需要 1）.*删除数据库文件/);
+      expect(fileSha256(fullWrongVerPath)).toBe(fullVerBefore);
+
       const staleColsPath = path.join(tmpDir, "stale-cols.sqlite");
+      openDatabase(staleColsPath).close();
       const rawColsDb = new DatabaseSync(staleColsPath);
       try {
-        rawColsDb.exec(
-          "CREATE TABLE topics (id TEXT PRIMARY KEY NOT NULL, stages_json TEXT) STRICT;",
-        );
-        rawColsDb.exec("PRAGMA user_version = 1;");
+        rawColsDb.exec("PRAGMA foreign_keys = OFF;");
+        rawColsDb.exec("DROP INDEX IF EXISTS topics_by_updated_at;");
+        rawColsDb.exec("ALTER TABLE topics DROP COLUMN updated_at;");
+        rawColsDb.exec("PRAGMA journal_mode = DELETE;");
       } finally {
         rawColsDb.close();
       }
       const colsBefore = fileSha256(staleColsPath);
-      expect(() => openDatabase(staleColsPath)).toThrow(/删除数据库文件/);
+      expect(() => {
+        const leaked = openDatabase(staleColsPath);
+        leaked.close();
+      }).toThrow(/数据库版本 1 不兼容（需要 1）.*删除数据库文件/);
       expect(fileSha256(staleColsPath)).toBe(colsBefore);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -119,7 +139,8 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
             "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'memory_items_fts*' ORDER BY name",
           )
           .all() as Array<{ name: string; sql: string }>;
-        expect(rows.length).toBeGreaterThanOrEqual(15);
+        expect(rows.length).toBeGreaterThanOrEqual(10);
+        expect(rows.length).toBe(EXPECTED_SCHEMA_TABLES.strictTables.size);
         for (const row of rows) {
           expect(row.sql, `table ${row.name} must be STRICT`).toMatch(/\)\s*STRICT\b/i);
           const cols = invDb.prepare(`PRAGMA table_info(${row.name})`).all();
@@ -144,16 +165,8 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           "session_mailbox",
           "worker_ask_relays",
           "attention_items",
-          "schedules",
           "checkpoints",
           "rewind_journal",
-          "snapshots",
-          "workflow_runs",
-          "memory_items",
-          "memory_tombstones",
-          "memory_funnel_stats",
-          "memory_compaction_watermarks",
-          "memory_compaction_batches",
           "tool_receipts",
         ];
         for (const table of expectedStrictTables) {
@@ -162,14 +175,6 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
             .get(table) as { sql?: string } | undefined;
           expect(info?.sql).toContain("STRICT");
         }
-
-        expect(
-          invDb
-            .prepare(
-              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_items_fts'",
-            )
-            .get(),
-        ).toBeTruthy();
 
         for (const absentTable of [
           "bots",
@@ -195,14 +200,6 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         }
         expect(threadCols).not.toContain("takeover_baseline_msg_id");
 
-        const memoryCols = invDb
-          .prepare("PRAGMA table_info(memory_items)")
-          .all()
-          .map((r) => String(r.name));
-        for (const col of ["snapshot_id", "supersedes_target_id"]) {
-          expect(memoryCols).toContain(col);
-        }
-
         const runCols = invDb
           .prepare("PRAGMA table_info(runs)")
           .all()
@@ -226,14 +223,7 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
           .map((r) => String(r.name));
         expect(relayCols).toContain("recommended_index");
 
-        for (const idx of [
-          "one_secretary_session",
-          "snapshots_by_topic_status",
-          "snapshots_by_parent",
-          "snapshots_by_workflow_run",
-          "workflow_runs_by_topic_created",
-          "memory_items_by_scope_topic_status",
-        ]) {
+        for (const idx of ["one_secretary_session", "checkpoints_by_topic_created"]) {
           expect(
             invDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(idx),
             `missing index ${idx}`,
@@ -300,185 +290,6 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
         ).toThrow(/CHECK constraint failed/);
         invDb.prepare("UPDATE threads SET allowed_packs_json = NULL WHERE id = 'sec-1'").run();
 
-        invDb
-          .prepare(
-            `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
-             VALUES ('snap-1', 't1', 'cow_isolated', 'active', ?, ?)`,
-          )
-          .run(ts, ts);
-        expect(() =>
-          invDb
-            .prepare(
-              `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
-               VALUES ('snap-bad-mode', 't1', 'invalid_mode', 'active', ?, ?)`,
-            )
-            .run(ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          invDb
-            .prepare(
-              `INSERT INTO snapshots (id, topic_id, sandbox_mode, status, created_at, updated_at)
-               VALUES ('snap-bad-status', 't1', 'readonly_shared', 'invalid_status', ?, ?)`,
-            )
-            .run(ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          invDb
-            .prepare(
-              `INSERT INTO snapshots (id, topic_id, parent_snapshot_id, sandbox_mode, status, created_at, updated_at)
-               VALUES ('snap-self', 't1', 'snap-self', 'cow_isolated', 'active', ?, ?)`,
-            )
-            .run(ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          invDb.prepare("UPDATE snapshots SET base_manifest_json = '[]' WHERE id = 'snap-1'").run(),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          invDb.prepare("UPDATE snapshots SET write_set_json = '{}' WHERE id = 'snap-1'").run(),
-        ).toThrow(/CHECK constraint failed/);
-
-        const validBlueprintJson = JSON.stringify({
-          title: "赛马验证",
-          entryNodeId: "n1",
-          nodes: [{ kind: "task", nodeId: "n1", title: "测试节点", promptTemplate: "verify" }],
-          edges: [],
-        });
-        invDb
-          .prepare(
-            `INSERT INTO workflow_runs (
-               id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
-             ) VALUES ('wf-1', 't1', 'snap-1', '"赛马验证"', ?, 'running', ?, ?)`,
-          )
-          .run(validBlueprintJson, ts, ts);
-        expect(() =>
-          invDb
-            .prepare(
-              `INSERT INTO workflow_runs (
-                 id, topic_id, root_snapshot_id, title, blueprint_json, status, created_at, updated_at
-               ) VALUES ('wf-bad-status', 't1', 'snap-1', '"非法态"', '{}', 'invalid_status', ?, ?)`,
-            )
-            .run(ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        for (const col of [
-          "blueprint_json",
-          "node_states_json",
-          "slot_threads_json",
-          "edge_bounces_json",
-        ]) {
-          expect(() =>
-            invDb.prepare(`UPDATE workflow_runs SET ${col} = '[]' WHERE id = 'wf-1'`).run(),
-          ).toThrow(/CHECK constraint failed/);
-        }
-
-        const insertMem = invDb.prepare(
-          `INSERT INTO memory_items (
-             id, scope, topic_id, kind, summary, detail, keywords, dirty_reason,
-             appearances, hit_count, source, checkpoint_id,
-             status, superseded_by, snapshot_id, supersedes_target_id, created_at, updated_at
-           ) VALUES (?, 'topic', 't1', 'experience', '"摘要"', '"详情"', '""', ?, ?, ?, 'agent_inferred', ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        insertMem.run("m-active", null, 0, 0, null, "active", null, null, null, ts, ts);
-        insertMem.run(
-          "m-soft-dirty",
-          "file_modified",
-          2,
-          1,
-          null,
-          "active",
-          null,
-          null,
-          null,
-          ts,
-          ts,
-        );
-        insertMem.run(
-          "m-superseded-null",
-          "file_missing",
-          1,
-          0,
-          null,
-          "superseded",
-          null,
-          null,
-          null,
-          ts,
-          ts,
-        );
-        insertMem.run(
-          "m-superseded-by",
-          null,
-          0,
-          0,
-          null,
-          "superseded",
-          "m-active",
-          null,
-          null,
-          ts,
-          ts,
-        );
-
-        expect(() =>
-          insertMem.run("m-bad-staged", null, 0, 0, null, "staged", null, null, null, ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-dropped", null, 0, 0, null, "dropped", null, null, null, ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run(
-            "m-bad-active-snap",
-            null,
-            0,
-            0,
-            null,
-            "active",
-            null,
-            "snap-1",
-            null,
-            ts,
-            ts,
-          ),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-active-cp", null, 0, 0, "cp-1", "active", null, null, null, ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run(
-            "m-bad-active-sup",
-            null,
-            0,
-            0,
-            null,
-            "active",
-            "m-active",
-            null,
-            null,
-            ts,
-            ts,
-          ),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-target", null, 0, 0, null, "active", null, null, "m-active", ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run(
-            "m-bad-dirty",
-            "bogus_reason",
-            0,
-            0,
-            null,
-            "active",
-            null,
-            null,
-            null,
-            ts,
-            ts,
-          ),
-        ).toThrow(/CHECK constraint failed/);
-        expect(() =>
-          insertMem.run("m-bad-neg", null, -1, 0, null, "active", null, null, null, ts, ts),
-        ).toThrow(/CHECK constraint failed/);
-
         expect(invDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(invDb.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
       } finally {
@@ -500,10 +311,10 @@ describe("SQLite Schema v1 invariants, version gate & encoded text round-trip", 
     }
   });
 
-  it("round-trips NUL, lone UTF-16 surrogates, astral emoji, and SQL metacharacters via encodeText/DeskStore while enforcing CHECK(char(0)) on raw columns", () => {
+  it("round-trips NUL, lone UTF-16 surrogates, astral emoji, and SQL metacharacters via encodeText/SessionStore while enforcing CHECK(char(0)) on raw columns", () => {
     const db = openDatabase(":memory:");
     try {
-      const store = new DeskStore(db);
+      const store = new SessionStore(db);
       store.ensureSecretarySession();
 
       const trickyPayloads = [

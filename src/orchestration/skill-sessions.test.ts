@@ -20,17 +20,10 @@ import {
   writeWorkspaceFile,
 } from "../state/workspace-fs.js";
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
-import { settleForkedCoworkerTurnOp } from "./checkpoint-fork-operations.js";
-import { MemoryCompactionRunner } from "./memory-compaction-runner.js";
 import { createNarrowRuntimeContextFixture } from "./narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import { SkillSessionManager } from "./skill-sessions.js";
 import { settleSubagentTurnOp } from "./subagent-operations.js";
-import {
-  dispatchWorkflowOp,
-  handleWorkerTurnSettledOp,
-  listWorkflowsOp,
-} from "./workflow-runner.js";
 
 interface WireMsg {
   readonly role?: string;
@@ -300,9 +293,6 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
     let chainedTurnTail = "";
     let postChainedAllWireText = "";
     let dispatchedGlobalPos2 = "";
-    let dagNodeAPos2 = "";
-    let dagNodeBPos2 = "";
-    let compactionPromptText = "";
     const reusePos2Hashes: string[] = [];
     let reuseTurn2Tail = "";
     let reuseTurn2ActivateRes: Record<string, unknown> | null = null;
@@ -398,12 +388,6 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
       const msgs = req.messages ?? [];
       const fullWireText = msgs.map((m) => readMsgText(m)).join("\n");
 
-      // Memory compaction request
-      if (fullWireText.includes("<memory-compaction-input")) {
-        compactionPromptText = fullWireText;
-        return sseText('{"noop":true,"candidates":[]}');
-      }
-
       const toolMsgs = getCurrentTurnToolMessages(msgs);
       const lastRaw = extractLastUserRaw(msgs);
       const lastDecoded = extractLastUserDecoded(msgs);
@@ -476,16 +460,6 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
       if (lastDecoded.includes("WORKER_DISPATCHED_GLOBAL_SCOPING")) {
         dispatchedGlobalPos2 = pos2Xml;
         return sseText("已核对派发技能目录范围。");
-      }
-
-      // 2-Node DAG global skill isolation
-      if (lastDecoded.includes("DAG_NODE_A_PROMPT")) {
-        dagNodeAPos2 = pos2Xml;
-        return sseText("节点 A 执行完毕。");
-      }
-      if (lastDecoded.includes("DAG_NODE_B_PROMPT")) {
-        dagNodeBPos2 = pos2Xml;
-        return sseText("节点 B 执行完毕。");
       }
 
       // Reused coworker incremental tail mounting & subagent inheritance / anti-escalation
@@ -638,11 +612,7 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
       onSpawnDelegatedTurn: (wid, task, owner, opts) =>
         engine.spawnDelegatedTurn(wid, task, owner, opts),
       onTurnSettled: async (threadId, status) => {
-        const handled = await settleSubagentTurnOp(fx.ctx, threadId, status);
-        if (!handled) {
-          settleForkedCoworkerTurnOp(fx.ctx, threadId);
-          await handleWorkerTurnSettledOp(fx.ctx, threadId, status);
-        }
+        await settleSubagentTurnOp(fx.ctx, threadId, status);
       },
     });
     fixtures.push(fx);
@@ -789,88 +759,6 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
     expect(dispatchedGlobalPos2).toContain('name="global-extra"');
     expect(dispatchedGlobalPos2).not.toContain('name="global-noise"');
     expect(dispatchedGlobalPos2).not.toContain('name="global-dag-a"');
-
-    // 5. 2-Node Workflow DAG global skill node isolation
-    const dagRes = dispatchWorkflowOp(fx.ctx, {
-      topicId: mainTopic.id,
-      blueprint: {
-        id: "dag-skill-isolation",
-        title: "DAG 节点级全局技能隔离",
-        entryNodeId: "node_a",
-        autoPromoteOnVerify: false,
-        nodes: [
-          {
-            kind: "task",
-            nodeId: "node_a",
-            title: "节点A挂载专属全局技能",
-            agentType: "scout",
-            sandboxMode: "readonly_shared",
-            skills: ["global-dag-a"],
-            promptTemplate: "DAG_NODE_A_PROMPT",
-          },
-          {
-            kind: "task",
-            nodeId: "node_b",
-            title: "节点B零全局技能",
-            agentType: "scout",
-            sandboxMode: "readonly_shared",
-            promptTemplate: "DAG_NODE_B_PROMPT",
-          },
-        ],
-        edges: [{ kind: "next", edgeId: "e_ab", fromNodeId: "node_a", toNodeId: "node_b" }],
-      },
-    });
-    expect(dagRes.status).toBe(200);
-    if (dagRes.status === 200) {
-      const wfId = dagRes.data.workflowRun.id;
-      await waitForPredicate(() => {
-        const list = listWorkflowsOp(fx.ctx, mainTopic.id);
-        return (
-          list.status === 200 &&
-          list.data.workflowRuns.find((r) => r.id === wfId)?.status === "completed"
-        );
-      });
-    }
-    expect(dagNodeAPos2).toContain('name="global-dag-a"');
-    expect(dagNodeAPos2).toContain('name="repo-only"');
-    expect(dagNodeAPos2).not.toContain('name="global-noise"');
-    expect(dagNodeBPos2).toContain('name="repo-only"');
-    expect(dagNodeBPos2).not.toContain('name="global-dag-a"');
-    expect(dagNodeBPos2).not.toContain('name="global-noise"');
-
-    // 6. Memory compaction strips <available_skills> and <skill> XML echo blocks
-    const wsCompact = path.join(root, "ws-compact");
-    mkdirSync(wsCompact, { recursive: true });
-    const compactTopic = fx.ctx.createTopic({
-      title: "Compaction Strip Topic",
-      workspacePath: wsCompact,
-      autoDispatch: false,
-      capabilityPackIds: [...CAPABILITY_PACK_IDS],
-    });
-    const compactWorker = fx.store.createWorkerSession({
-      topicId: compactTopic.id,
-      name: "CompactEchoWorker",
-    });
-    await engine.sendMessage(compactWorker.id, {
-      submissionId: randomUUID(),
-      text: [
-        "COMPACT_ECHO_TURN",
-        '<available_skills><skill name="echo">SECRET_INDEX_ECHO</skill></available_skills>',
-        '<skill name="a" origin="repo">SECRET_SKILL_BODY</skill>',
-        "请确认审批阈值规范：超过 5000 元需复核。",
-      ].join("\n"),
-    });
-    await waitThreadIdle(compactWorker.id);
-
-    const compactor = new MemoryCompactionRunner(fx.ctx, {
-      idleDebounceMs: 50,
-      pollIntervalMs: 60_000,
-    });
-    const compactOut = await compactor.compactTopic(compactTopic.id, { force: true });
-    expect(compactOut.executed).toBe(true);
-    expect(compactionPromptText).toContain("审批阈值规范：超过 5000 元需复核");
-    expect(compactionPromptText).not.toContain("SECRET_INDEX_ECHO");
-    expect(compactionPromptText).not.toContain("SECRET_SKILL_BODY");
 
     // 7. Reused coworker incremental tail mounting (0.00% Position-2 drift) + subagent inheritance & anti-escalation
     const reusedWorker = fx.store.createWorkerSession({

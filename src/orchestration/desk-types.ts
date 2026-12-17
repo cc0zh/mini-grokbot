@@ -1,5 +1,10 @@
 import type { DeskTopicView } from "../contracts/desk-views.js";
-import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../contracts/domain.js";
+import type {
+  CreateTopicBody,
+  DeskQueuedUpdate,
+  DeskSseEventName,
+  EpochFenceToken,
+} from "../contracts/domain.js";
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason, RunOwnerKind, SessionKind } from "../contracts/session-state.js";
 import type {
@@ -9,10 +14,23 @@ import type {
   PublicSkillMeta,
 } from "../contracts/skill-schemas.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
-import type { DeskStore } from "../state/desk-store.js";
+import type { MemoryStore } from "../state/memory.js";
+import type { ScheduleStore } from "../state/schedule-store.js";
+import type { SessionStore } from "../state/session-store.js";
+import type { SnapshotStore } from "../state/snapshot-store.js";
+import type { WorkflowStore } from "../state/workflow-store.js";
 import type { DeskEventBus, DeskSseDataMap } from "./desk-events.js";
 import type { ScopedLiveHandles } from "./live-handles.js";
 import type { RunWatchdogLimits } from "./run-watchdog.js";
+
+export interface TurnToolBindingTurnMeta {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly epoch: number;
+  readonly turnFence: EpochFenceToken;
+  readonly inputText: string;
+  readonly inputMessageId: string | null;
+}
 
 declare const OPAQUE_ROLE_BRAND: unique symbol;
 
@@ -122,14 +140,19 @@ export function resolveWatchdogLimitsFromEnv(
 }
 
 export interface DeskRuntimeContext {
-  readonly store: DeskStore;
+  readonly store: SessionStore;
   readonly driver: AgentTurnDriver;
   readonly events: DeskEventBus;
   readonly env: NodeJS.ProcessEnv;
   readonly globalMemoryDir: string | null;
   readonly defaultWorkspacesDir: string | null;
+  readonly traceDir?: string | null | undefined;
   readonly liveHandles: ScopedLiveHandles;
   readonly skillSessions?: SkillAssignmentTracker | undefined;
+  readonly snapshots?: SnapshotStore | undefined;
+  readonly workflows?: WorkflowStore | undefined;
+  readonly memory?: MemoryStore | undefined;
+  readonly schedules?: ScheduleStore | undefined;
   createTopic(input: CreateTopicBody): DeskTopicView;
   isClosed(): boolean;
   readWatchdogLimits(): RunWatchdogLimits | undefined;
@@ -157,6 +180,5 @@ export interface DeskRuntimeContext {
       readonly carriedCheckpointId?: string | null | undefined;
     },
   ): Promise<void>;
-  onTurnFinishedSync?(threadId: string, status: string): void;
   onTurnSettled?(threadId: string, status: string): Promise<void> | void;
 }
