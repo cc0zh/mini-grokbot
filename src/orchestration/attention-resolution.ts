@@ -3,8 +3,8 @@ import type {
   AttentionItem,
   DeskResolveAttentionResponse,
 } from "../contracts/domain.js";
+import type { DispatchWorkerResult } from "../contracts/driver-port.js";
 import type { DeskResolveAttentionDecision } from "../contracts/session-state.js";
-import type { DispatchWorkerResult } from "../contracts/tool-handler-ports.js";
 import { dispatchWorker } from "./desk-actions.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { canResumeHumanDecisionInTx } from "./receipt-and-ask-ops.js";

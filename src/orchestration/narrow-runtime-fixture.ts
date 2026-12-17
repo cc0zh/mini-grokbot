@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { DeskTopicView } from "../contracts/desk-views.js";
 import type { CreateTopicBody, DeskQueuedUpdate, DeskSseEventName } from "../contracts/domain.js";
 import type { AgentTurnDriver } from "../contracts/driver-port.js";
 import type { DeskUpdateReason, RunOwnerKind } from "../contracts/session-state.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { TurnKernel } from "../governance/turn-kernel.js";
 import { openDatabase, type SqliteDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
@@ -113,12 +113,7 @@ export function createNarrowRuntimeContextFixture(options: NarrowRuntimeFixtureO
     },
     emitUpdate: (
       reason: DeskUpdateReason,
-      refs: {
-        topicId?: string | null;
-        threadId?: string | null;
-        workerSessionId?: string | null;
-        attentionItemId?: string | null;
-      } = {},
+      refs: Record<string, string | null | undefined> = {},
     ) => {
       events.publish("desk.updated", {
         reason,

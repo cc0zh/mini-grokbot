@@ -18,7 +18,7 @@ import type {
 import type { MemoryItem, MemorySummaryItem } from "../contracts/memory-schemas.js";
 import type { StaleReadNotice, ToolReceiptReplayRow } from "../contracts/receipt-schemas.js";
 import type { DiscoveredSkillMeta } from "../contracts/skill-schemas.js";
-import { SECRETARY_TOOL_IDS } from "../contracts/tool-catalog.js";
+
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
@@ -169,7 +169,8 @@ function buildNativeHistoryMessages(input: {
   return out;
 }
 
-const STATIC_SECRETARY_TOOL_LIST = SECRETARY_TOOL_IDS.join("、");
+const STATIC_SECRETARY_TOOL_LIST =
+  "create_topic、dispatch_worker、dispatch_workflow、cancel_workflow、resume_workflow、steer_worker、stop_worker、dismiss_coworker、get_worker_receipt、session_stats、session_activity、session_read、inspect_receipt、reply_worker_ask、manage_schedule、list_topics、memory_search";
 
 /**
  * 100% static Secretary system prompt prefix so provider KV caches remain physically stable from Turn 1.

@@ -22,7 +22,7 @@ interface RawThreadRow {
   id: string;
   name: string;
   session_kind: SessionKind;
-  agent_type: import("../contracts/tool-catalog.js").AgentType;
+  agent_type: import("../contracts/agent-primitives.js").AgentType;
   topic_id: string | null;
   parent_thread_id: string | null;
   workflow_run_id: string | null;

@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { runProjectScript } from "../runtime/project-exec.js";
+import { TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
 import {
   computeManifestTreeSha256,
   readWorkspaceFileRange,
@@ -300,6 +301,7 @@ describe("snapshot-operations non-Git CoW isolation, postExecTreeSha256, depth=2
     expect(childWorker).not.toBeNull();
     const registry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopic(tid)?.capabilityPackIds ?? [],
+      TEST_TOOL_POLICY_VIEW,
     );
     const childToolNames = new Set(
       registry.resolveAllowedWorkerTools(topic.id, {

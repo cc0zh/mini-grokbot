@@ -3,12 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS, SECRETARY_TOOL_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { runProjectScript } from "../runtime/project-exec.js";
 import { createSkillRuntime, resolveBuiltinSkillsDir } from "../runtime/skill-loader.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -245,8 +246,8 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
     const skillSessions = new SkillSessionManager(skillRuntime);
 
     // 1. Static tool ID & sanitized listSessionSkills boundaries
-    expect(SECRETARY_TOOL_IDS.includes("activate_skill" as never)).toBe(false);
-    expect(SECRETARY_TOOL_IDS.includes("todo_write" as never)).toBe(false);
+    expect(TEST_TOOL_POLICY_VIEW.secretaryToolIds.includes("activate_skill")).toBe(false);
+    expect(TEST_TOOL_POLICY_VIEW.secretaryToolIds.includes("todo_write")).toBe(false);
 
     const controlPublicSkills = skillSessions.listSessionSkills({
       plane: "control",
@@ -620,9 +621,11 @@ describe("skill-sessions & todo_write orchestration lifecycle", () => {
 
     const driver = createAgentTurnDriver({
       env,
-      capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-        fx.store.getTopicCapabilityPackIds(tid),
+      capabilityRegistry: createTopicCapabilityRegistry(
+        (tid) => fx.store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
       ),
+      tools: TEST_DEFINED_TOOLS,
       workspaceHooks,
     });
 

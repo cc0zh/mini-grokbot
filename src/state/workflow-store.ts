@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { isTreeHashExecTool } from "../contracts/tool-spec.js";
 import {
   type WorkflowBlueprint,
   type WorkflowBranchCompareItem,
@@ -604,7 +604,7 @@ export const WorkflowStore = Object.freeze({
     }> = [];
     for (const row of rows) {
       const toolName = String(row.tool_name);
-      if (!TREE_HASH_EXEC_TOOL_SET.has(toolName)) continue;
+      if (!isTreeHashExecTool(toolName)) continue;
       const receiptId = String(row.receipt_id);
       out.push({
         id: receiptId,

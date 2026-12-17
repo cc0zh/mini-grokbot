@@ -1,14 +1,22 @@
 import { randomUUID } from "node:crypto";
-import type { DeskTopicView, StageLoopView } from "../contracts/desk-views.js";
+import { CAPABILITY_PACK_IDS, MAX_ACTIVE_COWORKERS } from "../contracts/agent-primitives.js";
+import type {
+  DeskSessionSnapshot,
+  DeskSnapshot,
+  DeskTopicView,
+  StageLoopView,
+} from "../contracts/desk-views.js";
 import type {
   CreateTopicBody,
   DeskCreateSessionBody,
   DeskUpdateTaskMetaBody,
+  DeskWorkerSummary,
   deskRewindCheckpointPreviewSchema,
+  SecretarySession,
   Topic,
+  UpdateTopicBody,
   WorkerSession,
 } from "../contracts/domain.js";
-import { CAPABILITY_PACK_IDS, MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import type {
   Checkpoint,
   FileExplainEntry,
@@ -17,12 +25,14 @@ import type {
   TaskMeta,
 } from "../contracts/workspace-schemas.js";
 import { RewindPolicy } from "../governance/content-policies.js";
+import { ImagePolicy } from "../governance/image-policy.js";
 import {
   applyPreparedRewindFs,
   cleanupPreparedRewindStage,
   prepareCheckpointDiffAssets,
   prepareCheckpointRewind,
 } from "../state/checkpoints.js";
+import type { DeskStore } from "../state/desk-store.js";
 import { isMessageExcludedByRewind, validateTaskStage } from "../state/task-meta.js";
 import { provisionManagedWorkspaceDir, scanWorkspaceManifest } from "../state/workspace-fs.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -33,11 +43,22 @@ import { collectCascadingRewindSubtreeInTx } from "./subagent-operations.js";
 import { applyWorkerLifecycleInTx, flushWorkerLifecyclePostCommit } from "./worker-lifecycle.js";
 import { reconcileOrphanWaitingWorkflowsInTx } from "./workflow-runner.js";
 
-export function createTopicOp(
-  ctx: DeskRuntimeContext,
-  input: CreateTopicBody,
-  buildTopicView: (topic: Topic) => DeskTopicView,
-): DeskTopicView {
+export function buildTopicView(store: DeskStore, topic: Topic): DeskTopicView {
+  const workers = store
+    .listWorkerSessions(topic.id)
+    .filter((w) => w.sessionKind === "coworker" && w.dismissedAt === null);
+  const workerSummaries: DeskWorkerSummary[] = workers.map((worker) => ({
+    ...worker,
+    activeRunId: store.getActiveRunId(worker.id),
+  }));
+  return {
+    ...topic,
+    workers: workerSummaries,
+    workflowRuns: store.workflows.listSummariesByTopic(topic.id),
+  };
+}
+
+export function createTopicOp(ctx: DeskRuntimeContext, input: CreateTopicBody): DeskTopicView {
   const topicId = randomUUID();
   const explicitWorkspace = input.workspacePath?.trim();
   const resolvedWorkspace = explicitWorkspace
@@ -56,7 +77,7 @@ export function createTopicOp(
       memoryDoc: input.memoryDoc ?? "",
       workspacePath: resolvedWorkspace,
     });
-    return buildTopicView(topic);
+    return buildTopicView(ctx.store, topic);
   });
   if (view.workspacePath) syncAllMirrorsForTopicOp(ctx, view.id);
   ctx.emitUpdate("topic_created", { topicId: view.id });
@@ -481,10 +502,10 @@ export function rewindCheckpointOp(
   ctx: DeskRuntimeContext,
   checkpointId: string,
   options?: {
-    note?: string;
-    mode?: RewindCheckpointMode;
-    dryRun?: boolean;
-    revertMemoryIds?: string[];
+    note?: string | undefined;
+    mode?: RewindCheckpointMode | undefined;
+    dryRun?: boolean | undefined;
+    revertMemoryIds?: readonly string[] | undefined;
   },
 ):
   | {
@@ -696,4 +717,138 @@ export function rewindCheckpointOp(
       revertedMemoryIds: res.revertedMemoryIds,
     },
   };
+}
+
+export function updateTopicOp(
+  ctx: DeskRuntimeContext,
+  topicId: string,
+  body: UpdateTopicBody,
+): { status: 200; data: DeskTopicView } | { status: 404; code: "topic_not_found" } {
+  const view = ctx.store.transaction(() => {
+    const updated = ctx.store.updateTopic(topicId, {
+      ...(body.title !== undefined ? { title: body.title } : {}),
+      ...(body.autoDispatch !== undefined ? { autoDispatch: body.autoDispatch } : {}),
+      ...(body.capabilityPackIds !== undefined
+        ? { capabilityPackIds: body.capabilityPackIds }
+        : {}),
+      ...(body.memoryDoc !== undefined ? { memoryDoc: body.memoryDoc } : {}),
+      ...(body.workspacePath !== undefined ? { workspacePath: body.workspacePath } : {}),
+      ...(body.archived !== undefined ? { archived: body.archived } : {}),
+    });
+    return updated ? buildTopicView(ctx.store, updated) : null;
+  });
+  if (!view) return { status: 404, code: "topic_not_found" };
+  if (view.workspacePath) syncAllMirrorsForTopicOp(ctx, view.id);
+  ctx.emitUpdate("topic_updated", { topicId: view.id });
+  return { status: 200, data: view };
+}
+
+export function getDeskSnapshotOp(ctx: DeskRuntimeContext): DeskSnapshot {
+  return ctx.store.transaction(() => {
+    const secretary: SecretarySession = ctx.store.ensureSecretarySession();
+    const topics = ctx.store.listTopics().map((topic) => buildTopicView(ctx.store, topic));
+    const attentionItems = ctx.store.listAttentionItems({ status: "open" });
+    const schedules = ctx.store.listSchedules();
+    return {
+      secretary,
+      topics,
+      attentionItems,
+      schedules,
+      runtime: { aiMode: "live", modelId: ctx.env.OPENAI_MODEL?.trim() || null },
+      supportsVision: ImagePolicy.resolveVisionSupport(ctx.env),
+      eventCursor: ctx.events.cursor(),
+      eventEpoch: ctx.events.eventEpoch,
+    };
+  }, "BEGIN");
+}
+
+export function getSessionSnapshotOp(
+  ctx: DeskRuntimeContext,
+  threadId: string,
+): DeskSessionSnapshot | null {
+  const base = ctx.store.transaction(() => {
+    if (threadId === "secretary") {
+      const secretary = ctx.store.ensureSecretarySession();
+      return {
+        plane: "control" as const,
+        workspaceRoot: null,
+        snapshot: {
+          session: secretary,
+          topic: null,
+          messages: ctx.store.listMessages(secretary.id),
+          runs: ctx.store.listRuns(secretary.id),
+          toolReceipts: ctx.store.receipts.listTurnReceipts({
+            threadId: secretary.id,
+            workspacePath: null,
+          }),
+          subagents: [],
+          attentionItems: ctx.store.listAttentionItems({ status: "open" }),
+          latestRun: ctx.store.getLatestRun(secretary.id),
+          eventCursor: ctx.events.cursor(),
+          eventEpoch: ctx.events.eventEpoch,
+        },
+      };
+    }
+    const worker = ctx.store.getWorkerSession(threadId);
+    if (!worker) return null;
+    const topic = ctx.store.getTopic(worker.topicId);
+    const attentionItems = ctx.store
+      .listAttentionItems({ status: "open", topicId: worker.topicId })
+      .filter((item) => item.workerSessionId === worker.id || item.workerSessionId === null);
+    const childSubagents = ctx.store.listSubagentSessionsByParent(worker.id).map((sub) => {
+      const subMsgs = ctx.store.listMessages(sub.id);
+      const lastAssistant = [...subMsgs].reverse().find((m) => m.author === "assistant");
+      const subReceipts = ctx.store.receipts.listTurnReceipts({
+        threadId: sub.id,
+        workspacePath: topic?.workspacePath ?? null,
+      });
+      return {
+        threadId: sub.id,
+        name: sub.name,
+        agentType: sub.agentType,
+        mode:
+          sub.agentType === "scout" || sub.agentType === "reviewer"
+            ? ("scout" as const)
+            : ("subworker" as const),
+        status: sub.workerState,
+        snapshotId: sub.activeSnapshotId,
+        summary: sub.lastReceipt?.summary ?? lastAssistant?.text.slice(0, 200) ?? "",
+        blocker: sub.lastReceipt?.blocker ?? null,
+        thinkingText: lastAssistant?.thinkingText ?? null,
+        receiptIds: subReceipts.map((r) => r.receiptId),
+        toolReceipts: subReceipts,
+        createdAt: sub.createdAt,
+        updatedAt: sub.updatedAt,
+      };
+    });
+    return {
+      plane: "data" as const,
+      workspaceRoot: topic?.workspacePath ?? null,
+      snapshot: {
+        session: worker,
+        topic,
+        messages: ctx.store.listMessages(worker.id),
+        runs: ctx.store.listRuns(worker.id),
+        toolReceipts: ctx.store.receipts.listTurnReceipts({
+          threadId: worker.id,
+          workspacePath: topic?.workspacePath ?? null,
+        }),
+        subagents: childSubagents,
+        attentionItems,
+        latestRun: ctx.store.getLatestRun(worker.id),
+        eventCursor: ctx.events.cursor(),
+        eventEpoch: ctx.events.eventEpoch,
+      },
+    };
+  }, "BEGIN");
+  if (!base) return null;
+  const availableSkills = ctx.skillSessions?.listSessionSkills
+    ? [
+        ...ctx.skillSessions.listSessionSkills({
+          plane: base.plane,
+          workspaceRoot: base.workspaceRoot,
+        }),
+      ]
+    : [];
+  return { ...base.snapshot, availableSkills };
 }

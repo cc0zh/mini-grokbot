@@ -1,5 +1,5 @@
+import type { AgentType } from "../contracts/agent-primitives.js";
 import { escapeXmlAttr, type Topic, type WorkerSession } from "../contracts/domain.js";
-import type { AgentType } from "../contracts/tool-catalog.js";
 import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import type { DeskStore } from "../state/desk-store.js";
 import type { StoredParentNoticeItem } from "../state/mailbox-store.js";

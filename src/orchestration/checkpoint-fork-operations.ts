@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { type AgentType, MAX_ACTIVE_COWORKERS } from "../contracts/agent-primitives.js";
 import type {
   DeskDiscardForkResponse,
   DeskForkCheckpointResponse,
   DeskPromoteForkResponse,
 } from "../contracts/domain.js";
 import type { ForkPromoteStrategy } from "../contracts/session-state.js";
-import { type AgentType, MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import type { Checkpoint } from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { prepareCheckpointDiffAssets, snapshotBaselineBlobs } from "../state/checkpoints.js";
@@ -19,15 +19,15 @@ import { teardownCoworkerLifecycleOp } from "./worker-lifecycle.js";
 
 export interface ForkCheckpointInput {
   readonly checkpointId: string;
-  readonly name?: string;
-  readonly prompt?: string;
-  readonly agentType?: AgentType;
+  readonly name?: string | undefined;
+  readonly prompt?: string | undefined;
+  readonly agentType?: AgentType | undefined;
 }
 
 export interface PromoteForkInput {
   readonly workerId: string;
-  readonly note?: string;
-  readonly strategy?: ForkPromoteStrategy;
+  readonly note?: string | undefined;
+  readonly strategy?: ForkPromoteStrategy | undefined;
 }
 
 export interface DiscardForkInput {

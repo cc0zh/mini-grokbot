@@ -7,6 +7,8 @@ import type { EmpiricalTurnEvidence } from "../contracts/receipt-schemas.js";
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
+import { resolveAttentionItemOp } from "./attention-resolution.js";
+import { dispatchWorkerOp, stopWorkerOp } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
 import { DeskEventBus } from "./desk-events.js";
 import type { DeskRuntimeContext } from "./desk-types.js";
@@ -15,6 +17,14 @@ import {
   type ControlledPendingTurn as PendingTurn,
 } from "./driver-test-fixture.js";
 import { LiveHandleRegistry } from "./live-handles.js";
+import {
+  createCoworkerSessionOp,
+  getDeskSnapshotOp,
+  getStageLoopViewOp,
+  listCheckpointsOp,
+  updateTopicOp,
+} from "./project-operations.js";
+import { createScheduleOp, runScheduleWithContextOp } from "./schedule-runner.js";
 import { createSessionTurnEngine } from "./session-turn-engine.js";
 import {
   applyWorkerLifecycleInTx,
@@ -111,9 +121,9 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       autoDispatch: true,
       workspacePath: makeTempDir("dispatch-"),
     });
-    const historical = desk.createCoworkerSession({ topicId: topic.id, name: "Previous" });
+    const historical = createCoworkerSessionOp(desk.ctx, { topicId: topic.id, name: "Previous" });
     if (historical.status !== 201) throw new Error("Cannot create previous worker");
-    const target = desk.createCoworkerSession({ topicId: topic.id, name: "Target" });
+    const target = createCoworkerSessionOp(desk.ctx, { topicId: topic.id, name: "Target" });
     if (target.status !== 201) throw new Error("Cannot create target worker");
     await desk.sendMessage("secretary", { text: "Delegate", submissionId: "dispatch-now" });
     await flushTurnLoop();
@@ -199,7 +209,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     }) as typeof desk.events.publish;
 
     const topic = desk.createTopic({ title: "Fence 244 Topic" });
-    const created = desk.createCoworkerSession({ topicId: topic.id, name: "Worker-244" });
+    const created = createCoworkerSessionOp(desk.ctx, { topicId: topic.id, name: "Worker-244" });
     expect(created.status).toBe(201);
     if (created.status !== 201) return;
     const workerId = created.data.id;
@@ -210,7 +220,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
     expect(ordered).toHaveLength(1);
     const r1 = ordered[0] as PendingTurn;
 
-    expect(desk.stopWorker(workerId, { allowPreemptHuman: true }).status).toBe(200);
+    expect(stopWorkerOp(desk.ctx, workerId, { allowPreemptHuman: true }).status).toBe(200);
     await desk.sendMessage(workerId, { text: "Turn 2 fresh", submissionId: "sub-244-2" });
     await flushTurnLoop();
     expect(ordered).toHaveLength(2);
@@ -312,7 +322,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       title: "Fence 337 Subagent Topic",
       capabilityPackIds: ["project_fs"],
     });
-    const disp = desk.dispatchWorker({
+    const disp = dispatchWorkerOp(desk.ctx, {
       topicId: topic.id,
       task: "Parent for subagent fence 337",
       requiresApproval: false,
@@ -508,7 +518,7 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
       workspacePath: ws,
       capabilityPackIds: ["project_fs"],
     });
-    const created = desk.createCoworkerSession({
+    const created = createCoworkerSessionOp(desk.ctx, {
       topicId: topic.id,
       name: "Worker-550",
       agentType: "general",
@@ -580,12 +590,13 @@ describe("SessionTurnEngine epoch & AbortSignal settlement fences (:244, :337, :
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { workerReceiptSchema } from "../contracts/domain.js";
-import { CAPABILITY_PACK_IDS, WORKER_TOOL_IDS } from "../contracts/tool-catalog.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createAgentTurnDriver } from "../runtime/agent-turn-driver.js";
 import { runProjectScript } from "../runtime/project-exec.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
@@ -1048,9 +1059,11 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
       let d!: DeskCoordinator;
       const driver = createAgentTurnDriver({
         env,
-        capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-          d.store.getTopicCapabilityPackIds(tid),
+        capabilityRegistry: createTopicCapabilityRegistry(
+          (tid) => d.store.getTopicCapabilityPackIds(tid),
+          TEST_TOOL_POLICY_VIEW,
         ),
+        tools: TEST_DEFINED_TOOLS,
         workspaceHooks,
       });
       d = new DeskCoordinator(db, driver, env, null, null, null, workspaceHooks);
@@ -1079,7 +1092,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         ).toBe(200);
 
         await waitForDeskPredicate(desk, () => {
-          const snap = desk.getDeskSnapshot();
+          const snap = getDeskSnapshotOp(desk.ctx);
           const worker = snap.topics.find((t) => t.id === topic1.id)?.workers[0];
           return (
             worker?.workerState === "done" &&
@@ -1095,7 +1108,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         expect(readFileSync(path.join(ws1, "add.mjs"), "utf8")).toContain("a + b");
         expect(readFileSync(path.join(ws1, "mul.mjs"), "utf8")).toContain("a * b");
 
-        const snap1 = desk.getDeskSnapshot();
+        const snap1 = getDeskSnapshotOp(desk.ctx);
         const worker1 = snap1.topics.find((t) => t.id === topic1.id)?.workers[0];
         expect(worker1?.lastReceipt?.verification ?? "").toContain(
           "node math.test.mjs: ok (exit 0)",
@@ -1107,7 +1120,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         expect(t1Attentions.filter((a) => a.type === "READY_FOR_REVIEW")).toHaveLength(1);
         expect(secretaryDoneSituations[0]).toContain('<desk-situation openAttentionCount="0" ');
 
-        const stageLoop1 = desk.getStageLoopView(topic1.id);
+        const stageLoop1 = getStageLoopViewOp(desk.ctx, topic1.id);
         expect(stageLoop1.status).toBe(200);
         if (stageLoop1.status === 200) {
           expect(stageLoop1.data.counts).toMatchObject({
@@ -1138,7 +1151,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         ).toBe(200);
 
         await waitForDeskPredicate(desk, () => {
-          const snap = desk.getDeskSnapshot();
+          const snap = getDeskSnapshotOp(desk.ctx);
           const worker = snap.topics.find((t) => t.id === topic2.id)?.workers[0];
           return worker?.workerState === "done" && desk.store.getActiveRunId("secretary") === null;
         });
@@ -1172,7 +1185,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
 
         await waitForDeskPredicate(desk, () => {
           if (secretaryHardStopUpdates.length < 1) return false;
-          const snap = desk.getDeskSnapshot();
+          const snap = getDeskSnapshotOp(desk.ctx);
           const worker = snap.topics.find((t) => t.id === topic3.id)?.workers[0];
           return (
             worker?.workerState === "stalled" && desk.store.getActiveRunId("secretary") === null
@@ -1181,7 +1194,7 @@ describe("SessionTurnEngine budget continuation, context_overflow compaction & r
         expect(hardStopRunCount).toBe(2);
         expect(secretaryHardStopUpdates[0]?.lastUserText).toContain('retryBudget="0"');
         expect(secretaryHardStopUpdates[0]?.rejectedDispatchResult.accepted).toBe(false);
-        const snap3 = desk.getDeskSnapshot();
+        const snap3 = getDeskSnapshotOp(desk.ctx);
         expect(
           snap3.attentionItems.filter(
             (a) => a.topicId === topic3.id && a.status === "open" && a.type === "STALLED_OR_ERROR",
@@ -1221,7 +1234,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
       "grep_project_files",
       "find_project_files",
     ] as const) {
-      expect(WORKER_TOOL_IDS).toContain(toolId);
+      expect(TEST_TOOL_POLICY_VIEW.workerToolIds).toContain(toolId);
     }
     expect(workerReceiptSchema.safeParse({ status: "done", summary: "ok" }).success).toBe(true);
     expect(
@@ -1637,9 +1650,11 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     };
     const driver = createAgentTurnDriver({
       env,
-      capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-        desk.store.getTopicCapabilityPackIds(tid),
+      capabilityRegistry: createTopicCapabilityRegistry(
+        (tid) => desk.store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
       ),
+      tools: TEST_DEFINED_TOOLS,
       workspaceHooks,
     });
     desk = new DeskCoordinator(db, driver, env, null, null, null, workspaceHooks);
@@ -1682,7 +1697,8 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     expect(editedDoc).toContain("TARGET_RATE_LIMIT = 250");
     expect(editedDoc).toContain("LINE_001: architecture note 1");
     expect(editedDoc).toContain("\r\n");
-    const workerAfterA = desk.getDeskSnapshot().topics.find((t) => t.id === topicId)?.workers[0];
+    const workerAfterA = getDeskSnapshotOp(desk.ctx).topics.find((t) => t.id === topicId)
+      ?.workers[0];
     expect(workerAfterA?.lastReceipt?.changedFiles).toContain("docs/design.md");
     expect((workerAfterA?.lastReceipt?.verification ?? "").length).toBeGreaterThan(0);
     expect(scenarioADeskUpdates).toContain("docs/design.md");
@@ -1700,13 +1716,12 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
         dispatchToolResults.some((r) => r.code === "approval_required") &&
         desk.store.getActiveRunId("secretary") === null,
     );
-    const approvalCard = desk
-      .getDeskSnapshot()
-      .attentionItems.find(
-        (i) => i.topicId === manualTopicId && i.type === "APPROVAL_DISPATCH" && i.status === "open",
-      );
+    const approvalCard = getDeskSnapshotOp(desk.ctx).attentionItems.find(
+      (i) => i.topicId === manualTopicId && i.type === "APPROVAL_DISPATCH" && i.status === "open",
+    );
     expect(approvalCard).toBeDefined();
-    const approveRes = desk.resolveAttentionItem(
+    const approveRes = resolveAttentionItemOp(
+      desk.ctx,
       approvalCard?.id ?? "",
       "approve",
       "必须附带回滚步骤与P99压测指标",
@@ -1717,8 +1732,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     await waitForDeskPredicate(
       desk,
       () =>
-        desk
-          .getDeskSnapshot()
+        getDeskSnapshotOp(desk.ctx)
           .topics.find((t) => t.id === manualTopicId)
           ?.workers.every((w) => w.workerState === "done") ?? false,
     );
@@ -1763,8 +1777,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     // Scenario B2 (#21): Soft Steer (mode: "steer") keeps workerState="running" without aborting
     await desk.sendMessage("secretary", { submissionId: randomUUID(), text: "CASE_SOFT_STEER_BG" });
     await softBgEntered;
-    const runningBg = desk
-      .getDeskSnapshot()
+    const runningBg = getDeskSnapshotOp(desk.ctx)
       .topics.find((t) => t.id === topicId)
       ?.workers.find((w) => w.workerState === "running");
     expect(runningBg).toBeDefined();
@@ -1788,7 +1801,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     expect(softSteerSeenInRun).toBe(true);
 
     // b) Human foreground turn rejects secretary steer_worker with worker_human_busy, creates Checkpoint, and settles to done
-    const cpsBefore = desk.listCheckpoints(topicId);
+    const cpsBefore = listCheckpointsOp(desk.ctx, topicId);
     const cpsBeforeCount = cpsBefore.status === 200 ? cpsBefore.data.checkpoints.length : 0;
 
     expect(
@@ -1834,7 +1847,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
         desk.store.getActiveRunId("secretary") === null,
     );
 
-    const cpsAfter = desk.listCheckpoints(topicId);
+    const cpsAfter = listCheckpointsOp(desk.ctx, topicId);
     expect(cpsAfter.status).toBe(200);
     if (cpsAfter.status === 200) {
       expect(cpsAfter.data.checkpoints.length).toBeGreaterThanOrEqual(cpsBeforeCount + 1);
@@ -1844,7 +1857,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     }
 
     // d) Hot-toggle autoDispatch & capabilityPackIds
-    const patchManual = desk.updateTopic(topicId, {
+    const patchManual = updateTopicOp(desk.ctx, topicId, {
       autoDispatch: false,
       capabilityPackIds: ["project_fs"],
     });
@@ -1868,10 +1881,10 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     const manualOut = dispatchToolResults.at(-1);
     expect(manualOut).toMatchObject({ accepted: false, code: "approval_required" });
     expect(
-      desk.resolveAttentionItem(String(manualOut?.attentionItemId ?? ""), "cancel").status,
+      resolveAttentionItemOp(desk.ctx, String(manualOut?.attentionItemId ?? ""), "cancel").status,
     ).toBe(200);
 
-    const patchAuto = desk.updateTopic(topicId, { autoDispatch: true });
+    const patchAuto = updateTopicOp(desk.ctx, topicId, { autoDispatch: true });
     expect(patchAuto.status).toBe(200);
     await desk.sendMessage("secretary", {
       submissionId: randomUUID(),
@@ -1888,7 +1901,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     expect(capCheckTools).not.toContain("web_search");
     expect(capCheckTools).not.toContain("memory_search");
 
-    const patchWeb = desk.updateTopic(topicId, {
+    const patchWeb = updateTopicOp(desk.ctx, topicId, {
       capabilityPackIds: ["project_fs", "project_exec", "web_search_fetch"],
     });
     expect(patchWeb.status).toBe(200);
@@ -1914,7 +1927,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     await fenceStarted;
     expect(existsSync(path.join(ws, "notes", "fence-started.txt"))).toBe(true);
 
-    const stopMid = desk.stopWorker(targetWorkerId);
+    const stopMid = stopWorkerOp(desk.ctx, targetWorkerId);
     expect(stopMid.status).toBe(200);
     if (stopMid.status === 200) {
       expect(stopMid.workerSession.workerState).toBe("paused");
@@ -1929,7 +1942,7 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
       autoDispatch: true,
       capabilityPackIds: [...CAPABILITY_PACK_IDS],
     });
-    const schedCreated = desk.createSchedule({
+    const schedCreated = createScheduleOp(desk.store, (r, refs) => desk.ctx.emitUpdate(r, refs), {
       topicId: schedTopic.id,
       kind: "once",
       runAt: new Date(Date.now() + 60_000).toISOString(),
@@ -1937,21 +1950,19 @@ describe("SessionTurnEngine steer, human checkpoint, capability hot-toggle, zomb
     });
     expect(schedCreated.status).toBe(201);
     if (schedCreated.status === 201) {
-      const schedRun = await desk.runScheduleNow(schedCreated.data.id, {
+      const schedRun = await runScheduleWithContextOp(desk.ctx, schedCreated.data.id, {
         digestInput: "empirical-schedule-tick-1",
       });
       expect(schedRun.status).toBe(200);
       if (schedRun.status === 200) expect(schedRun.data.executed).toBe(true);
       await waitForDeskPredicate(desk, () => {
-        const w = desk.getDeskSnapshot().topics.find((t) => t.id === schedTopic.id)?.workers[0];
+        const w = getDeskSnapshotOp(desk.ctx).topics.find((t) => t.id === schedTopic.id)
+          ?.workers[0];
         return w?.workerState === "done" && desk.store.getActiveRunId("secretary") === null;
       });
-      const openSchedReady = desk
-        .getDeskSnapshot()
-        .attentionItems.filter(
-          (i) =>
-            i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
-        );
+      const openSchedReady = getDeskSnapshotOp(desk.ctx).attentionItems.filter(
+        (i) => i.topicId === schedTopic.id && i.type === "READY_FOR_REVIEW" && i.status === "open",
+      );
       expect(openSchedReady).toHaveLength(1);
     }
   });

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { createNarrowRuntimeContextFixture } from "../orchestration/narrow-runtime-fixture.js";
@@ -26,6 +26,7 @@ import {
 import { findWorkspaceFiles, grepWorkspaceFiles } from "../state/workspace-query.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { runProjectScript } from "./project-exec.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
 
 interface WireMessage {
   readonly role?: string;
@@ -229,12 +230,14 @@ describe("replay-messages W4 orphan receipt replay, rewind cut & post-handoff CA
     let fx!: ReturnType<typeof createNarrowRuntimeContextFixture>;
     let engine!: ReturnType<typeof createSessionTurnEngine>;
     const workspaceHooks = makeLocalWorkspaceHooks(env);
-    const capabilityRegistry = createTopicCapabilityRegistry((tid) =>
-      fx.store.getTopicCapabilityPackIds(tid),
+    const capabilityRegistry = createTopicCapabilityRegistry(
+      (tid) => fx.store.getTopicCapabilityPackIds(tid),
+      TEST_TOOL_POLICY_VIEW,
     );
     const driver = createAgentTurnDriver({
       env,
       capabilityRegistry,
+      tools: TEST_DEFINED_TOOLS,
       workspaceHooks,
     });
     fx = createNarrowRuntimeContextFixture({

@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { type AgentType, agentTypeSchema } from "../contracts/agent-primitives.js";
 import type { StageLoopView } from "../contracts/desk-views.js";
 import { type Topic, workerReceiptSchema } from "../contracts/domain.js";
-import { type AgentType, agentTypeSchema } from "../contracts/tool-catalog.js";
 import {
   type Checkpoint,
   checkpointSchema,

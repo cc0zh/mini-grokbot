@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import type { AgentType, CapabilityPackId } from "../contracts/agent-primitives.js";
 import type { Topic } from "../contracts/domain.js";
 import type { ForkPromoteStrategy } from "../contracts/session-state.js";
-import type { AgentType, CapabilityPackId } from "../contracts/tool-catalog.js";
 import { normalizeWorkspaceRelPath } from "../contracts/workspace-path.js";
 import type {
   Checkpoint,
@@ -847,4 +847,28 @@ export function listSnapshotsOp(
     "BEGIN",
   );
   return { ok: true, snapshots };
+}
+
+export function getSnapshotFileDiffOp(
+  store: DeskStore,
+  input: {
+    topicId: string;
+    snapshotId: string;
+    path: string;
+    against?: "base" | "live" | undefined;
+  },
+) {
+  return store.transaction(() => {
+    const topic = store.getTopic(input.topicId);
+    if (!topic) {
+      return { ok: false as const, status: 404 as const, code: "topic_not_found" as const };
+    }
+    return store.snapshots.readFileDiff({
+      topicId: topic.id,
+      workspacePath: topic.workspacePath,
+      snapshotId: input.snapshotId,
+      relPath: input.path,
+      ...(input.against ? { against: input.against } : {}),
+    });
+  }, "BEGIN");
 }

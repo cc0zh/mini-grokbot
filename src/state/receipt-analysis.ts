@@ -3,7 +3,7 @@ import type {
   SessionStatsAnomaly,
   ToolReceiptReplayRow,
 } from "../contracts/receipt-schemas.js";
-import { FILE_TARGET_TOOL_SET, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { isFileTargetTool, isTreeHashExecTool } from "../contracts/tool-spec.js";
 
 const MAX_ARGS_SUMMARY_CHARS = 120;
 const SUMMARY_ARG_KEYS = ["path", "pattern", "query", "receipt_id", "receiptId", "goal"] as const;
@@ -122,14 +122,14 @@ function computeMaxFailureStreak(rows: readonly ToolReceiptReplayRow[]): number 
     if (r.ok) {
       streak = 0;
       prevFailSig = "";
-      hasMutatedWorkspace = FILE_TARGET_TOOL_SET.has(r.toolName)
+      hasMutatedWorkspace = isFileTargetTool(r.toolName)
         ? !r.isReadTool || hasMutatedWorkspace
         : hasMutatedWorkspace;
       continue;
     }
     const sig = `${r.toolName}:${r.argsSummary}`;
     const isDistinctBaselineProbe =
-      !hasMutatedWorkspace && TREE_HASH_EXEC_TOOL_SET.has(r.toolName) && sig !== prevFailSig;
+      !hasMutatedWorkspace && isTreeHashExecTool(r.toolName) && sig !== prevFailSig;
     streak = isDistinctBaselineProbe ? Math.max(1, streak) : streak + 1;
     prevFailSig = sig;
     maxStreak = Math.max(maxStreak, streak);

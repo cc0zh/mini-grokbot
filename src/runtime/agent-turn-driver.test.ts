@@ -12,16 +12,16 @@ import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
-import type { TypedToolHandlerMap } from "../contracts/tool-handler-ports.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
+import type { TypedToolHandlerMap } from "../contracts/driver-port.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { createAttachmentCasStore } from "../state/attachment-cas.js";
 import { openDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
-import { readProjectFileWithVision } from "../transport/attachment-routes.js";
-import { createWorkspaceHooks } from "../transport/service-helpers.js";
+import { createWorkspaceHooks, readProjectFileWithVision } from "../transport/service-helpers.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
 
 function makeRealPng(
   width: number,
@@ -216,7 +216,10 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
         workspacePath: null,
       });
       const worker = store.createWorkerSession({ topicId: topic.id, name: "面试助手" });
-      const registry = createTopicCapabilityRegistry((tid) => store.getTopicCapabilityPackIds(tid));
+      const registry = createTopicCapabilityRegistry(
+        (tid) => store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
+      );
 
       let discoveries = 0;
       let maxTokensSeen = 0;
@@ -229,7 +232,11 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
         OPENAI_API_KEY: apiKey,
         OPENAI_MODEL: model,
       };
-      const driver = createAgentTurnDriver({ env, capabilityRegistry: registry });
+      const driver = createAgentTurnDriver({
+        env,
+        capabilityRegistry: registry,
+        tools: TEST_DEFINED_TOOLS,
+      });
 
       const toolHandlers: TypedToolHandlerMap = {
         memory_search: (args) => {
@@ -449,7 +456,10 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
         workspacePath: wsDir,
       });
       const worker = store.createWorkerSession({ topicId: topic.id, name: "UI驻场同事" });
-      const registry = createTopicCapabilityRegistry((tid) => store.getTopicCapabilityPackIds(tid));
+      const registry = createTopicCapabilityRegistry(
+        (tid) => store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
+      );
       const cas = createAttachmentCasStore({ dbPath, env: {} });
 
       const userMeta = cas.putVerifiedImage({
@@ -503,6 +513,7 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
       const visionDriver = createAgentTurnDriver({
         env: visionEnv,
         capabilityRegistry: registry,
+        tools: TEST_DEFINED_TOOLS,
         workspaceHooks: visionHooks,
         attachmentCas: cas,
       });
@@ -946,6 +957,7 @@ describe("agent-turn-driver OpenAI-compatible streaming & multimodal vision loop
           const textOnlyDriver = createAgentTurnDriver({
             env: textOnlyEnv,
             capabilityRegistry: registry,
+            tools: TEST_DEFINED_TOOLS,
             workspaceHooks: textOnlyHooks,
             attachmentCas: cas,
           });
@@ -1258,9 +1270,11 @@ describe("agent-turn-driver Magpie session affinity headers, upstream usage + tr
           const workspaceHooks = createWorkspaceHooks(baseEnv);
           const driver = createAgentTurnDriver({
             env: baseEnv,
-            capabilityRegistry: createTopicCapabilityRegistry((tid) =>
-              fx.store.getTopicCapabilityPackIds(tid),
+            capabilityRegistry: createTopicCapabilityRegistry(
+              (tid) => fx.store.getTopicCapabilityPackIds(tid),
+              TEST_TOOL_POLICY_VIEW,
             ),
+            tools: TEST_DEFINED_TOOLS,
             workspaceHooks,
           });
           fx = createNarrowRuntimeContextFixture({
@@ -1347,7 +1361,11 @@ describe("agent-turn-driver Magpie session affinity headers, upstream usage + tr
           };
           const ovDriver = createAgentTurnDriver({
             env: explicitEnv,
-            capabilityRegistry: createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]),
+            capabilityRegistry: createTopicCapabilityRegistry(
+              () => [...CAPABILITY_PACK_IDS],
+              TEST_TOOL_POLICY_VIEW,
+            ),
+            tools: TEST_DEFINED_TOOLS,
           });
           const ovFx = createNarrowRuntimeContextFixture({ driver: ovDriver, env: explicitEnv });
           try {

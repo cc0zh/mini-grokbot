@@ -1,4 +1,4 @@
-import type { CapabilityPackId } from "../contracts/tool-catalog.js";
+import type { CapabilityPackId } from "../contracts/agent-primitives.js";
 import {
   MAX_FORK_BRANCHES,
   MAX_LOOP_BOUNCES,

@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "vitest";
-import { type PbtRng, runProperty } from "../contracts/pbt-harness.js";
 import {
   CAPABILITY_PACK_IDS,
   type CapabilityPackId,
-  isToolAllowedAtDepth,
   MAX_CALLER_DEPTH,
-  TOOL_CATALOG,
-  WORKER_TOOL_IDS,
-} from "../contracts/tool-catalog.js";
+} from "../contracts/agent-primitives.js";
+import { type PbtRng, runProperty } from "../contracts/pbt-harness.js";
+import { createToolPolicyRegistryView } from "../contracts/tool-spec.js";
 import {
   diffManifests,
   type SnapshotMergeBranchInput,
@@ -20,6 +18,77 @@ import {
 import { createTopicCapabilityRegistry } from "./capabilities.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
 import { createToolGate, RoleToolPolicy } from "./tool-gate.js";
+
+const SYNTHETIC_POLICY_VIEW = createToolPolicyRegistryView([
+  {
+    id: "read_project_file",
+    label: "read",
+    progressPhrase: "read",
+    risk: "read",
+    capabilityPack: "project_fs",
+    fileAccess: "read",
+  },
+  {
+    id: "write_project_file",
+    label: "write",
+    progressPhrase: "write",
+    risk: "write",
+    capabilityPack: "project_fs",
+    fileAccess: "write",
+  },
+  {
+    id: "run_project_script",
+    label: "exec",
+    progressPhrase: "exec",
+    risk: "write",
+    capabilityPack: "project_exec",
+    scriptExecution: true,
+  },
+  {
+    id: "memory_read",
+    label: "mem_read",
+    progressPhrase: "mem_read",
+    risk: "read",
+    capabilityPack: "topic_memory",
+  },
+  {
+    id: "memory_rule_write",
+    label: "mem_write",
+    progressPhrase: "mem_write",
+    risk: "write",
+    capabilityPack: "topic_memory",
+  },
+  {
+    id: "web_search",
+    label: "web",
+    progressPhrase: "web",
+    risk: "read",
+    capabilityPack: "web_search_fetch",
+  },
+  {
+    id: "ask",
+    label: "ask",
+    progressPhrase: "ask",
+    risk: "control",
+    workerBuiltIn: true,
+    maxCallerDepth: 1,
+  },
+  {
+    id: "spawn_subagent",
+    label: "spawn",
+    progressPhrase: "spawn",
+    risk: "control",
+    workerBuiltIn: true,
+    maxCallerDepth: 1,
+  },
+  {
+    id: "activate_skill",
+    label: "skill",
+    progressPhrase: "skill",
+    risk: "read",
+    workerBuiltIn: true,
+  },
+]);
 
 const IS_FORMAL_FULL =
   process.env.FORMAL_FULL === "1" ||
@@ -406,7 +475,10 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
         }
 
         const topicId = `topic-i4-${s.idx}`;
-        const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+        const registry = createTopicCapabilityRegistry(
+          () => [...CAPABILITY_PACK_IDS],
+          SYNTHETIC_POLICY_VIEW,
+        );
         const allowedPackList = s.parentPacks;
         const allowedPackSet = new Set(allowedPackList);
         const opts = {
@@ -430,13 +502,12 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
           allowedPacks: allowedPackList,
         });
 
-        for (const toolId of WORKER_TOOL_IDS) {
-          const meta = TOOL_CATALOG[toolId];
-          const depthOk = isToolAllowedAtDepth(toolId, s.evalDepth);
+        for (const toolId of SYNTHETIC_POLICY_VIEW.workerToolIds) {
+          const meta = SYNTHETIC_POLICY_VIEW.get(toolId);
+          assert(meta);
+          const depthOk = SYNTHETIC_POLICY_VIEW.isAllowedAtDepth(toolId, s.evalDepth);
           const packOk =
-            !("capabilityPack" in meta) ||
-            meta.capabilityPack === undefined ||
-            allowedPackSet.has(meta.capabilityPack);
+            meta.capabilityPack === undefined || allowedPackSet.has(meta.capabilityPack);
           const writeBlocked = s.sandboxMode === "readonly_shared" && meta.risk === "write";
           const expectedAllowed = depthOk && packOk && !writeBlocked;
 
@@ -472,10 +543,9 @@ describe("SnapshotMergePolicy & Capability Attenuation property-based verificati
         }
 
         if (s.evalDepth === 2) {
-          for (const toolId of WORKER_TOOL_IDS) {
-            const entry = TOOL_CATALOG[toolId];
-            const maxD = "maxCallerDepth" in entry ? entry.maxCallerDepth : undefined;
-            if (maxD !== undefined && maxD < 2) {
+          for (const toolId of SYNTHETIC_POLICY_VIEW.workerToolIds) {
+            const entry = SYNTHETIC_POLICY_VIEW.get(toolId);
+            if (entry?.maxCallerDepth !== undefined && entry.maxCallerDepth < 2) {
               assert.equal(resolvedSet.has(toolId), false);
             }
           }

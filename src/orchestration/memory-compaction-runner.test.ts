@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type {
   MemoryCompactionDistillRequest,
   MemoryCompactionDistillResult,
@@ -14,7 +15,6 @@ import {
   type MemoryCompactionCandidateInput,
 } from "../contracts/memory-schemas.js";
 import { startUnrefTimer } from "../contracts/timers.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { MemoryCompactionPrompt } from "../runtime/desk-context.js";
 import { scanWorkspaceManifest } from "../state/workspace-fs.js";
 import { createInertTurnDriver } from "./driver-test-fixture.js";

@@ -1,86 +1,38 @@
 import type { z } from "zod";
+import type { CapabilityPackId } from "../../contracts/agent-primitives.js";
+import type { RasterImageMimeType } from "../../contracts/attachment-schemas.js";
+import type { DeskCreateScheduleBody } from "../../contracts/desk-views.js";
 import {
-  type DeskAttachmentMeta,
-  deskAttachmentMetaSchema,
-  type RasterImageMimeType,
-} from "../../contracts/attachment-schemas.js";
-import {
-  type DeskCreateScheduleBody,
-  type DeskRunScheduleResponse,
-  type DeskSessionSnapshot,
-  type DeskSnapshot,
-  type DeskTopicView,
-  deskRunScheduleResponseSchema,
-  deskSessionSnapshotSchema,
-  deskSnapshotSchema,
-  deskTopicViewSchema,
-} from "../../contracts/desk-views.js";
-import {
-  type DeskResolveAttentionResponse,
   type DeskRewindCheckpointResponse,
-  type DeskSendMessageResponse,
-  type DeskWorkerActionResponse,
-  deskResolveAttentionResponseSchema,
   deskRewindCheckpointPreviewSchema,
   deskRewindCheckpointResponseSchema,
-  deskSendMessageResponseSchema,
   deskSseEvents,
-  deskWorkerActionResponseSchema,
-  type Schedule,
-  scheduleSchema,
 } from "../../contracts/domain.js";
 import {
-  deskBrowseDirectoriesResponseSchema,
-  deskDeleteScheduleResponseSchema,
-  deskListCheckpointsResponseSchema,
-  deskWorkspaceFileResponseSchema,
-  deskWorkspaceOpenResponseSchema,
-  deskWorkspaceTreeResponseSchema,
-} from "../../contracts/http-schemas.js";
+  type DeskActionName,
+  type DeskActionResult,
+  deskActions,
+  deskMemoryActions,
+  deskProjectViews,
+  deskScheduleActions,
+  httpEndpoints,
+} from "../../contracts/http.js";
 import type {
-  DeskDeleteScheduleResponse,
-  DeskListCheckpointsResponse,
-  DeskWorkspaceFileResponse,
-  DeskWorkspaceOpenResponse,
-  DeskWorkspaceTreeResponse,
-} from "../../contracts/http-types.js";
-import {
-  type DeskCreateMemoryBody,
-  type DeskDeleteMemoryResponse,
-  type DeskListMemoryResponse,
-  type DeskOpenMemoryMirrorBody,
-  type DeskOpenMemoryMirrorResponse,
-  type DeskUpdateMemoryBody,
-  deskDeleteMemoryResponseSchema,
-  deskListMemoryResponseSchema,
-  deskOpenMemoryMirrorResponseSchema,
-  type MemoryItem,
-  type MemoryKind,
-  type MemoryScope,
-  type MemoryStatus,
-  memoryItemSchema,
+  DeskCreateMemoryBody,
+  DeskOpenMemoryMirrorBody,
+  DeskUpdateMemoryBody,
+  MemoryKind,
+  MemoryScope,
+  MemoryStatus,
 } from "../../contracts/memory-schemas.js";
 import type { DeskResolveAttentionDecision } from "../../contracts/session-state.js";
-import type { CapabilityPackId } from "../../contracts/tool-catalog.js";
-import {
-  type DeskListWorkflowsResponse,
-  type DeskWorkflowActionResponse,
-  deskListWorkflowsResponseSchema,
-  deskWorkflowActionResponseSchema,
-} from "../../contracts/workflow-schemas.js";
-import {
-  type DeskSnapshotFileDiffResponse,
-  deskSnapshotFileDiffResponseSchema,
-  type RewindCheckpointMode,
-  type SessionHandoffResult,
-  sessionHandoffResultSchema,
-} from "../../contracts/workspace-schemas.js";
+import type { RewindCheckpointMode } from "../../contracts/workspace-schemas.js";
 import { type DeskSseCursor, evaluateSseCursorFrame } from "./web-projection-kernel.js";
 
 export type { DeskSseCursor };
 
 export type DeskRewindPreview = z.infer<typeof deskRewindCheckpointPreviewSchema>;
-export type BrowseDirectoriesResult = z.infer<typeof deskBrowseDirectoriesResponseSchema>;
+export type BrowseDirectoriesResult = DeskActionResult<"browse_directories">;
 export type DeskSseUpdatedData = z.infer<(typeof deskSseEvents)["desk.updated"]>;
 export type DeskSseRunStartedData = z.infer<(typeof deskSseEvents)["desk.run_started"]>;
 export type DeskSseTextDeltaData = z.infer<(typeof deskSseEvents)["desk.text_delta"]>;
@@ -122,6 +74,8 @@ export class DeskHttpError extends Error {
   }
 }
 
+const ep = httpEndpoints;
+
 function buildQuery(
   params: Readonly<Record<string, string | number | boolean | undefined>>,
 ): string {
@@ -132,6 +86,9 @@ function buildQuery(
   const str = qs.toString();
   return str ? `?${str}` : "";
 }
+
+const fillParam = (tpl: string, key: string, val: string) =>
+  tpl.replace(`:${key}`, encodeURIComponent(val));
 
 function extractErrorCode(errJson: unknown, fallback: string): string {
   if (!errJson || typeof errJson !== "object") return fallback;
@@ -144,37 +101,32 @@ function extractErrorCode(errJson: unknown, fallback: string): string {
   return fallback;
 }
 
+const SSE_HANDLER_KEYS = {
+  "desk.updated": "onUpdated",
+  "desk.run_started": "onRunStarted",
+  "desk.text_delta": "onTextDelta",
+  "desk.thinking_delta": "onThinkingDelta",
+  "desk.tool_activity": "onToolActivity",
+  "desk.run_finished": "onRunFinished",
+} as const satisfies Record<keyof typeof deskSseEvents, keyof DeskEventStreamHandlers>;
+
 function dispatchParsedSseFrame(
   eventName: string,
   rawData: string,
   handlers: DeskEventStreamHandlers,
 ): void {
-  if (!rawData) return;
+  if (!rawData || !(eventName in SSE_HANDLER_KEYS)) return;
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(rawData);
   } catch {
     return;
   }
-  if (eventName === "desk.updated") {
-    const p = deskSseEvents["desk.updated"].safeParse(parsedJson);
-    if (p.success) handlers.onUpdated(p.data);
-  } else if (eventName === "desk.run_started") {
-    const p = deskSseEvents["desk.run_started"].safeParse(parsedJson);
-    if (p.success) handlers.onRunStarted?.(p.data);
-  } else if (eventName === "desk.text_delta") {
-    const p = deskSseEvents["desk.text_delta"].safeParse(parsedJson);
-    if (p.success) handlers.onTextDelta?.(p.data);
-  } else if (eventName === "desk.thinking_delta") {
-    const p = deskSseEvents["desk.thinking_delta"].safeParse(parsedJson);
-    if (p.success) handlers.onThinkingDelta?.(p.data);
-  } else if (eventName === "desk.tool_activity") {
-    const p = deskSseEvents["desk.tool_activity"].safeParse(parsedJson);
-    if (p.success) handlers.onToolActivity?.(p.data);
-  } else if (eventName === "desk.run_finished") {
-    const p = deskSseEvents["desk.run_finished"].safeParse(parsedJson);
-    if (p.success) handlers.onRunFinished?.(p.data);
-  }
+  const key = eventName as keyof typeof SSE_HANDLER_KEYS;
+  const parsed = deskSseEvents[key].safeParse(parsedJson);
+  if (!parsed.success) return;
+  const cb = handlers[SSE_HANDLER_KEYS[key]] as ((evt: unknown) => void) | undefined;
+  cb?.(parsed.data);
 }
 
 async function consumeSseResponse(
@@ -211,18 +163,14 @@ async function consumeSseResponse(
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
       for (const line of lines) {
-        if (line === "") {
-          flushEvent();
-        } else if (line.startsWith(":")) {
+        if (line === "") flushEvent();
+        else if (line.startsWith(":")) {
           if (line.includes("event_cursor_reset")) return "cursor_reset";
         } else if (line.startsWith("id:")) {
           const nextId = line.slice(3).trim();
           if (nextId) frameId = nextId;
-        } else if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trimStart());
-        }
+        } else if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
       }
     }
     return "eof";
@@ -234,88 +182,80 @@ async function consumeSseResponse(
 export function createDeskApi(request: typeof fetch, credential: string) {
   const authHeader = `Bearer ${credential}`;
 
-  async function requestJson<T>(
+  async function throwHttpError(res: Response): Promise<never> {
+    let code = `http_${res.status}`;
+    try {
+      code = extractErrorCode(await res.json(), code);
+    } catch {
+      // Keep status fallback.
+    }
+    throw new DeskHttpError(res.status, code);
+  }
+
+  async function requestJson<S extends z.ZodType>(
     url: string,
-    parser: { parse: (val: unknown) => T },
+    schema: S,
     init?: RequestInit,
-  ): Promise<T> {
+  ): Promise<z.output<S>> {
     const headers: Record<string, string> = { authorization: authHeader };
     if (init?.body !== undefined) headers["content-type"] = "application/json";
     const res = await request(url, {
       ...init,
       headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
     });
-    if (!res.ok) {
-      let code = `http_${res.status}`;
-      try {
-        code = extractErrorCode(await res.json(), code);
-      } catch {
-        // Keep status fallback.
-      }
-      throw new DeskHttpError(res.status, code);
-    }
-    return parser.parse(await res.json());
+    if (!res.ok) await throwHttpError(res);
+    return schema.parse(await res.json());
   }
 
-  function postAction<T>(
-    action: string,
+  const postJson = <S extends z.ZodType>(url: string, body: unknown, schema: S, method = "POST") =>
+    requestJson(url, schema, { method, body: JSON.stringify(body) });
+
+  const act = <A extends DeskActionName>(
+    action: A,
     payload: Record<string, unknown>,
-    parser: { parse: (val: unknown) => T },
-  ): Promise<T> {
-    return requestJson("/api/v1/desk/actions", parser, {
-      method: "POST",
-      body: JSON.stringify({ action, ...payload }),
-    });
-  }
+  ): Promise<DeskActionResult<A>> =>
+    postJson(
+      ep.deskAction.path,
+      { action, ...payload },
+      deskActions[action].responseSchema,
+    ) as Promise<DeskActionResult<A>>;
+
+  const projectView = <V extends keyof typeof deskProjectViews>(
+    topicId: string,
+    view: V,
+    extra?: Record<string, string | undefined>,
+  ): Promise<z.output<(typeof deskProjectViews)[V]>> =>
+    requestJson(
+      `${fillParam(ep.deskProjectView.path, "topicId", topicId)}${buildQuery({ view, ...extra })}`,
+      deskProjectViews[view],
+    ) as Promise<z.output<(typeof deskProjectViews)[V]>>;
 
   return {
-    getDesk(): Promise<DeskSnapshot> {
-      return requestJson("/api/v1/desk", deskSnapshotSchema);
-    },
-    getSession(threadId: string, topicId?: string): Promise<DeskSessionSnapshot> {
-      return requestJson(
-        `/api/v1/desk/sessions/${encodeURIComponent(threadId)}${buildQuery({ topicId })}`,
-        deskSessionSnapshotSchema,
-      );
-    },
-    handoffSession(threadId: string, reason?: string): Promise<SessionHandoffResult> {
-      return postAction(
-        "handoff_session",
-        { threadId, ...(reason ? { reason } : {}) },
-        sessionHandoffResultSchema,
-      );
-    },
-    async uploadAttachment(payload: {
-      bytes: Uint8Array;
-      mimeType: RasterImageMimeType;
-    }): Promise<DeskAttachmentMeta> {
-      const res = await request("/api/v1/desk/attachments", {
+    getDesk: () => requestJson(ep.deskSnapshot.path, ep.deskSnapshot.json[200]),
+    getSession: (threadId: string, topicId?: string) =>
+      requestJson(
+        `${fillParam(ep.deskSession.path, "threadId", threadId)}${buildQuery({ topicId })}`,
+        ep.deskSession.json[200],
+      ),
+    handoffSession: (threadId: string, reason?: string) =>
+      act("handoff_session", { threadId, ...(reason ? { reason } : {}) }),
+    async uploadAttachment(payload: { bytes: Uint8Array; mimeType: RasterImageMimeType }) {
+      const res = await request(ep.deskUploadAttachment.path, {
         method: "POST",
-        headers: {
-          authorization: authHeader,
-          "content-type": payload.mimeType,
-        },
+        headers: { authorization: authHeader, "content-type": payload.mimeType },
         body: new Blob([Uint8Array.from(payload.bytes)], { type: payload.mimeType }),
       });
-      if (!res.ok) {
-        let code = `http_${res.status}`;
-        try {
-          code = extractErrorCode(await res.json(), code);
-        } catch {
-          // Keep status fallback.
-        }
-        throw new DeskHttpError(res.status, code);
-      }
-      return deskAttachmentMetaSchema.parse(await res.json());
+      if (!res.ok) await throwHttpError(res);
+      return ep.deskUploadAttachment.json[200].parse(await res.json());
     },
     async fetchAttachmentBlob(sha256: string): Promise<Blob> {
-      const res = await request(`/api/v1/desk/attachments/${encodeURIComponent(sha256)}`, {
+      const res = await request(fillParam(ep.deskGetAttachment.path, "sha256", sha256), {
         headers: { authorization: authHeader },
       });
       if (!res.ok) throw new DeskHttpError(res.status, `http_${res.status}`);
       return res.blob();
     },
-    sendMessage(
+    sendMessage: (
       threadId: string,
       payload: {
         text: string;
@@ -324,54 +264,37 @@ export function createDeskApi(request: typeof fetch, credential: string) {
         topicId?: string;
         mode?: "steer";
       },
-    ): Promise<DeskSendMessageResponse> {
-      return requestJson(
-        `/api/v1/desk/sessions/${encodeURIComponent(threadId)}/messages`,
-        deskSendMessageResponseSchema,
-        { method: "POST", body: JSON.stringify(payload) },
-      );
-    },
-    createTopic(payload: {
+    ) =>
+      postJson(
+        fillParam(ep.deskSendMessage.path, "threadId", threadId),
+        payload,
+        ep.deskSendMessage.json[200],
+      ),
+    createTopic: (payload: {
       title: string;
       memoryDoc: string;
       capabilityPackIds: CapabilityPackId[];
       autoDispatch: boolean;
       workspacePath?: string | null;
-    }): Promise<DeskTopicView> {
-      return requestJson("/api/v1/desk/topics", deskTopicViewSchema, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-    },
-    updateTopic(topicId: string, payload: DeskUpdateTopicPatch): Promise<DeskTopicView> {
-      return requestJson(
-        `/api/v1/desk/topics/${encodeURIComponent(topicId)}`,
-        deskTopicViewSchema,
-        { method: "PATCH", body: JSON.stringify(payload) },
-      );
-    },
-    browseDirectories(dirPath?: string, showHidden?: boolean): Promise<BrowseDirectoriesResult> {
-      return postAction(
-        "browse_directories",
-        {
-          ...(dirPath?.trim() ? { path: dirPath.trim() } : {}),
-          ...(showHidden !== undefined ? { showHidden } : {}),
-        },
-        deskBrowseDirectoriesResponseSchema,
-      );
-    },
-    getWorkspaceTree(topicId: string): Promise<DeskWorkspaceTreeResponse> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}?view=tree`,
-        deskWorkspaceTreeResponseSchema,
-      );
-    },
-    getWorkspaceFile(topicId: string, relPath: string): Promise<DeskWorkspaceFileResponse> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}/file${buildQuery({ path: relPath })}`,
-        deskWorkspaceFileResponseSchema,
-      );
-    },
+    }) => postJson(ep.createTopic.path, payload, ep.createTopic.json[201]),
+    updateTopic: (topicId: string, payload: DeskUpdateTopicPatch) =>
+      postJson(
+        fillParam(ep.updateTopic.path, "topicId", topicId),
+        payload,
+        ep.updateTopic.json[200],
+        "PATCH",
+      ),
+    browseDirectories: (dirPath?: string, showHidden?: boolean) =>
+      act("browse_directories", {
+        ...(dirPath?.trim() ? { path: dirPath.trim() } : {}),
+        ...(showHidden !== undefined ? { showHidden } : {}),
+      }),
+    getWorkspaceTree: (topicId: string) => projectView(topicId, "tree"),
+    getWorkspaceFile: (topicId: string, relPath: string) =>
+      requestJson(
+        `${fillParam(ep.deskWorkspaceFile.path, "topicId", topicId)}${buildQuery({ path: relPath })}`,
+        ep.deskWorkspaceFile.json[200],
+      ),
     async fetchWorkspaceRaw(rawUrl: string): Promise<Response> {
       const sep = rawUrl.includes("?") ? "&" : "?";
       const res = await request(`${rawUrl}${sep}_ts=${Date.now()}`, {
@@ -381,40 +304,35 @@ export function createDeskApi(request: typeof fetch, credential: string) {
       if (!res.ok) throw new DeskHttpError(res.status, `http_${res.status}`);
       return res;
     },
-    openWorkspaceFile(topicId: string, relPath: string): Promise<DeskWorkspaceOpenResponse> {
-      return postAction(
-        "open_workspace",
-        { topicId, path: relPath },
-        deskWorkspaceOpenResponseSchema,
-      );
-    },
-    listCheckpoints(topicId: string): Promise<DeskListCheckpointsResponse> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}?view=checkpoints`,
-        deskListCheckpointsResponseSchema,
-      );
-    },
-    previewRewindCheckpoint(
+    openWorkspaceFile: (topicId: string, relPath: string) =>
+      act("open_workspace", { topicId, path: relPath }),
+    listCheckpoints: (topicId: string) => projectView(topicId, "checkpoints"),
+    previewRewindCheckpoint: (
       checkpointId: string,
       options?: { mode?: RewindCheckpointMode },
-    ): Promise<DeskRewindPreview> {
-      return postAction(
-        "rewind_checkpoint",
-        { checkpointId, dryRun: true, ...(options?.mode ? { mode: options.mode } : {}) },
+    ): Promise<DeskRewindPreview> =>
+      postJson(
+        ep.deskAction.path,
+        {
+          action: "rewind_checkpoint",
+          checkpointId,
+          dryRun: true,
+          ...(options?.mode ? { mode: options.mode } : {}),
+        },
         deskRewindCheckpointPreviewSchema,
-      );
-    },
-    rewindCheckpoint(
+      ),
+    rewindCheckpoint: (
       checkpointId: string,
       options?: {
         mode?: RewindCheckpointMode;
         note?: string;
         revertMemoryIds?: readonly string[];
       },
-    ): Promise<DeskRewindCheckpointResponse> {
-      return postAction(
-        "rewind_checkpoint",
+    ): Promise<DeskRewindCheckpointResponse> =>
+      postJson(
+        ep.deskAction.path,
         {
+          action: "rewind_checkpoint",
           checkpointId,
           dryRun: false,
           ...(options?.mode ? { mode: options.mode } : {}),
@@ -422,136 +340,100 @@ export function createDeskApi(request: typeof fetch, credential: string) {
           ...(options?.revertMemoryIds ? { revertMemoryIds: [...options.revertMemoryIds] } : {}),
         },
         deskRewindCheckpointResponseSchema,
-      );
-    },
-    promoteWorkflowBranch(
-      workflowRunId: string,
-      branchKey: string,
-    ): Promise<DeskWorkflowActionResponse> {
-      return postAction(
-        "promote_workflow_branch",
-        { workflowRunId, branchKey },
-        deskWorkflowActionResponseSchema,
-      );
-    },
-    cancelWorkflow(workflowRunId: string): Promise<DeskWorkflowActionResponse> {
-      return postAction("cancel_workflow", { workflowRunId }, deskWorkflowActionResponseSchema);
-    },
-    resumeWorkflow(workflowRunId: string): Promise<DeskWorkflowActionResponse> {
-      return postAction("resume_workflow", { workflowRunId }, deskWorkflowActionResponseSchema);
-    },
-    listWorkflows(topicId: string): Promise<DeskListWorkflowsResponse> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}?view=workflows`,
-        deskListWorkflowsResponseSchema,
-      );
-    },
-    getSnapshotFileDiff(
+      ),
+    promoteWorkflowBranch: (workflowRunId: string, branchKey: string) =>
+      act("promote_workflow_branch", { workflowRunId, branchKey }),
+    cancelWorkflow: (workflowRunId: string) => act("cancel_workflow", { workflowRunId }),
+    resumeWorkflow: (workflowRunId: string) => act("resume_workflow", { workflowRunId }),
+    listWorkflows: (topicId: string) => projectView(topicId, "workflows"),
+    getSnapshotFileDiff: (
       topicId: string,
       snapshotId: string,
       relPath: string,
       against?: "base" | "live",
-    ): Promise<DeskSnapshotFileDiffResponse> {
-      return requestJson(
-        `/api/v1/desk/projects/${encodeURIComponent(topicId)}${buildQuery({ view: "snapshot-diff", snapshotId, path: relPath, against })}`,
-        deskSnapshotFileDiffResponseSchema,
-      );
-    },
-    resolveAttention(
+    ) => projectView(topicId, "snapshot-diff", { snapshotId, path: relPath, against }),
+    resolveAttention: (
       attentionId: string,
       decision: DeskResolveAttentionDecision,
       note?: string,
-    ): Promise<DeskResolveAttentionResponse> {
-      return postAction(
-        "resolve_attention",
-        { attentionId, decision, ...(note?.trim() ? { note: note.trim() } : {}) },
-        deskResolveAttentionResponseSchema,
-      );
-    },
-    stopWorker(workerId: string): Promise<DeskWorkerActionResponse> {
-      return postAction("stop_worker", { workerId }, deskWorkerActionResponseSchema);
-    },
-    dismissCoworker(workerId: string): Promise<DeskWorkerActionResponse> {
-      return postAction("dismiss_coworker", { workerId }, deskWorkerActionResponseSchema);
-    },
-    listMemory(filter?: {
+    ) =>
+      act("resolve_attention", {
+        attentionId,
+        decision,
+        ...(note?.trim() ? { note: note.trim() } : {}),
+      }),
+    stopWorker: (workerId: string) => act("stop_worker", { workerId }),
+    dismissCoworker: (workerId: string) => act("dismiss_coworker", { workerId }),
+    listMemory: (filter?: {
       scope?: MemoryScope | "all";
       topicId?: string;
       kind?: MemoryKind | "all";
       status?: MemoryStatus | "all";
       q?: string;
-    }): Promise<DeskListMemoryResponse> {
-      return requestJson(
-        `/api/v1/desk/memory${buildQuery({
+    }) =>
+      requestJson(
+        `${ep.deskListMemory.path}${buildQuery({
           scope: filter?.scope,
           topicId: filter?.topicId,
           kind: filter?.kind,
           status: filter?.status ?? "all",
           q: filter?.q?.trim(),
         })}`,
-        deskListMemoryResponseSchema,
-      );
-    },
-    createMemory(body: DeskCreateMemoryBody): Promise<MemoryItem> {
-      return requestJson("/api/v1/desk/memory", memoryItemSchema, {
-        method: "POST",
-        body: JSON.stringify({ action: "create", ...body }),
-      });
-    },
-    updateMemory(memoryId: string, body: DeskUpdateMemoryBody): Promise<MemoryItem> {
-      return requestJson("/api/v1/desk/memory", memoryItemSchema, {
-        method: "POST",
-        body: JSON.stringify({ action: "update", memoryId, ...body }),
-      });
-    },
-    deleteMemory(memoryId: string): Promise<DeskDeleteMemoryResponse> {
-      return requestJson("/api/v1/desk/memory", deskDeleteMemoryResponseSchema, {
-        method: "POST",
-        body: JSON.stringify({ action: "delete", memoryId }),
-      });
-    },
-    openMemoryMirror(body: DeskOpenMemoryMirrorBody): Promise<DeskOpenMemoryMirrorResponse> {
-      return postAction(
-        "open_memory_mirror",
-        body as unknown as Record<string, unknown>,
-        deskOpenMemoryMirrorResponseSchema,
-      );
-    },
-    createSchedule(body: DeskCreateScheduleBody): Promise<Schedule> {
-      return requestJson("/api/v1/desk/schedules", scheduleSchema, {
-        method: "POST",
-        body: JSON.stringify({ action: "create", ...body }),
-      });
-    },
-    updateSchedule(scheduleId: string, action: "pause" | "resume"): Promise<Schedule> {
-      return requestJson("/api/v1/desk/schedules", scheduleSchema, {
-        method: "POST",
-        body: JSON.stringify({ action, scheduleId }),
-      });
-    },
-    deleteSchedule(scheduleId: string): Promise<DeskDeleteScheduleResponse> {
-      return requestJson("/api/v1/desk/schedules", deskDeleteScheduleResponseSchema, {
-        method: "POST",
-        body: JSON.stringify({ action: "delete", scheduleId }),
-      });
-    },
-    runScheduleNow(scheduleId: string, digestInput?: string): Promise<DeskRunScheduleResponse> {
-      return requestJson("/api/v1/desk/schedules", deskRunScheduleResponseSchema, {
-        method: "POST",
-        body: JSON.stringify({
+        ep.deskListMemory.json[200],
+      ),
+    createMemory: (body: DeskCreateMemoryBody) =>
+      postJson(
+        ep.deskMutateMemory.path,
+        { action: "create", ...body },
+        deskMemoryActions.create.responseSchema,
+      ),
+    updateMemory: (memoryId: string, body: DeskUpdateMemoryBody) =>
+      postJson(
+        ep.deskMutateMemory.path,
+        { action: "update", memoryId, ...body },
+        deskMemoryActions.update.responseSchema,
+      ),
+    deleteMemory: (memoryId: string) =>
+      postJson(
+        ep.deskMutateMemory.path,
+        { action: "delete", memoryId },
+        deskMemoryActions.delete.responseSchema,
+      ),
+    openMemoryMirror: (body: DeskOpenMemoryMirrorBody) =>
+      act("open_memory_mirror", body as unknown as Record<string, unknown>),
+    createSchedule: (body: DeskCreateScheduleBody) =>
+      postJson(
+        ep.deskMutateSchedule.path,
+        { action: "create", ...body },
+        deskScheduleActions.create.responseSchema,
+      ),
+    updateSchedule: (scheduleId: string, action: "pause" | "resume") =>
+      postJson(
+        ep.deskMutateSchedule.path,
+        { action, scheduleId },
+        deskScheduleActions[action].responseSchema,
+      ),
+    deleteSchedule: (scheduleId: string) =>
+      postJson(
+        ep.deskMutateSchedule.path,
+        { action: "delete", scheduleId },
+        deskScheduleActions.delete.responseSchema,
+      ),
+    runScheduleNow: (scheduleId: string, digestInput?: string) =>
+      postJson(
+        ep.deskMutateSchedule.path,
+        {
           action: "run",
           scheduleId,
           ...(digestInput !== undefined ? { digestInput } : {}),
-        }),
-      });
-    },
+        },
+        deskScheduleActions.run.responseSchema,
+      ),
     subscribeEvents(handlers: DeskEventStreamHandlers, initialCursor?: DeskSseCursor): () => void {
       const controller = new AbortController();
       const cursorState: { applied: DeskSseCursor | null } = {
         applied: initialCursor ?? handlers.getCursor?.() ?? null,
       };
-      const formatHeader = (c: DeskSseCursor | null): string =>
-        c ? `${c.eventEpoch}:${c.eventCursor}` : "";
       const performResync = async () => {
         cursorState.applied = null;
         const fresh = await handlers.onResyncRequired?.();
@@ -566,14 +448,14 @@ export function createDeskApi(request: typeof fetch, credential: string) {
               const latest = handlers.getCursor?.() ?? null;
               if (latest) cursorState.applied = latest;
             }
-            if (attempts > 0 && !cursorState.applied) {
-              await performResync();
-            }
+            if (attempts > 0 && !cursorState.applied) await performResync();
             attempts += 1;
             const headers: Record<string, string> = { authorization: authHeader };
-            const lastEventId = formatHeader(cursorState.applied);
-            if (lastEventId) headers["last-event-id"] = lastEventId;
-            const res = await request("/api/v1/desk/events", {
+            if (cursorState.applied) {
+              headers["last-event-id"] =
+                `${cursorState.applied.eventEpoch}:${cursorState.applied.eventCursor}`;
+            }
+            const res = await request(ep.deskEvents.path, {
               headers,
               signal: controller.signal,
             });
@@ -595,9 +477,7 @@ export function createDeskApi(request: typeof fetch, credential: string) {
               handlers,
               cursorState,
             );
-            if (outcome === "cursor_reset" && !controller.signal.aborted) {
-              await performResync();
-            }
+            if (outcome === "cursor_reset" && !controller.signal.aborted) await performResync();
           } catch {
             if (controller.signal.aborted) return;
             await new Promise((r) => window.setTimeout(r, 1200));

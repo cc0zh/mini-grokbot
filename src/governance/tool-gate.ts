@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
-import type { SessionKind } from "../contracts/session-state.js";
 import {
   type AgentType,
   type CapabilityPackId,
-  getToolCatalogEntry,
-  isToolAllowedAtDepth,
+  MAX_CALLER_DEPTH,
   TESTER_DEFAULT_WRITE_SCOPE,
-  type ToolCatalogEntry,
-  type ToolRiskKind,
-} from "../contracts/tool-catalog.js";
+} from "../contracts/agent-primitives.js";
+import type { SessionKind } from "../contracts/session-state.js";
+import type {
+  ToolDescriptor,
+  ToolPolicyRegistryView,
+  ToolRiskKind,
+} from "../contracts/tool-spec.js";
 import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import type { TopicCapabilityRegistry } from "./capabilities.js";
 import { SnapshotMergePolicy } from "./snapshot-policy.js";
@@ -51,24 +53,6 @@ export interface GateableTool<TArgs = unknown, TPartial = unknown> {
 
 const DEFAULT_MAX_DELEGATED_MUTATIONS_PER_RUN = 32;
 const DEFAULT_MAX_IDENTICAL_ERROR_STREAK = 3;
-
-const DENIAL_CODES = new Set<string>([
-  "secretary_tool_forbidden",
-  "worker_control_tool_forbidden",
-  "capability_not_mounted",
-  "cross_topic_denied",
-  "scope_forbidden",
-  "delegated_trust_forbidden",
-  "duplicate_mutation_blocked",
-  "mutation_budget_exceeded",
-  "readonly_sandbox_write_forbidden",
-  "caller_depth_forbidden",
-  "coworker_only_tool_forbidden",
-  "agent_type_tool_forbidden",
-  "write_scope_forbidden",
-  "workflow_nested_spawn_forbidden",
-  "repeated_identical_error_blocked",
-]);
 
 const DENIAL_FORMATTERS: Readonly<
   Record<ToolGateDenialCode, (toolName: string, suffix: string) => string>
@@ -114,44 +98,37 @@ export function extractToolGateDenialCode(result: unknown): ToolGateDenialCode |
   if (!details || typeof details !== "object") return null;
   const rec = details as { accepted?: unknown; code?: unknown };
   if (rec.accepted !== false || typeof rec.code !== "string") return null;
-  return DENIAL_CODES.has(rec.code) ? (rec.code as ToolGateDenialCode) : null;
+  return Object.hasOwn(DENIAL_FORMATTERS, rec.code) ? (rec.code as ToolGateDenialCode) : null;
 }
 
-export interface ToolGateContext {
-  runId: string;
-  threadId: string;
+interface SharedToolPolicyOptions {
   trustLevel?: TrustLevel | undefined;
-  sessionKind?: SessionKind | undefined;
   agentType?: AgentType | undefined;
   workflowRunId?: string | null | undefined;
   writeScope?: readonly string[] | null | undefined;
-  topicId?: string | undefined;
   actorTopicId?: string | null | undefined;
   capabilityRegistry?: TopicCapabilityRegistry | undefined;
+  policyView?: ToolPolicyRegistryView | undefined;
   resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
-  maxDelegatedMutations?: number | undefined;
-  maxIdenticalErrorStreak?: number | undefined;
   sandboxMode?: SnapshotSandboxMode | undefined;
   callerDepth?: number | undefined;
   allowedPacks?: readonly CapabilityPackId[] | null | undefined;
   onDecisionLog?: ((jsonLine: string) => void) | undefined;
 }
 
-export interface RoleToolPolicyInput {
+export interface ToolGateContext extends SharedToolPolicyOptions {
+  runId: string;
+  threadId: string;
+  sessionKind?: SessionKind | undefined;
+  topicId?: string | undefined;
+  maxDelegatedMutations?: number | undefined;
+  maxIdenticalErrorStreak?: number | undefined;
+}
+
+export interface RoleToolPolicyInput extends SharedToolPolicyOptions {
   sessionKind: SessionKind;
   toolName: string;
   args: unknown;
-  agentType?: AgentType | undefined;
-  workflowRunId?: string | null | undefined;
-  writeScope?: readonly string[] | null | undefined;
-  trustLevel?: TrustLevel | undefined;
-  actorTopicId?: string | null | undefined;
-  capabilityRegistry?: TopicCapabilityRegistry | undefined;
-  resolveTargetTopicId?: ((toolName: string, args: unknown) => string | undefined) | undefined;
-  sandboxMode?: SnapshotSandboxMode | undefined;
-  callerDepth?: number | undefined;
-  allowedPacks?: readonly CapabilityPackId[] | null | undefined;
-  onDecisionLog?: ((jsonLine: string) => void) | undefined;
 }
 
 export type RoleToolPolicyDecision =
@@ -171,7 +148,7 @@ function asArgsRecord(args: unknown): Record<string, unknown> | null {
 }
 
 function evaluateAgentTypeAndWorkflowPolicy(
-  meta: ToolCatalogEntry | undefined,
+  meta: ToolDescriptor | undefined,
   args: unknown,
   agentType: AgentType | undefined,
   workflowRunId: string | null | undefined,
@@ -220,35 +197,25 @@ function evaluateAgentTypeAndWorkflowPolicy(
 
 function evaluateDelegatedTrustPolicy(
   sessionKind: SessionKind,
-  toolName: string,
+  meta: ToolDescriptor | undefined,
   args: unknown,
   actorTopicId: string | null,
 ): RoleToolPolicyDecision {
-  const meta = getToolCatalogEntry(toolName);
   const policy = meta?.delegatedPolicy ?? "allow";
-  if (policy === "forbid") {
-    return {
-      allowed: false,
-      code: "delegated_trust_forbidden",
-      detail: `${sessionKind} delegated run`,
-    };
-  }
+  const denyDelegated = (detail: string): RoleToolPolicyDecision => ({
+    allowed: false,
+    code: "delegated_trust_forbidden",
+    detail,
+  });
+  if (policy === "forbid") return denyDelegated(`${sessionKind} delegated run`);
   const rec = asArgsRecord(args);
   if (policy === "list_action_only" && rec?.action !== "list") {
-    return {
-      allowed: false,
-      code: "delegated_trust_forbidden",
-      detail: `schedule action=${String(rec?.action ?? "mutate")}`,
-    };
+    return denyDelegated(`schedule action=${String(rec?.action ?? "mutate")}`);
   }
   if (policy === "topic_scope_only") {
     const targetTopic = extractTopicIdFromArgs(args) ?? actorTopicId;
     if (rec?.scope === "global" || (!rec?.scope && !targetTopic)) {
-      return {
-        allowed: false,
-        code: "delegated_trust_forbidden",
-        detail: "global memory mutation requires human trust",
-      };
+      return denyDelegated("global memory mutation requires human trust");
     }
   }
   return { allowed: true };
@@ -256,13 +223,13 @@ function evaluateDelegatedTrustPolicy(
 
 function evaluateWorkerToolPolicy(
   toolName: string,
+  meta: ToolDescriptor | undefined,
   args: unknown,
   actorTopicId: string | null,
   capabilityRegistry?: TopicCapabilityRegistry,
   resolveTargetTopicId?: (toolName: string, args: unknown) => string | undefined,
   allowedPacks?: readonly CapabilityPackId[] | null,
 ): RoleToolPolicyDecision {
-  const meta = getToolCatalogEntry(toolName);
   if (meta?.controlPlaneGroup === "control") {
     return { allowed: false, code: "worker_control_tool_forbidden" };
   }
@@ -329,17 +296,24 @@ function evaluateWorkerToolPolicy(
 
 function evaluateSandboxAndDepthPolicy(
   toolName: string,
+  meta: ToolDescriptor | undefined,
+  policyView: ToolPolicyRegistryView | undefined,
   sandboxMode: SnapshotSandboxMode | undefined,
   callerDepth: number | undefined,
 ): RoleToolPolicyDecision {
-  if (callerDepth !== undefined && !isToolAllowedAtDepth(toolName, callerDepth)) {
-    return {
-      allowed: false,
-      code: "caller_depth_forbidden",
-      detail: `depth=${callerDepth}`,
-    };
+  if (callerDepth !== undefined) {
+    const depthOk = policyView
+      ? policyView.isAllowedAtDepth(toolName, callerDepth)
+      : Number.isInteger(callerDepth) && callerDepth >= 0 && callerDepth <= MAX_CALLER_DEPTH;
+    if (!depthOk) {
+      return {
+        allowed: false,
+        code: "caller_depth_forbidden",
+        detail: `depth=${callerDepth}`,
+      };
+    }
   }
-  if (sandboxMode === "readonly_shared" && getToolCatalogEntry(toolName)?.risk === "write") {
+  if (sandboxMode === "readonly_shared" && meta?.risk === "write") {
     return {
       allowed: false,
       code: "readonly_sandbox_write_forbidden",
@@ -352,7 +326,8 @@ function evaluateSandboxAndDepthPolicy(
 export const RoleToolPolicy = Object.freeze({
   evaluate(input: RoleToolPolicyInput): RoleToolPolicyDecision {
     const actorTopicId = input.actorTopicId || null;
-    const meta = getToolCatalogEntry(input.toolName);
+    const policyView = input.policyView ?? input.capabilityRegistry?.policyView;
+    const meta = policyView?.get(input.toolName);
     const baseDecision =
       input.sessionKind === "secretary"
         ? meta?.controlPlaneGroup !== undefined
@@ -360,6 +335,7 @@ export const RoleToolPolicy = Object.freeze({
           : ({ allowed: false, code: "secretary_tool_forbidden" } as const)
         : evaluateWorkerToolPolicy(
             input.toolName,
+            meta,
             input.args,
             actorTopicId,
             input.capabilityRegistry,
@@ -386,17 +362,14 @@ export const RoleToolPolicy = Object.freeze({
     }
     const constraintDecision = evaluateSandboxAndDepthPolicy(
       input.toolName,
+      meta,
+      policyView,
       input.sandboxMode,
       input.callerDepth,
     );
     if (!constraintDecision.allowed) return constraintDecision;
     if (input.trustLevel === "delegated") {
-      return evaluateDelegatedTrustPolicy(
-        input.sessionKind,
-        input.toolName,
-        input.args,
-        actorTopicId,
-      );
+      return evaluateDelegatedTrustPolicy(input.sessionKind, meta, input.args, actorTopicId);
     }
     return baseDecision;
   },
@@ -456,8 +429,7 @@ export function computeToolErrorFingerprint(result: unknown): string {
   return createHash("sha256").update(stableJson(normalized)).digest("hex").slice(0, 16);
 }
 
-function countsTowardMutationQuota(toolName: string, risk: ToolRisk): boolean {
-  const meta = getToolCatalogEntry(toolName);
+function countsTowardMutationQuota(meta: ToolDescriptor | undefined, risk: ToolRisk): boolean {
   if (meta?.idempotentSessionState === true || meta?.scriptExecution === true) return false;
   if (risk === "control") return true;
   if (risk === "write") {
@@ -467,6 +439,7 @@ function countsTowardMutationQuota(toolName: string, risk: ToolRisk): boolean {
 }
 
 export function createToolGate(context: ToolGateContext): ToolGate {
+  const policyView = context.policyView ?? context.capabilityRegistry?.policyView;
   const trustLevel: TrustLevel = context.trustLevel ?? "human";
   const actorTopicId = context.actorTopicId ?? context.topicId ?? null;
   const sessionKind: SessionKind = context.sessionKind ?? "coworker";
@@ -532,6 +505,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       const digest = createHash("sha256").update(stableJson(args)).digest("hex").slice(0, 16);
       const idempotencyKey = `${context.runId}:${toolName}:${digest}`;
 
+      const meta = policyView?.get(toolName);
       const policyDecision = RoleToolPolicy.evaluate({
         sessionKind,
         toolName,
@@ -542,6 +516,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
         trustLevel,
         actorTopicId,
         capabilityRegistry: context.capabilityRegistry,
+        policyView,
         resolveTargetTopicId: context.resolveTargetTopicId,
         sandboxMode: context.sandboxMode,
         callerDepth: context.callerDepth,
@@ -550,7 +525,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       if (!policyDecision.allowed) {
         return deny(toolName, risk, policyDecision.code, idempotencyKey, policyDecision.detail);
       }
-      const isIdempotentState = getToolCatalogEntry(toolName)?.idempotentSessionState === true;
+      const isIdempotentState = meta?.idempotentSessionState === true;
       if (context.sandboxMode === "readonly_shared" && risk === "write") {
         return deny(
           toolName,
@@ -578,7 +553,7 @@ export function createToolGate(context: ToolGateContext): ToolGate {
       }
       if (
         trustLevel === "delegated" &&
-        countsTowardMutationQuota(toolName, risk) &&
+        countsTowardMutationQuota(meta, risk) &&
         recordedMutationCount >= maxDelegatedMutations
       ) {
         return deny(
@@ -595,11 +570,12 @@ export function createToolGate(context: ToolGateContext): ToolGate {
     },
     recordSuccess(toolName: string, risk: ToolRisk, idempotencyKey: string): void {
       lastErrorTuple = null;
-      if (getToolCatalogEntry(toolName)?.idempotentSessionState === true) return;
+      const meta = policyView?.get(toolName);
+      if (meta?.idempotentSessionState === true) return;
       if (risk === "control") {
         succeededControlKeys.add(idempotencyKey);
       }
-      if (countsTowardMutationQuota(toolName, risk)) {
+      if (countsTowardMutationQuota(meta, risk)) {
         recordedMutationCount += 1;
       }
     },

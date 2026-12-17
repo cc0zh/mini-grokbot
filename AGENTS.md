@@ -14,7 +14,7 @@
 ## 7-Plane 核心架构与测试卫生红线
 
 - **加字段 / HTTP / SSE 契约**：先改 `src/contracts/`（Zod Schema + 类型 + `httpEndpoints` / `deskSseEvents`，由 `tsconfig.contracts.json` 与 `biome.json` 强制保持零 `node:*` / `Buffer` / `process` 依赖），再同步 `src/state/db.ts`（`STRICT` 表约束与 `src/state/db.test.ts` 内存往返快测）。
-- **加工具与角色权限**：在单一事实源 `src/contracts/tool-catalog.ts` 登记元数据，并在 `src/contracts/tool-handler-ports.ts`（`TOOL_PARAM_SCHEMAS` 自动派生 JSON Schema 与 `TypedToolHandlerMap`）声明入参 → `src/runtime/tools.ts`（`TOOL_REGISTRY` 1:1 绑定）→ `src/orchestration/role-tool-bindings.ts`。全仓严禁恢复 `src/contracts/index.ts` Barrel（`NO_CONTRACTS_BARREL`）；`src/governance/` 与 `src/orchestration/` 全目录及核心支撑模块严禁硬编码具体工具名（`[TOOL_CATALOG_SSOT]`），核心引擎严禁角色字面量（`[ROLE_COLORBLIND_ENGINE]`）。
+- **加工具与角色权限**：按单文件内聚约定新建 `src/runtime/tools/<kebab>.ts`（基于 `defineTool` / `defineHandlerTool` 内聚 `ToolDescriptor`、Zod 入参 Schema 与执行逻辑），在 `src/contracts/driver-port.ts`（`ToolHandlerInputMap`）补齐处理器端口并在 `src/orchestration/role-tool-bindings.ts` 接线，最后登记至唯一装配点 `src/runtime/tools/registry.ts`（仅允许被 `src/transport/service.ts` 与 `registry.formal.test.ts` 导入，严禁测试夹具或业务模块反向依赖 `registry.ts` 制造耦合漏斗）。全仓严禁恢复 `src/contracts/index.ts` Barrel（`NO_CONTRACTS_BARREL`），核心引擎严禁角色字面量（`[ROLE_COLORBLIND_ENGINE]`）。
 - **状态落 SQLite、受控外部抓取、生命周期扇入与事务后副作用红线**：
   - 所有 SQL 写入严格收敛在 `src/state/`，单表唯一写者（`[SQL_WRITE_FANIN]`），禁 JSON 读改写循环（`[NO_JSON_STATE_MUTATION]`）；`orchestration` 仅经 `DeskStore` 门面访问数据库（`[STATE_ENCAPSULATION]`）。
   - 服务端/运行时出站 HTTP 请求统一经 `src/runtime/web-fetch-guard.ts` 的 `guardedWebFetch` 执行 DNS/私网/回环/重定向 SSRF 校验，严禁裸调 `fetch` / `globalThis.fetch`（`NO_BARE_FETCH`）。

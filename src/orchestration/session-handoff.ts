@@ -6,7 +6,7 @@ import {
 } from "../contracts/domain.js";
 import type { ToolReceiptReplayRow } from "../contracts/receipt-schemas.js";
 import type { SessionKind } from "../contracts/session-state.js";
-import { FILE_TARGET_TOOL_SET, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { isFileTargetTool, isTreeHashExecTool } from "../contracts/tool-spec.js";
 import type { SessionHandoffResult } from "../contracts/workspace-schemas.js";
 import { CompactionPolicy } from "../governance/content-policies.js";
 import { AttentionPolicy, DispatchPolicy } from "../governance/execution-policies.js";
@@ -61,7 +61,7 @@ function extractWorkspaceReceiptAnchors(receipts: readonly ToolReceiptReplayRow[
   const modifiedFiles: string[] = [];
   const relevantReceipts: ToolReceiptReplayRow[] = [];
   for (const rec of receipts) {
-    const isFileTool = FILE_TARGET_TOOL_SET.has(rec.toolName);
+    const isFileTool = isFileTargetTool(rec.toolName);
     if (
       rec.ok &&
       isFileTool &&
@@ -75,7 +75,7 @@ function extractWorkspaceReceiptAnchors(receipts: readonly ToolReceiptReplayRow[
     if (rec.ok && isWrite && rec.targetPath.length > 0 && !modifiedFiles.includes(rec.targetPath)) {
       modifiedFiles.push(rec.targetPath);
     }
-    if (!rec.ok || isWrite || TREE_HASH_EXEC_TOOL_SET.has(rec.toolName)) {
+    if (!rec.ok || isWrite || isTreeHashExecTool(rec.toolName)) {
       relevantReceipts.push(rec);
     }
   }

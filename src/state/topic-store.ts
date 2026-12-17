@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { CAPABILITY_PACK_IDS, type CapabilityPackId } from "../contracts/agent-primitives.js";
 import {
   type AttentionCreateInput,
   type AttentionItem,
@@ -13,7 +14,6 @@ import {
   type Topic,
   topicSchema,
 } from "../contracts/domain.js";
-import { CAPABILITY_PACK_IDS, type CapabilityPackId } from "../contracts/tool-catalog.js";
 import { seedInitialTopicMemory } from "./memory.js";
 import { attentionFromRow, nowIso, scheduleFromRow, topicFromRow } from "./row-mappers.js";
 import { encodeText, stmt } from "./sql-primitives.js";

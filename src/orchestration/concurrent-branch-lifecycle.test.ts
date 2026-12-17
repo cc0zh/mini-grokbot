@@ -11,13 +11,15 @@ import type {
 import type { WorkflowRunSummary } from "../contracts/workflow-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
 import { buildSituationXml } from "../runtime/desk-prompt-parts.js";
-import {
-  type ProjectToolRuntimeContext,
-  runEditProjectFileTool,
-  runListProjectFilesTool,
-  runReadProjectFileTool,
-  runWriteProjectFileTool,
-} from "../runtime/project-tools.js";
+import { TEST_DEFINED_TOOLS } from "../runtime/tool-test-fixture.js";
+import type { ProjectToolRuntimeContext } from "../runtime/tools/define-tool.js";
+
+const fxTool = (id: string) => {
+  const found = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === id);
+  if (!found) throw new Error(`Missing fixture tool: ${id}`);
+  return found;
+};
+
 import { prepareCheckpointDiffAssets } from "../state/checkpoints.js";
 import { openDatabase } from "../state/db.js";
 import {
@@ -29,7 +31,13 @@ import {
 } from "../state/workspace-fs.js";
 import { selectTopicWorkflowSummaries } from "./desk-actions.js";
 import { DeskCoordinator } from "./desk-coordinator.js";
-import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
+import { createCoworkerSessionOp, rewindCheckpointOp } from "./project-operations.js";
+import {
+  promoteSnapshotOp,
+  refreshSnapshotStateOp,
+  resolveSnapshotExecutionDir,
+} from "./snapshot-operations.js";
+import { dispatchWorkflowOp, promoteWorkflowBranchOp } from "./workflow-runner.js";
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -217,7 +225,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
         }),
       );
 
-      const dispatched = desk.dispatchWorkflow({
+      const dispatched = dispatchWorkflowOp(desk.ctx, {
         topicId: topic.id,
         presetId: "arena-compare",
         title: "并发候选简历对比",
@@ -247,7 +255,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       );
 
       // Rewind main workspace back to checkpoint #2!
-      const rewound = desk.rewindCheckpoint(cp2.id);
+      const rewound = rewindCheckpointOp(desk.ctx, cp2.id);
       expect(rewound.status).toBe(200);
       expect(existsSync(path.join(ws, "fusion.md"))).toBe(false);
       expect(readFileSync(resumeFile, "utf8")).toBe("# V2 main\n");
@@ -270,7 +278,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       for (const br of afterRewind?.branches ?? []) {
         desk.store.dropSnapshotSubtreeInTx(br.snapshotId);
       }
-      expect(desk.rewindCheckpoint(cp1.id).status).toBe(200);
+      expect(rewindCheckpointOp(desk.ctx, cp1.id).status).toBe(200);
       expect(desk.store.workflows.getSummaryById(wfId)?.status).toBe("cancelled");
       const remainingOpen = desk.store
         .listAttentionItems({ status: "open", topicId: topic.id })
@@ -333,7 +341,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
         capabilityPackIds: ["project_fs", "project_exec"],
       });
 
-      const dispatched = desk.dispatchWorkflow({
+      const dispatched = dispatchWorkflowOp(desk.ctx, {
         topicId: topic.id,
         presetId: "arena-compare",
         title: "漂移容忍测试",
@@ -361,7 +369,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       writeFileSync(path.join(ws, "resume.md"), "main-drifted-edit\n", "utf8");
       writeFileSync(path.join(ws, "unrelated-notes.md"), "keep-me\n", "utf8");
 
-      expect(desk.promoteSnapshot({ snapshotId: branch1.snapshotId })).toEqual({
+      expect(promoteSnapshotOp(desk.ctx, { snapshotId: branch1.snapshotId })).toEqual({
         ok: false,
         code: "invalid_snapshot_status",
       });
@@ -378,7 +386,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       // Strict automated promotion on branch_2 detects live_workspace_drift,
       // while human promoteWorkflowBranch (adopt_branch_tree) succeeds, preserves unrelated-notes.md,
       // and creates an automatic rewind_backup checkpoint of main-drifted-edit!
-      const strictRes = desk.promoteSnapshot({
+      const strictRes = promoteSnapshotOp(desk.ctx, {
         snapshotId: branch2.snapshotId,
         strategy: "strict_patch",
       });
@@ -387,7 +395,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
         expect(strictRes.code).toBe("snapshot_conflict");
       }
 
-      const humanPromo = desk.promoteWorkflowBranch({
+      const humanPromo = promoteWorkflowBranchOp(desk.ctx, {
         workflowRunId: wf.id,
         branchKey: "branch_2",
       });
@@ -401,7 +409,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
 
       // Rewinding to backupCheckpointId restores the drifted main-workspace edit cleanly!
       const backupId = humanPromo.data.backupCheckpointId as string;
-      expect(desk.rewindCheckpoint(backupId).status).toBe(200);
+      expect(rewindCheckpointOp(desk.ctx, backupId).status).toBe(200);
       expect(readFileSync(path.join(ws, "resume.md"), "utf8")).toBe("main-drifted-edit\n");
       expect(existsSync(path.join(ws, "highlights.md"))).toBe(false);
       expect(readFileSync(path.join(ws, "unrelated-notes.md"), "utf8")).toBe("keep-me\n");
@@ -466,7 +474,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
           };
 
           // Seed main-workspace freshness receipt for doc.md ("base-v0\n")
-          const mainRead = await runReadProjectFileTool(toolCtx, { path: "doc.md" });
+          const mainRead = await fxTool("read_project_file").execute(toolCtx, { path: "doc.md" });
           desk.store.receipts.recordTurnExecutions({
             threadId: req.threadId,
             runId: req.runId,
@@ -485,17 +493,19 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
             ],
           });
 
-          const listSnapRes = await runListProjectFilesTool(toolCtx, { snapshotId: snapBId });
+          const listSnapRes = await fxTool("list_project_files").execute(toolCtx, {
+            snapshotId: snapBId,
+          });
           coworkerCrossBranchList = listSnapRes.details;
 
-          const readSnapOnly = await runReadProjectFileTool(toolCtx, {
+          const readSnapOnly = await fxTool("read_project_file").execute(toolCtx, {
             path: "b-only.md",
             snapshotId: snapBId,
           });
           coworkerCrossBranchRead = readSnapOnly.details;
 
           // Cross-branch read of doc.md (which has "gen1-B\n" in snapshot B!)
-          const readSnapDoc = await runReadProjectFileTool(toolCtx, {
+          const readSnapDoc = await fxTool("read_project_file").execute(toolCtx, {
             path: "doc.md",
             snapshotId: snapBId,
           });
@@ -520,13 +530,16 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
           try {
             // Freshness check on main-workspace doc.md MUST remain ok (not poisoned by snapshot B's read)!
             expect(toolSpec.checkFileWriteFreshness?.("doc.md")).toEqual({ ok: true });
-            const editRes = await runEditProjectFileTool(toolCtx, {
+            const editRes = await fxTool("edit_project_file").execute(toolCtx, {
               path: "doc.md",
               oldText: "base-v0",
               newText: "base-v0-checked",
             });
             expect(editRes.isError).toBe(false);
-            await runWriteProjectFileTool(toolCtx, { path: "doc.md", content: "base-v0\n" });
+            await fxTool("write_project_file").execute(toolCtx, {
+              path: "doc.md",
+              content: "base-v0\n",
+            });
             resolveFuseTurn?.();
             return makeOkResult("融合审阅完成");
           } catch (err) {
@@ -579,7 +592,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       });
 
       // Generation 1: A & B
-      const gen1Res = desk.dispatchWorkflow({
+      const gen1Res = dispatchWorkflowOp(desk.ctx, {
         topicId: topic.id,
         presetId: "arena-compare",
         title: "第一代赛马",
@@ -614,7 +627,10 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       expect(situationXml.xml).toContain("b-only.md");
 
       // Cross-branch read from a main-workspace coworker ("B + D 融合")
-      const sessionCreated = desk.createCoworkerSession({ topicId: topic.id, name: "融合执行者" });
+      const sessionCreated = createCoworkerSessionOp(desk.ctx, {
+        topicId: topic.id,
+        name: "融合执行者",
+      });
       if (sessionCreated.status !== 201) throw new Error("createCoworkerSession failed");
       const coworkerId = sessionCreated.data.id;
       await desk.sendMessage(coworkerId, {
@@ -636,7 +652,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
 
       // Generation 2: Derive B1 & B2 from Branch B (without promoting B to main workspace!)
       expect(existsSync(path.join(ws, "b-only.md"))).toBe(false);
-      const gen2Res = desk.dispatchWorkflow({
+      const gen2Res = dispatchWorkflowOp(desk.ctx, {
         topicId: topic.id,
         baseSnapshotId: branchB.snapshotId,
         presetId: "arena-compare",
@@ -680,7 +696,7 @@ describe("concurrent candidate branches, cross-branch reads, drift promotion & m
       }
 
       // Promoting B2 applies cumulative (main -> B -> B2) files AND settles both wf2 and parent wf1!
-      const promoB2 = desk.promoteWorkflowBranch({
+      const promoB2 = promoteWorkflowBranchOp(desk.ctx, {
         workflowRunId: wf2.id,
         branchKey: "branch_2",
       });

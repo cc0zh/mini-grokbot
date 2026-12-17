@@ -1,3 +1,4 @@
+import { MAX_ACTIVE_COWORKERS } from "../contracts/agent-primitives.js";
 import {
   DESK_UPDATES_CLOSE_TAG,
   DESK_UPDATES_OPEN_TAG,
@@ -10,7 +11,6 @@ import {
 import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
 import type { MemoryItem, MemorySummaryItem } from "../contracts/memory-schemas.js";
 import type { StaleReadNotice } from "../contracts/receipt-schemas.js";
-import { MAX_ACTIVE_COWORKERS } from "../contracts/tool-catalog.js";
 import { MemoryPolicy } from "../governance/memory-policy.js";
 
 export { escapeXmlAttr, wrapUntrustedContent };

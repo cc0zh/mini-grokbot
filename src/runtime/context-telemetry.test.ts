@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { deskContextTelemetrySchema } from "../contracts/workspace-schemas.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { collectSessionContextData } from "../orchestration/context-snapshot.js";
 import { openDatabase } from "../state/db.js";
 import { DeskStore } from "../state/desk-store.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
+import { TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
 
 describe("context-telemetry additive budget & role breakdown invariants", () => {
   it("enforces 128k token conservation, peers=0 toggle, secretary 15+2 toolset, scoped topic rules, worker cachedPrefixTokens, subagents XML breakdown, and peerSessions", () => {
@@ -17,8 +18,9 @@ describe("context-telemetry additive budget & role breakdown invariants", () => 
         OPENAI_MODEL: "telemetry-fixture-model",
         OPENAI_CONTEXT_WINDOW: "128000",
       };
-      const capabilityRegistry = createTopicCapabilityRegistry((tid) =>
-        store.getTopicCapabilityPackIds(tid),
+      const capabilityRegistry = createTopicCapabilityRegistry(
+        (tid) => store.getTopicCapabilityPackIds(tid),
+        TEST_TOOL_POLICY_VIEW,
       );
 
       // 1. Turn-0 secretary telemetry invariants & tool counts

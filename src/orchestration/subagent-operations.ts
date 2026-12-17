@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import {
+  type AgentType,
+  type CapabilityPackId,
+  TESTER_DEFAULT_WRITE_SCOPE,
+} from "../contracts/agent-primitives.js";
 import type {
   DeskQueuedUpdate,
   EpochFenceToken,
@@ -6,11 +11,6 @@ import type {
   WorkerSession,
 } from "../contracts/domain.js";
 import type { SpawnSubagentInput, SpawnSubagentResult } from "../contracts/receipt-schemas.js";
-import {
-  type AgentType,
-  type CapabilityPackId,
-  TESTER_DEFAULT_WRITE_SCOPE,
-} from "../contracts/tool-catalog.js";
 import type { WorkflowVerifyGatePredicate } from "../contracts/workflow-schemas.js";
 import type { SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { canonicalizeExecArgv, parseShellFreeArgv } from "../governance/exec-argv.js";

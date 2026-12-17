@@ -24,7 +24,6 @@
   "exclude": [
     "src/orchestration/**/*.test.ts",
     "src/orchestration/**/*.spec.ts",
-    "src/orchestration/driver-test-fixture.ts",
-    "src/orchestration/narrow-runtime-fixture.ts"
+    "src/orchestration/*-fixture.ts"
   ]
 }

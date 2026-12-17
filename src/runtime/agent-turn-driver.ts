@@ -18,7 +18,7 @@ import type {
   ObservedScriptRun,
   ToolExecutionCapture,
 } from "../contracts/receipt-schemas.js";
-import { SECRETARY_TOOL_SET } from "../contracts/tool-catalog.js";
+
 import type { ExternalTapeResolver, TurnTraceCollector } from "../contracts/trace-schemas.js";
 import type { WorkspaceToolHooks } from "../contracts/workspace-port.js";
 import type {
@@ -42,9 +42,9 @@ import { runSessionLoop } from "./session-loop.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
+  type DefinedTool,
   type ToolContext,
-  toolRisk,
-} from "./tools.js";
+} from "./tools/define-tool.js";
 import {
   createUsageAccumulator,
   enrichSingleToolExecution,
@@ -177,6 +177,20 @@ function buildWorkspaceToolContext(
   const unbound = { ok: false, code: "workspace_not_bound" };
   const stale = { ok: false, code: "stale_epoch" };
   const isTurnStale = () => signal.aborted || (livenessCheck !== undefined && !livenessCheck());
+  const guardFileMutation = (relPath: string) => {
+    if (isTurnStale()) return stale;
+    const f = checkFileWriteFreshness?.(relPath);
+    return f && !f.ok
+      ? {
+          ok: false,
+          code: f.code,
+          path: f.path,
+          reason: f.reason,
+          receiptId: f.receiptId,
+          error: f.message,
+        }
+      : null;
+  };
   return {
     executionRootDir,
     ...(readonlyMounts ? { readonlyMounts } : {}),
@@ -191,18 +205,8 @@ function buildWorkspaceToolContext(
           })
         : unbound,
     writeProjectFile: (relPath, content) => {
-      if (isTurnStale()) return stale;
-      const fresh = checkFileWriteFreshness?.(relPath);
-      if (fresh && !fresh.ok) {
-        return {
-          ok: false,
-          code: fresh.code,
-          path: fresh.path,
-          reason: fresh.reason,
-          receiptId: fresh.receiptId,
-          error: fresh.message,
-        };
-      }
+      const blocked = guardFileMutation(relPath);
+      if (blocked) return blocked;
       const res = workspaceHooks
         ? workspaceHooks.writeProjectFile(topicId, executionRootDir, relPath, content)
         : unbound;
@@ -210,18 +214,8 @@ function buildWorkspaceToolContext(
       return res;
     },
     editProjectFile: (editInput) => {
-      if (isTurnStale()) return stale;
-      const fresh = checkFileWriteFreshness?.(editInput.path);
-      if (fresh && !fresh.ok) {
-        return {
-          ok: false,
-          code: fresh.code,
-          path: fresh.path,
-          reason: fresh.reason,
-          receiptId: fresh.receiptId,
-          error: fresh.message,
-        };
-      }
+      const blocked = guardFileMutation(editInput.path);
+      if (blocked) return blocked;
       const res = workspaceHooks?.editProjectFile
         ? workspaceHooks.editProjectFile(topicId, executionRootDir, editInput)
         : unbound;
@@ -276,6 +270,7 @@ function buildWorkspaceToolContext(
 function bindGatedTurnTools(params: {
   request: AgentTurnExecutionRequest;
   toolSpec: TurnToolBindingSpec;
+  definedTools: readonly DefinedTool[];
   capabilityRegistry: TopicCapabilityRegistry;
   webProvider: WebCapabilityProvider;
   workspaceHooks: WorkspaceToolHooks | undefined;
@@ -290,6 +285,7 @@ function bindGatedTurnTools(params: {
   const {
     request,
     toolSpec,
+    definedTools,
     capabilityRegistry,
     webProvider,
     workspaceHooks,
@@ -297,6 +293,8 @@ function bindGatedTurnTools(params: {
     externalTape,
     supportsVision,
   } = params;
+  const policyView = capabilityRegistry.policyView;
+  const riskOf = (name: string) => policyView.get(name)?.risk ?? "write";
   if (toolSpec.plane === "control") {
     const gate = createToolGate({
       runId: request.runId,
@@ -304,15 +302,16 @@ function bindGatedTurnTools(params: {
       trustLevel: request.trustLevel,
       sessionKind: toolSpec.sessionKind,
       actorTopicId: toolSpec.actorTopicId,
+      policyView,
       onDecisionLog: (line) => console.log(line),
     });
-    const bound = bindSecretaryTools({
+    const bound = bindSecretaryTools(definedTools, {
       toolHandlers: toolSpec.toolHandlers,
     });
     return {
-      tools: wrapToolsWithGate(bound, gate, toolRisk),
+      tools: wrapToolsWithGate(bound, gate, riskOf),
       gate,
-      allowedToolNames: SECRETARY_TOOL_SET,
+      allowedToolNames: policyView.secretaryToolSet,
     };
   }
 
@@ -386,12 +385,13 @@ function bindGatedTurnTools(params: {
     ...(toolSpec.onExecEnd ? { onExecEnd: () => toolSpec.onExecEnd?.() } : {}),
   };
   const bound = bindWorkerToolsForTopic(
+    definedTools,
     toolSpec.topic.id,
     capabilityRegistry,
     dataContext,
     toolOptions,
   );
-  return { tools: wrapToolsWithGate(bound, gate, toolRisk), gate };
+  return { tools: wrapToolsWithGate(bound, gate, riskOf), gate };
 }
 
 function assembleEnvelopeForSpec(params: {
@@ -474,6 +474,7 @@ function assembleEnvelopeForSpec(params: {
 export function createAgentTurnDriver({
   env,
   capabilityRegistry,
+  tools: definedTools = [],
   workspaceHooks,
   attachmentCas,
   externalTape,
@@ -481,6 +482,7 @@ export function createAgentTurnDriver({
 }: {
   env: NodeJS.ProcessEnv;
   capabilityRegistry: TopicCapabilityRegistry;
+  tools?: readonly DefinedTool[] | undefined;
   workspaceHooks?: WorkspaceToolHooks;
   attachmentCas?: VisionHydrationOptions["attachmentCas"];
   externalTape?: ExternalTapeResolver;
@@ -636,6 +638,7 @@ export function createAgentTurnDriver({
       const { tools, gate, allowedToolNames } = bindGatedTurnTools({
         request,
         toolSpec: request.toolSpec,
+        definedTools,
         capabilityRegistry,
         webProvider,
         workspaceHooks,
@@ -673,6 +676,7 @@ export function createAgentTurnDriver({
         vision,
         tools,
         gate,
+        policyView: capabilityRegistry.policyView,
         allowedToolNames,
         sessionId: assembled.sessionId,
         signal: request.signal,

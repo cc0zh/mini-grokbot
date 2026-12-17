@@ -9,12 +9,12 @@ import {
   workerReceiptSchema,
   wrapUntrustedContent,
 } from "./domain.js";
-import { SECRETARY_TOOL_IDS } from "./tool-catalog.js";
 import {
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
   truncateToolOutputText,
 } from "./tool-output.js";
+import { createToolPolicyRegistryView } from "./tool-spec.js";
 import { normalizeWorkspaceRelPath } from "./workspace-path.js";
 import { diffManifests, type WorkspaceManifest } from "./workspace-schemas.js";
 
@@ -252,27 +252,37 @@ describe("contracts/domain & tool-output & manifest diff invariants", () => {
     }
   });
 
-  it("locks exact 17 control-plane SECRETARY_TOOL_IDS (excluding memory_upsert), strict workerReceiptSchema boundaries, and legacy stages rejection", () => {
-    expect([...SECRETARY_TOOL_IDS]).toEqual([
-      "create_topic",
-      "dispatch_worker",
-      "dispatch_workflow",
-      "cancel_workflow",
-      "resume_workflow",
-      "steer_worker",
-      "stop_worker",
-      "dismiss_coworker",
-      "get_worker_receipt",
-      "session_stats",
-      "session_activity",
-      "session_read",
-      "inspect_receipt",
-      "reply_worker_ask",
-      "manage_schedule",
-      "list_topics",
-      "memory_search",
+  it("derives frozen control/worker tool sets via createToolPolicyRegistryView, strict workerReceiptSchema boundaries, and legacy stages rejection", () => {
+    const view = createToolPolicyRegistryView([
+      {
+        id: "dispatch_worker",
+        label: "派发",
+        progressPhrase: "派发",
+        risk: "control",
+        controlPlaneGroup: "control",
+      },
+      {
+        id: "memory_search",
+        label: "检索",
+        progressPhrase: "检索",
+        risk: "read",
+        controlPlaneGroup: "shared",
+        capabilityPack: "topic_memory",
+      },
+      {
+        id: "ask",
+        label: "提问",
+        progressPhrase: "提问",
+        risk: "control",
+        workerBuiltIn: true,
+        maxCallerDepth: 1,
+      },
     ]);
-    expect((SECRETARY_TOOL_IDS as readonly string[]).includes("memory_upsert")).toBe(false);
+    expect([...view.secretaryControlToolIds]).toEqual(["dispatch_worker"]);
+    expect([...view.secretaryToolIds]).toEqual(["dispatch_worker", "memory_search"]);
+    expect([...view.workerToolIds]).toEqual(["memory_search", "ask"]);
+    expect(view.isAllowedAtDepth("ask", 1)).toBe(true);
+    expect(view.isAllowedAtDepth("ask", 2)).toBe(false);
 
     expect(() =>
       workerReceiptSchema.parse({

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { WorkerReceipt } from "../contracts/domain.js";
-import { TOOL_CATALOG, TREE_HASH_EXEC_TOOL_SET } from "../contracts/tool-catalog.js";
+import { DEFAULT_TREE_HASH_EXEC_TOOL_ID } from "../contracts/tool-spec.js";
 import type { WorkflowVerifyGatePredicate } from "../contracts/workflow-schemas.js";
 import type { CowReadonlyMount, SnapshotRecord } from "../contracts/workspace-schemas.js";
 import { SnapshotMergePolicy } from "../governance/snapshot-policy.js";
@@ -9,7 +9,7 @@ import { resolveVerifiedCowSandboxMounts } from "../state/workspace-cow-sandbox.
 import type { DeskRuntimeContext } from "./desk-types.js";
 import { refreshSnapshotStateOp, resolveSnapshotExecutionDir } from "./snapshot-operations.js";
 
-const EXEC_TOOL_NAME = [...TREE_HASH_EXEC_TOOL_SET][0] ?? TOOL_CATALOG.run_project_script.id;
+const EXEC_TOOL_NAME = DEFAULT_TREE_HASH_EXEC_TOOL_ID;
 const MAX_VERIFY_STREAM_CHARS = 8_000;
 
 export interface KeyedAsyncMutex {

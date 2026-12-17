@@ -4,17 +4,16 @@ import {
   type Topic,
   type WorkerSession,
 } from "../contracts/domain.js";
-import type { DataTurnRuntimeHooks } from "../contracts/driver-port.js";
+import type {
+  DataTurnRuntimeHooks,
+  NormalizedDispatchWorkerInput,
+  TypedToolHandlerMap,
+} from "../contracts/driver-port.js";
 import type {
   DispatchedWorkerRecord,
   EmpiricalTurnEvidence,
 } from "../contracts/receipt-schemas.js";
 import type { FrozenSkillCatalog } from "../contracts/skill-schemas.js";
-import { TOOL_CATALOG } from "../contracts/tool-catalog.js";
-import type {
-  NormalizedDispatchWorkerInput,
-  TypedToolHandlerMap,
-} from "../contracts/tool-handler-ports.js";
 import type { SnapshotSandboxMode } from "../contracts/workspace-schemas.js";
 import { ImagePolicy } from "../governance/image-policy.js";
 import { SkillPolicy } from "../governance/skill-policy.js";
@@ -255,27 +254,23 @@ export function buildControlPlaneToolBindings(
         : { ok: false, accepted: false, code: res.code };
     },
     stop_worker: (args) => {
-      const stopped = fence(() => stopWorkerOp(ctx, args.workerSessionId), null);
-      if (!stopped) return { accepted: false, code: "stale_epoch" };
-      return stopped.status === 200
-        ? {
-            accepted: true,
-            workerSessionId: stopped.workerSession.id,
-            workerState: "paused" as const,
-          }
-        : { accepted: false, code: stopped.code };
+      const r = fence(() => stopWorkerOp(ctx, args.workerSessionId), null);
+      if (!r) return { accepted: false, code: "stale_epoch" };
+      return r.status === 200
+        ? { accepted: true, workerSessionId: r.workerSession.id, workerState: "paused" as const }
+        : { accepted: false, code: r.code };
     },
     dismiss_coworker: (args) => {
-      const dismissed = fence(() => dismissCoworkerOp(ctx, args.workerSessionId), null);
-      if (!dismissed) return { ok: false, accepted: false, code: "stale_epoch" };
-      return dismissed.status === 200
+      const r = fence(() => dismissCoworkerOp(ctx, args.workerSessionId), null);
+      if (!r) return { ok: false, accepted: false, code: "stale_epoch" };
+      return r.status === 200
         ? {
             ok: true,
             accepted: true,
-            workerSessionId: dismissed.workerSession.id,
-            dismissedAt: dismissed.workerSession.dismissedAt,
+            workerSessionId: r.workerSession.id,
+            dismissedAt: r.workerSession.dismissedAt,
           }
-        : { ok: false, accepted: false, code: dismissed.code };
+        : { ok: false, accepted: false, code: r.code };
     },
     get_worker_receipt: (args) =>
       pollingNotice(args.workerSessionId) ?? getWorkerReceipt(ctx.store, args.workerSessionId),
@@ -388,42 +383,29 @@ export function buildControlPlaneToolBindings(
         { ok: false, accepted: false, code: "stale_epoch" },
       );
     },
-    cancel_workflow: (args) =>
-      fence(
-        () => {
-          const res = cancelWorkflowOp(ctx, {
-            workflowRunId: args.workflowRunId,
-          });
-          if (res.status === 200) {
-            return {
-              ok: true,
-              accepted: true,
-              workflowRunId: res.data.workflowRun.id,
-              workflowRun: res.data.workflowRun,
-            };
-          }
-          return { ok: false, accepted: false, code: res.code };
-        },
-        { ok: false, accepted: false, code: "stale_epoch" },
-      ),
-    resume_workflow: (args) =>
-      fence(
-        () => {
-          const res = resumeWorkflowOp(ctx, {
-            workflowRunId: args.workflowRunId,
-          });
-          if (res.status === 200) {
-            return {
-              ok: true,
-              accepted: true,
-              workflowRunId: res.data.workflowRun.id,
-              workflowRun: res.data.workflowRun,
-            };
-          }
-          return { ok: false, accepted: false, code: res.code };
-        },
-        { ok: false, accepted: false, code: "stale_epoch" },
-      ),
+    ...(() => {
+      const runWfMut =
+        (op: typeof cancelWorkflowOp | typeof resumeWorkflowOp) =>
+        (args: { workflowRunId: string }) =>
+          fence(
+            () => {
+              const res = op(ctx, { workflowRunId: args.workflowRunId });
+              return res.status === 200
+                ? {
+                    ok: true,
+                    accepted: true,
+                    workflowRunId: res.data.workflowRun.id,
+                    workflowRun: res.data.workflowRun,
+                  }
+                : { ok: false, accepted: false, code: res.code };
+            },
+            { ok: false, accepted: false, code: "stale_epoch" },
+          );
+      return {
+        cancel_workflow: runWfMut(cancelWorkflowOp),
+        resume_workflow: runWfMut(resumeWorkflowOp),
+      };
+    })(),
   } satisfies TypedToolHandlerMap);
 }
 
@@ -487,11 +469,7 @@ export function buildDataPlaneToolBindings(
     resolveTargetTopicId: (toolName, args) => {
       if (!args || typeof args !== "object") return undefined;
       const record = args as Record<string, unknown>;
-      if (
-        toolName === TOOL_CATALOG.memory_read.id &&
-        typeof record.id === "string" &&
-        record.id.length > 0
-      ) {
+      if (toolName === "memory_read" && typeof record.id === "string" && record.id.length > 0) {
         return resolveMemoryTargetTopicId(ctx, record.id);
       }
       if (typeof record.topicId === "string" && record.topicId.length > 0) return record.topicId;
@@ -625,14 +603,14 @@ export function buildDataPlaneToolBindings(
         onExecEnd,
       }),
     todo_write: (args) => {
-      const normalized = TodoPolicy.normalizeTodoWriteInput(args);
+      const todos = TodoPolicy.normalizeTodoWriteInput(args);
       const updated = ctx.store.fencedTransaction(workerFence, () => {
         ctx.store.tasks.ensure({
           taskId: worker.id,
           originSessionId: parentThreadId,
           originText: worker.name,
         });
-        return ctx.store.tasks.update([], worker.id, { todos: normalized });
+        return ctx.store.tasks.update([], worker.id, { todos });
       });
       if (!updated.committed) {
         return {
@@ -647,11 +625,7 @@ export function buildDataPlaneToolBindings(
         threadId: worker.id,
         workerSessionId: worker.id,
       });
-      return {
-        ok: true,
-        todos: normalized,
-        summary: TodoPolicy.formatTodoWriteSummary(normalized),
-      };
+      return { ok: true, todos, summary: TodoPolicy.formatTodoWriteSummary(todos) };
     },
   } satisfies TypedToolHandlerMap);
 

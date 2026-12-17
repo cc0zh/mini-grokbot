@@ -1,4 +1,4 @@
-import type { AgentType, CapabilityPackId } from "./tool-catalog.js";
+import type { AgentType, CapabilityPackId } from "./agent-primitives.js";
 
 export interface ToolReceiptRecord {
   readonly receiptId: string;

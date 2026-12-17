@@ -17,7 +17,9 @@ import {
   scanWorkspaceManifest,
   type WorkspaceManifestEntry,
 } from "../state/workspace-fs.js";
-import { dispatchWorker } from "./desk-actions.js";
+import { dispatchWorker, isTopicFocusLeaseActive } from "./desk-actions.js";
+import type { DeskRuntimeContext } from "./desk-types.js";
+import { dispatchWorkflowOp } from "./workflow-runner.js";
 
 export type ScheduleDigestMap = Readonly<Record<string, string | null | undefined>>;
 
@@ -584,4 +586,87 @@ export function runScheduleNowOp(
         : {}),
     },
   };
+}
+
+export function evaluateScheduleWithLease(
+  store: DeskStore,
+  input: EvaluateScheduleInput,
+  nowMs = Date.now(),
+):
+  | ScheduleEvaluationResult
+  | { executed: false; reason: "focus_lease_active"; attentionCreated: false } {
+  const schedule = store.transaction(() => store.getSchedule(input.scheduleId), "BEGIN");
+  if (schedule && isTopicFocusLeaseActive(store, schedule.topicId, nowMs)) {
+    return { executed: false, reason: "focus_lease_active", attentionCreated: false };
+  }
+  return evaluateSchedule(store, input);
+}
+
+export async function runScheduleWithContextOp(
+  ctx: DeskRuntimeContext,
+  scheduleId: string,
+  options?: {
+    digestInput?: string | undefined;
+    nowMs?: number | undefined;
+    externalProbe?: ScheduleProbeLike | undefined;
+  },
+): Promise<
+  { status: 200; data: DeskRunScheduleResponse } | { status: 404; code: "schedule_not_found" }
+> {
+  let externalDigests: ScheduleDigestMap | undefined;
+  if (options?.digestInput === undefined && options?.externalProbe) {
+    const schedule = ctx.store.transaction(() => ctx.store.getSchedule(scheduleId), "BEGIN");
+    if (!schedule) return { status: 404, code: "schedule_not_found" };
+    externalDigests = await probeScheduleExternalDigestsSafe(
+      options.externalProbe,
+      ctx.store,
+      schedule,
+    );
+  }
+  return runScheduleNowOp(
+    ctx.store,
+    (reason, refs) => ctx.emitUpdate(reason, refs),
+    (input, nowMs) => evaluateScheduleWithLease(ctx.store, input, nowMs),
+    scheduleId,
+    {
+      ...(options?.digestInput !== undefined ? { digestInput: options.digestInput } : {}),
+      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      ...(externalDigests ? { externalDigests } : {}),
+      onLaunchWorker: (workerSessionId, taskPrompt) => {
+        setImmediate(() =>
+          ctx.runGuarded("schedule_worker_dispatch", () =>
+            ctx.spawnDelegatedTurn(workerSessionId, taskPrompt, "schedule"),
+          ),
+        );
+      },
+      onLaunchWorkflow: (launch) => {
+        dispatchWorkflowOp(ctx, {
+          topicId: launch.topicId,
+          presetId: launch.presetId,
+          prompt: launch.prompt,
+          ...(launch.args ? { args: launch.args } : {}),
+          triggerSource: "schedule",
+          scheduleId: launch.scheduleId,
+        });
+      },
+    },
+  );
+}
+
+export async function runDueSchedulesOp(
+  ctx: DeskRuntimeContext,
+  options?: { nowMs?: number | undefined; externalProbe?: ScheduleProbeLike | undefined },
+): Promise<void> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const due = ctx.store.transaction(
+    () => ctx.store.listDueSchedules(new Date(nowMs).toISOString()),
+    "BEGIN",
+  );
+  for (const schedule of due) {
+    if (ctx.isClosed()) return;
+    await runScheduleWithContextOp(ctx, schedule.id, {
+      nowMs,
+      externalProbe: options?.externalProbe,
+    });
+  }
 }

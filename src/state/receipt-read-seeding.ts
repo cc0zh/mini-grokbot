@@ -1,9 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import {
-  FILE_READ_TOOL_SET,
-  FILE_WRITE_TOOL_SET,
-  MULTI_FILE_READ_TOOL_SET,
-} from "../contracts/tool-catalog.js";
+import { isFileReadTool, isFileWriteTool, isMultiFileReadTool } from "../contracts/tool-spec.js";
 import type { WorkspaceManifest } from "../contracts/workspace-schemas.js";
 import {
   evaluateDirectReadSlice,
@@ -263,7 +259,7 @@ function indexDirectReadCandidates(
   const byPath = new Map<string, DirectReadCandidate[]>();
   const diskTextByPath = new Map<string, string | null>();
   for (const [idx, row] of explicitFileRows.entries()) {
-    if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) continue;
+    if (!isFileReadTool(String(row.tool_name))) continue;
     const rawTargetPath = String(row.target_path);
     const recordedSha = String(row.file_sha256);
     if (!rawTargetPath || !recordedSha) continue;
@@ -326,7 +322,7 @@ function scheduleExplicitFileItems(
     }
   }
   for (const [idx, row] of explicitFileRows.entries()) {
-    if (!FILE_READ_TOOL_SET.has(String(row.tool_name))) {
+    if (!isFileReadTool(String(row.tool_name))) {
       scheduled.push({ kind: "written", tier: 0, orderIndex: idx, row });
     }
   }
@@ -456,12 +452,9 @@ function collectSelectedRowsByThread(
     for (const row of rows) {
       if (!validRunIds.has(String(row.run_id))) continue;
       const toolName = String(row.tool_name);
-      if (
-        FILE_READ_TOOL_SET.has(toolName) ||
-        (includeWrittenFiles && FILE_WRITE_TOOL_SET.has(toolName))
-      ) {
+      if (isFileReadTool(toolName) || (includeWrittenFiles && isFileWriteTool(toolName))) {
         explicitFileRows.push(row);
-      } else if (MULTI_FILE_READ_TOOL_SET.has(toolName)) {
+      } else if (isMultiFileReadTool(toolName)) {
         multiFileRows.push(row);
       }
     }

@@ -18,5 +18,5 @@
     }
   ],
   "include": ["src/runtime/**/*.ts"],
-  "exclude": ["src/runtime/**/*.test.ts", "src/runtime/**/*.spec.ts"]
+  "exclude": ["src/runtime/**/*.test.ts", "src/runtime/**/*.spec.ts", "src/runtime/**/*-fixture.ts"]
 }

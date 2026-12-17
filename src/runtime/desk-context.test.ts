@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import type { Message } from "../contracts/domain.js";
 import type { DeskSituationSnapshot } from "../contracts/driver-port.js";
-import { CAPABILITY_PACK_IDS } from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { buildContextWindowTelemetry } from "./context-telemetry.js";
 import {
@@ -13,18 +13,23 @@ import {
   WORKER_SYSTEM_PROMPT,
 } from "./desk-context.js";
 import { buildSituationXml } from "./desk-prompt-parts.js";
-import { bindSecretaryTools, bindWorkerToolsForTopic, toolRisk } from "./tools.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "./tool-test-fixture.js";
+import { bindSecretaryTools, bindWorkerToolsForTopic } from "./tools/define-tool.js";
 
 describe("desk-context, prompt prefix immutability & telemetry", () => {
   it("sorts Position-0 tool bindings deterministically and strips write/coworker-only tools for readonly, depth-2, and scout roles", () => {
-    const secTools = bindSecretaryTools({});
+    const secTools = bindSecretaryTools(TEST_DEFINED_TOOLS, {});
     const secNames = secTools.map((t) => t.name);
     expect(secNames).toEqual([...secNames].sort((a, b) => a.localeCompare(b)));
     expect(secNames).not.toContain("read_project_file");
     expect(secNames).not.toContain("memory_read");
 
-    const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS]);
+    const registry = createTopicCapabilityRegistry(
+      () => [...CAPABILITY_PACK_IDS],
+      TEST_TOOL_POLICY_VIEW,
+    );
     const fullTools = bindWorkerToolsForTopic(
+      TEST_DEFINED_TOOLS,
       "top_1",
       registry,
       {},
@@ -41,6 +46,7 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
 
     // Scout & subagent omit todo_write and memory_rule_write; readonly_shared omits all write tools
     const scoutNames = bindWorkerToolsForTopic(
+      TEST_DEFINED_TOOLS,
       "top_1",
       registry,
       {},
@@ -52,9 +58,10 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
     ).map((t) => t.name);
     expect(scoutNames).not.toContain("todo_write");
     expect(scoutNames).not.toContain("memory_rule_write");
-    expect(scoutNames.every((n) => toolRisk(n) !== "write")).toBe(true);
+    expect(scoutNames.every((n) => TEST_TOOL_POLICY_VIEW.get(n)?.risk !== "write")).toBe(true);
 
     const depth2Names = bindWorkerToolsForTopic(
+      TEST_DEFINED_TOOLS,
       "top_1",
       registry,
       {},
@@ -266,8 +273,9 @@ describe("desk-context, prompt prefix immutability & telemetry", () => {
       }),
     ).toContain("ws_1");
 
-    const registry = createTopicCapabilityRegistry(() => ["project_fs"]);
+    const registry = createTopicCapabilityRegistry(() => ["project_fs"], TEST_TOOL_POLICY_VIEW);
     const telemetry = buildContextWindowTelemetry({
+      tools: TEST_DEFINED_TOOLS,
       env: { OPENAI_CONTEXT_WINDOW: "64000", OPENAI_MODEL: "gpt-unit" },
       capabilityRegistry: registry,
       collected: {

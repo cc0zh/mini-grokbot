@@ -12,17 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CAPABILITY_PACK_IDS } from "../contracts/agent-primitives.js";
 import { mintEpochFenceToken } from "../contracts/domain.js";
-import {
-  CAPABILITY_PACK_IDS,
-  getToolCatalogEntry,
-  toolIdSchema,
-  WORKER_TOOL_SET,
-} from "../contracts/tool-catalog.js";
 import { createTopicCapabilityRegistry } from "../governance/capabilities.js";
 import { ReceiptSynthesisPolicy } from "../governance/content-policies.js";
 import { runProjectScript } from "../runtime/project-exec.js";
-import { runListProjectFilesTool, runReadProjectFileTool } from "../runtime/project-tools.js";
+import { TEST_DEFINED_TOOLS, TEST_TOOL_POLICY_VIEW } from "../runtime/tool-test-fixture.js";
 import { scanWorkspaceManifest, writeWorkspaceFile } from "../state/workspace-fs.js";
 import { resolveAttentionItemOp } from "./attention-resolution.js";
 import { dispatchWorker, recordWorkerReceipt } from "./desk-actions.js";
@@ -512,12 +507,12 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
       ),
     ).toBe(true);
 
-    // 2. Retired update_task_progress is absent from TOOL_CATALOG, toolIdSchema, WORKER_TOOL_SET & resolved coworker tools
-    expect(getToolCatalogEntry("update_task_progress")).toBeUndefined();
-    expect(toolIdSchema.safeParse("update_task_progress").success).toBe(false);
-    expect(WORKER_TOOL_SET.has("update_task_progress")).toBe(false);
+    // 2. Retired update_task_progress is absent from policyView & resolved coworker tools
+    expect(TEST_TOOL_POLICY_VIEW.get("update_task_progress")).toBeUndefined();
+    expect(TEST_TOOL_POLICY_VIEW.workerToolSet.has("update_task_progress")).toBe(false);
     const capabilityRegistry = createTopicCapabilityRegistry(
       (tid) => fx.store.getTopic(tid)?.capabilityPackIds ?? [],
+      TEST_TOOL_POLICY_VIEW,
     );
     const resolvedTools = capabilityRegistry.resolveAllowedWorkerTools(autoTopic.id, {
       sessionKind: "coworker",
@@ -595,10 +590,16 @@ describe("project-operations stage review closure, rewind dryRun/undo/A06-03 cra
     expect(verbalPrep.preparedCheckpoint).toBeNull();
 
     // 5. Missing/unbound workspace returns workspace_not_bound & escalating must_ask_human emits NEED_DECISION (never READY_FOR_REVIEW) with 0 checkpoints & 0 undelivered_completion
-    const listUnbound = await runListProjectFilesTool({}, {});
-    expect(listUnbound.details).toEqual({ ok: false, code: "workspace_not_bound" });
-    const readUnbound = await runReadProjectFileTool({}, { path: "any.md" });
-    expect(readUnbound.details).toEqual({ ok: false, code: "workspace_not_bound" });
+    const listTool = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === "list_project_files");
+    const readTool = TEST_DEFINED_TOOLS.find((t) => t.descriptor.id === "read_project_file");
+    expect((await listTool?.execute({}, {}))?.details).toEqual({
+      ok: false,
+      code: "workspace_not_bound",
+    });
+    expect((await readTool?.execute({}, { path: "any.md" }))?.details).toEqual({
+      ok: false,
+      code: "workspace_not_bound",
+    });
 
     const brokenTopic = fx.ctx.createTopic({
       title: "目录失效项目",
