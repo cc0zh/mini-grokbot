@@ -5,10 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { mintEpochFenceToken } from "../infra/epoch-fence.js";
-import { memoryReadTool } from "../tools/memory-read.js";
-import { memoryRuleWriteTool } from "../tools/memory-rule-write.js";
-import { memorySearchTool } from "../tools/memory-search.js";
-import { createToolPolicyRegistryView } from "../tools/tool-spec.js";
+import { createToolPolicyRegistryView } from "../tools/tool-core.js";
+import {
+  memoryReadTool,
+  memoryRuleWriteTool,
+  memorySearchTool,
+} from "../tools/worker-session-tools.js";
 
 const MEMORY_POLICY_VIEW = createToolPolicyRegistryView([
   memorySearchTool.descriptor,
@@ -20,7 +22,7 @@ import { openDatabase } from "../infra/sqlite-executor.js";
 import { buildWorkerUserPrompt, WORKER_SYSTEM_PROMPT } from "../session/desk-context.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createCoworkerSessionOp, handoffSessionOp } from "../session/project-operations.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
+import { createTopicCapabilityRegistry } from "../tools/tool-core.js";
 import { writeWorkspaceFile } from "../workspace/workspace-fs.js";
 import { getMemoryStore } from "./memory.js";
 import {

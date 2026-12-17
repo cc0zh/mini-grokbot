@@ -31,22 +31,19 @@ import type {
   ToolExecutionCapture,
 } from "../session/receipt-schemas.js";
 import type { PromptVisionLookup as VisionHydrationOptions } from "../session/replay-messages.js";
-import type {
-  TopicCapabilityRegistry,
-  WorkerToolResolutionOptions,
-} from "../tools/capabilities.js";
+import type { TopicCapabilityRegistry, WorkerToolResolutionOptions } from "../tools/tool-core.js";
 import {
   bindSecretaryTools,
   bindWorkerToolsForTopic,
   type DefinedTool,
   type ToolContext,
-} from "../tools/define-tool.js";
+} from "../tools/tool-core.js";
 import { createToolGate, type ToolGate, wrapToolsWithGate } from "../tools/tool-gate.js";
 import {
   createWebCapabilityProvider,
   type WebCapabilityProvider,
   type WebCapabilityProviderOptions,
-} from "../tools/web-capabilities.js";
+} from "../tools/web-tools.js";
 import type { WorkspaceToolHooks } from "../workspace/workspace-port.js";
 import { runSessionLoop } from "./session-loop.js";
 import {

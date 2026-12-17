@@ -605,20 +605,18 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { workerReceiptSchema } from "../../shared/session-protocol.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
-import { editProjectFileTool } from "../tools/edit-project-file.js";
-import { findProjectFilesTool } from "../tools/find-project-files.js";
-import { grepProjectFilesTool } from "../tools/grep-project-files.js";
-import { listTopicsTool } from "../tools/list-topics.js";
-import { memorySearchTool } from "../tools/memory-search.js";
-import { runProjectScript } from "../tools/project-exec.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { steerWorkerTool } from "../tools/steer-worker.js";
-import { webSearchTool } from "../tools/web-search.js";
-import { writeProjectFileTool } from "../tools/write-project-file.js";
+import { dispatchWorkerTool, listTopicsTool, steerWorkerTool } from "../tools/control-tools.js";
+import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import {
+  editProjectFileTool,
+  findProjectFilesTool,
+  grepProjectFilesTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+} from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import { webSearchTool } from "../tools/web-tools.js";
+import { memorySearchTool } from "../tools/worker-session-tools.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,

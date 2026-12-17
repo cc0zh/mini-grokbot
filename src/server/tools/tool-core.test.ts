@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { utf8ByteLength } from "../infra/prompt-xml.js";
 import {
+  createToolPolicyRegistryView,
   TOOL_OUTPUT_MAX_BYTES,
   TOOL_OUTPUT_MAX_LINES,
   truncateToolOutputText,
-} from "./tool-output.js";
-import { createToolPolicyRegistryView } from "./tool-spec.js";
+} from "./tool-core.js";
 
 const utf8Encoder = new TextEncoder();
 const byteLen = (s: string): number => utf8Encoder.encode(s).length;
@@ -18,7 +18,7 @@ function makeRng(seed: number): () => number {
   };
 }
 
-describe("server/tools/tool-spec & tool-output invariants", () => {
+describe("server/tools/tool-core invariants", () => {
   it("truncates tool output within UTF-8 byte & line budgets without splitting surrogate pairs", () => {
     const rng = makeRng(0x51a7e001);
     for (let i = 0; i < 32; i += 1) {

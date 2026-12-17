@@ -2,19 +2,43 @@ import { describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { TESTER_DEFAULT_WRITE_SCOPE } from "../infra/agent-catalog.js";
 import { WORKFLOW_PRESETS } from "../workflow/workflow-presets.js";
-import { createTopicCapabilityRegistry } from "./capabilities.js";
+import { createToolPolicyRegistryView, createTopicCapabilityRegistry } from "./tool-core.js";
 import {
   computeToolErrorFingerprint,
   createToolGate,
   extractToolGateDenialCode,
   type GateableTool,
   RoleToolPolicy,
-  type ToolRisk,
   wrapToolsWithGate,
 } from "./tool-gate.js";
-import { createToolPolicyRegistryView } from "./tool-spec.js";
 
-const GATE_POLICY_VIEW = createToolPolicyRegistryView([
+const POLICY_VIEW = createToolPolicyRegistryView([
+  {
+    id: "dispatch_worker",
+    label: "dispatch",
+    progressPhrase: "dispatch",
+    risk: "control",
+    controlPlaneGroup: "control",
+    forbidInWorkflowNode: true,
+  },
+  {
+    id: "manage_schedule",
+    label: "schedule",
+    progressPhrase: "schedule",
+    risk: "control",
+    controlPlaneGroup: "control",
+    delegatedPolicy: "list_action_only",
+    forbidInWorkflowNode: true,
+  },
+  {
+    id: "read_project_file",
+    label: "read",
+    progressPhrase: "read",
+    risk: "read",
+    capabilityPack: "project_fs",
+    fileAccess: "read",
+    detailField: "path",
+  },
   {
     id: "write_project_file",
     label: "write",
@@ -46,23 +70,157 @@ const GATE_POLICY_VIEW = createToolPolicyRegistryView([
     scriptExecution: true,
     allowedAgentTypes: ["general", "worker", "tester"],
   },
+  {
+    id: "web_search",
+    label: "web",
+    progressPhrase: "web",
+    risk: "read",
+    capabilityPack: "web_search_fetch",
+  },
+  {
+    id: "ask",
+    label: "ask",
+    progressPhrase: "ask",
+    risk: "control",
+    workerBuiltIn: true,
+    maxCallerDepth: 1,
+  },
+  {
+    id: "spawn_subagent",
+    label: "spawn",
+    progressPhrase: "spawn",
+    risk: "control",
+    workerBuiltIn: true,
+    maxCallerDepth: 1,
+    allowedAgentTypes: ["general", "worker"],
+    forbidInWorkflowNode: true,
+  },
+  {
+    id: "todo_write",
+    label: "todo",
+    progressPhrase: "todo",
+    risk: "control",
+    workerBuiltIn: true,
+    coworkerOnly: true,
+    idempotentSessionState: true,
+    maxCallerDepth: 1,
+  },
 ]);
 
-function riskFromCatalog(toolName: string): ToolRisk {
-  return GATE_POLICY_VIEW.get(toolName)?.risk ?? "write";
-}
+const FULL_REGISTRY = createTopicCapabilityRegistry(
+  (topicId) => (topicId === "topic-empty" ? [] : [...CAPABILITY_PACK_IDS]),
+  POLICY_VIEW,
+);
+
+const riskOf = (toolName: string) => POLICY_VIEW.get(toolName)?.risk ?? "write";
 
 function createMountedRegistry(topicId: string) {
   return createTopicCapabilityRegistry(
     (id) => (id === topicId ? [...CAPABILITY_PACK_IDS] : []),
-    GATE_POLICY_VIEW,
+    POLICY_VIEW,
   );
 }
 
-describe("tester writeScope & tdd-critic-loop co-located test alignment", () => {
-  const registry = createTopicCapabilityRegistry(() => [...CAPABILITY_PACK_IDS], GATE_POLICY_VIEW);
+describe("tool-gate & capabilities role/plane invariants", () => {
+  it("enforces plane separation, cross-topic denial, capability pack attenuation, and caller depth limits", () => {
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "secretary",
+        toolName: "write_project_file",
+        args: { path: "src/a.ts", content: "x" },
+      }),
+    ).toEqual({ allowed: false, code: "secretary_tool_forbidden" });
 
-  it("allows tester role to write co-located src/**/*.test.ts and scripts/verify/** while blocking production src/**/*.ts", () => {
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "coworker",
+        toolName: "dispatch_worker",
+        args: { topicId: "topic-a", prompt: "hi" },
+        actorTopicId: "topic-a",
+        capabilityRegistry: FULL_REGISTRY,
+      }),
+    ).toEqual({ allowed: false, code: "worker_control_tool_forbidden" });
+
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "coworker",
+        toolName: "read_project_file",
+        args: { topicId: "topic-b", path: "README.md" },
+        actorTopicId: "topic-a",
+        capabilityRegistry: FULL_REGISTRY,
+      }),
+    ).toMatchObject({ allowed: false, code: "cross_topic_denied" });
+
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "coworker",
+        toolName: "web_search",
+        args: { query: "sqlite" },
+        actorTopicId: "topic-empty",
+        capabilityRegistry: FULL_REGISTRY,
+      }),
+    ).toMatchObject({ allowed: false, code: "capability_not_mounted" });
+
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "subagent",
+        toolName: "web_search",
+        args: { query: "sqlite" },
+        actorTopicId: "topic-a",
+        capabilityRegistry: FULL_REGISTRY,
+        allowedPacks: ["project_exec"],
+      }),
+    ).toMatchObject({ allowed: false, code: "capability_not_mounted" });
+
+    for (const forbiddenAtDepth2 of ["spawn_subagent", "ask"]) {
+      expect(
+        RoleToolPolicy.evaluate({
+          sessionKind: "subagent",
+          toolName: forbiddenAtDepth2,
+          args: {},
+          actorTopicId: "topic-a",
+          capabilityRegistry: FULL_REGISTRY,
+          callerDepth: 2,
+        }),
+      ).toMatchObject({ allowed: false, code: "caller_depth_forbidden" });
+    }
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "subagent",
+        toolName: "todo_write",
+        args: { todos: [] },
+        actorTopicId: "topic-a",
+        capabilityRegistry: FULL_REGISTRY,
+        callerDepth: 2,
+      }),
+    ).toMatchObject({ allowed: false, code: "coworker_only_tool_forbidden" });
+  });
+
+  it("enforces scout/reviewer readonly isolation, tester writeScope, tdd-critic-loop alignment, workflow nested spawn block, and delegated trust limits", () => {
+    for (const roRole of ["scout", "reviewer"] as const) {
+      expect(
+        RoleToolPolicy.evaluate({
+          sessionKind: "coworker",
+          agentType: roRole,
+          toolName: "write_project_file",
+          args: { path: "src/a.ts", content: "x" },
+          actorTopicId: "topic-a",
+          capabilityRegistry: FULL_REGISTRY,
+        }),
+      ).toMatchObject({ allowed: false, code: "agent_type_tool_forbidden" });
+
+      expect(
+        RoleToolPolicy.evaluate({
+          sessionKind: "coworker",
+          agentType: roRole,
+          toolName: "spawn_subagent",
+          args: { task: "nested" },
+          actorTopicId: "topic-a",
+          capabilityRegistry: FULL_REGISTRY,
+        }),
+      ).toMatchObject({ allowed: false, code: "agent_type_tool_forbidden" });
+    }
+
     expect(TESTER_DEFAULT_WRITE_SCOPE).toContain("**/*.test.*");
     expect(TESTER_DEFAULT_WRITE_SCOPE).toContain("scripts/verify/**");
 
@@ -73,39 +231,36 @@ describe("tester writeScope & tdd-critic-loop co-located test alignment", () => 
       "scripts/verify/cases/live-config.mjs",
       "tests/smoke.spec.ts",
     ]) {
-      const dec = RoleToolPolicy.evaluate({
-        sessionKind: "subagent",
-        agentType: "tester",
-        toolName: "write_project_file",
-        args: { path: allowedPath, content: "export {};\n" },
-        actorTopicId: "topic-1",
-        capabilityRegistry: registry,
-      });
-      expect(dec).toEqual({ allowed: true });
+      expect(
+        RoleToolPolicy.evaluate({
+          sessionKind: "subagent",
+          agentType: "tester",
+          toolName: "write_project_file",
+          args: { path: allowedPath, content: "export {};\n" },
+          actorTopicId: "topic-a",
+          capabilityRegistry: FULL_REGISTRY,
+        }),
+      ).toEqual({ allowed: true });
     }
 
     for (const forbiddenPath of [
-      "src/state/receipt-read-seeding.ts",
+      "src/prod.ts",
       "src/runtime/web-capabilities.ts",
       "scripts/audit-agents.mjs",
       "package.json",
     ]) {
-      const dec = RoleToolPolicy.evaluate({
-        sessionKind: "subagent",
-        agentType: "tester",
-        toolName: "edit_project_file",
-        args: { path: forbiddenPath, oldText: "a", newText: "b" },
-        actorTopicId: "topic-1",
-        capabilityRegistry: registry,
-      });
-      expect(dec.allowed).toBe(false);
-      if (!dec.allowed) {
-        expect(dec.code).toBe("write_scope_forbidden");
-      }
+      expect(
+        RoleToolPolicy.evaluate({
+          sessionKind: "subagent",
+          agentType: "tester",
+          toolName: "edit_project_file",
+          args: { path: forbiddenPath, oldText: "a", newText: "b" },
+          actorTopicId: "topic-a",
+          capabilityRegistry: FULL_REGISTRY,
+        }),
+      ).toMatchObject({ allowed: false, code: "write_scope_forbidden" });
     }
-  });
 
-  it("propagates aligned TESTER_DEFAULT_WRITE_SCOPE into tdd-critic-loop write_tests task node", () => {
     const bp = WORKFLOW_PRESETS.build("tdd-critic-loop", {
       title: "TDD Co-located Unit Verification",
       prompt: "Add failing unit test then fix implementation",
@@ -119,10 +274,112 @@ describe("tester writeScope & tdd-critic-loop co-located test alignment", () => 
       expect(writeTestsNode.sandboxMode).toBe("cow_isolated");
       expect(writeTestsNode.writeScope).toEqual([...TESTER_DEFAULT_WRITE_SCOPE]);
     }
-  });
-});
 
-describe("ToolGate script quota decoupling & identical-error circuit breaker", () => {
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "coworker",
+        agentType: "worker",
+        workflowRunId: "wf-123",
+        toolName: "spawn_subagent",
+        args: { task: "sub" },
+        actorTopicId: "topic-a",
+        capabilityRegistry: FULL_REGISTRY,
+      }),
+    ).toMatchObject({ allowed: false, code: "workflow_nested_spawn_forbidden" });
+
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "coworker",
+        agentType: "worker",
+        sandboxMode: "readonly_shared",
+        toolName: "edit_project_file",
+        args: { path: "src/a.ts", edits: [] },
+        actorTopicId: "topic-a",
+        capabilityRegistry: FULL_REGISTRY,
+      }),
+    ).toMatchObject({ allowed: false, code: "readonly_sandbox_write_forbidden" });
+
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "secretary",
+        trustLevel: "delegated",
+        toolName: "manage_schedule",
+        args: { action: "create", topicId: "topic-a" },
+        policyView: POLICY_VIEW,
+      }),
+    ).toMatchObject({ allowed: false, code: "delegated_trust_forbidden" });
+
+    expect(
+      RoleToolPolicy.evaluate({
+        sessionKind: "secretary",
+        trustLevel: "delegated",
+        toolName: "manage_schedule",
+        args: { action: "list" },
+        policyView: POLICY_VIEW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it("deduplicates canonical JSON control mutations and exempts idempotentSessionState & rejected executions from budget", async () => {
+    const gate = createToolGate({
+      runId: "run-gate-1",
+      threadId: "w-1",
+      trustLevel: "delegated",
+      sessionKind: "coworker",
+      agentType: "general",
+      actorTopicId: "topic-a",
+      capabilityRegistry: FULL_REGISTRY,
+      callerDepth: 1,
+      maxDelegatedMutations: 2,
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      const dec = gate.evaluate("todo_write", "control", {
+        todos: [{ id: "t1", text: "step", status: "in_progress" }],
+      });
+      expect(dec.allowed).toBe(true);
+      gate.recordSuccess("todo_write", "control", dec.idempotencyKey);
+    }
+    expect(gate.getRecordedMutationCount()).toBe(0);
+
+    let executedCalls = 0;
+    const askStub: GateableTool<{ a: number; b: string }> = {
+      name: "ask",
+      async execute(_id, args) {
+        executedCalls += 1;
+        if (args.a === 0) {
+          return {
+            content: [{ type: "text", text: "rejected" }],
+            details: { accepted: false },
+            isError: true,
+          };
+        }
+        return {
+          content: [{ type: "text", text: "ok" }],
+          details: { accepted: true },
+        };
+      },
+    };
+    const [wrappedAsk] = wrapToolsWithGate([askStub], gate, riskOf);
+    if (!wrappedAsk) throw new Error("missing wrappedAsk");
+
+    const failedRes = await wrappedAsk.execute("c0", { a: 0, b: "retryable" });
+    expect(failedRes.isError).toBe(true);
+    expect(gate.getRecordedMutationCount()).toBe(0);
+
+    const okRes = await wrappedAsk.execute("c1", { a: 1, b: "same" });
+    expect(okRes.isError).toBeUndefined();
+    expect(gate.getRecordedMutationCount()).toBe(1);
+
+    const dupRes = await wrappedAsk.execute(
+      "c2",
+      JSON.parse('{"b":"same","a":1}') as { a: number; b: string },
+    );
+    expect(dupRes.isError).toBe(true);
+    expect(extractToolGateDenialCode(dupRes)).toBe("duplicate_mutation_blocked");
+    expect(executedCalls).toBe(2);
+  });
+
   it("allows >32 legitimate run_project_script runs without consuming the 32 file-write mutation quota", async () => {
     const topicId = "topic-quota-decouple";
     const gate = createToolGate({
@@ -143,12 +400,7 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
       async execute(_callId, args) {
         scriptExecCount += 1;
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({ ok: true, exitCode: 0, args }),
-            },
-          ],
+          content: [{ type: "text", text: JSON.stringify({ ok: true, exitCode: 0, args }) }],
           details: { ok: true, exitCode: 0, stdout: "PASS\n", stderr: "" },
           isError: false,
         };
@@ -160,25 +412,17 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
       async execute(_callId, args) {
         fileWriteCount += 1;
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({ ok: true, path: args.path }),
-            },
-          ],
+          content: [{ type: "text", text: JSON.stringify({ ok: true, path: args.path }) }],
           details: { ok: true, path: args.path },
           isError: false,
         };
       },
     };
 
-    const [gatedScript] = wrapToolsWithGate([scriptTool], gate, riskFromCatalog);
-    const [gatedWrite] = wrapToolsWithGate([writeTool], gate, riskFromCatalog);
-    if (!gatedScript || !gatedWrite) {
-      throw new Error("Expected wrapped tools");
-    }
+    const [gatedScript] = wrapToolsWithGate([scriptTool], gate, riskOf);
+    const [gatedWrite] = wrapToolsWithGate([writeTool], gate, riskOf);
+    if (!gatedScript || !gatedWrite) throw new Error("Expected wrapped tools");
 
-    // Run 40 consecutive test/check script invocations (> 32 file-write budget)
     for (let i = 0; i < 40; i += 1) {
       const res = await gatedScript.execute(`call-script-${i}`, {
         command: "pnpm",
@@ -191,7 +435,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     expect(scriptExecCount).toBe(40);
     expect(gate.getRecordedMutationCount()).toBe(0);
 
-    // Real file writes still consume the 32 file-write budget and block on the 33rd write
     for (let i = 0; i < 32; i += 1) {
       const res = await gatedWrite.execute(`call-write-${i}`, {
         path: `src/mod-${i}.ts`,
@@ -209,7 +452,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     expect(overWrite.isError).toBe(true);
     expect(extractToolGateDenialCode(overWrite)).toBe("mutation_budget_exceeded");
 
-    // Even after the 32 file-write quota is exhausted, running verification scripts remains allowed!
     const postWriteVerify = await gatedScript.execute("call-script-after-writes", {
       command: "pnpm",
       args: ["test:changed"],
@@ -235,7 +477,7 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
 
     const scriptTool: GateableTool<{ command: string; args?: string[] }> = {
       name: "run_project_script",
-      async execute(_callId, _args) {
+      async execute() {
         underlyingRuns += 1;
         const details = {
           ok: false,
@@ -253,33 +495,21 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
       },
     };
 
-    const editTool: GateableTool<{
-      path: string;
-      oldText: string;
-      newText: string;
-    }> = {
+    const editTool: GateableTool<{ path: string; oldText: string; newText: string }> = {
       name: "edit_project_file",
       async execute(_callId, args) {
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({ ok: true, path: args.path }),
-            },
-          ],
+          content: [{ type: "text", text: JSON.stringify({ ok: true, path: args.path }) }],
           details: { ok: true, path: args.path },
           isError: false,
         };
       },
     };
 
-    const [gatedScript] = wrapToolsWithGate([scriptTool], gate, riskFromCatalog);
-    const [gatedEdit] = wrapToolsWithGate([editTool], gate, riskFromCatalog);
-    if (!gatedScript || !gatedEdit) {
-      throw new Error("Expected wrapped tools");
-    }
+    const [gatedScript] = wrapToolsWithGate([scriptTool], gate, riskOf);
+    const [gatedEdit] = wrapToolsWithGate([editTool], gate, riskOf);
+    if (!gatedScript || !gatedEdit) throw new Error("Expected wrapped tools");
 
-    // Ignore volatile durationMs when computing error outcome fingerprint
     const fpA = computeToolErrorFingerprint({
       details: { ok: false, exitCode: 1, stderr: "err-same", durationMs: 12 },
     });
@@ -288,7 +518,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     });
     expect(fpA).toBe(fpB);
 
-    // 3 identical failing runs with identical command+args+error fingerprint build the streak
     for (let i = 1; i <= 3; i += 1) {
       const res = await gatedScript.execute(`fail-${i}`, {
         command: "pnpm",
@@ -299,7 +528,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     }
     expect(underlyingRuns).toBe(3);
 
-    // 4th identical invocation without any intervening progress is circuit-broken by ToolGate
     const tripped = await gatedScript.execute("fail-4-tripped", {
       command: "pnpm",
       args: ["vitest", "run"],
@@ -308,7 +536,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     expect(extractToolGateDenialCode(tripped)).toBe("repeated_identical_error_blocked");
     expect(underlyingRuns).toBe(3);
 
-    // Intervening successful file edit resets the no-progress error streak
     const editRes = await gatedEdit.execute("fix-1", {
       path: "src/calc.ts",
       oldText: "return 1;",
@@ -316,7 +543,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     });
     expect(editRes.isError).toBe(false);
 
-    // Now re-running the same test command is permitted; if error fingerprint changes, streak resets to 1
     for (let i = 1; i <= 2; i += 1) {
       const res = await gatedScript.execute(`post-edit-fail-${i}`, {
         command: "pnpm",
@@ -331,7 +557,6 @@ describe("ToolGate script quota decoupling & identical-error circuit breaker", (
     });
     expect(extractToolGateDenialCode(changedErrRes)).toBeNull();
 
-    // Because error fingerprint changed on attempt 3, attempt 4 is NOT tripped yet (streak is only 1)
     const afterProgressRes = await gatedScript.execute("post-edit-different-fp-4", {
       command: "pnpm",
       args: ["vitest", "run"],

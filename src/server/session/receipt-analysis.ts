@@ -1,4 +1,4 @@
-import { isFileTargetTool, isTreeHashExecTool } from "../tools/tool-spec.js";
+import { isFileTargetTool, isTreeHashExecTool } from "../tools/tool-core.js";
 import type {
   InspectReceiptInput,
   SessionStatsAnomaly,

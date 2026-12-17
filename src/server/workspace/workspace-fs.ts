@@ -19,7 +19,7 @@ import {
 } from "../../shared/workspace-path.js";
 import type { WorkspaceEntry, WorkspacePreview } from "../../shared/workspace-protocol.js";
 import type { MemoryFileState } from "../infra/workspace-manifest.js";
-import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-output.js";
+import { TOOL_OUTPUT_MAX_LINES } from "../tools/tool-core.js";
 import { parseDelimitedRows } from "./workspace-browse.js";
 import { createWorkspaceIgnoreMatcher } from "./workspace-ignore.js";
 import {

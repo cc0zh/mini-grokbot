@@ -4,9 +4,8 @@ import path from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
+import { readProjectFileTool } from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
 import { createAgentTurnDriver } from "./agent-turn-driver.js";
 import { createDriverTempDir } from "./agent-turn-driver-fixture.js";
 import {

@@ -5,7 +5,7 @@ import { normalizeWorkspaceRelPath } from "../../shared/workspace-path.js";
 import { canonicalizeExecArgv } from "../infra/exec-argv.js";
 import type { CowReadonlyMount } from "../infra/workspace-manifest.js";
 import type { DeskRuntimeContext } from "../session/desk-types.js";
-import { DEFAULT_TREE_HASH_EXEC_TOOL_ID, isTreeHashExecTool } from "../tools/tool-spec.js";
+import { DEFAULT_TREE_HASH_EXEC_TOOL_ID, isTreeHashExecTool } from "../tools/tool-core.js";
 import type {
   WorkflowVerifyGateEvalInput,
   WorkflowVerifyGateEvalResult,

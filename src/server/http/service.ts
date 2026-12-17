@@ -52,12 +52,9 @@ import {
 import { createSkillRuntime } from "../session/skill-loader.js";
 import { SkillSessionManager } from "../session/skill-sessions.js";
 import { dismissCoworkerOp, stopWorkerOp } from "../session/worker-lifecycle.js";
-import {
-  createTopicCapabilityRegistry,
-  type TopicCapabilityRegistry,
-} from "../tools/capabilities.js";
 import { ALL_DEFINED_TOOLS, ALL_TOOL_POLICY_VIEW } from "../tools/registry.js";
-import type { WebCapabilityProviderOptions } from "../tools/web-capabilities.js";
+import { createTopicCapabilityRegistry, type TopicCapabilityRegistry } from "../tools/tool-core.js";
+import type { WebCapabilityProviderOptions } from "../tools/web-tools.js";
 import {
   cancelWorkflowOp,
   dispatchWorkflowOp,

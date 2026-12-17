@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { openDatabase } from "../infra/sqlite-executor.js";
 import { getScheduleStore } from "../schedule/schedule-store.js";
 import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fixture.js";
-import { manageScheduleTool } from "../tools/manage-schedule.js";
+import { manageScheduleTool } from "../tools/control-tools.js";
 import { buildControlPlaneToolBindings } from "./role-tool-bindings.js";
 
 describe("manage_schedule through the secretary fence", () => {

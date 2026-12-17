@@ -6,15 +6,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
 import { openDatabase } from "../infra/sqlite-executor.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
-import { inspectReceiptTool } from "../tools/inspect-receipt.js";
-import { listTopicsTool } from "../tools/list-topics.js";
-import { runProjectScript } from "../tools/project-exec.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { writeProjectFileTool } from "../tools/write-project-file.js";
+import { dispatchWorkerTool, listTopicsTool } from "../tools/control-tools.js";
+import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import { readProjectFileTool, writeProjectFileTool } from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import { inspectReceiptTool } from "../tools/worker-session-tools.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,

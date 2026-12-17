@@ -11,17 +11,16 @@ import { createNarrowRuntimeContextFixture } from "../session/narrow-runtime-fix
 import { createSessionTurnEngine } from "../session/session-turn-engine.js";
 import { reconcileOrphansOnStartupOp } from "../session/startup-recovery.js";
 import { settleSubagentTurnOp } from "../session/subagent-operations.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { dispatchWorkflowTool } from "../tools/dispatch-workflow.js";
-import { editProjectFileTool } from "../tools/edit-project-file.js";
-import { grepProjectFilesTool } from "../tools/grep-project-files.js";
-import { listProjectFilesTool } from "../tools/list-project-files.js";
-import { listTopicsTool } from "../tools/list-topics.js";
-import { runProjectScript } from "../tools/project-exec.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { writeProjectFileTool } from "../tools/write-project-file.js";
+import { dispatchWorkflowTool, listTopicsTool } from "../tools/control-tools.js";
+import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import {
+  editProjectFileTool,
+  grepProjectFilesTool,
+  listProjectFilesTool,
+  readProjectFileTool,
+  writeProjectFileTool,
+} from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
 import { settleForkedCoworkerTurnOp } from "../workspace/checkpoint-fork-operations.js";
 import { getSnapshotStore } from "../workspace/snapshot-store.js";
 import { getWorkspaceEngine, rewindCheckpointOp } from "../workspace/workspace-engine.js";
@@ -1593,7 +1592,7 @@ import type {
   AgentTurnExecutionResult,
 } from "../session/driver-port.js";
 import { createCoworkerSessionOp } from "../session/project-operations.js";
-import type { ProjectToolRuntimeContext } from "../tools/define-tool.js";
+import type { ProjectToolRuntimeContext } from "../tools/tool-core.js";
 import { commitPreparedCheckpoint, prepareCheckpointDiffAssets } from "../workspace/checkpoints.js";
 import {
   promoteSnapshotOp,

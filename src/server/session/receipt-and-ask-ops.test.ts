@@ -5,18 +5,17 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CAPABILITY_PACK_IDS } from "../../shared/agent-primitives.js";
 import { createAgentTurnDriver } from "../http/agent-turn-driver.js";
-import { askTool } from "../tools/ask.js";
-import { createTopicCapabilityRegistry } from "../tools/capabilities.js";
-import { defineToolSet } from "../tools/define-tool.js";
-import { dispatchWorkerTool } from "../tools/dispatch-worker.js";
-import { inspectReceiptTool } from "../tools/inspect-receipt.js";
-import { runProjectScript } from "../tools/project-exec.js";
-import { readProjectFileTool } from "../tools/read-project-file.js";
-import { replyWorkerAskTool } from "../tools/reply-worker-ask.js";
-import { runProjectScriptTool } from "../tools/run-project-script.js";
-import { sessionActivityTool } from "../tools/session-activity.js";
-import { sessionReadTool } from "../tools/session-read.js";
-import { sessionStatsTool } from "../tools/session-stats.js";
+import { dispatchWorkerTool, replyWorkerAskTool } from "../tools/control-tools.js";
+import { runProjectScript, runProjectScriptTool } from "../tools/project-exec.js";
+import { readProjectFileTool } from "../tools/project-file-tools.js";
+import { createTopicCapabilityRegistry, defineToolSet } from "../tools/tool-core.js";
+import {
+  askTool,
+  inspectReceiptTool,
+  sessionActivityTool,
+  sessionReadTool,
+  sessionStatsTool,
+} from "../tools/worker-session-tools.js";
 import {
   computeManifestTreeSha256,
   editWorkspaceFile,
